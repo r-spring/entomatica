@@ -219,3 +219,68 @@ test('Finish worktree delete and prune is on by default and toggled by ui.prune-
   assert.deepEqual(saved.at(-1), ['prune-worktree-on-finish', false]);
   assert.equal(pruneWorktreeOnFinish(), false);
 });
+
+test('Add task starts immediately by default and light-orange Queue task queues without starting', () => {
+  const cardSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'card.js'), 'utf8');
+  const extraCss = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'extra.css'), 'utf8');
+  const BoardStart = require('../media/board/form-start.js');
+  assert.doesNotThrow(() => new vm.Script(cardSrc, { filename: 'card.js' }));
+
+  assert.doesNotMatch(cardSrc, /\bstartBox\b/, 'Start it now toggle removed');
+  assert.match(cardSrc, /const taskButton = button\("Add task", \(\) => submitTask\(true\)/);
+  assert.match(cardSrc, /const queueButton = button\("Queue task", \(\) => submitTask\(false\), [^,]+, "queue-task-btn"\)/);
+  assert.match(cardSrc, /el\("div", \{ className: "add" \}, queueButton, taskButton\)/);
+  assert.match(cardSrc, /e\.preventDefault\(\); submitTask\(true\); \} \}\);/);
+  assert.match(extraCss, /\.vs \.cmp \.add \{[^}]*gap:\s*6px/);
+  assert.match(extraCss, /\.vs \.b\.queue-task-btn \{[^}]*background:\s*linear-gradient\(/);
+
+  const fnMatch = cardSrc.match(/^function submitTask\(startNow = true\) \{[\s\S]*?^\}/m);
+  assert.ok(fnMatch, 'submitTask(startNow = true) present');
+
+  const sent = [];
+  const announced = [];
+  const ctx = vm.createContext({
+    BoardStart,
+    promptBox: { value: '', focus() {} },
+    titleBox: { value: '' },
+    providerBox: { value: 'claude' },
+    modelBox: { value: 'opus' },
+    effortBox: { value: 'high' },
+    permissionBox: { value: '' },
+    placeBox: { value: 'panel' },
+    accountBox: { value: '' },
+    worktreeBox: { checked: true },
+    afterBox: { value: '' },
+    checksBox: { value: '' },
+    deliverBox: { value: '0' },
+    showTitleBox: () => false,
+    filledTitle: '',
+    finishing: () => false,
+    delivering: () => false,
+    carryPermission: () => false,
+    parentId: '',
+    formOwn: true,
+    startPick: null,
+    startSig: '',
+    carriedBypass: false,
+    deliverTouched: false,
+    send: (type, payload) => sent.push({ type, payload }),
+    saveBoardPref: () => {},
+    rememberDraft: () => {},
+    announce: (msg) => announced.push(msg),
+    closeComposer: () => {},
+  });
+  const submitTask = vm.runInContext(`${fnMatch[0]}\nsubmitTask;`, ctx, { filename: 'submit-task.js' });
+
+  ctx.promptBox.value = 'Run this now';
+  submitTask(true);
+  assert.equal(sent.at(-1).type, 'add');
+  assert.equal(sent.at(-1).payload.start, true);
+  assert.equal(announced.at(-1), 'Added Run this now');
+
+  ctx.promptBox.value = 'Hold in queue';
+  submitTask(false);
+  assert.equal(sent.at(-1).type, 'add');
+  assert.equal(sent.at(-1).payload.start, false);
+  assert.equal(announced.at(-1), 'Queued Hold in queue');
+});

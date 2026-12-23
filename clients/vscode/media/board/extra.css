@@ -113,7 +113,35 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .acct-prov { col
 .vs .cmp-box .cmp-alike p { margin: 0; overflow-wrap: anywhere; }
 .vs .fld .cmp-model, .vs .fld > input[type="text"] { margin: 0; min-height: 26px; padding: 2px 6px; border: 1px solid var(--inb); border-radius: var(--r-ctl, 4px); background: var(--input); color: var(--fg); font: inherit; font-size: 13px; }
 .vs .fld[hidden] { display: none; }
-.vs .cmp .add { display: flex; justify-content: flex-end; }
+.vs .cmp .add { display: flex; justify-content: flex-end; align-items: center; gap: 6px; }
+/* Queue task sits beside Add task in light orange so queuing without auto-start is explicit. */
+.vs .b.queue-task-btn {
+  padding: 2px 8px;
+  border-color: #d9822b;
+  background: linear-gradient(180deg, #ffc485, #f5a04d);
+  color: #1f1206;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .35);
+}
+.vs .b.queue-task-btn:enabled:hover {
+  background: linear-gradient(180deg, #ffd19e, #f8ae63);
+  border-color: #e6923a;
+}
+body.vscode-light .vs .b.queue-task-btn {
+  border-color: #d17a22;
+  background: linear-gradient(180deg, #ffd19e, #f7b068);
+  color: #241305;
+}
+body.vscode-light .vs .b.queue-task-btn:enabled:hover {
+  background: linear-gradient(180deg, #ffddb5, #f9bc7c);
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b.queue-task-btn {
+  background: transparent;
+  color: var(--fg);
+  border-color: var(--vscode-contrastBorder);
+  box-shadow: none;
+}
 .vs .cmp .ea-label { display: block; font-size: 12px; color: var(--muted); }
 
 /* Edit a task, and the controls dialog's own form. */

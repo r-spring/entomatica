@@ -1538,8 +1538,6 @@ function toggleButton(checked, onText, offText, title) {
 }
 const worktreeBox = toggleButton(!!draft.worktree, "Own worktree", "In the project’s folder",
   "Own worktree: a new Git branch and folder for this task alone, which needs a Git project with at least one commit. In the project’s folder: it works where you do. Click to switch.");
-const startBox = toggleButton(!!draft.start, "Start it now", "Leave it queued",
-  "Start it now: it starts as soon as it is added, where it opens, and with no free slot it stays in Queued. Leave it queued: you press Start. Click to switch.");
 // With a 0.9.0 command and Own worktree: every how many turns its work is brought into the project
 // folder. It follows the board's setting (none for a subtask, as the command gives) until changed.
 const deliverBox = choose("Deliver to the main folder", DELIVER_TURNS.map(([n, w]) => [String(n), w]));
@@ -1557,10 +1555,12 @@ const subtaskName = el("span", {});
 const subtaskOf = el("div", { className: "cmp-sub", hidden: true }, icon("branch"), subtaskName, iconButton("Not a subtask", "x", () => { parentId = ""; syncComposer(); }));
 const eaRun = el("div", { className: "ea-run", id: "ea-run" });
 const eaReason = el("p", { className: "ea-reason", id: "ea-reason", role: "status" });
-const taskButton = button("Add task", () => submitTask(), "Ctrl+Enter", "b-pri");
+const taskButton = button("Add task", () => submitTask(true), "Add and start immediately (Ctrl+Enter)", "b-pri");
 // Every button that makes a task shares one look: the primary one, with a golden edge (F190).
 taskButton.classList.add("task-btn");
 taskButton.setAttribute("aria-describedby", "ea-run ea-reason");
+const queueButton = button("Queue task", () => submitTask(false), "Add to Queued without starting it", "queue-task-btn");
+queueButton.setAttribute("aria-describedby", "ea-run ea-reason");
 // With a 0.6.0 command: how much the chosen sign-in has used, and a note when it is at a limit
 // (accounts.js). A pick the person makes is remembered for its provider.
 const [accountRoom, accountNote] = signInHintEls();
@@ -1710,7 +1710,7 @@ const peerCopy = button("Copy sidebar draft", () => { if (peerSync) peerSync.req
 const peerNote = el("span", { className: "muted", role: "status" });
 const peerRow = el("div", { className: "cmp-tpl cmp-peer", hidden: true }, peerCopy, peerNote);
 const composerDraft = () => ({ title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value,
-  place: placeBox.value, account: accountBox.value, after: afterBox.value, checks: checksBox.value, parentId, worktree: worktreeBox.checked, start: startBox.checked, own: formOwn });
+  place: placeBox.value, account: accountBox.value, after: afterBox.value, checks: checksBox.value, parentId, worktree: worktreeBox.checked, own: formOwn });
 const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftSync ? BoardDrafts.createPeerDraftSync({
   send,
   // Idle: no prompt being written, refined or dictated into the box.
@@ -1725,7 +1725,7 @@ const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftS
     modelBox.value = d.model; effortBox.value = EFFORT_NAMES[d.effort] ? d.effort : "";
     permissionBox.value = PERMISSION_WORDS[d.permission] ? d.permission : "";
     draft.place = d.place; draft.account = d.account; placeBox.value = d.place; accountBox.value = d.account;
-    afterBox.value = d.after; checksBox.value = d.checks; worktreeBox.checked = d.worktree; startBox.checked = d.start;
+    afterBox.value = d.after; checksBox.value = d.checks; worktreeBox.checked = d.worktree;
     parentId = d.parentId && renderTasksById.has(d.parentId) ? d.parentId : "";
     // The places and sign-ins are offered again for its agent before its own are chosen.
     composerSig = ""; composerFor = null; formOwn = true;
@@ -1836,20 +1836,20 @@ const recipeBarSlot = el("div", { className: "cmp-recipes", hidden: true });
 const taskForm = el("section", { className: "form cmp" }, subtaskOf, recipeBarSlot,
   el("div", { className: "cmp-box" }, titleLabel, titleBox, alikeLine,
     el("label", { className: "vh", htmlFor: "task-prompt", textContent: "Task prompt" }), promptBox,
-    el("div", { className: "cmp-tools" }, el("span", { className: "muted", id: "ea-prompt-hint", textContent: "Ctrl+Enter adds the task" }), el("div", { className: "row prompt-row" }, promptDictate, attachButton)),
+    el("div", { className: "cmp-tools" }, el("span", { className: "muted", id: "ea-prompt-hint", textContent: "Ctrl+Enter adds and starts the task" }), el("div", { className: "row prompt-row" }, promptDictate, attachButton)),
     startFrom, promptRow, promptNote, peerRow),
   noAgentNote,
   el("strong", { className: "ea-label", textContent: "Run with" }),
   el("div", { className: "cmp-grid" }, field("", providerBox), field("", modelPicker.pick, modelBox, modelList), field("", effortBox), field("", permissionBox, permissionNote), field("", placeBox, codexPlaceNote, grokPlaceNote), accountField),
   modelPicker.line,
   orderRow,
-  el("div", { className: "cmp-opts" }, worktreeBox, deliverField, startBox),
-  eaRun, eaReason, el("div", { className: "add" }, taskButton));
+  el("div", { className: "cmp-opts" }, worktreeBox, deliverField),
+  eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
 // Only what you do yourself to what the form keeps makes it this view's own: the page's own changes
 // to it say nothing. The switches say so with their click, since their change is the page's.
 const OWN_BOXES = new Set([titleBox, promptBox, providerBox, modelBox, modelPicker.pick, effortBox, permissionBox, placeBox, accountBox, afterBox, checksBox]);
 for (const type of ["input", "change"]) taskForm.addEventListener(type, (e) => { if (e.isTrusted && OWN_BOXES.has(e.target)) markFormOwn(); }, true);
-for (const b of [worktreeBox, startBox]) b.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
+worktreeBox.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
 const composerBox = el("div", { className: "cmp-wrap" },
   el("div", { className: "cmp-h" }, el("h3", { textContent: "New task" }), agentLegend(), iconButton("Close", "x", () => closeComposer())), taskForm);
 
@@ -1886,7 +1886,7 @@ function applyRecipeToComposer(r) {
 
 function rememberDraft() {
   vscode.setState({ ...(vscode.getState?.() || {}), draft: { title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value,
-    effort: effortBox.value, permission: permissionBox.value, place: placeBox.value, account: accountBox.value, worktree: worktreeBox.checked, start: startBox.checked,
+    effort: effortBox.value, permission: permissionBox.value, place: placeBox.value, account: accountBox.value, worktree: worktreeBox.checked,
     after: afterBox.value, checks: checksBox.value, own: formOwn } });
   // Whether this view has a draft another view could copy changed, perhaps (F229).
   if (peerSync) peerSync.syncOffer();
@@ -1910,7 +1910,7 @@ function startWhereLeft() {
   permissionBox.value = last.permission; carriedBypass = last.permission === "bypass";
   placeBox.value = last.place; draft.place = last.place;
   draft.account = last.account;
-  worktreeBox.checked = last.worktree; startBox.checked = last.start;
+  worktreeBox.checked = last.worktree;
   // The sign-ins and places are offered again for this agent, and the effort once its model's are.
   composerSig = ""; composerFor = null;
   syncComposer();
@@ -2020,12 +2020,13 @@ function syncComposer() {
   orderRow.hidden = !ordering;
   const after = ordering ? pageTaskList(afterBox.value) : [], checks = ordering ? pageCheckList(checksBox.value) : [];
   const reason = !snapshotReady ? "Loading board…" : !hasText ? "Write a task first" : !after ? "After takes task numbers, such as 3, 5" : !checks ? "At most 20 checks, each one line" : "";
-  taskButton.disabled = !!reason; taskButton.title = reason || "Ctrl+Enter";
+  taskButton.disabled = !!reason; taskButton.title = reason || "Add and start immediately (Ctrl+Enter)";
+  queueButton.disabled = !!reason; queueButton.title = reason || "Add to Queued without starting it";
   setText(eaReason, reason); eaReason.hidden = !reason;
   const word = (box) => box.selectedOptions[0]?.textContent?.trim() || "";
   const holds = (after || []).filter((n) => { const k = renderTasksById.get(String(n)); return k && k.state !== "done"; });
-  const action = !startBox.checked ? "Will queue · you choose when it starts" : holds.length ? `Will queue · it waits for ${numbered(holds)}`
-    : freeSlot() ? "Starts as soon as it is added" : `Will queue · ${state.occupied} of ${state.limit} slots in use`;
+  const action = holds.length ? `Will queue · it waits for ${numbered(holds)}`
+    : freeSlot() ? "Add task starts immediately · Queue task leaves it queued" : `Will queue · ${state.occupied} of ${state.limit} slots in use`;
   const settings = [provider ? PROVIDER_NAMES[provider] : "No agent: you pick a program when it starts", provider && modelBox.value.trim(), provider && effortBox.value && `${word(effortBox)} effort`,
     provider && permissionBox.value && word(permissionBox), word(placeBox), provider && accountBox.value, worktreeBox.checked && "Own worktree",
     delivers && deliverBox.value !== "0" && `Delivered ${word(deliverBox).toLowerCase()}`,
@@ -2037,7 +2038,8 @@ function syncComposer() {
     eaRun.replaceChildren(el("strong", { textContent: action }), el("div", { textContent: settings, className: permissionBox.value === "bypass" ? "warn" : "muted" }));
   }
 }
-function submitTask() {
+function submitTask(startNow = true) {
+  const start = startNow !== false;
   const prompt = promptBox.value.trim(), provider = providerBox.value;
   // A handoff doc's marker line is for the command, not a title.
   const first = prompt.split("\n").find((line) => line.trim() && !/^<!--.*-->$/.test(line.trim())) || "";
@@ -2052,14 +2054,14 @@ function submitTask() {
   // checks them again against the prompt itself, and keeps a record only with the setting on.
   const longHorizon = provider && typeof activeHorizonAttachment === "function" ? activeHorizonAttachment(prompt) : undefined;
   send("add", { title, untitled, prompt: provider ? prompt : "", provider, model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "", permission: provider ? permissionBox.value : "",
-    place: placeBox.value, account: provider ? accountBox.value : "", worktree: worktreeBox.checked, start: startBox.checked, parent: parentId ? Number(parentId) : undefined, ...order,
+    place: placeBox.value, account: provider ? accountBox.value : "", worktree: worktreeBox.checked, start, parent: parentId ? Number(parentId) : undefined, ...order,
     // Its own delivery setting; the editor changes it after the add only when it differs from what the command gave.
     deliver: worktreeBox.checked && delivering() ? Number(deliverBox.value) : undefined, ...(longHorizon ? { longHorizon } : {}) });
   // Where the next task starts, in every view and window of this board (form-start.js). Bypass only
   // with the board's switch on, and then the form says it was carried over.
   const carry = carryPermission();
   const used = BoardStart.of({ provider, account: provider ? accountBox.value : "", model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "",
-    permission: provider ? permissionBox.value : "", place: placeBox.value, worktree: worktreeBox.checked, start: startBox.checked }, { bypass: carry });
+    permission: provider ? permissionBox.value : "", place: placeBox.value, worktree: worktreeBox.checked, start }, { bypass: carry });
   saveBoardPref("new-task", used);
   formOwn = false; startPick = { provider: used.provider, account: used.account }; startSig = JSON.stringify(used);
   if (permissionBox.value === "bypass") { if (carry) carriedBypass = true; else permissionBox.value = used.permission; }
@@ -2068,15 +2070,15 @@ function submitTask() {
   if (typeof dropRefinement === "function") dropRefinement();
   // So does its Long Horizon test case (horizon.js).
   if (typeof clearHorizonAttachment === "function") clearHorizonAttachment();
-  rememberDraft(); announce(`Added ${title}`);
+  rememberDraft(); announce(`${start ? "Added" : "Queued"} ${title}`);
   closeComposer();
 }
 function composeSubtask(t) { parentId = t.id; openComposer(); }
 for (const box of [titleBox, promptBox, modelBox, afterBox, checksBox]) box.addEventListener("input", () => { rememberDraft(); syncComposer(); });
 // The person's own pick of a sign-in is remembered for its provider, and the note of a pick made for them goes.
 accountBox.addEventListener("change", () => { accountSwap = ""; draft.account = accountBox.value; if (usageOn() && providerBox.value) saveBoardPref("account." + providerBox.value, accountBox.value); });
-for (const box of [providerBox, effortBox, permissionBox, placeBox, accountBox, worktreeBox, startBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
-taskForm.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !taskButton.disabled) { e.preventDefault(); submitTask(); } });
+for (const box of [providerBox, effortBox, permissionBox, placeBox, accountBox, worktreeBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
+taskForm.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !taskButton.disabled) { e.preventDefault(); submitTask(true); } });
 
 // Text the editor sends for the prompt box: a handoff doc's prompt (Load handoff), or the line that
 // names a done task (Previous task). It goes in first, in place of "@task " or on its own lines at
@@ -2150,7 +2152,7 @@ promptBox.addEventListener("input", (e) => {
 // the source is named by its number, and no scale is applied to the position.
 let selFrom = null;
 const selButton = button("New card from selection", (e) => { e.preventDefault(); const from = selFrom; hideSelBar(); if (from) newTaskFromSelection(from.id, from.text); },
-  "Open New task with the selected text quoted, as a subtask of this task. Nothing is added until you press Add task.", "b-sec");
+  "Open New task with the selected text quoted, as a subtask of this task. Nothing is added until you press Add task or Queue task.", "b-sec");
 const selBar = el("div", { className: "vs sel-action", hidden: true }, selButton);
 selBar.addEventListener("pointerdown", (e) => e.preventDefault()); // keep the selection while clicking
 function hideSelBar() { selBar.hidden = true; selFrom = null; }
