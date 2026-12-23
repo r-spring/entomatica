@@ -1,0 +1,56 @@
+/* Entomatica board page: Governed Runs & Milestone Council section (runs.js).
+ *
+ * SOURCE: styling tokens follow clients/vscode/media/board/ui.css (derived from
+ * media/board/ui.css, r-spring/entomatical, branch development/entomatica,
+ * revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file;
+ * see board/LICENSE). Changes: new stylesheet for the governed-run, readiness and council blocks.
+ */
+.vs .run-sec { display: flex; flex-direction: column; gap: 8px; padding: 8px 10px; border: 1px solid var(--hair2); border-radius: 6px; background: var(--card); font-size: 12px; }
+.vs .run-head { display: flex; flex-direction: column; gap: 6px; }
+.vs .run-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.vs .run-title { font-size: 13px; color: var(--strong); }
+.vs .run-chips { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+
+.vs .run-pill { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.vs .run-pill.tone-running { color: var(--running); background: color-mix(in srgb, var(--running) 16%, transparent); }
+.vs .run-pill.tone-ok { color: var(--meter-ok); background: color-mix(in srgb, var(--meter-ok) 16%, transparent); }
+.vs .run-pill.tone-warn, .vs .run-pill.tone-needs { color: var(--needs); background: color-mix(in srgb, var(--needs) 16%, transparent); }
+.vs .run-pill.tone-err { color: var(--err); background: color-mix(in srgb, var(--err) 16%, transparent); }
+.vs .run-pill.tone-done { color: var(--done); background: color-mix(in srgb, var(--done) 16%, transparent); }
+.vs .run-pill.tone-queued { color: var(--muted); background: var(--sec); }
+
+.vs .run-chip { display: inline-flex; align-items: center; padding: 1px 6px; border: 1px solid var(--hair2); border-radius: 4px; font-size: 11px; color: var(--fg); }
+.vs .run-chip.ok { color: var(--meter-ok); border-color: color-mix(in srgb, var(--meter-ok) 50%, transparent); }
+.vs .run-chip.warn { color: var(--needs); border-color: color-mix(in srgb, var(--needs) 50%, transparent); }
+
+.vs .run-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.vs .run-export { margin-left: auto; }
+.vs[data-mode="narrow"] .run-export { margin-left: 0; }
+
+.vs .run-block { display: flex; flex-direction: column; gap: 5px; padding-top: 6px; border-top: 1px solid var(--hair); }
+.vs .run-block-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.vs .run-subhead { margin: 0; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+
+.vs .run-cap-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 6px; }
+.vs .run-cap { display: flex; flex-direction: column; gap: 2px; padding: 4px 6px; border: 1px solid var(--hair); border-radius: 4px; background: var(--bg, var(--editor)); }
+.vs .run-cap.hot { border-color: color-mix(in srgb, var(--needs) 60%, transparent); }
+.vs .run-cap-k { font-size: 10px; color: var(--muted); }
+.vs .run-cap-v { font-family: var(--font-mono); font-size: 11px; color: var(--strong); }
+
+.vs .run-list, .vs .run-members { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.vs .run-check-item { display: flex; align-items: flex-start; gap: 6px; line-height: 1.35; }
+.vs .run-check-item.ok .run-mark { color: var(--meter-ok); font-weight: 700; }
+.vs .run-check-item.bad .run-mark { color: var(--err); font-weight: 700; }
+
+.vs .run-meta-line { font-family: var(--font-mono); font-size: 11px; color: var(--muted); }
+.vs .run-member { display: flex; flex-direction: column; gap: 3px; padding: 5px 7px; border: 1px solid var(--hair); border-radius: 4px; background: var(--bg, var(--editor)); }
+.vs .run-member-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.vs .run-member-id { font-weight: 600; color: var(--strong); }
+.vs .run-member-top .run-pill { margin-left: auto; }
+.vs .run-rationale { color: var(--fg); line-height: 1.35; overflow-wrap: anywhere; }
+.vs .run-muted { color: var(--muted); font-size: 11px; }
+.vs .run-export-status { font-size: 11px; color: var(--strong); padding: 4px 6px; border-radius: 4px; background: var(--sec); }
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .run-sec,
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .run-cap,
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .run-member { border-color: var(--vscode-contrastBorder); background: transparent; }

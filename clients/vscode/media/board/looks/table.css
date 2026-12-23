@@ -1,0 +1,69 @@
+/*
+ * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
+ * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
+ *   media/board/looks/table.css
+ * Changed: nothing but this note.
+ */
+.vs[data-look="table"] .tb-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.vs[data-look="table"] .tb-bar .find { width: 180px; }
+.vs[data-look="table"] .tb-chips { flex: 0 1 auto; }
+@media (max-width: 989px) { .vs[data-look="table"] .tb-bar .tb-chips { order: 1; flex-basis: 100%; } }
+.vs[data-look="table"] .tb-body { display: flex; flex-direction: column; gap: 8px; }
+
+.vs[data-look="table"] .tb { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.vs[data-look="table"] .tb th { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted); padding: 5px 8px;
+  border-bottom: 1px solid var(--hair2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vs[data-look="table"] .tb th[aria-sort] { color: var(--strong); }
+.vs[data-look="table"] .tb th > * { vertical-align: middle; }
+.vs[data-look="table"] .tb th > .ic { margin-left: 4px; }
+.vs[data-look="table"] .tb th.c-st { width: 104px; }
+.vs[data-look="table"] .tb th.c-agent { width: 156px; }
+.vs[data-look="table"] .tb th.c-now { width: 25%; }
+.vs[data-look="table"] .tb th.c-age { width: 58px; }
+.vs[data-look="table"] .tb th.c-act { width: 196px; }
+.vs[data-look="table"] .tb td { padding: var(--td-pad, 5px 8px); border-bottom: 1px solid var(--hair); vertical-align: middle; overflow: hidden; }
+.vs[data-look="table"] .tb tr.r { cursor: pointer; content-visibility: auto; contain-intrinsic-size: auto 44px; }
+.vs[data-look="table"] .tb tr.r > td { box-shadow: inset 0 var(--edge-h, 2px) 0 var(--p); }
+.vs[data-look="table"] .tb tr.r > td:first-child { box-shadow: inset var(--stripe-w, 3px) 0 0 var(--c), inset 0 var(--edge-h, 2px) 0 var(--p); }
+.vs[data-look="table"] .tb tr.r:hover > td { background: var(--sec); }
+.vs[data-look="table"] .tb tr.r.on > td { background: var(--selbg); }
+.vs[data-look="table"] .tb tr.r.s-needs > td { background: color-mix(in srgb, var(--needs) var(--needs-tint, 8%), transparent); }
+.vs[data-look="table"] .tb tr.r.s-needs:hover > td { background: color-mix(in srgb, var(--needs) calc(var(--needs-tint, 8%) + 6%), transparent); }
+.vs[data-look="table"] .tb tr.r.s-needs.on > td { background: color-mix(in srgb, var(--needs) calc(var(--needs-tint, 8%) + 4%), var(--selbg)); }
+.vs[data-look="table"] .tb tr.r.s-needs .tt { color: var(--needs); }
+.vs[data-look="table"] .tb tr.r.s-done .tt { color: var(--muted); font-weight: 500; }
+.vs[data-look="table"] .tb-x > td { box-shadow: inset 2px 0 0 var(--focus); padding: 8px 12px 10px; background: var(--bg); }
+.vs[data-look="table"] .tb .tt { font-size: 13px; -webkit-line-clamp: 1; }
+.vs[data-look="table"] .c-task > div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.vs[data-look="table"] .c-task .tt { flex: 0 0 auto; max-width: 100%; }
+.vs[data-look="table"] .c-task .chip { display: inline-block; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 18px; }
+.vs[data-look="table"] .c-task .chip > .ic { vertical-align: top; margin: 1px 4px 0 0; }
+.vs[data-look="table"] .tb td.c-task { position: relative; }
+.vs[data-look="table"] .tb td.c-task > .tree-of { margin-bottom: 3px; }
+.vs[data-look="table"] .tb tr.kid td.c-task { padding-left: calc(var(--td-x) + var(--tree-depth, 1) * var(--tree-step)); }
+.vs[data-look="table"] .tb tr.kid .tt { font-weight: 500; }
+.vs[data-look="table"] .tb tr.kid td.c-task > .tree-g { left: var(--td-x); top: 0; bottom: 0; width: calc(var(--tree-depth, 1) * var(--tree-step)); }
+.vs[data-look="table"] .tb tr.kid td.c-task > .tree-g > .tg-b { right: 5px; height: 50%; }
+.vs[data-look="table"] .tb tr.tree-has-kids td.c-task::after { content: ""; position: absolute;
+  left: calc(var(--td-x) + var(--tree-depth, 0) * var(--tree-step) + var(--tree-x)); top: calc(50% + 9px); bottom: 0;
+  width: var(--tree-w); background: var(--tree-line); pointer-events: none; transition: background-color .14s ease; }
+.vs[data-look="table"] .tb tr.r.tree-hi:not(.on) > td { background: color-mix(in srgb, var(--tree-c, var(--focus)) 8%, transparent); }
+.vs[data-look="table"] .c-agent .agent-tag { display: flex; overflow: hidden; }
+.vs[data-look="table"] .c-agent .agent-tag > :not(.pb) { min-width: 0; }
+.vs[data-look="table"] .c-agent .pb { margin-right: 6px; vertical-align: middle; }
+.vs[data-look="table"] .c-act .acts { flex-wrap: wrap; justify-content: flex-end; }
+.vs[data-look="table"] .tb-fold .grp { padding: 0; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r > td,
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r.tree-hi:not(.on) > td,
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r.s-needs:is(:hover, .on) > td { box-shadow: none; background: transparent; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r > td:first-child { box-shadow: inset 3px 0 0 var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r.on > td:first-child { box-shadow: inset 3px 0 0 var(--vscode-contrastActiveBorder); }
+
+@media (max-width: 1039px) { .vs[data-look="table"] .tb :is(th, td):is(.c-agent, .c-age) { width: 0; padding: 0; visibility: hidden; } }
+.vs[data-look="table"] .l-top { flex-wrap: wrap; }
+.vs[data-look="table"][data-mode="narrow"] .find { width: auto; }
+.vs[data-look="table"] .sortline { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; color: var(--muted); }
+.vs[data-look="table"] .dense { border-top: 1px solid var(--hair); margin: 0 calc(var(--pad) * -1); }
+.vs[data-look="table"] .dense > li { border-bottom: 1px solid var(--hair); }
+.vs[data-look="table"] .dense > :is(.tb-fold, .tb-runs) { padding: 8px 12px; }
+.vs[data-look="table"] .row-x { padding: 10px; background: var(--bg); border-bottom-color: var(--hair2); }

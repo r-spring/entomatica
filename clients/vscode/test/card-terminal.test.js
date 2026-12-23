@@ -1,0 +1,220 @@
+'use strict';
+// F89: the card terminal's frames, its attach process and its fallback. No provider session is
+// started: the "command" is a fake child, or a small Node script standing in for entomatica.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const ct = require('../card-terminal.js');
+
+const { TAG } = ct;
+const frames = (...list) => Buffer.concat(list.map(([tag, payload]) => ct.encodeFrame(tag, payload)));
+const exitBytes = (code) => { const b = Buffer.alloc(4); b.writeInt32LE(code, 0); return b; };
+
+function fakeChild() {
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.stdin = new PassThrough();
+  child.written = [];
+  child.stdin.on('data', (b) => child.written.push(b));
+  child.exitCode = null;
+  child.killed = false;
+  child.kill = () => { child.killed = true; child.emit('close', null); };
+  return child;
+}
+
+test('frames round-trip S/H/O/I/R/X, split at every byte', () => {
+  const sent = [
+    [TAG.SIZE, ct.sizeBytes(120, 40)],
+    [TAG.HISTORY, 'old line\r\n'],
+    [TAG.OUTPUT, 'h\u00e9llo \u{1F41C}'],
+    [TAG.INPUT, 'ls\r'],
+    [TAG.RESIZE, ct.sizeBytes(80, 24)],
+    [TAG.EXIT, exitBytes(-2)],
+    [0x5a, 'unknown tag kept as a frame'],
+  ];
+  const wire = frames(...sent);
+  for (const step of [1, 2, 3, 5, 7, wire.length]) {
+    const parser = new ct.FrameParser();
+    const got = [];
+    for (let at = 0; at < wire.length; at += step) got.push(...parser.push(wire.subarray(at, at + step)));
+    assert.equal(parser.pending, 0);
+    assert.equal(got.length, sent.length, `step ${step}`);
+    assert.deepEqual(ct.readSize(got[0].payload), { cols: 120, rows: 40 });
+    assert.equal(got[1].payload.toString(), 'old line\r\n');
+    assert.equal(got[2].payload.toString(), 'h\u00e9llo \u{1F41C}');
+    assert.equal(got[3].tag, TAG.INPUT);
+    assert.deepEqual(ct.readSize(got[4].payload), { cols: 80, rows: 24 });
+    assert.equal(got[5].payload.readInt32LE(0), -2);
+  }
+  assert.throws(() => new ct.FrameParser(10).push(ct.encodeFrame(TAG.OUTPUT, 'x'.repeat(11))), /larger/);
+});
+
+test('task numbers and versions are checked before anything runs', () => {
+  assert.equal(ct.taskId(7), 7);
+  assert.equal(ct.taskId('12'), 12);
+  for (const bad of [0, -1, 1.5, '07', '1;rm', 'x', NaN, null, undefined, 2 ** 40]) assert.equal(ct.taskId(bad), 0, String(bad));
+  assert.throws(() => new ct.CardTerminalSession({ cli: 'entomatica', id: '1 2', spawn: () => { throw new Error('spawned'); } }).start(), /positive whole number/);
+  assert.equal(ct.supportsFrames('0.19.0'), true);
+  assert.equal(ct.supportsFrames('0.18.9'), false);
+  assert.equal(ct.supportsFrames(''), false);
+});
+
+test('a session parses split frames, batches output and encodes keys and size', async () => {
+  const child = fakeChild();
+  let spawned;
+  const session = new ct.CardTerminalSession({ cli: 'entomatica', root: 'C:/work', id: 4, history: 500, spawn: (cli, args, opts) => { spawned = { cli, args, opts }; return child; } });
+  const seen = [];
+  for (const name of ['size', 'history', 'output', 'exit', 'closed', 'fallback']) session.on(name, (v) => seen.push([name, v]));
+  session.start();
+  assert.deepEqual(spawned.args, ['--project', 'C:/work', 'attach', '4', '--frames', '--history', '500']);
+  assert.equal(spawned.opts.windowsHide, true);
+  assert.deepEqual(spawned.opts.stdio, ['pipe', 'pipe', 'pipe']);
+  assert.equal(spawned.opts.detached, undefined);
+
+  // The emoji's four bytes are split across two O frames, and every frame across two reads.
+  const emoji = Buffer.from('\u{1F41C}');
+  const wire = frames([TAG.SIZE, ct.sizeBytes(100, 30)], [TAG.HISTORY, 'before\r\n'], [TAG.OUTPUT, Buffer.concat([Buffer.from('a'), emoji.subarray(0, 2)])], [TAG.OUTPUT, Buffer.concat([emoji.subarray(2), Buffer.from('b')])]);
+  child.stdout.write(wire.subarray(0, 3));
+  child.stdout.write(wire.subarray(3, 17));
+  child.stdout.write(wire.subarray(17));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(seen, [['size', { cols: 100, rows: 30 }], ['history', 'before\r\n'], ['output', 'a\u{1F41C}b']]);
+
+  // 16 KiB or more goes at once, without waiting for the timer.
+  child.stdout.write(frames([TAG.OUTPUT, 'x'.repeat(ct.BATCH_BYTES)]));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(seen.at(-1)[1].length, ct.BATCH_BYTES);
+
+  assert.equal(session.input('q\u00e9'), true);
+  assert.equal(session.resize(90, 20), true);
+  assert.equal(session.resize(90, 20), true);
+  assert.equal(session.resize(1, 20), false);
+  await new Promise((r) => setImmediate(r));
+  const back = new ct.FrameParser().push(Buffer.concat(child.written));
+  assert.deepEqual(back.map((f) => f.tag), [TAG.INPUT, TAG.RESIZE]);
+  assert.equal(back[0].payload.toString(), 'q\u00e9');
+  assert.deepEqual(ct.readSize(back[1].payload), { cols: 90, rows: 20 });
+
+  child.stdout.write(frames([TAG.EXIT, exitBytes(0)]));
+  await new Promise((r) => setImmediate(r));
+  child.emit('close', 0);
+  assert.deepEqual(seen.slice(-2), [['exit', { code: 0 }], ['closed', { code: 0, error: '' }]]);
+});
+
+test('exit code 3 before any size falls back, through the host to the page', async () => {
+  const child = fakeChild();
+  const posted = [];
+  const host = new ct.CardTerminalHost({ cliPath: () => 'entomatica', root: () => 'C:/work', command: () => '0.19.0', settings: () => ct.readSettings({ get: (k, d) => (k === 'scrollback' ? 300 : d) }), spawn: () => child, post: (w, m) => posted.push(m) });
+  const page = {};
+  assert.equal(host.handle({ type: 'cardTermOpen', id: 9, gen: 2 }, page), true);
+  child.stderr.write('Task #9 is held by a command from before 0.19.0\n');
+  // The old holder's picture arrives with no size first; the command itself prints nothing then.
+  await new Promise((r) => setImmediate(r));
+  child.emit('close', ct.NO_SIZE);
+  assert.deepEqual(posted, [{ type: 'cardTermFallback', id: 9, gen: 2, code: 3, old: true, reason: 'Task #9 is held by a command from before 0.19.0' }]);
+  assert.equal(host.pages.get(page).size, 0);
+
+  // A command from before 0.19.0, or the setting turned off: the page is told at once, nothing runs.
+  const old = new ct.CardTerminalHost({ cliPath: () => 'entomatica', command: () => '0.18.0', spawn: () => { throw new Error('spawned'); }, post: (w, m) => posted.push(m) });
+  old.handle({ type: 'cardTermOpen', id: 9, gen: 3 }, page);
+  assert.equal(posted.at(-1).type, 'cardTermFallback');
+  assert.equal(host.handle({ type: 'cardTermOpen', id: 'bad', gen: 4 }, page), true);
+  assert.equal(posted.length, 2);
+  assert.equal(host.handle({ type: 'other' }, page), false);
+});
+
+test('a real process: frames both ways over piped stdio, and exit 3 from an old holder', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'entomatica-card-term-'));
+  const fake = path.join(dir, 'fake-entomatica.js');
+  // Stands in for `entomatica attach ID --frames`: task 3 is an old holder, task 5 echoes keys.
+  fs.writeFileSync(fake, `
+const frame = (t, p) => { const b = Buffer.from(p); const h = Buffer.alloc(5); h[0] = t; h.writeUInt32LE(b.length, 1); return Buffer.concat([h, b]); };
+const size = (c, r) => { const b = Buffer.alloc(4); b.writeUInt16LE(c, 0); b.writeUInt16LE(r, 2); return b; };
+const args = process.argv.slice(2);
+if (args.join(' ') !== '--project ' + process.cwd() + ' attach ' + args[3] + ' --frames --history 50') { process.stderr.write('bad args ' + args.join(' ')); process.exit(9); }
+if (args[3] === '3') { process.stderr.write('Task #3 is held by a command from before 0.19.0'); process.exit(3); }
+process.stdout.write(frame(0x53, size(80, 24)));
+process.stdout.write(frame(0x48, 'scrolled\\r\\n'));
+let buf = Buffer.alloc(0);
+process.stdin.on('data', (d) => {
+  buf = Buffer.concat([buf, d]);
+  while (buf.length >= 5 && buf.length >= 5 + buf.readUInt32LE(1)) {
+    const tag = buf[0], p = buf.subarray(5, 5 + buf.readUInt32LE(1)); buf = buf.subarray(5 + p.length);
+    if (tag === 0x52) process.stdout.write(frame(0x53, p));
+    if (tag === 0x49 && p.toString() === 'q') { const e = Buffer.alloc(4); e.writeInt32LE(7, 0); process.stdout.write(frame(0x58, e), () => process.exit(0)); }
+    else if (tag === 0x49) process.stdout.write(frame(0x4f, 'echo:' + p.toString()));
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+`);
+  const run = (id, drive) => new Promise((resolve) => {
+    const s = new ct.CardTerminalSession({ cli: process.execPath, prefix: [fake], root: dir, id, history: 50 });
+    const seen = [];
+    for (const name of ['size', 'history', 'output', 'exit']) s.on(name, (v) => { seen.push([name, v]); if (drive) drive(s, name, v); });
+    s.on('fallback', (v) => resolve({ seen, end: ['fallback', v] }));
+    s.on('closed', (v) => resolve({ seen, end: ['closed', v] }));
+    s.start();
+  });
+  try {
+    const old = await run(3);
+    assert.deepEqual(old.end, ['fallback', { code: 3, old: true, reason: 'Task #3 is held by a command from before 0.19.0' }]);
+    const live = await run(5, (s, name, v) => {
+      if (name === 'history') { s.input('hi'); s.resize(100, 30); }
+      if (name === 'output' && v.includes('echo:hi')) s.input('q');
+    });
+    assert.deepEqual(live.seen, [['size', { cols: 80, rows: 24 }], ['history', 'scrolled\r\n'], ['output', 'echo:hi'], ['size', { cols: 100, rows: 30 }], ['exit', { code: 7 }]]);
+    assert.deepEqual(live.end, ['closed', { code: 0, error: '' }]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('close is idempotent, clears timer on sync end throw, oversized frame stops processing, and MAX_HISTORY caps attach', async () => {
+  const child = fakeChild();
+  let endCalls = 0;
+  let killCalls = 0;
+  child.stdin.end = () => { endCalls += 1; throw new Error('broken pipe'); };
+  child.kill = () => { killCalls += 1; child.killed = true; };
+  const s = new ct.CardTerminalSession({ cli: 'entomatica', id: 2, history: 999999, spawn: () => child });
+  assert.equal(s.history, ct.MAX_HISTORY);
+  assert.equal(ct.readSettings({ get: (k, d) => (k === 'scrollback' ? 999999 : d) }).scrollback, ct.MAX_SCROLLBACK);
+  s.start();
+  s.close();
+  s.close();
+  assert.equal(endCalls, 1);
+  assert.equal(killCalls, 1);
+  assert.equal(s.late, undefined);
+
+  const child2 = fakeChild();
+  child2.kill = () => { child2.killed = true; };
+  const fallbacks = [];
+  const s2 = new ct.CardTerminalSession({ cli: 'entomatica', id: 3, spawn: () => child2 });
+  s2.on('fallback', (v) => fallbacks.push(v));
+  s2.start();
+  const huge = Buffer.alloc(5);
+  huge[0] = TAG.OUTPUT;
+  huge.writeUInt32LE(ct.LARGEST_IN ? ct.LARGEST_IN + 1 : (64 << 20) + 1, 1);
+  child2.stdout.write(huge);
+  child2.stdout.write(huge);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(s2.failed, true);
+  assert.equal(s2.ended, true);
+  assert.equal(fallbacks.length, 1);
+  assert.match(fallbacks[0].reason, /larger than/);
+
+  let spawnedArgs;
+  const host = new ct.CardTerminalHost({
+    cliPath: () => 'entomatica',
+    command: () => '0.19.0',
+    settings: () => ct.readSettings({ get: (k, d) => (k === 'scrollback' ? ct.MAX_SCROLLBACK : d) }),
+    spawn: (cli, args) => { spawnedArgs = args; return fakeChild(); },
+    post: () => {},
+  });
+  host.handle({ type: 'cardTermOpen', id: 4, gen: 1 }, {});
+  assert.equal(spawnedArgs.at(-1), String(ct.MAX_HISTORY));
+});

@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "side-tab",
+        "value": "*",
+        "files": [
+          "clients/vscode/media/board/card.css"
+        ],
+        "createdAt": "2026-12-21T03:56:27.239Z",
+        "reason": "The coloured bar down the left of a card is carried over unchanged from the Entomatical board, which this sidebar is meant to look like. Its colour is the task's state: needs you, review, running, queued or done."
+      }
+    ]
+  }
+}

@@ -1,0 +1,612 @@
+//! How each provider's own command-line program is started for a task. The flags were read from
+//! each program's `--help` on 2026-12-19 (claude, codex, grok, agy). The mapping of the board's
+//! permission words onto each provider, and which sign-in variables are cleared for a task with an
+//! account, follow `src/board.ts`, `src/codex.ts` and `src/acp.ts`
+//! (r-spring/entomatical `development/entomatica` at 1a7e7f0, GNU GPL version 3 by its LICENSE
+//! file). The code is new.
+//! Changed: plans direct CLI invocations without hidden processes, writes per-session Claude
+//! `--settings` (including `ENTOMATICA_BYPASS_GUARD` and sub-agent hooks via
+//! `subagent_hooks::write_scoped_settings`), supports optional WSL Codex launches, escapes Codex
+//! `-c` TOML strings, and falls back to `("on-request", "read-only")` on unknown `codex_limits`
+//! permission words.
+use crate::board::{Board, Task};
+use crate::session::plain;
+use crate::{home, models, program};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::json;
+use std::env;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+pub const PROVIDERS: [&str; 4] = ["claude", "codex", "grok", "antigravity"];
+/// How much a session may do without asking. Empty leaves the provider's own setting alone.
+pub const PERMISSIONS: [&str; 5] = ["ask", "edits", "auto", "bypass", "plan"];
+
+pub struct Plan {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub unset: Vec<String>,
+    /// The name the provider will know this conversation by, when the command has to choose it
+    /// because the provider's program does not report one.
+    pub session: Option<String>,
+}
+
+/// How the session is being shown, which decides how the first prompt reaches the program.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Shown {
+    /// In the user's own terminal: the prompt has to travel on the command line.
+    Terminal,
+    /// In a terminal the command holds: the prompt can be typed in once the program is ready.
+    Held,
+}
+
+/// This command's own program, for a hook to call back into.
+pub fn engine() -> Result<PathBuf> {
+    let me = env::current_exe()?;
+    if me.file_stem() == Some(OsStr::new("entomatica")) {
+        return Ok(me);
+    }
+    let beside = me.with_file_name(if cfg!(windows) {
+        "entomatica.exe"
+    } else {
+        "entomatica"
+    });
+    ensure!(
+        beside.is_file(),
+        "entomatica was not found beside {}",
+        me.display()
+    );
+    Ok(beside)
+}
+
+fn forward(path: &Path) -> String {
+    plain(path).to_string_lossy().replace('\\', "/")
+}
+
+fn uuid() -> Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("No random numbers available: {e}"))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+fn locate(name: &str, known: &[PathBuf]) -> Result<PathBuf> {
+    if let Ok(found) = program::find(OsStr::new(name)) {
+        return Ok(found);
+    }
+    known
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .with_context(|| format!("{name} was not found on PATH. Install it, or start the task with  -- PROGRAM"))
+}
+
+/// Where a provider's own program is: by its name on the PATH, then in the provider's usual
+/// install folder.
+pub fn located(provider: &str) -> Result<PathBuf> {
+    let user = home::user()?;
+    match provider {
+        "claude" => locate("claude", &[user.join(".local").join("bin").join(exe("claude"))]),
+        "codex" => locate("codex", &[]),
+        "grok" => locate("grok", &[user.join(".grok").join("bin").join(exe("grok"))]),
+        "antigravity" => {
+            let mut known = vec![user.join(".gemini").join("bin").join(exe("agy"))];
+            if let Some(local) = env::var_os("LOCALAPPDATA") {
+                known.push(PathBuf::from(local).join("agy").join("bin").join(exe("agy")));
+            }
+            locate("agy", &known)
+        }
+        other => bail!("Unknown provider {other}"),
+    }
+}
+
+fn exe(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    }
+}
+
+// The words a hook's command line may carry on a shell that is not ours to choose.
+fn shell_quoted(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+/// The settings file that makes a Claude session report to the board. It is passed for this one
+/// session with `--settings`. Nothing is written into the provider's own folders.
+pub fn claude_settings(db: &Board, task: &Task, panel: bool) -> Result<PathBuf> {
+    let engine = engine()?;
+    let project = forward(&db.project);
+    // Windows gets the program and its arguments as a list, so no shell reads the paths. Elsewhere
+    // the hook is one line for sh.
+    let asks = |words: &[&str]| {
+        let mut all = vec!["--project".to_owned(), project.clone()];
+        all.extend(words.iter().map(|word| (*word).to_owned()));
+        if cfg!(windows) {
+            json!({ "type": "command", "command": forward(&engine), "args": all })
+        } else {
+            let mut line = shell_quoted(&engine.to_string_lossy());
+            for word in &all {
+                line.push(' ');
+                line.push_str(&shell_quoted(word));
+            }
+            json!({ "type": "command", "command": line })
+        }
+    };
+    let (id, attempt) = (task.id.to_string(), task.attempt.to_string());
+    let hook = asks(&["hook", "claude", "--task", &id, "--attempt", &attempt]);
+    let each = json!([{ "hooks": [hook] }]);
+    let all = json!([{ "matcher": "*", "hooks": [hook] }]);
+    let mut settings = json!({
+        "env": {
+            "ENTOMATICA_TASK": task.id.to_string(),
+            "ENTOMATICA_ATTEMPT": task.attempt.to_string(),
+            "ENTOMATICA_PROJECT": project,
+        },
+        "hooks": {
+            "SessionStart": each,
+            "UserPromptSubmit": each,
+            "PreToolUse": [{ "matcher": "AskUserQuestion|ExitPlanMode", "hooks": [hook] }],
+            "PostToolUse": all,
+            "PostToolUseFailure": all,
+            "PermissionRequest": all,
+            "Notification": [{
+                "matcher": "permission_prompt|elicitation_dialog|elicitation_url_dialog",
+                "hooks": [hook]
+            }],
+            "Stop": each,
+            "StopFailure": each,
+            "SubagentStart": each,
+            "SubagentStop": each,
+        },
+    });
+    // A session in a task's own worktree is asked about each shell command before it runs: the
+    // project's own folder moves forward only by a fast-forward. A guarded Bypass task (F185) also
+    // gets the fence hook (with --no-worktree when it runs in the main folder).
+    let guard = crate::fence::guard_for(
+        &task.permission,
+        db.pref(crate::fence::GUARD_PREF)?.as_deref(),
+    );
+    if guard {
+        // Exported here so panel tasks (which load only claude_settings via __plan) enforce the
+        // Safe Bypass guardrail too.
+        settings["env"][crate::fence::GUARD_ENV] = json!("1");
+    }
+    if task.isolated || guard {
+        if let Some(before) = settings["hooks"]["PreToolUse"].as_array_mut() {
+            let mut cmd_args = vec!["fence", "--task", &id];
+            if !task.isolated {
+                cmd_args.push("--no-worktree");
+            }
+            before.push(json!({ "matcher": "Bash|PowerShell", "hooks": [asks(&cmd_args)] }));
+        }
+    }
+    // F96: a project that keeps its own sub-agent roles has each sub-agent briefed at its start
+    // and its reply checked at its end, beside the board's own report of both.
+    if crate::hooks::subagent_roles(&db.project)? {
+        for (event, kind) in [("SubagentStart", "subagent-brief"), ("SubagentStop", "receipt-gate")] {
+            if let Some(list) = settings["hooks"][event].as_array_mut() {
+                list.push(json!({ "hooks": [asks(&["hook", kind])] }));
+            }
+        }
+    }
+    // The editor's panel passes its own flags, so there the model and effort travel in the file.
+    if panel {
+        if !task.model.is_empty() {
+            let allow_unlisted = db.fact(task.id, "allow_unlisted")?.as_deref() == Some("1");
+            settings["model"] = json!(models::started_checked(db, task, allow_unlisted)?.0);
+        }
+        if !task.effort.is_empty() {
+            settings["effortLevel"] = json!(task.effort);
+        }
+    }
+    let file = db.state_dir().join("sessions").join(format!("task-{}.claude.json", task.id));
+    crate::subagent_hooks::write_scoped_settings(&file, &home::user()?, &settings)?;
+    // The ordinary drive path: a program given a \\?\ path may not take it for a file.
+    Ok(plain(&file))
+}
+
+/// The board preference that runs a Codex task's program inside WSL on Windows (F61): `true`
+/// (or `on`, `yes`, `1`) for WSL's default distribution, or a distribution's name. Absent,
+/// empty, `false`, `off`, `no` or `0` leaves Codex on Windows, started exactly as before.
+pub const CODEX_WSL_PREF: &str = "ui.codex.wsl";
+
+/// What the preference says: None for Codex on Windows, Some(None) for WSL's default
+/// distribution, Some(Some(name)) for a named one. Elsewhere than Windows it is never WSL.
+pub(crate) fn codex_wsl(pref: Option<&str>) -> Option<Option<String>> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let value = pref?.trim();
+    match value.to_ascii_lowercase().as_str() {
+        "" | "false" | "off" | "no" | "0" => None,
+        "true" | "on" | "yes" | "1" => Some(None),
+        _ => Some(Some(value.to_owned())),
+    }
+}
+
+// Codex's arguments, run by WSL's own program in the distribution named, or in the default one.
+// The session starts in the task's folder, which WSL maps by itself, and is shown in the same
+// terminal as any other: it is given no console of its own, which would hide it from the user.
+fn in_wsl(distro: Option<&str>, args: &[String]) -> Result<crate::wsl::WslCommandSpec> {
+    const ANY: &str = "default";
+    let exe = program::find(OsStr::new("wsl")).ok();
+    let mut spec = crate::wsl::wsl_codex_command(distro.unwrap_or(ANY), args, None, exe.as_deref())?;
+    if distro.is_none() {
+        // `-d default` names no distribution: WSL's default runs without one.
+        spec.args.drain(..2);
+    }
+    Ok(spec)
+}
+
+pub fn claude_permission(word: &str) -> Result<Option<&'static str>> {
+    Ok(Some(match word {
+        "" => return Ok(None),
+        "ask" => "manual",
+        "edits" => "acceptEdits",
+        "auto" => "auto",
+        "bypass" => "bypassPermissions",
+        "plan" => "plan",
+        other => bail!("Unknown permission {other}. Use one of: {}", PERMISSIONS.join(", ")),
+    }))
+}
+
+/// What a board permission word means to Codex, in a terminal and in its panel alike: the
+/// approval policy and the sandbox. None leaves Codex's own settings alone.
+pub fn codex_limits(word: &str) -> Option<(&'static str, &'static str)> {
+    match word {
+        "" => None,
+        "ask" | "plan" => Some(("on-request", "read-only")),
+        "edits" | "auto" => Some(("on-request", "workspace-write")),
+        "bypass" => Some(("never", "danger-full-access")),
+        _ => Some(("on-request", "read-only")),
+    }
+}
+
+// Escape a value for inclusion inside a TOML basic string ("...").
+fn toml_escaped(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\u{08}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The folder variable that points a provider's program at one sign-in, and the variables that
+/// would let a key from the environment answer in place of that sign-in.
+pub(crate) fn sign_in(provider: &str) -> (&'static str, &'static [&'static str]) {
+    match provider {
+        "claude" => (
+            "CLAUDE_CONFIG_DIR",
+            &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"],
+        ),
+        "codex" => ("CODEX_HOME", &["OPENAI_API_KEY", "CODEX_API_KEY"]),
+        "grok" => ("GROK_HOME", &["XAI_API_KEY", "GROK_DEPLOYMENT_KEY"]),
+        _ => ("", &[]),
+    }
+}
+
+/// What to set and what to take away so that a provider's program answers as one named sign-in.
+/// With no name the provider's own sign-in answers, and nothing is changed.
+pub fn sign_in_env(provider: &str, account: &str) -> Result<(Vec<(String, String)>, Vec<String>)> {
+    let (mut set, mut unset) = (Vec::new(), Vec::new());
+    if account.is_empty() {
+        return Ok((set, unset));
+    }
+    let (variable, keys) = sign_in(provider);
+    ensure!(
+        !variable.is_empty(),
+        "{provider} has one sign-in for the whole computer, so it takes no account"
+    );
+    let account = home::account(account, provider)?;
+    if account.dir.is_empty() {
+        unset.push(variable.to_owned());
+    } else {
+        set.push((variable.to_owned(), account.dir));
+    }
+    // A named sign-in answers for itself, never a key that happens to be set.
+    unset.extend(keys.iter().map(|k| (*k).to_owned()));
+    Ok((set, unset))
+}
+
+/// Point a program that is about to be started at one sign-in, and take away what would make it
+/// a task's session. It is run for the user, whatever session it was asked from.
+pub(crate) fn as_sign_in(command: &mut std::process::Command, provider: &str, account: &str) -> Result<()> {
+    let (set, unset) = sign_in_env(provider, account)?;
+    for name in unset {
+        command.env_remove(name);
+    }
+    for (name, value) in set {
+        command.env(name, value);
+    }
+    for name in ["ENTOMATICA_TASK", "ENTOMATICA_ATTEMPT", "ENTOMATICA_PROJECT", "CLAUDECODE"] {
+        command.env_remove(name);
+    }
+    Ok(())
+}
+
+/// What a provider's own program is told to sign in or to sign out, read from each program's
+/// `--help` on 2026-12-20 (claude, codex, grok, agy). Claude is given the address a sign-in's
+/// folder is named for, when it is named for one, so that its sign-in page starts with it.
+pub fn signing(provider: &str, out: bool, folder: &str) -> Vec<String> {
+    let mut words: Vec<String> = match (provider, out) {
+        ("claude", false) => vec!["auth", "login"],
+        ("claude", true) => vec!["auth", "logout"],
+        (_, false) => vec!["login"],
+        (_, true) => vec!["logout"],
+    }
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let named_for = Path::new(folder).file_name().and_then(OsStr::to_str).unwrap_or_default();
+    if provider == "claude" && !out && named_for.contains('@') {
+        words.extend(["--email".to_owned(), named_for.to_owned()]);
+    }
+    words
+}
+
+/// What every session the command starts is told about itself, whatever program it runs, so that
+/// the program and the hooks it runs can find the board and name their task.
+pub fn identity(db: &Board, task: u32, attempt: u32) -> Vec<(String, String)> {
+    vec![
+        ("ENTOMATICA_TASK".to_owned(), task.to_string()),
+        ("ENTOMATICA_ATTEMPT".to_owned(), attempt.to_string()),
+        ("ENTOMATICA_PROJECT".to_owned(), forward(&db.project)),
+    ]
+}
+
+/// The environment for a task that runs its own provider: who it is, and which sign-in it uses.
+pub fn environment(db: &Board, task: &Task) -> Result<(Vec<(String, String)>, Vec<String>)> {
+    let mut set = identity(db, task.id, task.attempt);
+    ensure!(
+        task.account.is_empty() || !sign_in(&task.provider).0.is_empty(),
+        "{} has one sign-in for the whole computer. Clear this task's account",
+        task.provider
+    );
+    // A task with an account runs on that account, never on a key that happens to be set.
+    let (signed, unset) = sign_in_env(&task.provider, &task.account)?;
+    set.extend(signed);
+    Ok((set, unset))
+}
+
+/// What to run for this task. `task.attempt` must already be the attempt being started.
+pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
+    ensure!(
+        !task.provider.is_empty(),
+        "Task #{} has no provider. Set one with  entomatica edit {} --provider claude,  or name a program after --",
+        task.id,
+        task.id
+    );
+    ensure!(
+        task.permission.is_empty() || PERMISSIONS.contains(&task.permission.as_str()),
+        "Unknown permission {}. Use one of: {}",
+        task.permission,
+        PERMISSIONS.join(", ")
+    );
+    let (mut env, unset) = environment(db, task)?;
+    // Only Claude registers the `PreToolUse` fence hook that reads `GUARD_ENV`. Non-Claude
+    // providers do not currently enforce it.
+    if task.provider == "claude"
+        && crate::fence::guard_for(
+            &task.permission,
+            db.pref(crate::fence::GUARD_PREF)?.as_deref(),
+        )
+    {
+        env.push((crate::fence::GUARD_ENV.to_owned(), "1".to_owned()));
+    }
+    let prompt = task.prompt.trim();
+    let resume = !task.session.is_empty();
+    let mut args: Vec<String> = Vec::new();
+    let mut session = None;
+    // A first prompt on the command line must not be read as an option or a subcommand.
+    let worded = |text: &str| -> String {
+        if text.contains(char::is_whitespace) {
+            text.to_owned()
+        } else {
+            format!("{text} ")
+        }
+    };
+    let program = match task.provider.as_str() {
+        "claude" => {
+            // The conversation's name is learned from its own start report, so that a start which
+            // never got that far is not resumed later. A new one is given the task's title only
+            // when someone typed it. Otherwise Claude Code titles it, and the task follows.
+            if resume {
+                args.extend(["--resume".into(), task.session.clone()]);
+            } else if task.named {
+                args.extend(["--name".into(), task.title.clone()]);
+            }
+            args.extend([
+                "--settings".into(),
+                claude_settings(db, task, false)?.to_string_lossy().into_owned(),
+            ]);
+            if !task.model.is_empty() {
+                args.extend(["--model".into(), task.model.clone()]);
+            }
+            if !task.effort.is_empty() {
+                args.extend(["--effort".into(), task.effort.clone()]);
+            }
+            if let Some(mode) = claude_permission(&task.permission)? {
+                args.extend(["--permission-mode".into(), mode.into()]);
+            }
+            // A held Claude session has its prompt pasted in by its own start hook, so that no
+            // prompt is cut short by a command line or read as an option.
+            if !prompt.is_empty() && !resume && shown == Shown::Terminal {
+                args.extend(["--".into(), worded(prompt)]);
+            }
+            located("claude")?
+        }
+        "codex" => {
+            // F61, F186: in WSL, when the board says so on Windows. Nothing below changes for
+            // Codex on Windows itself.
+            let wsl = codex_wsl(db.pref(CODEX_WSL_PREF)?.as_deref());
+            let distro = wsl.as_ref().and_then(Option::as_deref);
+            if resume {
+                let recorded = db.fact(task.id, "transcript.path")?;
+                crate::wsl::check_wsl_resumable(recorded.as_deref(), wsl.is_some())?;
+                args.push("resume".into());
+            }
+            if !task.model.is_empty() {
+                args.extend(["-m".into(), task.model.clone()]);
+            }
+            if !task.effort.is_empty() {
+                args.extend([
+                    "-c".into(),
+                    format!("model_reasoning_effort=\"{}\"", toml_escaped(&task.effort)),
+                ]);
+            }
+            if let Some((approval, sandbox)) = codex_limits(&task.permission) {
+                args.extend(["-a".into(), approval.into(), "-s".into(), sandbox.into()]);
+            }
+            // One fixed line for every task, so that Codex asks the user to trust it once. The
+            // task is named by the session's environment, not by the line. Codex in WSL calls
+            // this command by the path WSL knows it by.
+            let mut engine = forward(&engine()?);
+            if wsl.is_some() {
+                engine = crate::wsl::to_wsl(&engine, distro)?;
+            }
+            let cmd = if engine.contains(|c: char| {
+                c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '\'' | '$' | '`' | ';')
+            }) {
+                let quoted = engine.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{quoted}\" hook codex")
+            } else {
+                format!("{engine} hook codex")
+            };
+            let line = toml_escaped(&cmd);
+            for event in [
+                "SessionStart",
+                "UserPromptSubmit",
+                "PostToolUse",
+                "PermissionRequest",
+                "Stop",
+                "Interrupt",
+            ] {
+                args.extend([
+                    "-c".into(),
+                    format!("hooks.{event}=[{{matcher=\"*\",hooks=[{{type=\"command\",command=\"{line}\"}}]}}]"),
+                ]);
+            }
+            if resume {
+                args.extend(["-c".into(), "tui.resume_cwd=\"current\"".into(), task.session.clone()]);
+            }
+            if !prompt.is_empty() && !resume {
+                if wsl.is_some() {
+                    // An attached file is named by the path WSL knows it by.
+                    let mapped = crate::wsl::translate_attachment_text(prompt, distro.unwrap_or_default());
+                    args.extend(["--".into(), worded(&mapped)]);
+                } else {
+                    args.extend(["--".into(), worded(prompt)]);
+                }
+            }
+            match &wsl {
+                Some(distro) => {
+                    let spec = in_wsl(distro.as_deref(), &args)?;
+                    args = spec.args;
+                    // The session's own variables cross into WSL; folders as WSL paths.
+                    let present: std::collections::HashSet<String> = env.iter().map(|(name, _)| name.clone()).collect();
+                    let crossing = crate::wsl::wsl_env(
+                        env::var("WSLENV").ok().as_deref(),
+                        &present,
+                        &["ENTOMATICA_PROJECT", "CODEX_HOME"],
+                        &["ENTOMATICA_TASK", "ENTOMATICA_ATTEMPT"],
+                    );
+                    env.push(("WSLENV".to_owned(), crossing));
+                    spec.program
+                }
+                None => located("codex")?,
+            }
+        }
+        "grok" => {
+            if resume {
+                args.extend(["--resume".into(), task.session.clone()]);
+            } else {
+                let id = uuid()?;
+                args.extend(["--session-id".into(), id.clone()]);
+                session = Some(id);
+            }
+            if !task.model.is_empty() {
+                args.extend(["--model".into(), task.model.clone()]);
+            }
+            if !task.effort.is_empty() {
+                args.extend(["--reasoning-effort".into(), task.effort.clone()]);
+            }
+            let mode = match task.permission.as_str() {
+                "" => None,
+                "ask" => Some("default"),
+                "edits" => Some("acceptEdits"),
+                "auto" => Some("auto"),
+                "plan" => Some("plan"),
+                _ => Some("bypassPermissions"),
+            };
+            if let Some(mode) = mode {
+                args.extend(["--permission-mode".into(), mode.into()]);
+            }
+            if !prompt.is_empty() && !resume {
+                args.extend(["--".into(), worded(prompt)]);
+            }
+            located("grok")?
+        }
+        "antigravity" => {
+            if resume {
+                args.push(format!("--conversation={}", task.session));
+            }
+            if !task.model.is_empty() {
+                args.push(format!("--model={}", task.model));
+            }
+            if !task.effort.is_empty() {
+                args.push(format!("--effort={}", task.effort));
+            }
+            match task.permission.as_str() {
+                "" | "ask" => {}
+                "edits" => args.push("--mode=accept-edits".into()),
+                "auto" => args.push("--mode=auto".into()),
+                "plan" => args.push("--mode=plan".into()),
+                _ => args.push("--dangerously-skip-permissions".into()),
+            }
+            if !prompt.is_empty() && !resume {
+                args.push(format!("--prompt-interactive={prompt}"));
+            }
+            located("antigravity")?
+        }
+        other => bail!(
+            "Unknown provider {other}. Use one of: {}, or name a program after --",
+            PROVIDERS.join(", ")
+        ),
+    };
+    // Windows refuses a command line longer than 32,767 characters.
+    let length: usize = args.iter().map(|a| a.len() + 3).sum();
+    ensure!(
+        length < 30_000,
+        "This prompt is too long for {}'s command line. Start the task with  --place held  so that it is typed in",
+        task.provider
+    );
+    Ok(Plan {
+        program,
+        args,
+        env,
+        unset,
+        session,
+    })
+}

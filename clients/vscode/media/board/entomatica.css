@@ -1,0 +1,92 @@
+/*
+ * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
+ * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
+ *   media/board/entomatica.css
+ * Changed: dropped the .entomatica prefix from .ea-dialog rules so dialogs keep their layout and solid opaque background in classic mode too.
+ */
+/* New board chrome stays outside the layout root so all four views keep their scroll regions. */
+body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe UI", system-ui, sans-serif); }
+.entomatica .ea-lanes-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.entomatica .ea-lanes-head .l-top { margin-left: auto; }
+.entomatica .ea-quota { font-size: 12px; color: var(--muted); }
+.entomatica[data-theme-selection] .vs .fc.on { color: var(--strong); border-color: var(--focus); }
+.entomatica .vs[data-look=table] .tb tr.r.s-needs .tt { color: var(--strong); }
+.entomatica .vs .card[data-status="needs-input"] .d-title { color: var(--strong); }
+@media (min-width: 1150px) {
+  .entomatica .vs[data-look=table] .tb th.c-act { width: 234px; }
+}
+.entomatica .vs .ea-run .warn { color: var(--needs); font-weight: 600; }
+.entomatica #board { top: var(--ea-height); }
+.entomatica .ea-bar {
+  display: flex; align-items: center; gap: 7px; padding: 0 10px; inset: 0 0 auto; height: var(--ea-height);
+  background: var(--editor); border-bottom: 1px solid var(--hair2); box-sizing: border-box; font-size: 13px;
+  white-space: nowrap; overflow-x: auto; scrollbar-width: thin;
+}
+.ea-bar > strong { letter-spacing: -.25px; font-size: 15px; color: var(--strong); }
+.ea-bar > * { flex: none; }
+.ea-bar .ea-counts { color: var(--muted); font-variant-numeric: tabular-nums; }
+.ea-bar .sp, .ea-heading .sp, .ea-dialog .sp { flex: 1; }
+.entomatica .ea-bar select, .ea-dialog input[type=search] {
+  color: var(--fg); background: var(--input); border: 1px solid var(--inb); border-radius: 4px; height: 28px;
+  padding: 2px 6px; font: inherit; width: auto; min-width: 0;
+}
+.entomatica .ea-bar select { max-width: 156px; text-overflow: ellipsis; }
+.ea-dialog {
+  inset: 0; background-color: var(--vscode-editor-background, Canvas); background-image: linear-gradient(var(--raise), var(--raise)); color: var(--fg); padding: 16px; margin: auto; width: min(490px, 95vw);
+  height: fit-content; max-height: 90vh; overflow-y: auto; border: 1px solid var(--hair2); border-radius: 8px; font-size: 14px;
+}
+.ea-dialog::backdrop { background: #0008; }
+.ea-dialog .row, .entomatica .ea-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.ea-dialog .row, .ea-dialog label { margin: 8px 0; }
+.ea-dialog .ea-list { max-height: 34vh; overflow-y: auto; }
+.ea-dialog .ea-list .row { border-bottom: 1px solid var(--hair); padding-bottom: 5px; }
+.ea-dialog h2, .ea-dialog h3 { font-size: 16px; margin: 10px 0; }
+.ea-dialog input[type=search] { width: 100%; }
+.entomatica .vs .ea-fold { display: none; }
+.entomatica .ea-run, .entomatica .ea-reason { padding: 6px 8px; border-left: 3px solid var(--running); background: var(--sec); overflow-wrap: anywhere; }
+.entomatica .ea-reason { border-color: var(--needs); color: var(--needs); margin: 0; }
+.entomatica .ea-heading button[aria-pressed=true] { background: var(--selbg); border-color: var(--focus); }
+.entomatica .ea-heading .muted, .entomatica .ea-label { font-size: 13px; }
+.entomatica .vs .cmp .add { column-gap: 4px; }
+.entomatica .vs .cmp .add > select { border: 1px solid var(--inb); border-radius: 4px; }
+.entomatica .vs .cmp .add > .b-pri { border-radius: 4px; }
+.entomatica .vs .cmp:not(.has-text) .add { opacity: 1; }
+.entomatica .vs .cmp:not(.has-text) .add .b:not(:disabled) { cursor: pointer; }
+.entomatica .vs .s-needs .tt, .entomatica .vs .tile.s-needs .tt, .entomatica .vs .srow.s-needs .tt { color: var(--strong); }
+.entomatica .vs .tile .tt { font-size: 15px; font-weight: 600; line-height: 1.4; }
+.entomatica .vs .srow .tt, .entomatica .vs .ln, .entomatica .vs .d-body { font-size: 14px; line-height: 1.4; }
+.entomatica .vs .tile { gap: 7px; padding: 10px 11px; }
+.entomatica .vs .tile .t-m, .entomatica .vs .age, .entomatica .vs .agent-tag, .entomatica .vs[data-look=lanes] .ctr span { font-size: 13px; }
+.entomatica .vs .ln:is(.warn,.err) > span:last-child, .entomatica .vs .s-review .ln > span:last-child {
+  white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere;
+}
+.entomatica .vs .s-needs .ln.warn { font-weight: 600; }
+.entomatica .vs .ea-changed { color: var(--link); font-size: 12px; font-weight: 600; }
+.entomatica .vs .ea-peek { flex: none; }
+.entomatica .vs .ea-peek:has(.ic) { padding: 2px 5px; }
+.entomatica .vs .ea-strip {
+  display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 6px 0; border-block: 1px solid var(--hair);
+  font-size: 13px; overflow-wrap: anywhere;
+}
+.entomatica .ea-strip details { padding: 3px 6px; }
+.entomatica .ea-strip details[open] { flex-basis: 100%; background: var(--sec); }
+.entomatica .ea-plan:not(:empty) { padding: 7px 9px; margin: 6px 0; border-left: 3px solid var(--review); background: var(--editor); }
+.entomatica .ea-plan .warn { color: var(--needs); }
+.entomatica .ea-strip summary { cursor: pointer; font-weight: 600; color: var(--link); }
+.entomatica .vs .ea-strip .b { height: auto; white-space: normal; min-height: 26px; }
+.entomatica .vs :is(.ea-strip, .ea-run) p { margin: 5px 0; }
+.entomatica .vs :is(button, select, textarea, summary, [tabindex]):focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.entomatica .vs .ea-preview.ea-above { bottom: auto; top: 44px; }
+.entomatica .vs .ea-preview { position: fixed; bottom: 8px; left: 8px; right: 8px; max-width: 64ch; padding: 8px 12px; z-index: 30; white-space: normal;
+  border: 1px solid var(--focus); background: var(--raise); color: var(--strong); border-radius: 5px; pointer-events: none; overflow-wrap: anywhere; }
+@media (max-width: 870px) { .ea-bar .ea-counts { display: none; } }
+@media (max-width: 650px) {
+  .entomatica .ea-bar { padding-inline: 5px; gap: 4px; }
+  .entomatica .ea-bar > strong, .entomatica .ea-bar .sp { display: none; }
+  .entomatica .ea-bar select { flex: 1 1 90px; max-width: none; }
+  .entomatica .ea-bar .b { padding-inline: 5px; }
+  .entomatica .vs[data-look=lanes] .ctr span { font-size: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .entomatica .vs .spin, .entomatica .vs .tile, .entomatica .vs .srow { animation: none; transition: none; }
+}

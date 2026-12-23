@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Entomatica board harness</title>
+<script src="../media/board/manifest.js"></script>
+<script>
+// Stands in for the editor so the board page can be looked at in a browser. It answers the page's
+// "ready" with the lines the command would send for a sample board, and runs nothing. In the address:
+//   ?mode=board|empty|off|nocli|nofolder|error   ?theme=dark|light|hc
+//   ?layout=lanes|inbox|focus|table|orbit|tracks|edition|deck   ?palette=harbour|vivid|soft|colorblind|mono|editor|...
+//   ?open=ID (a card)   ?compose=1   ?untrusted=1   ?tasks=0   ?snoozed=1 (#13 snoozed out of Review)   ?preset=everyday
+//   ?stale=1 (#2 a working session the command marked Quiet, which has reported nothing for 25 minutes)
+//   ?state=quiet (the board filtered to Stale, as Filters > state would; with ?stale=1 only #2 is left)
+//   ?title=Rename+the+settings+page+links (with ?compose=1: a title in the New task form, which
+//     looks like #7 Rename the settings page, so the line under the title names it)
+//   ?refine=revision|questions|unchanged|failed (what Refine draft gives, with ?command=0.12.0 or later)
+//   ?newer=0.6.4 (a newer sidebar is installed beside the one this window runs)
+//   ?horizon=1 (the setting Long Horizon is on: its button in the strip and on New task, and a sample
+//     test case for any draft; Queue question and Save local check are answered as saved)
+//   ?command=0.18.0 (#24, #25 and #26 kept in Running by work their turns left running, with the
+//     figures that tick each second; #27 an ordinary running task beside them; with 0.17.0 the same
+//     three are in Review, as that command sent them)
+//   ?command=0.17.0 (#21 holds a grant of delegation, with its chip; #22 and #23 were opened under it;
+//     an open card shows its Delegation row and fold)   ?delegate=ID (the delegation form open on that
+//     task)   ?fold=1 (the open card's Delegation fold opened)
+//   ?command=0.16.0 (#20 queued with a start scheduled after a reset, and Cancel schedule; #7's card says
+//     what its sessions moved; Claude's own weekly window runs out before its reset; Daily usage in
+//     Accounts)   ?accounts=1 (Accounts open once the page is drawn)   ?daily=1 (and Daily usage opened)
+//   ?command=0.15.0 (#19 running in Codex's panel, with Open panel, Stop and a box for a line; New task
+//     offers Codex's panel for a Codex task)   ?codex=connected|restart|off|missing (whether Codex's
+//     panel in this window runs through entomatica-codex, as the editor would say; connected by default)
+//   ?command=0.14.0 (Stop on #2, running in a terminal of this window; Rename in a running task's menu;
+//     Mark done… in the menu of a queued task such as #6 and a failed one such as #8)
+//   ?command=0.13.0 (#17 running in Antigravity's panel, #18 waiting for an editor to open it there)
+//   ?command=0.9.0 (delivery to the main folder: the board's setting, #1 delivered and #7 refused)
+//   ?command=0.5.0 (before sign-ins and how much of each one's allowance is used)
+//   ?command=0.4.0 (before handoff docs, Continue, open to-dos and the timeline, saved prompts and model lists too)
+//   ?command=0.3.0 (before Finish and checks too)
+const query = new URLSearchParams(location.search);
+const command = query.get('command') || '0.6.0';
+// The board page has a commandAtLeast of its own, so this one has another name.
+const harnessAtLeast = (least) => { const [a, b] = [command, least].map((v) => v.split('.').map(Number)); return a[0] - b[0] || a[1] - b[1] || a[2] - b[2]; };
+const theme = ['light', 'hc'].includes(query.get('theme')) ? query.get('theme') : 'dark';
+let mode = query.get('mode') || 'board';
+for (const href of BOARD_FILES.styles) document.write('<link rel="stylesheet" href="../media/' + href + '">');
+const editor = theme === 'light'
+  ? { foreground: '#3b3b3b', 'editor-foreground': '#1f1f1f', 'editor-background': '#ffffff', 'sideBar-background': '#f8f8f8', descriptionForeground: '#6b6b6b', disabledForeground: '#9a9a9a',
+      'input-background': '#ffffff', 'input-foreground': '#3b3b3b', 'input-border': '#cecece', 'button-background': '#005fb8', 'button-foreground': '#ffffff', 'button-hoverBackground': '#0258a8',
+      'button-secondaryBackground': '#e5e5e5', 'button-secondaryForeground': '#3b3b3b', 'button-secondaryHoverBackground': '#cccccc', focusBorder: '#005fb8', 'textLink-foreground': '#005fb8',
+      errorForeground: '#cf222e', 'editorWidget-background': '#f8f8f8', 'widget-border': '#e5e5e5', 'panel-border': '#e5e5e5', 'charts-blue': '#1a85ff', 'charts-orange': '#d18616',
+      'charts-green': '#388a34', 'charts-yellow': '#bf8803', 'textCodeBlock-background': '#f2f2f2', 'menu-background': '#ffffff', 'menu-foreground': '#1f1f1f', 'menu-border': '#cecece',
+      'menu-selectionBackground': '#005fb8', 'menu-selectionForeground': '#ffffff', 'toolbar-hoverBackground': 'rgba(184,184,184,.31)', 'editor-selectionBackground': '#add6ff', 'widget-shadow': 'rgba(0,0,0,.16)' }
+  : { foreground: '#cccccc', 'editor-foreground': '#d4d4d4', 'editor-background': '#1f1f1f', 'sideBar-background': '#181818', descriptionForeground: '#9d9d9d', disabledForeground: '#6e6e6e',
+      'input-background': '#313131', 'input-foreground': '#cccccc', 'input-border': '#3c3c3c', 'button-background': '#0078d4', 'button-foreground': '#ffffff', 'button-hoverBackground': '#026ec1',
+      'button-secondaryBackground': '#313131', 'button-secondaryForeground': '#cccccc', 'button-secondaryHoverBackground': '#3c3c3c', focusBorder: '#0078d4', 'textLink-foreground': '#4daafc',
+      errorForeground: '#f85149', 'editorWidget-background': '#202020', 'widget-border': '#313131', 'panel-border': '#2b2b2b', 'charts-blue': '#3794ff', 'charts-orange': '#d18616',
+      'charts-green': '#89d185', 'charts-yellow': '#cca700', 'textCodeBlock-background': '#2b2b2b', 'menu-background': '#1f1f1f', 'menu-foreground': '#cccccc', 'menu-border': '#454545',
+      'menu-selectionBackground': '#0078d4', 'menu-selectionForeground': '#ffffff', 'toolbar-hoverBackground': 'rgba(90,93,94,.31)', 'editor-selectionBackground': '#264f78', 'widget-shadow': 'rgba(0,0,0,.36)' };
+Object.assign(editor, { 'font-family': '"Segoe UI", system-ui, sans-serif', 'font-size': '13px', 'editor-font-family': 'Consolas, "Cascadia Mono", monospace' });
+if (theme === 'hc') Object.assign(editor, { 'editor-background': '#000000', 'sideBar-background': '#000000', contrastBorder: '#6fc3df', contrastActiveBorder: '#f38518', foreground: '#ffffff', 'editor-foreground': '#ffffff' });
+for (const [name, value] of Object.entries(editor)) document.documentElement.style.setProperty('--vscode-' + name, value);
+document.documentElement.style.background = editor['editor-background'];
+
+const now = Math.floor(Date.now() / 1000);
+// The command's own lanes, as src/board.rs sorts them.
+const group = (state, attention) =>
+  ['interrupted', 'failed'].includes(state) ? 'needs-input'
+  : ['starting', 'running'].includes(state) ? (attention === 'asked' ? 'needs-input' : attention === 'idle' ? 'review' : 'running')
+  : ['review', 'done'].includes(state) ? state : 'queued';
+const task = (id, title, state, extra) => {
+  const made = Object.assign({ id, title, isolated: false, state, attempt: state === 'queued' ? 0 : 1, open_todos: 0, pid: null, exit_code: null, updated: now - id * 380, created: now - 9000 - id * 600, prompt: '', provider: '', model: '',
+    effort: '', account: '', permission: '', place: 'terminal', parent: null, session: '', attention: '', line: '', stopped: false, held: false, ticket: false, unread: 0,
+    began: null, turned: null, flag: '', needs: [], ready: true, checks: '', has_checks: false }, extra);
+  made.group = group(made.state, made.attention);
+  return made;
+};
+const tasks = query.get('tasks') === '0' ? [] : [
+  task(1, 'Review the navigation changes', 'running', { isolated: true, pid: 18244, provider: 'claude', model: 'fable', effort: 'high', place: 'held', held: true, attention: 'working', session: '6b1f0c2e-77aa-4d10-9a51-0c9be41d2f07',
+    prompt: 'Review the navigation changes on this branch.\nRead src/nav.ts and the two tests that cover it, then say what is risky.', line: 'Reading src/nav.ts and the two tests that cover it' }),
+  task(2, 'Tidy the release notes', 'running', { pid: 20112 }),
+  task(3, 'Choose the column type', 'running', { provider: 'codex', model: 'gpt-6.2-sol', place: 'held', held: true, attention: 'asked', pid: 7711, turned: now - 1260, prompt: 'Add the new column to the bookings table.', line: 'Should the new column allow empty values? 1. Yes  2. No' }),
+  task(4, 'Port the Inbox layout', 'starting', { isolated: true, provider: 'claude', place: 'panel', ticket: true, prompt: 'Port the Inbox layout to the new page.' }),
+  task(5, 'Check the Linux build', 'queued', { provider: 'grok', prompt: 'Build on Linux and report what fails.', unread: 1, needs: [7], ready: false }),
+  task(6, 'Sort the issue labels', 'queued'),
+  task(7, 'Rename the settings page', 'review', { exit_code: 0, attempt: 2, provider: 'claude', model: 'opus', account: 'work', isolated: true, checks: 'failed', has_checks: true, open_todos: 2, prompt: 'Rename the settings page and fix its links.', line: 'Renamed the page and its three links. The old address redirects.' }),
+  task(8, 'Update the dependency list', 'failed', { exit_code: 2, provider: 'claude', flag: 'limited', line: 'Claude stopped at the weekly limit: resets Dec 23, 8pm (America/Vancouver)' }),
+  task(9, 'Draft the migration notes', 'interrupted', { pid: 9120 }),
+  task(10, 'Fix the worktree path on Windows', 'done', { exit_code: 0, provider: 'claude', line: 'Paths over 260 characters are shortened.' }),
+  task(11, 'First smoke check', 'done', { exit_code: 0 }),
+  task(12, 'Read the two nav tests', 'running', { parent: 1, provider: 'claude', model: 'haiku', place: 'held', held: true, attention: 'working', pid: 18301, line: 'Running the nav tests', permission: 'bypass', flag: 'repeating' }),
+  task(13, 'List every renamed link', 'review', { parent: 7, provider: 'codex', exit_code: 0, line: 'Found three links. All updated.' }),
+  task(14, 'Summarize the review', 'running', { parent: 1, provider: 'claude', place: 'held', held: true, attention: 'idle', pid: 18390, line: 'The change is safe. One test is missing for the empty menu.' }),
+  task(15, 'Refresh the price table', 'failed', { exit_code: 1, provider: 'codex', flag: 'billing', line: 'Your workspace is out of credits. Add a payment method to continue.' }),
+  task(16, 'Finish the nav review', 'queued', { attempt: 1, provider: 'claude', account: 'work', prompt: 'Review the navigation changes and list what is risky.', line: 'Half done: nav.ts read, tests not run yet.' }),
+];
+// With a 0.9.0 command: new worktree tasks are delivered every 2 turns; #1 (every 3) was delivered, #7 was refused.
+const sampleDelivering = harnessAtLeast('0.9.0') >= 0;
+if (sampleDelivering && tasks.length) {
+  Object.assign(tasks[0], { deliver: 3, delivery_due: false, delivery: { at: now - 900, ok: true, sha: '4c76514', files: 3, committed: false, skipped: [], text: 'In the main folder at 4c76514: 3 files' } });
+  Object.assign(tasks.find((t) => t.id === 7), { deliver: 2, delivery_due: false,
+    delivery: { at: now - 400, ok: false, sha: '', files: 0, committed: false, skipped: [], text: 'Not delivered: the main folder has changes of its own to src/settings.ts' } });
+}
+// ?stale=1: #2 is a Claude session at work that the command marked Quiet, last heard 25 minutes ago,
+// so its card shows Stale with its age, and its live line counts from then.
+if (query.get('stale') && tasks.length) {
+  Object.assign(tasks.find((t) => t.id === 2), { provider: 'claude', model: 'opus', place: 'held', held: true, attention: 'working', began: now - 3600, updated: now - 25 * 60,
+    flag: 'quiet', line: 'Running the full test suite', session: '0e5d2a77-1c3b-4f6e-9a08-5b7d3c2e1f40' });
+}
+// With a 0.13.0 command: #17 runs in Antigravity's panel (its card says so, offers Open panel, Stop
+// and a box to send a line), and #18 waits for an editor to open it there (Start and Take back).
+if (harnessAtLeast('0.13.0') >= 0 && tasks.length) {
+  tasks.push(task(17, 'Try the Antigravity panel', 'running', { isolated: true, provider: 'antigravity', model: 'neon', effort: 'high', place: 'panel', attention: 'working', pid: 30411,
+    session: '3f9c1a52-8e04-4b7d-a6c2-0d5e9b71c3aa', prompt: 'List the routes the settings page links to.', line: 'Working in Antigravity\u2019s panel' }));
+  tasks.push(task(18, 'Read the router in the panel', 'starting', { provider: 'antigravity', place: 'panel', ticket: true, prompt: 'Read src/router.ts and say what it does.' }));
+}
+// With a 0.15.0 command: #19 runs in Codex's panel, owned for the board by `entomatica panel ID --window`.
+const codexPanel = harnessAtLeast('0.15.0') >= 0 ? query.get('codex') || 'connected' : '';
+if (codexPanel && tasks.length) {
+  tasks.push(task(19, 'Try the Codex panel', 'running', { provider: 'codex', model: 'gpt-6.2-sol', permission: 'edits', place: 'panel', attention: 'working', pid: 30877,
+    session: '019b3c2e-5a71-7d40-9e8f-2c6b1d0a4f93', prompt: 'Find where the settings page is linked from.', line: 'Working in Codex\u2019s panel' }));
+}
+// With a 0.16.0 command: #20 is scheduled to start after the reset of its sign-in's most-used
+// window, #7's sessions moved its sign-in's windows, and Claude's own weekly window runs out before
+// its reset at the present rate. Daily usage answers with two days.
+const sampleScheduling = harnessAtLeast('0.16.0') >= 0;
+if (sampleScheduling && tasks.length) {
+  const at = now + 2 * 3600 - (now % 60);
+  tasks.push(task(20, 'Run the nightly checks', 'queued', { provider: 'claude', model: 'opus', prompt: 'Run every check and list what fails.',
+    schedule: { at, how: 'after-reset', provider: 'claude', account: '', dir: '', called: 'claude\u2019s own sign-in', window: '5-hour', why: 'the reset of its most-used window, 5-hour', made: now - 600, due: false } }));
+  Object.assign(tasks.find((t) => t.id === 7), { usage: { runs: 2, unknown: 0, open: false, windows: [{ window: '5-hour', minutes: 300, points: 4, measured: 2, reset: 0, unknown: 0 }, { window: 'weekly', minutes: 10080, points: 1, measured: 2, reset: 0, unknown: 0 }] } });
+}
+// With a 0.17.0 command: #21 holds a grant of delegation (2 of 4 open, 2 of 100 opened, 1 of 3
+// running, 2 of 4 levels deep); its session opened #22, whose session opened #23 under #21's grant.
+// The feed holds their delegation events, and `show 21 --json` answers with #21's record.
+const sampleDelegating = harnessAtLeast('0.17.0') >= 0;
+const sampleDelegationLog = {};
+const delegationEvents = [];
+if (sampleDelegating && tasks.length) {
+  tasks.push(task(21, 'Lead the install docs rewrite', 'running', { provider: 'claude', model: 'opus', place: 'held', held: true, attention: 'working', pid: 31020, permission: 'edits',
+    prompt: 'Rewrite the install docs. Open a task for each page, and close each one once its work is in.', line: 'Waiting for #22 to end its turn',
+    delegation: { open: 4, total: 100, depth: 4, running: 3, since: now - 3000, used: { open: 2, total: 2, running: 1, depth: 2 } } }));
+  tasks.push(task(22, 'Rewrite the install page', 'running', { parent: 21, opened_by: 21, delegated_under: 21, provider: 'claude', model: 'sonnet', place: 'held', held: true, attention: 'working', pid: 31088, permission: 'edits',
+    prompt: 'Rewrite docs/install.md for the new installer.', line: 'Editing docs/install.md' }));
+  tasks.push(task(23, 'Check the install links', 'queued', { parent: 22, opened_by: 22, delegated_under: 21, provider: 'claude', model: 'haiku', permission: 'edits', prompt: 'Check every link in docs/install.md.' }));
+  const line = (back, task, by, about, text) => {
+    (sampleDelegationLog[task] = sampleDelegationLog[task] || []).push({ at: now - back, by, task: about, text });
+    delegationEvents.push({ task, at: now - back, kind: 'delegation', data: JSON.stringify({ by, task: about, text }) });
+  };
+  line(3000, 21, null, 21, 'Delegation allowed by you: 4 open at once, 100 in all, 4 levels deep, 3 running at once');
+  line(2900, 21, 21, 22, 'Opened #22 "Rewrite the install page" under its delegation');
+  line(2900, 22, 21, 22, 'Opened by #21 under its delegation');
+  line(2880, 21, 21, 22, 'Started #22, held');
+  line(2880, 22, 21, 22, 'Started by #21 under its delegation, held');
+  line(1200, 22, 22, 23, 'Opened #23 "Check the install links" under #21\'s delegation');
+  line(1200, 23, 22, 23, 'Opened by #22 under #21\'s delegation');
+  line(600, 21, null, 21, 'Delegation limits changed by you: 4 open at once, 100 in all, 4 levels deep, 3 running at once');
+}
+// With a 0.18.0 command: #24, #25 and #26 ended their turns with work still running and are kept in
+// Running with `background`: #24 on two commands and a sub-agent, with output; #25 on a sub-agent
+// alone; #26 on a command whose output was not found. #27 is an ordinary running task beside them.
+// With 0.17.0 the same tasks come as that command sent them: the three turns ended, in Review.
+const sampleHolding = harnessAtLeast('0.17.0') >= 0, sampleHeld = harnessAtLeast('0.18.0') >= 0;
+const holdEvents = [];
+if (sampleHolding && tasks.length) {
+  const held = (id, title, since, background, reply, extra) => {
+    const waits = background.waits;
+    tasks.push(task(id, title, 'running', { provider: 'claude', model: 'opus', place: 'held', held: true, pid: 32000 + id, updated: since, began: since - 1800, turned: since,
+      session: `7a1e2c3d-0000-4000-8000-00000000000${id - 20}`, prompt: title + '.', ...extra,
+      ...(sampleHeld ? { attention: 'background', line: waits, background } : { attention: 'idle', line: reply }) }));
+  };
+  held(24, 'Run the dev server and watch the tests', now - 252, { since: now - 252, until: null, commands: 2, output: now - 3, agents_open: 1, agents_started: 3, agents_stopped: 2, agents_heard: now - 10,
+    waits: 'Waiting on 2 background commands and 1 sub-agent' }, 'Started the dev server and the test watcher; one sub-agent still checks the routes.');
+  held(25, 'Audit the docs with sub-agents', now - 600, { since: now - 600, until: null, commands: 0, output: null, agents_open: 1, agents_started: 1, agents_stopped: 0, agents_heard: now - 40,
+    waits: 'Waiting on 1 sub-agent' }, 'One sub-agent reads the docs folder.');
+  held(26, 'Build the release bundle', now - 130, { since: now - 130, until: now - 130 + 3600, commands: 1, output: null, agents_open: 0, agents_started: 0, agents_stopped: 0, agents_heard: null,
+    waits: 'Waiting on 1 background command' }, 'The bundle build runs in the background.');
+  tasks.push(task(27, 'Rename the theme tokens', 'running', { provider: 'claude', model: 'opus', place: 'held', held: true, attention: 'working', pid: 32027, updated: now - 20,
+    prompt: 'Rename the theme tokens.', line: 'Editing src/theme.ts' }));
+  if (sampleHeld) {
+    const ev = (task, back, kind, data) => holdEvents.push({ task, at: now - back, kind, data });
+    ev(24, 1500, 'attention', 'background'); ev(24, 1500, 'background', 'held: Waiting on 1 background command');
+    ev(24, 1200, 'background', 'ended: a new turn began'); ev(24, 1200, 'attention', 'working');
+    ev(24, 252, 'attention', 'background'); ev(24, 252, 'background', 'held: Waiting on 2 background commands and 1 sub-agent');
+    ev(25, 600, 'attention', 'background'); ev(25, 600, 'background', 'held: Waiting on 1 sub-agent');
+    ev(26, 2400, 'attention', 'background'); ev(26, 2400, 'background', 'held: Waiting on 1 background command');
+    ev(26, 600, 'background', 'ended: its background command wrote nothing for 30 minutes'); ev(26, 600, 'attention', 'idle');
+    ev(26, 130, 'attention', 'background'); ev(26, 130, 'background', 'held: Waiting on 1 background command');
+  } else for (const id of [24, 25, 26]) holdEvents.push({ task: id, at: tasks.find((t) => t.id === id).updated, kind: 'attention', data: 'idle' });
+}
+const day = (back) => { const d = new Date((now - back * 86400) * 1000); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const sampleDaily = { from: day(13), note: 'Account points moved while tasks ran; concurrent sessions on the same sign-in share its windows.', days: [
+  { day: day(0), sign_ins: [{ provider: 'claude', dir: '', called: 'claude\u2019s own sign-in', windows: [{ window: '5-hour', minutes: 300, points: 4, measured: 3, reset: 0, unknown: 0 }, { window: 'weekly', minutes: 10080, points: 3, measured: 3, reset: 0, unknown: 0 }],
+    runs: 3, unknown: 1, concurrent: true, crossed_midnight: false, tasks: [
+      { id: 7, title: 'Rename the settings page', deleted: false, windows: [{ window: '5-hour', minutes: 300, points: 4, measured: 2, reset: 0, unknown: 0 }, { window: 'weekly', minutes: 10080, points: 1, measured: 2, reset: 0, unknown: 0 }], runs: 2, unknown: 0, concurrent: true, crossed_midnight: false },
+      { id: 22, title: 'An old experiment', deleted: true, windows: [], runs: 1, unknown: 1, concurrent: false, crossed_midnight: false }] }] },
+  { day: day(1), sign_ins: [{ provider: 'codex', dir: '', called: 'codex\u2019s own sign-in', windows: [{ window: '5-hour', minutes: 300, points: null, measured: 0, reset: 1, unknown: 0 }],
+    runs: 1, unknown: 0, concurrent: false, crossed_midnight: true, tasks: [{ id: 13, title: 'List every renamed link', deleted: false, windows: [{ window: '5-hour', minutes: 300, points: null, measured: 0, reset: 1, unknown: 0 }], runs: 1, unknown: 0, concurrent: false, crossed_midnight: true }] }] }] };
+const board = { version: 1, limit: 6, occupied: tasks.filter((t) => ['starting', 'running'].includes(t.state)).length, tasks, ...(sampleDelivering ? { deliver: 2 } : {}) };
+let eventId = 0;
+const events = tasks.flatMap((t) => {
+  const made = [{ kind: 'added', data: '', back: 5400 }];
+  if (t.state !== 'queued') made.push({ kind: 'state', data: 'starting', back: 3300 }, { kind: 'state', data: 'running', back: 3280 });
+  if (t.provider && t.state !== 'queued') made.push({ kind: 'hook', data: JSON.stringify({ event: 'UserPromptSubmit' }), back: 3200 }, { kind: 'hook', data: JSON.stringify({ event: 'PostToolUse', tool: 'Read' }), back: 2600 },
+    { kind: 'hook', data: JSON.stringify({ event: 'PostToolUse', tool: 'Bash' }), back: 1500 });
+  if (t.attention === 'asked') made.push({ kind: 'attention', data: 'asked', back: 240 });
+  if (['review', 'done', 'failed'].includes(t.state)) made.push({ kind: 'exit', data: String(t.exit_code ?? ''), back: 700 }, { kind: 'state', data: t.state === 'done' ? 'review' : t.state, back: 690 });
+  if (t.state === 'done') made.push({ kind: 'state', data: 'done', back: 300 });
+  // A git command the board refused #7's session in the project's own folder.
+  if (t.id === 7) made.push({ kind: 'fence', back: 1700, data: JSON.stringify({ refused: 'git -C C:/work/site reset --hard origin/main && git push --force origin main --no-verify',
+    why: 'A session in a task\u2019s own worktree may change the project\u2019s own folder only by a fast-forward merge.' }) });
+  return made.map((e) => ({ id: ++eventId, task: t.id, at: t.updated - e.back, kind: e.kind, data: e.data }));
+}).concat(delegationEvents, holdEvents).sort((a, b) => a.at - b.at).map((e, i) => ({ ...e, id: i + 1 }));
+let look = { palette: query.get('palette') || 'harbour', layout: query.get('layout') || 'lanes', ...(query.get('preset') ? { preset: query.get('preset') } : {}) };
+const prefs = { 'ui.pins': '[7]' };
+if (query.get('snoozed') && tasks.length) prefs['ui.snooze'] = JSON.stringify({ 13: { until: (now + 4 * 3600) * 1000, updated: tasks.find((t) => t.id === 13).updated * 1000 } });
+// With a 0.5.0 command: saved prompts, and the models Claude and Codex listed. Grok has not been asked.
+const sampleHanding = harnessAtLeast('0.5.0') >= 0;
+const samplePrompts = [
+  { id: 'review-it', name: 'Review it', description: 'Ask for a careful review of what the words name', prompt: 'Review {{subject}} and say what is risky.', enabled: true, context: 'tasks' },
+  { id: 'explain', name: 'Explain', description: '', prompt: 'Explain {{subject}} in plain words.', enabled: true, context: 'workspace' },
+  { id: 'old-plan', name: 'Old plan', description: 'Switched off', prompt: 'Plan {{subject}}.', enabled: false, context: 'none' },
+];
+const sampleChoice = (value, id, label, efforts, extra) => ({ value, id, label, efforts, default: false, hidden: false, ...extra });
+let sampleModels = {
+  claude: { at: now - 7200, choices: [sampleChoice('fable', 'claude-fable-5-2', 'Fable', ['low', 'medium', 'high', 'max']), sampleChoice('opus', 'claude-opus-5-5', 'Opus', ['low', 'medium', 'high', 'xhigh', 'max'], { default: true }),
+    sampleChoice('sonnet', 'claude-sonnet-5-5', 'Sonnet', ['low', 'medium', 'high']), sampleChoice('haiku', 'claude-haiku-5-5', 'Haiku', [], { hidden: true })] },
+  codex: { at: now - 86400 * 2, choices: [sampleChoice('gpt-6.2-sol', 'gpt-6.2-sol', 'GPT-6.2 Sol', ['low', 'medium', 'high', 'xhigh'], { default: true }), sampleChoice('gpt-6.2-mini', 'gpt-6.2-mini', 'GPT-6.2 Mini', ['low', 'medium'])] },
+  grok: { at: 0, choices: [] },
+  antigravity: { at: 0, choices: [] },
+};
+const accounts = [{ name: 'work', provider: 'claude', dir: 'C:/Users/sample/.claude-work' }, { name: 'home', provider: 'claude', dir: 'C:/Users/sample/.claude-home' },
+  { name: 'personal', provider: 'codex', dir: '' }, { name: 'lab', provider: 'grok', dir: '' }];
+// With a 0.6.0 command: every sign-in and what its own program said, and the sign-ins seen at a
+// limit. Claude's own sign-in has three windows; work is at its 5-hour limit; nobody is signed in on
+// home; Antigravity has two groups.
+const sampleUsage = [
+  { provider: 'claude', dir: '', accounts: [], default: true, signed_in: true, email: 'you@example.com', plan: 'Max', at: now - 240, asked: now - 240,
+    windows: [{ minutes: 300, used: 12, resets: now + 3 * 3600 }, { minutes: 10080, used: 90, resets: now + 2 * 86400 + 5 * 3600 }, { minutes: 10080, used: 30, of: 'Fable', resets: now + 2 * 86400 + 5 * 3600 }] },
+  { provider: 'claude', dir: 'C:/Users/sample/.claude-work', accounts: ['work'], default: false, signed_in: true, email: 'work@example.com', plan: 'Pro', at: now - 240, asked: now - 240,
+    windows: [{ minutes: 300, used: 100, resets: now + 2 * 3600 + 1500 }, { minutes: 10080, used: 71, resets: now + 4 * 86400 }] },
+  { provider: 'claude', dir: 'C:/Users/sample/.claude-home', accounts: ['home'], default: false, signed_in: false, email: '', plan: '', at: 0, asked: now - 240, windows: [] },
+  { provider: 'codex', dir: '', accounts: ['personal'], default: true, signed_in: true, email: 'you@example.com', plan: 'Plus', at: now - 2400, asked: now - 2400,
+    windows: [{ minutes: 300, used: 23, resets: now + 4 * 3600 }, { minutes: 10080, used: 41, resets: now + 5 * 86400 }] },
+  { provider: 'grok', dir: '', accounts: ['lab'], default: true, signed_in: true, email: 'you@example.com', plan: 'SuperGrok', at: now - 240, asked: now - 240,
+    windows: [{ minutes: 10080, used: 58, resets: now + 3 * 86400 }] },
+  { provider: 'antigravity', dir: '', accounts: [], default: true, signed_in: true, email: 'you@example.com', plan: '', at: now - 240, asked: now - 240,
+    windows: [{ minutes: 10080, used: 35, of: 'Gemini', resets: now + 6 * 86400 }, { minutes: 300, used: 78, of: 'Claude and GPT', resets: now + 3600 }],
+    error: '' },
+];
+const sampleLimits = [{ provider: 'claude', dir: 'C:/Users/sample/.claude-work', accounts: ['work'], default: false, text: 'Claude stopped at the 5-hour limit', at: now - 3100, task: 8, project: 'C:/work/site' }];
+const sampleSignIns = harnessAtLeast('0.6.0') >= 0;
+// With a 0.16.0 command the command says when a window runs out at the present rate.
+if (sampleScheduling) Object.assign(sampleUsage[0].windows[1], { runs_out: now + 26 * 3600, rate: 0.4 });
+// What the command would say about an open card, and about what a worktree task changed.
+const hhmm = (at) => new Date(at * 1000).toTimeString().slice(0, 5);
+const step = (back, text, n = 1) => ({ at: now - back, time: hhmm(now - back), text, n });
+const sampleDetail = (id) => ({ type: 'detail', id,
+  timeline: id === 7 ? [step(5200, 'Prompt sent'), step(5100, 'Read ×14', 14), step(4700, 'Edit ×5', 5), step(4300, 'Turn ended'), step(2400, 'Prompt sent'),
+    step(2000, 'Edit'), step(1500, 'Bash: npm test -- nav failed'), step(900, 'Turn ended with 2 open to-dos')] : id === 16 ? [step(4000, 'Prompt sent'), step(3600, 'Read ×3', 3), step(3000, 'Stopped by you')] : [],
+  handoff: id === 7 ? 'C:/work/site/docs/handoffs/2026-12-19-settings-rename.md' : null,
+  continued: id === 16 ? { attempt: 2, mode: 'switch', handoff: 'C:/work/site/docs/handoffs/2026-12-19-nav-review.md', at: now - 120, from: { provider: 'claude', account: 'work' } } : null,
+  turns: id === 7 ? [
+    { id: 1, attempt: 1, at: now - 5200, prompt: 'Rename the settings page and fix its links.', reply: 'Renamed src/pages/settings.tsx to preferences.tsx and updated the router. Two links still point at the old address.', replied: now - 4300 },
+    { id: 2, attempt: 2, at: now - 2400, prompt: 'Fix the two links that still point at the old address, and add a redirect.', reply: 'Renamed the page and its three links. The old address redirects.', replied: now - 900 },
+  ] : [],
+  activity: id === 7 ? { tools: { Read: 14, Edit: 6, Bash: 5, Grep: 3 }, failed: 1, files: ['C:/work/site/src/pages/preferences.tsx', 'C:/work/site/src/router.ts', 'C:/work/site/src/nav.ts'], agents: 1, agentsEnded: 1, prompts: 2, same: 1 } : null,
+  todos: id === 7 ? [{ content: 'Rename the page file', status: 'completed' }, { content: 'Update the three links', status: 'completed' }, { content: 'Add the redirect test', status: 'in_progress' }, { content: 'Tell the docs team', status: 'pending' }] : null,
+  limit: id === 8 ? { text: 'Claude stopped at the weekly limit: resets Dec 23, 8pm (America/Vancouver)', at: now - 3100 }
+    : id === 15 ? { text: 'Your workspace is out of credits. Add a payment method to continue.', at: now - 2000, kind: 'billing' } : null,
+  // #7 asked for "opus", which was Claude Opus 5.5 in the list kept when it started.
+  ran: id === 7 ? { name: 'opus', id: 'claude-opus-5-5', attempt: 2, note: 'opus was taken as claude-opus-5-5, the newest Opus in the list Claude gave 2 h ago.' } : null,
+  checks: id === 7 ? ['npm run lint', 'npm test -- nav'] : null,
+  results: id === 7 ? { at: now - 600, passed: false, of: 2, rev: '4c76514', uncommitted: true, ran: [{ command: 'npm run lint', code: 0, ok: true, seconds: 4.2, tail: '' },
+    { command: 'npm test -- nav', code: 1, ok: false, seconds: 11.8, tail: 'FAIL  test/nav.test.ts > redirects the old settings address\n  AssertionError: expected 404 to be 301\n\n Test Files  1 failed | 3 passed (4)' }] } : null,
+  finish: id === 7 ? { ok: false, at: now - 590, stage: 'running the checks', text: 'Finish stopped while running the checks: A check failed. The project folder was not touched. Its output is above and in  entomatica show 7\nAlready done: committed 3 files on entomatica/7; merged main into entomatica/7.' } : null });
+const sampleChanges = (id) => ({ type: 'changes', id, error: '', changes: { id, isolated: true, branch: 'entomatica/' + id, onto: 'main', has_branch: true, has_folder: true, ahead: 4, behind: 0, total: 3,
+  files: [{ path: 'src/pages/preferences.tsx', state: 'A', added: 212, removed: 0 }, { path: 'src/pages/settings.tsx', state: 'D', added: 0, removed: 208 }, { path: 'src/router.ts', state: 'M', added: 9, removed: 4 }],
+  loose: [{ state: '??', path: 'notes.txt' }] } });
+// ?refine=revision|questions|unchanged|failed: what a first round of Refine draft gives. A second
+// round, with answers, comes back revised.
+const sampleRefine = (message, pick) => {
+  const how = message.answers ? 'revision' : ['revision', 'questions', 'unchanged', 'failed'].includes(query.get('refine')) ? query.get('refine') : 'revision';
+  if (how === 'failed') return { type: 'refineFailed', id: message.id, why: 'It ended with exit code 1.' };
+  const handoff = /^\s*<!-- handoff:/.test(message.draft || '');
+  const answered = (message.answers || []).map((a) => `- ${a.question} ${a.answer || 'Left open.'}`).join('\n');
+  const revision = how !== 'revision' ? '' : handoff
+    ? 'Finish the settings rename: add the redirect test for /settings, then tell the docs team the page moved.\n\nFull handoff: C:/work/site/docs/handoffs/2026-12-19-settings-rename.md'
+    : 'Rename the settings page to Preferences and fix every link to it.\n\n- Keep /settings working with a permanent redirect to /preferences.\n- Update the two nav tests to the new address.' + (answered ? '\n\nDecided:\n' + answered : '');
+  const questions = how !== 'questions' ? [] : [
+    { question: 'Should /settings keep working?', reason: 'Old bookmarks and the help pages link to it.', suggested: 'Yes, with a permanent redirect to /preferences.' },
+    { question: 'Which tests cover the nav?', reason: 'The draft says "the tests" and the project has three test folders.', suggested: 'test/nav.test.ts only.' },
+  ];
+  return { type: 'refined', id: message.id, kind: how, revision, questions, assumptions: how === 'revision' ? ['The page is linked only from the nav and the help pages.'] : [],
+    mode: handoff ? 'handoff' : 'draft', pick };
+};
+const sent = [];
+const post = (message) => window.postMessage(message, '*');
+const screenOf = (id) => ['$ entomatica start ' + id, '', '● Reading src/nav.ts', '  ⎿  214 lines', '● Running the tests that cover it', '  ⎿  2 passed', '', '> '].join('\n');
+window.acquireVsCodeApi = () => {
+  let kept;
+  if (query.get('open') || query.get('compose') || query.get('state')) kept = { boardUi: { sel: query.get('open') || null, compose: !!query.get('compose'), stateFilter: query.get('state') || '' } };
+  if (query.get('title') && kept) kept.draft = { title: query.get('title') };
+  return {
+    postMessage(message) {
+      sent.push(message);
+      if (message.type === 'ready' || message.type === 'refresh' || message.type === 'on' || message.type === 'off' || message.type === 'create') {
+        if (message.type === 'off') mode = 'off';
+        if (message.type === 'on' || message.type === 'create') mode = 'board';
+        post({ type: 'state', state: { mode, folder: 'Entomatica', error: mode === 'error' ? 'Unrecognized board format. Existing data left in place' : '', here: [2], pushed: true, command,
+          sidebar: '0.6.3', newer: query.get('newer') || '', longHorizon: query.get('horizon') === '1', codexPanel } });
+        if (mode !== 'board') return;
+        post({ type: 'board', trusted: !query.get('untrusted'), board });
+        post({ type: 'events', events });
+        post({ type: 'prefs', prefs });
+        post({ type: 'look', look });
+        post({ type: 'accounts', accounts });
+        if (sampleHanding) { post({ type: 'prompts', prompts: samplePrompts }); post({ type: 'models', providers: sampleModels }); }
+        if (sampleSignIns) { post({ type: 'limits', limits: sampleLimits }); post({ type: 'usage', usage: sampleUsage }); }
+      }
+      // As if every sign-in's own program was asked again, which takes a moment.
+      if (message.type === 'accountSync' && sampleSignIns) {
+        post({ type: 'usageBusy', busy: true });
+        setTimeout(() => {
+          const at = Math.floor(Date.now() / 1000);
+          for (const r of sampleUsage) { r.asked = at; if (r.signed_in) r.at = at; }
+          post({ type: 'usage', usage: sampleUsage.map((r) => ({ ...r })) });
+          post({ type: 'usageBusy', busy: false });
+        }, 1500);
+      }
+      // As if the command moved a sign-in up or down its provider's list.
+      if (message.type === 'accountMove' && sampleSignIns) {
+        const i = sampleUsage.findIndex((r) => r.provider === message.provider && (message.account ? r.accounts.includes(message.account) : r.default));
+        const j = i + message.by;
+        if (i >= 0 && sampleUsage[j]?.provider === message.provider) { [sampleUsage[i], sampleUsage[j]] = [sampleUsage[j], sampleUsage[i]]; post({ type: 'usage', usage: sampleUsage.map((r) => ({ ...r })) }); }
+      }
+      // As if the command wrote the saved prompt from the words in the box.
+      if (message.type === 'promptBuild') {
+        const p = samplePrompts.find((x) => x.id === message.prompt), subject = message.subject || 'the settings rename';
+        post({ type: 'promptBuilt', requestId: message.requestId, id: p.id, name: p.name,
+          text: p.prompt.replace('{{subject}}', subject) + '\n\nRelated tasks:\n- #7 Rename the settings page (review)\n- #13 List every renamed link (review)',
+          parts: [{ label: 'Your words', guess: '' }, { label: '#7 Rename the settings page', guess: 'related' }, { label: '#13 List every renamed link', guess: 'related' }] });
+      }
+      // As if Grok's own program listed its models after a yes.
+      if (message.type === 'modelsSync') {
+        sampleModels = { ...sampleModels, [message.provider]: { at: Math.floor(Date.now() / 1000), choices: [sampleChoice('grok-4.7', 'grok-4.7', 'Grok 4.7', ['low', 'high'], { default: true })] } };
+        post({ type: 'models', providers: sampleModels });
+      }
+      // As if the command read the days from what this computer kept (0.16.0).
+      if (message.type === 'usageDaily' && sampleScheduling) setTimeout(() => post({ type: 'daily', daily: sampleDaily, error: '' }), 300);
+      // As if `show ID --json` gave the task's record of who did what under delegation (0.17.0).
+      if (message.type === 'delegationLog' && sampleDelegating) post({ type: 'delegationLog', id: message.id, log: sampleDelegationLog[message.id] || [], error: '' });
+      if (message.type === 'attach') post({ type: 'attached', paths: ['C:/work/site/docs/nav-plan.md', 'C:/work/site/shots/menu empty.png'] });
+      if (message.type === 'look') { look = message.look; post({ type: 'look', look }); }
+      if (message.type === 'pref') { prefs[message.key] = message.value; post({ type: 'prefs', prefs: { ...prefs } }); }
+      if (message.type === 'watch') for (const id of message.ids || []) post({ type: 'screen', id, text: screenOf(id) });
+      if (message.type === 'detail') for (const id of message.ids || []) post(sampleDetail(id));
+      if (message.type === 'changes') post(sampleChanges(message.id));
+      if (message.type === 'importTheme') post({ type: 'importedTheme', error: 'The harness has no files to import.' });
+      // As if the person picked the first item in the editor's list.
+      if (message.type === 'loadHandoff') post({ type: 'insertPrompt', title: 'Settings rename, part two',
+        prompt: '<!-- handoff: C:/work/site/docs/handoffs/2026-12-19-settings-rename.md -->\nAdd the redirect test, then tell the docs team.\n\nFull handoff: C:/work/site/docs/handoffs/2026-12-19-settings-rename.md' });
+      if (message.type === 'previousTask') post({ type: 'previousTask', requestId: message.requestId,
+        text: 'Previous task #10 "Fix the worktree path on Windows": run  entomatica reference 10 0123456789abcdef  to read what it did.' });
+      // ?horizon=1: as if the editor proposed a test case by its fixed rules, with no local catalog, and
+      // wrote what Queue question and Save local check ask for.
+      if (message.type === 'longHorizon' && query.get('horizon') === '1') {
+        const choices = { family: ['texture', 'mesh', 'motion', 'browser', 'import', 'build', 'validation', 'research', 'reporting', 'design', 'launcher', 'general'],
+          operation: ['diagnose', 'validate', 'critique', 'test', 'synthesize', 'transform', 'generate'], complexity: [1, 2, 3, 4, 5], difficulty: [1, 2, 3, 4, 5],
+          role: ['unknown', 'coordinator', 'delegated', 'standalone'], sources: ['unknown', 'single', 'join'] };
+        const bucket = message.selection || { family: 'validation', operation: 'validate', complexity: 2, difficulty: 2, role: 'unknown', sources: 'unknown' };
+        const label = [bucket.family, bucket.operation, 'complexity ' + bucket.complexity, 'difficulty ' + bucket.difficulty, bucket.role, bucket.sources].join(' / ');
+        setTimeout(() => post({ type: 'longHorizonPreview', requestId: message.requestId, bucket, inferred: bucket, choices, pending: 0, livePending: 0,
+          plan: ['Provisional class · ' + label + '.', 'Evidence · No usable local catalog.', 'Distinguish a valid input from a boundary case, a missing field and an invalid input.',
+            'Count false approvals and false rejections against a known reference.', 'Work once within existing limits. Record the method and acceptance evidence where allowed. Leave unknowns blank. No additional runs.'].join('\n'),
+          question: 'Design one controlled ' + bucket.family + ' test. Compare a single-source check with a matching join at the same settings. Count false approvals and false rejections against a known reference.',
+          advisory: 'No recent routing evidence for this draft.' }), 150);
+      }
+      if ((message.type === 'longHorizonQueue' || message.type === 'longHorizonLocal') && query.get('horizon') === '1') {
+        setTimeout(() => post({ type: 'longHorizonSaved', requestId: message.requestId, kind: message.type === 'longHorizonQueue' ? 'queue' : 'local', ok: true }), 150);
+      }
+      // As if `entomatica refine` ran in a terminal and Enter was pressed there when it ended.
+      if (message.type === 'refine') {
+        const picked = message.with ? { provider: 'codex', account: '', model: 'gpt-6.2-sol', effort: 'high' } : message.pick || null;
+        post({ type: 'refining', id: message.id, words: picked ? 'Codex, on its default sign-in, gpt-6.2-sol, high effort' : 'Claude, on its default sign-in, fable, max effort' });
+        setTimeout(() => post(sampleRefine(message, picked)), 1200);
+      }
+    },
+    getState: () => kept,
+    setState(value) { kept = value; },
+  };
+};
+window.harnessSent = sent;
+</script>
+</head>
+<body class="vscode-dark">
+<script>
+document.body.className = theme === 'light' ? 'vscode-light' : theme === 'hc' ? 'vscode-high-contrast' : 'vscode-dark';
+for (const src of BOARD_FILES.scripts) document.write('<script src="../media/' + src + '"><\/script>');
+// ?accounts=1 opens Accounts once the board is drawn, as a click on its button would; ?daily=1 opens
+// Daily usage in it too.
+// ?delegate=ID opens the delegation form on that task, as Allow delegation… or Change limits… would
+// (0.17.0); ?fold=1 opens the open card's Delegation fold.
+window.addEventListener('load', () => setTimeout(() => {
+  const delegateOn = query.get('delegate') && renderTasksById.get(query.get('delegate'));
+  if (delegateOn) openDelegationForm(delegateOn);
+  if (query.get('fold') === '1') for (const box of document.querySelectorAll('details.deleg-sec')) box.open = true;
+}, 400));
+window.addEventListener('load', () => setTimeout(() => {
+  if (query.get('accounts') !== '1' && query.get('daily') !== '1') return;
+  toggleAccounts(true);
+  if (query.get('daily') === '1') setTimeout(() => { const box = document.querySelector('details.ac-daily'); if (box) box.open = true; }, 100);
+}, 200));
+</script>
+</body>
+</html>

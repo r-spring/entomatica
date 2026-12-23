@@ -1,0 +1,50 @@
+/* Entomatica board page, notification bell popover and prompt-cache warmth chip (F225).
+ *
+ * Adapted from Robert's own Entomatical board (the reference snapshot in this repository, imported
+ * from r-spring/entomatical, branch development/entomatica, revision
+ * 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
+ *   media/board/notifications.css
+ * Changed: carried over verbatim with Entomatica CSS custom properties and high-contrast overrides.
+ */
+.vs .nf-btn { display: inline-flex; align-items: center; gap: 4px; position: relative; padding: 0 6px; }
+.vs .nf-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 15px; height: 15px; padding: 0 4px;
+  border-radius: 999px; background: var(--sec); border: 1px solid var(--hair2); color: var(--strong); font-size: 10px; font-weight: 600; font-family: var(--font-mono); }
+.vs .nf-badge.needs { background: var(--needs); border-color: var(--needs); color: var(--btn-fg); }
+.vs .nf-badge.err { background: var(--err); border-color: var(--err); color: var(--btn-fg); }
+
+.vs .nf-pop { z-index: 6; width: min(360px, calc(100% - 16px)); max-height: min(460px, calc(100% - 56px));
+  display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+.vs[data-mode="narrow"] .nf-pop { top: 40px; left: 8px; right: 8px; width: auto; }
+
+.vs .nf-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--hair); }
+.vs .nf-head-left { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--strong); }
+.vs .nf-head-acts { display: flex; align-items: center; gap: 4px; }
+.vs .nf-count { font-size: 11px; color: var(--muted); font-family: var(--font-mono); }
+
+.vs .nf-list { flex: 1; min-height: 0; overflow: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.vs .nf-empty { padding: 12px; border: 1px dashed var(--hair2); border-radius: 6px; font-size: 12px; color: var(--muted); text-align: center; }
+
+.vs .nf-item { padding: 7px 9px; border: 1px solid var(--hair); border-left: 3px solid var(--hair2); border-radius: 6px;
+  background: var(--card); display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+.vs .nf-item.k-needs-you { border-left-color: var(--needs); }
+.vs .nf-item.k-error { border-left-color: var(--err); }
+.vs .nf-item.k-finished { border-left-color: var(--done, var(--link)); }
+.vs .nf-item.k-failover { border-left-color: var(--link); }
+
+.vs .nf-item-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11px; }
+.vs .nf-kind { font-weight: 600; color: var(--muted); }
+.vs .nf-kind.k-needs-you { color: var(--needs); }
+.vs .nf-kind.k-error { color: var(--err); }
+.vs .nf-kind.k-failover { color: var(--link); }
+.vs .nf-link { all: unset; cursor: pointer; font-weight: 600; color: var(--link); max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs .nf-link:is(:hover, :focus-visible) { text-decoration: underline; }
+.vs .nf-card-gone { font-family: var(--font-mono); font-size: 10.5px; color: var(--muted); }
+.vs .nf-age { margin-left: auto; font-size: 10.5px; color: var(--muted); font-family: var(--font-mono); white-space: nowrap; }
+.vs .nf-title { color: var(--strong); overflow-wrap: anywhere; line-height: 1.35; }
+.vs .nf-detail { color: var(--muted); font-size: 11.5px; overflow-wrap: anywhere; line-height: 1.35; }
+
+.vs .card .chip.cache-warmth { border-color: color-mix(in srgb, var(--link) 45%, var(--hair2)); color: var(--link); }
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .nf-pop { background: var(--bg); border-color: var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .nf-badge { border-color: var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card .chip.cache-warmth { color: var(--fg); border-color: var(--vscode-contrastActiveBorder, currentColor); }

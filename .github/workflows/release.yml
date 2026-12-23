@@ -1,0 +1,150 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  privacy:
+    name: Privacy guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Run privacy guard self-test
+        run: node tools/privacy-check.js --self-test
+      - name: Scan tracked files
+        run: node tools/privacy-check.js --all
+
+  build-binaries:
+    name: Build release binaries for ${{ matrix.target }}
+    needs: [privacy]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: linux-x64
+            ext: ''
+            archive: entomatica-linux-x64.tar.gz
+          - runner: windows-latest
+            target: windows-x64
+            ext: '.exe'
+            archive: entomatica-windows-x64.zip
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build release binaries
+        run: cargo build --release --locked
+      - name: Package binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path (Get-Location) '.scratch/stage'
+          $dist = Join-Path (Get-Location) '.scratch/dist'
+          New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
+          $ext = '${{ matrix.ext }}'
+          foreach ($name in @('entomatica', 'entomatica-claude', 'entomatica-codex', 'entomatica-grok')) {
+            $bin = Join-Path 'target/release' ($name + $ext)
+            if (-not (Test-Path -LiteralPath $bin)) { throw "Missing release binary: $bin" }
+            Copy-Item -LiteralPath $bin -Destination $stage
+          }
+          foreach ($doc in @('README.md', 'LICENSE')) {
+            if (Test-Path -LiteralPath $doc) { Copy-Item -LiteralPath $doc -Destination $stage }
+          }
+          Set-Content -LiteralPath (Join-Path $stage 'REVISION.txt') -Value $env:GITHUB_SHA -Encoding ascii
+          $out = Join-Path $dist '${{ matrix.archive }}'
+          if ('${{ matrix.target }}' -eq 'windows-x64') {
+            Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $out -Force
+          } else {
+            tar -czf $out -C $stage .
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: entomatica-${{ matrix.target }}
+          path: .scratch/dist/${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 14
+
+  build-vsix:
+    name: Package entomatica.vsix on windows-latest
+    needs: [privacy]
+    # Packaged on Windows so recorder/build.js compiles bin/entomatica-rec.exe for Dictate.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Package VS Code extension
+        working-directory: clients/vscode
+        run: npm run package
+      - name: Verify VSIX and Windows recorder
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath 'clients/vscode/bin/entomatica-rec.exe')) {
+            throw 'Missing clients/vscode/bin/entomatica-rec.exe after packaging'
+          }
+          if (-not (Test-Path -LiteralPath 'clients/vscode/entomatica.vsix')) {
+            throw 'Missing clients/vscode/entomatica.vsix after packaging'
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: entomatica-vsix
+          path: clients/vscode/entomatica.vsix
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: [privacy, build-binaries, build-vsix]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download release artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --dir downloaded
+          find downloaded -type f -exec mv {} release-assets/ \;
+          ls -la release-assets
+      - name: Verify single VSIX and build SHA256SUMS
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          for f in entomatica-linux-x64.tar.gz entomatica-windows-x64.zip entomatica.vsix; do
+            test -f "$f"
+          done
+          vsix_count="$(find . -maxdepth 1 -name '*.vsix' | wc -l)"
+          test "$vsix_count" -eq 1
+          sha256sum entomatica-linux-x64.tar.gz entomatica-windows-x64.zip entomatica.vsix > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Create or update GitHub Release
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          assets=(entomatica-linux-x64.tar.gz entomatica-windows-x64.zip entomatica.vsix SHA256SUMS)
+          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$tag" "${assets[@]}" --repo "${{ github.repository }}" --verify-tag --generate-notes
+          fi

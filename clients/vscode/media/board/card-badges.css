@@ -1,0 +1,415 @@
+/*
+ * Entomatica board page, card badges (card-badges.js): sub-agent chips (F13/F211), context usage
+ * meter & passive prompt-cache warmth chip (F204/F225), activity intensity strip & child-lane
+ * chips (F172), and live partial reply preview line (F12).
+ *
+ * Adapted from Robert's own Entomatical board (the reference snapshot in this repository, imported
+ * from r-spring/entomatical, branch development/entomatica, revision
+ * 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 (GPLv3) by its LICENSE file):
+ *   media/board/card.css (act-strip, act-ctx, ctx-warm, ctx-hot, agents)
+ *   media/board/ui.css   (chip, pill, focus-visible, high-contrast tokens)
+ * Changed: new modular stylesheet for BoardCardBadges using VS Code / Harbour CSS custom
+ * properties (--bg-2, --line, --text, --muted, --ok, --warn, --err, --accent) with safe board
+ * token fallbacks, reduced-motion guard, and high-contrast borders.
+ */
+
+/* ---- F13 / F211: Sub-agent chips ----------------------------------------------------------- */
+.cb-subagents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.cb-subagent {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-height: 20px;
+  padding: 1px 7px;
+  border: 1px solid var(--line, var(--hair2, rgba(128, 128, 128, 0.35)));
+  border-radius: 999px;
+  background: var(--bg-2, var(--sec, rgba(128, 128, 128, 0.1)));
+  color: var(--text, var(--fg, inherit));
+  font-size: 11px;
+  line-height: 16px;
+  box-sizing: border-box;
+}
+
+.cb-subagent-role {
+  font-weight: 600;
+  color: var(--text, var(--strong, inherit));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cb-subagent-id {
+  font-family: var(--font-mono, var(--vscode-editor-font-family, monospace));
+  font-size: 10px;
+  color: var(--muted, var(--text-muted, #888));
+}
+
+.cb-subagent-state {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
+  white-space: nowrap;
+}
+
+.cb-subagent-state.running {
+  color: var(--accent, var(--running, #3794ff));
+  background: color-mix(in srgb, var(--accent, var(--running, #3794ff)) 16%, transparent);
+}
+
+.cb-subagent-state.done {
+  color: var(--ok, var(--meter-ok, #3fa95a));
+  background: color-mix(in srgb, var(--ok, var(--meter-ok, #3fa95a)) 16%, transparent);
+}
+
+.cb-subagent-state.failed {
+  color: var(--err, var(--vscode-errorForeground, #f14c4c));
+  background: color-mix(in srgb, var(--err, var(--vscode-errorForeground, #f14c4c)) 16%, transparent);
+}
+
+.cb-subagent-state.queued {
+  color: var(--muted, var(--text-muted, #888));
+  background: color-mix(in srgb, var(--muted, var(--text-muted, #888)) 14%, transparent);
+}
+
+.cb-subagent-steps {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted, var(--text-muted, #888));
+  white-space: nowrap;
+}
+
+/* ---- F204 / F225: Context warmth meter + passive prompt-cache warmth chip ------------------ */
+.cb-context-warmth {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--text, var(--fg, inherit));
+}
+
+.cb-cw-ctx {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 7px;
+  border: 1px solid var(--line, var(--hair2, rgba(128, 128, 128, 0.35)));
+  border-radius: 5px;
+  background: var(--bg-2, var(--sec, rgba(128, 128, 128, 0.1)));
+}
+
+.cb-cw-ctx.ctx-warm {
+  border-color: color-mix(in srgb, var(--warn, var(--needs, #d18616)) 55%, var(--line, transparent));
+}
+
+.cb-cw-ctx.ctx-hot {
+  border-color: color-mix(in srgb, var(--err, #f14c4c) 60%, var(--line, transparent));
+}
+
+.cb-cw-meter {
+  width: 56px;
+  height: 7px;
+  flex: none;
+  accent-color: var(--accent, var(--running, #3794ff));
+}
+
+.cb-cw-ctx.ctx-warm .cb-cw-meter {
+  accent-color: var(--warn, var(--needs, #d18616));
+}
+
+.cb-cw-ctx.ctx-hot .cb-cw-meter {
+  accent-color: var(--err, #f14c4c);
+}
+
+.cb-cw-label {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted, var(--text-muted, #888));
+}
+
+.cb-cw-ctx.ctx-warm .cb-cw-label {
+  color: var(--warn, var(--needs, #d18616));
+}
+
+.cb-cw-ctx.ctx-hot .cb-cw-label {
+  color: var(--err, #f14c4c);
+  font-weight: 600;
+}
+
+.cb-cw-cue {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: lowercase;
+}
+
+.cb-cw-cue.normal {
+  color: var(--ok, var(--meter-ok, #3fa95a));
+  background: color-mix(in srgb, var(--ok, var(--meter-ok, #3fa95a)) 15%, transparent);
+}
+
+.cb-cw-cue.warm {
+  color: var(--warn, var(--needs, #d18616));
+  background: color-mix(in srgb, var(--warn, var(--needs, #d18616)) 18%, transparent);
+}
+
+.cb-cw-cue.hot {
+  color: var(--err, #f14c4c);
+  background: color-mix(in srgb, var(--err, #f14c4c) 18%, transparent);
+}
+
+.cb-cw-handoff {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  padding: 1px 7px;
+  border: 1px solid var(--line, var(--sec-b, rgba(128, 128, 128, 0.4)));
+  border-radius: 4px;
+  background: var(--bg-2, var(--sec, transparent));
+  color: var(--text, var(--strong, inherit));
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cb-cw-handoff:enabled:hover {
+  border-color: var(--accent, var(--focus, #3794ff));
+  background: color-mix(in srgb, var(--accent, #3794ff) 14%, var(--bg-2, transparent));
+}
+
+.cb-cw-handoff:focus-visible {
+  outline: 1px solid var(--accent, var(--focus, #3794ff));
+  outline-offset: 1px;
+}
+
+.cb-cw-handoff:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.cb-cw-cache {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, var(--ok, var(--meter-ok, #3fa95a)) 45%, var(--line, transparent));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ok, var(--meter-ok, #3fa95a)) 10%, var(--bg-2, transparent));
+  color: var(--ok, var(--meter-ok, #3fa95a));
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ---- F172: Activity intensity strip & child-lane chips ------------------------------------- */
+.cb-activity {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cb-act-strip {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(4px, 1fr);
+  gap: 2px;
+  height: 10px;
+  padding: 1px;
+  border-radius: 3px;
+  background: var(--bg-2, var(--sec, transparent));
+}
+
+.cb-act-bar {
+  border-radius: 2px;
+  background: var(--line, var(--track, rgba(128, 128, 128, 0.2)));
+  opacity: 0.35;
+}
+
+.cb-act-bar[data-level="0"] {
+  background: var(--line, var(--track, rgba(128, 128, 128, 0.2)));
+  opacity: 0.3;
+}
+
+.cb-act-bar[data-level="1"] {
+  background: color-mix(in srgb, var(--accent, var(--running, #3794ff)) 35%, var(--bg-2, transparent));
+  opacity: 1;
+}
+
+.cb-act-bar[data-level="2"] {
+  background: color-mix(in srgb, var(--accent, var(--running, #3794ff)) 58%, var(--bg-2, transparent));
+  opacity: 1;
+}
+
+.cb-act-bar[data-level="3"] {
+  background: color-mix(in srgb, var(--accent, var(--running, #3794ff)) 80%, var(--bg-2, transparent));
+  opacity: 1;
+}
+
+.cb-act-bar[data-level="4"] {
+  background: var(--accent, var(--running, #3794ff));
+  opacity: 1;
+}
+
+.cb-act-bar.is-unknown {
+  background: repeating-linear-gradient(
+    45deg,
+    transparent,
+    transparent 2px,
+    var(--line, rgba(128, 128, 128, 0.35)) 2px,
+    var(--line, rgba(128, 128, 128, 0.35)) 4px
+  );
+  opacity: 1;
+}
+
+.cb-act-bar.has-err {
+  outline: 1px solid var(--err, #f14c4c);
+  outline-offset: -1px;
+}
+
+.cb-child-lanes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.cb-child-lane {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-height: 20px;
+  padding: 1px 7px;
+  border: 1px solid var(--line, var(--hair2, rgba(128, 128, 128, 0.35)));
+  border-radius: 4px;
+  background: var(--bg-2, var(--sec, rgba(128, 128, 128, 0.1)));
+  color: var(--text, var(--fg, inherit));
+  font: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  box-sizing: border-box;
+}
+
+.cb-child-lane.clickable {
+  cursor: pointer;
+}
+
+.cb-child-lane.clickable:hover {
+  border-color: var(--accent, var(--focus, #3794ff));
+  background: color-mix(in srgb, var(--accent, #3794ff) 12%, var(--bg-2, transparent));
+}
+
+.cb-child-lane.clickable:focus-visible {
+  outline: 1px solid var(--accent, var(--focus, #3794ff));
+  outline-offset: 1px;
+}
+
+.cb-child-lane.running {
+  border-left: 2px solid var(--accent, var(--running, #3794ff));
+}
+
+.cb-child-lane.needs-input {
+  border-left: 2px solid var(--warn, var(--needs, #d18616));
+}
+
+.cb-child-lane.review {
+  border-left: 2px solid var(--ok, var(--review, #3fa95a));
+}
+
+.cb-child-lane.failed {
+  border-left: 2px solid var(--err, #f14c4c);
+}
+
+.cb-child-id {
+  font-family: var(--font-mono, var(--vscode-editor-font-family, monospace));
+  font-size: 10px;
+  color: var(--muted, var(--text-muted, #888));
+  flex: none;
+}
+
+.cb-child-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text, var(--fg, inherit));
+}
+
+.cb-child-state {
+  font-size: 10px;
+  color: var(--muted, var(--text-muted, #888));
+  flex: none;
+}
+
+/* ---- F12: Partial reply streaming preview line --------------------------------------------- */
+@keyframes cb-partial-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.cb-partial-reply {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 3px 7px;
+  border-left: 2px solid var(--accent, var(--running, #3794ff));
+  border-radius: 0 4px 4px 0;
+  background: var(--bg-2, var(--sec, rgba(128, 128, 128, 0.08)));
+  color: var(--muted, var(--text-muted, #888));
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.cb-partial-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--accent, var(--running, #3794ff));
+  animation: cb-partial-pulse 1.4s ease-in-out infinite;
+}
+
+.cb-partial-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text, var(--fg, inherit));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cb-partial-dot {
+    animation: none;
+  }
+}
+
+/* ---- High-contrast overrides --------------------------------------------------------------- */
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .cb-subagent,
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .cb-cw-ctx,
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .cb-cw-cache,
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .cb-child-lane,
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .cb-act-bar {
+  background: transparent;
+  border-color: var(--vscode-contrastBorder, currentColor);
+}
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .cb-partial-reply {
+  background: transparent;
+  border: 1px solid var(--vscode-contrastBorder, currentColor);
+}

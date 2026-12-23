@@ -1,0 +1,45 @@
+/*
+ * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
+ * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
+ *   media/board/looks/focus.css
+ * Changed: nothing but this note.
+ */
+.vs[data-look="focus"] { display: flex; flex-direction: column; }
+.vs[data-look="focus"] .f-main { position: relative; inset: auto; flex: 1 1 auto; min-height: 0; }
+.vs[data-look="focus"] .f-sum { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.vs[data-look="focus"][data-mode="wide"] .f-sum { justify-content: flex-end; }
+.vs[data-look="focus"] .f-counts { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; }
+.vs[data-look="focus"] .f-ct { display: inline-flex; align-items: baseline; gap: 5px; color: var(--fg); white-space: nowrap; }
+.vs[data-look="focus"] .f-ct b { font-size: 16px; color: var(--c); font-variant-numeric: tabular-nums; }
+.vs[data-look="focus"] .f-ct.zero b { color: var(--muted); }
+.vs[data-look="focus"][data-mode="narrow"] :is(.f-sum, .f-counts) { gap: 4px 8px; font-size: 12px; }
+.vs[data-look="focus"] .l-top { flex-wrap: wrap; }
+
+.vs[data-look="focus"] .f-grid { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 14px; align-items: start; }
+@media (min-width: 1040px) { .vs[data-look="focus"] .f-grid { grid-template-columns: minmax(0, 1fr) 340px; } }
+.vs[data-look="focus"] .f-col, .vs[data-look="focus"][data-mode="narrow"] .f-body { display: flex; flex-direction: column; gap: 6px; contain: layout style; }
+.vs[data-look="focus"] :is(.f-col, .f-body) > .grp { padding: 2px 0 0; }
+.vs[data-look="focus"] .grp.zero .spin { animation: none; }
+
+.vs[data-look="focus"] .hero { container-type: inline-size; }
+.vs[data-look="focus"] .hero > .card { padding: 12px 14px; border-radius: 8px; border-color: var(--hair2); border-left-color: var(--c); }
+.vs[data-look="focus"][data-mode="narrow"] .hero > .card { padding: 10px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="focus"] .hero > .card { border-color: var(--vscode-contrastBorder); }
+.vs[data-look="focus"] .pager { margin-left: auto; display: inline-flex; align-items: center; gap: 2px; max-width: 100%; font-size: 12px; color: var(--muted); }
+@container (max-width: 420px) { .vs[data-look="focus"] .pager { flex: 1 0 100%; margin-left: 0; justify-content: space-between; } }
+
+.vs[data-look="focus"] .f-idle { display: flex; flex-direction: column; gap: 4px; padding: 14px; border: 1px dashed var(--hair2); border-radius: 8px; }
+.vs[data-look="focus"][data-mode="narrow"] .f-idle { padding: 10px; }
+.vs[data-look="focus"] .f-idle h3 { font-size: 14px; font-weight: 600; color: var(--strong); }
+.vs[data-look="focus"] .f-idle p { margin: 0; color: var(--muted); }
+
+.vs[data-look="focus"] .dock { position: relative; z-index: 2; flex: none; overflow: auto; box-sizing: border-box; padding: 6px var(--pad);
+  background: var(--bg); border-top: 1px solid var(--hair2); box-shadow: 0 -10px 24px -14px var(--shadow); }
+.vs[data-look="focus"] .dock.open { max-height: max(50%, calc(100% - 280px)); padding: 6px var(--pad); }
+.vs[data-look="focus"] .dock-mini { display: flex; align-items: center; gap: 8px; max-width: 1000px; margin: 0 auto; }
+.vs[data-look="focus"] .dock-panel { max-width: 760px; margin: 0 auto; }
+.vs[data-look="focus"] .dock-set { display: inline-flex; align-items: center; gap: 4px; flex: 0 1 auto; max-width: 45%; height: 24px; min-height: 24px;
+  padding: 2px 6px; border: 1px solid var(--hair2); border-radius: 4px; background: none; color: var(--fg); font-size: 12px; white-space: nowrap; }
+.vs[data-look="focus"] .dock-set:hover { background: var(--sec); }
+.vs[data-look="focus"] .dock-set > span { overflow: hidden; text-overflow: ellipsis; }
+.vs[data-look="focus"] .dock-set .warn { color: var(--bypass); font-weight: 600; }

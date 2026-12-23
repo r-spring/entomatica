@@ -1,0 +1,271 @@
+'use strict';
+// Focused unit tests for F224 visual capability profile & template editor
+// (`clients/vscode/media/board/profile-editor.js`).
+// Zero VS Code windows, zero network calls, zero innerHTML usage.
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const pe = require('../media/board/profile-editor.js');
+
+// Minimal DOM stand-in for driving createProfileEditorController in Node without JSDOM.
+class FakeEl {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.attributes = new Map();
+    this.dataset = {};
+    this.className = '';
+    this.textContent = '';
+    this.value = '';
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.readOnly = false;
+    this.open = false;
+  }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  getAttribute(k) { return this.attributes.get(k); }
+  append(...nodes) {
+    for (const n of nodes) if (n != null && n !== false) this.children.push(n);
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    this.append(...nodes);
+  }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+  focus() {}
+}
+
+function makeFakeDomDeps(sent) {
+  function el(tag, props = {}, ...kids) {
+    const { data, attr, ...rest } = props || {};
+    const node = Object.assign(new FakeEl(tag), rest);
+    if (data) Object.assign(node.dataset, data);
+    if (attr) for (const [k, v] of Object.entries(attr)) if (v != null && v !== false) node.setAttribute(k, v);
+    const flat = kids.flat(Infinity).filter((k) => k != null && k !== false);
+    if (flat.length) node.append(...flat);
+    return node;
+  }
+  const button = (label, onclick, title, kind) => el('button', { type: 'button', textContent: label, onclick, title: title || '', className: kind ? `b ${kind}` : 'b' });
+  const iconButton = (label, _icon, onclick) => el('button', { type: 'button', ariaLabel: label, onclick });
+  const field = (label, ...controls) => el('div', { className: 'fld' }, label ? el('label', { textContent: label }) : null, ...controls);
+  const fillSelect = (box, items) => {
+    box.replaceChildren(...items.map(([value, textContent]) => el('option', { value, textContent })));
+    return box;
+  };
+  let seq = 0;
+  return {
+    el,
+    button,
+    iconButton,
+    field,
+    fillSelect,
+    openDialog: (dlg) => dlg.showModal(),
+    send: (type, payload) => sent.push({ type, payload }),
+    makeRequestId: () => `req-${++seq}`,
+  };
+}
+
+test('source hygiene: profile-editor.js never uses innerHTML or outerHTML and drops dead aliases', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'profile-editor.js'), 'utf8');
+  assert.equal(/\.\s*(innerHTML|outerHTML)\b/.test(src), false, 'found unsafe innerHTML/outerHTML usage');
+  assert.equal(/insertAdjacentHTML/.test(src), false, 'found unsafe insertAdjacentHTML usage');
+  assert.equal(/applyProfileEditorResult/.test(src), false, 'dead applyProfileEditorResult alias should be removed');
+  assert.equal(/profileEditorState/.test(src), false, 'dead profileEditorState branch should be removed');
+});
+
+test('pure validation: rejects path traversal, reserved names, secret tokens, and strict wildcards', () => {
+  for (const bad of ['', '../evil', 'a/b', 'a\\b', '.hidden', 'CON', 'LPT1.json', 'has space', 'bad:name']) {
+    assert.notEqual(pe.validateProfileName(bad), '', `expected rejection for ${JSON.stringify(bad)}`);
+  }
+  assert.equal(pe.validateProfileName('research-strict_1.0'), '');
+
+  assert.notEqual(pe.validateCapabilityId('sk-ant-12345', { strict: true, mode: 'allow' }), '');
+  assert.notEqual(pe.validateCapabilityId('*', { strict: true, mode: 'allow' }), '');
+  assert.equal(pe.validateCapabilityId('*', { strict: false, mode: 'allow' }), '');
+  assert.equal(pe.validateCapabilityId('*', { strict: true, mode: 'deny' }), '');
+  assert.equal(pe.validateCapabilityId('context7', { strict: true, mode: 'allow' }), '');
+});
+
+test('pure draft & chip helpers: templates, allow/deny chips, and never auto-verifying strict mode', () => {
+  assert.deepEqual(
+    pe.BUILTIN_TEMPLATES.map((t) => t.name),
+    ['strict-readonly', 'standard-dev', 'research-only', 'orchestrator-delegable'],
+  );
+
+  let draft = pe.draftFromTemplate('research-only', 'my-research', 'personal');
+  assert.equal(draft.strict, true);
+  assert.equal(draft.isNew, true);
+  assert.equal(draft.dirty, true);
+  assert.deepEqual(draft.providers.claude.mcp_allow, ['docs', 'fetch']);
+
+  // Adding a duplicate or contradictory chip is rejected.
+  assert.equal(pe.addCapabilityChip(draft, 'claude', 'mcp', 'allow', 'docs').ok, false);
+  assert.equal(pe.addCapabilityChip(draft, 'claude', 'mcp', 'deny', 'docs').ok, false);
+  assert.equal(pe.addCapabilityChip(draft, 'claude', 'mcp', 'allow', '*').ok, false);
+
+  // Adding and removing a valid skill chip updates sorted list and marks dirty.
+  const added = pe.addCapabilityChip(draft, 'claude', 'skills', 'allow', 'audit');
+  assert.equal(added.ok, true);
+  draft = added.draft;
+  assert.deepEqual(draft.providers.claude.skills_allow, ['audit', 'research']);
+
+  draft = pe.removeCapabilityChip(draft, 'claude', 'skills', 'allow', 'audit');
+  assert.deepEqual(draft.providers.claude.skills_allow, ['research']);
+
+  // Unsaved strict profile cannot be verified yet.
+  const unsavedStatus = pe.verificationStatus(draft, null, 'claude');
+  assert.equal(unsavedStatus.state, 'needs-save');
+  assert.equal(unsavedStatus.canVerify, false);
+
+  // Saved strict profile without attestation is unverified (never auto-verified!).
+  const saved = {
+    name: 'my-research',
+    scope: 'personal',
+    strict: true,
+    digest: 'a'.repeat(64),
+    verified_providers: [],
+    stale_providers: [],
+    attestations: {},
+  };
+  const cleanDraft = pe.draftFromProfile({ ...pe.serializeProfilePayload(draft), digest: saved.digest }, 'personal');
+  const unverified = pe.verificationStatus(cleanDraft, saved, 'claude');
+  assert.equal(unverified.state, 'unverified');
+  assert.equal(unverified.canVerify, true);
+
+  // Matching host attestation marks verified; digest mismatch marks stale.
+  const attested = {
+    ...saved,
+    verified_providers: ['claude'],
+    attestations: { claude: { verified: true, digest: 'a'.repeat(64), verified_at: '2026-12-21T06:00:00Z' } },
+  };
+  assert.equal(pe.verificationStatus(cleanDraft, attested, 'claude').state, 'verified');
+
+  const stale = {
+    ...saved,
+    stale_providers: ['claude'],
+    attestations: { claude: { verified: false, stale: true, digest: 'b'.repeat(64) } },
+  };
+  assert.equal(pe.verificationStatus(cleanDraft, stale, 'claude').state, 'stale');
+
+  // Toggling strict off and back on marks dirty and never preserves verified state.
+  const toggled = pe.setStrictMode(pe.setStrictMode(cleanDraft, false), true);
+  assert.equal(toggled.dirty, true);
+  assert.equal(pe.verificationStatus(toggled, attested, 'claude').state, 'needs-save');
+});
+
+test('DOM editor controller posts explicit profileLoad/Save/Verify/Apply/Delete messages and never auto-verifies', () => {
+  const sent = [];
+  const ctrl = pe.createProfileEditorController(makeFakeDomDeps(sent));
+
+  ctrl.open({ taskId: 42, provider: 'claude' });
+  assert.equal(ctrl.dialog.open, true);
+  assert.deepEqual(sent[0], { type: 'profileLoad', payload: { requestId: 'req-1' } });
+
+  ctrl.receive({
+    type: 'profileEditorResult',
+    action: 'load',
+    requestId: 'req-1',
+    state: { profiles: [], templates: pe.BUILTIN_TEMPLATES, scopes: { personal: true, board: true } },
+  });
+
+  // Load strict template preset and attempt Save.
+  ctrl.applyTemplatePreset('strict-readonly');
+  assert.equal(ctrl.getDraft().strict, true);
+  // Verify button MUST be disabled before save.
+  assert.equal(ctrl.elements.verifyBtn.disabled, true);
+  ctrl.requestVerify();
+  assert.equal(sent.length, 1, 'verify must not post while draft is unsaved');
+
+  ctrl.requestSave();
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].type, 'profileSave');
+  assert.equal(sent[1].payload.scope, 'personal');
+  assert.equal(sent[1].payload.profile.name, 'strict-readonly-custom');
+  assert.equal(sent[1].payload.profile.strict, true);
+
+  // Host confirms save (still unverified — never auto-verified!).
+  const digest = 'c'.repeat(64);
+  const savedSummary = {
+    name: 'strict-readonly-custom',
+    scope: 'personal',
+    strict: true,
+    digest,
+    verified_providers: [],
+    stale_providers: [],
+    attestations: {},
+    profile: sent[1].payload.profile,
+  };
+  ctrl.receive({
+    type: 'profileEditorResult',
+    action: 'save',
+    requestId: 'req-2',
+    saved: { name: 'strict-readonly-custom', scope: 'personal', digest },
+    state: { profiles: [savedSummary], templates: pe.BUILTIN_TEMPLATES, scopes: { personal: true, board: true } },
+  });
+  assert.match(ctrl.elements.strictBadge.textContent, /Unverified/);
+  assert.equal(ctrl.elements.verifyBtn.disabled, false);
+
+  // Explicit click on Verify posts profileVerify.
+  ctrl.requestVerify();
+  assert.equal(sent[2].type, 'profileVerify');
+  assert.deepEqual(sent[2].payload, {
+    requestId: 'req-3',
+    name: 'strict-readonly-custom',
+    provider: 'claude',
+  });
+
+  ctrl.receive({
+    type: 'profileEditorResult',
+    action: 'verify',
+    requestId: 'req-3',
+    profile: 'strict-readonly-custom',
+    provider: 'claude',
+    state: {
+      profiles: [{
+        ...savedSummary,
+        verified_providers: ['claude'],
+        attestations: { claude: { verified: true, digest, verified_at: '2026-12-21T06:05:00Z' } },
+      }],
+      templates: pe.BUILTIN_TEMPLATES,
+      scopes: { personal: true, board: true },
+    },
+  });
+  assert.match(ctrl.elements.strictBadge.textContent, /Verified for claude/);
+
+  // Explicit Apply to task posts profileApply.
+  ctrl.requestApply();
+  assert.equal(sent[3].type, 'profileApply');
+  assert.deepEqual(sent[3].payload, {
+    requestId: 'req-4',
+    taskId: 42,
+    name: 'strict-readonly-custom',
+  });
+  ctrl.receive({ type: 'profileEditorResult', action: 'apply', requestId: 'req-4', taskId: 42 });
+
+  // Explicit Delete posts profileDelete.
+  ctrl.requestDelete();
+  assert.equal(sent[4].type, 'profileDelete');
+  assert.deepEqual(sent[4].payload, {
+    requestId: 'req-5',
+    name: 'strict-readonly-custom',
+    scope: 'personal',
+  });
+  assert.equal(ctrl.elements.saveBtn.disabled, true);
+  assert.equal(ctrl.elements.closeBtn.disabled, true);
+
+  // Cancelling the Delete modal unlocks busy/pendingReq/buttons without flashing an error.
+  ctrl.receive({ type: 'profileEditorResult', action: 'delete', requestId: 'req-5', cancelled: true });
+  assert.equal(ctrl.elements.saveBtn.disabled, false);
+  assert.equal(ctrl.elements.closeBtn.disabled, false);
+  assert.equal(ctrl.elements.deleteBtn.disabled, false);
+  assert.equal(ctrl.elements.errorEl.hidden, true);
+  assert.equal(ctrl.elements.statusEl.textContent, 'Delete cancelled.');
+
+  // Dead profileEditorState message alias is no longer accepted.
+  assert.equal(ctrl.receive({ type: 'profileEditorState', state: {} }), false);
+});

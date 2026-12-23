@@ -1,0 +1,165 @@
+/*
+ * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
+ * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
+ *   media/board/card.css
+ * Changed: nothing but this note.
+ */
+.vs .d { display: flex; flex-direction: column; gap: 10px; contain: layout style; }
+.vs .card { position: relative; padding: 10px 12px; border-radius: 6px; background: var(--card); border: 1px solid var(--hair); border-left: 3px solid var(--c); overflow: hidden; }
+.vs .card::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: var(--p); pointer-events: none; }
+.vs[data-mode="narrow"] .card { padding: 8px; }
+.vs .card[data-status="needs-input"] { background: color-mix(in srgb, var(--needs) 8%, var(--card)); }
+.vs .card[data-status="needs-input"] .d-title { color: var(--needs); }
+.vs .card[data-status="done"] .d-title { color: var(--muted); font-weight: 500; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card { background: transparent; border-color: var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card::before { display: none; }
+.vs .d-head { display: flex; flex-direction: column; gap: 5px; }
+.vs .d-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.vs .d-title { font-size: 16px; font-weight: 600; color: var(--strong); line-height: 1.3; text-wrap: balance; }
+.vs[data-look="focus"][data-mode="wide"] .hero .d-title { font-size: 18px; }
+.vs .d-meta { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
+.vs .d-meta .agent-tag { white-space: normal; }
+.vs .d > .ln { margin: 0; }
+.vs .d-body { display: flex; flex-direction: column; gap: 10px; }
+.vs .d-body:empty { display: none; }
+.vs .d-sec { display: flex; flex-direction: column; gap: 4px; }
+.vs .d-sec > h3 { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.vs .more > summary { list-style: none; display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); }
+.vs .more > summary::-webkit-details-marker { display: none; }
+.vs .more[open] > summary .ic { transform: rotate(90deg); }
+.vs .more > .d-body { margin-top: 8px; }
+.vs .quote { padding: 8px 10px; border-radius: 4px; background: var(--sec); color: var(--strong); overflow-wrap: anywhere; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .quote { border: 1px solid var(--hair); }
+
+.vs .card .acts :is(.b, .split) { max-width: 100%; }
+.vs .card .acts .b { height: auto; min-height: 24px; white-space: normal; }
+.vs .card .acts > :last-child { margin-left: auto; }
+
+.vs .card .d-body :is(input:not([type="checkbox"]), select, textarea), .vs .card .acts select { box-sizing: border-box; margin: 0;
+  border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); font: inherit; font-size: 13px; }
+.vs .card .d-body :is(input:not([type="checkbox"]), select), .vs .card .acts select { height: 24px; min-height: 24px; padding: 0 6px; }
+.vs .card .d-body select { flex: 0 1 auto; padding: 0 4px; }
+.vs .card .acts select { flex: none; padding: 0 4px; }
+.vs .card .d-body textarea { display: block; padding: 6px 8px; line-height: 18px; }
+.vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *) { display: inline-flex; align-items: center;
+  justify-content: center; gap: 4px; min-height: 24px; max-width: 100%; box-sizing: border-box; padding: 2px 6px; border: 1px solid var(--sec-b);
+  border-radius: 4px; background: var(--sec); color: var(--strong); font: inherit; font-size: 13px; font-weight: 500; line-height: 18px; }
+.vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *):enabled:hover { background: color-mix(in srgb, var(--fg) 8%, var(--sec)); }
+.vs .card .d-body button.primary:not(.b, .card-terminal *) { border-color: transparent; background: var(--btn); color: var(--btn-fg); }
+.vs .card .d-body button.primary:not(.b, .card-terminal *):enabled:hover { background: var(--btn-hover); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *) { border-color: var(--vscode-contrastBorder); }
+.vs .card .d-body .toggle { min-height: 24px; border-radius: 4px; }
+.vs .card .d-body .row { gap: 8px; }
+.vs .card pre { margin: 4px 0 0; padding: 8px 10px; border-radius: 4px; background: var(--code); color: var(--fg); font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.vs .card .d-body label:has(> select, > input[type="number"]) { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.vs .card .d-body label > input[type="number"] { width: 88px; flex: none; margin-left: auto; }
+.vs .card .d-body label:has(> textarea) { display: flex; flex-direction: column; gap: 4px; }
+.vs .card .d-body details > label { margin-top: 8px; }
+.vs .card .d-sec .srows { border: 1px solid var(--hair); border-radius: 6px; overflow: hidden; }
+.vs .card .d-sec .srows > .srow { padding: 8px 10px; }
+.vs .card .d-sec .srows > .srow + .srow { border-top: 1px solid var(--hair); }
+
+.vs .card .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.vs .card .chip { max-width: 100%; height: auto; min-height: 20px; white-space: normal; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .chip:is(.asks, .repeating, .quiet.late) { color: var(--fg); border-color: var(--vscode-contrastActiveBorder, currentColor); }
+.vs .card details.chip { display: inline-block; }
+.profile-chip > summary { cursor: pointer; }
+.vs .card .profile-chip[open] { display: block; flex-basis: 100%; border-radius: 4px; padding: 2px 7px; }
+.profile-chip[open] > span { display: block; color: var(--fg); margin-top: 2px; }
+
+.session-label { font-size: var(--fs-small); color: var(--p, var(--muted)); }
+.vs .d-sec[data-sec="details"] > details > summary { cursor: pointer; color: var(--muted); }
+.vs .d-sec[data-sec="details"] > details[open] > summary { color: var(--fg); }
+.meta, .refinement .muted { color: var(--muted); }
+.vs .card .muted:last-child { margin-bottom: 0; }
+.cost { font-size: 0.9em; }
+.delivery { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.delivery.refused { color: var(--needs); }
+.completion { display: flex; flex-direction: column; gap: 6px; margin: 0; padding-left: 8px; border-left: 2px solid var(--link); overflow-wrap: anywhere; }
+.completion .muted, .completion .error { margin: 0; }
+.completion > button { align-self: flex-start; }
+.vs .card .completion > div:not([class]) { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.check-failure pre { max-height: 14em; overflow: auto; }
+
+.prompts summary { cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+.prompt-list { max-height: 320px; overflow-y: auto; }
+.prompt-n { color: var(--muted); }
+.prompt { white-space: pre-wrap; overflow-wrap: anywhere; margin: var(--s1) 0; padding-left: 6px; border-left: 2px solid var(--link); }
+.readout { margin-top: 3px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.waiting { margin: 0; font-size: 12px; color: var(--needs); overflow-wrap: anywhere; }
+.agents summary { cursor: pointer; color: var(--muted); }
+.agent { margin: var(--s1) 0; padding-left: 6px; border-left: 2px solid var(--muted); }
+.agent.working { border-left-color: var(--running); }
+.agent.done { color: var(--muted); }
+.agent-head { overflow-wrap: anywhere; }
+.step { margin: 0; padding-left: 8px; border-left: 2px solid var(--link); overflow-wrap: anywhere; }
+.readiness { font-size: 0.9em; }
+.readiness.dependency, .readiness.resource { color: var(--needs); }
+.readiness.blocked, .readiness.attempt { color: var(--err); }
+.readiness.closed { color: var(--muted); }
+.timeline { margin-top: var(--s1); }
+.timeline div { font-family: var(--font-mono); font-size: var(--fs-small); white-space: pre-wrap; margin: 1px 0; }
+.vs .card .card-terminal { margin: 0; }
+
+.plan { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr)); gap: 8px 16px; margin: 0; }
+.plan > * { grid-column: 1 / -1; margin: 0; }
+.plan > label:not(.toggle) { grid-column: auto; }
+.plan > .toggle { justify-self: start; }
+.plan fieldset { min-inline-size: 0; }
+.vs .card .plan-first { display: flex; flex-direction: column; gap: 6px; }
+.vs .card .plan-first > * { margin: 0; }
+.vs .card .plan-first > details > summary { cursor: pointer; color: var(--muted); }
+.vs .card .plan-first > details > p { margin: 4px 0 0; }
+.vs .card .governed { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 8px 12px 12px; border: 1px solid var(--hair2); border-radius: 6px; }
+.vs .card .governed > * { margin: 0; }
+.vs .card .governed > legend { padding: 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.vs .card .governed > .toggle { align-self: flex-start; }
+.report .readout { margin-bottom: var(--s1); }
+.vs .card .d-top .b.pinned { color: var(--running); background: var(--sec); }
+.vs .review-ev { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--hair2); border-radius: 6px; background: var(--sec); }
+.vs .review-ev-h { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.vs .review-ev-h strong { font-size: 12px; color: var(--strong); }
+.vs .review-files { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; font-family: var(--font-mono); font-size: 11px; color: var(--fg); overflow-wrap: anywhere; }
+
+.vs .activity { display: flex; flex-direction: column; gap: 8px; }
+.vs .act-strip { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 2px; height: 10px; }
+.vs .act-sl { border-radius: 2px; background: var(--track); position: relative; }
+.vs .act-sl.st-unknown { background: repeating-linear-gradient(45deg, transparent, transparent 2px, var(--hair2) 2px, var(--hair2) 4px); border: 1px dotted var(--hair2); }
+.vs .act-sl.cat-read { background: var(--act-read, color-mix(in srgb, var(--running) 55%, var(--track))); }
+.vs .act-sl.cat-edit { background: var(--act-edit, var(--review)); }
+.vs .act-sl.cat-shell { background: var(--act-shell, var(--needs)); }
+.vs .act-sl.cat-test { background: var(--act-test, var(--running)); }
+.vs .act-sl.cat-web { background: var(--act-web, var(--link)); }
+.vs .act-sl.cat-agent { background: var(--act-agent, var(--strong)); }
+.vs .act-sl.has-err { outline: 1px solid var(--err); }
+.vs .act-ctx { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+.vs .act-ctx .meter { width: 64px; flex: none; }
+.vs .act-ctx.ctx-warm { --c: var(--warn, var(--needs)); }
+.vs .act-ctx.ctx-warm .muted { color: var(--warn, var(--needs)); }
+.vs .act-ctx.ctx-warm .chip { color: var(--warn, var(--needs)); border-color: color-mix(in srgb, var(--warn, var(--needs)) 50%, transparent); }
+.vs .act-ctx.ctx-hot { --c: var(--err); }
+.vs .act-ctx.ctx-hot .muted { color: var(--err); font-weight: 600; }
+.vs .act-ctx.ctx-hot .chip { color: var(--err); border-color: color-mix(in srgb, var(--err) 50%, transparent); }
+.vs :is(.act-kids, .act-files) summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.vs :is(.act-kid-list, .act-todos ul, .act-files ul) { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.vs :is(.act-kid, .act-todos li) { display: flex; align-items: baseline; gap: 6px; }
+.vs .act-kid { flex-wrap: wrap; }
+.vs .act-todos .td-st { font-size: 11px; color: var(--muted); font-family: var(--font-mono); }
+.vs .act-todos .td-completed { color: var(--muted); text-decoration: line-through; }
+.vs .act-todos .td-in_progress .td-st { color: var(--running); }
+.vs .act-path { font-family: var(--font-mono); font-size: 11px; overflow-wrap: anywhere; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card .d-top .b.pinned { border-color: var(--vscode-contrastActiveBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .act-sl { border: 1px solid var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .act-ctx:is(.ctx-warm, .ctx-hot) :is(.muted, .chip) { color: var(--fg); border-color: var(--vscode-contrastActiveBorder, currentColor); }
+.sel-action { position: fixed; z-index: 60; padding: 2px; border-radius: 6px; background: var(--card, var(--raise)); border: 1px solid var(--hair2); box-shadow: 0 4px 12px var(--shadow); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .sel-action { border-color: var(--vscode-contrastActiveBorder); }
+/* With a 0.16.0 command: why a scheduled start whose time has come waits for Start (card.js). */
+.vs .card p.warn { margin: 0; color: var(--needs); font-weight: 600; }
+/* With a 0.17.0 command: delegation's line on a task opened under a grant, its Details actions and its form (card.js). */
+.vs .card p.deleg-by { margin: 2px 0 0; font-size: var(--fs-small); }
+.vs .card p.deleg-by button.link, .vs .facts button.deleg-n { font: inherit; cursor: pointer; }
+.vs .card .deleg-acts { margin: 4px 0 0; }
+.vs.ea-dialog.deleg-form { max-width: 460px; }
+.vs.ea-dialog.deleg-form .deleg-about { margin: 8px 0; }
+.vs.ea-dialog.deleg-form .deleg-limits { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+.vs.ea-dialog.deleg-form .fld p.muted { margin: 0; font-size: 11px; }

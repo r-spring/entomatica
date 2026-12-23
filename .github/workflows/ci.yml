@@ -1,0 +1,57 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  privacy:
+    name: Privacy guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Run privacy guard self-test
+        run: node tools/privacy-check.js --self-test
+      - name: Scan tracked files
+        run: node tools/privacy-check.js --all
+
+  test:
+    name: Build and test on ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: linux-x64
+          - runner: windows-latest
+            target: windows-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Show toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          node --version
+      - name: Test standalone terminals
+        run: cargo test --locked --test standalone -- --exact independent_terminals --nocapture
+      - name: Check Rust test targets
+        run: cargo check --locked --tests
+      - name: Test VS Code client
+        working-directory: clients/vscode
+        run: npm test

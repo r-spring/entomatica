@@ -1,0 +1,99 @@
+/*
+ * The Accounts list and the meters on the provider strip's pills (accounts.js), with a 0.6.0 command.
+ * Adapted from Robert's own Entomatical board (the reference snapshot in this repository, imported
+ * from Entomatical's repository r-spring/entomatical, branch development/entomatica, at
+ * 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
+ *   media/board/accounts.css, lines 1 to 29, 36 to 41, 48 to 53, 64, 68, 70,
+ *   72, 76, 90 and 96
+ * Changed: the model chips and the Meters and Colors buttons are left out, as they are
+ * on the page. A meter's name is the whole window ("Fable weekly limit"), so its column is wider. The
+ * list sits in the board's Accounts popover (.pop.accts), which scrolls it, and the footer's note
+ * takes a line of its own.
+ */
+.vs .accts > .accounts { display: flex; flex-direction: column; min-height: 0; }
+.vs .accounts header, .vs .accounts footer { display: flex; align-items: center; gap: 6px; padding: 6px 8px 6px 10px; }
+.vs .accounts header, .vs .accts .flt-head { cursor: grab; user-select: none; touch-action: none; }
+.vs .accts.dragging .accounts header, .vs .accts.dragging .flt-head { cursor: grabbing; }
+.vs .accounts header h3 { flex: 0 1 auto; margin: 0; font-size: 14px; color: var(--strong); white-space: nowrap; }
+.vs .accounts header .age { flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; font-size: 12px; color: var(--muted); }
+.vs .accounts header .age[hidden] + .b { margin-left: auto; }
+.vs .accounts footer { flex-wrap: wrap; border-top: 1px solid var(--hair); }
+.vs .accounts footer select { flex: 0 1 auto; height: 24px; margin: 0; padding: 0 6px; border: 1px solid var(--inb); border-radius: var(--r-ctl, 4px);
+  background: var(--input); color: var(--fg); font: inherit; font-size: 12px; }
+.vs .accounts footer > .ac-x { flex: 1 1 100%; }
+.vs .accounts .account { display: flex; flex-direction: column; gap: 4px; padding: 7px 10px; border-top: 1px solid var(--hair); border-left: 3px solid var(--p, transparent); contain: layout style; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .accounts .account { border-left-color: var(--vscode-contrastBorder); }
+.vs .ac-h { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
+.vs .ac-n { flex: 1 1 auto; min-width: 0; max-width: calc(100% - 24px); display: flex; flex-direction: column; line-height: 1.3; }
+.vs .ac-n > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs .ac-n b { color: var(--strong); font-weight: 600; }
+.vs .ac-a { display: inline-flex; flex: none; align-items: center; gap: 8px; margin-left: auto; }
+.vs .ac-n > span, .vs .ac-x { font-size: 12px; color: var(--muted); }
+.vs .ac-x { margin: 0; overflow-wrap: anywhere; }
+.vs .accounts .ac-x.warn { color: var(--needs); }
+.vs .account-order { display: inline-flex; flex: none; gap: 2px; }
+.vs .account-order .b-ico { width: 24px; height: 24px; }
+.vs .ac-m { display: grid; grid-template-columns: minmax(0, 11em) minmax(0, 1fr) 38px; align-items: center; gap: 2px 8px; font-size: 12px; color: var(--muted); }
+.vs .ac-m > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs .ac-m > .ac-x { grid-column: 2 / 4; }
+.vs .ac-m > .ac-eta { grid-column: 2 / 4; font-size: 11px; line-height: 1.2; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vs .ac-m .meter { width: auto; }
+.vs .ac-m b { color: var(--c); text-align: right; font-variant-numeric: tabular-nums; }
+.vs .ac-m.lv-ok b { color: var(--fg); }
+.vs .ac-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 10px 6px; border-top: 1px solid var(--hair); }
+.vs .ac-tabs[hidden] { display: none; }
+.vs .ac-tab { display: inline-flex; align-items: center; height: 22px; padding: 0 6px; border: 1px solid var(--hair2); border-radius: 11px;
+  background: none; color: var(--muted); font: inherit; font-size: 11px; font-weight: 500; cursor: pointer; }
+.vs .ac-tab:hover { background: var(--sec); color: var(--fg); }
+.vs .ac-tab.on { background: color-mix(in srgb, var(--p, var(--strong)) 16%, transparent); border-color: color-mix(in srgb, var(--p, var(--strong)) 55%, transparent); color: var(--p, var(--strong)); font-weight: 600; }
+.vs .ac-empty { margin: 0; padding: 10px; font-size: 12px; border-top: 1px solid var(--hair); }
+.vs .account-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2); font-size: 12px; color: var(--muted); }
+.vs .account-status > span { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+.vs .account-status .account-login { margin-left: auto; flex-shrink: 0; text-align: right; }
+.vs .account-status .account-login[open] { flex: 1 1 100%; }
+.vs .account-login summary { cursor: pointer; }
+.vs .account-login .row { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 8px; }
+.vs .account-login .acct-gear { width: 24px; height: 24px; min-height: 24px; padding: 0; }
+.vs .account-login .acct-gear .ic { width: 13px; height: 13px; }
+
+/* The provider strip: up to three bars of the sign-in with the most room, or "capped". */
+.vs .up-pill.blocked .up-name { opacity: 0.75; }
+.vs .up-bars[data-count="3"] { gap: 1.5px; }
+.vs .up-bars[data-count="3"] .up-bar { height: 3px; }
+.vs .up-bar > i[data-zero] { min-width: 3px; }
+.vs .up-cap { font-size: 10px; font-weight: 600; color: var(--meter-hot); }
+.vs .ib-usage .up-pill.rail-pill .up-bars { width: 34px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .ac-tab.on { color: inherit; background: transparent; border-color: var(--vscode-contrastActiveBorder); }
+
+/* New in this project: the tasks running on a sign-in, each a row that opens its card, the line
+   under a provider's tab that counts them, and the edge of a pill the board is filtered to. */
+.vs .ac-sum { margin: 0; padding: 6px 10px; border-top: 1px solid var(--hair); font-size: 12px; color: var(--fg); }
+.vs .ac-run { display: flex; flex-direction: column; gap: 1px; margin-top: 2px; }
+.vs .ac-run-h { font-size: 11px; font-weight: 600; color: var(--muted); }
+.vs .ac-task { display: grid; grid-template-columns: 14px minmax(0, 1fr); align-items: center; gap: 0 6px; width: 100%; margin: 0; padding: 3px 4px;
+  border: 0; border-radius: var(--r-ctl, 4px); background: none; color: var(--fg); font: inherit; font-size: 12px; line-height: 1.35; text-align: left; cursor: pointer; }
+.vs .ac-task:hover { background: var(--sec); }
+.vs .ac-task > .sti .ic { width: 13px; height: 13px; }
+.vs .ac-task-t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs .ac-task-t b { color: var(--muted); font-weight: 600; font-variant-numeric: tabular-nums; }
+.vs .ac-task-s { grid-column: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted); }
+.vs .up-pill.only { border-style: dashed; border-color: var(--p); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .ac-task:hover { background: transparent; outline: 1px solid var(--vscode-contrastActiveBorder); }
+
+/* With a 0.16.0 command: a window's "runs out ~HH:MM" under its reset, and Daily usage, closed until
+   opened, with each day, its sign-ins and, opened, their tasks (accounts.js). The markup is new. */
+.vs .ac-m > .ac-out { color: var(--fg); }
+.vs .ac-daily { border-top: 1px solid var(--hair); padding: 6px 10px; font-size: 12px; }
+.vs .ac-daily[hidden] { display: none; }
+.vs .ac-daily > summary { cursor: pointer; font-weight: 600; color: var(--strong); }
+.vs .ac-daily-h { display: flex; justify-content: flex-end; margin: 4px 0; }
+.vs .ac-daily-h .b { height: 22px; font-size: 11px; }
+.vs .ac-day { display: flex; flex-direction: column; gap: 2px; margin-top: 6px; }
+.vs .ac-day-h { font-weight: 600; color: var(--fg); font-variant-numeric: tabular-nums; }
+.vs .ac-dsi > summary, .vs .ac-dtask { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 8px; align-items: baseline; padding: 2px 0 2px 12px; }
+.vs .ac-dsi > summary { cursor: pointer; list-style-position: outside; }
+.vs .ac-dtask { padding-left: 24px; }
+.vs .ac-dsi-n, .vs .ac-dtask-n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
+.vs .ac-dsi-m, .vs .ac-dtask-m { color: var(--fg); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.vs .ac-dsi-r, .vs .ac-dtask-r { grid-column: 1 / 3; color: var(--muted); font-size: 11px; }
+.vs .ac-daily-note { margin-top: 6px; }

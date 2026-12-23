@@ -1,0 +1,5 @@
+test/**
+*.vsix
+.vscodeignore
+.gitignore
+recorder/build.js

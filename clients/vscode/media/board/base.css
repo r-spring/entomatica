@@ -1,0 +1,93 @@
+/*
+ * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
+ * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
+ *   media/board.css
+ * Changed: nothing but this note.
+ */
+:root {
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px;
+  --fs-small: 11px; --fs-base: var(--vscode-font-size); --fs-title: 13px;
+  --text: var(--vscode-foreground); --text-muted: var(--vscode-descriptionForeground);
+  --line: var(--vscode-widget-border, var(--vscode-panel-border, transparent));
+  --surface: var(--vscode-editorWidget-background); --radius: 4px;
+}
+body {
+  --status-queued: var(--vscode-descriptionForeground);
+  --status-running: var(--vscode-charts-blue, #3794ff);
+  --status-needs-input: var(--vscode-charts-orange, #d18616);
+  --status-review: var(--vscode-charts-green, #89d185);
+  --status-done: var(--vscode-disabledForeground, var(--vscode-descriptionForeground));
+  --claude-color: #d97757; --codex-color: #4fa8ff; --grok-color: #3fa95a; --antigravity-color: #b392f0;
+  padding: var(--s2); font-family: var(--vscode-font-family); font-size: var(--fs-base); color: var(--text); overflow-wrap: anywhere;
+}
+body.vscode-light { --claude-color: #b5512a; --codex-color: #0069a8; --grok-color: #1a7f37; --antigravity-color: #7e4fc9; }
+
+input, textarea, select { width: 100%; box-sizing: border-box; margin-bottom: var(--s1); padding: var(--s1);
+  color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, transparent); font: inherit; }
+select { width: auto; flex: 1; max-width: 100%; text-overflow: ellipsis; }
+select.open-in { flex: none; margin-bottom: 0; font-size: calc(var(--fs-base) - 2px); min-height: 24px; padding: 0 var(--s1); }
+textarea { resize: vertical; overflow-y: auto; min-height: 3em; max-height: 40vh; caret-color: var(--vscode-input-foreground); }
+input:focus-visible, textarea:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
+::selection { background: var(--vscode-editor-selectionBackground); }
+
+button { color: var(--vscode-button-secondaryForeground, var(--vscode-button-foreground)); background: var(--vscode-button-secondaryBackground, var(--vscode-button-background));
+  border: 1px solid transparent; border-radius: 2px; padding: 2px 6px; cursor: pointer; font: inherit; }
+button, .toggle { font-size: calc(var(--fs-base) - 2px); }
+button:hover { background: var(--vscode-button-secondaryHoverBackground, var(--vscode-button-hoverBackground)); }
+button.primary { color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
+button.primary:hover { background: var(--vscode-button-hoverBackground); }
+button.danger { color: var(--vscode-errorForeground); background: transparent; border-color: var(--vscode-errorForeground); }
+button.danger:hover { background: var(--vscode-inputValidation-errorBackground, transparent); }
+button:disabled { opacity: 0.6; cursor: default; }
+button:not(.link), .toggle { min-height: 24px; box-sizing: border-box; }
+button.link { background: none; border: none; color: var(--vscode-textLink-foreground); padding: 0; }
+button.link:hover { background: none; text-decoration: underline; }
+button:focus-visible, summary:focus-visible, select:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) button { border-color: var(--vscode-contrastBorder, currentColor); }
+
+.row { display: flex; flex-wrap: wrap; gap: var(--s1); align-items: center; }
+.muted { color: var(--text-muted); font-size: 0.9em; margin-bottom: var(--s1); }
+h3 { font-size: var(--fs-small); text-transform: uppercase; letter-spacing: 0.04em; margin: var(--s2) 0 var(--s1); color: var(--text-muted); font-weight: 600; }
+
+.toggle { position: relative; display: inline-flex; align-items: center; gap: 4px; cursor: pointer; user-select: none; padding: 2px 6px;
+  border: 1px solid var(--vscode-checkbox-border, var(--vscode-input-border, var(--text-muted))); border-radius: 2px; color: var(--text-muted); background: transparent; }
+.toggle::before { content: ""; width: 7px; height: 7px; border-radius: 50%; border: 1px solid currentColor; flex: none; }
+.toggle:hover { color: var(--text); background: var(--vscode-toolbar-hoverBackground, transparent); }
+.toggle input[type="checkbox"] { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; padding: 0; pointer-events: none; }
+.toggle:has(input:checked) { color: var(--vscode-inputOption-activeForeground, var(--vscode-button-foreground));
+  background: var(--vscode-inputOption-activeBackground, var(--vscode-button-background)); border-color: var(--vscode-inputOption-activeBorder, var(--vscode-focusBorder)); }
+.toggle:has(input:checked)::before { background: currentColor; }
+.toggle:has(input:disabled) { opacity: 0.5; cursor: not-allowed; }
+.toggle:has(input:focus-visible) { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .toggle:has(input:checked) { border-color: var(--vscode-contrastActiveBorder, currentColor); }
+
+.split-menu { position: absolute; top: calc(100% + 2px); left: 0; z-index: 20; display: flex; flex-direction: column; gap: 2px; padding: var(--s1);
+  width: max-content; max-width: calc(100vw - 2 * var(--s2)); box-sizing: border-box; color: var(--vscode-menu-foreground, var(--text));
+  background: var(--vscode-menu-background, var(--vscode-editorWidget-background, var(--vscode-editor-background, Canvas)));
+  border: 1px solid var(--vscode-menu-border, var(--vscode-widget-border, var(--text-muted))); border-radius: 3px; box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36)); }
+.split-menu[hidden] { display: none; }
+.split-menu.action-menu { position: fixed; z-index: 30; max-height: calc(100vh - 2 * var(--s2)); overflow-y: auto; }
+.split-note { flex-basis: 100%; font-size: var(--fs-small); color: var(--text-muted); white-space: normal; }
+.split-menu button[disabled] { opacity: 0.5; }
+.split-group { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; }
+.split-group > span { min-width: 3.2em; font-size: var(--fs-small); color: var(--text-muted); }
+.split-menu button { padding: 0 6px; color: inherit; background: transparent; }
+.split-menu button:hover { background: var(--vscode-menu-selectionBackground, var(--vscode-toolbar-hoverBackground, transparent)); color: var(--vscode-menu-selectionForeground, inherit); }
+.split-menu button[aria-checked="true"] { color: var(--vscode-inputOption-activeForeground, var(--vscode-button-foreground));
+  background: var(--vscode-inputOption-activeBackground, var(--vscode-button-background)); border-color: var(--vscode-inputOption-activeBorder, var(--vscode-focusBorder)); }
+
+.card-terminal { margin: var(--s2) 0; min-width: 0; border: 1px solid var(--vscode-panel-border); background: var(--vscode-terminal-background, var(--vscode-editor-background)); }
+.card-terminal-header { display: flex; justify-content: space-between; gap: var(--s1); padding: 3px 6px; font-size: 0.9em; }
+.card-terminal-screen { height: 400px; min-height: 120px; max-height: 70vh; resize: vertical; padding: 4px; box-sizing: border-box; overflow: hidden; }
+.card-terminal-screen .xterm { height: 100%; }
+.card-terminal:focus-within { outline: 1px solid var(--vscode-focusBorder); }
+.error, summary.error { color: var(--vscode-errorForeground); }
+
+.helper-tab pre { white-space: pre-wrap; word-break: break-word; font-family: var(--vscode-editor-font-family); font-size: var(--fs-small);
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: var(--s2); }
+.helper-tab .helper-log { max-height: 30vh; overflow-y: auto; }
+.helper-tab .helper-stream { max-height: 45vh; overflow-y: auto; }
+.helper-tab .helper-stream.thinking { color: var(--text-muted); font-style: italic; }
+.helper-tab .helper-text { font-size: var(--fs-base); }
+.helper-tab .helper-source { border-left: 2px solid var(--line); padding-left: var(--s2); margin-bottom: var(--s3); }
+.chip { font-size: var(--fs-small); color: var(--text-muted); border: 1px solid var(--line); border-radius: 9px; padding: 0 7px; line-height: 16px; max-width: 100%; box-sizing: border-box; }

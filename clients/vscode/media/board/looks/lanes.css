@@ -1,0 +1,85 @@
+/*
+ * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
+ * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
+ *   media/board/looks/lanes.css
+ * Changed: nothing but this note.
+ */
+.vs[data-look="lanes"] .l-main { overflow-x: hidden; }
+.vs[data-look="lanes"] .l-body { flex: 1 0 auto; display: flex; flex-direction: column; gap: 8px; }
+
+.vs[data-look="lanes"] .cols { display: flex; gap: 10px; align-items: flex-start; }
+.vs[data-look="lanes"] .cols > .col { flex: 1 1 0; min-width: 0; max-width: 480px; }
+.vs[data-look="lanes"] .cols:has(> .col:is(.s-running, .s-review)) > .col,
+.vs[data-look="lanes"] .cols.shared > .col { max-width: none; }
+.vs[data-look="lanes"] .cols > .rail { flex: none; }
+.vs[data-look="lanes"] .col { display: flex; flex-direction: column; gap: var(--col-gap, 6px); contain: layout style; }
+.vs[data-look="lanes"] .col-h { display: flex; align-items: center; gap: 6px; height: 24px; font-size: 13px; font-weight: 600; color: var(--strong); }
+.vs[data-look="lanes"] .col-h > .sti + span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs[data-look="lanes"] .col-h > .sp { margin-left: -6px; }
+.vs[data-look="lanes"] .col.s-needs:has(.tile) > .col-h { color: var(--c); }
+.vs[data-look="lanes"] .rail { display: flex; flex-direction: column; align-items: center; gap: 6px; box-sizing: border-box; width: 30px; padding: 6px 0;
+  border: 1px dashed var(--hair2); border-radius: 6px; background: none; color: var(--fg); font: inherit; }
+.vs[data-look="lanes"] .rail > span:nth-child(2) { writing-mode: vertical-rl; font-weight: 600; }
+.vs[data-look="lanes"] div.rail { color: var(--muted); }
+.vs[data-look="lanes"] div.rail .spin { animation: none; }
+.vs[data-look="lanes"] button.rail { cursor: pointer; }
+.vs[data-look="lanes"] button.rail.s-needs { color: var(--needs); }
+
+.vs[data-look="lanes"] .tile { overflow: hidden; }
+.vs[data-look="lanes"] .tile .t-h > h3 { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.vs[data-look="lanes"] .tile .acts .split { max-width: 100%; }
+.vs[data-look="lanes"] .tile .acts .b { max-width: 100%; height: auto; min-height: 24px; white-space: normal; }
+.vs[data-look="lanes"] .tile.kid { margin-left: calc(var(--tree-depth, 1) * var(--tree-step)); overflow: visible; contain: style; content-visibility: visible; }
+.vs[data-look="lanes"] .tile.kid::before { border-top-right-radius: max(0px, calc(var(--r-card, 6px) - 1px)); }
+.vs[data-look="lanes"] .tile.kid .tt { font-size: 13px; font-weight: 500; }
+.vs[data-look="lanes"] .tile.kid > .tree-g { right: calc(100% + var(--stripe-w, 3px)); top: calc(-1 * var(--col-gap, 6px) - var(--theme-border-width, 1px) - 1px);
+  bottom: calc(-1 * var(--theme-border-width, 1px)); width: calc(var(--tree-depth, 1) * var(--tree-step)); }
+.vs[data-look="lanes"] .tile.kid > .tree-g > .tg-b { height: calc(var(--col-gap, 6px) + var(--theme-border-width, 1px) + 1px + var(--tree-y)); }
+.vs[data-look="lanes"] .tile.kid > .tree-g > .tg-b::after { content: ""; position: absolute; right: -1px; bottom: -3px; width: 4px; height: 4px;
+  border-radius: 50%; background: var(--tree-line); transition: background-color .14s ease; }
+.vs[data-look="lanes"] .tile.kid + .tile:not(.kid) { margin-top: 6px; }
+.vs[data-look="lanes"] .arranging > .tile.lifted > .tree-g { opacity: .45; }
+.vs[data-look="lanes"] .tile .k-open { flex-wrap: wrap; row-gap: 0; }
+.vs[data-look="lanes"] .tile .k-t { flex: 1 1 48px; }
+.vs[data-look="lanes"] .tile .k-s { margin-left: auto; }
+
+.vs[data-look="lanes"] .edge[data-edge="tile"] { left: 0; right: 0; bottom: 0; height: 6px; cursor: ns-resize; }
+.vs[data-look="lanes"] .edge[data-edge="tile"]::after { left: calc(50% - 16px); bottom: 1px; width: 32px; height: 3px; }
+.vs[data-look="lanes"] .edge[data-edge="lane"] { top: 0; bottom: 0; right: 0; margin-right: -9px; width: 8px; cursor: ew-resize; }
+.vs[data-look="lanes"] .edge[data-edge="card"] { top: 0; bottom: 0; left: 0; width: 6px; cursor: ew-resize; }
+.vs[data-look="lanes"] .edge:is([data-edge="lane"], [data-edge="card"])::after { top: 0; bottom: 0; left: 50%; width: 2px; margin-left: -1px; }
+.vs[data-look="lanes"] .col:not(:has(~ .col)) > .edge { display: none; }
+.vs[data-look="lanes"] .tile.sized { flex-wrap: wrap; align-content: flex-start; column-gap: 12px; box-sizing: border-box; overflow: clip; }
+.vs[data-look="lanes"] .tile.sized.kid { overflow: visible; }
+.vs[data-look="lanes"] .tile.sized > :not(.edge, .tree-g) { flex: none; width: 100%; box-sizing: border-box; }
+.vs[data-look="lanes"] .tile.sized > .t-more { flex: 1 1 1lh; min-height: 0; margin: 0; overflow: hidden; column-count: 1; column-fill: auto;
+  color: var(--muted); font-size: 13px; line-height: 1.4; white-space: pre-line; overflow-wrap: anywhere; }
+.vs[data-look="lanes"] .arranging > .tile { content-visibility: visible; transition: transform .12s; }
+.vs[data-look="lanes"] .arranging > .tile.lifted { z-index: 2; transition: none; border-color: var(--focus); box-shadow: 0 8px 24px -6px var(--shadow); }
+@media (prefers-reduced-motion: reduce) { .vs[data-look="lanes"] .arranging > .tile { transition: none; } }
+
+.vs[data-look="lanes"] .counters { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; }
+.vs[data-look="lanes"] .ctr { display: flex; flex-direction: column; align-items: center; padding: 6px 0 5px; border: 1px solid var(--hair);
+  border-bottom: 2px solid color-mix(in srgb, var(--c) 70%, transparent); border-radius: 6px; background: var(--card); color: var(--fg); font: inherit; cursor: pointer; }
+.vs[data-look="lanes"] .ctr:hover { border-color: var(--hair2); background: var(--sec); }
+.vs[data-look="lanes"] .ctr b { font-size: 16px; line-height: 1.2; color: var(--strong); font-variant-numeric: tabular-nums; }
+.vs[data-look="lanes"] .ctr span { max-width: 100%; font-size: 10.5px; line-height: 1.25; text-align: center; white-space: normal; color: var(--muted); }
+.vs[data-look="lanes"] .ctr:is(.s-needs, .s-review, .s-running) b { color: var(--c); }
+.vs[data-look="lanes"] .ctr[aria-pressed="true"] { border-color: var(--c); background: color-mix(in srgb, var(--c) 12%, var(--card)); }
+.vs[data-look="lanes"] .ctr[aria-pressed="true"]:hover { background: color-mix(in srgb, var(--c) 18%, var(--card)); }
+.vs[data-look="lanes"] .ctr[aria-pressed="true"] :is(b, span) { color: var(--c); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="lanes"] .ctr:hover { background: transparent; outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="lanes"] .ctr[aria-pressed="true"] { background: transparent; border-color: var(--vscode-contrastActiveBorder); }
+.vs[data-look="lanes"] .narrow-panel { display: flex; flex-direction: column; }
+.vs[data-look="lanes"] .narrow-lanes { display: flex; flex-direction: column; gap: 10px; }
+
+.vs[data-look="lanes"] .lane-pill { flex: none; height: 24px; min-height: 24px; padding: 0 6px; font-size: 11px; font-weight: 500; border: 1px solid var(--hair2); border-radius: 999px; }
+.vs[data-look="lanes"] .lane-pill[aria-pressed="true"] { border-color: var(--needs); color: var(--needs); background: color-mix(in srgb, var(--needs) 12%, var(--card)); }
+.vs[data-look="lanes"] .round-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 10px; border: 1px solid var(--hair2); border-radius: 6px; background: var(--card); font-size: 12px; }
+.vs[data-look="lanes"] .round-bar .round-msg { margin-right: auto; font-weight: 500; color: var(--strong); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="lanes"] .lane-pill[aria-pressed="true"] { background: transparent; border-color: var(--vscode-contrastActiveBorder); color: var(--fg); }
+@media (max-width: 259px) { .vs[data-look="lanes"] .ctr span { display: none; } }
+
+.vs[data-look="lanes"] .cmp-pop { --cmp-gap: max(var(--pad), 8px); top: var(--cmp-gap); left: var(--cmp-gap);
+  width: min(740px, calc(100% - 2 * var(--cmp-gap))); max-width: calc(100% - 2 * var(--cmp-gap));
+  max-height: calc(100% - var(--cmp-gap) - 36px); overflow: hidden; display: flex; flex-direction: column; padding: 0; }

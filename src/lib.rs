@@ -1,0 +1,66 @@
+//! Entomatica: a board of interactive agent sessions that needs no editor.
+pub mod activity;
+mod agy;
+mod alike;
+mod attach;
+mod board;
+pub mod chat;
+pub mod claim;
+mod cli;
+mod codex_panel;
+pub mod context_store;
+pub mod council;
+pub mod dag;
+mod deliver;
+pub mod discover;
+mod doctor;
+mod ending;
+mod faults;
+mod fence;
+mod finish;
+mod follow;
+pub mod grok_panel;
+mod handoff;
+mod heard;
+mod history;
+mod helper;
+mod hold;
+mod home;
+mod hooks;
+pub mod identity;
+mod limits;
+mod models;
+mod panel;
+pub mod plans;
+pub mod pr;
+pub mod profiles;
+mod program;
+mod prompts;
+mod provider;
+mod prune;
+mod recall;
+mod refine;
+mod relay;
+mod review;
+pub mod runs;
+mod schedule;
+pub mod search_index;
+mod session;
+pub mod setup;
+pub mod subagent_hooks;
+pub mod transcripts;
+mod tty;
+mod usage;
+pub mod vault;
+mod view;
+mod wire;
+pub mod wrap;
+pub mod wsl;
+
+pub use cli::run as cli;
+pub use grok_panel::grok;
+pub use relay::codex;
+
+/// Serializes lib unit tests that mutate process-wide env vars such as `ENTOMATICA_HOME`.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

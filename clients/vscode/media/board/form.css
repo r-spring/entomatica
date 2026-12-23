@@ -1,0 +1,105 @@
+/*
+ * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
+ * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
+ *   media/board/form.css
+ * Changed: nothing but this note.
+ */
+.vs.horizon-case textarea { width: 100%; box-sizing: border-box; resize: vertical; line-height: 1.5; margin-bottom: 10px; }
+.vs.horizon-case pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 24vh; overflow: auto; }
+.vs.horizon-case .row { flex-wrap: wrap; gap: 6px; }
+.vs .cmp-wrap { display: flex; flex-direction: column; gap: 4px; }
+.vs .cmp-h { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; }
+.vs .cmp-h h3 { flex: 0 1 auto; font-size: 14px; font-weight: 600; color: var(--strong); }
+.vs .cmp-h .agent-key { margin-left: auto; }
+.vs .cmp-h > .b-ico { flex: none; width: 24px; height: 24px; min-height: 24px; }
+.vs .cmp { display: flex; flex-direction: column; gap: 5px; }
+.vs .cmp > p, .vs .cmp > .muted { margin: 0; font-size: 12px; }
+.vs .cmp > div:empty { display: none; }
+.vs .cmp > .cmp-warn, .vs .cmp > .profile-note.asks { color: var(--needs); }
+.vs .cmp > .cmp-inst-warn { display: flex; flex-wrap: wrap; gap: 4px; }
+.vs .cmp > .cmp-dup { display: flex; flex-direction: column; gap: 4px; }
+.vs .cmp-dup-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--fg); }
+.vs .cmp-dup-why { flex: 1 1 auto; min-width: 120px; }
+
+.vs .cmp > .cmp-sub { display: grid; grid-template-columns: auto 1fr; align-items: start; column-gap: 4px; font-size: 13px; line-height: 20px; color: var(--fg); }
+.vs .cmp > .cmp-sub > span { grid-column: 1 / -1; font-size: 12px; line-height: 16px; color: var(--muted); }
+.vs .cmp > .cmp-sub > button { display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; box-sizing: border-box;
+  min-height: 24px; margin: 0; padding: 2px 6px; border: 1px solid var(--sec-b); border-radius: 4px; background: var(--sec); color: var(--strong);
+  font: inherit; font-size: 13px; font-weight: 500; line-height: 18px; }
+.vs .cmp > .cmp-sub > button:hover { background: color-mix(in srgb, var(--fg) 8%, var(--sec)); }
+.vs .cmp > .cmp-sub > button:not(:only-child) { width: 24px; height: 24px; min-height: 24px; margin-block: -2px; padding: 0; border-color: transparent; background: none; color: var(--fg); }
+.vs .cmp > .cmp-sub > button:not(:only-child):hover { background: var(--sec); }
+
+.vs .cmp > .cmp-refused { display: flex; flex-direction: column; gap: 8px; }
+.vs .cmp-refused > p { margin: 0; font-size: 12px; color: var(--muted); }
+.vs .cmp-refused > .row { flex-wrap: nowrap; align-items: flex-start; gap: 8px; }
+.vs .cmp-refused .b-sec { flex: 0 1 auto; justify-content: flex-start; text-align: left; }
+
+.vs .cmp-box { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 4px; padding-bottom: 3px; border: 1px solid var(--inb); border-radius: 6px; background: var(--input); }
+.vs .cmp-box:focus-within { border-color: var(--focus); }
+.vs .cmp-box .dictate { display: contents; }
+.vs .cmp-box textarea { flex: 1 1 100%; display: block; width: 100%; min-height: 44px; margin: 0; padding: 5px 8px; border: 0;
+  border-bottom: 1px solid var(--hair); border-radius: 6px 6px 0 0; background: none; color: var(--fg); outline: none; resize: vertical; }
+.vs .cmp-box button { display: inline-flex; align-items: center; gap: 4px; height: 24px; min-height: 24px; padding: 0 4px; border: 0; border-radius: 4px; background: none; color: var(--fg); font-size: 12px; }
+.vs .cmp-box button:hover { background: var(--sec); }
+.vs .cmp-box .dictate > button:first-of-type, .no-dictation .vs .cmp-box .attach { margin-left: 4px; }
+.no-dictation .vs .cmp-box .dictate > button:not(.attach) { display: none; }
+.vs .cmp-tools { flex: 1 1 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px; padding: 0 4px 0 0; font-size: 12px; color: var(--muted); }
+.vs .cmp-tools > .prompt-row { gap: 4px; }
+.vs .cmp-tools:not(:has(.prompt-row > :not([hidden]))), .vs .cmp-opts:not(:has(> :not([hidden]))) { display: none; }
+.vs .cmp-tpl { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 3px 4px; padding: 3px 6px 0; border-top: 1px solid var(--hair); font-size: 12px; color: var(--muted); }
+.vs .cmp-tpl > button { border: 1px solid var(--hair2); padding: 0 6px; color: var(--muted); }
+.vs .cmp-tpl > button:hover { color: var(--strong); border-color: var(--sec-b); }
+.vs .cmp-tpl > .cmp-checking { font-style: italic; }
+.vs .cmp-tpl > .warn { color: var(--needs); }
+.vs .cmp-tpl[hidden] { display: none; }
+
+.prompt-template-editor { box-sizing: border-box; width: min(560px, calc(100% - 16px)); max-height: calc(100% - 16px);
+  padding: 12px; border: 1px solid var(--vscode-contrastBorder, var(--hair2)); border-radius: 6px; background: var(--raise); color: var(--fg); }
+.prompt-template-editor::backdrop { background: rgb(0 0 0 / .45); }
+.prompt-template-editor header { margin-bottom: 8px; }
+.prompt-template-editor .prompt-editor-fields { min-width: 0; margin: 0; padding: 0; border: 0; gap: 8px; }
+.prompt-template-editor textarea { min-height: 5em; max-height: 45vh; }
+.prompt-template-editor [role="status"]:not(:empty), .prompt-template-editor .prompt-editor-error:not([hidden]) { margin-top: 6px; }
+.prompt-template-editor [role="alert"] { color: var(--err); }
+.prompt-template-editor [hidden] { display: none; }
+
+.vs .fld .cmp-headroom { margin: 0; font-size: 11px; color: var(--muted); line-height: 1.3; }
+.vs .fld .cmp-headroom.warn, .vs .fld .cmp-limit-note { color: var(--needs); font-size: 11px; line-height: 1.3; margin: 0; }
+
+.vs :is(.cmp-grid, .cmp-orch) { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(9em, 100%), 1fr)); gap: 4px 6px; }
+.vs .cmp-orch { padding: 5px 6px; border: 1px solid var(--hair); border-radius: 4px; background: color-mix(in srgb, var(--sec) 45%, transparent); }
+.vs .cmp-orch[hidden] { display: none; }
+.vs .fld { display: flex; flex-direction: column; gap: 2px; }
+.vs .fld:not(:has(> :not(label, [hidden]))) { display: none; }
+.vs .fld > label { font-size: 11px; line-height: 14px; color: var(--muted); }
+.vs .fld select { flex: none; width: 100%; height: 26px; margin: 0; padding: 0 4px; border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); }
+.vs .fld[data-provider] select { border-left: 3px solid var(--p); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .fld[data-provider] select { border-left-color: var(--vscode-contrastBorder); }
+.vs .fld select option:disabled { color: var(--muted); }
+.vs .fld.warn select { border-color: var(--bypass); color: var(--bypass); }
+.vs .fld .hint { display: flex; align-items: center; gap: 4px; font-size: 11px; line-height: 14px; color: var(--bypass); }
+.vs .fld.asana-bar:has(> select:not(.ctx-source):not([hidden])) > .ctx-source { height: 22px; font-size: 11px; color: var(--muted); }
+
+.vs .cmp-help { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.vs .cmp-opts { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 10px; }
+.vs .cmp .toggle.sw, .vs .cmp .toggle.sw:hover, .vs .cmp .toggle.sw:has(input:checked) { gap: 6px; padding: 0; border: 0; border-radius: 0; background: none; color: var(--strong); font-size: inherit; outline: none; }
+.vs .cmp .toggle.sw::before { content: none; }
+.vs .cmp .sw-t { position: relative; flex: none; box-sizing: border-box; width: 28px; height: 16px; border: 1px solid var(--muted); border-radius: 8px; }
+.vs .cmp .sw-t::after { content: ""; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 50%; background: var(--fg); transition: transform 0.12s; }
+.vs .cmp .sw input:checked + .sw-t { background: var(--accent); border-color: var(--accent); }
+.vs .cmp .sw input:checked + .sw-t::after { transform: translateX(12px); background: var(--btn-fg); }
+.vs .cmp .sw input:focus-visible + .sw-t { outline: 1px solid var(--focus); outline-offset: 2px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .cmp .sw input:checked + .sw-t { border-color: var(--vscode-contrastActiveBorder); }
+@media (prefers-reduced-motion: reduce) { .vs .cmp .sw-t::after { transition: none; } }
+.vs .cmp-opts > .split { align-items: center; gap: 2px; }
+.vs .cmp-opts > .split > .split-arrow { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--muted); }
+.vs .cmp-opts > .split > .split-arrow:hover { background: var(--sec); color: var(--fg); }
+
+.vs .cmp .add { flex: 0 1 auto; flex-wrap: wrap; row-gap: 6px; margin-left: auto; }
+.vs .cmp:not(.has-text) .add { opacity: 0.45; }
+.vs .cmp:not(.has-text) .add .b { cursor: not-allowed; }
+.vs .cmp .add > select { flex: none; width: auto; height: 24px; margin: 0; padding: 0 4px; border: 1px solid var(--inb); border-left: 0; border-radius: 0 4px 4px 0; background: var(--input); color: var(--fg); font-size: 12px; }
+.vs .cmp .add:not(:has(> select:not([hidden]))) > .b-pri { border-radius: 4px; }
+.vs .cmp .plan-prompt > summary, .vs .cmp .profile-lists > summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.vs .cmp .plan-prompt > textarea { margin: 6px 0 0; }

@@ -1,0 +1,291 @@
+//! The feed a client keeps open: what it sends first, how soon a change reaches it, and that it
+//! ends with its input. No providers, network or editor.
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const CLI: &str = env!("CARGO_BIN_EXE_entomatica");
+const SOON: Duration = Duration::from_secs(3);
+
+struct Place {
+    project: PathBuf,
+    home: PathBuf,
+}
+
+fn scratch(prefix: &str) -> tempfile::TempDir {
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join(".scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(scratch)
+        .unwrap()
+}
+
+// The project and the user folder are both named outright, so that no command here can reach the
+// board this test runs beside or the user's own ~/.entomatica.
+fn command(place: &Place, args: &[&str]) -> Command {
+    let mut command = Command::new(CLI);
+    command
+        .current_dir(&place.project)
+        .env("ENTOMATICA_HOME", &place.home)
+        .env_remove("ENTOMATICA_PROJECT")
+        .env_remove("ENTOMATICA_TASK")
+        .env_remove("ENTOMATICA_ATTEMPT")
+        .arg("--project")
+        .arg(&place.project)
+        .args(args);
+    command
+}
+
+fn invoke(place: &Place, args: &[&str]) -> Output {
+    command(place, args).stdin(Stdio::null()).output().unwrap()
+}
+
+fn ok(place: &Place, args: &[&str]) -> String {
+    let out = invoke(place, args);
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+// A running feed. Dropping it, as a failed assertion does, ends the process.
+struct Feed {
+    child: Child,
+    input: Option<ChildStdin>,
+    lines: Receiver<(Instant, Value)>,
+    // Lines passed over while looking for another, in the order they came.
+    early: Vec<(Instant, Value)>,
+}
+
+impl Feed {
+    fn start(place: &Place) -> Self {
+        let mut child = command(place, &["follow"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = child.stdout.take().unwrap();
+        let (send, lines) = mpsc::channel();
+        // Each line is timed as it arrives, so a delay is measured from the feed and not from
+        // when the test got round to reading it.
+        thread::spawn(move || {
+            for line in BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                let value =
+                    serde_json::from_str(&line).unwrap_or_else(|_| json!({ "unparsed": line }));
+                if send.send((Instant::now(), value)).is_err() {
+                    break;
+                }
+            }
+        });
+        Feed {
+            input: child.stdin.take(),
+            child,
+            lines,
+            early: Vec::new(),
+        }
+    }
+
+    fn next(&mut self) -> Value {
+        if !self.early.is_empty() {
+            return self.early.remove(0).1;
+        }
+        self.lines
+            .recv_timeout(SOON)
+            .expect("The feed said nothing for 3 s")
+            .1
+    }
+
+    // The first line of a type that passes the check, and when it arrived.
+    fn find(&mut self, kind: &str, check: impl Fn(&Value) -> bool) -> (Instant, Value) {
+        self.find_within(kind, check, SOON)
+    }
+
+    fn find_within(
+        &mut self,
+        kind: &str,
+        check: impl Fn(&Value) -> bool,
+        wait: Duration,
+    ) -> (Instant, Value) {
+        if let Some(i) = self
+            .early
+            .iter()
+            .position(|(_, v)| v["type"] == kind && check(v))
+        {
+            return self.early.remove(i);
+        }
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let (at, value) = self.lines.recv_timeout(left).unwrap_or_else(|_| {
+                let seen: Vec<_> = self.early.iter().map(|(_, v)| v).collect();
+                panic!("No such {kind} line within {wait:?}. Passed over: {seen:?}")
+            });
+            if value["type"] == kind && check(&value) {
+                return (at, value);
+            }
+            self.early.push((at, value));
+        }
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn millis(from: Instant, to: Instant) -> i128 {
+    if to >= from {
+        to.duration_since(from).as_millis() as i128
+    } else {
+        -(from.duration_since(to).as_millis() as i128)
+    }
+}
+
+#[test]
+fn a_client_follows_the_board() {
+    let temp = scratch("follow-");
+    let place = Place {
+        project: temp.path().join("project"),
+        home: temp.path().join("home"),
+    };
+    std::fs::create_dir(&place.project).unwrap();
+    ok(&place, &["init", "2"]);
+
+    let mut feed = Feed::start(&place);
+    let hello = feed.next();
+    assert_eq!(hello["type"], "hello", "{hello}");
+    assert_eq!(hello["protocol"], 1);
+    assert_eq!(hello["command"], env!("CARGO_PKG_VERSION"));
+    let board = feed.next();
+    assert_eq!(board["type"], "board", "{board}");
+    assert_eq!(board["trusted"], true);
+    assert_eq!(board["board"]["tasks"], json!([]));
+    feed.find("prefs", |v| v["prefs"] == json!({}));
+    feed.find("look", |v| v["look"] == json!({}));
+    feed.find("accounts", |v| v["accounts"] == json!([]));
+    feed.find("limits", |v| v["limits"] == json!([]));
+
+    let asked = Instant::now();
+    ok(&place, &["add", "One"]);
+    let returned = Instant::now();
+    let (arrived, board) = feed.find("board", |v| {
+        v["board"]["tasks"].as_array().is_some_and(|t| t.len() == 1)
+    });
+    let task = &board["board"]["tasks"][0];
+    assert_eq!(task["title"], "One");
+    assert_eq!(task["unread"], 0);
+    println!(
+        "The board line arrived {} ms after add returned ({} ms after add was run)",
+        millis(returned, arrived),
+        millis(asked, arrived)
+    );
+    feed.find("events", |v| {
+        v["events"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|e| e["kind"] == "added"))
+    });
+
+    let look = json!({ "theme": "harbour-dark", "density": "compact" });
+    let file = temp.path().join("look.json");
+    std::fs::write(&file, look.to_string()).unwrap();
+    ok(&place, &["look", "--set-file", file.to_str().unwrap()]);
+    feed.find("look", |v| v["look"] == look);
+
+    ok(&place, &["pref", "ui.pins", "--value", "[1]"]);
+    feed.find("prefs", |v| v["prefs"]["ui.pins"] == "[1]");
+    assert!(
+        !invoke(&place, &["pref", "board"]).status.success(),
+        "The board's identity was readable as a preference"
+    );
+
+    drop(feed.input.take());
+    let deadline = Instant::now() + SOON;
+    let status = loop {
+        if let Some(status) = feed.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "The feed was still running 3 s after its input closed"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success());
+}
+
+// A holder that has stopped answering holds up nothing else on the feed: the board still comes,
+// and the screen is said to be gone. A task's details come when a client asks for them.
+#[test]
+fn a_silent_holder_does_not_stall_the_feed() {
+    use interprocess::local_socket::{prelude::*, GenericNamespaced, ListenerOptions};
+    use std::io::Write;
+    let temp = scratch("silent-");
+    let place = Place {
+        project: temp.path().join("project"),
+        home: temp.path().join("home"),
+    };
+    std::fs::create_dir(&place.project).unwrap();
+    ok(&place, &["init", "2"]);
+    ok(&place, &["add", "One"]);
+
+    // A task that looks held, whose holder lets a caller in and then says nothing.
+    let name = format!("entomatica-silent-{}.sock", std::process::id());
+    let listener = ListenerOptions::new()
+        .name(name.as_str().to_ns_name::<GenericNamespaced>().unwrap())
+        .create_sync()
+        .unwrap();
+    thread::spawn(move || {
+        let mut callers = Vec::new();
+        while let Ok(caller) = listener.accept() {
+            callers.push(caller);
+        }
+    });
+    let db = rusqlite::Connection::open(
+        place.project.join(".entomatica").join("board.sqlite3"),
+    )
+    .unwrap();
+    db.execute("UPDATE tasks SET state='running',attempt=1 WHERE id=1", [])
+        .unwrap();
+    db.execute(
+        "INSERT INTO endpoints(task,attempt,name,token) VALUES (1,1,?1,'none')",
+        [&name],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut feed = Feed::start(&place);
+    feed.find("board", |_| true);
+    let input = feed.input.as_mut().unwrap();
+    writeln!(input, "{}", json!({ "type": "watch", "ids": [1], "lines": 10 })).unwrap();
+    writeln!(input, "{}", json!({ "type": "detail", "ids": [1] })).unwrap();
+    input.flush().unwrap();
+    let (_, detail) = feed.find("detail", |v| v["id"] == 1);
+    assert_eq!(detail["turns"], json!([]), "{detail}");
+    // Asked again, as a rebuilt page does, the feed answers again.
+    let input = feed.input.as_mut().unwrap();
+    writeln!(input, "{}", json!({ "type": "detail", "ids": [1] })).unwrap();
+    input.flush().unwrap();
+    feed.find("detail", |v| v["id"] == 1);
+
+    // The holder has been asked by now and is not answering.
+    thread::sleep(Duration::from_millis(700));
+    ok(&place, &["add", "Two"]);
+    feed.find("board", |v| {
+        v["board"]["tasks"].as_array().is_some_and(|t| t.len() == 2)
+    });
+    feed.find_within(
+        "screen",
+        |v| v["id"] == 1 && v["gone"] == true,
+        Duration::from_secs(8),
+    );
+}

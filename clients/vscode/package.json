@@ -1,0 +1,691 @@
+{
+  "name": "entomatica",
+  "displayName": "Entomatica",
+  "description": "A board for the standalone Entomatica command, in eight layouts with themes. Queue tasks and run each one where you can see it.",
+  "version": "0.10.2",
+  "publisher": "r-spring",
+  "license": "GPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/r-spring/entomatica.git",
+    "directory": "clients/vscode"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "workspaceContains:.entomatica/board.sqlite3",
+    "onWebviewPanel:entomatica.antigravityTab"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "entomatica",
+          "title": "Entomatica",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "entomatica": [
+        {
+          "type": "webview",
+          "id": "entomatica.board",
+          "name": "Board"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "entomatica.addTask",
+        "title": "Add Task",
+        "category": "Entomatica",
+        "icon": "$(add)"
+      },
+      {
+        "command": "entomatica.startNext",
+        "title": "Start Next Queued Task",
+        "category": "Entomatica",
+        "icon": "$(play)"
+      },
+      {
+        "command": "entomatica.openBoard",
+        "title": "Open Board in Editor",
+        "category": "Entomatica",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "entomatica.openDesk",
+        "title": "Open Live Terminal Board",
+        "category": "Entomatica",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "entomatica.refresh",
+        "title": "Refresh",
+        "category": "Entomatica",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "entomatica.setLimit",
+        "title": "Set Number of Slots",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.chooseLayout",
+        "title": "Choose Layout",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.appearance",
+        "title": "Edit Appearance",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.turnOn",
+        "title": "Turn On in This Folder",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.turnOff",
+        "title": "Turn Off in This Folder",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.connectClaudePanel",
+        "title": "Connect Claude's Panel",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.disconnectClaudePanel",
+        "title": "Disconnect Claude's Panel",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.connectCodexPanel",
+        "title": "Connect Codex's Panel",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.disconnectCodexPanel",
+        "title": "Disconnect Codex's Panel",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.focusBoard",
+        "title": "Focus Board",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.search",
+        "title": "Search Tasks",
+        "category": "Entomatica",
+        "icon": "$(search)"
+      },
+      {
+        "command": "entomatica.showErrors",
+        "title": "Show Error Log",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.openSettings",
+        "title": "Open Settings",
+        "category": "Entomatica",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "entomatica.restartExtensions",
+        "title": "Restart Extensions in This Window",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.dictateTerminal",
+        "title": "Dictate into the Terminal",
+        "category": "Entomatica",
+        "icon": "$(mic)"
+      },
+      {
+        "command": "entomatica.stopDictation",
+        "title": "Stop Dictation and Keep the Text",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.cancelDictation",
+        "title": "Cancel Dictation",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.setUpDictation",
+        "title": "Set Up Dictate",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.review.open",
+        "title": "Since my last review",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.review.addNote",
+        "title": "Add review note",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.review.saveNote",
+        "title": "Save review note",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.review.removeNote",
+        "title": "Remove Review Note",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.review.preview",
+        "title": "Preview review notes",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.review.sendNotes",
+        "title": "Send review notes to task",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.review.mark",
+        "title": "Mark reviewed",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.review.diffWith",
+        "title": "Review diff with…",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.setupWorkspace",
+        "title": "Set Up This Workspace",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.parkAllAndSweepOrphans",
+        "title": "Park All & Sweep Orphans",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.setupLocalSpeech",
+        "title": "Set Up Local Speech (Whisper or Parakeet)",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.parakeetFiles",
+        "title": "Parakeet: Transcribe Audio Files",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.connectGrokPanel",
+        "title": "Connect Grok's Panel...",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.disconnectGrokPanel",
+        "title": "Disconnect Grok's Panel...",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.manageProfileTemplates",
+        "title": "Capability Profiles",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.runPlan",
+        "title": "Run a Plan...",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.openPrs",
+        "title": "Pull Requests",
+        "category": "Entomatica",
+        "icon": "$(git-pull-request)"
+      },
+      {
+        "command": "entomatica.planFirst",
+        "title": "Plan First...",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.pauseRun",
+        "title": "Pause Run",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.resumeRun",
+        "title": "Resume Run",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.stopRun",
+        "title": "Stop Run",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.archiveRun",
+        "title": "Archive Run",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.exportEvidence",
+        "title": "Export Run Evidence",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.runDoctor",
+        "title": "Run Environment Doctor",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.context.obsidian",
+        "title": "Obsidian Context…",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.context.obsidianScan",
+        "title": "Scan Obsidian Vault…",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.context.asana",
+        "title": "Asana Context…",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.context.asanaRefresh",
+        "title": "Refresh Asana…",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.issues.list",
+        "title": "List Repository Issues…",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.vault.upload",
+        "title": "Upload Task to Encrypted Vault…",
+        "category": "Entomatica"
+      }
+    ],
+    "keybindings": [
+      {
+        "key": "ctrl+alt+e",
+        "mac": "cmd+alt+e",
+        "command": "entomatica.focusBoard"
+      },
+      {
+        "key": "f8",
+        "command": "entomatica.dictateTerminal",
+        "when": "terminalFocus"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "entomatica.search",
+          "when": "entomatica.newer"
+        },
+        {
+          "command": "entomatica.showErrors",
+          "when": "entomatica.newer"
+        },
+        {
+          "command": "entomatica.stopDictation",
+          "when": "entomatica.dictating"
+        },
+        {
+          "command": "entomatica.cancelDictation",
+          "when": "entomatica.dictating"
+        },
+        {
+          "command": "entomatica.connectCodexPanel",
+          "when": "entomatica.codexPanels"
+        },
+        {
+          "command": "entomatica.disconnectCodexPanel",
+          "when": "entomatica.codexPanels"
+        },
+        {
+          "command": "entomatica.connectGrokPanel",
+          "when": "entomatica.grokPanels"
+        },
+        {
+          "command": "entomatica.disconnectGrokPanel",
+          "when": "entomatica.grokPanels"
+        },
+        {
+          "command": "entomatica.openPrs",
+          "when": "entomatica.on"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "entomatica.addTask",
+          "when": "view == entomatica.board",
+          "group": "navigation@1"
+        },
+        {
+          "command": "entomatica.startNext",
+          "when": "view == entomatica.board",
+          "group": "navigation@2"
+        },
+        {
+          "command": "entomatica.openBoard",
+          "when": "view == entomatica.board",
+          "group": "navigation@3"
+        },
+        {
+          "command": "entomatica.refresh",
+          "when": "view == entomatica.board",
+          "group": "navigation@4"
+        },
+        {
+          "command": "entomatica.openSettings",
+          "when": "view == entomatica.board",
+          "group": "navigation@5"
+        },
+        {
+          "command": "entomatica.setLimit",
+          "when": "view == entomatica.board",
+          "group": "1_board@1"
+        },
+        {
+          "command": "entomatica.chooseLayout",
+          "when": "view == entomatica.board && entomatica.on",
+          "group": "1_board@2"
+        },
+        {
+          "command": "entomatica.appearance",
+          "when": "view == entomatica.board && entomatica.on",
+          "group": "1_board@3"
+        },
+        {
+          "command": "entomatica.search",
+          "when": "view == entomatica.board && entomatica.on && entomatica.newer",
+          "group": "1_board@4"
+        },
+        {
+          "command": "entomatica.showErrors",
+          "when": "view == entomatica.board && entomatica.on && entomatica.newer",
+          "group": "1_board@5"
+        },
+        {
+          "command": "entomatica.turnOn",
+          "when": "view == entomatica.board && !entomatica.on",
+          "group": "2_power@1"
+        },
+        {
+          "command": "entomatica.turnOff",
+          "when": "view == entomatica.board && entomatica.on",
+          "group": "2_power@2"
+        },
+        {
+          "command": "entomatica.connectClaudePanel",
+          "when": "view == entomatica.board",
+          "group": "3_panel@1"
+        },
+        {
+          "command": "entomatica.disconnectClaudePanel",
+          "when": "view == entomatica.board",
+          "group": "3_panel@2"
+        },
+        {
+          "command": "entomatica.connectCodexPanel",
+          "when": "view == entomatica.board && entomatica.codexPanels",
+          "group": "3_panel@3"
+        },
+        {
+          "command": "entomatica.disconnectCodexPanel",
+          "when": "view == entomatica.board && entomatica.codexPanels",
+          "group": "3_panel@4"
+        },
+        {
+          "command": "entomatica.connectGrokPanel",
+          "when": "view == entomatica.board && entomatica.grokPanels",
+          "group": "3_panel@5"
+        },
+        {
+          "command": "entomatica.disconnectGrokPanel",
+          "when": "view == entomatica.board && entomatica.grokPanels",
+          "group": "3_panel@6"
+        },
+        {
+          "command": "entomatica.openPrs",
+          "when": "view == entomatica.board && entomatica.on",
+          "group": "1_board@6"
+        }
+      ],
+      "comments/comment/title": [
+        {
+          "command": "entomatica.review.removeNote",
+          "when": "commentController == entomatica.review && comment == entomatica.reviewNote"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Entomatica",
+      "properties": {
+        "entomatica.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "markdownDescription": "Where the `entomatica` command is. Leave empty to find it on your PATH, then in `~/.cargo/bin`."
+        },
+        "entomatica.programs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "claude",
+            "codex",
+            "grok",
+            "agy",
+            "gemini"
+          ],
+          "scope": "machine-overridable",
+          "markdownDescription": "Programs offered when you start a task that has no agent, each with any arguments, for example `claude --model opus`. Only those found on your PATH are listed. You always choose one yourself. Nothing is started from a task's title."
+        },
+        "entomatica.notifications": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show a message when a task needs your answer, is ready for review or failed, with a button that opens its card. Only what happens while this window is open is shown."
+        },
+        "entomatica.cardTerminal.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a real terminal in the open card of a task running in a terminal that keeps running (needs the entomatica command 0.19.0 or later). Off: the card shows the session's screen and a box to type a line."
+        },
+        "entomatica.cardTerminal.fontSize": {
+          "type": "number",
+          "default": 12,
+          "minimum": 6,
+          "maximum": 48,
+          "description": "Font size of the terminal in a card, in pixels."
+        },
+        "entomatica.cardTerminal.fontFamily": {
+          "type": "string",
+          "default": "",
+          "description": "Font family of the terminal in a card. Empty uses the editor's font."
+        },
+        "entomatica.cardTerminal.scrollback": {
+          "type": "number",
+          "default": 2000,
+          "minimum": 0,
+          "maximum": 100000,
+          "description": "Lines the terminal in a card keeps above the screen. The initial history fetched on attach is capped at 10,000 lines."
+        },
+        "entomatica.cardTerminal.height": {
+          "type": "number",
+          "default": 320,
+          "minimum": 120,
+          "maximum": 2000,
+          "description": "Height of the terminal in a card, in pixels."
+        },
+        "entomatica.cardTerminal.cursorBlink": {
+          "type": "boolean",
+          "default": false,
+          "description": "Blink the cursor of the terminal in a card."
+        },
+        "entomatica.card.cacheWarmthCue": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a subtle prompt-cache warmth indicator on active Claude cards (5-minute TTL)."
+        },
+        "entomatica.usage.refreshMinutes": {
+          "type": "number",
+          "default": 15,
+          "minimum": 0,
+          "markdownDescription": "How often, in minutes, Entomatica asks each sign-in's own program who is signed in and how much of its allowance is used, from the first time a board is on screen in this window. No prompt is sent and no model is called. 0 asks only when you choose Refresh in the accounts list."
+        },
+        "entomatica.limits.moveOn": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "When a task stops at a usage limit, end its session and carry it on with the next sign-in that has room, in a new conversation, and say so. Off: Entomatica asks you each time."
+        },
+        "entomatica.models.strict": {
+          "type": "boolean",
+          "default": false,
+          "description": "Refuse unlisted model names unless a task sets --allow-unlisted (syncs board pref ui.strict_models)."
+        },
+        "entomatica.delegation.autoOnSubcard": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically grant scoped delegation on a task's first subcard (syncs board pref ui.auto_delegate)."
+        },
+        "entomatica.checks.timeoutSeconds": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 86400,
+          "description": "Per-check timeout in seconds, or 0 for no timeout (syncs board pref ui.check_timeout_secs)."
+        },
+        "entomatica.terminal.location": {
+          "type": "string",
+          "enum": [
+            "editor",
+            "panel"
+          ],
+          "enumDescriptions": [
+            "A tab in the editor area.",
+            "The terminal panel."
+          ],
+          "default": "editor",
+          "description": "Where a task's terminal opens: as a tab in the editor area, or in the terminal panel."
+        },
+        "entomatica.terminal.tabs": {
+          "type": "string",
+          "enum": [
+            "otherTabs",
+            "first",
+            "active",
+            "right"
+          ],
+          "enumDescriptions": [
+            "With the other task and conversation tabs: the group that has the most of them, else the group with the most tabs. Started from New task, never over a board tab that is in front.",
+            "The first editor group.",
+            "The group you are in.",
+            "The group furthest to the right, or a new one beside the one you are in."
+          ],
+          "default": "otherTabs",
+          "description": "Which editor group a task's terminal tab opens in, and a task's new conversation in Claude's panel or its tab in Antigravity's panel. A tab that is already open stays where it is."
+        },
+        "entomatica.antigravity.archiveWhenDone": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "When a task that opened in Antigravity's panel is finished or marked done, archive its conversation in Antigravity's list of conversations and close its tab. Nothing else in Antigravity is changed. Off: the conversation stays in the list."
+        },
+        "entomatica.experimental.longHorizon": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Experimental, for the LongHoriZen research tool. Adds **Long Horizon** to New task: from your draft it proposes a short test-case plan by fixed rules (no model is called), which you edit and attach to the prompt; **Queue question** and **Save local check** each write one small file in `~/.longhorizen/inbox`, only when you click them; and a task you attached a test case to writes one anonymous outcome receipt in `~/.longhorizen/outcomes` once it is finished, merged, marked done, has its worktree removed or is deleted. `~/.longhorizen/catalog-v1.json` is only read. Nothing leaves this PC, no session is started, and no prompt, title, path or address is written: only the class labels, the question you type and numbers. The receipts say `source: \"entomatica\"`, which the research tool does not accept yet: they wait there until it does. Off: nothing of it shows, runs or writes."
+        },
+        "entomatica.speech.provider": {
+          "type": "string",
+          "enum": [
+            "off",
+            "local",
+            "parakeet"
+          ],
+          "enumDescriptions": [
+            "Dictate is not set up. Pressing it asks how to set it up.",
+            "Local Whisper: whisper-cli on this computer, with a Whisper model.",
+            "Local Parakeet: parakeet-cli on this computer, with a Parakeet model. Its text shows while you speak."
+          ],
+          "default": "off",
+          "scope": "machine",
+          "markdownDescription": "The speech program Dictate uses. Both run on this computer: nothing is sent over the network, and nothing is installed or downloaded. Choose the program and its model below, or press Dictate and choose **Copy my setup from Entomatical**."
+        },
+        "entomatica.speech.whisperPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "The full path of `whisper-cli` (`whisper-cli.exe` on Windows), for Local Whisper."
+        },
+        "entomatica.speech.modelPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "The full path of the Whisper model file (`ggml-*.bin`), for Local Whisper."
+        },
+        "entomatica.speech.parakeetPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "The full path of `parakeet-cli` (`parakeet-cli.exe` on Windows), for Local Parakeet."
+        },
+        "entomatica.speech.parakeetModelPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "The full path of the Parakeet model file (`ggml-parakeet-*.bin`), for Local Parakeet."
+        },
+        "entomatica.speech.language": {
+          "type": "string",
+          "default": "en",
+          "pattern": "^(auto|[a-z]{2,3}(-[a-zA-Z]{2,4})?)$",
+          "markdownDescription": "The language you speak, as a code such as `en`, or `auto` to have Local Whisper guess it. Local Parakeet finds the language itself."
+        },
+        "entomatica.speech.silenceSeconds": {
+          "type": "number",
+          "default": 4,
+          "minimum": 0.5,
+          "maximum": 60,
+          "markdownDescription": "Seconds of silence after which a recording ends by itself, as if you pressed Stop. A recording also ends after two minutes."
+        },
+        "entomatica.speech.parakeetThreads": {
+          "type": "integer",
+          "default": 4,
+          "minimum": 1,
+          "markdownDescription": "How many processor threads Local Parakeet uses."
+        },
+        "entomatica.speech.parakeetUseGpu": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Let Local Parakeet use the graphics card, when its build has GPU support."
+        },
+        "entomatica.speech.parakeetGpuDevice": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "markdownDescription": "Which graphics card Local Parakeet uses, counted from 0."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "node recorder/build.js",
+    "test": "node --test test/host.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/runs-council.test.js test/card-badges.test.js test/polish-gaps.test.js test/wiring-e2e.test.js test/control-desk.test.js",
+    "package": "npx --yes @vscode/vsce package --no-dependencies -o entomatica.vsix",
+    "install-local": "npm run package && code --install-extension entomatica.vsix --force"
+  }
+}

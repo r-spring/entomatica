@@ -1,0 +1,43 @@
+/* Entomatica board page, Codex goal badge (goal-badge.js). Adapted from the goal-mark styles of
+   Robert's Entomatical board (media/board, r-spring/entomatical at
+   1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3). Changed: own file, VS Code theme
+   variables only, colour per data-phase and an exceeded-budget state. */
+.goal-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 0 6px;
+  border-radius: 9px;
+  border: 1px solid var(--vscode-badge-background, #4d4d4d);
+  color: var(--vscode-descriptionForeground, inherit);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.goal-mark .goal-text { overflow: hidden; text-overflow: ellipsis; }
+.goal-mark[data-phase="active"] { border-color: var(--vscode-charts-blue, #3794ff); color: var(--vscode-charts-blue, #3794ff); }
+.goal-mark[data-phase="paused"] { border-color: var(--vscode-charts-yellow, #cca700); color: var(--vscode-charts-yellow, #cca700); }
+.goal-mark[data-phase="blocked"],
+.goal-mark[data-phase="stalled"] { border-color: var(--vscode-charts-orange, #d18616); color: var(--vscode-charts-orange, #d18616); }
+.goal-mark[data-phase="complete"] { border-color: var(--vscode-charts-green, #89d185); color: var(--vscode-charts-green, #89d185); }
+.goal-mark[data-exceeded="true"] { border-color: var(--vscode-errorForeground, #f48771); }
+.goal-meter {
+  width: 48px;
+  height: 6px;
+  flex: none;
+}
+.goal-mark[data-exceeded="true"] .goal-meter { outline: 1px solid var(--vscode-errorForeground, #f48771); }
+.goal-control {
+  flex: none;
+  padding: 0 4px;
+  border: none;
+  border-radius: 3px;
+  background: var(--vscode-button-secondaryBackground, transparent);
+  color: var(--vscode-button-secondaryForeground, inherit);
+  font: inherit;
+  cursor: pointer;
+}
+.goal-control:hover { background: var(--vscode-button-secondaryHoverBackground, rgba(128, 128, 128, 0.2)); }
+.goal-control:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); outline-offset: 1px; }

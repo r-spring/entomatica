@@ -1,0 +1,26 @@
+# Runtime and local workspace state
+.entomatica/
+.entomatical/
+.scratch/
+reference/
+docs/postmortems/
+private/
+target/
+node_modules/
+out/
+dist/
+*.vsix
+*.bundle
+*.key
+*.pem
+*.pfx
+*.sqlite
+*.sqlite3
+.env
+.env.*
+*.local
+*.log
+.claude/settings.local.json
+
+# Tool output from browser checks
+.playwright-mcp/

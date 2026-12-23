@@ -1,0 +1,715 @@
+/*
+ * Control Desk theme (looks/control.css): an agent control desk for managing many tasks across
+ * providers, accounts, models, effort levels, and permission modes. Uses the board's semantic
+ * VS Code tokens so dark, light, and high-contrast themes all stay crisp and legible.
+ */
+.vs[data-look="control"] .cd-main {
+  gap: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Fleet Dispatch Strip (providers + headroom + running dots + drop targets) ---- */
+.vs[data-look="control"] .cd-top {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.vs[data-look="control"] .cd-fleet {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 6px;
+}
+.vs[data-look="control"] .cd-dock {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 132px;
+  flex: 1 1 148px;
+  max-width: 240px;
+  padding: 7px 9px;
+  border: 1px solid var(--hair2);
+  border-radius: var(--r-card, 6px);
+  background: var(--card);
+  color: var(--fg);
+  text-align: left;
+  box-sizing: border-box;
+  transition: border-color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+}
+.vs[data-look="control"] .cd-dock:hover {
+  border-color: color-mix(in srgb, var(--p) 62%, var(--hair2));
+}
+.vs[data-look="control"] .cd-dock.selected {
+  border-color: var(--p);
+  background: color-mix(in srgb, var(--p) 10%, var(--card));
+}
+.vs[data-look="control"] .cd-dock.capped {
+  border-color: color-mix(in srgb, var(--meter-hot) 60%, var(--hair2));
+}
+.vs[data-look="control"] .cd-dock.drag-target {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--p) 75%, var(--hair2));
+}
+.vs[data-look="control"] .cd-dock.drag-over {
+  border-style: solid;
+  border-color: var(--p);
+  background: color-mix(in srgb, var(--p) 18%, var(--card));
+  box-shadow: 0 4px 14px -4px var(--shadow);
+}
+.vs[data-look="control"] .cd-dock-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 20px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  width: 100%;
+  text-align: left;
+}
+.vs[data-look="control"] .cd-dock-head:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+.vs[data-look="control"] .cd-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--p);
+  flex: none;
+}
+.vs[data-look="control"] .cd-dock-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vs[data-look="control"] .cd-dock-room {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.vs[data-look="control"] .cd-dock.capped .cd-dock-room {
+  color: var(--meter-hot);
+}
+.vs[data-look="control"] .cd-meter {
+  display: block;
+  width: 100%;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--track);
+  overflow: hidden;
+}
+.vs[data-look="control"] .cd-meter > i {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--c, var(--p));
+  transition: width 180ms ease;
+}
+.vs[data-look="control"] .cd-dock-live {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-height: 18px;
+}
+.vs[data-look="control"] .cd-live-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  min-height: 18px;
+  padding: 0 5px;
+  border: 1px solid color-mix(in srgb, var(--c) 55%, var(--hair2));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--c) 14%, transparent);
+  color: var(--strong);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+.vs[data-look="control"] .cd-live-dot:hover {
+  background: color-mix(in srgb, var(--c) 26%, transparent);
+  border-color: var(--c);
+}
+.vs[data-look="control"] .cd-live-dot > i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--c);
+  flex: none;
+}
+.vs[data-look="control"] .cd-dock-idle {
+  font-size: 11px;
+  color: var(--muted);
+}
+.vs[data-look="control"] .cd-drop-hint {
+  display: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--p);
+}
+.vs[data-look="control"] .cd-dock.drag-over .cd-drop-hint {
+  display: block;
+}
+.vs[data-look="control"] .cd-dock.drag-over .cd-dock-live {
+  display: none;
+}
+
+.vs[data-look="control"] .cd-fleet-ctl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  align-self: flex-start;
+  gap: 5px;
+  margin-left: auto;
+}
+
+/* ---- One-click Run Recipes ---- */
+.vs[data-look="control"] .cd-recipes,
+.vs .cmp-recipes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.vs[data-look="control"] .cd-recipes-label,
+.vs .cmp-recipes-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-right: 2px;
+}
+.vs .cd-recipe {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 2px 7px;
+  border: 1px solid var(--hair2);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--fg);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+.vs .cd-recipe:hover {
+  border-color: var(--p, var(--hair2));
+  background: color-mix(in srgb, var(--p, var(--fg)) 10%, var(--card));
+}
+.vs .cd-recipe[data-perm="plan"] {
+  border-style: dashed;
+}
+.vs .cd-recipe[data-perm="bypass"] {
+  border-color: color-mix(in srgb, var(--bypass) 60%, var(--hair2));
+}
+.vs .cd-recipe-name {
+  font-weight: 600;
+  color: var(--strong);
+}
+.vs .cd-recipe-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+.vs .cd-recipe-del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  min-height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.vs .cd-recipe-del:hover {
+  background: var(--sec);
+  color: var(--err);
+}
+.vs .cd-recipe-del .ic {
+  width: 11px;
+  height: 11px;
+}
+.vs .cmp-recipe-save {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.vs .cmp-recipe-save input {
+  width: 128px;
+  height: 24px;
+  min-height: 24px;
+  margin: 0;
+  padding: 0 6px;
+  border: 1px solid var(--inb);
+  border-radius: 4px;
+  background: var(--input);
+  color: var(--fg);
+  font-size: 12px;
+}
+
+/* ---- 5-bar Visual Effort Signal Meter ---- */
+.vs .cd-effort {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 1.5px;
+  height: 12px;
+  padding: 0 1px;
+  flex: none;
+}
+.vs .cd-effort > i {
+  display: block;
+  width: 2.5px;
+  border-radius: 1px;
+  background: var(--track);
+}
+.vs .cd-effort > i:nth-child(1) { height: 4px; }
+.vs .cd-effort > i:nth-child(2) { height: 6px; }
+.vs .cd-effort > i:nth-child(3) { height: 8px; }
+.vs .cd-effort > i:nth-child(4) { height: 10px; }
+.vs .cd-effort > i:nth-child(5) { height: 12px; }
+.vs .cd-effort > i.on {
+  background: var(--p, var(--accent));
+}
+
+/* ---- Pinned Decision Bar ---- */
+.vs[data-look="control"] .cd-decisions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--needs) 58%, var(--hair2));
+  border-radius: var(--r-card, 6px);
+  background: color-mix(in srgb, var(--needs) 9%, var(--card));
+}
+.vs[data-look="control"] .cd-decisions-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--needs);
+}
+.vs[data-look="control"] .cd-dec-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--needs) 32%, var(--hair));
+  border-radius: 5px;
+  background: var(--card);
+}
+.vs[data-look="control"] .cd-dec-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.vs[data-look="control"] .cd-dec-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.vs[data-look="control"] .cd-dec-top .tt {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--strong);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.vs[data-look="control"] .cd-dec-top .tt:hover {
+  color: var(--link);
+}
+.vs[data-look="control"] .cd-dec-q {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--strong);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.vs[data-look="control"] .cd-dec-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+/* ---- Main Board Grid & Sections ---- */
+.vs[data-look="control"] .cd-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.vs[data-look="control"] .cd-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+.vs[data-look="control"][data-mode="narrow"] .cd-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (max-width: 980px) {
+  .vs[data-look="control"][data-mode="wide"] .cd-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 680px) {
+  .vs[data-look="control"][data-mode="wide"] .cd-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.vs[data-look="control"] .cd-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.vs[data-look="control"] .cd-col-h {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--strong);
+}
+.vs[data-look="control"] .cd-col-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.vs[data-look="control"] .cd-empty {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px dashed var(--hair2);
+  border-radius: var(--r-card, 6px);
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+/* ---- Control Card & Permission Border Posture ---- */
+.vs[data-look="control"] .cd-card,
+.vs[data-look="control"] .cd-pod {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 11px;
+  border: 1px solid var(--hair2);
+  border-radius: var(--r-card, 6px);
+  background: var(--card);
+  color: var(--fg);
+  overflow: hidden;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+.vs[data-look="control"] .cd-card:hover,
+.vs[data-look="control"] .cd-pod:hover {
+  border-color: color-mix(in srgb, var(--c, var(--fg)) 55%, var(--hair2));
+}
+.vs[data-look="control"] .cd-card.on,
+.vs[data-look="control"] .cd-pod.on {
+  border-color: var(--focus);
+  background: color-mix(in srgb, var(--selbg) 60%, var(--card));
+}
+.vs[data-look="control"] :is(.cd-card, .cd-pod)[data-perm="plan"] {
+  border-style: dashed;
+  border-width: 1.5px;
+}
+.vs[data-look="control"] :is(.cd-card, .cd-pod)[data-perm="bypass"] {
+  border-color: color-mix(in srgb, var(--bypass) 58%, var(--hair2));
+}
+.vs[data-look="control"] :is(.cd-card, .cd-pod)[data-perm="bypass"]::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 13px;
+  height: 13px;
+  background: var(--bypass);
+  clip-path: polygon(0 0, 100% 0, 100% 100%);
+  pointer-events: none;
+}
+.vs[data-look="control"] .cd-card[draggable="true"] {
+  cursor: grab;
+}
+.vs[data-look="control"] .cd-card[draggable="true"]:active {
+  cursor: grabbing;
+}
+.vs[data-look="control"] .cd-card.dragging {
+  opacity: 0.5;
+}
+.vs[data-look="control"] .cd-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+.vs[data-look="control"] .cd-id {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  flex: none;
+  padding-top: 2px;
+}
+.vs[data-look="control"] .cd-head .tt {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--strong);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.vs[data-look="control"] .cd-head .tt:hover {
+  color: var(--link);
+}
+.vs[data-look="control"] .cd-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.vs[data-look="control"] .cd-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--fg);
+  font-weight: 500;
+}
+.vs[data-look="control"] .cd-perm {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  height: 18px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--hair2);
+  color: var(--muted);
+}
+.vs[data-look="control"] .cd-perm.plan {
+  border-style: dashed;
+}
+.vs[data-look="control"] .cd-perm.bypass {
+  border-color: color-mix(in srgb, var(--bypass) 55%, transparent);
+  color: var(--bypass);
+}
+.vs[data-look="control"] .cd-perm .ic {
+  width: 11px;
+  height: 11px;
+}
+.vs[data-look="control"] .cd-line {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.vs[data-look="control"] .cd-line.warn {
+  color: var(--needs);
+  font-weight: 500;
+}
+.vs[data-look="control"] .cd-line.err {
+  color: var(--err);
+}
+.vs[data-look="control"] .cd-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding-top: 2px;
+}
+.vs[data-look="control"] .cd-acts-end {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+/* ---- Mission Pods (Parent + Docked Cross-Provider Subtasks) ---- */
+.vs[data-look="control"] .cd-pod-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+.vs[data-look="control"] .cd-pod-track {
+  display: flex;
+  flex: 1 1 auto;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--track);
+  overflow: hidden;
+  gap: 1px;
+}
+.vs[data-look="control"] .cd-pod-seg {
+  height: 100%;
+  background: var(--c, var(--p));
+}
+.vs[data-look="control"] .cd-pod-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--hair2);
+  border-radius: 4px;
+  background: var(--sec);
+  color: var(--fg);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.vs[data-look="control"] .cd-pod-toggle:hover {
+  border-color: var(--focus);
+}
+.vs[data-look="control"] .cd-pod-kids {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hair);
+}
+.vs[data-look="control"] .cd-kid {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border: 1px solid var(--hair);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--fg) 3%, transparent);
+  min-width: 0;
+}
+.vs[data-look="control"] .cd-kid[data-perm="plan"] {
+  border-style: dashed;
+}
+.vs[data-look="control"] .cd-kid[data-perm="bypass"] {
+  border-color: color-mix(in srgb, var(--bypass) 55%, var(--hair));
+}
+.vs[data-look="control"] .cd-kid.on {
+  border-color: var(--focus);
+  background: var(--selbg);
+}
+.vs[data-look="control"] .cd-kid-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.vs[data-look="control"] .cd-kid-title {
+  color: var(--strong);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vs[data-look="control"] .cd-kid-meta {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: none;
+}
+
+/* ---- Done Collapsible ---- */
+.vs[data-look="control"] .cd-done-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.vs[data-look="control"] .cd-done-head:hover {
+  color: var(--strong);
+}
+.vs[data-look="control"] .cd-done-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 8px;
+}
+
+/* ---- New task popover sizing (same bounded box as Lanes) ---- */
+.vs[data-look="control"] .cmp-pop {
+  --cmp-gap: max(var(--pad), 8px);
+  top: var(--cmp-gap);
+  left: var(--cmp-gap);
+  width: min(740px, calc(100% - 2 * var(--cmp-gap)));
+  max-width: calc(100% - 2 * var(--cmp-gap));
+  max-height: calc(100% - var(--cmp-gap) - 36px);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+
+/* ---- High Contrast & Reduced Motion ---- */
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="control"] :is(.cd-dock, .cd-card, .cd-pod, .cd-recipe, .cd-decisions, .cd-dec-row) {
+  background: transparent;
+  border-color: var(--vscode-contrastBorder);
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="control"] :is(.cd-card, .cd-pod)[data-perm="bypass"]::after {
+  background: var(--vscode-contrastActiveBorder, currentColor);
+}
+@media (prefers-reduced-motion: reduce) {
+  .vs[data-look="control"] * {
+    transition: none !important;
+  }
+}

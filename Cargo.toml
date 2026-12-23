@@ -1,0 +1,37 @@
+[package]
+name = "entomatica"
+version = "0.26.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Manage interactive agent sessions without an editor"
+license = "GPL-3.0-only"
+
+[dependencies]
+anyhow = "1"
+ctrlc = "3.4"
+getrandom = "0.3"
+interprocess = "2.4"
+portable-pty = "0.9"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vt100 = "0.18"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.20"
+
+# This test is also the stand-in for every provider's program, chosen by the name it is copied
+# under, so it parses its own arguments.
+[[test]]
+name = "providers"
+harness = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

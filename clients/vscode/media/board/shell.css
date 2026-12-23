@@ -1,0 +1,118 @@
+/*
+ * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
+ * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
+ *   media/board/shell.css
+ * Changed: nothing but this note.
+ */
+body:has(> .vs) { overflow: hidden; }
+.vs { position: fixed; inset: 0; overflow: hidden; background: var(--bg); color: var(--fg); font-family: var(--font-ui); line-height: 1.45; }
+.vs [hidden] { display: none !important; }
+
+.vs :is(.scroll, .pop, .pop-body, .dr-body, .ml-body),
+.vs[data-look="inbox"] :is(.ib-rail, .ib-list, .ib-insp),
+.vs[data-look="focus"] .dock, .theme-scroll { scrollbar-width: thin; scrollbar-color: var(--hair2) transparent; }
+
+.vs .scroll { position: absolute; inset: 0; overflow: auto; padding: var(--pad); display: flex; flex-direction: column; gap: 8px; }
+.vs .scroll > * { flex-shrink: 0; }
+
+.vs .note { --c: var(--needs); display: flex; align-items: flex-start; gap: 8px; padding: 6px 6px 6px 10px; border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--c) 45%, transparent); background: color-mix(in srgb, var(--c) 10%, transparent); }
+.vs .note.err { --c: var(--err); }
+.vs .note.info { --c: var(--link); }
+.vs .note-reload { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.vs .note > .ic { color: var(--c); margin-top: 6px; }
+.vs .note-body { flex: 1; padding: 4px 0; color: var(--fg); }
+.vs .note-body p { margin: 0; }
+.vs .note b { color: var(--strong); }
+.vs .snoozed { padding: 5px 8px; border: 1px solid var(--hair); border-radius: 6px; font-size: 12px; }
+.vs .snoozed summary { cursor: pointer; color: var(--fg); }
+.vs .snooze-item { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.vs .snooze-item span { flex: 1 1 120px; overflow-wrap: anywhere; }
+.vs .snooze-item time { color: var(--muted); }
+.vs .d-top .snooze-picker { width: auto; max-width: 100%; font-size: 12px; }
+.vs .setup-panel { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--hair); display: flex; flex-direction: column; gap: 6px; max-width: 100%; }
+.vs .setup-group { display: flex; flex-direction: column; gap: 6px; max-width: 100%; }
+.vs .setup-head { font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.vs .setup-opts { display: flex; flex-wrap: wrap; gap: 6px; max-width: 100%; }
+.vs .setup-opt { display: inline-flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 1px;
+  min-height: 24px; max-width: 100%; box-sizing: border-box; padding: 2px 6px; border: 1px solid var(--sec-b);
+  border-radius: 5px; background: var(--sec); color: var(--fg); cursor: pointer; font: inherit; text-align: left; }
+.vs .setup-opt:hover { background: color-mix(in srgb, var(--fg) 8%, var(--sec)); border-color: var(--hair2); }
+.vs .setup-opt.on { border-color: var(--focus); background: var(--selbg); color: var(--strong); }
+.vs .setup-opt-name { font-size: 12px; font-weight: 600; line-height: 15px; }
+.vs .setup-opt-sub { font-size: 10px; line-height: 13px; color: var(--muted); }
+.vs .setup-opt.on .setup-opt-sub { color: var(--fg); }
+.vs .setup-desc { margin: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.vs .setup-url { width: min(420px, 100%); max-width: 100%; box-sizing: border-box; height: 28px; padding: 0 8px;
+  border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); font: inherit; font-size: 12px; }
+.vs .setup-url:focus { border-color: var(--focus); outline: none; }
+.vs .setup-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+.vs .find { display: flex; align-items: center; gap: 6px; flex: none; width: 220px; max-width: 100%; height: 26px; padding: 0 2px 0 6px;
+  box-sizing: border-box; border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--muted); }
+.vs .find:focus-within { border-color: var(--focus); }
+.vs .find input { flex: 1; width: auto; height: 100%; margin: 0; padding: 0; border: 0; background: none; outline: none; color: var(--fg); }
+.vs[data-mode="narrow"] .find { width: auto; }
+.vs .flt-btn { display: inline-flex; align-items: center; gap: 3px; height: 24px; min-height: 24px; padding: 0 4px; border: 0; border-radius: 3px;
+  background: none; color: var(--muted); cursor: pointer; flex: none; font: inherit; font-size: 11px; }
+.vs .flt-btn:hover, .vs .flt-btn.on { background: var(--sec); color: var(--strong); }
+.vs .flt-n { display: inline-grid; place-items: center; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px;
+  background: var(--btn); color: var(--btn-fg); font-size: 10px; font-weight: 600; }
+.vs .flt-pop { width: min(280px, calc(100% - 16px)); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.vs .flt-head { display: flex; align-items: center; gap: 6px; }
+.vs .flt-head strong { flex: 1; font-size: 13px; color: var(--strong); }
+.vs .flt-grid { display: flex; flex-direction: column; gap: 6px; }
+.vs .flt-grid select { height: 28px; padding: 0 6px; border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); font: inherit; font-size: 12px; }
+.vs .flt-hint { margin: 0; font-size: 11px; color: var(--muted); }
+
+.vs .pop { position: absolute; z-index: 5; overflow: auto; box-sizing: border-box; background: var(--raise); border: 1px solid var(--hair2);
+  border-radius: 8px; box-shadow: 0 12px 32px -6px var(--shadow); }
+.vs .pop-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 8px 10px; }
+.vs[data-mode="narrow"] .pop-body { padding: 6px 8px; }
+.vs .shade { position: absolute; inset: 0; z-index: 4; background: var(--shadow); }
+.vs .modal { --modal-gap: 12px; top: 28px; left: 50%; transform: translateX(-50%); width: min(740px, calc(100% - 2 * var(--modal-gap)));
+  max-width: calc(100% - 2 * var(--modal-gap)); max-height: calc(100% - 48px);
+  overflow: hidden; display: flex; flex-direction: column; padding: 0; }
+.vs[data-mode="narrow"] .modal { --modal-gap: 8px; }
+.vs .drawer { position: absolute; top: 0; right: 0; z-index: 3; width: fit-content; min-width: min(260px, 100%); max-width: min(440px, 100%);
+  max-height: 100%; box-sizing: border-box; overflow: hidden; display: flex; flex-direction: column; background: var(--raise);
+  border-left: 1px solid var(--hair2); border-bottom: 1px solid var(--hair2); border-bottom-left-radius: 8px; box-shadow: -8px 12px 32px -8px var(--shadow); }
+.vs[data-mode="wide"] .drawer:has(.card-terminal) { width: min(440px, 100%); }
+.vs .dr-bar { flex: none; display: flex; align-items: center; gap: 6px; padding: 4px 8px; border-bottom: 1px solid var(--hair); }
+.vs .dr-body { flex: 0 1 auto; min-height: 0; overflow: auto; padding: 8px 10px; }
+.vs[data-mode="narrow"] .drawer { left: 0; width: auto; min-width: 0; max-width: none; border-left: 0; border-bottom-left-radius: 0; box-shadow: 0 12px 32px -6px var(--shadow); }
+.vs[data-mode="narrow"] .dr-body { padding: 8px; }
+.vs .page-bar { display: flex; margin: -4px 0 -4px -8px; }
+
+.vs .accts { top: var(--accts-top, 74px); left: var(--pad); right: auto; width: min(380px, calc(100% - 24px));
+  max-height: calc(100% - var(--accts-top, 74px) - 12px); display: flex; flex-direction: column; }
+.vs[data-mode="narrow"] .accts { left: 8px; right: 8px; width: auto; }
+.vs[data-look="inbox"][data-mode="wide"] .accts { top: auto; bottom: 12px; left: 216px; right: auto; }
+@media (max-width: 1039px) { .vs[data-look="inbox"][data-mode="wide"] .accts { left: 176px; } }
+
+.vs .edge { position: absolute; z-index: 1; }
+.vs .edge::after { content: ""; position: absolute; border-radius: 2px; background: var(--focus); opacity: 0; }
+.vs .edge:hover::after { opacity: 1; }
+.vs .edge[data-edge="cmp-w"] { top: 0; bottom: 10px; right: 0; width: 6px; cursor: ew-resize; }
+.vs .edge[data-edge="cmp-wl"] { top: 0; bottom: 10px; left: 0; width: 6px; cursor: ew-resize; }
+.vs .edge:is([data-edge="cmp-w"], [data-edge="cmp-wl"])::after { top: 0; bottom: 0; left: 50%; width: 2px; margin-left: -1px; }
+.vs .edge[data-edge="cmp-h"] { left: 10px; right: 10px; bottom: 0; height: 6px; cursor: ns-resize; }
+.vs .edge[data-edge="cmp-h"]::after { left: calc(50% - 16px); bottom: 1px; width: 32px; height: 3px; }
+.vs .edge[data-edge="cmp-wh"] { right: 0; bottom: 0; width: 12px; height: 12px; cursor: nwse-resize; }
+.vs .edge[data-edge="cmp-wh"]::after { right: 2px; bottom: 2px; width: 6px; height: 6px; background: none; border-right: 2px solid var(--focus); border-bottom: 2px solid var(--focus); border-radius: 0 0 2px 0; }
+.vs .edge[data-edge="cmp-whl"] { left: 0; bottom: 0; width: 12px; height: 12px; cursor: nesw-resize; }
+.vs .edge[data-edge="cmp-whl"]::after { left: 2px; bottom: 2px; width: 6px; height: 6px; background: none; border-left: 2px solid var(--focus); border-bottom: 2px solid var(--focus); border-radius: 0 0 0 2px; }
+.vs .sized-h .cmp-box textarea { max-height: none; }
+.vs[data-gesture], .vs[data-gesture] * { user-select: none; -webkit-user-select: none; }
+.vs[data-gesture="move"], .vs[data-gesture="move"] * { cursor: grabbing !important; }
+.vs[data-gesture="height"], .vs[data-gesture="height"] * { cursor: ns-resize !important; }
+.vs[data-gesture="width"], .vs[data-gesture="width"] * { cursor: ew-resize !important; }
+.vs[data-gesture="both"], .vs[data-gesture="both"] * { cursor: nwse-resize !important; }
+.vs[data-gesture="both-sw"], .vs[data-gesture="both-sw"] * { cursor: nesw-resize !important; }
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .note { background: transparent; border-color: var(--c); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .setup-opt { border-color: var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .setup-opt.on { outline: 1px solid var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .flt-btn:hover { outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .flt-btn.on { outline: 1px solid var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .flt-n { border: 1px solid var(--vscode-contrastBorder); }

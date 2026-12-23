@@ -1,0 +1,145 @@
+/*
+ * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
+ * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
+ *   media/board/appearance.css (the data-* flags, theme variables and the theme editor dialog)
+ * Changed: added the rules at the end for the Appearance dialog's Board group (animations and Show toggles).
+ */
+body[data-accent] .vs button.primary:not(.b) { background: var(--btn); color: var(--btn-fg); }
+body[data-accent-text] .vs button.primary:not(.b) { color: var(--btn-fg); }
+body[data-accent] .vs .toggle:has(input:checked) { background: var(--btn); color: var(--btn-fg); border-color: var(--btn); }
+body[data-accent]:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .toggle:has(input:checked) { border-color: var(--vscode-contrastActiveBorder, currentColor); }
+body[data-error] .vs :is(.error, summary.error) { color: var(--err); }
+body[data-link] .vs button.link { color: var(--link); }
+body[data-focus] .vs :is(button, summary, select, input, textarea):focus-visible { outline-color: var(--focus); }
+body[data-text] .vs { color: var(--fg); }
+body[data-font], body[data-font] .vs { font-family: var(--font-ui); }
+
+body[data-density="compact"] .vs[data-mode] { --pad: 5px; }
+body[data-density="compact"] .vs .scroll { gap: 5px; }
+body[data-density="compact"] .vs .tile { padding: 5px 8px !important; gap: 3px; }
+body[data-density="compact"] .vs .srow { padding: 3px 8px !important; }
+body[data-density="compact"] .vs .rows > .srow { padding: 3px 6px !important; }
+body[data-density="compact"] .vs .card { padding: 6px 8px !important; }
+body[data-density="compact"] .vs { --td-pad: 2px 6px; --td-x: 6px; --col-gap: 4px; --tree-step: 14px; --tree-x: 6px; --tree-y: 15px; --row-pad-l: 8px; --tree-row-y: 13px; --tree-stem-top: 20px; }
+body[data-density="compact"] .vs .rows { --row-pad-l: 6px; }
+body[data-density="compact"] .vs .srow.kid { padding-left: calc(var(--row-pad-l) + var(--tree-depth, 1) * var(--tree-step)) !important; }
+body[data-density="compact"] .vs :is(.d, .d-body, .cols, .l-body, .narrow-lanes) { gap: 6px; }
+body[data-density="compact"] .vs .col { gap: var(--col-gap); }
+body[data-density="compact"] .vs[data-look="lanes"] .tile.kid + .tile:not(.kid) { margin-top: 4px; }
+body[data-density="compact"] .vs .b { min-height: 24px !important; padding: 1px 4px !important; }
+body[data-density="compact"] .vs .b.b-ico { width: 24px; padding: 0 !important; }
+body[data-density="compact"] .vs .b.split-arrow { padding: 0 !important; }
+body[data-density="compact"] .vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *) { min-height: 24px !important; padding: 1px 4px !important; }
+body[data-density="spacious"] .vs[data-mode="narrow"] { --pad: 12px; }
+body[data-density="spacious"] .vs[data-mode="wide"] { --pad: 16px; }
+body[data-density="spacious"] .vs .scroll { gap: 12px; }
+body[data-density="spacious"] .vs .tile { padding: 12px 14px !important; gap: 8px; }
+body[data-density="spacious"] .vs .srow, body[data-density="spacious"] .vs .rows > .srow { padding: 10px 12px !important; }
+body[data-density="spacious"] .vs .card { padding: 14px 16px !important; }
+body[data-density="spacious"] .vs { --td-pad: 9px 10px; --td-x: 10px; --col-gap: 10px; --tree-step: 20px; --tree-x: 9px; --tree-y: 23px; --row-pad-l: 12px; --tree-row-y: 20px; --tree-stem-top: 29px; }
+body[data-density="spacious"] .vs .srow.kid { padding-left: calc(var(--row-pad-l) + var(--tree-depth, 1) * var(--tree-step)) !important; }
+body[data-density="spacious"] .vs :is(.d, .d-body, .cols, .l-body, .narrow-lanes) { gap: 14px; }
+body[data-density="spacious"] .vs .col { gap: var(--col-gap); }
+body[data-density="spacious"] .vs[data-look="lanes"] .tile.kid + .tile:not(.kid) { margin-top: 8px; }
+body[data-density="spacious"] .vs .b { min-height: 28px !important; padding: 4px 10px !important; }
+body[data-density="spacious"] .vs .b.b-ico { width: 28px; padding: 0 !important; }
+body[data-density="spacious"] .vs .b.split-arrow { padding: 0 !important; }
+body[data-density="spacious"] .vs :is(.cmp .add > select, .card .acts select, .accounts footer select) { height: 28px; }
+body[data-density="spacious"] .vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *) { min-height: 28px !important; padding: 4px 10px !important; }
+
+body[data-radius] .vs :is(.tile, .card, .rows, .srows, .kids, .note, .review-ev, .governed, .ctr, .rail, .quote, .cmp-box) { border-radius: var(--r-card) !important; }
+body[data-radius] .vs :is(.b, .chip, .newbar, .task-btn, .find, .badge, .ac-mod, .setup-opt, .setup-url, .dock-set, .up-pill, .usage-btn, select, input, textarea) { border-radius: var(--r-ctl) !important; }
+body[data-radius] .vs .cmp-box textarea { border-radius: var(--r-card) var(--r-card) 0 0 !important; }
+body[data-radius] .vs .split > .b:has(~ :not([hidden])) { border-top-right-radius: 0 !important; border-bottom-right-radius: 0 !important; }
+body[data-radius] .vs .split > :is(.b.split-arrow, select) { border-top-left-radius: 0 !important; border-bottom-left-radius: 0 !important; }
+body[data-radius] .vs .pop, body[data-radius] .split-menu { border-radius: var(--r-pop) !important; }
+body[data-radius] .vs[data-mode="wide"] .drawer { border-bottom-left-radius: var(--r-pop); }
+
+body[data-stripe] .vs :is(.tile, .srow, .card, .kids > li), body[data-stripe] .vs .accounts .account { border-left-width: var(--stripe-w); }
+body[data-edge] .vs :is(.tile, .srow, .card)::before { height: var(--edge-h); }
+
+body[data-tint="1"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile.s-needs, .card[data-status="needs-input"]) { background: color-mix(in srgb, var(--needs) var(--needs-tint), var(--card)); }
+body[data-tint="1"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .srow.s-needs { background: color-mix(in srgb, var(--needs) var(--needs-tint), transparent); }
+body[data-tint="1"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .srow.s-needs:hover { background: color-mix(in srgb, var(--needs) calc(var(--needs-tint) + 6%), transparent); }
+body[data-tint="1"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .srow.s-needs.on { background: color-mix(in srgb, var(--needs) calc(var(--needs-tint) + 4%), var(--selbg)); }
+body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile.s-needs, .card[data-status="needs-input"]) { background: var(--card); }
+body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .srow.s-needs,
+body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r.s-needs > td { background: transparent; }
+body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .srow.s-needs:hover,
+body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r.s-needs:hover > td { background: var(--sec); }
+body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .srow.s-needs.on,
+body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r.s-needs.on > td { background: var(--selbg); }
+
+body[data-tile-lines] .vs .tile .tt { -webkit-line-clamp: var(--tile-lines); }
+body[data-drawer] .vs[data-mode="wide"] .drawer { max-width: min(var(--drawer-w), 100%); }
+body[data-drawer] .vs[data-mode="wide"] .drawer:has(.card-terminal) { width: min(var(--drawer-w), 100%); }
+body[data-composer] .vs .cmp-pop { width: min(var(--composer-w), calc(100% - 2 * var(--cmp-gap, 12px))); }
+body[data-composer] .vs .modal { width: min(var(--composer-w), calc(100% - 2 * var(--modal-gap, 12px))); }
+body[data-composer] .vs .dock-panel { max-width: var(--composer-w); }
+body[data-inbox-list] .vs[data-look="inbox"] .ib { grid-template-columns: 208px min(var(--inbox-list-w), 50%) minmax(0, 1fr); }
+@media (max-width: 1039px) { body[data-inbox-list] .vs[data-look="inbox"] .ib { grid-template-columns: 168px min(var(--inbox-list-w), 50%) minmax(0, 1fr); } }
+body[data-focus-side] .vs[data-look="focus"] .f-grid { grid-template-columns: minmax(0, 1fr) min(var(--focus-side-w), 50%); }
+body[data-term-height] .card-terminal-screen { height: var(--term-height); max-height: none; }
+
+body[data-hide~="ages"] .vs :is(.tile, .srow, .tb, .hero) .age { display: none; }
+body[data-hide~="pinMarks"] .vs .pin-mark { display: none; }
+body[data-hide~="providerBadges"] .vs .agent-tag:has(.provider-name) > .pb { display: none; }
+body[data-hide~="providerStrip"] .vs .usage-strip .up-pill { display: none; }
+body[data-hide~="agentKey"] .vs .agent-key { display: none; }
+
+body[data-scale] { zoom: var(--ui-scale); }
+body[data-scale] .card-terminal { zoom: calc(1 / var(--ui-scale)); }
+body[data-motion="off"] .vs .spin { animation: none; }
+body[data-motion="off"] .vs *, body[data-motion="off"] .vs *::after { transition: none !important; }
+
+.vs .col, .vs[data-look="inbox"] .ib-list, .vs[data-look="inbox"][data-mode="narrow"] .ib-groups, .vs[data-look="focus"] :is(.f-col, .f-body),
+.vs[data-look="table"] :is(.tb, .dense) { background: var(--theme-column, transparent); }
+body[data-theme-card] .vs .srow:not(.s-needs, .on, :hover),
+body[data-theme-card] .vs[data-look="table"] .tb tr.r:not(.s-needs, .on, :hover) > td { background: var(--card); }
+body[data-theme-card] .vs .srow.s-needs:not(.on, :hover),
+body[data-theme-card] .vs[data-look="table"] .tb tr.r.s-needs:not(.on, :hover) > td { background: color-mix(in srgb, var(--needs) var(--needs-tint, 8%), var(--card)); }
+body[data-theme-selection] .vs :is(.tile.on, .fc.on) { background: var(--selbg); }
+body[data-theme-hover] .vs :is(.b.b-sec, .b.b-ghost, .cmp-box button, .ib-nav button):enabled:hover,
+body[data-theme-hover] .vs :is(.tile, .srow):hover:not(.on),
+body[data-theme-hover] .vs[data-look="table"] .tb tr.r:hover:not(.on) > td { background: var(--theme-hover); }
+body[data-theme-border] .vs :is(.tile, .card, .rows, .pop, .cmp-box) { border-top-width: var(--theme-border-width); border-right-width: var(--theme-border-width); border-bottom-width: var(--theme-border-width); }
+body[data-theme-border] .vs :is(.pop, .cmp-box), body[data-theme-border] :is(.theme-editor, .prompt-template-editor, .pr-dialog) { border-width: var(--theme-border-width); }
+body[data-theme-border] .vs[data-look="table"] .tb :is(th, td) { border-bottom-width: var(--theme-border-width); }
+body[data-theme-focus]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs :focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; box-shadow: 0 0 0 1px #fff, 0 0 0 4px #000; }
+body[data-radius] :is(.theme-editor, .prompt-template-editor, .pr-dialog) { border-radius: var(--r-pop); }
+body[data-board-theme][data-density="compact"] .vs .cmp { gap: 4px; }
+body[data-board-theme][data-density="spacious"] .vs .cmp { gap: 10px; }
+
+.vs.theme-editor { inset: auto auto 8px 8px; z-index: 40; box-sizing: border-box; width: min(390px, calc(100% - 16px)); max-height: min(680px, calc(100% - 16px));
+  margin: 0; padding: 0; background: var(--raise); border: 1px solid var(--vscode-contrastBorder, var(--hair2)); border-radius: 8px; box-shadow: 0 5px 24px var(--shadow); }
+.vs.theme-editor[open], .theme-form { display: flex; flex-direction: column; min-height: 0; }
+.theme-editor > header, .theme-footer { padding: 7px 10px; }
+.theme-editor > header { border-bottom: 1px solid var(--hair); }
+.theme-editor > header h3 { margin: 0; color: var(--strong); }
+.theme-editor .theme-form { gap: 0; }
+.theme-scroll { overflow: auto; min-height: 0; }
+.theme-fields { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 8px 10px; border: 0; }
+.theme-picker { display: flex; flex-wrap: wrap; align-items: end; gap: 4px; }
+.theme-picker > .fld { flex: 1 1 100%; }
+.theme-fields > button { justify-self: start; }
+.theme-editor .fld { min-width: 0; }
+.theme-editor .fld :is(input, select) { min-width: 0; margin: 0; padding: 3px 5px; color: var(--fg); background: var(--input); border: 1px solid var(--inb); }
+.theme-group { padding: 6px 0; border-top: 1px solid var(--hair); }
+.theme-group > summary { cursor: pointer; color: var(--strong); }
+.theme-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(134px, 100%), 1fr)); gap: 7px; padding: 6px 2px 2px; }
+.theme-color { display: flex; gap: 4px; }
+.theme-editor .theme-color input[type="color"] { flex: 0 0 28px; width: 28px; height: 24px; padding: 1px 3px; }
+.theme-editor .theme-color input[type="text"] { height: 24px; }
+.theme-footer { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px; border-top: 1px solid var(--hair); }
+.theme-status, .theme-error, .theme-contrast { margin: 0; color: var(--muted); }
+.theme-error { grid-column: 1 / -1; color: var(--err); }
+.theme-footer > button { grid-column: 2; grid-row: 1; }
+.theme-editor [hidden] { display: none; }
+body[data-density="compact"] .theme-fields { gap: 5px; padding: 6px 8px; }
+body[data-density="spacious"] .theme-fields { gap: 12px; padding: 12px 14px; }
+@media (max-width: 680px) { .vs.theme-editor { width: calc(100% - 16px); max-height: 58vh; } }
+
+/* Entomatica: the Board group sits first in the dialog, above the theme picker. */
+.theme-fields > .theme-board { padding-top: 0; border-top: 0; }
+.theme-toggles { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 6px 2px 2px; }
+.theme-toggles > span { margin-right: 2px; color: var(--muted); }

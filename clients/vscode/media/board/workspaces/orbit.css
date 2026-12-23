@@ -1,0 +1,111 @@
+/*
+ * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
+ * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
+ *   media/board/workspaces/orbit.css
+ * Changed: nothing but this note.
+ */
+/* Orbit · plot on the left, decision on the right. The thin paths only connect recorded relatives. */
+.orb-work {height:100%;display:grid;grid-template-columns:minmax(0,1fr) clamp(318px,28%,440px);min-height:512px}
+.orb-map {position:relative;isolation:isolate;min-width:0;overflow:clip;display:grid;grid-template-rows:auto minmax(0,1fr) 44px;padding:var(--w-gutter);
+  background:radial-gradient(ellipse 55% 65% at 50% 49%,color-mix(in srgb,var(--w-accent) 11%,transparent),transparent),
+  radial-gradient(ellipse 70% 80% at 0% 105%,color-mix(in srgb,var(--w-running) 11%,transparent),transparent),
+  radial-gradient(ellipse 75% 85% at 102% 0%,color-mix(in srgb,var(--w-queued) 11%,transparent),transparent)}
+.orb-sky,.orb-grid,.orb-links,.orb-nodes {position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.orb-sky {z-index:-1;color:var(--w-ink)}
+.orb-caption,.orb-toolbar,.orb-switch,.orb-pages,.orb-page,.orb-key,.orb-related-title,.orb-kin {display:flex;align-items:center;gap:8px}
+.orb-toolbar {justify-content:space-between;position:relative;z-index:1;padding:0 8px}
+.orb-toolbar h1 {font:600 1.35em/1.2 var(--w-font);letter-spacing:-.035em}
+.orb-switch,.orb-page {background:color-mix(in srgb,var(--w-surface) 72%,transparent);border:1px solid var(--w-rule);border-radius:9px;gap:2px;padding:3px}
+.orb-switch .ws-btn {min-height:29px;color:var(--w-muted);font-size:12px}
+.orb-switch .ws-btn[aria-pressed=true] {color:var(--w-ink);background:var(--w-panel)}
+.orb-field {position:relative;min-width:0;min-height:0;isolation:isolate}
+.orb-grid {overflow:visible;fill:none;stroke:var(--w-accent);opacity:.88}
+.orb-ring {stroke-opacity:.12}.orb-guide {stroke-opacity:.36;stroke-dasharray:1 5}
+.orb-path {stroke-opacity:.4;stroke-dasharray:6 4}
+.orb-links {overflow:visible}
+.orb-link {stroke:var(--w-running);stroke-opacity:.6;fill:none;stroke-width:1.55}
+.orb-link.on {stroke:var(--w-needs-input);stroke-opacity:.94;stroke-width:2}
+.orb-center {pointer-events:none;position:absolute;width:clamp(104px,18%,158px);aspect-ratio:1;top:50%;left:50%;transform:translate(-50%,-50%);display:grid;place-items:center;
+  border-radius:100%;background:radial-gradient(ellipse at 35% 28%,var(--w-panel),var(--w-background) 74%);
+  box-shadow:0 0 45px var(--w-spot),inset 0 0 0 1px var(--w-spot)}
+.orb-center svg {position:absolute;width:100%;height:100%;inset:0}
+.orb-total {display:flex;flex-direction:column;justify-content:center;align-items:center;font-size:.93em;line-height:1.3;color:var(--w-muted)}
+.orb-total strong {color:var(--w-ink);font-weight:550;letter-spacing:-.055em;font-size:2.7em;line-height:1.04;font-variant-numeric:tabular-nums}
+.orb-node {position:absolute;transform:translate(-50%,-50%);height:46px;width:clamp(104px,23%,213px);pointer-events:auto}
+.orb-node.selected,.orb-node:focus-within,.orb-node:hover {z-index:1}
+.vs .ws-frame .orb-pick.ws-title {display:block;width:100%;min-height:0;height:auto;overflow:visible;border-radius:9px;line-height:1.25}
+.orb-target {display:grid;justify-items:center;gap:8px;text-align:center}
+.orb-planet {display:grid;place-items:center;border-radius:50%;width:46px;height:46px;color:var(--tone);background:color-mix(in srgb,var(--tone) 21%,var(--w-background));
+  border:1.5px solid var(--tone);box-shadow:0 0 0 5px color-mix(in srgb,var(--tone) 9%,transparent),0 0 24px color-mix(in srgb,var(--tone) 30%,transparent)}
+.vs .orb-planet .ic {width:23px;height:23px}
+.orb-node.selected .orb-planet,.orb-pick:hover .orb-planet {background:var(--tone);color:var(--w-background);outline:1px solid var(--tone);outline-offset:6px}
+.orb-node.selected .orb-planet {box-shadow:0 0 0 11px color-mix(in srgb,var(--tone) 13%,transparent),0 0 45px color-mix(in srgb,var(--tone) 48%,transparent)}
+.orb-label {display:grid;gap:3px;justify-items:center;padding:4px 6px;border-radius:6px;
+  background:color-mix(in srgb,var(--w-background) 84%,transparent);text-shadow:0 1px 2px var(--w-background)}
+.orb-node.selected .orb-title {color:var(--tone)}
+.orb-title {font-weight:610;font-size:1em;letter-spacing:-.02em;line-height:1.25;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;text-wrap:balance}
+.orb-sub {color:var(--w-muted);font:500 12px/1.3 var(--w-ui);white-space:nowrap}
+.orb-pages {align-self:end;justify-content:flex-end;color:var(--w-muted);font-size:12px;font-variant-numeric:tabular-nums;min-height:36px;gap:6px}
+.orb-page {padding:0;gap:4px}
+.orb-key {margin-right:auto}
+.orb-sample {display:block;width:19px;border-top:2px solid var(--w-running)}
+.orb-inspector {background:color-mix(in srgb,var(--w-surface) 85%,var(--w-background));border-left:1px solid var(--w-rule);padding:calc(1.45 * var(--w-gutter));display:flex;flex-direction:column;gap:24px}
+.orb-inspector .ws-info {border-top:3px solid var(--tone);padding-top:16px}
+.orb-inspector .ws-heading {font-size:1.65em;line-height:1.2}
+.orb-inspector .plan-first {padding:15px;background:color-mix(in srgb,var(--tone) 6%,transparent);border:1px solid color-mix(in srgb,var(--tone) 25%,transparent);border-radius:12px}
+.orb-inspector .plan-first label {font-size:1.04em}
+.orb-inspector .plan-first .b-pri {background:var(--tone);color:var(--w-background)}
+.orb-inspector .ws-copy {font-weight:420;line-height:1.65}
+.orb-related {border-top:1px solid var(--w-rule);padding-top:15px}
+.orb-related-title {justify-content:space-between;margin-bottom:7px;flex-wrap:wrap}
+.orb-related-title h3 {font:600 1em var(--w-font);color:var(--w-ink)}
+.orb-related-title .ws-btn {color:var(--w-accent)}
+.orb-related .ws-btn.orb-relative {width:100%;justify-content:start;padding:9px 0;border-radius:0;border-top:1px solid var(--w-rule)}
+.orb-kin {width:100%;gap:12px}
+.orb-kin>div {display:grid;gap:3px;flex:1}
+.orb-kin span {color:var(--tone);font-size:12px}
+.orb-kin strong {font:550 14px/1.4 var(--w-font)}
+.orb-kin>.ic:first-child {color:var(--tone)}
+.orb-list {padding:10px 0;grid-row:2/-1}
+.orb-row {display:grid;grid-template-columns:108px minmax(0,1fr) 98px 52px;align-items:center;padding:14px 10px;gap:6px;border-bottom:1px solid var(--w-rule)}
+.orb-row.selected {background:var(--w-spot)}
+.orb-row.selected .ws-title {color:var(--tone)}
+@container (max-width:1110px){
+  .orb-work {grid-template-columns:minmax(0,1fr) 315px}
+  .orb-inspector {padding:16px}.orb-map {padding:12px 7px}
+  .orb-title {font-size:.9em}
+  .orb-node {width:24%}
+  .orb-row {grid-template-columns:95px minmax(0,1fr)}
+  .orb-row .ws-agent,.orb-row .age {display:none}
+}
+@container (max-width:810px){
+  .orb-work {display:block;height:auto;min-height:100%}
+  .orb-map {height:clamp(450px,68vh,640px);padding:10px;overflow:hidden}
+  .orb-inspector {padding:16px 20px;border-left:0;border-top:1px solid var(--w-rule)}
+  .orb-inspector .ws-info {border:0;padding-top:0;gap:10px}
+  .orb-inspector .ws-heading {font-size:1.35em}
+  .orb-switch .ws-btn {padding:4px 7px}
+  .orb-center {width:88px}.orb-total strong {font-size:2em}
+  .orb-node {height:34px;width:28%}
+  .orb-planet {width:34px;height:34px}.vs .orb-planet .ic {width:18px;height:18px}
+  .orb-pages {font-size:12px}
+}
+@container (max-width:575px) {
+  .orb-toolbar {padding-inline:0}
+  .orb-toolbar h1 {font-size:1.1em}
+  .orb-switch .ic,.orb-key {display:none}
+  .orb-map {height:430px;padding:7px}
+  .orb-node {width:33%}
+  .orb-label {padding:2px}
+  .orb-title {font-size:13px}
+  .orb-sub {display:none}
+  .orb-center {width:70px}
+  .orb-total {font-size:12px}
+  .orb-pages {justify-content:space-between}
+}
+@media(max-height:735px) and (min-width:811px){
+  .orb-map {padding-block:10px}
+  .orb-planet {width:36px;height:36px}.orb-node {height:36px}
+  .orb-target {gap:5px}
+  .orb-title {font-size:.9em}.orb-sub {display:none}
+}

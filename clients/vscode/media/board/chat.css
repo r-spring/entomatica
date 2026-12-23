@@ -1,0 +1,49 @@
+/* Entomatica board page: the agent chat board drawer (F218).
+ *
+ * SOURCE: media/board/chat.css (r-spring/entomatical, branch
+ * development/entomatica, revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by
+ * its LICENSE file; see board/LICENSE). Changes: none to the rules; this header added.
+ */
+.vs .cb-btn { display: inline-flex; align-items: center; gap: 5px; position: relative; }
+.vs .cb-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 5px;
+  border-radius: 999px; background: var(--sec); border: 1px solid var(--hair2); color: var(--strong); font-size: 11px; font-weight: 600; font-family: var(--font-mono); }
+.vs .cb-badge.pri { background: var(--needs); border-color: var(--needs); color: var(--btn-fg); }
+
+.vs .cb-drawer { position: absolute; top: 0; right: 0; bottom: 0; z-index: 6; width: min(440px, 100%); display: flex; flex-direction: column;
+  background: var(--raise); border-left: 1px solid var(--hair2); box-shadow: -8px 0 32px -8px var(--shadow); }
+.vs[data-mode="narrow"] .cb-drawer { left: 0; width: auto; border-left: 0; }
+
+.vs .cb-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--hair); }
+.vs .cb-head-left { display: flex; align-items: center; gap: 8px; }
+.vs .cb-count { font-size: 11px; color: var(--muted); font-family: var(--font-mono); }
+
+.vs .cb-list { flex: 1; min-height: 0; overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.vs .cb-empty { padding: 12px; border: 1px dashed var(--hair2); border-radius: 6px; font-size: 12px; color: var(--muted); }
+
+.vs .cb-msg { padding: 8px 10px; border: 1px solid var(--hair); border-radius: 6px; background: var(--card); display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.vs .cb-msg.pri { border-left: 3px solid var(--needs); background: color-mix(in srgb, var(--needs) 7%, var(--card)); }
+.vs .cb-msg-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; font-size: 11px; color: var(--muted); }
+.vs .cb-from { font-weight: 600; color: var(--strong); }
+.vs .cb-link { all: unset; cursor: pointer; font-weight: 600; color: var(--strong); }
+.vs .cb-link:is(:hover, :focus-visible) { text-decoration: underline; }
+.vs .cb-arrow { color: var(--muted); }
+.vs .cb-to-all { color: var(--muted); }
+.vs .cb-pri-pill { padding: 0 6px; border-radius: 999px; font-size: 10px; font-weight: 600; border: 1px solid color-mix(in srgb, var(--needs) 55%, transparent); color: var(--needs); }
+.vs .cb-time { margin-left: auto; font-size: 11px; color: var(--muted); font-family: var(--font-mono); }
+.vs .cb-text { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg); line-height: 1.4; }
+
+.vs .cb-form { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--hair); background: var(--card); }
+.vs .cb-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.vs .cb-select { flex: 1 1 160px; min-width: 0; height: 26px; padding: 0 6px; border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); font: inherit; font-size: 12px; }
+.vs .cb-add-select { flex: 0 1 150px; height: 24px; font-size: 11px; }
+.vs .cb-pri-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--strong); cursor: pointer; white-space: nowrap; }
+.vs .cb-extra { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.vs .cb-target-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--hair2); background: var(--sec); font-size: 11px; color: var(--strong); }
+.vs .cb-chip-x { all: unset; cursor: pointer; font-weight: 700; color: var(--muted); padding: 0 2px; }
+.vs .cb-chip-x:hover { color: var(--strong); }
+.vs .cb-hint { font-size: 11px; color: var(--needs); }
+.vs .cb-compose-row { display: flex; align-items: flex-end; gap: 6px; }
+.vs .cb-input { flex: 1; min-width: 0; resize: vertical; min-height: 44px; max-height: 120px; padding: 6px 8px; border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); font: inherit; font-size: 12px; }
+.vs .cb-input:focus, .vs .cb-select:focus { border-color: var(--focus); outline: none; }
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .cb-drawer { background: var(--bg); border-color: var(--vscode-contrastBorder); }

@@ -1,0 +1,39 @@
+/*
+ * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
+ * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
+ *   media/board/looks/inbox.css
+ * Changed: nothing but this note.
+ */
+.vs[data-look="inbox"] .ib { position: absolute; inset: 0; display: grid; grid-template-columns: 208px 380px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.vs[data-look="inbox"] :is(.ib-rail, .ib-list, .ib-insp) { overflow: auto; }
+.vs[data-look="inbox"] .ib-rail { display: flex; flex-direction: column; gap: 8px; padding: 8px 10px; border-right: 1px solid var(--hair); background: var(--side); }
+.vs[data-look="inbox"] .ib-rail > .b-pri { align-self: flex-start; }
+.vs[data-look="inbox"] .ib-rail > .b-ghost { justify-content: flex-start; }
+.vs[data-look="inbox"] .ib-rail > .ib-usage { margin-top: auto; }
+.vs[data-look="inbox"] .ib-nav button { display: flex; align-items: center; gap: 6px; width: 100%; padding: 2px 6px; border: 1px solid transparent; border-radius: 4px;
+  background: none; color: var(--fg); font: inherit; text-align: left; white-space: nowrap; }
+.vs[data-look="inbox"] .ib-nav button:hover { background: var(--sec); }
+.vs[data-look="inbox"] .ib-nav button.on { background: var(--selbg); color: var(--strong); font-weight: 600; border-color: var(--vscode-contrastActiveBorder, transparent); }
+.vs[data-look="inbox"] .ib-nav button.s-needs:not(.on) > span:not(.sti, .count) { color: var(--needs); }
+.vs[data-look="inbox"] .ib-nav button.on:is(.s-needs, .s-review, .s-running, .s-queued, .s-done) { border-left: 3px solid var(--c); padding-left: 4px; }
+.vs[data-look="inbox"] .ib-nav button > span:not(.sti, .count) { overflow: hidden; text-overflow: ellipsis; }
+.vs[data-look="inbox"] .ib-nav .count { margin-left: auto; }
+.vs[data-look="inbox"] .ib-nav .spin { animation: none; }
+
+.vs[data-look="inbox"] .ib-list { border-right: 1px solid var(--hair); padding-bottom: 8px; }
+.vs[data-look="inbox"] .ib-groups { contain: layout style; }
+.vs[data-look="inbox"] .ib-find { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px 4px; }
+.vs[data-look="inbox"] .find { width: auto; }
+.vs[data-look="inbox"][data-mode="wide"] .ib-groups > .none { padding: 6px 10px; }
+.vs[data-look="inbox"][data-mode="wide"] .ib-groups > .archived { margin: 6px 10px; }
+.vs[data-look="inbox"] .ib-insp { padding: 10px 12px; }
+.vs[data-look="inbox"] .ib-insp > * { max-width: 760px; }
+
+@media (max-width: 1039px) {
+  .vs[data-look="inbox"] .ib { grid-template-columns: 168px 280px minmax(0, 1fr); }
+  .vs[data-look="inbox"] .ib-insp { padding: 10px; }
+}
+.vs[data-look="inbox"] .l-top { flex-wrap: wrap; }
+.vs[data-look="inbox"] .ib-chips .fchips { flex-wrap: wrap; overflow: visible; }
+.vs[data-look="inbox"][data-mode="narrow"] .ib-groups { display: flex; flex-direction: column; gap: 8px; }
+.vs[data-look="inbox"] .ib-page .cmp-h > .b-ico { display: none; }

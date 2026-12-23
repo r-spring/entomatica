@@ -1,0 +1,3 @@
+# Entomatica
+
+@AGENTS.md

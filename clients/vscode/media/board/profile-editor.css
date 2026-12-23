@@ -1,0 +1,453 @@
+/* Entomatica board page: visual capability profile & template editor modal (F224).
+   SOURCE: Adapted from `media/board/profile-editor.css` (r-spring/entomatical,
+   branch `development/entomatica`, revision `1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee`, GNU GPL
+   version 3 by its LICENSE file; see board/LICENSE).
+   Changes: scoped to `.vs.ea-dialog.profile-editor` to match Entomatica's dialog tokens, and adds
+   styles for per-provider allow/deny capability chip boxes, strict-mode bar, and verification
+   status badges. */
+.vs.ea-dialog.profile-editor {
+  box-sizing: border-box;
+  width: min(820px, calc(100% - 16px));
+  max-height: calc(100% - 16px);
+  padding: 12px;
+  border: 1px solid var(--vscode-contrastBorder, var(--hair2));
+  border-radius: 6px;
+  background: var(--raise);
+  color: var(--fg);
+  overflow: hidden;
+}
+.vs.ea-dialog.profile-editor[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.vs.ea-dialog.profile-editor::backdrop { background: rgb(0 0 0 / .45); }
+.profile-editor header { margin-bottom: 0; gap: 6px; align-items: center; flex: none; }
+.profile-editor header h3 { margin: 0; font-size: 14px; font-weight: 600; color: var(--strong); }
+.profile-editor [hidden] { display: none !important; }
+
+.profile-editor .pe-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+.profile-editor .pe-fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+}
+.profile-editor .pe-layout {
+  display: flex;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.profile-editor .pe-sidebar {
+  flex: 0 0 200px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 8px;
+  border-right: 1px solid var(--hair);
+  overflow-y: auto;
+  min-height: 0;
+}
+.profile-editor .pe-new-btn { width: 100%; justify-content: flex-start; }
+.profile-editor .pe-group { display: flex; flex-direction: column; gap: 3px; }
+.profile-editor .pe-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 4px 4px 1px;
+  letter-spacing: 0.02em;
+}
+.profile-editor .pe-tpl-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 26px;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.profile-editor .pe-tpl-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.profile-editor .pe-tpl-btn:hover { background: var(--sec); color: var(--strong); }
+.profile-editor .pe-tpl-btn.on {
+  background: var(--selbg);
+  border-color: var(--focus);
+  color: var(--strong);
+  font-weight: 600;
+}
+.profile-editor .pe-mini-badge {
+  flex: none;
+  font-size: 10px;
+  line-height: 14px;
+  padding: 0 5px;
+  border-radius: 8px;
+  border: 1px solid var(--hair2);
+  color: var(--muted);
+}
+.profile-editor .pe-mini-badge.is-ok {
+  color: var(--meter-ok, var(--done));
+  border-color: color-mix(in srgb, var(--meter-ok, var(--done)) 50%, transparent);
+}
+.profile-editor .pe-mini-badge.is-warn {
+  color: var(--needs);
+  border-color: color-mix(in srgb, var(--needs) 50%, transparent);
+}
+.profile-editor .pe-group-empty {
+  margin: 0;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.profile-editor .pe-main {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.profile-editor .pe-meta-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(120px, 0.8fr);
+  gap: 6px 8px;
+  align-items: start;
+}
+.profile-editor .pe-meta-grid input,
+.profile-editor .pe-meta-grid select {
+  margin-bottom: 0;
+  height: 26px;
+  padding: 2px 6px;
+  border: 1px solid var(--inb);
+  border-radius: 4px;
+  background: var(--input);
+  color: var(--fg);
+  font-size: 12.5px;
+}
+.profile-editor .pe-field-err {
+  color: var(--err);
+  font-size: 11.5px;
+  line-height: 1.3;
+}
+
+.profile-editor .pe-strict-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--hair);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--sec) 55%, transparent);
+}
+.profile-editor .pe-strict-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--strong);
+  cursor: pointer;
+}
+.profile-editor .pe-strict-toggle input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+}
+.profile-editor .pe-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 10px;
+  border: 1px solid var(--hair2);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.profile-editor .pe-badge.is-muted { color: var(--muted); }
+.profile-editor .pe-badge.is-ok {
+  color: var(--meter-ok, var(--done));
+  border-color: color-mix(in srgb, var(--meter-ok, var(--done)) 55%, transparent);
+  background: color-mix(in srgb, var(--meter-ok, var(--done)) 12%, transparent);
+}
+.profile-editor .pe-badge.is-warn {
+  color: var(--needs);
+  border-color: color-mix(in srgb, var(--needs) 55%, transparent);
+  background: color-mix(in srgb, var(--needs) 12%, transparent);
+}
+.profile-editor .pe-badge.is-err {
+  color: var(--err);
+  border-color: color-mix(in srgb, var(--err) 55%, transparent);
+  background: color-mix(in srgb, var(--err) 12%, transparent);
+}
+.profile-editor .pe-digest {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--code, var(--sec));
+}
+.profile-editor .pe-strict-detail {
+  flex: 1 1 220px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.profile-editor .pe-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  border-bottom: 1px solid var(--hair);
+  padding-bottom: 6px;
+}
+.profile-editor .pe-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 2px 8px;
+  border: 1px solid var(--hair2);
+  border-radius: 4px;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.profile-editor .pe-tab:hover { background: var(--sec); color: var(--strong); }
+.profile-editor .pe-tab[aria-selected="true"] {
+  background: var(--selbg);
+  border-color: var(--p, var(--focus));
+  color: var(--strong);
+  font-weight: 600;
+}
+.profile-editor .pe-tab-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--p, var(--muted));
+  flex: none;
+}
+.profile-editor .pe-tab-count {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--sec);
+}
+
+.profile-editor .pe-lists {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.profile-editor .pe-section {
+  border: 1px solid var(--hair);
+  border-radius: 5px;
+  padding: 6px 8px;
+  background: color-mix(in srgb, var(--bg, var(--editor)) 50%, transparent);
+}
+.profile-editor .pe-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+.profile-editor .pe-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--strong);
+}
+.profile-editor .pe-section-count {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.profile-editor .pe-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.profile-editor .pe-chip-col {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px;
+  border: 1px solid var(--hair);
+  border-radius: 4px;
+}
+.profile-editor .pe-chip-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.profile-editor .pe-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-height: 22px;
+  align-items: center;
+}
+.profile-editor .pe-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 10px;
+  border: 1px solid var(--hair2);
+  font-size: 11.5px;
+  line-height: 17px;
+  color: var(--strong);
+  background: var(--sec);
+}
+.profile-editor .pe-chip.is-allow {
+  border-color: color-mix(in srgb, var(--meter-ok, var(--done)) 45%, transparent);
+  background: color-mix(in srgb, var(--meter-ok, var(--done)) 10%, transparent);
+}
+.profile-editor .pe-chip.is-deny {
+  border-color: color-mix(in srgb, var(--err) 45%, transparent);
+  background: color-mix(in srgb, var(--err) 10%, transparent);
+}
+.profile-editor .pe-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.profile-editor .pe-chip-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.profile-editor .pe-chip-x:hover {
+  background: var(--sec);
+  color: var(--strong);
+}
+.profile-editor .pe-chip-empty {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.profile-editor .pe-chip-add {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+.profile-editor .pe-chip-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 24px;
+  margin-bottom: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--inb);
+  border-radius: 4px;
+  background: var(--input);
+  color: var(--fg);
+  font-size: 12px;
+}
+.profile-editor .pe-chip-add-btn {
+  min-height: 24px;
+  padding: 1px 8px;
+  font-size: 11.5px;
+}
+
+.profile-editor .pe-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hair);
+  flex: none;
+}
+.profile-editor .pe-messages {
+  flex: 1 1 180px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.profile-editor .pe-status {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.profile-editor .pe-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--err);
+}
+.profile-editor .pe-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .profile-editor .pe-tpl-btn.on,
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .profile-editor .pe-tab[aria-selected="true"] {
+  border-color: var(--vscode-contrastActiveBorder, var(--focus));
+}
+
+@media (max-width: 620px) {
+  .profile-editor .pe-layout { flex-direction: column; }
+  .profile-editor .pe-sidebar {
+    flex: 0 0 auto;
+    max-height: 150px;
+    padding-right: 0;
+    padding-bottom: 6px;
+    border-right: 0;
+    border-bottom: 1px solid var(--hair);
+  }
+  .profile-editor .pe-meta-grid,
+  .profile-editor .pe-chip-grid { grid-template-columns: 1fr; }
+}
