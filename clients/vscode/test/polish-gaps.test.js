@@ -284,3 +284,155 @@ test('Add task starts immediately by default and light-orange Queue task queues 
   assert.equal(sent.at(-1).payload.start, false);
   assert.equal(announced.at(-1), 'Queued Hold in queue');
 });
+
+test('Timeline (Tracks) Current sessions mode shows all non-Done tasks and handles empty states', () => {
+  const tracksSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'workspaces', 'tracks.js'), 'utf8');
+  const tracksCss = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'workspaces', 'tracks.css'), 'utf8');
+  assert.doesNotThrow(() => new vm.Script(tracksSrc, { filename: 'tracks.js' }));
+  assert.match(tracksCss, /\.tr-empty\s*\{/);
+
+  let registered = null;
+  const makeNode = (tag, props = {}, ...kids) => {
+    const node = {
+      tag,
+      ...props,
+      dataset: { ...(props.data || {}) },
+      style: {},
+      attrs: {},
+      children: kids.flat(Infinity).filter((k) => k != null && k !== false),
+      append(...more) { this.children.push(...more.flat(Infinity).filter((k) => k != null && k !== false)); },
+      replaceChildren(...more) { this.children = more.flat(Infinity).filter((k) => k != null && k !== false); },
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      querySelector() { return null; },
+    };
+    return node;
+  };
+  const findAll = (node, pred, out = []) => {
+    if (!node || typeof node !== 'object') return out;
+    if (pred(node)) out.push(node);
+    for (const c of node.children || []) findAll(c, pred, out);
+    return out;
+  };
+
+  const ctx = vm.createContext({
+    Entomatica: { register(def) { registered = def; } },
+    columnOf: (t) => t.status,
+    formatHostDate: (time) => `T:${time}`,
+    Date,
+    Math,
+    Map,
+    Number,
+    String,
+    Array,
+  });
+  vm.runInContext(tracksSrc, ctx, { filename: 'tracks.js' });
+  assert.ok(registered && registered.id === 'tracks', 'tracks workspace registered');
+
+  const now = 1_700_000_000_000;
+  const tasks = [
+    { id: '1', title: 'Active run', status: 'running', provider: 'claude', createdAt: now - 300_000, updatedAt: now - 60_000, timeline: [] },
+    { id: '2', title: 'Ready review', status: 'review', provider: 'codex', createdAt: now - 400_000, updatedAt: now - 120_000, timeline: [] },
+    { id: '3', title: 'Needs answer', status: 'needs-input', provider: 'grok', createdAt: now - 500_000, updatedAt: now - 180_000, timeline: [] },
+    { id: '4', title: 'Queued up', status: 'queued', provider: 'antigravity', createdAt: now - 600_000, updatedAt: now - 240_000, timeline: [] },
+    { id: '5', title: 'Old done task', status: 'done', provider: 'claude', createdAt: now - 10_000_000, updatedAt: now - 9_000_000, timeline: [] },
+  ];
+
+  const renderWith = (list, view, selected, filter = 'all') => {
+    const patches = [];
+    let scoped = null;
+    const v = {
+      bar: makeNode('div'),
+      timeline: makeNode('div'),
+      summary: makeNode('div'),
+      log: makeNode('div'),
+    };
+    const ui = {
+      def: registered,
+      profile: { options: { color: 'status', labels: 'clock' } },
+      host: {},
+      view,
+      tasks: list,
+      selected,
+      filter,
+      narrow: false,
+      names: { 'needs-input': 'Needs you', review: 'Review', running: 'Running', queued: 'Queued', done: 'Done' },
+      h: makeNode,
+      box: (cls, ...kids) => makeNode('div', { className: cls }, ...kids),
+      text: (cls, value, tag = 'span') => makeNode(tag, { className: cls, textContent: value ?? '' }),
+      btn: (label, onclick, cls = '', glyph = null, key = null) => makeNode('button', { className: cls, onclick, data: key ? { focusKey: key } : {} }, glyph, label ? makeNode('span', { textContent: label }) : null),
+      tool: (label, glyph, onclick, key) => makeNode('button', { ariaLabel: label, onclick, data: key ? { focusKey: key } : {} }, glyph),
+      icon: (name) => makeNode('svg', { name }),
+      shape: (d) => makeNode('svg', { d }),
+      item: (task, cls, ...kids) => makeNode('div', { className: cls, task }, ...kids),
+      title: (task, onclick, cls, label) => makeNode('button', { className: cls, onclick, task }, label),
+      tint: (node, task) => { node.task = task; return node; },
+      status: (task) => makeNode('span', { textContent: task.status }),
+      provider: (task) => makeNode('span', { textContent: task.provider }),
+      symbol: (task) => makeNode('span', { textContent: task.status }),
+      providerName: (task) => task.provider,
+      phase: (task) => task.status,
+      brief: (task) => task.title,
+      actions: (task) => makeNode('div', { className: 'ws-actions', task }),
+      visible: () => true,
+      shows: () => true,
+      select: () => {},
+      scroll: () => {},
+      set: (patch) => { Object.assign(view, patch); patches.push(patch); },
+      scope: (items, sel) => { scoped = { items, sel }; },
+      paint: (node, ...kids) => node.replaceChildren(...kids),
+    };
+    registered.render(ui, v);
+    return { v, patches, scoped };
+  };
+
+  // Default Fit all includes all 5 tasks and exposes Current sessions in the Time window dropdown.
+  const fitView = {};
+  const fit = renderWith(tasks, fitView, tasks[0]);
+  const select = findAll(fit.v.bar, (n) => n.tag === 'select' && n.className === 'tr-window')[0];
+  assert.ok(select, 'time window selector rendered');
+  assert.deepEqual(
+    select.children.map((o) => [o.value, o.textContent, !!o.selected]),
+    [
+      ['0', 'Fit all', true],
+      ['current', 'Current sessions', false],
+      ['3600000', 'Last hour', false],
+      ['86400000', 'Last 24 hours', false],
+    ],
+  );
+  assert.equal(findAll(fit.v.timeline, (n) => (n.className || '').includes('tr-row')).length, 5);
+
+  select.onchange({ target: { value: 'current' } });
+  assert.deepEqual({ ...fit.patches.at(-1) }, { window: 'current', event: null });
+
+  // Current sessions excludes Done, keeps running/review/needs-input/queued, and replaces a Done selection.
+  const currentView = { window: 'current' };
+  const cur = renderWith(tasks, currentView, tasks[4]);
+  const curSelect = findAll(cur.v.bar, (n) => n.tag === 'select')[0];
+  assert.equal(curSelect.children.find((o) => o.value === 'current').selected, true);
+  assert.deepEqual(cur.scoped.items.map((x) => x.id), ['1', '2', '3', '4']);
+  assert.equal(cur.scoped.sel.id, '1');
+  const curRows = findAll(cur.v.timeline, (n) => (n.className || '').includes('tr-row'));
+  assert.deepEqual(curRows.map((r) => r.task.id), ['1', '2', '3', '4']);
+  const heading = findAll(cur.v.timeline, (n) => n.className === 'tr-heading')[0];
+  assert.equal(heading.textContent, '4 sessions');
+  const logItems = findAll(cur.v.log, (n) => (n.className || '').includes('tr-log-event'));
+  assert.ok(logItems.length > 0 && logItems.every((b) => b.task.status !== 'done'));
+
+  // Empty state when only Done tasks are present does not throw and offers a Fit all reset button.
+  const emptyView = { window: 'current' };
+  const empty = renderWith([tasks[4]], emptyView, tasks[4], 'done');
+  assert.equal(findAll(empty.v.bar, (n) => n.tag === 'select').length, 1);
+  assert.equal(findAll(empty.v.timeline, (n) => n.className === 'tr-heading')[0].textContent, '0 sessions');
+  const fitBtn = findAll(empty.v.summary, (n) => n.tag === 'button' && n.dataset.focusKey === 'tr-fit-all')[0];
+  assert.ok(fitBtn, 'Fit all recovery button shown in empty summary');
+  fitBtn.onclick();
+  assert.deepEqual({ ...empty.patches.at(-1) }, { window: 0, event: null });
+
+  // reveal() keeps Current sessions for active tasks and resets to Fit all when revealing a Done task.
+  const revView = { window: 'current', event: 123 };
+  registered.reveal(revView, tasks[0]);
+  assert.equal(revView.window, 'current');
+  assert.equal(revView.event, null);
+  registered.reveal(revView, tasks[4]);
+  assert.equal(revView.window, 0);
+});

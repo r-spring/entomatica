@@ -1,7 +1,7 @@
 // Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
 // Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
 //   media/board/workspaces/tracks.js
-// Changed: nothing but this note.
+// Changed: added a "Current sessions" option to the time-window selector that shows only non-Done tasks and fits the timeline to their events.
 // Tracks · a scrubber for observations, not an estimate of agent runtime.
 Entomatica.register({
   id:"tracks",name:"Tracks",description:"Move through recorded events and inspect overlapping sessions.",
@@ -10,7 +10,7 @@ Entomatica.register({
     "needs-input":"#ff9067",review:"#6ce5a8",running:"#52c4ff",queued:"#c8a3ff",done:"#acb5c0",
     claude:"#ff9472",codex:"#62b9ff",grok:"#6ee2af",antigravity:"#cb9fff"},
   defaults:{density:"compact",composer:"bottom",inspector:"wide",navigation:"left"},
-  reveal(view) {view.event=null;},
+  reveal(view,task) {view.event=null;if (view.window==="current" && task && columnOf(task)==="done") view.window=0;},
   options:{color:{label:"Track color",values:["status","provider"]},labels:{label:"Time labels",values:["clock","elapsed"]}},
   mount(ui,main) {
     const {box,region}=ui;
@@ -19,9 +19,15 @@ Entomatica.register({
     return {bar,timeline,summary,log};
   },
   render(ui,v) {
-    const {profile,box,h,btn,tool,icon,text,item,title,paint,view,selected:t}=ui;
-    const now=Date.now(), windowMs=Number(view.window) || 0;
-    const records=ui.tasks.map(task=>{
+    const {profile,box,h,btn,tool,icon,text,item,title,paint,view}=ui;
+    const now=Date.now(), currentOnly=view.window==="current";
+    const rawWindow=Number(view.window);
+    const windowMs=currentOnly?0:([0,3600000,86400000].includes(rawWindow)?rawWindow:0);
+    const windowValue=currentOnly?"current":String(windowMs);
+    const tasks=currentOnly?ui.tasks.filter(task=>ui.phase(task)!=="done"):ui.tasks;
+    const t=tasks.includes(ui.selected)?ui.selected:tasks[0]||null;
+    ui.scope(tasks,t);
+    const records=tasks.map(task=>{
       const points=new Map(), add=(at,word,recorded=false)=>{
         const time=typeof at==="number"?at:Date.parse(at);
         if(!Number.isFinite(time) || time<=0 || !word)return;
@@ -72,12 +78,13 @@ Entomatica.register({
     seek.setAttribute("aria-valuetext",event?eventLabel(event):"No recorded events");
     seek.oninput=()=>{const o=visible[seek.valueAsNumber];if (o) {timeBox.textContent=fmt(o.time);seek.setAttribute("aria-valuetext",eventLabel(o));}};
     seek.onchange=()=>go(visible[seek.valueAsNumber]);
-    const range=h("select",{ariaLabel:"Time window",className:"tr-window",data:{focusKey:"tr-window"},onchange:e=>ui.set({window:Number(e.target.value),event:null})},
-      ...[[0,"Fit all"],[3600000,"Last hour"],[86400000,"Last 24 hours"]].map(([ms,label])=>h("option",{value:ms,textContent:label,selected:ms===windowMs})));
+    const parseWindow=value=>value==="current"?"current":Number(value);
+    const range=h("select",{ariaLabel:"Time window",className:"tr-window",data:{focusKey:"tr-window"},onchange:e=>ui.set({window:parseWindow(e.target.value),event:null})},
+      ...[[0,"Fit all"],["current","Current sessions"],[3600000,"Last hour"],[86400000,"Last 24 hours"]].map(([val,label])=>h("option",{value:String(val),textContent:label,selected:String(val)===windowValue})));
     paint(v.bar,box("tr-brand",ui.shape(ui.def.mark),text("","Timeline","h1")),box("tr-controls",prev,timeBox,next,seek),range);
     const ticks=ui.narrow?2:span>86400000?4:8;
     const scale=box("tr-scale",...Array.from({length:ticks+1},(_,i)=>text("",fmt(begin+span*i/ticks))));
-    const head=box("tr-head",text("tr-heading",ui.tasks.length+" sessions"),scale);
+    const head=box("tr-head",text("tr-heading",tasks.length+(tasks.length===1?" session":" sessions")),scale);
     const rows=records.map(({task,points},i)=>{
       const start=points[0]?.time, stop=points.at(-1)?.time;
       const lane=box("tr-lane"), valid=points.length && start<=end && stop>=begin;
@@ -116,7 +123,7 @@ Entomatica.register({
       row.dataset.color=profile.options.color;
       return row;
     });
-    paint(v.timeline,head,...rows);
+    paint(v.timeline,head,...(rows.length?rows:[text("tr-quiet tr-empty",ui.filter==="done"?"Done tasks are hidden in Current sessions.":"No current sessions")]));
     const solo=btn(view.solo?"All sessions":"Show selected only",()=>ui.set({solo:!view.solo}),"",icon("filter"),"tr-solo");
     const list=box("tr-entries",...visible.slice().reverse().map(o=>{
       const b=ui.tint(btn("",()=>go(o),"tr-log-event",null,"log:"+o.task.id+":"+o.time),o.task);
@@ -124,15 +131,18 @@ Entomatica.register({
       b.append(text("tr-time",fmt(o.time)),text("ws-dot",""),text("tr-what",o.word),text("tr-who",o.task.title));return b;
     }));
     paint(v.log,box("tr-top",text("","Event log","h2"),solo),visible.length?list:text("tr-quiet","No recorded events"));
-    if (event!==undefined && (v.last!==event.time || v.lastId!==t.id)) {
+    if (event!==undefined && t && (v.last!==event.time || v.lastId!==t.id)) {
       v.last=event.time;v.lastId=t.id;
       const hit=list.querySelector('[aria-pressed="true"]');
       const lineHeight=hit?.offsetHeight || 1;
       ui.scroll(v.log,hit ? Math.max(0,Math.round((hit.offsetTop-v.log.clientHeight/2)/lineHeight)*lineHeight):0);
     }
-    const details=box("tr-read",box("ws-overline",ui.status(t),ui.provider(t)),text("",t.title,"h2"),
+    const details=t ? box("tr-read",box("ws-overline",ui.status(t),ui.provider(t)),text("",t.title,"h2"),
       event ? text("tr-fact",date(event.time)+" · "+event.word,"p"):null,
-      text("tr-brief",ui.brief(t),"p"),ui.actions(t,{more:true}));
+      text("tr-brief",ui.brief(t),"p"),ui.actions(t,{more:true}))
+      : box("tr-read",text("","No current sessions","h2"),
+        text("tr-brief",ui.filter==="done"?"Done tasks are hidden while Current sessions is selected.":"All matching tasks are in Done.","p"),
+        box("ws-actions",btn("Fit all",()=>ui.set({window:0,event:null}),"",icon("filter"),"tr-fit-all")));
     paint(v.summary,details);
   },
 });

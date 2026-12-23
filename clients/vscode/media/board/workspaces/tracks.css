@@ -2,7 +2,7 @@
  * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
  * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
  *   media/board/workspaces/tracks.css
- * Changed: nothing but this note.
+ * Changed: widened .tr-window to fit "Current sessions" and added padding for .tr-empty.
  */
 /* Tracks · one continuous time ruler and a separate current-state readout. */
 [data-workspace=tracks] .ws-frame :is(button,.ws-tabs,.find,.b){border-radius:3px}
@@ -13,7 +13,7 @@
 .tr-brand h1 {font:650 1.24em/1.2 var(--w-font);letter-spacing:-.035em}
 .tr-controls {gap:6px;width:min(550px,55%)}
 .tr-controls .ws-tool,.tr-window {border-color:var(--w-rule);background:var(--w-background)}
-.tr-window {margin:0;min-width:85px;max-width:145px;flex:0 1 auto;padding:7px 10px;font:13px var(--w-ui);color:var(--w-ink)}
+.tr-window {margin:0;min-width:85px;max-width:170px;flex:0 1 auto;padding:7px 10px;font:13px var(--w-ui);color:var(--w-ink)}
 .tr-clock {font:550 15px var(--w-mono);color:var(--w-accent);background:var(--w-background);border:1px solid var(--w-rule);border-radius:3px;padding:6px 12px;white-space:nowrap}
 .tr-controls input[type=range] {flex:1 1 140px;min-width:40px;accent-color:var(--w-accent);cursor:ew-resize;height:30px;margin:0 10px}
 .tr-scroll {position:relative;display:flex;flex-direction:column;isolation:isolate;padding:0 var(--w-gutter) 0 0}
@@ -49,6 +49,7 @@
 .vs .ws-btn.tr-event:enabled:hover::before,.vs .ws-btn.tr-event.here::before {width:11px;height:11px;transform:rotate(45deg);box-shadow:0 0 0 2px var(--w-background);background:var(--w-accent)}
 .tr-cursor {position:absolute;top:0;bottom:-1px;width:2px;background:var(--w-accent);pointer-events:none}
 .tr-quiet {padding-left:15px;color:var(--w-muted);font-size:13px}
+.tr-empty {padding:18px var(--w-gutter)}
 .tr-console {display:grid;min-height:0;grid-template-columns:minmax(0,1.3fr) minmax(330px,1fr);border-top:2px solid var(--w-rule)}
 .tr-log {position:relative;font:13px var(--w-mono);min-width:0;scroll-padding-top:48px}
 .tr-top {position:sticky;top:0;justify-content:space-between;gap:6px;padding:7px 14px;border-bottom:1px solid var(--w-rule);background:var(--w-background);z-index:1}
@@ -87,7 +88,7 @@
   .tr-console {display:flex;flex-direction:column-reverse}
   .tr-log {max-height:265px}
   .tr-selected {border:0}
-  .tr-window {width:118px}
+  .tr-window {width:auto;min-width:118px;max-width:155px}
   .tr-heading,.tr-scale {font-size:11px}
   .tr-heading {flex-shrink:0}
   .vs .tr-row .ws-title.tr-task {padding:7px}
