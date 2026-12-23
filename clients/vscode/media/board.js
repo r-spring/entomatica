@@ -183,7 +183,7 @@ window.addEventListener("message", (event) => {
         if (typeof resetCardPanels === "function") resetCardPanels();
         if (typeof BoardRuns === "object") BoardRuns?._reset?.();
         if (typeof BoardPr === "object") BoardPr?.reset?.();
-        state = { ...state, tasks: [], live: [], screens: {}, details: {}, changes: {}, usage: null, limits: null, usageBusy: false, daily: null, dailyError: "", delegationLogs: {}, finishLogs: {}, chat: [] };
+        state = { ...state, tasks: [], live: [], screens: {}, details: {}, changes: {}, usage: null, limits: null, usageBusy: false, daily: null, dailyError: "", delegationLogs: {}, finishLogs: {}, finishing: {}, chat: [] };
       }
       break;
     case "board": takeBoard(m.board); state = { ...state, trusted: m.trusted !== false, error: "" }; break;
@@ -228,6 +228,7 @@ window.addEventListener("message", (event) => {
     // A Finish or a run of checks ended: its card reads what changed again.
     case "ended": if (!Number.isInteger(m.id)) return; changesAsked.delete(String(m.id)); changesRevs.set(String(m.id), (changesRevs.get(String(m.id)) || 0) + 1); break;
     case "finishLog": if (!Number.isInteger(m.id)) return; state = { ...state, finishLogs: { ...(state.finishLogs || {}), [String(m.id)]: m.log || null } }; break;
+    case "finishing": state = { ...state, finishing: m.active && typeof m.active === "object" && !Array.isArray(m.active) ? m.active : {} }; break;
     case "openFinishFix": {
       if (!Number.isInteger(m.id)) return;
       const target = renderTasksById.get(String(m.id));

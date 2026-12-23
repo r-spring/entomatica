@@ -2700,3 +2700,60 @@ test('finishReview stops, closes panel first, streams verbose output, and fixFin
     ['claude', 'sonnet', 'medium', 'auto', 'panel', 'acct1'],
   );
 });
+
+test('finishReview serializes concurrent finishes, broadcasts progress, and offers Finish Locally on remote failure', async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  await page.tell({ type: 'add', title: 'First card', worktree: true, provider: 'antigravity', place: 'panel', prompt: 'One' });
+  await page.tell({ type: 'add', title: 'Second card', worktree: true, provider: 'antigravity', place: 'panel', prompt: 'Two' });
+  Object.assign(s.fake.board.tasks[0], { state: 'review', group: 'review' });
+  Object.assign(s.fake.board.tasks[1], { state: 'review', group: 'review' });
+  await page.tell({ type: 'refresh' });
+
+  const spawns = [];
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  s.fake.spawn = (argv) => {
+    const clean = argv.filter((a) => !a.includes(s.root)).join(' ');
+    spawns.push(clean);
+    inFlight += 1;
+    maxConcurrent = Math.max(maxConcurrent, inFlight);
+    const child = fakeChild();
+    setTimeout(() => {
+      inFlight -= 1;
+      if (clean.includes('finish 1 --push')) {
+        child.stderr.emit('data', 'Finish stopped while pushing: origin/main and main have unrelated Git histories\n');
+        child.emit('close', 1);
+      } else {
+        child.stdout.emit('data', '[finish] $ git worktree remove -- .entomatica/worktrees/1\n');
+        child.emit('close', 0);
+      }
+    }, 20);
+    return child;
+  };
+
+  // Start two finishes concurrently: they must serialize, and #1's remote failure must offer Finish Locally.
+  const p1 = page.tell({ type: 'finishReview', id: 1 });
+  const p2 = page.tell({ type: 'finishReview', id: 2 });
+  await Promise.all([p1, p2]);
+  assert.equal(maxConcurrent, 1, 'concurrent Finish runs must serialize');
+  assert.ok(spawns.some((c) => /finish 1 --push --stop --verbose --kill-helpers/.test(c)));
+  assert.ok(spawns.some((c) => /finish 2 --push --stop --verbose --kill-helpers/.test(c)));
+  assert.equal(page.last('finishLog').id, 2);
+  assert.equal(page.last('finishLog').log, null, 'successful finish clears finishLog');
+  const err1 = s.client.finishLogs.get(1);
+  assert.ok(err1 && err1.ok === false && err1.canFinishLocal === true, 'remote failure enables Finish Locally');
+  assert.deepEqual(page.last('finishing').active, {}, 'finishing map clears when queue drains');
+
+  // Trigger one-click Finish Locally on #1: runs without --push and clears error log on success.
+  await page.tell({ type: 'finishReviewLocal', id: 1 });
+  assert.ok(spawns.some((c) => /finish 1 --stop --verbose --kill-helpers/.test(c) && !c.includes('--push')));
+  assert.equal(s.client.finishLogs.has(1), false);
+
+  // On 0.26.0+, Finish… modal routes through finishReview instead of spawning a --pause terminal.
+  s.answers.push('Finish');
+  await page.tell({ type: 'finish', id: 2 });
+  assert.equal(s.terminals.length, 0, 'modern Finish modal streams via finishReview instead of opening a --pause terminal');
+  assert.ok(spawns.some((c) => /finish 2 --stop --verbose --kill-helpers/.test(c) && !c.includes('--push')));
+});

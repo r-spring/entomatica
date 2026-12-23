@@ -227,7 +227,10 @@ pub fn finish_next_steps(id: u32, stage: &str, error: &str) -> Vec<String> {
             "Move the files it names out of the task's folder, or list them in .gitignore there, {again}."
         )],
         "committing the work" => vec![format!("Commit or remove in the task's folder what Finish could not commit, {again}.")],
-        "merging the project's branch into the task's" if contains(error, "conflict") => vec![
+        "merging the project's branch into the task's" if contains(error, "unrelated") => vec![format!(
+            "The local and remote branches have unrelated Git histories. Run  entomatica finish {id}  to finish locally without pushing, or reconcile the branches first."
+        )],
+        "merging the project's branch into the task's" if contains(error, "conflict") || contains(error, "changed the same places") => vec![
             format!("Resolve the conflicts in the task's folder and commit there, {again},"),
             ask,
         ],
@@ -238,6 +241,9 @@ pub fn finish_next_steps(id: u32, stage: &str, error: &str) -> Vec<String> {
             format!("See which check failed with  entomatica show {id}. Fix it in the task's folder, {again},"),
             ask,
         ],
+        "pushing" if contains(error, "unrelated") => vec![format!(
+            "The local and remote branches have unrelated Git histories. Run  entomatica finish {id}  to finish locally without pushing, or reconcile the branches first."
+        )],
         "pushing" => vec![format!(
             "The remote refused the push and the work is on this computer. Read git's words above, then run  entomatica finish {id} --push  again, or finish without --push."
         )],
@@ -246,6 +252,9 @@ pub fn finish_next_steps(id: u32, stage: &str, error: &str) -> Vec<String> {
         )],
         "removing the task's folder and branch" => vec![format!(
             "The work has landed. Close any program that has the task's folder open, {again} to finish the cleanup."
+        )],
+        _ if contains(error, "checked out on branch") || contains(error, "detached HEAD") => vec![format!(
+            "Switch the worktree back to entomatica/{id} using the git checkout command above, {again}."
         )],
         _ => vec![format!("Read why above. See the task with  entomatica show {id}, {again}.")],
     };

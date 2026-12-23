@@ -373,6 +373,8 @@ const hasChecks = (t) => t.hasChecks || (detailOf(t)?.checks || []).length > 0;
 
 function statusLine(t) {
   const line = (kind, text, title = text) => ({ text, kind, title });
+  const finStage = state.finishing?.[t.id];
+  if (finStage) return line("live", `Finishing: ${finStage}`, `Finish in progress: ${finStage}`);
   const said = (t.line || "").split("\n")[0];
   if (t.state === "interrupted") return line("warn", "Its terminal went away", "Its terminal went away. The program may still be running. Check before you confirm.");
   if (t.state === "failed") return line("err", t.exitCode == null ? "It could not start, or ended without an exit code" : `Ended with exit code ${t.exitCode}`);
@@ -467,7 +469,11 @@ function cardActions(t, full) {
     main.push(requeue());
     rest.push(taskAction(t, "Queue a fresh start", "requeue", "Return it to Queued and start a new conversation next time", "b-sec", undefined, { fresh: true }));
   } else if (t.state === "review") {
-    main.push(taskAction(t, "Mark done", "done", "Changes status only. Nothing is merged, deleted or published.", finishing() ? "b-sec" : "b-pri", "done"));
+    if (t.isolated && finishing()) {
+      rest.push(taskAction(t, "Mark done (keep worktree)", "done", "Changes status to Done only — leaves its worktree and branch on disk. Use Finish to merge and clean up.", "b-sec", "done"));
+    } else {
+      main.push(taskAction(t, "Mark done", "done", "Changes status only. Nothing is merged, deleted or published.", finishing() ? "b-sec" : "b-pri", "done"));
+    }
     main.push(requeue());
   } else if (t.state === "done") {
     main.push(requeue());
@@ -476,10 +482,19 @@ function cardActions(t, full) {
   // or held session. Finish stops the card, closes its panel and kills helper processes first,
   // then commits, merges, checks, fast-forwards, pushes (for worktree tasks), and marks it done.
   if (columnOf(t) === "review" && finishing()) {
-    const finishTip = t.isolated
-      ? "Stop the card, close its panel and kill helper processes, then commit, merge, run checks, push, remove its worktree, and mark it done. Verbose output goes to Entomatica: Finish."
-      : "Stop the card, close its panel and kill helper processes, then mark it done. No branch is merged or pushed because this task worked in the main folder.";
-    main.unshift(taskAction(t, "Finish", "finishReview", finishTip, "b-pri", "done"));
+    const finStage = state.finishing?.[t.id];
+    if (finStage) {
+      const busy = taskAction(t, "Finishing…", "finishReview", `Finish in progress: ${finStage}. Click to show Entomatica: Finish output.`, "b-pri", "spin");
+      main.unshift(busy);
+    } else {
+      const finishTip = t.isolated
+        ? "Stop the card, close its panel and kill helper processes, then commit, merge, run checks, push, remove its worktree, and mark it done. Verbose output goes to Entomatica: Finish."
+        : "Stop the card, close its panel and kill helper processes, then mark it done. No branch is merged or pushed because this task worked in the main folder.";
+      main.unshift(taskAction(t, "Finish", "finishReview", finishTip, "b-pri", "done"));
+      if (t.isolated) {
+        rest.unshift(taskAction(t, "Finish locally (no push)", "finishReviewLocal", "Stop the card, close its panel, commit, merge into the local branch, remove its worktree and branch, and mark it done without pushing to any remote.", "b-sec", "done"));
+      }
+    }
   }
   // With a 0.14.0 command a queued or failed task can be marked done too: in the menu, never as the
   // main button, and the editor asks first. A task in a session is never offered it.
@@ -761,6 +776,14 @@ function noticeChips(t) {
   }
   if (t.checks === "passed") chips.push(chipEl("Checks passed", "ok", "Its checks passed the last time they ran"));
   else if (t.checks === "failed") chips.push(chipEl("Checks failed", "err", "A check failed the last time they ran. Its card shows what it said."));
+  if (!state.finishing?.[t.id]) {
+    const finLog = state.finishLogs?.[t.id];
+    const finFact = detailOf(t)?.finish;
+    if ((finLog && finLog.ok === false) || (finFact && finFact.ok === false)) {
+      const tip = String((finFact && finFact.text) || (finLog && finLog.error) || "The last Finish stopped.").split(/\r?\n/)[0];
+      chips.push(chipEl("Finish stopped", "err", tip));
+    }
+  }
   return chips;
 }
 function cardChips(t) {
@@ -880,8 +903,19 @@ function deliveryView(t) {
   if (t.deliveryWaits) out.push(el("p", { className: "muted", textContent: t.deliveryWaits }));
   return out;
 }
+function isRemoteFinishText(text) {
+  const lower = String(text || "").toLowerCase();
+  return lower.includes("unrelated git histories")
+    || lower.includes("unrelated histories")
+    || lower.includes("while pushing")
+    || lower.includes("refused the push")
+    || lower.includes("could not fetch")
+    || lower.includes("follows no branch on a remote")
+    || lower.includes("non-fast-forward")
+    || lower.includes("protected branch");
+}
 // What the last Finish said when it stopped, with actions to leave it for the task, inspect the
-// verbose Output panel, or open a fresh panel/terminal to fix it.
+// verbose Output panel, finish locally when only push failed, or open a fresh panel/terminal to fix it.
 function finishStopView(t) {
   const f = detailOf(t)?.finish;
   const liveLog = state.finishLogs?.[t.id];
@@ -890,10 +924,12 @@ function finishStopView(t) {
   if (!finishing() || (!hasFact && !hasLive)) return null;
   const at = hasFact && f.at ? f.at : hasLive && liveLog.at ? liveLog.at : 0;
   const body = hasFact ? f.text.trim() : (liveLog.error || liveLog.text).trim();
+  const canLocal = t.isolated && (liveLog?.canFinishLocal === true || isRemoteFinishText(body));
   const acts = el("div", { className: "acts" },
+    canLocal ? taskAction(t, "Finish locally (no push)", "finishReviewLocal", "Land locally, delete the worktree and branch, and mark this card done without pushing to the remote.", "b-pri", "done") : null,
     hasFact ? taskAction(t, "Leave this for the task", "leaveFinish", "Leave these words as a message the task reads when it next runs. Nothing is sent until you click.", "b-sec", "send") : null,
     button("Show output", (e) => { e.stopPropagation(); send("showFinishOutput"); }, "Open the verbose Entomatica: Finish output channel", "b-sec", "term"),
-    button("Fix error…", (e) => { e.stopPropagation(); openFinishFixDialog(t); }, "Open a new panel or terminal to diagnose and fix this Finish error, using the same settings or different dropdown choices", "b-pri"));
+    button("Fix error…", (e) => { e.stopPropagation(); openFinishFixDialog(t); }, "Open a new panel or terminal to diagnose and fix this Finish error, using the same settings or different dropdown choices", canLocal ? "b-sec" : "b-pri"));
   return el("div", { className: "finish-stop" },
     el("p", { className: "ln err" }, icon("alert"), el("span", { textContent: "The last Finish stopped" + (at ? ` at ${clock(at * 1000)}.` : ".") })),
     el("pre", { className: "ev-tail", textContent: body }),

@@ -53,12 +53,27 @@ fn bring(project: &Path, id: u32, title: &str, turns: u32, progress: &mut Progre
     if progress.committed == 0 && finish::contains(project, &onto, &branch) {
         return Ok(None);
     }
-    if let Merged::Clash(clash, said) = finish::merge(&worktree, &onto, &onto, &branch)? {
-        let clash = if clash.is_empty() { String::new() } else { format!(": {clash}") };
-        bail!(
-            "{onto} and {branch} changed the same places{clash}. Nothing was delivered. Merge {onto} into {branch} in {} (the task's own session can do it), and the next delivery brings it in. The task's folder is as it was\n{said}",
-            plain(&worktree).display()
-        );
+    match finish::merge(&worktree, &onto, &onto, &branch)? {
+        Merged::Already | Merged::Merged => {}
+        Merged::Clash(clash, said) => {
+            let clash = if clash.is_empty() { String::new() } else { format!(": {clash}") };
+            bail!(
+                "{onto} and {branch} changed the same places{clash}. Nothing was delivered. Merge {onto} into {branch} in {} (the task's own session can do it), and the next delivery brings it in. The task's folder is as it was\n{said}",
+                plain(&worktree).display()
+            );
+        }
+        Merged::UnrelatedHistories(said) => {
+            bail!(
+                "{onto} and {branch} have unrelated Git histories (no shared base commit). Nothing was delivered. Reconcile {branch} with {onto} in {}, then try again\n{said}",
+                plain(&worktree).display()
+            );
+        }
+        Merged::Failed(said) => {
+            bail!(
+                "Git could not merge {onto} into {branch} in {}. Nothing was delivered\n{said}",
+                plain(&worktree).display()
+            );
+        }
     }
     finish::forward(project, &onto, &branch, Bringing::Delivery).map(Some)
 }

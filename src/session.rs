@@ -147,13 +147,7 @@ pub fn checkout(project: &Path, claim: &Claim) -> Result<PathBuf> {
         }
     }
     // Never reset, clean or silently reuse another project's checkout.
-    local_dir(&worktree)?;
-    ensure!(
-        top(&worktree)? == worktree
-            && common(&worktree)? == common(project)?
-            && read_git(&worktree, &["symbolic-ref", "--short", "HEAD"])? == branch,
-        "This worktree is no longer attached to this task. Inspect it before retrying"
-    );
+    let worktree = attached(project, claim.id, &branch)?;
     Ok(worktree)
 }
 
@@ -238,15 +232,72 @@ pub(crate) fn settled(db: &mut Board, id: u32) -> Result<String> {
     Ok(format!("entomatica/{id}"))
 }
 
+// Does `worktree` have a valid `.git` link belonging to `project`'s repository?
+pub(crate) fn belongs_to_repo(project: &Path, worktree: &Path) -> Result<bool> {
+    if worktree.join(".git").symlink_metadata().is_err() {
+        return Ok(false);
+    }
+    Ok(top(worktree)? == worktree && common(worktree)? == common(project)?)
+}
+
+fn dirty_summary(worktree: &Path) -> String {
+    let count = git(worktree)
+        .args(["status", "--porcelain"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter(|line| !line.is_empty())
+                .count()
+        })
+        .unwrap_or(0);
+    if count == 0 {
+        "working tree is clean".to_owned()
+    } else {
+        format!(
+            "{count} uncommitted change{}",
+            if count == 1 { "" } else { "s" }
+        )
+    }
+}
+
 // The task's own folder, checked to be this project's and still on the task's branch.
 pub(crate) fn attached(project: &Path, id: u32, branch: &str) -> Result<PathBuf> {
     let worktree = folder(project, id);
     local_dir(&worktree)?;
+    let shown = plain(&worktree);
     ensure!(
-        top(&worktree)? == worktree
-            && common(&worktree)? == common(project)?
-            && read_git(&worktree, &["symbolic-ref", "--short", "HEAD"])? == branch,
-        "This worktree is no longer attached to this task. Inspect it before retrying"
+        worktree.join(".git").symlink_metadata().is_ok(),
+        "Task #{id}'s worktree folder ({}) is missing its .git link (not a valid Git worktree). Inspect any leftover files there, remove the folder, and run  git worktree prune",
+        shown.display()
+    );
+    ensure!(
+        top(&worktree)? == worktree && common(&worktree)? == common(project)?,
+        "Task #{id}'s folder ({}) does not belong to this Git repository. Inspect it before retrying",
+        shown.display()
+    );
+    let sym = git(&worktree)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .output()?;
+    if !sym.status.success() {
+        let sha = read_git(&worktree, &["rev-parse", "--short", "HEAD"])
+            .unwrap_or_else(|_| "unknown".to_owned());
+        bail!(
+            "Task #{id}'s worktree is in detached HEAD at {sha} instead of branch '{branch}' ({}). Switch it back with: git -C \"{}\" checkout {branch}",
+            dirty_summary(&worktree),
+            shown.display()
+        );
+    }
+    let actual = String::from_utf8_lossy(&sym.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_owned();
+    ensure!(
+        actual == branch,
+        "Task #{id}'s worktree is checked out on branch '{actual}' instead of '{branch}' ({}). Switch it back with: git -C \"{}\" checkout {branch}",
+        dirty_summary(&worktree),
+        shown.display()
     );
     Ok(worktree)
 }
@@ -306,13 +357,25 @@ pub fn merge(db: &mut Board, id: u32) -> Result<()> {
 pub fn discard(db: &mut Board, id: u32, force: bool) -> Result<()> {
     let branch = settled(db, id)?;
     if folder(&db.project, id).try_exists()? {
-        let worktree = attached(&db.project, id, &branch)?;
+        let worktree = if force {
+            let wt = folder(&db.project, id);
+            local_dir(&wt)?;
+            ensure!(
+                belongs_to_repo(&db.project, &wt)?,
+                "Task #{id}'s folder ({}) is not a Git worktree of this repository. Inspect or remove it yourself",
+                plain(&wt).display()
+            );
+            wt
+        } else {
+            attached(&db.project, id, &branch)?
+        };
         let mut remove = git(&db.project);
         remove.args(["worktree", "remove"]);
         if force {
             remove.arg("--force");
         }
         let removed = remove
+            .arg("--")
             .arg(format!(".entomatica/worktrees/{id}"))
             .output()?;
         ensure!(
@@ -321,6 +384,7 @@ pub fn discard(db: &mut Board, id: u32, force: bool) -> Result<()> {
             plain(&worktree).display(),
             said(&removed)
         );
+        let _ = git(&db.project).args(["worktree", "prune"]).output();
     }
     let exists = git(&db.project)
         .args(["rev-parse", "-q", "--verify", &format!("refs/heads/{branch}")])

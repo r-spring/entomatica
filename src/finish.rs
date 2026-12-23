@@ -87,6 +87,64 @@ const MOST_FILES: usize = 500;
 const MAX_CHECK_TIMEOUT_SECS: u64 = 86_400;
 const MAX_CATALOGUE_BYTES: u64 = 64 * 1024;
 const DEFAULT_STOP_WAIT_MS: u64 = 15_000;
+const DEFAULT_FINISH_LOCK_MS: u64 = 30_000;
+
+struct FinishLock {
+    _file: fs::File,
+}
+
+fn finish_lock_wait_ms() -> u64 {
+    std::env::var("ENTOMATICA_FINISH_LOCK_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_FINISH_LOCK_MS)
+}
+
+fn acquire_finish_lock(state_dir: &Path) -> Result<FinishLock> {
+    let path = state_dir.join("finish.lock");
+    if let Ok(meta) = path.symlink_metadata() {
+        ensure!(
+            !is_symlink_or_reparse(&meta) && meta.is_file(),
+            "Invalid finish lock at {}",
+            plain(&path).display()
+        );
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("Could not open finish lock {}", plain(&path).display()))?;
+    let wait_ms = finish_lock_wait_ms();
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let mut waited = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                if waited {
+                    vlog("acquired board finish lock after waiting for another Finish");
+                }
+                return Ok(FinishLock { _file: file });
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                if !waited {
+                    vlog("waiting for another Finish on this board to complete");
+                    waited = true;
+                }
+                if Instant::now() >= deadline {
+                    bail!(
+                        "Another Finish is already running on this board (waited {wait_ms}ms). Wait for it to finish, then try again"
+                    );
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(fs::TryLockError::Error(err)) => {
+                return Err(err)
+                    .with_context(|| format!("Could not lock {}", plain(&path).display()));
+            }
+        }
+    }
+}
 
 std::thread_local! {
     static VERBOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -205,8 +263,12 @@ fn is_excluded_helper_name(name: &str) -> bool {
             | "svchost"
             | "wininit"
             | "lsass"
+            | "entomatica"
+            | "entomatica-claude"
             | "entomatica-codex"
             | "entomatica-grok"
+            | "entomatical-claude"
+            | "entomatical-codex"
     )
 }
 
@@ -270,12 +332,12 @@ fn kill_pid_tree(pid: u32) {
     }
 }
 
-fn cleanup_worktree_helpers(project: &Path, id: u32, done: &mut Vec<String>) {
+fn cleanup_worktree_helpers(project: &Path, id: u32, done: &mut Vec<String>) -> usize {
     let wt = plain(&folder(project, id));
     let wt_canon = wt.canonicalize().map_or_else(|_| wt.clone(), |p| plain(&p));
     let wt_norm = norm_win_path(&wt_canon.to_string_lossy());
     if wt_norm.is_empty() {
-        return;
+        return 0;
     }
     vlog(&format!("checking helper processes referencing {wt_norm}"));
     let mut killed = Vec::new();
@@ -409,6 +471,7 @@ if($skip -contains $pidStr){return}; \
     } else {
         done.push(format!("ended {} helper process(es): {}", killed.len(), killed.join(", ")));
     }
+    killed.len()
 }
 
 fn now() -> u64 {
@@ -976,6 +1039,10 @@ pub(crate) enum Merged {
     Merged,
     /// Both changed the same places: the files, and what git said. The merge was undone.
     Clash(String, String),
+    /// The two branches share no common ancestor (`refusing to merge unrelated histories`).
+    UnrelatedHistories(String),
+    /// Git refused the merge for a reason other than a content conflict.
+    Failed(String),
 }
 
 /// Merge a line of work into the task's branch, in the task's folder. A conflict is undone, so
@@ -984,6 +1051,12 @@ pub(crate) fn merge(worktree: &Path, what: &str, name: &str, branch: &str) -> Re
     if ask(worktree, &["merge-base", "--is-ancestor", what, "HEAD"]).is_some() {
         vlog(&format!("{branch} already contains {name}"));
         return Ok(Merged::Already);
+    }
+    if ask(worktree, &["merge-base", what, "HEAD"]).is_none() {
+        vlog(&format!("{name} and {branch} have no common merge-base (unrelated histories)"));
+        return Ok(Merged::UnrelatedHistories(format!(
+            "fatal: refusing to merge unrelated histories ({name} and {branch} share no common base commit)"
+        )));
     }
     let msg = format!("Merge {name} into {branch}");
     let merged = git_out(worktree, &["merge", "--no-edit", "-m", &msg, what])?;
@@ -995,14 +1068,21 @@ pub(crate) fn merge(worktree: &Path, what: &str, name: &str, branch: &str) -> Re
         .lines()
         .collect::<Vec<_>>()
         .join(", ");
+    let out = said(&merged);
     if midway(worktree) {
         git_out(worktree, &["merge", "--abort"])?;
     }
-    Ok(Merged::Clash(clash, said(&merged)))
+    if out.to_ascii_lowercase().contains("unrelated histories") {
+        return Ok(Merged::UnrelatedHistories(out));
+    }
+    if !clash.is_empty() || out.contains("CONFLICT") {
+        return Ok(Merged::Clash(clash, out));
+    }
+    Ok(Merged::Failed(out))
 }
 
-// Finish's own merge: a clash stops it, in its own words. Returns whether there was anything to
-// merge.
+// Finish's own merge: a clash, unrelated history, or other git error stops it in its own words.
+// Returns whether there was anything to merge.
 fn merge_in(
     worktree: &Path,
     what: &str,
@@ -1011,16 +1091,27 @@ fn merge_in(
     landed: bool,
     done: &mut Vec<String>,
 ) -> Result<bool> {
+    let shown = plain(worktree);
     let (clash, said) = match merge(worktree, what, name, branch)? {
         Merged::Already => return Ok(false),
         Merged::Merged => {
             done.push(format!("merged {name} into {branch}"));
             return Ok(true);
         }
+        Merged::UnrelatedHistories(said) => {
+            bail!(
+                "{name} and {branch} have unrelated Git histories (no shared base commit), so Finish cannot merge or fast-forward push to {name}. Finish locally without --push, or reconcile the local and remote branches first.\n{said}"
+            );
+        }
+        Merged::Failed(said) => {
+            bail!(
+                "Git could not merge {name} into {branch} in {} (not a content conflict). The project folder was not touched.\n{said}",
+                shown.display()
+            );
+        }
         Merged::Clash(clash, said) => (clash, said),
     };
     let clash = if clash.is_empty() { String::new() } else { format!(": {clash}") };
-    let shown = plain(worktree);
     if landed {
         bail!(
             "{name} moved while this was under way, and it and {branch} changed the same places{clash}. The work is in the project's branch here and was not pushed. Merge {name} into {branch} in {}, then finish again\n{}",
@@ -1288,10 +1379,93 @@ pub(crate) fn commit_loose(
     made
 }
 
+fn same_repo_path(a: &str, b: &str) -> bool {
+    let a = a.replace('\\', "/");
+    let b = b.replace('\\', "/");
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(&b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn normalize_crlf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// True when an untracked regular file at `rel_path` in `project` has identical content
+/// (byte-for-byte, or CRLF-normalized for non-binary text) to the blob on `branch`.
+/// Adapted from `matchesBlob` in `reference/entomatical/src/finish-untracked.ts`
+/// (r-spring/entomatical `development/entomatica` at 1a7e7f0, GNU GPL v3).
+fn untracked_matches_branch(project: &Path, branch: &str, rel_path: &str) -> bool {
+    let rel = rel_path.replace('\\', "/");
+    if rel.is_empty() || Path::new(&rel).is_absolute() {
+        return false;
+    }
+    if rel
+        .split('/')
+        .any(|p| p.is_empty() || p == "." || p == ".." || p.eq_ignore_ascii_case(".git"))
+    {
+        return false;
+    }
+    let full = project.join(&rel);
+    let Ok(meta) = fs::symlink_metadata(&full) else {
+        return false;
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return false;
+    }
+    let Ok(root_canon) = project.canonicalize() else {
+        return false;
+    };
+    let Ok(parent_canon) = full.parent().and_then(|p| p.canonicalize().ok()).ok_or(()) else {
+        return false;
+    };
+    if !parent_canon.starts_with(&root_canon) {
+        return false;
+    }
+    let spec = format!("{branch}:{rel}");
+    if ask(project, &["cat-file", "-t", &spec]).as_deref() != Some("blob") {
+        return false;
+    }
+    let Ok(blob_out) = git(project).args(["cat-file", "blob", &spec]).output() else {
+        return false;
+    };
+    if !blob_out.status.success() {
+        return false;
+    }
+    let Ok(disk_bytes) = fs::read(&full) else {
+        return false;
+    };
+    if disk_bytes == blob_out.stdout {
+        return true;
+    }
+    if !disk_bytes.contains(&0) && !blob_out.stdout.contains(&0) {
+        return normalize_crlf(&disk_bytes) == normalize_crlf(&blob_out.stdout);
+    }
+    false
+}
+
 /// Move the project's branch up to the task's in the project folder, by a fast-forward that
 /// never replaces an ignored file. Uncommitted changes there to files the task changed stop it
-/// first, by name. Never stashes, resets, commits or discards anything there. Returns the commit
-/// it is at, short, and how many files changed.
+/// first, by name — except an untracked file whose content is identical to what the task branch
+/// adds (backed up until the fast-forward succeeds, restored if anything fails). Never stashes,
+/// resets, commits or discards differing work there. Returns the commit it is at, short, and how
+/// many files changed.
 pub(crate) fn forward(project: &Path, onto: &str, branch: &str, how: Bringing) -> Result<(String, usize)> {
     let (folder, nothing) = match how {
         Bringing::Finish => ("project folder", "the project folder was not touched"),
@@ -1314,34 +1488,86 @@ pub(crate) fn forward(project: &Path, onto: &str, branch: &str, how: Bringing) -
         "A merge is under way in the {folder}, so {nothing}. Finish or abort it there first"
     );
     let changing = names(&["diff", "--name-only", "--no-renames", "-z", "HEAD", branch]);
-    let overlap: Vec<String> = loose(project)?
-        .into_iter()
-        .map(|(_, path)| path)
-        .filter(|path| changing.contains(path))
-        .collect();
+    let mut overlap = Vec::new();
+    let mut matching_untracked = Vec::new();
+    for (state, path) in loose(project)? {
+        if !changing.iter().any(|c| same_repo_path(c, &path)) {
+            continue;
+        }
+        if how == Bringing::Finish && state == "??" && untracked_matches_branch(project, branch, &path) {
+            matching_untracked.push(path);
+        } else {
+            overlap.push(path);
+        }
+    }
     ensure!(
         overlap.is_empty(),
         "The {folder} has uncommitted changes to files this task changed, so {nothing}: {}",
         overlap.join(", ")
     );
     let before = ask(project, &["rev-parse", "HEAD"]).context("The project folder has no commit")?;
+    let mut backup_dir: Option<std::path::PathBuf> = None;
+    let mut moved_aside: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    if !matching_untracked.is_empty() {
+        let git_dir = ask(project, &["rev-parse", "--absolute-git-dir"])
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| project.join(".git"));
+        let bdir = git_dir.join(format!(
+            "entomatica-finish-backup-{}-{}",
+            std::process::id(),
+            now()
+        ));
+        fs::create_dir_all(&bdir)?;
+        backup_dir = Some(bdir.clone());
+        for rel in &matching_untracked {
+            let src = project.join(rel);
+            let dst = bdir.join(rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if let Err(err) = fs::rename(&src, &dst) {
+                for (orig, saved) in moved_aside.iter().rev() {
+                    let _ = fs::rename(saved, orig);
+                }
+                let _ = fs::remove_dir_all(&bdir);
+                return Err(err).with_context(|| {
+                    format!("Could not set aside identical untracked file {rel} before fast-forward")
+                });
+            }
+            moved_aside.push((src, dst));
+        }
+        vlog(&format!(
+            "set aside {} identical untracked file(s) in {folder} before fast-forward: {}",
+            matching_untracked.len(),
+            matching_untracked.join(", ")
+        ));
+    }
     let ff_args: Vec<&str> = if verbose_on() {
         vec!["merge", "--ff-only", "--no-overwrite-ignore", branch]
     } else {
         vec!["merge", "--ff-only", "--no-overwrite-ignore", "-q", branch]
     };
     let moved = git_out(project, &ff_args)?;
-    match how {
-        Bringing::Finish => ensure!(
-            moved.status.success(),
-            "Git could not move {onto} up to {branch} in the project folder, which is as it was\n{}",
-            said(&moved)
-        ),
-        Bringing::Delivery => ensure!(
-            moved.status.success(),
-            "Git would not move {onto} up to {branch} in the main folder, so nothing was delivered\n{}",
-            said(&moved)
-        ),
+    if !moved.status.success() {
+        for (orig, saved) in moved_aside.iter().rev() {
+            let _ = fs::rename(saved, orig);
+        }
+        if let Some(bdir) = &backup_dir {
+            let _ = fs::remove_dir_all(bdir);
+        }
+        match how {
+            Bringing::Finish => bail!(
+                "Git could not move {onto} up to {branch} in the project folder, which is as it was\n{}",
+                said(&moved)
+            ),
+            Bringing::Delivery => bail!(
+                "Git would not move {onto} up to {branch} in the main folder, so nothing was delivered\n{}",
+                said(&moved)
+            ),
+        }
+    }
+    if let Some(bdir) = &backup_dir {
+        let _ = fs::remove_dir_all(bdir);
     }
     let head = ask(project, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
     let files = names(&["diff", "--name-only", "--no-renames", "-z", &before, "HEAD"]).len();
@@ -1446,6 +1672,85 @@ fn record_pr_fallback(
     Ok(format!(", and {note}"))
 }
 
+fn is_transient_remove_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("directory not empty")
+        || lower.contains("being used by another process")
+        || lower.contains("failed to delete")
+        || lower.contains("ebusy")
+        || lower.contains("unlink")
+}
+
+fn remove_worktree_resilient(
+    project: &Path,
+    id: u32,
+    onto: &str,
+    done: &mut Vec<String>,
+) -> Result<()> {
+    let wt_path = folder(project, id);
+    let wt_rel = format!(".entomatica/worktrees/{id}");
+    // Verify there are no uncommitted tracked/untracked files before considering `--force`
+    // for gitignored/read-only artifacts that plain `worktree remove` rejects.
+    let clean_worktree = wt_path.join(".git").symlink_metadata().is_ok()
+        && loose(&wt_path).map(|l| l.is_empty()).unwrap_or(false);
+    let killed = cleanup_worktree_helpers(project, id, done);
+    if killed > 0 {
+        thread::sleep(Duration::from_millis(350));
+    }
+    let delays_ms = [0u64, 350, 800];
+    let mut last_err = String::new();
+    for (attempt, delay) in delays_ms.iter().enumerate() {
+        if *delay > 0 {
+            vlog(&format!(
+                "retrying worktree removal for #{id} (attempt {}/{}) after {delay}ms",
+                attempt + 1,
+                delays_ms.len()
+            ));
+            let again = cleanup_worktree_helpers(project, id, done);
+            thread::sleep(Duration::from_millis(if again > 0 { (*delay).max(350) } else { *delay }));
+        }
+        let mut removed = git_out(project, &["worktree", "remove", "--", &wt_rel])?;
+        if removed.status.success() {
+            last_err.clear();
+            break;
+        }
+        let msg = said(&removed);
+        if clean_worktree
+            && msg
+                .to_ascii_lowercase()
+                .contains("use --force to delete it")
+        {
+            vlog("worktree has no uncommitted non-ignored work; retrying git worktree remove --force");
+            removed = git_out(project, &["worktree", "remove", "--force", "--", &wt_rel])?;
+            if removed.status.success() {
+                last_err.clear();
+                break;
+            }
+            last_err = said(&removed);
+        } else {
+            last_err = msg;
+        }
+        if !is_transient_remove_error(&last_err) {
+            break;
+        }
+    }
+    if !last_err.is_empty() && wt_path.try_exists().unwrap_or(true) {
+        bail!(
+            "The work is in {onto}. Git kept the task's folder, {}: close what has it open, then finish again\n{}",
+            plain(&wt_path).display(),
+            last_err
+        );
+    }
+    if let Ok(pruned) = git_out(project, &["worktree", "prune"]) {
+        if !pruned.status.success() {
+            vlog(&format!("git worktree prune warning: {}", said(&pruned)));
+        }
+    }
+    Ok(())
+}
+
 fn steps(
     db: &mut Board,
     id: u32,
@@ -1462,7 +1767,10 @@ fn steps(
     let project = db.project.clone();
     if o.kill_helpers {
         *stage = "ending leftover helper processes";
-        cleanup_worktree_helpers(&project, id, done);
+        let killed = cleanup_worktree_helpers(&project, id, done);
+        if killed > 0 {
+            thread::sleep(Duration::from_millis(300));
+        }
     }
     let onto = ready(&project, id, &branch)?;
     vlog(&format!("branch={branch} onto={onto} project={}", plain(&project).display()));
@@ -1482,11 +1790,38 @@ fn steps(
     });
     let mut head = String::new();
     let mut to = String::new();
-    let has_folder = folder(&project, id).try_exists()?;
+    let wt_folder = folder(&project, id);
+    let mut has_folder = wt_folder.try_exists()?;
+    // Recover gracefully if an earlier interrupted `git worktree remove` detached `.git` while the
+    // branch's commits are already in `onto`: empty leftover folders are removed automatically;
+    // non-empty ones list what remains instead of failing with an opaque git error.
+    if has_folder && wt_folder.join(".git").symlink_metadata().is_err() && contains(&project, &onto, &branch) {
+        let mut leftover = Vec::new();
+        if let Ok(entries) = fs::read_dir(&wt_folder) {
+            for entry in entries.flatten().take(6) {
+                leftover.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        if leftover.is_empty() {
+            let _ = fs::remove_dir_all(&wt_folder);
+            let _ = git_out(&project, &["worktree", "prune"]);
+            has_folder = false;
+            done.push("removed empty leftover worktree folder".to_owned());
+        } else {
+            let shown: Vec<String> = leftover.iter().take(5).cloned().collect();
+            let more = if leftover.len() > 5 { ", ..." } else { "" };
+            bail!(
+                "Task #{id}'s work is already in {onto}, but its detached leftover folder ({}) still holds files: {}{more}. Move anything you want to keep, delete that folder, then finish again",
+                plain(&wt_folder).display(),
+                shown.join(", ")
+            );
+        }
+    }
     ensure!(
         has_folder || checks.is_empty(),
         "Task #{id} has checks and no folder to run them in. Start it once more, or finish it with --skip-checks"
     );
+    let mut worktree_opt = None;
     if has_folder {
         let worktree = attached(&project, id, &branch)?;
         *stage = "committing the work";
@@ -1502,139 +1837,234 @@ fn steps(
                 if files.len() == 1 { "" } else { "s" }
             ));
         }
+        worktree_opt = Some(worktree);
+    }
 
-        // The lines of work meet in the task's folder, so that a conflict never reaches the
-        // project folder. With a push asked for, what the remote has is fetched and merged there
-        // too, and a push refused because somebody else pushed first is tried again.
-        let mut refused: Option<String> = None;
-        let mut pushes = 0;
-        loop {
-            *stage = "merging the project's branch into the task's";
-            let landed = refused.is_some();
-            let mut merged = merge_in(&worktree, &onto, &onto, &branch, landed, done)?;
-            let mut tip = String::new();
-            if let (Some((remote, theirs)), Some(name)) = (&upstream, &name) {
-                tip = fetch(&worktree, remote, theirs, name)?;
-                merged |= merge_in(&worktree, &tip, name, &branch, landed, done)?;
-            }
-            if let Some(why) = refused.take() {
-                if !merged {
-                    // The remote has nothing new, so the push was not refused for being late.
-                    *stage = "pushing";
-                    if o.pr_on_reject && is_push_reject_for_pr(&why) {
-                        if let (Some((remote, theirs)), Some(name)) = (&upstream, &name) {
-                            let pr = open_pr_on_reject(&project, &task.title, &branch, remote, theirs, &why)?;
-                            to = record_pr_fallback(db, id, &branch, remote, name, &pr, done)?;
-                            break;
-                        }
-                    }
-                    bail!("{why}");
-                }
-            }
-
+    // Fast path: every commit on `entomatica/<id>` is already in `onto` (for instance, the session
+    // already merged & fast-forwarded `main`, or an earlier Finish merged and only push/cleanup
+    // remained). Avoid creating a redundant empty merge commit on `main`.
+    let mut need_merge_loop = true;
+    if contains(&project, &onto, &branch) {
+        if let Some(worktree) = worktree_opt.as_ref() {
             if !checks.is_empty() {
                 *stage = "running the checks";
                 ensure!(
-                    run_checks_on(db, id, &worktree, &checks, check_timeout)?,
-                    "A check failed. {} Its output is above and in  entomatica show {id}",
-                    if landed {
-                        "What the remote added was not brought into the project folder, and nothing was pushed."
-                    } else {
-                        "The project folder was not touched."
-                    }
+                    run_checks_on(db, id, worktree, &checks, check_timeout)?,
+                    "A check failed. The project folder was not touched. Its output is above and in  entomatica show {id}"
                 );
                 done.push("the checks passed".to_owned());
             }
-
-            *stage = "bringing the work into the project";
-            head = forward(&project, &onto, &branch, Bringing::Finish)?.0;
-            db.record(id, "merge", &format!("{branch} into {onto} at {head}"))?;
-            done.push(format!("{branch} is in {onto} at {head}"));
-
-            let (Some((remote, theirs)), Some(name)) = (&upstream, &name) else {
-                break;
-            };
-            *stage = "pushing";
-            announce(&project, &tip, &onto, name);
-            match push(&project, &onto, remote, theirs)? {
-                Ok(()) => {
-                    done.push(format!("pushed {onto} to {name}"));
-                    to = format!(", and pushed to {name}");
-                    break;
-                }
-                Err(why) => {
-                    if crate::pr::is_protected_branch_push_error(&why) {
-                        if o.pr_on_reject {
-                            let pr = open_pr_on_reject(&project, &task.title, &branch, remote, theirs, &why)?;
-                            to = record_pr_fallback(db, id, &branch, remote, name, &pr, done)?;
-                            break;
-                        }
-                        let s = crate::pr::protected_branch_suggestion(remote, theirs, &branch);
-                        bail!("{} {onto} here has the work.\n{why}", s.text());
-                    }
-                    pushes += 1;
-                    let msg = format!(
-                        "{name} refused the push. {onto} here has the work, and it was not pushed\n{why}"
-                    );
-                    if pushes >= PUSHES {
-                        if o.pr_on_reject && is_non_ff_rejection(&why) {
-                            let pr = open_pr_on_reject(&project, &task.title, &branch, remote, theirs, &why)?;
-                            to = record_pr_fallback(db, id, &branch, remote, name, &pr, done)?;
-                            break;
-                        }
-                        bail!("{msg}");
-                    }
-                    println!("{name} did not take the push. Looking at what it has now.");
-                    refused = Some(msg);
-                }
-            }
-        }
-    } else {
-        // Only the branch is left. It is merged where the project is, and a conflict is undone.
-        *stage = "bringing the work into the project";
-        let landed = git(&project).args(["merge", "--no-edit", &branch]).output()?;
-        if !landed.status.success() {
-            if midway(&project) {
-                git(&project).args(["merge", "--abort"]).output()?;
-            }
-            bail!(
-                "Git could not merge {branch} into {onto}. The project folder is as it was\n{}",
-                said(&landed)
-            );
         }
         head = ask(&project, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
-        db.record(id, "merge", &format!("{branch} into {onto} at {head}"))?;
-        done.push(format!("{branch} is in {onto} at {head}"));
         if let (Some((remote, theirs)), Some(name)) = (&upstream, &name) {
             *stage = "pushing";
             let tip = fetch(&project, remote, theirs, name)?;
-            if ask(&project, &["merge-base", "--is-ancestor", &tip, "HEAD"]).is_none() {
+            if ask(&project, &["merge-base", &tip, &onto]).is_none() {
+                bail!(
+                    "{name} and {onto} have unrelated Git histories (no shared base commit), so Finish cannot push {onto} to {name}. Task #{id}'s work is already in local {onto} at {head}: run Finish locally without --push to clean up the worktree and mark it done, or reconcile {onto} and {name} first."
+                );
+            }
+            if ask(&project, &["merge-base", "--is-ancestor", &onto, &tip]).is_some() {
+                vlog(&format!("{branch} is already in {onto} at {head}, and {onto} is already on {name}"));
+                done.push(format!("{branch} was already in {onto} at {head}"));
+                done.push(format!("{onto} is already on {name}"));
+                to = format!(", already on {name}");
+                need_merge_loop = false;
+            } else if ask(&project, &["merge-base", "--is-ancestor", &tip, &onto]).is_some() {
+                vlog(&format!("{branch} is already in {onto} at {head}; pushing {onto} directly to {name}"));
+                done.push(format!("{branch} was already in {onto} at {head}"));
+                announce(&project, &tip, &onto, name);
+                match push(&project, &onto, remote, theirs)? {
+                    Ok(()) => {
+                        done.push(format!("pushed {onto} to {name}"));
+                        to = format!(", and pushed to {name}");
+                        need_merge_loop = false;
+                    }
+                    Err(why) => {
+                        if crate::pr::is_protected_branch_push_error(&why) {
+                            if o.pr_on_reject {
+                                let pr = open_pr_on_reject(&project, &task.title, &branch, remote, theirs, &why)?;
+                                to = record_pr_fallback(db, id, &branch, remote, name, &pr, done)?;
+                                need_merge_loop = false;
+                            } else {
+                                let s = crate::pr::protected_branch_suggestion(remote, theirs, &branch);
+                                bail!("{} {onto} here has the work.\n{why}", s.text());
+                            }
+                        } else if worktree_opt.is_none() || !is_non_ff_rejection(&why) {
+                            if o.pr_on_reject && is_push_reject_for_pr(&why) {
+                                let pr = open_pr_on_reject(&project, &task.title, &branch, remote, theirs, &why)?;
+                                to = record_pr_fallback(db, id, &branch, remote, name, &pr, done)?;
+                                need_merge_loop = false;
+                            } else {
+                                bail!("{name} refused the push. {onto} here has the work, and it was not pushed\n{why}");
+                            }
+                        } else {
+                            // Remote moved right before push: fall through to the merge+retry loop.
+                            println!("{name} did not take the push. Looking at what it has now.");
+                        }
+                    }
+                }
+            } else if worktree_opt.is_none() {
                 let why = format!(
                     "{name} has commits not in {onto} here. {onto} here has the work, and it was not pushed. Bring the remote's changes in with git pull, then push"
                 );
                 if o.pr_on_reject {
                     let pr = open_pr_on_reject(&project, &task.title, &branch, remote, theirs, &why)?;
                     to = record_pr_fallback(db, id, &branch, remote, name, &pr, done)?;
+                    need_merge_loop = false;
                 } else {
                     bail!("{why}");
                 }
-            } else {
+            }
+            // Otherwise remote has newer commits on a shared history and we have a worktree:
+            // fall through to the standard merge-in-worktree + push loop below.
+        } else {
+            vlog(&format!("{branch} is already in {onto} at {head}; skipping redundant merge"));
+            done.push(format!("{branch} was already in {onto} at {head}"));
+            need_merge_loop = false;
+        }
+    }
+
+    if need_merge_loop {
+        if let Some(worktree) = worktree_opt {
+            // The lines of work meet in the task's folder, so that a conflict never reaches the
+            // project folder. With a push asked for, what the remote has is fetched and merged there
+            // too, and a push refused because somebody else pushed first is tried again.
+            let mut refused: Option<String> = None;
+            let mut pushes = 0;
+            loop {
+                *stage = "merging the project's branch into the task's";
+                let landed = refused.is_some();
+                let mut merged = merge_in(&worktree, &onto, &onto, &branch, landed, done)?;
+                let mut tip = String::new();
+                if let (Some((remote, theirs)), Some(name)) = (&upstream, &name) {
+                    tip = fetch(&worktree, remote, theirs, name)?;
+                    merged |= merge_in(&worktree, &tip, name, &branch, landed, done)?;
+                }
+                if let Some(why) = refused.take() {
+                    if !merged {
+                        // The remote has nothing new, so the push was not refused for being late.
+                        *stage = "pushing";
+                        if o.pr_on_reject && is_push_reject_for_pr(&why) {
+                            if let (Some((remote, theirs)), Some(name)) = (&upstream, &name) {
+                                let pr = open_pr_on_reject(&project, &task.title, &branch, remote, theirs, &why)?;
+                                to = record_pr_fallback(db, id, &branch, remote, name, &pr, done)?;
+                                break;
+                            }
+                        }
+                        bail!("{why}");
+                    }
+                }
+
+                if !checks.is_empty() {
+                    *stage = "running the checks";
+                    ensure!(
+                        run_checks_on(db, id, &worktree, &checks, check_timeout)?,
+                        "A check failed. {} Its output is above and in  entomatica show {id}",
+                        if landed {
+                            "What the remote added was not brought into the project folder, and nothing was pushed."
+                        } else {
+                            "The project folder was not touched."
+                        }
+                    );
+                    done.push("the checks passed".to_owned());
+                }
+
+                *stage = "bringing the work into the project";
+                head = forward(&project, &onto, &branch, Bringing::Finish)?.0;
+                db.record(id, "merge", &format!("{branch} into {onto} at {head}"))?;
+                done.push(format!("{branch} is in {onto} at {head}"));
+
+                let (Some((remote, theirs)), Some(name)) = (&upstream, &name) else {
+                    break;
+                };
+                *stage = "pushing";
                 announce(&project, &tip, &onto, name);
-                if let Err(why) = push(&project, &onto, remote, theirs)? {
-                    if o.pr_on_reject && is_push_reject_for_pr(&why) {
+                match push(&project, &onto, remote, theirs)? {
+                    Ok(()) => {
+                        done.push(format!("pushed {onto} to {name}"));
+                        to = format!(", and pushed to {name}");
+                        break;
+                    }
+                    Err(why) => {
+                        if crate::pr::is_protected_branch_push_error(&why) {
+                            if o.pr_on_reject {
+                                let pr = open_pr_on_reject(&project, &task.title, &branch, remote, theirs, &why)?;
+                                to = record_pr_fallback(db, id, &branch, remote, name, &pr, done)?;
+                                break;
+                            }
+                            let s = crate::pr::protected_branch_suggestion(remote, theirs, &branch);
+                            bail!("{} {onto} here has the work.\n{why}", s.text());
+                        }
+                        pushes += 1;
+                        let msg = format!(
+                            "{name} refused the push. {onto} here has the work, and it was not pushed\n{why}"
+                        );
+                        if pushes >= PUSHES {
+                            if o.pr_on_reject && is_non_ff_rejection(&why) {
+                                let pr = open_pr_on_reject(&project, &task.title, &branch, remote, theirs, &why)?;
+                                to = record_pr_fallback(db, id, &branch, remote, name, &pr, done)?;
+                                break;
+                            }
+                            bail!("{msg}");
+                        }
+                        println!("{name} did not take the push. Looking at what it has now.");
+                        refused = Some(msg);
+                    }
+                }
+            }
+        } else {
+            // Only the branch is left. It is merged where the project is, and a conflict is undone.
+            *stage = "bringing the work into the project";
+            let landed = git(&project).args(["merge", "--no-edit", &branch]).output()?;
+            if !landed.status.success() {
+                if midway(&project) {
+                    git(&project).args(["merge", "--abort"]).output()?;
+                }
+                bail!(
+                    "Git could not merge {branch} into {onto}. The project folder is as it was\n{}",
+                    said(&landed)
+                );
+            }
+            head = ask(&project, &["rev-parse", "--short", "HEAD"]).unwrap_or_default();
+            db.record(id, "merge", &format!("{branch} into {onto} at {head}"))?;
+            done.push(format!("{branch} is in {onto} at {head}"));
+            if let (Some((remote, theirs)), Some(name)) = (&upstream, &name) {
+                *stage = "pushing";
+                let tip = fetch(&project, remote, theirs, name)?;
+                if ask(&project, &["merge-base", &tip, "HEAD"]).is_none() {
+                    bail!(
+                        "{name} and {onto} have unrelated Git histories (no shared base commit), so Finish cannot push {onto} to {name}. {onto} here has the work at {head}."
+                    );
+                }
+                if ask(&project, &["merge-base", "--is-ancestor", &tip, "HEAD"]).is_none() {
+                    let why = format!(
+                        "{name} has commits not in {onto} here. {onto} here has the work, and it was not pushed. Bring the remote's changes in with git pull, then push"
+                    );
+                    if o.pr_on_reject {
                         let pr = open_pr_on_reject(&project, &task.title, &branch, remote, theirs, &why)?;
                         to = record_pr_fallback(db, id, &branch, remote, name, &pr, done)?;
-                    } else if crate::pr::is_protected_branch_push_error(&why) {
-                        let s = crate::pr::protected_branch_suggestion(remote, theirs, &branch);
-                        bail!("{} {onto} here has the work.\n{why}", s.text());
                     } else {
-                        bail!(
-                            "{name} refused the push. {onto} here has the work, and it was not pushed. Bring the remote's changes in with git pull, then push\n{why}"
-                        );
+                        bail!("{why}");
                     }
                 } else {
-                    done.push(format!("pushed {onto} to {name}"));
-                    to = format!(", and pushed to {name}");
+                    announce(&project, &tip, &onto, name);
+                    if let Err(why) = push(&project, &onto, remote, theirs)? {
+                        if o.pr_on_reject && is_push_reject_for_pr(&why) {
+                            let pr = open_pr_on_reject(&project, &task.title, &branch, remote, theirs, &why)?;
+                            to = record_pr_fallback(db, id, &branch, remote, name, &pr, done)?;
+                        } else if crate::pr::is_protected_branch_push_error(&why) {
+                            let s = crate::pr::protected_branch_suggestion(remote, theirs, &branch);
+                            bail!("{} {onto} here has the work.\n{why}", s.text());
+                        } else {
+                            bail!(
+                                "{name} refused the push. {onto} here has the work, and it was not pushed. Bring the remote's changes in with git pull, then push\n{why}"
+                            );
+                        }
+                    } else {
+                        done.push(format!("pushed {onto} to {name}"));
+                        to = format!(", and pushed to {name}");
+                    }
                 }
             }
         }
@@ -1644,20 +2074,7 @@ fn steps(
     if cleanup_worktree {
         *stage = "removing the task's folder and branch";
         if has_folder {
-            cleanup_worktree_helpers(&project, id, done);
-            let wt_rel = format!(".entomatica/worktrees/{id}");
-            let removed = git_out(&project, &["worktree", "remove", "--", &wt_rel])?;
-            ensure!(
-                removed.status.success(),
-                "The work is in {onto}. Git kept the task's folder, {}: close what has it open, then finish again\n{}",
-                plain(&folder(&project, id)).display(),
-                said(&removed)
-            );
-            if let Ok(pruned) = git_out(&project, &["worktree", "prune"]) {
-                if !pruned.status.success() {
-                    vlog(&format!("git worktree prune warning: {}", said(&pruned)));
-                }
-            }
+            remove_worktree_resilient(&project, id, &onto, done)?;
         }
         let deleted = git_out(&project, &["branch", "-d", "--", &branch])?;
         ensure!(
@@ -1706,6 +2123,15 @@ pub fn finish(db: &mut Board, id: u32, o: &Options) -> Result<()> {
     }
     let mut stage = "checking the task";
     let mut done = Vec::new();
+    let _finish_lock = match acquire_finish_lock(db.state_dir()) {
+        Ok(lock) => lock,
+        Err(error) => {
+            let next = crate::limits::rules::finish_next_steps(id, stage, &format!("{error:#}")).join("\n");
+            let text = format!("Finish stopped while {stage}: {error:#}\nNothing was changed.\n{next}");
+            faults::note(db, "finish", Some(id), stage, &text);
+            bail!("{text}");
+        }
+    };
     // F112: when a task belongs to a governed run in runs.sqlite3, gate Finish on readiness.
     if db.state_dir().join(crate::runs::RUNS_FILE).exists() {
         let runs_conn = crate::runs::open(db.state_dir())
@@ -2220,5 +2646,141 @@ mod opt_tests {
         assert!(is_push_reject_for_pr("! [rejected] main -> main (fetch first)"));
         assert!(!is_push_reject_for_pr("remote: error: GH013: Repository rule violations found for secret scanning"));
         assert!(!is_push_reject_for_pr("remote: error: refusing to update checked out branch (denyCurrentBranch)"));
+    }
+
+    fn git_ok(dir: &Path, args: &[&str]) -> String {
+        let out = git(dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} in {} failed:\n{}",
+            args,
+            dir.display(),
+            said(&out)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn init_git_repo(dir: &Path) {
+        git_ok(dir, &["init", "-q", "-b", "main"]);
+        git_ok(dir, &["config", "user.name", "Test"]);
+        git_ok(dir, &["config", "user.email", "test@example.invalid"]);
+        fs::write(dir.join("base.txt"), "base\n").unwrap();
+        git_ok(dir, &["add", "."]);
+        git_ok(dir, &["commit", "-qm", "init"]);
+    }
+
+    #[test]
+    fn unrelated_histories_reported_honestly_and_already_landed_finishes_locally() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+
+        // Bare remote whose `main` holds an unrelated orphan commit (like a squashed public release).
+        let remote_bare = tmp.path().join("origin.git");
+        git_ok(tmp.path(), &["init", "-q", "--bare", "-b", "main", remote_bare.to_str().unwrap()]);
+        let orphan_src = tmp.path().join("orphan");
+        fs::create_dir_all(&orphan_src).unwrap();
+        git_ok(&orphan_src, &["init", "-q", "-b", "main"]);
+        git_ok(&orphan_src, &["config", "user.name", "Test"]);
+        git_ok(&orphan_src, &["config", "user.email", "test@example.invalid"]);
+        fs::write(orphan_src.join("release.txt"), "squashed\n").unwrap();
+        git_ok(&orphan_src, &["add", "."]);
+        git_ok(&orphan_src, &["commit", "-qm", "Initial public release"]);
+        git_ok(&orphan_src, &["remote", "add", "origin", remote_bare.to_str().unwrap()]);
+        git_ok(&orphan_src, &["push", "-q", "origin", "main"]);
+
+        git_ok(&project, &["remote", "add", "origin", remote_bare.to_str().unwrap()]);
+        git_ok(&project, &["fetch", "-q", "origin", "main"]);
+        git_ok(&project, &["config", "branch.main.remote", "origin"]);
+        git_ok(&project, &["config", "branch.main.merge", "refs/heads/main"]);
+
+        let id = db.add(Some("Already landed"), true, true, &Fields::default()).unwrap();
+        let claim = db.claim(Some(id)).unwrap();
+        let wt = crate::session::checkout(&project, &claim).unwrap();
+        db.finished(&claim, Some(0)).unwrap();
+        drop(claim);
+
+        fs::write(wt.join("feature.txt"), "done\n").unwrap();
+        git_ok(&wt, &["add", "."]);
+        git_ok(&wt, &["commit", "-qm", "Add feature"]);
+        // Land into main ahead of Finish, then advance main by one more commit.
+        git_ok(&project, &["merge", "--ff-only", &format!("entomatica/{id}")]);
+        fs::write(project.join("later.txt"), "later\n").unwrap();
+        git_ok(&project, &["add", "."]);
+        git_ok(&project, &["commit", "-qm", "Later main commit"]);
+        let main_before = git_ok(&project, &["rev-parse", "main"]);
+
+        // Push fails honestly with unrelated histories (never claiming "changed the same places").
+        let err = finish(
+            &mut db,
+            id,
+            &Options { push: true, ..Options::default() },
+        )
+        .expect_err("push to unrelated remote history must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unrelated Git histories"), "unexpected error: {msg}");
+        assert!(!msg.contains("changed the same places"), "misdiagnosed as conflict: {msg}");
+
+        // Local finish succeeds via already-landed fast path without adding a junk merge commit.
+        finish(&mut db, id, &Options::default()).expect("local finish should succeed");
+        assert_eq!(git_ok(&project, &["rev-parse", "main"]), main_before);
+        assert!(!folder(&project, id).exists(), "worktree should be removed");
+        assert!(!branched(&project, &format!("entomatica/{id}")), "branch should be deleted");
+        assert_eq!(db.task(id).unwrap().state, "done");
+    }
+
+    #[test]
+    fn switched_branch_worktree_reports_actual_branch_and_force_discard_works() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+
+        let id = db.add(Some("Switched branch"), true, true, &Fields::default()).unwrap();
+        let claim = db.claim(Some(id)).unwrap();
+        let wt = crate::session::checkout(&project, &claim).unwrap();
+        db.finished(&claim, Some(0)).unwrap();
+        drop(claim);
+
+        git_ok(&wt, &["checkout", "-qb", "public-release"]);
+        let err = finish(&mut db, id, &Options::default()).expect_err("wrong branch must stop Finish");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("public-release") && msg.contains(&format!("checkout entomatica/{id}")),
+            "expected actionable branch hint, got: {msg}"
+        );
+
+        // Force discard still cleans up a worktree checked out on another branch of this repo.
+        crate::session::discard(&mut db, id, true).expect("discard --force should remove switched worktree");
+        assert!(!folder(&project, id).exists());
+        assert!(!branched(&project, &format!("entomatica/{id}")));
+    }
+
+    #[test]
+    fn forward_handles_identical_untracked_file_and_blocks_differing_file() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+
+        let id = db.add(Some("Handoff file"), true, true, &Fields::default()).unwrap();
+        let claim = db.claim(Some(id)).unwrap();
+        let wt = crate::session::checkout(&project, &claim).unwrap();
+        db.finished(&claim, Some(0)).unwrap();
+        drop(claim);
+
+        fs::write(wt.join("handoff.md"), "same content\n").unwrap();
+        git_ok(&wt, &["add", "."]);
+        git_ok(&wt, &["commit", "-qm", "Add handoff"]);
+
+        // Differing untracked file in project folder must still block Finish.
+        fs::write(project.join("handoff.md"), "different local notes\n").unwrap();
+        let err = finish(&mut db, id, &Options::default()).expect_err("differing untracked file must block");
+        assert!(format!("{err:#}").contains("handoff.md"));
+        assert_eq!(fs::read_to_string(project.join("handoff.md")).unwrap(), "different local notes\n");
+
+        // Identical untracked file (even with CRLF) succeeds cleanly without data loss.
+        fs::write(project.join("handoff.md"), "same content\r\n").unwrap();
+        finish(&mut db, id, &Options::default()).expect("identical untracked file should finish cleanly");
+        assert_eq!(db.task(id).unwrap().state, "done");
+        assert_eq!(fs::read_to_string(project.join("handoff.md")).unwrap().replace("\r\n", "\n"), "same content\n");
     }
 }

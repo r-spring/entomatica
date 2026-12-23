@@ -1127,6 +1127,8 @@ class Client {
     this.finishOut = undefined;
     this.finishLogs = new Map();
     this.finishingIds = new Set();
+    this.finishing = new Map();
+    this.finishQueue = Promise.resolve();
     // Codex's panel (0.15.0): the tasks starting now, the log, what chatgpt.cliExecutable named when
     // this window last looked (so that a change by another app is said once), whether this window is
     // writing it now, and the connection last told to the pages.
@@ -1530,6 +1532,8 @@ class Client {
     if (this.models) webview.postMessage({ type: 'models', providers: this.models });
     for (const screen of this.screens.values()) webview.postMessage(screen);
     for (const detail of this.details.values()) webview.postMessage(detail);
+    if (this.finishing.size) webview.postMessage({ type: 'finishing', active: Object.fromEntries(this.finishing) });
+    for (const [id, log] of this.finishLogs.entries()) webview.postMessage({ type: 'finishLog', id, log });
   }
 
   showStatus() {
@@ -2916,8 +2920,35 @@ class Client {
       'Finish and push first fetches the branch the project\u2019s branch follows and merges it in too, so the project folder also receives what others pushed. It then pushes the project\u2019s branch: every commit on it that the remote lacks goes, not only this task\u2019s.',
     ];
     const answer = await vscode.window.showWarningMessage(`Finish task #${id} ${short(task.title)}?`, { modal: true, detail: detail.join('\n') }, yes, push);
+    if (answer !== yes && answer !== push) return;
+    if (atLeast(this.command, FINISH_VERBOSE)) {
+      await this.finishReview(id, { push: answer === push });
+      return;
+    }
     if (answer === yes) this.openJob(task, 'Finish', ['finish', String(id)]);
     else if (answer === push) this.openJob(task, 'Finish', ['finish', String(id), '--push']);
+  }
+
+  setFinishing(id, stage) {
+    const key = String(id);
+    if (stage) this.finishing.set(key, stage);
+    else this.finishing.delete(key);
+    this.post({ type: 'finishing', active: Object.fromEntries(this.finishing) });
+  }
+
+  isRemoteFinishError(errText, stage = '') {
+    const hay = `${stage}\n${errText || ''}`.toLowerCase();
+    return (
+      hay.includes('unrelated git histories')
+      || hay.includes('unrelated histories')
+      || hay.includes('while pushing')
+      || hay.includes('refused the push')
+      || hay.includes('could not fetch')
+      || hay.includes('follows no branch on a remote')
+      || hay.includes('non-fast-forward')
+      || hay.includes('protected branch')
+      || hay.includes('has commits not in')
+    );
   }
 
   finishOutput() {
@@ -3029,20 +3060,24 @@ class Client {
   }
 
   // Record and announce a failed Finish from the Review button with verbose output and a Fix button.
-  finishReviewFailed(id, task, errText, fullLog, stage = '') {
+  finishReviewFailed(id, task, errText, fullLog, stage = '', pushed = true) {
     const out = this.finishOutput();
     out.appendLine(`[${new Date().toISOString()}] FAILED #${id} (${stage || 'finish'}): ${errText}`);
     out.show(true);
-    const entry = { ok: false, at: Date.now() / 1000, stage, error: errText, text: fullLog };
+    const canFinishLocal = Boolean(pushed && task && task.isolated && this.isRemoteFinishError(errText, stage));
+    const entry = { ok: false, at: Date.now() / 1000, stage, error: errText, text: fullLog, canFinishLocal };
     this.finishLogs.set(id, entry);
     this.post({ type: 'finishLog', id, log: entry });
     const name = `#${id}` + (task ? ' ' + short(task.title) : '');
+    const localBtn = 'Finish Locally';
     const showBtn = 'Show Output';
     const fixBtn = 'Fix Error\u2026';
+    const buttons = canFinishLocal ? [localBtn, showBtn, fixBtn] : [showBtn, fixBtn];
     Promise.resolve(
-      vscode.window.showErrorMessage(`Entomatica: Finish of ${name} failed. ${short(errText.split(/\r?\n/)[0] || errText)}`, showBtn, fixBtn),
+      vscode.window.showErrorMessage(`Entomatica: Finish of ${name} failed. ${short(errText.split(/\r?\n/)[0] || errText)}`, ...buttons),
     ).then(async (answer) => {
-      if (answer === showBtn) this.showFinishOutput();
+      if (answer === localBtn) await this.finishReview(id, { push: false });
+      else if (answer === showBtn) this.showFinishOutput();
       else if (answer === fixBtn) {
         await this.reveal(id);
         this.post({ type: 'openFinishFix', id });
@@ -3050,10 +3085,12 @@ class Client {
     }, () => {});
   }
 
-  // Finish from the Review column: stop card -> close panel & kill helper processes -> repository
-  // actions (commit -> merge -> check -> fast-forward -> push -> cleanup -> mark done) with verbose
+  // Finish from the Review column (or modern Finish… modal): serialize repo mutations across cards,
+  // stop card -> close panel & kill helper processes -> repository actions (commit -> merge -> check
+  // -> fast-forward -> optional push -> cleanup -> mark done) with live card status and verbose
   // streaming output in the Entomatica: Finish output channel.
-  async finishReview(id) {
+  async finishReview(id, opts = {}) {
+    const push = opts.push !== false;
     const task = this.task(id);
     if (!task || !this.awake()) return;
     if (!this.newer()) return this.tooOld('Finish');
@@ -3062,92 +3099,126 @@ class Client {
       return;
     }
     this.finishingIds.add(id);
-    const out = this.finishOutput();
-    const lines = [];
-    const log = (text) => {
-      const line = `[${new Date().toISOString()}] [#${id}] ${text}`;
-      lines.push(line);
-      out.appendLine(line);
-    };
-    const fullLog = () => lines.join('\n');
-    try {
-      out.appendLine('');
-      log(`Starting Finish for #${id} ${task.title} (state=${task.state}, provider=${task.provider || 'none'}, place=${task.place}, isolated=${task.isolated})`);
-      const owner = this.owners.get(id);
-      if (IN_SESSION.includes(task.state) || (owner && !owner.gone)) {
-        log(`step 1/4: stopping active session (state=${task.state}, hasOwner=${Boolean(owner)})`);
-        const stopRes = await this.runQuiet(['stop', String(id)]);
-        if (stopRes.stdout.trim()) log(`stop stdout: ${stopRes.stdout.trim()}`);
-        if (!stopRes.ok) log(`stop note/error: ${stopRes.error}`);
-        if (owner && owner.kind === 'antigravity' && !owner.closing && !owner.gone) {
-          log('asking Antigravity panel owner directly to cancel');
-          await this.ownerStop(owner);
+    this.finishLogs.delete(id);
+    this.post({ type: 'finishLog', id, log: null });
+    const queued = this.finishing.size > 0;
+    this.setFinishing(id, queued ? 'Queued behind another Finish\u2026' : 'Starting Finish\u2026');
+    const run = async () => {
+      const liveTask = this.task(id) || task;
+      const out = this.finishOutput();
+      const lines = [];
+      const log = (text) => {
+        const line = `[${new Date().toISOString()}] [#${id}] ${text}`;
+        lines.push(line);
+        out.appendLine(line);
+      };
+      const fullLog = () => lines.join('\n');
+      try {
+        out.appendLine('');
+        log(`Starting Finish for #${id} ${liveTask.title} (state=${liveTask.state}, provider=${liveTask.provider || 'none'}, place=${liveTask.place}, isolated=${liveTask.isolated}, push=${push})`);
+        const owner = this.owners.get(id);
+        if (IN_SESSION.includes(liveTask.state) || (owner && !owner.gone)) {
+          this.setFinishing(id, 'Stopping session\u2026');
+          log(`step 1/4: stopping active session (state=${liveTask.state}, hasOwner=${Boolean(owner)})`);
+          const stopRes = await this.runQuiet(['stop', String(id)]);
+          if (stopRes.stdout.trim()) log(`stop stdout: ${stopRes.stdout.trim()}`);
+          if (!stopRes.ok) log(`stop note/error: ${stopRes.error}`);
+          if (owner && owner.kind === 'antigravity' && !owner.closing && !owner.gone) {
+            log('asking Antigravity panel owner directly to cancel');
+            await this.ownerStop(owner);
+          }
+          await this.changed();
+          const stopped = await this.until(() => {
+            const cur = this.task(id);
+            return !cur || !IN_SESSION.includes(cur.state);
+          }, FINISH_STOP_WAIT);
+          if (!stopped) {
+            const cur = this.task(id);
+            const why = `Task #${id} is still ${cur ? cur.state : 'running'} after waiting ${FINISH_STOP_WAIT}ms to stop. Repository actions were skipped so nothing is merged while it is writing.`;
+            log(`ERROR: ${why}`);
+            this.finishReviewFailed(id, liveTask, why, fullLog(), 'stopping the session', push);
+            return;
+          }
+          log('session stopped');
+        } else {
+          log('step 1/4: task is already stopped');
         }
-        await this.changed();
-        const stopped = await this.until(() => {
-          const cur = this.task(id);
-          return !cur || !IN_SESSION.includes(cur.state);
-        }, FINISH_STOP_WAIT);
-        if (!stopped) {
-          const cur = this.task(id);
-          const why = `Task #${id} is still ${cur ? cur.state : 'running'} after waiting ${FINISH_STOP_WAIT}ms to stop. Repository actions were skipped so nothing is merged while it is writing.`;
+
+        this.setFinishing(id, 'Closing panel\u2026');
+        log('step 2/4: closing panel tabs and task terminal before repository actions');
+        const termPidPromise = await this.closeTaskPanel(liveTask, log);
+
+        this.setFinishing(id, 'Cleaning up helpers\u2026');
+        log('step 3/4: killing leftover panel/terminal helper processes');
+        await this.killTaskHelpers(id, owner, termPidPromise, log);
+
+        log('step 4/4: running repository actions');
+        if (!liveTask.isolated) {
+          this.setFinishing(id, 'Marking done\u2026');
+          log('task works in the project folder (no worktree/branch); marking done without committing/merging/pushing unrelated main-folder edits');
+          const doneRes = await this.runQuiet(['done', String(id)]);
+          if (doneRes.stdout.trim()) log(`done stdout: ${doneRes.stdout.trim()}`);
+          await this.changed();
+          if (!doneRes.ok) {
+            log(`ERROR: ${doneRes.error}`);
+            this.finishReviewFailed(id, liveTask, doneRes.error || 'Could not mark task done', fullLog(), 'marking the task done', false);
+            return;
+          }
+          log(`Finished #${id} (non-worktree task marked done).`);
+          vscode.window.showInformationMessage(`Entomatica: finished #${id} ${short(liveTask.title)} (panel closed; marked done).`);
+          return;
+        }
+
+        const root = this.root();
+        const cli = cliPath();
+        if (!root || !cli) {
+          const why = 'the entomatica command was not found';
           log(`ERROR: ${why}`);
-          this.finishReviewFailed(id, task, why, fullLog(), 'stopping the session');
+          this.finishReviewFailed(id, liveTask, why, fullLog(), 'checking command', push);
           return;
         }
-        log('session stopped');
-      } else {
-        log('step 1/4: task is already stopped');
-      }
-
-      log('step 2/4: closing panel tabs and task terminal before repository actions');
-      const termPidPromise = await this.closeTaskPanel(task, log);
-
-      log('step 3/4: killing leftover panel/terminal helper processes');
-      await this.killTaskHelpers(id, owner, termPidPromise, log);
-
-      log('step 4/4: running repository actions');
-      if (!task.isolated) {
-        log('task works in the project folder (no worktree/branch); marking done without committing/merging/pushing unrelated main-folder edits');
-        const doneRes = await this.runQuiet(['done', String(id)]);
-        if (doneRes.stdout.trim()) log(`done stdout: ${doneRes.stdout.trim()}`);
+        this.setFinishing(id, push ? 'Committing, merging & pushing\u2026' : 'Committing & merging locally\u2026');
+        const args = ['--project', root, 'finish', String(id)];
+        if (push) args.push('--push');
+        args.push('--stop');
+        if (atLeast(this.command, FINISH_VERBOSE)) args.push('--verbose', '--kill-helpers');
+        log(`$ ${cli} ${args.join(' ')}`);
+        const res = await streamCommand(cli, args, root, (stream, line) => {
+          if (!line) return;
+          log(`[${stream}] ${line}`);
+          if (stream === 'stdout') {
+            const lower = line.toLowerCase();
+            if (lower.includes('waiting for another finish')) this.setFinishing(id, 'Waiting for board finish lock\u2026');
+            else if (lower.includes('$ git commit')) this.setFinishing(id, 'Committing changes\u2026');
+            else if (lower.includes('$ git fetch')) this.setFinishing(id, 'Fetching remote\u2026');
+            else if (lower.includes('$ git merge --ff-only')) this.setFinishing(id, 'Updating main branch\u2026');
+            else if (lower.includes('$ git merge')) this.setFinishing(id, 'Merging branches\u2026');
+            else if (lower.includes('check ') && lower.includes(' of ')) this.setFinishing(id, 'Running checks\u2026');
+            else if (lower.includes('$ git push')) this.setFinishing(id, 'Pushing to remote\u2026');
+            else if (lower.includes('$ git worktree remove')) this.setFinishing(id, 'Removing worktree\u2026');
+          }
+        });
+        this.post({ type: 'ended', id });
         await this.changed();
-        if (!doneRes.ok) {
-          log(`ERROR: ${doneRes.error}`);
-          this.finishReviewFailed(id, task, doneRes.error || 'Could not mark task done', fullLog(), 'marking the task done');
+        if (!res.ok) {
+          const errText = res.error || `Finish exited with code ${res.code}`;
+          this.finishReviewFailed(id, liveTask, errText, fullLog(), 'finishing repository actions', push);
           return;
         }
-        log(`Finished #${id} (non-worktree task marked done).`);
-        vscode.window.showInformationMessage(`Entomatica: finished #${id} ${short(task.title)} (panel closed; marked done).`);
-        return;
+        this.finishLogs.delete(id);
+        this.post({ type: 'finishLog', id, log: null });
+        log(`Finished #${id} cleanly${push ? '' : ' (local only)'}.`);
+        vscode.window.showInformationMessage(
+          `Entomatica: finished #${id} ${short(liveTask.title)}${push ? '' : ' (local only; nothing pushed)'}.`,
+        );
+      } finally {
+        this.finishingIds.delete(id);
+        this.setFinishing(id, null);
       }
-
-      const root = this.root();
-      const cli = cliPath();
-      if (!root || !cli) {
-        const why = 'the entomatica command was not found';
-        log(`ERROR: ${why}`);
-        this.finishReviewFailed(id, task, why, fullLog(), 'checking command');
-        return;
-      }
-      const args = ['--project', root, 'finish', String(id), '--push', '--stop'];
-      if (atLeast(this.command, FINISH_VERBOSE)) args.push('--verbose', '--kill-helpers');
-      log(`$ ${cli} ${args.join(' ')}`);
-      const res = await streamCommand(cli, args, root, (stream, line) => {
-        if (line) log(`[${stream}] ${line}`);
-      });
-      this.post({ type: 'ended', id });
-      await this.changed();
-      if (!res.ok) {
-        const errText = res.error || `Finish exited with code ${res.code}`;
-        this.finishReviewFailed(id, task, errText, fullLog(), 'finishing repository actions');
-        return;
-      }
-      log(`Finished #${id} cleanly.`);
-      vscode.window.showInformationMessage(`Entomatica: finished #${id} ${short(task.title)}.`);
-    } finally {
-      this.finishingIds.delete(id);
-    }
+    };
+    const next = this.finishQueue.then(run, run);
+    this.finishQueue = next.catch(() => {});
+    return next;
   }
 
   // Launch a fresh panel or terminal session on the task's worktree to diagnose and fix a Finish error,
@@ -5617,7 +5688,8 @@ class Client {
 
   // `stop ID` was run: the turn is cancelled, its running children first, and the owner is told.
   async ownerStop(owner) {
-    if (owner.closing || owner.gone) return;
+    if (owner.closing || owner.gone || owner.stopping) return;
+    owner.stopping = true;
     if (!owner.conversation) {
       this.tellOwner(owner, { end: 'stopped', why: 'Stopped before its conversation began' });
       return;
@@ -6436,6 +6508,8 @@ class Client {
         return id ? this.finishTask(id) : undefined;
       case 'finishReview':
         return id ? this.finishReview(id) : undefined;
+      case 'finishReviewLocal':
+        return id ? this.finishReview(id, { push: false }) : undefined;
       case 'showFinishOutput':
         return this.showFinishOutput();
       case 'fixFinishError':

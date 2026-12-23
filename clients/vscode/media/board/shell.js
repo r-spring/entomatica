@@ -355,6 +355,10 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   // them, and the record of who did what an open card last read.
   if (t.openedBy || t.delegatedUnder) sig += `|dg${renderTasksById.has(t.openedBy) ? 1 : 0}${renderTasksById.has(t.delegatedUnder) ? 1 : 0}`;
   if (delegating()) sig += `|dl${delegationRevs.get(id) || 0}:${delegationSeen.get(id) || 0}`;
+  const finStage = state.finishing?.[id];
+  if (finStage) sig += `|fin:${finStage}`;
+  const finLog = state.finishLogs?.[id];
+  if (finLog && finLog.ok === false) sig += `|finerr:${finLog.at || 1}`;
   return sig;
 }
 const openPrompts = new Set(), showAll = new Set(), detailOpen = new Set(), briefOpen = new Set(), turnsAll = new Set();
