@@ -776,7 +776,7 @@ function noticeChips(t) {
   }
   if (t.checks === "passed") chips.push(chipEl("Checks passed", "ok", "Its checks passed the last time they ran"));
   else if (t.checks === "failed") chips.push(chipEl("Checks failed", "err", "A check failed the last time they ran. Its card shows what it said."));
-  if (!state.finishing?.[t.id]) {
+  if (t.state !== "done" && !state.finishing?.[t.id]) {
     const finLog = state.finishLogs?.[t.id];
     const finFact = detailOf(t)?.finish;
     if ((finLog && finLog.ok === false) || (finFact && finFact.ok === false)) {
@@ -921,7 +921,8 @@ function finishStopView(t) {
   const liveLog = state.finishLogs?.[t.id];
   const hasFact = f && f.ok === false && typeof f.text === "string" && f.text.trim();
   const hasLive = liveLog && liveLog.ok === false && (typeof liveLog.error === "string" && liveLog.error.trim() || typeof liveLog.text === "string" && liveLog.text.trim());
-  if (!finishing() || (!hasFact && !hasLive)) return null;
+  const doneWithoutBranch = t.state === "done" && !(t.isolated && changesOf(t)?.data?.has_branch === true);
+  if (!finishing() || doneWithoutBranch || (!hasFact && !hasLive)) return null;
   const at = hasFact && f.at ? f.at : hasLive && liveLog.at ? liveLog.at : 0;
   const body = hasFact ? f.text.trim() : (liveLog.error || liveLog.text).trim();
   const canLocal = t.isolated && (liveLog?.canFinishLocal === true || isRemoteFinishText(body));
