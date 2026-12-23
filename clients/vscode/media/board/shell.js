@@ -16,7 +16,7 @@
 // what its program said (accounts.js); with an older one Accounts lists the names the command keeps.
 // A click on a provider's pill opens Accounts on that provider, with the tasks running on each
 // sign-in; it does not filter the board.
-const LOOK_NAMES = ["lanes", "inbox", "focus", "table", "control"];
+const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table"];
 let NARROW_BELOW = 720, lookOverride = null, modeOverride = null;
 const LOOK_IMPLS = {};
 const boardUi = {
@@ -141,12 +141,12 @@ function toggleAccounts(open = !boardUi.accounts, provider = undefined) {
   setUi({ accounts: !!open, accountsProvider: next, ...(open ? { filtersOpen: false } : {}) });
 }
 
-const CLASSIC_LOOKS = ["lanes", "inbox", "focus", "table", "control"];
+const CLASSIC_LOOKS = ["control", "lanes", "inbox", "focus", "table"];
 const classicMode = () => state.look?.classic !== false;
 const knownLook = (name) => (LOOK_NAMES.includes(name) && LOOK_IMPLS[name] ? name : null);
 const activeLook = (name) => (knownLook(name) && (!classicMode() || !LOOK_IMPLS[name].workspace) ? name : null);
 const visibleLooks = () => (classicMode() ? CLASSIC_LOOKS.filter((x) => LOOK_IMPLS[x]) : LOOK_NAMES);
-const sharedLook = () => activeLook(state.look?.layout) || "lanes";
+const sharedLook = () => activeLook(state.look?.layout) || "control";
 const currentLook = () => activeLook(lookOverride) ?? sharedLook();
 function currentMode() {
   if (modeOverride != null) return modeOverride;

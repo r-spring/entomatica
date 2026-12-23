@@ -171,7 +171,7 @@ These need the `entomatica` command 0.4.0 or later. With an older one their cont
 
 ## Layouts and themes
 
-- **Layouts.** Lanes, Inbox, Focus and Table are the original four. Orbit, Tracks, Edition and Deck are whole-page workspaces, each with **Customize**. **Entomatica: Choose Layout** sets the layout every board opens with. **Layout for this view**, at the top, changes one view only.
+- **Layouts.** Control Desk is the default, alongside Lanes, Inbox, Focus and Table. Orbit, Tracks, Edition and Deck are whole-page workspaces, each with **Customize**. **Entomatica: Choose Layout** sets the layout every board opens with. **Layout for this view**, at the top, changes one view only.
 - **Themes.** Harbour Auto, Dark and Light, Follow VS Code, Vivid, Soft, Color-blind safe and Monochrome. **Entomatica: Edit Appearance** opens the editor for colours, shape, fonts and motion, where you can save, import and export themes of your own.
 - The layout, the theme, saved themes and each workspace's recipe are kept by the command (`entomatica look`), so every board on this computer shares them. Pinned tasks and a workspace's lists are kept in the board they belong to.
 - A held session's screen shows on its open card, as a read-only copy. Under it, a one-line box types into the live session: Enter sends the line with Enter after it. The keys beside it press Enter, Esc, Up, Down, Tab or Ctrl+C in the session at once. The editor runs `entomatica type` for each, and keeps nothing you typed. **Show** opens the terminal itself.

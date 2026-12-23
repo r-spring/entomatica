@@ -9,7 +9,7 @@
 // Stands in for the editor so the board page can be looked at in a browser. It answers the page's
 // "ready" with the lines the command would send for a sample board, and runs nothing. In the address:
 //   ?mode=board|empty|off|nocli|nofolder|error   ?theme=dark|light|hc
-//   ?layout=lanes|inbox|focus|table|orbit|tracks|edition|deck   ?palette=harbour|vivid|soft|colorblind|mono|editor|...
+//   ?layout=control|lanes|inbox|focus|table|orbit|tracks|edition|deck   ?palette=harbour|vivid|soft|colorblind|mono|editor|...
 //   ?open=ID (a card)   ?compose=1   ?untrusted=1   ?tasks=0   ?snoozed=1 (#13 snoozed out of Review)   ?preset=everyday
 //   ?stale=1 (#2 a working session the command marked Quiet, which has reported nothing for 25 minutes)
 //   ?state=quiet (the board filtered to Stale, as Filters > state would; with ?stale=1 only #2 is left)
@@ -212,7 +212,7 @@ const events = tasks.flatMap((t) => {
     why: 'A session in a task\u2019s own worktree may change the project\u2019s own folder only by a fast-forward merge.' }) });
   return made.map((e) => ({ id: ++eventId, task: t.id, at: t.updated - e.back, kind: e.kind, data: e.data }));
 }).concat(delegationEvents, holdEvents).sort((a, b) => a.at - b.at).map((e, i) => ({ ...e, id: i + 1 }));
-let look = { palette: query.get('palette') || 'harbour', layout: query.get('layout') || 'lanes', ...(query.get('preset') ? { preset: query.get('preset') } : {}) };
+let look = { palette: query.get('palette') || 'harbour', layout: query.get('layout') || 'control', ...(query.get('preset') ? { preset: query.get('preset') } : {}) };
 const prefs = { 'ui.pins': '[7]' };
 if (query.get('snoozed') && tasks.length) prefs['ui.snooze'] = JSON.stringify({ 13: { until: (now + 4 * 3600) * 1000, updated: tasks.find((t) => t.id === 13).updated * 1000 } });
 // With a 0.5.0 command: saved prompts, and the models Claude and Codex listed. Grok has not been asked.

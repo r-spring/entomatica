@@ -50,11 +50,11 @@ const PROVIDERS = { claude: 'Claude', codex: 'Codex', grok: 'Grok', antigravity:
 const PLACES = ['terminal', 'held', 'panel'];
 const PERMISSIONS = ['ask', 'edits', 'auto', 'bypass', 'plan'];
 const LAYOUTS = [
+  ['control', 'Control Desk', 'Run recipes, effort/permission cues, drag-to-dispatch, decision bar, and mission pods'],
   ['lanes', 'Lanes', 'A column for each state'],
   ['inbox', 'Inbox', 'A list on the left, the open task on the right'],
   ['focus', 'Focus', 'The task that needs you, with the rest beside it'],
   ['table', 'Table', 'One row for each task'],
-  ['control', 'Control Desk', 'Run recipes, effort/permission cues, drag-to-dispatch, decision bar, and mission pods'],
   ['orbit', 'Orbit', 'Tasks around the one you select'],
   ['tracks', 'Tracks', 'Tasks on a timeline'],
   ['edition', 'Edition', 'Tasks as stories to read'],
@@ -5167,8 +5167,8 @@ class Client {
     if (!this.awake()) return;
     const classic = !this.look || this.look.classic !== false;
     const layouts = classic ? LAYOUTS.filter(([value]) => !WORKSPACES.includes(value)) : LAYOUTS;
-    const raw = this.look && typeof this.look.layout === 'string' ? this.look.layout : 'lanes';
-    const current = layouts.some(([value]) => value === raw) ? raw : 'lanes';
+    const raw = this.look && typeof this.look.layout === 'string' ? this.look.layout : 'control';
+    const current = layouts.some(([value]) => value === raw) ? raw : 'control';
     const pick = await vscode.window.showQuickPick(
       layouts.map(([value, label, description]) => ({ label, description: description + (value === current ? ' \u00b7 current' : ''), value })),
       { title: 'Layout for every board', placeHolder: 'Every Entomatica board on this computer opens with it' },

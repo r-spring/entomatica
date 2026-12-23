@@ -1,6 +1,6 @@
 # Workspaces in Entomatica
 
-Orbit, Tracks, Edition and Deck are workspaces: whole-page layouts over the same board. Lanes, Inbox, Focus and Table are the original layouts, and Lanes is the default. Every one of them shows the same tasks and offers the same actions.
+Orbit, Tracks, Edition and Deck are workspaces: whole-page layouts over the same board. Control Desk is the default layout, alongside Lanes, Inbox, Focus and Table. Every one of them shows the same tasks and offers the same actions.
 
 Choose a layout with the tabs at the top of a workspace, with **Layout for this view** on an original layout, or in **Controls**. The shared layout is kept by the `entomatica` command, so every board and every client on this computer opens with it. A layout chosen for one view stays with that view.
 
