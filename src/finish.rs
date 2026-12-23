@@ -1409,7 +1409,7 @@ fn normalize_crlf(bytes: &[u8]) -> Vec<u8> {
 
 /// True when an untracked regular file at `rel_path` in `project` has identical content
 /// (byte-for-byte, or CRLF-normalized for non-binary text) to the blob on `branch`.
-/// Adapted from `matchesBlob` in `reference/entomatical/src/finish-untracked.ts`
+/// Adapted from `matchesBlob` in `src/finish-untracked.ts`
 /// (r-spring/entomatical `development/entomatica` at 1a7e7f0, GNU GPL v3).
 fn untracked_matches_branch(project: &Path, branch: &str, rel_path: &str) -> bool {
     let rel = rel_path.replace('\\', "/");
