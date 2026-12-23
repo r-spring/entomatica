@@ -1,104 +1,257 @@
 'use strict';
-// The Long Horizon module (long-horizon.js), held to what the original's was. Every call is given a
-// scratch folder of its own that stands in for ~/.longhorizen, so nothing is read or written in the
-// real one. Nothing here starts a program.
-//
-// Adapted from the original app's test: test/long-horizon.test.js,
-// r-spring/entomatical development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL
-// version 3 (its LICENSE file). Changed: it loads this sidebar's plain-JavaScript module; a retried
-// request finds the file it wrote and nothing is written over it; forged labels are refused; and the
-// receipt is made from a task as this board shows it, with source "entomatica", the card's code
-// entomatica-<project hash>-<number> (its parent's the same way), and is written once.
+// Verifies the VS Code extension routes Long Horizon directly to native `entomatica horizon ...`
+// and `finish`/`discard` `--pass`/`--miss` CLI commands without `long-horizon.js`.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const crypto = require('node:crypto');
+const cp = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const lh = require('../long-horizon.js');
+const Module = require('node:module');
+const { EventEmitter } = require('node:events');
 
-function withTempDir(fn) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lh-test-'));
-  return Promise.resolve().then(() => fn(dir)).finally(() => fs.rmSync(dir, { recursive: true, force: true }));
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'lh-cli-test-'));
+test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
+const binDir = path.join(scratch, 'bin');
+fs.mkdirSync(binDir);
+const cliFile = path.join(binDir, process.platform === 'win32' ? 'entomatica.exe' : 'entomatica');
+fs.writeFileSync(cliFile, '', { mode: 0o755 });
+
+const realExecFile = cp.execFile;
+const realSpawn = cp.spawn;
+let activeHandler;
+let lastFeed;
+
+function makeFeed() {
+  const child = new EventEmitter();
+  child.say = (line) => child.stdout.emit('data', JSON.stringify(line) + '\n');
+  child.stdout = Object.assign(new EventEmitter(), { setEncoding() {} });
+  child.stderr = Object.assign(new EventEmitter(), { setEncoding() {} });
+  child.stdin = Object.assign(new EventEmitter(), { write: () => true, end: () => setImmediate(() => child.emit('close', 0)) });
+  child.kill = () => {};
+  return child;
 }
 
-const CLASS = { family: 'validation', operation: 'validate', complexity: 2, difficulty: 2, role: 'standalone', sources: 'single' };
+cp.execFile = (file, args, options, done) => {
+  if (typeof options === 'function') {
+    done = options;
+    options = {};
+  }
+  if (!activeHandler) return realExecFile(file, args, options, done);
+  return activeHandler(args, done);
+};
+cp.spawn = (file, args, options) => {
+  if (!activeHandler) return realSpawn(file, args, options);
+  const child = makeFeed();
+  lastFeed = child;
+  return child;
+};
 
-test('queueLongHorizon and saveHorizonCheck are idempotent by requestId', async () => {
-  await withTempDir(async (dir) => {
-    const f1 = await lh.queueLongHorizon('Validate a single schema', 'Does single schema reject empty?', CLASS, 'req-queue-1', dir);
-    const f2 = await lh.queueLongHorizon('Validate a single schema', 'Does single schema reject empty?', CLASS, 'req-queue-1', dir);
-    assert.equal(f1, f2);
-    assert.equal(fs.readdirSync(path.join(dir, 'inbox')).length, 1);
-    // Only the labels and the question typed: not the draft.
-    const queued = JSON.parse(fs.readFileSync(f1, 'utf8'));
-    assert.equal(queued.question, 'Does single schema reject empty?');
-    assert.equal(JSON.stringify(queued).includes('Validate a single schema'), false);
-
-    const c1 = await lh.saveHorizonCheck('remaining', [10, 3], [7], 'req-local-1', dir);
-    const c2 = await lh.saveHorizonCheck('remaining', [10, 3], [7], 'req-local-1', dir);
-    assert.equal(c1, c2);
-    assert.equal(fs.readdirSync(path.join(dir, 'inbox')).length, 2);
-    await assert.rejects(lh.saveHorizonCheck('remaining', [3, 10], [-7], 'req-local-2', dir));
+function setup(t, { longHorizon = true, command = '0.26.0', tasks = [], onCli } = {}) {
+  const root = fs.mkdtempSync(path.join(scratch, 'repo-'));
+  fs.mkdirSync(path.join(root, '.entomatica'));
+  const calls = [];
+  const copied = [];
+  const answers = [];
+  const asked = [];
+  const errors = [];
+  const posted = [];
+  const config = {
+    entomatica: {
+      path: cliFile,
+      'experimental.longHorizon': longHorizon,
+    },
+  };
+  activeHandler = (argv, done) => {
+    const args = argv[0] === '--project' ? argv.slice(2) : argv;
+    calls.push(args);
+    if (onCli) return onCli(args, done);
+    setImmediate(() => done(null, '{}', ''));
+  };
+  t.after(() => {
+    activeHandler = undefined;
+    lastFeed = undefined;
   });
+
+  const memory = () => {
+    const m = new Map();
+    return { get: (k, d) => (m.has(k) ? m.get(k) : d), update: async (k, v) => void m.set(k, v) };
+  };
+  const never = () => ({ dispose() {} });
+  const vscode = {
+    StatusBarAlignment: { Left: 1 },
+    ViewColumn: { Active: -1 },
+    ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
+    ThemeIcon: class {},
+    Uri: { joinPath: (base, ...parts) => ({ fsPath: path.join(base.fsPath, ...parts) }), file: (fsPath) => ({ fsPath }), parse: (text) => ({ text }) },
+    env: { clipboard: { writeText: async (text) => void copied.push(text) }, openExternal: async () => {} },
+    window: {
+      createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
+      setStatusBarMessage: () => never(),
+      onDidChangeWindowState: () => never(),
+      onDidCloseTerminal: () => never(),
+      createTerminal: () => ({ show() {}, sendText() {}, dispose() {} }),
+      createOutputChannel: () => ({ appendLine() {}, show() {}, dispose() {} }),
+      showInformationMessage: async () => undefined,
+      showWarningMessage: async (text, opts, ...buttons) => {
+        asked.push({ text, modal: !!(opts && opts.modal), buttons });
+        return answers.shift();
+      },
+      showErrorMessage: async (text) => { errors.push(text); },
+      registerWebviewViewProvider: () => never(),
+      registerCustomEditorProvider: () => never(),
+    },
+    workspace: {
+      workspaceFolders: [{ uri: { scheme: 'file', fsPath: root }, name: path.basename(root) }],
+      getConfiguration: (section) => ({
+        get: (key, fallback) => (config[section] && Object.prototype.hasOwnProperty.call(config[section], key) ? config[section][key] : fallback),
+        update: async () => {},
+      }),
+      onDidChangeWorkspaceFolders: () => never(),
+      onDidChangeConfiguration: () => never(),
+      registerTextDocumentContentProvider: () => never(),
+    },
+    extensions: { getExtension: () => undefined },
+    commands: { registerCommand: () => never(), executeCommand: async () => {} },
+  };
+  const file = require.resolve('../extension.js');
+  delete require.cache[file];
+  const load = Module._load;
+  Module._load = (request, ...rest) => (request === 'vscode' ? vscode : load(request, ...rest));
+  let ext;
+  try {
+    ext = require(file);
+  } finally {
+    Module._load = load;
+  }
+  const context = {
+    subscriptions: [],
+    extensionUri: { fsPath: path.join(__dirname, '..') },
+    globalStorageUri: { fsPath: fs.mkdtempSync(path.join(scratch, 'storage-')) },
+    workspaceState: memory(),
+    globalState: memory(),
+  };
+  const client = ext.activate(context);
+  const feed = makeFeed();
+  client.feed = feed;
+  client.command = command;
+  client.board = { version: 1, limit: 4, occupied: 0, tasks };
+  client.trusted = true;
+  client.state = { mode: 'board', longHorizon };
+  const webview = { postMessage: async (msg) => void posted.push(msg) };
+  client.post = (msg) => void posted.push(msg);
+  t.after(() => {
+    client.feed = undefined;
+    ext.deactivate();
+    for (const sub of context.subscriptions) {
+      if (sub && typeof sub.dispose === 'function') sub.dispose();
+    }
+  });
+  return { client, feed, webview, calls, copied, answers, asked, errors, posted };
+}
+
+const SELECTION = { family: 'validation', operation: 'validate', complexity: 2, difficulty: 2, role: 'standalone', sources: 'single' };
+
+test('long-horizon.js is deleted', () => {
+  assert.equal(fs.existsSync(path.join(__dirname, '..', 'long-horizon.js')), false);
 });
 
-test('parseLongHorizonAttachment requires attached block and computes digest + override', () => {
-  const original = 'Validate a single schema record';
-  const prompt = original + lh.HORIZON_PREFIX + 'Provisional class' + lh.HORIZON_SUFFIX;
-  assert.equal(lh.parseLongHorizonAttachment({ selected: CLASS }, original), undefined);
-  assert.equal(lh.parseLongHorizonAttachment({ selected: { ...CLASS, family: 'forged' } }, prompt), undefined, 'a forged label is refused');
+test('horizonPreview, horizonQueue, horizonLocal, horizonToggle and horizonResume route to CLI', async (t) => {
+  const seenPromptFiles = [];
+  const s = setup(t, {
+    onCli(args, done) {
+      const pf = args.indexOf('--prompt-file');
+      if (pf >= 0) seenPromptFiles.push(fs.readFileSync(args[pf + 1], 'utf8'));
+      if (args[0] === 'horizon' && args[1] === 'preview') {
+        return setImmediate(() => done(null, JSON.stringify({
+          plan: 'Provisional class · validation.',
+          question: 'Design one controlled test.',
+          advisory: 'Matched estimate.',
+          advisory_snapshot: { policy: 'shadow-3', through: 9 },
+          pending: 1,
+          live_pending: 3,
+          bucket: SELECTION,
+          inferred: { ...SELECTION, role: 'unknown' },
+        }), ''));
+      }
+      if (args[0] === 'horizon' && args[1] === 'toggle') {
+        return setImmediate(() => done(null, JSON.stringify({ enabled: true, auto: true, through: 9, buckets_with_advice: 1, pending_live: 3, pending_live_metered: 2 }), ''));
+      }
+      return setImmediate(() => done(null, JSON.stringify({ ok: true }), ''));
+    },
+  });
 
-  const meta = lh.parseLongHorizonAttachment({
-    selected: CLASS,
-    reuse: 42,
-    advisory: { policy: 'shadow-3', through: 1700, holdReason: 'sparse evidence' },
-  }, prompt);
-  assert.ok(meta);
-  assert.equal(meta.version, 1);
-  assert.equal(meta.override, true); // role changed from unknown -> standalone
-  assert.equal(meta.inferred.role, 'unknown');
-  assert.equal(meta.selected.role, 'standalone');
-  assert.equal(meta.reuse, 42);
-  assert.equal(meta.advisory?.policy, 'shadow-3');
-  assert.equal(meta.inputDigest, crypto.createHash('sha256').update(original, 'utf8').digest('hex'));
+  await s.client.handle({ type: 'longHorizon', requestId: 'req-1', prompt: 'Validate a single schema', selection: SELECTION }, s.webview);
+  const preview = s.posted.find((m) => m.type === 'longHorizonPreview');
+  assert.ok(preview);
+  assert.equal(preview.requestId, 'req-1');
+  assert.equal(preview.livePending, 3);
+  assert.deepEqual(preview.advisorySnapshot, { policy: 'shadow-3', through: 9 });
+  assert.ok(Array.isArray(preview.choices.family));
+  assert.deepEqual(s.calls[0].slice(0, 3), ['horizon', 'preview', '--prompt-file']);
+  assert.equal(s.calls[0].includes('--selection-json'), true);
+  assert.equal(s.calls[0].includes('--json'), true);
+  assert.equal(seenPromptFiles[0], 'Validate a single schema');
+
+  await s.client.handle({ type: 'longHorizonQueue', requestId: 'req-2', prompt: 'Validate a single schema', question: 'Does it pass?', selection: SELECTION }, s.webview);
+  assert.deepEqual(s.posted.find((m) => m.type === 'longHorizonSaved' && m.requestId === 'req-2'), { type: 'longHorizonSaved', requestId: 'req-2', kind: 'queue', ok: true });
+  assert.deepEqual(s.calls[1].slice(0, 3), ['horizon', 'queue', '--prompt-file']);
+  assert.equal(s.calls[1].includes('--question'), true);
+  assert.equal(s.calls[1].includes('--request-id'), true);
+
+  await s.client.handle({ type: 'longHorizonLocal', requestId: 'req-3', kind: 'remaining', values: [10, 3], preview: [7] }, s.webview);
+  assert.deepEqual(s.posted.find((m) => m.type === 'longHorizonSaved' && m.requestId === 'req-3'), { type: 'longHorizonSaved', requestId: 'req-3', kind: 'local', ok: true });
+  assert.deepEqual(s.calls[2], ['horizon', 'local', '--kind', 'remaining', '--values', '10,3', '--preview', '7', '--request-id', 'req-3', '--json']);
+
+  await s.client.handle({ type: 'longHorizonLocal', requestId: 'req-bad', kind: 'bogus', values: [1], preview: [1] }, s.webview);
+  assert.deepEqual(s.posted.find((m) => m.type === 'longHorizonSaved' && m.requestId === 'req-bad'), { type: 'longHorizonSaved', requestId: 'req-bad', kind: 'local', ok: false });
+  assert.equal(s.calls.length, 3);
+
+  await s.client.handle({ type: 'longHorizonToggle', on: true }, s.webview);
+  assert.deepEqual(s.calls[3], ['horizon', 'toggle', '--on', '--json']);
+  assert.equal(s.client.horizonStatus.auto, true);
+  assert.ok(s.posted.some((m) => m.type === 'horizon' && m.horizon && m.horizon.auto === true));
+
+  await s.client.handle({ type: 'longHorizonResume', live: true }, s.webview);
+  assert.deepEqual(s.copied, ['longhorizen --project longhorizen pending --live --all-projects']);
+  assert.deepEqual(s.errors, []);
 });
 
-test('writeLongHorizonOutcome writes only for recorded tasks, once, and strips private fields', async () => {
-  await withTempDir(async (dir) => {
-    const repo = 'C:/Users/sample/private-repo';
-    assert.equal(await lh.writeLongHorizonOutcome(4, { id: 4, created: 1765756800 }, undefined, repo, 'finished', dir), undefined);
-    assert.equal(fs.existsSync(path.join(dir, 'outcomes')), false);
+test('follow feed forwards horizon frames', (t) => {
+  const s = setup(t);
+  s.client.line(s.feed, { type: 'horizon', horizon: { enabled: true, auto: false, through: 12 } });
+  assert.deepEqual(s.client.horizonStatus, { enabled: true, auto: false, through: 12 });
+  assert.deepEqual(s.posted[0], { type: 'horizon', horizon: { enabled: true, auto: false, through: 12 } });
+});
 
-    const original = 'Secret customer prompt with alice@example.com';
-    const prompt = original + lh.HORIZON_PREFIX + 'Plan' + lh.HORIZON_SUFFIX;
-    const meta = lh.parseLongHorizonAttachment({ selected: CLASS }, prompt);
-    const record = lh.parseHorizonRecord({ v: 1, provider: 'codex', parent: 2, meta });
-    assert.ok(record, 'a record read back from the board is taken');
-    const task = { id: 5, title: 'Secret title', prompt, provider: 'codex', model: 'gpt-6-luna', effort: 'low', parent: 2, created: 1765756800, checks: 'passed', stopped: false };
-    const file = await lh.writeLongHorizonOutcome(5, task, record, repo, 'finished', dir);
-    assert.ok(file);
-    const code = 'entomatica-' + lh.projectHash(repo) + '-5';
-    assert.equal(path.basename(file), code + '.json');
-    const raw = fs.readFileSync(file, 'utf8');
-    for (const secret of ['Secret customer prompt', 'alice@example.com', 'private-repo', 'Secret title']) assert.equal(raw.includes(secret), false, secret);
-    const rec = JSON.parse(raw);
-    assert.equal(rec.source, 'entomatica');
-    assert.equal(rec.card_id, code);
-    assert.equal(rec.objective, 'entomatica-' + lh.projectHash(repo) + '-2');
-    assert.equal(rec.requested_model, 'gpt-6-luna');
-    assert.equal(rec.served_model, null);
-    assert.equal(rec.resolution, 'finished');
-    assert.equal(rec.independent_review_required, true);
-    assert.equal(rec.checks_status, 'passed');
-    assert.equal(rec.tokens_measured, null);
-    assert.equal(rec.usage_runs, 0);
-    assert.equal(rec.profile, 'provider-defaults');
+test('Finish and Discard offer optional --pass/--miss verdicts only when Long Horizon is on', async (t) => {
+  const task = { id: 7, title: 'Sample task', state: 'review', isolated: true, place: 'terminal', provider: 'claude' };
+  const sOn = setup(t, { longHorizon: true, command: '0.20.0', tasks: [task] });
+  const openedJobs = [];
+  sOn.client.openJob = (_t, _what, args) => void openedJobs.push(args);
 
-    // Written once: a second end of the same task leaves the first receipt as it was.
-    await lh.writeLongHorizonOutcome(5, task, record, repo, 'done', dir);
-    assert.equal(fs.readFileSync(file, 'utf8'), raw);
-    assert.deepEqual(fs.readdirSync(path.join(dir, 'outcomes')), [code + '.json']);
-    assert.equal(lh.outcomeWritten(5, repo, dir), true);
-  });
+  sOn.answers.push('Finish \u00b7 Pass');
+  await sOn.client.finishTask(7);
+  assert.deepEqual(sOn.asked[0].buttons, ['Finish \u00b7 Pass', 'Finish \u00b7 Miss', 'Finish', 'Finish and push']);
+  assert.deepEqual(openedJobs[0], ['finish', '7', '--pass']);
+
+  sOn.answers.push('Finish \u00b7 Miss');
+  await sOn.client.finishTask(7);
+  assert.deepEqual(openedJobs[1], ['finish', '7', '--miss']);
+
+  sOn.answers.push('Discard \u00b7 Miss');
+  await sOn.client.discardTask(7);
+  assert.deepEqual(sOn.asked[2].buttons, ['Remove', 'Discard \u00b7 Miss']);
+  assert.deepEqual(sOn.calls[0], ['discard', '7', '--miss']);
+
+  const sOff = setup(t, { longHorizon: false, command: '0.20.0', tasks: [task] });
+  sOff.client.openJob = () => {};
+  sOff.answers.push('Finish');
+  await sOff.client.finishTask(7);
+  assert.deepEqual(sOff.asked[0].buttons, ['Finish', 'Finish and push']);
+  sOff.answers.push('Remove');
+  await sOff.client.discardTask(7);
+  assert.deepEqual(sOff.asked[1].buttons, ['Remove']);
+  assert.deepEqual(sOff.calls[0], ['discard', '7']);
 });

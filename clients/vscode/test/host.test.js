@@ -2300,65 +2300,57 @@ test('a command line is split the way a person would read it', () => {
   assert.deepEqual(splitCommand('"C:\\Program Files\\x\\agent.exe" --name "two words"'), ['C:\\Program Files\\x\\agent.exe', '--name', 'two words']);
 });
 
-test('Long Horizon: with its setting on, a task added with a test case is recorded and Mark done writes one receipt in its folder; off, the same clicks write nothing', async (t) => {
-  const horizon = require('../long-horizon.js');
+test('Long Horizon: with its setting on, preview and task attachment route through native entomatica horizon CLI; off, the same clicks call nothing', async (t) => {
   const original = 'Validate a single schema record for alice@example.com';
-  const prompt = original + horizon.HORIZON_PREFIX + 'Provisional class · validation.' + horizon.HORIZON_SUFFIX;
+  const prompt = original + '\n\n[Long Horizon v1]\nProvisional class · validation.\n[/Long Horizon]';
   const selected = { family: 'validation', operation: 'validate', complexity: 2, difficulty: 2, role: 'standalone', sources: 'single' };
+  const previewJson = JSON.stringify({
+    plan: 'Provisional class · validation.',
+    question: 'Design one controlled validation test.',
+    advisory: 'No recent routing evidence for this draft.',
+    advisory_snapshot: { policy: 'shadow-3', through: 4 },
+    pending: 1,
+    live_pending: 2,
+    bucket: selected,
+    inferred: { ...selected, role: 'unknown' },
+  });
   for (const on of [true, false]) {
     const s = await open(t);
-    // A folder of its own stands in for ~/.longhorizen: nothing reaches the real one.
-    const dir = fs.mkdtempSync(path.join(scratch, 'longhorizen-'));
-    s.client.horizonDir = dir;
+    const seen = [];
+    const origRun = command.run;
+    command.run = (argv, done) => {
+      const args = argv[0] === '--project' ? argv.slice(2) : argv;
+      if (args[0] === 'horizon') {
+        seen.push(args);
+        const out = args[1] === 'preview' ? previewJson : '{}';
+        return setImmediate(() => done(null, out, ''));
+      }
+      return origRun(argv, done);
+    };
     if (on) s.config.entomatica['experimental.longHorizon'] = true;
-    // What the editor's change of a setting does: every page is told again (the fake editor has no such event).
     s.client.setState();
     const page = s.page();
     await page.tell({ type: 'ready' });
     assert.equal(page.last('state').state.longHorizon, on);
-    // The plan for a draft is given only with the setting on, and writes nothing.
     await page.tell({ type: 'longHorizon', requestId: 'h1', prompt: original });
-    assert.equal(!!page.last('longHorizonPreview'), on);
+    const preview = page.last('longHorizonPreview');
+    assert.equal(!!preview, on);
     await page.tell({ type: 'add', title: 'Secret title', provider: 'claude', place: 'terminal', prompt, longHorizon: { selected } });
-    await s.client.prefs_;
-    const kept = s.fake.kept.prefs['ui.horizon'];
-    if (on) {
-      const record = JSON.parse(kept)['1'];
-      assert.deepEqual(record.meta.selected, selected);
-      assert.equal(record.meta.override, true);
-      for (const secret of ['Secret title', 'alice@example.com', 'schema record']) assert.equal(kept.includes(secret), false, secret);
-    } else assert.equal(kept, undefined);
-    // It goes to Review, and Mark done.
-    Object.assign(s.fake.board.tasks[0], { state: 'review', group: 'review', attempt: 1 });
-    await page.tell({ type: 'refresh' });
-    Object.assign(s.fake.board.tasks[0], { state: 'done', group: 'done' });
-    await page.tell({ type: 'done', id: 1 });
-    assert.deepEqual(s.fake.sent('done'), [['done', '1']]);
-    await s.client.horizonJob;
-    await s.client.prefs_;
     await s.settle();
     if (!on) {
-      assert.deepEqual(fs.readdirSync(dir), []);
+      assert.deepEqual(seen, []);
       continue;
     }
-    const outcomes = path.join(dir, 'outcomes');
-    const code = `entomatica-${horizon.projectHash(s.root)}-1`;
-    assert.deepEqual(fs.readdirSync(dir), ['outcomes']);
-    assert.deepEqual(fs.readdirSync(outcomes), [code + '.json']);
-    const raw = fs.readFileSync(path.join(outcomes, code + '.json'), 'utf8');
-    for (const secret of ['Secret title', 'alice@example.com', 'schema record', path.basename(s.root)]) assert.equal(raw.includes(secret), false, secret);
-    const receipt = JSON.parse(raw);
-    assert.equal(receipt.source, 'entomatica');
-    assert.equal(receipt.card_id, code);
-    assert.equal(receipt.objective, code);
-    assert.equal(receipt.resolution, 'done');
-    assert.equal(receipt.independent_review_required, true);
-    assert.equal(receipt.provider, 'claude');
-    // The record is let go, and the board seen again writes nothing more.
-    assert.equal(s.fake.kept.prefs['ui.horizon'], undefined);
-    await page.tell({ type: 'refresh' });
-    await s.client.horizonJob;
-    assert.deepEqual(fs.readdirSync(outcomes), [code + '.json']);
+    assert.equal(preview.livePending, 2);
+    assert.deepEqual(preview.advisorySnapshot, { policy: 'shadow-3', through: 4 });
+    assert.ok(preview.choices && Array.isArray(preview.choices.family));
+    assert.equal(seen.length, 2);
+    assert.deepEqual(seen[0].slice(0, 3), ['horizon', 'preview', '--prompt-file']);
+    assert.ok(seen[0].includes('--json'));
+    assert.deepEqual(seen[1].slice(0, 4), ['horizon', 'attach', '1', '--prompt-file']);
+    const rawIdx = seen[1].indexOf('--raw-json');
+    assert.ok(rawIdx > 0);
+    assert.deepEqual(JSON.parse(seen[1][rawIdx + 1]), { selected });
     assert.deepEqual(s.shown.errors, []);
   }
 });

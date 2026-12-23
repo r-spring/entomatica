@@ -27,6 +27,7 @@ mod helper;
 mod hold;
 mod home;
 mod hooks;
+pub mod horizon;
 pub mod identity;
 mod import_entomatical;
 mod limits;

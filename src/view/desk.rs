@@ -39,6 +39,7 @@ struct Desk {
     draft: String,
     provider: usize,
     isolated: bool,
+    lh_badge: Option<&'static str>,
 }
 
 const AGENTS: [&str; 5] = ["", "claude", "codex", "grok", "antigravity"];
@@ -106,7 +107,8 @@ impl Desk {
         }
         let [top, tabs, search, body, footer] =
             Layout::vertical([Length(2), Length(1), Length(2), Min(1), Length(1)]).areas(area);
-        let [brand, slots] = Layout::horizontal([Min(10), Length(20)]).areas(top);
+        let slots_w = if self.lh_badge.is_some() { 29 } else { 20 };
+        let [brand, slots] = Layout::horizontal([Min(10), Length(slots_w)]).areas(top);
         f.render_widget(
             Line::from(vec![
                 Span::styled(" ▰ ENTOMATICA  ", accent.bold()),
@@ -114,11 +116,20 @@ impl Desk {
             ]),
             brand,
         );
-        f.render_widget(
+        let right = if let Some(badge) = self.lh_badge {
+            let style = if badge == "LH:ON" {
+                self.ink(Color::LightGreen).bold()
+            } else {
+                self.ink(Color::Gray)
+            };
+            Line::from(vec![
+                Span::styled(badge, style),
+                Span::raw(format!("  {} / {} slots busy  ", board.occupied, board.limit)),
+            ])
+        } else {
             Line::from(format!("{} / {} slots busy  ", board.occupied, board.limit))
-                .right_aligned(),
-            slots,
-        );
+        };
+        f.render_widget(right.right_aligned(), slots);
         let mut labels = vec![];
         for (i, (key, name, color)) in LANES.iter().enumerate() {
             if tabs.width < 82 && i != self.lane {
@@ -337,6 +348,7 @@ enum Action {
 fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) -> Result<Action> {
     let project = clean(&db.project.file_name().unwrap_or_default().to_string_lossy());
     let mut board = db.snapshot()?;
+    desk.lh_badge = crate::horizon::badge_text(db);
     let mut refreshed = Instant::now();
     loop {
         let rows = desk.rows(&board);
@@ -487,6 +499,7 @@ fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) 
         }
         if refreshed.elapsed() >= Duration::from_secs(2) {
             board = db.snapshot()?;
+            desk.lh_badge = crate::horizon::badge_text(db);
             refreshed = Instant::now();
         }
     }

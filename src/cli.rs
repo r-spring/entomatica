@@ -3030,8 +3030,27 @@ fn command() -> Result<u8> {
             if cmd == "resolve" {
                 user_only("confirms a lost session has stopped")?;
             }
-            let o = Opts::parse(args, &[], if cmd == "requeue" { &["fresh"] } else { &[] })?;
+            let (valued, switches): (&[&str], &[&str]) = match cmd {
+                "requeue" => (&[], &["fresh"]),
+                "done" => (&["evidence"], &["pass", "miss"]),
+                _ => (&[], &[]),
+            };
+            let o = Opts::parse(args, valued, switches)?;
             let id = target(o.one(&format!("{cmd} ID"))?)?;
+            let verdict = if cmd == "done" {
+                crate::horizon::parse_verdict_flags(o.has("pass"), o.has("miss"))?
+            } else {
+                None
+            };
+            let evidence = if cmd == "done" { o.get("evidence") } else { None };
+            let pre_worktree = if cmd == "done" {
+                db.task(id)
+                    .ok()
+                    .filter(|t| t.isolated)
+                    .map(|_| session::folder(&db.project, id))
+            } else {
+                None
+            };
             let status = db.change(id, cmd)?;
             if o.has("fresh") {
                 db.set_session(id, "")?;
@@ -3040,24 +3059,36 @@ fn command() -> Result<u8> {
                 println!("#{id} moved to {status}");
             }
             if cmd == "done" {
+                crate::horizon::capture_outcome_warn(
+                    &db,
+                    id,
+                    "done",
+                    verdict,
+                    evidence.as_deref(),
+                    pre_worktree.as_deref(),
+                );
                 finish::context_write_back(&mut db, id);
                 handoff_left(&mut db, id);
             }
         }
         "merge" => {
             user_only("merges a task's work into the project")?;
-            let o = Opts::parse(args, &[], &[])?;
-            let id = target(o.one("merge ID")?)?;
-            if let Err(error) = session::merge(&mut db, id) {
+            let o = Opts::parse(args, &["evidence"], &["pass", "miss"])?;
+            let id = target(o.one("merge ID [--pass|--miss] [--evidence TEXT]")?)?;
+            let verdict = crate::horizon::parse_verdict_flags(o.has("pass"), o.has("miss"))?;
+            let evidence = o.get("evidence");
+            if let Err(error) = session::merge_with_review(&mut db, id, verdict, evidence.as_deref()) {
                 faults::note(&mut db, "merge", Some(id), "", &format!("{error:#}"));
                 return Err(error);
             }
         }
         "discard" => {
             user_only("removes a task's folder and branch")?;
-            let o = Opts::parse(args, &[], &["force"])?;
-            let id = target(o.one("discard ID [--force]")?)?;
-            if let Err(error) = session::discard(&mut db, id, o.has("force")) {
+            let o = Opts::parse(args, &["evidence"], &["force", "pass", "miss"])?;
+            let id = target(o.one("discard ID [--force] [--pass|--miss] [--evidence TEXT]")?)?;
+            let verdict = crate::horizon::parse_verdict_flags(o.has("pass"), o.has("miss"))?;
+            let evidence = o.get("evidence");
+            if let Err(error) = session::discard_with_review(&mut db, id, o.has("force"), verdict, evidence.as_deref()) {
                 faults::note(&mut db, "discard", Some(id), "", &format!("{error:#}"));
                 return Err(error);
             }
@@ -3066,12 +3097,13 @@ fn command() -> Result<u8> {
             user_only("finishes a task: it commits, merges and removes a folder in the user's name")?;
             let o = Opts::parse(
                 args,
-                &["message", "check-timeout"],
-                &["push", "skip-checks", "pause", "stop", "pr-on-reject", "verbose", "kill-helpers", "keep-worktree"],
+                &["message", "check-timeout", "evidence"],
+                &["push", "skip-checks", "pause", "stop", "pr-on-reject", "verbose", "kill-helpers", "keep-worktree", "pass", "miss"],
             )?;
             let id = target(o.one(
-                "finish ID [--push] [--pr-on-reject] [--stop] [--kill-helpers] [--keep-worktree] [--verbose] [--check-timeout N] [--message T] [--skip-checks]",
+                "finish ID [--push] [--pr-on-reject] [--stop] [--kill-helpers] [--keep-worktree] [--verbose] [--check-timeout N] [--message T] [--skip-checks] [--pass|--miss] [--evidence TEXT]",
             )?)?;
+            let verdict = crate::horizon::parse_verdict_flags(o.has("pass"), o.has("miss"))?;
             let timeout_secs = parse_check_timeout(o.get("check-timeout"))?
                 .or_else(|| finish::check_timeout_secs(&db));
             let outcome = finish::finish(
@@ -3087,6 +3119,8 @@ fn command() -> Result<u8> {
                     verbose: o.has("verbose"),
                     kill_helpers: o.has("kill-helpers"),
                     keep_worktree: o.has("keep-worktree"),
+                    verdict: verdict.map(str::to_owned),
+                    evidence: o.get("evidence"),
                 },
             );
             if outcome.is_ok() {
@@ -4368,6 +4402,14 @@ fn command() -> Result<u8> {
                 }
                 other => bail!("Unknown helpers verb {other:?}. Use list, show, replay or regression"),
             }
+        }
+        "horizon" => {
+            let mut strings = Vec::with_capacity(args.len());
+            for a in args {
+                strings.push(a.to_str().context("Arguments must be text")?.to_owned());
+            }
+            let code = crate::horizon::cli_horizon(&mut db, &strings)?;
+            return Ok(code.clamp(0, 255) as u8);
         }
         _ => bail!("Unknown command or arguments. Run entomatica --help for examples."),
     }

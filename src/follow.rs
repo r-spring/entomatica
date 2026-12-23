@@ -223,6 +223,10 @@ fn used<W: Write>(feed: &mut Feed<W>, sent: &mut Option<Value>) -> io::Result<()
     feed.update("usage", usage::rows(), sent)
 }
 
+fn horizon<W: Write>(db: &Board, feed: &mut Feed<W>, sent: &mut Option<Value>) -> io::Result<()> {
+    feed.update("horizon", crate::horizon::status_value(db), sent)
+}
+
 // What changes when a sign-in comes, goes or is read again: the list of accounts, the folders
 // sign-ins are found in, the notes of limits and the readings.
 fn sign_in_stamps(files: &[PathBuf]) -> Vec<Option<(SystemTime, u64)>> {
@@ -502,6 +506,9 @@ fn run<W: Write>(
 
     let mut sent_prefs = None;
     prefs(db, feed, &mut sent_prefs)?;
+    let mut horizon_stamp = crate::horizon::catalog_stamp();
+    let mut sent_horizon = None;
+    horizon(db, feed, &mut sent_horizon)?;
 
     let look_file = home::look_file().ok();
     let mut sign_in_files: Vec<PathBuf> = [home::accounts_file().ok(), home::order_file().ok(), limits::folder().ok(), usage::folder().ok()]
@@ -595,6 +602,7 @@ fn run<W: Write>(
             board(db, feed, &mut sent_board, refresh)?;
             events(db, feed, &mut cursor)?;
             prefs(db, feed, &mut sent_prefs)?;
+            horizon(db, feed, &mut sent_horizon)?;
             reopened = true;
         }
         if reopened && !opened.is_empty() {
@@ -626,6 +634,11 @@ fn run<W: Write>(
                 accounts(feed, &mut sent_accounts)?;
                 noted(feed, &mut sent_limits)?;
                 used(feed, &mut sent_usage)?;
+            }
+            let now = crate::horizon::catalog_stamp();
+            if now != horizon_stamp {
+                horizon_stamp = now;
+                horizon(db, feed, &mut sent_horizon)?;
             }
         }
 

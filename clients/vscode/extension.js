@@ -19,8 +19,6 @@ const PAGE = require('./media/board/manifest.js');
 const speech = require('./speech.js');
 // Antigravity's own panel: its local server, a task's conversation and the tab that shows it.
 const agy = require('./antigravity.js');
-// Long Horizon, an experimental part of New task, off unless its setting is on (long-horizon.js).
-const horizon = require('./long-horizon.js');
 // F89: real terminal inside a held running task's open card, from `attach ID --frames`.
 const { CardTerminalHost, readSettings: cardTerminalSettings } = require('./card-terminal.js');
 // F227 / F216 / F169: inline diff review notes & fresh read-only review task launcher.
@@ -197,14 +195,18 @@ const IN_SESSION = ['starting', 'running', 'interrupted'];
 // The command's own limits on a task's checks.
 const MOST_CHECKS = 20;
 const CHECK_LIMIT = 2000;
-// Long Horizon (long-horizon.js). Its setting, off unless the person turns it on; the board's pref
-// that keeps the record of each task added with a test case, by its number, as pins and snoozes are
-// kept; and how long a sign is let settle before a receipt is decided by it, in seconds: a task shown
-// done, a merge (Finish merges first and marks the task done a little later, so a merge alone is taken
-// as one only once no Finish has followed it), and a task that is not on the board and has not been
-// seen there since it was recorded (its board line may not have arrived yet).
+// Long Horizon, routed to native `entomatica horizon ...` CLI commands. Its setting is off unless
+// the person turns it on.
 const HORIZON_SETTING = 'experimental.longHorizon';
-const HORIZON_PREF = 'ui.horizon';
+const HORIZON_RESUME_CMD = 'longhorizen --project longhorizen pending --live --all-projects';
+const HORIZON_CHOICES = {
+  family: ['texture', 'mesh', 'motion', 'browser', 'import', 'build', 'validation', 'research', 'reporting', 'design', 'launcher', 'general'],
+  operation: ['diagnose', 'validate', 'critique', 'test', 'synthesize', 'transform', 'generate'],
+  complexity: [1, 2, 3, 4, 5],
+  difficulty: [1, 2, 3, 4, 5],
+  role: ['unknown', 'coordinator', 'delegated', 'standalone'],
+  sources: ['unknown', 'single', 'join'],
+};
 // Wave 8A opt-in board policy preferences synced from VS Code settings (0.24.0+).
 const POLICY_PREFS_VERSION = '0.24.0';
 const POLICY_PREF_MAP = [
@@ -224,10 +226,7 @@ function policyPrefArgs(config) {
     return { pref, value, args: value ? ['pref', pref, '--value', value] : ['pref', pref, '--clear'] };
   });
 }
-const HORIZON_DONE_SETTLE = 10;
-const HORIZON_MERGE_SETTLE = 120;
-const HORIZON_GONE_SETTLE = 600;
-// What the page may send: an id it made, and a draft or a question no longer than these.
+// What the page may send: an id it made, and a question no longer than this.
 const HORIZON_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const HORIZON_QUESTION_LIMIT = 600;
 
@@ -1144,17 +1143,8 @@ class Client {
     this.codexSeen = this.codexSetting();
     this.codexWriting = false;
     this.codexShown = '';
-    // Long Horizon: the folder that stands for ~/.longhorizen (a test's own; else the real one), the
-    // tasks with a record seen on this board since this window started, the last the board showed of
-    // each, the receipts being written now and those that could not be, their writes in order, and
-    // whether a receipt waits for a sign to settle.
-    this.horizonDir = undefined;
-    this.horizonSeen = new Set();
-    this.horizonLast = new Map();
-    this.horizonWriting = new Set();
-    this.horizonFailed = new Set();
-    this.horizonJob = Promise.resolve();
-    this.horizonWaiting = false;
+    // Long Horizon: latest status frame sent by `entomatica follow`.
+    this.horizonStatus = undefined;
     // Scheduled starts (0.16.0): the one timer for the earliest schedule, the tasks whose take runs
     // now, and when each sign-in was last asked at a task's start or end.
     this.scheduleTimer = undefined;
@@ -1222,10 +1212,9 @@ class Client {
         if (event.affectsConfiguration('entomatica.' + READ_EVERY) && this.feed && this.feed.paced) this.paceReading(this.feed);
         if (event.affectsConfiguration('entomatica.' + READ_EVERY) && this.state) this.setState();
         if (event.affectsConfiguration('entomatica.cardTerminal') && this.state) this.setState();
-        // Long Horizon turned on or off: every page is told at once, and a receipt that waited is decided.
+        // Long Horizon turned on or off: every page is told at once.
         if (event.affectsConfiguration('entomatica.' + HORIZON_SETTING)) {
           if (this.state) this.setState();
-          this.horizonOutcomes();
         }
         if (POLICY_PREF_MAP.some(({ setting }) => event.affectsConfiguration('entomatica.' + setting))) {
           this.syncPolicyPrefs();
@@ -1266,9 +1255,8 @@ class Client {
     this.moved = new Set(); // "id:attempt" of each stop at a usage limit already acted on
     for (const wait of (this.pendingMoves || new Map()).values()) clearTimeout(wait.timer);
     this.pendingMoves = new Map(); // task id -> a move waiting for its session to end
-    // Another folder's board has tasks of the same numbers: nothing Long Horizon saw of this one is kept.
-    this.horizonSeen = new Set();
-    this.horizonLast = new Map();
+    // Another folder's board has its own Long Horizon status.
+    this.horizonStatus = undefined;
     for (const timer of (this.closing || new Map()).values()) clearTimeout(timer);
     this.closing = new Map(); // task id -> the end of its grace, after its terminal here closed (0.14.0)
     // Scheduled starts (0.16.0): what each one waits for before it is asked for again, what was said
@@ -1667,8 +1655,6 @@ class Client {
         this.deliverDue();
         // A task waiting to move on from a usage limit carries on once its session has ended.
         if (this.pendingMoves.size) this.movePending();
-        // A task with a Long Horizon record that has come to its end leaves its receipt.
-        this.horizonOutcomes();
         // With 0.16.0: a task the person scheduled is started once its time has come.
         this.scheduledStarts();
         break;
@@ -1682,12 +1668,10 @@ class Client {
           this.notify(fresh);
           this.limitStops(fresh);
         }
-        this.horizonOutcomes();
         break;
       }
       case 'prefs':
         this.prefs = message.prefs && typeof message.prefs === 'object' ? message.prefs : {};
-        this.horizonOutcomes();
         this.syncPolicyPrefs();
         break;
       case 'look': {
@@ -1723,6 +1707,9 @@ class Client {
         if (!positive(message.id) || !this.detailing.split(',').includes(String(message.id))) return;
         this.details.set(message.id, message);
         this.runForDetail(message);
+        break;
+      case 'horizon':
+        this.horizonStatus = message.horizon && typeof message.horizon === 'object' ? message.horizon : undefined;
         break;
       case 'error':
         break;
@@ -2026,8 +2013,6 @@ class Client {
   tick() {
     this.ticks += 1;
     if (this.ticks % LOOK_AGAIN === 0) this.lookInstalled();
-    // A Long Horizon receipt waiting for a sign to settle is looked at again every ten seconds.
-    if (this.horizonWaiting && this.ticks % 5 === 0) this.horizonOutcomes();
     // A relay that announced this window, or went, since the pages were last told: only read.
     if (this.state && atLeast(this.command, CODEX_PANELING) && this.codexPanelState() !== this.codexShown) this.setState();
     if (this.feed) return; // the feed says when something changes
@@ -2872,14 +2857,24 @@ class Client {
     return this.confirmed(id, 'Merge the work of task', 'Its branch is merged into the branch the project folder has checked out. Nothing is pushed, and the task\u2019s folder and branch stay.', 'Merge', ['merge', String(id)]);
   }
 
-  discardTask(id) {
-    return this.confirmed(
-      id,
-      'Remove the worktree of task',
-      'Its folder and its branch are removed. Git refuses if that would lose work that is not committed or not merged, and nothing here overrides it.',
+  async discardTask(id, verdict) {
+    const task = this.task(id);
+    if (!task || !this.awake()) return;
+    const detail = 'Its folder and its branch are removed. Git refuses if that would lose work that is not committed or not merged, and nothing here overrides it.';
+    if (verdict === 'pass' || verdict === 'miss') {
+      return this.confirmed(id, 'Remove the worktree of task', detail, verdict === 'miss' ? 'Discard \u00b7 Miss' : 'Remove', ['discard', String(id), '--' + verdict]);
+    }
+    if (!this.horizonOn()) {
+      return this.confirmed(id, 'Remove the worktree of task', detail, 'Remove', ['discard', String(id)]);
+    }
+    const answer = await vscode.window.showWarningMessage(
+      `Remove the worktree of task #${id} ${short(task.title)}?`,
+      { modal: true, detail },
       'Remove',
-      ['discard', String(id)],
+      'Discard \u00b7 Miss',
     );
+    if (answer === 'Remove') await this.run(['discard', String(id)], true);
+    else if (answer === 'Discard \u00b7 Miss') await this.run(['discard', String(id), '--miss'], true);
   }
 
   deleteTask(id) {
@@ -2889,7 +2884,7 @@ class Client {
   // Finish asks first, like the others, and then runs in a terminal the person can watch: it can
   // take minutes, and one ended between its merge and its clean-up would leave the work half done.
   // Pushing is a second, separate answer, and is never the default.
-  async finishTask(id) {
+  async finishTask(id, opts = {}) {
     const task = this.task(id);
     if (!task || !this.awake()) return;
     if (!this.newer()) return this.tooOld('Finish');
@@ -2905,6 +2900,8 @@ class Client {
     const checks = kept && Array.isArray(kept.checks) ? kept.checks.length : 0;
     const yes = 'Finish';
     const push = 'Finish and push';
+    const passBtn = 'Finish \u00b7 Pass';
+    const missBtn = 'Finish \u00b7 Miss';
     const detail = [
       'In a terminal you can watch, it:',
       '\u2022 commits what is not committed in the task\u2019s folder',
@@ -2919,14 +2916,19 @@ class Client {
       '',
       'Finish and push first fetches the branch the project\u2019s branch follows and merges it in too, so the project folder also receives what others pushed. It then pushes the project\u2019s branch: every commit on it that the remote lacks goes, not only this task\u2019s.',
     ];
-    const answer = await vscode.window.showWarningMessage(`Finish task #${id} ${short(task.title)}?`, { modal: true, detail: detail.join('\n') }, yes, push);
-    if (answer !== yes && answer !== push) return;
+    const buttons = this.horizonOn() ? [passBtn, missBtn, yes, push] : [yes, push];
+    const answer = await vscode.window.showWarningMessage(`Finish task #${id} ${short(task.title)}?`, { modal: true, detail: detail.join('\n') }, ...buttons);
+    if (!buttons.includes(answer)) return;
+    const verdict = answer === passBtn ? 'pass' : answer === missBtn ? 'miss'
+      : (opts.verdict === 'pass' || opts.verdict === 'miss' ? opts.verdict : undefined);
     if (atLeast(this.command, FINISH_VERBOSE)) {
-      await this.finishReview(id, { push: answer === push });
+      await this.finishReview(id, { push: answer === push, verdict });
       return;
     }
-    if (answer === yes) this.openJob(task, 'Finish', ['finish', String(id)]);
-    else if (answer === push) this.openJob(task, 'Finish', ['finish', String(id), '--push']);
+    const args = ['finish', String(id)];
+    if (answer === push) args.push('--push');
+    if (verdict) args.push('--' + verdict);
+    this.openJob(task, 'Finish', args);
   }
 
   setFinishing(id, stage) {
@@ -3091,6 +3093,7 @@ class Client {
   // streaming output in the Entomatica: Finish output channel.
   async finishReview(id, opts = {}) {
     const push = opts.push !== false;
+    const verdict = opts.verdict === 'pass' || opts.verdict === 'miss' ? opts.verdict : undefined;
     const task = this.task(id);
     if (!task || !this.awake()) return;
     if (!this.newer()) return this.tooOld('Finish');
@@ -3156,7 +3159,9 @@ class Client {
         if (!liveTask.isolated) {
           this.setFinishing(id, 'Marking done\u2026');
           log('task works in the project folder (no worktree/branch); marking done without committing/merging/pushing unrelated main-folder edits');
-          const doneRes = await this.runQuiet(['done', String(id)]);
+          const doneArgs = ['done', String(id)];
+          if (verdict) doneArgs.push('--' + verdict);
+          const doneRes = await this.runQuiet(doneArgs);
           if (doneRes.stdout.trim()) log(`done stdout: ${doneRes.stdout.trim()}`);
           await this.changed();
           if (!doneRes.ok) {
@@ -3180,6 +3185,7 @@ class Client {
         this.setFinishing(id, push ? 'Committing, merging & pushing\u2026' : 'Committing & merging locally\u2026');
         const args = ['--project', root, 'finish', String(id)];
         if (push) args.push('--push');
+        if (verdict) args.push('--' + verdict);
         args.push('--stop');
         if (atLeast(this.command, FINISH_VERBOSE)) args.push('--verbose', '--kill-helpers');
         log(`$ ${cli} ${args.join(' ')}`);
@@ -6501,15 +6507,15 @@ class Client {
       case 'merge':
         return id ? this.mergeTask(id) : undefined;
       case 'discard':
-        return id ? this.discardTask(id) : undefined;
+        return id ? this.discardTask(id, message.verdict) : undefined;
       case 'delete':
         return id ? this.deleteTask(id) : undefined;
       case 'finish':
-        return id ? this.finishTask(id) : undefined;
+        return id ? this.finishTask(id, { verdict: message.verdict }) : undefined;
       case 'finishReview':
-        return id ? this.finishReview(id) : undefined;
+        return id ? this.finishReview(id, { verdict: message.verdict }) : undefined;
       case 'finishReviewLocal':
-        return id ? this.finishReview(id, { push: false }) : undefined;
+        return id ? this.finishReview(id, { push: false, verdict: message.verdict }) : undefined;
       case 'showFinishOutput':
         return this.showFinishOutput();
       case 'fixFinishError':
@@ -6745,16 +6751,17 @@ class Client {
       case 'archiveRun':
       case 'exportEvidence':
         return this.handleRunMessage(message, webview);
-      // Long Horizon, with its setting on: a test case proposed for a draft, a question or a local
-      // check written in the local inbox on a click, and a fixed command copied.
+      // Long Horizon, routed to native `entomatica horizon` commands.
       case 'longHorizon':
         return this.horizonPreview(message, webview);
       case 'longHorizonQueue':
         return this.horizonQueue(message, webview);
       case 'longHorizonLocal':
         return this.horizonLocal(message, webview);
+      case 'longHorizonToggle':
+        return this.horizonToggle(message);
       case 'longHorizonResume':
-        return this.horizonOn() ? vscode.env.clipboard.writeText(horizon.horizonResumeCommand(message.live === true)) : undefined;
+        return this.horizonOn() ? vscode.env.clipboard.writeText(HORIZON_RESUME_CMD) : undefined;
       default:
         return undefined;
     }
@@ -7403,51 +7410,63 @@ class Client {
   }
 
   // ---- Long Horizon -----------------------------------------------------------------------------
-  // An experimental part of New task, off by default (entomatica.experimental.longHorizon). With it
-  // off, nothing here shows, runs or writes. With it on, nothing is written without a click, except
-  // the receipt of a task the person attached a test case to. No model is called and no session is
-  // started by any of it. What the page sends is a click and typed values: each is checked again here,
-  // as the original's host did (src/extension.ts: longHorizonEnabled,
-  // recordLongHorizonOutcome, sendSaved and the longHorizon, longHorizonQueue, longHorizonLocal and
-  // longHorizonResume handlers, and the longHorizon kept with a new card; r-spring/entomatical
-  // development/entomatica at 1a7e7f0, GNU GPL v3). Changed: the record of a task is kept on the board
-  // (the pref ui.horizon, by the task's number), since the command has no field for it; and its
-  // receipt is decided by what the board shows, not by the button pressed, so that a task finished
-  // from the command line leaves it the next time a window sees it, and it is written once.
+  // Experimental part of New task, off by default (entomatica.experimental.longHorizon). All
+  // classification, inbox writes, outcome receipts, SQLite ingestion and catalog refreshes are owned
+  // by the native `entomatica horizon ...` command; no LLM or provider is ever called automatically.
   horizonOn() {
     return vscode.workspace.getConfiguration('entomatica').get(HORIZON_SETTING, false) === true;
-  }
-
-  horizonBase() {
-    return this.horizonDir || horizon.defaultHorizonDir();
   }
 
   horizonSaved(webview, requestId, kind, ok) {
     if (requestId) webview.postMessage({ type: 'longHorizonSaved', requestId, kind, ok });
   }
 
-  // The plan for a draft, read with the local catalog when it is fresh. Nothing is written.
+  horizonSelectionArg(selection) {
+    return selection && typeof selection === 'object' && !Array.isArray(selection)
+      ? ['--selection-json', JSON.stringify(selection)]
+      : [];
+  }
+
+  // The plan for a draft, computed by `entomatica horizon preview`. Nothing is written.
   async horizonPreview(message, webview) {
     const requestId = typeof message.requestId === 'string' && HORIZON_ID.test(message.requestId) ? message.requestId : undefined;
     const prompt = typeof message.prompt === 'string' && message.prompt.length <= PROMPT_LIMIT ? message.prompt : '';
     if (!this.horizonOn() || !requestId || !prompt.trim()) return;
     try {
-      webview.postMessage({ type: 'longHorizonPreview', requestId, ...(await horizon.longHorizonPlan(prompt, message.selection, this.horizonBase())) });
+      const selArgs = this.horizonSelectionArg(message.selection);
+      const out = await this.withFile('horizon-prompt', prompt, (file) =>
+        this.runQuiet(['horizon', 'preview', '--prompt-file', file, ...selArgs, '--json'], 30000));
+      if (!out.ok) throw new Error(out.error || 'horizon preview failed');
+      const parsed = JSON.parse(out.stdout || '{}');
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.plan !== 'string' || !parsed.bucket) {
+        throw new Error('invalid horizon preview');
+      }
+      const reply = {
+        ...parsed,
+        advisorySnapshot: parsed.advisorySnapshot !== undefined ? parsed.advisorySnapshot : parsed.advisory_snapshot,
+        livePending: parsed.livePending !== undefined ? parsed.livePending : (parsed.live_pending || 0),
+        choices: parsed.choices && typeof parsed.choices === 'object' ? parsed.choices : HORIZON_CHOICES,
+      };
+      webview.postMessage({ type: 'longHorizonPreview', requestId, ...reply });
     } catch {
       webview.postMessage({ type: 'longHorizonPreview', requestId, invalidClass: true });
       vscode.window.showErrorMessage('Long Horizon class unavailable. Reopen the preview.');
     }
   }
 
-  // Queue question: one small file in the inbox, with the class and the question typed. The draft
-  // only decides the inferred labels; it is not written.
+  // Queue question via `entomatica horizon queue`. Only the class labels and question are saved.
   async horizonQueue(message, webview) {
     const requestId = typeof message.requestId === 'string' && HORIZON_ID.test(message.requestId) ? message.requestId : undefined;
     const prompt = typeof message.prompt === 'string' && message.prompt.length <= PROMPT_LIMIT ? message.prompt : '';
     const question = typeof message.question === 'string' ? message.question : '';
-    if (!this.horizonOn() || !requestId || !prompt.trim() || !question.trim() || question.length > HORIZON_QUESTION_LIMIT) return this.horizonSaved(webview, requestId, 'queue', false);
+    if (!this.horizonOn() || !requestId || !prompt.trim() || !question.trim() || question.length > HORIZON_QUESTION_LIMIT) {
+      return this.horizonSaved(webview, requestId, 'queue', false);
+    }
     try {
-      await horizon.queueLongHorizon(prompt, question.trim(), message.selection, requestId, this.horizonBase());
+      const selArgs = this.horizonSelectionArg(message.selection);
+      const out = await this.withFile('horizon-prompt', prompt, (file) =>
+        this.runQuiet(['horizon', 'queue', '--prompt-file', file, '--question', question.trim(), ...selArgs, '--request-id', requestId, '--json'], 30000));
+      if (!out.ok) throw new Error(out.error || 'horizon queue failed');
       this.horizonSaved(webview, requestId, 'queue', true);
       vscode.window.showInformationMessage('Long Horizon question queued locally. No worker started.');
     } catch {
@@ -7456,12 +7475,21 @@ class Client {
     }
   }
 
-  // Save local check: the numbers and their preview, checked again, in one small file in the inbox.
+  // Save local numeric check via `entomatica horizon local`.
   async horizonLocal(message, webview) {
     const requestId = typeof message.requestId === 'string' && HORIZON_ID.test(message.requestId) ? message.requestId : undefined;
-    if (!this.horizonOn() || !requestId) return this.horizonSaved(webview, requestId, 'local', false);
+    const kind = message.kind === 'remaining' || message.kind === 'tick' ? message.kind : undefined;
+    const values = Array.isArray(message.values) && message.values.length > 0 && message.values.every(Number.isSafeInteger) ? message.values : undefined;
+    const preview = Array.isArray(message.preview) && message.preview.length > 0 && message.preview.every(Number.isSafeInteger) ? message.preview : undefined;
+    if (!this.horizonOn() || !requestId || !kind || !values || !preview) {
+      return this.horizonSaved(webview, requestId, 'local', false);
+    }
     try {
-      await horizon.saveHorizonCheck(message.kind, message.values, message.preview, requestId, this.horizonBase());
+      const out = await this.runQuiet(
+        ['horizon', 'local', '--kind', kind, '--values', values.join(','), '--preview', preview.join(','), '--request-id', requestId, '--json'],
+        30000,
+      );
+      if (!out.ok) throw new Error(out.error || 'horizon local failed');
       this.horizonSaved(webview, requestId, 'local', true);
       vscode.window.showInformationMessage('Long Horizon check saved. Preview the research queue to compare results. No worker started.');
     } catch {
@@ -7470,101 +7498,40 @@ class Client {
     }
   }
 
-  // The records on this board, by task number, each checked again as it is read.
-  horizonRecords() {
-    const records = new Map();
-    let kept;
+  // Toggle automatic outcome capture via `entomatica horizon toggle`.
+  async horizonToggle(message = {}) {
+    if (!this.awake()) return;
+    const args = ['horizon', 'toggle'];
+    if (message.on === true) args.push('--on');
+    else if (message.on === false) args.push('--off');
+    args.push('--json');
+    const out = await this.runQuiet(args, 15000);
+    if (!out.ok) {
+      vscode.window.showErrorMessage('Entomatica: could not toggle Long Horizon. ' + (out.error || ''));
+      return;
+    }
     try {
-      kept = JSON.parse(typeof this.prefs[HORIZON_PREF] === 'string' ? this.prefs[HORIZON_PREF] : '{}');
+      const parsed = JSON.parse(out.stdout || '{}');
+      if (parsed && typeof parsed === 'object') {
+        this.horizonStatus = parsed;
+        this.post({ type: 'horizon', horizon: parsed });
+      }
     } catch {
-      kept = {};
+      // Feed refresh will publish the updated status frame.
     }
-    if (!kept || typeof kept !== 'object' || Array.isArray(kept)) return records;
-    for (const [key, value] of Object.entries(kept)) {
-      const id = /^[1-9]\d{0,8}$/.test(key) ? Number(key) : 0;
-      const record = id ? horizon.parseHorizonRecord(value) : undefined;
-      if (record) records.set(id, record);
-    }
-    return records;
+    await this.changed();
   }
 
-  // Change the records, in turn with every other pref this window writes. What is kept is read when
-  // the change runs, so that two changes in a row both land.
-  horizonPref(change) {
-    this.prefs_ = this.prefs_.then(async () => {
-      const root = this.root();
-      const cli = cliPath();
-      if (!root || !cli || !this.on()) return;
-      const records = this.horizonRecords();
-      if (change(records) === false) return;
-      const text = JSON.stringify(Object.fromEntries([...records].map(([id, record]) => [String(id), record])));
-      if (records.size && Buffer.byteLength(text) > PREF_LIMIT) {
-        vscode.window.showErrorMessage('Entomatica: the Long Horizon record of this task was not kept: the board holds as many as it can. Finish or delete tasks that carry a test case first.');
-        return;
-      }
-      const out = records.size
-        ? await this.withFile('pref', text, (file) => exec(cli, ['--project', root, 'pref', HORIZON_PREF, '--value-file', file]))
-        : await exec(cli, ['--project', root, 'pref', HORIZON_PREF, '--clear']);
-      if (!out.ok) vscode.window.showErrorMessage('Entomatica: the Long Horizon record was not kept. ' + out.error);
-      else {
-        // What the command holds now, until its feed says so.
-        this.prefs = { ...this.prefs };
-        if (records.size) this.prefs[HORIZON_PREF] = text;
-        else delete this.prefs[HORIZON_PREF];
-      }
-      await this.changed();
-    });
-    return this.prefs_;
+  // Attach validated Long Horizon metadata to a newly queued task via `entomatica horizon attach`.
+  async horizonRecord(id, raw, prompt) {
+    if (!this.horizonOn() || !id || !raw || typeof raw !== 'object' || !prompt) return;
+    const out = await this.withFile('horizon-prompt', prompt, (file) =>
+      this.runQuiet(['horizon', 'attach', String(id), '--prompt-file', file, '--raw-json', JSON.stringify(raw)], 15000));
+    if (!out.ok) {
+      vscode.window.showErrorMessage('Entomatica: the Long Horizon record was not kept. ' + (out.error || ''));
+    }
   }
 
-  // A task was added from New task with a test case: the labels are checked again against the
-  // prompt that was sent (forged labels are refused, the digest is made here), and its record is
-  // kept under its number. No prompt, title or path is in it.
-  async horizonRecord(id, raw, prompt, provider, parent) {
-    if (!this.horizonOn()) return;
-    const meta = horizon.parseLongHorizonAttachment(raw, prompt);
-    if (!meta) return;
-    await this.horizonPref((records) => {
-      records.set(id, { v: 1, provider, parent: parent || null, meta });
-    });
-  }
-
-  // How a task with a record came to its end, by what the board shows: finished (a Finish that
-  // ended), its worktree removed, merged, marked done, or gone from the board (deleted; the original
-  // has no word for it, so it is "cancelled", its word for a card ended without completion). Nothing
-  // while it has not, or while a sign still has to settle.
-  horizonResolution(id, task, record, now) {
-    const events = this.events.filter((event) => event && event.task === id);
-    if (events.some((event) => event.kind === 'finish' && !/^stopped while/.test(String(event.data || '')))) return 'finished';
-    if (events.some((event) => event.kind === 'discard')) return 'discarded';
-    const finishing = [...this.jobs.values()].some((job) => job.id === id && job.what === 'Finish');
-    if (!task) {
-      const added = Date.parse(record.meta.attachedAt) / 1000;
-      if (events.some((event) => event.kind === 'deleted') || this.horizonSeen.has(id) || now - added > HORIZON_GONE_SETTLE) return 'cancelled';
-      this.horizonWaiting = true;
-      return undefined;
-    }
-    const merges = events.filter((event) => event.kind === 'merge');
-    if (task.state === 'done') {
-      if (finishing || now - (Number(task.updated) || 0) < HORIZON_DONE_SETTLE) {
-        this.horizonWaiting = true;
-        return undefined;
-      }
-      return merges.length ? 'merged' : 'done';
-    }
-    if (merges.length) {
-      if (finishing || now - (Number(merges[merges.length - 1].at) || 0) < HORIZON_MERGE_SETTLE) {
-        this.horizonWaiting = true;
-        return undefined;
-      }
-      return 'merged';
-    }
-    return undefined;
-  }
-
-  // Each task with a record that has come to its end leaves one receipt, once: one already there is
-  // never written again, and the record is then let go. Only with the setting on, on a board this
-  // person trusts (anyone who can write a board can write its prefs).
   // Sync opt-in Wave 8A settings into board policy prefs when changed (no-op on CLIs older than 0.24.0).
   syncPolicyPrefs() {
     if (!this.root() || !atLeast(this.command, POLICY_PREFS_VERSION)) return Promise.resolve();
@@ -7589,47 +7556,6 @@ class Client {
       }
     });
     return this.prefs_;
-  }
-
-  horizonOutcomes() {
-    this.horizonWaiting = false;
-    if (!this.horizonOn() || !this.trusted || !this.board || !Array.isArray(this.board.tasks) || !this.state || this.state.mode !== 'board') return;
-    const root = this.root();
-    if (!root) return;
-    const records = this.horizonRecords();
-    if (!records.size) return;
-    const tasks = new Map(this.board.tasks.filter((t) => t && positive(t.id)).map((t) => [t.id, t]));
-    const now = Date.now() / 1000;
-    for (const [id, record] of records) {
-      const task = tasks.get(id);
-      if (task) {
-        this.horizonSeen.add(id);
-        this.horizonLast.set(id, task);
-      }
-      if (this.horizonWriting.has(id) || this.horizonFailed.has(id)) continue;
-      const resolution = this.horizonResolution(id, task, record, now);
-      if (resolution) this.horizonWrite(id, task || this.horizonLast.get(id), record, root, resolution);
-    }
-  }
-
-  horizonWrite(id, task, record, root, resolution) {
-    this.horizonWriting.add(id);
-    const base = this.horizonBase();
-    this.horizonJob = this.horizonJob.then(async () => {
-      try {
-        if (!horizon.outcomeWritten(id, root, base)) await horizon.writeLongHorizonOutcome(id, task, record, root, resolution, base);
-        await this.horizonPref((records) => {
-          if (!records.delete(id)) return false;
-        });
-      } catch (error) {
-        // Said once in this window, and tried again in the next one.
-        this.horizonFailed.add(id);
-        vscode.window.showErrorMessage(`Entomatica: the Long Horizon receipt of task #${id} could not be written in ${path.join(base, 'outcomes')}: ${reason(error)}`);
-      } finally {
-        this.horizonWriting.delete(id);
-      }
-    });
-    return this.horizonJob;
   }
 
   // ---- Dictate --------------------------------------------------------------------------------

@@ -51,6 +51,10 @@ pub struct Options {
     /// Keep the task's worktree folder and branch after Finish succeeds instead of removing and
     /// pruning them. Overrides the board's `ui.prune-worktree-on-finish` setting for this run.
     pub keep_worktree: bool,
+    /// Optional human review verdict (`"pass"` or `"fail"`) for LongHoriZen outcome capture.
+    pub verdict: Option<String>,
+    /// Optional concise review evidence for LongHoriZen outcome capture.
+    pub evidence: Option<String>,
 }
 
 /// Board preference controlling whether Finish ends leftover helper processes, deletes the task's
@@ -2114,6 +2118,7 @@ pub fn finish(db: &mut Board, id: u32, o: &Options) -> Result<()> {
     ));
     // Asked twice, the second time changes nothing and leaves what the first one recorded.
     let task = db.task(id)?;
+    let pre_worktree = task.isolated.then(|| folder(&db.project, id));
     if task.isolated
         && task.state == "done"
         && !branched(&db.project, &format!("entomatica/{id}"))
@@ -2172,6 +2177,15 @@ pub fn finish(db: &mut Board, id: u32, o: &Options) -> Result<()> {
                 &json!({ "ok": true, "at": now(), "text": text }).to_string(),
             );
             println!("{text}");
+            // Opt-in LongHoriZen outcome capture: warn only, never fail Finish.
+            crate::horizon::capture_outcome_warn(
+                db,
+                id,
+                "finished",
+                o.verdict.as_deref(),
+                o.evidence.as_deref(),
+                pre_worktree.as_deref(),
+            );
             // Opt-in context write-back (F85 Obsidian, F64 Asana): warn only, never fail Finish.
             context_write_back(db, id);
             // F99: archive linked plan file when a plan task finishes (warn only, never fail Finish).

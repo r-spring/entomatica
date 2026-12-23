@@ -302,9 +302,15 @@ pub(crate) fn attached(project: &Path, id: u32, branch: &str) -> Result<PathBuf>
     Ok(worktree)
 }
 
-/// Bring an isolated task's branch into the branch the project is on. Nothing is committed for
-/// the user, nothing is pushed, and the task's folder and branch stay.
-pub fn merge(db: &mut Board, id: u32) -> Result<()> {
+/// Bring an isolated task's branch into the branch the project is on, with optional human review
+/// verdict/evidence for LongHoriZen capture. Nothing is committed for the user, nothing is pushed,
+/// and the task's folder and branch stay.
+pub fn merge_with_review(
+    db: &mut Board,
+    id: u32,
+    verdict: Option<&str>,
+    evidence: Option<&str>,
+) -> Result<()> {
     let branch = settled(db, id)?;
     ensure!(
         folder(&db.project, id).try_exists()?,
@@ -348,14 +354,28 @@ pub fn merge(db: &mut Board, id: u32) -> Result<()> {
     }
     let head = read_git(&db.project, &["rev-parse", "--short", "HEAD"])?;
     db.record(id, "merge", &format!("{branch} into {onto} at {head}"))?;
+    crate::horizon::capture_outcome_warn(db, id, "merged", verdict, evidence, Some(&worktree));
     println!("Merged {branch} into {onto} at {head}. Nothing was pushed. The task's folder and branch are still there.");
     Ok(())
 }
 
 /// Remove an isolated task's folder and branch. Git refuses to lose work that is not committed or
 /// not merged, unless the user says to.
+#[cfg(test)]
 pub fn discard(db: &mut Board, id: u32, force: bool) -> Result<()> {
+    discard_with_review(db, id, force, None, None)
+}
+
+/// Like [`discard`], with optional human review verdict/evidence for LongHoriZen capture.
+pub fn discard_with_review(
+    db: &mut Board,
+    id: u32,
+    force: bool,
+    verdict: Option<&str>,
+    evidence: Option<&str>,
+) -> Result<()> {
     let branch = settled(db, id)?;
+    let pre_worktree = Some(folder(&db.project, id));
     if folder(&db.project, id).try_exists()? {
         let worktree = if force {
             let wt = folder(&db.project, id);
@@ -404,6 +424,14 @@ pub fn discard(db: &mut Board, id: u32, force: bool) -> Result<()> {
         }
     }
     db.record(id, "discard", &branch)?;
+    crate::horizon::capture_outcome_warn(
+        db,
+        id,
+        "discarded",
+        verdict,
+        evidence,
+        pre_worktree.as_deref(),
+    );
     println!("Removed the folder and branch of task #{id}.");
     Ok(())
 }

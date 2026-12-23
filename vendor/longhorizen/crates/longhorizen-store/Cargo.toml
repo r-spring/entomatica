@@ -1,0 +1,38 @@
+[package]
+name = "longhorizen-store"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-3.0-only"
+description = "SQLite WAL storage, outcome ingestion, catalog IO, peer exchange, governance store, and legacy sync for LongHoriZen."
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_keep_ghost)'] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+float_arithmetic = "deny"
+cast_possible_wrap = "deny"
+fallible_impl_from = "deny"
+mem_forget = "deny"
+exit = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+undocumented_unsafe_blocks = "deny"
+[dependencies]
+longhorizen-core = { path = "../longhorizen-core" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+getrandom = "0.3"
+anyhow = "1"
