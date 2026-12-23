@@ -98,6 +98,11 @@
         "category": "Entomatica"
       },
       {
+        "command": "entomatica.importEntomatical",
+        "title": "Import from Entomatical",
+        "category": "Entomatica"
+      },
+      {
         "command": "entomatica.connectClaudePanel",
         "title": "Connect Claude's Panel",
         "category": "Entomatica"

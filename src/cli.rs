@@ -1700,7 +1700,53 @@ fn command() -> Result<u8> {
         return Ok(0);
     }
 
-    let project = project(named, cmd == "init")?;
+    let project = project(named, matches!(cmd, "init" | "import-entomatical"))?;
+    if cmd == "import-entomatical" {
+        ensure!(
+            own_checked()?.is_none(),
+            "Only the user can import tasks from Entomatical"
+        );
+        let o = Opts::parse(
+            args,
+            &["limit"],
+            &["dry-run", "open-only", "no-worktrees", "json"],
+        )?;
+        ensure!(
+            o.rest.is_empty(),
+            "Use import-entomatical [--dry-run] [--open-only] [--no-worktrees] [--limit N] [--json]"
+        );
+        let opts = crate::import_entomatical::Options {
+            dry_run: o.has("dry-run"),
+            open_only: o.has("open-only"),
+            adopt_worktrees: !o.has("no-worktrees"),
+            limit: o.get("limit").map(|n| number(&n)).transpose()?.unwrap_or(4),
+        };
+        let report = crate::import_entomatical::run(&project, opts)?;
+        if o.has("json") {
+            println!("{}", serde_json::to_string(&report)?);
+        } else {
+            let verb = if report.dry_run { "Would import" } else { "Imported" };
+            println!(
+                "{verb} {} of {} Entomatical cards ({} open, {} done; {} already imported, {} running skipped).",
+                report.imported,
+                report.total,
+                report.imported_open,
+                report.imported_done,
+                report.skipped_existing,
+                report.skipped_running
+            );
+            if !report.dry_run && (report.turns_imported > 0 || report.worktrees_adopted > 0) {
+                println!(
+                    "Preserved {} turn(s), adopted {} branch(es), copied {} uncommitted file(s).",
+                    report.turns_imported, report.worktrees_adopted, report.dirty_files_copied
+                );
+            }
+            for w in &report.warnings {
+                eprintln!("Warning: {w}");
+            }
+        }
+        return Ok(0);
+    }
     if cmd == "doctor" {
         // It has something to say where there is no board yet, too.
         let o = Opts::parse(args, &[], &["json"])?;

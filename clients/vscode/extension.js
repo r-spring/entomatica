@@ -1493,6 +1493,8 @@ class Client {
     // and whether sign-ins are asked by themselves (the card's "unknown" says how to get figures).
     state.scheduleHeld = Object.fromEntries(this.scheduleHeld || []);
     state.readsItself = this.readingAllowed();
+    // Number of tasks in a sibling .entomatical/tasks.json, for one-click migration.
+    state.entomaticalTasks = this.entomaticalTaskCount();
     this.state = state;
     const text = JSON.stringify(state);
     if (text === this.sent) return;
@@ -2483,6 +2485,99 @@ class Client {
   async turnOff() {
     await this.context.workspaceState.update('on', false);
     await this.refresh();
+  }
+
+  entomaticalTaskCount() {
+    const root = this.root();
+    if (!root) return 0;
+    const file = path.join(root, '.entomatical', 'tasks.json');
+    let stat;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      this.legacyCache = undefined;
+      return 0;
+    }
+    if (!stat.isFile()) return 0;
+    if (this.legacyCache && this.legacyCache.file === file && this.legacyCache.mtimeMs === stat.mtimeMs && this.legacyCache.size === stat.size) {
+      return this.legacyCache.count;
+    }
+    let count = 0;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.tasks) ? parsed.tasks : []);
+      count = list.length;
+    } catch {
+      count = 0;
+    }
+    this.legacyCache = { file, mtimeMs: stat.mtimeMs, size: stat.size, count };
+    return count;
+  }
+
+  async importEntomatical() {
+    const root = this.root();
+    if (!root) {
+      vscode.window.showWarningMessage('Entomatica: open a project folder first.');
+      return;
+    }
+    const cli = cliPath();
+    if (!cli) {
+      vscode.window.showErrorMessage('Entomatica: the entomatica command was not found. Install it first.');
+      return;
+    }
+    const previewRes = await exec(cli, ['--project', root, 'import-entomatical', '--dry-run', '--json'], 30000);
+    if (!previewRes.ok) {
+      vscode.window.showErrorMessage(`Entomatica: could not read Entomatical board. ${previewRes.error || ''}`.trim());
+      return;
+    }
+    let preview;
+    try {
+      preview = JSON.parse(previewRes.stdout);
+    } catch {
+      vscode.window.showErrorMessage('Entomatica: unexpected preview output from import-entomatical.');
+      return;
+    }
+    if (!preview.imported) {
+      const extra = preview.skipped_running ? ` (${preview.skipped_running} still running in Entomatical — stop them first)` : '';
+      vscode.window.showInformationMessage(`Entomatica: all ${preview.total} Entomatical cards are already imported${extra}.`);
+      return;
+    }
+    const yes = 'Import';
+    const detail = [
+      `${preview.imported_open} open and ${preview.imported_done} done cards will be imported into Entomatica with their turn history, timeline, and search index.`,
+      preview.skipped_existing ? `${preview.skipped_existing} already imported card(s) will be skipped.` : '',
+      preview.skipped_running ? `${preview.skipped_running} card(s) currently running in Entomatical will be skipped so nothing collides.` : '',
+      preview.initialized ? 'A new .entomatica board will be created and trusted in this folder.' : '',
+      '.entomatical/ is never modified or deleted.',
+    ].filter(Boolean).join('\n\n');
+    const answer = await vscode.window.showInformationMessage(
+      `Import ${preview.imported} card${preview.imported === 1 ? '' : 's'} from Entomatical?`,
+      { modal: true, detail },
+      yes,
+    );
+    if (answer !== yes) return;
+    const res = await exec(cli, ['--project', root, 'import-entomatical', '--json'], 120000);
+    if (!res.ok) {
+      vscode.window.showErrorMessage(`Entomatica: import failed. ${res.error || ''}`.trim());
+      return;
+    }
+    let done;
+    try {
+      done = JSON.parse(res.stdout);
+    } catch {
+      done = undefined;
+    }
+    await this.refresh();
+    if (done) {
+      const parts = [
+        `Imported ${done.imported} card${done.imported === 1 ? '' : 's'} (${done.imported_open} open, ${done.imported_done} done)`,
+        done.turns_imported ? `${done.turns_imported} turns` : '',
+        done.worktrees_adopted ? `${done.worktrees_adopted} branch${done.worktrees_adopted === 1 ? '' : 'es'} adopted` : '',
+      ].filter(Boolean);
+      vscode.window.showInformationMessage(`Entomatica: ${parts.join(', ')}.`);
+    } else {
+      vscode.window.showInformationMessage('Entomatica: imported tasks from Entomatical.');
+    }
   }
 
   async create(limit) {
@@ -6278,6 +6373,8 @@ class Client {
         return this.turnOff();
       case 'create':
         return this.create(positive(message.limit));
+      case 'importEntomatical':
+        return this.importEntomatical();
       case 'add':
         return this.add({
           title: String(message.title || ''),
@@ -7826,6 +7923,7 @@ function activate(context) {
     command('appearance', () => client.pageDo('appearance')),
     command('turnOn', () => client.turnOn()),
     command('turnOff', () => client.turnOff()),
+    command('importEntomatical', () => client.importEntomatical()),
     command('connectClaudePanel', () => client.connectClaudePanel()),
     command('disconnectClaudePanel', () => client.disconnectClaudePanel()),
     command('connectCodexPanel', () => client.connectCodexPanel()),

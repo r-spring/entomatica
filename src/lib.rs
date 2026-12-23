@@ -28,6 +28,7 @@ mod hold;
 mod home;
 mod hooks;
 pub mod identity;
+mod import_entomatical;
 mod limits;
 mod models;
 mod panel;

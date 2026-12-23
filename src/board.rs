@@ -1960,6 +1960,10 @@ fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: boo
         &self.db
     }
 
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.db
+    }
+
     /// Remove a task that is not in a session. Its worktree and branch are left alone.
     pub fn delete(&mut self, id: u32) -> Result<()> {
         let tx = self

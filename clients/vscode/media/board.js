@@ -56,9 +56,12 @@ function drawBlank() {
     el("div", { className: "acts" }, act("Check again", "refresh", "b-pri"), act("Set its location", "settings")));
   else if (state.mode === "empty") {
     const count = el("input", { type: "number", min: "1", max: "64", value: "4", ariaLabel: "Tasks that may run at once" });
-    const create = button("Create board", () => send("create", { limit: Math.max(1, Math.floor(Number(count.value)) || 4) }), "", "b-pri");
+    const create = button("Create board", () => send("create", { limit: Math.max(1, Math.floor(Number(count.value)) || 4) }), "", state.entomaticalTasks > 0 ? "b-sec" : "b-pri");
+    const legacyBtn = state.entomaticalTasks > 0
+      ? button(`Import from Entomatical (${state.entomaticalTasks} cards)…`, () => send("importEntomatical"), "Create this board and convert all open and done Entomatical cards with their history. Leaves .entomatical/ untouched.", "b-pri")
+      : null;
     parts.push(h(`No board in ${state.folder || "this folder"} yet`), p("A board is a private .entomatica folder inside this project. Nothing leaves this computer."),
-      el("label", { className: "blank-field" }, "Tasks that may run at once", count), el("div", { className: "acts" }, create));
+      el("label", { className: "blank-field" }, "Tasks that may run at once", count), el("div", { className: "acts" }, legacyBtn, create));
   } else if (state.mode === "error") parts.push(h("The board could not be read"), p(state.error || ""), el("div", { className: "acts" }, act("Try again", "refresh", "b-pri"), act("Turn off in this folder", "off", "b-ghost")));
   else parts.push(h("Reading the board…"));
   boardRoot.replaceChildren(el("div", { className: "scroll blank", data: { scroll: "main" } }, el("div", { className: "empty" }, ...parts)));
@@ -73,7 +76,7 @@ function render() {
   paintHorizon();
   if (state.mode !== "board") {
     // A notice is drawn again only when it changes, so a number being typed into it is kept.
-    const notice = [state.mode, state.error, state.folder].join("\n");
+    const notice = [state.mode, state.error, state.folder, state.entomaticalTasks || 0].join("\n");
     if (notice !== blankFor) {
       unmountLook();
       document.body.classList.remove("ws-active");

@@ -149,9 +149,12 @@ function newTaskBtn(kind = "b-pri") {
   return b;
 }
 function emptyState() {
+  const legacyBtn = state.entomaticalTasks > 0
+    ? button(`Import from Entomatical (${state.entomaticalTasks} cards)…`, () => send("importEntomatical"), "Convert open and done Entomatical cards with their history into this board. Leaves .entomatical/ untouched.", "b-sec")
+    : null;
   return el("div", { className: "empty" }, el("h3", { textContent: "No cards yet" }),
     el("p", { textContent: "Write a task. It stays in Queued until you choose Start." }),
-    el("div", { className: "acts" }, newTaskBtn()));
+    el("div", { className: "acts" }, newTaskBtn(), legacyBtn));
 }
 function groupHead(key, count, onToggle, open) {
   const { word, cls } = STATUS_INFO[key], parts = [statusIcon(key), word, countBadge(count)];

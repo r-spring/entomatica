@@ -146,7 +146,9 @@ function eaShowControls() {
     ...finishControls(),
     el("h3", { textContent: state.folder ? `This folder · ${state.folder}` : "This folder" }),
     el("p", { className: "muted", textContent: [state.command ? `entomatica ${state.command}` : "", state.pushed ? "Live updates from the command" : "Reading the board every two seconds"].filter(Boolean).join(" · ") }),
-    el("div", { className: "row" }, button("Settings", then(() => send("settings")), "Where the command is, and the programs offered for a task with no agent", "b-sec", "gear"),
+    el("div", { className: "row" },
+      state.entomaticalTasks > 0 ? button(`Import from Entomatical (${state.entomaticalTasks})…`, then(() => send("importEntomatical")), "Convert open and done Entomatical cards with their history into this board. Leaves .entomatical/ untouched.", "b-sec") : null,
+      button("Settings", then(() => send("settings")), "Where the command is, and the programs offered for a task with no agent", "b-sec", "gear"),
       button("Turn off in this folder", then(() => send("off")), "Stop showing and reading this folder’s board. Tasks and running sessions are left alone.", "b-ghost")),
     el("p", { className: "muted", textContent: "J / K move between titles. Shift + Left / Right changes lane. P peeks. N starts a task. / searches. Escape closes what is open." }));
   if (!eaDialog.open) eaDialog.showModal();
