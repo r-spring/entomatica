@@ -349,10 +349,41 @@ function splitCommand(line) {
   return parts;
 }
 
+let extensionRoot = __dirname;
+const BUNDLED_BINS = ['entomatica', 'entomatica-claude', 'entomatica-codex', 'entomatica-grok'];
+
+function bundledCliPath(base = extensionRoot, platform = process.platform, arch = process.arch) {
+  if (!base) return undefined;
+  const win = platform === 'win32';
+  const dir = path.join(base, 'bin', `${platform}-${arch}`);
+  const main = path.join(dir, win ? 'entomatica.exe' : 'entomatica');
+  const existsAsFile = (p) => {
+    try {
+      return fs.statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  };
+  if (!existsAsFile(main)) return undefined;
+  if (!win) {
+    for (const name of BUNDLED_BINS) {
+      const bin = path.join(dir, name);
+      if (existsAsFile(bin)) {
+        try {
+          if ((fs.statSync(bin).mode & 0o111) === 0) fs.chmodSync(bin, 0o755);
+        } catch {
+          // Read-only extension folder; caller surfaces spawn error if not executable.
+        }
+      }
+    }
+  }
+  return main;
+}
+
 function cliPath() {
   const chosen = String(vscode.workspace.getConfiguration('entomatica').get('path', '') || '').trim();
   if (chosen) return which(chosen);
-  return which('entomatica') || which(path.join(os.homedir(), '.cargo', 'bin', 'entomatica'));
+  return bundledCliPath() || which('entomatica') || which(path.join(os.homedir(), '.cargo', 'bin', 'entomatica'));
 }
 
 // The user's own Entomatica folder, found the way the command finds it. Never ~/.entomatical,
@@ -7780,6 +7811,7 @@ ${scripts}
 }
 
 function activate(context) {
+  extensionRoot = (context && context.extensionPath) || __dirname;
   const client = new Client(context);
   const command = (name, run) => vscode.commands.registerCommand('entomatica.' + name, run);
   context.subscriptions.push(
@@ -7934,4 +7966,4 @@ function deactivate() {
   return client ? client.cancelDictation() : undefined;
 }
 
-module.exports = { activate, deactivate, which, splitCommand, atLeast, taskList, checkList, noticeOf, transcriptOf, tabColumn, safeAttachName, decodeAttachment, runOfDetail, policyPrefArgs, ATTACH_MAX_BYTES };
+module.exports = { activate, deactivate, which, bundledCliPath, splitCommand, atLeast, taskList, checkList, noticeOf, transcriptOf, tabColumn, safeAttachName, decodeAttachment, runOfDetail, policyPrefArgs, ATTACH_MAX_BYTES };

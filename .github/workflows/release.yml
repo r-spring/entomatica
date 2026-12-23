@@ -79,18 +79,41 @@ jobs:
 
   build-vsix:
     name: Package entomatica.vsix on windows-latest
-    needs: [privacy]
-    # Packaged on Windows so recorder/build.js compiles bin/entomatica-rec.exe for Dictate.
+    needs: [privacy, build-binaries]
+    # Packaged on Windows so recorder/build.js compiles bin/entomatica-rec.exe for Dictate,
+    # with both windows-x64 and linux-x64 Rust binaries baked into clients/vscode/bin/<platform>-<arch>/.
     runs-on: windows-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Stage bundled Windows and Linux Rust binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dl = Join-Path (Get-Location) '.scratch/dl'
+          $winDir = 'clients/vscode/bin/win32-x64'
+          $linDir = 'clients/vscode/bin/linux-x64'
+          New-Item -ItemType Directory -Force -Path $dl, $winDir, $linDir | Out-Null
+          gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --name entomatica-windows-x64 --dir (Join-Path $dl 'win')
+          gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --name entomatica-linux-x64 --dir (Join-Path $dl 'lin')
+          Expand-Archive -LiteralPath (Join-Path $dl 'win/entomatica-windows-x64.zip') -DestinationPath (Join-Path $dl 'win-x') -Force
+          New-Item -ItemType Directory -Force -Path (Join-Path $dl 'lin-x') | Out-Null
+          tar -xzf (Join-Path $dl 'lin/entomatica-linux-x64.tar.gz') -C (Join-Path $dl 'lin-x')
+          foreach ($name in @('entomatica', 'entomatica-claude', 'entomatica-codex', 'entomatica-grok')) {
+            Copy-Item -LiteralPath (Join-Path $dl "win-x/$name.exe") -Destination $winDir -Force
+            Copy-Item -LiteralPath (Join-Path $dl "lin-x/$name") -Destination $linDir -Force
+          }
       - name: Package VS Code extension
         working-directory: clients/vscode
         run: npm run package
-      - name: Verify VSIX and Windows recorder
+      - name: Verify VSIX contains recorder and all bundled binaries
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -99,6 +122,22 @@ jobs:
           }
           if (-not (Test-Path -LiteralPath 'clients/vscode/entomatica.vsix')) {
             throw 'Missing clients/vscode/entomatica.vsix after packaging'
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path 'clients/vscode/entomatica.vsix').Path)
+          try {
+            $names = $zip.Entries | ForEach-Object { $_.FullName }
+            $expected = @('extension/bin/entomatica-rec.exe')
+            foreach ($name in @('entomatica', 'entomatica-claude', 'entomatica-codex', 'entomatica-grok')) {
+              $expected += "extension/bin/win32-x64/$name.exe"
+              $expected += "extension/bin/linux-x64/$name"
+            }
+            foreach ($want in $expected) {
+              if ($names -notcontains $want) { throw "VSIX missing bundled entry: $want" }
+            }
+            Write-Host "Verified $($expected.Count) bundled binaries inside entomatica.vsix"
+          } finally {
+            $zip.Dispose()
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
