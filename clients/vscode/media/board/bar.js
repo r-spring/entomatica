@@ -285,10 +285,13 @@ function eaPeek(t) {
   if (cardEl) { cardEl.tabIndex = -1; cardEl.focus(); }
 }
 // Whether this window can show the session of a task that asked something: its Focus or Open panel.
-const eaShowsQuestion = (m) => !!eaQuestion(m.t) && m.main.some((b) => b.dataset.cardAction === "show");
+const eaShowsQuestion = (m) => !!eaQuestion(m.t) && showsSession(m.t);
+// The setting entomatica.card.click: a click on a card brings up its session, unless it says "card".
+const clickShowsSession = () => state.cardClick !== "card";
 function eaPeekButton(m, compact) {
-  if (eaShowsQuestion(m)) return eaQuestionButton(m, compact);
-  const label = eaQuestion(m.t) ? "View question" : m.status === "review" ? "Inspect" : "Peek";
+  // Where a click on the card goes to its session already, the small eye stays Peek.
+  if (eaShowsQuestion(m) && !(compact && clickShowsSession())) return eaQuestionButton(m, compact);
+  const label = eaQuestion(m.t) && !eaShowsQuestion(m) ? "View question" : m.status === "review" ? "Inspect" : "Peek";
   const b = button(compact ? "" : label, (e) => { e.stopPropagation(); eaPeek(m.t); }, label + " without leaving the board (P)", !compact && eaQuestion(m.t) ? "b-pri" : "b-ghost", compact ? "eye" : undefined);
   b.classList.add("ea-peek"); b.dataset.focusKey = "peek:" + m.id; b.ariaLabel = label + " · " + m.title;
   return b;
@@ -297,8 +300,15 @@ function eaPeekButton(m, compact) {
 function eaQuestionButton(m, compact) {
   const b = button(compact ? "" : "Open question", (e) => { e.stopPropagation(); ea.seen.set(m.id, eaRevision(m.t)); send("show", { id: m.t.n, bottom: true }); },
     "Open the panel or terminal it runs in, at the bottom, to answer it", compact ? "b-ghost" : "b-pri", compact ? "eye" : undefined);
-  b.classList.add("ea-peek"); b.dataset.focusKey = "peek:" + m.id; b.ariaLabel = "Open question · " + m.title;
+  b.classList.add("ea-peek"); b.dataset.focusKey = "question:" + m.id; b.ariaLabel = "Open question · " + m.title;
   return b;
+}
+// A card's buttons: Peek, then its own. Open question already goes where Focus or Open panel would,
+// so a card that asked shows one of them, with Peek as an eye beside it.
+function eaCardButtons(m) {
+  const asks = eaShowsQuestion(m);
+  return [eaPeekButton(m, false), ...(asks && clickShowsSession() ? [eaPeekButton(m, true)] : []),
+    ...(asks ? m.main.filter((b) => b.dataset.cardAction !== "show") : m.main)];
 }
 const eaBadge = (m) => (eaChanged(m.t) ? el("span", { className: "ea-changed", textContent: "New", title: "Changed since you looked" }) : null);
 function eaJump(target) {
@@ -326,11 +336,12 @@ const openByClick = (id) => openCard(id, { toggle: !!LOOK_IMPLS[currentLook()]?.
 function activateCard(id) {
   const t = renderTasksById.get(id);
   if (!t) return;
-  if (state.cardClick === "card" || !showsSession(t)) { openByClick(id); return; }
+  if (!clickShowsSession() || !showsSession(t)) { openByClick(id); return; }
   // It has been looked at, so its New mark goes. Back is for cards read on the board, and stays as it is.
   ea.seen.set(t.id, eaRevision(t));
   saveBoardUi();
-  send("show", { id: t.n });
+  // One that asked is shown at its question, as Open question shows it.
+  send("show", { id: t.n, ...(eaQuestion(t) ? { bottom: true } : {}) });
   announce(`Showing the session of ${t.title}`);
   render();
 }

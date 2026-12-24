@@ -97,11 +97,12 @@ test('a click on a card brings up its session, or opens the card when the settin
   const bar = fs.readFileSync(here('media/board/bar.js'), 'utf8');
   const rule = card.match(/^const showsSession = .+$/m);
   const byClick = bar.match(/^const openByClick = .+$/m);
+  const clicks = bar.match(/^const clickShowsSession = .+$/m);
   const activate = bar.match(/^function activateCard\(id\) \{[\s\S]*?^\}/m);
-  assert.ok(rule && byClick && activate, 'showsSession, openByClick and activateCard present');
+  assert.ok(rule && clicks && byClick && activate, 'showsSession, openByClick and activateCard present');
 
   const tasks = [
-    { id: '1', n: 1, state: 'running', place: 'held', held: true },
+    { id: '1', n: 1, state: 'running', place: 'held', held: true, asks: 'Yes or no?' },
     { id: '2', n: 2, state: 'running', place: 'terminal' }, // its terminal is open in this window
     { id: '3', n: 3, state: 'running', place: 'panel', sessionId: 'abc' },
     { id: '4', n: 4, state: 'running', place: 'terminal' }, // in another window's terminal
@@ -114,13 +115,14 @@ test('a click on a card brings up its session, or opens the card when the settin
     state: {}, ea: { seen: new Map() }, LOOK_IMPLS: {}, currentLook: () => 'control',
     renderTasksById: new Map(tasks.map((t) => [t.id, t])), renderOwnSet: new Set(['2']),
     isRunning: (t) => t.state === 'running' || t.state === 'starting', eaRevision: () => 'r',
-    openCard: (id) => did.push(['card', id]), send: (type, { id }) => did.push([type, id]),
+    openCard: (id) => did.push(['card', id]), eaQuestion: (t) => t.asks || '',
+    send: (type, { id, bottom }) => did.push([type, bottom ? `${id} at the bottom` : id]),
     saveBoardUi() {}, announce() {}, render() {},
   });
-  vm.runInContext([rule[0], byClick[0], activate[0]].join('\n'), ctx);
+  vm.runInContext([rule[0], clicks[0], byClick[0], activate[0]].join('\n'), ctx);
   const click = () => { did.length = 0; for (const t of tasks) ctx.activateCard(t.id); return did.map(([what, id]) => `${what} ${id}`); };
 
-  assert.deepEqual(click(), ['show 1', 'show 2', 'show 3', 'card 4', 'card 5', 'card 6', 'card 7']);
+  assert.deepEqual(click(), ['show 1 at the bottom', 'show 2', 'show 3', 'card 4', 'card 5', 'card 6', 'card 7']);
   assert.deepEqual([...ctx.ea.seen.keys()], ['1', '2', '3'], 'a session brought up counts as looked at');
   ctx.state.cardClick = 'card';
   assert.deepEqual(click(), tasks.map((t) => `card ${t.id}`));

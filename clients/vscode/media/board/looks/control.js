@@ -352,7 +352,7 @@
   }
 
   // Peek opens the card on the board, where a click elsewhere on it brings up its session (bar.js).
-  const peekButton = (t, compact = false) => eaPeekButton({ t, id: t.id, status: columnOf(t), title: t.title }, compact);
+  const peekOf = (t, main) => ({ t, id: t.id, status: columnOf(t), title: t.title, main });
 
   function controlCardEl(t, { queuedDraggable = false } = {}) {
     const st = columnOf(t), info = STATUS_INFO[st] || STATUS_INFO.queued, key = providerKey(t);
@@ -375,7 +375,7 @@
         t.account ? el("span", { textContent: t.account }) : null,
         t.isolated ? el("span", { textContent: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." }) : null),
       line.text ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null,
-      el("div", { className: "cd-acts" }, peekButton(t), ...main, el("span", { className: "cd-acts-end" }, moreButton(t), stop)));
+      el("div", { className: "cd-acts" }, ...eaCardButtons(peekOf(t, main)), el("span", { className: "cd-acts-end" }, moreButton(t), stop)));
 
     if (draggable) {
       cardNode.draggable = true;
@@ -432,7 +432,7 @@
             el("span", { className: "cd-kid-title", textContent: k.title, title: k.title }),
             el("span", { className: "cd-kid-meta", textContent: modelName(k) || providerLabel(k) })),
           kperm === "bypass" ? el("span", { className: "cd-perm bypass", title: "Bypass permissions: skips all approval prompts." }, icon("shield")) : null,
-          peekButton(k, true), ...(kacts.main.slice(0, 1)), moreButton(k));
+          eaPeekButton(peekOf(k, kacts.main), true), ...(kacts.main.slice(0, 1)), moreButton(k));
       }));
 
     return el("article", {
@@ -451,7 +451,7 @@
         t.account ? el("span", { textContent: t.account }) : null),
       line.text ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null,
       el("div", { className: "cd-pod-bar" }, track, toggleBtn),
-      el("div", { className: "cd-acts" }, peekButton(t), ...main, el("span", { className: "cd-acts-end" }, moreButton(t), stop)),
+      el("div", { className: "cd-acts" }, ...eaCardButtons(peekOf(t, main)), el("span", { className: "cd-acts-end" }, moreButton(t), stop)),
       kidsBox);
   }
 
