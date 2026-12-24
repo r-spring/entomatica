@@ -1454,11 +1454,12 @@ function askRun(t, det) {
 // for this board). The text box stays what the form sends: the menu writes into it, and "Another…"
 // shows it for a name the list does not have. The effort menu offers the efforts the model picked
 // names, else what it always offered. Nothing is listed until the person clicks to, and the editor
-// asks first, since listing starts that agent's own program.
+// asks first, since listing starts that agent's own program. Where an empty model is not the
+// provider's default, `ownDefault` says what it is: { label, tip, is(choice) } (refine.js).
 const OTHER_MODEL = "\u0001other";
 const liveModelMenus = new Set();
 const listedModels = (provider) => (handing() && state.models && PROVIDER_NAMES[provider] ? state.models[provider] || { at: 0, choices: [] } : null);
-function modelMenu(providerOf, input, effort, keepEffort = "") {
+function modelMenu(providerOf, input, effort, keepEffort = "", ownDefault = null) {
   const pick = choose("Model", [], "Choose which AI model this agent uses. Leave on default to use the provider’s own default model.");
   pick.hidden = true;
   const note = el("span", {}), ask = Object.assign(button("", () => send("modelsSync", { provider: providerOf() })), { className: "link" });
@@ -1466,7 +1467,7 @@ function modelMenu(providerOf, input, effort, keepEffort = "") {
   const base = [...effort.options].map((o) => [o.value, o.textContent]);
   let other = false, sig = "";
   function fillEfforts(choices, value) {
-    const chosen = choices.find((c) => c.value === value) || (!value ? choices.find((c) => c.default) : null);
+    const chosen = choices.find((c) => c.value === value) || (!value ? choices.find(ownDefault ? ownDefault().is : (c) => c.default) : null);
     const items = chosen?.efforts?.length ? [base[0], ...chosen.efforts.map((e) => [e, EFFORT_NAMES[e] || e])] : base.slice();
     // A task's own effort stays a choice, so that saving it changes nothing it was not asked to.
     if (keepEffort && !items.some(([v]) => v === keepEffort)) items.push([keepEffort, `${EFFORT_NAMES[keepEffort] || keepEffort} · as it is`]);
@@ -1493,7 +1494,7 @@ function modelMenu(providerOf, input, effort, keepEffort = "") {
     }
     if (!choices.length) { pick.hidden = true; input.hidden = false; fillEfforts([], value); return; }
     const known = choices.some((c) => c.value === value), kept = value && !known && !other;
-    fillSelect(pick, [["", "The provider’s default", false, "Whatever its own program starts with"],
+    fillSelect(pick, [ownDefault ? ["", ownDefault().label, false, ownDefault().tip] : ["", "The provider’s default", false, "Whatever its own program starts with"],
       ...choices.map((c) => [c.value, c.label + (c.default ? " · the provider’s default" : "") + (c.hidden ? " · hidden by the provider" : ""), false, `Runs ${c.id || c.value}`]),
       ...(kept ? [[value, `${value} · as it is`, false, "Not in the list. It is passed on as it is."]] : []),
       [OTHER_MODEL, "Another…", false, "Type a model name the list does not have"]]);
@@ -1859,7 +1860,7 @@ function paintPromptNote() {
   promptNote.replaceChildren(
     el("span", { textContent: b.parts.length ? `${b.name} prompt written from your words, with:` : `${b.name} prompt written from your words. Nothing else was added.` }),
     ...b.parts.map((p) => chipEl(p.guess ? `${p.label} · found by words` : p.label, p.guess ? "warn" : "", p.guess ? "Found by matching words. It may not bear on this." : "Named in your words")),
-    guessed ? el("span", { textContent: guessed === b.parts.length ? "These were found by matching words and may not bear on it." : "Those marked were found by matching words and may not bear on it." }) : null);
+    ...(guessed ? [el("span", { textContent: guessed === b.parts.length ? "These were found by matching words and may not bear on it." : "Those marked were found by matching words and may not bear on it." })] : []));
 }
 promptBox.addEventListener("input", paintPromptNote);
 // A draft this view kept from before is offered to the other view at once (F229).

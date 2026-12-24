@@ -284,10 +284,20 @@ function eaPeek(t) {
   const cardEl = firstShown('.card[data-task="' + cssEsc(t.id) + '"]');
   if (cardEl) { cardEl.tabIndex = -1; cardEl.focus(); }
 }
+// Whether this window can show the session of a task that asked something: its Focus or Open panel.
+const eaShowsQuestion = (m) => !!eaQuestion(m.t) && m.main.some((b) => b.dataset.cardAction === "show");
 function eaPeekButton(m, compact) {
+  if (eaShowsQuestion(m)) return eaQuestionButton(m, compact);
   const label = eaQuestion(m.t) ? "View question" : m.status === "review" ? "Inspect" : "Peek";
   const b = button(compact ? "" : label, (e) => { e.stopPropagation(); eaPeek(m.t); }, label + " without leaving the board (P)", !compact && eaQuestion(m.t) ? "b-pri" : "b-ghost", compact ? "eye" : undefined);
   b.classList.add("ea-peek"); b.dataset.focusKey = "peek:" + m.id; b.ariaLabel = label + " · " + m.title;
+  return b;
+}
+// Open question goes to the session itself, at its newest line, where the question is answered.
+function eaQuestionButton(m, compact) {
+  const b = button(compact ? "" : "Open question", (e) => { e.stopPropagation(); ea.seen.set(m.id, eaRevision(m.t)); send("show", { id: m.t.n, bottom: true }); },
+    "Open the panel or terminal it runs in, at the bottom, to answer it", compact ? "b-ghost" : "b-pri", compact ? "eye" : undefined);
+  b.classList.add("ea-peek"); b.dataset.focusKey = "peek:" + m.id; b.ariaLabel = "Open question · " + m.title;
   return b;
 }
 const eaBadge = (m) => (eaChanged(m.t) ? el("span", { className: "ea-changed", textContent: "New", title: "Changed since you looked" }) : null);
