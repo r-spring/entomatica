@@ -613,7 +613,7 @@
         "entomatica.experimental.longHorizon": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "Experimental, for the LongHoriZen research tool. Adds **Long Horizon** to New task and optional **Finish \u00b7 Pass**, **Finish \u00b7 Miss**, and **Discard \u00b7 Miss** verdicts. Preview, **Queue question**, **Save local check**, and task attachments route directly through the native `entomatica horizon` command (no model is called), which emits anonymized receipts in `~/.longhorizen/outcomes`, ingests them into `~/.longhorizen/research.sqlite3`, and refreshes `~/.longhorizen/catalog-v1.json` in-process. Nothing leaves this PC, no session is started, and no prompt, title, path or address is written: only class labels, the question you type and numbers. Off: nothing of it shows or runs."
+          "markdownDescription": "Experimental integration with the separate LongHoriZen research repository (off by default; can be enabled per workspace). Shows a MetaLord-style **Long Horizon On/Off** toggle and algorithm inspector on the board, passively accumulates anonymized task lifecycle telemetry and metered outcomes under `~/.longhorizen/` when on, surfaces zero-LLM turn/retry control signals and shadow-mode routing insights, adds **Long Horizon** to New task, and offers optional **Pass / Miss** verdicts on Finish, Merge, and Discard. Never starts a session or calls any model automatically; no raw prompt, title, path, or email is written. Off: nothing shows or runs."
         },
         "entomatica.speech.provider": {
           "type": "string",

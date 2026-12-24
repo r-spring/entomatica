@@ -1145,6 +1145,7 @@ class Client {
     this.codexShown = '';
     // Long Horizon: latest status frame sent by `entomatica follow`.
     this.horizonStatus = undefined;
+    this.horizonAutoAttempted = new Set();
     // Scheduled starts (0.16.0): the one timer for the earliest schedule, the tasks whose take runs
     // now, and when each sign-in was last asked at a task's start or end.
     this.scheduleTimer = undefined;
@@ -1215,6 +1216,7 @@ class Client {
         // Long Horizon turned on or off: every page is told at once.
         if (event.affectsConfiguration('entomatica.' + HORIZON_SETTING)) {
           if (this.state) this.setState();
+          if (this.horizonOn()) this.horizonEnsureAuto();
         }
         if (POLICY_PREF_MAP.some(({ setting }) => event.affectsConfiguration('entomatica.' + setting))) {
           this.syncPolicyPrefs();
@@ -1518,6 +1520,7 @@ class Client {
     if (this.syncing) webview.postMessage({ type: 'usageBusy', busy: true });
     if (this.prompts) webview.postMessage({ type: 'prompts', prompts: this.prompts });
     if (this.models) webview.postMessage({ type: 'models', providers: this.models });
+    if (this.horizonStatus) webview.postMessage({ type: 'horizon', horizon: this.horizonStatus });
     for (const screen of this.screens.values()) webview.postMessage(screen);
     for (const detail of this.details.values()) webview.postMessage(detail);
     if (this.finishing.size) webview.postMessage({ type: 'finishing', active: Object.fromEntries(this.finishing) });
@@ -1710,6 +1713,9 @@ class Client {
         break;
       case 'horizon':
         this.horizonStatus = message.horizon && typeof message.horizon === 'object' ? message.horizon : undefined;
+        if (this.horizonOn() && this.horizonStatus && this.horizonStatus.auto === false && this.horizonStatus.auto_explicit === false) {
+          this.horizonEnsureAuto();
+        }
         break;
       case 'error':
         break;
@@ -2853,8 +2859,23 @@ class Client {
     if (answer === yes) await this.run(args, true);
   }
 
-  mergeTask(id) {
-    return this.confirmed(id, 'Merge the work of task', 'Its branch is merged into the branch the project folder has checked out. Nothing is pushed, and the task\u2019s folder and branch stay.', 'Merge', ['merge', String(id)]);
+  async mergeTask(id) {
+    const task = this.task(id);
+    if (!task || !this.awake()) return;
+    const detail = 'Its branch is merged into the branch the project folder has checked out. Nothing is pushed, and the task\u2019s folder and branch stay.';
+    if (!this.horizonOn()) {
+      return this.confirmed(id, 'Merge the work of task', detail, 'Merge', ['merge', String(id)]);
+    }
+    const answer = await vscode.window.showWarningMessage(
+      `Merge the work of task #${id} ${short(task.title)}?`,
+      { modal: true, detail },
+      'Merge \u00b7 Pass',
+      'Merge \u00b7 Miss',
+      'Merge',
+    );
+    if (answer === 'Merge \u00b7 Pass') await this.run(['merge', String(id), '--pass'], true);
+    else if (answer === 'Merge \u00b7 Miss') await this.run(['merge', String(id), '--miss'], true);
+    else if (answer === 'Merge') await this.run(['merge', String(id)], true);
   }
 
   async discardTask(id, verdict) {
@@ -6760,6 +6781,12 @@ class Client {
         return this.horizonLocal(message, webview);
       case 'longHorizonToggle':
         return this.horizonToggle(message);
+      case 'longHorizonInsights':
+        return this.horizonInsights(message, webview);
+      case 'longHorizonBackfill':
+        return this.horizonBackfill(webview);
+      case 'longHorizonAdvise':
+        return this.horizonAdvise(message, webview);
       case 'longHorizonResume':
         return this.horizonOn() ? vscode.env.clipboard.writeText(HORIZON_RESUME_CMD) : undefined;
       default:
@@ -7498,12 +7525,35 @@ class Client {
     }
   }
 
+  // Auto-enable passive accumulation once when a workspace turns on experimental.longHorizon and
+  // has never explicitly toggled horizon.auto off.
+  async horizonEnsureAuto() {
+    const root = this.root();
+    if (!root || !this.awake() || !this.horizonOn()) return;
+    if (this.horizonAutoAttempted.has(root)) return;
+    if (this.horizonStatus && (this.horizonStatus.auto === true || this.horizonStatus.auto_explicit === true)) return;
+    this.horizonAutoAttempted.add(root);
+    const out = await this.runQuiet(['horizon', 'toggle', '--on', '--json'], 15000);
+    if (!out.ok) return;
+    try {
+      const parsed = JSON.parse(out.stdout || '{}');
+      if (parsed && typeof parsed === 'object') {
+        this.horizonStatus = parsed;
+        this.post({ type: 'horizon', horizon: parsed });
+      }
+    } catch {
+      // Feed refresh will publish the updated status frame.
+    }
+  }
+
   // Toggle automatic outcome capture via `entomatica horizon toggle`.
   async horizonToggle(message = {}) {
     if (!this.awake()) return;
     const args = ['horizon', 'toggle'];
-    if (message.on === true) args.push('--on');
-    else if (message.on === false) args.push('--off');
+    const want = typeof message.on === 'boolean' ? message.on
+      : (typeof message.enabled === 'boolean' ? message.enabled : undefined);
+    if (want === true) args.push('--on');
+    else if (want === false) args.push('--off');
     args.push('--json');
     const out = await this.runQuiet(args, 15000);
     if (!out.ok) {
@@ -7520,6 +7570,67 @@ class Client {
       // Feed refresh will publish the updated status frame.
     }
     await this.changed();
+  }
+
+  // Fetch accumulated methodology insights & live control directives via `entomatica horizon insights`.
+  async horizonInsights(message = {}, webview) {
+    if (!this.horizonOn() || !this.awake()) return;
+    const args = ['horizon', 'insights'];
+    if (message.allProjects === true) args.push('--all-projects');
+    args.push('--json');
+    const out = await this.runQuiet(args, 20000);
+    if (!out.ok) {
+      webview.postMessage({ type: 'longHorizonInsights', ok: false, error: out.error || 'Could not load Long Horizon insights.' });
+      return;
+    }
+    try {
+      const data = JSON.parse(out.stdout || '{}');
+      if (data && data.status && typeof data.status === 'object') {
+        this.horizonStatus = data.status;
+        this.post({ type: 'horizon', horizon: data.status });
+      }
+      webview.postMessage({ type: 'longHorizonInsights', ok: true, data });
+    } catch {
+      webview.postMessage({ type: 'longHorizonInsights', ok: false, error: 'Invalid Long Horizon insights response.' });
+    }
+  }
+
+  // Idempotently backfill already-settled tasks on this board into passive telemetry.
+  async horizonBackfill(webview) {
+    if (!this.horizonOn() || !this.awake()) return;
+    const out = await this.runQuiet(['horizon', 'backfill', '--json'], 30000);
+    if (!out.ok) {
+      webview.postMessage({ type: 'longHorizonBackfilled', ok: false, error: out.error || 'Backfill failed.' });
+      return;
+    }
+    try {
+      const report = JSON.parse(out.stdout || '{}');
+      webview.postMessage({ type: 'longHorizonBackfilled', ok: true, report });
+      await this.horizonInsights({ allProjects: false }, webview);
+    } catch {
+      webview.postMessage({ type: 'longHorizonBackfilled', ok: false, error: 'Invalid backfill response.' });
+    }
+  }
+
+  // Compute deterministic shadow-mode routing & control advice for a draft or task.
+  async horizonAdvise(message = {}, webview) {
+    if (!this.horizonOn() || !this.awake()) return;
+    const requestId = typeof message.requestId === 'string' && HORIZON_ID.test(message.requestId) ? message.requestId : undefined;
+    const prompt = typeof message.prompt === 'string' && message.prompt.length <= PROMPT_LIMIT ? message.prompt : '';
+    const taskId = positive(message.taskId);
+    if (!requestId || (!prompt.trim() && !taskId)) return;
+    try {
+      const selArgs = this.horizonSelectionArg(message.selection);
+      const out = taskId
+        ? await this.runQuiet(['horizon', 'advise', '--task', String(taskId), ...selArgs, '--json'], 15000)
+        : await this.withFile('horizon-prompt', prompt, (file) =>
+            this.runQuiet(['horizon', 'advise', '--prompt-file', file, ...selArgs, '--json'], 15000));
+      if (!out.ok) throw new Error(out.error || 'horizon advise failed');
+      const advice = JSON.parse(out.stdout || '{}');
+      webview.postMessage({ type: 'longHorizonAdvice', requestId, ok: true, advice });
+    } catch (err) {
+      webview.postMessage({ type: 'longHorizonAdvice', requestId, ok: false, error: reason(err) });
+    }
   }
 
   // Attach validated Long Horizon metadata to a newly queued task via `entomatica horizon attach`.

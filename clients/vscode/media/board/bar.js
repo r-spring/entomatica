@@ -55,13 +55,14 @@ eaSearch.title = "Search cards by title, prompt text, or task number (shortcut: 
 const eaSettings = iconButton("Settings", "gear", () => send("openSettingsMenu"));
 eaSettings.title = "Open VS Code settings for Entomatica, dictation, terminals, and usage tracking.";
 const eaChatBtn = typeof chatBoardTopControl === "function" ? chatBoardTopControl() : null;
+const eaHorizonBtn = typeof horizonTopControl === "function" ? horizonTopControl() : null;
 // The bell (notifications.js, F225) and the Pull Requests list (pr.js, F199).
 const eaNotifBtn = typeof notifBoardTopControl === "function" ? notifBoardTopControl() : null;
 const eaPrs = iconButton("Pull requests", "branch", () => { if (typeof BoardPr === "object" && BoardPr.openList) BoardPr.openList(); });
 eaPrs.title = "View open and recent pull requests on this project’s remote. Nothing is pushed or opened until you choose to.";
 const eaBarSp = el("span", { className: "sp" });
 const eaBar = el("div", { className: "vs ea-bar", role: "region", ariaLabel: "Entomatica" },
-  Entomatica.logo(), el("strong", { textContent: "Entomatica" }), eaBack, eaCounts, eaSnoozed, eaUndo, eaBarSp, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaLayout, eaControls, eaSettings, eaPalette);
+  Entomatica.logo(), el("strong", { textContent: "Entomatica" }), eaBack, eaCounts, eaSnoozed, eaUndo, eaBarSp, eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaLayout, eaControls, eaSettings, eaPalette);
 const classicTools = el("span", { className: "classic-tools" });
 let classicPlaced = null;
 function placeHeaderTools(classic) {
@@ -71,7 +72,7 @@ function placeHeaderTools(classic) {
     return;
   }
   const target = classic ? (currentLook() === "inbox" && currentMode() === "wide" ? usageRail : usageStrip) : eaBar;
-  const tools = [eaBack, eaSnoozed, eaUndo, eaNotifBtn, eaChatBtn, eaPrs, eaControls].filter(Boolean);
+  const tools = [eaBack, eaSnoozed, eaUndo, eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaControls].filter(Boolean);
   const intact = classic ? (classicTools.parentNode === target && tools.every((n) => n.parentNode === classicTools)) : tools.every((n) => n.parentNode === eaBar);
   if (classicPlaced === target && intact) return;
   classicPlaced = target;
@@ -81,7 +82,7 @@ function placeHeaderTools(classic) {
   } else {
     classicTools.remove();
     eaBar.replaceChildren(Entomatica.logo(), el("strong", { textContent: "Entomatica" }), eaBack, eaCounts, eaSnoozed, eaUndo, eaBarSp,
-      ...[eaNotifBtn, eaChatBtn, eaPrs].filter(Boolean), eaSearch, eaLayout, eaControls, eaSettings, eaPalette);
+      ...[eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs].filter(Boolean), eaSearch, eaLayout, eaControls, eaSettings, eaPalette);
   }
 }
 boardRoot.before(eaBar);

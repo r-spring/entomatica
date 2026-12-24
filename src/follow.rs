@@ -506,7 +506,7 @@ fn run<W: Write>(
 
     let mut sent_prefs = None;
     prefs(db, feed, &mut sent_prefs)?;
-    let mut horizon_stamp = crate::horizon::catalog_stamp();
+    let mut horizon_stamp = crate::horizon::feed_stamp(db);
     let mut sent_horizon = None;
     horizon(db, feed, &mut sent_horizon)?;
 
@@ -635,7 +635,7 @@ fn run<W: Write>(
                 noted(feed, &mut sent_limits)?;
                 used(feed, &mut sent_usage)?;
             }
-            let now = crate::horizon::catalog_stamp();
+            let now = crate::horizon::feed_stamp(db);
             if now != horizon_stamp {
                 horizon_stamp = now;
                 horizon(db, feed, &mut sent_horizon)?;
