@@ -241,7 +241,8 @@ Sessions
 Models
   models [--provider P] [--json]
                                What each provider's own program listed when it was last asked:
-                               each choice a menu offers, the id it runs, and its efforts
+                               each choice a menu offers, the id it runs, and its efforts. With
+                               --json also its permissions, in its own names
   models sync [--provider P] [--account A]
                                Ask the providers' own programs now and keep what they list. No
                                prompt is sent and no model is called. A task's short model name

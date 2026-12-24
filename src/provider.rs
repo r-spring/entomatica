@@ -7,8 +7,9 @@
 //! Changed: plans direct CLI invocations without hidden processes, writes per-session Claude
 //! `--settings` (including `ENTOMATICA_BYPASS_GUARD` and sub-agent hooks via
 //! `subagent_hooks::write_scoped_settings`), supports optional WSL Codex launches, escapes Codex
-//! `-c` TOML strings, and falls back to `("on-request", "read-only")` on unknown `codex_limits`
-//! permission words.
+//! `-c` TOML strings, and falls back to on-request and read-only on unknown `codex_limits`
+//! permission words. Also says who reviews a Codex approval, and names each provider's permissions
+//! as that provider does.
 use crate::board::{Board, Task};
 use crate::session::plain;
 use crate::{home, models, program};
@@ -263,15 +264,60 @@ pub fn claude_permission(word: &str) -> Result<Option<&'static str>> {
 }
 
 /// What a board permission word means to Codex, in a terminal and in its panel alike: the
-/// approval policy and the sandbox. None leaves Codex's own settings alone.
-pub fn codex_limits(word: &str) -> Option<(&'static str, &'static str)> {
+/// approval policy, the sandbox, and who reviews an approval. The reviewer is always said, since
+/// Codex may otherwise start on its automatic one. None leaves Codex's own settings alone.
+pub fn codex_limits(word: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match word {
         "" => None,
-        "ask" | "plan" => Some(("on-request", "read-only")),
-        "edits" | "auto" => Some(("on-request", "workspace-write")),
-        "bypass" => Some(("never", "danger-full-access")),
-        _ => Some(("on-request", "read-only")),
+        "edits" => Some(("on-request", "workspace-write", "user")),
+        "auto" => Some(("on-request", "workspace-write", "auto_review")),
+        "bypass" => Some(("never", "danger-full-access", "user")),
+        _ => Some(("on-request", "read-only", "user")),
     }
+}
+
+/// The permissions a provider offers, in its own names: the board's word, the name, and what it
+/// does. There is one for each different thing a session can be started with, so Codex has no
+/// Plan (it would start as Read only does), and Antigravity no word for its standard mode, which
+/// is what it starts in when told nothing. Read on 2026-12-24 from Claude Code 2.1.358 and its
+/// panel's mode menu, Codex 0.177.4 and its panel's permissions menu, Grok 1.0.116 and its user
+/// guide, and `agy` 1.6.4.
+pub fn permissions(provider: &str) -> &'static [(&'static str, &'static str, &'static str)] {
+    match provider {
+        "claude" => &[
+            ("ask", "Manual", "Asks before edits and most commands"),
+            ("edits", "Accept edits", "Edits and deletes project files without asking"),
+            ("plan", "Plan", "Explores and presents a plan before editing"),
+            ("auto", "Auto", "Runs what it judges lower-risk, blocks the rest, rarely asks"),
+            ("bypass", "Bypass permissions", "Runs even dangerous commands without asking"),
+        ],
+        "codex" => &[
+            ("ask", "Read only", "Reads files, and asks before it changes anything"),
+            ("edits", "Ask for approval", "Works in its folder, and asks to edit external files and use the internet"),
+            ("auto", "Approve for me", "Works in its folder. Codex reviews approvals itself, and only asks for actions detected as potentially unsafe"),
+            ("bypass", "Full access", "Unrestricted access to the internet and any file on your computer"),
+        ],
+        "grok" => &[
+            ("ask", "Ask", "Asks before each edit and command. Reading runs without asking"),
+            ("edits", "Accept edits", "Edits files without asking, and asks before commands"),
+            ("plan", "Plan", "Plans first, and edits only its plan file"),
+            ("auto", "Auto-review", "Runs work its safety check allows. Other calls are blocked or brought to you"),
+            ("bypass", "Always-approve", "Runs tool calls without asking"),
+        ],
+        "antigravity" => &[
+            ("edits", "Accept edits", "Approves file edits, and asks before commands"),
+            ("plan", "Plan", "Researches and plans without making changes"),
+            ("auto", "Auto", "Approves edits and safe commands, and asks before irreversible actions"),
+            ("bypass", "Skip permissions", "Approves every tool request without asking"),
+        ],
+        _ => &[],
+    }
+}
+
+/// Whether a provider's own panel starts on the task's permission. Antigravity's and Grok's use
+/// the mode picked in the panel.
+pub fn panel_takes_permission(provider: &str) -> bool {
+    matches!(provider, "claude" | "codex")
 }
 
 // Escape a value for inclusion inside a TOML basic string ("...").
@@ -476,8 +522,9 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
                     format!("model_reasoning_effort=\"{}\"", toml_escaped(&task.effort)),
                 ]);
             }
-            if let Some((approval, sandbox)) = codex_limits(&task.permission) {
+            if let Some((approval, sandbox, reviewer)) = codex_limits(&task.permission) {
                 args.extend(["-a".into(), approval.into(), "-s".into(), sandbox.into()]);
+                args.extend(["-c".into(), format!("approvals_reviewer=\"{reviewer}\"")]);
             }
             // One fixed line for every task, so that Codex asks the user to trust it once. The
             // task is named by the session's environment, not by the line. Codex in WSL calls
