@@ -215,7 +215,7 @@
     recipeBarSlot.replaceChildren(
       el("span", { className: "cmp-recipes-label", textContent: "Recipes:" }),
       ...recipes.map((r) => recipePillEl(r, { editable: true, onDelete: remove })),
-      saveBox, resetBtn,
+      saveBox, ...(resetBtn ? [resetBtn] : []),
     );
   }
 

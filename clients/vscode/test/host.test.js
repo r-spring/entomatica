@@ -2110,21 +2110,14 @@ test('Refine draft runs refine in a terminal as picked, reads its result only af
   assert.deepEqual(page.last('refineFailed'), { type: 'refineFailed', id: 'r1', why: 'It ended with exit code 1.' });
   assert.deepEqual(fs.readdirSync(folder), []);
 
-  // Refine draft with…: Codex, its default sign-in, a model and an effort, kept as ui.refine-with.
-  s.client.models = { codex: { at: 1, choices: [{ value: 'gpt-6.2-sol', id: 'gpt-6.2-sol', label: 'GPT 6.2 Sol', efforts: ['medium', 'high'], default: true }] } };
-  s.answers.push(
-    (items) => items.find((i) => i.value === 'codex'),
-    (items) => items[0],
-    (items) => items.find((i) => i.value === 'gpt-6.2-sol'),
-    (items) => items.find((i) => i.value === 'high'),
-  );
-  await page.tell({ type: 'refine', id: 'r2', draft: 'Rename it', with: true });
-  await s.client.prefs_;
+  // Whoever the button's arrow picked: Codex, a sign-in, a model and an effort, passed on as named,
+  // with nothing asked in the editor.
+  const pick = { provider: 'codex', account: 'work', model: 'gpt-6.2-sol', effort: 'high' };
+  await page.tell({ type: 'refine', id: 'r2', draft: 'Rename it', pick });
   r = round(1);
-  assert.deepEqual(r.args, ['--project', s.root, 'refine', '--draft-file', r.draft, '--result-file', r.result, '--provider', 'codex', '--model', 'gpt-6.2-sol', '--effort', 'high', '--pause']);
+  assert.deepEqual(r.args, ['--project', s.root, 'refine', '--draft-file', r.draft, '--result-file', r.result, '--provider', 'codex', '--account', 'work', '--model', 'gpt-6.2-sol', '--effort', 'high', '--pause']);
   assert.notEqual(r.result, round(0).result);
-  const pick = { provider: 'codex', account: '', model: 'gpt-6.2-sol', effort: 'high' };
-  assert.deepEqual(JSON.parse(s.fake.kept.prefs['ui.refine-with']), pick);
+  assert.deepEqual(page.last('refining'), { type: 'refining', id: 'r2', words: 'Codex, on work, gpt-6.2-sol, high effort' });
   // Questions come back after a 0, to this view, with who was asked.
   const questions = [
     { question: 'Keep /settings working?', reason: 'Bookmarks link to it.', suggested: 'Yes, with a redirect.' },
@@ -2138,7 +2131,7 @@ test('Refine draft runs refine in a terminal as picked, reads its result only af
   const answers = [{ question: questions[0].question, answer: 'Yes, with a permanent redirect.' }, { question: questions[1].question, answer: '' }];
   await page.tell({ type: 'refine', id: 'r3', draft: 'Rename it', answers, pick });
   r = round(2);
-  assert.deepEqual(r.args, ['--project', s.root, 'refine', '--draft-file', r.draft, '--answers-file', r.answers, '--result-file', r.result, '--provider', 'codex', '--model', 'gpt-6.2-sol', '--effort', 'high', '--pause']);
+  assert.deepEqual(r.args, ['--project', s.root, 'refine', '--draft-file', r.draft, '--answers-file', r.answers, '--result-file', r.result, '--provider', 'codex', '--account', 'work', '--model', 'gpt-6.2-sol', '--effort', 'high', '--pause']);
   const seen = command(2, 0, { kind: 'revision', revision: 'Rename the settings page to Preferences.', questions: [], assumptions: ['Only the nav links to it.'], mode: 'draft' });
   assert.deepEqual(seen, { draft: 'Rename it', answers });
   assert.deepEqual(page.last('refined'), { type: 'refined', id: 'r3', kind: 'revision', revision: 'Rename the settings page to Preferences.', questions: [], assumptions: ['Only the nav links to it.'], mode: 'draft', pick });
@@ -2153,7 +2146,7 @@ test('Refine draft runs refine in a terminal as picked, reads its result only af
 
   // With 0.11.1: no terminal, and the editor says what it needs.
   s.client.command = '0.11.1';
-  await page.tell({ type: 'refine', id: 'r5', draft: 'Rename it', with: true });
+  await page.tell({ type: 'refine', id: 'r5', draft: 'Rename it', pick });
   assert.equal(s.terminals.length, 4);
   assert.ok(s.shown.info.some((text) => /Refine draft needs the entomatica command 0\.12\.0/.test(text)));
 });

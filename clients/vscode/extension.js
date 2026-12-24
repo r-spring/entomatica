@@ -3554,57 +3554,17 @@ class Client {
     vscode.window.showInformationMessage(`Entomatica: copied the folder of #${id}: ${folder}`);
   }
 
-  // Shared sign-in/model/effort pick helpers used by Refine draft with….
-
-  // The sign-ins a title can be asked on, by name: one at a limit is marked and listed last. The
-  // default is the task's own sign-in for a task of that provider, else the provider's own.
-  titleSignIns(provider, task) {
-    const items = [{ label: 'Its default', description: task.provider === provider ? 'the task\u2019s own sign-in' : `${PROVIDERS[provider]}\u2019s own sign-in`, value: '' }];
-    const rows = Array.isArray(this.usage) ? this.usage.filter((r) => r && r.provider === provider) : undefined;
-    if (rows) {
-      const listed = rows
-        .map((r) => {
-          const name = r.default !== true && Array.isArray(r.accounts) && typeof r.accounts[0] === 'string' ? r.accounts[0] : '';
-          if (!name || !ACCOUNT_NAME.test(name)) return undefined;
-          const limited = signInLimited(r, this.limits);
-          const who = typeof r.email === 'string' && r.email ? r.email : '';
-          return { label: name, description: [who, limited ? 'at a limit' : ''].filter(Boolean).join(' \u00b7 '), value: name, limited };
-        })
-        .filter(Boolean);
-      items.push(...listed.filter((i) => !i.limited), ...listed.filter((i) => i.limited));
-    } else {
-      for (const a of this.accounts) if (a && a.provider === provider && typeof a.name === 'string' && ACCOUNT_NAME.test(a.name)) items.push({ label: a.name, value: a.name });
-    }
-    return items;
-  }
-
-  // The last choice kept for this board, or nothing when it no longer fits: a sign-in that has gone
-  // goes back to the default. Refine draft with… keeps its own, as ui.refine-with.
-  titlePickKept(key = 'ui.title-with') {
-    let kept;
-    try {
-      kept = JSON.parse(this.prefs[key] || 'null');
-    } catch {
-      kept = undefined;
-    }
-    return this.helperPickOf(kept);
-  }
-
-  // A pick of who is asked, made safe to use, or nothing.
+  // A pick of who refines a draft, made safe to use, or nothing. The sign-in goes as it was named: the
+  // command refuses one it does not have, and no other is asked in its place.
   helperPickOf(kept) {
     if (!kept || typeof kept !== 'object' || (kept.provider !== 'claude' && kept.provider !== 'codex')) return undefined;
     const text = (value, test) => (typeof value === 'string' && value && test.test(value) ? value : '');
-    const pick = {
+    return {
       provider: kept.provider,
       account: text(kept.account, ACCOUNT_NAME),
       model: text(kept.model, /^(?!-)[^\s]{1,200}$/),
       effort: text(kept.effort, /^[a-z0-9_-]{1,20}$/i),
     };
-    const known = Array.isArray(this.usage)
-      ? this.usage.some((r) => r && r.provider === pick.provider && Array.isArray(r.accounts) && r.accounts.includes(pick.account))
-      : this.accounts.some((a) => a && a.provider === pick.provider && a.name === pick.account);
-    if (pick.account && !known) pick.account = '';
-    return pick;
   }
 
   // ---- Refine draft ----------------------------------------------------------------------------
@@ -3618,8 +3578,8 @@ class Client {
   // Adapted from the original app's Refine draft (media/board/helpers.js,
   // requestRefinement and refinementSection; docs/parity/FEATURES.md F19, F20, F59 and F107;
   // r-spring/entomatical development/entomatica at 1a7e7f0, GNU GPL v3). Changed: the command makes
-  // the call in a terminal, where the original's extension made it in an editor tab; Refine draft
-  // with… picks who is asked as Generate title with… does, and keeps the pick as ui.refine-with.
+  // the call in a terminal, where the original's extension made it in an editor tab; the arrow on
+  // Refine draft picks who is asked, in the page, which keeps the pick as ui.refine-with (refine.js).
   refineFolder() {
     return path.join((this.context.storageUri || this.context.globalStorageUri).fsPath, 'refine');
   }
@@ -3641,13 +3601,9 @@ class Client {
       answers = refineAnswersOf(message.answers);
       if (!answers) return say('The answers could not be sent: at most three, and at most 8,000 characters in all.');
     }
-    // A second round asks whoever the first asked. A first round asks the command's default, unless
-    // Refine draft with… was chosen.
-    let pick = answers ? this.helperPickOf(message.pick) : undefined;
-    if (!answers && message.with === true) {
-      pick = await this.chooseRefinePick();
-      if (!pick) return;
-    }
+    // Whoever the form named beside the button, and in a second round whoever the first asked. With
+    // none named, the command's default.
+    const pick = this.helperPickOf(message.pick);
     const root = this.root();
     const cli = cliPath();
     if (!root || !cli) return;
@@ -3703,51 +3659,6 @@ class Client {
     if ([...this.sinks].some((sink) => sink.webview === round.webview)) round.webview.postMessage(message);
     else if (this.sinks.size) this.post(message);
     else this.refineHeld = [...this.refineHeld, message].slice(-5);
-  }
-
-  // Refine draft with…: Claude or Codex, the sign-in, the model and the effort, in quick picks.
-  async chooseRefinePick() {
-    const asked = { title: 'Refine draft with\u2026' };
-    const last = this.titlePickKept('ui.refine-with');
-    if (last) {
-      const again = await vscode.window.showQuickPick(
-        [
-          { label: 'Same as last time', description: this.refinePickWords(last), keep: true },
-          { label: 'Choose again\u2026', description: 'Provider, sign-in, model and effort' },
-        ],
-        asked,
-      );
-      if (!again) return undefined;
-      if (again.keep) return last;
-    }
-    const provider = await vscode.window.showQuickPick(
-      [
-        { label: 'Claude', description: 'fable at max effort unless you choose otherwise', value: 'claude' },
-        { label: 'Codex', description: 'the newest Astra model Codex listed, at its highest effort, unless you choose otherwise', value: 'codex' },
-      ],
-      { ...asked, placeHolder: 'Who is asked' },
-    );
-    if (!provider) return undefined;
-    const account = await vscode.window.showQuickPick(this.titleSignIns(provider.value, {}), { ...asked, placeHolder: 'On which sign-in' });
-    if (!account) return undefined;
-    const choices = (this.models && this.models[provider.value] && this.models[provider.value].choices) || [];
-    const modelItems = [{ label: 'Its default', description: provider.value === 'claude' ? 'fable' : 'the newest Astra model Codex listed', value: '' }];
-    // Never a name that would read as a flag.
-    for (const c of choices) {
-      if (c.value.startsWith('-') || /\s/.test(c.value)) continue;
-      modelItems.push({ label: c.label, description: [c.value !== c.label ? c.value : '', c.hidden ? 'not offered by default' : ''].filter(Boolean).join(' \u00b7 '), value: c.value, choice: c });
-    }
-    const model = await vscode.window.showQuickPick(modelItems, { ...asked, placeHolder: choices.length ? 'Which model' : 'Which model (List its models on New task fills this list)' });
-    if (!model) return undefined;
-    const efforts = (model.choice ? model.choice.efforts : [...new Set(choices.flatMap((c) => c.efforts))]).filter((e) => !e.startsWith('-'));
-    const effort = await vscode.window.showQuickPick(
-      [{ label: 'Its default', description: provider.value === 'claude' ? 'max' : 'the highest listed for the model', value: '' }, ...efforts.map((e) => ({ label: e, value: e }))],
-      { ...asked, placeHolder: 'At what effort' },
-    );
-    if (!effort) return undefined;
-    const pick = { provider: provider.value, account: account.value, model: model.value, effort: effort.value };
-    this.savePref('ui.refine-with', JSON.stringify(pick));
-    return pick;
   }
 
   // Who a round asks, in words: the command's default when nothing was picked.

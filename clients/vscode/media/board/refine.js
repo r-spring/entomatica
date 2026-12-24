@@ -10,21 +10,92 @@
 // requestRefinement, refinementSection and their words, and helpers.css; docs/parity/FEATURES.md
 // F19, F20, F59 and F107; Robert's own Entomatical board, r-spring/entomatical development/entomatica
 // at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file). Changed: it
-// runs in a terminal by the command, so the form says where and waits for it to end; Refine draft
-// with… picks who is asked in the editor; a suggested answer has a button that puts it back; there
+// runs in a terminal by the command, so the form says where and waits for it to end; the arrow on the
+// button picks who is asked; a suggested answer has a button that puts it back; there
 // is no Show changes, Show progress or Cancel (Ctrl+C in its terminal ends it); the words are
 // shorter.
 const REFINE_SINCE = "0.12.0";
 const refineTaken = (r) => (r && typeof r === "object" && typeof r.id === "string" ? r : null);
 let refinement = refineTaken(savedDrafts.refine), refineAsked = null;
-const refineButton = button("Refine draft", () => askRefine(false),
-  "Ask Claude’s most capable model, fable, at max effort, to make this draft clearer. Its allowance is scarce, and each refinement uses it. It runs in a terminal you can watch, may ask up to three questions or say the draft is already clear, and changes nothing until you apply it.",
-  "b-sec", "sparkle");
-const refineWithButton = button("Refine draft with…", () => askRefine(true),
-  "Choose who is asked: Claude or Codex, the sign-in, the model and the effort. The board remembers your choice. It runs in a terminal you can watch.", "b-sec");
+const refineButton = button("Refine draft", () => askRefine(), "", "b-sec", "sparkle");
+const refineArrow = button("", () => openRefineWith(refineWith.hidden),
+  "Choose the agent, model, effort and account Refine draft asks. The board remembers your choice.", "b-sec", "down");
+refineArrow.classList.add("split-arrow");
+attrs(refineArrow, { "aria-label": "Choose who refines the draft", "aria-expanded": "false", "aria-controls": "refine-with" });
+
+// Who is asked. The arrow opens these choices under the button, and the button asks whoever they
+// name, which is said beside it. Kept for the board as ui.refine-with. An empty model or effort is
+// the command's own default for a refinement (src/refine.rs), not the provider's.
+const REFINERS = AGENT_PROVIDERS.filter(([p]) => p === "claude" || p === "codex");
+const REFINE_OWN = {
+  claude: { model: "Fable", effort: "Max", label: "Default · Fable", tip: "Claude’s most capable model. Its allowance is scarce.", is: (c) => /fable/i.test(c.id || c.value) },
+  codex: { model: "newest Astra", effort: "highest effort", label: "Default · newest Astra", tip: "The newest Astra model Codex listed", is: (c) => !c.hidden && /astra/i.test(c.id || c.value) },
+};
+const refineProvider = choose("Agent", REFINERS, "Which agent refines the draft.");
+const refineModel = el("input", { type: "text", className: "cmp-model", ariaLabel: "Model", title: "Type a model name, or leave blank for the default.", attr: { list: "refine-models" } });
+const refineModelList = el("datalist", { id: "refine-models" });
+const refineEffort = choose("Effort", [["", "Default · highest"], ...Object.entries(EFFORT_NAMES)], "How hard the model thinks about the draft. Higher effort takes longer and uses more of the allowance.");
+const refineAccount = choose("Account", [["", "Default account"]], "Which signed-in account refines the draft. Its allowance is used.");
+const [refineRoom, refineLimit] = signInHintEls();
+const refineMenu = modelMenu(() => refineProvider.value, refineModel, refineEffort, "", () => REFINE_OWN[refineProvider.value]);
+refineMenu.pick.title = "Which model refines the draft.";
+const refineWith = el("div", { id: "refine-with", className: "refine-with", role: "group", ariaLabel: "Who refines the draft", hidden: true },
+  el("div", { className: "cmp-grid" }, field("Agent", refineProvider), field("Model", refineMenu.pick, refineModel, refineModelList), field("Effort", refineEffort),
+    field("Account", refineAccount, refineRoom, refineLimit)), refineMenu.line);
+const refineWho = el("span", { className: "muted" });
 const refineOut = el("div", { className: "refine-out", hidden: true });
 const refineBox = el("section", { className: "refine", ariaLabel: "Refine draft", hidden: true },
-  el("div", { className: "row" }, refineButton, refineWithButton), refineOut);
+  el("div", { className: "row" }, el("span", { className: "split" }, refineButton, refineArrow), refineWho, refineWith), refineOut);
+
+// The choice kept for the board, made safe to use. A sign-in that has gone gives way to the default.
+function refineChoice() {
+  const kept = boardPref("refine-with", null), text = (v, test) => (typeof v === "string" && test.test(v) ? v : "");
+  if (!kept || !REFINERS.some(([p]) => p === kept.provider)) return { provider: "claude", account: "", model: "", effort: "" };
+  return { provider: kept.provider, account: (state.accounts || []).some((a) => a.provider === kept.provider && a.name === kept.account) ? kept.account : "",
+    model: text(kept.model, /^(?!-)\S{1,200}$/), effort: text(kept.effort, /^[a-z0-9_-]{1,20}$/i) };
+}
+let refineWithSig = "", refineFilling = false;
+function paintRefineWith() {
+  const c = refineChoice(), own = REFINE_OWN[c.provider];
+  const names = (state.accounts || []).filter((a) => a.provider === c.provider).map((a) => a.name);
+  const sig = JSON.stringify([c, names, modelsRev, usageOn() ? [state.usage, state.limits, Math.floor(Date.now() / 60_000)] : null]);
+  if (sig === refineWithSig) return;
+  refineWithSig = sig;
+  // Filling the boxes changes nothing that is kept.
+  refineFilling = true;
+  refineProvider.value = c.provider;
+  if (document.activeElement !== refineModel) refineModel.value = c.model;
+  refineModel.placeholder = own.label;
+  refineModelList.replaceChildren(...MODEL_HINTS[c.provider].map((value) => el("option", { value })));
+  refineMenu.sync();
+  if (c.effort && ![...refineEffort.options].some((o) => o.value === c.effort)) refineEffort.append(el("option", { value: c.effort, textContent: `${c.effort} · as it is` }));
+  refineEffort.value = c.effort;
+  fillSelect(refineAccount, usageOn() ? signInChoices(c.provider) : [["", "Default account"], ...names.map((n) => [n, n])]);
+  refineAccount.value = c.account;
+  paintSignInHints(c.provider, c.account, refineRoom, refineLimit);
+  refineFilling = false;
+  const who = [PROVIDER_NAMES[c.provider], c.model ? modelName(c) : own.model, c.effort ? EFFORT_NAMES[c.effort] || c.effort : own.effort, choiceLabel(c.account)].join(" · ");
+  setText(refineWho, who);
+  refineButton.title = `Ask ${who} to make this draft clearer. Each refinement uses that account’s allowance. It runs in a terminal you can watch, may ask up to three questions or say the draft is already clear, and changes nothing until you apply it.`;
+}
+function keepRefineWith() {
+  if (refineFilling) return;
+  const next = { provider: refineProvider.value, account: refineAccount.value, model: refineModel.value.trim(), effort: refineEffort.value };
+  if (JSON.stringify(next) !== JSON.stringify(refineChoice())) saveBoardPref("refine-with", next);
+  // Drawn again even when nothing kept changed, so that a name that cannot be used does not stay.
+  refineWithSig = "";
+  paintRefineWith();
+}
+// A model, an effort and a sign-in are one agent's own.
+refineProvider.addEventListener("change", () => { refineModel.value = refineEffort.value = refineAccount.value = ""; keepRefineWith(); });
+for (const box of [refineMenu.pick, refineModel, refineEffort, refineAccount]) box.addEventListener("change", keepRefineWith);
+function openRefineWith(open) {
+  refineWith.hidden = !open;
+  setAttr(refineArrow, "aria-expanded", String(open));
+}
+document.addEventListener("pointerdown", (e) => { if (!refineWith.hidden && !refineWith.contains(e.target) && !refineArrow.contains(e.target)) openRefineWith(false); }, true);
+// Escape closes the choices, not the form behind them.
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !refineWith.hidden) { e.preventDefault(); e.stopPropagation(); openRefineWith(false); refineArrow.focus(); } }, true);
 // Under the prompt's frame, outside it: the frame's own rules are for its small tools.
 promptNote.closest(".cmp-box").after(refineBox);
 
@@ -35,17 +106,19 @@ function setRefinement(next) { refinement = next; saveRefinement(); paintRefine(
 function syncRefine() {
   const shown = commandAtLeast(REFINE_SINCE);
   if (refineBox.hidden === shown) refineBox.hidden = !shown;
+  if (shown) paintRefineWith();
 }
 // Gone with the task it was for.
 function dropRefinement() { refineAsked = null; if (refinement) setRefinement(null); }
 
-function askRefine(withPick) {
+function askRefine() {
   if (refinement?.pending) return;
+  openRefineWith(false);
   const draft = promptBox.value;
   if (!draft.trim()) { setRefinement({ id: "", note: "Write a draft first." }); promptBox.focus(); return; }
   if (refinement?.note) setRefinement(null);
   refineAsked = { id: newRefineId(), draft, previous: null };
-  send("refine", { id: refineAsked.id, draft, with: withPick });
+  send("refine", { id: refineAsked.id, draft, pick: refineChoice() });
 }
 // A second round, on the draft the questions were asked about, with the same model.
 function answerRefine() {
@@ -106,7 +179,7 @@ function restoreRefine() {
 
 function paintRefine() {
   const r = refinement;
-  for (const b of [refineButton, refineWithButton]) b.disabled = !!r?.pending;
+  refineButton.disabled = !!r?.pending;
   refineOut.hidden = !r;
   if (!r) { refineOut.replaceChildren(); return; }
   const say = (text, role = "status") => el("p", { role, textContent: text });

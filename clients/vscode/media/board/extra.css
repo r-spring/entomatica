@@ -258,7 +258,12 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b.tgl[aria-pres
    1a7e7f0, GNU GPL v3); changed: fewer rules, under this page's own class names. */
 .vs .refine { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; font-size: 12px; line-height: 1.45; }
 .vs .refine[hidden], .vs .refine-out[hidden] { display: none; }
-.vs .refine .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.vs .refine .row { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+/* Who is asked, dropped down from the button's arrow. */
+.vs .refine-with { position: absolute; z-index: 6; top: calc(100% + 4px); left: 0; box-sizing: border-box; width: min(640px, 100%); display: flex; flex-direction: column; gap: 6px; padding: 8px 10px;
+  border: 1px solid var(--vscode-menu-border, var(--hair2)); border-radius: var(--r-pop, 8px); background: var(--vscode-menu-background, var(--raise)); box-shadow: 0 6px 22px var(--shadow); }
+.vs .refine-with[hidden] { display: none; }
+.vs .refine-with p { margin: 0; }
 .vs .refine-out { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--hair2); border-radius: 6px; }
 .vs .refine-out p { margin: 0; }
 .vs .refine-out [role="status"] { color: var(--fg); }
