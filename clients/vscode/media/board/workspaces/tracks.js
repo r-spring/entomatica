@@ -1,7 +1,7 @@
 // Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
 // Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
 //   media/board/workspaces/tracks.js
-// Changed: added a "Current sessions" option to the time-window selector that shows only non-Done tasks and fits the timeline to their events.
+// Changed: added a "Current sessions" default to the time-window selector that shows only non-Done tasks and fits the timeline to their events.
 // Tracks · a scrubber for observations, not an estimate of agent runtime.
 Entomatica.register({
   id:"tracks",name:"Tracks",description:"Move through recorded events and inspect overlapping sessions.",
@@ -10,7 +10,7 @@ Entomatica.register({
     "needs-input":"#ff9067",review:"#6ce5a8",running:"#52c4ff",queued:"#c8a3ff",done:"#acb5c0",
     claude:"#ff9472",codex:"#62b9ff",grok:"#6ee2af",antigravity:"#cb9fff"},
   defaults:{density:"compact",composer:"bottom",inspector:"wide",navigation:"left"},
-  reveal(view,task) {view.event=null;if (view.window==="current" && task && columnOf(task)==="done") view.window=0;},
+  reveal(view,task) {view.event=null;if ((view.window===undefined || view.window==="current") && task && columnOf(task)==="done") view.window=0;},
   options:{color:{label:"Track color",values:["status","provider"]},labels:{label:"Time labels",values:["clock","elapsed"]}},
   mount(ui,main) {
     const {box,region}=ui;
@@ -20,9 +20,10 @@ Entomatica.register({
   },
   render(ui,v) {
     const {profile,box,h,btn,tool,icon,text,item,title,paint,view}=ui;
-    const now=Date.now(), currentOnly=view.window==="current";
-    const rawWindow=Number(view.window);
-    const windowMs=currentOnly?0:([0,3600000,86400000].includes(rawWindow)?rawWindow:0);
+    const now=Date.now();
+    const hasFixedWindow=(typeof view.window==="number" || (typeof view.window==="string" && view.window!=="")) && [0,3600000,86400000].includes(Number(view.window));
+    const currentOnly=!hasFixedWindow;
+    const windowMs=currentOnly?0:Number(view.window);
     const windowValue=currentOnly?"current":String(windowMs);
     const tasks=currentOnly?ui.tasks.filter(task=>ui.phase(task)!=="done"):ui.tasks;
     const t=tasks.includes(ui.selected)?ui.selected:tasks[0]||null;
@@ -80,7 +81,7 @@ Entomatica.register({
     seek.onchange=()=>go(visible[seek.valueAsNumber]);
     const parseWindow=value=>value==="current"?"current":Number(value);
     const range=h("select",{ariaLabel:"Time window",className:"tr-window",data:{focusKey:"tr-window"},onchange:e=>ui.set({window:parseWindow(e.target.value),event:null})},
-      ...[[0,"Fit all"],["current","Current sessions"],[3600000,"Last hour"],[86400000,"Last 24 hours"]].map(([val,label])=>h("option",{value:String(val),textContent:label,selected:String(val)===windowValue})));
+      ...[["current","Current sessions"],[0,"Fit all"],[3600000,"Last hour"],[86400000,"Last 24 hours"]].map(([val,label])=>h("option",{value:String(val),textContent:label,selected:String(val)===windowValue})));
     paint(v.bar,box("tr-brand",ui.shape(ui.def.mark),text("","Timeline","h1")),box("tr-controls",prev,timeBox,next,seek),range);
     const ticks=ui.narrow?2:span>86400000?4:8;
     const scale=box("tr-scale",...Array.from({length:ticks+1},(_,i)=>text("",fmt(begin+span*i/ticks))));

@@ -285,7 +285,7 @@ test('Add task starts immediately by default and light-orange Queue task queues 
   assert.equal(announced.at(-1), 'Queued Hold in queue');
 });
 
-test('Timeline (Tracks) Current sessions mode shows all non-Done tasks and handles empty states', () => {
+test('Timeline (Tracks) defaults to Current sessions, filters non-Done tasks, and handles empty states', () => {
   const tracksSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'workspaces', 'tracks.js'), 'utf8');
   const tracksCss = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'workspaces', 'tracks.css'), 'utf8');
   assert.doesNotThrow(() => new vm.Script(tracksSrc, { filename: 'tracks.js' }));
@@ -385,30 +385,20 @@ test('Timeline (Tracks) Current sessions mode shows all non-Done tasks and handl
     return { v, patches, scoped };
   };
 
-  // Default Fit all includes all 5 tasks and exposes Current sessions in the Time window dropdown.
-  const fitView = {};
-  const fit = renderWith(tasks, fitView, tasks[0]);
-  const select = findAll(fit.v.bar, (n) => n.tag === 'select' && n.className === 'tr-window')[0];
-  assert.ok(select, 'time window selector rendered');
+  // Default (unset view.window) selects Current sessions, excludes Done, and replaces a Done selection.
+  const defaultView = {};
+  const cur = renderWith(tasks, defaultView, tasks[4]);
+  const curSelect = findAll(cur.v.bar, (n) => n.tag === 'select' && n.className === 'tr-window')[0];
+  assert.ok(curSelect, 'time window selector rendered');
   assert.deepEqual(
-    select.children.map((o) => [o.value, o.textContent, !!o.selected]),
+    curSelect.children.map((o) => [o.value, o.textContent, !!o.selected]),
     [
-      ['0', 'Fit all', true],
-      ['current', 'Current sessions', false],
+      ['current', 'Current sessions', true],
+      ['0', 'Fit all', false],
       ['3600000', 'Last hour', false],
       ['86400000', 'Last 24 hours', false],
     ],
   );
-  assert.equal(findAll(fit.v.timeline, (n) => (n.className || '').includes('tr-row')).length, 5);
-
-  select.onchange({ target: { value: 'current' } });
-  assert.deepEqual({ ...fit.patches.at(-1) }, { window: 'current', event: null });
-
-  // Current sessions excludes Done, keeps running/review/needs-input/queued, and replaces a Done selection.
-  const currentView = { window: 'current' };
-  const cur = renderWith(tasks, currentView, tasks[4]);
-  const curSelect = findAll(cur.v.bar, (n) => n.tag === 'select')[0];
-  assert.equal(curSelect.children.find((o) => o.value === 'current').selected, true);
   assert.deepEqual(cur.scoped.items.map((x) => x.id), ['1', '2', '3', '4']);
   assert.equal(cur.scoped.sel.id, '1');
   const curRows = findAll(cur.v.timeline, (n) => (n.className || '').includes('tr-row'));
@@ -418,8 +408,18 @@ test('Timeline (Tracks) Current sessions mode shows all non-Done tasks and handl
   const logItems = findAll(cur.v.log, (n) => (n.className || '').includes('tr-log-event'));
   assert.ok(logItems.length > 0 && logItems.every((b) => b.task.status !== 'done'));
 
+  // Switching to Fit all (0) includes all 5 tasks including Done.
+  curSelect.onchange({ target: { value: '0' } });
+  assert.deepEqual({ ...cur.patches.at(-1) }, { window: 0, event: null });
+  const fit = renderWith(tasks, { window: 0 }, tasks[0]);
+  const fitSelect = findAll(fit.v.bar, (n) => n.tag === 'select' && n.className === 'tr-window')[0];
+  assert.equal(fitSelect.children.find((o) => o.value === '0').selected, true);
+  assert.equal(findAll(fit.v.timeline, (n) => (n.className || '').includes('tr-row')).length, 5);
+  fitSelect.onchange({ target: { value: 'current' } });
+  assert.deepEqual({ ...fit.patches.at(-1) }, { window: 'current', event: null });
+
   // Empty state when only Done tasks are present does not throw and offers a Fit all reset button.
-  const emptyView = { window: 'current' };
+  const emptyView = {};
   const empty = renderWith([tasks[4]], emptyView, tasks[4], 'done');
   assert.equal(findAll(empty.v.bar, (n) => n.tag === 'select').length, 1);
   assert.equal(findAll(empty.v.timeline, (n) => n.className === 'tr-heading')[0].textContent, '0 sessions');
@@ -428,11 +428,15 @@ test('Timeline (Tracks) Current sessions mode shows all non-Done tasks and handl
   fitBtn.onclick();
   assert.deepEqual({ ...empty.patches.at(-1) }, { window: 0, event: null });
 
-  // reveal() keeps Current sessions for active tasks and resets to Fit all when revealing a Done task.
-  const revView = { window: 'current', event: 123 };
-  registered.reveal(revView, tasks[0]);
-  assert.equal(revView.window, 'current');
-  assert.equal(revView.event, null);
-  registered.reveal(revView, tasks[4]);
-  assert.equal(revView.window, 0);
+  // reveal() keeps default/Current sessions for active tasks and resets to Fit all when revealing a Done task.
+  const defaultRev = { event: 123 };
+  registered.reveal(defaultRev, tasks[0]);
+  assert.equal(defaultRev.window, undefined);
+  assert.equal(defaultRev.event, null);
+  registered.reveal(defaultRev, tasks[4]);
+  assert.equal(defaultRev.window, 0);
+
+  const explicitRev = { window: 'current', event: 456 };
+  registered.reveal(explicitRev, tasks[4]);
+  assert.equal(explicitRev.window, 0);
 });
