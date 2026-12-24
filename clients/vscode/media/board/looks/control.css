@@ -432,6 +432,9 @@
   overflow: hidden;
   transition: border-color 150ms ease, background-color 150ms ease;
 }
+.vs[data-look="control"] :is(.cd-card, .cd-pod, .cd-kid, .cd-dec-row) {
+  cursor: pointer;
+}
 .vs[data-look="control"] .cd-card:hover,
 .vs[data-look="control"] .cd-pod:hover {
   border-color: color-mix(in srgb, var(--c, var(--fg)) 55%, var(--hair2));

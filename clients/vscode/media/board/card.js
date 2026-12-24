@@ -433,6 +433,10 @@ function cardStopButton(t) {
   b.classList.add("danger");
   return b;
 }
+// Whether Show can bring a task's session forward from this window: its terminal is open here, the
+// command keeps it running, or its conversation is in a panel. Focus, Focus terminal and Open panel
+// are offered by this rule, and a click on a card goes by it too (activateCard, bar.js).
+const showsSession = (t) => renderOwnSet.has(t.id) || (isRunning(t) && !t.ticket && (!!t.held || (t.place === "panel" && !!t.sessionId)));
 // What can be done with a task. `main` is what a summary shows, `rest` is what the open card adds.
 function cardActions(t, full) {
   const main = [], card = [], rest = [], asks = isRunning(t) && t.attention === "asked", lead = asks ? "b-pri" : "b-sec";
@@ -472,7 +476,7 @@ function cardActions(t, full) {
     rest.push(taskAction(t, "Message…", "send", "Typed in when it is waiting at its prompt, or left for it to read", "b-sec", "send"));
   } else if (isRunning(t)) {
     if (renderOwnSet.has(t.id)) main.push(taskAction(t, "Focus terminal", "show", "Type to it or stop it there", lead, "term"));
-    else if (t.place === "panel" && t.sessionId) main.push(taskAction(t, "Open panel", "show", `Show this conversation in ${panelName(t)}${agyLive(t) ? ". Board commands it runs are not fenced." : ""}`, lead));
+    else if (showsSession(t)) main.push(taskAction(t, "Open panel", "show", `Show this conversation in ${panelName(t)}${agyLive(t) ? ". Board commands it runs are not fenced." : ""}`, lead));
   } else if (t.state === "interrupted") {
     main.push(taskAction(t, "Confirm it stopped…", "resolve", "Its terminal went away. Check that the program has stopped, then confirm.", "b-pri"));
   } else if (t.state === "failed") {
@@ -674,7 +678,9 @@ function openMenu(anchor, items, { at = null, back = anchor, label = "" } = {}) 
   openMenuEl = menu; menuOpenedAt = performance.now();
   menu.querySelector("button:enabled")?.focus();
 }
-document.addEventListener("pointerdown", (e) => { if (openMenuEl && !openMenuEl.contains(e.target)) closeMenu(); }, true);
+// A press outside an open menu closes it, and the click that follows does nothing more to the card under it.
+let menuDismissed = false;
+document.addEventListener("pointerdown", (e) => { menuDismissed = !!openMenuEl && !openMenuEl.contains(e.target); if (menuDismissed) closeMenu(); }, true);
 window.addEventListener("blur", closeMenu);
 // A menu cannot open another, so Snooze's three choices are listed in place of its button.
 const menuRest = (t, rest) => rest.flatMap((b) => (b.dataset.cardAction === "snooze" ? snoozeItems(t) : [b]));
