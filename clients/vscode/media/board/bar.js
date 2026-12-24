@@ -286,10 +286,13 @@ function eaPeek(t) {
   if (cardEl) { cardEl.tabIndex = -1; cardEl.focus(); }
 }
 // Whether this window can show the session of a task that asked something: its Focus or Open panel.
-const eaShowsQuestion = (m) => !!eaQuestion(m.t) && m.main.some((b) => b.dataset.cardAction === "show");
+const eaShowsQuestion = (m) => !!eaQuestion(m.t) && showsSession(m.t);
+// The setting entomatica.card.click: a click on a card brings up its session, unless it says "card".
+const clickShowsSession = () => state.cardClick !== "card";
 function eaPeekButton(m, compact) {
-  if (eaShowsQuestion(m)) return eaQuestionButton(m, compact);
-  const label = eaQuestion(m.t) ? "View question" : m.status === "review" ? "Inspect" : "Peek";
+  // Where a click on the card goes to its session already, the small eye stays Peek.
+  if (eaShowsQuestion(m) && !(compact && clickShowsSession())) return eaQuestionButton(m, compact);
+  const label = eaQuestion(m.t) && !eaShowsQuestion(m) ? "View question" : m.status === "review" ? "Inspect" : "Peek";
   const b = button(compact ? "" : label, (e) => { e.stopPropagation(); eaPeek(m.t); }, label + " without leaving the board (P)", !compact && eaQuestion(m.t) ? "b-pri" : "b-ghost", compact ? "eye" : undefined);
   b.classList.add("ea-peek"); b.dataset.focusKey = "peek:" + m.id; b.ariaLabel = label + " · " + m.title;
   return b;
@@ -298,8 +301,15 @@ function eaPeekButton(m, compact) {
 function eaQuestionButton(m, compact) {
   const b = button(compact ? "" : "Open question", (e) => { e.stopPropagation(); ea.seen.set(m.id, eaRevision(m.t)); send("show", { id: m.t.n, bottom: true }); },
     "Open the panel or terminal it runs in, at the bottom, to answer it", compact ? "b-ghost" : "b-pri", compact ? "eye" : undefined);
-  b.classList.add("ea-peek"); b.dataset.focusKey = "peek:" + m.id; b.ariaLabel = "Open question · " + m.title;
+  b.classList.add("ea-peek"); b.dataset.focusKey = "question:" + m.id; b.ariaLabel = "Open question · " + m.title;
   return b;
+}
+// A card's buttons: Peek, then its own. Open question already goes where Focus or Open panel would,
+// so a card that asked shows one of them, with Peek as an eye beside it.
+function eaCardButtons(m) {
+  const asks = eaShowsQuestion(m);
+  return [eaPeekButton(m, false), ...(asks && clickShowsSession() ? [eaPeekButton(m, true)] : []),
+    ...(asks ? m.main.filter((b) => b.dataset.cardAction !== "show") : m.main)];
 }
 const eaBadge = (m) => (eaChanged(m.t) ? el("span", { className: "ea-changed", textContent: "New", title: "Changed since you looked" }) : null);
 function eaJump(target) {
@@ -320,12 +330,36 @@ function eaCardTools(node, t, acts) {
   if (strip.childElementCount > 1) acts.before(strip);
 }
 
-// One click handler for every title and subtask row: open the card it names.
+// What a click on a card does, by the setting entomatica.card.click: bring up the terminal or panel
+// its session runs in, or open the card on the board. A card with no session to show (queued, done,
+// or in another window's terminal) opens on the board either way, so nothing is ever started here.
+const openByClick = (id) => openCard(id, { toggle: !!LOOK_IMPLS[currentLook()]?.toggleOpen });
+function activateCard(id) {
+  const t = renderTasksById.get(id);
+  if (!t) return;
+  if (!clickShowsSession() || !showsSession(t)) { openByClick(id); return; }
+  // It has been looked at, so its New mark goes. Back is for cards read on the board, and stays as it is.
+  ea.seen.set(t.id, eaRevision(t));
+  saveBoardUi();
+  // One that asked is shown at its question, as Open question shows it.
+  send("show", { id: t.n, ...(eaQuestion(t) ? { bottom: true } : {}) });
+  announce(`Showing the session of ${t.title}`);
+  render();
+}
+// One click handler for every card: its title, or anywhere on it that is not a control of its own.
+// Peek, and a subtask's row inside an open card, always open the card on the board.
+const CLICK_KEEPS = "button, select, input, textarea, label, summary, a, pre, [contenteditable], .card[data-task]";
 boardRoot.addEventListener("click", (e) => {
   const opener = e.target.closest?.("[data-open]");
-  if (!opener || !boardRoot.contains(opener)) return;
-  const id = opener.dataset.id || opener.closest("[data-id]")?.dataset.id;
-  if (id) openCard(id, { toggle: !!LOOK_IMPLS[currentLook()]?.toggleOpen });
+  if (opener && boardRoot.contains(opener)) {
+    const id = opener.dataset.id || opener.closest("[data-id]")?.dataset.id;
+    if (id) (opener.closest(".card[data-task]") ? openByClick : activateCard)(id);
+    return;
+  }
+  // A workspace theme says itself what a click on its tasks does (workspaces/kit.js).
+  if (menuDismissed || LOOK_IMPLS[currentLook()]?.workspace || e.target.closest?.(CLICK_KEEPS)) return;
+  const found = summaryAt(e.target);
+  if (found && !selectionOn(found.hit)) activateCard(found.t.id);
 });
 const typingIn = (node) => !!node?.closest?.("input, textarea, select, [contenteditable]");
 document.addEventListener("keydown", (e) => {

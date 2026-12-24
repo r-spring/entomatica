@@ -542,6 +542,19 @@
           "default": false,
           "description": "Blink the cursor of the terminal in a card."
         },
+        "entomatica.card.click": {
+          "type": "string",
+          "enum": [
+            "session",
+            "card"
+          ],
+          "enumDescriptions": [
+            "Bring up the terminal or panel its session runs in. A card with no session to show opens on the board.",
+            "Open the card on the board."
+          ],
+          "default": "session",
+          "description": "What a click on a card does. Peek (or P) always opens the card on the board."
+        },
         "entomatica.card.cacheWarmthCue": {
           "type": "boolean",
           "default": true,

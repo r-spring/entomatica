@@ -1218,6 +1218,7 @@ class Client {
         if (event.affectsConfiguration('entomatica.' + READ_EVERY) && this.feed && this.feed.paced) this.paceReading(this.feed);
         if (event.affectsConfiguration('entomatica.' + READ_EVERY) && this.state) this.setState();
         if (event.affectsConfiguration('entomatica.cardTerminal') && this.state) this.setState();
+        if (event.affectsConfiguration('entomatica.card.click') && this.state) this.setState();
         // Long Horizon turned on or off: every page is told at once.
         if (event.affectsConfiguration('entomatica.' + HORIZON_SETTING)) {
           if (this.state) this.setState();
@@ -1476,6 +1477,8 @@ class Client {
     state.pushed = this.pushed !== false;
     state.command = this.command;
     state.cardTerminal = cardTerminalSettings(vscode.workspace.getConfiguration('entomatica.cardTerminal'));
+    // What a click on a card does: bring up its session, or open the card on the board (bar.js).
+    state.cardClick = vscode.workspace.getConfiguration('entomatica').get('card.click', 'session') === 'card' ? 'card' : 'session';
     // This sidebar's version, and a newer one installed beside it since this window started it.
     state.sidebar = this.running;
     state.newer = this.newerSidebar;
