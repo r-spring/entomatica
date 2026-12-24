@@ -284,7 +284,8 @@ function summaryTile(m, { tree = null } = {}) {
     // A delivery to the project folder that was refused says so on the tile (card.js).
     deliveryWarning(m.t),
     el("div", { className: "t-m" }, treeRootBadge(tree), agentTag(m.t, "short"), ...titledChips(m.chips)),
-    actionRow([eaPeekButton(m, false), ...m.main], [], m.stop, m.more));
+    // Open question already goes where Focus or Open panel would, so the tile shows one of them.
+    actionRow([eaPeekButton(m, false), ...m.main.filter((b) => !(eaShowsQuestion(m) && b.dataset.cardAction === "show"))], [], m.stop, m.more));
   return applyTreeAttrs(tile, tree);
 }
 function summaryRow(m, { narrow = false, kid = false, tree = null } = {}) {

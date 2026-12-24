@@ -990,6 +990,33 @@ test('connecting Claude\u2019s panel keeps the wrapper set before, and disconnec
   assert.deepEqual(s.updates.pop(), { section: 'claudeCode', key: 'claudeProcessWrapper', value: undefined, target: 1 });
 });
 
+test('Open question shows the session at the bottom, and a plain show only brings it to the front', async (t) => {
+  const s = await open(t);
+  s.installed.add('anthropic.claude-code');
+  await s.say({ type: 'add', title: 'In the panel', provider: 'claude', place: 'panel', prompt: 'Look around' });
+  await s.say({ type: 'add', title: 'In a terminal', provider: 'codex', place: 'held' });
+  Object.assign(s.fake.board.tasks[0], { state: 'running', group: 'needs-input', attention: 'asked', session: 'session-7', attempt: 1 });
+  Object.assign(s.fake.board.tasks[1], { state: 'running', group: 'needs-input', attention: 'asked', held: true, attempt: 1 });
+  await s.say({ type: 'refresh' });
+  const ran = () => s.executed.splice(0).filter(([name]) => name.startsWith('claude-vscode.') || name.startsWith('workbench.action.terminal.'));
+  ran();
+
+  await s.say({ type: 'show', id: 1 });
+  assert.deepEqual(ran(), [[OPEN_PANEL, 'session-7']]);
+  await s.client.showTask(1, true);
+  assert.deepEqual(ran(), [[OPEN_PANEL, 'session-7'], ['claude-vscode.focusLastMessage'], ['claude-vscode.nextPrompt'], ['claude-vscode.nextPrompt']]);
+
+  // Attaching opens a terminal at its end. One already open is scrolled once it is the active one.
+  await s.client.showTask(2, true);
+  assert.deepEqual(ran(), []);
+  s.vscode.window.activeTerminal = s.terminals[0];
+  await s.client.showTask(2);
+  assert.deepEqual(ran(), []);
+  await s.client.showTask(2, true);
+  assert.deepEqual(ran(), [['workbench.action.terminal.scrollToBottom']]);
+  assert.equal(s.terminals.length, 1);
+});
+
 test('a session the command keeps running can be shown, sent a message and stopped after a yes', async (t) => {
   const s = await open(t);
   await s.say({ type: 'add', title: 'Kept running', provider: 'codex', place: 'held' });
