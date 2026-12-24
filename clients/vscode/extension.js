@@ -234,6 +234,11 @@ const HORIZON_QUESTION_LIMIT = 600;
 // names, and `entomatica-claude` adopts the one a board task is waiting for.
 const CLAUDE_EXTENSION = 'anthropic.claude-code';
 const OPEN_PANEL = 'claude-vscode.editor.open';
+// Claude Code's own commands that take its panel to the bottom. The first goes to the question it
+// waits on, or to its last message, whose top it shows when it is long. The second goes on to the
+// end, and once more so that the panel follows what comes next.
+const PANEL_BOTTOM = ['claude-vscode.focusLastMessage', 'claude-vscode.nextPrompt', 'claude-vscode.nextPrompt'];
+const TERMINAL_BOTTOM = 'workbench.action.terminal.scrollToBottom';
 const WRAPPER_SECTION = 'claudeCode';
 const WRAPPER_KEY = 'claudeProcessWrapper';
 const INNER_WRAPPER = 'claude-inner-wrapper';
@@ -4924,21 +4929,33 @@ class Client {
   }
 
   // Show a task where it runs: its terminal here, a new terminal on a session the command holds,
-  // or its conversation in Claude's panel.
-  async showTask(id) {
+  // or its conversation in Claude's panel. With `bottom` (Open question) a terminal that was open
+  // and Claude's panel are scrolled to the end too. Antigravity's, Codex's and Grok's panels take no
+  // such request, and are only brought to the front.
+  async showTask(id, bottom = false) {
     if (!this.timingOut) {
       this.timingOut = vscode.window.createOutputChannel('Entomatica timings');
       if (this.context && Array.isArray(this.context.subscriptions)) this.context.subscriptions.push(this.timingOut);
     }
-    return timings.measureTiming(this.timingOut, 'show', id, () => this._showTaskInner(id));
+    return timings.measureTiming(this.timingOut, 'show', id, () => this._showTaskInner(id, bottom));
   }
 
-  async _showTaskInner(id) {
+  async scrollDown(commands) {
+    try {
+      for (const name of commands) await vscode.commands.executeCommand(name);
+    } catch {
+      // An older Claude Code without the command: the session is in front all the same.
+    }
+  }
+
+  async _showTaskInner(id, bottom = false) {
     // A terminal the window listed only after the last board line is looked for once more.
     if (!this.terminals.has(id) && this.adoptTerminals()) this.setState();
     const terminal = this.terminals.get(id);
     if (terminal) {
       terminal.show();
+      // The editor scrolls whichever terminal is active, so only once that is this one.
+      if (bottom && (await this.until(() => vscode.window.activeTerminal === terminal, 1000))) await this.scrollDown([TERMINAL_BOTTOM]);
       return;
     }
     const task = this.task(id);
@@ -4951,11 +4968,19 @@ class Client {
     if (task.place === 'panel' && task.provider === 'codex' && atLeast(this.command, CODEX_PANELING)) return this.showInCodex(task);
     if (task.place === 'panel' && task.provider === 'grok' && atLeast(this.command, GROK_PANELING)) return this.showInGrok(task);
     if (task.place === 'panel' && task.session && vscode.extensions.getExtension(CLAUDE_EXTENSION)) {
+      const front = () => vscode.window.tabGroups && vscode.window.tabGroups.activeTabGroup && vscode.window.tabGroups.activeTabGroup.activeTab;
+      const before = front();
       try {
         await vscode.commands.executeCommand(OPEN_PANEL, task.session);
       } catch (error) {
         vscode.window.showErrorMessage(`Entomatica: Claude\u2019s panel did not open (${reason(error)}).`);
+        return;
       }
+      if (!bottom) return;
+      // Claude Code scrolls the panel that is on screen, so its tab is given time to come to the
+      // front (it may be there already), and Claude Code a moment to hear of it.
+      if (await this.until(() => front() !== before, 500)) await new Promise((done) => setTimeout(done, 100));
+      await this.scrollDown(PANEL_BOTTOM);
       return;
     }
     // A triple click on a title asks for any task, so the person is told when there is nothing to show.
@@ -6394,7 +6419,7 @@ class Client {
       case 'start':
         return id ? this.start(id) : undefined;
       case 'show':
-        return id ? this.showTask(id) : undefined;
+        return id ? this.showTask(id, message.bottom === true) : undefined;
       case 'stop':
         return id ? this.stopTask(id) : undefined;
       case 'send':
