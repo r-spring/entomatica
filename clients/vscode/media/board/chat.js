@@ -61,23 +61,23 @@
 
   const cbBadge = el('span', { className: 'cb-badge', hidden: true });
   const cbTopBtn = el('button', {
-    type: 'button', className: 'b b-ghost cb-btn', title: 'Open agent chat board', ariaLabel: 'Chat',
+    type: 'button', className: 'b b-ghost cb-btn', title: 'Open the agent chat board to read or send messages between parent cards.', ariaLabel: 'Chat',
     onclick: () => cbToggleDrawer(),
   }, icon('chat'), el('span', { textContent: 'Chat' }), cbBadge);
 
   const cbCount = el('span', { className: 'cb-count' });
-  const cbCloseBtn = button('Close', () => cbCloseDrawer(), '', 'b-ghost', 'x');
+  const cbCloseBtn = button('Close', () => cbCloseDrawer(), 'Close the chat board.', 'b-ghost', 'x');
   const cbList = el('div', { className: 'cb-list', data: { scroll: 'cb-list' } });
   const cbEmpty = el('div', { className: 'cb-empty', textContent: 'No chat messages yet.' });
-  const cbTargetSelect = el('select', { className: 'cb-select', ariaLabel: 'Target card' });
-  const cbAddSelect = el('select', { className: 'cb-select cb-add-select', ariaLabel: 'Add target card', hidden: true });
+  const cbTargetSelect = el('select', { className: 'cb-select', ariaLabel: 'Target card', title: 'Choose which parent card receives your message.' });
+  const cbAddSelect = el('select', { className: 'cb-select cb-add-select', ariaLabel: 'Add target card', title: 'Add another parent card to send this message to multiple cards at once.', hidden: true });
   const cbExtraWrap = el('div', { className: 'cb-extra', hidden: true });
   const cbPriorityBox = el('input', { type: 'checkbox' });
-  const cbPriorityLabel = el('label', { className: 'cb-pri-toggle', title: 'Inject into the chosen parent cards\' sessions' },
+  const cbPriorityLabel = el('label', { className: 'cb-pri-toggle', title: 'Inject immediately into the chosen parent cards’ running sessions instead of leaving a passive note.' },
     cbPriorityBox, el('span', { textContent: 'Priority (inject)' }));
   const cbHint = el('div', { className: 'cb-hint', role: 'alert', hidden: true });
-  const cbInput = el('textarea', { className: 'cb-input', rows: 2, maxLength: CB_TEXT_CAP, placeholder: 'Leave a message for agents...' });
-  const cbSendBtn = button('Send', () => cbSubmit(), '', 'b-pri', 'send');
+  const cbInput = el('textarea', { className: 'cb-input', rows: 2, maxLength: CB_TEXT_CAP, placeholder: 'Leave a message for agents...', title: 'Write a message for the selected parent card(s). Press Enter to send.' });
+  const cbSendBtn = button('Send', () => cbSubmit(), 'Send this message to the chosen parent card(s) (Enter).', 'b-pri', 'send');
   const cbForm = el('form', { className: 'cb-form', onsubmit: (e) => { e.preventDefault(); cbSubmit(); } },
     el('div', { className: 'cb-controls' }, cbTargetSelect, cbPriorityLabel),
     cbExtraWrap,

@@ -271,3 +271,33 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b.tgl[aria-pres
 .vs .refine-out textarea[readonly] { border-color: var(--hair2); background: var(--code); font-family: var(--font-mono); }
 .vs .refine-out details > summary { width: fit-content; cursor: pointer; color: var(--muted); }
 .vs .refine-out > .b { align-self: flex-start; }
+
+/* Solid plain-language hover and focus tooltip (tooltip.js). */
+.vs.ea-tip {
+  position: fixed;
+  inset: auto;
+  z-index: 9999;
+  pointer-events: none;
+  box-sizing: border-box;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 6px 10px;
+  border: 1px solid var(--vscode-editorHoverWidget-border, var(--vscode-contrastBorder, var(--hair2)));
+  border-radius: 6px;
+  background-color: var(--vscode-editor-background, Canvas);
+  background-image: linear-gradient(var(--vscode-editorHoverWidget-background, var(--raise)), var(--vscode-editorHoverWidget-background, var(--raise)));
+  color: var(--vscode-editorHoverWidget-foreground, var(--fg));
+  font-family: var(--font-ui, var(--vscode-font-family));
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  box-shadow: 0 6px 20px var(--shadow, rgb(0 0 0 / .4));
+}
+.vs.ea-tip[hidden] { display: none; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs.ea-tip {
+  background-image: none;
+  background-color: var(--vscode-editor-background, Canvas);
+  border-color: var(--vscode-contrastBorder, currentColor);
+  box-shadow: none;
+}

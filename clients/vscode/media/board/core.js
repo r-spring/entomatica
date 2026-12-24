@@ -71,7 +71,7 @@ const setAttr = (e, k, v) => { if (e && e.getAttribute(k) !== v) e.setAttribute(
 const setCls = (e, c) => { if (e && e.className !== c) e.className = c; };
 const optList = (items) => items.map(([value, textContent, disabled, title]) => el("option", { value, textContent, ...(disabled ? { disabled: true } : {}), ...(title ? { title } : {}) }));
 const fillSelect = (box, items) => { box.replaceChildren(...optList(items)); return box; };
-const choose = (label, items) => fillSelect(el("select", { ariaLabel: label, title: label }), items);
+const choose = (label, items, tip) => fillSelect(el("select", { ariaLabel: label, title: tip || label }), items);
 const field = (label, ...controls) => el("div", { className: "fld" }, label ? el("label", { textContent: label }) : null, ...controls);
 const isHighContrast = () => document.body.matches(".vscode-high-contrast, .vscode-high-contrast-light");
 const cssEsc = (s) => (typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(s)) : String(s));
@@ -187,7 +187,7 @@ function eventWord(e) {
     case "deleted": return "Deleted";
     case "checks": return data === "passed" ? "Checks passed" : data || "A check failed";
     case "finish": return data.startsWith("stopped while") ? "Finish " + data : data ? "Finished: " + data : "Finished";
-    case "delivery": return data || "Delivered to the main folder";
+    case "delivery": return data || "Synced worktree to main folder";
     case "fence": { const f = fenceOf(data); return f ? "Refused: " + (f.refused.length > 80 ? f.refused.slice(0, 80) + "…" : f.refused) : ""; }
     case "delegation": return delegationEventOf(e.data)?.text || "";
     case "hook": {

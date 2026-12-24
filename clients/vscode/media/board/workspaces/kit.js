@@ -209,7 +209,8 @@ const Entomatica = (() => {
     const tabs = el("nav",{className:"ws-tabs",ariaLabel:"Workspaces"});
     const lanes=ui.btn(eaLookName("lanes"),()=>ui.switch("lanes"),"ws-tab ws-lanes",icon("layout"),"workspace:lanes");
     lanes.dataset.wsSwitch="lanes";
-    const more=el("select",{ariaLabel:"Board layouts",title:"Board layouts"});
+    lanes.title="Switch to the Lanes multi-column Kanban view.";
+    const more=el("select",{ariaLabel:"Board layouts",title:"Switch this view to another board layout, or follow the shared board layout."});
     fillSelect(more,[...originalLayouts().map(id=>[id,eaLookName(id)]),["","Shared layout"]]);
     more.selectedIndex=-1;
     more.onchange=()=>ui.switch(more.value);
@@ -249,7 +250,9 @@ const Entomatica = (() => {
     const counts=box("ws-counts"), utilities=box("ws-utilities",usageStrip,notifTopCtrl(),chatTopCtrl(),mlTopCtrl());
     const activity=box("ws-notices",noticeBox,mlCrownCtrl());
     const back=tool("Back",icon("left"),eaReturn,"ws-back");
+    back.title="Return to the previous card or view.";
     const undo=btn("Undo clear",()=>eaUndo.click(),"ws-undo",icon("refresh"),"ws-undo");
+    undo.title="Restore the search query and filters you just cleared.";
     const create=newTaskBtn();create.prepend(icon("plus"));create.classList.add("ws-create");
     const widgets={
       brand:box("ws-brand",ui.logo(),text("","Entomatica","strong")),
@@ -258,7 +261,9 @@ const Entomatica = (() => {
       tools:tool("Tools",icon("more"),ui.tools,"ws-tools"),
       history:box("ws-history",back,undo), counts, utilities, activity,
     };
-    widgets.customize.title=widgets.customize.ariaLabel="Customize";
+    widgets.customize.ariaLabel="Customize";
+    widgets.customize.title="Customize colors, density, sort order, and panels for this workspace layout.";
+    widgets.tools.title="Open workspace tools: Customize, Controls, Accounts, layout switcher, and keyboard shortcuts.";
     Object.assign(widgets,d.widgets?.(ui,widgets));
     const header=el("header",{className:"ws-header"},widgets.brand,widgets.tabs,widgets.history,...p.toolbar.map(k=>widgets[k]));
     const footer=el("footer",{className:"ws-footer"},widgets.counts,widgets.utilities);
@@ -291,10 +296,17 @@ const Entomatica = (() => {
       s.countSig=sig;
       s.counts.replaceChildren(...["all",...p.order].map(k=>{
         const b=btn(names[k],()=>ui.filterBy(k),"ws-filter",k==="all"?null:statusIcon(k),"ws-filter:"+k);
+        b.title=k==="all"?STATUS_TIPS.all:`Filter this workspace to ${names[k]} cards. ${STATUS_TIPS[k]||""}`.trim();
         b.append(text("ws-count",model.counts[k]));b.dataset.phase=k;
         b.setAttribute("aria-pressed",String(ui.filter===k));return b;
       }));
-      if (model.roundHeld) s.counts.append(btn("Next round · "+model.roundHeld.total,advanceReviewRound),btn("Unfreeze",toggleReviewRound));
+      if (model.roundHeld) {
+        const nextBtn=btn("Next round · "+model.roundHeld.total,advanceReviewRound);
+        nextBtn.title="Bring waiting Needs you and Review cards into the active batch.";
+        const unfreezeBtn=btn("Unfreeze",toggleReviewRound);
+        unfreezeBtn.title="Stop holding newly arriving cards out of Review and Needs you.";
+        s.counts.append(nextBtn,unfreezeBtn);
+      }
       // The Review tasks snoozed out of every look, as the bar above the first four says (bar.js,
       // eaSnoozed): a click brings them back now.
       if (snoozed.length) {
@@ -302,7 +314,11 @@ const Entomatica = (() => {
         z.title="Snoozed out of Review: "+snoozed.map(t=>"#"+t.id+" "+t.title+", until "+stamp(boardUi.snoozes[t.id].until)).join("; ")+". Click to show "+(snoozed.length===1?"it":"them")+" again now.";
         s.counts.append(z);
       }
-      if (boardUi.query || activeExtraFilterCount()) s.counts.prepend(btn("Clear filters",()=>ui.clear(),"",icon("x")));
+      if (boardUi.query || activeExtraFilterCount()) {
+        const clr=btn("Clear filters",()=>ui.clear(),"",icon("x"));
+        clr.title="Clear search text and all active filters.";
+        s.counts.prepend(clr);
+      }
     }
     s.back.hidden=!ea.history.length;s.undo.hidden=!ea.undo;
     s.main.hidden=!ui.tasks.length;s.blank.hidden=!!ui.tasks.length;

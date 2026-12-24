@@ -358,13 +358,16 @@ function signInMeter(x) {
 function signInOrder(r, account, id) {
   const peers = state.usage.filter((o) => o.provider === r.provider), place = peers.indexOf(r);
   if (peers.length < 2 || (!isOwnSignIn(r) && !account)) return null;
-  const arrow = (by, iconName, label) => {
+  const arrow = (by, iconName, label, tip) => {
     const b = iconButton(label, iconName, () => send("accountMove", { provider: r.provider, ...(account ? { account } : {}), by }));
+    b.title = tip;
     b.disabled = place + by < 0 || place + by >= peers.length;
     b.dataset.focusKey = `${id}:${by}`;
     return b;
   };
-  return el("span", { className: "account-order" }, arrow(-1, "up", "Move up the list"), arrow(1, "down", "Move down the list"));
+  return el("span", { className: "account-order" },
+    arrow(-1, "up", "Move up the list", "Move this account higher in priority so it is chosen earlier when switching at a usage limit."),
+    arrow(1, "down", "Move down the list", "Move this account lower in priority so other accounts are tried before it."));
 }
 // ---- What is running on a sign-in ---------------------------------------------------------------
 // The tasks whose session is running now, as the strip counts them. One whose turn has ended still
@@ -416,7 +419,7 @@ function signInEl(r, now, mine = []) {
     !own && account ? act("Remove", "accountRemove", "Forget this sign-in. You are asked first, and told what happens to its folder.") : null,
   ].filter(Boolean);
   const manage = actions.length ? withToggle(el("details", { className: "account-login" },
-    el("summary", { textContent: "Manage login", data: { focusKey: `${id}:manage` } }), el("div", { className: "row" }, ...actions)), signInOpen, id) : null;
+    el("summary", { textContent: "Manage login", title: "Sign in, log out, open web settings, or remove this account.", data: { focusKey: `${id}:manage` } }), el("div", { className: "row" }, ...actions)), signInOpen, id) : null;
   const state1 = r.missing ? "Its program is not on this computer." : !usageMs(r.asked) ? "Not asked yet. Choose Refresh to ask its program."
     : r.signed_in === false ? "Nobody is signed in." : "";
   const sub = [typeof r.email === "string" && r.email ? signInName(r) : "", typeof r.plan === "string" ? r.plan : ""].filter(Boolean);
@@ -447,6 +450,7 @@ function paintSignInTabs(rows, live) {
   if (!show) { signInTabs.replaceChildren(); return; }
   signInTabs.replaceChildren(...[["", "All"], ...AGENT_PROVIDERS.filter(([k]) => present.has(k) || filter === k), ...(terminal ? [["none", "Terminal"]] : [])].map(([key, label]) => el("button", {
     type: "button", className: filter === key ? "ac-tab on" : "ac-tab", textContent: label,
+    title: key ? `Show only ${label} accounts and running tasks.` : "Show accounts and running tasks for every provider.",
     data: { ...(key ? { provider: key } : {}), focusKey: `ac-tab:${key || "all"}` }, attr: { role: "tab", "aria-selected": String(filter === key) },
     onclick: () => setUi({ accountsProvider: key }),
   })));

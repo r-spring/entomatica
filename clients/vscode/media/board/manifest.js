@@ -13,7 +13,7 @@
     // it loads, and anything at all once the page is drawing. card-terminal.js loads the vendored
     // xterm files itself, the first time an open card shows a terminal.
     scripts: [
-      'card-terminal.js', 'board/core.js', 'board/order.js', 'board/form-start.js', 'board/copy-select.js', 'board/ui.js', 'board/accounts.js', 'board/shell.js', 'board/notifications.js', 'board/drafts.js', 'board/card-parts.js', 'board/alike.js', 'board/goal-badge.js', 'board/card-badges.js', 'board/card.js', 'board/pr.js', 'board/refine.js', 'board/horizon.js', 'board/arrange.js', 'board/theme.js',
+      'card-terminal.js', 'board/core.js', 'board/order.js', 'board/form-start.js', 'board/copy-select.js', 'board/tooltip.js', 'board/ui.js', 'board/accounts.js', 'board/shell.js', 'board/notifications.js', 'board/drafts.js', 'board/card-parts.js', 'board/alike.js', 'board/goal-badge.js', 'board/card-badges.js', 'board/card.js', 'board/pr.js', 'board/refine.js', 'board/horizon.js', 'board/arrange.js', 'board/theme.js',
       'board/chat.js', 'board/profile-editor.js', 'board/plan-setup.js', 'board/runs.js',
       'board/looks/lanes.js', 'board/looks/inbox.js', 'board/looks/focus.js', 'board/looks/table.js', 'board/looks/control.js',
       'board/workspaces/customize.js', 'board/workspaces/kit.js', 'board/workspaces/orbit.js', 'board/workspaces/tracks.js',

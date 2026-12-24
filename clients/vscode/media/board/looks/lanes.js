@@ -128,15 +128,19 @@ function ensureLanesWide(slots) {
   for (const key of STATUS_ORDER) {
     if (key === "done") continue;
     const word = STATUS_INFO[key].word, foldBtn = attrs(iconButton(`Fold ${word}`, "right", () => setUi({ folded: [...new Set([...boardUi.folded, key])] })), { "aria-expanded": "true", "data-focus-key": `grp:${key}` });
+    foldBtn.title = `Collapse the ${word} column into a narrow strip to make more room.`;
     const foldedBadge = countBadge(0);
     const foldedRail = withFeatureSettings(`order.${key}`, el("button", { className: `rail ${STATUS_INFO[key].cls}`, ariaLabel: `Show ${word}`,
+      title: `Expand the ${word} column back into view.`,
       data: { focusKey: `grp:${key}` }, attr: { "aria-expanded": "false" }, onclick: () => setUi({ folded: boardUi.folded.filter((k) => k !== key) }),
     }, statusIcon(key), el("span", { textContent: word }), foldedBadge));
     lanes.set(key, { ...makeLanesColumn(key, foldBtn), emptyRail: makeLanesEmptyRail(key), foldedRail, foldedBadge, filled: false });
   }
-  const doneCol = makeLanesColumn("done", attrs(iconButton("Fold Done", "right", () => setUi({ doneOpen: false })), { "aria-expanded": "true", "data-focus-key": "grp:done" }));
+  const doneFoldBtn = attrs(iconButton("Fold Done", "right", () => setUi({ doneOpen: false })), { "aria-expanded": "true", "data-focus-key": "grp:done" });
+  doneFoldBtn.title = "Collapse the Done column to save space.";
+  const doneCol = makeLanesColumn("done", doneFoldBtn);
   const railBadge = countBadge(0);
-  const rail = withFeatureSettings("order.done", el("button", { className: "rail", ariaLabel: "Show Done", data: { focusKey: "grp:done" }, attr: { "aria-expanded": "false" }, onclick: () => setUi({ doneOpen: true }) },
+  const rail = withFeatureSettings("order.done", el("button", { className: "rail", ariaLabel: "Show Done", title: "Expand the Done column to view completed tasks.", data: { focusKey: "grp:done" }, attr: { "aria-expanded": "false" }, onclick: () => setUi({ doneOpen: true }) },
     statusIcon("done"), el("span", { textContent: "Done" }), railBadge));
   return (slots.wideState = { cols, lanes, doneCol, rail, railBadge });
 }
@@ -146,6 +150,7 @@ function ensureLanesNarrow(slots) {
   for (const key of STATUS_ORDER) {
     const word = STATUS_INFO[key].word, countEl = el("b", { textContent: "0" });
     const btn = el("button", { className: `ctr ${STATUS_INFO[key].cls}`, id: `lanes-tab-${key}`, ariaLabel: `${word}, 0`,
+      title: `Show or focus the ${word} column. ${STATUS_TIPS[key] || ""}`.trim(),
       data: { tab: key, focusKey: `tab:${key}` }, attr: { "aria-pressed": "false" }, onclick: () => setUi({ tab: boardUi.tab === key ? "" : key }),
     }, countEl, el("span", { textContent: word }));
     tabs.set(key, { btn, countEl, word }); counters.append(btn);

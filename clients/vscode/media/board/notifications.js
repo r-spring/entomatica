@@ -195,7 +195,7 @@
       id: 'notif-btn',
       type: 'button',
       className: 'b b-ghost nf-btn',
-      title: 'Recent notifications',
+      title: 'Show recent alerts for cards that need your input, finished, or hit errors.',
       ariaLabel: 'Notifications',
       data: { focusKey: 'notif-toggle' },
       attr: { 'aria-expanded': 'false', 'aria-haspopup': 'dialog' },
@@ -206,7 +206,7 @@
     }, icon('bell'), nfBadge);
 
     const nfCount = el('span', { className: 'nf-count' });
-    const nfClearBtn = button('Clear', () => send('clearNotifications'), 'Clear recent notifications', 'b-ghost');
+    const nfClearBtn = button('Clear', () => send('clearNotifications'), 'Dismiss all notifications from this list.', 'b-ghost');
     const nfCloseBtn = iconButton('Close', 'x', () => closePopover());
     const nfList = el('div', { className: 'nf-list', data: { scroll: 'nf-list' } });
     const nfEmpty = el('div', { className: 'nf-empty', textContent: 'No recent notifications.' });

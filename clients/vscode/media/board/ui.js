@@ -65,8 +65,16 @@ const STATUS_INFO = {
   queued: { word: "Queued", icon: "clock", cls: "s-queued" },
   done: { word: "Done", icon: "done", cls: "s-done" },
 };
+const STATUS_TIPS = {
+  all: "Show cards in every status.",
+  "needs-input": "Waiting for your answer or approval before continuing.",
+  review: "Session turn ended; ready for you to inspect, resume, or finish.",
+  running: "Session is actively running right now.",
+  queued: "Waiting in the queue until started or a slot opens.",
+  done: "Completed or closed tasks.",
+};
 const statusIcon = (key) => el("span", { className: `sti ${STATUS_INFO[key].cls}` }, icon(STATUS_INFO[key].icon));
-const statusPill = (key) => el("span", { className: `pill ${STATUS_INFO[key].cls}` }, icon(STATUS_INFO[key].icon), STATUS_INFO[key].word);
+const statusPill = (key) => el("span", { className: `pill ${STATUS_INFO[key].cls}`, title: STATUS_TIPS[key] || STATUS_INFO[key].word }, icon(STATUS_INFO[key].icon), STATUS_INFO[key].word);
 const columnOf = (t) => t.status;
 const turnEnded = (t) => columnOf(t) === "review" || columnOf(t) === "needs-input";
 
@@ -143,7 +151,7 @@ const iconButton = (label, iconName, onclick) => el("button", { type: "button", 
 const actionRow = (main, rest, stop, more) => el("div", { className: "acts" }, ...main, ...rest, el("span", { className: "sp" }), el("span", { className: "acts-end" }, stop, more));
 
 function newTaskBtn(kind = "b-pri") {
-  const b = dress(button("New task", () => openComposer()), kind);
+  const b = dress(button("New task", () => openComposer(), "Open the New task form to create and start (or queue) a task (shortcut: N)."), kind);
   b.classList.add("task-btn");
   b.dataset.focusKey = "new";
   return b;
@@ -153,19 +161,20 @@ function emptyState() {
     ? button(`Import from Entomatical (${state.entomaticalTasks} cards)…`, () => send("importEntomatical"), "Convert open and done Entomatical cards with their history into this board. Leaves .entomatical/ untouched.", "b-sec")
     : null;
   return el("div", { className: "empty" }, el("h3", { textContent: "No cards yet" }),
-    el("p", { textContent: "Write a task. It stays in Queued until you choose Start." }),
+    el("p", { textContent: "Create a task to start it right away, or click Queue task to hold it for later." }),
     el("div", { className: "acts" }, newTaskBtn(), legacyBtn));
 }
 function groupHead(key, count, onToggle, open) {
   const { word, cls } = STATUS_INFO[key], parts = [statusIcon(key), word, countBadge(count)];
   if (!onToggle) return el("h3", { className: `grp ${cls}` }, ...parts);
   return el("h3", { className: `grp ${cls}` },
-    el("button", { type: "button", className: "grp-btn", onclick: onToggle, data: { focusKey: `grp:${key}` }, attr: { "aria-expanded": String(!!open) } }, ...parts, icon(open ? "down" : "right")));
+    el("button", { type: "button", className: "grp-btn", title: `Expand or collapse the ${word} section.`, onclick: onToggle, data: { focusKey: `grp:${key}` }, attr: { "aria-expanded": String(!!open) } }, ...parts, icon(open ? "down" : "right")));
 }
 
 function filterChips(model, filter, onPick) {
   const chip = (key, label, n) => el("button", {
     type: "button", className: `${key === filter ? "fc on" : "fc"}${key === "all" ? "" : ` ${STATUS_INFO[key].cls}`}`,
+    title: key === "all" ? STATUS_TIPS.all : `Show only ${label} cards. ${STATUS_TIPS[key] || ""}`.trim(),
     data: { focusKey: `filter:${key}`, filter: key }, attr: { "aria-pressed": String(key === filter) },
     onclick: () => onPick(key),
   }, key === "all" ? null : el("span", { className: "fc-dot", attr: { "aria-hidden": "true" } }), label, el("b", { textContent: String(n) }));
@@ -197,7 +206,7 @@ function summaryRoot(tag, className, m, ...kids) {
     attr: on ? { "aria-current": "true" } : undefined,
   }, ...kids);
 }
-const summaryBadges = (m) => m.pinned ? [el("span", { className: "pin-mark", ariaLabel: "Pinned", title: "Pinned" }, icon("pin"))] : [];
+const summaryBadges = (m) => m.pinned ? [el("span", { className: "pin-mark", ariaLabel: "Pinned", title: "Pinned to the top of its column" }, icon("pin"))] : [];
 const summaryTitle = (m) => el("button", { type: "button", className: "tt", textContent: m.title, title: m.title, data: { open: "", focusKey: `tt:${m.id}` } });
 // How long ago a live line was said, by the second, as the original app's live line counted
 // (media/board/card.js, its data-live-line spans ticked each second;

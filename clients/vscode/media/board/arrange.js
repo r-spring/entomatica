@@ -241,7 +241,7 @@ function cardPart(part, sec, t) {
   const h3 = sec.querySelector(":scope > h3"), rest = [...sec.childNodes].filter((n) => n !== h3);
   if (rest.length === 1 && rest[0].tagName === "DETAILS") return sec;
   const label = h3 || el("h3", { textContent: CARD_PARTS.find(([k]) => k === part)?.[1] || part });
-  sec.replaceChildren(withToggle(el("details", { className: "part-fold" }, el("summary", {}, label), ...rest), partsOpen, `${part}:${t.id}`));
+  sec.replaceChildren(withToggle(el("details", { className: "part-fold" }, el("summary", { title: "Expand or collapse this section of the card." }, label), ...rest), partsOpen, `${part}:${t.id}`));
   return sec;
 }
 
@@ -295,7 +295,7 @@ function boardMenuAt(node) {
 
 // The cards part of Controls: size, the order you set, and the parts of an open card.
 function cardsControls() {
-  const size = choose("Card size in Lanes", CARD_SIZES);
+  const size = choose("Card size in Lanes", CARD_SIZES, "Choose how much detail each card shows in Lanes: Compact (one line), Normal, or Roomy (more prompt and reply text).");
   size.value = boardUi.cardSize || "normal";
   size.onchange = () => setCardSize(size.value);
   const putBack = button("Put every lane back in its own order", () => {

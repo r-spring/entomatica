@@ -572,10 +572,10 @@ function cardActions(t, full) {
   if (typeof BoardCardBadges === "object" && BoardCardBadges.canCloseLanded(t)) {
     rest.push(taskAction(t, "Close (work landed)…", "closeLanded", "Remove its worktree and branch and mark it done. Nothing is committed, merged or pushed. You confirm first."));
   }
-  // With a 0.9.0 command: its work brought into the project folder while it goes on.
+  // With a 0.9.0 command: sync a worktree task's work into the main folder while it keeps running.
   if (deliverable(t)) {
-    rest.push(taskAction(t, "Deliver now…", "deliverNow", "Commit what is loose in its folder, merge the project’s branch into it, and move the main folder up to it. Nothing is pushed, and it goes on as it is. You confirm first."));
-    rest.push(taskAction(t, "Deliver every…", "chooseDelivery", "Choose every how many turns its work is brought into the main folder by itself, or not at all"));
+    rest.push(taskAction(t, "Sync to main now…", "deliverNow", "Commits uncommitted files in this task’s worktree, merges main into its branch, and fast-forwards your main project folder right now. Never pushes, never runs checks, and keeps the task and worktree open. Asks to confirm first."));
+    rest.push(taskAction(t, "Auto-sync to main…", "chooseDelivery", "Choose how often this worktree task automatically commits its changes, merges main, and fast-forwards your main folder while running (or turn it off). Never pushes or closes the task."));
   }
   if (!isRunning(t)) {
     rest.push(button("Edit…", (e) => { e.stopPropagation(); openTaskEditor(t); }, "Change its title, prompt, agent or where it opens", "b-sec"));
@@ -674,7 +674,7 @@ window.addEventListener("blur", closeMenu);
 // A menu cannot open another, so Snooze's three choices are listed in place of its button.
 const menuRest = (t, rest) => rest.flatMap((b) => (b.dataset.cardAction === "snooze" ? snoozeItems(t) : [b]));
 function moreButton(t, onCard = false) {
-  const more = el("button", { type: "button", className: "b b-sec b-ico", ariaLabel: `More actions for ${t.title}`, title: "More actions", data: { focusKey: `more:${t.id}` }, attr: { "aria-haspopup": "menu" } }, icon("more"));
+  const more = el("button", { type: "button", className: "b b-sec b-ico", ariaLabel: `More actions for ${t.title}`, title: "Open all actions for this card: edit, sync to main, diff, merge, finish, delete, and more.", data: { focusKey: `more:${t.id}` }, attr: { "aria-haspopup": "menu" } }, icon("more"));
   more.onclick = (e) => {
     e.stopPropagation();
     const live = renderTasksById.get(t.id);
@@ -946,7 +946,7 @@ function openFinishFixDialog(t) {
   const mode = choose("Settings", [
     ["same", "Same provider & settings"],
     ["custom", "Different provider, model & settings"],
-  ]);
+  ], "Choose whether to reuse this task’s agent and settings or pick different ones to diagnose and fix the Finish error.");
   mode.value = canUseSame ? "same" : "custom";
 
   const placeItemsFor = (prov) => {
@@ -955,7 +955,7 @@ function openFinishFixDialog(t) {
   };
 
   // Same-settings target: keeps provider/model/effort/permission/account, lets user pick panel or terminal.
-  const samePlace = choose("Open fix session in", placeItemsFor(t.provider));
+  const samePlace = choose("Open fix session in", placeItemsFor(t.provider), "Where the fix session opens: an IDE panel, a regular terminal tab, or a held terminal that keeps running.");
   samePlace.value = [...samePlace.options].some((o) => o.value === t.place) ? t.place : (samePlace.options[0]?.value || "terminal");
   const sameSummaryText = canUseSame
     ? [PROVIDER_NAMES[t.provider], t.model || "default model", t.effort && (EFFORT_NAMES[t.effort] || t.effort), t.permission && (PERMISSION_WORDS[t.permission] || t.permission), t.account || "default account"].filter(Boolean).join(" · ")
@@ -965,14 +965,15 @@ function openFinishFixDialog(t) {
     field("Open in", samePlace));
 
   // Custom-settings dropdowns: reuse the exact existing controls from openTaskEditor.
-  const provider = choose("Agent", AGENT_PROVIDERS);
+  const provider = choose("Agent", AGENT_PROVIDERS, "Choose which AI agent runs the fix session.");
   provider.value = PROVIDER_NAMES[t.provider] ? t.provider : AGENT_PROVIDERS[0][0];
-  const model = el("input", { type: "text", value: t.provider === provider.value ? t.model : "", placeholder: "Its default" });
-  const effort = choose("Effort", [["", "Its default"], ...Object.entries(EFFORT_NAMES)]);
+  const model = el("input", { type: "text", value: t.provider === provider.value ? t.model : "", placeholder: "Its default", title: "Type a custom model ID, or leave empty to use the agent’s default model." });
+  const effort = choose("Effort", [["", "Its default"], ...Object.entries(EFFORT_NAMES)], "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost.");
   effort.value = t.provider === provider.value ? t.effort : "";
-  const permission = choose("Permissions", [["", "Its default"], ["ask", "Ask before acting"], ["edits", "Accept edits"], ["auto", "Auto"], ["plan", "Plan only"], ["bypass", "Bypass permissions"]]);
+  const permission = choose("Permissions", [["", "Its default"], ["ask", "Ask before acting"], ["edits", "Accept edits"], ["auto", "Auto"], ["plan", "Plan only"], ["bypass", "Bypass permissions"]],
+    "Controls what the agent can do without asking: Ask prompts first, Edits accepts file edits, Auto approves routine steps, Plan is read-only, Bypass skips all prompts.");
   permission.value = t.provider === provider.value ? t.permission : "";
-  const place = choose("Opens in", placeItemsFor(provider.value));
+  const place = choose("Opens in", placeItemsFor(provider.value), "Where the fix session opens: an IDE panel, a regular terminal tab, or a held terminal.");
   const syncCustomPlaces = () => {
     const was = place.value || t.place;
     fillSelect(place, placeItemsFor(provider.value));
@@ -981,7 +982,8 @@ function openFinishFixDialog(t) {
   syncCustomPlaces();
   place.value = [...place.options].some((o) => o.value === t.place) ? t.place : (place.options[0]?.value || "terminal");
 
-  const account = choose("Account", [["", "Default account"], ...(state.accounts || []).map((a) => [a.name, `${a.name} · ${PROVIDER_NAMES[a.provider] || a.provider}`])]);
+  const account = choose("Account", [["", "Default account"], ...(state.accounts || []).map((a) => [a.name, `${a.name} · ${PROVIDER_NAMES[a.provider] || a.provider}`])],
+    "Choose which logged-in account runs this fix session.");
   account.value = t.provider === provider.value ? t.account : "";
   const [accountRoomHere, accountNoteHere] = signInHintEls();
   const paintAccount = (fill) => {
@@ -1040,7 +1042,7 @@ function openFinishFixDialog(t) {
   }, "Open a new panel or terminal with the Finish error and verbose output to fix it", "b-pri");
 
   dlg.append(
-    el("div", { className: "row" }, el("h2", { textContent: `Fix Finish error for #${t.id}` }), el("span", { className: "sp" }), button("Cancel", () => dlg.close(), "", "b-sec"), startBtn),
+    el("div", { className: "row" }, el("h2", { textContent: `Fix Finish error for #${t.id}` }), el("span", { className: "sp" }), button("Cancel", () => dlg.close(), "Close without starting a fix session.", "b-sec"), startBtn),
     el("div", { className: "form" }, field("Mode", mode)),
     sameBox,
     customBox,
@@ -1089,7 +1091,7 @@ function changesView(t) {
     if (files.length) parts.push(fileList(files, total, `Files changed on ${branch}`, t));
   }
   const loose = Array.isArray(c.loose) ? c.loose : [];
-  if (loose.length) parts.push(el("details", { className: "ev-loose" }, el("summary", { textContent: `${plural(loose.length, "file")} not committed in its folder` }), fileList(loose, loose.length, "Files not committed", t)));
+  if (loose.length) parts.push(el("details", { className: "ev-loose" }, el("summary", { textContent: `${plural(loose.length, "file")} not committed in its folder`, title: "Show files in this task’s folder that have uncommitted changes." }), fileList(loose, loose.length, "Files not committed", t)));
   else if (c.has_folder) parts.push(el("p", { className: "muted", textContent: "Everything in its folder is committed." }));
   parts.push(again);
   return parts;
@@ -1125,7 +1127,7 @@ function turnsView(t) {
   const d = detailOf(t), turns = Array.isArray(d?.turns) ? d.turns.filter((u) => u && typeof u === "object").sort((a, b) => (b.id || 0) - (a.id || 0)) : [];
   if (!turns.length) return null;
   const whole = turnsAll.has(t.id), shown = whole ? turns : turns.slice(0, 4);
-  const more = turns.length > 4 ? Object.assign(button(whole ? "Show the latest only" : `Show all ${turns.length}`, () => { turnsAll[whole ? "delete" : "add"](t.id); render(); }), { className: "link" }) : null;
+  const more = turns.length > 4 ? Object.assign(button(whole ? "Show the latest only" : `Show all ${turns.length}`, () => { turnsAll[whole ? "delete" : "add"](t.id); render(); }, "Switch between the latest 4 prompt/answer turns and the full history."), { className: "link" }) : null;
   return [el("ol", { className: "turns", ariaLabel: "Prompts, newest first, each with the start of its answer" }, ...shown.map((u) => {
     const ended = u.replied != null, prompt = typeof u.prompt === "string" ? u.prompt.trim() : "", reply = typeof u.reply === "string" ? u.reply.trim() : "";
     return el("li", {},
@@ -1163,11 +1165,11 @@ function terminalView(t) {
   const how = cardPartMode("screen");
   if (how !== "hidden" && cardTermOn(t)) {
     const term = cardTermView(t);
-    return how === "collapsed" ? withToggle(el("details", { className: "part-fold" }, el("summary", { textContent: "Terminal" }), term), partsOpen, `screen:${t.id}`) : term;
+    return how === "collapsed" ? withToggle(el("details", { className: "part-fold" }, el("summary", { textContent: "Terminal", title: "Expand or collapse the live interactive terminal for this running session." }), term), partsOpen, `screen:${t.id}`) : term;
   }
   const screen = how === "hidden" ? null : el("pre", { className: "screen", data: { screen: t.id }, attr: { tabindex: "0", "aria-label": `Screen of ${t.title}, read-only` } });
   const why = cardTermFellBack.get(t.id);
-  return [how === "collapsed" ? withToggle(el("details", { className: "part-fold" }, el("summary", { textContent: "Screen" }), screen), partsOpen, `screen:${t.id}`) : screen,
+  return [how === "collapsed" ? withToggle(el("details", { className: "part-fold" }, el("summary", { textContent: "Screen", title: "Expand or collapse the read-only screen capture of this running session." }), screen), partsOpen, `screen:${t.id}`) : screen,
     why ? el("p", { className: "muted", textContent: why }) : null, typeInView(t)];
 }
 // F89 (Sidebar 0.6.18, with a 0.19.0 command): a real terminal in the open card of a held running
@@ -1206,6 +1208,7 @@ const TYPE_KEY_BUTTONS = [["Enter", "enter", "Press Enter in the session"], ["Es
 function typeInView(t, lineOnly = false) {
   const id = t.id;
   const box = el("input", { type: "text", className: "type-line", value: typeDrafts.get(id) || "", maxLength: 4000, placeholder: lineOnly ? "Write a message, then press Enter" : "Type a line, then press Enter",
+    title: lineOnly ? "Type a follow-up message and press Enter to send it to this running panel conversation." : "Type a line and press Enter to send it directly into this running terminal session.",
     ariaLabel: lineOnly ? `Send a message to the conversation of ${t.title}` : `Type into the live session of ${t.title}`, data: { focusKey: `type:${id}` }, attr: { autocomplete: "off", spellcheck: "false" } });
   box.addEventListener("input", () => { if (box.value) typeDrafts.set(id, box.value); else typeDrafts.delete(id); });
   box.addEventListener("keydown", (e) => {
@@ -1251,7 +1254,7 @@ function activityView(t) {
   const all = t.timeline || [];
   if (!all.length) return null;
   const whole = showAll.has(t.id), shown = whole ? all : all.slice(-8);
-  const more = all.length > 8 ? Object.assign(button(whole ? "Show latest only" : `Show all ${all.length}`, () => { showAll[whole ? "delete" : "add"](t.id); render(); }), { className: "link" }) : null;
+  const more = all.length > 8 ? Object.assign(button(whole ? "Show latest only" : `Show all ${all.length}`, () => { showAll[whole ? "delete" : "add"](t.id); render(); }, "Switch between the latest 8 activity events and the full log."), { className: "link" }) : null;
   return [el("div", { className: "timeline" }, ...shown.slice().reverse().map((e) => el("div", { textContent: `${clock(e.t)}  ${e.text}${e.n > 1 ? `  ×${e.n}` : ""}`,
     title: e.tip ? `${e.tip}\n${stamp(e.t)}` : stamp(e.t) }))), more];
 }
@@ -1298,7 +1301,7 @@ function kidsView(t) {
   return el("ul", { className: "kids", ariaLabel: "Subtasks" }, ...kids.map((k) => {
     const status = columnOf(k), { word, cls } = STATUS_INFO[status];
     return el("li", { className: cls, data: { provider: providerKey(k) } },
-      el("button", { type: "button", className: "k-open", data: { id: k.id, open: "", focusKey: `kid:${k.id}` } }, statusIcon(status), el("span", { className: "k-t", textContent: k.title }), el("span", { className: "k-s", textContent: word })),
+      el("button", { type: "button", className: "k-open", title: `Open subtask #${k.id}: ${k.title} (${word})`, data: { id: k.id, open: "", focusKey: `kid:${k.id}` } }, statusIcon(status), el("span", { className: "k-t", textContent: k.title }), el("span", { className: "k-s", textContent: word })),
       cardStopButton(k));
   }));
 }
@@ -1314,6 +1317,7 @@ function card(t, opts = {}) {
   const { brief = false, nohead = false, pager = null } = opts, live = renderLiveSet.has(t.id), column = columnOf(t), pinned = isPinned(t.id);
   const sessionId = sessionShort(t), treeInfo = taskTreeInfo(t);
   const pinBtn = iconButton(pinned ? "Unpin card" : "Pin card", "pin", () => togglePin(t.id));
+  pinBtn.title = pinned ? "Unpin this card so it returns to normal column order." : "Pin this card to the top of its column so it stays easy to find.";
   attrs(pinBtn, { "aria-pressed": String(pinned), "data-focus-key": `pin:${t.id}` }); if (pinned) pinBtn.classList.add("pinned");
   const chips = cardChips(t);
   // A session waiting for an answer says how long it has waited, and work in review how long it has been there.
@@ -1412,7 +1416,7 @@ function card(t, opts = {}) {
       handing() && t.openTodos > 0 ? el("span", { className: "muted todo-open", textContent: `${t.openTodos} open`, title: "Left pending or in progress when its last turn ended" }) : null), todoView(t)), t),
     brief ? null : turnsSec, brief ? null : promptsSec, brief ? null : activitySec, brief ? null : timelineSec, brief ? null : delegationSec, brief ? null : detailsSec,
     brief && (turnsSec || promptsSec || activitySec || timelineSec || delegationSec || detailsSec) ? withToggle(el("details", { className: "more" },
-      el("summary", {}, icon("right"), el("span", { textContent: "Prompt and details" })), el("div", { className: "d-body" }, turnsSec, promptsSec, activitySec, timelineSec, delegationSec, detailsSec)), briefOpen, t.id) : null));
+      el("summary", { title: "Expand or collapse this card’s full prompt, turn history, activity log, timeline, and technical details." }, icon("right"), el("span", { textContent: "Prompt and details" })), el("div", { className: "d-body" }, turnsSec, promptsSec, activitySec, timelineSec, delegationSec, detailsSec)), briefOpen, t.id) : null));
   eaCardTools(node, t, acts);
   return node;
 }
@@ -1449,7 +1453,7 @@ const OTHER_MODEL = "\u0001other";
 const liveModelMenus = new Set();
 const listedModels = (provider) => (handing() && state.models && PROVIDER_NAMES[provider] ? state.models[provider] || { at: 0, choices: [] } : null);
 function modelMenu(providerOf, input, effort, keepEffort = "") {
-  const pick = choose("Model", []);
+  const pick = choose("Model", [], "Choose which AI model this agent uses. Leave on default to use the provider’s own default model.");
   pick.hidden = true;
   const note = el("span", {}), ask = Object.assign(button("", () => send("modelsSync", { provider: providerOf() })), { className: "link" });
   const line = el("p", { className: "muted cmp-models", hidden: true }, note, " ", ask);
@@ -1515,12 +1519,15 @@ const titleLabel = el("label", { className: "vh", htmlFor: "task-title", textCon
 const titleBox = el("input", { type: "text", id: "task-title", className: "cmp-title", placeholder: "Title (optional: the prompt’s first line is used)", maxLength: 200, value: draft.title || "", ariaLabel: "Task title", hidden: !showTitleBox() });
 // The title Load handoff put in the box, which counts as nobody's typing while it is unchanged.
 let filledTitle = "";
-const promptBox = el("textarea", { id: "task-prompt", rows: 4, placeholder: "What should it do?", value: draft.prompt || "", attr: { "aria-describedby": "ea-prompt-hint ea-reason" } });
-const providerBox = choose("Agent", [["", "No agent · a terminal"], ...AGENT_PROVIDERS]);
-const modelBox = el("input", { type: "text", className: "cmp-model", placeholder: "Model · its default", ariaLabel: "Model", title: "A model name the agent knows. Empty uses its own default.", value: draft.model || "", attr: { list: "task-models" } });
+const promptBox = el("textarea", { id: "task-prompt", rows: 4, placeholder: "What should it do?", title: "Describe what you want the agent to do. Press Ctrl+Enter to add and start right away, or click Queue task to hold it in Queued.", value: draft.prompt || "", attr: { "aria-describedby": "ea-prompt-hint ea-reason" } });
+const providerBox = choose("Agent", [["", "No agent · a terminal"], ...AGENT_PROVIDERS],
+  "Choose which AI agent runs this task, or pick No agent to open a plain terminal with a program you choose.");
+const modelBox = el("input", { type: "text", className: "cmp-model", placeholder: "Model · its default", ariaLabel: "Model", title: "Type a model ID the agent understands, or leave blank to use its default model.", value: draft.model || "", attr: { list: "task-models" } });
 const modelList = el("datalist", { id: "task-models" });
-const effortBox = choose("Effort", [["", "Effort · its default"], ...Object.entries(EFFORT_NAMES)]);
-const permissionBox = choose("Permissions", [["", "Permissions · its default"], ["ask", "Ask before acting"], ["edits", "Accept edits"], ["auto", "Auto"], ["plan", "Plan only"], ["bypass", "Bypass permissions"]]);
+const effortBox = choose("Effort", [["", "Effort · its default"], ...Object.entries(EFFORT_NAMES)],
+  "How hard the model thinks before answering. Higher effort gives deeper reasoning but takes longer and uses more quota.");
+const permissionBox = choose("Permissions", [["", "Permissions · its default"], ["ask", "Ask before acting"], ["edits", "Accept edits"], ["auto", "Auto"], ["plan", "Plan only"], ["bypass", "Bypass permissions"]],
+  "Controls what the agent may do without asking: Ask prompts first, Edits auto-accepts file edits, Auto approves routine actions, Plan is read-only, and Bypass skips every approval prompt.");
 // "New tasks start on the permission used last", a switch in Controls kept for the board as
 // ui.carry-permission (bar.js). Off until you turn it on: then Bypass is carried over too, and the
 // form says so whenever what it shows was carried over and is Bypass.
@@ -1530,7 +1537,8 @@ let carriedBypass = !formOwn && draft.permission === "bypass";
 const permissionNote = el("p", { className: "cmp-limit-note warn", hidden: true, role: "status", textContent: "Bypass, as on your last task: it skips every approval. Pick another to change it." });
 const paintPermissionNote = () => { permissionNote.hidden = !(carriedBypass && permissionBox.value === "bypass" && providerBox.value); };
 permissionBox.addEventListener("change", (e) => { if (e.isTrusted) carriedBypass = false; paintPermissionNote(); });
-const placeBox = choose("Opens in", [["terminal", "This terminal"]]);
+const placeBox = choose("Opens in", [["terminal", "This terminal"]],
+  "Where the session opens: This terminal (ends if its tab closes), Terminal that keeps running (survives closing VS Code), or the agent’s own IDE panel.");
 // Under the place, for a Codex task in Codex's panel (0.15.0): what the permission starts it with,
 // and whether Codex's panel in this window is connected, with the way on.
 const codexPlaceNote = el("div", { className: "cmp-limit-note cmp-codex", hidden: true });
@@ -1554,12 +1562,13 @@ function paintGrokPlace(provider) {
   grokPlaceNote.hidden = !shown;
   grokPlaceNote.replaceChildren(...(shown ? [el("p", { className: "muted", textContent: "Its conversation runs in Grok’s own panel, through entomatica-grok. You answer its approvals and questions yourself, in Grok’s panel." }), grokConnectionView()].filter(Boolean) : []));
 }
-const accountBox = choose("Account", [["", "Default account"]]);
+const accountBox = choose("Account", [["", "Default account"]],
+  "Choose which logged-in account runs this task. Shows remaining allowance and automatically avoids accounts at a usage limit.");
 // The tasks this one waits for, and the commands that check its work. Shown with a command that has them.
 const afterBox = el("input", { type: "text", className: "cmp-after", placeholder: "After · task numbers, such as 3, 5", ariaLabel: "Wait for these tasks", maxLength: 200,
-  title: "It may start only once each of these tasks is done", value: draft.after || "" });
+  title: "Wait to start until these task numbers are marked Done (for example: 3, 5). Leave blank to start right away.", value: draft.after || "" });
 const checksBox = el("textarea", { rows: 2, className: "cmp-checks", placeholder: "Checks · one command a line, run in its folder", ariaLabel: "Checks", value: draft.checks || "",
-  title: "Commands that must succeed in the task’s folder for its work to be accepted. Finish runs them. They run in your name." });
+  title: "Shell commands (one per line) run in the task’s folder before Finish accepts the work. They run under your own user account." });
 const orderRow = el("div", { className: "cmp-more", hidden: true }, field("", afterBox), field("", checksBox));
 // An on/off choice is a button whose own words say what is chosen (the idea of F100 in the original
 // app's list; written here for this board). It keeps `checked` and says "change", as the checkbox it
@@ -1574,12 +1583,12 @@ function toggleButton(checked, onText, offText, title) {
   return b;
 }
 const worktreeBox = toggleButton(!!draft.worktree, "Own worktree", "In the project’s folder",
-  "Own worktree: a new Git branch and folder for this task alone, which needs a Git project with at least one commit. In the project’s folder: it works where you do. Click to switch.");
-// With a 0.9.0 command and Own worktree: every how many turns its work is brought into the project
-// folder. It follows the board's setting (none for a subtask, as the command gives) until changed.
-const deliverBox = choose("Deliver to the main folder", DELIVER_TURNS.map(([n, w]) => [String(n), w]));
-deliverBox.title = "Every how many turns its work is brought into the main folder while it goes on: committed, merged and moved up, never pushed. Controls sets what a new task starts with.";
-const deliverField = el("label", { className: "cmp-dlv", hidden: true }, el("span", { textContent: "Deliver" }), deliverBox);
+  "Own worktree: creates an isolated Git branch and folder so this task won’t disturb your main workspace. In the project’s folder: edits your current workspace directly. Click to switch.");
+// With a 0.9.0 command and Own worktree: how often uncommitted work in the worktree is committed,
+// merged with main, and fast-forwarded into the main folder while the task keeps running.
+const SYNC_TO_MAIN_TIP = "Automatically commits uncommitted work in this task’s worktree, merges main into its branch, and fast-forwards your main project folder every few turns while the task keeps running. Never pushes, never stops the task, and leaves its worktree in place.";
+const deliverBox = choose("Sync to main", DELIVER_TURNS.map(([n, w]) => [String(n), w]), SYNC_TO_MAIN_TIP);
+const deliverField = el("label", { className: "cmp-dlv", hidden: true, title: SYNC_TO_MAIN_TIP }, el("span", { textContent: "Sync to main" }), deliverBox);
 let deliverTouched = false, deliverKey = "";
 deliverBox.addEventListener("change", () => { deliverTouched = true; });
 const modelPicker = modelMenu(() => providerBox.value, modelBox, effortBox);
@@ -1589,14 +1598,16 @@ providerBox.value = PROVIDER_NAMES[draft.provider] ? draft.provider : "";
 effortBox.value = EFFORT_NAMES[draft.effort] ? draft.effort : "";
 permissionBox.value = PERMISSION_WORDS[draft.permission] ? draft.permission : "";
 const subtaskName = el("span", {});
-const subtaskOf = el("div", { className: "cmp-sub", hidden: true }, icon("branch"), subtaskName, iconButton("Not a subtask", "x", () => { parentId = ""; syncComposer(); }));
+const detachSubtaskBtn = iconButton("Not a subtask", "x", () => { parentId = ""; syncComposer(); });
+detachSubtaskBtn.title = "Detach from the parent task and create this as a standalone top-level task instead.";
+const subtaskOf = el("div", { className: "cmp-sub", hidden: true }, icon("branch"), subtaskName, detachSubtaskBtn);
 const eaRun = el("div", { className: "ea-run", id: "ea-run" });
 const eaReason = el("p", { className: "ea-reason", id: "ea-reason", role: "status" });
-const taskButton = button("Add task", () => submitTask(true), "Add and start immediately (Ctrl+Enter)", "b-pri");
+const taskButton = button("Add task", () => submitTask(true), "Adds this task and starts it right away in the chosen place (Ctrl+Enter). If all slots are full or it waits on another task, it stays in Queued.", "b-pri");
 // Every button that makes a task shares one look: the primary one, with a golden edge (F190).
 taskButton.classList.add("task-btn");
 taskButton.setAttribute("aria-describedby", "ea-run ea-reason");
-const queueButton = button("Queue task", () => submitTask(false), "Add to Queued without starting it", "queue-task-btn");
+const queueButton = button("Queue task", () => submitTask(false), "Adds this task to Queued without starting it, so you can review, edit, or start it later.", "queue-task-btn");
 queueButton.setAttribute("aria-describedby", "ea-run ea-reason");
 // With a 0.6.0 command: how much the chosen sign-in has used, and a note when it is at a limit
 // (accounts.js). A pick the person makes is remembered for its provider.
@@ -1887,8 +1898,10 @@ const taskForm = el("section", { className: "form cmp" }, subtaskOf, recipeBarSl
 const OWN_BOXES = new Set([titleBox, promptBox, providerBox, modelBox, modelPicker.pick, effortBox, permissionBox, placeBox, accountBox, afterBox, checksBox]);
 for (const type of ["input", "change"]) taskForm.addEventListener(type, (e) => { if (e.isTrusted && OWN_BOXES.has(e.target)) markFormOwn(); }, true);
 worktreeBox.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
+const closeComposerBtn = iconButton("Close", "x", () => closeComposer());
+closeComposerBtn.title = "Close the New task form. Your unfinished draft stays saved.";
 const composerBox = el("div", { className: "cmp-wrap" },
-  el("div", { className: "cmp-h" }, el("h3", { textContent: "New task" }), agentLegend(), iconButton("Close", "x", () => closeComposer())), taskForm);
+  el("div", { className: "cmp-h" }, el("h3", { textContent: "New task" }), agentLegend(), closeComposerBtn), taskForm);
 
 // Control Desk Run Recipes: read or apply one preset combo (provider, model, effort, permission,
 // place, account) without auto-adding or auto-starting anything.
@@ -2044,7 +2057,7 @@ function syncComposer() {
       ? "Left empty, the prompt’s first line stands in until Claude Code names the task after its first reply. A title you type stays."
       : provider && commandAtLeast("0.7.0")
         ? "Left empty, the prompt’s first line stands in and the provider keeps its default IDE tab title. A title you type stays."
-        : "";
+        : "Optional title for this card. Leave blank to use the first line of your prompt.";
   }
   // The shared look may hide a control by name or by its Everyday preset, so this is asked each time.
   for (const node of [loadButton, previousButton]) node.hidden = !boardControlVisible(node.dataset.boardControl);
@@ -2057,8 +2070,8 @@ function syncComposer() {
   orderRow.hidden = !ordering;
   const after = ordering ? pageTaskList(afterBox.value) : [], checks = ordering ? pageCheckList(checksBox.value) : [];
   const reason = !snapshotReady ? "Loading board…" : !hasText ? "Write a task first" : !after ? "After takes task numbers, such as 3, 5" : !checks ? "At most 20 checks, each one line" : "";
-  taskButton.disabled = !!reason; taskButton.title = reason || "Add and start immediately (Ctrl+Enter)";
-  queueButton.disabled = !!reason; queueButton.title = reason || "Add to Queued without starting it";
+  taskButton.disabled = !!reason; taskButton.title = reason || "Adds this task and starts it right away in the chosen place (Ctrl+Enter). If all slots are full or it waits on another task, it stays in Queued.";
+  queueButton.disabled = !!reason; queueButton.title = reason || "Adds this task to Queued without starting it, so you can review, edit, or start it later.";
   setText(eaReason, reason); eaReason.hidden = !reason;
   const word = (box) => box.selectedOptions[0]?.textContent?.trim() || "";
   const holds = (after || []).filter((n) => { const k = renderTasksById.get(String(n)); return k && k.state !== "done"; });
@@ -2066,7 +2079,7 @@ function syncComposer() {
     : freeSlot() ? "Add task starts immediately · Queue task leaves it queued" : `Will queue · ${state.occupied} of ${state.limit} slots in use`;
   const settings = [provider ? PROVIDER_NAMES[provider] : "No agent: you pick a program when it starts", provider && modelBox.value.trim(), provider && effortBox.value && `${word(effortBox)} effort`,
     provider && permissionBox.value && word(permissionBox), word(placeBox), provider && accountBox.value, worktreeBox.checked && "Own worktree",
-    delivers && deliverBox.value !== "0" && `Delivered ${word(deliverBox).toLowerCase()}`,
+    delivers && deliverBox.value !== "0" && `Auto-syncs to main ${word(deliverBox).toLowerCase()}`,
     parent && `Subtask of ${parent.title}`,
     after?.length && `After ${numbered(after)}`, checks?.length && plural(checks.length, "check")].filter(Boolean).join(" · ");
   const runSig = JSON.stringify([action, settings, permissionBox.value]);
@@ -2236,13 +2249,14 @@ function newTaskFromSelection(sourceId, excerpt) {
 // ---- Edit a task -----------------------------------------------------------------------------
 function openTaskEditor(t) {
   const dlg = el("dialog", { className: "vs ea-dialog task-editor", ariaLabel: `Edit ${t.title}` });
-  const title = el("input", { type: "text", value: t.title, maxLength: 200 }), prompt = el("textarea", { rows: 6, value: t.prompt });
-  const provider = choose("Agent", [["", "No agent · a terminal"], ...AGENT_PROVIDERS]); provider.value = t.provider;
-  const model = el("input", { type: "text", value: t.model, placeholder: "Its default" });
-  const effort = choose("Effort", [["", "Its default"], ...Object.entries(EFFORT_NAMES)]); effort.value = t.effort;
-  const permission = choose("Permissions", [["", "Its default"], ["ask", "Ask before acting"], ["edits", "Accept edits"], ["auto", "Auto"], ["plan", "Plan only"], ["bypass", "Bypass permissions"]]); permission.value = t.permission;
+  const title = el("input", { type: "text", value: t.title, maxLength: 200, title: "Title shown on this card across the board." }), prompt = el("textarea", { rows: 6, value: t.prompt, title: "Instructions sent to the agent when this task starts." });
+  const provider = choose("Agent", [["", "No agent · a terminal"], ...AGENT_PROVIDERS], "Choose which AI agent runs this task, or No agent to run a terminal program you pick."); provider.value = t.provider;
+  const model = el("input", { type: "text", value: t.model, placeholder: "Its default", title: "Type a custom model ID, or leave blank to use the agent’s default model." });
+  const effort = choose("Effort", [["", "Its default"], ...Object.entries(EFFORT_NAMES)], "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost."); effort.value = t.effort;
+  const permission = choose("Permissions", [["", "Its default"], ["ask", "Ask before acting"], ["edits", "Accept edits"], ["auto", "Auto"], ["plan", "Plan only"], ["bypass", "Bypass permissions"]],
+    "Controls what the agent may do without asking: Ask prompts first, Edits accepts file edits, Auto approves routine actions, Plan is read-only, Bypass skips all approvals."); permission.value = t.permission;
   // Its agent's own panel is offered as on New task, and stays offered for the place it has now.
-  const place = choose("Opens in", [["terminal", "This terminal"]]);
+  const place = choose("Opens in", [["terminal", "This terminal"]], "Where this task’s session opens: This terminal, a held terminal that keeps running, or the agent’s IDE panel.");
   const placeChoices = () => {
     const was = place.value || t.place, panels = panelPlaces(provider.value).map(([v, label]) => [v, label.replace(/^Opens in /, "").replace(/^./, (c) => c.toUpperCase())]);
     if (!panels.length && t.place === "panel" && provider.value === t.provider) panels.push(["panel", panelName(t)]);
@@ -2250,7 +2264,8 @@ function openTaskEditor(t) {
     place.value = [...place.options].some((o) => o.value === was) ? was : "terminal";
   };
   placeChoices(); place.value = [...place.options].some((o) => o.value === t.place) ? t.place : "terminal";
-  const account = choose("Account", [["", "Default account"], ...(state.accounts || []).map((a) => [a.name, `${a.name} · ${PROVIDER_NAMES[a.provider] || a.provider}`])]); account.value = t.account;
+  const account = choose("Account", [["", "Default account"], ...(state.accounts || []).map((a) => [a.name, `${a.name} · ${PROVIDER_NAMES[a.provider] || a.provider}`])],
+    "Choose which logged-in account runs this task."); account.value = t.account;
   // With a 0.6.0 command it lists the agent's own accounts with their marks, as on New task, and
   // says how much the chosen one has used. Nothing is picked for the person here.
   const [accountRoomHere, accountNoteHere] = signInHintEls();
@@ -2281,14 +2296,14 @@ function openTaskEditor(t) {
   // What it waits for, and its checks. Its checks are known once its card has been open, and they
   // are sent only when they were changed here, so that an edit of anything else leaves them alone.
   const ordering = finishing(), known = detailOf(t), had = Array.isArray(known?.checks) ? known.checks.filter((c) => typeof c === "string") : [];
-  const after = el("input", { type: "text", value: t.needs.join(", "), placeholder: "Task numbers, such as 3, 5. Empty: it waits for none", maxLength: 200 });
-  const checks = el("textarea", { rows: 3, value: had.join("\n"), disabled: !known, placeholder: known ? "One command a line, run in its folder. Empty: no checks" : "Open its card first to read and change its checks" });
+  const after = el("input", { type: "text", value: t.needs.join(", "), placeholder: "Task numbers, such as 3, 5. Empty: it waits for none", title: "Wait to start until these task numbers are Done (for example: 3, 5). Clear to remove dependencies.", maxLength: 200 });
+  const checks = el("textarea", { rows: 3, value: had.join("\n"), disabled: !known, placeholder: known ? "One command a line, run in its folder. Empty: no checks" : "Open its card first to read and change its checks", title: "Shell commands (one per line) run in the task’s folder before Finish accepts the work." });
   let checksChanged = false;
   checks.addEventListener("input", () => { checksChanged = true; });
   const problem = el("p", { className: "ln err", role: "alert", hidden: true });
-  // With a 0.9.0 command, for a worktree task: every how many turns its work is brought into the project folder.
-  const delivers = deliverable(t), deliver = delivers ? choose("Deliver to the main folder", deliverChoices(t.deliver)) : null;
-  if (deliver) { deliver.value = String(t.deliver); deliver.title = "Every how many turns its work is brought into the main folder while it goes on, and when its session ends. Never pushed."; }
+  // With a 0.9.0 command, for a worktree task: how often worktree edits sync into the main folder.
+  const delivers = deliverable(t), deliver = delivers ? choose("Sync to main", deliverChoices(t.deliver), SYNC_TO_MAIN_TIP) : null;
+  if (deliver) deliver.value = String(t.deliver);
   const save = button("Save", () => {
     // A task in Codex's panel takes this window's one Codex sign-in, so it keeps none of its own.
     const inCodexPanel = provider.value === "codex" && place.value === "panel" && codexPanels();
@@ -2303,11 +2318,11 @@ function openTaskEditor(t) {
     }
     dlg.close();
     if (Object.keys(changes).length) send("edit", { id: t.n, changes });
-  }, "", "b-pri");
-  dlg.append(el("div", { className: "row" }, el("h2", { textContent: `Edit #${t.id}` }), el("span", { className: "sp" }), button("Cancel", () => dlg.close(), "", "b-sec"), save),
+  }, "Save your edits to this task.", "b-pri");
+  dlg.append(el("div", { className: "row" }, el("h2", { textContent: `Edit #${t.id}` }), el("span", { className: "sp" }), button("Cancel", () => dlg.close(), "Close without saving changes.", "b-sec"), save),
     el("div", { className: "form" }, field("Title", title), field("Prompt", prompt),
       el("div", { className: "cmp-grid" }, field("Agent", provider), field("Model", menu.pick, model), field("Effort", effort), field("Permissions", permission), field("Opens in", place, grokNote), signInField),
-      menu.line, ordering ? field("After", after) : null, ordering ? field("Checks", checks) : null, deliver ? field("Deliver to the main folder", deliver) : null),
+      menu.line, ordering ? field("After", after) : null, ordering ? field("Checks", checks) : null, deliver ? field("Sync to main", deliver) : null),
     problem,
     el("p", { className: "muted", textContent: "An empty model, effort, permission or sign-in means the agent’s own default." }));
   dlg.addEventListener("close", () => { liveModelMenus.delete(menu); dlg.remove(); }, { once: true });

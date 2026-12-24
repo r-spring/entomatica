@@ -27,8 +27,8 @@ function focusCurrent(model) {
 }
 function focusPager(model, at) {
   const q = model.queue.length, step = (by) => setUi({ sel: null, idx: (Math.max(at, 0) + by + q) % q });
-  const prev = Object.assign(iconButton("Previous card", "cl", () => step(-1)), { disabled: q === 0 });
-  const next = Object.assign(iconButton("Next card", "right", () => step(1)), { disabled: q === 0 });
+  const prev = Object.assign(iconButton("Previous card", "cl", () => step(-1)), { disabled: q === 0, title: "Show the previous card waiting for your attention." });
+  const next = Object.assign(iconButton("Next card", "right", () => step(1)), { disabled: q === 0, title: "Show the next card waiting for your attention." });
   prev.dataset.focusKey = "pager:prev"; next.dataset.focusKey = "pager:next";
   return el("span", { className: "pager" }, prev, el("span", { textContent: at >= 0 ? `${at + 1} of ${q} waiting on you` : "Not waiting on you" }), next);
 }
@@ -101,7 +101,7 @@ registerLook("focus", {
     const wide = mode === "wide", counts = withFeatureSettings("statusColors", el("div", { className: "f-counts" })), body = el("div", { className: "f-body" });
     const head = el("div", { className: wide ? "f-sum" : "l-top" }, counts, el("span", { className: "sp" }), notifTopCtrl(), chatTopCtrl(), mlTopCtrl(), themeButton(!wide), settingsButton(!wide));
     const main = el("div", { className: "scroll f-main", data: { scroll: "main" } }, head, usageStrip, noticeBox, mlCrownCtrl(), body);
-    const newbar = withFeatureSettings("autoStart", el("button", { className: "newbar task-btn", data: { focusKey: "new" }, onclick: () => openComposer() }, el("span", { textContent: "New task" })));
+    const newbar = withFeatureSettings("autoStart", el("button", { className: "newbar task-btn", title: "Open the New task form to create and start (or queue) a task (shortcut: N).", data: { focusKey: "new" }, onclick: () => openComposer() }, el("span", { textContent: "New task" })));
     const settingsText = wide ? el("span") : null;
     const settings = wide ? withFeatureSettings("newTask", el("button", { className: "dock-set", ariaLabel: "Task settings", onclick: () => openComposer() }, settingsText, icon("up"))) : null;
     const mini = el("div", { className: "dock-mini" }, newbar, settings ? el("span", { className: "sp" }) : null, settings), panel = el("div", { className: "dock-panel" }, composerBox);

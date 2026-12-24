@@ -70,9 +70,9 @@ function prCardSection(t) {
 }
 
 // ---- Pull Requests list -------------------------------------------------------------------------
-const prListStateSelect = choose("PR state", [["open", "Open"], ["all", "All"], ["merged", "Merged"], ["closed", "Closed"]]);
-const prListSearchInput = el("input", { type: "search", placeholder: "Filter by title, branch, or #", ariaLabel: "Filter pull requests" });
-const prListRefreshBtn = button("Refresh", () => requestPrListRefresh(), "Refresh pull requests from the remote host", "b-sec");
+const prListStateSelect = choose("PR state", [["open", "Open"], ["all", "All"], ["merged", "Merged"], ["closed", "Closed"]], "Filter pull requests by status: Open, Merged, Closed, or All.");
+const prListSearchInput = el("input", { type: "search", placeholder: "Filter by title, branch, or #", ariaLabel: "Filter pull requests", title: "Filter pull requests by title, branch name, or PR number." });
+const prListRefreshBtn = button("Refresh", () => requestPrListRefresh(), "Fetch the latest pull requests from your Git remote.", "b-sec");
 const prListRepoBadge = el("span", { className: "chip", hidden: true });
 const prListStatus = el("div", { className: "pr-status", role: "status" });
 const prListError = el("div", { className: "pr-err", role: "alert", hidden: true });
@@ -124,19 +124,21 @@ function syncPrListDialog() {
 
 // ---- Create Pull Request ------------------------------------------------------------------------
 const prCreateRepoInfo = el("div", { className: "pr-status" });
-const prCreateBaseSelect = el("select", { id: "pr-create-base", ariaLabel: "Base branch" });
-const prCreateTitleInput = el("input", { id: "pr-create-title", type: "text", placeholder: "Pull request title" });
-const prCreateBodyInput = el("textarea", { id: "pr-create-body", rows: 8, placeholder: "Pull request description" });
+const prCreateBaseSelect = el("select", { id: "pr-create-base", ariaLabel: "Base branch", title: "Target branch on your Git remote that this pull request will merge into." });
+const prCreateTitleInput = el("input", { id: "pr-create-title", type: "text", placeholder: "Pull request title", title: "Title for the new pull request." });
+const prCreateBodyInput = el("textarea", { id: "pr-create-body", rows: 8, placeholder: "Pull request description", title: "Description shown in the pull request body." });
 const prCreateDraftBox = el("input", { id: "pr-create-draft", type: "checkbox" });
 const prCreatePushBox = el("input", { id: "pr-create-push", type: "checkbox" });
 const prCreatePushLabel = el("span", { textContent: "Push branch to remote" });
 const prCreateWarnings = el("div", {}), prCreateCommits = el("ul", { className: "pr-commits", hidden: true });
 const prCreateExisting = el("div", { className: "row", hidden: true }), prCreateError = el("div", { className: "pr-err", role: "alert", hidden: true });
-const prCreateSubmitBtn = el("button", { className: "b b-pri", type: "submit", textContent: "Create PR" });
-const prCreateCancelBtn = Object.assign(button("Cancel", () => prCreateDialog.close(), "", "b-sec"), { type: "button" });
+const prCreateSubmitBtn = el("button", { className: "b b-pri", type: "submit", textContent: "Create PR", title: "Create the pull request on your remote host with the settings above." });
+const prCreateCancelBtn = Object.assign(button("Cancel", () => prCreateDialog.close(), "Close without pushing or creating a pull request.", "b-sec"), { type: "button" });
 const prCreateFields = el("fieldset", { className: "pr-fields" },
   field("Target base branch", prCreateBaseSelect), field("Title", prCreateTitleInput), field("Description", prCreateBodyInput),
-  el("div", { className: "pr-toggles" }, el("label", { className: "toggle" }, prCreatePushBox, prCreatePushLabel), el("label", { className: "toggle" }, prCreateDraftBox, "Draft")),
+  el("div", { className: "pr-toggles" },
+    el("label", { className: "toggle", title: "Push this task’s branch to your remote before creating the pull request." }, prCreatePushBox, prCreatePushLabel),
+    el("label", { className: "toggle", title: "Create as a draft pull request marked as work in progress." }, prCreateDraftBox, "Draft")),
   prCreateWarnings, prCreateCommits, prCreateExisting);
 const prCreateDialog = prDialog("Create Pull Request", prCreateRepoInfo,
   el("form", { onsubmit: (e) => { e.preventDefault(); submitPrCreate(); } }, prCreateFields, prCreateError, el("div", { className: "row" }, prCreateSubmitBtn, prCreateCancelBtn)));

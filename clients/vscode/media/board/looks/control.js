@@ -123,7 +123,9 @@
 
   function effortMeterEl(effort, provider) {
     const lvl = effortLevel(effort);
-    const label = lvl ? `Effort: ${EFFORT_NAMES[effort] || effort}` : "Effort: default";
+    const label = lvl
+      ? `Reasoning effort: ${EFFORT_NAMES[effort] || effort} (${lvl}/5). Higher effort spends more thinking time and usage.`
+      : "Reasoning effort: provider default.";
     const wrap = el("span", { className: "cd-effort", title: label, ariaLabel: label, data: { provider: provider || "none" } });
     for (let i = 1; i <= 5; i++) wrap.append(el("i", { className: i <= lvl ? "on" : "" }));
     return wrap;
@@ -132,10 +134,15 @@
   function permBadgeEl(permission) {
     const p = permPosture(permission);
     if (p === "default") return null;
-    if (p === "bypass") return el("span", { className: "cd-perm bypass", title: "Bypass permissions" }, icon("shield"), "Bypass");
-    if (p === "plan") return el("span", { className: "cd-perm plan", title: "Plan only (read-only)" }, "Plan");
+    if (p === "bypass") return el("span", { className: "cd-perm bypass", title: "Bypass permissions: runs tools and edits files without asking for approval." }, icon("shield"), "Bypass");
+    if (p === "plan") return el("span", { className: "cd-perm plan", title: "Plan only: reads files and proposes a plan without modifying code." }, "Plan");
     const words = { ask: "Ask", edits: "Edits", auto: "Auto" };
-    return el("span", { className: `cd-perm ${p}`, title: `Permission: ${words[p] || p}` }, words[p] || p);
+    const tips = {
+      ask: "Ask before acting: prompts for your approval before editing files or running commands.",
+      edits: "Accept edits: automatically approves file edits, asks before running shell commands.",
+      auto: "Auto: lets the agent approve routine edits and commands on its own.",
+    };
+    return el("span", { className: `cd-perm ${p}`, title: tips[p] || `Permission: ${words[p] || p}` }, words[p] || p);
   }
 
   function recipeMeta(r) {
@@ -150,7 +157,7 @@
     const pill = el("button", {
       type: "button", className: "cd-recipe",
       data: { provider: key, perm, recipe: r.id },
-      title: `Launch New task with ${r.name}: ${recipeMeta(r)}`,
+      title: `Pre-fill New task with the ${r.name} preset (${recipeMeta(r)}). Nothing starts until you click Add task.`,
       onclick: () => { if (typeof applyRecipeToComposer === "function") applyRecipeToComposer(r); },
     },
       el("span", { className: "cd-dot" }),
@@ -279,18 +286,19 @@
 
     const slotsBtn = el("button", {
       type: "button", className: "b b-sec",
-      title: `${state.occupied} of ${state.limit} tasks running. Click to change slot limit.`,
+      title: `${state.occupied} of ${state.limit} tasks are running right now. Click to change how many tasks may run at once.`,
       onclick: () => send("limit"),
     }, `${state.occupied}/${state.limit} slots`);
     const acctBtn = el("button", {
       type: "button", className: "b b-sec", data: { accountsToggle: "1" },
-      title: "All accounts and usage", onclick: () => toggleAccounts(!boardUi.accounts, ""),
+      title: "Show all logged-in provider accounts, remaining usage limits, and tasks running on each.", onclick: () => toggleAccounts(!boardUi.accounts, ""),
     }, "Accounts");
     const newBtn = el("button", {
       type: "button", className: "task-btn", data: { focusKey: "new" },
+      title: "Open the New task form to create and start (or queue) a task (shortcut: N).",
       onclick: () => openComposer(),
     }, icon("plus"), "Task");
-    const ctlBtn = button("Controls", () => { if (typeof eaShowControls === "function") eaShowControls(); }, "Layout, slots, and board settings", "b-sec");
+    const ctlBtn = button("Controls", () => { if (typeof eaShowControls === "function") eaShowControls(); }, "Open board controls: layout, theme, slot limit, card sections, worktree auto-sync, and finish cleanup.", "b-sec");
     const controlsWrap = el("div", { className: "cd-fleet-ctl" }, newBtn, slotsBtn, acctBtn,
       typeof eaNotifBtn !== "undefined" && eaNotifBtn ? eaNotifBtn : null,
       typeof eaChatBtn !== "undefined" && eaChatBtn ? eaChatBtn : null,
@@ -320,16 +328,16 @@
       const acts = cardActions(t, false);
       const quick = [...acts.main];
       if (t.flag === "limited" && PROVIDER_NAMES[t.provider] && commandAtLeast("0.6.0") && signInCount(t.provider) > 1) {
-        quick.push(taskAction(t, "Switch account…", "switchSignIn", "Switch to another account", "b-sec"));
+        quick.push(taskAction(t, "Switch account…", "switchSignIn", "Move this card to another logged-in account that still has usage headroom.", "b-sec"));
       }
-      quick.push(button("Inspect", (e) => { e.stopPropagation(); openCard(t.id); }, "Open card details", "b-ghost"));
+      quick.push(button("Inspect", (e) => { e.stopPropagation(); openCard(t.id); }, "Open this card to read its prompt, reply, git changes, and actions.", "b-ghost"));
       quick.push(moreButton(t));
       return el("div", { className: "cd-dec-row", data: { id: t.id, provider: key } },
         el("div", { className: "cd-dec-main" },
           el("div", { className: "cd-dec-top" },
             statusIcon(columnOf(t)),
             el("span", { className: "cd-id", textContent: `#${t.n}` }),
-            el("button", { type: "button", className: "tt", textContent: t.title, data: { open: "1", id: t.id }, onclick: () => openCard(t.id) }),
+            el("button", { type: "button", className: "tt", textContent: t.title, title: `Open #${t.n}: ${t.title}`, data: { open: "1", id: t.id }, onclick: () => openCard(t.id) }),
             el("span", { className: "cd-dot" }),
             effortMeterEl(t.effort, key),
             permBadgeEl(t.permission)),
@@ -362,7 +370,7 @@
         effortMeterEl(t.effort, key),
         permBadgeEl(t.permission),
         t.account ? el("span", { textContent: t.account }) : null,
-        t.isolated ? el("span", { textContent: "Worktree" }) : null),
+        t.isolated ? el("span", { textContent: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." }) : null),
       line.text ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null,
       el("div", { className: "cd-acts" }, ...main, el("span", { className: "cd-acts-end" }, moreButton(t), stop)));
 
@@ -403,6 +411,7 @@
       }));
     const toggleBtn = el("button", {
       type: "button", className: "cd-pod-toggle",
+      title: collapsed ? "Expand the subtasks grouped inside this mission pod." : "Collapse the subtasks inside this mission pod.",
       ariaExpanded: String(!collapsed),
       onclick: () => { if (collapsed) collapsedPods.delete(t.id); else collapsedPods.add(t.id); render(); },
     }, icon(collapsed ? "right" : "down"), `${kids.length} ${kids.length === 1 ? "subtask" : "subtasks"} · ${doneN}/${all.length}`);
@@ -412,14 +421,14 @@
         const kst = columnOf(k), kkey = providerKey(k), kperm = permPosture(k.permission);
         const kacts = cardActions(k, false);
         return el("div", { className: `cd-kid ${(STATUS_INFO[kst] || STATUS_INFO.queued).cls}${boardUi.sel === k.id ? " on" : ""}`, data: { id: k.id, provider: kkey, perm: kperm } },
-          el("button", { type: "button", className: "cd-kid-btn", data: { open: "1", id: k.id }, onclick: () => openCard(k.id) },
+          el("button", { type: "button", className: "cd-kid-btn", title: `Open subtask #${k.n}: ${k.title}`, data: { open: "1", id: k.id }, onclick: () => openCard(k.id) },
             statusIcon(kst),
             el("span", { className: "cd-dot" }),
             effortMeterEl(k.effort, kkey),
             el("span", { className: "cd-id", textContent: `#${k.n}` }),
             el("span", { className: "cd-kid-title", textContent: k.title, title: k.title }),
             el("span", { className: "cd-kid-meta", textContent: modelName(k) || providerLabel(k) })),
-          kperm === "bypass" ? el("span", { className: "cd-perm bypass", title: "Bypass" }, icon("shield")) : null,
+          kperm === "bypass" ? el("span", { className: "cd-perm bypass", title: "Bypass permissions: skips all approval prompts." }, icon("shield")) : null,
           ...(kacts.main.slice(0, 1)), moreButton(k));
       }));
 
@@ -479,6 +488,7 @@
       const open = !!boardUi.doneOpen;
       const doneBtn = el("button", {
         type: "button", className: "cd-done-head", ariaExpanded: String(open),
+        title: open ? "Hide completed tasks." : "Expand to view completed tasks.",
         onclick: () => setUi({ doneOpen: !boardUi.doneOpen }),
       }, icon(open ? "down" : "right"), statusIcon("done"), el("span", { textContent: "Done" }), countBadge(buckets.done.length));
       parts.push(doneBtn);

@@ -11,7 +11,7 @@ function syncInboxNav(slots, model) {
     slots.navItems = new Map();
     slots.nav.replaceChildren(...["all", ...STATUS_ORDER].map((k) => {
       const badge = countBadge(0);
-      const b = el("button", { className: "", data: { filter: k, focusKey: `nav:${k}` }, attr: { "aria-pressed": "false" }, onclick: () => setUi({ filter: k }) },
+      const b = el("button", { className: "", title: k === "all" ? STATUS_TIPS.all : `Show only ${STATUS_INFO[k].word} cards. ${STATUS_TIPS[k] || ""}`.trim(), data: { filter: k, focusKey: `nav:${k}` }, attr: { "aria-pressed": "false" }, onclick: () => setUi({ filter: k }) },
         k === "all" ? icon("filter") : statusIcon(k), el("span", { textContent: k === "all" ? "All cards" : STATUS_INFO[k].word }), badge);
       slots.navItems.set(k, { b, badge });
       return el("li", {}, b);

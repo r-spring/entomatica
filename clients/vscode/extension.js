@@ -2063,48 +2063,48 @@ class Client {
     }
   }
 
-  // Controls: every how many turns a worktree task added from now on brings its work in. Tasks
+  // Controls: every how many turns a worktree task added from now on syncs its work to main. Tasks
   // already on the board keep their own setting.
   async deliverEvery(value) {
     if (!this.awake()) return;
-    if (!this.delivering()) return this.tooOld('Bringing a task\u2019s work into the main folder', DELIVERING);
+    if (!this.delivering()) return this.tooOld('Auto-syncing worktrees to main', DELIVERING);
     const turns = deliveryTurns(value);
     if (turns === undefined) return;
     await this.run(['deliver', '--every', String(turns)]);
   }
 
-  // One task's own setting, from its menu: works on a task in a session too.
+  // One task's own auto-sync setting, from its menu: works on a task in a session too.
   async chooseDelivery(id) {
     const task = this.task(id);
     if (!task || !this.awake()) return;
-    if (!this.delivering()) return this.tooOld('Bringing a task\u2019s work into the main folder', DELIVERING);
+    if (!this.delivering()) return this.tooOld('Auto-syncing worktrees to main', DELIVERING);
     if (!task.isolated || task.state === 'done') return;
     const now = deliveryTurns(task.deliver) || 0;
     const items = [0, 1, 2, 3, 5].map((turns) => ({ label: turnsWords(turns), description: turns === now ? 'Now' : '', turns }));
     const pick = await vscode.window.showQuickPick(items, {
-      title: `Bring the work of #${id} ${short(task.title)} into the main folder`,
-      placeHolder: 'Every so many turns, and when its session ends. Nothing is pushed, checked or removed.',
+      title: `Auto-sync #${id} ${short(task.title)} to your main folder`,
+      placeHolder: 'Commits worktree changes, merges main, and updates your main folder every few turns. Never pushes or stops the task.',
     });
     if (!pick || pick.turns === now) return;
     await this.run(['edit', String(id), '--deliver', String(pick.turns)]);
   }
 
-  // Deliver now, after a yes that says what happens. The command has no --pause for it, so it runs
-  // here, not in a terminal, and its own words are shown when it ends.
+  // Sync to main now, after a yes that says what happens. The command has no --pause for it, so it
+  // runs here, not in a terminal, and its own words are shown when it ends.
   async deliverNow(id) {
     const task = this.task(id);
     if (!task || !this.awake()) return;
-    if (!this.delivering()) return this.tooOld('Deliver now', DELIVERING);
+    if (!this.delivering()) return this.tooOld('Sync to main now', DELIVERING);
     if (!task.isolated || task.state === 'done') return;
-    const yes = 'Deliver';
+    const yes = 'Sync to main';
     const answer = await vscode.window.showWarningMessage(
-      `Bring the work of #${id} ${short(task.title)} into the main folder now?`,
+      `Sync #${id} ${short(task.title)} to your main folder now?`,
       {
         modal: true,
         detail: [
-          'It commits what is not committed in the task\u2019s folder (a new file that looks like a secret is left out and named), merges the project\u2019s branch into the task\u2019s branch there, and moves the main folder up to it.',
-          'Nothing is pushed, no check runs, and the task goes on as it is: its folder, its branch and its state stay.',
-          'It is refused while its session is writing, and when the main folder has changes of its own to the same files.',
+          'Commits uncommitted files in this task\u2019s worktree (files that look like secrets are skipped and named), merges your main branch into the task\u2019s branch, and fast-forwards your main folder to that commit.',
+          'Nothing is pushed, no checks run, and the task keeps running as it is: its worktree, branch, and status all stay.',
+          'Refused if the agent is currently writing or if your main folder has conflicting uncommitted edits to the same files.',
         ].join('\n\n'),
       },
       yes,

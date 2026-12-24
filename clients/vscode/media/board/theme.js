@@ -226,21 +226,21 @@ const BoardTheme = (() => {
 
   // The Appearance dialog: modeless, previews on this page only, and stores through saveLook.
   const dialog = el("dialog", { className: "vs theme-editor", ariaLabel: "Appearance" });
-  const picker = el("select", { id: "board-theme-choice", onchange: () => loadDraft(picker.value) });
-  const nameInput = el("input", { id: "board-theme-name", type: "text", placeholder: "Name this theme", required: true, maxLength: NAME_LIMIT,
+  const picker = el("select", { id: "board-theme-choice", title: "Preview a built-in or saved board theme live before saving.", onchange: () => loadDraft(picker.value) });
+  const nameInput = el("input", { id: "board-theme-name", type: "text", placeholder: "Name this theme", title: "Name used when saving or exporting this custom theme.", required: true, maxLength: NAME_LIMIT,
     oninput: () => { nameInput.setCustomValidity(""); showError(); syncSaveLabel(); } });
   const groupsBox = el("div", { className: "theme-groups" });
   const status = el("p", { className: "theme-status", attr: { role: "status" } });
   const error = el("p", { className: "theme-error", hidden: true, attr: { role: "alert" } });
   const contrast = el("p", { className: "theme-contrast", hidden: true, textContent: "High contrast uses VS Code’s colors and outlines." });
-  const closeBtn = button("Cancel preview", () => dialog.close(), "", "b-ghost");
-  const importBtn = button("Import theme", () => { showError(); send("importTheme"); });
-  const exportBtn = button("Export theme", () => submit("export"));
+  const closeBtn = button("Cancel preview", () => dialog.close(), "Discard unsaved preview changes and close Appearance.", "b-ghost");
+  const importBtn = button("Import theme", () => { showError(); send("importTheme"); }, "Load a saved Entomatica theme JSON file from disk.");
+  const exportBtn = button("Export theme", () => submit("export"), "Save the current theme settings to a JSON file on disk.");
   const restoreBtn = button("Restore default theme", () => {
     showError(); saveLook({ palette: "editor" }); loadDraft("editor");
     status.textContent = "Default theme restored."; picker.focus();
-  }, "", "b-ghost");
-  const saveBtn = el("button", { className: "b b-pri", type: "submit", textContent: "Save theme" });
+  }, "Reset board colors and typography back to the default VS Code theme.", "b-ghost");
+  const saveBtn = el("button", { className: "b b-pri", type: "submit", textContent: "Save theme", title: "Save this theme and apply it across all Entomatica views." });
   const motionBox = el("input", { type: "checkbox", onchange: () => saveLook({ motion: motionBox.checked }) });
   const showBoxes = SHOW_PARTS.map(([part]) => el("input", { type: "checkbox", data: { part },
     onchange: () => saveLook({ hide: showBoxes.filter((b) => !b.checked).map((b) => b.dataset.part) }) }));
@@ -252,7 +252,7 @@ const BoardTheme = (() => {
         toggle(motionBox, "Animations", "Animate spinners and switches. Off stops them; with your system's reduce-motion setting on, they stop anyway.")),
       el("div", { className: "theme-toggles", attr: { role: "group", "aria-label": "Show" } }, el("span", { textContent: "Show" }),
         SHOW_PARTS.map(([, label, title], i) => toggle(showBoxes[i], label, title)))),
-    el("div", { className: "theme-picker" }, fieldFor("Theme", picker), button("Duplicate theme", duplicate), importBtn, exportBtn),
+    el("div", { className: "theme-picker" }, fieldFor("Theme", picker), button("Duplicate theme", duplicate, "Make an editable copy of the currently selected theme."), importBtn, exportBtn),
     fieldFor("Theme name", nameInput), restoreBtn, contrast, groupsBox);
   dialog.append(
     el("header", { className: "row" }, el("h3", { textContent: "Appearance" }), el("span", { className: "sp" }), closeBtn),

@@ -228,7 +228,7 @@ test('Add task starts immediately by default and light-orange Queue task queues 
 
   assert.doesNotMatch(cardSrc, /\bstartBox\b/, 'Start it now toggle removed');
   assert.match(cardSrc, /const taskButton = button\("Add task", \(\) => submitTask\(true\)/);
-  assert.match(cardSrc, /const queueButton = button\("Queue task", \(\) => submitTask\(false\), [^,]+, "queue-task-btn"\)/);
+  assert.match(cardSrc, /const queueButton = button\("Queue task", \(\) => submitTask\(false\), "[^"]+", "queue-task-btn"\)/);
   assert.match(cardSrc, /el\("div", \{ className: "add" \}, queueButton, taskButton\)/);
   assert.match(cardSrc, /e\.preventDefault\(\); submitTask\(true\); \} \}\);/);
   assert.match(extraCss, /\.vs \.cmp \.add \{[^}]*gap:\s*6px/);
@@ -439,4 +439,88 @@ test('Timeline (Tracks) defaults to Current sessions, filters non-Done tasks, an
   const explicitRev = { window: 'current', event: 456 };
   registered.reveal(explicitRev, tasks[4]);
   assert.equal(explicitRev.window, 0);
+});
+
+test('Deliver is renamed to Sync to main with plain-language mouseover and BoardTooltip positions and restores titles', () => {
+  const manifest = require('../media/board/manifest.js');
+  const tip = require('../media/board/tooltip.js');
+  const extraCss = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'extra.css'), 'utf8');
+  const boardFiles = [
+    'core.js', 'tooltip.js', 'ui.js', 'shell.js', 'card.js', 'bar.js',
+    'accounts.js', 'arrange.js', 'chat.js', 'notifications.js', 'pr.js', 'theme.js',
+    'looks/control.js', 'looks/lanes.js', 'looks/focus.js', 'looks/inbox.js', 'workspaces/kit.js',
+  ];
+  for (const rel of boardFiles) {
+    const src = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', ...rel.split('/')), 'utf8');
+    assert.doesNotThrow(() => new vm.Script(src, { filename: rel }), `${rel} parses cleanly`);
+  }
+
+  // Manifest loads tooltip.js and extra.css styles .vs.ea-tip.
+  assert.ok(manifest.scripts.includes('board/tooltip.js'), 'manifest includes board/tooltip.js');
+  assert.ok(manifest.scripts.indexOf('board/tooltip.js') < manifest.scripts.indexOf('board/ui.js'));
+  assert.match(extraCss, /\.vs\.ea-tip\s*\{/);
+
+  // Deliver UI labels are renamed to Sync to main with clear three-step explanations.
+  const cardSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'card.js'), 'utf8');
+  const barSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'bar.js'), 'utf8');
+  const extSrc = fs.readFileSync(path.join(__dirname, '..', 'extension.js'), 'utf8');
+  assert.doesNotMatch(cardSrc, /"Deliver now…"/);
+  assert.doesNotMatch(cardSrc, /"Deliver every…"/);
+  assert.match(cardSrc, /"Sync to main now…"/);
+  assert.match(cardSrc, /"Auto-sync to main…"/);
+  assert.match(cardSrc, /textContent: "Sync to main"/);
+  assert.match(cardSrc, /SYNC_TO_MAIN_TIP = "Automatically commits uncommitted work in this task’s worktree, merges main into its branch, and fast-forwards your main project folder/);
+  assert.match(barSrc, /textContent: "Sync worktrees to main"/);
+  assert.match(barSrc, /choose\("Auto-sync worktree tasks to main"/);
+  assert.match(extSrc, /const yes = 'Sync to main';/);
+
+  // BoardTooltip positioning: below by default, flips above near bottom, clamps horizontally.
+  const below = tip.computeTipPosition(
+    { left: 100, top: 80, right: 180, bottom: 104, width: 80, height: 24 },
+    { width: 200, height: 40 },
+    { width: 800, height: 600 },
+  );
+  assert.equal(below.placement, 'bottom');
+  assert.equal(below.top, 111);
+  assert.equal(below.left, 40);
+
+  const above = tip.computeTipPosition(
+    { left: 740, top: 560, right: 790, bottom: 584, width: 50, height: 24 },
+    { width: 220, height: 60 },
+    { width: 800, height: 600 },
+  );
+  assert.equal(above.placement, 'top');
+  assert.equal(above.top, 493);
+  assert.equal(above.left, 572);
+
+  // stashTitle / restoreTitle suppress native tooltips and never clobber a dynamically updated title.
+  const makeEl = (tag, title, parentElement = null) => {
+    const attrs = new Map();
+    if (title) attrs.set('title', title);
+    return {
+      nodeType: 1,
+      tagName: tag,
+      parentElement,
+      dataset: {},
+      hasAttribute: (k) => attrs.has(k),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+    };
+  };
+  const btn = makeEl('BUTTON', 'Plain-language help');
+  const childIcon = makeEl('SVG', '', btn);
+  assert.equal(tip.findTipTarget(childIcon), btn);
+  assert.equal(tip.findTipTarget(makeEl('OPTION', 'Choice')), null);
+
+  tip.stashTitle(btn);
+  assert.equal(btn.hasAttribute('title'), false);
+  assert.equal(tip.tipTextOf(btn), 'Plain-language help');
+  tip.restoreTitle(btn);
+  assert.equal(btn.getAttribute('title'), 'Plain-language help');
+
+  tip.stashTitle(btn);
+  btn.setAttribute('title', 'Updated while hovered');
+  tip.restoreTitle(btn);
+  assert.equal(btn.getAttribute('title'), 'Updated while hovered');
 });

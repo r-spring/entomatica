@@ -38,25 +38,27 @@ const eaPalette = eaSelect("Appearance", (value) => {
   if (value === "edit") { eaPalette.value = state.look?.palette || "editor"; BoardTheme.openEditor(); return; }
   saveLook({ palette: value });
 });
-const eaBack = button("Back", eaReturn, "Return to what I was reading", "b-sec", "left");
+const eaBack = button("Back", eaReturn, "Return to the card or view you were looking at before.", "b-sec", "left");
 const eaUndo = button("Undo clear", () => {
   if (!ea.undo) return;
   const { workspace, ...patch } = ea.undo; ea.undo = null;
   Entomatica.restore(workspace);
   searchInput.value = patch.query; setUi(patch);
-}, "Restore the last filters", "b-ghost");
-const eaControls = button("Controls", eaShowControls, "Layout, slots and this folder’s board", "b-sec");
+}, "Restore the search query and filters you just cleared.", "b-ghost");
+const eaControls = button("Controls", eaShowControls, "Open board controls: layout, theme, slot limit, card sections, worktree auto-sync, and finish cleanup.", "b-sec");
 const eaCounts = el("span", { className: "ea-counts" });
 // The Review tasks snoozed out of the list, beside the count they left. A click brings them back.
 const eaSnoozed = button("", () => wakeTasks((cachedBoardModel?.snoozed || []).map((t) => t.id)), "", "b-ghost");
 eaSnoozed.classList.add("ea-snoozed"); eaSnoozed.hidden = true;
 const eaSearch = iconButton("Search cards", "search", openSearch);
+eaSearch.title = "Search cards by title, prompt text, or task number (shortcut: /).";
 const eaSettings = iconButton("Settings", "gear", () => send("openSettingsMenu"));
+eaSettings.title = "Open VS Code settings for Entomatica, dictation, terminals, and usage tracking.";
 const eaChatBtn = typeof chatBoardTopControl === "function" ? chatBoardTopControl() : null;
 // The bell (notifications.js, F225) and the Pull Requests list (pr.js, F199).
 const eaNotifBtn = typeof notifBoardTopControl === "function" ? notifBoardTopControl() : null;
 const eaPrs = iconButton("Pull requests", "branch", () => { if (typeof BoardPr === "object" && BoardPr.openList) BoardPr.openList(); });
-eaPrs.title = "Pull requests on this project's remote. Nothing is pushed or opened until you choose to.";
+eaPrs.title = "View open and recent pull requests on this project’s remote. Nothing is pushed or opened until you choose to.";
 const eaBarSp = el("span", { className: "sp" });
 const eaBar = el("div", { className: "vs ea-bar", role: "region", ariaLabel: "Entomatica" },
   Entomatica.logo(), el("strong", { textContent: "Entomatica" }), eaBack, eaCounts, eaSnoozed, eaUndo, eaBarSp, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaLayout, eaControls, eaSettings, eaPalette);
@@ -115,30 +117,33 @@ function eaShowControls() {
   const close = () => eaDialog.close(), then = (fn) => () => { close(); fn(); };
   const marks = el("input", { type: "checkbox", checked: ea.marks, onchange: () => { ea.marks = marks.checked; saveBoardUi(); drawnKey = ""; render(); } });
   const looks = visibleLooks();
-  const shared = choose("Shared layout", looks.map((x) => [x, eaLookName(x)]));
+  const shared = choose("Shared layout", looks.map((x) => [x, eaLookName(x)]),
+    "Default board layout shared across all Entomatica views and clients for this project.");
   shared.value = sharedLook();
   shared.onchange = () => saveLook({ layout: shared.value });
-  const here = choose("Layout for this view", [["", "Follow the shared layout"], ...looks.map((x) => [x, eaLookName(x)])]);
+  const here = choose("Layout for this view", [["", "Follow the shared layout"], ...looks.map((x) => [x, eaLookName(x)])],
+    "Override the layout in this specific view (sidebar or editor tab) only, or follow the shared layout.");
   here.value = activeLook(ea.look) || "";
   here.onchange = () => { eaLayout.value = here.value; eaLayout.onchange(); };
   // Everyday or Full, kept in the shared look like the layout above.
-  const preset = choose("Controls shown", [["full", "Full · every control"], ["everyday", "Everyday · the specialist ones hidden"]]);
+  const preset = choose("Controls shown", [["full", "Full · every control"], ["everyday", "Everyday · the specialist ones hidden"]],
+    "Everyday hides Load handoff, Previous task, Write handoff, Continue, Manage saved prompts, Timeline, and Snooze. Full shows every control.");
   preset.value = boardPreset();
-  preset.title = "Everyday hides Load handoff, Previous task, Write handoff, Continue, Manage saved prompts, the Timeline and Snooze. A control the shared look turns on or off by name stays that way.";
   preset.onchange = () => saveLook({ preset: preset.value });
-  const chrome = choose("Board chrome", [["classic", "Classic · Entomatical 0.15.6"], ["redesign", "Redesign bar · Entomatica"]]);
+  const chrome = choose("Board chrome", [["classic", "Classic · Entomatical 0.15.6"], ["redesign", "Redesign bar · Entomatica"]],
+    "Classic keeps a compact header inside the board; Redesign adds a full top bar with quick layout, search, and theme pickers.");
   chrome.value = classicMode() ? "classic" : "redesign";
   chrome.onchange = () => { saveLook({ classic: chrome.value === "classic" }); eaShowControls(); };
   eaDialog.replaceChildren(
-    el("div", { className: "row" }, el("h2", { textContent: "Entomatica" }), el("span", { className: "sp" }), button("Close", close, "", "b-sec")),
+    el("div", { className: "row" }, el("h2", { textContent: "Entomatica" }), el("span", { className: "sp" }), button("Close", close, "Close Controls. All changes apply immediately.", "b-sec")),
     el("p", { textContent: "The shared layout and appearance are kept by the entomatica command, so every board and every client shows them. A view can also keep a layout of its own." }),
     el("div", { className: "form" }, el("div", { className: "cmp-grid" }, field("Shared layout", shared), field("This view", here), field("Controls", preset), field("Chrome", chrome))),
-    el("div", { className: "row" }, button("Appearance…", then(() => BoardTheme.openEditor()), "Colors, type and shape, with a library of saved themes", "b-sec", "layout"),
-      button(`${state.occupied} of ${state.limit} slots…`, then(() => send("limit")), "Change how many tasks may run at once", "b-sec"),
-      button("Open board in a tab", then(() => send("openTab")), "A second view of this board, in the editor area", "b-sec"),
+    el("div", { className: "row" }, button("Appearance…", then(() => BoardTheme.openEditor()), "Customize colors, fonts, spacing, and saved themes for this board.", "b-sec", "layout"),
+      button(`${state.occupied} of ${state.limit} slots…`, then(() => send("limit")), "Change the maximum number of tasks allowed to run at the same time.", "b-sec"),
+      button("Open board in a tab", then(() => send("openTab")), "Open a wide copy of this board in an editor tab beside your code.", "b-sec"),
       // F110 / F224: the capability profiles a task or a governed run may use (profile-editor.js).
       typeof openProfileEditor === "function" ? button("Capability profiles\u2026", then(() => openProfileEditor()), "Create, check and apply the capability profiles tasks and governed runs use. Nothing is applied until you choose to.", "b-sec") : null),
-    el("label", {}, marks, " Mark what changed since I looked"),
+    el("label", { title: "Highlight Needs you and Review cards with a “New” badge whenever they change after you last opened them." }, marks, " Mark what changed since I looked"),
     // Card size, the order you set and the parts of an open card, kept for this board (arrange.js).
     ...cardsControls(),
     ...newTaskControls(),
@@ -161,22 +166,23 @@ function newTaskControls() {
   const carry = el("input", { type: "checkbox", checked: carryPermission(), onchange: () => { saveBoardPref("carry-permission", carry.checked); startWhereLeft(); syncComposer(); } });
   const titleBar = el("input", { type: "checkbox", checked: showTitleBox(), onchange: () => { saveBoardPref("title-field", titleBar.checked); syncComposer(); } });
   return [el("h3", { textContent: "New tasks" }),
-    el("label", {}, carry, " New tasks start on the permission used last"),
+    el("label", { title: "Keep Bypass permissions selected on your next new task if your last task used Bypass. Off resets Bypass back to default." }, carry, " New tasks start on the permission used last"),
     el("p", { className: "muted", textContent: "With this on, a task added after one that ran on Bypass permissions starts on Bypass too. The New task form always shows the permission before the task is added." }),
-    el("label", {}, titleBar, " Show title bar in New task"),
+    el("label", { title: "Show an optional Title field above the prompt in New task. Off lets each provider name the task automatically." }, titleBar, " Show title bar in New task"),
     el("p", { className: "muted", textContent: "Off by default, leaving task naming to each provider’s default title. Turn on to show an optional Title box above the prompt." })];
 }
 
-// With a 0.9.0 command: the board's setting for bringing a worktree task's work into the project
-// folder while it goes on. The command keeps it (`deliver --every N`); it is off until set here.
+// With a 0.9.0 command: the board's setting for automatically syncing a worktree task's work into
+// the main folder while it keeps running. Stored as `deliver --every N`; off until set here.
 function deliveryControls() {
   if (!delivering() || state.deliver === null || state.deliver === undefined) return [];
-  const every = choose("Deliver worktree tasks to the main folder", deliverChoices(state.deliver));
+  const every = choose("Auto-sync worktree tasks to main", deliverChoices(state.deliver),
+    "Automatically commits uncommitted worktree changes, merges main into the task’s branch, and fast-forwards your main folder every few turns and when a session ends. Never pushes, never runs checks, and keeps the task running.");
   every.value = String(state.deliver);
   every.onchange = () => send("deliverEvery", { turns: Number(every.value) });
-  return [el("h3", { textContent: "Delivery to the main folder" }),
-    el("div", { className: "form" }, field("Deliver worktree tasks to the main folder", every)),
-    el("p", { className: "muted", textContent: "A delivery commits what is loose in a worktree task’s folder, merges the project’s branch into it there, and moves the main folder up to it, every so many turns and when its session ends; nothing is pushed, checked or removed. It applies to worktree tasks added from now on: tasks already on the board keep their own setting, which Deliver every… on a card changes." })];
+  return [el("h3", { textContent: "Sync worktrees to main" }),
+    el("div", { className: "form" }, field("Auto-sync worktree tasks to main", every)),
+    el("p", { className: "muted", textContent: "Automatically commits uncommitted files in a task’s worktree, merges the main branch into it, and fast-forwards your main folder every few turns and when its session ends. Nothing is pushed, checked, or removed, and the task stays open. Applies to new worktree tasks; change an existing card from its menu (Auto-sync to main…)." })];
 }
 
 // Whether Finish ends leftover helper processes, deletes the task's worktree and merged branch,
@@ -186,7 +192,7 @@ const pruneWorktreeOnFinish = () => boardPref("prune-worktree-on-finish", true) 
 function finishControls() {
   const box = el("input", { type: "checkbox", checked: pruneWorktreeOnFinish(), onchange: () => saveBoardPref("prune-worktree-on-finish", box.checked) });
   return [el("h3", { textContent: "Finish" }),
-    el("label", {}, box, " Delete and prune worktrees when finished"),
+    el("label", { title: "When Finish succeeds, stop leftover helper processes, delete the task’s worktree and branch, and prune stale git worktree entries." }, box, " Delete and prune worktrees when finished"),
     el("p", { className: "muted", textContent: "On by default. After Finish commits, merges, and pushes cleanly, it ends leftover helper processes, deletes the task’s worktree and branch, and runs git worktree prune. Turn off to keep finished worktrees on disk." })];
 }
 
@@ -218,7 +224,7 @@ function eaSyncBody() {
     const text = terms.length ? "No matches for " + terms.join(" · ") : "No cards match.";
     if (p.dataset.eaEmpty === text) continue;
     p.dataset.eaEmpty = text;
-    p.replaceChildren(text, ...(terms.length ? [" ", button("Clear filters", eaClear, "", "b-sec")] : []));
+    p.replaceChildren(text, ...(terms.length ? [" ", button("Clear filters", eaClear, "Clear search text and all active filters to show every card.", "b-sec")] : []));
   }
   const idle = boardRoot.querySelector(".f-idle");
   if (idle) {
@@ -226,7 +232,7 @@ function eaSyncBody() {
     setText(idle.querySelector("p"), model.counts.running + " running · " + model.counts.queued + " queued");
     let running = idle.querySelector("button");
     if (!running) {
-      running = button("View running", () => { const t = boardModel(currentLook(), currentMode()).byKey.running.cards[0]; if (t) eaPeek(t); }, "", "b-sec");
+      running = button("View running", () => { const t = boardModel(currentLook(), currentMode()).byKey.running.cards[0]; if (t) eaPeek(t); }, "Open the first currently running card to check its progress.", "b-sec");
       idle.append(running);
     }
     running.hidden = !model.counts.running;

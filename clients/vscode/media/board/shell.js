@@ -460,13 +460,13 @@ const layerModal = (label, scrollKey, onShade) => ({
   box: el("div", { className: "pop modal", role: "dialog", ariaLabel: label, hidden: true, data: { scroll: scrollKey }, attr: { "aria-modal": "true" } }),
 });
 function layerDrawer(label, scrollKey, narrow, onClose) {
-  const close = button(narrow ? "Board" : "Close", () => onClose(), "", "b-ghost", narrow ? "left" : "x");
+  const close = button(narrow ? "Board" : "Close", () => onClose(), "Close this card and return to the board (Escape).", "b-ghost", narrow ? "left" : "x");
   close.dataset.focusKey = "close";
   const body = el("div", { className: "dr-body", data: { scroll: scrollKey } });
   return { el: el("aside", { className: "drawer", role: "dialog", ariaLabel: label, hidden: true }, el("div", { className: "dr-bar" }, close), body), body };
 }
 const pageBar = (onBack) => {
-  const back = button("Board", () => onBack(), "", "b-ghost", "left");
+  const back = button("Board", () => onBack(), "Return to the board list (Escape).", "b-ghost", "left");
   back.dataset.focusKey = "back";
   return el("div", { className: "page-bar" }, back);
 };
@@ -497,31 +497,39 @@ function syncNewer() {
   newerBar.hidden = !newer || newer === newerDismissed;
 }
 
-const themeButton = (iconOnly) => iconOnly ? iconButton("Appearance", "layout", () => BoardTheme.openEditor()) : button("Appearance", () => BoardTheme.openEditor(), "Colors, type and shape of this board", "b-ghost", "layout");
-const settingsButton = (iconOnly) => iconOnly ? iconButton("Settings", "gear", () => send("openSettingsMenu")) : button("Settings", () => send("openSettingsMenu"), "Entomatica and Speech / Dictate settings", "b-ghost", "gear");
+const themeButton = (iconOnly) => {
+  const tip = "Customize board colors, fonts, density, and saved appearance themes.";
+  if (iconOnly) { const b = iconButton("Appearance", "layout", () => BoardTheme.openEditor()); b.title = tip; return b; }
+  return button("Appearance", () => BoardTheme.openEditor(), tip, "b-ghost", "layout");
+};
+const settingsButton = (iconOnly) => {
+  const tip = "Open VS Code settings for Entomatica, dictation, terminals, and usage tracking.";
+  if (iconOnly) { const b = iconButton("Settings", "gear", () => send("openSettingsMenu")); b.title = tip; return b; }
+  return button("Settings", () => send("openSettingsMenu"), tip, "b-ghost", "gear");
+};
 
-const searchInput = el("input", { id: "board-search", type: "search", placeholder: "Search cards", value: boardUi.query });
+const searchInput = el("input", { id: "board-search", type: "search", placeholder: "Search cards", title: "Filter cards by title, prompt text, or task number. Press Escape to clear.", value: boardUi.query });
 let searchInputRaf;
 searchInput.addEventListener("input", () => {
   boardUi.query = searchInput.value; saveBoardUi();
   if (searchInputRaf === undefined) searchInputRaf = requestAnimationFrame(() => { searchInputRaf = undefined; render(); });
 });
 searchInput.addEventListener("keydown", (e) => { if (e.key === "Escape" && searchInput.value) { e.preventDefault(); searchInput.value = ""; setUi({ query: "" }); } });
-const filterProviderBox = choose("Filter by provider", [["", "All providers"], ...AGENT_PROVIDERS, ["none", "Terminal only"]]);
-const filterAccountBox = choose("Filter by account", [["", "All accounts"]]);
-const filterStateBox = choose("Filter by state", [["", "All states"], ["waiting", "Needs you"], ["stale", "Waiting over an hour"], ["quiet", "Stale · running, quiet 20 min"], ["pinned", "Pinned only"]]);
+const filterProviderBox = choose("Filter by provider", [["", "All providers"], ...AGENT_PROVIDERS, ["none", "Terminal only"]], "Show only cards assigned to one AI provider, or plain Terminal tasks.");
+const filterAccountBox = choose("Filter by account", [["", "All accounts"]], "Show only cards assigned to one logged-in account.");
+const filterStateBox = choose("Filter by state", [["", "All states"], ["waiting", "Needs you"], ["stale", "Waiting over an hour"], ["quiet", "Stale · running, quiet 20 min"], ["pinned", "Pinned only"]], "Show only cards matching a special condition such as waiting on you, stale, or pinned.");
 // The words a state filter is shown by, where a look says what it is filtered to (bar.js).
 const stateFilterWord = (key) => [...filterStateBox.options].find((o) => o.value === key)?.textContent || key;
 filterProviderBox.onchange = () => setUi({ provider: filterProviderBox.value });
 filterAccountBox.onchange = () => setUi({ account: filterAccountBox.value });
 filterStateBox.onchange = () => setUi({ stateFilter: filterStateBox.value });
-const clearFiltersBtn = button("Clear filters", () => { searchInput.value = ""; setUi({ provider: "", account: "", stateFilter: "", query: "", filter: "all" }); }, "", "b-ghost");
+const clearFiltersBtn = button("Clear filters", () => { searchInput.value = ""; setUi({ provider: "", account: "", stateFilter: "", query: "", filter: "all" }); }, "Clear search text and reset all active filters.", "b-ghost");
 const filterPop = el("div", { className: "pop flt-pop", role: "dialog", ariaLabel: "Filters", hidden: true, data: { scroll: "filters" } },
   el("div", { className: "flt-head" }, el("strong", { textContent: "Filters" }), clearFiltersBtn, iconButton("Close", "x", () => setUi({ filtersOpen: false }))),
   el("div", { className: "flt-grid" }, filterProviderBox, filterAccountBox, filterStateBox),
   el("p", { className: "muted flt-hint", textContent: "Shortcuts: J / K move between cards, Enter opens, P peeks, Esc closes" }));
 const filterToggleCount = el("span", { className: "flt-n", hidden: true });
-const filterToggle = el("button", { type: "button", className: "flt-btn", ariaLabel: "Filters", title: "Filters", data: { focusKey: "filters-toggle" }, attr: { "aria-expanded": "false" },
+const filterToggle = el("button", { type: "button", className: "flt-btn", ariaLabel: "Filters", title: "Show or hide extra filters for provider, account, stale cards, and pinned cards.", data: { focusKey: "filters-toggle" }, attr: { "aria-expanded": "false" },
   onclick: (e) => { e.stopPropagation(); setUi({ filtersOpen: !boardUi.filtersOpen, accounts: false }); } }, icon("filter"), filterToggleCount);
 const searchBox = el("div", { className: "find" }, el("label", { className: "vh", htmlFor: "board-search", textContent: "Search cards" }), icon("search"), searchInput, filterToggle);
 function syncFiltersUi() {
@@ -576,7 +584,7 @@ const slotsPill = el("button", { type: "button", className: "up-pill slots-pill"
   el("span", { className: "up-name" }), el("span", { className: "up-bars", data: { count: "1" } }, el("span", { className: "up-bar" }, el("i", {}))));
 const usageButton = el("button", { type: "button", className: "usage-btn up-all", ariaLabel: "Accounts", title: "Every sign-in tasks can run on, how much of each is used and what is running on it", data: { focusKey: "accounts" },
   attr: { "aria-expanded": "false" }, onclick: () => toggleAccounts(!(boardUi.accounts && !boardUi.accountsProvider), "") }, icon("down"));
-const taskPill = el("button", { type: "button", className: "up-pill task-pill task-btn", title: "New task", ariaLabel: "New task", data: { focusKey: "new" }, onclick: () => openComposer() },
+const taskPill = el("button", { type: "button", className: "up-pill task-pill task-btn", title: "Open the New task form to create and start (or queue) a task (shortcut: N).", ariaLabel: "New task", data: { focusKey: "new" }, onclick: () => openComposer() },
   icon("plus"), el("span", { textContent: "Task" }));
 const providerPills = el("span", { className: "up-providers" });
 const usageStrip = el("div", { className: "usage-strip", ariaLabel: "Slots and providers", attr: { role: "group" } }, taskPill, slotsPill, providerPills, usageButton);
@@ -637,7 +645,7 @@ function paintUsage() {
   fill.style.setProperty("--c", full ? "var(--meter-hot)" : "var(--meter-ok)");
   providerPills.replaceChildren(...rows.map(([key, name, running, total]) => providerPill(key, name, running, total, false, entries[key])));
   usageRail.replaceChildren(el("h3", { textContent: `${state.occupied} of ${state.limit} slots` }), ...rows.map(([key, name, running, total]) => providerPill(key, name, running, total, true, entries[key])),
-    el("button", { type: "button", className: "lnk", textContent: "Accounts", onclick: () => toggleAccounts(true, "") }));
+    el("button", { type: "button", className: "lnk", textContent: "Accounts", title: "View all provider accounts, usage limits, and running tasks.", onclick: () => toggleAccounts(true, "") }));
   usageButton.setAttribute("aria-expanded", String(boardUi.accounts));
   const accounts = state.accounts || [];
   accountsList.replaceChildren(...(accounts.length ? accounts.map((a) => el("div", { className: "acct-row", data: { provider: PROVIDER_NAMES[a.provider] ? a.provider : "none" } },
