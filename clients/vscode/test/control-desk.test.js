@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
+const vm = require('node:vm');
 const ControlDesk = require('../media/board/looks/control.js');
 
 const here = (...p) => path.join(__dirname, '..', ...p);
@@ -89,4 +90,41 @@ test('Control Desk: default shared layout in shell.js and extension.js', () => {
   assert.match(ext, /const LAYOUTS = \[\s*\['control', 'Control Desk'/);
   assert.match(ext, /typeof this\.look\.layout === 'string' \? this\.look\.layout : 'control';/);
   assert.match(ext, /layouts\.some\(\(\[value\]\) => value === raw\) \? raw : 'control';/);
+});
+
+test('a click on a card brings up its session, or opens the card when the setting says so or there is no session to show', () => {
+  const card = fs.readFileSync(here('media/board/card.js'), 'utf8');
+  const bar = fs.readFileSync(here('media/board/bar.js'), 'utf8');
+  const rule = card.match(/^const showsSession = .+$/m);
+  const byClick = bar.match(/^const openByClick = .+$/m);
+  const activate = bar.match(/^function activateCard\(id\) \{[\s\S]*?^\}/m);
+  assert.ok(rule && byClick && activate, 'showsSession, openByClick and activateCard present');
+
+  const tasks = [
+    { id: '1', n: 1, state: 'running', place: 'held', held: true },
+    { id: '2', n: 2, state: 'running', place: 'terminal' }, // its terminal is open in this window
+    { id: '3', n: 3, state: 'running', place: 'panel', sessionId: 'abc' },
+    { id: '4', n: 4, state: 'running', place: 'terminal' }, // in another window's terminal
+    { id: '5', n: 5, state: 'starting', place: 'panel', ticket: true, sessionId: 'abc' },
+    { id: '6', n: 6, state: 'queued', place: 'panel', sessionId: 'abc' },
+    { id: '7', n: 7, state: 'done', place: 'held' },
+  ];
+  const did = [];
+  const ctx = vm.createContext({
+    state: {}, ea: { seen: new Map() }, LOOK_IMPLS: {}, currentLook: () => 'control',
+    renderTasksById: new Map(tasks.map((t) => [t.id, t])), renderOwnSet: new Set(['2']),
+    isRunning: (t) => t.state === 'running' || t.state === 'starting', eaRevision: () => 'r',
+    openCard: (id) => did.push(['card', id]), send: (type, { id }) => did.push([type, id]),
+    saveBoardUi() {}, announce() {}, render() {},
+  });
+  vm.runInContext([rule[0], byClick[0], activate[0]].join('\n'), ctx);
+  const click = () => { did.length = 0; for (const t of tasks) ctx.activateCard(t.id); return did.map(([what, id]) => `${what} ${id}`); };
+
+  assert.deepEqual(click(), ['show 1', 'show 2', 'show 3', 'card 4', 'card 5', 'card 6', 'card 7']);
+  assert.deepEqual([...ctx.ea.seen.keys()], ['1', '2', '3'], 'a session brought up counts as looked at');
+  ctx.state.cardClick = 'card';
+  assert.deepEqual(click(), tasks.map((t) => `card ${t.id}`));
+
+  const setting = require('../package.json').contributes.configuration.properties['entomatica.card.click'];
+  assert.deepEqual([setting.enum, setting.default], [['session', 'card'], 'session']);
 });

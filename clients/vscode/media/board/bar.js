@@ -309,12 +309,35 @@ function eaCardTools(node, t, acts) {
   if (strip.childElementCount > 1) acts.before(strip);
 }
 
-// One click handler for every title and subtask row: open the card it names.
+// What a click on a card does, by the setting entomatica.card.click: bring up the terminal or panel
+// its session runs in, or open the card on the board. A card with no session to show (queued, done,
+// or in another window's terminal) opens on the board either way, so nothing is ever started here.
+const openByClick = (id) => openCard(id, { toggle: !!LOOK_IMPLS[currentLook()]?.toggleOpen });
+function activateCard(id) {
+  const t = renderTasksById.get(id);
+  if (!t) return;
+  if (state.cardClick === "card" || !showsSession(t)) { openByClick(id); return; }
+  // It has been looked at, so its New mark goes. Back is for cards read on the board, and stays as it is.
+  ea.seen.set(t.id, eaRevision(t));
+  saveBoardUi();
+  send("show", { id: t.n });
+  announce(`Showing the session of ${t.title}`);
+  render();
+}
+// One click handler for every card: its title, or anywhere on it that is not a control of its own.
+// Peek, and a subtask's row inside an open card, always open the card on the board.
+const CLICK_KEEPS = "button, select, input, textarea, label, summary, a, pre, [contenteditable], .card[data-task]";
 boardRoot.addEventListener("click", (e) => {
   const opener = e.target.closest?.("[data-open]");
-  if (!opener || !boardRoot.contains(opener)) return;
-  const id = opener.dataset.id || opener.closest("[data-id]")?.dataset.id;
-  if (id) openCard(id, { toggle: !!LOOK_IMPLS[currentLook()]?.toggleOpen });
+  if (opener && boardRoot.contains(opener)) {
+    const id = opener.dataset.id || opener.closest("[data-id]")?.dataset.id;
+    if (id) (opener.closest(".card[data-task]") ? openByClick : activateCard)(id);
+    return;
+  }
+  // A workspace theme says itself what a click on its tasks does (workspaces/kit.js).
+  if (menuDismissed || LOOK_IMPLS[currentLook()]?.workspace || e.target.closest?.(CLICK_KEEPS)) return;
+  const found = summaryAt(e.target);
+  if (found && !selectionOn(found.hit)) activateCard(found.t.id);
 });
 const typingIn = (node) => !!node?.closest?.("input, textarea, select, [contenteditable]");
 document.addEventListener("keydown", (e) => {
