@@ -382,8 +382,8 @@ window.acquireVsCodeApi = () => {
       }
       // As if `entomatica refine` ran in a terminal and Enter was pressed there when it ended.
       if (message.type === 'refine') {
-        const picked = message.with ? { provider: 'codex', account: '', model: 'gpt-6.2-sol', effort: 'high' } : message.pick || null;
-        post({ type: 'refining', id: message.id, words: picked ? 'Codex, on its default sign-in, gpt-6.2-sol, high effort' : 'Claude, on its default sign-in, fable, max effort' });
+        const picked = message.pick || null;
+        post({ type: 'refining', id: message.id, words: picked ? [picked.provider, picked.account || 'its default sign-in', picked.model || 'its default model', picked.effort || 'its default effort'].join(', ') : 'the command’s default' });
         setTimeout(() => post(sampleRefine(message, picked)), 1200);
       }
     },

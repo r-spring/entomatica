@@ -1453,7 +1453,9 @@ function askRun(t, det) {
 // for this board). Always renders a `<select>` dropdown for any chosen agent (never collapsing to a
 // bare text-input box unless the user explicitly picks "Custom model ID…"). Synced choices win;
 // before Claude's list has been fetched, its four standard families are offered right away and a
-// direct "Fetch models…" option sits right inside the dropdown.
+// direct "Fetch models…" option sits right inside the dropdown. Nothing is listed until the person
+// clicks to, and the editor asks first, since listing starts that agent's own program. Where an
+// empty model is not the provider's default, `ownDefault` says what it is: { label, tip, is(choice) } (refine.js).
 const OTHER_MODEL = "\u0001other";
 const SYNC_MODELS = "\u0001sync";
 const FALLBACK_MODEL_CHOICES = {
@@ -1466,7 +1468,7 @@ const FALLBACK_MODEL_CHOICES = {
 };
 const liveModelMenus = new Set();
 const listedModels = (provider) => (handing() && state.models && PROVIDER_NAMES[provider] ? state.models[provider] || { at: 0, choices: [] } : null);
-function modelMenu(providerOf, input, effort, keepEffort = "") {
+function modelMenu(providerOf, input, effort, keepEffort = "", ownDefault = null) {
   const pick = choose("Model", [], "Choose which AI model this agent uses. Leave on default to use the provider’s own default model.");
   pick.hidden = true;
   const note = el("span", {});
@@ -1476,7 +1478,7 @@ function modelMenu(providerOf, input, effort, keepEffort = "") {
   const base = [...effort.options].map((o) => [o.value, o.textContent]);
   let other = false, sig = "", lastProvider = "";
   function fillEfforts(choices, value) {
-    const chosen = choices.find((c) => c.value === value || c.id === value) || (!value ? choices.find((c) => c.default) : null);
+    const chosen = choices.find((c) => c.value === value || c.id === value) || (!value ? choices.find(ownDefault ? ownDefault().is : (c) => c.default) : null);
     const items = chosen?.efforts?.length ? [base[0], ...chosen.efforts.map((e) => [e, EFFORT_NAMES[e] || e])] : base.slice();
     // A task's own effort stays a choice, so that saving it changes nothing it was not asked to.
     if (keepEffort && !items.some(([v]) => v === keepEffort)) items.push([keepEffort, `${EFFORT_NAMES[keepEffort] || keepEffort} · as it is`]);
@@ -1491,7 +1493,8 @@ function modelMenu(providerOf, input, effort, keepEffort = "") {
   function sync() {
     const provider = providerOf(), list = listedModels(provider), value = input.value.trim();
     if (provider !== lastProvider) { lastProvider = provider; other = false; }
-    const key = JSON.stringify([provider, list, value, other, handing()]);
+    const def = PROVIDER_NAMES[provider] && ownDefault ? ownDefault() : null;
+    const key = JSON.stringify([provider, list, value, other, handing(), def ? [def.label, def.tip] : null]);
     if (key === sig) return;
     sig = key;
     if (!PROVIDER_NAMES[provider]) {
@@ -1513,7 +1516,7 @@ function modelMenu(providerOf, input, effort, keepEffort = "") {
     const selectVal = matched ? matched.value : value;
     const kept = value && !matched && !other;
     const items = [
-      ["", "Model · provider’s default", false, "Use whatever model this agent starts with by default"],
+      def ? ["", def.label, false, def.tip] : ["", "Model · provider’s default", false, "Use whatever model this agent starts with by default"],
       ...choices.map((c) => [c.value, c.label + (c.default ? " · default" : "") + (c.hidden ? " · hidden" : ""), false, `Runs ${c.id || c.value}`]),
       ...(kept ? [[value, `${value} · custom`, false, "Not in the fetched list. Passed to the agent as entered."]] : []),
       ...(handing() ? [[SYNC_MODELS, synced.length ? "↻ Refresh models…" : `↻ Fetch ${name} models…`, false, `Ask ${name}’s own program which models it has (sends no prompt, calls no model)`]] : []),
@@ -1888,7 +1891,7 @@ function paintPromptNote() {
   promptNote.replaceChildren(
     el("span", { textContent: b.parts.length ? `${b.name} prompt written from your words, with:` : `${b.name} prompt written from your words. Nothing else was added.` }),
     ...b.parts.map((p) => chipEl(p.guess ? `${p.label} · found by words` : p.label, p.guess ? "warn" : "", p.guess ? "Found by matching words. It may not bear on this." : "Named in your words")),
-    guessed ? el("span", { textContent: guessed === b.parts.length ? "These were found by matching words and may not bear on it." : "Those marked were found by matching words and may not bear on it." }) : null);
+    ...(guessed ? [el("span", { textContent: guessed === b.parts.length ? "These were found by matching words and may not bear on it." : "Those marked were found by matching words and may not bear on it." })] : []));
 }
 promptBox.addEventListener("input", paintPromptNote);
 // A draft this view kept from before is offered to the other view at once (F229).
