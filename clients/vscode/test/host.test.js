@@ -2187,25 +2187,39 @@ test('Dictate records only on a press and sends its words only to the box that a
     'setInterval(() => process.stdout.write(chunk), 100);',
   ].join('\n'));
   client.speechRecorder = { file: process.execPath, args: [fixture] };
-  // The recorder runs as a real child process, so that its end is seen. The speech program says
-  // whether its audio file was there.
+  // The recorder runs as a real child process, so that its end is seen. The speech program is a
+  // stand-in that is started with the recorder and says what it was given on its input.
   const recorders = [];
   const heard = [];
-  const follow = fake.follow, run = fake.run;
+  const engines = [];
+  const follow = fake.follow;
   fake.follow = (args) => {
+    if (args.includes('-m')) return engine(args);
     if (args[0] !== fixture) return follow(args);
     const child = realSpawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     recorders.push(child);
     return child;
   };
-  // It writes its words to <-of>.txt, as the real ones do with -otxt, and prints something else.
-  fake.run = (args, done) => {
-    if (!args.includes('-f') || !args.includes('-m')) return run(args, done);
-    const audio = args[args.indexOf('-f') + 1], text = args[args.indexOf('-of') + 1] + '.txt';
-    heard.push({ audio, text, there: fs.existsSync(audio) && fs.statSync(audio).size > 44 });
-    fs.writeFileSync(text, '  Put the board\non the left.\n');
-    setImmediate(() => done(null, 'Not these words.\n', ''));
-    return undefined;
+  // It writes its words to <-of>.txt, as the real ones do with -otxt, prints something else, and goes
+  // on running after its report, as one that is letting go of the graphics card does.
+  const engine = (args) => {
+    const child = fakeChild();
+    child.pid = 2 ** 30; // no such process: only this stand-in's kill is reached
+    child.kill = () => {
+      if (child.gone) return;
+      child.gone = true;
+      setImmediate(() => child.emit('close', null));
+    };
+    child.stdin.end = (wav) => {
+      const text = args[args.indexOf('-of') + 1] + '.txt';
+      heard.push({ text, wav: Buffer.from(wav) });
+      fs.writeFileSync(text, '  Put the board\non the left.\n');
+      child.stdout.emit('data', 'Not these words.\n');
+      setImmediate(() => child.stderr.emit('data', 'whisper_print_timings:    total time =   900.00 ms\n'));
+    };
+    engines.push(child);
+    assert.equal(args[args.indexOf('-f') + 1], '-', 'the audio is given on its input, not in a file');
+    return child;
   };
   // Two copies of the board page, each with the listeners the editor gives it.
   const pageOf = () => {
@@ -2217,7 +2231,7 @@ test('Dictate records only on a press and sends its words only to the box that a
       await client.handle(message, webview);
       await s.settle();
     };
-    const words = () => posted.filter((m) => m.type === 'dictated' || m.type === 'dictatedLive');
+    const words = () => posted.filter((m) => m.type === 'dictated');
     const recording = () => posted.filter((m) => m.type === 'dictating' && m.state === 'recording' && m.target === 'prompt').length;
     const lastState = () => posted.filter((m) => m.type === 'dictating').pop();
     return { webview, posted, on, tell, words, recording, lastState };
@@ -2248,6 +2262,8 @@ test('Dictate records only on a press and sends its words only to the box that a
   await a.tell({ type: 'dictate', target: 'prompt' });
   await until('the recorder starts', () => a.recording() === 1);
   assert.equal(recorders.length, 1, 'one press, one recorder');
+  assert.equal(engines.length, 1, 'the speech program loads while you speak');
+  assert.equal(heard.length, 0, 'and is given nothing until Stop');
   assert.deepEqual(b.lastState(), { type: 'dictating', state: 'recording', target: '', elsewhere: true });
   await wait(300);
   const first = client.dictation;
@@ -2256,8 +2272,10 @@ test('Dictate records only on a press and sends its words only to the box that a
   assert.deepEqual(a.words(), [{ type: 'dictated', target: 'prompt', text: 'Put the board on the left.' }]);
   assert.deepEqual(b.words(), [], 'no other page gets the words');
   assert.equal(heard.length, 1);
-  assert.ok(heard[0].there, 'the speech program was given the audio');
-  assert.equal(fs.existsSync(heard[0].audio), false, 'the audio file is gone');
+  assert.equal(heard[0].wav.toString('latin1', 0, 4), 'RIFF');
+  assert.equal(heard[0].wav.readUInt32LE(40), heard[0].wav.length - 44, 'the speech program was given the audio');
+  assert.equal(engines.length, 1, 'one speech program for one recording');
+  assert.ok(engines[0].gone, 'it was ended once its words were read');
   assert.equal(fs.existsSync(heard[0].text), false, 'the text file is gone');
   assert.deepEqual(leftOver(), []);
   assert.ok(ended(recorders[0]), 'the recorder has ended');
@@ -2274,6 +2292,7 @@ test('Dictate records only on a press and sends its words only to the box that a
   assert.ok(ended(recorders[1]), 'the cancelled recorder has ended');
   assert.equal(a.words().length, 1, 'Cancel sends no words');
   assert.equal(heard.length, 1, 'nothing more was transcribed');
+  assert.ok(engines[1].gone, 'the cancelled speech program has ended');
   assert.deepEqual(leftOver(), []);
   assert.deepEqual(a.lastState(), { type: 'dictating', state: '', target: 'prompt', elsewhere: false, ended: 'cancelled' });
 
@@ -2286,6 +2305,7 @@ test('Dictate records only on a press and sends its words only to the box that a
   await third.closed;
   assert.equal(recorders.length, 3);
   assert.ok(ended(recorders[2]), 'closing the page ended the recorder');
+  assert.ok(engines[2].gone, 'and the speech program');
   assert.equal(heard.length, 1);
   assert.equal(a.words().length, 1);
   assert.deepEqual(b.words(), []);

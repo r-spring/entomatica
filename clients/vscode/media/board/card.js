@@ -1629,11 +1629,11 @@ const startFrom = el("div", { className: "cmp-tpl cmp-from", hidden: true }, el(
 // records. The editor sends the words to this page only, named by the box that asked, and words for a
 // box that has gone are dropped. Nothing is kept. Adapted from the original app's mic button and its
 // dictated text (media/board/form.js: the mic button, paintMic and Add task's
-// dictateCancel; media/board.js: the dictating, dictatedLive and dictated
+// dictateCancel; media/board.js: the dictating and dictated
 // messages; r-spring/entomatical development/entomatica at 1a7e7f0, GNU GPL v3). Changed: the words go
 // where the caret was, not at the end; each box asks by its name; a held session's type box has one.
 let dictationNow = { state: "", target: "", elsewhere: false }; // this window's recording, as the editor says
-let dictating = null; // { target, before, at, shown, live }: where this page's words go
+let dictating = null; // { target, before, at }: where this page's words go
 function dictationBox(target) {
   if (target === "prompt") return boardUi.compose && promptBox.isConnected ? promptBox : null;
   const m = /^type:(\d+)$/.exec(target);
@@ -1671,43 +1671,33 @@ function pressDictate(target) {
   const box = dictationBox(target);
   if (!box) return;
   const at = typeof box.selectionEnd === "number" ? box.selectionEnd : box.value.length;
-  dictating = { target, before: box.value, at, shown: box.value, live: "" };
+  dictating = { target, before: box.value, at };
   // Pressed once: it cannot be pressed again until the editor says where it stands.
   dictationNow = { state: "starting", target, elsewhere: false };
   paintDictateButtons();
   send("dictate", { target });
 }
-// The words so far (live) or the last words, in place of any words shown before them.
-function dictationWords(m, final) {
+function dictationWords(m) {
   const d = dictating;
   if (!d || m.target !== d.target || typeof m.text !== "string" || !m.text.trim()) return;
-  if (final) dictating = null;
+  dictating = null;
   const box = dictationBox(d.target);
-  if (!box) { if (final) announce("The box you dictated into has gone, so the words were dropped."); return; }
+  if (!box) { announce("The box you dictated into has gone, so the words were dropped."); return; }
   // Typed in meanwhile: the words go at the end of what is there now.
-  if (box.value !== d.shown) { d.before = box.value; d.at = box.value.length; }
+  if (box.value !== d.before) { d.before = box.value; d.at = box.value.length; }
   const head = d.before.slice(0, d.at), tail = d.before.slice(d.at), words = m.text.trim();
   const lead = head && !/\s$/.test(head) ? " " : "", trail = tail && !/^\s/.test(tail) ? " " : "";
   box.value = head + lead + words + trail + tail;
-  d.shown = box.value; d.live = final ? "" : words;
   const caret = head.length + lead.length + words.length;
-  if (final) box.focus();
-  if (final || document.activeElement === box) box.setSelectionRange(caret, caret);
+  box.focus();
+  box.setSelectionRange(caret, caret);
   if (d.target === "prompt") settlePrompt(); else box.dispatchEvent(new Event("input"));
-  if (final) announce("Your words are in the box.");
+  announce("Your words are in the box.");
 }
-// Where this window's recording stands. Once it has ended, a Cancel takes out the words shown while
-// you spoke.
+// Where this window's recording stands.
 function dictationState(m) {
   dictationNow = { state: typeof m.state === "string" ? m.state : "", target: typeof m.target === "string" ? m.target : "", elsewhere: m.elsewhere === true };
-  if (!dictationNow.state && dictating) {
-    const d = dictating, box = m.ended === "cancelled" && m.target === d.target ? dictationBox(d.target) : null;
-    dictating = null;
-    if (box && d.live && box.value === d.shown) {
-      box.value = d.before;
-      if (d.target === "prompt") settlePrompt(); else box.dispatchEvent(new Event("input"));
-    }
-  }
+  if (!dictationNow.state) dictating = null;
   paintDictateButtons();
 }
 // The box is sent or closed while it records: the recording is cancelled.

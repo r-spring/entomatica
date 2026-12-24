@@ -5015,11 +5015,7 @@ class Client {
   // Show a task where it runs: its terminal here, a new terminal on a session the command holds,
   // or its conversation in Claude's panel.
   async showTask(id) {
-    if (!this.timingOut) {
-      this.timingOut = vscode.window.createOutputChannel('Entomatica timings');
-      if (this.context && Array.isArray(this.context.subscriptions)) this.context.subscriptions.push(this.timingOut);
-    }
-    return timings.measureTiming(this.timingOut, 'show', id, () => this._showTaskInner(id));
+    return timings.measureTiming(this.timingChannel(), 'show', id, () => this._showTaskInner(id));
   }
 
   async _showTaskInner(id) {
@@ -7558,6 +7554,15 @@ class Client {
     return this.prefs_;
   }
 
+  // The Output channel that says how long things took, made the first time it is written to.
+  timingChannel() {
+    if (!this.timingOut) {
+      this.timingOut = vscode.window.createOutputChannel('Entomatica timings');
+      if (this.context && Array.isArray(this.context.subscriptions)) this.context.subscriptions.push(this.timingOut);
+    }
+    return this.timingOut;
+  }
+
   // ---- Dictate --------------------------------------------------------------------------------
   // What you say goes into the box whose Dictate you pressed, or into the terminal where you pressed
   // F8. The microphone is recorded only from that press, by one recorder at a time in this window,
@@ -7602,8 +7607,11 @@ class Client {
         {
           recording: () => this.dictationState(run, 'recording'),
           transcribing: () => this.dictationState(run, 'stopping'),
-          partial: run.terminal ? undefined : (text) => this.dictated(run, text, true),
-          text: (text) => this.dictated(run, text, false),
+          text: (text, took) => {
+            // How long the words took, never the words.
+            if (took) this.timingChannel().appendLine(timings.formatTimingLine('dictate', undefined, took.waited, `after ${took.seconds.toFixed(1)} s of audio`));
+            this.dictated(run, text);
+          },
           error: (text) => {
             run.ended = 'failed';
             vscode.window.showErrorMessage('Entomatica: ' + text);
@@ -7659,17 +7667,17 @@ class Client {
   }
 
   // Words for the box that asked: only to the page that holds it, and only while that page is open.
-  // A terminal gets only the last words, typed in with no Enter.
-  dictated(run, text, partial) {
+  // A terminal has them typed in with no Enter.
+  dictated(run, text) {
     if (this.dictation !== run || run.state === 'cancelling' || typeof text !== 'string') return;
     const words = text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
     if (!words) return;
     if (run.terminal) {
-      if (!partial && (vscode.window.terminals || []).includes(run.terminal)) run.terminal.sendText(' ' + words, false);
+      if ((vscode.window.terminals || []).includes(run.terminal)) run.terminal.sendText(' ' + words, false);
       return;
     }
-    if (!partial) run.ended = 'done';
-    if ([...this.sinks].some((sink) => sink.webview === run.owner)) run.owner.postMessage({ type: partial ? 'dictatedLive' : 'dictated', target: run.target, text: words });
+    run.ended = 'done';
+    if ([...this.sinks].some((sink) => sink.webview === run.owner)) run.owner.postMessage({ type: 'dictated', target: run.target, text: words });
   }
 
   // Where each page's Dictate buttons stand, and the status bar item. `only` tells one page; `ended`

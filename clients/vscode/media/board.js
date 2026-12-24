@@ -214,8 +214,7 @@ window.addEventListener("message", (event) => {
     case "peerDraft": if (typeof peerDraftReceive === "function") peerDraftReceive(m); return;
     // Dictate: where this window's recording stands, and words for a box of this page.
     case "dictating": dictationState(m); return;
-    case "dictatedLive": dictationWords(m, false); return;
-    case "dictated": dictationWords(m, true); return;
+    case "dictated": dictationWords(m); return;
     // Refine draft: a round this page asked for opened its terminal, came back, or gave nothing (refine.js).
     case "refining": case "refined": case "refineFailed": takeRefine(m); return;
     // Whether a line typed into a held session from its card went.

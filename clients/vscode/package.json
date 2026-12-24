@@ -625,7 +625,7 @@
           "enumDescriptions": [
             "Dictate is not set up. Pressing it asks how to set it up.",
             "Local Whisper: whisper-cli on this computer, with a Whisper model.",
-            "Local Parakeet: parakeet-cli on this computer, with a Parakeet model. Its text shows while you speak."
+            "Local Parakeet: parakeet-cli on this computer, with a Parakeet model."
           ],
           "default": "off",
           "scope": "machine",
