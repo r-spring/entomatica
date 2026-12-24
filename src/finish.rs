@@ -2396,10 +2396,11 @@ fn closable(db: &mut Board, id: u32) -> Result<std::result::Result<(String, std:
 /// project's branch only, not on a remote as well; a task whose folder is gone is refused.
 pub fn close(db: &mut Board, id: u32) -> Result<String> {
     let refuse = |why: String| anyhow::anyhow!("close: nothing was changed: {why}. Finish on task #{id} is the user's");
-    let (onto, _worktree) = match closable(db, id)? {
+    let (onto, worktree) = match closable(db, id)? {
         Ok(found) => found,
         Err(why) => return Err(refuse(why)),
     };
+    let pre_worktree = Some(worktree);
     let project = db.project.clone();
     let branch = format!("entomatica/{id}");
     cleanup_worktree_helpers(&project, id, &mut Vec::new());
@@ -2426,6 +2427,7 @@ pub fn close(db: &mut Board, id: u32) -> Result<String> {
     );
     db.change(id, "finish")?;
     db.record(id, "close", &format!("{branch} was in {onto} already; its folder and branch were removed"))?;
+    crate::horizon::capture_outcome_warn(db, id, "finished", None, None, pre_worktree.as_deref());
     Ok(format!(
         "Closed #{id}: its work was in {onto} already, so only its folder and branch were removed. Nothing was committed, merged or pushed."
     ))

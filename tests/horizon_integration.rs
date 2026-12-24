@@ -493,3 +493,90 @@ fn four_provider_receipts_discard_miss_cli_and_follow() {
     assert_eq!(hf["horizon"]["enabled"], true);
     assert_eq!(hf["horizon"]["catalog_fresh"], true);
 }
+
+#[test]
+fn passive_telemetry_off_by_default_then_advise_control_insights_and_backfill() {
+    let env = Env::new();
+    env.run_ok(&["init"]);
+
+    // 1. Default OFF: adding and completing a task writes zero telemetry or outcomes.
+    let pre_id = add_task(
+        &env,
+        "claude",
+        "opus",
+        "high",
+        "Validate schema rules across repo modules and verify tests pass",
+        false,
+    );
+    seed_task_session(&env, pre_id, "sess-pre", 2, "review");
+    env.run_ok(&["done", &pre_id.to_string()]);
+    let tel_dir = env.horizon.join("telemetry");
+    assert!(!tel_dir.exists(), "passive telemetry must stay off by default");
+
+    // 2. Toggle ON: passive accumulation starts immediately.
+    let toggled: Value =
+        serde_json::from_str(&env.run_ok(&["horizon", "toggle", "--on", "--json"])).unwrap();
+    assert_eq!(toggled["auto"], true);
+    assert_eq!(toggled["auto_explicit"], true);
+    assert_eq!(toggled["algo_policy"], "horizon-control-v1");
+
+    // 3. Backfill picks up the previously settled task idempotently.
+    let bf1: Value = serde_json::from_str(&env.run_ok(&["horizon", "backfill", "--json"])).unwrap();
+    assert_eq!(bf1["captured"], 1);
+    let bf2: Value = serde_json::from_str(&env.run_ok(&["horizon", "backfill", "--json"])).unwrap();
+    assert_eq!(bf2["captured"], 0);
+    assert_eq!(bf2["skipped"], 1);
+
+    // 4. Queuing a new task while ON passively writes shadow prediction + task_queued telemetry.
+    let active_id = add_task(
+        &env,
+        "codex",
+        "gpt-6-luna",
+        "low",
+        "1. Audit multiple sources\n2. Reconcile mismatched keys\n3. Update schema\n4. Run cargo test",
+        false,
+    );
+    let advice: Value = serde_json::from_str(&env.run_ok(&[
+        "horizon",
+        "advise",
+        "--task",
+        &active_id.to_string(),
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(advice["policy"], "horizon-control-v1");
+    assert_eq!(advice["horizon_class"], "long_horizon");
+    assert_eq!(advice["queue_strategy"], "decompose_coordinator");
+    assert_eq!(advice["checkpoint_turn_budget"], 4);
+
+    // 5. Simulate 4 turns on active task -> deterministic control flags checkpoint_due.
+    seed_task_session(&env, active_id, "sess-active", 4, "running");
+    let controls: Value =
+        serde_json::from_str(&env.run_ok(&["horizon", "control", "--json"])).unwrap();
+    let arr = controls.as_array().expect("controls should be an array");
+    let item = arr
+        .iter()
+        .find(|d| d["task_id"].as_u64() == Some(u64::from(active_id)))
+        .expect("active task should have control directive");
+    assert_eq!(item["signal"], "checkpoint_due");
+    assert_eq!(item["checkpoint_due"], true);
+
+    // 6. Settle with --pass and verify insights aggregate both tasks cleanly with zero PII.
+    env.board_db()
+        .execute("UPDATE tasks SET state='review' WHERE id=?1", [active_id])
+        .unwrap();
+    env.run_ok(&["done", &active_id.to_string(), "--pass"]);
+    let insights: Value =
+        serde_json::from_str(&env.run_ok(&["horizon", "insights", "--json"])).unwrap();
+    assert_eq!(insights["insights"]["settled_episodes"], 2);
+    assert_eq!(insights["insights"]["passes"], 1);
+    assert_eq!(insights["insights"]["turn_4_plus_count"], 1);
+
+    // Confirm no raw prompt text leaked into telemetry JSONL.
+    let mut all_text = String::new();
+    for entry in fs::read_dir(&tel_dir).unwrap().flatten() {
+        all_text.push_str(&fs::read_to_string(entry.path()).unwrap());
+    }
+    assert!(!all_text.contains("Audit multiple sources"));
+    assert!(!all_text.contains("Validate schema rules"));
+}

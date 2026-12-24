@@ -32,6 +32,9 @@ tempfile = "3.20"
 name = "providers"
 harness = false
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_keep_ghost)'] }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
