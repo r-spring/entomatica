@@ -5469,6 +5469,9 @@ class Client {
         : await this.withFile('pref', value, (file) => exec(cli, ['--project', root, 'pref', key, '--value-file', file]));
       if (!out.ok) vscode.window.showErrorMessage('Entomatica: that was not remembered. ' + out.error);
       await this.changed();
+    }).catch((error) => {
+      // Caught here, or every later one would be refused with it.
+      vscode.window.showErrorMessage('Entomatica: that was not remembered. ' + reason(error));
     });
     return this.prefs_;
   }

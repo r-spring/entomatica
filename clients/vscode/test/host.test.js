@@ -1664,6 +1664,23 @@ test('Finish goes on when the program of the task\u2019s terminal never started'
   assert.deepEqual(page.last('finishing').active, {}, 'the next Finish does not wait for it');
 });
 
+test('a pin that could not be written is said, and the next one is remembered', async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  // The folder for the file on its way to the command cannot be made: a file has its name.
+  const folder = s.context.globalStorageUri.fsPath;
+  fs.rmSync(folder, { recursive: true, force: true });
+  fs.writeFileSync(folder, '');
+  await page.tell({ type: 'pref', key: 'ui.pins', value: '[1]' });
+  assert.equal(s.shown.errors.length, 1);
+  assert.match(s.shown.errors[0], /that was not remembered/);
+  fs.rmSync(folder);
+  await page.tell({ type: 'pref', key: 'ui.pins', value: '[2]' });
+  assert.equal(s.fake.kept.prefs['ui.pins'], '[2]');
+  assert.equal(s.shown.errors.length, 1);
+});
+
 test('search opens the card picked, and the error log is shown oldest first', async (t) => {
   const s = await open(t, true, { command: '0.4.0' });
   await s.say({ type: 'add', title: 'Navigation' });
