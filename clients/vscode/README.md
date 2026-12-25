@@ -1,3 +1,11 @@
+<p align="center">
+<a href="https://robertspring.ca"><img src="https://img.shields.io/badge/robertspring.ca-5B5BD6?style=for-the-badge&logo=firefoxbrowser&logoColor=white" alt="My website: robertspring.ca"></a>
+<a href="https://buymeacoffee.com/r.spring"><img src="https://img.shields.io/badge/Buy_me_a_beer-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black" alt="Buy me a beer"></a>
+<a href="https://ko-fi.com/rspring"><img src="https://img.shields.io/badge/Ko--fi-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white" alt="Support me on Ko-fi"></a>
+<a href="https://github.com/sponsors/r-spring"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
+<a href="https://github.com/r-spring/entomatica"><img src="https://img.shields.io/badge/Star_this_repo-24292F?style=for-the-badge&logo=github&logoColor=white" alt="Star this repo"></a>
+</p>
+
 <p align="center"><img src="https://raw.githubusercontent.com/r-spring/entomatica/main/clients/vscode/media/icon.png" width="96" alt=""></p>
 
 <h1 align="center">Entomatica</h1>
@@ -13,13 +21,6 @@
 <a href="https://github.com/r-spring/entomatica#built-in-rust-for-solo-coders"><img src="https://img.shields.io/badge/built_in-Rust-B7410E?logo=rust" alt="Built in Rust"></a>
 <a href="https://entomati.ca"><img src="https://img.shields.io/badge/web-entomati.ca-5B5BD6" alt="entomati.ca"></a>
 <a href="https://entomati.ca/wiki/"><img src="https://img.shields.io/badge/wiki-how_it_all_works-0E7490" alt="Wiki: how it all works"></a>
-</p>
-
-<p align="center">
-<a href="https://buymeacoffee.com/r.spring"><img src="https://img.shields.io/badge/Buy_me_a_beer-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black" alt="Buy me a beer"></a>
-<a href="https://ko-fi.com/rspring"><img src="https://img.shields.io/badge/Ko--fi-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white" alt="Support me on Ko-fi"></a>
-<a href="https://github.com/sponsors/r-spring"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
-<a href="https://github.com/r-spring/entomatica"><img src="https://img.shields.io/badge/Star_this_repo-24292F?style=for-the-badge&logo=github&logoColor=white" alt="Star this repo"></a>
 </p>
 
 **Want to use every AI sub across multiple providers through one interface, instead of constantly switching back and forth?**
