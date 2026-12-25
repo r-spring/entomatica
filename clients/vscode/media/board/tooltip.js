@@ -1,13 +1,15 @@
 // Entomatica board page: solid hover and keyboard-focus tooltip layer.
-// Replaces slow, single-line native browser tooltips with a crisp, readable, theme-aware popover
+// Replaces single-line native browser tooltips with a crisp, readable, theme-aware popover
 // for every control carrying a `title` attribute (including inside open modal dialogs and over
 // disabled buttons). Never intercepts clicks or permanently strips `title`.
 (function (root) {
   'use strict';
 
-  const SHOW_DELAY_MS = 260;
-  const SWITCH_DELAY_MS = 80;
+  // How long the pointer is on a control before its tip shows, on each control anew.
+  const SHOW_DELAY_MS = 1500;
   const FOCUS_DELAY_MS = 140;
+  // A card drawn anew is on the screen a frame or two before its controls are (content-visibility).
+  const REDRAW_MS = 250;
   const VIEWPORT_PAD = 8;
   const ANCHOR_GAP = 7;
 
@@ -52,12 +54,13 @@
     return { left: Math.round(left), top: Math.round(top), placement: placeAbove ? 'top' : 'bottom' };
   }
 
+  // Left empty, not taken off: without one, the browser shows the title of an element around it.
   function stashTitle(node) {
     if (!node || !node.hasAttribute || !node.hasAttribute('title')) return;
     const val = node.getAttribute('title');
     if (typeof val === 'string' && val.trim()) {
       node.dataset.tipSaved = val;
-      node.removeAttribute('title');
+      node.setAttribute('title', '');
     }
   }
 
@@ -66,7 +69,7 @@
     const saved = node.dataset.tipSaved;
     delete node.dataset.tipSaved;
     // Never overwrite if live code updated `title` while hovered.
-    if (saved && node.hasAttribute && !node.hasAttribute('title')) {
+    if (saved && node.getAttribute && !node.getAttribute('title')) {
       node.setAttribute('title', saved);
     }
   }
@@ -79,10 +82,23 @@
     tip.setAttribute('role', 'tooltip');
     tip.hidden = true;
 
-    let active = null;
+    let active = null; // the control whose tip waits or shows
+    let hovered = null; // the control under the pointer
     let shown = false;
-    let timer = null;
-    let lastShownAt = 0;
+    let timer = null; // its wait
+    let gone = null; // its card was drawn anew, and no copy of it is there yet
+
+    // The browser shows its own tooltip after half a second for any title left under the pointer. So a
+    // control's title is away for as long as the pointer is on it, also when live code sets it again.
+    const retitled = typeof MutationObserver === 'function' ? new MutationObserver(() => stashTitle(hovered)) : null;
+    function hover(node) {
+      if (node === hovered) return;
+      if (retitled) retitled.disconnect();
+      restoreTitle(hovered);
+      hovered = node;
+      stashTitle(node);
+      if (node && retitled) retitled.observe(node, { attributes: true, attributeFilter: ['title'] });
+    }
 
     function scaleOf() {
       const s = typeof uiScale === 'function' ? uiScale() : 1;
@@ -98,16 +114,19 @@
 
     function hide() {
       clearTimer();
-      if (shown) {
-        shown = false;
-        lastShownAt = Date.now();
-      }
+      clearTimeout(gone);
+      gone = null;
+      shown = false;
+      active = null;
       tip.hidden = true;
       tip.removeAttribute('data-placement');
-      if (active) {
-        restoreTitle(active);
-        active = null;
-      }
+    }
+
+    // The board draws a card anew each time its session reports something. The pointer is still where it
+    // was, so the wait, or the tip, goes on with the copy of its control, unless none is there soon.
+    function lose() {
+      if (active.isConnected) hide();
+      else if (gone === null) gone = setTimeout(hide, REDRAW_MS);
     }
 
     function showNow(node) {
@@ -120,8 +139,6 @@
         hide();
         return;
       }
-      // Re-stash in case live JS refreshed `node.title` before the delay fired.
-      stashTitle(node);
       const host = (typeof node.closest === 'function' && node.closest('dialog[open]')) || doc.body;
       if (tip.parentNode !== host) host.appendChild(tip);
 
@@ -154,18 +171,23 @@
     }
 
     function enter(node, delay) {
-      if (node === active && (shown || timer !== null)) return;
-      if (active && active !== node) restoreTitle(active);
-      clearTimer();
-      active = node;
-      stashTitle(node);
       // Turned off in Settings: neither this one nor the browser's own.
-      if (typeof partOn === 'function' && !partOn('notice.tips')) return;
-      const warm = shown || Date.now() - lastShownAt < 250;
+      if (typeof partOn === 'function' && !partOn('notice.tips')) { hide(); return; }
+      if (node === active) return;
+      if (active && !active.isConnected) {
+        clearTimeout(gone);
+        gone = null;
+        active = node;
+        if (timer === null) showNow(node);
+        return;
+      }
+      hide();
+      active = node;
       timer = setTimeout(() => {
         timer = null;
-        showNow(node);
-      }, warm ? Math.min(delay, SWITCH_DELAY_MS) : delay);
+        if (active.isConnected) showNow(active);
+        else lose();
+      }, delay);
     }
 
     function hitUnderPointer(e) {
@@ -187,11 +209,13 @@
         return;
       }
       const target = hitUnderPointer(e);
+      hover(target);
       if (!target) {
-        if (active) hide();
+        if (active) lose();
         return;
       }
-      if (target !== active) enter(target, SHOW_DELAY_MS);
+      // Only a move starts a wait. A redraw under a still pointer sends `pointerover` alone, which goes on with one.
+      if (active || e.type === 'pointermove') enter(target, SHOW_DELAY_MS);
     };
 
     const onFocusIn = (e) => {
@@ -202,40 +226,46 @@
       if (target) enter(target, FOCUS_DELAY_MS);
     };
 
-    const onFocusOut = () => hide();
     const onPointerDown = () => hide();
     const onKeyDown = () => hide();
-    const onScroll = () => { if (shown || active) hide(); };
-    const onLeaveDoc = () => hide();
+    const onWheel = () => { if (active) hide(); };
+    const onBlur = () => hide();
+    const onLeaveDoc = () => { hover(null); hide(); };
+    // A card drawn anew also gets its focus and its place in the lane back. Neither is the person leaving
+    // the control under the pointer: only a tip the keyboard brought goes with the focus.
+    const onFocusOut = () => { if (active !== hovered) hide(); };
+    const onScroll = () => { if (shown && active.isConnected) showNow(active); };
 
+    doc.addEventListener('pointerover', onPointerMove, true);
     doc.addEventListener('pointermove', onPointerMove, true);
     doc.addEventListener('pointerdown', onPointerDown, true);
     doc.addEventListener('click', onPointerDown, true);
     doc.addEventListener('keydown', onKeyDown, true);
-    doc.addEventListener('wheel', onScroll, { capture: true, passive: true });
+    doc.addEventListener('wheel', onWheel, { capture: true, passive: true });
     doc.addEventListener('scroll', onScroll, { capture: true, passive: true });
     doc.addEventListener('focusin', onFocusIn, true);
     doc.addEventListener('focusout', onFocusOut, true);
     doc.addEventListener('pointerleave', onLeaveDoc);
     if (typeof window !== 'undefined' && window.addEventListener) {
-      window.addEventListener('blur', onLeaveDoc);
+      window.addEventListener('blur', onBlur);
     }
 
     return {
       hide,
       destroy() {
-        hide();
+        onLeaveDoc();
+        doc.removeEventListener('pointerover', onPointerMove, true);
         doc.removeEventListener('pointermove', onPointerMove, true);
         doc.removeEventListener('pointerdown', onPointerDown, true);
         doc.removeEventListener('click', onPointerDown, true);
         doc.removeEventListener('keydown', onKeyDown, true);
-        doc.removeEventListener('wheel', onScroll, true);
+        doc.removeEventListener('wheel', onWheel, true);
         doc.removeEventListener('scroll', onScroll, true);
         doc.removeEventListener('focusin', onFocusIn, true);
         doc.removeEventListener('focusout', onFocusOut, true);
         doc.removeEventListener('pointerleave', onLeaveDoc);
         if (typeof window !== 'undefined' && window.removeEventListener) {
-          window.removeEventListener('blur', onLeaveDoc);
+          window.removeEventListener('blur', onBlur);
         }
         if (tip.parentNode) tip.remove();
       },
@@ -244,7 +274,6 @@
 
   const api = {
     SHOW_DELAY_MS,
-    SWITCH_DELAY_MS,
     FOCUS_DELAY_MS,
     tipTextOf,
     findTipTarget,
