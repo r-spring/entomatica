@@ -2179,35 +2179,25 @@ test("a task added from one view makes the next view's form start on the same ag
   assert.deepEqual(start.startsFrom({ provider: 'codex', model: 'gpt', prompt: 'Half written' }, kept),
     { provider: 'codex', account: '', model: 'gpt', effort: '', permission: '', place: 'terminal', worktree: false, start: false });
   assert.equal(start.startsFrom({ provider: 'grok', own: true }, kept).provider, 'grok');
-  // What the board keeps is read with care: Bypass is not carried over by default, and nonsense is dropped.
-  // Grok has no panel of its own (Codex has one since sidebar 0.6.14, with a 0.15.0 command).
-  const read = start.take({ ...form, permission: 'bypass', account: 'a\nb', place: 'panel', provider: 'grok' });
+  // What the board keeps is read with care: nonsense is dropped.
+  const read = start.take({ ...form, permission: 'sudo', account: 'a\nb', place: 'nowhere', provider: 'grok' });
   assert.deepEqual([read.permission, read.account, read.place], ['', '', 'terminal']);
   assert.equal(start.take('nonsense'), null);
 
-  // Bypass is carried over only with the board's switch "New tasks start on the permission used
-  // last" (ui.carry-permission), off until turned on. Either way the add is sent as the form shows it.
-  const bypass = { ...form, permission: 'bypass' };
-  const nextStart = async (view) => {
-    await view.tell({ type: 'ready' });
-    const prefs = view.last('prefs').prefs;
-    const carry = prefs['ui.carry-permission'] !== undefined && JSON.parse(prefs['ui.carry-permission']) === true;
-    return start.startsFrom(undefined, JSON.parse(prefs['ui.new-task']), { bypass: carry });
-  };
-  const addOnBypass = async (carry) => {
-    await one.tell({ type: 'add', title: 'On bypass', prompt: 'Go on', ...bypass });
-    const args = s.fake.sent('add').pop();
-    assert.equal(args[args.indexOf('--permission') + 1], 'bypass');
-    await one.tell({ type: 'pref', key: 'ui.new-task', value: JSON.stringify(start.of(bypass, { bypass: carry })) });
-  };
-  await addOnBypass(false);
-  assert.equal((await nextStart(s.page())).permission, '', 'off: a Bypass pick is not in the next form');
-  await one.tell({ type: 'pref', key: 'ui.carry-permission', value: 'true' });
-  await addOnBypass(true);
-  assert.deepEqual(await nextStart(s.page()), bypass, 'on: it is, with the rest');
-  // Turned off again, what the board kept with Bypass starts the next form on the default.
-  await one.tell({ type: 'pref', key: 'ui.carry-permission', value: 'false' });
-  assert.equal((await nextStart(s.page())).permission, '');
+  // Each agent starts on what its own last task used, Bypass included. One with no task yet starts
+  // on its most permissive permission.
+  const last = { account: 'work', model: 'opus', effort: 'low', permission: 'bypass', place: 'panel' };
+  await one.tell({ type: 'pref', key: 'ui.last.claude', value: JSON.stringify(last) });
+  const three = s.page();
+  await three.tell({ type: 'ready' });
+  const lastKept = JSON.parse(three.last('prefs').prefs['ui.last.claude']);
+  assert.deepEqual(start.forProvider('claude', { last: lastKept, recent: kept }), last);
+  assert.deepEqual(start.forProvider('codex', { recent: kept }), { account: '', model: '', effort: '', permission: 'bypass', place: 'terminal' });
+  // A setting fixed for an agent in Controls wins over its last task, for that agent alone. This
+  // computer's own sign-in ('') is a choice too, and what cannot be used is left out.
+  const defaults = { claude: { permission: 'plan', account: '', effort: 'no such effort' } };
+  assert.deepEqual(start.forProvider('claude', { defaults, last }), { ...last, permission: 'plan', account: '' });
+  assert.equal(start.forProvider('grok', { defaults }).permission, 'bypass');
   assert.equal(s.terminals.length, 0, 'nothing is started');
 });
 

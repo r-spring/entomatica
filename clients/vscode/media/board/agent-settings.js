@@ -32,14 +32,19 @@ function refillSelect(box, items, { drop = false, keep = "", name = (v) => v } =
   return box.value !== was;
 }
 
-// The permission menu of one form. `sync` offers the agent's own, `agentPicked` is called when the
+// A task kept from before with nothing chosen says so in Edit, and stays so until you choose.
+const NOT_SET = "Not set · as it is";
+// The permission menu of one form. With nothing chosen it is on the most permissive, unless the
+// task being edited has none (`unset`). `sync` offers the agent's own, `agentPicked` is called when the
 // person picks another agent, and `note` says so where the agent's panel does not take a permission.
-function permissionMenu(providerOf, placeOf, box, { keep = "", keepFor = "" } = {}) {
-  const first = [box.options[0].value, box.options[0].textContent], tip = box.title;
+function permissionMenu(providerOf, placeOf, box, { keep = "", keepFor = "", unset = false } = {}) {
+  const tip = box.title;
   const note = el("p", { className: "muted cmp-limit-note", hidden: true, role: "status" });
   function sync(drop = false) {
     const provider = providerOf();
-    if (provider) refillSelect(box, [first, ...permissionItems(provider)], { drop, keep: provider === keepFor ? keep : "", name: (v) => permissionName("", v) });
+    const asItIs = unset && provider === keepFor;
+    if (provider) refillSelect(box, [...(asItIs ? [["", NOT_SET]] : []), ...permissionItems(provider)], { drop, keep: provider === keepFor ? keep : "", name: (v) => permissionName("", v) });
+    if (provider && !box.value && !asItIs) box.value = "bypass";
     const ignored = placeOf() === "panel" && agentRow(provider)?.panelPermission === false;
     note.hidden = !ignored;
     // Pointing at the menu says what the chosen permission does.

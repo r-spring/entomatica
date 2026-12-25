@@ -145,7 +145,6 @@ test('New task title bar is hidden by default and toggled by ui.title-field', ()
   const ctx = vm.createContext({
     boardPref: (k, fb) => (k in prefs ? JSON.parse(prefs[k]) : fb),
     saveBoardPref: (k, v) => { prefs[k] = JSON.stringify(v); saved.push([k, v]); },
-    carryPermission: () => false,
     startWhereLeft: () => {},
     syncComposer: () => { syncs += 1; },
     el: (tag, props = {}, ...kids) => ({ tag, ...props, kids }),
@@ -257,12 +256,11 @@ test('Add task starts immediately by default and light-orange Queue task queues 
     filledTitle: '',
     finishing: () => false,
     delivering: () => false,
-    carryPermission: () => false,
+    startWhereLeft: () => {},
     parentId: '',
     formOwn: true,
     startPick: null,
     startSig: '',
-    carriedBypass: false,
     deliverTouched: false,
     send: (type, payload) => sent.push({ type, payload }),
     saveBoardPref: () => {},
@@ -533,7 +531,7 @@ test('Model picker always stays a dropdown with fallback Claude choices and Refr
   assert.match(cardSrc, /const label = t\.runs >= 1 \? "Resume" : "Start again";/);
   assert.match(cardSrc, /const returnToQueue = \(\) => taskAction\(t, "Return to queue", "requeue"/);
   assert.match(cardSrc, /if \(t\.provider === "claude" && t\.place === "panel"\) main\.push\(taskAction\(t, "Open panel", "start"/);
-  assert.match(cardSrc, /providerBox\.addEventListener\("change", \(\) => \{ modelPicker\.agentPicked\(\); permissionPicker\.agentPicked\(\); \}\);/);
+  assert.match(cardSrc, /providerBox\.addEventListener\("change", \(\) => startOn\(providerBox\.value\)\);/);
 
   // Exercise modelMenu directly in a lightweight DOM stub.
   const menuBlock = cardSrc.match(/^const OTHER_MODEL =[\s\S]*?^function modelMenu[\s\S]*?^\}/m);
@@ -567,7 +565,6 @@ test('Model picker always stays a dropdown with fallback Claude choices and Refr
   const sent = [];
   let currentProvider = 'claude';
   const effort = makeSelect();
-  effort.options = [{ value: '', textContent: 'Effort · its default' }];
   const input = makeInput();
   const ctx = vm.createContext({
     state: { models: { claude: { at: 0, choices: [] }, codex: { at: 0, choices: [] } } },
@@ -605,7 +602,9 @@ test('Model picker always stays a dropdown with fallback Claude choices and Refr
   menu.pick.value = '\u0001sync';
   menu.pick.dispatchEvent({ type: 'change' });
   assert.deepEqual(sent.at(-1), { type: 'modelsSync', provider: 'claude' });
-  assert.equal(menu.pick.value, '');
+  assert.equal(menu.pick.value, 'opus', 'with nothing chosen it is on a model, not on a default entry');
+  assert.ok(!menu.pick.options.some((o) => o.value === '' || /default/i.test(o.textContent)));
+  assert.ok(!effort.options.some((o) => o.value === ''));
 
   // Switching to unsynced Codex STILL renders the dropdown (not a bare type-in box), and takes
   // neither the model nor the effort picked for Claude with it.
@@ -615,7 +614,7 @@ test('Model picker always stays a dropdown with fallback Claude choices and Refr
   assert.equal(input.value, 'opus');
   currentProvider = 'codex';
   menu.agentPicked();
-  assert.deepEqual([input.value, effort.value, menu.pick.value], ['', '', '']);
+  assert.deepEqual([input.value, effort.value, menu.pick.value], ['', 'high', '']);
   assert.deepEqual(sent.at(-1), { type: 'modelsWanted', provider: 'codex' });
   assert.ok(!menu.pick.options.some((o) => o.value === 'opus'));
   assert.equal(menu.pick.hidden, false);
