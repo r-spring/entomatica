@@ -7649,10 +7649,15 @@ class Client {
         vscode.window.showErrorMessage(`Plan approval failed: ${approved.error}`);
         return undefined;
       }
-      let snap;
-      try { snap = JSON.parse(approved.stdout || '{}').snapshot; }
+      let snap, digest;
+      try { ({ snapshot: snap, digest } = JSON.parse(approved.stdout || '{}')); }
       catch (err) {
         vscode.window.showErrorMessage(`Plan approval returned invalid JSON: ${reason(err)}`);
+        return undefined;
+      }
+      // The command read the plan again just now. Only the one the person was shown is run.
+      if (message.digest && digest !== message.digest) {
+        vscode.window.showErrorMessage(`Entomatica: plan "${file}" has changed since its preview, or its values have, so nothing was queued. Preview it again, then Run plan.`);
         return undefined;
       }
       if (!validNonFlag(snap)) {
