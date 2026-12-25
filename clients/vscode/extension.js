@@ -4737,7 +4737,7 @@ class Client {
     try {
       const root = this.root();
       const cli = cliPath();
-      if (!root || !cli) return;
+      if (!root || !cli) throw new Error('the entomatica command was not found');
       const out = await exec(cli, ['--project', root, 'models', 'sync', '--provider', provider], SYNC_WAIT);
       // It says how the provider went on its output, also when it exits with an error.
       const said = out.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).join(' ');
