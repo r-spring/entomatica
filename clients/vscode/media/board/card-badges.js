@@ -298,9 +298,9 @@
       }));
 
       const cueTitle = tier === 'hot'
-        ? 'Context usage is hot (85%+)'
+        ? `Context usage is hot (${typeof o.hotAt === 'number' ? o.hotAt : 85}%+)`
         : tier === 'warm'
-          ? 'Context usage is warm (65%+)'
+          ? `Context usage is warm (${typeof o.warmAt === 'number' ? o.warmAt : 65}%+)`
           : 'Context usage is normal';
       ctxRow.appendChild(makeEl(doc, 'span', `cb-cw-cue ${tier}`, {
         'data-tier': tier,

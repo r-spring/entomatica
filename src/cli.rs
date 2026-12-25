@@ -2,7 +2,7 @@ use crate::board::{Board, Fields};
 use crate::provider::{Shown, PERMISSIONS, PROVIDERS};
 use crate::session::Program;
 use crate::{
-    attach, deliver, faults, fence, finish, follow, handoff, helper, hold, home, hooks, limits, models, program,
+    attach, deliver, faults, fence, finish, follow, handoff, helper, hold, home, hooks, limits, look as parts, models, program,
     prompts, provider, recall, refine, session, usage, view,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -344,8 +344,11 @@ Clients
                                accounts, what each sign-in's program last said (usage), and the
                                screens a client asks for on its input
   look [--set-file F | --reset]
-                               The look every board and client shares, one JSON object. The command
-                               keeps it and never reads inside it
+                               The look every board and client shares, one JSON object
+  look parts [--json]          Every part of the board that can be shown, hidden or set: each button,
+                               mark, section, color and size, with how it is set now
+  look get ID | set ID VALUE [ID VALUE ...] | unset ID ...
+                               Read one part, set some, or put some back to their defaults
   pref [KEY [--value V | --value-file F | --clear]]
                                A client's small settings for this board. Names start with ui.
 
@@ -1006,6 +1009,23 @@ fn handoff_left(db: &mut Board, id: u32) {
     }
 }
 
+// A plan that says it runs once ("reusable": false) moves to the archive when the last of its tasks is
+// done. Any other stays on the list for another run.
+fn plan_ended(db: &mut Board, id: u32) {
+    let Ok(Some(plan)) = db.fact(id, "plan.file") else {
+        return;
+    };
+    let tasks = db.facts("plan.file").unwrap_or_default();
+    let open = tasks.iter().any(|(other, of)| *of == plan && db.task(*other).is_ok_and(|t| t.state != "done"));
+    if open {
+        return;
+    }
+    match crate::plans::archive_plan(&db.project, &plan) {
+        Ok(_) => println!("The last task of plan {plan} is done, so the plan moved to .entomatica/plans/archive."),
+        Err(err) => eprintln!("Plan {plan} stays where it is: {err:#}"),
+    }
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1446,16 +1466,69 @@ fn listed(args: &[OsString]) -> Result<u8> {
     Ok(0)
 }
 
+// A part that decides what the user sees of the sessions at work is the user's to hide.
+fn look_allowed(parts: &[&str]) -> Result<()> {
+    match parts.is_empty() {
+        true => Ok(()),
+        false => user_only(&format!("sets {}", parts.join(", "))),
+    }
+}
+
+// The parts of the board, one at a time.
+fn look_parts(verb: &str, args: &[OsString]) -> Result<u8> {
+    let o = Opts::parse(args, &[], if verb == "parts" { &["json"] } else { &[] })?;
+    match (verb, &o.rest[..]) {
+        ("parts", []) => {
+            let look = home::look()?;
+            if o.has("json") {
+                println!("{}", parts::parts_json(&look));
+            } else {
+                print!("{}", parts::parts_text(&look));
+            }
+        }
+        ("get", [id]) => println!("{}", parts::part(id)?.say(&parts::get(&home::look()?, id)?)),
+        ("set", pairs) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
+            let mut values = Vec::new();
+            for pair in pairs.chunks(2) {
+                values.push((parts::part(&pair[0])?, parts::part(&pair[0])?.read(&pair[1])?));
+            }
+            look_change(values.iter().map(|(part, value)| (*part, Some(value.clone()))).collect())?;
+            for (part, value) in values {
+                println!("{}: {}", part.id, part.say(&value));
+            }
+        }
+        ("unset", ids) if !ids.is_empty() => {
+            let all = ids.iter().map(|id| parts::part(id)).collect::<Result<Vec<_>>>()?;
+            look_change(all.iter().map(|part| (*part, None)).collect())?;
+            let look = home::look()?;
+            for part in all {
+                println!("{}: {}", part.id, part.say(&parts::get(&look, &part.id)?));
+            }
+        }
+        _ => bail!("Use look parts [--json], look get ID, look set ID VALUE [ID VALUE ...], or look unset ID ..."),
+    }
+    Ok(0)
+}
+
+fn look_change(values: Vec<(&parts::Part, Option<serde_json::Value>)>) -> Result<()> {
+    look_allowed(&values.iter().filter(|(p, _)| p.person).map(|(p, _)| p.id.as_str()).collect::<Vec<_>>())?;
+    home::look_change(|look| values.into_iter().try_for_each(|(part, value)| parts::set(look, &part.id, value)))
+}
+
 fn look(args: &[OsString]) -> Result<u8> {
+    if let Some(verb) = args.first().and_then(|a| a.to_str()).filter(|a| ["parts", "get", "set", "unset"].contains(a)) {
+        return look_parts(verb, &args[1..]);
+    }
     let o = Opts::parse(args, &["set-file"], &["reset"])?;
-    ensure!(o.rest.is_empty(), "Use look [--set-file F | --reset]");
+    ensure!(o.rest.is_empty(), "Use look [--set-file F | --reset], or look parts, get, set or unset");
     match (o.get("set-file"), o.has("reset")) {
         (Some(_), true) => bail!("Use --set-file or --reset, not both"),
         (Some(file), false) => {
-            home::look_set(Path::new(&file))?;
+            home::look_set(Path::new(&file), look_allowed)?;
             println!("Saved the look. Every board and client shares it.");
         }
         (None, true) => {
+            look_allowed(&parts::check(&serde_json::json!({}), &home::look().unwrap_or_default())?)?;
             if home::look_reset()? {
                 println!("Removed the look. Clients go back to their own defaults.");
             } else {
@@ -3108,6 +3181,7 @@ fn command() -> Result<u8> {
                 );
                 finish::context_write_back(&mut db, id);
                 handoff_left(&mut db, id);
+                plan_ended(&mut db, id);
             }
         }
         "merge" => {
@@ -3164,6 +3238,7 @@ fn command() -> Result<u8> {
             );
             if outcome.is_ok() {
                 handoff_left(&mut db, id);
+                plan_ended(&mut db, id);
             }
             return paused(o.has("pause"), outcome.map(|()| 0));
         }
@@ -4008,6 +4083,20 @@ fn command() -> Result<u8> {
                 }
                 Ok(map)
             };
+            // What the person chose for this run: a file with it all, as the sidebar's window writes
+            // it, then the values given one by one.
+            let read_setup = |o: &Opts| -> Result<crate::plans::Setup> {
+                let mut setup: crate::plans::Setup = match o.get("setup-file") {
+                    Some(path) => {
+                        let text = std::fs::read_to_string(&path).with_context(|| format!("Cannot read {path}"))?;
+                        serde_json::from_str(text.trim_start_matches('\u{feff}'))
+                            .context("The setup file is one JSON object with values, defaults, steps, order and after")?
+                    }
+                    None => crate::plans::Setup::default(),
+                };
+                setup.values.extend(parse_vars(o.all("var"))?);
+                Ok(setup)
+            };
             match sub {
                 "list" => {
                     let o = Opts::parse(rest, &[], &["json"])?;
@@ -4025,11 +4114,11 @@ fn command() -> Result<u8> {
                     }
                 }
                 "preview" => {
-                    let o = Opts::parse(rest, &["var"], &["json"])?;
-                    let file = o.one("plans preview FILE [--var K=V]... [--json]")?;
-                    let values = parse_vars(o.all("var"))?;
+                    let o = Opts::parse(rest, &["var", "setup-file"], &["json"])?;
+                    let file = o.one("plans preview FILE [--var K=V]... [--setup-file FILE] [--json]")?;
+                    let setup = read_setup(&o)?;
                     let checks = crate::plans::load_checks(&db.project)?;
-                    let prev = crate::plans::preview(&db.project, &file, &values, &checks, crate::vault::sha256_hex)?;
+                    let prev = crate::plans::preview_with(&db.project, &file, &setup, &checks, crate::vault::sha256_hex)?;
                     if o.has("json") {
                         println!("{}", serde_json::to_string_pretty(&prev)?);
                     } else {
@@ -4038,14 +4127,14 @@ fn command() -> Result<u8> {
                 }
                 "approve" => {
                     user_only("approves a plan")?;
-                    let o = Opts::parse(rest, &["var"], &["json"])?;
-                    let file = o.one("plans approve FILE [--var K=V]... [--json]")?;
-                    let values = parse_vars(o.all("var"))?;
+                    let o = Opts::parse(rest, &["var", "setup-file"], &["json"])?;
+                    let file = o.one("plans approve FILE [--var K=V]... [--setup-file FILE] [--json]")?;
+                    let setup = read_setup(&o)?;
                     let checks = crate::plans::load_checks(&db.project)?;
-                    let prev = crate::plans::preview(&db.project, &file, &values, &checks, crate::vault::sha256_hex)?;
+                    let prev = crate::plans::preview_with(&db.project, &file, &setup, &checks, crate::vault::sha256_hex)?;
                     let snap = crate::plans::approve(&db.project, &prev, crate::vault::sha256_hex)?;
                     if o.has("json") {
-                        println!("{}", serde_json::json!({ "snapshot": snap, "digest": prev.digest }));
+                        println!("{}", serde_json::json!({ "snapshot": snap, "digest": prev.digest, "plan_hash": prev.plan_hash }));
                     } else {
                         println!("Approved plan {file} -> {}", snap.display());
                     }
@@ -4056,33 +4145,65 @@ fn command() -> Result<u8> {
                     let snap = PathBuf::from(o.one("plans run SNAPSHOT_DIR [--json]")?);
                     let checks = crate::plans::load_checks(&db.project)?;
                     let plan_run = crate::plans::run_plan(&db.project, &snap, &checks, crate::vault::sha256_hex)?;
-                    let mut created = std::collections::BTreeMap::<String, u32>::new();
-                    for spec in &plan_run.specs {
-                        let mut fields = Fields::default();
-                        fields.prompt = Some(spec.prompt.clone());
-                        fields.account = spec.account.clone();
-                        fields.model = spec.model.clone();
-                        fields.effort = spec.effort.clone();
-                        fields.permission = spec.permission.clone();
-                        let check_cmds: Vec<String> = spec.checks.iter().map(|c| c.run.clone()).collect();
-                        if !check_cmds.is_empty() {
-                            fields.checks = Some(check_cmds);
+                    // Every task is checked, as `add` checks its own, before the first is queued. A
+                    // step comes after all it waits for.
+                    let mut tasks = Vec::with_capacity(plan_run.order.len());
+                    for spec in plan_run.order.iter().filter_map(|key| plan_run.specs.iter().find(|s| s.key == *key)) {
+                        let provider = spec.provider.as_deref().with_context(|| {
+                            format!(
+                                "Step \"{}\" has no agent, so nothing was queued. Choose one in Run a plan in the sidebar, or give the plan or the step a \"provider\": {}",
+                                spec.step,
+                                PROVIDERS.join(", ")
+                            )
+                        })?;
+                        let mut given: Vec<OsString> = vec!["--prompt".into(), spec.prompt.clone().into(), "--provider".into(), provider.into()];
+                        for (name, value) in [
+                            ("--account", &spec.account),
+                            ("--model", &spec.model),
+                            ("--effort", &spec.effort),
+                            ("--permission", &spec.permission),
+                        ] {
+                            if let Some(value) = value {
+                                given.push(name.into());
+                                given.push(value.into());
+                            }
                         }
+                        for check in &spec.checks {
+                            given.push("--check".into());
+                            given.push(check.run.clone().into());
+                        }
+                        let refused = || format!("Step \"{}\" cannot be queued, so nothing was", spec.step);
+                        let mut fields = Opts::parse(&given, &FIELDS, &[])
+                            .and_then(|o| o.fields(&mut db))
+                            .with_context(refused)?;
+                        if let Some(account) = &spec.account {
+                            home::account(account, provider).with_context(refused)?;
+                        }
+                        fields.source = Some(format!("plan {}", plan_run.name));
+                        tasks.push((spec, fields));
+                    }
+                    let mut created = std::collections::BTreeMap::<String, u32>::new();
+                    for (spec, mut fields) in tasks {
                         let after_ids: Vec<u32> = spec.after.iter().filter_map(|k| created.get(k).copied()).collect();
                         if !after_ids.is_empty() {
                             fields.after = Some(after_ids);
                         }
-                        fields.source = Some(format!("plan {}", plan_run.name));
                         let id = db.add(Some(&spec.title), true, true, &fields)?;
-                        let _ = db.set_fact(id, "plan.file", &plan_run.name);
+                        if plan_run.once {
+                            db.set_fact(id, "plan.file", &plan_run.plan)?;
+                        }
                         if let (true, Some(d)) = (spec.may_open, spec.delegation) {
-                            let _ = db.delegate(id, &crate::board::delegation::Limits {
+                            let limits = crate::board::delegation::Limits {
                                 open: Some(d.open),
                                 total: Some(d.total),
                                 depth: Some(d.depth),
                                 running: Some(d.running),
-                            });
+                            };
+                            if let Err(err) = db.delegate(id, &limits) {
+                                eprintln!("Note: the plan's limits for the tasks #{id} may open were not set: {err:#}");
+                            }
                         }
+                        point_out(&mut db, id)?;
                         created.insert(spec.key.clone(), id);
                     }
                     if o.has("json") {

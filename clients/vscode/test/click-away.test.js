@@ -166,6 +166,6 @@ test('the page loads the rule before board.js, which hears every click first', (
   const { scripts } = require('../media/board/manifest.js');
   assert.ok(scripts.includes('board/click-away.js') && scripts.indexOf('board/click-away.js') < scripts.indexOf('board.js'));
   const board = source('board.js');
-  assert.match(board, /BoardClickAway\.create\(\{ layers: openLayers, /);
+  assert.match(board, /BoardClickAway\.create\(\{ layers: \(\) => \(partOn\("keys\.clickAway"\) \? openLayers\(\) : \[\]\), /);
   for (const [event, part] of [['pointerdown', 'down'], ['click', 'click']]) assert.ok(board.includes(`window.addEventListener("${event}", clickAway.${part}, true);`), event);
 });

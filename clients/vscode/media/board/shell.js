@@ -19,16 +19,16 @@
 // Escape and a click elsewhere on the board (click-away.js) both close the topmost. A redraw moves
 // the focus only while the board has the keyboard (keepFocus).
 const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table"];
-const NARROW_BELOW = 720;
+// A board narrower than this is drawn in one column.
+const narrowBelow = () => partValue("layout.narrowBelow") || 720;
 const LOOK_IMPLS = {};
 const boardUi = {
   sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "",
   folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, notifOpen: false,
-  // The board's own choices, kept by the command as prefs (board.js, takePrefs): the order
-  // you set in each lane (order.js), how much a card in Lanes shows, and which parts an open card shows.
-  order: {}, cardSize: "", cardParts: {},
+  // The order you set in each lane (order.js), kept by the command as a pref (board.js, takePrefs).
+  order: {},
 };
-const BOARD_KEPT = new Set(["order", "cardSize", "cardParts"]);
+const BOARD_KEPT = new Set(["order"]);
 const STATE_FILTERS = [["", "All states"], ["waiting", "Needs you"], ["waited", "Waiting over an hour"], ["quiet", "Quiet"]];
 for (const [key, value] of Object.entries(savedDrafts.boardUi || {})) {
   if (!(key in boardUi) || BOARD_KEPT.has(key)) continue;
@@ -118,7 +118,7 @@ const inTab = document.body.dataset.view === "editor";
 const tabLook = () => knownLook(state.look?.parts?.["layout.tab"]);
 const currentLook = () => (inTab && tabLook()) || sharedLook();
 function currentMode() {
-  if (!lastWidth && boardRoot.clientWidth) { lastWidth = boardRoot.clientWidth; lastMode = lastWidth < NARROW_BELOW ? "narrow" : "wide"; }
+  if (!lastWidth && boardRoot.clientWidth) { lastWidth = boardRoot.clientWidth; lastMode = lastWidth < narrowBelow() ? "narrow" : "wide"; }
   return lastMode;
 }
 const registerLook = (name, impl) => { LOOK_IMPLS[name] = impl; };
@@ -271,6 +271,8 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   // The command's version decides which buttons a summary has, so a newer one draws it again.
   let sig = `${taskSig(t)}|${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${free ? 1 : 0}${state.trusted ? 1 : 0}|${state.command || ""}`;
   if (state.cardClick === "card") sig += "|click";
+  // Every part of the board that is set: marks and buttons on a card, and the parts of an open one.
+  sig += `|p${partsSig()}`;
   // The model's listed name, its agent's names for its effort and permission, and whether it has
   // gone quiet, change with no new snapshot.
   if (t.model || t.effort || t.permission) sig += `|m${modelsRev}`;
@@ -287,6 +289,8 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   if (delegating()) sig += `|dl${delegationRevs.get(id) || 0}:${delegationSeen.get(id) || 0}`;
   // What Finish on a card in Review does, by this board's own settings (bar.js), which its tip says.
   if (t.isolated && ["review", "needs-input"].includes(columnOf(t))) sig += `|fp${finishPush()}${pruneWorktreeOnFinish() ? 1 : 0}`;
+  // Its pull request, as last read (pr.js).
+  if (typeof BoardPr === "object" && BoardPr.rev(id)) sig += `|pr${BoardPr.rev(id)}`;
   const finStage = state.finishing?.[id];
   if (finStage) sig += `|fin:${finStage}`;
   const finLog = state.finishLogs?.[id];
@@ -299,8 +303,7 @@ function openCardSig(t, { brief = false, nohead = false, pagerSig = "" } = {}) {
   if (agent) return agent;
   const kids = (state.tasks || []).filter((k) => k.parentId === id).map((k) => `${k.id}:${taskSig(k)}`).join(",");
   // An open card also shows what the command sent about it, and what it changed.
-  // Which controls the shared look shows changes its actions.
-  const more = `|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|${controlsSig()}|r${state.readsItself ? 1 : 0}|g${JSON.stringify(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}`;
+  const more = `|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|r${state.readsItself ? 1 : 0}|g${JSON.stringify(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}`;
   return `${summarySig(t)}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|k${kids}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}${more}`;
 }
 
@@ -404,8 +407,7 @@ const pageBar = (onBack) => {
   back.dataset.focusKey = "back";
   return el("div", { className: "page-bar" }, back);
 };
-// The reference board's panes could be dragged wider. These looks keep their set sizes; a card's
-// size in Lanes is one choice in Controls (arrange.js).
+// The reference board's panes could be dragged wider. Here each width is a number in Settings.
 const edgeGrip = () => document.createComment("");
 const sizeDrawer = () => {}, sizeComposer = () => {};
 
@@ -446,6 +448,7 @@ const stateFilterWord = (key) => [...filterStateBox.options].find((o) => o.value
 filterProviderBox.onchange = () => setUi({ provider: filterProviderBox.value });
 filterAccountBox.onchange = () => setUi({ account: filterAccountBox.value });
 filterStateBox.onchange = () => setUi({ stateFilter: filterStateBox.value });
+for (const [id, box] of [["filter.agent", filterProviderBox], ["filter.account", filterAccountBox], ["filter.state", filterStateBox]]) asPart(id, box);
 const clearFiltersBtn = button("Clear filters", () => { searchInput.value = ""; setUi({ provider: "", account: "", stateFilter: "", query: "", filter: "all" }); }, "Clear search text and reset all active filters.", "b-ghost");
 const filterPop = el("div", { className: "pop flt-pop", role: "dialog", ariaLabel: "Filters", hidden: true, data: { scroll: "filters" } },
   el("div", { className: "flt-head" }, el("strong", { textContent: "Filters" }), clearFiltersBtn, iconButton("Close", "x", () => setUi({ filtersOpen: false }))),
@@ -507,6 +510,7 @@ const slotsPill = el("button", { type: "button", className: "up-pill slots-pill"
   el("span", { className: "up-name" }), el("span", { className: "up-bars", data: { count: "1" } }, el("span", { className: "up-bar" }, el("i", {}))));
 const usageButton = el("button", { type: "button", className: "usage-btn up-all", ariaLabel: "Accounts", title: "Every sign-in tasks can run on, how much of each is used and what is running on it", data: { focusKey: "accounts" },
   attr: { "aria-expanded": "false" }, onclick: () => toggleAccounts(!(boardUi.accounts && !boardUi.accountsProvider), "") }, icon("down"));
+asPart("strip.slots", slotsPill); asPart("strip.accounts", usageButton);
 const taskPill = el("button", { type: "button", className: "up-pill task-pill task-btn", title: "Open the New task form to create and start (or queue) a task (shortcut: N).", ariaLabel: "New task", data: { focusKey: "new" }, onclick: () => openComposer() },
   icon("plus"), el("span", { textContent: "Task" }));
 const providerPills = el("span", { className: "up-providers" });
@@ -555,7 +559,7 @@ function paintUsage() {
   // The list of sign-ins is drawn on its own, when it changes (paintSignIns).
   if (reading) { if (accountsPop.firstElementChild !== signInsBox) accountsPop.replaceChildren(signInsBox); paintSignIns(); }
   else if (accountsPop.firstElementChild !== accountsHead) accountsPop.replaceChildren(accountsHead, accountsList);
-  const sig = JSON.stringify([rows, state.limit, state.occupied, boardUi.provider, boardUi.accounts, boardUi.accountsProvider, state.accounts, currentLook(), reading ? entries : null]);
+  const sig = JSON.stringify([rows, state.limit, state.occupied, boardUi.provider, boardUi.accounts, boardUi.accountsProvider, state.accounts, currentLook(), reading ? entries : null, partsSig()]);
   if (sig === lastUsageStripSig) return;
   lastUsageStripSig = sig;
   taskPill.hidden = currentLook() !== "lanes";
@@ -567,8 +571,8 @@ function paintUsage() {
   fill.style.width = `${state.limit ? Math.min(100, (100 * state.occupied) / state.limit) : 0}%`;
   fill.style.setProperty("--c", full ? "var(--meter-hot)" : "var(--meter-ok)");
   providerPills.replaceChildren(...rows.map(([key, name, running, total]) => providerPill(key, name, running, total, false, entries[key])));
-  usageRail.replaceChildren(el("h3", { textContent: `${state.occupied} of ${state.limit} slots` }), ...rows.map(([key, name, running, total]) => providerPill(key, name, running, total, true, entries[key])),
-    el("button", { type: "button", className: "lnk", textContent: "Accounts", title: "View all provider accounts, usage limits, and running tasks.", onclick: () => toggleAccounts(true, "") }));
+  usageRail.replaceChildren(asPart("strip.slots", el("h3", { textContent: `${state.occupied} of ${state.limit} slots` })), ...rows.map(([key, name, running, total]) => providerPill(key, name, running, total, true, entries[key])),
+    asPart("strip.accounts", el("button", { type: "button", className: "lnk", textContent: "Accounts", title: "View all provider accounts, usage limits, and running tasks.", onclick: () => toggleAccounts(true, "") })));
   usageButton.setAttribute("aria-expanded", String(boardUi.accounts));
   const accounts = state.accounts || [];
   accountsList.replaceChildren(...(accounts.length ? accounts.map((a) => el("div", { className: "acct-row", data: { provider: PROVIDER_NAMES[a.provider] ? a.provider : "none" } },

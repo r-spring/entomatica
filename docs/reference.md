@@ -41,7 +41,7 @@ Click the Entomatica button (two stacked diamonds) in the activity bar. The [ext
 
 ## Clients
 
-A client keeps one `entomatica follow` running instead of asking for `list --json` over and over. It prints one JSON line per change, each starting with its `type`: `hello` first, then `board` (the same snapshot as `list --json`, and whether the board is trusted), `events` (the latest 400 first, or `--events N`), `prefs`, `look`, `accounts`, `limits` (the rows of `account limits --json`), `usage` (the rows of `account usage --json`), and `screen` for the held sessions the client names with `{"type":"watch","ids":[3,4],"lines":40}` on its input. `{"type":"refresh"}` asks for the board again. `{"type":"detail","ids":[3]}` names the tasks a client has open, and a `detail` line then comes for each, and again when it changes: its newest prompts with the start of each answer, what its sessions used and wrote, its own to-do list, its checks with their results, and how its last Finish went. `show ID --json` gives the same in full. An `agents` line gives the agents a task's session started, by task (`id`): all of them the first time (`reset`), then those that changed and the ids of those `gone`. `{"type":"agent_open","open":[{"id":3,"agent":"a1b2"}]}` names the agents whose records a client shows, and `agent_log` lines then give each one's last page (`how` is `start`) and what is added to it (`more`). `agent_before` with `o`, the `from` of the page before, asks for an earlier page, and `agent_entry` with an entry's `o` and `i` for all of one that came cut. A commit reaches the client within about 150 ms, and the feed only reads. It ends when its input closes. `look` keeps one JSON object in `~/.entomatica/look.json`, the colours and layout every board and client shares: `look --set-file F` replaces it and `look --reset` removes it. `pref` keeps a client's small settings for one board in that board, under names that start with `ui.`: `pref ui.pins --value "[1,2]"`, `pref ui.pins`, `pref ui.pins --clear`, and `pref` alone for all of them.
+A client keeps one `entomatica follow` running instead of asking for `list --json` over and over. It prints one JSON line per change, each starting with its `type`: `hello` first, then `board` (the same snapshot as `list --json`, and whether the board is trusted), `events` (the latest 400 first, or `--events N`), `prefs`, `look`, `accounts`, `limits` (the rows of `account limits --json`), `usage` (the rows of `account usage --json`), and `screen` for the held sessions the client names with `{"type":"watch","ids":[3,4],"lines":40}` on its input. `{"type":"refresh"}` asks for the board again. `{"type":"detail","ids":[3]}` names the tasks a client has open, and a `detail` line then comes for each, and again when it changes: its newest prompts with the start of each answer, what its sessions used and wrote, its own to-do list, its checks with their results, and how its last Finish went. `show ID --json` gives the same in full. An `agents` line gives the agents a task's session started, by task (`id`): all of them the first time (`reset`), then those that changed and the ids of those `gone`. `{"type":"agent_open","open":[{"id":3,"agent":"a1b2"}]}` names the agents whose records a client shows, and `agent_log` lines then give each one's last page (`how` is `start`) and what is added to it (`more`). `agent_before` with `o`, the `from` of the page before, asks for an earlier page, and `agent_entry` with an entry's `o` and `i` for all of one that came cut. A commit reaches the client within about 150 ms, and the feed only reads. It ends when its input closes. `look` keeps one JSON object in `~/.entomatica/look.json`, the colours and layout every board and client shares: `look --set-file F` replaces it and `look --reset` removes it. `look parts` lists every part of the board that can be shown, hidden or set (each button, mark, section, color and size) with how it is set now, and `--json` gives the same to a program. `look set card.age off open.work collapsed` sets some, `look get ID` reads one and `look unset ID` puts one back. A value that does not fit is refused. The list is `clients/vscode/media/board/parts.json`, which the board's Settings page draws from as well, so each has a row there. A session may set all but `open.subtasks`, which decides whether you see the agents and subtasks at work. `pref` keeps a client's small settings for one board in that board, under names that start with `ui.`: `pref ui.pins --value "[1,2]"`, `pref ui.pins`, `pref ui.pins --clear`, and `pref` alone for all of them.
 
 ## Where to start
 
@@ -238,6 +238,38 @@ A handoff doc is the first prompt of a session that has none of another's contex
 - `handoffs archive NAME` moves a doc to `docs/handoffs/archive` with one dated line under its title, so that it is no longer offered. `done` and `finish` remind you when a finished task started from a doc that is still listed. Only you can run it, and it commits nothing.
 - `reference ID` prints the board's record of a done task (what it was asked, how it ended, the commit, the files its sessions wrote, its last answer) with a command, `entomatica reference ID STAMP`, for another task's prompt to carry. Run with the stamp, it answers only while the record is still the one that was picked. Nothing is read from a transcript.
 - `report` counts how tasks ended by where their prompts came from: typed by you, added by a session, or a handoff doc. A done task has failed when its work was discarded or its checks failed, passed when its checks passed, and is unverified otherwise. These are signs, not a judgement of a prompt.
+
+## Plans
+
+A plan is one JSON file that lists steps, each a task of its own. Plans are kept in the project: `.entomatica/plans/shared/` for the project's, `.entomatica/plans/private/` for your own. Git ignores the whole `.entomatica` folder, so a shared plan goes with the repository only after `git add -f`.
+
+```json
+{ "v": 1, "name": "Tidy the parser", "review": "model", "provider": "claude",
+  "vars": { "files": "lexer.rs ast.rs" },
+  "steps": [
+    { "id": "tests", "title": "Cover it", "goal": "Add the tests that are missing." },
+    { "id": "split", "title": "Split {{file}}", "goal": "Split {{file}}.", "each": "files", "after": ["tests"] }
+  ] }
+```
+
+- `provider` (`claude`, `codex`, `grok` or `antigravity`), `account`, `model`, `effort` and `permission` can be given for the whole plan and for one step. `after` names the steps a step waits for. `checks` names commands from `.entomatica/checks.json`; with `"review": "checks"` every step needs one. `each` makes one task for each item of a variable.
+- `plans list` shows them, and says what is wrong with one that cannot be read. `plans preview FILE [--var NAME=VALUE]` prints every task it would add, with its prompt. Neither changes anything.
+- `plans approve FILE` keeps what you approved in `.entomatica/plans/snapshots/` and prints that folder. `plans run FOLDER` adds the tasks, those that others wait for first, each in a worktree of its own. It starts none of them. A plan or a check that changed since you approved it is refused. Both are yours alone: a session that asks is refused.
+- `--setup-file FILE`, for `preview` and `approve`, is what you choose for one run. The plan's file stays as it is:
+
+```json
+{ "values": { "files": "lexer.rs" },
+  "defaults": { "provider": "codex", "account": "work", "effort": "high", "permission": "edits" },
+  "steps": { "tests": { "provider": "claude", "model": "opus" } },
+  "order": ["tests", "split"],
+  "after": { "split": [] } }
+```
+
+`steps` wins over what the plan gives that step, which wins over `defaults`, which win over what the plan gives every step. An empty text is the agent's own default. An account, a model or an effort meant for another agent than the step's is passed over. `order` names every step once.
+
+- Each task is checked as `add` checks one, and its account must be on `account list`. When one cannot be added, or has no agent, none is.
+- A version 2 plan with `"reusable": false` moves to `.entomatica/plans/archive/` when the last of its tasks is done. Every other plan stays on the list for another run.
+- `max_running` and `resources` shape the order `plans preview` and `plans dag` show. The board does not hold tasks to them: how many run at once is its own number of slots.
 
 ## Saved prompts
 

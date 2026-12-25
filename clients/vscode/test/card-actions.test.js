@@ -27,9 +27,9 @@ function page(more = {}) {
     taskAction: (t, label, type, title, kind) => { const b = made(label, title, kind); b.dataset.cardAction = type; return b; },
     placeWords: () => 'this terminal', panelName: () => 'Claude’s panel', startHint: () => 'Start it', columnOf: (t) => t.group || t.state,
     scheduling: () => true, scheduledNow: () => false, waiting: () => false, handing: () => true, finishing: () => true, stopsAnywhere: () => true, agyPanels: () => true,
-    boardControlVisible: () => true, codexPanelTask: () => false, grokPanelTask: () => false, agyLive: () => false,
+    partOn: () => true, asPart: (_id, node) => node, codexPanelTask: () => false, grokPanelTask: () => false, agyLive: () => false,
     detailOf: () => null, hasChecks: () => true, mayAllowDelegation: () => false, holdsDelegation: () => false, deliverable: (t) => t.isolated && t.state !== 'done',
-    cardStopButton: () => null, composeSubtask() {}, openTaskEditor() {}, openCarryOn() {}, BoardPr: { openCreate() {} },
+    commandAtLeast: () => true, cardStopButton: () => null, composeSubtask() {}, openTaskEditor() {}, openCarryOn() {}, BoardPr: { openCreate() {} },
   });
   vm.runInContext([
     'const freeSlot = () => state.occupied < state.limit;',
@@ -49,13 +49,15 @@ function page(more = {}) {
 test('a card in each state offers these buttons and no others', () => {
   const card = page();
   const common = ['Add subtask', 'Rename…'];
-  const own = ['Review diff', 'Create pull request…', 'Open folder in new window…', 'Copy folder path'];
+  // The two reviews are for a task that has run: its branch has something to review.
+  const own = ['Review diff', 'Since my last review', 'Review diff with…', 'Create pull request…', 'Open folder in new window…', 'Copy folder path'];
   const sync = ['Sync to main now…', 'Auto-sync to main…'];
   const later = ['Schedule after reset', 'Start at a time…'];
 
   // Never run: nothing to carry on, and nothing to finish.
   assert.deepEqual(card({ state: 'queued', runs: 0 }).main, ['Start']);
   assert.deepEqual(card({ state: 'queued', runs: 0 }).more, ['Run checks', ...later, 'Mark done…', 'Message…', ...common, 'Edit…', 'Delete…']);
+  assert.deepEqual(card({ state: 'queued', runs: 0, isolated: true }).more.filter((label) => own.includes(label)), own.filter((label) => !/^Since|with…$/.test(label)));
   // Queued again after a run, with its own worktree.
   assert.deepEqual(card({ state: 'queued', isolated: true }).more,
     ['Finish…', 'Run checks', ...later, 'Mark done…', 'Carry on…', 'Message…', ...common, ...own, 'View transcript', ...sync, 'Edit…', 'Delete…']);

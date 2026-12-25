@@ -2,7 +2,7 @@
 
 Orbit, Tracks, Edition and Deck are workspaces: whole-page layouts over the same board. Control Desk is the default layout, alongside Lanes, Inbox, Focus and Table. Every one of them shows the same tasks and offers the same actions.
 
-Choose a layout in **Controls**: one box for every board, and one for the board opened in a tab. The layout is kept by the `entomatica` command, so every board and every client on this computer opens with it.
+Choose a layout in **Settings**: one box for every board, and one for the board opened in a tab. The layout is kept by the `entomatica` command, so every board and every client on this computer opens with it.
 
 ## Change a workspace without code
 

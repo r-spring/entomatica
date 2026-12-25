@@ -6,7 +6,7 @@
 .pr-dialog header { margin-bottom: 8px; gap: 6px; align-items: center; }
 .pr-dialog h3 { margin: 0; font-size: 13px; }
 .pr-dialog [hidden] { display: none; }
-.pr-dialog .pr-err { color: var(--err); font-size: 12px; margin: 6px 0; }
+:is(.pr-dialog, .pr-card-box) .pr-err { color: var(--err); font-size: 12px; margin: 6px 0; }
 .pr-dialog .pr-warn { color: var(--needs); font-size: 12px; margin: 4px 0; }
 .pr-dialog .pr-status { color: var(--muted); font-size: 12px; margin: 4px 0; }
 .pr-dialog .pr-toolbar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }

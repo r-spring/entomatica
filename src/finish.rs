@@ -2148,15 +2148,6 @@ pub fn finish(db: &mut Board, id: u32, o: &Options) -> Result<()> {
             );
             // Opt-in context write-back (F85 Obsidian, F64 Asana): warn only, never fail Finish.
             context_write_back(db, id);
-            // F99: archive linked plan file when a plan task finishes (warn only, never fail Finish).
-            if let Ok(Some(plan_rel)) = db.fact(id, "plan.file") {
-                let trimmed = plan_rel.trim();
-                if !trimmed.is_empty() {
-                    if let Err(err) = crate::plans::archive_plan(&db.project, trimmed) {
-                        eprintln!("Plan archive skipped for #{id} ({trimmed}): {err:#}");
-                    }
-                }
-            }
             // F125 encrypted vault upload when configured on a trusted board.
             match crate::vault::load_config(db) {
                 Ok(Some(dest)) => {

@@ -74,6 +74,16 @@
       this.items = sanitizeNotifications(initial, this.capacity);
     }
 
+    // Keep at most so many from now on.
+    keep(most) {
+      if (!Number.isInteger(most) || most < 1 || most === this.capacity) return;
+      this.capacity = most;
+      if (this.items.length <= most) return;
+      this.items.length = most;
+      this._persist();
+      if (this.onChange) this.onChange();
+    }
+
     _persist() {
       if (!this.store || typeof this.store.update !== 'function') return;
       try {
