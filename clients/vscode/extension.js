@@ -6304,7 +6304,9 @@ class Client {
   }
 
   // Whether Codex starts through entomatica-codex with this setting: it names it, or it names
-  // Entomatical's relay and that runs it. Only read.
+  // Entomatical's relay and that runs it. Only read. What its codex-inner holds is as the original
+  // app's relay reads it (readInner and findBinary in relay-core.js of its release 0.15.10,
+  // r-spring/entomatical, GNU GPL version 3); no code of it is used.
   codexThrough(setting) {
     if (isOurRelay(setting)) return true;
     if (!isEntomaticalRelay(setting) || !this.codexAuto()) return false;
