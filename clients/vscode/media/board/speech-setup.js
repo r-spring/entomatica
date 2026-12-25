@@ -53,7 +53,7 @@ const BoardSpeechSetup = (() => {
         ...shown.map((s) => choice(s.id, s.name, s.about, s.download ? `${size(s.download)} download` : "Already downloaded", s.recommended ? "Recommended" : "")),
         every ? choice("own", "My own model or program", "A model file you have, or any program that turns a recording into text.", "", "") : null),
       every ? null : button("Other choices, or my own model\u2026", () => { all = true; draw(true); body.querySelector("input[type=radio]:checked")?.focus(); }, "", "b-ghost"),
-      p(`This computer: ${view.computer}.${best ? ` ${best.name.split(",")[0]} is recommended because ${best.why}.` : " There is no official download for it, so use a program of your own."}${view.note ? ` ${view.note}` : ""}`, "muted"),
+      p(`This computer: ${view.computer}.${best ? ` ${best.name.replace(",", "")} is recommended because ${best.why}.` : " There is no official download for it, so use a program of your own."}${view.note ? ` ${view.note}` : ""}`, "muted"),
     ];
     if (picked === "own") {
       parts.push(el("div", { className: "form" },

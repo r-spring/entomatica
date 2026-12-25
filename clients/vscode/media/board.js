@@ -193,7 +193,8 @@ window.addEventListener("message", (event) => {
     case "accounts": state = { ...state, accounts: Array.isArray(m.accounts) ? m.accounts.filter((a) => a && typeof a.name === "string") : [] }; break;
     // With a 0.5.0 command: the saved prompts, and the models each provider's program listed.
     case "prompts": state = { ...state, prompts: Array.isArray(m.prompts) ? m.prompts.filter((p) => p && typeof p.id === "string" && typeof p.name === "string") : [] }; break;
-    case "models": state = { ...state, models: m.providers && typeof m.providers === "object" && !Array.isArray(m.providers) ? m.providers : {} }; modelsRev += 1; break;
+    case "models": state = { ...state, models: m.providers && typeof m.providers === "object" && !Array.isArray(m.providers) ? m.providers : {},
+      modelAsks: Array.isArray(m.asking) ? m.asking : [], modelFails: m.failed && typeof m.failed === "object" ? m.failed : {} }; modelsRev += 1; break;
     // With a 0.6.0 command: every sign-in a task could run on, the sign-ins seen at a limit, and
     // whether their programs are being asked now.
     case "usage": state = { ...state, usage: Array.isArray(m.usage) ? m.usage.filter((r) => r && PROVIDER_NAMES[r.provider] && typeof r.dir === "string") : [] }; break;

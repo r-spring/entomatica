@@ -107,21 +107,24 @@ const cardRuns = (gpu) => !!gpu && gpu.driver >= 551 && gpu.memory >= 4 * GB * 0
 
 // The setups this computer can run, the recommended one first. The recommendation is a starting point
 // from what the computer has; the check after installing says how long it really takes.
+// Parakeet on a good processor comes before a graphics card: on a busy 32-thread computer it loaded in
+// about 2 seconds and the card's libraries in 10 or more, so a 2-second sentence took 0.9 seconds after
+// Stop and not 10.9. The card is ahead only once a recording lasts longer than its loading.
 function setupsFor(system, language = 'en') {
   const lang = String(language || 'en').toLowerCase().split('-')[0];
   const program = (gpu) => Object.keys(PROGRAMS).find((id) => PROGRAMS[id].platform === system.platform && PROGRAMS[id].arch === system.arch && PROGRAMS[id].gpu === gpu);
   const card = cardRuns(system.gpu) ? program(true) : undefined, processor = program(false);
   const parakeet = PARAKEET_LANGUAGES.has(lang), strong = system.threads >= 8 && system.memory >= 8 * GB * 0.95;
   const all = [
-    card && { id: 'parakeet-card', program: card, model: 'parakeet-large', name: 'Parakeet, on your NVIDIA card', about: 'Fast and accurate. English and 24 other European languages.' },
+    card && { id: 'parakeet-card', program: card, model: 'parakeet-large', name: 'Parakeet, on your NVIDIA card', about: 'Best for long dictation. It takes longer to start, so one short sentence can wait several seconds. English and 24 other European languages.' },
     card && { id: 'whisper-card', program: card, model: 'whisper-turbo', name: 'Whisper Turbo, on your NVIDIA card', about: 'Accurate, in about 100 languages.' },
-    processor && { id: 'parakeet-processor', program: processor, model: 'parakeet-small', name: 'Parakeet, on the processor', about: 'Accurate, and a much smaller download. English and 24 other European languages.' },
+    processor && { id: 'parakeet-processor', program: processor, model: 'parakeet-small', name: 'Parakeet, on the processor', about: 'Starts quickly, so a short sentence comes back soonest. A much smaller download. English and 24 other European languages.' },
     processor && { id: 'whisper-processor', program: processor, model: lang === 'en' ? 'whisper-base-en' : 'whisper-base', name: 'Whisper Base, on the processor', about: 'The smallest download, for any computer. It makes more mistakes.' },
   ].filter(Boolean);
-  const [best, why] = card
-    ? [parakeet ? 'parakeet-card' : 'whisper-card', parakeet ? 'your graphics card can run it' : 'your graphics card can run it, and Parakeet does not write your language']
-    : strong && parakeet
-      ? ['parakeet-processor', 'there is no graphics card it can use, and your processor and memory are enough']
+  const [best, why] = strong && parakeet && processor
+    ? ['parakeet-processor', 'your processor and memory are enough, and it starts quickly']
+    : card
+      ? [parakeet ? 'parakeet-card' : 'whisper-card', parakeet ? 'your graphics card can do more than this processor' : 'your graphics card can run it, and Parakeet does not write your language']
       : ['whisper-processor', parakeet ? 'it is the lightest, for this processor and memory' : 'Parakeet does not write your language'];
   return all
     .map((setup) => ({ ...setup, recommended: setup.id === best, why: setup.id === best ? why : '' }))

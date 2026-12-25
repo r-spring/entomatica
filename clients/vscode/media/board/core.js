@@ -16,7 +16,8 @@ let state = {
   mode: "loading", folder: "", error: "", here: [], tasks: [], live: [], accounts: [], limit: 0, occupied: 0,
   trusted: true, look: {}, prefs: {}, screens: {}, pushed: false, command: "", details: {}, changes: {},
   // With a 0.5.0 command: the saved prompts, and each provider's models (provider -> { at, choices }).
-  prompts: null, models: null,
+  // `modelAsks` are the providers being asked for theirs now, `modelFails` why one did not answer.
+  prompts: null, models: null, modelAsks: [], modelFails: {},
   // With a 0.6.0 command: every sign-in and what its program last said, the sign-ins seen at a
   // limit, and whether their programs are being asked now. Null from an older one.
   usage: null, limits: null, usageBusy: false,

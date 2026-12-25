@@ -343,8 +343,9 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   let sig = `${taskSig(t)}|${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${isPinned(id) ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${free ? 1 : 0}${state.trusted ? 1 : 0}|${state.command || ""}`;
   if (eaChanged(t)) sig += "|changed";
   if (state.cardClick === "card") sig += "|click";
-  // The model's listed name, and whether it has gone stale, change with no new snapshot.
-  if (t.model) sig += `|m${modelsRev}`;
+  // The model's listed name, its agent's names for its effort and permission, and whether it has
+  // gone stale, change with no new snapshot.
+  if (t.model || t.effort || t.permission) sig += `|m${modelsRev}`;
   if (staleFor(t)) sig += "|stale";
   if (tree) sig += `|tr${treeSig(tree)}`;
   // What a queued task waits for depends on the other tasks, which its own snapshot does not show.

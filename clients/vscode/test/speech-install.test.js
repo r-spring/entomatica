@@ -20,7 +20,8 @@ const card = { name: 'RTX', memory: 8 * GB, driver: 560 };
 
 test('the setup recommended follows the card, the processor, the memory and the language', () => {
   const best = (system, language) => (installer.setupsFor(system, language).find((s) => s.recommended) || {}).id;
-  assert.equal(best(pc({ gpu: card })), 'parakeet-card');
+  assert.equal(best(pc({ gpu: card })), 'parakeet-processor', 'it starts sooner than the card does');
+  assert.equal(best(pc({ gpu: card, threads: 4 })), 'parakeet-card');
   assert.equal(best(pc({ gpu: card }), 'ja'), 'whisper-card', 'Parakeet does not write Japanese');
   assert.equal(best(pc({ gpu: { ...card, driver: 520 } })), 'parakeet-processor', 'a driver too old for the build');
   assert.equal(best(pc({ gpu: { ...card, memory: 2 * GB } })), 'parakeet-processor');
@@ -28,7 +29,7 @@ test('the setup recommended follows the card, the processor, the memory and the 
   assert.equal(best(pc({ threads: 4 })), 'whisper-processor');
   assert.equal(best(pc({ platform: 'linux' })), 'parakeet-processor');
   assert.deepEqual(installer.setupsFor(pc({ platform: 'darwin' })), [], 'no official program to offer');
-  assert.equal(installer.setupsFor(pc({ gpu: card }))[0].id, 'parakeet-card', 'the recommended one is first');
+  assert.deepEqual(installer.setupsFor(pc({ gpu: card })).map((s) => s.id), ['parakeet-processor', 'parakeet-card', 'whisper-card', 'whisper-processor'], 'the recommended one is first');
 });
 
 test('a driver that does not answer is said, not taken for no card', async () => {
