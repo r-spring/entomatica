@@ -120,7 +120,9 @@ impl Place {
     fn program(&self, name: &str) -> PathBuf {
         let p = self.path().join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         if !p.exists() {
-            fs::copy(&built().bin, &p).unwrap();
+            // Linked, not copied: a copy is open for writing for a moment, and a program another test
+            // starts just then keeps it so, which Linux answers with "Text file busy".
+            fs::hard_link(&built().bin, &p).or_else(|_| fs::copy(&built().bin, &p).map(|_| ())).unwrap();
         }
         p
     }
