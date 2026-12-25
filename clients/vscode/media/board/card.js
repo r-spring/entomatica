@@ -84,7 +84,7 @@ function codexConnectionView() {
   const line = (text, ...acts) => el("div", { className: "codex-link muted", role: "status" }, el("span", { textContent: text }), ...acts);
   if (how === "connected") return line("Codex’s panel in this window runs through entomatica-codex.");
   if (how === "missing") return line("The Codex extension is not installed in this VS Code profile.");
-  if (how === "restart") return line("chatgpt.cliExecutable names entomatica-codex, but Codex in this window has not started through it yet. ",
+  if (how === "restart") return line("Codex’s panel is connected, but Codex in this window has not started through entomatica-codex yet. ",
     button("Restart extensions…", (e) => { e.stopPropagation(); send("restartExtensions"); }, "Restart every extension in this window, so that Codex starts through entomatica-codex. The editor says what that does and asks first. Terminals keep running.", "b-sec"));
   return line("Codex’s panel is not connected to Entomatica. ",
     button("Connect…", (e) => { e.stopPropagation(); send("codexConnect"); }, "Point chatgpt.cliExecutable at entomatica-codex. The editor says exactly what changes, for every profile on this PC, and asks first.", "b-sec"));

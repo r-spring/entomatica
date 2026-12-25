@@ -806,14 +806,16 @@ test('with 0.15.0 a Codex task opens in Codex\u2019s panel: Connect writes nothi
   const beforeFile = path.join(home, 'codex-panel-before.json');
   const announced = path.join(home, 'codex-relay', `${process.pid}.json`);
   // Stand-ins, empty and never run: the relay beside the command, the original app's relay the
-  // setting names now, and the Codex extension's folder with its bundled codex.
-  const relayFile = path.join(bin, 'entomatica-codex' + exe);
+  // setting names now, and the Codex extension's folder with its bundled codex. The setting is given
+  // the copy of the relay in Entomatica's home.
+  const beside = path.join(bin, 'entomatica-codex' + exe);
+  const relayFile = path.join(home, 'entomatica-codex' + exe);
   const theirs = path.join(scratch, 'entomatical', 'entomatical-codex' + exe);
   const codexFolder = path.join(scratch, 'openai.chatgpt-26.1215.41732');
   const bundled = path.join(codexFolder, 'bin', WINDOWS ? 'windows-x86_64' : 'linux-x86_64', 'codex' + exe);
   fs.mkdirSync(path.dirname(theirs), { recursive: true });
   fs.mkdirSync(path.dirname(bundled), { recursive: true });
-  for (const file of [relayFile, theirs, bundled]) fs.writeFileSync(file, '', { mode: 0o755 });
+  for (const file of [beside, theirs, bundled]) fs.writeFileSync(file, '', { mode: 0o755 });
   const until = async (what, test) => {
     for (let i = 0; i < 200 && !test(); i += 1) await new Promise((done) => setTimeout(done, 10));
     assert.ok(test(), what);
@@ -958,6 +960,88 @@ test('with 0.15.0 a Codex task opens in Codex\u2019s panel: Connect writes nothi
   assert.equal(fs.existsSync(program), true);
   assert.equal(s.client.state.codexPanel, 'off');
   fs.rmSync(path.join(home, 'codex-relay'), { recursive: true, force: true });
+});
+
+test('with 0.28.1 a window with a board connects Codex\u2019s panel by itself, once: an empty setting and Entomatical\u2019s relay are taken, a relay that runs ours only kept up to date, a program of the person\u2019s own and a remote window left alone, and Disconnect holds', async (t) => {
+  const home = process.env.ENTOMATICA_HOME;
+  const program = path.join(home, 'codex-program');
+  const relayFile = path.join(home, 'entomatica-codex' + exe);
+  const beside = path.join(bin, 'entomatica-codex' + exe);
+  const folder = path.join(scratch, 'openai.chatgpt-27.1.1');
+  const bundled = path.join(folder, 'bin', WINDOWS ? 'windows-x86_64' : 'linux-x86_64', 'codex' + exe);
+  // Entomatical's relay, and the file beside it that names the program it runs.
+  const theirs = path.join(scratch, 'entomatical-too', 'entomatical-codex' + exe);
+  const inner = path.join(path.dirname(theirs), 'codex-inner');
+  const own = path.join(scratch, 'my-codex' + exe);
+  for (const file of [beside, bundled, theirs, own]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, path.basename(file), { mode: 0o755 });
+  }
+  fs.writeFileSync(inner, own + '\n');
+  // A window whose Codex setting names `named`: what it wrote there, once it had the time to.
+  const window = async (named, { command = '0.28.1', connect, remote } = {}) => {
+    const s = await open(t, true, { command });
+    s.config.chatgpt = { cliExecutable: named };
+    if (connect !== undefined) s.config.entomatica['codex.connect'] = connect;
+    if (remote) s.vscode.env.remoteName = remote;
+    s.installed.add('openai.chatgpt');
+    s.extensionPaths['openai.chatgpt'] = folder;
+    s.settle = async () => {
+      s.client.tick();
+      await new Promise((done) => setTimeout(done, 50));
+      return s.updates.map((u) => [u.section + '.' + u.key, u.value]);
+    };
+    s.wrote = await s.settle();
+    return s;
+  };
+  const taken = [['chatgpt.cliExecutable', relayFile]];
+
+  const empty = await window(undefined);
+  assert.deepEqual(empty.wrote, taken);
+  assert.equal(fs.readFileSync(relayFile, 'utf8'), path.basename(beside));
+  assert.equal(fs.readFileSync(program, 'utf8').trim(), bundled);
+  assert.match(empty.shown.asked[0].text, /Codex\u2019s panel is connected/);
+  assert.ok(!empty.shown.asked[0].modal, 'it is said, not asked');
+  assert.ok(!empty.executed.some(([name]) => name === 'workbench.action.restartExtensionHost'), 'nothing is restarted');
+  // Cleared by the person since: it is not written a second time.
+  empty.config.chatgpt.cliExecutable = undefined;
+  assert.deepEqual(await empty.settle(), taken);
+
+  // Entomatical's relay runs another program: taken. It then writes itself back and runs ours, and
+  // that is left as it is, here and in the next window, which only brings the copy up to date.
+  const beforeFile = path.join(home, 'codex-panel-before.json');
+  const both = await window(theirs);
+  assert.deepEqual(both.wrote, taken);
+  assert.deepEqual(JSON.parse(fs.readFileSync(beforeFile, 'utf8')), { value: theirs });
+  fs.writeFileSync(inner, relayFile + '\n');
+  both.config.chatgpt.cliExecutable = theirs;
+  both.client.codexSettingChanged();
+  assert.deepEqual([await both.settle(), both.shown.warnings], [taken, []]);
+  assert.equal(both.client.codexPanelState(), 'restart');
+  fs.writeFileSync(beside, 'a newer relay');
+  const next = await window(theirs, { command: '0.29.0' });
+  assert.deepEqual([next.wrote, next.shown.asked], [[], []]);
+  assert.equal(fs.readFileSync(relayFile, 'utf8'), 'a newer relay');
+
+  // An older command in another profile does not put its own relay over a newer one.
+  fs.writeFileSync(beside, 'an older relay');
+  await window(relayFile);
+  assert.equal(fs.readFileSync(relayFile, 'utf8'), 'a newer relay');
+  // A relay in a folder that an update took away is named no longer.
+  assert.deepEqual((await window(path.join(scratch, 'gone', 'entomatica-codex' + exe))).wrote, taken);
+
+  // Left alone: the person's own program, a remote window, a no in the settings, an older command.
+  for (const [named, how] of [[own, {}], [undefined, { remote: 'wsl' }], [undefined, { connect: false }], [undefined, { command: '0.28.0' }]]) {
+    const s = await window(named, how);
+    assert.deepEqual([s.wrote, s.client.codexPanelState()], [[], 'off'], JSON.stringify(how));
+  }
+
+  // Disconnect turns the connecting by itself off too, so that the next window does not undo it.
+  const last = await window(relayFile, { command: '0.29.0' });
+  last.answers.push('Disconnect');
+  assert.equal(await last.client.disconnectCodexPanel(), true);
+  assert.deepEqual(await last.settle(), [['entomatica.codex.connect', false], ['chatgpt.cliExecutable', theirs]]);
+  assert.equal(last.client.codexPanelState(), 'off');
 });
 
 test('connecting Claude\u2019s panel keeps the wrapper set before, and disconnecting puts it back', async (t) => {
