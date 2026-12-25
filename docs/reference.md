@@ -75,7 +75,7 @@ entomatica start next
 - `--model` is the provider's own id for a model, or a short name such as `opus` or `sol`. See "Which models a provider has" below.
 - `--permission` is `ask`, `edits`, `auto`, `bypass` or `plan`, turned into each provider's own words. Left out, the provider's own setting applies. For Codex, `edits` is its Ask for approval, which brings every approval to you, and `auto` is its Approve for me, where Codex's own reviewer answers the approvals it judges safe. A session cannot give a task `bypass` unless the user gave it to that session.
 - `--account NAME` runs the task on one of your other sign-ins with that provider. See "Sign-ins" below. A task with an account does not use an API key that happens to be in the environment.
-- `--prompt` or `--prompt-file` is sent once, when the conversation starts. Starting the task again resumes the same conversation without sending it twice. `requeue ID --fresh` makes the next start a new conversation.
+- `--prompt` or `--prompt-file` is sent once, when the conversation starts. Starting the task again resumes the same conversation without sending it twice. `requeue ID --fresh` makes the next start a new conversation. A Claude conversation that closed before its first prompt was never saved, so the next start opens a new one by itself.
 
 ### Where a session opens
 

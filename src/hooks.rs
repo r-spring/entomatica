@@ -745,6 +745,7 @@ pub(crate) struct Told {
     pub who: Option<String>,
     pub asks: Option<String>,
     pub ran: Option<i64>,
+    pub reopened: bool,
 }
 
 impl Told {
@@ -774,6 +775,7 @@ impl Told {
             who: self.who.as_deref(),
             asks: self.asks.clone(),
             ran: self.ran,
+            reopened: self.reopened,
         }
     }
 }
@@ -935,6 +937,8 @@ pub(crate) fn told(provider: &str, event: &Value) -> Told {
         told.turn = Some(matches!(name, "Stop" | "StopFailure" | "Interrupt"));
         told.stop = name == "Stop";
     }
+    // A conversation Claude Code opened again waits at its prompt: the board gives it nothing to do.
+    told.reopened = provider == "claude" && !inner && name == "SessionStart" && word("source") == "resume";
     told
 }
 

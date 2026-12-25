@@ -779,6 +779,9 @@ fn planned_task(db: &mut Board, mut task: crate::board::Task, shown: Shown) -> R
         "Task #{id} is {}. Only a queued task can start",
         task.state
     );
+    if crate::session::forget_unbegun(db, &task)? {
+        task.session.clear();
+    }
     task.attempt += 1;
     // An attempt that carries the task on starts with the prompt written for that.
     task.prompt = db.opening(id, task.attempt, &task.prompt)?;

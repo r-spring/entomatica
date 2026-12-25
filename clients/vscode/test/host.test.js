@@ -622,6 +622,12 @@ test('a panel task opens in Claude\u2019s panel only once the panel is connected
   s.fake.refuse.delete('start');
   await s.say({ type: 'start', id: 1 });
   assert.deepEqual(opened(), [[OPEN_PANEL], [OPEN_PANEL, 'session-7']]);
+
+  // The start forgot a conversation that was never saved: a new one opens, not the old name.
+  await s.say({ type: 'requeue', id: 1 });
+  s.fake.answers.task = { task: { id: 1, session: '' }, events: [], detail: {} };
+  await s.say({ type: 'start', id: 1 });
+  assert.deepEqual(opened()[2], [OPEN_PANEL]);
   assert.equal(s.updates.length, 1, 'connected once, never written again');
 });
 
