@@ -255,3 +255,56 @@ test('Finish and Discard offer optional --pass/--miss verdicts only when Long Ho
   assert.deepEqual(sOff.asked[1].buttons, ['Remove']);
   assert.deepEqual(sOff.calls[0], ['discard', '7']);
 });
+
+test('Merge verdicts, auto-enable on opt-in, insights, backfill, and greet horizon status', async (t) => {
+  const task = { id: 9, title: 'Horizon task', state: 'review', isolated: true, place: 'panel', provider: 'antigravity' };
+  const s = setup(t, {
+    longHorizon: true,
+    tasks: [task],
+    onCli(args, done) {
+      if (args[0] === 'horizon' && args[1] === 'toggle') {
+        return setImmediate(() => done(null, JSON.stringify({ enabled: true, auto: true, auto_explicit: true, telemetry_this_board: 2 }), ''));
+      }
+      if (args[0] === 'horizon' && args[1] === 'insights') {
+        return setImmediate(() => done(null, JSON.stringify({ status: { auto: true, through: 15 }, insights: { settled_episodes: 2 }, controls: [] }), ''));
+      }
+      if (args[0] === 'horizon' && args[1] === 'backfill') {
+        return setImmediate(() => done(null, JSON.stringify({ captured: 2, skipped: 0, errors: 0 }), ''));
+      }
+      if (args[0] === 'horizon' && args[1] === 'advise') {
+        return setImmediate(() => done(null, JSON.stringify({ policy: 'horizon-control-v1', horizon_class: 'long_horizon' }), ''));
+      }
+      return setImmediate(() => done(null, '{}', ''));
+    },
+  });
+
+  // Unset horizon.auto automatically enables once when experimental.longHorizon is on.
+  s.client.line(s.feed, { type: 'horizon', horizon: { enabled: false, auto: false, auto_explicit: false } });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(s.calls.some((c) => c[0] === 'horizon' && c[1] === 'toggle' && c.includes('--on')));
+  assert.equal(s.client.horizonStatus.auto, true);
+
+  // Greet forwards horizonStatus to newly opened webviews.
+  const greeted = [];
+  s.client.greet({ postMessage: (m) => greeted.push(m) });
+  assert.ok(greeted.some((m) => m.type === 'horizon' && m.horizon && m.horizon.auto === true));
+
+  // Merge offers Pass / Miss when Long Horizon is on.
+  s.answers.push('Merge \u00b7 Pass');
+  await s.client.mergeTask(9);
+  assert.deepEqual(s.asked[0].buttons, ['Merge \u00b7 Pass', 'Merge \u00b7 Miss', 'Merge']);
+  assert.ok(s.calls.some((c) => c[0] === 'merge' && c[1] === '9' && c[2] === '--pass'));
+
+  // Insights, backfill, and advise route cleanly to CLI.
+  await s.client.handle({ type: 'longHorizonInsights', allProjects: true }, s.webview);
+  assert.ok(s.calls.some((c) => c[0] === 'horizon' && c[1] === 'insights' && c.includes('--all-projects')));
+  assert.ok(s.posted.some((m) => m.type === 'longHorizonInsights' && m.ok === true));
+
+  await s.client.handle({ type: 'longHorizonBackfill' }, s.webview);
+  assert.ok(s.calls.some((c) => c[0] === 'horizon' && c[1] === 'backfill'));
+  assert.ok(s.posted.some((m) => m.type === 'longHorizonBackfilled' && m.ok === true));
+
+  await s.client.handle({ type: 'longHorizonAdvise', requestId: 'adv-1', taskId: 9 }, s.webview);
+  assert.ok(s.calls.some((c) => c[0] === 'horizon' && c[1] === 'advise' && c.includes('--task')));
+  assert.ok(s.posted.some((m) => m.type === 'longHorizonAdvice' && m.requestId === 'adv-1' && m.ok === true));
+});

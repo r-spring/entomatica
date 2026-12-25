@@ -342,6 +342,7 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   // The command's version decides which buttons a summary has, so a newer one draws it again.
   let sig = `${taskSig(t)}|${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${isPinned(id) ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${free ? 1 : 0}${state.trusted ? 1 : 0}|${state.command || ""}`;
   if (eaChanged(t)) sig += "|changed";
+  if (state.cardClick === "card") sig += "|click";
   // The model's listed name, and whether it has gone stale, change with no new snapshot.
   if (t.model) sig += `|m${modelsRev}`;
   if (staleFor(t)) sig += "|stale";

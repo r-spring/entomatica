@@ -1996,20 +1996,31 @@ test('Resume queues a task again and starts it, Rename changes only its title, a
   await page.tell({ type: 'resume', id: 2 });
   assert.deepEqual(asked().slice(1), [['requeue', '2'], ['start', '2']]);
   assert.deepEqual(s.executed.filter(([name]) => name === OPEN_PANEL), [[OPEN_PANEL, 'session-7']]);
+  // Resuming a Done card also requeues and starts immediately; resuming a ticketed Claude card opens the panel without a second start.
+  Object.assign(s.fake.board.tasks[1], { state: 'done', group: 'done', ticket: false });
+  await page.tell({ type: 'refresh' });
+  await page.tell({ type: 'resume', id: 2 });
+  assert.deepEqual(asked().slice(3), [['requeue', '2'], ['start', '2']]);
+  assert.equal(s.executed.filter(([name]) => name === OPEN_PANEL).length, 2);
+  Object.assign(s.fake.board.tasks[1], { state: 'starting', group: 'running', ticket: true });
+  await page.tell({ type: 'refresh' });
+  await page.tell({ type: 'resume', id: 2 });
+  assert.equal(asked().length, 5, 'ticketed card opens panel directly without requeue/start');
+  assert.equal(s.executed.filter(([name]) => name === OPEN_PANEL).length, 3);
   // Nothing for one with no agent, a queued one or a running one; and no start when requeue fails.
   Object.assign(s.fake.board.tasks[1], { state: 'running', group: 'running', ticket: false });
   Object.assign(s.fake.board.tasks[0], { state: 'queued', group: 'queued' });
   await page.tell({ type: 'refresh' });
   for (const id of [1, 2, 3]) await page.tell({ type: 'resume', id });
-  assert.equal(asked().length, 3);
+  assert.equal(asked().length, 5);
   Object.assign(s.fake.board.tasks[0], { state: 'review', group: 'review' });
   await page.tell({ type: 'refresh' });
   s.fake.refuse.set('requeue', 'Task #1 cannot be queued');
   await page.tell({ type: 'resume', id: 1 });
   s.fake.refuse.delete('requeue');
-  assert.deepEqual(asked().slice(3), [['requeue', '1']]);
+  assert.deepEqual(asked().slice(5), [['requeue', '1']]);
   assert.equal(s.terminals.length, 1);
-  assert.equal(asked().filter(([verb]) => verb === 'start').length, 1);
+  assert.equal(asked().filter(([verb]) => verb === 'start').length, 2);
 
   // Rename: the typed title, trimmed. Nothing when the box is cancelled, empty or unchanged, and
   // no box at all while a session runs.
