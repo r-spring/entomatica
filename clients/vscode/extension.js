@@ -3131,6 +3131,7 @@ class Client {
     } else if (!toClose.length) {
       log('no extra matching panel tabs found to close');
     }
+    if (task.provider === 'claude' && task.place === 'panel') await this.closeClaudeTab(task, log);
     return termPidPromise;
   }
 
@@ -3234,6 +3235,9 @@ class Client {
           const stopRes = await this.runQuiet(['stop', String(id)]);
           if (stopRes.stdout.trim()) log(`stop stdout: ${stopRes.stdout.trim()}`);
           if (!stopRes.ok) log(`stop note/error: ${stopRes.error}`);
+          // Before the wait below: a Claude tab still open when its process ends shows the stop as a
+          // crash ("Claude Code stopped unexpectedly", exit code 1).
+          else if (liveTask.provider === 'claude' && liveTask.place === 'panel') await this.closeClaudeTab(liveTask, log);
           if (owner && owner.kind === 'antigravity' && !owner.closing && !owner.gone) {
             log('asking Antigravity panel owner directly to cancel');
             await this.ownerStop(owner);
@@ -5038,10 +5042,11 @@ class Client {
   }
 
   // Close a stale Claude panel tab for this task before resuming it, so `claude-vscode.editor.open`
-  // creates a fresh panel that spawns `claude --resume` instead of only focusing a dead tab.
+  // creates a fresh panel that spawns `claude --resume` instead of only focusing a dead tab. Finish
+  // closes it here too: Claude names its tab by the conversation's title, with no task number.
   // Adapted from `closeClaudeTab` in `src/extension.ts` (r-spring/entomatical, development/entomatica
   // at 1a7e7f0, GNU GPL v3).
-  async closeClaudeTab(task) {
+  async closeClaudeTab(task, log = () => {}) {
     const groups = vscode.window.tabGroups && Array.isArray(vscode.window.tabGroups.all) ? vscode.window.tabGroups.all : [];
     if (!groups.length || typeof vscode.window.tabGroups.close !== 'function') return;
     const session = typeof task.session === 'string' ? task.session.trim() : '';
@@ -5065,10 +5070,12 @@ class Client {
       }
     }
     if (toClose.length) {
+      log(`closing ${toClose.length} Claude tab(s): ${toClose.map((tab) => tab.label).join(', ')}`);
       try {
         await vscode.window.tabGroups.close(toClose);
-      } catch {
-        // Best-effort: opening the panel still proceeds.
+      } catch (error) {
+        // Best-effort: opening the panel, or Finish, still proceeds.
+        log(`could not close Claude tab(s): ${reason(error)}`);
       }
     }
   }
