@@ -13,6 +13,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { StringDecoder } = require('string_decoder');
 // The files of the board page, in the order they load.
 const PAGE = require('./media/board/manifest.js');
 // Dictate: the microphone and the local speech programs.
@@ -497,12 +498,14 @@ function streamCommand(file, args, cwd, onLine) {
     let outBuf = '';
     let errBuf = '';
     let settled = false;
+    // A letter of more than one byte can be split over two chunks.
+    const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
     const flush = (stream, buf) => {
       const text = buf.trimEnd();
       if (text && onLine) onLine(stream, text);
     };
     const pump = (stream, chunk) => {
-      const text = chunk.toString('utf8');
+      const text = decoders[stream].write(chunk);
       if (stream === 'stdout') {
         stdout += text;
         outBuf += text;
@@ -1199,7 +1202,11 @@ class Client {
     this.swapped = false; // the feed was started again for a replaced command and has not said hello yet
     this.forget();
     // What a refinement left behind when this window last ended in the middle of one.
-    fs.rmSync(this.refineFolder(), { recursive: true, force: true });
+    try {
+      fs.rmSync(this.refineFolder(), { recursive: true, force: true });
+    } catch {
+      // Still in use: the next start of this window takes it away.
+    }
     this.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 0);
     this.status.command = VIEW + '.focus';
     this.timer = setInterval(() => this.tick(), 2000);
@@ -2597,6 +2604,8 @@ class Client {
         done.worktrees_adopted ? `${done.worktrees_adopted} branch${done.worktrees_adopted === 1 ? '' : 'es'} adopted` : '',
       ].filter(Boolean);
       vscode.window.showInformationMessage(`Entomatica: ${parts.join(', ')}.`);
+      const lost = (Array.isArray(done.warnings) ? done.warnings : []).filter((why) => typeof why === 'string' && why.trim());
+      if (lost.length) vscode.window.showWarningMessage(`Entomatica: not everything was carried over. ${lost.slice(0, 10).join('; ')}${lost.length > 10 ? `; and ${lost.length - 10} more` : ''}.`);
     } else {
       vscode.window.showInformationMessage('Entomatica: imported tasks from Entomatical.');
     }

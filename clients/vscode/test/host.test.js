@@ -570,6 +570,61 @@ test('the board page can create a board, add a task and turn it off', async (t) 
   assert.equal(fs.existsSync(path.join(root, '.entomatical')), false);
 });
 
+test('the sidebar starts when what a refinement left behind cannot be removed', async (t) => {
+  const root = fs.mkdtempSync(path.join(scratch, 'project-'));
+  const editor = fakeEditor(root);
+  editor.config.entomatica = { path: cliFile };
+  command = fakeBoard(root);
+  t.after(() => editor.context.subscriptions.forEach((item) => item.dispose()));
+  // What Windows says of a file that another program still has open.
+  const rm = fs.rmSync;
+  fs.rmSync = (file, options) => {
+    if (path.basename(file) === 'refine') throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+    return rm(file, options);
+  };
+  try {
+    assert.equal(loadExtension(editor.vscode).activate(editor.context).state.mode, 'empty');
+  } finally {
+    fs.rmSync = rm;
+  }
+});
+
+test('Finish shows a letter whole when the command\u2019s words arrive in pieces', async (t) => {
+  const s = await open(t, true, { command: '0.28.1' });
+  s.fake.board.tasks.push({ id: 1, title: 'Set aside', isolated: true, state: 'review', group: 'review', attempt: 1, provider: 'claude', place: 'terminal', session: '', held: false, ticket: false, needs: [], ready: true });
+  await s.say({ type: 'refresh' });
+  s.fake.spawn = (args) => {
+    if (!args.includes('finish')) return s.fake.follow(args);
+    const child = fakeChild();
+    const words = Buffer.from('Conflict in na\u00efve.txt\n');
+    const cut = words.indexOf(0xc3) + 1; // between the two bytes of the letter
+    setImmediate(() => {
+      for (const name of ['stdout', 'stderr']) for (const piece of [words.subarray(0, cut), words.subarray(cut)]) child[name].emit('data', piece);
+      child.emit('close', 1);
+    });
+    return child;
+  };
+  await s.say({ type: 'finish', id: 1 });
+  const said = s.outputs.find((channel) => channel.name === 'Entomatica: Finish').lines;
+  assert.deepEqual(said.filter((line) => /\] \[std(out|err)\]/.test(line)).map((line) => line.replace(/^.*\] \[/, '[')), ['[stdout] Conflict in na\u00efve.txt', '[stderr] Conflict in na\u00efve.txt']);
+  assert.equal(s.client.finishLogs.get(1).error, 'Conflict in na\u00efve.txt');
+});
+
+test('an import says what could not be carried over', async (t) => {
+  const s = await open(t, true, { command: '0.28.1' });
+  const run = s.fake.run;
+  const report = { total: 2, imported: 2, imported_open: 1, imported_done: 1, skipped_existing: 0, skipped_running: 0, turns_imported: 3, worktrees_adopted: 0, warnings: ['Task #2 (ab12cd): its branch is checked out in another folder'] };
+  s.fake.run = (argv, done) => (argv.includes('import-entomatical') ? setImmediate(() => done(null, JSON.stringify(report), '')) : run(argv, done));
+  s.answers.push('Import');
+  await s.say({ type: 'importEntomatical' });
+  assert.match(s.shown.info.join('\n'), /Imported 2 cards \(1 open, 1 done\), 3 turns\./);
+  assert.match(s.shown.warnings.join('\n'), /Task #2 \(ab12cd\): its branch is checked out in another folder/);
+  report.warnings = [];
+  s.answers.push('Import');
+  await s.say({ type: 'importEntomatical' });
+  assert.equal(s.shown.warnings.length, 1, 'nothing is said when everything was carried over');
+});
+
 test('a task keeps its agent, where it opens and its prompt, and starts where it opens', async (t) => {
   const s = await open(t);
   const add = (form) => s.say({ type: 'add', worktree: false, provider: '', place: 'terminal', prompt: '', ...form });
