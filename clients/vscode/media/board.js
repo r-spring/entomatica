@@ -98,7 +98,7 @@ function render() {
   eaSyncHeader(); eaSyncBody();
   if (typeof syncChatBoard === "function") syncChatBoard();
   if (typeof syncNotifications === "function") syncNotifications();
-  paintScreens(); syncWatch(); syncDetail();
+  paintScreens(); syncWatch(); syncDetail(); BoardAgents.paint();
 }
 // Several lines from the command arrive together. They are drawn once, on the next frame. While text
 // is being selected (copy-select.js) they wait, and are drawn when the selection is let go.
@@ -181,6 +181,7 @@ window.addEventListener("message", (event) => {
         snapshotReady = false; timelines.clear(); adapted.clear(); changesAsked.clear(); delegationSeen.clear(); delegationAsked.clear();
         if (typeof disposeCardTerminals === "function") disposeCardTerminals();
         if (typeof resetCardPanels === "function") resetCardPanels();
+        BoardAgents.reset();
         if (typeof BoardRuns === "object") BoardRuns?._reset?.();
         if (typeof BoardPr === "object") BoardPr?.reset?.();
         state = { ...state, tasks: [], live: [], screens: {}, details: {}, changes: {}, usage: null, limits: null, usageBusy: false, daily: null, dailyError: "", delegationLogs: {}, finishLogs: {}, finishing: {}, chat: [] };
@@ -224,6 +225,8 @@ window.addEventListener("message", (event) => {
     case "refining": case "refined": case "refineFailed": takeRefine(m); return;
     // Whether a line typed into a held session from its card went.
     case "typed": if (Number.isInteger(m.ask)) typedAnswer(m.ask, m.ok === true); return;
+    // The agents of a task's session, and the record of the one whose card is open (agents.js).
+    case "agents": case "agent_log": case "agentsClear": BoardAgents.receive(m); return;
     case "screen": state = { ...state, screens: { ...state.screens, [String(m.id)]: { text: typeof m.text === "string" ? m.text : "", gone: !!m.gone } } }; paintScreens(); return;
     case "detail": if (!Number.isInteger(m.id) || !takeDetail(m)) return; break;
     case "changes": if (!Number.isInteger(m.id)) return; takeChanges(m); break;

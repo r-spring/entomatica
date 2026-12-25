@@ -1,17 +1,16 @@
 //! The feed a client keeps open in place of asking for a snapshot every few seconds: one JSON line
 //! for each change to the board, its events and client preferences, the user's look and accounts,
 //! what each sign-in's program last said of who is signed in and how much is used, the screens of
-//! the held sessions the client is showing, and the details of the tasks it has open. It only
-//! reads.
+//! the held sessions the client is showing, the details of the tasks it has open, the agents each
+//! task's session started, and the records of the agents it has open (`agents`). It only reads.
+use crate::agents::{self, Ask};
 use crate::board::{Board, Snapshot};
-use crate::transcripts::{
-    scan_claude_subagent_files, ProviderKind, SubagentInfo, TranscriptCursor, CARD_SUBAGENTS,
-};
+use crate::transcripts::TranscriptCursor;
 use crate::{attach, home, limits, session, usage};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
@@ -43,6 +42,24 @@ struct Request {
     #[serde(default)]
     ids: Vec<u32>,
     lines: Option<u16>,
+    // `agent_open` names the agents whose records are shown. `agent_before` and `agent_entry`
+    // name one of them, and a place in its record.
+    #[serde(default)]
+    open: Vec<AgentRef>,
+    #[serde(default)]
+    id: u32,
+    #[serde(default)]
+    agent: String,
+    #[serde(default)]
+    o: u64,
+    #[serde(default)]
+    i: usize,
+}
+
+#[derive(Deserialize)]
+struct AgentRef {
+    id: u32,
+    agent: String,
 }
 
 struct Feed<W: Write> {
@@ -332,53 +349,6 @@ impl Screens {
     }
 }
 
-type SubagentCursors = HashMap<u32, (PathBuf, BTreeMap<PathBuf, TranscriptCursor>)>;
-
-fn merge_subagents(main: &[SubagentInfo], scanned: Vec<SubagentInfo>) -> Value {
-    let mut merged: BTreeMap<String, SubagentInfo> = main
-        .iter()
-        .cloned()
-        .map(|a| (a.id.clone(), a))
-        .collect();
-    for sub in scanned {
-        merged
-            .entry(sub.id.clone())
-            .and_modify(|existing| {
-                if sub.steps > existing.steps {
-                    existing.steps = sub.steps;
-                }
-                if existing.role == "agent" && sub.role != "agent" {
-                    existing.role = sub.role.clone();
-                }
-                if !existing.state.is_terminal() && sub.state.is_terminal() {
-                    existing.state = sub.state;
-                    existing.ended_at = sub.ended_at.or(existing.ended_at);
-                }
-                existing.updated_at = match (existing.updated_at, sub.updated_at) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (a, b) => a.or(b),
-                };
-            })
-            .or_insert(sub);
-    }
-    let mut all: Vec<SubagentInfo> = merged.into_values().collect();
-    if all.len() > CARD_SUBAGENTS {
-        all.sort_by_key(|a| {
-            (
-                a.state.is_terminal(),
-                std::cmp::Reverse(a.updated_at.or(a.ended_at).or(a.started_at).unwrap_or(0)),
-            )
-        });
-        all.truncate(CARD_SUBAGENTS);
-        all.sort_by(|a, b| a.id.cmp(&b.id));
-    }
-    Value::Array(
-        all.into_iter()
-            .map(|a| json!({ "id": a.id, "role": a.role, "state": a.state, "steps": a.steps }))
-            .collect(),
-    )
-}
-
 // What a client shows for a task it has open, sent when it changes. Only refreshes tasks whose
 // `updated` timestamp changed (or on explicit `detail`/`refresh`). Persists the transcript
 // cursor to `session::TRANSCRIPT_READER` whenever reading it moved the cursor.
@@ -391,10 +361,8 @@ fn details<W: Write>(
     sent: &mut HashMap<u32, Value>,
     updated_seen: &mut HashMap<u32, i64>,
     readers: &mut HashMap<u32, TranscriptCursor>,
-    sub_cursors: &mut SubagentCursors,
 ) -> io::Result<()> {
     readers.retain(|id, _| opened.contains(id));
-    sub_cursors.retain(|id, _| opened.contains(id));
     updated_seen.retain(|id, _| opened.contains(id));
     for &id in opened {
         let current_updated = snapshot
@@ -426,21 +394,8 @@ fn details<W: Write>(
                     };
                     if let Some(reader) = reader {
                         reader.fill_card(&mut detail);
-                        if kind == ProviderKind::Claude {
-                            let entry = sub_cursors
-                                .entry(id)
-                                .or_insert_with(|| (path.clone(), BTreeMap::new()));
-                            if entry.0 != path {
-                                entry.0 = path.clone();
-                                entry.1.clear();
-                            }
-                            let scanned = scan_claude_subagent_files(&path, &mut entry.1);
-                            if !scanned.is_empty() {
-                                detail["subagents"] = merge_subagents(&reader.subagents(), scanned);
-                            }
-                        } else {
-                            sub_cursors.remove(&id);
-                        }
+                        // The agents have a line of their own, `agents`.
+                        detail.as_object_mut().map(|d| d.remove("subagents"));
                         if moved {
                             if let Ok(json) = serde_json::to_string(&reader) {
                                 let _ = db.set_fact(id, session::TRANSCRIPT_READER, &json);
@@ -448,8 +403,6 @@ fn details<W: Write>(
                         }
                         readers.insert(id, reader);
                     }
-                } else {
-                    sub_cursors.remove(&id);
                 }
                 if let Some(cur) = current_updated {
                     updated_seen.insert(id, cur);
@@ -538,7 +491,10 @@ fn run<W: Write>(
     let mut sent_details = HashMap::new();
     let mut detail_updated = HashMap::new();
     let mut readers = HashMap::new();
-    let mut sub_cursors = SubagentCursors::new();
+    // The agents of every session, read on a thread of their own: their records are large.
+    let (ask, told) = agents::watch();
+    let mut sources = agents::Sources::default();
+    let mut sourced = false;
     loop {
         let first = match requests.recv_timeout(TICK) {
             Ok(line) => Some(line),
@@ -578,7 +534,17 @@ fn run<W: Write>(
                     reopened = true;
                     force_details = true;
                 }
+                Ok(r) if r.kind == "agent_open" => {
+                    let _ = ask.send(Ask::Open(r.open.into_iter().map(|a| (a.id, a.agent)).collect()));
+                }
+                Ok(r) if r.kind == "agent_before" => {
+                    let _ = ask.send(Ask::Before(r.id, r.agent, r.o));
+                }
+                Ok(r) if r.kind == "agent_entry" => {
+                    let _ = ask.send(Ask::Entry(r.id, r.agent, r.o, r.i));
+                }
                 Ok(r) if r.kind == "refresh" => {
+                    let _ = ask.send(Ask::Again);
                     refresh = true;
                     sent_details.clear();
                     detail_updated.clear();
@@ -604,6 +570,15 @@ fn run<W: Write>(
             prefs(db, feed, &mut sent_prefs)?;
             horizon(db, feed, &mut sent_horizon)?;
             reopened = true;
+            sourced = false;
+        }
+        if !std::mem::replace(&mut sourced, true) {
+            if let Some(all) = sent_board.as_ref().and_then(|(board, _)| sources.changed(db, board)) {
+                let _ = ask.send(Ask::Sources(all));
+            }
+        }
+        while let Ok((kind, line)) = told.try_recv() {
+            feed.send(kind, line)?;
         }
         if reopened && !opened.is_empty() {
             details(
@@ -615,7 +590,6 @@ fn run<W: Write>(
                 &mut sent_details,
                 &mut detail_updated,
                 &mut readers,
-                &mut sub_cursors,
             )?;
         }
 

@@ -71,7 +71,7 @@ This page is the short version. **[entomati.ca/wiki](https://entomati.ca/wiki/)*
 ## You stay in control
 
 - **Nothing runs out of sight.** Every session opens where you can watch it, type into it and stop it.
-- **You set the permissions.** Each task shows its agent's own permission modes. Bypass doesn't carry over to your next task unless you turn that on.
+- **You set the permissions.** Each task shows its agent's own permission modes. New tasks start on the most permissive one, then on whatever you last used for that agent. You can set a fixed default for each agent in Controls.
 - **Work stays separate.** Give a task its own git worktree, and its changes stay on their own branch until you bring them in.
 - **Boards from elsewhere start nothing** until you trust them.
 - **No passwords, tokens or keys are stored.** Each agent keeps its own sign-in.

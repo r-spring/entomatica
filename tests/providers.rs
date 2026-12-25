@@ -1094,6 +1094,7 @@ fn held() {
     let task = bench.task(1);
     assert_eq!(task["group"], "review");
     assert_eq!(task["line"], "Here is the plan.");
+    assert_eq!(task["said"], "Here is the plan.\n\nShall I go on?", "the whole answer, not its first line");
     assert_eq!(task["session"], "claude-session-1");
     let waited = bench.ok(&["wait", "--ids", "1", "--after", "0", "--timeout", "5"]);
     assert!(waited.contains("\"attention\"") && waited.contains("idle"), "{waited}");
@@ -1131,6 +1132,14 @@ fn held() {
     let again = words(&bench.started("claude"));
     assert!(has(&again, &["--resume", "claude-session-1"]), "{again:?}");
     assert!(!again.iter().any(|a| a == "--name"), "{again:?}");
+    // Opened again, it waits for the user: in Review, with no word of a turn that ended.
+    let idles = || bench.ok(&["events", "1"]).matches("\"data\":\"idle\"").count();
+    let before = idles();
+    until("the opened conversation to wait in Review", || bench.task(1)["group"] == "review");
+    assert_eq!((bench.task(1)["state"].as_str(), idles()), (Some("running"), before));
+    bench.hook(1, 2, json!({ "hook_event_name": "UserPromptSubmit", "session_id": "claude-session-1", "prompt": "Go on" }));
+    bench.hook(1, 2, json!({ "hook_event_name": "SessionStart", "session_id": "claude-session-1", "source": "resume" }));
+    assert_eq!(bench.task(1)["group"], "running");
     bench.quit(1);
     let prompts = bench.ok(&["events", "1"]).matches("\"kind\":\"prompt\"").count();
     assert_eq!(prompts, 1, "The prompt was typed again");
@@ -1355,8 +1364,16 @@ fn reports() {
         }
         hook(event);
     };
+    // A question shows what was said before it, with its choices; a notification of it adds nothing.
+    let record = bench.dir.join("asked.jsonl");
+    fs::write(&record, format!("{}\n", json!({ "type": "assistant", "message": { "role": "assistant", "content": [{ "type": "text", "text": "Two ways.\n\nBoth work." }] } }))).unwrap();
+    said("PreToolUse", json!({ "tool_name": "AskUserQuestion", "transcript_path": record.to_string_lossy(),
+        "tool_input": { "questions": [{ "question": "Which one?", "options": [{ "label": "First", "description": "Fast" }, { "label": "Second" }] }] } }));
+    said("Notification", json!({ "message": "Claude needs your input" }));
+    assert_eq!(bench.task(1)["said"], "Two ways.\n\nBoth work.\n\nWhich one?\n- First: Fast\n- Second");
     said("UserPromptSubmit", json!({ "prompt": "Second question\nwith more" }));
     assert_eq!(bench.task(1)["attention"], "working");
+    assert!(bench.task(1).get("said").is_none(), "a working task carries none");
     assert_eq!(bench.task(1)["flag"], "");
     clock("updated=unixepoch()-700");
     assert_eq!(bench.task(1)["flag"], "quiet");
@@ -2539,10 +2556,17 @@ fn panel() {
     assert_eq!(bench.seen("claude.stdin").unwrap(), "{\"type\":\"plain\"}\n");
     assert!(started["env"].get("ENTOMATICA_TASK").is_none());
 
-    // A panel task nobody opened can be taken back.
+    // A panel task nobody opened can be taken back, and goes back by itself after two minutes.
     bench.ok(&["add", "--provider", "claude", "--place", "panel", "Unopened"]);
     bench.ok(&["start", "2"]);
     bench.ok(&["requeue", "2"]);
+    assert_eq!(bench.task(2)["state"], "queued");
+    bench.ok(&["start", "2"]);
+    assert_eq!(bench.task(2)["state"], "starting");
+    rusqlite::Connection::open(bench.dir.join(".entomatica").join("board.sqlite3"))
+        .unwrap()
+        .execute("UPDATE tickets SET issued=issued-121 WHERE task=2", [])
+        .unwrap();
     assert_eq!(bench.task(2)["state"], "queued");
 
     // An editor ends a conversation by ending the program it started. The task is then over, not
@@ -2561,12 +2585,32 @@ fn panel() {
         .unwrap();
     bench.started("claude");
     until("the panel task to run", || bench.task(2)["state"] == "running");
+    bench.hook(2, 2, json!({ "hook_event_name": "SessionStart", "source": "startup", "session_id": "never-saved" }));
     open.kill().unwrap();
     open.wait().unwrap();
     until("the closed conversation to settle", || {
         bench.task(2)["state"] == "review"
     });
     assert!(bench.ok(&["events", "2"]).contains("the editor closed the conversation"));
+
+    // It closed before its first prompt, so Claude Code never saved it. With its file in one of
+    // Claude's folders it would be resumed; without, the next start opens a new conversation,
+    // which the panel's program adopts.
+    assert_eq!(bench.task(2)["session"], "never-saved");
+    let kept = bench.temp.path().join("user").join(".claude").join("projects").join("elsewhere");
+    fs::create_dir_all(&kept).unwrap();
+    fs::write(kept.join("never-saved.jsonl"), "{}\n").unwrap();
+    bench.ok(&["requeue", "2"]);
+    bench.ok(&["start", "2"]);
+    assert_eq!(bench.task(2)["session"], "never-saved");
+    bench.ok(&["requeue", "2"]);
+    fs::remove_file(kept.join("never-saved.jsonl")).unwrap();
+    bench.ok(&["start", "2"]);
+    assert_eq!(bench.task(2)["session"], "");
+    fs::remove_file(bench.record.join("claude.linger")).unwrap();
+    converse("{\"type\":\"control_request\"}\n");
+    let task = bench.task(2);
+    assert_eq!((task["state"].as_str(), task["ticket"].as_bool()), (Some("review"), Some(false)));
 }
 
 // An editor window, as the sidebar is to Antigravity's panel: it runs `panel ID` with pipes and
@@ -3439,6 +3483,8 @@ fn delegation() {
     run(None, &["add", "--prompt", "Lead the work", "Lead"]);
     run(None, &["add", "--provider", "grok", "--place", "held", "--prompt", "Go", "Not below"]);
 
+    // With the default turned off, only a grant the user gives counts.
+    run(None, &["pref", "ui.auto_delegate", "--value", "0"]);
     // Without the grant a session is refused stop and close, in words that say the user grants it.
     for args in [&["stop", "2"][..], &["close", "2"]] {
         let said = refused(lead, args);
@@ -3547,6 +3593,14 @@ fn delegation() {
     let said = refused(lead, &["stop", "3"]);
     assert!(said.contains("unless the user lets task #1 delegate"), "{said}");
     assert!(bench.task(1).get("delegation").is_none());
+
+    // By default every session has it, with nothing given: it stops what it opened, and no more.
+    run(None, &["pref", "ui.auto_delegate", "--clear"]);
+    run(lead, &["start", "6"]);
+    until("#6 to be ready", || bench.ok(&["screen", "6"]).contains("grok-ready"));
+    assert!(refused(lead, &["stop", "2"]).contains("Task #2 is not below #1"));
+    assert!(run(lead, &["stop", "6"]).contains("#6 is stopping"));
+    until("#6 to be in Review", || bench.task(6)["state"] == "review");
 }
 
 // A Claude turn that ends while work it started still runs stays in Running, with what it waits

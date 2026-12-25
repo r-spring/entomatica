@@ -1,0 +1,39 @@
+'use strict';
+// The tree of a task's agents and an agent's log, as agents.js works them out before it draws them.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { forest, flatten, tally, tallyWords, pair, merge, inOrder, duration } = require('../media/board/agents.js');
+
+const agent = (id, parent, state = 'completed', started = 0) => ({ id, parent, state, started, title: id });
+const boardOf = (lists) => new Map(Object.entries(lists).map(([task, list]) => [task, new Map(list.map((a) => [a.id, a]))]));
+
+test('one tree holds agents at every depth, subtasks, and the agents of subtasks', () => {
+  const agents = boardOf({ 1: [agent('b', null, 'completed', 20), agent('a', null, 'completed', 10), agent('a1', 'a', 'completed', 11), agent('a2', 'a1', 'running', 12)], 2: [agent('x', null, 'running')] });
+  // A task that names itself as its own ancestor ends the tree and does not hang it.
+  const tasks = [{ id: '1', parentId: '2', status: 'running' }, { id: '2', parentId: '1', status: 'review' }];
+  const rows = flatten(forest(agents, '1', tasks));
+  assert.deepEqual(rows.map((r) => [r.node.key, r.lines.length, r.last]), [['1:a', 0, false], ['1:a1', 1, true], ['1:a2', 2, true], ['1:b', 0, false], ['#2', 0, true], ['2:x', 1, true]]);
+  // Only what is at work, with those above it, which is what a card on the board shows.
+  assert.deepEqual(flatten(forest(agents, '1'), { pick: (n) => n.work }).map((r) => r.node.key), ['1:a', '1:a1', '1:a2']);
+});
+
+test('an agent whose parent is gone, or that names itself, still shows', () => {
+  assert.deepEqual(flatten(forest(boardOf({ 1: [agent('a', 'lost'), agent('b', 'b')] }), '1')).map((r) => r.node.key), ['1:a', '1:b']);
+});
+
+test('the count leaves out workflow runs, which only hold agents', () => {
+  const n = tally([{ ...agent('w', null, 'running'), group: true }, agent('a', 'w', 'running'), agent('b', 'w', 'failed'), agent('c', 'w', 'quiet')]);
+  assert.equal(tallyWords(n), '1 of 3 agents running · 1 quiet · 1 failed');
+  assert.equal(tallyWords(tally([agent('a')])), '1 agent');
+  assert.equal(duration(3700), '1 h 1 min');
+});
+
+test('a log puts each answer with its call, and pages read in any order fall into place', () => {
+  const entry = (o, kind, extra) => ({ o, i: 0, kind, text: kind, ...extra });
+  const kept = merge(new Map(), [entry(30, 'tool', { call: 'c2' }), entry(40, 'result', { call: 'c1' }), entry(50, 'result', { call: 'c2' }), entry(60, 'text')]);
+  merge(kept, [entry(10, 'prompt'), entry(20, 'tool', { call: 'c1' })]);
+  const parts = pair(inOrder(kept));
+  assert.deepEqual(parts.map((p) => [p.key, p.results?.map((r) => r.o)]), [['10:0', undefined], ['20:0', [40]], ['30:0', [50]], ['60:0', undefined]]);
+  // An answer whose call is on a page not read yet stands alone.
+  assert.equal(pair([entry(40, 'result', { call: 'c1' })])[0].one.kind, 'result');
+});

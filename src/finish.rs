@@ -12,7 +12,7 @@
 //! tries a refused push again, as the original's `integrate` did, with every merge made in the
 //! task's folder and the project folder only ever moved forward.
 use crate::board::Board;
-use crate::session::{attached, branched, folder, git, plain, said, settled};
+use crate::session::{attached, branched, clear_leftover, folder, git, plain, said, settled};
 use crate::{faults, home, program};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -1690,6 +1690,7 @@ fn is_transient_remove_error(msg: &str) -> bool {
 fn remove_worktree_resilient(
     project: &Path,
     id: u32,
+    branch: &str,
     onto: &str,
     done: &mut Vec<String>,
 ) -> Result<()> {
@@ -1735,6 +1736,16 @@ fn remove_worktree_resilient(
             last_err = said(&removed);
         } else {
             last_err = msg;
+        }
+        // Git forgets the worktree even when it could not delete all of it, and refuses to try
+        // again. The rest is deleted here.
+        if clear_leftover(project, id, branch)
+            .with_context(|| format!(
+                "The work is in {onto}. Git could not delete all of the task's folder. If a program has it open, close that first\n{last_err}\n"
+            ))?
+        {
+            last_err.clear();
+            break;
         }
         if !is_transient_remove_error(&last_err) {
             break;
@@ -1796,30 +1807,11 @@ fn steps(
     let mut to = String::new();
     let wt_folder = folder(&project, id);
     let mut has_folder = wt_folder.try_exists()?;
-    // Recover gracefully if an earlier interrupted `git worktree remove` detached `.git` while the
-    // branch's commits are already in `onto`: empty leftover folders are removed automatically;
-    // non-empty ones list what remains instead of failing with an opaque git error.
-    if has_folder && wt_folder.join(".git").symlink_metadata().is_err() && contains(&project, &onto, &branch) {
-        let mut leftover = Vec::new();
-        if let Ok(entries) = fs::read_dir(&wt_folder) {
-            for entry in entries.flatten().take(6) {
-                leftover.push(entry.file_name().to_string_lossy().into_owned());
-            }
-        }
-        if leftover.is_empty() {
-            let _ = fs::remove_dir_all(&wt_folder);
-            let _ = git_out(&project, &["worktree", "prune"]);
-            has_folder = false;
-            done.push("removed empty leftover worktree folder".to_owned());
-        } else {
-            let shown: Vec<String> = leftover.iter().take(5).cloned().collect();
-            let more = if leftover.len() > 5 { ", ..." } else { "" };
-            bail!(
-                "Task #{id}'s work is already in {onto}, but its detached leftover folder ({}) still holds files: {}{more}. Move anything you want to keep, delete that folder, then finish again",
-                plain(&wt_folder).display(),
-                shown.join(", ")
-            );
-        }
+    // An earlier Finish may have landed the work and then been kept from deleting the whole folder.
+    // What it left goes now, when the branch holds all of it.
+    if has_folder && contains(&project, &onto, &branch) && clear_leftover(&project, id, &branch)? {
+        has_folder = false;
+        done.push("cleared the folder an earlier Finish left behind".to_owned());
     }
     ensure!(
         has_folder || checks.is_empty(),
@@ -2078,7 +2070,7 @@ fn steps(
     if cleanup_worktree {
         *stage = "removing the task's folder and branch";
         if has_folder {
-            remove_worktree_resilient(&project, id, &onto, done)?;
+            remove_worktree_resilient(&project, id, &branch, &onto, done)?;
         }
         let deleted = git_out(&project, &["branch", "-d", "--", &branch])?;
         ensure!(
@@ -2410,7 +2402,7 @@ pub fn close(db: &mut Board, id: u32) -> Result<String> {
         .args(["worktree", "remove", "--"])
         .arg(format!(".entomatica/worktrees/{id}"))
         .output()?;
-    if !removed.status.success() {
+    if !removed.status.success() && !clear_leftover(&project, id, &branch)? {
         return Err(refuse(format!(
             "git kept its folder, {}\n{}",
             plain(&folder(&project, id)).display(),
@@ -2798,5 +2790,150 @@ mod opt_tests {
         finish(&mut db, id, &Options::default()).expect("identical untracked file should finish cleanly");
         assert_eq!(db.task(id).unwrap().state, "done");
         assert_eq!(fs::read_to_string(project.join("handoff.md")).unwrap().replace("\r\n", "\n"), "same content\n");
+    }
+
+    // What `git worktree remove` leaves when a program has a file in `target` open: the root's own
+    // files and git's record are gone, and the rest is there.
+    fn half_removed(project: &Path, wt: &Path) {
+        let record = git_ok(wt, &["rev-parse", "--absolute-git-dir"]);
+        fs::remove_file(wt.join(".git")).unwrap();
+        fs::remove_file(wt.join(".gitignore")).unwrap();
+        fs::remove_dir_all(record.trim()).unwrap();
+        assert!(!git_ok(project, &["worktree", "list"]).contains("worktrees/"));
+    }
+
+    fn landed_task(project: &Path, db: &mut Board) -> (u32, std::path::PathBuf) {
+        let id = db.add(Some("Half removed"), true, true, &Fields::default()).unwrap();
+        let claim = db.claim(Some(id)).unwrap();
+        let wt = crate::session::checkout(project, &claim).unwrap();
+        db.finished(&claim, Some(0)).unwrap();
+        fs::create_dir_all(wt.join("src")).unwrap();
+        fs::write(wt.join(".gitignore"), "/target/\n").unwrap();
+        fs::write(wt.join("src/work.txt"), "work\n").unwrap();
+        git_ok(&wt, &["add", "."]);
+        git_ok(&wt, &["commit", "-qm", "Work"]);
+        fs::create_dir_all(wt.join("target")).unwrap();
+        fs::write(wt.join("target/built.bin"), "built").unwrap();
+        git_ok(project, &["merge", "--ff-only", &format!("entomatica/{id}")]);
+        (id, wt)
+    }
+
+    #[test]
+    fn finish_and_resume_clear_a_half_removed_folder_the_branch_holds() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+
+        // Resume makes the folder again from the branch.
+        let (id, wt) = landed_task(&project, &mut db);
+        half_removed(&project, &wt);
+        db.change(id, "requeue").unwrap();
+        let claim = db.claim(Some(id)).unwrap();
+        assert_eq!(crate::session::checkout(&project, &claim).unwrap(), wt);
+        db.finished(&claim, Some(0)).unwrap();
+        assert!(wt.join("src/work.txt").exists() && !wt.join("target").exists());
+
+        // Finish deletes it, also when the .git link outlived the record it names.
+        let link = fs::read(wt.join(".git")).unwrap();
+        half_removed(&project, &wt);
+        fs::write(wt.join(".git"), link).unwrap();
+        finish(&mut db, id, &Options::default()).expect("the leftover folder should not stop Finish");
+        assert!(!wt.exists());
+        assert_eq!(db.task(id).unwrap().state, "done");
+    }
+
+    #[test]
+    fn a_half_removed_folder_with_unsaved_files_is_never_deleted() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let (id, wt) = landed_task(&project, &mut db);
+        half_removed(&project, &wt);
+
+        for (name, text) in [("src/work.txt", "changed\n"), ("src/new.txt", "new\n")] {
+            let before = fs::read(wt.join(name)).ok();
+            fs::write(wt.join(name), text).unwrap();
+            for force in [false, true] {
+                let error = crate::session::discard(&mut db, id, force).unwrap_err();
+                assert!(format!("{error:#}").contains(name), "{error:#}");
+            }
+            let error = finish(&mut db, id, &Options::default()).unwrap_err();
+            assert!(format!("{error:#}").contains(name), "{error:#}");
+            assert_eq!(fs::read_to_string(wt.join(name)).unwrap(), text);
+            assert!(wt.join("target/built.bin").exists());
+            match before {
+                Some(before) => fs::write(wt.join(name), before).unwrap(),
+                None => fs::remove_file(wt.join(name)).unwrap(),
+            }
+        }
+        assert_eq!(git_ok(&project, &["status", "--porcelain", "--untracked-files=no"]).trim(), "");
+    }
+
+    // A shell whose current folder is the task's keeps that folder, and nothing in it, from going.
+    #[cfg(windows)]
+    #[test]
+    fn finish_passes_an_empty_folder_a_shell_is_in() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let (id, wt) = landed_task(&project, &mut db);
+        let _held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&wt)
+            .unwrap();
+        finish(&mut db, id, &Options::default()).expect("an empty folder should not stop Finish");
+        assert!(wt.exists(), "the folder should have been held");
+        assert_eq!(db.task(id).unwrap().state, "done");
+    }
+
+    // Git passes over a path too long for it with a warning, so it must not be taken for saved.
+    #[cfg(windows)]
+    #[test]
+    fn finish_keeps_a_new_file_whose_path_is_too_long_for_git() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        // The setting is off by default, and one in the user's own configuration would turn it on.
+        let none = project.parent().unwrap().join("no-config");
+        fs::write(&none, "").unwrap();
+        let _global = EnvGuard::set("GIT_CONFIG_GLOBAL", plain(&none).as_os_str());
+        let _system = EnvGuard::set("GIT_CONFIG_NOSYSTEM", std::ffi::OsStr::new("1"));
+        let (id, wt) = landed_task(&project, &mut db);
+        let deep = wt.join("d".repeat(90)).join("e".repeat(90)).join("f".repeat(90));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("mine.txt"), "mine").unwrap();
+        assert!(loose(&wt).unwrap().is_empty(), "git should not have seen the file");
+        let error = finish(&mut db, id, &Options::default()).unwrap_err();
+        assert!(format!("{error:#}").contains("mine.txt"), "{error:#}");
+        assert_eq!(fs::read_to_string(deep.join("mine.txt")).unwrap(), "mine");
+    }
+
+    // The failure itself: git gives up part of the way because a program has a file open.
+    #[cfg(windows)]
+    #[test]
+    fn finish_deletes_the_rest_when_an_open_file_stopped_git() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let (id, wt) = landed_task(&project, &mut db);
+        let open = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(wt.join("target/built.bin"))
+            .unwrap();
+
+        let error = finish(&mut db, id, &Options::default()).expect_err("the file is still open");
+        assert!(format!("{error:#}").contains("still has something in it open"), "{error:#}");
+        assert!(!wt.join(".git").exists(), "git should have let go of the folder");
+
+        drop(open);
+        finish(&mut db, id, &Options::default()).expect("Finish again should complete the cleanup");
+        assert!(!wt.exists());
+        assert_eq!(db.task(id).unwrap().state, "done");
     }
 }

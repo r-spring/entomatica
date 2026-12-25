@@ -771,7 +771,7 @@ pub fn run(db: &mut Board, id: u32, window: Option<u32>) -> Result<u8> {
     // Before anything is taken: with no relay in this window, the task stays waiting.
     let link = relay::connect(window).map_err(|why| {
         anyhow::anyhow!(
-            "{NO_RELAY} ({why:#}). Connect Codex's panel to Entomatica, reload this window so that Codex starts again through entomatica-codex, then open task #{id} again. Until then it waits for an editor: take it back with  entomatica requeue {id}"
+            "{NO_RELAY} ({why:#}). Connect Codex's panel to Entomatica, reload this window so that Codex starts again through entomatica-codex, then open task #{id} again. If no editor opens it within two minutes, it returns to Queued"
         )
     })?;
     ensure!(

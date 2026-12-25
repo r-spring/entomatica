@@ -127,7 +127,7 @@ Entomatica.register({
         const prompt=t.prompt && t.prompt!==t.title && t.prompt!==line ? box("dk-stream dk-input",text("dk-prompt",">"),text("",t.prompt,"p")):null;
         const outcome=box("dk-stream",ui.symbol(t),text("",line || ui.line(t).text,"p"));
         const titleLine=btn(t.title,()=>ui.open(t),"dk-heading",null,"screen:"+t.id);
-        const screen=box("dk-summary",box("dk-meta",ui.status(t),text("",ui.modelName(t)),ui.age(t.updatedAt,"short")),titleLine,prompt,outcome);
+        const screen=box("dk-summary",box("dk-meta",ui.status(t),text("",ui.modelName(t)),ui.age(t.updatedAt,"short")),titleLine,prompt,outcome,BoardAgents.strip(t));
         if (!question && ui.phase(t)==="review" && ui.evidence(t)) screen.append(text("dk-result",ui.evidence(t)));
         paint(body,screen);
         paint(foot,ui.actions(t,{primary:!question}));foot.hidden=false;
