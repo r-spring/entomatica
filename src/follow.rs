@@ -350,7 +350,9 @@ impl Screens {
 }
 
 // What a client shows for a task it has open, sent when it changes. Only refreshes tasks whose
-// `updated` timestamp changed (or on explicit `detail`/`refresh`). Persists the transcript
+// `updated` timestamp changed (or on explicit `detail`/`refresh`). That one counts whole seconds,
+// so a task changed within the last two is read again: its last change may share a second with
+// the one before it. Persists the transcript
 // cursor to `session::TRANSCRIPT_READER` whenever reading it moved the cursor.
 fn details<W: Write>(
     db: &Board,
@@ -364,13 +366,14 @@ fn details<W: Write>(
 ) -> io::Result<()> {
     readers.retain(|id, _| opened.contains(id));
     updated_seen.retain(|id, _| opened.contains(id));
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     for &id in opened {
         let current_updated = snapshot
             .and_then(|s| s.tasks.iter().find(|t| t.id == id))
             .map(|t| t.updated);
         if !force {
             if let (Some(cur), Some(&prev)) = (current_updated, updated_seen.get(&id)) {
-                if cur == prev {
+                if cur == prev && now - cur > 2 {
                     continue;
                 }
             }

@@ -659,6 +659,17 @@ pub struct ParkExecutionReport {
     pub errors: Vec<(u32, String)>,
 }
 
+impl ParkExecutionReport {
+    pub fn summary_text(&self) -> String {
+        let mut out: Vec<String> = self.parked_ids.iter().map(|id| format!("Asked #{id} to stop")).collect();
+        out.extend(self.errors.iter().map(|(id, error)| format!("Could not stop #{id}: {error}")));
+        if out.is_empty() {
+            out.push("No active sessions to park.".to_owned());
+        }
+        out.join("\n")
+    }
+}
+
 /// F225: Read-only enumeration of running/waiting sessions that would be parked. NEVER stops any
 /// session on its own.
 pub fn park_plan(tasks: &[TaskEntry], opts: &ParkOptions) -> ParkPlan {
@@ -782,7 +793,7 @@ impl Default for SweepOptions {
     }
 }
 
-/// One unowned worktree directory under `<repo>/.entomatica/wt/` enumerated for confirmation.
+/// One unowned worktree directory under `<repo>/.entomatica/worktrees/` enumerated for confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrphanWorktree {
     pub name: String,
@@ -881,7 +892,23 @@ pub struct SweepExecutionReport {
     pub errors: Vec<String>,
 }
 
-/// F225: Read-only enumeration of orphan `.entomatica/wt/*` worktrees, orphan `entomatica/*` or
+impl SweepExecutionReport {
+    pub fn summary_text(&self) -> String {
+        let mut out: Vec<String> = Vec::new();
+        out.extend(self.removed_worktrees.iter().map(|path| format!("Removed {}", path.display())));
+        out.extend(self.deleted_branches.iter().map(|name| format!("Deleted branch {name}")));
+        out.extend(self.skipped_unmerged_branches.iter().map(|name| {
+            format!("Kept branch {name}: it has work that is not merged (--allow-unmerged deletes it)")
+        }));
+        out.extend(self.errors.iter().cloned());
+        if out.is_empty() {
+            out.push("Nothing to remove.".to_owned());
+        }
+        out.join("\n")
+    }
+}
+
+/// F225: Read-only enumeration of orphan `.entomatica/worktrees/*` folders, orphan `entomatica/*` or
 /// `task/*` git branches, and stale/dead non-active task records. NEVER removes any files or
 /// branches on its own.
 pub fn sweep_plan(
@@ -909,12 +936,12 @@ pub fn sweep_plan(
         if t.isolated {
             // Also recognize standard Entomatica worktree & branch naming by task ID.
             known_wt_keys.insert(canonical_key(
-                &repo_dir.join(".entomatica").join("wt").join(t.id.to_string()),
+                &repo_dir.join(".entomatica").join("worktrees").join(t.id.to_string()),
             ));
             known_wt_keys.insert(canonical_key(
                 &repo_dir
                     .join(".entomatica")
-                    .join("wt")
+                    .join("worktrees")
                     .join(format!("task-{}", t.id)),
             ));
             known_branches.insert(format!("entomatica/{}", t.id));
@@ -927,8 +954,8 @@ pub fn sweep_plan(
         }
     }
 
-    // 1. Scan <repo>/.entomatica/wt/* (never touches Entomatical's .entomatical/, never follows symlinks).
-    let wt_root = repo_dir.join(".entomatica").join("wt");
+    // 1. Scan <repo>/.entomatica/worktrees/* (never touches Entomatical's .entomatical/, never follows symlinks).
+    let wt_root = repo_dir.join(".entomatica").join("worktrees");
     if let Ok(root_meta) = fs::symlink_metadata(&wt_root) {
         if !is_symlink_or_reparse(&root_meta) && root_meta.is_dir() {
             let mut entries: Vec<_> = fs::read_dir(&wt_root)?
@@ -1075,7 +1102,7 @@ pub fn sweep_plan(
 
 /// Execute a previously enumerated [`SweepPlan`] ONLY when explicit user confirmation matches the
 /// plan's exact `confirmation_token`. Strictly confines filesystem removal to
-/// `<repo_dir>/.entomatica/wt/` and skips unmerged branches unless `allow_unmerged_branches` is
+/// `<repo_dir>/.entomatica/worktrees/` and skips unmerged branches unless `allow_unmerged_branches` is
 /// explicitly set.
 pub fn execute_sweep_plan(
     repo_dir: &Path,
@@ -1093,7 +1120,7 @@ pub fn execute_sweep_plan(
     );
 
     let mut report = SweepExecutionReport::default();
-    let wt_root = repo_dir.join(".entomatica").join("wt");
+    let wt_root = repo_dir.join(".entomatica").join("worktrees");
     let wt_root_meta = fs::symlink_metadata(&wt_root).ok();
     let wt_root_safe = wt_root_meta
         .as_ref()
@@ -1162,14 +1189,13 @@ pub fn execute_sweep_plan(
             }
         };
         if registered.contains(&target_key) {
-            // Registered git worktree: never fall back to fs::remove_dir_all if git refuses
-            // (e.g. locked worktree or git error).
+            // Registered git worktree: git removes it, without `--force`, so one with work that is
+            // not committed is kept. Never fall back to fs::remove_dir_all if git refuses.
             match git_stdout(
                 repo_dir,
                 &[
                     "worktree",
                     "remove",
-                    "--force",
                     "--",
                     &wt.path.to_string_lossy(),
                 ],
@@ -1185,7 +1211,7 @@ pub fn execute_sweep_plan(
                 }
                 Err(err) => {
                     report.errors.push(format!(
-                        "Refused fallback delete for registered worktree {}: {err:#}",
+                        "Kept {}, which git would not remove: {err:#}",
                         wt.path.display()
                     ));
                 }

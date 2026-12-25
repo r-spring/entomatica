@@ -600,6 +600,24 @@ test('chatPost uses --text-file, editFields enforces allowlists, and park valida
     await editor.commands.get('entomatica.parkAllAndSweepOrphans')();
     assert.match(editor.shown.errors.at(-1), /invalid confirmation token/);
 
+    // A task the command holds goes on without its tab: closing the tab says nothing of an end.
+    const was = client.board;
+    client.board = { ...(was || {}), tasks: [{ id: 91, state: 'running', held: true }, { id: 92, state: 'running', held: false }] };
+    const stopping = client.stopping, mode = client.state;
+    client.stopping = () => true;
+    client.state = { ...(mode || {}), mode: 'board' };
+    const shown = client.setState;
+    client.setState = () => {};
+    try {
+      client.closedHere(91);
+      client.closedHere(92);
+      assert.deepEqual([...client.closing.keys()], [92]);
+    } finally {
+      clearTimeout(client.closing.get(92));
+      client.closing.delete(92);
+      Object.assign(client, { board: was, state: mode, stopping, setState: shown });
+    }
+
     // Verify all review fallback commands are registered when vscode.comments is absent.
     assert.equal(typeof editor.commands.get('entomatica.review.removeNote'), 'function');
   } finally {

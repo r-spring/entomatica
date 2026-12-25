@@ -1373,7 +1373,9 @@ fn reports() {
         "tool_input": { "questions": [{ "question": "Which one?", "options": [{ "label": "First", "description": "Fast" }, { "label": "Second" }] }] } }));
     said("Notification", json!({ "message": "Claude needs your input" }));
     assert_eq!(bench.task(1)["said"], "Two ways.\n\nBoth work.\n\nWhich one?\n- First: Fast\n- Second");
-    said("UserPromptSubmit", json!({ "prompt": "Second question\nwith more" }));
+    // The line that names the handoff doc a prompt came from is for the command, not for the card.
+    said("UserPromptSubmit", json!({ "prompt": "<!-- handoff: docs/handoffs/a.md -->\nSecond question\nwith more" }));
+    assert_eq!(bench.task(1)["line"], "Second question");
     assert_eq!(bench.task(1)["attention"], "working");
     assert!(bench.task(1).get("said").is_none(), "a working task carries none");
     assert_eq!(bench.task(1)["flag"], "");
@@ -2415,7 +2417,7 @@ fn handoffs() {
     let text = fresh["prompt"].as_str().unwrap();
     assert!(text.starts_with("Continuation from this task."), "{text}");
     assert!(text.contains("Latest assistant reply:\nIt is already written."), "{text}");
-    assert!(text.contains("continues here in a fresh session on the same account"), "{text}");
+    assert!(text.contains("continues here in a fresh session."), "{text}");
 
     // Asked again while it is queued, now for another sign-in, and by default from the doc its
     // own session wrote. A further change keeps it a switch: the last session's sign-in is
@@ -2587,7 +2589,8 @@ fn panel() {
         .unwrap();
     bench.started("claude");
     until("the panel task to run", || bench.task(2)["state"] == "running");
-    bench.hook(2, 2, json!({ "hook_event_name": "SessionStart", "source": "startup", "session_id": "never-saved" }));
+    // Its third attempt: the first was taken back and the second went back by itself.
+    bench.hook(2, 3, json!({ "hook_event_name": "SessionStart", "source": "startup", "session_id": "never-saved" }));
     open.kill().unwrap();
     open.wait().unwrap();
     until("the closed conversation to settle", || {

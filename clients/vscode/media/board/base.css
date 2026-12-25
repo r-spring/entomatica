@@ -24,6 +24,7 @@ body.vscode-light { --claude-color: #b5512a; --codex-color: #0069a8; --grok-colo
 
 input, textarea, select { width: 100%; box-sizing: border-box; margin-bottom: var(--s1); padding: var(--s1);
   color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, transparent); font: inherit; }
+input[type=checkbox], input[type=radio] { width: auto; flex: none; margin: 0; padding: 0; }
 select { width: auto; flex: 1; max-width: 100%; text-overflow: ellipsis; }
 select.open-in { flex: none; margin-bottom: 0; font-size: calc(var(--fs-base) - 2px); min-height: 24px; padding: 0 var(--s1); }
 textarea { resize: vertical; overflow-y: auto; min-height: 3em; max-height: 40vh; caret-color: var(--vscode-input-foreground); }

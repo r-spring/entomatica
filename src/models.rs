@@ -415,10 +415,11 @@ pub fn started_checked(db: &Board, task: &Task, allow_unlisted: bool) -> Result<
     if unlisted && strict_mode(db) && !allow_unlisted {
         bail!(
             "Model '{}' is not listed for {} (strict model checking is enabled via {}). \
-             Run `entomatica models sync` to refresh the model list, or pass `--allow-unlisted` to override.",
+             Run `entomatica models sync` to refresh the model list, or allow it for this task with `entomatica edit {} --allow-unlisted`.",
             task.model.trim(),
             task.provider,
-            STRICT_MODELS_PREF
+            STRICT_MODELS_PREF,
+            task.id
         );
     }
     record_started(db, task, &id, note.as_deref())?;

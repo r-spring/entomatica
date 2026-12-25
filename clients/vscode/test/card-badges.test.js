@@ -291,6 +291,24 @@ test('F130: EXTRA_CARD_PART_DEFS exports subagents, goal, and activityStrip meta
   }
 });
 
+test('Activity says how a session ended in words, and tells one step once', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'core.js'), 'utf8');
+  const from = src.indexOf('const STATE_WORDS'), to = src.indexOf("// The command's own lanes.");
+  assert.ok(from > 0 && to > from, 'the part of core.js that reads events');
+  const { takeEvents, timelines, eventWord } = new Function(`${src.slice(from, to)}\nreturn { takeEvents, timelines, eventWord };`)();
+  const exit = (data) => eventWord({ kind: 'exit', data });
+  assert.equal(exit('exit 1'), 'Ended with exit code 1');
+  assert.equal(exit('no exit code'), 'Ended without an exit code');
+  assert.equal(exit('the editor closed the conversation'), 'Ended: the editor closed the conversation');
+  // The board and the session's hook both tell of the end of one turn.
+  const stop = JSON.stringify({ event: 'Stop' });
+  takeEvents([{ id: 1, task: 7, at: 100, kind: 'attention', data: 'idle' }, { id: 2, task: 7, at: 100, kind: 'hook', data: stop }]);
+  assert.deepEqual(timelines.get('7').map((e) => [e.text, e.n]), [['Turn ended', undefined]]);
+  const used = JSON.stringify({ event: 'PostToolUse', tool: 'Edit' });
+  takeEvents([{ id: 3, task: 7, at: 101, kind: 'hook', data: used }, { id: 4, task: 7, at: 102, kind: 'hook', data: used }]);
+  assert.deepEqual([timelines.get('7').at(-1).text, timelines.get('7').at(-1).n], ['Used Edit', 2]);
+});
+
 test('Wave 3 regressions: card.js, board.js, core.js, and attribution headers', () => {
   const boardDir = path.join(__dirname, '..', 'media', 'board');
   const cardSrc = fs.readFileSync(path.join(boardDir, 'card.js'), 'utf8');

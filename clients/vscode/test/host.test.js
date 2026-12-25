@@ -1681,7 +1681,7 @@ test('Carry on starts an ended task in a new conversation as its form says, Writ
   assert.match(s.shown.info.pop(), /#1 Carry on carries on, in a new conversation\.$/);
   // Only what was changed is said.
   assert.deepEqual(await carry({ from: 'answer', account: 'home' }), ['continue', '1', '--no-handoff', '--account', 'home']);
-  assert.match(s.shown.info.pop(), /carries on on home, in a new conversation/);
+  assert.match(s.shown.info.pop(), /carries on with home, in a new conversation/);
   assert.equal(s.fake.kept.prefs['ui.account.claude'], undefined, 'an account chosen for one task is not New task\u2019s next pick');
   const first = await carry({ from: 'prompt', model: '', place: 'held' });
   assert.deepEqual([first.slice(0, 7), first[7]], [['continue', '1', '--no-handoff', '--model', '', '--place', 'held'], '--prompt-file']);
@@ -1690,7 +1690,7 @@ test('Carry on starts an ended task in a new conversation as its form says, Writ
   // Another agent takes nothing over from this one, so each setting is said.
   assert.deepEqual(await carry({ from: 'answer', provider: 'codex', account: '', model: 'gpt', effort: 'high' }),
     ['continue', '1', '--no-handoff', '--provider', 'codex', '--account', '', '--model', 'gpt', '--effort', 'high', '--permission', '']);
-  assert.match(s.shown.info.pop(), /carries on on Codex, in a new conversation/);
+  assert.match(s.shown.info.pop(), /carries on with Codex, in a new conversation/);
   assert.equal(s.terminals.length, 4);
 
   // It changed while the form was open, or has never run: nothing goes out.
@@ -1899,7 +1899,7 @@ test('with 0.6.0 a live stop at a usage limit asks once, and Move ends the sessi
   assert.deepEqual(s.fake.sent('continue'), [['continue', '1', '--next', '--check'], ['continue', '1', '--next']]);
   assert.equal(s.terminals.length, 1);
   assert.deepEqual(s.terminals[0].options.shellArgs.slice(-2), ['start', '1']);
-  assert.ok(s.shown.info.some((text) => /#1 Fix the nav carries on on work \(work@example\.com\), in a new conversation\./.test(text)));
+  assert.ok(s.shown.info.some((text) => /#1 Fix the nav carries on with work \(work@example\.com\), in a new conversation\./.test(text)));
   assert.equal(s.fake.kept.prefs['ui.account.claude'], '"work"', 'New task picks that sign-in next time');
 
   // The same stop for the same attempt again does nothing.
@@ -1942,7 +1942,7 @@ test('Carry on ends a running session only after a yes and goes on once it has e
   await until(() => s.terminals.length);
   assert.deepEqual(s.fake.sent('continue'), [['continue', '1', '--no-handoff', '--account', 'home']]);
   assert.deepEqual(s.terminals[0].options.shellArgs.slice(-2), ['start', '1']);
-  assert.ok(s.shown.info.some((text) => /#1 Running carries on on home, in a new conversation\./.test(text)));
+  assert.ok(s.shown.info.some((text) => /#1 Running carries on with home, in a new conversation\./.test(text)));
 
   // At a limit the form asks where the command would move it, which changes nothing.
   s.fake.answers.next = { task: 2, provider: 'claude', from: '', next: { account: 'work', called: 'work (work@example.com)' }, passed: [{ called: 'home', why: 'at its weekly limit' }], fallback: { model: 'haiku', from: 'opus', why: 'Haiku still has room' } };
@@ -1952,7 +1952,7 @@ test('Carry on ends a running session only after a yes and goes on once it has e
   // task starts there next.
   await page.tell({ type: 'carryOn', id: 2, attempt: 1, state: 'review', choice: { ...form, from: 'handoff', account: 'work', next: true } });
   assert.deepEqual(s.fake.sent('continue').pop(), ['continue', '2', '--next']);
-  assert.ok(s.shown.info.some((text) => /#2 At its limit carries on on work \(work@example\.com\), in a new conversation\./.test(text)));
+  assert.ok(s.shown.info.some((text) => /#2 At its limit carries on with work \(work@example\.com\), in a new conversation\./.test(text)));
   await until(() => s.fake.kept.prefs['ui.account.claude']);
   assert.equal(s.fake.kept.prefs['ui.account.claude'], '"work"');
   // Nowhere to go any more: the person is told, and nothing goes out.

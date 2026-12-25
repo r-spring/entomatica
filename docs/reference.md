@@ -37,7 +37,7 @@ This compiles a release build and copies four programs into Cargo's own folder, 
 npm run install-local
 ```
 
-Click the four-petal Entomatica button in the activity bar. The [extension guide](vscode.md) covers the rest.
+Click the Entomatica button (two stacked diamonds) in the activity bar. The [extension guide](vscode.md) covers the rest.
 
 ## Clients
 

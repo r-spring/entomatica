@@ -1779,6 +1779,7 @@ function applyRecipeToComposer(r) {
   if (r.effort && [...effortBox.options].some((o) => o.value === r.effort)) effortBox.value = r.effort;
   if (draft.account && [...accountBox.options].some((o) => o.value === draft.account)) accountBox.value = draft.account;
   rememberDraft();
+  syncComposer(); // the form's last line says what the boxes hold now
   promptBox.focus();
 }
 
