@@ -32,6 +32,11 @@
 //! the server, unchanged, once the first message is in. The original app reopens the tab instead
 //! (`reopenInCodex` in `src/extension.ts`); this is new code.
 //!
+//! The original app's relay (`entomatical-codex`) may run this one as its Codex: when it takes the
+//! setting back, it keeps the program the setting named and runs that. Both then serve the window.
+//! So the window is found above that relay, and an answer is held back only when an owner here asked:
+//! the original app's requests are marked `ento-` as well, and their answers are its own.
+//!
 //! Goal mode notice passthrough and structured extraction (F195) follow
 //! `wrapper/entomatical-codex.js` and
 //! `tools/codex-panel-bridge.cjs` from r-spring/entomatical
@@ -46,6 +51,7 @@ use interprocess::local_socket::GenericFilePath;
 use interprocess::local_socket::GenericNamespaced;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -63,6 +69,8 @@ pub const NAMES: &str = "codex-program";
 pub const FOLDER: &str = "codex-relay";
 /// How the ids of the owners' own requests begin. The extension's ids are numbers.
 pub const MARK: &str = "ento-";
+/// The original app's relay, as its program or its script is named.
+const THEIRS: &str = "entomatical-codex";
 /// Pre-quoted prefix for scanning JSON lines without per-line allocation.
 const MARK_QUOTED: &str = "\"ento-";
 /// Budget keys refused in `thread/goal/set`: the relay never overrides Codex's own goal budgets.
@@ -470,8 +478,16 @@ pub(crate) fn accept_backoff(err: &io::Error, errors: &mut u32, log: impl FnOnce
     true
 }
 
+// Is this inside the folder of a copy of the Codex extension?
+fn in_extension(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str().to_string_lossy().starts_with("openai.chatgpt-"))
+}
+
 // The real program: the one the file in Entomatica's own folder names, then the first `codex` on
 // PATH that is not this program. Each choice that is not the file's is said on the error output.
+// The extension puts its own program's folder last on the PATH of what it starts. When the file
+// names a Codex extension's program, or one that has gone, that one runs: an update of the
+// extension leaves the file naming the copy before.
 fn real() -> std::result::Result<PathBuf, String> {
     let me = env::current_exe().ok().and_then(|p| p.canonicalize().ok());
     let other = |path: &Path| {
@@ -488,11 +504,18 @@ fn real() -> std::result::Result<PathBuf, String> {
         };
         runnable && path.canonicalize().ok() != me
     };
+    let name = if cfg!(windows) { "codex.exe" } else { "codex" };
+    let folders: Vec<PathBuf> = env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|f| f.is_absolute()).collect();
+    let own = folders.last().filter(|f| in_extension(f)).map(|f| f.join(name)).filter(|f| other(f));
     let file = home::dir().map(|dir| dir.join(NAMES));
     if let Ok(file) = &file {
         if let Ok(text) = fs::read_to_string(file) {
             let named = PathBuf::from(text.lines().next().unwrap_or_default().trim());
-            if named.is_absolute() && other(&named) {
+            let there = named.is_absolute() && other(&named);
+            if let (Some(own), true) = (&own, !there || in_extension(&named)) {
+                return Ok(own.clone());
+            }
+            if there {
                 return Ok(named);
             }
             say(&format!(
@@ -502,12 +525,7 @@ fn real() -> std::result::Result<PathBuf, String> {
             ));
         }
     }
-    let name = if cfg!(windows) { "codex.exe" } else { "codex" };
-    for folder in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
-        if !folder.is_absolute() {
-            continue;
-        }
-        let found = folder.join(name);
+    for found in own.into_iter().chain(folders.iter().map(|f| f.join(name))) {
         if other(&found) {
             let where_ = file.as_ref().map_or_else(|_| NAMES.to_owned(), |f| f.display().to_string());
             say(&format!("{where_} names no Codex program, so the first codex on PATH runs: {}", found.display()));
@@ -593,6 +611,8 @@ struct State {
     ready: bool,
     clients: Vec<(u64, SyncSender<String>)>,
     next: u64,
+    /// The ids of the owners' requests the server has not answered yet.
+    asked: HashSet<String>,
     /// The threads the owners started that have had no message yet.
     unlisted: Vec<Unlisted>,
 }
@@ -824,7 +844,8 @@ fn from_server(shared: Shared, to: ToServer, from: impl Read) {
                 return write(line);
             };
             let response = message.get("method").is_none();
-            if ours && response && message["id"].as_str().is_some_and(|id| id.starts_with(MARK)) {
+            let owned = ours && response && shared.lock().is_ok_and(|mut s| message["id"].as_str().is_some_and(|id| s.asked.remove(id)));
+            if owned {
                 if let Ok(mut state) = shared.lock() {
                     // Only the answer to `thread/start` carries a thread.
                     if let Some(thread) = message["result"]["thread"]["id"].as_str() {
@@ -920,6 +941,9 @@ fn owner(stream: Stream, token: &str, shared: Shared, to: ToServer) {
             refuse(&id, "The extension's own initialize has not been answered yet");
             continue;
         }
+        if let (Some(id), Ok(mut state)) = (id.as_str(), shared.lock()) {
+            state.asked.insert(id.to_owned());
+        }
         message["jsonrpc"] = json!("2.0");
         let text = format!("{message}\n");
         let sent = match to.lock() {
@@ -962,10 +986,18 @@ impl Served {
     }
 }
 
-// Open the endpoint for this window's owners and say where it is. The window is this program's
-// parent, the editor's extension host.
+// The window this serves, its editor's extension host: the program that started this one, or the one
+// that started the original app's relay when that runs this. On Windows that relay is a program
+// that starts node, and node starts this.
+fn window() -> Option<u32> {
+    let above = program::above(3);
+    let theirs = above.iter().take(2).position(|(_, runs)| runs.contains(THEIRS));
+    above.get(theirs.map_or(0, |at| at + 1)).map(|(process, _)| *process)
+}
+
+// Open the endpoint for this window's owners and say where it is.
 fn serve(shared: &Shared, to: &ToServer) -> Result<Served> {
-    let window = program::parent_id().context("the window that started this program cannot be found")?;
+    let window = window().context("the window that started this program cannot be found")?;
     let file = announced(window)?;
     let token = wire::secret()?;
     let tag = wire::secret()?;

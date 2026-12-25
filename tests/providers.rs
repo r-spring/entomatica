@@ -29,6 +29,12 @@ fn main() {
     if name == "probe" {
         std::process::exit(probe());
     }
+    // The original app's relay, as far as entomatica-codex can tell: a program that starts node,
+    // which starts the program named to it. What they are given passes through.
+    if name == "entomatical-codex" || name == "node" {
+        let next = env::var_os(if name == "node" { "STAND_IN_INNER" } else { "STAND_IN_NODE" }).unwrap();
+        std::process::exit(Command::new(next).args(env::args_os().skip(1)).status().unwrap().code().unwrap_or(1));
+    }
     let wanted: Vec<String> = env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     let checks: [(&str, fn()); 26] = [
         ("migration", migration),
@@ -188,6 +194,7 @@ fn stand_in(name: &str) -> i32 {
         "cwd": env::current_dir().unwrap().to_string_lossy(),
         "env": seen,
         "pid": std::process::id(),
+        "program": env::current_exe().unwrap(),
     });
     fs::write(record.join(format!("{name}.json")), about.to_string()).unwrap();
     let value = |flag: &str| {
@@ -2783,8 +2790,11 @@ struct Extension {
 
 impl Extension {
     fn start(bench: &Bench) -> Self {
-        let mut child = bench
-            .command(RELAY)
+        Self::run(bench.command(RELAY))
+    }
+
+    fn run(mut command: Command) -> Self {
+        let mut child = command
             .args(["-c", "features.code_mode_host=true", "app-server", "--analytics-default-enabled"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -2981,6 +2991,56 @@ fn codex_panel() {
     drop(extension.to.take());
     assert!(extension.child.wait().unwrap().success());
     assert!(!announced.exists());
+
+    // The original app's relay runs this one as its Codex. It still serves this window, and the
+    // answers to that app's own requests, marked as an owner's are, go back to it.
+    let (theirs, node) = (bench.bin.join(program("entomatical-codex")), bench.bin.join(program("node")));
+    for file in [&theirs, &node] {
+        fs::copy(env::current_exe().unwrap(), file).unwrap();
+    }
+    let mut command = bench.command(theirs.to_str().unwrap());
+    command.env("STAND_IN_NODE", &node).env("STAND_IN_INNER", RELAY);
+    let mut extension = Extension::run(command);
+    until("the relay to serve the window from inside the other", || announced.exists());
+    extension.send(json!({ "id": 1, "method": "initialize", "params": {} }));
+    assert_eq!(extension.next("the answer to initialize")["id"], 1);
+    for (id, thread) in [("ento-1", "thread-1"), ("ento-2", "thread-2")] {
+        extension.send(json!({ "id": id, "method": "thread/start", "params": {} }));
+        let answer = extension.next("the answer to the other app's request");
+        assert_eq!((answer["id"].as_str(), answer["result"]["thread"]["id"].as_str()), (Some(id), Some(thread)));
+    }
+    bench.ok(&["add", "--provider", "codex", "--place", "panel", "--prompt", "Both", "Both"]);
+    bench.ok(&["start", "3"]);
+    let mut command = bench.command(CLI);
+    command.args(["panel", "3", "--window", &window_id]).env("ENTOMATICA_CODEX_OPEN_MS", "500");
+    let window = Window::run(command);
+    window.next("the third ready line");
+    assert_eq!(window.next("the third open line")["open"]["thread"], "thread-3");
+    window.next("the end of the third start");
+    window.ended();
+    drop(extension.to.take());
+    assert!(extension.child.wait().unwrap().success());
+
+    // The Codex extension was updated: the file names the copy before, which may be there still or
+    // gone. The program the extension that starts this brings, last on PATH, is the one that runs.
+    let extension_bin = |version: &str| {
+        let folder = bench.temp.path().join(format!("openai.chatgpt-{version}")).join("bin");
+        fs::create_dir_all(&folder).unwrap();
+        fs::copy(env::current_exe().unwrap(), folder.join(program("codex"))).unwrap();
+        folder
+    };
+    let (before, now) = (extension_bin("1"), extension_bin("2"));
+    fs::write(home.join("codex-program"), before.join(program("codex")).to_string_lossy().as_bytes()).unwrap();
+    for there in [true, false] {
+        if !there {
+            fs::remove_dir_all(&before).unwrap();
+        }
+        let path = env::join_paths([&bench.bin, &now]).unwrap();
+        let out = bench.command(RELAY).env("PATH", path).arg("--version").output().unwrap();
+        assert!(out.status.success());
+        let ran: Value = serde_json::from_str(&bench.seen("codex.json").unwrap()).unwrap();
+        assert_eq!(Path::new(ran["program"].as_str().unwrap()).parent(), Some(now.as_path()), "{there}");
+    }
 }
 
 // Run a command in a terminal of its own, as the user would, type one line once some text has
