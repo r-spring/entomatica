@@ -16,7 +16,8 @@
 // what its program said (accounts.js); with an older one Accounts lists the names the command keeps.
 // A click on a provider's pill opens Accounts on that provider, with the tasks running on each
 // sign-in; it does not filter the board. What is open in front of the cards is one list (openLayers):
-// Escape and a click elsewhere on the board (click-away.js) both close the topmost.
+// Escape and a click elsewhere on the board (click-away.js) both close the topmost. A redraw moves
+// the focus only while the board has the keyboard (keepFocus).
 const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table"];
 let NARROW_BELOW = 720, lookOverride = null, modeOverride = null;
 const LOOK_IMPLS = {};
@@ -451,12 +452,14 @@ function keepScroll(fn) {
 }
 function keepFocus(fn) {
   const active = document.activeElement;
-  if (!active || active === document.body) { fn(); return; }
+  // Without the keyboard, the board last had it on what brought up the panel or terminal the person
+  // now types in, and focusing that again, redrawn, would take the keyboard from there.
+  if (!active || active === document.body || !document.hasFocus()) { fn(); return; }
   const key = active.dataset?.focusKey;
   const selection = typeof active.selectionStart === "number" ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
   fn();
   if (document.activeElement === active) return;
-  const target = active.isConnected ? (document.hasFocus() ? active : null) : (key && firstShown(`[data-focus-key="${cssEsc(key)}"]`));
+  const target = active.isConnected ? active : key && firstShown(`[data-focus-key="${cssEsc(key)}"]`);
   if (!target) return;
   target.focus({ preventScroll: true });
   if (selection && typeof target.selectionStart === "number") { try { target.setSelectionRange(...selection); } catch { /* not a text field */ } }

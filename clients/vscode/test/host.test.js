@@ -154,7 +154,7 @@ function fakeEditor(root) {
         return never();
       },
       createTerminal: (options) => {
-        const terminal = { options, show() {} };
+        const terminal = { options, show: () => void (vscode.window.activeTerminal = terminal) };
         terminals.push(terminal);
         return terminal;
       },
@@ -686,7 +686,7 @@ test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its con
   // The editor's tabs, made by the window for a conversation.
   const tabs = [];
   s.vscode.window.createWebviewPanel = (viewType, title, show, options) => {
-    const tab = { viewType, title, show, options, revealed: 0, gone: [], webview: { html: '', onDidReceiveMessage: (heard) => ((tab.heard = heard), { dispose() {} }) } };
+    const tab = { viewType, title, show, options, active: true, revealed: 0, gone: [], heard: undefined, told: [], webview: { html: '', postMessage: async (message) => void tab.told.push(message), onDidReceiveMessage: (heard) => ((tab.heard = heard), { dispose() {} }) } };
     tab.reveal = () => void (tab.revealed += 1);
     tab.onDidDispose = (listener) => void tab.gone.push(listener);
     tab.dispose = () => tab.gone.forEach((listener) => listener());
@@ -784,8 +784,10 @@ test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its con
   assert.equal(tabs[0].title, 'Tour');
 
   // Show brings its tab forward; a line from the card goes into the conversation.
+  assert.deepEqual(tabs[0].told, [], 'a tab opened with its task is not asked to take the keyboard');
   await s.say({ type: 'show', id: 1 });
   assert.equal(tabs[0].revealed, 1);
+  assert.deepEqual(tabs[0].told, [{ type: 'agyFocus' }]);
   await s.say({ type: 'typeIn', id: 1, text: 'Also check the footer', ask: 1 });
   assert.deepEqual(hubCalls.filter((c) => c.method === 'SendUserCascadeMessage').pop().body.items, [{ text: 'Also check the footer' }]);
 
@@ -925,6 +927,11 @@ test('with 0.15.0 a Codex task opens in Codex\u2019s panel: Connect writes nothi
   assert.match(s.shown.warnings.join('\n'), /nothing was sent to #1 Panel\. A turn is running in Codex\u2019s panel/);
   await s.say({ type: 'show', id: 1 });
   assert.equal(opens().length, 2, 'Open panel opens the same conversation again');
+  // Its tab is open in another group: it is shown there, not moved to the group a new one would get.
+  s.vscode.window.tabGroups = { all: [{ viewColumn: 1, isActive: true, tabs: [{ input: {} }, {}] }, { viewColumn: 3, tabs: [{ input: { uri: { ...opens()[0][1] } } }] }] };
+  await s.say({ type: 'show', id: 1 });
+  assert.deepEqual(opens()[2], ['vscode.openWith', opens()[0][1], 'chatgpt.conversationEditor', { preview: false, viewColumn: 3 }]);
+  delete s.vscode.window.tabGroups;
 
   // Stop runs `stop ID` only after a yes, asked in the words for Codex's panel.
   await s.say({ type: 'stop', id: 1 });
@@ -998,31 +1005,58 @@ test('connecting Claude\u2019s panel keeps the wrapper set before, and disconnec
   assert.deepEqual(s.updates.pop(), { section: 'claudeCode', key: 'claudeProcessWrapper', value: undefined, target: 1 });
 });
 
-test('Open question shows the session at the bottom, and a plain show only brings it to the front', async (t) => {
+test('however a session is shown, it comes to the front with the keyboard in it, at the bottom where that can be asked for', async (t) => {
   const s = await open(t);
   s.installed.add('anthropic.claude-code');
   await s.say({ type: 'add', title: 'In the panel', provider: 'claude', place: 'panel', prompt: 'Look around' });
   await s.say({ type: 'add', title: 'In a terminal', provider: 'codex', place: 'held' });
-  Object.assign(s.fake.board.tasks[0], { state: 'running', group: 'needs-input', attention: 'asked', session: 'session-7', attempt: 1 });
-  Object.assign(s.fake.board.tasks[1], { state: 'running', group: 'needs-input', attention: 'asked', held: true, attempt: 1 });
-  await s.say({ type: 'refresh' });
-  const ran = () => s.executed.splice(0).filter(([name]) => name.startsWith('claude-vscode.') || name.startsWith('workbench.action.terminal.'));
-  ran();
+  await s.say({ type: 'add', title: 'In another panel', provider: 'codex', place: 'held' });
+  const [claude, held, codex] = s.fake.board.tasks;
+  const now = async (task, what) => { Object.assign(task, { attempt: 1 }, what); await s.say({ type: 'refresh' }); };
+  await now(claude, { state: 'running', group: 'running', attention: 'working', session: 'session-7' });
+  await now(held, { state: 'running', group: 'needs-input', attention: 'asked', held: true });
+  await now(codex, { place: 'panel', state: 'running', group: 'running', attention: 'working', session: 'session-9' });
+  // The board's tab is in front until Claude Code brings another there.
+  const tab = (viewType) => ({ input: { viewType: `mainThreadWebview-${viewType}` } });
+  const front = { activeTab: undefined };
+  s.vscode.window.tabGroups = { all: [], activeTabGroup: front };
+  let comes = 'claudeVSCodePanel';
+  const run = s.vscode.commands.executeCommand;
+  s.vscode.commands.executeCommand = async (name, ...args) => {
+    if (name === OPEN_PANEL) front.activeTab = tab(comes);
+    return run(name, ...args);
+  };
+  const shown = async (id) => {
+    s.executed.length = 0;
+    front.activeTab = tab('entomatica.boardTab');
+    await s.say({ type: 'show', id });
+    return s.executed.filter(([name]) => name.startsWith('claude-vscode.') || name.startsWith('workbench.action.terminal.'));
+  };
+  const opened = [OPEN_PANEL, 'session-7'];
+  const down = (steps) => [opened, ['claude-vscode.focusLastMessage'], ...Array(steps).fill(['claude-vscode.nextPrompt']), ['claude-vscode.focus', 'keyboardOnly']];
 
-  await s.say({ type: 'show', id: 1 });
-  assert.deepEqual(ran(), [[OPEN_PANEL, 'session-7']]);
-  await s.client.showTask(1, true);
-  assert.deepEqual(ran(), [[OPEN_PANEL, 'session-7'], ['claude-vscode.focusLastMessage'], ['claude-vscode.nextPrompt'], ['claude-vscode.nextPrompt']]);
+  assert.deepEqual(await shown(1), down(2));
+  await now(claude, { group: 'needs-input', attention: 'asked' });
+  assert.deepEqual(await shown(1), down(20), 'a question that waits leaves the scrolling to the steps');
+  s.vscode.window.activeTextEditor = { selection: { isEmpty: false } };
+  assert.deepEqual(await shown(1), down(20).slice(0, -1), 'text selected in a file can never reach its message box');
+  delete s.vscode.window.activeTextEditor;
+  // Claude Code would bring a chat of its choice to the front.
+  comes = 'something.else';
+  assert.deepEqual(await shown(1), [opened], 'the person went to another tab');
+  comes = 'claudeVSCodePanel';
+  await now(claude, { state: 'review', group: 'review', attention: null });
+  assert.deepEqual(await shown(1), [opened], 'its conversation may not be loaded');
 
-  // Attaching opens a terminal at its end. One already open is scrolled once it is the active one.
-  await s.client.showTask(2, true);
-  assert.deepEqual(ran(), []);
-  s.vscode.window.activeTerminal = s.terminals[0];
-  await s.client.showTask(2);
-  assert.deepEqual(ran(), []);
-  await s.client.showTask(2, true);
-  assert.deepEqual(ran(), [['workbench.action.terminal.scrollToBottom']]);
-  assert.equal(s.terminals.length, 1);
+  // The one it attaches in, then the same one again, and never the terminal that is active instead.
+  const scrolled = [['workbench.action.terminal.scrollToBottom']];
+  assert.deepEqual([await shown(2), await shown(2), s.terminals.length], [scrolled, scrolled, 1]);
+  s.terminals[0].show = () => void (s.vscode.window.activeTerminal = {});
+  assert.deepEqual(await shown(2), []);
+
+  // With this older command a Codex task has no panel of its own, and is not opened in Claude's.
+  assert.deepEqual(await shown(3), []);
+  assert.match(s.shown.info.pop(), /#3 In another panel has no session this window can show/);
 });
 
 test('a session the command keeps running can be shown, sent a message and stopped after a yes', async (t) => {

@@ -8,6 +8,7 @@
 // this module; the case for begin sending no message is new.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const vm = require('node:vm');
 const agy = require('../antigravity.js');
 
 const REPO = 'c:\\work\\Repo';
@@ -312,6 +313,48 @@ test("the task's tab: its address, policy, sandbox and state, the links the brid
     undefined, undefined,
   ]);
   assert.deepEqual(agy.bridge({ type: 'openFile', fileUri: '/home/dev/a.ts' }, 'linux'), { open: 'file', file: '/home/dev/a.ts' });
+});
+
+test('asked for the keyboard, the tab passes it on to Antigravity\u2019s message box, in a new tab once that is there and the person still is', () => {
+  const origin = 'http://127.0.0.1:4100', page = 'vscode-webview://tab';
+  const script = agy.tabHtml(`${origin}/c/conv1`, origin, { conversation: 'conv1' }).match(/<script>([\s\S]*)<\/script>/)[1];
+  const box = { type: 'postmessage-rpc', channel: 'agy-ext-antigravity-api', source: 'antigravity-extension', requestId: 'focus', rpcPath: '/gemini_coder.agent_ui_toolkit.iframe.AntigravityApi/SendCommand', payload: { commandId: 'focusInput' } };
+  const open = (hasFocus = true) => {
+    const did = [];
+    let hear;
+    const frame = { postMessage: (message, to) => void (message.channel === box.channel && did.push([JSON.parse(JSON.stringify(message)), to])) };
+    vm.runInNewContext(script, {
+      window: { origin: page, addEventListener: (type, heard) => { hear = heard; } },
+      document: { getElementById: () => ({ contentWindow: frame, focus: () => did.push('frame') }), hasFocus: () => hasFocus },
+      setTimeout: (again) => again(),
+    });
+    const ready = { type: 'postmessage-rpc', channel: 'agy-ext-extension-api', source: 'antigravity-iframe', requestId: 1, rpcPath: '/gemini_coder.agent_ui_toolkit.iframe.ExtensionApi/OnAntigravityReady', payload: {} };
+    return {
+      ask: (from = page) => hear({ data: { type: 'agyFocus' }, origin: from, source: {} }),
+      load: () => hear({ data: ready, origin, source: frame }),
+      did: () => did.splice(0),
+    };
+  };
+  const given = ['frame', [box, origin], 'frame', [box, origin]]; // asked twice, as Google's extension does
+
+  const shown = open();
+  shown.load();
+  assert.deepEqual(shown.did(), [], 'a tab that was not asked leaves the keyboard alone');
+  shown.ask();
+  assert.deepEqual(shown.did(), given);
+  shown.ask('https://example.com');
+  assert.deepEqual(shown.did(), [], 'only the editor asks');
+
+  const fresh = open();
+  fresh.ask();
+  assert.deepEqual(fresh.did(), []);
+  fresh.load();
+  assert.deepEqual(fresh.did(), given);
+
+  const left = open(false);
+  left.ask();
+  left.load();
+  assert.deepEqual(left.did(), []);
 });
 
 test('dedicated tab storage persists onboarding and UI state under one private key and forwards parent-frame replies', async () => {
