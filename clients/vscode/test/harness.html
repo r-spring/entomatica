@@ -17,6 +17,7 @@
 //     looks like #7 Rename the settings page, so the line under the title names it)
 //   ?refine=revision|questions|unchanged|failed (what Refine draft gives, with ?command=0.12.0 or later)
 //   ?newer=0.6.4 (a newer sidebar is installed beside the one this window runs)
+//   ?speech=choose|own|installing|done (Dictate's setup, as a first run offers it, on a sample computer)
 //   ?horizon=1 (the setting Long Horizon is on: its button in the strip and on New task, and a sample
 //     test case for any draft; Queue question and Save local check are answered as saved)
 //   ?command=0.18.0 (#24, #25 and #26 kept in Running by work their turns left running, with the
@@ -296,6 +297,26 @@ const sampleRefine = (message, pick) => {
     mode: handoff ? 'handoff' : 'draft', pick };
 };
 const sent = [];
+// Dictate's setup as the editor would say it. Nothing is downloaded, and Install shows the progress.
+const speechFile = (name, file, from, size) => ({ name, file, from, size });
+const speechSample = {
+  type: 'speechSetup', stage: 'choose', error: '', ready: true, folder: 'D:\\Programs\\Entomatica\\speech', free: 163e9, note: '', now: '', entomatical: true,
+  computer: 'NVIDIA GeForce RTX 4080 SUPER (16 GB), 32 processor threads, 93 GB memory', own: { program: '', model: '', args: '' },
+  setups: [
+    { id: 'parakeet-card', name: 'Parakeet, on your NVIDIA card', about: 'Fast and accurate. English and 24 other European languages.', recommended: true, why: 'your graphics card can run it', download: 1404328333, room: 2733924621,
+      files: [speechFile('Speech programs for NVIDIA cards', 'whisper-bin-win-cuda-12.4.0-x64.zip', 'github.com', 735571214), speechFile('Parakeet model', 'ggml-parakeet-tdt-0.6b-v3-q8_0.bin', 'huggingface.co', 668757119)] },
+    { id: 'whisper-card', name: 'Whisper Turbo, on your NVIDIA card', about: 'Accurate, in about 100 languages.', recommended: false, why: '', download: 1309612409, room: 2639208697, files: [] },
+    { id: 'parakeet-processor', name: 'Parakeet, on the processor', about: 'Accurate, and a much smaller download. English and 24 other European languages.', recommended: false, why: '', download: 424780307, room: 456237587, files: [] },
+    { id: 'whisper-processor', name: 'Whisper Base, on the processor', about: 'The smallest download, for any computer. It makes more mistakes.', recommended: false, why: '', download: 0, room: 0, files: [] },
+  ],
+};
+const speechAnswer = (message) => {
+  const want = query.get('speech');
+  if (message.do === 'look' && want === 'installing') post({ ...speechSample, stage: 'installing', progress: { what: 'Parakeet model', got: 1047e6, total: 1404328333 } });
+  else if (message.do === 'look' && want === 'done') post({ ...speechSample, stage: 'done', engine: 'Local Parakeet', took: 9400 });
+  else if (message.do === 'look' || message.do === 'cancel') post(speechSample);
+  else if (message.do === 'install') post({ ...speechSample, stage: 'installing', progress: { what: 'Starting', got: 0, total: 0 } });
+};
 const post = (message) => window.postMessage(message, '*');
 const screenOf = (id) => ['$ entomatica start ' + id, '', '● Reading src/nav.ts', '  ⎿  214 lines', '● Running the tests that cover it', '  ⎿  2 passed', '', '> '].join('\n');
 window.acquireVsCodeApi = () => {
@@ -305,6 +326,8 @@ window.acquireVsCodeApi = () => {
   return {
     postMessage(message) {
       sent.push(message);
+      if (message.type === 'speechSetup') return speechAnswer(message);
+      if (message.type === 'ready' && query.get('speech')) post({ ...speechSample, ready: false, open: true, first: true });
       if (message.type === 'ready' || message.type === 'refresh' || message.type === 'on' || message.type === 'off' || message.type === 'create') {
         if (message.type === 'off') mode = 'off';
         if (message.type === 'on' || message.type === 'create') mode = 'board';

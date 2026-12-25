@@ -17,6 +17,7 @@ const path = require('path');
 const PAGE = require('./media/board/manifest.js');
 // Dictate: the microphone and the local speech programs.
 const speech = require('./speech.js');
+const { createSpeechSetup } = require('./speech-setup.js');
 // Antigravity's own panel: its local server, a task's conversation and the tab that shows it.
 const agy = require('./antigravity.js');
 // F89: real terminal inside a held running task's open card, from `attach ID --frames`.
@@ -1113,6 +1114,7 @@ class Client {
     this.dictationItem = undefined;
     this.dictatingShown = false; // what entomatica.dictating was last set to
     this.speechRecorder = undefined; // the recorder to run, when not this sidebar's own (a test's)
+    this.speechSetup = createSpeechSetup({ vscode, client: this, splitCommand }); // its screen, and its downloads
     // Antigravity's panel: the host its module is given (this window's own, unless a test gives one),
     // the module made from it, the `entomatica panel ID` this window runs for each task it opened
     // there, the tasks starting now, each conversation's tab, and the timer that asks the hub again.
@@ -6430,6 +6432,8 @@ class Client {
         }
         // A page that opens while this window records is told so. Otherwise it is told nothing more.
         if (this.dictation) this.paintDictation(webview);
+        // Setting up Dictate is part of a profile's first run, once there is a project folder open.
+        if (this.state && ['board', 'empty'].includes(this.state.mode)) this.speechSetup.offer(webview);
         // A refinement that ended while no page was open: the page that asked for it takes it.
         for (const ended of this.refineHeld.splice(0)) webview.postMessage(ended);
         // A draft another open view offers to copy (F229) is said to the page that just opened.
@@ -6632,6 +6636,8 @@ class Client {
       case 'dictateCancel':
         if (this.dictation && this.dictation.owner === webview) this.cancelDictation();
         return undefined;
+      case 'speechSetup':
+        return this.speechSetup.handle(message);
       case 'detail': {
         const sink = [...this.sinks].find((s) => s.webview === webview);
         if (!sink) return undefined;
@@ -7579,6 +7585,12 @@ class Client {
     return speech.speechSettings((key, fallback) => settings.get(key, fallback));
   }
 
+  // Where a pass of a speech program keeps its files until its words are read.
+  speechFolder() {
+    const storage = this.context.globalStorageUri && this.context.globalStorageUri.fsPath;
+    return storage ? path.join(storage, 'speech') : '';
+  }
+
   dictate(webview, target) {
     if (typeof target !== 'string' || !speech.TARGET.test(target)) return undefined;
     const run = this.dictation;
@@ -7594,10 +7606,10 @@ class Client {
     const problem = speech.setupProblem(options);
     if (problem) {
       this.paintDictation();
-      return this.setUpDictation(options.provider === 'off' ? '' : problem);
+      return this.setUpDictation(options.provider === 'off' ? '' : problem, who.owner);
     }
-    const storage = this.context.globalStorageUri && this.context.globalStorageUri.fsPath;
-    if (!storage) return vscode.window.showErrorMessage('Entomatica: Dictate has no private folder for its audio in this editor.');
+    const tempRoot = this.speechFolder();
+    if (!tempRoot) return vscode.window.showErrorMessage('Entomatica: Dictate has no private folder for its audio in this editor.');
     const run = { ...who, state: 'starting', ended: '' };
     this.dictation = run;
     this.paintDictation();
@@ -7617,7 +7629,7 @@ class Client {
             vscode.window.showErrorMessage('Entomatica: ' + text);
           },
         },
-        { recorder: this.speechRecorder || speech.recorderFor(this.folder), tempRoot: path.join(storage, 'speech') },
+        { recorder: this.speechRecorder || speech.recorderFor(this.folder), tempRoot },
       );
     } catch (error) {
       this.dictation = undefined;
@@ -7711,28 +7723,29 @@ class Client {
     item.show();
   }
 
-  // Dictate with nothing set up, or Set Up Dictate: where its programs come from.
-  async setUpDictation(problem = '') {
-    const copy = 'Copy my setup from Entomatical', choose = 'Choose the programs myself';
-    const picked = await vscode.window.showInformationMessage(
-      problem ? 'Dictate cannot record yet.' : 'Set up Dictate',
-      {
-        modal: true,
-        detail:
-          (problem ? `${problem[0].toUpperCase()}${problem.slice(1)}.\n\n` : '') +
-          'Dictate runs a speech program on this computer: Local Whisper (whisper-cli) or Local Parakeet (parakeet-cli). Nothing is sent over the network, and nothing is downloaded or installed.\n\n' +
-          'Copy my setup from Entomatical reads the speech settings you have there and shows them before anything is saved. The programs and models stay where they are: only their paths are copied, and Entomatical\u2019s settings are not changed.',
-      },
-      copy,
-      choose,
-    );
-    if (picked === copy) return this.copySpeechSetup();
-    if (picked === choose) return vscode.commands.executeCommand('workbench.action.openSettings', `@ext:${this.extensionId} speech`);
+  // Dictate with nothing set up, or Set Up Dictate: its setup screen, on the page that asked or, from a
+  // terminal or the Command Palette, in the sidebar.
+  async setUpDictation(problem = '', page) {
+    const message = this.speechSetup.message(problem ? `Dictate cannot record yet: ${problem}.` : '');
+    if (page) return void page.postMessage(message);
+    await vscode.commands.executeCommand(VIEW + '.focus');
+    const [open] = this.sinks;
+    if (open) open.webview.postMessage(message);
+    else this.asked = message;
     return undefined;
   }
 
   // Reads entomatical.speech.* from VS Code's settings file of the default profile, says what it
   // found, and after a yes writes Entomatica's own settings. Nothing of Entomatical's is written.
+  async hasEntomaticalSpeech() {
+    const storage = this.context.globalStorageUri && this.context.globalStorageUri.fsPath;
+    try {
+      return !!speech.entomaticalSpeech(speech.readJsonc(await fs.promises.readFile(speech.defaultSettingsFile(storage), 'utf8'))).values.provider;
+    } catch {
+      return false; // no settings file to copy from
+    }
+  }
+
   async copySpeechSetup() {
     const storage = this.context.globalStorageUri && this.context.globalStorageUri.fsPath;
     const file = storage ? speech.defaultSettingsFile(storage) : '';
@@ -8049,8 +8062,16 @@ function activate(context) {
       if (!parked.ok) return bell.push({ kind: 'error', title: 'Park and sweep failed', detail: String(parked.error || '') });
       return bell.push({ kind: 'info', title: 'Park and sweep completed', detail: `${count} session(s) parked; orphan worktrees scanned.` });
     }),
-    vscode.commands.registerCommand('entomatica.setupLocalSpeech', () => speechWizard.runLocalSpeechWizard && speechWizard.runLocalSpeechWizard(vscode)),
-    vscode.commands.registerCommand('entomatica.parakeetFiles', () => speechWizard.runParakeetFileCommand && speechWizard.runParakeetFileCommand(vscode)),
+    vscode.commands.registerCommand('entomatica.setupLocalSpeech', () => speechWizard.runLocalSpeechWizard({ vscode, config: vscode.workspace.getConfiguration('entomatica.speech') })),
+    vscode.commands.registerCommand('entomatica.parakeetFiles', async () => {
+      const settings = vscode.workspace.getConfiguration('entomatica.speech');
+      const options = speech.speechSettings((key, fallback) => (key === 'provider' ? 'parakeet' : settings.get(key, fallback)));
+      try {
+        return await speechWizard.runParakeetFileCommand({ vscode, options });
+      } catch (error) {
+        return vscode.window.showErrorMessage('Entomatica: ' + reason(error));
+      }
+    }),
   );
   // A task's tab in Antigravity's panel, brought back after a window reload (onWebviewPanel in
   // package.json). An editor that cannot restore tabs simply does not.
@@ -8069,6 +8090,7 @@ function deactivate() {
   const client = current;
   current = undefined;
   if (client && client.cardTerminals) client.cardTerminals.dispose();
+  if (client) client.speechSetup.dispose(); // a download under way is cancelled
   return client ? client.cancelDictation() : undefined;
 }
 

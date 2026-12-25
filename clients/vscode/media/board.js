@@ -215,6 +215,8 @@ window.addEventListener("message", (event) => {
     // Dictate: where this window's recording stands, and words for a box of this page.
     case "dictating": dictationState(m); return;
     case "dictated": dictationWords(m); return;
+    // Dictate's setup (speech-setup.js): what the editor says of this computer, a download and its check.
+    case "speechSetup": BoardSpeechSetup.receive(m); return;
     // Refine draft: a round this page asked for opened its terminal, came back, or gave nothing (refine.js).
     case "refining": case "refined": case "refineFailed": takeRefine(m); return;
     // Whether a line typed into a held session from its card went.

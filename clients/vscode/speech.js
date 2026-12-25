@@ -1,11 +1,13 @@
 'use strict';
 // Dictate: the microphone recorded by a small local program, and the recording transcribed by local
-// Whisper (whisper-cli) or local Parakeet (parakeet-cli). No audio or words leave this computer.
+// Whisper (whisper-cli), local Parakeet (parakeet-cli), or a program of your own. Entomatica sends no
+// audio or words off this computer; what your own program does is its own.
 //
 // Loading a model takes seconds and transcribing takes about one, so the speech program is started
 // when you press Dictate, loads while you speak, and is given the recording on its input when you
-// stop. One program per dictation, ended with it: nothing is left running. The recording is never
-// written to disk; the program's text file is in this extension's private folder until it is read.
+// stop. One program per dictation, ended with it: nothing is left running. The recording is written to
+// disk only for a program of your own that asks for a file ({audio}); that file, and the text file a
+// program writes, are in this extension's private folder until the words are read.
 //
 // Adapted from Robert's own Entomatical (the reference snapshot in this repository, imported from
 // r-spring/entomatical, branch development/entomatica, revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
@@ -30,7 +32,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const ENGINES = { local: 'Local Whisper', parakeet: 'Local Parakeet' };
+const ENGINES = { local: 'Local Whisper', parakeet: 'Local Parakeet', custom: 'Your own program' };
 const SILENCE_MIN = 0.5;
 const SILENCE_MAX = 60;
 // Mean level of 16-bit samples (0-32767) at or above which a 100 ms chunk counts as speech. The
@@ -41,21 +43,24 @@ const MAX_AUDIO_BYTES = 120 * 32000;
 const INITIAL_WAV_CAPACITY = 44 + 128 * 1024;
 const RECORD_LIMIT_MS = 120000;
 const TRANSCRIBE_LIMIT_MS = 120000;
-// The boxes a page may dictate into: its New task prompt, or the line typed into a held session.
-const TARGET = /^(prompt|type:\d{1,9})$/;
+// The boxes a page may dictate into: its New task prompt, the line typed into a held session, or the
+// box to try it in at the end of its setup.
+const TARGET = /^(prompt|setup|type:\d{1,9})$/;
 
 // ---- Settings -----------------------------------------------------------------------------------
 
 // What Dictate is set up with, from entomatica.speech.*: `get(key, fallback)` reads one setting.
 function speechSettings(get) {
   const provider = get('provider', 'off');
-  const engine = provider === 'local' || provider === 'parakeet' ? provider : 'off';
-  const parakeet = engine === 'parakeet';
+  const engine = Object.keys(ENGINES).includes(provider) ? provider : 'off';
+  const [program, model] = { parakeet: ['parakeetPath', 'parakeetModelPath'], custom: ['customPath', 'customModelPath'] }[engine] || ['whisperPath', 'modelPath'];
+  const args = get('customArgs', ['{audio}']);
   const text = (key) => (typeof get(key, '') === 'string' ? get(key, '').trim() : '');
   return {
     provider: engine,
-    executable: text(parakeet ? 'parakeetPath' : 'whisperPath'),
-    modelPath: text(parakeet ? 'parakeetModelPath' : 'modelPath'),
+    executable: text(program),
+    modelPath: text(model),
+    args: Array.isArray(args) ? args : ['{audio}'],
     language: text('language') || 'en',
     silenceSeconds: get('silenceSeconds', 4),
     parakeet: { threads: get('parakeetThreads', 4), useGpu: get('parakeetUseGpu', true), gpuDevice: get('parakeetGpuDevice', 0) },
@@ -76,13 +81,16 @@ function setupProblem(options) {
   if (options.provider === 'off') return 'no speech program is chosen';
   const engine = ENGINES[options.provider];
   const missing = [];
-  for (const [label, value] of [[`${engine}'s program`, options.executable], [`${engine}'s model`, options.modelPath]]) {
+  // A program of your own may need no model file.
+  const model = options.provider === 'custom' && !options.modelPath ? [] : [[`${engine}'s model`, options.modelPath]];
+  for (const [label, value] of [[`${engine}'s program`, options.executable], ...model]) {
     if (!value) missing.push(`${label} is not chosen`);
     else if (!path.isAbsolute(value) || !isFile(value)) missing.push(`${label} was not found at ${value}`);
   }
   if (missing.length) return missing.join(', and ');
   const name = path.basename(options.executable);
   if (options.provider === 'parakeet' && !/^parakeet-cli(\.exe)?$/i.test(name)) return `Local Parakeet runs parakeet-cli, not ${name}`;
+  if (options.provider === 'custom' && !options.args.every((arg) => typeof arg === 'string')) return 'your own program\u2019s arguments must each be text';
   if (options.provider === 'local' && /^parakeet-cli(\.exe)?$/i.test(name)) return 'Local Whisper runs whisper-cli, not parakeet-cli';
   if (!/^(auto|[a-z]{2,3}(-[a-zA-Z]{2,4})?)$/.test(options.language)) return 'the language must be a code such as en, or auto';
   const silence = options.silenceSeconds;
@@ -212,7 +220,11 @@ function writeWavHeader(buffer, pcmLength) {
 
 // `-f -` reads the audio from the program's input, which both programs do only once their model is
 // loaded. `-otxt -of <output>` writes the words to <output>.txt.
-function engineArgs(options, output) {
+function engineArgs(options, output, audio) {
+  if (options.provider === 'custom') {
+    const fill = { '{audio}': audio, '{model}': options.modelPath, '{output}': output };
+    return options.args.map((arg) => arg.replace(/\{(audio|model|output)\}/g, (name) => fill[name]));
+  }
   const out = ['-otxt', '-of', output, '-f', '-'];
   if (options.provider === 'parakeet') {
     const p = options.parakeet;
@@ -221,8 +233,11 @@ function engineArgs(options, output) {
   return ['-m', options.modelPath, '-l', options.language || 'en', '-nt', ...out];
 }
 
-const engineFailure = (options) =>
-  options.provider === 'parakeet'
+// Your own program says what went wrong in its own words: the last line of its error output.
+const engineFailure = (options, stderr = '') =>
+  options.provider === 'custom'
+    ? `Your own dictation program could not transcribe${stderr.trim() ? ': ' + stderr.trim().split(/\r?\n/).pop().slice(0, 200) : ''}. Check it and its arguments in Set Up Dictate.`
+    : options.provider === 'parakeet'
     ? 'Local Parakeet could not transcribe. Check parakeet-cli, its model and its GPU settings in Settings.'
     : 'Local Whisper could not transcribe. Check whisper-cli, its model and the language in Settings.';
 
@@ -232,50 +247,60 @@ const REPORT_DONE = /^\w+_print_timings:\s+total time/m;
 const KEPT_OUTPUT = 4 * 1024 * 1024;
 
 // The speech program for one dictation, started now so that its model loads meanwhile, never through a
-// shell. transcribe(wav) gives it the audio and answers with its words; stop() ends it. `onEarlyEnd` is
-// called if it ends before it was given anything. `closed` settles once it has ended and its folder is
+// shell. transcribe(wav) gives it the audio and answers with its words; stop() ends it. A program of
+// your own that wants the audio as a file is started once there is one. `onEarlyEnd(message)` is called
+// if it ends before it was given anything. `closed` settles once it has ended and its folder is
 // gone. A line starting `error:` on its error output is a failure: parakeet-cli can say one and still
 // end with 0, as the original found. Its output holds your words, which may start that way, so it is
 // not read for errors.
 function startEngine(options, tempRoot, onEarlyEnd) {
   fs.mkdirSync(tempRoot, { recursive: true });
   const dir = fs.mkdtempSync(path.join(tempRoot, 'speech-')), output = path.join(dir, 'transcript');
-  let child;
-  try {
-    child = cp.spawn(options.executable, engineArgs(options, output), { env: speechEnv(options.executable), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-  } catch (error) {
-    fs.rmSync(dir, { recursive: true, force: true });
-    throw error;
-  }
-  // Someone is waiting for it, so on a busy computer it goes a little ahead of other programs: measured
-  // with every core busy, its model was ready about a second sooner of thirteen.
-  try {
-    if (child.pid) os.setPriority(child.pid, os.constants.priority.PRIORITY_ABOVE_NORMAL);
-  } catch {
-    // Not allowed (Linux asks for a privilege), or it has already ended: it runs as any other program.
-  }
-  let stdout = '', stderr = '', code, problem, sent = false, stopped = false, reported, release;
+  const audio = options.provider === 'custom' && options.args.some((arg) => typeof arg === 'string' && arg.includes('{audio}')) ? path.join(dir, 'audio.wav') : '';
+  let child, tracked, stdout = '', stderr = '', code, problem, sent = false, stopped = false, reported, release, gone;
   const finished = new Promise((resolve) => (reported = resolve)); // its report is done, or it has ended
-  const released = new Promise((resolve) => (release = resolve)); // its text file is no longer needed
-  child.once('error', (error) => (problem = error));
-  child.once('close', (value) => (code = value));
-  // It ended before it read the audio: how it ended says why.
-  child.stdin.on('error', () => {});
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stdout.on('data', (text) => (stdout = (stdout + text).slice(-KEPT_OUTPUT)));
-  child.stderr.on('data', (text) => {
-    stderr = (stderr + text).slice(-65536);
-    if (sent && REPORT_DONE.test(stderr)) reported();
-  });
-  const tracked = trackChild(child);
-  void tracked.closed.then(() => {
-    reported();
-    if (sent || stopped) return;
-    release();
-    onEarlyEnd();
-  });
-  const closed = Promise.all([tracked.closed, released]).then(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {}));
+  const released = new Promise((resolve) => (release = resolve)); // its files are no longer needed
+  const ended = new Promise((resolve) => (gone = resolve));
+  const closed = Promise.all([ended, released]).then(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {}));
+  const launch = () => {
+    child = cp.spawn(options.executable, engineArgs(options, output, audio), { env: speechEnv(options.executable), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    // Someone is waiting for it, so on a busy computer it goes a little ahead of other programs: measured
+    // with every core busy, its model was ready about a second sooner of thirteen.
+    try {
+      if (child.pid) os.setPriority(child.pid, os.constants.priority.PRIORITY_ABOVE_NORMAL);
+    } catch {
+      // Not allowed (Linux asks for a privilege), or it has already ended: it runs as any other program.
+    }
+    child.once('error', (error) => (problem = error));
+    child.once('close', (value) => (code = value));
+    // It ended before it read the audio: how it ended says why.
+    child.stdin.on('error', () => {});
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (text) => (stdout = (stdout + text).slice(-KEPT_OUTPUT)));
+    child.stderr.on('data', (text) => {
+      stderr = (stderr + text).slice(-65536);
+      if (sent && options.provider !== 'custom' && REPORT_DONE.test(stderr)) reported();
+    });
+    tracked = trackChild(child);
+    void tracked.closed.then(() => {
+      gone();
+      reported();
+      if (sent || stopped) return;
+      release();
+      onEarlyEnd(engineFailure(options, stderr));
+    });
+  };
+  // Ends it, or says it has ended when it was never started.
+  const terminate = () => (tracked ? tracked.terminate() : gone());
+  if (!audio) {
+    try {
+      launch();
+    } catch (error) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      throw error;
+    }
+  }
   return {
     closed,
     // The time limit runs from here, not from the start: it may have waited through a long recording.
@@ -284,30 +309,56 @@ function startEngine(options, tempRoot, onEarlyEnd) {
       let late = false;
       const timer = setTimeout(() => {
         late = true;
-        tracked.terminate();
+        terminate();
       }, limitMs);
       try {
-        child.stdin.end(wav);
+        if (audio) {
+          await fs.promises.writeFile(audio, wav, { mode: 0o600 });
+          if (stopped) return '';
+          launch();
+        }
+        child.stdin.end(audio ? undefined : wav);
         await finished;
         if (late) throw new Error('Transcription took too long. Try a shorter recording or a smaller model.');
-        if (/^error:/m.test(stderr)) throw new Error(engineFailure(options));
+        if (options.provider !== 'custom' && /^error:/m.test(stderr)) throw new Error(engineFailure(options, stderr));
         const written = await fs.promises.readFile(output + '.txt', 'utf8').then((text) => text.replace(/\s+/g, ' ').trim(), () => '');
         if (written) return written;
-        await tracked.closed;
-        if (problem || code !== 0) throw new Error(engineFailure(options));
+        await ended;
+        if (problem || code !== 0) throw new Error(engineFailure(options, problem ? problem.message : stderr));
         return transcriptOf(stdout);
       } finally {
         clearTimeout(timer);
-        tracked.terminate();
+        terminate();
         release();
       }
     },
     stop() {
       stopped = true;
       release();
-      tracked.terminate();
+      terminate();
     },
   };
+}
+
+// Whether these settings work: the program is started, given a second of quiet, and must end well.
+// No microphone is opened. Answers with the milliseconds it took, loading the model included.
+async function check(options, tempRoot, signal) {
+  const problem = setupProblem(options);
+  if (problem) throw new Error(problem);
+  const wav = Buffer.alloc(44 + 32000), started = Date.now();
+  writeWavHeader(wav, 32000);
+  const engine = startEngine(options, tempRoot, () => {});
+  const stop = () => engine.stop();
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    await engine.transcribe(wav);
+    if (signal.aborted) throw new Error('Cancelled');
+    return Date.now() - started;
+  } finally {
+    signal.removeEventListener('abort', stop);
+    engine.stop();
+    await engine.closed;
+  }
 }
 
 function silenceTracker(seconds) {
@@ -368,7 +419,7 @@ function record(options, on, { recorder, tempRoot }) {
     return closed;
   };
   try {
-    engine = startEngine(options, tempRoot, () => fail(engineFailure(options)));
+    engine = startEngine(options, tempRoot, fail);
   } catch (error) {
     cancel();
     throw error;
@@ -507,4 +558,4 @@ function entomaticalSpeech(settings) {
   return { values, notes };
 }
 
-module.exports = { ENGINES, TARGET, speechSettings, setupProblem, speechEnv, recorderFor, trackChild, transcriptOf, record, defaultSettingsFile, readJsonc, entomaticalSpeech };
+module.exports = { ENGINES, TARGET, speechSettings, setupProblem, speechEnv, recorderFor, trackChild, transcriptOf, record, check, defaultSettingsFile, readJsonc, entomaticalSpeech };

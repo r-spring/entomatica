@@ -1636,6 +1636,7 @@ let dictationNow = { state: "", target: "", elsewhere: false }; // this window's
 let dictating = null; // { target, before, at }: where this page's words go
 function dictationBox(target) {
   if (target === "prompt") return boardUi.compose && promptBox.isConnected ? promptBox : null;
+  if (target === "setup") return BoardSpeechSetup.box();
   const m = /^type:(\d+)$/.exec(target);
   return m ? document.querySelector(`input.type-line[data-focus-key="type:${m[1]}"]`) : null;
 }
@@ -1649,7 +1650,7 @@ function dictateButton(target, kind) {
 function paintDictateButton(b) {
   const now = dictationNow, mine = !!now.state && now.target === b.dataset.dictate, busy = !!now.state && !mine;
   const [iconName, text, title] = !mine
-    ? ["mic", "Dictate", busy ? "A recording is running for another box. Stop it first." : "Speak, and your words go in this box where the caret is. A speech program on this computer writes them; nothing is sent anywhere."]
+    ? ["mic", "Dictate", busy ? "A recording is running for another box. Stop it first." : "Speak, and your words go in this box where the caret is. A speech program on this computer writes them."]
     : now.state === "recording" ? ["stop", "Stop", "Stop and put your words here"]
     : now.state === "starting" ? ["mic", "Starting\u2026", "Starting the microphone\u2026"]
     : ["spin", "Finishing\u2026", "Finishing dictation\u2026"];

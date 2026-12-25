@@ -1019,7 +1019,7 @@ test('the board is pushed to the page, and the look and the pins go back through
   assert.match(page.webview.html, /default-src 'none'; style-src test: 'nonce-[^']+'; script-src 'nonce-[^']+';/);
 
   // A page that opens is told everything at once, and nothing was ever read by asking for a list.
-  assert.deepEqual(page.posted.map((m) => m.type), ['state', 'notifications', 'planPresets', 'board', 'events', 'prefs', 'look', 'accounts']);
+  assert.deepEqual(page.posted.map((m) => m.type), ['state', 'notifications', 'planPresets', 'board', 'events', 'prefs', 'look', 'accounts', 'speechSetup']);
   assert.equal(page.last('state').state.mode, 'board');
   assert.equal(page.last('state').state.pushed, true);
   assert.deepEqual(s.fake.sent('list'), []);
@@ -2246,10 +2246,18 @@ test('Dictate records only on a press and sends its words only to the box that a
   const ended = (child) => child.exitCode !== null || child.signalCode !== null;
   const a = pageOf(), b = pageOf();
 
-  // Nothing set up: the setting up is asked, and nothing is started.
+  // Nothing set up: the first page to open is offered the setup, the other is not.
+  const setups = (page) => page.posted.filter((m) => m.type === 'speechSetup' && m.open);
+  await a.tell({ type: 'ready' });
+  await b.tell({ type: 'ready' });
+  assert.deepEqual([setups(a).length, setups(b).length], [1, 0]);
+  assert.equal(setups(a)[0].first, true);
+
+  // Dictate with nothing set up opens the setup on that page, and nothing is started.
   await a.tell({ type: 'dictate', target: 'prompt' });
   assert.equal(recorders.length, 0, 'nothing set up: no recorder');
-  assert.deepEqual(s.shown.asked.pop().buttons, ['Copy my setup from Entomatical', 'Choose the programs myself']);
+  assert.equal(setups(a).length, 2);
+  assert.equal(setups(a)[1].first, false);
   assert.equal(client.dictation, undefined);
 
   const programs = path.join(scratch, 'speech-programs');
