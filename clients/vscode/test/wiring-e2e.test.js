@@ -789,7 +789,7 @@ test('Wave 8A settings exist in package.json and syncPolicyPrefs sends only chan
   assert.equal(props['entomatica.models.strict'].type, 'boolean');
   assert.equal(props['entomatica.models.strict'].default, false);
   assert.equal(props['entomatica.delegation.autoOnSubcard'].type, 'boolean');
-  assert.equal(props['entomatica.delegation.autoOnSubcard'].default, false);
+  assert.equal(props['entomatica.delegation.autoOnSubcard'].default, true);
   assert.equal(props['entomatica.checks.timeoutSeconds'].type, 'integer');
   assert.equal(props['entomatica.checks.timeoutSeconds'].default, 0);
   assert.equal(props['entomatica.checks.timeoutSeconds'].minimum, 0);
@@ -818,6 +818,7 @@ test('Wave 8A settings exist in package.json and syncPolicyPrefs sends only chan
     await client.syncPolicyPrefs();
     assert.deepEqual(calls, [
       ['pref', 'ui.strict_models', '--value', '1'],
+      ['pref', 'ui.auto_delegate', '--value', '0'],
       ['pref', 'ui.check_timeout_secs', '--value', '120'],
     ]);
 

@@ -549,7 +549,7 @@ pub fn ticket(db: &mut Board, id: u32) -> Result<u8> {
         _ => "Antigravity's",
     };
     println!(
-        "Task #{id} is waiting for an editor to open it in {panel} panel. Take it back with  entomatica requeue {id}"
+        "Task #{id} is waiting for an editor to open it in {panel} panel. If none does within two minutes it returns to Queued. To return it now:  entomatica requeue {id}"
     );
     Ok(0)
 }
