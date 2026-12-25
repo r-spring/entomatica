@@ -8,7 +8,7 @@
 //   4. Pinned Decision Bar (surfaces needs-input / limited / interrupted cards with exact question + inline actions)
 //   5. Mission Pods (groups parent + cross-provider subtasks into one collapsible pod with segmented progress)
 (function (root) {
-  const EFFORT_LEVELS = { low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
+  const EFFORT_LEVELS = { none: 0, minimal: 1, low: 1, medium: 2, high: 3, xhigh: 4, max: 5, ultra: 5, persistent: 5 };
   const VALID_PROVIDERS = new Set(["claude", "codex", "grok", "antigravity", ""]);
   const VALID_PERMS = new Set(["ask", "edits", "auto", "plan", "bypass", ""]);
   const VALID_PLACES = new Set(["terminal", "held", "panel", ""]);
@@ -38,7 +38,7 @@
     const provider = typeof raw.provider === "string" && VALID_PROVIDERS.has(raw.provider.trim()) ? raw.provider.trim() : "";
     const model = typeof raw.model === "string" ? raw.model.trim().slice(0, 80) : "";
     const effortRaw = typeof raw.effort === "string" ? raw.effort.trim().toLowerCase() : "";
-    const effort = EFFORT_LEVELS[effortRaw] ? effortRaw : "";
+    const effort = Object.hasOwn(EFFORT_LEVELS, effortRaw) ? effortRaw : "";
     const permRaw = typeof raw.permission === "string" ? raw.permission.trim().toLowerCase() : "";
     const permission = VALID_PERMS.has(permRaw) ? permRaw : "";
     const placeRaw = typeof raw.place === "string" ? raw.place.trim().toLowerCase() : "";
@@ -123,17 +123,20 @@
 
   function effortMeterEl(effort, provider) {
     const lvl = effortLevel(effort);
-    const label = lvl
-      ? `Reasoning effort: ${EFFORT_NAMES[effort] || effort} (${lvl}/5). Higher effort spends more thinking time and usage.`
+    const label = effort
+      ? `Reasoning effort: ${effortName(provider, effort)}${lvl ? ` (${lvl}/5)` : ""}. Higher effort spends more thinking time and usage.`
       : "Reasoning effort: provider default.";
     const wrap = el("span", { className: "cd-effort", title: label, ariaLabel: label, data: { provider: provider || "none" } });
     for (let i = 1; i <= 5; i++) wrap.append(el("i", { className: i <= lvl ? "on" : "" }));
     return wrap;
   }
 
-  function permBadgeEl(permission) {
+  // The agent's own name for the permission, with what it does as the tooltip.
+  function permBadgeEl(permission, provider) {
     const p = permPosture(permission);
     if (p === "default") return null;
+    const about = permissionAbout(provider, p);
+    if (about) return el("span", { className: `cd-perm ${p}`, title: `${permissionName(provider, p)}: ${about}` }, p === "bypass" ? icon("shield") : null, permissionName(provider, p));
     if (p === "bypass") return el("span", { className: "cd-perm bypass", title: "Bypass permissions: runs tools and edits files without asking for approval." }, icon("shield"), "Bypass");
     if (p === "plan") return el("span", { className: "cd-perm plan", title: "Plan only: reads files and proposes a plan without modifying code." }, "Plan");
     const words = { ask: "Ask", edits: "Edits", auto: "Auto" };
@@ -147,7 +150,7 @@
 
   function recipeMeta(r) {
     const prov = r.provider ? (PROVIDER_NAMES[r.provider] || r.provider) : "Terminal";
-    const parts = [prov.toLowerCase() === r.name.toLowerCase() ? "" : prov, r.model, r.effort && (EFFORT_NAMES[r.effort] || r.effort), r.permission === "plan" ? "Plan" : r.permission === "bypass" ? "Bypass" : ""].filter(Boolean);
+    const parts = [prov.toLowerCase() === r.name.toLowerCase() ? "" : prov, r.model, r.effort && effortName(r.provider, r.effort), r.permission === "plan" || r.permission === "bypass" ? permissionName(r.provider, r.permission) : ""].filter(Boolean);
     return parts.join(" · ");
   }
 
@@ -341,7 +344,7 @@
             el("button", { type: "button", className: "tt", textContent: t.title, title: `#${t.n}: ${t.title}`, data: { open: "1", id: t.id } }),
             el("span", { className: "cd-dot" }),
             effortMeterEl(t.effort, key),
-            permBadgeEl(t.permission)),
+            permBadgeEl(t.permission, t.provider)),
           el("p", { className: "cd-dec-q", textContent: q, title: q })),
         el("div", { className: "cd-dec-acts" }, ...quick));
     });
@@ -372,7 +375,7 @@
       el("div", { className: "cd-meta" },
         el("span", { className: "cd-agent" }, el("span", { className: "cd-dot" }), providerLabel(t), modelName(t) ? ` · ${modelName(t)}` : ""),
         effortMeterEl(t.effort, key),
-        permBadgeEl(t.permission),
+        permBadgeEl(t.permission, t.provider),
         t.account ? el("span", { textContent: t.account }) : null,
         t.isolated ? el("span", { textContent: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." }) : null),
       line.text ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null,
@@ -448,7 +451,7 @@
       el("div", { className: "cd-meta" },
         el("span", { className: "cd-agent" }, el("span", { className: "cd-dot" }), providerLabel(t), modelName(t) ? ` · ${modelName(t)}` : ""),
         effortMeterEl(t.effort, key),
-        permBadgeEl(t.permission),
+        permBadgeEl(t.permission, t.provider),
         t.account ? el("span", { textContent: t.account }) : null),
       line.text ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null,
       el("div", { className: "cd-pod-bar" }, track, toggleBtn),

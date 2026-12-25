@@ -533,7 +533,7 @@ test('Model picker always stays a dropdown with fallback Claude choices and Refr
   assert.match(cardSrc, /const label = t\.runs >= 1 \? "Resume" : "Start again";/);
   assert.match(cardSrc, /const returnToQueue = \(\) => taskAction\(t, "Return to queue", "requeue"/);
   assert.match(cardSrc, /if \(t\.provider === "claude" && t\.place === "panel"\) main\.push\(taskAction\(t, "Open panel", "start"/);
-  assert.match(cardSrc, /providerBox\.addEventListener\("change", \(\) => \{ modelBox\.value = ""; effortBox\.value = ""; rememberDraft\(\); syncComposer\(\); \}\);/);
+  assert.match(cardSrc, /providerBox\.addEventListener\("change", \(\) => \{ modelPicker\.agentPicked\(\); permissionPicker\.agentPicked\(\); \}\);/);
 
   // Exercise modelMenu directly in a lightweight DOM stub.
   const menuBlock = cardSrc.match(/^const OTHER_MODEL =[\s\S]*?^function modelMenu[\s\S]*?^\}/m);
@@ -583,9 +583,15 @@ test('Model picker always stays a dropdown with fallback Claude choices and Refr
     button: (label, onclick) => ({ tag: 'button', label, onclick }),
     Event: function Event(type) { this.type = type; },
   });
-  const modelMenu = vm.runInContext(`${menuBlock[0]}\nmodelMenu;`, ctx, { filename: 'model-menu.js' });
+  // Each agent's own names for its efforts come from agent-settings.js, loaded before card.js.
+  const settingsSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'agent-settings.js'), 'utf8');
+  const modelMenu = vm.runInContext(`${settingsSrc}\n${menuBlock[0]}\nmodelMenu;`, ctx, { filename: 'model-menu.js' });
   const menu = modelMenu(() => currentProvider, input, effort);
   menu.sync();
+
+  // Showing an agent asks for its models once, with no click.
+  menu.sync();
+  assert.deepEqual(sent.splice(0), [{ type: 'modelsWanted', provider: 'claude' }]);
 
   // Even before Claude models are synced, dropdown stays visible (never bare text input) with standard Claude models + Fetch + Custom.
   assert.equal(menu.pick.hidden, false);
@@ -601,9 +607,17 @@ test('Model picker always stays a dropdown with fallback Claude choices and Refr
   assert.deepEqual(sent.at(-1), { type: 'modelsSync', provider: 'claude' });
   assert.equal(menu.pick.value, '');
 
-  // Switching to unsynced Codex STILL renders the dropdown (not a bare type-in box).
+  // Switching to unsynced Codex STILL renders the dropdown (not a bare type-in box), and takes
+  // neither the model nor the effort picked for Claude with it.
+  menu.pick.value = 'opus';
+  menu.pick.dispatchEvent({ type: 'change' });
+  effort.value = 'max';
+  assert.equal(input.value, 'opus');
   currentProvider = 'codex';
-  menu.sync();
+  menu.agentPicked();
+  assert.deepEqual([input.value, effort.value, menu.pick.value], ['', '', '']);
+  assert.deepEqual(sent.at(-1), { type: 'modelsWanted', provider: 'codex' });
+  assert.ok(!menu.pick.options.some((o) => o.value === 'opus'));
   assert.equal(menu.pick.hidden, false);
   assert.equal(input.hidden, true);
   assert.ok(menu.pick.options.some((o) => o.value === '\u0001sync'));

@@ -223,6 +223,13 @@ const samplePrompts = [
   { id: 'old-plan', name: 'Old plan', description: 'Switched off', prompt: 'Plan {{subject}}.', enabled: false, context: 'none' },
 ];
 const sampleChoice = (value, id, label, efforts, extra) => ({ value, id, label, efforts, default: false, hidden: false, ...extra });
+// What each agent calls its own permissions and efforts, as `entomatica models --json` says them.
+const sampleOwn = {
+  claude: { efforts: ["low", "medium", "high", "xhigh", "max"], effortNames: { xhigh: "Extra high" }, panelPermission: true, permissions: [{"about": "Asks before edits and most commands", "label": "Manual", "value": "ask"}, {"about": "Edits and deletes project files without asking", "label": "Accept edits", "value": "edits"}, {"about": "Explores and presents a plan before editing", "label": "Plan", "value": "plan"}, {"about": "Runs what it judges lower-risk, blocks the rest, rarely asks", "label": "Auto", "value": "auto"}, {"about": "Runs even dangerous commands without asking", "label": "Bypass permissions", "value": "bypass"}] },
+  codex: { efforts: ["low", "medium", "high", "xhigh", "max", "ultra"], effortNames: { xhigh: "Extra High" }, panelPermission: true, permissions: [{"about": "Reads files, and asks before it changes anything", "label": "Read only", "value": "ask"}, {"about": "Works in its folder, and asks to edit external files and use the internet", "label": "Ask for approval", "value": "edits"}, {"about": "Works in its folder. Codex reviews approvals itself, and only asks for actions detected as potentially unsafe", "label": "Approve for me", "value": "auto"}, {"about": "Unrestricted access to the internet and any file on your computer", "label": "Full access", "value": "bypass"}] },
+  grok: { efforts: ["low", "medium", "high", "xhigh"], effortNames: { xhigh: "Extra High" }, panelPermission: false, permissions: [{"about": "Asks before each edit and command. Reading runs without asking", "label": "Ask", "value": "ask"}, {"about": "Edits files without asking, and asks before commands", "label": "Accept edits", "value": "edits"}, {"about": "Plans first, and edits only its plan file", "label": "Plan", "value": "plan"}, {"about": "Runs work its safety check allows. Other calls are blocked or brought to you", "label": "Auto-review", "value": "auto"}, {"about": "Runs tool calls without asking", "label": "Always-approve", "value": "bypass"}] },
+  antigravity: { efforts: ["low", "medium", "high", "xhigh"], effortNames: { xhigh: "XHigh" }, panelPermission: false, permissions: [{"about": "Approves file edits, and asks before commands", "label": "Accept edits", "value": "edits"}, {"about": "Researches and plans without making changes", "label": "Plan", "value": "plan"}, {"about": "Approves edits and safe commands, and asks before irreversible actions", "label": "Auto", "value": "auto"}, {"about": "Approves every tool request without asking", "label": "Skip permissions", "value": "bypass"}] },
+};
 let sampleModels = {
   claude: { at: now - 7200, choices: [sampleChoice('fable', 'claude-fable-5-2', 'Fable', ['low', 'medium', 'high', 'max']), sampleChoice('opus', 'claude-opus-5-5', 'Opus', ['low', 'medium', 'high', 'xhigh', 'max'], { default: true }),
     sampleChoice('sonnet', 'claude-sonnet-5-5', 'Sonnet', ['low', 'medium', 'high']), sampleChoice('haiku', 'claude-haiku-5-5', 'Haiku', [], { hidden: true })] },
@@ -297,6 +304,7 @@ const sampleRefine = (message, pick) => {
 };
 const sent = [];
 const post = (message) => window.postMessage(message, '*');
+const ownModels = () => Object.fromEntries(Object.keys(sampleOwn).map((p) => [p, { at: 0, choices: [], ...sampleOwn[p], ...sampleModels[p] }]));
 const screenOf = (id) => ['$ entomatica start ' + id, '', '● Reading src/nav.ts', '  ⎿  214 lines', '● Running the tests that cover it', '  ⎿  2 passed', '', '> '].join('\n');
 window.acquireVsCodeApi = () => {
   let kept;
@@ -316,7 +324,7 @@ window.acquireVsCodeApi = () => {
         post({ type: 'prefs', prefs });
         post({ type: 'look', look });
         post({ type: 'accounts', accounts });
-        if (sampleHanding) { post({ type: 'prompts', prompts: samplePrompts }); post({ type: 'models', providers: sampleModels }); }
+        if (sampleHanding) { post({ type: 'prompts', prompts: samplePrompts }); post({ type: 'models', providers: ownModels() }); }
         if (sampleSignIns) { post({ type: 'limits', limits: sampleLimits }); post({ type: 'usage', usage: sampleUsage }); }
       }
       // As if every sign-in's own program was asked again, which takes a moment.
@@ -342,10 +350,18 @@ window.acquireVsCodeApi = () => {
           text: p.prompt.replace('{{subject}}', subject) + '\n\nRelated tasks:\n- #7 Rename the settings page (review)\n- #13 List every renamed link (review)',
           parts: [{ label: 'Your words', guess: '' }, { label: '#7 Rename the settings page', guess: 'related' }, { label: '#13 List every renamed link', guess: 'related' }] });
       }
-      // As if Grok's own program listed its models after a yes.
-      if (message.type === 'modelsSync') {
-        sampleModels = { ...sampleModels, [message.provider]: { at: Math.floor(Date.now() / 1000), choices: [sampleChoice('grok-4.7', 'grok-4.7', 'Grok 4.7', ['low', 'high'], { default: true })] } };
-        post({ type: 'models', providers: sampleModels });
+      // As if the agent's own program listed its models: when Refresh is pressed, or when the form
+      // shows an agent with no list kept. The form says it is being asked for a moment first.
+      if (message.type === 'modelsSync' || (message.type === 'modelsWanted' && !sampleModels[message.provider]?.choices.length)) {
+        const asked = message.provider === 'all' ? Object.keys(sampleModels) : [message.provider], listed = {
+          grok: [sampleChoice('grok-4.7', 'grok-4.7', 'Grok 4.7', ['low', 'medium', 'high', 'xhigh'], { default: true, defaultEffort: 'high' }), sampleChoice('grok-4.5', 'grok-4.5', 'Grok 4.5', ['low', 'medium', 'high'], { defaultEffort: 'high' })],
+          antigravity: [sampleChoice('gemini-4-neon', 'gemini-4-neon', 'Gemini Neon', ['low', 'medium', 'high', 'xhigh']), sampleChoice('gemini-pro-orchestrator', 'gemini-pro-orchestrator', 'Orchestrator (Carbon)', [])],
+        };
+        post({ type: 'models', providers: ownModels(), asking: asked });
+        asked.forEach((p, i) => setTimeout(() => {
+          sampleModels = { ...sampleModels, [p]: { at: Math.floor(Date.now() / 1000), choices: listed[p] || sampleModels[p].choices } };
+          post({ type: 'models', providers: ownModels(), asking: asked.slice(i + 1) });
+        }, 700 * (i + 1)));
       }
       // As if the command read the days from what this computer kept (0.16.0).
       if (message.type === 'usageDaily' && sampleScheduling) setTimeout(() => post({ type: 'daily', daily: sampleDaily, error: '' }), 300);

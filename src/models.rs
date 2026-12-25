@@ -11,15 +11,19 @@
 //! numbers, which id a short name runs, and the labels. What differs:
 //!
 //! - The names are read without a pattern library.
-//! - Nothing is asked in the background or on a timer, and only the user can ask.
+//! - Nothing is asked on a timer, and a session cannot ask. The VS Code sidebar asks when a form
+//!   shows a provider whose list is missing or a day old, and says so there.
 //! - One list is kept for a provider, not one for each sign-in.
 //! - A model that is not on the kept list is passed on with a note. The original refused to
-//!   start. No list here has yet been compared with a real program's, and a list read wrongly
-//!   would then stop every start.
+//!   start, and a list read wrongly would then stop every start. The four readers were compared
+//!   with what the real programs answer on 2026-12-24.
 //! - Asked with no account named, a program answers with the environment as it is, as a task
 //!   with no account runs. The original always took Claude's keys and folder out of it.
 //! - With no list kept, a name goes to the provider as it was typed. The original had Claude's
 //!   four ids built in.
+//! - Codex's models have the names Codex shows, and Grok's names and efforts come from the list
+//!   Grok's program keeps in its own folder, since `grok models` prints neither.
+//! - A report says each provider's permissions and efforts too, in that provider's own names.
 use crate::board::{Board, Task};
 use crate::home;
 use crate::program;
@@ -37,6 +41,8 @@ use std::time::{Duration, Instant};
 
 const CLAUDE_FAMILIES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+// Every effort a provider has been seen to list, least first.
+const EVERY_EFFORT: [&str; 9] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 const WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
@@ -46,6 +52,9 @@ pub struct Model {
     pub label: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<String>,
+    /// The effort the provider starts this model at, when it says.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_effort: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -462,6 +471,73 @@ pub fn read_grok(text: &str) -> Vec<Model> {
     models
 }
 
+/// Give Grok's models the names and the efforts in the list its program keeps
+/// (`models_cache.json`, in its own folder). A model that is not in it stays as it is.
+pub fn detail_grok(models: &mut [Model], cache: &Value) {
+    for model in models {
+        let info = &cache["models"][&model.id]["info"];
+        if let Some(name) = info["name"].as_str().map(str::trim).filter(|name| !name.is_empty()) {
+            model.label = name.to_owned();
+        }
+        let levels = info["reasoning_efforts"].as_array().map(Vec::as_slice).unwrap_or_default();
+        model.efforts = levels.iter().filter_map(|e| e["value"].as_str()).filter(|e| !e.is_empty()).map(str::to_owned).collect();
+        in_order(&mut model.efforts);
+        model.default_effort = levels
+            .iter()
+            .find(|e| e["default"] == true)
+            .and_then(|e| e["value"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+    }
+}
+
+// Grok's own folder, as the sign-in asked has it.
+fn grok_cache(account: &str) -> Option<Value> {
+    let named = provider::sign_in_env("grok", account).ok()?.0.into_iter().find(|(name, _)| name == "GROK_HOME").map(|(_, dir)| dir.into());
+    let own = || std::env::var_os("GROK_HOME").filter(|dir| !dir.is_empty() && account.is_empty()).map(std::path::PathBuf::from);
+    let folder = named.or_else(own).or_else(|| Some(home::user().ok()?.join(".grok")))?;
+    serde_json::from_slice(&fs::read(folder.join("models_cache.json")).ok()?).ok()
+}
+
+// Least effort first. One that is not known here goes last.
+fn in_order(efforts: &mut [String]) {
+    efforts.sort_by_key(|effort| EVERY_EFFORT.iter().position(|known| known == effort).unwrap_or(EVERY_EFFORT.len()));
+}
+
+/// A provider's own name for an effort.
+pub fn effort_name(provider: &str, effort: &str) -> String {
+    match (provider, effort) {
+        ("claude", "xhigh") => "Extra high".to_owned(),
+        ("antigravity", "xhigh") => "XHigh".to_owned(),
+        (_, "xhigh") => "Extra High".to_owned(),
+        _ => family_label(effort),
+    }
+}
+
+/// The efforts to offer when no model is named: every one the provider's models were listed with,
+/// or, with no such list, what its program takes.
+fn efforts_of(provider: &str, listed: &Listed) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for choice in choices(provider, listed) {
+        for effort in choice["efforts"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if !all.iter().any(|known| known == effort) {
+                all.push(effort.to_owned());
+            }
+        }
+    }
+    if all.is_empty() {
+        let known: &[&str] = match provider {
+            "codex" => &["low", "medium", "high", "xhigh", "max", "ultra"],
+            "grok" => &["low", "medium", "high", "xhigh"],
+            "antigravity" => &["none", "low", "medium", "high", "xhigh", "max"],
+            _ => &EFFORTS,
+        };
+        all = known.iter().map(|effort| (*effort).to_owned()).collect();
+    }
+    in_order(&mut all);
+    all
+}
+
 /// The `models` of Claude Code's answer to `initialize`: each row's `resolvedModel`, or else its
 /// `value`, when that is one model's own id.
 pub fn read_claude(rows: &Value) -> Vec<Model> {
@@ -500,12 +576,10 @@ pub fn read_codex(rows: &[Value]) -> Vec<Model> {
         .iter()
         .filter_map(|row| {
             let id = row["model"].as_str()?.to_owned();
-            let shown = row["displayName"]
-                .as_str()
-                .map(str::trim)
-                .filter(|name| !name.is_empty());
+            let shown = row["displayName"].as_str().map(str::trim).filter(|name| !name.is_empty());
             Some(Model {
                 label: shown.map_or_else(|| label("codex", &id), str::to_owned),
+                default_effort: row["defaultReasoningEffort"].as_str().unwrap_or_default().to_owned(),
                 efforts: row["supportedReasoningEfforts"]
                     .as_array()
                     .map(|all| {
@@ -649,7 +723,13 @@ impl Drop for Talk {
 /// Ask a provider's own program which models it has. No prompt is sent and no model is called.
 pub fn ask(provider: &str, account: &str) -> Result<Vec<Model>> {
     let models = match provider {
-        "grok" => read_grok(&Talk::start(provider, &["models"], account)?.all()?),
+        "grok" => {
+            let mut models = read_grok(&Talk::start(provider, &["models"], account)?.all()?);
+            if let Some(cache) = grok_cache(account) {
+                detail_grok(&mut models, &cache);
+            }
+            models
+        }
         "antigravity" => read_agy(&Talk::start(provider, &["models"], account)?.all()?),
         "claude" => {
             let mut talk = Talk::start(
@@ -705,18 +785,19 @@ pub fn ask(provider: &str, account: &str) -> Result<Vec<Model>> {
 /// Ask the providers named, keep what each lists, and say how each went. A provider that could
 /// not be asked keeps the list it had.
 pub fn sync(providers: &[&str], account: &str, now: i64) -> Result<Vec<(String, Result<usize, String>)>> {
-    let mut all = kept()?;
     let mut went = Vec::new();
     for provider in providers {
         match ask(provider, account) {
             Ok(models) => {
                 went.push(((*provider).to_owned(), Ok(models.len())));
+                // Read again now: another provider may have been listed while this one was asked.
+                let mut all = kept()?;
                 all.insert((*provider).to_owned(), Listed { at: now, account: account.to_owned(), models });
+                keep(&all)?;
             }
             Err(error) => went.push(((*provider).to_owned(), Err(format!("{error:#}")))),
         }
     }
-    keep(&all)?;
     Ok(went)
 }
 
@@ -728,12 +809,22 @@ pub fn report(only: Option<&str>) -> Result<Value> {
         .filter(|provider| only.is_none_or(|only| only == **provider))
         .map(|provider| {
             let listed = all.get(*provider).cloned().unwrap_or_default();
+            let efforts = efforts_of(provider, &listed);
+            let names: BTreeMap<&str, String> = EVERY_EFFORT.iter().map(|effort| (*effort, effort_name(provider, effort))).collect();
+            let permissions: Vec<Value> = provider::permissions(provider)
+                .iter()
+                .map(|(word, name, about)| json!({ "value": word, "label": name, "about": about }))
+                .collect();
             json!({
                 "provider": provider,
                 "at": listed.at,
                 "account": listed.account,
                 "choices": choices(provider, &listed),
                 "models": listed.models,
+                "efforts": efforts,
+                "effort_names": names,
+                "permissions": permissions,
+                "panel_takes_permission": provider::panel_takes_permission(provider),
             })
         })
         .collect();
@@ -755,6 +846,7 @@ pub fn choices(provider: &str, listed: &Listed) -> Vec<Value> {
             "id": model.id,
             "label": if model.label.is_empty() { label(provider, &model.id) } else { model.label.clone() },
             "efforts": efforts,
+            "default_effort": model.default_effort,
             "default": model.default,
             "hidden": model.hidden,
         })
@@ -891,6 +983,29 @@ mod tests {
 
     fn write_models(home: &Path, payload: Value) {
         fs::write(home.join("models.json"), serde_json::to_vec(&payload).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn names_and_efforts_are_the_providers_own() {
+        let codex = read_codex(&[
+            json!({ "model": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol", "defaultReasoningEffort": "medium",
+                "supportedReasoningEfforts": [{ "reasoningEffort": "medium" }, { "reasoningEffort": "ultra" }] }),
+            json!({ "model": "gpt-6-luna", "supportedReasoningEfforts": [{ "reasoningEffort": "low" }] }),
+        ]);
+        assert_eq!((codex[0].label.as_str(), codex[0].default_effort.as_str()), ("GPT-6.2-Sol", "medium"));
+        assert_eq!(codex[1].label, "Luna 6");
+        // With no model named, every effort its models take is offered, least first. With no list,
+        // what its program takes is.
+        let listed = Listed { models: codex, ..Listed::default() };
+        assert_eq!(efforts_of("codex", &listed), ["low", "medium", "ultra"]);
+        assert_eq!(efforts_of("grok", &Listed::default()), ["low", "medium", "high", "xhigh"]);
+        assert_eq!(["claude", "codex", "grok", "antigravity"].map(|p| effort_name(p, "xhigh")), ["Extra high", "Extra High", "Extra High", "XHigh"]);
+        // Every permission offered is one the board takes, and no two start Codex alike.
+        for provider in PROVIDERS {
+            assert!(provider::permissions(provider).iter().all(|(word, ..)| provider::PERMISSIONS.contains(word)), "{provider}");
+        }
+        let starts: std::collections::BTreeSet<_> = provider::permissions("codex").iter().map(|(word, ..)| provider::codex_limits(word)).collect();
+        assert_eq!(starts.len(), provider::permissions("codex").len());
     }
 
     #[test]

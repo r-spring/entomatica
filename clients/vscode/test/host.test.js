@@ -1448,7 +1448,7 @@ test('a saved prompt is written from the words in the box and starts nothing; Sa
   assert.deepEqual(page.last('prompts').prompts.map((p) => [p.id, p.enabled]), [['old', true], ['explain', true]]);
 });
 
-test('List its models asks first: a No runs nothing, a Yes lists that provider\'s models and reads the list again', async (t) => {
+test('a form that shows a provider has its models listed once, with no question, and Refresh always asks', async (t) => {
   const models = { providers: [
     { provider: 'claude', at: 1766100000, account: '', models: [], choices: [{ value: 'opus', id: 'claude-opus-5-5', label: 'Opus', efforts: ['high', 'max'], default: true, hidden: false }] },
     { provider: 'codex', at: 0, account: '', models: [], choices: [] },
@@ -1461,24 +1461,39 @@ test('List its models asks first: a No runs nothing, a Yes lists that provider\'
   assert.deepEqual(page.last('models').providers.codex, { at: 0, choices: [] });
   assert.equal(page.last('models').providers.claude.choices[0].id, 'claude-opus-5-5');
 
-  s.answers.push(undefined);
-  await page.tell({ type: 'modelsSync', provider: 'codex' });
-  assert.equal(s.shown.asked.length, 1);
-  assert.ok(s.shown.asked[0].modal);
-  assert.match(s.shown.asked[0].detail, /starts Codex.s own program for a few seconds .* sends no prompt and calls no model/);
-  assert.deepEqual(s.fake.sent('models').filter((args) => args[1] === 'sync'), [], 'a No runs nothing');
+  const syncs = () => s.fake.sent('models').filter((args) => args[1] === 'sync');
+  const now = Math.floor(Date.now() / 1000);
+  // A list a few minutes old is used as it is.
+  s.fake.answers.models.providers[0].at = now - 300;
+  await page.tell({ type: 'modelsWanted', provider: 'claude' });
+  assert.deepEqual(syncs(), [], 'a fresh list asks nobody');
 
   s.fake.answers.synced = 'codex: 2 models listed\n';
-  s.fake.answers.models.providers[1] = { provider: 'codex', at: 1766200000, account: '', models: [], choices: [{ value: 'gpt-6', id: 'gpt-6', label: 'GPT-6', efforts: [], default: true, hidden: false }] };
-  s.answers.push('List its models');
-  await page.tell({ type: 'modelsSync', provider: 'codex' });
-  assert.deepEqual(s.fake.sent('models').filter((args) => args[1] === 'sync'), [['models', 'sync', '--provider', 'codex']]);
-  assert.equal(reads(), before + 1, 'the list is read again');
-  assert.match(s.shown.info.join('\n'), /codex: 2 models listed/);
-  assert.equal(page.last('models').providers.codex.choices[0].label, 'GPT-6');
+  s.fake.answers.models.providers[1] = { provider: 'codex', at: 0, account: '', models: [], choices: [], efforts: ['low', 'ultra'], effort_names: { ultra: 'Ultra' }, panel_takes_permission: true,
+    permissions: [{ value: 'auto', label: 'Approve for me', about: 'Codex reviews' }, { value: 'made-up', label: 'No such word' }] };
+  // Two views show it at once: it is asked once, and the pages are told while it runs.
+  await Promise.all([page.tell({ type: 'modelsWanted', provider: 'codex' }), page.tell({ type: 'modelsWanted', provider: 'codex' })]);
+  assert.deepEqual(syncs(), [['models', 'sync', '--provider', 'codex']]);
+  assert.ok(page.posted.some((m) => m.type === 'models' && (m.asking || []).includes('codex')), 'the form can say it is being asked');
+  assert.equal(page.last('models').asking, undefined);
+  assert.ok(reads() > before, 'the list is read again');
+  assert.equal(s.shown.asked.length, 0, 'no question is asked');
+  // What the provider calls its own settings reaches the page. A word the board has not is left out.
+  const codex = page.last('models').providers.codex;
+  assert.deepEqual(codex.permissions, [{ value: 'auto', label: 'Approve for me', about: 'Codex reviews' }]);
+  assert.deepEqual([codex.efforts, codex.effortNames, codex.panelPermission], [['low', 'ultra'], { ultra: 'Ultra' }, true]);
+
+  // Refresh asks whatever the age of the list.
+  await page.tell({ type: 'modelsSync', provider: 'claude' });
+  assert.deepEqual(syncs()[1], ['models', 'sync', '--provider', 'claude']);
   // A provider the board does not know is never asked about.
   await page.tell({ type: 'modelsSync', provider: 'claude --help' });
-  assert.equal(s.shown.asked.length, 2);
+  await page.tell({ type: 'modelsWanted', provider: 'claude --help' });
+  assert.equal(syncs().length, 2);
+  // Refresh all asks each one, in turn.
+  await page.tell({ type: 'modelsSync', provider: 'all' });
+  assert.deepEqual(syncs().slice(2).map((args) => args[3]), ['claude', 'codex', 'grok', 'antigravity']);
+  assert.equal(s.shown.asked.length, 0);
 });
 
 test('with 0.6.0 the sign-ins and their limits reach every page, and Refresh asks their programs once', async (t) => {
