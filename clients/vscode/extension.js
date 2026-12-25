@@ -418,6 +418,8 @@ function homeDir() {
   return path.join(os.homedir(), '.entomatica');
 }
 
+// The command by its name, wherever it is installed and whichever version it is.
+const isOurCommand = (value) => typeof value === 'string' && /^entomatica(\.exe)?$/i.test(path.basename(value.trim()));
 // `entomatica-claude` is installed beside `entomatica`.
 const wrapperBeside = (cli) => path.join(path.dirname(cli), WINDOWS ? 'entomatica-claude.exe' : 'entomatica-claude');
 const isOurWrapper = (value) => typeof value === 'string' && /^entomatica-claude(\.exe)?$/i.test(path.basename(value.trim()));
@@ -5032,7 +5034,9 @@ class Client {
   // last one opened are still open in this window, and are taken back, so that Show finds them and
   // a move can close them. A terminal is matched by the program and arguments it was opened with,
   // never by its name, which can be changed: this command, this folder, then start, run or attach
-  // and a task number. Only a terminal whose program still runs, for a task the board shows running
+  // and a task number. The command may be another version's: the one that comes with the extension
+  // is in a folder named for its version, and an update restarts the extension with the terminals
+  // still open. Only a terminal whose program still runs, for a task the board shows running
   // or starting, is taken. Answers how many were taken.
   adoptTerminals() {
     const root = this.root();
@@ -5042,7 +5046,7 @@ class Client {
     if (!root || !cli || !tasks.length) return taken;
     for (const terminal of vscode.window.terminals || []) {
       const options = terminal && terminal.creationOptions;
-      if (!options || terminal.exitStatus !== undefined || !samePath(options.shellPath, cli) || !Array.isArray(options.shellArgs)) continue;
+      if (!options || terminal.exitStatus !== undefined || !(samePath(options.shellPath, cli) || isOurCommand(options.shellPath)) || !Array.isArray(options.shellArgs)) continue;
       const [flag, folder, verb, number] = options.shellArgs;
       if (flag !== '--project' || !samePath(folder, root) || !['start', 'run', 'attach'].includes(verb) || !/^[1-9]\d{0,8}$/.test(String(number))) continue;
       const id = Number(number);
