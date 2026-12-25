@@ -512,6 +512,12 @@ pub struct Hooked<'a> {
     pub agent: Option<String>,
     /// The report carries a sub-agent's id: one of the session's sub-agents was heard from.
     pub inner: bool,
+    /// The sub-agent this report comes from.
+    pub who: Option<&'a str>,
+    /// The mark of the call a sub-agent asks permission for, the same as its `tool` has once it ran.
+    pub asks: Option<String>,
+    /// How long the tool ran, in milliseconds, without the time its permission took.
+    pub ran: Option<i64>,
 }
 
 // A session that was started with hooks and has said nothing for this long may be waiting at a
@@ -2607,6 +2613,60 @@ fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: boo
     }
 }
 
+// The permissions this attempt's sub-agents wait for, and what the task was doing beside them. The
+// main session may say nothing for minutes while its sub-agents work, so a sub-agent's request is
+// over when that sub-agent goes on: the call it asked for ran, a call it began later ran (the
+// request was refused), or it stopped. A call that began before the request ran beside it and says
+// nothing of it. Returns the attention and line the task goes back to when the last such request
+// is over and nothing of the main session's own is being asked.
+fn inner_asks(
+    tx: &rusqlite::Transaction,
+    id: u32,
+    attempt: u32,
+    h: &Hooked,
+    before: (&str, &str),
+    told: (Option<&str>, Option<&str>),
+) -> Result<Option<(String, String)>> {
+    const KEY: &str = "asks.inner";
+    let kept = fact(tx, id, KEY)?
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(|kept| kept["attempt"].as_u64() == Some(u64::from(attempt)))
+        .unwrap_or_default();
+    let mut waiting = kept["waiting"].as_array().cloned().unwrap_or_default();
+    let text = |key: &str| kept[key].as_str().unwrap_or_default().to_owned();
+    let (mut was, mut said) = (text("was"), text("line"));
+    let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
+    let mut over = false;
+    if let (Some(who), Some(call)) = (h.who, &h.asks) {
+        if before.0 != "asked" || waiting.is_empty() {
+            was = if before.0.is_empty() { "working" } else { before.0 }.to_owned();
+            said = before.1.to_owned();
+        }
+        waiting.push(serde_json::json!({ "agent": who, "call": call, "at": now }));
+    } else if waiting.is_empty() {
+        return Ok(None);
+    } else if let Some(who) = h.who {
+        let began = h.ran.map(|ran| now - (ran + 999) / 1000);
+        let ran = h.tool.as_ref().map(|(_, call)| call.as_str());
+        waiting.retain(|ask| {
+            let later = began.is_some_and(|began| began > ask["at"].as_i64().unwrap_or(0));
+            ask["agent"].as_str() != Some(who) || !(h.agents < 0 || ran.is_some() && (ask["call"].as_str() == ran || later))
+        });
+        over = waiting.is_empty();
+    } else if let (Some(_), Some(attention)) = (h.turn, told.0) {
+        // The main session's own word: what the task goes back to is this now.
+        was = attention.to_owned();
+        said = told.1.unwrap_or(before.1).to_owned();
+    }
+    if over {
+        tx.execute("DELETE FROM facts WHERE task=?1 AND key=?2", params![id, KEY])?;
+        return Ok((before.0 == "asked" && was != "asked").then_some((was, said)));
+    }
+    let kept = serde_json::json!({ "attempt": attempt, "waiting": waiting, "was": was, "line": said });
+    set_fact(tx, id, KEY, &kept.to_string())?;
+    Ok(None)
+}
+
 // One report of a session, inside the caller's transaction. False when the task is not in a
 // session of this attempt, and then nothing was written.
 fn take(tx: &rusqlite::Transaction, id: u32, attempt: u32, h: &Hooked) -> Result<bool> {
@@ -2618,11 +2678,11 @@ fn take(tx: &rusqlite::Transaction, id: u32, attempt: u32, h: &Hooked) -> Result
                 .collect();
             flat.trim().chars().take(200).collect::<String>()
         });
-        let Some((before, current_flag)) = tx
+        let Some((before, current_flag, before_line)) = tx
             .query_row(
-                "SELECT attention,flag FROM tasks WHERE id=?1 AND attempt=?2 AND state IN ('starting','running')",
+                "SELECT attention,flag,line FROM tasks WHERE id=?1 AND attempt=?2 AND state IN ('starting','running')",
                 params![id, attempt],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
             )
             .optional()?
         else {
@@ -2651,6 +2711,10 @@ fn take(tx: &rusqlite::Transaction, id: u32, attempt: u32, h: &Hooked) -> Result
                 }));
                 attention = Some("background");
             }
+        }
+        let answered = inner_asks(tx, id, attempt, h, (&before, &before_line), (attention, line.as_deref()))?;
+        if let Some((was, said)) = &answered {
+            (attention, line) = (Some(was.as_str()), Some(said.clone()));
         }
         let changed = attention.is_some_and(|a| a != before);
         tx.execute(
@@ -2905,7 +2969,7 @@ fn take(tx: &rusqlite::Transaction, id: u32, attempt: u32, h: &Hooked) -> Result
                 .to_string(),
             )?;
             // The last sub-agent a held turn waited on has stopped.
-            if h.agents < 0 && before == "background" {
+            if h.agents < 0 && (before == "background" || attention == Some("background")) {
                 background::release(tx, Some(id), now)?;
             }
         }
