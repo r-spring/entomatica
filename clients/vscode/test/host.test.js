@@ -1681,6 +1681,23 @@ test('a pin that could not be written is said, and the next one is remembered', 
   assert.equal(s.shown.errors.length, 1);
 });
 
+test('a look that could not be written is said, and the next one is saved', async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  // The folder for the file on its way to the command cannot be made: a file has its name.
+  const folder = s.context.globalStorageUri.fsPath;
+  fs.rmSync(folder, { recursive: true, force: true });
+  fs.writeFileSync(folder, '');
+  await page.tell({ type: 'look', look: { theme: 'dark' } });
+  assert.equal(s.shown.errors.length, 1);
+  assert.match(s.shown.errors[0], /the look was not saved/);
+  fs.rmSync(folder);
+  await page.tell({ type: 'look', look: { theme: 'light' } });
+  assert.deepEqual(s.fake.kept.look, { theme: 'light' });
+  assert.equal(s.shown.errors.length, 1);
+});
+
 test('search opens the card picked, and the error log is shown oldest first', async (t) => {
   const s = await open(t, true, { command: '0.4.0' });
   await s.say({ type: 'add', title: 'Navigation' });

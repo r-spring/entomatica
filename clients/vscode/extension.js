@@ -5449,6 +5449,8 @@ class Client {
         const out = await this.withFile('look', text, (file) => exec(cli, ['look', '--set-file', file]));
         if (!out.ok) vscode.window.showErrorMessage('Entomatica: the look was not saved. ' + out.error);
       }
+    } catch (error) {
+      vscode.window.showErrorMessage('Entomatica: the look was not saved. ' + reason(error));
     } finally {
       this.lookBusy = false;
     }
