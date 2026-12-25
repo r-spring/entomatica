@@ -99,10 +99,9 @@ const GIFS = {
     await page.evaluate(() => demoSet(48, { state: 'done' }));
     await shot(1.8);
   }],
-  // The last four need the Redesign chrome (Controls > Chrome); Classic, the default, has the first five.
   layouts: [675, 'layout=control', async (page, shot) => {
     for (const layout of ['control', 'lanes', 'inbox', 'focus', 'table', 'orbit', 'tracks', 'edition', 'deck']) {
-      await setLook(page, { layout, classic: !['orbit', 'tracks', 'edition', 'deck'].includes(layout) });
+      await setLook(page, { layout });
       await shot(1.5, 600);
     }
   }],

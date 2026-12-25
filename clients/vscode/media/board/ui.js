@@ -332,6 +332,3 @@ function syncDoneToggle(rec, open, btnProp, openProp, chevProp) {
   rec[chevProp].replaceWith(next);
   rec[chevProp] = next;
 }
-// Top-bar controls of features this project does not have. The looks leave a place for them.
-// The crown is handed straight to append(), which would write the word null, so it is an empty comment.
-const mlTopCtrl = () => null, mlCrownCtrl = () => document.createComment(""), chatTopCtrl = () => null, notifTopCtrl = () => null;

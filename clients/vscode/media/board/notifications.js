@@ -10,8 +10,7 @@
 //                                                        consecutive duplicate deduplication)
 // Changed: packaged as a UMD module (`BoardNotifications` in the browser, CommonJS export in Node)
 // so unit tests verify the ring buffer, badge severity rules, and popover controller without a
-// live VS Code window; integrates directly into Entomatica's `notifTopCtrl()` slot across all
-// looks and workspaces.
+// live VS Code window; its button is in the board's bar, or at the foot of a workspace (bar.js).
 (function (root) {
   'use strict';
 
@@ -186,7 +185,7 @@
   function createNotificationBell(deps) {
     const {
       el, icon, button, iconButton, setText, shortAge, send, openCard,
-      getState, getUi, setUi, getTasksById, getBoardRoot, uiScale, currentMode, currentLook, isShown,
+      getState, getUi, setUi, getTasksById, getBoardRoot, uiScale, currentMode, isShown,
       raf = (fn) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(fn) : fn()),
     } = deps;
 
@@ -289,13 +288,6 @@
         nfPop.style.top = '';
         nfPop.style.bottom = '';
         nfPop.style.left = '';
-        nfPop.style.right = '';
-        return;
-      }
-      if (currentLook() === 'inbox') {
-        nfPop.style.top = 'auto';
-        nfPop.style.bottom = '12px';
-        nfPop.style.left = '216px';
         nfPop.style.right = '';
         return;
       }
@@ -425,7 +417,6 @@
         getBoardRoot: () => boardRoot,
         uiScale,
         currentMode,
-        currentLook,
         isShown,
       });
       root.notifBoardTopControl = bell.topControl;

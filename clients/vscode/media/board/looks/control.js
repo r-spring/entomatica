@@ -315,15 +315,7 @@
       title: "Open the New task form to create and start (or queue) a task (shortcut: N).",
       onclick: () => openComposer(),
     }, icon("plus"), "Task");
-    const ctlBtn = button("Controls", () => { if (typeof eaShowControls === "function") eaShowControls(); }, "Open board controls: layout, theme, slot limit, card sections, worktree auto-sync, and finish cleanup.", "b-sec");
-    const controlsWrap = el("div", { className: "cd-fleet-ctl" }, newBtn, slotsBtn, acctBtn,
-      typeof horizonTopControl === "function" ? horizonTopControl() : null,
-      typeof eaNotifBtn !== "undefined" && eaNotifBtn ? eaNotifBtn : null,
-      typeof eaChatBtn !== "undefined" && eaChatBtn ? eaChatBtn : null,
-      typeof eaPrs !== "undefined" && eaPrs ? eaPrs : null,
-      ctlBtn);
-
-    slots.fleet.replaceChildren(...docks, controlsWrap);
+    slots.fleet.replaceChildren(...docks, el("div", { className: "cd-fleet-ctl" }, newBtn, slotsBtn, acctBtn));
   }
 
   function renderRecipesRow(slots) {

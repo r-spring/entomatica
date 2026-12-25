@@ -223,8 +223,8 @@ const Entomatica = (() => {
     const chooser=el("dialog",{className:"vs ws-dialog ws-tools",ariaLabel:"Workspace controls"});
     const run=fn=>()=>{chooser.close();fn();};
     const x=tool("Close",icon("x"),()=>chooser.close());
-    const theme=themeButton(false);
-    theme.addEventListener("click",()=>chooser.close());
+    const theme=btn("Appearance",run(()=>BoardTheme.openEditor()),"",icon("layout"));
+    theme.title="Customize board colors, fonts, density, and saved appearance themes.";
     chooser.append(box("ws-tools-title",text("","Workspace controls","h2"),x),
       box("ws-tool-list",btn("Customize",run(ui.customize),"",icon("filter")),btn("Controls",run(eaShowControls),"",icon("gear")),
         btn("Accounts",run(()=>toggleAccounts(true)),"",icon("goal")),theme),
@@ -242,8 +242,8 @@ const Entomatica = (() => {
     root.style.setProperty("--w-size",p.textSize+"px");
     root.style.setProperty("--w-space",p.density==="compact"?"0.74":p.density==="roomy"?"1.24":"1");
     Object.assign(root.dataset,{workspace:d.id,inspector:p.inspector,composer:p.composer,type:p.font,nav:p.navigation});
-    const counts=box("ws-counts"), utilities=box("ws-utilities",usageStrip,notifTopCtrl(),chatTopCtrl(),mlTopCtrl());
-    const activity=box("ws-notices",noticeBox,mlCrownCtrl());
+    const counts=box("ws-counts"), utilities=box("ws-utilities",usageStrip);
+    const activity=box("ws-notices",noticeBox);
     const back=tool("Back",icon("left"),eaReturn,"ws-back");
     back.title="Return to the previous card or view.";
     const undo=btn("Undo clear",()=>eaUndo.click(),"ws-undo",icon("refresh"),"ws-undo");

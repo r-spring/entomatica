@@ -109,13 +109,9 @@ function toggleAccounts(open = !boardUi.accounts, provider = undefined) {
   setUi({ accounts: !!open, accountsProvider: next, ...(open ? { filtersOpen: false } : {}) });
 }
 
-const CLASSIC_LOOKS = ["control", "lanes", "inbox", "focus", "table"];
-const classicMode = () => state.look?.classic !== false;
 const knownLook = (name) => (LOOK_NAMES.includes(name) && LOOK_IMPLS[name] ? name : null);
-const activeLook = (name) => (knownLook(name) && (!classicMode() || !LOOK_IMPLS[name].workspace) ? name : null);
-const visibleLooks = () => (classicMode() ? CLASSIC_LOOKS.filter((x) => LOOK_IMPLS[x]) : LOOK_NAMES);
-const sharedLook = () => activeLook(state.look?.layout) || "control";
-const currentLook = () => activeLook(lookOverride) ?? sharedLook();
+const sharedLook = () => knownLook(state.look?.layout) || "control";
+const currentLook = () => knownLook(lookOverride) ?? sharedLook();
 function currentMode() {
   if (modeOverride != null) return modeOverride;
   if (!lastWidth && boardRoot.clientWidth) { lastWidth = boardRoot.clientWidth; lastMode = lastWidth < NARROW_BELOW ? "narrow" : "wide"; }
@@ -428,17 +424,6 @@ function syncNewer() {
   setText(newerText, newer ? `Sidebar ${newer} is installed. This window still runs ${running || "an older one"}.` : "");
   newerBar.hidden = !newer || newer === newerDismissed;
 }
-
-const themeButton = (iconOnly) => {
-  const tip = "Customize board colors, fonts, density, and saved appearance themes.";
-  if (iconOnly) { const b = iconButton("Appearance", "layout", () => BoardTheme.openEditor()); b.title = tip; return b; }
-  return button("Appearance", () => BoardTheme.openEditor(), tip, "b-ghost", "layout");
-};
-const settingsButton = (iconOnly) => {
-  const tip = "Open VS Code settings for Entomatica, dictation, terminals, and usage tracking.";
-  if (iconOnly) { const b = iconButton("Settings", "gear", () => send("openSettingsMenu")); b.title = tip; return b; }
-  return button("Settings", () => send("openSettingsMenu"), tip, "b-ghost", "gear");
-};
 
 const searchInput = el("input", { id: "board-search", type: "search", placeholder: "Search cards", title: "Filter cards by title, prompt text, or task number. Press Escape to clear.", value: boardUi.query });
 let searchInputRaf;

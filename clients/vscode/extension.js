@@ -5448,12 +5448,10 @@ class Client {
 
   async chooseLayout() {
     if (!this.awake()) return;
-    const classic = !this.look || this.look.classic !== false;
-    const layouts = classic ? LAYOUTS.filter(([value]) => !WORKSPACES.includes(value)) : LAYOUTS;
     const raw = this.look && typeof this.look.layout === 'string' ? this.look.layout : 'control';
-    const current = layouts.some(([value]) => value === raw) ? raw : 'control';
+    const current = LAYOUTS.some(([value]) => value === raw) ? raw : 'control';
     const pick = await vscode.window.showQuickPick(
-      layouts.map(([value, label, description]) => ({ label, description: description + (value === current ? ' \u00b7 current' : ''), value })),
+      LAYOUTS.map(([value, label, description]) => ({ label, description: description + (value === current ? ' \u00b7 current' : ''), value })),
       { title: 'Layout for every board', placeHolder: 'Every Entomatica board on this computer opens with it' },
     );
     if (pick) this.saveLook({ ...(this.look || {}), layout: pick.value });

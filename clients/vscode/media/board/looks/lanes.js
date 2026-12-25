@@ -205,10 +205,8 @@ function updateLanesBody(model, mode, slots) {
 registerLook("lanes", {
   mount(root, mode) {
     clearAllLaneAnchors();
-    const wide = mode === "wide", body = el("div", { className: "l-body" }), notifTop = notifTopCtrl(), chatTop = chatTopCtrl(), mlTop = mlTopCtrl();
-    const tools = (notifTop || chatTop || mlTop) ? el("div", { className: "l-top" }, el("span", { className: "sp" }), notifTop, chatTop, mlTop) : null;
-    const header = entomatica ? [el("div", { className: "ea-lanes-head" }, usageStrip, tools)] : [tools, usageStrip];
-    const main = el("div", { className: "scroll l-main", data: { scroll: "main" } }, ...header, noticeBox, mlCrownCtrl(), body);
+    const wide = mode === "wide", body = el("div", { className: "l-body" });
+    const main = el("div", { className: "scroll l-main", data: { scroll: "main" } }, el("div", { className: "ea-lanes-head" }, usageStrip), noticeBox, body);
     const drawer = layerDrawer("Card", "drawer", !wide, () => closeCard());
     if (wide) drawer.el.append(edgeGrip("card"));
     const composer = layerPopover("New task", "cmp");

@@ -83,13 +83,12 @@ test('Control Desk: mission pods group parent + cross-provider descendants and d
 
 test('Control Desk: default shared layout in shell.js and extension.js', () => {
   const shell = fs.readFileSync(here('media/board/shell.js'), 'utf8');
-  assert.match(shell, /const sharedLook = \(\) => activeLook\(state\.look\?\.layout\) \|\| "control";/);
-  assert.match(shell, /const CLASSIC_LOOKS = \["control",/);
+  assert.match(shell, /const sharedLook = \(\) => knownLook\(state\.look\?\.layout\) \|\| "control";/);
 
   const ext = fs.readFileSync(here('extension.js'), 'utf8');
   assert.match(ext, /const LAYOUTS = \[\s*\['control', 'Control Desk'/);
   assert.match(ext, /typeof this\.look\.layout === 'string' \? this\.look\.layout : 'control';/);
-  assert.match(ext, /layouts\.some\(\(\[value\]\) => value === raw\) \? raw : 'control';/);
+  assert.match(ext, /LAYOUTS\.some\(\(\[value\]\) => value === raw\) \? raw : 'control';/);
 });
 
 test('a click on a card brings up its session, or opens the card when the setting says so or there is no session to show', () => {

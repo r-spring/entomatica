@@ -2,12 +2,11 @@
  * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
  * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
  *   media/board/entomatica.css
- * Changed: dropped the .entomatica prefix from .ea-dialog rules so dialogs keep their layout and solid opaque background in classic mode too.
+ * Changed: dropped the .entomatica prefix from .ea-dialog rules, and the board takes the whole page while its bar is hidden.
  */
 /* New board chrome stays outside the layout root so all four views keep their scroll regions. */
 body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe UI", system-ui, sans-serif); }
 .entomatica .ea-lanes-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
-.entomatica .ea-lanes-head .l-top { margin-left: auto; }
 .entomatica .ea-quota { font-size: 12px; color: var(--muted); }
 .entomatica[data-theme-selection] .vs .fc.on { color: var(--strong); border-color: var(--focus); }
 .entomatica .vs[data-look=table] .tb tr.r.s-needs .tt { color: var(--strong); }
@@ -17,6 +16,7 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
 }
 .entomatica .vs .ea-run .warn { color: var(--needs); font-weight: 600; }
 .entomatica #board { top: var(--ea-height); }
+.entomatica:has(.ea-bar[hidden]) #board { top: 0; }
 .entomatica .ea-bar {
   display: flex; align-items: center; gap: 7px; padding: 0 10px; inset: 0 0 auto; height: var(--ea-height);
   background: var(--editor); border-bottom: 1px solid var(--hair2); box-sizing: border-box; font-size: 13px;

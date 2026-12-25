@@ -99,8 +99,8 @@ function paintDockSettings(slots) {
 registerLook("focus", {
   mount(root, mode) {
     const wide = mode === "wide", counts = withFeatureSettings("statusColors", el("div", { className: "f-counts" })), body = el("div", { className: "f-body" });
-    const head = el("div", { className: wide ? "f-sum" : "l-top" }, counts, el("span", { className: "sp" }), notifTopCtrl(), chatTopCtrl(), mlTopCtrl(), themeButton(!wide), settingsButton(!wide));
-    const main = el("div", { className: "scroll f-main", data: { scroll: "main" } }, head, usageStrip, noticeBox, mlCrownCtrl(), body);
+    const head = el("div", { className: wide ? "f-sum" : "l-top" }, counts);
+    const main = el("div", { className: "scroll f-main", data: { scroll: "main" } }, head, usageStrip, noticeBox, body);
     const newbar = withFeatureSettings("autoStart", el("button", { className: "newbar task-btn", title: "Open the New task form to create and start (or queue) a task (shortcut: N).", data: { focusKey: "new" }, onclick: () => openComposer() }, el("span", { textContent: "New task" })));
     const settingsText = wide ? el("span") : null;
     const settings = wide ? withFeatureSettings("newTask", el("button", { className: "dock-set", ariaLabel: "Task settings", onclick: () => openComposer() }, settingsText, icon("up"))) : null;

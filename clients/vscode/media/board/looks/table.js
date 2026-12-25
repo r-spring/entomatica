@@ -73,9 +73,9 @@ registerLook("table", {
   mount(root, mode) {
     const chips = el("div", { className: "tb-chips" }), body = el("div", { className: "tb-body" }), main = el("div", { className: "scroll tb-main", data: { scroll: "main" } });
     if (mode === "wide") {
-      main.append(el("div", { className: "tb-bar" }, searchBox, chips, el("span", { className: "sp" }), notifTopCtrl(), chatTopCtrl(), mlTopCtrl(), themeButton(true), settingsButton(true), newTaskBtn()), usageStrip, noticeBox, mlCrownCtrl(), body);
+      main.append(el("div", { className: "tb-bar" }, searchBox, chips, el("span", { className: "sp" }), newTaskBtn()), usageStrip, noticeBox, body);
     } else {
-      main.append(el("div", { className: "l-top" }, newTaskBtn(), el("span", { className: "sp" }), notifTopCtrl(), chatTopCtrl(), mlTopCtrl(), themeButton(true), settingsButton(true)), searchBox, chips, usageStrip, noticeBox, mlCrownCtrl(), body);
+      main.append(el("div", { className: "l-top" }, newTaskBtn()), searchBox, chips, usageStrip, noticeBox, body);
     }
     const modal = layerModal("New task", "cmp");
     modal.box.removeAttribute("data-scroll");

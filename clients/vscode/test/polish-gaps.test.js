@@ -95,7 +95,7 @@ test('lanes.js parses and registers the Lanes look', () => {
   assert.equal(typeof registered[0].look.update, 'function');
 });
 
-test('ea-dialog applies in classic mode with a solid opaque background', () => {
+test('ea-dialog has a solid opaque background', () => {
   const entomaticaCss = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'entomatica.css'), 'utf8');
   const uiCss = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'ui.css'), 'utf8');
   const manifest = require('../media/board/manifest.js');

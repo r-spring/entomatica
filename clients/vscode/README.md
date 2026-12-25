@@ -59,7 +59,7 @@ This page is the short version. **[entomati.ca/wiki](https://entomati.ca/wiki/)*
 
 ## Make it yours
 
-**Nine layouts.** Control Desk, Lanes, Inbox, Focus, Table, Orbit, Tracks, Edition and Deck. For the last four, set **Controls > Chrome** to Redesign.
+**Nine layouts.** Control Desk, Lanes, Inbox, Focus, Table, Orbit, Tracks, Edition and Deck.
 
 ![The same tasks in all nine layouts](https://raw.githubusercontent.com/r-spring/entomatica/main/docs/media/layouts.gif)
 

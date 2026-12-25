@@ -45,7 +45,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .up-bar { outlin
 html, body { height: 100%; }
 body { margin: 0; padding: 0; display: flex; flex-direction: column; min-height: 0; }
 body > #board { flex: 1 1 auto; min-height: 0; }
-.vs .classic-tools { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-left: auto; }
 /* A newer sidebar installed beside the one this window runs: one line above every page. */
 .vs.newer-bar { flex: none; padding: 6px 8px 0; }
 .vs.newer-bar[hidden] { display: none; }
@@ -59,6 +58,11 @@ body > #board { flex: 1 1 auto; min-height: 0; }
 .vs .slots-pill .up-name { color: var(--fg); }
 .vs .up-providers { display: contents; }
 .vs .ea-bar .ws-emblem { width: 18px; height: 18px; flex: none; }
+/* At the foot of a narrow workspace: the agents on one row that scrolls, then the bell and its neighbours. */
+@media (max-width: 740px) {
+  #board .ws-utilities { flex-wrap: wrap; }
+  #board .ws-utilities .usage-strip { flex: 1 1 100%; flex-wrap: nowrap; overflow: auto; scrollbar-width: none; }
+}
 
 .vs .accts-list { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px 10px; overflow-y: auto; }
 .vs .acct-row { display: flex; align-items: baseline; gap: 8px; font-size: 12px; }

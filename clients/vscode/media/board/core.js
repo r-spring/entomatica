@@ -10,8 +10,6 @@
 // in board/copy-select.js. A click outside a dialog closes it while it holds nothing unsaved.
 const vscode = acquireVsCodeApi();
 const savedDrafts = vscode.getState?.() || {};
-// Every look is drawn in the Entomatica presentation: there is no other one in this project.
-const entomatica = true;
 let state = {
   mode: "loading", folder: "", error: "", here: [], tasks: [], live: [], accounts: [], limit: 0, occupied: 0,
   trusted: true, look: {}, prefs: {}, screens: {}, pushed: false, command: "", details: {}, changes: {},

@@ -74,8 +74,8 @@ function inboxMountWide(root) {
   const nav = withFeatureSettings("statusColors", el("ul", { className: "ib-nav" })), groups = el("div", { className: "ib-groups" });
   const cmp = el("div", { className: "ib-cmp" }, composerBox), pane = el("div", { className: "ib-card" }), insp = inboxRegion("ib-insp", "insp", cmp, pane);
   root.append(el("div", { className: "ib" },
-    el("nav", { className: "ib-rail", ariaLabel: "Board" }, newTaskBtn(), nav, usageRail, notifTopCtrl(), chatTopCtrl(), mlTopCtrl(), themeButton(false), settingsButton(false)),
-    inboxRegion("ib-list", "list", el("div", { className: "ib-find" }, searchBox, noticeBox), mlCrownCtrl(), groups), insp));
+    el("nav", { className: "ib-rail", ariaLabel: "Board" }, newTaskBtn(), nav, usageRail),
+    inboxRegion("ib-list", "list", el("div", { className: "ib-find" }, searchBox, noticeBox), groups), insp));
   const slots = { nav, groups, insp, cmp, pane, tops: new Map() };
   inboxShowPane(slots); return slots;
 }
@@ -88,7 +88,7 @@ function inboxUpdateWide(model, slots) {
 const inboxShowPage = (slots, page) => [slots.listPage, slots.cardPage, slots.cmpPage].forEach((p) => showLayer(p, p === page));
 function inboxMountNarrow(root) {
   const chips = el("div", { className: "ib-chips" }), groups = el("div", { className: "ib-groups" }), pane = el("div", { className: "ib-card" });
-  const listPage = inboxRegion("scroll ib-page", "main", el("div", { className: "l-top" }, newTaskBtn(), el("span", { className: "sp" }), notifTopCtrl(), chatTopCtrl(), mlTopCtrl(), themeButton(true), settingsButton(true)), searchBox, chips, usageStrip, noticeBox, mlCrownCtrl(), groups);
+  const listPage = inboxRegion("scroll ib-page", "main", el("div", { className: "l-top" }, newTaskBtn()), searchBox, chips, usageStrip, noticeBox, groups);
   const cardPage = inboxRegion("scroll ib-page", "page", pageBar(() => closeCard()), pane);
   const cmpPage = inboxRegion("scroll ib-page", "cmp", pageBar(() => closeComposer()), composerBox);
   root.append(listPage, cardPage, cmpPage);
