@@ -280,7 +280,7 @@ function summaryTile(m, { tree = null } = {}) {
   const tile = summaryRoot("article", "tile", m,
     treeGutter(tree), treeOrigin(tree),
     el("div", { className: "t-h" }, ...summaryBadges(m), el("h3", {}, summaryTitle(m)), eaBadge(m), ageSpan(m.age, "short")),
-    summaryLine(m, false),
+    summaryLine(m, false), BoardAgents.strip(m.t),
     // A delivery to the project folder that was refused says so on the tile (card.js).
     deliveryWarning(m.t),
     el("div", { className: "t-m" }, treeRootBadge(tree), agentTag(m.t, "short"), ...titledChips(m.chips)),
@@ -293,7 +293,8 @@ function summaryRow(m, { narrow = false, kid = false, tree = null } = {}) {
     treeGutter(tree), statusIcon(m.status), el("span", { className: "vh", textContent: STATUS_INFO[m.status].word }),
     el("div", { className: "row-m" }, treeOrigin(tree),
       el("div", { className: "row-t" }, ...summaryBadges(m), summaryTitle(m), eaBadge(m), ageSpan(m.age, "short"), eaPeekButton(m, true)),
-      el("div", { className: "row-s" }, summaryLine(m, true), ...(m.notes || []), treeRootBadge(tree), isKid ? null : agentTag(m.t, narrow ? "mini" : "short"))),
+      el("div", { className: "row-s" }, summaryLine(m, true), ...(m.notes || []), treeRootBadge(tree), isKid ? null : agentTag(m.t, narrow ? "mini" : "short")),
+      BoardAgents.strip(m.t)),
     m.stop);
   return applyTreeAttrs(row, tree);
 }
@@ -301,7 +302,7 @@ function summaryCells(m, { kid = false, tree = null } = {}) {
   const isKid = kid || (tree?.depth > 0);
   const tr = summaryRoot("tr", isKid ? "r kid" : "r", m,
     el("td", { className: "c-st" }, statusPill(m.status)),
-    el("td", { className: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, ...summaryBadges(m), summaryTitle(m), eaBadge(m), eaPeekButton(m, true), treeRootBadge(tree), ...(isKid ? [] : titledChips(m.chips.slice(0, 2))))),
+    el("td", { className: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, ...summaryBadges(m), summaryTitle(m), eaBadge(m), eaPeekButton(m, true), treeRootBadge(tree), ...(isKid ? [] : titledChips(m.chips.slice(0, 2)))), BoardAgents.strip(m.t)),
     el("td", { className: "c-agent" }, isKid ? null : agentTag(m.t, "short")),
     el("td", { className: "c-now" }, summaryLine(m, true)),
     el("td", { className: "c-age" }, ageSpan(m.age, "short")),

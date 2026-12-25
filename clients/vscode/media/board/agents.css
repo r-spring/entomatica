@@ -1,0 +1,77 @@
+/* Entomatica board page: the tree of a task's agents, and an agent's own card (agents.js). */
+.vs .ag-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; min-width: 0; }
+.vs .ag-tree { border: 1px solid var(--hair); border-radius: 4px; padding: 3px 0; max-height: 46vh; overflow-y: auto; }
+.vs .ag-row { display: flex; align-items: stretch; min-width: 0; font-size: 12px; line-height: 18px; }
+
+/* The lines that join an agent to the one that started it. */
+.vs .ag-g { display: flex; flex: none; }
+.vs .ag-g > i { position: relative; width: 13px; flex: none; }
+.vs .ag-g > .v::before, .vs .ag-g > .b::before { content: ""; position: absolute; left: 6px; top: 0; bottom: 0; border-left: 1px solid var(--hair2); }
+.vs .ag-g > .b.last::before { bottom: auto; height: 12px; }
+.vs .ag-g > .b::after { content: ""; position: absolute; left: 6px; right: 0; top: 12px; border-top: 1px solid var(--hair2); }
+
+.vs .ag-row > .ag-fold { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 24px; min-height: 0 !important; padding: 0 !important; border: 0; background: none; color: var(--muted); }
+.vs .card .ag-row > button.ag-fold { border-color: transparent !important; background: none !important; }
+.vs .ag-row > .ag-fold .ic { width: 11px; height: 11px; }
+.vs .ag-row > button.ag-fold:hover { color: var(--fg); background: none; }
+.vs .card .ag-row > button.ag-open, .vs .ag-row > .ag-open { flex: 1; display: flex; align-items: flex-start; gap: 6px; min-width: 0; min-height: 24px !important; padding: 3px 7px 3px 2px !important;
+  border: 0 !important; border-radius: 3px; background: none; color: var(--fg); font: inherit; text-align: left; cursor: pointer; }
+.vs .card .ag-row > button.ag-open:hover, .vs .ag-row > .ag-open:hover { background: var(--sec); }
+.vs .ag-open > .sti { flex: none; height: 18px; display: inline-flex; align-items: center; }
+.vs .ag-open > .sti .ic { width: 13px; height: 13px; }
+.vs .ag-main { flex: 1 1 40%; min-width: 0; display: flex; flex-direction: column; }
+.vs :is(.ag-t, .ag-doing, .ag-facts) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.vs .ag-row.s-done .ag-t { color: var(--muted); }
+.vs .ag-group .ag-t { font-weight: 600; }
+.vs :is(.ag-doing, .ag-facts, .ag-took, .ag-word) { color: var(--muted); font-size: 11px; }
+.vs .ag-facts { flex: 0 1 auto; max-width: 45%; }
+.vs :is(.ag-took, .ag-word) { flex: none; font-variant-numeric: tabular-nums; }
+.vs .ag-row.s-needs .ag-word { color: var(--needs); }
+.vs .ag-row > .b-danger { align-self: center; flex: none; margin-right: 4px; }
+
+.vs .ag-strip { min-width: 0; display: flex; flex-direction: column; }
+.vs .ag-strip[hidden] { display: none; }
+.vs .ag-strip > .ag-head { align-self: flex-start; display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-height: 22px; padding: 1px 6px 1px 2px; border: 0; border-radius: 3px;
+  background: none; color: var(--muted); font-size: 12px; }
+.vs .ag-strip > .ag-head:hover { background: var(--sec); color: var(--fg); }
+.vs .ag-strip > .ag-head .ic { width: 12px; height: 12px; flex: none; }
+.vs .ag-strip > .ag-rows { max-height: 300px; overflow-y: auto; }
+/* A narrow card keeps the name and what it does, and leaves the rest to the tip. */
+.vs .ag-strip .ag-facts { max-width: 34%; }
+
+.vs .ag-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; min-width: 0; color: var(--muted); }
+.vs .ag-crumbs > .ic { width: 12px; height: 12px; flex: none; }
+.vs .ag-crumb { max-width: 100%; min-height: 22px; padding: 1px 4px; border: 0; background: none; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs .ag-crumb:hover { color: var(--fg); background: var(--sec); text-decoration: underline; }
+.vs .ag-card .d-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.vs .ag-card .d-sec[hidden] { display: none; }
+.vs .ag-card .d-sec > h3 .sp { flex: 1; }
+
+.vs .ag-log { max-height: 68vh; min-height: 120px; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--hair); border-radius: 4px; padding: 8px 10px; font-size: 13px; line-height: 1.45; }
+.vs .ag-log:focus-visible { outline: 1px solid var(--focus); }
+.vs .ag-top { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.vs .ag-top:not(:empty) { margin-bottom: 8px; }
+.vs .ag-list { display: flex; flex-direction: column; gap: 7px; }
+.vs .ag-e { min-width: 0; }
+.vs .ag-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.vs .ag-text.err { color: var(--needs); }
+.vs .ag-who { display: flex; align-items: baseline; gap: 6px; color: var(--muted); font-size: 11px; }
+.vs .ag-e time { margin-left: auto; flex: none; color: var(--muted); font-size: 11px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.vs .ag-prompt { padding: 6px 9px; border-left: 3px solid var(--running); background: var(--sec); }
+.vs .ag-prompt .ag-text { max-height: 260px; overflow-y: auto; }
+.vs .ag-note { color: var(--muted); font-size: 12px; }
+.vs .ag-e > summary { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 1px 4px; border-radius: 3px; cursor: pointer; color: var(--muted); font-size: 12px; list-style: none; }
+.vs .ag-e > summary:hover { background: var(--sec); color: var(--fg); }
+.vs .ag-e > summary > .ic { width: 12px; height: 12px; flex: none; }
+.vs .ag-e > summary > b { flex: none; color: var(--fg); font-weight: 600; }
+.vs .ag-tool.err > summary > .ic { color: var(--needs); }
+.vs .ag-arg { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs .ag-tool .ag-arg { font-family: var(--vscode-editor-font-family, monospace); }
+.vs .ag-think .ag-arg { font-style: italic; }
+.vs .ag-wait { flex: none; font-size: 11px; }
+.vs .ag-e[open] > summary .ag-arg { visibility: hidden; }
+.vs details.ag-e > .ag-text { margin: 3px 0 3px 18px; }
+.vs .ag-tool > .ag-text { max-height: 420px; overflow: auto; padding: 5px 8px; background: var(--sec); border-radius: 3px; font: 12px/1.45 var(--vscode-editor-font-family, monospace); }
+.vs .ag-tool > .ag-out { border-left: 2px solid var(--hair2); background: none; }
+.vs .ag-think > .ag-text { color: var(--muted); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.ag-tree, .ag-log, .ag-prompt) { border-color: var(--vscode-contrastBorder, currentColor); }

@@ -1307,17 +1307,6 @@ function detailsView(t) {
   return [el("dl", { className: "facts" }, ...facts.flatMap(([k, v, title]) => [el("dt", { textContent: k }),
     typeof v === "string" ? el("dd", { textContent: v, ...(title ? { title } : {}) }) : el("dd", { ...(title ? { title } : {}) }, v)])), delegationActs(t), ranNote];
 }
-function kidsView(t) {
-  const kids = (state.tasks || []).filter((k) => k.parentId === t.id);
-  if (!kids.length) return null;
-  return el("ul", { className: "kids", ariaLabel: "Subtasks" }, ...kids.map((k) => {
-    const status = columnOf(k), { word, cls } = STATUS_INFO[status];
-    return el("li", { className: cls, data: { provider: providerKey(k) } },
-      el("button", { type: "button", className: "k-open", title: `Open subtask #${k.id}: ${k.title} (${word})`, data: { id: k.id, open: "", focusKey: `kid:${k.id}` } }, statusIcon(status), el("span", { className: "k-t", textContent: k.title }), el("span", { className: "k-s", textContent: word })),
-      cardStopButton(k));
-  }));
-}
-
 // A triple click on an open task's title shows its session, as Show does (F67 in the original app's
 // list). The editor says so when there is none to show.
 function titleHeading(t) {
@@ -1326,6 +1315,9 @@ function titleHeading(t) {
   return h;
 }
 function card(t, opts = {}) {
+  // One of its agents is open in its place (agents.js).
+  const agent = BoardAgents.card(t);
+  if (agent) return agent;
   const { brief = false, nohead = false, pager = null } = opts, live = renderLiveSet.has(t.id), column = columnOf(t), pinned = isPinned(t.id);
   const sessionId = sessionShort(t), treeInfo = taskTreeInfo(t);
   const pinBtn = iconButton(pinned ? "Unpin card" : "Pin card", "pin", () => togglePin(t.id));
@@ -1392,12 +1384,6 @@ function card(t, opts = {}) {
       onHandoff: () => send("writeHandoff", { id: t.n }),
     })
     : null;
-  const subagentsNode = typeof BoardCardBadges === "object" && BoardCardBadges.renderSubagents
-    ? (() => {
-      const rendered = BoardCardBadges.renderSubagents(det.subagents);
-      return rendered ? cardPart("subagents", cardSection("subagents", el("h3", { textContent: "Sub-agents" }), rendered), t) : null;
-    })()
-    : null;
   const activityStripNode = typeof BoardCardBadges === "object" && BoardCardBadges.renderActivityStrip
     ? (() => {
       const rendered = BoardCardBadges.renderActivityStrip(det.activity_strip, det.child_lanes, {
@@ -1418,8 +1404,7 @@ function card(t, opts = {}) {
     goalNode,
     contextNode,
     cardSection("now", el("h3", { textContent: "Now" }), nowBlocks(t)),
-    cardPart("subtasks", cardSection("run", el("h3", { textContent: "Subtasks" }), kidsView(t)), t),
-    subagentsNode,
+    cardPart("subtasks", cardSection("run", el("h3", { textContent: "Agents and subtasks" }), BoardAgents.section(t)), t),
     activityStripNode,
     runNode,
     cardSection("reply", el("h3", { textContent: "Latest reply" }), partialNode, reply),

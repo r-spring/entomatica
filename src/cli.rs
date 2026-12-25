@@ -34,6 +34,10 @@ Board
                                not changed. See deliver ID
   show ID [--json]             One task: its prompts and answers, what its sessions used and
                                changed, its checks, and its latest events
+  agents ID [--json]           Every agent the task's session started, at every depth, with the
+                               subtasks under it and their agents: one tree, for every provider
+  agents ID AGENT [--json]     All one agent was told, said, ran and got back. AGENT is its id in
+                               the tree, or the start of it
   search WORDS [--n N] [--json [--docs]]
                                Tasks whose title, prompt, prompts or answers hold every word, and
                                the handoff docs that do. As JSON the docs come only with --docs
@@ -2217,6 +2221,8 @@ fn command() -> Result<u8> {
                         let _ = db.set_fact(id, session::TRANSCRIPT_READER, &serde_json::to_string(&cursor)?);
                     }
                     cursor.fill_card(&mut more);
+                    // Every agent at every depth, where the reader above sees the first only.
+                    more["subagents"] = serde_json::Value::Array(crate::agents::list(&db, id, matches!(task.state.as_str(), "starting" | "running" | "interrupted")));
                 }
             }
             // F12: partial reply tail when a transcript path is recorded on the task.
@@ -2475,6 +2481,16 @@ fn command() -> Result<u8> {
             let id = target(o.one("type ID [--text T] [--key K] [--enter]")?)?;
             let text = o.text("text")?.unwrap_or_default();
             attach::type_in(&db, id, &text, &o.all("key"), o.has("enter"))?;
+        }
+        "agents" => {
+            let o = Opts::parse(args, &[], &["json"])?;
+            let what = "agents ID [AGENT] [--json]";
+            let (id, agent) = match o.rest.as_slice() {
+                [id] => (target(id)?, None),
+                [id, agent] => (target(id)?, Some(agent.as_str())),
+                _ => bail!("Use {what}"),
+            };
+            print!("{}", crate::agents::told(&mut db, id, agent, o.has("json"))?);
         }
         "screen" => {
             let o = Opts::parse(args, &["lines"], &[])?;

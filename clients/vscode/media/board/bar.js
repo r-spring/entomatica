@@ -319,7 +319,7 @@ function eaCardTools(node, t, acts) {
   if (classicMode()) return;
   const strip = el("div", { className: "ea-strip" });
   for (const [label, selector] of [["Question", ".asks"], ["Reply", '[data-sec="reply"]'], ["Terminal", '[data-sec="terminal"]'], ["Changes", '[data-sec="work"]'],
-    ["Checks", '[data-sec="checks"]'], ["Prompts", '[data-sec="turns"]'], ["Subtasks", '[data-sec="run"]'], ["Activity", '[data-sec="activity"]']]) {
+    ["Checks", '[data-sec="checks"]'], ["Prompts", '[data-sec="turns"]'], ["Agents", '[data-sec="run"]'], ["Activity", '[data-sec="activity"]']]) {
     const dest = node.querySelector(selector);
     if (!dest || dest.hidden) continue;
     const b = button(label, () => eaJump(dest), "Go to " + label, "b-ghost");

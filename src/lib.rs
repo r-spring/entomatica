@@ -1,5 +1,6 @@
 //! Entomatica: a board of interactive agent sessions that needs no editor.
 pub mod activity;
+mod agents;
 mod agy;
 mod alike;
 mod attach;

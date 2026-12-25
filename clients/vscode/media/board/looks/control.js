@@ -379,6 +379,7 @@
         t.account ? el("span", { textContent: t.account }) : null,
         t.isolated ? el("span", { textContent: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." }) : null),
       line.text ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null,
+      BoardAgents.strip(t),
       el("div", { className: "cd-acts" }, ...eaCardButtons(peekOf(t, main)), el("span", { className: "cd-acts-end" }, moreButton(t), stop)));
 
     if (draggable) {
@@ -427,7 +428,7 @@
       ...kids.map((k) => {
         const kst = columnOf(k), kkey = providerKey(k), kperm = permPosture(k.permission);
         const kacts = cardActions(k, false);
-        return el("div", { className: `cd-kid ${(STATUS_INFO[kst] || STATUS_INFO.queued).cls}${boardUi.sel === k.id ? " on" : ""}`, data: { id: k.id, provider: kkey, perm: kperm } },
+        return [el("div", { className: `cd-kid ${(STATUS_INFO[kst] || STATUS_INFO.queued).cls}${boardUi.sel === k.id ? " on" : ""}`, data: { id: k.id, provider: kkey, perm: kperm } },
           el("button", { type: "button", className: "cd-kid-btn", title: `Subtask #${k.n}: ${k.title}`, data: { open: "1", id: k.id } },
             statusIcon(kst),
             el("span", { className: "cd-dot" }),
@@ -436,7 +437,7 @@
             el("span", { className: "cd-kid-title", textContent: k.title, title: k.title }),
             el("span", { className: "cd-kid-meta", textContent: modelName(k) || providerLabel(k) })),
           kperm === "bypass" ? el("span", { className: "cd-perm bypass", title: "Bypass permissions: skips all approval prompts." }, icon("shield")) : null,
-          eaPeekButton(peekOf(k, kacts.main), true), ...(kacts.main.slice(0, 1)), moreButton(k));
+          eaPeekButton(peekOf(k, kacts.main), true), ...(kacts.main.slice(0, 1)), moreButton(k)), BoardAgents.strip(k)];
       }));
 
     return el("article", {
@@ -454,6 +455,7 @@
         permBadgeEl(t.permission, t.provider),
         t.account ? el("span", { textContent: t.account }) : null),
       line.text ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null,
+      BoardAgents.strip(t),
       el("div", { className: "cd-pod-bar" }, track, toggleBtn),
       el("div", { className: "cd-acts" }, ...eaCardButtons(peekOf(t, main)), el("span", { className: "cd-acts-end" }, moreButton(t), stop)),
       kidsBox);
