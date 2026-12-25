@@ -84,7 +84,7 @@ test('pure validation: rejects path traversal, reserved names, secret tokens, an
   }
   assert.equal(pe.validateProfileName('research-strict_1.0'), '');
 
-  assert.notEqual(pe.validateCapabilityId('sk-ant-12345', { strict: true, mode: 'allow' }), '');
+  assert.notEqual(pe.validateCapabilityId('sk-ant-1234567890', { strict: true, mode: 'allow' }), '');
   assert.notEqual(pe.validateCapabilityId('*', { strict: true, mode: 'allow' }), '');
   assert.equal(pe.validateCapabilityId('*', { strict: false, mode: 'allow' }), '');
   assert.equal(pe.validateCapabilityId('*', { strict: true, mode: 'deny' }), '');
@@ -287,4 +287,83 @@ test('a click outside closes the editor only while there is nothing in it to los
   assert.equal(outside(), 'closerequest', 'it is being saved');
   answer('save', 'req-2', { profiles: [{ name: 'mine', scope: 'personal', profile: { name: 'mine' } }] });
   assert.equal(outside(), 'any', 'it is saved');
+});
+
+// What the command prints (src/profiles.rs): a `list` row, joined by the editor with what `show`
+// says of it, and a `templates` row, which keeps the lists under `profile`.
+const savedRow = (name, more = {}) => ({
+  name, scope: 'personal', strict: true, description: 'Only docs', digest: 'd'.repeat(64), providers: ['claude'], verified_providers: [], stale_providers: [],
+  updated_at: '2026-12-25T16:57:58Z', overrides_personal: false, attestations: {},
+  profile: { schema_version: 1, name, description: 'Only docs', strict: true, notes: 'Keep it narrow', updated_at: '2026-12-25T16:57:58Z',
+    providers: { claude: { mcp_allow: ['docs'], mcp_deny: ['claude-in-chrome'], skills_allow: ['review'], skills_deny: [], plugins_allow: [], plugins_deny: [], credentials: ['env:DOCS_TOKEN'] } } },
+  ...more,
+});
+function openedWith(profiles, state = {}) {
+  const sent = [];
+  const ctrl = pe.createProfileEditorController(makeFakeDomDeps(sent));
+  ctrl.open();
+  ctrl.receive({ type: 'profileEditorResult', action: 'load', requestId: 'req-1', state: { profiles, templates: [], scopes: { personal: true, board: true }, errors: [], ...state } });
+  return { ctrl, sent };
+}
+
+test('a saved profile that is opened, given another description and saved keeps everything else', () => {
+  const { ctrl, sent } = openedWith([savedRow('claude-only')]);
+  assert.equal(ctrl.elements.notesInput.value, 'Keep it narrow');
+  ctrl.elements.descInput.value = 'Docs only';
+  ctrl.elements.descInput.oninput();
+  ctrl.requestSave();
+  assert.deepEqual(sent.at(-1).payload.profile, { ...savedRow('claude-only').profile, description: 'Docs only', updated_at: '' });
+});
+
+test('a saved profile whose contents did not come is not drawn empty, where Save would empty it', () => {
+  const { ctrl, sent } = openedWith([savedRow('claude-only', { profile: undefined })]);
+  assert.equal(ctrl.getDraft().isNew, true);
+  assert.match(ctrl.elements.errorEl.textContent, /claude-only/);
+  assert.equal(ctrl.elements.saveBtn.disabled, false);
+  ctrl.requestSave();
+  assert.equal(sent.length, 1, 'nothing is saved');
+});
+
+test('a template from the command brings its lists and notes', () => {
+  const providers = Object.fromEntries(pe.PROVIDER_IDS.map((id) => [id, { mcp_allow: ['docs', 'fetch'], mcp_deny: ['claude-in-chrome'], skills_allow: ['research'], skills_deny: [], plugins_allow: [], plugins_deny: [] }]));
+  const { ctrl } = openedWith([], { templates: [{ name: 'research-only', scope: 'template', strict: true, description: 'Research', digest: 'e'.repeat(64),
+    profile: { schema_version: 1, name: 'research-only', description: 'Research', strict: true, providers, notes: 'Verify first', updated_at: '' } }] });
+  ctrl.applyTemplatePreset('research-only');
+  assert.deepEqual(ctrl.getDraft().providers, providers);
+  assert.equal(ctrl.getDraft().notes, 'Verify first');
+});
+
+test('a new profile is never saved over one that has its name', () => {
+  for (const [row, name, scope] of [
+    [savedRow('docs'), 'docs', 'personal'],
+    [savedRow('docs'), 'Docs', 'personal'],
+    [savedRow('docs', { scope: 'board' }), 'docs', 'board'],
+    [savedRow('docs', { scope: 'board', overrides_personal: true }), 'docs', 'personal'],
+  ]) {
+    const { ctrl, sent } = openedWith([row]);
+    ctrl.selectNewProfile();
+    ctrl.elements.scopeSelect.value = scope;
+    ctrl.elements.scopeSelect.onchange();
+    ctrl.elements.nameInput.value = name;
+    ctrl.elements.nameInput.oninput();
+    ctrl.requestSave();
+    assert.equal(sent.length, 1, `${name} (${scope}) was sent`);
+    assert.match(ctrl.elements.nameError.textContent, /exists/);
+    ctrl.elements.nameInput.value = 'other';
+    ctrl.elements.nameInput.oninput();
+    ctrl.requestSave();
+    assert.equal(sent.at(-1).type, 'profileSave');
+  }
+});
+
+test('a word is a secret only where the engine says so', () => {
+  for (const [text, secret] of [['task-runner', false], ['desk-research-notes', false], ['sk-ant-12345', false], ['sk-ant-1234567890', true],
+    ['key:ghp_0123456789', true], ['Aghp_0123456789', false], ['-----BEGIN KEY', true]]) {
+    assert.equal(pe.looksLikeSecret(text), secret, text);
+  }
+});
+
+test('a list the command could not read is said, not shown as no profiles', () => {
+  const { ctrl } = openedWith([], { errors: ['parsing Docs.json'] });
+  assert.match(ctrl.elements.errorEl.textContent, /parsing Docs\.json/);
 });

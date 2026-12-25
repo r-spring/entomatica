@@ -40,7 +40,7 @@
   const CAP_ID_RE = /^[\w.@:/-]{1,200}$/;
   const SECRET_PATTERNS = [
     'sk-', 'ghp_', 'gho_', 'github_pat_', 'xoxb-', 'xoxp-', 'xoxa-', 'xoxr-',
-    'AKIA', 'AIza', 'eyJ', '-----BEGIN ',
+    'AKIA', 'AIza', 'eyJ',
   ];
 
   function emptyProviderCaps() {
@@ -101,9 +101,16 @@
     },
   ]);
 
+  // As the engine's looks_like_secret (src/profiles.rs): a known prefix that begins a word and has ten
+  // or more characters after it. "task-runner" is an ordinary name.
   function looksLikeSecret(text) {
     const s = String(text || '');
-    return SECRET_PATTERNS.some((prefix) => s.includes(prefix));
+    return s.includes('-----BEGIN ') || SECRET_PATTERNS.some((prefix) => {
+      for (let at = s.indexOf(prefix); at >= 0; at = s.indexOf(prefix, at + prefix.length)) {
+        if (!/[\p{Alphabetic}\p{N}]$/u.test(s.slice(0, at)) && /^[\w.-]{10}/.test(s.slice(at + prefix.length))) return true;
+      }
+      return false;
+    });
   }
 
   function hasControlChars(text, allowMultiline) {
@@ -188,6 +195,9 @@
         out[key] = normalizeList(src[key]);
       }
     }
+    // References the engine keeps with the lists (account:NAME, env:VAR). Not shown here, never dropped.
+    const credentials = normalizeList(src.credentials);
+    if (credentials.length) out.credentials = credentials;
     return out;
   }
 
@@ -219,6 +229,7 @@
   function draftFromProfile(profile, scope) {
     if (!profile || typeof profile !== 'object') return createEmptyDraft(scope);
     const resolvedScope = scope || profile.scope || 'personal';
+    const named = profile.providers && typeof profile.providers === 'object' ? profile.providers : {};
     return {
       isNew: false,
       dirty: false,
@@ -228,7 +239,8 @@
       description: typeof profile.description === 'string' ? profile.description : '',
       strict: profile.strict === true,
       notes: typeof profile.notes === 'string' ? profile.notes : '',
-      providers: cloneProviders(profile.providers),
+      // Only the providers it names: a strict profile refuses to start any other.
+      providers: Object.fromEntries(Object.entries(cloneProviders(named)).filter(([id]) => named[id])),
       digest: typeof profile.digest === 'string' ? profile.digest : '',
       updatedAt: typeof profile.updated_at === 'string' ? profile.updated_at : '',
     };
@@ -238,6 +250,8 @@
     const list = Array.isArray(templates) && templates.length ? templates : BUILTIN_TEMPLATES;
     const tpl = list.find((t) => t && t.name === templateName);
     if (!tpl) return null;
+    // `profiles templates --json` keeps the template's own fields under `profile`.
+    const own = tpl.profile && typeof tpl.profile === 'object' ? tpl.profile : tpl;
     const name = typeof targetName === 'string' && targetName.trim() ? targetName.trim() : `${tpl.name}-custom`;
     return {
       isNew: true,
@@ -245,10 +259,10 @@
       originalName: '',
       scope: scope === 'board' ? 'board' : 'personal',
       name,
-      description: typeof tpl.description === 'string' ? tpl.description : '',
-      strict: tpl.strict === true,
-      notes: typeof tpl.notes === 'string' ? tpl.notes : '',
-      providers: cloneProviders(tpl.providers),
+      description: typeof own.description === 'string' ? own.description : '',
+      strict: own.strict === true,
+      notes: typeof own.notes === 'string' ? own.notes : '',
+      providers: cloneProviders(own.providers),
       digest: '',
       updatedAt: '',
     };
@@ -375,7 +389,7 @@
   function serializeProfilePayload(draft) {
     const providers = {};
     for (const provider of PROVIDER_IDS) {
-      providers[provider] = normalizeProviderCaps(draft.providers?.[provider]);
+      if (draft.providers?.[provider]) providers[provider] = normalizeProviderCaps(draft.providers[provider]);
     }
     return {
       schema_version: SCHEMA_VERSION,
@@ -630,8 +644,15 @@
     function selectSavedProfile(name, scope) {
       const rec = findSavedRecord(name, scope);
       if (!rec) return;
+      // Its row in the list says nothing of what it allows. Drawn from that alone it would look empty,
+      // and Save would then make it so.
+      if (!rec.profile || typeof rec.profile !== 'object') {
+        selectNewProfile();
+        setError(`The profile "${rec.name}" could not be read, so it is not opened here.`);
+        return;
+      }
       selectedKey = `${rec.scope}:${rec.name}`;
-      draft = draftFromProfile(rec.profile || rec, rec.scope);
+      draft = draftFromProfile(rec.profile, rec.scope);
       if (rec.digest) draft.digest = rec.digest;
       syncInputsFromDraft();
       setNameError('');
@@ -877,6 +898,16 @@
         setError(check.errors.join(' '));
         return;
       }
+      // The command replaces a profile of the same name without asking, and where file names ignore
+      // case it does so for another case too. A board override can hide a personal profile of its name.
+      const wanted = draft.name.trim().toLowerCase();
+      const taken = draft.isNew && editorState.profiles.find((p) => p && String(p.name).toLowerCase() === wanted
+        && (p.scope === draft.scope || (draft.scope === 'personal' && p.overrides_personal)));
+      if (taken) {
+        setNameError(`A ${draft.scope} profile named "${taken.name}" exists. Choose another name, or open that one to change it.`);
+        setError('');
+        return;
+      }
       setNameError('');
       setError('');
       const requestId = makeRequestId();
@@ -999,6 +1030,7 @@
         } else {
           selectNewProfile();
         }
+        if (editorState.errors.length) setError(editorState.errors.join(' '));
       } else if (action === 'save') {
         statusEl.textContent = draft.strict
           ? 'Profile saved. Click Verify explicitly before starting a strict session.'
