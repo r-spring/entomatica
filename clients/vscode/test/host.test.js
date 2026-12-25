@@ -1650,6 +1650,20 @@ test('sign-ins set to be asked every month are not asked without a pause', async
   assert.ok(delays[0] > 0 && delays[0] <= 2 ** 31 - 1, `every ${delays[0]} ms`);
 });
 
+test('Finish goes on when the program of the task\u2019s terminal never started', { timeout: 10000 }, async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  await page.tell({ type: 'add', title: 'First card', provider: 'claude', place: 'terminal', prompt: 'One' });
+  Object.assign(s.fake.board.tasks[0], { state: 'review', group: 'review' });
+  await page.tell({ type: 'refresh' });
+  // The editor says a terminal's process id only once its program runs.
+  s.client.terminals.set(1, { options: {}, show() {}, dispose() {}, processId: new Promise(() => {}) });
+  await page.tell({ type: 'finish', id: 1 });
+  assert.deepEqual(s.fake.sent('done'), [['done', '1']]);
+  assert.deepEqual(page.last('finishing').active, {}, 'the next Finish does not wait for it');
+});
+
 test('search opens the card picked, and the error log is shown oldest first', async (t) => {
   const s = await open(t, true, { command: '0.4.0' });
   await s.say({ type: 'add', title: 'Navigation' });

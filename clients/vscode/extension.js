@@ -3092,7 +3092,9 @@ class Client {
       log('no extra matching panel tabs found to close');
     }
     if (task.provider === 'claude' && task.place === 'panel') await this.closeClaudeTab(task, log);
-    return termPidPromise;
+    // Not the promise by itself: this function would wait for it, and a terminal whose program never
+    // started never says its process id.
+    return { termPidPromise };
   }
 
   // End the task's panel owner process and any lingering task terminal process tree so orphans do
@@ -3224,7 +3226,7 @@ class Client {
 
         this.setFinishing(id, 'Closing panel\u2026');
         log('step 2/4: closing panel tabs and task terminal before repository actions');
-        const termPidPromise = await this.closeTaskPanel(liveTask, log);
+        const { termPidPromise } = await this.closeTaskPanel(liveTask, log);
 
         this.setFinishing(id, 'Cleaning up helpers\u2026');
         log('step 3/4: killing leftover panel/terminal helper processes');
