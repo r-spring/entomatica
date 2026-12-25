@@ -296,14 +296,14 @@ function eaPeekButton(m, compact) {
   b.classList.add("ea-peek"); b.dataset.focusKey = "peek:" + m.id; b.ariaLabel = label + " · " + m.title;
   return b;
 }
-// Open question goes to the session itself, at its newest line, where the question is answered.
+// Focus on a card that asked goes to the session itself, at its newest line, where the question is answered.
 function eaQuestionButton(m, compact) {
-  const b = button(compact ? "" : "Open question", (e) => { e.stopPropagation(); ea.seen.set(m.id, eaRevision(m.t)); send("show", { id: m.t.n }); },
+  const b = button(compact ? "" : "Focus", (e) => { e.stopPropagation(); ea.seen.set(m.id, eaRevision(m.t)); send("show", { id: m.t.n }); },
     "Open the panel or terminal it runs in, at the bottom, to answer it", compact ? "b-ghost" : "b-pri", compact ? "eye" : undefined);
-  b.classList.add("ea-peek"); b.dataset.focusKey = "question:" + m.id; b.ariaLabel = "Open question · " + m.title;
+  b.classList.add("ea-peek"); b.dataset.focusKey = "question:" + m.id; b.ariaLabel = "Focus · " + m.title;
   return b;
 }
-// A card's buttons: Peek, then its own. Open question already goes where Focus or Open panel would,
+// A card's buttons: Peek, then its own. The Focus above already goes where its own Focus or Open panel would,
 // so a card that asked shows one of them, with Peek as an eye beside it.
 function eaCardButtons(m) {
   const asks = eaShowsQuestion(m);
