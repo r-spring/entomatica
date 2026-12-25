@@ -7,7 +7,7 @@
 //   media/board/core.js
 // Changed: the state and the task shape are the standalone command's; el() also takes nested lists
 // and skips empty data values; card terminals and drafts for plans are not here. Copy on select is
-// in board/copy-select.js.
+// in board/copy-select.js. A click outside a dialog closes it while it holds nothing unsaved.
 const vscode = acquireVsCodeApi();
 const savedDrafts = vscode.getState?.() || {};
 // Every look is drawn in the Entomatica presentation: there is no other one in this project.
@@ -16,7 +16,8 @@ let state = {
   mode: "loading", folder: "", error: "", here: [], tasks: [], live: [], accounts: [], limit: 0, occupied: 0,
   trusted: true, look: {}, prefs: {}, screens: {}, pushed: false, command: "", details: {}, changes: {},
   // With a 0.5.0 command: the saved prompts, and each provider's models (provider -> { at, choices }).
-  prompts: null, models: null,
+  // `modelAsks` are the providers being asked for theirs now, `modelFails` why one did not answer.
+  prompts: null, models: null, modelAsks: [], modelFails: {},
   // With a 0.6.0 command: every sign-in and what its program last said, the sign-ins seen at a
   // limit, and whether their programs are being asked now. Null from an older one.
   usage: null, limits: null, usageBusy: false,
@@ -75,7 +76,18 @@ const choose = (label, items, tip) => fillSelect(el("select", { ariaLabel: label
 const field = (label, ...controls) => el("div", { className: "fld" }, label ? el("label", { textContent: label }) : null, ...controls);
 const isHighContrast = () => document.body.matches(".vscode-high-contrast, .vscode-high-contrast-light");
 const cssEsc = (s) => (typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(s)) : String(s));
-const openDialog = (dlg) => { if (!dlg.isConnected) document.body.append(dlg); if (!dlg.open) dlg.showModal(); };
+// A click outside a dialog closes it, as its Close does, until something is typed or picked in it:
+// then only its own buttons and Escape do, so a stray click loses nothing. `live` is for a dialog
+// whose choices apply at once, with nothing to lose. An editor too old to know closedby ignores it.
+function openDialog(dlg, { live = false } = {}) {
+  if (!dlg.isConnected) document.body.append(dlg);
+  if (dlg.open) return;
+  dlg.setAttribute("closedby", "any");
+  if (!live) dlg.oninput = dlg.onchange = (e) => { if (e.isTrusted) holdDialog(dlg); };
+  dlg.showModal();
+}
+// It holds work that a click outside it must not drop.
+const holdDialog = (dlg) => dlg.setAttribute("closedby", "closerequest");
 const send = (type, extra = {}) => vscode.postMessage({ type, ...extra });
 function button(label, onclick, title, kind, iconName) {
   const b = el("button", { type: "button", textContent: label, onclick, title: title || "" });

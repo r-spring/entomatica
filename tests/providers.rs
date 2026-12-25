@@ -2890,6 +2890,7 @@ fn codex_panel() {
     let start = &sent[1];
     assert_eq!(start["method"], "thread/start", "{log}");
     assert_eq!((start["params"]["approvalPolicy"].as_str(), start["params"]["sandbox"].as_str()), (Some("on-request"), Some("workspace-write")));
+    assert_eq!(start["params"]["approvalsReviewer"], "auto_review");
     assert_eq!(start["params"]["model"], "gpt-test");
     assert_eq!(start["params"]["config"]["shell_environment_policy.set"]["ENTOMATICA_TASK"], "1");
     let task = bench.task(1);
@@ -4287,6 +4288,13 @@ fn models() {
     assert!(bench.seen("claude.json").is_none());
     bench.inside("1", &["models", "--json"]);
 
+    // What Grok's own program keeps beside its list: names and efforts it does not print.
+    let grok_home = bench.temp.path().join("user").join(".grok");
+    fs::create_dir_all(&grok_home).unwrap();
+    let cache = json!({ "models": { "grok-4.7": { "info": { "name": "Grok 4.7", "reasoning_efforts": [
+        { "value": "xhigh", "label": "Extra High" }, { "value": "high", "label": "High", "default": true }, { "value": "low", "label": "Low" },
+    ] } } } });
+    fs::write(grok_home.join("models_cache.json"), cache.to_string()).unwrap();
     let said = bench.ok(&["models", "sync"]);
     for line in [
         "claude: 3 models listed",
@@ -4343,6 +4351,13 @@ fn models() {
         "{grok}"
     );
     assert_eq!(grok["choices"][0]["default"], true);
+    assert_eq!(grok["choices"][0]["efforts"], json!(["low", "high", "xhigh"]));
+    assert_eq!(grok["choices"][0]["default_effort"], "high");
+    // Each provider's permissions are its own, by its own names.
+    let named = |row: &Value| -> Vec<String> { row["permissions"].as_array().unwrap().iter().map(|p| p["label"].as_str().unwrap().to_owned()).collect() };
+    assert_eq!(named(&codex), ["Read only", "Ask for approval", "Approve for me", "Full access"]);
+    assert_eq!(named(&claude), ["Manual", "Accept edits", "Plan", "Auto", "Bypass permissions"]);
+    assert_eq!((&claude["panel_takes_permission"], &grok["panel_takes_permission"]), (&json!(true), &json!(false)));
     assert_eq!(grok["models"].as_array().unwrap().len(), 4);
     // Antigravity lists an id for each effort: one choice a model, with its efforts.
     let agy = of(&kept, "antigravity");
@@ -4531,6 +4546,8 @@ fn others() {
         &["-m", "m1"][..],
         &["-c", "model_reasoning_effort=\"high\""],
         &["-a", "on-request", "-s", "workspace-write"],
+        // Auto is Codex's "Approve for me": its own reviewer, said by name.
+        &["-c", "approvals_reviewer=\"auto_review\""],
         &["--", "Do the thing"],
     ] {
         assert!(has(&codex, run), "{run:?} missing from {codex:?}");

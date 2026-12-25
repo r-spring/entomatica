@@ -37,7 +37,7 @@ test('Control Desk: run recipes default, sanitize, deduplicate, and strip Antigr
       { id: 'r1', name: 'Deep Agy', provider: 'antigravity', model: 'gemini-4-neon', effort: 'xhigh', permission: 'bypass', place: 'panel', account: 'should-clear' },
       { id: 'r1', name: 'Duplicate id skipped', provider: 'claude' },
       { name: '   ', provider: 'claude' },
-      { id: 'r2', name: 'Bad fields', provider: 'nope', effort: 'ultra', permission: 'root', place: 'moon' },
+      { id: 'r2', name: 'Bad fields', provider: 'nope', effort: 'warp', permission: 'root', place: 'moon' },
     ],
   });
   assert.equal(custom.length, 2);

@@ -193,7 +193,8 @@ window.addEventListener("message", (event) => {
     case "accounts": state = { ...state, accounts: Array.isArray(m.accounts) ? m.accounts.filter((a) => a && typeof a.name === "string") : [] }; break;
     // With a 0.5.0 command: the saved prompts, and the models each provider's program listed.
     case "prompts": state = { ...state, prompts: Array.isArray(m.prompts) ? m.prompts.filter((p) => p && typeof p.id === "string" && typeof p.name === "string") : [] }; break;
-    case "models": state = { ...state, models: m.providers && typeof m.providers === "object" && !Array.isArray(m.providers) ? m.providers : {} }; modelsRev += 1; break;
+    case "models": state = { ...state, models: m.providers && typeof m.providers === "object" && !Array.isArray(m.providers) ? m.providers : {},
+      modelAsks: Array.isArray(m.asking) ? m.asking : [], modelFails: m.failed && typeof m.failed === "object" ? m.failed : {} }; modelsRev += 1; break;
     // With a 0.6.0 command: every sign-in a task could run on, the sign-ins seen at a limit, and
     // whether their programs are being asked now.
     case "usage": state = { ...state, usage: Array.isArray(m.usage) ? m.usage.filter((r) => r && PROVIDER_NAMES[r.provider] && typeof r.dir === "string") : [] }; break;
@@ -214,8 +215,9 @@ window.addEventListener("message", (event) => {
     case "peerDraft": if (typeof peerDraftReceive === "function") peerDraftReceive(m); return;
     // Dictate: where this window's recording stands, and words for a box of this page.
     case "dictating": dictationState(m); return;
-    case "dictatedLive": dictationWords(m, false); return;
-    case "dictated": dictationWords(m, true); return;
+    case "dictated": dictationWords(m); return;
+    // Dictate's setup (speech-setup.js): what the editor says of this computer, a download and its check.
+    case "speechSetup": BoardSpeechSetup.receive(m); return;
     // Refine draft: a round this page asked for opened its terminal, came back, or gave nothing (refine.js).
     case "refining": case "refined": case "refineFailed": takeRefine(m); return;
     // Whether a line typed into a held session from its card went.
@@ -284,6 +286,11 @@ document.addEventListener("keydown", (e) => {
   const pop = e.key === "Escape" && typeof notifBoardPopup === "function" ? notifBoardPopup() : null;
   if (pop) { e.stopPropagation(); pop.close(); }
 });
+// So does everything else in front of the cards, once the click has done what it was for. Heard at the
+// window, first, while a menu this press is about to close (card.js, refine.js) still says it is open.
+const clickAway = BoardClickAway.create({ layers: openLayers, menuOpen: () => !!openMenuEl || !refineWith.hidden, focused: () => document.activeElement });
+window.addEventListener("pointerdown", clickAway.down, true);
+window.addEventListener("click", clickAway.click, true);
 // Ages such as "5 min" go stale without this, and a snoozed task whose time has passed comes back.
 // A running task that has gone Stale since (card.js, staleSince) is drawn again too.
 let staleShown = "";

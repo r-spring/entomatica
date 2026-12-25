@@ -140,6 +140,10 @@ function fakeWebview(name) {
   return { name, posted, cspSource: 'test:', asWebviewUri: (u) => u.fsPath, postMessage: (m) => { posted.push(m); return Promise.resolve(true); }, onDidReceiveMessage: () => ({ dispose() {} }) };
 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
+// Waits for what a test expects, for a computer too busy to answer within settle's 30 ms.
+const until = async (check) => {
+  for (let i = 0; i < 600 && !check(); i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+};
 const ofType = (webview, type) => webview.posted.filter((m) => m && m.type === type);
 
 const editor = fakeEditor();
@@ -422,7 +426,7 @@ test('governed run: a detail naming a run delivers runReport and runReadiness li
   calls.length = 0;
   try {
     client.runForDetail({ type: 'detail', id: 7, run_id: 3 });
-    await settle();
+    await until(() => ofType(b, 'runReadiness').length);
     for (const w of [a, b]) {
       assert.deepEqual(ofType(w, 'runReport').map((m) => [m.root, m.runId, m.report.run.id]), [['7', 3, 3]]);
       assert.deepEqual(ofType(w, 'runReadiness').map((m) => [m.root, m.runId, m.readiness.ready]), [['7', 3, false]]);

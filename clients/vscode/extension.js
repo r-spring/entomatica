@@ -17,6 +17,7 @@ const path = require('path');
 const PAGE = require('./media/board/manifest.js');
 // Dictate: the microphone and the local speech programs.
 const speech = require('./speech.js');
+const { createSpeechSetup } = require('./speech-setup.js');
 // Antigravity's own panel: its local server, a task's conversation and the tab that shows it.
 const agy = require('./antigravity.js');
 // F89: real terminal inside a held running task's open card, from `attach ID --frames`.
@@ -185,6 +186,10 @@ const CONTEXTS = { none: 'Only its text and the subject', tasks: 'With related t
 const PROMPT_LIMIT = 64 << 10;
 // Asking a provider's program for its models waits up to 30 seconds for each one.
 const SYNC_WAIT = 90000;
+// A form that shows a provider has its models listed when the list kept is older than this, and one
+// that could not be listed is not asked again by itself sooner than this.
+const MODELS_FRESH = 24 * 60 * 60;
+const MODELS_AGAIN = 10 * 60 * 1000;
 // Where an account's own settings are on the web. The addresses are the original app's
 // (src/extension.ts, its accountSettings handlers; r-spring/entomatical
 // development/entomatica at 1a7e7f0, GNU GPL v3); changed: kept here by provider. Grok and
@@ -308,7 +313,7 @@ const DELEGATE_LIMITS = [
 
 // What the person is told once, before the first task opens in Codex's panel.
 const CODEX_QUESTION = [
-  'The task\u2019s conversation runs in Codex\u2019s own panel in this window. It starts with the approval policy and sandbox of the task\u2019s permission: Ask and Plan start it on request with a read-only sandbox, Edits and Auto on request with a sandbox that may write in its folder, Bypass never asks and has full access, and no permission leaves both to Codex\u2019s own settings.',
+  'The task\u2019s conversation runs in Codex\u2019s own panel in this window. It starts with the approval policy and sandbox of the task\u2019s permission: Read only starts it on request with a read-only sandbox, Ask for approval on request with a sandbox that may write in its folder, Approve for me the same with Codex\u2019s own reviewer answering the approvals it judges safe, Full access never asks, and no permission leaves all of it to Codex\u2019s own settings.',
   'You answer its approvals and questions there, in the panel. Entomatica never answers one, and this window never sends a prompt itself: the process that runs the task for the board sends the task\u2019s prompt once the panel has its conversation open.',
   'The board gives the commands that conversation runs the task\u2019s identity, so that an entomatica command it runs is held to what a session may do. That has not been proved with a real Codex yet, and after this window reloads it may not hold for a conversation carried on. Where it does not hold, an entomatica command the conversation runs counts as your own: it could stop, finish, merge or delete tasks. Read what it asks to run before you approve it.',
   'You are asked this once in this VS Code profile.',
@@ -802,9 +807,12 @@ function refineAnswersOf(given) {
   return pairs;
 }
 
-// Each provider's models as `entomatica models --json` prints them: provider -> { at, choices }.
+// Each provider's models as `entomatica models --json` prints them: provider -> { at, choices }, and
+// from a command that says them, its permissions and efforts in its own names.
 function modelsOf(found) {
   const out = {};
+  const effort = (e) => typeof e === 'string' && /^[a-z0-9_-]{1,20}$/i.test(e);
+  const line = (text, most) => (typeof text === 'string' ? text.trim().slice(0, most) : '');
   for (const row of found && Array.isArray(found.providers) ? found.providers : []) {
     if (!row || typeof row.provider !== 'string' || !Object.hasOwn(PROVIDERS, row.provider) || out[row.provider]) continue;
     const choices = (Array.isArray(row.choices) ? row.choices : [])
@@ -813,11 +821,23 @@ function modelsOf(found) {
         value: c.value.trim(),
         id: typeof c.id === 'string' && c.id.trim() ? c.id.trim() : c.value.trim(),
         label: typeof c.label === 'string' && c.label.trim() ? c.label.trim().slice(0, 120) : c.value.trim(),
-        efforts: (Array.isArray(c.efforts) ? c.efforts : []).filter((e) => typeof e === 'string' && /^[a-z0-9_-]{1,20}$/i.test(e)),
+        efforts: (Array.isArray(c.efforts) ? c.efforts : []).filter(effort),
+        ...(effort(c.default_effort) ? { defaultEffort: c.default_effort } : {}),
         default: c.default === true,
         hidden: c.hidden === true,
       }));
-    out[row.provider] = { at: Number.isFinite(row.at) && row.at > 0 ? row.at : 0, choices };
+    const own = { at: Number.isFinite(row.at) && row.at > 0 ? row.at : 0, choices };
+    if (Array.isArray(row.permissions)) {
+      own.permissions = row.permissions
+        .filter((p) => p && PERMISSIONS.includes(p.value) && line(p.label, 60))
+        .map((p) => ({ value: p.value, label: line(p.label, 60), about: line(p.about, 200) }));
+      own.panelPermission = row.panel_takes_permission !== false;
+    }
+    if (Array.isArray(row.efforts)) own.efforts = row.efforts.filter(effort);
+    if (row.effort_names && typeof row.effort_names === 'object') {
+      own.effortNames = Object.fromEntries(Object.entries(row.effort_names).filter(([e, name]) => effort(e) && line(name, 40)).map(([e, name]) => [e, line(name, 40)]));
+    }
+    out[row.provider] = own;
   }
   return out;
 }
@@ -1118,6 +1138,7 @@ class Client {
     this.dictationItem = undefined;
     this.dictatingShown = false; // what entomatica.dictating was last set to
     this.speechRecorder = undefined; // the recorder to run, when not this sidebar's own (a test's)
+    this.speechSetup = createSpeechSetup({ vscode, client: this, splitCommand }); // its screen, and its downloads
     // Antigravity's panel: the host its module is given (this window's own, unless a test gives one),
     // the module made from it, the `entomatica panel ID` this window runs for each task it opened
     // there, the tasks starting now, each conversation's tab, and the timer that asks the hub again.
@@ -1258,6 +1279,8 @@ class Client {
     this.details = new Map(); // task id -> the last `detail` line, for the cards that are open
     this.prompts = undefined; // the saved prompts, with a 0.5.0 command
     this.models = undefined; // each provider's models, with a 0.5.0 command
+    this.modelAsks = new Map(); // provider -> the asking for its models under way, or waiting its turn
+    this.modelFails = new Map(); // provider -> { at, text }: why its models could not be listed
     this.limits = undefined; // the sign-ins seen at a limit, with a 0.6.0 command
     this.usage = undefined; // every sign-in and what its program last said, with a 0.6.0 command
     this.moved = new Set(); // "id:attempt" of each stop at a usage limit already acted on
@@ -1527,7 +1550,7 @@ class Client {
     if (this.usage) webview.postMessage({ type: 'usage', usage: this.usage });
     if (this.syncing) webview.postMessage({ type: 'usageBusy', busy: true });
     if (this.prompts) webview.postMessage({ type: 'prompts', prompts: this.prompts });
-    if (this.models) webview.postMessage({ type: 'models', providers: this.models });
+    if (this.models) webview.postMessage(this.modelsMessage());
     if (this.horizonStatus) webview.postMessage({ type: 'horizon', horizon: this.horizonStatus });
     for (const screen of this.screens.values()) webview.postMessage(screen);
     for (const detail of this.details.values()) webview.postMessage(detail);
@@ -4568,7 +4591,7 @@ class Client {
       const found = await this.readObject(['models', '--json'], true);
       if (!found) return;
       this.models = modelsOf(found);
-      this.post({ type: 'models', providers: this.models });
+      this.post(this.modelsMessage());
     } finally {
       this.listing -= 1;
     }
@@ -4683,37 +4706,68 @@ class Client {
     }
   }
 
-  // List its models: the provider's own program is asked for its list, after a yes. No prompt is
-  // sent and no model is called, but the program does start for a few seconds. Passing 'all' asks
-  // every installed provider in one run.
-  async syncModels(provider) {
+  // What every page is told of the models: the lists, which providers are being asked now, and why
+  // one could not be listed. The forms say all of it under their Model menu.
+  modelsMessage() {
+    const message = { type: 'models', providers: this.models || {} };
+    if (this.modelAsks.size) message.asking = [...this.modelAsks.keys()];
+    if (this.modelFails.size) message.failed = Object.fromEntries([...this.modelFails].map(([provider, why]) => [provider, why.text]));
+    return message;
+  }
+
+  // List its models: the provider's own program is asked for its list. No prompt is sent and no
+  // model is called, but the program does start for a few seconds. Asked for by Refresh, and by a
+  // form that shows a provider whose list is missing or a day old (Robert, 2026-12-24: choosing a
+  // provider lists its models, with no question first). One provider is asked at a time; 'all' asks
+  // every one in turn.
+  syncModels(provider) {
     const all = provider === 'all';
-    if (!all && (typeof provider !== 'string' || !Object.hasOwn(PROVIDERS, provider))) return;
-    if (!this.awake()) return;
+    if (!all && (typeof provider !== 'string' || !Object.hasOwn(PROVIDERS, provider))) return undefined;
+    if (!this.awake()) return undefined;
     if (!this.handing()) return this.tooOld('Listing models', HANDING);
-    const name = all ? 'every installed agent' : PROVIDERS[provider];
-    const yes = all ? 'List models' : 'List its models';
-    const answer = await vscode.window.showInformationMessage(
-      all ? 'Ask every installed agent which models it has?' : `Ask ${name} which models it has?`,
-      {
-        modal: true,
-        detail: all
-          ? 'This starts each installed provider’s own program for a few seconds and asks it for its list of models. It sends no prompt and calls no model.'
-          : `This starts ${name}\u2019s own program for a few seconds and asks it for its list of models. It sends no prompt and calls no model.`,
-      },
-      yes,
-    );
-    if (answer !== yes) return;
-    const root = this.root();
-    const cli = cliPath();
-    if (!root || !cli) return this.refresh();
-    const args = ['--project', root, 'models', 'sync', ...(all ? [] : ['--provider', provider])];
-    const out = await exec(cli, args, SYNC_WAIT);
-    // It says how each provider went on its output, also when it exits with an error.
-    const said = out.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).join(' ');
-    if (said) vscode.window[out.ok ? 'showInformationMessage' : 'showWarningMessage']('Entomatica: ' + said);
-    else if (!out.ok) vscode.window.showErrorMessage('Entomatica: ' + (out.error || 'the models were not listed.'));
+    if (all) return Promise.all(Object.keys(PROVIDERS).map((one) => this.syncModels(one)));
+    if (this.modelAsks.has(provider)) return this.modelAsks.get(provider);
+    const before = [...this.modelAsks.values()];
+    const asking = Promise.all(before).then(() => this.askModels(provider));
+    this.modelAsks.set(provider, asking);
+    this.modelFails.delete(provider);
+    this.post(this.modelsMessage());
+    return asking;
+  }
+
+  async askModels(provider) {
+    try {
+      const root = this.root();
+      const cli = cliPath();
+      if (!root || !cli) throw new Error('the entomatica command was not found');
+      const out = await exec(cli, ['--project', root, 'models', 'sync', '--provider', provider], SYNC_WAIT);
+      // It says how the provider went on its output, also when it exits with an error.
+      const said = out.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).join(' ');
+      if (!out.ok) {
+        const why = (said || out.error || 'its program gave no answer').replace(/^[a-z]+: not asked: /, '').replace(/ The list kept from before is unchanged$/, '');
+        this.modelFails.set(provider, { at: Date.now(), text: why.slice(0, 300) });
+      }
+    } catch (error) {
+      this.modelFails.set(provider, { at: Date.now(), text: String((error && error.message) || error).slice(0, 300) });
+    } finally {
+      this.modelAsks.delete(provider);
+    }
     await this.readModels();
+    this.post(this.modelsMessage());
+  }
+
+  // A form shows this provider. Its list is read again first, since another window may have asked.
+  async wantModels(provider) {
+    if (typeof provider !== 'string' || !Object.hasOwn(PROVIDERS, provider) || !this.on() || !this.handing()) return;
+    const failed = this.modelFails.get(provider);
+    if (this.modelAsks.has(provider) || (failed && Date.now() - failed.at < MODELS_AGAIN)) return;
+    const fresh = () => {
+      const row = this.models && this.models[provider];
+      return !!row && row.choices.length > 0 && Date.now() / 1000 - row.at < MODELS_FRESH;
+    };
+    if (fresh()) return;
+    await this.readModels();
+    if (this.models && !fresh()) await this.syncModels(provider);
   }
 
   // Attach: the person picks files, and their paths go back to the page that asked, to go in the
@@ -5129,11 +5183,7 @@ class Client {
   // and Claude's panel are scrolled to the end too. Antigravity's, Codex's and Grok's panels take no
   // such request, and are only brought to the front.
   async showTask(id, bottom = false) {
-    if (!this.timingOut) {
-      this.timingOut = vscode.window.createOutputChannel('Entomatica timings');
-      if (this.context && Array.isArray(this.context.subscriptions)) this.context.subscriptions.push(this.timingOut);
-    }
-    return timings.measureTiming(this.timingOut, 'show', id, () => this._showTaskInner(id, bottom));
+    return timings.measureTiming(this.timingChannel(), 'show', id, () => this._showTaskInner(id, bottom));
   }
 
   async scrollDown(commands) {
@@ -6594,6 +6644,8 @@ class Client {
         }
         // A page that opens while this window records is told so. Otherwise it is told nothing more.
         if (this.dictation) this.paintDictation(webview);
+        // Setting up Dictate is part of a profile's first run, once there is a project folder open.
+        if (this.state && ['board', 'empty'].includes(this.state.mode)) this.speechSetup.offer(webview);
         // A refinement that ended while no page was open: the page that asked for it takes it.
         for (const ended of this.refineHeld.splice(0)) webview.postMessage(ended);
         // A draft another open view offers to copy (F229) is said to the page that just opened.
@@ -6770,6 +6822,8 @@ class Client {
         return this.managePrompts();
       case 'modelsSync':
         return this.syncModels(message.provider);
+      case 'modelsWanted':
+        return this.wantModels(message.provider);
       case 'attach':
         return this.attachFiles(webview);
       // F127: images or files pasted into a prompt box, as base64 ({ target, files: [{ name, data }] }).
@@ -6796,6 +6850,8 @@ class Client {
       case 'dictateCancel':
         if (this.dictation && this.dictation.owner === webview) this.cancelDictation();
         return undefined;
+      case 'speechSetup':
+        return this.speechSetup.handle(message);
       case 'detail': {
         const sink = [...this.sinks].find((s) => s.webview === webview);
         if (!sink) return undefined;
@@ -7808,6 +7864,15 @@ class Client {
     return this.prefs_;
   }
 
+  // The Output channel that says how long things took, made the first time it is written to.
+  timingChannel() {
+    if (!this.timingOut) {
+      this.timingOut = vscode.window.createOutputChannel('Entomatica timings');
+      if (this.context && Array.isArray(this.context.subscriptions)) this.context.subscriptions.push(this.timingOut);
+    }
+    return this.timingOut;
+  }
+
   // ---- Dictate --------------------------------------------------------------------------------
   // What you say goes into the box whose Dictate you pressed, or into the terminal where you pressed
   // F8. The microphone is recorded only from that press, by one recorder at a time in this window,
@@ -7822,6 +7887,12 @@ class Client {
   speechOptions() {
     const settings = vscode.workspace.getConfiguration('entomatica.speech');
     return speech.speechSettings((key, fallback) => settings.get(key, fallback));
+  }
+
+  // Where a pass of a speech program keeps its files until its words are read.
+  speechFolder() {
+    const storage = this.context.globalStorageUri && this.context.globalStorageUri.fsPath;
+    return storage ? path.join(storage, 'speech') : '';
   }
 
   dictate(webview, target) {
@@ -7839,10 +7910,10 @@ class Client {
     const problem = speech.setupProblem(options);
     if (problem) {
       this.paintDictation();
-      return this.setUpDictation(options.provider === 'off' ? '' : problem);
+      return this.setUpDictation(options.provider === 'off' ? '' : problem, who.owner);
     }
-    const storage = this.context.globalStorageUri && this.context.globalStorageUri.fsPath;
-    if (!storage) return vscode.window.showErrorMessage('Entomatica: Dictate has no private folder for its audio in this editor.');
+    const tempRoot = this.speechFolder();
+    if (!tempRoot) return vscode.window.showErrorMessage('Entomatica: Dictate has no private folder for its audio in this editor.');
     const run = { ...who, state: 'starting', ended: '' };
     this.dictation = run;
     this.paintDictation();
@@ -7852,14 +7923,17 @@ class Client {
         {
           recording: () => this.dictationState(run, 'recording'),
           transcribing: () => this.dictationState(run, 'stopping'),
-          partial: run.terminal ? undefined : (text) => this.dictated(run, text, true),
-          text: (text) => this.dictated(run, text, false),
+          text: (text, took) => {
+            // How long the words took, never the words.
+            if (took) this.timingChannel().appendLine(timings.formatTimingLine('dictate', undefined, took.waited, `after ${took.seconds.toFixed(1)} s of audio`));
+            this.dictated(run, text);
+          },
           error: (text) => {
             run.ended = 'failed';
             vscode.window.showErrorMessage('Entomatica: ' + text);
           },
         },
-        { recorder: this.speechRecorder || speech.recorderFor(this.folder), tempRoot: path.join(storage, 'speech') },
+        { recorder: this.speechRecorder || speech.recorderFor(this.folder), tempRoot },
       );
     } catch (error) {
       this.dictation = undefined;
@@ -7909,17 +7983,17 @@ class Client {
   }
 
   // Words for the box that asked: only to the page that holds it, and only while that page is open.
-  // A terminal gets only the last words, typed in with no Enter.
-  dictated(run, text, partial) {
+  // A terminal has them typed in with no Enter.
+  dictated(run, text) {
     if (this.dictation !== run || run.state === 'cancelling' || typeof text !== 'string') return;
     const words = text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
     if (!words) return;
     if (run.terminal) {
-      if (!partial && (vscode.window.terminals || []).includes(run.terminal)) run.terminal.sendText(' ' + words, false);
+      if ((vscode.window.terminals || []).includes(run.terminal)) run.terminal.sendText(' ' + words, false);
       return;
     }
-    if (!partial) run.ended = 'done';
-    if ([...this.sinks].some((sink) => sink.webview === run.owner)) run.owner.postMessage({ type: partial ? 'dictatedLive' : 'dictated', target: run.target, text: words });
+    run.ended = 'done';
+    if ([...this.sinks].some((sink) => sink.webview === run.owner)) run.owner.postMessage({ type: 'dictated', target: run.target, text: words });
   }
 
   // Where each page's Dictate buttons stand, and the status bar item. `only` tells one page; `ended`
@@ -7953,28 +8027,29 @@ class Client {
     item.show();
   }
 
-  // Dictate with nothing set up, or Set Up Dictate: where its programs come from.
-  async setUpDictation(problem = '') {
-    const copy = 'Copy my setup from Entomatical', choose = 'Choose the programs myself';
-    const picked = await vscode.window.showInformationMessage(
-      problem ? 'Dictate cannot record yet.' : 'Set up Dictate',
-      {
-        modal: true,
-        detail:
-          (problem ? `${problem[0].toUpperCase()}${problem.slice(1)}.\n\n` : '') +
-          'Dictate runs a speech program on this computer: Local Whisper (whisper-cli) or Local Parakeet (parakeet-cli). Nothing is sent over the network, and nothing is downloaded or installed.\n\n' +
-          'Copy my setup from Entomatical reads the speech settings you have there and shows them before anything is saved. The programs and models stay where they are: only their paths are copied, and Entomatical\u2019s settings are not changed.',
-      },
-      copy,
-      choose,
-    );
-    if (picked === copy) return this.copySpeechSetup();
-    if (picked === choose) return vscode.commands.executeCommand('workbench.action.openSettings', `@ext:${this.extensionId} speech`);
+  // Dictate with nothing set up, or Set Up Dictate: its setup screen, on the page that asked or, from a
+  // terminal or the Command Palette, in the sidebar.
+  async setUpDictation(problem = '', page) {
+    const message = this.speechSetup.message(problem ? `Dictate cannot record yet: ${problem}.` : '');
+    if (page) return void page.postMessage(message);
+    await vscode.commands.executeCommand(VIEW + '.focus');
+    const [open] = this.sinks;
+    if (open) open.webview.postMessage(message);
+    else this.asked = message;
     return undefined;
   }
 
   // Reads entomatical.speech.* from VS Code's settings file of the default profile, says what it
   // found, and after a yes writes Entomatica's own settings. Nothing of Entomatical's is written.
+  async hasEntomaticalSpeech() {
+    const storage = this.context.globalStorageUri && this.context.globalStorageUri.fsPath;
+    try {
+      return !!speech.entomaticalSpeech(speech.readJsonc(await fs.promises.readFile(speech.defaultSettingsFile(storage), 'utf8'))).values.provider;
+    } catch {
+      return false; // no settings file to copy from
+    }
+  }
+
   async copySpeechSetup() {
     const storage = this.context.globalStorageUri && this.context.globalStorageUri.fsPath;
     const file = storage ? speech.defaultSettingsFile(storage) : '';
@@ -8291,8 +8366,16 @@ function activate(context) {
       if (!parked.ok) return bell.push({ kind: 'error', title: 'Park and sweep failed', detail: String(parked.error || '') });
       return bell.push({ kind: 'info', title: 'Park and sweep completed', detail: `${count} session(s) parked; orphan worktrees scanned.` });
     }),
-    vscode.commands.registerCommand('entomatica.setupLocalSpeech', () => speechWizard.runLocalSpeechWizard && speechWizard.runLocalSpeechWizard(vscode)),
-    vscode.commands.registerCommand('entomatica.parakeetFiles', () => speechWizard.runParakeetFileCommand && speechWizard.runParakeetFileCommand(vscode)),
+    vscode.commands.registerCommand('entomatica.setupLocalSpeech', () => speechWizard.runLocalSpeechWizard({ vscode, config: vscode.workspace.getConfiguration('entomatica.speech') })),
+    vscode.commands.registerCommand('entomatica.parakeetFiles', async () => {
+      const settings = vscode.workspace.getConfiguration('entomatica.speech');
+      const options = speech.speechSettings((key, fallback) => (key === 'provider' ? 'parakeet' : settings.get(key, fallback)));
+      try {
+        return await speechWizard.runParakeetFileCommand({ vscode, options });
+      } catch (error) {
+        return vscode.window.showErrorMessage('Entomatica: ' + reason(error));
+      }
+    }),
   );
   // A task's tab in Antigravity's panel, brought back after a window reload (onWebviewPanel in
   // package.json). An editor that cannot restore tabs simply does not.
@@ -8311,6 +8394,7 @@ function deactivate() {
   const client = current;
   current = undefined;
   if (client && client.cardTerminals) client.cardTerminals.dispose();
+  if (client) client.speechSetup.dispose(); // a download under way is cancelled
   return client ? client.cancelDictation() : undefined;
 }
 

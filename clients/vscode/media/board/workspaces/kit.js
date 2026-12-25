@@ -4,7 +4,8 @@
 // Changed: a recipe is saved in the look the command keeps for every client, and a workspace's lists in this
 // board's own preferences. The review-round and settings entries of the tools dialog are taken out, and the
 // More button names its task. The counts row has Snoozed N while Review tasks are snoozed out of the board
-// (as the bar above the first four layouts has), which brings them back. Everything else is as it was.
+// (as the bar above the first four layouts has), which brings them back. A click on the shade behind New
+// task is a click elsewhere, as in every layout (click-away.js). Everything else is as it was.
 // Entomatica workspace author API. A registered theme is trusted extension source.
 // Only data (never scripts, markup or CSS) comes from the user-editable recipes.
 const Entomatica = (() => {
@@ -270,7 +271,7 @@ const Entomatica = (() => {
     const main=region("ws-main","canvas"), blank=box("ws-blank"), stage=box("ws-stage",main,blank);
     const frame=box("ws-frame",header,widgets.activity,stage,footer);
     const drawer=layerDrawer("Task details","ws-detail",ui.narrow,closeCard);
-    const composer=layerModal("New task","ws-composer",closeComposer);
+    const composer=layerModal("New task","ws-composer");
     composer.box.append(el("div",{className:"pop-body",data:{scroll:"ws-compose"}},composerBox));
     const slots={header,footer,main,blank,frame,stage,drawer,composer,widgets,back,undo,counts:widgets.counts};
     Object.assign(ui,{slots,widgets,main,detail:drawer.body,composer:composerBox});

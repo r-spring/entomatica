@@ -15,7 +15,8 @@
 // also carries the meters of its sign-in with the most room, and Accounts lists every sign-in with
 // what its program said (accounts.js); with an older one Accounts lists the names the command keeps.
 // A click on a provider's pill opens Accounts on that provider, with the tasks running on each
-// sign-in; it does not filter the board.
+// sign-in; it does not filter the board. What is open in front of the cards is one list (openLayers):
+// Escape and a click elsewhere on the board (click-away.js) both close the topmost.
 const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table"];
 let NARROW_BELOW = 720, lookOverride = null, modeOverride = null;
 const LOOK_IMPLS = {};
@@ -112,10 +113,16 @@ function openCard(id, { toggle } = {}) {
   announce(`Opened ${t.title}`);
   return true;
 }
-function closeCard() {
+// Where the keyboard goes when a layer closes: back to what opened it. After a click elsewhere
+// (`away`) it stays where that click put it, and goes back only from nowhere, without scrolling.
+function focusBack(target, away) {
+  if (!away) target?.focus();
+  else if (!document.activeElement || document.activeElement === document.body) target?.focus({ preventScroll: true });
+}
+function closeCard({ away = false } = {}) {
   const id = boardUi.sel;
   setUi({ sel: null }); announce("Closed card");
-  if (id) firstShown(`[data-focus-key="tt:${cssEsc(id)}"]`)?.focus();
+  if (id) focusBack(firstShown(`[data-focus-key="tt:${cssEsc(id)}"]`), away);
 }
 function openComposer() {
   const active = document.activeElement;
@@ -123,12 +130,12 @@ function openComposer() {
   setUi({ compose: true, accounts: false, filtersOpen: false, ...(currentMode() === "wide" && currentLook() !== "lanes" ? {} : { sel: null }) });
   promptBox.focus();
 }
-function closeComposer() {
+function closeComposer({ away = false } = {}) {
   // Sent or closed while you dictate into it: the recording is cancelled (card.js).
   dropDictation("prompt");
   const opener = composerOpener; composerOpener = null;
   setUi({ compose: false });
-  (opener && isShown(opener) ? opener : firstShown('[data-focus-key="new"]'))?.focus();
+  focusBack(opener && isShown(opener) ? opener : firstShown('[data-focus-key="new"]'), away);
 }
 // Accounts opens on every sign-in, or on one provider's when its pill asks. A second click on the
 // same pill closes it, and a closed list forgets the provider. The original app's toggleAccounts
@@ -343,8 +350,9 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   let sig = `${taskSig(t)}|${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${isPinned(id) ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${free ? 1 : 0}${state.trusted ? 1 : 0}|${state.command || ""}`;
   if (eaChanged(t)) sig += "|changed";
   if (state.cardClick === "card") sig += "|click";
-  // The model's listed name, and whether it has gone stale, change with no new snapshot.
-  if (t.model) sig += `|m${modelsRev}`;
+  // The model's listed name, its agent's names for its effort and permission, and whether it has
+  // gone stale, change with no new snapshot.
+  if (t.model || t.effort || t.permission) sig += `|m${modelsRev}`;
   if (staleFor(t)) sig += "|stale";
   if (tree) sig += `|tr${treeSig(tree)}`;
   // What a queued task waits for depends on the other tasks, which its own snapshot does not show.
@@ -456,8 +464,8 @@ function keepFocus(fn) {
 
 const showLayer = (node, on) => { node.hidden = !on; };
 const layerPopover = (label, scrollKey) => el("div", { className: "pop", role: "dialog", ariaLabel: label, hidden: true, data: { scroll: scrollKey } });
-const layerModal = (label, scrollKey, onShade) => ({
-  shade: el("div", { className: "shade", hidden: true, onclick: () => onShade() }),
+const layerModal = (label, scrollKey) => ({
+  shade: el("div", { className: "shade", hidden: true }),
   box: el("div", { className: "pop modal", role: "dialog", ariaLabel: label, hidden: true, data: { scroll: scrollKey }, attr: { "aria-modal": "true" } }),
 });
 function layerDrawer(label, scrollKey, narrow, onClose) {
@@ -716,11 +724,19 @@ accountsPop.addEventListener("dblclick", (e) => {
 });
 
 const anyModalDialogOpen = () => !!document.querySelector("dialog[open]:not(.theme-editor)");
-// The topmost thing Escape should close, if any.
+// What is open in front of the cards, topmost first. Escape closes the first of them, and so does a
+// click elsewhere on the board (click-away.js), which leaves New task or a card's box open while you
+// dictate into it, since closing it would lose the words.
+const openLayers = () => [
+  BoardTheme.layer(), chatBoardPopup(), notifBoardPopup(),
+  boardUi.filtersOpen && { el: filterPop, close: () => setUi({ filtersOpen: false }) },
+  boardUi.accounts && { el: accountsPop, id: boardUi.accountsProvider, close: () => toggleAccounts(false) },
+  boardUi.compose && { el: composerBox.closest(".pop, .dock"), close: closeComposer, busy: dictating?.target === "prompt" },
+  boardUi.sel && LOOK_IMPLS[currentLook()]?.cardOverlay?.(currentMode())
+    && { el: boardRoot.querySelector(".drawer"), id: boardUi.sel, close: closeCard, busy: dictating?.target === `type:${boardUi.sel}` },
+].filter(Boolean);
 function closeTopLayer() {
-  if (boardUi.filtersOpen) { setUi({ filtersOpen: false }); return true; }
-  if (boardUi.accounts) { toggleAccounts(false); return true; }
-  if (boardUi.compose) { closeComposer(); return true; }
-  if (boardUi.sel && LOOK_IMPLS[currentLook()]?.cardOverlay?.(currentMode())) { closeCard(); return true; }
-  return false;
+  const top = openLayers()[0];
+  top?.close();
+  return !!top;
 }

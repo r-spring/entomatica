@@ -82,7 +82,10 @@ pub fn one_sign_in(provider: &str, place: &str, account: &str) -> Result<()> {
 /// What `show ID` and the ready line say of a Codex panel task's permission.
 pub fn mode(permission: &str) -> String {
     match provider::codex_limits(permission) {
-        Some((approval, sandbox)) => format!(
+        Some((approval, sandbox, "auto_review")) => format!(
+            "Codex's panel starts the conversation with approval policy {approval} and sandbox {sandbox}. Codex's own reviewer answers the approvals it judges safe, and you answer the rest and its questions in the panel"
+        ),
+        Some((approval, sandbox, _)) => format!(
             "Codex's panel starts the conversation with approval policy {approval} and sandbox {sandbox}. Approvals and questions are answered by you in the panel"
         ),
         None => "Codex's panel starts the conversation with its own approval and sandbox settings. Approvals and questions are answered by you in the panel".to_owned(),
@@ -935,9 +938,10 @@ fn begin(owner: &mut Owner, opening: &Opening, sent: &mut bool) -> std::result::
         if !opening.model.is_empty() {
             params.insert("model".into(), json!(opening.model));
         }
-        if let Some((approval, sandbox)) = provider::codex_limits(&task.permission) {
+        if let Some((approval, sandbox, reviewer)) = provider::codex_limits(&task.permission) {
             params.insert("approvalPolicy".into(), json!(approval));
             params.insert("sandbox".into(), json!(sandbox));
+            params.insert("approvalsReviewer".into(), json!(reviewer));
         }
         let project = task.isolated.then(|| forward(&owner.db.project));
         params.insert("developerInstructions".into(), json!(hooks::brief(owner.db, id, project.as_deref())));

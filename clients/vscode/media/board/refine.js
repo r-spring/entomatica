@@ -37,7 +37,7 @@ const refineModelList = el("datalist", { id: "refine-models" });
 const refineEffort = choose("Effort", [["", "Default · highest"], ...Object.entries(EFFORT_NAMES)], "How hard the model thinks about the draft. Higher effort takes longer and uses more of the allowance.");
 const refineAccount = choose("Account", [["", "Default account"]], "Which signed-in account refines the draft. Its allowance is used.");
 const [refineRoom, refineLimit] = signInHintEls();
-const refineMenu = modelMenu(() => refineProvider.value, refineModel, refineEffort, "", () => REFINE_OWN[refineProvider.value]);
+const refineMenu = modelMenu(() => refineProvider.value, refineModel, refineEffort, "", { shown: () => !refineWith.hidden, ownDefault: () => REFINE_OWN[refineProvider.value] });
 refineMenu.pick.title = "Which model refines the draft.";
 const refineWith = el("div", { id: "refine-with", className: "refine-with", role: "group", ariaLabel: "Who refines the draft", hidden: true },
   el("div", { className: "cmp-grid" }, field("Agent", refineProvider), field("Model", refineMenu.pick, refineModel, refineModelList), field("Effort", refineEffort),
@@ -67,14 +67,13 @@ function paintRefineWith() {
   if (document.activeElement !== refineModel) refineModel.value = c.model;
   refineModel.placeholder = own.label;
   refineModelList.replaceChildren(...MODEL_HINTS[c.provider].map((value) => el("option", { value })));
+  setSelect(refineEffort, c.effort);
   refineMenu.sync();
-  if (c.effort && ![...refineEffort.options].some((o) => o.value === c.effort)) refineEffort.append(el("option", { value: c.effort, textContent: `${c.effort} · as it is` }));
-  refineEffort.value = c.effort;
   fillSelect(refineAccount, usageOn() ? signInChoices(c.provider) : [["", "Default account"], ...names.map((n) => [n, n])]);
   refineAccount.value = c.account;
   paintSignInHints(c.provider, c.account, refineRoom, refineLimit);
   refineFilling = false;
-  const who = [PROVIDER_NAMES[c.provider], c.model ? modelName(c) : own.model, c.effort ? EFFORT_NAMES[c.effort] || c.effort : own.effort, choiceLabel(c.account)].join(" · ");
+  const who = [PROVIDER_NAMES[c.provider], c.model ? modelName(c) : own.model, c.effort ? effortName(c.provider, c.effort) : own.effort, choiceLabel(c.account)].join(" · ");
   setText(refineWho, who);
   refineButton.title = `Ask ${who} to make this draft clearer. Each refinement uses that account’s allowance. It runs in a terminal you can watch, may ask up to three questions or say the draft is already clear, and changes nothing until you apply it.`;
 }
@@ -92,6 +91,8 @@ for (const box of [refineMenu.pick, refineModel, refineEffort, refineAccount]) b
 function openRefineWith(open) {
   refineWith.hidden = !open;
   setAttr(refineArrow, "aria-expanded", String(open));
+  // Open, it has the agent's models listed when they are missing or a day old, as New task does.
+  refineMenu.sync();
 }
 document.addEventListener("pointerdown", (e) => { if (!refineWith.hidden && !refineWith.contains(e.target) && !refineArrow.contains(e.target)) openRefineWith(false); }, true);
 // Escape closes the choices, not the form behind them.

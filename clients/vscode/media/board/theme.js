@@ -7,7 +7,8 @@
  *   media/board/theme-editor.js (the Appearance dialog)
  *   media/board/ui.js (applyAppearance, applyAgentColors)
  * Changed: the host's theme resolution, validation and library run in the page over the look store, Harbour and the
- * colour presets are built-in palettes, and the dialog gains a Board group for animations and optional marks.
+ * colour presets are built-in palettes, and the dialog gains a Board group for animations and optional marks. A click
+ * elsewhere on the board closes the dialog while it holds no theme that is not in use (layer).
  */
 const BoardTheme = (() => {
   const HEX = "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$";
@@ -410,5 +411,9 @@ const BoardTheme = (() => {
     return true;
   }
 
-  return { PALETTES, choices, kind, resolve, apply, openEditor, receive, validate };
+  // The open dialog, for a click elsewhere on the board to close (shell.js, openLayers). Not while it
+  // holds a theme that is not in use yet: that one can be tried out on the board as you click around.
+  const layer = () => (dialog.open && same() && draft.choice === (state.look?.palette || "editor") ? { el: dialog, close: () => dialog.close() } : null);
+
+  return { PALETTES, choices, kind, resolve, apply, openEditor, receive, validate, layer };
 })();

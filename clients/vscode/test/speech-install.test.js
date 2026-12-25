@@ -1,0 +1,193 @@
+'use strict';
+// Dictate's setup: what it recommends, its downloads, and a program of your own. Downloads come from a
+// stand-in for the network and are unpacked by a stand-in for tar, so nothing here uses the network, a
+// microphone or a speech program. The program of your own is Node, on throwaway files.
+const test = require('node:test');
+const assert = require('node:assert');
+const crypto = require('crypto');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const installer = require('../speech-install.js');
+const speech = require('../speech.js');
+const { createSpeechSetup, ANSWERED } = require('../speech-setup.js');
+
+const GB = 1024 ** 3;
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'entomatica-speech-'));
+test.after(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+const pc = (more = {}) => ({ platform: 'win32', arch: 'x64', memory: 16 * GB, threads: 16, gpu: null, gpuNote: '', ...more });
+const card = { name: 'RTX', memory: 8 * GB, driver: 560 };
+
+test('the setup recommended follows the card, the processor, the memory and the language', () => {
+  const best = (system, language) => (installer.setupsFor(system, language).find((s) => s.recommended) || {}).id;
+  assert.equal(best(pc({ gpu: card })), 'parakeet-processor', 'it starts sooner than the card does');
+  assert.equal(best(pc({ gpu: card, threads: 12 })), 'parakeet-card', 'long recordings take a smaller processor too long');
+  assert.equal(best(pc({ threads: 8 })), 'parakeet-processor');
+  assert.equal(best(pc({ gpu: card }), 'ja'), 'whisper-card', 'Parakeet does not write Japanese');
+  assert.equal(best(pc({ gpu: { ...card, driver: 520 } })), 'parakeet-processor', 'a driver too old for the build');
+  assert.equal(best(pc({ gpu: { ...card, memory: 2 * GB } })), 'parakeet-processor');
+  assert.equal(best(pc()), 'parakeet-processor');
+  assert.equal(best(pc({ threads: 4 })), 'whisper-processor');
+  assert.equal(best(pc({ platform: 'linux' })), 'parakeet-processor');
+  assert.deepEqual(installer.setupsFor(pc({ platform: 'darwin' })), [], 'no official program to offer');
+  assert.deepEqual(installer.setupsFor(pc({ gpu: card })).map((s) => s.id), ['parakeet-processor', 'parakeet-card', 'whisper-card', 'whisper-processor'], 'the recommended one is first');
+});
+
+test('a driver that does not answer is said, not taken for no card', async () => {
+  const given = { platform: 'win32', arch: 'x64', memory: 1, threads: 1, env: { SystemRoot: 'C:\\Windows' }, exists: () => true };
+  const found = await installer.readSystem({ ...given, run: async () => 'Small, 2048, 551.61\r\nNVIDIA GeForce RTX 4070, 12282, 566.03\r\n' });
+  assert.deepEqual(found.gpu, { name: 'NVIDIA GeForce RTX 4070', memory: 12282 * 1024 * 1024, driver: 566 });
+  const silent = await installer.readSystem({ ...given, run: async () => { throw new Error('no answer'); } });
+  assert.equal(silent.gpu, null);
+  assert.match(silent.gpuNote, /did not answer/);
+});
+
+// Small files in place of the real ones, for the length of a test.
+function smallFiles(t) {
+  const files = {}, was = [];
+  const small = (entry, content) => {
+    was.push([entry, { ...entry }]);
+    files[entry.url] = Buffer.from(content);
+    Object.assign(entry, { size: files[entry.url].length, sha256: crypto.createHash('sha256').update(files[entry.url]).digest('hex') });
+    if (entry.unpacked) entry.unpacked = 1;
+  };
+  small(installer.PROGRAMS['win-processor'], 'the programs');
+  small(installer.MODELS['parakeet-small'], 'the parakeet model');
+  small(installer.MODELS['whisper-base-en'], 'the whisper model');
+  t.after(() => was.forEach(([entry, before]) => Object.assign(entry, before)));
+  const asked = [];
+  const open = async (url) => {
+    asked.push(url);
+    return { status: 200, body: (async function* () { yield files[url].subarray(0, 5); yield files[url].subarray(5); })() };
+  };
+  const run = async (_tar, args) => {
+    const inner = path.join(args[args.indexOf('-C') + 1], 'Release');
+    fs.mkdirSync(inner, { recursive: true });
+    for (const name of ['whisper-cli.exe', 'parakeet-cli.exe']) fs.writeFileSync(path.join(inner, name), 'program');
+  };
+  return { files, asked, open, run };
+}
+const every = (folder) => (fs.existsSync(folder) ? fs.readdirSync(folder, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => e.name).sort() : []);
+
+test('installing downloads what is missing, checks it, and is found by another profile', async (t) => {
+  const { asked, open, run } = smallFiles(t);
+  const where = { platform: 'win32', env: { LOCALAPPDATA: path.join(scratch, 'local') } };
+  const folder = path.join(scratch, 'my speech'), signal = new AbortController().signal;
+  const setup = installer.setupsFor(pc()).find((s) => s.id === 'parakeet-processor');
+  assert.equal(await installer.knownFolder(where), path.join(scratch, 'local', 'Entomatica', 'speech'));
+  const seen = [];
+  const values = await installer.install(setup, { folder, signal, open, run, where, system: pc(), onProgress: (p) => seen.push(p) });
+  assert.equal(values.provider, 'parakeet');
+  assert.equal(values.parakeetUseGpu, false);
+  assert.equal(values.parakeetThreads, 8);
+  assert.ok(fs.existsSync(values.parakeetPath) && fs.existsSync(values.parakeetModelPath));
+  assert.equal(seen.at(-1).got, seen.at(-1).total);
+  assert.equal(asked.length, 2);
+  assert.deepEqual(every(folder), ['entomatica-speech.json', 'ggml-parakeet-tdt-0.6b-v3-q4_k.bin', 'parakeet-cli.exe', 'whisper-cli.exe'], 'no archive or part is left');
+
+  assert.equal(await installer.knownFolder(where), folder, 'another profile is offered the same folder');
+  assert.equal(installer.needs(setup, await installer.installedIn(folder)).download, 0);
+  await installer.install(setup, { folder, signal, open, run, where, system: pc() });
+  assert.equal(asked.length, 2, 'nothing is downloaded again');
+  const whisper = installer.setupsFor(pc()).find((s) => s.id === 'whisper-processor');
+  assert.equal(installer.needs(whisper, await installer.installedIn(folder)).files.length, 1, 'only its model is missing');
+});
+
+test('a file that is not the one expected is thrown away, and Cancel leaves nothing half done', async (t) => {
+  const { files, open, run } = smallFiles(t);
+  const where = { platform: 'win32', env: { LOCALAPPDATA: path.join(scratch, 'local-2') } };
+  const setup = installer.setupsFor(pc()).find((s) => s.id === 'whisper-processor');
+  const bad = path.join(scratch, 'bad'), entry = installer.MODELS['whisper-base-en'];
+  const real = files[entry.url];
+  files[entry.url] = Buffer.from('x'.repeat(real.length));
+  await assert.rejects(installer.install(setup, { folder: bad, signal: new AbortController().signal, open, run, where }), /not the file expected/);
+  assert.deepEqual(every(bad), ['entomatica-speech.json', 'parakeet-cli.exe', 'whisper-cli.exe'], 'the programs, whole and checked, are kept');
+  assert.deepEqual((await installer.installedIn(bad)).models, []);
+
+  const stop = new AbortController(), cancelled = path.join(scratch, 'cancelled');
+  const slow = async (_url, signal) => ({ status: 200, body: (async function* () {
+    yield Buffer.from('the');
+    await new Promise((_, fail) => {
+      signal.addEventListener('abort', () => fail(signal.reason));
+      stop.abort(); // the press on Cancel, once some of it has arrived
+    });
+  })() });
+  await assert.rejects(installer.install(setup, { folder: cancelled, signal: stop.signal, open: slow, run, where }), /Cancelled/);
+  assert.deepEqual(every(cancelled), []);
+  // What a closed window left is cleared by the next install; another window's download is not touched.
+  const models = path.join(cancelled, 'models'), gone = require('node:child_process').spawnSync(process.execPath, ['-e', '']).pid;
+  fs.mkdirSync(models, { recursive: true });
+  for (const pid of [gone, process.ppid]) fs.writeFileSync(path.join(models, `a.bin.${pid}.part`), 'half');
+  const missing = async () => ({ status: 404, body: null });
+  await assert.rejects(installer.install(setup, { folder: cancelled, signal: new AbortController().signal, open: missing, run, where }), /answered 404/);
+  assert.deepEqual(every(cancelled), [`a.bin.${process.ppid}.part`]);
+});
+
+// The setup screen's editor half, with a stand-in for the sidebar.
+function setupScreen(parts) {
+  const kept = new Map(), saved = {}, posted = [];
+  const config = { get: (key, fallback) => (key in saved ? saved[key] : fallback), update: async (key, value) => void (saved[key] = value) };
+  const client = {
+    context: { globalState: { get: (key) => kept.get(key), update: async (key, value) => void kept.set(key, value) } },
+    speechOptions: () => speech.speechSettings(config.get), speechFolder: () => path.join(scratch, 'passes'),
+    hasEntomaticalSpeech: async () => false, post: (message) => void posted.push(message),
+  };
+  const vscode = { ConfigurationTarget: { Global: 1 }, workspace: { getConfiguration: () => config }, window: {} };
+  const setup = createSpeechSetup({ vscode, client, splitCommand: (line) => line.split(' '), parts: { readSystem: async () => pc(), ...parts } });
+  return { setup, saved, posted, kept, last: () => posted.at(-1) };
+}
+
+test('setup is offered once in a profile, and saves its settings only after the program has run', async () => {
+  const s = setupScreen({ install: async () => ({ provider: 'local', whisperPath: 'W', modelPath: 'M' }), check: async () => { throw new Error('it did not start'); } });
+  const offers = [], page = { postMessage: (m) => offers.push(m) };
+  s.setup.offer(page);
+  s.setup.offer(page);
+  assert.equal(offers.length, 1, 'one page of the window is asked');
+  assert.equal(offers[0].first, true);
+  const folder = path.join(scratch, 'screen');
+  await s.setup.handle({ do: 'folder', folder });
+  assert.equal(s.last().setups[0].id, 'parakeet-processor');
+  await s.setup.handle({ do: 'install', setup: 'whisper-processor', folder: 'speech' });
+  assert.match(s.last().error, /full path/);
+  await s.setup.handle({ do: 'install', setup: 'whisper-processor', folder });
+  assert.equal(s.last().stage, 'choose');
+  assert.match(s.last().error, /did not start/);
+  assert.deepEqual(s.saved, {}, 'a program that does not run is not set');
+
+  await s.setup.handle({ do: 'no' });
+  assert.equal(s.kept.get(ANSWERED), true);
+  const again = setupScreen({});
+  again.kept.set(ANSWERED, true);
+  again.setup.offer(page);
+  assert.equal(offers.length, 1, 'No is remembered');
+
+  const good = setupScreen({ install: async () => ({ provider: 'local', whisperPath: 'W', modelPath: 'M' }), check: async () => ({ took: 1234, writing: 200 }) });
+  await good.setup.handle({ do: 'install', setup: 'whisper-processor', folder });
+  assert.deepEqual(good.saved, { provider: 'local', whisperPath: 'W', modelPath: 'M' });
+  assert.equal(good.last().stage, 'done');
+  assert.deepEqual([good.last().took, good.last().writing], [1234, 200]);
+});
+
+test('a program of your own is given the recording as a file or on its input, and its printed words are used', async () => {
+  const mic = path.join(scratch, 'mic.js'), own = path.join(scratch, 'own.js'), passes = path.join(scratch, 'passes');
+  fs.writeFileSync(mic, "process.stdout.on('error', () => process.exit(0)); setInterval(() => process.stdout.write(Buffer.alloc(3200, 60)), 50);");
+  fs.writeFileSync(own, "const fs = require('fs'); const wav = fs.readFileSync(process.argv[2] === 'file' ? process.argv[3] : 0); if (process.argv[2] === 'fail') { console.error('no such voice'); process.exit(3); } console.log(wav.toString('latin1', 0, 4), wav.length > 44, process.argv[2]);");
+  const dictate = (args) => new Promise((resolve) => {
+    const options = { ...speech.speechSettings((key, fallback) => ({ provider: 'custom', customPath: process.execPath, customArgs: [own, ...args] })[key] ?? fallback) };
+    let said;
+    const run = speech.record(options, { recording: () => setTimeout(() => run.stop(), 300), transcribing() {}, text: (words) => (said = words), error: (why) => (said = 'ERROR ' + why) }, { recorder: { file: process.execPath, args: [mic] }, tempRoot: passes });
+    void run.closed.then(() => resolve(said));
+  });
+  const [file, input, failed] = await Promise.all([dictate(['file', '{audio}']), dictate(['input']), dictate(['fail'])]);
+  assert.equal(file, 'RIFF true file');
+  assert.equal(input, 'RIFF true input');
+  assert.match(failed, /ERROR .*no such voice/);
+  assert.deepEqual(every(passes), [], 'no recording is left');
+
+  // The setup's check: how long it took, and how long on the audio when its report says.
+  fs.writeFileSync(own, "require('fs').readFileSync(0); console.error('whisper_print_timings:     load time =   900.00 ms\\nwhisper_print_timings:    total time =  1300.50 ms');");
+  const options = speech.speechSettings((key, fallback) => ({ provider: 'custom', customPath: process.execPath, customArgs: [own] })[key] ?? fallback);
+  const checked = await speech.check(options, passes, new AbortController().signal);
+  assert.equal(checked.writing, 401);
+  assert.ok(checked.took > 0);
+});

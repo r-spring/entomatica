@@ -1054,7 +1054,7 @@ test('the board is pushed to the page, and the look and the pins go back through
   assert.match(page.webview.html, /default-src 'none'; style-src test: 'nonce-[^']+'; script-src 'nonce-[^']+';/);
 
   // A page that opens is told everything at once, and nothing was ever read by asking for a list.
-  assert.deepEqual(page.posted.map((m) => m.type), ['state', 'notifications', 'planPresets', 'board', 'events', 'prefs', 'look', 'accounts']);
+  assert.deepEqual(page.posted.map((m) => m.type), ['state', 'notifications', 'planPresets', 'board', 'events', 'prefs', 'look', 'accounts', 'speechSetup']);
   assert.equal(page.last('state').state.mode, 'board');
   assert.equal(page.last('state').state.pushed, true);
   assert.deepEqual(s.fake.sent('list'), []);
@@ -1448,7 +1448,7 @@ test('a saved prompt is written from the words in the box and starts nothing; Sa
   assert.deepEqual(page.last('prompts').prompts.map((p) => [p.id, p.enabled]), [['old', true], ['explain', true]]);
 });
 
-test('List its models asks first: a No runs nothing, a Yes lists that provider\'s models and reads the list again', async (t) => {
+test('a form that shows a provider has its models listed once, with no question, and Refresh always asks', async (t) => {
   const models = { providers: [
     { provider: 'claude', at: 1766100000, account: '', models: [], choices: [{ value: 'opus', id: 'claude-opus-5-5', label: 'Opus', efforts: ['high', 'max'], default: true, hidden: false }] },
     { provider: 'codex', at: 0, account: '', models: [], choices: [] },
@@ -1461,24 +1461,39 @@ test('List its models asks first: a No runs nothing, a Yes lists that provider\'
   assert.deepEqual(page.last('models').providers.codex, { at: 0, choices: [] });
   assert.equal(page.last('models').providers.claude.choices[0].id, 'claude-opus-5-5');
 
-  s.answers.push(undefined);
-  await page.tell({ type: 'modelsSync', provider: 'codex' });
-  assert.equal(s.shown.asked.length, 1);
-  assert.ok(s.shown.asked[0].modal);
-  assert.match(s.shown.asked[0].detail, /starts Codex.s own program for a few seconds .* sends no prompt and calls no model/);
-  assert.deepEqual(s.fake.sent('models').filter((args) => args[1] === 'sync'), [], 'a No runs nothing');
+  const syncs = () => s.fake.sent('models').filter((args) => args[1] === 'sync');
+  const now = Math.floor(Date.now() / 1000);
+  // A list a few minutes old is used as it is.
+  s.fake.answers.models.providers[0].at = now - 300;
+  await page.tell({ type: 'modelsWanted', provider: 'claude' });
+  assert.deepEqual(syncs(), [], 'a fresh list asks nobody');
 
   s.fake.answers.synced = 'codex: 2 models listed\n';
-  s.fake.answers.models.providers[1] = { provider: 'codex', at: 1766200000, account: '', models: [], choices: [{ value: 'gpt-6', id: 'gpt-6', label: 'GPT-6', efforts: [], default: true, hidden: false }] };
-  s.answers.push('List its models');
-  await page.tell({ type: 'modelsSync', provider: 'codex' });
-  assert.deepEqual(s.fake.sent('models').filter((args) => args[1] === 'sync'), [['models', 'sync', '--provider', 'codex']]);
-  assert.equal(reads(), before + 1, 'the list is read again');
-  assert.match(s.shown.info.join('\n'), /codex: 2 models listed/);
-  assert.equal(page.last('models').providers.codex.choices[0].label, 'GPT-6');
+  s.fake.answers.models.providers[1] = { provider: 'codex', at: 0, account: '', models: [], choices: [], efforts: ['low', 'ultra'], effort_names: { ultra: 'Ultra' }, panel_takes_permission: true,
+    permissions: [{ value: 'auto', label: 'Approve for me', about: 'Codex reviews' }, { value: 'made-up', label: 'No such word' }] };
+  // Two views show it at once: it is asked once, and the pages are told while it runs.
+  await Promise.all([page.tell({ type: 'modelsWanted', provider: 'codex' }), page.tell({ type: 'modelsWanted', provider: 'codex' })]);
+  assert.deepEqual(syncs(), [['models', 'sync', '--provider', 'codex']]);
+  assert.ok(page.posted.some((m) => m.type === 'models' && (m.asking || []).includes('codex')), 'the form can say it is being asked');
+  assert.equal(page.last('models').asking, undefined);
+  assert.ok(reads() > before, 'the list is read again');
+  assert.equal(s.shown.asked.length, 0, 'no question is asked');
+  // What the provider calls its own settings reaches the page. A word the board has not is left out.
+  const codex = page.last('models').providers.codex;
+  assert.deepEqual(codex.permissions, [{ value: 'auto', label: 'Approve for me', about: 'Codex reviews' }]);
+  assert.deepEqual([codex.efforts, codex.effortNames, codex.panelPermission], [['low', 'ultra'], { ultra: 'Ultra' }, true]);
+
+  // Refresh asks whatever the age of the list.
+  await page.tell({ type: 'modelsSync', provider: 'claude' });
+  assert.deepEqual(syncs()[1], ['models', 'sync', '--provider', 'claude']);
   // A provider the board does not know is never asked about.
   await page.tell({ type: 'modelsSync', provider: 'claude --help' });
-  assert.equal(s.shown.asked.length, 2);
+  await page.tell({ type: 'modelsWanted', provider: 'claude --help' });
+  assert.equal(syncs().length, 2);
+  // Refresh all asks each one, in turn.
+  await page.tell({ type: 'modelsSync', provider: 'all' });
+  assert.deepEqual(syncs().slice(2).map((args) => args[3]), ['claude', 'codex', 'grok', 'antigravity']);
+  assert.equal(s.shown.asked.length, 0);
 });
 
 test('with 0.6.0 the sign-ins and their limits reach every page, and Refresh asks their programs once', async (t) => {
@@ -2226,25 +2241,39 @@ test('Dictate records only on a press and sends its words only to the box that a
     'setInterval(() => process.stdout.write(chunk), 100);',
   ].join('\n'));
   client.speechRecorder = { file: process.execPath, args: [fixture] };
-  // The recorder runs as a real child process, so that its end is seen. The speech program says
-  // whether its audio file was there.
+  // The recorder runs as a real child process, so that its end is seen. The speech program is a
+  // stand-in that is started with the recorder and says what it was given on its input.
   const recorders = [];
   const heard = [];
-  const follow = fake.follow, run = fake.run;
+  const engines = [];
+  const follow = fake.follow;
   fake.follow = (args) => {
+    if (args.includes('-m')) return engine(args);
     if (args[0] !== fixture) return follow(args);
     const child = realSpawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     recorders.push(child);
     return child;
   };
-  // It writes its words to <-of>.txt, as the real ones do with -otxt, and prints something else.
-  fake.run = (args, done) => {
-    if (!args.includes('-f') || !args.includes('-m')) return run(args, done);
-    const audio = args[args.indexOf('-f') + 1], text = args[args.indexOf('-of') + 1] + '.txt';
-    heard.push({ audio, text, there: fs.existsSync(audio) && fs.statSync(audio).size > 44 });
-    fs.writeFileSync(text, '  Put the board\non the left.\n');
-    setImmediate(() => done(null, 'Not these words.\n', ''));
-    return undefined;
+  // It writes its words to <-of>.txt, as the real ones do with -otxt, prints something else, and goes
+  // on running after its report, as one that is letting go of the graphics card does.
+  const engine = (args) => {
+    const child = fakeChild();
+    child.pid = 2 ** 30; // no such process: only this stand-in's kill is reached
+    child.kill = () => {
+      if (child.gone) return;
+      child.gone = true;
+      setImmediate(() => child.emit('close', null));
+    };
+    child.stdin.end = (wav) => {
+      const text = args[args.indexOf('-of') + 1] + '.txt';
+      heard.push({ text, wav: Buffer.from(wav) });
+      fs.writeFileSync(text, '  Put the board\non the left.\n');
+      child.stdout.emit('data', 'Not these words.\n');
+      setImmediate(() => child.stderr.emit('data', 'whisper_print_timings:    total time =   900.00 ms\n'));
+    };
+    engines.push(child);
+    assert.equal(args[args.indexOf('-f') + 1], '-', 'the audio is given on its input, not in a file');
+    return child;
   };
   // Two copies of the board page, each with the listeners the editor gives it.
   const pageOf = () => {
@@ -2256,7 +2285,7 @@ test('Dictate records only on a press and sends its words only to the box that a
       await client.handle(message, webview);
       await s.settle();
     };
-    const words = () => posted.filter((m) => m.type === 'dictated' || m.type === 'dictatedLive');
+    const words = () => posted.filter((m) => m.type === 'dictated');
     const recording = () => posted.filter((m) => m.type === 'dictating' && m.state === 'recording' && m.target === 'prompt').length;
     const lastState = () => posted.filter((m) => m.type === 'dictating').pop();
     return { webview, posted, on, tell, words, recording, lastState };
@@ -2271,10 +2300,18 @@ test('Dictate records only on a press and sends its words only to the box that a
   const ended = (child) => child.exitCode !== null || child.signalCode !== null;
   const a = pageOf(), b = pageOf();
 
-  // Nothing set up: the setting up is asked, and nothing is started.
+  // Nothing set up: the first page to open is offered the setup, the other is not.
+  const setups = (page) => page.posted.filter((m) => m.type === 'speechSetup' && m.open);
+  await a.tell({ type: 'ready' });
+  await b.tell({ type: 'ready' });
+  assert.deepEqual([setups(a).length, setups(b).length], [1, 0]);
+  assert.equal(setups(a)[0].first, true);
+
+  // Dictate with nothing set up opens the setup on that page, and nothing is started.
   await a.tell({ type: 'dictate', target: 'prompt' });
   assert.equal(recorders.length, 0, 'nothing set up: no recorder');
-  assert.deepEqual(s.shown.asked.pop().buttons, ['Copy my setup from Entomatical', 'Choose the programs myself']);
+  assert.equal(setups(a).length, 2);
+  assert.equal(setups(a)[1].first, false);
   assert.equal(client.dictation, undefined);
 
   const programs = path.join(scratch, 'speech-programs');
@@ -2287,6 +2324,8 @@ test('Dictate records only on a press and sends its words only to the box that a
   await a.tell({ type: 'dictate', target: 'prompt' });
   await until('the recorder starts', () => a.recording() === 1);
   assert.equal(recorders.length, 1, 'one press, one recorder');
+  assert.equal(engines.length, 1, 'the speech program loads while you speak');
+  assert.equal(heard.length, 0, 'and is given nothing until Stop');
   assert.deepEqual(b.lastState(), { type: 'dictating', state: 'recording', target: '', elsewhere: true });
   await wait(300);
   const first = client.dictation;
@@ -2295,8 +2334,10 @@ test('Dictate records only on a press and sends its words only to the box that a
   assert.deepEqual(a.words(), [{ type: 'dictated', target: 'prompt', text: 'Put the board on the left.' }]);
   assert.deepEqual(b.words(), [], 'no other page gets the words');
   assert.equal(heard.length, 1);
-  assert.ok(heard[0].there, 'the speech program was given the audio');
-  assert.equal(fs.existsSync(heard[0].audio), false, 'the audio file is gone');
+  assert.equal(heard[0].wav.toString('latin1', 0, 4), 'RIFF');
+  assert.equal(heard[0].wav.readUInt32LE(40), heard[0].wav.length - 44, 'the speech program was given the audio');
+  assert.equal(engines.length, 1, 'one speech program for one recording');
+  assert.ok(engines[0].gone, 'it was ended once its words were read');
   assert.equal(fs.existsSync(heard[0].text), false, 'the text file is gone');
   assert.deepEqual(leftOver(), []);
   assert.ok(ended(recorders[0]), 'the recorder has ended');
@@ -2313,6 +2354,7 @@ test('Dictate records only on a press and sends its words only to the box that a
   assert.ok(ended(recorders[1]), 'the cancelled recorder has ended');
   assert.equal(a.words().length, 1, 'Cancel sends no words');
   assert.equal(heard.length, 1, 'nothing more was transcribed');
+  assert.ok(engines[1].gone, 'the cancelled speech program has ended');
   assert.deepEqual(leftOver(), []);
   assert.deepEqual(a.lastState(), { type: 'dictating', state: '', target: 'prompt', elsewhere: false, ended: 'cancelled' });
 
@@ -2325,6 +2367,7 @@ test('Dictate records only on a press and sends its words only to the box that a
   await third.closed;
   assert.equal(recorders.length, 3);
   assert.ok(ended(recorders[2]), 'closing the page ended the recorder');
+  assert.ok(engines[2].gone, 'and the speech program');
   assert.equal(heard.length, 1);
   assert.equal(a.words().length, 1);
   assert.deepEqual(b.words(), []);

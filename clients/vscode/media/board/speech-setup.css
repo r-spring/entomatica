@@ -1,0 +1,26 @@
+/* Entomatica board page: Dictate's setup screen (speech-setup.js). New to this project, GPLv3. */
+.vs.ea-dialog.speech-setup { box-sizing: border-box; width: min(560px, calc(100% - 16px)); max-height: calc(100% - 16px); padding: 12px; font-size: 13px; }
+.speech-setup > header { margin: 0 0 8px; }
+.speech-setup > header h3 { margin: 0; outline: none; font-size: 14px; font-weight: 600; color: var(--strong); }
+.speech-setup p { margin: 0 0 8px; line-height: 1.45; }
+.speech-setup .ss-error { color: var(--err); overflow-wrap: anywhere; }
+.speech-setup .ss-choices { display: flex; flex-direction: column; margin: 0 0 8px; border: 1px solid var(--hair2); border-radius: 4px; }
+.vs.speech-setup .ss-choice { display: flex; align-items: flex-start; gap: 8px; margin: 0; padding: 7px 9px; cursor: pointer; }
+.speech-setup .ss-choice + .ss-choice { border-top: 1px solid var(--hair); }
+.speech-setup .ss-choice:has(input:checked) { background: var(--selbg); }
+.speech-setup .ss-choice input { flex: none; width: auto; margin: 2px 0 0; }
+.speech-setup .ss-what { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.speech-setup .ss-choice .muted { margin: 0; font-size: 12px; }
+.speech-setup .ss-size { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.speech-setup .ss-badge { margin-left: 6px; padding: 0 5px; border: 1px solid currentColor; border-radius: 3px; font-size: 11px; color: var(--review); }
+.speech-setup .ss-pick { display: flex; gap: 6px; }
+.speech-setup .ss-pick input { flex: 1; min-width: 0; }
+.speech-setup input[type=text], .speech-setup textarea { box-sizing: border-box; padding: 4px 6px; font: inherit; color: var(--fg); background: var(--input); border: 1px solid var(--inb); border-radius: 4px; }
+.speech-setup textarea { width: 100%; resize: vertical; }
+.speech-setup details { margin: 0 0 8px; }
+.speech-setup summary { cursor: pointer; }
+.speech-setup ul { margin: 6px 0; padding-left: 18px; overflow-wrap: anywhere; }
+.speech-setup progress { width: 100%; margin: 0 0 6px; }
+.vs.speech-setup .ss-acts { position: sticky; bottom: -12px; margin: 10px 0 -12px; padding: 8px 0 12px; background: var(--raise); }
+.speech-setup .ss-body > .b-ghost { margin: 0 0 8px; }
+@media (max-width: 420px) { .speech-setup .ss-choice { flex-wrap: wrap; } .speech-setup .ss-size { margin-left: 24px; } }

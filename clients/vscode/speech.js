@@ -1,8 +1,13 @@
 'use strict';
 // Dictate: the microphone recorded by a small local program, and the recording transcribed by local
-// Whisper (whisper-cli) or local Parakeet (parakeet-cli). Nothing is sent over the network, and
-// nothing is installed or downloaded. Nothing is kept after a pass: for the length of one, the audio
-// and the program's text file are in this extension's private folder, which is then removed.
+// Whisper (whisper-cli), local Parakeet (parakeet-cli), or a program of your own. Entomatica sends no
+// audio or words off this computer; what your own program does is its own.
+//
+// Loading a model takes seconds and transcribing takes about one, so the speech program is started
+// when you press Dictate, loads while you speak, and is given the recording on its input when you
+// stop. One program per dictation, ended with it: nothing is left running. The recording is written to
+// disk only for a program of your own that asks for a file ({audio}); that file, and the text file a
+// program writes, are in this extension's private folder until the words are read.
 //
 // Adapted from Robert's own Entomatical (the reference snapshot in this repository, imported from
 // r-spring/entomatical, branch development/entomatica, revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
@@ -17,16 +22,17 @@
 //   src/speech-settings.ts (the settings' names, and what is checked before recording)
 // Changed: the cloud providers, whisper-stream's live mode, the folder search for programs and models,
 // the model header checks and Parakeet's tools are not here. Silence ends a recording for both engines,
-// not only Parakeet. The words are read from the text file, as the original did, and from what the
-// program prints (`-np`, and `-nt` for Whisper) when that file is missing or empty. The audio and the
-// text file go to a private folder of this extension (its global storage), removed after each pass,
-// not the workspace. Settings are read from
-// `entomatica.speech.*`, and Entomatical's are only read, when you ask to copy them.
+// not only Parakeet. The program is started with the recording, not after it, and reads the audio from
+// its input (`-f -`), so Parakeet's text while you speak, which loaded the model again for every pass,
+// is gone. The words are read from the text file, as the original did, and from what the program prints
+// when that file is missing or empty. Settings are read from `entomatica.speech.*`, and Entomatical's
+// are only read, when you ask to copy them.
 const cp = require('child_process');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 
-const ENGINES = { local: 'Local Whisper', parakeet: 'Local Parakeet' };
+const ENGINES = { local: 'Local Whisper', parakeet: 'Local Parakeet', custom: 'Your own program' };
 const SILENCE_MIN = 0.5;
 const SILENCE_MAX = 60;
 // Mean level of 16-bit samples (0-32767) at or above which a 100 ms chunk counts as speech. The
@@ -35,25 +41,26 @@ const SPEECH_LEVEL = 40;
 // At most two minutes of 16 kHz mono 16-bit audio in one recording.
 const MAX_AUDIO_BYTES = 120 * 32000;
 const INITIAL_WAV_CAPACITY = 44 + 128 * 1024;
-// Seconds of new audio between two passes of Parakeet's text while you speak.
-const LIVE_STEP_SECONDS = 1;
 const RECORD_LIMIT_MS = 120000;
 const TRANSCRIBE_LIMIT_MS = 120000;
-// The boxes a page may dictate into: its New task prompt, or the line typed into a held session.
-const TARGET = /^(prompt|type:\d{1,9})$/;
+// The boxes a page may dictate into: its New task prompt, the line typed into a held session, or the
+// box to try it in at the end of its setup.
+const TARGET = /^(prompt|setup|type:\d{1,9})$/;
 
 // ---- Settings -----------------------------------------------------------------------------------
 
 // What Dictate is set up with, from entomatica.speech.*: `get(key, fallback)` reads one setting.
 function speechSettings(get) {
   const provider = get('provider', 'off');
-  const engine = provider === 'local' || provider === 'parakeet' ? provider : 'off';
-  const parakeet = engine === 'parakeet';
+  const engine = Object.keys(ENGINES).includes(provider) ? provider : 'off';
+  const [program, model] = { parakeet: ['parakeetPath', 'parakeetModelPath'], custom: ['customPath', 'customModelPath'] }[engine] || ['whisperPath', 'modelPath'];
+  const args = get('customArgs', ['{audio}']);
   const text = (key) => (typeof get(key, '') === 'string' ? get(key, '').trim() : '');
   return {
     provider: engine,
-    executable: text(parakeet ? 'parakeetPath' : 'whisperPath'),
-    modelPath: text(parakeet ? 'parakeetModelPath' : 'modelPath'),
+    executable: text(program),
+    modelPath: text(model),
+    args: Array.isArray(args) ? args : ['{audio}'],
     language: text('language') || 'en',
     silenceSeconds: get('silenceSeconds', 4),
     parakeet: { threads: get('parakeetThreads', 4), useGpu: get('parakeetUseGpu', true), gpuDevice: get('parakeetGpuDevice', 0) },
@@ -74,13 +81,16 @@ function setupProblem(options) {
   if (options.provider === 'off') return 'no speech program is chosen';
   const engine = ENGINES[options.provider];
   const missing = [];
-  for (const [label, value] of [[`${engine}'s program`, options.executable], [`${engine}'s model`, options.modelPath]]) {
+  // A program of your own may need no model file.
+  const model = options.provider === 'custom' && !options.modelPath ? [] : [[`${engine}'s model`, options.modelPath]];
+  for (const [label, value] of [[`${engine}'s program`, options.executable], ...model]) {
     if (!value) missing.push(`${label} is not chosen`);
     else if (!path.isAbsolute(value) || !isFile(value)) missing.push(`${label} was not found at ${value}`);
   }
   if (missing.length) return missing.join(', and ');
   const name = path.basename(options.executable);
   if (options.provider === 'parakeet' && !/^parakeet-cli(\.exe)?$/i.test(name)) return `Local Parakeet runs parakeet-cli, not ${name}`;
+  if (options.provider === 'custom' && !options.args.every((arg) => typeof arg === 'string')) return 'your own program\u2019s arguments must each be text';
   if (options.provider === 'local' && /^parakeet-cli(\.exe)?$/i.test(name)) return 'Local Whisper runs whisper-cli, not parakeet-cli';
   if (!/^(auto|[a-z]{2,3}(-[a-zA-Z]{2,4})?)$/.test(options.language)) return 'the language must be a code such as en, or auto';
   const silence = options.silenceSeconds;
@@ -177,39 +187,10 @@ function trackChild(child) {
   return { closed, terminate };
 }
 
-const aborted = () => Object.assign(new Error('Cancelled'), { name: 'AbortError' });
-
-// Run a speech program with arguments, never through a shell, and answer with what it printed on
-// its output. A line starting `error:` on its error output is a failure: parakeet-cli can say one and
-// still end with 0, as the original found. Its output holds your words, which may start that way, so
-// it is not read for errors. Ended when `signal` aborts, or after the time limit.
-function runFile(file, args, signal, limitMs = TRANSCRIBE_LIMIT_MS) {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) return reject(aborted());
-    let timedOut = false, tracked;
-    const stop = () => tracked && tracked.terminate();
-    const timer = setTimeout(() => {
-      timedOut = true;
-      stop();
-    }, limitMs);
-    signal.addEventListener('abort', stop, { once: true });
-    const child = cp.execFile(file, args, { env: speechEnv(file), windowsHide: true, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', stop);
-      if (signal.aborted) return reject(aborted());
-      if (timedOut) return reject(new Error(`timed out after ${Math.round(limitMs / 1000)} s`));
-      if (error) return reject(error);
-      if (/^error:/m.test(String(stderr || ''))) return reject(new Error('the program said it failed'));
-      resolve(String(stdout || ''));
-    });
-    tracked = child && typeof child.once === 'function' ? trackChild(child) : undefined;
-  });
-}
-
 // The words a program printed: its own report lines, timestamps and tags such as [BLANK_AUDIO]
-// taken out. `-np` leaves the words on its output (Entomatical's docs/parakeet-cli.md: the CLI prints
-// the text to stdout, and its diagnostics mostly elsewhere); these lines, matched exactly as the
-// programs print them, are dropped in case one is printed there anyway.
+// taken out. The words go to its output and its diagnostics mostly elsewhere (Entomatical's
+// docs/parakeet-cli.md); these lines, matched exactly as the programs print them, are dropped in case
+// one is printed there anyway.
 const REPORT_LINE =
   /^\s*(ggml_|load_backend: |whisper_[a-z_]+:|parakeet_[a-z_]+:|main: |system_info: |output_txt: |Device \d+: |Loading Parakeet model from: |Successfully loaded Parakeet model$|Processing file: |Output written to: |Segments \(\d+\):$|Segment \d+: \[|Tokens \[\d+\]:$|\[\s*\d+\] id=)/;
 function transcriptOf(stdout) {
@@ -237,39 +218,155 @@ function writeWavHeader(buffer, pcmLength) {
   buffer.writeUInt32LE(pcmLength, 40);
 }
 
-// `-otxt -of <output>` writes the words to <output>.txt, as the original had both programs do.
-function engineArgs(options, audio, output) {
+// `-f -` reads the audio from the program's input, which both programs do only once their model is
+// loaded. `-otxt -of <output>` writes the words to <output>.txt.
+function engineArgs(options, output, audio) {
+  if (options.provider === 'custom') {
+    const fill = { '{audio}': audio, '{model}': options.modelPath, '{output}': output };
+    return options.args.map((arg) => arg.replace(/\{(audio|model|output)\}/g, (name) => fill[name]));
+  }
+  const out = ['-otxt', '-of', output, '-f', '-'];
   if (options.provider === 'parakeet') {
     const p = options.parakeet;
-    return ['-m', options.modelPath, '-t', String(p.threads), '-dev', String(p.gpuDevice), ...(p.useGpu === false ? ['-ng'] : []), '-np', '-otxt', '-of', output, '-f', audio];
+    return ['-m', options.modelPath, '-t', String(p.threads), '-dev', String(p.gpuDevice), ...(p.useGpu === false ? ['-ng'] : []), ...out];
   }
-  return ['-m', options.modelPath, '-f', audio, '-l', options.language || 'en', '-nt', '-np', '-otxt', '-of', output];
+  return ['-m', options.modelPath, '-l', options.language || 'en', '-nt', ...out];
 }
 
-// One pass of the engine over the audio so far. The audio, and the text file the program writes, are
-// in a private folder of this extension, which is removed when the pass ends, however it ends. The
-// words are the text file's, as with the original; only when it is missing or empty, what the
-// program printed.
-async function transcribe(wav, options, signal, tempRoot) {
-  if (signal.aborted) throw aborted();
-  await fs.promises.mkdir(tempRoot, { recursive: true });
-  const dir = await fs.promises.mkdtemp(path.join(tempRoot, 'speech-'));
+// Your own program says what went wrong in its own words: the last line of its error output.
+const engineFailure = (options, stderr = '') =>
+  options.provider === 'custom'
+    ? `Your own dictation program could not transcribe${stderr.trim() ? ': ' + stderr.trim().split(/\r?\n/).pop().slice(0, 200) : ''}. Check it and its arguments in Set Up Dictate.`
+    : options.provider === 'parakeet'
+    ? 'Local Parakeet could not transcribe. Check parakeet-cli, its model and its GPU settings in Settings.'
+    : 'Local Whisper could not transcribe. Check whisper-cli, its model and the language in Settings.';
+
+// The last line of the report both programs print once the text file is written. The words are taken
+// then: ending the program at once skips the seconds it can spend letting go of the graphics card.
+const REPORT_DONE = /^\w+_print_timings:\s+total time/m;
+const KEPT_OUTPUT = 4 * 1024 * 1024;
+
+// The speech program for one dictation, started now so that its model loads meanwhile, never through a
+// shell. transcribe(wav) gives it the audio and answers with its words; stop() ends it. A program of
+// your own that wants the audio as a file is started once there is one. `onEarlyEnd(message)` is called
+// if it ends before it was given anything. `closed` settles once it has ended and its folder is
+// gone. A line starting `error:` on its error output is a failure: parakeet-cli can say one and still
+// end with 0, as the original found. Its output holds your words, which may start that way, so it is
+// not read for errors.
+function startEngine(options, tempRoot, onEarlyEnd) {
+  fs.mkdirSync(tempRoot, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(tempRoot, 'speech-')), output = path.join(dir, 'transcript');
+  const audio = options.provider === 'custom' && options.args.some((arg) => typeof arg === 'string' && arg.includes('{audio}')) ? path.join(dir, 'audio.wav') : '';
+  let child, tracked, stdout = '', stderr = '', code, problem, sent = false, stopped = false, reported, release, gone;
+  const finished = new Promise((resolve) => (reported = resolve)); // its report is done, or it has ended
+  const released = new Promise((resolve) => (release = resolve)); // its files are no longer needed
+  const ended = new Promise((resolve) => (gone = resolve));
+  const closed = Promise.all([ended, released]).then(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {}));
+  const launch = () => {
+    child = cp.spawn(options.executable, engineArgs(options, output, audio), { env: speechEnv(options.executable), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    // Someone is waiting for it, so on a busy computer it goes a little ahead of other programs: measured
+    // with every core busy, its model was ready about a second sooner of thirteen.
+    try {
+      if (child.pid) os.setPriority(child.pid, os.constants.priority.PRIORITY_ABOVE_NORMAL);
+    } catch {
+      // Not allowed (Linux asks for a privilege), or it has already ended: it runs as any other program.
+    }
+    child.once('error', (error) => (problem = error));
+    child.once('close', (value) => (code = value));
+    // It ended before it read the audio: how it ended says why.
+    child.stdin.on('error', () => {});
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (text) => (stdout = (stdout + text).slice(-KEPT_OUTPUT)));
+    child.stderr.on('data', (text) => {
+      stderr = (stderr + text).slice(-65536);
+      if (sent && options.provider !== 'custom' && REPORT_DONE.test(stderr)) reported();
+    });
+    tracked = trackChild(child);
+    void tracked.closed.then(() => {
+      gone();
+      reported();
+      if (sent || stopped) return;
+      release();
+      onEarlyEnd(engineFailure(options, stderr));
+    });
+  };
+  // Ends it, or says it has ended when it was never started.
+  const terminate = () => (tracked ? tracked.terminate() : gone());
+  if (!audio) {
+    try {
+      launch();
+    } catch (error) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      throw error;
+    }
+  }
+  return {
+    closed,
+    // From the report Whisper and Parakeet print: the milliseconds spent on the audio, its model's loading
+    // left out. Undefined for a program of your own, which prints none.
+    writing() {
+      const time = (name) => Number((new RegExp(`^\\w+_print_timings:\\s+${name} time =\\s*([\\d.]+) ms`, 'm').exec(stderr) || [])[1]);
+      const spent = time('total') - time('load');
+      return Number.isFinite(spent) && spent >= 0 ? Math.round(spent) : undefined;
+    },
+    // The time limit runs from here, not from the start: it may have waited through a long recording.
+    async transcribe(wav, limitMs = TRANSCRIBE_LIMIT_MS) {
+      sent = true;
+      let late = false;
+      const timer = setTimeout(() => {
+        late = true;
+        terminate();
+      }, limitMs);
+      try {
+        if (audio) {
+          await fs.promises.writeFile(audio, wav, { mode: 0o600 });
+          if (stopped) return '';
+          launch();
+        }
+        child.stdin.end(audio ? undefined : wav);
+        await finished;
+        if (late) throw new Error('Transcription took too long. Try a shorter recording or a smaller model.');
+        if (options.provider !== 'custom' && /^error:/m.test(stderr)) throw new Error(engineFailure(options, stderr));
+        const written = await fs.promises.readFile(output + '.txt', 'utf8').then((text) => text.replace(/\s+/g, ' ').trim(), () => '');
+        if (written) return written;
+        await ended;
+        if (problem || code !== 0) throw new Error(engineFailure(options, problem ? problem.message : stderr));
+        return transcriptOf(stdout);
+      } finally {
+        clearTimeout(timer);
+        terminate();
+        release();
+      }
+    },
+    stop() {
+      stopped = true;
+      release();
+      terminate();
+    },
+  };
+}
+
+// Whether these settings work, and how fast: the program is started, given ten seconds of quiet, and must
+// end well. Quiet is nearly as much work as speech, and no microphone is opened. Answers with { took, writing }:
+// the milliseconds in all, and those spent on the ten seconds once its model was loaded, when it says.
+const CHECK_SECONDS = 10;
+async function check(options, tempRoot, signal) {
+  const problem = setupProblem(options);
+  if (problem) throw new Error(problem);
+  const wav = Buffer.alloc(44 + CHECK_SECONDS * 32000), started = Date.now();
+  writeWavHeader(wav, CHECK_SECONDS * 32000);
+  const engine = startEngine(options, tempRoot, () => {});
+  const stop = () => engine.stop();
+  signal.addEventListener('abort', stop, { once: true });
   try {
-    const audio = path.join(dir, 'audio.wav'), output = path.join(dir, 'transcript');
-    await fs.promises.writeFile(audio, wav, { mode: 0o600 });
-    const stdout = await runFile(options.executable, engineArgs(options, audio, output), signal);
-    if (signal.aborted) throw aborted();
-    const written = await fs.promises.readFile(output + '.txt', 'utf8').then((text) => text.replace(/\s+/g, ' ').trim(), () => '');
-    return written || transcriptOf(stdout);
-  } catch (error) {
-    if (signal.aborted) throw error;
-    throw new Error(
-      options.provider === 'parakeet'
-        ? 'Local Parakeet could not transcribe. Check parakeet-cli, its model and its GPU settings in Settings.'
-        : 'Local Whisper could not transcribe. Check whisper-cli, its model and the language in Settings.',
-    );
+    await engine.transcribe(wav);
+    if (signal.aborted) throw new Error('Cancelled');
+    return { took: Date.now() - started, writing: engine.writing() };
   } finally {
-    await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
+    signal.removeEventListener('abort', stop);
+    engine.stop();
+    await engine.closed;
   }
 }
 
@@ -296,50 +393,46 @@ function silenceTracker(seconds) {
   };
 }
 
-// Record until stop, silence or two minutes, then transcribe once. With Parakeet and `on.partial`,
-// the recording so far is also transcribed about every second while it runs, each pass replacing
-// the one before. `on`: recording(), transcribing(), partial(text), text(text), error(message).
-// Answers with stop() (keep the text), cancel() (drop it) and `closed`, which settles once every
-// child process has ended and every audio file is gone.
+// Record until stop, silence or two minutes, then transcribe once. `on`: recording(), once the
+// microphone is giving audio; transcribing(); text(text, { seconds, waited }), with the seconds of audio
+// and the milliseconds from the end of the recording to its words; error(message). Answers with stop()
+// (keep the text), cancel() (drop it) and `closed`, which settles once every child process has ended and
+// every file is gone.
 function record(options, on, { recorder, tempRoot }) {
   const problem = setupProblem(options);
   if (problem) throw new Error(problem);
   const rec = cp.spawn(recorder.file, recorder.args, { env: speechEnv(recorder.file), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-  const controller = new AbortController();
   const capture = trackChild(rec);
   const silence = silenceTracker(options.silenceSeconds);
-  let stopping = false, bytes = 0, timer, deadline, wavBuffer = Buffer.allocUnsafe(INITIAL_WAV_CAPACITY);
-  let live, liveAbort, liveBytes = 0, nextLiveAt = 0;
+  let stopping = false, cancelled = false, bytes = 0, timer, endedAt = 0, wavBuffer = Buffer.allocUnsafe(INITIAL_WAV_CAPACITY), engine;
   const cancel = () => {
-    controller.abort();
-    if (liveAbort) liveAbort.abort();
+    cancelled = true;
     wavBuffer = undefined;
     clearTimeout(timer);
-    clearTimeout(deadline);
     capture.terminate();
+    if (engine) engine.stop();
   };
   const fail = (message) => {
-    if (controller.signal.aborted) return;
+    if (cancelled) return;
     cancel();
     on.error(message);
   };
   const stop = () => {
-    if (!stopping && !controller.signal.aborted) {
+    if (!stopping && !cancelled) {
       stopping = true;
+      endedAt = Date.now();
       clearTimeout(timer);
-      if (liveAbort) liveAbort.abort();
       on.transcribing();
       capture.terminate();
     }
     return closed;
   };
-  rec.once('spawn', () => {
-    if (stopping || controller.signal.aborted) return;
-    silence.reset();
-    timer = setTimeout(() => void stop(), RECORD_LIMIT_MS);
-    if (timer.unref) timer.unref();
-    on.recording();
-  });
+  try {
+    engine = startEngine(options, tempRoot, fail);
+  } catch (error) {
+    cancel();
+    throw error;
+  }
   rec.once('error', (error) =>
     fail(
       error && error.code === 'ENOENT'
@@ -353,7 +446,14 @@ function record(options, on, { recorder, tempRoot }) {
   if (rec.stderr && rec.stderr.resume) rec.stderr.resume();
   if (rec.stdout) {
     rec.stdout.on('data', (chunk) => {
-      if (controller.signal.aborted || !wavBuffer) return;
+      if (cancelled || !wavBuffer) return;
+      // The first audio: only now is the microphone on, so only now does the button say so.
+      if (!bytes && !stopping) {
+        silence.reset();
+        timer = setTimeout(() => void stop(), RECORD_LIMIT_MS);
+        if (timer.unref) timer.unref();
+        on.recording();
+      }
       const room = MAX_AUDIO_BYTES - bytes;
       if (room > 0) {
         const kept = chunk.subarray(0, room), need = 44 + bytes + kept.length;
@@ -368,29 +468,6 @@ function record(options, on, { recorder, tempRoot }) {
         bytes += kept.length;
       }
       if (!stopping && silence.push(chunk)) void stop();
-      // Parakeet's text while you speak: one pass at a time over all of it so far. A pass that fails
-      // is skipped; the last pass says what went wrong.
-      if (options.provider === 'parakeet' && on.partial && !live && !stopping) {
-        const step = liveBytes === 0 ? LIVE_STEP_SECONDS : Math.max(LIVE_STEP_SECONDS, Math.min(8, Math.ceil(bytes / 32000 / 10)));
-        const pcm = bytes - (bytes % 2);
-        if (bytes - liveBytes >= step * 32000 && Date.now() >= nextLiveAt && pcm > 0) {
-          liveBytes = bytes;
-          liveAbort = new AbortController();
-          writeWavHeader(wavBuffer, pcm);
-          const started = Date.now();
-          live = transcribe(Buffer.from(wavBuffer.subarray(0, 44 + pcm)), options, liveAbort.signal, tempRoot)
-            .then(
-              (text) => {
-                if (text && !stopping && !controller.signal.aborted) on.partial(text);
-              },
-              () => {},
-            )
-            .finally(() => {
-              nextLiveAt = Date.now() + Math.min(10000, Math.max(0, Date.now() - started));
-              live = undefined;
-            });
-        }
-      }
       if (bytes >= MAX_AUDIO_BYTES) void stop();
     });
   }
@@ -398,31 +475,22 @@ function record(options, on, { recorder, tempRoot }) {
     if (!stopping) fail('The microphone recorder stopped by itself. Check the input device and that the microphone is allowed.');
   });
   const closed = capture.closed.then(async () => {
-    // A pass still running, and its audio file, are gone before the last pass starts.
-    await live;
-    if (controller.signal.aborted) {
-      wavBuffer = undefined;
-      return;
-    }
-    const pcm = bytes - (bytes % 2);
-    if (pcm < 3200 || !wavBuffer) {
-      wavBuffer = undefined;
-      return fail('No usable audio was recorded. Speak for a moment, then press Stop.');
-    }
-    writeWavHeader(wavBuffer, pcm);
-    const wav = wavBuffer.subarray(0, 44 + pcm);
-    wavBuffer = undefined;
-    deadline = setTimeout(() => fail('Transcription took too long. Try a shorter recording or a smaller model.'), TRANSCRIBE_LIMIT_MS);
-    if (deadline.unref) deadline.unref();
     try {
-      const text = await transcribe(wav, options, controller.signal, tempRoot);
-      if (controller.signal.aborted) return;
-      if (text) on.text(text);
+      if (cancelled) return;
+      const pcm = bytes - (bytes % 2);
+      if (pcm < 3200) return fail('No usable audio was recorded. Speak for a moment, then press Stop.');
+      writeWavHeader(wavBuffer, pcm);
+      const wav = wavBuffer.subarray(0, 44 + pcm);
+      wavBuffer = undefined;
+      const text = await engine.transcribe(wav);
+      if (cancelled) return;
+      if (text) on.text(text, { seconds: pcm / 32000, waited: Date.now() - endedAt });
       else on.error(`No words were heard. If you spoke, check that ${ENGINES[options.provider]}'s program prints its words, and its model.`);
     } catch (error) {
-      if (!controller.signal.aborted) on.error(error && error.message ? error.message : 'Transcription failed.');
+      if (!cancelled) on.error(error && error.message ? error.message : 'Transcription failed.');
     } finally {
-      clearTimeout(deadline);
+      engine.stop();
+      await engine.closed;
     }
   });
   return { stop, cancel, closed };
@@ -499,4 +567,4 @@ function entomaticalSpeech(settings) {
   return { values, notes };
 }
 
-module.exports = { ENGINES, TARGET, speechSettings, setupProblem, speechEnv, recorderFor, trackChild, transcriptOf, record, defaultSettingsFile, readJsonc, entomaticalSpeech };
+module.exports = { ENGINES, TARGET, speechSettings, setupProblem, speechEnv, recorderFor, trackChild, transcriptOf, record, check, defaultSettingsFile, readJsonc, entomaticalSpeech };
