@@ -169,7 +169,7 @@ These need the `entomatica` command 0.4.0 or later. With an older one their cont
 - An open card of a worktree task shows **What changed** (the files on its branch with lines added and removed, and what is not committed) and how its **Checks** last went, with the end of a failed check's output.
 - An open card also shows **Prompts and answers**, newest first, a line of what its sessions used and wrote, and the session's own to-do list when it keeps one. These come from the session's hooks, so only Claude Code and Codex have them.
 - A small chip says what the board has noticed: **No word yet** (nothing from the session since it started, so look at its terminal), **Quiet** (working, and nothing reported for ten minutes), **Repeating** (the same call five times in a row) and **Usage limit**. They are only said. Nothing is answered, stopped or restarted.
-- A message with an **Open** button appears when a task needs your answer, is ready for review or failed. `entomatica.notifications` turns that off.
+- A message with an **Open** button appears when a task needs your answer, is ready for review (its turn or its session ended) or failed. What you did yourself, such as Stop, is not said, and neither is a finished turn of the session you have in front of you. `entomatica.notifications` turns the messages off.
 - **Entomatica: Search Tasks** finds tasks by what was asked and answered. **Entomatica: Show Error Log** lists what went wrong when tasks were started, finished or checked. **Entomatica: Focus Board** (Ctrl+Alt+E) brings the board forward.
 - When a new task looks like one that is still open, a message says so after it is added. On New task it is said earlier: while you type the title and the prompt, a quiet line under the title names up to three open tasks it looks like, such as **Looks like #7 Rename the settings page (review): both name the words page, rename, settings.** It goes when the words no longer match, and it never stops you adding the task. It follows the command's own rule (`src/alike.rs`, mirrored in `media/board/alike.js`).
 
@@ -270,7 +270,7 @@ Opening a window, or the board, opens no terminal, asks no question and calls no
 
 - `entomatica.path`: where the command is, if it is not on your PATH.
 - `entomatica.programs`: the programs offered when you start a task.
-- `entomatica.notifications`: a message when a task needs you, is ready for review or failed. On by default.
+- `entomatica.notifications`: a message when a task needs you, is ready for review or failed, unless its session is in front of you. On by default.
 - `entomatica.card.click`: what a click on a card does: `session` shows its terminal or panel (the default), `card` opens the card.
 - `entomatica.card.cacheWarmthCue`: a small mark on a working Claude card while its prompt cache is warm. On by default.
 - `entomatica.cardTerminal.enabled`: a real terminal in the open card of a task whose terminal keeps running. On by default. `fontSize`, `fontFamily`, `scrollback`, `height` and `cursorBlink`, beside it, say how it looks.

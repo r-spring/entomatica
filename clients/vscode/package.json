@@ -507,7 +507,7 @@
         "entomatica.notifications": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Show a message when a task needs your answer, is ready for review or failed, with a button that opens its card. Only what happens while this window is open is shown."
+          "markdownDescription": "Show a message when a task needs your answer, is ready for review or failed, with a button that opens its card. Only what happens while this window is open is shown, and not a finished turn of the session you have in front of you."
         },
         "entomatica.cardTerminal.enabled": {
           "type": "boolean",
