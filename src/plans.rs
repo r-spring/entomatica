@@ -7,10 +7,12 @@
 //! plan takes three explicit calls, and nothing is ever started here:
 //!
 //! 1. [`preview`] validates the plan, fills every `{{var}}`, resolves each step's check commands,
-//!    hashes the input files and renders it all with an approval digest.
+//!    hashes the input files and renders it all with an approval digest. [`preview_with`] does so for
+//!    what the person chose for this run ([`Setup`]): agent, account, model, effort and permission,
+//!    for every step or for one, and the order of the steps and what each waits for.
 //! 2. [`approve`] is called only on the user's say-so. It copies the approved bytes of every v2
 //!    input file (tracked or not) into `.entomatica/plans/snapshots/<digest>/inputs/` and pins the
-//!    check definitions in `approval.json`.
+//!    check definitions and the setup in `approval.json`.
 //! 3. [`run_plan`] re-reads the plan and the snapshot, refuses anything that changed after approval
 //!    and returns launch specs. The caller launches them, visibly, in the order [`crate::dag`] gives.
 //!
@@ -30,6 +32,7 @@
 //! `may_open` with bounded `delegation` limits; approval became an on-disk snapshot keyed by a
 //! digest; archiving never commits and never overwrites.
 use crate::dag;
+use crate::provider::{PERMISSIONS, PROVIDERS};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -66,12 +69,13 @@ pub const DEFAULT_DELEGATION: Delegation = Delegation { open: 4, total: 100, dep
 pub const DEFAULT_REPLY: &str = "the commit id, what changed, and anything left undone";
 
 const TOP: &[&str] = &[
-    "v", "name", "about", "review", "account", "model", "effort", "permission", "vars", "inputs",
-    "reusable", "resources", "max_running", "steps",
+    "v", "name", "about", "review", "provider", "account", "model", "effort", "permission", "vars",
+    "inputs", "reusable", "resources", "max_running", "steps",
 ];
 const STEP: &[&str] = &[
     "id", "title", "goal", "source", "files", "avoid", "checks", "reply", "after", "each", "as",
-    "account", "model", "effort", "permission", "resources", "reads", "may_open", "delegation",
+    "provider", "account", "model", "effort", "permission", "resources", "reads", "may_open",
+    "delegation",
 ];
 const LIMITS: &[&str] = &["open", "total", "depth", "running"];
 const SUBDIRS: [&str; 2] = ["shared", "private"];
@@ -150,6 +154,8 @@ pub struct Step {
     #[serde(rename = "as", skip_serializing_if = "Option::is_none")]
     pub as_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -174,6 +180,8 @@ pub struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
     pub review: Review,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -226,6 +234,174 @@ impl Plan {
         out.sort_unstable();
         out.dedup();
         out
+    }
+}
+
+// ----- what the person chose for one run -----
+
+/// How a task starts: its agent, and the account, model, effort and permission it runs with. One
+/// left out comes from the next place that has it ([`Setup`]). An empty one is a choice too: the
+/// agent's own default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
+}
+
+/// What the person chose for one run of a plan, over what its file says. The plan file is never
+/// changed. It is part of what approval binds, so the run is the one that was previewed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Setup {
+    /// Values for the plan's variables or inputs.
+    #[serde(skip_serializing_if = "Values::is_empty")]
+    pub values: Values,
+    /// For every step. A setting the plan gives one step wins over these.
+    pub defaults: Settings,
+    /// For one step, by its id. These win over everything.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub steps: BTreeMap<String, Settings>,
+    /// The order of the steps: every id once, or none to keep the plan's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+    /// What a step waits for, by its id, in place of the plan's `after`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub after: BTreeMap<String, Vec<String>>,
+}
+
+impl Setup {
+    /// Without its values, which are pinned on their own. None when nothing else is chosen.
+    fn choices(&self) -> Option<Setup> {
+        let mut out = Setup { values: Values::new(), ..self.clone() };
+        out.steps.retain(|_, s| *s != Settings::default());
+        (out != Setup::default()).then_some(out)
+    }
+}
+
+/// Checks a setup against the plan and puts the plan's steps in its order, each waiting for what
+/// the setup says. Every problem is reported, one line each.
+fn arrange(plan: &mut Plan, setup: &Setup) -> Result<(), Vec<String>> {
+    let mut e = Errs::default();
+    let places = std::iter::once(("For every step".to_owned(), &setup.defaults))
+        .chain(setup.steps.iter().map(|(id, s)| (format!("Step \"{id}\""), s)));
+    for (at, s) in places {
+        for (name, value) in [
+            ("agent", &s.provider),
+            ("account", &s.account),
+            ("model", &s.model),
+            ("effort", &s.effort),
+            ("permission", &s.permission),
+        ] {
+            let Some(v) = value.as_deref().filter(|v| !v.is_empty()) else { continue };
+            if v.chars().count() > 200 || control(v, true) {
+                e.push(format!("{at}: the {name} must be one line of up to 200 characters."));
+            } else if name == "agent" && !PROVIDERS.contains(&v) {
+                e.push(format!("{at}: unknown agent \"{v}\". Use one of: {}.", PROVIDERS.join(", ")));
+            } else if name == "permission" && !PERMISSIONS.contains(&v) {
+                e.push(format!("{at}: unknown permission \"{v}\". Use one of: {}.", PERMISSIONS.join(", ")));
+            }
+        }
+    }
+    for id in setup.steps.keys().chain(setup.after.keys()) {
+        if !plan.steps.iter().any(|s| s.id == *id) {
+            e.push(format!("The plan has no step \"{id}\"."));
+        }
+    }
+    let place = |id: &str| setup.order.iter().position(|x| x == id);
+    if !setup.order.is_empty() {
+        if setup.order.len() == plan.steps.len() && plan.steps.iter().all(|s| place(&s.id).is_some()) {
+            plan.steps.sort_by_key(|s| place(&s.id));
+        } else {
+            e.push("The order must name every step of the plan once.");
+        }
+    }
+    for s in &mut plan.steps {
+        if let Some(after) = setup.after.get(&s.id) {
+            s.after.clone_from(after);
+        }
+    }
+    if e.0.is_empty() && !(setup.order.is_empty() && setup.after.is_empty()) {
+        let tasks: Vec<dag::Task> = plan
+            .steps
+            .iter()
+            .map(|s| dag::Task { id: s.id.clone(), after: s.after.clone(), needs: Vec::new() })
+            .collect();
+        match dag::Dag::new(&tasks, &BTreeMap::new()) {
+            // A step always comes after the ones it waits for.
+            Ok(d) => {
+                let order: Vec<String> = d.order().into_iter().map(str::to_owned).collect();
+                plan.steps.sort_by_key(|s| order.iter().position(|x| *x == s.id));
+            }
+            Err(err) => e.push(err.to_string()),
+        }
+    }
+    if e.0.is_empty() {
+        Ok(())
+    } else {
+        Err(e.0)
+    }
+}
+
+/// The settings one step's tasks start with. For each, the first of these that has one: what the
+/// person chose for the step, what the plan gives the step, what the person chose for every step,
+/// what the plan gives every step. An account, a model and an effort belong to one agent, so those
+/// meant for another agent than the step's are passed over.
+fn settle(plan: &Plan, step: &Step, setup: Option<&Setup>) -> Settings {
+    let none = Settings::default();
+    let chosen = setup.and_then(|s| s.steps.get(&step.id)).unwrap_or(&none);
+    let general = setup.map_or(&none, |s| &s.defaults);
+    let agent = |s: &Settings| s.provider.clone().filter(|p| !p.is_empty());
+    let provider = agent(chosen)
+        .or_else(|| step.provider.clone())
+        .or_else(|| agent(general))
+        .or_else(|| plan.provider.clone());
+    let places = [
+        (provider.clone(), chosen.clone()),
+        (
+            step.provider.clone().or_else(|| plan.provider.clone()).or_else(|| agent(general)),
+            Settings {
+                provider: None,
+                account: step.account.clone(),
+                model: step.model.clone(),
+                effort: step.effort.clone(),
+                permission: step.permission.clone(),
+            },
+        ),
+        (agent(general).or_else(|| plan.provider.clone()), general.clone()),
+        (
+            plan.provider.clone().or_else(|| agent(general)),
+            Settings {
+                provider: None,
+                account: plan.account.clone(),
+                model: plan.model.clone(),
+                effort: plan.effort.clone(),
+                permission: plan.permission.clone(),
+            },
+        ),
+    ];
+    let first = |of: fn(&Settings) -> &Option<String>| places.iter().find_map(|(_, s)| of(s).clone()).filter(|v| !v.is_empty());
+    let its_own = |of: fn(&Settings) -> &Option<String>| {
+        places
+            .iter()
+            .filter(|(owner, _)| owner.is_none() || *owner == provider)
+            .find_map(|(_, s)| of(s).clone())
+            .filter(|v| !v.is_empty())
+    };
+    Settings {
+        account: its_own(|s| &s.account),
+        model: its_own(|s| &s.model),
+        effort: its_own(|s| &s.effort),
+        permission: first(|s| &s.permission),
+        provider,
     }
 }
 
@@ -512,6 +688,15 @@ pub fn validate(raw: &Value) -> Result<Plan, Vec<String>> {
     let setting = |e: &mut Errs, o: &Map<String, Value>, k: &str, at: &str| {
         e.opt_text(o.get(k), &format!("{at}\"{k}\""), 200, true, true)
     };
+    let agent = |e: &mut Errs, o: &Map<String, Value>, at: &str| {
+        let given = setting(e, o, "provider", at)?;
+        if PROVIDERS.contains(&given.as_str()) {
+            return Some(given);
+        }
+        e.push(format!("{at}\"provider\" must be one of: {}.", PROVIDERS.join(", ")));
+        None
+    };
+    let provider = agent(&mut e, r, "");
     let account = setting(&mut e, r, "account", "");
     let model = setting(&mut e, r, "model", "");
     let effort = setting(&mut e, r, "effort", "");
@@ -726,6 +911,7 @@ pub fn validate(raw: &Value) -> Result<Plan, Vec<String>> {
             after,
             each,
             as_name,
+            provider: agent(&mut e, s, &format!("{at} ")),
             account: setting(&mut e, s, "account", &format!("{at} ")),
             model: setting(&mut e, s, "model", &format!("{at} ")),
             effort: setting(&mut e, s, "effort", &format!("{at} ")),
@@ -759,6 +945,7 @@ pub fn validate(raw: &Value) -> Result<Plan, Vec<String>> {
         name,
         about,
         review,
+        provider,
         account,
         model,
         effort,
@@ -821,6 +1008,11 @@ fn effective_values(plan: &Plan, given: &Values, e: &mut Errs) -> Values {
             InputKind::Text => InputValue::Text(String::new()),
             InputKind::List => InputValue::List(Vec::new()),
         });
+        // A list typed as text (`--var files="a.rs b.rs"`) is split as an `each` text is.
+        let x = match (def.kind, x) {
+            (InputKind::List, InputValue::Text(t)) => InputValue::List(items(&t).into_iter().map(str::to_owned).collect()),
+            (_, x) => x,
+        };
         let empty = match &x {
             InputValue::Text(s) => s.trim().is_empty(),
             InputValue::List(l) => l.is_empty(),
@@ -959,6 +1151,9 @@ pub struct LaunchSpec {
     pub after: Vec<String>,
     pub checks: Vec<PinnedCheck>,
     pub resources: Vec<String>,
+    /// The agent that does it. A step without one cannot be queued.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1030,12 +1225,13 @@ fn prompt(plan: &Plan, cards: &[Card], i: usize, checks: &Checks, inputs: Option
     out
 }
 
-fn specs(plan: &Plan, cards: &[Card], checks: &Checks, inputs: Option<&Path>) -> Vec<LaunchSpec> {
+fn specs(plan: &Plan, setup: Option<&Setup>, cards: &[Card], checks: &Checks, inputs: Option<&Path>) -> Vec<LaunchSpec> {
     cards
         .iter()
         .enumerate()
         .map(|(i, c)| {
             let s = &plan.steps[c.step];
+            let start = settle(plan, s, setup);
             LaunchSpec {
                 key: c.key.clone(),
                 step: s.id.clone(),
@@ -1049,10 +1245,11 @@ fn specs(plan: &Plan, cards: &[Card], checks: &Checks, inputs: Option<&Path>) ->
                     .filter_map(|n| checks.get(n).map(|x| PinnedCheck { name: n.clone(), run: x.run.clone() }))
                     .collect(),
                 resources: s.resources.clone(),
-                account: s.account.clone().or_else(|| plan.account.clone()),
-                model: s.model.clone().or_else(|| plan.model.clone()),
-                effort: s.effort.clone().or_else(|| plan.effort.clone()),
-                permission: s.permission.clone().or_else(|| plan.permission.clone()),
+                provider: start.provider,
+                account: start.account,
+                model: start.model,
+                effort: start.effort,
+                permission: start.permission,
                 may_open: s.may_open,
                 delegation: s.delegation,
             }
@@ -1360,7 +1557,11 @@ pub struct Preview {
     pub specs: Vec<LaunchSpec>,
     pub order: Vec<String>,
     pub waves: Vec<Vec<String>>,
-    /// What approval binds: the plan's bytes, the values, the pinned checks and the input hashes.
+    /// What the person chose for this run, besides the values. `plan` has its order already.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setup: Option<Setup>,
+    /// What approval binds: the plan's bytes, the values, the pinned checks, the input hashes and
+    /// the setup.
     pub digest: String,
 }
 
@@ -1370,10 +1571,19 @@ struct Pin<'a> {
     values: &'a Values,
     checks: &'a Checks,
     inputs: &'a BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup: Option<&'a Setup>,
 }
 
-fn digest(hash: HashFn, plan_hash: &str, values: &Values, checks: &Checks, inputs: &BTreeMap<String, String>) -> String {
-    let pin = Pin { plan_hash, values, checks, inputs };
+fn digest(
+    hash: HashFn,
+    plan_hash: &str,
+    values: &Values,
+    checks: &Checks,
+    inputs: &BTreeMap<String, String>,
+    setup: Option<&Setup>,
+) -> String {
+    let pin = Pin { plan_hash, values, checks, inputs, setup };
     hash(&serde_json::to_vec(&pin).expect("plain data serializes"))
 }
 
@@ -1416,15 +1626,24 @@ fn invalid(rel: &str, errs: Vec<String>) -> anyhow::Error {
 
 /// Validates a plan and resolves everything a run would do. Starts nothing and writes nothing.
 pub fn preview(project: &Path, name: &str, values: &Values, catalogue: &Checks, hash: HashFn) -> Result<Preview> {
-    let (rel, plan, plan_hash) = load_plan(project, name, hash)?;
+    preview_with(project, name, &Setup { values: values.clone(), ..Setup::default() }, catalogue, hash)
+}
+
+/// Like [`preview`], for a run set up as the person chose.
+pub fn preview_with(project: &Path, name: &str, setup: &Setup, catalogue: &Checks, hash: HashFn) -> Result<Preview> {
+    let (rel, mut plan, plan_hash) = load_plan(project, name, hash)?;
     let mut e = Errs::default();
-    let values = effective_values(&plan, values, &mut e);
+    let values = effective_values(&plan, &setup.values, &mut e);
     if !e.0.is_empty() {
         return Err(invalid(&rel, e.0));
     }
+    let setup = setup.choices();
+    if let Some(setup) = &setup {
+        arrange(&mut plan, setup).map_err(|x| invalid(&rel, x))?;
+    }
     let cards = expand(&plan, &values).map_err(|x| invalid(&rel, x))?;
     let checks = pinned(&plan, catalogue).map_err(|x| invalid(&rel, x))?;
-    let specs = specs(&plan, &cards, &checks, None);
+    let specs = specs(&plan, setup.as_ref(), &cards, &checks, None);
     let d = schedule(&specs, &plan.capacities()).map_err(|x| invalid(&rel, vec![x.to_string()]))?;
     let mut inputs: Vec<InputFile> = plan
         .input_files()
@@ -1438,7 +1657,7 @@ pub fn preview(project: &Path, name: &str, values: &Values, catalogue: &Checks, 
         .iter()
         .filter_map(|i| i.hash.clone().map(|h| (i.rel.clone(), h)))
         .collect();
-    let digest = digest(hash, &plan_hash, &values, &checks, &hashes);
+    let digest = digest(hash, &plan_hash, &values, &checks, &hashes, setup.as_ref());
     let existing = plans_dir(project).join("snapshots").join(snapshot_name(&digest));
     if existing.is_dir() {
         if let Ok((approval, checked)) = verify_snapshot(project, &existing, hash) {
@@ -1461,6 +1680,7 @@ pub fn preview(project: &Path, name: &str, values: &Values, catalogue: &Checks, 
         checks,
         inputs,
         specs,
+        setup,
         digest,
     })
 }
@@ -1551,7 +1771,7 @@ impl Preview {
             if !s.resources.is_empty() {
                 let _ = write!(out, " · holds {}", s.resources.join(", "));
             }
-            for (label, v) in [("account", &s.account), ("model", &s.model), ("effort", &s.effort), ("permission", &s.permission)] {
+            for (label, v) in [("agent", &s.provider), ("account", &s.account), ("model", &s.model), ("effort", &s.effort), ("permission", &s.permission)] {
                 if let Some(v) = v {
                     let _ = write!(out, " · {label} {v}");
                 }
@@ -1585,6 +1805,9 @@ pub struct Approval {
     pub values: Values,
     pub checks: Checks,
     pub inputs: BTreeMap<String, String>,
+    /// What the person chose for this run, besides the values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<Setup>,
 }
 
 fn snapshot_name(digest: &str) -> &str {
@@ -1659,6 +1882,7 @@ pub fn approve(project: &Path, preview: &Preview, hash: HashFn) -> Result<PathBu
             values: preview.values.clone(),
             checks: preview.checks.clone(),
             inputs,
+            setup: preview.setup.clone(),
         };
         let text = serde_json::to_vec_pretty(&approval).expect("plain data serializes");
         write_new(&stage.join("approval.json"), &text)?;
@@ -1782,7 +2006,7 @@ pub fn run_plan(project: &Path, snapshot: &Path, catalogue: &Checks, hash: HashF
     if let Some(bad) = inputs.iter().find(|i| !i.status.usable()) {
         bail!("The approved copy of input file {} is {}. Restore it or approve the plan again.", bad.rel, if bad.status == InputStatus::Tampered { "changed" } else { "missing" });
     }
-    let (rel, plan, plan_hash) = load_plan(project, &approval.plan, hash)?;
+    let (rel, mut plan, plan_hash) = load_plan(project, &approval.plan, hash)?;
     ensure!(plan_hash == approval.plan_hash, "Plan {rel} changed after approval; preview and approve it again.");
     for (name, pinned) in &approval.checks {
         ensure!(catalogue.get(name) == Some(pinned), "Check {name} changed after approval; preview and approve it again.");
@@ -1793,7 +2017,7 @@ pub fn run_plan(project: &Path, snapshot: &Path, catalogue: &Checks, hash: HashF
         "The approval does not cover the plan's input files; preview and approve it again."
     );
     ensure!(
-        digest(hash, &plan_hash, &approval.values, &approval.checks, &approval.inputs) == approval.digest,
+        digest(hash, &plan_hash, &approval.values, &approval.checks, &approval.inputs, approval.setup.as_ref()) == approval.digest,
         "approval.json does not match its own digest; approve the plan again."
     );
     let mut e = Errs::default();
@@ -1801,10 +2025,13 @@ pub fn run_plan(project: &Path, snapshot: &Path, catalogue: &Checks, hash: HashF
     if !e.0.is_empty() {
         return Err(invalid(&rel, e.0));
     }
+    if let Some(setup) = &approval.setup {
+        arrange(&mut plan, setup).map_err(|x| invalid(&rel, x))?;
+    }
     let cards = expand(&plan, &values).map_err(|x| invalid(&rel, x))?;
     let real = fs::canonicalize(snapshot)?;
     let copies = (plan.v == 2).then(|| real.join("inputs"));
-    let specs = specs(&plan, &cards, &approval.checks, copies.as_deref());
+    let specs = specs(&plan, approval.setup.as_ref(), &cards, &approval.checks, copies.as_deref());
     let capacities = plan.capacities();
     let d = schedule(&specs, &capacities).map_err(|x| invalid(&rel, vec![x.to_string()]))?;
     Ok(Run {

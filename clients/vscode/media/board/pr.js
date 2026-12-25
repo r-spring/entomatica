@@ -9,15 +9,25 @@
 // kept in this file and given to it by `BoardPr.receive`; the merge, push-to-PR, pull-comments,
 // review and work-on-PR actions and the PR Review Comments dialog are left out, as the command does
 // not offer them yet; a card's branch is `entomatica/<id>`, as `finish` names it; a click outside the
-// list closes it, and Create PR too until something in it is changed or sent (core.js, openDialog).
+// list closes it, and Create PR too until something in it is changed or sent (core.js, openDialog); a
+// card's section also says when it was read, and why it could not be.
 const PR_HOST_NAMES = { gitlab: "GitLab", azure: "Azure DevOps", bitbucket: "Bitbucket", github: "GitHub" };
 const prHostName = (host) => PR_HOST_NAMES[host] || "Git";
 const prPrefixOf = (host) => host === "gitlab" ? "!" : "#";
 const prShortOf = (host) => host === "gitlab" ? "MR" : "PR";
 const prHttp = (url) => typeof url === "string" && /^https?:\/\//i.test(url);
 const prState = { repo: null, prs: [], loading: false, error: "", available: true, stateFilter: "open" };
-const prByTask = new Map();
+// What was last read of each task's pull request: { pr, at }, and `error` when the last look failed.
+// It is read when the person asks (the list, the Create form, Refresh on its card) and at no other
+// time. `prRevs` counts the changes, for the cards that show it.
+const prByTask = new Map(), prRevs = new Map();
 const prRepaint = () => { if (typeof queueRender === "function") queueRender(); };
+function prNote(id, what) {
+  if (what) prByTask.set(String(id), { ...prByTask.get(String(id)), asking: false, ...what });
+  else prByTask.delete(String(id));
+  prRevs.set(String(id), (prRevs.get(String(id)) || 0) + 1);
+  prRepaint();
+}
 
 function prDialog(title, ...kids) {
   const dlg = el("dialog", { className: "vs ea-dialog pr-dialog", ariaLabel: title });
@@ -49,25 +59,29 @@ function prSummaryChipsFrom(pr) {
   }
   return chips;
 }
-// A card's chips: the live status the editor last read for it, if any.
+// A card's chips: what the editor last read of its pull request, if any. The first says which it is.
 function prStatusChips(t) {
   return prSummaryChipsFrom(prByTask.get(String(t?.id))?.pr);
 }
-// The open card's Pull Request section, or null when it has none.
+// The open card's Pull request section, or null when none is known.
 function prCardSection(t) {
-  const live = prByTask.get(String(t?.id))?.pr;
-  if (!live) return null;
+  const known = prByTask.get(String(t?.id)), live = known?.pr;
+  if (!live && !known?.error) return null;
+  const again = button(known.asking ? "Reading…" : "Refresh PR", () => { prNote(t.id, { asking: true }); send("prStatus", { id: t.n }); }, "Read its pull request’s state, checks and review from your Git remote now", "b-sec");
+  again.disabled = !!known.asking; again.dataset.focusKey = `act:${t.id}:pr`;
+  const wrong = known.error ? el("div", { className: "pr-err", role: "alert", textContent: `It could not be read: ${known.error}` }) : null;
+  if (!live) return el("div", { className: "pr-card-box" }, wrong, el("div", { className: "row" }, again));
   const prefix = prPrefixOf(live.host), short = prShortOf(live.host);
   const metaParts = [prHostName(live.host), live.headRefName && live.baseRefName ? `${live.headRefName} → ${live.baseRefName}` : live.headRefName,
     live.author && `by ${live.author}`, typeof live.commentCount === "number" && `${live.commentCount} comment${live.commentCount === 1 ? "" : "s"}`,
-    live.checksSummary && `Checks: ${live.checksSummary}`].filter(Boolean);
+    live.checksSummary && `Checks: ${live.checksSummary}`, known.at && `read at ${commandTime(known.at)}`].filter(Boolean);
   const acts = [
     prHttp(live.url) && button(`Open ${short}`, () => send("openExternalUrl", { url: live.url }), "Open this pull request in your browser", "b-sec"),
-    button("Refresh PR", () => send("prStatus", { id: t.id }), "Refresh live PR status, checks, and review state", "b-sec"),
+    again,
   ].filter(Boolean);
   return el("div", { className: "pr-card-box" },
     el("div", { className: "pr-card-head" }, el("strong", { textContent: `${short} ${prefix}${live.number}: ${live.title || t.title}` }), ...prSummaryChipsFrom(live)),
-    el("div", { className: "pr-card-meta", textContent: metaParts.join(" · ") }), el("div", { className: "row" }, ...acts));
+    el("div", { className: "pr-card-meta", textContent: metaParts.join(" · ") }), wrong, el("div", { className: "row" }, ...acts));
 }
 
 // ---- Pull Requests list -------------------------------------------------------------------------
@@ -222,7 +236,7 @@ function applyPrCreateError(msg) {
   syncPrCreateButtonLabel();
 }
 function resetPr() {
-  prByTask.clear();
+  prByTask.clear(); prRevs.clear();
   Object.assign(prState, { repo: null, prs: [], loading: false, error: "", available: true, stateFilter: "open" });
   prCreateTaskId = null;
   prCreatePreview = null;
@@ -238,6 +252,7 @@ const BoardPr = {
   openCreate: openPrCreateDialog,
   chips: prStatusChips,
   section: prCardSection,
+  rev: (id) => prRevs.get(String(id)) || 0,
   anyOpen: prAnyDialogOpen,
   reset: resetPr,
   receive(m) {
@@ -251,9 +266,9 @@ const BoardPr = {
       case "prCreateError": applyPrCreateError(m); return true;
       case "prStatus":
         if (m.taskId == null) return true;
-        if (m.pr && typeof m.pr === "object") prByTask.set(String(m.taskId), { pr: m.pr, at: Date.now() });
-        else if (!m.error) prByTask.delete(String(m.taskId));
-        prRepaint(); return true;
+        if (m.error) prNote(m.taskId, { error: String(m.error) });
+        else prNote(m.taskId, m.pr && typeof m.pr === "object" ? { pr: m.pr, at: m.at || Date.now(), error: "" } : null);
+        return true;
       default: return false;
     }
   },

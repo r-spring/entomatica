@@ -471,6 +471,12 @@ function cardActions(t, full) {
   if (finishing() && t.isolated && !(c && c.has_branch === false && !c.has_folder)) {
     rest.push(taskAction(t, "Review diff", "reviewDiff", "Open every file it changed in VS Code’s diff editor: each as it was where it started, beside the file in its folder. Nothing changes."));
   }
+  // F227 / F216, with a 0.21.0 command: what it did since the commit you last marked reviewed, and a
+  // review of its diff by a model you pick, as a task that waits for your Start (review-editor.js).
+  if (commandAtLeast("0.21.0") && t.isolated && t.runs >= 1 && !(c && c.has_branch === false)) {
+    rest.push(taskAction(t, "Since my last review", "reviewOpen", "Open what it changed since you last marked it reviewed, in one read-only tab where you can leave notes for it. The first time, that is everything.", "b-sec", undefined, { title: t.title }));
+    rest.push(taskAction(t, "Review diff with…", "reviewDiffWith", "Pick a model to review its diff. A read-only task is added after you confirm, and starts only when you start it.", "b-sec", undefined, { title: t.title }));
+  }
   // F199 / F176: a pull request from its branch, in a form that shows the title, base and commits
   // first (pr.js). Nothing is pushed or created until you press Create.
   if (t.isolated && !(c && c.has_branch === false) && typeof BoardPr === "object" && BoardPr.openCreate) {
@@ -652,6 +658,8 @@ function noticeChips(t) {
   if (!partOn("card.checks")) { /* left out in Settings */ }
   else if (t.checks === "passed") chips.push(asPart("card.checks", chipEl("Checks passed", "ok", "Its checks passed the last time they ran")));
   else if (t.checks === "failed") chips.push(asPart("card.checks", chipEl("Checks failed", "err", "A check failed the last time they ran. Its card shows what it said.")));
+  // Its pull request, as last read (pr.js). The open card has the rest.
+  if (partOn("card.pr") && typeof BoardPr === "object") chips.push(...BoardPr.chips(t).slice(0, 1).map((chip) => asPart("card.pr", chip)));
   if (t.state !== "done" && !state.finishing?.[t.id]) {
     const finLog = state.finishLogs?.[t.id];
     const finFact = detailOf(t)?.finish;
@@ -1229,6 +1237,7 @@ function card(t, opts = {}) {
   // What a reviewer weighs before Merge or Finish.
   const workSec = cardPart("open.work", cardSection("work", el("h3", { textContent: "What changed" }), changesView(t)), t);
   const checksSec = cardPart("open.checks", cardSection("checks", el("h3", { textContent: "Checks" }), checksView(t)), t);
+  const prSec = typeof BoardPr === "object" ? cardPart("open.pr", cardSection("pr", el("h3", { textContent: "Pull request" }), BoardPr.section(t)), t) : null;
   const reply = t.reply && !(isRunning(t) && t.attention === "asked") ? el("div", { className: "reply quote", textContent: `↩ ${t.reply}`, title: "The last thing it said" }) : null;
   // Wave 4 inline badges and sections (zero innerHTML; all gated by safe checks).
   const det = detailOf(t) || {};
@@ -1268,7 +1277,7 @@ function card(t, opts = {}) {
     activityStripNode,
     cardPart("open.reply", cardSection("reply", el("h3", { textContent: "Latest reply" }), partialNode, reply), t),
     cardSection("terminal", el("h3", { textContent: agyLive(t) || codexLive(t) || grokLive(t) ? panelName(t) : "Terminal" }), terminalView(t)),
-    workSec, checksSec, cardPart("open.todos", cardSection("todos", el("h3", {}, el("span", { textContent: "Its own list" }),
+    workSec, checksSec, prSec, cardPart("open.todos", cardSection("todos", el("h3", {}, el("span", { textContent: "Its own list" }),
       handing() && t.openTodos > 0 ? el("span", { className: "muted todo-open", textContent: `${t.openTodos} open`, title: "Left pending or in progress when its last turn ended" }) : null), todoView(t)), t),
     brief ? null : turnsSec, brief ? null : promptsSec, brief ? null : activitySec, brief ? null : timelineSec, brief ? null : delegationSec, brief ? null : detailsSec,
     brief && (turnsSec || promptsSec || activitySec || timelineSec || delegationSec || detailsSec) ? withToggle(el("details", { className: "more" },
@@ -1487,7 +1496,7 @@ const previousButton = button("Previous task…", () => askPreviousTask(), "Name
 // F72 / F116: a plan from .entomatica/plans, previewed with its variables before you approve and
 // queue it (plan-setup.js), with a 0.22.0 command. Nothing runs until you press Run there.
 const planButton = button("Run a plan…", () => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.open) BoardPlanSetup.open(); },
-  "Pick a plan, fill in its variables and preview its tasks. Nothing is queued until you approve and press Run.");
+  "Pick one of the project’s plans, choose its agent and settings, and add its tasks to Queued. Nothing is started.");
 const plansShown = () => commandAtLeast("0.22.0") && typeof BoardPlanSetup === "object" && !!BoardPlanSetup.open;
 const startFrom = el("div", { className: "cmp-tpl cmp-from", hidden: true }, el("span", { textContent: "Start from" }), loadButton, previousButton, planButton);
 // Dictate: what you say goes in a box where its caret was, written by a speech program the editor

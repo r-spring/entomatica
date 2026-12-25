@@ -659,31 +659,50 @@ function normalizePlanPresets(raw) {
   }
   return [];
 }
-function collectPlanVars(message) {
-  const source = message.values && typeof message.values === 'object' && !Array.isArray(message.values)
-    ? message.values
-    : (message.vars && typeof message.vars === 'object' && !Array.isArray(message.vars) ? message.vars : {});
-  const args = [];
+// What the person chose for one run of a plan, as the command takes it in `--setup-file`
+// (docs/reference.md, Plans), which checks every part of it again: the values, the settings for every
+// step and for single ones, the order, and what a step waits for.
+const PLAN_REL = /^(?:shared|private)\/[^/\\:]+\.json$/i;
+const PLAN_SETTINGS = ['provider', 'account', 'model', 'effort', 'permission'];
+const isPlain = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+function planSetup(message) {
+  const source = isPlain(message.values) ? message.values : isPlain(message.vars) ? message.vars : {};
+  const values = {};
   let total = 0;
   for (const [k, v] of Object.entries(source)) {
     if (!PLAN_VAR_KEY.test(k) || PRESET_BAD_KEYS.has(k)) {
       return { error: `Invalid plan variable name: ${JSON.stringify(k.slice(0, 64))}` };
     }
     if (v === undefined || v === null) continue;
-    const text = Array.isArray(v)
-      ? v.map((item) => String(item)).join(',')
-      : (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' ? String(v) : undefined);
-    if (text === undefined || /[\0]/.test(text)) {
+    const plain = (x) => (['string', 'number', 'boolean'].includes(typeof x) && !/[\0]/.test(String(x)) ? String(x) : undefined);
+    const value = Array.isArray(v) ? v.map(plain) : plain(v);
+    if (value === undefined || (Array.isArray(value) && value.includes(undefined))) {
       return { error: `Invalid value for plan variable "${k}".` };
     }
-    total += k.length + text.length;
+    total += k.length + String(value).length;
     if (total > PLAN_VARS_MAX_CHARS) {
       return { error: 'Plan variables exceed the maximum size.' };
     }
-    args.push('--var', `${k}=${text}`);
+    values[k] = value;
   }
-  return { args };
+  const settings = (raw) => Object.fromEntries(PLAN_SETTINGS.filter((k) => isPlain(raw) && typeof raw[k] === 'string').map((k) => [k, raw[k]]));
+  const words = (raw) => (Array.isArray(raw) ? raw.filter((x) => typeof x === 'string') : []);
+  const steps = (raw, read) => Object.fromEntries(Object.entries(isPlain(raw) ? raw : {}).filter(([id]) => !PRESET_BAD_KEYS.has(id)).map(([id, x]) => [id, read(x)]));
+  return { setup: { values, defaults: settings(message.defaults), steps: steps(message.steps, settings), order: words(message.order), after: steps(message.after, words) } };
 }
+// The plan Make an example writes, for a project that has none.
+const PLAN_EXAMPLE = {
+  v: 1,
+  name: 'Example plan',
+  about: 'Two steps, and the second waits for the first. Change it to what you need.',
+  review: 'model',
+  vars: { part: 'src' },
+  steps: [
+    { id: 'tests', title: 'Cover {{part}}', goal: 'Add the tests that are missing for {{part}}.' },
+    { id: 'tidy', title: 'Tidy {{part}}', goal: 'Tidy the code in {{part}}. Its tests must still pass.', after: ['tests'] },
+  ],
+};
+const PLAN_DOCS = 'https://github.com/r-spring/entomatica/blob/main/docs/reference.md#plans';
 const ATTACH_TARGET = /^(?:new|edit|task:[1-9]\d{0,8})$/;
 const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|com\d|lpt\d|conin\$|conout\$)(?:\..*)?$/i;
 // The name a pasted file is kept under, or undefined when its name tries to be a path: separators,
@@ -1587,6 +1606,7 @@ class Client {
     if (this.state.mode !== 'board' || !this.board) return;
     webview.postMessage({ type: 'board', trusted: this.trusted, board: this.board });
     if (this.events.length) webview.postMessage({ type: 'events', events: this.events });
+    for (const known of this.prMessages()) webview.postMessage(known);
     webview.postMessage({ type: 'prefs', prefs: this.prefs });
     webview.postMessage({ type: 'look', look: this.look || {} });
     webview.postMessage({ type: 'accounts', accounts: this.accounts });
@@ -1718,7 +1738,7 @@ class Client {
         this.readChat();
         this.claudeByItself();
         return;
-      case 'board':
+      case 'board': {
         this.starting = false;
         if (!message.board || message.board.version !== SNAPSHOT_VERSION || !Array.isArray(message.board.tasks)) {
           this.setState({ mode: 'error', error: 'This board was written by a different version of the entomatica command. Update this extension.' });
@@ -1729,11 +1749,13 @@ class Client {
         this.doneInPanel(this.board, message.board);
         // With 0.16.0: a task that went Running or left it has its sign-in asked, where allowed.
         this.readAtRuns(this.board, message.board);
+        const first = !this.board;
         this.board = message.board;
         this.trusted = message.trusted !== false;
         this.adoptTerminals();
         this.pruneClosing();
         this.setState({ mode: 'board', error: '' });
+        if (first) for (const known of this.prMessages()) this.post(known);
         this.showStatus();
         // A worktree task the board says is due brings its work into the project folder.
         this.deliverDue();
@@ -1743,6 +1765,7 @@ class Client {
         this.scheduledStarts();
         this.codexByItself();
         break;
+      }
       case 'events': {
         if (!Array.isArray(message.events)) return;
         const last = this.events.length ? this.events[this.events.length - 1].id : 0;
@@ -2397,6 +2420,14 @@ class Client {
     const search = this.prArgs(message.search);
     const out = await this.runQuiet(['pr', 'list', '--state', state, ...(search ? ['--search', search] : []), '--json'], 60000);
     let data; try { data = out.ok ? JSON.parse(out.stdout) : undefined; } catch { data = undefined; }
+    // The newest one from a task's own branch is that task's, and its card shows it.
+    const mine = {};
+    for (const pr of Array.isArray(data?.prs) ? data.prs : []) {
+      const id = Number(/^entomatica\/([1-9]\d{0,8})$/.exec(pr && pr.headRefName)?.[1]);
+      const known = mine[id] || this.keptPrs()[id]?.pr;
+      if (this.task(id)?.isolated && !(known && known.number > pr.number)) mine[id] = pr;
+    }
+    await this.keepPrs(mine);
     webview.postMessage({ type: 'prList', repo: data?.repo || null, prs: Array.isArray(data?.prs) ? data.prs : [],
       available: !!data || !/not on GitHub, GitLab|no Git remote/i.test(out.error), error: data ? '' : out.error || 'Could not read pull requests.' });
   }
@@ -2406,6 +2437,7 @@ class Client {
     const base = this.prArgs(message.base);
     const out = await this.runQuiet(['pr', 'preview', '--task', String(id), ...(base ? ['--base', base] : []), '--json'], 60000);
     let preview; try { preview = out.ok ? JSON.parse(out.stdout) : undefined; } catch { preview = undefined; }
+    if (preview?.existingPr) await this.keepPrs({ [id]: preview.existingPr });
     webview.postMessage({ type: 'prPreview', taskId: id, request: message.request, preview, error: preview ? '' : out.error || 'Could not read the PR preview.' });
   }
   async prCreate(id, webview, message) {
@@ -2435,7 +2467,31 @@ class Client {
     if (!atLeast(this.command, PR_CLI)) return this.tooOld('Pull requests', PR_CLI);
     const out = await this.runQuiet(['pr', 'status', '--task', String(id), '--json'], 60000);
     let data; try { data = out.ok ? JSON.parse(out.stdout) : undefined; } catch { data = undefined; }
-    webview.postMessage({ type: 'prStatus', taskId: id, pr: data?.pr || null, error: data ? '' : out.error || '' });
+    if (data) await this.keepPrs({ [id]: data.pr || null });
+    else webview.postMessage({ type: 'prStatus', taskId: id, pr: null, error: out.error || 'The command answered with something this board cannot read.' });
+  }
+  // What was last read of each task's pull request, by task id: { pr, at }. It is kept with this
+  // folder's own state, so that its card still shows it after the window is loaded again, with the
+  // time it was read. Nothing here reads one by itself.
+  keptPrs() {
+    const kept = this.context.workspaceState.get('prs', {})[this.root()];
+    return isPlain(kept) ? kept : {};
+  }
+  prMessages() {
+    return Object.entries(this.keptPrs()).filter(([id]) => this.task(Number(id))).map(([id, { pr, at }]) => ({ type: 'prStatus', taskId: Number(id), pr, at, error: '' }));
+  }
+  async keepPrs(found) {
+    const ids = Object.keys(found);
+    if (!ids.length) return;
+    // A task taken off the board takes its own along.
+    const kept = Object.fromEntries(Object.entries(this.keptPrs()).filter(([id]) => this.task(Number(id))));
+    const at = Date.now();
+    for (const id of ids) {
+      if (found[id]) kept[id] = { pr: found[id], at };
+      else delete kept[id];
+    }
+    await this.context.workspaceState.update('prs', { ...this.context.workspaceState.get('prs', {}), [this.root()]: kept });
+    for (const id of ids) this.post({ type: 'prStatus', taskId: Number(id), pr: found[id], at, error: '' });
   }
 
   async readDaily(webview) {
@@ -7290,6 +7346,8 @@ class Client {
       case 'profileApply':
         return this.handleProfileMessage(message, webview);
       // F72 / F116: plan setup UI host messages.
+      case 'planPick':
+        return this.pickPlan(webview);
       case 'planPreview':
       case 'planRun':
       case 'planPresetSave':
@@ -7793,72 +7851,122 @@ class Client {
     return undefined;
   }
 
+  // Run a plan\u2026 (plan-setup.js): the project's plans, as the command lists them, for the person to
+  // pick one. The page is given what its file says and draws the window. Nothing is queued or started.
+  async pickPlan(webview) {
+    if (!this.awake()) return undefined;
+    if (!atLeast(this.command, WAVE5_CLI)) return this.tooOld('Run a plan', WAVE5_CLI);
+    const folder = path.join(this.root(), '.entomatica', 'plans');
+    const out = await this.runQuiet(['plans', 'list', '--json'], 30000);
+    let found;
+    try { found = out.ok ? JSON.parse(out.stdout) : undefined; } catch { found = undefined; }
+    if (!Array.isArray(found)) return vscode.window.showErrorMessage(`Entomatica: the plans could not be listed. ${out.error || ''}`.trim());
+    const items = found.filter((p) => p && PLAN_REL.test(p.rel)).map((p) => ({
+      label: p.name || p.rel, description: p.rel, detail: p.error ? `Cannot run: ${p.error}` : p.about || '', plan: p,
+    }));
+    if (!items.length) return this.noPlans();
+    const pick = await vscode.window.showQuickPick(items, { title: 'Run a plan', placeHolder: 'Pick a plan. Its agent and settings come next.', matchOnDescription: true, matchOnDetail: true });
+    if (!pick) return undefined;
+    const { rel, error } = pick.plan;
+    const file = path.join(folder, ...rel.split('/'));
+    const wrong = async (why) => {
+      const answer = await vscode.window.showWarningMessage(`Entomatica: plan ${rel} cannot run. ${why}`, 'Open file');
+      if (answer === 'Open file') await vscode.window.showTextDocument(vscode.Uri.file(file));
+    };
+    if (error) return wrong(error);
+    let plan, hash;
+    try {
+      const bytes = fs.readFileSync(file);
+      hash = crypto.createHash('sha256').update(bytes).digest('hex');
+      plan = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
+    } catch (err) {
+      return wrong(reason(err));
+    }
+    const opened = { file: rel, plan, hash, presets: this.readPlanPresets() };
+    return webview ? webview.postMessage({ type: 'planSetupOpen', ...opened }) : this.pageDo('planSetup', opened);
+  }
+
+  async noPlans() {
+    const answer = await vscode.window.showInformationMessage(
+      'Entomatica: this project has no plan yet. A plan is a JSON file in .entomatica/plans/shared that lists steps, each a task with a title and a goal.',
+      'Make an example', 'Open the docs',
+    );
+    if (answer === 'Open the docs') return vscode.env.openExternal(vscode.Uri.parse(PLAN_DOCS));
+    if (answer !== 'Make an example') return undefined;
+    const out = await this.runQuiet(['plans', 'resolve-path', 'shared/example.plan.json'], 15000);
+    try {
+      if (!out.ok || !out.stdout.trim()) throw new Error(out.error || 'The command did not say where plans go.');
+      const file = out.stdout.trim();
+      fs.writeFileSync(file, JSON.stringify(PLAN_EXAMPLE, null, 2) + '\n', { flag: 'wx' });
+      return await vscode.window.showTextDocument(vscode.Uri.file(file));
+    } catch (err) {
+      return vscode.window.showErrorMessage(`Entomatica: the example was not made. ${reason(err)}`);
+    }
+  }
+
+  // `plans preview` or `plans approve`, with what the person chose in a file of its own.
+  async planCommand(verb, file, setup) {
+    const out = await this.withFile('plan-setup', JSON.stringify(setup), (at) => this.runQuiet(['plans', verb, file, '--setup-file', at, '--json'], 30000));
+    if (out.ok || !/Unknown option --setup-file/.test(out.error)) return out;
+    return { ...out, error: `Run a plan needs a newer entomatica command than ${this.command}. Install the current one: this window starts using it by itself.` };
+  }
+
+  // The plan as the person set it up, after they confirm: its tasks are added, and none is started.
+  // Whether they were.
+  async runPlan(message) {
+    const no = (text) => {
+      vscode.window.showErrorMessage(text);
+      return false;
+    };
+    if (!validPlanFile(message.file)) return no('Invalid plan file path.');
+    const { setup, error } = planSetup(message);
+    if (error) return no(error);
+    if (message.digest !== undefined && message.digest !== null && message.digest !== ''
+      && (typeof message.digest !== 'string' || !PLAN_DIGEST.test(message.digest))) return no('Invalid plan approval digest.');
+    const file = message.file.trim();
+    const pick = await vscode.window.showWarningMessage(
+      `Add the tasks of plan "${file}" to Queued?`,
+      { modal: true, detail: 'A copy of the plan as it is now is kept with them. Nothing is started.' },
+      'Run plan',
+    );
+    if (pick !== 'Run plan') return false;
+    const approved = await this.planCommand('approve', file, setup);
+    if (!approved.ok) return no(`Entomatica: plan "${file}" was not run, and nothing was queued. ${approved.error}`);
+    let made;
+    try { made = JSON.parse(approved.stdout || '{}'); } catch (err) { return no(`Entomatica: approving plan "${file}" gave invalid JSON, so nothing was queued. ${reason(err)}`); }
+    // The command read the plan again just now. Only the one the person was shown is run.
+    if (message.digest && made.digest !== message.digest) {
+      return no(`Entomatica: plan "${file}" has changed since its preview, or its values have, so nothing was queued. Preview it again, then Run plan.`);
+    }
+    if (message.hash && made.plan_hash !== message.hash) {
+      return no(`Entomatica: plan "${file}" has changed since you opened it, so nothing was queued. Open it again from Run a plan\u2026`);
+    }
+    if (!validNonFlag(made.snapshot)) return no(`Entomatica: approving plan "${file}" did not say where its copy is, so nothing was queued.`);
+    const launched = await this.runQuiet(['plans', 'run', made.snapshot.trim(), '--json'], 30000);
+    if (!launched.ok) return no(`Entomatica: plan "${file}" was not run. ${launched.error}`);
+    let count = 0;
+    try { count = Object.keys(JSON.parse(launched.stdout).created).length; } catch { /* said without a number */ }
+    vscode.window.showInformationMessage(`Entomatica: ${count === 1 ? 'the task' : count ? `the ${count} tasks` : 'the tasks'} of plan "${file}" ${count === 1 ? 'is' : 'are'} in Queued. Nothing was started.`);
+    return true;
+  }
+
   async handlePlanMessage(message, webview) {
     if (!this.awake()) return undefined;
     if (!atLeast(this.command, WAVE5_CLI)) return this.tooOld('Run a plan', WAVE5_CLI);
     if (message.type === 'planPreview') {
-      if (!validPlanFile(message.file)) {
-        webview.postMessage({ type: 'planPreviewResult', preview: null, error: 'Invalid plan file path.' });
-        return undefined;
-      }
-      const vars = collectPlanVars(message);
-      if (vars.error) {
-        webview.postMessage({ type: 'planPreviewResult', preview: null, error: vars.error });
-        return undefined;
-      }
-      const file = message.file.trim();
-      const res = await this.runQuiet(['plans', 'preview', file, ...vars.args, '--json'], 30000);
-      if (res.ok) {
-        try { webview.postMessage({ type: 'planPreviewResult', preview: JSON.parse(res.stdout || '{}'), error: null }); }
-        catch (err) { webview.postMessage({ type: 'planPreviewResult', preview: null, error: reason(err) }); }
-      } else {
-        webview.postMessage({ type: 'planPreviewResult', preview: null, error: res.error || 'Plan preview failed.' });
-      }
+      const said = (preview, error) => void webview.postMessage({ type: 'planPreviewResult', preview, error });
+      if (!validPlanFile(message.file)) return said(null, 'Invalid plan file path.');
+      const { setup, error } = planSetup(message);
+      if (error) return said(null, error);
+      const res = await this.planCommand('preview', message.file.trim(), setup);
+      if (!res.ok) return said(null, res.error || 'Plan preview failed.');
+      let preview;
+      try { preview = JSON.parse(res.stdout || '{}'); } catch (err) { return said(null, reason(err)); }
+      if (message.hash && preview.plan_hash !== message.hash) return said(null, 'The plan\u2019s file was changed while this window was open. Open it again from Run a plan\u2026');
+      return said(preview, null);
     } else if (message.type === 'planRun') {
-      if (!validPlanFile(message.file)) {
-        vscode.window.showErrorMessage('Invalid plan file path.');
-        return undefined;
-      }
-      const vars = collectPlanVars(message);
-      if (vars.error) {
-        vscode.window.showErrorMessage(vars.error);
-        return undefined;
-      }
-      if (message.digest !== undefined && message.digest !== null && message.digest !== ''
-        && (typeof message.digest !== 'string' || !PLAN_DIGEST.test(message.digest))) {
-        vscode.window.showErrorMessage('Invalid plan approval digest.');
-        return undefined;
-      }
-      const file = message.file.trim();
-      const pick = await vscode.window.showWarningMessage(
-        `Approve and run plan "${file}"?`,
-        { modal: true, detail: 'This snapshots the plan inputs and queues its tasks.' },
-        'Run plan',
-      );
-      if (pick !== 'Run plan') return undefined;
-      const approved = await this.runQuiet(['plans', 'approve', file, ...vars.args, '--json'], 30000);
-      if (!approved.ok) {
-        vscode.window.showErrorMessage(`Plan approval failed: ${approved.error}`);
-        return undefined;
-      }
-      let snap, digest;
-      try { ({ snapshot: snap, digest } = JSON.parse(approved.stdout || '{}')); }
-      catch (err) {
-        vscode.window.showErrorMessage(`Plan approval returned invalid JSON: ${reason(err)}`);
-        return undefined;
-      }
-      // The command read the plan again just now. Only the one the person was shown is run.
-      if (message.digest && digest !== message.digest) {
-        vscode.window.showErrorMessage(`Entomatica: plan "${file}" has changed since its preview, or its values have, so nothing was queued. Preview it again, then Run plan.`);
-        return undefined;
-      }
-      if (!validNonFlag(snap)) {
-        vscode.window.showErrorMessage('Plan approval did not return a valid snapshot path.');
-        return undefined;
-      }
-      const launched = await this.runQuiet(['plans', 'run', snap.trim(), '--json'], 30000);
-      if (launched.ok) vscode.window.showInformationMessage(`Entomatica: plan "${file}" queued.`);
-      else vscode.window.showErrorMessage(`Plan launch failed: ${launched.error}`);
+      const ok = await this.runPlan(message);
+      webview.postMessage({ type: 'planRunResult', ok, file: message.file });
     } else if (message.type === 'planPresetSave' || message.type === 'planPresetDelete') {
       const presets = this.readPlanPresets();
       const rawName = typeof message.name === 'string' ? message.name.trim() : '';
@@ -8565,7 +8673,7 @@ function activate(context) {
     command('connectGrokPanel', () => client.connectGrokPanel()),
     command('disconnectGrokPanel', () => client.disconnectGrokPanel()),
     command('manageProfileTemplates', () => client.pageDo('profiles')),
-    command('runPlan', () => client.pageDo('planSetup')),
+    command('runPlan', () => client.pickPlan()),
     // F199 / F176: the Pull Requests list, from the palette.
     command('openPrs', () => client.pageDo('prs')),
     command('planFirst', async () => {
@@ -8607,7 +8715,8 @@ function activate(context) {
       }),
       models: () => client.reviewModels(),
       tasks: () => client.reviewable(),
-      start: (taskId) => client.runQuiet(['start', String(taskId)]),
+      // Where the task opens, as Start on its card does, once the board has it.
+      start: async (id) => { if (await client.until(() => client.task(id))) await client.start(id, true); },
     });
     reviewEditor.register(context);
   } else {

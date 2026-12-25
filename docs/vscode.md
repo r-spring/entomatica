@@ -39,6 +39,9 @@ A task's terminal opens as a tab in the editor area. `entomatica.terminal.locati
 A worktree task's **More** menu also has these:
 
 - **Review diff** opens every file it changed in VS Code's diff editor, all at once where VS Code has the multi-file diff, else the first file. Each file is shown as it was where its branch left the project's branch, beside the file in its folder. A file's name under **What changed** opens just that file. The left side is read with `git show`, which only reads. Nothing is changed, and no model is called.
+- **Since my last review**, on one that has run, opens what it changed since the commit you last marked reviewed, in one read-only tab. The first time that is everything. In the tab you leave notes on lines, preview them and send them to the task, and **Mark reviewed** keeps its commit for the next time.
+- **Review diff with…** has another model review its diff. You pick the model and confirm, and a read-only task with the diff in its prompt is added. It starts only when you start it.
+- **Create pull request…** shows the title, the base branch and its commits in a form. It pushes only if you tick that, and creates nothing until you press Create.
 - **Open folder in new window…** opens its own folder in a new VS Code window, after you confirm. **Copy folder path** copies the folder's path.
 
 Four icons sit in the title bar over the board: Add Task, Open Board in Editor, Search Tasks and Settings. Every other command is in the Command Palette, under **Entomatica**. **Settings** opens the board's own page of them; with no board to show it on, it opens VS Code's settings for this extension. Every menu of a card ends with **Settings…** too. A provider's pill on the strip and a lane's heading in Lanes have a menu of their own (right-click, or the menu key), which ends with **Settings…** narrowed to what governs it: how often sign-ins are asked, for a provider; the programs offered, for Terminal and Queued; the messages, for Needs input and Review; where a terminal opens, for Running.
@@ -47,7 +50,7 @@ Four icons sit in the title bar over the board: Add Task, Open Board in Editor, 
 
 - **Order.** Press on a card and drag it up or down its list, in Control Desk, Lanes, Inbox, Focus and Table. Alt+Up and Alt+Down move a focused card in every layout; a workspace sorted by recent or by title keeps its own sort. A card moves with the subtasks drawn under it, and trades places only with cards of the same lane and the same parent. Escape gives a drag up. Only the order shown changes: no task changes state, and nothing is started, stopped, queued or moved to another lane. A card keeps the place you gave it until it runs again; a new card goes last in Queued and Running and first elsewhere. **Put every lane back in its own order**, in **Settings** under **Cards**, forgets it. On Control Desk, a queued card dropped on an agent at the top is assigned to it, and nothing starts.
 - **Card size.** **Settings** has **Card size in Lanes** under **Cards**: Compact (its title, one line and its buttons), Normal, or Roomy (more of what it last said, or its prompt).
-- **Parts of an open card.** **Settings**, under **Open card**, sets each part as **Shown**, **Collapsed** (folded under its heading until clicked) or **Hidden**: Prompts, What changed, Checks, Agents and subtasks, Activity, Timeline, Screen, Its own list and Details. A hidden screen is not read; the box to type into a held session stays.
+- **Parts of an open card.** **Settings**, under **Open card**, sets each part as **Shown**, **Collapsed** (folded under its heading until clicked) or **Hidden**: Prompts, Latest reply, What changed, Checks, Pull request, Agents and subtasks, Activity, Timeline, Screen, Its own list and Details. A hidden screen is not read; the box to type into a held session stays.
 - The order is kept in the board (`entomatica pref`), so every view of this board shows it. The size and the parts are kept with the look, so every board on this computer has them. What you had set on a board before 0.30.0 is taken over when that board next opens.
 - **Cards hold still.** In Lanes, while the pointer is over a lane or keyboard focus is in it, its cards keep their places: a task that changes or arrives does not move the one you are reading. A new one goes at the end. The lane lets go a moment after the pointer and the focus leave it. After you move a card, the lane holds again from its new order.
 
@@ -155,6 +158,15 @@ Saved prompts and model lists need the `entomatica` command 0.5.0 or later. With
 - **Own worktree** / **In the project's folder** is a button whose words say what is chosen. Click it to switch.
 - Every button, menu and line of this form can be hidden in **Settings**, under **New task**.
 
+## Plans
+
+A plan is a JSON file in `.entomatica/plans/` that lists steps, each a task of its own ([the command's reference](reference.md#plans) says what goes in one). **Run a plan…**, on New task and in the Command Palette, shows the project's plans, and a click opens one in a window. In a project with none it says where plans go, and can make an example or open the docs. It needs a command newer than 0.29.1.
+
+- **Setup** has the agent, account, model, effort and permissions for every step, and the plan's values. **Steps** has the same menus for one step. A menu you leave alone says what applies. What you choose for one step comes first, then what the plan gives that step, then what you choose for every step, then what the plan gives them all.
+- **Order** draws what waits for what. Steps can be moved, and made to wait for one another or not. **Presets** keeps your agents and settings for another run. The plan's file is never changed.
+- **Preview plan** lists each task it would add, in order, with its agent, its settings, what it waits for and its whole prompt.
+- **Run plan** asks once more, adds the tasks to Queued, each in a worktree of its own, and closes the window. It starts none of them. Every step needs an agent. When one task cannot be added, or the plan's file changed since you opened or previewed it, none is.
+
 ## Dictate
 
 - **Dictate**, beside the prompt box of New task and beside the type box of a held session, records your microphone until you press **Stop**, or until `entomatica.speech.silenceSeconds` of silence (4 by default), or two minutes. Your words then go in that box where the caret was, beside what is there, never in place of it. The words come when it stops, usually about a second later: the speech program is started when you press Dictate, so its model loads while you speak. After a very short recording you wait for the rest of that loading. The button says **Starting…** and **Finishing…** while it cannot be pressed.
@@ -257,7 +269,8 @@ Off by default unless you turn on `entomatica.experimental.longHorizon` (globall
 - It never changes a setting without asking, and never changes another profile or the original Entomatical app's folder, where it reads one line: which Codex program that app's relay runs (`codex-inner`). The one exception is `chatgpt.cliExecutable`, which Codex keeps for every profile: a window with a board sets it once, as described under Codex's panel, and tells you. It never takes it back from another app or from you after that, and never replaces a program of your own without your yes.
 - It never starts a session out of sight: **Add task** and **Start** open the task where you can watch it.
 - It runs no check and no Finish by itself, and it moves a task to another sign-in at a usage limit only when you click **Move to** or **Carry on**, or turned `entomatica.limits.moveOn` on. It delivers a task's work to the main folder by itself only when you turned that on and the board says it is due.
-- It merges no pull requests. **Pull requests**, at the top, lists the ones on your project's remote, and **Run a plan…** on New task shows a plan's tasks first: nothing is queued until you approve it and press Run. The strip above the board shows slots in use, how many tasks each agent is running and, with a 0.6.0 command, how much its sign-in with the most room has used.
+- It merges no pull requests. **Pull requests**, at the top, lists the ones on your project's remote. A task's card shows the newest from its own branch, with its state, checks and review, once you opened that list or **Create pull request…**. It is read again only when you do that or press **Refresh PR** on the card, which says when it was last read.
+- **Run a plan…** queues nothing until you press Run plan and confirm. The strip above the board shows slots in use, how many tasks each agent is running and, with a 0.6.0 command, how much its sign-in with the most room has used.
 - With a command older than 0.3.0 it reads the board every two seconds, and the look and the order you set are not saved.
 
 ## What opening a window does by itself
