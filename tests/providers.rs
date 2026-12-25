@@ -1011,6 +1011,8 @@ fn migration() {
          INSERT INTO tasks(title,isolated,state,attempt,pid) VALUES ('Old three',0,'running',1,4242);",
     )
     .unwrap();
+    // The program it names still runs, so only the user can say that the session is over.
+    old.execute("UPDATE tasks SET pid=?1 WHERE id=3", [std::process::id()]).unwrap();
 
     let board: Value = serde_json::from_str(&bench.ok(&["list", "--json"])).unwrap();
     assert_eq!(board["version"], 1, "The first sidebar reads only version 1");
