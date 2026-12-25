@@ -1199,7 +1199,11 @@ class Client {
     this.swapped = false; // the feed was started again for a replaced command and has not said hello yet
     this.forget();
     // What a refinement left behind when this window last ended in the middle of one.
-    fs.rmSync(this.refineFolder(), { recursive: true, force: true });
+    try {
+      fs.rmSync(this.refineFolder(), { recursive: true, force: true });
+    } catch {
+      // Still in use: the next start of this window takes it away.
+    }
     this.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 0);
     this.status.command = VIEW + '.focus';
     this.timer = setInterval(() => this.tick(), 2000);

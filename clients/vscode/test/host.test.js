@@ -550,6 +550,25 @@ test('the board page can create a board, add a task and turn it off', async (t) 
   assert.equal(fs.existsSync(path.join(root, '.entomatical')), false);
 });
 
+test('the sidebar starts when what a refinement left behind cannot be removed', async (t) => {
+  const root = fs.mkdtempSync(path.join(scratch, 'project-'));
+  const editor = fakeEditor(root);
+  editor.config.entomatica = { path: cliFile };
+  command = fakeBoard(root);
+  t.after(() => editor.context.subscriptions.forEach((item) => item.dispose()));
+  // What Windows says of a file that another program still has open.
+  const rm = fs.rmSync;
+  fs.rmSync = (file, options) => {
+    if (path.basename(file) === 'refine') throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+    return rm(file, options);
+  };
+  try {
+    assert.equal(loadExtension(editor.vscode).activate(editor.context).state.mode, 'empty');
+  } finally {
+    fs.rmSync = rm;
+  }
+});
+
 test('a task keeps its agent, where it opens and its prompt, and starts where it opens', async (t) => {
   const s = await open(t);
   const add = (form) => s.say({ type: 'add', worktree: false, provider: '', place: 'terminal', prompt: '', ...form });
