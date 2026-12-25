@@ -1911,7 +1911,7 @@ fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: boo
             let marked: HashMap<u32, Option<u32>> =
                 tasks.iter().map(|t| (t.id, t.delegated_under)).collect();
             for t in &mut tasks {
-                if let Some(kept) = t.delegation.take() {
+                if let Some(kept) = t.delegation.take().filter(|kept| delegation::counts(conn, kept)) {
                     let under: Vec<(u32, String, u32)> = delegation::descendants(&all, t.id)
                         .into_iter()
                         .filter(|(id, _, _)| marked.get(id).copied().flatten() == Some(t.id))

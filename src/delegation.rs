@@ -45,8 +45,16 @@ pub struct Limits {
 /// Whether every task's session may open, start, stop, edit and close tasks of its own. It may,
 /// unless the user turned it off for the board (`pref ui.auto_delegate` 0, false or off).
 pub fn auto_delegate_enabled(db: &Board) -> bool {
-    let kept = db.pref("ui.auto_delegate").ok().flatten().unwrap_or_default();
-    !matches!(kept.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")
+    on_by_default(&db.db)
+}
+
+fn on_by_default(db: &Connection) -> bool {
+    let kept: Option<String> = db
+        .query_row("SELECT value FROM prefs WHERE key='ui.auto_delegate'", [], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    !matches!(kept.unwrap_or_default().trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")
 }
 
 fn parse_limit(value: Option<&Value>, max: Option<u32>) -> Option<u32> {
@@ -98,11 +106,26 @@ fn said(permission: &str) -> String {
 fn grant(db: &Connection, id: u32) -> Result<Option<Value>> {
     Ok(fact(db, id, "delegation")?
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .filter(Value::is_object))
+        .filter(|kept| kept.is_object() && counts(db, kept)))
+}
+
+/// Whether a kept grant counts. The one a task has by default, marked `auto`, does only while the
+/// board has that on. One the user gave always does.
+pub(super) fn counts(db: &Connection, grant: &Value) -> bool {
+    grant["auto"] != true || on_by_default(db)
 }
 
 fn number(grant: &Value, key: &str) -> u32 {
     grant[key].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0)
+}
+
+// How many of the tasks opened under a grant may run at once: never more than the board's own
+// limit as it stands now, which is all that counts when nobody named another.
+fn at_once(grant: &Value, board_limit: u32) -> u32 {
+    match number(grant, "running") {
+        0 => board_limit,
+        named => named.min(board_limit),
+    }
 }
 
 fn parent(db: &Connection, id: u32) -> Result<Option<u32>> {
@@ -177,7 +200,7 @@ pub(super) fn shown(grant: &Value, under: &[(u32, String, u32)], board_limit: u3
         "open": number(grant, "open"),
         "total": number(grant, "total"),
         "depth": number(grant, "depth"),
-        "running": number(grant, "running").min(board_limit),
+        "running": at_once(grant, board_limit),
         "since": grant["at"],
         "used": {
             "open": under.iter().filter(|(_, state, _)| state != "done").count(),
@@ -218,14 +241,14 @@ fn both(db: &Connection, actor: u32, target: u32, mine: &str, theirs: &str) -> R
     note_on(db, target, Some(actor), target, theirs)
 }
 
-fn limits_text(grant: &Value) -> String {
+fn limits_text(grant: &Value, board_limit: u32) -> String {
     format!(
         "{} open at once, {} in all, {} level{} deep, {} running at once",
         number(grant, "open"),
         number(grant, "total"),
         number(grant, "depth"),
         if number(grant, "depth") == 1 { "" } else { "s" },
-        number(grant, "running"),
+        at_once(grant, board_limit),
     )
 }
 
@@ -400,12 +423,9 @@ impl Board {
         let open = given.open.or_else(|| kept("open")).unwrap_or(OPEN);
         let total = given.total.or_else(|| kept("total")).unwrap_or(TOTAL);
         let depth = given.depth.or_else(|| kept("depth")).unwrap_or(DEPTH);
-        let running = given
-            .running
-            .or_else(|| kept("running").map(|n| n.min(board_limit)))
-            .unwrap_or(board_limit);
+        let running = given.running.or_else(|| kept("running"));
         ensure!(
-            open > 0 && total > 0 && depth > 0 && running > 0,
+            open > 0 && total > 0 && depth > 0 && running != Some(0),
             "Each limit is a positive number. Nothing was changed"
         );
         ensure!(
@@ -413,11 +433,11 @@ impl Board {
             "Tasks can be opened at most {MOST_DEPTH} levels deep. Nothing was changed"
         );
         ensure!(
-            running <= board_limit,
+            auto || given.running.is_none_or(|n| n <= board_limit),
             "At most {board_limit} of its tasks can run at once: that is the board's own limit, which  entomatica limit N  changes. Nothing was changed"
         );
         let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
-        let kept_grant = json!({
+        let mut kept_grant = json!({
             "open": open,
             "total": total,
             "depth": depth,
@@ -425,13 +445,16 @@ impl Board {
             "opened": before.as_ref().map_or(0, |g| number(g, "opened")),
             "at": before.as_ref().and_then(|g| g["at"].as_i64()).unwrap_or(now),
         });
+        if auto {
+            kept_grant["auto"] = json!(true);
+        }
         set_fact(&tx, id, "delegation", &kept_grant.to_string())?;
         let text = if auto {
-            format!("May run subtasks of its own: {}", limits_text(&kept_grant))
+            format!("May run subtasks of its own: {}", limits_text(&kept_grant, board_limit))
         } else if before.is_none() {
-            format!("Delegation allowed by you: {}", limits_text(&kept_grant))
+            format!("Delegation allowed by you: {}", limits_text(&kept_grant, board_limit))
         } else {
-            format!("Delegation limits changed by you: {}", limits_text(&kept_grant))
+            format!("Delegation limits changed by you: {}", limits_text(&kept_grant, board_limit))
         };
         note_on(&tx, id, auto.then_some(id), id, &text)?;
         tx.execute("UPDATE tasks SET updated=unixepoch() WHERE id=?1", [id])?;
@@ -527,7 +550,7 @@ impl Board {
     /// running tasks, which is never more than the board's own.
     pub fn may_run(&self, caller: u32) -> Result<()> {
         let kept = grant(&self.db, caller)?.context("The grant was taken back")?;
-        let limit = number(&kept, "running").min(capacity(&self.db)?);
+        let limit = at_once(&kept, capacity(&self.db)?);
         let running = opened_under(&self.db, caller)?
             .iter()
             .filter(|(_, state, _)| matches!(state.as_str(), "starting" | "running"))
@@ -562,12 +585,14 @@ impl Board {
         if !open {
             return Ok(false);
         }
-        let (is_new, kept) = self.grant_to(opener_id, &default_limits(self), true)?;
+        // The board's own limit on running tasks may change later, so it is not kept as the task's.
+        let limits = Limits { running: auto_delegate_limits(self).running, ..default_limits(self) };
+        let (is_new, kept) = self.grant_to(opener_id, &limits, true)?;
         let data = json!({
             "open": number(&kept, "open"),
             "total": number(&kept, "total"),
             "depth": number(&kept, "depth"),
-            "running": number(&kept, "running"),
+            "running": at_once(&kept, capacity(&self.db)?),
         })
         .to_string();
         self.record(opener_id, "auto_delegated", &data)?;
@@ -670,6 +695,54 @@ mod auto_delegate_tests {
             .filter(|e| e.kind == "auto_delegated")
             .count();
         assert_eq!(auto_events_after, 1);
+    }
+
+    // Turned off for the board, it is off for a task whose session ran subtasks before that too.
+    #[test]
+    fn turned_off_it_is_off_for_a_task_that_had_it() {
+        let (_tmp, mut db, id) = board_with_task(4);
+        db.maybe_auto_delegate(id).unwrap();
+        let child = db
+            .add(Some("Sub"), true, false, &Fields { parent: Some(id), opener: Some(id), ..Fields::default() })
+            .unwrap();
+        db.acting(id, child, "stops a session").unwrap();
+
+        db.set_pref("ui.auto_delegate", "0").unwrap();
+        assert!(db.grant(id).unwrap().is_none());
+        assert!(db.task(id).unwrap().delegation.is_none());
+        assert_eq!(db.under_grant(child).unwrap(), None);
+        assert!(!db.delegator(id, child).unwrap());
+        assert!(db.acting(id, child, "stops a session").is_err());
+
+        // A grant of the user's own counts all the same, and does not turn into a default one.
+        db.delegate(id, &Limits { open: Some(2), ..Limits::default() }).unwrap();
+        db.acting(id, child, "stops a session").unwrap();
+        assert_eq!(db.grant(id).unwrap().unwrap()["open"], 2);
+    }
+
+    // Nobody set a limit on running subtasks, so the board's own counts, also after it changes.
+    #[test]
+    fn a_default_grant_follows_the_boards_limit() {
+        let (_tmp, mut db, id) = board_with_task(1);
+        db.maybe_auto_delegate(id).unwrap();
+        for _ in 0..2 {
+            let sub = db
+                .add(Some("Sub"), true, false, &Fields { parent: Some(id), opener: Some(id), ..Fields::default() })
+                .unwrap();
+            db.db.execute("UPDATE tasks SET state='running' WHERE id=?1", [sub]).unwrap();
+        }
+        assert!(db.may_run(id).is_err());
+        db.set_limit(3).unwrap();
+        assert_eq!(db.grant(id).unwrap().unwrap()["running"], 3);
+        db.may_run(id).unwrap();
+
+        // One the user set is kept, and is never more than the board's.
+        db.delegate(id, &Limits { running: Some(2), ..Limits::default() }).unwrap();
+        assert!(db.may_run(id).unwrap_err().to_string().contains("(running limit 2), and 2 do"));
+        db.set_limit(1).unwrap();
+        assert_eq!(db.grant(id).unwrap().unwrap()["running"], 1);
+        db.set_limit(9).unwrap();
+        assert_eq!(db.grant(id).unwrap().unwrap()["running"], 2);
     }
 
     #[test]
