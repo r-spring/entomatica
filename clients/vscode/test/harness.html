@@ -110,7 +110,7 @@ if (query.get('stale') && tasks.length) {
     flag: 'quiet', line: 'Running the full test suite', session: '0e5d2a77-1c3b-4f6e-9a08-5b7d3c2e1f40' });
 }
 // With a 0.13.0 command: #17 runs in Antigravity's panel (its card says so, offers Open panel, Stop
-// and a box to send a line), and #18 waits for an editor to open it there (Start and Take back).
+// and a box to send a line), and #18 waits for an editor to open it there (Start).
 if (harnessAtLeast('0.13.0') >= 0 && tasks.length) {
   tasks.push(task(17, 'Try the Antigravity panel', 'running', { isolated: true, provider: 'antigravity', model: 'neon', effort: 'high', place: 'panel', attention: 'working', pid: 30411,
     session: '3f9c1a52-8e04-4b7d-a6c2-0d5e9b71c3aa', prompt: 'List the routes the settings page links to.', line: 'Working in Antigravity\u2019s panel' }));

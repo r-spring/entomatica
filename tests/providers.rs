@@ -2539,10 +2539,17 @@ fn panel() {
     assert_eq!(bench.seen("claude.stdin").unwrap(), "{\"type\":\"plain\"}\n");
     assert!(started["env"].get("ENTOMATICA_TASK").is_none());
 
-    // A panel task nobody opened can be taken back.
+    // A panel task nobody opened can be taken back, and goes back by itself after two minutes.
     bench.ok(&["add", "--provider", "claude", "--place", "panel", "Unopened"]);
     bench.ok(&["start", "2"]);
     bench.ok(&["requeue", "2"]);
+    assert_eq!(bench.task(2)["state"], "queued");
+    bench.ok(&["start", "2"]);
+    assert_eq!(bench.task(2)["state"], "starting");
+    rusqlite::Connection::open(bench.dir.join(".entomatica").join("board.sqlite3"))
+        .unwrap()
+        .execute("UPDATE tickets SET issued=issued-121 WHERE task=2", [])
+        .unwrap();
     assert_eq!(bench.task(2)["state"], "queued");
 
     // An editor ends a conversation by ending the program it started. The task is then over, not
