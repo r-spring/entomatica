@@ -30,6 +30,8 @@ const speechWizard = require('./speech-wizard.js');
 const { NotificationRingBuffer } = require('./media/board/notifications.js');
 // F131: Grok's own panel relay connect/disconnect and IPC helpers.
 const grokPanel = require('./grok-panel.js');
+// The copy of entomatica-codex that Codex's setting names.
+const { keepRelay, relayIn } = require('./codex-relay.js');
 // Obsidian context, Asana context/refresh, GitHub issues, and encrypted vault upload helpers.
 const { createIntegrations } = require('./integrations.js');
 // F145 / F128 / F120: Output channel timings, Settings menu (incl. Speech), Close landed modal.
@@ -255,12 +257,20 @@ const BEFORE = 'claudePanelBefore'; // globalState: what this profile's setting 
 
 // Codex's panel, with a 0.15.0 command. The Codex extension (openai.chatgpt) runs whatever its
 // setting chatgpt.cliExecutable names as its app-server. That setting is one for every VS Code
-// profile on the computer ("scope": "application" in its manifest), and the original app writes its
-// own relay there whenever it starts, so the setting is written only by Connect and Disconnect, each
-// after the person's yes. `entomatica-codex` passes everything through and runs the program named on
-// the first line of <home>/codex-program, which Connect writes: always the extension's own bundled
-// codex. A window is connected once its relay has announced it in <home>/codex-relay/<pid>.json.
+// profile on the computer ("scope": "application" in its manifest). `entomatica-codex` passes
+// everything through and runs the program named on the first line of <home>/codex-program: always the
+// extension's own bundled codex. A window is connected once its relay has announced it in
+// <home>/codex-relay/<pid>.json.
+//
+// With 0.28.1 a window with a board connects by itself (Robert, 2026-12-24), unless the person
+// turned that off, and says so. The original app writes its own relay to the setting whenever it
+// starts, and keeps the program it finds there as the one its relay runs. So once the setting has
+// named entomatica-codex, both apps have the panel whichever wrote last, and nothing is written
+// again. A program the person chose is left alone: only Connect replaces it, after a yes.
 const CODEX_PANELING = '0.15.0';
+const CODEX_SHARING = '0.28.1'; // its relay also serves a window from inside Entomatical's
+const CODEX_BY_ITSELF = 'codex.connect'; // entomatica.codex.connect: off, only Connect writes the setting
+const CODEX_THEIR_PROGRAM = 'codex-inner'; // beside Entomatical's relay: what it runs, on the first line
 const CODEX_EXTENSION = 'openai.chatgpt';
 const CODEX_SECTION = 'chatgpt';
 const CODEX_KEY = 'cliExecutable';
@@ -415,6 +425,15 @@ const relayBeside = (cli) => path.join(path.dirname(cli), WINDOWS ? 'entomatica-
 const isOurRelay = (value) => typeof value === 'string' && /^entomatica-codex(\.exe)?$/i.test(path.basename(value.trim()));
 // The original app's relay, named only so that the person is told whose setting is taken.
 const isEntomaticalRelay = (value) => typeof value === 'string' && /^entomatical-codex(\.exe|\.cmd|\.js)?$/i.test(path.basename(value.trim()));
+
+// The first line of a small file that names a program, or ''.
+function firstLine(file) {
+  try {
+    return fs.readFileSync(file, 'utf8').split(/\r?\n/)[0].trim();
+  } catch {
+    return '';
+  }
+}
 
 // The Codex extension's own bundled codex: bin/<platform folder>/codex(.exe) inside its folder.
 // Adapted from the original app's bundledCodex (src/codex.ts, about line 138;
@@ -1173,6 +1192,7 @@ class Client {
     this.codexSeen = this.codexSetting();
     this.codexWriting = false;
     this.codexShown = '';
+    this.codexDone = ''; // the command version this window last connected with, or tried to, by itself
     // Long Horizon: latest status frame sent by `entomatica follow`.
     this.horizonStatus = undefined;
     this.horizonAutoAttempted = new Set();
@@ -1695,6 +1715,7 @@ class Client {
         if (this.pendingMoves.size) this.movePending();
         // With 0.16.0: a task the person scheduled is started once its time has come.
         this.scheduledStarts();
+        this.codexByItself();
         break;
       case 'events': {
         if (!Array.isArray(message.events)) return;
@@ -2056,6 +2077,7 @@ class Client {
     if (this.ticks % LOOK_AGAIN === 0) this.lookInstalled();
     // A relay that announced this window, or went, since the pages were last told: only read.
     if (this.state && atLeast(this.command, CODEX_PANELING) && this.codexPanelState() !== this.codexShown) this.setState();
+    this.codexByItself();
     if (this.feed) return; // the feed says when something changes
     const watched = [...this.sinks].some((sink) => sink.visible());
     if (watched || this.ticks % 5 === 0) this.refresh();
@@ -6236,12 +6258,11 @@ class Client {
   // `entomatica-codex` that the extension runs in place of codex. The owner starts the thread and
   // sends the prompt; this window only opens the conversation where the owner says, passes on a line
   // the person typed, and shows how the attempt ended. It never answers an approval or a question,
-  // and never sends a prompt of its own. chatgpt.cliExecutable is written only by Connect and
-  // Disconnect, after a yes. Adapted, as an idea, from the original app's Codex relay and panel
+  // and never sends a prompt of its own. Adapted, as an idea, from the original app's Codex relay and panel
   // (src/codexRelay.ts, src/providerPanel.ts and src/board.ts; r-spring/
   // entomatical development/entomatica at 1a7e7f0, GNU GPL version 3). Changed: the engine's owner
-  // keeps the record and makes every request; this window never chains to another app's relay; the
-  // setting is never written at start, by a board, in a retry or back after another app took it.
+  // keeps the record and makes every request; the setting is written once by a window with a board,
+  // and never again and again after another app took it; and a program the person chose is kept.
 
   codexLog(text) {
     try {
@@ -6282,14 +6303,83 @@ class Client {
     }
   }
 
-  // '' with an older command; 'missing' without the Codex extension; 'off' while the setting names
-  // something else; 'restart' while it names entomatica-codex but Codex here has not started through
-  // it; 'connected' once the relay announced this window.
+  // Whether Codex starts through entomatica-codex with this setting: it names it, or it names
+  // Entomatical's relay and that runs it. Only read. What its codex-inner holds is as the original
+  // app's relay reads it (readInner and findBinary in relay-core.js of its release 0.15.10,
+  // r-spring/entomatical, GNU GPL version 3); no code of it is used.
+  codexThrough(setting) {
+    if (isOurRelay(setting)) return true;
+    if (!isEntomaticalRelay(setting) || !this.codexAuto()) return false;
+    const runs = firstLine(path.join(path.dirname(setting), CODEX_THEIR_PROGRAM));
+    return isOurRelay(runs) && isFile(runs);
+  }
+
+  // '' with an older command; 'missing' without the Codex extension; 'off' while Codex starts
+  // through something else; 'restart' while it would start through entomatica-codex but has not done
+  // so here yet; 'connected' once the relay announced this window.
   codexPanelState() {
     if (!atLeast(this.command, CODEX_PANELING)) return '';
     if (!vscode.extensions.getExtension(CODEX_EXTENSION)) return 'missing';
-    if (!isOurRelay(this.codexSetting())) return 'off';
+    if (!this.codexThrough(this.codexSetting())) return 'off';
     return this.codexAnnounced() ? 'connected' : 'restart';
+  }
+
+  // Whether this window connects Codex's panel by itself. Not where Codex runs on another machine or
+  // in WSL: the setting is kept on this one, and a path from there would stop Codex here.
+  codexAuto() {
+    return (
+      atLeast(this.command, CODEX_SHARING) &&
+      !vscode.env.remoteName &&
+      vscode.workspace.getConfiguration('entomatica').get(CODEX_BY_ITSELF, true) !== false &&
+      vscode.workspace.getConfiguration(CODEX_SECTION).get('runCodexInWindowsSubsystemForLinux', false) !== true
+    );
+  }
+
+  // Connect Codex's panel, or bring what connects it up to date, without being asked: once for each
+  // window and command version. `now` is a start that needs the panel, which may take it again.
+  async codexByItself({ now = false, lead = '' } = {}) {
+    if (this.gone || this.codexWriting || !this.state || this.state.mode !== 'board' || !this.codexAuto()) return false;
+    const extension = vscode.extensions.getExtension(CODEX_EXTENSION);
+    if (!extension) return false;
+    const current = this.codexSetting();
+    const ours = isOurRelay(current);
+    const theirs = isEntomaticalRelay(current);
+    if (current && !theirs && !ours) return false;
+    const through = this.codexThrough(current);
+    // Taken once already: what was written over it since is another app's or the person's doing.
+    if (!now && (this.codexDone === this.command || (this.codexDone && !through))) return false;
+    this.codexDone = this.command;
+    const found = this.codexFound();
+    if (found.why) {
+      this.codexLog('not connected: ' + found.why);
+      return false;
+    }
+    this.codexWriting = true;
+    try {
+      if (through && !ours) this.keepCodexRelay(found);
+      else await this.takeCodexPanel(found, current);
+    } catch (error) {
+      this.codexSeen = this.codexSetting();
+      this.codexLog('not connected: ' + reason(error));
+      if (now) vscode.window.showErrorMessage('Entomatica: Codex\u2019s panel could not be connected. ' + reason(error));
+      return false;
+    } finally {
+      this.codexWriting = false;
+    }
+    this.setState();
+    if (through) return true;
+    const restart = 'Restart extensions\u2026';
+    const undo = 'Disconnect\u2026';
+    const running = (now || extension.isActive) && !this.codexAnnounced();
+    const text = [
+      `Entomatica: ${lead}Codex\u2019s panel is connected, so that Codex tasks can open in it. chatgpt.cliExecutable names entomatica-codex now, in every VS Code profile on this PC.`,
+      theirs ? 'Entomatical joins it when it next starts, and both apps then have the panel.' : '',
+      running ? `Codex in this window has to start again first${now ? ', then press Start again' : ''}.` : '',
+    ];
+    Promise.resolve(vscode.window.showInformationMessage(text.filter(Boolean).join(' '), ...(running ? [restart] : []), undo)).then((answer) =>
+      answer === restart ? this.restartExtensions() : answer === undo ? this.disconnectCodexPanel() : undefined,
+    );
+    return true;
   }
 
   // The setting changed. Connect and Disconnect note their own value before they write it, so what
@@ -6301,11 +6391,13 @@ class Client {
     if (now === was) return;
     if (this.state) this.setState();
     if (!atLeast(this.command, CODEX_PANELING) || !isOurRelay(was) || isOurRelay(now)) return;
+    // Entomatical's relay runs entomatica-codex from here on: both have the panel.
+    if (this.codexThrough(now)) return this.codexLog(`chatgpt.cliExecutable names Entomatical\u2019s relay, ${now}, which runs entomatica-codex`);
     const who = isEntomaticalRelay(now) ? 'Entomatical took it back for its own relay, as it does when it starts' : 'another program changed it';
     const connect = 'Connect Codex\u2019s Panel\u2026';
     vscode.window
       .showWarningMessage(
-        `Entomatica: chatgpt.cliExecutable no longer names entomatica-codex: ${who}${now ? `, and it names ${now} now` : ', and it names nothing now'}. Codex\u2019s panel starts through it from Codex\u2019s next start, in every window. Entomatica changes nothing by itself: tasks set to open in Codex\u2019s panel wait until you connect it again.`,
+        `Entomatica: chatgpt.cliExecutable no longer names entomatica-codex: ${who}${now ? `, and it names ${now} now` : ', and it names nothing now'}. Codex\u2019s panel starts through it from Codex\u2019s next start, in every window. Tasks set to open in Codex\u2019s panel wait until you connect it again.`,
         connect,
       )
       .then((answer) => (answer === connect ? this.connectCodexPanel() : undefined));
@@ -6313,38 +6405,57 @@ class Client {
 
   // What Connect needs, each checked in turn and said plainly when it is missing.
   codexChecks(what) {
-    const extension = vscode.extensions.getExtension(CODEX_EXTENSION);
-    if (!extension) {
-      vscode.window.showErrorMessage('Entomatica: the Codex extension (openai.chatgpt) is not installed in this VS Code profile.');
-      return undefined;
-    }
-    if (!atLeast(this.command, CODEX_PANELING)) {
+    if (vscode.extensions.getExtension(CODEX_EXTENSION) && !atLeast(this.command, CODEX_PANELING)) {
       this.tooOld(what, CODEX_PANELING);
       return undefined;
     }
+    const found = this.codexFound();
+    if (!found.why) return found;
+    vscode.window.showErrorMessage('Entomatica: ' + found.why);
+    return undefined;
+  }
+
+  // The programs and files the connection is made of, or `why` they are not all there.
+  codexFound() {
+    const extension = vscode.extensions.getExtension(CODEX_EXTENSION);
+    if (!extension) return { why: 'the Codex extension (openai.chatgpt) is not installed in this VS Code profile.' };
     const cli = cliPath();
-    if (!cli) {
-      vscode.window.showErrorMessage('Entomatica: the entomatica command was not found. Install it first.');
-      return undefined;
-    }
+    if (!cli) return { why: 'the entomatica command was not found. Install it first.' };
     // Naming a program that is not there would break Codex's panel in every window.
-    const relay = relayBeside(cli);
-    if (!isFile(relay)) {
-      vscode.window.showErrorMessage(`Entomatica: entomatica-codex was not found beside the entomatica command, at ${relay}. Install the command ${CODEX_PANELING} or later again.`);
-      return undefined;
-    }
+    const beside = relayBeside(cli);
+    if (!isFile(beside)) return { why: `entomatica-codex was not found beside the entomatica command, at ${beside}. Install the command ${CODEX_PANELING} or later again.` };
     const folder = extension.extensionPath || (extension.extensionUri && extension.extensionUri.fsPath) || '';
     const codex = bundledCodex(folder);
-    if (!codex) {
-      vscode.window.showErrorMessage(`Entomatica: the Codex extension\u2019s own codex was not found in its folder${folder ? `, under ${path.join(folder, 'bin')}` : ''}. Update or reinstall the Codex extension.`);
-      return undefined;
-    }
+    if (!codex) return { why: `the Codex extension\u2019s own codex was not found in its folder${folder ? `, under ${path.join(folder, 'bin')}` : ''}. Update or reinstall the Codex extension.` };
     const home = homeDir();
-    if (!home) {
-      vscode.window.showErrorMessage('Entomatica: ENTOMATICA_HOME must be a full path.');
-      return undefined;
+    if (!home) return { why: 'ENTOMATICA_HOME must be a full path.' };
+    return { cli, beside, relay: relayIn(home), codex, home, program: path.join(home, CODEX_PROGRAM), before: path.join(home, CODEX_BEFORE) };
+  }
+
+  // Bring the relay in Entomatica's home, and the codex it runs, up to date.
+  keepCodexRelay({ beside, home, program, codex }) {
+    const relay = keepRelay(beside, home, this.command);
+    if (!samePath(firstLine(program), codex)) fs.writeFileSync(program, codex + '\n', { encoding: 'utf8', mode: 0o600 });
+    return relay;
+  }
+
+  // Point chatgpt.cliExecutable at entomatica-codex, and keep what it named. The program is there
+  // before the setting names it. Taken again from entomatica-codex itself, what was kept stays.
+  async takeCodexPanel(found, current) {
+    const relay = this.keepCodexRelay(found);
+    if (!isOurRelay(current)) fs.writeFileSync(found.before, JSON.stringify({ value: current || null }) + '\n', { encoding: 'utf8', mode: 0o600 });
+    if (!samePath(current, relay)) {
+      this.codexSeen = relay;
+      await vscode.workspace.getConfiguration(CODEX_SECTION).update(CODEX_KEY, relay, vscode.ConfigurationTarget.Global);
     }
-    return { cli, relay, codex, home, program: path.join(home, CODEX_PROGRAM), before: path.join(home, CODEX_BEFORE) };
+    this.codexLog(`connected: chatgpt.cliExecutable names ${relay} (it named ${current || 'nothing'}); ${found.program} names ${found.codex}`);
+  }
+
+  // entomatica.codex.connect, for every profile as the setting it is about is. Written when it changes.
+  async setCodexAuto(on) {
+    const settings = vscode.workspace.getConfiguration('entomatica');
+    if (!atLeast(this.command, CODEX_SHARING) || (settings.get(CODEX_BY_ITSELF, true) !== false) === on) return;
+    await settings.update(CODEX_BY_ITSELF, on, vscode.ConfigurationTarget.Global);
   }
 
   // What Connect kept: { value } with '' for a setting that named nothing, or undefined.
@@ -6367,28 +6478,23 @@ class Client {
   async connectCodexPanel(lead = '') {
     const found = this.codexChecks('Connecting Codex\u2019s panel');
     if (!found) return false;
-    const { relay, codex, home, program, before } = found;
+    const { relay, codex, program, before } = found;
     const current = this.codexSetting();
-    let written = '';
-    try {
-      written = fs.readFileSync(program, 'utf8').split(/\r?\n/)[0].trim();
-    } catch {
-      written = '';
-    }
-    if (isOurRelay(current) && samePath(current, relay) && samePath(written, codex)) {
+    const ours = isOurRelay(current);
+    if (this.codexThrough(current) && (!ours || (samePath(current, relay) && samePath(firstLine(program), codex)))) {
       if (this.codexAnnounced()) {
         if (!lead) vscode.window.showInformationMessage('Entomatica: Codex\u2019s panel is connected, and Codex in this window runs through entomatica-codex.');
       } else {
-        this.offerCodexRestart('Entomatica: chatgpt.cliExecutable names entomatica-codex already, but Codex in this window has not started through it yet. Restart extensions\u2026 starts it again.');
+        this.offerCodexRestart('Entomatica: Codex\u2019s panel is connected already, but Codex in this window has not started through entomatica-codex yet. Restart extensions\u2026 starts it again.');
       }
       return true;
     }
-    const kept = isOurRelay(current) ? this.codexBefore(before) : { value: current };
+    const kept = ours ? this.codexBefore(before) : { value: current };
     const now = !current
       ? 'It names nothing now, so Codex starts its own program.'
       : isEntomaticalRelay(current)
         ? `It names Entomatical\u2019s relay now: ${current}.`
-        : isOurRelay(current)
+        : ours
           ? `It names entomatica-codex already: ${current}.`
           : `It names ${current} now.`;
     const keeping = !kept
@@ -6399,7 +6505,9 @@ class Client {
     const detail = [
       `The setting chatgpt.cliExecutable changes. ${now} It will name entomatica-codex: ${relay}.`,
       'That setting is one for every VS Code profile on this PC, so Codex\u2019s panel in every window starts through entomatica-codex from its next start. entomatica-codex passes everything between the panel and Codex through unchanged, and adds only what a board task asks for. It never answers an approval or a question.',
-      'While this holds, Entomatical\u2019s own Codex cards cannot use Codex\u2019s panel. Entomatical writes the setting back to its own program when it next starts, and after that Entomatica asks again. One app at a time has Codex\u2019s panel.',
+      atLeast(this.command, CODEX_SHARING)
+        ? 'If you also use Entomatical: it writes the setting back to its own program when it next starts, and that program then runs entomatica-codex, so both apps have Codex\u2019s panel.'
+        : 'While this holds, Entomatical\u2019s own Codex cards cannot use Codex\u2019s panel. Entomatical writes the setting back to its own program when it next starts, and after that Entomatica asks again. One app at a time has Codex\u2019s panel.',
       `The path of the Codex extension\u2019s own codex is written on the first line of ${program}, in Entomatica\u2019s own folder. That is the program entomatica-codex runs:`,
       codex,
       keeping,
@@ -6409,18 +6517,13 @@ class Client {
     const answer = await vscode.window.showWarningMessage((lead ? lead + ' ' : '') + 'Connect Codex\u2019s panel to Entomatica?', { modal: true, detail: detail.join('\n\n') }, yes);
     if (answer !== yes) return false;
     try {
-      fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-      fs.writeFileSync(program, codex + '\n', { encoding: 'utf8', mode: 0o600 });
-      // Taken again from entomatica-codex itself, what was kept the first time stays.
-      if (!isOurRelay(current)) fs.writeFileSync(before, JSON.stringify({ value: current || null }) + '\n', { encoding: 'utf8', mode: 0o600 });
-      this.codexSeen = relay;
-      await vscode.workspace.getConfiguration(CODEX_SECTION).update(CODEX_KEY, relay, vscode.ConfigurationTarget.Global);
+      await this.takeCodexPanel(found, current);
+      await this.setCodexAuto(true);
     } catch (error) {
       this.codexSeen = this.codexSetting();
       vscode.window.showErrorMessage('Entomatica: Codex\u2019s panel could not be connected. ' + reason(error));
       return false;
     }
-    this.codexLog(`connected: chatgpt.cliExecutable names ${relay} (it named ${current || 'nothing'}); ${program} names ${codex}`);
     this.setState();
     this.offerCodexRestart('Entomatica: Codex\u2019s panel is connected. Codex in this window starts through entomatica-codex once it starts again: Restart extensions\u2026 does that.');
     return true;
@@ -6432,29 +6535,37 @@ class Client {
       return false;
     }
     const current = this.codexSetting();
-    if (!isOurRelay(current)) {
+    // With Entomatical's relay named, there is only the connecting by itself to turn off.
+    const joined = !isOurRelay(current) && this.codexThrough(current);
+    if (!isOurRelay(current) && !joined) {
       vscode.window.showInformationMessage('Entomatica: Codex\u2019s panel is not connected: chatgpt.cliExecutable does not name entomatica-codex.');
       return false;
     }
     const home = homeDir();
     const before = home ? path.join(home, CODEX_BEFORE) : '';
     const kept = before ? this.codexBefore(before) : undefined;
-    const back = kept && kept.value && !isOurRelay(kept.value) ? kept.value : '';
+    const back = joined ? current : kept && kept.value && !isOurRelay(kept.value) ? kept.value : '';
     const detail = [
-      back
-        ? `The setting chatgpt.cliExecutable goes back to what it named before Connect${isEntomaticalRelay(back) ? ', Entomatical\u2019s relay' : ''}: ${back}.`
-        : 'The setting chatgpt.cliExecutable is removed, so Codex\u2019s panel starts its own program.',
-      'It is one setting for every VS Code profile on this PC, so this holds in every window from Codex\u2019s next start there.',
-      'If Entomatical is the app that should have Codex\u2019s panel, it also writes the setting to its own program itself when it next starts.',
+      joined
+        ? `The setting chatgpt.cliExecutable stays as it is: it names Entomatical\u2019s relay, ${current}, which runs entomatica-codex and keeps working.`
+        : back
+          ? `The setting chatgpt.cliExecutable goes back to what it named before Connect${isEntomaticalRelay(back) ? ', Entomatical\u2019s relay' : ''}: ${back}.`
+          : 'The setting chatgpt.cliExecutable is removed, so Codex\u2019s panel starts its own program.',
+      joined ? '' : 'It is one setting for every VS Code profile on this PC, so this holds in every window from Codex\u2019s next start there.',
+      joined ? '' : 'If Entomatical is the app that should have Codex\u2019s panel, it also writes the setting to its own program itself when it next starts.',
       home ? `${path.join(home, CODEX_PROGRAM)} stays as it is.` : '',
-      'A task set to open in Codex\u2019s panel cannot start there until you connect it again. Codex in this window keeps running through entomatica-codex until it starts again: Restart extensions\u2026 is offered next, and asks first.',
+      atLeast(this.command, CODEX_SHARING) ? 'Entomatica no longer connects it by itself: the setting entomatica.codex.connect is turned off. Connect Codex\u2019s Panel turns it on again.' : '',
+      'A task set to open in Codex\u2019s panel cannot start there until you connect it again.' +
+        (joined ? '' : ' Codex in this window keeps running through entomatica-codex until it starts again: Restart extensions\u2026 is offered next, and asks first.'),
     ].filter(Boolean);
     const yes = 'Disconnect';
     const answer = await vscode.window.showWarningMessage('Disconnect Codex\u2019s panel from Entomatica?', { modal: true, detail: detail.join('\n\n') }, yes);
     if (answer !== yes) return false;
     try {
+      // First, so that no window connects it again in between.
+      await this.setCodexAuto(false);
       this.codexSeen = back;
-      await vscode.workspace.getConfiguration(CODEX_SECTION).update(CODEX_KEY, back || undefined, vscode.ConfigurationTarget.Global);
+      if (!joined) await vscode.workspace.getConfiguration(CODEX_SECTION).update(CODEX_KEY, back || undefined, vscode.ConfigurationTarget.Global);
       if (before) fs.rmSync(before, { force: true });
     } catch (error) {
       this.codexSeen = this.codexSetting();
@@ -6463,6 +6574,7 @@ class Client {
     }
     this.codexLog(`disconnected: chatgpt.cliExecutable ${back ? 'names ' + back : 'is removed'}`);
     this.setState();
+    if (joined) return true;
     this.offerCodexRestart('Entomatica: Codex\u2019s panel is disconnected. Codex in this window stops running through entomatica-codex once it starts again: Restart extensions\u2026 does that.');
     return true;
   }
@@ -6495,11 +6607,12 @@ class Client {
     // Checked before the start, so that no task is left waiting for a panel that cannot take it.
     const connection = this.codexPanelState();
     if (connection === 'off') {
+      if (await this.codexByItself({ now: true, lead: `task #${id} opens in Codex\u2019s panel. ` })) return;
       await this.connectCodexPanel(`Task #${id} opens in Codex\u2019s panel, which is not connected to Entomatica.`);
       return;
     }
     if (connection === 'restart') {
-      this.offerCodexRestart(`Entomatica: task #${id} opens in Codex\u2019s panel. chatgpt.cliExecutable names entomatica-codex, but Codex in this window has not started through it yet. Restart extensions\u2026, then press Start again.`);
+      this.offerCodexRestart(`Entomatica: task #${id} opens in Codex\u2019s panel. It is connected, but Codex in this window has not started through entomatica-codex yet. Restart extensions\u2026, then press Start again.`);
       return;
     }
     if (this.codexStarting.has(id) || this.owners.has(id)) return;

@@ -967,7 +967,8 @@ fn started(db: &mut Board, id: Option<u32>, outcome: Result<u8>) -> Result<u8> {
 
 // Leave a message for a task. A held session at its prompt reads it at once. It is never typed
 // into a session that is asking the user something, where Enter would be an answer. Another
-// session's message is typed only when the program has said its turn is over.
+// session's message is typed only when the program has said its turn is over, and not after a reply
+// that ends in a question, whose answer is the user's to give.
 fn leave(db: &mut Board, id: u32, text: &str) -> Result<()> {
     let caller = own_checked()?;
     let note = db.note(id, caller, text)?;
@@ -975,7 +976,14 @@ fn leave(db: &mut Board, id: u32, text: &str) -> Result<()> {
     let task = db.task(id)?;
     let at_prompt = match caller {
         None => task.attention != "asked",
-        Some(_) => task.attention == "idle",
+        Some(_) => {
+            // A long reply is kept without its end, so whether that asks something is not known.
+            let asked = db
+                .turns(id, 1)?
+                .last()
+                .is_some_and(|turn| hooks::asks(&turn.reply) || turn.reply.chars().count() > crate::board::TURN_TEXT);
+            task.attention == "idle" && !asked
+        }
     };
     if task.held && at_prompt && attach::type_in(db, id, text.trim_end(), &[], true).is_ok() {
         // Typed in front of the session, so there is nothing left for it to fetch.

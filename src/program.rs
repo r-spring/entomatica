@@ -134,12 +134,32 @@ pub(crate) fn has_console() -> bool {
     }
 }
 
-/// The process that started this one, by its number: on Windows from the system's list of
-/// processes, elsewhere from the kernel. None when it cannot be told.
+/// The process that started this one, by its number. None when it cannot be told.
 pub(crate) fn parent_id() -> Option<u32> {
+    above(1).first().map(|(process, _)| *process)
+}
+
+/// The processes above this one, the one that started it first, at most `most` of them: the number
+/// of each, and what it runs (on Windows its program's file name, on Linux its command line). On
+/// Windows from the system's list of processes, elsewhere from the kernel.
+pub(crate) fn above(most: usize) -> Vec<(u32, String)> {
     #[cfg(unix)]
     {
-        Some(std::os::unix::process::parent_id())
+        let mut found: Vec<(u32, String)> = Vec::new();
+        let mut next = Some(std::os::unix::process::parent_id());
+        while let Some(process) = next.filter(|p| *p > 0 && found.len() < most) {
+            let runs = std::fs::read(format!("/proc/{process}/cmdline")).unwrap_or_default();
+            found.push((process, String::from_utf8_lossy(&runs).replace('\0', " ")));
+            #[cfg(target_os = "linux")]
+            {
+                next = stat(process as libc::pid_t).and_then(|(parent, _)| u32::try_from(parent).ok());
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                next = None;
+            }
+        }
+        found
     }
     #[cfg(windows)]
     {
@@ -165,27 +185,31 @@ pub(crate) fn parent_id() -> Option<u32> {
             fn CloseHandle(handle: *mut c_void) -> i32;
         }
         const PROCESSES: u32 = 0x2;
-        let me = std::process::id();
+        let mut all = std::collections::HashMap::new();
         // SAFETY: the entry is the size the calls are told it is, and the snapshot is closed once.
         unsafe {
             let snapshot = CreateToolhelp32Snapshot(PROCESSES, 0);
             if snapshot.is_null() || snapshot as isize == -1 {
-                return None;
+                return Vec::new();
             }
             let mut entry: Entry = std::mem::zeroed();
             entry.size = size_of::<Entry>() as u32;
-            let mut found = None;
             let mut more = Process32FirstW(snapshot, &mut entry) != 0;
             while more {
-                if entry.process == me {
-                    found = Some(entry.parent);
-                    break;
-                }
+                let end = entry.exe.iter().position(|c| *c == 0).unwrap_or(entry.exe.len());
+                all.insert(entry.process, (entry.parent, String::from_utf16_lossy(&entry.exe[..end])));
                 more = Process32NextW(snapshot, &mut entry) != 0;
             }
             CloseHandle(snapshot);
-            found
         }
+        let mut found: Vec<(u32, String)> = Vec::new();
+        let mut next = all.get(&std::process::id()).map(|(parent, _)| *parent);
+        while let Some(process) = next.filter(|_| found.len() < most) {
+            let (parent, runs) = all.get(&process).cloned().unzip();
+            found.push((process, runs.unwrap_or_default()));
+            next = parent;
+        }
+        found
     }
 }
 

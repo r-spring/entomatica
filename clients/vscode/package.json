@@ -626,6 +626,12 @@
           "default": true,
           "markdownDescription": "When a task that opened in Antigravity's panel is finished or marked done, archive its conversation in Antigravity's list of conversations and close its tab. Nothing else in Antigravity is changed. Off: the conversation stays in the list."
         },
+        "entomatica.codex.connect": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "markdownDescription": "Connect Codex's panel by itself in a window with a board (command 0.28.1 or later), so that Codex tasks can open in it: `#chatgpt.cliExecutable#` then names `entomatica-codex`, for every VS Code profile on this PC. A program of your own named there is left alone. Turn this off if you also use Codex in a remote (SSH, WSL or container) window, which reads the same setting and cannot run a program on this PC. **Disconnect Codex's Panel** puts the setting back and turns this off."
+        },
         "entomatica.experimental.longHorizon": {
           "type": "boolean",
           "default": false,
