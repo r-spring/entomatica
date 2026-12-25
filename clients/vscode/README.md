@@ -11,15 +11,23 @@
 <a href="https://entomati.ca">entomati.ca</a>
 </p>
 
-Entomatica is for people who want to use all of their AI accounts in one workspace: Claude, Codex, Grok and Antigravity, side by side on one board. It is not a harness. It is a total conversion mod for VS Code and VSCodium.
+**Want to use every AI sub across multiple providers through one interface, instead of constantly switching back and forth?**
+
+**Want to track the progress of your tasks without constantly reading walls of text and tab switching?**
+
+**Want to just do the work, without having to bend over backwards to accommodate stupid UI decisions by out-of-touch engineers at the major AI companies?**
+
+### YEAH, ME TOO! That's why I made this.
+
+It's not an extension, it's a total conversion mod in the old video game modder sense, for VS Code and VSCodium. It takes all those different prompt input boxes and puts them in one damn tab, with all the info you need and so much more. Claude, Codex, Grok and Antigravity, every account, one board. And it's not a harness: your agents stay your agents.
 
 ![A task goes from New task to Queued, Running, Review and Done on the board](https://raw.githubusercontent.com/r-spring/entomatica/main/docs/media/board.gif)
 
-## Why I made it
+## Why not just switch editors?
 
 I want to work in VS Code/Codium because I hate walled gardens and golden jail cells. I love the flexibility and customization, and I have spent too much time getting it just how I like it to switch to T3 Code, Cursor or Windsurf, which are all great in their own ways but have huge drawbacks too. Or worse yet, the craptastic IDEs farted out by Anthropic, Codex, Google and the rest.
 
-If you feel the same way, start using this extension. It works with the big four providers pretty seamlessly, and you'll find an option or a solution for the pain points of long-horizon development in an IDE.
+If you feel the same way, start using it. It works with the big four providers pretty seamlessly, and you'll find an option or a solution for the pain points of long-horizon development in an IDE.
 
 ## Works out of the box
 
