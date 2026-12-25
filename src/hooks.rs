@@ -90,6 +90,9 @@ fn first_line(text: &str) -> String {
 
 /// Does the last reply of a turn leave a question for the user? A session can say so outright with
 /// a closing marker line. Otherwise the reply, with its code blocks set aside, ends in a question.
+/// Such a turn is over all the same and its task goes to Review: only a prompt the session cannot
+/// go on without puts it under Needs you (Robert, 2026-12-24). This is asked before anything is
+/// typed after the reply that is not the user's, which the session could take for their answer.
 pub fn asks(reply: &str) -> bool {
     let last = reply.lines().rev().map(str::trim).find(|l| !l.is_empty());
     match last {
@@ -795,8 +798,7 @@ pub(crate) fn told(provider: &str, event: &Value) -> Told {
         "Notification" => (Some("asked"), Some(first_line(word("message")))),
         "Stop" => {
             let reply = word("last_assistant_message");
-            let state = if asks(reply) { "asked" } else { "idle" };
-            (Some(state), Some(first_line(reply)))
+            (Some("idle"), Some(first_line(reply)))
         }
         "StopFailure" => (
             Some("idle"),
@@ -967,7 +969,11 @@ fn after(db: &mut Board, provider: &str, task: u32, attempt: u32, event: &Value,
                     "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": hint }
                 })
             ),
-            ("Stop", _) if attention == Some("idle") && db.unread(task, false)? > 0 => {
+            ("Stop", _)
+                if attention == Some("idle")
+                    && !asks(word("last_assistant_message"))
+                    && db.unread(task, false)? > 0 =>
+            {
                 let _ = attach::type_later(db, task, &hint, 300);
             }
             _ => {}

@@ -2628,7 +2628,7 @@ fn take(tx: &rusqlite::Transaction, id: u32, attempt: u32, h: &Hooked) -> Result
         else {
             return Ok(false);
         };
-        // A Claude turn that ends with nothing to ask while work it started still runs is held
+        // A Claude turn that ends while work it started still runs is held
         // in the Running group: its background commands other than a monitor, and this attempt's
         // sub-agents that started, have not stopped and were heard from in the last 15 minutes.
         // Its line says what it waits on.

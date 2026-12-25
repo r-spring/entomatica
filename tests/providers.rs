@@ -1086,22 +1086,26 @@ fn held() {
     assert_eq!(started["env"]["ANTHROPIC_API_KEY"], "a-key-from-the-environment");
     assert!(!started["cwd"].as_str().unwrap().starts_with(r"\\?\"));
 
-    until("the prompt to be typed", || bench.seen("claude.typed").is_some());
+    until("the prompt to be typed", || bench.seen("claude.typed").is_some_and(|text| !text.is_empty()));
     assert!(bench.seen("claude.typed").unwrap().contains("Say hello"));
     assert!(bench.seen("claude.brief").unwrap().contains("task #1"));
-    until("the question to reach the board", || {
-        bench.task(1)["attention"] == "asked"
-    });
+    // Its reply ends in a question. The turn is over all the same, so the task is in Review.
+    until("the turn's end to reach the board", || bench.task(1)["attention"] == "idle");
     let task = bench.task(1);
-    assert_eq!(task["group"], "needs-input");
+    assert_eq!(task["group"], "review");
     assert_eq!(task["line"], "Here is the plan.");
     assert_eq!(task["session"], "claude-session-1");
     let waited = bench.ok(&["wait", "--ids", "1", "--after", "0", "--timeout", "5"]);
-    assert!(waited.contains("\"attention\"") && waited.contains("asked"), "{waited}");
+    assert!(waited.contains("\"attention\"") && waited.contains("idle"), "{waited}");
     let events = bench.ok(&["events", "1"]);
     for kind in ["\"hook\"", "\"prompt\"", "\"attention\""] {
         assert!(events.contains(kind), "{kind} missing from {events}");
     }
+
+    // A question with choices to pick from holds the session up, and only that needs the user.
+    bench.hook(1, 1, json!({ "hook_event_name": "PreToolUse", "session_id": "claude-session-1", "tool_name": "AskUserQuestion" }));
+    let task = bench.task(1);
+    assert_eq!((task["attention"].as_str(), task["group"].as_str()), (Some("asked"), Some("needs-input")));
 
     // The session is asking the user something. A message is left for it and not typed, because
     // the Enter after it would be an answer. And one session never types into another.
@@ -1330,7 +1334,7 @@ fn reports() {
     bench.ok(&["start", "1", "--detach"]);
     bench.started("claude");
     until("the stand-in's own turn to end", || {
-        bench.task(1)["attention"] == "asked"
+        bench.task(1)["attention"] == "idle"
     });
     // What the board notices about a session's manner, shown by moving its clock back: no word
     // since it started, and nothing reported for ten minutes while at work.
@@ -1575,7 +1579,7 @@ fn titles() {
     let args = words(&bench.started("claude"));
     assert!(has(&args, &["--name", "Shed"]), "{args:?}");
     // Its conversation's file has Claude Code's titles in it by the time its turn ends.
-    until("its turn to end", || bench.task(2)["attention"] == "asked");
+    until("its turn to end", || bench.task(2)["attention"] == "idle");
     assert_eq!(bench.task(2)["title"], "Shed");
     bench.quit(2);
 
@@ -2046,7 +2050,7 @@ fn delivery() {
     assert_eq!(bench.task(1)["delivery_due"], false);
     run(&["start", "1", "--detach"]);
     // The stand-in's own first turn ends once it has read the whole prompt.
-    until("task 1's first turn", || bench.task(1)["attention"] == "asked");
+    until("task 1's first turn", || bench.task(1)["attention"] == "idle");
     run(&["deliver", "--every", "2"]);
     assert_eq!(serde_json::from_str::<Value>(&bench.ok(&["list", "--json"])).unwrap()["deliver"], 2);
     for _ in 0..3 {
@@ -2068,7 +2072,7 @@ fn delivery() {
     run(&["add", "--worktree", "--parent", "2", "Part"]);
     assert!(bench.task(3).get("deliver").is_none());
     run(&["start", "2", "--detach"]);
-    until("task 2's first turn", || bench.task(2)["attention"] == "asked");
+    until("task 2's first turn", || bench.task(2)["attention"] == "idle");
     let tree = main.join(".entomatica").join("worktrees").join("2");
     fs::write(tree.join("two.txt"), "two\n").unwrap();
     let said = run(&["deliver", "2", "--due"]);
@@ -2318,9 +2322,10 @@ fn handoffs() {
     bench.ok(&["start", "1", "--detach"]);
     bench.started("claude");
     until("the stand-in's own turn to end", || {
-        bench.task(1)["attention"] == "asked"
+        bench.task(1)["attention"] == "idle"
     });
     assert!(bench.seen("claude.typed").unwrap().starts_with("<!-- handoff: "));
+    bench.hook(1, 1, json!({ "hook_event_name": "PreToolUse", "session_id": "claude-session-1", "tool_name": "AskUserQuestion" }));
     // Asked for a handoff while it waits for an answer, the request is left for it, not typed.
     assert!(bench.ok(&["handoff", "1"]).contains("waiting for an answer from you"));
     let left: Value = serde_json::from_str(&bench.ok(&["receive", "1"])).unwrap();
@@ -3557,7 +3562,12 @@ fn background() {
     bench.inside("1", &["add", "--provider", "claude", "--place", "held", "--prompt", "Run the tests", "Child"]);
     bench.ok(&["start", "2", "--detach"]);
     bench.started("claude");
-    until("the stand-in's own turn to end", || bench.task(2)["attention"] == "asked");
+    until("the stand-in's own turn to end", || bench.task(2)["attention"] == "idle");
+    // Its reply ended in a question to the user: another session's words are left for it, never
+    // typed in after it, where they could pass for the user's answer.
+    let left = bench.inside("1", &["send", "2", "--text", "Yes, go on"]);
+    assert!(left.contains("Left for #2"), "{left}");
+    assert!(bench.ok(&["receive", "2"]).contains("Yes, go on"));
     let board = || rusqlite::Connection::open(bench.dir.join(".entomatica").join("board.sqlite3")).unwrap();
     let cursor = || -> i64 { board().query_row("SELECT max(id) FROM events", [], |r| r.get(0)).unwrap() };
     let settled = || -> usize {
@@ -3971,7 +3981,7 @@ fn moving() {
     bench.ok(&["add", "--provider", "claude", "--place", "held", "--prompt", "Work", "Job"]);
     bench.ok(&["start", "1", "--detach"]);
     bench.started("claude");
-    until("the stand-in's own turn to end", || bench.task(1)["attention"] == "asked");
+    until("the stand-in's own turn to end", || bench.task(1)["attention"] == "idle");
 
     // A hook as the session's own program calls it: on the sign-in that session runs on.
     let stopped = |on: Option<&Path>, attempt: u32| {
@@ -4858,7 +4868,7 @@ fn consoles() {
         bench.seen("console.json").is_some_and(|text| serde_json::from_str::<Value>(&text).is_ok())
     });
     let console: Value = serde_json::from_str(&bench.seen("console.json").unwrap()).unwrap();
-    until("the first turn", || bench.task(1)["attention"] == "asked");
+    until("the first turn", || bench.task(1)["attention"] == "idle");
     run(&["type", "1", "--text", "quit", "--enter"]);
     until("the session to end", || bench.task(1)["state"] == "review");
     assert_eq!(console, json!({ "window": false, "visible": false }));
