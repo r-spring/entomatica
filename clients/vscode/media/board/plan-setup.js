@@ -824,7 +824,7 @@
       const box = h('label', { className: 'plan-setup-field' }, h('span', { textContent: label }));
       if (Array.isArray(choices) && choices.length) {
         const sel = h('select', { attr: { 'aria-label': label } });
-        sel.append(h('option', { value: '', textContent: 'Inherit / default' }));
+        sel.append(h('option', { value: '', textContent: 'As the plan says' }));
         for (const item of choices) {
           const [v, t] = Array.isArray(item) ? item : [item, item];
           sel.append(h('option', { value: v, textContent: t }));
@@ -839,7 +839,7 @@
         const inp = h('input', {
           type: 'text',
           value: value || '',
-          placeholder: 'Inherit / default',
+          placeholder: 'As the plan says',
           attr: { 'aria-label': label },
         });
         inp.addEventListener('input', () => onChange(inp.value));

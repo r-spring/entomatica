@@ -225,7 +225,8 @@ function policyPrefArgs(config) {
   return POLICY_PREF_MAP.map(({ setting, pref, kind }) => {
     const raw = config.get(setting);
     if (kind === 'bool') {
-      const value = raw === true ? '1' : '';
+      // Delegation is the command's default, so only turning it off is said.
+      const value = pref === 'ui.auto_delegate' ? (raw === false ? '0' : '') : raw === true ? '1' : '';
       return { pref, value, args: value ? ['pref', pref, '--value', value] : ['pref', pref, '--clear'] };
     }
     const n = Number(raw);
@@ -298,16 +299,11 @@ const TIMER_MOST = 60 * 60 * 1000; // one timer for the earliest schedule, looke
 const START_SEEN = 15000; // how long a scheduled start has to leave Queued before it is said to have failed
 const RUN_READ_FRESH = 60; // a sign-in asked less than a minute ago is left alone at a task's start or end
 const DAILY_DAYS = 14;
-// With a 0.17.0 command: delegation with limits. The person lets one task's session start, stop,
-// edit and close the tasks it opens (`delegate ID --open N --total N --depth N --running N`),
-// changes the limits with the same verb, and takes it back (`delegate ID --off`). This window runs
-// `delegate` only from his click on the form's Allow, or on his yes to Take back: never by itself,
-// never for a session. After the idea of F117 and F189 in the original app's list
-// (docs/parity/FEATURES.md, "Allow delegation" and its limits; Robert's own
-// Entomatical, r-spring/entomatical development/entomatica at 1a7e7f0, GNU GPL version 3). Changed:
-// the original dropped its menu item and lets every card control its subcards; here the grant is
-// explicit, its limits are the command's, and every act under it is the command's record, which
-// this window only reads (`show ID --json`, detail.delegation_log).
+// With a 0.17.0 command: every task's session may run subtasks of its own, unless the setting
+// entomatica.delegation.autoOnSubcard is off. After the idea of F117 and F189 in the original app's
+// list (docs/parity/FEATURES.md; Robert's own Entomatical, r-spring/entomatical
+// development/entomatica at 1a7e7f0, GNU GPL version 3). The limits and the record of every act are
+// the command's; this window only reads them (`show ID --json`, detail.delegation_log).
 const DELEGATING = '0.17.0';
 // With 0.26.0: `finish` accepts `--verbose` (every git command, stdout/stderr, and step) and
 // `--kill-helpers` (reap orphan worktree helpers safely), and `continue` accepts `--permission`,
@@ -319,12 +315,6 @@ const FINISH_LOG_TAIL = 6000;
 const PR_CLI = '0.21.0';
 const WAVE5_CLI = '0.22.0';
 const GROK_PANELING = '0.22.0';
-const DELEGATE_LIMITS = [
-  ['open', 'Open at once'],
-  ['total', 'Opened in all'],
-  ['depth', 'Levels deep'],
-  ['running', 'Running at once'],
-];
 
 // What the person is told once, before the first task opens in Codex's panel.
 const CODEX_QUESTION = [
@@ -2523,45 +2513,7 @@ class Client {
     webview.postMessage({ type: 'daily', daily: ok ? daily : null, error: ok ? '' : out.error || 'The command answered with something this board cannot read.' });
   }
 
-  // ---- Delegation with limits ---------------------------------------------------------------------
-  // With a 0.17.0 command. Only the person's click runs `delegate`: Allow on the form a card opens
-  // (Allow delegation… or Change limits…), which the page sends as `delegateForm`, and his yes to
-  // Take back. The page sends what was typed; this window checks only that the task is on this
-  // board and that each limit is a whole number above 0, and leaves every other judgment to the
-  // command, whose sentence or refusal is shown as it words it. Nothing is typed into a session,
-  // and no session is started, stopped or changed here: the command leaves the session a message.
-
-  // Allow on the form: the four limits, each a whole number above 0, or nothing runs.
-  async delegateTask(id, message) {
-    const task = this.task(id);
-    if (!task || !this.awake()) return;
-    if (!this.delegating()) return this.tooOld('Delegation', DELEGATING);
-    const args = ['delegate', String(id)];
-    for (const [key, label] of DELEGATE_LIMITS) {
-      const value = message[key];
-      if (!Number.isSafeInteger(value) || value < 1) {
-        vscode.window.showErrorMessage(`Entomatica: ${label} must be a whole number above 0. Nothing was run, and #${id}\u2019s delegation is as it was.`);
-        return;
-      }
-      args.push('--' + key, String(value));
-    }
-    return this.run(args, true);
-  }
-
-  // Take back: asked once, in a question the page cannot answer, and run only on yes.
-  async undelegateTask(id) {
-    const task = this.task(id);
-    if (!task || !this.awake()) return;
-    if (!this.delegating()) return this.tooOld('Delegation', DELEGATING);
-    const yes = 'Take back';
-    const detail = [
-      `Task #${id}\u2019s session can no longer stop or close other tasks. The tasks it opened stay as they are.`,
-      'Its session is told. You can allow delegation again at any time.',
-    ];
-    const answer = await vscode.window.showWarningMessage(`Take back the delegation of task #${id} ${short(task.title)}?`, { modal: true, detail: detail.join('\n\n') }, yes);
-    if (answer === yes) await this.run(['delegate', String(id), '--off'], true);
-  }
-
+  // ---- Delegation ---------------------------------------------------------------------------------
   // Who did what under a grant, for an open card: `show ID --json`, which only reads. The page that
   // asked is told the record, or why it could not be read.
   async readDelegationLog(id, webview) {
@@ -2984,7 +2936,7 @@ class Client {
       },
       yes,
     );
-    if (answer === yes) await this.run(['resolve', String(id)]);
+    return answer === yes && this.run(['resolve', String(id)]);
   }
 
   // Mark done. From Review it is the card's main button and runs at once, as it always has. From
@@ -3268,7 +3220,7 @@ class Client {
     }, () => {});
   }
 
-  // Finish from the Review column (or modern Finish… modal): serialize repo mutations across cards,
+  // Finish from the Review or Needs you column (or modern Finish… modal): serialize repo mutations across cards,
   // stop card -> close panel & kill helper processes -> repository actions (commit -> merge -> check
   // -> fast-forward -> optional push -> cleanup -> mark done) with live card status and verbose
   // streaming output in the Entomatica: Finish output channel.
@@ -3282,6 +3234,9 @@ class Client {
       this.showFinishOutput();
       return;
     }
+    // A lost session's program may still be writing. Only the person can say it has stopped, so
+    // Finish asks that first and goes on by itself on yes.
+    if (task.state === 'interrupted' && !(await this.resolveTask(id))) return;
     this.finishingIds.add(id);
     this.finishLogs.delete(id);
     this.post({ type: 'finishLog', id, log: null });
@@ -5290,19 +5245,23 @@ class Client {
     // a new conversation tab (read from the original app, F196; not documented by Claude Code). With
     // no group known, it is called as before.
     const column = this.tabColumn(automatic);
+    // The start forgets a conversation that closed before its first prompt, so what this window
+    // knew before it may name one that is gone. The feed may not have said so yet: ask.
+    let session = task.session;
+    if (session) {
+      const now = await this.readObject(['show', String(task.id), '--json'], true);
+      if (now && now.task && now.task.id === task.id) session = now.task.session;
+    }
     try {
       // A task that had a conversation before resumes it. Otherwise the panel opens a new one.
-      await vscode.commands.executeCommand(OPEN_PANEL, ...(column !== undefined ? [task.session || undefined, undefined, column] : task.session ? [task.session] : []));
+      await vscode.commands.executeCommand(OPEN_PANEL, ...(column !== undefined ? [session || undefined, undefined, column] : session ? [session] : []));
     } catch (error) {
       const retry = 'Retry';
-      const takeBack = 'Take back';
       const answer = await vscode.window.showErrorMessage(
-        `Entomatica: Claude\u2019s panel did not open (${reason(error)}). Task #${task.id} is waiting for it.`,
+        `Entomatica: Claude\u2019s panel did not open (${reason(error)}). Task #${task.id} returns to Queued within two minutes.`,
         retry,
-        takeBack,
       );
       if (answer === retry) return this.startInPanel(task, automatic, { freshTicket: false });
-      if (answer === takeBack) return this.run(['requeue', String(task.id)]);
     }
   }
 
@@ -5426,6 +5385,20 @@ class Client {
     return 'terminal';
   }
 
+  // The tasks at work below this one that a session opened, at any depth. A subtask the person added
+  // is theirs, and is not one of them.
+  openedBelow(id) {
+    const found = [];
+    const seen = new Set([id]);
+    for (let level = [id]; level.length;) {
+      const next = this.board.tasks.filter((x) => level.includes(x.parent) && !seen.has(x.id));
+      for (const x of next) seen.add(x.id);
+      found.push(...next.filter((x) => x.delegated_under && ['starting', 'running'].includes(x.state)));
+      level = next.map((x) => x.id);
+    }
+    return found;
+  }
+
   async stopAnywhere(task, yes) {
     const id = task.id;
     const name = `#${id} ${short(task.title)}`;
@@ -5440,9 +5413,20 @@ class Client {
       claude: `The process that runs its conversation in Claude Code\u2019s panel ends it, and everything it started, within a few seconds. The panel then shows the conversation as ended. The task moves to Review. ${kept}`,
       terminal: `The command that runs it in its terminal${here ? ' in this window' : ''} ends its program, and everything that program started, within a few seconds. The task moves to Review. ${kept}`,
     };
-    const answer = await vscode.window.showWarningMessage(`Stop task ${name}?`, { modal: true, detail: details[this.stopPlace(task)] }, yes);
+    const under = this.openedBelow(id);
+    const also = under.length ? `\n\nThis also stops what it started: ${under.map((x) => `#${x.id} ${short(x.title)}`).join(', ')}.` : '';
+    const answer = await vscode.window.showWarningMessage(`Stop task ${name}?`, { modal: true, detail: details[this.stopPlace(task)] + also }, yes);
     if (answer !== yes) return;
     const out = await this.runQuiet(['stop', String(id)]);
+    // The task itself first, so that it starts nothing more. Only what the question named.
+    const missed = [];
+    for (const { id: child } of under) {
+      const now = this.task(child);
+      if (!now || !['starting', 'running'].includes(now.state)) continue;
+      const done = await this.runQuiet([now.ticket ? 'requeue' : 'stop', String(child)]);
+      if (!done.ok) missed.push(`#${child}: ${done.error}`);
+    }
+    if (missed.length) vscode.window.showErrorMessage(`Entomatica: not everything ${name} started could be stopped. ${missed.join(' ')}`);
     await this.changed();
     if (out.ok) {
       vscode.window.showInformationMessage('Entomatica: ' + (out.stdout.trim() || `${name} is stopping.`));
@@ -5768,7 +5752,7 @@ class Client {
     const remove = saved && (earlier ? saved === earlier.inner : true);
     const detail = [before ? `The setting goes back to ${before}.` : 'The setting is removed, so Claude\u2019s panel starts Claude directly.'];
     if (remove) detail.push(`${inner} is deleted.`);
-    detail.push('A task waiting for the panel stays waiting until you take it back.');
+    detail.push('A task waiting for the panel returns to Queued within two minutes.');
     const yes = 'Disconnect';
     const answer = await vscode.window.showInformationMessage('Disconnect Claude\u2019s panel from Entomatica?', { modal: true, detail: detail.join(' ') }, yes);
     if (answer !== yes) return false;
@@ -5874,7 +5858,7 @@ class Client {
     // as it is, with no second start.
     if ((!task.ticket || opts.freshTicket) && !(await this.run(['start', String(id)]))) return;
     const owner = this.spawnOwner(id, root, cli);
-    if (owner.error) return failed(`The entomatica command could not be started (${owner.error}). The task waits for its panel: take it back from the board.`);
+    if (owner.error) return failed(`The entomatica command could not be started (${owner.error}). The task returns to Queued within two minutes.`);
     this.owners.set(id, owner);
     const first = await owner.first;
     if (!first) {
@@ -6764,7 +6748,7 @@ class Client {
     if ((!task.ticket || opts.freshTicket) && !(await this.run(['start', String(id)]))) return;
     const owner = this.spawnOwner(id, root, cli, 'codex');
     if (owner.error) {
-      vscode.window.showErrorMessage(`Entomatica: task #${id} did not open in Codex\u2019s panel: the entomatica command could not be started (${owner.error}). It waits for its panel: take it back from the board.`);
+      vscode.window.showErrorMessage(`Entomatica: task #${id} did not open in Codex\u2019s panel: the entomatica command could not be started (${owner.error}). It returns to Queued within two minutes.`);
       return;
     }
     owner.automatic = automatic;
@@ -6785,19 +6769,15 @@ class Client {
   }
 
   // The owner's refusal, as the command worded it, with the way on: Connect or Restart extensions…
-  // for a window whose Codex does not run through entomatica-codex, and Take back while it waits.
+  // for a window whose Codex does not run through entomatica-codex.
   async codexRefused(task, said) {
     const id = task.id;
     const text = `Entomatica: task #${id} did not open in Codex\u2019s panel. ${said || 'The entomatica command did not say it was ready.'}`;
-    const waits = !!(this.task(id) && this.task(id).ticket);
-    const takeBack = 'Take back';
     const buttons = [];
     if (/does not run through entomatica-codex/.test(said)) buttons.push(this.codexPanelState() === 'off' ? 'Connect Codex\u2019s Panel\u2026' : 'Restart extensions\u2026');
-    if (waits) buttons.push(takeBack);
     const answer = await vscode.window.showWarningMessage(text, ...buttons);
     if (answer === 'Connect Codex\u2019s Panel\u2026') return this.connectCodexPanel();
     if (answer === 'Restart extensions\u2026') return this.restartExtensions();
-    if (answer === takeBack) return this.run(['requeue', String(id)]);
   }
 
   codexSaid(owner, m) {
@@ -7083,12 +7063,7 @@ class Client {
         return id && ['reset', 'at', 'cancel'].includes(message.how) ? this.scheduleTask(id, message.how) : undefined;
       case 'usageDaily':
         return this.readDaily(webview);
-      // With a 0.17.0 command: Allow on a card's delegation form ({ id, open, total, depth, running }),
-      // Take back ({ id }), asked first here, and the record of who did what, for an open card.
-      case 'delegateForm':
-        return id ? this.delegateTask(id, message) : undefined;
-      case 'delegateOff':
-        return id ? this.undelegateTask(id) : undefined;
+      // With a 0.17.0 command: the record of who did what, for an open card.
       case 'delegationLog':
         return id ? this.readDelegationLog(id, webview) : undefined;
       case 'promptBuild':
@@ -7351,7 +7326,7 @@ class Client {
     if ((!task.ticket || opts.freshTicket) && !(await this.run(['start', String(id)]))) return;
     const owner = this.spawnOwner(id, root, cli, 'grok');
     if (owner.error) {
-      vscode.window.showErrorMessage(`Entomatica: task #${id} did not open in Grok\u2019s panel: the entomatica command could not be started (${owner.error}). It waits for its panel: take it back from the board.`);
+      vscode.window.showErrorMessage(`Entomatica: task #${id} did not open in Grok\u2019s panel: the entomatica command could not be started (${owner.error}). It returns to Queued within two minutes.`);
       return;
     }
     owner.automatic = automatic;
@@ -7375,15 +7350,11 @@ class Client {
   async grokRefused(task, said) {
     const id = task.id;
     const text = `Entomatica: task #${id} did not open in Grok\u2019s panel. ${said || 'The entomatica command did not say it was ready.'}`;
-    const waits = !!(this.task(id) && this.task(id).ticket);
-    const takeBack = 'Take back';
     const buttons = [];
     if (/entomatica-grok|relay/i.test(said)) buttons.push(this.grokPanelState() === 'off' ? 'Connect Grok\u2019s Panel\u2026' : 'Restart extensions\u2026');
-    if (waits) buttons.push(takeBack);
     const answer = await vscode.window.showWarningMessage(text, ...buttons);
     if (answer === 'Connect Grok\u2019s Panel\u2026') return this.connectGrokPanel();
     if (answer === 'Restart extensions\u2026') return this.restartExtensions();
-    if (answer === takeBack) return this.run(['requeue', String(id)]);
   }
 
   grokSaid(owner, m) {

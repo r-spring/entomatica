@@ -192,7 +192,7 @@ function setCardSize(value) {
 }
 // A roomy tile shows more of what its session last said, or its prompt before it has said anything.
 function arrangeTile(tile, t) {
-  if (boardUi.cardSize !== "roomy") return tile;
+  if (boardUi.cardSize !== "roomy" || t.said) return tile;
   const line = tile.querySelector(":scope > .ln"), first = (line?.textContent || "").trim(), text = (t.line || t.prompt || "").trim();
   const more = text.startsWith(first) ? text.slice(first.length).trim() : text;
   if (more && line) line.after(el("p", { className: "t-more", textContent: more }));
