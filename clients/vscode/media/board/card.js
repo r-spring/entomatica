@@ -420,7 +420,7 @@ function startHint(t) {
 }
 // Stop: for a held session and a task in Antigravity's panel, and with a 0.14.0 command for a task
 // in the foreground of a terminal or in Claude's panel too. Never for one still waiting for a panel
-// to open it (Take back is there), nor while a closed terminal's task is being ended.
+// to open it (it returns to Queued by itself), nor while a closed terminal's task is being ended.
 function cardStopButton(t) {
   if (!isRunning(t) || t.ticket || closingNow(t) || !(t.held || agyLive(t) || stopsAnywhere())) return null;
   const title = agyLive(t) ? `Cancel the conversation of ${t.title} in Antigravity’s panel. You confirm first.`
@@ -470,7 +470,6 @@ function cardActions(t, full) {
     if (t.provider === "antigravity" && t.place === "panel" && agyPanels()) main.push(taskAction(t, "Start", "start", "Open it in Antigravity’s panel in this window", "b-pri"));
     if (codexPanelTask(t)) main.push(taskAction(t, "Start", "start", "Open it in Codex’s panel in this window", "b-pri"));
     if (grokPanelTask(t)) main.push(taskAction(t, "Start", "start", "Open it in Grok’s panel in this window", "b-pri"));
-    main.push(taskAction(t, "Take back", "requeue", "Cancel waiting for the panel and return this task to Queued."));
   } else if (isRunning(t) && t.held) {
     main.push(taskAction(t, "Focus", "show", "Watch it and type to it. Closing that terminal leaves it running.", lead, "term"));
     rest.push(taskAction(t, "Message…", "send", "Typed in when it is waiting at its prompt, or left for it to read", "b-sec", "send"));
@@ -865,10 +864,10 @@ function nowBlocks(t) {
   if (isRunning(t) && t.attention === "asked") blocks.push(answerView(t));
   else if (t.state === "interrupted") blocks.push(el("p", { className: "muted", textContent: "The terminal that owned this task went away, and its program may still be running. Check before you confirm that it stopped. The task then moves to Review." }));
   else if (isRunning(t) && t.ticket) blocks.push(el("p", { className: "muted", textContent: t.provider === "antigravity" && t.place === "panel"
-    ? "Nothing has started yet. Start opens it in Antigravity’s panel in this window, within two minutes of being set aside. Take it back to return it to Queued."
-    : codexPanelTask(t) ? "Nothing has started yet. Start opens it in Codex’s panel in this window, within two minutes of being set aside. Take it back to return it to Queued."
-    : grokPanelTask(t) ? "Nothing has started yet. Start opens it in Grok’s panel in this window, within two minutes of being set aside. Take it back to return it to Queued."
-    : "Waiting for Claude’s panel to open it. Click Open panel to launch it in this window, or Take back to cancel and return it to Queued." }));
+    ? "Nothing has started yet. Start opens it in Antigravity’s panel in this window. If it is not opened within two minutes, it returns to Queued."
+    : codexPanelTask(t) ? "Nothing has started yet. Start opens it in Codex’s panel in this window. If it is not opened within two minutes, it returns to Queued."
+    : grokPanelTask(t) ? "Nothing has started yet. Start opens it in Grok’s panel in this window. If it is not opened within two minutes, it returns to Queued."
+    : "Waiting for Claude’s panel to open it. Click Open panel to launch it in this window. If it is not opened within two minutes, it returns to Queued." }));
   // Whether Codex's panel in this window can take it, for a Codex panel task not yet done.
   if (codexPanelTask(t) && t.state !== "done") blocks.push(codexConnectionView());
   // The same for a Grok task in Grok's panel (F131).

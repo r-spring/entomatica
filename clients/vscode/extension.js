@@ -5295,14 +5295,11 @@ class Client {
       await vscode.commands.executeCommand(OPEN_PANEL, ...(column !== undefined ? [task.session || undefined, undefined, column] : task.session ? [task.session] : []));
     } catch (error) {
       const retry = 'Retry';
-      const takeBack = 'Take back';
       const answer = await vscode.window.showErrorMessage(
-        `Entomatica: Claude\u2019s panel did not open (${reason(error)}). Task #${task.id} is waiting for it.`,
+        `Entomatica: Claude\u2019s panel did not open (${reason(error)}). Task #${task.id} returns to Queued within two minutes.`,
         retry,
-        takeBack,
       );
       if (answer === retry) return this.startInPanel(task, automatic, { freshTicket: false });
-      if (answer === takeBack) return this.run(['requeue', String(task.id)]);
     }
   }
 
@@ -5768,7 +5765,7 @@ class Client {
     const remove = saved && (earlier ? saved === earlier.inner : true);
     const detail = [before ? `The setting goes back to ${before}.` : 'The setting is removed, so Claude\u2019s panel starts Claude directly.'];
     if (remove) detail.push(`${inner} is deleted.`);
-    detail.push('A task waiting for the panel stays waiting until you take it back.');
+    detail.push('A task waiting for the panel returns to Queued within two minutes.');
     const yes = 'Disconnect';
     const answer = await vscode.window.showInformationMessage('Disconnect Claude\u2019s panel from Entomatica?', { modal: true, detail: detail.join(' ') }, yes);
     if (answer !== yes) return false;
@@ -5874,7 +5871,7 @@ class Client {
     // as it is, with no second start.
     if ((!task.ticket || opts.freshTicket) && !(await this.run(['start', String(id)]))) return;
     const owner = this.spawnOwner(id, root, cli);
-    if (owner.error) return failed(`The entomatica command could not be started (${owner.error}). The task waits for its panel: take it back from the board.`);
+    if (owner.error) return failed(`The entomatica command could not be started (${owner.error}). The task returns to Queued within two minutes.`);
     this.owners.set(id, owner);
     const first = await owner.first;
     if (!first) {
@@ -6764,7 +6761,7 @@ class Client {
     if ((!task.ticket || opts.freshTicket) && !(await this.run(['start', String(id)]))) return;
     const owner = this.spawnOwner(id, root, cli, 'codex');
     if (owner.error) {
-      vscode.window.showErrorMessage(`Entomatica: task #${id} did not open in Codex\u2019s panel: the entomatica command could not be started (${owner.error}). It waits for its panel: take it back from the board.`);
+      vscode.window.showErrorMessage(`Entomatica: task #${id} did not open in Codex\u2019s panel: the entomatica command could not be started (${owner.error}). It returns to Queued within two minutes.`);
       return;
     }
     owner.automatic = automatic;
@@ -6785,19 +6782,15 @@ class Client {
   }
 
   // The owner's refusal, as the command worded it, with the way on: Connect or Restart extensions…
-  // for a window whose Codex does not run through entomatica-codex, and Take back while it waits.
+  // for a window whose Codex does not run through entomatica-codex.
   async codexRefused(task, said) {
     const id = task.id;
     const text = `Entomatica: task #${id} did not open in Codex\u2019s panel. ${said || 'The entomatica command did not say it was ready.'}`;
-    const waits = !!(this.task(id) && this.task(id).ticket);
-    const takeBack = 'Take back';
     const buttons = [];
     if (/does not run through entomatica-codex/.test(said)) buttons.push(this.codexPanelState() === 'off' ? 'Connect Codex\u2019s Panel\u2026' : 'Restart extensions\u2026');
-    if (waits) buttons.push(takeBack);
     const answer = await vscode.window.showWarningMessage(text, ...buttons);
     if (answer === 'Connect Codex\u2019s Panel\u2026') return this.connectCodexPanel();
     if (answer === 'Restart extensions\u2026') return this.restartExtensions();
-    if (answer === takeBack) return this.run(['requeue', String(id)]);
   }
 
   codexSaid(owner, m) {
@@ -7351,7 +7344,7 @@ class Client {
     if ((!task.ticket || opts.freshTicket) && !(await this.run(['start', String(id)]))) return;
     const owner = this.spawnOwner(id, root, cli, 'grok');
     if (owner.error) {
-      vscode.window.showErrorMessage(`Entomatica: task #${id} did not open in Grok\u2019s panel: the entomatica command could not be started (${owner.error}). It waits for its panel: take it back from the board.`);
+      vscode.window.showErrorMessage(`Entomatica: task #${id} did not open in Grok\u2019s panel: the entomatica command could not be started (${owner.error}). It returns to Queued within two minutes.`);
       return;
     }
     owner.automatic = automatic;
@@ -7375,15 +7368,11 @@ class Client {
   async grokRefused(task, said) {
     const id = task.id;
     const text = `Entomatica: task #${id} did not open in Grok\u2019s panel. ${said || 'The entomatica command did not say it was ready.'}`;
-    const waits = !!(this.task(id) && this.task(id).ticket);
-    const takeBack = 'Take back';
     const buttons = [];
     if (/entomatica-grok|relay/i.test(said)) buttons.push(this.grokPanelState() === 'off' ? 'Connect Grok\u2019s Panel\u2026' : 'Restart extensions\u2026');
-    if (waits) buttons.push(takeBack);
     const answer = await vscode.window.showWarningMessage(text, ...buttons);
     if (answer === 'Connect Grok\u2019s Panel\u2026') return this.connectGrokPanel();
     if (answer === 'Restart extensions\u2026') return this.restartExtensions();
-    if (answer === takeBack) return this.run(['requeue', String(id)]);
   }
 
   grokSaid(owner, m) {
