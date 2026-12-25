@@ -241,7 +241,7 @@ A handoff doc is the first prompt of a session that has none of another's contex
 
 ## Plans
 
-A plan is one JSON file that lists steps, each a task of its own. Plans are kept in the project: `.entomatica/plans/shared/` for those that go with the repository, `.entomatica/plans/private/` for your own.
+A plan is one JSON file that lists steps, each a task of its own. Plans are kept in the project: `.entomatica/plans/shared/` for the project's, `.entomatica/plans/private/` for your own. Git ignores the whole `.entomatica` folder, so a shared plan goes with the repository only after `git add -f`.
 
 ```json
 { "v": 1, "name": "Tidy the parser", "review": "model", "provider": "claude",
@@ -269,6 +269,7 @@ A plan is one JSON file that lists steps, each a task of its own. Plans are kept
 
 - Each task is checked as `add` checks one, and its account must be on `account list`. When one cannot be added, or has no agent, none is.
 - `max_running` and `resources` shape the order `plans preview` and `plans dag` show. The board does not hold tasks to them: how many run at once is its own number of slots.
+
 ## Saved prompts
 
 A saved prompt is one you use often, kept in `~/.entomatica/prompts.json` for every board and client. `{{subject}}` in its text is where what you are asking about goes. None is built in.

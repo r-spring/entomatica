@@ -1480,7 +1480,7 @@ const previousButton = boardControl("previousTask", button("Previous task…", (
 // F72 / F116: a plan from .entomatica/plans, previewed with its variables before you approve and
 // queue it (plan-setup.js), with a 0.22.0 command. Nothing runs until you press Run there.
 const planButton = button("Run a plan…", () => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.open) BoardPlanSetup.open(); },
-  "Pick a plan, fill in its variables and preview its tasks. Nothing is queued until you approve and press Run.");
+  "Pick one of the project’s plans, choose its agent and settings, and add its tasks to Queued. Nothing is started.");
 const plansShown = () => commandAtLeast("0.22.0") && typeof BoardPlanSetup === "object" && !!BoardPlanSetup.open;
 const startFrom = el("div", { className: "cmp-tpl cmp-from", hidden: true }, el("span", { textContent: "Start from" }), loadButton, previousButton, planButton);
 // Dictate: what you say goes in a box where its caret was, written by a speech program the editor

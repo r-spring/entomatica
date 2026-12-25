@@ -256,6 +256,7 @@ window.addEventListener("message", (event) => {
     case "profileEditorResult": case "profileEditorState": if (typeof BoardProfileEditor === "object" && BoardProfileEditor.receive) BoardProfileEditor.receive(m); return;
     case "planSetupOpen": if (typeof BoardPlanSetup === "object" && BoardPlanSetup.open) BoardPlanSetup.open(m); return;
     case "planPreviewResult": if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPreview) BoardPlanSetup.setPreview(m.preview || null, m.error || null); return;
+    case "planRunResult": if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setResult) BoardPlanSetup.setResult(m); return;
     case "planPresets": if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPresets) BoardPlanSetup.setPresets(Array.isArray(m.presets) ? m.presets : []); return;
     case "codexGoal": state = { ...state, goals: { ...(state.goals || {}), [String(m.id)]: m.goal || null } }; break;
     default: BoardTheme.receive(m); return;

@@ -169,6 +169,55 @@ test('Run plan queues only the plan that was previewed: one that changed since i
   assert.equal(w.sent('plans', 'run').length, 2);
 });
 
+test('Run a plan\u2026 lists the project\u2019s plans, opens the one picked, and runs it as it was set up', async (t) => {
+  const w = open(t);
+  const page = w.page();
+  const plan = { v: 1, name: 'Ship it', review: 'model', steps: [{ id: 'one', title: 'One', goal: 'Begin' }] };
+  const file = path.join(w.root, '.entomatica', 'plans', 'shared', 'ship.plan.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(plan));
+  const hash = require('crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  let plans = [], offered, setup;
+  w.reply = (argv) => {
+    if (argv[1] === 'list') return { out: JSON.stringify(plans) };
+    if (argv[1] === 'approve') {
+      setup = JSON.parse(fs.readFileSync(argv[argv.indexOf('--setup-file') + 1], 'utf8'));
+      return { out: JSON.stringify({ snapshot: 'C:/work/site/plans/1', digest: 'd1', plan_hash: hash }) };
+    }
+    if (argv[1] === 'run') return { out: JSON.stringify({ plan: 'Ship it', created: { one: 7 }, waves: [['one']] }) };
+    return {};
+  };
+
+  // With none, it says where they go and what one is. Nothing is made.
+  await w.run('runPlan');
+  assert.match(w.shown.info[0].text, /no plan yet.*\.entomatica\/plans\/shared/);
+  assert.deepEqual(w.shown.info[0].buttons, ['Make an example', 'Open the docs']);
+  assert.equal(page.last('do'), undefined);
+
+  plans = [{ rel: 'shared/ship.plan.json', name: 'Ship it', about: 'All of it' }, { rel: 'private/bad.json', error: 'not JSON' }];
+  w.answers.pick = (items) => { offered = items; return items[0]; };
+  await w.run('runPlan');
+  assert.deepEqual(offered.map((x) => [x.label, x.description, x.detail]), [['Ship it', 'shared/ship.plan.json', 'All of it'], ['private/bad.json', 'private/bad.json', 'Cannot run: not JSON']]);
+  assert.deepEqual(page.last('do'), { type: 'do', what: 'planSetup', value: { file: 'shared/ship.plan.json', plan, hash, presets: [] } });
+  // From New task's button, only the page that asked is told.
+  await w.client.handle({ type: 'planPick' }, page);
+  assert.equal(page.last('planSetupOpen').hash, hash);
+
+  // All that was chosen in the window reaches the command, in the file it takes.
+  const chosen = { values: { part: ['a', 'b'] }, defaults: { provider: 'codex', account: 'work', model: 'sol', effort: 'high', permission: 'edits' }, steps: { one: { effort: 'low' } }, order: ['one'], after: { one: [] } };
+  const run = { type: 'planRun', file: 'shared/ship.plan.json', digest: 'd1', ...chosen };
+  w.answers.warning = () => 'Run plan';
+  await w.client.handle({ ...run, hash: 'another' }, page);
+  assert.deepEqual(page.last('planRunResult').ok, false, 'its file changed since the window opened');
+  assert.deepEqual(w.sent('plans', 'run'), []);
+  await w.client.handle({ ...run, hash }, page);
+  assert.deepEqual(setup, chosen);
+  assert.equal(w.sent('plans', 'run').length, 1);
+  assert.match(w.shown.info.at(-1).text, /the task of plan "shared\/ship\.plan\.json" is in Queued/);
+  assert.deepEqual(page.last('planRunResult'), { type: 'planRunResult', ok: true, file: 'shared/ship.plan.json' });
+  assert.deepEqual(w.sent('start'), []);
+});
+
 test('Capability profiles: a saved profile comes with everything it holds, and one or a list that cannot be read is said', async (t) => {
   const w = open(t);
   const page = w.page();

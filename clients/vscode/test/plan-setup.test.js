@@ -95,6 +95,7 @@ const sampleV2Plan = {
   about: 'Build and verify wave 3 modules',
   review: 'checks',
   reusable: true,
+  provider: 'claude',
   permission: 'edits',
   max_running: 2,
   resources: { gpu: 1, build: 2 },
@@ -118,7 +119,7 @@ const sampleV2Plan = {
   ],
 };
 
-test('createDraft, validateDraft (v1/v2, may_open ceilings, cycles) and buildPlanRunMessage', () => {
+test('createDraft, validateDraft (v1/v2, may_open ceilings, cycles) and buildPlanMessage', () => {
   const draft = planSetup.createDraft(sampleV2Plan);
   const res = planSetup.validateDraft(sampleV2Plan, draft);
   assert.equal(res.ok, true);
@@ -145,16 +146,31 @@ test('createDraft, validateDraft (v1/v2, may_open ceilings, cycles) and buildPla
   assert.equal(cycRes.ok, false);
   assert.ok(cycRes.errors.some((e) => e.includes('in a circle')));
 
-  // buildPlanRunMessage refuses invalid draft and emits structured planRun for valid draft.
-  assert.equal(planSetup.buildPlanRunMessage(sampleV2Plan, cyclicDraft).ok, false);
-  const built = planSetup.buildPlanRunMessage(sampleV2Plan, draft, { digest: 'abc123', approved: true });
-  assert.equal(built.ok, true);
-  assert.equal(built.message.type, 'planRun');
-  assert.equal(built.message.file, 'shared/release.plan.json');
-  assert.equal('plan' in built.message, false);
-  assert.equal(built.message.digest, 'abc123');
-  assert.equal(built.message.approved, true);
-  assert.deepEqual(built.message.steps[1].delegation, { open: 4, total: 20, depth: 3, running: 2 });
+  // A draft that cannot run is refused. Of one that can, only what the person changed is sent.
+  assert.equal(planSetup.buildPlanMessage('planRun', sampleV2Plan, cyclicDraft).ok, false);
+  const changed = planSetup.editDependency(draft, { type: 'move', id: 'verify', direction: -1 });
+  changed.defaults = { provider: 'codex', account: '', effort: 'high' };
+  changed.steps.coord = { model: 'opus' };
+  changed.dependencies.verify = ['prep'];
+  const built = planSetup.buildPlanMessage('planRun', sampleV2Plan, changed, { hash: 'h1', digest: 'abc123' });
+  assert.deepEqual(built.message, {
+    type: 'planRun', file: 'shared/release.plan.json', hash: 'h1', digest: 'abc123',
+    values: { target: 'engine', modules: ['plans', 'dag'] },
+    defaults: { provider: 'codex', account: '', effort: 'high' },
+    steps: { coord: { model: 'opus' } },
+    order: ['prep', 'verify', 'coord'],
+    after: { verify: ['prep'] },
+  });
+});
+
+test('a step runs on what was chosen for it, then the plan’s own word, then the choice for every step', () => {
+  const plan = { v: 1, name: 'P', provider: 'claude', model: 'opus', steps: [{ id: 'a', model: 'haiku' }, { id: 'b', provider: 'codex', model: 'sol' }, { id: 'c' }] };
+  const draft = { defaults: { account: 'work', effort: 'high' }, steps: { a: { effort: 'low' } } };
+  const at = (i) => planSetup.settle(plan, draft, plan.steps[i]);
+  assert.deepEqual(at(0), { provider: 'claude', account: 'work', model: 'haiku', effort: 'low', permission: '' });
+  // Nothing meant for Claude goes to Codex.
+  assert.deepEqual(at(1), { provider: 'codex', account: '', model: 'sol', effort: '', permission: '' });
+  assert.deepEqual(at(2), { provider: 'claude', account: 'work', model: 'opus', effort: 'high', permission: '' });
 });
 
 test('layoutDagSvg computes layered coordinates, resource waves, and graceful cycle layout', () => {
@@ -205,7 +221,7 @@ test('capturePreset and applyPreset keep execution settings only (never vars/inp
   const fresh = planSetup.createDraft(sampleV2Plan);
   fresh.inputs.target = 'keep-me';
   const diff = planSetup.presetDiff(fresh, preset);
-  assert.ok(diff.some((line) => line.includes('defaults.model: inherit -> opus')));
+  assert.ok(diff.some((line) => line.includes('defaults.model: as the plan says -> opus')));
   const applied = planSetup.applyPreset(fresh, preset);
   assert.equal(applied.defaults.model, 'opus');
   assert.equal(applied.steps.coord.model, 'sonnet');
@@ -231,13 +247,13 @@ test('createPlanSetup renders 4 safe-DOM tabs, SVG DAG, resists XSS, and emits p
 
   // All 4 tabs present with proper ARIA roles.
   const tabs = setup.element.findAll((n) => n.getAttribute('role') === 'tab');
-  assert.deepEqual(tabs.map((t) => t.textContent), ['Variables', 'Steps', 'Dependencies', 'Presets']);
+  assert.deepEqual(tabs.map((t) => t.textContent), ['Setup', 'Steps', 'Order', 'Presets']);
 
   // XSS string landed strictly in textContent (mock DOM would have thrown on innerHTML).
   const h2 = setup.element.find((n) => n.tagName === 'H2');
   assert.equal(h2.textContent, '<img src=x onerror=alert(1)>');
 
-  // Switch to Dependencies tab and inspect safe SVG DAG.
+  // Switch to the Order tab and inspect safe SVG DAG.
   setup.selectTab('dependencies');
   const depPanel = setup.element.find((n) => n.id === 'plan-panel-dependencies');
   assert.equal(depPanel.hidden, false);
@@ -246,14 +262,17 @@ test('createPlanSetup renders 4 safe-DOM tabs, SVG DAG, resists XSS, and emits p
   assert.equal(svg.namespaceURI, 'http://www.w3.org/2000/svg');
   assert.equal(svg.findAll((n) => n.getAttribute('data-step') != null).length, 3);
 
-  // Preview emits the compact { type: 'planPreview', file, values } wire shape.
-  const previewBtn = setup.element.find((n) => n.tagName === 'BUTTON' && n.textContent === 'Preview plan');
-  previewBtn.dispatch('click');
+  // Preview sends the plan's file, its values, and nothing the person did not choose.
+  const button = (text) => setup.element.find((n) => n.tagName === 'BUTTON' && n.textContent === text);
+  button('Preview plan').dispatch('click');
   assert.deepEqual(sent.pop(), {
     type: 'planPreview',
     file: 'shared/release.plan.json',
+    hash: null,
     values: { target: 'engine', modules: ['plans', 'dag'] },
+    defaults: {}, steps: {}, order: [], after: {},
   });
+  setup.setPreview(null, '');
 
   // Changing a runtime select preserves the exact control instance (keyboard focus) and updates summary.
   const modelSel = setup.element.find((n) => n.tagName === 'SELECT' && n.getAttribute('aria-label') === 'Model');
@@ -262,24 +281,42 @@ test('createPlanSetup renders 4 safe-DOM tabs, SVG DAG, resists XSS, and emits p
   assert.equal(setup.element.find((n) => n.tagName === 'SELECT' && n.getAttribute('aria-label') === 'Model'), modelSel);
   assert.equal(setup.getDraft().defaults.model, 'opus');
 
+  // A preview asked for before a change is not one of what is on screen, so it is passed over.
+  button('Preview plan').dispatch('click');
+  assert.equal(sent.pop().defaults.model, 'opus');
+  modelSel.value = 'sonnet';
+  modelSel.dispatch('change');
+  setup.setPreview({ digest: 'ofopus', specs: [], inputs: [] });
+  modelSel.value = 'opus';
+  modelSel.dispatch('change');
+
   // Preview error renders in role="alert".
   setup.setPreview(null, 'Missing required variable');
   assert.ok(setup.element.findAll((n) => n.getAttribute('role') === 'alert').some((n) => n.textContent === 'Missing required variable'));
 
-  // Host supplies preview digest + snapshot integrity; user clicks Run plan.
+  // The preview lists the tasks, in the order they are added, with what each runs on. Then Run plan.
   setup.setPreview({
     digest: 'deadbeef01234567',
-    approvable: true,
+    order: ['prep', 'verify'],
+    specs: [
+      { key: 'verify', title: 'Verify', prompt: 'Check it', provider: 'claude', model: 'opus', after: ['prep'] },
+      { key: 'prep', title: 'Prepare', prompt: 'Prep repo', provider: 'claude', account: 'alice', after: [] },
+    ],
     inputs: [{ rel: 'specs/brief.md', hash: 'aabbccddeeff0011', snapshot: 'intact' }],
   });
-  const runBtn = setup.element.find((n) => n.tagName === 'BUTTON' && n.textContent === 'Run plan');
+  const listed = setup.element.find((n) => n.className === 'plan-setup-tasks').findAll((n) => n.tagName === 'SUMMARY');
+  assert.deepEqual(listed.map((n) => n.textContent), ['Prepare claude · alice', 'Verify claude · opus · after Prepare']);
+  const runBtn = button('Run plan');
   assert.equal(runBtn.disabled, false);
   runBtn.dispatch('click');
-  assert.equal(sent.length, 1);
+  runBtn.dispatch('click');
+  assert.equal(sent.length, 1, 'one click, one run');
   assert.equal(sent[0].type, 'planRun');
   assert.equal(sent[0].file, 'shared/release.plan.json');
   assert.equal(sent[0].digest, 'deadbeef01234567');
-  assert.equal(sent[0].approved, true);
+  // A run that was refused or not confirmed leaves the window as it was.
+  setup.setResult({ ok: false });
+  assert.equal(runBtn.disabled, false);
 
   // Presets save/delete emit { type, name, settings } and { type, id, name }.
   setup.setPresets([{ id: 'preset-1', name: 'Fast', settings: { defaults: { model: 'sonnet' }, steps: {} } }]);
@@ -290,7 +327,7 @@ test('createPlanSetup renders 4 safe-DOM tabs, SVG DAG, resists XSS, and emits p
   assert.deepEqual(sent.pop(), {
     type: 'planPresetSave',
     name: 'My Preset',
-    settings: { defaults: { model: 'opus', permission: 'edits' }, steps: {} },
+    settings: { defaults: { model: 'opus' }, steps: {} },
   });
   const presetSel = setup.element.find((n) => n.getAttribute('aria-label') === 'Saved preset');
   presetSel.value = 'preset-1';
@@ -332,13 +369,20 @@ test('browser branch mounts BoardPlanSetup.open/setPreview/setPresets inside a d
   assert.equal(typeof api.setPreview, 'function');
   assert.equal(typeof api.setPresets, 'function');
 
+  // With no plan, the editor is asked to list them, and no window opens.
+  api.open();
+  assert.deepEqual(sent.splice(0), [{ type: 'planPick' }]);
+  assert.equal(openedDlg, null);
+
   api.open({
     file: 'shared/release.plan.json',
+    hash: 'h1',
     plan: sampleV2Plan,
     presets: [{ id: 'p1', name: 'Default', settings: { defaults: { effort: 'high' }, steps: {} } }],
   });
   assert.equal(openedDlg.open, true);
-  assert.equal(sent.length, 0);
+  // The models of the agent the plan names are asked for, as New task does. Nothing else is.
+  assert.deepEqual(sent.splice(0), [{ type: 'modelsWanted', provider: 'claude' }]);
 
   // Moving a step is an edit made by a button: a click outside the dialog no longer closes it.
   api.controller.element.closest = (tag) => (tag === 'dialog' ? api.dialog : null);
@@ -353,8 +397,31 @@ test('browser branch mounts BoardPlanSetup.open/setPreview/setPresets inside a d
   assert.equal(sent[0].type, 'planRun');
   assert.equal(sent[0].file, 'shared/release.plan.json');
   assert.equal(sent[0].digest, 'feedface1234');
+  assert.equal(sent[0].hash, 'h1');
 
   // Preview error surfaces inside the mounted dialog.
   api.setPreview(null, 'Host preview failed');
   assert.ok(api.dialog.findAll((n) => n.getAttribute('role') === 'alert').some((n) => n.textContent === 'Host preview failed'));
+
+  // Its tasks are queued: there is nothing more to do in the window, so it closes.
+  let closed = false;
+  api.dialog.close = () => { closed = true; };
+  api.setResult({ ok: true, file: 'shared/release.plan.json' });
+  assert.equal(closed, true);
+});
+
+test('Run plan waits until every step has an agent, and says which have none', () => {
+  const doc = createMockDocument(), sent = [];
+  const setup = planSetup.createPlanSetup({ doc, send: (msg) => sent.push(msg) });
+  setup.open({ v: 1, name: 'P', steps: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B', provider: 'codex' }] }, { providers: [['claude', 'Claude'], ['codex', 'Codex']] });
+  const run = setup.element.find((n) => n.tagName === 'BUTTON' && n.textContent === 'Run plan');
+  const status = setup.element.find((n) => n.getAttribute('role') === 'status' && n.textContent.startsWith('Choose'));
+  assert.equal(status.textContent, 'Choose an agent for a.');
+  assert.equal(run.disabled, true);
+  const agent = setup.element.find((n) => n.tagName === 'SELECT' && n.getAttribute('aria-label') === 'Agent (a)');
+  agent.value = 'claude';
+  agent.dispatch('change');
+  assert.equal(run.disabled, false);
+  run.dispatch('click');
+  assert.deepEqual(sent[0].steps, { a: { provider: 'claude' } });
 });

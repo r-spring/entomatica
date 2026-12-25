@@ -155,6 +155,15 @@ Saved prompts and model lists need the `entomatica` command 0.5.0 or later. With
 - **Own worktree** / **In the project's folder** is a button whose words say what is chosen. Click it to switch.
 - The **Controls** button at the top has **Controls shown**: **Everyday**, which hides Load handoff, Previous task, Manage and the Timeline, and **Full**, which shows everything. It is kept with the shared layout.
 
+## Plans
+
+A plan is a JSON file in `.entomatica/plans/` that lists steps, each a task of its own ([the command's reference](reference.md#plans) says what goes in one). **Run a plan…**, on New task and in the Command Palette, shows the project's plans, and a click opens one in a window. In a project with none it says where plans go, and can make an example or open the docs. It needs a command newer than 0.29.1.
+
+- **Setup** has the agent, account, model, effort and permissions for every step, and the plan's values. **Steps** has the same menus for one step. A menu you leave alone says what applies. What you choose for one step comes first, then what the plan gives that step, then what you choose for every step, then what the plan gives them all.
+- **Order** draws what waits for what. Steps can be moved, and made to wait for one another or not. **Presets** keeps your agents and settings for another run. The plan's file is never changed.
+- **Preview plan** lists each task it would add, in order, with its agent, its settings, what it waits for and its whole prompt.
+- **Run plan** asks once more, adds the tasks to Queued, each in a worktree of its own, and closes the window. It starts none of them. Every step needs an agent. When one task cannot be added, or the plan's file changed since you opened or previewed it, none is.
+
 ## Dictate
 
 - **Dictate**, beside the prompt box of New task and beside the type box of a held session, records your microphone until you press **Stop**, or until `entomatica.speech.silenceSeconds` of silence (4 by default), or two minutes. Your words then go in that box where the caret was, beside what is there, never in place of it. The words come when it stops, usually about a second later: the speech program is started when you press Dictate, so its model loads while you speak. After a very short recording you wait for the rest of that loading. The button says **Starting…** and **Finishing…** while it cannot be pressed.
@@ -255,7 +264,7 @@ Off by default unless you turn on `entomatica.experimental.longHorizon` (globall
 - It never changes a setting without asking, and never changes another profile or the original Entomatical app's folder, where it reads one line: which Codex program that app's relay runs (`codex-inner`). The one exception is `chatgpt.cliExecutable`, which Codex keeps for every profile: a window with a board sets it once, as described under Codex's panel, and tells you. It never takes it back from another app or from you after that, and never replaces a program of your own without your yes.
 - It never starts a session out of sight: **Add task** and **Start** open the task where you can watch it.
 - It runs no check and no Finish by itself, and it moves a task to another sign-in at a usage limit only when you click **Move to** or **Carry on**, or turned `entomatica.limits.moveOn` on. It delivers a task's work to the main folder by itself only when you turned that on and the board says it is due.
-- It merges no pull requests. **Pull requests**, at the top, lists the ones on your project's remote, and **Run a plan…** on New task shows a plan's tasks first: nothing is queued until you approve it and press Run. The strip above the board shows slots in use, how many tasks each agent is running and, with a 0.6.0 command, how much its sign-in with the most room has used.
+- It merges no pull requests. **Pull requests**, at the top, lists the ones on your project's remote, and **Run a plan…** queues nothing until you press Run plan and confirm. The strip above the board shows slots in use, how many tasks each agent is running and, with a 0.6.0 command, how much its sign-in with the most room has used.
 - With a command older than 0.3.0 it reads the board every two seconds, and the look and the order you set are not saved.
 
 ## What opening a window does by itself
