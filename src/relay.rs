@@ -2,9 +2,10 @@
 //! when its `chatgpt.cliExecutable` setting names it. The extension starts it straight from its
 //! window's extension host, as `<program> -c ... app-server --analytics-default-enabled`, and
 //! talks JSON-RPC to it, one message a line. This starts the real `codex` with the same words and
-//! passes every line both ways, unchanged and whole. Beside that it serves the window's board
-//! owners (`panel ID` for a Codex task) on a local endpoint only this user can use: they add their
-//! own requests to the same server, and the answers to those are held back from the extension.
+//! passes every line both ways, unchanged and whole, one of them late (below). Beside that it
+//! serves the window's board owners (`panel ID` for a Codex task) on a local endpoint only this
+//! user can use: they add their own requests to the same server, and the answers to those are held
+//! back from the extension.
 //! Any other start (`--version`, `login` and the like) runs the real `codex` and nothing more.
 //!
 //! What it does follows `wrapper/entomatical-codex.js` and
@@ -24,6 +25,12 @@
 //! extension's requests names), never the extension's own lines; and an owner may only ask, never
 //! answer: a line that is not one of the allowed requests is refused, so no approval or question is
 //! ever answered from here.
+//!
+//! One line of the extension's is passed on late: the lookup it titles a conversation's tab with.
+//! It asks once, as the tab opens, and the server does not list a thread before its first message,
+//! which a board task's tab is opened ahead of. For a thread an owner started, that lookup goes to
+//! the server, unchanged, once the first message is in. The original app reopens the tab instead
+//! (`reopenInCodex` in `src/extension.ts`); this is new code.
 //!
 //! Goal mode notice passthrough and structured extraction (F195) follow
 //! `wrapper/entomatical-codex.js` and
@@ -75,6 +82,9 @@ const LONGEST: usize = 64 << 20;
 const LOOKED: usize = 4 << 20;
 /// The longest line an owner may send.
 const OWNER_LINE: u64 = 16 << 20;
+/// How the ids of the extension host's own requests begin. It puts no time limit on these, as it
+/// does on its panels' requests.
+const HOST_MARK: &str = "extension-request:";
 /// How many lines an owner that stops reading may fall behind before it is let go. The
 /// extension's traffic never waits for an owner.
 const BEHIND: usize = 4096;
@@ -583,6 +593,48 @@ struct State {
     ready: bool,
     clients: Vec<(u64, SyncSender<String>)>,
     next: u64,
+    /// The threads the owners started that have had no message yet.
+    unlisted: Vec<Unlisted>,
+}
+
+// A thread the server does not list yet, and the extension's title lookups that wait for it.
+struct Unlisted {
+    thread: String,
+    lookups: Vec<Vec<u8>>,
+}
+
+impl State {
+    // Keep a title lookup for a thread that is not listed yet. False when it is not one, and the
+    // line is to go to the server now.
+    fn keep(&mut self, message: &Value, line: &[u8]) -> bool {
+        let Some(thread) = title_lookup(message) else { return false };
+        let Some(unlisted) = self.unlisted.iter_mut().find(|u| u.thread == thread) else { return false };
+        unlisted.lookups.push(line.to_vec());
+        true
+    }
+
+    // The lookups to send now that a thread has its first message. It is not waited for again.
+    fn listed(&mut self, message: &Value) -> Vec<Vec<u8>> {
+        let params = &message["params"];
+        if message["method"] != "item/completed" || params["item"]["type"] != "userMessage" {
+            return Vec::new();
+        }
+        match self.unlisted.iter().position(|u| params["threadId"] == u.thread.as_str()) {
+            Some(at) => self.unlisted.swap_remove(at).lookups,
+            None => Vec::new(),
+        }
+    }
+}
+
+// The thread the extension wants a tab's title for: its host's own list request for one thread.
+fn title_lookup(message: &Value) -> Option<&str> {
+    if message["method"] != "thread/list" || !message["id"].as_str()?.starts_with(HOST_MARK) {
+        return None;
+    }
+    match message["params"]["includedThreadIds"].as_array()?.as_slice() {
+        [thread] => thread.as_str(),
+        _ => None,
+    }
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -666,9 +718,18 @@ pub(crate) fn parsed(line: &[u8]) -> Option<Value> {
     serde_json::from_slice::<Value>(line.trim_ascii_end()).ok().filter(Value::is_object)
 }
 
+// One whole line to the server, in one write. False when it has gone.
+fn send_line(to: &ToServer, line: &[u8]) -> bool {
+    match to.lock() {
+        Ok(mut server) => server.as_mut().is_some_and(|s| s.write_all(line).and_then(|()| s.flush()).is_ok()),
+        Err(_) => false,
+    }
+}
+
 // The extension's lines, to the server. Each whole line goes in one write, so that an owner's
 // request never lands inside one. The extension's `initialize` is noted, and each of its requests
-// that names a thread is told to the owners, after it has gone to the server.
+// that names a thread is told to the owners, after it has gone to the server. A title lookup for a
+// thread the server does not list yet is kept for `from_server` to send.
 fn from_extension(shared: Shared, to: ToServer) {
     let mut input = BufReader::with_capacity(1 << 16, io::stdin().lock());
     let mut held: Option<std::sync::MutexGuard<'_, Option<ChildStdin>>> = None;
@@ -685,10 +746,14 @@ fn from_extension(shared: Shared, to: ToServer) {
                     }
                 }
             }
-            let sent = match to.lock() {
-                Ok(mut server) => server.as_mut().is_some_and(|s| s.write_all(line).and_then(|()| s.flush()).is_ok()),
-                Err(_) => false,
-            };
+            if contains(line, "\"includedThreadIds\"") {
+                if let (Some(message), Ok(mut state)) = (parsed(line), shared.lock()) {
+                    if state.keep(&message, line) {
+                        return true;
+                    }
+                }
+            }
+            let sent = send_line(&to, line);
             if let (true, Some(message)) = (named, &message) {
                 let method = message["method"].as_str();
                 let params = &message["params"];
@@ -731,16 +796,17 @@ fn from_extension(shared: Shared, to: ToServer) {
 
 // The server's lines, to the extension, all but the answers to the owners' own requests. Those,
 // and the notices an owner follows, go to the owners as well. The answer to the extension's own
-// `initialize` makes the server ready for the owners, once the extension has it.
-fn from_server(shared: Shared, from: impl Read) {
+// `initialize` makes the server ready for the owners, once the extension has it. The first message
+// of a thread an owner started sends the title lookups that waited for it.
+fn from_server(shared: Shared, to: ToServer, from: impl Read) {
     let mut input = BufReader::with_capacity(1 << 16, from);
     let mut out = io::stdout().lock();
     let mut write = |bytes: &[u8]| out.write_all(bytes).and_then(|()| out.flush()).is_ok();
     lines(&mut input, |piece| match piece {
         Piece::Whole(line) => {
-            let (ready, owners, init) = match shared.lock() {
-                Ok(state) => (state.ready, !state.clients.is_empty(), state.init.is_some()),
-                Err(_) => (true, false, false),
+            let (ready, owners, init, unlisted) = match shared.lock() {
+                Ok(state) => (state.ready, !state.clients.is_empty(), state.init.is_some(), !state.unlisted.is_empty()),
+                Err(_) => (true, false, false, false),
             };
             let ours = contains(line, MARK_QUOTED);
             let critical = owners && CRITICAL_NOTICES.iter().any(|n| contains(line, n));
@@ -753,12 +819,17 @@ fn from_server(shared: Shared, from: impl Read) {
             }
             let wanted = critical || (matched_notice && line.len() <= LOOKED);
             let answer = !ready && init && contains(line, "\"result\"");
-            let Some(message) = (ours || wanted || answer).then(|| parsed(line)).flatten() else {
+            let first = unlisted && contains(line, "\"item/completed\"") && contains(line, "\"userMessage\"");
+            let Some(message) = (ours || wanted || answer || first).then(|| parsed(line)).flatten() else {
                 return write(line);
             };
             let response = message.get("method").is_none();
             if ours && response && message["id"].as_str().is_some_and(|id| id.starts_with(MARK)) {
                 if let Ok(mut state) = shared.lock() {
+                    // Only the answer to `thread/start` carries a thread.
+                    if let Some(thread) = message["result"]["thread"]["id"].as_str() {
+                        state.unlisted.push(Unlisted { thread: thread.to_owned(), lookups: Vec::new() });
+                    }
                     tell(&mut state, &json!({ "server": message }));
                 }
                 return true;
@@ -771,6 +842,12 @@ fn from_server(shared: Shared, from: impl Read) {
                 if answer && response && message.get("result").is_some() && state.init.as_ref() == message.get("id") {
                     state.ready = true;
                     tell(&mut state, &json!({ "relay": { "ready": true } }));
+                }
+                let lookups = if first { state.listed(&message) } else { Vec::new() };
+                if !lookups.is_empty() {
+                    // Not from here: the server may be waiting for this thread to read.
+                    let to = to.clone();
+                    thread::spawn(move || lookups.iter().all(|line| send_line(&to, line)));
                 }
             }
             went
@@ -994,9 +1071,9 @@ fn relay(real: &Path, args: &[OsString]) -> ExitCode {
     }
     let (done, passed) = mpsc::channel();
     {
-        let shared = shared.clone();
+        let (shared, to) = (shared.clone(), to.clone());
         thread::spawn(move || {
-            from_server(shared, from);
+            from_server(shared, to, from);
             let _ = done.send(());
         });
     }
