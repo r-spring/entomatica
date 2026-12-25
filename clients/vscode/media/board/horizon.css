@@ -1,0 +1,129 @@
+/*
+ * Long Horizon (experimental) MetaLord-style workspace toggle pill and solid status/algorithm inspector.
+ */
+.lh-pill {
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid var(--hair2);
+  border-radius: 6px;
+  background: var(--card);
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1;
+}
+.lh-pill[hidden] { display: none; }
+.lh-pill.on { border-color: color-mix(in srgb, var(--meter-ok, #3fb950) 55%, var(--hair2)); }
+.lh-pill button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+.lh-pill button:hover { background: var(--hover); }
+.lh-pill .lh-sw { border-right: 1px solid var(--hair2); font-weight: 600; }
+.lh-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  display: inline-block;
+  flex: none;
+}
+.lh-dot.on { background: var(--meter-ok, #3fb950); }
+.lh-badge {
+  padding: 1px 5px;
+  border-radius: 10px;
+  font-size: 11px;
+  background: var(--surface2, var(--hover));
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+.lh-badge.alert {
+  background: color-mix(in srgb, var(--meter-warm, #d29922) 28%, var(--card));
+  color: var(--fg);
+}
+
+dialog.lh-inspector {
+  width: min(760px, 94vw);
+  max-height: 86vh;
+  background: var(--bg, var(--card));
+  color: var(--fg);
+  border: 1px solid var(--hair2);
+  border-radius: 8px;
+  padding: 14px 16px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  overflow: auto;
+  font-variant-numeric: tabular-nums;
+}
+dialog.lh-inspector::backdrop { background: rgba(0, 0, 0, 0.52); }
+.lh-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.lh-head h2 { margin: 0; font-size: 15px; }
+.lh-tag {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--hair2);
+  background: var(--card);
+  color: var(--muted);
+}
+.lh-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 8px;
+  margin: 10px 0 12px;
+}
+.lh-kpi {
+  background: var(--card);
+  border: 1px solid var(--hair2);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.lh-kpi .k { font-size: 11px; color: var(--muted); }
+.lh-kpi .v { font-size: 15px; font-weight: 600; margin-top: 2px; }
+.lh-sec { margin: 12px 0; }
+.lh-sec h3 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.lh-alerts { display: flex; flex-direction: column; gap: 6px; }
+.lh-alert-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--hair2);
+  border-radius: 6px;
+  background: var(--card);
+  font-size: 12px;
+}
+.lh-alert-row.warn { border-color: var(--meter-warm, #d29922); }
+.lh-alert-row.hot { border-color: var(--meter-hot, #f85149); }
+.lh-tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.lh-tbl th, .lh-tbl td {
+  text-align: left;
+  padding: 5px 7px;
+  border-bottom: 1px solid var(--hair2);
+}
+.lh-tbl th { color: var(--muted); font-weight: 600; }
+.lh-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hair2);
+}
+.lh-msg { font-size: 12px; color: var(--muted); }

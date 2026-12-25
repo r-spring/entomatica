@@ -7,7 +7,7 @@
       'board/looks/lanes.css', 'board/looks/inbox.css', 'board/looks/focus.css', 'board/looks/table.css', 'board/looks/control.css',
       'board/entomatica.css', 'board/workspaces/kit.css', 'board/workspaces/orbit.css', 'board/workspaces/tracks.css',
       'board/workspaces/edition.css', 'board/workspaces/deck.css', 'board/appearance.css', 'board/extra.css', 'board/accounts.css', 'board/pr.css', 'board/notifications.css',
-      'board/chat.css', 'board/goal-badge.css', 'board/profile-editor.css', 'board/plan-setup.css', 'board/speech-setup.css', 'board/runs.css', 'board/card-badges.css',
+      'board/chat.css', 'board/goal-badge.css', 'board/profile-editor.css', 'board/plan-setup.css', 'board/speech-setup.css', 'board/runs.css', 'board/card-badges.css', 'board/horizon.css',
     ],
     // Classic scripts that share one set of names. Each may use what an earlier one defines when
     // it loads, and anything at all once the page is drawing. card-terminal.js loads the vendored

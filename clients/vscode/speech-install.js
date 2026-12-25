@@ -11,10 +11,9 @@
 const cp = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
+const https = require('https');
 const os = require('os');
 const path = require('path');
-const { Readable, Transform } = require('stream');
-const { pipeline } = require('stream/promises');
 
 const MB = 1024 * 1024;
 const GB = 1024 * MB;
@@ -211,44 +210,94 @@ function needs(setup, have) {
 // ---- Installing ---------------------------------------------------------------------------------
 
 const STALLED_MS = 60000;
+const BLOCK = 4 * MB; // read and written in blocks this large, not in the few KB the network hands over
+
+// Answers with { status, body }, following redirects to https addresses only. Node's https and not its
+// fetch: on a busy computer the same file came at 40 to 80 MB a second with this and at 3 with fetch.
+function openUrl(url, signal, hops = 5) {
+  return new Promise((resolve, reject) => {
+    const { protocol, hostname } = new URL(url);
+    if (protocol !== 'https:' || !hops) return reject(new Error(`${hostname} sent the download somewhere it should not go`));
+    const lost = (error) => reject(new Error(`${hostname} could not be reached (${error.message})`));
+    https
+      .get(url, { signal, highWaterMark: BLOCK, headers: { 'user-agent': 'entomatica' } }, (response) => {
+        const { statusCode: status, headers } = response;
+        if (status < 300 || status >= 400 || !headers.location) return resolve({ status, body: response });
+        response.resume();
+        return resolve(openUrl(new URL(headers.location, url).href, signal, hops - 1));
+      })
+      .on('error', lost);
+    return undefined;
+  });
+}
 
 // One file, hashed as it arrives, under another name until it is whole and matches.
-async function download(entry, to, { signal, onBytes = () => {}, fetch = globalThis.fetch }) {
+async function download(entry, to, { signal, onBytes = () => {}, open = openUrl }) {
   const part = `${to}.${process.pid}.part`, from = new URL(entry.url).hostname;
   await fs.promises.mkdir(path.dirname(to), { recursive: true });
   const stalled = new AbortController();
-  let timer;
+  let timer, file;
   const alive = () => {
     clearTimeout(timer);
     timer = setTimeout(() => stalled.abort(), STALLED_MS);
   };
   try {
     alive();
-    const response = await fetch(entry.url, { signal: AbortSignal.any([signal, stalled.signal]) });
-    if (!response.ok || !response.body) throw new Error(`${from} answered ${response.status} for ${fileOf(entry)}`);
+    file = await fs.promises.open(part, 'w'); // before asking, so that nothing waits between the answer and reading it
+    const { status, body } = await open(entry.url, AbortSignal.any([signal, stalled.signal]));
+    if (status !== 200) {
+      if (body && body.destroy) body.destroy();
+      throw new Error(`${from} answered ${status} for ${fileOf(entry)}`);
+    }
     const hash = crypto.createHash('sha256');
-    let got = 0;
-    const count = new Transform({
-      transform(chunk, _encoding, done) {
-        got += chunk.length;
-        if (got > entry.size) return done(new Error(`${fileOf(entry)} from ${from} is larger than it should be`));
-        alive();
-        hash.update(chunk);
-        onBytes(got);
-        done(null, chunk);
-      },
-    });
-    await pipeline(Readable.fromWeb(response.body), count, fs.createWriteStream(part), { signal: AbortSignal.any([signal, stalled.signal]) });
+    let got = 0, held = [], bytes = 0;
+    const write = async () => {
+      const block = Buffer.concat(held, bytes);
+      held = [];
+      bytes = 0;
+      hash.update(block);
+      await file.appendFile(block);
+    };
+    for await (const chunk of body) {
+      got += chunk.length;
+      if (got > entry.size) throw new Error(`${fileOf(entry)} from ${from} is larger than it should be`);
+      alive();
+      held.push(chunk);
+      bytes += chunk.length;
+      if (bytes >= BLOCK) await write();
+      onBytes(got);
+    }
+    await write();
+    await file.close();
+    file = undefined;
     if (got !== entry.size || hash.digest('hex') !== entry.sha256) throw new Error(`${fileOf(entry)} from ${from} is not the file expected, so it was thrown away`);
     await fs.promises.rename(part, to);
   } catch (error) {
     if (signal.aborted) throw Object.assign(new Error('Cancelled'), { name: 'AbortError' });
     if (stalled.signal.aborted) throw new Error(`${from} stopped sending. Check the connection and try again`);
-    // fetch says only "fetch failed"; its cause says why.
-    throw error.cause && error.cause.message ? new Error(`${from} could not be reached (${error.cause.message})`) : error;
+    throw error.code === 'ECONNRESET' ? new Error(`${from} closed the connection. Try again`) : error;
   } finally {
     clearTimeout(timer);
+    if (file) await file.close().catch(() => {});
     await fs.promises.rm(part, { force: true }).catch(() => {});
+  }
+}
+
+// What an install left half done when its window was closed: up to a gigabyte nothing would ever use.
+// The number in the name is the process that was writing it.
+async function clearHalfDone(folder) {
+  const running = (pid) => {
+    try {
+      return process.kill(pid, 0);
+    } catch (error) {
+      return error.code !== 'ESRCH';
+    }
+  };
+  for (const inner of ['downloads', 'models', 'programs']) {
+    for (const name of await fs.promises.readdir(path.join(folder, inner)).catch(() => [])) {
+      const [, pid] = /\.(\d+)\.(?:part|new)$/.exec(name) || [];
+      if (pid && !running(Number(pid))) await fs.promises.rm(path.join(folder, inner, name), { recursive: true, force: true }).catch(() => {});
+    }
   }
 }
 
@@ -286,8 +335,9 @@ async function unpack(id, archive, folder, { signal, run, env = process.env }) {
 // Downloads what a setup lacks into a folder and answers with Dictate's settings for it. A setup may
 // have only a program, for a model of your own (`ownModel`, { path, provider }). onProgress({ what, got,
 // total }) counts bytes over every file. Cancelling leaves what was already whole and checked.
-async function install(setup, { folder, signal, onProgress = () => {}, fetch, run = runProgram, where, ownModel, system }) {
+async function install(setup, { folder, signal, onProgress = () => {}, open, run = runProgram, where, ownModel, system }) {
   if (typeof folder !== 'string' || !path.isAbsolute(folder)) throw new Error('The folder must be a full path');
+  await clearHalfDone(folder);
   const have = await installedIn(folder), need = needs(setup, have);
   const free = await freeSpace(folder);
   if (free !== undefined && free < need.room + 200 * MB) throw new Error(`There is not enough room in ${folder}: it needs ${(need.room / GB).toFixed(1)} GB and ${(free / GB).toFixed(1)} GB is free`);
@@ -304,7 +354,7 @@ async function install(setup, { folder, signal, onProgress = () => {}, fetch, ru
   if (setup.program && !have.programs.includes(setup.program)) {
     const entry = PROGRAMS[setup.program], archive = path.join(folder, 'downloads', fileOf(entry));
     try {
-      await download(entry, archive, { signal, fetch, onBytes: bytes(entry.name) });
+      await download(entry, archive, { signal, open, onBytes: bytes(entry.name) });
       before += entry.size;
       onProgress({ what: 'Unpacking the speech programs', got: before, total: need.download });
       await unpack(setup.program, archive, folder, { signal, run });
@@ -316,7 +366,7 @@ async function install(setup, { folder, signal, onProgress = () => {}, fetch, ru
   }
   if (setup.model && !have.models.includes(setup.model)) {
     const entry = MODELS[setup.model];
-    await download(entry, modelFile(folder, setup.model), { signal, fetch, onBytes: bytes(entry.name) });
+    await download(entry, modelFile(folder, setup.model), { signal, open, onBytes: bytes(entry.name) });
     await note('models', fileOf(entry));
   }
   await writeJson(pointerFile(where), { folder });

@@ -524,3 +524,93 @@ test('Deliver is renamed to Sync to main with plain-language mouseover and Board
   tip.restoreTitle(btn);
   assert.equal(btn.getAttribute('title'), 'Updated while hovered');
 });
+
+test('Model picker always stays a dropdown with fallback Claude choices and Refresh action, and Resume is immediate in cardActions', () => {
+  const cardSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'card.js'), 'utf8');
+  assert.doesNotThrow(() => new vm.Script(cardSrc, { filename: 'card.js' }));
+
+  // Card actions expose immediate Resume on main for review, failed, and done, plus Open panel on Claude tickets.
+  assert.match(cardSrc, /const label = t\.runs >= 1 \? "Resume" : "Start again";/);
+  assert.match(cardSrc, /const returnToQueue = \(\) => taskAction\(t, "Return to queue", "requeue"/);
+  assert.match(cardSrc, /if \(t\.provider === "claude" && t\.place === "panel"\) main\.push\(taskAction\(t, "Open panel", "start"/);
+  assert.match(cardSrc, /providerBox\.addEventListener\("change", \(\) => \{ modelBox\.value = ""; effortBox\.value = ""; rememberDraft\(\); syncComposer\(\); \}\);/);
+
+  // Exercise modelMenu directly in a lightweight DOM stub.
+  const menuBlock = cardSrc.match(/^const OTHER_MODEL =[\s\S]*?^function modelMenu[\s\S]*?^\}/m);
+  assert.ok(menuBlock, 'modelMenu block found');
+  const makeSelect = () => {
+    const listeners = {};
+    const sel = {
+      tagName: 'SELECT',
+      hidden: false,
+      value: '',
+      options: [],
+      dataset: {},
+      replaceChildren(...opts) { this.options = opts; },
+      addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+      dispatchEvent(ev) { for (const fn of listeners[ev.type] || []) fn(ev); },
+    };
+    return sel;
+  };
+  const makeInput = () => {
+    const listeners = {};
+    return {
+      tagName: 'INPUT',
+      hidden: false,
+      value: '',
+      focused: false,
+      focus() { this.focused = true; },
+      addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+      dispatchEvent(ev) { for (const fn of listeners[ev.type] || []) fn(ev); },
+    };
+  };
+  const sent = [];
+  let currentProvider = 'claude';
+  const effort = makeSelect();
+  effort.options = [{ value: '', textContent: 'Effort · its default' }];
+  const input = makeInput();
+  const ctx = vm.createContext({
+    state: { models: { claude: { at: 0, choices: [] }, codex: { at: 0, choices: [] } } },
+    PROVIDER_NAMES: { claude: 'Claude', codex: 'Codex', grok: 'Grok', antigravity: 'Antigravity' },
+    EFFORT_NAMES: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'ExtraHigh', max: 'Max' },
+    handing: () => true,
+    shortAge: () => 'now',
+    setText: (node, text) => { node.textContent = text; },
+    send: (type, extra) => sent.push({ type, ...extra }),
+    choose: () => makeSelect(),
+    fillSelect: (box, items) => { box.options = items.map(([value, textContent]) => ({ value, textContent })); return box; },
+    el: (tag, props = {}, ...kids) => ({ tag, ...props, kids }),
+    button: (label, onclick) => ({ tag: 'button', label, onclick }),
+    Event: function Event(type) { this.type = type; },
+  });
+  const modelMenu = vm.runInContext(`${menuBlock[0]}\nmodelMenu;`, ctx, { filename: 'model-menu.js' });
+  const menu = modelMenu(() => currentProvider, input, effort);
+  menu.sync();
+
+  // Even before Claude models are synced, dropdown stays visible (never bare text input) with standard Claude models + Fetch + Custom.
+  assert.equal(menu.pick.hidden, false);
+  assert.equal(input.hidden, true);
+  assert.ok(menu.pick.options.some((o) => o.value === 'opus'));
+  assert.ok(menu.pick.options.some((o) => o.value === 'fable'));
+  assert.ok(menu.pick.options.some((o) => o.value === '\u0001sync'));
+  assert.ok(menu.pick.options.some((o) => o.value === '\u0001other'));
+
+  // Picking Fetch models sends modelsSync without losing current selection.
+  menu.pick.value = '\u0001sync';
+  menu.pick.dispatchEvent({ type: 'change' });
+  assert.deepEqual(sent.at(-1), { type: 'modelsSync', provider: 'claude' });
+  assert.equal(menu.pick.value, '');
+
+  // Switching to unsynced Codex STILL renders the dropdown (not a bare type-in box).
+  currentProvider = 'codex';
+  menu.sync();
+  assert.equal(menu.pick.hidden, false);
+  assert.equal(input.hidden, true);
+  assert.ok(menu.pick.options.some((o) => o.value === '\u0001sync'));
+
+  // Picking Custom model ID reveals the text box.
+  menu.pick.value = '\u0001other';
+  menu.pick.dispatchEvent({ type: 'change' });
+  assert.equal(input.hidden, false);
+  assert.equal(input.focused, true);
+});

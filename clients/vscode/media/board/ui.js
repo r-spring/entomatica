@@ -284,7 +284,7 @@ function summaryTile(m, { tree = null } = {}) {
     // A delivery to the project folder that was refused says so on the tile (card.js).
     deliveryWarning(m.t),
     el("div", { className: "t-m" }, treeRootBadge(tree), agentTag(m.t, "short"), ...titledChips(m.chips)),
-    actionRow([eaPeekButton(m, false), ...m.main], [], m.stop, m.more));
+    actionRow(eaCardButtons(m), [], m.stop, m.more));
   return applyTreeAttrs(tile, tree);
 }
 function summaryRow(m, { narrow = false, kid = false, tree = null } = {}) {

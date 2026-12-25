@@ -1,6 +1,6 @@
 'use strict';
 // Dictate's setup: what it recommends, its downloads, and a program of your own. Downloads come from a
-// stand-in for fetch and are unpacked by a stand-in for tar, so nothing here uses the network, a
+// stand-in for the network and are unpacked by a stand-in for tar, so nothing here uses the network, a
 // microphone or a speech program. The program of your own is Node, on throwaway files.
 const test = require('node:test');
 const assert = require('node:assert');
@@ -54,27 +54,27 @@ function smallFiles(t) {
   small(installer.MODELS['whisper-base-en'], 'the whisper model');
   t.after(() => was.forEach(([entry, before]) => Object.assign(entry, before)));
   const asked = [];
-  const fetch = async (url) => {
+  const open = async (url) => {
     asked.push(url);
-    return new Response(files[url]);
+    return { status: 200, body: (async function* () { yield files[url].subarray(0, 5); yield files[url].subarray(5); })() };
   };
   const run = async (_tar, args) => {
     const inner = path.join(args[args.indexOf('-C') + 1], 'Release');
     fs.mkdirSync(inner, { recursive: true });
     for (const name of ['whisper-cli.exe', 'parakeet-cli.exe']) fs.writeFileSync(path.join(inner, name), 'program');
   };
-  return { files, asked, fetch, run };
+  return { files, asked, open, run };
 }
 const every = (folder) => (fs.existsSync(folder) ? fs.readdirSync(folder, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => e.name).sort() : []);
 
 test('installing downloads what is missing, checks it, and is found by another profile', async (t) => {
-  const { asked, fetch, run } = smallFiles(t);
+  const { asked, open, run } = smallFiles(t);
   const where = { platform: 'win32', env: { LOCALAPPDATA: path.join(scratch, 'local') } };
   const folder = path.join(scratch, 'my speech'), signal = new AbortController().signal;
   const setup = installer.setupsFor(pc()).find((s) => s.id === 'parakeet-processor');
   assert.equal(await installer.knownFolder(where), path.join(scratch, 'local', 'Entomatica', 'speech'));
   const seen = [];
-  const values = await installer.install(setup, { folder, signal, fetch, run, where, system: pc(), onProgress: (p) => seen.push(p) });
+  const values = await installer.install(setup, { folder, signal, open, run, where, system: pc(), onProgress: (p) => seen.push(p) });
   assert.equal(values.provider, 'parakeet');
   assert.equal(values.parakeetUseGpu, false);
   assert.equal(values.parakeetThreads, 8);
@@ -85,30 +85,40 @@ test('installing downloads what is missing, checks it, and is found by another p
 
   assert.equal(await installer.knownFolder(where), folder, 'another profile is offered the same folder');
   assert.equal(installer.needs(setup, await installer.installedIn(folder)).download, 0);
-  await installer.install(setup, { folder, signal, fetch, run, where, system: pc() });
+  await installer.install(setup, { folder, signal, open, run, where, system: pc() });
   assert.equal(asked.length, 2, 'nothing is downloaded again');
   const whisper = installer.setupsFor(pc()).find((s) => s.id === 'whisper-processor');
   assert.equal(installer.needs(whisper, await installer.installedIn(folder)).files.length, 1, 'only its model is missing');
 });
 
 test('a file that is not the one expected is thrown away, and Cancel leaves nothing half done', async (t) => {
-  const { files, fetch, run } = smallFiles(t);
+  const { files, open, run } = smallFiles(t);
   const where = { platform: 'win32', env: { LOCALAPPDATA: path.join(scratch, 'local-2') } };
   const setup = installer.setupsFor(pc()).find((s) => s.id === 'whisper-processor');
   const bad = path.join(scratch, 'bad'), entry = installer.MODELS['whisper-base-en'];
   const real = files[entry.url];
   files[entry.url] = Buffer.from('x'.repeat(real.length));
-  await assert.rejects(installer.install(setup, { folder: bad, signal: new AbortController().signal, fetch, run, where }), /not the file expected/);
+  await assert.rejects(installer.install(setup, { folder: bad, signal: new AbortController().signal, open, run, where }), /not the file expected/);
   assert.deepEqual(every(bad), ['entomatica-speech.json', 'parakeet-cli.exe', 'whisper-cli.exe'], 'the programs, whole and checked, are kept');
   assert.deepEqual((await installer.installedIn(bad)).models, []);
 
   const stop = new AbortController(), cancelled = path.join(scratch, 'cancelled');
-  const slow = async (_url, { signal }) => new Response(new ReadableStream({
-    start: (c) => { c.enqueue(new Uint8Array(3)); signal.addEventListener('abort', () => c.error(signal.reason)); },
-  }));
-  setTimeout(() => stop.abort(), 100);
-  await assert.rejects(installer.install(setup, { folder: cancelled, signal: stop.signal, fetch: slow, run, where }), /Cancelled/);
+  const slow = async (_url, signal) => ({ status: 200, body: (async function* () {
+    yield Buffer.from('the');
+    await new Promise((_, fail) => {
+      signal.addEventListener('abort', () => fail(signal.reason));
+      stop.abort(); // the press on Cancel, once some of it has arrived
+    });
+  })() });
+  await assert.rejects(installer.install(setup, { folder: cancelled, signal: stop.signal, open: slow, run, where }), /Cancelled/);
   assert.deepEqual(every(cancelled), []);
+  // What a closed window left is cleared by the next install; another window's download is not touched.
+  const models = path.join(cancelled, 'models'), gone = require('node:child_process').spawnSync(process.execPath, ['-e', '']).pid;
+  fs.mkdirSync(models, { recursive: true });
+  for (const pid of [gone, process.ppid]) fs.writeFileSync(path.join(models, `a.bin.${pid}.part`), 'half');
+  const missing = async () => ({ status: 404, body: null });
+  await assert.rejects(installer.install(setup, { folder: cancelled, signal: new AbortController().signal, open: missing, run, where }), /answered 404/);
+  assert.deepEqual(every(cancelled), [`a.bin.${process.ppid}.part`]);
 });
 
 // The setup screen's editor half, with a stand-in for the sidebar.

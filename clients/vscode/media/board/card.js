@@ -433,10 +433,24 @@ function cardStopButton(t) {
   b.classList.add("danger");
   return b;
 }
+// Whether Show can bring a task's session forward from this window: its terminal is open here, the
+// command keeps it running, or its conversation is in a panel. Focus, Focus terminal and Open panel
+// are offered by this rule, and a click on a card goes by it too (activateCard, bar.js).
+const showsSession = (t) => renderOwnSet.has(t.id) || (isRunning(t) && !t.ticket && (!!t.held || (t.place === "panel" && !!t.sessionId)));
 // What can be done with a task. `main` is what a summary shows, `rest` is what the open card adds.
 function cardActions(t, full) {
   const main = [], card = [], rest = [], asks = isRunning(t) && t.attention === "asked", lead = asks ? "b-pri" : "b-sec";
-  const requeue = () => taskAction(t, "Reopen", "requeue", "Return it to Queued. Its next start resumes the same conversation.");
+  const resumeBtn = (kind = "b-sec") => {
+    const label = t.runs >= 1 ? "Resume" : "Start again";
+    const tip = !state.trusted ? "This board is not trusted on this computer yet"
+      : !freeSlot() ? `All ${state.limit} slots are in use`
+      : t.runs >= 1 ? `Resume this conversation right now in ${placeWords(t)}.`
+      : `Start this task right now in ${placeWords(t)}.`;
+    const b = taskAction(t, label, "resume", tip, kind);
+    b.disabled = !freeSlot() || !state.trusted;
+    return b;
+  };
+  const returnToQueue = () => taskAction(t, "Return to queue", "requeue", "Move back to Queued without starting it yet. Its next start resumes the same conversation.");
   if (t.state === "queued") {
     const start = taskAction(t, "Start", "start", startHint(t) + (scheduledNow(t) ? ". Starting it now cancels its scheduled start" : ""), "b-pri");
     start.disabled = !freeSlot() || (!state.trusted && !!t.provider) || waiting(t);
@@ -451,22 +465,23 @@ function cardActions(t, full) {
       }
     }
   } else if (isRunning(t) && t.ticket) {
-    // An Antigravity task set aside for its panel (start ID was typed in a terminal, or another
-    // window began it) is opened here by Start, which takes it as it is.
+    // A panel task set aside for its panel can be opened right here with one click.
+    if (t.provider === "claude" && t.place === "panel") main.push(taskAction(t, "Open panel", "start", "Open it in Claude’s panel in this window", "b-pri"));
     if (t.provider === "antigravity" && t.place === "panel" && agyPanels()) main.push(taskAction(t, "Start", "start", "Open it in Antigravity’s panel in this window", "b-pri"));
     if (codexPanelTask(t)) main.push(taskAction(t, "Start", "start", "Open it in Codex’s panel in this window", "b-pri"));
     if (grokPanelTask(t)) main.push(taskAction(t, "Start", "start", "Open it in Grok’s panel in this window", "b-pri"));
-    main.push(taskAction(t, "Take back", "requeue", "Return it to Queued. Nothing has started yet."));
+    main.push(taskAction(t, "Take back", "requeue", "Cancel waiting for the panel and return this task to Queued."));
   } else if (isRunning(t) && t.held) {
     main.push(taskAction(t, "Focus", "show", "Watch it and type to it. Closing that terminal leaves it running.", lead, "term"));
     rest.push(taskAction(t, "Message…", "send", "Typed in when it is waiting at its prompt, or left for it to read", "b-sec", "send"));
   } else if (isRunning(t)) {
     if (renderOwnSet.has(t.id)) main.push(taskAction(t, "Focus terminal", "show", "Type to it or stop it there", lead, "term"));
-    else if (t.place === "panel" && t.sessionId) main.push(taskAction(t, "Open panel", "show", `Show this conversation in ${panelName(t)}${agyLive(t) ? ". Board commands it runs are not fenced." : ""}`, lead));
+    else if (showsSession(t)) main.push(taskAction(t, "Open panel", "show", `Show this conversation in ${panelName(t)}${agyLive(t) ? ". Board commands it runs are not fenced." : ""}`, lead));
   } else if (t.state === "interrupted") {
     main.push(taskAction(t, "Confirm it stopped…", "resolve", "Its terminal went away. Check that the program has stopped, then confirm.", "b-pri"));
   } else if (t.state === "failed") {
-    main.push(requeue());
+    if (t.provider) { main.push(resumeBtn("b-pri")); rest.push(returnToQueue()); }
+    else main.push(returnToQueue());
     rest.push(taskAction(t, "Queue a fresh start", "requeue", "Return it to Queued and start a new conversation next time", "b-sec", undefined, { fresh: true }));
   } else if (t.state === "review") {
     if (t.isolated && finishing()) {
@@ -474,9 +489,11 @@ function cardActions(t, full) {
     } else {
       main.push(taskAction(t, "Mark done", "done", "Changes status only. Nothing is merged, deleted or published.", finishing() ? "b-sec" : "b-pri", "done"));
     }
-    main.push(requeue());
+    if (t.provider) { main.push(resumeBtn("b-sec")); rest.push(returnToQueue()); }
+    else main.push(returnToQueue());
   } else if (t.state === "done") {
-    main.push(requeue());
+    if (t.provider) { main.push(resumeBtn("b-sec")); rest.push(returnToQueue()); }
+    else main.push(returnToQueue());
   }
   // Every card sitting in the Review column gets a Finish button, including an idle running panel
   // or held session. Finish stops the card, closes its panel and kills helper processes first,
@@ -514,14 +531,6 @@ function cardActions(t, full) {
     rest.push(taskAction(t, "Switch account…", "switchSignIn", t.state === "queued" && t.runs < 1 ? "Choose the account it starts on"
       : live ? "End its session and carry it on with an account you choose, in a new conversation. You confirm first."
       : "Carry it on with an account you choose, in a new conversation. Its conversation is not copied. You confirm first, and nothing starts until you press Start."));
-  }
-  // Resume (the original app's Resume): a task whose session ended carries on in the same
-  // conversation now, as Reopen and then Start do.
-  if (t.provider && t.runs >= 1 && (t.state === "review" || t.state === "failed")) {
-    const resume = taskAction(t, "Resume", "resume", !state.trusted ? "This board is not trusted on this computer yet" : !freeSlot() ? `All ${state.limit} slots are in use`
-      : "Carry on in the same conversation now: it goes back to Queued and starts where it opens", "b-sec");
-    resume.disabled = !freeSlot() || !state.trusted;
-    card.push(resume);
   }
   if (!(isRunning(t) && t.held)) rest.push(taskAction(t, "Message…", "send", "Left for the task to read when it next runs", "b-sec", "send"));
   // Fix it (the original app's): what its failed checks said, as the command kept it, is left for
@@ -669,7 +678,9 @@ function openMenu(anchor, items, { at = null, back = anchor, label = "" } = {}) 
   openMenuEl = menu; menuOpenedAt = performance.now();
   menu.querySelector("button:enabled")?.focus();
 }
-document.addEventListener("pointerdown", (e) => { if (openMenuEl && !openMenuEl.contains(e.target)) closeMenu(); }, true);
+// A press outside an open menu closes it, and the click that follows does nothing more to the card under it.
+let menuDismissed = false;
+document.addEventListener("pointerdown", (e) => { menuDismissed = !!openMenuEl && !openMenuEl.contains(e.target); if (menuDismissed) closeMenu(); }, true);
 window.addEventListener("blur", closeMenu);
 // A menu cannot open another, so Snooze's three choices are listed in place of its button.
 const menuRest = (t, rest) => rest.flatMap((b) => (b.dataset.cardAction === "snooze" ? snoozeItems(t) : [b]));
@@ -857,7 +868,7 @@ function nowBlocks(t) {
     ? "Nothing has started yet. Start opens it in Antigravity’s panel in this window, within two minutes of being set aside. Take it back to return it to Queued."
     : codexPanelTask(t) ? "Nothing has started yet. Start opens it in Codex’s panel in this window, within two minutes of being set aside. Take it back to return it to Queued."
     : grokPanelTask(t) ? "Nothing has started yet. Start opens it in Grok’s panel in this window, within two minutes of being set aside. Take it back to return it to Queued."
-    : "Nothing has started yet. The panel picks it up when it opens a conversation. Take it back to return it to Queued." }));
+    : "Waiting for Claude’s panel to open it. Click Open panel to launch it in this window, or Take back to cancel and return it to Queued." }));
   // Whether Codex's panel in this window can take it, for a Codex panel task not yet done.
   if (codexPanelTask(t) && t.state !== "done") blocks.push(codexConnectionView());
   // The same for a Grok task in Grok's panel (F131).
@@ -1445,22 +1456,35 @@ function askRun(t, det) {
 // ---- Model menus -----------------------------------------------------------------------------
 // With a 0.5.0 command, each agent's models as its own program listed them (`entomatica models`),
 // by name, with the id each runs (the idea of F88 and F123 in the original app's list; written here
-// for this board). The text box stays what the form sends: the menu writes into it, and "Another…"
-// shows it for a name the list does not have. The effort menu offers the efforts the model picked
-// names, else what it always offered. Nothing is listed until the person clicks to, and the editor
-// asks first, since listing starts that agent's own program.
+// for this board). Always renders a `<select>` dropdown for any chosen agent (never collapsing to a
+// bare text-input box unless the user explicitly picks "Custom model ID…"). Synced choices win;
+// before Claude's list has been fetched, its four standard families are offered right away and a
+// direct "Fetch models…" option sits right inside the dropdown. Nothing is listed until the person
+// clicks to, and the editor asks first, since listing starts that agent's own program. Where an
+// empty model is not the provider's default, `ownDefault` says what it is: { label, tip, is(choice) } (refine.js).
 const OTHER_MODEL = "\u0001other";
+const SYNC_MODELS = "\u0001sync";
+const FALLBACK_MODEL_CHOICES = {
+  claude: [
+    { value: "opus", id: "opus", label: "Opus", efforts: ["low", "medium", "high", "xhigh", "max"] },
+    { value: "sonnet", id: "sonnet", label: "Sonnet", efforts: ["low", "medium", "high", "xhigh", "max"] },
+    { value: "haiku", id: "haiku", label: "Haiku", efforts: ["low", "medium", "high"] },
+    { value: "fable", id: "fable", label: "Fable", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  ],
+};
 const liveModelMenus = new Set();
 const listedModels = (provider) => (handing() && state.models && PROVIDER_NAMES[provider] ? state.models[provider] || { at: 0, choices: [] } : null);
-function modelMenu(providerOf, input, effort, keepEffort = "") {
+function modelMenu(providerOf, input, effort, keepEffort = "", ownDefault = null) {
   const pick = choose("Model", [], "Choose which AI model this agent uses. Leave on default to use the provider’s own default model.");
   pick.hidden = true;
-  const note = el("span", {}), ask = Object.assign(button("", () => send("modelsSync", { provider: providerOf() })), { className: "link" });
-  const line = el("p", { className: "muted cmp-models", hidden: true }, note, " ", ask);
+  const note = el("span", {});
+  const ask = Object.assign(button("", () => send("modelsSync", { provider: providerOf() })), { className: "link" });
+  const askAll = Object.assign(button("", () => send("modelsSync", { provider: "all" })), { className: "link" });
+  const line = el("p", { className: "muted cmp-models", hidden: true }, note, " ", ask, " · ", askAll);
   const base = [...effort.options].map((o) => [o.value, o.textContent]);
-  let other = false, sig = "";
+  let other = false, sig = "", lastProvider = "";
   function fillEfforts(choices, value) {
-    const chosen = choices.find((c) => c.value === value) || (!value ? choices.find((c) => c.default) : null);
+    const chosen = choices.find((c) => c.value === value || c.id === value) || (!value ? choices.find(ownDefault ? ownDefault().is : (c) => c.default) : null);
     const items = chosen?.efforts?.length ? [base[0], ...chosen.efforts.map((e) => [e, EFFORT_NAMES[e] || e])] : base.slice();
     // A task's own effort stays a choice, so that saving it changes nothing it was not asked to.
     if (keepEffort && !items.some(([v]) => v === keepEffort)) items.push([keepEffort, `${EFFORT_NAMES[keepEffort] || keepEffort} · as it is`]);
@@ -1474,28 +1498,48 @@ function modelMenu(providerOf, input, effort, keepEffort = "") {
   }
   function sync() {
     const provider = providerOf(), list = listedModels(provider), value = input.value.trim();
-    const key = JSON.stringify([provider, list, value, other]);
+    if (provider !== lastProvider) { lastProvider = provider; other = false; }
+    const def = PROVIDER_NAMES[provider] && ownDefault ? ownDefault() : null;
+    const key = JSON.stringify([provider, list, value, other, handing(), def ? [def.label, def.tip] : null]);
     if (key === sig) return;
     sig = key;
-    const choices = list ? list.choices.filter((c) => c && typeof c.value === "string") : [];
+    if (!PROVIDER_NAMES[provider]) {
+      line.hidden = true; pick.hidden = true; input.hidden = false; fillEfforts([], value); return;
+    }
+    const synced = list ? list.choices.filter((c) => c && typeof c.value === "string") : [];
+    const choices = synced.length ? synced : (FALLBACK_MODEL_CHOICES[provider] || []);
+    const name = PROVIDER_NAMES[provider];
     line.hidden = !list;
     if (list) {
-      const name = PROVIDER_NAMES[provider], age = list.at ? shortAge(list.at * 1000) : "";
-      setText(note, !choices.length ? "Its models are not listed yet." : age ? `Listed ${age === "now" ? "just now" : age + " ago"}.` : "Listed by the command.");
-      setText(ask, choices.length ? "List again" : "List its models");
+      const age = list.at ? shortAge(list.at * 1000) : "";
+      setText(note, !synced.length ? "Exact models not fetched yet." : age ? `Listed ${age === "now" ? "just now" : age + " ago"}.` : "Listed by the command.");
+      setText(ask, synced.length ? "Refresh" : `Fetch ${name} models`);
       ask.title = `Ask ${name}’s own program which models it has. It starts for a few seconds, sends no prompt and calls no model. You confirm first.`;
+      setText(askAll, synced.length ? "Refresh all" : "Fetch all");
+      askAll.title = "Ask every installed agent which models it has (Claude, Codex, Grok, Antigravity). Sends no prompt and calls no model. You confirm first.";
     }
-    if (!choices.length) { pick.hidden = true; input.hidden = false; fillEfforts([], value); return; }
-    const known = choices.some((c) => c.value === value), kept = value && !known && !other;
-    fillSelect(pick, [["", "The provider’s default", false, "Whatever its own program starts with"],
-      ...choices.map((c) => [c.value, c.label + (c.default ? " · the provider’s default" : "") + (c.hidden ? " · hidden by the provider" : ""), false, `Runs ${c.id || c.value}`]),
-      ...(kept ? [[value, `${value} · as it is`, false, "Not in the list. It is passed on as it is."]] : []),
-      [OTHER_MODEL, "Another…", false, "Type a model name the list does not have"]]);
-    pick.value = other ? OTHER_MODEL : value;
+    const matched = choices.find((c) => c.value === value || c.id === value);
+    const selectVal = matched ? matched.value : value;
+    const kept = value && !matched && !other;
+    const items = [
+      def ? ["", def.label, false, def.tip] : ["", "Model · provider’s default", false, "Use whatever model this agent starts with by default"],
+      ...choices.map((c) => [c.value, c.label + (c.default ? " · default" : "") + (c.hidden ? " · hidden" : ""), false, `Runs ${c.id || c.value}`]),
+      ...(kept ? [[value, `${value} · custom`, false, "Not in the fetched list. Passed to the agent as entered."]] : []),
+      ...(handing() ? [[SYNC_MODELS, synced.length ? "↻ Refresh models…" : `↻ Fetch ${name} models…`, false, `Ask ${name}’s own program which models it has (sends no prompt, calls no model)`]] : []),
+      [OTHER_MODEL, "Custom model ID…", false, "Type a model ID that is not in this list"],
+    ];
+    fillSelect(pick, items);
+    pick.value = other ? OTHER_MODEL : selectVal;
     pick.hidden = false; input.hidden = !other;
-    fillEfforts(choices, value);
+    fillEfforts(choices, selectVal);
   }
   pick.addEventListener("change", () => {
+    if (pick.value === SYNC_MODELS) {
+      const prev = other ? OTHER_MODEL : input.value.trim();
+      pick.value = [...pick.options].some((o) => o.value === prev) ? prev : "";
+      send("modelsSync", { provider: providerOf() });
+      return;
+    }
     other = pick.value === OTHER_MODEL;
     if (!other) input.value = pick.value;
     sync();
@@ -1844,7 +1888,7 @@ function paintPromptNote() {
   promptNote.replaceChildren(
     el("span", { textContent: b.parts.length ? `${b.name} prompt written from your words, with:` : `${b.name} prompt written from your words. Nothing else was added.` }),
     ...b.parts.map((p) => chipEl(p.guess ? `${p.label} · found by words` : p.label, p.guess ? "warn" : "", p.guess ? "Found by matching words. It may not bear on this." : "Named in your words")),
-    guessed ? el("span", { textContent: guessed === b.parts.length ? "These were found by matching words and may not bear on it." : "Those marked were found by matching words and may not bear on it." }) : null);
+    ...(guessed ? [el("span", { textContent: guessed === b.parts.length ? "These were found by matching words and may not bear on it." : "Those marked were found by matching words and may not bear on it." })] : []));
 }
 promptBox.addEventListener("input", paintPromptNote);
 // A draft this view kept from before is offered to the other view at once (F229).
@@ -2118,7 +2162,9 @@ function composeSubtask(t) { parentId = t.id; openComposer(); }
 for (const box of [titleBox, promptBox, modelBox, afterBox, checksBox]) box.addEventListener("input", () => { rememberDraft(); syncComposer(); });
 // The person's own pick of a sign-in is remembered for its provider, and the note of a pick made for them goes.
 accountBox.addEventListener("change", () => { accountSwap = ""; draft.account = accountBox.value; if (usageOn() && providerBox.value) saveBoardPref("account." + providerBox.value, accountBox.value); });
-for (const box of [providerBox, effortBox, permissionBox, placeBox, accountBox, worktreeBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
+// Switching agents clears any model/effort carried from the previous agent.
+providerBox.addEventListener("change", () => { modelBox.value = ""; effortBox.value = ""; rememberDraft(); syncComposer(); });
+for (const box of [effortBox, permissionBox, placeBox, accountBox, worktreeBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
 taskForm.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !taskButton.disabled) { e.preventDefault(); submitTask(true); } });
 
 // Text the editor sends for the prompt box: a handoff doc's prompt (Load handoff), or the line that
@@ -2281,7 +2327,7 @@ function openTaskEditor(t) {
     grokNote.hidden = !shown;
     grokNote.replaceChildren(...(shown ? [grokConnectionView()].filter(Boolean) : []));
   };
-  provider.addEventListener("change", () => { menu.sync(); paintAccount(true); placeChoices(); paintSignIn(); paintGrok(); });
+  provider.addEventListener("change", () => { model.value = ""; effort.value = ""; menu.sync(); paintAccount(true); placeChoices(); paintSignIn(); paintGrok(); });
   place.addEventListener("change", () => { paintSignIn(); paintGrok(); });
   paintSignIn(); paintGrok();
   // What it waits for, and its checks. Its checks are known once its card has been open, and they

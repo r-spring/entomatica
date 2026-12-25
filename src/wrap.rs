@@ -9,7 +9,12 @@
 //! written after the extension's opening line) follows `wrapper/
 //! entomatical-claude.js` from r-spring/entomatical `development/entomatica` at 1a7e7f0 (GNU GPL
 //! version 3, by its LICENSE file).
-//! Changed: rewritten in Rust without rewriting the session's output (the original was a Node script).
+//! Changed: rewritten in Rust without rewriting the session's output (the original was a Node script);
+//! forwards `--model` and `--effort` on the CLI (replacing extension defaults so e.g. `--effort max`
+//! is respected by Claude Code) and adopts a known task's `--resume <session>` on a trusted board even
+//! after a panel ticket expires or when resumed directly from the panel; and marks the first prompt
+//! as the extension marks a typed one, so that the panel titles its own tab (the original read the
+//! title from the transcript and told the panel of it).
 use crate::board::{Board, Claim, Step, Task};
 use crate::session::{checkout, plain};
 use crate::{ending, home, provider};
@@ -67,15 +72,22 @@ fn adopt(args: &[OsString]) -> Result<Option<Adopted>> {
         return Ok(None);
     }
     let resumed = option(args, "--resume");
-    let Some((id, key)) = db.waiting("claude", resumed)? else {
+    let claim = if let Some((id, key)) = db.waiting("claude", resumed)? {
+        // The key is kept in the user's own folder, so a ticket that arrived inside a repository
+        // opens nothing.
+        if !home::key_take(&key, &db, id)? {
+            return Ok(None);
+        }
+        db.take(id, &key)?
+    } else if let Some(session_id) = resumed {
+        let Some(claim) = db.adopt_resumed("claude", session_id)? else {
+            return Ok(None);
+        };
+        claim
+    } else {
         return Ok(None);
     };
-    // The key is kept in the user's own folder, so a ticket that arrived inside a repository
-    // opens nothing.
-    if !home::key_take(&key, &db, id)? {
-        return Ok(None);
-    }
-    let claim = db.take(id, &key)?;
+    let id = claim.id;
     // From here the task is this process's. Whatever stops the start is recorded on the task, so
     // that it is shown as failed and not as a session that went missing.
     let ready = (|| -> Result<(Task, PathBuf, Option<String>)> {
@@ -260,40 +272,81 @@ fn pass_through(real: &OsStr, args: &[OsString]) -> ExitCode {
 
 // The arguments for an adopted session: the extension's own, with the task's settings added.
 fn arguments(args: &[OsString], adopted: &Adopted) -> Result<Vec<OsString>> {
-    let mut out: Vec<OsString> = Vec::with_capacity(args.len() + 6);
+    let (settings_path, resolved_model) = provider::claude_panel_settings(&adopted.db, &adopted.task)?;
+    arguments_with(args, adopted, settings_path, resolved_model)
+}
+
+fn arguments_with(
+    args: &[OsString],
+    adopted: &Adopted,
+    settings_path: PathBuf,
+    resolved_model: Option<String>,
+) -> Result<Vec<OsString>> {
+    let mut out: Vec<OsString> = Vec::with_capacity(args.len() + 10);
     let allowed = args
         .iter()
         .any(|a| a == "--allow-dangerously-skip-permissions");
     // Asking for no checks at all needs the editor's own setting to allow it as well.
     let mode = provider::claude_permission(&adopted.task.permission)?
         .filter(|mode| *mode != "bypassPermissions" || allowed);
+    let effort = (!adopted.task.effort.is_empty()).then_some(adopted.task.effort.as_str());
     let mut skip = false;
-    let mut replaced = false;
+    let mut replaced_mode = false;
+    let mut replaced_model = false;
+    let mut replaced_effort = false;
     for arg in args {
         if skip {
             skip = false;
             continue;
         }
-        match (mode, arg.to_str()) {
-            (Some(mode), Some("--permission-mode")) => {
+        match (mode, resolved_model.as_deref(), effort, arg.to_str()) {
+            (Some(mode), _, _, Some("--permission-mode")) => {
                 out.push("--permission-mode".into());
                 out.push(mode.into());
                 skip = true;
-                replaced = true;
+                replaced_mode = true;
             }
-            (Some(mode), Some(text)) if text.starts_with("--permission-mode=") => {
+            (Some(mode), _, _, Some(text)) if text.starts_with("--permission-mode=") => {
                 out.push(format!("--permission-mode={mode}").into());
-                replaced = true;
+                replaced_mode = true;
+            }
+            (_, Some(model), _, Some("--model")) => {
+                out.push("--model".into());
+                out.push(model.into());
+                skip = true;
+                replaced_model = true;
+            }
+            (_, Some(model), _, Some(text)) if text.starts_with("--model=") => {
+                out.push(format!("--model={model}").into());
+                replaced_model = true;
+            }
+            (_, _, Some(effort), Some("--effort")) => {
+                out.push("--effort".into());
+                out.push(effort.into());
+                skip = true;
+                replaced_effort = true;
+            }
+            (_, _, Some(effort), Some(text)) if text.starts_with("--effort=") => {
+                out.push(format!("--effort={effort}").into());
+                replaced_effort = true;
             }
             _ => out.push(arg.clone()),
         }
     }
-    if let (Some(mode), false) = (mode, replaced) {
+    if let (Some(mode), false) = (mode, replaced_mode) {
         out.push("--permission-mode".into());
         out.push(mode.into());
     }
+    if let (Some(model), false) = (resolved_model.as_deref(), replaced_model) {
+        out.push("--model".into());
+        out.push(model.into());
+    }
+    if let (Some(effort), false) = (effort, replaced_effort) {
+        out.push("--effort".into());
+        out.push(effort.into());
+    }
     out.push("--settings".into());
-    out.push(provider::claude_settings(&adopted.db, &adopted.task, true)?.into());
+    out.push(settings_path.into());
     // As in a terminal: only a title someone typed names a new conversation.
     if adopted.task.named && option(args, "--resume").is_none() && option(args, "--name").is_none() {
         out.push("--name".into());
@@ -341,13 +394,16 @@ fn adopted_run(real: &OsStr, args: &[OsString], adopted: Adopted) -> Result<Exit
         return Ok(code(status));
     };
     // The first prompt goes in right after the extension's own opening line, as one ordinary
-    // user message, so that it arrives once the session is set up.
+    // user message, so that it arrives once the session is set up. It carries the mark the
+    // extension puts on a prompt typed in its own box: the panel names its tab, the way it names
+    // any conversation's, only from a prompt that has it. Without it the tab stays "Claude Code".
     let mut first = adopted
         .prompt
         .as_ref()
         .map(|prompt| {
             let mut line = json!({
                 "type": "user",
+                "origin": { "kind": "human" },
                 "message": { "role": "user", "content": prompt },
             })
             .to_string()
@@ -430,5 +486,103 @@ pub fn claude() -> ExitCode {
             eprintln!("entomatica-claude: {error:#}");
             pass_through(real, args)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::Fields;
+
+    #[test]
+    fn arguments_replace_model_effort_and_permission_mode_and_adopt_resumed_without_ticket() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home_dir = root.join("home");
+        let project = root.join("repo");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let prev_home = env::var_os("ENTOMATICA_HOME");
+        env::set_var("ENTOMATICA_HOME", &home_dir);
+
+        let res = (|| -> Result<()> {
+            Board::init(&project, 2)?;
+            let mut db = Board::open(&project)?;
+            let id = db.add(
+                Some("Resume panel test"),
+                true,
+                false,
+                &Fields {
+                    provider: Some("claude".to_owned()),
+                    model: Some("claude-opus-5-6".to_owned()),
+                    effort: Some("max".to_owned()),
+                    permission: Some("edits".to_owned()),
+                    place: Some("panel".to_owned()),
+                    prompt: Some("Go".to_owned()),
+                    ..Fields::default()
+                },
+            )?;
+            let claim1 = db.claim(Some(id))?;
+            db.set_session(id, "sess-resume-42")?;
+            db.finished(&claim1, Some(0))?;
+            drop(claim1);
+            assert_eq!(db.task(id)?.state, "review");
+
+            // Even without a waiting ticket, adopting by --resume session id claims the task.
+            let claim2 = db
+                .adopt_resumed("claude", "sess-resume-42")?
+                .expect("expected review task to be adopted by session id");
+            assert_eq!(claim2.id, id);
+            assert_eq!(claim2.attempt, 2);
+            // A second resume while owned must not steal the active session.
+            assert!(db.adopt_resumed("claude", "sess-resume-42")?.is_none());
+
+            let task = db.task(id)?;
+            let adopted = Adopted {
+                db,
+                claim: claim2,
+                task,
+                cwd: project.clone(),
+                prompt: None,
+            };
+            let raw: Vec<OsString> = [
+                "--output-format",
+                "stream-json",
+                "--input-format",
+                "stream-json",
+                "--resume",
+                "sess-resume-42",
+                "--permission-mode=default",
+                "--model",
+                "claude-sonnet-4-5",
+                "--effort=medium",
+            ]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+            let built: Vec<String> = arguments_with(
+                &raw,
+                &adopted,
+                project.join("task-1.claude.json"),
+                Some("claude-opus-5-6".to_owned()),
+            )?
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+            assert!(built.iter().any(|a| a == "--permission-mode=acceptEdits"), "{built:?}");
+            assert!(built.windows(2).any(|w| w == ["--model", "claude-opus-5-6"]), "{built:?}");
+            assert!(!built.iter().any(|a| a == "claude-sonnet-4-5"), "{built:?}");
+            assert!(built.iter().any(|a| a == "--effort=max"), "{built:?}");
+            assert!(!built.iter().any(|a| a == "--effort=medium"), "{built:?}");
+            assert!(!built.iter().any(|a| a == "--name"), "resumed session should not pass --name: {built:?}");
+            Ok(())
+        })();
+
+        match prev_home {
+            Some(v) => env::set_var("ENTOMATICA_HOME", v),
+            None => env::remove_var("ENTOMATICA_HOME"),
+        }
+        res.unwrap();
     }
 }

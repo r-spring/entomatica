@@ -13,7 +13,7 @@ A board for the standalone `entomatica` command, in the sidebar or an editor tab
    - With an agent, the command starts it with the task's prompt.
    - **This terminal**: a terminal in this window. Closing it ends the session. With the command 0.14.0 or later the command then ends its program and what it started, and the task moves to Review within a few seconds (the card says **Its terminal was closed: ending its program…** meanwhile); with an older one the card says its terminal went away, and you confirm that it stopped.
    - **A terminal that keeps running**: closing the terminal or the editor leaves the session running. **Show** opens it again, **Send message** types one line into it, and **Stop** ends it after you confirm.
-   - **Claude's panel**: the task waits for the next Claude panel conversation, and the panel opens. **Take back** returns a waiting task to Queued.
+   - **Claude's panel**: the task waits for the next Claude panel conversation, and the panel opens. Claude Code titles the tab from the task's prompt, as it does for a prompt you type there, or with the title you gave the task. **Take back** returns a waiting task to Queued.
    - **Antigravity's panel** (an Antigravity task, with the command 0.13.0 or later): this window opens its conversation in Antigravity's own panel, in a tab of its own. See below.
    - **Codex's panel** (a Codex task, with the command 0.15.0 or later, once Codex's panel is connected): its conversation opens in the Codex extension's own panel in this window. See below.
 6. When the program exits, the task moves to Review. **Mark done** changes its status only. Nothing is merged, deleted or published.
@@ -61,10 +61,10 @@ With the `entomatica` command 0.8.0 or later:
 
 With the `entomatica` command 0.12.0 or later:
 
-- **Refine draft**, under the prompt box of New task, asks a model to make your draft clearer: Claude's fable at max effort, whose allowance is scarce. **Refine draft with…** lets you choose Claude or Codex, the sign-in, the model and the effort, and the board remembers the choice as Generate title with… does. The call runs in a terminal in the panel, which waits for Enter at the end; what came back shows on the form after that, in the view that asked.
+- **Refine draft**, under the prompt box of New task, asks a model to make your draft clearer: Claude's fable at max effort, whose allowance is scarce, unless you choose otherwise. The arrow on the button opens the choice: Claude or Codex, the model, the effort and the account. The board remembers it, and the form says beside the button who will be asked. The call runs in a terminal in the panel, which waits for Enter at the end; what came back shows on the form after that, in the view that asked.
 - It never changes the box by itself. A proposal has **Apply**, which puts it in the box and keeps your draft for **Restore**, and **Keep**, which drops it. It may say your draft is already clear, or ask up to three questions: each box starts with its suggested answer, and **Refine with these answers** runs a second round with the same model. When the command does not end with 0, the form says there is no proposal and its terminal says why. The draft and the answers go to a file in the extension's own storage, removed when the round ends.
 
-Select text in a task's reply, an answer or its prompt and **New task from selection** opens the form with that text quoted, as a subtask of that task. Text you select on the board, outside a box you type in, is copied to the clipboard. Triple-click an open task's title to show its session, as **Show** does. In the accounts list, each sign-in shows its provider under its name, and a Claude or Codex sign-in has a gear that opens its settings page on claude.ai or chatgpt.com in your browser.
+Select text in a task's reply, an answer or its prompt and **New task from selection** opens the form with that text quoted, as a subtask of that task. Text you select on the board, outside a box you type in, is copied to the clipboard. A click on a card brings up the terminal or panel its session runs in, and **Peek** (or P) opens the card on the board; a card with no session to show opens on the board. Set `entomatica.card.click` to `card` to have a click open the card instead. In a workspace theme a click still selects the task. Triple-click an open task's title to show its session, as **Show** does. In the accounts list, each sign-in shows its provider under its name, and a Claude or Codex sign-in has a gear that opens its settings page on claude.ai or chatgpt.com in your browser.
 
 ## A worktree task's work in the main folder while it goes on
 
@@ -158,6 +158,115 @@ Saved prompts and model lists need the `entomatica` command 0.5.0 or later. With
 - Where it goes: `%LOCALAPPDATA%\Entomatica\speech` on Windows and `~/.local/share/entomatica/speech` on Linux, or any folder you choose. Another profile finds what is there and has nothing to download. To remove it, delete that folder.
 - **My own model or program**: a Whisper or Parakeet model file is recognized by its header and runs in the official program. Any other program can be named with its arguments: `{audio}` is the recording and `{model}` your model file, and it should print the words. What such a program does with your recording is up to it.
 - **Copy my setup from Entomatical** is offered when there is one. It shows what it found, and after a yes saves it as Entomatica's own settings, changing nothing of Entomatical's.
+
+## Finishing, checks and what the board notices
+
+These need the `entomatica` command 0.4.0 or later. With an older one their controls are not shown.
+
+- **Finish** brings a worktree task's work into the project in one step. It asks first and says what it will do. **Finish** pushes nothing; **Finish and push** is a second, separate answer. It runs in a terminal of its own, which waits for Enter at the end so that you can read what it said. If it stops, the card says in which step and why, and **Leave this for the task** passes those words to the task as a message. Nothing is sent until you click.
+- **Checks** are commands that must succeed in the task's folder for its work to be accepted. Write them one a line on the New task form or under **Edit**. **Run checks** runs them in a terminal, and Finish runs them before the project changes. Nothing runs them unasked.
+- **After** on the form takes task numbers. The task then waits until those are done: its card says what it waits for, and Start stays off until then.
+- An open card of a worktree task shows **What changed** (the files on its branch with lines added and removed, and what is not committed) and how its **Checks** last went, with the end of a failed check's output.
+- An open card also shows **Prompts and answers**, newest first, a line of what its sessions used and wrote, and the session's own to-do list when it keeps one. These come from the session's hooks, so only Claude Code and Codex have them.
+- A small chip says what the board has noticed: **No word yet** (nothing from the session since it started, so look at its terminal), **Quiet** (working, and nothing reported for ten minutes), **Repeating** (the same call five times in a row) and **Usage limit**. They are only said. Nothing is answered, stopped or restarted.
+- A message with an **Open** button appears when a task needs your answer, is ready for review or failed. `entomatica.notifications` turns that off.
+- **Entomatica: Search Tasks** finds tasks by what was asked and answered. **Entomatica: Show Error Log** lists what went wrong when tasks were started, finished or checked. **Entomatica: Focus Board** (Ctrl+Alt+E) brings the board forward.
+- When a new task looks like one that is still open, a message says so after it is added. On New task it is said earlier: while you type the title and the prompt, a quiet line under the title names up to three open tasks it looks like, such as **Looks like #7 Rename the settings page (review): both name the words page, rename, settings.** It goes when the words no longer match, and it never stops you adding the task. It follows the command's own rule (`src/alike.rs`, mirrored in `media/board/alike.js`).
+
+## Layouts and themes
+
+- **Layouts.** Control Desk is the default, alongside Lanes, Inbox, Focus and Table. Orbit, Tracks, Edition and Deck are whole-page workspaces, each with **Customize**. **Entomatica: Choose Layout** sets the layout every board opens with. **Layout for this view**, at the top, changes one view only.
+- **Themes.** Harbour Auto, Dark and Light, Follow VS Code, Vivid, Soft, Color-blind safe and Monochrome. **Entomatica: Edit Appearance** opens the editor for colours, shape, fonts and motion, where you can save, import and export themes of your own.
+- The layout, the theme, saved themes and each workspace's recipe are kept by the command (`entomatica look`), so every board on this computer shares them. Pinned tasks and a workspace's lists are kept in the board they belong to.
+- A held session's screen shows on its open card, as a read-only copy. Under it, a one-line box types into the live session: Enter sends the line with Enter after it. The keys beside it press Enter, Esc, Up, Down, Tab or Ctrl+C in the session at once. The editor runs `entomatica type` for each, and keeps nothing you typed. **Show** opens the terminal itself.
+
+**Turn off**, at the bottom of the board, stops the extension from reading or showing this folder's board. Tasks are kept, and anything already running keeps running. **Turn on** brings it back.
+
+The status bar shows slots in use. The button with the preview icon above the board opens the same board in an editor tab, where there is room for the wider layouts.
+
+A board made by an older command, or copied from elsewhere, shows a notice until you run `entomatica trust` in its folder. Until then the command starts no agent from it.
+
+## Claude's panel
+
+A panel task needs the Claude Code extension and **Entomatica: Connect Claude's Panel**. After you agree, it sets `claudeCode.claudeProcessWrapper` in this profile's user settings to `entomatica-claude`, installed beside `entomatica`. Every panel conversation then starts through it, and it passes straight through unless a board task is waiting. A wrapper you had set before keeps running after it: its path is saved in `claude-inner-wrapper` in the Entomatica home folder (`ENTOMATICA_HOME`, or `~/.entomatica`). **Entomatica: Disconnect Claude's Panel** puts the setting back.
+
+## Antigravity's panel
+
+With the `entomatica` command 0.13.0 or later, an Antigravity task can open in Antigravity's own panel (the Antigravity extension, `google.google-antigravity`, in this VS Code profile). New task, Edit and the Add Task command offer **Antigravity's panel** for an Antigravity task; with an older command the sidebar says which version it needs and adds nothing.
+
+- **The first time**, before anything starts, a question says what happens: Entomatica calls Antigravity's own local server in this window to start, follow and stop the conversation; it may add the project's folder to Antigravity's list of projects; the panel's model menu, mode and approvals apply, and Entomatica sends no permission mode and approves nothing; a conversation in the panel is not fenced by the board as a terminal session is, so an `entomatica` command it runs counts as yours; and a finished task's conversation is archived in Antigravity's list unless `entomatica.antigravity.archiveWhenDone` is off. Yes is kept for this profile. Anything else leaves the task where it was and offers another place.
+- **Start**: the window checks that the extension is installed and that its server answers, runs `entomatica start ID` (not for a task already set aside for its panel, which Start takes as it is), and runs `entomatica panel ID`, which owns the task for the board while the window runs it. A new conversation is begun on the task's model and effort in the task's folder, the board records it, its tab opens (titled as Antigravity titles the conversation, once it has), and only then is the task's prompt sent. A task that carries on a conversation only shows it. A step that fails ends the attempt, says why, and offers **Change where it opens**.
+- **While it runs** the window asks Antigravity's server about the conversation every second, every 15 seconds at rest, and tells the board when it works, waits for you or ends its turn. A conversation cancelled or failed in the panel ends the attempt; one the panel no longer lists is gone.
+- **On the card**: **Open panel** brings its tab forward, or opens it again. **Stop** asks first, then the command asks this window to cancel the turn. A line typed in the card's box is sent to the conversation as your own message, from the window that opened it. A link or a file the conversation opens goes to the editor.
+- **When it is finished or marked done** its conversation is archived in Antigravity's list and its tab closes, unless `entomatica.antigravity.archiveWhenDone` is off. Nothing else in Antigravity is changed, and no change is accepted for you.
+- **When the window closes or reloads**, the board records that the window went away, and its conversation may still be running in the panel. Nothing carries on by itself: a tab is restored with a fresh sign-in token, and **Resume** on the card carries on the same conversation.
+
+## Codex's panel
+
+With the `entomatica` command 0.15.0 or later, a Codex task can open in Codex's own panel: the conversation editor of the Codex extension (`openai.chatgpt`) in this window. New task, Edit and the Add Task command offer **Codex's panel** for a Codex task, with a line under the choice that says which approval policy and sandbox the conversation starts with for the permission chosen (Ask and Plan: on-request, read-only; Edits and Auto: on-request, workspace-write; Bypass: never, danger-full-access; none: Codex's own settings), that you answer its approvals and questions in the panel, and whether Codex's panel in this window is connected. Such a task uses this window's one Codex sign-in, so no other sign-in is offered for it; one set another way is refused by the command, and the refusal is shown. With an older command none of this is offered.
+
+**Connect Codex's Panel** (in the palette and the board's menu, and asked by a start that needs it) is the only thing that changes Codex's setting, and only after you say yes to a question that names it. It checks first, and says which check failed: the Codex extension is installed in this profile, the command is 0.15.0 or later, `entomatica-codex` is installed beside `entomatica`, and the extension's own bundled `codex` is found in its folder. On your yes it:
+
+- writes the full path of the Codex extension's own bundled `codex` on the first line of `codex-program` in the Entomatica home folder (`ENTOMATICA_HOME`, or `~/.entomatica`). `entomatica-codex` runs that program;
+- keeps what `chatgpt.cliExecutable` named before, in `codex-panel-before.json` in the same folder (connecting again while it already names `entomatica-codex` keeps what was kept the first time);
+- sets `chatgpt.cliExecutable` to `entomatica-codex` (`entomatica-codex.exe` on Windows), beside `entomatica`. That setting is one for **every VS Code profile on this PC**, so Codex's panel in every window starts through `entomatica-codex` from its next start. `entomatica-codex` passes everything through unchanged and adds only what a board task asks for; it never answers an approval or a question;
+- offers **Restart extensions…**, which asks first. Codex starts through the new program only once it starts again. The window is never reloaded.
+
+While it holds, Entomatical's own Codex cards cannot use Codex's panel. Entomatical writes the setting back to its own relay when it next starts; the sidebar then says so once, changes nothing, and tasks set to open in Codex's panel wait until you connect it again. One app at a time has Codex's panel.
+
+**To undo it**, run **Disconnect Codex's Panel**. After you say yes it puts `chatgpt.cliExecutable` back to what Connect kept (or removes it when it named nothing), deletes `codex-panel-before.json`, and offers Restart extensions…. It leaves `codex-program` alone. Entomatical, if it is the app that should have Codex's panel, also writes the setting itself when it next starts.
+
+- **Connected in this window** means the setting names `entomatica-codex` and its relay has announced this window in `codex-relay/<this window's process id>.json` in the Entomatica home folder, and that relay is still running. When the setting is ours but the relay has not announced this window, the form and the card offer **Restart extensions…**; when it is not ours, **Connect…**.
+- **The first time**, before anything starts, a question says that the conversation runs in Codex's own panel with the approval policy and sandbox of the task's permission, that you answer its approvals there, and that the board gives the conversation's commands the task's identity, which has not been proved with a real Codex and may not hold after the window reloads, in which case an `entomatica` command it runs counts as yours. Yes is kept for this profile.
+- **Start**: `entomatica start ID` (not for a task already set aside), then `entomatica panel ID --window <this window's process id>`, which owns the task for the board. It makes or carries on the conversation and says where it is; the window opens it with Codex's conversation editor as a tab of its own, and only once the panel has it open does the owner send the task's prompt. The window never sends a prompt. A refusal is shown as the command worded it; one that says this window's Codex does not run through `entomatica-codex` offers Connect or Restart extensions…, and Take back.
+- **On the card**: what the board says (Working in Codex's panel, Waiting for your approval in Codex's panel, Asked you something in Codex's panel, the last answer). **Open panel** opens the conversation again. A line typed in the card's box goes to the owner, which sends it once no turn runs, and its answer is shown. **Stop** asks first, then runs `entomatica stop ID`: the owner interrupts the running turn, the task moves to Review, and nothing is committed or merged.
+- **When the window closes, reloads or restarts its extensions**, the owner ends with it: Review when no turn was running, Failed when one was cut off. Codex's own server goes with the window, so nothing keeps running. **Resume** carries the conversation on: it opens it again and sends nothing, unless the task was continued with a prompt of its own.
+
+## Long Horizon (experimental)
+
+Off by default unless you turn on `entomatica.experimental.longHorizon` (globally or per workspace in `.vscode/settings.json`). With it off, nothing shows, runs or writes, and open Long Horizon dialogs close. It integrates with the separate LongHoriZen research repository via `~/.longhorizen` and the native `entomatica horizon` subcommands (zero Python, zero automatic model calls).
+
+- **MetaLord-style On / Off toggle & inspector**, shown across Control Desk, Lanes, Inbox, Focus, Table, and workspace layouts whenever `entomatica.experimental.longHorizon` is on. Enabling the setting turns on passive workspace capture (`horizon.auto`) unless you explicitly pause it by clicking the switch. Clicking **Long Horizon** opens the solid status and algorithm inspector (`horizon-control-v1`), showing live active-task control alerts, turn-tail and retry/intervention calibration, top evidence gaps, observed model scorecards, and one-click **Backfill Completed Tasks**.
+- **Passive anonymized telemetry & outcomes**: while capture is on, task lifecycle transitions (`add`, `start`, `requeue`, `continue`, `stop`, `finish`, `merge`, `done`, `discard`, `close`, `delete`) append zero-PII `TelemetryEpisode` records to `~/.longhorizen/telemetry/<project_hash>.jsonl` and ingest anonymized metered outcome receipts in `~/.longhorizen/outcomes/` and `~/.longhorizen/research.sqlite3`, refreshing `~/.longhorizen/catalog-v1.json` in-process. Finish, Merge, and Discard offer optional **Pass / Miss** verdicts.
+- **New task test-case preview**, **Queue question**, and **Save local check** route through `entomatica horizon preview|queue|local|attach`. See `docs/long-horizon-methodology.md` for the full 5-stage algorithm and research basis.
+- **Never written**: raw prompts, titles, file paths, emails, code snippets, or secrets. Nothing leaves this computer and no session or model call is started automatically.
+
+## What it does not do
+
+- It stops a session only after you confirm, or when you turned on moving on from a usage limit. With a command older than 0.14.0, only one the command keeps running, one in Antigravity's panel or a terminal of this window: stop any other in its own terminal.
+- It never chooses the program for you, and it starts nothing from a task's title or from an earlier run.
+- It never changes a setting without asking, and never touches another profile or the original Entomatical app's folder. The one exception to "another profile" is `chatgpt.cliExecutable`, which Codex keeps for every profile: only Connect and Disconnect Codex's Panel write it, after your yes, and never at start, when a board opens, in a retry or when another app changes it.
+- It never starts a session out of sight: **Start it now** opens the task where you can watch it.
+- It runs no check and no Finish by itself, and it moves a task to another sign-in at a usage limit only when you click Move or turned `entomatica.limits.moveOn` on. It delivers a task's work to the main folder by itself only when you turned that on and the board says it is due.
+- It shows no plans or pull requests yet. The command does not report them. The strip above the board shows slots in use, how many tasks each agent is running and, with a 0.6.0 command, how much its sign-in with the most room has used.
+- With a command older than 0.3.0 it reads the board every two seconds, and the look and pins are not saved.
+
+## What opening a window does by itself
+
+Opening a window, or the board, opens no terminal, asks no question and calls no model. All it does by itself:
+
+- Puts a status-bar item, hidden until a board shows, and sets two values VS Code's menus read.
+- Starts `entomatica follow`, which only reads the board, and ends with the window. With an older command it runs `entomatica list` every two seconds while a board is on screen, else every ten. It reads the saved prompts and the model lists the command already keeps.
+- Takes over terminals of this window that already run a task, after a restart of the extensions. It opens none.
+- Reads, from disk, which copies of this extension are installed and whether the command's file changed. A changed command restarts the feed and puts a status-bar message.
+- Once a board is on screen: asks each sign-in's own program who is signed in and how much is used, every `entomatica.usage.refreshMinutes` (0 turns it off), and says so in one message the first time on this computer.
+- Shows a message for a task that needs you, is ready for review or failed only when it happens while the window is open, never for what happened before. A task that stops at a usage limit then is offered a move as described above.
+- With a 0.9.0 command, runs `entomatica deliver ID --due` for a worktree task the board says is due, once while it stays due: only for a task you set to deliver, never on a board that is not trusted, and never forced. It opens no terminal; the card shows how it went.
+- Brings back a task's tab in Antigravity's panel that was open when the window reloaded, only after you said yes to the first-time question: it asks Antigravity's server for a fresh sign-in token, and closes the tab if none comes. It starts no turn and no owner.
+- With a 0.16.0 command, on a board you scheduled a task's start on: runs `entomatica schedule ID --take` once its time has come, and on a yes starts it as Start does; never where Start would ask you something. Where reading by itself is on, asks a task's one sign-in how much is used when the task goes Running and when it leaves Running.
+- With `entomatica.experimental.longHorizon` on (and capture not paused): passively records anonymized lifecycle telemetry (`~/.longhorizen/telemetry/`) and metered outcome receipts (`~/.longhorizen/outcomes/`, `~/.longhorizen/research.sqlite3`, `~/.longhorizen/catalog-v1.json`) through native `entomatica horizon`. Zero models are ever called automatically.
+- Shows a failure as it happens: on the board, or in an error message when something you clicked failed.
+
+## Settings
+
+- `entomatica.path`: where the command is, if it is not on your PATH.
+- `entomatica.programs`: the programs offered when you start a task.
+- `entomatica.notifications`: a message when a task needs you, is ready for review or failed. On by default.
+- `entomatica.limits.moveOn`: a task that stops at a usage limit moves on to the next sign-in with room without asking, and you are told. Off by default.
+- `entomatica.terminal.location`: where a task's terminal opens: `editor`, as a tab in the editor area (the default), or `panel`, in the terminal panel. Sign-ins, Finish and checks still open in the terminal panel.
+- `entomatica.terminal.tabs`: which editor group a task's tab opens in: `otherTabs`, with the other task and conversation tabs (the default), `first`, `active` or `right`. It also places a task's new conversation in Claude's panel, and a task's tab in Antigravity's panel.
+- `entomatica.antigravity.archiveWhenDone`: archive the conversation of a task that opened in Antigravity's panel, and close its tab, when the task is finished or marked done. On by default.
+- `entomatica.experimental.longHorizon`: Long Horizon on New task, described above. Off by default.
 - `entomatica.speech.provider`: Dictate's speech program: `off` (the default), `local` (Local Whisper), `parakeet` (Local Parakeet) or `custom` (your own program, with `customPath`, `customModelPath` and `customArgs`). With `whisperPath` and `modelPath`, or `parakeetPath` and `parakeetModelPath`, the full paths of the program and its model; `language` (`en`, or `auto` for Whisper to guess); `silenceSeconds`; and Parakeet's `parakeetThreads`, `parakeetUseGpu` and `parakeetGpuDevice`. The program and model settings are kept in your user settings only, never a folder's.
 
 ## Build and install

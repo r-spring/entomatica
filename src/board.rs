@@ -3326,8 +3326,16 @@ impl Board {
             )
             .optional()?
             .context("No matching queued panel task. Nothing was started")?;
+        let mut owner = try_owner(&self.state, id)?;
+        for _ in 0..10 {
+            if owner.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            owner = try_owner(&self.state, id)?;
+        }
         ensure!(
-            try_owner(&self.state, id)?.is_some(),
+            owner.is_some(),
             "Another terminal already owns this task"
         );
         tx.execute(
@@ -3410,6 +3418,67 @@ impl Board {
             parent,
             _owner: owner,
         })
+    }
+
+    /// Adopt a panel conversation that is resuming a task's known session when no active ticket
+    /// matched (for example after a ticket expired while the panel showed history, or when the
+    /// user resumed the conversation directly from the panel). Never steals a live session.
+    pub fn adopt_resumed(&mut self, provider: &str, session: &str) -> Result<Option<Claim>> {
+        let session = session.trim();
+        if session.is_empty() {
+            return Ok(None);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Return expired unclaimed tickets to queued first so a late resume adopts cleanly.
+        tx.execute(
+            "UPDATE tasks SET state='queued',updated=unixepoch() WHERE state='starting' AND id IN
+             (SELECT task FROM tickets WHERE claimed IS NULL AND issued < unixepoch()-?1)",
+            [TICKET_LIFE],
+        )?;
+        tx.execute(
+            "DELETE FROM tickets WHERE claimed IS NULL AND issued < unixepoch()-?1",
+            [TICKET_LIFE],
+        )?;
+        let found: Option<(u32, bool, u32, Option<u32>)> = tx
+            .query_row(
+                "SELECT id, isolated, attempt+1,
+                    CASE WHEN EXISTS(SELECT 1 FROM tasks p WHERE p.id=tasks.parent AND p.isolated=1) THEN parent END
+                 FROM tasks
+                 WHERE provider=?1 AND session=?2 AND state IN ('queued','review','failed','done')
+                 ORDER BY updated DESC, id DESC LIMIT 1",
+                params![provider, session],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((id, isolated, attempt, parent)) = found else {
+            return Ok(None);
+        };
+        let Some(owner) = try_owner(&self.state, id)? else {
+            return Ok(None);
+        };
+        tx.execute(
+            &format!("UPDATE tasks SET state='starting',attempt=?1,updated=unixepoch(),pid=NULL,exit_code=NULL,
+             attention='',line='',stopped=0,{FRESH} WHERE id=?2"),
+            params![attempt, id],
+        )?;
+        tx.execute("DELETE FROM endpoints WHERE task=?1", [id])?;
+        tx.execute("DELETE FROM tickets WHERE task=?1", [id])?;
+        tx.execute("DELETE FROM facts WHERE task=?1 AND key IN ('limit','background')", [id])?;
+        unschedule(&tx, id, "started")?;
+        tx.execute(
+            "INSERT INTO events(task,kind,data) VALUES (?1,'state','resumed in panel')",
+            [id],
+        )?;
+        tx.commit()?;
+        Ok(Some(Claim {
+            id,
+            isolated,
+            attempt,
+            parent,
+            _owner: owner,
+        }))
     }
 
     /// Leave a message for a task. A held session gets it typed; any session can read its own.

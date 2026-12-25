@@ -235,6 +235,11 @@ const HORIZON_QUESTION_LIMIT = 600;
 // names, and `entomatica-claude` adopts the one a board task is waiting for.
 const CLAUDE_EXTENSION = 'anthropic.claude-code';
 const OPEN_PANEL = 'claude-vscode.editor.open';
+// Claude Code's own commands that take its panel to the bottom. The first goes to the question it
+// waits on, or to its last message, whose top it shows when it is long. The second goes on to the
+// end, and once more so that the panel follows what comes next.
+const PANEL_BOTTOM = ['claude-vscode.focusLastMessage', 'claude-vscode.nextPrompt', 'claude-vscode.nextPrompt'];
+const TERMINAL_BOTTOM = 'workbench.action.terminal.scrollToBottom';
 const WRAPPER_SECTION = 'claudeCode';
 const WRAPPER_KEY = 'claudeProcessWrapper';
 const INNER_WRAPPER = 'claude-inner-wrapper';
@@ -1147,6 +1152,7 @@ class Client {
     this.codexShown = '';
     // Long Horizon: latest status frame sent by `entomatica follow`.
     this.horizonStatus = undefined;
+    this.horizonAutoAttempted = new Set();
     // Scheduled starts (0.16.0): the one timer for the earliest schedule, the tasks whose take runs
     // now, and when each sign-in was last asked at a task's start or end.
     this.scheduleTimer = undefined;
@@ -1214,9 +1220,11 @@ class Client {
         if (event.affectsConfiguration('entomatica.' + READ_EVERY) && this.feed && this.feed.paced) this.paceReading(this.feed);
         if (event.affectsConfiguration('entomatica.' + READ_EVERY) && this.state) this.setState();
         if (event.affectsConfiguration('entomatica.cardTerminal') && this.state) this.setState();
+        if (event.affectsConfiguration('entomatica.card.click') && this.state) this.setState();
         // Long Horizon turned on or off: every page is told at once.
         if (event.affectsConfiguration('entomatica.' + HORIZON_SETTING)) {
           if (this.state) this.setState();
+          if (this.horizonOn()) this.horizonEnsureAuto();
         }
         if (POLICY_PREF_MAP.some(({ setting }) => event.affectsConfiguration('entomatica.' + setting))) {
           this.syncPolicyPrefs();
@@ -1471,6 +1479,8 @@ class Client {
     state.pushed = this.pushed !== false;
     state.command = this.command;
     state.cardTerminal = cardTerminalSettings(vscode.workspace.getConfiguration('entomatica.cardTerminal'));
+    // What a click on a card does: bring up its session, or open the card on the board (bar.js).
+    state.cardClick = vscode.workspace.getConfiguration('entomatica').get('card.click', 'session') === 'card' ? 'card' : 'session';
     // This sidebar's version, and a newer one installed beside it since this window started it.
     state.sidebar = this.running;
     state.newer = this.newerSidebar;
@@ -1520,6 +1530,7 @@ class Client {
     if (this.syncing) webview.postMessage({ type: 'usageBusy', busy: true });
     if (this.prompts) webview.postMessage({ type: 'prompts', prompts: this.prompts });
     if (this.models) webview.postMessage({ type: 'models', providers: this.models });
+    if (this.horizonStatus) webview.postMessage({ type: 'horizon', horizon: this.horizonStatus });
     for (const screen of this.screens.values()) webview.postMessage(screen);
     for (const detail of this.details.values()) webview.postMessage(detail);
     if (this.finishing.size) webview.postMessage({ type: 'finishing', active: Object.fromEntries(this.finishing) });
@@ -1712,6 +1723,9 @@ class Client {
         break;
       case 'horizon':
         this.horizonStatus = message.horizon && typeof message.horizon === 'object' ? message.horizon : undefined;
+        if (this.horizonOn() && this.horizonStatus && this.horizonStatus.auto === false && this.horizonStatus.auto_explicit === false) {
+          this.horizonEnsureAuto();
+        }
         break;
       case 'error':
         break;
@@ -2855,8 +2869,23 @@ class Client {
     if (answer === yes) await this.run(args, true);
   }
 
-  mergeTask(id) {
-    return this.confirmed(id, 'Merge the work of task', 'Its branch is merged into the branch the project folder has checked out. Nothing is pushed, and the task\u2019s folder and branch stay.', 'Merge', ['merge', String(id)]);
+  async mergeTask(id) {
+    const task = this.task(id);
+    if (!task || !this.awake()) return;
+    const detail = 'Its branch is merged into the branch the project folder has checked out. Nothing is pushed, and the task\u2019s folder and branch stay.';
+    if (!this.horizonOn()) {
+      return this.confirmed(id, 'Merge the work of task', detail, 'Merge', ['merge', String(id)]);
+    }
+    const answer = await vscode.window.showWarningMessage(
+      `Merge the work of task #${id} ${short(task.title)}?`,
+      { modal: true, detail },
+      'Merge \u00b7 Pass',
+      'Merge \u00b7 Miss',
+      'Merge',
+    );
+    if (answer === 'Merge \u00b7 Pass') await this.run(['merge', String(id), '--pass'], true);
+    else if (answer === 'Merge \u00b7 Miss') await this.run(['merge', String(id), '--miss'], true);
+    else if (answer === 'Merge') await this.run(['merge', String(id)], true);
   }
 
   async discardTask(id, verdict) {
@@ -2972,6 +3001,8 @@ class Client {
     const id = task.id;
     const owner = this.owners.get(id);
     const sessions = new Set([task.session, owner && owner.conversation].filter((s) => typeof s === 'string' && s.trim().length >= 6));
+    const unheld = task.provider === 'antigravity' ? [...sessions].find((conv) => !this.agyTabs.has(conv)) : undefined;
+    const agyTitle = unheld ? await this.agyTabTitle(unheld) : '';
     for (const conv of sessions) {
       const tab = this.agyTabs.get(conv);
       if (tab) {
@@ -3010,7 +3041,7 @@ class Client {
         const uriStr = String((input.uri && (input.uri.path || input.uri.fsPath || String(input.uri))) || '');
         const idStr = String(input.id || input.sessionId || input.conversationId || '');
         const matchSession = [...sessions].some((s) => uriStr.includes(s) || idStr.includes(s));
-        const matchAgyTitle = /entomatica\.antigravityTab$/.test(vt) && (label.startsWith(prefix) || (task.title && label.includes(short(task.title))));
+        const matchAgyTitle = /entomatica\.antigravityTab$/.test(vt) && (label.startsWith(prefix) || (agyTitle && label === agyTitle) || (task.title && label.includes(short(task.title))));
         const matchExactLabel = label === expectedLabel || label.startsWith(prefix);
         if (matchSession || matchAgyTitle || matchExactLabel) toClose.push(tab);
       }
@@ -3356,12 +3387,18 @@ class Client {
   // GNU GPL v3). Changed: each is made of the command's own verbs (requeue and start, edit --title,
   // send), and Fix it sends the words the command kept of the failed checks, never the page's.
 
-  // A task whose session ended carries on in the same conversation now: requeue, then Start.
+  // A task whose session ended carries on in the same conversation right away: requeue (if needed),
+  // then Start immediately. Works from Review, Failed, Done, or an unclaimed waiting ticket.
   async resumeTask(id) {
     const task = this.task(id);
-    if (!task || !task.provider || !['review', 'failed'].includes(task.state) || !this.awake()) return;
+    if (!task || !task.provider || !this.awake()) return;
+    if (task.state === 'starting' && task.ticket) {
+      await this.start(id);
+      return;
+    }
+    if (!['review', 'failed', 'done'].includes(task.state)) return;
     if (!(await this.run(['requeue', String(id)]))) return;
-    await this.start(id);
+    await this.start(id, false, { freshTicket: true });
   }
 
   // With 0.14.0 a running task takes a new title too (edit ID --title, and nothing else). A Claude
@@ -3556,57 +3593,17 @@ class Client {
     vscode.window.showInformationMessage(`Entomatica: copied the folder of #${id}: ${folder}`);
   }
 
-  // Shared sign-in/model/effort pick helpers used by Refine draft with….
-
-  // The sign-ins a title can be asked on, by name: one at a limit is marked and listed last. The
-  // default is the task's own sign-in for a task of that provider, else the provider's own.
-  titleSignIns(provider, task) {
-    const items = [{ label: 'Its default', description: task.provider === provider ? 'the task\u2019s own sign-in' : `${PROVIDERS[provider]}\u2019s own sign-in`, value: '' }];
-    const rows = Array.isArray(this.usage) ? this.usage.filter((r) => r && r.provider === provider) : undefined;
-    if (rows) {
-      const listed = rows
-        .map((r) => {
-          const name = r.default !== true && Array.isArray(r.accounts) && typeof r.accounts[0] === 'string' ? r.accounts[0] : '';
-          if (!name || !ACCOUNT_NAME.test(name)) return undefined;
-          const limited = signInLimited(r, this.limits);
-          const who = typeof r.email === 'string' && r.email ? r.email : '';
-          return { label: name, description: [who, limited ? 'at a limit' : ''].filter(Boolean).join(' \u00b7 '), value: name, limited };
-        })
-        .filter(Boolean);
-      items.push(...listed.filter((i) => !i.limited), ...listed.filter((i) => i.limited));
-    } else {
-      for (const a of this.accounts) if (a && a.provider === provider && typeof a.name === 'string' && ACCOUNT_NAME.test(a.name)) items.push({ label: a.name, value: a.name });
-    }
-    return items;
-  }
-
-  // The last choice kept for this board, or nothing when it no longer fits: a sign-in that has gone
-  // goes back to the default. Refine draft with… keeps its own, as ui.refine-with.
-  titlePickKept(key = 'ui.title-with') {
-    let kept;
-    try {
-      kept = JSON.parse(this.prefs[key] || 'null');
-    } catch {
-      kept = undefined;
-    }
-    return this.helperPickOf(kept);
-  }
-
-  // A pick of who is asked, made safe to use, or nothing.
+  // A pick of who refines a draft, made safe to use, or nothing. The sign-in goes as it was named: the
+  // command refuses one it does not have, and no other is asked in its place.
   helperPickOf(kept) {
     if (!kept || typeof kept !== 'object' || (kept.provider !== 'claude' && kept.provider !== 'codex')) return undefined;
     const text = (value, test) => (typeof value === 'string' && value && test.test(value) ? value : '');
-    const pick = {
+    return {
       provider: kept.provider,
       account: text(kept.account, ACCOUNT_NAME),
       model: text(kept.model, /^(?!-)[^\s]{1,200}$/),
       effort: text(kept.effort, /^[a-z0-9_-]{1,20}$/i),
     };
-    const known = Array.isArray(this.usage)
-      ? this.usage.some((r) => r && r.provider === pick.provider && Array.isArray(r.accounts) && r.accounts.includes(pick.account))
-      : this.accounts.some((a) => a && a.provider === pick.provider && a.name === pick.account);
-    if (pick.account && !known) pick.account = '';
-    return pick;
   }
 
   // ---- Refine draft ----------------------------------------------------------------------------
@@ -3620,8 +3617,8 @@ class Client {
   // Adapted from the original app's Refine draft (media/board/helpers.js,
   // requestRefinement and refinementSection; docs/parity/FEATURES.md F19, F20, F59 and F107;
   // r-spring/entomatical development/entomatica at 1a7e7f0, GNU GPL v3). Changed: the command makes
-  // the call in a terminal, where the original's extension made it in an editor tab; Refine draft
-  // with… picks who is asked as Generate title with… does, and keeps the pick as ui.refine-with.
+  // the call in a terminal, where the original's extension made it in an editor tab; the arrow on
+  // Refine draft picks who is asked, in the page, which keeps the pick as ui.refine-with (refine.js).
   refineFolder() {
     return path.join((this.context.storageUri || this.context.globalStorageUri).fsPath, 'refine');
   }
@@ -3643,13 +3640,9 @@ class Client {
       answers = refineAnswersOf(message.answers);
       if (!answers) return say('The answers could not be sent: at most three, and at most 8,000 characters in all.');
     }
-    // A second round asks whoever the first asked. A first round asks the command's default, unless
-    // Refine draft with… was chosen.
-    let pick = answers ? this.helperPickOf(message.pick) : undefined;
-    if (!answers && message.with === true) {
-      pick = await this.chooseRefinePick();
-      if (!pick) return;
-    }
+    // Whoever the form named beside the button, and in a second round whoever the first asked. With
+    // none named, the command's default.
+    const pick = this.helperPickOf(message.pick);
     const root = this.root();
     const cli = cliPath();
     if (!root || !cli) return;
@@ -3705,51 +3698,6 @@ class Client {
     if ([...this.sinks].some((sink) => sink.webview === round.webview)) round.webview.postMessage(message);
     else if (this.sinks.size) this.post(message);
     else this.refineHeld = [...this.refineHeld, message].slice(-5);
-  }
-
-  // Refine draft with…: Claude or Codex, the sign-in, the model and the effort, in quick picks.
-  async chooseRefinePick() {
-    const asked = { title: 'Refine draft with\u2026' };
-    const last = this.titlePickKept('ui.refine-with');
-    if (last) {
-      const again = await vscode.window.showQuickPick(
-        [
-          { label: 'Same as last time', description: this.refinePickWords(last), keep: true },
-          { label: 'Choose again\u2026', description: 'Provider, sign-in, model and effort' },
-        ],
-        asked,
-      );
-      if (!again) return undefined;
-      if (again.keep) return last;
-    }
-    const provider = await vscode.window.showQuickPick(
-      [
-        { label: 'Claude', description: 'fable at max effort unless you choose otherwise', value: 'claude' },
-        { label: 'Codex', description: 'the newest Astra model Codex listed, at its highest effort, unless you choose otherwise', value: 'codex' },
-      ],
-      { ...asked, placeHolder: 'Who is asked' },
-    );
-    if (!provider) return undefined;
-    const account = await vscode.window.showQuickPick(this.titleSignIns(provider.value, {}), { ...asked, placeHolder: 'On which sign-in' });
-    if (!account) return undefined;
-    const choices = (this.models && this.models[provider.value] && this.models[provider.value].choices) || [];
-    const modelItems = [{ label: 'Its default', description: provider.value === 'claude' ? 'fable' : 'the newest Astra model Codex listed', value: '' }];
-    // Never a name that would read as a flag.
-    for (const c of choices) {
-      if (c.value.startsWith('-') || /\s/.test(c.value)) continue;
-      modelItems.push({ label: c.label, description: [c.value !== c.label ? c.value : '', c.hidden ? 'not offered by default' : ''].filter(Boolean).join(' \u00b7 '), value: c.value, choice: c });
-    }
-    const model = await vscode.window.showQuickPick(modelItems, { ...asked, placeHolder: choices.length ? 'Which model' : 'Which model (List its models on New task fills this list)' });
-    if (!model) return undefined;
-    const efforts = (model.choice ? model.choice.efforts : [...new Set(choices.flatMap((c) => c.efforts))]).filter((e) => !e.startsWith('-'));
-    const effort = await vscode.window.showQuickPick(
-      [{ label: 'Its default', description: provider.value === 'claude' ? 'max' : 'the highest listed for the model', value: '' }, ...efforts.map((e) => ({ label: e, value: e }))],
-      { ...asked, placeHolder: 'At what effort' },
-    );
-    if (!effort) return undefined;
-    const pick = { provider: provider.value, account: account.value, model: model.value, effort: effort.value };
-    this.savePref('ui.refine-with', JSON.stringify(pick));
-    return pick;
   }
 
   // Who a round asks, in words: the command's default when nothing was picked.
@@ -4146,6 +4094,8 @@ class Client {
       this.syncing = false;
       this.post({ type: 'usageBusy', busy: false });
     }
+    // Account sync captures Claude/Codex models from the same handshake: refresh the page's dropdowns.
+    this.readModels();
     const next = this.syncQueue.shift();
     if (next) await this.syncSignIns({ ...next, wait: true });
   }
@@ -4736,22 +4686,31 @@ class Client {
   }
 
   // List its models: the provider's own program is asked for its list, after a yes. No prompt is
-  // sent and no model is called, but the program does start for a few seconds.
+  // sent and no model is called, but the program does start for a few seconds. Passing 'all' asks
+  // every installed provider in one run.
   async syncModels(provider) {
-    if (typeof provider !== 'string' || !Object.hasOwn(PROVIDERS, provider) || !this.awake()) return;
+    const all = provider === 'all';
+    if (!all && (typeof provider !== 'string' || !Object.hasOwn(PROVIDERS, provider))) return;
+    if (!this.awake()) return;
     if (!this.handing()) return this.tooOld('Listing models', HANDING);
-    const name = PROVIDERS[provider];
-    const yes = 'List its models';
+    const name = all ? 'every installed agent' : PROVIDERS[provider];
+    const yes = all ? 'List models' : 'List its models';
     const answer = await vscode.window.showInformationMessage(
-      `Ask ${name} which models it has?`,
-      { modal: true, detail: `This starts ${name}\u2019s own program for a few seconds and asks it for its list of models. It sends no prompt and calls no model.` },
+      all ? 'Ask every installed agent which models it has?' : `Ask ${name} which models it has?`,
+      {
+        modal: true,
+        detail: all
+          ? 'This starts each installed provider’s own program for a few seconds and asks it for its list of models. It sends no prompt and calls no model.'
+          : `This starts ${name}\u2019s own program for a few seconds and asks it for its list of models. It sends no prompt and calls no model.`,
+      },
       yes,
     );
     if (answer !== yes) return;
     const root = this.root();
     const cli = cliPath();
     if (!root || !cli) return this.refresh();
-    const out = await exec(cli, ['--project', root, 'models', 'sync', '--provider', provider], SYNC_WAIT);
+    const args = ['--project', root, 'models', 'sync', ...(all ? [] : ['--provider', provider])];
+    const out = await exec(cli, args, SYNC_WAIT);
     // It says how each provider went on its output, also when it exits with an error.
     const said = out.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).join(' ');
     if (said) vscode.window[out.ok ? 'showInformationMessage' : 'showWarningMessage']('Entomatica: ' + said);
@@ -4941,7 +4900,7 @@ class Client {
     return taken;
   }
 
-  async start(id, automatic = false) {
+  async start(id, automatic = false, opts = {}) {
     if (!this.awake()) return;
     const board = this.state && this.state.mode === 'board' ? this.board : undefined;
     if (!board) return;
@@ -4966,16 +4925,157 @@ class Client {
       this.openTerminal(task, [held ? 'start' : 'run', String(task.id), '--', ...command], automatic);
       return;
     }
-    if (task.place === 'panel') return this.startInPanel(task, automatic);
+    if (task.place === 'panel') return this.startInPanel(task, automatic, opts);
     // The command starts the agent with the task's prompt and settings. A task that keeps running
     // is attached in this terminal, and closing the terminal leaves it running.
     this.openTerminal(task, ['start', String(task.id)], automatic);
   }
 
-  async startInPanel(task, automatic = false) {
-    if (task.provider === 'antigravity') return this.startInAntigravity(task, automatic);
-    if (task.provider === 'codex' && atLeast(this.command, CODEX_PANELING)) return this.startInCodex(task, automatic);
-    if (task.provider === 'grok' && atLeast(this.command, GROK_PANELING)) return this.startInGrok(task, automatic);
+  // Close a stale Claude panel tab for this task before resuming it, so `claude-vscode.editor.open`
+  // creates a fresh panel that spawns `claude --resume` instead of only focusing a dead tab.
+  // Adapted from `closeClaudeTab` in `src/extension.ts` (r-spring/entomatical, development/entomatica
+  // at 1a7e7f0, GNU GPL v3).
+  async closeClaudeTab(task) {
+    const groups = vscode.window.tabGroups && Array.isArray(vscode.window.tabGroups.all) ? vscode.window.tabGroups.all : [];
+    if (!groups.length || typeof vscode.window.tabGroups.close !== 'function') return;
+    const session = typeof task.session === 'string' ? task.session.trim() : '';
+    const title = typeof task.title === 'string' ? task.title.trim() : '';
+    const fits = (label, wanted) => !!wanted && (label === wanted || (label.endsWith('\u2026') && label.length > 1 && wanted.startsWith(label.slice(0, -1))));
+    const liveOthers = (this.board && Array.isArray(this.board.tasks) ? this.board.tasks : []).filter(
+      (o) => o && o.id !== task.id && ['starting', 'running'].includes(o.state),
+    );
+    const toClose = [];
+    for (const group of groups) {
+      for (const tab of Array.isArray(group && group.tabs) ? group.tabs : []) {
+        const vt = viewTypeOf(tab);
+        if (!/(^|-)claudeVSCodePanel$/.test(vt)) continue;
+        const input = tab && tab.input ? tab.input : {};
+        const label = String((tab && tab.label) || '');
+        const uriStr = String((input.uri && (input.uri.path || input.uri.fsPath || String(input.uri))) || '');
+        const idStr = String(input.id || input.sessionId || input.conversationId || '');
+        const matchSession = !!session && (uriStr.includes(session) || idStr.includes(session));
+        const matchTitle = !matchSession && fits(label, title) && !liveOthers.some((o) => fits(label, String(o.title || '').trim()));
+        if (matchSession || matchTitle) toClose.push(tab);
+      }
+    }
+    if (toClose.length) {
+      try {
+        await vscode.window.tabGroups.close(toClose);
+      } catch {
+        // Best-effort: opening the panel still proceeds.
+      }
+    }
+  }
+
+  // Ensure a resumed Claude panel conversation's transcript is visible to BOTH the IDE's Claude Code
+  // extension (under the IDE's CLAUDE_CONFIG_DIR + main workspace folder) and the task's own Claude
+  // process (under the task's account config dir + task worktree/folder) via hard links — same
+  // append-only file, never a copy. Adapted from `locateTranscript` / `linkTranscript` /
+  // `linkIntoHistory` in `src/board.ts` and `src/sessions.ts` (r-spring/entomatical,
+  // development/entomatica at 1a7e7f0, GNU GPL v3).
+  prepareClaudePanelResume(task) {
+    const session = typeof task.session === 'string' ? task.session.trim() : '';
+    if (!session || !/^[A-Za-z0-9_-]{8,128}$/.test(session)) return;
+    const root = this.root();
+    if (!root) return;
+    const defaultDir = path.join(os.homedir(), '.claude');
+    const sanitize = (p) => String(p || '').replace(/[^A-Za-z0-9]/g, '-');
+    const transcriptAt = (dir, cwd) => path.join(dir, 'projects', sanitize(cwd), `${session}.jsonl`);
+    const ideDir = (() => {
+      try {
+        const vars = vscode.workspace.getConfiguration(WRAPPER_SECTION).get('environmentVariables');
+        if (Array.isArray(vars)) {
+          for (const entry of vars) {
+            if (entry && typeof entry.name === 'string' && entry.name.toUpperCase() === 'CLAUDE_CONFIG_DIR' && typeof entry.value === 'string' && path.isAbsolute(entry.value.trim())) {
+              return entry.value.trim();
+            }
+          }
+        }
+      } catch {
+        // Fall back to env/default.
+      }
+      return (process.env.CLAUDE_CONFIG_DIR && path.isAbsolute(process.env.CLAUDE_CONFIG_DIR) ? process.env.CLAUDE_CONFIG_DIR : '') || defaultDir;
+    })();
+    const taskCwd = task.isolated ? path.join(root, '.entomatica', 'worktrees', String(task.id)) : root;
+    const claudeDirs = [];
+    const pushDir = (d) => {
+      if (!d || typeof d !== 'string') return;
+      const norm = WINDOWS ? path.resolve(d).toLowerCase() : path.resolve(d);
+      if (!claudeDirs.some((x) => (WINDOWS ? path.resolve(x).toLowerCase() : path.resolve(x)) === norm)) claudeDirs.push(d);
+    };
+    let taskDir = defaultDir;
+    if (task.account) {
+      const usageRow = (Array.isArray(this.usage) ? this.usage : []).find(
+        (r) => r && r.provider === 'claude' && Array.isArray(r.accounts) && r.accounts.includes(task.account),
+      );
+      if (usageRow && typeof usageRow.dir === 'string' && usageRow.dir.trim()) taskDir = usageRow.dir.trim();
+      else {
+        const guessed = path.join(os.homedir(), '.claude-accounts', task.account);
+        if (fs.existsSync(guessed)) taskDir = guessed;
+      }
+    }
+    pushDir(taskDir);
+    pushDir(ideDir);
+    pushDir(defaultDir);
+    for (const r of Array.isArray(this.usage) ? this.usage : []) {
+      if (r && r.provider === 'claude' && typeof r.dir === 'string' && r.dir.trim()) pushDir(r.dir.trim());
+    }
+    const findExisting = () => {
+      const direct = [transcriptAt(taskDir, taskCwd), transcriptAt(taskDir, root), transcriptAt(ideDir, root), transcriptAt(defaultDir, taskCwd), transcriptAt(defaultDir, root)];
+      for (const p of direct) {
+        try {
+          if (fs.statSync(p).isFile()) return p;
+        } catch {
+          // Not here.
+        }
+      }
+      let best = '';
+      let bestSize = -1;
+      for (const dir of claudeDirs) {
+        const projects = path.join(dir, 'projects');
+        let entries;
+        try {
+          entries = fs.readdirSync(projects, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          const candidate = path.join(projects, entry.name, `${session}.jsonl`);
+          try {
+            const st = fs.statSync(candidate);
+            if (st.isFile() && st.size > bestSize) {
+              best = candidate;
+              bestSize = st.size;
+            }
+          } catch {
+            // Not here.
+          }
+        }
+      }
+      return best;
+    };
+    const real = findExisting();
+    if (!real) return;
+    const hardLink = (dest) => {
+      const same = WINDOWS ? path.resolve(real).toLowerCase() === path.resolve(dest).toLowerCase() : path.resolve(real) === path.resolve(dest);
+      if (same) return;
+      try {
+        if (fs.existsSync(dest)) return;
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.linkSync(real, dest);
+      } catch {
+        // Ignore EEXIST / EXDEV / permissions: resume proceeds with best effort.
+      }
+    };
+    hardLink(transcriptAt(taskDir, taskCwd));
+    hardLink(transcriptAt(ideDir, root));
+  }
+
+  async startInPanel(task, automatic = false, opts = {}) {
+    if (task.provider === 'antigravity') return this.startInAntigravity(task, automatic, opts);
+    if (task.provider === 'codex' && atLeast(this.command, CODEX_PANELING)) return this.startInCodex(task, automatic, opts);
+    if (task.provider === 'grok' && atLeast(this.command, GROK_PANELING)) return this.startInGrok(task, automatic, opts);
     if (task.provider !== 'claude') {
       return this.offerPlace(task, `Task #${task.id} opens in ${providerName(task)}\u2019s panel, and only Claude\u2019s panel is connected so far.`);
     }
@@ -4987,7 +5087,11 @@ class Client {
       const connected = await this.connectClaudePanel(`Task #${task.id} opens in Claude\u2019s panel, which is not connected to Entomatica yet.`);
       if (!connected) return;
     }
-    if (!(await this.run(['start', String(task.id)]))) return;
+    if (task.session) {
+      await this.closeClaudeTab(task);
+      this.prepareClaudePanelResume(task);
+    }
+    if ((!task.ticket || opts.freshTicket) && !(await this.run(['start', String(task.id)]))) return;
     // The group its tab opens in goes as the command's third argument, which Claude Code takes for
     // a new conversation tab (read from the original app, F196; not documented by Claude Code). With
     // no group known, it is called as before.
@@ -4996,7 +5100,15 @@ class Client {
       // A task that had a conversation before resumes it. Otherwise the panel opens a new one.
       await vscode.commands.executeCommand(OPEN_PANEL, ...(column !== undefined ? [task.session || undefined, undefined, column] : task.session ? [task.session] : []));
     } catch (error) {
-      vscode.window.showErrorMessage(`Entomatica: Claude\u2019s panel did not open (${reason(error)}). Task #${task.id} is waiting for it. Take it back from the board.`);
+      const retry = 'Retry';
+      const takeBack = 'Take back';
+      const answer = await vscode.window.showErrorMessage(
+        `Entomatica: Claude\u2019s panel did not open (${reason(error)}). Task #${task.id} is waiting for it.`,
+        retry,
+        takeBack,
+      );
+      if (answer === retry) return this.startInPanel(task, automatic, { freshTicket: false });
+      if (answer === takeBack) return this.run(['requeue', String(task.id)]);
     }
   }
 
@@ -5015,17 +5127,29 @@ class Client {
   }
 
   // Show a task where it runs: its terminal here, a new terminal on a session the command holds,
-  // or its conversation in Claude's panel.
-  async showTask(id) {
-    return timings.measureTiming(this.timingChannel(), 'show', id, () => this._showTaskInner(id));
+  // or its conversation in Claude's panel. With `bottom` (Open question) a terminal that was open
+  // and Claude's panel are scrolled to the end too. Antigravity's, Codex's and Grok's panels take no
+  // such request, and are only brought to the front.
+  async showTask(id, bottom = false) {
+    return timings.measureTiming(this.timingChannel(), 'show', id, () => this._showTaskInner(id, bottom));
   }
 
-  async _showTaskInner(id) {
+  async scrollDown(commands) {
+    try {
+      for (const name of commands) await vscode.commands.executeCommand(name);
+    } catch {
+      // An older Claude Code without the command: the session is in front all the same.
+    }
+  }
+
+  async _showTaskInner(id, bottom = false) {
     // A terminal the window listed only after the last board line is looked for once more.
     if (!this.terminals.has(id) && this.adoptTerminals()) this.setState();
     const terminal = this.terminals.get(id);
     if (terminal) {
       terminal.show();
+      // The editor scrolls whichever terminal is active, so only once that is this one.
+      if (bottom && (await this.until(() => vscode.window.activeTerminal === terminal, 1000))) await this.scrollDown([TERMINAL_BOTTOM]);
       return;
     }
     const task = this.task(id);
@@ -5038,11 +5162,19 @@ class Client {
     if (task.place === 'panel' && task.provider === 'codex' && atLeast(this.command, CODEX_PANELING)) return this.showInCodex(task);
     if (task.place === 'panel' && task.provider === 'grok' && atLeast(this.command, GROK_PANELING)) return this.showInGrok(task);
     if (task.place === 'panel' && task.session && vscode.extensions.getExtension(CLAUDE_EXTENSION)) {
+      const front = () => vscode.window.tabGroups && vscode.window.tabGroups.activeTabGroup && vscode.window.tabGroups.activeTabGroup.activeTab;
+      const before = front();
       try {
         await vscode.commands.executeCommand(OPEN_PANEL, task.session);
       } catch (error) {
         vscode.window.showErrorMessage(`Entomatica: Claude\u2019s panel did not open (${reason(error)}).`);
+        return;
       }
+      if (!bottom) return;
+      // Claude Code scrolls the panel that is on screen, so its tab is given time to come to the
+      // front (it may be there already), and Claude Code a moment to hear of it.
+      if (await this.until(() => front() !== before, 500)) await new Promise((done) => setTimeout(done, 100));
+      await this.scrollDown(PANEL_BOTTOM);
       return;
     }
     // A triple click on a title asks for any task, so the person is told when there is nothing to show.
@@ -5495,7 +5627,7 @@ class Client {
   // person said yes once, its server answers, `start ID` (unless the task is set aside already),
   // the owner, its ready line, the conversation begun (with the task's model resolved) or the
   // task's own named, told to the owner, its `recorded`, the tab, and only then the first prompt.
-  async startInAntigravity(task, automatic = false) {
+  async startInAntigravity(task, automatic = false, opts = {}) {
     const id = task.id;
     if (!atLeast(this.command, PANELING)) return this.tooOld('Opening a task in Antigravity\u2019s panel', PANELING);
     if (this.agyStarting.has(id)) return;
@@ -5510,14 +5642,14 @@ class Client {
     if (this.agyStarting.has(id) || this.owners.has(id)) return;
     this.agyStarting.add(id);
     try {
-      await this.openInAntigravity(task, automatic);
+      await this.openInAntigravity(task, automatic, opts);
     } finally {
       this.agyStarting.delete(id);
       this.setState();
     }
   }
 
-  async openInAntigravity(task, automatic) {
+  async openInAntigravity(task, automatic, opts = {}) {
     const id = task.id;
     const failed = (why) => this.offerPlace(task, `Task #${id} did not open in Antigravity\u2019s panel. ${why}`);
     const panel = this.antigravity();
@@ -5528,7 +5660,7 @@ class Client {
     if (!root || !cli) return;
     // A task set aside already (start ID typed in a terminal, or begun by another window) is taken
     // as it is, with no second start.
-    if (!task.ticket && !(await this.run(['start', String(id)]))) return;
+    if ((!task.ticket || opts.freshTicket) && !(await this.run(['start', String(id)]))) return;
     const owner = this.spawnOwner(id, root, cli);
     if (owner.error) return failed(`The entomatica command could not be started (${owner.error}). The task waits for its panel: take it back from the board.`);
     this.owners.set(id, owner);
@@ -5572,7 +5704,7 @@ class Client {
     owner.conversation = conversation;
     this.setState();
     try {
-      await this.openAgyTab(conversation, { title: owner.title, folder: owner.folder, automatic });
+      await this.openAgyTab(conversation, { folder: owner.folder, automatic });
     } catch (error) {
       return end('failed', `Its tab did not open: ${reason(error)}`);
     }
@@ -5779,7 +5911,10 @@ class Client {
     } catch {
       all = undefined;
     }
-    if (all) for (const owner of [...this.owners.values()]) this.followOne(owner, all);
+    if (all) {
+      for (const owner of [...this.owners.values()]) this.followOne(owner, all);
+      this.nameAgyTabs(all);
+    }
     this.followSoon();
   }
 
@@ -5827,7 +5962,7 @@ class Client {
       if (!(await this.agreeAntigravity())) return;
     }
     try {
-      await this.openAgyTab(conversation, { title: (owner && owner.title) || task.title, folder: owner ? owner.folder : '' });
+      await this.openAgyTab(conversation, { folder: owner ? owner.folder : '' });
     } catch (error) {
       vscode.window.showErrorMessage(`Entomatica: the conversation of #${id} did not open. ${reason(error)}`);
     }
@@ -5863,13 +5998,13 @@ class Client {
   }
 
   // ---- The tab of a task's own ----
-  async openAgyTab(conversation, { title = '', folder = '', automatic = false } = {}) {
+  async openAgyTab(conversation, { folder = '', automatic = false } = {}) {
     const open = this.agyTabs.get(conversation);
     if (open) {
       open.reveal();
       return open;
     }
-    const made = await this.antigravity().tab(conversation, { title, folder: folder || undefined, dark: this.darkTheme() });
+    const made = await this.antigravity().tab(conversation, { folder: folder || undefined, dark: this.darkTheme() });
     const meanwhile = this.agyTabs.get(conversation);
     if (meanwhile) {
       meanwhile.reveal();
@@ -5884,11 +6019,37 @@ class Client {
 
   attachAgyTab(conversation, tab) {
     this.agyTabs.set(conversation, tab);
+    // Antigravity's own logo says whose tab it is, as Claude's and Codex's do on theirs.
+    const { extensionUri } = vscode.extensions.getExtension(agy.EXTENSION) || {};
+    if (extensionUri) tab.iconPath = vscode.Uri.joinPath(extensionUri, 'img', 'logo.png');
     const listening = tab.webview.onDidReceiveMessage((message) => this.agyBridge(message, tab).catch(() => undefined));
     tab.onDidDispose(() => {
       listening.dispose();
       if (this.agyTabs.get(conversation) === tab) this.agyTabs.delete(conversation);
     });
+    // One opened or restored with no task running is not followed, so it is named here.
+    this.antigravity().conversations().then((all) => this.nameAgyTabs(all)).catch(() => undefined);
+  }
+
+  // Each tab is titled as Antigravity titles its conversation, and again when that changes. One it
+  // has not titled yet keeps the title it has.
+  nameAgyTabs(all) {
+    for (const [conversation, tab] of this.agyTabs) {
+      const { title } = all.get(conversation) || {};
+      if (title && tab.title !== title) tab.title = title;
+    }
+  }
+
+  // The title an Antigravity conversation's tab has when this window holds no such tab: one from
+  // before a reload that has not been shown since. '' when it is not known or two share it.
+  async agyTabTitle(conversation) {
+    try {
+      const all = await this.antigravity().conversations();
+      const { title = '' } = all.get(conversation) || {};
+      return [...all.values()].filter((c) => c.title === title).length === 1 ? title : '';
+    } catch {
+      return '';
+    }
   }
 
   // What the tab's frame asks: persist onboarding/UI storage in this profile's globalState under
@@ -5938,7 +6099,7 @@ class Client {
     });
     let made;
     try {
-      made = await this.antigravity().tab(saved.conversation, { title: saved.title, folder: saved.folder, dark: this.darkTheme() });
+      made = await this.antigravity().tab(saved.conversation, { folder: saved.folder, dark: this.darkTheme() });
     } catch {
       made = undefined;
     }
@@ -5949,7 +6110,6 @@ class Client {
       return;
     }
     tab.webview.options = made.options;
-    tab.title = made.title;
     this.attachAgyTab(saved.conversation, tab);
     tab.webview.html = made.html;
   }
@@ -6237,7 +6397,7 @@ class Client {
   // once, Codex in this window runs through entomatica-codex, `start ID` (unless the task is set
   // aside already), then the owner with this window's process id and its ready line. The owner then
   // says where the conversation is, and only once the panel has it open does the owner send the prompt.
-  async startInCodex(task, automatic = false) {
+  async startInCodex(task, automatic = false, opts = {}) {
     const id = task.id;
     if (this.codexStarting.has(id)) return;
     const mine = this.owners.get(id);
@@ -6261,21 +6421,21 @@ class Client {
     if (this.codexStarting.has(id) || this.owners.has(id)) return;
     this.codexStarting.add(id);
     try {
-      await this.openInCodex(task, automatic);
+      await this.openInCodex(task, automatic, opts);
     } finally {
       this.codexStarting.delete(id);
       this.setState();
     }
   }
 
-  async openInCodex(task, automatic) {
+  async openInCodex(task, automatic, opts = {}) {
     const id = task.id;
     const root = this.root();
     const cli = cliPath();
     if (!root || !cli) return;
     // A task set aside already (start ID typed in a terminal, or begun by another window) is taken as
     // it is, with no second start.
-    if (!task.ticket && !(await this.run(['start', String(id)]))) return;
+    if ((!task.ticket || opts.freshTicket) && !(await this.run(['start', String(id)]))) return;
     const owner = this.spawnOwner(id, root, cli, 'codex');
     if (owner.error) {
       vscode.window.showErrorMessage(`Entomatica: task #${id} did not open in Codex\u2019s panel: the entomatica command could not be started (${owner.error}). It waits for its panel: take it back from the board.`);
@@ -6483,7 +6643,7 @@ class Client {
       case 'start':
         return id ? this.start(id) : undefined;
       case 'show':
-        return id ? this.showTask(id) : undefined;
+        return id ? this.showTask(id, message.bottom === true) : undefined;
       case 'stop':
         return id ? this.stopTask(id) : undefined;
       case 'send':
@@ -6762,6 +6922,12 @@ class Client {
         return this.horizonLocal(message, webview);
       case 'longHorizonToggle':
         return this.horizonToggle(message);
+      case 'longHorizonInsights':
+        return this.horizonInsights(message, webview);
+      case 'longHorizonBackfill':
+        return this.horizonBackfill(webview);
+      case 'longHorizonAdvise':
+        return this.horizonAdvise(message, webview);
       case 'longHorizonResume':
         return this.horizonOn() ? vscode.env.clipboard.writeText(HORIZON_RESUME_CMD) : undefined;
       default:
@@ -6809,7 +6975,7 @@ class Client {
     return ok;
   }
 
-  async startInGrok(task, automatic = false) {
+  async startInGrok(task, automatic = false, opts = {}) {
     const id = task.id;
     if (this.grokStarting.has(id)) return;
     const mine = this.owners.get(id);
@@ -6829,19 +6995,19 @@ class Client {
     if (this.grokStarting.has(id) || this.owners.has(id)) return;
     this.grokStarting.add(id);
     try {
-      await this.openInGrok(task, automatic);
+      await this.openInGrok(task, automatic, opts);
     } finally {
       this.grokStarting.delete(id);
       this.setState();
     }
   }
 
-  async openInGrok(task, automatic) {
+  async openInGrok(task, automatic, opts = {}) {
     const id = task.id;
     const root = this.root();
     const cli = cliPath();
     if (!root || !cli) return;
-    if (!task.ticket && !(await this.run(['start', String(id)]))) return;
+    if ((!task.ticket || opts.freshTicket) && !(await this.run(['start', String(id)]))) return;
     const owner = this.spawnOwner(id, root, cli, 'grok');
     if (owner.error) {
       vscode.window.showErrorMessage(`Entomatica: task #${id} did not open in Grok\u2019s panel: the entomatica command could not be started (${owner.error}). It waits for its panel: take it back from the board.`);
@@ -7500,12 +7666,35 @@ class Client {
     }
   }
 
+  // Auto-enable passive accumulation once when a workspace turns on experimental.longHorizon and
+  // has never explicitly toggled horizon.auto off.
+  async horizonEnsureAuto() {
+    const root = this.root();
+    if (!root || !this.awake() || !this.horizonOn()) return;
+    if (this.horizonAutoAttempted.has(root)) return;
+    if (this.horizonStatus && (this.horizonStatus.auto === true || this.horizonStatus.auto_explicit === true)) return;
+    this.horizonAutoAttempted.add(root);
+    const out = await this.runQuiet(['horizon', 'toggle', '--on', '--json'], 15000);
+    if (!out.ok) return;
+    try {
+      const parsed = JSON.parse(out.stdout || '{}');
+      if (parsed && typeof parsed === 'object') {
+        this.horizonStatus = parsed;
+        this.post({ type: 'horizon', horizon: parsed });
+      }
+    } catch {
+      // Feed refresh will publish the updated status frame.
+    }
+  }
+
   // Toggle automatic outcome capture via `entomatica horizon toggle`.
   async horizonToggle(message = {}) {
     if (!this.awake()) return;
     const args = ['horizon', 'toggle'];
-    if (message.on === true) args.push('--on');
-    else if (message.on === false) args.push('--off');
+    const want = typeof message.on === 'boolean' ? message.on
+      : (typeof message.enabled === 'boolean' ? message.enabled : undefined);
+    if (want === true) args.push('--on');
+    else if (want === false) args.push('--off');
     args.push('--json');
     const out = await this.runQuiet(args, 15000);
     if (!out.ok) {
@@ -7522,6 +7711,67 @@ class Client {
       // Feed refresh will publish the updated status frame.
     }
     await this.changed();
+  }
+
+  // Fetch accumulated methodology insights & live control directives via `entomatica horizon insights`.
+  async horizonInsights(message = {}, webview) {
+    if (!this.horizonOn() || !this.awake()) return;
+    const args = ['horizon', 'insights'];
+    if (message.allProjects === true) args.push('--all-projects');
+    args.push('--json');
+    const out = await this.runQuiet(args, 20000);
+    if (!out.ok) {
+      webview.postMessage({ type: 'longHorizonInsights', ok: false, error: out.error || 'Could not load Long Horizon insights.' });
+      return;
+    }
+    try {
+      const data = JSON.parse(out.stdout || '{}');
+      if (data && data.status && typeof data.status === 'object') {
+        this.horizonStatus = data.status;
+        this.post({ type: 'horizon', horizon: data.status });
+      }
+      webview.postMessage({ type: 'longHorizonInsights', ok: true, data });
+    } catch {
+      webview.postMessage({ type: 'longHorizonInsights', ok: false, error: 'Invalid Long Horizon insights response.' });
+    }
+  }
+
+  // Idempotently backfill already-settled tasks on this board into passive telemetry.
+  async horizonBackfill(webview) {
+    if (!this.horizonOn() || !this.awake()) return;
+    const out = await this.runQuiet(['horizon', 'backfill', '--json'], 30000);
+    if (!out.ok) {
+      webview.postMessage({ type: 'longHorizonBackfilled', ok: false, error: out.error || 'Backfill failed.' });
+      return;
+    }
+    try {
+      const report = JSON.parse(out.stdout || '{}');
+      webview.postMessage({ type: 'longHorizonBackfilled', ok: true, report });
+      await this.horizonInsights({ allProjects: false }, webview);
+    } catch {
+      webview.postMessage({ type: 'longHorizonBackfilled', ok: false, error: 'Invalid backfill response.' });
+    }
+  }
+
+  // Compute deterministic shadow-mode routing & control advice for a draft or task.
+  async horizonAdvise(message = {}, webview) {
+    if (!this.horizonOn() || !this.awake()) return;
+    const requestId = typeof message.requestId === 'string' && HORIZON_ID.test(message.requestId) ? message.requestId : undefined;
+    const prompt = typeof message.prompt === 'string' && message.prompt.length <= PROMPT_LIMIT ? message.prompt : '';
+    const taskId = positive(message.taskId);
+    if (!requestId || (!prompt.trim() && !taskId)) return;
+    try {
+      const selArgs = this.horizonSelectionArg(message.selection);
+      const out = taskId
+        ? await this.runQuiet(['horizon', 'advise', '--task', String(taskId), ...selArgs, '--json'], 15000)
+        : await this.withFile('horizon-prompt', prompt, (file) =>
+            this.runQuiet(['horizon', 'advise', '--prompt-file', file, ...selArgs, '--json'], 15000));
+      if (!out.ok) throw new Error(out.error || 'horizon advise failed');
+      const advice = JSON.parse(out.stdout || '{}');
+      webview.postMessage({ type: 'longHorizonAdvice', requestId, ok: true, advice });
+    } catch (err) {
+      webview.postMessage({ type: 'longHorizonAdvice', requestId, ok: false, error: reason(err) });
+    }
   }
 
   // Attach validated Long Horizon metadata to a newly queued task via `entomatica horizon attach`.

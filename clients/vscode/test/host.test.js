@@ -762,9 +762,9 @@ test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its con
   // The tab's page is the module's, with a token minted for this one open.
   assert.equal(tabs.length, 1);
   assert.equal(tabs[0].viewType, 'entomatica.antigravityTab');
-  assert.equal(tabs[0].title, 'Antigravity \u00b7 Panel');
+  assert.equal(tabs[0].title, 'Antigravity', 'the board puts no title of its own on it');
   const url = agyModule.tabUrl(4100, 'conv-1', { bootstrapToken: 'boot', workspaceUri: hub.fileUri(s.root), theme: 'dark', platform: 'electron' });
-  assert.equal(tabs[0].webview.html, agyModule.tabHtml(url, 'http://127.0.0.1:4100', { conversation: 'conv-1', title: 'Panel', folder: s.root }));
+  assert.equal(tabs[0].webview.html, agyModule.tabHtml(url, 'http://127.0.0.1:4100', { conversation: 'conv-1', folder: s.root }));
 
   // A change in the hub's list reaches the owner, once.
   hub.summaries['conv-1'].waitingSteps = [{ step: 1 }];
@@ -774,6 +774,14 @@ test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its con
   hub.summaries['conv-1'].status = 'CASCADE_RUN_STATUS_RUNNING';
   await s.client.followPanels();
   assert.deepEqual(owners[0].asked.slice(2), [{ state: 'waiting' }, { state: 'running' }]);
+
+  // Its tab takes the title Antigravity gives the conversation, and follows a change of it.
+  hub.summaries['conv-1'].summary = 'Look around the project';
+  await s.client.followPanels();
+  assert.equal(tabs[0].title, 'Look around the project');
+  hub.summaries['conv-1'].annotations = { title: 'Tour' };
+  await s.client.followPanels();
+  assert.equal(tabs[0].title, 'Tour');
 
   // Show brings its tab forward; a line from the card goes into the conversation.
   await s.say({ type: 'show', id: 1 });
@@ -988,6 +996,33 @@ test('connecting Claude\u2019s panel keeps the wrapper set before, and disconnec
   s.answers.push('Disconnect');
   assert.equal(await s.client.disconnectClaudePanel(), true);
   assert.deepEqual(s.updates.pop(), { section: 'claudeCode', key: 'claudeProcessWrapper', value: undefined, target: 1 });
+});
+
+test('Open question shows the session at the bottom, and a plain show only brings it to the front', async (t) => {
+  const s = await open(t);
+  s.installed.add('anthropic.claude-code');
+  await s.say({ type: 'add', title: 'In the panel', provider: 'claude', place: 'panel', prompt: 'Look around' });
+  await s.say({ type: 'add', title: 'In a terminal', provider: 'codex', place: 'held' });
+  Object.assign(s.fake.board.tasks[0], { state: 'running', group: 'needs-input', attention: 'asked', session: 'session-7', attempt: 1 });
+  Object.assign(s.fake.board.tasks[1], { state: 'running', group: 'needs-input', attention: 'asked', held: true, attempt: 1 });
+  await s.say({ type: 'refresh' });
+  const ran = () => s.executed.splice(0).filter(([name]) => name.startsWith('claude-vscode.') || name.startsWith('workbench.action.terminal.'));
+  ran();
+
+  await s.say({ type: 'show', id: 1 });
+  assert.deepEqual(ran(), [[OPEN_PANEL, 'session-7']]);
+  await s.client.showTask(1, true);
+  assert.deepEqual(ran(), [[OPEN_PANEL, 'session-7'], ['claude-vscode.focusLastMessage'], ['claude-vscode.nextPrompt'], ['claude-vscode.nextPrompt']]);
+
+  // Attaching opens a terminal at its end. One already open is scrolled once it is the active one.
+  await s.client.showTask(2, true);
+  assert.deepEqual(ran(), []);
+  s.vscode.window.activeTerminal = s.terminals[0];
+  await s.client.showTask(2);
+  assert.deepEqual(ran(), []);
+  await s.client.showTask(2, true);
+  assert.deepEqual(ran(), [['workbench.action.terminal.scrollToBottom']]);
+  assert.equal(s.terminals.length, 1);
 });
 
 test('a session the command keeps running can be shown, sent a message and stopped after a yes', async (t) => {
@@ -1961,20 +1996,31 @@ test('Resume queues a task again and starts it, Rename changes only its title, a
   await page.tell({ type: 'resume', id: 2 });
   assert.deepEqual(asked().slice(1), [['requeue', '2'], ['start', '2']]);
   assert.deepEqual(s.executed.filter(([name]) => name === OPEN_PANEL), [[OPEN_PANEL, 'session-7']]);
+  // Resuming a Done card also requeues and starts immediately; resuming a ticketed Claude card opens the panel without a second start.
+  Object.assign(s.fake.board.tasks[1], { state: 'done', group: 'done', ticket: false });
+  await page.tell({ type: 'refresh' });
+  await page.tell({ type: 'resume', id: 2 });
+  assert.deepEqual(asked().slice(3), [['requeue', '2'], ['start', '2']]);
+  assert.equal(s.executed.filter(([name]) => name === OPEN_PANEL).length, 2);
+  Object.assign(s.fake.board.tasks[1], { state: 'starting', group: 'running', ticket: true });
+  await page.tell({ type: 'refresh' });
+  await page.tell({ type: 'resume', id: 2 });
+  assert.equal(asked().length, 5, 'ticketed card opens panel directly without requeue/start');
+  assert.equal(s.executed.filter(([name]) => name === OPEN_PANEL).length, 3);
   // Nothing for one with no agent, a queued one or a running one; and no start when requeue fails.
   Object.assign(s.fake.board.tasks[1], { state: 'running', group: 'running', ticket: false });
   Object.assign(s.fake.board.tasks[0], { state: 'queued', group: 'queued' });
   await page.tell({ type: 'refresh' });
   for (const id of [1, 2, 3]) await page.tell({ type: 'resume', id });
-  assert.equal(asked().length, 3);
+  assert.equal(asked().length, 5);
   Object.assign(s.fake.board.tasks[0], { state: 'review', group: 'review' });
   await page.tell({ type: 'refresh' });
   s.fake.refuse.set('requeue', 'Task #1 cannot be queued');
   await page.tell({ type: 'resume', id: 1 });
   s.fake.refuse.delete('requeue');
-  assert.deepEqual(asked().slice(3), [['requeue', '1']]);
+  assert.deepEqual(asked().slice(5), [['requeue', '1']]);
   assert.equal(s.terminals.length, 1);
-  assert.equal(asked().filter(([verb]) => verb === 'start').length, 1);
+  assert.equal(asked().filter(([verb]) => verb === 'start').length, 2);
 
   // Rename: the typed title, trimmed. Nothing when the box is cancelled, empty or unchanged, and
   // no box at all while a session runs.
@@ -2110,21 +2156,14 @@ test('Refine draft runs refine in a terminal as picked, reads its result only af
   assert.deepEqual(page.last('refineFailed'), { type: 'refineFailed', id: 'r1', why: 'It ended with exit code 1.' });
   assert.deepEqual(fs.readdirSync(folder), []);
 
-  // Refine draft with…: Codex, its default sign-in, a model and an effort, kept as ui.refine-with.
-  s.client.models = { codex: { at: 1, choices: [{ value: 'gpt-6.2-sol', id: 'gpt-6.2-sol', label: 'GPT 6.2 Sol', efforts: ['medium', 'high'], default: true }] } };
-  s.answers.push(
-    (items) => items.find((i) => i.value === 'codex'),
-    (items) => items[0],
-    (items) => items.find((i) => i.value === 'gpt-6.2-sol'),
-    (items) => items.find((i) => i.value === 'high'),
-  );
-  await page.tell({ type: 'refine', id: 'r2', draft: 'Rename it', with: true });
-  await s.client.prefs_;
+  // Whoever the button's arrow picked: Codex, a sign-in, a model and an effort, passed on as named,
+  // with nothing asked in the editor.
+  const pick = { provider: 'codex', account: 'work', model: 'gpt-6.2-sol', effort: 'high' };
+  await page.tell({ type: 'refine', id: 'r2', draft: 'Rename it', pick });
   r = round(1);
-  assert.deepEqual(r.args, ['--project', s.root, 'refine', '--draft-file', r.draft, '--result-file', r.result, '--provider', 'codex', '--model', 'gpt-6.2-sol', '--effort', 'high', '--pause']);
+  assert.deepEqual(r.args, ['--project', s.root, 'refine', '--draft-file', r.draft, '--result-file', r.result, '--provider', 'codex', '--account', 'work', '--model', 'gpt-6.2-sol', '--effort', 'high', '--pause']);
   assert.notEqual(r.result, round(0).result);
-  const pick = { provider: 'codex', account: '', model: 'gpt-6.2-sol', effort: 'high' };
-  assert.deepEqual(JSON.parse(s.fake.kept.prefs['ui.refine-with']), pick);
+  assert.deepEqual(page.last('refining'), { type: 'refining', id: 'r2', words: 'Codex, on work, gpt-6.2-sol, high effort' });
   // Questions come back after a 0, to this view, with who was asked.
   const questions = [
     { question: 'Keep /settings working?', reason: 'Bookmarks link to it.', suggested: 'Yes, with a redirect.' },
@@ -2138,7 +2177,7 @@ test('Refine draft runs refine in a terminal as picked, reads its result only af
   const answers = [{ question: questions[0].question, answer: 'Yes, with a permanent redirect.' }, { question: questions[1].question, answer: '' }];
   await page.tell({ type: 'refine', id: 'r3', draft: 'Rename it', answers, pick });
   r = round(2);
-  assert.deepEqual(r.args, ['--project', s.root, 'refine', '--draft-file', r.draft, '--answers-file', r.answers, '--result-file', r.result, '--provider', 'codex', '--model', 'gpt-6.2-sol', '--effort', 'high', '--pause']);
+  assert.deepEqual(r.args, ['--project', s.root, 'refine', '--draft-file', r.draft, '--answers-file', r.answers, '--result-file', r.result, '--provider', 'codex', '--account', 'work', '--model', 'gpt-6.2-sol', '--effort', 'high', '--pause']);
   const seen = command(2, 0, { kind: 'revision', revision: 'Rename the settings page to Preferences.', questions: [], assumptions: ['Only the nav links to it.'], mode: 'draft' });
   assert.deepEqual(seen, { draft: 'Rename it', answers });
   assert.deepEqual(page.last('refined'), { type: 'refined', id: 'r3', kind: 'revision', revision: 'Rename the settings page to Preferences.', questions: [], assumptions: ['Only the nav links to it.'], mode: 'draft', pick });
@@ -2153,7 +2192,7 @@ test('Refine draft runs refine in a terminal as picked, reads its result only af
 
   // With 0.11.1: no terminal, and the editor says what it needs.
   s.client.command = '0.11.1';
-  await page.tell({ type: 'refine', id: 'r5', draft: 'Rename it', with: true });
+  await page.tell({ type: 'refine', id: 'r5', draft: 'Rename it', pick });
   assert.equal(s.terminals.length, 4);
   assert.ok(s.shown.info.some((text) => /Refine draft needs the entomatica command 0\.12\.0/.test(text)));
 });
@@ -2719,6 +2758,25 @@ test('finishReview stops, closes panel first, streams verbose output, and fixFin
     ['--provider', '--model', '--effort', '--permission', '--place', '--account'].map((flag) => customCall[customCall.indexOf(flag) + 1]),
     ['claude', 'sonnet', 'medium', 'auto', 'panel', 'acct1'],
   );
+});
+
+test('Finish finds an Antigravity tab restored by a reload and not shown since by the title Antigravity gave its conversation', async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  const task = { id: 4, title: 'Look around', provider: 'antigravity', place: 'panel', session: 'conv-abc123' };
+  const tab = (label) => ({ label, input: { viewType: 'mainThreadWebview-entomatica.antigravityTab' } });
+  const mine = tab('Tour of the project');
+  const closed = [];
+  s.vscode.window.tabGroups = { all: [{ tabs: [mine, tab('Another conversation')] }], close: async (tabs) => void closed.push(...tabs) };
+  const listed = new Map([['conv-abc123', { title: 'Tour of the project' }], ['conv-other', { title: 'Another conversation' }]]);
+  s.client.antigravity = () => ({ conversations: async () => listed });
+  await s.client.closeTaskPanel(task, () => {});
+  assert.deepEqual(closed, [mine]);
+
+  // Two conversations with one title: neither tab is taken for the task's.
+  closed.length = 0;
+  listed.get('conv-other').title = 'Tour of the project';
+  await s.client.closeTaskPanel(task, () => {});
+  assert.deepEqual(closed, []);
 });
 
 test('finishReview serializes concurrent finishes, broadcasts progress, and offers Finish Locally on remote failure', async (t) => {

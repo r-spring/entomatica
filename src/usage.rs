@@ -359,6 +359,7 @@ fn read_agy_usage(printed: &str) -> Result<Vec<Window>> {
 struct Answer {
     who: Result<Who>,
     windows: Result<Vec<Window>>,
+    models: Option<Vec<crate::models::Model>>,
 }
 
 fn signed_out() -> anyhow::Error {
@@ -370,8 +371,9 @@ fn ask(provider: &str, account: &str) -> Answer {
         "claude" => {
             let who = Talk::start(provider, &["auth", "status"], account).and_then(Talk::all).and_then(|printed| read_claude_who(&printed));
             if matches!(&who, Ok(who) if who.signed_in == Some(false)) {
-                return Answer { who, windows: Err(signed_out()) };
+                return Answer { who, windows: Err(signed_out()), models: None };
             }
+            let mut models = None;
             let windows = (|| {
                 let mut talk = Talk::start_for(
                     provider,
@@ -383,18 +385,23 @@ fn ask(provider: &str, account: &str) -> Answer {
                     talk.say(&json!({ "type": "control_request", "request_id": id, "request": { "subtype": subtype } }))?;
                     let answer = talk.hear(|m| m["type"] == "control_response" && m["response"]["request_id"] == id)?;
                     ensure!(answer["response"]["subtype"] == "success", "it refused to say how much is used. Its version may not answer that");
-                    if id == "usage" {
+                    if id == "initialize" {
+                        let parsed = crate::models::read_claude(&answer["response"]["response"]["models"]);
+                        if !parsed.is_empty() {
+                            models = Some(parsed);
+                        }
+                    } else if id == "usage" {
                         return read_claude_usage(&answer["response"]["response"]);
                     }
                 }
                 bail!("it did not answer")
             })();
-            Answer { who, windows }
+            Answer { who, windows, models }
         }
         "codex" => {
             let mut talk = match Talk::start(provider, &["app-server"], account) {
                 Ok(talk) => talk,
-                Err(error) => return Answer { who: Err(anyhow::anyhow!("{error:#}")), windows: Err(error) },
+                Err(error) => return Answer { who: Err(anyhow::anyhow!("{error:#}")), windows: Err(error), models: None },
             };
             let who = (|| {
                 talk.request(1, "initialize", json!({ "clientInfo": { "name": "entomatica", "version": env!("CARGO_PKG_VERSION") }, "capabilities": {} }), false)?;
@@ -406,7 +413,41 @@ fn ask(provider: &str, account: &str) -> Answer {
                 Ok(_) => talk.request(3, "account/rateLimits/read", json!({}), false).and_then(|answer| read_codex_usage(&answer)),
                 Err(error) => Err(anyhow::anyhow!("{error:#}")),
             };
-            Answer { who, windows }
+            let models = if matches!(&who, Ok(who) if who.signed_in != Some(false)) {
+                let mut rows: Vec<Value> = Vec::new();
+                let mut cursor: Option<String> = None;
+                let mut next_id = 4u64;
+                let mut ok = true;
+                for _ in 0..100 {
+                    let params = match &cursor {
+                        Some(cursor) => json!({ "cursor": cursor }),
+                        None => json!({}),
+                    };
+                    match talk.request(next_id, "model/list", params, false) {
+                        Ok(page) => {
+                            next_id += 1;
+                            rows.extend(page["data"].as_array().cloned().unwrap_or_default());
+                            match page["nextCursor"].as_str().filter(|c| !c.is_empty() && cursor.as_deref() != Some(*c)) {
+                                Some(more) => cursor = Some(more.to_owned()),
+                                None => break,
+                            }
+                        }
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    let parsed = crate::models::read_codex(&rows);
+                    (!parsed.is_empty()).then_some(parsed)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Answer { who, windows, models }
         }
         "grok" => {
             let windows = (|| {
@@ -436,7 +477,7 @@ fn ask(provider: &str, account: &str) -> Answer {
                 String::new()
             };
             let who = Ok(Who { signed_in: windows.is_ok().then_some(true), email, ..Who::default() });
-            Answer { who, windows }
+            Answer { who, windows, models: None }
         }
         "antigravity" => {
             let windows = Talk::start(provider, &["usage", "--json"], account).and_then(Talk::all).and_then(|printed| read_agy_usage(&printed));
@@ -448,11 +489,11 @@ fn ask(provider: &str, account: &str) -> Answer {
                 String::new()
             };
             let who = Ok(Who { signed_in: windows.is_ok().then_some(true), email, ..Who::default() });
-            Answer { who, windows }
+            Answer { who, windows, models: None }
         }
         other => {
             let unknown = || anyhow::anyhow!("Unknown provider {other}. Use one of: {}", PROVIDERS.join(", "));
-            Answer { who: Err(unknown()), windows: Err(unknown()) }
+            Answer { who: Err(unknown()), windows: Err(unknown()), models: None }
         }
     }
 }
@@ -584,7 +625,7 @@ pub fn next(provider: &str, from: &str, model: &str, limited: &[(String, u64)]) 
 }
 
 // Ask one sign-in's program and keep what it said beside what was known before.
-fn read(sign_in: &SignIn) -> Reading {
+fn read(sign_in: &SignIn) -> (Reading, Option<Vec<crate::models::Model>>) {
     let before = kept(&sign_in.provider, &sign_in.dir);
     let mut reading = before.clone().unwrap_or_default();
     reading.provider.clone_from(&sign_in.provider);
@@ -596,7 +637,7 @@ fn read(sign_in: &SignIn) -> Reading {
         reading.signed_in = None;
         reading.windows.clear();
         reading.error = "its program is not on this computer".to_owned();
-        return reading;
+        return (reading, None);
     }
     let answer = ask(&sign_in.provider, &sign_in.account);
     let mut problems: Vec<String> = Vec::new();
@@ -635,7 +676,7 @@ fn read(sign_in: &SignIn) -> Reading {
         }
     }
     reading.error = problems.join("; ").chars().filter(|c| !c.is_control()).take(300).collect();
-    reading
+    (reading, answer.models)
 }
 
 /// Ask the programs of the sign-ins named, all at once, and keep what each says. A sign-in asked
@@ -653,7 +694,7 @@ pub fn sync(only: Option<&str>, account: Option<&str>, fresh: u64) -> Result<Vec
         ensure!(!wanted.is_empty(), "No {provider} sign-in goes by {name}");
     }
     let asked_at = now();
-    let done: Vec<(SignIn, Reading, bool)> = thread::scope(|scope| {
+    let done: Vec<(SignIn, Reading, bool, Option<Vec<crate::models::Model>>)> = thread::scope(|scope| {
         let running: Vec<_> = wanted
             .into_iter()
             .map(|sign_in| {
@@ -663,10 +704,10 @@ pub fn sync(only: Option<&str>, account: Option<&str>, fresh: u64) -> Result<Vec
                 let handle = scope.spawn(move || {
                     let recent = kept(&sign_in.provider, &sign_in.dir).filter(|r| fresh > 0 && asked_at.saturating_sub(r.asked) < fresh);
                     match recent {
-                        Some(reading) => (sign_in, reading, false),
+                        Some(reading) => (sign_in, reading, false, None),
                         None => {
-                            let reading = read(&sign_in);
-                            (sign_in, reading, true)
+                            let (reading, models) = read(&sign_in);
+                            (sign_in, reading, true, models)
                         }
                     }
                 });
@@ -684,17 +725,26 @@ pub fn sync(only: Option<&str>, account: Option<&str>, fresh: u64) -> Result<Vec
                     reading.dir.clone_from(&dir);
                     reading.asked = asked_at;
                     reading.error = "sync worker panicked".to_owned();
-                    (SignIn { provider, account, dir }, reading, true)
+                    (SignIn { provider, account, dir }, reading, true, None)
                 }
             })
             .collect()
     });
-    for (_, reading, asked) in &done {
-        if *asked {
-            keep(reading)?;
+    let mut discovered: Vec<(String, String, Vec<crate::models::Model>)> = Vec::new();
+    let mut out = Vec::with_capacity(done.len());
+    for (sign_in, reading, asked, models) in done {
+        if asked {
+            keep(&reading)?;
         }
+        if let Some(models) = models {
+            if !discovered.iter().any(|(p, _, _)| p == &sign_in.provider) {
+                discovered.push((sign_in.provider.clone(), sign_in.account.clone(), models));
+            }
+        }
+        out.push((sign_in, reading, asked));
     }
-    Ok(done)
+    let _ = crate::models::record_many(discovered, asked_at as i64);
+    Ok(out)
 }
 
 /// A window's name as people say it: "5h", "week", "Fable week".
