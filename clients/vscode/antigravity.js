@@ -549,6 +549,7 @@ function create(host) {
     }
   };
 
+  const stops = new Map(); // conversation -> how many times this window stopped it
   const sendMessage = (conversation, text, plan, execution) =>
     call('SendUserCascadeMessage', { cascadeId: conversation, items: [{ text }], cascadeConfig: { plannerConfig: { planModel: plan, ...(execution ? { planExecuteConfig: { executionModel: execution } } : {}) } } });
 
@@ -592,13 +593,17 @@ function create(host) {
     },
 
     // Sends one message as the person's turn, with the planner (and executor) for the task's model.
+    // One still waiting for the model list when its conversation is stopped is not sent.
     async send(conversation, text, { model, effort, orchestrator } = {}) {
+      const before = stops.get(conversation);
       const chosen = await selection(model || undefined, effort || undefined, orchestrator);
+      if (stops.get(conversation) !== before) throw new Error('The conversation was stopped before its message was sent.');
       await sendMessage(conversation, text, chosen.plan, chosen.execution);
     },
 
     // Cancels every running descendant, then the conversation itself.
     async stop(conversation) {
+      stops.set(conversation, (stops.get(conversation) || 0) + 1);
       try {
         const answer = await call('GetAllCascadeTrajectories', {});
         const summaries = answer && answer.trajectorySummaries;
