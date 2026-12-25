@@ -1595,6 +1595,7 @@ class Client {
     if (this.state.mode !== 'board' || !this.board) return;
     webview.postMessage({ type: 'board', trusted: this.trusted, board: this.board });
     if (this.events.length) webview.postMessage({ type: 'events', events: this.events });
+    for (const known of this.prMessages()) webview.postMessage(known);
     webview.postMessage({ type: 'prefs', prefs: this.prefs });
     webview.postMessage({ type: 'look', look: this.look || {} });
     webview.postMessage({ type: 'accounts', accounts: this.accounts });
@@ -1726,7 +1727,7 @@ class Client {
         this.readChat();
         this.claudeByItself();
         return;
-      case 'board':
+      case 'board': {
         this.starting = false;
         if (!message.board || message.board.version !== SNAPSHOT_VERSION || !Array.isArray(message.board.tasks)) {
           this.setState({ mode: 'error', error: 'This board was written by a different version of the entomatica command. Update this extension.' });
@@ -1737,11 +1738,13 @@ class Client {
         this.doneInPanel(this.board, message.board);
         // With 0.16.0: a task that went Running or left it has its sign-in asked, where allowed.
         this.readAtRuns(this.board, message.board);
+        const first = !this.board;
         this.board = message.board;
         this.trusted = message.trusted !== false;
         this.adoptTerminals();
         this.pruneClosing();
         this.setState({ mode: 'board', error: '' });
+        if (first) for (const known of this.prMessages()) this.post(known);
         this.showStatus();
         // A worktree task the board says is due brings its work into the project folder.
         this.deliverDue();
@@ -1751,6 +1754,7 @@ class Client {
         this.scheduledStarts();
         this.codexByItself();
         break;
+      }
       case 'events': {
         if (!Array.isArray(message.events)) return;
         const last = this.events.length ? this.events[this.events.length - 1].id : 0;
@@ -2402,6 +2406,14 @@ class Client {
     const search = this.prArgs(message.search);
     const out = await this.runQuiet(['pr', 'list', '--state', state, ...(search ? ['--search', search] : []), '--json'], 60000);
     let data; try { data = out.ok ? JSON.parse(out.stdout) : undefined; } catch { data = undefined; }
+    // The newest one from a task's own branch is that task's, and its card shows it.
+    const mine = {};
+    for (const pr of Array.isArray(data?.prs) ? data.prs : []) {
+      const id = Number(/^entomatica\/([1-9]\d{0,8})$/.exec(pr && pr.headRefName)?.[1]);
+      const known = mine[id] || this.keptPrs()[id]?.pr;
+      if (this.task(id)?.isolated && !(known && known.number > pr.number)) mine[id] = pr;
+    }
+    await this.keepPrs(mine);
     webview.postMessage({ type: 'prList', repo: data?.repo || null, prs: Array.isArray(data?.prs) ? data.prs : [],
       available: !!data || !/not on GitHub, GitLab|no Git remote/i.test(out.error), error: data ? '' : out.error || 'Could not read pull requests.' });
   }
@@ -2411,6 +2423,7 @@ class Client {
     const base = this.prArgs(message.base);
     const out = await this.runQuiet(['pr', 'preview', '--task', String(id), ...(base ? ['--base', base] : []), '--json'], 60000);
     let preview; try { preview = out.ok ? JSON.parse(out.stdout) : undefined; } catch { preview = undefined; }
+    if (preview?.existingPr) await this.keepPrs({ [id]: preview.existingPr });
     webview.postMessage({ type: 'prPreview', taskId: id, request: message.request, preview, error: preview ? '' : out.error || 'Could not read the PR preview.' });
   }
   async prCreate(id, webview, message) {
@@ -2440,7 +2453,31 @@ class Client {
     if (!atLeast(this.command, PR_CLI)) return this.tooOld('Pull requests', PR_CLI);
     const out = await this.runQuiet(['pr', 'status', '--task', String(id), '--json'], 60000);
     let data; try { data = out.ok ? JSON.parse(out.stdout) : undefined; } catch { data = undefined; }
-    webview.postMessage({ type: 'prStatus', taskId: id, pr: data?.pr || null, error: data ? '' : out.error || '' });
+    if (data) await this.keepPrs({ [id]: data.pr || null });
+    else webview.postMessage({ type: 'prStatus', taskId: id, pr: null, error: out.error || 'The command answered with something this board cannot read.' });
+  }
+  // What was last read of each task's pull request, by task id: { pr, at }. It is kept with this
+  // folder's own state, so that its card still shows it after the window is loaded again, with the
+  // time it was read. Nothing here reads one by itself.
+  keptPrs() {
+    const kept = this.context.workspaceState.get('prs', {})[this.root()];
+    return isPlain(kept) ? kept : {};
+  }
+  prMessages() {
+    return Object.entries(this.keptPrs()).filter(([id]) => this.task(Number(id))).map(([id, { pr, at }]) => ({ type: 'prStatus', taskId: Number(id), pr, at, error: '' }));
+  }
+  async keepPrs(found) {
+    const ids = Object.keys(found);
+    if (!ids.length) return;
+    // A task taken off the board takes its own along.
+    const kept = Object.fromEntries(Object.entries(this.keptPrs()).filter(([id]) => this.task(Number(id))));
+    const at = Date.now();
+    for (const id of ids) {
+      if (found[id]) kept[id] = { pr: found[id], at };
+      else delete kept[id];
+    }
+    await this.context.workspaceState.update('prs', { ...this.context.workspaceState.get('prs', {}), [this.root()]: kept });
+    for (const id of ids) this.post({ type: 'prStatus', taskId: Number(id), pr: found[id], at, error: '' });
   }
 
   async readDaily(webview) {
@@ -8533,7 +8570,8 @@ function activate(context) {
       }),
       models: () => client.reviewModels(),
       tasks: () => client.reviewable(),
-      start: (taskId) => client.runQuiet(['start', String(taskId)]),
+      // Where the task opens, as Start on its card does, once the board has it.
+      start: async (id) => { if (await client.until(() => client.task(id))) await client.start(id, true); },
     });
     reviewEditor.register(context);
   } else {

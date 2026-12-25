@@ -67,6 +67,7 @@ function open(t, { folder = true, command = '0.29.1' } = {}) {
     TerminalLocation: { Panel: 1, Editor: 2 },
     ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
     ThemeIcon: class {},
+    EventEmitter: class { event = never; fire() {} dispose() {} },
     Uri: { joinPath: (base, ...parts) => ({ fsPath: path.join(base.fsPath, ...parts) }), file: (fsPath) => ({ fsPath }), parse: (text) => ({ text }), from: (parts) => ({ ...parts }) },
     env: { clipboard: { writeText: async () => {} }, openExternal: async () => {} },
     extensions: { getExtension: () => undefined },
@@ -106,6 +107,7 @@ function open(t, { folder = true, command = '0.29.1' } = {}) {
       },
       registerTextDocumentContentProvider: never,
     },
+    comments: { createCommentController: () => ({ dispose() {} }) },
     commands: {
       registerCommand: (name, run) => {
         w.commands.set(name, run);
@@ -216,6 +218,56 @@ test('Run a plan\u2026 lists the project\u2019s plans, opens the one picked, and
   assert.match(w.shown.info.at(-1).text, /the task of plan "shared\/ship\.plan\.json" is in Queued/);
   assert.deepEqual(page.last('planRunResult'), { type: 'planRunResult', ok: true, file: 'shared/ship.plan.json' });
   assert.deepEqual(w.sent('start'), []);
+});
+
+test('A pull request read once stays on its task\u2019s card, and nothing asks the remote by itself', async (t) => {
+  const w = open(t);
+  const page = w.page();
+  const pr = (number, branch, more) => ({ number, title: 'PR ' + number, state: 'OPEN', headRefName: branch, host: 'github', url: 'https://github.com/x/y/pull/' + number, ...more });
+  const task = (id, more) => ({ id, title: 'Task ' + id, state: 'review', isolated: true, attempt: 1, ...more });
+  w.client.state = { mode: 'board' };
+  w.client.board = { tasks: [task(3), task(4, { isolated: false }), task(5)] };
+  // The list the person opened: the newest from a task's own branch is its own.
+  w.reply = (argv) => (argv[1] === 'list'
+    ? { out: JSON.stringify({ repo: null, prs: [pr(12, 'entomatica/3'), pr(9, 'entomatica/3', { state: 'CLOSED' }), pr(10, 'entomatica/4'), pr(11, 'entomatica/99'), pr(8, 'fix-nav')] }) } : {});
+  await w.client.handle({ type: 'prList' }, page);
+  const told = () => page.posted.filter((said) => said.type === 'prStatus').map((said) => [said.taskId, said.pr && said.pr.number, said.error]);
+  assert.deepEqual(told(), [[3, 12, '']]);
+  // A page opened later is told what is known, from what was kept.
+  const calls = w.calls.length, later = w.page();
+  w.client.greet(later);
+  assert.equal(later.last('prStatus').pr.number, 12);
+  assert.equal(w.calls.length, calls);
+
+  // Refresh on the card: a look that failed says why and keeps what was read; none takes it away.
+  w.reply = () => ({ refused: 'gh is not signed in' });
+  await w.client.handle({ type: 'prStatus', id: 3 }, page);
+  assert.match(page.last('prStatus').error, /not signed in/);
+  assert.equal(w.client.keptPrs()[3].pr.number, 12);
+  w.reply = () => ({ out: '{"pr":null}' });
+  await w.client.handle({ type: 'prStatus', id: 3 }, page);
+  assert.deepEqual(w.client.keptPrs(), {});
+});
+
+test('Start, offered once Review diff with\u2026 added its task, starts it where it can be watched', async (t) => {
+  const w = open(t);
+  const page = w.page();
+  const added = { id: 8, title: 'Review of 3', state: 'queued', ready: true, provider: 'claude', place: 'terminal', attempt: 0 };
+  w.client.state = { mode: 'board' };
+  w.client.board = { tasks: [added] };
+  w.client.models = { claude: { choices: [{ value: 'opus', label: 'Opus' }] } };
+  w.reply = (argv) => (argv[0] === 'review' ? { out: '{"id":8}' } : {});
+  w.answers.pick = (items) => items[0];
+  w.answers.info = (text, options, buttons) => buttons[0];
+  // The card's menu asks for it by number and title.
+  await w.client.handle({ type: 'reviewDiffWith', id: 3, title: 'Fix the nav' }, page);
+  const [name, about] = w.executed.at(-1);
+  assert.deepEqual([name, about], ['entomatica.review.diffWith', { id: 3, title: 'Fix the nav' }]);
+  await w.commands.get(name)(about);
+  assert.match(w.shown.info[0].text, /Fix the nav.*Opus/);
+  assert.deepEqual(w.sent('review', 'task')[0].slice(2, 3), ['3']);
+  assert.equal(w.terminals.length, 1, 'in a terminal of this window');
+  assert.deepEqual(w.sent('start'), [], 'never out of sight');
 });
 
 test('Capability profiles: a saved profile comes with everything it holds, and one or a list that cannot be read is said', async (t) => {
