@@ -13,6 +13,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { StringDecoder } = require('string_decoder');
 // The files of the board page, in the order they load.
 const PAGE = require('./media/board/manifest.js');
 // Dictate: the microphone and the local speech programs.
@@ -497,12 +498,14 @@ function streamCommand(file, args, cwd, onLine) {
     let outBuf = '';
     let errBuf = '';
     let settled = false;
+    // A letter of more than one byte can be split over two chunks.
+    const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
     const flush = (stream, buf) => {
       const text = buf.trimEnd();
       if (text && onLine) onLine(stream, text);
     };
     const pump = (stream, chunk) => {
-      const text = chunk.toString('utf8');
+      const text = decoders[stream].write(chunk);
       if (stream === 'stdout') {
         stdout += text;
         outBuf += text;

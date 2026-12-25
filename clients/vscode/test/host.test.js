@@ -569,6 +569,27 @@ test('the sidebar starts when what a refinement left behind cannot be removed', 
   }
 });
 
+test('Finish shows a letter whole when the command\u2019s words arrive in pieces', async (t) => {
+  const s = await open(t, true, { command: '0.28.1' });
+  s.fake.board.tasks.push({ id: 1, title: 'Set aside', isolated: true, state: 'review', group: 'review', attempt: 1, provider: 'claude', place: 'terminal', session: '', held: false, ticket: false, needs: [], ready: true });
+  await s.say({ type: 'refresh' });
+  s.fake.spawn = (args) => {
+    if (!args.includes('finish')) return s.fake.follow(args);
+    const child = fakeChild();
+    const words = Buffer.from('Conflict in na\u00efve.txt\n');
+    const cut = words.indexOf(0xc3) + 1; // between the two bytes of the letter
+    setImmediate(() => {
+      for (const name of ['stdout', 'stderr']) for (const piece of [words.subarray(0, cut), words.subarray(cut)]) child[name].emit('data', piece);
+      child.emit('close', 1);
+    });
+    return child;
+  };
+  await s.say({ type: 'finish', id: 1 });
+  const said = s.outputs.find((channel) => channel.name === 'Entomatica: Finish').lines;
+  assert.deepEqual(said.filter((line) => /\] \[std(out|err)\]/.test(line)).map((line) => line.replace(/^.*\] \[/, '[')), ['[stdout] Conflict in na\u00efve.txt', '[stderr] Conflict in na\u00efve.txt']);
+  assert.equal(s.client.finishLogs.get(1).error, 'Conflict in na\u00efve.txt');
+});
+
 test('a task keeps its agent, where it opens and its prompt, and starts where it opens', async (t) => {
   const s = await open(t);
   const add = (form) => s.say({ type: 'add', worktree: false, provider: '', place: 'terminal', prompt: '', ...form });
