@@ -3020,6 +3020,8 @@ class Client {
     const id = task.id;
     const owner = this.owners.get(id);
     const sessions = new Set([task.session, owner && owner.conversation].filter((s) => typeof s === 'string' && s.trim().length >= 6));
+    const unheld = task.provider === 'antigravity' ? [...sessions].find((conv) => !this.agyTabs.has(conv)) : undefined;
+    const agyTitle = unheld ? await this.agyTabTitle(unheld) : '';
     for (const conv of sessions) {
       const tab = this.agyTabs.get(conv);
       if (tab) {
@@ -3058,7 +3060,7 @@ class Client {
         const uriStr = String((input.uri && (input.uri.path || input.uri.fsPath || String(input.uri))) || '');
         const idStr = String(input.id || input.sessionId || input.conversationId || '');
         const matchSession = [...sessions].some((s) => uriStr.includes(s) || idStr.includes(s));
-        const matchAgyTitle = /entomatica\.antigravityTab$/.test(vt) && (label.startsWith(prefix) || (task.title && label.includes(short(task.title))));
+        const matchAgyTitle = /entomatica\.antigravityTab$/.test(vt) && (label.startsWith(prefix) || (agyTitle && label === agyTitle) || (task.title && label.includes(short(task.title))));
         const matchExactLabel = label === expectedLabel || label.startsWith(prefix);
         if (matchSession || matchAgyTitle || matchExactLabel) toClose.push(tab);
       }
@@ -5756,7 +5758,7 @@ class Client {
     owner.conversation = conversation;
     this.setState();
     try {
-      await this.openAgyTab(conversation, { title: owner.title, folder: owner.folder, automatic });
+      await this.openAgyTab(conversation, { folder: owner.folder, automatic });
     } catch (error) {
       return end('failed', `Its tab did not open: ${reason(error)}`);
     }
@@ -5963,7 +5965,10 @@ class Client {
     } catch {
       all = undefined;
     }
-    if (all) for (const owner of [...this.owners.values()]) this.followOne(owner, all);
+    if (all) {
+      for (const owner of [...this.owners.values()]) this.followOne(owner, all);
+      this.nameAgyTabs(all);
+    }
     this.followSoon();
   }
 
@@ -6011,7 +6016,7 @@ class Client {
       if (!(await this.agreeAntigravity())) return;
     }
     try {
-      await this.openAgyTab(conversation, { title: (owner && owner.title) || task.title, folder: owner ? owner.folder : '' });
+      await this.openAgyTab(conversation, { folder: owner ? owner.folder : '' });
     } catch (error) {
       vscode.window.showErrorMessage(`Entomatica: the conversation of #${id} did not open. ${reason(error)}`);
     }
@@ -6047,13 +6052,13 @@ class Client {
   }
 
   // ---- The tab of a task's own ----
-  async openAgyTab(conversation, { title = '', folder = '', automatic = false } = {}) {
+  async openAgyTab(conversation, { folder = '', automatic = false } = {}) {
     const open = this.agyTabs.get(conversation);
     if (open) {
       open.reveal();
       return open;
     }
-    const made = await this.antigravity().tab(conversation, { title, folder: folder || undefined, dark: this.darkTheme() });
+    const made = await this.antigravity().tab(conversation, { folder: folder || undefined, dark: this.darkTheme() });
     const meanwhile = this.agyTabs.get(conversation);
     if (meanwhile) {
       meanwhile.reveal();
@@ -6068,11 +6073,37 @@ class Client {
 
   attachAgyTab(conversation, tab) {
     this.agyTabs.set(conversation, tab);
+    // Antigravity's own logo says whose tab it is, as Claude's and Codex's do on theirs.
+    const { extensionUri } = vscode.extensions.getExtension(agy.EXTENSION) || {};
+    if (extensionUri) tab.iconPath = vscode.Uri.joinPath(extensionUri, 'img', 'logo.png');
     const listening = tab.webview.onDidReceiveMessage((message) => this.agyBridge(message, tab).catch(() => undefined));
     tab.onDidDispose(() => {
       listening.dispose();
       if (this.agyTabs.get(conversation) === tab) this.agyTabs.delete(conversation);
     });
+    // One opened or restored with no task running is not followed, so it is named here.
+    this.antigravity().conversations().then((all) => this.nameAgyTabs(all)).catch(() => undefined);
+  }
+
+  // Each tab is titled as Antigravity titles its conversation, and again when that changes. One it
+  // has not titled yet keeps the title it has.
+  nameAgyTabs(all) {
+    for (const [conversation, tab] of this.agyTabs) {
+      const { title } = all.get(conversation) || {};
+      if (title && tab.title !== title) tab.title = title;
+    }
+  }
+
+  // The title an Antigravity conversation's tab has when this window holds no such tab: one from
+  // before a reload that has not been shown since. '' when it is not known or two share it.
+  async agyTabTitle(conversation) {
+    try {
+      const all = await this.antigravity().conversations();
+      const { title = '' } = all.get(conversation) || {};
+      return [...all.values()].filter((c) => c.title === title).length === 1 ? title : '';
+    } catch {
+      return '';
+    }
   }
 
   // What the tab's frame asks: persist onboarding/UI storage in this profile's globalState under
@@ -6122,7 +6153,7 @@ class Client {
     });
     let made;
     try {
-      made = await this.antigravity().tab(saved.conversation, { title: saved.title, folder: saved.folder, dark: this.darkTheme() });
+      made = await this.antigravity().tab(saved.conversation, { folder: saved.folder, dark: this.darkTheme() });
     } catch {
       made = undefined;
     }
@@ -6133,7 +6164,6 @@ class Client {
       return;
     }
     tab.webview.options = made.options;
-    tab.title = made.title;
     this.attachAgyTab(saved.conversation, tab);
     tab.webview.html = made.html;
   }

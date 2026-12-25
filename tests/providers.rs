@@ -2505,6 +2505,8 @@ fn panel() {
     let first: Value = serde_json::from_str(lines[1]).unwrap();
     assert_eq!(first["type"], "user");
     assert_eq!(first["message"]["content"], "Panel prompt");
+    // The mark Claude's panel looks for before it names its tab from a prompt.
+    assert_eq!(first["origin"], json!({ "kind": "human" }));
     assert_eq!(lines[2], "{\"type\":\"later\"}");
     let task = bench.task(1);
     assert_eq!(task["state"], "review");

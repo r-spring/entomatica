@@ -68,6 +68,13 @@ test('the server list is mapped as the original maps it, and Stop cancels runnin
     [[true, false, false, false, false], [false, false, false, true, false], [false, false, false, false, true], [true, true, false, false, false], [false, false, true, false, false], [false, false, false, false, false]]);
   assert.deepEqual([agy.conversationsFrom({}).size, agy.conversationsFrom('no').size], [0, 0]);
 
+  // Its title is the one the person gave it, else the one Antigravity made, else none.
+  const titled = agy.conversationsFrom({ trajectorySummaries: {
+    made: { ...summary('c:/w/a'), summary: ' Fix the\nfooter ' }, given: { ...summary('c:/w/a'), summary: 'Fix the footer', annotations: { title: 'Footer' } },
+    blank: { ...summary('c:/w/a'), summary: ' ', annotations: { archived: true } },
+  } }, 'win32');
+  assert.deepEqual(['made', 'given', 'blank'].map((k) => titled.get(k).title), ['Fix the footer', 'Footer', undefined]);
+
   const family = agy.conversationsFrom({ trajectorySummaries: {
     coord: summary('c:/w/a'), worker: summary('c:/w/a', { running: true, meta: { parentConversationId: 'coord', rootConversationId: 'coord' } }),
     idleCoord: summary('c:/w/b'), killedWorker: { ...summary('c:/w/b', { running: true, meta: { parentConversationId: 'idleCoord', rootConversationId: 'idleCoord' } }), killed: true },
@@ -251,21 +258,21 @@ test("the task's tab: its address, policy, sandbox and state, the links the brid
   let mintAnswer = { status: 200, body: JSON.stringify({ bootstrapToken: 'bt-1' }) };
   const f = fakeHost({ mint: (req) => { mints.push(req); return mintAnswer; } });
   const panel = agy.create(f.host);
-  const shown = await panel.tab('conv/1', { title: 'Fix </script>', folder: 'c:\\repo' });
+  const shown = await panel.tab('conv/1', { folder: 'c:\\</script>' });
   assert.deepEqual([shown.viewType, shown.title, shown.options, shown.origin, shown.state],
-    ['entomatica.antigravityTab', 'Antigravity · Fix </script>', { enableScripts: true, retainContextWhenHidden: true }, 'http://127.0.0.1:4100', { conversation: 'conv/1', title: 'Fix </script>', folder: 'c:\\repo' }]);
-  assert.equal(shown.url, 'http://127.0.0.1:4100/c/conv%2F1?extensionView=true&extensionVariant=vs-code&useWebSocket=true&hostTheme=dark&enableMicrophone=false&platform=electron&workspaceUri=file%3A%2F%2F%2Fc%253A%2Frepo#t=bt-1');
+    ['entomatica.antigravityTab', 'Antigravity', { enableScripts: true, retainContextWhenHidden: true }, 'http://127.0.0.1:4100', { conversation: 'conv/1', folder: 'c:\\</script>' }]);
+  assert.equal(shown.url, 'http://127.0.0.1:4100/c/conv%2F1?extensionView=true&extensionVariant=vs-code&useWebSocket=true&hostTheme=dark&enableMicrophone=false&platform=electron&workspaceUri=file%3A%2F%2F%2Fc%253A%2F%3C%2Fscript%3E#t=bt-1');
   assert.deepEqual([f.posts[0].url, f.posts[0].headers, mints[0]], ['http://127.0.0.1:4100/auth/mint', { 'Content-Type': 'application/json', 'x-codeium-csrf-token': 'tok' }, { allowedOrigin: 'http://127.0.0.1:4100' }]);
   assert.match(shown.html, /content="default-src 'none'; frame-src http:\/\/127\.0\.0\.1:4100 http:\/\/127\.0\.0\.1:4100\/; style-src 'unsafe-inline'; script-src 'unsafe-inline';"/);
   assert.match(shown.html, /sandbox="allow-scripts allow-same-origin allow-popups allow-forms allow-popups-to-escape-sandbox allow-downloads"/);
   assert.match(shown.html, /src="http:\/\/127\.0\.0\.1:4100\/c\/conv%2F1\?extensionView=true&amp;extensionVariant=vs-code&amp;useWebSocket=true&amp;hostTheme=dark/);
   assert.equal((shown.html.match(/<iframe /g) || []).length, 1);
   assert.ok(shown.html.includes('agy-ext-extension-api') && shown.html.includes('/OpenArtifact') && shown.html.includes("source:'antigravity-extension'"));
-  assert.ok(!shown.html.includes('Fix </script>') && shown.html.includes('Fix \\u003c/script>'));
+  assert.ok(!shown.html.includes('c:\\\\</script>') && shown.html.includes('c:\\\\\\u003c/script>'));
   assert.ok(!shown.html.includes('tok"') && !shown.html.includes('csrf'), 'the webview never holds the csrf token');
   assert.equal((await panel.tab('c2', { dark: false })).url.includes('hostTheme=light'), true);
 
-  assert.deepEqual([agy.savedState(shown.state), agy.savedState({ title: 'x' }), agy.savedState(null), agy.savedState({ conversation: 'c', folder: 3 })],
+  assert.deepEqual([agy.savedState(shown.state), agy.savedState({ title: 'x' }), agy.savedState(null), agy.savedState({ conversation: 'c', title: 'Saved by an older board', folder: 3 })],
     [shown.state, undefined, undefined, { conversation: 'c' }]);
 
   for (const answer of [{ status: 404, body: '' }, { status: 200, body: '{}' }, { status: 200, body: 'not json' }]) {
