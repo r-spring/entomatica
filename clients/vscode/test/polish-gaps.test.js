@@ -145,6 +145,7 @@ test('Finish worktree delete and prune is on by default and toggled by ui.prune-
     saveBoardPref: (k, v) => { prefs[k] = JSON.stringify(v); saved.push([k, v]); },
     el: (tag, props = {}, ...kids) => ({ tag, ...props, kids }),
     choose: (label, items) => ({ tag: 'select', label, items, value: '' }),
+    field: (label, ...controls) => ({ tag: 'field', label, kids: controls }),
     render: () => {},
   });
   const pruneWorktreeOnFinish = vm.runInContext(
@@ -165,7 +166,9 @@ test('Finish worktree delete and prune is on by default and toggled by ui.prune-
   assert.equal(pruneWorktreeOnFinish(), false);
 
   // Whether Finish pushes: it does until he says otherwise, and a word that is not one of the three changes nothing.
-  const push = controls.find((n) => n.tag === 'select');
+  const asked = controls.flatMap((n) => n.kids || []).find((n) => n.tag === 'field');
+  assert.equal(asked.label, 'Finish in Review and Needs you');
+  const push = asked.kids[0];
   assert.deepEqual([push.value, Array.from(push.items, ([value]) => value)], ['push', ['push', 'local', 'ask']]);
   push.value = 'ask';
   push.onchange();
@@ -173,6 +176,16 @@ test('Finish worktree delete and prune is on by default and toggled by ui.prune-
   assert.equal(vm.runInContext('finishPush()', ctx), 'ask');
   prefs['finish-push'] = '"always"';
   assert.equal(vm.runInContext('finishPush()', ctx), 'push');
+});
+
+test('a board setting that is a word is read with or without its quotes, as a terminal may have written it', () => {
+  const core = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'core.js'), 'utf8');
+  const ctx = vm.createContext({ state: { prefs: { 'ui.finish-push': 'local', 'ui.defaults': 'local' } } });
+  vm.runInContext(core.match(/^function boardPref\(key, fallback\) \{[\s\S]*?^\}/m)[0], ctx);
+  assert.equal(vm.runInContext('boardPref("finish-push", "push")', ctx), 'local');
+  assert.equal(vm.runInContext('boardPref("defaults", null)', ctx), null);
+  ctx.state.prefs['ui.finish-push'] = '"ask"';
+  assert.equal(vm.runInContext('boardPref("finish-push", "push")', ctx), 'ask');
 });
 
 test('Add task starts immediately by default and light-orange Queue task queues without starting', () => {

@@ -4,7 +4,7 @@
 // Changed: the lanes keep their set widths, so dragging a lane wider is taken out, and the three names
 // below stand in for that part. Dragging a card up or down its lane is in arrange.js (arrangeTile,
 // saveLayout), and only changes the order shown. A tile's size is one choice in Settings,
-// not dragged. An empty lane says "No tasks here." in place of "No cards here.". A lane holds its order
+// not dragged. An empty lane says "No cards here.". A lane holds its order
 // while keyboard focus is in it as well as while the pointer is (holdLane), holds again at once after
 // you move a card in it, and the one lane of the narrow view holds too. There is no Freeze batch.
 const growLane = () => {}, laneShare = () => 0, lanesShared = () => false;

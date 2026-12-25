@@ -2303,6 +2303,11 @@ class Client {
       if (this.codexPanelState() !== 'connected') return 'it opens in Codex\u2019s panel, and Codex in this window does not run through entomatica-codex yet.';
       return '';
     }
+    if (task.provider === 'grok') {
+      if (!vscode.extensions.getExtension(grokPanel.GROK_EXTENSION)) return 'it opens in Grok\u2019s panel, and the Grok extension is not installed in this VS Code profile.';
+      if (this.grokPanelState() !== 'connected') return 'it opens in Grok\u2019s panel, and Grok in this window does not run through entomatica-grok yet.';
+      return '';
+    }
     return `it opens in ${providerName(task)}\u2019s panel, which Entomatica cannot open.`;
   }
 
@@ -3005,12 +3010,11 @@ class Client {
   // What Finish does about the remote for a task in Review, and whether it keeps the task's folder
   // and branch: this board's own settings, which the command reads too.
   finishPush() {
-    let kept;
+    // Set from a terminal it may be the bare word.
+    let kept = this.prefs['ui.finish-push'];
     try {
-      kept = JSON.parse(this.prefs['ui.finish-push']);
-    } catch {
-      kept = undefined;
-    }
+      kept = JSON.parse(kept);
+    } catch {}
     return FINISH_PUSH.includes(kept) ? kept : 'push';
   }
 
@@ -4061,7 +4065,7 @@ class Client {
     const other = provider !== task.provider;
     const next = choice.next === true && !other && this.signing() ? await this.nextFor(id, task.attempt) : undefined;
     if (choice.next === true && !other && (!next || !next.next)) {
-      if (next) vscode.window.showWarningMessage(`Entomatica: no other ${PROVIDERS[provider]} sign-in can take ${name} now. Open Carry on\u2026 again.`);
+      if (next) vscode.window.showWarningMessage(`Entomatica: no other ${PROVIDERS[provider]} account can take ${name} now. Open Carry on\u2026 again.`);
       return;
     }
     const args = start === 'handoff' ? [] : ['--no-handoff'];
@@ -4273,7 +4277,7 @@ class Client {
         // A command that could not run says why. One that ran and read nothing printed every
         // sign-in's own reason, which the Accounts list shows, so the message stays short.
         const why = /^Command failed/.test(out.error) ? '' : out.error;
-        vscode.window.showWarningMessage('Entomatica: ' + (why || 'none of the sign-ins asked could be read. The Accounts list says why for each one.'));
+        vscode.window.showWarningMessage('Entomatica: ' + (why || 'none of the accounts asked could be read. The Accounts list says why for each one.'));
       }
     } finally {
       this.syncing = false;

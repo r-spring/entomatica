@@ -763,6 +763,16 @@ test('a task set to Bypass permissions never opens in Claude\u2019s panel with l
   assert.deepEqual([wrote().length, said()], [2, before]);
 });
 
+test('a scheduled task for Grok\u2019s panel starts by itself once Grok runs through Entomatica, and says what is missing until then', async (t) => {
+  const s = await open(t);
+  const task = { id: 9, provider: 'grok', place: 'panel', permission: 'auto' };
+  assert.match(s.client.startBlocked(task), /the Grok extension is not installed/);
+  s.installed.add('pawelhuryn.grok-vscode-phuryn');
+  assert.match(s.client.startBlocked(task), /does not run through entomatica-grok yet/);
+  s.client.grokPanelState = () => 'connected';
+  assert.equal(s.client.startBlocked(task), '');
+});
+
 test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its conversation is recorded before its prompt goes, the hub is followed and a stop is answered', async (t) => {
   const agyModule = require('../antigravity.js');
   // The Antigravity extension's server, faked: canned answers by method name, and no network. Every
@@ -3537,7 +3547,7 @@ test('Finish runs one at a time, broadcasts progress, and offers Finish, no push
   assert.equal(s.terminals.length, 0, 'what it says goes to the output channel, not to a terminal');
   assert.deepEqual([spawns.length, spawns[ran].includes('--push')], [ran + 1, false]);
   // Push nothing: one click again. Work the project's branch already has needs no checks again.
-  await page.tell({ type: 'pref', key: 'ui.finish-push', value: '"local"' });
+  await page.tell({ type: 'pref', key: 'ui.finish-push', value: 'local' });
   const questions = s.shown.asked.length;
   await page.tell({ type: 'finish', id: 2 });
   assert.equal(s.shown.asked.length, questions);

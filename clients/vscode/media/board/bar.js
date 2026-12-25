@@ -167,7 +167,7 @@ function finishControls() {
   push.value = finishPush();
   push.onchange = () => { saveBoardPref("finish-push", push.value); render(); };
   const box = el("input", { type: "checkbox", checked: pruneWorktreeOnFinish(), onchange: () => saveBoardPref("prune-worktree-on-finish", box.checked) });
-  return [el("h3", { textContent: "Finish" }), push,
+  return [el("h3", { textContent: "Finish" }), el("div", { className: "form" }, field("Finish in Review and Needs you", push)),
     el("label", { title: "When Finish succeeds, stop leftover helper processes, delete the task’s worktree and branch, and prune stale git worktree entries." }, box, " Delete and prune worktrees when finished"),
     el("p", { className: "muted", textContent: "On by default. After Finish commits, merges, and pushes cleanly, it ends leftover helper processes, deletes the task’s worktree and branch, and runs git worktree prune. Turn off to keep finished worktrees on disk." })];
 }

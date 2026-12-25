@@ -34,4 +34,4 @@ Recipes are stored in the shared look under `workspaces`, one for each workspace
 
 A workspace is trusted code that ships with the client. It is never loaded from a project folder, a recipe or an address on the network.
 
-`kit.js` holds what the four share: the switcher, search, the task list, the inspector, the new-task form and the Customize dialog. A workspace's `render(ui, parts)` draws its own centre from the tasks in `ui.tasks` and reports clicks through the helpers in `ui`. It does not read files, run anything or answer a session.
+`kit.js` holds what the four share: search, the task list, the inspector, the new-task form and the Customize dialog. A workspace's `render(ui, parts)` draws its own centre from the tasks in `ui.tasks` and reports clicks through the helpers in `ui`. It does not read files, run anything or answer a session.
