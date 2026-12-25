@@ -151,6 +151,15 @@ const MOVE_WAIT = 10 * 60 * 1000;
 // `entomatica type --key` takes, and the longest line it sends.
 const TYPE_KEYS = ['enter', 'esc', 'up', 'down', 'tab', 'ctrl-c'];
 const TYPE_MOST = 4000;
+// What Resume says to a conversation, as the person's own message, so that it goes on from where it
+// stopped. A conversation opened again is given this long to say that it waits at its prompt, and one
+// in a terminal takes a line only a moment after that. The board shows within GO_ON_SEEN that it went on.
+const GO_ON = 'Resume.';
+const GO_ON_OPEN = 60000;
+const GO_ON_SETTLE = 1500;
+const GO_ON_SEEN = 5000;
+// Claude's conversations, and any in a panel, tell the board that they are open again.
+const saysOpen = (task) => !!task.session && (task.provider === 'claude' || task.place === 'panel');
 // Where a task's own terminal opens: "editor" (a tab in the editor area) or "panel".
 const TERMINAL_AT = 'terminal.location';
 // What is installed is looked at again every this many ticks of two seconds: five minutes. Also at
@@ -1171,6 +1180,7 @@ class Client {
     this.finishingIds = new Set();
     this.finishing = new Map();
     this.finishQueue = Promise.resolve();
+    this.goingOn = new Set(); // the tasks whose Resume has said its line, until the board shows it
     // Codex's panel (0.15.0): the tasks starting now, the log, what chatgpt.cliExecutable named when
     // this window last looked (so that a change by another app is said once), whether this window is
     // writing it now, and the connection last told to the pages.
@@ -3387,20 +3397,28 @@ class Client {
   // entomatical.task.resume and entomatical.task.rename; media/board/
   // card-parts.js: checksButtons' Fix it; r-spring/entomatical development/entomatica at 1a7e7f0,
   // GNU GPL v3). Changed: each is made of the command's own verbs (requeue and start, edit --title,
-  // send), and Fix it sends the words the command kept of the failed checks, never the page's.
+  // send), and Fix it sends the words the command kept of the failed checks, never the page's. That
+  // Resume says "Resume." to the conversation is that app's too (src/extension.ts: resumeTask;
+  // src/board.ts: continueTaskNow). Changed: it goes the way a line typed on a card goes.
 
-  // Resume, the way on that keeps the conversation: the task goes back to Queued and starts at once,
-  // from Review, Failed or Done, or from a ticket nobody took. It only goes back to Queued, and says
-  // why, when it has never run, no slot is free, the board is not trusted here or it waits for
-  // another task. Stopped at a usage limit (0.16.0), it goes on now or once the limit resets, as the
-  // person says.
+  // Resume, the way on that keeps the conversation. A session that is open, its turn over, goes on
+  // where it is. One that ended goes back to Queued and starts at once, from Review, Failed or Done,
+  // or from a ticket nobody took, and goes on once it is open again; from Done it is only opened. It
+  // only goes back to Queued, and says why, when it has never run, no slot is free, the board is not
+  // trusted here or it waits for another task. Stopped at a usage limit (0.16.0), it goes on now, or
+  // is opened once the limit resets, as the person says.
   async resumeTask(id) {
     const task = this.task(id);
     if (!task || !this.awake()) return;
+    if (this.finishingIds.has(id)) {
+      vscode.window.showInformationMessage(`Entomatica: the Finish of #${id} ${short(task.title)} is under way, so nothing was resumed.`);
+      return;
+    }
     if (task.state === 'starting' && task.ticket) {
       await this.start(id);
       return;
     }
+    if (task.state === 'running' && task.attention === 'idle') return this.goOn(task);
     if (!['review', 'failed', 'done'].includes(task.state)) return;
     const name = `#${id} ${short(task.title)}`;
     const ran = Number.isInteger(task.attempt) && task.attempt >= 1;
@@ -3410,7 +3428,7 @@ class Client {
       const later = 'Wait for the reset';
       const answer = await vscode.window.showWarningMessage(
         `Resume ${name}?`,
-        { modal: true, detail: `It stopped at a usage limit. Either way it goes on with the same conversation.\n\n${later} starts it by itself once its sign-in\u2019s limit resets, while an editor window has this board open.` },
+        { modal: true, detail: `It stopped at a usage limit. ${now} opens the same conversation again${saysOpen(task) ? ` and sends it \u201c${GO_ON}\u201d as your message` : ''}.\n\n${later} opens it by itself once its sign-in\u2019s limit resets, while an editor window has this board open. Nothing is sent to it then.` },
         now,
         later,
       );
@@ -3425,6 +3443,77 @@ class Client {
       return;
     }
     await this.start(id, false, { freshTicket: true });
+    // Not waited for: a conversation takes a while to open.
+    if (task.state !== 'done' && saysOpen(task)) this.goOnOnceOpen(task).catch((error) => vscode.window.showErrorMessage(`Entomatica: nothing was sent to ${name}. ${reason(error)}`));
+  }
+
+  // Say "Resume." to a session whose turn is over, once it is in front for the person to see. A
+  // second press before the board shows that it went on says nothing more.
+  async goOn(task, show = true) {
+    const id = task.id;
+    if (this.goingOn.has(id)) return;
+    this.goingOn.add(id);
+    try {
+      if (!this.terminals.has(id) && this.adoptTerminals()) this.setState();
+      if (!task.held && task.place !== 'panel' && !this.terminals.has(id)) {
+        vscode.window.showInformationMessage(`Entomatica: #${id} ${short(task.title)} runs in a terminal of another window. Type there to go on.`);
+        return;
+      }
+      if (show) await this.showTask(id);
+      if (!(await this.sayTo(task, GO_ON))) return;
+      await this.until(() => {
+        const now = this.task(id);
+        return this.gone || !now || now.attempt !== task.attempt || now.state !== 'running' || now.attention !== 'idle';
+      }, GO_ON_SEEN);
+    } finally {
+      this.goingOn.delete(id);
+    }
+  }
+
+  // The rest of Resume for a session that had ended: once its conversation is open again and waits at
+  // its prompt, it goes on as an open one does. One at work by then is left to it, and so is a new
+  // conversation, which was given its task's prompt.
+  async goOnOnceOpen(before) {
+    const id = before.id;
+    const again = () => {
+      const task = this.task(id);
+      return !this.gone && task && task.state === 'running' && task.attempt > before.attempt ? task : undefined;
+    };
+    const waits = (task) => !!task && task.attention === 'idle' && task.session === before.session;
+    await this.until(() => this.gone || !this.task(id) || !!(again() && again().attention), GO_ON_OPEN);
+    const open = again();
+    if (open && !open.attention) vscode.window.showWarningMessage(`Entomatica: #${id} ${short(open.title)} was opened again, but it has not said that it waits at its prompt, so nothing was sent to it.`);
+    if (!waits(open)) return;
+    if (open.place !== 'panel') await new Promise((done) => setTimeout(done, GO_ON_SETTLE));
+    const task = again();
+    if (waits(task) && !this.finishingIds.has(id)) await this.goOn(task, false);
+  }
+
+  // One line said in the person's name to a task's open session, wherever this window reaches it. What
+  // stood in the way is said here. Answers whether it went.
+  async sayTo(task, text) {
+    const id = task.id;
+    // A held session, and Antigravity's, Codex's and Grok's panels, as from the box on the card.
+    if (task.held || (task.place === 'panel' && task.provider !== 'claude')) return this.typeIn(id, { text });
+    if (task.place === 'panel') {
+      // Claude Code has no command that sends a message in its panel. The process that runs the
+      // conversation takes the line from the board and hands it to claude, and the panel shows it.
+      let out;
+      try {
+        out = await this.withFile('type', text, (file) => this.runQuiet(['type', String(id), '--text-file', file, '--enter']));
+      } catch (error) {
+        out = { ok: false, error: reason(error) };
+      }
+      if (!out.ok) vscode.window.showWarningMessage(`Entomatica: nothing was sent to #${id} ${short(task.title)}. Type in its panel to go on. ${out.error || 'The command did not say why.'}`);
+      return out.ok;
+    }
+    const terminal = this.terminals.get(id);
+    if (!terminal) return false;
+    // The Enter by itself, a moment later: a program that gets both at once takes them for a paste.
+    terminal.sendText(text, false);
+    await new Promise((done) => setTimeout(done, 150));
+    terminal.sendText('', true);
+    return true;
   }
 
   // Why a task that goes back to Queued cannot start now, or nothing.
@@ -5399,10 +5488,13 @@ class Client {
   // is handed to the command in a file that lives only while it runs, so that it is never on a
   // command line an error message could repeat, and it is kept nowhere: not in preferences, not in
   // a log. The page is told whether a line went, by the number it gave it, so that a line that did
-  // not go is put back in its box.
+  // not go is put back in its box. Answers the same.
   async typeIn(id, message, webview) {
     const ask = positive(message.ask);
-    const answer = (ok) => (webview && ask ? webview.postMessage({ type: 'typed', id, ask, ok }) : undefined);
+    const answer = (ok) => {
+      if (webview && ask) webview.postMessage({ type: 'typed', id, ask, ok });
+      return ok;
+    };
     const task = this.task(id);
     if (!task || !this.awake()) return answer(false);
     const name = `#${id} ${short(task.title)}`;

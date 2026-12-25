@@ -2278,6 +2278,83 @@ fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: boo
         set_fact(&self.db, lease.id, "stop.listens", &format!("{} {owner}", lease.attempt))
     }
 
+    /// Whether this task's session runs in Claude Code's panel, by the word of the process that
+    /// owns it (`listens`).
+    pub fn in_claude_panel(&self, task: &Task) -> Result<bool> {
+        Ok(task.state == "running"
+            && fact(&self.db, task.id, "stop.listens")?.is_some_and(|said| said == format!("{} claude", task.attempt)))
+    }
+
+    /// Say that the process that owns this attempt also looks in the board for a line of the
+    /// user's, and gives it to the session as their next prompt: `entomatica-claude`, which holds
+    /// the input of a conversation in Claude Code's panel. Kept with the attempt, so that a session
+    /// an earlier version opened is never left a line nobody takes.
+    pub fn takes_lines(&self, lease: &Claim) -> Result<()> {
+        set_fact(&self.db, lease.id, "line.taker", &lease.attempt.to_string())
+    }
+
+    /// Leave a line of the user's for a session in Claude Code's panel. Its owner finds it on its
+    /// next look at the board (`line_left`), at least once a second. Refused unless the session's
+    /// turn is over: a line would not answer what it asks, and would cut into a turn under way.
+    pub fn leave_line(&mut self, id: u32, text: &str) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (attempt, attention, stopped): (u32, String, bool) = tx
+            .query_row(
+                "SELECT attempt,attention,stopped FROM tasks WHERE id=?1 AND state='running'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .with_context(|| format!("Task #{id} has no session"))?;
+        ensure!(!stopped, "Task #{id} is stopping");
+        ensure!(attention != "asked", "Task #{id} is waiting for your answer. Give it in its panel");
+        ensure!(attention == "idle", "Task #{id} is at work. It takes a line once its turn is over");
+        ensure!(
+            fact(&tx, id, "line.taker")?.is_some_and(|taker| taker == attempt.to_string()),
+            "Task #{id}'s conversation was opened by an earlier version of entomatica, which takes no line from the board"
+        );
+        // One left for an earlier attempt is nobody's, and this one takes its place.
+        let waits: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM facts WHERE task=?1 AND key='line.left' AND json_extract(value,'$.attempt')=?2)",
+            params![id, attempt],
+            |r| r.get(0),
+        )?;
+        ensure!(!waits, "Another line is on its way to task #{id}");
+        let left = serde_json::json!({ "attempt": attempt, "text": text });
+        set_fact(&tx, id, "line.left", &left.to_string())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The line left for this attempt's session, for its owner. It is taken by being removed, so
+    /// that it goes in at most once, and never after it was taken back.
+    pub fn line_left(&self, id: u32, attempt: u32) -> Result<Option<String>> {
+        // Looked for every half second, and only looked at while there is none: removing takes the
+        // board's one place for a writer.
+        if fact(&self.db, id, "line.left")?.is_none() {
+            return Ok(None);
+        }
+        Ok(self
+            .db
+            .query_row(
+                "DELETE FROM facts WHERE task=?1 AND key='line.left' AND json_extract(value,'$.attempt')=?2
+                 RETURNING json_extract(value,'$.text')",
+                params![id, attempt],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Take back the line left for a task. False once its session has it.
+    pub fn take_line_back(&self, id: u32) -> Result<bool> {
+        Ok(self
+            .db
+            .execute("DELETE FROM facts WHERE task=?1 AND key='line.left'", [id])?
+            == 1)
+    }
+
     /// Ask the process that owns a session that has no pipe to end it: one in the foreground of a
     /// terminal, one in Claude Code's panel, or an Antigravity panel task, run by an editor
     /// window. The request is kept with the attempt (`stopped`). The owner finds it on its next

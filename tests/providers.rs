@@ -36,7 +36,7 @@ fn main() {
         std::process::exit(Command::new(next).args(env::args_os().skip(1)).status().unwrap().code().unwrap_or(1));
     }
     let wanted: Vec<String> = env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
-    let checks: [(&str, fn()); 27] = [
+    let checks: [(&str, fn()); 28] = [
         ("migration", migration),
         ("held", held),
         ("frames", frames),
@@ -47,6 +47,7 @@ fn main() {
         ("delivery", delivery),
         ("handoffs", handoffs),
         ("panel", panel),
+        ("panel_line", panel_line),
         ("bypass", bypass),
         ("antigravity_panel", antigravity_panel),
         ("codex_panel", codex_panel),
@@ -2629,6 +2630,62 @@ fn panel() {
     converse("{\"type\":\"control_request\"}\n");
     let task = bench.task(2);
     assert_eq!((task["state"].as_str(), task["ticket"].as_bool()), (Some("review"), Some(false)));
+}
+
+// A line for a session in Claude's panel, which is how the sidebar's Resume sends its word: `type`
+// leaves it in the board, and the program that owns the session gives it to claude as the user's
+// next prompt, after a line of the editor's own and never inside one. Only once the turn is over.
+fn panel_line() {
+    let bench = Bench::new("panel-line-");
+    bench.ok(&["init", "1"]);
+    bench.ok(&["add", "--provider", "claude", "--place", "panel", "--prompt", "Go on", "Line"]);
+    bench.ok(&["start", "1"]);
+    let mut open = bench
+        .command(WRAPPER)
+        .arg(bench.bin.join(program("claude")))
+        .args(["--output-format", "stream-json", "--input-format", "stream-json"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut editor = open.stdin.take().unwrap();
+    editor.write_all(b"{\"type\":\"control_request\"}\n").unwrap();
+    until("the session to run", || bench.task(1)["state"] == "running");
+
+    let line = ["type", "1", "--text", "Resume.", "--enter"];
+    assert!(bench.refused(&line).contains("is at work"));
+    bench.hook(1, 1, json!({ "hook_event_name": "PermissionRequest", "session_id": "s", "tool_name": "Bash" }));
+    assert!(bench.refused(&line).contains("waiting for your answer"));
+    bench.hook(1, 1, json!({ "hook_event_name": "Stop", "session_id": "s", "last_assistant_message": "Done for now." }));
+    assert_eq!(bench.task(1)["group"], "review");
+    assert!(bench.refused(&["type", "1", "--key", "enter"]).contains("a whole line and no keys"));
+
+    // Asked for while the editor is in the middle of a line of its own, it waits for the end of it.
+    editor.write_all(b"{\"type\":\"half\",").unwrap();
+    thread::scope(|s| {
+        let typed = s.spawn(|| bench.ok(&line));
+        thread::sleep(Duration::from_millis(1500));
+        assert!(!typed.is_finished(), "The line went in inside another");
+        editor.write_all(b"\"of\":\"one\"}\n").unwrap();
+        typed.join().unwrap();
+    });
+
+    // A conversation an earlier version opened has nobody to take it, and says so at once.
+    rusqlite::Connection::open(bench.dir.join(".entomatica").join("board.sqlite3"))
+        .unwrap()
+        .execute("DELETE FROM facts WHERE key='line.taker'", [])
+        .unwrap();
+    assert!(bench.refused(&line).contains("opened by an earlier version"));
+
+    drop(editor);
+    assert!(open.wait().unwrap().success());
+    let said = bench.seen("claude.stdin").unwrap();
+    let lines: Vec<Value> = said.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let prompt = |text: &str| json!({ "type": "user", "origin": { "kind": "human" }, "message": { "role": "user", "content": text } });
+    assert_eq!(
+        lines,
+        [json!({ "type": "control_request" }), prompt("Go on"), json!({ "type": "half", "of": "one" }), prompt("Resume.")],
+        "{said}"
+    );
 }
 
 // Bypass permissions is never traded for a narrower mode. Claude's panel says with an option that it

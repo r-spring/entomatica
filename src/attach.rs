@@ -7,7 +7,7 @@ use anyhow::{ensure, Result};
 use std::io::{self, IsTerminal, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Ctrl+] leaves a session running and gives the terminal back, as telnet and ssh users expect.
 const LEAVE: u8 = 0x1d;
@@ -284,6 +284,22 @@ pub fn type_in(db: &Board, id: u32, text: &str, keys: &[String], enter: bool) ->
             ..Request::default()
         },
     )?;
+    Ok(())
+}
+
+/// Give a session in Claude Code's panel a line, as the user's next prompt. There is no terminal to
+/// type into: the line is left in the board, where the process that owns the session looks every
+/// half second. One it has not taken after five is taken back, so that nothing goes in later on.
+pub fn type_in_panel(db: &mut Board, id: u32, text: &str) -> Result<()> {
+    db.leave_line(id, text)?;
+    let until = Instant::now() + Duration::from_secs(5);
+    while db.fact(id, "line.left")?.is_some() {
+        if Instant::now() >= until {
+            ensure!(!db.take_line_back(id)?, "Task #{id}'s session did not take the line, and nothing was sent");
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
     Ok(())
 }
 

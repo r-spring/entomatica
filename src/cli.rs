@@ -209,7 +209,8 @@ Sessions
                                person: framed size, screen, keys and exit over standard input and
                                output, with up to N lines that scrolled off. Closing input leaves it
   type ID [--text T | --text-file F] [--key K]... [--enter]
-                               Type into a held session from anywhere
+                               Type into a held session from anywhere. In Claude's panel, --text T
+                               --enter is sent as your next message once the turn is over
   screen ID [--lines N]        Read a held session's terminal as text: its last 60 lines, or N
   stop ID                      End a session. A held one is ended by its holder. One in the
                                foreground of a terminal, or in Claude Code's panel, is ended by
@@ -2470,7 +2471,17 @@ fn command() -> Result<u8> {
             let o = Opts::parse(args, &["text", "text-file", "key"], &["enter"])?;
             let id = target(o.one("type ID [--text T] [--key K] [--enter]")?)?;
             let text = o.text("text")?.unwrap_or_default();
-            attach::type_in(&db, id, &text, &o.all("key"), o.has("enter"))?;
+            let (keys, enter) = (o.all("key"), o.has("enter"));
+            let task = db.task(id)?;
+            if db.in_claude_panel(&task)? {
+                ensure!(
+                    !text.trim().is_empty() && keys.is_empty() && enter,
+                    "Task #{id} runs in Claude's panel, which takes a whole line and no keys. Use  entomatica type {id} --text T --enter"
+                );
+                attach::type_in_panel(&mut db, id, &text)?;
+            } else {
+                attach::type_in(&db, id, &text, &keys, enter)?;
+            }
         }
         "agents" => {
             let o = Opts::parse(args, &[], &["json"])?;

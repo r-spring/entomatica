@@ -359,7 +359,9 @@
   }
 
   // Peek opens the card on the board, where a click elsewhere on it brings up its session (bar.js).
-  const peekOf = (t, main) => ({ t, id: t.id, status: columnOf(t), title: t.title, main });
+  const peekOf = (t, main, stop = null) => ({ t, id: t.id, status: columnOf(t), title: t.title, main, stop });
+  const actsRow = (t, main, stop) => el("div", { className: "cd-acts" }, ...eaCardButtons(peekOf(t, main, stop)),
+    el("span", { className: "cd-acts-end" }, moreButton(t), stopInRow(t) ? null : stop));
 
   function controlCardEl(t) {
     const st = columnOf(t), info = STATUS_INFO[st] || STATUS_INFO.queued, key = providerKey(t);
@@ -383,7 +385,7 @@
         ...noticeChips(t)),
       line.text && !saidRepeats(t, line) ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null, saidEl(t),
       BoardAgents.strip(t),
-      el("div", { className: "cd-acts" }, ...eaCardButtons(peekOf(t, main)), el("span", { className: "cd-acts-end" }, moreButton(t), stop)));
+      actsRow(t, main, stop));
 
   }
 
@@ -423,7 +425,7 @@
             el("span", { className: "cd-kid-meta", textContent: modelName(k) || providerLabel(k) })),
           ...noticeChips(k),
           kperm === "bypass" ? el("span", { className: "cd-perm bypass", title: "Bypass permissions: skips all approval prompts." }, icon("shield")) : null,
-          eaPeekButton(peekOf(k, kacts.main), true), ...(kacts.main.slice(0, 1)), moreButton(k)), BoardAgents.strip(k)];
+          eaPeekButton(peekOf(k, kacts.main), true), leadButton(kacts.main), moreButton(k)), BoardAgents.strip(k)];
       }));
 
     return el("article", {
@@ -444,7 +446,7 @@
       line.text && !saidRepeats(t, line) ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null, saidEl(t),
       BoardAgents.strip(t),
       el("div", { className: "cd-pod-bar" }, track, toggleBtn),
-      el("div", { className: "cd-acts" }, ...eaCardButtons(peekOf(t, main)), el("span", { className: "cd-acts-end" }, moreButton(t), stop)),
+      actsRow(t, main, stop),
       kidsBox);
   }
 

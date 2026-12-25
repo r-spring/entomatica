@@ -299,7 +299,7 @@ const clickShowsSession = () => state.cardClick !== "card";
 function eaPeekButton(m, compact) {
   // Where a click on the card goes to its session already, the small eye stays Peek.
   if (eaShowsQuestion(m) && !(compact && clickShowsSession())) return eaQuestionButton(m, compact);
-  const label = eaQuestion(m.t) && !eaShowsQuestion(m) ? "View question" : m.status === "review" ? "Inspect" : "Peek";
+  const label = eaQuestion(m.t) && !eaShowsQuestion(m) ? "View question" : "Peek";
   const b = button(compact ? "" : label, (e) => { e.stopPropagation(); eaPeek(m.t); }, label + " without leaving the board (P)", !compact && eaQuestion(m.t) ? "b-pri" : "b-ghost", compact ? "eye" : undefined);
   b.classList.add("ea-peek"); b.dataset.focusKey = "peek:" + m.id; b.ariaLabel = label + " · " + m.title;
   return b;
@@ -311,12 +311,12 @@ function eaQuestionButton(m, compact) {
   b.classList.add("ea-peek"); b.dataset.focusKey = "question:" + m.id; b.ariaLabel = "Focus · " + m.title;
   return b;
 }
-// A card's buttons: Peek, then its own. The Focus above already goes where its own Focus or Open panel would,
-// so a card that asked shows one of them, with Peek as an eye beside it.
+// A card's buttons: Peek, then its own, and in Review its Stop. The Focus above already goes where its own
+// Focus or Open panel would, so a card that asked shows one of them, with Peek as an eye beside it.
 function eaCardButtons(m) {
   const asks = eaShowsQuestion(m);
   return [eaPeekButton(m, false), ...(asks && clickShowsSession() ? [eaPeekButton(m, true)] : []),
-    ...(asks ? m.main.filter((b) => b.dataset.cardAction !== "show") : m.main)];
+    ...(asks ? m.main.filter((b) => b.dataset.cardAction !== "show") : m.main), ...(stopInRow(m.t) && m.stop ? [m.stop] : [])];
 }
 function eaJump(target) {
   target.tabIndex = -1; target.focus({ preventScroll: true });

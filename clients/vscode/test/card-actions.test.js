@@ -36,12 +36,13 @@ function page(more = {}) {
     'const changesOf = () => (changes ? { data: changes } : null);',
     'const finishPush = () => push;',
     'const pruneWorktreeOnFinish = () => !keeps;',
-    ...['const isRunning', 'const inSession', 'const showsSession', 'function landed', 'const mayCarryOn', 'function carryOnButton', 'function cardActions'].map(block),
+    ...['const isRunning', 'const inSession', 'const showsSession', 'function landed', 'const mayCarryOn', 'function carryOnButton', 'function resumeHint', 'function cardActions'].map(block),
   ].join('\n'), context);
   Object.assign(context, more.set);
   return (t) => {
     const acts = context.cardActions({ id: '1', n: 1, title: 'One', provider: 'claude', place: 'terminal', isolated: false, runs: 1, flag: '', attention: '', ticket: false, held: false, ...t }, true);
-    return { main: Array.from(acts.main, (b) => b.label), more: Array.from(acts.all, (b) => b.label), tip: (label) => [...acts.main, ...acts.all].find((b) => b.label === label).title };
+    const named = (label) => [...acts.main, ...acts.all].find((b) => b.label === label);
+    return { main: Array.from(acts.main, (b) => b.label), more: Array.from(acts.all, (b) => b.label), tip: (label) => named(label).title, off: (label) => !!named(label).disabled };
   };
 }
 
@@ -64,9 +65,16 @@ test('a card in each state offers these buttons and no others', () => {
   assert.deepEqual(card({ state: 'interrupted', group: 'needs-input' }).main, ['Confirm it stopped…', 'Finish']);
   assert.deepEqual(card({ state: 'interrupted', group: 'needs-input' }).more, ['Carry on…', 'Message…', ...common, 'View transcript', 'Edit…', 'Delete…']);
 
-  assert.deepEqual(card({ state: 'review' }).main, ['Finish', 'Resume']);
+  // Review: what shows its session, Resume, Finish (Robert, 2026-12-25), whether the session is open or
+  // ended. Peek before them and Stop after them come with the row (page/review.page.js).
+  assert.deepEqual(card({ state: 'review' }).main, ['Resume', 'Finish']);
+  const panel = { place: 'panel', sessionId: 'session-7' };
+  assert.deepEqual(card({ state: 'review', ...panel }).main, ['Open panel', 'Resume', 'Finish']);
+  assert.deepEqual(card({ state: 'running', group: 'review', attention: 'idle', ...panel }).main, ['Open panel', 'Resume', 'Finish']);
+  assert.deepEqual(card({ state: 'running', attention: 'working', ...panel }).main, ['Open panel']);
+  assert.deepEqual(card({ state: 'done', ...panel }).main, ['Resume']);
   assert.deepEqual(card({ state: 'review' }).more, ['Run checks', 'Mark done', 'Carry on…', 'Message…', ...common, 'View transcript', 'Edit…', 'Delete…']);
-  assert.deepEqual(card({ state: 'review', isolated: true }).main, ['Finish', 'Resume']);
+  assert.deepEqual(card({ state: 'review', isolated: true }).main, ['Resume', 'Finish']);
   assert.deepEqual(card({ state: 'review', isolated: true }).more,
     ['Run checks', 'Mark done', 'Carry on…', 'Message…', ...common, ...own, 'View transcript', ...sync, 'Edit…', 'Delete…']);
 
@@ -80,33 +88,41 @@ test('a card in each state offers these buttons and no others', () => {
   assert.deepEqual(left({ state: 'done', isolated: true }).more.slice(0, 2), ['Finish…', 'Run checks']);
 });
 
-test('an idle session in Review is finished from its card, a limit brings Carry on… forward, and a Finish under way says so', () => {
+test('an idle session in Review goes on or is finished from its card, a limit brings Carry on… forward, and a Finish under way says so', () => {
   const card = page();
-  assert.deepEqual(card({ state: 'running', group: 'review', held: true, isolated: true }).main, ['Finish', 'Focus']);
+  assert.deepEqual(card({ state: 'running', group: 'review', held: true, isolated: true }).main, ['Focus', 'Resume', 'Finish']);
   // One that asks keeps what answers it first, and Finish says the question goes unanswered.
   const asking = { state: 'running', group: 'needs-input', attention: 'asked', held: true, isolated: true };
   assert.deepEqual(card(asking).main, ['Focus', 'Finish']);
   assert.match(card(asking).tip('Finish'), /^Its question is left unanswered\. End its session/);
   assert.deepEqual(page({ set: { push: 'ask' } })(asking).main, ['Focus', 'Finish…']);
-  assert.deepEqual(card({ state: 'review', flag: 'limited' }).main, ['Finish', 'Resume', 'Carry on…']);
+  assert.deepEqual(card({ state: 'review', flag: 'limited' }).main, ['Resume', 'Carry on…', 'Finish']);
   assert.ok(!card({ state: 'review', flag: 'limited' }).more.includes('Carry on…'));
   // A task waiting for its panel, one with no agent and one that has never run have no conversation to leave.
   for (const t of [{ state: 'starting', ticket: true }, { state: 'review', provider: '' }, { state: 'failed', runs: 0 }]) {
     assert.ok(![...card(t).main, ...card(t).more].includes('Carry on…'), JSON.stringify(t));
   }
   const busy = page({ state: { finishing: { 1: 'Running checks…' } } });
-  assert.deepEqual(busy({ state: 'review', isolated: true }).main, ['Finishing…', 'Resume']);
+  assert.deepEqual(busy({ state: 'review', isolated: true }).main, ['Resume', 'Finishing…']);
+  assert.ok(busy({ state: 'review', isolated: true }).off('Resume') && !card({ state: 'review' }).off('Resume'), 'nothing is resumed under a Finish');
 });
 
 test('Resume is never dead: with no slot it queues, and Finish says what the board’s own settings make it do', () => {
   const full = page({ state: { occupied: 3 } });
   assert.match(full({ state: 'review' }).tip('Resume'), /^Put it back in Queued: all 3 slots are in use/);
   assert.match(page()({ state: 'done', runs: 0 }).tip('Resume'), /It has not run yet/);
-  assert.match(page()({ state: 'review' }).tip('Resume'), /same conversation/);
+  // It says whether “Resume.” is sent: to one that is open, and to one that says when it is open again.
+  const says = (t) => page()({ sessionId: 'session-7', ...t }).tip('Resume');
+  assert.match(says({ state: 'running', group: 'review', attention: 'idle', held: true }), /^Send “Resume\.” to this session as your message/);
+  assert.match(says({ state: 'running', group: 'review', attention: 'idle' }), /in a terminal of another window/);
+  assert.match(says({ state: 'review' }), /^Go on with the same conversation in this terminal: it is opened again and sent “Resume\.” as your message$/);
+  assert.match(says({ state: 'review', provider: 'codex', place: 'panel' }), /sent “Resume\.”/);
+  for (const t of [{ state: 'done' }, { state: 'review', provider: 'codex' }]) assert.match(says(t), /^Open the same conversation again in this terminal\. Nothing is sent\.$/);
+  assert.match(says({ state: 'review', sessionId: '' }), /in a new conversation with its prompt/);
 
   const mine = { state: 'review', isolated: true };
   assert.match(page()(mine).tip('Finish'), /checks pass, push, remove its folder and branch and mark it done\.$/);
   assert.match(page({ set: { push: 'local', keeps: true } })(mine).tip('Finish'), /checks pass and mark it done\. Nothing is pushed\.$/);
-  assert.deepEqual(page({ set: { push: 'ask' } })(mine).main, ['Finish…', 'Resume']);
+  assert.deepEqual(page({ set: { push: 'ask' } })(mine).main, ['Resume', 'Finish…']);
   assert.match(page()({ state: 'review' }).tip('Finish'), /nothing is merged or pushed/);
 });

@@ -87,7 +87,7 @@ entomatica start next
 | `held` | A separate copy of the command holds the session's terminal. `start` shows it. **Ctrl+]** leaves it running. `attach ID` shows it again from any terminal, with what is on the screen. | The agent exits, or you run `stop ID`. Closing the terminal or the editor does not end it. |
 | `panel` | The task waits, for up to two minutes, for an editor to open it in the provider's own panel: Claude Code's, Codex's, Antigravity's or Grok's. | The panel conversation closes. |
 
-`type ID --text ... --enter` types into a held session from anywhere, `screen ID` reads its terminal as text (its last 60 lines, or `--lines N`), and `stop ID` ends it. A held session is one visible process per task: `list` shows it, and nothing runs that the board does not show. There is no network port. A holder listens on a local pipe with a name and key that only the board file holds.
+`type ID --text ... --enter` types into a held session from anywhere, and sends a conversation in Claude's panel its next message once its turn is over. `screen ID` reads a held session's terminal as text (its last 60 lines, or `--lines N`), and `stop ID` ends it. A held session is one visible process per task: `list` shows it, and nothing runs that the board does not show. There is no network port. A holder listens on a local pipe with a name and key that only the board file holds.
 
 ### In an editor's panel
 

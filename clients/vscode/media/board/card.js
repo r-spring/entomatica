@@ -384,18 +384,33 @@ function carryOnButton(t, label = "Carry on…", from = "", title = `${inSession
   b.dataset.cardAction = "carryOn"; b.dataset.focusKey = `act:${t.id}:${label}`;
   return b;
 }
-// What can be done with a task. `main` is what a summary shows, `rest` is what the open card adds.
-// A task ends in three ways and no more: Finish, Mark done and Delete. It goes on in two: Resume,
-// which keeps the conversation, and Carry on…, which starts a new one.
-function cardActions(t, full) {
-  const main = [], card = [], rest = [], asks = isRunning(t) && t.attention === "asked", lead = asks ? "b-pri" : "b-sec";
-  const resume = (kind = "b-sec") => taskAction(t, "Resume", "resume",
-    t.runs < 1 ? "Put it back in Queued. It has not run yet."
+// What Resume does, in the words of its tooltip. An open session that waits at its prompt is sent
+// "Resume." as the user's own message. One that ended is opened again first, and then sent it once
+// it says that it is open: Claude's does, and any in a panel. A task that is done is only opened.
+function resumeHint(t) {
+  if (isRunning(t)) return showsSession(t) ? "Send “Resume.” to this session as your message, so that it goes on from where it stopped, and show it"
+    : "Its session is in a terminal of another window. Type there to go on.";
+  return t.runs < 1 ? "Put it back in Queued. It has not run yet."
     : t.flag === "limited" && PROVIDER_NAMES[t.provider] && scheduling() ? "Go on with the same conversation, now or once its account’s limit resets"
     : !state.trusted && t.provider ? "Put it back in Queued: this board is not trusted on this computer yet. Its next start goes on with the same conversation."
     : !freeSlot() ? `Put it back in Queued: all ${state.limit} slots are in use. Its next start goes on with the same conversation.`
     : !t.provider ? "Open its terminal again and choose a program"
-    : `Go on with the same conversation in ${placeWords(t)}`, kind);
+    : !t.sessionId ? `Start it again in ${placeWords(t)}, in a new conversation with its prompt`
+    : t.state !== "done" && (t.provider === "claude" || t.place === "panel") ? `Go on with the same conversation in ${placeWords(t)}: it is opened again and sent “Resume.” as your message`
+    : `Open the same conversation again in ${placeWords(t)}. Nothing is sent.`;
+}
+// What can be done with a task. `main` is what a summary shows, `rest` is what the open card adds.
+// A task ends in three ways and no more: Finish, Mark done and Delete. It goes on in two: Resume,
+// which keeps the conversation, and Carry on…, which starts a new one. In Review every card has, in
+// this order, what shows its session, Resume and Finish, with Stop next to it (stopInRow, ui.js).
+function cardActions(t, full) {
+  const main = [], card = [], rest = [], asks = isRunning(t) && t.attention === "asked", lead = asks ? "b-pri" : "b-sec";
+  const inReview = columnOf(t) === "review", needsYou = columnOf(t) === "needs-input", stage = finishing() && state.finishing?.[t.id];
+  const resume = (kind = "b-sec") => {
+    const b = taskAction(t, "Resume", "resume", stage ? "Not while its Finish is under way" : resumeHint(t), kind);
+    b.disabled = !!stage;
+    return b;
+  };
   if (t.state === "queued") {
     const start = taskAction(t, "Start", "start", startHint(t) + (scheduledNow(t) ? ". Starting it now cancels its scheduled start" : ""), "b-pri");
     start.disabled = !freeSlot() || (!state.trusted && !!t.provider) || waiting(t);
@@ -424,21 +439,28 @@ function cardActions(t, full) {
   } else if (t.state === "interrupted") {
     main.push(taskAction(t, "Confirm it stopped…", "resolve", "Its terminal went away. Check that the program has stopped, then confirm.", "b-pri"));
   } else if (t.state === "failed") main.push(resume("b-pri"));
-  else if (t.state === "review" || t.state === "done") main.push(resume());
+  else if (t.state === "review" || t.state === "done") {
+    if (inReview && t.place === "panel" && t.sessionId) main.push(taskAction(t, "Open panel", "show", `Open this conversation in ${panelName(t)}, to read it or to write to it. Nothing is sent.`));
+    main.push(resume());
+  }
+  if (inReview && isRunning(t)) main.push(resume());
+  // One stopped at a usage limit has Carry on… brought forward, in Review beside Resume.
+  const carryOn = mayCarryOn(t) ? carryOnButton(t) : null, limited = t.flag === "limited";
+  if (carryOn && limited && inReview) main.push(carryOn);
   // Finish, on every card in Review or Needs you, whatever its state: an idle or asking session, a
   // failed one or a lost one. The editor ends the session and closes its panel, then commits, merges,
   // checks, pushes when the board's setting says so, clears the folder away and marks it done. In
-  // Review it is the main button; in Needs you what answers the card stays first. A worktree task
-  // elsewhere has it in its open card, and it asks first.
-  const needsYou = columnOf(t) === "needs-input", stage = state.finishing?.[t.id], branch = changesOf(t)?.data?.has_branch;
-  if (finishing() && stage) main.unshift(taskAction(t, "Finishing…", "finish", `Finish in progress: ${stage}. Click to show what it says.`, "b-pri", "spin"));
-  else if (finishing() && (needsYou || columnOf(t) === "review")) {
+  // Review it is the main button, and stays in its place while it runs. A worktree task elsewhere has
+  // it in its open card, and it asks first.
+  const branch = changesOf(t)?.data?.has_branch;
+  if (stage) main[inReview ? "push" : "unshift"](taskAction(t, "Finishing…", "finish", `Finish in progress: ${stage}. Click to show what it says.`, "b-pri", "spin"));
+  else if (finishing() && (needsYou || inReview)) {
     const push = finishPush(), asksFirst = t.isolated && push === "ask";
     const finish = taskAction(t, asksFirst ? "Finish…" : "Finish", "finish", (asks ? "Its question is left unanswered. " : "") + (!t.isolated
       ? "End its session, close its panel and mark it done. It worked in the project folder, so nothing is merged or pushed."
       : `End its session and close its panel, commit its work, merge it once its checks pass${push === "push" ? ", push" : ""}${pruneWorktreeOnFinish() ? ", remove its folder and branch" : ""} and mark it done.${push === "local" ? " Nothing is pushed." : push === "ask" ? " You choose first whether to push." : ""}`),
       needsYou ? "b-sec" : "b-pri", "done");
-    if (needsYou) main.push(finish); else main.unshift(finish);
+    main.push(finish);
   } else if (finishing() && t.isolated && !inSession(t) && (branch === true || (branch === undefined && t.runs >= 1 && t.state !== "done"))) {
     card.push(taskAction(t, "Finish…", "finish", "Commit its work, merge it once its checks pass and mark it done. You confirm first, and choose whether to push."));
   }
@@ -449,7 +471,7 @@ function cardActions(t, full) {
     (only && !confirms ? main : rest).push(taskAction(t, confirms ? "Mark done…" : "Mark done", "done",
       `Change its status to Done and nothing else. Nothing is committed, merged, deleted or published${t.isolated ? ", and its folder and branch stay" : ""}.${confirms ? " You confirm first." : ""}`, only && !confirms ? "b-pri" : "b-sec", "done"));
   }
-  if (mayCarryOn(t)) (t.flag === "limited" ? main : rest).push(carryOnButton(t));
+  if (carryOn && !(limited && inReview)) (limited ? main : rest).push(carryOn);
   if (!(isRunning(t) && t.held)) rest.push(taskAction(t, "Message…", "send", "Left for the task to read when it next runs", "b-sec", "send"));
   // Fix it (the original app's): what its failed checks said, as the command kept it, is left for
   // its session with a request to fix the cause.
@@ -1210,7 +1232,7 @@ function card(t, opts = {}) {
   const node = el("div", { className: "card d", data: { task: t.id, status: column, provider: providerKey(t), ...(treeInfo?.rootId ? { treeRoot: treeInfo.rootId, ...(treeInfo.tone >= 0 ? { treeTone: String(treeInfo.tone) } : {}) } : {}) } },
     head, statusLineEl(statusLine(t), null));
   const { main, card, stop } = cardActions(t, true);
-  const acts = el("div", { className: "acts" }, ...main, ...card, el("span", { className: "sp" }), el("span", { className: "acts-end" }, moreButton(t, true), stop));
+  const acts = el("div", { className: "acts" }, ...main, stopInRow(t) ? stop : null, ...card, el("span", { className: "sp" }), el("span", { className: "acts-end" }, moreButton(t, true), stopInRow(t) ? null : stop));
   noteVisibleCard(t);
   // Each part is shown, collapsed or hidden as Controls sets it for this board (cardPart, arrange.js).
   const promptsSec = cardPart("prompts", cardSection("prompts", el("h3", { textContent: "Prompt" }), promptView(t)), t);

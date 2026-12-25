@@ -1350,6 +1350,16 @@ impl Owner<'_> {
         });
     }
 
+    // Its panel has the conversation open again, and this attempt gives it nothing to say: it waits
+    // for the user. Whatever it already said of itself stands (Board::hooked).
+    fn reopened(&mut self) {
+        self.record(&Told {
+            reopened: true,
+            note: json!({ "event": "PanelState", "state": "idle", "panel": true }).to_string(),
+            ..Told::default()
+        });
+    }
+
     fn waiting(&mut self, method: &str) {
         let line = wait_line(method);
         let mut told = hooks::told("grok", &json!({ "hook_event_name": "PermissionRequest" }));
@@ -2222,7 +2232,12 @@ fn begin(owner: &mut Owner, opening: &Opening, sent: &mut bool) -> std::result::
             }
         }
     }
+    let mut waits = opening.prompt.is_none() && !task.session.is_empty();
     loop {
+        if waits && owner.seen {
+            waits = false;
+            owner.reopened();
+        }
         if let Some(end) = owner.step(EVERY) {
             return Ok(end);
         }
@@ -2598,6 +2613,13 @@ mod owner_tests {
             .unwrap();
             mock.link_send.flush().unwrap();
             recv_until(&out_json, "resume open", |v| v.get("open").is_some());
+            // Opened again with nothing to say, it waits for the user.
+            let mut board = Board::open(&project).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while board.task(id).unwrap().attention != "idle" {
+                assert!(Instant::now() < deadline, "the reopened session never waited for the user");
+                thread::sleep(Duration::from_millis(20));
+            }
 
             drop(mock);
             let ended = recv_until(&out_json, "resume ended", |v| v.get("ended").is_some());

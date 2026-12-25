@@ -2694,6 +2694,7 @@ test('Resume only queues a task that never ran or finds no slot, and at a usage 
   await stopped();
   await s.say({ type: 'resume', id: 2 });
   assert.deepEqual(s.shown.asked[0].buttons, ['Resume now', 'Wait for the reset']);
+  assert.match(s.shown.asked[0].detail, /opens it by itself once its sign-in’s limit resets, .* Nothing is sent to it then\.$/);
   assert.equal(asked().length, 1, 'neither: nothing is changed');
   s.answers.push('Wait for the reset');
   await s.say({ type: 'resume', id: 2 });
@@ -2714,6 +2715,108 @@ test('Resume only queues a task that never ran or finds no slot, and at a usage 
   assert.deepEqual(asked().slice(4), [['requeue', '2']]);
   assert.match(s.shown.info.pop(), /#2 At its limit is in Queued\. The one slot is in use\./);
   assert.equal(s.terminals.length, 1);
+});
+
+// A session goes on once a line reached it, and its board says so.
+function goesOn(s) {
+  const run = s.fake.run;
+  s.fake.run = (argv, done) => {
+    const at = argv.indexOf('type');
+    if (at >= 0 && !s.fake.refuse.has('type')) s.fake.board.tasks.find((x) => x.id === Number(argv[at + 1])).attention = 'working';
+    run(argv, done);
+  };
+}
+
+test('Resume says “Resume.” to a session that waits at its prompt, wherever it runs, and neither queues nor starts it', async (t) => {
+  const s = await open(t, true, { command: '0.29.0' });
+  s.installed.add('anthropic.claude-code');
+  s.config.claudeCode = { claudeProcessWrapper: wrapperFile };
+  goesOn(s);
+  await s.say({ type: 'add', title: 'In the panel', provider: 'claude', place: 'panel', prompt: 'Go' });
+  await s.say({ type: 'add', title: 'Kept running', provider: 'grok', place: 'held', prompt: 'Go' });
+  await s.say({ type: 'add', title: 'In a terminal', provider: 'claude', prompt: 'Go' });
+  await s.say({ type: 'add', title: 'In another window', provider: 'claude', prompt: 'Go' });
+  await s.say({ type: 'start', id: 3 });
+  const [panel, held, own, elsewhere] = s.fake.board.tasks;
+  const waits = async (task, more) => { Object.assign(task, { state: 'running', group: 'review', attention: 'idle', attempt: 1 }, more); await s.say({ type: 'refresh' }); };
+  await waits(panel, { session: 'session-7' });
+  await waits(held, { held: true });
+  await waits(own);
+  await waits(elsewhere);
+  s.fake.calls.length = 0;
+  const words = () => s.fake.typed.map((x) => x.text);
+
+  // Claude's panel comes to the front, and the line goes through the board. Pressed twice, it goes once.
+  await Promise.all([s.say({ type: 'resume', id: 1 }), s.say({ type: 'resume', id: 1 })]);
+  assert.deepEqual(s.executed.filter(([name]) => name === OPEN_PANEL), [[OPEN_PANEL, 'session-7']]);
+  assert.deepEqual(words(), ['Resume.']);
+  assert.deepEqual(s.fake.sent('type').map((call) => [call[1], call[2], call[4]]), [['1', '--text-file', '--enter']]);
+  // At work again, it is told nothing more.
+  await s.say({ type: 'resume', id: 1 });
+  assert.equal(words().length, 1);
+
+  // A held session is shown in a terminal, and is typed into through the board too.
+  await s.say({ type: 'resume', id: 2 });
+  assert.deepEqual(s.terminals.at(-1).options.shellArgs.slice(-2), ['attach', '2']);
+  assert.deepEqual(words(), ['Resume.', 'Resume.']);
+
+  // A terminal of this window gets the words, then Enter. One of another window is left to the person.
+  const line = [];
+  s.terminals[0].sendText = (text, enter) => {
+    line.push([text, enter]);
+    if (enter) waits(own, { attention: 'working' });
+  };
+  await s.say({ type: 'resume', id: 3 });
+  assert.deepEqual(line, [['Resume.', false], ['', true]]);
+  await s.say({ type: 'resume', id: 4 });
+  assert.match(s.shown.info.pop(), /#4 In another window runs in a terminal of another window\. Type there to go on\./);
+  assert.equal(words().length, 2);
+
+  // A conversation that takes no line, such as one opened before this version, is left in front to type in.
+  await waits(panel);
+  s.fake.refuse.set('type', 'it was opened by an older version');
+  await s.say({ type: 'resume', id: 1 });
+  assert.match(s.shown.warnings.pop(), /nothing was sent to #1 In the panel\. Type in its panel to go on\. .*it was opened by an older version/);
+  s.fake.refuse.delete('type');
+
+  // Under a Finish nothing is said.
+  s.client.finishingIds.add(1);
+  await s.say({ type: 'resume', id: 1 });
+  assert.match(s.shown.info.pop(), /the Finish of #1 In the panel is under way, so nothing was resumed\./);
+  assert.equal(words().length, 2);
+  assert.deepEqual(s.fake.calls.filter(([verb]) => ['requeue', 'start'].includes(verb)), []);
+});
+
+test('Resume on a session that ended opens it again and says “Resume.” once it waits at its prompt, and nothing to one at work, in a new conversation or resumed from Done', async (t) => {
+  const s = await open(t, true, { command: '0.29.0' });
+  s.installed.add('anthropic.claude-code');
+  s.config.claudeCode = { claudeProcessWrapper: wrapperFile };
+  goesOn(s);
+  await s.say({ type: 'add', title: 'In the panel', provider: 'claude', place: 'panel', prompt: 'Go' });
+  const [task] = s.fake.board.tasks;
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  // Resumed from `state`, and open again as `back` says: how many lines it was sent.
+  const resumed = async (state, back) => {
+    Object.assign(task, { state, group: state, attempt: 1, attention: '', session: 'session-7', ticket: false });
+    await s.say({ type: 'refresh' });
+    const before = s.fake.typed.length;
+    await s.say({ type: 'resume', id: 1 });
+    await wait(100);
+    assert.equal(s.fake.typed.length, before, 'nothing is sent before it says that it is open');
+    Object.assign(task, { state: 'running', group: 'review', ticket: false, attempt: 2, ...back });
+    await s.say({ type: 'refresh' });
+    for (let i = 0; i < 100 && s.fake.typed.length === before && back.attention === 'idle' && state !== 'done' && !back.session; i += 1) await wait(20);
+    await wait(200);
+    assert.equal(s.client.goingOn.size, 0);
+    return s.fake.typed.length - before;
+  };
+  assert.equal(await resumed('review', { attention: 'idle' }), 1);
+  assert.equal(s.fake.typed[0].text, 'Resume.');
+  assert.equal(await resumed('failed', { attention: 'idle' }), 1);
+  assert.equal(await resumed('review', { attention: 'working' }), 0);
+  assert.equal(await resumed('review', { attention: 'idle', session: 'session-8' }), 0);
+  assert.equal(await resumed('done', { attention: 'idle' }), 0);
+  assert.equal(s.fake.sent('requeue').length, 5);
 });
 
 test('with 0.14.0 Stop on a task in a terminal runs stop only after a yes, Rename on a running task runs edit --title and Mark done on a queued task runs done after a yes; 0.13.0 runs none of them', async (t) => {
