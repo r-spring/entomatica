@@ -149,11 +149,11 @@ test('setup is offered once in a profile, and saves its settings only after the 
   again.setup.offer(page);
   assert.equal(offers.length, 1, 'No is remembered');
 
-  const good = setupScreen({ install: async () => ({ provider: 'local', whisperPath: 'W', modelPath: 'M' }), check: async () => 1234 });
+  const good = setupScreen({ install: async () => ({ provider: 'local', whisperPath: 'W', modelPath: 'M' }), check: async () => ({ took: 1234, writing: 200 }) });
   await good.setup.handle({ do: 'install', setup: 'whisper-processor', folder });
   assert.deepEqual(good.saved, { provider: 'local', whisperPath: 'W', modelPath: 'M' });
   assert.equal(good.last().stage, 'done');
-  assert.equal(good.last().took, 1234);
+  assert.deepEqual([good.last().took, good.last().writing], [1234, 200]);
 });
 
 test('a program of your own is given the recording as a file or on its input, and its printed words are used', async () => {
@@ -171,4 +171,11 @@ test('a program of your own is given the recording as a file or on its input, an
   assert.equal(input, 'RIFF true input');
   assert.match(failed, /ERROR .*no such voice/);
   assert.deepEqual(every(passes), [], 'no recording is left');
+
+  // The setup's check: how long it took, and how long on the audio when its report says.
+  fs.writeFileSync(own, "require('fs').readFileSync(0); console.error('whisper_print_timings:     load time =   900.00 ms\\nwhisper_print_timings:    total time =  1300.50 ms');");
+  const options = speech.speechSettings((key, fallback) => ({ provider: 'custom', customPath: process.execPath, customArgs: [own] })[key] ?? fallback);
+  const checked = await speech.check(options, passes, new AbortController().signal);
+  assert.equal(checked.writing, 401);
+  assert.ok(checked.took > 0);
 });

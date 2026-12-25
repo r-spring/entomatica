@@ -56,10 +56,10 @@ function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
     show({ stage: 'checking', error: '', progress: undefined });
     const config = settings();
     const options = speech.speechSettings((key, fallback) => (key in values ? values[key] : config.get(key, fallback)));
-    const took = await check(options, client.speechFolder(), signal);
+    const { took, writing } = await check(options, client.speechFolder(), signal);
     for (const [key, value] of Object.entries(values)) await config.update(key, value, vscode.ConfigurationTarget.Global);
     await memo.update(ANSWERED, true);
-    show({ stage: 'done', took, engine: speech.ENGINES[options.provider], error: '' });
+    show({ stage: 'done', took, writing, engine: speech.ENGINES[options.provider], error: '' });
   }
 
   // One piece of work at a time; Cancel, or the sidebar closing, ends it.

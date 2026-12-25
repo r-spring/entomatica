@@ -90,8 +90,10 @@ const BoardSpeechSetup = (() => {
   const drawChecking = () => [p("Checking that it runs on this computer\u2026"), p("The first start is the slowest one.", "muted"),
     el("div", { className: "row ss-acts" }, button("Cancel", () => ask("cancel"), "", "b-sec"))];
   function drawDone() {
-    return [p(`${view.engine} works. The check took ${seconds(view.took)}, loading its model included.`),
-      view.took > 8000 ? p("That loading happens while you speak, but after a short sentence you will wait for the rest of it. If that is too slow, choose a smaller model.", "muted") : null,
+    const timed = Number.isFinite(view.writing), slow = timed && view.writing > 5000, loading = timed ? view.took - view.writing : view.took;
+    return [slow ? p(`${view.engine} runs, but slowly here: ten seconds of speech takes about ${seconds(view.writing)} to write. A smaller choice, or trying again when the computer is less busy, will be quicker.`, "ss-error")
+        : p(timed ? `${view.engine} works. Ten seconds of speech takes about ${seconds(view.writing)} to write.` : `${view.engine} works. The check took ${seconds(view.took)}.`),
+      loading > 5000 ? p(`${timed ? `Its model takes ${seconds(loading)} to load. That` : "Any loading"} happens while you speak, so only a sentence shorter than that waits for the rest of it.`, "muted") : null,
       field("Try it", tryBox),
       p("The same button is beside every prompt box. In a terminal, press F8.", "muted"),
       el("div", { className: "row ss-acts" }, dictateButton("setup", "b-sec"), button("Done", () => dlg.close(), "", "b-pri"), button("Choose another", () => ask("look"), "", "b-ghost"))];

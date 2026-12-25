@@ -313,7 +313,7 @@ const speechSample = {
 const speechAnswer = (message) => {
   const want = query.get('speech');
   if (message.do === 'look' && want === 'installing') post({ ...speechSample, stage: 'installing', progress: { what: 'Parakeet model', got: 1047e6, total: 1404328333 } });
-  else if (message.do === 'look' && want === 'done') post({ ...speechSample, stage: 'done', engine: 'Local Parakeet', took: 9400 });
+  else if (message.do === 'look' && want === 'done') post({ ...speechSample, stage: 'done', engine: 'Local Parakeet', took: 9400, writing: 410 });
   else if (message.do === 'look' || message.do === 'cancel') post(speechSample);
   else if (message.do === 'install') post({ ...speechSample, stage: 'installing', progress: { what: 'Starting', got: 0, total: 0 } });
 };

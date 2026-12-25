@@ -303,6 +303,13 @@ function startEngine(options, tempRoot, onEarlyEnd) {
   }
   return {
     closed,
+    // From the report Whisper and Parakeet print: the milliseconds spent on the audio, its model's loading
+    // left out. Undefined for a program of your own, which prints none.
+    writing() {
+      const time = (name) => Number((new RegExp(`^\\w+_print_timings:\\s+${name} time =\\s*([\\d.]+) ms`, 'm').exec(stderr) || [])[1]);
+      const spent = time('total') - time('load');
+      return Number.isFinite(spent) && spent >= 0 ? Math.round(spent) : undefined;
+    },
     // The time limit runs from here, not from the start: it may have waited through a long recording.
     async transcribe(wav, limitMs = TRANSCRIBE_LIMIT_MS) {
       sent = true;
@@ -340,20 +347,22 @@ function startEngine(options, tempRoot, onEarlyEnd) {
   };
 }
 
-// Whether these settings work: the program is started, given a second of quiet, and must end well.
-// No microphone is opened. Answers with the milliseconds it took, loading the model included.
+// Whether these settings work, and how fast: the program is started, given ten seconds of quiet, and must
+// end well. Quiet is nearly as much work as speech, and no microphone is opened. Answers with { took, writing }:
+// the milliseconds in all, and those spent on the ten seconds once its model was loaded, when it says.
+const CHECK_SECONDS = 10;
 async function check(options, tempRoot, signal) {
   const problem = setupProblem(options);
   if (problem) throw new Error(problem);
-  const wav = Buffer.alloc(44 + 32000), started = Date.now();
-  writeWavHeader(wav, 32000);
+  const wav = Buffer.alloc(44 + CHECK_SECONDS * 32000), started = Date.now();
+  writeWavHeader(wav, CHECK_SECONDS * 32000);
   const engine = startEngine(options, tempRoot, () => {});
   const stop = () => engine.stop();
   signal.addEventListener('abort', stop, { once: true });
   try {
     await engine.transcribe(wav);
     if (signal.aborted) throw new Error('Cancelled');
-    return Date.now() - started;
+    return { took: Date.now() - started, writing: engine.writing() };
   } finally {
     signal.removeEventListener('abort', stop);
     engine.stop();
