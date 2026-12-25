@@ -31,7 +31,7 @@ const { NotificationRingBuffer } = require('./media/board/notifications.js');
 // F131: Grok's own panel relay connect/disconnect and IPC helpers.
 const grokPanel = require('./grok-panel.js');
 // The copy of entomatica-codex that Codex's setting names.
-const { keepRelay, relayIn } = require('./codex-relay.js');
+const { keepRelay, keepWrapper, relayIn, wrapperIn } = require('./codex-relay.js');
 // Obsidian context, Asana context/refresh, GitHub issues, and encrypted vault upload helpers.
 const { createIntegrations } = require('./integrations.js');
 // F145 / F128: Output channel timings, Settings menu (incl. Speech).
@@ -404,7 +404,7 @@ function homeDir() {
 
 // The command by its name, wherever it is installed and whichever version it is.
 const isOurCommand = (value) => typeof value === 'string' && /^entomatica(\.exe)?$/i.test(path.basename(value.trim()));
-// `entomatica-claude` is installed beside `entomatica`.
+// `entomatica-claude` is installed beside `entomatica`. Claude's panel is given a copy of both.
 const wrapperBeside = (cli) => path.join(path.dirname(cli), WINDOWS ? 'entomatica-claude.exe' : 'entomatica-claude');
 const isOurWrapper = (value) => typeof value === 'string' && /^entomatica-claude(\.exe)?$/i.test(path.basename(value.trim()));
 // `entomatica-codex` is installed beside it too, with 0.15.0.
@@ -1697,6 +1697,7 @@ class Client {
         this.readPrompts();
         this.readModels();
         this.readChat();
+        this.claudeByItself();
         return;
       case 'board':
         this.starting = false;
@@ -5544,6 +5545,31 @@ class Client {
     return isFile(value.trim()) ? 'connected' : 'broken';
   }
 
+  // Bring the programs a connected panel runs up to date with the command this window follows, once
+  // for each window and command version. A panel an earlier version connected names a program elsewhere,
+  // which no update of this extension reaches, or which one takes away: its setting is moved to the
+  // copy, and that is said. A panel that is not connected, or runs another program, is left alone.
+  async claudeByItself() {
+    if (this.gone || this.claudeKept === this.command) return;
+    const config = vscode.workspace.getConfiguration(WRAPPER_SECTION);
+    const current = ((config.inspect && config.inspect(WRAPPER_KEY)) || {}).globalValue;
+    const [cli, home] = [cliPath(), homeDir()];
+    if (!isOurWrapper(current) || !cli || !home || !isFile(wrapperBeside(cli))) return;
+    this.claudeKept = this.command;
+    try {
+      const wrapper = keepWrapper(cli, home, this.command);
+      // From here the setting of another machine is not this one's to move.
+      if (samePath(current.trim(), wrapper) || vscode.env.remoteName) return;
+      await config.update(WRAPPER_KEY, wrapper, vscode.ConfigurationTarget.Global);
+      this.setState();
+      vscode.window.showInformationMessage(
+        `Entomatica: Claude\u2019s panel now runs the same command as this board, from ${wrapper}, and updates with it. claudeCode.claudeProcessWrapper named ${current.trim()}. A conversation already open keeps the old command until it is stopped and resumed.`,
+      );
+    } catch (error) {
+      vscode.window.showWarningMessage(`Entomatica: the command Claude\u2019s panel runs could not be brought up to date, so it still runs ${current.trim()}. ${reason(error)}`);
+    }
+  }
+
   // Changes one user setting of this VS Code profile, and only after the person says yes.
   async connectClaudePanel(lead = '') {
     if (!vscode.extensions.getExtension(CLAUDE_EXTENSION)) {
@@ -5556,9 +5582,9 @@ class Client {
       return false;
     }
     // Naming a program that is not there would break every panel conversation in this profile.
-    const wrapper = wrapperBeside(cli);
-    if (!isFile(wrapper)) {
-      vscode.window.showErrorMessage(`Entomatica: entomatica-claude was not found beside the entomatica command, at ${wrapper}. Install the command again.`);
+    const beside = wrapperBeside(cli);
+    if (!isFile(beside)) {
+      vscode.window.showErrorMessage(`Entomatica: entomatica-claude was not found beside the entomatica command, at ${beside}. Install the command again.`);
       return false;
     }
     const home = homeDir();
@@ -5573,6 +5599,7 @@ class Client {
       if (!lead) vscode.window.showInformationMessage('Entomatica: Claude\u2019s panel is already connected.');
       return true;
     }
+    const wrapper = wrapperIn(home);
     const inner = path.join(home, INNER_WRAPPER);
     // A wrapper set before keeps running after entomatica-claude, which only runs a full path.
     const other = current && !isOurWrapper(current) ? current : '';
@@ -5580,7 +5607,7 @@ class Client {
     const detail = [
       'Every Claude panel conversation in this VS Code profile will start through entomatica-claude:',
       wrapper,
-      'It passes straight through unless a board task is waiting to open in the panel.',
+      'It is a copy of the one this board uses, brought up to date with it. It passes straight through unless a board task is waiting to open in the panel.',
     ];
     if (keep) detail.push('', `The program this setting names now keeps running after it. Its path is saved in ${inner}:`, keep);
     else if (other) detail.push('', `The setting now names ${other}, which was not found as a program, so it would stop running.`);
@@ -5593,6 +5620,7 @@ class Client {
     );
     if (answer !== yes) return false;
     try {
+      keepWrapper(cli, home, this.command);
       if (keep) {
         fs.mkdirSync(home, { recursive: true, mode: 0o700 });
         fs.writeFileSync(inner, keep, { encoding: 'utf8', mode: 0o600 });

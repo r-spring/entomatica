@@ -26,6 +26,8 @@ const bin = path.join(scratch, 'bin');
 const exe = WINDOWS ? '.exe' : '';
 const cliFile = path.join(bin, 'entomatica' + exe);
 const wrapperFile = path.join(bin, 'entomatica-claude' + exe);
+// Where Claude's panel is given its copy of the wrapper, beside a copy of the command.
+const keptWrapper = path.join(process.env.ENTOMATICA_HOME, 'bin', 'entomatica-claude' + exe);
 const otherWrapper = path.join(scratch, 'other-wrapper' + exe);
 fs.mkdirSync(bin);
 for (const file of [cliFile, wrapperFile, otherWrapper]) fs.writeFileSync(file, '', { mode: 0o755 });
@@ -615,7 +617,7 @@ test('a panel task opens in Claude\u2019s panel only once the panel is connected
   // Yes: the setting names entomatica-claude, the task starts, and a new conversation opens.
   s.answers.push('Connect');
   await s.say({ type: 'start', id: 1 });
-  assert.deepEqual(s.updates, [{ section: 'claudeCode', key: 'claudeProcessWrapper', value: wrapperFile, target: 1 }]);
+  assert.deepEqual(s.updates, [{ section: 'claudeCode', key: 'claudeProcessWrapper', value: keptWrapper, target: 1 }]);
   assert.deepEqual(s.fake.sent('start'), [['start', '1']]);
   assert.deepEqual(opened(), [[OPEN_PANEL]]);
   assert.equal(s.client.task(1).ticket, true);
@@ -1109,7 +1111,7 @@ test('connecting Claude\u2019s panel keeps the wrapper set before, and disconnec
   s.answers.push('Connect');
   assert.equal(await s.client.connectClaudePanel(), true);
   assert.equal(fs.readFileSync(inner, 'utf8'), otherWrapper);
-  assert.deepEqual(s.updates.pop(), { section: 'claudeCode', key: 'claudeProcessWrapper', value: wrapperFile, target: 1 });
+  assert.deepEqual(s.updates.pop(), { section: 'claudeCode', key: 'claudeProcessWrapper', value: keptWrapper, target: 1 });
 
   s.answers.push('Disconnect');
   assert.equal(await s.client.disconnectClaudePanel(), true);
@@ -1143,6 +1145,52 @@ test('connecting Claude\u2019s panel keeps the wrapper set before, and disconnec
   // Settings, from the title bar or the palette, is the board's own page.
   await s.client.showSettings();
   assert.deepEqual(page.last('do'), { type: 'do', what: 'settings', value: undefined });
+});
+
+test('a connected Claude\u2019s panel runs the board\u2019s own command after an update: a wrapper elsewhere is moved to the copy once and said, the copy follows a newer command and never an older one, and a panel that is off or runs another program is left alone', async (t) => {
+  const from = path.join(scratch, 'updated');
+  const at = (name) => path.join(from, name + exe);
+  const kept = (name) => fs.readFileSync(path.join(path.dirname(keptWrapper), name + exe), 'utf8');
+  const release = (text) => ['entomatica', 'entomatica-claude'].forEach((name) => fs.writeFileSync(at(name), `${name} ${text}`, { mode: 0o755 }));
+  fs.mkdirSync(from);
+  fs.rmSync(path.dirname(keptWrapper), { recursive: true, force: true });
+  // A window whose Claude setting names `named`, following command `version`.
+  const window = async (named, version, remote) => {
+    const s = await open(t);
+    s.config.entomatica.path = at('entomatica');
+    s.config.claudeCode = { claudeProcessWrapper: named };
+    if (remote) s.vscode.env.remoteName = remote;
+    s.follow = async (command) => {
+      s.client.line(s.client.feed, { type: 'hello', protocol: 1, command });
+      await s.settle();
+      return s.updates.map((u) => [u.section + '.' + u.key, u.value]);
+    };
+    s.wrote = await s.follow(version);
+    return s;
+  };
+
+  release('0.29.0');
+  for (const named of [undefined, otherWrapper]) assert.deepEqual((await window(named, '0.29.0')).wrote, []);
+  assert.equal(fs.existsSync(keptWrapper), false, 'nothing is copied for a panel that is not connected');
+
+  // Named beside another command, as by an earlier version; or in a folder an update took away.
+  const moved = [['claudeCode.claudeProcessWrapper', keptWrapper]];
+  const s = await window(wrapperFile, '0.29.0');
+  assert.deepEqual(s.wrote, moved);
+  assert.match(s.shown.info.join('\n'), /Claude\u2019s panel now runs the same command as this board/);
+  assert.deepEqual([kept('entomatica'), kept('entomatica-claude')], ['entomatica 0.29.0', 'entomatica-claude 0.29.0']);
+  assert.deepEqual((await window(path.join(scratch, 'gone', 'entomatica-claude' + exe), '0.29.0')).wrote, moved);
+  assert.deepEqual((await window(wrapperFile, '0.29.0', 'wsl')).wrote, []);
+
+  // The setting stays from then on, and both programs follow the command.
+  release('0.30.0, a later one');
+  const said = s.shown.info.length;
+  assert.deepEqual(await s.follow('0.30.0'), moved);
+  assert.equal(s.shown.info.length, said, 'an update alone is not a message');
+  assert.deepEqual([kept('entomatica'), kept('entomatica-claude')], ['entomatica 0.30.0, a later one', 'entomatica-claude 0.30.0, a later one']);
+  release('0.29.0 again');
+  assert.deepEqual((await window(keptWrapper, '0.29.0')).wrote, []);
+  assert.equal(kept('entomatica'), 'entomatica 0.30.0, a later one');
 });
 
 test('Dictate\u2019s programs are kept in a file: taken over once from the user\u2019s old settings, and never read from a project\u2019s', async (t) => {
