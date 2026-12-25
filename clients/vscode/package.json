@@ -1,8 +1,8 @@
 {
   "name": "entomatica",
   "displayName": "Entomatica",
-  "description": "A board for the standalone Entomatica command, in eight layouts with themes. Queue tasks and run each one where you can see it.",
-  "version": "0.28.0",
+  "description": "All your AI accounts in one workspace. One extension to rule them all, and in the dark theme bind them.",
+  "version": "0.28.1",
   "publisher": "r-spring",
   "icon": "media/icon.png",
   "license": "GPL-3.0-only",
