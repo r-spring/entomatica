@@ -668,6 +668,8 @@ function cardChips(t) {
       doc ? `given the handoff doc ${doc}.` : "given its last answer.", "Nothing starts until you press Start."].join(" ")));
   }
   if (t.isolated) chips.push(chipEl("Worktree", "", `Its own branch ${t.branch}, in ${t.worktree}`));
+  if (t.goalMode) chips.push(chipEl("Goal", "", t.provider === "codex" ? "Starts with Codex’s native Goal mode active in Codex’s panel" : "Starts with /goal so Antigravity keeps working until the objective is complete"));
+  if (t.swarmMode) chips.push(chipEl("Swarm", "", "Starts with /swarm so Antigravity coordinates named workers and a verifier"));
   if (t.place !== "terminal") chips.push(chipEl(placeWords(t), "", t.place === "held" ? "The command keeps this session running when its terminal or the editor closes" : `It opens as a conversation in ${panelName(t)}`));
   if (t.attempt > 1) chips.push(chipEl(`Attempt ${t.attempt}`));
   if (t.unread) chips.push(chipEl(`${t.unread} message${t.unread === 1 ? "" : "s"}`, "warn", "Left for this task and not read by it yet"));
@@ -1164,6 +1166,8 @@ function detailsView(t) {
     ["Task", `#${t.id}`], ["Opens in", t.provider || t.place !== "terminal" ? placeWords(t) : "A terminal, with the program you pick"],
     ["Works in", t.isolated ? `${t.worktree} on branch ${t.branch}` : "The project folder"],
     t.provider ? ["Agent", [providerLabel(t), t.model, t.effort && `${effortName(t.provider, t.effort)} effort`].filter(Boolean).join(" · ")] : null, startedAs,
+    t.agyOrchestrator && agyOrchSummary(t.agyOrchestrator) ? ["Orchestrator", agyOrchSummary(t.agyOrchestrator)] : null,
+    (t.goalMode || t.swarmMode) ? ["Modes", [t.goalMode && "Goal", t.swarmMode && "Swarm"].filter(Boolean).join(" · ")] : null,
     t.account ? ["Account", t.account] : moved ? ["Account", "This computer’s sign-in"] : null, moved ? ["Account usage", moved.text, moved.title] : null,
     t.permission ? ["Permissions", permissionName(t.provider, t.permission)] : null,
     // With a 0.17.0 command: who opened it, when a session did.
@@ -1301,8 +1305,20 @@ function modelMenu(providerOf, input, effort, keepEffort = "", { keepFor = "", s
   const note = el("span", {}), asks = el("span", {}, " ", ask, " · ", askAll);
   const line = el("p", { className: "muted cmp-models", hidden: true }, note, asks);
   const firstModel = (choices, def) => (def ? choices.find(def.is) : choices.find((c) => c.default) || choices.find((c) => !c.hidden) || choices[0]);
+  const effortTip = effort.title;
   let other = false, sig = "", wanted = "", lastProvider = "", showing = "";
   function fillEfforts(provider, choices, value, drop, def) {
+    if (provider === "antigravity" && isAgyOrchestrator(value)) {
+      const was = effort.value;
+      refillSelect(effort, [["", "Configured below"]], { drop: true });
+      effort.value = "";
+      effort.disabled = true;
+      effort.title = AGY_ORCH_EFFORT_TIP;
+      if (was) effort.dispatchEvent(new Event("change"));
+      return;
+    }
+    effort.disabled = false;
+    effort.title = effortTip;
     const chosen = choices.find((c) => c.value === value) || (!value ? firstModel(choices, def) : null);
     // A model listed with no efforts takes none, when its agent lists them for its other models.
     const says = chosen && choices.some((c) => c.efforts?.length), all = agentRow(provider)?.efforts;
@@ -1442,6 +1458,13 @@ function toggleButton(checked, onText, offText, title) {
 }
 const worktreeBox = toggleButton(!!draft.worktree, "Own worktree", "In the project’s folder",
   "Own worktree: creates an isolated Git branch and folder so this task won’t disturb your main workspace. In the project’s folder: edits your current workspace directly. Click to switch.");
+const GOAL_TIP_CODEX = "Goal mode (Codex’s panel): activates Codex’s native Goal mode on the new thread so it keeps working toward the objective until done or paused. Opens in Codex’s panel.";
+const GOAL_TIP_AGY = "Goal mode (/goal): starts the prompt with /goal so Antigravity keeps working and verifying until the objective is complete. Can be combined with Swarm.";
+const SWARM_TIP_AGY = "Swarm mode (/swarm): starts the prompt with /swarm so Antigravity coordinates named workers and a verifier on a shared board. Can be combined with Goal.";
+const goalBox = toggleButton(!!draft.goalMode, "Goal: On", "Goal: Off", GOAL_TIP_CODEX);
+goalBox.hidden = true;
+const swarmBox = toggleButton(!!draft.swarmMode, "Swarm: On", "Swarm: Off", SWARM_TIP_AGY);
+swarmBox.hidden = true;
 // With a 0.9.0 command and Own worktree: how often uncommitted work in the worktree is committed,
 // merged with main, and fast-forwarded into the main folder while the task keeps running.
 const SYNC_TO_MAIN_TIP = "Automatically commits uncommitted work in this task’s worktree, merges main into its branch, and fast-forwards your main project folder every few turns while the task keeps running. Never pushes, never stops the task, and leaves its worktree in place.";
@@ -1451,7 +1474,8 @@ let deliverTouched = false, deliverKey = "";
 deliverBox.addEventListener("change", () => { deliverTouched = true; });
 const modelPicker = modelMenu(() => providerBox.value, modelBox, effortBox, "", { shown: () => !!boardUi.compose });
 const permissionPicker = permissionMenu(() => providerBox.value, () => placeBox.value, permissionBox);
-liveModelMenus.add(modelPicker).add(permissionPicker);
+const agyOrchPicker = agyOrchestratorMenu(() => providerBox.value, () => modelBox.value, draft.agyOrchestrator, () => { rememberDraft(); syncComposer(); });
+liveModelMenus.add(modelPicker).add(permissionPicker).add(agyOrchPicker);
 const MODEL_HINTS = { claude: ["fable", "opus", "sonnet", "haiku"], codex: [], grok: [], antigravity: [] };
 providerBox.value = PROVIDER_NAMES[draft.provider] ? draft.provider : "";
 setSelect(effortBox, draft.effort);
@@ -1608,7 +1632,8 @@ const peerCopy = button("Copy sidebar draft", () => { if (peerSync) peerSync.req
 const peerNote = el("span", { className: "muted", role: "status" });
 const peerRow = el("div", { className: "cmp-tpl cmp-peer", hidden: true }, peerCopy, peerNote);
 const composerDraft = () => ({ title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value,
-  place: placeBox.value, account: accountBox.value, after: afterBox.value, checks: checksBox.value, parentId, worktree: worktreeBox.checked, own: formOwn });
+  place: placeBox.value, account: accountBox.value, after: afterBox.value, checks: checksBox.value, parentId, worktree: worktreeBox.checked,
+  goalMode: goalBox.checked, swarmMode: swarmBox.checked, agyOrchestrator: agyOrchPicker.value() || null, own: formOwn });
 const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftSync ? BoardDrafts.createPeerDraftSync({
   send,
   // Idle: no prompt being written, refined or dictated into the box.
@@ -1624,6 +1649,8 @@ const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftS
     setSelect(permissionBox, d.permission);
     draft.place = d.place; draft.account = d.account; placeBox.value = d.place; accountBox.value = d.account;
     afterBox.value = d.after; checksBox.value = d.checks; worktreeBox.checked = d.worktree;
+    goalBox.checked = d.goalMode === true; swarmBox.checked = d.swarmMode === true;
+    agyOrchPicker.set(d.agyOrchestrator || null);
     parentId = d.parentId && renderTasksById.has(d.parentId) ? d.parentId : "";
     // The places and sign-ins are offered again for its agent before its own are chosen.
     composerSig = ""; composerFor = null; formOwn = true; startPick = null;
@@ -1739,15 +1766,16 @@ const taskForm = el("section", { className: "form cmp" }, subtaskOf, recipeBarSl
   noAgentNote,
   el("strong", { className: "ea-label", textContent: "Run with" }),
   el("div", { className: "cmp-grid" }, field("", providerBox), field("", modelPicker.pick, modelBox, modelList), field("", effortBox), field("", permissionBox, permissionPicker.note), field("", placeBox, codexPlaceNote, grokPlaceNote), accountField),
+  agyOrchPicker.el,
   modelPicker.line,
   orderRow,
-  el("div", { className: "cmp-opts" }, worktreeBox, deliverField),
+  el("div", { className: "cmp-opts" }, worktreeBox, goalBox, swarmBox, deliverField),
   eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
 // Only what you do yourself to what the form keeps makes it this view's own: the page's own changes
 // to it say nothing. The switches say so with their click, since their change is the page's.
-const OWN_BOXES = new Set([titleBox, promptBox, providerBox, modelBox, modelPicker.pick, effortBox, permissionBox, placeBox, accountBox, afterBox, checksBox]);
+const OWN_BOXES = new Set([titleBox, promptBox, providerBox, modelBox, modelPicker.pick, effortBox, permissionBox, placeBox, accountBox, afterBox, checksBox, ...agyOrchPicker.boxes]);
 for (const type of ["input", "change"]) taskForm.addEventListener(type, (e) => { if (e.isTrusted && OWN_BOXES.has(e.target)) markFormOwn(); }, true);
-worktreeBox.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
+for (const toggle of [worktreeBox, goalBox, swarmBox]) toggle.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
 const closeComposerBtn = iconButton("Close", "x", () => closeComposer());
 closeComposerBtn.title = "Close the New task form. Your unfinished draft stays saved.";
 const composerBox = el("div", { className: "cmp-wrap" },
@@ -1786,6 +1814,7 @@ function applyRecipeToComposer(r) {
 function rememberDraft() {
   vscode.setState({ ...(vscode.getState?.() || {}), draft: { title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value,
     effort: effortBox.value, permission: permissionBox.value, place: placeBox.value, account: accountBox.value, worktree: worktreeBox.checked,
+    goalMode: goalBox.checked, swarmMode: swarmBox.checked, agyOrchestrator: agyOrchPicker.value() || null,
     after: afterBox.value, checks: checksBox.value, own: formOwn } });
   // Whether this view has a draft another view could copy changed, perhaps (F229).
   if (peerSync) peerSync.syncOffer();
@@ -1812,9 +1841,12 @@ function startWhereLeft() {
 function startOn(provider, start = providerStart(provider)) {
   startPick = { provider, account: start.account };
   modelPicker.agentPicked(start);
+  agyOrchPicker.set(provider === "antigravity" ? start.agyOrchestrator : null);
   setSelect(permissionBox, start.permission); permissionPicker.agentPicked();
   placeBox.value = start.place; draft.place = start.place;
   accountBox.value = ""; draft.account = start.account;
+  if (provider !== "codex" && provider !== "antigravity") goalBox.checked = false;
+  if (provider !== "antigravity") swarmBox.checked = false;
   composerSig = ""; composerFor = null;
 }
 function markFormOwn() {
@@ -1867,6 +1899,14 @@ function syncComposer() {
   paintSignInHints(provider, accountBox.value, accountRoom, accountNote, accountSwap);
   for (const box of [modelBox, effortBox, permissionBox, accountBox]) box.closest(".fld").hidden = !provider;
   // A window's Codex has one sign-in, so a task in Codex's panel takes no other: none is offered.
+  const codexGoalOk = provider === "codex" && codexPanels();
+  const agyOn = provider === "antigravity";
+  goalBox.hidden = !(codexGoalOk || agyOn);
+  goalBox.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
+  if (goalBox.hidden && goalBox.checked) goalBox.checked = false;
+  if (codexGoalOk && goalBox.checked && placeBox.value !== "panel") { placeBox.value = "panel"; draft.place = "panel"; }
+  swarmBox.hidden = !agyOn;
+  if (swarmBox.hidden && swarmBox.checked) swarmBox.checked = false;
   if (provider === "codex" && placeBox.value === "panel" && codexPanels()) {
     accountBox.closest(".fld").hidden = true;
     if (accountBox.value) { accountBox.value = ""; draft.account = ""; accountSwap = ""; }
@@ -1926,7 +1966,12 @@ function syncComposer() {
   const holds = (after || []).filter((n) => { const k = renderTasksById.get(String(n)); return k && k.state !== "done"; });
   const action = holds.length ? `Will queue · it waits for ${numbered(holds)}`
     : freeSlot() ? "Add task starts immediately · Queue task leaves it queued" : `Will queue · ${state.occupied} of ${state.limit} slots in use`;
-  const settings = [provider ? PROVIDER_NAMES[provider] : "No agent: you pick a program when it starts", provider && modelBox.value.trim(), provider && effortBox.value && `${word(effortBox)} effort`,
+  const orchChosen = agyOrchPicker.value();
+  const settings = [provider ? PROVIDER_NAMES[provider] : "No agent: you pick a program when it starts", provider && modelBox.value.trim(),
+    provider && !effortBox.disabled && effortBox.value && `${word(effortBox)} effort`,
+    orchChosen && agyOrchSummary(orchChosen),
+    !goalBox.hidden && goalBox.checked && "Goal",
+    !swarmBox.hidden && swarmBox.checked && "Swarm",
     provider && permissionBox.value && word(permissionBox), word(placeBox), provider && accountBox.value, worktreeBox.checked && "Own worktree",
     delivers && deliverBox.value !== "0" && `Auto-syncs to main ${word(deliverBox).toLowerCase()}`,
     parent && `Subtask of ${parent.title}`,
@@ -1952,18 +1997,25 @@ function submitTask(startNow = true) {
   // A Long Horizon test case at the end of the prompt goes with its labels (horizon.js). The editor
   // checks them again against the prompt itself, and keeps a record only with the setting on.
   const longHorizon = provider && typeof activeHorizonAttachment === "function" ? activeHorizonAttachment(prompt) : undefined;
-  send("add", { title, untitled, prompt: provider ? prompt : "", provider, model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "", permission: provider ? permissionBox.value : "",
+  const agyOrchestrator = agyOrchPicker.value();
+  const goalMode = !goalBox.hidden && goalBox.checked;
+  const swarmMode = !swarmBox.hidden && swarmBox.checked;
+  const effortVal = provider && !effortBox.disabled ? effortBox.value : "";
+  send("add", { title, untitled, prompt: provider ? prompt : "", provider, model: provider ? modelBox.value.trim() : "", effort: effortVal, permission: provider ? permissionBox.value : "",
     place: placeBox.value, account: provider ? accountBox.value : "", worktree: worktreeBox.checked, start, parent: parentId ? Number(parentId) : undefined, ...order,
+    ...(goalMode ? { goalMode: true } : {}), ...(swarmMode ? { swarmMode: true } : {}), ...(agyOrchestrator ? { agyOrchestrator } : {}),
     // Its own delivery setting; the editor changes it after the add only when it differs from what the command gave.
     deliver: worktreeBox.checked && delivering() ? Number(deliverBox.value) : undefined, ...(longHorizon ? { longHorizon } : {}) });
   // Where the next task starts, in every view and window of this board (form-start.js): on this
   // agent, and each agent on what its own last task used.
-  const used = BoardStart.of({ provider, account: provider ? accountBox.value : "", model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "",
-    permission: provider ? permissionBox.value : "", place: placeBox.value, worktree: worktreeBox.checked, start });
+  const used = BoardStart.of({ provider, account: provider ? accountBox.value : "", model: provider ? modelBox.value.trim() : "", effort: effortVal,
+    permission: provider ? permissionBox.value : "", place: placeBox.value, worktree: worktreeBox.checked, start,
+    ...(agyOrchestrator ? { agyOrchestrator } : {}) });
   saveBoardPref("new-task", used);
-  if (provider) saveBoardPref("last." + provider, { account: used.account, model: used.model, effort: used.effort, permission: used.permission, place: used.place });
+  if (provider) saveBoardPref("last." + provider, { account: used.account, model: used.model, effort: used.effort, permission: used.permission, place: used.place, ...(used.agyOrchestrator ? { agyOrchestrator: used.agyOrchestrator } : {}) });
   formOwn = false; startSig = "";
   titleBox.value = ""; promptBox.value = ""; parentId = ""; afterBox.value = ""; checksBox.value = ""; filledTitle = ""; deliverTouched = false;
+  goalBox.checked = false; swarmBox.checked = false;
   // A refinement of the draft goes with it (refine.js).
   if (typeof dropRefinement === "function") dropRefinement();
   // So does its Long Horizon test case (horizon.js).
@@ -1978,7 +2030,13 @@ for (const box of [titleBox, promptBox, modelBox, afterBox, checksBox]) box.addE
 accountBox.addEventListener("change", () => { accountSwap = ""; startPick = null; draft.account = accountBox.value; if (usageOn() && providerBox.value) saveBoardPref("account." + providerBox.value, accountBox.value); });
 // Switching agents brings that agent's own settings.
 providerBox.addEventListener("change", () => startOn(providerBox.value));
-for (const box of [providerBox, effortBox, permissionBox, placeBox, accountBox, worktreeBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
+goalBox.addEventListener("change", () => {
+  if (goalBox.checked && providerBox.value === "codex" && codexPanels()) { placeBox.value = "panel"; draft.place = "panel"; }
+});
+placeBox.addEventListener("change", () => {
+  if (providerBox.value === "codex" && placeBox.value !== "panel" && goalBox.checked) goalBox.checked = false;
+});
+for (const box of [providerBox, effortBox, permissionBox, placeBox, accountBox, worktreeBox, goalBox, swarmBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
 taskForm.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !taskButton.disabled) { e.preventDefault(); submitTask(true); } });
 
 // Text the editor sends for the prompt box: a handoff doc's prompt (Load handoff), or the line that
@@ -2130,8 +2188,27 @@ function openTaskEditor(t) {
   // The agent's listed models, as on New task. Its own model and effort stay choices as they are.
   const menu = modelMenu(() => provider.value, model, effort, t.effort, { keepFor: t.provider, unset: { model: !t.model, effort: !t.effort } });
   const allowed = permissionMenu(() => provider.value, () => place.value, permission, { keep: t.permission, keepFor: t.provider, unset: !t.permission });
-  liveModelMenus.add(menu).add(allowed);
-  menu.sync(); allowed.sync();
+  const editOrch = agyOrchestratorMenu(() => provider.value, () => model.value, t.agyOrchestrator);
+  liveModelMenus.add(menu).add(allowed).add(editOrch);
+  menu.sync(); allowed.sync(); editOrch.sync();
+  const editGoal = toggleButton(!!t.goalMode, "Goal: On", "Goal: Off", GOAL_TIP_CODEX);
+  const editSwarm = toggleButton(!!t.swarmMode, "Swarm: On", "Swarm: Off", SWARM_TIP_AGY);
+  const editModes = el("div", { className: "cmp-opts" }, editGoal, editSwarm);
+  const syncEditModes = () => {
+    const p = provider.value, codexGoalOk = p === "codex" && codexPanels(), agyOn = p === "antigravity";
+    editGoal.hidden = !(codexGoalOk || agyOn);
+    editGoal.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
+    if (editGoal.hidden) editGoal.checked = false;
+    if (codexGoalOk && editGoal.checked && place.value !== "panel") place.value = "panel";
+    editSwarm.hidden = !agyOn;
+    if (editSwarm.hidden) editSwarm.checked = false;
+    editModes.hidden = editGoal.hidden && editSwarm.hidden;
+    editOrch.sync();
+  };
+  model.addEventListener("input", () => editOrch.sync());
+  editGoal.addEventListener("change", () => {
+    if (editGoal.checked && provider.value === "codex" && codexPanels()) { place.value = "panel"; paintSignIn(); }
+  });
   // No account is offered for a task in Codex's panel (0.15.0): it runs on this window's own.
   const signInField = field("Account", account, accountRoomHere, accountNoteHere);
   const paintSignIn = () => { signInField.hidden = provider.value === "codex" && place.value === "panel" && codexPanels(); };
@@ -2146,12 +2223,16 @@ function openTaskEditor(t) {
     // Back on the agent it had: its own settings again. Another one starts on that agent's.
     const s = provider.value === t.provider ? t : providerStart(provider.value);
     menu.agentPicked(s); setSelect(permission, s.permission);
+    editOrch.set(provider.value === "antigravity" ? s.agyOrchestrator : null);
     paintAccount(true);
     if ([...account.options].some((o) => o.value === s.account)) account.value = s.account;
-    paintAccount(false); placeChoices(); paintSignIn(); paintGrok(); allowed.agentPicked();
+    paintAccount(false); placeChoices(); syncEditModes(); paintSignIn(); paintGrok(); allowed.agentPicked();
   });
-  place.addEventListener("change", () => { paintSignIn(); paintGrok(); allowed.sync(); });
-  paintSignIn(); paintGrok();
+  place.addEventListener("change", () => {
+    if (provider.value === "codex" && place.value !== "panel" && editGoal.checked) editGoal.checked = false;
+    paintSignIn(); paintGrok(); allowed.sync();
+  });
+  syncEditModes(); paintSignIn(); paintGrok();
   // What it waits for, and its checks. Its checks are known once its card has been open, and they
   // are sent only when they were changed here, so that an edit of anything else leaves them alone.
   const ordering = finishing(), known = detailOf(t), had = Array.isArray(known?.checks) ? known.checks.filter((c) => typeof c === "string") : [];
@@ -2166,8 +2247,14 @@ function openTaskEditor(t) {
   const save = button("Save", () => {
     // A task in Codex's panel takes this window's one Codex sign-in, so it keeps none of its own.
     const inCodexPanel = provider.value === "codex" && place.value === "panel" && codexPanels();
-    const now = { title: title.value.trim(), prompt: prompt.value, provider: provider.value, model: model.value.trim(), effort: effort.value, permission: permission.value, place: place.value, account: inCodexPanel ? "" : account.value };
+    const now = { title: title.value.trim(), prompt: prompt.value, provider: provider.value, model: model.value.trim(), effort: effort.disabled ? "" : effort.value, permission: permission.value, place: place.value, account: inCodexPanel ? "" : account.value };
     const changes = Object.fromEntries(Object.entries(now).filter(([key, value]) => value !== t[key] && !(key === "title" && !value)));
+    const nextGoal = !editGoal.hidden && editGoal.checked;
+    const nextSwarm = !editSwarm.hidden && editSwarm.checked;
+    const nextOrch = editOrch.value() || null;
+    if (nextGoal !== !!t.goalMode) changes.goalMode = nextGoal;
+    if (nextSwarm !== !!t.swarmMode) changes.swarmMode = nextSwarm;
+    if (JSON.stringify(nextOrch) !== JSON.stringify(t.agyOrchestrator || null)) changes.agyOrchestrator = nextOrch;
     if (deliver && Number(deliver.value) !== t.deliver) changes.deliver = Number(deliver.value);
     if (ordering) {
       const waitFor = pageTaskList(after.value), commands = known && checksChanged ? pageCheckList(checks.value) : had;
@@ -2181,8 +2268,9 @@ function openTaskEditor(t) {
   dlg.append(el("div", { className: "row" }, el("h2", { textContent: `Edit #${t.id}` }), el("span", { className: "sp" }), button("Cancel", () => dlg.close(), "Close without saving changes.", "b-sec"), save),
     el("div", { className: "form" }, field("Title", title), field("Prompt", prompt),
       el("div", { className: "cmp-grid" }, field("Agent", provider), field("Model", menu.pick, model), field("Effort", effort), field("Permissions", permission, allowed.note), field("Opens in", place, grokNote), signInField),
+      editOrch.el, editModes,
       menu.line, ordering ? field("After", after) : null, ordering ? field("Checks", checks) : null, deliver ? field("Sync to main", deliver) : null),
     problem);
-  dlg.addEventListener("close", () => { liveModelMenus.delete(menu); liveModelMenus.delete(allowed); dlg.remove(); }, { once: true });
+  dlg.addEventListener("close", () => { liveModelMenus.delete(menu); liveModelMenus.delete(allowed); liveModelMenus.delete(editOrch); dlg.remove(); }, { once: true });
   openDialog(dlg); title.focus();
 }

@@ -53,3 +53,109 @@ function permissionMenu(providerOf, placeOf, box, { keep = "", keepFor = "", uns
   }
   return { note, sync: () => sync(), agentPicked: () => sync(true) };
 }
+
+// Antigravity Orchestrator: pairs a Planner model + effort with an Executor model + effort.
+const AGY_ORCH_EFFORT_TIP = "Orchestrator uses separate Planner and Executor settings below.";
+const isAgyOrchestrator = (model) => !!model && /^gemini-pro-orchestrator(?:-[a-z0-9-]+)?$/i.test(String(model).trim());
+const FALLBACK_AGY_ORCH = {
+  planners: [
+    { id: "gemini-4-neon", label: "Gemini Neon", efforts: ["low", "medium", "high", "xhigh"] },
+    { id: "gemini-4-carbon", label: "Gemini Carbon", efforts: ["low", "medium", "high"] },
+    { id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: ["low", "medium", "high"] },
+  ],
+  executors: [
+    { id: "gemini-helium", label: "Gemini Helium", efforts: ["low", "medium", "high", "xhigh"] },
+    { id: "gemini-4-hydrogen", label: "Gemini Hydrogen", efforts: ["low", "medium", "high", "xhigh"] },
+    { id: "gemini-4-neon", label: "Gemini Neon", efforts: ["low", "medium", "high", "xhigh"] },
+    { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", efforts: ["low", "medium", "high"] },
+  ],
+  defaultPlannerFor: { "gemini-pro-orchestrator-neon": "gemini-4-neon", "gemini-pro-orchestrator": "gemini-4-carbon" },
+  defaultExecutor: "gemini-helium",
+};
+function agyOrchData() {
+  const from = agentRow("antigravity")?.orchestrator;
+  if (from && (from.planners?.length || from.executors?.length)) return from;
+  return FALLBACK_AGY_ORCH;
+}
+function agyOrchModelShort(id) {
+  const m = agyOrchData(), entry = (m.planners || []).find((p) => p.id === id) || (m.executors || []).find((e) => e.id === id);
+  return (entry?.label || id).replace(/^Gemini (?:\d+(?:\.\d+)? )?|^Claude /, "");
+}
+function agyOrchSummary(cfg) {
+  if (!cfg || typeof cfg !== "object") return "";
+  const fmtEff = (e) => (e ? effortName("antigravity", e) : "");
+  return [
+    (cfg.planner || cfg.plannerEffort) && `Planner: ${[cfg.planner ? agyOrchModelShort(cfg.planner) : "default", fmtEff(cfg.plannerEffort)].filter(Boolean).join(" ")}`,
+    (cfg.executor || cfg.executorEffort) && `Executor: ${[cfg.executor ? agyOrchModelShort(cfg.executor) : "default", fmtEff(cfg.executorEffort)].filter(Boolean).join(" ")}`,
+  ].filter(Boolean).join(" · ");
+}
+// Reusable Planner/Executor model + effort pickers for New task and Edit.
+function agyOrchestratorMenu(providerOf, modelOf, initial = null, onChange = () => {}) {
+  const plannerBox = choose("Orchestrator planner model", [], "Model that plans and reviews work for this Orchestrator session.");
+  const plannerEffortBox = choose("Orchestrator planner effort", [], "Reasoning effort for the Orchestrator planner model.");
+  const executorBox = choose("Orchestrator executor model", [], "Fast model that carries out implementation steps for this Orchestrator session.");
+  const executorEffortBox = choose("Orchestrator executor effort", [], "Reasoning effort for the Orchestrator executor model.");
+  const boxes = [plannerBox, plannerEffortBox, executorBox, executorEffortBox];
+  const row = el("div", { className: "cmp-orch", hidden: true },
+    field("Planner", plannerBox),
+    field("Planner effort", plannerEffortBox),
+    field("Executor", executorBox),
+    field("Executor effort", executorEffortBox));
+  let want = { planner: "", plannerEffort: "", executor: "", executorEffort: "" };
+  const readInit = (cfg) => {
+    const c = cfg && typeof cfg === "object" ? cfg : {};
+    want = {
+      planner: typeof c.planner === "string" ? c.planner.trim() : "",
+      plannerEffort: typeof c.plannerEffort === "string" ? c.plannerEffort.trim().toLowerCase() : "",
+      executor: typeof c.executor === "string" ? c.executor.trim() : "",
+      executorEffort: typeof c.executorEffort === "string" ? c.executorEffort.trim().toLowerCase() : "",
+    };
+  };
+  readInit(initial);
+  let lastSig = "";
+  function sync(drop = false) {
+    const active = providerOf() === "antigravity" && isAgyOrchestrator(modelOf());
+    row.hidden = !active;
+    if (!active) { lastSig = ""; return; }
+    const model = String(modelOf() || "").trim().toLowerCase();
+    const orch = agyOrchData();
+    const planners = orch.planners || [], executors = orch.executors || [];
+    const defPlanner = planners.find((p) => p.id === (orch.defaultPlannerFor?.[model] || ""));
+    const defExecutor = executors.find((e) => e.id === orch.defaultExecutor) || executors[0];
+    const sig = JSON.stringify([model, orch, want]);
+    if (sig === lastSig && !drop) return;
+    lastSig = sig;
+    const syncRole = (mBox, eBox, list, defItem, mKey, eKey, emptyMsg) => {
+      const mItems = [["", defItem ? `Default (${defItem.label})` : "Default"], ...list.map((p) => [p.id, p.label])];
+      setSelect(mBox, want[mKey]);
+      refillSelect(mBox, mItems, { drop, name: (v) => agyOrchModelShort(v) });
+      want[mKey] = mBox.value;
+      const picked = list.find((p) => p.id === mBox.value) || defItem;
+      const efforts = picked?.efforts?.length ? picked.efforts : [];
+      eBox.disabled = !efforts.length;
+      const eItems = efforts.length
+        ? [["", `Default (${effortName("antigravity", efforts.includes("high") ? "high" : efforts[0])})`], ...efforts.map((e) => [e, effortName("antigravity", e)])]
+        : [["", emptyMsg]];
+      setSelect(eBox, want[eKey]);
+      refillSelect(eBox, eItems, { drop: true, name: (e) => effortName("antigravity", e) });
+      want[eKey] = eBox.disabled ? "" : eBox.value;
+    };
+    syncRole(plannerBox, plannerEffortBox, planners, defPlanner, "planner", "plannerEffort", "Pick a Planner first");
+    syncRole(executorBox, executorEffortBox, executors, defExecutor, "executor", "executorEffort", "Not adjustable");
+  }
+  plannerBox.addEventListener("change", () => { want.planner = plannerBox.value; sync(true); onChange(); });
+  plannerEffortBox.addEventListener("change", () => { want.plannerEffort = plannerEffortBox.value; onChange(); });
+  executorBox.addEventListener("change", () => { want.executor = executorBox.value; sync(true); onChange(); });
+  executorEffortBox.addEventListener("change", () => { want.executorEffort = executorEffortBox.value; onChange(); });
+  function value() {
+    if (providerOf() !== "antigravity" || !isAgyOrchestrator(modelOf())) return undefined;
+    const out = {};
+    if (plannerBox.value) out.planner = plannerBox.value;
+    if (!plannerEffortBox.disabled && plannerEffortBox.value) out.plannerEffort = plannerEffortBox.value;
+    if (executorBox.value) out.executor = executorBox.value;
+    if (!executorEffortBox.disabled && executorEffortBox.value) out.executorEffort = executorEffortBox.value;
+    return Object.keys(out).length ? out : undefined;
+  }
+  function set(cfg) { readInit(cfg); lastSig = ""; sync(true); }
+  return { el: row, boxes, sync: () => sync(), value, set };
+}

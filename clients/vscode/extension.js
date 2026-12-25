@@ -612,13 +612,29 @@ const short = (title) => (title.length > 40 ? title.slice(0, 39) + '\u2026' : ti
 // A draft copied between the sidebar and the editor tab (F229): only the New task form's own fields,
 // each within a size, ever cross. Anything else in the page's message is dropped.
 const PEER_TEXT_KEYS = ['title', 'prompt', 'provider', 'model', 'effort', 'permission', 'place', 'account', 'after', 'checks', 'parentId'];
-const PEER_BOOL_KEYS = ['worktree', 'start', 'own'];
+const PEER_BOOL_KEYS = ['worktree', 'start', 'own', 'goalMode', 'swarmMode'];
+const AGY_ORCH_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+function cleanAgyOrchestrator(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out = {};
+  for (const key of ['planner', 'executor']) {
+    const v = typeof raw[key] === 'string' ? raw[key].trim() : '';
+    if (v && v.length <= 200 && !v.startsWith('-') && !/[\0\r\n]/.test(v)) out[key] = v;
+  }
+  for (const key of ['plannerEffort', 'executorEffort']) {
+    const v = typeof raw[key] === 'string' ? raw[key].trim().toLowerCase() : '';
+    if (v && AGY_ORCH_EFFORTS.has(v)) out[key] = v;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
 const peerRequestId = (value) => typeof value === 'string' && /^[\w-]{1,64}$/.test(value);
 function peerDraftFields(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const out = {};
   for (const key of PEER_TEXT_KEYS) out[key] = typeof raw[key] === 'string' ? raw[key].slice(0, key === 'prompt' ? PROMPT_LIMIT : 2000) : '';
   for (const key of PEER_BOOL_KEYS) out[key] = raw[key] === true;
+  const orch = cleanAgyOrchestrator(raw.agyOrchestrator);
+  if (orch) out.agyOrchestrator = orch;
   return out;
 }
 // Pasted images and files (F127): written only under <workspace>/.entomatica/attachments/, each at
@@ -875,6 +891,24 @@ function modelsOf(found) {
     if (Array.isArray(row.efforts)) own.efforts = row.efforts.filter(effort);
     if (row.effort_names && typeof row.effort_names === 'object') {
       own.effortNames = Object.fromEntries(Object.entries(row.effort_names).filter(([e, name]) => effort(e) && line(name, 40)).map(([e, name]) => [e, line(name, 40)]));
+    }
+    if (row.orchestrator && typeof row.orchestrator === 'object' && !Array.isArray(row.orchestrator)) {
+      const readRole = (list) => (Array.isArray(list) ? list : [])
+        .filter((e) => e && typeof e.id === 'string' && e.id.trim() && e.id.length <= 200)
+        .map((e) => ({
+          id: e.id.trim(),
+          label: line(e.label, 120) || e.id.trim(),
+          efforts: (Array.isArray(e.efforts) ? e.efforts : []).filter(effort),
+        }));
+      const defaultPlannerFor = row.orchestrator.defaultPlannerFor && typeof row.orchestrator.defaultPlannerFor === 'object' && !Array.isArray(row.orchestrator.defaultPlannerFor)
+        ? Object.fromEntries(Object.entries(row.orchestrator.defaultPlannerFor).filter(([k, v]) => typeof k === 'string' && k.trim() && typeof v === 'string' && v.trim()).map(([k, v]) => [k.trim(), v.trim()]))
+        : {};
+      own.orchestrator = {
+        planners: readRole(row.orchestrator.planners),
+        executors: readRole(row.orchestrator.executors),
+        defaultPlannerFor,
+        defaultExecutor: line(row.orchestrator.defaultExecutor, 200),
+      };
     }
     out[row.provider] = own;
   }
@@ -2691,6 +2725,9 @@ class Client {
     if (!title) return;
     const provider = PROVIDERS[form.provider] ? form.provider : '';
     let place = PLACES.includes(form.place) ? form.place : 'terminal';
+    const goalMode = form.goalMode === true && (provider === 'codex' || provider === 'antigravity');
+    const swarmMode = form.swarmMode === true && provider === 'antigravity';
+    if (goalMode && provider === 'codex') place = 'panel';
     if (place === 'panel' && provider === 'antigravity' && !atLeast(this.command, PANELING)) return this.tooOld('Opening a task in Antigravity\u2019s panel', PANELING);
     if (place === 'panel' && provider === 'codex' && !atLeast(this.command, CODEX_PANELING)) return this.tooOld('Opening a task in Codex\u2019s panel', CODEX_PANELING);
     if (place === 'panel' && !['claude', 'antigravity', 'codex', ...(atLeast(this.command, GROK_PANELING) ? ['grok'] : [])].includes(provider)) place = 'terminal';
@@ -2700,9 +2737,24 @@ class Client {
     if (form.worktree) args.push('--worktree');
     if (provider) {
       args.push('--provider', provider);
+      const isAgyOrch = provider === 'antigravity' && agy.isOrchestrator(word(form.model));
       // The agent's own settings, exactly as the form gave them. Nothing is added to them.
-      for (const key of ['model', 'effort', 'account']) if (word(form[key])) args.push('--' + key, word(form[key]));
+      for (const key of ['model', 'effort', 'account']) {
+        if (key === 'effort' && isAgyOrch) continue;
+        if (word(form[key])) args.push('--' + key, word(form[key]));
+      }
       if (PERMISSIONS.includes(form.permission)) args.push('--permission', form.permission);
+      if (goalMode) args.push('--goal');
+      if (swarmMode) args.push('--swarm');
+      if (isAgyOrch) {
+        const orch = cleanAgyOrchestrator(form.agyOrchestrator);
+        if (orch) {
+          if (orch.planner) args.push('--agy-planner', orch.planner);
+          if (orch.plannerEffort) args.push('--agy-planner-effort', orch.plannerEffort);
+          if (orch.executor) args.push('--agy-executor', orch.executor);
+          if (orch.executorEffort) args.push('--agy-executor-effort', orch.executorEffort);
+        }
+      }
     }
     if (place !== 'terminal') args.push('--place', place);
     if (positive(form.parent)) args.push('--parent', String(form.parent));
@@ -2823,6 +2875,21 @@ class Client {
         }
       }
       args.push('--' + key, val);
+    }
+    if (typeof changes.goalMode === 'boolean') args.push(changes.goalMode ? '--goal' : '--no-goal');
+    if (typeof changes.swarmMode === 'boolean') args.push(changes.swarmMode ? '--swarm' : '--no-swarm');
+    if (Object.hasOwn(changes, 'agyOrchestrator')) {
+      const orch = cleanAgyOrchestrator(changes.agyOrchestrator);
+      if (!orch) {
+        args.push('--no-agy-orchestrator');
+      } else {
+        args.push(
+          '--agy-planner', orch.planner || '',
+          '--agy-planner-effort', orch.plannerEffort || '',
+          '--agy-executor', orch.executor || '',
+          '--agy-executor-effort', orch.executorEffort || '',
+        );
+      }
     }
     const after = typeof changes.after === 'string' ? changes.after : undefined;
     const checks = Array.isArray(changes.checks) ? changes.checks : undefined;
@@ -5867,6 +5934,7 @@ class Client {
     owner.folder = typeof ready.folder === 'string' ? ready.folder : '';
     owner.model = typeof ready.model === 'string' ? ready.model : '';
     owner.effort = typeof ready.effort === 'string' ? ready.effort : '';
+    owner.orchestrator = cleanAgyOrchestrator(ready.orchestrator);
     // From here, a step that fails tells the owner the attempt ended, and why.
     const end = (how, why) => {
       owner.quiet = true;
@@ -5877,7 +5945,7 @@ class Client {
     let model = '';
     if (!conversation) {
       try {
-        const begun = await panel.begin({ folder: owner.folder, repository: typeof ready.project === 'string' ? ready.project : '', model: owner.model || undefined, effort: owner.effort || undefined });
+        const begun = await panel.begin({ folder: owner.folder, repository: typeof ready.project === 'string' ? ready.project : '', model: owner.model || undefined, effort: owner.effort || undefined, orchestrator: owner.orchestrator });
         conversation = begun.conversation;
         model = typeof begun.model === 'string' ? begun.model : '';
       } catch (error) {
@@ -5903,7 +5971,7 @@ class Client {
     if (prompt && !owner.closing && !owner.gone) {
       owner.settle = Date.now() + SETTLE;
       try {
-        await panel.send(conversation, prompt, { model: owner.model || undefined, effort: owner.effort || undefined });
+        await panel.send(conversation, prompt, { model: owner.model || undefined, effort: owner.effort || undefined, orchestrator: owner.orchestrator });
       } catch (error) {
         // A send that failed half way may have started a turn the board would not follow.
         await panel.stop(conversation).catch(() => undefined);
@@ -5929,7 +5997,7 @@ class Client {
     } catch (error) {
       return { error: reason(error) };
     }
-    const owner = { id, kind, child, rest: '', said: '', waiters: [], conversation: '', thread: '', session: '', told: '', running: false, settle: 0, missing: 0, closing: false, gone: false, quiet: false, title: '', folder: '', model: '', effort: '' };
+    const owner = { id, kind, child, rest: '', said: '', waiters: [], conversation: '', thread: '', session: '', told: '', running: false, settle: 0, missing: 0, closing: false, gone: false, quiet: false, title: '', folder: '', model: '', effort: '', orchestrator: undefined };
     // Its ready line, waited for before anything it says can be read.
     owner.first = this.ownerAnswer(owner, (m) => !!(m.ready && typeof m.ready === 'object'), READY_WAIT);
     child.stdout.setEncoding('utf8');
@@ -6188,7 +6256,7 @@ class Client {
     }
     try {
       owner.settle = Date.now() + SETTLE;
-      await this.antigravity().send(owner.conversation, text, { model: owner.model || undefined, effort: owner.effort || undefined });
+      await this.antigravity().send(owner.conversation, text, { model: owner.model || undefined, effort: owner.effort || undefined, orchestrator: owner.orchestrator });
     } catch (error) {
       vscode.window.showErrorMessage(`Entomatica: nothing was sent to ${name}. ${reason(error)}`);
       return false;
@@ -6937,6 +7005,10 @@ class Client {
           untitled: message.untitled === true,
           // Every how many turns a worktree task's work is delivered, with a 0.9.0 command.
           deliver: message.deliver,
+          // Launch modes: Codex/Antigravity Goal mode, Antigravity Swarm mode, and Orchestrator planner/executor settings.
+          goalMode: message.goalMode === true,
+          swarmMode: message.swarmMode === true,
+          agyOrchestrator: cleanAgyOrchestrator(message.agyOrchestrator),
           // The labels of a Long Horizon test case at the end of the prompt, checked again in add().
           longHorizon: message.longHorizon && typeof message.longHorizon === 'object' ? message.longHorizon : undefined,
         });

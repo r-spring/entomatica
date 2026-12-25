@@ -145,11 +145,17 @@ pub fn run(db: &mut Board, id: u32) -> Result<u8> {
         let task = db.task(id)?;
         let cwd = plain(&checkout(&db.project, &claim)?);
         // A conversation the task carries on already has its prompt. A new one is given the
-        // note and the prompt this attempt starts with, once.
+        // note and the prompt this attempt starts with, once. Leading Antigravity slash commands
+        // (`/goal`, `/swarm`) must come before the launch note so Antigravity parses them.
         let (prompt, lead) = if task.session.is_empty() {
             let lead = note(db, &task);
             match db.prompt_once(id, claim.attempt)? {
-                Some(prompt) => (format!("{lead}\n\n{}", prompt.trim()), Some(lead)),
+                Some(prompt) => {
+                    let body = prompt.trim();
+                    let prefix = crate::provider::agy_mode_prefix_for(task.goal_mode, task.swarm_mode, body);
+                    let full_lead = format!("{prefix}{lead}");
+                    (format!("{full_lead}\n\n{body}"), Some(full_lead))
+                }
                 None => (String::new(), None),
             }
         } else {
@@ -165,22 +171,29 @@ pub fn run(db: &mut Board, id: u32) -> Result<u8> {
         }
     };
     let text = |value: &str| (!value.is_empty()).then(|| value.to_owned());
-    say(&json!({
-        "ready": {
-            "task": id,
-            "attempt": claim.attempt,
-            "title": task.title,
-            "folder": cwd.to_string_lossy(),
-            "project": plain(&db.project).to_string_lossy(),
-            "worktree": task.isolated,
-            "prompt": prompt,
-            "model": text(&task.model),
-            "effort": text(&task.effort),
-            "conversation": text(&task.session),
-            "permission": task.permission,
-            "permission_note": MODE,
+    let is_orch = crate::models::is_antigravity_orchestrator(&task.model);
+    let mut ready_obj = json!({
+        "task": id,
+        "attempt": claim.attempt,
+        "title": task.title,
+        "folder": cwd.to_string_lossy(),
+        "project": plain(&db.project).to_string_lossy(),
+        "worktree": task.isolated,
+        "prompt": prompt,
+        "model": text(&task.model),
+        "effort": if is_orch { None } else { text(&task.effort) },
+        "conversation": text(&task.session),
+        "permission": task.permission,
+        "permission_note": MODE,
+        "goal_mode": task.goal_mode,
+        "swarm_mode": task.swarm_mode,
+    });
+    if is_orch {
+        if let Some(orch) = &task.agy_orchestrator {
+            ready_obj["orchestrator"] = orch.clone();
         }
-    }));
+    }
+    say(&json!({ "ready": ready_obj }));
     let end = converse(db, &claim, &task, &cwd, lead);
     let (code, how, why, said) = match &end {
         End::Stopped(why, how) => (None, *how, why.clone(), format!("stopped: {why}")),

@@ -25,10 +25,21 @@
   // The most permissive permission, which every agent has under a name of its own.
   const MOST_PERMISSIVE = 'bypass';
   const text = (value, most) => (typeof value === 'string' && value.length <= most && !/[\r\n]/.test(value) ? value.trim() : '');
+  function cleanOrch(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const out = {};
+    for (const k of ['planner', 'executor']) { const v = text(raw[k], 200); if (v) out[k] = v; }
+    for (const k of ['plannerEffort', 'executorEffort']) {
+      const v = typeof raw[k] === 'string' && EFFORT.test(raw[k]) ? raw[k].toLowerCase() : '';
+      if (v) out[k] = v;
+    }
+    return Object.keys(out).length ? out : null;
+  }
   // What the board kept, made safe to use. Null when it holds nothing usable.
   function take(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
     const provider = PROVIDERS.includes(value.provider) ? value.provider : '';
+    const agyOrchestrator = provider === 'antigravity' ? cleanOrch(value.agyOrchestrator) : null;
     return {
       provider,
       account: provider ? text(value.account, 200) : '',
@@ -38,6 +49,7 @@
       place: PLACES.includes(value.place) && (value.place !== 'panel' || PANELS.includes(provider)) ? value.place : 'terminal',
       worktree: value.worktree === true,
       start: value.start === true,
+      ...(agyOrchestrator ? { agyOrchestrator } : {}),
     };
   }
   // What a task added from the form leaves for the next one: the form's values, never its words.
@@ -61,6 +73,7 @@
     const used = take(last && typeof last === 'object' ? { ...last, provider } : recent && recent.provider === provider ? recent : {}) || {};
     const out = { account: '', model: '', effort: '', permission: '', place: 'terminal' };
     for (const key of SETTINGS) if (used[key]) out[key] = used[key];
+    if (provider === 'antigravity' && used.agyOrchestrator) out.agyOrchestrator = used.agyOrchestrator;
     Object.assign(out, setFor(defaults, provider));
     if (!out.permission) out.permission = MOST_PERMISSIVE;
     return out;

@@ -865,6 +865,7 @@ pub fn run(db: &mut Board, id: u32, window: Option<u32>) -> Result<u8> {
             "conversation": text(&task.session),
             "permission": task.permission,
             "permission_note": mode(&task.permission),
+            "goal_mode": task.goal_mode,
             "window": window,
         }
     }));
@@ -1039,6 +1040,21 @@ fn begin(owner: &mut Owner, opening: &Opening, sent: &mut bool) -> std::result::
             Ok(result) => {
                 *sent = true;
                 owner.running(&result);
+                if task.goal_mode && task.session.is_empty() {
+                    let trimmed = prompt.trim();
+                    if !trimmed.is_empty() {
+                        let objective = if trimmed.chars().count() <= 4000 {
+                            trimmed.to_owned()
+                        } else {
+                            "Complete the entire task in the first user message, respecting all its constraints and completion criteria.".to_owned()
+                        };
+                        owner.ask(
+                            "thread/goal/set",
+                            json!({ "threadId": thread, "status": "active", "objective": objective }),
+                            "goal_set",
+                        );
+                    }
+                }
             }
             Err(Ok(why)) => {
                 owner.event(json!({ "hook_event_name": "Interrupt" }));

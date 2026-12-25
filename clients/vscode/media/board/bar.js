@@ -150,16 +150,25 @@ function agentDefaultControls() {
   const paint = () => {
     const p = defaultsFor, set = BoardStart.setFor(boardPref("defaults", null), p), list = listedModels(p)?.choices || [], choices = list.length ? list : FALLBACK_MODEL_CHOICES[p] || [];
     const chosen = choices.find((c) => c.value === set.model), all = agentRow(p)?.efforts;
-    const efforts = chosen && choices.some((c) => c.efforts?.length) ? chosen.efforts || [] : all?.length ? all : Object.keys(EFFORT_NAMES);
+    const isOrch = p === "antigravity" && isAgyOrchestrator(set.model);
+    const efforts = isOrch ? [] : chosen && choices.some((c) => c.efforts?.length) ? chosen.efforts || [] : all?.length ? all : Object.keys(EFFORT_NAMES);
     const items = {
       model: choices.map((c) => [c.value, c.label]), effort: efforts.map((e) => [e, effortName(p, e)]), permission: permissionItems(p),
       place: [["terminal", "This terminal"], ["held", "A terminal that keeps running"], ...panelPlaces(p).map(([v, label]) => [v, label.replace(/^Opens in /, "")])],
       account: usageOn() ? signInChoices(p) : [["", "This computer’s sign-in"], ...(state.accounts || []).filter((a) => a.provider === p).map((a) => [a.name, a.name])],
     };
-    const now = JSON.stringify([p, set, items]);
+    const now = JSON.stringify([p, set, items, isOrch]);
     if (now === sig) return;
     sig = now;
     for (const [key, box] of Object.entries(boxes)) {
+      if (key === "effort" && isOrch) {
+        fillSelect(box, [[LAST, "Configured in New task"]]);
+        box.value = LAST;
+        box.disabled = true;
+        box.title = AGY_ORCH_EFFORT_TIP;
+        continue;
+      }
+      box.disabled = false;
       const has = key in set, known = !has || items[key].some(([v]) => v === set[key]);
       fillSelect(box, [[LAST, "Last used"], ...items[key], ...(known ? [] : [[set[key], set[key]]])]);
       box.value = has ? set[key] : LAST;
