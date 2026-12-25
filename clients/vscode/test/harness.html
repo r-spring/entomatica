@@ -350,15 +350,18 @@ window.acquireVsCodeApi = () => {
           text: p.prompt.replace('{{subject}}', subject) + '\n\nRelated tasks:\n- #7 Rename the settings page (review)\n- #13 List every renamed link (review)',
           parts: [{ label: 'Your words', guess: '' }, { label: '#7 Rename the settings page', guess: 'related' }, { label: '#13 List every renamed link', guess: 'related' }] });
       }
-      // As if the agent's own program listed its models: when List again is pressed, or when the form
+      // As if the agent's own program listed its models: when Refresh is pressed, or when the form
       // shows an agent with no list kept. The form says it is being asked for a moment first.
       if (message.type === 'modelsSync' || (message.type === 'modelsWanted' && !sampleModels[message.provider]?.choices.length)) {
-        const p = message.provider, listed = {
+        const asked = message.provider === 'all' ? Object.keys(sampleModels) : [message.provider], listed = {
           grok: [sampleChoice('grok-4.7', 'grok-4.7', 'Grok 4.7', ['low', 'medium', 'high', 'xhigh'], { default: true, defaultEffort: 'high' }), sampleChoice('grok-4.5', 'grok-4.5', 'Grok 4.5', ['low', 'medium', 'high'], { defaultEffort: 'high' })],
           antigravity: [sampleChoice('gemini-4-neon', 'gemini-4-neon', 'Gemini Neon', ['low', 'medium', 'high', 'xhigh']), sampleChoice('gemini-pro-orchestrator', 'gemini-pro-orchestrator', 'Orchestrator (Carbon)', [])],
-        }[p] || sampleModels[p].choices;
-        post({ type: 'models', providers: ownModels(), asking: [p] });
-        setTimeout(() => { sampleModels = { ...sampleModels, [p]: { at: Math.floor(Date.now() / 1000), choices: listed } }; post({ type: 'models', providers: ownModels() }); }, 700);
+        };
+        post({ type: 'models', providers: ownModels(), asking: asked });
+        asked.forEach((p, i) => setTimeout(() => {
+          sampleModels = { ...sampleModels, [p]: { at: Math.floor(Date.now() / 1000), choices: listed[p] || sampleModels[p].choices } };
+          post({ type: 'models', providers: ownModels(), asking: asked.slice(i + 1) });
+        }, 700 * (i + 1)));
       }
       // As if the command read the days from what this computer kept (0.16.0).
       if (message.type === 'usageDaily' && sampleScheduling) setTimeout(() => post({ type: 'daily', daily: sampleDaily, error: '' }), 300);
@@ -395,8 +398,8 @@ window.acquireVsCodeApi = () => {
       }
       // As if `entomatica refine` ran in a terminal and Enter was pressed there when it ended.
       if (message.type === 'refine') {
-        const picked = message.with ? { provider: 'codex', account: '', model: 'gpt-6.2-sol', effort: 'high' } : message.pick || null;
-        post({ type: 'refining', id: message.id, words: picked ? 'Codex, on its default sign-in, gpt-6.2-sol, high effort' : 'Claude, on its default sign-in, fable, max effort' });
+        const picked = message.pick || null;
+        post({ type: 'refining', id: message.id, words: picked ? [picked.provider, picked.account || 'its default sign-in', picked.model || 'its default model', picked.effort || 'its default effort'].join(', ') : 'the command’s default' });
         setTimeout(() => post(sampleRefine(message, picked)), 1200);
       }
     },

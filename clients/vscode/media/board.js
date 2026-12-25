@@ -241,10 +241,12 @@ window.addEventListener("message", (event) => {
     // Words for the New task form, sent only after the person picked them in the editor.
     case "insertPrompt": if (state.mode === "board") insertPrompt(m.prompt, m.title); return;
     case "previousTask": if (state.mode === "board") previousTaskAnswer(m.requestId, m.text); return;
-    // Long Horizon (horizon.js): the test case the editor proposed for a draft, and whether a question
-    // or a local check it was asked to save was written.
+    // Long Horizon (horizon.js): workspace toggle status, insights, backfill, test-case preview.
+    case "horizon": state = { ...state, horizon: m.horizon && typeof m.horizon === "object" ? m.horizon : null }; paintHorizon(); return;
     case "longHorizonPreview": if (state.mode === "board") previewHorizonCase(m); return;
     case "longHorizonSaved": finishHorizonSave(m); return;
+    case "longHorizonInsights": if (typeof takeHorizonInsights === "function") takeHorizonInsights(m); return;
+    case "longHorizonBackfilled": if (typeof takeHorizonBackfill === "function") takeHorizonBackfill(m); return;
     case "workspaceSources": WorkspaceEditor.receive(m); return;
     case "prList": case "prPreview": case "prCreated": case "prCreateError": case "prStatus": BoardPr.receive(m); return;
     case "chat": state = { ...state, chat: Array.isArray(m.messages) ? m.messages : [] }; if (typeof syncChatBoard === "function") syncChatBoard(); return;

@@ -127,6 +127,16 @@ fn shell_quoted(word: &str) -> String {
 /// The settings file that makes a Claude session report to the board. It is passed for this one
 /// session with `--settings`. Nothing is written into the provider's own folders.
 pub fn claude_settings(db: &Board, task: &Task, panel: bool) -> Result<PathBuf> {
+    Ok(claude_settings_with_model(db, task, panel)?.0)
+}
+
+/// Same as [`claude_settings`] for a Claude panel session, also returning the resolved model id
+/// so `entomatica-claude` can pass `--model` on the command line without resolving twice.
+pub(crate) fn claude_panel_settings(db: &Board, task: &Task) -> Result<(PathBuf, Option<String>)> {
+    claude_settings_with_model(db, task, true)
+}
+
+fn claude_settings_with_model(db: &Board, task: &Task, panel: bool) -> Result<(PathBuf, Option<String>)> {
     let engine = engine()?;
     let project = forward(&db.project);
     // Windows gets the program and its arguments as a list, so no shell reads the paths. Elsewhere
@@ -202,11 +212,17 @@ pub fn claude_settings(db: &Board, task: &Task, panel: bool) -> Result<PathBuf> 
             }
         }
     }
-    // The editor's panel passes its own flags, so there the model and effort travel in the file.
+    // The editor's panel passes its own flags, so there the model and effort travel in the file
+    // (and `entomatica-claude` also forwards `--model` and `--effort` on the command line).
+    let mut resolved_model = None;
     if panel {
         if !task.model.is_empty() {
             let allow_unlisted = db.fact(task.id, "allow_unlisted")?.as_deref() == Some("1");
-            settings["model"] = json!(models::started_checked(db, task, allow_unlisted)?.0);
+            let model = models::started_checked(db, task, allow_unlisted)?.0;
+            settings["model"] = json!(&model);
+            if !model.is_empty() {
+                resolved_model = Some(model);
+            }
         }
         if !task.effort.is_empty() {
             settings["effortLevel"] = json!(task.effort);
@@ -215,7 +231,7 @@ pub fn claude_settings(db: &Board, task: &Task, panel: bool) -> Result<PathBuf> 
     let file = db.state_dir().join("sessions").join(format!("task-{}.claude.json", task.id));
     crate::subagent_hooks::write_scoped_settings(&file, &home::user()?, &settings)?;
     // The ordinary drive path: a program given a \\?\ path may not take it for a file.
-    Ok(plain(&file))
+    Ok((plain(&file), resolved_model))
 }
 
 /// The board preference that runs a Codex task's program inside WSL on Windows (F61): `true`

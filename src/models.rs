@@ -89,10 +89,27 @@ pub fn kept() -> Result<Kept> {
 fn keep(all: &Kept) -> Result<()> {
     let file = file()?;
     fs::create_dir_all(home::dir()?)?;
-    let fresh = file.with_extension("json.new");
+    let fresh = file.with_extension(format!("{}.json.new", std::process::id()));
     fs::write(&fresh, serde_json::to_string_pretty(all)?)?;
-    fs::rename(fresh, file)?;
+    if let Err(error) = fs::rename(&fresh, &file) {
+        let _ = fs::remove_file(&fresh);
+        return Err(error.into());
+    }
     Ok(())
+}
+
+/// Save models learned during an existing provider handshake (such as Claude's `initialize` or
+/// Codex's `app-server` during `account sync`) without starting any extra provider call.
+pub fn record_many(entries: Vec<(String, String, Vec<Model>)>, now: i64) -> Result<()> {
+    let non_empty: Vec<_> = entries.into_iter().filter(|(_, _, m)| !m.is_empty()).collect();
+    if non_empty.is_empty() {
+        return Ok(());
+    }
+    let mut all = kept()?;
+    for (provider, account, models) in non_empty {
+        all.insert(provider, Listed { at: now, account, models });
+    }
+    keep(&all)
 }
 
 // "5-5" or "6.2" as numbers.
@@ -137,6 +154,11 @@ pub fn parse(provider: &str, name: &str) -> Option<(String, Vec<u64>)> {
     match provider {
         "claude" => {
             let bare = s.strip_prefix("claude-").unwrap_or(&s);
+            // Strip optional context-window suffix like `[1m]` when identifying family and version.
+            let bare = match bare.split_once('[') {
+                Some((head, tail)) if tail.ends_with(']') && tail.len() > 1 => head,
+                _ => bare,
+            };
             if CLAUDE_FAMILIES.contains(&bare) {
                 return Some((bare.to_owned(), Vec::new()));
             }
@@ -266,7 +288,15 @@ pub fn label(provider: &str, id: &str) -> String {
         Some((family, version)) if !version.is_empty() => {
             // A date at the end of an id is not part of the version.
             let shown: Vec<String> = version.iter().filter(|n| **n < 10_000_000).map(u64::to_string).collect();
-            format!("{} {}", family_label(&family), shown.join("."))
+            let suffix = if provider == "claude" {
+                id.split_once('[')
+                    .filter(|(_, tail)| tail.ends_with(']') && tail.len() > 1)
+                    .map(|(_, tail)| format!(" [{}]", &tail[..tail.len() - 1]))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            format!("{} {}{}", family_label(&family), shown.join("."), suffix)
         }
         _ => id.to_owned(),
     }
@@ -1105,5 +1135,42 @@ mod tests {
             started_checked(&env.db, &t_empty, false).unwrap(),
             (String::new(), None)
         );
+    }
+
+    #[test]
+    fn claude_bracket_suffix_and_codex_display_name_and_record_many() {
+        let _env = TestBoard::new();
+        assert!(exact("claude", "claude-opus-5-6[1m]"));
+        assert_eq!(label("claude", "claude-opus-5-6[1m]"), "Opus 5.6 [1m]");
+
+        let claude = read_claude(&json!([
+            { "value": "default", "displayName": "Default", "resolvedModel": "claude-opus-5-6[1m]", "supportedEffortLevels": ["high", "max"] },
+            { "value": "sonnet", "displayName": "Sonnet 5.6", "resolvedModel": "claude-sonnet-5-6", "supportedEffortLevels": ["low", "medium", "high"] },
+        ]));
+        assert_eq!(claude.len(), 2);
+        assert_eq!(claude[0].id, "claude-sonnet-5-6");
+        assert_eq!(claude[1].id, "claude-opus-5-6[1m]");
+        assert!(claude[1].default);
+
+        let codex = read_codex(&[
+            json!({ "model": "gpt-6.2-sol", "displayName": "GPT-6.2 Sol", "isDefault": true }),
+            json!({ "model": "gpt-6.1-sol", "hidden": true }),
+        ]);
+        assert_eq!(codex[0].label, "GPT-6.2 Sol");
+        assert_eq!(codex[1].label, "Sol 6.1");
+
+        record_many(
+            vec![
+                ("claude".to_owned(), String::new(), claude),
+                ("codex".to_owned(), String::new(), codex),
+                ("grok".to_owned(), String::new(), Vec::new()),
+            ],
+            1234,
+        )
+        .unwrap();
+        let all = kept().unwrap();
+        assert_eq!(all["claude"].models.len(), 2);
+        assert_eq!(all["codex"].models.len(), 2);
+        assert!(!all.contains_key("grok"));
     }
 }

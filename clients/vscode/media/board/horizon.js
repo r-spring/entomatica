@@ -276,25 +276,229 @@ function previewHorizonCase(reply) {
   if (local.open) local.querySelector("select").focus();
   else plan.focus();
 }
-// In the New task form's header, and in the strip beside New task, as the original places them.
+// In the New task form's header, and as a MetaLord-style On/Off toggle pill + inspector across
+// every board layout (Control Desk, Lanes, Inbox, Focus, Table, and workspaces).
 const horizonComposer = button("Long Horizon", requestHorizonCase, "", "b-sec");
 horizonComposer.hidden = true;
 horizonComposer.classList.add("horizon-btn");
 composerBox.querySelector(".cmp-h h3").after(horizonComposer);
-const horizonButton = button("Long Horizon", requestHorizonCase, "", "b-sec");
-horizonButton.hidden = true;
-horizonButton.classList.add("horizon-btn");
-taskPill.after(horizonButton);
 promptBox.addEventListener("input", () => { horizonComposer.disabled = !promptBox.value.trim(); });
+
+const horizonAutoOn = () => state.horizon?.auto === true;
+const lhPillDot = el("span", { className: "lh-dot" });
+const lhPillSwText = el("span", { textContent: "Off" });
+const lhPillBadge = el("span", { className: "lh-badge", hidden: true });
+const lhPillSw = el("button", {
+  type: "button",
+  className: "lh-sw",
+  title: "Turn Long Horizon passive data accumulation On or Off for this workspace.",
+  attr: { "aria-pressed": "false" },
+  onclick: () => send("longHorizonToggle", { on: !horizonAutoOn() }),
+}, lhPillDot, lhPillSwText);
+const lhPillOpen = el("button", {
+  type: "button",
+  className: "lh-open",
+  title: "Open Long Horizon status, active control signals, accumulated telemetry, and routing insights.",
+  onclick: () => openHorizonInspector(),
+}, el("span", { textContent: "Long Horizon" }), lhPillBadge);
+const horizonPill = el("div", { className: "lh-pill", hidden: true, role: "group", ariaLabel: "Long Horizon" }, lhPillSw, lhPillOpen);
+const horizonButton = horizonPill;
+function horizonTopControl() { return horizonPill; }
+
+let lhInspectorDialog = null;
+let lhInspectorBody = null;
+let lhInspectorMsg = null;
+let lhInspectorAllProjects = false;
+let lhLastInsights = null;
+
+function lhFmtPct(bps) {
+  if (typeof bps !== "number" || !Number.isFinite(bps)) return "—";
+  return `${(bps / 100).toFixed(1)}%`;
+}
+
+function lhFmtBrier(micro) {
+  if (typeof micro !== "number" || !Number.isFinite(micro)) return "—";
+  return (micro / 1_000_000).toFixed(3);
+}
+
+function renderHorizonInspector() {
+  if (!lhInspectorBody) return;
+  const st = (lhLastInsights && lhLastInsights.status) || state.horizon || {};
+  const ins = lhLastInsights && lhLastInsights.insights;
+  const controls = Array.isArray(lhLastInsights?.controls) ? lhLastInsights.controls : [];
+  const alerts = controls.filter((c) => c && c.signal && c.signal !== "nominal");
+  const kpi = (k, v) => el("div", { className: "lh-kpi" }, el("div", { className: "k", textContent: k }), el("div", { className: "v", textContent: String(v) }));
+
+  const kpis = el("div", { className: "lh-kpis" },
+    kpi("Passive Capture", st.auto ? "On" : "Off"),
+    kpi("Settled Episodes", ins ? ins.settled_episodes : (st.telemetry_this_board ?? 0)),
+    kpi("Metered / Graded", ins ? `${ins.metered_episodes} / ${ins.verdict_episodes}` : `${st.pending_live_metered ?? 0} live`),
+    kpi("4+ Turn Tail", ins ? `${ins.turn_4_plus_count} (${lhFmtPct(ins.tail_turn_share_bps)})` : "—"),
+    kpi("Retry / Escalation", ins ? `${lhFmtPct(ins.retry_rate_bps)} / ${lhFmtPct(ins.escalation_rate_bps)}` : "—"),
+    kpi("Brier Calibration", ins ? lhFmtBrier(ins.brier_score_micro) : "—"),
+  );
+
+  const alertSec = el("div", { className: "lh-sec" }, el("h3", { textContent: `Active Task Control (${alerts.length} alert${alerts.length === 1 ? "" : "s"})` }));
+  if (!alerts.length) {
+    alertSec.append(el("p", { className: "lh-msg", textContent: controls.length ? `All ${controls.length} active/review task(s) are nominal within turn and retry budgets.` : "No active or review tasks to evaluate." }));
+  } else {
+    const list = el("div", { className: "lh-alerts" }, ...alerts.map((a) => {
+      const cls = a.signal === "circuit_break" ? "hot" : "warn";
+      const openBtn = button(`#${a.task_id}`, () => { lhInspectorDialog?.close(); openCard(String(a.task_id)); }, `Open task #${a.task_id}`, "b-sec");
+      return el("div", { className: `lh-alert-row ${cls}` },
+        el("div", {},
+          el("strong", { textContent: `${a.signal.replace(/_/g, " ")} · #${a.task_id}` }),
+          el("div", { textContent: a.reason }),
+          el("div", { className: "lh-msg", textContent: a.action })),
+        openBtn);
+    }));
+    alertSec.append(list);
+  }
+
+  const gapSec = el("div", { className: "lh-sec" }, el("h3", { textContent: "Top Evidence Gaps (Research Priority)" }));
+  const gaps = Array.isArray(ins?.top_evidence_gaps) ? ins.top_evidence_gaps : [];
+  if (!gaps.length) {
+    gapSec.append(el("p", { className: "lh-msg", textContent: "No settled telemetry episodes yet. Click Backfill completed tasks or finish tasks with Long Horizon on." }));
+  } else {
+    gapSec.append(el("table", { className: "lh-tbl" },
+      el("thead", {}, el("tr", {},
+        el("th", { textContent: "Bucket" }), el("th", { textContent: "Episodes" }),
+        el("th", { textContent: "Unreviewed" }), el("th", { textContent: "Retries" }),
+        el("th", { textContent: "Next Methodology Step" }))),
+      el("tbody", {}, ...gaps.map((g) => el("tr", {},
+        el("td", { textContent: g.bucket_key }), el("td", { textContent: String(g.episodes) }),
+        el("td", { textContent: String(g.unreviewed) }), el("td", { textContent: String(g.retried) }),
+        el("td", { textContent: g.next_step }))))));
+  }
+
+  const scoreSec = el("div", { className: "lh-sec" }, el("h3", { textContent: "Observed Model Scorecard (Passive Telemetry)" }));
+  const rows = Array.isArray(ins?.model_scorecard) ? ins.model_scorecard.slice(0, 8) : [];
+  if (!rows.length) {
+    scoreSec.append(el("p", { className: "lh-msg", textContent: "Model scorecard fills automatically as tasks settle." }));
+  } else {
+    scoreSec.append(el("table", { className: "lh-tbl" },
+      el("thead", {}, el("tr", {},
+        el("th", { textContent: "Model / Effort" }), el("th", { textContent: "Tasks" }),
+        el("th", { textContent: "Pass / Miss" }), el("th", { textContent: "Avg Turns" }),
+        el("th", { textContent: "Avg Tokens" }))),
+      el("tbody", {}, ...rows.map((r) => el("tr", {},
+        el("td", { textContent: `${r.provider} · ${r.model} (${r.effort})` }),
+        el("td", { textContent: String(r.episodes) }),
+        el("td", { textContent: `${r.passes} / ${r.misses}` }),
+        el("td", { textContent: (r.mean_turns_tenths / 10).toFixed(1) }),
+        el("td", { textContent: r.mean_tokens != null ? r.mean_tokens.toLocaleString() : "—" }))))));
+  }
+
+  lhInspectorBody.replaceChildren(kpis, alertSec, gapSec, scoreSec);
+}
+
+function openHorizonInspector() {
+  if (!horizonOn()) return;
+  if (lhInspectorDialog && lhInspectorDialog.open) {
+    send("longHorizonInsights", { allProjects: lhInspectorAllProjects });
+    return;
+  }
+  lhInspectorBody = el("div");
+  lhInspectorMsg = el("span", { className: "lh-msg", textContent: "Loading passive telemetry & algorithm insights…" });
+  const toggleBtn = button(horizonAutoOn() ? "Pause Capture" : "Enable Capture", () => {
+    send("longHorizonToggle", { on: !horizonAutoOn() });
+  }, "Toggle passive data accumulation for this workspace.", "b-sec");
+  const scopeBtn = button(lhInspectorAllProjects ? "Scope: All Workspaces" : "Scope: This Workspace", () => {
+    lhInspectorAllProjects = !lhInspectorAllProjects;
+    scopeBtn.textContent = lhInspectorAllProjects ? "Scope: All Workspaces" : "Scope: This Workspace";
+    lhInspectorMsg.textContent = "Refreshing insights…";
+    send("longHorizonInsights", { allProjects: lhInspectorAllProjects });
+  }, "Switch between this workspace and all workspaces in ~/.longhorizen/telemetry.", "b-sec");
+  const backfillBtn = button("Backfill Completed Tasks", () => {
+    backfillBtn.disabled = true;
+    lhInspectorMsg.textContent = "Backfilling settled tasks idempotently…";
+    send("longHorizonBackfill", {});
+  }, "Capture already-completed tasks on this board into passive telemetry without duplicates.", "b-sec");
+  const refreshBtn = button("Refresh", () => {
+    lhInspectorMsg.textContent = "Refreshing…";
+    send("longHorizonInsights", { allProjects: lhInspectorAllProjects });
+  }, "Reload passive telemetry and live control signals.", "b-sec");
+  const copyReviewBtn = button("Copy Live Review Cmd", () => send("longHorizonResume", { live: true }),
+    "Copy the LongHoriZen review command to run in the separate LongHoriZen repository.", "b-sec");
+
+  const dialog = el("dialog", { className: "vs lh-inspector", ariaLabel: "Long Horizon Inspector" },
+    el("div", { className: "lh-head" },
+      el("h2", { textContent: "Long Horizon" }),
+      el("span", { className: "lh-tag", textContent: state.horizon?.algo_policy || "horizon-control-v1" }),
+      el("span", { className: "lh-tag", textContent: "Experimental · Zero-LLM Passive" }),
+      el("span", { className: "sp" }),
+      toggleBtn,
+      iconButton("Close", "x", () => dialog.close())),
+    lhInspectorBody,
+    el("div", { className: "lh-foot" }, backfillBtn, scopeBtn, refreshBtn, copyReviewBtn, el("span", { className: "sp" }), lhInspectorMsg));
+  dialog.dataset.backfill = "1";
+  dialog._backfillBtn = backfillBtn;
+  dialog._toggleBtn = toggleBtn;
+  dialog.addEventListener("close", () => {
+    lhInspectorDialog = null;
+    lhInspectorBody = null;
+    lhInspectorMsg = null;
+    dialog.remove();
+  }, { once: true });
+  lhInspectorDialog = dialog;
+  renderHorizonInspector();
+  openDialog(dialog);
+  send("longHorizonInsights", { allProjects: lhInspectorAllProjects });
+}
+
+function takeHorizonInsights(reply) {
+  if (!reply || !lhInspectorDialog) return;
+  if (!reply.ok) {
+    if (lhInspectorMsg) lhInspectorMsg.textContent = reply.error || "Could not load insights.";
+    return;
+  }
+  lhLastInsights = reply.data;
+  if (lhInspectorMsg) lhInspectorMsg.textContent = `Updated · catalog #${reply.data?.status?.through ?? "—"}`;
+  if (lhInspectorDialog._toggleBtn) lhInspectorDialog._toggleBtn.textContent = horizonAutoOn() ? "Pause Capture" : "Enable Capture";
+  renderHorizonInspector();
+}
+
+function takeHorizonBackfill(reply) {
+  if (!lhInspectorDialog) return;
+  if (lhInspectorDialog._backfillBtn) lhInspectorDialog._backfillBtn.disabled = false;
+  if (!reply || !reply.ok) {
+    if (lhInspectorMsg) lhInspectorMsg.textContent = reply?.error || "Backfill failed.";
+    return;
+  }
+  const r = reply.report || {};
+  if (lhInspectorMsg) lhInspectorMsg.textContent = `Backfilled ${r.captured ?? 0} task(s), skipped ${r.skipped ?? 0} already recorded.`;
+}
+
 // Drawn with the board, in every mode: with the setting off nothing shows and an open dialog closes.
 function paintHorizon() {
   const on = horizonOn() && state.mode === "board";
-  horizonButton.hidden = !on;
+  const auto = on && horizonAutoOn();
+  horizonPill.hidden = !on;
+  horizonPill.classList.toggle("on", auto);
+  lhPillDot.classList.toggle("on", auto);
+  lhPillSwText.textContent = auto ? "On" : "Off";
+  lhPillSw.setAttribute("aria-pressed", String(auto));
+  const alerts = Number(state.horizon?.active_alerts) || 0;
+  const eps = Number(state.horizon?.telemetry_this_board) || 0;
+  if (alerts > 0) {
+    lhPillBadge.hidden = false;
+    lhPillBadge.classList.add("alert");
+    lhPillBadge.textContent = `!${alerts}`;
+  } else if (eps > 0) {
+    lhPillBadge.hidden = false;
+    lhPillBadge.classList.remove("alert");
+    lhPillBadge.textContent = String(eps);
+  } else {
+    lhPillBadge.hidden = true;
+  }
+  if (lhInspectorDialog && lhInspectorDialog._toggleBtn) {
+    lhInspectorDialog._toggleBtn.textContent = auto ? "Pause Capture" : "Enable Capture";
+  }
   horizonComposer.hidden = !on;
   horizonComposer.disabled = !promptBox.value.trim();
   if (on) return;
   horizonRequest = undefined;
   horizonSaves.clear();
-  for (const open of document.querySelectorAll("dialog.horizon-case[open]")) open.close();
+  for (const open of document.querySelectorAll("dialog.horizon-case[open], dialog.lh-inspector[open]")) open.close();
   if (!horizonOn()) clearHorizonAttachment();
 }
