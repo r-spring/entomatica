@@ -71,7 +71,8 @@ function drawBlank() {
 
 function render() {
   if (hostFrame !== undefined) { cancelAnimationFrame(hostFrame); hostFrame = undefined; }
-  BoardTheme.apply(state.look);
+  BoardTheme.apply(state.look); applyParts();
+  if (lastWidth) lastMode = lastWidth < narrowBelow() ? "narrow" : "wide";
   syncRenderIndexes();
   syncNewer();
   // Long Horizon's buttons, while its setting is on; with it off, an open dialog closes (horizon.js).
@@ -113,12 +114,11 @@ copyOnSelect.onRelease(() => { if (renderHeld) { renderHeld = false; queueRender
 
 function takePrefs(prefs) {
   state = { ...state, prefs: prefs && typeof prefs === "object" ? prefs : {} };
-  // The order set in each lane, how much a card in Lanes shows and which parts an open card shows
-  // (arrange.js). The order is replaced only when it changed, since the board is ordered again then.
+  // The order set in each lane (arrange.js). It is replaced only when it changed, since the board is
+  // ordered again then.
   const order = BoardOrder.take(boardPref("order", {}));
   if (JSON.stringify(order) !== JSON.stringify(boardUi.order)) boardUi.order = order;
-  takeCardSize(boardPref("card-size", ""));
-  boardUi.cardParts = takeCardParts(boardPref("card-parts", {}));
+  takeBoardParts();
   const lists = {};
   for (const key of Object.keys(state.prefs)) if (key.startsWith("ui.ws.")) { const value = boardPref(key.slice(3)); if (value && typeof value === "object") lists[key.slice(6)] = value; }
   Entomatica.loadLists(lists);
@@ -127,7 +127,8 @@ function takePrefs(prefs) {
 }
 function takeLook(look) {
   state = { ...state, look: look && typeof look === "object" && !Array.isArray(look) ? look : {} };
-  eaTakeOwnLook();
+  lookArrived = true;
+  eaTakeOwnLook(); takeBoardParts();
   const recipes = state.look.workspaces && typeof state.look.workspaces === "object" ? state.look.workspaces : {}, sig = JSON.stringify(recipes);
   if (sig === workspaceSig) return;
   workspaceSig = sig;
@@ -140,7 +141,7 @@ function hostAsked(what, value) {
   if (what === "compose") openComposer();
   else if (what === "search") openSearch();
   else if (what === "appearance") BoardTheme.openEditor();
-  else if (what === "settings") eaShowControls();
+  else if (what === "settings") openSettings(typeof value === "string" ? value : "");
   else if (what === "accounts") toggleAccounts(true);
   else if (what === "profiles" && typeof openProfileEditor === "function") openProfileEditor(value);
   else if (what === "planSetup" && typeof BoardPlanSetup === "object" && BoardPlanSetup.open) BoardPlanSetup.open(value);
@@ -198,8 +199,8 @@ window.addEventListener("message", (event) => {
     // whether their programs are being asked now.
     case "usage": state = { ...state, usage: Array.isArray(m.usage) ? m.usage.filter((r) => r && PROVIDER_NAMES[r.provider] && typeof r.dir === "string") : [] }; break;
     case "limits": state = { ...state, limits: Array.isArray(m.limits) ? m.limits.filter((r) => r && PROVIDER_NAMES[r.provider] && typeof r.dir === "string") : [] }; break;
-    // Usage Meters, picked from the Settings gear's menu: Accounts opens with the switches.
-    case "usageMeters": if (state.mode === "board") openMeters(); return;
+    // This extension's settings in VS Code, for the Settings page (settings.js).
+    case "vscodeSettings": takeEditorSettings(m.settings); return;
     case "usageBusy": state = { ...state, usageBusy: m.busy === true }; break;
     // With a 0.16.0 command: the days Daily usage in Accounts asked for (accounts.js).
     case "daily": takeDaily(m); break;
@@ -256,6 +257,7 @@ window.addEventListener("message", (event) => {
     case "profileEditorResult": case "profileEditorState": if (typeof BoardProfileEditor === "object" && BoardProfileEditor.receive) BoardProfileEditor.receive(m); return;
     case "planSetupOpen": if (typeof BoardPlanSetup === "object" && BoardPlanSetup.open) BoardPlanSetup.open(m); return;
     case "planPreviewResult": if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPreview) BoardPlanSetup.setPreview(m.preview || null, m.error || null); return;
+    case "planRunResult": if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setResult) BoardPlanSetup.setResult(m); return;
     case "planPresets": if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPresets) BoardPlanSetup.setPresets(Array.isArray(m.presets) ? m.presets : []); return;
     case "codexGoal": state = { ...state, goals: { ...(state.goals || {}), [String(m.id)]: m.goal || null } }; break;
     default: BoardTheme.receive(m); return;
@@ -267,7 +269,7 @@ if (typeof ResizeObserver === "function") {
   new ResizeObserver(() => {
     const w = boardRoot.clientWidth;
     if (!w) return;
-    lastWidth = w; lastMode = w < NARROW_BELOW ? "narrow" : "wide";
+    lastWidth = w; lastMode = w < narrowBelow() ? "narrow" : "wide";
     if (boardRoot.dataset.mode && currentMode() !== boardRoot.dataset.mode) render();
     else { placeFilters(); placeAccounts(); }
   }).observe(boardRoot);
@@ -280,6 +282,7 @@ if (typeof MutationObserver === "function") {
 document.addEventListener("visibilitychange",() => document.body.classList.toggle("page-hidden", document.hidden));
 // The bell's popover and the Accounts card close on a click elsewhere or on Escape.
 document.addEventListener("pointerdown", (e) => {
+  if (!partOn("keys.clickAway")) return;
   const pop = typeof notifBoardPopup === "function" ? notifBoardPopup() : null;
   if (pop && !pop.el.contains(e.target) && !e.target?.closest?.("#notif-btn")) pop.close();
   if (boardUi.accounts && !accountsPop.contains(e.target) && !e.target?.closest?.(".up-pill, .usage-btn, .cd-dock-head, [data-accounts-toggle], .ib-usage .lnk")) {
@@ -293,7 +296,7 @@ document.addEventListener("keydown", (e) => {
 });
 // So does everything else in front of the cards, once the click has done what it was for. Heard at the
 // window, first, while a menu this press is about to close (card.js, refine.js) still says it is open.
-const clickAway = BoardClickAway.create({ layers: openLayers, menuOpen: () => !!openMenuEl || !refineWith.hidden, focused: () => document.activeElement });
+const clickAway = BoardClickAway.create({ layers: () => (partOn("keys.clickAway") ? openLayers() : []), menuOpen: () => !!openMenuEl || !refineWith.hidden, focused: () => document.activeElement });
 window.addEventListener("pointerdown", clickAway.down, true);
 window.addEventListener("click", clickAway.click, true);
 // Ages such as "5 min" go stale without this.

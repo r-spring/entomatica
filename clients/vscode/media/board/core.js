@@ -123,27 +123,9 @@ function commandTime(ms, now = Date.now()) {
   return d.toDateString() === new Date(now).toDateString() ? hm : `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`;
 }
 
-// The reference board hid and revealed controls by name. Here a name is off when this project has
-// nothing behind it, and otherwise on unless the shared look hides it.
-// cardUsage (what a task moved) and scheduleReset (a scheduled start) are built with a 0.16.0 command.
-const NOT_BUILT = new Set(["planFirst", "contextLinks", "metaLord"]);
-// Everyday hides the specialist controls and Full shows every one built (the idea of F223 in the
-// original app's list; written here for this board). The shared look keeps the choice as `preset`;
-// with none it is Full. A control the shared look names on or off keeps that under either.
-const EVERYDAY_HIDES = new Set(["loadHandoff", "previousTask", "promptManage", "timeline"]);
-const boardPreset = () => (state.look?.preset === "everyday" ? "everyday" : "full");
-function boardControlVisible(feature) {
-  if (NOT_BUILT.has(feature)) return false;
-  const set = state.look?.visibility?.[feature];
-  if (set === true || set === false) return set;
-  return !(boardPreset() === "everyday" && EVERYDAY_HIDES.has(feature));
-}
-// What decides which controls show, for the drawn cards that depend on it: the shared look, and the
-// parts of an open card this board shows (arrange.js).
-const controlsSig = () => boardPreset() + JSON.stringify(state.look?.visibility ?? null) + JSON.stringify(boardUi.cardParts);
+// The reference board let a control be configured where it stands. Here every part has a row in
+// Settings instead (parts.js, settings.js), so these leave the node as it is.
 const withFeatureSettings = (_feature, node) => node;
-const boardControl = (feature, node) => { if (node) { node.dataset.boardControl = feature; node.hidden = !boardControlVisible(feature); } return node; };
-const shows = () => true;
 
 // What a recorded event says in a task's activity.
 const STATE_WORDS = { queued: "Queued", starting: "Starting", running: "Running", review: "Ready for review", failed: "Failed", done: "Done", interrupted: "Its terminal went away" };
@@ -345,7 +327,8 @@ const refreshTasks = () => { state = { ...state, tasks: state.tasks.map((t) => a
 // The snapshot a task was made from is its signature up to the activity count.
 const rawOf = (t) => JSON.parse(t._sig.slice(0, t._sig.lastIndexOf("|")));
 
-// A value the shared look or this board keeps. The command stores both and never reads inside them.
+// A value the shared look or this board keeps. The parts of the board in it are set one at a time
+// (parts.js, saveParts); this is for the rest: themes, recipes, meters and workspaces.
 function saveLook(patch) {
   const look = { ...(state.look || {}) };
   for (const [key, value] of Object.entries(patch || {})) { if (value === undefined) delete look[key]; else look[key] = value; }
@@ -356,7 +339,8 @@ function saveLook(patch) {
 function boardPref(key, fallback) {
   const text = state.prefs?.["ui." + key];
   if (typeof text !== "string") return fallback;
-  try { return JSON.parse(text); } catch { return fallback; }
+  // A word set from a terminal may be there without its quotes.
+  try { return JSON.parse(text); } catch { return typeof fallback === "string" ? text : fallback; }
 }
 function saveBoardPref(key, value) {
   const text = JSON.stringify(value);

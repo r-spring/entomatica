@@ -36,16 +36,14 @@ Entomatica.register({
         if(!same)points.set(time,{task,time,word});
         else if(recorded && same.word!==word)same.word+=" · "+word;
       };
-      if (ui.visible("activity")) {
-        // Board.timelineOf returns {t, text}. Keep distinct observations sharing a millisecond together.
-        if (ui.shows("timeline")) for (const entry of task.timeline||[]) {
-          if (typeof entry.text!=="string") continue;
-          const word=entry.t ? entry.text.replace(/^\d{2}:\d{2}:\d{2} /,"") : entry.text;
-          add(entry.t ?? entry.at,word,true);
-        }
-        add(task.doing?.at,task.doing?.text || "Latest activity");
-        add(task.lastEventAt,"Latest activity");
+      // Board.timelineOf returns {t, text}. Keep distinct observations sharing a millisecond together.
+      for (const entry of task.timeline||[]) {
+        if (typeof entry.text!=="string") continue;
+        const word=entry.t ? entry.text.replace(/^\d{2}:\d{2}:\d{2} /,"") : entry.text;
+        add(entry.t ?? entry.at,word,true);
       }
+      add(task.doing?.at,task.doing?.text || "Latest activity");
+      add(task.lastEventAt,"Latest activity");
       add(task.createdAt,"Created");
       add(task.statusAt,"Status changed");add(task.updatedAt,"Updated");
       return {task,points:[...points.values()].sort((a,b)=>a.time-b.time)};

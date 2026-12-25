@@ -47,8 +47,15 @@ fn patience(end: End) -> Duration {
 /// `terminal` says it runs in this command's own terminal, for that terminal closing. A request
 /// belongs to its attempt, so one left from an earlier attempt is never found, and one that comes
 /// at any moment before the program ends is found: the board is looked at again before an end
-/// is taken as the program's own.
-pub(crate) fn wait(db: &Board, claim: &Claim, child: &mut Child, terminal: bool) -> io::Result<(Option<i32>, End)> {
+/// is taken as the program's own. `each` is called on every look that finds no stop, for what
+/// else an owner takes from the board. It must not wait: a stop is not noticed while it does.
+pub(crate) fn wait(
+    db: &Board,
+    claim: &Claim,
+    child: &mut Child,
+    terminal: bool,
+    mut each: impl FnMut(&Board),
+) -> io::Result<(Option<i32>, End)> {
     let mut looked: Option<Instant> = None;
     let asked = |db: &Board| db.stop_asked(claim.id, claim.attempt).unwrap_or(false);
     loop {
@@ -71,6 +78,7 @@ pub(crate) fn wait(db: &Board, claim: &Claim, child: &mut Child, terminal: bool)
             if asked(db) {
                 return Ok((program::end_patiently(child, patience(End::Asked)), End::Asked));
             }
+            each(db);
         }
         thread::sleep(TICK);
     }

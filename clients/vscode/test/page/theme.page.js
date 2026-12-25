@@ -6,7 +6,7 @@ const { pageTest } = require('./browser');
 const side = (page) => page.evaluate(() => document.body.style.getPropertyValue('--side'));
 
 pageTest('the board follows VS Code when it goes from dark to light, with nothing else sent', 'palette=harbour', async (page) => {
-  assert.equal(await side(page), '#10171F');
+  await page.waitForFunction(() => document.body.style.getPropertyValue('--side') === '#10171F', null, { polling: 50 });
   // All VS Code does then is change the classes of the page's body.
   await page.evaluate(() => { document.body.classList.remove('vscode-dark'); document.body.classList.add('vscode-light'); });
   await page.waitForFunction(() => document.body.style.getPropertyValue('--side') === '#EDF2F6', null, { polling: 50 });

@@ -27,6 +27,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 struct Adopted {
@@ -376,6 +377,63 @@ fn arguments_with(
     Ok(out)
 }
 
+// A prompt, as one ordinary user message. It carries the mark the extension puts on a prompt typed
+// in its own box. The panel names its tab, the way it names any conversation's, only from a prompt
+// that has the mark (without it the tab stays "Claude Code"), and shows a message it did not send
+// itself only when it has it (read in Claude Code 2.1.358).
+fn prompt_line(prompt: &str) -> Vec<u8> {
+    let mut line = json!({
+        "type": "user",
+        "origin": { "kind": "human" },
+        "message": { "role": "user", "content": prompt },
+    })
+    .to_string()
+    .into_bytes();
+    line.push(b'\n');
+    line
+}
+
+// Claude's input. The editor's lines go in as they come, and between two of them what the board has
+// for the session.
+struct Input<W> {
+    to: W,
+    // The task's prompt, until the editor's opening line is in.
+    first: Option<Vec<u8>>,
+    // The last thing that went in ended a line. False until the opening line is in.
+    whole: bool,
+}
+
+impl<W: Write> Input<W> {
+    // The first prompt goes in right after the extension's own opening line, so that it arrives
+    // once the session is set up.
+    fn forward(&mut self, mut chunk: &[u8]) -> io::Result<()> {
+        if let Some(at) = self.first.as_ref().and_then(|_| chunk.iter().position(|b| *b == b'\n')) {
+            let (head, rest) = chunk.split_at(at + 1);
+            self.to.write_all(head)?;
+            if let Some(prompt) = self.first.take() {
+                self.to.write_all(&prompt)?;
+            }
+            self.whole = true;
+            chunk = rest;
+        }
+        if let Some(last) = chunk.last() {
+            self.to.write_all(chunk)?;
+            self.whole = *last == b'\n';
+        }
+        self.to.flush()
+    }
+
+    // A line the user left for the session in the board, as their next prompt. It is taken from the
+    // board only once it can go in.
+    fn give(&mut self, left: impl FnOnce() -> Option<String>) -> io::Result<()> {
+        if let Some(text) = self.whole.then(left).flatten() {
+            self.to.write_all(&prompt_line(&text))?;
+            self.to.flush()?;
+        }
+        Ok(())
+    }
+}
+
 fn adopted_run(real: &OsStr, args: &[OsString], adopted: Adopted) -> Result<ExitCode> {
     let started = (|| -> Result<Child> {
         let (set, unset) = provider::environment(&adopted.db, &adopted.task)?;
@@ -408,30 +466,21 @@ fn adopted_run(real: &OsStr, args: &[OsString], adopted: Adopted) -> Result<Exit
     if let Err(error) = adopted.db.listens(&adopted.claim, "claude") {
         eprintln!("entomatica-claude: the board cannot be told that this conversation takes a stop. {error:#}");
     }
-    let Some(mut to) = child.stdin.take() else {
+    if let Err(error) = adopted.db.takes_lines(&adopted.claim) {
+        eprintln!("entomatica-claude: the board cannot be told that this conversation takes a line. {error:#}");
+    }
+    let Some(to) = child.stdin.take() else {
         // Cannot happen with a piped input. Wait for the program all the same.
         let status = wait(child);
         let _ = adopted.db.finished(&adopted.claim, status);
         return Ok(code(status));
     };
-    // The first prompt goes in right after the extension's own opening line, as one ordinary
-    // user message, so that it arrives once the session is set up. It carries the mark the
-    // extension puts on a prompt typed in its own box: the panel names its tab, the way it names
-    // any conversation's, only from a prompt that has it. Without it the tab stays "Claude Code".
-    let mut first = adopted
-        .prompt
-        .as_ref()
-        .map(|prompt| {
-            let mut line = json!({
-                "type": "user",
-                "origin": { "kind": "human" },
-                "message": { "role": "user", "content": prompt },
-            })
-            .to_string()
-            .into_bytes();
-            line.push(b'\n');
-            line
-        });
+    let input = Arc::new(Mutex::new(Some(Input {
+        to,
+        first: adopted.prompt.as_deref().map(prompt_line),
+        whole: false,
+    })));
+    let editors = Arc::clone(&input);
     thread::spawn(move || {
         let mut from = io::stdin().lock();
         let mut buffer = [0u8; 16384];
@@ -440,30 +489,24 @@ fn adopted_run(real: &OsStr, args: &[OsString], adopted: Adopted) -> Result<Exit
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
             };
-            let mut chunk = &buffer[..n];
-            if let Some(at) = first
-                .as_ref()
-                .and_then(|_| chunk.iter().position(|b| *b == b'\n'))
-            {
-                let (head, rest) = chunk.split_at(at + 1);
-                if to.write_all(head).is_err() {
-                    break;
-                }
-                if let Some(message) = first.take() {
-                    if to.write_all(&message).is_err() {
-                        break;
-                    }
-                }
-                chunk = rest;
-            }
-            if to.write_all(chunk).is_err() || to.flush().is_err() {
+            let mut input = editors.lock().unwrap_or_else(PoisonError::into_inner);
+            if input.as_mut().is_none_or(|input| input.forward(&buffer[..n]).is_err()) {
                 break;
             }
         }
         // Dropping the pipe tells claude that the editor has closed the conversation.
+        *editors.lock().unwrap_or_else(PoisonError::into_inner) = None;
     });
     let Adopted { mut db, claim, .. } = adopted;
-    let (status, end) = match ending::wait(&db, &claim, &mut child, false) {
+    // Not while the editor's own words are going in: the wait has a stop to look for too.
+    let give = |db: &Board| {
+        if let Ok(mut input) = input.try_lock() {
+            if let Some(input) = input.as_mut() {
+                let _ = input.give(|| db.line_left(claim.id, claim.attempt).ok().flatten());
+            }
+        }
+    };
+    let (status, end) = match ending::wait(&db, &claim, &mut child, false, give) {
         Ok(waited) => waited,
         Err(_) => (wait(child), ending::End::Exited),
     };

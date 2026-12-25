@@ -1,16 +1,16 @@
 //! Taking over cards another run left behind (F95), and approving or denying a waiting request when
-//! Robert says so (F188).
+//! the user says so (F188).
 //!
 //! A card is held by the card that opened it (its parent), unless a takeover or transfer moved it;
 //! moves are kept in the `claim_owner` table and logged, append-only, in `claim_log`. A card with no
-//! parent and no move is Robert's.
+//! parent and no move is the user's.
 //!
 //! - `claim` and `claim_tree` take only what is abandoned: never a card whose session is live, never
-//!   a card whose holder is live, never a root (a root stays with Robert), never your own run.
+//!   a card whose holder is live, never a root (a root stays with the user), never your own run.
 //! - `transfer` hands a card you hold to another open card.
 //! - `request_takeover` asks for a live card instead of taking it; `approve`/`deny` answer it.
-//! - `approve`/`deny` run only with Robert's explicit word: a `UserWord` the caller had to build from
-//!   a `--user` flag Robert told it to pass, or from Robert's own token. There is no default, no
+//! - `approve`/`deny` run only with the user's explicit word: a `UserWord` the caller had to build from
+//!   a `--user` flag the user told it to pass, or from the user's own token. There is no default, no
 //!   environment variable and no automatic path; without it the answer is a refusal.
 //!
 //! SOURCE: the rules and messages of `claim`, `claim-tree`, `request-takeover`, `transfer`,
@@ -70,12 +70,12 @@ pub struct Card {
     pub active: bool,
 }
 
-/// Robert's explicit word, the only key to `approve` and `deny`.
+/// The user's explicit word, the only key to `approve` and `deny`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserWord {
-    /// `--user`, passed by Robert outside a card session.
+    /// `--user`, passed by the user outside a card session.
     Flag,
-    /// `--token <t>`, Robert's own operator token.
+    /// `--token <t>`, the user's own operator token.
     Token(String),
 }
 
@@ -132,7 +132,7 @@ fn find(cards: &[Card], id: u32) -> Result<&Card> {
 
 fn label(cards: &[Card], id: Option<u32>) -> String {
     match id {
-        None => "Robert".to_string(),
+        None => "the user".to_string(),
         Some(id) => match cards.iter().find(|c| c.id == id) {
             Some(c) => format!("Card {id} ({})", c.title),
             None => format!("Card {id}"),
@@ -140,7 +140,7 @@ fn label(cards: &[Card], id: Option<u32>) -> String {
     }
 }
 
-/// Who holds a card now: the last move, else the card that opened it. None is Robert.
+/// Who holds a card now: the last move, else the card that opened it. None is the user.
 pub fn owner_of(conn: &Connection, cards: &[Card], id: u32) -> Result<Option<u32>> {
     let moved: Option<Option<u32>> =
         conn.query_row("SELECT owner FROM claim_owner WHERE card = ?1", [id], |r| r.get(0)).optional()?;
@@ -227,7 +227,7 @@ fn claim_refusal(conn: &Connection, cards: &[Card], by: u32, target: &Card) -> R
     }
     find(cards, by)?;
     let Some(holder) = owner else {
-        return Ok(Some(format!("Card {} is a root; a root stays with Robert. {}", target.id, ask())));
+        return Ok(Some(format!("Card {} is a root; a root stays with the user. {}", target.id, ask())));
     };
     if target.active {
         return Ok(Some(format!("Card {} is running; it is not abandoned. {}", target.id, ask())));
@@ -260,7 +260,7 @@ pub fn claim(conn: &Connection, cards: &[Card], by: u32, target: u32, reason: &s
 }
 
 /// Takes what a finished or idle run left behind: every open card under `root`, and `root` itself
-/// unless it is Robert's. Refuses all of it when any card in the run is live.
+/// unless it is the user's. Refuses all of it when any card in the run is live.
 pub fn claim_tree(conn: &Connection, cards: &[Card], by: u32, root: u32, reason: &str) -> Result<Outcome> {
     need_reason("claim-tree", reason)?;
     let top = find(cards, root)?;
@@ -288,7 +288,7 @@ pub fn claim_tree(conn: &Connection, cards: &[Card], by: u32, root: u32, reason:
         log(&tx, root, "takeover", "claim-tree", owner, Some(by), Some(by), reason)?;
         moved.push(root);
     }
-    // When the root itself moves, everything under it follows through it. When the root is Robert's,
+    // When the root itself moves, everything under it follows through it. When the root is the user's,
     // the open cards it holds move, and so do open cards whose holder is a done card of the run;
     // deeper cards follow through their own holder.
     for id in &under {
@@ -359,7 +359,7 @@ pub fn transfer(conn: &Connection, cards: &[Card], by: u32, card: u32, to: u32, 
     })
 }
 
-/// Asks for a card instead of taking it. Robert, or a card he tells to, answers.
+/// Asks for a card instead of taking it. The user, or a card they tell to, answers.
 pub fn request_takeover(conn: &Connection, cards: &[Card], by: u32, target: u32, reason: &str) -> Result<Outcome> {
     need_reason("request-takeover", reason)?;
     let card = find(cards, target)?;
@@ -429,19 +429,19 @@ fn constant_eq(a: &str, b: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// Checks Robert's word. Nothing else unlocks `approve`/`deny`.
+/// Checks the user's word. Nothing else unlocks `approve`/`deny`.
 pub fn check_word(op: &str, caller: Option<u32>, word: Option<&UserWord>, expected_token: Option<&str>) -> Result<&'static str> {
     match word {
         None => bail!(
-            "{op}: needs Robert's explicit word. Pass --user only when he told you to answer, or --token with his token; it is never assumed"
+            "{op}: needs the user's explicit word. Pass --user only when they told you to answer, or --token with their token; it is never assumed"
         ),
         Some(UserWord::Flag) if caller.is_some() => bail!(
-            "{op}: a card session cannot use --user; pass --token with Robert's token"
+            "{op}: a card session cannot use --user; pass --token with the user's token"
         ),
         Some(UserWord::Flag) => Ok("user-flag"),
         Some(UserWord::Token(t)) => match expected_token {
             Some(want) if !want.is_empty() && !t.is_empty() && constant_eq(t, want) => Ok("user-token"),
-            _ => bail!("{op}: that token is not Robert's"),
+            _ => bail!("{op}: that token is not the user's"),
         },
     }
 }
@@ -478,7 +478,7 @@ fn answer(
             }
         };
         if own {
-            bail!("{op}: that is your own run's request; Robert or a card outside the run answers it");
+            bail!("{op}: that is your own run's request; the user or a card outside the run answers it");
         }
     }
     let who = label(cards, caller);
@@ -512,12 +512,12 @@ fn answer(
     Ok(out)
 }
 
-/// Approves a waiting plan preview or takeover request, only with Robert's word.
+/// Approves a waiting plan preview or takeover request, only with the user's word.
 pub fn approve(conn: &Connection, cards: &[Card], caller: Option<u32>, target: u32, word: Option<&UserWord>, expected_token: Option<&str>) -> Result<Outcome> {
     answer(conn, cards, caller, target, true, word, expected_token)
 }
 
-/// Denies a waiting takeover request, only with Robert's word.
+/// Denies a waiting takeover request, only with the user's word.
 pub fn deny(conn: &Connection, cards: &[Card], caller: Option<u32>, target: u32, word: Option<&UserWord>, expected_token: Option<&str>) -> Result<Outcome> {
     answer(conn, cards, caller, target, false, word, expected_token)
 }

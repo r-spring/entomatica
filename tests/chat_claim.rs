@@ -1,4 +1,4 @@
-//! The chat board (F218), takeovers and Robert-only answers (F95, F188) and scoped sub-agent hooks
+//! The chat board (F218), takeovers and answers only the user gives (F95, F188) and scoped sub-agent hooks
 //! (F96), run against the library crate on throwaway SQLite files. No board, provider, network or
 //! editor.
 
@@ -41,8 +41,8 @@ fn chat_priority_is_parent_only_and_append_only() {
     assert_eq!(n.len(), 1);
     assert_eq!(n[0].0, 2);
     assert!(n[0].1.contains("Card 1 (t1)") && n[0].1.contains("stop and rebase"));
-    let robert = chat::post(&conn, &cards, None, &[1], true, "from Robert").unwrap();
-    assert!(chat::notices(&robert, &cards)[0].1.contains("Robert"));
+    let theirs = chat::post(&conn, &cards, None, &[1], true, "from the user").unwrap();
+    assert!(chat::notices(&theirs, &cards)[0].1.contains("chat from the user"));
 
     let all = chat::read(&conn, &chat::ReadOptions::default()).unwrap();
     assert_eq!(all.len(), 3);
@@ -107,11 +107,11 @@ fn claim_takes_only_abandoned_cards_and_answers_need_robert() {
     let out = claim::transfer(&conn, &cards, 1, 11, 2, "you know it").unwrap();
     assert!(out.notices[0].text.starts_with("handed to Card 2"));
 
-    // A live card is asked for, never taken; the answer needs Robert's word.
+    // A live card is asked for, never taken; the answer needs the user's word.
     claim::request_takeover(&conn, &cards, 2, 3, "need its branch").unwrap();
     for word in [None, Some(claim::UserWord::Token("wrong".into())), Some(claim::UserWord::Token(String::new()))] {
         let err = claim::approve(&conn, &cards, Some(10), 3, word.as_ref(), Some("tok")).unwrap_err().to_string();
-        assert!(err.contains("Robert"), "{err}");
+        assert!(err.contains("the user"), "{err}");
     }
     assert!(claim::approve(&conn, &cards, None, 3, Some(&claim::UserWord::Token("tok".into())), None).is_err(), "no token configured");
     assert!(claim::waiting(&conn, 3).unwrap().is_some(), "refusals leave the request waiting");
@@ -120,7 +120,7 @@ fn claim_takes_only_abandoned_cards_and_answers_need_robert() {
     assert!(err.contains("own run"), "{err}");
     // A card session can never use --user (UserWord::Flag), even if a token is configured.
     let err = claim::approve(&conn, &cards, Some(10), 3, Some(&claim::UserWord::Flag), Some("tok")).unwrap_err().to_string();
-    assert!(err.contains("Robert"), "{err}");
+    assert!(err.contains("the user"), "{err}");
     let out = claim::approve(&conn, &cards, Some(10), 3, Some(&claim::UserWord::Token("tok".into())), Some("tok")).unwrap();
     assert_eq!(out.event, Some("TakeoverGranted"));
     assert_eq!(claim::owner_of(&conn, &cards, 3).unwrap(), Some(2));
@@ -133,13 +133,13 @@ fn claim_takes_only_abandoned_cards_and_answers_need_robert() {
     assert_eq!(err, "deny: plan previews can only be approved");
     let out = claim::approve(&conn, &cards, None, 12, Some(&claim::UserWord::Token("tok".into())), Some("tok")).unwrap();
     assert_eq!(out.event, Some("PlanApproved"));
-    assert_eq!(out.notices[0].text, "Plan approved by Robert");
+    assert_eq!(out.notices[0].text, "Plan approved by the user");
 
     assert!(conn.execute("DELETE FROM claim_log", []).is_err());
     claim::request_plan(&conn, 12).unwrap();
     let args: Vec<String> = ["approve", "12"].iter().map(|s| s.to_string()).collect();
     let err = claim::cli(&conn, &cards, Some(10), Some("tok"), &args).unwrap_err().to_string();
-    assert!(err.contains("Robert"), "{err}");
+    assert!(err.contains("the user"), "{err}");
     assert!(claim::waiting(&conn, 12).unwrap().is_some());
 }
 
@@ -219,7 +219,7 @@ fn chat_regressions_limit_to_validation_and_text_file() {
     // Plain-text read uses from_title helper without JSON round-trip.
     let read_args: Vec<String> = ["read", "--limit", "1"].iter().map(|s| s.to_string()).collect();
     let (plain, _) = chat::cli(&conn, &cards, None, &read_args).unwrap();
-    assert_eq!(plain, "#6 Robert -> 1: from text file");
+    assert_eq!(plain, "#6 the user -> 1: from text file");
 }
 
 #[test]

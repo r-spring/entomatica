@@ -2,7 +2,8 @@
  * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
  * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
  *   media/board/entomatica.css
- * Changed: dropped the .entomatica prefix from .ea-dialog rules, and the board takes the whole page while its bar is hidden.
+ * Changed: dropped the .entomatica prefix from .ea-dialog rules, the board takes the whole page while its bar is hidden,
+ * and the buttons of a card in Review stay on one line.
  */
 /* New board chrome stays outside the layout root so all four views keep their scroll regions. */
 body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe UI", system-ui, sans-serif); }
@@ -63,6 +64,20 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
 .entomatica .vs .s-needs .ln.warn { font-weight: 600; }
 .entomatica .vs .ea-peek { flex: none; }
 .entomatica .vs .ea-peek:has(.ic) { padding: 2px 5px; }
+/* In Review a card's buttons share one line: Peek, Open panel, Resume, Finish, Stop (Robert, 2026-12-25).
+   As the row narrows they give up their icons, then room and a little size, which is enough for a sidebar
+   of 300 px. A longer row, such as one with Carry on…, still breaks there. */
+.entomatica .vs :is(.s-review, .card[data-status="review"]) > :is(.acts, .cd-acts) { container: review-row / inline-size; gap: 4px; }
+.entomatica .vs :is(.s-review, .card[data-status="review"]) > :is(.acts, .cd-acts) > .sp { display: none; }
+.entomatica .vs :is(.s-review, .card[data-status="review"]) > :is(.acts, .cd-acts) > .b { white-space: nowrap; }
+@container review-row (max-width: 403px) { .entomatica .vs .b:not(.b-ico) > .ic { display: none; } }
+@container review-row (max-width: 335px) { .entomatica .vs .b:not(.b-ico) { padding-inline: 3px !important; font-size: 12px; } }
+@container review-row (max-width: 288px) {
+  .entomatica .vs .b:not(.b-ico) { padding-inline: clamp(1px, (100cqi - 228px) / 8, 4px) !important; font-size: 11px; }
+  .entomatica .vs .b.ea-peek { padding-inline: 0 !important; border-inline-width: 0; }
+  .entomatica .vs .ea-peek + .b ~ .b { margin-left: -2px; }
+  .entomatica .vs .b.b-ico { width: 16px; }
+}
 .entomatica .vs .ea-strip {
   display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 6px 0; border-block: 1px solid var(--hair);
   font-size: 13px; overflow-wrap: anywhere;

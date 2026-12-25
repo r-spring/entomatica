@@ -7,7 +7,7 @@ use crate::wire;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 pub fn dir() -> Result<PathBuf> {
@@ -433,8 +433,9 @@ fn save(all: &[Account]) -> Result<()> {
 /// The largest look the command keeps. Colours and a few layouts are far smaller.
 pub const LOOK_LIMIT: u64 = 512 << 10;
 
-/// How every board and client looks: one JSON object the clients write and read. The command
-/// keeps it and never looks inside.
+/// How every board and client looks: one JSON object the clients write and read. The command keeps
+/// it, and knows of what is in it only the parts of the board that can be shown, hidden or set
+/// (`look.rs`).
 pub fn look_file() -> Result<PathBuf> {
     Ok(dir()?.join("look.json"))
 }
@@ -445,32 +446,67 @@ pub fn look() -> Result<serde_json::Value> {
     if !file.exists() {
         return Ok(serde_json::json!({}));
     }
-    let look: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)
+    let mut look: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)
         .with_context(|| format!("{} is not JSON", file.display()))?;
     ensure!(look.is_object(), "{} is not a JSON object", file.display());
+    crate::look::carry_over(&mut look);
     Ok(look)
 }
 
-/// Replace the look with the object in a file. A reader never sees half of one.
-pub fn look_set(from: &Path) -> Result<()> {
+// Changes to the look are made one after the other, so that none of two at once is lost.
+fn look_lock() -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(look_file()?.with_extension("lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+// A reader never sees half of one.
+fn look_write(look: &serde_json::Value) -> Result<()> {
+    let text = serde_json::to_string(look)?;
+    ensure!(text.len() as u64 <= LOOK_LIMIT, "A look can be at most 512 KiB");
+    let file = look_file()?;
+    let fresh = file.with_extension("json.new");
+    fs::write(&fresh, text)?;
+    fs::rename(fresh, file)?;
+    Ok(())
+}
+
+/// Change the look as it is now, and keep the rest of it.
+pub fn look_change(change: impl FnOnce(&mut serde_json::Value) -> Result<()>) -> Result<()> {
+    let _one = look_lock()?;
+    let mut look = look()?;
+    change(&mut look)?;
+    look_write(&look)
+}
+
+/// Replace the look with the object in a file, once `allow` has seen which parts only the user
+/// sets are changed by it.
+pub fn look_set(from: &Path, allow: impl FnOnce(&[&str]) -> Result<()>) -> Result<()> {
     let size = fs::metadata(from)
         .with_context(|| format!("Cannot read {}", from.display()))?
         .len();
     ensure!(size <= LOOK_LIMIT, "A look can be at most 512 KiB");
     let bytes = fs::read(from).with_context(|| format!("Cannot read {}", from.display()))?;
     ensure!(bytes.len() as u64 <= LOOK_LIMIT, "A look can be at most 512 KiB");
-    let look: serde_json::Value =
+    let mut new: serde_json::Value =
         serde_json::from_slice(&bytes).context("A look must be a JSON object")?;
-    ensure!(look.is_object(), "A look must be a JSON object");
-    let file = look_file()?;
-    let fresh = file.with_extension("json.new");
-    fs::write(&fresh, serde_json::to_string(&look)?)?;
-    fs::rename(fresh, file)?;
-    Ok(())
+    ensure!(new.is_object(), "A look must be a JSON object");
+    crate::look::carry_over(&mut new);
+    let _one = look_lock()?;
+    // One that cannot be read is what this replaces.
+    let was = look().unwrap_or_else(|_| serde_json::json!({}));
+    allow(&crate::look::check(&new, &was)?)?;
+    look_write(&new)
 }
 
 /// Forget the stored look. Returns whether there was one.
 pub fn look_reset() -> Result<bool> {
+    let _one = look_lock()?;
     match fs::remove_file(look_file()?) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
