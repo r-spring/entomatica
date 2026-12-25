@@ -1,14 +1,10 @@
-// Entomatica board page, shared pieces: icons, status words, agent tags, ages, chips and the three
-// summaries of a task (tile, row and table cells).
+// Entomatica board page, shared UI pieces: icons, status/agent tags, ages, summaries, tree helpers,
+// and shared foundation components (dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields).
 //
-// Adapted from Robert's own Entomatical board (r-spring/entomatical, the reference snapshot in this
-// repository, imported from development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file):
-//   media/board/ui.js
-// Changed: the icons, status table, summaries, tree gutter, filter chips and group heads are kept as
-// they were. Goals, usage meters, the appearance setter (now theme.js), archived runs and the
-// "native sub-agent" rows are taken out, and a task with no agent is tagged as a terminal. An empty
-// board says "No tasks yet".
+// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
+// GNU GPL version 3 by its LICENSE file): media/board/ui.js
+// Changed: added missing "clip" icon; icon() uses svgEl(); added shared dialogBox, tabBar, chipList,
+// dataTable, syncSummaryList, and createAgentFields (with explicit dispose() to prevent liveModelMenus leaks).
 const ICON_MARKUP = {
   alert: '<circle cx="8" cy="8" r="6.2"/><path d="M8 4.6v4M8 10.9v.4"/>',
   eye: '<path d="M1.6 8S4 3.6 8 3.6 14.4 8 14.4 8 12 12.4 8 12.4 1.6 8 1.6 8Z"/><circle cx="8" cy="8" r="2"/>',
@@ -32,6 +28,7 @@ const ICON_MARKUP = {
   term: '<rect x="1.8" y="3" width="12.4" height="10" rx="1.6"/><path d="m4.6 6.4 2 1.6-2 1.6M8.4 9.8h2.8"/>',
   shield: '<path d="M8 1.7 13 3.8v4.1c0 3-2.1 5.2-5 6.3-2.9-1.1-5-3.3-5-6.3V3.8l5-2.1Z"/><path d="m5.6 5.6 4.8 4.8"/>',
   file: '<path d="M4 1.8h5l3 3v9.4H4V1.8Z"/><path d="M9 1.8v3h3"/>',
+  clip: '<path d="M11.6 6.2 6.8 11a2 2 0 0 1-2.8-2.8l5.3-5.3a3.2 3.2 0 0 1 4.5 4.5l-5.6 5.6a4.4 4.4 0 0 1-6.2-6.2l5-5"/>',
   refresh: '<path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.8v2.6h-2.6"/>',
   filter: '<path d="M2.5 4h11M4.5 8h7M6.5 12h3"/>',
   sort: '<path d="M8 3v10M4.5 9.5 8 13l3.5-3.5"/>',
@@ -44,14 +41,13 @@ const ICON_MARKUP = {
 };
 const ICONS = Object.fromEntries(Object.entries(ICON_MARKUP).map(([name, markup]) => [name,
   [...markup.matchAll(/<(\w+)([^>]*)\/>/g)].map(([, tag, list]) => [tag, Object.fromEntries([...list.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, k, v]) => [k, v]))])]));
-const ICON_NS = "http://www.w3.org/2000/svg";
+const ICON_NS = typeof SVG_NS === "string" ? SVG_NS : "http://www.w3.org/2000/svg";
 const ICON_TEMPLATES = Object.create(null);
 function icon(name) {
   let tpl = ICON_TEMPLATES[name];
   if (!tpl) {
-    tpl = document.createElementNS(ICON_NS, "svg");
-    attrs(tpl, { class: name === "spin" ? "ic spin" : "ic", viewBox: "0 0 16 16", "aria-hidden": "true" });
-    for (const [tag, attributes] of ICONS[name] || []) tpl.append(attrs(document.createElementNS(ICON_NS, tag), attributes));
+    tpl = svgEl("svg", { class: name === "spin" ? "ic spin" : "ic", viewBox: "0 0 16 16", "aria-hidden": "true" },
+      ...(ICONS[name] || []).map(([tag, a]) => svgEl(tag, a)));
     ICON_TEMPLATES[name] = tpl;
   }
   return tpl.cloneNode(true);
@@ -73,21 +69,17 @@ const STATUS_TIPS = {
   queued: "Waiting in the queue until started or a slot opens.",
   done: "Completed or closed tasks.",
 };
-const statusIcon = (key) => el("span", { className: `sti ${STATUS_INFO[key].cls}` }, icon(STATUS_INFO[key].icon));
-const statusPill = (key) => el("span", { className: `pill ${STATUS_INFO[key].cls}`, title: STATUS_TIPS[key] || STATUS_INFO[key].word }, icon(STATUS_INFO[key].icon), STATUS_INFO[key].word);
+const statusIcon = (key) => el("span", { cls: `sti ${STATUS_INFO[key].cls}` }, icon(STATUS_INFO[key].icon));
+const statusPill = (key) => el("span", { cls: `pill ${STATUS_INFO[key].cls}`, title: STATUS_TIPS[key] || STATUS_INFO[key].word }, icon(STATUS_INFO[key].icon), STATUS_INFO[key].word);
 const columnOf = (t) => t.status;
 const turnEnded = (t) => columnOf(t) === "review" || columnOf(t) === "needs-input";
 
 const AGENT_PROVIDERS = [["claude", "Claude"], ["codex", "Codex"], ["grok", "Grok"], ["antigravity", "Antigravity"]];
 const PROVIDER_NAMES = Object.fromEntries(AGENT_PROVIDERS);
 const providerLabel = (t) => PROVIDER_NAMES[t.provider] || "Terminal";
-// A task with no agent runs whatever program the person picks. It takes no provider's colour.
 const providerKey = (t) => (PROVIDER_NAMES[t.provider] ? t.provider : "none");
 const sessionShort = (t) => (t.sessionId || "").replace(/[^a-z0-9]/gi, "").slice(-6).toUpperCase();
 const EFFORT_NAMES = { low: "Low", medium: "Medium", high: "High", xhigh: "ExtraHigh", max: "Max" };
-// A task's model by the name its provider's program listed for it (opus: "Opus 5.5"), as the
-// original app's card named it, else as it was typed. `modelsRev` counts the lists received, so a
-// summary drawn before them is drawn again (shell.js, summarySig).
 let modelsRev = 0;
 function modelName(t) {
   const list = t.model && state.models && PROVIDER_NAMES[t.provider] ? state.models[t.provider] : null;
@@ -95,19 +87,18 @@ function modelName(t) {
   return c && typeof c.label === "string" && c.label.trim() ? c.label.trim() : t.model;
 }
 const agentModel = (t) => [modelName(t), t.effort && effortName(t.provider, t.effort)].filter(Boolean).join(" - ");
-function agentLegend() {
-  return el("span", { className: "agent-key", title: "Agent colors", ariaLabel: "Agent colors: Claude, Codex, Grok, Antigravity" },
-    ...AGENT_PROVIDERS.map(([provider, name]) => el("span", { className: "ak-item", data: { provider } },
-      el("span", { className: "ak-dot" }), el("span", { className: "ak-name", textContent: name }))));
-}
+const agentLegend = () => el("span", { cls: "agent-key", title: "Agent colors", ariaLabel: "Agent colors: Claude, Codex, Grok, Antigravity" },
+  AGENT_PROVIDERS.map(([provider, name]) => el("span", { cls: "ak-item", data: { provider } }, el("span", { cls: "ak-dot" }), el("span", { cls: "ak-name", text: name }))));
 function agentTag(t, how) {
   const provider = providerLabel(t), key = providerKey(t);
-  const badge = el("span", { className: "pb", title: provider, textContent: provider[0] });
-  if (how === "mini") return el("span", { className: "agent-tag", data: { provider: key } }, badge, el("span", { className: "vh", textContent: provider }));
+  const badge = el("span", { cls: "pb", title: provider, text: provider[0] });
+  if (how === "mini") return el("span", { cls: "agent-tag", data: { provider: key } }, badge, el("span", { cls: "vh", text: provider }));
   const model = agentModel(t), rest = (how === "full" ? [t.account] : []).filter(Boolean);
-  const label = el("span", { title: [provider, model, ...rest].filter(Boolean).join(" · ") }, el("span", { className: "provider-name", textContent: provider }),
-    ...(model ? [" · ", el("span", { className: "provider-model", textContent: model })] : []), ...(rest.length ? [` · ${rest.join(" · ")}`] : []));
-  return el("span", { className: "agent-tag", data: { provider: key } }, badge, label);
+  const label = el("span", { title: [provider, model, ...rest].filter(Boolean).join(" · ") },
+    el("span", { cls: "provider-name", text: provider }),
+    model ? [" · ", el("span", { cls: "provider-model", text: model })] : null,
+    rest.length ? ` · ${rest.join(" · ")}` : null);
+  return el("span", { cls: "agent-tag", data: { provider: key } }, badge, label);
 }
 
 function chipEl(textOrProps, kind, title) {
@@ -118,68 +109,58 @@ function chipEl(textOrProps, kind, title) {
   return chip;
 }
 const titledChips = (chips) => chips.map((c) => { if (!c.title) c.title = c.textContent; return c; });
-const countBadge = (n) => el("span", { className: "count", textContent: String(n) });
-function uiScale() {
-  const s = parseFloat(document.body.style.getPropertyValue("--ui-scale"));
-  return Number.isFinite(s) && s > 0 ? s : 1;
-}
+const countBadge = (n) => el("span", { cls: "count", text: String(n) });
+function uiScale() { const s = parseFloat(document.body.style.getPropertyValue("--ui-scale")); return Number.isFinite(s) && s > 0 ? s : 1; }
 
 function shortAge(at) {
   const m = Math.round((Date.now() - parseTs(at)) / 60000);
-  if (!Number.isFinite(m)) return "";
-  return m < 1 ? "now" : m < 60 ? `${m} min` : m < 1440 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} d`;
+  return !Number.isFinite(m) ? "" : m < 1 ? "now" : m < 60 ? `${m} min` : m < 1440 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} d`;
 }
 function ageText(at, form) {
   if (form === "live") return "Active now";
   const age = shortAge(at);
-  // How long a session has waited for an answer, and how long work has waited for review.
   if (form === "wait" && age) return age === "now" ? "Waiting for you since just now" : `Waiting for you for ${age}`;
   if (form === "review" && age) return age === "now" ? "In review since just now" : `In review for ${age}`;
-  // A running session that has reported nothing for a while (card.js, quietSince).
   if (form === "quiet") return age && age !== "now" ? `Quiet ${age}` : "Quiet";
   return (form === "short" || !age) ? age : age === "now" ? "Updated just now" : `Updated ${age} ago`;
 }
-const ageSpan = (at, form) => el("span", { className: "age", textContent: ageText(Number(at), form), title: at ? stamp(Number(at)) : "", data: { age: String(at || ""), ageForm: form } });
-const paintAges = (root) => { for (const span of root.querySelectorAll("[data-age]")) setText(span, ageText(Number(span.dataset.age), span.dataset.ageForm)); };
+const ageSpan = (at, form) => el("span", { cls: "age", text: ageText(Number(at), form), title: at ? stamp(Number(at)) : "", data: { age: String(at || ""), ageForm: form } });
+const paintAges = (root) => { for (const s of root.querySelectorAll("[data-age]")) setText(s, ageText(Number(s.dataset.age), s.dataset.ageForm)); };
 
-function dress(b, kind, iconName) {
-  b.classList.add("b", kind);
-  if (iconName) b.prepend(icon(iconName));
-  return b;
-}
-const iconButton = (label, iconName, onclick) => el("button", { type: "button", className: "b b-ghost b-ico", ariaLabel: label, title: label, onclick }, icon(iconName));
-const actionRow = (main, rest, stop, more) => el("div", { className: "acts" }, ...main, ...rest, el("span", { className: "sp" }), el("span", { className: "acts-end" }, stop, more));
+function dress(b, kind, iconName) { b.classList.add("b", kind); if (iconName) b.prepend(icon(iconName)); return b; }
+const iconButton = (label, iconName, onclick) => el("button", { type: "button", cls: "b b-ghost b-ico", ariaLabel: label, title: label, onclick }, icon(iconName));
+const actionRow = (main, rest, stop, more) => el("div", { cls: "acts" }, main, rest, el("span", { cls: "sp" }), el("span", { cls: "acts-end" }, stop, more));
 
 function newTaskBtn(kind = "b-pri") {
   const b = dress(button("New task", () => openComposer(), "Open the New task form to create and start (or queue) a task (shortcut: N)."), kind);
-  b.classList.add("task-btn");
-  b.dataset.focusKey = "new";
+  b.classList.add("task-btn"); b.dataset.focusKey = "new";
   return b;
 }
 function emptyState() {
   const legacyBtn = state.entomaticalTasks > 0
     ? button(`Import from Entomatical (${state.entomaticalTasks} cards)…`, () => send("importEntomatical"), "Convert open and done Entomatical cards with their history into this board. Leaves .entomatical/ untouched.", "b-sec")
     : null;
-  return el("div", { className: "empty" }, el("h3", { textContent: "No cards yet" }),
-    el("p", { textContent: "Create a task to start it right away, or click Queue task to hold it for later." }),
-    el("div", { className: "acts" }, newTaskBtn(), legacyBtn));
+  return el("div", { cls: "empty" }, el("h3", { text: "No cards yet" }),
+    el("p", { text: "Create a task to start it right away, or click Queue task to hold it for later." }),
+    el("div", { cls: "acts" }, newTaskBtn(), legacyBtn));
 }
 function groupHead(key, count, onToggle, open) {
   const { word, cls } = STATUS_INFO[key], parts = [statusIcon(key), word, countBadge(count)];
-  if (!onToggle) return el("h3", { className: `grp ${cls}` }, ...parts);
-  return el("h3", { className: `grp ${cls}` },
-    el("button", { type: "button", className: "grp-btn", title: `Expand or collapse the ${word} section.`, onclick: onToggle, data: { focusKey: `grp:${key}` }, attr: { "aria-expanded": String(!!open) } }, ...parts, icon(open ? "down" : "right")));
+  return el("h3", { cls: `grp ${cls}` }, !onToggle ? parts : el("button", {
+    type: "button", cls: "grp-btn", title: `Expand or collapse the ${word} section.`, onclick: onToggle,
+    data: { focusKey: `grp:${key}` }, attr: { "aria-expanded": String(!!open) },
+  }, parts, icon(open ? "down" : "right")));
 }
 
 function filterChips(model, filter, onPick) {
   const chip = (key, label, n) => el("button", {
-    type: "button", className: `${key === filter ? "fc on" : "fc"}${key === "all" ? "" : ` ${STATUS_INFO[key].cls}`}`,
+    type: "button", cls: `${key === filter ? "fc on" : "fc"}${key === "all" ? "" : ` ${STATUS_INFO[key].cls}`}`,
     title: key === "all" ? STATUS_TIPS.all : `Show only ${label} cards. ${STATUS_TIPS[key] || ""}`.trim(),
     data: { focusKey: `filter:${key}`, filter: key }, attr: { "aria-pressed": String(key === filter) },
     onclick: () => onPick(key),
-  }, key === "all" ? null : el("span", { className: "fc-dot", attr: { "aria-hidden": "true" } }), label, el("b", { textContent: String(n) }));
-  return el("div", { className: "fchips", ariaLabel: "Filter by status", attr: { role: "group" } },
-    chip("all", "All", model.counts.all), ...STATUS_ORDER.map((key) => chip(key, STATUS_INFO[key].word, model.counts[key])));
+  }, key === "all" ? null : el("span", { cls: "fc-dot", attr: { "aria-hidden": "true" } }), label, el("b", { text: String(n) }));
+  return el("div", { cls: "fchips", ariaLabel: "Filter by status", attr: { role: "group" } },
+    chip("all", "All", model.counts.all), STATUS_ORDER.map((k) => chip(k, STATUS_INFO[k].word, model.counts[k])));
 }
 function syncFilterChips(container, model, filter, onPick) {
   let chips = container._fchips;
@@ -200,73 +181,51 @@ function syncFilterChips(container, model, filter, onPick) {
 
 function summaryRoot(tag, className, m, ...kids) {
   const on = boardUi.sel === m.id;
-  return el(tag, {
-    className: `${className} ${STATUS_INFO[m.status].cls}${on ? " on" : ""}`,
-    data: { id: m.id, status: m.status, provider: providerKey(m.t) },
-    attr: on ? { "aria-current": "true" } : undefined,
-  }, ...kids);
+  return el(tag, { cls: `${className} ${STATUS_INFO[m.status].cls}${on ? " on" : ""}`, data: { id: m.id, status: m.status, provider: providerKey(m.t) }, attr: on ? { "aria-current": "true" } : undefined }, kids);
 }
-const summaryTitle = (m) => el("button", { type: "button", className: "tt", textContent: m.title, title: m.title, data: { open: "", focusKey: `tt:${m.id}` } });
-// How long ago a live line was said, by the second, as the original app's live line counted
-// (media/board/card.js, its data-live-line spans ticked each second;
-// r-spring/entomatical development/entomatica at 1a7e7f0, GNU GPL v3). board.js ticks them.
-// Changed: the count comes before the words, so a long line never cuts it off.
+const summaryTitle = (m) => el("button", { type: "button", cls: "tt", text: m.title, title: m.title, data: { open: "", focusKey: `tt:${m.id}` } });
 function liveAgo(at) {
   const s = Math.max(0, Math.floor((Date.now() - at) / 1000));
-  if (s < 60) return `${s} s`;
-  if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
-  return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
+  return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
 }
-// A task kept in Running by work its turn left running (0.18.0) repaints its figures here too (card.js).
-const paintLive = (root) => { for (const span of root.querySelectorAll("[data-live-at]")) setText(span, liveAgo(Number(span.dataset.liveAt))); paintBackground(root); };
+const paintLive = (root) => { for (const s of root.querySelectorAll("[data-live-at]")) setText(s, liveAgo(Number(s.dataset.liveAt))); paintBackground(root); };
 function statusLineEl(line, _progress, { inRow = false, status = "" } = {}) {
   const { text, kind, title, at, bg } = line;
   const mark = kind === "err" || (kind === "warn" && !(inRow && status === "needs-input")) ? icon("alert") : kind === "live" && !inRow ? statusIcon("running") : null;
-  const ago = kind === "live" && at > 0 ? el("span", { className: "ln-ago", textContent: liveAgo(at), title: "Since it said this", data: { liveAt: String(at) } }) : null;
-  // The figures after the words: "cmd 4m12s · output 3s ago · 2/3 subagents", repainted each second.
+  const ago = kind === "live" && at > 0 ? el("span", { cls: "ln-ago", text: liveAgo(at), title: "Since it said this", data: { liveAt: String(at) } }) : null;
   const figures = bg?.background ? backgroundFigures(bg.background) : "";
-  const hb = bg?.background ? el("span", { className: "ln-bg", textContent: figures ? `· ${figures}` : "", data: backgroundData(bg, "figures") }) : null;
-  return el("p", { className: `ln ${kind}${hb ? " held-bg" : ""}`, ...(title ? { title } : {}) }, mark, ago, el("span", { textContent: text }), hb);
+  const hb = bg?.background ? el("span", { cls: "ln-bg", text: figures ? `· ${figures}` : "", data: backgroundData(bg, "figures") }) : null;
+  return el("p", { cls: `ln ${kind}${hb ? " held-bg" : ""}`, ...(title ? { title } : {}) }, mark, ago, el("span", { text }), hb);
 }
-// The whole of what the session last said, on a card that waits for the person. Its status line is
-// left out when it is only the start of the same words.
-const saidRepeats = (t, line) => !!t.said && ["plain", "warn"].includes(line.kind) && t.said.startsWith(line.text);
-const saidEl = (t, cls = "said") => (t.said ? el("p", { className: cls, textContent: t.said }) : null);
+const saidRepeats = (t, line) => !!t.said && (line.kind === "plain" || line.kind === "warn") && t.said.startsWith(line.text);
+const saidEl = (t, cls = "said") => (t.said ? el("p", { cls, text: t.said }) : null);
 const summaryLine = (m, inRow) => (saidRepeats(m.t, m.line) ? null : statusLineEl(m.line, null, { inRow, status: m.status }));
 
 const TREE_TONE_COUNT = 6, TREE_MAX_DEPTH = 4;
 function treeGutter(tree) {
   if (!tree || tree.depth <= 0) return null;
   const vis = Math.min(tree.depth, TREE_MAX_DEPTH), parts = [];
-  for (let lvl = 0; lvl < vis - 1; lvl++) {
-    if (tree.guides[lvl]) parts.push(el("i", { className: "tg-v", attr: { style: `--lvl:${lvl}` } }));
-  }
-  if (!tree.isLast) parts.push(el("i", { className: "tg-v", attr: { style: `--lvl:${vis - 1}` } }));
-  parts.push(el("i", { className: "tg-b", attr: { style: `--lvl:${vis - 1}` } }));
-  return el("span", { className: "tree-g", attr: { "aria-hidden": "true" } }, ...parts);
+  for (let lvl = 0; lvl < vis - 1; lvl++) if (tree.guides[lvl]) parts.push(el("i", { cls: "tg-v", style: { "--lvl": lvl } }));
+  if (!tree.isLast) parts.push(el("i", { cls: "tg-v", style: { "--lvl": vis - 1 } }));
+  parts.push(el("i", { cls: "tg-b", style: { "--lvl": vis - 1 } }));
+  return el("span", { cls: "tree-g", attr: { "aria-hidden": "true" } }, parts);
 }
 function treeOrigin(tree, always = false) {
   if (!tree?.parentId || (!always && !tree.detached)) return null;
   const chain = tree.ancestors?.length ? tree.ancestors : [{ id: tree.parentId, title: tree.parentTitle || tree.parentId }];
   const shown = chain.length > 2 ? [chain[0], { id: "", title: "…" }, chain[chain.length - 1]] : chain;
   const label = shown.map((a) => a.title).join(" › "), fullPath = chain.map((a) => a.title).join(" › ");
-  return el("button", {
-    type: "button", className: "tree-of", title: `Open parent: ${fullPath}`, ariaLabel: `Open parent: ${fullPath}`,
-    onclick: (e) => { e.stopPropagation(); openCard(tree.parentId); },
-  }, icon("branch"), el("span", { className: "tree-of-name", textContent: label }));
+  return el("button", { type: "button", cls: "tree-of", title: `Open parent: ${fullPath}`, ariaLabel: `Open parent: ${fullPath}`, onclick: (e) => { e.stopPropagation(); openCard(tree.parentId); } },
+    icon("branch"), el("span", { cls: "tree-of-name", text: label }));
 }
 function treeRootBadge(tree) {
   if (!tree || !tree.totalKids) return null;
   const n = tree.totalKids, text = n === 1 ? "1 subtask" : `${n} subtasks`;
-  return el("span", { className: "tree-tag", title: tree.kidSummary ? `Subtasks in this tree: ${tree.kidSummary}` : text },
-    icon("branch"), el("span", { textContent: text }));
+  return el("span", { cls: "tree-tag", title: tree.kidSummary ? `Subtasks in this tree: ${tree.kidSummary}` : text }, icon("branch"), el("span", { text }));
 }
 function applyTreeAttrs(node, tree) {
   if (!tree) return node;
-  if (tree.rootId) {
-    node.dataset.treeRoot = tree.rootId;
-    if (tree.tone >= 0) node.dataset.treeTone = String(tree.tone);
-  }
+  if (tree.rootId) { node.dataset.treeRoot = tree.rootId; if (tree.tone >= 0) node.dataset.treeTone = String(tree.tone); }
   if (tree.depth > 0) {
     node.classList.add("kid");
     const vis = Math.min(tree.depth, TREE_MAX_DEPTH);
@@ -280,61 +239,339 @@ function applyTreeAttrs(node, tree) {
 }
 
 function summaryTile(m, { tree = null } = {}) {
-  const tile = summaryRoot("article", "tile", m,
+  return applyTreeAttrs(summaryRoot("article", "tile", m,
     treeGutter(tree), treeOrigin(tree),
-    el("div", { className: "t-h" }, el("h3", {}, summaryTitle(m)), ageSpan(m.age, "short")),
-    summaryLine(m, false), saidEl(m.t), BoardAgents.strip(m.t),
-    // A delivery to the project folder that was refused says so on the tile (card.js).
-    deliveryWarning(m.t),
-    el("div", { className: "t-m" }, treeRootBadge(tree), agentTag(m.t, "short"), ...titledChips(m.chips)),
-    actionRow(eaCardButtons(m), [], m.stop, m.more));
-  return applyTreeAttrs(tile, tree);
+    el("div", { cls: "t-h" }, el("h3", {}, summaryTitle(m)), ageSpan(m.age, "short")),
+    summaryLine(m, false), saidEl(m.t), BoardAgents.strip(m.t), deliveryWarning(m.t),
+    el("div", { cls: "t-m" }, treeRootBadge(tree), agentTag(m.t, "short"), titledChips(m.chips)),
+    actionRow(eaCardButtons(m), [], m.stop, m.more)), tree);
 }
 function summaryRow(m, { narrow = false, kid = false, tree = null } = {}) {
   const isKid = kid || (tree?.depth > 0);
-  const row = summaryRoot("li", isKid ? "srow kid" : "srow", m,
-    treeGutter(tree), statusIcon(m.status), el("span", { className: "vh", textContent: STATUS_INFO[m.status].word }),
-    el("div", { className: "row-m" }, treeOrigin(tree),
-      el("div", { className: "row-t" }, summaryTitle(m), ageSpan(m.age, "short"), eaPeekButton(m, true)),
-      el("div", { className: "row-s" }, summaryLine(m, true), ...(m.notes || []), treeRootBadge(tree), isKid ? null : agentTag(m.t, narrow ? "mini" : "short")),
-      saidEl(m.t),
-      BoardAgents.strip(m.t)),
-    m.stop);
-  return applyTreeAttrs(row, tree);
+  return applyTreeAttrs(summaryRoot("li", isKid ? "srow kid" : "srow", m,
+    treeGutter(tree), statusIcon(m.status), el("span", { cls: "vh", text: STATUS_INFO[m.status].word }),
+    el("div", { cls: "row-m" }, treeOrigin(tree),
+      el("div", { cls: "row-t" }, summaryTitle(m), ageSpan(m.age, "short"), eaPeekButton(m, true)),
+      el("div", { cls: "row-s" }, summaryLine(m, true), m.notes || [], treeRootBadge(tree), isKid ? null : agentTag(m.t, narrow ? "mini" : "short")),
+      saidEl(m.t), BoardAgents.strip(m.t)),
+    m.stop), tree);
 }
 function summaryCells(m, { kid = false, tree = null } = {}) {
   const isKid = kid || (tree?.depth > 0);
-  const tr = summaryRoot("tr", isKid ? "r kid" : "r", m,
-    el("td", { className: "c-st" }, statusPill(m.status)),
-    el("td", { className: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, summaryTitle(m), eaPeekButton(m, true), treeRootBadge(tree), ...(isKid ? [] : titledChips(m.chips.slice(0, 2)))), BoardAgents.strip(m.t)),
-    el("td", { className: "c-agent" }, isKid ? null : agentTag(m.t, "short")),
-    el("td", { className: "c-now" }, summaryLine(m, true)),
-    el("td", { className: "c-age" }, ageSpan(m.age, "short")),
-    el("td", { className: "c-act" }, isKid ? m.stop : actionRow(m.main.slice(0, 1), [], m.stop, m.more)));
-  return applyTreeAttrs(tr, tree);
+  return applyTreeAttrs(summaryRoot("tr", isKid ? "r kid" : "r", m,
+    el("td", { cls: "c-st" }, statusPill(m.status)),
+    el("td", { cls: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, summaryTitle(m), eaPeekButton(m, true), treeRootBadge(tree), isKid ? null : titledChips(m.chips.slice(0, 2))), BoardAgents.strip(m.t)),
+    el("td", { cls: "c-agent" }, isKid ? null : agentTag(m.t, "short")),
+    el("td", { cls: "c-now" }, summaryLine(m, true)),
+    el("td", { cls: "c-age" }, ageSpan(m.age, "short")),
+    el("td", { cls: "c-act" }, isKid ? m.stop : actionRow(m.main.slice(0, 1), [], m.stop, m.more))), tree);
 }
 
-function withToggle(node, set, id) {
-  node.open = set.has(id);
-  node.ontoggle = () => set[node.open ? "add" : "delete"](id);
-  return node;
-}
-// This project keeps no archive of finished runs yet, so the looks' places for one stay empty.
-const renderArchivedSig = "";
-const cachedArchivedRuns = () => null;
-const archivedRuns = () => null;
-// Subtasks are drawn under their parent in a lane, never folded into it.
-const foldedKids = () => [];
+function withToggle(node, set, id) { node.open = set.has(id); node.ontoggle = () => set[node.open ? "add" : "delete"](id); return node; }
 function syncEmptyArchive(slots, model, prefix = []) {
   if (!model.empty || model.setup) { syncChildren(slots.body, prefix); return; }
-  const emptyEl = slots.emptyEl || (slots.emptyEl = emptyState());
-  syncChildren(slots.body, [...prefix, emptyEl]);
+  syncChildren(slots.body, [...prefix, slots.emptyEl || (slots.emptyEl = emptyState())]);
 }
 function syncDoneToggle(rec, open, btnProp, openProp, chevProp) {
   if (rec[openProp] === open) return;
   rec[openProp] = open;
   rec[btnProp].setAttribute("aria-expanded", String(open));
   const next = icon(open ? "down" : "right");
-  rec[chevProp].replaceWith(next);
-  rec[chevProp] = next;
+  rec[chevProp].replaceWith(next); rec[chevProp] = next;
+}
+// Compatibility aliases for looks/workspaces until Wave 4 removes their call sites.
+const renderArchivedSig = "", cachedArchivedRuns = () => null, archivedRuns = () => null, foldedKids = () => [];
+
+// ---- Shared UI foundation helpers --------------------------------------------------------------
+
+function dialogBox(cls, title, bodyKids = [], { onClose, headerExtra, live = false, doc = document } = {}) {
+  const titleEl = el("h3", { doc, text: title });
+  const closeBtn = doc === document ? iconButton("Close", "x", () => dlg.close())
+    : el("button", { doc, type: "button", cls: "b b-ghost b-ico", ariaLabel: "Close", title: "Close", text: "\u00d7", on: { click: () => dlg.close() } });
+  const header = el("header", { doc, cls: "row" }, titleEl, el("span", { doc, cls: "sp" }), headerExtra, closeBtn);
+  const dlg = el("dialog", { doc, cls: ["vs ea-dialog", cls].filter(Boolean).join(" "), ariaLabel: title }, header, bodyKids);
+  if (typeof onClose === "function") dlg.addEventListener("close", onClose);
+  return { dlg, header, titleEl, closeBtn, open: (opts) => openDialog(dlg, { live, ...opts }), close: () => { if (dlg.open) dlg.close(); } };
+}
+
+function tabBar(tabs, active, onSelect, { cls = "tabs", label = "Sections", doc = document } = {}) {
+  let current = active;
+  const items = tabs.map((t) => Array.isArray(t) ? { id: t[0], label: t[1], badge: t[2] } : t);
+  const btns = [], tabIdOf = (b) => (b.dataset ? b.dataset.tab : b.getAttribute("data-tab"));
+  const setActive = (id, { focus = false } = {}) => {
+    current = id;
+    for (const b of btns) {
+      const on = tabIdOf(b) === String(id);
+      setAttr(b, "aria-selected", String(on));
+      b.tabIndex = on ? 0 : -1;
+      if (b.classList) b.classList.toggle("on", on);
+      if (focus && on && b.isConnected !== false) b.focus?.();
+    }
+  };
+  const pick = (id, focus) => {
+    if (id === current) { if (focus) setActive(id, { focus: true }); return; }
+    setActive(id, { focus });
+    onSelect?.(id);
+    if (focus) { const b = btns.find((x) => tabIdOf(x) === String(id)); if (b && b.isConnected !== false) b.focus?.(); }
+  };
+  const bar = el("div", {
+    doc, cls, ariaLabel: label, attr: { role: "tablist" },
+    on: {
+      keydown: (e) => {
+        const enabled = btns.filter((b) => !b.disabled);
+        if (!enabled.length) return;
+        const idx = Math.max(0, enabled.findIndex((b) => b.getAttribute("aria-selected") === "true"));
+        const next = e.key === "ArrowRight" ? (idx + 1) % enabled.length : e.key === "ArrowLeft" ? (idx - 1 + enabled.length) % enabled.length
+          : e.key === "Home" ? 0 : e.key === "End" ? enabled.length - 1 : -1;
+        if (next < 0) return;
+        e.preventDefault?.();
+        pick(tabIdOf(enabled[next]), true);
+      },
+    },
+  }, items.map((item) => {
+    const on = item.id === current;
+    const kids = item.content != null ? [item.content] : [
+      el("span", { doc, text: item.label ?? item.text ?? String(item.id) }),
+      item.count != null ? el("span", { doc, cls: "tab-count", text: String(item.count) }) : item.badge || null,
+    ];
+    const b = el("button", {
+      doc, type: "button", cls: ["tab", item.cls, on ? "on" : ""].filter(Boolean).join(" "),
+      title: item.title || "", disabled: !!item.disabled, tabIndex: on ? 0 : -1,
+      data: { ...(item.data || {}), tab: String(item.id) }, attr: { role: "tab", "aria-selected": String(on) },
+      on: { click: () => pick(item.id, false) },
+    }, kids);
+    btns.push(b);
+    return b;
+  }));
+  bar.setActive = setActive;
+  bar.buttons = btns;
+  return bar;
+}
+
+function chipList(items = [], { onAdd, onRemove, cls = "chip-list", chipCls = "chip", placeholder = "Add item\u2026", emptyText = "None", addLabel = "Add", ariaLabel = placeholder, disabled = false, doc = document } = {}) {
+  const listEl = el("div", { doc, cls: "chip-items" });
+  let isDisabled = !!disabled, emptyMsg = emptyText;
+  const renderItems = (list) => {
+    const arr = Array.isArray(list) ? list : [];
+    const nodes = arr.length ? arr.map((item, idx) => {
+      const text = typeof item === "string" ? item : (item?.label ?? item?.text ?? String(item));
+      const val = typeof item === "string" ? item : (item?.value ?? item?.id ?? text);
+      const rem = onRemove ? el("button", {
+        doc, type: "button", cls: "chip-x", ariaLabel: `Remove ${text}`, title: `Remove ${text}`, text: "\u00d7", disabled: isDisabled,
+        on: { click: () => { if (isDisabled) return; const r = onRemove(val, idx); if (Array.isArray(r)) renderItems(r); else if (r && Array.isArray(r.items)) renderItems(r.items); } },
+      }) : null;
+      return el("span", { doc, cls: chipCls, title: text }, el("span", { doc, cls: "chip-text", text }), rem);
+    }) : [el("span", { doc, cls: "chip-empty", text: emptyMsg })];
+    replaceKids(listEl, nodes, doc);
+  };
+  let input = null, addBtn = null, addRow = null;
+  if (onAdd) {
+    const submit = () => {
+      if (isDisabled) return;
+      const r = onAdd(input.value);
+      if (r === false || r?.ok === false) return;
+      input.value = "";
+      if (Array.isArray(r)) renderItems(r);
+      else if (r && Array.isArray(r.items)) renderItems(r.items);
+      input.focus?.();
+    };
+    input = el("input", { doc, type: "text", cls: "chip-input", placeholder, ariaLabel, disabled: isDisabled,
+      on: { keydown: (e) => { if (e.key === "Enter") { e.preventDefault?.(); submit(); } } } });
+    addBtn = el("button", { doc, type: "button", cls: "b b-sec chip-add-btn", text: addLabel, disabled: isDisabled, on: { click: submit } });
+    addRow = el("div", { doc, cls: "chip-add" }, input, addBtn);
+  }
+  renderItems(items);
+  const root = el("div", { doc, cls }, listEl, addRow);
+  root.listEl = listEl; root.input = input;
+  root.setDisabled = (off) => {
+    isDisabled = !!off;
+    if (input) input.disabled = isDisabled;
+    if (addBtn) addBtn.disabled = isDisabled;
+    for (const b of listEl.querySelectorAll?.("button.chip-x") || []) b.disabled = isDisabled;
+  };
+  root.update = (nextItems, opts = {}) => {
+    if (opts.emptyText !== undefined) emptyMsg = opts.emptyText;
+    if (opts.disabled !== undefined) root.setDisabled(opts.disabled);
+    renderItems(nextItems);
+  };
+  return root;
+}
+
+function dataTable(headers, rows, cls = "", { doc = document, emptyText = "" } = {}) {
+  const th = (h) => typeof h === "string" ? el("th", { doc, text: h }) : el("th", { doc, cls: h.cls, title: h.title, attr: h.attr, text: h.text }, h.kids);
+  const td = (c) => c != null && typeof c === "object" && !Array.isArray(c) && ("text" in c || "kids" in c || "node" in c || "cls" in c)
+    ? el("td", { doc, cls: c.cls, title: c.title, attr: c.attr, data: c.data, text: c.text }, c.node, c.kids)
+    : el("td", { doc }, typeof c === "number" ? String(c) : c);
+  const tr = (r) => Array.isArray(r) ? el("tr", { doc }, r.map(td)) : el("tr", { doc, cls: r.cls, data: r.data, attr: r.attr, on: r.on }, (r.cells || []).map(td));
+  const bodyRows = rows?.length ? rows.map(tr) : emptyText ? [el("tr", { doc, cls: "empty-row" }, el("td", { doc, attr: { colSpan: String(headers.length || 1) }, text: emptyText }))] : [];
+  return el("table", { doc, cls }, el("thead", { doc }, el("tr", { doc }, headers.map(th))), el("tbody", { doc }, bodyRows));
+}
+
+function syncSummaryList(container, model, cards, { narrow = false, sigExtra = null, render = null, after = null, end = null } = {}) {
+  const trees = localTreeLayout(cards, model?.treeIndex);
+  reconcileKeyed(container, cards, (t) => t.id,
+    (t) => { const tr = trees.get(t.id), base = summarySig(t, { narrow, kid: (tr?.depth || 0) > 0, tree: tr }); return sigExtra ? `${base}|${typeof sigExtra === "function" ? sigExtra(t, tr) : sigExtra}` : base; },
+    (t) => { const tr = trees.get(t.id), kid = (tr?.depth || 0) > 0; return render ? render(t, tr, { narrow, kid }) : summaryRow(summaryOf(t), { narrow, kid, tree: tr }); },
+    after, end);
+  return trees;
+}
+
+function createAgentFields(opts = {}) {
+  const providers = opts.providers || (opts.allowEmpty ? [["", "No agent · a terminal"], ...AGENT_PROVIDERS] : AGENT_PROVIDERS);
+  const init = opts.initial || {}, keep = opts.keep || {};
+  const liveSet = opts.live !== false && typeof liveModelMenus !== "undefined" ? liveModelMenus : null;
+  let disposed = false;
+
+  if (opts.lastUsed) {
+    const LAST = "\u0001last", provider = choose("Agent", providers, opts.providerTip || "Whose starting settings to set.");
+    provider.value = init.provider && providers.some(([v]) => v === init.provider) ? init.provider : providers[0][0];
+    const boxes = {
+      model: choose("Model", [], "The model a new task starts on."), effort: choose("Effort", [], "The effort a new task starts on."),
+      permission: choose("Permissions", [], "The permission a new task starts on. Until this agent has run a task, Last used is its most permissive one."),
+      place: choose("Opens in", [], "Where a new task opens."), account: choose("Account", [], "The account a new task runs on."),
+    };
+    let sig = "";
+    const sync = () => {
+      const p = provider.value, set = opts.getSet ? opts.getSet(p) : {};
+      const list = typeof listedModels === "function" ? listedModels(p)?.choices || [] : [];
+      const choices = list.length ? list : (typeof FALLBACK_MODEL_CHOICES !== "undefined" ? FALLBACK_MODEL_CHOICES[p] : null) || [];
+      const chosen = choices.find((c) => c.value === set.model), all = typeof agentRow === "function" ? agentRow(p)?.efforts : null;
+      const efforts = chosen && choices.some((c) => c.efforts?.length) ? chosen.efforts || [] : all?.length ? all : Object.keys(EFFORT_NAMES);
+      const panels = typeof panelPlaces === "function" ? panelPlaces(p).map(([v, l]) => [v, l.replace(/^Opens in /, "")]) : [];
+      const items = {
+        model: choices.map((c) => [c.value, c.label]),
+        effort: efforts.map((e) => [e, typeof effortName === "function" ? effortName(p, e) : EFFORT_NAMES[e] || e]),
+        permission: typeof permissionItems === "function" ? permissionItems(p) : [],
+        place: [["terminal", "This terminal"], ["held", "A terminal that keeps running"], ...panels],
+        account: typeof usageOn === "function" && usageOn() ? signInChoices(p) : [["", "This computer’s sign-in"], ...(state.accounts || []).filter((a) => a.provider === p).map((a) => [a.name, a.name])],
+      };
+      const now = JSON.stringify([p, set, items]);
+      if (now === sig) return;
+      sig = now;
+      for (const [k, box] of Object.entries(boxes)) {
+        const has = k in set, known = !has || items[k].some(([v]) => v === set[k]);
+        fillSelect(box, [[LAST, "Last used"], ...items[k], ...(known ? [] : [[set[k], set[k]]])]);
+        box.value = has ? set[k] : LAST;
+      }
+    };
+    for (const [k, box] of Object.entries(boxes)) box.addEventListener("change", () => {
+      const v = box.value === LAST ? undefined : box.value;
+      opts.onSet?.(provider.value, k, v); sync(); opts.onChange?.(k, v ?? "");
+    });
+    provider.addEventListener("change", () => { send("modelsWanted", { provider: provider.value }); opts.onProviderChange?.(provider.value); sync(); });
+    const handle = { sync };
+    liveSet?.add(handle);
+    const dispose = () => { if (!disposed) { disposed = true; liveSet?.delete(handle); } };
+    opts.dialog?.addEventListener("close", dispose, { once: true });
+    sync();
+    const fields = [field("Agent", provider), field("Model", boxes.model), field("Effort", boxes.effort), field("Permissions", boxes.permission), field("Opens in", boxes.place), field("Account", boxes.account)];
+    return { provider, ...boxes, modelPick: boxes.model, modelLine: null, modelList: null, permissionNote: null, accountRoom: null, accountNote: null, accountField: fields[5],
+      menu: handle, allowed: null, fields, sync, dispose, inCodexPanel: () => false,
+      values: () => Object.fromEntries([["provider", provider.value], ...Object.entries(boxes).map(([k, b]) => [k, b.value === LAST ? "" : b.value])]) };
+  }
+
+  const inc = { model: true, effort: true, permission: true, place: true, account: true, ...(opts.include || {}) };
+  const provider = choose("Agent", providers, opts.providerTip || "Choose which AI agent runs this task.");
+  provider.value = init.provider && providers.some(([v]) => v === init.provider) ? init.provider : (providers[0]?.[0] ?? "");
+  const model = inc.model ? el("input", { type: "text", cls: "cmp-model", placeholder: opts.modelPlaceholder || "Model ID", ariaLabel: "Model", title: opts.modelTip || "Type a model ID the agent understands.", value: init.model || "", attr: opts.datalistId ? { list: opts.datalistId } : undefined }) : null;
+  const modelList = opts.datalistId ? el("datalist", { id: opts.datalistId }) : null;
+  const effort = inc.effort ? choose("Effort", Object.entries(EFFORT_NAMES), opts.effortTip || "How hard the model thinks before answering.") : null;
+  if (effort && init.effort && typeof setSelect === "function") setSelect(effort, init.effort);
+  const permission = inc.permission ? choose("Permissions", typeof ANY_PERMISSIONS !== "undefined" ? ANY_PERMISSIONS : [], opts.permissionTip || "What the agent may do without asking, in that agent’s own words.") : null;
+  if (permission && init.permission && typeof setSelect === "function") setSelect(permission, init.permission);
+  const place = inc.place ? choose("Opens in", [["terminal", "This terminal"]], opts.placeTip || "Where the session opens.") : null;
+  const account = inc.account ? choose("Account", [["", "This computer’s sign-in"]], opts.accountTip || "Choose which logged-in account runs this task.") : null;
+  const [accountRoom, accountNote] = inc.account && opts.accountHints !== false && typeof signInHintEls === "function" ? signInHintEls() : [null, null];
+  const accountField = account ? field(opts.accountLabel ?? "Account", account, accountRoom, accountNote) : null;
+  const menu = model && effort && typeof modelMenu === "function" ? modelMenu(() => provider.value, model, effort, keep.effort || "", { keepFor: keep.provider || "", shown: opts.shown, ownDefault: opts.ownDefault, unset: opts.unset }) : null;
+  const allowed = permission && typeof permissionMenu === "function" ? permissionMenu(() => provider.value, () => (place ? place.value : "terminal"), permission, { keep: keep.permission || "", keepFor: keep.provider || "", unset: !!opts.unset?.permission }) : null;
+  if (menu) liveSet?.add(menu);
+  if (allowed) liveSet?.add(allowed);
+
+  const inCodexPanel = () => !!place && provider.value === "codex" && place.value === "panel" && typeof codexPanels === "function" && codexPanels();
+  const hideInCodex = opts.hideAccountInCodexPanel !== false;
+  const syncPlaceVis = () => { if (accountField && hideInCodex) accountField.hidden = inCodexPanel(); };
+  const fillPlaces = () => {
+    if (!place) return;
+    const was = place.value || init.place || "terminal";
+    const panels = typeof panelPlaces === "function" ? panelPlaces(provider.value).map(([v, l]) => [v, opts.placeLabelPrefix ? l : l.replace(/^Opens in /, "").replace(/^./, (c) => c.toUpperCase())]) : [];
+    if (!panels.length && keep.place === "panel" && provider.value === keep.provider && typeof panelName === "function") panels.push(["panel", panelName({ provider: keep.provider })]);
+    fillSelect(place, [["terminal", "This terminal"], ["held", "A terminal that keeps running"], ...panels]);
+    place.value = [...place.options].some((o) => o.value === was) ? was : "terminal";
+  };
+  const fillAccounts = (refill = true) => {
+    if (!account) return;
+    if (typeof usageOn === "function" && usageOn()) {
+      if (refill) { const was = account.value; fillSelect(account, PROVIDER_NAMES[provider.value] ? signInChoices(provider.value) : [["", "This computer’s sign-in"]]); account.value = [...account.options].some((o) => o.value === was) ? was : ""; }
+      if (accountRoom && accountNote && typeof paintSignInHints === "function") paintSignInHints(provider.value, account.value, accountRoom, accountNote);
+    } else if (refill) {
+      const was = account.value;
+      fillSelect(account, [["", "This computer’s sign-in"], ...(state.accounts || []).filter((a) => !provider.value || a.provider === provider.value).map((a) => [a.name, provider.value ? a.name : `${a.name} · ${PROVIDER_NAMES[a.provider] || a.provider}`])]);
+      account.value = [...account.options].some((o) => o.value === was) ? was : "";
+    }
+  };
+  const sync = () => { menu?.sync(); allowed?.sync(); fillPlaces(); fillAccounts(true); syncPlaceVis(); };
+  const agentPicked = (own = {}) => {
+    menu?.agentPicked(own);
+    if (permission && typeof setSelect === "function") setSelect(permission, own.permission);
+    fillAccounts(true);
+    if (account && own.account != null && [...account.options].some((o) => o.value === own.account)) account.value = own.account;
+    fillAccounts(false); fillPlaces();
+    if (place && own.place && [...place.options].some((o) => o.value === own.place)) place.value = own.place;
+    syncPlaceVis(); allowed?.agentPicked();
+  };
+  if (init.place && place) { fillPlaces(); if ([...place.options].some((o) => o.value === init.place)) place.value = init.place; }
+  if (init.account && account) { fillAccounts(true); if ([...account.options].some((o) => o.value === init.account)) account.value = init.account; }
+  sync();
+  if (opts.autoWire !== false) {
+    provider.addEventListener("change", () => { if (opts.onProviderChange) opts.onProviderChange(provider.value); else agentPicked({}); opts.onChange?.("provider", provider.value); });
+    place?.addEventListener("change", () => { syncPlaceVis(); allowed?.sync(); opts.onChange?.("place", place.value); });
+    account?.addEventListener("change", () => { fillAccounts(false); opts.onChange?.("account", account.value); });
+    model?.addEventListener("input", () => opts.onChange?.("model", model.value));
+    effort?.addEventListener("change", () => opts.onChange?.("effort", effort.value));
+    permission?.addEventListener("change", () => opts.onChange?.("permission", permission.value));
+  }
+  const dispose = () => { if (disposed) return; disposed = true; if (menu) liveSet?.delete(menu); if (allowed) liveSet?.delete(allowed); };
+  opts.dialog?.addEventListener("close", dispose, { once: true });
+  const fields = [
+    field("Agent", provider),
+    model ? field("Model", menu?.pick, model, modelList) : null,
+    effort ? field("Effort", effort) : null,
+    permission ? field("Permissions", permission, allowed?.note) : null,
+    place ? field("Opens in", place) : null,
+    accountField,
+  ].filter(Boolean);
+  return {
+    provider, model, modelPick: menu?.pick || null, modelLine: menu?.line || null, modelList,
+    effort, permission, permissionNote: allowed?.note || null, place, account, accountRoom, accountNote, accountField,
+    menu, allowed, fields, sync, agentPicked, fillPlaces, fillAccounts, inCodexPanel, dispose,
+    values: () => ({
+      provider: provider.value, model: model ? model.value.trim() : "", effort: effort ? effort.value : "",
+      permission: permission ? permission.value : "", place: place ? place.value : "",
+      account: account && !(hideInCodex && inCodexPanel()) ? account.value : "",
+    }),
+    setValues: (v = {}) => {
+      if (v.provider != null) provider.value = v.provider;
+      if (model && v.model != null) model.value = v.model;
+      if (effort && v.effort != null && typeof setSelect === "function") setSelect(effort, v.effort);
+      if (permission && v.permission != null && typeof setSelect === "function") setSelect(permission, v.permission);
+      fillPlaces(); if (place && v.place != null && [...place.options].some((o) => o.value === v.place)) place.value = v.place;
+      fillAccounts(true); if (account && v.account != null && [...account.options].some((o) => o.value === v.account)) account.value = v.account;
+      sync();
+    },
+  };
+}
+
+globalThis.EntomaticaUi = {
+  ICON_MARKUP, ICONS, ICON_NS, icon, STATUS_ORDER, STATUS_INFO, STATUS_TIPS, statusIcon, statusPill, columnOf, turnEnded,
+  AGENT_PROVIDERS, PROVIDER_NAMES, providerLabel, providerKey, sessionShort, EFFORT_NAMES, modelName, agentModel, agentLegend, agentTag,
+  chipEl, titledChips, countBadge, uiScale, shortAge, ageText, ageSpan, paintAges,
+  dress, iconButton, actionRow, newTaskBtn, emptyState, groupHead, filterChips, syncFilterChips,
+  summaryRoot, summaryTitle, liveAgo, paintLive, statusLineEl, saidRepeats, saidEl, summaryLine,
+  TREE_TONE_COUNT, TREE_MAX_DEPTH, treeGutter, treeOrigin, treeRootBadge, applyTreeAttrs,
+  summaryTile, summaryRow, summaryCells, withToggle, syncEmptyArchive, syncDoneToggle,
+  dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields,
+};
+if (typeof EntomaticaCore === "object" && EntomaticaCore) {
+  Object.assign(EntomaticaCore, { icon, iconButton, dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields });
 }

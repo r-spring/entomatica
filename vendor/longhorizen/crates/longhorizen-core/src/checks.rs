@@ -45,30 +45,19 @@ pub enum MotionRule {
     },
 }
 
+fn err(msg: impl Into<String>) -> CoreError { CoreError::InvalidCheck(msg.into()) }
+
 /// Checks that half-open intervals `[start, end)` within each group do not overlap and have positive duration.
 pub fn check_intervals(slots: &[(&str, Rational128, Rational128)]) -> Result<bool, CoreError> {
-    if slots.is_empty() {
-        return Err(CoreError::InvalidCheck(
-            "expected at least one interval slot".to_string(),
-        ));
+    if slots.is_empty() { return Err(err("expected at least one interval slot")); }
+    if slots.iter().any(|(g, _, _)| g.trim().is_empty()) {
+        return Err(err("blank interval group label"));
     }
-    let mut sorted: Vec<(&str, Rational128, Rational128)> = Vec::with_capacity(slots.len());
-    for &(group, start, end) in slots {
-        if group.trim().is_empty() {
-            return Err(CoreError::InvalidCheck(
-                "blank interval group label".to_string(),
-            ));
-        }
-        sorted.push((group, start, end));
-    }
+    let mut sorted = slots.to_vec();
     sorted.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-
-    let mut latest: BTreeMap<&str, Rational128> = BTreeMap::new();
-    let mut valid = true;
+    let (mut latest, mut valid) = (BTreeMap::new(), true);
     for (group, lo, hi) in sorted {
-        let ok_dur = hi > lo;
-        let ok_touch = latest.get(group).is_none_or(|prev| lo >= *prev);
-        valid &= ok_dur && ok_touch;
+        valid &= hi > lo && latest.get(group).is_none_or(|prev| lo >= *prev);
         latest.insert(group, hi);
     }
     Ok(valid)
@@ -79,40 +68,16 @@ pub fn check_balances(
     opening: &BTreeMap<String, Rational128>,
     changes: &[(&str, Rational128)],
 ) -> Result<bool, CoreError> {
-    if opening.is_empty() {
-        return Err(CoreError::InvalidCheck(
-            "missing starting balances".to_string(),
-        ));
-    }
-    if changes.is_empty() {
-        return Err(CoreError::InvalidCheck(
-            "expected at least one balance change".to_string(),
-        ));
-    }
-    let mut stock: BTreeMap<String, Rational128> = BTreeMap::new();
-    let mut valid = true;
-    for (k, v) in opening {
-        if k.trim().is_empty() {
-            return Err(CoreError::InvalidCheck("blank balance key".to_string()));
-        }
-        if *v < Rational128::ZERO {
-            valid = false;
-        }
-        stock.insert(k.clone(), *v);
-    }
+    if opening.is_empty() { return Err(err("missing starting balances")); }
+    if changes.is_empty() { return Err(err("expected at least one balance change")); }
+    if opening.keys().any(|k| k.trim().is_empty()) { return Err(err("blank balance key")); }
+    let mut stock = opening.clone();
+    let mut valid = stock.values().all(|&v| v >= Rational128::ZERO);
     for &(name, delta) in changes {
-        if name.trim().is_empty() {
-            return Err(CoreError::InvalidCheck("blank balance key".to_string()));
-        }
-        let current = stock
-            .get(name)
-            .copied()
-            .ok_or_else(|| CoreError::InvalidCheck(format!("unknown balance key '{name}'")))?;
-        let next = current.checked_add(delta)?;
-        if next < Rational128::ZERO {
-            valid = false;
-        }
-        stock.insert(name.to_string(), next);
+        if name.trim().is_empty() { return Err(err("blank balance key")); }
+        let slot = stock.get_mut(name).ok_or_else(|| err(format!("unknown balance key '{name}'")))?;
+        *slot = slot.checked_add(delta)?;
+        valid &= *slot >= Rational128::ZERO;
     }
     Ok(valid)
 }
@@ -127,91 +92,44 @@ pub fn check_hours(minute: i32, offset: i32, start: i32, end: i32) -> Result<boo
         || !(0..=1440).contains(&end)
         || start == end
     {
-        return Err(CoreError::InvalidCheck("unknown time window".to_string()));
+        return Err(err("unknown time window"));
     }
-    let loc = minute
-        .checked_add(offset)
-        .ok_or(CoreError::Overflow("check_hours"))?
-        .rem_euclid(1440);
-    Ok(if start < end {
-        loc >= start && loc < end
-    } else {
-        loc >= start || loc < end
-    })
+    let loc = minute.checked_add(offset).ok_or(CoreError::Overflow("check_hours"))?.rem_euclid(1440);
+    Ok(if start < end { loc >= start && loc < end } else { loc >= start || loc < end })
 }
 
 /// Computes exact rational position for `tick`, `belt`, or `brake` motion rules.
 pub fn check_position(rule: MotionRule) -> Result<Rational128, CoreError> {
     let half = Rational128::new(1, 2)?;
     match rule {
-        MotionRule::Tick {
-            initial,
-            velocity,
-            acceleration,
-            time,
-        } => {
+        MotionRule::Tick { initial, velocity, acceleration, time } => {
             let t = Rational128::from_int(i128::from(time));
-            let t_plus_1 = Rational128::from_int(i128::from(
-                time.checked_add(1)
-                    .ok_or(CoreError::Overflow("tick time+1"))?,
+            let t1 = Rational128::from_int(i128::from(
+                time.checked_add(1).ok_or(CoreError::Overflow("tick time+1"))?,
             ));
-            let vt = velocity.checked_mul(t)?;
-            let at = acceleration
-                .checked_mul(t)?
-                .checked_mul(t_plus_1)?
-                .checked_mul(half)?;
-            initial.checked_add(vt)?.checked_add(at)
+            let at = acceleration.checked_mul(t)?.checked_mul(t1)?.checked_mul(half)?;
+            initial.checked_add(velocity.checked_mul(t)?)?.checked_add(at)
         }
-        MotionRule::Belt {
-            initial,
-            velocity,
-            relative,
-            duration,
-            time,
-        } => {
+        MotionRule::Belt { initial, velocity, relative, duration, time } => {
             if time < Rational128::ZERO || duration < Rational128::ZERO {
-                return Err(CoreError::InvalidCheck(
-                    "negative elapsed time or duration".to_string(),
-                ));
+                return Err(err("negative elapsed time or duration"));
             }
-            let effective = if time < duration { time } else { duration };
-            let vt = velocity.checked_mul(time)?;
-            let rt = relative.checked_mul(effective)?;
-            initial.checked_add(vt)?.checked_add(rt)
+            initial
+                .checked_add(velocity.checked_mul(time)?)?
+                .checked_add(relative.checked_mul(time.min(duration))?)
         }
-        MotionRule::Brake {
-            initial,
-            velocity,
-            acceleration,
-            time,
-        } => {
-            if time < Rational128::ZERO
-                || velocity < Rational128::ZERO
-                || acceleration >= Rational128::ZERO
-            {
-                return Err(CoreError::InvalidCheck(
-                    "incompatible brake inputs".to_string(),
-                ));
+        MotionRule::Brake { initial, velocity, acceleration, time } => {
+            if time < Rational128::ZERO || velocity < Rational128::ZERO || acceleration >= Rational128::ZERO {
+                return Err(err("incompatible brake inputs"));
             }
-            let neg_v = Rational128::ZERO.checked_sub(velocity)?;
-            let stop_t = neg_v.checked_div(acceleration)?;
-            let t = if time < stop_t { time } else { stop_t };
-            let vt = velocity.checked_mul(t)?;
-            let at2 = acceleration
-                .checked_mul(t)?
-                .checked_mul(t)?
-                .checked_mul(half)?;
-            initial.checked_add(vt)?.checked_add(at2)
+            let t = time.min(Rational128::ZERO.checked_sub(velocity)?.checked_div(acceleration)?);
+            let at2 = acceleration.checked_mul(t)?.checked_mul(t)?.checked_mul(half)?;
+            initial.checked_add(velocity.checked_mul(t)?)?.checked_add(at2)
         }
     }
 }
 
 /// Computes remaining whole count (`total - excluded`), rejecting `excluded > total`.
 pub fn check_remaining(total: u64, excluded: u64) -> Result<u64, CoreError> {
-    if excluded > total {
-        return Err(CoreError::InvalidCheck(
-            "exclusions cannot exceed total".to_string(),
-        ));
-    }
-    Ok(total - excluded)
+    total.checked_sub(excluded).ok_or_else(|| err("exclusions cannot exceed total"))
 }

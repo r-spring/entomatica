@@ -2,41 +2,23 @@
 //! behaviour from `src/program.ts` (r-spring/entomatical `development/entomatica`
 //! at 1a7e7f0, GNU GPL version 3 by its LICENSE file); the code is new.
 use anyhow::{bail, ensure, Context, Result};
-use std::env;
-use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
+use std::{env, ffi::{OsStr, OsString}, path::{Path, PathBuf}, process::Command};
 
 fn is_program(path: &Path) -> bool {
-    let Ok(meta) = path.metadata() else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        meta.is_file()
-    }
+    let Ok(meta) = path.metadata() else { return false };
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; meta.is_file() && meta.permissions().mode() & 0o111 != 0 }
+    #[cfg(not(unix))] { meta.is_file() }
 }
 
 fn endings(name: &Path) -> Vec<OsString> {
     if cfg!(windows) && name.extension().is_none() {
         let listed = env::var_os("PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
-        return listed
-            .to_string_lossy()
-            .split(';')
-            .filter(|e| e.starts_with('.') && e.len() > 1)
-            .map(|e| OsString::from(e.to_ascii_lowercase()))
-            .collect();
+        return listed.to_string_lossy().split(';').filter(|e| e.starts_with('.') && e.len() > 1)
+            .map(|e| OsString::from(e.to_ascii_lowercase())).collect();
     }
     vec![OsString::new()]
 }
 
-/// The full path of a program the user named. A bare name is searched for on PATH only: the
-/// current folder and relative PATH entries are skipped, so a checkout cannot supply its own
-/// `claude` or `git`. A name with a folder in it is the user's own explicit choice.
 pub fn find(name: &OsStr) -> Result<PathBuf> {
     ensure!(!name.is_empty(), "Specify a program");
     let given = Path::new(name);
@@ -46,118 +28,60 @@ pub fn find(name: &OsStr) -> Result<PathBuf> {
         return Ok(full);
     }
     let endings = endings(given);
-    for folder in env::split_paths(&env::var_os("PATH").unwrap_or_default()) {
-        if !folder.is_absolute() {
-            continue;
-        }
+    for folder in env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|f| f.is_absolute()) {
         for ending in &endings {
-            let mut file = name.to_os_string();
-            file.push(ending);
+            let mut file = name.to_os_string(); file.push(ending);
             let full = folder.join(file);
-            if is_program(&full) {
-                return Ok(full);
-            }
+            if is_program(&full) { return Ok(full); }
         }
     }
-    bail!(
-        "{} was not found on PATH. Install it or give its full path",
-        given.display()
-    )
+    bail!("{} was not found on PATH. Install it or give its full path", given.display())
 }
 
-/// What to hand a terminal to run this program. A Windows batch file needs the command
-/// interpreter, which reads its own meaning into quotes and symbols, so only plain arguments go
-/// through it.
 pub fn line(program: &Path, args: &[String]) -> Result<(String, Vec<String>)> {
-    let text = |p: &Path| {
-        p.to_str()
-            .map(str::to_owned)
-            .with_context(|| format!("{} is not a name this command can pass on", p.display()))
-    };
-    let batch = cfg!(windows)
-        && program
-            .extension()
-            .and_then(OsStr::to_str)
-            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
-    if !batch {
-        return Ok((text(program)?, args.to_vec()));
-    }
+    let text = |p: &Path| p.to_str().map(str::to_owned).with_context(|| format!("{} is not a name this command can pass on", p.display()));
+    let batch = cfg!(windows) && program.extension().and_then(OsStr::to_str)
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if !batch { return Ok((text(program)?, args.to_vec())); }
     let plain = |s: &str| !s.is_empty() && !s.contains(|c: char| c.is_whitespace() || "\"%^&|<>!()".contains(c));
-    ensure!(
-        args.iter().all(|a| plain(a)),
-        "{} is a batch file, which cannot take these arguments safely. Name the program it starts, or use run",
-        program.display()
-    );
-    let shell = PathBuf::from(env::var_os("SystemRoot").context("SystemRoot is not set")?)
-        .join("System32")
-        .join("cmd.exe");
+    ensure!(args.iter().all(|a| plain(a)), "{} is a batch file, which cannot take these arguments safely. Name the program it starts, or use run", program.display());
+    let shell = PathBuf::from(env::var_os("SystemRoot").context("SystemRoot is not set")?).join("System32").join("cmd.exe");
     ensure!(shell.is_absolute() && is_program(&shell), "cmd.exe was not found");
-    let mut all = vec!["/d".to_owned(), "/c".to_owned(), text(program)?];
+    let mut all = vec!["/d".into(), "/c".into(), text(program)?];
     all.extend(args.iter().cloned());
     Ok((text(&shell)?, all))
 }
 
-/// Start a program without a console window on Windows, and as before elsewhere. Only for a
-/// program whose input and output are all this command's own: captured, piped or nothing. A
-/// program Windows starts for a command that has no console of its own (one an editor or a
-/// launcher runs, or a session's holder) is otherwise given a new console, and a new window on
-/// the user's desktop. A program given this has a console of its own, so output it was to write
-/// to the user's terminal would show nowhere.
-pub(crate) fn windowless(command: &mut std::process::Command) -> &mut std::process::Command {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+pub(crate) fn windowless(command: &mut Command) -> &mut Command {
+    #[cfg(windows)] { use std::os::windows::process::CommandExt; command.creation_flags(0x0800_0000); }
     command
 }
 
-/// Whether this process has a console of its own to show a program's output in. A process an
-/// editor or a launcher starts on Windows has none, and a program it starts must then be given
-/// `windowless`. Elsewhere there is no console window to make, so the answer is always yes.
 #[cfg_attr(unix, allow(dead_code))]
 pub(crate) fn has_console() -> bool {
     #[cfg(windows)]
     {
-        use std::ffi::c_void;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetConsoleWindow() -> *mut c_void;
-        }
-        // SAFETY: the call takes nothing and gives a plain value.
-        unsafe { !GetConsoleWindow().is_null() }
+        #[link(name = "kernel32")] extern "system" { fn GetConsoleWindow() -> *mut std::ffi::c_void; }
+        unsafe { !GetConsoleWindow().is_null() } // SAFETY: read-only syscall returning handle.
     }
-    #[cfg(not(windows))]
-    {
-        true
-    }
+    #[cfg(not(windows))] { true }
 }
 
-/// The process that started this one, by its number. None when it cannot be told.
 pub(crate) fn parent_id() -> Option<u32> {
-    above(1).first().map(|(process, _)| *process)
+    #[cfg(unix)] { Some(std::os::unix::process::parent_id()).filter(|&p| p > 0) }
+    #[cfg(not(unix))] { above(1).first().map(|(p, _)| *p) }
 }
 
-/// The processes above this one, the one that started it first, at most `most` of them: the number
-/// of each, and what it runs (on Windows its program's file name, on Linux its command line). On
-/// Windows from the system's list of processes, elsewhere from the kernel.
 pub(crate) fn above(most: usize) -> Vec<(u32, String)> {
+    if most == 0 { return Vec::new(); }
     #[cfg(unix)]
     {
-        let mut found: Vec<(u32, String)> = Vec::new();
-        let mut next = Some(std::os::unix::process::parent_id());
-        while let Some(process) = next.filter(|p| *p > 0 && found.len() < most) {
-            let runs = std::fs::read(format!("/proc/{process}/cmdline")).unwrap_or_default();
-            found.push((process, String::from_utf8_lossy(&runs).replace('\0', " ")));
-            #[cfg(target_os = "linux")]
-            {
-                next = stat(process as libc::pid_t).and_then(|(parent, _)| u32::try_from(parent).ok());
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                next = None;
-            }
+        let (mut found, mut next): (Vec<(u32, String)>, _) = (Vec::new(), Some(std::os::unix::process::parent_id()));
+        while let Some(pid) = next.filter(|&p| p > 0 && found.len() < most && !found.iter().any(|&(s, _)| s == p)) {
+            let runs = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            found.push((pid, String::from_utf8_lossy(&runs).replace('\0', " ")));
+            #[cfg(target_os = "linux")] { next = stat(pid as libc::pid_t).and_then(|(_, ppid, _)| u32::try_from(ppid).ok()); }
+            #[cfg(not(target_os = "linux"))] { next = None; }
         }
         found
     }
@@ -165,18 +89,7 @@ pub(crate) fn above(most: usize) -> Vec<(u32, String)> {
     {
         use std::ffi::c_void;
         #[repr(C)]
-        struct Entry {
-            size: u32,
-            usage: u32,
-            process: u32,
-            heap: usize,
-            module: u32,
-            threads: u32,
-            parent: u32,
-            priority: i32,
-            flags: u32,
-            exe: [u16; 260],
-        }
+        struct Entry { size: u32, usage: u32, process: u32, heap: usize, module: u32, threads: u32, parent: u32, priority: i32, flags: u32, exe: [u16; 260] }
         #[link(name = "kernel32")]
         extern "system" {
             fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> *mut c_void;
@@ -184,191 +97,107 @@ pub(crate) fn above(most: usize) -> Vec<(u32, String)> {
             fn Process32NextW(snapshot: *mut c_void, entry: *mut Entry) -> i32;
             fn CloseHandle(handle: *mut c_void) -> i32;
         }
-        const PROCESSES: u32 = 0x2;
-        let mut all = std::collections::HashMap::new();
-        // SAFETY: the entry is the size the calls are told it is, and the snapshot is closed once.
+        let (me, mut all, mut direct_parent) = (std::process::id(), std::collections::HashMap::new(), None);
+        // SAFETY: `entry.size` matches `Entry`, and `snap` is closed once before returning.
         unsafe {
-            let snapshot = CreateToolhelp32Snapshot(PROCESSES, 0);
-            if snapshot.is_null() || snapshot as isize == -1 {
-                return Vec::new();
-            }
+            let snap = CreateToolhelp32Snapshot(0x2, 0);
+            if snap.is_null() || snap as isize == -1 { return Vec::new(); }
             let mut entry: Entry = std::mem::zeroed();
             entry.size = size_of::<Entry>() as u32;
-            let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+            let mut more = Process32FirstW(snap, &mut entry) != 0;
             while more {
-                let end = entry.exe.iter().position(|c| *c == 0).unwrap_or(entry.exe.len());
-                all.insert(entry.process, (entry.parent, String::from_utf16_lossy(&entry.exe[..end])));
-                more = Process32NextW(snapshot, &mut entry) != 0;
+                if most == 1 {
+                    if entry.process == me { direct_parent = Some(entry.parent); break; }
+                } else {
+                    let end = entry.exe.iter().position(|&c| c == 0).unwrap_or(entry.exe.len());
+                    all.insert(entry.process, (entry.parent, String::from_utf16_lossy(&entry.exe[..end])));
+                }
+                more = Process32NextW(snap, &mut entry) != 0;
             }
-            CloseHandle(snapshot);
+            CloseHandle(snap);
         }
-        let mut found: Vec<(u32, String)> = Vec::new();
-        let mut next = all.get(&std::process::id()).map(|(parent, _)| *parent);
-        while let Some(process) = next.filter(|_| found.len() < most) {
-            let (parent, runs) = all.get(&process).cloned().unzip();
-            found.push((process, runs.unwrap_or_default()));
+        if most == 1 { return direct_parent.filter(|&p| p > 0).map_or_else(Vec::new, |p| vec![(p, String::new())]); }
+        let (mut found, mut next): (Vec<(u32, String)>, _) = (Vec::new(), all.get(&me).map(|&(p, _)| p));
+        while let Some(pid) = next.filter(|&p| p > 0 && found.len() < most && !found.iter().any(|&(s, _)| s == p)) {
+            let (parent, runs) = all.get(&pid).cloned().unzip();
+            found.push((pid, runs.unwrap_or_default()));
             next = parent;
         }
         found
     }
 }
 
-/// End a program and what it started. On Windows that is the program's tree. Elsewhere it is the
-/// program's process group, when `group` says the program was started as the leader of its own.
 pub(crate) fn end_tree(child: &mut std::process::Child, group: bool) {
     #[cfg(windows)]
     {
-        use std::process::{Command, Stdio};
         let _ = group;
-        let system = env::var_os("SystemRoot").map(|root| PathBuf::from(root).join("System32").join("taskkill.exe"));
-        let taskkill = system.filter(|p| p.is_absolute() && is_program(p)).or_else(|| find(OsStr::new("taskkill")).ok());
-        if let Some(taskkill) = taskkill {
-            let _ = windowless(&mut Command::new(taskkill))
-                .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        let sys = env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("taskkill.exe"));
+        if let Some(tk) = sys.filter(|p| p.is_absolute() && is_program(p)).or_else(|| find(OsStr::new("taskkill")).ok()) {
+            let _ = windowless(&mut Command::new(tk)).args(["/PID", &child.id().to_string(), "/T", "/F"])
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
         }
     }
     #[cfg(unix)]
     if group {
-        if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-            // SAFETY: kill only sends a signal; a negative id names the program's own group.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-        }
+        if let Ok(pid) = libc::pid_t::try_from(child.id()) { unsafe { libc::kill(-pid, libc::SIGKILL); } } // SAFETY: negative PID targets process group.
     }
     let _ = child.kill();
 }
 
-/// End a program that runs in the foreground of a terminal, or for an editor's panel, and
-/// everything it started, and wait for it. Returns its exit code, if it had one.
-///
-/// Elsewhere than Windows the program and what it started are asked to end with a hang-up, as a
-/// closing terminal asks them, and whatever is left after `patience` is killed. On Linux what
-/// it started is found by its parent in `/proc`, and a process is signalled only while it is the
-/// one that was found (the same number and the same start time); elsewhere only the program.
-///
-/// Windows has no request a program sharing this command's console can be sent without this
-/// command getting it too. So the program is given `patience` to end by itself, which it does
-/// when the system has already asked it (a closing console), and then its tree is ended at once,
-/// as a held session's is.
 pub(crate) fn end_patiently(child: &mut std::process::Child, patience: std::time::Duration) -> Option<i32> {
-    use std::time::Instant;
-    let gone = |child: &mut std::process::Child| matches!(child.try_wait(), Ok(Some(_)));
+    use std::time::{Duration, Instant};
+    let gone = |c: &mut std::process::Child| matches!(c.try_wait(), Ok(Some(_)));
+    let deadline = Instant::now() + patience;
     #[cfg(unix)]
     {
-        let family = family(child.id());
-        // SAFETY: kill only sends a signal, to the program itself or to a process it started
-        // that is still the one that was found.
-        unsafe {
-            if !gone(child) {
-                libc::kill(child.id() as libc::pid_t, libc::SIGHUP);
-            }
-            for &(pid, start) in &family {
-                if started_at(pid) == Some(start) {
-                    libc::kill(pid, libc::SIGHUP);
-                }
-            }
+        let sig = |list: &[(libc::pid_t, u64)], s: libc::c_int| {
+            for &(pid, start) in list { if started_at(pid) == Some(start) { unsafe { libc::kill(pid, s); } } } // SAFETY: verified live PID + start time.
+        };
+        let mut fam = family(child.id());
+        if !gone(child) { unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP); } } // SAFETY: live child PID.
+        sig(&fam, libc::SIGHUP);
+        while Instant::now() < deadline && !(gone(child) && fam.iter().all(|&(p, s)| started_at(p) != Some(s))) {
+            std::thread::sleep(Duration::from_millis(50));
         }
-        let deadline = Instant::now() + patience;
-        while Instant::now() < deadline
-            && !(gone(child) && family.iter().all(|&(pid, start)| started_at(pid) != Some(start)))
-        {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        // What the program started since the first look is found again while it still runs.
-        let mut left = family;
-        if !gone(child) {
-            left.extend(self::family(child.id()));
-        }
-        for (pid, start) in left {
-            if started_at(pid) == Some(start) {
-                // SAFETY: as above.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                }
-            }
-        }
+        if !gone(child) { fam.extend(family(child.id())); }
+        sig(&fam, libc::SIGKILL);
     }
     #[cfg(windows)]
     {
-        let deadline = Instant::now() + patience;
-        while Instant::now() < deadline && !gone(child) {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        if !gone(child) {
-            end_tree(child, false);
-        }
+        while Instant::now() < deadline && !gone(child) { std::thread::sleep(Duration::from_millis(50)); }
+        if !gone(child) { end_tree(child, false); }
     }
-    if !gone(child) {
-        let _ = child.kill();
-    }
-    child.wait().ok().and_then(|status| status.code())
+    if !gone(child) { let _ = child.kill(); }
+    child.wait().ok().and_then(|s| s.code())
 }
 
-// The processes a program started, and what they started, each with its start time, from
-// `/proc`. Empty elsewhere.
 #[cfg(unix)]
 fn family(root: u32) -> Vec<(libc::pid_t, u64)> {
     let mut found = Vec::new();
     #[cfg(target_os = "linux")]
-    {
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return found;
-        };
-        let mut all: Vec<(libc::pid_t, libc::pid_t, u64)> = Vec::new();
-        for entry in entries.flatten() {
-            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<libc::pid_t>().ok()) else {
-                continue;
-            };
-            if let Some((parent, start)) = stat(pid) {
-                all.push((pid, parent, start));
-            }
-        }
-        let mut parents = vec![root as libc::pid_t];
-        while let Some(parent) = parents.pop() {
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        let all: Vec<_> = entries.flatten().filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
+            .filter_map(|pid| stat(pid).map(|(_, ppid, start)| (pid, ppid, start))).collect();
+        let mut stack = vec![root as libc::pid_t];
+        while let Some(parent) = stack.pop() {
             for &(pid, of, start) in &all {
-                if of == parent && !found.iter().any(|&(known, _)| known == pid) {
-                    found.push((pid, start));
-                    parents.push(pid);
-                }
+                if of == parent && !found.iter().any(|&(k, _)| k == pid) { found.push((pid, start)); stack.push(pid); }
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = root;
+    #[cfg(not(target_os = "linux"))] let _ = root;
     found
 }
 
-// A process's parent and start time, from `/proc/PID/stat`. The name in it may hold spaces and
-// brackets, so the fields are counted from the last closing bracket.
 #[cfg(target_os = "linux")]
-fn stat(pid: libc::pid_t) -> Option<(libc::pid_t, u64)> {
+fn stat(pid: libc::pid_t) -> Option<(bool, libc::pid_t, u64)> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = &text[text.rfind(')')? + 1..];
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    // After the name: state (3), parent (4), ... start time (22).
-    Some((fields.get(1)?.parse().ok()?, fields.get(19)?.parse().ok()?))
+    let mut f = text[text.rfind(')')? + 1..].split_whitespace();
+    Some((f.next()? == "Z", f.next()?.parse().ok()?, f.nth(17)?.parse().ok()?))
 }
 
 #[cfg(unix)]
 fn started_at(pid: libc::pid_t) -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        // A process that has ended and not yet been reaped is no longer running anything.
-        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let state = text[text.rfind(')')? + 1..].split_whitespace().next()?;
-        if state == "Z" {
-            return None;
-        }
-        stat(pid).map(|(_, start)| start)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        None
-    }
+    #[cfg(target_os = "linux")] { stat(pid).filter(|&(z, _, _)| !z).map(|(_, _, s)| s) }
+    #[cfg(not(target_os = "linux"))] { let _ = pid; None }
 }

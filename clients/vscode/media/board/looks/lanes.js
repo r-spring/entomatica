@@ -1,202 +1,127 @@
-// Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
-// Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
-//   media/board/looks/lanes.js
-// Changed: the lanes keep their set widths, so dragging a lane wider is taken out, and the three names
-// below stand in for that part. Dragging a card up or down its lane is in arrange.js (arrangeTile,
-// saveLayout), and only changes the order shown. A tile's size is one choice in Controls,
-// not dragged. An empty lane says "No tasks here." in place of "No cards here.". A lane holds its order
-// while keyboard focus is in it as well as while the pointer is (holdLane), holds again at once after
-// you move a card in it, and the one lane of the narrow view holds too. There is no Freeze batch.
-const growLane = () => {}, laneShare = () => 0, lanesShared = () => false;
-// Entomatical board, Lanes look: status lanes (folded to rails when empty/collapsed), drawer card view, and popover composer.
-function lanesTile(t, tree) {
-  return arrangeTile(summaryTile(summaryOf(t), { tree }), t);
-}
-function syncLanesContent(container, afterNode, model, group) {
-  const cards = group.cards;
-  let noneEl = null;
-  if (!cards.length) {
-    noneEl = container._none || (container._none = el("p", { className: "none", textContent: "No cards here." }));
-    if (noneEl.parentNode !== container) container.append(noneEl);
-  } else if (container._none?.parentNode === container) container._none.remove();
-  const archEl = group.key === "done" ? cachedArchivedRuns(container, "_arch", "_archSig") : null;
-  if (archEl) {
-    if (archEl.parentNode !== container || container.lastChild !== archEl) container.append(archEl);
-  } else if (container._arch?.parentNode === container) container._arch.remove();
-  if (noneEl && archEl && noneEl.nextSibling !== archEl) container.insertBefore(noneEl, archEl);
-  const trees = localTreeLayout(cards, model.treeIndex);
-  reconcileKeyed(container, cards, (t) => t.id, (t) => {
-    const tr = trees.get(t.id);
-    return `${summarySig(t, { kid: (tr?.depth || 0) > 0, tree: tr })}|${boardUi.cardSize}`;
-  }, (t) => lanesTile(t, trees.get(t.id)), afterNode, noneEl || archEl || null);
-}
-
-function anchorLaneOrder(lockedIds, liveCards) {
-  if (!Array.isArray(lockedIds) || !liveCards.length) return { cards: liveCards, arrivals: 0, orderHeld: false };
-  const byId = new Map(liveCards.map((t) => [t.id, t])), kept = new Set(), cards = [];
-  for (const id of lockedIds) { const t = byId.get(id); if (t && !kept.has(t.id)) { kept.add(t.id); cards.push(t); } }
-  let arrivals = 0;
-  for (const t of liveCards) if (!kept.has(t.id)) { kept.add(t.id); cards.push(t); arrivals++; }
-  return { cards, arrivals, orderHeld: liveCards.some((t, i) => cards[i] !== t) };
-}
+// Entomatica board, Lanes look: status lanes (folded to rails when empty/collapsed), drawer card view, popover composer.
+// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
+// GNU GPL version 3 by its LICENSE file): media/board/looks/lanes.js
+// Changed: fixed lane widths, drag reorder via arrange.js, holdLane keeps order on hover/focus-visible,
+// uses shared syncSummaryList(), removed dead archive/grip/feature-settings shims.
 const laneAnchors = new Map();
-function clearLaneAnchor(key) { const entry = laneAnchors.get(key); if (entry) { if (entry.timer) clearTimeout(entry.timer); laneAnchors.delete(key); } }
-function clearAllLaneAnchors(but = "") { for (const key of [...laneAnchors.keys()]) if (key !== but) clearLaneAnchor(key); }
-// While the pointer is over a lane, or keyboard focus is in it, its cards keep their places: a task
-// that changes or arrives does not move the one you are reading. Released 350 ms after both leave.
-// A click on a tile focuses it without :focus-visible, so a card opened with the mouse does not hold
-// its lane for as long as the card is open.
+const anchorOf = (ids) => ({ ids, initialIds: new Set(ids), pending: false, timer: null });
+const clearLaneAnchor = (k) => { const e = laneAnchors.get(k); if (e) { clearTimeout(e.timer); laneAnchors.delete(k); } };
+const clearAllLaneAnchors = (but = "") => { for (const k of [...laneAnchors.keys()]) if (k !== but) clearLaneAnchor(k); };
+const resetScroll = (n) => { if (n) queueMicrotask(() => { n.scrollTop = n._scrollTop = 0; }); };
+
 function holdLane(sec, keyOf) {
   const hold = () => {
     const key = keyOf();
     if (!key || sec.classList.contains("arranging")) return;
     const prev = laneAnchors.get(key);
     if (prev?.timer) { clearTimeout(prev.timer); prev.timer = null; }
-    if (!prev) {
-      const ids = [...sec.querySelectorAll(":scope > .tile[data-id]")].map((n) => n.dataset.id).filter(Boolean);
-      if (ids.length) laneAnchors.set(key, { ids, initialIds: new Set(ids), pending: false, timer: null });
-    }
+    else if (!prev) { const ids = [...sec.querySelectorAll(":scope > .tile[data-id]")].map((n) => n.dataset.id).filter(Boolean); if (ids.length) laneAnchors.set(key, anchorOf(ids)); }
   };
   const release = () => {
-    const key = keyOf(), entry = key ? laneAnchors.get(key) : null;
-    if (!entry || sec.matches(":hover") || sec.querySelector(":focus-visible")) return;
-    if (entry.timer) clearTimeout(entry.timer);
-    entry.timer = setTimeout(() => { const wasPending = entry.pending; if (laneAnchors.get(key) === entry) laneAnchors.delete(key); if (wasPending) render(); }, 350);
+    const key = keyOf(), e = key ? laneAnchors.get(key) : null;
+    if (!e || sec.matches(":hover") || sec.querySelector(":focus-visible")) return;
+    clearTimeout(e.timer);
+    e.timer = setTimeout(() => { const p = e.pending; if (laneAnchors.get(key) === e) laneAnchors.delete(key); if (p) render(); }, 350);
   };
-  sec.addEventListener("pointerenter", hold);
-  sec.addEventListener("pointerleave", release);
+  sec.addEventListener("pointerenter", hold); sec.addEventListener("pointerleave", release);
   sec.addEventListener("focusin", (e) => { if (e.target?.matches?.(":focus-visible")) hold(); });
   sec.addEventListener("focusout", (e) => { if (!sec.contains(e.relatedTarget)) setTimeout(release); });
 }
-// The cards a lane draws: in the order it holds, if it holds one. A lane the pointer is over that
-// holds nothing (just after you moved a card in it) holds from now.
+
 function heldLane(key, sec, group) {
-  if (sec.classList.contains("arranging")) { clearLaneAnchor(key); return { group, pending: false, arrivals: 0 }; }
-  let entry = laneAnchors.get(key);
-  if (!entry && group.cards.length && sec.isConnected && sec.matches(":hover")) {
-    const ids = group.cards.map((t) => t.id);
-    laneAnchors.set(key, entry = { ids, initialIds: new Set(ids), pending: false, timer: null });
-  }
-  if (!entry) return { group, pending: false, arrivals: 0 };
-  const res = anchorLaneOrder(entry.ids, group.cards);
-  const arrivals = entry.initialIds ? group.cards.filter((t) => !entry.initialIds.has(t.id)).length : res.arrivals;
-  entry.ids = res.cards.map((t) => t.id); entry.pending = res.orderHeld || arrivals > 0;
-  return { group: { ...group, cards: res.cards }, pending: entry.pending, arrivals };
+  if (sec.classList.contains("arranging")) { clearLaneAnchor(key); return group; }
+  let e = laneAnchors.get(key);
+  if (!e && group.cards.length && sec.isConnected && sec.matches(":hover")) laneAnchors.set(key, e = anchorOf(group.cards.map((t) => t.id)));
+  if (!e || !group.cards.length) return group;
+  const byId = new Map(group.cards.map((t) => [t.id, t])), kept = new Set(), cards = [];
+  for (const id of e.ids) { const t = byId.get(id); if (t && !kept.has(t.id)) { kept.add(t.id); cards.push(t); } }
+  for (const t of group.cards) if (!kept.has(t.id)) { kept.add(t.id); cards.push(t); }
+  e.ids = cards.map((t) => t.id); e.pending = group.cards.some((t, i) => cards[i] !== t || !e.initialIds.has(t.id));
+  return { ...group, cards };
 }
+
+function syncLanesContent(container, afterNode, model, group) {
+  let noneEl = null;
+  if (!group.cards.length) { noneEl = container._none || (container._none = el("p", { cls: "none", text: "No cards here." })); if (noneEl.parentNode !== container) container.append(noneEl); }
+  else if (container._none?.parentNode === container) container._none.remove();
+  syncSummaryList(container, model, group.cards, { sigExtra: boardUi.cardSize, after: afterNode, end: noneEl, render: (t, tr) => arrangeTile(summaryTile(summaryOf(t), { tree: tr }), t) });
+}
+
 function makeLanesColumn(key, foldBtn) {
-  const word = STATUS_INFO[key].word, badge = countBadge(0);
-  const head = withFeatureSettings(`order.${key}`, el("h2", { className: "col-h" }, statusIcon(key), el("span", { textContent: word }), badge, el("span", { className: "sp" }), foldBtn));
-  const sec = el("section", { className: `col ${STATUS_INFO[key].cls}`, ariaLabel: word, data: { lane: key } }, foldBtn ? edgeGrip("lane") : null, head);
-  holdLane(sec, () => key);
-  return { sec, head, badge };
+  const { word, cls } = STATUS_INFO[key], badge = countBadge(0);
+  const head = el("h2", { cls: "col-h" }, statusIcon(key), el("span", { text: word }), badge, el("span", { cls: "sp" }), foldBtn);
+  const sec = el("section", { cls: `col ${cls}`, ariaLabel: word, data: { lane: key } }, head);
+  holdLane(sec, () => key); return { sec, head, badge };
 }
-function syncLanesColumn(col, model, group) {
-  setText(col.badge, String(group.cards.length));
-  const held = heldLane(group.key, col.sec, group);
-  syncLanesContent(col.sec, col.head, model, held.group);
-}
-function makeLanesEmptyRail(key) {
-  const { word, cls } = STATUS_INFO[key];
-  return withFeatureSettings(`order.${key}`, el("div", { className: `rail ${cls}`, ariaLabel: `${word}, 0`, data: { lane: key }, attr: { role: "group" } }, statusIcon(key), el("span", { textContent: word }), countBadge(0)));
-}
-function lanesMoveTab(e) {
-  const at = STATUS_ORDER.indexOf(e.target?.closest?.(".ctr")?.dataset.tab);
-  if (at < 0) return;
-  const n = STATUS_ORDER.length, to = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: n - 1 }[e.key];
-  if (to === undefined) return;
-  e.preventDefault();
-  boardRoot.querySelector(`[data-focus-key="tab:${STATUS_ORDER[(to + n) % n]}"]`)?.focus();
-}
+const syncLanesColumn = (col, model, g) => { setText(col.badge, String(g.cards.length)); syncLanesContent(col.sec, col.head, model, heldLane(g.key, col.sec, g)); };
+
 function ensureLanesWide(slots) {
   if (slots.wideState) return slots.wideState;
-  const cols = el("div", { className: "cols" }), lanes = new Map();
-  for (const key of STATUS_ORDER) {
-    if (key === "done") continue;
-    const word = STATUS_INFO[key].word, foldBtn = attrs(iconButton(`Fold ${word}`, "right", () => setUi({ folded: [...new Set([...boardUi.folded, key])] })), { "aria-expanded": "true", "data-focus-key": `grp:${key}` });
-    foldBtn.title = `Collapse the ${word} column into a narrow strip to make more room.`;
-    const foldedBadge = countBadge(0);
-    const foldedRail = withFeatureSettings(`order.${key}`, el("button", { className: `rail ${STATUS_INFO[key].cls}`, ariaLabel: `Show ${word}`,
-      title: `Expand the ${word} column back into view.`,
-      data: { focusKey: `grp:${key}` }, attr: { "aria-expanded": "false" }, onclick: () => setUi({ folded: boardUi.folded.filter((k) => k !== key) }),
-    }, statusIcon(key), el("span", { textContent: word }), foldedBadge));
-    lanes.set(key, { ...makeLanesColumn(key, foldBtn), emptyRail: makeLanesEmptyRail(key), foldedRail, foldedBadge, filled: false });
+  const cols = el("div", { cls: "cols" }), lanes = new Map(), railBadge = countBadge(0);
+  const foldBtn = (lbl, title, key, fn) => Object.assign(attrs(iconButton(lbl, "right", fn), { "aria-expanded": "true", "data-focus-key": `grp:${key}` }), { title });
+  const railBtn = (cls, key, word, title, badge, onclick) => el("button", { cls, ariaLabel: `Show ${word}`, title, data: { focusKey: `grp:${key}` }, attr: { "aria-expanded": "false" }, onclick }, statusIcon(key), el("span", { text: word }), badge);
+  for (const key of STATUS_ORDER) if (key !== "done") {
+    const { word, cls } = STATUS_INFO[key], fb = countBadge(0);
+    lanes.set(key, {
+      ...makeLanesColumn(key, foldBtn(`Fold ${word}`, `Collapse the ${word} column into a narrow strip to make more room.`, key, () => setUi({ folded: [...new Set([...boardUi.folded, key])] }))),
+      emptyRail: el("div", { cls: `rail ${cls}`, ariaLabel: `${word}, 0`, data: { lane: key }, attr: { role: "group" } }, statusIcon(key), el("span", { text: word }), countBadge(0)),
+      foldedRail: railBtn(`rail ${cls}`, key, word, `Expand the ${word} column back into view.`, fb, () => setUi({ folded: boardUi.folded.filter((k) => k !== key) })),
+      foldedBadge: fb, filled: false,
+    });
   }
-  const doneFoldBtn = attrs(iconButton("Fold Done", "right", () => setUi({ doneOpen: false })), { "aria-expanded": "true", "data-focus-key": "grp:done" });
-  doneFoldBtn.title = "Collapse the Done column to save space.";
-  const doneCol = makeLanesColumn("done", doneFoldBtn);
-  const railBadge = countBadge(0);
-  const rail = withFeatureSettings("order.done", el("button", { className: "rail", ariaLabel: "Show Done", title: "Expand the Done column to view completed tasks.", data: { focusKey: "grp:done" }, attr: { "aria-expanded": "false" }, onclick: () => setUi({ doneOpen: true }) },
-    statusIcon("done"), el("span", { textContent: "Done" }), railBadge));
-  return (slots.wideState = { cols, lanes, doneCol, rail, railBadge });
+  return (slots.wideState = {
+    cols, lanes, railBadge,
+    doneCol: makeLanesColumn("done", foldBtn("Fold Done", "Collapse the Done column to save space.", "done", () => setUi({ doneOpen: false }))),
+    rail: railBtn("rail", "done", "Done", "Expand the Done column to view completed tasks.", railBadge, () => setUi({ doneOpen: true })),
+  });
 }
+
 function ensureLanesNarrow(slots) {
   if (slots.narrowState) return slots.narrowState;
-  const counters = withFeatureSettings("statusColors", el("div", { className: "counters", ariaLabel: "Lanes", attr: { role: "group" } })), tabs = new Map(), lanes = new Map();
-  for (const key of STATUS_ORDER) {
-    const word = STATUS_INFO[key].word, countEl = el("b", { textContent: "0" });
-    const btn = el("button", { className: `ctr ${STATUS_INFO[key].cls}`, id: `lanes-tab-${key}`, ariaLabel: `${word}, 0`,
-      title: `Show or focus the ${word} column. ${STATUS_TIPS[key] || ""}`.trim(),
-      data: { tab: key, focusKey: `tab:${key}` }, attr: { "aria-pressed": "false" }, onclick: () => setUi({ tab: boardUi.tab === key ? "" : key }),
-    }, countEl, el("span", { textContent: word }));
-    tabs.set(key, { btn, countEl, word }); counters.append(btn);
-    if (key !== "done") lanes.set(key, makeLanesColumn(key));
-  }
-  counters.onkeydown = lanesMoveTab;
-  // The one lane a tab shows holds its order as a lane does, under its own key.
-  const single = el("div", { className: "col" });
+  const tabs = new Map(), lanes = new Map(), single = el("div", { cls: "col" });
+  const counters = el("div", { cls: "counters", ariaLabel: "Lanes", attr: { role: "group" }, onkeydown: (e) => {
+    const at = STATUS_ORDER.indexOf(e.target?.closest?.(".ctr")?.dataset.tab), n = STATUS_ORDER.length;
+    const to = at < 0 ? undefined : { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: n - 1 }[e.key];
+    if (to !== undefined) { e.preventDefault(); boardRoot.querySelector(`[data-focus-key="tab:${STATUS_ORDER[(to + n) % n]}"]`)?.focus(); }
+  } }, STATUS_ORDER.map((key) => {
+    const { word, cls } = STATUS_INFO[key], countEl = el("b", { text: "0" });
+    const btn = el("button", { cls: `ctr ${cls}`, id: `lanes-tab-${key}`, ariaLabel: `${word}, 0`, title: `Show or focus the ${word} column. ${STATUS_TIPS[key] || ""}`.trim(), data: { tab: key, focusKey: `tab:${key}` }, attr: { "aria-pressed": "false" }, onclick: () => setUi({ tab: boardUi.tab === key ? "" : key }) }, countEl, el("span", { text: word }));
+    tabs.set(key, { btn, countEl, word }); if (key !== "done") lanes.set(key, makeLanesColumn(key)); return btn;
+  }));
   holdLane(single, () => (STATUS_ORDER.includes(boardUi.tab) ? "tab:" + boardUi.tab : ""));
-  return (slots.narrowState = { counters, tabs, lanes, stack: el("div", { className: "narrow-lanes" }), single, panel: el("div", { className: "narrow-panel", id: "lanes-panel" }), noneEl: el("p", { className: "none", textContent: "No cards here." }) });
+  return (slots.narrowState = { counters, tabs, lanes, stack: el("div", { cls: "narrow-lanes" }), single, panel: el("div", { cls: "narrow-panel", id: "lanes-panel" }), noneEl: el("p", { cls: "none", text: "No cards here." }) });
 }
+
 function updateLanesBody(model, mode, slots) {
-  if (!model.tasks.length) {
-    clearAllLaneAnchors();
-    syncEmptyArchive(slots, model);
-    return;
-  }
-  if (model.none) {
-    clearAllLaneAnchors();
-    const noneEl = slots.noneMatchEl || (slots.noneMatchEl = el("p", { className: "none", textContent: "No cards match." }));
-    syncChildren(slots.body, [noneEl]);
-    return;
-  }
+  if (!model.tasks.length) { clearAllLaneAnchors(); syncEmptyArchive(slots, model); return; }
+  if (model.none) { clearAllLaneAnchors(); syncChildren(slots.body, [slots.noneMatchEl || (slots.noneMatchEl = el("p", { cls: "none", text: "No cards match." }))]); return; }
+  const openKeys = STATUS_ORDER.filter((k) => k !== "done");
   if (mode === "wide") {
     const w = ensureLanesWide(slots), colEls = [];
-    setCls(w.cols, `cols${boardUi.doneOpen ? " open" : ""}${lanesShared() ? " shared" : ""}`);
-    for (const key of STATUS_ORDER) {
-      if (key === "done") continue;
+    setCls(w.cols, `cols${boardUi.doneOpen ? " open" : ""}`);
+    for (const key of openKeys) {
       const g = model.byKey[key], col = w.lanes.get(key);
-      if (!g.cards.length) { clearLaneAnchor(key); if (col.filled) { syncLanesContent(col.sec, col.head, model, g); col.filled = false; } colEls.push(col.emptyRail); continue; }
-      if (boardUi.folded.includes(key)) { clearLaneAnchor(key); setText(col.foldedBadge, String(g.cards.length)); colEls.push(col.foldedRail); continue; }
-      col.filled = true; syncLanesColumn(col, model, g); growLane(col.sec, laneShare(key)); colEls.push(col.sec);
+      if (!g.cards.length) { clearLaneAnchor(key); if (col.filled) { syncLanesContent(col.sec, col.head, model, g); col.filled = false; } colEls.push(col.emptyRail); }
+      else if (boardUi.folded.includes(key)) { clearLaneAnchor(key); setText(col.foldedBadge, String(g.cards.length)); colEls.push(col.foldedRail); }
+      else { col.filled = true; syncLanesColumn(col, model, g); colEls.push(col.sec); }
     }
     const done = model.byKey.done;
-    if (boardUi.doneOpen) { syncLanesColumn(w.doneCol, model, done); growLane(w.doneCol.sec, laneShare("done")); colEls.push(w.doneCol.sec); }
+    if (boardUi.doneOpen) { syncLanesColumn(w.doneCol, model, done); colEls.push(w.doneCol.sec); }
     else { clearLaneAnchor("done"); setText(w.railBadge, String(done.cards.length)); colEls.push(w.rail); }
-    if (colEls.some((lane) => lane.matches(".col:is(.s-running, .s-review)"))) {
-      const firstOpen = colEls.findIndex((lane) => lane.classList.contains("col")), before = colEls.slice(0, firstOpen), after = colEls.slice(firstOpen);
-      syncChildren(w.cols, [...before, ...after.filter((l) => l.classList.contains("col")), ...after.filter((l) => l.classList.contains("rail"))]);
-    } else syncChildren(w.cols, colEls);
-    syncChildren(slots.body, [w.cols]);
-    return;
+    const ordered = colEls.some((l) => l.matches(".col:is(.s-running, .s-review)"))
+      ? (() => { const i = colEls.findIndex((l) => l.classList.contains("col")), rest = colEls.slice(i); return [...colEls.slice(0, i), ...rest.filter((l) => l.classList.contains("col")), ...rest.filter((l) => l.classList.contains("rail"))]; })()
+      : colEls;
+    syncChildren(w.cols, ordered); syncChildren(slots.body, [w.cols]); return;
   }
   const n = ensureLanesNarrow(slots), tab = STATUS_ORDER.includes(boardUi.tab) ? boardUi.tab : "";
   for (const g of model.groups) {
-    const t = n.tabs.get(g.key), on = g.key === tab, countText = String(g.cards.length);
-    setText(t.countEl, countText);
-    if (t.btn.ariaLabel !== `${t.word}, ${countText}`) t.btn.ariaLabel = `${t.word}, ${countText}`;
-    setAttr(t.btn, "aria-pressed", String(on));
+    const t = n.tabs.get(g.key), c = String(g.cards.length);
+    setText(t.countEl, c); if (t.btn.ariaLabel !== `${t.word}, ${c}`) t.btn.ariaLabel = `${t.word}, ${c}`; setAttr(t.btn, "aria-pressed", String(g.key === tab));
   }
-  if (tab) { clearAllLaneAnchors("tab:" + tab); syncLanesContent(n.single, null, model, heldLane("tab:" + tab, n.single, model.byKey[tab]).group); syncChildren(n.panel, [n.single]); }
+  if (tab) { clearAllLaneAnchors("tab:" + tab); syncLanesContent(n.single, null, model, heldLane("tab:" + tab, n.single, model.byKey[tab])); syncChildren(n.panel, [n.single]); }
   else {
-    clearLaneAnchor("done");
-    for (const key of [...laneAnchors.keys()]) if (key.startsWith("tab:")) clearLaneAnchor(key);
-    const colEls = [];
-    for (const key of STATUS_ORDER) {
-      if (key === "done") continue;
-      const g = model.byKey[key];
-      if (!g.cards.length) { clearLaneAnchor(key); continue; }
-      const col = n.lanes.get(key); syncLanesColumn(col, model, g); colEls.push(col.sec);
-    }
+    clearLaneAnchor("done"); for (const k of [...laneAnchors.keys()]) if (k.startsWith("tab:")) clearLaneAnchor(k);
+    const colEls = openKeys.map((k) => { const g = model.byKey[k]; if (!g.cards.length) { clearLaneAnchor(k); return null; } const c = n.lanes.get(k); syncLanesColumn(c, model, g); return c.sec; }).filter(Boolean);
     syncChildren(n.stack, colEls.length ? colEls : [n.noneEl]); syncChildren(n.panel, [n.stack]);
   }
   syncChildren(slots.body, [n.counters, n.panel]);
@@ -205,32 +130,19 @@ function updateLanesBody(model, mode, slots) {
 registerLook("lanes", {
   mount(root, mode) {
     clearAllLaneAnchors();
-    const wide = mode === "wide", body = el("div", { className: "l-body" });
-    const main = el("div", { className: "scroll l-main", data: { scroll: "main" } }, el("div", { className: "ea-lanes-head" }, usageStrip), noticeBox, body);
-    const drawer = layerDrawer("Card", "drawer", !wide, () => closeCard());
-    if (wide) drawer.el.append(edgeGrip("card"));
-    const composer = layerPopover("New task", "cmp");
-    composer.classList.add("cmp-pop"); composer.removeAttribute("data-scroll");
-    composer.append(el("div", { className: "pop-body", data: { scroll: "cmp" } }, composerBox), edgeGrip("cmp-w"), edgeGrip("cmp-h"), edgeGrip("cmp-wh"));
-    root.append(main, drawer.el, composer);
+    const body = el("div", { cls: "l-body" }), drawer = layerDrawer("Card", "drawer", mode !== "wide", () => closeCard()), composer = layerPopover("New task", "cmp");
+    composer.classList.add("cmp-pop"); composer.removeAttribute("data-scroll"); composer.append(el("div", { cls: "pop-body", data: { scroll: "cmp" } }, composerBox));
+    root.append(el("div", { cls: "scroll l-main", data: { scroll: "main" } }, el("div", { cls: "ea-lanes-head" }, usageStrip), noticeBox, body), drawer.el, composer);
     return { body, drawer, composer };
   },
   update(model, mode, slots) {
     updateLanesBody(model, mode, slots);
-    const openId = model.open?.id ?? null;
-    const cardChanged = openId !== slots.lastOpenId;
-    slots.lastOpenId = openId;
-    const composeOpened = !!boardUi.compose && !slots.wasComposeOpen;
-    slots.wasComposeOpen = !!boardUi.compose;
+    const openId = model.open?.id ?? null, cardChanged = openId !== slots.lastOpenId, composeOpened = !!boardUi.compose && !slots.wasComposeOpen;
+    slots.lastOpenId = openId; slots.wasComposeOpen = !!boardUi.compose;
     memoCard(slots.drawer.body, model.open, {}, null, "closed");
     if (mode === "wide") sizeDrawer(slots.drawer.el);
-    showLayer(slots.drawer.el, !!model.open);
-    if (cardChanged) queueMicrotask(() => { slots.drawer.body.scrollTop = slots.drawer.body._scrollTop = 0; });
-    showLayer(slots.composer, boardUi.compose);
-    if (composeOpened) {
-      const popBody = slots.composer.querySelector(".pop-body");
-      if (popBody) queueMicrotask(() => { popBody.scrollTop = popBody._scrollTop = 0; });
-    }
+    showLayer(slots.drawer.el, !!model.open); if (cardChanged) resetScroll(slots.drawer.body);
+    showLayer(slots.composer, boardUi.compose); if (composeOpened) resetScroll(slots.composer.querySelector(".pop-body"));
     sizeComposer(slots.composer);
   },
   search: () => true, searchOnRequest: true, cardOverlay: () => true, toggleOpen: false,

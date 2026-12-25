@@ -1,777 +1,367 @@
 use crate::board::{local_dir, Board, Claim, Step, Task};
+use crate::hold::{Ready, Spec};
+use crate::util::{path as upath, proc as uproc};
+use crate::{attach, ending, home, program, provider, tty};
 use anyhow::{bail, ensure, Context, Result};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, IsTerminal};
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use crate::hold::{Ready, Spec};
-use crate::{attach, ending, home, program, provider, tty};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-// A canonical Windows path starts with \\?\. cmd.exe refuses that as a working directory and falls
-// back to the Windows folder, and other programs report a path their own project settings do not
-// recognise. Hand a program the ordinary drive path whenever it names the same folder.
-pub fn plain(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-            let drive = rest.as_bytes();
-            if drive.len() >= 3
-                && drive[0].is_ascii_alphabetic()
-                && drive[1] == b':'
-                && drive[2] == b'\\'
-                && rest.len() < 248
-            {
-                let short = PathBuf::from(rest);
-                if short.canonicalize().is_ok_and(|same| same == path) {
-                    return short;
-                }
-            }
-        }
+/// Hand a program the ordinary drive path whenever it names the same folder as a `\\?\` path.
+pub fn plain(path: &Path) -> PathBuf { upath::plain_path(path) }
+
+/// Scrubbed, windowless git runner that resolves `plain(cwd)` once instead of per call.
+pub(crate) struct Git { dir: PathBuf }
+impl Git {
+    pub(crate) fn new(cwd: &Path) -> Self { Self { dir: plain(cwd) } }
+    pub(crate) fn cmd(&self) -> Command { uproc::git_cmd(&self.dir) }
+    pub(crate) fn out(&self, args: &[&str]) -> Result<Output> { Ok(self.cmd().args(args).output()?) }
+    pub(crate) fn ok(&self, args: &[&str]) -> bool { self.cmd().args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) }
+    pub(crate) fn ask(&self, args: &[&str]) -> Option<String> {
+        let out = self.cmd().args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_owned())
     }
-    path.to_path_buf()
-}
-
-/// Git, run in a folder. Every use captures what it says or gives it nothing, so it never has a
-/// console window of its own.
-pub(crate) fn git(cwd: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    program::windowless(&mut cmd);
-    cmd.current_dir(plain(cwd));
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-    ] {
-        cmd.env_remove(key);
+    pub(crate) fn read(&self, args: &[&str]) -> Result<String> {
+        let out = self.out(args)?;
+        ensure!(out.status.success(), "Could not verify Git checkout in {}", self.dir.display());
+        Ok(String::from_utf8(out.stdout)?.trim_end_matches(['\r', '\n']).to_owned())
     }
-    cmd
 }
 
-pub(crate) fn read_git(cwd: &Path, args: &[&str]) -> Result<String> {
-    let result = git(cwd).args(args).output()?;
-    ensure!(
-        result.status.success(),
-        "Could not verify Git checkout in {}",
-        cwd.display()
-    );
-    Ok(String::from_utf8(result.stdout)?
-        .trim_end_matches(['\r', '\n'])
-        .to_string())
+pub(crate) fn git(cwd: &Path) -> Command { uproc::git_cmd(cwd) }
+pub(crate) fn read_git(cwd: &Path, args: &[&str]) -> Result<String> { Git::new(cwd).read(args) }
+pub(crate) fn branched(project: &Path, branch: &str) -> bool { Git::new(project).ok(&["rev-parse", "-q", "--verify", &format!("refs/heads/{branch}")]) }
+pub(crate) fn folder(project: &Path, id: u32) -> PathBuf { project.join(".entomatica").join("worktrees").join(id.to_string()) }
+pub(crate) const TRANSCRIPT_READER: &str = "transcript.reader";
+
+pub(crate) fn said(output: &Output) -> String {
+    let (a, b) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    match (a.trim(), b.trim()) { ("", s) | (s, "") => s.to_owned(), (x, y) => format!("{x}\n{y}") }
 }
 
-fn top(cwd: &Path) -> Result<PathBuf> {
-    Ok(PathBuf::from(read_git(cwd, &["rev-parse", "--show-toplevel"])?).canonicalize()?)
+/// Resolve the `.git` directory of a checkout root without spawning `git` when possible.
+pub(crate) fn git_dir_fast(cwd: &Path) -> Option<PathBuf> {
+    let dot = cwd.join(".git");
+    let meta = dot.symlink_metadata().ok()?;
+    if meta.is_dir() { Some(dot) }
+    else if meta.is_file() { fs::read_to_string(&dot).ok()?.trim_end_matches(['\r', '\n']).strip_prefix("gitdir: ").map(|t| cwd.join(t)) }
+    else { None }
 }
 
-fn common(cwd: &Path) -> Result<PathBuf> {
-    Ok(PathBuf::from(read_git(
-        cwd,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?)
-    .canonicalize()?)
+/// Is a merge, rebase, cherry-pick, or revert under way? Checks gitdir directly (0 subprocesses).
+pub(crate) fn midway(cwd: &Path) -> bool {
+    const HEADS: [&str; 4] = ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
+    git_dir_fast(cwd).or_else(|| Git::new(cwd).ask(&["rev-parse", "--absolute-git-dir"]).map(PathBuf::from))
+        .is_some_and(|dir| HEADS.iter().any(|name| dir.join(name).exists()))
 }
 
-/// Is there a branch of this name?
-pub(crate) fn branched(project: &Path, branch: &str) -> bool {
-    git(project)
-        .args(["rev-parse", "-q", "--verify", &format!("refs/heads/{branch}")])
-        .output()
-        .is_ok_and(|found| found.status.success())
+fn top(cwd: &Path) -> Result<PathBuf> { Ok(PathBuf::from(read_git(cwd, &["rev-parse", "--show-toplevel"])?).canonicalize()?) }
+fn common(cwd: &Path) -> Result<PathBuf> { Ok(PathBuf::from(read_git(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?).canonicalize()?) }
+
+pub(crate) fn remove_worktree(project: &Path, id: u32, force: bool) -> Result<Output> {
+    let (g, rel) = (Git::new(project), format!(".entomatica/worktrees/{id}"));
+    let out = if force { g.out(&["worktree", "remove", "--force", "--", &rel])? } else { g.out(&["worktree", "remove", "--", &rel])? };
+    if out.status.success() { let _ = g.out(&["worktree", "prune"]); }
+    Ok(out)
 }
 
-// Take away what a failed attempt to make a task's folder left behind, and only that: the folder,
-// which was not there before the attempt, and the branch if the attempt made it. A branch that was
-// there before is never removed.
-fn undo(project: &Path, worktree: &Path, path: &str, made: Option<&str>) {
-    let _ = git(project)
-        .args(["worktree", "remove", "--force", "--", path])
-        .output();
-    if worktree.symlink_metadata().is_ok() {
-        let _ = fs::remove_dir_all(worktree);
-    }
-    let _ = git(project).args(["worktree", "prune"]).output();
-    if let Some(branch) = made.filter(|branch| branched(project, branch)) {
-        let _ = git(project).args(["branch", "-D", "--", branch]).output();
-    }
+pub(crate) fn remove_worktree_and_branch(project: &Path, id: u32, branch: Option<&str>, force: bool) {
+    let (g, wt) = (Git::new(project), folder(project, id));
+    let _ = remove_worktree(project, id, force);
+    if force && wt.symlink_metadata().is_ok() { let _ = fs::remove_dir_all(&wt); }
+    let _ = g.out(&["worktree", "prune"]);
+    if let Some(b) = branch.filter(|b| branched(project, b)) { let _ = g.out(&["branch", if force { "-D" } else { "-d" }, "--", b]); }
 }
 
 pub fn checkout(project: &Path, claim: &Claim) -> Result<PathBuf> {
-    if !claim.isolated {
-        return Ok(project.to_path_buf());
-    }
-    ensure!(
-        top(project)? == project,
-        "Isolated tasks need a Git project root with an existing commit"
-    );
+    if !claim.isolated { return Ok(project.to_path_buf()); }
+    ensure!(top(project)? == project, "Isolated tasks need a Git project root with an existing commit");
     let parent = project.join(".entomatica").join("worktrees");
-    if !parent.try_exists()? {
-        fs::create_dir_all(&parent)?;
-    }
+    if !parent.try_exists()? { fs::create_dir_all(&parent)?; }
     local_dir(&parent)?;
-    let worktree = parent.join(claim.id.to_string());
-    let branch = format!("entomatica/{}", claim.id);
-    // A Finish that could not delete the whole folder leaves one git no longer knows. When the
-    // branch holds all of it, it goes, and the folder is made again from the branch below.
-    let cleared = claim.attempt > 1 && clear_leftover(project, claim.id, &branch)?;
-    if cleared || !worktree.try_exists()? {
-        let path = format!(".entomatica/worktrees/{}", claim.id);
-        // A task that has run before, whose folder was removed and whose branch was kept, goes on
-        // from that branch. A branch of this name that is there before the task's first start is
-        // somebody else's, and git refuses it below.
-        let before = branched(project, &branch);
-        let kept = claim.attempt > 1 && before;
-        let mut add = git(project);
-        add.args(["worktree", "add"]);
-        if kept {
-            add.args(["--", &path, &branch]);
+    let (worktree, branch) = (parent.join(claim.id.to_string()), format!("entomatica/{}", claim.id));
+    if (claim.attempt > 1 && clear_leftover(project, claim.id, &branch)?) || !worktree.try_exists()? {
+        let (path, before, g) = (format!(".entomatica/worktrees/{}", claim.id), branched(project, &branch), Git::new(project));
+        let added = if claim.attempt > 1 && before {
+            g.out(&["worktree", "add", "--", &path, &branch])?
         } else {
-            // A subtask starts from its parent's work when the parent has a branch of its own, and
-            // otherwise from where the project is.
-            let base = claim
-                .parent
-                .map(|parent| format!("entomatica/{parent}"))
-                .filter(|parent| branched(project, parent))
-                .unwrap_or_else(|| "HEAD".to_owned());
-            add.args(["-b", &branch, "--", &path, &base]);
-        }
-        // What git prints is kept off this command's own output, which a holder uses to say that
-        // it is ready.
-        let added = add.output()?;
+            let base = claim.parent.map(|p| format!("entomatica/{p}")).filter(|p| branched(project, p)).unwrap_or_else(|| "HEAD".to_owned());
+            g.out(&["worktree", "add", "-b", &branch, "--", &path, &base])?
+        };
         if !added.status.success() {
-            undo(project, &worktree, &path, (!before).then_some(branch.as_str()));
-            bail!(
-                "Git could not create the folder for {branch}. What the attempt left was removed{}. No fallback to the main checkout\n{}",
-                if before { ", and the branch that was already there is untouched" } else { "" },
-                String::from_utf8_lossy(&added.stderr).trim()
-            );
+            remove_worktree_and_branch(project, claim.id, (!before).then_some(branch.as_str()), true);
+            bail!("Git could not create the folder for {branch}. What the attempt left was removed{}. No fallback to the main checkout\n{}",
+                if before { ", and the branch that was already there is untouched" } else { "" }, String::from_utf8_lossy(&added.stderr).trim());
         }
     }
-    // Never reset, clean or silently reuse another project's checkout.
-    let worktree = attached(project, claim.id, &branch)?;
-    Ok(worktree)
+    attached(project, claim.id, &branch)
 }
 
-pub(crate) fn said(output: &std::process::Output) -> String {
-    let mut text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let more = String::from_utf8_lossy(&output.stderr);
-    if !more.trim().is_empty() {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(more.trim());
-    }
-    text
-}
-
-pub(crate) fn folder(project: &Path, id: u32) -> PathBuf {
-    project
-        .join(".entomatica")
-        .join("worktrees")
-        .join(id.to_string())
-}
-
-/// The fact a task keeps its transcript reader's place in, so that `show` reads only what a
-/// session appended since it last looked. Apart from `transcript.cursor`, which `detail` shows.
-pub(crate) const TRANSCRIPT_READER: &str = "transcript.reader";
-
-/// The transcript a task's session writes, and the kind of reader it needs (F13, F204, F211):
-/// the path its provider's own hook reported (`transcript.path`), or else, for a Claude task
-/// with a conversation, the one file Claude Code keeps it in, worked out from the folder it ran
-/// in. Nothing is listed or searched, and no other project's files are looked at.
 pub(crate) fn transcript(db: &Board, id: u32) -> Option<(crate::transcripts::ProviderKind, PathBuf)> {
     let (provider, conversation, account, isolated) = db.transcript_source(id).ok()??;
     let kind = crate::transcripts::ProviderKind::of(&provider)?;
-    if let Some(path) = db.fact(id, "transcript.path").ok().flatten() {
-        let path = path.trim();
-        if !path.is_empty() {
-            return Some((kind, PathBuf::from(path)));
-        }
-    }
-    if provider != "claude" || conversation.is_empty() {
-        return None;
-    }
-    let dir = home::claude_dir(&account)?;
+    if let Some(p) = db.fact(id, "transcript.path").ok().flatten().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) { return Some((kind, PathBuf::from(p))); }
+    if provider != "claude" || conversation.is_empty() { return None; }
     let cwd = plain(&if isolated { folder(&db.project, id) } else { db.project.clone() });
-    let path = crate::discover::claude_transcript_path(&dir, &cwd.to_string_lossy(), &conversation)?;
-    Some((kind, path))
+    Some((kind, crate::discover::claude_transcript_path(&home::claude_dir(&account)?, &cwd.to_string_lossy(), &conversation)?))
 }
 
-/// A start that failed, with what its program printed and how it exited (F217). When the words
-/// say the account cannot be billed, the task keeps a `billing` note, apart from usage limits.
-/// Returns the task's line when it did. A program that exited as usual is never read.
 pub(crate) fn start_failed(db: &Board, id: u32, output: &[u8], exit: Option<i32>) -> Result<Option<String>> {
-    let Some(line) = crate::limits::billing_at_start(output, exit) else {
-        return Ok(None);
-    };
+    let Some(line) = crate::limits::billing_at_start(output, exit) else { return Ok(None) };
     db.billing_at_start(id, &line)?;
     Ok(Some(line))
 }
 
-// An isolated task between sessions, with its branch. Work is brought in or thrown away only
-// when no program is still writing it.
 pub(crate) fn settled(db: &mut Board, id: u32) -> Result<String> {
     let task = db.task(id)?;
-    ensure!(
-        task.isolated,
-        "Task #{id} works in the project folder itself. It has no branch of its own"
-    );
-    ensure!(
-        !matches!(task.state.as_str(), "starting" | "running" | "interrupted"),
-        "Task #{id} is in a session. Wait for it to end"
-    );
+    ensure!(task.isolated, "Task #{id} works in the project folder itself. It has no branch of its own");
+    ensure!(!matches!(task.state.as_str(), "starting" | "running" | "interrupted"), "Task #{id} is in a session. Wait for it to end");
     Ok(format!("entomatica/{id}"))
 }
 
-// Does `worktree` have a valid `.git` link belonging to `project`'s repository?
 pub(crate) fn belongs_to_repo(project: &Path, worktree: &Path) -> Result<bool> {
-    if worktree.join(".git").symlink_metadata().is_err() {
-        return Ok(false);
-    }
-    Ok(top(worktree)? == worktree && common(worktree)? == common(project)?)
+    Ok(worktree.join(".git").symlink_metadata().is_ok() && top(worktree)? == worktree && common(worktree)? == common(project)?)
 }
 
-/// Has git let go of this folder? `git worktree remove` takes a folder's `.git` link and its own
-/// record of the worktree even when a program with a file open there keeps it from deleting the
-/// rest. What stays is a plain folder: no link, or one that names a record git no longer has.
 fn let_go(project: &Path, worktree: &Path) -> Result<bool> {
     let link = worktree.join(".git");
     match link.symlink_metadata() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
-        Err(error) => return Err(error.into()),
-        Ok(found) if !found.is_file() => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e.into()),
+        Ok(f) if !f.is_file() => return Ok(false),
         Ok(_) => {}
     }
     let text = fs::read_to_string(&link)?;
-    let Some(target) = text.trim_end_matches(['\r', '\n']).strip_prefix("gitdir: ") else {
-        return Ok(false);
-    };
-    let target = worktree.join(target);
-    if target.try_exists()? {
-        return Ok(false);
-    }
-    // Only a record of this repository counts. Another one may be on a drive that is away.
-    let Some(records) = target.parent().filter(|dir| dir.file_name() == Some(OsStr::new("worktrees"))) else {
-        return Ok(false);
-    };
+    let Some(target) = text.trim_end_matches(['\r', '\n']).strip_prefix("gitdir: ").map(|t| worktree.join(t)) else { return Ok(false) };
+    if target.try_exists()? { return Ok(false); }
+    let Some(records) = target.parent().filter(|d| d.file_name() == Some(OsStr::new("worktrees"))) else { return Ok(false) };
     let ours = common(project)?;
-    Ok(records
-        .parent()
-        .and_then(|dir| dir.canonicalize().ok())
-        .is_some_and(|dir| dir == ours))
+    Ok(records.parent().and_then(|d| d.canonicalize().ok()).is_some_and(|d| d == ours))
 }
 
-/// The files in a folder git has let go of that its branch does not hold as they are: changed
-/// ones, and new ones git does not ignore. The look is the one `git status` takes, through an
-/// index of its own, so neither the project's index nor the folder is changed.
-fn unsaved(project: &Path, worktree: &Path, branch: &str) -> Result<Vec<String>> {
-    let ours = common(project)?;
-    let place = scratch(&ours)?;
-    let index = place.0.join("index");
-    // Long paths are on because git otherwise passes over what is under one with a warning only.
-    let run = |args: &[&str], input: &[u8], may_fail: bool| -> Result<std::process::Output> {
-        let mut cmd = git(worktree);
-        cmd.args(["-c", "core.sparseCheckout=false", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"])
-            .args(["-c", "core.longpaths=true", "-c", "core.safecrlf=false"])
-            .args(args)
-            .env("GIT_DIR", plain(&ours))
-            .env("GIT_WORK_TREE", plain(worktree))
-            .env("GIT_INDEX_FILE", plain(&place.0).join("index"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        // Dropped at once, so that git sees the end of it. The paths are written before anything
-        // is read back: the one command given any prints nothing.
-        child.stdin.take().context("Git took no input")?.write_all(input)?;
-        let out = child.wait_with_output()?;
-        ensure!(
-            may_fail || out.status.success(),
-            "Git could not compare {} with {branch}\n{}",
-            plain(worktree).display(),
-            said(&out)
-        );
-        Ok(out)
-    };
-    run(&["read-tree", &format!("refs/heads/{branch}")], b"", false)?;
-    ensure!(index.is_file(), "Git made no index to compare {} with", plain(worktree).display());
-
-    let mut found = Vec::new();
-    // An ignore file that is gone already is read from the branch instead, which git does for an
-    // entry marked skip-worktree. Without it, build output would look like new work.
-    let mut gone = Vec::new();
-    for entry in run(&["ls-files", "--stage", "-z"], b"", false)?.stdout.split(|byte| *byte == 0) {
-        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
-            continue;
-        };
-        let name = &entry[tab + 1..];
-        let Ok(path) = std::str::from_utf8(name) else {
-            continue;
-        };
-        if entry.starts_with(b"160000 ") {
-            // Git does not look inside a submodule from here, so one with files in it is kept.
-            if fs::read_dir(worktree.join(path)).is_ok_and(|mut dir| dir.next().is_some()) {
-                found.push(path.to_owned());
-            }
-        } else if (path == ".gitignore" || path.ends_with("/.gitignore"))
-            && worktree.join(path).symlink_metadata().is_err()
-        {
-            gone.extend_from_slice(name);
-            gone.push(0);
-        }
-    }
-    if !gone.is_empty() {
-        run(&["update-index", "-z", "--skip-worktree", "--stdin"], &gone, false)?;
-    }
-    // It fails when a file differs, which is what the next command lists.
-    run(&["update-index", "-q", "--refresh"], b"", true)?;
-    for args in [
-        // A file the branch has and the folder does not is one git had deleted already.
-        &["diff-files", "--name-only", "--diff-filter=d", "-z"][..],
-        &["ls-files", "--others", "--exclude-standard", "-z"][..],
-    ] {
-        let out = run(args, b"", false)?;
-        // Git only warns about a folder or file it could not read, and what it did not read may
-        // be somebody's work.
-        ensure!(
-            out.stderr.is_empty(),
-            "Git could not read all of {}, so nothing more in it was deleted\n{}",
-            plain(worktree).display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-        found.extend(
-            out.stdout
-                .split(|byte| *byte == 0)
-                .filter(|name| !name.is_empty())
-                .map(|name| String::from_utf8_lossy(name).into_owned()),
-        );
-    }
-    Ok(found)
-}
-
-// A new folder inside the repository's own .git, removed when it is dropped.
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 struct Scratch(PathBuf);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+impl Drop for Scratch { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
 fn scratch(inside: &Path) -> Result<Scratch> {
-    let at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |at| at.as_nanos());
-    let dir = inside.join(format!("entomatica-compare-{}-{at}", std::process::id()));
+    let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = inside.join(format!("entomatica-compare-{}-{at}-{}", std::process::id(), SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed)));
     fs::create_dir(&dir)?;
     Ok(Scratch(dir))
 }
 
-/// Finish deleting a task's folder that git has let go of, when the task's branch holds everything
-/// in it. Files git ignores go with it, as they do with `git worktree remove`. Returns whether
-/// there was such a folder. One that holds anything else is left as it is, and the error names it.
-/// An empty folder may stay, when a program such as a shell is in it: git can use it again.
+fn unsaved(project: &Path, worktree: &Path, branch: &str) -> Result<Vec<String>> {
+    let ours = common(project)?;
+    let place = scratch(&ours)?;
+    let (g, plain_ours, plain_wt, plain_idx) = (Git::new(worktree), plain(&ours), plain(worktree), plain(&place.0).join("index"));
+    let run = |args: &[&str], input: &[u8], may_fail: bool| -> Result<Output> {
+        let mut child = g.cmd()
+            .args(["-c", "core.sparseCheckout=false", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.longpaths=true", "-c", "core.safecrlf=false"])
+            .args(args).env("GIT_DIR", &plain_ours).env("GIT_WORK_TREE", &plain_wt).env("GIT_INDEX_FILE", &plain_idx)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        child.stdin.take().context("Git took no input")?.write_all(input)?;
+        let out = child.wait_with_output()?;
+        ensure!(may_fail || out.status.success(), "Git could not compare {} with {branch}\n{}", plain_wt.display(), said(&out));
+        Ok(out)
+    };
+    run(&["read-tree", &format!("refs/heads/{branch}")], b"", false)?;
+    ensure!(place.0.join("index").is_file(), "Git made no index to compare {} with", plain_wt.display());
+    let (mut found, mut gone) = (Vec::new(), Vec::new());
+    for entry in run(&["ls-files", "--stage", "-z"], b"", false)?.stdout.split(|&b| b == 0) {
+        let Some(tab) = entry.iter().position(|&b| b == b'\t') else { continue };
+        let name = &entry[tab + 1..];
+        let Ok(path) = std::str::from_utf8(name) else { continue };
+        if entry.starts_with(b"160000 ") {
+            if fs::read_dir(worktree.join(path)).is_ok_and(|mut d| d.next().is_some()) { found.push(path.to_owned()); }
+        } else if (path == ".gitignore" || path.ends_with("/.gitignore")) && worktree.join(path).symlink_metadata().is_err() {
+            gone.extend_from_slice(name);
+            gone.push(0);
+        }
+    }
+    if !gone.is_empty() { run(&["update-index", "-z", "--skip-worktree", "--stdin"], &gone, false)?; }
+    run(&["update-index", "-q", "--refresh"], b"", true)?;
+    for args in [&["diff-files", "--name-only", "--diff-filter=d", "-z"][..], &["ls-files", "--others", "--exclude-standard", "-z"][..]] {
+        let out = run(args, b"", false)?;
+        ensure!(out.stderr.is_empty(), "Git could not read all of {}, so nothing more in it was deleted\n{}", plain_wt.display(), String::from_utf8_lossy(&out.stderr).trim());
+        found.extend(out.stdout.split(|&b| b == 0).filter(|n| !n.is_empty()).map(|n| String::from_utf8_lossy(n).into_owned()));
+    }
+    Ok(found)
+}
+
 pub(crate) fn clear_leftover(project: &Path, id: u32, branch: &str) -> Result<bool> {
     let worktree = folder(project, id);
-    if !worktree.try_exists()? {
-        return Ok(false);
-    }
+    if !worktree.try_exists()? { return Ok(false); }
     local_dir(&worktree)?;
-    if !let_go(project, &worktree)? || !branched(project, branch) {
-        return Ok(false);
-    }
-    let shown = plain(&worktree);
-    let kept = unsaved(project, &worktree, branch)?;
-    ensure!(
-        kept.is_empty(),
+    if !let_go(project, &worktree)? || !branched(project, branch) { return Ok(false); }
+    let (shown, kept) = (plain(&worktree), unsaved(project, &worktree, branch)?);
+    ensure!(kept.is_empty(),
         "Task #{id}'s folder is no longer a Git worktree, and it holds files that {branch} does not have: {}{}. They were left where they are. Move what you want to keep out of {}, delete that folder, then try again",
-        kept.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
-        if kept.len() > 5 { ", ..." } else { "" },
-        shown.display()
-    );
+        kept.iter().take(5).cloned().collect::<Vec<_>>().join(", "), if kept.len() > 5 { ", ..." } else { "" }, shown.display());
     let mut last = None;
     for wait in [0u64, 350, 800] {
-        std::thread::sleep(std::time::Duration::from_millis(wait));
+        if wait > 0 { std::thread::sleep(Duration::from_millis(wait)); }
         match fs::remove_dir_all(&worktree) {
-            Ok(()) => last = None,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => last = None,
-            Err(error) => last = Some(error),
-        }
-        if last.is_none() {
-            break;
+            Ok(()) => { last = None; break; }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => { last = None; break; }
+            Err(e) => last = Some(e),
         }
     }
-    let emptied = || fs::read_dir(&worktree).is_ok_and(|mut dir| dir.next().is_none());
-    if let Some(error) = last.filter(|_| !emptied()) {
-        bail!(
-            "Task #{id}'s leftover folder could not be deleted, because a program still has something in it open. Its work is safe in {branch}. Close what has {} open, then try again\n{error}",
-            shown.display()
-        );
+    if let Some(err) = last.filter(|_| !fs::read_dir(&worktree).is_ok_and(|mut d| d.next().is_none())) {
+        bail!("Task #{id}'s leftover folder could not be deleted, because a program still has something in it open. Its work is safe in {branch}. Close what has {} open, then try again\n{err}", shown.display());
     }
-    let _ = git(project).args(["worktree", "prune"]).output();
+    let _ = Git::new(project).out(&["worktree", "prune"]);
     Ok(true)
 }
 
 fn dirty_summary(worktree: &Path) -> String {
-    let count = git(worktree)
-        .args(["status", "--porcelain"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|line| !line.is_empty())
-                .count()
-        })
-        .unwrap_or(0);
-    if count == 0 {
-        "working tree is clean".to_owned()
-    } else {
-        format!(
-            "{count} uncommitted change{}",
-            if count == 1 { "" } else { "s" }
-        )
+    match Git::new(worktree).ask(&["status", "--porcelain"]).map_or(0, |s| s.lines().filter(|l| !l.is_empty()).count()) {
+        0 => "working tree is clean".into(),
+        1 => "1 uncommitted change".into(),
+        n => format!("{n} uncommitted changes"),
     }
 }
 
-// The task's own folder, checked to be this project's and still on the task's branch.
 pub(crate) fn attached(project: &Path, id: u32, branch: &str) -> Result<PathBuf> {
     let worktree = folder(project, id);
     local_dir(&worktree)?;
     let shown = plain(&worktree);
-    ensure!(
-        worktree.join(".git").symlink_metadata().is_ok(),
-        "Task #{id}'s worktree folder ({}) is missing its .git link (not a valid Git worktree). Inspect any leftover files there, remove the folder, and run  git worktree prune",
-        shown.display()
-    );
-    ensure!(
-        top(&worktree)? == worktree && common(&worktree)? == common(project)?,
-        "Task #{id}'s folder ({}) does not belong to this Git repository. Inspect it before retrying",
-        shown.display()
-    );
-    let sym = git(&worktree)
-        .args(["symbolic-ref", "--short", "HEAD"])
-        .output()?;
-    if !sym.status.success() {
-        let sha = read_git(&worktree, &["rev-parse", "--short", "HEAD"])
-            .unwrap_or_else(|_| "unknown".to_owned());
-        bail!(
-            "Task #{id}'s worktree is in detached HEAD at {sha} instead of branch '{branch}' ({}). Switch it back with: git -C \"{}\" checkout {branch}",
-            dirty_summary(&worktree),
-            shown.display()
-        );
-    }
-    let actual = String::from_utf8_lossy(&sym.stdout)
-        .trim_end_matches(['\r', '\n'])
-        .to_owned();
-    ensure!(
-        actual == branch,
-        "Task #{id}'s worktree is checked out on branch '{actual}' instead of '{branch}' ({}). Switch it back with: git -C \"{}\" checkout {branch}",
-        dirty_summary(&worktree),
-        shown.display()
-    );
+    ensure!(worktree.join(".git").symlink_metadata().is_ok(), "Task #{id}'s worktree folder ({}) is missing its .git link (not a valid Git worktree). Inspect any leftover files there, remove the folder, and run  git worktree prune", shown.display());
+    ensure!(top(&worktree)? == worktree && common(&worktree)? == common(project)?, "Task #{id}'s folder ({}) does not belong to this Git repository. Inspect it before retrying", shown.display());
+    let g = Git::new(&worktree);
+    let Some(actual) = g.ask(&["symbolic-ref", "--short", "HEAD"]) else {
+        let sha = g.ask(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into());
+        bail!("Task #{id}'s worktree is in detached HEAD at {sha} instead of branch '{branch}' ({}). Switch it back with: git -C \"{}\" checkout {branch}", dirty_summary(&worktree), shown.display());
+    };
+    ensure!(actual == branch, "Task #{id}'s worktree is checked out on branch '{actual}' instead of '{branch}' ({}). Switch it back with: git -C \"{}\" checkout {branch}", dirty_summary(&worktree), shown.display());
     Ok(worktree)
 }
 
-/// Bring an isolated task's branch into the branch the project is on, with optional human review
-/// verdict/evidence for LongHoriZen capture. Nothing is committed for the user, nothing is pushed,
-/// and the task's folder and branch stay.
-pub fn merge_with_review(
-    db: &mut Board,
-    id: u32,
-    verdict: Option<&str>,
-    evidence: Option<&str>,
-) -> Result<()> {
+pub fn merge_with_review(db: &mut Board, id: u32, verdict: Option<&str>, evidence: Option<&str>) -> Result<()> {
     let branch = settled(db, id)?;
-    ensure!(
-        folder(&db.project, id).try_exists()?,
-        "Task #{id} has no folder. It has not been started, or it was discarded"
-    );
+    ensure!(folder(&db.project, id).try_exists()?, "Task #{id} has no folder. It has not been started, or it was discarded");
     let worktree = attached(&db.project, id, &branch)?;
     let loose = read_git(&worktree, &["status", "--porcelain"])?;
-    ensure!(
-        loose.is_empty(),
-        "Task #{id} has changes that are not committed, in {}. Commit or remove them there first.\n{loose}",
-        plain(&worktree).display()
-    );
-    let onto = read_git(&db.project, &["symbolic-ref", "--short", "HEAD"])
-        .context("The project folder is not on a branch")?;
-    let already_merging = git(&db.project)
-        .args(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
-        .output()?
-        .status
-        .success();
-    ensure!(
-        !already_merging,
-        "A merge is already under way in the project folder. Finish or abort it first"
-    );
-    let merged = git(&db.project)
-        .args(["merge", "--no-edit", &branch])
-        .output()?;
+    ensure!(loose.is_empty(), "Task #{id} has changes that are not committed, in {}. Commit or remove them there first.\n{loose}", plain(&worktree).display());
+    let g = Git::new(&db.project);
+    let onto = g.read(&["symbolic-ref", "--short", "HEAD"]).context("The project folder is not on a branch")?;
+    ensure!(!midway(&db.project), "A merge is already under way in the project folder. Finish or abort it first");
+    let merged = g.out(&["merge", "--no-edit", &branch])?;
     if !merged.status.success() {
-        // Leave the project as it was found.
-        let midway = git(&db.project)
-            .args(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
-            .output()?
-            .status
-            .success();
-        if midway {
-            git(&db.project).args(["merge", "--abort"]).output()?;
-        }
-        bail!(
-            "Git could not merge {branch} into {onto}. The project folder is as it was.\n{}",
-            said(&merged)
-        );
+        if midway(&db.project) { let _ = g.out(&["merge", "--abort"]); }
+        bail!("Git could not merge {branch} into {onto}. The project folder is as it was.\n{}", said(&merged));
     }
-    let head = read_git(&db.project, &["rev-parse", "--short", "HEAD"])?;
+    let head = g.read(&["rev-parse", "--short", "HEAD"])?;
     db.record(id, "merge", &format!("{branch} into {onto} at {head}"))?;
     crate::horizon::capture_outcome_warn(db, id, "merged", verdict, evidence, Some(&worktree));
     println!("Merged {branch} into {onto} at {head}. Nothing was pushed. The task's folder and branch are still there.");
     Ok(())
 }
 
-/// Remove an isolated task's folder and branch. Git refuses to lose work that is not committed or
-/// not merged, unless the user says to.
 #[cfg(test)]
-pub fn discard(db: &mut Board, id: u32, force: bool) -> Result<()> {
-    discard_with_review(db, id, force, None, None)
-}
+pub fn discard(db: &mut Board, id: u32, force: bool) -> Result<()> { discard_with_review(db, id, force, None, None) }
 
-/// Like [`discard`], with optional human review verdict/evidence for LongHoriZen capture.
-pub fn discard_with_review(
-    db: &mut Board,
-    id: u32,
-    force: bool,
-    verdict: Option<&str>,
-    evidence: Option<&str>,
-) -> Result<()> {
-    let branch = settled(db, id)?;
-    let pre_worktree = Some(folder(&db.project, id));
-    let cleared = clear_leftover(&db.project, id, &branch)?;
-    if !cleared && folder(&db.project, id).try_exists()? {
-        let worktree = if force {
-            let wt = folder(&db.project, id);
+pub fn discard_with_review(db: &mut Board, id: u32, force: bool, verdict: Option<&str>, evidence: Option<&str>) -> Result<()> {
+    let (branch, wt) = (settled(db, id)?, folder(&db.project, id));
+    if !clear_leftover(&db.project, id, &branch)? && wt.try_exists()? {
+        let checked = if force {
             local_dir(&wt)?;
-            ensure!(
-                belongs_to_repo(&db.project, &wt)?,
-                "Task #{id}'s folder ({}) is not a Git worktree of this repository. Inspect or remove it yourself",
-                plain(&wt).display()
-            );
-            wt
-        } else {
-            attached(&db.project, id, &branch)?
-        };
-        let mut remove = git(&db.project);
-        remove.args(["worktree", "remove"]);
-        if force {
-            remove.arg("--force");
-        }
-        let removed = remove
-            .arg("--")
-            .arg(format!(".entomatica/worktrees/{id}"))
-            .output()?;
-        ensure!(
-            removed.status.success(),
-            "Git kept the folder of task #{id}. Look at {}, or repeat with --force to lose what is not committed there.\n{}",
-            plain(&worktree).display(),
-            said(&removed)
-        );
-        let _ = git(&db.project).args(["worktree", "prune"]).output();
+            ensure!(belongs_to_repo(&db.project, &wt)?, "Task #{id}'s folder ({}) is not a Git worktree of this repository. Inspect or remove it yourself", plain(&wt).display());
+            wt.clone()
+        } else { attached(&db.project, id, &branch)? };
+        let removed = remove_worktree(&db.project, id, force)?;
+        ensure!(removed.status.success(), "Git kept the folder of task #{id}. Look at {}, or repeat with --force to lose what is not committed there.\n{}", plain(&checked).display(), said(&removed));
     }
-    let exists = git(&db.project)
-        .args(["rev-parse", "-q", "--verify", &format!("refs/heads/{branch}")])
-        .output()?
-        .status
-        .success();
-    if exists {
-        let deleted = git(&db.project)
-            .args(["branch", if force { "-D" } else { "-d" }, &branch])
-            .output()?;
+    if branched(&db.project, &branch) {
+        let deleted = Git::new(&db.project).out(&["branch", if force { "-D" } else { "-d" }, &branch])?;
         if !deleted.status.success() {
             db.record(id, "discard", "folder removed, branch kept")?;
-            bail!(
-                "The folder is removed. Git kept branch {branch}, which is not merged. Merge it, or repeat with --force to lose it.\n{}",
-                said(&deleted)
-            );
+            bail!("The folder is removed. Git kept branch {branch}, which is not merged. Merge it, or repeat with --force to lose it.\n{}", said(&deleted));
         }
     }
     db.record(id, "discard", &branch)?;
-    crate::horizon::capture_outcome_warn(
-        db,
-        id,
-        "discarded",
-        verdict,
-        evidence,
-        pre_worktree.as_deref(),
-    );
+    crate::horizon::capture_outcome_warn(db, id, "discarded", verdict, evidence, Some(wt.as_path()));
     println!("Removed the folder and branch of task #{id}.");
     Ok(())
 }
 
-/// What a foreground session runs.
-pub enum Program<'a> {
-    /// A program the user named on this command line.
-    Given(&'a OsStr, &'a [OsString]),
-    /// The task's own provider, prepared for the given attempt before the task was taken, so that a
-    /// task that cannot start is still queued.
-    Planned(provider::Plan, u32),
-}
+pub enum Program<'a> { Given(&'a OsStr, &'a [OsString]), Planned(provider::Plan, u32) }
 
 fn launch(db: &Board, claim: &Claim, program: Program) -> Result<(Child, Option<String>, Option<crate::heard::Plan>)> {
     let cwd = plain(&checkout(&db.project, claim)?);
     eprintln!("Task #{}   |   {}", claim.id, cwd.display());
-    let mut chosen = None;
-    let mut heard = None;
-    let mut command = match program {
-        // The user's current invocation supplies the program and arguments.
-        Program::Given(program, args) => {
-            let mut command = Command::new(program);
-            command
-                .args(args)
-                .envs(provider::identity(db, claim.id, claim.attempt));
-            command
-        }
-        // The task's own provider. Its program is one of a fixed few, found by its full path. The
-        // board supplies only the words it is told: prompt, model, effort, permission.
+    let (mut chosen, mut heard) = (None, None);
+    let mut cmd = match program {
+        Program::Given(prog, args) => { let mut c = Command::new(prog); c.args(args).envs(provider::identity(db, claim.id, claim.attempt)); c }
         Program::Planned(plan, attempt) => {
-            ensure!(
-                attempt == claim.attempt,
-                "Task #{} changed while it was starting. Nothing was started. Try again",
-                claim.id
-            );
-            if let Some(session) = &plan.session {
-                db.set_session(claim.id, session)?;
-            }
+            ensure!(attempt == claim.attempt, "Task #{} changed while it was starting. Nothing was started. Try again", claim.id);
+            if let Some(s) = &plan.session { db.set_session(claim.id, s)?; }
             chosen = plan.session;
-            // Before the program starts, for its start is when its record may begin.
             heard = crate::heard::Plan::new(db, claim.id, &plan.args, &cwd);
-            let mut command = Command::new(&plan.program);
-            command.args(&plan.args).envs(plan.env);
-            for name in plan.unset {
-                command.env_remove(name);
-            }
-            command
+            let mut c = Command::new(&plan.program);
+            c.args(&plan.args).envs(plan.env);
+            for name in plan.unset { c.env_remove(name); }
+            c
         }
     };
-    let child = command
-        .current_dir(cwd)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("Unable to start the requested program. Use its executable in your PATH")?;
+    let child = cmd.current_dir(cwd).stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit())
+        .spawn().context("Unable to start the requested program. Use its executable in your PATH")?;
     Ok((child, chosen, heard))
 }
 
-/// Before a start: a Claude conversation that closed before its first prompt was never saved, so
-/// it cannot be resumed, and a panel asked for it opens an empty one the board does not know.
-/// Forget it, so that this start opens a new one with the task's prompt. Only when the record
-/// shows that nothing was said in it and no Claude folder has its file. On any doubt it is kept.
 pub(crate) fn forget_unbegun(db: &mut Board, task: &Task) -> Result<bool> {
-    if task.provider != "claude" || task.session.is_empty() || !db.unspoken(task.id)? || saved(&task.session) {
-        return Ok(false);
-    }
+    if task.provider != "claude" || task.session.is_empty() || !db.unspoken(task.id)? || saved(&task.session) { return Ok(false); }
     db.forget_unbegun(task.id, &task.session)
 }
 
-// Whether any of the user's Claude folders has this conversation, under any project. A folder
-// that cannot be read counts as having it.
 fn saved(session: &str) -> bool {
-    let (Ok(user), Ok(_)) = (home::user(), home::accounts()) else {
-        return true;
-    };
+    let (Ok(user), Ok(_)) = (home::user(), home::accounts()) else { return true };
     let mut folders = vec![user.join(".claude")];
-    folders.extend(
-        crate::usage::sign_ins()
-            .into_iter()
-            .filter(|s| s.provider == "claude" && !s.dir.is_empty())
-            .map(|s| PathBuf::from(s.dir)),
-    );
-    folders.iter().any(|folder| {
-        let projects = match std::fs::read_dir(folder.join("projects")) {
-            Ok(projects) => projects,
-            Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
-        };
-        projects.into_iter().any(|project| match project {
-            Ok(project) => crate::discover::claude_transcript_in(&project.path(), session).is_none_or(|file| file.try_exists().unwrap_or(true)),
-            Err(_) => true,
-        })
+    folders.extend(crate::usage::sign_ins().into_iter().filter(|s| s.provider == "claude" && !s.dir.is_empty()).map(|s| PathBuf::from(s.dir)));
+    folders.iter().any(|folder| match fs::read_dir(folder.join("projects")) {
+        Ok(projects) => projects.into_iter().any(|p| p.map_or(true, |p| crate::discover::claude_transcript_in(&p.path(), session).is_none_or(|f| f.try_exists().unwrap_or(true)))),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
     })
 }
 
-/// Set a panel task aside for an editor to open. The provider's own extension starts the session.
-/// This command only issues the ticket and the one-time key that lets the panel's wrapper adopt it:
-/// `entomatica-claude` for Claude's panel, and for Antigravity's the `panel ID` owner that the
-/// editor window runs.
 pub fn ticket(db: &mut Board, id: u32) -> Result<u8> {
     let task = db.task(id)?;
-    ensure!(
-        matches!(task.provider.as_str(), "claude" | "codex" | "grok" | "antigravity"),
-        "Only Claude's, Codex's, Grok's and Antigravity's panels are connected so far. Open task #{id} in a terminal the command holds with  entomatica edit {id} --place held"
-    );
+    ensure!(matches!(task.provider.as_str(), "claude" | "codex" | "grok" | "antigravity"), "Only Claude's, Codex's, Grok's and Antigravity's panels are connected so far. Open task #{id} in a terminal the command holds with  entomatica edit {id} --place held");
     crate::codex_panel::one_sign_in(&task.provider, &task.place, &task.account)?;
     let key = crate::wire::secret()?;
     home::key_put(&key, db, id)?;
     forget_unbegun(db, &task)?;
     let (id, _) = db.issue(Some(id), &key)?;
-    let panel = match task.provider.as_str() {
-        "claude" => "Claude Code's",
-        "codex" => "Codex's",
-        "grok" => "Grok's",
-        _ => "Antigravity's",
-    };
-    println!(
-        "Task #{id} is waiting for an editor to open it in {panel} panel. If none does within two minutes it returns to Queued. To return it now:  entomatica requeue {id}"
-    );
+    let panel = match task.provider.as_str() { "claude" => "Claude Code's", "codex" => "Codex's", "grok" => "Grok's", _ => "Antigravity's" };
+    println!("Task #{id} is waiting for an editor to open it in {panel} panel. If none does within two minutes it returns to Queued. To return it now:  entomatica requeue {id}");
     Ok(0)
 }
 
+fn tell(line: &str) { let _ = writeln!(io::stderr(), "{line}"); }
+
 pub fn run(db: &mut Board, chosen: Option<u32>, program: Program) -> Result<u8> {
-    ensure!(
-        io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal(),
-        "Run agents in a visible interactive terminal. Redirected sessions are disabled"
-    );
-    ensure!(
-        !matches!(program, Program::Given(name, _) if name.is_empty()),
-        "Specify a program after --"
-    );
-    // Ctrl+C reaches the child through the foreground terminal. Keep its owner alive to record exit.
+    ensure!(io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal(), "Run agents in a visible interactive terminal. Redirected sessions are disabled");
+    ensure!(!matches!(program, Program::Given(name, _) if name.is_empty()), "Specify a program after --");
     ctrlc::set_handler(|| {}).context("Could not set up interactive terminal control")?;
-    // A terminal that closes is noticed, not obeyed at once, so that the end is recorded. Made
-    // before the claim, so that it is dropped after it: the lock goes before the system is told
-    // that the end is recorded.
     let _watch = ending::closing::watch();
     let claim = db.claim(chosen)?;
-    // A stop the user asks for is looked for in the board while the program runs.
-    if let Err(error) = db.listens(&claim, "terminal") {
-        tell(&format!("Task #{}: the board cannot be told that this terminal takes a stop. {error:#}", claim.id));
-    }
-    let planned = matches!(program, Program::Planned(..));
-    // How the terminal was set, to put back after a program that was ended could not.
-    let kept = tty::Kept::now();
+    if let Err(e) = db.listens(&claim, "terminal") { tell(&format!("Task #{}: the board cannot be told that this terminal takes a stop. {e:#}", claim.id)); }
+    let (planned, kept) = (matches!(program, Program::Planned(..)), tty::Kept::now());
     let (mut child, session, heard) = match launch(db, &claim, program) {
-        Ok(started) => started,
+        Ok(s) => s,
         Err(err) => {
-            db.finished(&claim, None)
-                .context("Start failed and the task needs manual resolution")?;
+            db.finished(&claim, None).context("Start failed and the task needs manual resolution")?;
             let _ = start_failed(db, claim.id, format!("{err:#}").as_bytes(), None);
             return Err(err);
         }
     };
-    if let Err(error) = db.running(&claim, child.id(), planned) {
-        // A busy store cannot be allowed to orphan an already started session.
-        tell(&format!("Could not display the PID. Keeping this terminal attached until exit. {error}"));
-    }
-    // A session that tells the board nothing itself is followed in its program's own record.
-    let follower = heard.map(|plan| plan.follow(&db.project, claim.id, claim.attempt));
-    let (code, end) = match ending::wait(db, &claim, &mut child, true) {
-        Ok(waited) => waited,
-        Err(e) => bail!("Cannot confirm that the program stopped. Inspect task #{} before resolving it. {e}", claim.id),
-    };
-    // The last of the program's own record is read while the board still has the session.
+    if let Err(e) = db.running(&claim, child.id(), planned) { tell(&format!("Could not display the PID. Keeping this terminal attached until exit. {e}")); }
+    let follower = heard.map(|p| p.follow(&db.project, claim.id, claim.attempt));
+    let (code, end) = ending::wait(db, &claim, &mut child, true)
+        .map_err(|e| anyhow::anyhow!("Cannot confirm that the program stopped. Inspect task #{} before resolving it. {e}", claim.id))?;
     drop(follower);
     match end {
         ending::End::Exited => db.finished(&claim, code)?,
@@ -780,146 +370,72 @@ pub fn run(db: &mut Board, chosen: Option<u32>, program: Program) -> Result<u8> 
             db.ended(&claim, code, Some("stopped: you asked with entomatica stop"))?;
         }
         ending::End::Closed => {
-            // Closing the terminal was the user's own act: a stop, not a failure.
             db.stopping_as(&claim, "its terminal was closed")?;
             let _ = db.stepped(claim.id, claim.attempt, &Step { text: ending::CLOSED.to_owned(), fold: None });
             db.ended(&claim, code, Some("closed: its terminal was closed"))?;
         }
     }
-    if let Some(session) = session {
-        db.forget_failed(claim.id, &session)?;
-    }
-    // The board says the session is over, so give the task up at once.
+    if let Some(session) = session { db.forget_failed(claim.id, &session)?; }
     let id = claim.id;
     drop(claim);
     match end {
-        // Nobody is left to read it.
         ending::End::Closed => {}
         ending::End::Asked => {
-            if let Some(kept) = kept {
-                kept.restore();
-            }
-            tell(&format!(
-                "Task #{id} was stopped: you asked with  entomatica stop. Its program and what it started were ended. It is in Review. No changes were committed or merged."
-            ));
+            if let Some(kept) = kept { kept.restore(); }
+            tell(&format!("Task #{id} was stopped: you asked with  entomatica stop. Its program and what it started were ended. It is in Review. No changes were committed or merged."));
         }
-        ending::End::Exited if code == Some(0) => {
-            tell(&format!("Task #{id} ready for review. No changes were committed or merged."));
-        }
+        ending::End::Exited if code == Some(0) => tell(&format!("Task #{id} ready for review. No changes were committed or merged.")),
         ending::End::Exited => {
-            let how = code.map_or_else(|| "with no exit code".to_owned(), |n| format!("with exit code {n}"));
+            let how = code.map_or_else(|| "with no exit code".into(), |n| format!("with exit code {n}"));
             tell(&format!("Task #{id} exited {how}. Use requeue to retry explicitly."));
         }
     }
     Ok(code.and_then(|n| u8::try_from(n).ok()).unwrap_or(1))
 }
 
-// A line for the terminal that is never a failure: the terminal may have closed.
-fn tell(line: &str) {
-    let _ = writeln!(io::stderr(), "{line}");
-}
-
-/// Start a task in a terminal that a separate holder process owns, then show it here. The session
-/// keeps running when this terminal or the editor closes. Come back with `attach`.
 pub fn start(db: &mut Board, mut spec: Spec, detach: bool) -> Result<u8> {
     let here = io::stdin().is_terminal() && io::stdout().is_terminal();
-    let (cols, rows) = tty::size().filter(|_| here).unwrap_or((120, 40));
-    (spec.cols, spec.rows) = (cols, rows);
-    let (shown, args) = program::line(Path::new(&spec.program), &spec.args)?;
-    (spec.program, spec.args) = (shown, args);
-    let asked = spec.id;
-
-    let log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(db.state_dir().join("holders.log"))?;
+    (spec.cols, spec.rows) = tty::size().filter(|_| here).unwrap_or((120, 40));
+    (spec.program, spec.args) = program::line(Path::new(&spec.program), &spec.args)?;
+    let (asked, proj) = (spec.id, plain(&db.project));
+    let log = fs::OpenOptions::new().create(true).append(true).open(db.state_dir().join("holders.log"))?;
     let mut holder = Command::new(std::env::current_exe()?);
-    holder
-        .arg("--project")
-        .arg(plain(&db.project))
-        .arg("__hold")
-        .current_dir(plain(&db.project))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(log);
+    holder.arg("--project").arg(&proj).arg("__hold").current_dir(&proj).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log);
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        // A console of its own, and none shared with this terminal: closing the terminal or
-        // pressing Ctrl+C here must not reach the holder. The console has no window, and every
-        // program the holder starts shares it. A holder with no console at all would give each
-        // of them a new console, and a new window on the user's desktop.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
-        holder.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-        // Windows hands a new process every handle marked for passing on, not only the three it
-        // is given. A holder that kept this command's own output open would make whoever started
-        // this command wait for the whole session before seeing it finish.
-        use std::os::windows::io::AsRawHandle;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
-        }
-        const PASS_ON: u32 = 1;
-        for handle in [
-            io::stdin().as_raw_handle(),
-            io::stdout().as_raw_handle(),
-            io::stderr().as_raw_handle(),
-        ] {
-            // SAFETY: these are this process's own standard handles. A missing one is ignored.
-            unsafe {
-                SetHandleInformation(handle.cast(), PASS_ON, 0);
-            }
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        holder.creation_flags(0x0800_0000 | 0x200);
+        #[link(name = "kernel32")] extern "system" { fn SetHandleInformation(h: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32; }
+        for h in [io::stdin().as_raw_handle(), io::stdout().as_raw_handle(), io::stderr().as_raw_handle()] {
+            // SAFETY: this process's own standard handles; missing ones are ignored.
+            unsafe { SetHandleInformation(h.cast(), 1, 0); }
         }
     }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // A session of its own, so that the terminal hanging up does not end the holder.
         // SAFETY: setsid is async-signal-safe and touches nothing shared with the parent.
-        unsafe {
-            holder.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
+        unsafe { holder.pre_exec(|| { libc::setsid(); Ok(()) }); }
     }
-    let mut holder = holder
-        .spawn()
-        .context("Could not start the session holder")?;
+    let mut holder = holder.spawn().context("Could not start the session holder")?;
     {
         let mut to = holder.stdin.take().context("No pipe to the holder")?;
         to.write_all(serde_json::to_string(&spec)?.as_bytes())?;
         to.write_all(b"\n")?;
     }
-    // The holder's one line of news. Anything else a program wrote to the same pipe first is
-    // passed over.
-    let mut from = BufReader::new(holder.stdout.take().context("No pipe from the holder")?);
-    let mut ready = None;
-    let mut line = String::new();
+    let (mut from, mut ready, mut line) = (BufReader::new(holder.stdout.take().context("No pipe from the holder")?), None, String::new());
     while ready.is_none() {
         line.clear();
-        if from.read_line(&mut line)? == 0 {
-            break;
-        }
+        if from.read_line(&mut line)? == 0 { break; }
         ready = serde_json::from_str::<Ready>(line.trim()).ok();
     }
-    let ready = ready.unwrap_or_else(|| Ready {
-        error: "The session holder stopped before it could start. See .entomatica/holders.log"
-            .into(),
-        ..Ready::default()
-    });
+    let ready = ready.unwrap_or_else(|| Ready { error: "The session holder stopped before it could start. See .entomatica/holders.log".into(), ..Ready::default() });
     if !ready.ok {
-        if let Some(id) = asked {
-            let _ = start_failed(db, id, ready.error.as_bytes(), None);
-        }
+        if let Some(id) = asked { let _ = start_failed(db, id, ready.error.as_bytes(), None); }
         bail!("{}", ready.error);
     }
     if detach || !here {
-        println!(
-            "Task #{0} is running. Watch and type with  entomatica attach {0}",
-            ready.id
-        );
+        println!("Task #{0} is running. Watch and type with  entomatica attach {0}", ready.id);
         return Ok(0);
     }
     attach::attach(db, ready.id)

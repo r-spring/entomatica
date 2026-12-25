@@ -2,10 +2,7 @@
 //! its path and run against a throwaway git repository. No board, provider, network or editor.
 #![allow(dead_code)]
 
-#[path = "../src/review.rs"]
-mod review;
-
-use review::*;
+use entomatica::review::*;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -35,12 +35,9 @@ pub enum CoreError {
 }
 
 impl CoreError {
-    /// Constructs an [`CoreError::InvalidField`] error.
+    /// Constructs a [`CoreError::InvalidField`] error.
     pub fn invalid_field(field: &'static str, reason: impl Into<String>) -> Self {
-        Self::InvalidField {
-            field,
-            reason: reason.into(),
-        }
+        Self::InvalidField { field, reason: reason.into() }
     }
 }
 
@@ -49,15 +46,15 @@ impl fmt::Display for CoreError {
         match self {
             Self::InvalidField { field, reason } => write!(f, "invalid {field}: {reason}"),
             Self::InvalidScore(s) => write!(f, "score {s} out of range 1..=5"),
-            Self::InvalidTokenUsage(msg) => write!(f, "invalid token usage: {msg}"),
-            Self::Overflow(ctx) => write!(f, "arithmetic overflow or division by zero in {ctx}"),
-            Self::InvalidJson(msg) => write!(f, "invalid JSON: {msg}"),
-            Self::InvalidTimestamp(msg) => write!(f, "invalid timestamp: {msg}"),
-            Self::UnauthorizedReview(msg) => write!(f, "unauthorized review: {msg}"),
-            Self::InvalidState(msg) => write!(f, "invalid ledger state: {msg}"),
-            Self::InvalidCheck(msg) => write!(f, "invalid check: {msg}"),
-            Self::UnsupportedReceipt(msg) => write!(f, "unsupported receipt: {msg}"),
-            Self::InvalidModel(msg) => write!(f, "invalid model or family: {msg}"),
+            Self::InvalidTokenUsage(m) => write!(f, "invalid token usage: {m}"),
+            Self::Overflow(c) => write!(f, "arithmetic overflow or division by zero in {c}"),
+            Self::InvalidJson(m) => write!(f, "invalid JSON: {m}"),
+            Self::InvalidTimestamp(m) => write!(f, "invalid timestamp: {m}"),
+            Self::UnauthorizedReview(m) => write!(f, "unauthorized review: {m}"),
+            Self::InvalidState(m) => write!(f, "invalid ledger state: {m}"),
+            Self::InvalidCheck(m) => write!(f, "invalid check: {m}"),
+            Self::UnsupportedReceipt(m) => write!(f, "unsupported receipt: {m}"),
+            Self::InvalidModel(m) => write!(f, "invalid model or family: {m}"),
         }
     }
 }

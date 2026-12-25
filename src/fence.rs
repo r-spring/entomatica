@@ -1,361 +1,183 @@
-//! A session in a task's own worktree may move the project's own folder forward only by a
-//! fast-forward merge. Before such a session runs a shell command, its provider asks here, and
-//! a git command that would change the project's folder any other way is refused, with the
-//! reason. Reading there (`status`, `log`, `diff`) and `git merge --ff-only` are let through.
+//! Worktree fast-forward fence, F185 Safe Bypass guardrail (`ENTOMATICA_BYPASS_GUARD=1`), and
+//! F185 repeating-call circuit breaker.
 //!
 //! Adapted from `mainCheckoutViolation`, `parseGitInvocation`, `splitBypassSegments`,
-//! `unwrapPrefix`, `moved`, `resolvePath` and `isMainCheckoutPath` in
-//! `hook/agent-fence.js`, in r-spring/entomatical `development/entomatica`
-//! at 1a7e7f0 (GNU GPL version 3, by its LICENSE file). What is kept: which git verbs are
-//! refused, that a merge must be `--ff-only`, how a command line is split outside its quotes,
-//! and how `cd`, `pushd`, `-C`, `--work-tree`, `--git-dir`, `GIT_WORK_TREE`, `GIT_DIR` and Git
-//! Bash's drive paths are followed to the folder a command works on. What differs: paths are
-//! worked out without a pattern library; the guard is given to a task that has its own worktree,
-//! where the original looked at the folder a command ran from; and the original fence's other
-//! rules (`npm ci` on linked packages, the bypass guardrail, the `ab-` sub-agents) are not here.
-//!
-//! It reads the words of a command and nothing else. A command inside a script, inside
-//! `bash -c "..."` or behind an alias is not seen, as in the original.
-//!
-//! Two guards of F185 are here as well. The Safe Bypass guardrail refuses four kinds of shell
-//! command in a session that runs in Bypass: a recursive delete of a root, a drive, a home folder
-//! or a bare wildcard; a force-push; a download piped into a shell; and a shell read of a secrets
-//! file. Adapted from `bypassHazard`, `isCatastrophicDeleteTarget`, `isSecretReadPath`, `gitVerb`
-//! and `unwrapPrefix` in `hook/agent-fence.js` at the same revision and
-//! licence. What is kept: the four kinds, the program and flag lists, and the reasons' words.
-//! What differs: the patterns are matched on bytes without a pattern library; a quoted value is
-//! already one word here, so `gitVerb`'s search for a closing quote is not needed; and the guard
-//! is on when the session's environment says so (`ENTOMATICA_BYPASS_GUARD=1`), or when a caller
-//! asks for it with `answer_with`.
-//!
-//! The repeating-call circuit breaker is `repeatStopCheck` from
-//! `src/loop-breaker.ts` at the same revision and licence, kept as it was
-//! over the same event fields, with `repeat_trips` for a count the board already keeps. It is off
-//! unless the user sets a threshold, and it only says that a session should be paused: the caller
-//! stops the session the way `stop ID` does.
+//! `unwrapPrefix`, `moved`, `resolvePath`, `isMainCheckoutPath`, `bypassHazard`,
+//! `isCatastrophicDeleteTarget`, `isSecretReadPath`, and `gitVerb` in `hook/agent-fence.js`, plus
+//! `repeatStopCheck` in `src/loop-breaker.ts` in r-spring/entomatical `development/entomatica` at
+//! 1a7e7f0 (GNU GPL version 3, LICENSE).
+use crate::util::{path::{forward, plain_path, user_home}, text::parse_bool_pref};
 use serde_json::{json, Value};
-use std::env;
 use std::path::Path;
 
-const REFUSED: [&str; 16] = [
-    "commit", "stash", "reset", "checkout", "switch", "restore", "clean", "rebase", "cherry-pick", "revert", "add", "rm",
-    "mv", "pull", "apply", "am",
-];
+pub const GUARD_ENV: &str = "ENTOMATICA_BYPASS_GUARD";
+pub const GUARD_PREF: &str = "ui.bypass_guard";
+pub const REPEAT_PREF: &str = "ui.repeat_stop_after";
+
+const REFUSED: [&str; 16] = ["commit", "stash", "reset", "checkout", "switch", "restore", "clean", "rebase", "cherry-pick", "revert", "add", "rm", "mv", "pull", "apply", "am"];
 const WITH_VALUE: [&str; 7] = ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"];
 const WRAPPERS: [&str; 7] = ["env", "command", "sudo", "nohup", "time", "nice", "&"];
 const MOVES: [&str; 6] = ["cd", "pushd", "sl", "chdir", "set-location", "push-location"];
+const FETCHERS: [&str; 8] = ["curl", "curl.exe", "wget", "wget.exe", "irm", "invoke-restmethod", "iwr", "invoke-webrequest"];
+const SHELLS: [&str; 15] = ["sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "pwsh", "pwsh.exe", "powershell", "powershell.exe", "cmd", "cmd.exe", "iex", "invoke-expression"];
+const PS_REMOVE: [&str; 6] = ["remove-item", "ri", "del", "erase", "rd", "rmdir"];
+const READERS: [&str; 15] = ["cat", "head", "tail", "less", "more", "bat", "tac", "nl", "od", "xxd", "strings", "base64", "get-content", "gc", "type"];
+const SEARCHERS: [&str; 4] = ["grep", "rg", "sed", "awk"];
+const READ_VALUE_FLAGS: [&str; 8] = ["--bytes", "--lines", "-tail", "-totalcount", "-head", "-encoding", "-delimiter", "-readcount"];
+const SEARCH_VALUE_FLAGS: [&str; 16] = ["-e", "--regexp", "-f", "--file", "-m", "--max-count", "-A", "-B", "-C", "--after-context", "--before-context", "--context", "-g", "--glob", "-t", "--type"];
+const PUSH_VALUE_FLAGS: [&str; 5] = ["-o", "--push-option", "--receive-pack", "--exec", "--repo"];
 
-struct Segment {
-    words: Vec<String>,
-    raw: String,
-    /// The segment reads what the one before it wrote, through a `|`.
-    piped: bool,
-}
-
+struct Segment { words: Vec<String>, raw: String, piped: bool }
 #[derive(Default)]
-struct Split {
-    out: Vec<Segment>,
-    words: Vec<String>,
-    word: String,
-    raw: String,
-    piped: bool,
-}
+struct Split { out: Vec<Segment>, words: Vec<String>, word: String, raw: String, piped: bool }
 
 impl Split {
-    fn end_word(&mut self) {
-        if !self.word.is_empty() {
-            self.words.push(std::mem::take(&mut self.word));
-        }
-    }
-
-    // Ends the segment. `pipe` says the next one reads this one's output.
+    fn end_word(&mut self) { if !self.word.is_empty() { self.words.push(std::mem::take(&mut self.word)); } }
     fn end_segment(&mut self, pipe: bool) {
         self.end_word();
         let (words, raw) = (std::mem::take(&mut self.words), std::mem::take(&mut self.raw));
         let piped = std::mem::replace(&mut self.piped, pipe);
-        if !words.is_empty() || !raw.trim().is_empty() {
-            self.out.push(Segment { words, raw: raw.trim().to_owned(), piped });
-        }
+        if !words.is_empty() || !raw.trim().is_empty() { self.out.push(Segment { words, raw: raw.trim().to_owned(), piped }); }
     }
 }
 
-// A command line as the commands it runs one after another: split outside quotes at `;`, `&&`,
-// `||`, `|` and new lines, each with its words.
 fn segments(command: &str) -> Vec<Segment> {
     let chars: Vec<char> = command.chars().collect();
-    let mut split = Split::default();
-    let mut quote: Option<char> = None;
-    let mut at = 0;
+    let (mut s, mut quote, mut at) = (Split::default(), None, 0);
     while at < chars.len() {
         let (ch, next) = (chars[at], chars.get(at + 1).copied().unwrap_or('\0'));
         at += 1;
         if let Some(open) = quote {
-            split.word.push(ch);
-            split.raw.push(ch);
+            s.word.push(ch);
+            s.raw.push(ch);
             if ch == open {
                 quote = None;
             } else if open == '"' && ch == '\\' && (next == '"' || next == '\\') {
-                // `"C:\folder\"` ends a Windows path: there the backslash escapes nothing.
-                let after = chars.get(at + 1).copied();
-                let ends_path = next == '"' && after.is_none_or(|c| c.is_whitespace() || ";|&)".contains(c));
-                if !ends_path {
-                    split.word.push(next);
-                    split.raw.push(next);
-                    at += 1;
-                }
+                let ends_path = next == '"' && chars.get(at + 1).copied().is_none_or(|c| c.is_whitespace() || ";|&)".contains(c));
+                if !ends_path { s.word.push(next); s.raw.push(next); at += 1; }
             }
             continue;
         }
         match ch {
-            '"' | '\'' => {
-                quote = Some(ch);
-                split.word.push(ch);
-                split.raw.push(ch);
-            }
-            '\r' if next == '\n' => {
-                split.end_segment(false);
-                at += 1;
-            }
-            ';' | '\n' => split.end_segment(false),
-            '&' if next == '&' => {
-                split.end_segment(false);
-                at += 1;
-            }
-            '|' if next == '|' => {
-                split.end_segment(false);
-                at += 1;
-            }
-            '|' => split.end_segment(true),
-            ' ' | '\t' => {
-                split.end_word();
-                split.raw.push(ch);
-            }
-            _ => {
-                split.word.push(ch);
-                split.raw.push(ch);
-            }
+            '"' | '\'' => { quote = Some(ch); s.word.push(ch); s.raw.push(ch); }
+            '\r' if next == '\n' => { s.end_segment(false); at += 1; }
+            ';' | '\n' => s.end_segment(false),
+            '&' if next == '&' => { s.end_segment(false); at += 1; }
+            '|' if next == '|' => { s.end_segment(false); at += 1; }
+            '|' => s.end_segment(true),
+            ' ' | '\t' => { s.end_word(); s.raw.push(ch); }
+            _ => { s.word.push(ch); s.raw.push(ch); }
         }
     }
-    split.end_segment(false);
-    split.out
+    s.end_segment(false);
+    s.out
 }
 
-fn bare(word: &str) -> &str {
-    word.trim_matches(['"', '\'']).trim()
+fn bare(w: &str) -> &str { w.trim_matches(['"', '\'']).trim() }
+fn base_name(w: &str) -> String { bare(w).rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase() }
+
+fn assignment(w: &str) -> Option<(&str, &str)> {
+    let (name, val) = w.split_once('=')?;
+    let mut b = name.bytes();
+    let first = b.next()?;
+    ((first.is_ascii_alphabetic() || first == b'_') && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')).then_some((name, val))
 }
 
-fn base_name(word: &str) -> String {
-    bare(word).rsplit(['/', '\\']).next().unwrap_or_default().to_ascii_lowercase()
-}
-
-// `NAME=value`, as a shell sets a variable for one command.
-fn assignment(word: &str) -> Option<(&str, &str)> {
-    let (name, value) = word.split_once('=')?;
-    let mut letters = name.bytes();
-    let first = letters.next()?;
-    ((first.is_ascii_alphabetic() || first == b'_') && letters.all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-        .then_some((name, value))
-}
-
-// `/c/Users`, as Git Bash writes a drive.
-fn drive_path(path: &str, git_bash: bool) -> String {
-    let b = path.as_bytes();
-    if git_bash && b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
-        return format!("{}:/{}", b[1] as char, &path[3.min(path.len())..]);
-    }
-    path.to_owned()
-}
-
-// A full path with its `.` and `..` worked out, in forward slashes. Nothing is read from disk.
 fn resolve(base: &str, to: &str, git_bash: bool) -> String {
-    let to = drive_path(to, git_bash).replace('\\', "/");
-    let drive = |path: &str| {
-        let b = path.as_bytes();
-        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
-    };
-    let joined = if to.starts_with('/') || drive(&to) {
-        to
+    let tb = to.as_bytes();
+    let to = if git_bash && tb.len() >= 2 && tb[0] == b'/' && tb[1].is_ascii_alphabetic() && (tb.len() == 2 || tb[2] == b'/') {
+        format!("{}:/{}", tb[1] as char, &to[3.min(to.len())..])
     } else {
-        format!("{}/{to}", base.replace('\\', "/"))
-    };
-    let (root, rest) = if drive(&joined) { joined.split_at(2) } else { ("", joined.as_str()) };
-    let mut parts: Vec<&str> = Vec::new();
-    for part in rest.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            part => parts.push(part),
-        }
+        to.to_owned()
+    }.replace('\\', "/");
+    let has_drive = |p: &str| p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':';
+    let joined = if to.starts_with('/') || has_drive(&to) { to } else { format!("{}/{to}", base.replace('\\', "/")) };
+    let (root, rest) = if has_drive(&joined) { joined.split_at(2) } else { ("", joined.as_str()) };
+    let mut parts = Vec::new();
+    for p in rest.split('/') {
+        match p { "" | "." => {} ".." => { parts.pop(); } x => parts.push(x) }
     }
     format!("{root}/{}", parts.join("/"))
 }
 
-fn key(path: &str) -> String {
-    let path = path.trim_end_matches('/');
-    if cfg!(any(windows, target_os = "macos")) {
-        path.to_lowercase()
-    } else {
-        path.to_owned()
-    }
-}
-
-// Is this the project's own folder, or a folder in it that is not the board's?
 fn in_main(dir: &str, main: &str) -> bool {
-    let (dir, main) = (key(dir), key(main));
-    if dir == main {
-        return true;
-    }
-    match dir.strip_prefix(&format!("{main}/")) {
-        Some(rest) => rest.split('/').next() != Some(".entomatica"),
-        None => false,
-    }
+    let key = |p: &str| { let p = p.trim_end_matches('/'); if cfg!(any(windows, target_os = "macos")) { p.to_lowercase() } else { p.to_owned() } };
+    let (d, m) = (key(dir), key(main));
+    d == m || d.strip_prefix(&format!("{m}/")).is_some_and(|r| r.split('/').next() != Some(".entomatica"))
 }
 
-// The name a segment starts with, as a shell reads it.
-fn first_name(raw: &str) -> String {
-    raw.trim_start_matches('(')
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-}
-
-// Where `cd`, `pushd` or `Set-Location` leaves the shell, or None when the segment is none of them.
 fn moved(dir: &str, raw: &str, previous: Option<&str>, git_bash: bool) -> Option<String> {
-    let text = raw.trim_start_matches('(').trim_start();
-    let (name, rest) = text.split_once(char::is_whitespace)?;
-    if !MOVES.contains(&name.to_ascii_lowercase().as_str()) {
-        return None;
-    }
-    let mut rest = rest.trim();
+    let (name, mut rest) = raw.trim_start_matches('(').trim_start().split_once(char::is_whitespace)?;
+    if !MOVES.contains(&name.to_ascii_lowercase().as_str()) { return None; }
+    rest = rest.trim();
     while let Some((flag, after)) = rest.split_once(char::is_whitespace) {
-        let flag = flag.to_ascii_lowercase();
-        if !["-p", "-l", "/d", "--", "-path", "-literalpath"].contains(&flag.as_str()) || after.trim().is_empty() {
-            break;
-        }
+        if !["-p", "-l", "/d", "--", "-path", "-literalpath"].contains(&flag.to_ascii_lowercase().as_str()) || after.trim().is_empty() { break; }
         rest = after.trim();
     }
     let mut to = rest.trim_end_matches(')').trim();
-    for quote in ['"', '\''] {
-        if to.len() >= 2 && to.starts_with(quote) && to.ends_with(quote) {
-            to = &to[1..to.len() - 1];
-        }
-    }
-    if to.is_empty() {
-        return Some(dir.to_owned());
-    }
-    if to == "-" {
-        return Some(previous.unwrap_or(dir).to_owned());
-    }
+    for q in ['"', '\''] { if to.len() >= 2 && to.starts_with(q) && to.ends_with(q) { to = &to[1..to.len() - 1]; } }
+    if to.is_empty() { return Some(dir.to_owned()); }
+    if to == "-" { return Some(previous.unwrap_or(dir).to_owned()); }
     if to == "~" || to.starts_with("~/") || to.starts_with("~\\") {
-        let home = env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
+        let home = user_home().map(|p| forward(&p)).unwrap_or_default();
         return Some(resolve(&home, to[1..].trim_start_matches(['/', '\\']), false));
     }
     Some(resolve(dir, to, git_bash))
 }
 
-struct Git {
-    verb: String,
-    args: Vec<String>,
-    target: String,
-}
+struct Git { verb: String, args: Vec<String>, target: String }
 
-// Skips leading assignments and wrapper programs, returning the env pairs seen and where the
-// real command starts.
 fn skip_prefix<'a, S: AsRef<str>>(words: &'a [S]) -> (Vec<(&'a str, &'a str)>, usize) {
-    let mut envs = Vec::new();
-    let mut at = 0;
+    let (mut envs, mut at) = (Vec::new(), 0);
     while at < words.len() {
         let clean = bare(words[at].as_ref());
-        if clean.is_empty() {
-            at += 1;
-        } else if let Some((name, value)) = assignment(clean) {
-            envs.push((name, bare(value)));
-            at += 1;
-        } else if WRAPPERS.contains(&base_name(clean).as_str()) {
+        if clean.is_empty() { at += 1; }
+        else if let Some((k, v)) = assignment(clean) { envs.push((k, bare(v))); at += 1; }
+        else if WRAPPERS.contains(&base_name(clean).as_str()) {
             at += 1;
             while at < words.len() && words[at].as_ref().starts_with('-') {
-                let flag = words[at].as_ref();
+                let f = words[at].as_ref();
                 at += 1;
-                if matches!(flag, "-u" | "-g" | "-C") && at < words.len() {
-                    at += 1;
-                }
+                if matches!(f, "-u" | "-g" | "-C") && at < words.len() { at += 1; }
             }
-        } else {
-            break;
-        }
+        } else { break; }
     }
     (envs, at)
 }
 
-// A git command's verb, its arguments, and the folder it works on.
-fn git(words: &[String], cwd: &str, git_bash: bool) -> Option<Git> {
-    let mut words: Vec<&str> = words.iter().map(String::as_str).collect();
-    if let Some(first) = words.first_mut() {
-        *first = first.trim_start_matches('(');
-    }
-    words.retain(|word| !word.is_empty());
+/// Unified git global-flag, verb, args, and target-directory parser (shared by worktree fence & push guard).
+fn parse_git(raw_words: &[String], cwd: Option<&str>, git_bash: bool) -> Option<Git> {
+    let mut words: Vec<&str> = raw_words.iter().map(String::as_str).collect();
+    if let Some(first) = words.first_mut() { *first = first.trim_start_matches('('); }
+    words.retain(|w| !w.is_empty());
     let (envs, at) = skip_prefix(&words);
-    let (mut env_tree, mut env_dir) = (None, None);
-    for (name, value) in envs {
-        match name {
-            "GIT_WORK_TREE" => env_tree = Some(value.to_owned()),
-            "GIT_DIR" => env_dir = Some(value.to_owned()),
-            _ => {}
-        }
-    }
     let words = &words[at..];
-    if !matches!(base_name(words.first()?).as_str(), "git" | "git.exe") {
-        return None;
-    }
-    // A repository named by its `.git` folder is the folder that holds it.
-    let holder = |named: &str| {
-        let full = resolve(cwd, named, git_bash);
-        match full.rsplit_once('/') {
-            Some((up, last)) if last.eq_ignore_ascii_case(".git") && !up.is_empty() => up.to_owned(),
-            _ => full,
-        }
+    if !matches!(base_name(words.first()?).as_str(), "git" | "git.exe") { return None; }
+    let holder = |base: &str, named: &str| {
+        let full = resolve(base, named, git_bash);
+        match full.rsplit_once('/') { Some((up, last)) if last.eq_ignore_ascii_case(".git") && !up.is_empty() => up.to_owned(), _ => full }
     };
-    let mut target = cwd.to_owned();
-    let mut tree = env_tree.map(|tree| resolve(cwd, &tree, git_bash));
-    let mut git_dir = env_dir.map(|dir| holder(&dir));
-    let mut at = 1;
-    while at < words.len() {
-        let token = bare(words[at]);
-        let next = words.get(at + 1).map(|word| bare(word));
-        at += 1;
-        match (token, next) {
+    let (mut target, mut tree, mut git_dir) = (cwd.unwrap_or_default().to_owned(), None, None);
+    if let Some(b) = cwd {
+        for (k, v) in envs {
+            match k { "GIT_WORK_TREE" => tree = Some(resolve(b, v, git_bash)), "GIT_DIR" => git_dir = Some(holder(b, v)), _ => {} }
+        }
+    }
+    let mut i = 1;
+    while i < words.len() {
+        let (tok, next) = (bare(words[i]), words.get(i + 1).map(|w| bare(w)));
+        i += 1;
+        match (tok, next) {
             ("", _) => {}
-            ("-C", Some(dir)) => {
-                target = resolve(&target, dir, git_bash);
-                at += 1;
-            }
-            ("--work-tree", Some(dir)) => {
-                tree = Some(resolve(cwd, dir, git_bash));
-                at += 1;
-            }
-            ("--git-dir", Some(dir)) => {
-                git_dir = Some(holder(dir));
-                at += 1;
-            }
-            (token, _) if token.starts_with("--work-tree=") => {
-                tree = Some(resolve(cwd, bare(&token["--work-tree=".len()..]), git_bash));
-            }
-            (token, _) if token.starts_with("--git-dir=") => {
-                git_dir = Some(holder(bare(&token["--git-dir=".len()..])));
-            }
-            (token, _) if token.len() > 2 && token.starts_with("-C") => {
-                target = resolve(&target, bare(&token[2..]), git_bash);
-            }
-            (token, Some(_)) if WITH_VALUE.contains(&token) => at += 1,
-            (token, _) if !token.starts_with('-') => {
-                return Some(Git {
-                    verb: token.to_owned(),
-                    args: words[at..].iter().map(|word| bare(word).to_owned()).collect(),
-                    target: tree.or(git_dir).unwrap_or(target),
-                });
+            ("-C", Some(d)) => { if cwd.is_some() { target = resolve(&target, d, git_bash); } i += 1; }
+            ("--work-tree", Some(d)) => { if let Some(b) = cwd { tree = Some(resolve(b, d, git_bash)); } i += 1; }
+            ("--git-dir", Some(d)) => { if let Some(b) = cwd { git_dir = Some(holder(b, d)); } i += 1; }
+            (t, _) if t.starts_with("--work-tree=") => if let Some(b) = cwd { tree = Some(resolve(b, bare(&t[12..]), git_bash)); },
+            (t, _) if t.starts_with("--git-dir=") => if let Some(b) = cwd { git_dir = Some(holder(b, bare(&t[10..]))); },
+            (t, _) if t.len() > 2 && t.starts_with("-C") => if cwd.is_some() { target = resolve(&target, bare(&t[2..]), git_bash); },
+            (t, Some(_)) if WITH_VALUE.contains(&t) => i += 1,
+            (t, _) if !t.starts_with('-') => {
+                return Some(Git { verb: t.to_owned(), args: words[i..].iter().map(|w| bare(w).to_owned()).collect(), target: tree.or(git_dir).unwrap_or(target) });
             }
             _ => {}
         }
@@ -363,161 +185,64 @@ fn git(words: &[String], cwd: &str, git_bash: bool) -> Option<Git> {
     None
 }
 
-/// Why a session in a task's own worktree may not run this command, or None when it may.
-/// `cwd` is the folder the command starts in and `main` the project's own folder.
 pub fn violation(command: &str, cwd: &str, main: &str, git_bash: bool) -> Option<String> {
-    let main = resolve("", main, git_bash);
-    let mut dir = resolve("", cwd, git_bash);
-    let mut previous: Option<String> = None;
-    let mut stack: Vec<String> = Vec::new();
-    for segment in segments(command) {
-        if segment.raw.is_empty() {
-            continue;
-        }
-        let name = first_name(&segment.raw);
+    let (main, mut dir, mut previous, mut stack) = (resolve("", main, git_bash), resolve("", cwd, git_bash), None, Vec::new());
+    for seg in segments(command) {
+        if seg.raw.is_empty() { continue; }
+        let name = seg.raw.trim_start_matches('(').split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
         if matches!(name.as_str(), "popd" | "pop-location") {
-            if let Some(back) = stack.pop() {
-                previous = Some(std::mem::replace(&mut dir, back));
-            }
+            if let Some(back) = stack.pop() { previous = Some(std::mem::replace(&mut dir, back)); }
             continue;
         }
-        if matches!(name.as_str(), "pushd" | "push-location") {
-            stack.push(dir.clone());
-        }
-        if let Some(to) = moved(&dir, &segment.raw, previous.as_deref(), git_bash) {
-            previous = Some(std::mem::replace(&mut dir, to));
-            continue;
-        }
-        let Some(git) = git(&segment.words, &dir, git_bash) else {
-            continue;
-        };
-        if !in_main(&git.target, &main) {
-            continue;
-        }
-        let has = |flag: &str| git.args.iter().any(|arg| arg == flag);
-        if git.verb == "merge" {
+        if matches!(name.as_str(), "pushd" | "push-location") { stack.push(dir.clone()); }
+        if let Some(to) = moved(&dir, &seg.raw, previous.as_deref(), git_bash) { previous = Some(std::mem::replace(&mut dir, to)); continue; }
+        let Some(g) = parse_git(&seg.words, Some(&dir), git_bash).filter(|g| in_main(&g.target, &main)) else { continue };
+        let has = |f: &str| g.args.iter().any(|a| a == f);
+        if g.verb == "merge" {
             if !has("--ff-only") || has("--no-ff") || has("--ff") || has("--squash") {
-                return Some(format!(
-                    "The project's own folder ({main}) moves forward only by a fast-forward. Run  git merge --ff-only  there, or merge in this task's worktree first."
-                ));
+                return Some(format!("The project's own folder ({main}) moves forward only by a fast-forward. Run  git merge --ff-only  there, or merge in this task's worktree first."));
             }
-        } else if REFUSED.contains(&git.verb.as_str()) {
-            return Some(format!(
-                "The project's own folder ({main}) moves forward only by a fast-forward, so  git {}  is not run there from a task's worktree. Work and commit in this task's worktree, then run  git merge --ff-only  in the project's folder.",
-                git.verb
-            ));
+        } else if REFUSED.contains(&g.verb.as_str()) {
+            return Some(format!("The project's own folder ({main}) moves forward only by a fast-forward, so  git {}  is not run there from a task's worktree. Work and commit in this task's worktree, then run  git merge --ff-only  in the project's folder.", g.verb));
         }
     }
     None
 }
 
-/// What to answer a provider that asks before a session runs a shell command: a refusal in the
-/// form Claude Code reads, or nothing. The project's own folder is given only for a task in its
-/// own worktree (None for one that works in the project's folder itself, where the fast-forward
-/// rule does not apply), and the Safe Bypass guardrail is on or off as the caller says: `fence`
-/// turns it on when the session's environment has `ENTOMATICA_BYPASS_GUARD=1`.
 pub fn answer_with(event: &Value, main: Option<&Path>, guard: bool) -> Option<Value> {
-    if event["hook_event_name"] != "PreToolUse" {
-        return None;
-    }
+    if event["hook_event_name"] != "PreToolUse" { return None; }
     let tool = event["tool_name"].as_str()?;
-    if tool != "Bash" && tool != "PowerShell" {
-        return None;
-    }
+    if tool != "Bash" && tool != "PowerShell" { return None; }
     let command = event["tool_input"]["command"].as_str()?;
-    let hazard = if guard { bypass_hazard(command) } else { None };
-    let why = hazard.or_else(|| {
-        let main = crate::session::plain(main?);
-        let cwd = event["cwd"].as_str().filter(|cwd| !cwd.is_empty())?;
+    let why = (if guard { bypass_hazard(command) } else { None }).or_else(|| {
+        let main = plain_path(main?);
+        let cwd = event["cwd"].as_str().filter(|c| !c.is_empty())?;
         violation(command, cwd, &main.to_string_lossy(), tool == "Bash" && cfg!(windows))
     })?;
-    Some(json!({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": format!("[entomatica] {why}"),
-        }
-    }))
+    Some(json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": format!("[entomatica] {why}") } }))
 }
 
+pub fn guard_for(permission: &str, pref: Option<&str>) -> bool { permission == "bypass" && pref.and_then(parse_bool_pref) != Some(false) }
 
-// ---------------------------------------------------------------------------------------------
-// The Safe Bypass guardrail (F185).
-
-/// Set to `1` in a session's environment to have its fence refuse the guardrail's commands.
-pub const GUARD_ENV: &str = "ENTOMATICA_BYPASS_GUARD";
-/// The board preference that turns the guardrail off for Bypass sessions: `off`, `0`, `false`.
-pub const GUARD_PREF: &str = "ui.bypass_guard";
-
-const FETCHERS: [&str; 8] = ["curl", "curl.exe", "wget", "wget.exe", "irm", "invoke-restmethod", "iwr", "invoke-webrequest"];
-const SHELLS: [&str; 15] = [
-    "sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "pwsh", "pwsh.exe", "powershell", "powershell.exe", "cmd", "cmd.exe", "iex",
-    "invoke-expression",
-];
-const PS_REMOVE: [&str; 6] = ["remove-item", "ri", "del", "erase", "rd", "rmdir"];
-const READERS: [&str; 15] = [
-    "cat", "head", "tail", "less", "more", "bat", "tac", "nl", "od", "xxd", "strings", "base64", "get-content", "gc", "type",
-];
-const SEARCHERS: [&str; 4] = ["grep", "rg", "sed", "awk"];
-const READ_VALUE_FLAGS: [&str; 8] = ["--bytes", "--lines", "-tail", "-totalcount", "-head", "-encoding", "-delimiter", "-readcount"];
-const SEARCH_VALUE_FLAGS: [&str; 16] = [
-    "-e", "--regexp", "-f", "--file", "-m", "--max-count", "-A", "-B", "-C", "--after-context", "--before-context", "--context", "-g",
-    "--glob", "-t", "--type",
-];
-const PUSH_VALUE_FLAGS: [&str; 5] = ["-o", "--push-option", "--receive-pack", "--exec", "--repo"];
-
-// The flags of one reader that take a value.
 fn reader_value_flags(base: &str) -> &'static [&'static str] {
-    match base {
-        "head" | "tail" => &["-n", "-c"],
-        "od" => &["-j", "-N", "-t", "-A", "-w"],
-        "nl" => &["-b", "-h", "-f", "-i", "-l", "-n", "-s", "-v", "-w"],
-        _ => &[],
-    }
+    match base { "head" | "tail" => &["-n", "-c"], "od" => &["-j", "-N", "-t", "-A", "-w"], "nl" => &["-b", "-h", "-f", "-i", "-l", "-n", "-s", "-v", "-w"], _ => &[] }
 }
 
-/// Whether a session started with this permission gets the guardrail: one in Bypass does,
-/// unless the board's preference turns it off.
-pub fn guard_for(permission: &str, pref: Option<&str>) -> bool {
-    permission == "bypass" && !pref.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
-}
-
-// The words a command runs with, after what only sets it up: `sudo`, `env`, `NAME=value`.
-fn unwrapped(words: &[String]) -> &[String] {
-    let (_, at) = skip_prefix(words);
-    &words[at..]
-}
-
-fn is_slash(b: u8) -> bool {
-    b == b'/' || b == b'\\'
-}
-
-// `/`, `/*`, or nothing: what may follow a root for it to be the whole root.
+fn is_slash(b: u8) -> bool { b == b'/' || b == b'\\' }
 fn whole_root(rest: &[u8]) -> bool {
-    let slashes = rest.iter().take_while(|b| is_slash(**b)).count();
-    rest.is_empty() || (slashes > 0 && (slashes == rest.len() || (slashes + 1 == rest.len() && rest[slashes] == b'*')))
+    let s = rest.iter().take_while(|&&b| is_slash(b)).count();
+    rest.is_empty() || (s > 0 && (s == rest.len() || (s + 1 == rest.len() && rest[s] == b'*')))
 }
 
-// A delete target that is a filesystem root, a bare drive, a home folder or a bare wildcard.
 fn catastrophic(arg: &str) -> bool {
-    let b = bare(arg).as_bytes();
-    if b.is_empty() {
-        return false;
-    }
-    let slashes = b.iter().take_while(|x| is_slash(**x)).count();
-    if slashes > 0 && (slashes == b.len() || (slashes + 1 == b.len() && b[b.len() - 1] == b'*')) {
-        return true;
-    }
-    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && whole_root(&b[2..]) {
-        return true;
-    }
-    if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && matches!(&b[2..], [] | [b'/'] | [b'/', b'*']) {
-        return true;
-    }
     const HOMES: [&str; 6] = ["~", "$home", "${home}", "%userprofile%", "$env:userprofile", "$env:home"];
-    if HOMES
-        .iter()
-        .any(|home| b.len() >= home.len() && b[..home.len()].eq_ignore_ascii_case(home.as_bytes()) && whole_root(&b[home.len()..]))
+    let b = bare(arg).as_bytes();
+    if b.is_empty() { return false; }
+    let s = b.iter().take_while(|&&x| is_slash(x)).count();
+    if (s > 0 && (s == b.len() || (s + 1 == b.len() && b[b.len() - 1] == b'*')))
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && whole_root(&b[2..]))
+        || (b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && matches!(&b[2..], [] | [b'/'] | [b'/', b'*']))
+        || HOMES.iter().any(|h| b.len() >= h.len() && b[..h.len()].eq_ignore_ascii_case(h.as_bytes()) && whole_root(&b[h.len()..]))
     {
         return true;
     }
@@ -525,168 +250,104 @@ fn catastrophic(arg: &str) -> bool {
     matches!(rest, [b'*'] | [b'*', b'.', b'*'])
 }
 
-// A file that holds secrets beyond doubt: `.env` and its kin (never `.env.example`), a private
-// SSH key, Claude Code's credentials, AWS credentials.
 fn secret(arg: &str) -> bool {
+    const ENV_KINDS: [&str; 8] = ["local", "prod", "production", "dev", "development", "staging", "secret", "secrets"];
     let clean = bare(arg);
-    if clean.is_empty() || clean.ends_with(['/', '\\']) {
-        return false;
-    }
+    if clean.is_empty() || clean.ends_with(['/', '\\']) { return false; }
     let path = clean.replace('\\', "/").to_ascii_lowercase();
     let parts: Vec<&str> = path.split('/').collect();
-    let name = parts[parts.len() - 1];
-    let folder = if parts.len() >= 2 { parts[parts.len() - 2] } else { "" };
-    const ENV_KINDS: [&str; 8] = ["local", "prod", "production", "dev", "development", "staging", "secret", "secrets"];
-    name == ".env"
-        || name.strip_prefix(".env.").is_some_and(|kind| ENV_KINDS.contains(&kind))
+    let (name, folder) = (parts[parts.len() - 1], if parts.len() >= 2 { parts[parts.len() - 2] } else { "" });
+    name == ".env" || name.strip_prefix(".env.").is_some_and(|k| ENV_KINDS.contains(&k))
         || (folder == ".ssh" && name.len() > 3 && name.starts_with("id_") && !name.ends_with(".pub"))
-        || (folder == ".claude" && (name == ".credentials" || name == ".credentials.json"))
+        || (folder == ".claude" && matches!(name, ".credentials" | ".credentials.json"))
         || (folder == ".aws" && name == "credentials")
 }
 
-// `-Path:x` or `-LiteralPath:x`, as PowerShell names a path in one word.
 fn path_value(flag: &str) -> Option<&str> {
     let low = flag.to_ascii_lowercase();
-    let at = ["-path:", "-literalpath:"].iter().find(|lead| low.starts_with(**lead))?.len();
-    Some(&flag[at..]).filter(|value| !value.is_empty())
+    let at = ["-path:", "-literalpath:"].iter().find(|p| low.starts_with(**p))?.len();
+    Some(&flag[at..]).filter(|v| !v.is_empty())
 }
 
-// git's verb, and where it stands among the words.
-fn git_verb(words: &[String]) -> Option<(usize, &str)> {
-    if !matches!(base_name(words.first()?).as_str(), "git" | "git.exe") {
-        return None;
-    }
-    let mut at = 1;
-    while at < words.len() {
-        let token = bare(&words[at]);
-        if token.is_empty() {
-            at += 1;
-            continue;
-        }
-        if WITH_VALUE.contains(&token) {
-            at += 2;
-            continue;
-        }
-        // Attached forms: `--git-dir=...`, `--work-tree=...`, `-Cdir`, `-cfoo=bar`, etc.
-        let attached = WITH_VALUE.iter().any(|opt| {
-            token.strip_prefix(opt).is_some_and(|rest| {
-                if opt.starts_with("--") {
-                    rest.starts_with('=')
-                } else {
-                    !rest.is_empty()
-                }
-            })
-        });
-        if attached {
-            at += 1;
-            continue;
-        }
-        if !token.starts_with('-') {
-            return Some((at, token));
-        }
-        at += 1;
-    }
-    None
-}
-
-// Does the segment open one of these programs right after `open`, as `<(curl ...` or `(irm ...`?
 fn opens(raw: &str, open: &str, names: &[&str]) -> bool {
     let low = raw.to_ascii_lowercase();
     low.match_indices(open).any(|(at, _)| {
         let rest = low[at + open.len()..].trim_start();
-        names.iter().any(|name| {
-            rest.strip_prefix(name)
-                .is_some_and(|after| !after.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_'))
-        })
+        names.iter().any(|n| rest.strip_prefix(n).is_some_and(|a| !a.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')))
     })
 }
 
-fn blocked_read(path: &str) -> String {
-    format!("[bypass guardrail] Blocked reading secret file ({}).", bare(path))
-}
+fn blocked_read(path: &str) -> String { format!("[bypass guardrail] Blocked reading secret file ({}).", bare(path)) }
 
-// Redirects in a reader's or searcher's arguments: true when the word was one, and steps past
-// the word it names.
-fn redirect(clean: &str, at: &mut usize) -> bool {
-    if clean.starts_with('>') || clean.starts_with("2>") || clean == "<" {
-        if matches!(clean, ">" | ">>" | "<") {
-            *at += 1;
-        }
-        return true;
-    }
-    false
-}
-
-/// Why the Safe Bypass guardrail refuses this shell command, or None when it lets it through.
-pub fn bypass_hazard(command: &str) -> Option<String> {
-    if command.trim().is_empty() {
-        return None;
-    }
-    let mut fetched_in_pipeline = false;
-    let mut fetch_source = String::new();
-    for segment in segments(command) {
-        if !segment.piped {
-            fetched_in_pipeline = false;
-            fetch_source.clear();
-        }
-        let words = unwrapped(&segment.words);
-        let Some(first) = words.first() else {
-            fetched_in_pipeline = false;
-            fetch_source.clear();
+fn check_secret_read(base: &str, words: &[String]) -> Option<String> {
+    let (is_reader, is_searcher) = (READERS.contains(&base), SEARCHERS.contains(&base));
+    if !is_reader && !is_searcher { return None; }
+    let (mut after_opts, mut saw_expr, mut skipped_pat, mut at) = (false, false, false, 1);
+    while at < words.len() {
+        let (word, clean) = (&words[at], bare(&words[at]));
+        at += 1;
+        if !after_opts && clean == "--" { after_opts = true; continue; }
+        if !after_opts && clean.starts_with('-') {
+            if is_reader {
+                if let Some(p) = path_value(clean).filter(|p| secret(p)) { return Some(blocked_read(p)); }
+                if READ_VALUE_FLAGS.contains(&clean.to_ascii_lowercase().as_str()) || reader_value_flags(base).contains(&clean) { at += 1; }
+            } else {
+                if matches!(clean, "-e" | "--regexp" | "-f" | "--file") {
+                    saw_expr = true;
+                    if matches!(clean, "-f" | "--file") && words.get(at).is_some_and(|n| secret(n)) { return Some(blocked_read(&words[at])); }
+                } else if clean.starts_with("--regexp=") || clean.starts_with("--file=") || (clean.len() > 2 && (clean.starts_with("-e") || clean.starts_with("-f"))) {
+                    saw_expr = true;
+                    if let Some(f) = clean.strip_prefix("--file=").or_else(|| clean.strip_prefix("-f")).filter(|f| !f.is_empty() && secret(f)) {
+                        return Some(blocked_read(f));
+                    }
+                }
+                if SEARCH_VALUE_FLAGS.contains(&clean) || (base == "awk" && matches!(clean, "-F" | "-v")) { at += 1; }
+            }
             continue;
-        };
-        let raw_base = base_name(first);
-        let base = raw_base.split('(').next().unwrap_or(&raw_base).to_owned();
+        }
+        if clean.starts_with('>') || clean.starts_with("2>") || clean == "<" {
+            if matches!(clean, ">" | ">>" | "<") { at += 1; }
+            continue;
+        }
+        if is_searcher && !saw_expr && !skipped_pat { skipped_pat = true; continue; }
+        if secret(word) { return Some(blocked_read(word)); }
+    }
+    None
+}
 
-        // 1. A download run by a shell.
-        if segment.piped && fetched_in_pipeline && SHELLS.contains(&base.as_str()) {
-            return Some(format!("[bypass guardrail] Blocked remote pipe-to-shell execution ({fetch_source} | {base})."));
+pub fn bypass_hazard(command: &str) -> Option<String> {
+    if command.trim().is_empty() { return None; }
+    let (mut fetched, mut fetch_src) = (false, String::new());
+    for seg in segments(command) {
+        if !seg.piped { fetched = false; fetch_src.clear(); }
+        let words = &seg.words[skip_prefix(&seg.words).1..];
+        let Some(first) = words.first() else { fetched = false; fetch_src.clear(); continue };
+        let raw_base = base_name(first);
+        let base = raw_base.split('(').next().unwrap_or(&raw_base);
+
+        if seg.piped && fetched && SHELLS.contains(&base) {
+            return Some(format!("[bypass guardrail] Blocked remote pipe-to-shell execution ({fetch_src} | {base})."));
         }
-        if FETCHERS.contains(&base.as_str()) {
-            fetched_in_pipeline = true;
-            fetch_source.clone_from(&base);
-        }
-        if SHELLS.contains(&base.as_str())
-            && (opens(&segment.raw, "<(", &["curl", "wget"])
-                || (matches!(base.as_str(), "iex" | "invoke-expression")
-                    && opens(&segment.raw, "(", &["irm", "iwr", "invoke-restmethod", "invoke-webrequest"])))
-        {
+        if FETCHERS.contains(&base) { fetched = true; fetch_src = base.to_owned(); }
+        if SHELLS.contains(&base) && (opens(&seg.raw, "<(", &["curl", "wget"]) || (matches!(base, "iex" | "invoke-expression") && opens(&seg.raw, "(", &["irm", "iwr", "invoke-restmethod", "invoke-webrequest"]))) {
             return Some(format!("[bypass guardrail] Blocked remote execution ({base})."));
         }
 
-        // 2. A recursive delete of a root, a bare drive, a home folder or a bare wildcard.
-        let is_rm = base == "rm" || base == "rm.exe";
-        let is_ps_remove = PS_REMOVE.contains(&base.as_str());
-        let is_cmd_remove = matches!(base.as_str(), "rd" | "rmdir" | "del" | "erase");
-        if is_rm || is_ps_remove {
-            let (mut recursive, mut after_options) = (false, false);
-            let mut targets: Vec<&str> = Vec::new();
-            for word in &words[1..] {
-                let clean = bare(word);
-                if !after_options && clean == "--" {
-                    after_options = true;
+        let (is_rm, is_ps, is_cmd) = (base == "rm" || base == "rm.exe", PS_REMOVE.contains(&base), matches!(base, "rd" | "rmdir" | "del" | "erase"));
+        if is_rm || is_ps {
+            let (mut recursive, mut after_opts, mut targets) = (false, false, Vec::new());
+            for w in &words[1..] {
+                let c = bare(w);
+                if !after_opts && c == "--" { after_opts = true; continue; }
+                let cmd_sw = is_cmd && c.len() == 2 && c.starts_with('/') && c.as_bytes()[1].is_ascii_alphabetic();
+                if !after_opts && (c.starts_with('-') || cmd_sw) {
+                    let letters = c.len() > 1 && c[1..].bytes().all(|b| b.is_ascii_alphabetic());
+                    if is_rm && ((letters && c[1..].contains(['r', 'R'])) || c.eq_ignore_ascii_case("--recursive")) { recursive = true; }
+                    if is_ps && (c.eq_ignore_ascii_case("-recurse") || c.eq_ignore_ascii_case("-recurse:$true") || c.eq_ignore_ascii_case("-r") || (is_cmd && c.eq_ignore_ascii_case("/s"))) { recursive = true; }
+                    if let Some(p) = path_value(c) { targets.push(p); }
                     continue;
                 }
-                let cmd_switch = is_cmd_remove && clean.len() == 2 && clean.starts_with('/') && clean.as_bytes()[1].is_ascii_alphabetic();
-                if !after_options && (clean.starts_with('-') || cmd_switch) {
-                    let letters = clean.len() > 1 && clean[1..].bytes().all(|b| b.is_ascii_alphabetic());
-                    if is_rm && ((letters && clean[1..].contains(['r', 'R'])) || clean.eq_ignore_ascii_case("--recursive")) {
-                        recursive = true;
-                    }
-                    if is_ps_remove
-                        && (clean.eq_ignore_ascii_case("-recurse")
-                            || clean.eq_ignore_ascii_case("-recurse:$true")
-                            || clean.eq_ignore_ascii_case("-r")
-                            || (is_cmd_remove && clean.eq_ignore_ascii_case("/s")))
-                    {
-                        recursive = true;
-                    }
-                    if let Some(path) = path_value(clean) {
-                        targets.push(path);
-                    }
-                    continue;
-                }
-                targets.push(word);
+                targets.push(w);
             }
             if recursive {
                 if let Some(bad) = targets.iter().find(|t| catastrophic(t)) {
@@ -695,189 +356,60 @@ pub fn bypass_hazard(command: &str) -> Option<String> {
             }
         }
 
-        // 3. A force-push.
-        if let Some((at, "push")) = git_verb(words) {
-            let mut next = at + 1;
-            let mut after_options = false;
-            while next < words.len() {
-                let word = bare(&words[next]);
-                next += 1;
-                if !after_options && word == "--" {
-                    after_options = true;
-                    continue;
+        if let Some(g) = parse_git(words, None, false).filter(|g| g.verb == "push") {
+            let (mut i, mut after_opts) = (0, false);
+            while i < g.args.len() {
+                let w = g.args[i].as_str();
+                i += 1;
+                if !after_opts && w == "--" { after_opts = true; continue; }
+                if !after_opts {
+                    if PUSH_VALUE_FLAGS.contains(&w) { i += 1; continue; }
+                    let short = w.len() > 1 && w.starts_with('-') && !w.starts_with("--") && w[1..].bytes().all(|b| b.is_ascii_alphanumeric()) && w[1..].contains('f');
+                    if w == "--force" || w == "--force-with-lease" || w.starts_with("--force-with-lease=") || short {
+                        return Some(format!("[bypass guardrail] Blocked force-push ({w}); push without force or ask the user."));
+                    }
+                    if w.starts_with('-') { continue; }
                 }
-                if !after_options {
-                    if PUSH_VALUE_FLAGS.contains(&word) {
-                        next += 1;
-                        continue;
-                    }
-                    let short = word.len() > 1
-                        && word.starts_with('-')
-                        && !word.starts_with("--")
-                        && word[1..].bytes().all(|b| b.is_ascii_alphanumeric())
-                        && word[1..].contains('f');
-                    if word == "--force" || word == "--force-with-lease" || word.starts_with("--force-with-lease=") || short {
-                        return Some(format!("[bypass guardrail] Blocked force-push ({word}); push without force or ask the user."));
-                    }
-                    if word.starts_with('-') {
-                        continue;
-                    }
-                }
-                if word.starts_with('+') && word.len() > 1 {
-                    return Some(format!("[bypass guardrail] Blocked force-push ({word}); push without force or ask the user."));
+                if w.starts_with('+') && w.len() > 1 {
+                    return Some(format!("[bypass guardrail] Blocked force-push ({w}); push without force or ask the user."));
                 }
             }
         }
 
-        // 4. A secrets file read by the shell, or fed to a command with `<`.
-        for (at, word) in words.iter().enumerate() {
-            if word == "<" && words.get(at + 1).is_some_and(|next| secret(next)) {
-                return Some(blocked_read(&words[at + 1]));
-            }
-            if word.len() > 1 && word.starts_with('<') && !word.starts_with("<<") && secret(&word[1..]) {
-                return Some(blocked_read(&word[1..]));
-            }
+        for (at, w) in words.iter().enumerate() {
+            if w == "<" && words.get(at + 1).is_some_and(|n| secret(n)) { return Some(blocked_read(&words[at + 1])); }
+            if w.len() > 1 && w.starts_with('<') && !w.starts_with("<<") && secret(&w[1..]) { return Some(blocked_read(&w[1..])); }
         }
-        if READERS.contains(&base.as_str()) {
-            let mut after_options = false;
-            let mut at = 1;
-            while at < words.len() {
-                let (word, clean) = (&words[at], bare(&words[at]));
-                at += 1;
-                if !after_options && clean == "--" {
-                    after_options = true;
-                    continue;
-                }
-                if !after_options && clean.starts_with('-') {
-                    if let Some(path) = path_value(clean).filter(|path| secret(path)) {
-                        return Some(blocked_read(path));
-                    }
-                    let low = clean.to_ascii_lowercase();
-                    if READ_VALUE_FLAGS.contains(&low.as_str()) || reader_value_flags(&base).contains(&clean) {
-                        at += 1;
-                    }
-                    continue;
-                }
-                if redirect(clean, &mut at) {
-                    continue;
-                }
-                if secret(word) {
-                    return Some(blocked_read(word));
-                }
-            }
-        } else if SEARCHERS.contains(&base.as_str()) {
-            let (mut after_options, mut saw_expression, mut skipped_pattern) = (false, false, false);
-            let mut at = 1;
-            while at < words.len() {
-                let (word, clean) = (&words[at], bare(&words[at]));
-                at += 1;
-                if !after_options && clean == "--" {
-                    after_options = true;
-                    continue;
-                }
-                if !after_options && clean.starts_with('-') {
-                    if matches!(clean, "-e" | "--regexp" | "-f" | "--file") {
-                        saw_expression = true;
-                        if matches!(clean, "-f" | "--file") && words.get(at).is_some_and(|next| secret(next)) {
-                            return Some(blocked_read(&words[at]));
-                        }
-                    } else if clean.starts_with("--regexp=")
-                        || clean.starts_with("--file=")
-                        || (clean.len() > 2 && (clean.starts_with("-e") || clean.starts_with("-f")))
-                    {
-                        saw_expression = true;
-                        let file = clean.strip_prefix("--file=").or_else(|| clean.strip_prefix("-f")).unwrap_or_default();
-                        if !file.is_empty() && secret(file) {
-                            return Some(blocked_read(file));
-                        }
-                    }
-                    if SEARCH_VALUE_FLAGS.contains(&clean) || (base == "awk" && matches!(clean, "-F" | "-v")) {
-                        at += 1;
-                    }
-                    continue;
-                }
-                if redirect(clean, &mut at) {
-                    continue;
-                }
-                if !saw_expression && !skipped_pattern {
-                    skipped_pattern = true;
-                    continue;
-                }
-                if secret(word) {
-                    return Some(blocked_read(word));
-                }
-            }
-        }
+        if let Some(reason) = check_secret_read(base, words) { return Some(reason); }
     }
     None
 }
 
-// ---------------------------------------------------------------------------------------------
-// The repeating-call circuit breaker (F185).
+pub fn repeat_threshold(pref: Option<&str>) -> u32 { pref.and_then(|v| v.trim().parse::<u32>().ok()).filter(|&n| n >= 2).unwrap_or(0) }
+pub fn repeat_trips(run: u64, threshold: u32) -> bool { threshold >= 2 && run >= u64::from(threshold) }
 
-/// The board preference that turns the breaker on: the run of identical calls that pauses a
-/// session, 2 or more. Absent, 0 or anything else leaves it off.
-pub const REPEAT_PREF: &str = "ui.repeat_stop_after";
-
-/// The threshold a preference's value gives, 0 for off.
-pub fn repeat_threshold(pref: Option<&str>) -> u32 {
-    pref.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| *n >= 2).unwrap_or(0)
-}
-
-/// Whether a run of this many identical calls, as the board counts them, should pause the session.
-pub fn repeat_trips(run: u64, threshold: u32) -> bool {
-    threshold >= 2 && run >= u64::from(threshold)
-}
-
-/// A run of identical calls that reached the threshold.
 #[derive(Debug, PartialEq, Eq, Clone)]
-pub struct Repeat {
-    pub tool: String,
-    pub n: u32,
-    pub desc: Option<String>,
-}
+pub struct Repeat { pub tool: String, pub n: u32, pub desc: Option<String> }
+impl Repeat { pub fn line(&self) -> String { format!("Paused: repeating {} \u{d7}{}", self.tool, self.n) } }
 
-impl Repeat {
-    /// The task's line while it is paused for this.
-    pub fn line(&self) -> String {
-        format!("Paused: repeating {} \u{d7}{}", self.tool, self.n)
-    }
-}
-
-/// The trailing run of identical calls of the main session since its latest prompt, when it has
-/// reached the threshold: `PostToolUse` and `PostToolUseFailure` events compared by `hash`, a
-/// sub-agent's (`agent_id`) skipped. None when the threshold is under 2.
 pub fn repeat_stop(events: &[Value], threshold: u32) -> Option<Repeat> {
-    if threshold < 2 {
-        return None;
-    }
-    let text = |event: &Value, key: &str| event[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    if threshold < 2 { return None; }
+    let text = |ev: &Value, k: &str| ev[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     let (mut hash, mut tool, mut desc, mut n) = (None::<String>, String::new(), None::<String>, 0u32);
-    for event in events {
-        if event.get("agent_id").is_some_and(|id| !id.is_null()) {
-            continue;
-        }
-        let name = event["hook_event_name"].as_str().unwrap_or_default();
-        if name == "UserPromptSubmit" {
-            (hash, tool, desc, n) = (None, String::new(), None, 0);
-            continue;
-        }
-        if name != "PostToolUse" && name != "PostToolUseFailure" {
-            continue;
-        }
-        let Some(this) = text(event, "hash") else {
-            continue;
-        };
-        if hash.as_deref() == Some(this.as_str()) {
-            n = n.saturating_add(1);
-            if let Some(said) = text(event, "desc") {
-                desc = Some(said);
+    for ev in events {
+        if ev.get("agent_id").is_some_and(|id| !id.is_null()) { continue; }
+        match ev["hook_event_name"].as_str().unwrap_or_default() {
+            "UserPromptSubmit" => (hash, tool, desc, n) = (None, String::new(), None, 0),
+            "PostToolUse" | "PostToolUseFailure" => {
+                let Some(this) = text(ev, "hash") else { continue };
+                if hash.as_deref() == Some(this.as_str()) {
+                    n = n.saturating_add(1);
+                    if let Some(s) = text(ev, "desc") { desc = Some(s); }
+                } else {
+                    (tool, desc, hash, n) = (text(ev, "tool_name").unwrap_or_else(|| "tool".to_owned()), text(ev, "desc"), Some(this), 1);
+                }
             }
-        } else {
-            tool = text(event, "tool_name").unwrap_or_else(|| "tool".to_owned());
-            desc = text(event, "desc");
-            hash = Some(this);
-            n = 1;
+            _ => {}
         }
     }
     (n >= threshold).then_some(Repeat { tool, n, desc })

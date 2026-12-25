@@ -11,6 +11,7 @@ pub mod exchange;
 pub mod governance_store;
 pub mod legacy_sync;
 pub mod outcomes_io;
+pub mod util;
 
 pub use catalog_io::{CatalogWriteSummary, read_fresh_catalog, refresh_catalog};
 pub use db::{

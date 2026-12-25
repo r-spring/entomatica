@@ -69,20 +69,15 @@ pub struct RawOutcomeReceipt {
     /// User/card selected classification labels.
     pub selected: RawLabels,
     /// Optional advisory snapshot.
-    #[serde(default)]
-    pub advisory: Option<RawAdvisory>,
+    #[serde(default)] pub advisory: Option<RawAdvisory>,
     /// Agent provider name.
-    #[serde(default)]
-    pub provider: Option<String>,
+    #[serde(default)] pub provider: Option<String>,
     /// Requested model identifier.
-    #[serde(default)]
-    pub requested_model: Option<String>,
+    #[serde(default)] pub requested_model: Option<String>,
     /// Served model identifier (preferred over `requested_model`).
-    #[serde(default)]
-    pub served_model: Option<String>,
+    #[serde(default)] pub served_model: Option<String>,
     /// Requested effort tier.
-    #[serde(default)]
-    pub requested_effort: Option<String>,
+    #[serde(default)] pub requested_effort: Option<String>,
     /// Execution profile (`"provider-defaults"` or `"strict:..."`).
     pub profile: String,
     /// Terminal card disposition.
@@ -90,27 +85,21 @@ pub struct RawOutcomeReceipt {
     /// Must always be `true` (completion alone is never a pass).
     pub independent_review_required: bool,
     /// Optional human verdict from Finish / Merge / Discard.
-    #[serde(default)]
-    pub human_review: Option<RawHumanReview>,
+    #[serde(default)] pub human_review: Option<RawHumanReview>,
     /// True if interrupted before completion.
     pub interrupted: bool,
     /// Total tokens measured, when available.
-    #[serde(default)]
-    pub tokens_measured: Option<u64>,
+    #[serde(default)] pub tokens_measured: Option<u64>,
     /// Fresh uncached tokens measured, when available (`<= tokens_measured`).
-    #[serde(default)]
-    pub fresh_tokens_measured: Option<u64>,
+    #[serde(default)] pub fresh_tokens_measured: Option<u64>,
     /// Optional quota delta in basis points.
-    #[serde(default)]
-    pub quota_delta_bps: Option<i32>,
+    #[serde(default)] pub quota_delta_bps: Option<i32>,
     /// RFC 3339 timestamp when card reached its terminal resolution.
     pub resolved_at: String,
     /// Active duration in milliseconds (preferred).
-    #[serde(default)]
-    pub active_ms: Option<u64>,
+    #[serde(default)] pub active_ms: Option<u64>,
     /// Elapsed wall/active duration in milliseconds.
-    #[serde(default)]
-    pub elapsed_ms: Option<u64>,
+    #[serde(default)] pub elapsed_ms: Option<u64>,
 }
 
 /// Validated human review ready to append as a `review` event.
@@ -199,230 +188,106 @@ pub struct MeasurementPatch {
 }
 
 /// Validates and normalizes a [`RawOutcomeReceipt`] against strict privacy and integrity rules.
-pub fn prepare_card_outcome(
-    raw: &RawOutcomeReceipt,
-    file_stem: &str,
-) -> Result<OutcomeDisposition, CoreError> {
+pub fn prepare_card_outcome(raw: &RawOutcomeReceipt, file_stem: &str) -> Result<OutcomeDisposition, CoreError> {
     if raw.version != 1 || !raw.independent_review_required {
-        return Err(CoreError::UnsupportedReceipt(
-            "expected version 1 with independent_review_required = true".to_string(),
-        ));
+        return Err(CoreError::UnsupportedReceipt("expected version 1 with independent_review_required = true".into()));
     }
-    if !valid_card_code(&raw.card_id) || raw.card_id != file_stem {
-        return Err(CoreError::UnsupportedReceipt(
-            "invalid card_id or mismatch with filename stem".to_string(),
-        ));
+    if !valid_id(&raw.card_id, 96, b"_-") || raw.card_id != file_stem {
+        return Err(CoreError::UnsupportedReceipt("invalid card_id or mismatch with filename stem".into()));
     }
-    if !valid_card_code(&raw.objective) {
-        return Err(CoreError::UnsupportedReceipt(
-            "invalid objective identifier".to_string(),
-        ));
+    if !valid_id(&raw.objective, 96, b"_-") {
+        return Err(CoreError::UnsupportedReceipt("invalid objective identifier".into()));
     }
-    let project_hash = ProjectHash::parse_hex(&raw.project_hash)?;
-    let input_digest = Sha256Hex::parse_hex(&raw.input_digest)?;
-    let complexity = Score::new(raw.selected.complexity)?;
-    let difficulty = Score::new(raw.selected.difficulty)?;
-    let _inf_c = Score::new(raw.inferred.complexity)?;
-    let _inf_d = Score::new(raw.inferred.difficulty)?;
+    let (project_hash, input_digest) = (ProjectHash::parse_hex(&raw.project_hash)?, Sha256Hex::parse_hex(&raw.input_digest)?);
+    let (complexity, difficulty) = (Score::new(raw.selected.complexity)?, Score::new(raw.selected.difficulty)?);
+    let _ = (Score::new(raw.inferred.complexity)?, Score::new(raw.inferred.difficulty)?);
+    let human_review = raw.human_review.as_ref().map(|hr| validate_human_review(hr, &raw.card_id)).transpose()?;
 
-    let human_review = match &raw.human_review {
-        Some(hr) => {
-            if hr.verdict != "pass" && hr.verdict != "fail" {
-                return Err(CoreError::UnauthorizedReview(
-                    "human review verdict must be 'pass' or 'fail'".to_string(),
-                ));
-            }
-            let reviewer = hr
-                .reviewer
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("human/operator");
-            if !valid_reviewer_id(reviewer) || reviewer == format!("card/{}", raw.card_id) {
-                return Err(CoreError::UnauthorizedReview(
-                    "invalid or self-authored reviewer".to_string(),
-                ));
-            }
-            let evidence = hr.evidence.trim();
-            if evidence.is_empty() || evidence.chars().count() > MAX_EVIDENCE_CHARS {
-                return Err(CoreError::invalid_field(
-                    "evidence",
-                    "must be 1..=400 characters",
-                ));
-            }
-            Some(ValidatedReview {
-                verdict: hr.verdict.clone(),
-                reviewer: reviewer.to_string(),
-                evidence: evidence.to_string(),
-            })
-        }
-        None => None,
-    };
-
-    if raw.interrupted
-        || raw.resolution == Resolution::Cancelled
-        || (raw.resolution == Resolution::Discarded && human_review.is_none())
-    {
+    if raw.interrupted || raw.resolution == Resolution::Cancelled || (raw.resolution == Resolution::Discarded && human_review.is_none()) {
         return Ok(OutcomeDisposition::Unfinished);
     }
-
     let role = match raw.selected.role {
-        Role::Unknown => {
-            if raw.objective != raw.card_id {
-                Role::Delegated
-            } else {
-                Role::Standalone
-            }
-        }
+        Role::Unknown if raw.objective != raw.card_id => Role::Delegated,
+        Role::Unknown => Role::Standalone,
         other => other,
     };
-    let sources = match raw.selected.sources {
-        Sources::Unknown => Sources::Single,
-        other => other,
-    };
-
-    let profile = if raw.profile == "provider-defaults" {
-        "provider-defaults".to_string()
-    } else if let Some(rest) = raw.profile.strip_prefix("strict:") {
-        if rest.is_empty() || rest.len() > 256 {
-            return Err(CoreError::invalid_field(
-                "profile",
-                "invalid strict profile",
-            ));
-        }
-        let h = ProjectHash::from_str_hash(&raw.profile);
-        format!("strict-{h}")
-    } else {
-        return Err(CoreError::invalid_field(
-            "profile",
-            "unsupported profile format",
-        ));
-    };
-
+    let sources = match raw.selected.sources { Sources::Unknown => Sources::Single, other => other };
+    let profile = normalize_profile(&raw.profile)?;
     let usage = match (raw.tokens_measured, raw.fresh_tokens_measured) {
-        (Some(t), Some(f)) => Some(TokenUsage::new(Tokens::new(t), Some(Tokens::new(f)))?),
-        (Some(t), None) => Some(TokenUsage::new(Tokens::new(t), None)?),
-        (None, Some(_)) => {
-            return Err(CoreError::InvalidTokenUsage(
-                "fresh_tokens_measured requires tokens_measured".to_string(),
-            ));
-        }
+        (Some(t), f) => Some(TokenUsage::new(Tokens::new(t), f.map(Tokens::new))?),
+        (None, Some(_)) => return Err(CoreError::InvalidTokenUsage("fresh_tokens_measured requires tokens_measured".into())),
         (None, None) => None,
     };
-
     if parse_rfc3339_epoch_secs(&raw.resolved_at).is_none() {
         return Err(CoreError::InvalidTimestamp(raw.resolved_at.clone()));
     }
-
-    let served_raw = raw
-        .served_model
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or(raw.requested_model.as_deref().filter(|s| !s.is_empty()))
-        .unwrap_or("unknown");
-    let effort_raw = raw
-        .requested_effort
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown");
-    let (model, effort) = normalize_setting(served_raw, effort_raw);
+    fn non_empty(s: &Option<String>) -> Option<&str> { s.as_deref().filter(|v| !v.is_empty()) }
+    let (model, effort) = normalize_setting(
+        non_empty(&raw.served_model).or_else(|| non_empty(&raw.requested_model)).unwrap_or("unknown"),
+        non_empty(&raw.requested_effort).unwrap_or("unknown"),
+    );
     if model != "unknown" && !valid_model(&model) {
         return Err(CoreError::InvalidModel(model));
     }
-
-    let provider = match raw.provider.as_deref().unwrap_or("unknown") {
-        "claude" => Provider::Claude,
-        "codex" => Provider::Codex,
-        "grok" => Provider::Grok,
-        "antigravity" => Provider::Antigravity,
-        "unknown" => Provider::Unknown,
-        other => {
-            return Err(CoreError::invalid_field(
-                "provider",
-                format!("unknown provider '{other}'"),
-            ));
-        }
-    };
-
+    let prov = raw.provider.as_deref().unwrap_or("unknown");
+    let provider = Provider::parse_str(prov)
+        .ok_or_else(|| CoreError::invalid_field("provider", format!("unknown provider '{prov}'")))?;
     let src = raw.source.as_str();
-    let duration = raw.active_ms.or(raw.elapsed_ms).map(MilliSeconds::new);
-
     Ok(OutcomeDisposition::Ingest(Box::new(PreparedOutcome {
-        source: raw.source,
-        card_id: raw.card_id.clone(),
+        source: raw.source, card_id: raw.card_id.clone(),
         task_key: format!("{src}/{project_hash}/{}", raw.card_id),
         objective_key: format!("{src}/{project_hash}/{}", raw.objective),
-        input_digest,
-        project_hash,
-        family: raw.selected.family,
-        operation: raw.selected.operation,
-        complexity,
-        difficulty,
-        role,
-        sources,
-        profile,
-        provider,
-        model,
-        effort,
-        resolution: raw.resolution,
-        usage,
-        duration,
-        quota_delta_bps: raw.quota_delta_bps,
-        resolved_at: raw.resolved_at.clone(),
-        human_review,
+        input_digest, project_hash, family: raw.selected.family, operation: raw.selected.operation,
+        complexity, difficulty, role, sources, profile, provider, model, effort,
+        resolution: raw.resolution, usage, duration: raw.active_ms.or(raw.elapsed_ms).map(MilliSeconds::new),
+        quota_delta_bps: raw.quota_delta_bps, resolved_at: raw.resolved_at.clone(), human_review,
     })))
 }
 
 /// Computes an append-only measurement backfill patch when `existing` shares `incoming.input_digest`.
-pub fn compute_late_patch(
-    existing: &Attempt,
-    incoming: &PreparedOutcome,
-) -> Option<MeasurementPatch> {
+pub fn compute_late_patch(existing: &Attempt, incoming: &PreparedOutcome) -> Option<MeasurementPatch> {
     if existing.input_digest.as_deref() != Some(incoming.input_digest.to_hex().as_str()) {
         return None;
     }
-    let mut patch = MeasurementPatch::default();
-    if let Some(u) = incoming.usage {
-        if existing.tokens.is_none() {
-            patch.tokens = Some(u.total);
+    let unset = |s: &str| s.is_empty() || s == "unknown";
+    let patch = MeasurementPatch {
+        tokens: existing.tokens.is_none().then(|| incoming.usage.map(|u| u.total)).flatten(),
+        fresh: existing.fresh.is_none().then(|| incoming.usage.and_then(|u| u.fresh)).flatten(),
+        duration: existing.duration.is_none().then_some(incoming.duration).flatten(),
+        model: (unset(&existing.model) && incoming.model != "unknown").then(|| incoming.model.clone()),
+        effort: (unset(&existing.effort) && incoming.effort != "unknown").then(|| incoming.effort.clone()),
+    };
+    (patch != MeasurementPatch::default()).then_some(patch)
+}
+
+fn validate_human_review(hr: &RawHumanReview, card_id: &str) -> Result<ValidatedReview, CoreError> {
+    if !matches!(hr.verdict.as_str(), "pass" | "fail") {
+        return Err(CoreError::UnauthorizedReview("human review verdict must be 'pass' or 'fail'".into()));
+    }
+    let reviewer = hr.reviewer.as_deref().filter(|s| !s.is_empty()).unwrap_or("human/operator");
+    if !valid_id(reviewer, 80, b"._:/-") || reviewer == format!("card/{card_id}") {
+        return Err(CoreError::UnauthorizedReview("invalid or self-authored reviewer".into()));
+    }
+    let evidence = hr.evidence.trim();
+    if evidence.is_empty() || evidence.chars().count() > MAX_EVIDENCE_CHARS {
+        return Err(CoreError::invalid_field("evidence", "must be 1..=400 characters"));
+    }
+    Ok(ValidatedReview { verdict: hr.verdict.clone(), reviewer: reviewer.to_owned(), evidence: evidence.to_owned() })
+}
+
+fn normalize_profile(profile: &str) -> Result<String, CoreError> {
+    if profile == "provider-defaults" {
+        Ok(profile.to_owned())
+    } else if let Some(rest) = profile.strip_prefix("strict:") {
+        if rest.is_empty() || rest.len() > 256 {
+            return Err(CoreError::invalid_field("profile", "invalid strict profile"));
         }
-        if existing.fresh.is_none()
-            && let Some(f) = u.fresh
-        {
-            patch.fresh = Some(f);
-        }
-    }
-    if existing.duration.is_none() && incoming.duration.is_some() {
-        patch.duration = incoming.duration;
-    }
-    if (existing.model.is_empty() || existing.model == "unknown") && incoming.model != "unknown" {
-        patch.model = Some(incoming.model.clone());
-    }
-    if (existing.effort.is_empty() || existing.effort == "unknown") && incoming.effort != "unknown"
-    {
-        patch.effort = Some(incoming.effort.clone());
-    }
-    if patch.tokens.is_none()
-        && patch.fresh.is_none()
-        && patch.duration.is_none()
-        && patch.model.is_none()
-        && patch.effort.is_none()
-    {
-        None
+        Ok(format!("strict-{}", ProjectHash::from_str_hash(profile)))
     } else {
-        Some(patch)
+        Err(CoreError::invalid_field("profile", "unsupported profile format"))
     }
 }
 
-fn valid_card_code(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 96
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-fn valid_reviewer_id(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 80
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
+fn valid_id(s: &str, max_len: usize, extra: &[u8]) -> bool {
+    !s.is_empty() && s.len() <= max_len && s.bytes().all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
 }

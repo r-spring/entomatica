@@ -1,267 +1,119 @@
-// Entomatica board page: solid hover and keyboard-focus tooltip layer.
-// Replaces slow, single-line native browser tooltips with a crisp, readable, theme-aware popover
-// for every control carrying a `title` attribute (including inside open modal dialogs and over
-// disabled buttons). Never intercepts clicks or permanently strips `title`.
+// Entomatica board page: theme-aware hover and focus tooltip layer for `title` controls.
+// Fast-paths unchanged pointermove targets, coalesces hit-testing in rAF, only runs elementsFromPoint
+// over containers with disabled controls, and reuses clampPopup when in the browser.
 (function (root) {
   'use strict';
+  const SHOW_DELAY_MS = 260, SWITCH_DELAY_MS = 80, FOCUS_DELAY_MS = 140, VIEWPORT_PAD = 8, ANCHOR_GAP = 7;
 
-  const SHOW_DELAY_MS = 260;
-  const SWITCH_DELAY_MS = 80;
-  const FOCUS_DELAY_MS = 140;
-  const VIEWPORT_PAD = 8;
-  const ANCHOR_GAP = 7;
-
-  function tipTextOf(node) {
-    if (!node || typeof node.getAttribute !== 'function') return '';
-    const live = node.getAttribute('title');
-    if (typeof live === 'string' && live.trim()) return live.trim();
-    const saved = node.dataset ? node.dataset.tipSaved : '';
-    return typeof saved === 'string' && saved.trim() ? saved.trim() : '';
-  }
-
-  function findTipTarget(start) {
-    let cur = start;
-    while (cur && cur.nodeType === 1) {
-      if (cur.tagName === 'OPTION') return null;
-      if (tipTextOf(cur)) return cur;
-      cur = cur.parentElement;
-    }
-    return null;
-  }
-
-  // Compute clamped viewport coordinates for a tooltip anchored to `rect`.
-  // Prefers below the target; flips above if space below is insufficient and above has more room.
+  const tipTextOf = (node) => { if (typeof node?.getAttribute !== 'function') return ''; const s = node.getAttribute('title') || node.dataset?.tipSaved || ''; return typeof s === 'string' ? s.trim() : ''; };
+  function findTipTarget(start) { for (let c = start; c && c.nodeType === 1; c = c.parentElement) { if (c.tagName === 'OPTION') return null; if (tipTextOf(c)) return c; } return null; }
   function computeTipPosition(rect, tipSize, viewport, { gap = ANCHOR_GAP, pad = VIEWPORT_PAD } = {}) {
-    const vw = Math.max(1, Number(viewport && viewport.width) || 0);
-    const vh = Math.max(1, Number(viewport && viewport.height) || 0);
-    const tw = Math.max(0, Number(tipSize && tipSize.width) || 0);
-    const th = Math.max(0, Number(tipSize && tipSize.height) || 0);
-
-    const spaceBelow = vh - rect.bottom - gap - pad;
-    const spaceAbove = rect.top - gap - pad;
-    const placeAbove = spaceBelow < th && spaceAbove > spaceBelow;
-
-    let top = placeAbove ? rect.top - gap - th : rect.bottom + gap;
-    const maxTop = Math.max(pad, vh - th - pad);
-    top = Math.min(maxTop, Math.max(pad, top));
-
-    let left = rect.left + (rect.width - tw) / 2;
-    const maxLeft = Math.max(pad, vw - tw - pad);
-    left = Math.min(maxLeft, Math.max(pad, left));
-
-    return { left: Math.round(left), top: Math.round(top), placement: placeAbove ? 'top' : 'bottom' };
+    const vw = Math.max(1, Number(viewport?.width) || 0), vh = Math.max(1, Number(viewport?.height) || 0), tw = Math.max(0, Number(tipSize?.width) || 0), th = Math.max(0, Number(tipSize?.height) || 0);
+    const below = vh - rect.bottom - gap - pad, above = rect.top - gap - pad, up = below < th && above > below;
+    return { left: Math.round(Math.min(Math.max(pad, vw - tw - pad), Math.max(pad, rect.left + (rect.width - tw) / 2))), top: Math.round(Math.min(Math.max(pad, vh - th - pad), Math.max(pad, up ? rect.top - gap - th : rect.bottom + gap))), placement: up ? 'top' : 'bottom' };
   }
-
-  function stashTitle(node) {
-    if (!node || !node.hasAttribute || !node.hasAttribute('title')) return;
-    const val = node.getAttribute('title');
-    if (typeof val === 'string' && val.trim()) {
-      node.dataset.tipSaved = val;
-      node.removeAttribute('title');
-    }
-  }
-
-  function restoreTitle(node) {
-    if (!node || !node.dataset || !('tipSaved' in node.dataset)) return;
-    const saved = node.dataset.tipSaved;
-    delete node.dataset.tipSaved;
-    // Never overwrite if live code updated `title` while hovered.
-    if (saved && node.hasAttribute && !node.hasAttribute('title')) {
-      node.setAttribute('title', saved);
-    }
-  }
+  const stashTitle = (n) => { const v = n?.hasAttribute?.('title') ? n.getAttribute('title') : ''; if (typeof v === 'string' && v.trim()) { n.dataset.tipSaved = v; n.removeAttribute('title'); } };
+  const restoreTitle = (n) => { if (!n?.dataset || !('tipSaved' in n.dataset)) return; const s = n.dataset.tipSaved; delete n.dataset.tipSaved; if (s && n.hasAttribute && !n.hasAttribute('title')) n.setAttribute('title', s); };
 
   function attach(doc = typeof document !== 'undefined' ? document : null) {
-    if (!doc || !doc.body || typeof doc.createElement !== 'function') return { hide() {}, destroy() {} };
-
+    if (!doc?.body || typeof doc.createElement !== 'function') return { hide() {}, destroy() {} };
     const tip = doc.createElement('div');
-    tip.className = 'vs ea-tip';
-    tip.setAttribute('role', 'tooltip');
-    tip.hidden = true;
-
-    let active = null;
-    let shown = false;
-    let timer = null;
-    let lastShownAt = 0;
-
-    function scaleOf() {
-      const s = typeof uiScale === 'function' ? uiScale() : 1;
-      return Number.isFinite(s) && s > 0 ? s : 1;
-    }
-
-    function clearTimer() {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-    }
+    tip.className = 'vs ea-tip'; tip.setAttribute('role', 'tooltip'); tip.hidden = true;
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 0);
+    const caf = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
+    let active = null, shown = false, timer = null, moveRaf = null, pending = null, lastRawTarget = null, lastShownAt = 0;
 
     function hide() {
-      clearTimer();
-      if (shown) {
-        shown = false;
-        lastShownAt = Date.now();
-      }
-      tip.hidden = true;
-      tip.removeAttribute('data-placement');
-      if (active) {
-        restoreTitle(active);
-        active = null;
-      }
+      if (timer !== null) { clearTimeout(timer); timer = null; }
+      pending = null;
+      if (moveRaf !== null) { caf(moveRaf); moveRaf = null; }
+      lastRawTarget = null;
+      if (shown) { shown = false; lastShownAt = Date.now(); }
+      tip.hidden = true; tip.removeAttribute('data-placement');
+      if (active) { restoreTitle(active); active = null; }
     }
-
     function showNow(node) {
-      if (!node || !node.isConnected) {
-        hide();
-        return;
-      }
-      const text = tipTextOf(node);
-      if (!text) {
-        hide();
-        return;
-      }
-      // Re-stash in case live JS refreshed `node.title` before the delay fired.
+      const text = node?.isConnected ? tipTextOf(node) : '';
+      if (!text) { hide(); return; }
       stashTitle(node);
-      const host = (typeof node.closest === 'function' && node.closest('dialog[open]')) || doc.body;
+      const host = node.closest?.('dialog[open]') || doc.body;
       if (tip.parentNode !== host) host.appendChild(tip);
-
-      tip.textContent = text;
-      tip.style.left = '-9999px';
-      tip.style.top = '-9999px';
-      tip.hidden = false;
-
-      const s = scaleOf();
-      const raw = node.getBoundingClientRect();
-      const rect = {
-        left: raw.left / s,
-        top: raw.top / s,
-        right: raw.right / s,
-        bottom: raw.bottom / s,
-        width: raw.width / s,
-        height: raw.height / s,
-      };
-      const tipRect = tip.getBoundingClientRect();
-      const tipSize = { width: tipRect.width / s, height: tipRect.height / s };
-      const viewport = {
-        width: (doc.documentElement.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 800)) / s,
-        height: (doc.documentElement.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 600)) / s,
-      };
-      const pos = computeTipPosition(rect, tipSize, viewport);
-      tip.style.left = `${pos.left}px`;
-      tip.style.top = `${pos.top}px`;
-      tip.dataset.placement = pos.placement;
+      tip.textContent = text; tip.style.left = '-9999px'; tip.style.top = '-9999px'; tip.hidden = false;
+      if (typeof root.EntomaticaCore?.clampPopup === 'function') {
+        const pos = root.EntomaticaCore.clampPopup(tip, node, null, { gap: ANCHOR_GAP, align: 'center', margin: VIEWPORT_PAD });
+        tip.dataset.placement = pos.flipped ? 'top' : 'bottom';
+      } else {
+        const s = (typeof uiScale === 'function' && uiScale()) || 1, r = node.getBoundingClientRect(), tr = tip.getBoundingClientRect();
+        const pos = computeTipPosition(
+          { left: r.left / s, top: r.top / s, right: r.right / s, bottom: r.bottom / s, width: r.width / s, height: r.height / s },
+          { width: tr.width / s, height: tr.height / s },
+          { width: (doc.documentElement.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 800)) / s, height: (doc.documentElement.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 600)) / s },
+        );
+        tip.style.left = `${pos.left}px`; tip.style.top = `${pos.top}px`; tip.dataset.placement = pos.placement;
+      }
       shown = true;
     }
-
     function enter(node, delay) {
       if (node === active && (shown || timer !== null)) return;
       if (active && active !== node) restoreTitle(active);
-      clearTimer();
-      active = node;
-      stashTitle(node);
+      if (timer !== null) clearTimeout(timer);
+      active = node; stashTitle(node);
       const warm = shown || Date.now() - lastShownAt < 250;
-      timer = setTimeout(() => {
-        timer = null;
-        showNow(node);
-      }, warm ? Math.min(delay, SWITCH_DELAY_MS) : delay);
+      timer = setTimeout(() => { timer = null; showNow(node); }, warm ? Math.min(delay, SWITCH_DELAY_MS) : delay);
     }
-
-    function hitUnderPointer(e) {
-      const direct = findTipTarget(e.target);
-      if (direct) return direct;
+    const hitPoint = (x, y) => {
       if (typeof doc.elementsFromPoint !== 'function') return null;
-      const list = doc.elementsFromPoint(e.clientX, e.clientY);
-      for (const item of list) {
-        if (item === tip) continue;
-        const found = findTipTarget(item);
-        if (found) return found;
-      }
+      for (const item of doc.elementsFromPoint(x, y)) if (item !== tip) { const f = findTipTarget(item); if (f) return f; }
       return null;
-    }
-
-    const onPointerMove = (e) => {
-      if (e.buttons) {
-        if (shown || active) hide();
-        return;
-      }
-      const target = hitUnderPointer(e);
-      if (!target) {
-        if (active) hide();
-        return;
-      }
+    };
+    const flushMove = () => {
+      moveRaf = null; const p = pending; pending = null;
+      if (!p) return;
+      const direct = findTipTarget(p.target);
+      const hasDisabled = !direct && p.target?.nodeType === 1 && !!p.target.querySelector?.(':disabled');
+      lastRawTarget = hasDisabled ? null : p.target;
+      const target = direct || (hasDisabled ? hitPoint(p.x, p.y) : null);
+      if (!target) { if (active) hide(); return; }
       if (target !== active) enter(target, SHOW_DELAY_MS);
     };
-
+    const onPointerMove = (e) => {
+      if (e.buttons) { lastRawTarget = null; if (shown || active) hide(); return; }
+      if (e.target === lastRawTarget) return;
+      pending = { target: e.target, x: e.clientX, y: e.clientY };
+      if (moveRaf === null) moveRaf = raf(flushMove);
+    };
     const onFocusIn = (e) => {
-      const el = e.target;
-      if (!el || el.nodeType !== 1) return;
-      if (el.matches && (el.matches('input[type="text"], input[type="search"], textarea, [contenteditable]') || !el.matches(':focus-visible'))) return;
-      const target = findTipTarget(el);
+      const n = e.target;
+      if (!n || n.nodeType !== 1 || (n.matches && (n.matches('input[type="text"], input[type="search"], textarea, [contenteditable]') || !n.matches(':focus-visible')))) return;
+      const target = findTipTarget(n);
       if (target) enter(target, FOCUS_DELAY_MS);
     };
-
-    const onFocusOut = () => hide();
-    const onPointerDown = () => hide();
-    const onKeyDown = () => hide();
     const onScroll = () => { if (shown || active) hide(); };
-    const onLeaveDoc = () => hide();
-
-    doc.addEventListener('pointermove', onPointerMove, true);
-    doc.addEventListener('pointerdown', onPointerDown, true);
-    doc.addEventListener('click', onPointerDown, true);
-    doc.addEventListener('keydown', onKeyDown, true);
-    doc.addEventListener('wheel', onScroll, { capture: true, passive: true });
-    doc.addEventListener('scroll', onScroll, { capture: true, passive: true });
-    doc.addEventListener('focusin', onFocusIn, true);
-    doc.addEventListener('focusout', onFocusOut, true);
-    doc.addEventListener('pointerleave', onLeaveDoc);
-    if (typeof window !== 'undefined' && window.addEventListener) {
-      window.addEventListener('blur', onLeaveDoc);
-    }
-
+    const docEvs = [
+      ['pointermove', onPointerMove, true], ['pointerdown', hide, true], ['click', hide, true], ['keydown', hide, true],
+      ['wheel', onScroll, { capture: true, passive: true }], ['scroll', onScroll, { capture: true, passive: true }],
+      ['focusin', onFocusIn, true], ['focusout', hide, true], ['pointerleave', hide, false],
+    ];
+    for (const [ev, fn, opt] of docEvs) doc.addEventListener(ev, fn, opt);
+    if (typeof window !== 'undefined') window.addEventListener?.('blur', hide);
     return {
       hide,
       destroy() {
         hide();
-        doc.removeEventListener('pointermove', onPointerMove, true);
-        doc.removeEventListener('pointerdown', onPointerDown, true);
-        doc.removeEventListener('click', onPointerDown, true);
-        doc.removeEventListener('keydown', onKeyDown, true);
-        doc.removeEventListener('wheel', onScroll, true);
-        doc.removeEventListener('scroll', onScroll, true);
-        doc.removeEventListener('focusin', onFocusIn, true);
-        doc.removeEventListener('focusout', onFocusOut, true);
-        doc.removeEventListener('pointerleave', onLeaveDoc);
-        if (typeof window !== 'undefined' && window.removeEventListener) {
-          window.removeEventListener('blur', onLeaveDoc);
-        }
-        if (tip.parentNode) tip.remove();
+        for (const [ev, fn, opt] of docEvs) doc.removeEventListener(ev, fn, typeof opt === 'object' ? opt.capture : opt);
+        if (typeof window !== 'undefined') window.removeEventListener?.('blur', hide);
+        tip.remove?.();
       },
     };
   }
 
-  const api = {
-    SHOW_DELAY_MS,
-    SWITCH_DELAY_MS,
-    FOCUS_DELAY_MS,
-    tipTextOf,
-    findTipTarget,
-    computeTipPosition,
-    stashTitle,
-    restoreTitle,
-    attach,
-  };
-
-  if (typeof module === 'object' && module.exports) {
-    module.exports = api;
-  } else {
+  const api = { SHOW_DELAY_MS, SWITCH_DELAY_MS, FOCUS_DELAY_MS, tipTextOf, findTipTarget, computeTipPosition, stashTitle, restoreTitle, attach };
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else {
     root.BoardTooltip = api;
     if (typeof document !== 'undefined') {
-      const start = () => {
-        if (!root.__boardTooltipInstance) root.__boardTooltipInstance = attach(document);
-      };
-      if (document.body) start();
-      else document.addEventListener('DOMContentLoaded', start, { once: true });
+      const start = () => { if (!root.__boardTooltipInstance) root.__boardTooltipInstance = attach(document); };
+      if (document.body) start(); else document.addEventListener('DOMContentLoaded', start, { once: true });
     }
   }
 })(typeof globalThis !== 'undefined' ? globalThis : this);

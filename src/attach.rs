@@ -1,89 +1,88 @@
-//! What any terminal can do with a session the command holds: watch and type, send keys, read the
-//! screen as text, and stop it.
+//! Watch and type into a held session, send keys, read its screen as text, or stop it.
 use crate::board::{Board, Endpoint};
 use crate::tty;
 use crate::wire::{self, Request};
 use anyhow::{ensure, Result};
 use std::io::{self, IsTerminal, Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-// Ctrl+] leaves a session running and gives the terminal back, as telnet and ssh users expect.
-const LEAVE: u8 = 0x1d;
-// The same key as a Windows terminal reports it in win32-input-mode: key 221, character 29, down.
+const LEAVE: u8 = 0x1d; // Ctrl+] leaves a session running
 const LEAVE_WIN32: &[u8] = b"\x1b[221;27;29;1;";
+const RESET_TTY: &str = "\x1b[0m\x1b[?25h\x1b[?1049l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\r\n";
 
-fn leaves(keys: &[u8]) -> bool {
-    keys.contains(&LEAVE) || keys.windows(LEAVE_WIN32.len()).any(|w| w == LEAVE_WIN32)
+/// Exit code for `attach ID --frames` when the holder is pre-0.19.0 and sends no size.
+pub const NO_SIZE: u8 = 3;
+
+enum Ending { Left, Exited(i32), Gone }
+
+fn req(op: &str) -> Request { Request { op: op.into(), ..Request::default() } }
+fn ask(db: &Board, id: u32, r: Request) -> Result<(wire::Link, wire::Reply)> { wire::ask(&db.endpoint(id)?, r) }
+fn leaves(k: &[u8]) -> bool { k.contains(&LEAVE) || k.windows(LEAVE_WIN32.len()).any(|w| w == LEAVE_WIN32) }
+fn parse_exit(b: &[u8]) -> Option<i32> { <[u8; 4]>::try_from(b).ok().map(i32::from_le_bytes) }
+fn send_frame(to: &Mutex<wire::Pipe>, tag: u8, data: &[u8]) -> bool {
+    to.lock().is_ok_and(|mut p| wire::frame(&mut *p, tag, data).is_ok())
 }
 
-/// Show a held session in this terminal and pass every key to it. Closing the terminal, or
-/// Ctrl+], leaves the session running.
-pub fn attach(db: &Board, id: u32) -> Result<u8> {
-    let endpoint = db.endpoint(id)?;
-    let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
-    let (cols, rows) = if terminal {
-        tty::size().unwrap_or((0, 0))
-    } else {
-        (0, 0)
-    };
-    let (link, _) = wire::ask(
-        &endpoint,
-        Request {
-            op: "attach".into(),
-            cols,
-            rows,
-            ..Request::default()
-        },
-    )?;
-    let wire::Link { mut recv, send } = link;
-    let send = Arc::new(Mutex::new(send));
-    // Without a terminal on both sides this is a plain pipe, for a client that draws the session
-    // itself: bytes in are keys, bytes out are the screen.
-    let raw = if terminal {
-        Some(tty::Raw::enter()?)
-    } else {
-        None
-    };
+fn finish_ending(id: u32, ending: Ending, is_frames: bool) -> u8 {
+    match ending {
+        Ending::Exited(code) => {
+            eprintln!("Task #{id} ended with exit {code}.");
+            if is_frames { 0 } else { u8::try_from(code).unwrap_or(1) }
+        }
+        Ending::Gone => {
+            eprintln!("Task #{id}: the session's holder has gone. Check entomatica list.");
+            1
+        }
+        Ending::Left => {
+            if is_frames { eprintln!("Left task #{id} running."); }
+            else { eprintln!("Left task #{id} running. Come back with  entomatica attach {id}"); }
+            0
+        }
+    }
+}
 
-    let to = Arc::clone(&send);
+fn pump_recv(
+    mut recv: io::BufReader<wire::Pipe>,
+    done: mpsc::Sender<Ending>,
+    mut on_frame: impl FnMut(u8, &[u8]) -> Option<Ending> + Send + 'static,
+) {
+    thread::spawn(move || {
+        let outcome = loop {
+            match wire::next(&mut recv) {
+                Ok(Some((tag, payload))) => if let Some(end) = on_frame(tag, &payload) { break end; },
+                Ok(None) | Err(_) => break Ending::Gone,
+            }
+        };
+        let _ = done.send(outcome);
+    });
+}
+
+/// Show a held session in this terminal and pass every key to it. Ctrl+] leaves it running.
+pub fn attach(db: &Board, id: u32) -> Result<u8> {
+    let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let (cols, rows) = if terminal { tty::size().unwrap_or((0, 0)) } else { (0, 0) };
+    let (wire::Link { recv, send }, _) = ask(db, id, Request { cols, rows, ..req("attach") })?;
+    let send = Arc::new(Mutex::new(send));
+    let raw = terminal.then(tty::Raw::enter).transpose()?;
+    let (done, ended) = mpsc::channel::<Ending>();
+
+    let (to, left) = (Arc::clone(&send), terminal.then(|| done.clone()));
     thread::spawn(move || {
         if terminal {
-            let mut keys = tty::Keys::new();
-            let mut typed = Vec::new();
+            let (mut keys, mut typed) = (tty::Keys::new(), Vec::new());
             loop {
                 typed.clear();
-                if keys.read(&mut typed).is_err() {
-                    break;
-                }
-                if leaves(&typed) {
-                    break;
-                }
-                let Ok(mut pipe) = to.lock() else { break };
-                if wire::frame(&mut *pipe, wire::INPUT, &typed).is_err() {
-                    break;
-                }
+                if keys.read(&mut typed).is_err() { break; }
+                if leaves(&typed) { if let Some(tx) = left { let _ = tx.send(Ending::Left); } break; }
+                if !send_frame(&to, wire::INPUT, &typed) { break; }
             }
         } else {
-            let mut buffer = [0u8; 4096];
-            let mut input = io::stdin().lock();
-            loop {
-                match input.read(&mut buffer) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let Ok(mut pipe) = to.lock() else { break };
-                        if wire::frame(&mut *pipe, wire::INPUT, &buffer[..n]).is_err() {
-                            break;
-                        }
-                    }
-                }
+            let (mut buf, mut input) = ([0u8; 4096], io::stdin().lock());
+            while let Ok(n @ 1..) = input.read(&mut buf) {
+                if !send_frame(&to, wire::INPUT, &buf[..n]) { break; }
             }
-        }
-        // A terminal that sent the leave key, or lost its keyboard, is done. A plain pipe whose
-        // input has ended still wants the rest of the output.
-        if terminal {
-            LEFT.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     });
 
@@ -93,242 +92,88 @@ pub fn attach(db: &Board, id: u32) -> Result<u8> {
             let mut last = (cols, rows);
             loop {
                 thread::sleep(Duration::from_millis(300));
-                let Some(now) = tty::size() else { continue };
-                if now == last {
-                    continue;
-                }
+                let Some(now) = tty::size().filter(|&s| s != last) else { continue };
                 last = now;
-                let mut payload = [0u8; 4];
-                payload[..2].copy_from_slice(&now.0.to_le_bytes());
-                payload[2..].copy_from_slice(&now.1.to_le_bytes());
-                let Ok(mut pipe) = to.lock() else { break };
-                if wire::frame(&mut *pipe, wire::RESIZE, &payload).is_err() {
-                    break;
-                }
+                if !send_frame(&to, wire::RESIZE, &wire::size_bytes(now.0, now.1)) { break; }
             }
         });
     }
 
-    // The reading side blocks on the pipe, so the leave key is noticed by a watcher that ends the
-    // process once the terminal is back to normal.
-    let (done, ended) = std::sync::mpsc::channel::<Option<i32>>();
-    thread::spawn(move || {
-        let mut screen = tty::Screen::new();
-        let code = loop {
-            match wire::next(&mut recv) {
-                Ok(Some((wire::OUTPUT, bytes))) => {
-                    if screen.write(&bytes).is_err() {
-                        break None;
-                    }
-                }
-                Ok(Some((wire::EXIT, bytes))) if bytes.len() == 4 => {
-                    break Some(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-                }
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break None,
-            }
-        };
-        let _ = done.send(code);
+    let mut screen = tty::Screen::new();
+    pump_recv(recv, done, move |tag, bytes| match tag {
+        wire::OUTPUT if screen.write(bytes).is_err() => Some(Ending::Gone),
+        wire::EXIT => parse_exit(bytes).map(Ending::Exited),
+        _ => None,
     });
-    let outcome = loop {
-        match ended.recv_timeout(Duration::from_millis(100)) {
-            Ok(code) => break Some(code),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if LEFT.load(std::sync::atomic::Ordering::SeqCst) {
-                    break None;
-                }
-            }
-            Err(_) => break Some(None),
-        }
-    };
+
+    let outcome = ended.recv().unwrap_or(Ending::Gone);
     drop(raw);
     if terminal {
-        // Leave the session's colours, cursor shape and alternate screen behind.
-        print!("\x1b[0m\x1b[?25h\x1b[?1049l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\r\n");
+        print!("{RESET_TTY}");
         let _ = io::stdout().flush();
     }
-    match outcome {
-        Some(Some(code)) => {
-            eprintln!("Task #{id} ended with exit {code}.");
-            Ok(u8::try_from(code).unwrap_or(1))
-        }
-        Some(None) => {
-            eprintln!("Task #{id}: the session's holder has gone. Check entomatica list.");
-            Ok(1)
-        }
-        None => {
-            eprintln!("Left task #{id} running. Come back with  entomatica attach {id}");
-            Ok(0)
-        }
-    }
+    Ok(finish_ending(id, outcome, false))
 }
 
-static LEFT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// What `attach ID --frames` ends with when the session's holder is from before 0.19.0, which
-/// gives no size. Nothing has been written to the output by then.
-pub const NO_SIZE: u8 = 3;
-
-enum Ending {
-    Left,
-    Exited(i32),
-    Gone,
-}
-
-/// A held session for a program that draws it: frames over this command's own input and output.
-/// Out: `S` the size, first and after every change; `H` once, the lines that scrolled off, when
-/// asked for; `O` the picture and then what the session writes; `X` its exit code. In: `I` keys
-/// and `R` a new size. A frame with a tag it does not know is passed over, both ways. Closing the
-/// input leaves the session running.
+/// Framed binary stream for a program that renders the held session itself.
 pub fn frames(db: &Board, id: u32, history: u32) -> Result<u8> {
-    let (link, _) = wire::ask(
-        &db.endpoint(id)?,
-        Request {
-            op: "attach".into(),
-            frames: true,
-            history,
-            ..Request::default()
-        },
-    )?;
-    let wire::Link { mut recv, mut send } = link;
-    let mut out = io::stdout().lock();
-    // A holder that knows frames sends the size first. One from before sends the picture first.
+    let (wire::Link { mut recv, mut send }, _) = ask(db, id, Request { frames: true, history, ..req("attach") })?;
     match wire::next(&mut recv) {
         Ok(Some((wire::SIZE, size))) if size.len() == 4 => {
-            if wire::frame(&mut out, wire::SIZE, &size).is_err() {
-                return Ok(0);
-            }
+            if wire::frame(&mut io::stdout().lock(), wire::SIZE, &size).is_err() { return Ok(0); }
         }
         Ok(Some(_)) => {
-            eprintln!(
-                "Task #{id} is held by a command from before 0.19.0, which does not give the session's size. Read it with  entomatica screen {id}, or watch it with  entomatica attach {id}  in a terminal"
-            );
+            eprintln!("Task #{id} is held by a command from before 0.19.0, which does not give the session's size. Read it with  entomatica screen {id}, or watch it with  entomatica attach {id}  in a terminal");
             return Ok(NO_SIZE);
         }
-        Ok(None) | Err(_) => {
-            eprintln!("Task #{id}: the session's holder has gone. Check entomatica list.");
-            return Ok(1);
-        }
+        Ok(None) | Err(_) => return Ok(finish_ending(id, Ending::Gone, true)),
     }
-    drop(out);
 
-    let (done, ended) = std::sync::mpsc::channel::<Ending>();
+    let (done, ended) = mpsc::channel::<Ending>();
     let left = done.clone();
     thread::spawn(move || {
         let mut input = io::stdin().lock();
         while let Ok(Some((tag, payload))) = wire::next(&mut input) {
-            let known = match tag {
-                wire::INPUT => true,
-                wire::RESIZE => payload.len() == 4,
-                _ => false,
-            };
-            if known && wire::frame(&mut send, tag, &payload).is_err() {
-                break;
-            }
+            let known = tag == wire::INPUT || (tag == wire::RESIZE && payload.len() == 4);
+            if known && wire::frame(&mut send, tag, &payload).is_err() { return; }
         }
         let _ = left.send(Ending::Left);
     });
-    thread::spawn(move || {
+    pump_recv(recv, done, move |tag, payload| {
         let mut out = io::stdout().lock();
-        let ending = loop {
-            match wire::next(&mut recv) {
-                Ok(Some((tag @ (wire::SIZE | wire::HISTORY | wire::OUTPUT), payload))) => {
-                    if wire::frame(&mut out, tag, &payload).is_err() {
-                        break Ending::Left;
-                    }
-                }
-                Ok(Some((wire::EXIT, payload))) if payload.len() == 4 => {
-                    let code = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                    let _ = wire::frame(&mut out, wire::EXIT, &payload);
-                    break Ending::Exited(code);
-                }
-                Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break Ending::Gone,
-            }
-        };
-        let _ = done.send(ending);
+        match tag {
+            wire::SIZE | wire::HISTORY | wire::OUTPUT => wire::frame(&mut out, tag, payload).is_err().then_some(Ending::Left),
+            wire::EXIT => parse_exit(payload).map(|code| {
+                let _ = wire::frame(&mut out, wire::EXIT, payload);
+                Ending::Exited(code)
+            }),
+            _ => None,
+        }
     });
-    // The session goes on when the client leaves: the pipe to the holder closes with this process.
-    Ok(match ended.recv().unwrap_or(Ending::Gone) {
-        Ending::Left => {
-            eprintln!("Left task #{id} running.");
-            0
-        }
-        Ending::Exited(code) => {
-            eprintln!("Task #{id} ended with exit {code}.");
-            0
-        }
-        Ending::Gone => {
-            eprintln!("Task #{id}: the session's holder has gone. Check entomatica list.");
-            1
-        }
-    })
+    Ok(finish_ending(id, ended.recv().unwrap_or(Ending::Gone), true))
 }
 
 /// Type into a held session: named keys first, then text, then Enter if asked.
 pub fn type_in(db: &Board, id: u32, text: &str, keys: &[String], enter: bool) -> Result<()> {
-    ensure!(
-        !text.is_empty() || !keys.is_empty() || enter,
-        "Nothing to type. Use --text, --key or --enter"
-    );
-    for name in keys {
-        wire::key(name)?;
-    }
-    wire::ask(
-        &db.endpoint(id)?,
-        Request {
-            op: "type".into(),
-            text: text.to_owned(),
-            keys: keys.to_vec(),
-            enter,
-            ..Request::default()
-        },
-    )?;
+    ensure!(!text.is_empty() || !keys.is_empty() || enter, "Nothing to type. Use --text, --key or --enter");
+    for name in keys { wire::key(name)?; }
+    ask(db, id, Request { text: text.to_owned(), keys: keys.to_vec(), enter, ..req("type") })?;
     Ok(())
 }
 
 /// Type text and Enter into a held session after a pause, without waiting for it to happen.
 pub fn type_later(db: &Board, id: u32, text: &str, delay: u64) -> Result<()> {
-    wire::ask(
-        &db.endpoint(id)?,
-        Request {
-            op: "type".into(),
-            text: text.to_owned(),
-            enter: true,
-            delay,
-            ..Request::default()
-        },
-    )?;
+    ask(db, id, Request { text: text.to_owned(), enter: true, delay, ..req("type") })?;
     Ok(())
 }
 
 /// The last lines of a held session's terminal, as plain text.
-pub fn screen(db: &Board, id: u32, lines: u16) -> Result<String> {
-    screen_at(&db.endpoint(id)?, lines)
-}
+pub fn screen(db: &Board, id: u32, lines: u16) -> Result<String> { screen_at(&db.endpoint(id)?, lines) }
 
-/// The same, for a caller that has already found the way in and must not keep the board waiting
-/// while the holder answers.
+/// Same as [`screen`], using an already-resolved endpoint.
 pub fn screen_at(endpoint: &Endpoint, lines: u16) -> Result<String> {
-    let (_, reply) = wire::ask(
-        endpoint,
-        Request {
-            op: "screen".into(),
-            rows: lines,
-            ..Request::default()
-        },
-    )?;
-    Ok(reply.text)
+    Ok(wire::ask(endpoint, Request { rows: lines, ..req("screen") })?.1.text)
 }
 
-/// End a held session. The program and anything it left in its terminal are closed.
-pub fn stop(db: &Board, id: u32) -> Result<()> {
-    wire::ask(
-        &db.endpoint(id)?,
-        Request {
-            op: "stop".into(),
-            ..Request::default()
-        },
-    )?;
-    Ok(())
-}
+/// End a held session and anything it left in its terminal.
+pub fn stop(db: &Board, id: u32) -> Result<()> { ask(db, id, req("stop"))?; Ok(()) }

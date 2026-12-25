@@ -1,9 +1,11 @@
 //! Pure turn-reconciled Codex JSONL session usage meter matching `hub_io.py:session_usage_report`.
 
+use core::fmt;
+use core::marker::PhantomData;
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 
 use crate::error::CoreError;
 
@@ -118,513 +120,325 @@ pub struct SessionUsageSummary {
     pub resumptions: Option<Vec<SessionResumptionRow>>,
 }
 
+#[derive(Deserialize)]
+struct RawLine {
+    #[serde(rename = "type")] kind: String,
+    #[serde(default, deserialize_with = "de_opt_obj")] payload: Option<RawPayload>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawPayload {
+    #[serde(deserialize_with = "de_opt_str")] id: Option<String>,
+    #[serde(deserialize_with = "de_opt_str")] turn_id: Option<String>,
+    #[serde(deserialize_with = "de_opt_str")] model: Option<String>,
+    #[serde(deserialize_with = "de_opt_str")] effort: Option<String>,
+    #[serde(rename = "type", deserialize_with = "de_opt_str")] kind: Option<String>,
+    #[serde(deserialize_with = "de_opt_obj")] goal: Option<RawGoal>,
+    #[serde(deserialize_with = "de_opt_obj")] info: Option<RawTokenInfo>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawGoal {
+    #[serde(rename = "createdAt", deserialize_with = "de_opt_i64")] created_at: Option<i64>,
+    #[serde(rename = "tokensUsed", deserialize_with = "de_opt_u64")] tokens_used: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawTokenInfo {
+    #[serde(deserialize_with = "de_opt_obj")] total_token_usage: Option<RawCounters>,
+    #[serde(deserialize_with = "de_opt_obj")] last_token_usage: Option<RawCounters>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawCounters {
+    #[serde(deserialize_with = "de_opt_u64")] input_tokens: Option<u64>,
+    #[serde(deserialize_with = "de_opt_u64")] cached_input_tokens: Option<u64>,
+    #[serde(deserialize_with = "de_opt_u64")] output_tokens: Option<u64>,
+    #[serde(deserialize_with = "de_opt_u64")] total_tokens: Option<u64>,
+}
+
+macro_rules! lenient_de {
+    ($fn_name:ident $(<$t:ident>)? => $ret:ty; $($body:tt)*) => {
+        fn $fn_name<'de, D: Deserializer<'de> $(, $t: Deserialize<'de>)?>(d: D) -> Result<Option<$ret>, D::Error> {
+            struct V $(<$t>(PhantomData<$t>))?;
+            impl<'de $(, $t: Deserialize<'de>)?> Visitor<'de> for V $(<$t>)? {
+                type Value = Option<$ret>;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("any") }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(None)
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(None) }
+                $($body)*
+            }
+            d.deserialize_any(V $((PhantomData::<$t>))?)
+        }
+    };
+}
+
+lenient_de!(de_opt_obj<T> => T;
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        T::deserialize(de::value::MapAccessDeserializer::new(map)).map(Some)
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+);
+lenient_de!(de_opt_str => String;
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> { Ok(Some(v.to_owned())) }
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> { Ok(Some(v)) }
+    fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> { while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {} Ok(None) }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+);
+lenient_de!(de_opt_u64 => u64;
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> { Ok(Some(v)) }
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> { Ok(u64::try_from(v).ok()) }
+    fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> { while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {} Ok(None) }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+);
+lenient_de!(de_opt_i64 => i64;
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> { Ok(Some(v)) }
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> { Ok(i64::try_from(v).ok()) }
+    fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> { while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {} Ok(None) }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+);
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Counters {
-    input: u64,
-    cached: u64,
-    output: u64,
-    total: u64,
+struct Counters { input: u64, cached: u64, output: u64, total: u64 }
+
+impl Counters {
+    fn checked_sub(self, prev: Self, lineno: usize) -> Result<Self, CoreError> {
+        let gap = || CoreError::InvalidState(format!("Counter gap, reset or missing turn at line {lineno}. Usage unknown"));
+        Ok(Self {
+            input: self.input.checked_sub(prev.input).ok_or_else(gap)?,
+            cached: self.cached.checked_sub(prev.cached).ok_or_else(gap)?,
+            output: self.output.checked_sub(prev.output).ok_or_else(gap)?,
+            total: self.total.checked_sub(prev.total).ok_or_else(gap)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TurnState {
-    Closed,
-    Aborted,
-    Interrupted,
-}
+enum TurnState { Closed, Aborted, Interrupted }
 
 impl TurnState {
     const fn as_str(self) -> &'static str {
-        match self {
-            Self::Closed => "closed",
-            Self::Aborted => "aborted",
-            Self::Interrupted => "interrupted",
+        match self { Self::Closed => "closed", Self::Aborted => "aborted", Self::Interrupted => "interrupted" }
+    }
+}
+
+struct Reading { turn: u64, model: String, effort: String, fresh: u64, cached: u64, output: u64, resumed: bool }
+
+#[derive(Default)]
+struct TurnAgg {
+    responses: u64, fresh: u64, cached: u64, output: u64,
+    fresh_plus_output: u64, total: u64, resumed_responses: u64, resumed_fresh: u64,
+}
+
+impl TurnAgg {
+    fn add(&mut self, r: &Reading) -> Result<u64, CoreError> {
+        let fpo = r.fresh.checked_add(r.output).ok_or(CoreError::Overflow("session_meter::fresh_plus_output"))?;
+        let tot = fpo.checked_add(r.cached).ok_or(CoreError::Overflow("session_meter::total"))?;
+        let inp = r.fresh.checked_add(r.cached).ok_or(CoreError::Overflow("session_meter::input"))?;
+        self.responses = self.responses.saturating_add(1);
+        self.fresh = self.fresh.checked_add(r.fresh).ok_or(CoreError::Overflow("session_meter::fresh"))?;
+        self.cached = self.cached.checked_add(r.cached).ok_or(CoreError::Overflow("session_meter::cached"))?;
+        self.output = self.output.checked_add(r.output).ok_or(CoreError::Overflow("session_meter::output"))?;
+        self.fresh_plus_output = self.fresh_plus_output.checked_add(fpo).ok_or(CoreError::Overflow("session_meter::fpo"))?;
+        self.total = self.total.checked_add(tot).ok_or(CoreError::Overflow("session_meter::total"))?;
+        if r.resumed {
+            self.resumed_responses = self.resumed_responses.saturating_add(1);
+            self.resumed_fresh = self.resumed_fresh.checked_add(r.fresh).ok_or(CoreError::Overflow("session_meter::resumed_fresh"))?;
+        }
+        Ok(inp)
+    }
+
+    fn into_row(self, turn: u64, state: &str) -> SessionTurnRow {
+        SessionTurnRow {
+            turn, state: state.to_owned(), responses: self.responses, fresh: self.fresh,
+            cached: self.cached, output: self.output, fresh_plus_output: self.fresh_plus_output,
+            total: self.total, resumed_responses: self.resumed_responses, resumed_fresh: self.resumed_fresh,
         }
     }
 }
 
-struct Reading {
-    turn: u64,
-    model: String,
-    effort: String,
-    fresh: u64,
-    cached: u64,
-    output: u64,
-    resumed: bool,
-}
-
 /// Parses and reconciles Codex JSONL rollout lines matching `hub_io.py:session_usage_report`.
-pub fn parse_codex_session_lines(
-    lines: &[&str],
-    opts: &SessionMeterOpts,
-) -> Result<SessionUsageSummary, CoreError> {
-    let mut previous = Counters::default();
-    let mut rows: Vec<Reading> = Vec::new();
-    let mut closes: BTreeMap<u64, TurnState> = BTreeMap::new();
-    let mut goals: BTreeMap<i64, (usize, Option<u64>, u64, usize, usize)> = BTreeMap::new();
-    let mut repeats: Vec<u64> = Vec::new();
-    let mut compactions: Vec<(u64, usize)> = Vec::new();
-    let mut identity: Option<String> = None;
-    let mut active: Option<String> = None;
-    let mut started: BTreeSet<String> = BTreeSet::new();
-    let mut model = "unknown".to_string();
-    let mut effort = "unknown".to_string();
-    let mut turn = 0u64;
-    let mut malformed = 0u64;
-    let mut unmetered = 0u64;
-    let mut after_compaction = false;
+pub fn parse_codex_session_lines(lines: &[&str], opts: &SessionMeterOpts) -> Result<SessionUsageSummary, CoreError> {
+    let (mut previous, mut rows, mut closes, mut goals) = (Counters::default(), Vec::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut repeats, mut compactions, mut started) = (Vec::new(), Vec::new(), BTreeSet::new());
+    let (mut identity, mut active) = (None::<String>, None::<String>);
+    let (mut model, mut effort) = ("unknown".to_string(), "unknown".to_string());
+    let (mut turn, mut malformed, mut unmetered, mut after_compaction) = (0u64, 0u64, 0u64, false);
 
     for (idx, line) in lines.iter().enumerate() {
         let lineno = idx.saturating_add(1);
-        let Ok(ev) = serde_json::from_str::<Value>(line) else {
-            malformed = malformed.saturating_add(1);
-            continue;
-        };
-        let Some(obj) = ev.as_object() else {
-            malformed = malformed.saturating_add(1);
-            continue;
-        };
-        let Some(kind) = obj.get("type").and_then(Value::as_str) else {
-            malformed = malformed.saturating_add(1);
-            continue;
-        };
-        if kind == "compacted" {
+        let Ok(ev) = serde_json::from_str::<RawLine>(line) else { malformed = malformed.saturating_add(1); continue; };
+        if ev.kind == "compacted" {
             compactions.push((turn, rows.len()));
             after_compaction = true;
             continue;
         }
-        if !matches!(kind, "session_meta" | "turn_context" | "event_msg") {
-            continue;
-        }
-        let Some(data) = obj.get("payload").and_then(Value::as_object) else {
-            malformed = malformed.saturating_add(1);
-            continue;
-        };
+        if !matches!(ev.kind.as_str(), "session_meta" | "turn_context" | "event_msg") { continue; }
+        let Some(data) = ev.payload else { malformed = malformed.saturating_add(1); continue; };
 
-        if kind == "session_meta" {
-            let Some(id) = data
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            else {
-                return Err(CoreError::InvalidState(
-                    "Mixed or mismatched Codex session metadata".to_string(),
-                ));
-            };
-            let matches_expected = opts.expected_thread.as_deref().is_none_or(|exp| id == exp);
-            if identity.is_some() || !matches_expected {
-                return Err(CoreError::InvalidState(
-                    "Mixed or mismatched Codex session metadata".to_string(),
-                ));
-            }
-            identity = Some(id.to_string());
-        } else if kind == "turn_context" {
-            if let Some(cur) = active.as_deref()
-                && data.get("turn_id").and_then(Value::as_str) == Some(cur)
-            {
-                model = sanitize_label(data.get("model")).to_string();
-                effort = sanitize_label(data.get("effort")).to_string();
-            }
-        } else {
-            let msg = data.get("type").and_then(Value::as_str).unwrap_or("");
-            match msg {
-                "task_started" => {
-                    let Some(new_id) = data
-                        .get("turn_id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    else {
-                        return Err(CoreError::InvalidState(format!(
-                            "Missing session header or overlapping turns at line {lineno}"
-                        )));
-                    };
-                    if identity.is_none() || started.contains(new_id) {
-                        return Err(CoreError::InvalidState(format!(
-                            "Missing session header or overlapping turns at line {lineno}"
-                        )));
-                    }
-                    if active.is_some() {
-                        closes.insert(turn, TurnState::Interrupted);
-                    }
-                    started.insert(new_id.to_string());
-                    active = Some(new_id.to_string());
-                    turn = turn.saturating_add(1);
-                    model = "unknown".to_string();
-                    effort = "unknown".to_string();
+        match ev.kind.as_str() {
+            "session_meta" => {
+                let id = data.id.filter(|s| !s.is_empty()).ok_or_else(|| CoreError::InvalidState("Mixed or mismatched Codex session metadata".into()))?;
+                if identity.is_some() || opts.expected_thread.as_deref().is_some_and(|exp| id != exp) {
+                    return Err(CoreError::InvalidState("Mixed or mismatched Codex session metadata".into()));
                 }
-                "task_complete" | "turn_aborted" => {
-                    let tid = data.get("turn_id").and_then(Value::as_str);
-                    if active.is_none() || tid != active.as_deref() {
-                        return Err(CoreError::InvalidState(format!(
-                            "Unmatched turn boundary at line {lineno}"
-                        )));
+                identity = Some(id);
+            }
+            "turn_context" => {
+                if active.is_some() && data.turn_id.as_deref() == active.as_deref() {
+                    model = sanitize_label(data.model.as_deref()).to_owned();
+                    effort = sanitize_label(data.effort.as_deref()).to_owned();
+                }
+            }
+            _ => match data.kind.as_deref().unwrap_or("") {
+                "task_started" => {
+                    let new_id = data.turn_id.filter(|s| !s.is_empty()).ok_or_else(|| {
+                        CoreError::InvalidState(format!("Missing session header or overlapping turns at line {lineno}"))
+                    })?;
+                    if identity.is_none() || started.contains(&new_id) {
+                        return Err(CoreError::InvalidState(format!("Missing session header or overlapping turns at line {lineno}")));
                     }
-                    closes.insert(
-                        turn,
-                        if msg == "task_complete" {
-                            TurnState::Closed
-                        } else {
-                            TurnState::Aborted
-                        },
-                    );
+                    if active.is_some() { closes.insert(turn, TurnState::Interrupted); }
+                    started.insert(new_id.clone());
+                    active = Some(new_id);
+                    turn = turn.saturating_add(1);
+                    (model, effort) = ("unknown".to_string(), "unknown".to_string());
+                }
+                msg @ ("task_complete" | "turn_aborted") => {
+                    if active.is_none() || data.turn_id.as_deref() != active.as_deref() {
+                        return Err(CoreError::InvalidState(format!("Unmatched turn boundary at line {lineno}")));
+                    }
+                    closes.insert(turn, if msg == "task_complete" { TurnState::Closed } else { TurnState::Aborted });
                     active = None;
-                    if opts.through_turn == Some(turn) {
-                        break;
-                    }
+                    if opts.through_turn == Some(turn) { break; }
                 }
                 "thread_goal_updated" => {
-                    if let Some(goal) = data.get("goal").and_then(Value::as_object)
-                        && let Some(created_at) = goal.get("createdAt").and_then(Value::as_i64)
-                    {
-                        let used = goal.get("tokensUsed").and_then(Value::as_u64);
-                        let start_turn = if active.is_some() {
-                            turn
-                        } else {
-                            turn.saturating_add(1)
-                        };
-                        goals.entry(created_at).or_insert((
-                            rows.len(),
-                            used,
-                            start_turn,
-                            repeats.len(),
-                            compactions.len(),
-                        ));
+                    if let Some(goal) = data.goal && let Some(created_at) = goal.created_at {
+                        let start_turn = if active.is_some() { turn } else { turn.saturating_add(1) };
+                        goals.entry(created_at).or_insert((rows.len(), goal.tokens_used, start_turn, repeats.len(), compactions.len()));
                     }
                 }
                 "token_count" => {
-                    let Some(info) = data.get("info").and_then(Value::as_object) else {
-                        unmetered = unmetered.saturating_add(1);
-                        continue;
-                    };
-                    let total = parse_counters(info.get("total_token_usage"))?;
-                    if total == previous {
-                        repeats.push(turn);
-                        continue;
-                    }
-                    let delta = Counters {
-                        input: total.input.checked_sub(previous.input).ok_or_else(|| {
-                            CoreError::InvalidState(format!(
-                                "Counter gap, reset or missing turn at line {lineno}. Usage unknown"
-                            ))
-                        })?,
-                        cached: total.cached.checked_sub(previous.cached).ok_or_else(|| {
-                            CoreError::InvalidState(format!(
-                                "Counter gap, reset or missing turn at line {lineno}. Usage unknown"
-                            ))
-                        })?,
-                        output: total.output.checked_sub(previous.output).ok_or_else(|| {
-                            CoreError::InvalidState(format!(
-                                "Counter gap, reset or missing turn at line {lineno}. Usage unknown"
-                            ))
-                        })?,
-                        total: total.total.checked_sub(previous.total).ok_or_else(|| {
-                            CoreError::InvalidState(format!(
-                                "Counter gap, reset or missing turn at line {lineno}. Usage unknown"
-                            ))
-                        })?,
-                    };
-                    let last = parse_counters(info.get("last_token_usage"))?;
+                    let Some(info) = data.info else { unmetered = unmetered.saturating_add(1); continue; };
+                    let total = parse_counters(info.total_token_usage)?;
+                    if total == previous { repeats.push(turn); continue; }
+                    let delta = total.checked_sub(previous, lineno)?;
+                    let last = parse_counters(info.last_token_usage)?;
                     if active.is_none() || delta != last {
-                        return Err(CoreError::InvalidState(format!(
-                            "Counter gap, reset or missing turn at line {lineno}. Usage unknown"
-                        )));
+                        return Err(CoreError::InvalidState(format!("Counter gap, reset or missing turn at line {lineno}. Usage unknown")));
                     }
-                    let fresh = delta.input.checked_sub(delta.cached).ok_or_else(|| {
-                        CoreError::InvalidTokenUsage(
-                            "cached_input_tokens exceed input_tokens".to_string(),
-                        )
-                    })?;
-                    rows.push(Reading {
-                        turn,
-                        model: model.clone(),
-                        effort: effort.clone(),
-                        fresh,
-                        cached: delta.cached,
-                        output: delta.output,
-                        resumed: after_compaction,
-                    });
+                    let fresh = delta.input.checked_sub(delta.cached)
+                        .ok_or_else(|| CoreError::InvalidTokenUsage("cached_input_tokens exceed input_tokens".into()))?;
+                    rows.push(Reading { turn, model: model.clone(), effort: effort.clone(), fresh, cached: delta.cached, output: delta.output, resumed: after_compaction });
                     previous = total;
                     after_compaction = false;
                 }
                 _ => {}
-            }
+            },
         }
     }
 
     if malformed > 0 || unmetered > 0 {
-        return Err(CoreError::InvalidState(format!(
-            "Usage unknown. Malformed lines {malformed}, readings without counters {unmetered}"
-        )));
+        return Err(CoreError::InvalidState(format!("Usage unknown. Malformed lines {malformed}, readings without counters {unmetered}")));
     }
-    if let Some(target) = opts.through_turn
-        && !closes.contains_key(&target)
-    {
-        return Err(CoreError::InvalidState(
-            "Requested turn has not closed in this recording".to_string(),
-        ));
+    if opts.through_turn.is_some_and(|target| !closes.contains_key(&target)) {
+        return Err(CoreError::InvalidState("Requested turn has not closed in this recording".into()));
     }
-    let Some(thread_id) = identity else {
-        return Err(CoreError::InvalidState(
-            "No reconciled Codex token readings. Usage unknown".to_string(),
-        ));
+    let Some(thread_id) = identity.filter(|_| !rows.is_empty()) else {
+        return Err(CoreError::InvalidState("No reconciled Codex token readings. Usage unknown".into()));
     };
-    if rows.is_empty() {
-        return Err(CoreError::InvalidState(
-            "No reconciled Codex token readings. Usage unknown".to_string(),
-        ));
-    }
 
     let (offset, first, dup_count, comp_count) = if opts.since_goal {
-        if opts.from_turn.is_some() {
-            return Err(CoreError::InvalidState(
-                "Use --since-goal only for a recorded goal with no --from-turn".to_string(),
-            ));
-        }
-        let Some(&(off, used, start_turn, pr, pc)) = goals.values().next_back() else {
-            return Err(CoreError::InvalidState(
-                "Use --since-goal only for a recorded goal with no --from-turn".to_string(),
-            ));
+        let Some(&(off, used, start_turn, pr, pc)) = goals.values().next_back().filter(|_| opts.from_turn.is_none()) else {
+            return Err(CoreError::InvalidState("Use --since-goal only for a recorded goal with no --from-turn".into()));
         };
         if used != Some(0) {
-            return Err(CoreError::InvalidState(
-                "Initial goal counter unavailable. Select an explicit turn range".to_string(),
-            ));
+            return Err(CoreError::InvalidState("Initial goal counter unavailable. Select an explicit turn range".into()));
         }
-        (
-            off,
-            start_turn,
-            repeats.len().saturating_sub(pr),
-            compactions.len().saturating_sub(pc),
-        )
+        (off, start_turn, repeats.len().saturating_sub(pr), compactions.len().saturating_sub(pc))
     } else {
         let f = opts.from_turn.unwrap_or(1);
         let off = rows.iter().position(|r| r.turn >= f).unwrap_or(rows.len());
-        let dc = repeats.iter().filter(|&&t| t >= f).count();
-        let cc = compactions.iter().filter(|&&(_, i)| i >= off).count();
-        (off, f, dc, cc)
+        (off, f, repeats.iter().filter(|&&t| t >= f).count(), compactions.iter().filter(|&&(_, i)| i >= off).count())
     };
 
-    let interrupted: Vec<u64> = closes
-        .iter()
-        .filter_map(|(&t, &st)| (st == TurnState::Interrupted).then_some(t))
-        .collect();
-    if let Some(&last_int) = interrupted.last()
-        && first <= last_int
-    {
+    let interrupted: Vec<u64> = closes.iter().filter_map(|(&t, &st)| (st == TurnState::Interrupted).then_some(t)).collect();
+    if let Some(&last_int) = interrupted.last() && first <= last_int {
         return Err(CoreError::InvalidState(format!(
             "Missing closing event for turn {last_int}. Usage unknown. Select --from-turn {} or later for a separate reading",
             last_int.saturating_add(1)
         )));
     }
     if offset >= rows.len() {
-        return Err(CoreError::InvalidState(
-            "No measured responses in the selected range".to_string(),
-        ));
+        return Err(CoreError::InvalidState("No measured responses in the selected range".into()));
     }
 
-    let mut per_turn: BTreeMap<u64, SessionTurnRow> = BTreeMap::new();
-    for t in first..=turn {
-        let state = closes.get(&t).map_or("open", |s| s.as_str()).to_string();
-        per_turn.insert(
-            t,
-            SessionTurnRow {
-                turn: t,
-                state,
-                responses: 0,
-                fresh: 0,
-                cached: 0,
-                output: 0,
-                fresh_plus_output: 0,
-                total: 0,
-                resumed_responses: 0,
-                resumed_fresh: 0,
-            },
-        );
-    }
+    let mut per_turn: BTreeMap<u64, TurnAgg> = (first..=turn).map(|t| (t, TurnAgg::default())).collect();
+    let (mut settings_map, mut totals, mut peak_input, mut resumptions) = (BTreeMap::new(), TurnAgg::default(), 0u64, Vec::new());
 
-    let mut settings_map: BTreeMap<(String, String), u64> = BTreeMap::new();
-    let mut peak_input = 0u64;
-    let mut sum_responses = 0u64;
-    let mut sum_fresh = 0u64;
-    let mut sum_cached = 0u64;
-    let mut sum_output = 0u64;
-    let mut sum_fpo = 0u64;
-    let mut sum_total = 0u64;
-    let mut sum_resumed_resp = 0u64;
-    let mut sum_resumed_fresh = 0u64;
-    let mut resumptions: Vec<SessionResumptionRow> = Vec::new();
-
-    for i in offset..rows.len() {
-        let r = &rows[i];
-        let fpo = r
-            .fresh
-            .checked_add(r.output)
-            .ok_or(CoreError::Overflow("session_meter::fresh_plus_output"))?;
-        let tot = fpo
-            .checked_add(r.cached)
-            .ok_or(CoreError::Overflow("session_meter::total"))?;
-        let inp = r
-            .fresh
-            .checked_add(r.cached)
-            .ok_or(CoreError::Overflow("session_meter::input"))?;
-        peak_input = peak_input.max(inp);
-
-        *settings_map
-            .entry((r.model.clone(), r.effort.clone()))
-            .or_insert(0) += 1;
-
-        sum_responses = sum_responses.saturating_add(1);
-        sum_fresh = sum_fresh
-            .checked_add(r.fresh)
-            .ok_or(CoreError::Overflow("session_meter::fresh"))?;
-        sum_cached = sum_cached
-            .checked_add(r.cached)
-            .ok_or(CoreError::Overflow("session_meter::cached"))?;
-        sum_output = sum_output
-            .checked_add(r.output)
-            .ok_or(CoreError::Overflow("session_meter::output"))?;
-        sum_fpo = sum_fpo
-            .checked_add(fpo)
-            .ok_or(CoreError::Overflow("session_meter::fpo"))?;
-        sum_total = sum_total
-            .checked_add(tot)
-            .ok_or(CoreError::Overflow("session_meter::total"))?;
-        if r.resumed {
-            sum_resumed_resp = sum_resumed_resp.saturating_add(1);
-            sum_resumed_fresh = sum_resumed_fresh
-                .checked_add(r.fresh)
-                .ok_or(CoreError::Overflow("session_meter::resumed_fresh"))?;
-            if opts.details {
-                let before_input = if i > offset {
-                    let prev = &rows[i - 1];
-                    Some(prev.fresh.saturating_add(prev.cached))
-                } else {
-                    None
-                };
-                resumptions.push(SessionResumptionRow {
-                    turn: r.turn,
-                    before_input,
-                    fresh: r.fresh,
-                    cached: r.cached,
-                });
-            }
+    for (i, r) in rows.iter().enumerate().skip(offset) {
+        peak_input = peak_input.max(totals.add(r)?);
+        *settings_map.entry((r.model.clone(), r.effort.clone())).or_insert(0) += 1;
+        if r.resumed && opts.details {
+            let before_input = (i > offset).then(|| rows[i - 1].fresh.saturating_add(rows[i - 1].cached));
+            resumptions.push(SessionResumptionRow { turn: r.turn, before_input, fresh: r.fresh, cached: r.cached });
         }
-        if let Some(tr) = per_turn.get_mut(&r.turn) {
-            tr.responses = tr.responses.saturating_add(1);
-            tr.fresh = tr.fresh.saturating_add(r.fresh);
-            tr.cached = tr.cached.saturating_add(r.cached);
-            tr.output = tr.output.saturating_add(r.output);
-            tr.fresh_plus_output = tr.fresh_plus_output.saturating_add(fpo);
-            tr.total = tr.total.saturating_add(tot);
-            if r.resumed {
-                tr.resumed_responses = tr.resumed_responses.saturating_add(1);
-                tr.resumed_fresh = tr.resumed_fresh.saturating_add(r.fresh);
-            }
-        }
+        if let Some(tr) = per_turn.get_mut(&r.turn) { tr.add(r)?; }
     }
 
-    let missing: Vec<u64> = per_turn
-        .iter()
-        .filter_map(|(&t, v)| (v.responses == 0).then_some(t))
-        .collect();
+    let missing: Vec<u64> = per_turn.iter().filter_map(|(&t, v)| (v.responses == 0).then_some(t)).collect();
     if !missing.is_empty() {
-        return Err(CoreError::InvalidState(format!(
-            "Turns without measured responses {missing:?}. Usage unknown"
-        )));
+        return Err(CoreError::InvalidState(format!("Turns without measured responses {missing:?}. Usage unknown")));
     }
 
-    let aborted = u64::try_from(
-        per_turn
-            .keys()
-            .filter(|t| closes.get(t) == Some(&TurnState::Aborted))
-            .count(),
-    )
-    .unwrap_or(u64::MAX);
-    let settings = settings_map
-        .into_iter()
-        .map(|((model, effort), responses)| SessionSettingCount {
-            model,
-            effort,
-            responses,
-        })
-        .collect();
+    let aborted = u64::try_from(per_turn.keys().filter(|t| closes.get(t) == Some(&TurnState::Aborted)).count()).unwrap_or(u64::MAX);
+    let settings = settings_map.into_iter().map(|((model, effort), responses)| SessionSettingCount { model, effort, responses }).collect();
+    let turns = opts.details.then(|| {
+        per_turn.into_iter().map(|(t, agg)| agg.into_row(t, closes.get(&t).map_or("open", |s| s.as_str()))).collect()
+    });
 
     Ok(SessionUsageSummary {
-        thread_id,
-        from_turn: first,
-        through_turn: turn,
-        since_goal: opts.since_goal,
-        last_turn: closes.get(&turn).map_or("open", |s| s.as_str()).to_string(),
-        aborted,
+        thread_id, from_turn: first, through_turn: turn, since_goal: opts.since_goal,
+        last_turn: closes.get(&turn).map_or("open", |s| s.as_str()).to_owned(), aborted,
         duplicates: u64::try_from(dup_count).unwrap_or(u64::MAX),
         compactions: u64::try_from(comp_count).unwrap_or(u64::MAX),
-        resumed_responses: sum_resumed_resp,
-        resumed_fresh: sum_resumed_fresh,
-        responses: sum_responses,
-        fresh: sum_fresh,
-        cached: sum_cached,
-        output: sum_output,
-        fresh_plus_output: sum_fpo,
-        total: sum_total,
-        peak_input,
-        settings,
+        resumed_responses: totals.resumed_responses, resumed_fresh: totals.resumed_fresh,
+        responses: totals.responses, fresh: totals.fresh, cached: totals.cached, output: totals.output,
+        fresh_plus_output: totals.fresh_plus_output, total: totals.total, peak_input, settings,
         prior_interrupted_turns: (!interrupted.is_empty()).then_some(interrupted),
-        turns: opts.details.then(|| per_turn.into_values().collect()),
-        resumptions: opts.details.then_some(resumptions),
+        turns, resumptions: opts.details.then_some(resumptions),
     })
 }
 
-fn parse_counters(value: Option<&Value>) -> Result<Counters, CoreError> {
-    let Some(map) = value.and_then(Value::as_object) else {
-        return Err(CoreError::InvalidTokenUsage(
-            "Missing input cache counter".to_string(),
-        ));
-    };
-    if !map.contains_key("cached_input_tokens") {
-        return Err(CoreError::InvalidTokenUsage(
-            "Missing input cache counter".to_string(),
-        ));
-    }
-    let input = require_u64(map, "input_tokens")?;
-    let cached = require_u64(map, "cached_input_tokens")?;
-    let output = require_u64(map, "output_tokens")?;
-    let total = require_u64(map, "total_tokens")?;
-    if cached > input {
-        return Err(CoreError::InvalidTokenUsage(
-            "cached_input_tokens exceed input_tokens".to_string(),
-        ));
-    }
+fn parse_counters(raw: Option<RawCounters>) -> Result<Counters, CoreError> {
+    let c = raw.ok_or_else(|| CoreError::InvalidTokenUsage("Missing input cache counter".into()))?;
+    let cached = c.cached_input_tokens.ok_or_else(|| CoreError::InvalidTokenUsage("Missing input cache counter".into()))?;
+    let input = c.input_tokens.ok_or_else(|| CoreError::InvalidTokenUsage("Invalid integer counter input_tokens".into()))?;
+    let output = c.output_tokens.ok_or_else(|| CoreError::InvalidTokenUsage("Invalid integer counter output_tokens".into()))?;
+    let total = c.total_tokens.ok_or_else(|| CoreError::InvalidTokenUsage("Invalid integer counter total_tokens".into()))?;
+    if cached > input { return Err(CoreError::InvalidTokenUsage("cached_input_tokens exceed input_tokens".into())); }
     if input.checked_add(output) != Some(total) {
-        return Err(CoreError::InvalidTokenUsage(
-            "Total differs from input plus output".to_string(),
-        ));
+        return Err(CoreError::InvalidTokenUsage("Total differs from input plus output".into()));
     }
-    Ok(Counters {
-        input,
-        cached,
-        output,
-        total,
-    })
+    Ok(Counters { input, cached, output, total })
 }
 
-fn require_u64(map: &Map<String, Value>, key: &str) -> Result<u64, CoreError> {
-    map.get(key)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| CoreError::InvalidTokenUsage(format!("Invalid integer counter {key}")))
-}
-
-fn sanitize_label(value: Option<&Value>) -> &str {
-    let Some(s) = value.and_then(Value::as_str) else {
-        return "unknown";
-    };
-    if (1..=80).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        s
-    } else {
-        "unknown"
-    }
+fn sanitize_label(value: Option<&str>) -> &str {
+    value
+        .filter(|s| (1..=80).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+        .unwrap_or("unknown")
 }
 
 #[cfg(test)]

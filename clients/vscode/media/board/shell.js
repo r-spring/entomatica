@@ -1,90 +1,41 @@
-// Entomatica board page, shell: what this view remembers, the board model the looks draw from,
-// layers, search and filters, the notice, the provider strip and the keepers of scroll and focus.
-//
-// Adapted from Robert's own Entomatical board (the reference snapshot in this repository, imported
-// from r-spring/entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
-//   media/board/shell.js   (ui state, model, tree layout, reconcilers, layers, search)
-//   media/board/accounts.js (the provider strip's markup, the provider under an
-//                                                  account's name, and its settings gear)
-// Changed: the model is built from the standalone command's lanes, so a task's column is the one the
-// command gave it. Dragged sizes, the setup chooser and the typing and terminal-focus guards are not
-// here, and neither are pins, snoozes and frozen review rounds: the order you set in a lane is the one
-// way to sort it, kept as a board pref (order.js, arrange.js). A newer sidebar installed beside this
-// one is said in a line of its own (newerBar). The strip
-// counts sessions by provider and shows the board's slots. With a 0.6.0 command each provider's pill
-// also carries the meters of its sign-in with the most room, and Accounts lists every sign-in with
-// what its program said (accounts.js); with an older one Accounts lists the names the command keeps.
-// A click on a provider's pill opens Accounts on that provider, with the tasks running on each
-// sign-in; it does not filter the board. What is open in front of the cards is one list (openLayers):
-// Escape and a click elsewhere on the board (click-away.js) both close the topmost. A redraw moves
-// the focus only while the board has the keyboard (keepFocus).
-const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table"];
-const NARROW_BELOW = 720;
-const LOOK_IMPLS = {};
-const boardUi = {
-  sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "",
-  folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, notifOpen: false,
-  // The board's own choices, kept by the command as prefs (board.js, takePrefs): the order
-  // you set in each lane (order.js), how much a card in Lanes shows, and which parts an open card shows.
-  order: {}, cardSize: "", cardParts: {},
-};
-const BOARD_KEPT = new Set(["order", "cardSize", "cardParts"]);
-const STATE_FILTERS = [["", "All states"], ["waiting", "Needs you"], ["waited", "Waiting over an hour"], ["quiet", "Quiet"]];
-for (const [key, value] of Object.entries(savedDrafts.boardUi || {})) {
-  if (!(key in boardUi) || BOARD_KEPT.has(key)) continue;
-  if (key === "sel") { if (typeof value === "string") boardUi.sel = value; }
-  // A filter an older version kept and this one does not have would hide cards with nothing to show for it.
-  else if (key === "stateFilter") { if (STATE_FILTERS.some(([k]) => k === value)) boardUi.stateFilter = value; }
-  else if (key === "folded") { if (Array.isArray(value)) boardUi.folded = value.filter((x) => typeof x === "string"); }
-  else if (typeof value === typeof boardUi[key]) boardUi[key] = value;
+// Entomatica board page, shell: UI state, board model, tree layout, reconcilers, layers, filters & strip.
+// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
+// GNU GPL version 3): media/board/shell.js & media/board/accounts.js.
+const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table"], NARROW_BELOW = 720, LONG_WAIT_MS = 3_600_000, LOOK_IMPLS = {};
+const boardUi = { sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "", folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, notifOpen: false, order: {}, cardSize: "", cardParts: {} };
+const BOARD_KEPT = new Set(["order", "cardSize", "cardParts"]), STATE_FILTERS = [["", "All states"], ["waiting", "Needs you"], ["waited", "Waiting over an hour"], ["quiet", "Quiet"]];
+for (const [k, v] of Object.entries(savedDrafts.boardUi || {})) {
+  if (!(k in boardUi) || BOARD_KEPT.has(k)) continue;
+  if (k === "sel") { if (typeof v === "string") boardUi.sel = v; }
+  else if (k === "stateFilter") { if (STATE_FILTERS.some(([x]) => x === v)) boardUi.stateFilter = v; }
+  else if (k === "folded") { if (Array.isArray(v)) boardUi.folded = v.filter((x) => typeof x === "string"); }
+  else if (typeof v === typeof boardUi[k]) boardUi[k] = v;
 }
-boardUi.accounts = false; boardUi.filtersOpen = false;
-let lastMode = "wide", lastWidth = 0, composerOpener = null, scrollDirty = false, mounted = null, drawnKey = "";
-let renderTasksById = new Map(), renderLiveSet = new Set(), renderOwnSet = new Set(), renderClosingSet = new Set();
-const isShown = (node) => node.getClientRects().length > 0;
-const firstShown = (selector) => [...document.querySelectorAll(selector)].find(isShown);
-const liveAnnouncer = el("div", { className: "vh", role: "status", attr: { "aria-live": "polite", "aria-atomic": "true" } });
+boardUi.accounts = boardUi.filtersOpen = false;
+let lastMode = "wide", lastWidth = 0, composerOpener = null, scrollDirty = false, mounted = null, drawnKey = "", boardUiSaveQueued = false;
+let renderTasksById = new Map(), renderKidsByParent = new Map(), renderLiveSet = new Set(), renderOwnSet = new Set(), renderClosingSet = new Set();
+const isShown = (n) => n.getClientRects().length > 0, firstShown = (sel) => [...document.querySelectorAll(sel)].find(isShown);
+const liveAnnouncer = el("div", { cls: "vh", role: "status", attr: { "aria-live": "polite", "aria-atomic": "true" } });
 document.body.append(liveAnnouncer);
-function announce(text) { if (!text) return; liveAnnouncer.textContent = ""; queueMicrotask(() => { liveAnnouncer.textContent = text; }); }
-
-const LONG_WAIT_MS = 60 * 60_000;
+const announce = (text) => { if (text) { liveAnnouncer.textContent = ""; queueMicrotask(() => { liveAnnouncer.textContent = text; }); } };
 const sinceMs = (t) => parseTs(t.statusAt || t.updatedAt || t.createdAt) || 0;
-function waitedLong(t) {
-  if (!t || t.status === "done") return false;
-  const col = columnOf(t);
-  return (col === "review" || col === "needs-input") && Date.now() - sinceMs(t) >= LONG_WAIT_MS;
-}
+const waitedLong = (t) => !!t && t.status !== "done" && (columnOf(t) === "review" || columnOf(t) === "needs-input") && Date.now() - sinceMs(t) >= LONG_WAIT_MS;
 const activeExtraFilterCount = () => (boardUi.provider ? 1 : 0) + (boardUi.account ? 1 : 0) + (boardUi.stateFilter ? 1 : 0);
-
-function savedBoardUi() {
-  const { sel, compose, tab, filter, query, idx, doneOpen, folded, provider, account, stateFilter } = boardUi;
-  return { sel, compose, tab, filter, query, idx, doneOpen, folded, provider, account, stateFilter, edition: typeof eaPreferences === "function" ? eaPreferences() : savedDrafts.boardUi?.edition };
-}
-let boardUiSaveQueued = false;
-function flushSaveBoardUi() { boardUiSaveQueued = false; vscode.setState({ ...(vscode.getState?.() || {}), boardUi: savedBoardUi() }); }
-function saveBoardUi() { if (!boardUiSaveQueued) { boardUiSaveQueued = true; queueMicrotask(flushSaveBoardUi); } }
+const savedBoardUi = () => { const { sel, compose, tab, filter, query, idx, doneOpen, folded, provider, account, stateFilter } = boardUi; return { sel, compose, tab, filter, query, idx, doneOpen, folded, provider, account, stateFilter, edition: typeof eaPreferences === "function" ? eaPreferences() : savedDrafts.boardUi?.edition }; };
+const saveBoardUi = () => { if (!boardUiSaveQueued) { boardUiSaveQueued = true; queueMicrotask(() => { boardUiSaveQueued = false; vscode.setState({ ...(vscode.getState?.() || {}), boardUi: savedBoardUi() }); }); } };
 const setUi = (patch) => { Object.assign(boardUi, patch); saveBoardUi(); render(); };
 
 function openCard(id, { toggle } = {}) {
-  const t = renderTasksById.get(id);
-  if (!t) return false;
+  const t = renderTasksById.get(id); if (!t) return false;
   if (toggle && boardUi.sel === id) { closeCard(); return true; }
-  // From one of its agents' cards back to its own (agents.js).
-  BoardAgents.leave();
-  eaVisit(t);
-  setUi({ sel: id, compose: false, accounts: false, filtersOpen: false });
-  announce(`Opened ${t.title}`);
-  return true;
+  BoardAgents.leave(); eaVisit(t); setUi({ sel: id, compose: false, accounts: false, filtersOpen: false }); announce(`Opened ${t.title}`); return true;
 }
-// Where the keyboard goes when a layer closes: back to what opened it. After a click elsewhere
-// (`away`) it stays where that click put it, and goes back only from nowhere, without scrolling.
 function focusBack(target, away) {
   if (!away) target?.focus();
   else if (!document.activeElement || document.activeElement === document.body) target?.focus({ preventScroll: true });
 }
 function closeCard({ away = false } = {}) {
-  const id = boardUi.sel;
-  setUi({ sel: null }); announce("Closed card");
+  const id = boardUi.sel; setUi({ sel: null }); announce("Closed card");
   if (id) focusBack(firstShown(`[data-focus-key="tt:${cssEsc(id)}"]`), away);
 }
 function openComposer() {
@@ -94,553 +45,291 @@ function openComposer() {
   promptBox.focus();
 }
 function closeComposer({ away = false } = {}) {
-  // Sent or closed while you dictate into it: the recording is cancelled (card.js).
-  dropDictation("prompt");
-  const opener = composerOpener; composerOpener = null;
-  setUi({ compose: false });
+  dropDictation("prompt"); const opener = composerOpener; composerOpener = null; setUi({ compose: false });
   focusBack(opener && isShown(opener) ? opener : firstShown('[data-focus-key="new"]'), away);
 }
-// Accounts opens on every sign-in, or on one provider's when its pill asks. A second click on the
-// same pill closes it, and a closed list forgets the provider. The original app's toggleAccounts
-// (media/board/shell.js, r-spring/entomatical development/entomatica at
-// 1a7e7f0, GNU GPL v3). Changed: focus is left where it is, a list opened with no provider named
-// starts on All, and "none" stands for the tasks with no agent.
 function toggleAccounts(open = !boardUi.accounts, provider = undefined) {
   if (provider !== undefined) open = !(boardUi.accounts && boardUi.accountsProvider === provider && open !== true);
-  const next = !open ? "" : provider !== undefined ? provider : boardUi.accounts ? boardUi.accountsProvider : "";
-  setUi({ accounts: !!open, accountsProvider: next, ...(open ? { filtersOpen: false } : {}) });
+  setUi({ accounts: !!open, accountsProvider: !open ? "" : provider !== undefined ? provider : boardUi.accounts ? boardUi.accountsProvider : "", ...(open ? { filtersOpen: false } : {}) });
 }
 
 const knownLook = (name) => (LOOK_NAMES.includes(name) && LOOK_IMPLS[name] ? name : null);
 const sharedLook = () => knownLook(state.look?.layout) || "control";
-// One layout for every board. The board in an editor tab has more room, and may be given another.
 const inTab = document.body.dataset.view === "editor";
 const tabLook = () => knownLook(state.look?.parts?.["layout.tab"]);
 const currentLook = () => (inTab && tabLook()) || sharedLook();
-function currentMode() {
-  if (!lastWidth && boardRoot.clientWidth) { lastWidth = boardRoot.clientWidth; lastMode = lastWidth < NARROW_BELOW ? "narrow" : "wide"; }
-  return lastMode;
-}
+const currentMode = () => { if (!lastWidth && boardRoot.clientWidth) { lastWidth = boardRoot.clientWidth; lastMode = lastWidth < NARROW_BELOW ? "narrow" : "wide"; } return lastMode; };
 const registerLook = (name, impl) => { LOOK_IMPLS[name] = impl; };
 
 let cardSearchText = new WeakMap(), searchTextRev = -1;
 function matchesQuery(t, words) {
-  // The names of its model and effort come with the lists of models, which may arrive after the board.
   if (searchTextRev !== modelsRev) { searchTextRev = modelsRev; cardSearchText = new WeakMap(); }
   let text = cardSearchText.get(t);
-  if (text === undefined) {
-    text = [t.title, "#" + t.id, sessionShort(t), t.account, agentModel(t), STATUS_INFO[columnOf(t)].word, providerLabel(t), t.line, t.prompt].filter(Boolean).join("\n").toLowerCase();
-    cardSearchText.set(t, text);
-  }
-  for (const word of words) if (!text.includes(word)) return false;
-  return true;
+  if (text === undefined) cardSearchText.set(t, text = [t.title, "#" + t.id, sessionShort(t), t.account, agentModel(t), STATUS_INFO[columnOf(t)].word, providerLabel(t), t.line, t.prompt].filter(Boolean).join("\n").toLowerCase());
+  return words.every((w) => text.includes(w));
 }
+const treeToneOf = (id) => { let h = 2166136261; for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619); return (h >>> 0) % TREE_TONE_COUNT; };
+const pushMap = (m, k, v) => (m.get(k) || m.set(k, []).get(k)).push(v);
 
-function treeToneOf(rootId) {
-  let h = 2166136261;
-  for (let i = 0; i < rootId.length; i++) { h ^= rootId.charCodeAt(i); h = Math.imul(h, 16777619); }
-  return (h >>> 0) % TREE_TONE_COUNT;
-}
 function buildTreeIndex(tasks) {
-  const byId = new Map(tasks.map((t) => [t.id, t]));
-  const rootOf = new Map(), ancestorsOf = new Map(), familyCount = new Map(), descListOf = new Map();
+  const byId = new Map(tasks.map((t) => [t.id, t])), rootOf = new Map(), ancOf = new Map(), fam = new Map(), descOf = new Map(), index = new Map();
   for (const t of tasks) {
-    const chain = [], seen = new Set([t.id]);
-    let cur = t, cycle = null;
-    while (cur.parentId && byId.has(cur.parentId)) {
-      if (seen.has(cur.parentId)) { cycle = [...seen]; break; }
-      const p = byId.get(cur.parentId);
-      seen.add(p.id); chain.push(p); cur = p;
-    }
-    const rootId = cycle ? cycle.slice().sort()[0] : cur.id;
-    rootOf.set(t.id, rootId);
-    const ancestors = chain.reverse().map((a) => ({ id: a.id, title: a.title }));
-    ancestorsOf.set(t.id, ancestors);
-    familyCount.set(rootId, (familyCount.get(rootId) || 0) + 1);
-    for (const a of ancestors) {
-      let list = descListOf.get(a.id);
-      if (!list) descListOf.set(a.id, list = []);
-      list.push(t);
-    }
+    const chain = [], seen = new Set([t.id]); let cur = t, cycle = null;
+    while (cur.parentId && byId.has(cur.parentId)) { if (seen.has(cur.parentId)) { cycle = [...seen]; break; } cur = byId.get(cur.parentId); seen.add(cur.id); chain.push(cur); }
+    const rootId = cycle ? cycle.slice().sort()[0] : cur.id, ancestors = chain.reverse().map((a) => ({ id: a.id, title: a.title }));
+    rootOf.set(t.id, rootId); ancOf.set(t.id, ancestors); fam.set(rootId, (fam.get(rootId) || 0) + 1);
+    for (const a of ancestors) pushMap(descOf, a.id, t);
   }
-  const index = new Map();
   for (const t of tasks) {
-    const rootId = rootOf.get(t.id), inTree = (familyCount.get(rootId) || 0) > 1;
-    const ancestors = ancestorsOf.get(t.id) || [], parent = ancestors.at(-1) || null, desc = descListOf.get(t.id) || [];
-    const kidSummary = desc.length ? desc.slice(0, 6).map((d) => d.title).join(", ") + (desc.length > 6 ? `, +${desc.length - 6}` : "") : "";
-    index.set(t.id, {
-      rootId: inTree ? rootId : "", rootTitle: inTree ? (byId.get(rootId)?.title || "") : "", tone: inTree ? treeToneOf(rootId) : -1,
-      parentId: parent ? parent.id : "", parentTitle: parent ? parent.title : "", ancestors, totalKids: desc.length, kidSummary,
-    });
+    const rootId = rootOf.get(t.id), inTree = (fam.get(rootId) || 0) > 1, ancestors = ancOf.get(t.id) || [], parent = ancestors.at(-1), desc = descOf.get(t.id) || [];
+    index.set(t.id, { rootId: inTree ? rootId : "", rootTitle: inTree ? (byId.get(rootId)?.title || "") : "", tone: inTree ? treeToneOf(rootId) : -1, parentId: parent?.id || "", parentTitle: parent?.title || "", ancestors, totalKids: desc.length, kidSummary: desc.length ? desc.slice(0, 6).map((d) => d.title).join(", ") + (desc.length > 6 ? `, +${desc.length - 6}` : "") : "" });
   }
   return index;
 }
 function localTreeLayout(cards, treeIndex) {
-  const info = new Map();
-  if (!cards?.length) return info;
-  const stack = [], attachedChildren = new Map(), nodes = [];
+  const info = new Map(); if (!cards?.length) return info;
+  const stack = [], attached = new Map(), nodes = [];
   for (const t of cards) {
     while (stack.length && stack[stack.length - 1].id !== t.parentId) stack.pop();
-    const parentEntry = stack.length ? stack[stack.length - 1] : null;
-    const depth = parentEntry ? parentEntry.node.depth + 1 : 0;
-    const g = treeIndex?.get(t.id);
-    const rootId = g?.rootId || (parentEntry ? (parentEntry.node.rootId || parentEntry.id) : "");
-    const node = {
-      id: t.id, depth, localParentId: parentEntry ? parentEntry.id : "", isLast: true, hasLocalKids: false, guides: [],
-      rootId, rootTitle: g?.rootTitle || "", tone: g ? g.tone : (rootId ? treeToneOf(rootId) : -1),
-      parentId: g?.parentId || (parentEntry ? parentEntry.id : ""), parentTitle: g?.parentTitle || "",
-      ancestors: g?.ancestors || [], totalKids: g?.totalKids || 0, kidSummary: g?.kidSummary || "",
-      detached: !!(g?.parentId && depth === 0),
-    };
-    if (parentEntry) {
-      parentEntry.node.hasLocalKids = true;
-      let list = attachedChildren.get(parentEntry.id);
-      if (!list) attachedChildren.set(parentEntry.id, list = []);
-      list.push(node);
-    }
-    stack.push({ id: t.id, node });
-    info.set(t.id, node);
-    nodes.push(node);
+    const pe = stack[stack.length - 1] || null, depth = pe ? pe.node.depth + 1 : 0, g = treeIndex?.get(t.id), rootId = g?.rootId || (pe ? (pe.node.rootId || pe.id) : "");
+    const node = { id: t.id, depth, localParentId: pe?.id || "", isLast: true, hasLocalKids: false, guides: [], rootId, rootTitle: g?.rootTitle || "", tone: g ? g.tone : (rootId ? treeToneOf(rootId) : -1), parentId: g?.parentId || pe?.id || "", parentTitle: g?.parentTitle || "", ancestors: g?.ancestors || [], totalKids: g?.totalKids || 0, kidSummary: g?.kidSummary || "", detached: !!(g?.parentId && depth === 0) };
+    if (pe) { pe.node.hasLocalKids = true; pushMap(attached, pe.id, node); }
+    stack.push({ id: t.id, node }); info.set(t.id, node); nodes.push(node);
   }
-  for (const list of attachedChildren.values()) for (let i = 0; i < list.length; i++) list[i].isLast = i === list.length - 1;
-  for (const node of nodes) {
-    if (node.depth > 1) { const p = info.get(node.localParentId); node.guides = p ? [...p.guides, !p.isLast] : []; }
-  }
+  for (const list of attached.values()) for (let i = 0; i < list.length; i++) list[i].isLast = i === list.length - 1;
+  for (const n of nodes) if (n.depth > 1) { const p = info.get(n.localParentId); n.guides = p ? [...p.guides, !p.isLast] : []; }
   return info;
 }
 const taskTreeInfo = (t) => (t && cachedBoardModel?.treeIndex?.get(t.id)) || null;
 const treeSig = (tr) => !tr ? "" : `${tr.depth}:${tr.isLast ? 1 : 0}${tr.hasLocalKids ? 1 : 0}${tr.detached ? 1 : 0}:${tr.guides.map((g) => (g ? 1 : 0)).join("")}:${tr.rootId}:${tr.tone}:${tr.totalKids}:${tr.kidSummary}:${tr.ancestors.map((a) => `${a.id}:${a.title}`).join("\0")}`;
 
-// A lane's own order, with each task's subtasks under it. A card you placed by dragging, or with
-// Alt+Up and Alt+Down, keeps its place (order.js).
 function orderedCards(key, cards) {
-  const newest = (a, b) => b.updatedAt - a.updatedAt || b.n - a.n, oldest = (a, b) => a.n - b.n;
-  const oldestLead = key === "queued" || key === "running", hand = boardUi.order[key];
-  const sorted = BoardOrder.arrange([...cards].sort(oldestLead ? oldest : newest), hand, oldestLead);
-  const inLane = new Set(cards.map((t) => t.id)), kidsOf = new Map(), out = [];
-  for (const t of sorted) {
-    if (t.parentId && inLane.has(t.parentId)) { const list = kidsOf.get(t.parentId); if (list) list.push(t); else kidsOf.set(t.parentId, [t]); }
-  }
-  const place = (t, seen) => {
-    if (seen.has(t.id)) return;
-    seen.add(t.id); out.push(t);
-    for (const kid of BoardOrder.arrange((kidsOf.get(t.id) || []).sort(oldest), hand, true)) place(kid, seen);
-  };
-  const seen = new Set();
-  for (const t of sorted) if (!(t.parentId && inLane.has(t.parentId))) place(t, seen);
-  for (const t of sorted) place(t, seen);
+  const newest = (a, b) => b.updatedAt - a.updatedAt || b.n - a.n, oldest = (a, b) => a.n - b.n, oldestLead = key === "queued" || key === "running", hand = boardUi.order[key];
+  const sorted = BoardOrder.arrange([...cards].sort(oldestLead ? oldest : newest), hand, oldestLead), inLane = new Set(cards.map((t) => t.id)), kidsOf = new Map(), out = [], seen = new Set();
+  for (const t of sorted) if (t.parentId && inLane.has(t.parentId)) pushMap(kidsOf, t.parentId, t);
+  const place = (t) => { if (seen.has(t.id)) return; seen.add(t.id); out.push(t); for (const k of BoardOrder.arrange((kidsOf.get(t.id) || []).sort(oldest), hand, true)) place(k); };
+  for (const t of sorted) if (!(t.parentId && inLane.has(t.parentId))) place(t);
+  for (const t of sorted) place(t);
   return out;
 }
 
 let cachedBoardModel = null, cachedBoardModelDeps = null;
 function boardModel(look, mode) {
-  const tasks = state.tasks || [];
-  const deps = [look, mode, tasks, snapshotReady, boardUi.query, boardUi.provider, boardUi.account, boardUi.stateFilter, boardUi.order, Math.floor(Date.now() / 60_000), modelsRev];
-  if (cachedBoardModel && sameRefs(deps, cachedBoardModelDeps)) {
-    const open = renderTasksById.get(boardUi.sel) || null;
-    return cachedBoardModel.open === open ? cachedBoardModel : (cachedBoardModel = { ...cachedBoardModel, open });
-  }
-  const words = boardUi.query ? String(boardUi.query).toLowerCase().split(/\s+/).filter(Boolean) : [];
-  const treeIndex = buildTreeIndex(tasks), buckets = Object.create(null);
-  for (const key of STATUS_ORDER) buckets[key] = { cards: [], total: 0 };
+  const tasks = state.tasks || [], deps = [look, mode, tasks, snapshotReady, boardUi.query, boardUi.provider, boardUi.account, boardUi.stateFilter, boardUi.order, Math.floor(Date.now() / 60_000), modelsRev];
+  if (cachedBoardModel && sameRefs(deps, cachedBoardModelDeps)) { const open = renderTasksById.get(boardUi.sel) || null; return cachedBoardModel.open === open ? cachedBoardModel : (cachedBoardModel = { ...cachedBoardModel, open }); }
+  const words = boardUi.query ? String(boardUi.query).toLowerCase().split(/\s+/).filter(Boolean) : [], treeIndex = buildTreeIndex(tasks), buckets = Object.create(null);
+  for (const k of STATUS_ORDER) buckets[k] = { cards: [], total: 0 };
   for (const t of tasks) {
-    const b = buckets[columnOf(t)];
-    if (!b) continue;
-    b.total++;
-    if ((boardUi.provider && providerKey(t) !== boardUi.provider) || (boardUi.account && t.account !== boardUi.account)) continue;
-    if (words.length && !matchesQuery(t, words)) continue;
-    if ((boardUi.stateFilter === "waited" && !waitedLong(t)) || (boardUi.stateFilter === "quiet" && !quietSince(t)) || (boardUi.stateFilter === "waiting" && columnOf(t) !== "needs-input")) continue;
+    const b = buckets[columnOf(t)]; if (!b) continue; b.total++;
+    if ((boardUi.provider && providerKey(t) !== boardUi.provider) || (boardUi.account && t.account !== boardUi.account) || (words.length && !matchesQuery(t, words))
+      || (boardUi.stateFilter === "waited" && !waitedLong(t)) || (boardUi.stateFilter === "quiet" && !quietSince(t)) || (boardUi.stateFilter === "waiting" && columnOf(t) !== "needs-input")) continue;
     b.cards.push(t);
   }
-  const byKey = Object.create(null);
-  const groups = STATUS_ORDER.map((key) => (byKey[key] = { key, word: STATUS_INFO[key].word, cards: orderedCards(key, buckets[key].cards), total: buckets[key].total }));
-  const counts = { all: 0 };
-  for (const g of groups) { counts[g.key] = g.cards.length; counts.all += g.cards.length; }
-  cachedBoardModel = {
-    look, mode, tasks, groups, byKey, kidOf: new Set(), treeIndex, counts, queue: [...byKey["needs-input"].cards, ...byKey.review.cards],
-    open: renderTasksById.get(boardUi.sel) || null, empty: snapshotReady && tasks.length === 0, none: tasks.length > 0 && counts.all === 0, setup: false,
-  };
+  const byKey = Object.create(null), counts = { all: 0 };
+  const groups = STATUS_ORDER.map((k) => { const g = (byKey[k] = { key: k, word: STATUS_INFO[k].word, cards: orderedCards(k, buckets[k].cards), total: buckets[k].total }); counts[k] = g.cards.length; counts.all += g.cards.length; return g; });
   cachedBoardModelDeps = deps;
-  return cachedBoardModel;
+  return (cachedBoardModel = { look, mode, tasks, groups, byKey, kidOf: new Set(), treeIndex, counts, queue: [...byKey["needs-input"].cards, ...byKey.review.cards], open: renderTasksById.get(boardUi.sel) || null, empty: snapshotReady && !tasks.length, none: tasks.length > 0 && !counts.all, setup: false });
 }
-const groupsFor = (model, filter) => filter === "all" ? model.groups : [model.byKey[filter]].filter(Boolean);
+const groupsFor = (m, f) => (f === "all" ? m.groups : [m.byKey[f]].filter(Boolean));
 
-// A drawn summary is kept until something it shows changes.
 function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
-  const id = t.id, free = state.occupied < state.limit;
-  // The command's version decides which buttons a summary has, so a newer one draws it again.
-  let sig = `${taskSig(t)}|${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${free ? 1 : 0}${state.trusted ? 1 : 0}|${state.command || ""}`;
-  if (state.cardClick === "card") sig += "|click";
-  // The model's listed name, its agent's names for its effort and permission, and whether it has
-  // gone quiet, change with no new snapshot.
-  if (t.model || t.effort || t.permission) sig += `|m${modelsRev}`;
-  if (quietSince(t)) sig += "|quiet";
-  if (tree) sig += `|tr${treeSig(tree)}`;
-  // What a queued task waits for depends on the other tasks, which its own snapshot does not show.
-  if (t.state === "queued" && !t.ready) sig += `|w${waitsFor(t).join(",")}`;
-  // A scheduled start (0.16.0): whether its time has come, the day it is shown with, and why it
-  // waits for Start, none of which its snapshot shows.
-  if (t.schedule) sig += `|sch${scheduleDue(t) ? 1 : 0}${commandTime(t.schedule.at)}|${scheduleHeldWhy(t)}`;
-  // Delegation (0.17.0): whether the tasks a line names are on the board, so their numbers open
-  // them, and the record of who did what an open card last read.
-  if (t.openedBy || t.delegatedUnder) sig += `|dg${renderTasksById.has(t.openedBy) ? 1 : 0}${renderTasksById.has(t.delegatedUnder) ? 1 : 0}`;
-  if (delegating()) sig += `|dl${delegationRevs.get(id) || 0}:${delegationSeen.get(id) || 0}`;
-  // What Finish on a card in Review does, by this board's own settings (bar.js), which its tip says.
-  if (t.isolated && ["review", "needs-input"].includes(columnOf(t))) sig += `|fp${finishPush()}${pruneWorktreeOnFinish() ? 1 : 0}`;
-  const finStage = state.finishing?.[id];
-  if (finStage) sig += `|fin:${finStage}`;
-  const finLog = state.finishLogs?.[id];
-  if (finLog && finLog.ok === false) sig += `|finerr:${finLog.at || 1}`;
-  return sig;
+  const id = t.id;
+  return [
+    taskSig(t), `${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${state.occupied < state.limit ? 1 : 0}${state.trusted ? 1 : 0}`, state.command || "",
+    state.cardClick === "card" && "click", (t.model || t.effort || t.permission) && `m${modelsRev}`, quietSince(t) && "quiet", tree && `tr${treeSig(tree)}`,
+    t.state === "queued" && !t.ready && `w${waitsFor(t).join(",")}`, t.schedule && `sch${scheduleDue(t) ? 1 : 0}${commandTime(t.schedule.at)}|${scheduleHeldWhy(t)}`,
+    (t.openedBy || t.delegatedUnder) && `dg${renderTasksById.has(t.openedBy) ? 1 : 0}${renderTasksById.has(t.delegatedUnder) ? 1 : 0}`,
+    delegating() && `dl${delegationRevs.get(id) || 0}:${delegationSeen.get(id) || 0}`,
+    t.isolated && (columnOf(t) === "review" || columnOf(t) === "needs-input") && `fp${finishPush()}${pruneWorktreeOnFinish() ? 1 : 0}`,
+    state.finishing?.[id] && `fin:${state.finishing[id]}`, state.finishLogs?.[id]?.ok === false && `finerr:${state.finishLogs[id].at || 1}`,
+  ].filter((x) => x !== false && x !== undefined).join("|");
 }
 const openPrompts = new Set(), showAll = new Set(), detailOpen = new Set(), briefOpen = new Set(), turnsAll = new Set();
 function openCardSig(t, { brief = false, nohead = false, pagerSig = "" } = {}) {
   const id = t.id, tree = taskTreeInfo(t), agent = BoardAgents.sig(id);
   if (agent) return agent;
-  const kids = (state.tasks || []).filter((k) => k.parentId === id).map((k) => `${k.id}:${taskSig(k)}`).join(",");
-  // An open card also shows what the command sent about it, and what it changed.
-  // Which controls the shared look shows changes its actions.
-  const more = `|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|${controlsSig()}|r${state.readsItself ? 1 : 0}|g${JSON.stringify(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}`;
-  return `${summarySig(t)}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|k${kids}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}${more}`;
+  const kids = (renderKidsByParent.get(id) || []).map((k) => `${k.id}:${taskSig(k)}`).join(",");
+  return `${summarySig(t)}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|k${kids}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|${controlsSig()}|r${state.readsItself ? 1 : 0}|g${JSON.stringify(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}`;
 }
 
-function reconcileChildren(container, nodes, afterNode = null, endNode = null) {
-  const kept = new Set(nodes);
-  let removed = 0, cur = afterNode ? afterNode.nextSibling : container.firstChild;
-  while (cur && cur !== endNode) { const next = cur.nextSibling; if (!kept.has(cur)) { cur.remove(); removed++; } cur = next; }
+function reconcileChildren(c, nodes, after = null, end = null) {
+  const kept = new Set(nodes); let removed = 0, cur = after ? after.nextSibling : c.firstChild;
+  while (cur && cur !== end) { const next = cur.nextSibling; if (!kept.has(cur)) { cur.remove(); removed++; } cur = next; }
   if (removed > 1) scrollDirty = true;
-  cur = afterNode ? afterNode.nextSibling : container.firstChild;
-  for (const want of nodes) { if (cur === want) cur = cur.nextSibling; else container.insertBefore(want, cur || endNode); }
+  cur = after ? after.nextSibling : c.firstChild;
+  for (const w of nodes) { if (cur === w) cur = cur.nextSibling; else c.insertBefore(w, cur || end); }
 }
-function reconcileKeyed(container, items, keyFn, sigFn, renderFn, afterNode = null, endNode = null) {
-  const cache = container._rk || (container._rk = new Map()), nextCache = new Map(), nodes = new Array(items.length);
-  let allHit = items.length === cache.size;
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i], key = keyFn(item), sig = sigFn(item), prev = cache.get(key);
-    const node = prev && prev.sig === sig && prev.node.parentNode === container ? prev.node : (allHit = false, renderFn(item));
-    nodes[i] = node; nextCache.set(key, { node, sig });
-  }
-  if (allHit) {
-    let cur = afterNode ? afterNode.nextSibling : container.firstChild, inOrder = true;
-    for (const n of nodes) { if (cur !== n) { inOrder = false; break; } cur = cur.nextSibling; }
-    if (inOrder && cur === endNode) { container._rk = nextCache; return; }
-  }
-  reconcileChildren(container, nodes, afterNode, endNode);
-  container._rk = nextCache;
+function reconcileKeyed(c, items, keyFn, sigFn, renderFn, after = null, end = null) {
+  const cache = c._rk || (c._rk = new Map()), next = new Map(), nodes = new Array(items.length); let allHit = items.length === cache.size;
+  for (let i = 0; i < items.length; i++) { const it = items[i], k = keyFn(it), s = sigFn(it), prev = cache.get(k); nodes[i] = prev && prev.sig === s && prev.node.parentNode === c ? prev.node : (allHit = false, renderFn(it)); next.set(k, { node: nodes[i], sig: s }); }
+  if (allHit) { let cur = after ? after.nextSibling : c.firstChild, ok = true; for (const n of nodes) { if (cur !== n) { ok = false; break; } cur = cur.nextSibling; } if (ok && cur === end) { c._rk = next; return; } }
+  reconcileChildren(c, nodes, after, end); c._rk = next;
 }
-function memoCard(container, t, opts = {}, fallbackFn = null, fallbackKey = "") {
+function memoCard(c, t, opts = {}, fallbackFn = null, fallbackKey = "") {
   if (!t) {
-    container._mc = null;
-    if (container._mFallback !== fallbackKey || (container._mFallbackLen > 0 && container.childNodes.length === 0)) {
-      const nodes = fallbackFn ? fallbackFn() : [];
-      container.replaceChildren(...nodes); container._mFallback = fallbackKey; container._mFallbackLen = nodes.length; scrollDirty = true;
-    }
+    c._mc = null;
+    if (c._mFallback !== fallbackKey || (c._mFallbackLen > 0 && !c.childNodes.length)) { const ns = fallbackFn ? fallbackFn() : []; c.replaceChildren(...ns); c._mFallback = fallbackKey; c._mFallbackLen = ns.length; scrollDirty = true; }
     return;
   }
-  const sig = openCardSig(t, opts), prev = container._mc;
-  if (prev && prev.id === t.id && prev.sig === sig && prev.node.parentNode === container) { noteVisibleCard(t); return; }
-  const cardNode = card(t, opts), node = opts.wrap ? opts.wrap(cardNode) : cardNode;
-  container.replaceChildren(node);
-  container._mc = { id: t.id, sig, node }; container._mFallback = null; container._mFallbackLen = 0; scrollDirty = true;
+  const sig = openCardSig(t, opts), prev = c._mc;
+  if (prev && prev.id === t.id && prev.sig === sig && prev.node.parentNode === c) { noteVisibleCard(t); return; }
+  const node = opts.wrap ? opts.wrap(card(t, opts)) : card(t, opts);
+  c.replaceChildren(node); c._mc = { id: t.id, sig, node }; c._mFallback = null; c._mFallbackLen = 0; scrollDirty = true;
 }
-function syncChildren(parent, desired) {
-  const kids = parent.childNodes;
-  if (kids.length === desired.length && desired.every((n, i) => kids[i] === n)) return;
-  scrollDirty = true;
-  reconcileChildren(parent, desired);
-}
-
-function trackScrollRegions(regions) {
-  for (const node of regions) {
-    if (node._scrollTracked) continue;
-    node._scrollTracked = true; node._scrollTop = 0;
-    node.addEventListener("scroll", () => { node._scrollTop = node.scrollTop; }, { passive: true });
-  }
-}
+const syncChildren = (p, d) => { if (p.childNodes.length === d.length && d.every((n, i) => p.childNodes[i] === n)) return; scrollDirty = true; reconcileChildren(p, d); };
+const trackScrollRegions = (rs) => { for (const n of rs) if (!n._scrollTracked) { n._scrollTracked = true; n._scrollTop = 0; n.addEventListener("scroll", () => { n._scrollTop = n.scrollTop; }, { passive: true }); } };
 function keepScroll(fn) {
-  const regions = mounted?.scrollRegions || boardRoot.querySelectorAll("[data-scroll]"), kept = [];
-  for (const node of regions) {
-    if (node.hidden || node.closest?.("[hidden]")) { node._scrollTop = 0; continue; }
-    const top = node._scrollTracked ? (node._scrollTop || 0) : node.scrollTop;
-    if (top > 0) kept.push([node, node.dataset.scroll, top]);
-  }
-  scrollDirty = false; fn();
-  if (!scrollDirty || !kept.length) return;
-  for (const [orig, key, top] of kept) {
-    const node = orig.isConnected ? orig : boardRoot.querySelector(`[data-scroll="${cssEsc(key)}"]`);
-    if (!node || node.hidden || node.closest?.("[hidden]")) continue;
-    if (node.scrollTop !== top) { node.scrollTop = top; node._scrollTop = top; }
-  }
+  const kept = [];
+  for (const n of mounted?.scrollRegions || boardRoot.querySelectorAll("[data-scroll]")) { if (n.hidden || n.closest?.("[hidden]")) { n._scrollTop = 0; continue; } const top = n._scrollTracked ? (n._scrollTop || 0) : n.scrollTop; if (top > 0) kept.push([n, n.dataset.scroll, top]); }
+  scrollDirty = false; fn(); if (!scrollDirty || !kept.length) return;
+  for (const [orig, key, top] of kept) { const n = orig.isConnected ? orig : boardRoot.querySelector(`[data-scroll="${cssEsc(key)}"]`); if (n && !n.hidden && !n.closest?.("[hidden]") && n.scrollTop !== top) n.scrollTop = n._scrollTop = top; }
 }
 function keepFocus(fn) {
   const active = document.activeElement;
-  // Without the keyboard, the board last had it on what brought up the panel or terminal the person
-  // now types in, and focusing that again, redrawn, would take the keyboard from there.
   if (!active || active === document.body || !document.hasFocus()) { fn(); return; }
-  const key = active.dataset?.focusKey;
-  const selection = typeof active.selectionStart === "number" ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+  const key = active.dataset?.focusKey, sel = typeof active.selectionStart === "number" ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
   fn();
   if (document.activeElement === active) return;
   const target = active.isConnected ? active : key && firstShown(`[data-focus-key="${cssEsc(key)}"]`);
   if (!target) return;
   target.focus({ preventScroll: true });
-  if (selection && typeof target.selectionStart === "number") { try { target.setSelectionRange(...selection); } catch { /* not a text field */ } }
+  if (sel && typeof target.selectionStart === "number") { try { target.setSelectionRange(...sel); } catch {} }
 }
 
-const showLayer = (node, on) => { node.hidden = !on; };
-const layerPopover = (label, scrollKey) => el("div", { className: "pop", role: "dialog", ariaLabel: label, hidden: true, data: { scroll: scrollKey } });
-const layerModal = (label, scrollKey) => ({
-  shade: el("div", { className: "shade", hidden: true }),
-  box: el("div", { className: "pop modal", role: "dialog", ariaLabel: label, hidden: true, data: { scroll: scrollKey }, attr: { "aria-modal": "true" } }),
-});
-function layerDrawer(label, scrollKey, narrow, onClose) {
-  const close = button(narrow ? "Board" : "Close", () => onClose(), "Close this card and return to the board (Escape).", "b-ghost", narrow ? "left" : "x");
-  close.dataset.focusKey = "close";
-  const body = el("div", { className: "dr-body", data: { scroll: scrollKey } });
-  return { el: el("aside", { className: "drawer", role: "dialog", ariaLabel: label, hidden: true }, el("div", { className: "dr-bar" }, close), body), body };
+const showLayer = (n, on) => { n.hidden = !on; };
+const layerPopover = (ariaLabel, scroll) => el("div", { cls: "pop", role: "dialog", ariaLabel, hidden: true, data: { scroll } });
+const layerModal = (ariaLabel, scroll) => ({ shade: el("div", { cls: "shade", hidden: true }), box: el("div", { cls: "pop modal", role: "dialog", ariaLabel, hidden: true, data: { scroll }, attr: { "aria-modal": "true" } }) });
+function layerDrawer(ariaLabel, scroll, narrow, onClose) {
+  const close = button(narrow ? "Board" : "Close", onClose, "Close this card and return to the board (Escape).", "b-ghost", narrow ? "left" : "x"); close.dataset.focusKey = "close";
+  const body = el("div", { cls: "dr-body", data: { scroll } });
+  return { el: el("aside", { cls: "drawer", role: "dialog", ariaLabel, hidden: true }, el("div", { cls: "dr-bar" }, close), body), body };
 }
-const pageBar = (onBack) => {
-  const back = button("Board", () => onBack(), "Return to the board list (Escape).", "b-ghost", "left");
-  back.dataset.focusKey = "back";
-  return el("div", { className: "page-bar" }, back);
-};
-// The reference board's panes could be dragged wider. These looks keep their set sizes; a card's
-// size in Lanes is one choice in Controls (arrange.js).
-const edgeGrip = () => document.createComment("");
-const sizeDrawer = () => {}, sizeComposer = () => {};
+const pageBar = (onBack) => { const b = button("Board", onBack, "Return to the board list (Escape).", "b-ghost", "left"); b.dataset.focusKey = "back"; return el("div", { cls: "page-bar" }, b); };
+const edgeGrip = () => document.createComment(""), sizeDrawer = () => {}, sizeComposer = () => {};
 
-const boardRoot = el("div", { className: "vs", id: "board" });
-document.body.append(boardRoot);
-
-// One line above every page of this window when a newer copy of this sidebar is installed beside
-// the one it runs. Adapted from the original app's reload notice (F203 in its list:
-// media/board/shell.js syncNotice, r-spring/entomatical development/entomatica
-// at 1a7e7f0, GNU GPL v3). Changed: its own line outside the board, so a look, a workspace and a page
-// with no board all show it; the button restarts this window's extensions, after the editor asks,
-// in place of reloading the window, which would end its task terminals.
-const newerText = el("span", {});
-let newerDismissed = "";
-const newerBar = el("div", { className: "vs newer-bar", role: "status", hidden: true },
-  el("div", { className: "note info" }, icon("refresh"), el("div", { className: "note-body" }, newerText),
-    button("Restart extensions…", () => send("restartExtensions"), "Restart every extension in this window, so it runs the newer sidebar. The editor says what that does and asks first. Terminals keep running.", "b-sec"),
-    iconButton("Dismiss", "x", () => { newerDismissed = state.newer; syncNewer(); })));
+const boardRoot = el("div", { cls: "vs", id: "board" }); document.body.append(boardRoot);
+const newerText = el("span", {}); let newerDismissed = "";
+const newerBar = el("div", { cls: "vs newer-bar", role: "status", hidden: true }, el("div", { cls: "note info" }, icon("refresh"), el("div", { cls: "note-body" }, newerText),
+  button("Restart extensions…", () => send("restartExtensions"), "Restart every extension in this window, so it runs the newer sidebar. The editor says what that does and asks first. Terminals keep running.", "b-sec"),
+  iconButton("Dismiss", "x", () => { newerDismissed = state.newer; syncNewer(); })));
 boardRoot.before(newerBar);
-function syncNewer() {
-  const newer = typeof state.newer === "string" ? state.newer : "", running = typeof state.sidebar === "string" ? state.sidebar : "";
-  setText(newerText, newer ? `Sidebar ${newer} is installed. This window still runs ${running || "an older one"}.` : "");
-  newerBar.hidden = !newer || newer === newerDismissed;
-}
+const syncNewer = () => { const n = typeof state.newer === "string" ? state.newer : "", r = typeof state.sidebar === "string" ? state.sidebar : ""; setText(newerText, n ? `Sidebar ${n} is installed. This window still runs ${r || "an older one"}.` : ""); newerBar.hidden = !n || n === newerDismissed; };
 
-const searchInput = el("input", { id: "board-search", type: "search", placeholder: "Search cards", title: "Filter cards by title, prompt text, or task number. Press Escape to clear.", value: boardUi.query });
 let searchInputRaf;
-searchInput.addEventListener("input", () => {
-  boardUi.query = searchInput.value; saveBoardUi();
-  if (searchInputRaf === undefined) searchInputRaf = requestAnimationFrame(() => { searchInputRaf = undefined; render(); });
-});
-searchInput.addEventListener("keydown", (e) => { if (e.key === "Escape" && searchInput.value) { e.preventDefault(); searchInput.value = ""; setUi({ query: "" }); } });
+const searchInput = el("input", { id: "board-search", type: "search", placeholder: "Search cards", title: "Filter cards by title, prompt text, or task number. Press Escape to clear.", value: boardUi.query,
+  on: { input: () => { boardUi.query = searchInput.value; saveBoardUi(); if (searchInputRaf === undefined) searchInputRaf = requestAnimationFrame(() => { searchInputRaf = undefined; render(); }); },
+    keydown: (e) => { if (e.key === "Escape" && searchInput.value) { e.preventDefault(); searchInput.value = ""; setUi({ query: "" }); } } } });
 const filterProviderBox = choose("Filter by provider", [["", "All providers"], ...AGENT_PROVIDERS, ["none", "Terminal only"]], "Show only cards assigned to one AI provider, or plain Terminal tasks.");
 const filterAccountBox = choose("Filter by account", [["", "All accounts"]], "Show only cards assigned to one logged-in account.");
 const filterStateBox = choose("Filter by state", STATE_FILTERS, "Show only cards that need you, have waited for you over an hour, or whose session has gone quiet.");
-// The words a state filter is shown by, where a look says what it is filtered to (bar.js).
-const stateFilterWord = (key) => [...filterStateBox.options].find((o) => o.value === key)?.textContent || key;
-filterProviderBox.onchange = () => setUi({ provider: filterProviderBox.value });
-filterAccountBox.onchange = () => setUi({ account: filterAccountBox.value });
-filterStateBox.onchange = () => setUi({ stateFilter: filterStateBox.value });
+const stateFilterWord = (k) => [...filterStateBox.options].find((o) => o.value === k)?.textContent || k;
+filterProviderBox.onchange = () => setUi({ provider: filterProviderBox.value }); filterAccountBox.onchange = () => setUi({ account: filterAccountBox.value }); filterStateBox.onchange = () => setUi({ stateFilter: filterStateBox.value });
 const clearFiltersBtn = button("Clear filters", () => { searchInput.value = ""; setUi({ provider: "", account: "", stateFilter: "", query: "", filter: "all" }); }, "Clear search text and reset all active filters.", "b-ghost");
-const filterPop = el("div", { className: "pop flt-pop", role: "dialog", ariaLabel: "Filters", hidden: true, data: { scroll: "filters" } },
-  el("div", { className: "flt-head" }, el("strong", { textContent: "Filters" }), clearFiltersBtn, iconButton("Close", "x", () => setUi({ filtersOpen: false }))),
-  el("div", { className: "flt-grid" }, filterProviderBox, filterAccountBox, filterStateBox),
-  el("p", { className: "muted flt-hint", textContent: "Shortcuts: J / K move between cards, Enter opens, P peeks, Esc closes" }));
-const filterToggleCount = el("span", { className: "flt-n", hidden: true });
-const filterToggle = el("button", { type: "button", className: "flt-btn", ariaLabel: "Filters", title: "Show or hide extra filters for provider, account and state.", data: { focusKey: "filters-toggle" }, attr: { "aria-expanded": "false" },
-  onclick: (e) => { e.stopPropagation(); setUi({ filtersOpen: !boardUi.filtersOpen, accounts: false }); } }, icon("filter"), filterToggleCount);
-const searchBox = el("div", { className: "find" }, el("label", { className: "vh", htmlFor: "board-search", textContent: "Search cards" }), icon("search"), searchInput, filterToggle);
+const popSearchSlot = el("div", { cls: "flt-find" }), filterToggleCount = el("span", { cls: "flt-n", hidden: true });
+const filterPop = el("div", { cls: "pop flt-pop", role: "dialog", ariaLabel: "Filters", hidden: true, data: { scroll: "filters" } },
+  el("div", { cls: "flt-head" }, el("strong", { text: "Filters" }), clearFiltersBtn, iconButton("Close", "x", () => setUi({ filtersOpen: false }))),
+  popSearchSlot, el("div", { cls: "flt-grid" }, filterProviderBox, filterAccountBox, filterStateBox),
+  el("p", { cls: "muted flt-hint", text: "Shortcuts: J / K move between cards, Enter opens, P peeks, Esc closes" }));
+const filterToggle = el("button", { type: "button", cls: "flt-btn", ariaLabel: "Filters", title: "Show or hide extra filters for provider, account and state.", data: { focusKey: "filters-toggle" }, attr: { "aria-expanded": "false" }, onclick: (e) => { e.stopPropagation(); setUi({ filtersOpen: !boardUi.filtersOpen, accounts: false }); } }, icon("filter"), filterToggleCount);
+const searchBox = el("div", { cls: "find" }, el("label", { cls: "vh", htmlFor: "board-search", text: "Search cards" }), icon("search"), searchInput, filterToggle);
 function syncFiltersUi() {
-  const names = [...new Set([...(state.accounts || []).map((a) => a.name), ...(state.tasks || []).map((t) => t.account)].filter(Boolean))];
-  const key = JSON.stringify(names);
+  const names = [...new Set([...(state.accounts || []).map((a) => a.name), ...(state.tasks || []).map((t) => t.account)].filter(Boolean))], key = JSON.stringify(names);
   if (filterAccountBox.dataset.list !== key) { fillSelect(filterAccountBox, [["", "All accounts"], ...names.map((a) => [a, a])]); filterAccountBox.dataset.list = key; }
   if (snapshotReady && boardUi.account && !names.includes(boardUi.account)) boardUi.account = "";
   filterProviderBox.value = boardUi.provider || ""; filterAccountBox.value = boardUi.account || ""; filterStateBox.value = boardUi.stateFilter || "";
   if (searchInput.value !== boardUi.query && document.activeElement !== searchInput) searchInput.value = boardUi.query;
-  const activeCount = activeExtraFilterCount();
-  filterToggleCount.textContent = String(activeCount); filterToggleCount.hidden = activeCount === 0;
-  filterToggle.classList.toggle("on", activeCount > 0 || boardUi.filtersOpen);
-  filterToggle.setAttribute("aria-expanded", String(boardUi.filtersOpen));
-  clearFiltersBtn.disabled = activeCount === 0 && !boardUi.query && boardUi.filter === "all";
+  const n = activeExtraFilterCount();
+  filterToggleCount.textContent = String(n); filterToggleCount.hidden = !n; filterToggle.classList.toggle("on", n > 0 || boardUi.filtersOpen);
+  filterToggle.setAttribute("aria-expanded", String(boardUi.filtersOpen)); clearFiltersBtn.disabled = !n && !boardUi.query && boardUi.filter === "all";
 }
 function placeFilters() {
-  const shown = boardUi.filtersOpen;
-  showLayer(filterPop, shown);
-  if (!shown) return;
-  const frame = boardRoot.getBoundingClientRect(), s = uiScale();
-  let top = 8, left = Math.max(8, Math.round((frame.width / s - 280) / 2));
-  if (isShown(searchBox)) {
-    const r = searchBox.getBoundingClientRect();
-    top = Math.max(8, Math.round((r.bottom - frame.top) / s) + 4);
-    left = Math.max(8, Math.min(Math.round((r.left - frame.left) / s), Math.max(8, frame.width / s - 288)));
-  }
-  filterPop.style.top = `${top}px`; filterPop.style.left = `${left}px`;
+  showLayer(filterPop, boardUi.filtersOpen); if (!boardUi.filtersOpen) return;
+  if (isShown(searchBox)) { clampPopup(filterPop, searchBox, boardRoot, { gap: 4, align: "left", margin: 8 }); return; }
+  filterPop.style.top = "8px"; filterPop.style.left = `${Math.max(8, Math.round((boardRoot.getBoundingClientRect().width / uiScale() - 280) / 2))}px`; filterPop.style.right = filterPop.style.bottom = "";
 }
-// Lanes has no search box of its own: asking for search there opens the filters with the box in it.
-const popSearchSlot = el("div", { className: "flt-find" });
-filterPop.querySelector(".flt-head").after(popSearchSlot);
-function openSearch() {
-  if (!isShown(searchBox)) { popSearchSlot.append(searchBox); setUi({ filtersOpen: true, accounts: false, compose: false }); }
-  searchInput.focus(); searchInput.select();
-}
+const openSearch = () => { if (!isShown(searchBox)) { popSearchSlot.append(searchBox); setUi({ filtersOpen: true, accounts: false, compose: false }); } searchInput.focus(); searchInput.select(); };
 
-// One line above the cards for what the person should know before acting.
 const noticeText = el("span", {});
-const noticeBox = el("div", { className: "note err", role: "status", hidden: true }, icon("alert"), el("div", { className: "note-body" }, noticeText),
-  iconButton("Dismiss", "x", () => setUi({ dismissed: noticeText.textContent })));
+const noticeBox = el("div", { cls: "note err", role: "status", hidden: true }, icon("alert"), el("div", { cls: "note-body" }, noticeText), iconButton("Dismiss", "x", () => setUi({ dismissed: noticeText.textContent })));
 function syncNotice() {
-  const text = state.error ? state.error
-    : state.trusted === false ? "This board came from somewhere else, so nothing starts from it yet. If it is yours, run  entomatica trust  in a terminal in this folder."
-    : state.pushed === false && state.mode === "board" ? "This command is older than the board page, so the board is read every two seconds. Install the current command for live updates." : "";
-  setText(noticeText, text);
-  noticeBox.classList.toggle("err", !!state.error); noticeBox.classList.toggle("info", !state.error);
-  noticeBox.hidden = !text || text === boardUi.dismissed;
+  const text = state.error || (state.trusted === false ? "This board came from somewhere else, so nothing starts from it yet. If it is yours, run  entomatica trust  in a terminal in this folder."
+    : state.pushed === false && state.mode === "board" ? "This command is older than the board page, so the board is read every two seconds. Install the current command for live updates." : "");
+  setText(noticeText, text); noticeBox.classList.toggle("err", !!state.error); noticeBox.classList.toggle("info", !state.error); noticeBox.hidden = !text || text === boardUi.dismissed;
 }
 
-// The strip above the cards: the board's slots, then one pill for each provider in use.
-const slotsPill = el("button", { type: "button", className: "up-pill slots-pill", data: { provider: "none", focusKey: "slots" }, onclick: () => send("limit") },
-  el("span", { className: "up-name" }), el("span", { className: "up-bars", data: { count: "1" } }, el("span", { className: "up-bar" }, el("i", {}))));
-const usageButton = el("button", { type: "button", className: "usage-btn up-all", ariaLabel: "Accounts", title: "Every sign-in tasks can run on, how much of each is used and what is running on it", data: { focusKey: "accounts" },
-  attr: { "aria-expanded": "false" }, onclick: () => toggleAccounts(!(boardUi.accounts && !boardUi.accountsProvider), "") }, icon("down"));
-const taskPill = el("button", { type: "button", className: "up-pill task-pill task-btn", title: "Open the New task form to create and start (or queue) a task (shortcut: N).", ariaLabel: "New task", data: { focusKey: "new" }, onclick: () => openComposer() },
-  icon("plus"), el("span", { textContent: "Task" }));
-const providerPills = el("span", { className: "up-providers" });
-const usageStrip = el("div", { className: "usage-strip", ariaLabel: "Slots and providers", attr: { role: "group" } }, taskPill, slotsPill, providerPills, usageButton);
-const usageRail = el("div", { className: "ib-usage" }, el("h3", { textContent: "Running" }));
-const accountsList = el("div", { className: "accts-list" });
-const accountsHead = el("div", { className: "flt-head" }, el("strong", { textContent: "Accounts" }), el("span", { className: "sp" }), iconButton("Close", "x", () => toggleAccounts(false)));
-// With a 0.6.0 command it holds the list of sign-ins (signInsBox, accounts.js) in place of the names.
-const accountsPop = el("div", { className: "pop accts", role: "dialog", ariaLabel: "Accounts", hidden: true, data: { scroll: "accounts" } }, accountsHead, accountsList);
-let lastUsageStripSig = "";
-// A provider's pill. With a 0.6.0 command it carries the meters of its sign-in with the most room,
-// or "capped" when every sign-in is at a limit (stripEntry in accounts.js), and says so on hover.
-// A click opens Accounts on that provider: each of its sign-ins with how much is used and the tasks
-// running on it (the original app's providerPillEl, media/board/accounts.js,
-// r-spring/entomatical development/entomatica at 1a7e7f0, GNU GPL v3; changed: the running tasks are
-// listed there too). It no longer filters the board: Show only is on the pill's menu (arrange.js),
-// and a pill the board is filtered to has a dashed edge.
+const slotsPill = el("button", { type: "button", cls: "up-pill slots-pill", data: { provider: "none", focusKey: "slots" }, onclick: () => send("limit") }, el("span", { cls: "up-name" }), el("span", { cls: "up-bars", data: { count: "1" } }, el("span", { cls: "up-bar" }, el("i", {}))));
+const usageButton = el("button", { type: "button", cls: "usage-btn up-all", ariaLabel: "Accounts", title: "Every sign-in tasks can run on, how much of each is used and what is running on it", data: { focusKey: "accounts" }, attr: { "aria-expanded": "false" }, onclick: () => toggleAccounts(!(boardUi.accounts && !boardUi.accountsProvider), "") }, icon("down"));
+const taskPill = el("button", { type: "button", cls: "up-pill task-pill task-btn", title: "Open the New task form to create and start (or queue) a task (shortcut: N).", ariaLabel: "New task", data: { focusKey: "new" }, onclick: () => openComposer() }, icon("plus"), el("span", { text: "Task" }));
+const providerPills = el("span", { cls: "up-providers" }), usageStrip = el("div", { cls: "usage-strip", ariaLabel: "Slots and providers", attr: { role: "group" } }, taskPill, slotsPill, providerPills, usageButton);
+const usageRail = el("div", { cls: "ib-usage" }, el("h3", { text: "Running" })), accountsList = el("div", { cls: "accts-list" });
+const accountsHead = el("div", { cls: "flt-head" }, el("strong", { text: "Accounts" }), el("span", { cls: "sp" }), iconButton("Close", "x", () => toggleAccounts(false)));
+const accountsPop = el("div", { cls: "pop accts", role: "dialog", ariaLabel: "Accounts", hidden: true, data: { scroll: "accounts" } }, accountsHead, accountsList);
+let lastUsageStripSig = "", accountsPos = null;
+
 function providerPill(key, name, running, total, rail, entry) {
   const open = boardUi.accounts && boardUi.accountsProvider === key, only = boardUi.provider === key, capped = !!entry?.count && entry.capped;
   const opens = key === "none" ? "Click for the tasks running with no agent." : "Click for its sign-ins, how much of each is used and the tasks running on each.";
-  return el("button", { type: "button", className: `up-pill${rail ? " rail-pill" : ""}${running ? "" : " idle"}${open ? " selected" : ""}${only ? " only" : ""}${capped ? " blocked" : ""}`, data: { provider: key, focusKey: `provider:${key}` },
-    title: `${name}: ${running} running of ${total}.${entry ? ` ${entry.tip}` : ""} ${opens}${only ? ` The board shows only ${name} now: right-click to show every provider.` : ""}`, attr: { "aria-expanded": String(open) },
-    onclick: () => toggleAccounts(undefined, key) },
-    el("span", { className: "up-dot" }), el("span", { className: "up-name", textContent: name }), stripMeters(entry),
-    running ? el("span", { className: "up-count", textContent: String(running) }) : el("span", { className: "up-idle" }));
+  return el("button", { type: "button", cls: `up-pill${rail ? " rail-pill" : ""}${running ? "" : " idle"}${open ? " selected" : ""}${only ? " only" : ""}${capped ? " blocked" : ""}`, data: { provider: key, focusKey: `provider:${key}` },
+    title: `${name}: ${running} running of ${total}.${entry ? ` ${entry.tip}` : ""} ${opens}${only ? ` The board shows only ${name} now: right-click to show every provider.` : ""}`, attr: { "aria-expanded": String(open) }, onclick: () => toggleAccounts(undefined, key) },
+    el("span", { cls: "up-dot" }), el("span", { cls: "up-name", text: name }), stripMeters(entry), running ? el("span", { cls: "up-count", text: String(running) }) : el("span", { cls: "up-idle" }));
 }
-// A gear that opens the account's settings on the provider's site (F27 in the original app's list,
-// media/board/accounts.js at 1a7e7f0, GNU GPL v3; changed: its title does not
-// name the address). Grok and Antigravity have no such page there.
 const SETTINGS_SITES = { claude: "claude.ai", codex: "chatgpt.com" };
 function accountSettingsButton(a) {
-  const site = SETTINGS_SITES[a.provider];
-  if (!site) return null;
+  const site = SETTINGS_SITES[a.provider]; if (!site) return null;
   const b = iconButton(`Account settings on ${site}`, "gear", (e) => { e.stopPropagation(); send("accountSettings", { provider: a.provider }); });
-  b.title = `Open settings on ${site}. Your browser shows the account it is signed into.`;
-  b.classList.add("acct-gear");
-  return b;
+  b.title = `Open settings on ${site}. Your browser shows the account it is signed into.`; b.classList.add("acct-gear"); return b;
 }
 function paintUsage() {
-  const reading = usageOn(), now = Date.now(), entries = {};
-  if (reading) for (const [key] of AGENT_PROVIDERS) entries[key] = stripEntry(key, now);
-  const tasks = state.tasks || [], rows = [...AGENT_PROVIDERS, ["none", "Terminal"]].map(([key, name]) => {
-    const mine = tasks.filter((t) => providerKey(t) === key);
-    return [key, name, mine.filter((t) => renderLiveSet.has(t.id)).length, mine.length, (state.accounts || []).some((a) => a.provider === key) || !!entries[key]?.count];
-  }).filter(([, , , total, named]) => total || named);
-  // The list of sign-ins is drawn on its own, when it changes (paintSignIns).
+  const reading = usageOn(), now = Date.now(), entries = {}, counts = Object.create(null);
+  if (reading) for (const [k] of AGENT_PROVIDERS) entries[k] = stripEntry(k, now);
+  for (const t of state.tasks || []) { const k = providerKey(t), c = counts[k] || (counts[k] = { total: 0, running: 0 }); c.total++; if (renderLiveSet.has(t.id)) c.running++; }
+  const acctProvs = new Set((state.accounts || []).map((a) => a.provider));
+  const rows = [...AGENT_PROVIDERS, ["none", "Terminal"]].map(([k, n]) => { const c = counts[k] || { total: 0, running: 0 }; return [k, n, c.running, c.total, acctProvs.has(k) || !!entries[k]?.count]; }).filter(([, , , tot, named]) => tot || named);
   if (reading) { if (accountsPop.firstElementChild !== signInsBox) accountsPop.replaceChildren(signInsBox); paintSignIns(); }
   else if (accountsPop.firstElementChild !== accountsHead) accountsPop.replaceChildren(accountsHead, accountsList);
   const sig = JSON.stringify([rows, state.limit, state.occupied, boardUi.provider, boardUi.accounts, boardUi.accountsProvider, state.accounts, currentLook(), reading ? entries : null]);
   if (sig === lastUsageStripSig) return;
-  lastUsageStripSig = sig;
-  taskPill.hidden = currentLook() !== "lanes";
-  const full = state.limit > 0 && state.occupied >= state.limit;
+  lastUsageStripSig = sig; taskPill.hidden = currentLook() !== "lanes";
+  const full = state.limit > 0 && state.occupied >= state.limit, fill = slotsPill.querySelector(".up-bar > i"), pills = (rail) => rows.map(([k, n, r, tot]) => providerPill(k, n, r, tot, rail, entries[k]));
   setText(slotsPill.querySelector(".up-name"), `${state.occupied} of ${state.limit} slots`);
-  slotsPill.title = `${state.occupied} of ${state.limit} tasks are running. Click to change how many may run at once.`;
-  slotsPill.classList.toggle("blocked", full);
-  const fill = slotsPill.querySelector(".up-bar > i");
-  fill.style.width = `${state.limit ? Math.min(100, (100 * state.occupied) / state.limit) : 0}%`;
-  fill.style.setProperty("--c", full ? "var(--meter-hot)" : "var(--meter-ok)");
-  providerPills.replaceChildren(...rows.map(([key, name, running, total]) => providerPill(key, name, running, total, false, entries[key])));
-  usageRail.replaceChildren(el("h3", { textContent: `${state.occupied} of ${state.limit} slots` }), ...rows.map(([key, name, running, total]) => providerPill(key, name, running, total, true, entries[key])),
-    el("button", { type: "button", className: "lnk", textContent: "Accounts", title: "View all provider accounts, usage limits, and running tasks.", onclick: () => toggleAccounts(true, "") }));
+  slotsPill.title = `${state.occupied} of ${state.limit} tasks are running. Click to change how many may run at once.`; slotsPill.classList.toggle("blocked", full);
+  fill.style.width = `${state.limit ? Math.min(100, (100 * state.occupied) / state.limit) : 0}%`; fill.style.setProperty("--c", full ? "var(--meter-hot)" : "var(--meter-ok)");
+  providerPills.replaceChildren(...pills(false));
+  usageRail.replaceChildren(el("h3", { text: `${state.occupied} of ${state.limit} slots` }), ...pills(true), el("button", { type: "button", cls: "lnk", text: "Accounts", title: "View all provider accounts, usage limits, and running tasks.", onclick: () => toggleAccounts(true, "") }));
   usageButton.setAttribute("aria-expanded", String(boardUi.accounts));
   const accounts = state.accounts || [];
-  accountsList.replaceChildren(...(accounts.length ? accounts.map((a) => el("div", { className: "acct-row", data: { provider: PROVIDER_NAMES[a.provider] ? a.provider : "none" } },
-    el("span", { className: "up-dot" }),
-    // Its provider's name sits under its own, in the provider's colour (F25 in the original app's list).
-    el("span", { className: "acct-names" }, el("strong", { textContent: a.name }), el("span", { className: "acct-prov", textContent: PROVIDER_NAMES[a.provider] || a.provider })),
-    el("span", { className: "muted acct-dir", textContent: a.dir || "The provider's own folder", title: a.dir || "" }), accountSettingsButton(a)))
-    : [el("p", { className: "muted", textContent: "No sign-ins are named yet. Every task runs on its provider's own sign-in." })]),
-    el("p", { className: "muted flt-hint", textContent: "Name one with  entomatica account add NAME --provider claude --dir FOLDER . The command keeps the name only, never a password or token." }));
+  accountsList.replaceChildren(...(accounts.length ? accounts.map((a) => el("div", { cls: "acct-row", data: { provider: PROVIDER_NAMES[a.provider] ? a.provider : "none" } },
+    el("span", { cls: "up-dot" }), el("span", { cls: "acct-names" }, el("strong", { text: a.name }), el("span", { cls: "acct-prov", text: PROVIDER_NAMES[a.provider] || a.provider })),
+    el("span", { cls: "muted acct-dir", text: a.dir || "The provider's own folder", title: a.dir || "" }), accountSettingsButton(a)))
+    : [el("p", { cls: "muted", text: "No sign-ins are named yet. Every task runs on its provider's own sign-in." })]),
+    el("p", { cls: "muted flt-hint", text: "Name one with  entomatica account add NAME --provider claude --dir FOLDER . The command keeps the name only, never a password or token." }));
 }
-let accountsPos = null;
 function applyAccountsPos() {
-  if (!accountsPos) {
-    accountsPop.style.left = ""; accountsPop.style.top = ""; accountsPop.style.right = ""; accountsPop.style.bottom = ""; accountsPop.style.maxHeight = "";
-    return;
-  }
-  const frame = boardRoot.getBoundingClientRect(), s = uiScale();
-  const fw = frame.width / s, fh = frame.height / s;
-  const pw = accountsPop.offsetWidth || 340, ph = accountsPop.offsetHeight || 200;
-  const x = Math.max(4, Math.min(accountsPos.x, Math.max(4, fw - pw - 4)));
-  const y = Math.max(4, Math.min(accountsPos.y, Math.max(4, fh - Math.min(ph, fh - 8) - 4)));
-  accountsPos = { x, y };
-  accountsPop.style.left = `${x}px`; accountsPop.style.top = `${y}px`;
-  accountsPop.style.right = "auto"; accountsPop.style.bottom = "auto";
-  accountsPop.style.maxHeight = `${Math.max(160, fh - y - 8)}px`;
+  if (!accountsPos) { accountsPop.style.left = accountsPop.style.top = accountsPop.style.right = accountsPop.style.bottom = accountsPop.style.maxHeight = ""; return; }
+  const fr = boardRoot.getBoundingClientRect(), s = uiScale(), ax = fr.left + accountsPos.x * s, ay = fr.top + accountsPos.y * s;
+  const pos = clampPopup(accountsPop, { left: ax, right: ax, top: ay, bottom: ay }, fr, { gap: 0, align: "left", scale: s, margin: 4 });
+  accountsPos = { x: pos.left, y: pos.top }; accountsPop.style.right = accountsPop.style.bottom = "auto"; accountsPop.style.maxHeight = `${Math.max(160, fr.height / s - pos.top - 8)}px`;
 }
 function placeAccounts() {
-  showLayer(accountsPop, boardUi.accounts);
-  if (!boardUi.accounts) return;
-  if (accountsPos) { applyAccountsPos(); return; }
-  applyAccountsPos();
+  showLayer(accountsPop, boardUi.accounts); if (!boardUi.accounts) return;
+  applyAccountsPos(); if (accountsPos) return;
   const anchor = [usageStrip, usageRail, boardRoot.querySelector(".cd-fleet")].find((n) => n && isShown(n));
   if (!anchor) { accountsPop.style.setProperty("--accts-top", ""); return; }
-  const opener = anchor.getBoundingClientRect(), frame = boardRoot.getBoundingClientRect(), s = uiScale(), top = opener.height ? Math.round((opener.bottom - frame.top) / s) + 4 : 0;
-  accountsPop.style.setProperty("--accts-top", top > 36 && top < frame.height / s / 2 ? `${top}px` : "");
+  const r = anchor.getBoundingClientRect(), fr = boardRoot.getBoundingClientRect(), s = uiScale(), top = r.height ? Math.round((r.bottom - fr.top) / s) + 4 : 0;
+  accountsPop.style.setProperty("--accts-top", top > 36 && top < fr.height / s / 2 ? `${top}px` : "");
 }
-// Drag the Accounts card by its header (double-click header to snap back to default position).
+const acctDragHandle = (e) => (!e.target?.closest?.("button, input, select, a, summary") ? e.target?.closest?.(".accounts header, .flt-head") : null);
 accountsPop.addEventListener("pointerdown", (e) => {
-  if (e.button !== 0 || !e.target?.closest?.(".accounts header, .flt-head") || e.target.closest("button, input, select, a, summary")) return;
-  const frame = boardRoot.getBoundingClientRect(), rect = accountsPop.getBoundingClientRect(), s = uiScale();
-  const startX = e.clientX, startY = e.clientY, origX = (rect.left - frame.left) / s, origY = (rect.top - frame.top) / s;
-  const handle = e.target.closest(".accounts header, .flt-head");
-  let moved = false;
-  accountsPop.classList.add("dragging");
-  try { handle.setPointerCapture?.(e.pointerId); } catch { /* unsupported */ }
-  const onMove = (ev) => {
-    const dx = (ev.clientX - startX) / s, dy = (ev.clientY - startY) / s;
-    if (!moved && Math.hypot(dx, dy) < 3) return;
-    moved = true;
-    accountsPos = { x: origX + dx, y: origY + dy };
-    applyAccountsPos();
-  };
-  const onUp = () => {
-    accountsPop.classList.remove("dragging");
-    document.removeEventListener("pointermove", onMove);
-    document.removeEventListener("pointerup", onUp);
-    document.removeEventListener("pointercancel", onUp);
-  };
-  document.addEventListener("pointermove", onMove);
-  document.addEventListener("pointerup", onUp);
-  document.addEventListener("pointercancel", onUp);
+  const handle = e.button === 0 && acctDragHandle(e); if (!handle) return;
+  const fr = boardRoot.getBoundingClientRect(), r = accountsPop.getBoundingClientRect(), s = uiScale(), sx = e.clientX, sy = e.clientY, ox = (r.left - fr.left) / s, oy = (r.top - fr.top) / s;
+  let moved = false; accountsPop.classList.add("dragging"); try { handle.setPointerCapture?.(e.pointerId); } catch {}
+  const onMove = (ev) => { const dx = (ev.clientX - sx) / s, dy = (ev.clientY - sy) / s; if (moved || Math.hypot(dx, dy) >= 3) { moved = true; accountsPos = { x: ox + dx, y: oy + dy }; applyAccountsPos(); } };
+  const onUp = () => { accountsPop.classList.remove("dragging"); document.removeEventListener("pointermove", onMove); document.removeEventListener("pointerup", onUp); document.removeEventListener("pointercancel", onUp); };
+  document.addEventListener("pointermove", onMove); document.addEventListener("pointerup", onUp); document.addEventListener("pointercancel", onUp);
 });
-accountsPop.addEventListener("dblclick", (e) => {
-  if (!e.target?.closest?.(".accounts header, .flt-head") || e.target.closest("button, input, select, a, summary")) return;
-  accountsPos = null;
-  placeAccounts();
-});
+accountsPop.addEventListener("dblclick", (e) => { if (acctDragHandle(e)) { accountsPos = null; placeAccounts(); } });
 
 const anyModalDialogOpen = () => !!document.querySelector("dialog[open]:not(.theme-editor)");
-// What is open in front of the cards, topmost first. Escape closes the first of them, and so does a
-// click elsewhere on the board (click-away.js), which leaves New task or a card's box open while you
-// dictate into it, since closing it would lose the words.
 const openLayers = () => [
   BoardTheme.layer(), chatBoardPopup(), notifBoardPopup(),
   boardUi.filtersOpen && { el: filterPop, close: () => setUi({ filtersOpen: false }) },

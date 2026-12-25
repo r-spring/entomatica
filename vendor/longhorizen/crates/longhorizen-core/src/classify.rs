@@ -1,7 +1,4 @@
 //! Deterministic $O(n)$ prompt classifier with zero regex engine and zero post-hoc leakage.
-//!
-//! Uses only pre-execution prompt text (after stripping any attached `[Long Horizon v1]` block)
-//! and never inspects tokens, turns, or execution duration.
 
 use crate::types::{Family, Operation, Role, Score, Sha256Hex, Sources, TaskBucket};
 
@@ -21,18 +18,77 @@ pub struct ClassificationResult {
     pub boundary: &'static str,
 }
 
+struct FamilyRule {
+    family: Family,
+    boundary: &'static str,
+    words: &'static [&'static str],
+    phrases: &'static [&'static str],
+    window: Option<(&'static [&'static str], &'static [&'static str])>,
+}
+
+const fn frule(
+    family: Family,
+    boundary: &'static str,
+    words: &'static [&'static str],
+    phrases: &'static [&'static str],
+    window: Option<(&'static [&'static str], &'static [&'static str])>,
+) -> FamilyRule {
+    FamilyRule { family, boundary, words, phrases, window }
+}
+
+const MAT: &[&str] = &["material", "materials"];
+const TEX_CTX: &[&str] = &["3d", "pbr", "shader", "godot", "blender", "mesh", "render", "surface", "roughness", "albedo", "metallic", "texture", "uv"];
+const GENERAL_BOUNDARY: &str = "Consider missing inputs and a case where no change is correct.";
+
+const FAMILY_RULES: &[FamilyRule] = &[
+    frule(Family::Texture, "Check imports, dimensions, seams and rounding on a fresh input.",
+     &["texture", "textures", "roughness", "albedo", "metallic", "pbr", "shader", "shaders", "dds", "bc7", "materialcraft", "texturecraft"],
+     &["normal map", "normal maps", "uv map", "uv maps"], Some((MAT, TEX_CTX))),
+    frule(Family::Mesh, "Check winding, open edges and valid shapes as well as rejected ones.",
+     &["mesh", "meshes", "vertices", "topology", "geometry", "godot", "3d", "solidcraft", "cadcraft", "gltf", "glb", "stl", "hull", "rigging"],
+     &["character model", "flight controls"], None),
+    frule(Family::Motion, "Check units, endpoint and wraparound against a reference.",
+     &["animation", "motion", "clock", "movement", "timing", "physics", "storyboard", "storyboards", "screenplay", "video", "veo", "clip", "clips"],
+     &["each tick first adds"], None),
+    frule(Family::Build, "Distinguish a fresh result from stale output and account for earlier errors.",
+     &["compact", "refactor", "simplify", "codebase", "compiler", "compile", "build", "ci", "pipeline", "worktree", "worktrees", "branches", "github", "git", "hardening", "rust", "typescript", "python", "untested"],
+     &["test suite"], None),
+    frule(Family::Browser, "Check the primary interaction, empty state, keyboard path and existing behavior.",
+     &["browser", "playwright", "webview", "website", "ui", "button", "layout", "double-click", "toolbar", "sidebar", "popover", "theme", "css", "html", "frontend"],
+     &["landing page"], None),
+    frule(Family::Import, "Compare before and after counts, duplicates, missing data and repeated input.",
+     &["import", "ingest", "migrate", "migration", "transfer", "dns", "hosting", "cloudflare", "cloudflair", "backfill", "sync"], &[], None),
+    frule(Family::Validation, "Distinguish a valid input from a boundary case, a missing field and an invalid input.",
+     &["validate", "validation", "parse", "parser", "schema", "verify", "verification", "audit", "lint", "ponytail"], &[], None),
+    frule(Family::Research, "Map claims to sources and identify conflicting or missing evidence.",
+     &["research", "investigate", "source", "sources", "citation", "citations", "compare", "pricing", "price", "quote", "quotes", "supplier", "suppliers", "email", "emails", "inbox", "briefing", "proposal"],
+     &["action items"], Some((MAT, &["approach"]))),
+    frule(Family::Reporting, "Reconcile denominators, exclusions and unknowns with the source records.",
+     &["report", "analyze", "analyse", "data", "statistics", "cards", "summary", "summarize", "dashboard", "metrics", "catalog"], &[], None),
+    frule(Family::Design, "Check audience, constraints and an alternative against the same rubric.",
+     &["design", "creative", "write", "redesign", "draft", "story", "critique"], &[], None),
+];
+
+const OP_RULES: &[(Operation, &[&str], &[&str])] = &[
+    (Operation::Diagnose, &["fix", "debug", "diagnose", "troubleshoot", "broken", "failing", "crash", "error", "bug"], &[]),
+    (Operation::Transform, &["compact", "convert", "migrate", "transfer", "update", "edit", "refactor", "simplify", "overhaul", "harden", "hardening", "rebuild", "upgrade"], &[]),
+    (Operation::Critique, &["review", "critique", "ponytail"], &[]),
+    (Operation::Test, &["test", "tests"], &[]),
+    (Operation::Validate, &["validate", "verify", "audit", "schema", "lint"], &[]),
+    (Operation::Synthesize, &["compare", "research", "analyze", "analyse", "summarize", "summarise", "triage", "email", "emails", "inbox", "pricing", "price"], &["action items", "bring up"]),
+];
+
+const JOIN_WORDS: &[&str] = &["reconcile", "join", "crosswalk", "counterparts", "relocated", "compare", "across", "repositories", "repo", "repos", "modules", "worktree", "worktrees", "branch", "branches", "email", "emails"];
+const JOIN_PHRASES: &[&str] = &["multiple files", "all of them"];
+const COORD_WORDS: &[&str] = &["subagent", "subagents", "swarm"];
+const COORD_PHRASES: &[&str] = &["worker card", "worker cards", "fan-out", "fan out", "fanout", "across the team"];
+
 /// Strips an attached `[Long Horizon v1] ... [/Long Horizon]` block from prompt text.
 pub fn strip_horizon_block(text: &str) -> String {
-    let Some(marker) = text.rfind(HORIZON_PREFIX) else {
-        return text.trim().to_string();
-    };
+    let Some(marker) = text.rfind(HORIZON_PREFIX) else { return text.trim().to_string(); };
     let after_prefix = marker.saturating_add(HORIZON_PREFIX.len());
-    let Some(rel_end) = text[after_prefix..].find(HORIZON_SUFFIX) else {
-        return text.trim().to_string();
-    };
-    let end = after_prefix.saturating_add(rel_end);
-    let before = text[..marker].trim();
-    let after = text[end.saturating_add(HORIZON_SUFFIX.len())..].trim();
+    let Some(rel_end) = text[after_prefix..].find(HORIZON_SUFFIX) else { return text.trim().to_string(); };
+    let (before, after) = (text[..marker].trim(), text[after_prefix.saturating_add(rel_end).saturating_add(HORIZON_SUFFIX.len())..].trim());
     match (before.is_empty(), after.is_empty()) {
         (false, false) => format!("{before}\n\n{after}"),
         (false, true) => before.to_string(),
@@ -44,688 +100,165 @@ pub fn strip_horizon_block(text: &str) -> String {
 /// Classifies a prompt using deterministic ASCII word-boundary and phrase-window rules.
 pub fn classify_prompt(raw_text: &str) -> ClassificationResult {
     let original = strip_horizon_block(raw_text);
-    let digest = Sha256Hex::hash_bytes(original.as_bytes());
-    let lead_raw = first_paragraph(&original);
-    let lead = lead_raw.to_ascii_lowercase();
+    let input_digest = Sha256Hex::hash_bytes(original.as_bytes());
     let full = original.to_ascii_lowercase();
-
-    let (family, boundary) = match_family(&lead).unwrap_or_else(|| {
-        match_family(&full).unwrap_or((
-            Family::General,
-            "Consider missing inputs and a case where no change is correct.",
-        ))
-    });
-    let operation = pick_operation(&lead)
-        .or_else(|| pick_operation(&full))
-        .unwrap_or(Operation::Generate);
-
+    let lead = first_paragraph(&full);
+    let (family, boundary) = match_family(lead).or_else(|| match_family(&full)).unwrap_or((Family::General, GENERAL_BOUNDARY));
+    let operation = pick_operation(lead).or_else(|| pick_operation(&full)).unwrap_or(Operation::Generate);
     let complexity = compute_complexity(&full, &original);
     let difficulty = compute_difficulty(&full, family, operation, complexity);
-    let sources = if has_any_word(
-        &full,
-        &[
-            "reconcile",
-            "join",
-            "crosswalk",
-            "counterparts",
-            "relocated",
-            "compare",
-            "across",
-            "repositories",
-            "repo",
-            "repos",
-            "modules",
-            "worktree",
-            "worktrees",
-            "branch",
-            "branches",
-            "email",
-            "emails",
-        ],
-    ) || has_phrase(&full, "multiple files")
-        || has_phrase(&full, "all of them")
-    {
-        Sources::Join
-    } else {
-        Sources::Single
-    };
-    let role = if has_any_word(&full, &["subagent", "subagents", "swarm"])
+    let sources = if has_any_word(&full, JOIN_WORDS) || has_any_phrase(&full, JOIN_PHRASES) { Sources::Join } else { Sources::Single };
+    let role = if has_any_word(&full, COORD_WORDS)
         || has_word_prefix(&full, "orchestrat")
         || has_word_prefix(&full, "coordinat")
-        || has_phrase(&full, "worker card")
-        || has_phrase(&full, "worker cards")
-        || has_phrase(&full, "fan-out")
-        || has_phrase(&full, "fan out")
-        || has_phrase(&full, "fanout")
-        || has_phrase(&full, "across the team")
-    {
-        Role::Coordinator
-    } else {
-        Role::Standalone
-    };
-
-    ClassificationResult {
-        bucket: TaskBucket {
-            family,
-            operation,
-            complexity,
-            difficulty,
-            role,
-            sources,
-        },
-        input_digest: digest,
-        boundary,
-    }
+        || has_any_phrase(&full, COORD_PHRASES)
+    { Role::Coordinator } else { Role::Standalone };
+    ClassificationResult { bucket: TaskBucket { family, operation, complexity, difficulty, role, sources }, input_digest, boundary }
 }
 
 fn match_family(s: &str) -> Option<(Family, &'static str)> {
-    const TEXTURE_WORDS: &[&str] = &[
-        "texture",
-        "textures",
-        "roughness",
-        "albedo",
-        "metallic",
-        "pbr",
-        "shader",
-        "shaders",
-        "dds",
-        "bc7",
-        "materialcraft",
-        "texturecraft",
-    ];
-    const TEXTURE_CTX: &[&str] = &[
-        "3d",
-        "pbr",
-        "shader",
-        "godot",
-        "blender",
-        "mesh",
-        "render",
-        "surface",
-        "roughness",
-        "albedo",
-        "metallic",
-        "texture",
-        "uv",
-    ];
-    if has_any_word(s, TEXTURE_WORDS)
-        || has_phrase(s, "normal map")
-        || has_phrase(s, "normal maps")
-        || has_phrase(s, "uv map")
-        || has_phrase(s, "uv maps")
-        || has_window_pair(s, &["material", "materials"], TEXTURE_CTX, 60)
-    {
-        return Some((
-            Family::Texture,
-            "Check imports, dimensions, seams and rounding on a fresh input.",
-        ));
-    }
-    if has_any_word(
-        s,
-        &[
-            "mesh",
-            "meshes",
-            "vertices",
-            "topology",
-            "geometry",
-            "godot",
-            "3d",
-            "solidcraft",
-            "cadcraft",
-            "gltf",
-            "glb",
-            "stl",
-            "hull",
-            "rigging",
-        ],
-    ) || has_phrase(s, "character model")
-        || has_phrase(s, "flight controls")
-    {
-        return Some((
-            Family::Mesh,
-            "Check winding, open edges and valid shapes as well as rejected ones.",
-        ));
-    }
-    if has_any_word(
-        s,
-        &[
-            "animation",
-            "motion",
-            "clock",
-            "movement",
-            "timing",
-            "physics",
-            "storyboard",
-            "storyboards",
-            "screenplay",
-            "video",
-            "veo",
-            "clip",
-            "clips",
-        ],
-    ) || has_phrase(s, "each tick first adds")
-    {
-        return Some((
-            Family::Motion,
-            "Check units, endpoint and wraparound against a reference.",
-        ));
-    }
-    if has_any_word(
-        s,
-        &[
-            "compact",
-            "refactor",
-            "simplify",
-            "codebase",
-            "compiler",
-            "compile",
-            "build",
-            "ci",
-            "pipeline",
-            "worktree",
-            "worktrees",
-            "branches",
-            "github",
-            "git",
-            "hardening",
-            "rust",
-            "typescript",
-            "python",
-            "untested",
-        ],
-    ) || has_phrase(s, "test suite")
-    {
-        return Some((
-            Family::Build,
-            "Distinguish a fresh result from stale output and account for earlier errors.",
-        ));
-    }
-    if has_any_word(
-        s,
-        &[
-            "browser",
-            "playwright",
-            "webview",
-            "website",
-            "ui",
-            "button",
-            "layout",
-            "double-click",
-            "toolbar",
-            "sidebar",
-            "popover",
-            "theme",
-            "css",
-            "html",
-            "frontend",
-        ],
-    ) || has_phrase(s, "landing page")
-    {
-        return Some((
-            Family::Browser,
-            "Check the primary interaction, empty state, keyboard path and existing behavior.",
-        ));
-    }
-    if has_any_word(
-        s,
-        &[
-            "import",
-            "ingest",
-            "migrate",
-            "migration",
-            "transfer",
-            "dns",
-            "hosting",
-            "cloudflare",
-            "cloudflair",
-            "backfill",
-            "sync",
-        ],
-    ) {
-        return Some((
-            Family::Import,
-            "Compare before and after counts, duplicates, missing data and repeated input.",
-        ));
-    }
-    if has_any_word(
-        s,
-        &[
-            "validate",
-            "validation",
-            "parse",
-            "parser",
-            "schema",
-            "verify",
-            "verification",
-            "audit",
-            "lint",
-            "ponytail",
-        ],
-    ) || (has_phrase(s, "are missing. how many are present") && has_word(s, "records"))
-    {
-        return Some((
-            Family::Validation,
-            "Distinguish a valid input from a boundary case, a missing field and an invalid input.",
-        ));
-    }
-    if has_any_word(
-        s,
-        &[
-            "research",
-            "investigate",
-            "source",
-            "sources",
-            "citation",
-            "citations",
-            "compare",
-            "pricing",
-            "price",
-            "quote",
-            "quotes",
-            "supplier",
-            "suppliers",
-            "email",
-            "emails",
-            "inbox",
-            "briefing",
-            "proposal",
-        ],
-    ) || has_phrase(s, "action items")
-        || has_window_pair(s, &["material", "materials"], &["approach"], 60)
-    {
-        return Some((
-            Family::Research,
-            "Map claims to sources and identify conflicting or missing evidence.",
-        ));
-    }
-    if has_any_word(
-        s,
-        &[
-            "report",
-            "analyze",
-            "analyse",
-            "data",
-            "statistics",
-            "cards",
-            "summary",
-            "summarize",
-            "dashboard",
-            "metrics",
-            "catalog",
-        ],
-    ) {
-        return Some((
-            Family::Reporting,
-            "Reconcile denominators, exclusions and unknowns with the source records.",
-        ));
-    }
-    if has_any_word(
-        s,
-        &[
-            "design", "creative", "write", "redesign", "draft", "story", "critique",
-        ],
-    ) {
-        return Some((
-            Family::Design,
-            "Check audience, constraints and an alternative against the same rubric.",
-        ));
-    }
-    None
+    FAMILY_RULES.iter().find_map(|r| {
+        let hit = has_any_word(s, r.words)
+            || has_any_phrase(s, r.phrases)
+            || r.window.is_some_and(|(a, b)| has_window_pair(s, a, b, 60))
+            || (r.family == Family::Validation && s.contains("are missing. how many are present") && has_word(s, "records"));
+        hit.then_some((r.family, r.boundary))
+    })
 }
 
 fn pick_operation(s: &str) -> Option<Operation> {
-    if has_any_word(
-        s,
-        &[
-            "fix",
-            "debug",
-            "diagnose",
-            "troubleshoot",
-            "broken",
-            "failing",
-            "crash",
-            "error",
-            "bug",
-        ],
-    ) || starts_with_why_question(s)
-    {
-        return Some(Operation::Diagnose);
-    }
-    if has_any_word(
-        s,
-        &[
-            "compact",
-            "convert",
-            "migrate",
-            "transfer",
-            "update",
-            "edit",
-            "refactor",
-            "simplify",
-            "overhaul",
-            "harden",
-            "hardening",
-            "rebuild",
-            "upgrade",
-        ],
-    ) {
-        return Some(Operation::Transform);
-    }
-    if has_any_word(s, &["review", "critique", "ponytail"]) {
-        return Some(Operation::Critique);
-    }
-    if has_any_word(s, &["test", "tests"]) {
-        return Some(Operation::Test);
-    }
-    if has_any_word(s, &["validate", "verify", "audit", "schema", "lint"])
-        || (has_word(s, "check") && !is_check_messages_phrase(s))
-    {
-        return Some(Operation::Validate);
-    }
-    if has_any_word(
-        s,
-        &[
-            "compare",
-            "research",
-            "analyze",
-            "analyse",
-            "summarize",
-            "summarise",
-            "triage",
-            "email",
-            "emails",
-            "inbox",
-            "pricing",
-            "price",
-        ],
-    ) || has_phrase(s, "action items")
-        || has_phrase(s, "bring up")
-    {
-        return Some(Operation::Synthesize);
-    }
-    None
+    OP_RULES.iter().find_map(|&(op, words, phrases)| {
+        let extra = match op {
+            Operation::Diagnose => starts_with_why_question(s),
+            Operation::Validate => has_word(s, "check") && !is_check_messages_phrase(s),
+            _ => false,
+        };
+        (has_any_word(s, words) || has_any_phrase(s, phrases) || extra).then_some(op)
+    })
 }
 
 fn compute_complexity(full: &str, original: &str) -> Score {
-    let steps = count_numbered_steps(original);
-    let len = original.trim().len();
-    let val = if has_any_word(
-        full,
-        &[
-            "distributed",
-            "cross-machine",
-            "multi-host",
-            "multi-wave",
-            "5-wave",
-        ],
-    ) || has_phrase(full, "boil the ocean")
-        || has_phrase(full, "full 1.0")
-        || has_phrase(full, "every character")
-        || has_phrase(full, "entire codebase")
-        || (has_word(full, "swarm")
-            && has_any_word(
-                full,
-                &["wave", "waves", "phase", "phases", "all", "rebuild", "full"],
-            )) {
-        5
-    } else if has_any_word(
-        full,
-        &[
-            "pipeline",
-            "integration",
-            "overhaul",
-            "hardening",
-            "subagent",
-            "subagents",
-            "swarm",
-            "wave",
-            "waves",
-            "multi-step",
-        ],
-    ) || has_word_prefix(full, "orchestrat")
-        || has_phrase(full, "end-to-end")
-        || has_phrase(full, "end to end")
-        || has_phrase(full, "zero-downtime")
-        || has_phrase(full, "zero downtime")
-        || has_phrase(full, "no downtime")
-        || has_phrase(full, "seamless transfer")
-        || has_phrase(full, "seemless transfer")
-        || has_phrase(full, "full-on")
-        || has_phrase(full, "full on")
-        || has_phrase(full, "fan-out")
-        || has_phrase(full, "fan out")
+    let (steps, len) = (count_numbered_steps(original), original.trim().len());
+    let val = if has_any_word(full, &["distributed", "cross-machine", "multi-host", "multi-wave", "5-wave"])
+        || has_any_phrase(full, &["boil the ocean", "full 1.0", "every character", "entire codebase"])
+        || (has_word(full, "swarm") && has_any_word(full, &["wave", "waves", "phase", "phases", "all", "rebuild", "full"]))
+    { 5 } else if has_any_word(full, &["pipeline", "integration", "overhaul", "hardening", "subagent", "subagents", "swarm", "wave", "waves", "multi-step"])
+        || has_word_prefix(full, "orchestrat")
+        || has_any_phrase(full, &["end-to-end", "end to end", "zero-downtime", "zero downtime", "no downtime", "seamless transfer", "seemless transfer", "full-on", "full on", "fan-out", "fan out"])
         || (steps >= 4 && len >= 500)
-    {
-        4
-    } else if has_any_word(
-        full,
-        &[
-            "modules",
-            "repositories",
-            "repo",
-            "repos",
-            "worktree",
-            "worktrees",
-            "branch",
-            "branches",
-            "across",
-        ],
-    ) || has_phrase(full, "multiple files")
-        || has_phrase(full, "all of them")
-        || has_phrase(full, "3d model and")
-        || has_phrase(full, "controls and")
-        || steps >= 2
-        || len >= 400
-    {
-        3
-    } else if has_any_word(full, &["typo", "rename"])
-        || has_phrase(full, "single line")
-        || has_phrase(full, "one line")
-        || has_phrase(full, "download this file")
-    {
-        1
-    } else {
-        2
-    };
+    { 4 } else if has_any_word(full, &["modules", "repositories", "repo", "repos", "worktree", "worktrees", "branch", "branches", "across"])
+        || has_any_phrase(full, &["multiple files", "all of them", "3d model and", "controls and"])
+        || steps >= 2 || len >= 400
+    { 3 } else if has_any_word(full, &["typo", "rename"]) || has_any_phrase(full, &["single line", "one line", "download this file"])
+    { 1 } else { 2 };
     Score::clamped(val)
 }
 
 fn compute_difficulty(full: &str, family: Family, op: Operation, c: Score) -> Score {
-    let val = if has_phrase(full, "boil the ocean")
-        || has_phrase(full, "full 1.0")
-        || has_phrase(full, "zero-downtime")
-        || has_phrase(full, "zero downtime")
-        || has_phrase(full, "no downtime")
+    let val = if has_any_phrase(full, &["boil the ocean", "full 1.0", "zero-downtime", "zero downtime", "no downtime", "reverse-engineer", "reverse engineer"])
         || has_word(full, "hardening")
-        || has_phrase(full, "reverse-engineer")
-        || has_phrase(full, "reverse engineer")
-        || (family == Family::Research
-            && (c.get() >= 3
-                || has_any_word(full, &["all", "conflict", "investigate", "unknown", "deep"])))
-    {
-        5
-    } else if family == Family::Design
-        || family == Family::Research
+        || (family == Family::Research && (c.get() >= 3 || has_any_word(full, &["all", "conflict", "investigate", "unknown", "deep"])))
+    { 5 } else if matches!(family, Family::Design | Family::Research)
         || c.get() >= 5
-        || has_any_word(
-            full,
-            &[
-                "architecture",
-                "overhaul",
-                "redesign",
-                "seamless",
-                "seemless",
-                "migration",
-            ],
-        )
-        || has_phrase(full, "full-on")
-        || has_phrase(full, "full on")
-        || has_phrase(full, "most accurate")
-    {
-        4
-    } else if op == Operation::Diagnose
-        || op == Operation::Critique
+        || has_any_word(full, &["architecture", "overhaul", "redesign", "seamless", "seemless", "migration"])
+        || has_any_phrase(full, &["full-on", "full on", "most accurate"])
+    { 4 } else if matches!(op, Operation::Diagnose | Operation::Critique)
         || c.get() >= 4
-        || has_phrase(full, "edge case")
-        || has_phrase(full, "edge cases")
+        || has_any_phrase(full, &["edge case", "edge cases"])
         || has_any_word(full, &["subtle", "intermittent", "race", "deadlock"])
         || has_word_prefix(full, "ambigu")
-    {
-        3
-    } else if c.get() == 1 {
-        1
-    } else {
-        2
-    };
+    { 3 } else if c.get() == 1 { 1 } else { 2 };
     Score::clamped(val)
 }
 
 fn first_paragraph(text: &str) -> &str {
     let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\n' {
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
             let mut j = i + 1;
-            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r') {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'\n' {
+            while bytes.get(j).is_some_and(|c| matches!(c, b' ' | b'\t' | b'\r')) { j += 1; }
+            if bytes.get(j) == Some(&b'\n') {
                 let lead = text[..i].trim();
                 return if lead.is_empty() { text } else { lead };
             }
         }
-        i += 1;
     }
     let lead = text.trim();
     if lead.is_empty() { text } else { lead }
 }
 
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
+const fn is_word_byte(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
+fn step_after(s: &str) -> usize { s.chars().next().map_or(1, char::len_utf8) }
 
 fn has_word(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    let hb = haystack.as_bytes();
-    let nb = needle.as_bytes();
-    let mut pos = 0;
+    if needle.is_empty() || needle.len() > haystack.len() { return false; }
+    let (hb, step, mut pos) = (haystack.as_bytes(), step_after(needle), 0);
     while let Some(rel) = haystack[pos..].find(needle) {
-        let start = pos + rel;
-        let end = start + nb.len();
-        let left_ok = start == 0 || !is_word_byte(hb[start - 1]);
-        let right_ok = end == hb.len() || !is_word_byte(hb[end]);
-        if left_ok && right_ok {
-            return true;
-        }
-        pos = start + 1;
+        let (start, end) = (pos + rel, pos + rel + needle.len());
+        if (start == 0 || !is_word_byte(hb[start - 1])) && (end == hb.len() || !is_word_byte(hb[end])) { return true; }
+        pos = start + step;
     }
     false
 }
 
 fn has_word_prefix(haystack: &str, prefix: &str) -> bool {
-    if prefix.is_empty() || prefix.len() > haystack.len() {
-        return false;
-    }
-    let hb = haystack.as_bytes();
-    let mut pos = 0;
+    if prefix.is_empty() || prefix.len() > haystack.len() { return false; }
+    let (hb, step, mut pos) = (haystack.as_bytes(), step_after(prefix), 0);
     while let Some(rel) = haystack[pos..].find(prefix) {
         let start = pos + rel;
-        if start == 0 || !is_word_byte(hb[start - 1]) {
-            return true;
-        }
-        pos = start + 1;
+        if start == 0 || !is_word_byte(hb[start - 1]) { return true; }
+        pos = start + step;
     }
     false
 }
 
-fn has_any_word(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|n| has_word(haystack, n))
-}
-
-fn has_phrase(haystack: &str, phrase: &str) -> bool {
-    haystack.contains(phrase)
-}
+/// Returns `true` if any needle appears in `haystack` bounded by non-word ASCII characters.
+pub fn has_any_word(haystack: &str, needles: &[&str]) -> bool { needles.iter().any(|n| has_word(haystack, n)) }
+fn has_any_phrase(haystack: &str, phrases: &[&str]) -> bool { phrases.iter().any(|p| haystack.contains(p)) }
 
 fn find_word_positions(haystack: &str, words: &[&str]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let hb = haystack.as_bytes();
+    let (hb, mut out) = (haystack.as_bytes(), Vec::new());
     for &w in words {
-        if w.is_empty() || w.len() > haystack.len() {
-            continue;
-        }
-        let mut pos = 0;
+        if w.is_empty() || w.len() > haystack.len() { continue; }
+        let (step, mut pos) = (step_after(w), 0);
         while let Some(rel) = haystack[pos..].find(w) {
-            let start = pos + rel;
-            let end = start + w.len();
-            let left_ok = start == 0 || !is_word_byte(hb[start - 1]);
-            let right_ok = end == hb.len() || !is_word_byte(hb[end]);
-            if left_ok && right_ok {
+            let (start, end) = (pos + rel, pos + rel + w.len());
+            if (start == 0 || !is_word_byte(hb[start - 1])) && (end == hb.len() || !is_word_byte(hb[end])) {
                 out.push((start, end));
             }
-            pos = start + 1;
+            pos = start + step;
         }
     }
     out
 }
 
 fn has_window_pair(haystack: &str, group_a: &[&str], group_b: &[&str], max_gap: usize) -> bool {
-    let pa = find_word_positions(haystack, group_a);
-    if pa.is_empty() {
-        return false;
-    }
-    let pb = find_word_positions(haystack, group_b);
-    for &(a_start, a_end) in &pa {
-        for &(b_start, b_end) in &pb {
-            let gap = if a_end <= b_start {
-                b_start - a_end
-            } else {
-                a_start.saturating_sub(b_end)
-            };
-            if gap <= max_gap {
-                return true;
-            }
-        }
-    }
-    false
+    if !has_any_word(haystack, group_a) { return false; }
+    let (pa, pb) = (find_word_positions(haystack, group_a), find_word_positions(haystack, group_b));
+    pa.iter().any(|&(a_s, a_e)| pb.iter().any(|&(b_s, b_e)| {
+        (if a_e <= b_s { b_s - a_e } else { a_s.saturating_sub(b_e) }) <= max_gap
+    }))
+}
+
+fn starts_with_word(s: &str, word: &str) -> bool {
+    s.strip_prefix(word).is_some_and(|a| a.is_empty() || !is_word_byte(a.as_bytes()[0]))
 }
 
 fn starts_with_why_question(s: &str) -> bool {
-    let trimmed = s.trim_start();
-    let Some(rest) = trimmed.strip_prefix("why") else {
-        return false;
-    };
-    let rest = rest.trim_start();
-    ["do", "does", "did", "is", "are", "was", "were"]
-        .iter()
-        .any(|aux| {
-            rest.strip_prefix(aux)
-                .is_some_and(|after| after.is_empty() || !is_word_byte(after.as_bytes()[0]))
-        })
+    s.trim_start().strip_prefix("why").is_some_and(|rest| {
+        let rest = rest.trim_start();
+        ["do", "does", "did", "is", "are", "was", "were"].iter().any(|aux| starts_with_word(rest, aux))
+    })
 }
 
 fn is_check_messages_phrase(s: &str) -> bool {
     let mut pos = 0;
     while let Some(rel) = s[pos..].find("check") {
-        let start = pos + rel;
-        let end = start + 5;
-        let left_ok = start == 0 || !is_word_byte(s.as_bytes()[start - 1]);
-        let right_ok = end == s.len() || !is_word_byte(s.as_bytes()[end]);
-        if left_ok && right_ok {
+        let (start, end) = (pos + rel, pos + rel + 5);
+        if (start == 0 || !is_word_byte(s.as_bytes()[start - 1])) && (end == s.len() || !is_word_byte(s.as_bytes()[end])) {
             let tail = s[end..].trim_start();
-            let tail = tail
-                .strip_prefix("my")
-                .or_else(|| tail.strip_prefix("all"))
-                .or_else(|| tail.strip_prefix("the"))
-                .map_or(tail, str::trim_start);
-            if ["email", "emails", "inbox", "message", "messages"]
-                .iter()
-                .any(|w| {
-                    tail.strip_prefix(w)
-                        .is_some_and(|a| a.is_empty() || !is_word_byte(a.as_bytes()[0]))
-                })
-            {
+            let tail = tail.strip_prefix("my").or_else(|| tail.strip_prefix("all")).or_else(|| tail.strip_prefix("the")).map_or(tail, str::trim_start);
+            if ["email", "emails", "inbox", "message", "messages"].iter().any(|w| starts_with_word(tail, w)) {
                 return true;
             }
         }
@@ -735,22 +268,9 @@ fn is_check_messages_phrase(s: &str) -> bool {
 }
 
 fn count_numbered_steps(text: &str) -> usize {
-    let mut count = 0usize;
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0 {
-            let after = &trimmed[digits..];
-            if let Some(punct) = after.bytes().next()
-                && (punct == b'.' || punct == b')')
-                && after
-                    .as_bytes()
-                    .get(1)
-                    .is_some_and(|b| b.is_ascii_whitespace())
-            {
-                count = count.saturating_add(1);
-            }
-        }
-    }
-    count
+    text.lines().filter(|line| {
+        let t = line.trim_start();
+        let d = t.bytes().take_while(u8::is_ascii_digit).count();
+        d > 0 && matches!(t.as_bytes().get(d), Some(b'.' | b')')) && t.as_bytes().get(d + 1).is_some_and(u8::is_ascii_whitespace)
+    }).count()
 }

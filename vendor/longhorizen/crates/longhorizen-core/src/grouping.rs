@@ -5,18 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ledger::{Attempt, first_scored};
 use crate::types::{AttemptState, EventSeq};
 
-fn is_known(val: Option<&str>) -> Option<&str> {
-    match val {
-        Some(s) if !s.is_empty() && s != "unknown" => Some(s),
-        _ => None,
-    }
+fn known(val: Option<&str>) -> Option<&str> {
+    val.filter(|s| !s.is_empty() && *s != "unknown")
 }
 
 fn find_root(roots: &mut [usize], mut i: usize) -> usize {
     while roots[i] != i {
-        let next = roots[i];
-        roots[i] = roots[next];
-        i = next;
+        roots[i] = roots[roots[i]];
+        i = roots[i];
     }
     i
 }
@@ -24,30 +20,20 @@ fn find_root(roots: &mut [usize], mut i: usize) -> usize {
 /// Groups task-history indices into connected components sharing a known `objective` or `input_digest`.
 pub fn linked_units(groups: &[Vec<Attempt>]) -> Vec<Vec<usize>> {
     let mut roots: Vec<usize> = (0..groups.len()).collect();
-    let mut seen: BTreeMap<(&'static str, &str), usize> = BTreeMap::new();
-
+    let mut seen: BTreeMap<(u8, &str), usize> = BTreeMap::new();
     for (i, h) in groups.iter().enumerate() {
-        let Some(first) = h.first() else {
-            continue;
-        };
-        if let Some(obj) = is_known(first.objective.as_deref()) {
-            let prev = *seen.entry(("objective", obj)).or_insert(i);
-            let ri = find_root(&mut roots, i);
-            let rp = find_root(&mut roots, prev);
-            roots[ri] = rp;
-        }
-        if let Some(dig) = is_known(first.input_digest.as_deref()) {
-            let prev = *seen.entry(("input_digest", dig)).or_insert(i);
-            let ri = find_root(&mut roots, i);
-            let rp = find_root(&mut roots, prev);
-            roots[ri] = rp;
+        let Some(first) = h.first() else { continue };
+        for (tag, val) in [(0u8, first.objective.as_deref()), (1, first.input_digest.as_deref())] {
+            if let Some(v) = known(val) {
+                let prev = *seen.entry((tag, v)).or_insert(i);
+                let (ri, rp) = (find_root(&mut roots, i), find_root(&mut roots, prev));
+                roots[ri] = rp;
+            }
         }
     }
-
     let mut buckets: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for i in 0..groups.len() {
-        let r = find_root(&mut roots, i);
-        buckets.entry(r).or_default().push(i);
+        buckets.entry(find_root(&mut roots, i)).or_default().push(i);
     }
     buckets.into_values().collect()
 }
@@ -55,24 +41,14 @@ pub fn linked_units(groups: &[Vec<Attempt>]) -> Vec<Vec<usize>> {
 /// Returns the opening attempt sequence IDs for tasks in multi-task units with unfinished siblings.
 pub fn unfinished_siblings(groups: &[Vec<Attempt>], units: &[Vec<usize>]) -> BTreeSet<EventSeq> {
     let mut out = BTreeSet::new();
-    for unit in units {
-        if unit.len() <= 1 {
-            continue;
-        }
-        let has_unfinished = unit.iter().any(|&idx| {
-            let Some(h) = groups.get(idx) else {
-                return true;
-            };
-            first_scored(h).is_none()
-                || h.last()
-                    .is_some_and(|last| last.state != AttemptState::Reviewed)
+    for unit in units.iter().filter(|u| u.len() > 1) {
+        let unfinished = unit.iter().any(|&idx| {
+            groups.get(idx).is_none_or(|h| {
+                first_scored(h).is_none() || h.last().is_some_and(|l| l.state != AttemptState::Reviewed)
+            })
         });
-        if has_unfinished {
-            for &idx in unit {
-                if let Some(first) = groups.get(idx).and_then(|h| h.first()) {
-                    out.insert(first.attempt);
-                }
-            }
+        if unfinished {
+            out.extend(unit.iter().filter_map(|&idx| groups.get(idx)?.first().map(|a| a.attempt)));
         }
     }
     out
@@ -80,13 +56,12 @@ pub fn unfinished_siblings(groups: &[Vec<Attempt>], units: &[Vec<usize>]) -> BTr
 
 /// Keeps only task indices belonging to units where every member is in `selected_indices`.
 pub fn whole_groups(selected_indices: &BTreeSet<usize>, units: &[Vec<usize>]) -> Vec<usize> {
-    let mut out = Vec::new();
-    for unit in units {
-        if !unit.is_empty() && unit.iter().all(|idx| selected_indices.contains(idx)) {
-            out.extend_from_slice(unit);
-        }
-    }
-    out
+    units
+        .iter()
+        .filter(|u| !u.is_empty() && u.iter().all(|idx| selected_indices.contains(idx)))
+        .flatten()
+        .copied()
+        .collect()
 }
 
 /// Excludes entire units that match any withheld `objective`, `input_digest`, or `source_group`.
@@ -96,29 +71,22 @@ pub fn separate(
     withheld_digests: &BTreeSet<&str>,
     withheld_source_groups: &BTreeSet<&str>,
 ) -> Vec<usize> {
-    if withheld_objectives.is_empty()
-        && withheld_digests.is_empty()
-        && withheld_source_groups.is_empty()
-    {
+    if withheld_objectives.is_empty() && withheld_digests.is_empty() && withheld_source_groups.is_empty() {
         return (0..groups.len()).collect();
     }
-    let units = linked_units(groups);
-    let mut out = Vec::new();
-    for unit in units {
-        let tainted = unit.iter().any(|&idx| {
-            let Some(first) = groups.get(idx).and_then(|h| h.first()) else {
-                return false;
-            };
-            is_known(first.objective.as_deref()).is_some_and(|v| withheld_objectives.contains(v))
-                || is_known(first.input_digest.as_deref())
-                    .is_some_and(|v| withheld_digests.contains(v))
-                || is_known(first.source_group.as_deref())
-                    .is_some_and(|v| withheld_source_groups.contains(v))
-        });
-        if !tainted {
-            out.extend(unit);
-        }
-    }
+    let mut out: Vec<usize> = linked_units(groups)
+        .into_iter()
+        .filter(|unit| {
+            !unit.iter().any(|&idx| {
+                groups.get(idx).and_then(|h| h.first()).is_some_and(|f| {
+                    known(f.objective.as_deref()).is_some_and(|v| withheld_objectives.contains(v))
+                        || known(f.input_digest.as_deref()).is_some_and(|v| withheld_digests.contains(v))
+                        || known(f.source_group.as_deref()).is_some_and(|v| withheld_source_groups.contains(v))
+                })
+            })
+        })
+        .flatten()
+        .collect();
     out.sort_unstable();
     out
 }

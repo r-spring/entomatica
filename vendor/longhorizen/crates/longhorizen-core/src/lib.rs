@@ -19,5 +19,6 @@ pub mod proofs;
 pub mod session_meter;
 pub mod tokens;
 pub mod types;
+pub mod util;
 
 pub use error::CoreError;

@@ -1,552 +1,193 @@
-// Entomatica board page, card badges & compact card helpers:
-//   - F143: short session ID & formatted session label above card title
-//   - F13 / F211: compact sub-agent chips with tone-styled state pills & step counts
-//   - F204: context usage meter with normal/warm/hot cue, and Carry on… once it is getting full
-//   - F172: time-sliced activity intensity strip and child-lane status chips
-//   - F12: subtle live-streaming partial reply preview line
-//   - F130: EXTRA_CARD_PART_DEFS metadata for additional card sections
-//
-// Adapted from Robert's own Entomatical board (the reference snapshot in this repository, imported
-// from r-spring/entomatical, branch development/entomatica, revision
-// 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 (GPLv3) by its LICENSE file):
-//   media/board/card.js       (session-label, subagentActivity, activityView,
-//                                                    ctx-warm/ctx-hot & Carry on…,
-//                                                    replyView partial reply)
-//   media/board/card-parts.js (card-part definitions, landed close guards)
-//   media/board/ui.js         (sessionShort)
-// Changed: packaged as a standalone zero-dependency UMD module (`BoardCardBadges` in the browser,
-// CommonJS export in Node). All DOM nodes are constructed exclusively with `doc.createElement`,
-// `textContent`, and `setAttribute` (no raw HTML injection). Every renderer accepts an optional
-// `{ doc }` so Node tests can pass a minimal fake document.
+// Entomatica board page, card badges & compact card helpers (F143, F13/F211, F204, F172, F12, F130).
+// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
+// GNU GPL version 3 / GPLv3): media/board/{card.js,card-parts.js,ui.js}.
+// Changed: UMD module (`BoardCardBadges` / CommonJS), safe DOM only via createElement/textContent/setAttribute.
 (function (root) {
   'use strict';
-
   const SEP = ' \u00B7 ';
-  const CARRY_ON_TOOLTIP = 'Its context is getting full. Go on in a new conversation, from its handoff doc or its last answer.';
-  const PARTIAL_REPLY_TITLE = 'Partial reply; the turn has not completed.';
-  const DEFAULT_PARTIAL_MAX_LENGTH = 600;
-
-  // F130: Additional open-card part definitions extending CARD_PART_DEFS.
+  const CARRY_ON_TIP = 'Its context is getting full. Go on in a new conversation, from its handoff doc or its last answer.';
+  const PARTIAL_TITLE = 'Partial reply; the turn has not completed.';
   const EXTRA_CARD_PART_DEFS = Object.freeze([
-    Object.freeze({
-      key: 'subagents',
-      label: 'Sub-agents',
-      description: 'Native and delegated sub-agents spawned by this session, with their state and step counts',
-    }),
-    Object.freeze({
-      key: 'goal',
-      label: 'Goal',
-      description: 'Codex goal status, elapsed time, token budget meter and pause/resume controls',
-    }),
-    Object.freeze({
-      key: 'activityStrip',
-      label: 'Activity strip',
-      description: 'Time-sliced activity intensity bars, context warmth and child-lane status chips',
-    }),
+    Object.freeze({ key: 'subagents', label: 'Sub-agents', description: 'Native and delegated sub-agents spawned by this session, with their state and step counts' }),
+    Object.freeze({ key: 'goal', label: 'Goal', description: 'Codex goal status, elapsed time, token budget meter and pause/resume controls' }),
+    Object.freeze({ key: 'activityStrip', label: 'Activity strip', description: 'Time-sliced activity intensity bars, context warmth and child-lane status chips' }),
   ]);
 
-  function resolveDoc(opts) {
-    if (opts && opts.doc) return opts.doc;
-    return typeof document !== 'undefined' ? document : null;
-  }
+  const SUB_TONES = {
+    running: 'running', working: 'running', active: 'running', in_progress: 'running', starting: 'running',
+    done: 'done', complete: 'done', completed: 'done', finished: 'done', passed: 'done', succeeded: 'done',
+    failed: 'failed', error: 'failed', errored: 'failed', cancelled: 'failed', canceled: 'failed', crashed: 'failed', timeout: 'failed', timed_out: 'failed',
+    queued: 'queued', pending: 'queued', waiting: 'queued', idle: 'queued', paused: 'queued', stopped: 'queued',
+  };
+  const LANE_TONES = {
+    running: 'running', starting: 'running', working: 'running', active: 'running',
+    'needs-input': 'needs-input', needs: 'needs-input', waiting: 'needs-input', blocked: 'needs-input',
+    review: 'review', ready: 'review', failed: 'failed', error: 'failed', errored: 'failed',
+    done: 'done', complete: 'done', completed: 'done',
+  };
+  const CUE_TITLES = { hot: 'Context usage is hot (85%+)', warm: 'Context usage is warm (65%+)', normal: 'Context usage is normal' };
 
-  function setTitle(el, text) {
-    if (!text) return;
-    el.setAttribute('title', text);
-    try { el.title = text; } catch (_) { /* ignore read-only fake DOMs */ }
-  }
+  const resolveDoc = (o) => (o && o.doc) || (typeof document !== 'undefined' ? document : null);
+  const cleanStr = (v) => (v == null ? '' : String(v).trim());
+  const numOr = (v, fb = NaN) => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
+  const makeEl = (tag, props, ...kids) => {
+    if (root.EntomaticaCore?.el) return root.EntomaticaCore.el(tag, props, ...kids);
+    const { doc, cls, text, attr, on } = props || {};
+    const e = doc.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = String(text);
+    if (attr) for (const [k, v] of Object.entries(attr)) if (v != null && v !== false) e.setAttribute(k, String(v));
+    if (on) for (const [ev, fn] of Object.entries(on)) if (fn) e.addEventListener(ev, fn);
+    for (const c of kids.flat(Infinity)) if (c) e.appendChild(c);
+    return e;
+  };
 
-  function makeEl(doc, tag, className, attrs) {
-    const el = doc.createElement(tag);
-    if (className) el.className = className;
-    if (attrs) {
-      for (const [key, val] of Object.entries(attrs)) {
-        if (val === undefined || val === null || val === false) continue;
-        if (key === 'title') {
-          setTitle(el, String(val));
-        } else if (key === 'textContent') {
-          el.textContent = String(val);
-        } else {
-          el.setAttribute(key, String(val));
-        }
-      }
-    }
-    return el;
-  }
-
-  function cleanStr(value) {
-    if (value === null || value === undefined) return '';
-    return String(value).trim();
-  }
-
-  // ---- F143: Short session ID and formatted session label ------------------------------------
-
-  /**
-   * Returns a crisp 6-character short session ID (first 6 alphanumeric characters after trimming).
-   * Returns an empty string when missing or when no alphanumeric characters remain.
-   */
   function shortSessionId(id) {
-    if (id === null || id === undefined) return '';
-    const trimmed = String(id).trim();
-    if (!trimmed) return '';
-    const alnum = trimmed.replace(/[^a-zA-Z0-9]/g, '');
-    return alnum.slice(0, 6);
+    const s = cleanStr(id);
+    return s ? s.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6) : '';
   }
 
-  /**
-   * Formats the open-card session label as `{ text, title }`, e.g.
-   * `{ text: "Claude Opus 5.5 · abc123", title: "abc123-full-id" }`.
-   * Omits missing parts cleanly and avoids repeating the provider prefix when `modelName`
-   * already starts with `providerLabel`.
-   */
   function formatSessionLabel(providerLabel, modelName, sessionId) {
-    const provider = cleanStr(providerLabel);
-    const model = cleanStr(modelName);
-    const fullId = cleanStr(sessionId);
-    const shortId = shortSessionId(fullId);
-
-    let agent = '';
-    if (provider && model) {
-      const pLow = provider.toLowerCase();
-      const mLow = model.toLowerCase();
-      agent = (mLow === pLow || mLow.startsWith(pLow + ' ')) ? model : `${provider} ${model}`;
-    } else {
-      agent = provider || model;
-    }
-
-    const text = [agent, shortId].filter(Boolean).join(SEP);
-    return { text, title: fullId };
+    const p = cleanStr(providerLabel), m = cleanStr(modelName), full = cleanStr(sessionId), short = shortSessionId(full);
+    const agent = p && m ? (m.toLowerCase() === p.toLowerCase() || m.toLowerCase().startsWith(p.toLowerCase() + ' ') ? m : `${p} ${m}`) : (p || m);
+    return { text: [agent, short].filter(Boolean).join(SEP), title: full };
   }
 
-  // ---- F13 / F211: Compact sub-agent chips ---------------------------------------------------
-
-  function normalizeSubagentState(subagent) {
-    const raw = cleanStr(subagent && (subagent.state ?? subagent.status)).toLowerCase();
-    if (raw) {
-      if (raw === 'running' || raw === 'working' || raw === 'active' || raw === 'in_progress' || raw === 'starting') {
-        return { tone: 'running', label: raw === 'running' ? 'running' : raw };
-      }
-      if (raw === 'done' || raw === 'complete' || raw === 'completed' || raw === 'finished' || raw === 'passed' || raw === 'succeeded') {
-        return { tone: 'done', label: raw === 'done' ? 'done' : raw };
-      }
-      if (raw === 'failed' || raw === 'error' || raw === 'errored' || raw === 'cancelled' || raw === 'canceled' || raw === 'crashed' || raw === 'timeout' || raw === 'timed_out') {
-        return { tone: 'failed', label: raw === 'failed' ? 'failed' : raw };
-      }
-      if (raw === 'queued' || raw === 'pending' || raw === 'waiting' || raw === 'idle' || raw === 'paused' || raw === 'stopped') {
-        return { tone: 'queued', label: raw === 'queued' ? 'queued' : raw };
-      }
-      return { tone: 'queued', label: raw };
-    }
-    if (subagent && (subagent.failed === true || subagent.error)) return { tone: 'failed', label: 'failed' };
-    if (subagent && subagent.done === true) return { tone: 'done', label: 'done' };
-    if (subagent && subagent.done === false) return { tone: 'running', label: 'running' };
+  function normalizeSubagentState(sub) {
+    const raw = cleanStr(sub && (sub.state ?? sub.status)).toLowerCase();
+    if (raw) return { tone: SUB_TONES[raw] || 'queued', label: raw };
+    if (sub && (sub.failed === true || sub.error)) return { tone: 'failed', label: 'failed' };
+    if (sub && sub.done === true) return { tone: 'done', label: 'done' };
+    if (sub && sub.done === false) return { tone: 'running', label: 'running' };
     return { tone: 'queued', label: 'queued' };
   }
 
-  /**
-   * Renders a compact `.cb-subagents` list of sub-agent chips (`role`, short `id`, `state` pill
-   * with tone class `running`/`done`/`failed`/`queued`, and `steps` count). Returns `null` when empty.
-   */
   function renderSubagents(subagents, opts = {}) {
-    const o = opts || {};
-    const doc = resolveDoc(o);
-    if (!doc || !Array.isArray(subagents) || subagents.length === 0) return null;
-
-    const valid = subagents.filter((a) => a && typeof a === 'object');
-    if (valid.length === 0) return null;
-
-    const wrap = makeEl(doc, 'div', 'cb-subagents', {
-      role: 'list',
-      'aria-label': o.ariaLabel || 'Sub-agents',
-    });
-
-    for (const agent of valid) {
-      const role = cleanStr(agent.role || agent.type || agent.name) || 'subagent';
-      const fullId = cleanStr(agent.id || agent.sessionId || agent.session_id);
-      const shortId = shortSessionId(fullId);
-      const { tone, label: stateLabel } = normalizeSubagentState(agent);
-      const hasSteps = typeof agent.steps === 'number' && Number.isFinite(agent.steps) && agent.steps >= 0;
-      const stepsCount = hasSteps ? Math.floor(agent.steps) : null;
-      const stepsText = stepsCount !== null ? `${stepsCount} ${stepsCount === 1 ? 'step' : 'steps'}` : '';
-
-      const tipParts = [
-        role,
-        fullId ? `id: ${fullId}` : '',
-        stateLabel,
-        stepsText,
-        cleanStr(agent.doing || agent.description),
-      ].filter(Boolean);
-
-      const chip = makeEl(doc, 'div', `cb-subagent ${tone}`, {
-        role: 'listitem',
-        'data-state': tone,
-        title: tipParts.join(SEP),
-      });
-
-      chip.appendChild(makeEl(doc, 'span', 'cb-subagent-role', { textContent: role }));
-
-      if (shortId) {
-        chip.appendChild(makeEl(doc, 'span', 'cb-subagent-id', {
-          textContent: shortId,
-          title: fullId,
-        }));
-      }
-
-      chip.appendChild(makeEl(doc, 'span', `cb-subagent-state ${tone}`, {
-        'data-tone': tone,
-        textContent: stateLabel,
+    const o = opts || {}, doc = resolveDoc(o);
+    const valid = doc && Array.isArray(subagents) ? subagents.filter((a) => a && typeof a === 'object') : [];
+    if (!valid.length) return null;
+    return makeEl('div', { doc, cls: 'cb-subagents', attr: { role: 'list', 'aria-label': o.ariaLabel || 'Sub-agents' } },
+      valid.map((a) => {
+        const role = cleanStr(a.role || a.type || a.name) || 'subagent';
+        const fullId = cleanStr(a.id || a.sessionId || a.session_id), shortId = shortSessionId(fullId);
+        const { tone, label } = normalizeSubagentState(a);
+        const n = numOr(a.steps);
+        const steps = n >= 0 ? `${Math.floor(n)} ${Math.floor(n) === 1 ? 'step' : 'steps'}` : '';
+        const tip = [role, fullId ? `id: ${fullId}` : '', label, steps, cleanStr(a.doing || a.description)].filter(Boolean).join(SEP);
+        return makeEl('div', { doc, cls: `cb-subagent ${tone}`, attr: { role: 'listitem', 'data-state': tone, title: tip } },
+          makeEl('span', { doc, cls: 'cb-subagent-role', text: role }),
+          shortId ? makeEl('span', { doc, cls: 'cb-subagent-id', text: shortId, attr: { title: fullId } }) : null,
+          makeEl('span', { doc, cls: `cb-subagent-state ${tone}`, text: label, attr: { 'data-tone': tone } }),
+          steps ? makeEl('span', { doc, cls: 'cb-subagent-steps', text: steps }) : null);
       }));
-
-      if (stepsText) {
-        chip.appendChild(makeEl(doc, 'span', 'cb-subagent-steps', {
-          textContent: stepsText,
-        }));
-      }
-
-      wrap.appendChild(chip);
-    }
-
-    return wrap;
   }
 
-  // ---- F204 / F225: Context warmth meter + passive 5-min prompt-cache warmth chip -----------
-
-  function resolveContextPercent(context) {
-    if (!context || typeof context !== 'object') return null;
-    if (typeof context.percent === 'number' && Number.isFinite(context.percent)) {
-      return Math.min(100, Math.max(0, Math.round(context.percent)));
-    }
-    const used = typeof context.tokens === 'number' ? context.tokens
-      : typeof context.used === 'number' ? context.used : NaN;
-    const limit = typeof context.limit === 'number' ? context.limit
-      : typeof context.max === 'number' ? context.max
-      : typeof context.maxTokens === 'number' ? context.maxTokens
-      : typeof context.budget === 'number' ? context.budget : NaN;
-    if (Number.isFinite(used) && Number.isFinite(limit) && limit > 0) {
-      return Math.min(100, Math.max(0, Math.round((used / limit) * 100)));
-    }
-    return null;
+  function resolveContextPercent(ctx) {
+    if (!ctx || typeof ctx !== 'object') return null;
+    const pct = numOr(ctx.percent);
+    if (Number.isFinite(pct)) return Math.min(100, Math.max(0, Math.round(pct)));
+    const used = numOr(ctx.tokens, numOr(ctx.used)), limit = numOr(ctx.limit, numOr(ctx.max, numOr(ctx.maxTokens, numOr(ctx.budget))));
+    return Number.isFinite(used) && limit > 0 ? Math.min(100, Math.max(0, Math.round((used / limit) * 100))) : null;
   }
 
-  function resolveContextTier(context, percent, opts) {
-    const o = opts || {};
-    const warmAt = typeof o.warmAt === 'number' && Number.isFinite(o.warmAt) ? o.warmAt : 65;
-    const hotAt = typeof o.hotAt === 'number' && Number.isFinite(o.hotAt) ? o.hotAt : 85;
-    const explicit = cleanStr(context && (context.tier || context.level)).toLowerCase();
+  function resolveContextTier(ctx, pct, o) {
+    const warmAt = numOr(o?.warmAt, 65), hotAt = numOr(o?.hotAt, 85);
+    const explicit = cleanStr(ctx && (ctx.tier || ctx.level)).toLowerCase();
     if (explicit === 'normal' || explicit === 'warm' || explicit === 'hot') return explicit;
-    if (context && context.source === 'unknown') return 'normal';
-    if (percent !== null) {
-      if (percent >= hotAt) return 'hot';
-      if (percent >= warmAt) return 'warm';
-      return 'normal';
-    }
-    if (context && typeof context.tokens === 'number' && Number.isFinite(context.tokens)) {
-      if (context.tokens >= 160_000) return 'hot';
-      if (context.tokens >= 100_000) return 'warm';
-    }
-    return 'normal';
+    if (ctx?.source === 'unknown') return 'normal';
+    if (pct !== null) return pct >= hotAt ? 'hot' : pct >= warmAt ? 'warm' : 'normal';
+    const tok = numOr(ctx?.tokens);
+    return tok >= 160_000 ? 'hot' : tok >= 100_000 ? 'warm' : 'normal';
   }
 
-  /**
-   * Renders `.cb-context-warmth` (F204): the context usage `%` meter + `normal`/`warm`/`hot` cue, plus an optional
-   * "Carry on…" button that calls `opts.onCarryOn()` ONLY on click, ONLY when
-   * tier is `warm` or `hot` and `typeof opts.onCarryOn === 'function'`.
-   * Returns `null` when there is no context to show.
-   */
   function renderContextWarmth(context, opts = {}) {
-    const o = opts || {};
-    const doc = resolveDoc(o);
-    if (!doc) return null;
-
-    const pct = resolveContextPercent(context);
-    const ctxLabelRaw = context && typeof context === 'object' ? cleanStr(context.label) : '';
-    const hasContext = Boolean(context && typeof context === 'object' && (pct !== null || ctxLabelRaw));
-
-    if (!hasContext) return null;
-
-    const wrap = makeEl(doc, 'div', 'cb-context-warmth');
-
-    if (hasContext) {
-      const tier = resolveContextTier(context, pct, o);
-      wrap.setAttribute('data-tier', tier);
-
-      const ctxRow = makeEl(doc, 'div', `cb-cw-ctx ctx-${tier}`, {
-        'data-tier': tier,
-      });
-
-      const pctText = pct !== null ? `${pct}%` : '';
-      const displayLabel = ctxLabelRaw
-        ? (pct !== null && !ctxLabelRaw.includes('%') ? `${ctxLabelRaw} (${pctText})` : ctxLabelRaw)
-        : `Context ${pctText}`;
-
-      if (pct !== null) {
-        const meter = makeEl(doc, 'meter', 'cb-cw-meter', {
-          min: '0',
-          max: '100',
-          low: String(typeof o.warmAt === 'number' ? o.warmAt : 65),
-          high: String(typeof o.hotAt === 'number' ? o.hotAt : 85),
-          optimum: '30',
-          value: String(pct),
-          'aria-label': `Context usage ${pctText}`,
-          title: displayLabel,
-        });
-        ctxRow.appendChild(meter);
-      }
-
-      ctxRow.appendChild(makeEl(doc, 'span', 'cb-cw-label', {
-        textContent: displayLabel,
-      }));
-
-      const cueTitle = tier === 'hot'
-        ? 'Context usage is hot (85%+)'
-        : tier === 'warm'
-          ? 'Context usage is warm (65%+)'
-          : 'Context usage is normal';
-      ctxRow.appendChild(makeEl(doc, 'span', `cb-cw-cue ${tier}`, {
-        'data-tier': tier,
-        textContent: tier,
-        title: cueTitle,
-      }));
-
-      if ((tier === 'warm' || tier === 'hot') && typeof o.onCarryOn === 'function') {
-        const btn = makeEl(doc, 'button', 'cb-cw-carry', {
-          type: 'button',
-          'data-action': 'carry-on',
-          textContent: 'Carry on\u2026',
-          title: CARRY_ON_TOOLTIP,
-        });
-        const onCarryOn = o.onCarryOn;
-        btn.addEventListener('click', (e) => {
-          if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
-          onCarryOn();
-        });
-        ctxRow.appendChild(btn);
-      }
-
-      wrap.appendChild(ctxRow);
-    }
-
-    return wrap;
+    const o = opts || {}, doc = resolveDoc(o);
+    const pct = resolveContextPercent(context), rawLabel = context && typeof context === 'object' ? cleanStr(context.label) : '';
+    if (!doc || !context || typeof context !== 'object' || (pct === null && !rawLabel)) return null;
+    const tier = resolveContextTier(context, pct, o), pctText = pct !== null ? `${pct}%` : '';
+    const displayLabel = rawLabel ? (pct !== null && !rawLabel.includes('%') ? `${rawLabel} (${pctText})` : rawLabel) : `Context ${pctText}`;
+    const carryBtn = (tier === 'warm' || tier === 'hot') && typeof o.onCarryOn === 'function'
+      ? makeEl('button', {
+        doc, cls: 'cb-cw-carry', text: 'Carry on\u2026',
+        attr: { type: 'button', 'data-action': 'carry-on', title: CARRY_ON_TIP },
+        on: { click: (e) => { e?.stopPropagation?.(); o.onCarryOn(); } },
+      }) : null;
+    return makeEl('div', { doc, cls: 'cb-context-warmth', attr: { 'data-tier': tier } },
+      makeEl('div', { doc, cls: `cb-cw-ctx ctx-${tier}`, attr: { 'data-tier': tier } },
+        pct !== null ? makeEl('meter', {
+          doc, cls: 'cb-cw-meter',
+          attr: { min: '0', max: '100', low: String(numOr(o.warmAt, 65)), high: String(numOr(o.hotAt, 85)), optimum: '30', value: String(pct), 'aria-label': `Context usage ${pctText}`, title: displayLabel },
+        }) : null,
+        makeEl('span', { doc, cls: 'cb-cw-label', text: displayLabel }),
+        makeEl('span', { doc, cls: `cb-cw-cue ${tier}`, text: tier, attr: { 'data-tier': tier, title: CUE_TITLES[tier] } }),
+        carryBtn));
   }
 
-  // ---- F172: Time-sliced activity intensity strip & child-lane status chips ------------------
-
-  function extractSlices(strip) {
-    if (Array.isArray(strip)) return strip;
-    if (strip && typeof strip === 'object' && Array.isArray(strip.slices)) return strip.slices;
-    return [];
-  }
-
-  function sliceCount(slice) {
-    if (typeof slice === 'number' && Number.isFinite(slice)) return Math.max(0, Math.floor(slice));
-    if (!slice || typeof slice !== 'object') return 0;
-    const raw = slice.count ?? slice.total ?? slice.events ?? 0;
-    return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
-  }
-
-  function sliceErrors(slice) {
-    if (!slice || typeof slice !== 'object') return 0;
-    const raw = slice.errors ?? 0;
-    return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
-  }
-
-  function computeBarLevel(slice, count, maxCount) {
-    if (slice && typeof slice === 'object' && typeof slice.level === 'number' && Number.isFinite(slice.level)) {
-      return Math.min(4, Math.max(0, Math.round(slice.level)));
-    }
-    if (count <= 0) return 0;
-    if (maxCount <= 4) return Math.min(4, Math.max(1, count));
-    return Math.min(4, Math.max(1, Math.ceil((count / maxCount) * 4)));
-  }
-
-  function sliceTooltip(slice, count, errors) {
-    const isObj = slice && typeof slice === 'object';
-    const label = isObj ? cleanStr(slice.label || slice.window) : '';
-    const state = isObj ? cleanStr(slice.state).toLowerCase() : '';
-    const dominant = isObj ? cleanStr(slice.dominant) : '';
-
-    let base;
-    if (state === 'unknown') {
-      base = 'Unknown interval';
-    } else if (count > 0) {
-      base = `${count} ${count === 1 ? 'event' : 'events'}${dominant ? ` (${dominant})` : ''}`;
-    } else {
-      base = '0 events (idle)';
-    }
-
-    const parts = [base];
-    if (errors > 0) parts.push(`${errors} ${errors === 1 ? 'error' : 'errors'}`);
-    const body = parts.join(', ');
-    return label ? `${label}: ${body}` : body;
-  }
-
-  function normalizeLaneTone(raw) {
-    const s = cleanStr(raw).toLowerCase();
-    if (s === 'running' || s === 'starting' || s === 'working' || s === 'active') return 'running';
-    if (s === 'needs-input' || s === 'needs' || s === 'waiting' || s === 'blocked') return 'needs-input';
-    if (s === 'review' || s === 'ready') return 'review';
-    if (s === 'failed' || s === 'error' || s === 'errored') return 'failed';
-    if (s === 'done' || s === 'complete' || s === 'completed') return 'done';
-    return 'queued';
-  }
-
-  /**
-   * Renders compact time-sliced activity intensity bars (`.cb-act-strip`, each bar with
-   * `data-level="0..4"` and `title` containing count/errors) and compact `.cb-child-lanes`
-   * status chips (`#id`, `title`, `group`/`state`, clickable when `opts.onOpenTask` is provided).
-   * Returns `null` when both are empty.
-   */
   function renderActivityStrip(strip, childLanes, opts = {}) {
-    const o = opts || {};
-    const doc = resolveDoc(o);
-    if (!doc) return null;
+    const o = opts || {}, doc = resolveDoc(o);
+    const slices = Array.isArray(strip) ? strip : (strip && Array.isArray(strip.slices) ? strip.slices : []);
+    const lanes = Array.isArray(childLanes) ? childLanes.filter((ch) => ch && typeof ch === 'object') : [];
+    if (!doc || (!slices.length && !lanes.length)) return null;
 
-    const slices = extractSlices(strip);
-    const lanes = Array.isArray(childLanes)
-      ? childLanes.filter((ch) => ch && typeof ch === 'object')
-      : [];
-
-    if (slices.length === 0 && lanes.length === 0) return null;
-
-    const wrap = makeEl(doc, 'div', 'cb-activity');
-
-    if (slices.length > 0) {
+    let stripEl = null;
+    if (slices.length) {
       let maxCount = 0;
       const parsed = slices.map((s) => {
-        const count = sliceCount(s);
-        const errors = sliceErrors(s);
+        const rawC = typeof s === 'number' ? s : s && (s.count ?? s.total ?? s.events);
+        const count = Math.max(0, Math.floor(numOr(rawC, 0)));
+        const errors = Math.max(0, Math.floor(numOr(s && typeof s === 'object' ? s.errors : 0, 0)));
         if (count > maxCount) maxCount = count;
         return { raw: s, count, errors };
       });
-
-      const stripEl = makeEl(doc, 'div', 'cb-act-strip', {
-        role: 'img',
-        'aria-label': o.stripLabel || `Activity strip (${slices.length} ${slices.length === 1 ? 'slice' : 'slices'})`,
-      });
-
-      for (const item of parsed) {
-        const level = computeBarLevel(item.raw, item.count, maxCount);
-        const isUnknown = item.raw && typeof item.raw === 'object' && cleanStr(item.raw.state).toLowerCase() === 'unknown';
-        const dominant = item.raw && typeof item.raw === 'object' ? cleanStr(item.raw.dominant).replace(/[^a-z0-9_-]/gi, '') : '';
-        const classes = ['cb-act-bar'];
-        if (dominant) classes.push(`cat-${dominant}`);
-        if (isUnknown) classes.push('is-unknown');
-        if (item.errors > 0) classes.push('has-err');
-
-        const bar = makeEl(doc, 'span', classes.join(' '), {
-          'data-level': String(level),
-          'data-count': String(item.count),
-          'data-errors': item.errors > 0 ? String(item.errors) : undefined,
-          title: sliceTooltip(item.raw, item.count, item.errors),
-        });
-        stripEl.appendChild(bar);
-      }
-
-      wrap.appendChild(stripEl);
+      stripEl = makeEl('div', { doc, cls: 'cb-act-strip', attr: { role: 'img', 'aria-label': o.stripLabel || `Activity strip (${slices.length} ${slices.length === 1 ? 'slice' : 'slices'})` } },
+        parsed.map(({ raw, count, errors }) => {
+          const isObj = raw && typeof raw === 'object';
+          const level = isObj && Number.isFinite(numOr(raw.level)) ? Math.min(4, Math.max(0, Math.round(raw.level)))
+            : count <= 0 ? 0 : maxCount <= 4 ? Math.min(4, Math.max(1, count)) : Math.min(4, Math.max(1, Math.ceil((count / maxCount) * 4)));
+          const st = isObj ? cleanStr(raw.state).toLowerCase() : '', dom = isObj ? cleanStr(raw.dominant) : '';
+          const base = st === 'unknown' ? 'Unknown interval' : count > 0 ? `${count} ${count === 1 ? 'event' : 'events'}${dom ? ` (${dom})` : ''}` : '0 events (idle)';
+          const body = errors > 0 ? `${base}, ${errors} ${errors === 1 ? 'error' : 'errors'}` : base;
+          const lbl = isObj ? cleanStr(raw.label || raw.window) : '';
+          const domCls = dom.replace(/[^a-z0-9_-]/gi, '');
+          const cls = ['cb-act-bar', domCls && `cat-${domCls}`, st === 'unknown' && 'is-unknown', errors > 0 && 'has-err'].filter(Boolean).join(' ');
+          return makeEl('span', { doc, cls, attr: { 'data-level': String(level), 'data-count': String(count), 'data-errors': errors > 0 ? String(errors) : undefined, title: lbl ? `${lbl}: ${body}` : body } });
+        }));
     }
 
-    if (lanes.length > 0) {
+    let lanesEl = null;
+    if (lanes.length) {
       const clickable = typeof o.onOpenTask === 'function';
-      const lanesEl = makeEl(doc, 'div', 'cb-child-lanes', {
-        role: 'list',
-        'aria-label': o.lanesLabel || 'Child lanes',
-      });
-
-      for (const lane of lanes) {
-        const rawId = cleanStr(lane.id);
-        const idText = rawId ? (rawId.startsWith('#') ? rawId : `#${rawId}`) : '';
-        const titleText = cleanStr(lane.title);
-        const stateText = cleanStr(lane.group || lane.state || lane.status);
-        const tone = normalizeLaneTone(stateText);
-        const summary = [idText, titleText, stateText].filter(Boolean).join(SEP);
-        const chipClasses = `cb-child-lane ${tone}${clickable ? ' clickable' : ''}`;
-
-        const chip = makeEl(doc, clickable ? 'button' : 'span', chipClasses, {
-          type: clickable ? 'button' : undefined,
-          role: clickable ? undefined : 'listitem',
-          'data-state': tone,
-          'data-task-id': rawId || undefined,
-          title: clickable ? (summary ? `Open ${summary}` : 'Open child task') : summary,
-        });
-
-        if (idText) {
-          chip.appendChild(makeEl(doc, 'span', 'cb-child-id', { textContent: idText }));
-        }
-        if (titleText) {
-          chip.appendChild(makeEl(doc, 'span', 'cb-child-title', { textContent: titleText }));
-        }
-        if (stateText) {
-          chip.appendChild(makeEl(doc, 'span', 'cb-child-state', { textContent: stateText }));
-        }
-
-        if (clickable) {
-          const onOpenTask = o.onOpenTask;
-          const taskId = lane.id;
-          const laneRef = lane;
-          chip.addEventListener('click', (e) => {
-            if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
-            onOpenTask(taskId, laneRef);
-          });
-        }
-
-        lanesEl.appendChild(chip);
-      }
-
-      wrap.appendChild(lanesEl);
+      lanesEl = makeEl('div', { doc, cls: 'cb-child-lanes', attr: { role: 'list', 'aria-label': o.lanesLabel || 'Child lanes' } },
+        lanes.map((lane) => {
+          const rawId = cleanStr(lane.id), idText = rawId ? (rawId.startsWith('#') ? rawId : `#${rawId}`) : '';
+          const titleText = cleanStr(lane.title), stateText = cleanStr(lane.group || lane.state || lane.status);
+          const tone = LANE_TONES[stateText.toLowerCase()] || 'queued';
+          const summary = [idText, titleText, stateText].filter(Boolean).join(SEP);
+          return makeEl(clickable ? 'button' : 'span', {
+            doc, cls: `cb-child-lane ${tone}${clickable ? ' clickable' : ''}`,
+            attr: { type: clickable ? 'button' : undefined, role: clickable ? undefined : 'listitem', 'data-state': tone, 'data-task-id': rawId || undefined, title: clickable ? (summary ? `Open ${summary}` : 'Open child task') : summary },
+            on: clickable ? { click: (e) => { e?.stopPropagation?.(); o.onOpenTask(lane.id, lane); } } : undefined,
+          },
+          idText ? makeEl('span', { doc, cls: 'cb-child-id', text: idText }) : null,
+          titleText ? makeEl('span', { doc, cls: 'cb-child-title', text: titleText }) : null,
+          stateText ? makeEl('span', { doc, cls: 'cb-child-state', text: stateText }) : null);
+        }));
     }
-
-    return wrap;
+    return makeEl('div', { doc, cls: 'cb-activity' }, stripEl, lanesEl);
   }
 
-  // ---- F12: Partial reply streaming preview line ---------------------------------------------
-
-  /**
-   * Renders a subtle `.cb-partial-reply` preview line (live streaming indicator dot + trimmed text)
-   * when `partial` is a non-empty string. Returns `null` otherwise.
-   */
   function renderPartialReply(partial, opts = {}) {
-    if (typeof partial !== 'string') return null;
-    const trimmed = partial.trim();
-    if (!trimmed) return null;
-
-    const o = opts || {};
-    const doc = resolveDoc(o);
-    if (!doc) return null;
-
-    const maxLen = typeof o.maxLength === 'number' && Number.isFinite(o.maxLength) && o.maxLength > 0
-      ? Math.floor(o.maxLength)
-      : DEFAULT_PARTIAL_MAX_LENGTH;
-    const preview = trimmed.length > maxLen
-      ? `${trimmed.slice(0, Math.max(1, maxLen - 1))}\u2026`
-      : trimmed;
-
-    const line = makeEl(doc, 'div', 'cb-partial-reply', {
-      role: 'status',
-      'aria-live': 'polite',
-      title: o.title || PARTIAL_REPLY_TITLE,
-    });
-
-    line.appendChild(makeEl(doc, 'span', 'cb-partial-dot', {
-      'aria-hidden': 'true',
-    }));
-    line.appendChild(makeEl(doc, 'span', 'cb-partial-text', {
-      textContent: preview,
-    }));
-
-    return line;
+    const trimmed = typeof partial === 'string' ? partial.trim() : '';
+    const o = opts || {}, doc = resolveDoc(o);
+    if (!trimmed || !doc) return null;
+    const maxLen = numOr(o.maxLength) > 0 ? Math.floor(o.maxLength) : 600;
+    const preview = trimmed.length > maxLen ? `${trimmed.slice(0, Math.max(1, maxLen - 1))}\u2026` : trimmed;
+    return makeEl('div', { doc, cls: 'cb-partial-reply', attr: { role: 'status', 'aria-live': 'polite', title: o.title || PARTIAL_TITLE } },
+      makeEl('span', { doc, cls: 'cb-partial-dot', attr: { 'aria-hidden': 'true' } }),
+      makeEl('span', { doc, cls: 'cb-partial-text', text: preview }));
   }
 
-  const api = {
-    EXTRA_CARD_PART_DEFS,
-    shortSessionId,
-    formatSessionLabel,
-    normalizeSubagentState,
-    renderSubagents,
-    renderContextWarmth,
-    renderActivityStrip,
-    renderPartialReply,
-  };
-
+  const api = { EXTRA_CARD_PART_DEFS, shortSessionId, formatSessionLabel, normalizeSubagentState, renderSubagents, renderContextWarmth, renderActivityStrip, renderPartialReply };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.BoardCardBadges = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

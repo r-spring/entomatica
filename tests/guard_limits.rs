@@ -2,22 +2,11 @@
 //! hold the rules are included by their paths, with no board, provider, network or process.
 #![allow(dead_code)]
 
-#[path = "../src/fence.rs"]
-mod fence;
-#[path = "../src/prune.rs"]
-mod prune;
+use entomatica::{fence, prune};
 #[path = "../src/limits/rules.rs"]
 mod rules;
 #[path = "../src/subagent_hooks.rs"]
 mod subagent_hooks;
-
-// What `fence.rs` takes from the crate.
-mod session {
-    use std::path::{Path, PathBuf};
-    pub fn plain(path: &Path) -> PathBuf {
-        path.to_path_buf()
-    }
-}
 
 use serde_json::{json, Value};
 use std::path::Path;

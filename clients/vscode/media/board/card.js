@@ -1,136 +1,78 @@
-// Entomatica board page, cards: what a task says about itself, what can be done with it, the open
-// card and the new-task composer.
-//
-// The markup follows Robert's own Entomatical board (the reference snapshot in this repository,
-// imported from r-spring/entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
-// GNU GPL version 3 by its LICENSE file):
-//   media/board/card.js     (statusLine, summaryOf, card and its sections, the selection action)
-//   media/board/compose.js  (the composer's frame: cmp-wrap, cmp-box, cmp-grid, cmp-opts;
-//                                                  inserting a handoff's prompt; a new task from a selection)
-//   media/board/board.js    (asking for a previous task, and "@card " in the prompt box)
-// Changed: written again for the standalone command. A card's actions are the command's own verbs,
-// each sent to the editor, which asks before anything that ends a session or removes work. Plans,
-// pull requests and profiles are not here. With a 0.19.0 command a held session is a real terminal
-// in its open card (F89, media/card-terminal.js); otherwise its
-// screen is shown read-only, with a one-line box and a few keys under it that type into the live
-// session: the editor runs the command's own `type` for each. What a worktree task
-// changed and how its checks went are drawn from what the command says (`changes`, and the
-// `detail` line of the feed); the reference board's review evidence (card.js, reviewEvidenceView)
-// is where they sit, and the markup is new. Load handoff, Previous task, Carry on,
-// open to-dos, the billing flag and the timeline use what the 0.5.0 command lists and says; the
-// editor runs each command, and only after a click. A summary's context menu stands in for the
-// original's, which was the editor's own menu (data-vscode-context on a summary, in
-// media/board/ui.js and workspaces/kit.js, with webview/context entries in its
-// package.json); here it is drawn on the page from the same buttons as More, and the markup is new.
-// Review diff, Open folder in new window, Copy folder path and Generate title follow commands in
-// the original's palette (task.reviewDiff, task.openWorkspace, task.generateTitle), written again:
-// each is sent to the editor, Review diff shows only VS Code's own diff (no model reads it), and a
-// file's name in What changed opens its diff. With a 0.9.0 command a worktree task's work can be
-// brought into the project folder while it goes on (F108 there): the card says how the last time
-// went, Deliver now and Deliver every… are in its menu, and New task and Edit carry the setting.
-// View transcript (F215 there) and Generate title with… (F102 there) are sent to the editor, which
-// builds the one and asks the choices of the other. Every menu of a card ends with Settings…, and a
-// provider's pill and a lane's heading have a menu too (arrange.js). Each part of
-// an open card is shown, collapsed or hidden as Controls sets it for this board (the idea of F130
-// there, where it was a setting for each part in VS Code).
-const PLACE_WORDS ={ terminal: "This terminal", held: "Keeps running", panel: "Claude’s panel" };
-// A panel task opens in its own agent's panel: Claude's, or with a 0.13.0 command Antigravity's,
-// whose conversation this window starts, follows and shows in a tab of the task's own (F131, F220).
-// With a 0.15.0 command Codex's too, whose conversation runs in the Codex extension's own panel,
-// owned for the board by `entomatica panel ID --window` and opened by this window.
-const panelName = (t) => (t.provider === "antigravity" ? "Antigravity’s panel" : t.provider === "codex" ? "Codex’s panel" : t.provider === "grok" ? "Grok’s panel" : "Claude’s panel");
+// Entomatica board page, cards: task summaries, open card views, actions, model menus, composer,
+// Carry on and Edit dialogs.
+// Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
+// GNU GPL version 3 by its LICENSE file): media/board/{card,compose,board}.js.
+// Changed: standalone CLI actions, interactive card terminal (F89), unified createAgentFields +
+// dialogBox + clampPopup + rpcGate across Composer/Carry on/Edit, unified Codex & Grok panel notices.
+
+const PLACE_WORDS = { terminal: "This terminal", held: "Keeps running", panel: "Claude’s panel" };
+const PANEL_NAMES = { antigravity: "Antigravity’s panel", codex: "Codex’s panel", grok: "Grok’s panel" };
+const panelName = (t) => PANEL_NAMES[t.provider] || "Claude’s panel";
 const placeWords = (t) => (t.place === "panel" ? panelName(t) : PLACE_WORDS[t.place] || t.place);
-const agyPanels = () => commandAtLeast("0.13.0");
-const codexPanels = () => commandAtLeast("0.15.0");
-// An Antigravity task whose conversation runs in Antigravity's panel now.
+const agyPanels = () => commandAtLeast("0.13.0"), codexPanels = () => commandAtLeast("0.15.0");
 const agyLive = (t) => t.provider === "antigravity" && t.place === "panel" && isRunning(t) && !t.ticket;
-// A Codex task whose conversation runs in Codex's panel now.
 const codexPanelTask = (t) => t.provider === "codex" && t.place === "panel" && codexPanels();
 const codexLive = (t) => codexPanelTask(t) && isRunning(t) && !t.ticket;
-// Grok's own panel (F131), offered as Codex's is: with the same command, and once the editor says how
-// Grok's panel in this window stands (extension.js, state.grokPanel).
 const grokPanels = () => commandAtLeast("0.15.0") && typeof state.grokPanel === "string" && !!state.grokPanel;
 const grokPanelTask = (t) => t.provider === "grok" && t.place === "panel" && grokPanels();
 const grokLive = (t) => grokPanelTask(t) && isRunning(t) && !t.ticket;
-// Whether Grok's panel in this window runs through entomatica-grok, with the way on. The editor
-// names grok.cliPath, what it holds and what it would hold, and asks before anything changes.
-function grokConnectionView() {
-  const how = state.grokPanel;
-  if (!how) return null;
-  const line = (text, ...acts) => el("div", { className: "codex-link grok-link muted", role: "status" }, el("span", { textContent: text }), ...acts);
-  if (how === "connected") return line("Grok’s panel in this window runs through entomatica-grok. ",
-    button("Disconnect…", (e) => { e.stopPropagation(); send("grokDisconnect"); }, "Restore grok.cliPath to what it named before Connect. The editor says exactly what changes, for every profile on this PC, and asks first.", "b-sec"));
-  if (how === "missing") return line("The Grok extension is not installed in this VS Code profile.");
-  if (how === "restart") return line("grok.cliPath names entomatica-grok, but Grok in this window has not started through it yet. ",
-    button("Restart extensions…", (e) => { e.stopPropagation(); send("restartExtensions"); }, "Restart every extension in this window, so that Grok starts through entomatica-grok. The editor says what that does and asks first. Terminals keep running.", "b-sec"));
-  return line("Grok’s panel is not connected to Entomatica. ",
-    button("Connect…", (e) => { e.stopPropagation(); send("grokConnect"); }, "Point grok.cliPath at entomatica-grok. The editor names the setting, what it holds now and what it would hold, and asks first.", "b-sec"));
-}
-// What the permission chosen starts a conversation in Codex's panel with: the engine's mapping
-// (provider::codex_limits, the owner's permission_note), in words.
-function codexPermissionWords(permission) {
-  const start = permission === "bypass" ? "It starts with approval policy never and full access (danger-full-access)"
-    : permission === "edits" ? "It starts with approval policy on-request and a sandbox that may write in its folder (workspace-write)"
-    : permission === "auto" ? "It starts with approval policy on-request, a sandbox that may write in its folder (workspace-write), and Codex’s own reviewer, which answers the approvals it judges safe"
-    : permission === "ask" || permission === "plan" ? "It starts with approval policy on-request and a read-only sandbox"
-    : "It starts with Codex’s own approval policy and sandbox";
-  return `${start}. You answer ${permission === "auto" ? "the other approvals and its questions" : "its approvals and questions"} yourself, in Codex’s panel. It uses this window’s Codex sign-in.`;
-}
-// Whether Codex's panel in this window runs through entomatica-codex, as the editor reads it
-// (extension.js, codexPanelState), with the way on. The editor asks before anything changes.
-function codexConnectionView() {
-  const how = state.codexPanel;
-  if (!how) return null;
-  const line = (text, ...acts) => el("div", { className: "codex-link muted", role: "status" }, el("span", { textContent: text }), ...acts);
-  if (how === "connected") return line("Codex’s panel in this window runs through entomatica-codex.");
-  if (how === "missing") return line("The Codex extension is not installed in this VS Code profile.");
-  if (how === "restart") return line("Codex’s panel is connected, but Codex in this window has not started through entomatica-codex yet. ",
-    button("Restart extensions…", (e) => { e.stopPropagation(); send("restartExtensions"); }, "Restart every extension in this window, so that Codex starts through entomatica-codex. The editor says what that does and asks first. Terminals keep running.", "b-sec"));
-  return line("Codex’s panel is not connected to Entomatica. ",
-    button("Connect…", (e) => { e.stopPropagation(); send("codexConnect"); }, "Point chatgpt.cliExecutable at entomatica-codex. The editor says exactly what changes, for every profile on this PC, and asks first.", "b-sec"));
-}
-const isRunning = (t) => t.state === "running" || t.state === "starting";
-// A task whose session may still be there: one running, or one whose terminal went away.
-const inSession = (t) => isRunning(t) || t.state === "interrupted";
-// With a 0.14.0 command: Stop wherever a task runs, Rename while it runs, Mark done from Queued and
-// Failed, and a closed terminal whose task the command ends and moves to Review by itself.
-const stopsAnywhere = () => commandAtLeast("0.14.0");
-// A running task whose terminal in this window closed a moment ago: the command is recording its end.
-const closingNow = (t) => isRunning(t) && renderClosingSet.has(t.id);
-const freeSlot = () => state.occupied < state.limit;
-// What the board has noticed about a session, in the command's own words (src/view.rs, flag). It is
-// only ever shown: nothing is answered, stopped or started because of it.
-const FLAG_WORDS = {
-  limited: ["Usage limit", "Stopped at a usage limit"],
-  billing: ["Billing problem", "Stopped at a billing problem"],
+
+const mutedP = (text, extra) => el("p", { cls: "muted", text, ...extra });
+const linkBtn = (label, onclick, title) => Object.assign(button(label, onclick, title), { className: "link" });
+const moreLink = (set, id, n, lim, tip, latest = "Show latest only") => n > lim ? linkBtn(set.has(id) ? latest : `Show all ${n}`, () => { set[set.has(id) ? "delete" : "add"](id); render(); }, tip) : null;
+const foldSec = (cls, sum, title, body, set, id) => withToggle(el("details", { cls }, el("summary", { text: sum, title }), body), set, id);
+
+const CODEX_PERMS = {
+  bypass: "It starts with approval policy never and full access (danger-full-access)",
+  edits: "It starts with approval policy on-request and a sandbox that may write in its folder (workspace-write)",
+  auto: "It starts with approval policy on-request, a sandbox that may write in its folder (workspace-write), and Codex’s own reviewer, which answers the approvals it judges safe",
+  ask: "It starts with approval policy on-request and a read-only sandbox", plan: "It starts with approval policy on-request and a read-only sandbox",
 };
-// ---- A scheduled start and what a task moved (0.16.0) ---------------------------------------------
-// After the original app's F173 and F51 (docs/parity/FEATURES.md: "Schedule
-// after reset", "Cancel schedule", "Account usage moved {}{}." and its tooltip; Robert's own
-// Entomatical, r-spring/entomatical development/entomatica at 1a7e7f0, GNU GPL v3). Changed: the
-// schedule, its reset and the figures are the command's own (a task's `schedule` and `usage`), the
-// words follow what `entomatica show` prints, Start at a time… is new, and the window, not a timer of
-// the extension's own board, takes the start once its time has come.
-const scheduledNow = (t) => t.state === "queued" && !!t.schedule && scheduling();
-function scheduleWords(t) {
-  const s = t.schedule;
-  return s ? `Starts after ${commandTime(s.at)}${s.how === "after-reset" && s.why ? `, ${s.why}${s.called ? ` of ${s.called}` : ""}` : ""}` : "";
+const codexPermissionWords = (p) => `${CODEX_PERMS[p] || "It starts with Codex’s own approval policy and sandbox"}. You answer ${p === "auto" ? "the other approvals and its questions" : "its approvals and questions"} yourself, in Codex’s panel. It uses this window’s Codex sign-in.`;
+function panelConnectionView(which) {
+  const isGrok = which === "grok", how = isGrok ? state.grokPanel : state.codexPanel;
+  if (!how) return null;
+  const agent = isGrok ? "Grok" : "Codex", relay = isGrok ? "entomatica-grok" : "entomatica-codex", setting = isGrok ? "grok.cliPath" : "chatgpt.cliExecutable";
+  const act = (l, fn, tip) => button(l, (e) => { e.stopPropagation(); fn(); }, tip, "b-sec");
+  const line = (text, btn = null) => el("div", { cls: isGrok ? "codex-link grok-link muted" : "codex-link muted", role: "status" }, el("span", { text }), btn);
+  if (how === "connected") return line(`${agent}’s panel in this window runs through ${relay}.${isGrok ? " " : ""}`, isGrok ? act("Disconnect…", () => send("grokDisconnect"), "Restore grok.cliPath to what it named before Connect. The editor says exactly what changes, for every profile on this PC, and asks first.") : null);
+  if (how === "missing") return line(`The ${agent} extension is not installed in this VS Code profile.`);
+  if (how === "restart") return line(`${isGrok ? "grok.cliPath names entomatica-grok" : "Codex’s panel is connected"}, but ${agent} in this window has not started through ${relay} yet. `, act("Restart extensions…", () => send("restartExtensions"), `Restart every extension in this window, so that ${agent} starts through ${relay}. The editor says what that does and asks first. Terminals keep running.`));
+  return line(`${agent}’s panel is not connected to Entomatica. `, act("Connect…", isGrok ? () => send("grokConnect") : () => send("codexConnect"), `Point ${setting} at ${relay}. The editor names the setting, what it holds now and what it would hold, and asks first.`));
 }
-// Why this window left a scheduled start whose time has come for the person, as the editor said it.
+const codexConnectionView = () => panelConnectionView("codex"), grokConnectionView = () => panelConnectionView("grok");
+
+function panelPlaceNotes(providerOf, placeOf, permOf) {
+  const box = el("div", { cls: "cmp-limit-note cmp-codex", hidden: true });
+  let sig = "";
+  const sync = () => {
+    const p = providerOf(), inPanel = placeOf() === "panel";
+    const kind = inPanel && p === "codex" && codexPanels() ? "codex" : inPanel && p === "grok" && grokPanels() ? "grok" : "";
+    const next = kind === "codex" ? `c|${permOf()}|${state.codexPanel}` : kind === "grok" ? `g|${state.grokPanel}` : "";
+    if (next === sig) return;
+    sig = next; box.hidden = !kind; box.classList.toggle("cmp-grok", kind === "grok");
+    replaceKids(box, kind ? [mutedP(kind === "codex" ? codexPermissionWords(permOf()) : "Its conversation runs in Grok’s own panel, through entomatica-grok. You answer its approvals and questions yourself, in Grok’s panel."), panelConnectionView(kind)] : []);
+  };
+  return { el: box, sync };
+}
+
+const isRunning = (t) => t.state === "running" || t.state === "starting";
+const inSession = (t) => isRunning(t) || t.state === "interrupted";
+const stopsAnywhere = () => commandAtLeast("0.14.0"), closingNow = (t) => isRunning(t) && renderClosingSet.has(t.id), freeSlot = () => state.occupied < state.limit;
+const FLAG_WORDS = { limited: ["Usage limit", "Stopped at a usage limit"], billing: ["Billing problem", "Stopped at a billing problem"] };
+
+// ---- Scheduled starts, usage, delegation & background work --------------------------------------
+const scheduledNow = (t) => t.state === "queued" && !!t.schedule && scheduling();
+const scheduleWords = (t) => (t.schedule ? `Starts after ${commandTime(t.schedule.at)}${t.schedule.how === "after-reset" && t.schedule.why ? `, ${t.schedule.why}${t.schedule.called ? ` of ${t.schedule.called}` : ""}` : ""}` : "");
 const scheduleHeldWhy = (t) => (typeof state.scheduleHeld?.[t.id] === "string" ? state.scheduleHeld[t.id] : "");
 const scheduleDue = (t) => !!t.schedule && (t.schedule.due || t.schedule.at <= Date.now());
 const USAGE_TIP = "Percentage points of the sign-in’s usage windows between the start and the end of this task’s runs, read within 15 minutes of each. Other sessions on the same sign-in count too.";
 const USAGE_HOW = "To get figures, turn on reading by itself in Settings (Entomatica › Usage: Refresh Minutes, above 0), or press Refresh in Accounts around a task’s start and its end.";
-const pointsWord = (p) => { const v = Math.round(p * 10) / 10; return `+${v} ${v === 1 ? "pt" : "pts"}`; };
-// The line `entomatica show ID` prints for what a task's sessions moved, in the same words. None for
-// a task with no runs.
 function taskUsageLine(t) {
-  const u = t.usage;
-  if (!u || !scheduling() || !boardControlVisible("cardUsage")) return null;
-  const how = state.readsItself ? USAGE_TIP : `${USAGE_TIP} ${USAGE_HOW}`, parts = [];
-  let partial = false;
+  const u = t.usage; if (!u || !scheduling() || !boardControlVisible("cardUsage")) return null;
+  const how = state.readsItself ? USAGE_TIP : `${USAGE_TIP} ${USAGE_HOW}`, parts = []; let partial = false;
   for (const w of u.windows) {
-    if (w.points !== null) parts.push(`${pointsWord(w.points)} ${w.window}${w.reset ? " (and a reset during the task)" : ""}`);
+    if (w.points !== null) { const v = Math.round(w.points * 10) / 10; parts.push(`+${v} ${v === 1 ? "pt" : "pts"} ${w.window}${w.reset ? " (and a reset during the task)" : ""}`); }
     else if (w.reset) parts.push(`${w.window}: reset during the task`);
     if (w.unknown) partial = true;
   }
@@ -140,176 +82,72 @@ function taskUsageLine(t) {
   else if (partial) text += " A window was not in the readings at both ends of every run, so its figure is a part.";
   return { text, title: u.unknown || partial ? how : USAGE_TIP };
 }
-// ---- Delegation with limits (0.17.0) ----------------------------------------------------------------
-// After the original app's F117 and F189 (docs/parity/FEATURES.md: "Allow
-// delegation" in a card's menu, its limits on open, total and depth tasks, and the record of what a
-// coordinator did; Robert's own Entomatical, r-spring/entomatical development/entomatica at 1a7e7f0,
-// GNU GPL v3). As there, every task's session runs subtasks of its own, with nothing to allow on
-// the board: the setting entomatica.delegation.autoOnSubcard turns it off. The line of a task a
-// session opened and the Delegation fold only show what the command says.
-const DELEGATION_MOST = 40;
+
+const DELEGATION_MOST = 40, delegationRevs = new Map(), delegationAsked = new Map(), openDelegationLogs = new Set();
 const openedUnder = (t) => delegating() && !!t.openedBy && !!t.delegatedUnder;
-// "Opened by #3 under #1's delegation", or "under its delegation" when they are the same task.
-function openedUnderWords(t) {
-  return `Opened by #${t.openedBy} under ${t.openedBy === t.delegatedUnder ? "its" : `#${t.delegatedUnder}’s`} delegation`;
-}
-function openedUnderChip(t) {
-  return openedUnder(t) ? chipEl(`Opened by #${t.openedBy}`, "", `${openedUnderWords(t)}. Its session opened it; what it did to this task is on both tasks’ records.`) : null;
-}
-// A task's number that opens its card when it is on the board, and is only said when it is gone.
-function taskNumberLink(id) {
-  const k = renderTasksById.get(String(id));
-  if (!k) return el("span", { textContent: `#${id}`, title: `Task #${id} is no longer on the board` });
-  return el("button", { type: "button", className: "link deleg-n", textContent: `#${id}`, title: `Open #${id} ${k.title}`, onclick: (e) => { e.stopPropagation(); openCard(k.id); } });
-}
-function openedUnderParts(t) {
-  return ["Opened by ", taskNumberLink(t.openedBy), " under ", ...(t.openedBy === t.delegatedUnder ? ["its"] : [taskNumberLink(t.delegatedUnder), "’s"]), " delegation"];
-}
-// On the open card, where its parent is said.
-const openedUnderLine = (t) => (openedUnder(t) ? el("p", { className: "deleg-by muted", title: openedUnderWords(t) }, ...openedUnderParts(t)) : null);
-// The Details row of a task a session opened: who opened it.
-function delegationFacts(t) {
-  if (openedUnder(t)) return ["Delegation", el("span", {}, ...openedUnderParts(t)), openedUnderWords(t)];
-  return null;
-}
-// Who did what under a grant, or to a task opened under one: the command's record (`show ID --json`,
-// detail.delegation_log), newest first. Read when the card opens, and again when the grant changes
-// or the feed shows a new delegation event for it.
-const delegationRevs = new Map(), delegationAsked = new Map(), openDelegationLogs = new Set();
+const openedUnderWords = (t) => `Opened by #${t.openedBy} under ${t.openedBy === t.delegatedUnder ? "its" : `#${t.delegatedUnder}’s`} delegation`;
+const openedUnderChip = (t) => (openedUnder(t) ? chipEl(`Opened by #${t.openedBy}`, "", `${openedUnderWords(t)}. Its session opened it; what it did to this task is on both tasks’ records.`) : null);
+const taskNumberLink = (id) => { const k = renderTasksById.get(String(id)); return k ? el("button", { type: "button", cls: "link deleg-n", text: `#${id}`, title: `Open #${id} ${k.title}`, onclick: (e) => { e.stopPropagation(); openCard(k.id); } }) : el("span", { text: `#${id}`, title: `Task #${id} is no longer on the board` }); };
+const openedUnderParts = (t) => ["Opened by ", taskNumberLink(t.openedBy), " under ", ...(t.openedBy === t.delegatedUnder ? ["its"] : [taskNumberLink(t.delegatedUnder), "’s"]), " delegation"];
+const openedUnderLine = (t) => (openedUnder(t) ? el("p", { cls: "deleg-by muted", title: openedUnderWords(t) }, openedUnderParts(t)) : null);
+const delegationFacts = (t) => (openedUnder(t) ? ["Delegation", el("span", {}, openedUnderParts(t)), openedUnderWords(t)] : null);
 function takeDelegationLog(m) {
   const id = String(m.id);
   state = { ...state, delegationLogs: { ...state.delegationLogs, [id]: { log: Array.isArray(m.log) ? m.log : null, error: typeof m.error === "string" ? m.error : "" } } };
   delegationRevs.set(id, (delegationRevs.get(id) || 0) + 1);
 }
-function askDelegationLog(t) {
-  const key = [JSON.stringify(t.delegation), t.delegatedUnder, delegationSeen.get(t.id) || 0].join(":");
-  if (delegationAsked.get(t.id) === key) return;
-  delegationAsked.set(t.id, key);
-  send("delegationLog", { id: t.n });
-}
 function delegationLogView(t) {
   if (!delegating()) return null;
-  askDelegationLog(t);
-  const got = state.delegationLogs?.[t.id];
-  const rows = Array.isArray(got?.log) ? got.log.filter((x) => x && typeof x.text === "string" && x.text.trim()) : [];
+  const key = [JSON.stringify(t.delegation), t.delegatedUnder, delegationSeen.get(t.id) || 0].join(":");
+  if (delegationAsked.get(t.id) !== key) { delegationAsked.set(t.id, key); send("delegationLog", { id: t.n }); }
+  const rows = (state.delegationLogs?.[t.id]?.log || []).filter((x) => typeof x?.text === "string" && x.text.trim());
   if (!rows.length) return null;
-  const shown = rows.slice().reverse().slice(0, DELEGATION_MOST);
-  const when = (x) => (Number.isFinite(x.at) && x.at > 0 ? commandTime(x.at * 1000) : "");
-  return withToggle(el("details", { className: "timeline-sec deleg-sec" },
-    el("summary", { textContent: `Delegation (${rows.length})`, title: "What was done under a grant of delegation, or to this task under one, and who did it: newest first" }),
-    rows.length > DELEGATION_MOST ? el("p", { className: "muted", textContent: `The newest ${DELEGATION_MOST} of ${rows.length}.` }) : null,
-    el("div", { className: "timeline", role: "list", ariaLabel: "Delegation, newest first" }, ...shown.map((x) => el("div", { role: "listitem",
-      textContent: `${when(x)}  ${x.text.trim()} · by ${delegationWho(Number.isInteger(x.by) && x.by > 0 ? x.by : null)}`, title: Number.isFinite(x.at) ? stamp(x.at * 1000) : "" })))),
-  openDelegationLogs, t.id);
+  return foldSec("timeline-sec deleg-sec", `Delegation (${rows.length})`, "What was done under a grant of delegation, or to this task under one, and who did it: newest first", [
+    rows.length > DELEGATION_MOST && mutedP(`The newest ${DELEGATION_MOST} of ${rows.length}.`),
+    el("div", { cls: "timeline", role: "list", ariaLabel: "Delegation, newest first" }, rows.slice().reverse().slice(0, DELEGATION_MOST).map((x) => el("div", {
+      role: "listitem", title: Number.isFinite(x.at) ? stamp(x.at * 1000) : "",
+      text: `${Number.isFinite(x.at) && x.at > 0 ? commandTime(x.at * 1000) : ""}  ${x.text.trim()} · by ${delegationWho(Number.isInteger(x.by) && x.by > 0 ? x.by : null)}`,
+    }))),
+  ], openDelegationLogs, t.id);
 }
-// ---- A turn that left work running (0.18.0) ---------------------------------------------------------
-// After the original app's F135 and F208 (src/status-line.ts formatCompactDuration,
-// formatLiveHeartbeat and LiveHeartbeat; media/board/card.js heartbeatText and paintLiveSeconds, with
-// ui.js and shell.js repainting the live line each second; docs/parity/FEATURES.md;
-// Robert's own Entomatical, r-spring/entomatical development/entomatica at 1a7e7f0, GNU GPL v3).
-// Changed: the figures are the command's (a task's `background`), not the extension's own terminals
-// and transcripts; `cmd` counts from the end of the turn, which is when the command learns of the
-// commands; the line before the figures is the command's own; the tooltip and the open card's row
-// say in sentences when it goes to Review, and are new. Each second only text and a title change in
-// place (paintBackground, called from paintLive in ui.js): no card is rebuilt.
-function compactDur(ms) {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  if (totalSec < 60) return `${totalSec}s`;
-  const totalMin = Math.floor(totalSec / 60), sec = totalSec % 60;
-  if (totalMin < 60) return sec ? `${totalMin}m${sec}s` : `${totalMin}m`;
-  const hr = Math.floor(totalMin / 60), min = totalMin % 60;
-  return min ? `${hr}h${min}m` : `${hr}h`;
-}
-// "cmd 4m12s · output 3s ago · 2/3 subagents".
-function backgroundFigures(b, now = Date.now()) {
-  if (!b) return "";
-  const parts = [];
-  if (b.commands > 0) {
-    parts.push(`cmd ${compactDur(now - b.since)}`);
-    if (b.output) parts.push(`output ${compactDur(now - b.output)} ago`);
-  }
-  if (b.agentsStarted > 0) parts.push(`${b.agentsStopped}/${b.agentsStarted} subagents`);
-  return parts.join(" · ");
-}
-const BACKGROUND_WAITS = "Waiting on work its turn left running";
-const waitsWords = (t) => (t.line || "").split("\n")[0].trim() || t.background?.waits || BACKGROUND_WAITS;
-// "waiting on 2 background commands" from the command's "Waiting on 2 background commands".
+
+const compactDur = (ms) => { const s = Math.max(0, Math.floor(ms / 1000)), m = Math.floor(s / 60), h = Math.floor(m / 60); return s < 60 ? `${s}s` : m < 60 ? (s % 60 ? `${m}m${s % 60}s` : `${m}m`) : (m % 60 ? `${h}h${m % 60}m` : `${h}h`); };
+const backgroundFigures = (b, now = Date.now()) => !b ? "" : [b.commands > 0 && `cmd ${compactDur(now - b.since)}`, b.commands > 0 && b.output && `output ${compactDur(now - b.output)} ago`, b.agentsStarted > 0 && `${b.agentsStopped}/${b.agentsStarted} subagents`].filter(Boolean).join(" · ");
+const waitsWords = (t) => (t.line || "").split("\n")[0].trim() || t.background?.waits || "Waiting on work its turn left running";
 const waitsLower = (w) => (/^Waiting /.test(w) ? "w" + w.slice(1) : `waiting: ${w}`);
-// Full sentences: that its turn ended and when, what it waits on, its commands' output, its
-// sub-agents, and when it goes to Review at the latest.
 function backgroundSentences(b, waits, now = Date.now()) {
   const ago = (ms) => liveAgo(ms).replace(/^0 s$/, "a moment");
-  const out = [`Its turn ended at ${commandTime(b.since, now)}, ${ago(b.since)} ago, and it is ${waitsLower(waits)}.`];
-  if (b.commands > 0) out.push(b.output ? `A background command last wrote output at ${commandTime(b.output, now)}, ${ago(b.output)} ago.` : "No output of its background commands has been found.");
-  if (b.agentsStarted > 0) {
-    out.push(`${b.agentsStopped} of ${b.agentsStarted} ${b.agentsStarted === 1 ? "sub-agent has" : "sub-agents have"} stopped${b.agentsHeard ? `; one was last heard from at ${commandTime(b.agentsHeard, now)}, ${ago(b.agentsHeard)} ago` : ""}.`);
-  }
-  if (b.until) out.push(`Its commands keep it in Running until ${commandTime(b.until, now)} at the latest, and it goes to Review sooner when they end or write nothing for 30 minutes.`);
-  else if (b.agentsOpen > 0) out.push(`A sub-agent keeps it in Running for as long as it is heard from, with no latest time: it goes to Review when its sub-agents stop or say nothing for 15 minutes.`);
-  return out.join(" ");
+  return [`Its turn ended at ${commandTime(b.since, now)}, ${ago(b.since)} ago, and it is ${waitsLower(waits)}.`,
+    b.commands > 0 && (b.output ? `A background command last wrote output at ${commandTime(b.output, now)}, ${ago(b.output)} ago.` : "No output of its background commands has been found."),
+    b.agentsStarted > 0 && `${b.agentsStopped} of ${b.agentsStarted} ${b.agentsStarted === 1 ? "sub-agent has" : "sub-agents have"} stopped${b.agentsHeard ? `; one was last heard from at ${commandTime(b.agentsHeard, now)}, ${ago(b.agentsHeard)} ago` : ""}.`,
+    b.until ? `Its commands keep it in Running until ${commandTime(b.until, now)} at the latest, and it goes to Review sooner when they end or write nothing for 30 minutes.`
+      : b.agentsOpen > 0 && "A sub-agent keeps it in Running for as long as it is heard from, with no latest time: it goes to Review when its sub-agents stop or say nothing for 15 minutes."].filter(Boolean).join(" ");
 }
-// The data a repainted node reads: the figures, the sentences, or the sentences as its title.
 const backgroundData = (t, form) => ({ bg: JSON.stringify({ ...t.background, waits: waitsWords(t) }), bgForm: form });
 function paintBackground(root) {
   const now = Date.now();
   for (const node of root.querySelectorAll("[data-bg]")) {
     let b; try { b = JSON.parse(node.dataset.bg); } catch { continue; }
     if (!b || !Number.isFinite(b.since)) continue;
-    const form = node.dataset.bgForm;
-    if (form === "figures") {
-      const figures = backgroundFigures(b, now);
-      setText(node, figures ? `· ${figures}` : "");
-      const p = node.closest("p.ln");
-      if (p) setAttr(p, "title", backgroundSentences(b, b.waits, now));
-    } else if (form === "sentences") setText(node, backgroundSentences(b, b.waits, now));
+    if (node.dataset.bgForm === "figures") { const f = backgroundFigures(b, now); setText(node, f ? `· ${f}` : ""); const p = node.closest("p.ln"); if (p) setAttr(p, "title", backgroundSentences(b, b.waits, now)); }
+    else if (node.dataset.bgForm === "sentences") setText(node, backgroundSentences(b, b.waits, now));
   }
 }
-// The line on a card: the command's words, then the figures, with the working dot.
-function backgroundLine(t) {
-  const text = waitsWords(t);
-  return { text, kind: "live", title: t.background ? backgroundSentences(t.background, text) : `${text}. Its turn ended with work still running, and it goes to Review when that work ends.`, bg: t.background ? t : null };
-}
-// The open card's Details row: why it is still in Running, and until when.
-function backgroundFacts(t) {
-  if (!heldForWork(t)) return null;
-  const why = "Why it is still in Running: its turn ended with work still running. Nothing here stops it or moves it.";
-  if (!t.background) return ["Still in Running", `Its turn ended, and it is ${waitsLower(waitsWords(t))}.`, why];
-  return ["Still in Running", el("span", { textContent: backgroundSentences(t.background, waitsWords(t)), data: backgroundData(t, "sentences") }), why];
-}
-// The provider's own words for a limit or a billing problem, when an open card has them.
-const limitText = (t) => { const limit = detailOf(t)?.limit; return typeof limit?.text === "string" && limit.text.trim() ? limit.text.trim() : ""; };
-// A task that has run carries on in a new conversation when its next run is the one Continue set up.
-function continuedNext(t) {
-  const c = detailOf(t)?.continued;
-  return handing() && t.state === "queued" && c && typeof c === "object" && c.attempt === t.runs + 1 ? c : null;
-}
-const docName = (path) => (typeof path === "string" && path ? path.split(/[\\/]/).pop() : "");
-const numbered = (ids) => ids.map((n) => "#" + n).join(", ");
-const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
-// The tasks a queued task still waits for. Those already done, or deleted, no longer hold it back.
-function waitsFor(t) {
-  const open = t.needs.filter((n) => { const k = renderTasksById.get(String(n)); return k && k.state !== "done"; });
-  return open.length ? open : t.needs;
-}
-const waiting = (t) => t.state === "queued" && !t.ready;
-// "3, 5" or "#3 #5" as task numbers. Null when something in it is not one.
-function pageTaskList(text) {
-  const parts = String(text || "").split(/[\s,]+/).filter(Boolean).map((p) => p.replace(/^#/, ""));
-  if (!parts.every((p) => /^[1-9]\d{0,8}$/.test(p))) return null;
-  return [...new Set(parts.map(Number))];
-}
-// A task's checks, one command a line, within the command's own limits. Null when over them.
-function pageCheckList(text) {
-  const lines = String(text || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  return lines.length <= 20 && lines.every((l) => l.length <= 2000) ? lines : null;
-}
-const hasChecks = (t) => t.hasChecks || (detailOf(t)?.checks || []).length > 0;
+const backgroundLine = (t) => { const text = waitsWords(t); return { text, kind: "live", title: t.background ? backgroundSentences(t.background, text) : `${text}. Its turn ended with work still running, and it goes to Review when that work ends.`, bg: t.background ? t : null }; };
+const backgroundFacts = (t) => !heldForWork(t) ? null : ["Still in Running", t.background ? el("span", { text: backgroundSentences(t.background, waitsWords(t)), data: backgroundData(t, "sentences") }) : `Its turn ended, and it is ${waitsLower(waitsWords(t))}.`, "Why it is still in Running: its turn ended with work still running. Nothing here stops it or moves it."];
 
+const limitText = (t) => (typeof detailOf(t)?.limit?.text === "string" ? detailOf(t).limit.text.trim() : "");
+const continuedNext = (t) => { const c = detailOf(t)?.continued; return handing() && t.state === "queued" && c && typeof c === "object" && c.attempt === t.runs + 1 ? c : null; };
+const docName = (p) => (typeof p === "string" && p ? p.split(/[\\/]/).pop() : ""), numbered = (ids) => ids.map((n) => "#" + n).join(", "), plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+const waitsFor = (t) => { const open = t.needs.filter((n) => { const k = renderTasksById.get(String(n)); return k && k.state !== "done"; }); return open.length ? open : t.needs; };
+const waiting = (t) => t.state === "queued" && !t.ready, hasChecks = (t) => t.hasChecks || (detailOf(t)?.checks || []).length > 0;
+const pageTaskList = (text) => { const p = String(text || "").split(/[\s,]+/).filter(Boolean).map((x) => x.replace(/^#/, "")); return p.every((x) => /^[1-9]\d{0,8}$/.test(x)) ? [...new Set(p.map(Number))] : null; };
+const pageCheckList = (text) => { const ls = String(text || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean); return ls.length <= 20 && ls.every((l) => l.length <= 2000) ? ls : null; };
+
+// ---- Status line & actions ----------------------------------------------------------------------
 function statusLine(t) {
-  const line = (kind, text, title = text) => ({ text, kind, title });
-  const finStage = state.finishing?.[t.id];
+  const line = (kind, text, title = text) => ({ text, kind, title }), finStage = state.finishing?.[t.id], said = (t.line || "").split("\n")[0];
   if (finStage) return line("live", `Finishing: ${finStage}`, `Finish in progress: ${finStage}`);
-  const said = (t.line || "").split("\n")[0];
   if (t.state === "interrupted") return line("warn", "Its terminal went away", "Its terminal went away. The program may still be running. Check before you confirm.");
   if (t.state === "failed") return line("err", t.exitCode == null ? "It could not start, or ended without an exit code" : `Ended with exit code ${t.exitCode}`);
   if (closingNow(t)) return line("plain", "Its terminal was closed: ending its program…", "Its terminal was closed. The command ends its program and what it started, and the task moves to Review within a few seconds.");
@@ -317,21 +155,17 @@ function statusLine(t) {
     if (t.ticket) return line("warn", `Waiting for ${t.place === "panel" ? panelName(t) : "its panel"} to open it`);
     if (t.attention === "asked") return line("warn", said || "Waiting for your answer", t.line || "Waiting for your answer");
     if (t.attention === "idle") return line("plain", said || "Turn ended", t.line || "Turn ended");
-    // Kept in Running by work its turn left running (0.18.0): what it waits on, and its figures.
     if (heldForWork(t)) return backgroundLine(t);
     if (t.state === "starting") return line("plain", "Starting…");
-    // With how long ago it said so, counting by the second (F171).
     if (said) return { ...line("live", said, t.line), at: t.updatedAt };
-    if (t.held || renderOwnSet.has(t.id)) return line("live", "Working");
-    return line("plain", t.place === "panel" ? `Running in ${panelName(t)}` : "Running in a terminal outside this window");
+    return t.held || renderOwnSet.has(t.id) ? line("live", "Working") : line("plain", t.place === "panel" ? `Running in ${panelName(t)}` : "Running in a terminal outside this window");
   }
   if (t.status === "review") return line("plain", said || "Turn ended", t.line || "Turn ended");
-  // A start the person scheduled (0.16.0), with what it still waits for.
   if (scheduledNow(t)) {
-    const words = scheduleWords(t), held = scheduleHeldWhy(t), also = waiting(t) ? ` · waits for ${numbered(waitsFor(t))}` : "";
-    if (held) return line("warn", `${words} · waits for your Start`, `Its time has come, but ${held} It waits for your Start, and its schedule is kept.`);
-    if (scheduleDue(t)) return line("plain", `${words} · its time has come${also}`, `${words}; its time has come, and an editor window with this board open starts it when a slot is free.`);
-    return line("plain", words + also, `${words}. An editor window with this board open starts it by itself then, once a slot is free. Start stays available.`);
+    const w = scheduleWords(t), held = scheduleHeldWhy(t), also = waiting(t) ? ` · waits for ${numbered(waitsFor(t))}` : "";
+    if (held) return line("warn", `${w} · waits for your Start`, `Its time has come, but ${held} It waits for your Start, and its schedule is kept.`);
+    return scheduleDue(t) ? line("plain", `${w} · its time has come${also}`, `${w}; its time has come, and an editor window with this board open starts it when a slot is free.`)
+      : line("plain", w + also, `${w}. An editor window with this board open starts it by itself then, once a slot is free. Start stays available.`);
   }
   if (waiting(t)) return line("plain", `Waits for ${numbered(waitsFor(t))}`, "It can start once each of these is done");
   if (t.status === "queued") return line("plain", t.unread ? `Not started · ${t.unread} message${t.unread === 1 ? "" : "s"} waiting` : "Not started");
@@ -340,21 +174,15 @@ function statusLine(t) {
 
 function taskAction(t, label, type, title, kind = "b-sec", iconName, extra) {
   const b = button(label, (e) => { e.stopPropagation(); send(type, { id: t.n, ...extra }); }, title, kind, iconName);
-  b.dataset.cardAction = type; b.dataset.focusKey = `act:${t.id}:${label}`;
-  return b;
+  b.dataset.cardAction = type; b.dataset.focusKey = `act:${t.id}:${label}`; return b;
 }
 function startHint(t) {
   if (waiting(t)) { const ids = waitsFor(t); return `It waits for ${numbered(ids)}, and can start once ${ids.length === 1 ? "that task is" : "they are"} done`; }
   if (!state.trusted && t.provider) return "This board is not trusted on this computer yet";
   if (!freeSlot()) return `All ${state.limit} slots are in use`;
   if (!t.provider) return "Choose a program and open this task’s terminal";
-  if (t.place === "panel") return `Open it as a conversation in ${panelName(t)}`;
-  if (t.place === "held") return "Start it in a terminal that keeps running, and show it here";
-  return `Start ${providerLabel(t)} in a terminal in this window`;
+  return t.place === "panel" ? `Open it as a conversation in ${panelName(t)}` : t.place === "held" ? "Start it in a terminal that keeps running, and show it here" : `Start ${providerLabel(t)} in a terminal in this window`;
 }
-// Stop: for a held session and a task in Antigravity's panel, and with a 0.14.0 command for a task
-// in the foreground of a terminal or in Claude's panel too. Never for one still waiting for a panel
-// to open it (it returns to Queued by itself), nor while a closed terminal's task is being ended.
 function cardStopButton(t) {
   if (!isRunning(t) || t.ticket || closingNow(t) || !(t.held || agyLive(t) || stopsAnywhere())) return null;
   const title = agyLive(t) ? `Cancel the conversation of ${t.title} in Antigravity’s panel. You confirm first.`
@@ -363,226 +191,121 @@ function cardStopButton(t) {
     : t.held ? `End the session of ${t.title}. You confirm first.`
     : t.place === "panel" ? `End the conversation of ${t.title} in Claude’s panel and what it started. It moves to Review. You confirm first.`
     : `End the program of ${t.title} in its terminal and what it started. It moves to Review. You confirm first.`;
-  const b = taskAction(t, "Stop", "stop", title, "b-danger", "stop");
-  b.classList.add("danger");
-  return b;
+  const b = taskAction(t, "Stop", "stop", title, "b-danger", "stop"); b.classList.add("danger"); return b;
 }
-// Whether Show can bring a task's session forward from this window: its terminal is open here, the
-// command keeps it running, or its conversation is in a panel. Focus, Focus terminal and Open panel
-// are offered by this rule, and a click on a card goes by it too (activateCard, bar.js).
 const showsSession = (t) => renderOwnSet.has(t.id) || (isRunning(t) && !t.ticket && (!!t.held || (t.place === "panel" && !!t.sessionId)));
-// Work its last Finish could not land, or that the project's branch already has: by the command's own
-// count, with its folder and branch still there.
 function landed(t) {
   const c = changesOf(t)?.data;
   return !!c && c.has_folder === true && c.has_branch === true && typeof c.onto === "string" && c.ahead === 0 && Array.isArray(c.loose) && !c.loose.length;
 }
-// Carry on… is for a task that has run, before it is done: its form starts a new conversation.
 const mayCarryOn = (t) => handing() && t.runs >= 1 && !t.ticket && !!PROVIDER_NAMES[t.provider] && t.state !== "done";
 function carryOnButton(t, label = "Carry on…", from = "", title = `${inSession(t) ? "End its session and go" : "Go"} on in a new conversation, on the agent, account and model you pick.${inSession(t) ? " You confirm first." : " Resume keeps the conversation it has."}`, kind = "b-sec") {
   const b = button(label, (e) => { e.stopPropagation(); openCarryOn(renderTasksById.get(t.id) || t, from); }, title, kind);
-  b.dataset.cardAction = "carryOn"; b.dataset.focusKey = `act:${t.id}:${label}`;
-  return b;
+  b.dataset.cardAction = "carryOn"; b.dataset.focusKey = `act:${t.id}:${label}`; return b;
 }
-// What can be done with a task. `main` is what a summary shows, `rest` is what the open card adds.
-// A task ends in three ways and no more: Finish, Mark done and Delete. It goes on in two: Resume,
-// which keeps the conversation, and Carry on…, which starts a new one.
 function cardActions(t, full) {
   const main = [], card = [], rest = [], asks = isRunning(t) && t.attention === "asked", lead = asks ? "b-pri" : "b-sec";
-  const resume = (kind = "b-sec") => taskAction(t, "Resume", "resume",
+  const act = (label, type, title, kind = "b-sec", ic, extra) => taskAction(t, label, type, title, kind, ic, extra);
+  const resume = (kind = "b-sec") => act("Resume", "resume",
     t.runs < 1 ? "Put it back in Queued. It has not run yet."
     : t.flag === "limited" && PROVIDER_NAMES[t.provider] && scheduling() ? "Go on with the same conversation, now or once its account’s limit resets"
     : !state.trusted && t.provider ? "Put it back in Queued: this board is not trusted on this computer yet. Its next start goes on with the same conversation."
     : !freeSlot() ? `Put it back in Queued: all ${state.limit} slots are in use. Its next start goes on with the same conversation.`
-    : !t.provider ? "Open its terminal again and choose a program"
-    : `Go on with the same conversation in ${placeWords(t)}`, kind);
+    : !t.provider ? "Open its terminal again and choose a program" : `Go on with the same conversation in ${placeWords(t)}`, kind);
+
   if (t.state === "queued") {
-    const start = taskAction(t, "Start", "start", startHint(t) + (scheduledNow(t) ? ". Starting it now cancels its scheduled start" : ""), "b-pri");
-    start.disabled = !freeSlot() || (!state.trusted && !!t.provider) || waiting(t);
-    main.push(start);
-    // With a 0.16.0 command, for a task with an agent: a start by itself after its sign-in's next
-    // reset or at a time he types, and Cancel schedule once one is set. Start stays as it was.
+    const start = act("Start", "start", startHint(t) + (scheduledNow(t) ? ". Starting it now cancels its scheduled start" : ""), "b-pri");
+    start.disabled = !freeSlot() || (!state.trusted && !!t.provider) || waiting(t); main.push(start);
     if (scheduling() && PROVIDER_NAMES[t.provider] && boardControlVisible("scheduleReset")) {
-      if (t.schedule) main.push(taskAction(t, "Cancel schedule", "schedule", "Cancel its scheduled start. It stays queued, and Start works as before.", "b-sec", "clock", { how: "cancel" }));
-      else {
-        rest.push(taskAction(t, "Schedule after reset", "schedule", "Wait and start this task by itself after its sign-in’s next known reset. Start stays available.", "b-sec", "clock", { how: "reset" }));
-        rest.push(taskAction(t, "Start at a time…", "schedule", "Start this task by itself at a time you type, once a slot is free and an editor window has this board open. Start stays available.", "b-sec", "clock", { how: "at" }));
-      }
+      if (t.schedule) main.push(act("Cancel schedule", "schedule", "Cancel its scheduled start. It stays queued, and Start works as before.", "b-sec", "clock", { how: "cancel" }));
+      else rest.push(act("Schedule after reset", "schedule", "Wait and start this task by itself after its sign-in’s next known reset. Start stays available.", "b-sec", "clock", { how: "reset" }),
+        act("Start at a time…", "schedule", "Start this task by itself at a time you type, once a slot is free and an editor window has this board open. Start stays available.", "b-sec", "clock", { how: "at" }));
     }
   } else if (isRunning(t) && t.ticket) {
-    // A panel task set aside for its panel can be opened right here with one click.
     if (t.provider === "claude" && t.place === "panel") main.push(taskAction(t, "Open panel", "start", "Open it in Claude’s panel in this window", "b-pri"));
-    if (t.provider === "antigravity" && t.place === "panel" && agyPanels()) main.push(taskAction(t, "Start", "start", "Open it in Antigravity’s panel in this window", "b-pri"));
-    if (codexPanelTask(t)) main.push(taskAction(t, "Start", "start", "Open it in Codex’s panel in this window", "b-pri"));
-    if (grokPanelTask(t)) main.push(taskAction(t, "Start", "start", "Open it in Grok’s panel in this window", "b-pri"));
+    if ((t.provider === "antigravity" && t.place === "panel" && agyPanels()) || codexPanelTask(t) || grokPanelTask(t)) main.push(act("Start", "start", `Open it in ${panelName(t)} in this window`, "b-pri"));
   } else if (isRunning(t) && t.held) {
-    main.push(taskAction(t, "Focus", "show", "Watch it and type to it. Closing that terminal leaves it running.", lead, "term"));
-    rest.push(taskAction(t, "Message…", "send", "Typed in when it is waiting at its prompt, or left for it to read", "b-sec", "send"));
+    main.push(act("Focus", "show", "Watch it and type to it. Closing that terminal leaves it running.", lead, "term"));
+    rest.push(act("Message…", "send", "Typed in when it is waiting at its prompt, or left for it to read", "b-sec", "send"));
   } else if (isRunning(t)) {
-    if (renderOwnSet.has(t.id)) main.push(taskAction(t, "Focus terminal", "show", "Type to it or stop it there", lead, "term"));
-    else if (showsSession(t)) main.push(taskAction(t, "Open panel", "show", `Show this conversation in ${panelName(t)}${agyLive(t) ? ". Board commands it runs are not fenced." : ""}`, lead));
-  } else if (t.state === "interrupted") {
-    main.push(taskAction(t, "Confirm it stopped…", "resolve", "Its terminal went away. Check that the program has stopped, then confirm.", "b-pri"));
-  } else if (t.state === "failed") main.push(resume("b-pri"));
+    if (renderOwnSet.has(t.id)) main.push(act("Focus terminal", "show", "Type to it or stop it there", lead, "term"));
+    else if (showsSession(t)) main.push(act("Open panel", "show", `Show this conversation in ${panelName(t)}${agyLive(t) ? ". Board commands it runs are not fenced." : ""}`, lead));
+  } else if (t.state === "interrupted") main.push(act("Confirm it stopped…", "resolve", "Its terminal went away. Check that the program has stopped, then confirm.", "b-pri"));
+  else if (t.state === "failed") main.push(resume("b-pri"));
   else if (t.state === "review" || t.state === "done") main.push(resume());
-  // Finish, on every card in Review or Needs you, whatever its state: an idle or asking session, a
-  // failed one or a lost one. The editor ends the session and closes its panel, then commits, merges,
-  // checks, pushes when the board's setting says so, clears the folder away and marks it done. In
-  // Review it is the main button; in Needs you what answers the card stays first. A worktree task
-  // elsewhere has it in its open card, and it asks first.
-  const needsYou = columnOf(t) === "needs-input", stage = state.finishing?.[t.id], branch = changesOf(t)?.data?.has_branch;
-  if (finishing() && stage) main.unshift(taskAction(t, "Finishing…", "finish", `Finish in progress: ${stage}. Click to show what it says.`, "b-pri", "spin"));
+
+  const needsYou = columnOf(t) === "needs-input", stage = state.finishing?.[t.id], c = changesOf(t)?.data, branch = c?.has_branch;
+  if (finishing() && stage) main.unshift(act("Finishing…", "finish", `Finish in progress: ${stage}. Click to show what it says.`, "b-pri", "spin"));
   else if (finishing() && (needsYou || columnOf(t) === "review")) {
-    const push = finishPush(), asksFirst = t.isolated && push === "ask";
-    const finish = taskAction(t, asksFirst ? "Finish…" : "Finish", "finish", (asks ? "Its question is left unanswered. " : "") + (!t.isolated
+    const push = finishPush(), fin = act(t.isolated && push === "ask" ? "Finish…" : "Finish", "finish", (asks ? "Its question is left unanswered. " : "") + (!t.isolated
       ? "End its session, close its panel and mark it done. It worked in the project folder, so nothing is merged or pushed."
       : `End its session and close its panel, commit its work, merge it once its checks pass${push === "push" ? ", push" : ""}${pruneWorktreeOnFinish() ? ", remove its folder and branch" : ""} and mark it done.${push === "local" ? " Nothing is pushed." : push === "ask" ? " You choose first whether to push." : ""}`),
       needsYou ? "b-sec" : "b-pri", "done");
-    if (needsYou) main.push(finish); else main.unshift(finish);
+    if (needsYou) main.push(fin); else main.unshift(fin);
   } else if (finishing() && t.isolated && !inSession(t) && (branch === true || (branch === undefined && t.runs >= 1 && t.state !== "done"))) {
-    card.push(taskAction(t, "Finish…", "finish", "Commit its work, merge it once its checks pass and mark it done. You confirm first, and choose whether to push."));
+    card.push(act("Finish…", "finish", "Commit its work, merge it once its checks pass and mark it done. You confirm first, and choose whether to push."));
   }
-  // Mark done changes the status and nothing else: at once from Review, and after a question from
-  // Queued or Failed (0.14.0). A task in a session is never offered it.
-  if (t.state === "review" || (stopsAnywhere() && (t.state === "queued" || t.state === "failed"))) {
-    const confirms = t.state !== "review", only = !finishing();
-    (only && !confirms ? main : rest).push(taskAction(t, confirms ? "Mark done…" : "Mark done", "done",
-      `Change its status to Done and nothing else. Nothing is committed, merged, deleted or published${t.isolated ? ", and its folder and branch stay" : ""}.${confirms ? " You confirm first." : ""}`, only && !confirms ? "b-pri" : "b-sec", "done"));
-  }
-  if (mayCarryOn(t)) (t.flag === "limited" ? main : rest).push(carryOnButton(t));
-  if (!(isRunning(t) && t.held)) rest.push(taskAction(t, "Message…", "send", "Left for the task to read when it next runs", "b-sec", "send"));
-  // Fix it (the original app's): what its failed checks said, as the command kept it, is left for
-  // its session with a request to fix the cause.
-  const ranChecks = detailOf(t)?.results;
-  if (finishing() && t.checks === "failed" && ranChecks && ranChecks.passed === false && t.state !== "done") {
-    card.push(taskAction(t, "Fix it", "fixChecks", "Leave what its failed checks said for its session, asking it to fix the cause. A held session gets it typed in. Run checks again afterwards."));
-  }
-  rest.push(button("Add subtask", (e) => { e.stopPropagation(); composeSubtask(t); }, "Queue a new task under this one", "b-sec", "branch"));
-  // An older command changes a title only while no session runs it (edit --title); 0.14.0 at any
-  // time. A Claude conversation that runs keeps the name it was started with.
-  if (!isRunning(t) || stopsAnywhere()) {
-    rest.push(taskAction(t, "Rename…", "rename", isRunning(t) && t.provider === "claude"
-      ? "Give it a title of your own, which stays from then on. Its conversation in Claude Code keeps the name it was started with"
-      : "Give it a title of your own, which stays from then on"));
-  }
-  // A worktree task's changes in VS Code's diff editor, and its own folder. Only read.
-  const c = changesOf(t)?.data;
-  if (finishing() && t.isolated && !(c && c.has_branch === false && !c.has_folder)) {
-    rest.push(taskAction(t, "Review diff", "reviewDiff", "Open every file it changed in VS Code’s diff editor: each as it was where it started, beside the file in its folder. Nothing changes."));
-  }
-  // F199 / F176: a pull request from its branch, in a form that shows the title, base and commits
-  // first (pr.js). Nothing is pushed or created until you press Create.
+
+  const confirms = t.state !== "review", onlyDone = !finishing(), hasFolder = t.isolated && (c ? c.has_folder === true : t.state !== "done");
+  const pushAll = (list) => { for (const [on, dest, make] of list) if (on) dest.push(make()); };
+  pushAll([
+    [t.state === "review" || (stopsAnywhere() && (t.state === "queued" || t.state === "failed")), onlyDone && !confirms ? main : rest,
+      () => act(confirms ? "Mark done…" : "Mark done", "done", `Change its status to Done and nothing else. Nothing is committed, merged, deleted or published${t.isolated ? ", and its folder and branch stay" : ""}.${confirms ? " You confirm first." : ""}`, onlyDone && !confirms ? "b-pri" : "b-sec", "done")],
+    [mayCarryOn(t), t.flag === "limited" ? main : rest, () => carryOnButton(t)],
+    [!(isRunning(t) && t.held), rest, () => act("Message…", "send", "Left for the task to read when it next runs", "b-sec", "send")],
+    [finishing() && t.checks === "failed" && detailOf(t)?.results?.passed === false && t.state !== "done", card, () => act("Fix it", "fixChecks", "Leave what its failed checks said for its session, asking it to fix the cause. A held session gets it typed in. Run checks again afterwards.")],
+    [true, rest, () => button("Add subtask", (e) => { e.stopPropagation(); composeSubtask(t); }, "Queue a new task under this one", "b-sec", "branch")],
+    [!isRunning(t) || stopsAnywhere(), rest, () => act("Rename…", "rename", isRunning(t) && t.provider === "claude" ? "Give it a title of your own, which stays from then on. Its conversation in Claude Code keeps the name it was started with" : "Give it a title of your own, which stays from then on")],
+    [finishing() && t.isolated && !(c && c.has_branch === false && !c.has_folder), rest, () => act("Review diff", "reviewDiff", "Open every file it changed in VS Code’s diff editor: each as it was where it started, beside the file in its folder. Nothing changes.")],
+  ]);
   if (t.isolated && !(c && c.has_branch === false) && typeof BoardPr === "object" && BoardPr.openCreate) {
-    const pr = button("Create pull request…", (e) => { e.stopPropagation(); BoardPr.openCreate(t.n); },
-      "Open a pull request from its branch. A form shows the title, the base branch and its commits first; it pushes only if you tick Push, and creates nothing until you press Create.", "b-sec");
-    pr.dataset.cardAction = "prCreate"; pr.dataset.focusKey = `act:${t.id}:Create pull request`;
-    rest.push(pr);
+    const pr = button("Create pull request…", (e) => { e.stopPropagation(); BoardPr.openCreate(t.n); }, "Open a pull request from its branch. A form shows the title, the base branch and its commits first; it pushes only if you tick Push, and creates nothing until you press Create.", "b-sec");
+    pr.dataset.cardAction = "prCreate"; pr.dataset.focusKey = `act:${t.id}:Create pull request`; rest.push(pr);
   }
-  if (t.isolated && (c ? c.has_folder === true : t.state !== "done")) {
-    rest.push(taskAction(t, "Open folder in new window…", "openFolder", "Open its own folder in a new VS Code window. You confirm first."));
-    rest.push(taskAction(t, "Copy folder path", "copyFolder", "Copy the path of its own folder"));
-  }
-  // Its prompts and answers and its timeline, read-only in a tab. Nothing starts or resumes.
-  if (handing() && t.runs >= 1) {
-    rest.push(taskAction(t, "View transcript", "viewTranscript", "Open its prompts, the answers that ended its turns, and its timeline in a read-only tab, without starting or resuming a session"));
-  }
-  // With a 0.9.0 command: sync a worktree task's work into the main folder while it keeps running.
-  if (deliverable(t)) {
-    rest.push(taskAction(t, "Sync to main now…", "deliverNow", "Commits uncommitted files in this task’s worktree, merges main into its branch, and fast-forwards your main project folder right now. Never pushes, never runs checks, and keeps the task and worktree open. Asks to confirm first."));
-    rest.push(taskAction(t, "Auto-sync to main…", "chooseDelivery", "Choose how often this worktree task automatically commits its changes, merges main, and fast-forwards your main folder while running (or turn it off). Never pushes or closes the task."));
-  }
-  if (!isRunning(t)) {
-    rest.push(button("Edit…", (e) => { e.stopPropagation(); openTaskEditor(t); }, "Change its title, prompt, agent or where it opens", "b-sec"));
-    if (finishing() && t.state !== "interrupted" && hasChecks(t)) card.push(taskAction(t, "Run checks", "check", "Run its checks where its work is, in a terminal you can watch"));
-    rest.push(taskAction(t, "Delete…", "delete", t.isolated ? "Take it off the board. You choose whether its folder and branch go too, and confirm first." : "Take it off the board with its history. You confirm first.", "b-ghost"));
-  }
-  const all = [...card, ...rest];
-  return { main, card: full ? card : [], rest: full ? rest : [], all, stop: cardStopButton(t) };
+  pushAll([
+    [hasFolder, rest, () => act("Open folder in new window…", "openFolder", "Open its own folder in a new VS Code window. You confirm first.")],
+    [hasFolder, rest, () => act("Copy folder path", "copyFolder", "Copy the path of its own folder")],
+    [handing() && t.runs >= 1, rest, () => act("View transcript", "viewTranscript", "Open its prompts, the answers that ended its turns, and its timeline in a read-only tab, without starting or resuming a session")],
+    [deliverable(t), rest, () => act("Sync to main now…", "deliverNow", "Commits uncommitted files in this task’s worktree, merges main into its branch, and fast-forwards your main project folder right now. Never pushes, never runs checks, and keeps the task and worktree open. Asks to confirm first.")],
+    [deliverable(t), rest, () => act("Auto-sync to main…", "chooseDelivery", "Choose how often this worktree task automatically commits its changes, merges main, and fast-forwards your main folder while running (or turn it off). Never pushes or closes the task.")],
+    [!isRunning(t), rest, () => button("Edit…", (e) => { e.stopPropagation(); openTaskEditor(t); }, "Change its title, prompt, agent or where it opens", "b-sec")],
+    [!isRunning(t) && finishing() && t.state !== "interrupted" && hasChecks(t), card, () => act("Run checks", "check", "Run its checks where its work is, in a terminal you can watch")],
+    [!isRunning(t), rest, () => act("Delete…", "delete", t.isolated ? "Take it off the board. You choose whether its folder and branch go too, and confirm first." : "Take it off the board with its history. You confirm first.", "b-ghost")],
+  ]);
+  return { main, card: full ? card : [], rest: full ? rest : [], all: [...card, ...rest], stop: cardStopButton(t) };
 }
 
-// A small menu for the actions a summary has no room for. It opens under the button that asked
-// for it, or at the pointer. Escape closes it and puts focus back where it was, or on what took
-// its place when the board was drawn again meanwhile.
-let openMenuEl = null, menuOpenedAt = 0;
-function closeMenu() { if (openMenuEl) { openMenuEl.remove(); openMenuEl = null; } }
-function menuReturn(back) {
-  const node = back.node?.isConnected ? back.node : back.key ? firstShown(`[data-focus-key="${cssEsc(back.key)}"]`) : null;
-  node?.focus({ preventScroll: true });
-}
+// ---- Card & context menus -----------------------------------------------------------------------
+let openMenuEl = null, menuOpenedAt = 0, menuDismissed = false;
+const closeMenu = () => { if (openMenuEl) { openMenuEl.remove(); openMenuEl = null; } };
+const menuReturn = (back) => (back.node?.isConnected ? back.node : back.key ? firstShown(`[data-focus-key="${cssEsc(back.key)}"]`) : null)?.focus({ preventScroll: true });
 function openMenu(anchor, items, { at = null, back = anchor, label = "" } = {}) {
-  closeMenu();
-  if (!items.length) return;
-  const menu = el("div", { className: "vs menu", role: "menu", ...(label ? { ariaLabel: label } : {}) },
-    ...items.map((b) => { b.setAttribute("role", "menuitem"); b.className = "menu-item"; return b; }));
+  closeMenu(); if (!items.length) return;
+  const menu = el("div", { cls: "vs menu", role: "menu", ...(label ? { ariaLabel: label } : {}) }, items.map((b) => { b.setAttribute("role", "menuitem"); b.className = "menu-item"; return b; }));
   const ret = { node: back, key: back?.dataset?.focusKey || "" };
-  // An item's own click stops there, so the menu hears it on the way down and closes once it has
-  // run. Focus goes back only when the action did not take it somewhere, as a dialog does.
-  menu.addEventListener("click", () => setTimeout(() => {
-    if (openMenuEl !== menu) return;
-    const lost = !document.activeElement || document.activeElement === document.body || menu.contains(document.activeElement);
-    closeMenu();
-    if (lost) menuReturn(ret);
-  }), true);
+  menu.addEventListener("click", () => setTimeout(() => { if (openMenuEl !== menu) return; const lost = !document.activeElement || document.activeElement === document.body || menu.contains(document.activeElement); closeMenu(); if (lost) menuReturn(ret); }), true);
   menu.addEventListener("keydown", (e) => {
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeMenu(); menuReturn(ret); return; }
     const list = [...menu.querySelectorAll("button:enabled")], i = list.indexOf(document.activeElement);
     const to = e.key === "ArrowDown" ? i + 1 : e.key === "ArrowUp" ? (i < 0 ? -1 : i - 1) : e.key === "Home" ? 0 : e.key === "End" ? list.length - 1 : null;
-    if (to === null || !list.length) return;
-    e.preventDefault();
-    list[(to + list.length) % list.length].focus();
+    if (to !== null && list.length) { e.preventDefault(); list[(to + list.length) % list.length].focus(); }
   });
-  document.body.append(menu);
-  const w = menu.offsetWidth, h = menu.offsetHeight;
-  if (at) {
-    menu.style.left = `${Math.max(6, Math.min(at.x, window.innerWidth - w - 6))}px`;
-    menu.style.top = `${Math.max(6, at.y + h + 6 > window.innerHeight ? at.y - h : at.y)}px`;
-  } else {
-    const r = anchor.getBoundingClientRect();
-    menu.style.left = `${Math.max(6, Math.min(r.right - w, window.innerWidth - w - 6))}px`;
-    menu.style.top = `${r.bottom + h + 6 > window.innerHeight ? Math.max(6, r.top - h - 4) : r.bottom + 4}px`;
-  }
-  openMenuEl = menu; menuOpenedAt = performance.now();
-  menu.querySelector("button:enabled")?.focus();
+  document.body.append(menu); clampPopup(menu, at || anchor, null, { gap: at ? 0 : 4, align: at ? "left" : "right", scale: 1, margin: 6 });
+  openMenuEl = menu; menuOpenedAt = performance.now(); menu.querySelector("button:enabled")?.focus();
 }
-// A press outside an open menu closes it, and the click that follows does nothing more to the card under it.
-let menuDismissed = false;
 document.addEventListener("pointerdown", (e) => { menuDismissed = !!openMenuEl && !openMenuEl.contains(e.target); if (menuDismissed) closeMenu(); }, true);
 window.addEventListener("blur", closeMenu);
-function moreButton(t, onCard = false) {
-  const more = el("button", { type: "button", className: "b b-sec b-ico", ariaLabel: `More actions for ${t.title}`, title: "Everything else you can do with this card: carry on, edit, look at its diff, sync to main, delete and more", data: { focusKey: `more:${t.id}` }, attr: { "aria-haspopup": "menu" } }, icon("more"));
-  more.onclick = (e) => {
-    e.stopPropagation();
-    const live = renderTasksById.get(t.id);
-    if (!live) return;
-    const acts = cardActions(live, true);
-    openMenu(more, [...(onCard ? acts.rest : acts.all), ...cardMenuEnd()]);
-  };
-  return more;
-}
-// What every menu of a card ends with: Settings… (F198 in the original app's list), which opens this
-// extension's settings in VS Code.
 const cardMenuEnd = () => [settingsItem("all", "Open VS Code Settings at this extension’s settings: where a task’s terminal opens, its messages, usage limits and the programs offered")];
-
-// Right-click a summary (a tile, a row, a table row, a workspace's task) or an open card, or press
-// the menu key or Shift+F10 on it, for one menu of what its own buttons and its More menu offer.
-// On selected text, or in a box you type in, the editor's own menu stays, with Copy.
-function cardMenuItems(t) {
-  const { main, all, stop } = cardActions(t, true);
-  return [...main, ...all, stop, ...cardMenuEnd()].filter(Boolean);
+const cardMenuItems = (t) => { const { main, all, stop } = cardActions(t, true); return [...main, ...all, stop, ...cardMenuEnd()].filter(Boolean); };
+function moreButton(t, onCard = false) {
+  const more = el("button", { type: "button", cls: "b b-sec b-ico", ariaLabel: `More actions for ${t.title}`, title: "Everything else you can do with this card: carry on, edit, look at its diff, sync to main, delete and more", data: { focusKey: `more:${t.id}` }, attr: { "aria-haspopup": "menu" } }, icon("more"));
+  more.onclick = (e) => { e.stopPropagation(); const live = renderTasksById.get(t.id); if (!live) return; const acts = cardActions(live, true); openMenu(more, [...(onCard ? acts.rest : acts.all), ...cardMenuEnd()]); };
+  return more;
 }
 function summaryAt(node) {
   if (openMenuEl?.contains(node)) return null;
-  const hit = node?.closest?.("[data-id]");
-  const card = node?.closest?.(".card[data-task]");
-  if (hit && (!card || card.contains(hit))) {
-    const t = renderTasksById.get(hit.dataset.id);
-    return t ? { hit, t } : null;
-  }
-  if (card) {
-    const t = renderTasksById.get(card.dataset.task);
-    return t ? { hit: card, t } : null;
-  }
-  return null;
+  const hit = node?.closest?.("[data-id]"), cardEl = node?.closest?.(".card[data-task]"), elHit = hit && (!cardEl || cardEl.contains(hit)) ? hit : cardEl;
+  const t = elHit && renderTasksById.get(elHit.dataset.id || elHit.dataset.task); return t ? { hit: elHit, t } : null;
 }
 const typingInBox = (node) => !!node?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable=false])");
 function selectionOn(node) {
@@ -591,745 +314,328 @@ function selectionOn(node) {
   for (let i = 0; i < s.rangeCount; i++) if (s.getRangeAt(i).intersectsNode(node)) return true;
   return false;
 }
-function openCardMenu({ hit, t }, at) {
-  const active = document.activeElement, title = hit.querySelector("button.tt");
-  const back = active && active !== document.body && hit.contains(active) ? active : title || hit;
-  openMenu(title || hit, cardMenuItems(t), { at, back, label: `Actions for ${t.title}` });
-  if (openMenuEl) openMenuEl.dataset.task = t.id;
+function openTargetMenu(target, at, back, guard = false) {
+  const found = summaryAt(target), other = found ? null : boardMenuAt(target); if (!found && !other) return false;
+  const recent = guard && performance.now() - menuOpenedAt < 500;
+  if (other) { if (!(openMenuEl && recent)) openMenu(other.anchor, other.items, { at, back: back || other.anchor, label: other.label }); return true; }
+  if (recent && openMenuEl?.dataset.task === found.t.id) return true;
+  const active = document.activeElement, title = found.hit.querySelector("button.tt");
+  openMenu(title || found.hit, cardMenuItems(found.t), { at, back: back || (active && active !== document.body && found.hit.contains(active) ? active : title || found.hit), label: `Actions for ${found.t.title}` });
+  if (openMenuEl) openMenuEl.dataset.task = found.t.id; return true;
 }
-document.addEventListener("contextmenu", (e) => {
-  // The menu's own items, and a menu the keyboard has just opened, are not menued again.
-  if (openMenuEl?.contains(e.target)) { e.preventDefault(); return; }
-  if (typingInBox(e.target) || selectionOn(e.target)) return;
-  const found = summaryAt(e.target);
-  // A provider's pill and a lane's heading have a menu of their own (boardMenuAt, arrange.js).
-  const other = found ? null : boardMenuAt(e.target);
-  if (!found && !other) return;
-  e.preventDefault();
-  // A menu asked for from the keyboard has no pointer to open at.
-  const at = e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : null;
-  if (other) { if (!(openMenuEl && performance.now() - menuOpenedAt < 500)) openMenu(other.anchor, other.items, { at, label: other.label }); return; }
-  if (openMenuEl?.dataset.task === found.t.id && performance.now() - menuOpenedAt < 500) return;
-  openCardMenu(found, at);
-});
-document.addEventListener("keydown", (e) => {
-  if (e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey || !(e.key === "ContextMenu" || (e.shiftKey && e.key === "F10"))) return;
-  const node = document.activeElement;
-  if (!node || typingInBox(node)) return;
-  const found = summaryAt(node), other = found ? null : boardMenuAt(node);
-  if (!found && !other) return;
-  e.preventDefault();
-  if (other) openMenu(other.anchor, other.items, { back: node, label: other.label });
-  else openCardMenu(found, null);
-});
+document.addEventListener("contextmenu", (e) => { if (openMenuEl?.contains(e.target)) return e.preventDefault(); if (!typingInBox(e.target) && !selectionOn(e.target) && openTargetMenu(e.target, e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : null, null, true)) e.preventDefault(); });
+document.addEventListener("keydown", (e) => { if (!e.defaultPrevented && !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && document.activeElement && !typingInBox(document.activeElement) && openTargetMenu(document.activeElement, null, document.activeElement)) e.preventDefault(); });
 
-// What the board noticed about a session, and how a task's checks last went. Every summary shows these.
-// F171, after the original app's quiet mark (media/board/card-parts.js quietChip; r-spring/entomatical
-// development/entomatica at 1a7e7f0, GNU GPL v3). Changed: one mark, with the time since the session
-// last reported. The command says when (its flag `quiet`, src/board.rs); an older one had three words
-// for it. It is only shown: nothing is stopped, answered or marked done because of it.
+// ---- Chips, summaries, watches, delivery & nowBlocks --------------------------------------------
 const QUIET_FLAGS = new Set(["quiet", "quiet_severe", "unstarted"]);
 function quietSince(t) {
-  // A task kept in Running by work its turn left running (0.18.0) has its own figures and limits instead.
   if (!QUIET_FLAGS.has(t.flag) || !isRunning(t) || t.ticket || t.attention === "asked" || heldForWork(t)) return 0;
   return t.updatedAt || 0;
 }
-const quietWhy = (t) => (t.beganAt ? "Nothing reported since then. A long tool call can be this quiet."
-  : "No word from the session since it started. It may be waiting at a question of its own: look at its terminal.");
+const quietWhy = (t) => (t.beganAt ? "Nothing reported since then. A long tool call can be this quiet." : "No word from the session since it started. It may be waiting at a question of its own: look at its terminal.");
 function noticeChips(t) {
   const chips = [], flagged = FLAG_WORDS[t.flag], quiet = quietSince(t);
-  if (quiet) chips.push(el("span", { className: "chip warn", textContent: ageText(quiet, "quiet"), data: { age: String(quiet), ageForm: "quiet" }, title: quietWhy(t) }));
+  if (quiet) chips.push(el("span", { cls: "chip warn", text: ageText(quiet, "quiet"), data: { age: String(quiet), ageForm: "quiet" }, title: quietWhy(t) }));
   else if (flagged) chips.push(chipEl(flagged[0], "warn", (t.flag === "billing" && limitText(t)) || flagged[1]));
-  // To-dos its agent left unchecked when its turn ended (F207 in the original app's list).
-  if (handing() && t.openTodos > 0 && turnEnded(t)) {
-    chips.push(chipEl(`Stopped with ${plural(t.openTodos, "open to-do")}`, "warn",
-      `This task ended its turn with ${t.openTodos === 1 ? "1 unchecked agent to-do" : `${t.openTodos} unchecked agent to-dos`} still pending or in progress.`));
-  }
+  if (handing() && t.openTodos > 0 && turnEnded(t)) chips.push(chipEl(`Stopped with ${plural(t.openTodos, "open to-do")}`, "warn", `This task ended its turn with ${t.openTodos === 1 ? "1 unchecked agent to-do" : `${t.openTodos} unchecked agent to-dos`} still pending or in progress.`));
   if (t.checks === "passed") chips.push(chipEl("Checks passed", "ok", "Its checks passed the last time they ran"));
   else if (t.checks === "failed") chips.push(chipEl("Checks failed", "err", "A check failed the last time they ran. Its card shows what it said."));
   if (t.state !== "done" && !state.finishing?.[t.id]) {
-    const finLog = state.finishLogs?.[t.id];
-    const finFact = detailOf(t)?.finish;
-    if ((finLog && finLog.ok === false) || (finFact && finFact.ok === false)) {
-      const tip = String((finFact && finFact.text) || (finLog && finLog.error) || "The last Finish stopped.").split(/\r?\n/)[0];
-      chips.push(chipEl("Finish stopped", "err", tip));
-    }
+    const finLog = state.finishLogs?.[t.id], finFact = detailOf(t)?.finish;
+    if (finLog?.ok === false || finFact?.ok === false) chips.push(chipEl("Finish stopped", "err", String(finFact?.text || finLog?.error || "The last Finish stopped.").split(/\r?\n/)[0]));
   }
   return chips;
 }
-function cardChips(t) {
-  // The task whose session opened it (0.17.0).
-  const chips = [chipEl(`#${t.id}`, "", `Task ${t.id}`), ...noticeChips(t), openedUnderChip(t)].filter(Boolean);
-  if (waiting(t)) chips.push(chipEl(`Waits for ${numbered(waitsFor(t))}`, "", "It can start once each of these is done"));
-  const next = continuedNext(t);
-  if (next) {
-    const doc = docName(next.handoff), was = next.from && typeof next.from.account === "string" && next.from.account ? next.from.account : "";
-    chips.push(chipEl("Continues in a new conversation", "", [`Its next start is a new conversation${next.mode === "switch" ? ` on another sign-in${was ? `, not ${was}` : ""}` : ""},`,
-      doc ? `given the handoff doc ${doc}.` : "given its last answer.", "Nothing starts until you press Start."].join(" ")));
-  }
-  if (t.isolated) chips.push(chipEl("Worktree", "", `Its own branch ${t.branch}, in ${t.worktree}`));
-  if (t.place !== "terminal") chips.push(chipEl(placeWords(t), "", t.place === "held" ? "The command keeps this session running when its terminal or the editor closes" : `It opens as a conversation in ${panelName(t)}`));
-  if (t.attempt > 1) chips.push(chipEl(`Attempt ${t.attempt}`));
-  if (t.unread) chips.push(chipEl(`${t.unread} message${t.unread === 1 ? "" : "s"}`, "warn", "Left for this task and not read by it yet"));
-  if (t.permission === "bypass") chips.push(chipEl(permissionName(t.provider, "bypass"), "warn", "This task was set to skip the provider’s permission prompts"));
-  else if (t.permission) chips.push(chipEl(permissionName(t.provider, t.permission), "", permissionAbout(t.provider, t.permission) || "Its permission mode"));
-  return chips;
+function cardChips(t, notes = noticeChips(t)) {
+  const next = continuedNext(t), doc = next && docName(next.handoff), was = typeof next?.from?.account === "string" ? next.from.account : "";
+  return [
+    chipEl(`#${t.id}`, "", `Task ${t.id}`), ...notes, openedUnderChip(t),
+    waiting(t) && chipEl(`Waits for ${numbered(waitsFor(t))}`, "", "It can start once each of these is done"),
+    next && chipEl("Continues in a new conversation", "", [`Its next start is a new conversation${next.mode === "switch" ? ` on another sign-in${was ? `, not ${was}` : ""}` : ""},`, doc ? `given the handoff doc ${doc}.` : "given its last answer.", "Nothing starts until you press Start."].join(" ")),
+    t.isolated && chipEl("Worktree", "", `Its own branch ${t.branch}, in ${t.worktree}`),
+    t.place !== "terminal" && chipEl(placeWords(t), "", t.place === "held" ? "The command keeps this session running when its terminal or the editor closes" : `It opens as a conversation in ${panelName(t)}`),
+    t.attempt > 1 && chipEl(`Attempt ${t.attempt}`),
+    t.unread && chipEl(`${t.unread} message${t.unread === 1 ? "" : "s"}`, "warn", "Left for this task and not read by it yet"),
+    t.permission === "bypass" ? chipEl(permissionName(t.provider, "bypass"), "warn", "This task was set to skip the provider’s permission prompts")
+      : t.permission && chipEl(permissionName(t.provider, t.permission), "", permissionAbout(t.provider, t.permission) || "Its permission mode"),
+  ].filter(Boolean);
 }
 function summaryOf(t) {
-  const { main, stop } = cardActions(t, false), line = statusLine(t);
-  // A session that asked has waited since it asked.
-  return { t, id: t.id, status: columnOf(t), title: t.title, age: t.statusAt || t.updatedAt, live: renderLiveSet.has(t.id), line,
-    chips: cardChips(t).slice(0, 4), notes: noticeChips(t), kids: [], main, stop, more: moreButton(t) };
+  const { main, stop } = cardActions(t, false), notes = noticeChips(t);
+  return { t, id: t.id, status: columnOf(t), title: t.title, age: t.statusAt || t.updatedAt, live: renderLiveSet.has(t.id), line: statusLine(t), chips: cardChips(t, notes).slice(0, 4), notes, kids: [], main, stop, more: moreButton(t) };
 }
 
-function cardSection(key, h3, ...blocks) {
-  const kids = blocks.flat().filter(Boolean);
-  return kids.length ? el("section", { className: "d-sec", data: { sec: key } }, h3, ...kids) : null;
-}
-// The cards whose held session is on screen. The editor is asked for those screens and no others.
-// The open cards are asked of the feed too, for their prompts, activity and checks.
+const cardSection = (key, h3, ...blocks) => { const kids = blocks.flat().filter(Boolean); return kids.length ? el("section", { cls: "d-sec", data: { sec: key } }, h3, kids) : null; };
 let activeVisibleCards = new Set(), watchedKey = "", detailCards = new Set(), detailKey = "";
 const cardShowsTerminal = (t) => isRunning(t) && t.held && !t.ticket;
-// A screen hidden in Controls is not asked for.
-function noteVisibleCard(t) {
-  if (!cardShowsTerminal(t)) cardTermFellBack.delete(t.id);
-  if (cardShowsTerminal(t) && cardPartMode("screen") !== "hidden" && !cardTermOn(t)) activeVisibleCards.add(t.id);
-  detailCards.add(t.id);
-}
-function syncWatch() {
-  const ids = [...activeVisibleCards].map(Number).sort((a, b) => a - b), key = ids.join(",");
-  if (key === watchedKey) return;
-  watchedKey = key;
-  send("watch", { ids, lines: 40 });
-}
-function syncDetail() {
-  const ids = finishing() ? [...detailCards].map(Number).filter((n) => n > 0).sort((a, b) => a - b).slice(0, 8) : [], key = ids.join(",");
-  if (key === detailKey) return;
-  detailKey = key;
-  send("detail", { ids });
-}
-function paintScreens() {
-  for (const pre of boardRoot.querySelectorAll("pre.screen[data-screen]")) {
-    const shot = state.screens?.[pre.dataset.screen];
-    setText(pre, shot ? (shot.gone ? "The session’s screen cannot be read right now." : shot.text.replace(/\s+$/, "") || " ") : "Reading the session’s screen…");
-  }
-}
-// What a waiting session asked. An open card has its buttons in the row at its top already, so only
-// a view without that row (the workspaces) shows them here.
+const noteVisibleCard = (t) => { if (!cardShowsTerminal(t)) cardTermFellBack.delete(t.id); if (cardShowsTerminal(t) && cardPartMode("screen") !== "hidden" && !cardTermOn(t)) activeVisibleCards.add(t.id); detailCards.add(t.id); };
+const syncWatch = () => { const ids = [...activeVisibleCards].map(Number).sort((a, b) => a - b), k = ids.join(","); if (k !== watchedKey) { watchedKey = k; send("watch", { ids, lines: 40 }); } };
+const syncDetail = () => { const ids = finishing() ? [...detailCards].map(Number).filter((n) => n > 0).sort((a, b) => a - b).slice(0, 8) : [], k = ids.join(","); if (k !== detailKey) { detailKey = k; send("detail", { ids }); } };
+const paintScreens = () => { for (const pre of boardRoot.querySelectorAll("pre.screen[data-screen]")) { const shot = state.screens?.[pre.dataset.screen]; setText(pre, shot ? (shot.gone ? "The session’s screen cannot be read right now." : shot.text.replace(/\s+$/, "") || " ") : "Reading the session’s screen…"); } };
 function answerView(t, buttons = true) {
   return el("div", { className: "asks plan-first" }, el("p", { className: "quote", textContent: t.said || t.line || "It is waiting for your answer." }),
     buttons ? el("div", { className: "acts" }, ...cardActions(t, false).main) : null);
 }
 const planFirstView = (t) => answerView(t);
 function nowBlocks(t) {
-  const blocks = [];
+  const blocks = [], flagged = FLAG_WORDS[t.flag], said = limitText(t);
   if (isRunning(t) && t.attention === "asked") blocks.push(answerView(t, false));
-  else if (t.state === "interrupted") blocks.push(el("p", { className: "muted", textContent: "The terminal that owned this task went away, and its program may still be running. Check before you confirm that it stopped. The task then moves to Review." }));
-  else if (isRunning(t) && t.ticket) blocks.push(el("p", { className: "muted", textContent: t.provider === "antigravity" && t.place === "panel"
-    ? "Nothing has started yet. Start opens it in Antigravity’s panel in this window. If it is not opened within two minutes, it returns to Queued."
-    : codexPanelTask(t) ? "Nothing has started yet. Start opens it in Codex’s panel in this window. If it is not opened within two minutes, it returns to Queued."
-    : grokPanelTask(t) ? "Nothing has started yet. Start opens it in Grok’s panel in this window. If it is not opened within two minutes, it returns to Queued."
-    : "Waiting for Claude’s panel to open it. Click Open panel to launch it in this window. If it is not opened within two minutes, it returns to Queued." }));
-  // Whether Codex's panel in this window can take it, for a Codex panel task not yet done.
+  else if (t.state === "interrupted") blocks.push(mutedP("The terminal that owned this task went away, and its program may still be running. Check before you confirm that it stopped. The task then moves to Review."));
+  else if (isRunning(t) && t.ticket) blocks.push(mutedP((t.provider === "antigravity" && t.place === "panel") || codexPanelTask(t) || grokPanelTask(t)
+    ? `Nothing has started yet. Start opens it in ${panelName(t)} in this window. If it is not opened within two minutes, it returns to Queued.`
+    : "Waiting for Claude’s panel to open it. Click Open panel to launch it in this window. If it is not opened within two minutes, it returns to Queued."));
   if (codexPanelTask(t) && t.state !== "done") blocks.push(codexConnectionView());
-  // The same for a Grok task in Grok's panel (F131).
   if (grokPanelTask(t) && t.state !== "done") blocks.push(grokConnectionView());
-  if (!state.trusted && t.state === "queued" && t.provider) blocks.push(el("p", { className: "muted", textContent: "This board came from somewhere else, so the command will not start an agent from it until you run  entomatica trust  in this folder." }));
-  if (t.unread) blocks.push(el("p", { className: "muted", textContent: `${t.unread} message${t.unread === 1 ? " waits" : "s wait"} for this task. It reads them when it next runs.` }));
-  const flagged = FLAG_WORDS[t.flag], said = limitText(t);
-  if (quietSince(t)) blocks.push(el("p", { className: "muted", textContent: quietWhy(t) }));
-  else if (flagged) blocks.push(el("p", { className: "muted", textContent: said ? `${flagged[1]}: ${said}` : flagged[1] + "." }));
-  if (waiting(t)) blocks.push(el("p", { className: "muted", textContent: startHint(t) + ". Start stays off until then." }));
-  // A start the person scheduled (0.16.0): when, who starts it, and why it waits for him if it does.
+  if (!state.trusted && t.state === "queued" && t.provider) blocks.push(mutedP("This board came from somewhere else, so the command will not start an agent from it until you run  entomatica trust  in this folder."));
+  if (t.unread) blocks.push(mutedP(`${t.unread} message${t.unread === 1 ? " waits" : "s wait"} for this task. It reads them when it next runs.`));
+  if (quietSince(t)) blocks.push(mutedP(quietWhy(t)));
+  else if (flagged) blocks.push(mutedP(said ? `${flagged[1]}: ${said}` : flagged[1] + "."));
+  if (waiting(t)) blocks.push(mutedP(startHint(t) + ". Start stays off until then."));
   if (scheduledNow(t)) {
     const held = scheduleHeldWhy(t);
-    blocks.push(el("p", { className: "muted", textContent: `${scheduleWords(t)}. An editor window with this board open starts it by itself then, once a slot is free, as Start would. Start stays available, and starting it now cancels the schedule.` }));
-    if (held) blocks.push(el("p", { className: "warn", role: "status", textContent: `Its time has come, but ${held} It waits for your Start, and its schedule is kept.` }));
+    blocks.push(mutedP(`${scheduleWords(t)}. An editor window with this board open starts it by itself then, once a slot is free, as Start would. Start stays available, and starting it now cancels the schedule.`));
+    if (held) blocks.push(el("p", { cls: "warn", role: "status", text: `Its time has come, but ${held} It waits for your Start, and its schedule is kept.` }));
   }
   blocks.push(finishStopView(t), ...deliveryView(t));
   return blocks;
 }
 
-// ---- A worktree task's work in the project folder (0.9.0) -----------------------------------------
-// The idea of F108 in the original app's list (its card line "In main folder", "Not delivered: …";
-// docs/parity/FEATURES.md and media/board/card.js, r-spring/entomatical
-// development/entomatica at 1a7e7f0, GNU GPL v3). Changed: the words are the command's own, kept
-// with the task (`delivery.text`), and the setting is the task's own number of turns.
 const DELIVER_TURNS = [[0, "Off"], [1, "After every turn"], [2, "Every 2 turns"], [3, "Every 3 turns"], [5, "Every 5 turns"]];
-// A choice of turns that keeps a number the command holds that is not among the usual ones.
-function deliverChoices(now) {
-  return DELIVER_TURNS.some(([n]) => n === now) || !Number.isInteger(now) ? DELIVER_TURNS.map(([n, w]) => [String(n), w])
-    : [...DELIVER_TURNS, [now, `Every ${now} turns`]].sort((a, b) => a[0] - b[0]).map(([n, w]) => [String(n), w]);
-}
+const deliverChoices = (now) => (DELIVER_TURNS.some(([n]) => n === now) || !Number.isInteger(now) ? DELIVER_TURNS : [...DELIVER_TURNS, [now, `Every ${now} turns`]].sort((a, b) => a[0] - b[0])).map(([n, w]) => [String(n), w]);
 const deliverable = (t) => delivering() && t.isolated && t.state !== "done";
-// On the tile: a delivery that was refused, in the warning color. Nothing when the last one went.
-function deliveryWarning(t) {
-  const d = delivering() && t.isolated ? t.delivery : null;
-  if (!d || d.ok) return null;
-  return el("p", { className: "ln warn t-dlv", title: d.text }, icon("alert"), el("span", { textContent: d.text }));
-}
-// In the open card: how the last delivery went and why one waits.
+const deliveryWarning = (t) => { const d = delivering() && t.isolated ? t.delivery : null; return d && !d.ok ? el("p", { cls: "ln warn t-dlv", title: d.text }, icon("alert"), el("span", { text: d.text })) : null; };
 function deliveryView(t) {
   if (!delivering() || !t.isolated) return [];
   const out = [], d = t.delivery;
-  if (d) out.push(el("p", { className: d.ok ? "ln plain" : "ln warn", title: d.at ? stamp(d.at) : "" }, icon(d.ok ? "done" : "alert"), el("span", { textContent: d.text + (d.at ? ` · ${clock(d.at)}` : "") })));
-  if (t.deliveryWaits) out.push(el("p", { className: "muted", textContent: t.deliveryWaits }));
+  if (d) out.push(el("p", { cls: d.ok ? "ln plain" : "ln warn", title: d.at ? stamp(d.at) : "" }, icon(d.ok ? "done" : "alert"), el("span", { text: d.text + (d.at ? ` · ${clock(d.at)}` : "") })));
+  if (t.deliveryWaits) out.push(mutedP(t.deliveryWaits));
   return out;
 }
-function isRemoteFinishText(text) {
-  const lower = String(text || "").toLowerCase();
-  return lower.includes("unrelated git histories")
-    || lower.includes("unrelated histories")
-    || lower.includes("while pushing")
-    || lower.includes("refused the push")
-    || lower.includes("could not fetch")
-    || lower.includes("follows no branch on a remote")
-    || lower.includes("non-fast-forward")
-    || lower.includes("protected branch");
-}
-// What the last Finish said when it stopped: the command keeps it with the task, and this window has
-// what it saw of one it ran itself. Null when nothing stopped.
+const REMOTE_FINISH_RE = /unrelated (?:git )?histories|while pushing|refused the push|could not fetch|follows no branch on a remote|non-fast-forward|protected branch/i;
 function finishStopped(t) {
-  const fact = detailOf(t)?.finish, log = state.finishLogs?.[t.id];
-  const kept = fact && fact.ok === false && typeof fact.text === "string" ? fact.text.trim() : "";
-  const seen = log && log.ok === false ? [log.error, log.text].map((s) => (typeof s === "string" ? s.trim() : "")).find(Boolean) || "" : "";
-  if (!kept && !seen) return null;
-  return { text: kept || seen, at: (kept && fact.at) || (seen && log.at) || 0, kept: !!kept, remote: !!seen && log.canFinishLocal === true };
+  const fact = detailOf(t)?.finish, log = state.finishLogs?.[t.id], kept = fact?.ok === false && typeof fact.text === "string" ? fact.text.trim() : "";
+  const seen = log?.ok === false ? [log.error, log.text].map((s) => (typeof s === "string" ? s.trim() : "")).find(Boolean) || "" : "";
+  return kept || seen ? { text: kept || seen, at: (kept && fact.at) || (seen && log.at) || 0, kept: !!kept, remote: !!seen && log.canFinishLocal === true } : null;
 }
-// With what can be done about it: finish without the push when only that failed or the work has
-// landed already, leave it for the task, read all of it, or have a new conversation fix it.
 function finishStopView(t) {
   const stopped = finishStopped(t);
-  const doneWithoutBranch = t.state === "done" && !(t.isolated && changesOf(t)?.data?.has_branch === true);
-  if (!finishing() || doneWithoutBranch || !stopped) return null;
-  const canLocal = t.isolated && (stopped.remote || isRemoteFinishText(stopped.text) || landed(t));
-  const acts = el("div", { className: "acts" },
-    canLocal ? taskAction(t, "Finish, no push", "finishLocal", "Bring its work into the project here, clear its folder away and mark it done. Nothing is pushed.", "b-pri", "done") : null,
-    stopped.kept ? taskAction(t, "Leave this for the task", "leaveFinish", "Leave these words as a message the task reads when it next runs. Nothing is sent until you click.", "b-sec", "send") : null,
-    button("Show output", (e) => { e.stopPropagation(); send("showFinishOutput"); }, "Open the verbose Entomatica: Finish output channel", "b-sec", "term"),
-    handing() && t.runs >= 1 ? carryOnButton(t, "Fix error…", "finish", "Have a new conversation find and fix what stopped it, on the agent, account and model you pick", canLocal ? "b-sec" : "b-pri") : null);
-  return el("div", { className: "finish-stop" },
-    el("p", { className: "ln err" }, icon("alert"), el("span", { textContent: "The last Finish stopped" + (stopped.at ? ` at ${clock(stopped.at * 1000)}.` : ".") })),
-    el("pre", { className: "ev-tail", textContent: stopped.text }),
-    acts);
+  if (!finishing() || (t.state === "done" && !(t.isolated && changesOf(t)?.data?.has_branch === true)) || !stopped) return null;
+  const canLocal = t.isolated && (stopped.remote || REMOTE_FINISH_RE.test(stopped.text) || landed(t));
+  return el("div", { cls: "finish-stop" }, el("p", { cls: "ln err" }, icon("alert"), el("span", { text: "The last Finish stopped" + (stopped.at ? ` at ${clock(stopped.at * 1000)}.` : ".") })),
+    el("pre", { cls: "ev-tail", text: stopped.text }), el("div", { cls: "acts" },
+      canLocal && taskAction(t, "Finish, no push", "finishLocal", "Bring its work into the project here, clear its folder away and mark it done. Nothing is pushed.", "b-pri", "done"),
+      stopped.kept && taskAction(t, "Leave this for the task", "leaveFinish", "Leave these words as a message the task reads when it next runs. Nothing is sent until you click.", "b-sec", "send"),
+      button("Show output", (e) => { e.stopPropagation(); send("showFinishOutput"); }, "Open the verbose Entomatica: Finish output channel", "b-sec", "term"),
+      handing() && t.runs >= 1 && carryOnButton(t, "Fix error…", "finish", "Have a new conversation find and fix what stopped it, on the agent, account and model you pick", canLocal ? "b-sec" : "b-pri")));
 }
 
-// ---- Carry on… -----------------------------------------------------------------------------------
-// One form for every way on that is not Resume: a new conversation from the task's handoff doc, its
-// last answer, its prompt as first given or the error its last Finish gave, on the agent, account,
-// model and place it has or on others. At a usage limit it opens on the account the command would
-// move it to. The editor checks each field again, and asks before it ends a session.
+// ---- Shared dialog builder for Carry on… & Edit -------------------------------------------------
+function mountAgentDialog(cls, title, aria, headerExtra, afOpts, { onProvider, onAccount, onClose } = {}) {
+  let panelNote = null;
+  const dlgObj = dialogBox(cls, title, [], { headerExtra, onClose: () => { liveModelMenus.delete(panelNote); onClose?.(); dlgObj.dlg.remove(); } });
+  dlgObj.dlg.ariaLabel = aria;
+  const af = createAgentFields({ dialog: dlgObj.dlg, autoWire: false, ...afOpts });
+  panelNote = panelPlaceNotes(() => af.provider.value, () => af.place.value, () => af.permission.value);
+  af.fields[4].append(panelNote.el); liveModelMenus.add(panelNote); panelNote.sync();
+  af.provider.addEventListener("change", () => { onProvider?.(af); panelNote.sync(); });
+  af.account.addEventListener("change", () => { onAccount?.(af); af.fillAccounts(false); });
+  af.place.addEventListener("change", () => { af.sync(); panelNote.sync(); });
+  af.permission.addEventListener("change", () => panelNote.sync());
+  return { dlgObj, af };
+}
+
 let carryForm = null;
 function carryStarts(t) {
-  const d = detailOf(t), doc = docName(d?.handoff);
-  const finish = finishStopped(t) ? [["finish", "The error its last Finish gave", "It is asked to find and fix the cause. Then press Finish again."]] : [];
-  if (t.state === "done") return finish;
-  return [
-    ...(doc || !d ? [["handoff", doc ? `Its handoff doc · ${doc}` : "Its handoff doc, else its last answer", "The new conversation reads that first."]] : []),
-    ["answer", "Its last answer", "The new conversation is given its last answer and goes on from there."],
-    ...(t.prompt.trim() ? [["prompt", "Its prompt, from the beginning", `As if it had never run.${t.isolated ? " Its folder keeps the work done so far." : ""}`]] : []),
-    ...finish,
-  ];
+  const d = detailOf(t), doc = docName(d?.handoff), fin = finishStopped(t) ? [["finish", "The error its last Finish gave", "It is asked to find and fix the cause. Then press Finish again."]] : [];
+  return t.state === "done" ? fin : [...(doc || !d ? [["handoff", doc ? `Its handoff doc · ${doc}` : "Its handoff doc, else its last answer", "The new conversation reads that first."]] : []),
+    ["answer", "Its last answer", "The new conversation is given its last answer and goes on from there."], ...(t.prompt.trim() ? [["prompt", "Its prompt, from the beginning", `As if it had never run.${t.isolated ? " Its folder keeps the work done so far." : ""}`]] : []), ...fin];
 }
 function openCarryOn(t, from = "") {
-  const starts = t && t.runs >= 1 && !t.ticket && handing() ? carryStarts(t) : [];
-  if (!starts.length) return;
-  const live = inSession(t), limited = t.flag === "limited";
-  const dlg = el("dialog", { className: "vs ea-dialog task-editor carry-on", ariaLabel: `Carry on ${t.title}` });
-  // Its note, below it, says what the choice means, so it has no hint to cover that note.
-  const start = choose("Start from", starts.map(([value, label]) => [value, label]));
-  start.title = "";
-  start.value = starts.some(([value]) => value === from) ? from : starts[0][0];
-  const startNote = el("p", { className: "muted" }), syncStart = () => { startNote.textContent = starts.find(([value]) => value === start.value)?.[2] || ""; };
+  const starts = t && t.runs >= 1 && !t.ticket && handing() ? carryStarts(t) : []; if (!starts.length) return;
+  const live = inSession(t), limited = t.flag === "limited", start = choose("Start from", starts.map(([v, l]) => [v, l]));
+  start.title = ""; start.value = starts.some(([v]) => v === from) ? from : starts[0][0];
+  const startNote = mutedP(""), syncStart = () => { startNote.textContent = starts.find(([v]) => v === start.value)?.[2] || ""; };
   start.addEventListener("change", syncStart); syncStart();
-
-  const provider = choose("Agent", AGENT_PROVIDERS, "Which agent goes on with it.");
-  provider.value = PROVIDER_NAMES[t.provider] ? t.provider : AGENT_PROVIDERS[0][0];
-  const same = () => provider.value === t.provider;
-  const model = el("input", { type: "text", value: same() ? t.model : "", placeholder: "Model ID", title: "Type a custom model ID." });
-  const effort = choose("Effort", Object.entries(EFFORT_NAMES), "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost.");
-  setSelect(effort, same() ? t.effort : "");
-  const permission = choose("Permissions", ANY_PERMISSIONS, "What the agent may do without asking, in that agent’s own words. Point at a choice to read what it does.");
-  setSelect(permission, same() ? t.permission : "");
-  const place = choose("Opens in", [["terminal", "This terminal"]], "Where the new conversation opens: a terminal in this window, one that keeps running, or the agent’s own panel.");
-  const placeChoices = () => {
-    const was = place.value || t.place, panels = panelPlaces(provider.value).map(([v, label]) => [v, label.replace(/^Opens in /, "").replace(/^./, (c) => c.toUpperCase())]);
-    if (!panels.length && t.place === "panel" && same()) panels.push(["panel", panelName(t)]);
-    fillSelect(place, [["terminal", "This terminal"], ["held", "A terminal that keeps running"], ...panels]);
-    place.value = [...place.options].some((o) => o.value === was) ? was : "terminal";
-  };
-  placeChoices();
-  // Codex's panel has this window's one account, so a task at its limit there goes on in a terminal.
-  place.value = limited && codexPanelTask(t) ? "terminal" : [...place.options].some((o) => o.value === t.place) ? t.place : "terminal";
-  const account = choose("Account", [["", "This computer’s sign-in"], ...(state.accounts || []).map((a) => [a.name, `${a.name} · ${PROVIDER_NAMES[a.provider] || a.provider}`])], "Which logged-in account it goes on with.");
-  account.value = same() ? t.account : "";
-  const [accountRoomHere, accountNoteHere] = signInHintEls();
-  const paintAccount = (fill) => {
-    if (!usageOn()) return;
-    if (fill) { const was = account.value; fillSelect(account, signInChoices(provider.value)); account.value = [...account.options].some((o) => o.value === was) ? was : ""; }
-    paintSignInHints(provider.value, account.value, accountRoomHere, accountNoteHere);
-  };
-  paintAccount(true);
-  const accountField = field("Account", account, accountRoomHere, accountNoteHere);
-  const inCodexPanel = () => provider.value === "codex" && place.value === "panel" && codexPanels();
-  const paintPlace = () => { accountField.hidden = inCodexPanel(); };
-  // What the task has no choice for stays so until you choose, its permission above all.
-  const menu = modelMenu(() => provider.value, model, effort, t.effort, { keepFor: t.provider, unset: { model: !t.model, effort: !t.effort } });
-  const allowed = permissionMenu(() => provider.value, () => place.value, permission, { keep: t.permission, keepFor: t.provider, unset: !t.permission });
-  liveModelMenus.add(menu).add(allowed);
-  menu.sync(); allowed.sync();
-  // The account the command would move a task at a usage limit to, until another is picked here.
-  let suggested = null, touched = false;
-  const room = el("p", { className: "muted", role: "status", hidden: !limited, textContent: `It stopped at a usage limit.${usageOn() ? " Looking for an account that has room…" : ""}` });
-  provider.addEventListener("change", () => {
-    touched = true;
-    // Back on the agent it had: its own settings again. Another one starts on that agent's.
-    const s = same() ? t : providerStart(provider.value);
-    menu.agentPicked(s); setSelect(permission, s.permission);
-    paintAccount(true);
-    if ([...account.options].some((o) => o.value === s.account)) account.value = s.account;
-    paintAccount(false); placeChoices(); paintPlace(); allowed.agentPicked();
-  });
-  account.addEventListener("change", () => { touched = true; paintAccount(false); });
-  place.addEventListener("change", () => { paintPlace(); allowed.sync(); });
-  paintPlace();
+  let suggested = null, touched = false, dlgObj = null, af = null;
+  const same = () => af.provider.value === t.provider, initProvider = PROVIDER_NAMES[t.provider] ? t.provider : AGENT_PROVIDERS[0][0], initSame = initProvider === t.provider;
+  const go = button("Carry on", () => { const v = af.values(), next = suggested !== null && same() && !af.inCodexPanel() && v.account === suggested; dlgObj.close(); send("carryOn", { id: t.n, attempt: t.runs, state: t.state, choice: { from: start.value, ...v, ...(next ? { next: true } : {}) } }); }, live ? "End its session and start the new conversation. You confirm first." : "Start the new conversation", "b-pri");
+  const handoff = isRunning(t) && button("Ask it for a handoff first", () => { dlgObj.close(); send("writeHandoff", { id: t.n }); }, "Ask its session to write a handoff doc in docs/handoffs. It is typed in when the session waits at its prompt, or left for it to read. Open Carry on… again once it is written.", "b-sec");
+  const room = mutedP(`It stopped at a usage limit.${usageOn() ? " Looking for an account that has room…" : ""}`, { role: "status", hidden: !limited });
   const take = (m) => {
-    const passed = (Array.isArray(m.passed) ? m.passed : []).filter((p) => p && typeof p.called === "string").map((p) => p.called + (p.why ? `: ${p.why}` : ""));
-    const to = m.next && typeof m.next.account === "string" && m.provider === t.provider && [...account.options].some((o) => o.value === m.next.account) ? m.next : null;
+    const passed = (Array.isArray(m.passed) ? m.passed : []).filter((p) => typeof p?.called === "string").map((p) => p.called + (p.why ? `: ${p.why}` : ""));
+    const to = m.next && typeof m.next.account === "string" && m.provider === t.provider && [...af.account.options].some((o) => o.value === m.next.account) ? m.next : null;
     if (m.unknown) room.textContent = "It stopped at a usage limit. Which account has room could not be read.";
-    else if (to) {
-      suggested = to.account;
-      if (!touched) { account.value = to.account; paintAccount(false); }
-      room.textContent = `It stopped at a usage limit. ${to.called || choiceLabel(to.account)} has room.`;
-    } else {
-      room.textContent = `It stopped at a usage limit, and no other ${PROVIDER_NAMES[t.provider]} account can take it now${passed.length ? ` (${passed.join("; ")})` : ""}. ${m.smaller?.why || "Another agent may."}`;
-      if (m.smaller?.model && !touched && same()) { model.value = m.smaller.model; menu.sync(); }
-    }
+    else if (to) { suggested = to.account; if (!touched) { af.account.value = to.account; af.fillAccounts(false); } room.textContent = `It stopped at a usage limit. ${to.called || choiceLabel(to.account)} has room.`; }
+    else { room.textContent = `It stopped at a usage limit, and no other ${PROVIDER_NAMES[t.provider]} account can take it now${passed.length ? ` (${passed.join("; ")})` : ""}. ${m.smaller?.why || "Another agent may."}`; if (m.smaller?.model && !touched && same()) { af.model.value = m.smaller.model; af.menu.sync(); } }
     room.title = passed.join("\n");
   };
+  ({ dlgObj, af } = mountAgentDialog("task-editor carry-on", `Carry on #${t.id}`, `Carry on ${t.title}`, [handoff, button("Cancel", () => dlgObj.close(), "Close and change nothing.", "b-sec"), go],
+    { initial: { provider: initProvider, model: initSame ? t.model : "", effort: initSame ? t.effort : "", permission: initSame ? t.permission : "", place: limited && codexPanelTask(t) ? "terminal" : t.place, account: initSame ? t.account : "" },
+      keep: { provider: t.provider, effort: t.effort, permission: t.permission, place: t.place }, unset: { model: !t.model, effort: !t.effort, permission: !t.permission },
+      providerTip: "Which agent goes on with it.", modelTip: "Type a custom model ID.", effortTip: "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost.",
+      placeTip: "Where the new conversation opens: a terminal in this window, one that keeps running, or the agent’s own panel.", accountTip: "Which logged-in account it goes on with." },
+    { onProvider: () => { touched = true; af.agentPicked(same() ? t : providerStart(af.provider.value)); }, onAccount: () => { touched = true; }, onClose: () => { if (carryForm?.take === take) carryForm = null; } }));
+  dlgObj.dlg.append(el("div", { cls: "form" }, room, field("Start from", start, startNote), el("div", { cls: "cmp-grid" }, af.fields[0], af.accountField, af.fields[1], af.fields[2], af.fields[3], af.fields[4]), af.modelLine),
+    mutedP([live ? "Its session is ended first. You confirm that." : !freeSlot() && `All ${state.limit} slots are in use, so it waits in Queued.`, t.schedule && "Its scheduled start is cancelled.", "Its old conversation is kept and is not copied."].filter(Boolean).join(" ")));
+  carryForm = { id: t.id, take }; dlgObj.open(); start.focus(); if (limited && usageOn()) send("carryOnNext", { id: t.n });
+}
+const takeCarryOnNext = (m) => { if (carryForm?.id === String(m.id)) carryForm.take(m); };
 
-  const go = button("Carry on", () => {
-    const next = suggested !== null && same() && !inCodexPanel() && account.value === suggested;
-    dlg.close();
-    send("carryOn", { id: t.n, attempt: t.runs, state: t.state, choice: { from: start.value, provider: provider.value, account: inCodexPanel() ? "" : account.value,
-      model: model.value.trim(), effort: effort.value, permission: permission.value, place: place.value, ...(next ? { next: true } : {}) } });
-  }, live ? "End its session and start the new conversation. You confirm first." : "Start the new conversation", "b-pri");
-  // A running session can write down where it is before it is ended.
-  const handoff = isRunning(t) ? button("Ask it for a handoff first", () => { dlg.close(); send("writeHandoff", { id: t.n }); },
-    "Ask its session to write a handoff doc in docs/handoffs. It is typed in when the session waits at its prompt, or left for it to read. Open Carry on… again once it is written.", "b-sec") : null;
-  const says = [live ? "Its session is ended first. You confirm that." : !freeSlot() ? `All ${state.limit} slots are in use, so it waits in Queued.` : "", t.schedule ? "Its scheduled start is cancelled." : "",
-    "Its old conversation is kept and is not copied."].filter(Boolean).join(" ");
-  dlg.append(
-    el("div", { className: "row" }, el("h2", { textContent: `Carry on #${t.id}` }), el("span", { className: "sp" }), handoff, button("Cancel", () => dlg.close(), "Close and change nothing.", "b-sec"), go),
-    el("div", { className: "form" }, room, field("Start from", start, startNote),
-      el("div", { className: "cmp-grid" }, field("Agent", provider), accountField, field("Model", menu.pick, model), field("Effort", effort), field("Permissions", permission, allowed.note), field("Opens in", place)),
-      menu.line),
-    el("p", { className: "muted", textContent: says }));
-  carryForm = { id: t.id, take };
-  dlg.addEventListener("close", () => { liveModelMenus.delete(menu); liveModelMenus.delete(allowed); if (carryForm?.take === take) carryForm = null; dlg.remove(); }, { once: true });
-  openDialog(dlg);
-  start.focus();
-  if (limited && usageOn()) send("carryOnNext", { id: t.n });
-}
-// Where the command would move a task at a usage limit, for the form that asked.
-function takeCarryOnNext(m) { if (carryForm?.id === String(m.id)) carryForm.take(m); }
-
-// ---- What a worktree task changed, and how its checks went -------------------------------------
-// Read when the card opens and again when the task, its last Finish or its last checks change.
-const changesAsked = new Map();
-function askChanges(t, again = false) {
-  const d = detailOf(t), key = [t.updatedAt, t.state, d?.finish?.at || 0, d?.results?.at || 0].join(":");
-  if (!again && changesAsked.get(t.id) === key) return;
-  changesAsked.set(t.id, key);
-  send("changes", { id: t.n });
-}
-// A file's name opens its diff: as it was where the task started, beside the file in its folder.
-function fileRow(f, t) {
-  const path = typeof f?.path === "string" ? f.path : "", count = (v, sign, cls) => el("span", { className: cls, textContent: Number.isInteger(v) ? sign + v : "" });
-  const name = t && path ? el("button", { type: "button", className: "link ev-path", textContent: path, title: `Open the diff of ${path}: as it was where the task started, beside the file in its folder`,
-    onclick: (e) => { e.stopPropagation(); send("reviewDiff", { id: t.n, path }); } }) : el("span", { className: "ev-path", textContent: path });
-  return el("li", { title: path }, el("span", { className: "ev-st", textContent: typeof f?.state === "string" ? f.state : "" }),
-    count(f?.added, "+", "ev-add"), count(f?.removed, "−", "ev-del"), name);
-}
-function fileList(files, total, label, t) {
-  const shown = files.slice(0, 20);
-  return el("ul", { className: "ev-files", ariaLabel: label }, ...shown.map((f) => fileRow(f, t)),
-    total > shown.length ? el("li", { className: "muted ev-more", textContent: `and ${total - shown.length} more` }) : null);
-}
+// ---- Changes, checks, turns, activity, todos, terminal & open card ------------------------------
+const changesAsked = new Map(), askChanges = (t, again = false) => { const d = detailOf(t), key = [t.updatedAt, t.state, d?.finish?.at || 0, d?.results?.at || 0].join(":"); if (again || changesAsked.get(t.id) !== key) { changesAsked.set(t.id, key); send("changes", { id: t.n }); } };
+const fileList = (files, total, label, t) => el("ul", { cls: "ev-files", ariaLabel: label }, files.slice(0, 20).map((f) => {
+  const path = typeof f?.path === "string" ? f.path : "", cnt = (v, s, cls) => el("span", { cls, text: Number.isInteger(v) ? s + v : "" });
+  const name = t && path ? el("button", { type: "button", cls: "link ev-path", text: path, title: `Open the diff of ${path}: as it was where the task started, beside the file in its folder`, onclick: (e) => { e.stopPropagation(); send("reviewDiff", { id: t.n, path }); } }) : el("span", { cls: "ev-path", text: path });
+  return el("li", { title: path }, el("span", { cls: "ev-st", text: typeof f?.state === "string" ? f.state : "" }), cnt(f?.added, "+", "ev-add"), cnt(f?.removed, "−", "ev-del"), name);
+}), total > 20 && el("li", { cls: "muted ev-more", text: `and ${total - 20} more` }));
 function changesView(t) {
   if (!finishing() || !t.isolated || inSession(t)) return null;
-  askChanges(t);
-  const got = changesOf(t), c = got?.data;
-  const again = Object.assign(button("Look again", (e) => { e.stopPropagation(); askChanges(t, true); }, "Read what changed once more"), { className: "link" });
-  if (!got) return [el("p", { className: "muted", textContent: "Reading what changed…" })];
-  if (!c) return [el("p", { className: "muted", textContent: got.error || "What changed could not be read." }), again];
-  const parts = [], branch = typeof c.branch === "string" && c.branch ? c.branch : t.branch, onto = typeof c.onto === "string" && c.onto ? c.onto : "the project’s branch";
-  if (!c.has_branch) parts.push(el("p", { className: "muted", textContent: `There is no branch ${branch}: it has not been started, or its work was removed.` }));
-  else {
-    const files = Array.isArray(c.files) ? c.files : [], total = Number(c.total) || files.length, ahead = Number(c.ahead) || 0, behind = Number(c.behind) || 0;
-    parts.push(el("p", { className: "ev-head", textContent: [total ? `${plural(total, "file")} changed on ${branch}` : `Nothing changed on ${branch} yet`,
-      ahead ? `${plural(ahead, "commit")} not in ${onto}` : "", behind ? `${onto} has ${plural(behind, "commit")} it lacks` : ""].filter(Boolean).join(" · ") }));
-    if (files.length) parts.push(fileList(files, total, `Files changed on ${branch}`, t));
-  }
-  const loose = Array.isArray(c.loose) ? c.loose : [];
-  if (loose.length) parts.push(el("details", { className: "ev-loose" }, el("summary", { textContent: `${plural(loose.length, "file")} not committed in its folder`, title: "Show files in this task’s folder that have uncommitted changes." }), fileList(loose, loose.length, "Files not committed", t)));
-  else if (c.has_folder) parts.push(el("p", { className: "muted", textContent: "Everything in its folder is committed." }));
-  parts.push(again);
-  return parts;
+  askChanges(t); const got = changesOf(t), c = got?.data, again = linkBtn("Look again", (e) => { e.stopPropagation(); askChanges(t, true); }, "Read what changed once more");
+  if (!got) return [mutedP("Reading what changed…")];
+  if (!c) return [mutedP(got.error || "What changed could not be read."), again];
+  const branch = typeof c.branch === "string" && c.branch ? c.branch : t.branch, onto = typeof c.onto === "string" && c.onto ? c.onto : "the project’s branch";
+  const files = Array.isArray(c.files) ? c.files : [], total = Number(c.total) || files.length, ahead = Number(c.ahead) || 0, behind = Number(c.behind) || 0, loose = Array.isArray(c.loose) ? c.loose : [];
+  return [!c.has_branch ? mutedP(`There is no branch ${branch}: it has not been started, or its work was removed.`) : [el("p", { cls: "ev-head", text: [total ? `${plural(total, "file")} changed on ${branch}` : `Nothing changed on ${branch} yet`, ahead && `${plural(ahead, "commit")} not in ${onto}`, behind && `${onto} has ${plural(behind, "commit")} it lacks`].filter(Boolean).join(" · ") }), files.length && fileList(files, total, `Files changed on ${branch}`, t)],
+    loose.length ? el("details", { cls: "ev-loose" }, el("summary", { text: `${plural(loose.length, "file")} not committed in its folder`, title: "Show files in this task’s folder that have uncommitted changes." }), fileList(loose, loose.length, "Files not committed", t)) : c.has_folder && mutedP("Everything in its folder is committed."), again].flat().filter(Boolean);
 }
 function checksView(t) {
-  const d = detailOf(t);
-  if (!finishing() || !d) return null;
-  const commands = Array.isArray(d.checks) ? d.checks.filter((c) => typeof c === "string") : [];
-  const results = d.results && typeof d.results === "object" ? d.results : null, ran = Array.isArray(results?.ran) ? results.ran.filter((r) => r && typeof r === "object") : [];
-  if (!commands.length && !results) return null;
-  const parts = [], of = Number(results?.of) || commands.length;
-  if (results) {
-    // Which commit the last run tested, and whether work not yet committed was there too (0.5.0).
-    const when = (results.at ? ` · ${stamp(results.at * 1000)}` : "") + (typeof results.rev === "string" && results.rev ? ` · on ${results.rev}` : "")
-      + (results.uncommitted === true ? " · with work not committed" : "");
-    parts.push(el("p", { className: results.passed ? "ev-head ok" : "ev-head err", textContent: results.passed ? `Every check passed (${of})${when}` : `A check failed, after ${ran.length} of ${of}${when}` }));
-    if (!t.checks) parts.push(el("p", { className: "muted", textContent: "That was before its checks or its work last changed." }));
-  } else parts.push(el("p", { className: "muted", textContent: "Not run since they were set or the work changed." }));
-  const used = new Set();
-  const rows = (commands.length ? commands : ran.map((r) => String(r.command || ""))).map((command) => {
-    const r = ran.find((x, i) => !used.has(i) && x.command === command && used.add(i));
-    const how = !r ? "not run" : r.ok ? (Number.isFinite(r.seconds) ? `passed · ${r.seconds} s` : "passed") : r.code == null ? "stopped" : `failed · exit ${r.code}`;
-    return el("li", { className: !r ? "" : r.ok ? "ok" : "err" }, el("span", { className: "ev-mark", textContent: !r ? "·" : r.ok ? "✓" : "✗" }),
-      el("code", { textContent: command }), el("span", { className: "muted", textContent: how }),
-      r && !r.ok && typeof r.tail === "string" && r.tail.trim() ? el("pre", { className: "ev-tail", textContent: r.tail.replace(/\s+$/, "") }) : null);
-  });
-  parts.push(el("ul", { className: "ev-checks", ariaLabel: "Checks" }, ...rows));
-  return parts;
+  const d = detailOf(t); if (!finishing() || !d) return null;
+  const commands = Array.isArray(d.checks) ? d.checks.filter((c) => typeof c === "string") : [], res = d.results && typeof d.results === "object" ? d.results : null, ran = Array.isArray(res?.ran) ? res.ran.filter((r) => r && typeof r === "object") : [];
+  if (!commands.length && !res) return null;
+  const of = Number(res?.of) || commands.length, used = new Set(), when = res && (res.at ? ` · ${stamp(res.at * 1000)}` : "") + (typeof res.rev === "string" && res.rev ? ` · on ${res.rev}` : "") + (res.uncommitted === true ? " · with work not committed" : "");
+  return [res ? el("p", { cls: res.passed ? "ev-head ok" : "ev-head err", text: res.passed ? `Every check passed (${of})${when}` : `A check failed, after ${ran.length} of ${of}${when}` }) : mutedP("Not run since they were set or the work changed."),
+    res && !t.checks && mutedP("That was before its checks or its work last changed."),
+    el("ul", { cls: "ev-checks", ariaLabel: "Checks" }, (commands.length ? commands : ran.map((r) => String(r.command || ""))).map((cmd) => {
+      const r = ran.find((x, i) => !used.has(i) && x.command === cmd && used.add(i));
+      const how = !r ? "not run" : r.ok ? (Number.isFinite(r.seconds) ? `passed · ${r.seconds} s` : "passed") : r.code == null ? "stopped" : `failed · exit ${r.code}`;
+      return el("li", { cls: !r ? "" : r.ok ? "ok" : "err" }, el("span", { cls: "ev-mark", text: !r ? "·" : r.ok ? "✓" : "✗" }), el("code", { text: cmd }), el("span", { cls: "muted", text: how }), r && !r.ok && typeof r.tail === "string" && r.tail.trim() && el("pre", { cls: "ev-tail", text: r.tail.replace(/\s+$/, "") }));
+    }))].filter(Boolean);
 }
-
-// ---- What its sessions were asked and said, did, and kept on their own list ---------------------
 function turnsView(t) {
-  const d = detailOf(t), turns = Array.isArray(d?.turns) ? d.turns.filter((u) => u && typeof u === "object").sort((a, b) => (b.id || 0) - (a.id || 0)) : [];
-  if (!turns.length) return null;
+  const turns = (Array.isArray(detailOf(t)?.turns) ? detailOf(t).turns : []).filter((u) => u && typeof u === "object").sort((a, b) => (b.id || 0) - (a.id || 0)); if (!turns.length) return null;
   const whole = turnsAll.has(t.id), shown = whole ? turns : turns.slice(0, 4);
-  const more = turns.length > 4 ? Object.assign(button(whole ? "Show the latest only" : `Show all ${turns.length}`, () => { turnsAll[whole ? "delete" : "add"](t.id); render(); }, "Switch between the latest 4 prompt/answer turns and the full history."), { className: "link" }) : null;
-  return [el("ol", { className: "turns", ariaLabel: "Prompts, newest first, each with the start of its answer" }, ...shown.map((u) => {
-    const ended = u.replied != null, prompt = typeof u.prompt === "string" ? u.prompt.trim() : "", reply = typeof u.reply === "string" ? u.reply.trim() : "";
-    return el("li", {},
-      el("div", { className: "turn-p", textContent: prompt || "(no words)", title: u.at ? stamp(u.at * 1000) : "" }),
-      el("div", { className: reply ? "turn-r" : "turn-r muted", textContent: reply || (ended ? "It ended its turn without a word." : "No answer yet: this turn has not ended."), title: ended ? stamp(u.replied * 1000) : "" }));
-  })), more, whole && turns.length >= 20 ? el("p", { className: "muted", textContent: `The newest 20, each cut short. In a terminal,  entomatica show ${t.id}  prints them whole.` }) : null];
+  return [el("ol", { cls: "turns", ariaLabel: "Prompts, newest first, each with the start of its answer" }, shown.map((u) => {
+    const ended = u.replied != null, p = typeof u.prompt === "string" ? u.prompt.trim() : "", r = typeof u.reply === "string" ? u.reply.trim() : "";
+    return el("li", {}, el("div", { cls: "turn-p", text: p || "(no words)", title: u.at ? stamp(u.at * 1000) : "" }), el("div", { cls: r ? "turn-r" : "turn-r muted", text: r || (ended ? "It ended its turn without a word." : "No answer yet: this turn has not ended."), title: ended ? stamp(u.replied * 1000) : "" }));
+  })), moreLink(turnsAll, t.id, turns.length, 4, "Switch between the latest 4 prompt/answer turns and the full history.", "Show the latest only"), whole && turns.length >= 20 && mutedP(`The newest 20, each cut short. In a terminal,  entomatica show ${t.id}  prints them whole.`)];
 }
 function sessionActivity(t) {
-  const a = detailOf(t)?.activity;
-  if (!a || typeof a !== "object") return null;
+  const a = detailOf(t)?.activity; if (!a || typeof a !== "object") return null;
   const tools = Object.entries(a.tools && typeof a.tools === "object" ? a.tools : {}).filter(([, n]) => Number(n) > 0).sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0]));
-  const files = Array.isArray(a.files) ? a.files.filter((f) => typeof f === "string") : [], parts = [];
-  if (tools.length) parts.push(tools.slice(0, 8).map(([name, n]) => `${name} ${n}`).join(", ") + (tools.length > 8 ? `, and ${tools.length - 8} more` : ""));
-  if (a.failed > 0) parts.push(`${a.failed} failed`);
-  if (a.agents > 0) parts.push(plural(a.agents, "sub-agent") + (a.agentsEnded > 0 ? `, ${a.agentsEnded} ended` : ""));
-  if (files.length) parts.push(`${plural(files.length, "file")} written`);
-  if (!parts.length) return null;
-  return el("p", { className: "act-line", textContent: parts.join(" · "), title: files.length ? "Files written, most recent first:\n" + files.slice(0, 20).join("\n") : "Tools its sessions used, and how often" });
+  const files = Array.isArray(a.files) ? a.files.filter((f) => typeof f === "string") : [];
+  const parts = [tools.length && tools.slice(0, 8).map(([n, c]) => `${n} ${c}`).join(", ") + (tools.length > 8 ? `, and ${tools.length - 8} more` : ""), a.failed > 0 && `${a.failed} failed`, a.agents > 0 && plural(a.agents, "sub-agent") + (a.agentsEnded > 0 ? `, ${a.agentsEnded} ended` : ""), files.length && `${plural(files.length, "file")} written`].filter(Boolean);
+  return parts.length ? el("p", { cls: "act-line", text: parts.join(" · "), title: files.length ? "Files written, most recent first:\n" + files.slice(0, 20).join("\n") : "Tools its sessions used, and how often" }) : null;
 }
 function todoView(t) {
-  const todos = detailOf(t)?.todos;
-  if (!Array.isArray(todos)) return null;
-  const items = todos.filter((x) => x && typeof x.content === "string" && x.content.trim());
-  if (!items.length) return null;
-  const MARK = { completed: "✓", in_progress: "▸" };
-  return el("ul", { className: "todos", ariaLabel: "The session’s own list" }, ...items.map((x) =>
-    el("li", { data: { status: typeof x.status === "string" ? x.status : "" } }, el("span", { className: "ev-mark", textContent: MARK[x.status] || "○" }), el("span", { textContent: x.content.trim() }))));
+  const items = (Array.isArray(detailOf(t)?.todos) ? detailOf(t).todos : []).filter((x) => typeof x?.content === "string" && x.content.trim()), MARK = { completed: "✓", in_progress: "▸" };
+  return items.length ? el("ul", { cls: "todos", ariaLabel: "The session’s own list" }, items.map((x) => el("li", { data: { status: typeof x.status === "string" ? x.status : "" } }, el("span", { cls: "ev-mark", text: MARK[x.status] || "○" }), el("span", { text: x.content.trim() })))) : null;
 }
-// The screen is the Screen part of an open card: shown, collapsed or hidden. The box to type into the
-// session stays under it with every choice.
+
+const cardTermFellBack = new Map(); let cardTerms = null;
+const cardTermSettings = () => { const s = state.cardTerminal; return s && typeof s === "object" && s.enabled !== false ? s : null; };
+const cardTermOn = (t) => commandAtLeast("0.19.0") && !!cardTermSettings() && typeof window.createCardTerminals === "function" && Number.isInteger(t.n) && t.n > 0 && !cardTermFellBack.has(t.id);
+const cardTermView = (t) => (cardTerms || (cardTerms = window.createCardTerminals(send, { onFallback: (id, why) => { cardTermFellBack.set(id, why || "The terminal could not attach to this session."); detailRevs.set(id, (detailRevs.get(id) || 0) + 1); render(); } }))).view(t, cardTermSettings());
+function disposeCardTerminals() { if (cardTerms) { cardTerms.dispose(); cardTerms = null; } }
+window.addEventListener("pagehide", disposeCardTerminals);
 function terminalView(t) {
-  // A live conversation in Antigravity's panel takes a line, sent by the window that opened it.
   if (agyLive(t) || codexLive(t) || grokLive(t)) return typeInView(t, true);
   if (!cardShowsTerminal(t)) return null;
   const how = cardPartMode("screen");
-  if (how !== "hidden" && cardTermOn(t)) {
-    const term = cardTermView(t);
-    return how === "collapsed" ? withToggle(el("details", { className: "part-fold" }, el("summary", { textContent: "Terminal", title: "Expand or collapse the live interactive terminal for this running session." }), term), partsOpen, `screen:${t.id}`) : term;
-  }
-  const screen = how === "hidden" ? null : el("pre", { className: "screen", data: { screen: t.id }, attr: { tabindex: "0", "aria-label": `Screen of ${t.title}, read-only` } });
-  const why = cardTermFellBack.get(t.id);
-  return [how === "collapsed" ? withToggle(el("details", { className: "part-fold" }, el("summary", { textContent: "Screen", title: "Expand or collapse the read-only screen capture of this running session." }), screen), partsOpen, `screen:${t.id}`) : screen,
-    why ? el("p", { className: "muted", textContent: why }) : null, typeInView(t)];
-}
-// F89 (Sidebar 0.6.18, with a 0.19.0 command): a real terminal in the open card of a held running
-// task, drawn by media/card-terminal.js from `entomatica attach ID --frames`. It needs the editor's
-// entomatica.cardTerminal settings in the state (sent by an editor that runs the attach) and the
-// Screen part shown or collapsed. A session that cannot give frames (a holder from before 0.19.0,
-// exit 3), or a terminal whose files did not load, falls back to the screen and the type box, with
-// the reason under the screen, until the task stops running.
-const cardTermFellBack = new Map();
-let cardTerms = null;
-function cardTermSettings() { const s = state.cardTerminal; return s && typeof s === "object" && s.enabled !== false ? s : null; }
-function cardTermOn(t) { return commandAtLeast("0.19.0") && !!cardTermSettings() && typeof window.createCardTerminals === "function" && Number.isInteger(t.n) && t.n > 0 && !cardTermFellBack.has(t.id); }
-function cardTermView(t) {
-  if (!cardTerms) cardTerms = window.createCardTerminals(send, { onFallback: (id, reason) => {
-    cardTermFellBack.set(id, reason || "The terminal could not attach to this session.");
-    detailRevs.set(id, (detailRevs.get(id) || 0) + 1);
-    render();
-  } });
-  return cardTerms.view(t, cardTermSettings());
-}
-function disposeCardTerminals() {
-  if (!cardTerms) return;
-  cardTerms.dispose();
-  cardTerms = null;
-}
-window.addEventListener("pagehide", disposeCardTerminals);
-// Typing into a held session from its open card: one line, sent with Enter after it, and the keys a
-// terminal program needs. Each goes to the editor, which runs the command's own `type` at once.
-// Only the line still being written is kept, in this page's memory, so that a redraw does not lose
-// it, and a line that did not go is put back. Nothing typed is saved.
-const typeDrafts = new Map(), typeSent = new Map();
-let typeAsk = 0;
-const TYPE_KEY_BUTTONS = [["Enter", "enter", "Press Enter in the session"], ["Esc", "esc", "Press Escape in the session"],
-  ["Up", "up", "Press the up arrow in the session"], ["Down", "down", "Press the down arrow in the session"],
-  ["Tab", "tab", "Press Tab in the session"], ["Ctrl+C", "ctrl-c", "Press Ctrl+C in the session. Most programs stop what they are doing."]];
-function typeInView(t, lineOnly = false) {
-  const id = t.id;
-  const box = el("input", { type: "text", className: "type-line", value: typeDrafts.get(id) || "", maxLength: 4000, placeholder: lineOnly ? "Write a message, then press Enter" : "Type a line, then press Enter",
-    title: lineOnly ? "Type a follow-up message and press Enter to send it to this running panel conversation." : "Type a line and press Enter to send it directly into this running terminal session.",
-    ariaLabel: lineOnly ? `Send a message to the conversation of ${t.title}` : `Type into the live session of ${t.title}`, data: { focusKey: `type:${id}` }, attr: { autocomplete: "off", spellcheck: "false" } });
-  box.addEventListener("input", () => { if (box.value) typeDrafts.set(id, box.value); else typeDrafts.delete(id); });
-  box.addEventListener("keydown", (e) => {
-    if (e.key !== "Enter" || e.isComposing || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
-    e.preventDefault();
-    const text = box.value;
-    if (!text.trim()) return;
-    typeAsk += 1; typeSent.set(typeAsk, { id, text });
-    typeDrafts.delete(id); box.value = "";
-    send("typeIn", { id: t.n, text, ask: typeAsk });
-  });
-  if (lineOnly) {
-    return el("div", { className: "type-in", role: "group", ariaLabel: `Send to ${t.title}` }, box, el("div", { className: "type-keys" }, dictateButton(`type:${t.n}`, "b-sec")),
-      el("p", { className: "muted", textContent: t.provider === "codex"
-        ? "Enter sends the line to its conversation in Codex’s panel as your own message, through the window that opened it, once no turn is running. Open panel shows the conversation."
-        : t.provider === "grok"
-          ? "Enter sends the line to its conversation in Grok’s panel as your own message, through the window that opened it, once no turn is running. Open panel shows the conversation."
-          : "Enter sends the line to its conversation in Antigravity’s panel as your own message, from the window that opened it. Open panel shows the conversation." }));
-  }
-  const keys = TYPE_KEY_BUTTONS.map(([label, key, title]) => {
-    const b = button(label, (e) => { e.stopPropagation(); send("typeIn", { id: t.n, key }); }, title, "b-sec");
-    b.dataset.focusKey = `typekey:${id}:${key}`;
-    return b;
-  });
-  return el("div", { className: "type-in", role: "group", ariaLabel: `Type into ${t.title}` }, box, el("div", { className: "type-keys" }, dictateButton(`type:${t.n}`, "b-sec"), ...keys),
-    el("p", { className: "muted", textContent: "This types into the live session, as if you typed in its terminal. Enter sends the line, and each key is pressed at once. Show opens the terminal itself." }));
-}
-// The editor's answer for a line: one that did not go goes back in its box, unless another is being written.
-function typedAnswer(ask, ok) {
-  const sent = typeSent.get(ask);
-  typeSent.delete(ask);
-  if (ok || !sent || typeDrafts.get(sent.id)) return;
-  typeDrafts.set(sent.id, sent.text);
-  for (const box of document.querySelectorAll(`input[data-focus-key="type:${cssEsc(sent.id)}"]`)) if (!box.value) box.value = sent.text;
-}
-function promptView(t) {
-  if (!t.prompt) return null;
-  const first = t.prompt.split("\n")[0];
-  return withToggle(el("details", { className: "prompts" }, el("summary", { textContent: first, title: "Show the full prompt" }),
-    el("div", { className: "prompt-list" }, el("div", { className: "prompt", textContent: t.prompt }))), openPrompts, t.id);
-}
-function activityView(t) {
-  const all = t.timeline || [];
-  if (!all.length) return null;
-  const whole = showAll.has(t.id), shown = whole ? all : all.slice(-8);
-  const more = all.length > 8 ? Object.assign(button(whole ? "Show latest only" : `Show all ${all.length}`, () => { showAll[whole ? "delete" : "add"](t.id); render(); }, "Switch between the latest 8 activity events and the full log."), { className: "link" }) : null;
-  return [el("div", { className: "timeline" }, ...shown.slice().reverse().map((e) => el("div", { textContent: `${clock(e.t)}  ${e.text}${e.n > 1 ? `  ×${e.n}` : ""}`,
-    title: e.tip ? `${e.tip}\n${stamp(e.t)}` : stamp(e.t) }))), more];
-}
-// What its sessions did, in plain words, as the command keeps it: oldest first, so the newest is last.
-// The feed sends the newest 20. Each line already says how often ("Edit ×5").
-const openTimelines = new Set();
-function timelineView(t) {
-  const list = handing() ? detailOf(t)?.timeline : null;
-  if (!Array.isArray(list)) return null;
-  const rows = list.filter((x) => x && typeof x.text === "string" && x.text.trim());
-  if (!rows.length) return null;
-  return withToggle(el("details", { className: "timeline-sec" }, el("summary", { textContent: `Timeline (${rows.length})`, title: "What its sessions did, newest last" }),
-    el("div", { className: "timeline", role: "list", ariaLabel: "Timeline, newest last" }, ...rows.map((x) => el("div", { role: "listitem",
-      textContent: `${typeof x.time === "string" && x.time ? x.time : Number.isFinite(x.at) ? clock(x.at * 1000) : ""}  ${x.text.trim()}`, title: Number.isFinite(x.at) ? stamp(x.at * 1000) : "" })))),
-  openTimelines, t.id);
-}
-function detailsView(t) {
-  // The model its last run started on, when the task named it by a shorter name (0.5.0), and
-  // anything the command had to say about it.
-  const ran = detailOf(t)?.ran, ranId = ran && typeof ran.id === "string" ? ran.id.trim() : "";
-  const startedAs = t.provider && ranId && ranId !== t.model && ran.name === t.model ? ["Started as", ranId] : null;
-  const ranNote = ran && typeof ran.note === "string" && ran.note.trim() ? el("p", { className: "muted ran-note", textContent: ran.note.trim() }) : null;
-  // What its sessions moved on its sign-in (0.16.0), beside where its sign-in is said.
-  const moved = taskUsageLine(t);
-  const facts = [
-    ["Task", `#${t.id}`], ["Opens in", t.provider || t.place !== "terminal" ? placeWords(t) : "A terminal, with the program you pick"],
-    ["Works in", t.isolated ? `${t.worktree} on branch ${t.branch}` : "The project folder"],
-    t.provider ? ["Agent", [providerLabel(t), t.model, t.effort && `${effortName(t.provider, t.effort)} effort`].filter(Boolean).join(" · ")] : null, startedAs,
-    t.account ? ["Account", t.account] : moved ? ["Account", "This computer’s sign-in"] : null, moved ? ["Account usage", moved.text, moved.title] : null,
-    t.permission ? ["Permissions", permissionName(t.provider, t.permission)] : null,
-    // With a 0.17.0 command: who opened it, when a session did.
-    delegationFacts(t),
-    // With a 0.18.0 command: why a task whose turn ended is still in Running, and until when.
-    backgroundFacts(t),
-    t.sessionId ? ["Conversation", t.sessionId] : null, t.attempt > 1 ? ["Attempt", String(t.attempt)] : null, t.pid ? ["Process", String(t.pid)] : null,
-    t.exitCode != null ? ["Exit code", String(t.exitCode)] : null, ["Created", stamp(t.createdAt)], ["Changed", stamp(t.updatedAt)],
-  ].filter(Boolean);
-  return [el("dl", { className: "facts" }, ...facts.flatMap(([k, v, title]) => [el("dt", { textContent: k }),
-    typeof v === "string" ? el("dd", { textContent: v, ...(title ? { title } : {}) }) : el("dd", { ...(title ? { title } : {}) }, v)])), ranNote];
-}
-// A triple click on an open task's title shows its session, as Show does (F67 in the original app's
-// list). The editor says so when there is none to show.
-function titleHeading(t) {
-  const h = el("h2", { className: "d-title", textContent: t.title, title: "Triple-click to show its session" });
-  h.addEventListener("click", (e) => { if (e.detail === 3) send("show", { id: t.n }); });
-  return h;
-}
-function card(t, opts = {}) {
-  // One of its agents is open in its place (agents.js).
-  const agent = BoardAgents.card(t);
-  if (agent) return agent;
-  const { brief = false, nohead = false, pager = null } = opts, live = renderLiveSet.has(t.id), column = columnOf(t);
-  const sessionId = sessionShort(t), treeInfo = taskTreeInfo(t);
-  const chips = cardChips(t);
-  // A session waiting for an answer says how long it has waited, and work in review how long it has been there.
-  const ageForm = live && column === "running" ? "live" : column === "needs-input" && isRunning(t) && t.attention === "asked" && t.turnedAt ? "wait" : column === "review" ? "review" : "full";
-  const head = el("header", { className: "d-head" },
-    nohead ? null : el("div", { className: "d-top" }, statusPill(column), ageSpan(ageForm === "wait" ? t.statusAt : t.updatedAt, ageForm), pager),
-    !nohead && treeInfo?.parentId ? treeOrigin(treeInfo, true) : null,
-    // Opened by a session under a grant of delegation (0.17.0), beside where its parent is said.
-    openedUnderLine(t),
-    // With its model and 6-char short ID (F143): "Claude Opus 5.5 · abc123".
-    (() => {
-      if (!sessionId) return null;
-      const fmt = typeof BoardCardBadges === "object" && BoardCardBadges.formatSessionLabel
-        ? BoardCardBadges.formatSessionLabel(providerLabel(t), t.provider ? modelName(t) : "", t.sessionId || sessionId)
-        : { text: `${[providerLabel(t), t.provider ? modelName(t) : ""].filter(Boolean).join(" ")} Session ID: ${sessionId}`, title: t.sessionId };
-      return fmt.text ? el("div", { className: "session-label", textContent: fmt.text, title: fmt.title }) : null;
-    })(),
-    nohead ? null : titleHeading(t),
-    el("div", { className: "d-meta" }, agentTag(t, "full"), chips.length ? el("div", { className: "chips" }, ...chips) : null));
-  const node = el("div", { className: "card d", data: { task: t.id, status: column, provider: providerKey(t), ...(treeInfo?.rootId ? { treeRoot: treeInfo.rootId, ...(treeInfo.tone >= 0 ? { treeTone: String(treeInfo.tone) } : {}) } : {}) } },
-    head, statusLineEl(statusLine(t), null));
-  const { main, card, stop } = cardActions(t, true);
-  const acts = el("div", { className: "acts" }, ...main, ...card, el("span", { className: "sp" }), el("span", { className: "acts-end" }, moreButton(t, true), stop));
-  noteVisibleCard(t);
-  // Each part is shown, collapsed or hidden as Controls sets it for this board (cardPart, arrange.js).
-  const promptsSec = cardPart("prompts", cardSection("prompts", el("h3", { textContent: "Prompt" }), promptView(t)), t);
-  const turnsSec = cardPart("prompts", cardSection("turns", el("h3", { textContent: "Prompts and answers" }), turnsView(t)), t);
-  const activitySec = cardPart("activity", cardSection("activity", el("h3", { textContent: "Activity" }), sessionActivity(t), activityView(t)), t);
-  // Everyday leaves the timeline out (see boardControlVisible).
-  const timelineSec = boardControlVisible("timeline") ? cardPart("timeline", cardSection("timeline", null, timelineView(t)), t) : null;
-  const detailsSec = cardPart("details", cardSection("details", el("h3", { textContent: "Details" }), detailsView(t)), t);
-  // Who did what under delegation (0.17.0), closed as Timeline is. No setting hides it.
-  const delegationSec = cardSection("delegation", null, delegationLogView(t));
-  // What a reviewer weighs before Merge or Finish. The shared look can hide it, as the reference board's could.
-  const workSec = boardControl("reviewEvidence", cardPart("work", cardSection("work", el("h3", { textContent: "What changed" }), changesView(t)), t));
-  const checksSec = boardControl("reviewEvidence", cardPart("checks", cardSection("checks", el("h3", { textContent: "Checks" }), checksView(t)), t));
-  const reply = t.reply && !(isRunning(t) && t.attention === "asked") ? el("div", { className: "reply quote", textContent: `↩ ${t.reply}`, title: "The last thing it said" }) : null;
-  // Wave 4 inline badges and sections (zero innerHTML; all gated by safe checks).
-  const det = detailOf(t) || {};
-  const goalData = state.goals?.[t.id] || det.goal || null;
-  const parsedGoal = goalData && typeof BoardGoalBadge === "object" && BoardGoalBadge.parseGoalFact
-    ? BoardGoalBadge.parseGoalFact(goalData)
-    : null;
-  const goalNode = parsedGoal && typeof BoardGoalBadge === "object" && BoardGoalBadge.renderGoalBadge
-    ? cardPart("goal", cardSection("goal", el("h3", { textContent: "Goal" }), BoardGoalBadge.renderGoalBadge(parsedGoal, {
-      controls: true,
-      onAction: (action) => send(action, { id: t.id, objective: parsedGoal.objective }),
-    })), t)
-    : null;
-  const partialNode = isRunning(t) && typeof BoardCardBadges === "object" && BoardCardBadges.renderPartialReply
-    ? BoardCardBadges.renderPartialReply(det.partial_reply)
-    : null;
-  const contextNode = typeof BoardCardBadges === "object" && BoardCardBadges.renderContextWarmth
-    // The context budget is det.context_budget; det.context is only one when it has its shape.
-    ? BoardCardBadges.renderContextWarmth(det.context_budget || (det.context && (typeof det.context.percent === "number" || det.context.tier) ? det.context : null), {
-      onCarryOn: mayCarryOn(t) ? () => openCarryOn(renderTasksById.get(t.id) || t) : undefined,
-    })
-    : null;
-  const activityStripNode = typeof BoardCardBadges === "object" && BoardCardBadges.renderActivityStrip
-    ? (() => {
-      const rendered = BoardCardBadges.renderActivityStrip(det.activity_strip, det.child_lanes, {
-        onOpenTask: (kidId) => openCard(String(kidId)),
-      });
-      return rendered ? cardPart("activityStrip", cardSection("activityStrip", el("h3", { textContent: "Activity strip" }), rendered), t) : null;
-    })()
-    : null;
-  node.append(acts, el("div", { className: "d-body" },
-    goalNode,
-    contextNode,
-    cardSection("now", el("h3", { textContent: "Now" }), nowBlocks(t)),
-    cardPart("subtasks", cardSection("run", el("h3", { textContent: "Agents and subtasks" }), BoardAgents.section(t)), t),
-    activityStripNode,
-    cardSection("reply", el("h3", { textContent: "Latest reply" }), partialNode, reply),
-    cardSection("terminal", el("h3", { textContent: agyLive(t) || codexLive(t) || grokLive(t) ? panelName(t) : "Terminal" }), terminalView(t)),
-    workSec, checksSec, cardPart("todos", cardSection("todos", el("h3", {}, el("span", { textContent: "Its own list" }),
-      handing() && t.openTodos > 0 ? el("span", { className: "muted todo-open", textContent: `${t.openTodos} open`, title: "Left pending or in progress when its last turn ended" }) : null), todoView(t)), t),
-    brief ? null : turnsSec, brief ? null : promptsSec, brief ? null : activitySec, brief ? null : timelineSec, brief ? null : delegationSec, brief ? null : detailsSec,
-    brief && (turnsSec || promptsSec || activitySec || timelineSec || delegationSec || detailsSec) ? withToggle(el("details", { className: "more" },
-      el("summary", { title: "Expand or collapse this card’s full prompt, turn history, activity log, timeline, and technical details." }, icon("right"), el("span", { textContent: "Prompt and details" })), el("div", { className: "d-body" }, turnsSec, promptsSec, activitySec, timelineSec, delegationSec, detailsSec)), briefOpen, t.id) : null));
-  eaCardTools(node, t, acts);
-  return node;
+  if (how !== "hidden" && cardTermOn(t)) { const term = cardTermView(t); return how === "collapsed" ? foldSec("part-fold", "Terminal", "Expand or collapse the live interactive terminal for this running session.", term, partsOpen, `screen:${t.id}`) : term; }
+  const screen = how === "hidden" ? null : el("pre", { cls: "screen", data: { screen: t.id }, attr: { tabindex: "0", "aria-label": `Screen of ${t.title}, read-only` } }), why = cardTermFellBack.get(t.id);
+  return [how === "collapsed" ? foldSec("part-fold", "Screen", "Expand or collapse the read-only screen capture of this running session.", screen, partsOpen, `screen:${t.id}`) : screen, why && mutedP(why), typeInView(t)];
 }
 
-// ---- Model menus -----------------------------------------------------------------------------
-// With a 0.5.0 command, each agent's models as its own program listed them (`entomatica models`),
-// by name, with the id each runs (the idea of F88 and F123 in the original app's list; written here
-// for this board). An agent always has a menu, never a bare text box: the text box stays what the
-// form sends, the menu writes into it, and "Custom model ID…" shows it for a name the list does not
-// have. A form that shows an agent says so to the editor (`modelsWanted`), which asks that agent's
-// own program for its list when none is kept or the one kept is a day old (Robert, 2026-12-24). The
-// line under the menu says so while it runs, and Refresh asks again. No prompt is sent and no model
-// is called. Until Claude's list is there, its four standard names are offered. The effort menu
-// offers the efforts the model picked names, else all that its agent takes, in the agent's words
-// (agent-settings.js). With nothing chosen, the menus go to the model the agent starts on and that
-// model's own effort, and say which they are. In Edit, a task that has none keeps none until you
-// choose (`unset`: { model, effort }). Where the command has its own choice for an empty model,
-// `ownDefault` says which: { label, tip, is(choice) } (refine.js); the box then stays empty.
-const OTHER_MODEL = "\u0001other";
-const SYNC_MODELS = "\u0001sync";
-const FALLBACK_MODEL_CHOICES = {
-  claude: [["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"], ["fable", "Fable"]]
-    .map(([value, label]) => ({ value, id: value, label, efforts: ["low", "medium", "high", "xhigh", "max"] })),
-};
-const liveModelMenus = new Set();
+const typeDrafts = new Map(), typeSent = new Map(), TYPE_KEYS = [["Enter", "enter", "Press Enter in the session"], ["Esc", "esc", "Press Escape in the session"], ["Up", "up", "Press the up arrow in the session"], ["Down", "down", "Press the down arrow in the session"], ["Tab", "tab", "Press Tab in the session"], ["Ctrl+C", "ctrl-c", "Press Ctrl+C in the session. Most programs stop what they are doing."]];
+let typeAsk = 0;
+function typeInView(t, lineOnly = false) {
+  const id = t.id, box = el("input", {
+    type: "text", cls: "type-line", value: typeDrafts.get(id) || "", maxLength: 4000, placeholder: lineOnly ? "Write a message, then press Enter" : "Type a line, then press Enter",
+    title: lineOnly ? "Type a follow-up message and press Enter to send it to this running panel conversation." : "Type a line and press Enter to send it directly into this running terminal session.",
+    ariaLabel: lineOnly ? `Send a message to the conversation of ${t.title}` : `Type into the live session of ${t.title}`, data: { focusKey: `type:${id}` }, attr: { autocomplete: "off", spellcheck: "false" },
+    on: { input: () => { if (box.value) typeDrafts.set(id, box.value); else typeDrafts.delete(id); }, keydown: (e) => { if (e.key !== "Enter" || e.isComposing || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || !box.value.trim()) return; e.preventDefault(); const text = box.value; typeAsk += 1; typeSent.set(typeAsk, { id, text }); typeDrafts.delete(id); box.value = ""; send("typeIn", { id: t.n, text, ask: typeAsk }); } },
+  });
+  const keys = lineOnly ? [] : TYPE_KEYS.map(([l, key, title]) => Object.assign(button(l, (e) => { e.stopPropagation(); send("typeIn", { id: t.n, key }); }, title, "b-sec"), { dataset: { focusKey: `typekey:${id}:${key}` } }));
+  const note = !lineOnly ? "This types into the live session, as if you typed in its terminal. Enter sends the line, and each key is pressed at once. Show opens the terminal itself."
+    : t.provider === "codex" || t.provider === "grok" ? `Enter sends the line to its conversation in ${panelName(t)} as your own message, through the window that opened it, once no turn is running. Open panel shows the conversation.` : "Enter sends the line to its conversation in Antigravity’s panel as your own message, from the window that opened it. Open panel shows the conversation.";
+  return el("div", { cls: "type-in", role: "group", ariaLabel: `${lineOnly ? "Send to" : "Type into"} ${t.title}` }, box, el("div", { cls: "type-keys" }, dictateButton(`type:${t.n}`, "b-sec"), keys), mutedP(note));
+}
+function typedAnswer(ask, ok) {
+  const sent = typeSent.get(ask); typeSent.delete(ask);
+  if (ok || !sent || typeDrafts.get(sent.id)) return;
+  typeDrafts.set(sent.id, sent.text); for (const box of document.querySelectorAll(`input[data-focus-key="type:${cssEsc(sent.id)}"]`)) if (!box.value) box.value = sent.text;
+}
+const promptView = (t) => t.prompt ? foldSec("prompts", t.prompt.split("\n")[0], "Show the full prompt", el("div", { cls: "prompt-list" }, el("div", { cls: "prompt", text: t.prompt })), openPrompts, t.id) : null;
+const activityView = (t) => { const all = t.timeline || []; return all.length ? [el("div", { cls: "timeline" }, (showAll.has(t.id) ? all : all.slice(-8)).slice().reverse().map((e) => el("div", { text: `${clock(e.t)}  ${e.text}${e.n > 1 ? `  ×${e.n}` : ""}`, title: e.tip ? `${e.tip}\n${stamp(e.t)}` : stamp(e.t) }))), moreLink(showAll, t.id, all.length, 8, "Switch between the latest 8 activity events and the full log.")] : null; };
+const openTimelines = new Set();
+const timelineView = (t) => { const rows = (handing() && Array.isArray(detailOf(t)?.timeline) ? detailOf(t).timeline : []).filter((x) => typeof x?.text === "string" && x.text.trim()); return rows.length ? foldSec("timeline-sec", `Timeline (${rows.length})`, "What its sessions did, newest last", el("div", { cls: "timeline", role: "list", ariaLabel: "Timeline, newest last" }, rows.map((x) => el("div", { role: "listitem", text: `${typeof x.time === "string" && x.time ? x.time : Number.isFinite(x.at) ? clock(x.at * 1000) : ""}  ${x.text.trim()}`, title: Number.isFinite(x.at) ? stamp(x.at * 1000) : "" }))), openTimelines, t.id) : null; };
+function detailsView(t) {
+  const ran = detailOf(t)?.ran, ranId = typeof ran?.id === "string" ? ran.id.trim() : "", moved = taskUsageLine(t);
+  const facts = [["Task", `#${t.id}`], ["Opens in", t.provider || t.place !== "terminal" ? placeWords(t) : "A terminal, with the program you pick"], ["Works in", t.isolated ? `${t.worktree} on branch ${t.branch}` : "The project folder"],
+    t.provider && ["Agent", [providerLabel(t), t.model, t.effort && `${effortName(t.provider, t.effort)} effort`].filter(Boolean).join(" · ")], t.provider && ranId && ranId !== t.model && ran.name === t.model && ["Started as", ranId],
+    t.account ? ["Account", t.account] : moved && ["Account", "This computer’s sign-in"], moved && ["Account usage", moved.text, moved.title], t.permission && ["Permissions", permissionName(t.provider, t.permission)],
+    delegationFacts(t), backgroundFacts(t), t.sessionId && ["Conversation", t.sessionId], t.attempt > 1 && ["Attempt", String(t.attempt)], t.pid && ["Process", String(t.pid)], t.exitCode != null && ["Exit code", String(t.exitCode)],
+    ["Created", stamp(t.createdAt)], ["Changed", stamp(t.updatedAt)]].filter(Boolean);
+  return [el("dl", { cls: "facts" }, facts.flatMap(([k, v, title]) => [el("dt", { text: k }), el("dd", { ...(title ? { title } : {}), ...(typeof v === "string" ? { text: v } : {}) }, typeof v === "string" ? null : v)])),
+    typeof ran?.note === "string" && ran.note.trim() && mutedP(ran.note.trim(), { cls: "muted ran-note" })];
+}
+
+function card(t, opts = {}) {
+  const agent = BoardAgents.card(t); if (agent) return agent;
+  const { brief = false, nohead = false, pager = null } = opts, live = renderLiveSet.has(t.id), column = columnOf(t), sid = sessionShort(t), tree = taskTreeInfo(t), chips = cardChips(t);
+  const ageForm = live && column === "running" ? "live" : column === "needs-input" && isRunning(t) && t.attention === "asked" && t.turnedAt ? "wait" : column === "review" ? "review" : "full";
+  const fmt = sid && (typeof BoardCardBadges === "object" && BoardCardBadges.formatSessionLabel ? BoardCardBadges.formatSessionLabel(providerLabel(t), t.provider ? modelName(t) : "", t.sessionId || sid) : { text: `${[providerLabel(t), t.provider ? modelName(t) : ""].filter(Boolean).join(" ")} Session ID: ${sid}`, title: t.sessionId });
+  const head = el("header", { cls: "d-head" }, !nohead && el("div", { cls: "d-top" }, statusPill(column), ageSpan(ageForm === "wait" ? t.statusAt : t.updatedAt, ageForm), pager),
+    !nohead && tree?.parentId && treeOrigin(tree, true), openedUnderLine(t), fmt?.text && el("div", { cls: "session-label", text: fmt.text, title: fmt.title }),
+    !nohead && el("h2", { cls: "d-title", text: t.title, title: "Triple-click to show its session", on: { click: (e) => { if (e.detail === 3) send("show", { id: t.n }); } } }),
+    el("div", { cls: "d-meta" }, agentTag(t, "full"), chips.length && el("div", { cls: "chips" }, chips)));
+  const node = el("div", { cls: "card d", data: { task: t.id, status: column, provider: providerKey(t), ...(tree?.rootId ? { treeRoot: tree.rootId, ...(tree.tone >= 0 ? { treeTone: String(tree.tone) } : {}) } : {}) } }, head, statusLineEl(statusLine(t), null));
+  const { main, card: cardBtns, stop } = cardActions(t, true), acts = el("div", { cls: "acts" }, main, cardBtns, el("span", { cls: "sp" }), el("span", { cls: "acts-end" }, moreButton(t, true), stop));
+  noteVisibleCard(t);
+  const det = detailOf(t) || {}, goalData = state.goals?.[t.id] || det.goal || null, B = typeof BoardCardBadges === "object" ? BoardCardBadges : null;
+  const sec = (key, title, body, part, ctrl) => { let s = cardSection(key, title ? (typeof title === "string" ? el("h3", { text: title }) : title) : null, body); if (part) s = cardPart(part, s, t); return ctrl ? boardControl(ctrl, s) : s; };
+  const parsedGoal = goalData && typeof BoardGoalBadge === "object" && BoardGoalBadge.parseGoalFact ? BoardGoalBadge.parseGoalFact(goalData) : null;
+  const goalNode = parsedGoal && BoardGoalBadge.renderGoalBadge && sec("goal", "Goal", BoardGoalBadge.renderGoalBadge(parsedGoal, { controls: true, onAction: (action) => send(action, { id: t.id, objective: parsedGoal.objective }) }), "goal");
+  const contextNode = B?.renderContextWarmth ? B.renderContextWarmth(det.context_budget || (det.context && (typeof det.context.percent === "number" || det.context.tier) ? det.context : null), { onCarryOn: mayCarryOn(t) ? () => openCarryOn(renderTasksById.get(t.id) || t) : undefined }) : null;
+  const strip = B?.renderActivityStrip?.(det.activity_strip, det.child_lanes, { onOpenTask: (kidId) => openCard(String(kidId)) });
+  const reply = t.reply && !(isRunning(t) && t.attention === "asked") && el("div", { cls: "reply quote", text: `↩ ${t.reply}`, title: "The last thing it said" });
+  const extra = [sec("turns", "Prompts and answers", turnsView(t), "prompts"), sec("prompts", "Prompt", promptView(t), "prompts"), sec("activity", "Activity", [sessionActivity(t), activityView(t)], "activity"), boardControlVisible("timeline") && sec("timeline", null, timelineView(t), "timeline"), sec("delegation", null, delegationLogView(t)), sec("details", "Details", detailsView(t), "details")];
+  node.append(acts, el("div", { cls: "d-body" }, goalNode, contextNode, sec("now", "Now", nowBlocks(t)), sec("run", "Agents and subtasks", BoardAgents.section(t), "subtasks"),
+    strip && sec("activityStrip", "Activity strip", strip, "activityStrip"), sec("reply", "Latest reply", [isRunning(t) && B?.renderPartialReply?.(det.partial_reply), reply]),
+    sec("terminal", agyLive(t) || codexLive(t) || grokLive(t) ? panelName(t) : "Terminal", terminalView(t)), sec("work", "What changed", changesView(t), "work", "reviewEvidence"), sec("checks", "Checks", checksView(t), "checks", "reviewEvidence"),
+    sec("todos", el("h3", {}, el("span", { text: "Its own list" }), handing() && t.openTodos > 0 && el("span", { cls: "muted todo-open", text: `${t.openTodos} open`, title: "Left pending or in progress when its last turn ended" })), todoView(t), "todos"),
+    !brief && extra, brief && extra.some(Boolean) && withToggle(el("details", { cls: "more" }, el("summary", { title: "Expand or collapse this card’s full prompt, turn history, activity log, timeline, and technical details." }, icon("right"), el("span", { text: "Prompt and details" })), el("div", { cls: "d-body" }, extra)), briefOpen, t.id)));
+  eaCardTools(node, t, acts); return node;
+}
+
+// ---- Model menus --------------------------------------------------------------------------------
+const OTHER_MODEL = "\u0001other", SYNC_MODELS = "\u0001sync", liveModelMenus = new Set();
+const FALLBACK_MODEL_CHOICES = { claude: [["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"], ["fable", "Fable"]].map(([value, label]) => ({ value, id: value, label, efforts: ["low", "medium", "high", "xhigh", "max"] })) };
 const listedModels = (provider) => (handing() && state.models && PROVIDER_NAMES[provider] ? state.models[provider] || { at: 0, choices: [] } : null);
 function modelMenu(providerOf, input, effort, keepEffort = "", { keepFor = "", shown = () => true, ownDefault = null, unset = {} } = {}) {
-  const pick = choose("Model", [], "Choose which AI model this agent uses.");
-  pick.hidden = true;
+  const pick = choose("Model", [], "Choose which AI model this agent uses."); pick.hidden = true;
   const ask = Object.assign(button("", () => send("modelsSync", { provider: providerOf() })), { className: "link" });
   const askAll = Object.assign(button("", () => send("modelsSync", { provider: "all" })), { className: "link" });
-  const note = el("span", {}), asks = el("span", {}, " ", ask, " · ", askAll);
-  const line = el("p", { className: "muted cmp-models", hidden: true }, note, asks);
+  const note = el("span", {}), asks = el("span", {}, " ", ask, " · ", askAll), line = el("p", { className: "muted cmp-models", hidden: true }, note, asks);
   const firstModel = (choices, def) => (def ? choices.find(def.is) : choices.find((c) => c.default) || choices.find((c) => !c.hidden) || choices[0]);
   let other = false, sig = "", wanted = "", lastProvider = "", showing = "";
   function fillEfforts(provider, choices, value, drop, def) {
-    const chosen = choices.find((c) => c.value === value) || (!value ? firstModel(choices, def) : null);
-    // A model listed with no efforts takes none, when its agent lists them for its other models.
-    const says = chosen && choices.some((c) => c.efforts?.length), all = agentRow(provider)?.efforts;
-    const efforts = says ? chosen.efforts || [] : all?.length ? all : Object.keys(EFFORT_NAMES);
-    const named = (e) => effortName(provider, e), was = effort.value;
-    const none = !PROVIDER_NAMES[provider] || (unset.effort && provider === keepFor) ? NOT_SET : efforts.length ? "" : "No effort levels";
-    const items = [...(none ? [["", none]] : []), ...efforts.map((e) => [e, named(e)])];
-    // A task's own effort stays a choice, so that saving it changes nothing it was not asked to.
-    refillSelect(effort, items, { drop, keep: provider === keepFor ? keepEffort : "", name: named });
+    const chosen = choices.find((c) => c.value === value) || (!value ? firstModel(choices, def) : null), all = agentRow(provider)?.efforts;
+    const efforts = chosen && choices.some((c) => c.efforts?.length) ? chosen.efforts || [] : all?.length ? all : Object.keys(EFFORT_NAMES);
+    const named = (e) => effortName(provider, e), was = effort.value, none = !PROVIDER_NAMES[provider] || (unset.effort && provider === keepFor) ? NOT_SET : efforts.length ? "" : "No effort levels";
+    refillSelect(effort, [...(none ? [["", none]] : []), ...efforts.map((e) => [e, named(e)])], { drop, keep: provider === keepFor ? keepEffort : "", name: named });
     if (!effort.value && !none) effort.value = !def && efforts.includes(chosen?.defaultEffort) ? chosen.defaultEffort : !def && efforts.includes("high") ? "high" : efforts[efforts.length - 1];
     if (was && effort.value !== was) effort.dispatchEvent(new Event("change"));
   }
   function sync(drop = false) {
-    const provider = providerOf(), list = listedModels(provider);
-    const want = list && shown() ? provider : "";
+    const provider = providerOf(), list = listedModels(provider), want = list && shown() ? provider : "";
     if (want !== wanted) { wanted = want; if (want) send("modelsWanted", { provider: want }); }
     if (provider !== lastProvider) { lastProvider = provider; other = false; }
-    const name = PROVIDER_NAMES[provider], def = name && ownDefault ? ownDefault() : null;
-    const asked = state.modelAsks || [], asking = asked.includes(provider), failed = state.modelFails?.[provider] || "";
-    const synced = list ? list.choices.filter((c) => c && typeof c.value === "string") : [];
-    const choices = synced.length ? synced : FALLBACK_MODEL_CHOICES[provider] || [];
-    const asItIs = !!unset.model && provider === keepFor;
+    const name = PROVIDER_NAMES[provider], def = name && ownDefault ? ownDefault() : null, asked = state.modelAsks || [], asking = asked.includes(provider), failed = state.modelFails?.[provider] || "";
+    const synced = list ? list.choices.filter((c) => c && typeof c.value === "string") : [], choices = synced.length ? synced : FALLBACK_MODEL_CHOICES[provider] || [], asItIs = !!unset.model && provider === keepFor;
     if (name && !def && !other && !asItIs && !input.value.trim() && choices.length) input.value = firstModel(choices).value;
-    const value = input.value.trim();
-    const key = JSON.stringify([provider, list, value, other, effort.value, asked, failed, def ? [def.label, def.tip] : null]);
-    if (key === sig && !drop) return;
-    sig = key;
+    const value = input.value.trim(), key = JSON.stringify([provider, list, value, other, effort.value, asked, failed, def ? [def.label, def.tip] : null]);
+    if (key === sig && !drop) return; sig = key;
     if (!name) { line.hidden = true; pick.hidden = true; input.hidden = false; fillEfforts(provider, [], value, drop, null); return; }
     line.hidden = !list; asks.hidden = asking;
     if (list) {
@@ -1340,491 +646,25 @@ function modelMenu(providerOf, input, effort, keepEffort = "", { keepFor = "", s
       setText(askAll, rest.length ? `Asking ${rest.join(", ")}…` : synced.length ? "Refresh all" : "Fetch all"); askAll.disabled = rest.length > 0;
       askAll.title = "Ask every agent’s own program which models it has (Claude, Codex, Grok, Antigravity), one at a time. Sends no prompt and calls no model.";
     }
-    const matched = choices.find((c) => c.value === value) || choices.find((c) => c.id === value);
-    const chosen = matched ? matched.value : value, kept = value && !matched && !other;
-    const own = !value && def ? firstModel(choices, def) : null;
+    const matched = choices.find((c) => c.value === value) || choices.find((c) => c.id === value), chosen = matched ? matched.value : value, kept = value && !matched && !other, own = !value && def ? firstModel(choices, def) : null;
     fillSelect(pick, [...(asItIs ? [["", NOT_SET]] : !value && !own && !other ? [["", def ? def.label : "Model · not listed yet", false, def ? def.tip : `${name} has not listed its models yet`]] : []),
-      ...choices.map((c) => [c.value, c.label + (c.hidden ? " · hidden" : ""), false, `Runs ${c.id || c.value}`]),
-      ...(kept ? [[value, `${value} · custom`, false, "Not in the fetched list. Passed to the agent as entered."]] : []),
-      ...(list && !asking ? [[SYNC_MODELS, synced.length ? "↻ Refresh models" : `↻ Fetch ${name} models`, false, `Ask ${name}’s own program which models it has (sends no prompt, calls no model)`]] : []),
-      [OTHER_MODEL, "Custom model ID…", false, "Type a model ID that is not in this list"]]);
-    pick.value = showing = other ? OTHER_MODEL : own ? own.value : chosen;
-    pick.hidden = false; input.hidden = !other;
+      ...choices.map((c) => [c.value, c.label + (c.hidden ? " · hidden" : ""), false, `Runs ${c.id || c.value}`]), ...(kept ? [[value, `${value} · custom`, false, "Not in the fetched list. Passed to the agent as entered."]] : []),
+      ...(list && !asking ? [[SYNC_MODELS, synced.length ? "↻ Refresh models" : `↻ Fetch ${name} models`, false, `Ask ${name}’s own program which models it has (sends no prompt, calls no model)`]] : []), [OTHER_MODEL, "Custom model ID…", false, "Type a model ID that is not in this list"]]);
+    pick.value = showing = other ? OTHER_MODEL : own ? own.value : chosen; pick.hidden = false; input.hidden = !other;
     fillEfforts(provider, choices, chosen, drop, def);
   }
-  pick.addEventListener("change", () => {
-    if (pick.value === SYNC_MODELS) { pick.value = showing; send("modelsSync", { provider: providerOf() }); return; }
-    other = pick.value === OTHER_MODEL;
-    if (!other) input.value = pick.value;
-    sync(!other);
-    input.dispatchEvent(new Event("input"));
-    if (other) input.focus();
-  });
+  pick.addEventListener("change", () => { if (pick.value === SYNC_MODELS) { pick.value = showing; send("modelsSync", { provider: providerOf() }); return; } other = pick.value === OTHER_MODEL; if (!other) input.value = pick.value; sync(!other); input.dispatchEvent(new Event("input")); if (other) input.focus(); });
   input.addEventListener("input", () => sync());
-  // Another agent was picked: the last one's model and effort are not its own, so its own come.
-  const agentPicked = (own = {}) => { other = false; input.value = own.model || ""; setSelect(effort, own.effort); sync(true); };
-  return { pick, line, sync: () => sync(), agentPicked };
+  return { pick, line, sync: () => sync(), agentPicked: (own = {}) => { other = false; input.value = own.model || ""; setSelect(effort, own.effort); sync(true); } };
 }
 
-// ---- New task --------------------------------------------------------------------------------
-const draft = savedDrafts.draft || {};
-// Whether this view's form is its own: changed by you since its last add (form-start.js). While it
-// is not, it starts on the board's last task, and follows it when a task is added elsewhere.
-let formOwn = BoardStart.own(savedDrafts.draft), startPick = null, startSig = "";
-let parentId = "";
-// "Show title bar in New task", a switch in Controls kept for the board as ui.title-field (bar.js).
-// Off by default so task naming stays with each provider's default title.
+// ---- New task composer --------------------------------------------------------------------------
+const draft = savedDrafts.draft || {}, MODEL_HINTS = { claude: ["fable", "opus", "sonnet", "haiku"], codex: [], grok: [], antigravity: [] };
+let formOwn = BoardStart.own(savedDrafts.draft), startPick = null, startSig = "", parentId = "", filledTitle = "";
 const showTitleBox = () => boardPref("title-field", false) === true;
-const titleLabel = el("label", { className: "vh", htmlFor: "task-title", textContent: "Task title", hidden: !showTitleBox() });
-const titleBox = el("input", { type: "text", id: "task-title", className: "cmp-title", placeholder: "Title (optional: the prompt’s first line is used)", maxLength: 200, value: draft.title || "", ariaLabel: "Task title", hidden: !showTitleBox() });
-// The title Load handoff put in the box, which counts as nobody's typing while it is unchanged.
-let filledTitle = "";
+const titleLabel = el("label", { cls: "vh", htmlFor: "task-title", text: "Task title", hidden: !showTitleBox() });
+const titleBox = el("input", { type: "text", id: "task-title", cls: "cmp-title", placeholder: "Title (optional: the prompt’s first line is used)", maxLength: 200, value: draft.title || "", ariaLabel: "Task title", hidden: !showTitleBox() });
 const promptBox = el("textarea", { id: "task-prompt", rows: 4, placeholder: "What should it do?", title: "Describe what you want the agent to do. Press Ctrl+Enter to add and start right away, or click Queue task to hold it in Queued.", value: draft.prompt || "", attr: { "aria-describedby": "ea-prompt-hint ea-reason" } });
-const providerBox = choose("Agent", [["", "No agent · a terminal"], ...AGENT_PROVIDERS],
-  "Choose which AI agent runs this task, or pick No agent to open a plain terminal with a program you choose.");
-const modelBox = el("input", { type: "text", className: "cmp-model", placeholder: "Model ID", ariaLabel: "Model", title: "Type a model ID the agent understands.", value: draft.model || "", attr: { list: "task-models" } });
-const modelList = el("datalist", { id: "task-models" });
-const effortBox = choose("Effort", Object.entries(EFFORT_NAMES),
-  "How hard the model thinks before answering. Higher effort gives deeper reasoning but takes longer and uses more quota.");
-const permissionBox = choose("Permissions", ANY_PERMISSIONS,
-  "What the agent may do without asking, in that agent’s own words. Point at a choice to read what it does.");
-// The settings one agent starts on: yours from Controls, else its last task's (form-start.js).
-const providerStart = (provider) => {
-  const s = BoardStart.forProvider(provider, { defaults: boardPref("defaults", null), last: boardPref("last." + provider, null), recent: boardPref("new-task", null) });
-  const kept = boardPref("account." + provider, null);
-  if (!s.account && typeof kept === "string" && !("account" in BoardStart.setFor(boardPref("defaults", null), provider))) s.account = kept;
-  return s;
-};
-const placeBox = choose("Opens in", [["terminal", "This terminal"]],
-  "Where the session opens: This terminal (ends if its tab closes), Terminal that keeps running (survives closing VS Code), or the agent’s own IDE panel.");
-// Under the place, for a Codex task in Codex's panel (0.15.0): what the permission starts it with,
-// and whether Codex's panel in this window is connected, with the way on.
-const codexPlaceNote = el("div", { className: "cmp-limit-note cmp-codex", hidden: true });
-let codexPlaceSig = "";
-function paintCodexPlace(provider) {
-  const shown = provider === "codex" && placeBox.value === "panel" && codexPanels();
-  const sig = shown ? JSON.stringify([permissionBox.value, state.codexPanel]) : "";
-  if (sig === codexPlaceSig) return;
-  codexPlaceSig = sig;
-  codexPlaceNote.hidden = !shown;
-  codexPlaceNote.replaceChildren(...(shown ? [el("p", { className: "muted", textContent: codexPermissionWords(permissionBox.value) }), codexConnectionView()].filter(Boolean) : []));
-}
-// The same for a Grok task in Grok's panel (F131): whether it is connected, with Connect.
-const grokPlaceNote = el("div", { className: "cmp-limit-note cmp-codex cmp-grok", hidden: true });
-let grokPlaceSig = "";
-function paintGrokPlace(provider) {
-  const shown = provider === "grok" && placeBox.value === "panel" && grokPanels();
-  const sig = shown ? String(state.grokPanel) : "";
-  if (sig === grokPlaceSig) return;
-  grokPlaceSig = sig;
-  grokPlaceNote.hidden = !shown;
-  grokPlaceNote.replaceChildren(...(shown ? [el("p", { className: "muted", textContent: "Its conversation runs in Grok’s own panel, through entomatica-grok. You answer its approvals and questions yourself, in Grok’s panel." }), grokConnectionView()].filter(Boolean) : []));
-}
-const accountBox = choose("Account", [["", "This computer’s sign-in"]],
-  "Choose which logged-in account runs this task. Shows remaining allowance and automatically avoids accounts at a usage limit.");
-// The tasks this one waits for, and the commands that check its work. Shown with a command that has them.
-const afterBox = el("input", { type: "text", className: "cmp-after", placeholder: "After · task numbers, such as 3, 5", ariaLabel: "Wait for these tasks", maxLength: 200,
-  title: "Wait to start until these task numbers are marked Done (for example: 3, 5). Leave blank to start right away.", value: draft.after || "" });
-const checksBox = el("textarea", { rows: 2, className: "cmp-checks", placeholder: "Checks · one command a line, run in its folder", ariaLabel: "Checks", value: draft.checks || "",
-  title: "Shell commands (one per line) run in the task’s folder before Finish accepts the work. They run under your own user account." });
-const orderRow = el("div", { className: "cmp-more", hidden: true }, field("", afterBox), field("", checksBox));
-// An on/off choice is a button whose own words say what is chosen (the idea of F100 in the original
-// app's list; written here for this board). It keeps `checked` and says "change", as the checkbox it
-// took the place of did, so the form sends the same.
-function toggleButton(checked, onText, offText, title) {
-  const b = el("button", { type: "button", className: "b b-sec tgl", title });
-  let on = !!checked;
-  const paint = () => { b.textContent = on ? onText : offText; b.setAttribute("aria-pressed", String(on)); };
-  Object.defineProperty(b, "checked", { get: () => on, set: (value) => { on = !!value; paint(); } });
-  b.addEventListener("click", () => { on = !on; paint(); b.dispatchEvent(new Event("change")); });
-  paint();
-  return b;
-}
-const worktreeBox = toggleButton(!!draft.worktree, "Own worktree", "In the project’s folder",
-  "Own worktree: creates an isolated Git branch and folder so this task won’t disturb your main workspace. In the project’s folder: edits your current workspace directly. Click to switch.");
-// With a 0.9.0 command and Own worktree: how often uncommitted work in the worktree is committed,
-// merged with main, and fast-forwarded into the main folder while the task keeps running.
-const SYNC_TO_MAIN_TIP = "Automatically commits uncommitted work in this task’s worktree, merges main into its branch, and fast-forwards your main project folder every few turns while the task keeps running. Never pushes, never stops the task, and leaves its worktree in place.";
-const deliverBox = choose("Sync to main", DELIVER_TURNS.map(([n, w]) => [String(n), w]), SYNC_TO_MAIN_TIP);
-const deliverField = el("label", { className: "cmp-dlv", hidden: true, title: SYNC_TO_MAIN_TIP }, el("span", { textContent: "Sync to main" }), deliverBox);
-let deliverTouched = false, deliverKey = "";
-deliverBox.addEventListener("change", () => { deliverTouched = true; });
-const modelPicker = modelMenu(() => providerBox.value, modelBox, effortBox, "", { shown: () => !!boardUi.compose });
-const permissionPicker = permissionMenu(() => providerBox.value, () => placeBox.value, permissionBox);
-liveModelMenus.add(modelPicker).add(permissionPicker);
-const MODEL_HINTS = { claude: ["fable", "opus", "sonnet", "haiku"], codex: [], grok: [], antigravity: [] };
-providerBox.value = PROVIDER_NAMES[draft.provider] ? draft.provider : "";
-setSelect(effortBox, draft.effort);
-setSelect(permissionBox, draft.permission);
-const subtaskName = el("span", {});
-const detachSubtaskBtn = iconButton("Not a subtask", "x", () => { parentId = ""; syncComposer(); });
-detachSubtaskBtn.title = "Detach from the parent task and create this as a standalone top-level task instead.";
-const subtaskOf = el("div", { className: "cmp-sub", hidden: true }, icon("branch"), subtaskName, detachSubtaskBtn);
-const eaRun = el("div", { className: "ea-run", id: "ea-run" });
-const eaReason = el("p", { className: "ea-reason", id: "ea-reason", role: "status" });
-const taskButton = button("Add task", () => submitTask(true), "Adds this task and starts it right away in the chosen place (Ctrl+Enter). If all slots are full or it waits on another task, it stays in Queued.", "b-pri");
-// Every button that makes a task shares one look: the primary one, with a golden edge (F190).
-taskButton.classList.add("task-btn");
-taskButton.setAttribute("aria-describedby", "ea-run ea-reason");
-const queueButton = button("Queue task", () => submitTask(false), "Adds this task to Queued without starting it, so you can review, edit, or start it later.", "queue-task-btn");
-queueButton.setAttribute("aria-describedby", "ea-run ea-reason");
-// With a 0.6.0 command: how much the chosen sign-in has used, and a note when it is at a limit
-// (accounts.js). A pick the person makes is remembered for its provider.
-const [accountRoom, accountNote] = signInHintEls();
-const accountField = field("", accountBox, accountRoom, accountNote);
-// Start from: a handoff doc's text, or a done task named by its title and a command (F101, F226).
-// The editor shows the list and sends back only the words that go in. Nothing is added or started.
-const loadButton = boardControl("loadHandoff", button("Load handoff…", () => send("loadHandoff"),
-  "Pick a handoff doc from docs/handoffs/ and put its text in the prompt box. Nothing starts."));
-const previousButton = boardControl("previousTask", button("Previous task…", () => askPreviousTask(), "Name a done task by its title. You can also type @task followed by a space."));
-// F72 / F116: a plan from .entomatica/plans, previewed with its variables before you approve and
-// queue it (plan-setup.js), with a 0.22.0 command. Nothing runs until you press Run there.
-const planButton = button("Run a plan…", () => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.open) BoardPlanSetup.open(); },
-  "Pick a plan, fill in its variables and preview its tasks. Nothing is queued until you approve and press Run.");
-const plansShown = () => commandAtLeast("0.22.0") && typeof BoardPlanSetup === "object" && !!BoardPlanSetup.open;
-const startFrom = el("div", { className: "cmp-tpl cmp-from", hidden: true }, el("span", { textContent: "Start from" }), loadButton, previousButton, planButton);
-// Dictate: what you say goes in a box where its caret was, written by a speech program the editor
-// runs on this computer. The microphone is on only after a press of Dictate, which is Stop while it
-// records. The editor sends the words to this page only, named by the box that asked, and words for a
-// box that has gone are dropped. Nothing is kept. Adapted from the original app's mic button and its
-// dictated text (media/board/form.js: the mic button, paintMic and Add task's
-// dictateCancel; media/board.js: the dictating and dictated
-// messages; r-spring/entomatical development/entomatica at 1a7e7f0, GNU GPL v3). Changed: the words go
-// where the caret was, not at the end; each box asks by its name; a held session's type box has one.
-let dictationNow = { state: "", target: "", elsewhere: false }; // this window's recording, as the editor says
-let dictating = null; // { target, before, at }: where this page's words go
-function dictationBox(target) {
-  if (target === "prompt") return boardUi.compose && promptBox.isConnected ? promptBox : null;
-  if (target === "setup") return BoardSpeechSetup.box();
-  const m = /^type:(\d+)$/.exec(target);
-  return m ? document.querySelector(`input.type-line[data-focus-key="type:${m[1]}"]`) : null;
-}
-function dictateButton(target, kind) {
-  const b = button("Dictate", (e) => { e.stopPropagation(); pressDictate(target); }, "", kind, "mic");
-  b.classList.add("dictate-btn");
-  b.dataset.dictate = target;
-  paintDictateButton(b);
-  return b;
-}
-function paintDictateButton(b) {
-  const now = dictationNow, mine = !!now.state && now.target === b.dataset.dictate, busy = !!now.state && !mine;
-  const [iconName, text, title] = !mine
-    ? ["mic", "Dictate", busy ? "A recording is running for another box. Stop it first." : "Speak, and your words go in this box where the caret is. A speech program on this computer writes them."]
-    : now.state === "recording" ? ["stop", "Stop", "Stop and put your words here"]
-    : now.state === "starting" ? ["mic", "Starting\u2026", "Starting the microphone\u2026"]
-    : ["spin", "Finishing\u2026", "Finishing dictation\u2026"];
-  const off = busy || (mine && now.state !== "recording"), key = [iconName, text, title, off].join("|");
-  if (b.dataset.paint === key) return;
-  b.dataset.paint = key;
-  b.replaceChildren(icon(iconName), text);
-  b.title = title;
-  b.disabled = off;
-  b.setAttribute("aria-pressed", mine && now.state === "recording" ? "true" : "false");
-}
-const paintDictateButtons = () => document.querySelectorAll("button[data-dictate]").forEach(paintDictateButton);
-function pressDictate(target) {
-  const now = dictationNow;
-  if (now.state) {
-    if (now.state === "recording" && now.target === target) send("dictate", { target });
-    return;
-  }
-  const box = dictationBox(target);
-  if (!box) return;
-  const at = typeof box.selectionEnd === "number" ? box.selectionEnd : box.value.length;
-  dictating = { target, before: box.value, at };
-  // Pressed once: it cannot be pressed again until the editor says where it stands.
-  dictationNow = { state: "starting", target, elsewhere: false };
-  paintDictateButtons();
-  send("dictate", { target });
-}
-function dictationWords(m) {
-  const d = dictating;
-  if (!d || m.target !== d.target || typeof m.text !== "string" || !m.text.trim()) return;
-  dictating = null;
-  const box = dictationBox(d.target);
-  if (!box) { announce("The box you dictated into has gone, so the words were dropped."); return; }
-  // Typed in meanwhile: the words go at the end of what is there now.
-  if (box.value !== d.before) { d.before = box.value; d.at = box.value.length; }
-  const head = d.before.slice(0, d.at), tail = d.before.slice(d.at), words = m.text.trim();
-  const lead = head && !/\s$/.test(head) ? " " : "", trail = tail && !/^\s/.test(tail) ? " " : "";
-  box.value = head + lead + words + trail + tail;
-  const caret = head.length + lead.length + words.length;
-  box.focus();
-  box.setSelectionRange(caret, caret);
-  if (d.target === "prompt") settlePrompt(); else box.dispatchEvent(new Event("input"));
-  announce("Your words are in the box.");
-}
-// Where this window's recording stands.
-function dictationState(m) {
-  dictationNow = { state: typeof m.state === "string" ? m.state : "", target: typeof m.target === "string" ? m.target : "", elsewhere: m.elsewhere === true };
-  if (!dictationNow.state) dictating = null;
-  paintDictateButtons();
-}
-// The box is sent or closed while it records: the recording is cancelled.
-function dropDictation(target) {
-  if (!dictating || dictating.target !== target) return;
-  dictating = null;
-  send("dictateCancel");
-}
-const promptDictate = dictateButton("prompt", "");
-
-// Attach: the editor's file dialog, and one line for each file picked (the file half of F127 in the
-// original app's list; written here for this board). Nothing is copied, and no image is pasted.
-const attachButton = button("Attach…", () => send("attach"), "Pick files. Each file’s path goes in the prompt on a line of its own, for the session to open. Nothing is copied.", "", "file");
-// F127: an image or file pasted into the prompt box (with no text beside it on the clipboard) is
-// sent to the editor, which keeps it under .entomatica/attachments and sends its path back, to go
-// in at the caret (attachPasted). Over 20 MB is not sent. Text pastes stay ordinary pastes.
-if (typeof BoardDrafts === "object" && BoardDrafts.wirePasteAttachment) {
-  BoardDrafts.wirePasteAttachment(promptBox, { target: "new", send });
-}
-// The paths the editor wrote for a paste, each on its own line at the box's caret.
-function attachPasted(target, paths) {
-  if (target !== "new" || typeof BoardDrafts !== "object") return;
-  const text = BoardDrafts.formatAttachmentLines(paths);
-  if (!text) return;
-  if (!boardUi.compose) openComposer();
-  const { value, caret } = BoardDrafts.insertAttachedAtCaret(promptBox.value, promptBox.selectionEnd, text);
-  promptBox.value = value;
-  promptBox.focus(); promptBox.setSelectionRange(caret, caret); settlePrompt();
-  const n = text.split("\n").length;
-  announce(n === 1 ? "Attached a pasted file to the prompt." : `Attached ${n} pasted files to the prompt.`);
-}
-const noAgentNote = el("p", { className: "muted", hidden: true, textContent: "With no agent, the prompt is not kept: the task opens a terminal with the program you pick. Choose an agent to keep it." });
-
-// Saved prompts: one button for each that is on, under the prompt box. The words in the box are its
-// subject; with none the editor asks for one. The command writes the prompt; only its text and the
-// names of the parts it added come back. Nothing is added or started. Adapted from the original
-// app's Prompts row, its Undo and the note under it (media/board/compose.js:
-// syncPromptButtons, requestPrompt, applyBuiltPrompt, undoBuiltPrompt and paintPromptNote;
-// r-spring/entomatical development/entomatica at 1a7e7f0, GNU GPL v3). Changed: the command builds
-// the prompt, so there is no model check and no part to take out; a part found by matching words is
-// said to be so; Save as prompt and Manage are asked in the editor.
-const promptUndo = button("Undo", () => undoBuiltPrompt(), "Put back what was in the box before the prompt was written");
-promptUndo.hidden = true;
-// F229: the draft in the other view (the sidebar or the board in a tab), copied here only on a click
-// of Copy sidebar draft / Copy editor draft in an empty, idle form (drafts.js). The other view's
-// draft stays where it is; typing or changing a setting while it is asked for cancels the copy.
-const peerCopy = button("Copy sidebar draft", () => { if (peerSync) peerSync.requestCopy(); }, "", "b-sec");
-const peerNote = el("span", { className: "muted", role: "status" });
-const peerRow = el("div", { className: "cmp-tpl cmp-peer", hidden: true }, peerCopy, peerNote);
-const composerDraft = () => ({ title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value,
-  place: placeBox.value, account: accountBox.value, after: afterBox.value, checks: checksBox.value, parentId, worktree: worktreeBox.checked, own: formOwn });
-const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftSync ? BoardDrafts.createPeerDraftSync({
-  send,
-  // Idle: no prompt being written, refined or dictated into the box.
-  isIdle: () => !promptAsk && !(dictating && dictating.target === "prompt"),
-  getDraft: composerDraft,
-  // Only an agent this form offers, and with it a place it offers, can be copied in.
-  controlsCompatible: (d) => !d.provider || !!PROVIDER_NAMES[d.provider],
-  applyDraft: (d) => {
-    if (!boardUi.compose) openComposer();
-    titleBox.value = d.title; promptBox.value = d.prompt;
-    providerBox.value = PROVIDER_NAMES[d.provider] ? d.provider : "";
-    modelBox.value = d.model; setSelect(effortBox, d.effort);
-    setSelect(permissionBox, d.permission);
-    draft.place = d.place; draft.account = d.account; placeBox.value = d.place; accountBox.value = d.account;
-    afterBox.value = d.after; checksBox.value = d.checks; worktreeBox.checked = d.worktree;
-    parentId = d.parentId && renderTasksById.has(d.parentId) ? d.parentId : "";
-    // The places and sign-ins are offered again for its agent before its own are chosen.
-    composerSig = ""; composerFor = null; formOwn = true; startPick = null;
-    syncComposer(); rememberDraft(); settlePrompt();
-    promptBox.focus();
-  },
-  onUpdate: (ui) => {
-    peerRow.hidden = ui.buttonHidden && !ui.notice;
-    peerCopy.hidden = ui.buttonHidden;
-    setText(peerCopy, ui.buttonLabel); peerCopy.title = ui.buttonTooltip; peerCopy.disabled = ui.buttonDisabled;
-    setText(peerNote, ui.notice || "");
-  },
-}) : null;
-// What another view said about its draft, relayed by the editor (board.js).
-function peerDraftReceive(m) { if (peerSync) peerSync.handleMessage(m); }
-const promptRow = el("div", { className: "cmp-tpl cmp-prompts", role: "group", ariaLabel: "Prompts", hidden: true });
-const promptNote = el("div", { className: "cmp-tpl cmp-built", role: "status", hidden: true });
-let promptAsk = null, builtPrompt = null, promptRowKey = "";
-function promptTip(p) {
-  if (typeof p.description === "string" && p.description.trim()) return p.description.trim();
-  const first = typeof p.prompt === "string" ? p.prompt.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || "" : "";
-  return first.length > 140 ? first.slice(0, 139).trimEnd() + "…" : first;
-}
-function syncPromptRow() {
-  const shown = handing() && Array.isArray(state.prompts), on = shown ? state.prompts.filter((p) => p.enabled) : [];
-  const manage = shown && state.prompts.length > 0 && boardControlVisible("promptManage");
-  const key = JSON.stringify([shown, on.map((p) => [p.id, p.name, promptTip(p)]), manage]);
-  if (key !== promptRowKey) {
-    promptRowKey = key;
-    promptRow.hidden = !shown;
-    promptRow.replaceChildren(...(shown ? [el("span", { textContent: "Prompts" }), ...on.map((p) => button(p.name, () => requestPrompt(p), promptTip(p))),
-      button("Save as prompt…", () => send("promptSave", { text: promptBox.value }),
-        "Save the words in the prompt box as a prompt with a button of its own. Write {{subject}} where the subject goes: the words in the box when you press its button."),
-      manage ? button("Manage…", () => send("promptManage"), "Switch saved prompts on or off, or delete one. You confirm a delete first.") : "", promptUndo] : []));
-  }
-  paintPromptNote();
-}
-function requestPrompt(p) {
-  // A second press while a written prompt stands uses the same subject, and Undo still goes back to the first words.
-  const standing = builtPrompt && promptBox.value === builtPrompt.text, previous = standing ? builtPrompt.previous : promptBox.value;
-  promptAsk = { requestId: `b${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, value: promptBox.value, previous };
-  send("promptBuild", { prompt: p.id, requestId: promptAsk.requestId, subject: previous.trim() });
-}
-function promptBuilt(m) {
-  const ask = promptAsk;
-  if (!ask || ask.requestId !== m.requestId) return;
-  promptAsk = null;
-  if (typeof m.text !== "string" || !m.text.trim()) return;
-  if (promptBox.value !== ask.value) { announce("The prompt box changed while the prompt was written, so it was left as it is."); return; }
-  const parts = (Array.isArray(m.parts) ? m.parts : []).filter((p) => p && typeof p.label === "string").map((p) => ({ label: p.label, guess: !!p.guess }));
-  builtPrompt = { previous: ask.previous, text: m.text.replace(/\s+$/, ""), name: typeof m.name === "string" ? m.name : "Saved", parts };
-  if (!boardUi.compose) openComposer();
-  promptBox.value = builtPrompt.text;
-  // The box keeps its own line endings, so what it holds now is the prompt as written.
-  builtPrompt.text = promptBox.value;
-  promptBox.setSelectionRange(0, 0); promptBox.scrollTop = 0;
-  promptBox.focus(); settlePrompt();
-  announce(`${builtPrompt.name} prompt written in the box. Nothing was added or started.`);
-}
-function undoBuiltPrompt() {
-  const b = builtPrompt;
-  if (!b) return;
-  builtPrompt = null;
-  promptBox.value = b.previous;
-  promptBox.focus(); settlePrompt();
-  announce("Put back what was in the box.");
-}
-// Under the row: the parts the command added. Gone once the box no longer holds the prompt as written.
-function paintPromptNote() {
-  if (builtPrompt && promptBox.value !== builtPrompt.text) builtPrompt = null;
-  promptUndo.hidden = !builtPrompt;
-  const b = builtPrompt, key = b ? JSON.stringify([b.name, b.parts]) : "";
-  if (promptNote.dataset.key === key) return;
-  promptNote.dataset.key = key; promptNote.hidden = !b;
-  if (!b) { promptNote.replaceChildren(); return; }
-  const guessed = b.parts.filter((p) => p.guess).length;
-  promptNote.replaceChildren(
-    el("span", { textContent: b.parts.length ? `${b.name} prompt written from your words, with:` : `${b.name} prompt written from your words. Nothing else was added.` }),
-    ...b.parts.map((p) => chipEl(p.guess ? `${p.label} · found by words` : p.label, p.guess ? "warn" : "", p.guess ? "Found by matching words. It may not bear on this." : "Named in your words")),
-    ...(guessed ? [el("span", { textContent: guessed === b.parts.length ? "These were found by matching words and may not bear on it." : "Those marked were found by matching words and may not bear on it." })] : []));
-}
-promptBox.addEventListener("input", paintPromptNote);
-// A draft this view kept from before is offered to the other view at once (F229).
-if (peerSync) peerSync.syncOffer();
-
-// Under the title, while it and the prompt are typed: the open tasks this one looks like, at most
-// three, by the rule the command uses when a task is added (alike.js, from src/alike.rs). Only said:
-// it blocks nothing, and it goes when the words no longer match (F205).
-const alikeLine = el("div", { className: "cmp-alike muted", hidden: true, role: "status", attr: { "aria-live": "polite" } });
-let alikeKey = "";
-function paintAlike() {
-  // Read only while the form is open: the board is drawn again far more often than a key is pressed.
-  if (!boardUi.compose) return;
-  const prompt = promptBox.value.trim(), provider = providerBox.value;
-  // The title Add task would send (submitTask), and the prompt only with an agent.
-  const first = prompt.split("\n").find((line) => line.trim() && !/^<!--.*-->$/.test(line.trim())) || "";
-  const title = ((showTitleBox() ? titleBox.value.trim() : "") || first).replace(/\s+/g, " ").slice(0, 120).trim();
-  const tasks = state.tasks || [];
-  const hits = title || prompt ? BoardAlike.overlap(title, provider ? prompt : "", tasks, parentId) : [];
-  const key = JSON.stringify(hits.map((h) => [h.t.n, h.t.title, h.t.state, h.reasons]));
-  if (key === alikeKey) return;
-  alikeKey = key;
-  alikeLine.hidden = !hits.length;
-  alikeLine.replaceChildren(...hits.map((h) => el("p", { textContent: `Looks like #${h.t.n} ${h.t.title} (${h.t.state}): both name ${h.reasons.join("; ")}.` })));
-}
-
-const recipeBarSlot = el("div", { className: "cmp-recipes", hidden: true });
-const taskForm = el("section", { className: "form cmp" }, subtaskOf, recipeBarSlot,
-  el("div", { className: "cmp-box" }, titleLabel, titleBox, alikeLine,
-    el("label", { className: "vh", htmlFor: "task-prompt", textContent: "Task prompt" }), promptBox,
-    el("div", { className: "cmp-tools" }, el("span", { className: "muted", id: "ea-prompt-hint", textContent: "Ctrl+Enter adds and starts the task" }), el("div", { className: "row prompt-row" }, promptDictate, attachButton)),
-    startFrom, promptRow, promptNote, peerRow),
-  noAgentNote,
-  el("strong", { className: "ea-label", textContent: "Run with" }),
-  el("div", { className: "cmp-grid" }, field("", providerBox), field("", modelPicker.pick, modelBox, modelList), field("", effortBox), field("", permissionBox, permissionPicker.note), field("", placeBox, codexPlaceNote, grokPlaceNote), accountField),
-  modelPicker.line,
-  orderRow,
-  el("div", { className: "cmp-opts" }, worktreeBox, deliverField),
-  eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
-// Only what you do yourself to what the form keeps makes it this view's own: the page's own changes
-// to it say nothing. The switches say so with their click, since their change is the page's.
-const OWN_BOXES = new Set([titleBox, promptBox, providerBox, modelBox, modelPicker.pick, effortBox, permissionBox, placeBox, accountBox, afterBox, checksBox]);
-for (const type of ["input", "change"]) taskForm.addEventListener(type, (e) => { if (e.isTrusted && OWN_BOXES.has(e.target)) markFormOwn(); }, true);
-worktreeBox.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
-const closeComposerBtn = iconButton("Close", "x", () => closeComposer());
-closeComposerBtn.title = "Close the New task form. Your unfinished draft stays saved.";
-const composerBox = el("div", { className: "cmp-wrap" },
-  el("div", { className: "cmp-h" }, el("h3", { textContent: "New task" }), agentLegend(), closeComposerBtn), taskForm);
-
-// Control Desk Run Recipes: read or apply one preset combo (provider, model, effort, permission,
-// place, account) without auto-adding or auto-starting anything.
-function currentComposerRecipe() {
-  return {
-    provider: providerBox.value, model: modelBox.value.trim(), effort: effortBox.value,
-    permission: permissionBox.value, place: placeBox.value, account: accountBox.value,
-  };
-}
-function applyRecipeToComposer(r) {
-  if (!r || typeof r !== "object") return;
-  markFormOwn();
-  const provider = PROVIDER_NAMES[r.provider] ? r.provider : "";
-  providerBox.value = provider;
-  modelBox.value = typeof r.model === "string" ? r.model : "";
-  setSelect(effortBox, r.effort);
-  setSelect(permissionBox, r.permission);
-  const bestAcct = provider && !r.account && typeof bestFreeAccount === "function" ? bestFreeAccount(provider) : (r.account || "");
-  draft.place = typeof r.place === "string" ? r.place : "";
-  draft.account = provider === "antigravity" ? "" : bestAcct;
-  composerSig = ""; composerFor = null;
-  if (!boardUi.compose) openComposer();
-  syncComposer();
-  if (r.place && [...placeBox.options].some((o) => o.value === r.place)) placeBox.value = r.place;
-  if (r.effort && [...effortBox.options].some((o) => o.value === r.effort)) effortBox.value = r.effort;
-  if (draft.account && [...accountBox.options].some((o) => o.value === draft.account)) accountBox.value = draft.account;
-  rememberDraft();
-  syncComposer(); // the form's last line says what the boxes hold now
-  promptBox.focus();
-}
-
-function rememberDraft() {
-  vscode.setState({ ...(vscode.getState?.() || {}), draft: { title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value,
-    effort: effortBox.value, permission: permissionBox.value, place: placeBox.value, account: accountBox.value, worktree: worktreeBox.checked,
-    after: afterBox.value, checks: checksBox.value, own: formOwn } });
-  // Whether this view has a draft another view could copy changed, perhaps (F229).
-  if (peerSync) peerSync.syncOffer();
-}
-// The form starts on the board's last task (the pref ui.new-task), unless this view's form is its
-// own or has words in it. Called when the board's prefs arrive or change.
-function startWhereLeft() {
-  // The same rule the host test reads (form-start.js, own), with this view's form as it is now.
-  if (parentId || BoardStart.own({ own: formOwn, title: titleBox.value, prompt: promptBox.value, after: afterBox.value, checks: checksBox.value })) return;
-  const last = BoardStart.take(boardPref("new-task", null));
-  if (!last) return;
-  const start = last.provider ? providerStart(last.provider) : { ...last };
-  const sig = JSON.stringify([last.provider, last.worktree, start]);
-  if (sig === startSig) return;
-  startSig = sig;
-  providerBox.value = last.provider;
-  worktreeBox.checked = last.worktree;
-  startOn(last.provider, start);
-  syncComposer();
-  rememberDraft();
-}
-// Put one agent's own settings in the form. The sign-ins and places are offered again for it by the
-// next syncComposer.
-function startOn(provider, start = providerStart(provider)) {
-  startPick = { provider, account: start.account };
-  modelPicker.agentPicked(start);
-  setSelect(permissionBox, start.permission); permissionPicker.agentPicked();
-  placeBox.value = start.place; draft.place = start.place;
-  accountBox.value = ""; draft.account = start.account;
-  composerSig = ""; composerFor = null;
-}
-function markFormOwn() {
-  if (formOwn) return;
-  formOwn = true; startPick = null;
-  rememberDraft();
-}
-let composerSig = "", composerFor = null, accountSwap = "";
-// Claude's panel is offered for Claude, Antigravity's for Antigravity with a 0.13.0 command, and the
-// agent's settings only when there is an agent.
 function panelPlaces(provider) {
   if (provider === "claude") return [["panel", "Opens in Claude’s panel"]];
   if (provider === "antigravity" && agyPanels()) return [["panel", "Opens in Antigravity’s panel"]];
@@ -1832,357 +672,330 @@ function panelPlaces(provider) {
   if (provider === "grok" && grokPanels()) return [["panel", "Opens in Grok’s panel"]];
   return [];
 }
+const providerStart = (provider) => {
+  const defs = boardPref("defaults", null), s = BoardStart.forProvider(provider, { defaults: defs, last: boardPref("last." + provider, null), recent: boardPref("new-task", null) }), kept = boardPref("account." + provider, null);
+  if (!s.account && typeof kept === "string" && !("account" in BoardStart.setFor(defs, provider))) s.account = kept;
+  return s;
+};
+const composerFields = createAgentFields({
+  allowEmpty: true, datalistId: "task-models", autoWire: false, placeLabelPrefix: true, accountLabel: "", shown: () => !!boardUi.compose,
+  initial: { provider: PROVIDER_NAMES[draft.provider] ? draft.provider : "", model: draft.model || "", effort: draft.effort || "", permission: draft.permission || "" },
+  providerTip: "Choose which AI agent runs this task, or pick No agent to open a plain terminal with a program you choose.", effortTip: "How hard the model thinks before answering. Higher effort gives deeper reasoning but takes longer and uses more quota.",
+  placeTip: "Where the session opens: This terminal (ends if its tab closes), Terminal that keeps running (survives closing VS Code), or the agent’s own IDE panel.", accountTip: "Choose which logged-in account runs this task. Shows remaining allowance and automatically avoids accounts at a usage limit.",
+});
+const { provider: providerBox, model: modelBox, modelList, effort: effortBox, permission: permissionBox, place: placeBox, account: accountBox, accountRoom, accountNote, accountField, menu: modelPicker, allowed: permissionPicker } = composerFields;
+const composerPanelNotes = panelPlaceNotes(() => providerBox.value, () => placeBox.value, () => permissionBox.value);
+
+const afterBox = el("input", { type: "text", cls: "cmp-after", placeholder: "After · task numbers, such as 3, 5", ariaLabel: "Wait for these tasks", maxLength: 200, title: "Wait to start until these task numbers are marked Done (for example: 3, 5). Leave blank to start right away.", value: draft.after || "" });
+const checksBox = el("textarea", { rows: 2, cls: "cmp-checks", placeholder: "Checks · one command a line, run in its folder", ariaLabel: "Checks", value: draft.checks || "", title: "Shell commands (one per line) run in the task’s folder before Finish accepts the work. They run under your own user account." });
+const orderRow = el("div", { cls: "cmp-more", hidden: true }, field("", afterBox), field("", checksBox));
+function toggleButton(checked, onText, offText, title) {
+  let on = !!checked; const b = el("button", { type: "button", cls: "b b-sec tgl", title }), paint = () => { b.textContent = on ? onText : offText; b.setAttribute("aria-pressed", String(on)); };
+  Object.defineProperty(b, "checked", { get: () => on, set: (v) => { on = !!v; paint(); } }); b.addEventListener("click", () => { on = !on; paint(); b.dispatchEvent(new Event("change")); }); paint(); return b;
+}
+const worktreeBox = toggleButton(!!draft.worktree, "Own worktree", "In the project’s folder", "Own worktree: creates an isolated Git branch and folder so this task won’t disturb your main workspace. In the project’s folder: edits your current workspace directly. Click to switch.");
+const SYNC_TO_MAIN_TIP = "Automatically commits uncommitted work in this task’s worktree, merges main into its branch, and fast-forwards your main project folder every few turns while the task keeps running. Never pushes, never stops the task, and leaves its worktree in place.";
+const deliverBox = choose("Sync to main", DELIVER_TURNS.map(([n, w]) => [String(n), w]), SYNC_TO_MAIN_TIP);
+const deliverField = el("label", { cls: "cmp-dlv", hidden: true, title: SYNC_TO_MAIN_TIP }, el("span", { textContent: "Sync to main" }), deliverBox);
+let deliverTouched = false, deliverKey = ""; deliverBox.addEventListener("change", () => { deliverTouched = true; });
+
+const subtaskName = el("span", {}), subtaskOf = el("div", { cls: "cmp-sub", hidden: true }, icon("branch"), subtaskName, Object.assign(iconButton("Not a subtask", "x", () => { parentId = ""; syncComposer(); }), { title: "Detach from the parent task and create this as a standalone top-level task instead." }));
+const eaRun = el("div", { cls: "ea-run", id: "ea-run" }), eaReason = el("p", { cls: "ea-reason", id: "ea-reason", role: "status" });
+const taskButton = button("Add task", () => submitTask(true), "Adds this task and starts it right away in the chosen place (Ctrl+Enter). If all slots are full or it waits on another task, it stays in Queued.", "b-pri");
+taskButton.classList.add("task-btn"); taskButton.setAttribute("aria-describedby", "ea-run ea-reason");
+const queueButton = button("Queue task", () => submitTask(false), "Adds this task to Queued without starting it, so you can review, edit, or start it later.", "queue-task-btn");
+queueButton.setAttribute("aria-describedby", "ea-run ea-reason");
+const loadButton = boardControl("loadHandoff", button("Load handoff…", () => send("loadHandoff"), "Pick a handoff doc from docs/handoffs/ and put its text in the prompt box. Nothing starts."));
+const previousButton = boardControl("previousTask", button("Previous task…", () => askPreviousTask(), "Name a done task by its title. You can also type @task followed by a space."));
+const planButton = button("Run a plan…", () => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.open) BoardPlanSetup.open(); }, "Pick a plan, fill in its variables and preview its tasks. Nothing is queued until you approve and press Run.");
+const plansShown = () => commandAtLeast("0.22.0") && typeof BoardPlanSetup === "object" && !!BoardPlanSetup.open;
+const startFrom = el("div", { cls: "cmp-tpl cmp-from", hidden: true }, el("span", { text: "Start from" }), loadButton, previousButton, planButton);
+
+// ---- Dictate, attachments, peer draft sync (F229), saved prompts & alike ------------------------
+let dictationNow = { state: "", target: "", elsewhere: false }, dictating = null;
+const dictationBox = (t) => (t === "prompt" ? (boardUi.compose && promptBox.isConnected ? promptBox : null) : t === "setup" ? BoardSpeechSetup.box() : /^type:(\d+)$/.test(t) ? document.querySelector(`input.type-line[data-focus-key="type:${t.slice(5)}"]`) : null);
+const dictateButton = (target, kind) => { const b = button("Dictate", (e) => { e.stopPropagation(); pressDictate(target); }, "", kind, "mic"); b.classList.add("dictate-btn"); b.dataset.dictate = target; paintDictateButton(b); return b; };
+function paintDictateButton(b) {
+  const now = dictationNow, mine = !!now.state && now.target === b.dataset.dictate, busy = !!now.state && !mine;
+  const [ic, text, title] = !mine ? ["mic", "Dictate", busy ? "A recording is running for another box. Stop it first." : "Speak, and your words go in this box where the caret is. A speech program on this computer writes them."]
+    : now.state === "recording" ? ["stop", "Stop", "Stop and put your words here"] : now.state === "starting" ? ["mic", "Starting\u2026", "Starting the microphone\u2026"] : ["spin", "Finishing\u2026", "Finishing dictation\u2026"];
+  const off = busy || (mine && now.state !== "recording"), key = [ic, text, title, off].join("|");
+  if (b.dataset.paint !== key) { b.dataset.paint = key; b.replaceChildren(icon(ic), text); b.title = title; b.disabled = off; b.setAttribute("aria-pressed", String(mine && now.state === "recording")); }
+}
+const paintDictateButtons = () => document.querySelectorAll("button[data-dictate]").forEach(paintDictateButton);
+function pressDictate(target) {
+  if (dictationNow.state) { if (dictationNow.state === "recording" && dictationNow.target === target) send("dictate", { target }); return; }
+  const box = dictationBox(target); if (!box) return;
+  dictating = { target, before: box.value, at: typeof box.selectionEnd === "number" ? box.selectionEnd : box.value.length };
+  dictationNow = { state: "starting", target, elsewhere: false }; paintDictateButtons(); send("dictate", { target });
+}
+function dictationWords(m) {
+  const d = dictating; if (!d || m.target !== d.target || typeof m.text !== "string" || !m.text.trim()) return;
+  dictating = null; const box = dictationBox(d.target); if (!box) return announce("The box you dictated into has gone, so the words were dropped.");
+  if (box.value !== d.before) { d.before = box.value; d.at = box.value.length; }
+  const head = d.before.slice(0, d.at), tail = d.before.slice(d.at), words = m.text.trim(), lead = head && !/\s$/.test(head) ? " " : "", trail = tail && !/^\s/.test(tail) ? " " : "";
+  box.value = head + lead + words + trail + tail; const caret = head.length + lead.length + words.length;
+  box.focus(); box.setSelectionRange(caret, caret); if (d.target === "prompt") settlePrompt(); else box.dispatchEvent(new Event("input")); announce("Your words are in the box.");
+}
+const dictationState = (m) => { dictationNow = { state: typeof m.state === "string" ? m.state : "", target: typeof m.target === "string" ? m.target : "", elsewhere: m.elsewhere === true }; if (!dictationNow.state) dictating = null; paintDictateButtons(); };
+const dropDictation = (target) => { if (dictating?.target === target) { dictating = null; send("dictateCancel"); } };
+const promptDictate = dictateButton("prompt", ""), settlePrompt = () => { promptBox.dispatchEvent(new Event("input")); titleBox.dispatchEvent(new Event("input")); };
+const withComposer = (fn, msg) => { if (!boardUi.compose) openComposer(); fn(); promptBox.focus(); settlePrompt(); if (msg) announce(msg); };
+const appendLines = (text) => { const now = promptBox.value.replace(/\s+$/, ""); promptBox.value = now ? `${now}\n\n${text}` : text; promptBox.setSelectionRange(promptBox.value.length, promptBox.value.length); };
+
+const attachButton = button("Attach…", () => send("attach"), "Pick files. Each file’s path goes in the prompt on a line of its own, for the session to open. Nothing is copied.", "", "file");
+if (typeof BoardDrafts === "object" && BoardDrafts.wirePasteAttachment) BoardDrafts.wirePasteAttachment(promptBox, { target: "new", send });
+function attachPasted(target, paths) {
+  if (target !== "new" || typeof BoardDrafts !== "object") return;
+  const text = BoardDrafts.formatAttachmentLines(paths); if (!text) return;
+  const n = text.split("\n").length;
+  withComposer(() => { const { value, caret } = BoardDrafts.insertAttachedAtCaret(promptBox.value, promptBox.selectionEnd, text); promptBox.value = value; promptBox.setSelectionRange(caret, caret); }, n === 1 ? "Attached a pasted file to the prompt." : `Attached ${n} pasted files to the prompt.`);
+}
+const noAgentNote = mutedP("With no agent, the prompt is not kept: the task opens a terminal with the program you pick. Choose an agent to keep it.", { hidden: true });
+const promptUndo = Object.assign(button("Undo", () => undoBuiltPrompt(), "Put back what was in the box before the prompt was written"), { hidden: true });
+const peerCopy = button("Copy sidebar draft", () => peerSync?.requestCopy(), "", "b-sec"), peerNote = el("span", { cls: "muted", role: "status" }), peerRow = el("div", { cls: "cmp-tpl cmp-peer", hidden: true }, peerCopy, peerNote);
+const composerDraft = () => ({ title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value, place: placeBox.value, account: accountBox.value, after: afterBox.value, checks: checksBox.value, parentId, worktree: worktreeBox.checked, own: formOwn });
+const promptGate = rpcGate(), prevTaskGate = rpcGate();
+const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftSync ? BoardDrafts.createPeerDraftSync({
+  send, isIdle: () => !promptGate.busy && !(dictating && dictating.target === "prompt"), getDraft: composerDraft, controlsCompatible: (d) => !d.provider || !!PROVIDER_NAMES[d.provider],
+  applyDraft: (d) => withComposer(() => {
+    titleBox.value = d.title; promptBox.value = d.prompt; providerBox.value = PROVIDER_NAMES[d.provider] ? d.provider : ""; modelBox.value = d.model;
+    setSelect(effortBox, d.effort); setSelect(permissionBox, d.permission); draft.place = d.place; draft.account = d.account; placeBox.value = d.place; accountBox.value = d.account;
+    afterBox.value = d.after; checksBox.value = d.checks; worktreeBox.checked = d.worktree; parentId = d.parentId && renderTasksById.has(d.parentId) ? d.parentId : "";
+    composerSig = ""; composerFor = null; formOwn = true; startPick = null; syncComposer(); rememberDraft();
+  }),
+  onUpdate: (ui) => { peerRow.hidden = ui.buttonHidden && !ui.notice; peerCopy.hidden = ui.buttonHidden; setText(peerCopy, ui.buttonLabel); peerCopy.title = ui.buttonTooltip; peerCopy.disabled = ui.buttonDisabled; setText(peerNote, ui.notice || ""); },
+}) : null;
+const peerDraftReceive = (m) => peerSync?.handleMessage(m);
+
+const promptRow = el("div", { cls: "cmp-tpl cmp-prompts", role: "group", ariaLabel: "Prompts", hidden: true }), promptNote = el("div", { cls: "cmp-tpl cmp-built", role: "status", hidden: true });
+let builtPrompt = null, promptRowKey = "";
+const promptTip = (p) => (typeof p.description === "string" && p.description.trim()) || (() => { const f = typeof p.prompt === "string" ? p.prompt.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || "" : ""; return f.length > 140 ? f.slice(0, 139).trimEnd() + "…" : f; })();
+function syncPromptRow() {
+  const shown = handing() && Array.isArray(state.prompts), on = shown ? state.prompts.filter((p) => p.enabled) : [], manage = shown && state.prompts.length > 0 && boardControlVisible("promptManage");
+  const key = JSON.stringify([shown, on.map((p) => [p.id, p.name, promptTip(p)]), manage]);
+  if (key !== promptRowKey) {
+    promptRowKey = key; promptRow.hidden = !shown;
+    replaceKids(promptRow, shown ? [el("span", { text: "Prompts" }), ...on.map((p) => button(p.name, () => requestPrompt(p), promptTip(p))),
+      button("Save as prompt…", () => send("promptSave", { text: promptBox.value }), "Save the words in the prompt box as a prompt with a button of its own. Write {{subject}} where the subject goes: the words in the box when you press its button."),
+      manage && button("Manage…", () => send("promptManage"), "Switch saved prompts on or off, or delete one. You confirm a delete first."), promptUndo] : []);
+  }
+  paintPromptNote();
+}
+const requestPrompt = (p) => { const previous = builtPrompt && promptBox.value === builtPrompt.text ? builtPrompt.previous : promptBox.value; promptGate.reset(); promptGate.start({ value: promptBox.value, previous }, "promptBuild", { prompt: p.id, subject: previous.trim() }); };
+function promptBuilt(m) {
+  const hit = promptGate.match(m); if (!hit || typeof m.text !== "string" || !m.text.trim()) return;
+  if (promptBox.value !== hit.action.value) return announce("The prompt box changed while the prompt was written, so it was left as it is.");
+  builtPrompt = { previous: hit.action.previous, text: m.text.replace(/\s+$/, ""), name: typeof m.name === "string" ? m.name : "Saved", parts: (Array.isArray(m.parts) ? m.parts : []).filter((p) => typeof p?.label === "string").map((p) => ({ label: p.label, guess: !!p.guess })) };
+  withComposer(() => { promptBox.value = builtPrompt.text; builtPrompt.text = promptBox.value; promptBox.setSelectionRange(0, 0); promptBox.scrollTop = 0; }, `${builtPrompt.name} prompt written in the box. Nothing was added or started.`);
+}
+const undoBuiltPrompt = () => { if (!builtPrompt) return; const prev = builtPrompt.previous; builtPrompt = null; promptBox.value = prev; promptBox.focus(); settlePrompt(); announce("Put back what was in the box."); };
+function paintPromptNote() {
+  if (builtPrompt && promptBox.value !== builtPrompt.text) builtPrompt = null;
+  promptUndo.hidden = !builtPrompt; const b = builtPrompt, key = b ? JSON.stringify([b.name, b.parts]) : "";
+  if (promptNote.dataset.key === key) return; promptNote.dataset.key = key; promptNote.hidden = !b;
+  if (!b) return promptNote.replaceChildren();
+  const guessed = b.parts.filter((p) => p.guess).length;
+  replaceKids(promptNote, [el("span", { text: b.parts.length ? `${b.name} prompt written from your words, with:` : `${b.name} prompt written from your words. Nothing else was added.` }),
+    b.parts.map((p) => chipEl(p.guess ? `${p.label} · found by words` : p.label, p.guess ? "warn" : "", p.guess ? "Found by matching words. It may not bear on this." : "Named in your words")),
+    guessed && el("span", { text: guessed === b.parts.length ? "These were found by matching words and may not bear on it." : "Those marked were found by matching words and may not bear on it." })]);
+}
+promptBox.addEventListener("input", paintPromptNote); peerSync?.syncOffer();
+
+const alikeLine = el("div", { cls: "cmp-alike muted", hidden: true, role: "status", attr: { "aria-live": "polite" } }); let alikeKey = "";
+function paintAlike() {
+  if (!boardUi.compose) return;
+  const prompt = promptBox.value.trim(), first = prompt.split("\n").find((l) => l.trim() && !/^<!--.*-->$/.test(l.trim())) || "";
+  const title = ((showTitleBox() ? titleBox.value.trim() : "") || first).replace(/\s+/g, " ").slice(0, 120).trim();
+  const hits = title || prompt ? BoardAlike.overlap(title, providerBox.value ? prompt : "", state.tasks || [], parentId) : [], key = JSON.stringify(hits.map((h) => [h.t.n, h.t.title, h.t.state, h.reasons]));
+  if (key === alikeKey) return; alikeKey = key; alikeLine.hidden = !hits.length;
+  replaceKids(alikeLine, hits.map((h) => el("p", { text: `Looks like #${h.t.n} ${h.t.title} (${h.t.state}): both name ${h.reasons.join("; ")}.` })));
+}
+
+const recipeBarSlot = el("div", { cls: "cmp-recipes", hidden: true });
+const taskForm = el("section", { cls: "form cmp" }, subtaskOf, recipeBarSlot,
+  el("div", { cls: "cmp-box" }, titleLabel, titleBox, alikeLine, el("label", { cls: "vh", htmlFor: "task-prompt", text: "Task prompt" }), promptBox,
+    el("div", { cls: "cmp-tools" }, el("span", { cls: "muted", id: "ea-prompt-hint", text: "Ctrl+Enter adds and starts the task" }), el("div", { cls: "row prompt-row" }, promptDictate, attachButton)), startFrom, promptRow, promptNote, peerRow),
+  noAgentNote, el("strong", { cls: "ea-label", text: "Run with" }),
+  el("div", { cls: "cmp-grid" }, field("", providerBox), field("", modelPicker.pick, modelBox, modelList), field("", effortBox), field("", permissionBox, permissionPicker.note), field("", placeBox, composerPanelNotes.el), accountField),
+  modelPicker.line, orderRow, el("div", { cls: "cmp-opts" }, worktreeBox, deliverField), eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
+const OWN_BOXES = new Set([titleBox, promptBox, providerBox, modelBox, modelPicker.pick, effortBox, permissionBox, placeBox, accountBox, afterBox, checksBox]);
+for (const type of ["input", "change"]) taskForm.addEventListener(type, (e) => { if (e.isTrusted && OWN_BOXES.has(e.target)) markFormOwn(); }, true);
+worktreeBox.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
+const composerBox = el("div", { cls: "cmp-wrap" }, el("div", { cls: "cmp-h" }, el("h3", { text: "New task" }), agentLegend(), Object.assign(iconButton("Close", "x", () => closeComposer()), { title: "Close the New task form. Your unfinished draft stays saved." })), taskForm);
+
+const currentComposerRecipe = () => ({ provider: providerBox.value, model: modelBox.value.trim(), effort: effortBox.value, permission: permissionBox.value, place: placeBox.value, account: accountBox.value });
+function applyRecipeToComposer(r) {
+  if (!r || typeof r !== "object") return; markFormOwn();
+  const p = PROVIDER_NAMES[r.provider] ? r.provider : "";
+  providerBox.value = p; modelBox.value = typeof r.model === "string" ? r.model : ""; setSelect(effortBox, r.effort); setSelect(permissionBox, r.permission);
+  draft.place = typeof r.place === "string" ? r.place : ""; draft.account = p === "antigravity" ? "" : (p && !r.account && typeof bestFreeAccount === "function" ? bestFreeAccount(p) : (r.account || ""));
+  composerSig = ""; composerFor = null; if (!boardUi.compose) openComposer(); syncComposer();
+  if (r.place && [...placeBox.options].some((o) => o.value === r.place)) placeBox.value = r.place;
+  if (r.effort && [...effortBox.options].some((o) => o.value === r.effort)) effortBox.value = r.effort;
+  if (draft.account && [...accountBox.options].some((o) => o.value === draft.account)) accountBox.value = draft.account;
+  rememberDraft(); syncComposer(); promptBox.focus();
+}
+function rememberDraft() {
+  vscode.setState({ ...(vscode.getState?.() || {}), draft: { title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value, place: placeBox.value, account: accountBox.value, worktree: worktreeBox.checked, after: afterBox.value, checks: checksBox.value, own: formOwn } });
+  peerSync?.syncOffer();
+}
+function startWhereLeft() {
+  if (parentId || BoardStart.own({ own: formOwn, title: titleBox.value, prompt: promptBox.value, after: afterBox.value, checks: checksBox.value })) return;
+  const last = BoardStart.take(boardPref("new-task", null)); if (!last) return;
+  const start = last.provider ? providerStart(last.provider) : { ...last }, sig = JSON.stringify([last.provider, last.worktree, start]);
+  if (sig === startSig) return; startSig = sig; providerBox.value = last.provider; worktreeBox.checked = last.worktree; startOn(last.provider, start); syncComposer(); rememberDraft();
+}
+const startOn = (provider, start = providerStart(provider)) => { startPick = { provider, account: start.account }; modelPicker.agentPicked(start); setSelect(permissionBox, start.permission); permissionPicker.agentPicked(); placeBox.value = start.place; draft.place = start.place; accountBox.value = ""; draft.account = start.account; composerSig = ""; composerFor = null; };
+const markFormOwn = () => { if (!formOwn) { formOwn = true; startPick = null; rememberDraft(); } };
+
+let composerSig = "", composerFor = null, accountSwap = "";
 function syncComposer() {
-  const provider = providerBox.value, names = (state.accounts || []).filter((a) => a.provider === provider).map((a) => a.name);
-  const reading = usageOn() && !!provider;
+  const provider = providerBox.value, names = (state.accounts || []).filter((a) => a.provider === provider).map((a) => a.name), reading = usageOn() && !!provider;
   const sig = JSON.stringify([provider, names, reading ? [state.usage, state.limits, state.look?.meters, Math.floor(Date.now() / 60_000)] : null, agyPanels(), codexPanels(), grokPanels()]);
   if (sig !== composerSig) {
-    composerSig = sig;
-    // A new provider, or sign-ins read for the first time: its remembered pick is chosen, unless the
-    // form opens with a draft's own, and a pick at a limit gives way to the first free sign-in.
-    const fresh = `${provider}|${reading}` !== composerFor, first = composerFor === null;
-    composerFor = `${provider}|${reading}`;
-    const place = placeBox.value || draft.place || "terminal";
-    let account = accountBox.value || draft.account || "";
-    if (fresh) accountSwap = "";
-    // The board's last task's sign-in, for its agent, until you change the form: kept waiting when
-    // the sign-ins have not arrived yet.
-    let fromBoard = false;
-    if (startPick && startPick.provider === provider && (fresh || startPick.unseen)) {
-      account = startPick.account; startPick.unseen = !!account && !names.includes(account); fromBoard = true;
-    } else if (fresh && reading && !(first && draft.account)) {
-      const saved = boardPref("account." + provider, null);
-      if (typeof saved === "string") account = saved;
-    }
-    const places = [["terminal", "Opens in this terminal"], ["held", "Opens in a terminal that keeps running"]];
-    places.push(...panelPlaces(provider));
+    composerSig = sig; const fresh = `${provider}|${reading}` !== composerFor, first = composerFor === null; composerFor = `${provider}|${reading}`;
+    const place = placeBox.value || draft.place || "terminal"; let account = accountBox.value || draft.account || "", fromBoard = false; if (fresh) accountSwap = "";
+    if (startPick?.provider === provider && (fresh || startPick.unseen)) { account = startPick.account; startPick.unseen = !!account && !names.includes(account); fromBoard = true; }
+    else if (fresh && reading && !(first && draft.account)) { const saved = boardPref("account." + provider, null); if (typeof saved === "string") account = saved; }
+    const places = [["terminal", "Opens in this terminal"], ["held", "Opens in a terminal that keeps running"], ...panelPlaces(provider)];
     fillSelect(placeBox, places); placeBox.value = places.some(([v]) => v === place) ? place : "terminal";
     fillSelect(accountBox, reading ? signInChoices(provider) : [["", "This computer’s sign-in"], ...names.map((n) => [n, n])]); accountBox.value = names.includes(account) ? account : "";
     if ((fresh || fromBoard) && reading) { const pick = signInPick(provider, accountBox.value); accountBox.value = pick.name; accountSwap = pick.note; }
-    // An empty pick is a pick too: the draft read at load must not bring an older one back.
-    draft.account = accountBox.value;
-    modelList.replaceChildren(...(MODEL_HINTS[provider] || []).map((value) => el("option", { value })));
+    draft.account = accountBox.value; replaceKids(modelList, (MODEL_HINTS[provider] || []).map((value) => el("option", { value })));
     if (provider) accountField.dataset.provider = provider; else delete accountField.dataset.provider;
   }
   paintSignInHints(provider, accountBox.value, accountRoom, accountNote, accountSwap);
   for (const box of [modelBox, effortBox, permissionBox, accountBox]) box.closest(".fld").hidden = !provider;
-  // A window's Codex has one sign-in, so a task in Codex's panel takes no other: none is offered.
-  if (provider === "codex" && placeBox.value === "panel" && codexPanels()) {
-    accountBox.closest(".fld").hidden = true;
-    if (accountBox.value) { accountBox.value = ""; draft.account = ""; accountSwap = ""; }
-  }
-  paintCodexPlace(provider);
-  paintGrokPlace(provider);
-  // Refine draft, with a command that has it (refine.js, loaded after this file).
-  if (typeof syncRefine === "function") syncRefine();
+  if (composerFields.inCodexPanel()) { accountBox.closest(".fld").hidden = true; if (accountBox.value) { accountBox.value = ""; draft.account = ""; accountSwap = ""; } }
+  composerPanelNotes.sync(); if (typeof syncRefine === "function") syncRefine();
   for (const menu of liveModelMenus) menu.sync();
-  const parent = parentId && renderTasksById.get(parentId);
-  if (parentId && !parent && snapshotReady) parentId = "";
+  const parent = parentId && renderTasksById.get(parentId); if (parentId && !parent && snapshotReady) parentId = "";
   subtaskOf.hidden = !parent; if (parent) setText(subtaskName, `Subtask of ${parent.title}`);
   const showTitle = showTitleBox();
   titleLabel.hidden = !showTitle;
   titleBox.hidden = !showTitle;
   const hasText = !!(promptBox.value.trim() || (showTitle && titleBox.value.trim()));
-  taskForm.classList.toggle("has-text", hasText);
-  paintAlike();
-  // What an empty title box means: with a 0.7.0 command, the provider's default title applies.
-  const namedByClaude = provider === "claude" && commandAtLeast("0.7.0");
-  const titleHint = namedByClaude
-    ? "Title (optional: Claude Code names it after its first reply)"
-    : provider && commandAtLeast("0.7.0")
-      ? "Title (optional: uses provider default title)"
-      : "Title (optional: the prompt’s first line is used)";
-  // What the command gives a new worktree task: the board's setting, or none for a subtask.
-  const delivers = worktreeBox.checked && delivering(), given = parent ? 0 : state.deliver ?? 0;
+  taskForm.classList.toggle("has-text", hasText); paintAlike();
+  const namedByClaude = provider === "claude" && commandAtLeast("0.7.0"), delivers = worktreeBox.checked && delivering(), given = parent ? 0 : state.deliver ?? 0;
   deliverField.hidden = !delivers;
   if (delivers) {
     const key = JSON.stringify(deliverChoices(given));
     if (key !== deliverKey) { const was = deliverBox.value; deliverKey = key; fillSelect(deliverBox, deliverChoices(given)); deliverBox.value = was; }
     if (!deliverTouched || ![...deliverBox.options].some((o) => o.value === deliverBox.value)) deliverBox.value = String(given);
   }
+  const titleHint = namedByClaude ? "Title (optional: Claude Code names it after its first reply)" : provider && commandAtLeast("0.7.0") ? "Title (optional: uses provider default title)" : "Title (optional: the prompt’s first line is used)";
   if (titleBox.placeholder !== titleHint) {
     titleBox.placeholder = titleHint;
-    titleBox.title = namedByClaude
-      ? "Left empty, the prompt’s first line stands in until Claude Code names the task after its first reply. A title you type stays."
-      : provider && commandAtLeast("0.7.0")
-        ? "Left empty, the prompt’s first line stands in and the provider keeps its default IDE tab title. A title you type stays."
-        : "Optional title for this card. Leave blank to use the first line of your prompt.";
+    titleBox.title = namedByClaude ? "Left empty, the prompt’s first line stands in until Claude Code names the task after its first reply. A title you type stays." : provider && commandAtLeast("0.7.0") ? "Left empty, the prompt’s first line stands in and the provider keeps its default IDE tab title. A title you type stays." : "Optional title for this card. Leave blank to use the first line of your prompt.";
   }
-  // The shared look may hide a control by name or by its Everyday preset, so this is asked each time.
-  for (const node of [loadButton, previousButton]) node.hidden = !boardControlVisible(node.dataset.boardControl);
-  planButton.hidden = !plansShown();
-  startFrom.hidden = (!handing() || (loadButton.hidden && previousButton.hidden)) && planButton.hidden;
-  if (!handing()) { loadButton.hidden = true; previousButton.hidden = true; }
-  syncPromptRow();
-  noAgentNote.hidden = !!provider || !promptBox.value.trim();
-  const ordering = finishing();
-  orderRow.hidden = !ordering;
+  for (const n of [loadButton, previousButton]) n.hidden = !handing() || !boardControlVisible(n.dataset.boardControl);
+  planButton.hidden = !plansShown(); startFrom.hidden = loadButton.hidden && previousButton.hidden && planButton.hidden;
+  syncPromptRow(); noAgentNote.hidden = !!provider || !promptBox.value.trim();
+  const ordering = finishing(); orderRow.hidden = !ordering;
   const after = ordering ? pageTaskList(afterBox.value) : [], checks = ordering ? pageCheckList(checksBox.value) : [];
   const reason = !snapshotReady ? "Loading board…" : !hasText ? "Write a task first" : !after ? "After takes task numbers, such as 3, 5" : !checks ? "At most 20 checks, each one line" : "";
-  taskButton.disabled = !!reason; taskButton.title = reason || "Adds this task and starts it right away in the chosen place (Ctrl+Enter). If all slots are full or it waits on another task, it stays in Queued.";
-  queueButton.disabled = !!reason; queueButton.title = reason || "Adds this task to Queued without starting it, so you can review, edit, or start it later.";
+  taskButton.disabled = queueButton.disabled = !!reason;
+  taskButton.title = reason || "Adds this task and starts it right away in the chosen place (Ctrl+Enter). If all slots are full or it waits on another task, it stays in Queued.";
+  queueButton.title = reason || "Adds this task to Queued without starting it, so you can review, edit, or start it later.";
   setText(eaReason, reason); eaReason.hidden = !reason;
-  const word = (box) => box.selectedOptions[0]?.textContent?.trim() || "";
-  const holds = (after || []).filter((n) => { const k = renderTasksById.get(String(n)); return k && k.state !== "done"; });
-  const action = holds.length ? `Will queue · it waits for ${numbered(holds)}`
-    : freeSlot() ? "Add task starts immediately · Queue task leaves it queued" : `Will queue · ${state.occupied} of ${state.limit} slots in use`;
-  const settings = [provider ? PROVIDER_NAMES[provider] : "No agent: you pick a program when it starts", provider && modelBox.value.trim(), provider && effortBox.value && `${word(effortBox)} effort`,
-    provider && permissionBox.value && word(permissionBox), word(placeBox), provider && accountBox.value, worktreeBox.checked && "Own worktree",
-    delivers && deliverBox.value !== "0" && `Auto-syncs to main ${word(deliverBox).toLowerCase()}`,
-    parent && `Subtask of ${parent.title}`,
-    after?.length && `After ${numbered(after)}`, checks?.length && plural(checks.length, "check")].filter(Boolean).join(" · ");
+  const word = (box) => box.selectedOptions[0]?.textContent?.trim() || "", holds = (after || []).filter((n) => { const k = renderTasksById.get(String(n)); return k && k.state !== "done"; });
+  const action = holds.length ? `Will queue · it waits for ${numbered(holds)}` : freeSlot() ? "Add task starts immediately · Queue task leaves it queued" : `Will queue · ${state.occupied} of ${state.limit} slots in use`;
+  const settings = [provider ? PROVIDER_NAMES[provider] : "No agent: you pick a program when it starts", provider && modelBox.value.trim(), provider && effortBox.value && `${word(effortBox)} effort`, provider && permissionBox.value && word(permissionBox), word(placeBox), provider && accountBox.value, worktreeBox.checked && "Own worktree", delivers && deliverBox.value !== "0" && `Auto-syncs to main ${word(deliverBox).toLowerCase()}`, parent && `Subtask of ${parent.title}`, after?.length && `After ${numbered(after)}`, checks?.length && plural(checks.length, "check")].filter(Boolean).join(" · ");
   const runSig = JSON.stringify([action, settings, permissionBox.value]);
-  if (eaRun.dataset.signature !== runSig) {
-    eaRun.dataset.signature = runSig;
-    eaRun.replaceChildren(el("strong", { textContent: action }), el("div", { textContent: settings, className: permissionBox.value === "bypass" ? "warn" : "muted" }));
-  }
+  if (eaRun.dataset.signature !== runSig) { eaRun.dataset.signature = runSig; eaRun.replaceChildren(el("strong", { text: action }), el("div", { text: settings, cls: permissionBox.value === "bypass" ? "warn" : "muted" })); }
 }
 function submitTask(startNow = true) {
-  const start = startNow !== false;
-  const prompt = promptBox.value.trim(), provider = providerBox.value;
-  // A handoff doc's marker line is for the command, not a title.
+  const start = startNow !== false, prompt = promptBox.value.trim(), provider = providerBox.value;
   const first = prompt.split("\n").find((line) => line.trim() && !/^<!--.*-->$/.test(line.trim())) || "";
   const typed = showTitleBox() ? titleBox.value.trim() : "", untitled = !typed || typed === filledTitle;
   const title = (typed || first).replace(/\s+/g, " ").slice(0, 120).trim();
   if (!title) { promptBox.focus(); return; }
-  // What it waits for and its checks go only to a command that has them, and only when given.
   const order = finishing() ? { after: afterBox.value.trim() || undefined, checks: checksBox.value.trim() || undefined } : {};
-  // A title nobody typed is said to be one: with a 0.7.0 command the provider keeps its default
-  // title (and Claude Code's title updates the card). No helper model call is spawned.
-  // A Long Horizon test case at the end of the prompt goes with its labels (horizon.js). The editor
-  // checks them again against the prompt itself, and keeps a record only with the setting on.
   const longHorizon = provider && typeof activeHorizonAttachment === "function" ? activeHorizonAttachment(prompt) : undefined;
-  send("add", { title, untitled, prompt: provider ? prompt : "", provider, model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "", permission: provider ? permissionBox.value : "",
-    place: placeBox.value, account: provider ? accountBox.value : "", worktree: worktreeBox.checked, start, parent: parentId ? Number(parentId) : undefined, ...order,
-    // Its own delivery setting; the editor changes it after the add only when it differs from what the command gave.
-    deliver: worktreeBox.checked && delivering() ? Number(deliverBox.value) : undefined, ...(longHorizon ? { longHorizon } : {}) });
-  // Where the next task starts, in every view and window of this board (form-start.js): on this
-  // agent, and each agent on what its own last task used.
-  const used = BoardStart.of({ provider, account: provider ? accountBox.value : "", model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "",
-    permission: provider ? permissionBox.value : "", place: placeBox.value, worktree: worktreeBox.checked, start });
-  saveBoardPref("new-task", used);
-  if (provider) saveBoardPref("last." + provider, { account: used.account, model: used.model, effort: used.effort, permission: used.permission, place: used.place });
-  formOwn = false; startSig = "";
-  titleBox.value = ""; promptBox.value = ""; parentId = ""; afterBox.value = ""; checksBox.value = ""; filledTitle = ""; deliverTouched = false;
-  // A refinement of the draft goes with it (refine.js).
-  if (typeof dropRefinement === "function") dropRefinement();
-  // So does its Long Horizon test case (horizon.js).
-  if (typeof clearHorizonAttachment === "function") clearHorizonAttachment();
-  startWhereLeft();
-  rememberDraft(); announce(`${start ? "Added" : "Queued"} ${title}`);
-  closeComposer();
+  send("add", { title, untitled, prompt: provider ? prompt : "", provider, model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "", permission: provider ? permissionBox.value : "", place: placeBox.value, account: provider ? accountBox.value : "", worktree: worktreeBox.checked, start, parent: parentId ? Number(parentId) : undefined, ...order, deliver: worktreeBox.checked && delivering() ? Number(deliverBox.value) : undefined, ...(longHorizon ? { longHorizon } : {}) });
+  const used = BoardStart.of({ provider, account: provider ? accountBox.value : "", model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "", permission: provider ? permissionBox.value : "", place: placeBox.value, worktree: worktreeBox.checked, start });
+  saveBoardPref("new-task", used); if (provider) saveBoardPref("last." + provider, { account: used.account, model: used.model, effort: used.effort, permission: used.permission, place: used.place });
+  formOwn = false; startSig = ""; titleBox.value = ""; promptBox.value = ""; parentId = ""; afterBox.value = ""; checksBox.value = ""; filledTitle = ""; deliverTouched = false;
+  if (typeof dropRefinement === "function") dropRefinement(); if (typeof clearHorizonAttachment === "function") clearHorizonAttachment();
+  startWhereLeft(); rememberDraft(); announce(`${start ? "Added" : "Queued"} ${title}`); closeComposer();
 }
-function composeSubtask(t) { parentId = t.id; openComposer(); }
+const composeSubtask = (t) => { parentId = t.id; openComposer(); };
 for (const box of [titleBox, promptBox, modelBox, afterBox, checksBox]) box.addEventListener("input", () => { rememberDraft(); syncComposer(); });
-// The person's own pick of a sign-in is remembered for its provider, and the note of a pick made for them goes.
 accountBox.addEventListener("change", () => { accountSwap = ""; startPick = null; draft.account = accountBox.value; if (usageOn() && providerBox.value) saveBoardPref("account." + providerBox.value, accountBox.value); });
-// Switching agents brings that agent's own settings.
 providerBox.addEventListener("change", () => startOn(providerBox.value));
 for (const box of [providerBox, effortBox, permissionBox, placeBox, accountBox, worktreeBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
 taskForm.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !taskButton.disabled) { e.preventDefault(); submitTask(true); } });
 
-// Text the editor sends for the prompt box: a handoff doc's prompt (Load handoff), or the line that
-// names a done task (Previous task). It goes in first, in place of "@task " or on its own lines at
-// the end, never over the person's words. Adapted from the original app's insertPrompt and requestPreviousCard
-// (media/board/compose.js and board.js, r-spring/entomatical
-// development/entomatica at 1a7e7f0, GNU GPL v3); changed: "@task" for "@card", the editor sends
-// only the words to put in, and a late answer goes at the end once the box has changed.
-// The box's own input listeners keep the draft and the form in step.
-function settlePrompt() { promptBox.dispatchEvent(new Event("input")); titleBox.dispatchEvent(new Event("input")); }
-function appendLines(text) {
-  const now = promptBox.value.replace(/\s+$/, "");
-  promptBox.value = now ? `${now}\n\n${text}` : text;
-  promptBox.setSelectionRange(promptBox.value.length, promptBox.value.length);
-}
-// A handoff doc's prompt goes first, since the command reads its marker line at the start of a
-// prompt; any words already in the box follow it after a blank line.
+// ---- Prompt insertion, previous task, selection bar & Edit dialog -------------------------------
 function insertPrompt(prompt, title) {
   if (typeof prompt !== "string" || !prompt.trim()) return;
-  if (!boardUi.compose) openComposer();
-  const had = promptBox.value.trim();
-  promptBox.value = had ? `${prompt.replace(/\s+$/, "")}\n\n${had}` : prompt.replace(/\s+$/, "");
-  promptBox.setSelectionRange(promptBox.value.length, promptBox.value.length);
-  // A handoff doc's title stands in like the prompt's first line: nobody typed it, unless it is changed.
-  if (showTitleBox() && !titleBox.value.trim() && typeof title === "string" && title.trim()) { titleBox.value = title.trim().slice(0, 200); filledTitle = titleBox.value.trim(); }
-  promptBox.focus(); settlePrompt();
-  announce("Loaded the handoff doc into the prompt. Nothing was added or started.");
+  withComposer(() => {
+    const had = promptBox.value.trim(); promptBox.value = had ? `${prompt.replace(/\s+$/, "")}\n\n${had}` : prompt.replace(/\s+$/, "");
+    promptBox.setSelectionRange(promptBox.value.length, promptBox.value.length);
+    if (showTitleBox() && !titleBox.value.trim() && typeof title === "string" && title.trim()) { titleBox.value = title.trim().slice(0, 200); filledTitle = titleBox.value.trim(); }
+  }, "Loaded the handoff doc into the prompt. Nothing was added or started.");
 }
-// Attach: one line for each file picked, at the end of the prompt.
 function attachPaths(paths) {
   const lines = (Array.isArray(paths) ? paths : []).filter((p) => typeof p === "string" && p.trim() && !/[\r\n]/.test(p)).map((p) => `Attached file: ${p}`);
-  if (!lines.length) return;
-  if (!boardUi.compose) openComposer();
-  appendLines(lines.join("\n"));
-  promptBox.focus(); settlePrompt();
-  announce(lines.length === 1 ? "Attached a file to the prompt." : `Attached ${lines.length} files to the prompt.`);
+  if (lines.length) withComposer(() => appendLines(lines.join("\n")), lines.length === 1 ? "Attached a file to the prompt." : `Attached ${lines.length} files to the prompt.`);
 }
-// From the button, the line goes on its own at the end. From "@task " it takes the place of those words.
-let previousAsk = null;
-function askPreviousTask(replace = null) {
-  if (!handing()) return;
-  const requestId = `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-  previousAsk = { requestId, value: promptBox.value, replace };
-  send("previousTask", { requestId });
-}
+const askPreviousTask = (replace = null) => { if (handing()) { prevTaskGate.reset(); prevTaskGate.start({ value: promptBox.value, replace }, "previousTask"); } };
 function previousTaskAnswer(requestId, text) {
-  const ask = previousAsk;
-  if (!ask || ask.requestId !== requestId) return;
-  previousAsk = null;
-  if (typeof text !== "string" || !text) return;
-  if (!boardUi.compose) openComposer();
-  if (promptBox.value !== ask.value) appendLines(text);
-  else if (ask.replace) {
-    const [start, end] = ask.replace, before = promptBox.value.slice(0, start), after = promptBox.value.slice(end);
-    const lead = before && !/\s$/.test(before) ? " " : "", tail = after && !/^\s/.test(after) ? " " : "";
-    promptBox.setRangeText(lead + text + tail, start, end, "end");
-  } else appendLines(text);
-  promptBox.focus(); settlePrompt();
+  const hit = prevTaskGate.match({ requestId }); if (!hit || typeof text !== "string" || !text) return;
+  withComposer(() => {
+    const { value, replace } = hit.action;
+    if (promptBox.value !== value || !replace) appendLines(text);
+    else { const [s, e] = replace, b = promptBox.value.slice(0, s), a = promptBox.value.slice(e); promptBox.setRangeText((b && !/\s$/.test(b) ? " " : "") + text + (a && !/^\s/.test(a) ? " " : ""), s, e, "end"); }
+  });
 }
-// Typing "@task " opens the same list. The two words are replaced by what is picked, or stay.
-promptBox.addEventListener("input", (e) => {
-  if (!handing() || !boardControlVisible("previousTask") || e.inputType !== "insertText" || e.data !== " ") return;
-  const end = promptBox.selectionEnd, before = promptBox.value.slice(0, end);
-  if (/(?:^|\s)@task $/i.test(before)) askPreviousTask([end - "@task ".length, end]);
-});
+promptBox.addEventListener("input", (e) => { if (handing() && boardControlVisible("previousTask") && e.inputType === "insertText" && e.data === " " && /(?:^|\s)@task $/i.test(promptBox.value.slice(0, promptBox.selectionEnd))) askPreviousTask([promptBox.selectionEnd - 6, promptBox.selectionEnd]); });
 
-// ---- New task from selected text -------------------------------------------------------------
-// Select some of a task's reply, answer or prompt and a small button offers a new task that quotes
-// it, as a subtask of that task (F206). Adapted from the original app's selection action
-// (media/board/card.js, replySelBar, and compose.js, newCardFromSelection;
-// r-spring/entomatical development/entomatica at 1a7e7f0, GNU GPL v3); changed: "task" for "card",
-// the source is named by its number, and no scale is applied to the position.
-let selFrom = null;
-const selButton = button("New card from selection", (e) => { e.preventDefault(); const from = selFrom; hideSelBar(); if (from) newTaskFromSelection(from.id, from.text); },
-  "Open New task with the selected text quoted, as a subtask of this task. Nothing is added until you press Add task or Queue task.", "b-sec");
-const selBar = el("div", { className: "vs sel-action", hidden: true }, selButton);
-selBar.addEventListener("pointerdown", (e) => e.preventDefault()); // keep the selection while clicking
-function hideSelBar() { selBar.hidden = true; selFrom = null; }
-function selectedQuote() {
-  const sel = window.getSelection();
-  if (!sel || sel.isCollapsed || !sel.rangeCount) return null;
-  const text = sel.toString().trim();
-  if (text.length < 3) return null;
-  const range = sel.getRangeAt(0), node = range.commonAncestorContainer, at = node.nodeType === 1 ? node : node.parentElement;
-  const part = at?.closest?.(".reply, .turn-r, .turn-p, .prompt");
-  const host = part?.closest(".card[data-task]");
-  if (!part || !host || at.closest("input, textarea, [contenteditable], .xterm")) return null;
-  return { id: host.dataset.task, text, rect: range.getBoundingClientRect() };
-}
-let selPending = 0;
+let selFrom = null, selPending = 0;
+const selBar = el("div", { cls: "vs sel-action", hidden: true, on: { pointerdown: (e) => e.preventDefault() } }, button("New card from selection", (e) => { e.preventDefault(); const from = selFrom; hideSelBar(); if (from) newTaskFromSelection(from.id, from.text); }, "Open New task with the selected text quoted, as a subtask of this task. Nothing is added until you press Add task or Queue task.", "b-sec"));
+const hideSelBar = () => { selBar.hidden = true; selFrom = null; };
 function placeSelBar() {
   selPending = 0;
-  const found = selectedQuote();
-  if (!found || !renderTasksById.get(found.id)) { hideSelBar(); return; }
-  selFrom = { id: found.id, text: found.text };
-  if (!selBar.isConnected) document.body.append(selBar);
-  selBar.hidden = false;
-  const w = selBar.offsetWidth, h = selBar.offsetHeight, r = found.rect;
-  selBar.style.left = `${Math.max(6, Math.min(r.left, window.innerWidth - w - 6))}px`;
-  selBar.style.top = `${r.bottom + h + 8 > window.innerHeight ? Math.max(6, r.top - h - 6) : r.bottom + 6}px`;
+  const sel = window.getSelection(), text = sel && !sel.isCollapsed && sel.rangeCount ? sel.toString().trim() : "", range = text.length >= 3 ? sel.getRangeAt(0) : null;
+  const node = range?.commonAncestorContainer, at = node?.nodeType === 1 ? node : node?.parentElement, host = at?.closest?.(".reply, .turn-r, .turn-p, .prompt")?.closest(".card[data-task]");
+  if (!host || at.closest("input, textarea, [contenteditable], .xterm") || !renderTasksById.get(host.dataset.task)) return hideSelBar();
+  selFrom = { id: host.dataset.task, text }; if (!selBar.isConnected) document.body.append(selBar); selBar.hidden = false;
+  clampPopup(selBar, range.getBoundingClientRect(), null, { gap: 6, align: "left", scale: 1, margin: 6 });
 }
-const queueSelBar = () => { if (!selPending) selPending = requestAnimationFrame(placeSelBar); };
-document.addEventListener("selectionchange", queueSelBar);
+document.addEventListener("selectionchange", () => { if (!selPending) selPending = requestAnimationFrame(placeSelBar); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !selBar.hidden) hideSelBar(); });
 window.addEventListener("blur", hideSelBar);
 function newTaskFromSelection(sourceId, excerpt) {
-  const t = renderTasksById.get(String(sourceId));
-  if (!t || typeof excerpt !== "string" || !excerpt.trim()) return;
-  const clipped = excerpt.trim().replace(/^↩\s*/, "").slice(0, 4000); // the reply's arrow is not its words
-  const quoted = clipped.split(/\r?\n/).map((line) => `> ${line}`).join("\n");
-  const header = `From task #${t.id} "${t.title}"${t.isolated ? ` (branch ${t.branch})` : ""}:`;
-  parentId = t.id;
-  if (!boardUi.compose) openComposer();
-  appendLines(`${header}\n\n${quoted}\n\n`);
-  promptBox.focus(); settlePrompt();
-  window.getSelection()?.removeAllRanges();
+  const t = renderTasksById.get(String(sourceId)); if (!t || typeof excerpt !== "string" || !excerpt.trim()) return;
+  const quoted = excerpt.trim().replace(/^↩\s*/, "").slice(0, 4000).split(/\r?\n/).map((l) => `> ${l}`).join("\n");
+  parentId = t.id; withComposer(() => appendLines(`From task #${t.id} "${t.title}"${t.isolated ? ` (branch ${t.branch})` : ""}:\n\n${quoted}\n\n`)); window.getSelection()?.removeAllRanges();
 }
 
-// ---- Edit a task -----------------------------------------------------------------------------
 function openTaskEditor(t) {
-  const dlg = el("dialog", { className: "vs ea-dialog task-editor", ariaLabel: `Edit ${t.title}` });
-  const title = el("input", { type: "text", value: t.title, maxLength: 200, title: "Title shown on this card across the board." }), prompt = el("textarea", { rows: 6, value: t.prompt, title: "Instructions sent to the agent when this task starts." });
-  const provider = choose("Agent", [["", "No agent · a terminal"], ...AGENT_PROVIDERS], "Choose which AI agent runs this task, or No agent to run a terminal program you pick."); provider.value = t.provider;
-  const model = el("input", { type: "text", value: t.model, placeholder: "Model ID", title: "Type a custom model ID." });
-  const effort = choose("Effort", Object.entries(EFFORT_NAMES), "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost."); setSelect(effort, t.effort);
-  const permission = choose("Permissions", ANY_PERMISSIONS,
-    "What the agent may do without asking, in that agent’s own words. Point at a choice to read what it does."); setSelect(permission, t.permission);
-  // Its agent's own panel is offered as on New task, and stays offered for the place it has now.
-  const place = choose("Opens in", [["terminal", "This terminal"]], "Where this task’s session opens: This terminal, a held terminal that keeps running, or the agent’s IDE panel.");
-  const placeChoices = () => {
-    const was = place.value || t.place, panels = panelPlaces(provider.value).map(([v, label]) => [v, label.replace(/^Opens in /, "").replace(/^./, (c) => c.toUpperCase())]);
-    if (!panels.length && t.place === "panel" && provider.value === t.provider) panels.push(["panel", panelName(t)]);
-    fillSelect(place, [["terminal", "This terminal"], ["held", "A terminal that keeps running"], ...panels]);
-    place.value = [...place.options].some((o) => o.value === was) ? was : "terminal";
-  };
-  placeChoices(); place.value = [...place.options].some((o) => o.value === t.place) ? t.place : "terminal";
-  const account = choose("Account", [["", "This computer’s sign-in"], ...(state.accounts || []).map((a) => [a.name, `${a.name} · ${PROVIDER_NAMES[a.provider] || a.provider}`])],
-    "Choose which logged-in account runs this task."); account.value = t.account;
-  // With a 0.6.0 command it lists the agent's own accounts with their marks, as on New task, and
-  // says how much the chosen one has used. Nothing is picked for the person here.
-  const [accountRoomHere, accountNoteHere] = signInHintEls();
-  const paintAccount = (fill) => {
-    if (!usageOn()) return;
-    if (fill) { const was = account.value; fillSelect(account, PROVIDER_NAMES[provider.value] ? signInChoices(provider.value) : [["", "This computer’s sign-in"]]); account.value = [...account.options].some((o) => o.value === was) ? was : ""; }
-    paintSignInHints(provider.value, account.value, accountRoomHere, accountNoteHere);
-  };
-  paintAccount(true);
-  account.addEventListener("change", () => paintAccount(false));
-  // The agent's listed models, as on New task. Its own model and effort stay choices as they are.
-  const menu = modelMenu(() => provider.value, model, effort, t.effort, { keepFor: t.provider, unset: { model: !t.model, effort: !t.effort } });
-  const allowed = permissionMenu(() => provider.value, () => place.value, permission, { keep: t.permission, keepFor: t.provider, unset: !t.permission });
-  liveModelMenus.add(menu).add(allowed);
-  menu.sync(); allowed.sync();
-  // No account is offered for a task in Codex's panel (0.15.0): it runs on this window's own.
-  const signInField = field("Account", account, accountRoomHere, accountNoteHere);
-  const paintSignIn = () => { signInField.hidden = provider.value === "codex" && place.value === "panel" && codexPanels(); };
-  // A Grok task in Grok's panel (F131): whether that panel is connected, with Connect.
-  const grokNote = el("div", { className: "cmp-limit-note cmp-grok", hidden: true });
-  const paintGrok = () => {
-    const shown = provider.value === "grok" && place.value === "panel" && grokPanels();
-    grokNote.hidden = !shown;
-    grokNote.replaceChildren(...(shown ? [grokConnectionView()].filter(Boolean) : []));
-  };
-  provider.addEventListener("change", () => {
-    // Back on the agent it had: its own settings again. Another one starts on that agent's.
-    const s = provider.value === t.provider ? t : providerStart(provider.value);
-    menu.agentPicked(s); setSelect(permission, s.permission);
-    paintAccount(true);
-    if ([...account.options].some((o) => o.value === s.account)) account.value = s.account;
-    paintAccount(false); placeChoices(); paintSignIn(); paintGrok(); allowed.agentPicked();
-  });
-  place.addEventListener("change", () => { paintSignIn(); paintGrok(); allowed.sync(); });
-  paintSignIn(); paintGrok();
-  // What it waits for, and its checks. Its checks are known once its card has been open, and they
-  // are sent only when they were changed here, so that an edit of anything else leaves them alone.
+  const title = el("input", { type: "text", value: t.title, maxLength: 200, title: "Title shown on this card across the board." });
+  const prompt = el("textarea", { rows: 6, value: t.prompt, title: "Instructions sent to the agent when this task starts." });
   const ordering = finishing(), known = detailOf(t), had = Array.isArray(known?.checks) ? known.checks.filter((c) => typeof c === "string") : [];
   const after = el("input", { type: "text", value: t.needs.join(", "), placeholder: "Task numbers, such as 3, 5. Empty: it waits for none", title: "Wait to start until these task numbers are Done (for example: 3, 5). Clear to remove dependencies.", maxLength: 200 });
-  const checks = el("textarea", { rows: 3, value: had.join("\n"), disabled: !known, placeholder: known ? "One command a line, run in its folder. Empty: no checks" : "Open its card first to read and change its checks", title: "Shell commands (one per line) run in the task’s folder before Finish accepts the work." });
-  let checksChanged = false;
-  checks.addEventListener("input", () => { checksChanged = true; });
-  const problem = el("p", { className: "ln err", role: "alert", hidden: true });
-  // With a 0.9.0 command, for a worktree task: how often worktree edits sync into the main folder.
-  const delivers = deliverable(t), deliver = delivers ? choose("Sync to main", deliverChoices(t.deliver), SYNC_TO_MAIN_TIP) : null;
+  let checksChanged = false, dlgObj = null, af = null;
+  const checks = el("textarea", { rows: 3, value: had.join("\n"), disabled: !known, placeholder: known ? "One command a line, run in its folder. Empty: no checks" : "Open its card first to read and change its checks", title: "Shell commands (one per line) run in the task’s folder before Finish accepts the work.", on: { input: () => { checksChanged = true; } } });
+  const problem = el("p", { cls: "ln err", role: "alert", hidden: true }), deliver = deliverable(t) ? choose("Sync to main", deliverChoices(t.deliver), SYNC_TO_MAIN_TIP) : null;
   if (deliver) deliver.value = String(t.deliver);
   const save = button("Save", () => {
-    // A task in Codex's panel takes this window's one Codex sign-in, so it keeps none of its own.
-    const inCodexPanel = provider.value === "codex" && place.value === "panel" && codexPanels();
-    const now = { title: title.value.trim(), prompt: prompt.value, provider: provider.value, model: model.value.trim(), effort: effort.value, permission: permission.value, place: place.value, account: inCodexPanel ? "" : account.value };
-    const changes = Object.fromEntries(Object.entries(now).filter(([key, value]) => value !== t[key] && !(key === "title" && !value)));
+    const changes = Object.fromEntries(Object.entries({ title: title.value.trim(), prompt: prompt.value, ...af.values() }).filter(([k, v]) => v !== t[k] && !(k === "title" && !v)));
     if (deliver && Number(deliver.value) !== t.deliver) changes.deliver = Number(deliver.value);
     if (ordering) {
-      const waitFor = pageTaskList(after.value), commands = known && checksChanged ? pageCheckList(checks.value) : had;
-      if (!waitFor || !commands) { problem.textContent = !waitFor ? "After takes task numbers, such as 3, 5." : "At most 20 checks, each one line."; problem.hidden = false; return; }
+      const waitFor = pageTaskList(after.value), cmds = known && checksChanged ? pageCheckList(checks.value) : had;
+      if (!waitFor || !cmds) { problem.textContent = !waitFor ? "After takes task numbers, such as 3, 5." : "At most 20 checks, each one line."; problem.hidden = false; return; }
       if (waitFor.join(",") !== t.needs.join(",")) changes.after = waitFor.join(",");
-      if (known && checksChanged && commands.join("\n") !== had.join("\n")) changes.checks = commands;
+      if (known && checksChanged && cmds.join("\n") !== had.join("\n")) changes.checks = cmds;
     }
-    dlg.close();
-    if (Object.keys(changes).length) send("edit", { id: t.n, changes });
+    dlgObj.close(); if (Object.keys(changes).length) send("edit", { id: t.n, changes });
   }, "Save your edits to this task.", "b-pri");
-  dlg.append(el("div", { className: "row" }, el("h2", { textContent: `Edit #${t.id}` }), el("span", { className: "sp" }), button("Cancel", () => dlg.close(), "Close without saving changes.", "b-sec"), save),
-    el("div", { className: "form" }, field("Title", title), field("Prompt", prompt),
-      el("div", { className: "cmp-grid" }, field("Agent", provider), field("Model", menu.pick, model), field("Effort", effort), field("Permissions", permission, allowed.note), field("Opens in", place, grokNote), signInField),
-      menu.line, ordering ? field("After", after) : null, ordering ? field("Checks", checks) : null, deliver ? field("Sync to main", deliver) : null),
-    problem);
-  dlg.addEventListener("close", () => { liveModelMenus.delete(menu); liveModelMenus.delete(allowed); dlg.remove(); }, { once: true });
-  openDialog(dlg); title.focus();
+  ({ dlgObj, af } = mountAgentDialog("task-editor", `Edit #${t.id}`, `Edit ${t.title}`, [button("Cancel", () => dlgObj.close(), "Close without saving changes.", "b-sec"), save],
+    { allowEmpty: true, initial: { provider: t.provider, model: t.model, effort: t.effort, permission: t.permission, place: t.place, account: t.account },
+      keep: { provider: t.provider, effort: t.effort, permission: t.permission, place: t.place }, unset: { model: !t.model, effort: !t.effort, permission: !t.permission },
+      providerTip: "Choose which AI agent runs this task, or No agent to run a terminal program you pick.", modelTip: "Type a custom model ID.", effortTip: "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost.", placeTip: "Where this task’s session opens: This terminal, a held terminal that keeps running, or the agent’s IDE panel." },
+    { onProvider: () => af.agentPicked(af.provider.value === t.provider ? t : providerStart(af.provider.value)) }));
+  dlgObj.dlg.append(el("div", { cls: "form" }, field("Title", title), field("Prompt", prompt), el("div", { cls: "cmp-grid" }, af.fields), af.modelLine, ordering && field("After", after), ordering && field("Checks", checks), deliver && field("Sync to main", deliver)), problem);
+  dlgObj.open(); title.focus();
 }

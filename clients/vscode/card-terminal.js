@@ -1,64 +1,28 @@
 'use strict';
-// F89: a real terminal inside the open card of a held running task (Sidebar 0.6.18, engine 0.19.0).
-// The editor's half: it runs `entomatica attach ID --frames --history N` with piped input and
-// output, reads the frames the command writes (src/attach.rs `frames`, src/wire.rs: one tag byte, a
-// u32 little-endian length, the payload; out `S` size, `H` history, `O` output, `X` exit code; in
-// `I` keys, `R` size as two u16 little-endian) and passes them to the board page.
-//
-// Adapted from the original app's card terminal host (src/cardTerminal.ts,
-// r-spring/entomatical development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL
-// version 3 by its LICENSE file): the output batching (16 ms or 16 KiB, DATA_BATCH_MS and
-// DATA_BATCH_BYTES there) and the shape of the messages to the page. Changed: there is no pty and no
-// headless xterm here. The session belongs to the command that holds it; this file only attaches to
-// it, and closing the attach leaves the session running. Frames replace the original's IPC.
+// F89: real terminal inside an open card of a held running task (Sidebar 0.6.18, engine 0.19.0).
+// Runs `entomatica attach ID --frames --history N` over piped stdio (`S`/`H`/`O`/`X`/`I`/`R` frames).
+// Adapted from r-spring/entomatical (src/cardTerminal.ts, development/entomatica at 1a7e7f0, GPL-3.0):
+// 16 ms / 16 KiB output batching and webview message shapes. Changed: attaches via frames, no local pty.
 
 const { EventEmitter } = require('events');
 const { StringDecoder } = require('string_decoder');
 const cp = require('child_process');
+const { atLeast, clampInt, endChild, reason } = require('./host-util');
 
 const TAG = Object.freeze({ SIZE: 0x53, HISTORY: 0x48, OUTPUT: 0x4f, EXIT: 0x58, INPUT: 0x49, RESIZE: 0x52 });
-const HEADER = 5;
-// The command refuses a frame larger than 8 MiB from its client (wire.rs LARGEST). History it
-// sends may be larger than one screen, so frames from it are allowed up to 64 MiB.
-const LARGEST_OUT = 8 << 20;
-const LARGEST_IN = 64 << 20;
-const INPUT_CHUNK = 64 << 10;
-// `attach ID --frames` ends with this when the session's holder is from before 0.19.0 (attach.rs NO_SIZE).
-const NO_SIZE = 3;
-const BATCH_MS = 16;
-const BATCH_BYTES = 16 * 1024;
-const FRAMES_SINCE = '0.19.0';
-const STDERR_KEPT = 4096;
-// entomatica.cardTerminal.scrollback keeps up to MAX_SCROLLBACK lines in xterm; initial attach
-// fetches at most MAX_HISTORY scrolled-off lines via `attach --history`.
-const MAX_SCROLLBACK = 100000;
-const MAX_HISTORY = 10000;
-
-function parts(version) {
-  return String(version || '')
-    .replace(/^v/, '')
-    .split(/[.-]/)
-    .slice(0, 3)
-    .map((n) => parseInt(n, 10) || 0);
-}
-
-function atLeast(version, least) {
-  if (!version) return false;
-  const have = parts(version);
-  const want = parts(least);
-  for (let i = 0; i < 3; i++) {
-    if ((have[i] || 0) !== (want[i] || 0)) return (have[i] || 0) > (want[i] || 0);
-  }
-  return true;
-}
+const HEADER = 5, LARGEST_OUT = 8 << 20, LARGEST_IN = 64 << 20, INPUT_CHUNK = 64 << 10;
+const NO_SIZE = 3, BATCH_MS = 16, BATCH_BYTES = 16 * 1024, FRAMES_SINCE = '0.19.0';
+const STDERR_KEPT = 4096, MAX_SCROLLBACK = 100000, MAX_HISTORY = 10000;
+const SESSION_EVENTS = [
+  ['size', 'cardTermSize'], ['history', 'cardTermHistory'], ['output', 'cardTermData'],
+  ['exit', 'cardTermExit'], ['fallback', 'cardTermFallback'], ['closed', 'cardTermClosed'],
+];
 
 const supportsFrames = (version) => atLeast(version, FRAMES_SINCE);
-
-// A task's number, as the page or a setting gives it: a positive whole number, or nothing.
-function taskId(value) {
-  const n = typeof value === 'number' ? value : typeof value === 'string' && /^[1-9]\d{0,9}$/.test(value) ? Number(value) : NaN;
+const taskId = (v) => {
+  const n = typeof v === 'number' ? v : typeof v === 'string' && /^[1-9]\d{0,9}$/.test(v) ? Number(v) : NaN;
   return Number.isSafeInteger(n) && n > 0 && n <= 0xffffffff ? n : 0;
-}
+};
 
 function encodeFrame(tag, payload) {
   const body = Buffer.isBuffer(payload) ? payload : Buffer.from(payload == null ? '' : String(payload), 'utf8');
@@ -75,18 +39,10 @@ function sizeBytes(cols, rows) {
   return out;
 }
 
-function readSize(payload) {
-  return payload && payload.length === 4 ? { cols: payload.readUInt16LE(0), rows: payload.readUInt16LE(2) } : null;
-}
+const readSize = (p) => (p && p.length === 4 ? { cols: p.readUInt16LE(0), rows: p.readUInt16LE(2) } : null);
 
-// Frames from a stream that arrives in pieces of any size: a header or a payload may be split
-// across reads, and one read may hold many frames.
 class FrameParser {
-  constructor(largest = LARGEST_IN) {
-    this.largest = largest;
-    this.buffer = Buffer.alloc(0);
-  }
-
+  constructor(largest = LARGEST_IN) { this.largest = largest; this.buffer = Buffer.alloc(0); }
   push(chunk) {
     this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : Buffer.from(chunk);
     const frames = [];
@@ -99,27 +55,11 @@ class FrameParser {
     }
     return frames;
   }
-
-  get pending() {
-    return this.buffer.length;
-  }
+  get pending() { return this.buffer.length; }
 }
 
-const clampInt = (value, least, most, fallback) => {
-  const n = Number(value);
-  return Number.isFinite(n) ? Math.max(least, Math.min(most, Math.round(n))) : fallback;
-};
-
-// entomatica.cardTerminal.* from the editor's settings, each checked and kept in range.
 function readSettings(config) {
-  const get = (key, fallback) => {
-    try {
-      const value = config && typeof config.get === 'function' ? config.get(key, fallback) : fallback;
-      return value === undefined ? fallback : value;
-    } catch {
-      return fallback;
-    }
-  };
+  const get = (k, fb) => { try { const v = config?.get?.(k, fb); return v === undefined ? fb : v; } catch { return fb; } };
   const family = get('fontFamily', '');
   return {
     enabled: get('enabled', true) !== false,
@@ -131,52 +71,28 @@ function readSettings(config) {
   };
 }
 
-// One attach: the command's process, the frames both ways, and what it said when it ended.
-// Events: size {cols, rows}, history string, output string (batched), exit {code},
-// fallback {reason, old, code} when it ended before giving a size, closed {code, error} after.
 class CardTerminalSession extends EventEmitter {
   constructor({ cli, root, id, history = 0, spawn = cp.spawn, prefix = [], batchMs = BATCH_MS, batchBytes = BATCH_BYTES } = {}) {
     super();
-    this.cli = cli;
-    this.root = root;
-    this.id = taskId(id);
-    this.history = clampInt(history, 0, MAX_HISTORY, 0);
-    this.spawnFn = spawn;
-    this.prefix = Array.isArray(prefix) ? prefix.map(String) : [];
-    this.batchMs = batchMs;
-    this.batchBytes = batchBytes;
-    this.parser = new FrameParser();
-    this.decoder = new StringDecoder('utf8');
-    this.pending = '';
-    this.pendingBytes = 0;
-    this.timer = undefined;
-    this.late = undefined;
-    this.sized = false;
-    this.exited = false;
-    this.closing = false;
-    this.failed = false;
-    this.ended = false;
-    this.stderr = '';
-    this.lastSize = '';
-    this.child = undefined;
+    Object.assign(this, {
+      cli, root, id: taskId(id), history: clampInt(history, 0, MAX_HISTORY, 0), spawnFn: spawn,
+      prefix: Array.isArray(prefix) ? prefix.map(String) : [], batchMs, batchBytes,
+      parser: new FrameParser(), decoder: new StringDecoder('utf8'),
+      pending: '', pendingBytes: 0, timer: undefined, late: undefined, clearClose: undefined,
+      sized: false, exited: false, closing: false, failed: false, ended: false, stderr: '', lastSize: '', child: undefined,
+    });
   }
 
-  args() {
-    return [...this.prefix, ...(this.root ? ['--project', this.root] : []), 'attach', String(this.id), '--frames', '--history', String(this.history)];
-  }
+  args() { return [...this.prefix, ...(this.root ? ['--project', this.root] : []), 'attach', String(this.id), '--frames', '--history', String(this.history)]; }
 
   start() {
     if (!this.id) throw new Error('A card terminal needs a task number that is a positive whole number');
     if (!this.cli) throw new Error('The entomatica command was not found');
-    // Piped, with no window of its own: never DETACHED_PROCESS, so no console is left behind.
-    const child = this.spawnFn(this.cli, this.args(), { cwd: this.root || undefined, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-    this.child = child;
-    child.stdout.on('data', (chunk) => this.take(chunk));
-    child.stderr.on('data', (chunk) => {
-      this.stderr = (this.stderr + chunk.toString('utf8')).slice(-STDERR_KEPT);
-    });
+    const child = (this.child = this.spawnFn(this.cli, this.args(), { cwd: this.root || undefined, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }));
+    child.stdout.on('data', (c) => this.take(c));
+    child.stderr.on('data', (c) => { this.stderr = (this.stderr + c.toString('utf8')).slice(-STDERR_KEPT); });
     child.stdin.on('error', () => {});
-    child.on('error', (error) => this.finish(null, error && error.message ? error.message : String(error)));
+    child.on('error', (err) => this.finish(null, reason(err)));
     child.on('close', (code) => this.finish(code, ''));
     return this;
   }
@@ -184,11 +100,9 @@ class CardTerminalSession extends EventEmitter {
   take(chunk) {
     if (this.ended || this.failed) return;
     let frames;
-    try {
-      frames = this.parser.push(chunk);
-    } catch (error) {
+    try { frames = this.parser.push(chunk); } catch (err) {
       this.failed = true;
-      this.stderr = (this.stderr + `\n${error.message}`).slice(-STDERR_KEPT);
+      this.stderr = (this.stderr + `\n${err.message}`).slice(-STDERR_KEPT);
       this.kill();
       this.finish(null, '');
       return;
@@ -197,22 +111,12 @@ class CardTerminalSession extends EventEmitter {
       if (tag === TAG.SIZE) {
         const size = readSize(payload);
         if (!size) continue;
-        this.flush();
-        this.sized = true;
-        // Another terminal changed it: the size asked for last is no longer the session's.
+        this.flush(); this.sized = true;
         if (`${size.cols}x${size.rows}` !== this.lastSize) this.lastSize = '';
         this.emit('size', size);
-      } else if (tag === TAG.HISTORY) {
-        this.flush();
-        this.emit('history', payload.toString('utf8'));
-      } else if (tag === TAG.OUTPUT) {
-        this.queue(payload);
-      } else if (tag === TAG.EXIT && payload.length === 4) {
-        this.flush(true);
-        this.exited = true;
-        this.emit('exit', { code: payload.readInt32LE(0) });
-      }
-      // Any other tag is passed over, as the command does.
+      } else if (tag === TAG.HISTORY) { this.flush(); this.emit('history', payload.toString('utf8')); }
+      else if (tag === TAG.OUTPUT) this.queue(payload);
+      else if (tag === TAG.EXIT && payload.length === 4) { this.flush(true); this.exited = true; this.emit('exit', { code: payload.readInt32LE(0) }); }
     }
   }
 
@@ -220,35 +124,22 @@ class CardTerminalSession extends EventEmitter {
     this.pending += this.decoder.write(payload);
     this.pendingBytes += payload.length;
     if (this.pendingBytes >= this.batchBytes) return this.flush();
-    if (!this.timer) {
-      this.timer = setTimeout(() => this.flush(), this.batchMs);
-      if (this.timer.unref) this.timer.unref();
-    }
-    return undefined;
+    if (!this.timer) { this.timer = setTimeout(() => this.flush(), this.batchMs); this.timer.unref?.(); }
   }
 
   flush(end = false) {
-    clearTimeout(this.timer);
-    this.timer = undefined;
+    clearTimeout(this.timer); this.timer = undefined;
     if (end) this.pending += this.decoder.end();
-    const data = this.pending;
-    this.pending = '';
-    this.pendingBytes = 0;
+    const data = this.pending; this.pending = ''; this.pendingBytes = 0;
     if (data) this.emit('output', data);
   }
 
   write(tag, payload) {
-    const child = this.child;
-    if (this.ended || !child || !child.stdin || child.stdin.destroyed || child.stdin.writableEnded) return false;
-    try {
-      child.stdin.write(encodeFrame(tag, payload));
-      return true;
-    } catch {
-      return false;
-    }
+    const s = this.child?.stdin;
+    if (this.ended || !s || s.destroyed || s.writableEnded) return false;
+    try { s.write(encodeFrame(tag, payload)); return true; } catch { return false; }
   }
 
-  // Keys from the page: raw bytes for the session's terminal, sent in pieces the command accepts.
   input(data) {
     const bytes = Buffer.isBuffer(data) ? data : Buffer.from(typeof data === 'string' ? data : '', 'utf8');
     if (!bytes.length) return false;
@@ -267,171 +158,78 @@ class CardTerminalSession extends EventEmitter {
     return true;
   }
 
-  // Leave: closing the command's input ends the attach and leaves the session running. One that
-  // does not end by itself is ended, so that nothing outlives the card.
   close() {
-    const child = this.child;
-    if (!child || this.ended || this.closing) return;
+    if (!this.child || this.ended || this.closing) return;
     this.closing = true;
-    this.late = setTimeout(() => this.kill(), 1500);
-    if (this.late.unref) this.late.unref();
-    try {
-      child.stdin.end();
-    } catch {
-      clearTimeout(this.late);
-      this.late = undefined;
-      this.kill();
-    }
+    this.clearClose = endChild(this.child, 1500, () => this.kill());
   }
 
-  kill() {
-    try {
-      if (this.child && this.child.exitCode === null && !this.child.killed) this.child.kill();
-    } catch {
-      // already gone
-    }
-  }
+  kill() { try { if (this.child && this.child.exitCode === null && !this.child.killed) this.child.kill(); } catch {} }
 
   finish(code, error) {
     if (this.ended) return;
-    clearTimeout(this.late);
-    this.late = undefined;
-    this.flush(true);
-    this.ended = true;
+    if (this.clearClose) { this.clearClose(); this.clearClose = undefined; }
+    this.flush(true); this.ended = true;
     const said = (error || this.stderr).trim();
     if (!this.sized) {
       const old = code === NO_SIZE;
-      this.emit('fallback', {
-        code,
-        old,
-        reason: said || (old ? 'The session is held by a command from before 0.19.0, which does not give its size.' : 'The terminal could not attach to this session.'),
-      });
+      this.emit('fallback', { code, old, reason: said || (old ? 'The session is held by a command from before 0.19.0, which does not give its size.' : 'The terminal could not attach to this session.') });
     } else this.emit('closed', { code, error: said });
   }
 }
 
-// The editor's side for every board page: one attach per page and task, started and stopped by
-// the page. Messages in: cardTermOpen {id, gen}, cardTermInput {id, gen, data}, cardTermResize
-// {id, gen, cols, rows}, cardTermClose {id, gen}. Out, each with id and gen: cardTermSize,
-// cardTermHistory, cardTermData, cardTermExit, cardTermFallback, cardTermClosed.
 class CardTerminalHost {
   constructor({ cliPath, root, command, settings, spawn = cp.spawn, post } = {}) {
-    this.cliPath = cliPath || (() => '');
-    this.root = root || (() => '');
-    this.command = command || (() => '');
-    this.settings = settings || (() => readSettings(undefined));
-    this.spawn = spawn;
-    this.post = post || ((webview, message) => webview.postMessage(message));
-    this.pages = new Map();
+    Object.assign(this, {
+      cliPath: cliPath || (() => ''), root: root || (() => ''), command: command || (() => ''),
+      settings: settings || (() => readSettings(undefined)), spawn, post: post || ((w, m) => w.postMessage(m)), pages: new Map(),
+    });
   }
 
-  static handles(message) {
-    return !!message && typeof message.type === 'string' && message.type.startsWith('cardTerm');
-  }
+  static handles(m) { return Boolean(m && typeof m.type === 'string' && m.type.startsWith('cardTerm')); }
 
   handle(message, webview) {
     if (!CardTerminalHost.handles(message)) return false;
     const id = taskId(message.id);
-    const gen = Number.isSafeInteger(message.gen) ? message.gen : 0;
     if (!id) return true;
-    const sessions = this.pages.get(webview);
-    const running = sessions && sessions.get(id);
-    switch (message.type) {
-      case 'cardTermOpen':
-        this.open(webview, id, gen);
-        break;
-      case 'cardTermInput':
-        if (running && running.gen === gen && typeof message.data === 'string' && message.data.length <= LARGEST_OUT / 4) running.session.input(message.data);
-        break;
-      case 'cardTermResize':
-        if (running && running.gen === gen) running.session.resize(message.cols, message.rows);
-        break;
-      case 'cardTermClose':
-        if (running && running.gen === gen) this.stop(webview, id);
-        break;
-      default:
-        break;
-    }
+    const gen = Number.isSafeInteger(message.gen) ? message.gen : 0;
+    const running = this.pages.get(webview)?.get(id), same = running && running.gen === gen;
+    if (message.type === 'cardTermOpen') this.open(webview, id, gen);
+    else if (message.type === 'cardTermInput' && same && typeof message.data === 'string' && message.data.length <= LARGEST_OUT / 4) running.session.input(message.data);
+    else if (message.type === 'cardTermResize' && same) running.session.resize(message.cols, message.rows);
+    else if (message.type === 'cardTermClose' && same) this.stop(webview, id);
     return true;
   }
 
   open(webview, id, gen) {
     this.stop(webview, id);
-    const tell = (type, extra = {}) => {
-      try {
-        this.post(webview, { type, id, gen, ...extra });
-      } catch {
-        // the page has gone
-      }
-    };
+    const tell = (type, extra = {}) => { try { this.post(webview, { type, id, gen, ...extra }); } catch {} };
     const settings = this.settings() || {};
     if (settings.enabled === false || !supportsFrames(this.command())) {
-      tell('cardTermFallback', { reason: 'The terminal in a card needs the entomatica command 0.19.0 or later.', old: true, code: null });
-      return;
+      return tell('cardTermFallback', { reason: 'The terminal in a card needs the entomatica command 0.19.0 or later.', old: true, code: null });
     }
     const session = new CardTerminalSession({ cli: this.cliPath(), root: this.root(), id, history: Math.min(settings.scrollback || 0, MAX_HISTORY), spawn: this.spawn });
     let sessions = this.pages.get(webview);
     if (!sessions) this.pages.set(webview, (sessions = new Map()));
     const entry = { gen, session };
     sessions.set(id, entry);
-    // Only the attach the page has now is heard. A page that reloads counts from 1 again, so an
-    // older attach that is still ending could not be told apart there.
-    const hear = (event, type) => session.on(event, (what) => {
-      if (sessions.get(id) !== entry) return;
-      if (event === 'fallback' || event === 'closed') sessions.delete(id);
-      tell(type, typeof what === 'string' ? { data: what } : what);
-    });
-    hear('size', 'cardTermSize');
-    hear('history', 'cardTermHistory');
-    hear('output', 'cardTermData');
-    hear('exit', 'cardTermExit');
-    hear('fallback', 'cardTermFallback');
-    hear('closed', 'cardTermClosed');
-    try {
-      session.start();
-    } catch (error) {
-      sessions.delete(id);
-      tell('cardTermFallback', { reason: error.message, old: false, code: null });
+    for (const [ev, type] of SESSION_EVENTS) {
+      session.on(ev, (what) => {
+        if (sessions.get(id) !== entry) return;
+        if (ev === 'fallback' || ev === 'closed') sessions.delete(id);
+        tell(type, typeof what === 'string' ? { data: what } : what);
+      });
     }
+    try { session.start(); } catch (err) { sessions.delete(id); tell('cardTermFallback', { reason: err.message, old: false, code: null }); }
   }
 
-  stop(webview, id) {
-    const sessions = this.pages.get(webview);
-    const entry = sessions && sessions.get(id);
-    if (!entry) return;
-    sessions.delete(id);
-    entry.session.close();
-  }
-
-  // A page that has gone: every attach it had is left, and its sessions keep running.
-  detach(webview) {
-    const sessions = this.pages.get(webview);
-    if (!sessions) return;
-    this.pages.delete(webview);
-    for (const { session } of sessions.values()) session.close();
-  }
-
-  dispose() {
-    for (const webview of [...this.pages.keys()]) this.detach(webview);
-  }
+  stop(webview, id) { const s = this.pages.get(webview), e = s?.get(id); if (e) { s.delete(id); e.session.close(); } }
+  detach(webview) { const s = this.pages.get(webview); if (s) { this.pages.delete(webview); for (const { session } of s.values()) session.close(); } }
+  dispose() { for (const w of [...this.pages.keys()]) this.detach(w); }
 }
 
 module.exports = {
-  TAG,
-  NO_SIZE,
-  BATCH_MS,
-  BATCH_BYTES,
-  FRAMES_SINCE,
-  MAX_SCROLLBACK,
-  MAX_HISTORY,
-  atLeast,
-  supportsFrames,
-  taskId,
-  encodeFrame,
-  sizeBytes,
-  readSize,
-  FrameParser,
-  readSettings,
-  CardTerminalSession,
-  CardTerminalHost,
+  TAG, NO_SIZE, BATCH_MS, BATCH_BYTES, FRAMES_SINCE, MAX_SCROLLBACK, MAX_HISTORY,
+  atLeast, supportsFrames, taskId, encodeFrame, sizeBytes, readSize, FrameParser,
+  readSettings, CardTerminalSession, CardTerminalHost,
 };
