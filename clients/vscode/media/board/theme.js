@@ -148,6 +148,8 @@ const BoardTheme = (() => {
     if (Object.hasOwn(PRESETS, p)) return [k === "hc" ? {} : PRESETS[p][k === "light" ? "light" : "dark"], false];
     const saved = p.startsWith("theme:") && readThemes(look).find((r) => r.id === p.slice(6));
     if (saved) return [saved.theme.properties, true];
+    // A palette of another version, or a theme since deleted: the pickers say Follow VS Code, so it is drawn.
+    if (!PALETTES.some(([v]) => v === p)) return [{}, false];
     return [HARBOUR[p === "harbour-light" || (p !== "harbour-dark" && k === "light") ? "light" : "dark"], true];
   }
   function resolveWith(props, k, theme, look) {
