@@ -1,5 +1,5 @@
 // Where the New task form starts: on the agent, sign-in, model, effort, permission and place of the
-// last task added on this board, with its two switches (Own worktree, Start it now). The board keeps
+// last task added on this board, with its switches (Ultracode, Own worktree, Start it now). The board keeps
 // them as the pref ui.new-task, written when a task is added, so every view and window starts
 // there. A view's own unsent draft wins: one with words in it, or one you changed since its last
 // add. The page uses it (card.js) and the host test reads it, so it loads in both, as order.js does.
@@ -21,7 +21,7 @@
   // Every agent has a panel of its own. The form falls back to a terminal when the command is too
   // old to open it.
   const PANELS = PROVIDERS;
-  const SETTINGS = ['account', 'model', 'effort', 'permission', 'place'];
+  const SETTINGS = ['account', 'model', 'effort', 'permission', 'ultracode', 'place'];
   // The most permissive permission, which every agent has under a name of its own.
   const MOST_PERMISSIVE = 'bypass';
   const text = (value, most) => (typeof value === 'string' && value.length <= most && !/[\r\n]/.test(value) ? value.trim() : '');
@@ -35,6 +35,8 @@
       model: provider ? text(value.model, 200) : '',
       effort: provider && typeof value.effort === 'string' && EFFORT.test(value.effort) ? value.effort : '',
       permission: provider && PERMISSIONS.includes(value.permission) ? value.permission : '',
+      // Claude's alone.
+      ultracode: provider === 'claude' && ['on', 'off'].includes(value.ultracode) ? value.ultracode : '',
       place: PLACES.includes(value.place) && (value.place !== 'panel' || PANELS.includes(provider)) ? value.place : 'terminal',
       worktree: value.worktree === true,
       start: value.start === true,
@@ -57,9 +59,9 @@
   // ui.defaults, ui.last.<agent> and ui.new-task (all there was before each agent kept its own). A
   // model or an effort nobody chose stays empty, and the menus pick the agent's own first choice.
   function forProvider(provider, { defaults, last, recent } = {}) {
-    if (!PROVIDERS.includes(provider)) return { account: '', model: '', effort: '', permission: '', place: 'terminal' };
+    if (!PROVIDERS.includes(provider)) return { account: '', model: '', effort: '', permission: '', ultracode: '', place: 'terminal' };
     const used = take(last && typeof last === 'object' ? { ...last, provider } : recent && recent.provider === provider ? recent : {}) || {};
-    const out = { account: '', model: '', effort: '', permission: '', place: 'terminal' };
+    const out = { account: '', model: '', effort: '', permission: '', ultracode: '', place: 'terminal' };
     for (const key of SETTINGS) if (used[key]) out[key] = used[key];
     Object.assign(out, setFor(defaults, provider));
     if (!out.permission) out.permission = MOST_PERMISSIVE;

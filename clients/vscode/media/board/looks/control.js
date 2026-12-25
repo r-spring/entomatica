@@ -2,7 +2,7 @@
 // across multiple providers, accounts, models, effort levels, and permission modes.
 //
 // Five core elements wired directly to Entomatica's real engine:
-//   1. One-click Run Recipes (saved provider + model + effort + permission + place + account pills)
+//   1. One-click Run Recipes (saved provider + model + effort + permission + ultracode + place + account pills)
 //   2. Visual Effort Signal Meter (1-5 bars) & Permission Posture (dashed=plan, solid=ask/edits/auto, hazard corner=bypass)
 //   3. Drag-to-Dispatch Fleet Strip (live headroom bars, clickable running-task dots, drag queued cards onto provider docks)
 //   4. Pinned Decision Bar (surfaces needs-input / limited / interrupted cards with exact question + inline actions)
@@ -41,11 +41,12 @@
     const effort = Object.hasOwn(EFFORT_LEVELS, effortRaw) ? effortRaw : "";
     const permRaw = typeof raw.permission === "string" ? raw.permission.trim().toLowerCase() : "";
     const permission = VALID_PERMS.has(permRaw) ? permRaw : "";
+    const ultracode = provider === "claude" && (raw.ultracode === "on" || raw.ultracode === "off") ? raw.ultracode : "";
     const placeRaw = typeof raw.place === "string" ? raw.place.trim().toLowerCase() : "";
     const place = VALID_PLACES.has(placeRaw) ? placeRaw : "";
     const account = provider === "antigravity" ? "" : (typeof raw.account === "string" ? raw.account.trim().slice(0, 80) : "");
     const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim().slice(0, 40) : name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "recipe";
-    return { id, name, provider, model, effort, permission, place, account };
+    return { id, name, provider, model, effort, permission, ultracode, place, account };
   }
 
   function resolveRecipes(look) {
@@ -183,9 +184,11 @@
     return el("span", { className: `cd-perm ${p}`, title: tips[p] || `Permission: ${words[p] || p}` }, words[p] || p);
   }
 
+  const ultracodeEl = (t) => (t.ultracode === "on" ? el("span", { textContent: "Ultracode", title: "Its Claude sessions start with Ultracode on: many agents in parallel, which uses far more of the account’s limits." }) : null);
+
   function recipeMeta(r) {
     const prov = r.provider ? (PROVIDER_NAMES[r.provider] || r.provider) : "Terminal";
-    const parts = [prov.toLowerCase() === r.name.toLowerCase() ? "" : prov, r.model, r.effort && effortName(r.provider, r.effort), r.permission === "plan" || r.permission === "bypass" ? permissionName(r.provider, r.permission) : ""].filter(Boolean);
+    const parts = [prov.toLowerCase() === r.name.toLowerCase() ? "" : prov, r.model, r.effort && effortName(r.provider, r.effort), r.ultracode === "on" && "Ultracode", r.permission === "plan" || r.permission === "bypass" ? permissionName(r.provider, r.permission) : ""].filter(Boolean);
     return parts.join(" · ");
   }
 
@@ -241,7 +244,7 @@
       if (made) saveRecipesList([...recipes, made]);
       nameIn.hidden = true;
       setText(saveBtn, "+ Save recipe");
-    }, "Save the current Agent, Model, Effort, Permission, Place and Account as a one-click Run Recipe", "b-ghost");
+    }, "Save the current Agent, Model, Effort, Ultracode, Permission, Place and Account as a one-click Run Recipe", "b-ghost");
     nameIn.addEventListener("keydown", (e) => {
       if (e.key === "Enter") { e.preventDefault(); saveBtn.click(); }
       else if (e.key === "Escape") { e.preventDefault(); nameIn.hidden = true; setText(saveBtn, "+ Save recipe"); }
@@ -376,7 +379,7 @@
         ageSpan(t.updatedAt, "short")),
       el("div", { className: "cd-meta" },
         el("span", { className: "cd-agent" }, el("span", { className: "cd-dot" }), providerLabel(t), modelName(t) ? ` · ${modelName(t)}` : ""),
-        effortMeterEl(t.effort, key),
+        effortMeterEl(t.effort, key), ultracodeEl(t),
         permBadgeEl(t.permission, t.provider),
         t.account ? el("span", { textContent: t.account }) : null,
         t.isolated ? el("span", { textContent: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." }) : null,
@@ -437,7 +440,7 @@
         ageSpan(t.updatedAt, "short")),
       el("div", { className: "cd-meta" },
         el("span", { className: "cd-agent" }, el("span", { className: "cd-dot" }), providerLabel(t), modelName(t) ? ` · ${modelName(t)}` : ""),
-        effortMeterEl(t.effort, key),
+        effortMeterEl(t.effort, key), ultracodeEl(t),
         permBadgeEl(t.permission, t.provider),
         t.account ? el("span", { textContent: t.account }) : null,
         ...noticeChips(t)),

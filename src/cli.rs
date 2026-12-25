@@ -91,6 +91,10 @@ Tasks
       --provider claude|codex|grok|antigravity
       --model M  --effort E  --account A
       --permission ask|edits|auto|bypass|plan
+      --ultracode on|off       Whether a Claude task's sessions run with Ultracode: dynamic
+                               workflows, many agents at once, on every task. It uses far more of
+                               the account's limits, so only the user sets it. Without it, or with
+                               '', Claude Code's own settings decide
       --place terminal|held|panel      Where the session opens. See Sessions
       --parent ID
       --after A,B              Wait until these tasks are done before it may start. '' clears
@@ -617,6 +621,7 @@ impl Opts {
             effort: self.get("effort"),
             account: self.get("account"),
             permission: self.get("permission"),
+            ultracode: self.get("ultracode"),
             place: self.get("place"),
             parent: self.get("parent").map(|p| target(&p)).transpose()?,
             after: self
@@ -643,6 +648,9 @@ impl Opts {
             fields.checks.is_none() || own_checked()?.is_none(),
             "Only the user sets a task's checks. Say in the task's prompt what its work must pass"
         );
+        if fields.ultracode.is_some() {
+            user_only("turns Ultracode on or off for a task")?;
+        }
         if let Some(p) = fields.provider.as_deref().filter(|p| !p.is_empty()) {
             ensure!(
                 PROVIDERS.contains(&p),
@@ -684,13 +692,14 @@ fn changes(f: &Fields) -> bool {
         || f.effort.is_some()
         || f.account.is_some()
         || f.permission.is_some()
+        || f.ultracode.is_some()
         || f.place.is_some()
         || f.parent.is_some()
         || f.after.is_some()
         || f.checks.is_some()
 }
 
-const FIELDS: [&str; 11] = [
+const FIELDS: [&str; 12] = [
     "prompt",
     "prompt-file",
     "provider",
@@ -698,6 +707,7 @@ const FIELDS: [&str; 11] = [
     "effort",
     "account",
     "permission",
+    "ultracode",
     "place",
     "parent",
     "after",

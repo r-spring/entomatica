@@ -212,6 +212,14 @@ fn claude_settings_with_model(db: &Board, task: &Task, panel: bool) -> Result<(P
             }
         }
     }
+    // Ultracode has no flag of its own: `--effort ultracode` would set the effort as well. In the
+    // file it leaves the effort as it is, in a terminal and in the panel alike (Claude Code 2.1.284
+    // and later). A task told neither leaves it to the user's own settings. The original app does
+    // the same (`writeHooks` in src/board.ts, r-spring/entomatical at 4ebfa50b, GNU GPL v3), where
+    // it can only be turned on.
+    if !task.ultracode.is_empty() {
+        settings["ultracode"] = json!(task.ultracode == "on");
+    }
     // The editor's panel passes its own flags, so there the model and effort travel in the file
     // (and `entomatica-claude` also forwards `--model` and `--effort` on the command line).
     let mut resolved_model = None;
@@ -334,6 +342,13 @@ pub fn permissions(provider: &str) -> &'static [(&'static str, &'static str, &'s
 /// the mode picked in the panel.
 pub fn panel_takes_permission(provider: &str) -> bool {
     matches!(provider, "claude" | "codex")
+}
+
+/// Whether a session can run with Ultracode on a model that takes these efforts. Only Claude Code
+/// has it, and only on a model that takes `xhigh` (its documentation says so, and 2.1.358 asked
+/// about each model it lists agreed, 2026-12-25). On any other it is told and does nothing.
+pub fn takes_ultracode(provider: &str, efforts: &[String]) -> bool {
+    provider == "claude" && efforts.iter().any(|effort| effort == "xhigh")
 }
 
 // Escape a value for inclusion inside a TOML basic string ("...").

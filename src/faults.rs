@@ -64,6 +64,7 @@ fn write(db: &mut Board, action: &str, task: Option<u32>, stage: &str, message: 
                 ("model", &t.model),
                 ("effort", &t.effort),
                 ("permission", &t.permission),
+                ("ultracode", &t.ultracode),
             ] {
                 if !value.is_empty() {
                     line[key] = json!(value);

@@ -579,3 +579,63 @@ fn own_fails_closed_on_malformed_entomatica_task_and_user_only_gates() {
         assert!(stderr.contains("Only the user"), "{args:?} stderr: {stderr}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// 8. Ultracode, a setting of Claude Code's that a task can carry
+
+#[test]
+fn ultracode_reaches_a_claude_start_as_the_user_set_it() {
+    let tmp = scratch("wire-ultracode-");
+    let dir = project(&tmp);
+    ok(&dir, &["init", "2"]);
+    let told = |id: &str| json_of(&ok(&dir, &["__plan", id]))["settings"]["ultracode"].clone();
+    let kept = |id: &str| json_of(&ok(&dir, &["show", id, "--json"]))["task"]["ultracode"].clone();
+
+    // Off is told as well as on, so that it holds where the user's own settings turn it on. A task
+    // told neither says nothing of it.
+    ok(&dir, &["add", "--provider", "claude", "--ultracode", "on", "On"]);
+    ok(&dir, &["add", "--provider", "claude", "--ultracode", "off", "Off"]);
+    ok(&dir, &["add", "--provider", "claude", "Neither"]);
+    assert_eq!(["1", "2", "3"].map(told), [json!(true), json!(false), Value::Null]);
+    assert_eq!(["1", "2", "3"].map(kept), [json!("on"), json!("off"), json!("")]);
+
+    // It can be changed and cleared, an edit of anything else leaves it, and a move to another
+    // provider drops it.
+    ok(&dir, &["edit", "1", "--ultracode", ""]);
+    ok(&dir, &["edit", "2", "--ultracode", "on"]);
+    ok(&dir, &["edit", "2", "--effort", "high"]);
+    assert_eq!(["1", "2"].map(told), [Value::Null, json!(true)]);
+    ok(&dir, &["edit", "2", "--provider", "codex"]);
+    ok(&dir, &["edit", "2", "--provider", "claude"]);
+    assert_eq!(told("2"), Value::Null);
+
+    let session = [("ENTOMATICA_TASK", Some("3"))];
+    for (args, env, why) in [
+        (&["add", "--provider", "codex", "--ultracode", "on", "Codex"][..], &[][..], "Claude Code's own"),
+        (&["add", "--provider", "claude", "--ultracode", "max", "Word"][..], &[][..], "one of: on, off"),
+        (&["add", "--provider", "claude", "--ultracode", "on", "Subtask"][..], &session[..], "Only the user"),
+        (&["edit", "1", "--ultracode", "on"][..], &session[..], "Only the user"),
+    ] {
+        let stderr = err_with(&dir, args, env);
+        assert!(stderr.contains(why), "{args:?} stderr: {stderr}");
+    }
+
+    // A client is told which models take it.
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let listed = json!({
+        "claude": { "at": 1, "account": "", "models": [
+            { "id": "claude-opus-5-6", "efforts": ["low", "high", "xhigh"] }, { "id": "claude-sonnet-4-5", "efforts": ["low", "high"] },
+        ] },
+        "codex": { "at": 1, "account": "", "models": [{ "id": "gpt-6.2-sol", "efforts": ["high", "xhigh"] }] },
+    });
+    std::fs::write(home.join("models.json"), listed.to_string()).unwrap();
+    let report = json_of(&ok(&dir, &["models", "--json"]));
+    let takes = |provider: &str| {
+        let row = report["providers"].as_array().unwrap().iter().find(|row| row["provider"] == provider).unwrap();
+        let each = row["choices"].as_array().unwrap().iter().map(|c| (c["id"].as_str().unwrap().to_owned(), c["ultracode"] == true)).collect::<Vec<_>>();
+        (row["ultracode"] == true, each)
+    };
+    assert_eq!(takes("claude"), (true, vec![("claude-opus-5-6".to_owned(), true), ("claude-sonnet-4-5".to_owned(), false)]));
+    assert_eq!(takes("codex"), (false, vec![("gpt-6.2-sol".to_owned(), false)]));
+}

@@ -243,6 +243,7 @@ pub fn detail(t: &Task, events: &[Event], more: &Value) -> Result<()> {
         ("effort", &t.effort),
         ("account", &t.account),
         ("permission", &t.permission),
+        ("ultracode", &t.ultracode),
         ("session", &t.session),
         ("doing", &t.line),
     ] {

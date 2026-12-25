@@ -38,9 +38,12 @@ test('Control Desk: run recipes default, sanitize, deduplicate, and strip Antigr
       { id: 'r1', name: 'Duplicate id skipped', provider: 'claude' },
       { name: '   ', provider: 'claude' },
       { id: 'r2', name: 'Bad fields', provider: 'nope', effort: 'warp', permission: 'root', place: 'moon' },
+      { id: 'r3', name: 'Ultra', provider: 'claude', ultracode: 'on' },
+      { id: 'r4', name: 'Not Claude', provider: 'codex', ultracode: 'on' },
     ],
   });
-  assert.equal(custom.length, 2);
+  assert.equal(custom.length, 4);
+  assert.deepEqual(custom.map((r) => r.ultracode), ['', '', 'on', ''], 'Ultracode is Claude’s alone');
   assert.equal(custom[0].account, '', 'Antigravity recipes never carry an account');
   assert.equal(custom[0].effort, 'xhigh');
   assert.equal(custom[0].permission, 'bypass');

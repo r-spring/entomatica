@@ -143,16 +143,20 @@ function agentDefaultControls() {
   which.value = defaultsFor;
   const boxes = {
     model: choose("Model", [], "The model a new task starts on."), effort: choose("Effort", [], "The effort a new task starts on."),
+    ultracode: choose("Ultracode", [], ULTRACODE_TIP),
     permission: choose("Permissions", [], "The permission a new task starts on. Until this agent has run a task, Last used is its most permissive one."),
     place: choose("Opens in", [], "Where a new task opens."), account: choose("Account", [], "The account a new task runs on."),
   };
+  const ultracodeField = field("Ultracode", boxes.ultracode);
   let sig = "";
   const paint = () => {
+    ultracodeField.hidden = !agentRow(defaultsFor)?.ultracode;
     const p = defaultsFor, set = BoardStart.setFor(boardPref("defaults", null), p), list = listedModels(p)?.choices || [], choices = list.length ? list : FALLBACK_MODEL_CHOICES[p] || [];
     const chosen = choices.find((c) => c.value === set.model), all = agentRow(p)?.efforts;
     const efforts = chosen && choices.some((c) => c.efforts?.length) ? chosen.efforts || [] : all?.length ? all : Object.keys(EFFORT_NAMES);
     const items = {
       model: choices.map((c) => [c.value, c.label]), effort: efforts.map((e) => [e, effortName(p, e)]), permission: permissionItems(p),
+      ultracode: [["on", "On"], ["off", "Off"]],
       place: [["terminal", "This terminal"], ["held", "A terminal that keeps running"], ...panelPlaces(p).map(([v, label]) => [v, label.replace(/^Opens in /, "")])],
       account: usageOn() ? signInChoices(p) : [["", "This computer’s sign-in"], ...(state.accounts || []).filter((a) => a.provider === p).map((a) => [a.name, a.name])],
     };
@@ -179,7 +183,7 @@ function agentDefaultControls() {
   liveModelMenus.add(defaultsMenu);
   paint();
   return [el("h3", { textContent: "What new tasks start on" }),
-    el("div", { className: "form" }, el("div", { className: "cmp-grid" }, field("Agent", which), field("Model", boxes.model), field("Effort", boxes.effort), field("Permissions", boxes.permission), field("Opens in", boxes.place), field("Account", boxes.account))),
+    el("div", { className: "form" }, el("div", { className: "cmp-grid" }, field("Agent", which), field("Model", boxes.model), field("Effort", boxes.effort), ultracodeField, field("Permissions", boxes.permission), field("Opens in", boxes.place), field("Account", boxes.account))),
     el("p", { className: "muted", textContent: "Set for each agent. Last used follows that agent’s last task here. An agent with no task yet starts on its most permissive permission." })];
 }
 let defaultsMenu = null;

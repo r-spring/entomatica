@@ -826,6 +826,7 @@ pub fn report(only: Option<&str>) -> Result<Value> {
                 "effort_names": names,
                 "permissions": permissions,
                 "panel_takes_permission": provider::panel_takes_permission(provider),
+                "ultracode": provider::takes_ultracode(provider, &efforts),
             })
         })
         .collect();
@@ -833,7 +834,7 @@ pub fn report(only: Option<&str>) -> Result<Value> {
 }
 
 /// What a client's model menu offers for a provider: each choice with the id it runs, its name
-/// and version, and the efforts it takes.
+/// and version, the efforts it takes, and whether a session on it can run with Ultracode.
 pub fn choices(provider: &str, listed: &Listed) -> Vec<Value> {
     let listed = Listed {
         models: listed.models.iter().filter(|m| exact(provider, &m.id)).cloned().collect(),
@@ -848,6 +849,7 @@ pub fn choices(provider: &str, listed: &Listed) -> Vec<Value> {
             "label": if model.label.is_empty() { label(provider, &model.id) } else { model.label.clone() },
             "efforts": efforts,
             "default_effort": model.default_effort,
+            "ultracode": provider::takes_ultracode(provider, efforts),
             "default": model.default,
             "hidden": model.hidden,
         })

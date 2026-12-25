@@ -51,6 +51,7 @@ const FEED_PROTOCOL = 1;
 const PROVIDERS = { claude: 'Claude', codex: 'Codex', grok: 'Grok', antigravity: 'Antigravity' };
 const PLACES = ['terminal', 'held', 'panel'];
 const PERMISSIONS = ['ask', 'edits', 'auto', 'bypass', 'plan'];
+const ULTRACODE = ['on', 'off'];
 const WORKSPACES = ['orbit', 'tracks', 'edition', 'deck'];
 // A prompt this long, or on several lines, goes to the command in a file and not as an argument.
 const LONG_PROMPT = 1000;
@@ -610,7 +611,7 @@ const short = (title) => (title.length > 40 ? title.slice(0, 39) + '\u2026' : ti
 // ---- Wave 5 wiring: the bell, a draft copied between views, pasted attachments ----
 // A draft copied between the sidebar and the editor tab (F229): only the New task form's own fields,
 // each within a size, ever cross. Anything else in the page's message is dropped.
-const PEER_TEXT_KEYS = ['title', 'prompt', 'provider', 'model', 'effort', 'permission', 'place', 'account', 'after', 'checks', 'parentId'];
+const PEER_TEXT_KEYS = ['title', 'prompt', 'provider', 'model', 'effort', 'permission', 'ultracode', 'place', 'account', 'after', 'checks', 'parentId'];
 const PEER_BOOL_KEYS = ['worktree', 'start', 'own'];
 const peerRequestId = (value) => typeof value === 'string' && /^[\w-]{1,64}$/.test(value);
 function peerDraftFields(raw) {
@@ -846,7 +847,8 @@ function refineAnswersOf(given) {
 }
 
 // Each provider's models as `entomatica models --json` prints them: provider -> { at, choices }, and
-// from a command that says them, its permissions and efforts in its own names.
+// from a command that says them, its permissions and efforts in its own names, and whether its
+// sessions can run with Ultracode, on which models.
 function modelsOf(found) {
   const out = {};
   const effort = (e) => typeof e === 'string' && /^[a-z0-9_-]{1,20}$/i.test(e);
@@ -861,6 +863,7 @@ function modelsOf(found) {
         label: typeof c.label === 'string' && c.label.trim() ? c.label.trim().slice(0, 120) : c.value.trim(),
         efforts: (Array.isArray(c.efforts) ? c.efforts : []).filter(effort),
         ...(effort(c.default_effort) ? { defaultEffort: c.default_effort } : {}),
+        ...(c.ultracode === true ? { ultracode: true } : {}),
         default: c.default === true,
         hidden: c.hidden === true,
       }));
@@ -872,6 +875,7 @@ function modelsOf(found) {
       own.panelPermission = row.panel_takes_permission !== false;
     }
     if (Array.isArray(row.efforts)) own.efforts = row.efforts.filter(effort);
+    if (row.ultracode === true) own.ultracode = true;
     if (row.effort_names && typeof row.effort_names === 'object') {
       own.effortNames = Object.fromEntries(Object.entries(row.effort_names).filter(([e, name]) => effort(e) && line(name, 40)).map(([e, name]) => [e, line(name, 40)]));
     }
@@ -2701,6 +2705,8 @@ class Client {
       // The agent's own settings, exactly as the form gave them. Nothing is added to them.
       for (const key of ['model', 'effort', 'account']) if (word(form[key])) args.push('--' + key, word(form[key]));
       if (PERMISSIONS.includes(form.permission)) args.push('--permission', form.permission);
+      // The form has it only where the command says the agent takes it.
+      if (ULTRACODE.includes(form.ultracode)) args.push('--ultracode', form.ultracode);
     }
     if (place !== 'terminal') args.push('--place', place);
     if (positive(form.parent)) args.push('--parent', String(form.parent));
@@ -2805,8 +2811,8 @@ class Client {
       }
       args.push('--title', title);
     }
-    const allow = { provider: PROVIDERS, permission: PERMISSIONS, place: PLACES };
-    for (const key of ['provider', 'model', 'effort', 'account', 'permission', 'place']) {
+    const allow = { provider: PROVIDERS, permission: PERMISSIONS, ultracode: ULTRACODE, place: PLACES };
+    for (const key of ['provider', 'model', 'effort', 'account', 'permission', 'ultracode', 'place']) {
       if (typeof changes[key] !== 'string' || changes[key].length > 200) continue;
       const val = changes[key].trim();
       if (val.startsWith('-')) {
@@ -6883,6 +6889,7 @@ class Client {
           effort: message.effort,
           account: message.account,
           permission: message.permission,
+          ultracode: message.ultracode,
           place: String(message.place || ''),
           prompt: String(message.prompt || ''),
           parent: message.parent,

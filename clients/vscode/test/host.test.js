@@ -1448,6 +1448,14 @@ test('the board is pushed to the page, and the look and the pins go back through
   await page.tell({ type: 'edit', id: 1, changes: { title: 'Later', model: '', place: 'held' } });
   assert.deepEqual(s.fake.sent('edit'), [['edit', '1', '--title', 'Later', '--model', '', '--place', 'held']]);
 
+  // Ultracode goes to the command as it was set, on or off, and only for an agent.
+  for (const [ultracode, provider] of [['on', 'claude'], ['off', 'claude'], ['', 'claude'], ['max', 'claude'], ['on', '']]) await page.tell({ type: 'add', title: 'Ultra', provider, ultracode, place: 'terminal' });
+  assert.deepEqual(s.fake.sent('add').slice(1), [['add', '--provider', 'claude', '--ultracode', 'on', 'Ultra'], ['add', '--provider', 'claude', '--ultracode', 'off', 'Ultra'],
+    ['add', '--provider', 'claude', 'Ultra'], ['add', '--provider', 'claude', 'Ultra'], ['add', 'Ultra']]);
+  await page.tell({ type: 'edit', id: 1, changes: { ultracode: 'on' } });
+  await page.tell({ type: 'edit', id: 1, changes: { ultracode: '' } });
+  assert.deepEqual(s.fake.sent('edit').slice(1), [['edit', '1', '--ultracode', 'on'], ['edit', '1', '--ultracode', '']]);
+
   // The look is the command's to keep, and another open page hears of it at once.
   const other = s.page();
   await other.tell({ type: 'ready' });
@@ -1988,8 +1996,8 @@ test('a saved prompt is written from the words in the box and starts nothing; Sa
 
 test('a form that shows a provider has its models listed once, with no question, and Refresh always asks', async (t) => {
   const models = { providers: [
-    { provider: 'claude', at: 1766100000, account: '', models: [], choices: [{ value: 'opus', id: 'claude-opus-5-5', label: 'Opus', efforts: ['high', 'max'], default: true, hidden: false }] },
-    { provider: 'codex', at: 0, account: '', models: [], choices: [] },
+    { provider: 'claude', at: 1766100000, account: '', models: [], ultracode: true, choices: [{ value: 'opus', id: 'claude-opus-5-5', label: 'Opus', efforts: ['high', 'max'], ultracode: true, default: true, hidden: false }] },
+    { provider: 'codex', at: 0, account: '', models: [], ultracode: false, choices: [] },
   ] };
   const s = await open(t, true, { command: '0.5.0', answers: { models } });
   const page = s.page();
@@ -1998,6 +2006,7 @@ test('a form that shows a provider has its models listed once, with no question,
   const before = reads();
   assert.deepEqual(page.last('models').providers.codex, { at: 0, choices: [] });
   assert.equal(page.last('models').providers.claude.choices[0].id, 'claude-opus-5-5');
+  assert.deepEqual([page.last('models').providers.claude.ultracode, page.last('models').providers.claude.choices[0].ultracode], [true, true]);
 
   const syncs = () => s.fake.sent('models').filter((args) => args[1] === 'sync');
   const now = Math.floor(Date.now() / 1000);
@@ -2497,7 +2506,7 @@ test("a task added from one view makes the next view's form start on the same ag
   // ui.new-task. The add itself runs only the command's add; the pref is the page's to send.
   const one = s.page();
   await one.tell({ type: 'ready' });
-  const form = { provider: 'claude', account: 'work', model: 'opus', effort: 'high', permission: 'plan', place: 'held', worktree: true, start: false };
+  const form = { provider: 'claude', account: 'work', model: 'opus', effort: 'high', permission: 'plan', ultracode: 'on', place: 'held', worktree: true, start: false };
   const before = s.fake.calls.length;
   await one.tell({ type: 'add', title: 'First', prompt: 'Look around', ...form });
   await one.tell({ type: 'pref', key: 'ui.new-task', value: JSON.stringify(start.of(form)) });
@@ -2513,26 +2522,27 @@ test("a task added from one view makes the next view's form start on the same ag
 
   // An unsent draft wins: one with words in it, or one you changed since its last add.
   assert.deepEqual(start.startsFrom({ provider: 'codex', model: 'gpt', prompt: 'Half written' }, kept),
-    { provider: 'codex', account: '', model: 'gpt', effort: '', permission: '', place: 'terminal', worktree: false, start: false });
+    { provider: 'codex', account: '', model: 'gpt', effort: '', permission: '', ultracode: '', place: 'terminal', worktree: false, start: false });
   assert.equal(start.startsFrom({ provider: 'grok', own: true }, kept).provider, 'grok');
   // What the board keeps is read with care: nonsense is dropped.
   const read = start.take({ ...form, permission: 'sudo', account: 'a\nb', place: 'nowhere', provider: 'grok' });
   assert.deepEqual([read.permission, read.account, read.place], ['', '', 'terminal']);
+  assert.equal(read.ultracode, '', 'Ultracode is Claude’s alone');
   assert.equal(start.take('nonsense'), null);
 
   // Each agent starts on what its own last task used, Bypass included. One with no task yet starts
   // on its most permissive permission.
-  const last = { account: 'work', model: 'opus', effort: 'low', permission: 'bypass', place: 'panel' };
+  const last = { account: 'work', model: 'opus', effort: 'low', permission: 'bypass', ultracode: 'on', place: 'panel' };
   await one.tell({ type: 'pref', key: 'ui.last.claude', value: JSON.stringify(last) });
   const three = s.page();
   await three.tell({ type: 'ready' });
   const lastKept = JSON.parse(three.last('prefs').prefs['ui.last.claude']);
   assert.deepEqual(start.forProvider('claude', { last: lastKept, recent: kept }), last);
-  assert.deepEqual(start.forProvider('codex', { recent: kept }), { account: '', model: '', effort: '', permission: 'bypass', place: 'terminal' });
+  assert.deepEqual(start.forProvider('codex', { recent: kept }), { account: '', model: '', effort: '', permission: 'bypass', ultracode: '', place: 'terminal' });
   // A setting fixed for an agent in Controls wins over its last task, for that agent alone. This
   // computer's own sign-in ('') is a choice too, and what cannot be used is left out.
-  const defaults = { claude: { permission: 'plan', account: '', effort: 'no such effort' } };
-  assert.deepEqual(start.forProvider('claude', { defaults, last }), { ...last, permission: 'plan', account: '' });
+  const defaults = { claude: { permission: 'plan', account: '', effort: 'no such effort', ultracode: 'off' } };
+  assert.deepEqual(start.forProvider('claude', { defaults, last }), { ...last, permission: 'plan', account: '', ultracode: 'off' });
   assert.equal(start.forProvider('grok', { defaults }).permission, 'bypass');
   assert.equal(s.terminals.length, 0, 'nothing is started');
 });

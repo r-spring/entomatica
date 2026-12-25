@@ -1163,7 +1163,7 @@ function detailsView(t) {
   const facts = [
     ["Task", `#${t.id}`], ["Opens in", t.provider || t.place !== "terminal" ? placeWords(t) : "A terminal, with the program you pick"],
     ["Works in", t.isolated ? `${t.worktree} on branch ${t.branch}` : "The project folder"],
-    t.provider ? ["Agent", [providerLabel(t), t.model, t.effort && `${effortName(t.provider, t.effort)} effort`].filter(Boolean).join(" · ")] : null, startedAs,
+    t.provider ? ["Agent", [providerLabel(t), t.model, t.effort && `${effortName(t.provider, t.effort)} effort`, t.ultracode && `Ultracode ${t.ultracode}`].filter(Boolean).join(" · ")] : null, startedAs,
     t.account ? ["Account", t.account] : moved ? ["Account", "This computer’s sign-in"] : null, moved ? ["Account usage", moved.text, moved.title] : null,
     t.permission ? ["Permissions", permissionName(t.provider, t.permission)] : null,
     // With a 0.17.0 command: who opened it, when a session did.
@@ -1442,6 +1442,13 @@ function toggleButton(checked, onText, offText, title) {
 }
 const worktreeBox = toggleButton(!!draft.worktree, "Own worktree", "In the project’s folder",
   "Own worktree: creates an isolated Git branch and folder so this task won’t disturb your main workspace. In the project’s folder: edits your current workspace directly. Click to switch.");
+// Claude's Ultracode for this task, shown for an agent and a model that have it. Adapted from the
+// original app's Ultracode switch (F230, media/board/form.js, r-spring/entomatical at 4ebfa50b,
+// GNU GPL v3); changed: a button that says which it is, Claude is told off as well as on, and
+// Claude's next task starts on it as on its other settings.
+const ultracodeBox = toggleButton(draft.ultracode === "on", "Ultracode on", "Ultracode off", `${ULTRACODE_TIP} Click to switch.`);
+ultracodeBox.hidden = true;
+const ultracodeSet = () => (ultracodeBox.hidden ? "" : ultracodeBox.checked ? "on" : "off");
 // With a 0.9.0 command and Own worktree: how often uncommitted work in the worktree is committed,
 // merged with main, and fast-forwarded into the main folder while the task keeps running.
 const SYNC_TO_MAIN_TIP = "Automatically commits uncommitted work in this task’s worktree, merges main into its branch, and fast-forwards your main project folder every few turns while the task keeps running. Never pushes, never stops the task, and leaves its worktree in place.";
@@ -1608,7 +1615,7 @@ const peerCopy = button("Copy sidebar draft", () => { if (peerSync) peerSync.req
 const peerNote = el("span", { className: "muted", role: "status" });
 const peerRow = el("div", { className: "cmp-tpl cmp-peer", hidden: true }, peerCopy, peerNote);
 const composerDraft = () => ({ title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value,
-  place: placeBox.value, account: accountBox.value, after: afterBox.value, checks: checksBox.value, parentId, worktree: worktreeBox.checked, own: formOwn });
+  ultracode: ultracodeBox.checked ? "on" : "off", place: placeBox.value, account: accountBox.value, after: afterBox.value, checks: checksBox.value, parentId, worktree: worktreeBox.checked, own: formOwn });
 const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftSync ? BoardDrafts.createPeerDraftSync({
   send,
   // Idle: no prompt being written, refined or dictated into the box.
@@ -1623,7 +1630,7 @@ const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftS
     modelBox.value = d.model; setSelect(effortBox, d.effort);
     setSelect(permissionBox, d.permission);
     draft.place = d.place; draft.account = d.account; placeBox.value = d.place; accountBox.value = d.account;
-    afterBox.value = d.after; checksBox.value = d.checks; worktreeBox.checked = d.worktree;
+    afterBox.value = d.after; checksBox.value = d.checks; worktreeBox.checked = d.worktree; ultracodeBox.checked = d.ultracode === "on";
     parentId = d.parentId && renderTasksById.has(d.parentId) ? d.parentId : "";
     // The places and sign-ins are offered again for its agent before its own are chosen.
     composerSig = ""; composerFor = null; formOwn = true; startPick = null;
@@ -1741,24 +1748,24 @@ const taskForm = el("section", { className: "form cmp" }, subtaskOf, recipeBarSl
   el("div", { className: "cmp-grid" }, field("", providerBox), field("", modelPicker.pick, modelBox, modelList), field("", effortBox), field("", permissionBox, permissionPicker.note), field("", placeBox, codexPlaceNote, grokPlaceNote), accountField),
   modelPicker.line,
   orderRow,
-  el("div", { className: "cmp-opts" }, worktreeBox, deliverField),
+  el("div", { className: "cmp-opts" }, worktreeBox, ultracodeBox, deliverField),
   eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
 // Only what you do yourself to what the form keeps makes it this view's own: the page's own changes
 // to it say nothing. The switches say so with their click, since their change is the page's.
 const OWN_BOXES = new Set([titleBox, promptBox, providerBox, modelBox, modelPicker.pick, effortBox, permissionBox, placeBox, accountBox, afterBox, checksBox]);
 for (const type of ["input", "change"]) taskForm.addEventListener(type, (e) => { if (e.isTrusted && OWN_BOXES.has(e.target)) markFormOwn(); }, true);
-worktreeBox.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
+for (const box of [worktreeBox, ultracodeBox]) box.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
 const closeComposerBtn = iconButton("Close", "x", () => closeComposer());
 closeComposerBtn.title = "Close the New task form. Your unfinished draft stays saved.";
 const composerBox = el("div", { className: "cmp-wrap" },
   el("div", { className: "cmp-h" }, el("h3", { textContent: "New task" }), agentLegend(), closeComposerBtn), taskForm);
 
 // Control Desk Run Recipes: read or apply one preset combo (provider, model, effort, permission,
-// place, account) without auto-adding or auto-starting anything.
+// ultracode, place, account) without auto-adding or auto-starting anything.
 function currentComposerRecipe() {
   return {
     provider: providerBox.value, model: modelBox.value.trim(), effort: effortBox.value,
-    permission: permissionBox.value, place: placeBox.value, account: accountBox.value,
+    permission: permissionBox.value, ultracode: ultracodeSet(), place: placeBox.value, account: accountBox.value,
   };
 }
 function applyRecipeToComposer(r) {
@@ -1769,6 +1776,7 @@ function applyRecipeToComposer(r) {
   modelBox.value = typeof r.model === "string" ? r.model : "";
   setSelect(effortBox, r.effort);
   setSelect(permissionBox, r.permission);
+  ultracodeBox.checked = r.ultracode === "on";
   const bestAcct = provider && !r.account && typeof bestFreeAccount === "function" ? bestFreeAccount(provider) : (r.account || "");
   draft.place = typeof r.place === "string" ? r.place : "";
   draft.account = provider === "antigravity" ? "" : bestAcct;
@@ -1785,7 +1793,7 @@ function applyRecipeToComposer(r) {
 
 function rememberDraft() {
   vscode.setState({ ...(vscode.getState?.() || {}), draft: { title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value,
-    effort: effortBox.value, permission: permissionBox.value, place: placeBox.value, account: accountBox.value, worktree: worktreeBox.checked,
+    effort: effortBox.value, permission: permissionBox.value, ultracode: ultracodeBox.checked ? "on" : "off", place: placeBox.value, account: accountBox.value, worktree: worktreeBox.checked,
     after: afterBox.value, checks: checksBox.value, own: formOwn } });
   // Whether this view has a draft another view could copy changed, perhaps (F229).
   if (peerSync) peerSync.syncOffer();
@@ -1813,6 +1821,7 @@ function startOn(provider, start = providerStart(provider)) {
   startPick = { provider, account: start.account };
   modelPicker.agentPicked(start);
   setSelect(permissionBox, start.permission); permissionPicker.agentPicked();
+  ultracodeBox.checked = start.ultracode === "on";
   placeBox.value = start.place; draft.place = start.place;
   accountBox.value = ""; draft.account = start.account;
   composerSig = ""; composerFor = null;
@@ -1876,6 +1885,7 @@ function syncComposer() {
   // Refine draft, with a command that has it (refine.js, loaded after this file).
   if (typeof syncRefine === "function") syncRefine();
   for (const menu of liveModelMenus) menu.sync();
+  ultracodeBox.hidden = !takesUltracode(provider, modelBox.value.trim());
   const parent = parentId && renderTasksById.get(parentId);
   if (parentId && !parent && snapshotReady) parentId = "";
   subtaskOf.hidden = !parent; if (parent) setText(subtaskName, `Subtask of ${parent.title}`);
@@ -1927,7 +1937,7 @@ function syncComposer() {
   const action = holds.length ? `Will queue · it waits for ${numbered(holds)}`
     : freeSlot() ? "Add task starts immediately · Queue task leaves it queued" : `Will queue · ${state.occupied} of ${state.limit} slots in use`;
   const settings = [provider ? PROVIDER_NAMES[provider] : "No agent: you pick a program when it starts", provider && modelBox.value.trim(), provider && effortBox.value && `${word(effortBox)} effort`,
-    provider && permissionBox.value && word(permissionBox), word(placeBox), provider && accountBox.value, worktreeBox.checked && "Own worktree",
+    ultracodeSet() === "on" && "Ultracode", provider && permissionBox.value && word(permissionBox), word(placeBox), provider && accountBox.value, worktreeBox.checked && "Own worktree",
     delivers && deliverBox.value !== "0" && `Auto-syncs to main ${word(deliverBox).toLowerCase()}`,
     parent && `Subtask of ${parent.title}`,
     after?.length && `After ${numbered(after)}`, checks?.length && plural(checks.length, "check")].filter(Boolean).join(" · ");
@@ -1952,16 +1962,17 @@ function submitTask(startNow = true) {
   // A Long Horizon test case at the end of the prompt goes with its labels (horizon.js). The editor
   // checks them again against the prompt itself, and keeps a record only with the setting on.
   const longHorizon = provider && typeof activeHorizonAttachment === "function" ? activeHorizonAttachment(prompt) : undefined;
+  const ultracode = ultracodeSet();
   send("add", { title, untitled, prompt: provider ? prompt : "", provider, model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "", permission: provider ? permissionBox.value : "",
-    place: placeBox.value, account: provider ? accountBox.value : "", worktree: worktreeBox.checked, start, parent: parentId ? Number(parentId) : undefined, ...order,
+    ultracode, place: placeBox.value, account: provider ? accountBox.value : "", worktree: worktreeBox.checked, start, parent: parentId ? Number(parentId) : undefined, ...order,
     // Its own delivery setting; the editor changes it after the add only when it differs from what the command gave.
     deliver: worktreeBox.checked && delivering() ? Number(deliverBox.value) : undefined, ...(longHorizon ? { longHorizon } : {}) });
   // Where the next task starts, in every view and window of this board (form-start.js): on this
   // agent, and each agent on what its own last task used.
   const used = BoardStart.of({ provider, account: provider ? accountBox.value : "", model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "",
-    permission: provider ? permissionBox.value : "", place: placeBox.value, worktree: worktreeBox.checked, start });
+    permission: provider ? permissionBox.value : "", ultracode, place: placeBox.value, worktree: worktreeBox.checked, start });
   saveBoardPref("new-task", used);
-  if (provider) saveBoardPref("last." + provider, { account: used.account, model: used.model, effort: used.effort, permission: used.permission, place: used.place });
+  if (provider) saveBoardPref("last." + provider, { account: used.account, model: used.model, effort: used.effort, permission: used.permission, ultracode: used.ultracode, place: used.place });
   formOwn = false; startSig = "";
   titleBox.value = ""; promptBox.value = ""; parentId = ""; afterBox.value = ""; checksBox.value = ""; filledTitle = ""; deliverTouched = false;
   // A refinement of the draft goes with it (refine.js).
@@ -1978,7 +1989,7 @@ for (const box of [titleBox, promptBox, modelBox, afterBox, checksBox]) box.addE
 accountBox.addEventListener("change", () => { accountSwap = ""; startPick = null; draft.account = accountBox.value; if (usageOn() && providerBox.value) saveBoardPref("account." + providerBox.value, accountBox.value); });
 // Switching agents brings that agent's own settings.
 providerBox.addEventListener("change", () => startOn(providerBox.value));
-for (const box of [providerBox, effortBox, permissionBox, placeBox, accountBox, worktreeBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
+for (const box of [providerBox, effortBox, permissionBox, placeBox, accountBox, worktreeBox, ultracodeBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
 taskForm.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !taskButton.disabled) { e.preventDefault(); submitTask(true); } });
 
 // Text the editor sends for the prompt box: a handoff doc's prompt (Load handoff), or the line that
@@ -2130,8 +2141,15 @@ function openTaskEditor(t) {
   // The agent's listed models, as on New task. Its own model and effort stay choices as they are.
   const menu = modelMenu(() => provider.value, model, effort, t.effort, { keepFor: t.provider, unset: { model: !t.model, effort: !t.effort } });
   const allowed = permissionMenu(() => provider.value, () => place.value, permission, { keep: t.permission, keepFor: t.provider, unset: !t.permission });
-  liveModelMenus.add(menu).add(allowed);
-  menu.sync(); allowed.sync();
+  // Ultracode, for Claude on a model that has it. What the task has now stays a choice, as its effort does.
+  const ultracode = choose("Ultracode", [["", "Claude’s own setting"], ["on", "On"], ["off", "Off"]], ULTRACODE_TIP); ultracode.value = t.ultracode;
+  const ultracodeField = field("Ultracode", ultracode), ultracodeShown = { sync: () => {
+    const asItWas = provider.value === t.provider && model.value.trim() === t.model;
+    ultracodeField.hidden = !takesUltracode(provider.value, model.value.trim()) && !(asItWas && t.ultracode);
+  } };
+  liveModelMenus.add(menu).add(allowed).add(ultracodeShown);
+  menu.sync(); allowed.sync(); ultracodeShown.sync();
+  model.addEventListener("input", () => ultracodeShown.sync());
   // No account is offered for a task in Codex's panel (0.15.0): it runs on this window's own.
   const signInField = field("Account", account, accountRoomHere, accountNoteHere);
   const paintSignIn = () => { signInField.hidden = provider.value === "codex" && place.value === "panel" && codexPanels(); };
@@ -2146,6 +2164,7 @@ function openTaskEditor(t) {
     // Back on the agent it had: its own settings again. Another one starts on that agent's.
     const s = provider.value === t.provider ? t : providerStart(provider.value);
     menu.agentPicked(s); setSelect(permission, s.permission);
+    ultracode.value = s.ultracode; ultracodeShown.sync();
     paintAccount(true);
     if ([...account.options].some((o) => o.value === s.account)) account.value = s.account;
     paintAccount(false); placeChoices(); paintSignIn(); paintGrok(); allowed.agentPicked();
@@ -2166,7 +2185,7 @@ function openTaskEditor(t) {
   const save = button("Save", () => {
     // A task in Codex's panel takes this window's one Codex sign-in, so it keeps none of its own.
     const inCodexPanel = provider.value === "codex" && place.value === "panel" && codexPanels();
-    const now = { title: title.value.trim(), prompt: prompt.value, provider: provider.value, model: model.value.trim(), effort: effort.value, permission: permission.value, place: place.value, account: inCodexPanel ? "" : account.value };
+    const now = { title: title.value.trim(), prompt: prompt.value, provider: provider.value, model: model.value.trim(), effort: effort.value, permission: permission.value, ultracode: ultracodeField.hidden ? "" : ultracode.value, place: place.value, account: inCodexPanel ? "" : account.value };
     const changes = Object.fromEntries(Object.entries(now).filter(([key, value]) => value !== t[key] && !(key === "title" && !value)));
     if (deliver && Number(deliver.value) !== t.deliver) changes.deliver = Number(deliver.value);
     if (ordering) {
@@ -2180,9 +2199,9 @@ function openTaskEditor(t) {
   }, "Save your edits to this task.", "b-pri");
   dlg.append(el("div", { className: "row" }, el("h2", { textContent: `Edit #${t.id}` }), el("span", { className: "sp" }), button("Cancel", () => dlg.close(), "Close without saving changes.", "b-sec"), save),
     el("div", { className: "form" }, field("Title", title), field("Prompt", prompt),
-      el("div", { className: "cmp-grid" }, field("Agent", provider), field("Model", menu.pick, model), field("Effort", effort), field("Permissions", permission, allowed.note), field("Opens in", place, grokNote), signInField),
+      el("div", { className: "cmp-grid" }, field("Agent", provider), field("Model", menu.pick, model), field("Effort", effort), ultracodeField, field("Permissions", permission, allowed.note), field("Opens in", place, grokNote), signInField),
       menu.line, ordering ? field("After", after) : null, ordering ? field("Checks", checks) : null, deliver ? field("Sync to main", deliver) : null),
     problem);
-  dlg.addEventListener("close", () => { liveModelMenus.delete(menu); liveModelMenus.delete(allowed); dlg.remove(); }, { once: true });
+  dlg.addEventListener("close", () => { for (const live of [menu, allowed, ultracodeShown]) liveModelMenus.delete(live); dlg.remove(); }, { once: true });
   openDialog(dlg); title.focus();
 }
