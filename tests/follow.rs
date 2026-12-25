@@ -25,13 +25,19 @@ fn scratch(prefix: &str) -> tempfile::TempDir {
         .unwrap()
 }
 
-// The project and the user folder are both named outright, so that no command here can reach the
-// board this test runs beside or the user's own ~/.entomatica.
+// The project and every folder of the user's are named outright, so that no command here can reach
+// the board this test runs beside, or the sign-ins and readings of whoever runs it.
 fn command(place: &Place, args: &[&str]) -> Command {
     let mut command = Command::new(CLI);
     command
         .current_dir(&place.project)
         .env("ENTOMATICA_HOME", &place.home)
+        .env("ENTOMATICA_HORIZON_DIR", place.home.join("horizon"))
+        .env("HOME", place.home.join("user"))
+        .env("USERPROFILE", place.home.join("user"))
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("GROK_HOME")
         .env_remove("ENTOMATICA_PROJECT")
         .env_remove("ENTOMATICA_TASK")
         .env_remove("ENTOMATICA_ATTEMPT")
