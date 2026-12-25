@@ -42,7 +42,8 @@
 // with no model named the panel's Neon is tried first, then the first model it offers. The tab's
 // page, the bridge and the saved state are answered as plain values for the caller to act on, the
 // view type is Entomatica's own, and the saved state names the folder `folder`. A conversation's
-// parent, root and kill are kept in its entry.
+// parent, root, kill and own title are kept in its entry; the tab is titled with that title, never
+// the task's, and its saved state holds none.
 
 const crypto = require('crypto');
 const path = require('path');
