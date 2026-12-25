@@ -64,11 +64,21 @@ fn main() {
         ("background", background),
         ("consoles", consoles),
     ];
+    // One that fails does not hide what the ones after it would say.
+    let mut failed = Vec::new();
     for (name, check) in checks {
         if wanted.is_empty() || wanted.iter().any(|w| w == name) {
-            check();
-            println!("ok {name}");
+            if std::panic::catch_unwind(check).is_ok() {
+                println!("ok {name}");
+            } else {
+                println!("FAILED {name}");
+                failed.push(name);
+            }
         }
+    }
+    if !failed.is_empty() {
+        eprintln!("failed: {}", failed.join(", "));
+        std::process::exit(1);
     }
 }
 
@@ -1373,9 +1383,7 @@ fn reports() {
         "tool_input": { "questions": [{ "question": "Which one?", "options": [{ "label": "First", "description": "Fast" }, { "label": "Second" }] }] } }));
     said("Notification", json!({ "message": "Claude needs your input" }));
     assert_eq!(bench.task(1)["said"], "Two ways.\n\nBoth work.\n\nWhich one?\n- First: Fast\n- Second");
-    // The line that names the handoff doc a prompt came from is for the command, not for the card.
-    said("UserPromptSubmit", json!({ "prompt": "<!-- handoff: docs/handoffs/a.md -->\nSecond question\nwith more" }));
-    assert_eq!(bench.task(1)["line"], "Second question");
+    said("UserPromptSubmit", json!({ "prompt": "Second question\nwith more" }));
     assert_eq!(bench.task(1)["attention"], "working");
     assert!(bench.task(1).get("said").is_none(), "a working task carries none");
     assert_eq!(bench.task(1)["flag"], "");
@@ -1462,7 +1470,9 @@ fn reports() {
         "Claude stopped at the weekly limit: resets Dec 3, 8pm (America/Vancouver)"
     );
     // A turn that stopped for another reason is not called a limit.
-    said("UserPromptSubmit", json!({ "prompt": "Again" }));
+    // The line that names the handoff doc a prompt came from is for the command, not for the card.
+    said("UserPromptSubmit", json!({ "prompt": "<!-- handoff: docs/handoffs/a.md -->\nAgain" }));
+    assert_eq!(bench.task(1)["line"], "Again");
     said(
         "StopFailure",
         json!({ "error": "authentication_failed", "last_assistant_message": "Please run /login" }),
