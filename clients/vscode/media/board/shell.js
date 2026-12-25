@@ -284,7 +284,7 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   if (t.openedBy || t.delegatedUnder) sig += `|dg${renderTasksById.has(t.openedBy) ? 1 : 0}${renderTasksById.has(t.delegatedUnder) ? 1 : 0}`;
   if (delegating()) sig += `|dl${delegationRevs.get(id) || 0}:${delegationSeen.get(id) || 0}`;
   // What Finish on a card in Review does, by this board's own settings (bar.js), which its tip says.
-  if (t.isolated && columnOf(t) === "review") sig += `|fp${finishPush()}${pruneWorktreeOnFinish() ? 1 : 0}`;
+  if (t.isolated && ["review", "needs-input"].includes(columnOf(t))) sig += `|fp${finishPush()}${pruneWorktreeOnFinish() ? 1 : 0}`;
   const finStage = state.finishing?.[id];
   if (finStage) sig += `|fin:${finStage}`;
   const finLog = state.finishLogs?.[id];

@@ -32,7 +32,7 @@ const usageMs = (s) => (typeof s === "number" && Number.isFinite(s) && s > 0 ? s
 // A provider's own sign-in here: the command marks it, and its folder may be one an environment
 // variable names, so an empty folder alone does not tell.
 const isOwnSignIn = (r) => !!r && r.default === true;
-const signInName = (r) => (isOwnSignIn(r) ? "Default account" : (Array.isArray(r.accounts) && r.accounts.length ? r.accounts.join(", ") : "Account"));
+const signInName = (r) => (isOwnSignIn(r) ? "This computer’s sign-in" : (Array.isArray(r.accounts) && r.accounts.length ? r.accounts.join(", ") : "Account"));
 const signInWho = (r) => (typeof r.email === "string" && r.email ? r.email : signInName(r));
 // The name a page sends for a sign-in: none for a provider's own.
 const signInAccount = (r) => (isOwnSignIn(r) ? "" : (Array.isArray(r.accounts) && r.accounts[0]) || "");
@@ -210,14 +210,14 @@ function signInChoices(provider, now = Date.now()) {
     (signInLimit(r, now) ? limited : free).push([name, `${label}${mark || signInLeft(r, now)}`]);
   };
   const own = signInRow(provider, "");
-  add("", `Default account${own?.email ? ` · ${own.email}` : ""}`, own);
+  add("", `This computer’s sign-in${own?.email ? ` · ${own.email}` : ""}`, own);
   for (const a of (state.accounts || []).filter((x) => x.provider === provider)) {
     const r = signInRow(provider, a.name);
     add(a.name, `${a.name}${r?.email && r.email !== a.name ? ` · ${r.email}` : ""}`, r);
   }
   return [...free, ...limited];
 }
-const choiceLabel = (name) => name || "Default account";
+const choiceLabel = (name) => name || "This computer’s sign-in";
 // The first sign-in of a provider, in the order of the choice, that is neither at a limit nor
 // signed out. Undefined when there is none.
 function freeSignIn(provider, now = Date.now()) {

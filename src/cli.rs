@@ -164,7 +164,9 @@ Tasks
                                merged or pushed, and the project folder is not touched. A session
                                may close a task opened under its task's delegation
   delegate ID [--open N] [--total N] [--depth N] [--running N]
-                               Let a task's session start, stop, edit and close the tasks it opens
+                               Every task's session may run subtasks of its own by default;
+                               pref ui.auto_delegate --value 0  turns that off for the board.
+                               This sets one task's limits. Let a task's session start, stop, edit and close the tasks it opens
                                and those they open, within limits: open at once (4), opened in all
                                (100), levels below it (4, at most 8), running at once (the board's
                                limit, and never more). A task it opens starts with a permission no
@@ -172,7 +174,7 @@ Tasks
                                turn, asks a question or ends. Each thing it does is on both tasks'
                                records, in show ID. Again with limits changes them; with none, says
                                them. Only the user
-  delegate ID --off            Take it back. The tasks opened under it stay as they are
+  delegate ID --off            Remove what  delegate ID  set. The tasks opened stay as they are
   delete ID                    Remove a task that is not in a session
   schedule ID --after-reset | --at TIME | --cancel
                                Have a queued task start by itself later: after the next reset of
@@ -755,6 +757,9 @@ fn planned_task(db: &mut Board, mut task: crate::board::Task, shown: Shown) -> R
         "Task #{id} is {}. Only a queued task can start",
         task.state
     );
+    if crate::session::forget_unbegun(db, &task)? {
+        task.session.clear();
+    }
     task.attempt += 1;
     // An attempt that carries the task on starts with the prompt written for that.
     task.prompt = db.opening(id, task.attempt, &task.prompt)?;
@@ -878,6 +883,14 @@ fn check_launch_guards(db: &mut Board, task: &crate::board::Task, anyway: bool) 
     Ok(())
 }
 
+// The task whose session asks this of task `id`, when it asks by delegation.
+fn delegator(db: &mut Board, id: u32) -> Result<Option<u32>> {
+    match own_checked()? {
+        Some(me) if db.delegator(me, id)? => Ok(Some(me)),
+        _ => Ok(None),
+    }
+}
+
 // A start asked for by the session of a task that holds a grant of delegation, of a task opened
 // under it. It starts where it opens, and never in the asking session's own terminal, which nobody
 // watches: a task that opens in a terminal is held instead, where the user can watch it, type into
@@ -890,7 +903,8 @@ fn delegated_start_task(db: &mut Board, me: u32, task: &crate::board::Task) -> R
         "Task #{id} is {}. Only a queued task can start",
         task.state
     );
-    db.may_run(me)?;
+    let holder = db.under_grant(me)?.unwrap_or(me);
+    db.may_run(holder)?;
     let outcome = begin_task(db, task, true, None);
     let outcome = started(db, Some(id), outcome);
     if outcome.is_ok() {
@@ -1902,7 +1916,7 @@ fn command() -> Result<u8> {
             if o.has("start") {
                 let task = db.task(id)?;
                 check_launch_guards(&mut db, &task, false)?;
-                if let Some(me) = own_checked()?.filter(|me| db.grant(*me).ok().flatten().is_some()) {
+                if let Some(me) = delegator(&mut db, id)? {
                     return delegated_start_task(&mut db, me, &task);
                 }
                 counted_for(&mut db, &task)?;
@@ -1920,7 +1934,7 @@ fn command() -> Result<u8> {
             // A session whose task holds a grant changes only a task opened under it that has not
             // started, and only its prompt, model, effort and a permission no wider than its
             // parent's. Never its sign-in.
-            if let Some(me) = own_checked()?.filter(|me| db.grant(*me).ok().flatten().is_some()) {
+            if let Some(me) = delegator(&mut db, id)? {
                 db.acting(me, id, "changes a task")?;
                 let only = "Under delegation a session changes only a task's prompt, model, effort and permission. Nothing was changed";
                 ensure!(
@@ -2341,11 +2355,11 @@ fn command() -> Result<u8> {
             let word = o.one("run ID|next [--anyway] [-- PROGRAM ...]")?;
             let anyway = o.has("anyway");
             let caller = own_checked()?;
-            let delegator = caller.filter(|me| db.grant(*me).ok().flatten().is_some());
+            let holds = caller.filter(|me| db.grant(*me).ok().flatten().is_some());
             return match &o.tail {
                 Some(tail) => {
                     ensure!(
-                        delegator.is_none(),
+                        holds.is_none(),
                         "A task started under delegation runs its own provider. Leave out the program"
                     );
                     let id = if word == "next" { None } else { Some(number(word)?) };
@@ -2363,7 +2377,7 @@ fn command() -> Result<u8> {
                     let id = chosen(&mut db, word)?;
                     let task = db.task(id)?;
                     check_launch_guards(&mut db, &task, anyway)?;
-                    if let Some(me) = delegator {
+                    if let Some(me) = delegator(&mut db, id)? {
                         return delegated_start_task(&mut db, me, &task);
                     }
                     counted_for(&mut db, &task)?;
@@ -2381,7 +2395,7 @@ fn command() -> Result<u8> {
             check_launch_guards(&mut db, &task, o.has("anyway"))?;
             // A session whose task holds a grant starts only the tasks opened under it, each with
             // its own provider.
-            if let Some(me) = own_checked()?.filter(|me| db.grant(*me).ok().flatten().is_some()) {
+            if let Some(me) = delegator(&mut db, id)? {
                 ensure!(
                     o.tail.is_none(),
                     "A task started under delegation runs its own provider. Leave out the program"
@@ -2481,6 +2495,7 @@ fn command() -> Result<u8> {
             // A session stops only a task opened under its own task's grant of delegation.
             let caller = own_checked()?;
             if let Some(me) = caller {
+                db.delegator(me, id)?;
                 db.acting(me, id, "stops a session")?;
             }
             let task = db.task(id)?;
@@ -2507,6 +2522,7 @@ fn command() -> Result<u8> {
             // A session closes only a task opened under its own task's grant of delegation.
             let caller = own_checked()?;
             if let Some(me) = caller {
+                db.delegator(me, id)?;
                 db.acting(me, id, "closes a task")?;
             }
             let said = finish::close(&mut db, id)?;
@@ -2536,6 +2552,10 @@ fn command() -> Result<u8> {
             if o.has("off") {
                 ensure!(!asked, "Use {usage}");
                 db.undelegate(id)?;
+                if crate::board::delegation::auto_delegate_enabled(&db) {
+                    println!("#{id}'s own limits are gone. Its session may still run subtasks, as every task's may by default. To turn that off for this board:  entomatica pref ui.auto_delegate --value 0");
+                    return Ok(0);
+                }
                 let note = db.note(id, None, &format!("The user took back task #{id}'s delegation. Stopping and closing other tasks are the user's again, and the tasks you add no longer count against a grant."))?;
                 db.record(id, "note", &note.to_string())?;
                 println!("#{id} may no longer delegate. The tasks opened under it stay as they are. Its session is refused its next stop or close, and starts and edits as any session without a grant does");

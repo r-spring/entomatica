@@ -334,7 +334,7 @@
     const extra = urgent.length - shown.length;
     const rows = shown.map((t) => {
       const key = providerKey(t), line = statusLine(t);
-      const q = (isRunning(t) && t.attention === "asked" ? (t.line || "Waiting for your answer") : t.flag === "limited" && t.line ? t.line : line.text) || "Needs your attention";
+      const q = t.said || (isRunning(t) && t.attention === "asked" ? (t.line || "Waiting for your answer") : t.flag === "limited" && t.line ? t.line : line.text) || "Needs your attention";
       const acts = cardActions(t, false);
       const quick = [...acts.main];
       quick.push(button("Inspect", (e) => { e.stopPropagation(); openCard(t.id); }, "Open this card to read its prompt, reply, git changes, and actions.", "b-ghost"));
@@ -381,7 +381,7 @@
         t.account ? el("span", { textContent: t.account }) : null,
         t.isolated ? el("span", { textContent: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." }) : null,
         ...noticeChips(t)),
-      line.text ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null,
+      line.text && !saidRepeats(t, line) ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null, saidEl(t),
       BoardAgents.strip(t),
       el("div", { className: "cd-acts" }, ...eaCardButtons(peekOf(t, main)), el("span", { className: "cd-acts-end" }, moreButton(t), stop)));
 
@@ -441,7 +441,7 @@
         permBadgeEl(t.permission, t.provider),
         t.account ? el("span", { textContent: t.account }) : null,
         ...noticeChips(t)),
-      line.text ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null,
+      line.text && !saidRepeats(t, line) ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null, saidEl(t),
       BoardAgents.strip(t),
       el("div", { className: "cd-pod-bar" }, track, toggleBtn),
       el("div", { className: "cd-acts" }, ...eaCardButtons(peekOf(t, main)), el("span", { className: "cd-acts-end" }, moreButton(t), stop)),

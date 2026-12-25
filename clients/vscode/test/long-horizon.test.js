@@ -226,7 +226,8 @@ test('follow feed forwards horizon frames', (t) => {
 });
 
 test('Finish offers Pass and Miss, and Delete a Miss, only when Long Horizon is on', async (t) => {
-  const task = { id: 7, title: 'Sample task', state: 'failed', isolated: true, place: 'terminal', provider: 'claude' };
+  // Finish asks only outside Review and Needs you, so the task waits in Queued.
+  const task = { id: 7, title: 'Sample task', state: 'queued', isolated: true, place: 'terminal', provider: 'claude' };
   const onCli = (args, done) => setImmediate(() => done(null, args[0] === 'changes' ? JSON.stringify({ has_folder: true, has_branch: true, onto: 'main', ahead: 0, loose: [] }) : '{}', ''));
   const sOn = setup(t, { longHorizon: true, command: '0.20.0', tasks: [task], onCli });
   const openedJobs = [];

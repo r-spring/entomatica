@@ -524,9 +524,25 @@ fn engine_name() -> String {
 }
 
 /// What a session whose task holds a grant of delegation is told of it, with the grant's limits as
-/// they stand. None for a task with no grant.
+/// they stand: its own, the one it falls under, or the default every task has. None when the user
+/// turned delegation off and it holds none.
 pub(crate) fn delegation_brief(db: &Board, task: u32) -> Option<String> {
-    let grant = db.grant(task).ok().flatten()?;
+    use crate::board::delegation::{auto_delegate_enabled, default_limits, TOTAL};
+    let own = db.grant(task).ok().flatten();
+    let grant = if own.is_some() || !auto_delegate_enabled(db) {
+        own?
+    } else if let Some(holder) = db.under_grant(task).ok()? {
+        db.grant(holder).ok().flatten()?
+    } else {
+        let limits = default_limits(db);
+        serde_json::json!({
+            "open": limits.open,
+            "total": limits.total.unwrap_or(TOTAL),
+            "depth": limits.depth,
+            "running": limits.running,
+            "used": { "total": 0 },
+        })
+    };
     let n = |key: &str| grant[key].as_u64().unwrap_or(0);
     Some(format!(
         "The user lets task #{task} delegate: start, stop, edit and close the tasks this session opens, \
@@ -613,6 +629,12 @@ pub fn run(db: &mut Board, provider: &str, task: Option<u32>, attempt: Option<u3
     if provider == "claude" && !inner && titled && !db.named(task).unwrap_or(true) {
         told.title = claude_title(word("transcript_path"), word("session_id"));
     }
+    // What it said before it asked, and what it asks, kept first so that the board never shows the
+    // question without them. A notification of a question that is there already adds nothing.
+    if !inner && told.attention == Some("asked") && !(name == "Notification" && db.attention(task)? == "asked") {
+        let text = asked_text(Path::new(word("transcript_path").trim()), tool_asks(&event));
+        db.set_fact(task, "said", &json!({ "attempt": attempt, "text": text }).to_string())?;
+    }
     let taken = db.hooked(task, attempt, &told.hooked())?;
     // Where the session's own transcript is, as its provider says, so that `show` and the feed
     // can read its sub-agents and context without looking for it. Written only when it changes.
@@ -644,6 +666,35 @@ pub fn run(db: &mut Board, provider: &str, task: Option<u32>, attempt: Option<u3
         db.set_fact(task, "handoff", &doc)?;
     }
     after(db, provider, task, attempt, &event, attention)
+}
+
+// The newest words of the session's own record, then what its prompt asks.
+fn asked_text(transcript: &Path, asks: String) -> String {
+    let before = crate::activity::partial_reply(transcript, crate::board::TURN_TEXT).unwrap_or_default();
+    [before, asks].into_iter().filter(|part| !part.trim().is_empty()).collect::<Vec<_>>().join("\n\n")
+}
+
+// The questions with their choices, or the plan, that a prompt puts to the user.
+fn tool_asks(event: &Value) -> String {
+    let input = &event["tool_input"];
+    match event["tool_name"].as_str().unwrap_or_default() {
+        "AskUserQuestion" => {
+            let mut lines = Vec::new();
+            for asked in input["questions"].as_array().into_iter().flatten() {
+                lines.extend(asked["question"].as_str().map(str::to_owned));
+                for choice in asked["options"].as_array().into_iter().flatten() {
+                    let label = choice["label"].as_str().unwrap_or_default();
+                    match choice["description"].as_str().filter(|about| !about.is_empty()) {
+                        Some(about) => lines.push(format!("- {label}: {about}")),
+                        None => lines.push(format!("- {label}")),
+                    }
+                }
+            }
+            lines.join("\n")
+        }
+        "ExitPlanMode" => input["plan"].as_str().unwrap_or_default().to_owned(),
+        _ => String::new(),
+    }
 }
 
 // The main session's latest identical calls, as `fence::repeat_stop` reads them: no more than
@@ -745,6 +796,7 @@ pub(crate) struct Told {
     pub who: Option<String>,
     pub asks: Option<String>,
     pub ran: Option<i64>,
+    pub reopened: bool,
 }
 
 impl Told {
@@ -774,6 +826,7 @@ impl Told {
             who: self.who.as_deref(),
             asks: self.asks.clone(),
             ran: self.ran,
+            reopened: self.reopened,
         }
     }
 }
@@ -935,6 +988,8 @@ pub(crate) fn told(provider: &str, event: &Value) -> Told {
         told.turn = Some(matches!(name, "Stop" | "StopFailure" | "Interrupt"));
         told.stop = name == "Stop";
     }
+    // A conversation Claude Code opened again waits at its prompt: the board gives it nothing to do.
+    told.reopened = provider == "claude" && !inner && name == "SessionStart" && word("source") == "resume";
     told
 }
 

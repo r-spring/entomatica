@@ -61,8 +61,8 @@ test('a card in each state offers these buttons and no others', () => {
 
   assert.deepEqual(card({ state: 'running', held: true }).main, ['Focus']);
   assert.deepEqual(card({ state: 'running', held: true }).more, ['Message…', 'Carry on…', ...common, 'View transcript']);
-  assert.deepEqual(card({ state: 'interrupted' }).main, ['Confirm it stopped…']);
-  assert.deepEqual(card({ state: 'interrupted' }).more, ['Carry on…', 'Message…', ...common, 'View transcript', 'Edit…', 'Delete…']);
+  assert.deepEqual(card({ state: 'interrupted', group: 'needs-input' }).main, ['Confirm it stopped…', 'Finish']);
+  assert.deepEqual(card({ state: 'interrupted', group: 'needs-input' }).more, ['Carry on…', 'Message…', ...common, 'View transcript', 'Edit…', 'Delete…']);
 
   assert.deepEqual(card({ state: 'review' }).main, ['Finish', 'Resume']);
   assert.deepEqual(card({ state: 'review' }).more, ['Run checks', 'Mark done', 'Carry on…', 'Message…', ...common, 'View transcript', 'Edit…', 'Delete…']);
@@ -70,9 +70,9 @@ test('a card in each state offers these buttons and no others', () => {
   assert.deepEqual(card({ state: 'review', isolated: true }).more,
     ['Run checks', 'Mark done', 'Carry on…', 'Message…', ...common, ...own, 'View transcript', ...sync, 'Edit…', 'Delete…']);
 
-  assert.deepEqual(card({ state: 'failed', isolated: true }).main, ['Resume']);
-  assert.deepEqual(card({ state: 'failed', isolated: true }).more,
-    ['Finish…', 'Run checks', 'Mark done…', 'Carry on…', 'Message…', ...common, ...own, 'View transcript', ...sync, 'Edit…', 'Delete…']);
+  assert.deepEqual(card({ state: 'failed', group: 'needs-input', isolated: true }).main, ['Resume', 'Finish']);
+  assert.deepEqual(card({ state: 'failed', group: 'needs-input', isolated: true }).more,
+    ['Run checks', 'Mark done…', 'Carry on…', 'Message…', ...common, ...own, 'View transcript', ...sync, 'Edit…', 'Delete…']);
   // Done: Resume first, then carry on. Its Finish is there only when its branch still is.
   assert.deepEqual(card({ state: 'done' }).main, ['Resume']);
   assert.deepEqual(card({ state: 'done' }).more, ['Run checks', 'Message…', ...common, 'View transcript', 'Edit…', 'Delete…']);
@@ -83,6 +83,11 @@ test('a card in each state offers these buttons and no others', () => {
 test('an idle session in Review is finished from its card, a limit brings Carry on… forward, and a Finish under way says so', () => {
   const card = page();
   assert.deepEqual(card({ state: 'running', group: 'review', held: true, isolated: true }).main, ['Finish', 'Focus']);
+  // One that asks keeps what answers it first, and Finish says the question goes unanswered.
+  const asking = { state: 'running', group: 'needs-input', attention: 'asked', held: true, isolated: true };
+  assert.deepEqual(card(asking).main, ['Focus', 'Finish']);
+  assert.match(card(asking).tip('Finish'), /^Its question is left unanswered\. End its session/);
+  assert.deepEqual(page({ set: { push: 'ask' } })(asking).main, ['Focus', 'Finish…']);
   assert.deepEqual(card({ state: 'review', flag: 'limited' }).main, ['Finish', 'Resume', 'Carry on…']);
   assert.ok(!card({ state: 'review', flag: 'limited' }).more.includes('Carry on…'));
   // A task waiting for its panel, one with no agent and one that has never run have no conversation to leave.

@@ -28,14 +28,14 @@ attrs(refineArrow, { "aria-label": "Choose who refines the draft", "aria-expande
 // the command's own default for a refinement (src/refine.rs), not the provider's.
 const REFINERS = AGENT_PROVIDERS.filter(([p]) => p === "claude" || p === "codex");
 const REFINE_OWN = {
-  claude: { model: "Fable", effort: "Max", label: "Default · Fable", tip: "Claude’s most capable model. Its allowance is scarce.", is: (c) => /fable/i.test(c.id || c.value) },
-  codex: { model: "newest Astra", effort: "highest effort", label: "Default · newest Astra", tip: "The newest Astra model Codex listed", is: (c) => !c.hidden && /astra/i.test(c.id || c.value) },
+  claude: { model: "Fable", effort: "Max", label: "Fable", tip: "Claude’s most capable model. Its allowance is scarce.", is: (c) => /fable/i.test(c.id || c.value) },
+  codex: { model: "newest Astra", effort: "highest effort", label: "Newest Astra", tip: "The newest Astra model Codex listed", is: (c) => !c.hidden && /astra/i.test(c.id || c.value) },
 };
 const refineProvider = choose("Agent", REFINERS, "Which agent refines the draft.");
-const refineModel = el("input", { type: "text", className: "cmp-model", ariaLabel: "Model", title: "Type a model name, or leave blank for the default.", attr: { list: "refine-models" } });
+const refineModel = el("input", { type: "text", className: "cmp-model", ariaLabel: "Model", title: "Type a model name, or leave blank for its most capable one.", attr: { list: "refine-models" } });
 const refineModelList = el("datalist", { id: "refine-models" });
-const refineEffort = choose("Effort", [["", "Default · highest"], ...Object.entries(EFFORT_NAMES)], "How hard the model thinks about the draft. Higher effort takes longer and uses more of the allowance.");
-const refineAccount = choose("Account", [["", "Default account"]], "Which signed-in account refines the draft. Its allowance is used.");
+const refineEffort = choose("Effort", Object.entries(EFFORT_NAMES), "How hard the model thinks about the draft. Higher effort takes longer and uses more of the allowance.");
+const refineAccount = choose("Account", [["", "This computer’s sign-in"]], "Which signed-in account refines the draft. Its allowance is used.");
 const [refineRoom, refineLimit] = signInHintEls();
 const refineMenu = modelMenu(() => refineProvider.value, refineModel, refineEffort, "", { shown: () => !refineWith.hidden, ownDefault: () => REFINE_OWN[refineProvider.value] });
 refineMenu.pick.title = "Which model refines the draft.";
@@ -69,7 +69,7 @@ function paintRefineWith() {
   refineModelList.replaceChildren(...MODEL_HINTS[c.provider].map((value) => el("option", { value })));
   setSelect(refineEffort, c.effort);
   refineMenu.sync();
-  fillSelect(refineAccount, usageOn() ? signInChoices(c.provider) : [["", "Default account"], ...names.map((n) => [n, n])]);
+  fillSelect(refineAccount, usageOn() ? signInChoices(c.provider) : [["", "This computer’s sign-in"], ...names.map((n) => [n, n])]);
   refineAccount.value = c.account;
   paintSignInHints(c.provider, c.account, refineRoom, refineLimit);
   refineFilling = false;

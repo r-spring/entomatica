@@ -317,7 +317,9 @@ function adaptTask(raw) {
     delegatedUnder: Number.isInteger(raw.delegated_under) && raw.delegated_under > 0 ? String(raw.delegated_under) : "",
     // 0.18.0: what keeps it in Running after its turn ended. Only on a running task the command holds.
     background: running && raw.attention === "background" ? backgroundOf(raw.background) : null,
-    reply: (running ? raw.attention === "idle" : status === "review" || status === "done") ? line : "",
+    // The whole of what it last said, for a card in Needs you or Review; an older command sends none.
+    said: typeof raw.said === "string" ? raw.said.trim() : "",
+    reply: (running ? raw.attention === "idle" : status === "review" || status === "done") ? (typeof raw.said === "string" && raw.said.trim()) || line : "",
     doing: running && raw.attention !== "idle" && line ? { text: line, at: updated } : null,
     timeline: list, lastEventAt: tail ? tail.t : 0, _sig: sig,
   };

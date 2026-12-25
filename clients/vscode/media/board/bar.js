@@ -119,6 +119,7 @@ function eaShowControls() {
     // Card size, the order you set and the parts of an open card, kept for this board (arrange.js).
     ...cardsControls(),
     ...newTaskControls(),
+    ...agentDefaultControls(),
     ...deliveryControls(),
     ...finishControls(),
     ...panelControls(),
@@ -132,15 +133,62 @@ function eaShowControls() {
   openDialog(eaDialog, { live: true });
 }
 
-// New task switches kept for this board so every view and window follows them:
-// - ui.carry-permission (off until turned on): start on the permission used last, Bypass included.
+// What a new task starts on, for each agent, kept for the board as ui.defaults: { agent: { setting:
+// value } }. A setting left on "Last used" is not kept, and follows that agent's last task
+// (form-start.js). One agent is shown at a time, and its models are listed as New task lists them.
+let defaultsFor = "";
+function agentDefaultControls() {
+  if (!PROVIDER_NAMES[defaultsFor]) defaultsFor = PROVIDER_NAMES[providerBox.value] ? providerBox.value : AGENT_PROVIDERS[0][0];
+  const LAST = "\u0001last", which = choose("Agent", AGENT_PROVIDERS, "Whose starting settings to set.");
+  which.value = defaultsFor;
+  const boxes = {
+    model: choose("Model", [], "The model a new task starts on."), effort: choose("Effort", [], "The effort a new task starts on."),
+    permission: choose("Permissions", [], "The permission a new task starts on. Until this agent has run a task, Last used is its most permissive one."),
+    place: choose("Opens in", [], "Where a new task opens."), account: choose("Account", [], "The account a new task runs on."),
+  };
+  let sig = "";
+  const paint = () => {
+    const p = defaultsFor, set = BoardStart.setFor(boardPref("defaults", null), p), list = listedModels(p)?.choices || [], choices = list.length ? list : FALLBACK_MODEL_CHOICES[p] || [];
+    const chosen = choices.find((c) => c.value === set.model), all = agentRow(p)?.efforts;
+    const efforts = chosen && choices.some((c) => c.efforts?.length) ? chosen.efforts || [] : all?.length ? all : Object.keys(EFFORT_NAMES);
+    const items = {
+      model: choices.map((c) => [c.value, c.label]), effort: efforts.map((e) => [e, effortName(p, e)]), permission: permissionItems(p),
+      place: [["terminal", "This terminal"], ["held", "A terminal that keeps running"], ...panelPlaces(p).map(([v, label]) => [v, label.replace(/^Opens in /, "")])],
+      account: usageOn() ? signInChoices(p) : [["", "This computer’s sign-in"], ...(state.accounts || []).filter((a) => a.provider === p).map((a) => [a.name, a.name])],
+    };
+    const now = JSON.stringify([p, set, items]);
+    if (now === sig) return;
+    sig = now;
+    for (const [key, box] of Object.entries(boxes)) {
+      const has = key in set, known = !has || items[key].some(([v]) => v === set[key]);
+      fillSelect(box, [[LAST, "Last used"], ...items[key], ...(known ? [] : [[set[key], set[key]]])]);
+      box.value = has ? set[key] : LAST;
+    }
+  };
+  for (const [key, box] of Object.entries(boxes)) box.onchange = () => {
+    const kept = boardPref("defaults", null), all = kept && typeof kept === "object" && !Array.isArray(kept) ? { ...kept } : {};
+    const mine = BoardStart.setFor(all, defaultsFor);
+    if (box.value === LAST) delete mine[key]; else mine[key] = box.value;
+    all[defaultsFor] = mine;
+    saveBoardPref("defaults", all); paint(); startWhereLeft(); syncComposer();
+  };
+  which.onchange = () => { defaultsFor = which.value; send("modelsWanted", { provider: defaultsFor }); paint(); };
+  // Models that arrive while this is open are offered at once.
+  if (defaultsMenu) liveModelMenus.delete(defaultsMenu);
+  defaultsMenu = { sync: paint };
+  liveModelMenus.add(defaultsMenu);
+  paint();
+  return [el("h3", { textContent: "What new tasks start on" }),
+    el("div", { className: "form" }, el("div", { className: "cmp-grid" }, field("Agent", which), field("Model", boxes.model), field("Effort", boxes.effort), field("Permissions", boxes.permission), field("Opens in", boxes.place), field("Account", boxes.account))),
+    el("p", { className: "muted", textContent: "Set for each agent. Last used follows that agent’s last task here. An agent with no task yet starts on its most permissive permission." })];
+}
+let defaultsMenu = null;
+
+// A New task switch kept for this board so every view and window follows it:
 // - ui.title-field (off until turned on): show the optional Title bar above the prompt box.
 function newTaskControls() {
-  const carry = el("input", { type: "checkbox", checked: carryPermission(), onchange: () => { saveBoardPref("carry-permission", carry.checked); startWhereLeft(); syncComposer(); } });
   const titleBar = el("input", { type: "checkbox", checked: showTitleBox(), onchange: () => { saveBoardPref("title-field", titleBar.checked); syncComposer(); } });
   return [el("h3", { textContent: "New tasks" }),
-    el("label", { title: "Keep Bypass permissions selected on your next new task if your last task used Bypass. Off resets Bypass back to default." }, carry, " New tasks start on the permission used last"),
-    el("p", { className: "muted", textContent: "With this on, a task added after one that ran on Bypass permissions starts on Bypass too. The New task form always shows the permission before the task is added." }),
     el("label", { title: "Show an optional Title field above the prompt in New task. Off lets each provider name the task automatically." }, titleBar, " Show title bar in New task"),
     el("p", { className: "muted", textContent: "Off by default, leaving task naming to each provider’s default title. Turn on to show an optional Title box above the prompt." })];
 }
@@ -213,7 +261,7 @@ function eaSyncBody() {
   }
 }
 // What a session asked, when it is waiting for the person.
-const eaQuestion = (t) => (isRunning(t) && t.attention === "asked" ? (t.line || "It is waiting for your answer").trim() : "");
+const eaQuestion = (t) => (isRunning(t) && t.attention === "asked" ? (t.said || t.line || "It is waiting for your answer").trim() : "");
 const eaEvidence = (t) => [t.isolated ? `Its own worktree · branch ${t.branch}` : "", t.checks === "passed" ? "Checks passed" : t.checks === "failed" ? "Checks failed" : ""].filter(Boolean).join(" · ");
 function eaVisit(t) {
   if (boardUi.sel === t.id) return;
@@ -256,14 +304,14 @@ function eaPeekButton(m, compact) {
   b.classList.add("ea-peek"); b.dataset.focusKey = "peek:" + m.id; b.ariaLabel = label + " · " + m.title;
   return b;
 }
-// Open question goes to the session itself, at its newest line, where the question is answered.
+// Focus on a card that asked goes to the session itself, at its newest line, where the question is answered.
 function eaQuestionButton(m, compact) {
-  const b = button(compact ? "" : "Open question", (e) => { e.stopPropagation(); send("show", { id: m.t.n }); },
+  const b = button(compact ? "" : "Focus", (e) => { e.stopPropagation(); send("show", { id: m.t.n }); },
     "Open the panel or terminal it runs in, at the bottom, to answer it", compact ? "b-ghost" : "b-pri", compact ? "eye" : undefined);
-  b.classList.add("ea-peek"); b.dataset.focusKey = "question:" + m.id; b.ariaLabel = "Open question · " + m.title;
+  b.classList.add("ea-peek"); b.dataset.focusKey = "question:" + m.id; b.ariaLabel = "Focus · " + m.title;
   return b;
 }
-// A card's buttons: Peek, then its own. Open question already goes where Focus or Open panel would,
+// A card's buttons: Peek, then its own. The Focus above already goes where its own Focus or Open panel would,
 // so a card that asked shows one of them, with Peek as an eye beside it.
 function eaCardButtons(m) {
   const asks = eaShowsQuestion(m);

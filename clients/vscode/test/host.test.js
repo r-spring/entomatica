@@ -630,6 +630,12 @@ test('a panel task opens in Claude\u2019s panel only once the panel is connected
   s.fake.refuse.delete('start');
   await s.say({ type: 'start', id: 1 });
   assert.deepEqual(opened(), [[OPEN_PANEL], [OPEN_PANEL, 'session-7']]);
+
+  // The start forgot a conversation that was never saved: a new one opens, not the old name.
+  await s.say({ type: 'requeue', id: 1 });
+  s.fake.answers.task = { task: { id: 1, session: '' }, events: [], detail: {} };
+  await s.say({ type: 'start', id: 1 });
+  assert.deepEqual(opened()[2], [OPEN_PANEL]);
   assert.equal(s.updates.length, 1, 'connected once, never written again');
 });
 
@@ -2308,35 +2314,25 @@ test("a task added from one view makes the next view's form start on the same ag
   assert.deepEqual(start.startsFrom({ provider: 'codex', model: 'gpt', prompt: 'Half written' }, kept),
     { provider: 'codex', account: '', model: 'gpt', effort: '', permission: '', place: 'terminal', worktree: false, start: false });
   assert.equal(start.startsFrom({ provider: 'grok', own: true }, kept).provider, 'grok');
-  // What the board keeps is read with care: Bypass is not carried over by default, and nonsense is dropped.
-  // Grok has no panel of its own (Codex has one since sidebar 0.6.14, with a 0.15.0 command).
-  const read = start.take({ ...form, permission: 'bypass', account: 'a\nb', place: 'panel', provider: 'grok' });
+  // What the board keeps is read with care: nonsense is dropped.
+  const read = start.take({ ...form, permission: 'sudo', account: 'a\nb', place: 'nowhere', provider: 'grok' });
   assert.deepEqual([read.permission, read.account, read.place], ['', '', 'terminal']);
   assert.equal(start.take('nonsense'), null);
 
-  // Bypass is carried over only with the board's switch "New tasks start on the permission used
-  // last" (ui.carry-permission), off until turned on. Either way the add is sent as the form shows it.
-  const bypass = { ...form, permission: 'bypass' };
-  const nextStart = async (view) => {
-    await view.tell({ type: 'ready' });
-    const prefs = view.last('prefs').prefs;
-    const carry = prefs['ui.carry-permission'] !== undefined && JSON.parse(prefs['ui.carry-permission']) === true;
-    return start.startsFrom(undefined, JSON.parse(prefs['ui.new-task']), { bypass: carry });
-  };
-  const addOnBypass = async (carry) => {
-    await one.tell({ type: 'add', title: 'On bypass', prompt: 'Go on', ...bypass });
-    const args = s.fake.sent('add').pop();
-    assert.equal(args[args.indexOf('--permission') + 1], 'bypass');
-    await one.tell({ type: 'pref', key: 'ui.new-task', value: JSON.stringify(start.of(bypass, { bypass: carry })) });
-  };
-  await addOnBypass(false);
-  assert.equal((await nextStart(s.page())).permission, '', 'off: a Bypass pick is not in the next form');
-  await one.tell({ type: 'pref', key: 'ui.carry-permission', value: 'true' });
-  await addOnBypass(true);
-  assert.deepEqual(await nextStart(s.page()), bypass, 'on: it is, with the rest');
-  // Turned off again, what the board kept with Bypass starts the next form on the default.
-  await one.tell({ type: 'pref', key: 'ui.carry-permission', value: 'false' });
-  assert.equal((await nextStart(s.page())).permission, '');
+  // Each agent starts on what its own last task used, Bypass included. One with no task yet starts
+  // on its most permissive permission.
+  const last = { account: 'work', model: 'opus', effort: 'low', permission: 'bypass', place: 'panel' };
+  await one.tell({ type: 'pref', key: 'ui.last.claude', value: JSON.stringify(last) });
+  const three = s.page();
+  await three.tell({ type: 'ready' });
+  const lastKept = JSON.parse(three.last('prefs').prefs['ui.last.claude']);
+  assert.deepEqual(start.forProvider('claude', { last: lastKept, recent: kept }), last);
+  assert.deepEqual(start.forProvider('codex', { recent: kept }), { account: '', model: '', effort: '', permission: 'bypass', place: 'terminal' });
+  // A setting fixed for an agent in Controls wins over its last task, for that agent alone. This
+  // computer's own sign-in ('') is a choice too, and what cannot be used is left out.
+  const defaults = { claude: { permission: 'plan', account: '', effort: 'no such effort' } };
+  assert.deepEqual(start.forProvider('claude', { defaults, last }), { ...last, permission: 'plan', account: '' });
+  assert.equal(start.forProvider('grok', { defaults }).permission, 'bypass');
   assert.equal(s.terminals.length, 0, 'nothing is started');
 });
 
@@ -2985,108 +2981,65 @@ test('with 0.16.0 a scheduled start is the person\u2019s: Schedule after reset a
   assert.ok(old.shown.info.some((text) => /needs the entomatica command 0\.16\.0 or later/.test(text)));
 });
 
-test('with 0.17.0 delegation is the person\u2019s: Allow on the form runs delegate with its four limits, Change limits runs the same verb, Take back asks first, a refusal is shown as worded, and 0.16.0 runs none of it', async (t) => {
-  // The command's `delegate`, as its report words it: a new grant, a change, --off, or the refusal a test sets.
-  const delegating = async (command) => {
-    const s = await open(t, true, { command });
-    s.refusal = '';
-    const run = s.fake.run;
-    s.fake.run = (argv, done) => {
-      const [verb, ...rest] = argv[0] === '--project' ? argv.slice(2) : argv;
-      if (verb !== 'delegate') return run(argv, done);
-      s.fake.calls.push([verb, ...rest]);
-      const task = s.fake.board.tasks.find((x) => x.id === Number(rest[0]));
-      const at = (flag) => Number(rest[rest.indexOf(flag) + 1]);
-      let said = '';
-      if (s.refusal) said = '';
-      else if (rest[1] === '--off') {
-        delete task.delegation;
-        said = `#${task.id} may no longer delegate. The tasks opened under it stay as they are. Its session is refused its next stop or close, and starts and edits as any session without a grant does`;
-      } else {
-        const limits = `${at('--open')} open at once (0 open now), ${at('--total')} in all (0 opened), ${at('--depth')} levels deep, ${at('--running')} running at once (0 running now)`;
-        said = task.delegation
-          ? `#${task.id}'s delegation now allows ${limits}`
-          : `#${task.id} may now start, stop, edit and close the tasks its session opens, and those they open: ${limits}. Each thing it does is on both tasks' records. Take it back with  entomatica delegate ${task.id} --off\nLeft for #${task.id}, whose session reads it with  entomatica receive. A session that starts from now on is told it at its start`;
-        task.delegation = { open: at('--open'), total: at('--total'), depth: at('--depth'), running: at('--running'), since: 1766300000, used: { open: 0, total: 0, running: 0, depth: 0 } };
-      }
-      const refused = s.refusal;
-      setImmediate(() => done(refused ? new Error('exit 1') : null, refused ? '' : said + '\n', refused ? 'Entomatica: ' + refused : ''));
-    };
-    return s;
-  };
-  const s = await delegating('0.17.0');
-  await s.say({ type: 'add', title: 'Lead the rewrite', provider: 'claude', place: 'terminal', prompt: 'Open a task for each page' });
-  const lastInfo = () => s.shown.info[s.shown.info.length - 1];
+test('Stop also stops what the task\u2019s session started, at any depth, and nothing the person added; no delegation control runs anything', async (t) => {
+  const s = await open(t, true, { command: '0.17.0' });
+  for (const title of ['Lead', 'Child', 'Grandchild', 'Mine', 'Finished', 'Elsewhere', 'Waiting']) await s.say({ type: 'add', title, provider: 'claude', place: 'terminal', prompt: 'Go' });
+  const set = (id, more) => Object.assign(s.fake.board.tasks[id - 1], { state: 'running', group: 'running', attempt: 1, pid: 4000 + id }, more);
+  set(1, {});
+  set(2, { parent: 1, opened_by: 1, delegated_under: 1 });
+  set(3, { parent: 2, opened_by: 2, delegated_under: 1 });
+  set(4, { parent: 1 });
+  set(5, { parent: 1, opened_by: 1, delegated_under: 1, state: 'review', group: 'review' });
+  set(6, {});
+  set(7, { parent: 1, opened_by: 1, delegated_under: 1, state: 'starting', place: 'panel', ticket: true });
+  await s.say({ type: 'refresh' });
+  await s.say({ type: 'stop', id: 1 });
+  assert.match(s.shown.asked[0].detail, /This also stops what it started: #2 Child, #7 Waiting, #3 Grandchild\.$/);
+  assert.deepEqual(s.fake.sent('stop'), [], 'nothing runs on no');
+  s.answers.push('Stop it');
+  await s.say({ type: 'stop', id: 1 });
+  assert.deepEqual(s.fake.sent('stop'), [['stop', '1'], ['stop', '2'], ['stop', '3']]);
+  assert.deepEqual(s.fake.sent('requeue'), [['requeue', '7']]);
 
-  // Allow on the form: the four limits, and the command's sentence as it prints it.
+  // The board has no control over delegation any more.
   await s.say({ type: 'delegateForm', id: 1, open: 2, total: 100, depth: 4, running: 3 });
-  assert.deepEqual(s.fake.sent('delegate'), [['delegate', '1', '--open', '2', '--total', '100', '--depth', '4', '--running', '3']]);
-  assert.equal(lastInfo(), "Entomatica: #1 may now start, stop, edit and close the tasks its session opens, and those they open: 2 open at once (0 open now), 100 in all (0 opened), 4 levels deep, 3 running at once (0 running now). Each thing it does is on both tasks' records. Take it back with  entomatica delegate 1 --off\nLeft for #1, whose session reads it with  entomatica receive. A session that starts from now on is told it at its start");
-
-  // Cancel, Escape or closing the form sends nothing, so nothing runs; a message that is not the
-  // form's Allow, or lacks its numbers, runs nothing either.
-  await s.say({ type: 'delegate', id: 1, open: 2, total: 100, depth: 4, running: 3 });
-  await s.say({ type: 'delegateForm', id: 1 });
-  assert.equal(s.fake.sent('delegate').length, 1);
-
-  // A number that is not a whole number above 0 runs nothing, and says so.
-  const errors = s.shown.errors.length;
-  for (const bad of [{ open: 2.5 }, { total: 0 }, { depth: -1 }, { running: '3' }, { open: Number.NaN }]) {
-    await s.say({ type: 'delegateForm', id: 1, open: 2, total: 100, depth: 4, running: 3, ...bad });
-  }
-  assert.equal(s.fake.sent('delegate').length, 1);
-  assert.deepEqual(s.shown.errors.slice(errors), [
-    'Entomatica: Open at once must be a whole number above 0. Nothing was run, and #1\u2019s delegation is as it was.',
-    'Entomatica: Opened in all must be a whole number above 0. Nothing was run, and #1\u2019s delegation is as it was.',
-    'Entomatica: Levels deep must be a whole number above 0. Nothing was run, and #1\u2019s delegation is as it was.',
-    'Entomatica: Running at once must be a whole number above 0. Nothing was run, and #1\u2019s delegation is as it was.',
-    'Entomatica: Open at once must be a whole number above 0. Nothing was run, and #1\u2019s delegation is as it was.',
-  ]);
-
-  // Change limits…: the same form and the same verb, and the command's answer.
-  await s.say({ type: 'delegateForm', id: 1, open: 3, total: 100, depth: 4, running: 3 });
-  assert.deepEqual(s.fake.sent('delegate')[1], ['delegate', '1', '--open', '3', '--total', '100', '--depth', '4', '--running', '3']);
-  assert.equal(lastInfo(), "Entomatica: #1's delegation now allows 3 open at once (0 open now), 100 in all (0 opened), 4 levels deep, 3 running at once (0 running now)");
-
-  // Take back: asked once, in a modal question that says what changes; nothing on no, --off on yes.
-  const asked = s.shown.asked.length;
   await s.say({ type: 'delegateOff', id: 1 });
-  assert.equal(s.shown.asked.length, asked + 1);
-  assert.deepEqual([s.shown.asked[asked].text, s.shown.asked[asked].modal, s.shown.asked[asked].buttons], ['Take back the delegation of task #1 Lead the rewrite?', true, ['Take back']]);
-  assert.match(s.shown.asked[asked].detail, /^Task #1\u2019s session can no longer stop or close other tasks\. The tasks it opened stay as they are\./);
-  assert.equal(s.fake.sent('delegate').length, 2, 'nothing runs on no');
-  s.answers.push('Take back');
-  await s.say({ type: 'delegateOff', id: 1 });
-  assert.deepEqual(s.fake.sent('delegate')[2], ['delegate', '1', '--off']);
-  assert.match(lastInfo(), /^Entomatica: #1 may no longer delegate\. The tasks opened under it stay as they are\./);
-
-  // A refusal is shown as the command words it.
-  s.refusal = 'Task #1 is below #4, which holds a grant of delegation, and the tasks it opens count against that one. Nothing was changed';
-  await s.say({ type: 'delegateForm', id: 1, open: 4, total: 100, depth: 4, running: 3 });
-  assert.equal(s.shown.errors[s.shown.errors.length - 1], 'Entomatica: Task #1 is below #4, which holds a grant of delegation, and the tasks it opens count against that one. Nothing was changed');
+  assert.deepEqual(s.fake.sent('delegate'), []);
 
   // Who did what: an open card asks, and `show ID --json` is read and its record passed on as it is.
-  const log = [{ at: 1766300000, by: null, task: 1, text: 'Delegation allowed by you: 2 open at once, 100 in all, 4 levels deep, 3 running at once' }, { at: 1766300100, by: 1, task: 2, text: 'Opened #2 "Page" under its delegation' }];
+  const log = [{ at: 1766300100, by: 1, task: 2, text: 'Opened #2 "Page" under its delegation' }];
   s.fake.answers.task = { task: null, events: [], detail: { delegation_log: log } };
   const page = s.page();
   await page.tell({ type: 'delegationLog', id: 1 });
   assert.deepEqual(page.last('delegationLog'), { type: 'delegationLog', id: 1, log, error: '' });
-  assert.deepEqual(s.updates, [], 'no setting was changed');
-  assert.deepEqual(s.terminals, [], 'no terminal was opened');
+});
 
-  // 0.16.0: none of it runs, and the person is told what it needs.
-  const old = await delegating('0.16.0');
-  await old.say({ type: 'add', title: 'Old command', provider: 'claude', place: 'terminal', prompt: 'Go' });
-  old.answers.push('Take back');
-  await old.say({ type: 'delegateForm', id: 1, open: 2, total: 100, depth: 4, running: 3 });
-  await old.say({ type: 'delegateOff', id: 1 });
-  const oldPage = old.page();
-  await oldPage.tell({ type: 'delegationLog', id: 1 });
-  assert.deepEqual(old.fake.sent('delegate'), []);
-  assert.deepEqual(old.fake.sent('show'), []);
-  assert.equal(oldPage.last('delegationLog'), undefined);
-  assert.deepEqual(old.shown.asked, []);
-  assert.equal(old.shown.info.filter((text) => /^Entomatica: Delegation needs the entomatica command 0\.17\.0 or later/.test(text)).length, 2);
+test('Finish on a Needs you card ends an asking session, takes a failed one as it is, and asks first whether a lost one has stopped', async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  for (const title of ['Asking', 'Failed', 'Lost']) await s.say({ type: 'add', title, provider: 'claude', place: 'terminal', prompt: 'Go' });
+  const [asking, failed, lost] = s.fake.board.tasks;
+  Object.assign(asking, { state: 'running', group: 'needs-input', attention: 'asked', attempt: 1, pid: 4001 });
+  Object.assign(failed, { state: 'failed', group: 'needs-input', attempt: 1 });
+  Object.assign(lost, { state: 'interrupted', group: 'needs-input', attempt: 1 });
+  await s.say({ type: 'refresh' });
+  const run = s.fake.run;
+  s.fake.run = (argv, done) => {
+    if (argv.includes('stop')) Object.assign(asking, { state: 'review', group: 'review', attention: '' });
+    if (argv.includes('resolve')) Object.assign(lost, { state: 'review', group: 'review' });
+    return run(argv, done);
+  };
+  await s.say({ type: 'finish', id: 1 });
+  await s.say({ type: 'finish', id: 2 });
+  assert.deepEqual(s.fake.sent('stop'), [['stop', '1']]);
+  assert.deepEqual(s.fake.sent('done'), [['done', '1'], ['done', '2']]);
+
+  await s.say({ type: 'finish', id: 3 });
+  assert.match(s.shown.asked[s.shown.asked.length - 1].text, /Has the program for task #3 stopped\?/);
+  assert.equal(s.fake.sent('done').length, 2, 'nothing runs on no');
+  s.answers.push('It has stopped');
+  await s.say({ type: 'finish', id: 3 });
+  assert.deepEqual(s.fake.sent('resolve'), [['resolve', '3']]);
+  assert.deepEqual(s.fake.sent('done')[2], ['done', '3']);
 });
 
 test('Finish in Review stops, closes its panel first and streams what it says, and Fix error opens a fresh session', async (t) => {

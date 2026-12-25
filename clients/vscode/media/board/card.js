@@ -144,28 +144,11 @@ function taskUsageLine(t) {
 // After the original app's F117 and F189 (docs/parity/FEATURES.md: "Allow
 // delegation" in a card's menu, its limits on open, total and depth tasks, and the record of what a
 // coordinator did; Robert's own Entomatical, r-spring/entomatical development/entomatica at 1a7e7f0,
-// GNU GPL v3). Changed: the original dropped its menu item on 10 December 2026 and lets every card
-// control its subcards from the first one; here the person gives the grant explicitly, in a form
-// that shows every limit before he allows it, the command keeps it and its record, and the editor
-// runs `delegate` only on his Allow, or on his yes to Take back. The chip, the Details row, the line
-// of a task opened under a grant and the Delegation fold are new, and only show what the command says.
-const DELEGATE_ABOUT = "Lets this task’s session start, stop, edit and close the tasks it opens, and those they open, within these limits. Each thing it does is recorded on both tasks. You can take it back at any time.";
-const DELEGATE_MORE = "Its session is told when you allow it. The tasks it starts run in a terminal that keeps running, or in their own panel, where you can watch and stop them. A task you add yourself counts against none of these limits, and none of them keeps you from starting a task.";
+// GNU GPL v3). As there, every task's session runs subtasks of its own, with nothing to allow on
+// the board: the setting entomatica.delegation.autoOnSubcard turns it off. The line of a task a
+// session opened and the Delegation fold only show what the command says.
 const DELEGATION_MOST = 40;
-// Allow delegation…: a task with an agent, not done, holding no grant and not opened under one.
-const mayAllowDelegation = (t) => delegating() && !!PROVIDER_NAMES[t.provider] && t.state !== "done" && !t.delegation && !t.delegatedUnder;
-const holdsDelegation = (t) => delegating() && !!t.delegation;
 const openedUnder = (t) => delegating() && !!t.openedBy && !!t.delegatedUnder;
-// "2 of 4 open, 2 of 100 opened in all, 0 of 3 running, 1 of 4 levels deep".
-function delegationUse(d) {
-  return `${d.used.open} of ${d.open} open, ${d.used.total} of ${d.total} opened in all, ${d.used.running} of ${d.running} running, ${d.used.depth} of ${d.depth} ${d.depth === 1 ? "level" : "levels"} deep`;
-}
-const delegationGiven = (d) => (d.since ? `Given ${stamp(d.since)}.` : "");
-function delegationChip(t) {
-  if (!holdsDelegation(t)) return null;
-  const d = t.delegation;
-  return chipEl(`Delegates ${d.used.open}/${d.open}`, "", `${delegationUse(d)}. ${delegationGiven(d)} Its session may start, stop, edit and close the tasks it opens, and those they open.`.replace(/\s+/g, " ").trim());
-}
 // "Opened by #3 under #1's delegation", or "under its delegation" when they are the same task.
 function openedUnderWords(t) {
   return `Opened by #${t.openedBy} under ${t.openedBy === t.delegatedUnder ? "its" : `#${t.delegatedUnder}’s`} delegation`;
@@ -184,57 +167,11 @@ function openedUnderParts(t) {
 }
 // On the open card, where its parent is said.
 const openedUnderLine = (t) => (openedUnder(t) ? el("p", { className: "deleg-by muted", title: openedUnderWords(t) }, ...openedUnderParts(t)) : null);
-function changeDelegationButton(t, label = "Change limits…") {
-  return button(label, (e) => { e.stopPropagation(); const live = renderTasksById.get(t.id); if (live && holdsDelegation(live)) openDelegationForm(live); },
-    "Open the form with its present limits. Nothing changes until you press Allow.", "b-sec");
-}
-const takeBackDelegationButton = (t, label = "Take back…") => taskAction(t, label, "delegateOff",
-  "Take back what this task’s session may do to the tasks it opened. The tasks it opened stay as they are. You confirm first.");
-// The form: the whole grant before it is given, each limit with its default. Allow sends the four
-// numbers to the editor, which runs `delegate`; Cancel, Escape or closing it sends nothing.
-function openDelegationForm(t) {
-  const d = holdsDelegation(t) ? t.delegation : null, limit = Math.max(1, Number(state.limit) || 1);
-  const box = (key, label, value, hint, max) => {
-    const input = el("input", { type: "number", min: "1", step: "1", value: String(value), ariaLabel: label, ...(max ? { max: String(max) } : {}), data: { limit: key } });
-    return { key, label, input, node: field(label, input, el("p", { className: "muted", textContent: hint })) };
-  };
-  const boxes = [
-    box("open", "Open at once", d ? d.open : 4, "Tasks it opened that are not done yet. Default 4."),
-    box("total", "Opened in all", d ? d.total : 100, "Every task it opens while it holds this grant, done ones too. Default 100."),
-    box("depth", "Levels deep", d ? d.depth : 4, "A task it opens is 1 level deep, and one that task opens is 2. At most 8. Default 4.", 8),
-    box("running", "Running at once", d ? Math.min(d.running || limit, limit) : limit, `Tasks it opened that run at the same time. The board’s limit is ${limit}, which is also the most it can be. Default ${limit}.`, limit),
-  ];
-  const dlg = el("dialog", { className: "vs ea-dialog deleg-form", ariaLabel: d ? `Change the delegation of ${t.title}` : `Allow ${t.title} to delegate` });
-  const problem = el("p", { className: "ln err", role: "alert", hidden: true });
-  const allow = button("Allow", () => {
-    const limits = {};
-    for (const b of boxes) {
-      const text = b.input.value.trim();
-      if (!/^\d{1,9}$/.test(text) || Number(text) < 1) { problem.textContent = `${b.label} must be a whole number above 0.`; problem.hidden = false; b.input.focus(); return; }
-      limits[b.key] = Number(text);
-    }
-    dlg.close();
-    send("delegateForm", { id: t.n, ...limits });
-  }, d ? "Change its limits to these. The command answers with what it allows now." : "Give this grant. The command answers with what it allows.", "b-pri");
-  dlg.append(el("div", { className: "row" }, el("h2", { textContent: d ? `Change #${t.id}’s delegation` : `Allow #${t.id} to delegate` }), el("span", { className: "sp" }),
-    button("Cancel", () => dlg.close(), "Close this form. Nothing changes.", "b-sec"), allow),
-    el("p", { className: "deleg-about", textContent: DELEGATE_ABOUT }),
-    ...(d ? [el("p", { className: "muted", textContent: `Now: ${delegationUse(d)}. ${delegationGiven(d)}`.trim() })] : []),
-    el("div", { className: "form deleg-limits" }, ...boxes.map((b) => b.node)),
-    problem,
-    el("p", { className: "muted", textContent: DELEGATE_MORE }));
-  dlg.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target?.matches?.("input")) { e.preventDefault(); allow.click(); } });
-  dlg.addEventListener("close", () => dlg.remove(), { once: true });
-  openDialog(dlg); boxes[0].input.focus(); boxes[0].input.select();
-}
-// The Details row: what the grant allows and how much is used, with Change limits… and Take back…;
-// or, for a task opened under one, who opened it.
+// The Details row of a task a session opened: who opened it.
 function delegationFacts(t) {
-  if (holdsDelegation(t)) return ["Delegation", `${delegationUse(t.delegation)}. ${delegationGiven(t.delegation)}`.trim(), "What its session may do to the tasks it opens. Only you give, change or take back this grant."];
   if (openedUnder(t)) return ["Delegation", el("span", {}, ...openedUnderParts(t)), openedUnderWords(t)];
   return null;
 }
-const delegationActs = (t) => (holdsDelegation(t) ? el("div", { className: "acts deleg-acts" }, changeDelegationButton(t), takeBackDelegationButton(t)) : null);
 // Who did what under a grant, or to a task opened under one: the command's record (`show ID --json`,
 // detail.delegation_log), newest first. Read when the card opens, and again when the grant changes
 // or the feed shows a new delegation event for it.
@@ -488,18 +425,20 @@ function cardActions(t, full) {
     main.push(taskAction(t, "Confirm it stopped…", "resolve", "Its terminal went away. Check that the program has stopped, then confirm.", "b-pri"));
   } else if (t.state === "failed") main.push(resume("b-pri"));
   else if (t.state === "review" || t.state === "done") main.push(resume());
-  // Finish. In Review it is the card's main button, an idle session still open included: the editor
-  // ends the session and closes its panel, then commits, merges, checks, pushes when the board's
-  // setting says so, clears the folder away and marks it done. A worktree task elsewhere has it in
-  // its open card, and it asks first.
-  const inReview = columnOf(t) === "review", stage = state.finishing?.[t.id], branch = changesOf(t)?.data?.has_branch;
+  // Finish, on every card in Review or Needs you, whatever its state: an idle or asking session, a
+  // failed one or a lost one. The editor ends the session and closes its panel, then commits, merges,
+  // checks, pushes when the board's setting says so, clears the folder away and marks it done. In
+  // Review it is the main button; in Needs you what answers the card stays first. A worktree task
+  // elsewhere has it in its open card, and it asks first.
+  const needsYou = columnOf(t) === "needs-input", stage = state.finishing?.[t.id], branch = changesOf(t)?.data?.has_branch;
   if (finishing() && stage) main.unshift(taskAction(t, "Finishing…", "finish", `Finish in progress: ${stage}. Click to show what it says.`, "b-pri", "spin"));
-  else if (finishing() && inReview) {
+  else if (finishing() && (needsYou || columnOf(t) === "review")) {
     const push = finishPush(), asksFirst = t.isolated && push === "ask";
-    main.unshift(taskAction(t, asksFirst ? "Finish…" : "Finish", "finish", !t.isolated
+    const finish = taskAction(t, asksFirst ? "Finish…" : "Finish", "finish", (asks ? "Its question is left unanswered. " : "") + (!t.isolated
       ? "End its session, close its panel and mark it done. It worked in the project folder, so nothing is merged or pushed."
-      : `End its session and close its panel, commit its work, merge it once its checks pass${push === "push" ? ", push" : ""}${pruneWorktreeOnFinish() ? ", remove its folder and branch" : ""} and mark it done.${push === "local" ? " Nothing is pushed." : push === "ask" ? " You choose first whether to push." : ""}`,
-      "b-pri", "done"));
+      : `End its session and close its panel, commit its work, merge it once its checks pass${push === "push" ? ", push" : ""}${pruneWorktreeOnFinish() ? ", remove its folder and branch" : ""} and mark it done.${push === "local" ? " Nothing is pushed." : push === "ask" ? " You choose first whether to push." : ""}`),
+      needsYou ? "b-sec" : "b-pri", "done");
+    if (needsYou) main.push(finish); else main.unshift(finish);
   } else if (finishing() && t.isolated && !inSession(t) && (branch === true || (branch === undefined && t.runs >= 1 && t.state !== "done"))) {
     card.push(taskAction(t, "Finish…", "finish", "Commit its work, merge it once its checks pass and mark it done. You confirm first, and choose whether to push."));
   }
@@ -517,15 +456,6 @@ function cardActions(t, full) {
   const ranChecks = detailOf(t)?.results;
   if (finishing() && t.checks === "failed" && ranChecks && ranChecks.passed === false && t.state !== "done") {
     card.push(taskAction(t, "Fix it", "fixChecks", "Leave what its failed checks said for its session, asking it to fix the cause. A held session gets it typed in. Run checks again afterwards."));
-  }
-  // With a 0.17.0 command: the person lets this task's session act on the tasks it opens, within
-  // limits, from a form that shows the whole grant first; a task that holds one offers its change and
-  // its taking back instead. Nothing a button of his does changes because of a grant.
-  if (mayAllowDelegation(t)) {
-    rest.push(button("Allow delegation…", (e) => { e.stopPropagation(); const live = renderTasksById.get(t.id); if (live && mayAllowDelegation(live)) openDelegationForm(live); },
-      "Let this task’s session start, stop, edit and close the tasks it opens, within limits you set. A form shows the whole grant first, and nothing changes until you press Allow.", "b-sec"));
-  } else if (holdsDelegation(t)) {
-    rest.push(changeDelegationButton(t, "Change delegation limits…"), takeBackDelegationButton(t, "Take back delegation…"));
   }
   rest.push(button("Add subtask", (e) => { e.stopPropagation(); composeSubtask(t); }, "Queue a new task under this one", "b-sec", "branch"));
   // An older command changes a title only while no session runs it (edit --title); 0.14.0 at any
@@ -728,8 +658,8 @@ function noticeChips(t) {
   return chips;
 }
 function cardChips(t) {
-  // A grant of delegation it holds, or the task whose session opened it under one (0.17.0).
-  const chips = [chipEl(`#${t.id}`, "", `Task ${t.id}`), ...noticeChips(t), delegationChip(t), openedUnderChip(t)].filter(Boolean);
+  // The task whose session opened it (0.17.0).
+  const chips = [chipEl(`#${t.id}`, "", `Task ${t.id}`), ...noticeChips(t), openedUnderChip(t)].filter(Boolean);
   if (waiting(t)) chips.push(chipEl(`Waits for ${numbered(waitsFor(t))}`, "", "It can start once each of these is done"));
   const next = continuedNext(t);
   if (next) {
@@ -786,7 +716,7 @@ function paintScreens() {
 }
 function answerView(t) {
   const acts = cardActions(t, false);
-  return el("div", { className: "asks plan-first" }, el("p", { className: "quote", textContent: t.line || "It is waiting for your answer." }),
+  return el("div", { className: "asks plan-first" }, el("p", { className: "quote", textContent: t.said || t.line || "It is waiting for your answer." }),
     el("div", { className: "acts" }, ...acts.main));
 }
 const planFirstView = answerView;
@@ -915,10 +845,10 @@ function openCarryOn(t, from = "") {
   const provider = choose("Agent", AGENT_PROVIDERS, "Which agent goes on with it.");
   provider.value = PROVIDER_NAMES[t.provider] ? t.provider : AGENT_PROVIDERS[0][0];
   const same = () => provider.value === t.provider;
-  const model = el("input", { type: "text", value: same() ? t.model : "", placeholder: "Its default", title: "Type a custom model ID, or leave empty for the agent’s default model." });
-  const effort = choose("Effort", [["", "Its default"], ...Object.entries(EFFORT_NAMES)], "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost.");
+  const model = el("input", { type: "text", value: same() ? t.model : "", placeholder: "Model ID", title: "Type a custom model ID." });
+  const effort = choose("Effort", Object.entries(EFFORT_NAMES), "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost.");
   setSelect(effort, same() ? t.effort : "");
-  const permission = choose("Permissions", [["", "Its default"], ...ANY_PERMISSIONS], "What the agent may do without asking, in that agent’s own words. Point at a choice to read what it does.");
+  const permission = choose("Permissions", ANY_PERMISSIONS, "What the agent may do without asking, in that agent’s own words. Point at a choice to read what it does.");
   setSelect(permission, same() ? t.permission : "");
   const place = choose("Opens in", [["terminal", "This terminal"]], "Where the new conversation opens: a terminal in this window, one that keeps running, or the agent’s own panel.");
   const placeChoices = () => {
@@ -930,7 +860,7 @@ function openCarryOn(t, from = "") {
   placeChoices();
   // Codex's panel has this window's one account, so a task at its limit there goes on in a terminal.
   place.value = limited && codexPanelTask(t) ? "terminal" : [...place.options].some((o) => o.value === t.place) ? t.place : "terminal";
-  const account = choose("Account", [["", "Default account"], ...(state.accounts || []).map((a) => [a.name, `${a.name} · ${PROVIDER_NAMES[a.provider] || a.provider}`])], "Which logged-in account it goes on with.");
+  const account = choose("Account", [["", "This computer’s sign-in"], ...(state.accounts || []).map((a) => [a.name, `${a.name} · ${PROVIDER_NAMES[a.provider] || a.provider}`])], "Which logged-in account it goes on with.");
   account.value = same() ? t.account : "";
   const [accountRoomHere, accountNoteHere] = signInHintEls();
   const paintAccount = (fill) => {
@@ -942,8 +872,9 @@ function openCarryOn(t, from = "") {
   const accountField = field("Account", account, accountRoomHere, accountNoteHere);
   const inCodexPanel = () => provider.value === "codex" && place.value === "panel" && codexPanels();
   const paintPlace = () => { accountField.hidden = inCodexPanel(); };
-  const menu = modelMenu(() => provider.value, model, effort, t.effort, { keepFor: t.provider });
-  const allowed = permissionMenu(() => provider.value, () => place.value, permission, { keep: t.permission, keepFor: t.provider });
+  // What the task has no choice for stays so until you choose, its permission above all.
+  const menu = modelMenu(() => provider.value, model, effort, t.effort, { keepFor: t.provider, unset: { model: !t.model, effort: !t.effort } });
+  const allowed = permissionMenu(() => provider.value, () => place.value, permission, { keep: t.permission, keepFor: t.provider, unset: !t.permission });
   liveModelMenus.add(menu).add(allowed);
   menu.sync(); allowed.sync();
   // The account the command would move a task at a usage limit to, until another is picked here.
@@ -951,10 +882,12 @@ function openCarryOn(t, from = "") {
   const room = el("p", { className: "muted", role: "status", hidden: !limited, textContent: `It stopped at a usage limit.${usageOn() ? " Looking for an account that has room…" : ""}` });
   provider.addEventListener("change", () => {
     touched = true;
-    menu.agentPicked();
-    // Back on the agent it had: its own model, effort and permission again.
-    if (same()) { model.value = t.model; setSelect(effort, t.effort); setSelect(permission, t.permission); menu.sync(); }
-    paintAccount(true); placeChoices(); paintPlace(); allowed.agentPicked();
+    // Back on the agent it had: its own settings again. Another one starts on that agent's.
+    const s = same() ? t : providerStart(provider.value);
+    menu.agentPicked(s); setSelect(permission, s.permission);
+    paintAccount(true);
+    if ([...account.options].some((o) => o.value === s.account)) account.value = s.account;
+    paintAccount(false); placeChoices(); paintPlace(); allowed.agentPicked();
   });
   account.addEventListener("change", () => { touched = true; paintAccount(false); });
   place.addEventListener("change", () => { paintPlace(); allowed.sync(); });
@@ -1230,9 +1163,9 @@ function detailsView(t) {
     ["Task", `#${t.id}`], ["Opens in", t.provider || t.place !== "terminal" ? placeWords(t) : "A terminal, with the program you pick"],
     ["Works in", t.isolated ? `${t.worktree} on branch ${t.branch}` : "The project folder"],
     t.provider ? ["Agent", [providerLabel(t), t.model, t.effort && `${effortName(t.provider, t.effort)} effort`].filter(Boolean).join(" · ")] : null, startedAs,
-    t.account ? ["Account", t.account] : moved ? ["Account", "Default account"] : null, moved ? ["Account usage", moved.text, moved.title] : null,
+    t.account ? ["Account", t.account] : moved ? ["Account", "This computer’s sign-in"] : null, moved ? ["Account usage", moved.text, moved.title] : null,
     t.permission ? ["Permissions", permissionName(t.provider, t.permission)] : null,
-    // With a 0.17.0 command: the grant it holds, or who opened it under one.
+    // With a 0.17.0 command: who opened it, when a session did.
     delegationFacts(t),
     // With a 0.18.0 command: why a task whose turn ended is still in Running, and until when.
     backgroundFacts(t),
@@ -1240,7 +1173,7 @@ function detailsView(t) {
     t.exitCode != null ? ["Exit code", String(t.exitCode)] : null, ["Created", stamp(t.createdAt)], ["Changed", stamp(t.updatedAt)],
   ].filter(Boolean);
   return [el("dl", { className: "facts" }, ...facts.flatMap(([k, v, title]) => [el("dt", { textContent: k }),
-    typeof v === "string" ? el("dd", { textContent: v, ...(title ? { title } : {}) }) : el("dd", { ...(title ? { title } : {}) }, v)])), delegationActs(t), ranNote];
+    typeof v === "string" ? el("dd", { textContent: v, ...(title ? { title } : {}) }) : el("dd", { ...(title ? { title } : {}) }, v)])), ranNote];
 }
 // A triple click on an open task's title shows its session, as Show does (F67 in the original app's
 // list). The editor says so when there is none to show.
@@ -1347,8 +1280,10 @@ function card(t, opts = {}) {
 // line under the menu says so while it runs, and Refresh asks again. No prompt is sent and no model
 // is called. Until Claude's list is there, its four standard names are offered. The effort menu
 // offers the efforts the model picked names, else all that its agent takes, in the agent's words
-// (agent-settings.js). Where an empty model is not the provider's default, `ownDefault` says what
-// it is: { label, tip, is(choice) } (refine.js).
+// (agent-settings.js). With nothing chosen, the menus go to the model the agent starts on and that
+// model's own effort, and say which they are. In Edit, a task that has none keeps none until you
+// choose (`unset`: { model, effort }). Where the command has its own choice for an empty model,
+// `ownDefault` says which: { label, tip, is(choice) } (refine.js); the box then stays empty.
 const OTHER_MODEL = "\u0001other";
 const SYNC_MODELS = "\u0001sync";
 const FALLBACK_MODEL_CHOICES = {
@@ -1357,38 +1292,44 @@ const FALLBACK_MODEL_CHOICES = {
 };
 const liveModelMenus = new Set();
 const listedModels = (provider) => (handing() && state.models && PROVIDER_NAMES[provider] ? state.models[provider] || { at: 0, choices: [] } : null);
-function modelMenu(providerOf, input, effort, keepEffort = "", { keepFor = "", shown = () => true, ownDefault = null } = {}) {
-  const pick = choose("Model", [], "Choose which AI model this agent uses. Leave on default to use the provider’s own default model.");
+function modelMenu(providerOf, input, effort, keepEffort = "", { keepFor = "", shown = () => true, ownDefault = null, unset = {} } = {}) {
+  const pick = choose("Model", [], "Choose which AI model this agent uses.");
   pick.hidden = true;
   const ask = Object.assign(button("", () => send("modelsSync", { provider: providerOf() })), { className: "link" });
   const askAll = Object.assign(button("", () => send("modelsSync", { provider: "all" })), { className: "link" });
   const note = el("span", {}), asks = el("span", {}, " ", ask, " · ", askAll);
   const line = el("p", { className: "muted cmp-models", hidden: true }, note, asks);
-  const first = [effort.options[0].value, effort.options[0].textContent];
+  const firstModel = (choices, def) => (def ? choices.find(def.is) : choices.find((c) => c.default) || choices.find((c) => !c.hidden) || choices[0]);
   let other = false, sig = "", wanted = "", lastProvider = "", showing = "";
   function fillEfforts(provider, choices, value, drop, def) {
-    const chosen = choices.find((c) => c.value === value) || (!value ? choices.find(def ? def.is : (c) => c.default) : null);
+    const chosen = choices.find((c) => c.value === value) || (!value ? firstModel(choices, def) : null);
     // A model listed with no efforts takes none, when its agent lists them for its other models.
     const says = chosen && choices.some((c) => c.efforts?.length), all = agentRow(provider)?.efforts;
     const efforts = says ? chosen.efforts || [] : all?.length ? all : Object.keys(EFFORT_NAMES);
-    const named = (e) => effortName(provider, e), starts = !def && chosen?.defaultEffort ? `, ${named(chosen.defaultEffort)}` : "";
-    const items = [[first[0], first[1] + starts], ...efforts.map((e) => [e, named(e)])];
+    const named = (e) => effortName(provider, e), was = effort.value;
+    const none = !PROVIDER_NAMES[provider] || (unset.effort && provider === keepFor) ? NOT_SET : efforts.length ? "" : "No effort levels";
+    const items = [...(none ? [["", none]] : []), ...efforts.map((e) => [e, named(e)])];
     // A task's own effort stays a choice, so that saving it changes nothing it was not asked to.
-    if (refillSelect(effort, items, { drop, keep: provider === keepFor ? keepEffort : "", name: named })) effort.dispatchEvent(new Event("change"));
+    refillSelect(effort, items, { drop, keep: provider === keepFor ? keepEffort : "", name: named });
+    if (!effort.value && !none) effort.value = !def && efforts.includes(chosen?.defaultEffort) ? chosen.defaultEffort : !def && efforts.includes("high") ? "high" : efforts[efforts.length - 1];
+    if (was && effort.value !== was) effort.dispatchEvent(new Event("change"));
   }
   function sync(drop = false) {
-    const provider = providerOf(), list = listedModels(provider), value = input.value.trim();
+    const provider = providerOf(), list = listedModels(provider);
     const want = list && shown() ? provider : "";
     if (want !== wanted) { wanted = want; if (want) send("modelsWanted", { provider: want }); }
     if (provider !== lastProvider) { lastProvider = provider; other = false; }
     const name = PROVIDER_NAMES[provider], def = name && ownDefault ? ownDefault() : null;
     const asked = state.modelAsks || [], asking = asked.includes(provider), failed = state.modelFails?.[provider] || "";
+    const synced = list ? list.choices.filter((c) => c && typeof c.value === "string") : [];
+    const choices = synced.length ? synced : FALLBACK_MODEL_CHOICES[provider] || [];
+    const asItIs = !!unset.model && provider === keepFor;
+    if (name && !def && !other && !asItIs && !input.value.trim() && choices.length) input.value = firstModel(choices).value;
+    const value = input.value.trim();
     const key = JSON.stringify([provider, list, value, other, effort.value, asked, failed, def ? [def.label, def.tip] : null]);
     if (key === sig && !drop) return;
     sig = key;
     if (!name) { line.hidden = true; pick.hidden = true; input.hidden = false; fillEfforts(provider, [], value, drop, null); return; }
-    const synced = list ? list.choices.filter((c) => c && typeof c.value === "string") : [];
-    const choices = synced.length ? synced : FALLBACK_MODEL_CHOICES[provider] || [];
     line.hidden = !list; asks.hidden = asking;
     if (list) {
       const age = list.at ? shortAge(list.at * 1000) : "", rest = asked.map((p) => PROVIDER_NAMES[p]).filter(Boolean);
@@ -1400,12 +1341,13 @@ function modelMenu(providerOf, input, effort, keepEffort = "", { keepFor = "", s
     }
     const matched = choices.find((c) => c.value === value) || choices.find((c) => c.id === value);
     const chosen = matched ? matched.value : value, kept = value && !matched && !other;
-    fillSelect(pick, [def ? ["", def.label, false, def.tip] : ["", "Model · provider’s default", false, "Use whatever model this agent starts with by default"],
-      ...choices.map((c) => [c.value, c.label + (c.default ? " · default" : "") + (c.hidden ? " · hidden" : ""), false, `Runs ${c.id || c.value}`]),
+    const own = !value && def ? firstModel(choices, def) : null;
+    fillSelect(pick, [...(asItIs ? [["", NOT_SET]] : !value && !own && !other ? [["", def ? def.label : "Model · not listed yet", false, def ? def.tip : `${name} has not listed its models yet`]] : []),
+      ...choices.map((c) => [c.value, c.label + (c.hidden ? " · hidden" : ""), false, `Runs ${c.id || c.value}`]),
       ...(kept ? [[value, `${value} · custom`, false, "Not in the fetched list. Passed to the agent as entered."]] : []),
       ...(list && !asking ? [[SYNC_MODELS, synced.length ? "↻ Refresh models" : `↻ Fetch ${name} models`, false, `Ask ${name}’s own program which models it has (sends no prompt, calls no model)`]] : []),
       [OTHER_MODEL, "Custom model ID…", false, "Type a model ID that is not in this list"]]);
-    pick.value = showing = other ? OTHER_MODEL : chosen;
+    pick.value = showing = other ? OTHER_MODEL : own ? own.value : chosen;
     pick.hidden = false; input.hidden = !other;
     fillEfforts(provider, choices, chosen, drop, def);
   }
@@ -1418,8 +1360,8 @@ function modelMenu(providerOf, input, effort, keepEffort = "", { keepFor = "", s
     if (other) input.focus();
   });
   input.addEventListener("input", () => sync());
-  // Another agent was picked: the last one's model and effort are not its own.
-  const agentPicked = () => { other = false; input.value = ""; effort.value = ""; sync(true); };
+  // Another agent was picked: the last one's model and effort are not its own, so its own come.
+  const agentPicked = (own = {}) => { other = false; input.value = own.model || ""; setSelect(effort, own.effort); sync(true); };
   return { pick, line, sync: () => sync(), agentPicked };
 }
 
@@ -1439,24 +1381,19 @@ let filledTitle = "";
 const promptBox = el("textarea", { id: "task-prompt", rows: 4, placeholder: "What should it do?", title: "Describe what you want the agent to do. Press Ctrl+Enter to add and start right away, or click Queue task to hold it in Queued.", value: draft.prompt || "", attr: { "aria-describedby": "ea-prompt-hint ea-reason" } });
 const providerBox = choose("Agent", [["", "No agent · a terminal"], ...AGENT_PROVIDERS],
   "Choose which AI agent runs this task, or pick No agent to open a plain terminal with a program you choose.");
-const modelBox = el("input", { type: "text", className: "cmp-model", placeholder: "Model · its default", ariaLabel: "Model", title: "Type a model ID the agent understands, or leave blank to use its default model.", value: draft.model || "", attr: { list: "task-models" } });
+const modelBox = el("input", { type: "text", className: "cmp-model", placeholder: "Model ID", ariaLabel: "Model", title: "Type a model ID the agent understands.", value: draft.model || "", attr: { list: "task-models" } });
 const modelList = el("datalist", { id: "task-models" });
-const effortBox = choose("Effort", [["", "Effort · its default"], ...Object.entries(EFFORT_NAMES)],
+const effortBox = choose("Effort", Object.entries(EFFORT_NAMES),
   "How hard the model thinks before answering. Higher effort gives deeper reasoning but takes longer and uses more quota.");
-const permissionBox = choose("Permissions", [["", "Permissions · its default"], ...ANY_PERMISSIONS],
+const permissionBox = choose("Permissions", ANY_PERMISSIONS,
   "What the agent may do without asking, in that agent’s own words. Point at a choice to read what it does.");
-// "New tasks start on the permission used last", a switch in Controls kept for the board as
-// ui.carry-permission (bar.js). Off until you turn it on: then Bypass is carried over too, and the
-// form says so whenever what it shows was carried over and is Bypass.
-const carryPermission = () => boardPref("carry-permission", false) === true;
-// A saved form that is not this view's own and shows Bypass was carried over too.
-let carriedBypass = !formOwn && draft.permission === "bypass";
-const permissionNote = el("p", { className: "cmp-limit-note warn", hidden: true, role: "status", textContent: "Bypass, as on your last task: it skips every approval. Pick another to change it." });
-const paintPermissionNote = () => {
-  setText(permissionNote, `${permissionName(providerBox.value, "bypass")}, as on your last task: it skips every approval. Pick another to change it.`);
-  permissionNote.hidden = !(carriedBypass && permissionBox.value === "bypass" && providerBox.value);
+// The settings one agent starts on: yours from Controls, else its last task's (form-start.js).
+const providerStart = (provider) => {
+  const s = BoardStart.forProvider(provider, { defaults: boardPref("defaults", null), last: boardPref("last." + provider, null), recent: boardPref("new-task", null) });
+  const kept = boardPref("account." + provider, null);
+  if (!s.account && typeof kept === "string" && !("account" in BoardStart.setFor(boardPref("defaults", null), provider))) s.account = kept;
+  return s;
 };
-permissionBox.addEventListener("change", (e) => { if (e.isTrusted) carriedBypass = false; paintPermissionNote(); });
 const placeBox = choose("Opens in", [["terminal", "This terminal"]],
   "Where the session opens: This terminal (ends if its tab closes), Terminal that keeps running (survives closing VS Code), or the agent’s own IDE panel.");
 // Under the place, for a Codex task in Codex's panel (0.15.0): what the permission starts it with,
@@ -1482,7 +1419,7 @@ function paintGrokPlace(provider) {
   grokPlaceNote.hidden = !shown;
   grokPlaceNote.replaceChildren(...(shown ? [el("p", { className: "muted", textContent: "Its conversation runs in Grok’s own panel, through entomatica-grok. You answer its approvals and questions yourself, in Grok’s panel." }), grokConnectionView()].filter(Boolean) : []));
 }
-const accountBox = choose("Account", [["", "Default account"]],
+const accountBox = choose("Account", [["", "This computer’s sign-in"]],
   "Choose which logged-in account runs this task. Shows remaining allowance and automatically avoids accounts at a usage limit.");
 // The tasks this one waits for, and the commands that check its work. Shown with a command that has them.
 const afterBox = el("input", { type: "text", className: "cmp-after", placeholder: "After · task numbers, such as 3, 5", ariaLabel: "Wait for these tasks", maxLength: 200,
@@ -1800,7 +1737,7 @@ const taskForm = el("section", { className: "form cmp" }, subtaskOf, recipeBarSl
     startFrom, promptRow, promptNote, peerRow),
   noAgentNote,
   el("strong", { className: "ea-label", textContent: "Run with" }),
-  el("div", { className: "cmp-grid" }, field("", providerBox), field("", modelPicker.pick, modelBox, modelList), field("", effortBox), field("", permissionBox, permissionNote, permissionPicker.note), field("", placeBox, codexPlaceNote, grokPlaceNote), accountField),
+  el("div", { className: "cmp-grid" }, field("", providerBox), field("", modelPicker.pick, modelBox, modelList), field("", effortBox), field("", permissionBox, permissionPicker.note), field("", placeBox, codexPlaceNote, grokPlaceNote), accountField),
   modelPicker.line,
   orderRow,
   el("div", { className: "cmp-opts" }, worktreeBox, deliverField),
@@ -1831,8 +1768,6 @@ function applyRecipeToComposer(r) {
   modelBox.value = typeof r.model === "string" ? r.model : "";
   setSelect(effortBox, r.effort);
   setSelect(permissionBox, r.permission);
-  carriedBypass = false;
-  paintPermissionNote();
   const bestAcct = provider && !r.account && typeof bestFreeAccount === "function" ? bestFreeAccount(provider) : (r.account || "");
   draft.place = typeof r.place === "string" ? r.place : "";
   draft.account = provider === "antigravity" ? "" : bestAcct;
@@ -1856,28 +1791,29 @@ function rememberDraft() {
 // The form starts on the board's last task (the pref ui.new-task), unless this view's form is its
 // own or has words in it. Called when the board's prefs arrive or change.
 function startWhereLeft() {
-  const carry = carryPermission();
-  // The switch turned off: a Bypass the form carried over, and you did not pick, goes back to the default.
-  if (!carry && carriedBypass && permissionBox.value === "bypass") { permissionBox.value = ""; carriedBypass = false; paintPermissionNote(); rememberDraft(); }
   // The same rule the host test reads (form-start.js, own), with this view's form as it is now.
   if (parentId || BoardStart.own({ own: formOwn, title: titleBox.value, prompt: promptBox.value, after: afterBox.value, checks: checksBox.value })) return;
-  const last = BoardStart.take(boardPref("new-task", null), { bypass: carry });
-  const sig = last ? JSON.stringify(last) : "";
-  if (!last || sig === startSig) return;
+  const last = BoardStart.take(boardPref("new-task", null));
+  if (!last) return;
+  const start = last.provider ? providerStart(last.provider) : { ...last };
+  const sig = JSON.stringify([last.provider, last.worktree, start]);
+  if (sig === startSig) return;
   startSig = sig;
-  startPick = { provider: last.provider, account: last.account };
   providerBox.value = last.provider;
-  modelBox.value = last.model;
-  setSelect(effortBox, last.effort);
-  setSelect(permissionBox, last.permission); carriedBypass = last.permission === "bypass";
-  placeBox.value = last.place; draft.place = last.place;
-  draft.account = last.account;
   worktreeBox.checked = last.worktree;
-  // The sign-ins and places are offered again for this agent, and the effort once its model's are.
-  composerSig = ""; composerFor = null;
+  startOn(last.provider, start);
   syncComposer();
-  if ([...effortBox.options].some((o) => o.value === last.effort)) effortBox.value = last.effort;
   rememberDraft();
+}
+// Put one agent's own settings in the form. The sign-ins and places are offered again for it by the
+// next syncComposer.
+function startOn(provider, start = providerStart(provider)) {
+  startPick = { provider, account: start.account };
+  modelPicker.agentPicked(start);
+  setSelect(permissionBox, start.permission); permissionPicker.agentPicked();
+  placeBox.value = start.place; draft.place = start.place;
+  accountBox.value = ""; draft.account = start.account;
+  composerSig = ""; composerFor = null;
 }
 function markFormOwn() {
   if (formOwn) return;
@@ -1919,7 +1855,7 @@ function syncComposer() {
     const places = [["terminal", "Opens in this terminal"], ["held", "Opens in a terminal that keeps running"]];
     places.push(...panelPlaces(provider));
     fillSelect(placeBox, places); placeBox.value = places.some(([v]) => v === place) ? place : "terminal";
-    fillSelect(accountBox, reading ? signInChoices(provider) : [["", "Default account"], ...names.map((n) => [n, n])]); accountBox.value = names.includes(account) ? account : "";
+    fillSelect(accountBox, reading ? signInChoices(provider) : [["", "This computer’s sign-in"], ...names.map((n) => [n, n])]); accountBox.value = names.includes(account) ? account : "";
     if ((fresh || fromBoard) && reading) { const pick = signInPick(provider, accountBox.value); accountBox.value = pick.name; accountSwap = pick.note; }
     // An empty pick is a pick too: the draft read at load must not bring an older one back.
     draft.account = accountBox.value;
@@ -1935,7 +1871,6 @@ function syncComposer() {
   }
   paintCodexPlace(provider);
   paintGrokPlace(provider);
-  paintPermissionNote();
   // Refine draft, with a command that has it (refine.js, loaded after this file).
   if (typeof syncRefine === "function") syncRefine();
   for (const menu of liveModelMenus) menu.sync();
@@ -2019,28 +1954,28 @@ function submitTask(startNow = true) {
     place: placeBox.value, account: provider ? accountBox.value : "", worktree: worktreeBox.checked, start, parent: parentId ? Number(parentId) : undefined, ...order,
     // Its own delivery setting; the editor changes it after the add only when it differs from what the command gave.
     deliver: worktreeBox.checked && delivering() ? Number(deliverBox.value) : undefined, ...(longHorizon ? { longHorizon } : {}) });
-  // Where the next task starts, in every view and window of this board (form-start.js). Bypass only
-  // with the board's switch on, and then the form says it was carried over.
-  const carry = carryPermission();
+  // Where the next task starts, in every view and window of this board (form-start.js): on this
+  // agent, and each agent on what its own last task used.
   const used = BoardStart.of({ provider, account: provider ? accountBox.value : "", model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "",
-    permission: provider ? permissionBox.value : "", place: placeBox.value, worktree: worktreeBox.checked, start }, { bypass: carry });
+    permission: provider ? permissionBox.value : "", place: placeBox.value, worktree: worktreeBox.checked, start });
   saveBoardPref("new-task", used);
-  formOwn = false; startPick = { provider: used.provider, account: used.account }; startSig = JSON.stringify(used);
-  if (permissionBox.value === "bypass") { if (carry) carriedBypass = true; else permissionBox.value = used.permission; }
+  if (provider) saveBoardPref("last." + provider, { account: used.account, model: used.model, effort: used.effort, permission: used.permission, place: used.place });
+  formOwn = false; startSig = "";
   titleBox.value = ""; promptBox.value = ""; parentId = ""; afterBox.value = ""; checksBox.value = ""; filledTitle = ""; deliverTouched = false;
   // A refinement of the draft goes with it (refine.js).
   if (typeof dropRefinement === "function") dropRefinement();
   // So does its Long Horizon test case (horizon.js).
   if (typeof clearHorizonAttachment === "function") clearHorizonAttachment();
+  startWhereLeft();
   rememberDraft(); announce(`${start ? "Added" : "Queued"} ${title}`);
   closeComposer();
 }
 function composeSubtask(t) { parentId = t.id; openComposer(); }
 for (const box of [titleBox, promptBox, modelBox, afterBox, checksBox]) box.addEventListener("input", () => { rememberDraft(); syncComposer(); });
 // The person's own pick of a sign-in is remembered for its provider, and the note of a pick made for them goes.
-accountBox.addEventListener("change", () => { accountSwap = ""; draft.account = accountBox.value; if (usageOn() && providerBox.value) saveBoardPref("account." + providerBox.value, accountBox.value); });
-// Switching agents clears the last one's model and effort, and a permission the new one does not have.
-providerBox.addEventListener("change", () => { modelPicker.agentPicked(); permissionPicker.agentPicked(); });
+accountBox.addEventListener("change", () => { accountSwap = ""; startPick = null; draft.account = accountBox.value; if (usageOn() && providerBox.value) saveBoardPref("account." + providerBox.value, accountBox.value); });
+// Switching agents brings that agent's own settings.
+providerBox.addEventListener("change", () => startOn(providerBox.value));
 for (const box of [providerBox, effortBox, permissionBox, placeBox, accountBox, worktreeBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
 taskForm.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !taskButton.disabled) { e.preventDefault(); submitTask(true); } });
 
@@ -2165,9 +2100,9 @@ function openTaskEditor(t) {
   const dlg = el("dialog", { className: "vs ea-dialog task-editor", ariaLabel: `Edit ${t.title}` });
   const title = el("input", { type: "text", value: t.title, maxLength: 200, title: "Title shown on this card across the board." }), prompt = el("textarea", { rows: 6, value: t.prompt, title: "Instructions sent to the agent when this task starts." });
   const provider = choose("Agent", [["", "No agent · a terminal"], ...AGENT_PROVIDERS], "Choose which AI agent runs this task, or No agent to run a terminal program you pick."); provider.value = t.provider;
-  const model = el("input", { type: "text", value: t.model, placeholder: "Its default", title: "Type a custom model ID, or leave blank to use the agent’s default model." });
-  const effort = choose("Effort", [["", "Its default"], ...Object.entries(EFFORT_NAMES)], "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost."); setSelect(effort, t.effort);
-  const permission = choose("Permissions", [["", "Its default"], ...ANY_PERMISSIONS],
+  const model = el("input", { type: "text", value: t.model, placeholder: "Model ID", title: "Type a custom model ID." });
+  const effort = choose("Effort", Object.entries(EFFORT_NAMES), "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost."); setSelect(effort, t.effort);
+  const permission = choose("Permissions", ANY_PERMISSIONS,
     "What the agent may do without asking, in that agent’s own words. Point at a choice to read what it does."); setSelect(permission, t.permission);
   // Its agent's own panel is offered as on New task, and stays offered for the place it has now.
   const place = choose("Opens in", [["terminal", "This terminal"]], "Where this task’s session opens: This terminal, a held terminal that keeps running, or the agent’s IDE panel.");
@@ -2178,21 +2113,21 @@ function openTaskEditor(t) {
     place.value = [...place.options].some((o) => o.value === was) ? was : "terminal";
   };
   placeChoices(); place.value = [...place.options].some((o) => o.value === t.place) ? t.place : "terminal";
-  const account = choose("Account", [["", "Default account"], ...(state.accounts || []).map((a) => [a.name, `${a.name} · ${PROVIDER_NAMES[a.provider] || a.provider}`])],
+  const account = choose("Account", [["", "This computer’s sign-in"], ...(state.accounts || []).map((a) => [a.name, `${a.name} · ${PROVIDER_NAMES[a.provider] || a.provider}`])],
     "Choose which logged-in account runs this task."); account.value = t.account;
   // With a 0.6.0 command it lists the agent's own accounts with their marks, as on New task, and
   // says how much the chosen one has used. Nothing is picked for the person here.
   const [accountRoomHere, accountNoteHere] = signInHintEls();
   const paintAccount = (fill) => {
     if (!usageOn()) return;
-    if (fill) { const was = account.value; fillSelect(account, PROVIDER_NAMES[provider.value] ? signInChoices(provider.value) : [["", "Default account"]]); account.value = [...account.options].some((o) => o.value === was) ? was : ""; }
+    if (fill) { const was = account.value; fillSelect(account, PROVIDER_NAMES[provider.value] ? signInChoices(provider.value) : [["", "This computer’s sign-in"]]); account.value = [...account.options].some((o) => o.value === was) ? was : ""; }
     paintSignInHints(provider.value, account.value, accountRoomHere, accountNoteHere);
   };
   paintAccount(true);
   account.addEventListener("change", () => paintAccount(false));
   // The agent's listed models, as on New task. Its own model and effort stay choices as they are.
-  const menu = modelMenu(() => provider.value, model, effort, t.effort, { keepFor: t.provider });
-  const allowed = permissionMenu(() => provider.value, () => place.value, permission, { keep: t.permission, keepFor: t.provider });
+  const menu = modelMenu(() => provider.value, model, effort, t.effort, { keepFor: t.provider, unset: { model: !t.model, effort: !t.effort } });
+  const allowed = permissionMenu(() => provider.value, () => place.value, permission, { keep: t.permission, keepFor: t.provider, unset: !t.permission });
   liveModelMenus.add(menu).add(allowed);
   menu.sync(); allowed.sync();
   // No account is offered for a task in Codex's panel (0.15.0): it runs on this window's own.
@@ -2206,10 +2141,12 @@ function openTaskEditor(t) {
     grokNote.replaceChildren(...(shown ? [grokConnectionView()].filter(Boolean) : []));
   };
   provider.addEventListener("change", () => {
-    menu.agentPicked();
-    // Back on the agent it had: its own model, effort and permission again.
-    if (provider.value === t.provider) { model.value = t.model; setSelect(effort, t.effort); setSelect(permission, t.permission); menu.sync(); }
-    paintAccount(true); placeChoices(); paintSignIn(); paintGrok(); allowed.agentPicked();
+    // Back on the agent it had: its own settings again. Another one starts on that agent's.
+    const s = provider.value === t.provider ? t : providerStart(provider.value);
+    menu.agentPicked(s); setSelect(permission, s.permission);
+    paintAccount(true);
+    if ([...account.options].some((o) => o.value === s.account)) account.value = s.account;
+    paintAccount(false); placeChoices(); paintSignIn(); paintGrok(); allowed.agentPicked();
   });
   place.addEventListener("change", () => { paintSignIn(); paintGrok(); allowed.sync(); });
   paintSignIn(); paintGrok();
@@ -2243,8 +2180,7 @@ function openTaskEditor(t) {
     el("div", { className: "form" }, field("Title", title), field("Prompt", prompt),
       el("div", { className: "cmp-grid" }, field("Agent", provider), field("Model", menu.pick, model), field("Effort", effort), field("Permissions", permission, allowed.note), field("Opens in", place, grokNote), signInField),
       menu.line, ordering ? field("After", after) : null, ordering ? field("Checks", checks) : null, deliver ? field("Sync to main", deliver) : null),
-    problem,
-    el("p", { className: "muted", textContent: "An empty model, effort, permission or sign-in means the agent’s own default." }));
+    problem);
   dlg.addEventListener("close", () => { liveModelMenus.delete(menu); liveModelMenus.delete(allowed); dlg.remove(); }, { once: true });
   openDialog(dlg); title.focus();
 }

@@ -330,6 +330,11 @@ pub struct Task {
     /// For the same: the task that holds the grant it was opened under.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegated_under: Option<u32>,
+    /// The whole of what the session last said, for a task that waits for the user (Needs you and
+    /// Review): what it said before the question it asks, with the question, or the answer that
+    /// ended its last turn. Absent for any other task, so that the feed stays small.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
     /// For a Claude task whose turn ended while work it started still runs, held in the Running
     /// group: `since` (its Stop, seconds since 1970), `until` (the latest its commands hold it,
     /// or null while a sub-agent holds it, which has no latest),
@@ -532,6 +537,8 @@ pub struct Hooked<'a> {
     pub asks: Option<String>,
     /// How long the tool ran, in milliseconds, without the time its permission took.
     pub ran: Option<i64>,
+    /// The conversation was opened again, and no turn of it is under way.
+    pub reopened: bool,
 }
 
 // A session that was started with hooks and has said nothing for this long may be waiting at a
@@ -632,7 +639,12 @@ const COLUMNS: &str = "id,title,isolated,state,attempt,pid,exit_code,updated,pro
     (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='background' AND json_valid(f.value) \
      AND json_extract(f.value,'$.attempt')=tasks.attempt),\
     (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='agents.open' AND json_valid(f.value) \
-     AND json_extract(f.value,'$.attempt')=tasks.attempt)";
+     AND json_extract(f.value,'$.attempt')=tasks.attempt),\
+    CASE WHEN state IN ('queued','done') THEN NULL \
+     WHEN state IN ('starting','running') AND attention='asked' THEN \
+     (SELECT json_extract(f.value,'$.text') FROM facts f WHERE f.task=tasks.id AND f.key='said' AND json_valid(f.value) \
+     AND json_extract(f.value,'$.attempt')=tasks.attempt) \
+     ELSE (SELECT u.reply FROM turns u WHERE u.task=tasks.id AND u.reply<>'' ORDER BY u.id DESC LIMIT 1) END";
 
 // True for a queued task that has no scheduled start still to come, written for a query over
 // `tasks`: `next` passes over one whose time has not come.
@@ -840,6 +852,7 @@ fn task(row: &Row) -> rusqlite::Result<Task> {
             .filter(serde_json::Value::is_object),
         opened_by: row.get::<_, Option<String>>(41)?.and_then(|n| n.trim().parse().ok()),
         delegated_under: row.get::<_, Option<String>>(42)?.and_then(|n| n.trim().parse().ok()),
+        said: row.get::<_, Option<String>>(45)?.filter(|text| !text.trim().is_empty()),
         background: None,
         hold: row
             .get::<_, Option<String>>(43)?
@@ -1796,6 +1809,9 @@ fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: boo
                 }
                 fill_hold(&mut t, now);
                 t.group = group(&t.state, &t.attention);
+                if !matches!(t.group, "needs-input" | "review") {
+                    t.said = None;
+                }
                 // A schedule belongs to a queued task. One left on any other is not shown.
                 if t.state != "queued" {
                     t.schedule = None;
@@ -2737,6 +2753,12 @@ fn take(tx: &rusqlite::Transaction, id: u32, attempt: u32, h: &Hooked) -> Result
             (attention, line) = (Some(was.as_str()), Some(said.clone()));
         }
         let changed = attention.is_some_and(|a| a != before);
+        // One opened again waits for the user, in Review and not in Running. No turn ended, so no
+        // event says that one did: nobody is notified, and the task that opened it is not told.
+        // Anything the session already said of itself in this attempt stands.
+        if h.reopened && attention.is_none() && before.is_empty() {
+            attention = Some("idle");
+        }
         tx.execute(
             "UPDATE tasks SET attention=coalesce(?1,attention),line=coalesce(?2,line),
              session=CASE WHEN coalesce(?3,'')='' THEN session ELSE ?3 END,updated=unixepoch(),
@@ -3323,6 +3345,54 @@ impl Board {
             params![id, session],
         )?;
         Ok(())
+    }
+
+    /// Whether a Claude task's conversation started and closed again before anything was said in
+    /// it: after the newest start of a new one, the record holds no other word from its hooks.
+    /// False when the record does not show that start.
+    pub fn unspoken(&self, id: u32) -> Result<bool> {
+        Ok(self.db.query_row(
+            "WITH said AS (SELECT id,json_extract(data,'$.event') AS event,json_extract(data,'$.source') AS source
+                           FROM events WHERE task=?1 AND kind='hook' AND json_valid(data)),
+                  began AS (SELECT max(id) AS id FROM said WHERE event='SessionStart' AND source IN ('startup','clear'))
+             SELECT (SELECT id FROM began) IS NOT NULL
+                AND NOT EXISTS(SELECT 1 FROM said WHERE id>(SELECT id FROM began) AND event<>'SessionStart')",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Forget a conversation that never began, so that the next start opens a new one. The
+    /// record keeps its name. A prompt written to carry the task on, which that conversation was
+    /// to be given, goes to the next attempt.
+    pub fn forget_unbegun(&mut self, id: u32, session: &str) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let attempt: Option<u32> = tx
+            .query_row(
+                "UPDATE tasks SET session='' WHERE id=?1 AND session=?2 AND (state='queued' OR (state='starting'
+                 AND EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.claimed IS NULL))) RETURNING attempt",
+                params![id, session],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(attempt) = attempt else {
+            return Ok(false);
+        };
+        if let Some(mut carried) = fact(&tx, id, "continue")?
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .filter(|carried| carried["attempt"].as_u64() == Some(u64::from(attempt)))
+        {
+            carried["attempt"] = (attempt + 1).into();
+            set_fact(&tx, id, "continue", &carried.to_string())?;
+        }
+        tx.execute(
+            "INSERT INTO events(task,kind,data) VALUES (?1,'conversation',?2)",
+            params![id, format!("{session} closed before its first prompt and was never saved. The next start opens a new one")],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// The provider a task runs on.

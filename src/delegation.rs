@@ -7,10 +7,10 @@
 //! `src/orchestrator.ts` (`DEFAULT_CAPS`, the refusals of `add` and
 //! `finish`) and `docs/parity/FEATURES.md` (F71, F117, F120, F153, F189), from
 //! r-spring/entomatical `development/entomatica` at 1a7e7f0 (GNU GPL version 3, by its LICENSE
-//! file). The code is new. What changed: the grant is the user's alone, given with a verb on one
+//! file). The code is new. What changed: the limits are the user's alone, set with a verb on one
 //! task, and can be changed and taken back; there is no plan to approve, no run, no coordinator and
-//! no adopting or claiming; only the task that holds the grant acts on others, and only on tasks
-//! opened under it; a fourth limit counts how many of them run at once; closing needs the work in
+//! no adopting or claiming; every task's session has a grant by default, which the user can turn off
+//! for the board, and a session acts only on tasks opened below its own; a fourth limit counts how many of them run at once; closing needs the work in
 //! the project's branch only, not on a remote; and nothing is typed into another session.
 //!
 //! This is a part of `board`, so that a grant, its limits and the tasks they count are read and
@@ -42,16 +42,11 @@ pub struct Limits {
     pub running: Option<u32>,
 }
 
-/// Whether opt-in auto-delegation on a task's first subcard is enabled (`pref ui.auto_delegate`).
+/// Whether every task's session may open, start, stop, edit and close tasks of its own. It may,
+/// unless the user turned it off for the board (`pref ui.auto_delegate` 0, false or off).
 pub fn auto_delegate_enabled(db: &Board) -> bool {
-    matches!(
-        db.pref("ui.auto_delegate")
-            .ok()
-            .flatten()
-            .as_deref()
-            .map(str::trim),
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("true")
-    )
+    let kept = db.pref("ui.auto_delegate").ok().flatten().unwrap_or_default();
+    !matches!(kept.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")
 }
 
 fn parse_limit(value: Option<&Value>, max: Option<u32>) -> Option<u32> {
@@ -371,6 +366,12 @@ impl Board {
     /// The user lets a task's session act on the tasks it opens, within these limits, or changes
     /// the limits of a grant it has. Returns whether the grant is new, and the grant as kept.
     pub fn delegate(&mut self, id: u32, given: &Limits) -> Result<(bool, Value)> {
+        self.grant_to(id, given, false)
+    }
+
+    // `auto` is the grant every task's session has by default: a task below that holds one of its
+    // own keeps it, and the record does not say the user gave it.
+    fn grant_to(&mut self, id: u32, given: &Limits, auto: bool) -> Result<(bool, Value)> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -389,7 +390,7 @@ impl Board {
         };
         for (inner, _, _) in descendants(&all, id) {
             ensure!(
-                grant(&tx, inner)?.is_none(),
+                auto || grant(&tx, inner)?.is_none(),
                 "Task #{inner}, below #{id}, holds a grant of delegation. Take that one back first with  entomatica delegate {inner} --off. Nothing was changed"
             );
         }
@@ -425,12 +426,14 @@ impl Board {
             "at": before.as_ref().and_then(|g| g["at"].as_i64()).unwrap_or(now),
         });
         set_fact(&tx, id, "delegation", &kept_grant.to_string())?;
-        let text = if before.is_none() {
+        let text = if auto {
+            format!("May run subtasks of its own: {}", limits_text(&kept_grant))
+        } else if before.is_none() {
             format!("Delegation allowed by you: {}", limits_text(&kept_grant))
         } else {
             format!("Delegation limits changed by you: {}", limits_text(&kept_grant))
         };
-        note_on(&tx, id, None, id, &text)?;
+        note_on(&tx, id, auto.then_some(id), id, &text)?;
         tx.execute("UPDATE tasks SET updated=unixepoch() WHERE id=?1", [id])?;
         tx.commit()?;
         Ok((before.is_none(), kept_grant))
@@ -472,11 +475,35 @@ impl Board {
             .unwrap_or_else(|| json!([])))
     }
 
+    // Whether `target` is below `caller` and was opened by a session under a grant.
+    fn below(&self, caller: u32, target: u32) -> Result<bool> {
+        let all: Vec<(u32, Option<u32>, String)> = {
+            let mut query = self.db.prepare("SELECT id,parent,state FROM tasks")?;
+            let rows = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        Ok(descendants(&all, caller).iter().any(|(task, _, _)| *task == target)
+            && fact(&self.db, target, "delegation.holder")?.is_some())
+    }
+
+    /// Whether what a session of `caller` asks of `target` goes by delegation: `caller` holds a
+    /// grant, or by the board's default `target` is one of the tasks below it that a session opened.
+    pub fn delegator(&mut self, caller: u32, target: u32) -> Result<bool> {
+        if grant(&self.db, caller)?.is_some() {
+            return Ok(true);
+        }
+        if !auto_delegate_enabled(self) || !self.below(caller, target)? {
+            return Ok(false);
+        }
+        self.maybe_auto_delegate(caller)?;
+        Ok(true)
+    }
+
     /// Whether a session of `caller` may do `what` to `target` under a grant: `caller` holds one,
-    /// and `target` was opened under it. The words of a refusal say which it was.
+    /// or the board lets every task delegate, and `target` was opened below it. The words of a refusal say which it was.
     pub fn acting(&self, caller: u32, target: u32, what: &str) -> Result<()> {
         ensure!(
-            grant(&self.db, caller)?.is_some(),
+            grant(&self.db, caller)?.is_some() || auto_delegate_enabled(self),
             "Only the user {what}, unless the user lets task #{caller} delegate with  entomatica delegate {caller}. From a session, leave a message with  entomatica send ID --text ..."
         );
         ensure!(
@@ -490,7 +517,7 @@ impl Board {
         )?;
         ensure!(known, "Unknown task #{target}");
         ensure!(
-            opened_under(&self.db, caller)?.iter().any(|(task, _, _)| *task == target),
+            self.below(caller, target)?,
             "Task #{target} is not below #{caller}: delegation reaches only the tasks #{caller} opened under it and those they opened. Only the user {what} on it. Nothing was changed"
         );
         Ok(())
@@ -519,38 +546,44 @@ impl Board {
         both(&self.db, actor, target, mine, theirs)
     }
 
-    /// Opt-in auto-delegation on a task's first subcard (F189/F153). No-op when disabled, when
-    /// `opener_id` already holds a grant, or when `opener_id` is already below another grant.
-    /// Scoped strictly to descendants opened under the visible grant.
+    /// The grant every task's session has by default, given when it opens its first subtask.
+    /// Nothing is done when the board has it turned off, or when the task holds a grant, falls
+    /// under one above it (whose limits count), is done or is gone. Its limits hold back nothing
+    /// but tasks without end: the board's own limit on running tasks still counts.
     pub fn maybe_auto_delegate(&mut self, opener_id: u32) -> Result<bool> {
-        if !auto_delegate_enabled(self) {
+        if !auto_delegate_enabled(self) || self.under_grant(opener_id)?.is_some() {
             return Ok(false);
         }
-        if self.grant(opener_id)?.is_some() || self.under_grant(opener_id)?.is_some() {
+        let open: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND state<>'done')",
+            [opener_id],
+            |r| r.get(0),
+        )?;
+        if !open {
             return Ok(false);
         }
-        let limits = auto_delegate_limits(self);
-        let (is_new, kept) = self.delegate(opener_id, &limits)?;
-        if !is_new {
-            return Ok(false);
-        }
-        let text = format!(
-            "Auto-delegated on first subcard: {}. Revoke with: entomatica delegate {opener_id} --off",
-            limits_text(&kept)
-        );
+        let (is_new, kept) = self.grant_to(opener_id, &default_limits(self), true)?;
         let data = json!({
             "open": number(&kept, "open"),
             "total": number(&kept, "total"),
             "depth": number(&kept, "depth"),
             "running": number(&kept, "running"),
-            "text": text,
         })
         .to_string();
         self.record(opener_id, "auto_delegated", &data)?;
-        add_step(&self.db, opener_id, &Step { text: text.clone(), fold: None })?;
-        log(&self.db, opener_id, None, opener_id, &text)?;
-        Ok(true)
+        Ok(is_new)
     }
+}
+
+/// The limits of the default grant: the user's (`pref ui.auto_delegate_limits`), else as many open
+/// as in all and as deep as a grant can go.
+pub fn default_limits(db: &Board) -> Limits {
+    let mut limits = auto_delegate_limits(db);
+    limits.open = limits.open.or(limits.total).or(Some(TOTAL));
+    limits.depth = limits.depth.or(Some(MOST_DEPTH));
+    let board = capacity(&db.db).unwrap_or(1);
+    limits.running = Some(limits.running.map_or(board, |n| n.min(board)));
+    limits
 }
 
 #[cfg(test)]
@@ -570,32 +603,50 @@ mod auto_delegate_tests {
     }
 
     #[test]
-    fn disabled_by_default_is_noop() {
+    fn on_by_default_and_off_by_the_setting() {
         let (_tmp, mut db, id) = board_with_task(4);
-        assert!(!auto_delegate_enabled(&db));
+        assert!(auto_delegate_enabled(&db));
+        for off in ["0", "false", " Off "] {
+            db.set_pref("ui.auto_delegate", off).unwrap();
+            assert!(!auto_delegate_enabled(&db));
+        }
         assert!(!db.maybe_auto_delegate(id).unwrap());
         assert!(db.grant(id).unwrap().is_none());
         let events = db.events(Some(id), 0, 50).unwrap();
         assert!(events.iter().all(|e| e.kind != "auto_delegated"));
+        // A task that is gone is given nothing, and is no error.
+        db.set_pref("ui.auto_delegate", "1").unwrap();
+        assert!(!db.maybe_auto_delegate(999).unwrap());
+    }
 
-        // Explicit false / unrecognized values stay disabled.
-        db.set_pref("ui.auto_delegate", "false").unwrap();
-        assert!(!auto_delegate_enabled(&db));
-        db.set_pref("ui.auto_delegate", "yes").unwrap();
-        assert!(!auto_delegate_enabled(&db));
+    // A subtask's session acts on the tasks below it, never on its parent or a sibling.
+    #[test]
+    fn a_subtask_runs_its_own_subtasks() {
+        let (_tmp, mut db, lead) = board_with_task(4);
+        assert!(db.maybe_auto_delegate(lead).unwrap());
+        let mut under = |parent: u32| {
+            db.add(Some("Sub"), true, false, &Fields { parent: Some(parent), opener: Some(parent), ..Fields::default() }).unwrap()
+        };
+        let child = under(lead);
+        let sibling = under(lead);
+        let inner = under(child);
+        assert!(db.delegator(child, inner).unwrap());
+        db.acting(child, inner, "stops a session").unwrap();
+        db.acting(lead, inner, "stops a session").unwrap();
+        for other in [lead, sibling] {
+            assert!(!db.delegator(child, other).unwrap());
+            assert!(db.acting(child, other, "stops a session").is_err());
+        }
     }
 
     #[test]
     fn enabled_grants_logs_event_and_is_idempotent() {
         let (_tmp, mut db, id) = board_with_task(4);
-        db.set_pref("ui.auto_delegate", " True ").unwrap();
-        assert!(auto_delegate_enabled(&db));
-
         assert!(db.maybe_auto_delegate(id).unwrap());
         let grant = db.grant(id).unwrap().expect("grant should exist");
-        assert_eq!(grant["open"], OPEN);
+        assert_eq!(grant["open"], TOTAL);
         assert_eq!(grant["total"], TOTAL);
-        assert_eq!(grant["depth"], DEPTH);
+        assert_eq!(grant["depth"], MOST_DEPTH);
         assert_eq!(grant["running"], 4);
 
         let events = db.events(Some(id), 0, 50).unwrap();
@@ -605,12 +656,9 @@ mod auto_delegate_tests {
             .collect();
         assert_eq!(auto_events.len(), 1);
         let payload: Value = serde_json::from_str(&auto_events[0].data).unwrap();
-        let text = payload["text"].as_str().unwrap();
-        assert!(text.contains(&format!("delegate {id} --off")), "got: {text}");
-        assert!(text.contains("4 open at once"), "got: {text}");
-        assert_eq!(payload["open"], OPEN);
+        assert_eq!(payload["open"], TOTAL);
         assert_eq!(payload["total"], TOTAL);
-        assert_eq!(payload["depth"], DEPTH);
+        assert_eq!(payload["depth"], MOST_DEPTH);
         assert_eq!(payload["running"], 4);
 
         // Calling again when already granted is a no-op.

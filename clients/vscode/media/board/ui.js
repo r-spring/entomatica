@@ -228,7 +228,11 @@ function statusLineEl(line, _progress, { inRow = false, status = "" } = {}) {
   const hb = bg?.background ? el("span", { className: "ln-bg", textContent: figures ? `· ${figures}` : "", data: backgroundData(bg, "figures") }) : null;
   return el("p", { className: `ln ${kind}${hb ? " held-bg" : ""}`, ...(title ? { title } : {}) }, mark, ago, el("span", { textContent: text }), hb);
 }
-const summaryLine = (m, inRow) => statusLineEl(m.line, null, { inRow, status: m.status });
+// The whole of what the session last said, on a card that waits for the person. Its status line is
+// left out when it is only the start of the same words.
+const saidRepeats = (t, line) => !!t.said && ["plain", "warn"].includes(line.kind) && t.said.startsWith(line.text);
+const saidEl = (t, cls = "said") => (t.said ? el("p", { className: cls, textContent: t.said }) : null);
+const summaryLine = (m, inRow) => (saidRepeats(m.t, m.line) ? null : statusLineEl(m.line, null, { inRow, status: m.status }));
 
 const TREE_TONE_COUNT = 6, TREE_MAX_DEPTH = 4;
 function treeGutter(tree) {
@@ -279,7 +283,7 @@ function summaryTile(m, { tree = null } = {}) {
   const tile = summaryRoot("article", "tile", m,
     treeGutter(tree), treeOrigin(tree),
     el("div", { className: "t-h" }, el("h3", {}, summaryTitle(m)), ageSpan(m.age, "short")),
-    summaryLine(m, false), BoardAgents.strip(m.t),
+    summaryLine(m, false), saidEl(m.t), BoardAgents.strip(m.t),
     // A delivery to the project folder that was refused says so on the tile (card.js).
     deliveryWarning(m.t),
     el("div", { className: "t-m" }, treeRootBadge(tree), agentTag(m.t, "short"), ...titledChips(m.chips)),
@@ -293,6 +297,7 @@ function summaryRow(m, { narrow = false, kid = false, tree = null } = {}) {
     el("div", { className: "row-m" }, treeOrigin(tree),
       el("div", { className: "row-t" }, summaryTitle(m), ageSpan(m.age, "short"), eaPeekButton(m, true)),
       el("div", { className: "row-s" }, summaryLine(m, true), ...(m.notes || []), treeRootBadge(tree), isKid ? null : agentTag(m.t, narrow ? "mini" : "short")),
+      saidEl(m.t),
       BoardAgents.strip(m.t)),
     m.stop);
   return applyTreeAttrs(row, tree);

@@ -149,11 +149,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .act-ctx:is(.ctx
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .sel-action { border-color: var(--vscode-contrastActiveBorder); }
 /* With a 0.16.0 command: why a scheduled start whose time has come waits for Start (card.js). */
 .vs .card p.warn { margin: 0; color: var(--needs); font-weight: 600; }
-/* With a 0.17.0 command: delegation's line on a task opened under a grant, its Details actions and its form (card.js). */
+/* With a 0.17.0 command: delegation's line on a task a session opened (card.js). */
 .vs .card p.deleg-by { margin: 2px 0 0; font-size: var(--fs-small); }
 .vs .card p.deleg-by button.link, .vs .facts button.deleg-n { font: inherit; cursor: pointer; }
-.vs .card .deleg-acts { margin: 4px 0 0; }
-.vs.ea-dialog.deleg-form { max-width: 460px; }
-.vs.ea-dialog.deleg-form .deleg-about { margin: 8px 0; }
-.vs.ea-dialog.deleg-form .deleg-limits { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
-.vs.ea-dialog.deleg-form .fld p.muted { margin: 0; font-size: 11px; }

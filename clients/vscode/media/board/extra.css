@@ -237,6 +237,9 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b.tgl[aria-pres
 .vs[data-card-size="compact"] .tile > .ln > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vs .tile > .t-more { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.4; white-space: pre-line; overflow-wrap: anywhere;
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 8; overflow: hidden; }
+/* The whole of what a session last said, on a card in Needs you or Review. Compact cards leave it out. */
+.vs .said { margin: 0; color: var(--fg); font-size: 13px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.vs[data-card-size="compact"] .tile > .said { display: none; }
 .vs .part-fold > summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); }
 .vs .part-fold > summary > h3 { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; font-weight: 600; color: inherit; }
 .vs .part-fold[open] > summary { color: var(--fg); margin-bottom: 4px; }

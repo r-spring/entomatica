@@ -465,12 +465,12 @@ pub fn claude_transcript_path(config_dir: &Path, cwd: &str, session_id: &str) ->
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    Some(
-        config_dir
-            .join("projects")
-            .join(sanitized)
-            .join(format!("{session_id}.jsonl")),
-    )
+    claude_transcript_in(&config_dir.join("projects").join(sanitized), session_id)
+}
+
+/// The same file in one folder of `projects`. None for a session id that is not plain.
+pub fn claude_transcript_in(project: &Path, session_id: &str) -> Option<PathBuf> {
+    valid_session_id(session_id).then(|| project.join(format!("{session_id}.jsonl")))
 }
 
 // ---------------------------------------------------------------------------------------------
