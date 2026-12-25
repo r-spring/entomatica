@@ -54,6 +54,8 @@ pub struct Left {
     pub commands: Vec<(String, String)>,
     pub dir: Option<String>,
     pub outputs: Option<String>,
+    /// The Stop gave its list, and nothing in it can be a sub-agent (`no_agents`).
+    pub no_agents: bool,
 }
 
 // The most folders looked through for a session's own temporary folder.
@@ -92,6 +94,17 @@ pub fn plain_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Whether a Stop says that no sub-agent is at work. Claude Code lists everything still in flight
+/// there, and an empty list when nothing is. So a list with nothing in it but shells and monitors
+/// ends the sub-agents that never reported their stop, as one stopped with TaskStop does not. An
+/// entry of any other type may be a sub-agent or a workflow that runs some, and a Stop without the
+/// list says nothing.
+fn no_agents(event: &Value) -> bool {
+    event["background_tasks"]
+        .as_array()
+        .is_some_and(|list| list.iter().all(|b| matches!(b["type"].as_str(), Some("shell" | "monitor"))))
+}
+
 /// What a Stop's input lists as left running.
 pub fn left(event: &Value) -> Left {
     let commands = event["background_tasks"]
@@ -112,7 +125,7 @@ pub fn left(event: &Value) -> Left {
         .filter(|dir| dir.len() < 1024 && !dir.chars().any(char::is_control) && Path::new(dir).is_absolute())
         .filter(|dir| !dir.starts_with("\\\\") && !dir.starts_with("//"))
         .map(str::to_owned);
-    Left { commands, dir, outputs: None }
+    Left { commands, dir, outputs: None, no_agents: no_agents(event) }
 }
 
 /// This attempt's sub-agents that hold something back now: those that started and have not

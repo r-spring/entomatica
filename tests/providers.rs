@@ -3714,7 +3714,7 @@ fn background() {
     // 6. A sub-agent still open at the Stop holds the same way, until its own Stop.
     said("UserPromptSubmit", json!({ "prompt": "Look around" }));
     said("SubagentStart", json!({ "agent_id": "a1", "agent_type": "Explore" }));
-    stop("An agent is looking.", json!([]));
+    stop("An agent is looking.", json!([{ "id": "a1", "type": "subagent" }]));
     let task = bench.task(2);
     assert_eq!((&task["group"], &task["line"]), (&json!("running"), &json!("Waiting on 1 sub-agent")), "{task}");
     let held = &task["background"];
@@ -3742,7 +3742,7 @@ fn background() {
     };
     said("UserPromptSubmit", json!({ "prompt": "Look again" }));
     said("SubagentStart", json!({ "agent_id": "a2", "agent_type": "Explore" }));
-    stop("Another agent is looking.", json!([]));
+    stop("Another agent is looking.", json!([{ "id": "a2", "type": "subagent" }]));
     assert_eq!(bench.task(2)["line"], "Waiting on 1 sub-agent");
     earlier(4000);
     silent(960);
@@ -3823,9 +3823,8 @@ fn background() {
     assert_eq!(doing().0, "needs-input");
     said("PostToolUse", json!({ "tool_name": "AskUserQuestion" }));
     // A held turn goes back to being held, and ends when its last sub-agent stops while asking.
-    said("SubagentStop", json!({ "agent_id": "a2", "agent_type": "Explore" }));
     said("SubagentStop", json!({ "agent_id": "a4", "agent_type": "Explore" }));
-    stop("One agent is looking.", json!([]));
+    stop("One agent is looking.", json!([{ "id": "a3", "type": "subagent" }]));
     ask("a3", "make");
     assert_eq!(doing().0, "needs-input");
     ran("a3", "make", 5);
@@ -3833,6 +3832,14 @@ fn background() {
     ask("a3", "make");
     said("SubagentStop", json!({ "agent_id": "a3", "agent_type": "Explore" }));
     assert_eq!(bench.task(2)["group"], "review", "{}", bench.task(2));
+
+    // 10. A sub-agent stopped with TaskStop never reports its end. A Stop whose list has no
+    // sub-agent in it is the last word: Review at once, not after fifteen silent minutes.
+    said("UserPromptSubmit", json!({ "prompt": "Stop them all" }));
+    said("SubagentStart", json!({ "agent_id": "a5", "agent_type": "Explore" }));
+    stop("All stopped.", json!([{ "id": "m2", "type": "monitor" }]));
+    let task = bench.task(2);
+    assert_eq!((&task["group"], &task["line"]), (&json!("review"), &json!("All stopped.")), "{task}");
     bench.quit(2);
 }
 

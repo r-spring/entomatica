@@ -2695,10 +2695,15 @@ fn take(tx: &rusqlite::Transaction, id: u32, attempt: u32, h: &Hooked) -> Result
         let (mut attention, mut line) = (h.attention, short.clone());
         let mut hold = None;
         if let (true, Some("idle"), Some(left)) = (h.stop, h.attention, h.background.as_ref()) {
-            let agents = fact(tx, id, "agents.open")?
+            let mut agents = fact(tx, id, "agents.open")?
                 .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
                 .filter(|seen| seen["attempt"].as_u64() == Some(u64::from(attempt)))
                 .unwrap_or_default();
+            // Nothing in flight can be a sub-agent: those still counted ended without a word.
+            if left.no_agents && agents["open"].as_i64().unwrap_or(0) > 0 {
+                agents["open"] = 0.into();
+                set_fact(tx, id, "agents.open", &agents.to_string())?;
+            }
             let ids: Vec<&str> = agents["ids"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).collect();
             let commands = background::holding(left, &ids);
             let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
