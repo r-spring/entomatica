@@ -146,10 +146,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # One npm package with the programs for both systems, made from the archives above. Its name on
-  # npmjs.com is entomatica, and on GitHub Packages @r-spring/entomatica.
+  # The GitHub package, @r-spring/entomatica: the programs for both systems, made from the archives
+  # above. GitHub keeps it in npm's form. Nothing is published on npmjs.com.
   build-npm:
-    name: Make the npm package
+    name: Make the GitHub package
     needs: [build-binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -186,7 +186,7 @@ jobs:
           retention-days: 14
 
   try-npm:
-    name: Install the npm package on ${{ matrix.runner }}
+    name: Install the GitHub package on ${{ matrix.runner }}
     needs: [build-npm]
     strategy:
       fail-fast: false
@@ -210,7 +210,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $pack = (Get-ChildItem pack -Filter 'entomatica-*.tgz').FullName
+          $pack = (Get-ChildItem pack -Filter 'r-spring-entomatica-*.tgz').FullName
           npm install -g $pack
           if ($LASTEXITCODE) { throw 'npm install failed' }
           $want = [regex]::Match((Split-Path $pack -Leaf), '\d+\.\d+\.\d+').Value
@@ -224,7 +224,7 @@ jobs:
           entomatica add --provider claude --prompt 'Say hello' 'Greeting'
           $board = entomatica list --json | ConvertFrom-Json
           if ($board.tasks[0].title -ne 'Greeting') { throw 'The board does not hold the task' }
-          Write-Host "Installed from npm's package: $said"
+          Write-Host "Installed from the package: $said"
 
   # What crates.io would get, packed and compiled as a user's `cargo install` does.
   try-crate:
@@ -270,15 +270,14 @@ jobs:
           done
           vsix_count="$(find . -maxdepth 1 -name '*.vsix' | wc -l)"
           test "$vsix_count" -eq 1
-          mv entomatica-[0-9]*.tgz entomatica-npm.tgz
-          sha256sum entomatica-linux-x64.tar.gz entomatica-windows-x64.zip entomatica.vsix entomatica-npm.tgz > SHA256SUMS
+          sha256sum entomatica-linux-x64.tar.gz entomatica-windows-x64.zip entomatica.vsix > SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Create or update GitHub Release
         working-directory: release-assets
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          assets=(entomatica-linux-x64.tar.gz entomatica-windows-x64.zip entomatica.vsix entomatica-npm.tgz SHA256SUMS)
+          assets=(entomatica-linux-x64.tar.gz entomatica-windows-x64.zip entomatica.vsix SHA256SUMS)
           if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$tag" "${assets[@]}" --repo "${{ github.repository }}" --clobber
           else
@@ -315,36 +314,9 @@ jobs:
           if npm view "@r-spring/entomatica@$version" version 2>/dev/null | grep -qx "$version"; then echo "Already there"; exit 0; fi
           npm publish ./pack/r-spring-entomatica-*.tgz
 
-  # npmjs.com and crates.io trust this workflow by name (their "trusted publishing"), so no secret is
-  # kept here. Each takes that only for a package that exists, so the first version of each is
-  # published by hand, and then its repository variable is set to true.
-  npm-package:
-    name: Publish to npmjs.com
-    needs: [release]
-    if: vars.PUBLISH_NPM == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-      id-token: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          package-manager-cache: false
-          registry-url: https://registry.npmjs.org
-      - name: Take the package
-        run: gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --name entomatica-npm --dir pack
-      - name: Publish it, unless this version is there
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          if npm view "entomatica@$version" version 2>/dev/null | grep -qx "$version"; then echo "Already there"; exit 0; fi
-          npm publish ./pack/entomatica-[0-9]*.tgz
-
+  # crates.io trusts this workflow by name (its "trusted publishing"), so no secret is kept here. It
+  # takes that only for a crate that exists, so the first version is published by hand, and then the
+  # repository variable is set to true.
   crates:
     name: Publish to crates.io
     needs: [release]
