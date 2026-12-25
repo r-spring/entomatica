@@ -17,6 +17,7 @@ function page(usage) {
     clock: () => 'later', formatHostDate: () => 'later', commandTime: () => 'later', shortAge: () => 'now',
     AGENT_PROVIDERS: [['claude', 'Claude'], ['antigravity', 'Antigravity']], PROVIDER_NAMES: { claude: 'Claude', antigravity: 'Antigravity' },
     state: { usage, limits: [], accounts: [], look: {} },
+    asPart: (_id, of) => of, partOn: () => true, partValue: () => undefined, partsSig: () => '',
   });
   context.saveLook = (patch) => { context.state.look = { ...context.state.look, ...patch }; };
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'accounts.js'), 'utf8'), context);

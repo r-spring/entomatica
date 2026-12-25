@@ -387,6 +387,7 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
                 .map_err(|why| Ok(format!("{} refused {method}: {why}", D::DISPLAY_NAME))),
         }
     }
+    #[allow(dead_code)]
     pub(crate) fn run_loop(&mut self) -> PanelEnd { loop { if let Some(end) = self.step(EVERY) { return end; } } }
 }
 

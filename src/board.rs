@@ -660,6 +660,27 @@ impl Board {
     pub fn provider(&self, id: u32) -> Result<String> { Ok(self.db.query_row("SELECT provider FROM tasks WHERE id=?1", [id], |r| r.get(0))?) }
     pub fn sessions(&self) -> Result<HashSet<String>> { Ok(query_vec(&self.db, "SELECT session FROM tasks WHERE session<>''", [], |r| r.get(0))?.into_iter().collect()) }
     pub fn listens(&self, lease: &Claim, owner: &str) -> Result<()> { set_fact(&self.db, lease.id, "stop.listens", &format!("{} {owner}", lease.attempt)) }
+    pub fn in_claude_panel(&self, task: &Task) -> Result<bool> {
+        Ok(task.state == "running" && fact(&self.db, task.id, "stop.listens")?.is_some_and(|s| s == format!("{} claude", task.attempt)))
+    }
+    pub fn takes_lines(&self, lease: &Claim) -> Result<()> { set_fact(&self.db, lease.id, "line.taker", &lease.attempt.to_string()) }
+    pub fn leave_line(&mut self, id: u32, text: &str) -> Result<()> {
+        self.tx(|tx| {
+            let (attempt, attention, stopped): (u32, String, bool) = query_opt(tx, "SELECT attempt,attention,stopped FROM tasks WHERE id=?1 AND state='running'", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .with_context(|| format!("Task #{id} has no session"))?;
+            ensure!(!stopped, "Task #{id} is stopping");
+            ensure!(attention != "asked", "Task #{id} is waiting for your answer. Give it in its panel");
+            ensure!(attention == "idle", "Task #{id} is at work. It takes a line once its turn is over");
+            ensure!(fact(tx, id, "line.taker")?.is_some_and(|t| t == attempt.to_string()), "Task #{id}'s conversation was opened by an earlier version of entomatica, which takes no line from the board");
+            ensure!(!exists(tx, "SELECT EXISTS(SELECT 1 FROM facts WHERE task=?1 AND key='line.left' AND json_extract(value,'$.attempt')=?2)", params![id, attempt])?, "Another line is on its way to task #{id}");
+            set_fact(tx, id, "line.left", &json!({ "attempt": attempt, "text": text }).to_string())
+        })
+    }
+    pub fn line_left(&self, id: u32, attempt: u32) -> Result<Option<String>> {
+        if fact(&self.db, id, "line.left")?.is_none() { return Ok(None); }
+        query_opt(&self.db, "DELETE FROM facts WHERE task=?1 AND key='line.left' AND json_extract(value,'$.attempt')=?2 RETURNING json_extract(value,'$.text')", params![id, attempt], |r| r.get(0))
+    }
+    pub fn take_line_back(&self, id: u32) -> Result<bool> { Ok(self.db.execute("DELETE FROM facts WHERE task=?1 AND key='line.left'", [id])? == 1) }
     pub fn stopping(&self, lease: &Claim) -> Result<()> { self.stopping_as(lease, "") }
     pub fn finished(&self, lease: &Claim, code: Option<i32>) -> Result<()> { self.ended(lease, code, None) }
     pub fn transcript_source(&self, id: u32) -> Result<Option<(String, String, String, bool)>> {

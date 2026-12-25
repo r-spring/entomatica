@@ -4,7 +4,7 @@ use crate::{board::Board, util::{fsx, path}, wire};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{env, fs, io::ErrorKind, path::{Path, PathBuf}};
+use std::{env, fs::{self, File, OpenOptions}, io::ErrorKind, path::{Path, PathBuf}};
 
 pub const LOOK_LIMIT: u64 = 512 << 10;
 
@@ -206,20 +206,45 @@ pub fn account_forget(name: &str, provider: &str) -> Result<bool> {
 pub fn look() -> Result<Value> {
     let f = look_file()?;
     if !f.exists() { return Ok(json!({})); }
-    let val: Value = serde_json::from_slice(&fs::read(&f)?).with_context(|| format!("{} is not JSON", f.display()))?;
+    let mut val: Value = serde_json::from_slice(&fs::read(&f)?).with_context(|| format!("{} is not JSON", f.display()))?;
     ensure!(val.is_object(), "{} is not a JSON object", f.display());
+    crate::look::carry_over(&mut val);
     Ok(val)
 }
 
-pub fn look_set(from: &Path) -> Result<()> {
+fn look_lock() -> Result<File> {
+    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(look_file()?.with_extension("lock"))?;
+    f.lock()?;
+    Ok(f)
+}
+
+fn look_write(look: &Value) -> Result<()> {
+    let text = serde_json::to_string(look)?;
+    ensure!(text.len() as u64 <= LOOK_LIMIT, "A look can be at most 512 KiB");
+    fsx::atomic_write(&look_file()?, text.as_bytes())
+}
+
+pub fn look_change(change: impl FnOnce(&mut Value) -> Result<()>) -> Result<()> {
+    let _one = look_lock()?;
+    let mut val = look()?;
+    change(&mut val)?;
+    look_write(&val)
+}
+
+pub fn look_set(from: &Path, allow: impl FnOnce(&[&str]) -> Result<()>) -> Result<()> {
     ensure!(fs::metadata(from).with_context(|| format!("Cannot read {}", from.display()))?.len() <= LOOK_LIMIT, "A look can be at most 512 KiB");
     let bytes = fs::read(from).with_context(|| format!("Cannot read {}", from.display()))?;
     ensure!(bytes.len() as u64 <= LOOK_LIMIT, "A look can be at most 512 KiB");
-    let val: Value = serde_json::from_slice(&bytes).context("A look must be a JSON object")?;
-    ensure!(val.is_object(), "A look must be a JSON object");
-    fsx::write_json_atomic(&look_file()?, &val, false)
+    let mut new: Value = serde_json::from_slice(&bytes).context("A look must be a JSON object")?;
+    ensure!(new.is_object(), "A look must be a JSON object");
+    crate::look::carry_over(&mut new);
+    let _one = look_lock()?;
+    let was = look().unwrap_or_else(|_| json!({}));
+    allow(&crate::look::check(&new, &was)?)?;
+    look_write(&new)
 }
 
 pub fn look_reset() -> Result<bool> {
+    let _one = look_lock()?;
     match fs::remove_file(look_file()?) { Ok(()) => Ok(true), Err(e) if e.kind() == ErrorKind::NotFound => Ok(false), Err(e) => Err(e.into()) }
 }

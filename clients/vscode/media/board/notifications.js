@@ -37,6 +37,13 @@
       this.lastReadId = typeof read === 'string' ? read : (typeof opts.lastReadId === 'string' ? opts.lastReadId : '');
       this.items = sanitizeNotifications(typeof this.store?.get === 'function' ? this.store.get(this.storageKey) : opts.initial, this.capacity);
     }
+    keep(most) {
+      if (!Number.isInteger(most) || most < 1 || most === this.capacity) return;
+      this.capacity = most;
+      if (this.items.length <= most) return;
+      this.items.length = most;
+      this._save(this.storageKey, this.items); this.onChange?.();
+    }
     _save(key, val) {
       if (typeof this.store?.update !== 'function') return;
       try { const r = this.store.update(key, val); if (typeof r?.then === 'function') r.catch(() => undefined); } catch {}

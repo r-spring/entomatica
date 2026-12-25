@@ -68,11 +68,12 @@ const scheduleHeldWhy = (t) => (typeof state.scheduleHeld?.[t.id] === "string" ?
 const scheduleDue = (t) => !!t.schedule && (t.schedule.due || t.schedule.at <= Date.now());
 const USAGE_TIP = "Percentage points of the sign-in’s usage windows between the start and the end of this task’s runs, read within 15 minutes of each. Other sessions on the same sign-in count too.";
 const USAGE_HOW = "To get figures, turn on reading by itself in Settings (Entomatica › Usage: Refresh Minutes, above 0), or press Refresh in Accounts around a task’s start and its end.";
+const pointsWord = (p) => { const v = Math.round(p * 10) / 10; return `+${v} ${v === 1 ? "pt" : "pts"}`; };
 function taskUsageLine(t) {
-  const u = t.usage; if (!u || !scheduling() || !boardControlVisible("cardUsage")) return null;
+  const u = t.usage; if (!u || !scheduling() || !partOn("card.usage")) return null;
   const how = state.readsItself ? USAGE_TIP : `${USAGE_TIP} ${USAGE_HOW}`, parts = []; let partial = false;
   for (const w of u.windows) {
-    if (w.points !== null) { const v = Math.round(w.points * 10) / 10; parts.push(`+${v} ${v === 1 ? "pt" : "pts"} ${w.window}${w.reset ? " (and a reset during the task)" : ""}`); }
+    if (w.points !== null) parts.push(`${pointsWord(w.points)} ${w.window}${w.reset ? " (and a reset during the task)" : ""}`);
     else if (w.reset) parts.push(`${w.window}: reset during the task`);
     if (w.unknown) partial = true;
   }
@@ -203,22 +204,30 @@ function carryOnButton(t, label = "Carry on…", from = "", title = `${inSession
   const b = button(label, (e) => { e.stopPropagation(); openCarryOn(renderTasksById.get(t.id) || t, from); }, title, kind);
   b.dataset.cardAction = "carryOn"; b.dataset.focusKey = `act:${t.id}:${label}`; return b;
 }
-function cardActions(t, full) {
-  const main = [], card = [], rest = [], asks = isRunning(t) && t.attention === "asked", lead = asks ? "b-pri" : "b-sec";
-  const act = (label, type, title, kind = "b-sec", ic, extra) => taskAction(t, label, type, title, kind, ic, extra);
-  const resume = (kind = "b-sec") => act("Resume", "resume",
-    t.runs < 1 ? "Put it back in Queued. It has not run yet."
+function resumeHint(t) {
+  if (isRunning(t)) return showsSession(t) ? "Send “Resume.” to this session as your message, so that it goes on from where it stopped, and show it"
+    : "Its session is in a terminal of another window. Type there to go on.";
+  return t.runs < 1 ? "Put it back in Queued. It has not run yet."
     : t.flag === "limited" && PROVIDER_NAMES[t.provider] && scheduling() ? "Go on with the same conversation, now or once its account’s limit resets"
     : !state.trusted && t.provider ? "Put it back in Queued: this board is not trusted on this computer yet. Its next start goes on with the same conversation."
     : !freeSlot() ? `Put it back in Queued: all ${state.limit} slots are in use. Its next start goes on with the same conversation.`
-    : !t.provider ? "Open its terminal again and choose a program" : `Go on with the same conversation in ${placeWords(t)}`, kind);
+    : !t.provider ? "Open its terminal again and choose a program"
+    : !t.sessionId ? `Start it again in ${placeWords(t)}, in a new conversation with its prompt`
+    : t.state !== "done" && (t.provider === "claude" || t.place === "panel") ? `Go on with the same conversation in ${placeWords(t)}: it is opened again and sent “Resume.” as your message`
+    : `Open the same conversation again in ${placeWords(t)}. Nothing is sent.`;
+}
+function cardActions(t, full) {
+  const main = [], card = [], rest = [], asks = isRunning(t) && t.attention === "asked", lead = asks ? "b-pri" : "b-sec";
+  const inReview = columnOf(t) === "review", needsYou = columnOf(t) === "needs-input", stage = finishing() && state.finishing?.[t.id];
+  const act = (label, type, title, kind = "b-sec", ic, extra) => taskAction(t, label, type, title, kind, ic, extra);
+  const resume = (kind = "b-sec") => { const b = act("Resume", "resume", stage ? "Not while its Finish is under way" : resumeHint(t), kind); b.disabled = !!stage; return b; };
 
   if (t.state === "queued") {
     const start = act("Start", "start", startHint(t) + (scheduledNow(t) ? ". Starting it now cancels its scheduled start" : ""), "b-pri");
     start.disabled = !freeSlot() || (!state.trusted && !!t.provider) || waiting(t); main.push(start);
-    if (scheduling() && PROVIDER_NAMES[t.provider] && boardControlVisible("scheduleReset")) {
+    if (scheduling() && PROVIDER_NAMES[t.provider]) {
       if (t.schedule) main.push(act("Cancel schedule", "schedule", "Cancel its scheduled start. It stays queued, and Start works as before.", "b-sec", "clock", { how: "cancel" }));
-      else rest.push(act("Schedule after reset", "schedule", "Wait and start this task by itself after its sign-in’s next known reset. Start stays available.", "b-sec", "clock", { how: "reset" }),
+      else if (partOn("act.schedule")) rest.push(act("Schedule after reset", "schedule", "Wait and start this task by itself after its sign-in’s next known reset. Start stays available.", "b-sec", "clock", { how: "reset" }),
         act("Start at a time…", "schedule", "Start this task by itself at a time you type, once a slot is free and an editor window has this board open. Start stays available.", "b-sec", "clock", { how: "at" }));
     }
   } else if (isRunning(t) && t.ticket) {
@@ -232,31 +241,43 @@ function cardActions(t, full) {
     else if (showsSession(t)) main.push(act("Open panel", "show", `Show this conversation in ${panelName(t)}${agyLive(t) ? ". Board commands it runs are not fenced." : ""}`, lead));
   } else if (t.state === "interrupted") main.push(act("Confirm it stopped…", "resolve", "Its terminal went away. Check that the program has stopped, then confirm.", "b-pri"));
   else if (t.state === "failed") main.push(resume("b-pri"));
-  else if (t.state === "review" || t.state === "done") main.push(resume());
+  else if (t.state === "review" || t.state === "done") {
+    if (inReview && t.place === "panel" && t.sessionId) main.push(act("Open panel", "show", t.provider === "grok"
+      ? "Open Grok’s panel, at the conversation it has in front. Resume opens this one again."
+      : `Open this conversation in ${panelName(t)}, to read it or to write to it. Nothing is sent.`));
+    main.push(resume());
+  }
+  if (inReview && isRunning(t)) main.push(resume());
+  const carryOn = mayCarryOn(t) ? carryOnButton(t) : null, limited = t.flag === "limited";
+  if (carryOn && limited && inReview) main.push(carryOn);
 
-  const needsYou = columnOf(t) === "needs-input", stage = state.finishing?.[t.id], c = changesOf(t)?.data, branch = c?.has_branch;
-  if (finishing() && stage) main.unshift(act("Finishing…", "finish", `Finish in progress: ${stage}. Click to show what it says.`, "b-pri", "spin"));
-  else if (finishing() && (needsYou || columnOf(t) === "review")) {
+  const c = changesOf(t)?.data, branch = c?.has_branch;
+  if (stage) main[inReview ? "push" : "unshift"](act("Finishing…", "finish", `Finish in progress: ${stage}. Click to show what it says.`, "b-pri", "spin"));
+  else if (finishing() && (needsYou || inReview)) {
     const push = finishPush(), fin = act(t.isolated && push === "ask" ? "Finish…" : "Finish", "finish", (asks ? "Its question is left unanswered. " : "") + (!t.isolated
       ? "End its session, close its panel and mark it done. It worked in the project folder, so nothing is merged or pushed."
       : `End its session and close its panel, commit its work, merge it once its checks pass${push === "push" ? ", push" : ""}${pruneWorktreeOnFinish() ? ", remove its folder and branch" : ""} and mark it done.${push === "local" ? " Nothing is pushed." : push === "ask" ? " You choose first whether to push." : ""}`),
       needsYou ? "b-sec" : "b-pri", "done");
-    if (needsYou) main.push(fin); else main.unshift(fin);
+    main.push(fin);
   } else if (finishing() && t.isolated && !inSession(t) && (branch === true || (branch === undefined && t.runs >= 1 && t.state !== "done"))) {
     card.push(act("Finish…", "finish", "Commit its work, merge it once its checks pass and mark it done. You confirm first, and choose whether to push."));
   }
 
   const confirms = t.state !== "review", onlyDone = !finishing(), hasFolder = t.isolated && (c ? c.has_folder === true : t.state !== "done");
+  const canReview = commandAtLeast("0.21.0") && t.isolated && t.runs >= 1 && !(c && c.has_branch === false);
   const pushAll = (list) => { for (const [on, dest, make] of list) if (on) dest.push(make()); };
   pushAll([
     [t.state === "review" || (stopsAnywhere() && (t.state === "queued" || t.state === "failed")), onlyDone && !confirms ? main : rest,
       () => act(confirms ? "Mark done…" : "Mark done", "done", `Change its status to Done and nothing else. Nothing is committed, merged, deleted or published${t.isolated ? ", and its folder and branch stay" : ""}.${confirms ? " You confirm first." : ""}`, onlyDone && !confirms ? "b-pri" : "b-sec", "done")],
-    [mayCarryOn(t), t.flag === "limited" ? main : rest, () => carryOnButton(t)],
+    [carryOn && limited && !inReview, main, () => carryOn],
+    [carryOn && !limited && partOn("act.carryOn"), rest, () => asPart("act.carryOn", carryOn)],
     [!(isRunning(t) && t.held), rest, () => act("Message…", "send", "Left for the task to read when it next runs", "b-sec", "send")],
     [finishing() && t.checks === "failed" && detailOf(t)?.results?.passed === false && t.state !== "done", card, () => act("Fix it", "fixChecks", "Leave what its failed checks said for its session, asking it to fix the cause. A held session gets it typed in. Run checks again afterwards.")],
-    [true, rest, () => button("Add subtask", (e) => { e.stopPropagation(); composeSubtask(t); }, "Queue a new task under this one", "b-sec", "branch")],
+    [true, rest, () => asPart("act.addSubtask", button("Add subtask", (e) => { e.stopPropagation(); composeSubtask(t); }, "Queue a new task under this one", "b-sec", "branch"))],
     [!isRunning(t) || stopsAnywhere(), rest, () => act("Rename…", "rename", isRunning(t) && t.provider === "claude" ? "Give it a title of your own, which stays from then on. Its conversation in Claude Code keeps the name it was started with" : "Give it a title of your own, which stays from then on")],
     [finishing() && t.isolated && !(c && c.has_branch === false && !c.has_folder), rest, () => act("Review diff", "reviewDiff", "Open every file it changed in VS Code’s diff editor: each as it was where it started, beside the file in its folder. Nothing changes.")],
+    [canReview, rest, () => act("Since my last review", "reviewOpen", "Open what it changed since you last marked it reviewed, in one read-only tab where you can leave notes for it. The first time, that is everything.", "b-sec", undefined, { title: t.title })],
+    [canReview, rest, () => act("Review diff with…", "reviewDiffWith", "Pick a model to review its diff. A read-only task is added after you confirm, and starts only when you start it.", "b-sec", undefined, { title: t.title })],
   ]);
   if (t.isolated && !(c && c.has_branch === false) && typeof BoardPr === "object" && BoardPr.openCreate) {
     const pr = button("Create pull request…", (e) => { e.stopPropagation(); BoardPr.openCreate(t.n); }, "Open a pull request from its branch. A form shows the title, the base branch and its commits first; it pushes only if you tick Push, and creates nothing until you press Create.", "b-sec");
@@ -268,7 +289,7 @@ function cardActions(t, full) {
     [handing() && t.runs >= 1, rest, () => act("View transcript", "viewTranscript", "Open its prompts, the answers that ended its turns, and its timeline in a read-only tab, without starting or resuming a session")],
     [deliverable(t), rest, () => act("Sync to main now…", "deliverNow", "Commits uncommitted files in this task’s worktree, merges main into its branch, and fast-forwards your main project folder right now. Never pushes, never runs checks, and keeps the task and worktree open. Asks to confirm first.")],
     [deliverable(t), rest, () => act("Auto-sync to main…", "chooseDelivery", "Choose how often this worktree task automatically commits its changes, merges main, and fast-forwards your main folder while running (or turn it off). Never pushes or closes the task.")],
-    [!isRunning(t), rest, () => button("Edit…", (e) => { e.stopPropagation(); openTaskEditor(t); }, "Change its title, prompt, agent or where it opens", "b-sec")],
+    [!isRunning(t), rest, () => asPart("act.edit", button("Edit…", (e) => { e.stopPropagation(); openTaskEditor(t); }, "Change its title, prompt, agent or where it opens", "b-sec"))],
     [!isRunning(t) && finishing() && t.state !== "interrupted" && hasChecks(t), card, () => act("Run checks", "check", "Run its checks where its work is, in a terminal you can watch")],
     [!isRunning(t), rest, () => act("Delete…", "delete", t.isolated ? "Take it off the board. You choose whether its folder and branch go too, and confirm first." : "Take it off the board with its history. You confirm first.", "b-ghost")],
   ]);
@@ -290,12 +311,15 @@ function openMenu(anchor, items, { at = null, back = anchor, label = "" } = {}) 
     const to = e.key === "ArrowDown" ? i + 1 : e.key === "ArrowUp" ? (i < 0 ? -1 : i - 1) : e.key === "Home" ? 0 : e.key === "End" ? list.length - 1 : null;
     if (to !== null && list.length) { e.preventDefault(); list[(to + list.length) % list.length].focus(); }
   });
-  document.body.append(menu); clampPopup(menu, at || anchor, null, { gap: at ? 0 : 4, align: at ? "left" : "right", scale: 1, margin: 6 });
+  document.body.append(menu);
+  for (const b of [...menu.children]) if (getComputedStyle(b).display === "none") b.remove();
+  if (!menu.childElementCount) { menu.remove(); return; }
+  clampPopup(menu, at || anchor, null, { gap: at ? 0 : 4, align: at ? "left" : "right", scale: 1, margin: 6 });
   openMenuEl = menu; menuOpenedAt = performance.now(); menu.querySelector("button:enabled")?.focus();
 }
 document.addEventListener("pointerdown", (e) => { menuDismissed = !!openMenuEl && !openMenuEl.contains(e.target); if (menuDismissed) closeMenu(); }, true);
 window.addEventListener("blur", closeMenu);
-const cardMenuEnd = () => [settingsItem("all", "Open VS Code Settings at this extension’s settings: where a task’s terminal opens, its messages, usage limits and the programs offered")];
+const cardMenuEnd = () => [asPart("act.settings", settingsItem("act", "Choose which buttons and menu items a card has"))];
 const cardMenuItems = (t) => { const { main, all, stop } = cardActions(t, true); return [...main, ...all, stop, ...cardMenuEnd()].filter(Boolean); };
 function moreButton(t, onCard = false) {
   const more = el("button", { type: "button", cls: "b b-sec b-ico", ariaLabel: `More actions for ${t.title}`, title: "Everything else you can do with this card: carry on, edit, look at its diff, sync to main, delete and more", data: { focusKey: `more:${t.id}` }, attr: { "aria-haspopup": "menu" } }, icon("more"));
@@ -323,7 +347,7 @@ function openTargetMenu(target, at, back, guard = false) {
   openMenu(title || found.hit, cardMenuItems(found.t), { at, back: back || (active && active !== document.body && found.hit.contains(active) ? active : title || found.hit), label: `Actions for ${found.t.title}` });
   if (openMenuEl) openMenuEl.dataset.task = found.t.id; return true;
 }
-document.addEventListener("contextmenu", (e) => { if (openMenuEl?.contains(e.target)) return e.preventDefault(); if (!typingInBox(e.target) && !selectionOn(e.target) && openTargetMenu(e.target, e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : null, null, true)) e.preventDefault(); });
+document.addEventListener("contextmenu", (e) => { if (openMenuEl?.contains(e.target)) return e.preventDefault(); if (partOn("keys.menu") && !typingInBox(e.target) && !selectionOn(e.target) && openTargetMenu(e.target, e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : null, null, true)) e.preventDefault(); });
 document.addEventListener("keydown", (e) => { if (!e.defaultPrevented && !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && document.activeElement && !typingInBox(document.activeElement) && openTargetMenu(document.activeElement, null, document.activeElement)) e.preventDefault(); });
 
 // ---- Chips, summaries, watches, delivery & nowBlocks --------------------------------------------
@@ -335,40 +359,43 @@ function quietSince(t) {
 const quietWhy = (t) => (t.beganAt ? "Nothing reported since then. A long tool call can be this quiet." : "No word from the session since it started. It may be waiting at a question of its own: look at its terminal.");
 function noticeChips(t) {
   const chips = [], flagged = FLAG_WORDS[t.flag], quiet = quietSince(t);
-  if (quiet) chips.push(el("span", { cls: "chip warn", text: ageText(quiet, "quiet"), data: { age: String(quiet), ageForm: "quiet" }, title: quietWhy(t) }));
-  else if (flagged) chips.push(chipEl(flagged[0], "warn", (t.flag === "billing" && limitText(t)) || flagged[1]));
-  if (handing() && t.openTodos > 0 && turnEnded(t)) chips.push(chipEl(`Stopped with ${plural(t.openTodos, "open to-do")}`, "warn", `This task ended its turn with ${t.openTodos === 1 ? "1 unchecked agent to-do" : `${t.openTodos} unchecked agent to-dos`} still pending or in progress.`));
-  if (t.checks === "passed") chips.push(chipEl("Checks passed", "ok", "Its checks passed the last time they ran"));
-  else if (t.checks === "failed") chips.push(chipEl("Checks failed", "err", "A check failed the last time they ran. Its card shows what it said."));
+  if (quiet) { if (partOn("card.quiet")) chips.push(asPart("card.quiet", el("span", { cls: "chip warn", text: ageText(quiet, "quiet"), data: { age: String(quiet), ageForm: "quiet" }, title: quietWhy(t) }))); }
+  else if (flagged) chips.push(keepChip(asPart("card.limit", chipEl(flagged[0], "warn", (t.flag === "billing" && limitText(t)) || flagged[1]))));
+  if (handing() && t.openTodos > 0 && turnEnded(t) && partOn("card.todosLeft")) chips.push(asPart("card.todosLeft", chipEl(`Stopped with ${plural(t.openTodos, "open to-do")}`, "warn", `This task ended its turn with ${t.openTodos === 1 ? "1 unchecked agent to-do" : `${t.openTodos} unchecked agent to-dos`} still pending or in progress.`)));
+  if (partOn("card.checks")) {
+    if (t.checks === "passed") chips.push(asPart("card.checks", chipEl("Checks passed", "ok", "Its checks passed the last time they ran")));
+    else if (t.checks === "failed") chips.push(asPart("card.checks", chipEl("Checks failed", "err", "A check failed the last time they ran. Its card shows what it said.")));
+  }
+  if (partOn("card.pr") && typeof BoardPr === "object") chips.push(...BoardPr.chips(t).slice(0, 1).map((chip) => asPart("card.pr", chip)));
   if (t.state !== "done" && !state.finishing?.[t.id]) {
     const finLog = state.finishLogs?.[t.id], finFact = detailOf(t)?.finish;
-    if (finLog?.ok === false || finFact?.ok === false) chips.push(chipEl("Finish stopped", "err", String(finFact?.text || finLog?.error || "The last Finish stopped.").split(/\r?\n/)[0]));
+    if (finLog?.ok === false || finFact?.ok === false) chips.push(keepChip(asPart("card.finishStopped", chipEl("Finish stopped", "err", String(finFact?.text || finLog?.error || "The last Finish stopped.").split(/\r?\n/)[0]))));
   }
   return chips;
 }
 function cardChips(t, notes = noticeChips(t)) {
   const next = continuedNext(t), doc = next && docName(next.handoff), was = typeof next?.from?.account === "string" ? next.from.account : "";
   return [
-    chipEl(`#${t.id}`, "", `Task ${t.id}`), ...notes, openedUnderChip(t),
-    waiting(t) && chipEl(`Waits for ${numbered(waitsFor(t))}`, "", "It can start once each of these is done"),
-    next && chipEl("Continues in a new conversation", "", [`Its next start is a new conversation${next.mode === "switch" ? ` on another sign-in${was ? `, not ${was}` : ""}` : ""},`, doc ? `given the handoff doc ${doc}.` : "given its last answer.", "Nothing starts until you press Start."].join(" ")),
-    t.isolated && chipEl("Worktree", "", `Its own branch ${t.branch}, in ${t.worktree}`),
-    t.place !== "terminal" && chipEl(placeWords(t), "", t.place === "held" ? "The command keeps this session running when its terminal or the editor closes" : `It opens as a conversation in ${panelName(t)}`),
-    t.attempt > 1 && chipEl(`Attempt ${t.attempt}`),
-    t.unread && chipEl(`${t.unread} message${t.unread === 1 ? "" : "s"}`, "warn", "Left for this task and not read by it yet"),
-    t.permission === "bypass" ? chipEl(permissionName(t.provider, "bypass"), "warn", "This task was set to skip the provider’s permission prompts")
-      : t.permission && chipEl(permissionName(t.provider, t.permission), "", permissionAbout(t.provider, t.permission) || "Its permission mode"),
+    asPart("card.number", chipEl(`#${t.id}`, "", `Task ${t.id}`)), ...notes, keepChip(asPart("card.openedBy", openedUnderChip(t))),
+    waiting(t) && asPart("card.waitsFor", chipEl(`Waits for ${numbered(waitsFor(t))}`, "", "It can start once each of these is done")),
+    next && asPart("card.newConversation", chipEl("Continues in a new conversation", "", [`Its next start is a new conversation${next.mode === "switch" ? ` on another sign-in${was ? `, not ${was}` : ""}` : ""},`, doc ? `given the handoff doc ${doc}.` : "given its last answer.", "Nothing starts until you press Start."].join(" "))),
+    t.isolated && asPart("card.worktree", chipEl("Worktree", "", `Its own branch ${t.branch}, in ${t.worktree}`)),
+    t.place !== "terminal" && asPart("card.place", chipEl(placeWords(t), "", t.place === "held" ? "The command keeps this session running when its terminal or the editor closes" : `It opens as a conversation in ${panelName(t)}`)),
+    t.attempt > 1 && asPart("card.attempt", chipEl(`Attempt ${t.attempt}`)),
+    t.unread && asPart("card.messages", chipEl(`${t.unread} message${t.unread === 1 ? "" : "s"}`, "warn", "Left for this task and not read by it yet")),
+    t.permission === "bypass" ? keepChip(asPart("card.bypass", chipEl(permissionName(t.provider, "bypass"), "warn", "This task was set to skip the provider’s permission prompts")))
+      : t.permission && asPart("card.permission", chipEl(permissionName(t.provider, t.permission), "", permissionAbout(t.provider, t.permission) || "Its permission mode")),
   ].filter(Boolean);
 }
 function summaryOf(t) {
   const { main, stop } = cardActions(t, false), notes = noticeChips(t);
-  return { t, id: t.id, status: columnOf(t), title: t.title, age: t.statusAt || t.updatedAt, live: renderLiveSet.has(t.id), line: statusLine(t), chips: cardChips(t, notes).slice(0, 4), notes, kids: [], main, stop, more: moreButton(t) };
+  return { t, id: t.id, status: columnOf(t), title: t.title, age: t.statusAt || t.updatedAt, live: renderLiveSet.has(t.id), line: statusLine(t), chips: capChips(cardChips(t, notes).filter((c) => partOn(c.dataset.part)), partValue("card.chipsMost") ?? 4), notes, kids: [], main, stop, more: moreButton(t) };
 }
 
 const cardSection = (key, h3, ...blocks) => { const kids = blocks.flat().filter(Boolean); return kids.length ? el("section", { cls: "d-sec", data: { sec: key } }, h3, kids) : null; };
 let activeVisibleCards = new Set(), watchedKey = "", detailCards = new Set(), detailKey = "";
 const cardShowsTerminal = (t) => isRunning(t) && t.held && !t.ticket;
-const noteVisibleCard = (t) => { if (!cardShowsTerminal(t)) cardTermFellBack.delete(t.id); if (cardShowsTerminal(t) && cardPartMode("screen") !== "hidden" && !cardTermOn(t)) activeVisibleCards.add(t.id); detailCards.add(t.id); };
+const noteVisibleCard = (t) => { if (!cardShowsTerminal(t)) cardTermFellBack.delete(t.id); if (cardShowsTerminal(t) && partOn("open.screen") && !cardTermOn(t)) activeVisibleCards.add(t.id); detailCards.add(t.id); };
 const syncWatch = () => { const ids = [...activeVisibleCards].map(Number).sort((a, b) => a - b), k = ids.join(","); if (k !== watchedKey) { watchedKey = k; send("watch", { ids, lines: 40 }); } };
 const syncDetail = () => { const ids = finishing() ? [...detailCards].map(Number).filter((n) => n > 0).sort((a, b) => a - b).slice(0, 8) : [], k = ids.join(","); if (k !== detailKey) { detailKey = k; send("detail", { ids }); } };
 const paintScreens = () => { for (const pre of boardRoot.querySelectorAll("pre.screen[data-screen]")) { const shot = state.screens?.[pre.dataset.screen]; setText(pre, shot ? (shot.gone ? "The session’s screen cannot be read right now." : shot.text.replace(/\s+$/, "") || " ") : "Reading the session’s screen…"); } };
@@ -407,7 +434,7 @@ const deliveryWarning = (t) => { const d = delivering() && t.isolated ? t.delive
 function deliveryView(t) {
   if (!delivering() || !t.isolated) return [];
   const out = [], d = t.delivery;
-  if (d) out.push(el("p", { cls: d.ok ? "ln plain" : "ln warn", title: d.at ? stamp(d.at) : "" }, icon(d.ok ? "done" : "alert"), el("span", { text: d.text + (d.at ? ` · ${clock(d.at)}` : "") })));
+  if (d) out.push(asPart(d.ok ? "open.delivery" : "", el("p", { cls: d.ok ? "ln plain" : "ln warn", title: d.at ? stamp(d.at) : "" }, icon(d.ok ? "done" : "alert"), el("span", { text: d.text + (d.at ? ` · ${clock(d.at)}` : "") }))));
   if (t.deliveryWaits) out.push(mutedP(t.deliveryWaits));
   return out;
 }
@@ -540,7 +567,7 @@ window.addEventListener("pagehide", disposeCardTerminals);
 function terminalView(t) {
   if (agyLive(t) || codexLive(t) || grokLive(t)) return typeInView(t, true);
   if (!cardShowsTerminal(t)) return null;
-  const how = cardPartMode("screen");
+  const how = partValue("open.screen");
   if (how !== "hidden" && cardTermOn(t)) { const term = cardTermView(t); return how === "collapsed" ? foldSec("part-fold", "Terminal", "Expand or collapse the live interactive terminal for this running session.", term, partsOpen, `screen:${t.id}`) : term; }
   const screen = how === "hidden" ? null : el("pre", { cls: "screen", data: { screen: t.id }, attr: { tabindex: "0", "aria-label": `Screen of ${t.title}, read-only` } }), why = cardTermFellBack.get(t.id);
   return [how === "collapsed" ? foldSec("part-fold", "Screen", "Expand or collapse the read-only screen capture of this running session.", screen, partsOpen, `screen:${t.id}`) : screen, why && mutedP(why), typeInView(t)];
@@ -590,20 +617,21 @@ function card(t, opts = {}) {
     !nohead && el("h2", { cls: "d-title", text: t.title, title: "Triple-click to show its session", on: { click: (e) => { if (e.detail === 3) send("show", { id: t.n }); } } }),
     el("div", { cls: "d-meta" }, agentTag(t, "full"), chips.length && el("div", { cls: "chips" }, chips)));
   const node = el("div", { cls: "card d", data: { task: t.id, status: column, provider: providerKey(t), ...(tree?.rootId ? { treeRoot: tree.rootId, ...(tree.tone >= 0 ? { treeTone: String(tree.tone) } : {}) } : {}) } }, head, statusLineEl(statusLine(t), null));
-  const { main, card: cardBtns, stop } = cardActions(t, true), acts = el("div", { cls: "acts" }, main, cardBtns, el("span", { cls: "sp" }), el("span", { cls: "acts-end" }, moreButton(t, true), stop));
+  const { main, card: cardBtns, stop } = cardActions(t, true), acts = el("div", { cls: "acts" }, main, stopInRow(t) ? stop : null, cardBtns, el("span", { cls: "sp" }), el("span", { cls: "acts-end" }, moreButton(t, true), stopInRow(t) ? null : stop));
   noteVisibleCard(t);
   const det = detailOf(t) || {}, goalData = state.goals?.[t.id] || det.goal || null, B = typeof BoardCardBadges === "object" ? BoardCardBadges : null;
-  const sec = (key, title, body, part, ctrl) => { let s = cardSection(key, title ? (typeof title === "string" ? el("h3", { text: title }) : title) : null, body); if (part) s = cardPart(part, s, t); return ctrl ? boardControl(ctrl, s) : s; };
+  const sec = (key, title, body, part) => { const s = cardSection(key, title ? (typeof title === "string" ? el("h3", { text: title }) : title) : null, body); return part ? cardPart(part, s, t) : s; };
   const parsedGoal = goalData && typeof BoardGoalBadge === "object" && BoardGoalBadge.parseGoalFact ? BoardGoalBadge.parseGoalFact(goalData) : null;
-  const goalNode = parsedGoal && BoardGoalBadge.renderGoalBadge && sec("goal", "Goal", BoardGoalBadge.renderGoalBadge(parsedGoal, { controls: true, onAction: (action) => send(action, { id: t.id, objective: parsedGoal.objective }) }), "goal");
-  const contextNode = B?.renderContextWarmth ? B.renderContextWarmth(det.context_budget || (det.context && (typeof det.context.percent === "number" || det.context.tier) ? det.context : null), { onCarryOn: mayCarryOn(t) ? () => openCarryOn(renderTasksById.get(t.id) || t) : undefined }) : null;
+  const goalNode = parsedGoal && BoardGoalBadge.renderGoalBadge && sec("goal", "Goal", BoardGoalBadge.renderGoalBadge(parsedGoal, { controls: true, onAction: (action) => send(action, { id: t.id, objective: parsedGoal.objective }) }), "open.goal");
+  const contextNode = B?.renderContextWarmth ? B.renderContextWarmth(det.context_budget || (det.context && (typeof det.context.percent === "number" || det.context.tier) ? det.context : null), { warmAt: partValue("open.contextWarm"), hotAt: partValue("open.contextHot"), onCarryOn: mayCarryOn(t) ? () => openCarryOn(renderTasksById.get(t.id) || t) : undefined }) : null;
   const strip = B?.renderActivityStrip?.(det.activity_strip, det.child_lanes, { onOpenTask: (kidId) => openCard(String(kidId)) });
   const reply = t.reply && !(isRunning(t) && t.attention === "asked") && el("div", { cls: "reply quote", text: `↩ ${t.reply}`, title: "The last thing it said" });
-  const extra = [sec("turns", "Prompts and answers", turnsView(t), "prompts"), sec("prompts", "Prompt", promptView(t), "prompts"), sec("activity", "Activity", [sessionActivity(t), activityView(t)], "activity"), boardControlVisible("timeline") && sec("timeline", null, timelineView(t), "timeline"), sec("delegation", null, delegationLogView(t)), sec("details", "Details", detailsView(t), "details")];
-  node.append(acts, el("div", { cls: "d-body" }, goalNode, contextNode, sec("now", "Now", nowBlocks(t)), sec("run", "Agents and subtasks", BoardAgents.section(t), "subtasks"),
-    strip && sec("activityStrip", "Activity strip", strip, "activityStrip"), sec("reply", "Latest reply", [isRunning(t) && B?.renderPartialReply?.(det.partial_reply), reply]),
-    sec("terminal", agyLive(t) || codexLive(t) || grokLive(t) ? panelName(t) : "Terminal", terminalView(t)), sec("work", "What changed", changesView(t), "work", "reviewEvidence"), sec("checks", "Checks", checksView(t), "checks", "reviewEvidence"),
-    sec("todos", el("h3", {}, el("span", { text: "Its own list" }), handing() && t.openTodos > 0 && el("span", { cls: "muted todo-open", text: `${t.openTodos} open`, title: "Left pending or in progress when its last turn ended" })), todoView(t), "todos"),
+  const prSec = typeof BoardPr === "object" ? sec("pr", "Pull request", BoardPr.section(t), "open.pr") : null;
+  const extra = [sec("turns", "Prompts and answers", turnsView(t), "open.turns"), sec("prompts", "Prompt", promptView(t), "open.prompt"), sec("activity", "Activity", [sessionActivity(t), activityView(t)], "open.activity"), sec("timeline", null, timelineView(t), "open.timeline"), sec("delegation", null, delegationLogView(t)), sec("details", "Details", detailsView(t), "open.details")];
+  node.append(acts, el("div", { cls: "d-body" }, goalNode, contextNode, sec("now", "Now", nowBlocks(t)), sec("run", "Agents and subtasks", BoardAgents.section(t), "open.subtasks"),
+    strip && sec("activityStrip", "Activity strip", strip, "open.activityStrip"), sec("reply", "Latest reply", [isRunning(t) && B?.renderPartialReply?.(det.partial_reply), reply], "open.reply"),
+    sec("terminal", agyLive(t) || codexLive(t) || grokLive(t) ? panelName(t) : "Terminal", terminalView(t)), sec("work", "What changed", changesView(t), "open.work"), sec("checks", "Checks", checksView(t), "open.checks"), prSec,
+    sec("todos", el("h3", {}, el("span", { text: "Its own list" }), handing() && t.openTodos > 0 && el("span", { cls: "muted todo-open", text: `${t.openTodos} open`, title: "Left pending or in progress when its last turn ended" })), todoView(t), "open.todos"),
     !brief && extra, brief && extra.some(Boolean) && withToggle(el("details", { cls: "more" }, el("summary", { title: "Expand or collapse this card’s full prompt, turn history, activity log, timeline, and technical details." }, icon("right"), el("span", { text: "Prompt and details" })), el("div", { cls: "d-body" }, extra)), briefOpen, t.id)));
   eaCardTools(node, t, acts); return node;
 }
@@ -661,7 +689,7 @@ function modelMenu(providerOf, input, effort, keepEffort = "", { keepFor = "", s
 // ---- New task composer --------------------------------------------------------------------------
 const draft = savedDrafts.draft || {}, MODEL_HINTS = { claude: ["fable", "opus", "sonnet", "haiku"], codex: [], grok: [], antigravity: [] };
 let formOwn = BoardStart.own(savedDrafts.draft), startPick = null, startSig = "", parentId = "", filledTitle = "";
-const showTitleBox = () => boardPref("title-field", false) === true;
+const showTitleBox = () => partOn("new.title");
 const titleLabel = el("label", { cls: "vh", htmlFor: "task-title", text: "Task title", hidden: !showTitleBox() });
 const titleBox = el("input", { type: "text", id: "task-title", cls: "cmp-title", placeholder: "Title (optional: the prompt’s first line is used)", maxLength: 200, value: draft.title || "", ariaLabel: "Task title", hidden: !showTitleBox() });
 const promptBox = el("textarea", { id: "task-prompt", rows: 4, placeholder: "What should it do?", title: "Describe what you want the agent to do. Press Ctrl+Enter to add and start right away, or click Queue task to hold it in Queued.", value: draft.prompt || "", attr: { "aria-describedby": "ea-prompt-hint ea-reason" } });
@@ -688,12 +716,12 @@ const composerPanelNotes = panelPlaceNotes(() => providerBox.value, () => placeB
 
 const afterBox = el("input", { type: "text", cls: "cmp-after", placeholder: "After · task numbers, such as 3, 5", ariaLabel: "Wait for these tasks", maxLength: 200, title: "Wait to start until these task numbers are marked Done (for example: 3, 5). Leave blank to start right away.", value: draft.after || "" });
 const checksBox = el("textarea", { rows: 2, cls: "cmp-checks", placeholder: "Checks · one command a line, run in its folder", ariaLabel: "Checks", value: draft.checks || "", title: "Shell commands (one per line) run in the task’s folder before Finish accepts the work. They run under your own user account." });
-const orderRow = el("div", { cls: "cmp-more", hidden: true }, field("", afterBox), field("", checksBox));
+const orderRow = el("div", { cls: "cmp-more", hidden: true }, asPart("new.after", field("", afterBox)), asPart("new.checks", field("", checksBox)));
 function toggleButton(checked, onText, offText, title) {
   let on = !!checked; const b = el("button", { type: "button", cls: "b b-sec tgl", title }), paint = () => { b.textContent = on ? onText : offText; b.setAttribute("aria-pressed", String(on)); };
   Object.defineProperty(b, "checked", { get: () => on, set: (v) => { on = !!v; paint(); } }); b.addEventListener("click", () => { on = !on; paint(); b.dispatchEvent(new Event("change")); }); paint(); return b;
 }
-const worktreeBox = toggleButton(!!draft.worktree, "Own worktree", "In the project’s folder", "Own worktree: creates an isolated Git branch and folder so this task won’t disturb your main workspace. In the project’s folder: edits your current workspace directly. Click to switch.");
+const worktreeBox = asPart("new.worktree", toggleButton(!!draft.worktree, "Own worktree", "In the project’s folder", "Own worktree: creates an isolated Git branch and folder so this task won’t disturb your main workspace. In the project’s folder: edits your current workspace directly. Click to switch."));
 const SYNC_TO_MAIN_TIP = "Automatically commits uncommitted work in this task’s worktree, merges main into its branch, and fast-forwards your main project folder every few turns while the task keeps running. Never pushes, never stops the task, and leaves its worktree in place.";
 const deliverBox = choose("Sync to main", DELIVER_TURNS.map(([n, w]) => [String(n), w]), SYNC_TO_MAIN_TIP);
 const deliverField = el("label", { cls: "cmp-dlv", hidden: true, title: SYNC_TO_MAIN_TIP }, el("span", { textContent: "Sync to main" }), deliverBox);
@@ -705,9 +733,9 @@ const taskButton = button("Add task", () => submitTask(true), "Adds this task an
 taskButton.classList.add("task-btn"); taskButton.setAttribute("aria-describedby", "ea-run ea-reason");
 const queueButton = button("Queue task", () => submitTask(false), "Adds this task to Queued without starting it, so you can review, edit, or start it later.", "queue-task-btn");
 queueButton.setAttribute("aria-describedby", "ea-run ea-reason");
-const loadButton = boardControl("loadHandoff", button("Load handoff…", () => send("loadHandoff"), "Pick a handoff doc from docs/handoffs/ and put its text in the prompt box. Nothing starts."));
-const previousButton = boardControl("previousTask", button("Previous task…", () => askPreviousTask(), "Name a done task by its title. You can also type @task followed by a space."));
-const planButton = button("Run a plan…", () => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.open) BoardPlanSetup.open(); }, "Pick a plan, fill in its variables and preview its tasks. Nothing is queued until you approve and press Run.");
+const loadButton = button("Load handoff…", () => send("loadHandoff"), "Pick a handoff doc from docs/handoffs/ and put its text in the prompt box. Nothing starts.");
+const previousButton = button("Previous task…", () => askPreviousTask(), "Name a done task by its title. You can also type @task followed by a space.");
+const planButton = button("Run a plan…", () => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.open) BoardPlanSetup.open(); }, "Pick one of the project’s plans, choose its agent and settings, and add its tasks to Queued. Nothing is started.");
 const plansShown = () => commandAtLeast("0.22.0") && typeof BoardPlanSetup === "object" && !!BoardPlanSetup.open;
 const startFrom = el("div", { cls: "cmp-tpl cmp-from", hidden: true }, el("span", { text: "Start from" }), loadButton, previousButton, planButton);
 
@@ -739,12 +767,12 @@ function dictationWords(m) {
 }
 const dictationState = (m) => { dictationNow = { state: typeof m.state === "string" ? m.state : "", target: typeof m.target === "string" ? m.target : "", elsewhere: m.elsewhere === true }; if (!dictationNow.state) dictating = null; paintDictateButtons(); };
 const dropDictation = (target) => { if (dictating?.target === target) { dictating = null; send("dictateCancel"); } };
-const promptDictate = dictateButton("prompt", ""), settlePrompt = () => { promptBox.dispatchEvent(new Event("input")); titleBox.dispatchEvent(new Event("input")); };
+const promptDictate = asPart("new.dictate", dictateButton("prompt", "")), settlePrompt = () => { promptBox.dispatchEvent(new Event("input")); titleBox.dispatchEvent(new Event("input")); };
 const withComposer = (fn, msg) => { if (!boardUi.compose) openComposer(); fn(); promptBox.focus(); settlePrompt(); if (msg) announce(msg); };
 const appendLines = (text) => { const now = promptBox.value.replace(/\s+$/, ""); promptBox.value = now ? `${now}\n\n${text}` : text; promptBox.setSelectionRange(promptBox.value.length, promptBox.value.length); };
 
-const attachButton = button("Attach…", () => send("attach"), "Pick files. Each file’s path goes in the prompt on a line of its own, for the session to open. Nothing is copied.", "", "file");
-if (typeof BoardDrafts === "object" && BoardDrafts.wirePasteAttachment) BoardDrafts.wirePasteAttachment(promptBox, { target: "new", send });
+const attachButton = asPart("new.attach", button("Attach…", () => send("attach"), "Pick files. Each file’s path goes in the prompt on a line of its own, for the session to open. Nothing is copied.", "", "file"));
+if (typeof BoardDrafts === "object" && BoardDrafts.wirePasteAttachment) BoardDrafts.wirePasteAttachment(promptBox, { target: "new", send, wanted: () => partOn("new.pasteFiles") });
 function attachPasted(target, paths) {
   if (target !== "new" || typeof BoardDrafts !== "object") return;
   const text = BoardDrafts.formatAttachmentLines(paths); if (!text) return;
@@ -772,12 +800,13 @@ const promptRow = el("div", { cls: "cmp-tpl cmp-prompts", role: "group", ariaLab
 let builtPrompt = null, promptRowKey = "";
 const promptTip = (p) => (typeof p.description === "string" && p.description.trim()) || (() => { const f = typeof p.prompt === "string" ? p.prompt.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || "" : ""; return f.length > 140 ? f.slice(0, 139).trimEnd() + "…" : f; })();
 function syncPromptRow() {
-  const shown = handing() && Array.isArray(state.prompts), on = shown ? state.prompts.filter((p) => p.enabled) : [], manage = shown && state.prompts.length > 0 && boardControlVisible("promptManage");
-  const key = JSON.stringify([shown, on.map((p) => [p.id, p.name, promptTip(p)]), manage]);
+  const shown = handing() && Array.isArray(state.prompts), on = shown ? state.prompts.filter((p) => p.enabled) : [];
+  const manage = shown && state.prompts.length > 0 && partOn("new.managePrompts"), save = shown && partOn("new.savePrompt");
+  const key = JSON.stringify([shown, on.map((p) => [p.id, p.name, promptTip(p)]), manage, save]);
   if (key !== promptRowKey) {
-    promptRowKey = key; promptRow.hidden = !shown;
+    promptRowKey = key; promptRow.hidden = !on.length && !manage && !save;
     replaceKids(promptRow, shown ? [el("span", { text: "Prompts" }), ...on.map((p) => button(p.name, () => requestPrompt(p), promptTip(p))),
-      button("Save as prompt…", () => send("promptSave", { text: promptBox.value }), "Save the words in the prompt box as a prompt with a button of its own. Write {{subject}} where the subject goes: the words in the box when you press its button."),
+      save && button("Save as prompt…", () => send("promptSave", { text: promptBox.value }), "Save the words in the prompt box as a prompt with a button of its own. Write {{subject}} where the subject goes: the words in the box when you press its button."),
       manage && button("Manage…", () => send("promptManage"), "Switch saved prompts on or off, or delete one. You confirm a delete first."), promptUndo] : []);
   }
   paintPromptNote();
@@ -875,6 +904,7 @@ function syncComposer() {
   const showTitle = showTitleBox();
   titleLabel.hidden = !showTitle;
   titleBox.hidden = !showTitle;
+  const rows = partValue("new.promptRows") || 4; if (promptBox.rows !== rows) promptBox.rows = rows;
   const hasText = !!(promptBox.value.trim() || (showTitle && titleBox.value.trim()));
   taskForm.classList.toggle("has-text", hasText); paintAlike();
   const namedByClaude = provider === "claude" && commandAtLeast("0.7.0"), delivers = worktreeBox.checked && delivering(), given = parent ? 0 : state.deliver ?? 0;
@@ -889,11 +919,13 @@ function syncComposer() {
     titleBox.placeholder = titleHint;
     titleBox.title = namedByClaude ? "Left empty, the prompt’s first line stands in until Claude Code names the task after its first reply. A title you type stays." : provider && commandAtLeast("0.7.0") ? "Left empty, the prompt’s first line stands in and the provider keeps its default IDE tab title. A title you type stays." : "Optional title for this card. Leave blank to use the first line of your prompt.";
   }
-  for (const n of [loadButton, previousButton]) n.hidden = !handing() || !boardControlVisible(n.dataset.boardControl);
-  planButton.hidden = !plansShown(); startFrom.hidden = loadButton.hidden && previousButton.hidden && planButton.hidden;
+  loadButton.hidden = !handing() || !partOn("new.loadHandoff");
+  previousButton.hidden = !handing() || !partOn("new.previousTask");
+  planButton.hidden = !plansShown() || !partOn("new.runPlan");
+  startFrom.hidden = loadButton.hidden && previousButton.hidden && planButton.hidden;
   syncPromptRow(); noAgentNote.hidden = !!provider || !promptBox.value.trim();
   const ordering = finishing(); orderRow.hidden = !ordering;
-  const after = ordering ? pageTaskList(afterBox.value) : [], checks = ordering ? pageCheckList(checksBox.value) : [];
+  const after = ordering ? pageTaskList(orderText("after")) : [], checks = ordering ? pageCheckList(orderText("checks")) : [];
   const reason = !snapshotReady ? "Loading board…" : !hasText ? "Write a task first" : !after ? "After takes task numbers, such as 3, 5" : !checks ? "At most 20 checks, each one line" : "";
   taskButton.disabled = queueButton.disabled = !!reason;
   taskButton.title = reason || "Adds this task and starts it right away in the chosen place (Ctrl+Enter). If all slots are full or it waits on another task, it stays in Queued.";
@@ -905,13 +937,14 @@ function syncComposer() {
   const runSig = JSON.stringify([action, settings, permissionBox.value]);
   if (eaRun.dataset.signature !== runSig) { eaRun.dataset.signature = runSig; eaRun.replaceChildren(el("strong", { text: action }), el("div", { text: settings, cls: permissionBox.value === "bypass" ? "warn" : "muted" })); }
 }
+const orderText = (which) => (partOn("new." + which) ? (which === "after" ? afterBox : checksBox).value.trim() : "");
 function submitTask(startNow = true) {
   const start = startNow !== false, prompt = promptBox.value.trim(), provider = providerBox.value;
   const first = prompt.split("\n").find((line) => line.trim() && !/^<!--.*-->$/.test(line.trim())) || "";
   const typed = showTitleBox() ? titleBox.value.trim() : "", untitled = !typed || typed === filledTitle;
   const title = (typed || first).replace(/\s+/g, " ").slice(0, 120).trim();
   if (!title) { promptBox.focus(); return; }
-  const order = finishing() ? { after: afterBox.value.trim() || undefined, checks: checksBox.value.trim() || undefined } : {};
+  const order = finishing() ? { after: orderText("after") || undefined, checks: orderText("checks") || undefined } : {};
   const longHorizon = provider && typeof activeHorizonAttachment === "function" ? activeHorizonAttachment(prompt) : undefined;
   send("add", { title, untitled, prompt: provider ? prompt : "", provider, model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "", permission: provider ? permissionBox.value : "", place: placeBox.value, account: provider ? accountBox.value : "", worktree: worktreeBox.checked, start, parent: parentId ? Number(parentId) : undefined, ...order, deliver: worktreeBox.checked && delivering() ? Number(deliverBox.value) : undefined, ...(longHorizon ? { longHorizon } : {}) });
   const used = BoardStart.of({ provider, account: provider ? accountBox.value : "", model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "", permission: provider ? permissionBox.value : "", place: placeBox.value, worktree: worktreeBox.checked, start });
@@ -949,7 +982,7 @@ function previousTaskAnswer(requestId, text) {
     else { const [s, e] = replace, b = promptBox.value.slice(0, s), a = promptBox.value.slice(e); promptBox.setRangeText((b && !/\s$/.test(b) ? " " : "") + text + (a && !/^\s/.test(a) ? " " : ""), s, e, "end"); }
   });
 }
-promptBox.addEventListener("input", (e) => { if (handing() && boardControlVisible("previousTask") && e.inputType === "insertText" && e.data === " " && /(?:^|\s)@task $/i.test(promptBox.value.slice(0, promptBox.selectionEnd))) askPreviousTask([promptBox.selectionEnd - 6, promptBox.selectionEnd]); });
+promptBox.addEventListener("input", (e) => { if (handing() && partOn("new.mention") && e.inputType === "insertText" && e.data === " " && /(?:^|\s)@task $/i.test(promptBox.value.slice(0, promptBox.selectionEnd))) askPreviousTask([promptBox.selectionEnd - 6, promptBox.selectionEnd]); });
 
 let selFrom = null, selPending = 0;
 const selBar = el("div", { cls: "vs sel-action", hidden: true, on: { pointerdown: (e) => e.preventDefault() } }, button("New card from selection", (e) => { e.preventDefault(); const from = selFrom; hideSelBar(); if (from) newTaskFromSelection(from.id, from.text); }, "Open New task with the selected text quoted, as a subtask of this task. Nothing is added until you press Add task or Queue task.", "b-sec"));

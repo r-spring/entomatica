@@ -1,4 +1,4 @@
-//! Taking over abandoned cards (F95) and Robert-only approvals/denials (F188).
+//! Taking over abandoned cards (F95) and user-only approvals/denials (F188).
 //! SOURCE: `claim`, `claim-tree`, `request-takeover`, `transfer`, `approve`, `deny` in
 //! `src/orchestrator.ts` (r-spring/entomatical `development/entomatica` @ `1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee`,
 //! GNU GPL version 3). Rewritten in Rust over SQLite with `UserWord` enforcement.
@@ -83,7 +83,7 @@ pub fn open(state_dir: &Path) -> Result<Connection> {
 pub fn ensure(conn: &Connection) -> Result<()> { conn.execute_batch(SCHEMA)?; Ok(()) }
 fn find(cards: &[Card], id: u32) -> Result<&Card> { cards.iter().find(|c| c.id == id).with_context(|| format!("No card {id}")) }
 fn label(cards: &[Card], id: Option<u32>) -> String {
-    id.map_or_else(|| "Robert".into(), |i| cards.iter().find(|c| c.id == i).map_or_else(|| format!("Card {i}"), |c| format!("Card {i} ({})", c.title)))
+    id.map_or_else(|| "the user".into(), |i| cards.iter().find(|c| c.id == i).map_or_else(|| format!("Card {i}"), |c| format!("Card {i} ({})", c.title)))
 }
 pub fn owner_of(conn: &Connection, cards: &[Card], id: u32) -> Result<Option<u32>> {
     match conn.query_row("SELECT owner FROM claim_owner WHERE card = ?1", [id], |r| r.get(0)).optional()? {
@@ -115,7 +115,7 @@ pub fn claim(conn: &Connection, cards: &[Card], by: u32, target: u32, reason: &s
     ensure!(target != by && from != Some(by), "claim: card {target} is already yours");
     ensure!(!g.holders(by).contains(&target), "claim: card {target} holds your own card; that would create a cycle");
     ensure!(!card.done, "claim: card {target} is Done; nothing to take over");
-    let Some(holder) = from else { bail!("Card {target} is a root; a root stays with Robert. {ask}"); };
+    let Some(holder) = from else { bail!("Card {target} is a root; a root stays with the user. {ask}"); };
     ensure!(!card.active, "Card {target} is running; it is not abandoned. {ask}");
     ensure!(!g.by_id.get(&holder).is_some_and(|c| c.active), "Card {target} is held by {}, which is still running. {ask}", label(cards, Some(holder)));
     move_owner(tx.conn, target, "takeover", "claim", from, Some(by), Some(by), reason)?;
@@ -211,11 +211,11 @@ pub fn waiting(conn: &Connection, card: u32) -> Result<Option<(String, Option<u3
 pub fn check_word(op: &str, caller: Option<u32>, word: Option<&UserWord>, expected: Option<&str>) -> Result<&'static str> {
     let eq = |a: &str, b: &str| a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0;
     match word {
-        None => bail!("{op}: needs Robert's explicit word. Pass --user only when he told you to answer, or --token with his token; it is never assumed"),
-        Some(UserWord::Flag) if caller.is_some() => bail!("{op}: a card session cannot use --user; pass --token with Robert's token"),
+        None => bail!("{op}: needs the user's explicit word. Pass --user only when they told you to answer, or --token with their token; it is never assumed"),
+        Some(UserWord::Flag) if caller.is_some() => bail!("{op}: a card session cannot use --user; pass --token with the user's token"),
         Some(UserWord::Flag) => Ok("user-flag"),
         Some(UserWord::Token(t)) if expected.is_some_and(|w| !w.is_empty() && !t.is_empty() && eq(t, w)) => Ok("user-token"),
-        Some(UserWord::Token(_)) => bail!("{op}: that token is not Robert's"),
+        Some(UserWord::Token(_)) => bail!("{op}: that token is not the user's"),
     }
 }
 
@@ -230,7 +230,7 @@ fn answer(conn: &Connection, cards: &[Card], caller: Option<u32>, target: u32, o
     let g = Graph::load(tx.conn, cards)?;
     if let Some(c) = caller {
         let own = if kind == "plan" { g.root(c) == g.root(target) } else { asker.is_some_and(|a| a == c || g.root(c) == g.root(a)) };
-        ensure!(!own, "{op}: that is your own run's request; Robert or a card outside the run answers it");
+        ensure!(!own, "{op}: that is your own run's request; the user or a card outside the run answers it");
     }
     let who = label(cards, caller);
     ensure!(tx.conn.execute("DELETE FROM claim_ask WHERE card = ?1 AND kind = ?2", params![target, kind])? == 1, "{op}: nothing waits for an answer on card {target}");

@@ -1,4 +1,4 @@
-//! Append-only agent chat board (F218); priority notes are parent-card or Robert only.
+//! Append-only agent chat board (F218); priority notes are parent-card or the user only.
 //! SOURCE: `src/chat-board.ts` (r-spring/entomatical `development/entomatica` @ `1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee`,
 //! GNU GPL version 3). Stored in SQLite with append-only triggers; caller delivers `notices`.
 
@@ -43,7 +43,7 @@ impl ChatMessage {
     pub fn to_ui(&self, cards: &[ChatCard]) -> Value {
         let titles: HashMap<u32, &str> = cards.iter().map(|c| (c.id, c.title.as_str())).collect();
         let from = self.sender_task.map_or_else(|| json!("user"), |id| json!(id.to_string()));
-        let from_title = self.sender_task.map_or_else(|| "Robert".into(), |id| titles.get(&id).map_or_else(|| id.to_string(), |t| (*t).to_owned()));
+        let from_title = self.sender_task.map_or_else(|| "the user".into(), |id| titles.get(&id).map_or_else(|| id.to_string(), |t| (*t).to_owned()));
         let targets = self.targets();
         let to = if targets.is_empty() { json!("all") } else { json!(targets.iter().map(u32::to_string).collect::<Vec<_>>()) };
         let to_titles: Map<String, Value> = targets.iter().filter_map(|t| titles.get(t).map(|title| (t.to_string(), json!(title)))).collect();
@@ -63,7 +63,7 @@ pub fn validate(cards: &[ChatCard], sender: Option<u32>, targets: &[u32], priori
     let find = |id: u32| cards.iter().find(|c| c.id == id).with_context(|| format!("No card {id} on this board."));
     if let Some(from) = sender {
         let card = find(from)?;
-        ensure!(!priority || card.is_parent(), "Card {from} ({}) is a subtask; only parent cards or Robert can send priority messages.", card.title);
+        ensure!(!priority || card.is_parent(), "Card {from} ({}) is a subtask; only parent cards or the user can send priority messages.", card.title);
     }
     let mut unique = Vec::new();
     for &t in targets { if !unique.contains(&t) { unique.push(t); } }
@@ -119,7 +119,7 @@ pub fn read(conn: &Connection, opts: &ReadOptions) -> Result<Vec<ChatMessage>> {
 
 pub fn notices(msg: &ChatMessage, cards: &[ChatCard]) -> Vec<(u32, String)> {
     if !msg.priority { return Vec::new(); }
-    let from = msg.sender_task.map_or_else(|| "Robert".into(), |id| {
+    let from = msg.sender_task.map_or_else(|| "the user".into(), |id| {
         cards.iter().find(|c| c.id == id).map_or_else(|| format!("Card {id}"), |c| format!("Card {id} ({})", c.title))
     });
     msg.targets().into_iter().map(|t| (t, format!("Entomatica priority chat from {from} (chat #{}): {}", msg.id, msg.body))).collect()
@@ -168,7 +168,7 @@ pub fn cli(conn: &Connection, cards: &[ChatCard], caller: Option<u32>, args: &[S
             let list = read(conn, &opts)?;
             if p.has("--json") { return Ok((serde_json::to_string(&list.iter().map(|m| m.to_ui(cards)).collect::<Vec<_>>())?, Vec::new())); }
             let lines: Vec<String> = list.iter().map(|m| {
-                let from = m.sender_task.map_or_else(|| "Robert".into(), |id| cards.iter().find(|c| c.id == id).map_or_else(|| id.to_string(), |c| c.title.clone()));
+                let from = m.sender_task.map_or_else(|| "the user".into(), |id| cards.iter().find(|c| c.id == id).map_or_else(|| id.to_string(), |c| c.title.clone()));
                 let to = if m.channel == CHANNEL_ALL { "all" } else { m.channel.trim_start_matches("cards:") };
                 format!("#{} {from} -> {to}{}: {}", m.id, if m.priority { " [priority]" } else { "" }, m.body)
             }).collect();

@@ -21,6 +21,9 @@ const os = require('os');
 const path = require('path');
 const { StringDecoder } = require('string_decoder');
 const PAGE = require('./media/board/manifest.js');
+const PART_LIST = require('./media/board/parts.json');
+const PARTS = new Map(PART_LIST.parts.map((part) => [part.id, part]));
+const SETTINGS_HERE = require('./package.json').contributes.configuration.properties;
 const speech = require('./speech.js');
 const { createSpeechSetup } = require('./speech-setup.js');
 const agy = require('./antigravity.js');
@@ -52,7 +55,19 @@ const TYPE_KEYS = ['enter', 'esc', 'up', 'down', 'tab', 'ctrl-c'];
 const FINISH_PUSH = ['push', 'local', 'ask'];
 const TAB_PLACES = ['otherTabs', 'first', 'active', 'right'];
 const CONTEXTS = { none: 'Only its text and the subject', tasks: 'With related tasks', workspace: 'With related tasks and this project\u2019s own docs' };
+const SETTINGS_FOR = { all: '', speech: 'speech', cardTerminal: 'cardTerminal', usage: 'usage', programs: 'programs', notifications: 'notifications', terminal: 'terminal' };
 const SETTINGS_PAGES = { claude: 'https://claude.ai/settings/usage', codex: 'https://chatgpt.com/#settings' };
+const GO_ON = 'Resume.';
+const saysOpen = (t) => !!t.session && (t.provider === 'claude' || t.place === 'panel');
+const PLAN_SETTINGS = ['provider', 'account', 'model', 'effort', 'permission'];
+const PLAN_EXAMPLE = {
+  v: 1, name: 'Example plan', about: 'Two steps, and the second waits for the first. Change it to what you need.', review: 'model', vars: { part: 'src' },
+  steps: [
+    { id: 'tests', title: 'Cover {{part}}', goal: 'Add the tests that are missing for {{part}}.' },
+    { id: 'tidy', title: 'Tidy {{part}}', goal: 'Tidy the code in {{part}}. Its tests must still pass.', after: ['tests'] },
+  ],
+};
+const PLAN_DOCS = 'https://github.com/r-spring/entomatica/blob/main/docs/reference.md#plans';
 const ATTACH_MAX_BYTES = 20 * 1024 * 1024;
 const ATTACH_MAX_BATCH_BYTES = 50 * 1024 * 1024;
 const ATTACH_MAX_FILES = 10;
@@ -78,7 +93,7 @@ const VER = {
   finishing: '0.4.0', handing: '0.5.0', signing: '0.6.0', titling: '0.7.0', delivering: '0.9.0',
   refining: '0.12.0', paneling: '0.13.0', stopping: '0.14.0', codex: '0.15.0', scheduling: '0.16.0',
   delegating: '0.17.0', pr: '0.21.0', wave5: '0.22.0', grok: '0.22.0', policy: '0.24.0',
-  finishVerbose: '0.26.0', codexSharing: '0.28.1',
+  finishVerbose: '0.26.0', codexSharing: '0.28.1', lookParts: '0.30.0',
 };
 const LIM = {
   longPrompt: 1000, look: 512 << 10, pref: 64 << 10, theme: 64 << 10, prompt: 64 << 10,
@@ -91,6 +106,7 @@ const MS = {
   followRest: 15000, settle: 4000, usage: 150000, readSoon: 5000, moveWait: 600000,
   lookSoon: 5000, sync: 90000, modelsAgain: 600000, codexSend: 40000, takeAgain: 30000,
   takeEarly: 5000, timerMost: 3600000, startSeen: 15000, finishStop: 15000, panelTtl: 1500,
+  goOnOpen: 60000, goOnSettle: 1500, goOnSeen: 5000,
 };
 const RE = {
   pref: /^ui\.[a-z0-9._-]{1,61}$/, refineId: /^[A-Za-z0-9-]{1,40}$/,
@@ -100,6 +116,7 @@ const RE = {
   stamp: /^[0-9a-f]{16}$/, promptId: /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/,
   horizonId: /^[A-Za-z0-9_-]{1,64}$/, codexThread: /^[A-Za-z0-9._:-]{1,200}$/,
   grokSession: /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/, planVar: /^[A-Za-z0-9_.-]{1,64}$/,
+  planRel: /^(?:shared|private)\/[^/\\:]+\.json$/i,
   planDigest: /^[A-Za-z0-9._:-]{1,128}$/, confirmToken: /^[A-Za-z0-9._-]+$/,
   attachTarget: /^(?:new|edit|task:[1-9]\d{0,8})$/,
   winDevice: /^(?:con|prn|aux|nul|com\d|lpt\d|conin\$|conout\$)(?:\..*)?$/i,
@@ -311,18 +328,22 @@ function normalizePlanPresets(raw) {
   return isObj(raw) ? Object.entries(raw).filter(([k, v]) => k && !PRESET_BAD_KEYS.has(k) && isObj(v)).map(([k, v]) => ({ id: k, name: k, settings: v })) : [];
 }
 
-function collectPlanVars(message) {
-  const src = isObj(message.values) ? message.values : (isObj(message.vars) ? message.vars : {}), args = [];
+function planSetup(message) {
+  const src = isObj(message.values) ? message.values : (isObj(message.vars) ? message.vars : {}), values = {};
   let total = 0;
   for (const [k, v] of Object.entries(src)) {
     if (!RE.planVar.test(k) || PRESET_BAD_KEYS.has(k)) return { error: `Invalid plan variable name: ${JSON.stringify(k.slice(0, 64))}` };
     if (v === undefined || v === null) continue;
-    const text = Array.isArray(v) ? v.map(String).join(',') : (['string', 'number', 'boolean'].includes(typeof v) ? String(v) : undefined);
-    if (text === undefined || /[\0]/.test(text)) return { error: `Invalid value for plan variable "${k}".` };
-    if ((total += k.length + text.length) > LIM.planVars) return { error: 'Plan variables exceed the maximum size.' };
-    args.push('--var', `${k}=${text}`);
+    const plain = (x) => (['string', 'number', 'boolean'].includes(typeof x) && !/[\0]/.test(String(x)) ? String(x) : undefined);
+    const value = Array.isArray(v) ? v.map(plain) : plain(v);
+    if (value === undefined || (Array.isArray(value) && value.includes(undefined))) return { error: `Invalid value for plan variable "${k}".` };
+    if ((total += k.length + String(value).length) > LIM.planVars) return { error: 'Plan variables exceed the maximum size.' };
+    values[k] = value;
   }
-  return { args };
+  const settings = (raw) => Object.fromEntries(PLAN_SETTINGS.filter((k) => isObj(raw) && typeof raw[k] === 'string').map((k) => [k, raw[k]]));
+  const words = (raw) => (Array.isArray(raw) ? raw.filter((x) => typeof x === 'string') : []);
+  const steps = (raw, read) => Object.fromEntries(Object.entries(isObj(raw) ? raw : {}).filter(([id]) => !PRESET_BAD_KEYS.has(id)).map(([id, x]) => [id, read(x)]));
+  return { setup: { values, defaults: settings(message.defaults), steps: steps(message.steps, settings), order: words(message.order), after: steps(message.after, words) } };
 }
 
 function safeAttachName(raw) {
@@ -541,11 +562,11 @@ class Client {
       state: undefined, sent: '', feed: undefined, starting: false, pushed: undefined, noFeed: '', command: '',
       retries: 0, reading: false, again: false, ticks: 0, watching: '', detailing: '', listing: 0, lastPollJson: '',
       jobs: new Map(), refines: new Map(), refineHeld: [], signIns: new Map(), sides: new Map(), transcripts: new Map(),
-      syncing: false, syncQueue: [], telling: undefined, lookNext: undefined, lookBusy: false, prefs_: Promise.resolve(),
+      syncing: false, syncQueue: [], telling: undefined, lookWork: [], partsTold: '', settingsShown: false, lookBusy: false, prefs_: Promise.resolve(),
       asked: undefined, panel: undefined, dueAsked: new Set(), dueRunning: new Set(),
       dictation: undefined, dictationItem: undefined, dictatingShown: false, speechRecorder: undefined,
       agyHost: undefined, agyPanel: undefined, owners: new Map(), panelStarting: new Set(), agyTabs: new Map(), agyFollow: undefined,
-      finishLogs: new Map(), finishingIds: new Set(), finishing: new Map(), finishQueue: Promise.resolve(),
+      finishLogs: new Map(), finishingIds: new Set(), finishing: new Map(), finishQueue: Promise.resolve(), goingOn: new Set(),
       codexSeen: relaySetting(vscode, CODEX_SEC, CODEX_KEY), codexWriting: false, codexShown: '', grokShown: '', codexDone: '', codexLastWhy: '',
       horizonStatus: undefined, horizonAutoAttempted: new Set(), scheduleTimer: undefined, scheduleTaking: new Set(), runReads: new Map(),
       folder: context.extension?.extensionUri?.fsPath || context.extensionUri?.fsPath || '',
@@ -604,6 +625,7 @@ class Client {
     if (e.affectsConfiguration('entomatica.cardTerminal') || e.affectsConfiguration('entomatica.card.click')) needState = true;
     if (e.affectsConfiguration('entomatica.' + HORIZON_SETTING)) { needState = true; if (this.horizonOn()) this.horizonEnsureAuto(); }
     if (POLICY_PREF_MAP.some(({ setting }) => e.affectsConfiguration('entomatica.' + setting))) this.syncPolicyPrefs();
+    if (e.affectsConfiguration('entomatica') && this.settingsShown) this.post(this.settingsMessage());
     if (e.affectsConfiguration(`${WRAPPER_SEC}.${WRAPPER_KEY}`)) { this.panelCache.delete('claude'); needState = true; }
     if (e.affectsConfiguration(`${grokPanel.GROK_SECTION}.${grokPanel.GROK_KEY}`)) { this.panelCache.delete('grok'); needState = true; }
     if (e.affectsConfiguration(`${CODEX_SEC}.${CODEX_KEY}`)) { this.panelCache.delete('codex'); this.codexSettingChanged(); needState = false; }
@@ -624,7 +646,10 @@ class Client {
   has(k) { return atLeast(this.command, VER[k]); }
   stopping() { return atLeast(this.command, VER.stopping); }
   showSettings() { return this.state?.mode === 'board' ? this.pageDo('settings') : this.openSettings('all'); }
-  openSettings(about) { return vscode.commands.executeCommand('workbench.action.openSettings', timings.settingsQuery(about, this.extensionId)); }
+  openSettings(about) {
+    const narrower = typeof about === 'string' && Object.hasOwn(SETTINGS_FOR, about) ? SETTINGS_FOR[about] : '';
+    return vscode.commands.executeCommand('workbench.action.openSettings', `@ext:${this.extensionId}${narrower ? ' ' + narrower : ''}`);
+  }
   boardName() { const r = this.root(); return vscode.workspace.name || (r ? path.basename(r) : '') || 'Board'; }
   post(message) { for (const s of this.sinks) s.webview.postMessage(message); }
   tooOld(what, version = VER.finishing) { this.info(`${what} needs the entomatica command ${version} or later. This window follows ${this.command ? 'version ' + this.command : 'an older one'}. Install the current command: this window starts using it by itself within five minutes, or when the window gains focus.`); }
@@ -804,6 +829,7 @@ class Client {
     if (this.state.mode !== 'board' || !this.board) return;
     send({ type: 'board', trusted: this.trusted, board: this.board });
     if (this.events.length) send({ type: 'events', events: this.events });
+    for (const known of this.prMessages()) send(known);
     send({ type: 'prefs', prefs: this.prefs });
     send({ type: 'look', look: this.look || {} });
     send({ type: 'accounts', accounts: this.accounts });
@@ -818,7 +844,7 @@ class Client {
   }
   showStatus() {
     const board = this.state?.mode === 'board' ? this.board : undefined;
-    if (!board) return void this.status.hide();
+    if (!board || !this.part('vscode.statusBar')) return void this.status.hide();
     const count = (l) => board.tasks.filter((t) => laneOf(t) === l).length, needs = count('needs'), review = count('review');
     this.status.text = `$(layers) Entomatica ${board.occupied}/${board.limit}` + (needs ? `  $(warning) ${needs}` : '') + (review ? `  $(eye) ${review}` : '');
     this.status.tooltip = `Entomatica: ${board.occupied} of ${board.limit} slots in use, ${count('queued')} queued, ${review} to review` + (needs ? `, ${needs} need you` : '');
@@ -863,9 +889,11 @@ class Client {
         this.starting = false;
         if (!m.board || m.board.version !== 1 || !Array.isArray(m.board.tasks)) return this.setState({ mode: 'error', error: 'This board was written by a different version of the entomatica command. Update this extension.' });
         this.retries = 0; this.doneInPanel(this.board, m.board); this.readAtRuns(this.board, m.board);
+        const first = !this.board;
         this.board = m.board; this.trusted = m.trusted !== false; this.adoptTerminals(); this.pruneClosing();
         const prevSent = this.sent;
         this.setState({ mode: 'board', error: '' });
+        if (first) for (const known of this.prMessages()) this.post(known);
         if (this.sent === prevSent) this.showStatus();
         this.deliverDue();
         if (this.pendingMoves.size) this.movePending();
@@ -881,13 +909,9 @@ class Client {
         break;
       }
       case 'prefs': this.prefs = isObj(m.prefs) ? m.prefs : {}; this.syncPolicyPrefs(); break;
-      case 'look': {
-        if (this.lookBusy) return;
-        const look = isObj(m.look) ? m.look : {};
-        if (this.look && stable(look) === stable(this.look)) return;
-        this.look = look;
+      case 'look':
+        if (this.lookBusy || !this.takeLook(m.look)) return;
         break;
-      }
       case 'accounts': this.accounts = Array.isArray(m.accounts) ? m.accounts : []; feed.live = true; break;
       case 'limits': if (!Array.isArray(m.limits)) return; this.limits = m.limits; break;
       case 'usage': if (!Array.isArray(m.usage)) return; this.usage = m.usage; if (!feed.paced) this.paceReading(feed); break;
@@ -962,11 +986,15 @@ class Client {
       if (!said || (said.kind !== 'needs-you' && this.inFront(task)) || (ev.kind === 'exit' && this.owners.has(id))) continue;
       latest.set(id, said);
     }
+    const BELL = { 'needs-you': 'bell.needsYou', finished: 'bell.finished', error: 'bell.error' };
     const notifyOn = vscode.workspace.getConfiguration('entomatica').get('notifications', true) !== false;
     for (const [id, said] of latest) {
       const task = this.task(id), name = task ? `#${id} ${short(task.title)}` : `Task #${id}`;
-      this.bell.push({ kind: said.kind, title: `${name} ${said.text}`, cardId: String(id) });
-      if (notifyOn && !(said.text === 'stopped at a usage limit.' && this.has('signing'))) this.askOpen(said.warn ? 'warn' : 'info', `${name} ${said.text}`, id);
+      if (this.part(BELL[said.kind] || 'bell.other')) this.bell.push({ kind: said.kind, title: `${name} ${said.text}`, cardId: String(id) });
+      const limit = said.text === 'stopped at a usage limit.';
+      if (notifyOn && !(limit && this.has('signing')) && this.part(limit ? 'msg.limit' : said.kind === 'needs-you' ? 'msg.needsYou' : said.kind === 'finished' ? 'msg.finished' : 'msg.failed')) {
+        this.askOpen(said.warn ? 'warn' : 'info', `${name} ${said.text}`, id);
+      }
     }
   }
   relayPeerDraft(m, webview) {
@@ -1118,7 +1146,7 @@ class Client {
       return task.permission === 'bypass' && this.bypassTurnedOff() ? 'it is set to Bypass permissions, which your settings turn off in Claude\u2019s panel.' : '';
     }
     const spec = PANEL_SPECS[task.provider];
-    if (!spec || !atLeast(this.command, spec.minVer)) return `it opens in ${providerName(task)}\u2019s panel, which Entomatica cannot open.`;
+    if (!spec) return `it opens in ${providerName(task)}\u2019s panel, which Entomatica cannot open.`;
     if (!vscode.extensions.getExtension(spec.extId)) return `it opens in ${spec.label}\u2019s panel, and the ${spec.label} extension is not installed in this VS Code profile.`;
     if (spec.agreeKey && this.context.globalState.get(spec.agreeKey) !== true) return `it opens in ${spec.label}\u2019s panel, which you have not agreed to use from Entomatica yet.`;
     if (task.provider === 'codex' && this.codexPanelState(true) !== 'connected') return 'it opens in Codex\u2019s panel, and Codex in this window does not run through entomatica-codex yet.';
@@ -1176,15 +1204,23 @@ class Client {
   async prList(w, m) {
     if (!this.guard(VER.pr, 'Pull requests')) return;
     const st = ['open', 'closed', 'merged', 'all'].includes(m.state) ? m.state : 'open', q = this.prArgs(m.search);
-    await this.postCli(w, 'prList', ['pr', 'list', '--state', st, ...(q ? ['--search', q] : []), '--json'], (d, o) => ({
-      repo: d?.repo || null, prs: Array.isArray(d?.prs) ? d.prs : [],
-      available: !!d || !/not on GitHub, GitLab|no Git remote/i.test(o.error), error: d ? '' : o.error || 'Could not read pull requests.',
-    }), { timeout: 60000 });
+    const { data, out } = await this.cliJson(['pr', 'list', '--state', st, ...(q ? ['--search', q] : []), '--json'], { timeout: 60000, quiet: true });
+    const mine = {};
+    for (const pr of Array.isArray(data?.prs) ? data.prs : []) {
+      const id = Number(/^entomatica\/([1-9]\d{0,8})$/.exec(pr && pr.headRefName)?.[1]);
+      const known = mine[id] || this.keptPrs()[id]?.pr;
+      if (this.task(id)?.isolated && !(known && known.number > pr.number)) mine[id] = pr;
+    }
+    await this.keepPrs(mine);
+    w.postMessage({ type: 'prList', repo: data?.repo || null, prs: Array.isArray(data?.prs) ? data.prs : [],
+      available: !!data || !/not on GitHub, GitLab|no Git remote/i.test(out.error), error: data ? '' : out.error || 'Could not read pull requests.' });
   }
   async prPreview(id, w, m) {
     if (!this.guard(VER.pr, 'Pull requests')) return;
     const base = this.prArgs(m.base);
-    await this.postCli(w, 'prPreview', ['pr', 'preview', '--task', String(id), ...(base ? ['--base', base] : []), '--json'], (p, o) => ({ taskId: id, request: m.request, preview: p, error: p ? '' : o.error || 'Could not read the PR preview.' }), { timeout: 60000 });
+    const { data: preview, out } = await this.cliJson(['pr', 'preview', '--task', String(id), ...(base ? ['--base', base] : []), '--json'], { timeout: 60000, quiet: true });
+    if (preview?.existingPr) await this.keepPrs({ [id]: preview.existingPr });
+    w.postMessage({ type: 'prPreview', taskId: id, request: m.request, preview, error: preview ? '' : out.error || 'Could not read the PR preview.' });
   }
   async prCreate(id, w, m) {
     if (!this.guard(VER.pr, 'Pull requests')) return;
@@ -1200,7 +1236,26 @@ class Client {
     w.postMessage(made ? { type: 'prCreated', taskId: id, created: made } : { type: 'prCreateError', taskId: id, error: out.error || 'Could not create pull request.' });
   }
   async prStatus(id, w) {
-    if (this.guard(VER.pr, 'Pull requests')) await this.postCli(w, 'prStatus', ['pr', 'status', '--task', String(id), '--json'], (d, o) => ({ taskId: id, pr: d?.pr || null, error: d ? '' : o.error || '' }), { timeout: 60000 });
+    if (!this.guard(VER.pr, 'Pull requests')) return;
+    const { data, out } = await this.cliJson(['pr', 'status', '--task', String(id), '--json'], { timeout: 60000, quiet: true });
+    if (data) await this.keepPrs({ [id]: data.pr || null });
+    else w.postMessage({ type: 'prStatus', taskId: id, pr: null, error: out.error || 'The command answered with something this board cannot read.' });
+  }
+  keptPrs() {
+    const kept = this.context.workspaceState.get('prs', {})[this.root()];
+    return isObj(kept) ? kept : {};
+  }
+  prMessages() {
+    return Object.entries(this.keptPrs()).filter(([id]) => this.task(Number(id))).map(([id, { pr, at }]) => ({ type: 'prStatus', taskId: Number(id), pr, at, error: '' }));
+  }
+  async keepPrs(found) {
+    const ids = Object.keys(found);
+    if (!ids.length) return;
+    const kept = Object.fromEntries(Object.entries(this.keptPrs()).filter(([id]) => this.task(Number(id))));
+    const at = Date.now();
+    for (const id of ids) { if (found[id]) kept[id] = { pr: found[id], at }; else delete kept[id]; }
+    await this.context.workspaceState.update('prs', { ...this.context.workspaceState.get('prs', {}), [this.root()]: kept });
+    for (const id of ids) this.post({ type: 'prStatus', taskId: Number(id), pr: found[id], at, error: '' });
   }
   async readDaily(w) {
     if (this.guard(VER.scheduling, 'Daily usage')) await this.postCli(w, 'daily', ['usage', 'daily', '--days', '14', '--json'], (d, o) => ({ daily: d && Array.isArray(d.days) ? d : null, error: d && Array.isArray(d.days) ? '' : o.error || 'The command answered with something this board cannot read.' }));
@@ -1438,7 +1493,7 @@ class Client {
     const task = this.task(id);
     if (!task || !this.guard(VER.finishing, 'Finish')) return;
     if (this.finishingIds.has(id)) return this.finishOutput().show(true);
-    const review = ['review', 'needs'].includes(laneOf(task)), k = parseJson(this.prefs['ui.finish-push'], undefined), wanted = FINISH_PUSH.includes(k) ? k : 'push';
+    const review = ['review', 'needs'].includes(laneOf(task)), rawPush = this.prefs['ui.finish-push'], k = parseJson(rawPush, rawPush), wanted = FINISH_PUSH.includes(k) ? k : 'push';
     if (review && (wanted !== 'ask' || !task.isolated)) return this.finishReview(id, { push: wanted === 'push', verdict: opts.verdict });
     if (!task.isolated) return void this.info(`task #${id} works in the project folder. Only a task with its own worktree can be finished.`);
     if (!review && IN_SESSION.includes(task.state)) return void this.info(`task #${id} is in a session. Finish it once the session has ended.`);
@@ -1615,13 +1670,16 @@ class Client {
   async resumeTask(id) {
     const task = this.task(id);
     if (!task || !this.awake()) return;
+    if (this.finishingIds.has(id)) return void this.info(`the Finish of #${id} ${short(task.title)} is under way, so nothing was resumed.`);
     if (task.state === 'starting' && task.ticket) return this.start(id);
+    if (task.state === 'running' && task.attention === 'idle') return this.goOn(task);
     if (!['review', 'failed', 'done'].includes(task.state)) return;
     const name = `#${id} ${short(task.title)}`, ran = Number.isInteger(task.attempt) && task.attempt >= 1;
     let wait = false;
     if (ran && task.provider && task.flag === 'limited' && this.has('scheduling')) {
       const [now, later] = ['Resume now', 'Wait for the reset'];
-      const ans = await vscode.window.showWarningMessage(`Resume ${name}?`, { modal: true, detail: `It stopped at a usage limit. Either way it goes on with the same conversation.\n\n${later} starts it by itself once its sign-in\u2019s limit resets, while an editor window has this board open.` }, now, later);
+      const detail = `It stopped at a usage limit. ${now} opens the same conversation again${saysOpen(task) ? ` and sends it \u201c${GO_ON}\u201d as your message` : ''}.\n\n${later} opens it by itself once its sign-in\u2019s limit resets, while an editor window has this board open. Nothing is sent to it then.`;
+      const ans = await vscode.window.showWarningMessage(`Resume ${name}?`, { modal: true, detail }, now, later);
       if (ans !== now && ans !== later) return;
       wait = ans === later;
     }
@@ -1630,6 +1688,47 @@ class Client {
     if (wait) return this.run(['schedule', String(id), '--after-reset'], true);
     if (why) return void this.info(`${name} is in Queued. ${why}`);
     await this.start(id, false, { freshTicket: true });
+    if (task.state !== 'done' && saysOpen(task)) this.goOnOnceOpen(task).catch((e) => this.err(`nothing was sent to ${name}. ${reason(e)}`));
+  }
+  async goOn(task, show = true) {
+    const id = task.id;
+    if (this.goingOn.has(id)) return;
+    this.goingOn.add(id);
+    try {
+      if (!this.terminals.has(id) && this.adoptTerminals()) this.setState();
+      if (!task.held && task.place !== 'panel' && !this.terminals.has(id)) return void this.info(`#${id} ${short(task.title)} runs in a terminal of another window. Type there to go on.`);
+      if (show) await this.showTask(id);
+      if (!(await this.sayTo(task, GO_ON))) return;
+      await this.until(() => { const now = this.task(id); return this.gone || !now || now.attempt !== task.attempt || now.state !== 'running' || now.attention !== 'idle'; }, MS.goOnSeen);
+    } finally { this.goingOn.delete(id); }
+  }
+  async goOnOnceOpen(before) {
+    const id = before.id;
+    const again = () => { const t = this.task(id); return !this.gone && t && t.state === 'running' && t.attempt > before.attempt ? t : undefined; };
+    const waits = (t) => !!t && t.attention === 'idle' && t.session === before.session;
+    await this.until(() => this.gone || !this.task(id) || !!(again() && again().attention), MS.goOnOpen);
+    const open = again();
+    if (open && !open.attention) this.warn(`#${id} ${short(open.title)} was opened again, but it has not said that it waits at its prompt, so nothing was sent to it.`);
+    if (!waits(open)) return;
+    if (open.place !== 'panel') await new Promise((r) => setTimeout(r, MS.goOnSettle));
+    const task = again();
+    if (waits(task) && !this.finishingIds.has(id)) await this.goOn(task, false);
+  }
+  async sayTo(task, text) {
+    const id = task.id;
+    if (task.held || (task.place === 'panel' && task.provider !== 'claude')) return this.typeIn(id, { text });
+    if (task.place === 'panel') {
+      let out;
+      try { out = await this.withFile('type', text, (f) => this.runQuiet(['type', String(id), '--text-file', f, '--enter'])); } catch (e) { out = { ok: false, error: reason(e) }; }
+      if (!out.ok) this.warn(`nothing was sent to #${id} ${short(task.title)}. Type in its panel to go on. ${out.error || 'The command did not say why.'}`);
+      return out.ok;
+    }
+    const terminal = this.terminals.get(id);
+    if (!terminal) return false;
+    terminal.sendText(text, false);
+    await new Promise((r) => setTimeout(r, 150));
+    terminal.sendText('', true);
+    return true;
   }
   startHeld(task) {
     if (task.provider && !this.trusted) return 'This board is not trusted on this computer yet: run  entomatica trust  in this folder.';
@@ -1828,7 +1927,7 @@ class Client {
     else if (start === 'finish') { const fact = this.details.get(id)?.finish, log = this.finishLogs.get(id); prompt = finishFixPromptText(task, (fact && typeof fact.text === 'string' && fact.text.trim()) || log?.error || 'Finish stopped with an error.', log?.text || ''); }
     if (prompt === '') return void this.info(`${name} has no prompt to start from. Choose its last answer.`);
     const other = provider !== task.provider, next = ch.next === true && !other && this.has('signing') ? await this.nextFor(id, task.attempt) : undefined;
-    if (ch.next === true && !other && (!next || !next.next)) { if (next) this.warn(`no other ${PROVIDERS[provider]} sign-in can take ${name} now. Open Carry on\u2026 again.`); return; }
+    if (ch.next === true && !other && (!next || !next.next)) { if (next) this.warn(`no other ${PROVIDERS[provider]} account can take ${name} now. Open Carry on\u2026 again.`); return; }
     const args = start === 'handoff' ? [] : ['--no-handoff'];
     if (next) args.push('--next');
     else if (other) args.push('--provider', provider, '--account', wanted.account);
@@ -1897,7 +1996,7 @@ class Client {
     this.syncing = true; this.post({ type: 'usageBusy', busy: true });
     try {
       const out = await exec(cli, args, MS.usage);
-      if (!out.ok && !quiet) this.warn((/^Command failed/.test(out.error) ? '' : out.error) || 'none of the sign-ins asked could be read. The Accounts list says why for each one.');
+      if (!out.ok && !quiet) this.warn((/^Command failed/.test(out.error) ? '' : out.error) || 'none of the accounts asked could be read. The Accounts list says why for each one.');
     } finally { this.syncing = false; this.post({ type: 'usageBusy', busy: false }); }
     this.readModels();
     const next = this.syncQueue.shift();
@@ -1978,7 +2077,7 @@ class Client {
     const name = `#${id} ${short(task.title)}`;
     if (plan.next && task.provider === 'codex' && task.place === 'panel' && this.has('finishVerbose')) Object.assign(plan, { place: 'terminal', args: ['--next', '--place', 'terminal'] });
     if (plan.next && vscode.workspace.getConfiguration('entomatica').get('limits.moveOn', false) === true) return this.moveOn(id, plan);
-    if (vscode.workspace.getConfiguration('entomatica').get('notifications', true) === false) return;
+    if (vscode.workspace.getConfiguration('entomatica').get('notifications', true) === false || !this.part('msg.limit')) return;
     if (!plan.next) {
       const a = await this.warn(`${name} stopped at a usage limit, and no other ${PROVIDERS[plan.provider]} sign-in can take it now.`, 'Carry on\u2026', 'Accounts', 'Open');
       if (a === 'Carry on\u2026') { await this.pageDo('open', id); this.post({ type: 'openCarryOn', id }); }
@@ -2316,7 +2415,7 @@ class Client {
     if (text && text.trim()) await this.run(['send', String(id), '--text', text.trim()], true);
   }
   async typeIn(id, m, w) {
-    const ask = positive(m.ask), answer = (ok) => (w && ask ? w.postMessage({ type: 'typed', id, ask, ok }) : undefined), task = this.task(id);
+    const ask = positive(m.ask), answer = (ok) => { if (w && ask) w.postMessage({ type: 'typed', id, ask, ok }); return ok; }, task = this.task(id);
     if (!task || !this.awake()) return answer(false);
     const name = `#${id} ${short(task.title)}`;
     if (task.place === 'panel' && task.provider === 'antigravity') return answer(await this.sendInAntigravity(task, m));
@@ -2338,22 +2437,89 @@ class Client {
   saveLook(look, from) {
     if (!isObj(look)) return;
     if (Buffer.byteLength(JSON.stringify(look)) > LIM.look) return void this.err('that look is larger than 512 KiB and was not saved.');
+    this.lookWork = [{ look }];
+    return this.showLook(look, from);
+  }
+  saveLookParts(m, from) {
+    if (!this.has('lookParts')) return this.saveLook(m.look, from);
+    const given = isObj(m.set) ? m.set : {};
+    const set = Object.entries(given).filter(([id, v]) => PARTS.has(id) && (typeof v === 'boolean' || typeof v === 'string' || Number.isInteger(v)));
+    const unset = (Array.isArray(m.unset) ? m.unset : []).filter((id) => PARTS.has(id));
+    if (!set.length && !unset.length) return;
+    this.lookWork.push({ set, unset });
+    return this.showLook(m.look, from);
+  }
+  showLook(look, from) {
+    if (this.takeLook(look)) for (const s of this.sinks) if (s.webview !== from) s.webview.postMessage({ type: 'look', look: this.look });
+    if (!this.lookBusy) return this.writeLook();
+  }
+  takeLook(given) {
+    const look = isObj(given) ? given : {};
+    if (this.look && stable(look) === stable(this.look)) return false;
     this.look = look;
-    for (const s of this.sinks) if (s.webview !== from) s.webview.postMessage({ type: 'look', look });
-    this.lookNext = look;
-    if (!this.lookBusy) this.writeLook();
+    this.showParts();
+    return true;
   }
   async writeLook() {
+    const cli = cliPath();
     this.lookBusy = true;
     try {
-      while (this.lookNext) {
-        const text = JSON.stringify(this.lookNext); this.lookNext = undefined;
-        const cli = cliPath(); if (!cli) return;
-        const out = await this.withFile('look', text, (f) => exec(cli, ['look', '--set-file', f]));
-        if (!out.ok) this.err('the look was not saved. ' + out.error);
+      while (cli && this.lookWork.length) {
+        const { look, set, unset } = this.lookWork.shift();
+        const calls = look ? [() => this.withFile('look', JSON.stringify(look), (f) => exec(cli, ['look', '--set-file', f]))]
+          : [set.length ? () => exec(cli, ['look', 'set', ...set.flatMap(([id, v]) => [id, String(v)])]) : null, unset.length ? () => exec(cli, ['look', 'unset', ...unset]) : null].filter(Boolean);
+        let refused = false;
+        for (const call of calls) { const out = await call(); if (!out.ok) { refused = true; this.err('the look was not saved. ' + out.error); } }
+        if (this.lookWork.length || (look && !refused)) continue;
+        const kept = await exec(cli, ['look']), now = kept.ok ? parseJson(kept.stdout, undefined) : undefined;
+        if (now && !this.lookWork.length && this.takeLook(now)) this.post({ type: 'look', look: this.look });
       }
     } catch (e) { this.err('the look was not saved. ' + reason(e)); }
     finally { this.lookBusy = false; }
+  }
+  part(id) {
+    const known = PARTS.get(id), standard = known.default !== undefined ? known.default : !known.kind;
+    const kept = isObj(this.look?.parts) ? this.look.parts[id] : undefined;
+    return typeof kept === typeof standard ? kept : standard;
+  }
+  showParts() {
+    const now = ['addTask', 'openBoard', 'search'].map((name) => [name, !this.part('vscode.' + name)]), told = JSON.stringify(now);
+    if (told !== this.partsTold && (this.partsTold || now.some(([, off]) => off))) {
+      this.partsTold = told;
+      for (const [name, off] of now) vscode.commands.executeCommand('setContext', 'entomatica.off.' + name, off);
+    }
+    if (typeof this.bell.keep === 'function') this.bell.keep(this.part('bell.keep'));
+    this.showStatus();
+  }
+  settingsMessage() {
+    const config = vscode.workspace.getConfiguration('entomatica');
+    const words = (text) => text.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, (c) => c.toUpperCase());
+    const settings = Object.entries(SETTINGS_HERE).map(([key, about]) => {
+      const name = key.slice('entomatica.'.length), parts = name.split('.').map(words), last = parts.pop(), seen = config.inspect ? config.inspect(name) : undefined;
+      return {
+        key, name: parts.length ? `${parts.join(' \u203a ')}: ${last}` : last, type: about.type,
+        about: String(about.markdownDescription || about.description || '').replace(/[`*]|#(?=[\w.]+#)|(?<=[\w.])#/g, ''),
+        value: config.get(name, about.default), own: !!seen && [seen.globalValue, seen.workspaceValue, seen.workspaceFolderValue].some((v) => v !== undefined),
+        ...(about.enum ? { choices: about.enum.map((value, i) => [value, (about.enumItemLabels || [])[i] || value, false, (about.enumDescriptions || [])[i] || '']) } : {}),
+        ...(about.minimum !== undefined ? { min: about.minimum } : {}), ...(about.maximum !== undefined ? { max: about.maximum } : {}),
+      };
+    });
+    return { type: 'vscodeSettings', settings };
+  }
+  async setSetting(key, value) {
+    const about = typeof key === 'string' && Object.hasOwn(SETTINGS_HERE, key) ? SETTINGS_HERE[key] : undefined;
+    if (!about) return;
+    const fits = value === undefined || (about.enum ? about.enum.includes(value)
+      : about.type === 'boolean' ? typeof value === 'boolean'
+      : about.type === 'number' || about.type === 'integer' ? Number.isFinite(value) && (about.type !== 'integer' || Number.isInteger(value)) && value >= (about.minimum ?? -Infinity) && value <= (about.maximum ?? Infinity)
+      : about.type === 'array' ? Array.isArray(value) && value.every((v) => typeof v === 'string') : typeof value === 'string');
+    if (fits) {
+      const config = vscode.workspace.getConfiguration('entomatica'), name = key.slice('entomatica.'.length), seen = config.inspect(name) || {}, { Global, Workspace, WorkspaceFolder } = vscode.ConfigurationTarget;
+      const has = [[WorkspaceFolder, seen.workspaceFolderValue], [Workspace, seen.workspaceValue], [Global, seen.globalValue]].filter(([, kept]) => kept !== undefined).map(([target]) => target);
+      if (value === undefined) for (const target of has) await config.update(name, undefined, target);
+      else await config.update(name, value, has[0] ?? Global);
+    }
+    this.post(this.settingsMessage());
   }
   savePref(key, value) {
     if (typeof key !== 'string' || !RE.pref.test(key)) return;
@@ -3079,30 +3245,82 @@ class Client {
       w.postMessage({ type: 'profileEditorResult', action, requestId, state: await this.loadProfileEditorState(), saved, profile: m.name, provider: m.provider, taskId: m.taskId });
     } catch (e) { w.postMessage({ type: 'profileEditorResult', action, requestId, error: reason(e) }); }
   }
+  async pickPlan(webview) {
+    if (!this.guard(VER.wave5, 'Run a plan')) return undefined;
+    const folder = path.join(this.root(), '.entomatica', 'plans');
+    const out = await this.runQuiet(['plans', 'list', '--json'], 30000);
+    const found = out.ok ? parseJson(out.stdout, undefined) : undefined;
+    if (!Array.isArray(found)) return this.err(`the plans could not be listed. ${out.error || ''}`.trim());
+    const items = found.filter((p) => p && RE.planRel.test(p.rel)).map((p) => ({ label: p.name || p.rel, description: p.rel, detail: p.error ? `Cannot run: ${p.error}` : p.about || '', plan: p }));
+    if (!items.length) return this.noPlans();
+    const pick = await vscode.window.showQuickPick(items, { title: 'Run a plan', placeHolder: 'Pick a plan. Its agent and settings come next.', matchOnDescription: true, matchOnDetail: true });
+    if (!pick) return undefined;
+    const { rel, error } = pick.plan, file = path.join(folder, ...rel.split('/'));
+    const wrong = async (why) => { if ((await this.warn(`plan ${rel} cannot run. ${why}`, 'Open file')) === 'Open file') await vscode.window.showTextDocument(vscode.Uri.file(file)); };
+    if (error) return wrong(error);
+    let plan, hash;
+    try {
+      const bytes = fs.readFileSync(file);
+      hash = crypto.createHash('sha256').update(bytes).digest('hex');
+      plan = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
+    } catch (e) { return wrong(reason(e)); }
+    const opened = { file: rel, plan, hash, presets: normalizePlanPresets(this.context.globalState.get('planPresets', [])) };
+    return webview ? webview.postMessage({ type: 'planSetupOpen', ...opened }) : this.pageDo('planSetup', opened);
+  }
+  async noPlans() {
+    const answer = await this.info('this project has no plan yet. A plan is a JSON file in .entomatica/plans/shared that lists steps, each a task with a title and a goal.', 'Make an example', 'Open the docs');
+    if (answer === 'Open the docs') return vscode.env.openExternal(vscode.Uri.parse(PLAN_DOCS));
+    if (answer !== 'Make an example') return undefined;
+    const out = await this.runQuiet(['plans', 'resolve-path', 'shared/example.plan.json'], 15000);
+    try {
+      if (!out.ok || !out.stdout.trim()) throw new Error(out.error || 'The command did not say where plans go.');
+      const file = out.stdout.trim();
+      fs.writeFileSync(file, JSON.stringify(PLAN_EXAMPLE, null, 2) + '\n', { flag: 'wx' });
+      return await vscode.window.showTextDocument(vscode.Uri.file(file));
+    } catch (e) { return this.err(`the example was not made. ${reason(e)}`); }
+  }
+  async planCommand(verb, file, setup) {
+    const out = await this.withFile('plan-setup', JSON.stringify(setup), (at) => this.runQuiet(['plans', verb, file, '--setup-file', at, '--json'], 30000));
+    if (out.ok || !/Unknown option --setup-file/.test(out.error)) return out;
+    return { ...out, error: `Run a plan needs a newer entomatica command than ${this.command}. Install the current one: this window starts using it by itself.` };
+  }
+  async runPlan(m) {
+    const no = (text) => { vscode.window.showErrorMessage(text); return false; };
+    if (!validNonFlag(m.file)) return no('Invalid plan file path.');
+    const { setup, error } = planSetup(m);
+    if (error) return no(error);
+    if (m.digest !== undefined && m.digest !== null && m.digest !== '' && (typeof m.digest !== 'string' || !RE.planDigest.test(m.digest))) return no('Invalid plan approval digest.');
+    const file = m.file.trim();
+    if (!(await this.confirmModal(`Add the tasks of plan "${file}" to Queued?`, 'A copy of the plan as it is now is kept with them. Nothing is started.', 'Run plan'))) return false;
+    const app = await this.planCommand('approve', file, setup);
+    if (!app.ok) return no(`Entomatica: plan "${file}" was not run, and nothing was queued. ${app.error}`);
+    let made;
+    try { made = JSON.parse(app.stdout || '{}'); } catch (e) { return no(`Entomatica: approving plan "${file}" gave invalid JSON, so nothing was queued. ${reason(e)}`); }
+    if (m.digest && made.digest !== m.digest) return no(`Entomatica: plan "${file}" has changed since its preview, or its values have, so nothing was queued. Preview it again, then Run plan.`);
+    if (m.hash && made.plan_hash !== m.hash) return no(`Entomatica: plan "${file}" has changed since you opened it, so nothing was queued. Open it again from Run a plan\u2026`);
+    if (!validNonFlag(made.snapshot)) return no(`Entomatica: approving plan "${file}" did not say where its copy is, so nothing was queued.`);
+    const launched = await this.runQuiet(['plans', 'run', made.snapshot.trim(), '--json'], 30000);
+    if (!launched.ok) return no(`Entomatica: plan "${file}" was not run. ${launched.error}`);
+    let count = 0;
+    try { count = Object.keys(JSON.parse(launched.stdout).created).length; } catch { /* said without a number */ }
+    this.info(`${count === 1 ? 'the task' : count ? `the ${count} tasks` : 'the tasks'} of plan "${file}" ${count === 1 ? 'is' : 'are'} in Queued. Nothing was started.`);
+    return true;
+  }
   async handlePlanMessage(m, w) {
     if (!this.guard(VER.wave5, 'Run a plan')) return;
-    if (m.type === 'planPreview' || m.type === 'planRun') {
-      const vars = validNonFlag(m.file) ? collectPlanVars(m) : { error: 'Invalid plan file path.' };
-      if (m.type === 'planPreview') {
-        if (vars.error) return void w.postMessage({ type: 'planPreviewResult', preview: null, error: vars.error });
-        const res = await this.runQuiet(['plans', 'preview', m.file.trim(), ...vars.args, '--json'], 30000);
-        if (!res.ok) return void w.postMessage({ type: 'planPreviewResult', preview: null, error: res.error || 'Plan preview failed.' });
-        try { return void w.postMessage({ type: 'planPreviewResult', preview: JSON.parse(res.stdout || '{}'), error: null }); }
-        catch (e) { return void w.postMessage({ type: 'planPreviewResult', preview: null, error: reason(e) }); }
-      }
-      if (vars.error) return void vscode.window.showErrorMessage(vars.error);
-      if (m.digest !== undefined && m.digest !== null && m.digest !== '' && (typeof m.digest !== 'string' || !RE.planDigest.test(m.digest))) return void vscode.window.showErrorMessage('Invalid plan approval digest.');
-      const file = m.file.trim();
-      if (!(await this.confirmModal(`Approve and run plan "${file}"?`, 'This snapshots the plan inputs and queues its tasks.', 'Run plan'))) return;
-      const app = await this.runQuiet(['plans', 'approve', file, ...vars.args, '--json'], 30000);
-      if (!app.ok) return void vscode.window.showErrorMessage(`Plan approval failed: ${app.error}`);
-      let snap, digest;
-      try { ({ snapshot: snap, digest } = JSON.parse(app.stdout || '{}')); } catch (e) { return void vscode.window.showErrorMessage(`Plan approval returned invalid JSON: ${reason(e)}`); }
-      if (m.digest && digest !== m.digest) return void this.err(`plan "${file}" has changed since its preview, or its values have, so nothing was queued. Preview it again, then Run plan.`);
-      if (!validNonFlag(snap)) return void vscode.window.showErrorMessage('Plan approval did not return a valid snapshot path.');
-      const out = await this.runQuiet(['plans', 'run', snap.trim(), '--json'], 30000);
-      return void (out.ok ? this.info(`plan "${file}" queued.`) : vscode.window.showErrorMessage(`Plan launch failed: ${out.error}`));
+    if (m.type === 'planPreview') {
+      const said = (preview, error) => void w.postMessage({ type: 'planPreviewResult', preview, error });
+      if (!validNonFlag(m.file)) return said(null, 'Invalid plan file path.');
+      const { setup, error } = planSetup(m);
+      if (error) return said(null, error);
+      const res = await this.planCommand('preview', m.file.trim(), setup);
+      if (!res.ok) return said(null, res.error || 'Plan preview failed.');
+      let preview;
+      try { preview = JSON.parse(res.stdout || '{}'); } catch (e) { return said(null, reason(e)); }
+      if (m.hash && preview.plan_hash !== m.hash) return said(null, 'The plan\u2019s file was changed while this window was open. Open it again from Run a plan\u2026');
+      return said(preview, null);
     }
+    if (m.type === 'planRun') return void w.postMessage({ type: 'planRunResult', ok: await this.runPlan(m), file: m.file });
     const presets = normalizePlanPresets(this.context.globalState.get('planPresets', [])), rawName = typeof m.name === 'string' ? m.name.trim() : '', rawId = typeof m.id === 'string' ? m.id.trim() : '';
     if ((rawName && PRESET_BAD_KEYS.has(rawName)) || (rawId && PRESET_BAD_KEYS.has(rawId))) return void w.postMessage({ type: 'planPresets', presets });
     if (m.type === 'planPresetSave') {
@@ -3296,7 +3514,7 @@ class Client {
   media() { return vscode.Uri.joinPath(this.context.extensionUri, 'media'); }
   html(webview, kind) {
     const file = (n) => webview.asWebviewUri(vscode.Uri.joinPath(this.media(), ...n.split('/'))), nonce = crypto.randomBytes(16).toString('base64');
-    return `<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}';">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n${PAGE.styles.map((n) => `<link rel="stylesheet" href="${file(n)}">`).join('\n')}\n<title>Entomatica</title>\n</head>\n<body data-view="${kind}">\n${PAGE.scripts.map((n) => `<script nonce="${nonce}" src="${file(n)}"></script>`).join('\n')}\n</body>\n</html>`;
+    return `<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}';">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n${PAGE.styles.map((n) => `<link rel="stylesheet" href="${file(n)}">`).join('\n')}\n<title>Entomatica</title>\n</head>\n<body data-view="${kind}">\n<script type="application/json" id="board-parts" nonce="${nonce}">${JSON.stringify(PART_LIST).replace(/</g, '\\u003c')}</script>\n${PAGE.scripts.map((n) => `<script nonce="${nonce}" src="${file(n)}"></script>`).join('\n')}\n</body>\n</html>`;
   }
   attach(webview, visible, kind = 'sidebar') {
     webview.options = { enableScripts: true, localResourceRoots: [this.media()] };
@@ -3459,11 +3677,14 @@ const MESSAGE_HANDLERS = {
   agentBefore(m) { return askAgentMsg(this, 'agent_before', m); },
   agentEntry(m) { return askAgentMsg(this, 'agent_entry', m); },
   look(m, w) { return this.saveLook(m.look, w); },
+  lookParts(m, w) { return this.saveLookParts(m, w); },
+  vscodeSettings(_, w) { this.settingsShown = true; return w.postMessage(this.settingsMessage()); },
+  vscodeSetting(m) { return this.setSetting(m.key, m.value); },
+  planPick(_, w) { return this.pickPlan(w); },
   pref(m) { return this.savePref(m.key, m.value); },
   exportTheme(m) { return this.exportTheme(m.name, m.text); },
   workspaceSources(m, w) { return this.workspaceSources(m.workspace, w); },
   settings() { return this.openSettings('all'); },
-  openSettingsMenu(_, w) { return timings.openSettingsMenu(vscode, (t) => (t === 'usageMeters' ? w.postMessage({ type: 'usageMeters' }) : this.openSettings(t))); },
   pauseGoal(m) { return forwardGoal(this, m, 'pause'); },
   resumeGoal(m) { return forwardGoal(this, m, 'resume'); },
   longHorizonResume() { return this.horizonOn() ? vscode.env.clipboard.writeText(HORIZON_RESUME_CMD) : undefined; },
@@ -3515,7 +3736,8 @@ function activate(context) {
     ['connectGrokPanel', () => client.toggleGrokPanel(true)], ['disconnectGrokPanel', () => client.toggleGrokPanel(false)],
     ...[['startNext', 'start'], ['openBoard', 'openPanel'], ['openDesk', 'openDesk'], ['search', 'searchTasks'], ['openSettings', 'showSettings']].map(([c, m]) => [c, () => client[m]()]),
     ...[['context.obsidian', 'obsidianContext'], ['context.obsidianScan', 'obsidianScan'], ['context.asana', 'asanaContext'], ['context.asanaRefresh', 'asanaRefresh'], ['issues.list', 'issuesList'], ['vault.upload', 'vaultUpload']].map(([c, k]) => [c, () => client.runIntegration(k)]),
-    ...[['appearance', 'appearance'], ['manageProfileTemplates', 'profiles'], ['runPlan', 'planSetup'], ['openPrs', 'prs']].map(([c, p]) => [c, () => client.pageDo(p)]),
+    ...[['appearance', 'appearance'], ['manageProfileTemplates', 'profiles'], ['openPrs', 'prs']].map(([c, p]) => [c, () => client.pageDo(p)]),
+    ['runPlan', () => client.pickPlan()],
     ['planFirst', async () => { const name = await vscode.window.showInputBox({ prompt: 'Plan name for Plan First task' }); if (!name) return undefined; const r = await client.runQuiet(['add', '--plan-first', name], 15000); vscode.window[r.ok ? 'showInformationMessage' : 'showErrorMessage'](r.ok ? `Queued plan-first task: ${name}` : `Plan First failed: ${r.error}`); }],
     ['setupWorkspace', async () => { const root = client.root(); if (!root) return vscode.window.showWarningMessage('Open a workspace folder first.'); const o = await client.runQuiet(['setup', root, '--json'], 30000); vscode.window[o.ok ? 'showInformationMessage' : 'showErrorMessage'](o.ok ? 'Entomatica workspace is ready.' : `Workspace setup failed: ${o.error}`); }],
     ['parkAllAndSweepOrphans', async () => {
@@ -3547,7 +3769,7 @@ function activate(context) {
       vscode, cli: (args) => client.runQuiet(args, 60000).then((o) => { if (!o.ok) throw new Error(o.error || 'review command failed'); return o.stdout; }),
       models: async () => { if (!client.models) await client.readModels(); return Object.keys(PROVIDERS).flatMap((p) => ((client.models?.[p]?.choices) || []).filter((c) => !c.hidden).map((c) => ({ label: c.label, description: PROVIDERS[p], provider: p, model: c.value }))); },
       tasks: () => (client.state?.mode === 'board' && client.board ? client.board.tasks : []).filter((t) => t.isolated && t.attempt > 0).map((t) => ({ id: t.id, title: t.title, state: t.state })).reverse(),
-      start: (taskId) => client.runQuiet(['start', String(taskId)]),
+      start: async (id) => { if (await client.until(() => client.task(id))) await client.start(id, true); },
     }).register(context);
   } else for (const cmd of Object.values(REVIEW_COMMANDS)) context.subscriptions.push(vscode.commands.registerCommand(cmd, () => client.info('inline diff review requires a host with the Comments API.')));
   client.refresh();

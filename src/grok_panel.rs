@@ -11,10 +11,11 @@
 //! tracking, exact JSON id matching, and session-scoped response envelopes.
 use crate::board::{Board, Task};
 use crate::home;
+use crate::hooks::Told;
 use crate::panel::{
     adopt_task, brief_note, emit, emit_ready, finalize_end, forward, opened_timeout, relay_prompt,
     request_id_key, spawn_panel_readers, stdout_out, validate_ticket, Out, PanelDriver, PanelEnd,
-    RelayOwner,
+    RelayOwner, EVERY,
 };
 pub use crate::relay::RelayAnnouncement;
 use crate::relay::{
@@ -696,7 +697,18 @@ fn begin(owner: &mut Owner<'_>, opening: &Opening, sent: &mut bool) -> std::resu
             }
         }
     }
-    Ok(owner.run_loop())
+    let mut waits = opening.prompt.is_none() && !task.session.is_empty();
+    loop {
+        if waits && owner.seen {
+            waits = false;
+            owner.record(&Told {
+                reopened: true,
+                note: json!({ "event": "PanelState", "state": "idle", "panel": true }).to_string(),
+                ..Told::default()
+            });
+        }
+        if let Some(end) = owner.step(EVERY) { return Ok(end); }
+    }
 }
 
 #[cfg(test)]
@@ -832,6 +844,7 @@ mod owner_tests {
             assert_eq!((&resume_msg["op"], &resume_msg["sessionId"]), (&json!("resume"), &json!("grok-existing")));
             send(&mut mock.send, json!({ "resume": { "loaded": "grok-existing" } }));
             recv_until(&out_json, "resume open", |v| v.get("open").is_some());
+            wait_attention(&mut Board::open(&project).unwrap(), id, "idle", None);
             drop(mock);
             let ended = recv_until(&out_json, "resume ended", |v| v.get("ended").is_some());
             assert_eq!((&ended["ended"]["state"], &ended["ended"]["how"]), (&json!("review"), &json!("gone")));

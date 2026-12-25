@@ -1,6 +1,11 @@
-// Entomatica board page: Settings pieces that reflect live editor state (GPL-3.0-only).
+// Entomatica board page: unified Settings page (parts.js, parts.json, agent defaults, Finish/sync,
+// agents' own panels, folder actions, and VS Code extension settings). New to this project (GPL-3.0-only).
+// Layout and slot rows adapted from r-spring/entomatical (see bar.js).
+
+const eaDialog = el("dialog", { cls: "vs ea-dialog settings", ariaLabel: "Settings" });
 let settingsLive = [];
 const syncSettings = () => { if (eaDialog.open) for (const sync of settingsLive) sync(); };
+
 const PANEL_SWITCHES = [
   { id: "claude", name: "Claude’s panel", agent: "Claude", extension: "Claude Code", relay: "entomatica-claude", how: () => state.claudePanel, reach: "in this VS Code profile" },
   { id: "codex", name: "Codex’s panel", agent: "Codex", extension: "Codex", relay: "entomatica-codex", how: () => state.codexPanel, reach: "in every VS Code profile on this PC" },
@@ -27,4 +32,199 @@ function panelControls() {
     };
     sync(); settingsLive.push(sync); return row;
   })];
+}
+
+// ---- Setting rows -------------------------------------------------------------------------------
+function settingRow({ id, name, about, box, control = box, paint, changed, reset }) {
+  const back = iconButton(`${name}: back to its default`, "refresh", () => reset());
+  back.classList.add("set-back"); back.dataset.focusKey = `set-back:${id}`;
+  box.id = `set-${id}`;
+  const label = el("label", { htmlFor: box.id, text: name });
+  const row = el("div", { cls: "set-row", title: about, data: { setting: id } }, ...(box.type === "checkbox" ? [box, label] : [label, control]), back);
+  const sync = () => { paint(); back.disabled = !changed(); row.classList.toggle("set-own", !back.disabled); };
+  sync(); settingsLive.push(sync); return row;
+}
+function typedBox(box, fits, says, save) {
+  box.onchange = () => {
+    const text = box.value.trim(), value = !text && !box.validity.badInput ? undefined : box.type === "number" ? box.valueAsNumber : text;
+    const wrong = value !== undefined && !fits(value);
+    box.setCustomValidity(wrong ? says : "");
+    if (wrong) box.reportValidity(); else save(value);
+  };
+  box.oninput = () => box.setCustomValidity("");
+  return (value) => { if (document.activeElement !== box) { box.value = value ?? ""; box.setCustomValidity(""); } };
+}
+const partDrawn = (p) => (p.theme ? BoardTheme.TOKENS[p.theme] : p.var) || "";
+function partRow(p, swatches) {
+  const save = (value) => savePart(p.id, value), about = [p.tip, p.id].filter(Boolean).join("\n");
+  const row = (box, paint, control) => settingRow({ id: p.id, name: p.name, about, box, control, paint, changed: () => partChanged(p.id), reset: () => save(undefined) });
+  if (!p.kind) { const box = el("input", { type: "checkbox", onchange: () => save(box.checked) }); return row(box, () => { box.checked = partValue(p.id); }); }
+  if (p.kind === "number") {
+    const box = el("input", { type: "number", min: p.min, max: p.max, step: 1, placeholder: partDefault(p) ?? "Theme’s" });
+    const show = typedBox(box, (v) => partFits(p, v), `Use a whole number from ${p.min} to ${p.max}.`, save);
+    return row(box, () => show(partKept(p)));
+  }
+  if (p.kind === "font") {
+    const box = el("input", { type: "text", maxLength: 160, spellcheck: false, placeholder: "Theme’s" });
+    const show = typedBox(box, (v) => partFits(p, v), "Use font names with commas between them.", save);
+    return row(box, () => show(partKept(p)));
+  }
+  if (p.kind === "color") {
+    const box = el("input", { type: "text", maxLength: 9, spellcheck: false, placeholder: "Theme’s" }), swatch = el("input", { type: "color", ariaLabel: p.name });
+    const show = typedBox(box, (v) => partFits(p, v), "Use #RRGGBB or #RRGGBBAA.", save);
+    swatch.onchange = () => save(swatch.value + String(partValue(p.id) || "").slice(7));
+    swatches.push([p, swatch]);
+    return row(box, () => show(partValue(p.id)), el("span", { cls: "theme-color" }, swatch, box));
+  }
+  const box = choose(p.name, []); let sig = "";
+  const items = () => (p.kind === "theme" ? BoardTheme.choices(state.look) : partChoices(p));
+  box.onchange = () => save(box.value);
+  return row(box, () => {
+    const now = items(), key = JSON.stringify(now), value = partValue(p.id);
+    if (key !== sig) { sig = key; fillSelect(box, now); }
+    box.value = now.some(([v]) => v === value) ? value : partDefault(p);
+  });
+}
+const settingsGrid = (rows) => el("div", { cls: "set-grid" }, rows);
+function partGrid(parts) {
+  const swatches = [], grid = settingsGrid(parts.map((p) => partRow(p, swatches)));
+  if (swatches.length) {
+    const sync = () => {
+      const drawn = BoardTheme.drawnColors(swatches.filter(([p]) => !partValue(p.id)).map(([p]) => partDrawn(p)));
+      for (const [p, swatch] of swatches) if (document.activeElement !== swatch) swatch.value = (partValue(p.id) || drawn[partDrawn(p)] || "#000000").slice(0, 7);
+    };
+    sync(); settingsLive.push(sync);
+  }
+  return grid;
+}
+
+// ---- Groups -------------------------------------------------------------------------------------
+const partGroup = (p) => p.id.slice(0, p.id.indexOf("."));
+const partsIn = (group) => PART_LIST.parts.filter((p) => partGroup(p) === group);
+const changedParts = (parts = PART_LIST.parts) => parts.filter((p) => partChanged(p.id));
+const SETTINGS_OWN = { start: "What new tasks start on", finish: "Finish and sync", panels: "Agents’ own panels", folder: "This folder", editor: "This extension in VS Code" };
+const settingsHeading = (name, parts) => {
+  const back = button("Put these back", () => saveParts(Object.fromEntries(parts.map((p) => [p.id, undefined]))), "Set everything under this heading back to its default", "b-ghost");
+  const sync = () => { back.hidden = !changedParts(parts).length; };
+  sync(); settingsLive.push(sync);
+  return el("div", { cls: "row set-head" }, el("h3", { text: name }), el("span", { cls: "sp" }), back);
+};
+const settingsClose = () => eaDialog.close(), thenClose = (fn) => () => { settingsClose(); fn(); };
+const GROUP_MORE = {
+  layout: () => [button("Appearance…", thenClose(() => BoardTheme.openEditor()), "Make, save, import and export whole themes.", "b-sec", "layout"),
+    button("Open board in a tab", thenClose(() => send("openTab")), "Open a wide copy of this board in an editor tab beside your code.", "b-sec")],
+  color: () => [button("Appearance…", thenClose(() => BoardTheme.openEditor()), "Make, save, import and export whole themes. A color set here goes before the theme’s.", "b-sec", "layout")],
+  strip: () => [button(`${state.occupied} of ${state.limit} slots…`, thenClose(() => send("limit")), "Change the maximum number of tasks allowed to run at the same time.", "b-sec")],
+  acct: () => [button("Usage meters…", thenClose(() => openMeters("")), "Choose which of each account’s usage meters are shown.", "b-sec")],
+  card: () => {
+    const back = button("Put every lane back in its own order", () => { saveLayout({ order: Object.fromEntries(BoardOrder.LANES.map((k) => [k, null])) }); back.disabled = true; },
+      "Forget the order you set in every lane by dragging a card, or with Alt+Up and Alt+Down on it. Only the order shown changes.", "b-sec");
+    back.disabled = !Object.keys(boardUi.order).length; return [back];
+  },
+};
+function groupBlocks(group, name, parts = partsIn(group), whole = true) {
+  const set = parts.filter((p) => !p.always), always = whole ? parts.filter((p) => p.always) : [], more = whole ? GROUP_MORE[group]?.() : null;
+  return [settingsHeading(name, set), partGrid(set), more && el("div", { cls: "row" }, more),
+    always.length && el("p", { cls: "muted", text: `Always shown: ${always.map((p) => p.name).join(", ")}.` }),
+    group === "keys" && whole && el("p", { cls: "muted", text: "Shift + Left / Right changes lane in Lanes. Escape closes what is open. The menu key opens a card’s menu." })];
+}
+function folderControls() {
+  return [el("h3", { text: state.folder ? `This folder · ${state.folder}` : "This folder" }),
+    el("p", { cls: "muted", text: [state.command && `entomatica ${state.command}`, state.pushed ? "Live updates from the command" : "Reading the board every two seconds"].filter(Boolean).join(" · ") }),
+    el("div", { cls: "row" },
+      button(`${state.occupied} of ${state.limit} slots…`, thenClose(() => send("limit")), "Change the maximum number of tasks allowed to run at the same time.", "b-sec"),
+      typeof openProfileEditor === "function" && button("Capability profiles…", thenClose(() => openProfileEditor()), "Create, check and apply the capability profiles tasks use. Nothing is applied until you choose to.", "b-sec"),
+      state.entomaticalTasks > 0 && button(`Import from Entomatical (${state.entomaticalTasks})…`, thenClose(() => send("importEntomatical")), "Convert open and done Entomatical cards with their history into this board. Leaves .entomatical/ untouched.", "b-sec"),
+      button("Turn off in this folder", thenClose(() => send("off")), "Stop showing and reading this folder’s board. Tasks and running sessions are left alone.", "b-ghost"))];
+}
+
+// ---- Extension settings in VS Code --------------------------------------------------------------
+let editorSettings = null, editorShape = "";
+function takeEditorSettings(list) {
+  editorSettings = Array.isArray(list) ? list.filter((s) => s && typeof s.key === "string" && typeof s.name === "string") : [];
+  const shape = JSON.stringify(editorSettings.map((s) => [s.key, s.type, s.choices]));
+  if (shape === editorShape) { syncSettings(); return; }
+  editorShape = shape;
+  if (eaDialog.open && (settingsAt === "editor" || settingsWords().length)) paintSettings();
+}
+function editorRow(first) {
+  const { key, name, type } = first, now = () => editorSettings.find((s) => s.key === key) || first, save = (value) => send("vscodeSetting", { key, value });
+  const row = (box, paint) => settingRow({ id: key, name, about: [first.about, key].filter(Boolean).join("\n"), box, paint, changed: () => !!now().own, reset: () => save(undefined) });
+  if (type === "boolean") { const box = el("input", { type: "checkbox", onchange: () => save(box.checked) }); return row(box, () => { box.checked = now().value === true; }); }
+  if (first.choices) { const box = choose(name, first.choices); box.onchange = () => save(box.value); return row(box, () => { box.value = now().value; }); }
+  if (type === "number" || type === "integer") {
+    const { min, max } = first, box = el("input", { type: "number", ...(min !== undefined ? { min } : {}), ...(max !== undefined ? { max } : {}), step: type === "integer" ? 1 : "any" });
+    const says = min !== undefined && max !== undefined ? `Use a number from ${min} to ${max}.` : min !== undefined ? `Use a number from ${min} up.` : "Use a number.";
+    const show = typedBox(box, (v) => Number.isFinite(v) && (type !== "integer" || Number.isInteger(v)) && (min === undefined || v >= min) && (max === undefined || v <= max), says, save);
+    return row(box, () => show(now().value));
+  }
+  if (type === "array") {
+    const box = el("textarea", { rows: 3, spellcheck: false, onchange: () => save(box.value.split("\n").map((l) => l.trim()).filter(Boolean)) });
+    const it = row(box, () => { if (document.activeElement !== box) box.value = (Array.isArray(now().value) ? now().value : []).join("\n"); });
+    it.classList.add("set-wide"); return it;
+  }
+  const box = el("input", { type: "text", spellcheck: false, placeholder: "Not set" }), show = typedBox(box, () => true, "", save);
+  return row(box, () => show(now().value));
+}
+function editorBlocks(list = editorSettings, whole = true) {
+  return [el("h3", { text: SETTINGS_OWN.editor }), list ? settingsGrid(list.map(editorRow)) : el("p", { cls: "muted", text: "Asking VS Code…" }),
+    whole && el("div", { cls: "row" }, button("Open in VS Code Settings", thenClose(() => send("openSettings", { about: "all" })), "The same settings, on VS Code’s own page.", "b-sec", "gear"))];
+}
+
+// ---- Page layout & navigation -------------------------------------------------------------------
+let settingsAt = "layout";
+const settingsFind = el("input", { type: "search", placeholder: "Search", title: "Search every setting", ariaLabel: "Search settings", data: { focusKey: "set-find" }, oninput: () => paintSettings() });
+const settingsNav = el("nav", { cls: "set-nav", ariaLabel: "Groups of settings" });
+const settingsPick = choose("Group of settings", []);
+settingsPick.classList.add("set-pick"); settingsPick.onchange = () => goSettings(settingsPick.value);
+const settingsBody = el("div", { cls: "set-body", attr: { tabindex: "-1" } });
+const settingsWords = () => settingsFind.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+const settingsGroups = () => [["changed", "What you changed"], PART_LIST.groups.find(([id]) => id === "layout"), ...Object.entries(SETTINGS_OWN), ...PART_LIST.groups.filter(([id]) => id !== "layout")].filter(Boolean);
+const ownBlocks = (id) => (id === "start" ? agentDefaultControls() : id === "finish" ? [...deliveryControls(), ...finishControls()] : id === "panels" ? panelControls() : id === "folder" ? folderControls() : editorBlocks());
+const groupsWith = (parts) => PART_LIST.groups.flatMap(([id, name]) => { const mine = parts.filter((p) => partGroup(p) === id); return mine.length ? groupBlocks(id, name, mine, false) : []; });
+function settingsFound(words) {
+  const has = (text) => { const low = text.toLowerCase(); return words.every((w) => low.includes(w)); }, names = Object.fromEntries(PART_LIST.groups);
+  const out = groupsWith(PART_LIST.parts.filter((p) => !p.always && has(`${names[partGroup(p)]} ${p.name} ${p.tip || ""} ${p.id}`)));
+  for (const id of Object.keys(SETTINGS_OWN)) {
+    if (id === "editor") { const list = (editorSettings || []).filter((s) => has(`${SETTINGS_OWN.editor} ${s.name} ${s.about || ""} ${s.key}`)); if (list.length) out.push(...editorBlocks(list, false)); continue; }
+    const block = el("div", {}, ownBlocks(id));
+    if (has(`${SETTINGS_OWN[id]} ${block.textContent}`)) out.push(block);
+    else if (id === "start" && typeof defaultsFields !== "undefined") defaultsFields?.dispose();
+  }
+  return out.length ? out : [el("p", { cls: "muted", text: "No setting matches." })];
+}
+function goSettings(id) { settingsAt = id; settingsFind.value = ""; paintSettings(); settingsBody.scrollTop = 0; }
+function paintSettings() {
+  settingsLive = [];
+  if (typeof defaultsFields !== "undefined") defaultsFields?.dispose();
+  const words = settingsWords(), groups = settingsGroups();
+  if (!groups.some(([id]) => id === settingsAt)) settingsAt = "layout";
+  replaceKids(settingsBody, words.length ? settingsFound(words)
+    : settingsAt === "changed" ? (changedParts().length ? groupsWith(changedParts()) : [el("p", { cls: "muted", text: "Every part of the board is as it came." })])
+    : Object.hasOwn(SETTINGS_OWN, settingsAt) ? ownBlocks(settingsAt) : groupBlocks(settingsAt, groups.find(([id]) => id === settingsAt)[1]));
+  const links = groups.map(([id, name]) => ({ id, name, b: el("button", { type: "button", onclick: () => goSettings(id), data: { focusKey: `set-go:${id}` } }, el("span", { text: name }), el("span", { cls: "count" })) }));
+  if (settingsNav.childElementCount !== links.length) settingsNav.replaceChildren(...links.map((l) => l.b));
+  const sync = () => {
+    const changed = {};
+    for (const p of changedParts()) changed[partGroup(p)] = (changed[partGroup(p)] || 0) + 1;
+    const all = Object.values(changed).reduce((a, n) => a + n, 0), many = (id) => (id === "changed" ? all : changed[id] || 0);
+    [...settingsNav.children].forEach((b, i) => {
+      const { id } = links[i], n = many(id);
+      setAttr(b, "aria-current", String(!words.length && id === settingsAt));
+      setText(b.lastElementChild, n ? String(n) : ""); b.lastElementChild.title = n ? `${n} set by you` : "";
+    });
+    const items = links.map(({ id, name }) => [id, many(id) ? `${name} · ${many(id)} set` : name]), key = JSON.stringify(items);
+    if (settingsPick.dataset.items !== key) { settingsPick.dataset.items = key; fillSelect(settingsPick, items); }
+    settingsPick.value = settingsAt;
+  };
+  sync(); settingsLive.push(sync);
+}
+function openSettings(at = "") {
+  if (at) { settingsAt = at; settingsFind.value = ""; }
+  if (!eaDialog.childElementCount) {
+    eaDialog.append(el("header", { cls: "row" }, el("h2", { text: "Settings" }), settingsFind, settingsPick, button("Close", settingsClose, "Everything is kept as you set it.", "b-sec")),
+      el("div", { cls: "set-page" }, settingsNav, settingsBody));
+  }
+  send("vscodeSettings"); paintSettings(); openDialog(eaDialog, { live: true });
+  settingsNav.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
 }

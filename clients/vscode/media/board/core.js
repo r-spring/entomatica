@@ -163,18 +163,8 @@ function commandTime(ms, now = Date.now()) {
   return d.toDateString() === new Date(now).toDateString() ? hm : `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm}`;
 }
 
-const NOT_BUILT = new Set(["planFirst", "contextLinks", "metaLord"]);
-const EVERYDAY_HIDES = new Set(["loadHandoff", "previousTask", "promptManage", "timeline"]);
-const boardPreset = () => (state.look?.preset === "everyday" ? "everyday" : "full");
-function boardControlVisible(feature) {
-  if (NOT_BUILT.has(feature)) return false;
-  const set = state.look?.visibility?.[feature];
-  return set === true || set === false ? set : !(boardPreset() === "everyday" && EVERYDAY_HIDES.has(feature));
-}
-const controlsSig = () => boardPreset() + JSON.stringify(state.look?.visibility ?? null) + JSON.stringify(boardUi.cardParts);
-const boardControl = (feature, node) => { if (node) { node.dataset.boardControl = feature; node.hidden = !boardControlVisible(feature); } return node; };
-// Compatibility aliases for looks/workspaces until Wave 4 removes their call sites.
-const withFeatureSettings = (_, n) => n, shows = () => true;
+// Every part has a row in Settings (parts.js, settings.js).
+const withFeatureSettings = (_feature, node) => node;
 
 const STATE_WORDS = { queued: "Queued", starting: "Starting", running: "Running", review: "Ready for review", failed: "Failed", done: "Done", interrupted: "Its terminal went away" };
 const HOOK_WORDS = { UserPromptSubmit: "Prompt sent", SessionStart: "Session started", SessionEnd: "Session ended", Stop: "Turn ended", StopFailure: "Stopped on an error",
@@ -366,7 +356,7 @@ function saveLook(patch) {
 function boardPref(key, fallback) {
   const text = state.prefs?.["ui." + key];
   if (typeof text !== "string") return fallback;
-  try { return JSON.parse(text); } catch { return fallback; }
+  try { return JSON.parse(text); } catch { return typeof fallback === "string" ? text : fallback; }
 }
 function saveBoardPref(key, value) {
   const text = JSON.stringify(value);
@@ -381,6 +371,6 @@ globalThis.EntomaticaCore = {
   isHighContrast, cssEsc, openDialog, holdDialog, send, button, rpcGate, clampPopup,
   parseTs, sameRefs, stateHash, taskSig, formatHostDate, clock, stamp, pad2, commandTime,
   commandAtLeast, finishing, handing, delivering, scheduling, delegating, detailOf, changesOf,
-  boardPreset, boardControlVisible, controlsSig, boardControl, heldForWork,
+  withFeatureSettings, heldForWork,
   takeEvents, adaptTask, takeBoard, refreshTasks, rawOf, saveLook, boardPref, saveBoardPref,
 };

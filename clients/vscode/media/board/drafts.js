@@ -81,10 +81,10 @@
     const before = value.slice(0, at), after = value.slice(at).replace(/^\n/, ''), head = `${before}${before && !before.endsWith('\n') ? '\n' : ''}${insert}\n`;
     return { value: head + after, caret: head.length };
   }
-  function wirePasteAttachment(box, { target = 'new', send, readBase64 } = {}) {
+  function wirePasteAttachment(box, { target = 'new', send, readBase64, wanted = () => true } = {}) {
     if (!box || typeof box.addEventListener !== 'function') return () => {};
     const onPaste = (e) => {
-      const files = shouldHandlePasteFiles(e?.clipboardData); if (!files.length) return;
+      const files = shouldHandlePasteFiles(e?.clipboardData); if (!files.length || !wanted()) return;
       e.preventDefault?.(); void preparePastedFiles(files, readBase64).then((payload) => { if (typeof send === 'function') send('attachData', { target, ...payload }); });
     };
     box.addEventListener('paste', onPaste);

@@ -3,9 +3,9 @@
    1a7e7f0, GNU GPL version 3, by its LICENSE file; see board/LICENSE). Changes: shared .ea-dialog chrome,
    native CSS nesting, content-visibility on .pr-item. */
 .vs.ea-dialog.pr-dialog { width: min(640px, calc(100% - 16px)); max-height: calc(100% - 20px); overflow: auto; }
+:is(.pr-dialog, .pr-card-box) .pr-err { color: var(--err); font-size: 12px; margin: 6px 0; }
 .pr-dialog {
   h3 { font-size: 13px; }
-  .pr-err { color: var(--err); font-size: 12px; margin: 6px 0; }
   .pr-warn { color: var(--needs); font-size: 12px; margin: 4px 0; }
   .pr-status { color: var(--muted); font-size: 12px; margin: 4px 0; }
   .pr-toolbar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; input[type="search"] { flex: 1 1 160px; min-width: 120px; } }

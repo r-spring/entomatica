@@ -1,9 +1,10 @@
 // Entomatica board page, shell: UI state, board model, tree layout, reconcilers, layers, filters & strip.
 // Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
 // GNU GPL version 3): media/board/shell.js & media/board/accounts.js.
-const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table"], NARROW_BELOW = 720, LONG_WAIT_MS = 3_600_000, LOOK_IMPLS = {};
-const boardUi = { sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "", folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, notifOpen: false, order: {}, cardSize: "", cardParts: {} };
-const BOARD_KEPT = new Set(["order", "cardSize", "cardParts"]), STATE_FILTERS = [["", "All states"], ["waiting", "Needs you"], ["waited", "Waiting over an hour"], ["quiet", "Quiet"]];
+const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table"], LONG_WAIT_MS = 3_600_000, LOOK_IMPLS = {};
+const narrowBelow = () => partValue("layout.narrowBelow") || 720;
+const boardUi = { sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "", folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, notifOpen: false, order: {} };
+const BOARD_KEPT = new Set(["order"]), STATE_FILTERS = [["", "All states"], ["waiting", "Needs you"], ["waited", "Waiting over an hour"], ["quiet", "Quiet"]];
 for (const [k, v] of Object.entries(savedDrafts.boardUi || {})) {
   if (!(k in boardUi) || BOARD_KEPT.has(k)) continue;
   if (k === "sel") { if (typeof v === "string") boardUi.sel = v; }
@@ -58,7 +59,7 @@ const sharedLook = () => knownLook(state.look?.layout) || "control";
 const inTab = document.body.dataset.view === "editor";
 const tabLook = () => knownLook(state.look?.parts?.["layout.tab"]);
 const currentLook = () => (inTab && tabLook()) || sharedLook();
-const currentMode = () => { if (!lastWidth && boardRoot.clientWidth) { lastWidth = boardRoot.clientWidth; lastMode = lastWidth < NARROW_BELOW ? "narrow" : "wide"; } return lastMode; };
+const currentMode = () => { if (!lastWidth && boardRoot.clientWidth) { lastWidth = boardRoot.clientWidth; lastMode = lastWidth < narrowBelow() ? "narrow" : "wide"; } return lastMode; };
 const registerLook = (name, impl) => { LOOK_IMPLS[name] = impl; };
 
 let cardSearchText = new WeakMap(), searchTextRev = -1;
@@ -136,11 +137,12 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   const id = t.id;
   return [
     taskSig(t), `${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${state.occupied < state.limit ? 1 : 0}${state.trusted ? 1 : 0}`, state.command || "",
-    state.cardClick === "card" && "click", (t.model || t.effort || t.permission) && `m${modelsRev}`, quietSince(t) && "quiet", tree && `tr${treeSig(tree)}`,
+    state.cardClick === "card" && "click", `p${partsSig()}`, (t.model || t.effort || t.permission) && `m${modelsRev}`, quietSince(t) && "quiet", tree && `tr${treeSig(tree)}`,
     t.state === "queued" && !t.ready && `w${waitsFor(t).join(",")}`, t.schedule && `sch${scheduleDue(t) ? 1 : 0}${commandTime(t.schedule.at)}|${scheduleHeldWhy(t)}`,
     (t.openedBy || t.delegatedUnder) && `dg${renderTasksById.has(t.openedBy) ? 1 : 0}${renderTasksById.has(t.delegatedUnder) ? 1 : 0}`,
     delegating() && `dl${delegationRevs.get(id) || 0}:${delegationSeen.get(id) || 0}`,
     t.isolated && (columnOf(t) === "review" || columnOf(t) === "needs-input") && `fp${finishPush()}${pruneWorktreeOnFinish() ? 1 : 0}`,
+    typeof BoardPr === "object" && BoardPr.rev(id) && `pr${BoardPr.rev(id)}`,
     state.finishing?.[id] && `fin:${state.finishing[id]}`, state.finishLogs?.[id]?.ok === false && `finerr:${state.finishLogs[id].at || 1}`,
   ].filter((x) => x !== false && x !== undefined).join("|");
 }
@@ -149,7 +151,7 @@ function openCardSig(t, { brief = false, nohead = false, pagerSig = "" } = {}) {
   const id = t.id, tree = taskTreeInfo(t), agent = BoardAgents.sig(id);
   if (agent) return agent;
   const kids = (renderKidsByParent.get(id) || []).map((k) => `${k.id}:${taskSig(k)}`).join(",");
-  return `${summarySig(t)}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|k${kids}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|${controlsSig()}|r${state.readsItself ? 1 : 0}|g${JSON.stringify(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}`;
+  return `${summarySig(t)}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|k${kids}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|r${state.readsItself ? 1 : 0}|g${JSON.stringify(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}`;
 }
 
 function reconcileChildren(c, nodes, after = null, end = null) {
@@ -224,6 +226,7 @@ const filterAccountBox = choose("Filter by account", [["", "All accounts"]], "Sh
 const filterStateBox = choose("Filter by state", STATE_FILTERS, "Show only cards that need you, have waited for you over an hour, or whose session has gone quiet.");
 const stateFilterWord = (k) => [...filterStateBox.options].find((o) => o.value === k)?.textContent || k;
 filterProviderBox.onchange = () => setUi({ provider: filterProviderBox.value }); filterAccountBox.onchange = () => setUi({ account: filterAccountBox.value }); filterStateBox.onchange = () => setUi({ stateFilter: filterStateBox.value });
+for (const [id, box] of [["filter.agent", filterProviderBox], ["filter.account", filterAccountBox], ["filter.state", filterStateBox]]) asPart(id, box);
 const clearFiltersBtn = button("Clear filters", () => { searchInput.value = ""; setUi({ provider: "", account: "", stateFilter: "", query: "", filter: "all" }); }, "Clear search text and reset all active filters.", "b-ghost");
 const popSearchSlot = el("div", { cls: "flt-find" }), filterToggleCount = el("span", { cls: "flt-n", hidden: true });
 const filterPop = el("div", { cls: "pop flt-pop", role: "dialog", ariaLabel: "Filters", hidden: true, data: { scroll: "filters" } },
@@ -259,6 +262,7 @@ function syncNotice() {
 
 const slotsPill = el("button", { type: "button", cls: "up-pill slots-pill", data: { provider: "none", focusKey: "slots" }, onclick: () => send("limit") }, el("span", { cls: "up-name" }), el("span", { cls: "up-bars", data: { count: "1" } }, el("span", { cls: "up-bar" }, el("i", {}))));
 const usageButton = el("button", { type: "button", cls: "usage-btn up-all", ariaLabel: "Accounts", title: "Every sign-in tasks can run on, how much of each is used and what is running on it", data: { focusKey: "accounts" }, attr: { "aria-expanded": "false" }, onclick: () => toggleAccounts(!(boardUi.accounts && !boardUi.accountsProvider), "") }, icon("down"));
+asPart("strip.slots", slotsPill); asPart("strip.accounts", usageButton);
 const taskPill = el("button", { type: "button", cls: "up-pill task-pill task-btn", title: "Open the New task form to create and start (or queue) a task (shortcut: N).", ariaLabel: "New task", data: { focusKey: "new" }, onclick: () => openComposer() }, icon("plus"), el("span", { text: "Task" }));
 const providerPills = el("span", { cls: "up-providers" }), usageStrip = el("div", { cls: "usage-strip", ariaLabel: "Slots and providers", attr: { role: "group" } }, taskPill, slotsPill, providerPills, usageButton);
 const usageRail = el("div", { cls: "ib-usage" }, el("h3", { text: "Running" })), accountsList = el("div", { cls: "accts-list" });
@@ -287,7 +291,7 @@ function paintUsage() {
   const rows = [...AGENT_PROVIDERS, ["none", "Terminal"]].map(([k, n]) => { const c = counts[k] || { total: 0, running: 0 }; return [k, n, c.running, c.total, acctProvs.has(k) || !!entries[k]?.count]; }).filter(([, , , tot, named]) => tot || named);
   if (reading) { if (accountsPop.firstElementChild !== signInsBox) accountsPop.replaceChildren(signInsBox); paintSignIns(); }
   else if (accountsPop.firstElementChild !== accountsHead) accountsPop.replaceChildren(accountsHead, accountsList);
-  const sig = JSON.stringify([rows, state.limit, state.occupied, boardUi.provider, boardUi.accounts, boardUi.accountsProvider, state.accounts, currentLook(), reading ? entries : null]);
+  const sig = JSON.stringify([rows, state.limit, state.occupied, boardUi.provider, boardUi.accounts, boardUi.accountsProvider, state.accounts, currentLook(), reading ? entries : null, partsSig()]);
   if (sig === lastUsageStripSig) return;
   lastUsageStripSig = sig; taskPill.hidden = currentLook() !== "lanes";
   const full = state.limit > 0 && state.occupied >= state.limit, fill = slotsPill.querySelector(".up-bar > i"), pills = (rail) => rows.map(([k, n, r, tot]) => providerPill(k, n, r, tot, rail, entries[k]));
@@ -295,7 +299,7 @@ function paintUsage() {
   slotsPill.title = `${state.occupied} of ${state.limit} tasks are running. Click to change how many may run at once.`; slotsPill.classList.toggle("blocked", full);
   fill.style.width = `${state.limit ? Math.min(100, (100 * state.occupied) / state.limit) : 0}%`; fill.style.setProperty("--c", full ? "var(--meter-hot)" : "var(--meter-ok)");
   providerPills.replaceChildren(...pills(false));
-  usageRail.replaceChildren(el("h3", { text: `${state.occupied} of ${state.limit} slots` }), ...pills(true), el("button", { type: "button", cls: "lnk", text: "Accounts", title: "View all provider accounts, usage limits, and running tasks.", onclick: () => toggleAccounts(true, "") }));
+  usageRail.replaceChildren(asPart("strip.slots", el("h3", { text: `${state.occupied} of ${state.limit} slots` })), ...pills(true), asPart("strip.accounts", el("button", { type: "button", cls: "lnk", text: "Accounts", title: "View all provider accounts, usage limits, and running tasks.", onclick: () => toggleAccounts(true, "") })));
   usageButton.setAttribute("aria-expanded", String(boardUi.accounts));
   const accounts = state.accounts || [];
   accountsList.replaceChildren(...(accounts.length ? accounts.map((a) => el("div", { cls: "acct-row", data: { provider: PROVIDER_NAMES[a.provider] ? a.provider : "none" } },

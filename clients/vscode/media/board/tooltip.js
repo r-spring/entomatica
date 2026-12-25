@@ -1,9 +1,10 @@
 // Entomatica board page: theme-aware hover and focus tooltip layer for `title` controls.
-// Fast-paths unchanged pointermove targets, coalesces hit-testing in rAF, only runs elementsFromPoint
-// over containers with disabled controls, and reuses clampPopup when in the browser.
+// Shows after 1.5s on each control anew while suppressing native browser tooltips via title="",
+// survives card redraws under a still pointer, fast-paths unchanged pointermove targets, and
+// only runs elementsFromPoint over containers with disabled controls.
 (function (root) {
   'use strict';
-  const SHOW_DELAY_MS = 260, SWITCH_DELAY_MS = 80, FOCUS_DELAY_MS = 140, VIEWPORT_PAD = 8, ANCHOR_GAP = 7;
+  const SHOW_DELAY_MS = 1500, FOCUS_DELAY_MS = 140, REDRAW_MS = 250, VIEWPORT_PAD = 8, ANCHOR_GAP = 7;
 
   const tipTextOf = (node) => { if (typeof node?.getAttribute !== 'function') return ''; const s = node.getAttribute('title') || node.dataset?.tipSaved || ''; return typeof s === 'string' ? s.trim() : ''; };
   function findTipTarget(start) { for (let c = start; c && c.nodeType === 1; c = c.parentElement) { if (c.tagName === 'OPTION') return null; if (tipTextOf(c)) return c; } return null; }
@@ -12,30 +13,37 @@
     const below = vh - rect.bottom - gap - pad, above = rect.top - gap - pad, up = below < th && above > below;
     return { left: Math.round(Math.min(Math.max(pad, vw - tw - pad), Math.max(pad, rect.left + (rect.width - tw) / 2))), top: Math.round(Math.min(Math.max(pad, vh - th - pad), Math.max(pad, up ? rect.top - gap - th : rect.bottom + gap))), placement: up ? 'top' : 'bottom' };
   }
-  const stashTitle = (n) => { const v = n?.hasAttribute?.('title') ? n.getAttribute('title') : ''; if (typeof v === 'string' && v.trim()) { n.dataset.tipSaved = v; n.removeAttribute('title'); } };
-  const restoreTitle = (n) => { if (!n?.dataset || !('tipSaved' in n.dataset)) return; const s = n.dataset.tipSaved; delete n.dataset.tipSaved; if (s && n.hasAttribute && !n.hasAttribute('title')) n.setAttribute('title', s); };
+  // Empty string rather than removeAttribute so the browser will not fall back to an ancestor's title.
+  const stashTitle = (n) => { const v = n?.hasAttribute?.('title') ? n.getAttribute('title') : ''; if (typeof v === 'string' && v.trim()) { n.dataset.tipSaved = v; n.setAttribute('title', ''); } };
+  const restoreTitle = (n) => { if (!n?.dataset || !('tipSaved' in n.dataset)) return; const s = n.dataset.tipSaved; delete n.dataset.tipSaved; if (s && n.getAttribute && !n.getAttribute('title')) n.setAttribute('title', s); };
 
   function attach(doc = typeof document !== 'undefined' ? document : null) {
     if (!doc?.body || typeof doc.createElement !== 'function') return { hide() {}, destroy() {} };
     const tip = doc.createElement('div');
     tip.className = 'vs ea-tip'; tip.setAttribute('role', 'tooltip'); tip.hidden = true;
-    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 0);
-    const caf = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
-    let active = null, shown = false, timer = null, moveRaf = null, pending = null, lastRawTarget = null, lastShownAt = 0;
+    let active = null, hovered = null, shown = false, timer = null, gone = null, lastRawTarget = null, lastRawHadActive = false;
 
+    const retitled = typeof MutationObserver === 'function' ? new MutationObserver(() => stashTitle(hovered)) : null;
+    function hover(node) {
+      if (node === hovered) return;
+      retitled?.disconnect(); restoreTitle(hovered); hovered = node; stashTitle(node);
+      if (node && retitled) retitled.observe(node, { attributes: true, attributeFilter: ['title'] });
+    }
     function hide() {
       if (timer !== null) { clearTimeout(timer); timer = null; }
-      pending = null;
-      if (moveRaf !== null) { caf(moveRaf); moveRaf = null; }
-      lastRawTarget = null;
-      if (shown) { shown = false; lastShownAt = Date.now(); }
+      clearTimeout(gone); gone = null;
+      lastRawTarget = null; lastRawHadActive = false;
+      shown = false; active = null;
       tip.hidden = true; tip.removeAttribute('data-placement');
-      if (active) { restoreTitle(active); active = null; }
+    }
+    function lose() {
+      lastRawTarget = null; lastRawHadActive = false;
+      if (active.isConnected) hide();
+      else if (gone === null) gone = setTimeout(hide, REDRAW_MS);
     }
     function showNow(node) {
       const text = node?.isConnected ? tipTextOf(node) : '';
       if (!text) { hide(); return; }
-      stashTitle(node);
       const host = node.closest?.('dialog[open]') || doc.body;
       if (tip.parentNode !== host) host.appendChild(tip);
       tip.textContent = text; tip.style.left = '-9999px'; tip.style.top = '-9999px'; tip.hidden = false;
@@ -54,33 +62,35 @@
       shown = true;
     }
     function enter(node, delay) {
-      if (node === active && (shown || timer !== null)) return;
-      if (active && active !== node) restoreTitle(active);
-      if (timer !== null) clearTimeout(timer);
-      active = node; stashTitle(node);
-      const warm = shown || Date.now() - lastShownAt < 250;
-      timer = setTimeout(() => { timer = null; showNow(node); }, warm ? Math.min(delay, SWITCH_DELAY_MS) : delay);
+      if (typeof partOn === 'function' && !partOn('notice.tips')) { hide(); return; }
+      if (node === active) return;
+      if (active && !active.isConnected) {
+        clearTimeout(gone); gone = null; active = node;
+        if (timer === null) showNow(node);
+        return;
+      }
+      hide(); active = node;
+      timer = setTimeout(() => { timer = null; if (active.isConnected) showNow(active); else lose(); }, delay);
     }
     const hitPoint = (x, y) => {
       if (typeof doc.elementsFromPoint !== 'function') return null;
       for (const item of doc.elementsFromPoint(x, y)) if (item !== tip) { const f = findTipTarget(item); if (f) return f; }
       return null;
     };
-    const flushMove = () => {
-      moveRaf = null; const p = pending; pending = null;
-      if (!p) return;
-      const direct = findTipTarget(p.target);
-      const hasDisabled = !direct && p.target?.nodeType === 1 && !!p.target.querySelector?.(':disabled');
-      lastRawTarget = hasDisabled ? null : p.target;
-      const target = direct || (hasDisabled ? hitPoint(p.x, p.y) : null);
-      if (!target) { if (active) hide(); return; }
-      if (target !== active) enter(target, SHOW_DELAY_MS);
-    };
     const onPointerMove = (e) => {
-      if (e.buttons) { lastRawTarget = null; if (shown || active) hide(); return; }
-      if (e.target === lastRawTarget) return;
-      pending = { target: e.target, x: e.clientX, y: e.clientY };
-      if (moveRaf === null) moveRaf = raf(flushMove);
+      if (e.buttons) { lastRawTarget = null; lastRawHadActive = false; if (shown || active) hide(); return; }
+      if (e.target === lastRawTarget && (!lastRawHadActive || active?.isConnected) && (e.type !== 'pointermove' || lastRawHadActive || !hovered)) return;
+      const direct = findTipTarget(e.target);
+      const hasDisabled = !direct && e.target?.nodeType === 1 && !!e.target.querySelector?.(':disabled');
+      const target = direct || (hasDisabled ? hitPoint(e.clientX, e.clientY) : null);
+      hover(target);
+      if (!target) {
+        if (active) lose();
+        else { lastRawTarget = hasDisabled ? null : e.target; lastRawHadActive = false; }
+        return;
+      }
+      if (active || e.type === 'pointermove') enter(target, SHOW_DELAY_MS);
+      lastRawTarget = hasDisabled ? null : e.target; lastRawHadActive = !!active;
     };
     const onFocusIn = (e) => {
       const n = e.target;
@@ -88,18 +98,21 @@
       const target = findTipTarget(n);
       if (target) enter(target, FOCUS_DELAY_MS);
     };
-    const onScroll = () => { if (shown || active) hide(); };
+    const onWheel = () => { if (active) hide(); };
+    const onFocusOut = () => { if (active !== hovered) hide(); };
+    const onScroll = () => { if (shown && active?.isConnected) showNow(active); };
+    const onLeaveDoc = () => { hover(null); hide(); };
     const docEvs = [
-      ['pointermove', onPointerMove, true], ['pointerdown', hide, true], ['click', hide, true], ['keydown', hide, true],
-      ['wheel', onScroll, { capture: true, passive: true }], ['scroll', onScroll, { capture: true, passive: true }],
-      ['focusin', onFocusIn, true], ['focusout', hide, true], ['pointerleave', hide, false],
+      ['pointerover', onPointerMove, true], ['pointermove', onPointerMove, true], ['pointerdown', hide, true], ['click', hide, true], ['keydown', hide, true],
+      ['wheel', onWheel, { capture: true, passive: true }], ['scroll', onScroll, { capture: true, passive: true }],
+      ['focusin', onFocusIn, true], ['focusout', onFocusOut, true], ['pointerleave', onLeaveDoc, false],
     ];
     for (const [ev, fn, opt] of docEvs) doc.addEventListener(ev, fn, opt);
     if (typeof window !== 'undefined') window.addEventListener?.('blur', hide);
     return {
       hide,
       destroy() {
-        hide();
+        onLeaveDoc();
         for (const [ev, fn, opt] of docEvs) doc.removeEventListener(ev, fn, typeof opt === 'object' ? opt.capture : opt);
         if (typeof window !== 'undefined') window.removeEventListener?.('blur', hide);
         tip.remove?.();
@@ -107,7 +120,7 @@
     };
   }
 
-  const api = { SHOW_DELAY_MS, SWITCH_DELAY_MS, FOCUS_DELAY_MS, tipTextOf, findTipTarget, computeTipPosition, stashTitle, restoreTitle, attach };
+  const api = { SHOW_DELAY_MS, FOCUS_DELAY_MS, tipTextOf, findTipTarget, computeTipPosition, stashTitle, restoreTitle, attach };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else {
     root.BoardTooltip = api;

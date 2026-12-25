@@ -1,6 +1,7 @@
 // Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
 // GNU GPL version 3): src/appearance.ts, src/board-theme.ts, media/board/theme.schema.json, theme-editor.js, ui.js.
-// Changed: resolution, validation & library run in the page over the look store; compact palette tables.
+// Changed: resolution, validation & library run in the page over the look store; compact palette tables;
+// per-part Settings colors/sizes override theme defaults via partTheme/partsBeside.
 const BoardTheme = (() => {
   const HEX = "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$", FN = `(?:[-A-Za-z0-9][ A-Za-z0-9_-]*|"[-A-Za-z0-9][ A-Za-z0-9_-]*"|'[-A-Za-z0-9][ A-Za-z0-9_-]*')`;
   const FONT = `^${FN}(?: *, *${FN})*$`, NAME_PATTERN = "^(?!\\s*$)[^\\u0000-\\u001F\\u007F]+$", NAME_LIMIT = 80, VERSION = 1, FILE_LIMIT = 64 * 1024;
@@ -37,7 +38,6 @@ const BoardTheme = (() => {
   ].map(([k, d, l]) => [k, { dark: zip(P_KEYS, d), light: zip(P_KEYS, l) }]));
   const PALETTES = [["editor", "Follow VS Code"], ["harbour", "Harbour · Auto"], ["harbour-dark", "Harbour Dark"], ["harbour-light", "Harbour Light"], ["vivid", "Vivid"], ["soft", "Soft"], ["colorblind", "Color-blind safe"], ["mono", "Monochrome"]];
   const AGENTS = ["claude", "codex", "grok", "antigravity"];
-  const SHOW_PARTS = [["ages", "Ages", "Show how long ago each card changed, on tiles and rows."], ["providerBadges", "Agent badges", "Show the agent's initial badge in a small colored box before the agent's name on cards."], ["providerStrip", "Usage pills", "Show each agent's usage meter pill in the top bar. Off: only the All accounts button stays there."], ["agentKey", "Agent key", "Show the agent color key in the New task pop-up."]];
   const COLOR_VARS = [
     ["needsYou", ["--needs", "--status-needs-input"]], ["review", ["--review", "--status-review"]], ["running", ["--running", "--status-running"]],
     ["queued", ["--queued", "--status-queued"]], ["done", ["--done", "--status-done"]],
@@ -106,8 +106,6 @@ const BoardTheme = (() => {
     for (const [key, name, flag] of [["fontFamily", "--font-ui", "font"], ["monoFontFamily", "--font-mono"]]) { const v = typeof props[key] === "string" ? props[key].trim() : ""; if (v) { vars[name] = v; if (flag) data[flag] = "1"; } }
     if (props.density === "compact" || props.density === "spacious") data.density = props.density;
     if (look?.motion === false) data.motion = "off";
-    const hide = Array.isArray(look?.hide) ? look.hide : [], hidden = SHOW_PARTS.map(([p]) => p).filter((p) => hide.includes(p));
-    if (hidden.length) data.hide = hidden.join(" ");
     if (theme) data.boardTheme = "1";
     if (!hc) {
       for (const key of AGENTS) if (typeof props[key] === "string") agentColors[key] = props[key];
@@ -119,17 +117,18 @@ const BoardTheme = (() => {
     if (props.cornerRadius === 6) { vars["--r-card"] = "6px"; vars["--r-ctl"] = "4px"; vars["--r-pop"] = "8px"; data.radius = "1"; }
     return { colors, vars, data, agentColors };
   }
-  const resolve = (look, k) => { const [props, theme] = source(look, k); return resolveWith(props, k, theme, look); };
+  const resolve = (look, k, own) => { const [props, theme] = source(look, k); return resolveWith({ ...props, ...own }, k, theme, look); };
 
   let preview, lastIn = "", lastOut = "", setVars = [], setData = [];
   function apply(look) {
     look = record(look) ? look : {};
     const k = kind(), p = typeof look.palette === "string" ? look.palette : "editor";
     const rows = p.startsWith("theme:") && Array.isArray(look.themes) ? look.themes.filter((r) => record(r) && r.id === p.slice(6)) : null;
-    const inSig = JSON.stringify([k, p, look.motion, look.hide, rows, preview]);
+    const own = preview ? {} : partTheme();
+    const inSig = JSON.stringify([k, p, look.motion, own, rows, preview]);
     if (inSig === lastIn) return false;
     lastIn = inSig;
-    const a = preview?.properties ? resolveWith(preview.properties, k, true, look) : resolve(preview ? { ...look, palette: preview.palette } : look, k);
+    const a = preview?.properties ? resolveWith(preview.properties, k, true, look) : resolve(preview ? { ...look, palette: preview.palette } : look, k, own);
     const outSig = JSON.stringify(a);
     if (outSig === lastOut) return false;
     lastOut = outSig;
@@ -150,7 +149,7 @@ const BoardTheme = (() => {
     for (const [n, v] of Object.entries(a.vars)) if (!/[;{}]/.test(v)) putVar(n, v);
     for (const [n, v] of Object.entries(a.data)) putData(n, v);
     for (const [key, v] of Object.entries(a.agentColors)) if (okColor(v.trim())) putVar(`--${key}-color`, v.trim());
-    if (dialog.open) { contrast.hidden = !isHighContrast(); syncBoard(look); }
+    if (dialog.open) contrast.hidden = !isHighContrast();
     return true;
   }
 
@@ -161,17 +160,12 @@ const BoardTheme = (() => {
   const importBtn = button("Import theme", () => { showError(); send("importTheme"); }, "Load a saved Entomatica theme JSON file from disk.");
   const exportBtn = button("Export theme", () => submit("export"), "Save the current theme settings to a JSON file on disk.");
   const saveBtn = el("button", { cls: "b b-pri", type: "submit", text: "Save theme", title: "Save this theme and apply it across all Entomatica views." });
-  const motionBox = el("input", { type: "checkbox", onchange: () => saveLook({ motion: motionBox.checked }) });
-  const showBoxes = SHOW_PARTS.map(([part]) => el("input", { type: "checkbox", data: { part }, onchange: () => saveLook({ hide: showBoxes.filter((b) => !b.checked).map((b) => b.dataset.part) }) }));
   const fieldFor = (l, c, id = c.id) => { const f = field(l, c), lb = f.querySelector("label"); if (lb) lb.htmlFor = id; return f; };
   const dialog = el("dialog", { cls: "vs theme-editor", ariaLabel: "Appearance",
     on: { keydown: (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); dialog.close(); } }, cancel: (e) => { e.preventDefault(); dialog.close(); }, close: () => { clearTimeout(timer); preview = undefined; render(); } } },
     el("header", { cls: "row" }, el("h3", { text: "Appearance" }), el("span", { cls: "sp" }), button("Cancel preview", () => dialog.close(), "Discard unsaved preview changes and close Appearance.", "b-ghost")),
     el("form", { cls: "theme-form cmp", noValidate: true, onsubmit: (e) => { e.preventDefault(); submit("save"); } },
       el("div", { cls: "theme-scroll" }, el("fieldset", { cls: "theme-fields" },
-        el("details", { cls: "theme-group theme-board", open: true }, el("summary", { text: "Board" }),
-          el("div", { cls: "theme-toggles" }, el("label", { cls: "toggle", title: "Animate spinners and switches. Off stops them; with your system's reduce-motion setting on, they stop anyway." }, motionBox, "Animations")),
-          el("div", { cls: "theme-toggles", attr: { role: "group", "aria-label": "Show" } }, el("span", { text: "Show" }), SHOW_PARTS.map(([, l, t], i) => el("label", { cls: "toggle", title: t }, showBoxes[i], l)))),
         el("div", { cls: "theme-picker" }, fieldFor("Theme", picker), button("Duplicate theme", duplicate, "Make an editable copy of the currently selected theme."), importBtn, exportBtn),
         fieldFor("Theme name", nameInput),
         button("Restore default theme", () => { showError(); saveLook({ palette: "editor" }); loadDraft("editor"); status.textContent = "Default theme restored."; picker.focus(); }, "Reset board colors and typography back to the default VS Code theme.", "b-ghost"),
@@ -183,14 +177,13 @@ const BoardTheme = (() => {
   const label = (c) => PALETTES.find(([v]) => v === c)?.[1] || "Default theme";
   const same = () => !draft.unsaved && nameInput.value === draft.baseName && JSON.stringify(draft.properties) === draft.baseJson;
   const syncSaveLabel = () => { saveBtn.textContent = same() ? "Use theme" : "Save theme"; };
-  const syncBoard = (look) => { const hide = Array.isArray(look.hide) ? look.hide : []; motionBox.checked = look.motion !== false; for (const b of showBoxes) b.checked = !hide.includes(b.dataset.part); };
   function openEditor() {
     if (dialog.open) { picker.focus(); return; }
     if (!inputs.size) buildInputs();
     if (!dialog.isConnected) document.body.append(dialog);
     dialog.show();
     const look = record(state.look) ? state.look : {};
-    contrast.hidden = !isHighContrast(); syncBoard(look); showError(); loadDraft(typeof look.palette === "string" ? look.palette : "editor"); picker.focus();
+    contrast.hidden = !isHighContrast(); showError(); loadDraft(typeof look.palette === "string" ? look.palette : "editor"); picker.focus();
   }
   function loadDraft(choice, lib = readThemes(state.look)) {
     if (choice === "draft") return;
@@ -247,15 +240,20 @@ const BoardTheme = (() => {
   }
   function sampleColors() {
     if (!dialog.open || !draft) return;
-    const probe = el("span", { hidden: true }), ctx = el("canvas", { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
+    const drawn = drawnColors([...inputs].filter(([k, { swatch }]) => swatch && !draft.properties[k]).map(([k]) => TOKENS[k]));
+    for (const [k, { swatch }] of inputs) if (swatch) swatch.value = (draft.properties[k] || drawn[TOKENS[k]] || "#000000").slice(0, 7);
+  }
+  function drawnColors(names) {
+    const probe = el("span", { hidden: true }), ctx = el("canvas", { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true }), out = {};
+    if (!ctx) return out;
     boardRoot.append(probe);
-    for (const [key, { swatch }] of inputs) {
-      if (!swatch) continue;
-      let v = draft.properties[key];
-      if (!v && ctx) { probe.style.color = `var(${TOKENS[key]})`; ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = getComputedStyle(probe).color; ctx.fillRect(0, 0, 1, 1); v = "#" + [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3).map((n) => n.toString(16).padStart(2, "0")).join(""); }
-      swatch.value = (v || "#000000").slice(0, 7);
+    const paint = (n) => { probe.style.color = `var(${n})`; ctx.fillStyle = getComputedStyle(probe).color; ctx.fillRect(0, 0, 1, 1); };
+    for (const n of new Set(names)) {
+      ctx.clearRect(0, 0, 1, 1); paint("--bg"); paint(n);
+      out[n] = "#" + [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3).map((x) => x.toString(16).padStart(2, "0")).join("");
     }
     probe.remove();
+    return out;
   }
   const fail = (m, t) => { showError(m); (m.startsWith("name:") ? nameInput : t).focus(); };
   function newId(lib) { for (;;) { const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => (b % 36).toString(36)).join(""); if (!lib.some((r) => r.id === id)) return id; } }
@@ -274,7 +272,7 @@ const BoardTheme = (() => {
     if (draft.id && !prev) { fail("This theme is no longer in the library.", saveBtn); return; }
     if (lib.some((r) => r !== prev && r.theme.name.toLowerCase() === theme.name.toLowerCase())) { fail("name: a saved theme already uses this name.", nameInput); return; }
     const id = prev ? prev.id : newId(lib), entry = { id, theme }, themes = prev ? lib.map((r) => (r === prev ? entry : r)) : [...lib, entry];
-    saveLook({ themes, palette: "theme:" + id }); loadDraft("theme:" + id, themes); status.textContent = "Theme saved."; picker.focus();
+    saveLook({ themes, palette: "theme:" + id, parts: partsBeside(theme.properties) }); loadDraft("theme:" + id, themes); status.textContent = "Theme saved."; picker.focus();
   }
   function receive(m) {
     if (m?.type !== "importedTheme") return false;
@@ -289,5 +287,5 @@ const BoardTheme = (() => {
     return true;
   }
   const layer = () => (dialog.open && same() && draft.choice === (state.look?.palette || "editor") ? { el: dialog, close: () => dialog.close() } : null);
-  return { PALETTES, choices, kind, resolve, apply, openEditor, receive, validate, layer };
+  return { PALETTES, TOKENS, choices, kind, resolve, apply, openEditor, receive, validate, layer, drawnColors };
 })();

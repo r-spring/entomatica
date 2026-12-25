@@ -313,7 +313,6 @@ test('Wave 3 regressions: card.js, board.js, core.js, and attribution headers', 
   const boardDir = path.join(__dirname, '..', 'media', 'board');
   const cardSrc = fs.readFileSync(path.join(boardDir, 'card.js'), 'utf8');
   const boardSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board.js'), 'utf8');
-  const coreSrc = fs.readFileSync(path.join(boardDir, 'core.js'), 'utf8');
   const termSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'card-terminal.js'), 'utf8');
 
   assert.match(cardSrc, /onCarryOn: mayCarryOn\(t\) \? \(\) => openCarryOn\(/);
@@ -332,12 +331,6 @@ test('Wave 3 regressions: card.js, board.js, core.js, and attribution headers', 
   assert.match(termSrc, /link\.onload\s*=/);
   assert.match(termSrc, /card\.term\.options\.theme\s*=\s*next\.theme/);
   assert.match(termSrc, /stopSweep\(\)/);
-
-  const notBuiltMatch = /const NOT_BUILT = new Set\(\[([^\]]*)\]\)/.exec(coreSrc);
-  assert.ok(notBuiltMatch);
-  for (const built of ['cardTerminal', 'autoTitle', 'createPr', 'goalMode']) {
-    assert.ok(!notBuiltMatch[1].includes(`"${built}"`), `${built} should not be in NOT_BUILT`);
-  }
 
   for (const file of ['card.js', 'core.js', 'bar.js', 'shell.js']) {
     const head = fs.readFileSync(path.join(boardDir, file), 'utf8').slice(0, 1200);

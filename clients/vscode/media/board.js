@@ -54,7 +54,9 @@ function drawBlank() {
 
 function render() {
   if (hostFrame !== undefined) { cancelAnimationFrame(hostFrame); hostFrame = undefined; }
-  BoardTheme.apply(state.look); syncRenderIndexes(); syncNewer(); paintHorizon();
+  BoardTheme.apply(state.look); applyParts();
+  if (lastWidth) lastMode = lastWidth < narrowBelow() ? "narrow" : "wide";
+  syncRenderIndexes(); syncNewer(); paintHorizon();
   if (state.mode !== "board") {
     const notice = [state.mode, state.error, state.folder, state.entomaticalTasks || 0].join("\n");
     if (notice !== blankFor) { unmountLook(); document.body.classList.remove("ws-active"); boardRoot.dataset.look = "blank"; boardRoot.dataset.mode = currentMode(); drawBlank(); blankFor = notice; }
@@ -80,18 +82,19 @@ copyOnSelect.onRelease(() => { if (renderHeld) { renderHeld = false; queueRender
 function takePrefs(prefs) {
   state = { ...state, prefs: prefs && typeof prefs === "object" ? prefs : {} };
   const order = BoardOrder.take(boardPref("order", {})); if (JSON.stringify(order) !== JSON.stringify(boardUi.order)) boardUi.order = order;
-  takeCardSize(boardPref("card-size", "")); boardUi.cardParts = takeCardParts(boardPref("card-parts", {}));
+  takeBoardParts();
   const lists = {}; for (const k of Object.keys(state.prefs)) if (k.startsWith("ui.ws.")) { const v = boardPref(k.slice(3)); if (v && typeof v === "object") lists[k.slice(6)] = v; }
   Entomatica.loadLists(lists); startWhereLeft();
 }
 function takeLook(look) {
-  state = { ...state, look: look && typeof look === "object" && !Array.isArray(look) ? look : {} }; eaTakeOwnLook();
+  state = { ...state, look: look && typeof look === "object" && !Array.isArray(look) ? look : {} };
+  lookArrived = true; eaTakeOwnLook(); takeBoardParts();
   const recipes = state.look.workspaces && typeof state.look.workspaces === "object" ? state.look.workspaces : {}, sig = JSON.stringify(recipes);
   if (sig === workspaceSig) return;
   workspaceSig = sig; Entomatica.loadProfiles(recipes); if (mounted && LOOK_IMPLS[mounted.look]?.workspace) unmountLook();
 }
 const HOST_ACTIONS = {
-  compose: () => openComposer(), search: () => openSearch(), appearance: () => BoardTheme.openEditor(), settings: () => eaShowControls(), accounts: () => toggleAccounts(true),
+  compose: () => openComposer(), search: () => openSearch(), appearance: () => BoardTheme.openEditor(), settings: (v) => openSettings(typeof v === "string" ? v : ""), accounts: () => toggleAccounts(true),
   profiles: (v) => typeof openProfileEditor === "function" && openProfileEditor(v),
   planSetup: (v) => typeof BoardPlanSetup === "object" && BoardPlanSetup.open?.(v),
   focus: () => { const open = boardUi.sel && firstShown('.card[data-task="' + cssEsc(boardUi.sel) + '"]'); if (open) { open.tabIndex = -1; open.focus(); } else openComposer(); },
@@ -140,7 +143,7 @@ const RENDER_MSG = {
   codexGoal: (m) => { state = { ...state, goals: { ...(state.goals || {}), [String(m.id)]: m.goal || null } }; },
 };
 const DIRECT_MSG = {
-  usageMeters: ifBoard(() => openMeters()), promptBuilt: ifBoard((m) => promptBuilt(m)),
+  vscodeSettings: (m) => takeEditorSettings(m.settings), promptBuilt: ifBoard((m) => promptBuilt(m)),
   attached: ifBoard((m) => (m.target && typeof attachPasted === "function" ? attachPasted(m.target, m.paths) : attachPaths(m.paths))),
   insertPrompt: ifBoard((m) => insertPrompt(m.prompt, m.title)), previousTask: ifBoard((m) => previousTaskAnswer(m.requestId, m.text)),
   longHorizonPreview: ifBoard((m) => previewHorizonCase(m)),
@@ -156,6 +159,7 @@ const DIRECT_MSG = {
   chatFailed: (m) => typeof cbRestoreFailed === "function" && cbRestoreFailed(m),
   planSetupOpen: (m) => typeof BoardPlanSetup === "object" && BoardPlanSetup.open?.(m),
   planPreviewResult: (m) => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPreview) BoardPlanSetup.setPreview(m.preview || null, m.error || null); },
+  planRunResult: (m) => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setResult) BoardPlanSetup.setResult(m); },
   planPresets: (m) => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPresets) BoardPlanSetup.setPresets(Array.isArray(m.presets) ? m.presets : []); },
 };
 for (const [types, fn] of [
@@ -181,11 +185,11 @@ window.addEventListener("message", (event) => {
   }
 });
 
-if (typeof ResizeObserver === "function") new ResizeObserver(() => { const w = boardRoot.clientWidth; if (!w) return; lastWidth = w; lastMode = w < NARROW_BELOW ? "narrow" : "wide"; if (boardRoot.dataset.mode && currentMode() !== boardRoot.dataset.mode) render(); else { placeFilters(); placeAccounts(); } }).observe(boardRoot);
+if (typeof ResizeObserver === "function") new ResizeObserver(() => { const w = boardRoot.clientWidth; if (!w) return; lastWidth = w; lastMode = w < narrowBelow() ? "narrow" : "wide"; if (boardRoot.dataset.mode && currentMode() !== boardRoot.dataset.mode) render(); else { placeFilters(); placeAccounts(); } }).observe(boardRoot);
 if (typeof MutationObserver === "function") { let drawnKind = BoardTheme.kind(); new MutationObserver(() => { const k = BoardTheme.kind(); if (k !== drawnKind) { drawnKind = k; render(); } }).observe(document.body, { attributes: true, attributeFilter: ["class"] }); }
 // accountsPop & notifPop click-away and Escape (guarded by if (e.defaultPrevented) return; in bar.js)
 // are unified through openLayers() + click-away.js; duplicate document listeners removed.
-const clickAway = BoardClickAway.create({ layers: openLayers, menuOpen: () => !!openMenuEl || !refineWith.hidden, focused: () => document.activeElement });
+const clickAway = BoardClickAway.create({ layers: () => (partOn("keys.clickAway") ? openLayers() : []), menuOpen: () => !!openMenuEl || !refineWith.hidden, focused: () => document.activeElement });
 window.addEventListener("pointerdown", clickAway.down, true);
 window.addEventListener("click", clickAway.click, true);
 

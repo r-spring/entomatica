@@ -1,8 +1,8 @@
 // Entomatica board page, sign-ins: Accounts popover, usage meters, limits, headroom & Daily usage.
 // Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
 // GNU GPL version 3): media/board/accounts.js, media/usage.js & media/board.js.
-const USAGE_WARM = 75, USAGE_HOT = 85, USAGE_STALE = 1_800_000, LIMIT_KEPT = 604_800_000;
-const usageOn = () => Array.isArray(state.usage), usageLevel = (p) => (p >= USAGE_HOT ? "lv-hot" : p >= USAGE_WARM ? "lv-warm" : "lv-ok");
+const USAGE_STALE = 1_800_000, LIMIT_KEPT = 604_800_000;
+const usageOn = () => Array.isArray(state.usage), usageLevel = (p) => (p >= (partValue("acct.hot") || 85) ? "lv-hot" : p >= (partValue("acct.warm") || 75) ? "lv-warm" : "lv-ok");
 const usageMs = (s) => (typeof s === "number" && Number.isFinite(s) && s > 0 ? s * 1000 : 0);
 const isOwnSignIn = (r) => !!r && r.default === true;
 const signInName = (r) => (isOwnSignIn(r) ? "This computer’s sign-in" : (Array.isArray(r.accounts) && r.accounts.length ? r.accounts.join(", ") : "Account"));
@@ -68,7 +68,7 @@ function stripEntry(provider, now = Date.now()) {
   const scored = able.map((r, idx) => { const read = signInReadings(r, now); return { r, idx, lim: signInLimit(r, now), read, wide: most(read.filter((x) => !x.scoped && x.pct !== undefined).map((x) => x.pct)), scoped: most(read.filter((x) => x.scoped && x.shown && x.pct !== undefined).map((x) => x.pct)) }; })
     .sort((a, b) => (!!a.lim - !!b.lim) || (a.wide < 0 ? 101 : a.wide) - (b.wide < 0 ? 101 : b.wide) || a.scoped - b.scoped || a.idx - b.idx);
   const best = scored[0], capped = scored.every((s) => s.lim), shown = best.read.filter((x) => x.shown), known = shown.filter((x) => x.pct !== undefined);
-  const keep = new Set([...known].sort((a, b) => b.pct - a.pct).slice(0, 4)), bars = known.filter((x) => keep.has(x)).map((x) => ({ word: x.word, label: x.label, pct: x.pct }));
+  const keep = new Set([...known].sort((a, b) => b.pct - a.pct).slice(0, partValue("strip.barsMost") || 4)), bars = known.filter((x) => keep.has(x)).map((x) => ({ word: x.word, label: x.label, pct: x.pct }));
   const who = signInWho(best.r), head = able.length > 1 ? `${able.length} ${name} sign-ins; most room on ${who}.` : `${name} on ${who}.`;
   const detail = shown.map((x) => `${x.word} ${x.pct !== undefined ? `${x.pct}%` : "not read"}${x.resets ? `, resets ${limitTime(x.resets, now)}` : ""}${x.runsOut ? `, ${runsOutText(x, now)}` : ""}`).join(" · ");
   const first = scored.map((s) => s.lim?.until).filter(Boolean).sort((a, b) => a - b)[0];
@@ -112,12 +112,12 @@ function paintSignInHints(provider, name, headroom, note, swapped = "") {
 const signInHintEls = () => [el("p", { cls: "cmp-headroom", hidden: true, attr: { "aria-live": "polite" } }), el("p", { cls: "cmp-limit-note warn", hidden: true, role: "status" })];
 
 const signInOpen = new Set(), dailySignIns = new Set();
-const signInRefresh = iconButton("Refresh", "refresh", () => send("accountSync"));
+const signInRefresh = asPart("acct.refresh", iconButton("Refresh", "refresh", () => send("accountSync")));
 signInRefresh.title = "Ask each sign-in’s own program who is signed in and how much is used. No prompt is sent and no model is called."; signInRefresh.dataset.focusKey = "ac-refresh";
 let signInAge = el("span", { cls: "age", hidden: true }), dailyAsked = false, dailyBusy = false, dailyKey = "", metersOpen = false, signInsKey = "";
 const signInTabs = el("div", { cls: "ac-tabs", ariaLabel: "Show one provider’s sign-ins", attr: { role: "tablist" }, hidden: true }), signInList = el("div", { cls: "ac-list" });
-const signInAdd = el("select", { ariaLabel: "Add account", title: "Add an account. Its own program’s sign-in opens in a terminal.", data: { focusKey: "ac-add" }, onchange() { const p = signInAdd.value; signInAdd.value = ""; if (PROVIDER_NAMES[p]) send("accountAdd", { provider: p }); } },
-  el("option", { value: "", text: "Add account" }), AGENT_PROVIDERS.map(([value, text]) => el("option", { value, text, title: value === "antigravity" ? "Antigravity keeps one Google sign-in for this computer, so this signs it in." : "" })));
+const signInAdd = asPart("acct.add", el("select", { ariaLabel: "Add account", title: "Add an account. Its own program’s sign-in opens in a terminal.", data: { focusKey: "ac-add" }, onchange() { const p = signInAdd.value; signInAdd.value = ""; if (PROVIDER_NAMES[p]) send("accountAdd", { provider: p }); } },
+  el("option", { value: "", text: "Add account" }), AGENT_PROVIDERS.map(([value, text]) => el("option", { value, text, title: value === "antigravity" ? "Antigravity keeps one Google sign-in for this computer, so this signs it in." : "" }))));
 
 const dailyRefresh = button("Refresh", () => askDaily(), "Read the days again from what this computer kept. No provider is asked.", "b-sec", "refresh"); dailyRefresh.dataset.focusKey = "ac-daily-refresh";
 const dailyBody = el("div", { cls: "ac-daily-b" });
@@ -153,7 +153,7 @@ function paintDaily() { dailyBox.hidden = !scheduling(); if (dailyBox.hidden) re
 const takeDaily = (m) => { dailyBusy = false; state = { ...state, daily: m.daily && typeof m.daily === "object" ? m.daily : null, dailyError: typeof m.error === "string" ? m.error : "" }; };
 
 const metersBox = el("div", { cls: "ac-meters", hidden: true, ariaLabel: "Usage meters to show", attr: { role: "group" } });
-const metersButton = button("Meters", () => { metersOpen = !metersOpen; paintSignIns(); }, "Choose which usage meters are shown, for each provider.", "b-ghost"); metersButton.dataset.focusKey = "ac-meters";
+const metersButton = asPart("acct.meters", button("Meters", () => { metersOpen = !metersOpen; paintSignIns(); }, "Choose which usage meters are shown, for each provider.", "b-ghost")); metersButton.dataset.focusKey = "ac-meters";
 const openMeters = (provider = "") => { metersOpen = true; setUi({ accounts: true, accountsProvider: provider, filtersOpen: false }); };
 function paintMeters(rows, filter) {
   metersButton.setAttribute("aria-expanded", String(metersOpen)); metersBox.hidden = !metersOpen; if (!metersOpen) return;
@@ -222,7 +222,7 @@ function paintSignIns() {
   if (String(newest || "") !== (signInAge.dataset.age || "")) { const age = newest ? ageSpan(newest, "full") : el("span", { cls: "age", hidden: true }); signInAge.replaceWith(age); signInAge = age; }
   paintDaily(); if (!boardUi.accounts) return;
   const filter = boardUi.accountsProvider || "", rows = shownSignIns(), live = runningNow();
-  const key = stateHash([state.usage, state.limits, state.accounts, busy, filter, [...signInOpen], Math.floor(now / 60_000), rows.length, live.map(runSig), modelsRev, metersOpen, state.look?.meters]);
+  const key = stateHash([state.usage, state.limits, state.accounts, busy, filter, [...signInOpen], Math.floor(now / 60_000), rows.length, live.map(runSig), modelsRev, metersOpen, state.look?.meters, partsSig()]);
   if (key === signInsKey) return;
   signInsKey = key;
   const focusKey = signInsBox.contains(document.activeElement) ? document.activeElement.dataset.focusKey : undefined;

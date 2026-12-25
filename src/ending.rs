@@ -15,7 +15,7 @@ fn patience(end: End) -> Duration {
     match (cfg!(windows), end) { (true, End::Closed) => Duration::from_secs(1), (true, _) => Duration::ZERO, (false, _) => Duration::from_secs(2) }
 }
 
-pub(crate) fn wait(db: &Board, claim: &Claim, child: &mut Child, terminal: bool) -> io::Result<(Option<i32>, End)> {
+pub(crate) fn wait(db: &Board, claim: &Claim, child: &mut Child, terminal: bool, mut each: impl FnMut(&Board)) -> io::Result<(Option<i32>, End)> {
     let mut looked: Option<Instant> = None;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -31,6 +31,7 @@ pub(crate) fn wait(db: &Board, claim: &Claim, child: &mut Child, terminal: bool)
             if db.stop_asked(claim.id, claim.attempt).unwrap_or(false) {
                 return Ok((program::end_patiently(child, patience(End::Asked)), End::Asked));
             }
+            each(db);
         }
         thread::sleep(TICK);
     }

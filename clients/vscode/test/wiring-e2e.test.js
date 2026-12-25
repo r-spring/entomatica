@@ -396,7 +396,7 @@ test('Run a plan, Capability profiles and Grok panel entries are wired', () => {
   assert.match(card, /provider === "grok" && grokPanels\(\)\) return \[\["panel", "Opens in Grok’s panel"\]\]/);
   assert.match(card, /send\("grokConnect"\)/);
   assert.match(card, /state\.grokPanel/);
-  assert.match(source('media/board/bar.js'), /button\("Capability profiles\\u2026", then\(\(\) => openProfileEditor\(\)\)/);
+  assert.match(source('media/board/settings.js'), /button\("Capability profiles…", thenClose\(\(\) => openProfileEditor\(\)\)/);
   const pkg = JSON.parse(source('package.json'));
   for (const name of ['entomatica.connectGrokPanel', 'entomatica.disconnectGrokPanel']) {
     assert.ok(pkg.contributes.menus.commandPalette.some((m) => m.command === name), `${name} in the palette`);

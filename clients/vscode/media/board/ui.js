@@ -108,6 +108,11 @@ function chipEl(textOrProps, kind, title) {
   if (chip.textContent === "Bypass") { chip.classList.add("bypass"); chip.prepend(icon("shield")); }
   return chip;
 }
+const keepChip = (chip) => { if (chip) chip.dataset.keep = "1"; return chip; };
+function capChips(chips, most) {
+  let room = most - chips.filter((c) => c.dataset.keep).length;
+  return chips.filter((c) => c.dataset.keep || room-- > 0);
+}
 const titledChips = (chips) => chips.map((c) => { if (!c.title) c.title = c.textContent; return c; });
 const countBadge = (n) => el("span", { cls: "count", text: String(n) });
 function uiScale() { const s = parseFloat(document.body.style.getPropertyValue("--ui-scale")); return Number.isFinite(s) && s > 0 ? s : 1; }
@@ -130,6 +135,8 @@ const paintAges = (root) => { for (const s of root.querySelectorAll("[data-age]"
 function dress(b, kind, iconName) { b.classList.add("b", kind); if (iconName) b.prepend(icon(iconName)); return b; }
 const iconButton = (label, iconName, onclick) => el("button", { type: "button", cls: "b b-ghost b-ico", ariaLabel: label, title: label, onclick }, icon(iconName));
 const actionRow = (main, rest, stop, more) => el("div", { cls: "acts" }, main, rest, el("span", { cls: "sp" }), el("span", { cls: "acts-end" }, stop, more));
+const stopInRow = (t) => columnOf(t) === "review";
+const leadButton = (main) => main.find((b) => b.classList.contains("b-pri")) || main[0];
 
 function newTaskBtn(kind = "b-pri") {
   const b = dress(button("New task", () => openComposer(), "Open the New task form to create and start (or queue) a task (shortcut: N)."), kind);
@@ -244,7 +251,7 @@ function summaryTile(m, { tree = null } = {}) {
     el("div", { cls: "t-h" }, el("h3", {}, summaryTitle(m)), ageSpan(m.age, "short")),
     summaryLine(m, false), saidEl(m.t), BoardAgents.strip(m.t), deliveryWarning(m.t),
     el("div", { cls: "t-m" }, treeRootBadge(tree), agentTag(m.t, "short"), titledChips(m.chips)),
-    actionRow(eaCardButtons(m), [], m.stop, m.more)), tree);
+    actionRow(eaCardButtons(m), [], stopInRow(m.t) ? null : m.stop, m.more)), tree);
 }
 function summaryRow(m, { narrow = false, kid = false, tree = null } = {}) {
   const isKid = kid || (tree?.depth > 0);
@@ -260,11 +267,11 @@ function summaryCells(m, { kid = false, tree = null } = {}) {
   const isKid = kid || (tree?.depth > 0);
   return applyTreeAttrs(summaryRoot("tr", isKid ? "r kid" : "r", m,
     el("td", { cls: "c-st" }, statusPill(m.status)),
-    el("td", { cls: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, summaryTitle(m), eaPeekButton(m, true), treeRootBadge(tree), isKid ? null : titledChips(m.chips.slice(0, 2))), BoardAgents.strip(m.t)),
+    el("td", { cls: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, summaryTitle(m), eaPeekButton(m, true), treeRootBadge(tree), isKid ? null : titledChips(capChips(m.chips, 2))), BoardAgents.strip(m.t)),
     el("td", { cls: "c-agent" }, isKid ? null : agentTag(m.t, "short")),
     el("td", { cls: "c-now" }, summaryLine(m, true)),
     el("td", { cls: "c-age" }, ageSpan(m.age, "short")),
-    el("td", { cls: "c-act" }, isKid ? m.stop : actionRow(m.main.slice(0, 1), [], m.stop, m.more))), tree);
+    el("td", { cls: "c-act" }, isKid ? m.stop : actionRow([leadButton(m.main)], [], m.stop, m.more))), tree);
 }
 
 function withToggle(node, set, id) { node.open = set.has(id); node.ontoggle = () => set[node.open ? "add" : "delete"](id); return node; }
@@ -565,8 +572,8 @@ function createAgentFields(opts = {}) {
 globalThis.EntomaticaUi = {
   ICON_MARKUP, ICONS, ICON_NS, icon, STATUS_ORDER, STATUS_INFO, STATUS_TIPS, statusIcon, statusPill, columnOf, turnEnded,
   AGENT_PROVIDERS, PROVIDER_NAMES, providerLabel, providerKey, sessionShort, EFFORT_NAMES, modelName, agentModel, agentLegend, agentTag,
-  chipEl, titledChips, countBadge, uiScale, shortAge, ageText, ageSpan, paintAges,
-  dress, iconButton, actionRow, newTaskBtn, emptyState, groupHead, filterChips, syncFilterChips,
+  chipEl, keepChip, capChips, titledChips, countBadge, uiScale, shortAge, ageText, ageSpan, paintAges,
+  dress, iconButton, actionRow, stopInRow, leadButton, newTaskBtn, emptyState, groupHead, filterChips, syncFilterChips,
   summaryRoot, summaryTitle, liveAgo, paintLive, statusLineEl, saidRepeats, saidEl, summaryLine,
   TREE_TONE_COUNT, TREE_MAX_DEPTH, treeGutter, treeOrigin, treeRootBadge, applyTreeAttrs,
   summaryTile, summaryRow, summaryCells, withToggle, syncEmptyArchive, syncDoneToggle,

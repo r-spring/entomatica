@@ -25,7 +25,6 @@
     review: 'review', ready: 'review', failed: 'failed', error: 'failed', errored: 'failed',
     done: 'done', complete: 'done', completed: 'done',
   };
-  const CUE_TITLES = { hot: 'Context usage is hot (85%+)', warm: 'Context usage is warm (65%+)', normal: 'Context usage is normal' };
 
   const resolveDoc = (o) => (o && o.doc) || (typeof document !== 'undefined' ? document : null);
   const cleanStr = (v) => (v == null ? '' : String(v).trim());
@@ -112,6 +111,8 @@
         attr: { type: 'button', 'data-action': 'carry-on', title: CARRY_ON_TIP },
         on: { click: (e) => { e?.stopPropagation?.(); o.onCarryOn(); } },
       }) : null;
+    const cueTitle = tier === 'hot' ? `Context usage is hot (${numOr(o.hotAt, 85)}%+)`
+      : tier === 'warm' ? `Context usage is warm (${numOr(o.warmAt, 65)}%+)` : 'Context usage is normal';
     return makeEl('div', { doc, cls: 'cb-context-warmth', attr: { 'data-tier': tier } },
       makeEl('div', { doc, cls: `cb-cw-ctx ctx-${tier}`, attr: { 'data-tier': tier } },
         pct !== null ? makeEl('meter', {
@@ -119,7 +120,7 @@
           attr: { min: '0', max: '100', low: String(numOr(o.warmAt, 65)), high: String(numOr(o.hotAt, 85)), optimum: '30', value: String(pct), 'aria-label': `Context usage ${pctText}`, title: displayLabel },
         }) : null,
         makeEl('span', { doc, cls: 'cb-cw-label', text: displayLabel }),
-        makeEl('span', { doc, cls: `cb-cw-cue ${tier}`, text: tier, attr: { 'data-tier': tier, title: CUE_TITLES[tier] } }),
+        makeEl('span', { doc, cls: `cb-cw-cue ${tier}`, text: tier, attr: { 'data-tier': tier, title: cueTitle } }),
         carryBtn));
   }
 

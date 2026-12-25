@@ -6,7 +6,7 @@ use anyhow::{ensure, Result};
 use std::io::{self, IsTerminal, Read, Write};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const LEAVE: u8 = 0x1d; // Ctrl+] leaves a session running
 const LEAVE_WIN32: &[u8] = b"\x1b[221;27;29;1;";
@@ -158,6 +158,22 @@ pub fn type_in(db: &Board, id: u32, text: &str, keys: &[String], enter: bool) ->
     ensure!(!text.is_empty() || !keys.is_empty() || enter, "Nothing to type. Use --text, --key or --enter");
     for name in keys { wire::key(name)?; }
     ask(db, id, Request { text: text.to_owned(), keys: keys.to_vec(), enter, ..req("type") })?;
+    Ok(())
+}
+
+/// Give a session in Claude Code's panel a line, as the user's next prompt. There is no terminal to
+/// type into: the line is left in the board, where the process that owns the session looks every
+/// half second. One it has not taken after five is taken back, so that nothing goes in later on.
+pub fn type_in_panel(db: &mut Board, id: u32, text: &str) -> Result<()> {
+    db.leave_line(id, text)?;
+    let until = Instant::now() + Duration::from_secs(5);
+    while db.fact(id, "line.left")?.is_some() {
+        if Instant::now() >= until {
+            ensure!(!db.take_line_back(id)?, "Task #{id}'s session did not take the line, and nothing was sent");
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
     Ok(())
 }
 

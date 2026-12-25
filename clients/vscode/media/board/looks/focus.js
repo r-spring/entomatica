@@ -44,6 +44,7 @@ function updateFocusBody(model, mode, slots) {
     if ((key !== "done" || boardUi.doneOpen) && rest.length) { syncSummaryList(rec.ul, model, rest, { narrow: true }); second.push(rec.ul); }
   }
   if (mode === "narrow") syncChildren(slots.body, [...first, ...second]);
+  else if (!partOn("focus.side")) syncChildren(slots.body, first);
   else { syncChildren(f.firstCol, first); syncChildren(f.secondCol, second); syncChildren(slots.body, [f.grid]); }
 }
 

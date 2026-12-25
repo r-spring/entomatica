@@ -17,6 +17,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 struct Adopted { db: Board, claim: Claim, task: Task, cwd: PathBuf, prompt: Option<String> }
@@ -177,6 +178,34 @@ fn arguments_with(args: &[OsString], adopted: &Adopted, settings_path: PathBuf, 
     Ok(out)
 }
 
+fn prompt_line(prompt: &str) -> Vec<u8> {
+    let mut b = json!({"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":prompt}}).to_string().into_bytes();
+    b.push(b'\n');
+    b
+}
+
+struct Input<W> { to: W, first: Option<Vec<u8>>, whole: bool }
+impl<W: Write> Input<W> {
+    fn forward(&mut self, mut chunk: &[u8]) -> io::Result<()> {
+        if let Some(at) = self.first.as_ref().and_then(|_| chunk.iter().position(|&b| b == b'\n')) {
+            let (head, rest) = chunk.split_at(at + 1);
+            self.to.write_all(head)?;
+            if let Some(p) = self.first.take() { self.to.write_all(&p)?; }
+            self.whole = true;
+            chunk = rest;
+        }
+        if let Some(&last) = chunk.last() { self.to.write_all(chunk)?; self.whole = last == b'\n'; }
+        self.to.flush()
+    }
+    fn give(&mut self, left: impl FnOnce() -> Option<String>) -> io::Result<()> {
+        if let Some(text) = self.whole.then(left).flatten() {
+            self.to.write_all(&prompt_line(&text))?;
+            self.to.flush()?;
+        }
+        Ok(())
+    }
+}
+
 fn adopted_run(real: &OsStr, args: &[OsString], adopted: Adopted) -> Result<ExitCode> {
     let started = (|| -> Result<Child> {
         let (set, unset) = provider::environment(&adopted.db, &adopted.task)?;
@@ -194,30 +223,29 @@ fn adopted_run(real: &OsStr, args: &[OsString], adopted: Adopted) -> Result<Exit
     end_together(&child);
     if let Err(e) = adopted.db.running(&adopted.claim, child.id(), true) { eprintln!("entomatica-claude: could not record the process. {e:#}"); }
     if let Err(e) = adopted.db.listens(&adopted.claim, "claude") { eprintln!("entomatica-claude: the board cannot be told that this conversation takes a stop. {e:#}"); }
-    let Some(mut to) = child.stdin.take() else {
+    if let Err(e) = adopted.db.takes_lines(&adopted.claim) { eprintln!("entomatica-claude: the board cannot be told that this conversation takes a line. {e:#}"); }
+    let Some(to) = child.stdin.take() else {
         let st = wait(child);
         let _ = adopted.db.finished(&adopted.claim, st);
         return Ok(code(st));
     };
-    let mut first = adopted.prompt.as_ref().map(|p| {
-        let mut b = json!({"type":"user","origin":{"kind":"human"},"message":{"role":"user","content":p}}).to_string().into_bytes();
-        b.push(b'\n');
-        b
-    });
+    let input = Arc::new(Mutex::new(Some(Input { to, first: adopted.prompt.as_deref().map(prompt_line), whole: false })));
+    let editors = Arc::clone(&input);
     thread::spawn(move || {
         let (mut from, mut buf) = (io::stdin().lock(), [0u8; 16384]);
         while let Ok(n @ 1..) = from.read(&mut buf) {
-            let mut chunk = &buf[..n];
-            if let Some(at) = first.as_ref().and_then(|_| chunk.iter().position(|&b| b == b'\n')) {
-                let (head, rest) = chunk.split_at(at + 1);
-                if to.write_all(head).is_err() || first.take().is_some_and(|m| to.write_all(&m).is_err()) { break; }
-                chunk = rest;
-            }
-            if to.write_all(chunk).is_err() || to.flush().is_err() { break; }
+            let mut guard = editors.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.as_mut().is_none_or(|i| i.forward(&buf[..n]).is_err()) { break; }
         }
+        *editors.lock().unwrap_or_else(PoisonError::into_inner) = None;
     });
     let Adopted { mut db, claim, .. } = adopted;
-    let (status, end) = ending::wait(&db, &claim, &mut child, false).unwrap_or_else(|_| (wait(child), ending::End::Exited));
+    let give = |db: &Board| {
+        if let Ok(mut guard) = input.try_lock() {
+            if let Some(i) = guard.as_mut() { let _ = i.give(|| db.line_left(claim.id, claim.attempt).ok().flatten()); }
+        }
+    };
+    let (status, end) = ending::wait(&db, &claim, &mut child, false, give).unwrap_or_else(|_| (wait(child), ending::End::Exited));
     let recorded = if end == ending::End::Asked {
         let _ = db.stepped(claim.id, claim.attempt, &Step { text: ending::STOPPED.to_owned(), fold: None });
         db.ended(&claim, status, Some("stopped: you asked with entomatica stop"))

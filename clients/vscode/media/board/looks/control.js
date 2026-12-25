@@ -73,7 +73,7 @@
 
   const dockable = (tile) => tile.classList.contains("cd-card") && renderTasksById.get(tile.dataset.id)?.state === "queued";
   function dockTargets(tile) {
-    if (!dockable(tile)) return null;
+    if (!dockable(tile) || !partOn("control.dockDrop")) return null;
     const docks = [...boardRoot.querySelectorAll(".cd-dock")], id = tile.dataset.id;
     docks.forEach((d) => d.classList.add("drag-target"));
     const over = (x, y) => { const hit = document.elementFromPoint(x, y)?.closest?.(".cd-dock") || null; docks.forEach((d) => d.classList.toggle("drag-over", d === hit)); return hit; };
@@ -171,12 +171,12 @@
         sp("cd-drop-hint", `Drop to assign to ${name}`))),
       dv("cd-fleet-ctl", null,
         bt("task-btn", { data: { focusKey: "new" }, title: "Open the New task form to create and start (or queue) a task (shortcut: N).", onclick: () => openComposer() }, icon("plus"), "Task"),
-        bt("b b-sec", { title: `${state.occupied} of ${state.limit} tasks are running right now. Click to change how many tasks may run at once.`, onclick: () => send("limit") }, `${state.occupied}/${state.limit} slots`),
-        bt("b b-sec", { data: { accountsToggle: "1" }, title: "Show all logged-in provider accounts, remaining usage limits, and tasks running on each.", onclick: () => toggleAccounts(!boardUi.accounts, "") }, "Accounts")));
+        asPart("strip.slots", bt("b b-sec", { title: `${state.occupied} of ${state.limit} tasks are running right now. Click to change how many tasks may run at once.`, onclick: () => send("limit") }, `${state.occupied}/${state.limit} slots`)),
+        asPart("strip.accounts", bt("b b-sec", { data: { accountsToggle: "1" }, title: "Show all logged-in provider accounts, remaining usage limits, and tasks running on each.", onclick: () => toggleAccounts(!boardUi.accounts, "") }, "Accounts"))));
   }
 
   function renderDecisions(slots, model) {
-    const urgent = decisionCards(model.tasks), shown = urgent.slice(0, 3), sig = urgent.length ? `${urgent.length}|${shown.map((t) => summarySig(t)).join(";")}` : "";
+    const urgent = decisionCards(model.tasks), shown = urgent.slice(0, partValue("control.decisionsMost") || 3), sig = urgent.length ? `${urgent.length}|${shown.map((t) => summarySig(t)).join(";")}` : "";
     slots.decisions.hidden = !urgent.length;
     if (slots.decSig === sig) return;
     slots.decSig = sig;
@@ -195,7 +195,9 @@
       }));
   }
 
-  const peekOf = (t, main) => ({ t, id: t.id, status: columnOf(t), title: t.title, main });
+  const peekOf = (t, main, stop = null) => ({ t, id: t.id, status: columnOf(t), title: t.title, main, stop });
+  const actsRow = (t, main, stop) => dv("cd-acts", null, eaCardButtons(peekOf(t, main, stop)), sp("cd-acts-end", null, moreButton(t), stopInRow(t) ? null : stop));
+  const accountMark = (t) => (t.account ? asPart("card.account", sp("", t.account)) : null);
   function cardOrPodEl(t, kids = []) {
     const isPod = kids.length > 0, st = columnOf(t), key = providerKey(t), perm = permPosture(t.permission);
     const line = statusLine(t), { main, stop } = cardActions(t, false), col = isPod && collapsedPods.has(t.id);
@@ -211,15 +213,14 @@
         bt("cd-kid-btn", { title: `Subtask #${k.n}: ${k.title}`, data: { open: "1", id: k.id, focusKey: `tt:${k.id}` } },
           statusIcon(kst), sp("cd-dot"), effortMeterEl(k.effort, kkey), sp("cd-id", `#${k.n}`), sp("cd-kid-title", k.title), sp("cd-kid-meta", modelName(k) || providerLabel(k))),
         noticeChips(k), kperm === "bypass" ? el("span", { cls: "cd-perm bypass", title: "Bypass permissions: skips all approval prompts." }, icon("shield")) : null,
-        eaPeekButton(peekOf(k, kacts.main), true), kacts.main.slice(0, 1), moreButton(k)), BoardAgents.strip(k)];
+        eaPeekButton(peekOf(k, kacts.main), true), leadButton(kacts.main), moreButton(k)), BoardAgents.strip(k)];
     })) : null;
     return el("article", { cls: `${isPod ? "cd-pod" : "cd-card"} ${stCls(st, isPod ? "running" : "queued")}${boardUi.sel === t.id ? " on" : ""}`, data: { id: t.id, status: st, provider: key, perm, ...(!isPod ? { queued: t.state === "queued" ? "1" : "" } : {}) } },
       dv("cd-head", null, statusIcon(st), sp("cd-id", `#${t.n}`), bt("tt", { text: t.title, title: t.title, data: { open: "1", id: t.id, focusKey: `tt:${t.id}` } }), ageSpan(t.updatedAt, "short")),
       dv("cd-meta", null, sp("cd-agent", null, sp("cd-dot"), providerLabel(t), modelName(t) ? ` · ${modelName(t)}` : ""), effortMeterEl(t.effort, key), permBadgeEl(t.permission, t.provider),
-        t.account ? sp("", t.account) : null, !isPod && t.isolated ? el("span", { text: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." }) : null, noticeChips(t)),
+        accountMark(t), !isPod && t.isolated ? asPart("card.worktree", el("span", { text: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." })) : null, noticeChips(t)),
       line.text && !saidRepeats(t, line) ? el("p", { cls: `cd-line ${line.kind || ""}`, text: line.text, title: line.title || line.text }) : null,
-      saidEl(t), BoardAgents.strip(t), podBar,
-      dv("cd-acts", null, eaCardButtons(peekOf(t, main)), sp("cd-acts-end", null, moreButton(t), stop)), kidsBox);
+      saidEl(t), BoardAgents.strip(t), podBar, actsRow(t, main, stop), kidsBox);
   }
 
   const COL_DEFS = [
@@ -244,8 +245,10 @@
     }
     if (!model.tasks.length) { syncChildren(slots.body, [b.emptyEl || (b.emptyEl = emptyState())]); return; }
     if (model.none) { syncChildren(slots.body, [b.noneEl || (b.noneEl = el("p", { cls: "none", text: "No cards match." }))]); return; }
+    const pods = partOn("control.pods") ? buildPods(inOrder(model)) : inOrder(model).map((root) => ({ root, kids: [] }));
     const buckets = { active: [], review: [], queued: [], done: [] };
-    for (const p of buildPods(inOrder(model))) buckets[podColumn(p)].push(p);
+    for (const p of pods) buckets[podColumn(p)].push(p);
+    setText(b.cols.queued.emptyEl, partOn("control.docks") && partOn("control.dockDrop") ? "Queue empty. Drag any queued card onto a provider dock above to route it." : "Queue empty.");
     for (const [key] of COL_DEFS) {
       const col = b.cols[key], items = buckets[key];
       setText(col.badge, String(items.length));

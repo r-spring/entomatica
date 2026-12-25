@@ -13,7 +13,7 @@ use crate::hooks::{self, Told};
 use crate::panel::{
     adopt_task, emit, emit_ready, finalize_end, forward, opened_timeout, relay_prompt,
     request_id_key, spawn_panel_readers, stdout_out, validate_ticket, Heard, Out, PanelDriver,
-    PanelEnd, RelayOwner, ANSWERED,
+    PanelEnd, RelayOwner, ANSWERED, EVERY,
 };
 use crate::session::checkout;
 use crate::{home, models, provider, relay, wire};
@@ -363,7 +363,18 @@ fn begin(owner: &mut Owner<'_>, opening: &Opening, sent: &mut bool) -> std::resu
             Err(Err(e)) => return Err(e),
         }
     }
-    Ok(owner.run_loop())
+    let mut waits = opening.prompt.is_none() && !task.session.is_empty();
+    loop {
+        if waits && owner.seen {
+            waits = false;
+            owner.record(&Told {
+                reopened: true,
+                note: json!({ "event": "PanelState", "state": "idle", "panel": true }).to_string(),
+                ..Told::default()
+            });
+        }
+        if let Some(end) = owner.step(EVERY) { return Ok(end); }
+    }
 }
 
 #[cfg(test)]
@@ -443,6 +454,31 @@ mod tests {
         assert_eq!((&ended["state"], session.as_str()), (&json!("review"), "thread-1"), "{ended}");
         let (ended, session) = owned("", |far| { far.begin(); let _ = far.tell.send(Heard::Window(None)); });
         assert_eq!((&ended["state"], session.as_str()), (&json!("review"), ""), "{ended}");
+    }
+
+    #[test]
+    fn a_conversation_opened_again_waits_for_the_user_once_its_panel_has_it() {
+        attempt("", |db, claim, mut opening, to, far, heard| {
+            let (id, project) = (claim.id, db.project.clone());
+            db.set_session(id, "thread-1").unwrap();
+            opening.task = db.task(id).unwrap();
+            let playing = thread::spawn(move || {
+                let mut board = Board::open(&project).unwrap();
+                let mut told = |test: &dyn Fn(&Task) -> bool| {
+                    let until = Instant::now() + WAIT;
+                    while !test(&board.task(id).unwrap()) && Instant::now() < until { thread::sleep(Duration::from_millis(20)); }
+                    board.task(id).unwrap().attention
+                };
+                far.relay(json!({ "relay": { "ready": true } }));
+                let before = told(&|t| t.state == "running");
+                far.relay(json!({ "extension": { "method": "thread/resume", "thread": "thread-1" } }));
+                let after = told(&|t| !t.attention.is_empty());
+                let _ = far.tell.send(Heard::Window(None));
+                (before, after)
+            });
+            own(db, claim, &opening, to, stdout_out(), heard).unwrap();
+            assert_eq!(playing.join().unwrap(), (String::new(), "idle".to_owned()));
+        });
     }
 
     #[test]

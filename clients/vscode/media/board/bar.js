@@ -1,8 +1,8 @@
-// Entomatica board page: top bar (back, counts, search, controls, appearance), Controls dialog,
+// Entomatica board page: top bar (back, counts, search, Settings, appearance), settings controls,
 // peeking, navigation history, and card keyboard shortcuts.
 // Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
 // GNU GPL version 3 by its LICENSE file): media/board/entomatica.js.
-// Changed: shared look in Controls, dialogBox + createAgentFields(lastUsed) with close disposal.
+// Changed: shared look in Settings (settings.js), createAgentFields(lastUsed) with close disposal.
 const eaSaved = savedDrafts.boardUi?.edition || {}, ea = { history: [], laneFocus: new Map(), undo: null, created: "" };
 document.body.classList.add("entomatica");
 const eaPreferences = () => ({ workspaces: Entomatica.preferences() });
@@ -20,18 +20,18 @@ const eaPalette = el("select", { ariaLabel: "Appearance", title: "Appearance", o
 } } });
 const eaBack = button("Back", eaReturn, "Return to the card or view you were looking at before.", "b-sec", "left");
 const eaUndo = button("Undo clear", () => { if (!ea.undo) return; const { workspace, ...patch } = ea.undo; ea.undo = null; Entomatica.restore(workspace); searchInput.value = patch.query; setUi(patch); }, "Restore the search query and filters you just cleared.", "b-ghost");
-const eaControls = button("Controls", eaShowControls, "Open board controls: layout, theme, slot limit, card sections, worktree auto-sync, and finish cleanup.", "b-sec");
 const eaCounts = el("span", { cls: "ea-counts" });
 const tipIcon = (l, ic, fn, title) => Object.assign(iconButton(l, ic, fn), { title });
 const eaSearch = tipIcon("Search cards", "search", openSearch, "Search cards by title, prompt text, or task number (shortcut: /).");
-const eaSettings = tipIcon("Settings", "gear", () => send("openSettingsMenu"), "Open VS Code settings for Entomatica, dictation, terminals, and usage tracking.");
+const eaSettings = tipIcon("Settings", "gear", () => openSettings(), "Settings: the layout and theme, every part of the board, what new tasks start on, Finish, and this extension’s settings.");
 const eaChatBtn = typeof chatBoardTopControl === "function" ? chatBoardTopControl() : null;
 const eaHorizonBtn = typeof horizonTopControl === "function" ? horizonTopControl() : null;
 const eaNotifBtn = typeof notifBoardTopControl === "function" ? notifBoardTopControl() : null;
 const eaPrs = Object.assign(iconButton("Pull requests", "branch", () => { if (typeof BoardPr === "object" && BoardPr.openList) BoardPr.openList(); }), { title: "View open and recent pull requests on this project’s remote. Nothing is pushed or opened until you choose to." });
+for (const [id, node] of [["bar.theme", eaPalette], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.search", eaSearch], ["bar.prs", eaPrs]]) asPart(id, node);
 const eaBar = el("div", { cls: "vs ea-bar", role: "region", ariaLabel: "Entomatica" },
   Entomatica.logo(), el("strong", { text: "Entomatica" }), eaBack, eaCounts, eaUndo, el("span", { cls: "sp" }),
-  eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaControls, eaSettings, eaPalette);
+  eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaSettings, eaPalette);
 boardRoot.before(eaBar);
 
 const eaTools = [eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs].filter(Boolean);
@@ -55,37 +55,7 @@ function eaSyncHeader() {
   if (added) { announce(added.title + " · " + STATUS_INFO[columnOf(added)].word); ea.created = ""; }
 }
 
-const eaDlg = dialogBox("", "Entomatica", [], { live: true }), eaDialog = eaDlg.dlg;
-eaDialog.ariaLabel = "Entomatica controls"; eaDlg.closeBtn.title = "Close Controls. All changes apply immediately.";
 let defaultsFor = "", defaultsFields = null;
-
-function eaShowControls() {
-  settingsLive = [];
-  const then = (fn) => () => { eaDlg.close(); fn(); }, looks = LOOK_NAMES.map((x) => [x, eaLookName(x)]);
-  const sel = (l, items, tip, val, fn) => { const s = choose(l, items, tip); s.value = val; s.onchange = () => fn(s.value); return s; };
-  replaceKids(eaDialog, [
-    eaDlg.header,
-    el("p", { text: "The layout and appearance are kept by the entomatica command, so every board and every client shows them." }),
-    el("div", { cls: "form" }, el("div", { cls: "cmp-grid" },
-      field("Layout", sel("Layout", looks, "The layout of every Entomatica board on this computer.", sharedLook(), (v) => saveLook({ layout: v }))),
-      field("In the board’s tab", sel("Layout of the board in a tab", [["", "The same"], ...looks], "The board opened in an editor tab has more room, and can have another layout.", tabLook() || "", (v) => saveLook({ parts: { ...(state.look?.parts || {}), "layout.tab": v || undefined } }))),
-      field("Controls", sel("Controls shown", [["full", "Full · every control"], ["everyday", "Everyday · the specialist ones hidden"]], "Everyday hides Load handoff, Previous task, Manage saved prompts and Timeline. Full shows every control.", boardPreset(), (v) => saveLook({ preset: v }))))),
-    el("div", { cls: "row" },
-      button("Appearance…", then(() => BoardTheme.openEditor()), "Customize colors, fonts, spacing, and saved themes for this board.", "b-sec", "layout"),
-      button(`${state.occupied} of ${state.limit} slots…`, then(() => send("limit")), "Change the maximum number of tasks allowed to run at the same time.", "b-sec"),
-      button("Open board in a tab", then(() => send("openTab")), "Open a wide copy of this board in an editor tab beside your code.", "b-sec"),
-      typeof openProfileEditor === "function" && button("Capability profiles\u2026", then(() => openProfileEditor()), "Create, check and apply the capability profiles tasks use. Nothing is applied until you choose to.", "b-sec")),
-    cardsControls(), newTaskControls(), agentDefaultControls(), deliveryControls(), finishControls(), panelControls(),
-    el("h3", { text: state.folder ? `This folder · ${state.folder}` : "This folder" }),
-    el("p", { cls: "muted", text: [state.command && `entomatica ${state.command}`, state.pushed ? "Live updates from the command" : "Reading the board every two seconds"].filter(Boolean).join(" · ") }),
-    el("div", { cls: "row" },
-      state.entomaticalTasks > 0 && button(`Import from Entomatical (${state.entomaticalTasks})…`, then(() => send("importEntomatical")), "Convert open and done Entomatical cards with their history into this board. Leaves .entomatical/ untouched.", "b-sec"),
-      button("Settings", then(() => send("settings")), "Where the command is, and the programs offered for a task with no agent", "b-sec", "gear"),
-      button("Turn off in this folder", then(() => send("off")), "Stop showing and reading this folder’s board. Tasks and running sessions are left alone.", "b-ghost")),
-    el("p", { cls: "muted", text: "J / K move between titles. Shift + Left / Right changes lane. P peeks. N starts a task. / searches. Escape, or a click elsewhere, closes what is open." }),
-  ]);
-  eaDlg.open();
-}
 
 function agentDefaultControls() {
   defaultsFields?.dispose();
@@ -103,13 +73,6 @@ function agentDefaultControls() {
     el("p", { cls: "muted", text: "Set for each agent. Last used follows that agent’s last task here. An agent with no task yet starts on its most permissive permission." })];
 }
 
-function newTaskControls() {
-  const titleBar = el("input", { type: "checkbox", checked: showTitleBox(), onchange: () => { saveBoardPref("title-field", titleBar.checked); syncComposer(); } });
-  return [el("h3", { textContent: "New tasks" }),
-    el("label", { title: "Show an optional Title field above the prompt in New task. Off lets each provider name the task automatically." }, titleBar, " Show title bar in New task"),
-    el("p", { className: "muted", textContent: "Off by default, leaving task naming to each provider’s default title. Turn on to show an optional Title box above the prompt." })];
-}
-
 function deliveryControls() {
   if (!delivering() || state.deliver == null) return [];
   const every = choose("Auto-sync worktree tasks to main", deliverChoices(state.deliver), "Automatically commits uncommitted worktree changes, merges main into the task’s branch, and fast-forwards your main folder every few turns and when a session ends. Never pushes, never runs checks, and keeps the task running.");
@@ -125,7 +88,7 @@ function finishControls() {
   const push = choose("Finish in Review and Needs you", FINISH_PUSH, "What Finish does about the remote for a card in Review or Needs you. On any other card it always asks.");
   push.value = finishPush(); push.onchange = () => { saveBoardPref("finish-push", push.value); render(); };
   const box = el("input", { type: "checkbox", checked: pruneWorktreeOnFinish(), onchange: () => saveBoardPref("prune-worktree-on-finish", box.checked) });
-  return [el("h3", { textContent: "Finish" }), push,
+  return [el("h3", { textContent: "Finish" }), el("div", { className: "form" }, field("Finish in Review and Needs you", push)),
     el("label", { title: "When Finish succeeds, stop leftover helper processes, delete the task’s worktree and branch, and prune stale git worktree entries." }, box, " Delete and prune worktrees when finished"),
     el("p", { className: "muted", textContent: "On by default. After Finish commits, merges, and pushes cleanly, it ends leftover helper processes, deletes the task’s worktree and branch, and runs git worktree prune. Turn off to keep finished worktrees on disk." })];
 }
@@ -173,7 +136,7 @@ function eaReturn() {
   searchInput.value = patch.query; setUi({ ...patch, compose: false, accounts: false, filtersOpen: false });
   queueMicrotask(() => { for (const [k, y, x] of scroll) firstShown('[data-scroll="' + cssEsc(k) + '"]')?.scrollTo(x, y); });
   const target = firstShown('[data-focus-key="' + cssEsc(focus) + '"]'), titles = [...boardRoot.querySelectorAll("button.tt")].filter(isShown);
-  (target || titles[Math.min(index, titles.length - 1)] || firstShown("[data-focus-key=ws-tools]") || eaControls).focus({ preventScroll: !!target });
+  (target || titles[Math.min(index, titles.length - 1)] || firstShown("[data-focus-key=ws-tools]") || eaSettings).focus({ preventScroll: !!target });
   if (missing || !target) announce("The previous item is no longer visible. Returned to the nearest available item.");
 }
 const eaPeek = (t) => { if (!openCard(t.id)) return; const c = firstShown('.card[data-task="' + cssEsc(t.id) + '"]'); if (c) { c.tabIndex = -1; c.focus(); } };
@@ -182,10 +145,10 @@ const clickShowsSession = () => state.cardClick !== "card";
 function eaPeekButton(m, compact) {
   const make = (label, key, fn, tip, kind) => { const b = button(compact ? "" : label, (e) => { e.stopPropagation(); fn(); }, tip, kind, compact ? "eye" : undefined); b.classList.add("ea-peek"); b.dataset.focusKey = `${key}:${m.id}`; b.ariaLabel = `${label} · ${m.title}`; return b; };
   if (eaShowsQuestion(m) && !(compact && clickShowsSession())) return make("Focus", "question", () => send("show", { id: m.t.n }), "Open the panel or terminal it runs in, at the bottom, to answer it", compact ? "b-ghost" : "b-pri");
-  const label = eaQuestion(m.t) && !eaShowsQuestion(m) ? "View question" : m.status === "review" ? "Inspect" : "Peek";
+  const label = eaQuestion(m.t) && !eaShowsQuestion(m) ? "View question" : "Peek";
   return make(label, "peek", () => eaPeek(m.t), label + " without leaving the board (P)", !compact && eaQuestion(m.t) ? "b-pri" : "b-ghost");
 }
-const eaCardButtons = (m) => { const asks = eaShowsQuestion(m); return [eaPeekButton(m, false), ...(asks && clickShowsSession() ? [eaPeekButton(m, true)] : []), ...(asks ? m.main.filter((b) => b.dataset.cardAction !== "show") : m.main)]; };
+const eaCardButtons = (m) => { const asks = eaShowsQuestion(m); return [eaPeekButton(m, false), ...(asks && clickShowsSession() ? [eaPeekButton(m, true)] : []), ...(asks ? m.main.filter((b) => b.dataset.cardAction !== "show") : m.main), ...(stopInRow(m.t) && m.stop ? [m.stop] : [])]; };
 function eaCardTools(node, t, acts) {
   const btns = [["Question", ".asks"], ["Reply", '[data-sec="reply"]'], ["Terminal", '[data-sec="terminal"]'], ["Changes", '[data-sec="work"]'], ["Checks", '[data-sec="checks"]'], ["Prompts", '[data-sec="turns"]'], ["Agents", '[data-sec="run"]'], ["Activity", '[data-sec="activity"]']]
     .map(([l, sel]) => { const d = node.querySelector(sel); if (!d || d.hidden) return null; const b = button(l, () => { d.tabIndex = -1; d.focus({ preventScroll: true }); d.scrollIntoView({ block: "nearest" }); }, "Go to " + l, "b-ghost"); b.dataset.focusKey = `jump:${t.id}:${l}`; return b; }).filter(Boolean);
@@ -210,14 +173,14 @@ document.addEventListener("keydown", (e) => {
   if (state.mode !== "board" || anyModalDialogOpen() || e.target?.closest?.("input, textarea, select, [contenteditable]")) return;
   const impl = LOOK_IMPLS[currentLook()]; if (impl?.key?.(e)) { e.preventDefault(); return; }
   const title = e.target.closest?.("button.tt"), id = title?.closest("[data-id]")?.dataset.id;
-  if (e.key === "p" && id) { const t = renderTasksById.get(id); if (t) { e.preventDefault(); eaPeek(t); } return; }
-  if (e.key === "j" || e.key === "k") {
+  if (e.key === "p" && id && partOn("keys.peek")) { const t = renderTasksById.get(id); if (t) { e.preventDefault(); eaPeek(t); } return; }
+  if ((e.key === "j" || e.key === "k") && partOn("keys.move")) {
     const titles = [...boardRoot.querySelectorAll("button.tt")].filter(isShown); if (!titles.length) return;
     const at = titles.indexOf(title); e.preventDefault(); titles[at < 0 ? 0 : Math.min(titles.length - 1, Math.max(0, at + (e.key === "j" ? 1 : -1)))].focus(); return;
   }
   if (impl?.workspace) return;
-  if (e.key === "n" && !e.shiftKey) { e.preventDefault(); openComposer(); return; }
-  if (e.key === "/") { e.preventDefault(); openSearch(); return; }
+  if (e.key === "n" && !e.shiftKey && partOn("keys.newTask")) { e.preventDefault(); openComposer(); return; }
+  if (e.key === "/" && partOn("keys.search")) { e.preventDefault(); openSearch(); return; }
   if (!title || !e.shiftKey || !["ArrowLeft", "ArrowRight"].includes(e.key) || currentLook() !== "lanes") return;
   const lane = title.closest("[data-lane]"), lanes = lane && [...boardRoot.querySelectorAll("[data-lane]")].filter((n) => isShown(n) && n.querySelector("button.tt"));
   const next = lanes?.[lanes.indexOf(lane) + (e.key === "ArrowLeft" ? -1 : 1)]; if (!next) return;
@@ -230,7 +193,7 @@ const eaTitlePreview = el("div", { cls: "ea-preview", attr: { "aria-hidden": "tr
 boardRoot.addEventListener("focusin", (e) => {
   const title = e.target.closest?.("button.tt");
   if (eaBar.hidden || !title || !title.matches(":focus-visible")) return;
-  eaTitlePreview.textContent = title.textContent + " · P to peek · J / K to move";
+  eaTitlePreview.textContent = [title.textContent, partOn("keys.peek") && "P to peek", partOn("keys.move") && "J / K to move"].filter(Boolean).join(" · ");
   eaBar.append(eaTitlePreview); eaTitlePreview.classList.toggle("ea-above", title.getBoundingClientRect().bottom > window.innerHeight * .75);
 });
 boardRoot.addEventListener("focusout", () => eaTitlePreview.remove());

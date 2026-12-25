@@ -2,7 +2,7 @@
  * Carried over from Robert's own Entomatical board (imported from r-spring/entomatical
  * development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3):
  *   media/board/entomatica.css
- * Changed: unscoped shared dialog chrome with paint containment, density vars for tile sizing, native nesting.
+ * Changed: unscoped shared dialog chrome with paint containment, density vars for tile sizing, single-line Review buttons, native nesting.
  */
 body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe UI", system-ui, sans-serif); }
 .ea-dialog {
@@ -40,12 +40,21 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
     .tile .t-m, .age, .agent-tag, &[data-look=lanes] .ctr span { font-size: 13px; }
     :is(.ln:is(.warn, .err), .s-review .ln) > span:last-child { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
     .s-needs .ln.warn { font-weight: 600; } .ea-peek { flex: none; &:has(.ic) { padding: 2px 5px; } }
+    :is(.s-review, .card[data-status="review"]) > :is(.acts, .cd-acts) { container: review-row / inline-size; gap: 4px; > .sp { display: none; } > .b { white-space: nowrap; } }
     .ea-strip { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 6px 0; border-block: 1px solid var(--hair); font-size: 13px; overflow-wrap: anywhere; .b { height: auto; white-space: normal; min-height: 26px; } }
     :is(.ea-strip, .ea-run) p { margin: 5px 0; }
     :is(button, select, textarea, summary, [tabindex]):focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
     .ea-preview { position: fixed; bottom: 8px; left: 8px; right: 8px; max-width: 64ch; padding: 8px 12px; z-index: 30; white-space: normal;
       border: 1px solid var(--focus); background: var(--raise); color: var(--strong); border-radius: 5px; pointer-events: none; overflow-wrap: anywhere; &.ea-above { bottom: auto; top: 44px; } }
   }
+}
+@container review-row (max-width: 403px) { .entomatica .vs .b:not(.b-ico) > .ic { display: none; } }
+@container review-row (max-width: 335px) { .entomatica .vs .b:not(.b-ico) { padding-inline: 3px !important; font-size: 12px; } }
+@container review-row (max-width: 288px) {
+  .entomatica .vs .b:not(.b-ico) { padding-inline: clamp(1px, (100cqi - 228px) / 8, 4px) !important; font-size: 11px; }
+  .entomatica .vs .b.ea-peek { padding-inline: 0 !important; border-inline-width: 0; }
+  .entomatica .vs .ea-peek + .b ~ .b { margin-left: -2px; }
+  .entomatica .vs .b.b-ico { width: 16px; }
 }
 @media (min-width: 1150px) { .entomatica .vs[data-look=table] .tb th.c-act { width: 234px; } }
 @media (max-width: 870px) { .ea-bar .ea-counts { display: none; } }

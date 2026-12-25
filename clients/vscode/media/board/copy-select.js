@@ -1,4 +1,4 @@
-// Copy on select (F142): copies non-editable selections via editor and holds redraws until release.
+// Copy on select (F142): copies non-editable selections via editor (Settings: keys.copyOnSelect) and holds redraws until release.
 // Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
 // GNU GPL version 3): media/copy-select.js.
 const copyOnSelect = (() => {
@@ -15,7 +15,7 @@ const copyOnSelect = (() => {
     return at?.closest?.(".xterm") ? "" : s.toString();
   };
   const letGo = () => { clearTimeout(timer); if (held && !down) { held = false; release?.(); } };
-  const copy = () => { const text = picked(); if (!text) return; since = Date.now(); held = true; clearTimeout(timer); timer = setTimeout(letGo, HOLD_MS); send("copyText", { text: text.slice(0, MAX) }); };
+  const copy = () => { const text = picked(); if (!text) return; since = Date.now(); held = true; clearTimeout(timer); timer = setTimeout(letGo, HOLD_MS); if (partOn("keys.copyOnSelect")) send("copyText", { text: text.slice(0, MAX) }); };
   const cancel = () => { if (down) { down = false; letGo(); } };
   window.addEventListener("pointerdown", (e) => { if (e.button === 0) { down = true; held = true; } }, true);
   window.addEventListener("pointerup", (e) => { if (e.button === 0) { down = false; setTimeout(() => { copy(); if (!picked()) letGo(); }, 0); } }, true);

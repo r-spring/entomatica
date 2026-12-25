@@ -20,7 +20,7 @@ Entomatica.register({
     const windowMs = hasFixed ? Number(view.window) : 0, windowValue = hasFixed ? String(windowMs) : "current";
     const tasks = hasFixed ? ui.tasks : ui.tasks.filter((x) => ui.phase(x) !== "done"), t = tasks.includes(ui.selected) ? ui.selected : tasks[0] || null;
     ui.scope(tasks, t);
-    const sig = `${windowValue}|${view.solo ? 1 : 0}|${view.event ?? ""}|${ui.filter}|${ui.narrow ? 1 : 0}|${profile.options.color}|${profile.options.labels}|${ui.visible("activity") ? 1 : 0}|${ui.shows("timeline") ? 1 : 0}|${t?.id || ""}|${windowMs ? Math.floor(now / 15000) : 0}|${tasks.map((x) => x._sig || `${x.id}:${x.status}:${x.title}:${x.provider}:${x.updatedAt}:${x.createdAt}:${x.statusAt}:${x.timeline?.length || 0}`).join(";")}`;
+    const sig = `${windowValue}|${view.solo ? 1 : 0}|${view.event ?? ""}|${ui.filter}|${ui.narrow ? 1 : 0}|${profile.options.color}|${profile.options.labels}|${t?.id || ""}|${windowMs ? Math.floor(now / 15000) : 0}|${tasks.map((x) => x._sig || `${x.id}:${x.status}:${x.title}:${x.provider}:${x.updatedAt}:${x.createdAt}:${x.statusAt}:${x.timeline?.length || 0}`).join(";")}`;
     if (v._sig === sig) return;
     v._sig = sig;
 
@@ -31,10 +31,8 @@ Entomatica.register({
         const same = pts.get(time);
         if (!same) pts.set(time, { task, time, word }); else if (rec && same.word !== word) same.word += " · " + word;
       };
-      if (ui.visible("activity")) {
-        if (ui.shows("timeline")) for (const e of task.timeline || []) if (typeof e.text === "string") add(e.t ?? e.at, e.t ? e.text.replace(/^\d{2}:\d{2}:\d{2} /, "") : e.text, true);
-        add(task.doing?.at, task.doing?.text || "Latest activity"); add(task.lastEventAt, "Latest activity");
-      }
+      for (const e of task.timeline || []) if (typeof e.text === "string") add(e.t ?? e.at, e.t ? e.text.replace(/^\d{2}:\d{2}:\d{2} /, "") : e.text, true);
+      add(task.doing?.at, task.doing?.text || "Latest activity"); add(task.lastEventAt, "Latest activity");
       add(task.createdAt, "Created"); add(task.statusAt, "Status changed"); add(task.updatedAt, "Updated");
       return { task, points: [...pts.values()].sort((a, b) => a.time - b.time) };
     });

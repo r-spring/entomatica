@@ -829,9 +829,6 @@ pub fn finish(db: &mut Board, id: u32, o: &Options) -> Result<()> {
     println!("{text}");
     crate::horizon::capture_outcome_warn(db, id, "finished", o.verdict.as_deref(), o.evidence.as_deref(), pre_worktree.as_deref());
     context_write_back(db, id);
-    if let Some(rel) = db.fact(id, "plan.file").ok().flatten().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
-        if let Err(err) = crate::plans::archive_plan(&db.project, &rel) { eprintln!("Plan archive skipped for #{id} ({rel}): {err:#}"); }
-    }
     if let Some(dest) = vault_dest {
         let g = Git::new(&db.project);
         let mut rec = crate::vault::VaultRecord::pending(&dest, &g.ask(&["symbolic-ref", "--short", "HEAD"]).unwrap_or_default(), &g.ask(&["rev-parse", "HEAD"]).unwrap_or_default(), &crate::context_store::utc_now_iso());

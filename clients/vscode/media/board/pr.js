@@ -1,12 +1,19 @@
 // Entomatica board page: Pull Requests (F176, F199).
 // SOURCE: media/board/pr.js (r-spring/entomatical development/entomatica at 1a7e7f0,
 // GNU GPL version 3 by its LICENSE file; see board/LICENSE).
-// Changes: shared dialogBox/el/chipEl; state kept locally via BoardPr.receive; branch `entomatica/<id>`.
+// Changes: shared dialogBox/el/chipEl; state kept locally via BoardPr.receive; branch `entomatica/<id>`;
+// card section shows read time and last error with per-task revision tracking.
 const PR_HOSTS = { gitlab: "GitLab", azure: "Azure DevOps", bitbucket: "Bitbucket", github: "GitHub" };
 const prHostName = (h) => PR_HOSTS[h] || "Git", prPrefixOf = (h) => (h === "gitlab" ? "!" : "#"), prShortOf = (h) => (h === "gitlab" ? "MR" : "PR");
 const prHttp = (u) => typeof u === "string" && /^https?:\/\//i.test(u);
-const prState = { repo: null, prs: [], loading: false, error: "", available: true, stateFilter: "open" }, prByTask = new Map();
+const prState = { repo: null, prs: [], loading: false, error: "", available: true, stateFilter: "open" }, prByTask = new Map(), prRevs = new Map();
 const prRepaint = () => { if (typeof queueRender === "function") queueRender(); };
+function prNote(id, what) {
+  if (what) prByTask.set(String(id), { ...prByTask.get(String(id)), asking: false, ...what });
+  else prByTask.delete(String(id));
+  prRevs.set(String(id), (prRevs.get(String(id)) || 0) + 1);
+  prRepaint();
+}
 
 function prNumberOf(t) {
   const live = prByTask.get(String(t?.id))?.pr;
@@ -31,17 +38,19 @@ function prSummaryChipsFrom(pr) {
 }
 const prStatusChips = (t) => prSummaryChipsFrom(prByTask.get(String(t?.id))?.pr);
 function prCardSection(t) {
-  const live = prByTask.get(String(t?.id))?.pr;
-  if (!live) return null;
+  const known = prByTask.get(String(t?.id)), live = known?.pr;
+  if (!live && !known?.error) return null;
+  const again = button(known.asking ? "Reading…" : "Refresh PR", () => { prNote(t.id, { asking: true }); send("prStatus", { id: t.n }); }, "Read its pull request’s state, checks and review from your Git remote now", "b-sec");
+  again.disabled = !!known.asking; again.dataset.focusKey = `act:${t.id}:pr`;
+  const wrong = known.error ? el("div", { cls: "pr-err", role: "alert", text: `It could not be read: ${known.error}` }) : null;
+  if (!live) return el("div", { cls: "pr-card-box" }, wrong, el("div", { cls: "row" }, again));
   const pfx = prPrefixOf(live.host), short = prShortOf(live.host);
   const meta = [prHostName(live.host), live.headRefName && live.baseRefName ? `${live.headRefName} → ${live.baseRefName}` : live.headRefName, live.author && `by ${live.author}`,
-    typeof live.commentCount === "number" && `${live.commentCount} comment${live.commentCount === 1 ? "" : "s"}`, live.checksSummary && `Checks: ${live.checksSummary}`].filter(Boolean);
+    typeof live.commentCount === "number" && `${live.commentCount} comment${live.commentCount === 1 ? "" : "s"}`, live.checksSummary && `Checks: ${live.checksSummary}`, known.at && `read at ${commandTime(known.at)}`].filter(Boolean);
   return el("div", { cls: "pr-card-box" },
     el("div", { cls: "pr-card-head" }, el("strong", { text: `${short} ${pfx}${live.number}: ${live.title || t.title}` }), prSummaryChipsFrom(live)),
-    el("div", { cls: "pr-card-meta", text: meta.join(" · ") }),
-    el("div", { cls: "row" },
-      prHttp(live.url) ? button(`Open ${short}`, () => send("openExternalUrl", { url: live.url }), "Open this pull request in your browser", "b-sec") : null,
-      button("Refresh PR", () => send("prStatus", { id: t.id }), "Refresh live PR status, checks, and review state", "b-sec")));
+    el("div", { cls: "pr-card-meta", text: meta.join(" · ") }), wrong,
+    el("div", { cls: "row" }, prHttp(live.url) ? button(`Open ${short}`, () => send("openExternalUrl", { url: live.url }), "Open this pull request in your browser", "b-sec") : null, again));
 }
 
 let prListSearchTimer;
@@ -134,15 +143,16 @@ function submitPrCreate() {
 }
 
 const BoardPr = {
-  openList: openPrListDialog, openCreate: openPrCreateDialog, chips: prStatusChips, section: prCardSection, anyOpen: () => prListBox.dlg.open || prCreateBox.dlg.open,
-  reset() { prByTask.clear(); Object.assign(prState, { repo: null, prs: [], loading: false, error: "", available: true, stateFilter: "open" }); prCreateTaskId = prCreatePreview = null; prCreateSubmitting = false; prPreviewSeq++; clearTimeout(prListSearchTimer); },
+  openList: openPrListDialog, openCreate: openPrCreateDialog, chips: prStatusChips, section: prCardSection, rev: (id) => prRevs.get(String(id)) || 0,
+  anyOpen: () => prListBox.dlg.open || prCreateBox.dlg.open,
+  reset() { prByTask.clear(); prRevs.clear(); Object.assign(prState, { repo: null, prs: [], loading: false, error: "", available: true, stateFilter: "open" }); prCreateTaskId = prCreatePreview = null; prCreateSubmitting = false; prPreviewSeq++; clearTimeout(prListSearchTimer); },
   receive(m) {
     switch (m?.type) {
       case "prList": Object.assign(prState, { loading: false, error: typeof m.error === "string" ? m.error : "", repo: m.repo || null, prs: Array.isArray(m.prs) ? m.prs.filter((p) => p && Number.isInteger(p.number)) : [], available: m.available !== false }); syncPrListDialog(); return true;
       case "prPreview": applyPrPreview(m); return true;
       case "prCreated": if (m.taskId === prCreateTaskId) { prCreateSubmitting = false; prCreateBox.close(); send("prStatus", { id: m.taskId }); } return true;
       case "prCreateError": if (m.taskId === prCreateTaskId) { prCreateSubmitting = prCreateFields.disabled = prCreateSubmitBtn.disabled = prCreateError.hidden = false; prCreateError.textContent = m.error || "Could not create pull request."; syncPrCreateButtonLabel(); } return true;
-      case "prStatus": if (m.taskId != null) { if (m.pr && typeof m.pr === "object") prByTask.set(String(m.taskId), { pr: m.pr, at: Date.now() }); else if (!m.error) prByTask.delete(String(m.taskId)); prRepaint(); } return true;
+      case "prStatus": if (m.taskId != null) { if (m.error) prNote(m.taskId, { error: String(m.error) }); else prNote(m.taskId, m.pr && typeof m.pr === "object" ? { pr: m.pr, at: m.at || Date.now(), error: "" } : null); } return true;
       default: return false;
     }
   },

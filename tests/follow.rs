@@ -206,6 +206,25 @@ fn a_client_follows_the_board() {
     std::fs::write(&file, look.to_string()).unwrap();
     ok(&place, &["look", "--set-file", file.to_str().unwrap()]);
     feed.find("look", |v| v["look"] == look);
+    // One part of the board at a time, checked, with the rest of the look kept.
+    ok(&place, &["look", "set", "card.age", "off", "open.subtasks", "collapsed"]);
+    let parts = json!({ "card.age": false, "open.subtasks": "collapsed" });
+    feed.find("look", |v| v["look"]["parts"] == parts && v["look"]["theme"] == look["theme"]);
+    assert_eq!(ok(&place, &["look", "get", "card.age"]).trim(), "off");
+    assert!(ok(&place, &["look", "parts"]).contains("*card.age"));
+    for wrong in [&["look", "set", "card.age", "3"][..], &["look", "set", "card.aeg", "off"], &["look", "set", "card.age"]] {
+        assert!(!invoke(&place, wrong).status.success(), "{wrong:?}");
+    }
+    // What decides whether the user sees the sessions at work is theirs to hide, by any way in.
+    let session = |args: &[&str]| command(&place, args).env("ENTOMATICA_TASK", "1").stdin(Stdio::null()).output().unwrap();
+    for refused in [&["look", "set", "open.subtasks", "hidden"][..], &["look", "unset", "open.subtasks"], &["look", "--reset"]] {
+        let out = session(refused);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Only the user sets open.subtasks"), "{refused:?}");
+    }
+    assert!(!session(&["look", "--set-file", file.to_str().unwrap()]).status.success());
+    assert!(session(&["look", "unset", "card.age"]).status.success());
+    ok(&place, &["look", "unset", "open.subtasks"]);
+    feed.find("look", |v| v["look"] == look);
 
     ok(&place, &["pref", "ui.pins", "--value", "[1]"]);
     feed.find("prefs", |v| v["prefs"]["ui.pins"] == "[1]");

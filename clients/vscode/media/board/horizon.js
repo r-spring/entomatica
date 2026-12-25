@@ -250,7 +250,7 @@ function paintHorizon() {
   lhPillBadge.hidden = !(alerts > 0 || eps > 0); lhPillBadge.classList.toggle("alert", alerts > 0);
   if (alerts > 0) setText(lhPillBadge, `!${alerts}`); else if (eps > 0) setText(lhPillBadge, String(eps));
   setText(lhInspectorDialog?._toggleBtn, auto ? "Pause Capture" : "Enable Capture");
-  horizonComposer.hidden = !on; horizonComposer.disabled = !promptBox.value.trim();
+  horizonComposer.hidden = !on || !partOn("horizon.composer"); horizonComposer.disabled = !promptBox.value.trim();
   if (on) return;
   horizonRequest = undefined; lhPreviewGate.reset(); lhBackfillGate.reset(); horizonSaves.clear();
   for (const open of document.querySelectorAll("dialog.horizon-case[open], dialog.lh-inspector[open]")) open.close();

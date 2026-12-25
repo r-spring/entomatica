@@ -2,7 +2,7 @@
  * Carried over from Robert's own Entomatical board (imported from r-spring/entomatical
  * development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3):
  *   media/board/appearance.css
- * Changed: density via CSS custom properties (zero !important density overrides), centralized motion/hidden guards in base.css.
+ * Changed: density via CSS custom properties (zero !important density overrides), centralized motion/hidden guards in base.css; hidden parts come from parts.json/parts.js.
  */
 body {
   &[data-accent] .vs { button.primary:not(.b) { background: var(--btn); color: var(--btn-fg); } .toggle:has(input:checked) { background: var(--btn); color: var(--btn-fg); border-color: var(--btn); } }
@@ -52,10 +52,6 @@ body {
   &[data-inbox-list] .vs[data-look="inbox"] .ib { grid-template-columns: 208px min(var(--inbox-list-w), 50%) minmax(0, 1fr); }
   &[data-focus-side] .vs[data-look="focus"] .f-grid { grid-template-columns: minmax(0, 1fr) min(var(--focus-side-w), 50%); }
   &[data-term-height] .card-terminal-screen { height: var(--term-height); max-height: none; }
-  &[data-hide~="ages"] .vs :is(.tile, .srow, .tb, .hero) .age { display: none; }
-  &[data-hide~="providerBadges"] .vs .agent-tag:has(.provider-name) > .pb { display: none; }
-  &[data-hide~="providerStrip"] .vs .usage-strip .up-pill { display: none; }
-  &[data-hide~="agentKey"] .vs .agent-key { display: none; }
   &[data-scale] { zoom: var(--ui-scale); .card-terminal { zoom: calc(1 / var(--ui-scale)); } }
   &[data-theme-card] .vs {
     .srow:not(.s-needs, .on, :hover), &[data-look="table"] .tb tr.r:not(.s-needs, .on, :hover) > td { background: var(--card); }
@@ -80,12 +76,11 @@ body {
   .theme-color { display: flex; gap: 4px; input[type="color"] { flex: 0 0 28px; width: 28px; height: 24px; padding: 1px 3px; } input[type="text"] { height: 24px; } }
 }
 .theme-scroll { overflow: auto; min-height: 0; }
-.theme-fields { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 8px 10px; border: 0; > button { justify-self: start; } > .theme-board { padding-top: 0; border-top: 0; } }
+.theme-fields { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 8px 10px; border: 0; > button { justify-self: start; } }
 .theme-picker { display: flex; flex-wrap: wrap; align-items: end; gap: 4px; > .fld { flex: 1 1 100%; } }
 .theme-group { padding: 6px 0; border-top: 1px solid var(--hair); > summary { cursor: pointer; color: var(--strong); } }
 .theme-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(134px, 100%), 1fr)); gap: 7px; padding: 6px 2px 2px; }
 .theme-footer { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px; padding: 7px 10px; border-top: 1px solid var(--hair); > button { grid-column: 2; grid-row: 1; } }
 :is(.theme-status, .theme-error, .theme-contrast) { margin: 0; color: var(--muted); } .theme-error { grid-column: 1 / -1; color: var(--err); }
-.theme-toggles { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 6px 2px 2px; > span { margin-right: 2px; color: var(--muted); } }
 @media (max-width: 1039px) { body[data-inbox-list] .vs[data-look="inbox"] .ib { grid-template-columns: 168px min(var(--inbox-list-w), 50%) minmax(0, 1fr); } }
 @media (max-width: 680px) { .vs.theme-editor { width: calc(100% - 16px); max-height: 58vh; } }

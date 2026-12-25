@@ -44,7 +44,7 @@ function syncLanesContent(container, afterNode, model, group) {
   let noneEl = null;
   if (!group.cards.length) { noneEl = container._none || (container._none = el("p", { cls: "none", text: "No cards here." })); if (noneEl.parentNode !== container) container.append(noneEl); }
   else if (container._none?.parentNode === container) container._none.remove();
-  syncSummaryList(container, model, group.cards, { sigExtra: boardUi.cardSize, after: afterNode, end: noneEl, render: (t, tr) => arrangeTile(summaryTile(summaryOf(t), { tree: tr }), t) });
+  syncSummaryList(container, model, group.cards, { after: afterNode, end: noneEl, render: (t, tr) => arrangeTile(summaryTile(summaryOf(t), { tree: tr }), t) });
 }
 
 function makeLanesColumn(key, foldBtn) {

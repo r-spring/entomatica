@@ -56,7 +56,7 @@ const Entomatica = (() => {
   }
   function tools(ui) {
     const run = (fn) => () => { d.close(); fn(); };
-    const entries = [["Customize", "filter", ui.customize], ["Controls and layout", "gear", eaShowControls], ["Accounts", "goal", () => toggleAccounts(true)],
+    const entries = [["Customize", "filter", ui.customize], ["Settings", "gear", () => openSettings()], ["Accounts", "goal", () => toggleAccounts(true)],
       ["Appearance", "layout", () => BoardTheme.openEditor(), "Customize board colors, fonts, density, and saved appearance themes."]];
     const d = dialogBox("ws-dialog ws-tools", "Workspace controls", [
       box("ws-tool-list", entries.map(([l, ic, fn, t]) => Object.assign(btn(l, run(fn), "", icon(ic)), t ? { title: t } : {}))),
@@ -74,7 +74,7 @@ const Entomatica = (() => {
       h: el, box, text, btn, tool, icon, shape, svg, region, item, title, tint, status, provider, names, logo,
       tools: () => tools(ui), filters: () => activeExtraFilterCount(), model: null, tasks: [], selected: null, rows: [], filter: "all",
       get host() { return state; }, get board() { return boardUi; }, get inspected() { return inspected; }, get narrow() { return mode === "narrow"; },
-      redraw: () => render(), save: saveBoardUi, announce, place: syncChildren, visible: boardControlVisible, shows: () => true, isLive: (t) => renderLiveSet.has(t.id),
+      redraw: () => render(), save: saveBoardUi, announce, place: syncChildren, isLive: (t) => renderLiveSet.has(t.id),
       set(patch) { Object.assign(view, patch); saveBoardUi(); render(); }, remember(lists) { saveBoardPref(`ws.${def.id}`, lists); },
       select(t, focus = false) { if (!t) return; inspected = t.id; ensureDetails(t); saveBoardUi(); render(); if (focus) firstShown(`[data-focus-key="tt:${cssEsc(t.id)}"]`)?.focus(); },
       scope(list, selected, choose = ui.select) { ui.sequence = list; ui.selected = selected; ui.choose = choose; },
@@ -98,11 +98,12 @@ const Entomatica = (() => {
     Object.assign(root.dataset, { workspace: d.id, inspector: p.inspector, composer: p.composer, type: p.font, nav: p.navigation });
     const back = Object.assign(tool("Back", icon("left"), eaReturn, "ws-back"), { title: "Return to the previous card or view." });
     const undo = Object.assign(btn("Undo clear", () => eaUndo.click(), "ws-undo", icon("refresh"), "ws-undo"), { title: "Restore the search query and filters you just cleared." });
+    asPart("bar.back", back); asPart("bar.undo", undo);
     const create = newTaskBtn(); create.prepend(icon("plus")); create.classList.add("ws-create");
     const counts = box("ws-counts"), widgets = {
       brand: box("ws-brand", logo(), el("strong", { text: "Entomatica" })), search: searchBox, create, counts,
       customize: Object.assign(btn("Customize", ui.customize, "ws-custom", icon("filter"), "ws-customize"), { ariaLabel: "Customize", title: "Customize colors, density, sort order, and panels for this workspace layout." }),
-      tools: Object.assign(tool("Tools", icon("more"), ui.tools, "ws-tools"), { title: "Open workspace tools: Customize, Controls, Accounts, and keyboard shortcuts." }),
+      tools: Object.assign(tool("Tools", icon("more"), ui.tools, "ws-tools"), { title: "Open workspace tools: Customize, Settings, Accounts, and keyboard shortcuts." }),
       history: box("ws-history", back, undo), utilities: box("ws-utilities", usageStrip), activity: box("ws-notices", noticeBox),
     };
     Object.assign(widgets, d.widgets?.(ui, widgets));

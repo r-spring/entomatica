@@ -3,13 +3,13 @@ use crate::provider::{Shown, PERMISSIONS, PROVIDERS};
 use crate::session::Program;
 use crate::util::cli::emit;
 use crate::util::path::{forward, norm_key, path_inside};
-use crate::util::text::json_str;
+use crate::util::text::{json_str, strip_bom};
 use crate::util::time::{now_i64, now_u64};
 use crate::{
     activity, agents, alike, attach, chat, claim, codex_panel, context_store, deliver, discover,
     doctor, faults, fence, finish, follow, grok_panel, handoff, helper, history, hold, home, hooks,
-    horizon, import_entomatical, limits, models, panel, plans, pr, profiles, program, prompts,
-    provider, prune, recall, refine, review, schedule, search_index, session, setup,
+    horizon, import_entomatical, limits, look as parts, models, panel, plans, pr, profiles, program,
+    prompts, provider, prune, recall, refine, review, schedule, search_index, session, setup,
     subagent_hooks, transcripts, usage, vault, view,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -30,10 +30,10 @@ const FIELDS: [&str; 11] = [
     "prompt", "prompt-file", "provider", "model", "effort", "account",
     "permission", "place", "parent", "after", "check",
 ];
-const POLICY_PREFS: [&str; 10] = [
+const POLICY_PREFS: [&str; 13] = [
     "ui.auto_delegate", "ui.auto_delegate_limits", "ui.strict_models", "ui.check_timeout_secs",
     "ui.repeat_stop_after", "ui.bypass_guard", "ui.finish-push", "ui.prune-worktree-on-finish",
-    "ui.new-task", "ui.carry-permission",
+    "ui.new-task", "ui.carry-permission", "ui.limits.strict", "ui.codex.wsl", "ui.retention_days",
 ];
 
 const HELP: &str = "\
@@ -72,7 +72,7 @@ Tasks
 
 Sessions, Models, Helpers, Accounts & Parity
   start ID|next [--detach] [--anyway] [-- PROG ...] | run ID|next [--anyway] [-- PROG ...]
-  attach ID [--frames [--history N]] | type ID [--text T|--text-file F] [--key K]... [--enter]
+  attach ID [--frames [--history N]] | type ID [--text T|--text-file F] [--key K]... [--enter] (held, or Claude panel --text T --enter)
   screen ID [--lines N] | stop ID | panel ID [--window PID] | send ID --text T|--text-file F | receive [ID]
   models [--provider P] [--json] | models sync [--provider P] [--account A]
   title ID [--provider claude|codex] [--account A] [--model M] [--effort E] [--pause]
@@ -81,7 +81,8 @@ Sessions, Models, Helpers, Accounts & Parity
   account list|usage --json | account sync [--provider P [--account A]] [--fresh S] [--json]
   account new|add|remove NAME --provider P [--dir DIR] | account login|logout --provider P [--account A] [--pause]
   account move --provider P (--account A|--own) (--up|--down) | account limits [--json] | account limits forget --provider P [--account A]
-  usage daily [--days N] [--json] | look [--set-file F|--reset] | pref [KEY [--value V|--value-file F|--clear]]
+  usage daily [--days N] [--json] | look [--set-file F|--reset] | look parts [--json] | look get ID | set ID V ... | unset ID ...
+  pref [KEY [--value V|--value-file F|--clear]]
   chat post|read ... | claim|claim-tree|transfer|request-takeover|approve|deny ...
   subagent brief|gate|hooks|roles | profiles list|show|save|delete|verify|templates|apply|check ...
   plans list|preview|approve|run|archive|resolve-path|plan-first|dag ... | horizon ...
@@ -368,6 +369,15 @@ fn handoff_left(db: &Board, id: u32) {
         println!("It started from docs/handoffs/{}. Move that out of the list with  entomatica handoffs archive {}", d.name, d.name);
     }
 }
+fn plan_ended(db: &Board, id: u32) {
+    let Ok(Some(plan)) = db.fact(id, "plan.file") else { return };
+    let open = db.facts("plan.file").unwrap_or_default().iter().any(|(other, of)| *of == plan && db.conn().query_row("SELECT 1 FROM tasks WHERE id=?1 AND state<>'done'", [*other], |_| Ok(())).is_ok());
+    if open { return; }
+    match plans::archive_plan(&db.project, &plan) {
+        Ok(_) => println!("The last task of plan {plan} is done, so the plan moved to .entomatica/plans/archive."),
+        Err(err) => eprintln!("Plan {plan} stays where it is: {err:#}"),
+    }
+}
 fn span_str(secs: u64) -> String { match secs { s if s < 90 => format!("{s} s"), s if s < 5400 => format!("{} min", s / 60), s if s < 172_800 => format!("{} h", s / 3600), s => format!("{} days", s / 86_400) } }
 pub(crate) fn ago(at: u64) -> String { format!("{} ago", span_str(now_u64().saturating_sub(at))) }
 fn until(at: u64) -> String { match at.saturating_sub(now_u64()) { 0 => "now".to_owned(), s => format!("in {}", span_str(s)) } }
@@ -606,13 +616,42 @@ fn cmd_models(args: &[OsString]) -> Result<u8> {
     Ok(0)
 }
 
+fn look_allowed(ps: &[&str]) -> Result<()> { if ps.is_empty() { Ok(()) } else { user_only(&format!("sets {}", ps.join(", "))) } }
+fn look_change(values: Vec<(&parts::Part, Option<Value>)>) -> Result<()> {
+    look_allowed(&values.iter().filter(|(p, _)| p.person).map(|(p, _)| p.id.as_str()).collect::<Vec<_>>())?;
+    home::look_change(|look| values.into_iter().try_for_each(|(p, v)| parts::set(look, &p.id, v)))
+}
+fn look_parts(verb: &str, args: &[OsString]) -> Result<()> {
+    let o = Opts::parse(args, &[], if verb == "parts" { &["json"] } else { &[] })?;
+    match (verb, &o.rest[..]) {
+        ("parts", []) => { let look = home::look()?; if o.has("json") { println!("{}", parts::parts_json(&look)); } else { print!("{}", parts::parts_text(&look)); } }
+        ("get", [id]) => println!("{}", parts::part(id)?.say(&parts::get(&home::look()?, id)?)),
+        ("set", pairs) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
+            let values: Vec<_> = pairs.chunks(2).map(|pair| -> Result<_> { let p = parts::part(&pair[0])?; Ok((p, p.read(&pair[1])?)) }).collect::<Result<_>>()?;
+            look_change(values.iter().map(|(p, v)| (*p, Some(v.clone()))).collect())?;
+            for (p, v) in values { println!("{}: {}", p.id, p.say(&v)); }
+        }
+        ("unset", ids) if !ids.is_empty() => {
+            let all: Vec<_> = ids.iter().map(|id| parts::part(id)).collect::<Result<_>>()?;
+            look_change(all.iter().map(|p| (*p, None)).collect())?;
+            let look = home::look()?;
+            for p in all { println!("{}: {}", p.id, p.say(&parts::get(&look, &p.id)?)); }
+        }
+        _ => bail!("Use look parts [--json], look get ID, look set ID VALUE [ID VALUE ...], or look unset ID ..."),
+    }
+    Ok(())
+}
 fn cmd_look(args: &[OsString]) -> Result<()> {
+    if let Some(verb) = args.first().and_then(|a| a.to_str()).filter(|a| ["parts", "get", "set", "unset"].contains(a)) { return look_parts(verb, &args[1..]); }
     let o = Opts::parse(args, &["set-file"], &["reset"])?;
-    ensure!(o.rest.is_empty(), "Use look [--set-file F | --reset]");
+    ensure!(o.rest.is_empty(), "Use look [--set-file F | --reset], or look parts, get, set or unset");
     match (o.get("set-file"), o.has("reset")) {
         (Some(_), true) => bail!("Use --set-file or --reset, not both"),
-        (Some(f), false) => { home::look_set(Path::new(&f))?; println!("Saved the look. Every board and client shares it."); }
-        (None, true) => println!("{}", if home::look_reset()? { "Removed the look. Clients go back to their own defaults." } else { "No look was stored." }),
+        (Some(f), false) => { home::look_set(Path::new(&f), look_allowed)?; println!("Saved the look. Every board and client shares it."); }
+        (None, true) => {
+            look_allowed(&parts::check(&json!({}), &home::look().unwrap_or_default())?)?;
+            println!("{}", if home::look_reset()? { "Removed the look. Clients go back to their own defaults." } else { "No look was stored." });
+        }
         (None, false) => println!("{}", home::look()?),
     }
     Ok(())
@@ -1132,7 +1171,7 @@ fn cmd_state_change(db: &mut Board, cmd: &str, args: &[OsString]) -> Result<()> 
     let status = db.change(id, cmd)?;
     if o.has("fresh") { db.set_session(id, "")?; println!("#{id} moved to {status}. Its next start is a new conversation"); } else { println!("#{id} moved to {status}"); }
     if cmd == "requeue" { horizon::observe_control_warn(db, id, "task_requeued"); }
-    if cmd == "done" { horizon::capture_outcome_warn(db, id, "done", verdict, evidence.as_deref(), pre_wt.as_deref()); finish::context_write_back(db, id); handoff_left(db, id); }
+    if cmd == "done" { horizon::capture_outcome_warn(db, id, "done", verdict, evidence.as_deref(), pre_wt.as_deref()); finish::context_write_back(db, id); handoff_left(db, id); plan_ended(db, id); }
     Ok(())
 }
 
@@ -1158,7 +1197,7 @@ fn cmd_finish(db: &mut Board, args: &[OsString]) -> Result<u8> {
         stop_running: o.has("stop"), pr_on_reject: o.has("pr-on-reject"), verbose: o.has("verbose"),
         kill_helpers: o.has("kill-helpers"), keep_worktree: o.has("keep-worktree"), verdict: verdict.map(str::to_owned), evidence,
     });
-    if outcome.is_ok() { handoff_left(db, id); }
+    if outcome.is_ok() { handoff_left(db, id); plan_ended(db, id); }
     paused(o.has("pause"), outcome.map(|()| 0))
 }
 
@@ -1439,7 +1478,7 @@ fn cmd_claim(db: &mut Board, cmd: &str, args: &[OsString]) -> Result<()> {
     raw.extend(raw_args(args));
     // F188 security gate: a session can NEVER pass --user by itself to approve or deny.
     if matches!(cmd, "approve" | "deny") && caller.is_some() && raw.iter().any(|a| a == "--user") {
-        bail!("{cmd}: --user is only accepted from the user's own terminal or UI, never from an agent session. Pass --token with the user's operator token if given one.");
+        bail!("{cmd}: --user is only accepted from the user's own terminal or editor, never from an agent session. Pass --token with the user's operator token if they gave you one.");
     }
     let conn = claim::open(db.state_dir())?;
     let cards: Vec<_> = db.snapshot()?.tasks.into_iter().map(|t| claim::Card { id: t.id, title: t.title, parent: t.parent, done: t.state == "done", active: matches!(t.state.as_str(), "running" | "starting") || t.held }).collect();
@@ -1485,6 +1524,17 @@ fn cmd_plans(db: &mut Board, args: &[OsString]) -> Result<()> {
     let parse_vars = |pairs: Vec<String>| -> Result<plans::Values> {
         pairs.into_iter().map(|p| { let (k, v) = p.split_once('=').with_context(|| format!("Use --var KEY=VALUE, got {p:?}"))?; Ok((k.trim().to_owned(), plans::InputValue::Text(v.to_owned()))) }).collect()
     };
+    let read_setup = |o: &Opts| -> Result<plans::Setup> {
+        let mut setup: plans::Setup = match o.get("setup-file") {
+            Some(path) => {
+                let text = fs::read_to_string(&path).with_context(|| format!("Cannot read {path}"))?;
+                serde_json::from_str(strip_bom(&text)).context("The setup file is one JSON object with values, defaults, steps, order and after")?
+            }
+            None => plans::Setup::default(),
+        };
+        setup.values.extend(parse_vars(o.all("var"))?);
+        Ok(setup)
+    };
     match sub {
         "list" => {
             let (o, found) = (Opts::parse(rest, &[], &["json"])?, plans::find_plans(&db.project));
@@ -1494,29 +1544,46 @@ fn cmd_plans(db: &mut Board, args: &[OsString]) -> Result<()> {
         }
         "preview" | "approve" => {
             if sub == "approve" { user_only("approves a plan")?; }
-            let o = Opts::parse(rest, &["var"], &["json"])?;
-            let file = o.one(&format!("plans {sub} FILE [--var K=V]... [--json]"))?;
-            let prev = plans::preview(&db.project, file, &parse_vars(o.all("var"))?, &plans::load_checks(&db.project)?, vault::sha256_hex)?;
+            let o = Opts::parse(rest, &["var", "setup-file"], &["json"])?;
+            let file = o.one(&format!("plans {sub} FILE [--var K=V]... [--setup-file FILE] [--json]"))?;
+            let prev = plans::preview_with(&db.project, file, &read_setup(&o)?, &plans::load_checks(&db.project)?, vault::sha256_hex)?;
             if sub == "preview" { emit(o.has("json"), &prev, || prev.render()) } else {
                 let snap = plans::approve(&db.project, &prev, vault::sha256_hex)?;
-                emit(o.has("json"), &json!({ "snapshot": snap, "digest": prev.digest }), || format!("Approved plan {file} -> {}", snap.display()))
+                emit(o.has("json"), &json!({ "snapshot": snap, "digest": prev.digest, "plan_hash": prev.plan_hash }), || format!("Approved plan {file} -> {}", snap.display()))
             }
         }
         "run" => {
             user_only("runs a plan")?;
             let o = Opts::parse(rest, &[], &["json"])?;
             let prun = plans::run_plan(&db.project, &PathBuf::from(o.one("plans run SNAPSHOT_DIR [--json]")?), &plans::load_checks(&db.project)?, vault::sha256_hex)?;
+            let mut tasks = Vec::with_capacity(prun.order.len());
+            for spec in prun.order.iter().filter_map(|key| prun.specs.iter().find(|s| s.key == *key)) {
+                let provider = spec.provider.as_deref().with_context(|| format!(
+                    "Step \"{}\" has no agent, so nothing was queued. Choose one in Run a plan in the sidebar, or give the plan or the step a \"provider\": {}",
+                    spec.step, PROVIDERS.join(", ")
+                ))?;
+                let mut given: Vec<OsString> = vec!["--prompt".into(), spec.prompt.clone().into(), "--provider".into(), provider.into()];
+                for (name, value) in [("--account", &spec.account), ("--model", &spec.model), ("--effort", &spec.effort), ("--permission", &spec.permission)] {
+                    if let Some(value) = value { given.push(name.into()); given.push(value.into()); }
+                }
+                for check in &spec.checks { given.push("--check".into()); given.push(check.run.clone().into()); }
+                let refused = || format!("Step \"{}\" cannot be queued, so nothing was", spec.step);
+                let mut fields = Opts::parse(&given, &FIELDS, &[]).and_then(|o| o.fields_checked(db, None)).with_context(refused)?;
+                if let Some(account) = &spec.account { home::account(account, provider).with_context(refused)?; }
+                fields.source = Some(format!("plan {}", prun.name));
+                tasks.push((spec, fields));
+            }
             let mut created = BTreeMap::<String, u32>::new();
-            for spec in &prun.specs {
-                let checks: Vec<String> = spec.checks.iter().map(|c| c.run.clone()).collect();
+            for (spec, mut fields) in tasks {
                 let after: Vec<u32> = spec.after.iter().filter_map(|k| created.get(k).copied()).collect();
-                let id = db.add(Some(&spec.title), true, true, &Fields {
-                    prompt: Some(spec.prompt.clone()), account: spec.account.clone(), model: spec.model.clone(), effort: spec.effort.clone(),
-                    permission: spec.permission.clone(), checks: (!checks.is_empty()).then_some(checks), after: (!after.is_empty()).then_some(after),
-                    source: Some(format!("plan {}", prun.name)), ..Fields::default()
-                })?;
-                let _ = db.set_fact(id, "plan.file", &prun.name);
-                if let (true, Some(d)) = (spec.may_open, spec.delegation) { let _ = db.delegate(id, &delegation::Limits { open: Some(d.open), total: Some(d.total), depth: Some(d.depth), running: Some(d.running) }); }
+                if !after.is_empty() { fields.after = Some(after); }
+                let id = db.add(Some(&spec.title), true, true, &fields)?;
+                if prun.once { db.set_fact(id, "plan.file", &prun.plan)?; }
+                if let (true, Some(d)) = (spec.may_open, spec.delegation) {
+                    let limits = delegation::Limits { open: Some(d.open), total: Some(d.total), depth: Some(d.depth), running: Some(d.running) };
+                    if let Err(err) = db.delegate(id, &limits) { eprintln!("Note: the plan's limits for the tasks #{id} may open were not set: {err:#}"); }
+                }
+                point_out_task(&db.task(id)?);
                 created.insert(spec.key.clone(), id);
             }
             emit(o.has("json"), &json!({ "plan": prun.name, "created": created, "waves": prun.waves }), || format!("Queued {} task(s) from plan {} (none started yet).", created.len(), prun.name))
@@ -1677,7 +1744,17 @@ fn command() -> Result<u8> {
             ensure!(h.is_none(), "--history goes with --frames");
             return attach::attach(&db, id);
         }
-        "type" => { user_only("types into a session")?; let (o, id) = Opts::parse_id(args, &["text", "text-file", "key"], &["enter"], "type ID [--text T] [--key K] [--enter]")?; attach::type_in(&db, id, &o.text("text")?.unwrap_or_default(), &o.all("key"), o.has("enter"))?; }
+        "type" => {
+            user_only("types into a session")?;
+            let (o, id) = Opts::parse_id(args, &["text", "text-file", "key"], &["enter"], "type ID [--text T] [--key K] [--enter]")?;
+            let (text, keys, enter) = (o.text("text")?.unwrap_or_default(), o.all("key"), o.has("enter"));
+            let task = db.task(id)?;
+            if db.in_claude_panel(&task)? {
+                ensure!(!text.trim().is_empty() && keys.is_empty() && enter,
+                    "Task #{id} runs in Claude's panel, which takes a whole line and no keys. Use  entomatica type {id} --text T --enter");
+                attach::type_in_panel(&mut db, id, &text)?;
+            } else { attach::type_in(&db, id, &text, &keys, enter)?; }
+        }
         "agents" => {
             let o = Opts::parse(args, &[], &["json"])?;
             let (id, agent) = match o.rest.as_slice() { [id] => (target(id)?, None), [id, a] => (target(id)?, Some(a.as_str())), _ => bail!("Use agents ID [AGENT] [--json]") };
