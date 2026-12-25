@@ -708,6 +708,32 @@ fn a_run_queues_its_tasks_as_the_person_set_it_up() {
 }
 
 #[test]
+fn a_plan_that_runs_once_is_archived_with_its_last_task() {
+    for once in [true, false] {
+        let (_temp, project) = board_with(&json!({
+            "v": 2,
+            "name": "Ship it",
+            "review": "model",
+            "reusable": !once,
+            "permission": "edits",
+            "provider": "claude",
+            "steps": [
+                { "id": "one", "title": "One", "goal": "Begin" },
+                { "id": "two", "title": "Two", "goal": "Go on", "after": ["one"] }
+            ]
+        }));
+        let file = project.join(".entomatica/plans/shared/ship.plan.json");
+        let snapshot = approved(&project, &[]);
+        said(&project, &["plans", "run", &snapshot]);
+        said(&project, &["done", "1"]);
+        assert!(file.exists(), "a task of it is still open");
+        said(&project, &["done", "2"]);
+        assert_eq!(file.exists(), !once);
+        assert_eq!(project.join(".entomatica/plans/archive/ship.plan.json").exists(), once);
+    }
+}
+
+#[test]
 fn a_run_that_cannot_be_right_queues_nothing() {
     let plan = json!({
         "v": 1,

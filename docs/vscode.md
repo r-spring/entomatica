@@ -160,7 +160,7 @@ Saved prompts and model lists need the `entomatica` command 0.5.0 or later. With
 
 ## Plans
 
-A plan is a JSON file in `.entomatica/plans/` that lists steps, each a task of its own ([the command's reference](reference.md#plans) says what goes in one). **Run a plan…**, on New task and in the Command Palette, shows the project's plans, and a click opens one in a window. In a project with none it says where plans go, and can make an example or open the docs. It needs a command newer than 0.29.1.
+A plan is a JSON file in `.entomatica/plans/` that lists steps, each a task of its own ([the command's reference](reference.md#plans) says what goes in one). **Run a plan…**, on New task and in the Command Palette, shows the project's plans, and a click opens one in a window. In a project with none it says where plans go, and can make an example or open the docs. It needs the `entomatica` command 0.30.0 or later.
 
 - **Setup** has the agent, account, model, effort and permissions for every step, and the plan's values. **Steps** has the same menus for one step. A menu you leave alone says what applies. What you choose for one step comes first, then what the plan gives that step, then what you choose for every step, then what the plan gives them all.
 - **Order** draws what waits for what. Steps can be moved, and made to wait for one another or not. **Presets** keeps your agents and settings for another run. The plan's file is never changed.

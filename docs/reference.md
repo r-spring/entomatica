@@ -268,6 +268,7 @@ A plan is one JSON file that lists steps, each a task of its own. Plans are kept
 `steps` wins over what the plan gives that step, which wins over `defaults`, which win over what the plan gives every step. An empty text is the agent's own default. An account, a model or an effort meant for another agent than the step's is passed over. `order` names every step once.
 
 - Each task is checked as `add` checks one, and its account must be on `account list`. When one cannot be added, or has no agent, none is.
+- A version 2 plan with `"reusable": false` moves to `.entomatica/plans/archive/` when the last of its tasks is done. Every other plan stays on the list for another run.
 - `max_running` and `resources` shape the order `plans preview` and `plans dag` show. The board does not hold tasks to them: how many run at once is its own number of slots.
 
 ## Saved prompts

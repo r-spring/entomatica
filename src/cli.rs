@@ -1008,6 +1008,23 @@ fn handoff_left(db: &mut Board, id: u32) {
     }
 }
 
+// A plan that says it runs once ("reusable": false) moves to the archive when the last of its tasks is
+// done. Any other stays on the list for another run.
+fn plan_ended(db: &mut Board, id: u32) {
+    let Ok(Some(plan)) = db.fact(id, "plan.file") else {
+        return;
+    };
+    let tasks = db.facts("plan.file").unwrap_or_default();
+    let open = tasks.iter().any(|(other, of)| *of == plan && db.task(*other).is_ok_and(|t| t.state != "done"));
+    if open {
+        return;
+    }
+    match crate::plans::archive_plan(&db.project, &plan) {
+        Ok(_) => println!("The last task of plan {plan} is done, so the plan moved to .entomatica/plans/archive."),
+        Err(err) => eprintln!("Plan {plan} stays where it is: {err:#}"),
+    }
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3153,6 +3170,7 @@ fn command() -> Result<u8> {
                 );
                 finish::context_write_back(&mut db, id);
                 handoff_left(&mut db, id);
+                plan_ended(&mut db, id);
             }
         }
         "merge" => {
@@ -3209,6 +3227,7 @@ fn command() -> Result<u8> {
             );
             if outcome.is_ok() {
                 handoff_left(&mut db, id);
+                plan_ended(&mut db, id);
             }
             return paused(o.has("pause"), outcome.map(|()| 0));
         }
@@ -4159,7 +4178,9 @@ fn command() -> Result<u8> {
                             fields.after = Some(after_ids);
                         }
                         let id = db.add(Some(&spec.title), true, true, &fields)?;
-                        let _ = db.set_fact(id, "plan.file", &plan_run.name);
+                        if plan_run.once {
+                            db.set_fact(id, "plan.file", &plan_run.plan)?;
+                        }
                         if let (true, Some(d)) = (spec.may_open, spec.delegation) {
                             let limits = crate::board::delegation::Limits {
                                 open: Some(d.open),

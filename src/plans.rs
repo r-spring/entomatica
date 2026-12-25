@@ -1709,7 +1709,7 @@ impl Preview {
         let caps = p.capacities();
         let _ = writeln!(
             out,
-            "At most {} step{} at once. Resources: {}.",
+            "The waves are worked out for at most {} step{} at once. The board runs as many as it has free slots. Resources: {}.",
             p.running(),
             if p.running() == 1 { "" } else { "s" },
             if caps.is_empty() { "none".to_owned() } else { caps.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ") }
@@ -1989,6 +1989,8 @@ pub struct Run {
     pub waves: Vec<Vec<String>>,
     pub max_running: u32,
     pub capacities: BTreeMap<String, u32>,
+    /// The plan says it is not reusable, so it is archived when all its tasks are done.
+    pub once: bool,
 }
 
 impl Run {
@@ -2044,6 +2046,7 @@ pub fn run_plan(project: &Path, snapshot: &Path, catalogue: &Checks, hash: HashF
         waves: waves(&d, plan.running()),
         max_running: plan.running(),
         capacities,
+        once: plan.reusable == Some(false),
         specs,
     })
 }
