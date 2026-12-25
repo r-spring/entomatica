@@ -5080,10 +5080,10 @@ class Client {
     }
   }
 
-  // Ensure a resumed Claude panel conversation's transcript is visible to BOTH the IDE's Claude Code
-  // extension (under the IDE's CLAUDE_CONFIG_DIR + main workspace folder) and the task's own Claude
-  // process (under the task's account config dir + task worktree/folder) via hard links — same
-  // append-only file, never a copy. Adapted from `locateTranscript` / `linkTranscript` /
+  // Before a Claude conversation is shown or resumed, make its transcript visible to BOTH the IDE's
+  // Claude Code extension (under each config folder it may read + main workspace folder) and the
+  // task's own Claude process (under the task's account config dir + task worktree/folder) via hard
+  // links — same append-only file, never a copy. A panel that does not find it opens blank. Adapted from `locateTranscript` / `linkTranscript` /
   // `linkIntoHistory` in `src/board.ts` and `src/sessions.ts` (r-spring/entomatical,
   // development/entomatica at 1a7e7f0, GNU GPL v3).
   prepareClaudePanelResume(task) {
@@ -5094,6 +5094,11 @@ class Client {
     const defaultDir = path.join(os.homedir(), '.claude');
     const sanitize = (p) => String(p || '').replace(/[^A-Za-z0-9]/g, '-');
     const transcriptAt = (dir, cwd) => path.join(dir, 'projects', sanitize(cwd), `${session}.jsonl`);
+    // While claudeProcessWrapper is set, which Connect does, Claude Code (read in 2.1.358) lists its
+    // conversations from the editor's own CLAUDE_CONFIG_DIR, else ~/.claude, whatever folder its
+    // environmentVariables setting names. That one is what the claude it starts gets. So both count.
+    const own = process.env.CLAUDE_CONFIG_DIR;
+    const editorDir = own && path.isAbsolute(own) ? own : defaultDir;
     const ideDir = (() => {
       try {
         const vars = vscode.workspace.getConfiguration(WRAPPER_SECTION).get('environmentVariables');
@@ -5107,7 +5112,7 @@ class Client {
       } catch {
         // Fall back to env/default.
       }
-      return (process.env.CLAUDE_CONFIG_DIR && path.isAbsolute(process.env.CLAUDE_CONFIG_DIR) ? process.env.CLAUDE_CONFIG_DIR : '') || defaultDir;
+      return editorDir;
     })();
     const taskCwd = task.isolated ? path.join(root, '.entomatica', 'worktrees', String(task.id)) : root;
     const claudeDirs = [];
@@ -5129,6 +5134,7 @@ class Client {
     }
     pushDir(taskDir);
     pushDir(ideDir);
+    pushDir(editorDir);
     pushDir(defaultDir);
     for (const r of Array.isArray(this.usage) ? this.usage : []) {
       if (r && r.provider === 'claude' && typeof r.dir === 'string' && r.dir.trim()) pushDir(r.dir.trim());
@@ -5183,6 +5189,7 @@ class Client {
     };
     hardLink(transcriptAt(taskDir, taskCwd));
     hardLink(transcriptAt(ideDir, root));
+    hardLink(transcriptAt(editorDir, root));
   }
 
   async startInPanel(task, automatic = false, opts = {}) {
@@ -5290,6 +5297,7 @@ class Client {
     const groups = vscode.window.tabGroups;
     const front = () => groups && groups.activeTabGroup && groups.activeTabGroup.activeTab;
     const before = front();
+    this.prepareClaudePanelResume(task);
     try {
       await vscode.commands.executeCommand(OPEN_PANEL, task.session);
     } catch (error) {
