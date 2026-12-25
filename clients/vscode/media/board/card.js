@@ -431,10 +431,11 @@ function cardActions(t, full) {
     if (t.provider) { main.push(resumeBtn("b-sec")); rest.push(returnToQueue()); }
     else main.push(returnToQueue());
   }
-  // Every card sitting in the Review column gets a Finish button, including an idle running panel
-  // or held session. Finish stops the card, closes its panel and kills helper processes first,
+  // Every card in Review or Needs you gets the same Finish button, whatever its state: an idle or
+  // asking session, a failed one or a lost one. In Needs you what answers it stays first. Finish stops the card, closes its panel and kills helper processes first,
   // then commits, merges, checks, fast-forwards, pushes (for worktree tasks), and marks it done.
-  if (columnOf(t) === "review" && finishing()) {
+  const needsYou = columnOf(t) === "needs-input";
+  if ((needsYou || columnOf(t) === "review") && finishing()) {
     const finStage = state.finishing?.[t.id];
     if (finStage) {
       const busy = taskAction(t, "Finishing…", "finishReview", `Finish in progress: ${finStage}. Click to show Entomatica: Finish output.`, "b-pri", "spin");
@@ -443,7 +444,8 @@ function cardActions(t, full) {
       const finishTip = t.isolated
         ? "Stop the card, close its panel and kill helper processes, then commit, merge, run checks, push, remove its worktree, and mark it done. Verbose output goes to Entomatica: Finish."
         : "Stop the card, close its panel and kill helper processes, then mark it done. No branch is merged or pushed because this task worked in the main folder.";
-      main.unshift(taskAction(t, "Finish", "finishReview", finishTip, "b-pri", "done"));
+      const finish = taskAction(t, "Finish", "finishReview", (asks ? "Its question is left unanswered. " : "") + finishTip, needsYou ? "b-sec" : "b-pri", "done");
+      if (needsYou) main.push(finish); else main.unshift(finish);
       if (t.isolated) {
         rest.unshift(taskAction(t, "Finish locally (no push)", "finishReviewLocal", "Stop the card, close its panel, commit, merge into the local branch, remove its worktree and branch, and mark it done without pushing to any remote.", "b-sec", "done"));
       }
@@ -518,7 +520,7 @@ function cardActions(t, full) {
     if (finishing() && t.state !== "interrupted") {
       // A finished task has no branch left. One marked done by hand may still have its work to bring in.
       const branch = changesOf(t)?.data?.has_branch;
-      if (t.isolated && columnOf(t) !== "review" && (t.state === "done" ? branch === true : branch !== false)) {
+      if (t.isolated && columnOf(t) !== "review" && !needsYou && (t.state === "done" ? branch === true : branch !== false)) {
         card.push(taskAction(t, "Finish…", "finish", "Commit its work, bring it into the project’s branch after its checks pass, then remove its folder and branch and mark it done. Pushes only if you choose to. You confirm first."));
       }
       if (hasChecks(t)) card.push(taskAction(t, "Run checks", "check", "Run its checks where its work is, in a terminal you can watch"));

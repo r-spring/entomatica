@@ -2936,7 +2936,7 @@ class Client {
       },
       yes,
     );
-    if (answer === yes) await this.run(['resolve', String(id)]);
+    return answer === yes && this.run(['resolve', String(id)]);
   }
 
   // Mark done. From Review it is the card's main button and runs at once, as it always has. From
@@ -3220,7 +3220,7 @@ class Client {
     }, () => {});
   }
 
-  // Finish from the Review column (or modern Finish… modal): serialize repo mutations across cards,
+  // Finish from the Review or Needs you column (or modern Finish… modal): serialize repo mutations across cards,
   // stop card -> close panel & kill helper processes -> repository actions (commit -> merge -> check
   // -> fast-forward -> optional push -> cleanup -> mark done) with live card status and verbose
   // streaming output in the Entomatica: Finish output channel.
@@ -3234,6 +3234,9 @@ class Client {
       this.showFinishOutput();
       return;
     }
+    // A lost session's program may still be writing. Only the person can say it has stopped, so
+    // Finish asks that first and goes on by itself on yes.
+    if (task.state === 'interrupted' && !(await this.resolveTask(id))) return;
     this.finishingIds.add(id);
     this.finishLogs.delete(id);
     this.post({ type: 'finishLog', id, log: null });

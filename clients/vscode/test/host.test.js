@@ -2870,6 +2870,34 @@ test('Stop also stops what the task\u2019s session started, at any depth, and no
   assert.deepEqual(page.last('delegationLog'), { type: 'delegationLog', id: 1, log, error: '' });
 });
 
+test('Finish on a Needs you card ends an asking session, takes a failed one as it is, and asks first whether a lost one has stopped', async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  for (const title of ['Asking', 'Failed', 'Lost']) await s.say({ type: 'add', title, provider: 'claude', place: 'terminal', prompt: 'Go' });
+  const [asking, failed, lost] = s.fake.board.tasks;
+  Object.assign(asking, { state: 'running', group: 'needs-input', attention: 'asked', attempt: 1, pid: 4001 });
+  Object.assign(failed, { state: 'failed', group: 'needs-input', attempt: 1 });
+  Object.assign(lost, { state: 'interrupted', group: 'needs-input', attempt: 1 });
+  await s.say({ type: 'refresh' });
+  const run = s.fake.run;
+  s.fake.run = (argv, done) => {
+    if (argv.includes('stop')) Object.assign(asking, { state: 'review', group: 'review', attention: '' });
+    if (argv.includes('resolve')) Object.assign(lost, { state: 'review', group: 'review' });
+    return run(argv, done);
+  };
+  await s.say({ type: 'finishReview', id: 1 });
+  await s.say({ type: 'finishReview', id: 2 });
+  assert.deepEqual(s.fake.sent('stop'), [['stop', '1']]);
+  assert.deepEqual(s.fake.sent('done'), [['done', '1'], ['done', '2']]);
+
+  await s.say({ type: 'finishReview', id: 3 });
+  assert.match(s.shown.asked[s.shown.asked.length - 1].text, /Has the program for task #3 stopped\?/);
+  assert.equal(s.fake.sent('done').length, 2, 'nothing runs on no');
+  s.answers.push('It has stopped');
+  await s.say({ type: 'finishReview', id: 3 });
+  assert.deepEqual(s.fake.sent('resolve'), [['resolve', '3']]);
+  assert.deepEqual(s.fake.sent('done')[2], ['done', '3']);
+});
+
 test('finishReview stops, closes panel first, streams verbose output, and fixFinishError opens a fresh session', async (t) => {
   const s = await open(t, true, { command: '0.26.0' });
   const order = [];
