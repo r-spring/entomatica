@@ -27,7 +27,7 @@ function page(more = {}) {
     taskAction: (t, label, type, title, kind) => { const b = made(label, title, kind); b.dataset.cardAction = type; return b; },
     placeWords: () => 'this terminal', panelName: () => 'Claude’s panel', startHint: () => 'Start it', columnOf: (t) => t.group || t.state,
     scheduling: () => true, scheduledNow: () => false, waiting: () => false, handing: () => true, finishing: () => true, stopsAnywhere: () => true, agyPanels: () => true,
-    boardControlVisible: () => true, codexPanelTask: () => false, grokPanelTask: () => false, agyLive: () => false,
+    partOn: () => true, asPart: (_id, node) => node, codexPanelTask: () => false, grokPanelTask: () => false, agyLive: () => false,
     detailOf: () => null, hasChecks: () => true, mayAllowDelegation: () => false, holdsDelegation: () => false, deliverable: (t) => t.isolated && t.state !== 'done',
     cardStopButton: () => null, composeSubtask() {}, openTaskEditor() {}, openCarryOn() {}, BoardPr: { openCreate() {} },
   });

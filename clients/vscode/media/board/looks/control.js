@@ -128,7 +128,7 @@
   // board's own (arrange.js), so the same press reorders a card in its list or hands it to an agent.
   const dockable = (tile) => tile.classList.contains("cd-card") && renderTasksById.get(tile.dataset.id)?.state === "queued";
   function dockTargets(tile) {
-    if (!dockable(tile)) return null;
+    if (!dockable(tile) || !partOn("control.dockDrop")) return null;
     const docks = [...boardRoot.querySelectorAll(".cd-dock")], id = tile.dataset.id;
     for (const d of docks) d.classList.add("drag-target");
     const over = (x, y) => {
@@ -315,6 +315,7 @@
       title: "Open the New task form to create and start (or queue) a task (shortcut: N).",
       onclick: () => openComposer(),
     }, icon("plus"), "Task");
+    asPart("strip.slots", slotsBtn); asPart("strip.accounts", acctBtn);
     slots.fleet.replaceChildren(...docks, el("div", { className: "cd-fleet-ctl" }, newBtn, slotsBtn, acctBtn));
   }
 
@@ -330,7 +331,7 @@
     const urgent = decisionCards(model.tasks);
     slots.decisions.hidden = !urgent.length;
     if (!urgent.length) { slots.decisions.replaceChildren(); return; }
-    const shown = urgent.slice(0, 3);
+    const shown = urgent.slice(0, partValue("control.decisionsMost") || 3);
     const extra = urgent.length - shown.length;
     const rows = shown.map((t) => {
       const key = providerKey(t), line = statusLine(t);
@@ -361,6 +362,8 @@
   // Peek opens the card on the board, where a click elsewhere on it brings up its session (bar.js).
   const peekOf = (t, main) => ({ t, id: t.id, status: columnOf(t), title: t.title, main });
 
+  const accountMark = (t) => (t.account ? asPart("card.account", el("span", { textContent: t.account })) : null);
+
   function controlCardEl(t) {
     const st = columnOf(t), info = STATUS_INFO[st] || STATUS_INFO.queued, key = providerKey(t);
     const perm = permPosture(t.permission), line = statusLine(t);
@@ -378,8 +381,8 @@
         el("span", { className: "cd-agent" }, el("span", { className: "cd-dot" }), providerLabel(t), modelName(t) ? ` · ${modelName(t)}` : ""),
         effortMeterEl(t.effort, key),
         permBadgeEl(t.permission, t.provider),
-        t.account ? el("span", { textContent: t.account }) : null,
-        t.isolated ? el("span", { textContent: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." }) : null,
+        accountMark(t),
+        t.isolated ? asPart("card.worktree", el("span", { textContent: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." })) : null,
         ...noticeChips(t)),
       line.text && !saidRepeats(t, line) ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null, saidEl(t),
       BoardAgents.strip(t),
@@ -439,7 +442,7 @@
         el("span", { className: "cd-agent" }, el("span", { className: "cd-dot" }), providerLabel(t), modelName(t) ? ` · ${modelName(t)}` : ""),
         effortMeterEl(t.effort, key),
         permBadgeEl(t.permission, t.provider),
-        t.account ? el("span", { textContent: t.account }) : null,
+        accountMark(t),
         ...noticeChips(t)),
       line.text && !saidRepeats(t, line) ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null, saidEl(t),
       BoardAgents.strip(t),
@@ -462,7 +465,7 @@
       return;
     }
     if (model.none) { slots.body.replaceChildren(el("p", { className: "none", textContent: "No cards match." })); return; }
-    const pods = buildPods(inOrder(model));
+    const pods = partOn("control.pods") ? buildPods(inOrder(model)) : inOrder(model).map((root) => ({ root, kids: [] }));
     const buckets = { active: [], review: [], queued: [], done: [] };
     for (const p of pods) buckets[podColumn(p)].push(p);
 
@@ -478,7 +481,7 @@
     const grid = el("div", { className: "cd-grid" },
       makeCol("Running & Needs You", "running", buckets.active, "No active agents. Pick a Run Recipe above or start a queued card."),
       makeCol("Review", "review", buckets.review, "Nothing waiting for review."),
-      makeCol("Queued", "queued", buckets.queued, "Queue empty. Drag any queued card onto a provider dock above to route it."));
+      makeCol("Queued", "queued", buckets.queued, partOn("control.docks") && partOn("control.dockDrop") ? "Queue empty. Drag any queued card onto a provider dock above to route it." : "Queue empty."));
 
     const parts = [grid];
     if (buckets.done.length) {

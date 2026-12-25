@@ -6,8 +6,7 @@
 // repository, imported from development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
 // GNU GPL version 3 by its LICENSE file): media/copy-select.js (F142 in its list).
 // Changed: made once here for this page, sending "copyText" to the editor, and holding only the
-// redraws the editor asks for (queueRender in board.js). There was no setting for it there, so it is
-// always on here too.
+// redraws the editor asks for (queueRender in board.js). It is a switch in Settings (keys.copyOnSelect).
 const copyOnSelect = (() => {
   const HOLD_MS = 2_000, MAX = 1_000_000;
   let down = false, since = 0, held = false, timer;
@@ -26,7 +25,7 @@ const copyOnSelect = (() => {
     const text = readOnlyBox() || selected();
     if (!text) return;
     since = Date.now(); held = true; clearTimeout(timer); timer = setTimeout(letGo, HOLD_MS);
-    send("copyText", { text: text.length > MAX ? text.slice(0, MAX) : text });
+    if (partOn("keys.copyOnSelect")) send("copyText", { text: text.length > MAX ? text.slice(0, MAX) : text });
   };
   const cancelPointer = () => { if (down) { down = false; letGo(); } };
   window.addEventListener("pointerdown", (e) => { if (e.button === 0) { down = true; held = true; } }, true);

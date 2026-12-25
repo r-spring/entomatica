@@ -3,7 +3,7 @@
 //   media/board/looks/lanes.js
 // Changed: the lanes keep their set widths, so dragging a lane wider is taken out, and the three names
 // below stand in for that part. Dragging a card up or down its lane is in arrange.js (arrangeTile,
-// saveLayout), and only changes the order shown. A tile's size is one choice in Controls,
+// saveLayout), and only changes the order shown. A tile's size is one choice in Settings,
 // not dragged. An empty lane says "No tasks here." in place of "No cards here.". A lane holds its order
 // while keyboard focus is in it as well as while the pointer is (holdLane), holds again at once after
 // you move a card in it, and the one lane of the narrow view holds too. There is no Freeze batch.
@@ -27,7 +27,7 @@ function syncLanesContent(container, afterNode, model, group) {
   const trees = localTreeLayout(cards, model.treeIndex);
   reconcileKeyed(container, cards, (t) => t.id, (t) => {
     const tr = trees.get(t.id);
-    return `${summarySig(t, { kid: (tr?.depth || 0) > 0, tree: tr })}|${boardUi.cardSize}`;
+    return summarySig(t, { kid: (tr?.depth || 0) > 0, tree: tr });
   }, (t) => lanesTile(t, trees.get(t.id)), afterNode, noneEl || archEl || null);
 }
 

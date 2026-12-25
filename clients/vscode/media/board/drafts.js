@@ -242,11 +242,11 @@
     return { value: head + after, caret: head.length };
   }
 
-  function wirePasteAttachment(box, { target = 'new', send, readBase64 } = {}) {
+  function wirePasteAttachment(box, { target = 'new', send, readBase64, wanted = () => true } = {}) {
     if (!box || typeof box.addEventListener !== 'function') return () => {};
     const handler = (e) => {
       const files = shouldHandlePasteFiles(e && e.clipboardData);
-      if (!files.length) return;
+      if (!files.length || !wanted()) return;
       if (typeof e.preventDefault === 'function') e.preventDefault();
       void preparePastedFiles(files, readBase64).then((payload) => {
         if (typeof send === 'function') send('attachData', { target, ...payload });

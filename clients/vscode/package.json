@@ -344,17 +344,17 @@
       "view/title": [
         {
           "command": "entomatica.addTask",
-          "when": "view == entomatica.board",
+          "when": "view == entomatica.board && !entomatica.off.addTask",
           "group": "navigation@1"
         },
         {
           "command": "entomatica.openBoard",
-          "when": "view == entomatica.board",
+          "when": "view == entomatica.board && !entomatica.off.openBoard",
           "group": "navigation@2"
         },
         {
           "command": "entomatica.search",
-          "when": "view == entomatica.board && entomatica.on && entomatica.newer",
+          "when": "view == entomatica.board && entomatica.on && entomatica.newer && !entomatica.off.search",
           "group": "navigation@3"
         },
         {
@@ -558,7 +558,7 @@
   },
   "scripts": {
     "vscode:prepublish": "node recorder/build.js",
-    "test": "node --test test/host.test.js test/bundled-cli.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/integrations.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/card-badges.test.js test/card-actions.test.js test/agents.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js test/usage-meters.test.js",
+    "test": "node --test test/host.test.js test/bundled-cli.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/integrations.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/card-badges.test.js test/card-actions.test.js test/agents.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js test/usage-meters.test.js test/parts.test.js",
     "test:page": "node --test \"test/page/*.page.js\"",
     "package": "npx --yes @vscode/vsce package --no-dependencies -o entomatica.vsix",
     "install-local": "npm run package && code --install-extension entomatica.vsix --force"

@@ -16,6 +16,13 @@ const path = require('path');
 const { StringDecoder } = require('string_decoder');
 // The files of the board page, in the order they load.
 const PAGE = require('./media/board/manifest.js');
+// Every part of the board that can be shown, hidden or set (Settings; `entomatica look parts`).
+const PART_LIST = require('./media/board/parts.json');
+const PARTS = new Map(PART_LIST.parts.map((part) => [part.id, part]));
+// The first command that sets one part of the look at a time.
+const LOOK_PARTS = '0.30.0';
+// What VS Code Settings has for this extension, for the board's own Settings page.
+const SETTINGS_HERE = require('./package.json').contributes.configuration.properties;
 // Dictate: the microphone and the local speech programs.
 const speech = require('./speech.js');
 const { createSpeechSetup } = require('./speech-setup.js');
@@ -1131,7 +1138,9 @@ class Client {
       post: (webview, message) => webview.postMessage(message),
     });
     this.output = undefined; // the error log, made the first time it is shown
-    this.lookNext = undefined;
+    this.lookWork = []; // what is still to be written: a whole look, or some of its parts
+    this.partsTold = '';
+    this.settingsShown = false; // a page has asked for this extension's settings, and follows them
     this.lookBusy = false;
     this.prefs_ = Promise.resolve();
     this.asked = undefined; // something a command wants the page to do once it is open
@@ -1270,6 +1279,7 @@ class Client {
           this.syncPolicyPrefs();
         }
         if (event.affectsConfiguration('entomatica')) this.refresh();
+        if (event.affectsConfiguration('entomatica') && this.settingsShown) this.post(this.settingsMessage());
         // Codex's setting changed: said once if another app took it, and nothing is changed back.
         if (event.affectsConfiguration(CODEX_SECTION + '.' + CODEX_KEY)) this.codexSettingChanged();
         // Claude's or Grok's, by hand or in another window: their switches in Settings follow it.
@@ -1594,7 +1604,7 @@ class Client {
 
   showStatus() {
     const board = this.state && this.state.mode === 'board' ? this.board : undefined;
-    if (!board) {
+    if (!board || !this.part('vscode.statusBar')) {
       this.status.hide();
       return;
     }
@@ -1751,9 +1761,7 @@ class Client {
       case 'look': {
         // While a look from this window is on its way to the command, what the command still holds is old.
         if (this.lookBusy) return;
-        const look = message.look && typeof message.look === 'object' && !Array.isArray(message.look) ? message.look : {};
-        if (this.look && stable(look) === stable(this.look)) return;
-        this.look = look;
+        if (!this.takeLook(message.look)) return;
         break;
       }
       case 'accounts':
@@ -1939,14 +1947,18 @@ class Client {
       latest.set(id, said);
     }
     // The bell keeps each one, also with the messages turned off: it is only a list on the page.
+    const BELL = { 'needs-you': 'bell.needsYou', finished: 'bell.finished', error: 'bell.error' };
     for (const [id, said] of latest) {
+      if (!this.part(BELL[said.kind] || 'bell.other')) continue;
       const task = this.task(id);
       this.bell.push({ kind: said.kind, title: `${task ? `#${id} ${short(task.title)}` : `Task #${id}`} ${said.text}`, cardId: String(id) });
     }
     if (vscode.workspace.getConfiguration('entomatica').get('notifications', true) === false) return;
     for (const [id, said] of latest) {
+      const limit = said.text === 'stopped at a usage limit.';
       // limitStops says that one, with a sign-in to move to.
-      if (said.text === 'stopped at a usage limit.' && this.signing()) continue;
+      if (limit && this.signing()) continue;
+      if (!this.part(limit ? 'msg.limit' : said.kind === 'needs-you' ? 'msg.needsYou' : said.kind === 'finished' ? 'msg.finished' : 'msg.failed')) continue;
       const task = this.task(id);
       const name = task ? `#${id} ${short(task.title)}` : `Task #${id}`;
       const show = said.warn ? 'showWarningMessage' : 'showInformationMessage';
@@ -2141,7 +2153,7 @@ class Client {
     }
   }
 
-  // Controls: every how many turns a worktree task added from now on syncs its work to main. Tasks
+  // Settings: every how many turns a worktree task added from now on syncs its work to main. Tasks
   // already on the board keep their own setting.
   async deliverEvery(value) {
     if (!this.awake()) return;
@@ -4403,7 +4415,7 @@ class Client {
     // Codex's panel has this window's one sign-in, so on another one the task goes on in a terminal.
     if (plan.next && task.provider === 'codex' && task.place === 'panel' && atLeast(this.command, FINISH_VERBOSE)) Object.assign(plan, { place: 'terminal', args: ['--next', '--place', 'terminal'] });
     if (plan.next && this.movesOnItself()) return this.moveOn(id, plan);
-    if (vscode.workspace.getConfiguration('entomatica').get('notifications', true) === false) return;
+    if (vscode.workspace.getConfiguration('entomatica').get('notifications', true) === false || !this.part('msg.limit')) return;
     if (!plan.next) {
       const answer = await vscode.window.showWarningMessage(
         `Entomatica: ${name} stopped at a usage limit, and no other ${PROVIDERS[plan.provider]} sign-in can take it now.`,
@@ -5438,35 +5450,120 @@ class Client {
   // ---- The look, and what one board remembers ----------------------------------------------------
 
   // The look belongs to the user and every board and client shares it, so the command keeps it.
-  // The newest one wins: a look still on its way is replaced by the one after it.
+  // A look saved whole is what the page shows, so it stands for everything still to be written.
   saveLook(look, from) {
     if (!look || typeof look !== 'object' || Array.isArray(look)) return;
     if (Buffer.byteLength(JSON.stringify(look)) > LOOK_LIMIT) {
       vscode.window.showErrorMessage('Entomatica: that look is larger than 512 KiB and was not saved.');
       return;
     }
+    this.lookWork = [{ look }];
+    return this.showLook(look, from);
+  }
+
+  // Parts of the board that were set in Settings. Only those are written, so what another board or a
+  // terminal set meanwhile stays. A command too old to know them is given the whole look.
+  saveLookParts(message, from) {
+    if (!atLeast(this.command, LOOK_PARTS)) return this.saveLook(message.look, from);
+    const given = message.set && typeof message.set === 'object' && !Array.isArray(message.set) ? message.set : {};
+    const set = Object.entries(given).filter(([id, value]) => PARTS.has(id) && (typeof value === 'boolean' || typeof value === 'string' || Number.isInteger(value)));
+    const unset = (Array.isArray(message.unset) ? message.unset : []).filter((id) => PARTS.has(id));
+    if (!set.length && !unset.length) return;
+    this.lookWork.push({ set, unset });
+    return this.showLook(message.look, from);
+  }
+
+  showLook(look, from) {
+    if (this.takeLook(look)) for (const sink of this.sinks) if (sink.webview !== from) sink.webview.postMessage({ type: 'look', look: this.look });
+    if (!this.lookBusy) return this.writeLook();
+  }
+
+  // Whether it is another look than the one shown until now.
+  takeLook(given) {
+    const look = given && typeof given === 'object' && !Array.isArray(given) ? given : {};
+    if (this.look && stable(look) === stable(this.look)) return false;
     this.look = look;
-    for (const sink of this.sinks) if (sink.webview !== from) sink.webview.postMessage({ type: 'look', look });
-    this.lookNext = look;
-    if (!this.lookBusy) this.writeLook();
+    this.showParts();
+    return true;
   }
 
   async writeLook() {
+    const cli = cliPath();
     this.lookBusy = true;
     try {
-      while (this.lookNext) {
-        const text = JSON.stringify(this.lookNext);
-        this.lookNext = undefined;
-        const cli = cliPath();
-        if (!cli) return;
-        const out = await this.withFile('look', text, (file) => exec(cli, ['look', '--set-file', file]));
-        if (!out.ok) vscode.window.showErrorMessage('Entomatica: the look was not saved. ' + out.error);
+      while (cli && this.lookWork.length) {
+        const { look, set, unset } = this.lookWork.shift();
+        const calls = look ? [() => this.withFile('look', JSON.stringify(look), (file) => exec(cli, ['look', '--set-file', file]))]
+          : [set.length ? () => exec(cli, ['look', 'set', ...set.flatMap(([id, value]) => [id, String(value)])]) : null, unset.length ? () => exec(cli, ['look', 'unset', ...unset]) : null].filter(Boolean);
+        let refused = false;
+        for (const call of calls) {
+          const out = await call();
+          if (!out.ok) { refused = true; vscode.window.showErrorMessage('Entomatica: the look was not saved. ' + out.error); }
+        }
+        // What was set elsewhere while this was on its way, and what the command refused.
+        if (this.lookWork.length || (look && !refused)) continue;
+        const kept = await exec(cli, ['look']);
+        let now;
+        try { now = kept.ok ? JSON.parse(kept.stdout) : undefined; } catch { /* a look that cannot be read is left as it is shown */ }
+        if (now && !this.lookWork.length && this.takeLook(now)) this.post({ type: 'look', look: this.look });
       }
     } catch (error) {
       vscode.window.showErrorMessage('Entomatica: the look was not saved. ' + reason(error));
     } finally {
       this.lookBusy = false;
     }
+  }
+
+  // One part of the board as the shared look has it, or its default.
+  part(id) {
+    const known = PARTS.get(id), standard = known.default !== undefined ? known.default : !known.kind;
+    const kept = this.look && this.look.parts && typeof this.look.parts === 'object' ? this.look.parts[id] : undefined;
+    return typeof kept === typeof standard ? kept : standard;
+  }
+
+  // The parts that are the editor's own: the buttons over the board, the status bar and the bell.
+  showParts() {
+    const now = ['addTask', 'openBoard', 'search'].map((name) => [name, !this.part('vscode.' + name)]), told = JSON.stringify(now);
+    if (told !== this.partsTold && (this.partsTold || now.some(([, off]) => off))) {
+      this.partsTold = told;
+      for (const [name, off] of now) vscode.commands.executeCommand('setContext', 'entomatica.off.' + name, off);
+    }
+    this.bell.keep(this.part('bell.keep'));
+    this.showStatus();
+  }
+
+  // ---- This extension's settings, on the board's Settings page -----------------------------------
+
+  // As VS Code Settings lists them: each with its name, what it takes, and whether it was set.
+  settingsMessage() {
+    const config = vscode.workspace.getConfiguration('entomatica');
+    const words = (text) => text.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, (c) => c.toUpperCase());
+    const settings = Object.entries(SETTINGS_HERE).map(([key, about]) => {
+      const name = key.slice('entomatica.'.length), path_ = name.split('.').map(words), last = path_.pop(), seen = config.inspect ? config.inspect(name) : undefined;
+      return { key, name: path_.length ? `${path_.join(' › ')}: ${last}` : last, type: about.type, about: String(about.markdownDescription || about.description || '').replace(/[`*]|#(?=[\w.]+#)|(?<=[\w.])#/g, ''),
+        value: config.get(name, about.default), own: !!seen && [seen.globalValue, seen.workspaceValue, seen.workspaceFolderValue].some((v) => v !== undefined),
+        ...(about.enum ? { choices: about.enum.map((value, i) => [value, (about.enumItemLabels || [])[i] || value, false, (about.enumDescriptions || [])[i] || '']) } : {}),
+        ...(about.minimum !== undefined ? { min: about.minimum } : {}), ...(about.maximum !== undefined ? { max: about.maximum } : {}) };
+    });
+    return { type: 'vscodeSettings', settings };
+  }
+
+  // One of them, changed on the board: where it has a value already, else for every folder. Nothing
+  // given puts it back to its default.
+  async setSetting(key, value) {
+    const about = typeof key === 'string' && Object.hasOwn(SETTINGS_HERE, key) ? SETTINGS_HERE[key] : undefined;
+    if (!about) return;
+    const fits = value === undefined || (about.enum ? about.enum.includes(value)
+      : about.type === 'boolean' ? typeof value === 'boolean'
+      : about.type === 'number' || about.type === 'integer' ? Number.isFinite(value) && (about.type !== 'integer' || Number.isInteger(value)) && value >= (about.minimum ?? -Infinity) && value <= (about.maximum ?? Infinity)
+      : about.type === 'array' ? Array.isArray(value) && value.every((v) => typeof v === 'string') : typeof value === 'string');
+    if (fits) {
+      const config = vscode.workspace.getConfiguration('entomatica'), name = key.slice('entomatica.'.length), seen = config.inspect(name) || {}, { Global, Workspace, WorkspaceFolder } = vscode.ConfigurationTarget;
+      const has = [[WorkspaceFolder, seen.workspaceFolderValue], [Workspace, seen.workspaceValue], [Global, seen.globalValue]].filter(([, kept]) => kept !== undefined).map(([target]) => target);
+      if (value === undefined) for (const target of has) await config.update(name, undefined, target);
+      else await config.update(name, value, has[0] ?? Global);
+    }
+    this.post(this.settingsMessage());
   }
 
   // What one board remembers for its clients: pinned tasks and each workspace's lists. One at a
@@ -7057,6 +7154,13 @@ class Client {
         return this.ask({ type: message.type === 'agentBefore' ? 'agent_before' : 'agent_entry', id: message.id, agent: message.agent, o: message.o, i: Number.isSafeInteger(message.i) && message.i >= 0 ? message.i : 0 });
       case 'look':
         return this.saveLook(message.look, webview);
+      case 'lookParts':
+        return this.saveLookParts(message, webview);
+      case 'vscodeSettings':
+        this.settingsShown = true;
+        return webview.postMessage(this.settingsMessage());
+      case 'vscodeSetting':
+        return this.setSetting(message.key, message.value);
       case 'pref':
         return this.savePref(message.key, message.value);
       case 'watch': {
@@ -7077,12 +7181,9 @@ class Client {
         return this.openPanel();
       case 'settings':
         return this.openSettings('all');
-      // Settings… at the end of a card's, a provider's or a lane's menu.
+      // VS Code's own page of this extension's settings, from the board's Settings.
       case 'openSettings':
         return this.openSettings(message.about);
-      // F128: Settings gear picker covering All, Speech / Dictate, Card Terminal, Usage, etc.
-      case 'openSettingsMenu':
-        return timings.openSettingsMenu(vscode, (topic) => (topic === 'usageMeters' ? webview.postMessage({ type: 'usageMeters' }) : this.openSettings(topic)));
       // The banner of a newer sidebar, and the palette command: asked first.
       case 'restartExtensions':
         return this.restartExtensions();
@@ -8313,6 +8414,7 @@ ${styles}
 <title>Entomatica</title>
 </head>
 <body data-view="${kind}">
+<script type="application/json" id="board-parts" nonce="${nonce}">${JSON.stringify(PART_LIST).replace(/</g, '\\u003c')}</script>
 ${scripts}
 </body>
 </html>`;

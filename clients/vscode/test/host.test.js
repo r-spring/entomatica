@@ -322,7 +322,16 @@ function fakeBoard(root, options = {}) {
         return reply(JSON.stringify(snapshot().board));
       // Both are read from a file while the command runs, as the real one does.
       case 'look':
-        kept.look = JSON.parse(fs.readFileSync(rest[rest.indexOf('--set-file') + 1], 'utf8'));
+        if (rest[0] === '--set-file') kept.look = JSON.parse(fs.readFileSync(rest[1], 'utf8'));
+        else if (rest[0] === 'set') {
+          const parts = { ...kept.look.parts };
+          for (let i = 1; i < rest.length; i += 2) parts[rest[i]] = { true: true, false: false }[rest[i + 1]] ?? rest[i + 1];
+          kept.look = { ...kept.look, parts };
+        } else if (rest[0] === 'unset') {
+          const parts = { ...kept.look.parts };
+          for (const id of rest.slice(1)) delete parts[id];
+          kept.look = { ...kept.look, parts };
+        } else return reply(JSON.stringify(kept.look));
         return reply('Saved the look.');
       case 'pref':
         if (rest[1] === '--clear') delete kept.prefs[rest[0]];
@@ -1754,6 +1763,48 @@ test('a pin that could not be written is said, and the next one is remembered', 
   await page.tell({ type: 'pref', key: 'ui.pins', value: '[2]' });
   assert.equal(s.fake.kept.prefs['ui.pins'], '[2]');
   assert.equal(s.shown.errors.length, 1);
+});
+
+test('a part set in Settings is written by itself, so what a terminal set meanwhile stays; an older command is given the whole look', async (t) => {
+  const s = await open(t, true, { command: '0.30.0' });
+  const page = s.page(), other = s.page();
+  await page.tell({ type: 'ready' });
+  await other.tell({ type: 'ready' });
+  s.fake.kept.look = { layout: 'lanes', parts: { 'bar.chat': false } };
+  await page.tell({ type: 'lookParts', set: { 'card.age': false, 'no.such': false, 'color.text': '#112233' }, unset: ['bar.logo', 'nor.this'], look: { parts: { 'card.age': false, 'color.text': '#112233' } } });
+  assert.deepEqual(s.fake.sent('look'), [['look', 'set', 'card.age', 'false', 'color.text', '#112233'], ['look', 'unset', 'bar.logo'], ['look']]);
+  const all = { layout: 'lanes', parts: { 'bar.chat': false, 'card.age': false, 'color.text': '#112233' } };
+  assert.deepEqual([page.last('look').look, other.last('look').look], [all, all]);
+
+  // The editor's own parts follow it: the buttons over the board, the status bar and the bell.
+  const told = () => s.executed.filter(([name, key]) => name === 'setContext' && key.startsWith('entomatica.off.')).map(([, ...rest]) => rest);
+  assert.deepEqual(told(), [], 'nothing is off, so nothing is said');
+  await page.tell({ type: 'lookParts', set: { 'vscode.search': false }, unset: [], look: {} });
+  assert.deepEqual(told(), [['entomatica.off.addTask', false], ['entomatica.off.openBoard', false], ['entomatica.off.search', true]]);
+
+  const old = await open(t, true, { command: '0.29.1' });
+  const before = old.page();
+  await before.tell({ type: 'ready' });
+  await before.tell({ type: 'lookParts', set: { 'card.age': false }, unset: [], look: { layout: 'table', parts: { 'card.age': false } } });
+  assert.equal(old.fake.sent('look')[0][1], '--set-file');
+  assert.deepEqual(old.fake.kept.look, { layout: 'table', parts: { 'card.age': false } });
+});
+
+test('Settings lists this extension\u2019s settings and writes one where it already has a value', async (t) => {
+  const s = await open(t);
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  await page.tell({ type: 'vscodeSettings' });
+  const row = (key) => page.last('vscodeSettings').settings.find((one) => one.key === key);
+  assert.equal(page.last('vscodeSettings').settings.length, Object.keys(require('../package.json').contributes.configuration.properties).length);
+  assert.equal(row('entomatica.cardTerminal.fontSize').name, 'Card Terminal: Font Size');
+  assert.deepEqual(row('entomatica.card.click').choices.map(([value]) => value), ['session', 'card']);
+  assert.doesNotMatch(page.last('vscodeSettings').settings.map((one) => one.about).join(' '), /[`*#]/);
+  // One this extension does not have, and a value it does not take, change nothing.
+  const kept = JSON.stringify(s.settings);
+  await page.tell({ type: 'vscodeSetting', key: 'editor.fontSize', value: 20 });
+  await page.tell({ type: 'vscodeSetting', key: 'entomatica.card.click', value: 'both' });
+  assert.equal(JSON.stringify(s.settings), kept);
 });
 
 test('a look that could not be written is said, and the next one is saved', async (t) => {

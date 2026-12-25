@@ -10,7 +10,7 @@
 // "ready" with the lines the command would send for a sample board, and runs nothing. In the address:
 //   ?mode=board|empty|off|nocli|nofolder|error   ?theme=dark|light|hc
 //   ?view=editor (the board in a tab)   ?layout=control|lanes|inbox|focus|table|orbit|tracks|edition|deck   ?palette=harbour|vivid|soft|colorblind|mono|editor|...
-//   ?open=ID (a card)   ?compose=1   ?untrusted=1   ?tasks=0   ?preset=everyday
+//   ?open=ID (a card)   ?compose=1   ?untrusted=1   ?tasks=0   ?off=card.age,open.timeline (parts left out)
 //   ?quiet=1 (#2 a working session that has reported nothing for 25 minutes)
 //   ?state=quiet (the board filtered to Quiet, as Filters > state would; with ?quiet=1 only #2 is left)
 //   ?title=Rename+the+settings+page+links (with ?compose=1: a title in the New task form, which
@@ -33,7 +33,7 @@
 //     offers Codex's panel for a Codex task)   ?codex=connected|restart|off|missing (whether Codex's
 //     panel in this window runs through entomatica-codex, as the editor would say; connected by default)
 //   ?claude=connected|broken|off|missing  ?grok=connected|restart|off|missing (the same of Claude's and
-//     Grok's; Grok's is not said by default)   ?settings=1 (Settings open once the page is drawn)
+//     Grok's; Grok's is not said by default)   ?settings=1 (Settings open once the page is drawn), or a group: ?settings=card
 //   ?command=0.14.0 (Stop on #2, running in a terminal of this window; Rename in a running task's menu;
 //     Mark done… in the menu of a queued task such as #6 and a failed one such as #8)
 //   ?command=0.13.0 (#17 running in Antigravity's panel, #18 waiting for an editor to open it there)
@@ -47,6 +47,10 @@ const command = query.get('command') || '0.6.0';
 const harnessAtLeast = (least) => { const [a, b] = [command, least].map((v) => v.split('.').map(Number)); return a[0] - b[0] || a[1] - b[1] || a[2] - b[2]; };
 const theme = ['light', 'hc'].includes(query.get('theme')) ? query.get('theme') : 'dark';
 let mode = query.get('mode') || 'board';
+// The list of the board's parts, which the editor puts in the page the same way.
+const partsFile = new XMLHttpRequest(); partsFile.open('GET', '../media/board/parts.json', false); partsFile.send();
+const partKinds = Object.fromEntries(JSON.parse(partsFile.responseText).parts.map((p) => [p.id, p.kind]));
+document.write('<script type="application/json" id="board-parts">' + partsFile.responseText.replace(/</g, '\\u003c') + '<\/script>');
 for (const href of BOARD_FILES.styles) document.write('<link rel="stylesheet" href="../media/' + href + '">');
 const editor = theme === 'light'
   ? { foreground: '#3b3b3b', 'editor-foreground': '#1f1f1f', 'editor-background': '#ffffff', 'sideBar-background': '#f8f8f8', descriptionForeground: '#6b6b6b', disabledForeground: '#9a9a9a',
@@ -215,7 +219,14 @@ const events = tasks.flatMap((t) => {
     why: 'A session in a task\u2019s own worktree may change the project\u2019s own folder only by a fast-forward merge.' }) });
   return made.map((e) => ({ id: ++eventId, task: t.id, at: t.updated - e.back, kind: e.kind, data: e.data }));
 }).concat(delegationEvents, holdEvents).sort((a, b) => a.at - b.at).map((e, i) => ({ ...e, id: i + 1 }));
-let look = { palette: query.get('palette') || 'harbour', layout: query.get('layout') || 'control', ...(query.get('preset') ? { preset: query.get('preset') } : {}) };
+let sampleSettings = [
+  { key: 'entomatica.notifications', name: 'Notifications', type: 'boolean', about: 'Show a message when a task needs your answer.', value: true, standard: true },
+  { key: 'entomatica.card.click', name: 'Card: Click', type: 'string', choices: [['session', 'session'], ['card', 'card']], about: 'What a click on a card does.', value: 'session', standard: 'session' },
+  { key: 'entomatica.usage.refreshMinutes', name: 'Usage: Refresh Minutes', type: 'number', min: 0, max: 1440, about: 'How often usage is read.', value: 5, own: true, standard: 15 },
+  { key: 'entomatica.path', name: 'Path', type: 'string', about: 'Where the command is.', value: '', standard: '' },
+  { key: 'entomatica.programs', name: 'Programs', type: 'array', about: 'Programs offered.', value: ['claude', 'codex'], standard: ['claude', 'codex'] },
+];
+let look = { palette: query.get('palette') || 'harbour', layout: query.get('layout') || 'control', ...(query.get('off') ? { parts: Object.fromEntries(query.get('off').split(',').map((id) => [id, partKinds[id] ? 'hidden' : false])) } : {}) };
 const prefs = {};
 // With a 0.5.0 command: saved prompts, and the models Claude and Codex listed. Grok has not been asked.
 const sampleHanding = harnessAtLeast('0.5.0') >= 0;
@@ -413,8 +424,10 @@ window.acquireVsCodeApi = () => {
       // As if `show ID --json` gave the task's record of who did what under delegation (0.17.0).
       if (message.type === 'delegationLog' && sampleDelegating) post({ type: 'delegationLog', id: message.id, log: sampleDelegationLog[message.id] || [], error: '' });
       if (message.type === 'attach') post({ type: 'attached', paths: ['C:/work/site/docs/nav-plan.md', 'C:/work/site/shots/menu empty.png'] });
-      if (message.type === 'look') { look = message.look; post({ type: 'look', look }); }
-      if (message.type === 'pref') { prefs[message.key] = message.value; post({ type: 'prefs', prefs: { ...prefs } }); }
+      if (message.type === 'look' || message.type === 'lookParts') { look = message.look; post({ type: 'look', look }); }
+      if (message.type === 'pref') { if (message.value === undefined) delete prefs[message.key]; else prefs[message.key] = message.value; post({ type: 'prefs', prefs: { ...prefs } }); }
+      if (message.type === 'vscodeSetting') sampleSettings = sampleSettings.map((s) => (s.key === message.key ? { ...s, own: message.value !== undefined, value: message.value ?? s.standard } : s));
+      if (message.type === 'vscodeSettings' || message.type === 'vscodeSetting') post({ type: 'vscodeSettings', settings: sampleSettings });
       if (message.type === 'watch') for (const id of message.ids || []) post({ type: 'screen', id, text: screenOf(id) });
       if (message.type === 'detail') for (const id of message.ids || []) post(sampleDetail(id));
       if (message.type === 'changes') post(sampleChanges(message.id));
@@ -471,7 +484,7 @@ for (const src of BOARD_FILES.scripts) document.write('<script src="../media/' +
 // ?fold=1 opens the open card's Delegation fold. ?carry=ID opens the Carry on form on that task: #8
 // stopped at a usage limit, #7 has a Finish that stopped.
 window.addEventListener('load', () => setTimeout(() => {
-  if (query.get('settings') === '1') eaShowControls();
+  if (query.get('settings')) openSettings(query.get('settings') === '1' ? '' : query.get('settings'));
   const carried = query.get('carry') && renderTasksById.get(query.get('carry'));
   if (carried) openCarryOn(carried, query.get('from') || '');
   if (query.get('fold') === '1') for (const box of document.querySelectorAll('details.deleg-sec')) box.open = true;

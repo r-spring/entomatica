@@ -4,7 +4,7 @@
 // Changed: a recipe is saved in the look the command keeps for every client, and a workspace's lists in this
 // board's own preferences. The review-round and settings entries of the tools dialog are taken out, and the
 // More button names its task. The tabs that switched layouts are taken out: the layout is picked in one place,
-// Controls (bar.js). A click on the shade behind New
+// Settings (settings.js). A click on the shade behind New
 // task is a click elsewhere, as in every layout (click-away.js). Everything else is as it was.
 // Entomatica workspace author API. A registered theme is trusted extension source.
 // Only data (never scripts, markup or CSS) comes from the user-editable recipes.
@@ -135,7 +135,7 @@ const Entomatica = (() => {
       get host() {return state;}, get board() {return boardUi;},
       get inspected() {return inspected;},
       get narrow() {return mode==="narrow";},
-      redraw:()=>render(), save:saveBoardUi, announce, place:syncChildren, visible:boardControlVisible, shows, isLive:t=>renderLiveSet.has(t.id),
+      redraw:()=>render(), save:saveBoardUi, announce, place:syncChildren, isLive:t=>renderLiveSet.has(t.id),
       set(patch) {Object.assign(view,patch);saveBoardUi();render();},
       remember(lists) {saveBoardPref("ws."+def.id,lists);},
       select(t, focus=false) {
@@ -177,7 +177,7 @@ const Entomatica = (() => {
     const theme=btn("Appearance",run(()=>BoardTheme.openEditor()),"",icon("layout"));
     theme.title="Customize board colors, fonts, density, and saved appearance themes.";
     chooser.append(box("ws-tools-title",text("","Workspace controls","h2"),x),
-      box("ws-tool-list",btn("Customize",run(ui.customize),"",icon("filter")),btn("Controls and layout",run(eaShowControls),"",icon("gear")),
+      box("ws-tool-list",btn("Customize",run(ui.customize),"",icon("filter")),btn("Settings",run(()=>openSettings()),"",icon("gear")),
         btn("Accounts",run(()=>toggleAccounts(true)),"",icon("goal")),theme),
       text("ws-kicker","Keyboard shortcuts","h3"),text("ws-shortcuts",Object.entries(ui.profile.keys).map(([action,k])=>k+"  "+action).join("      ")+"      J / K  move      P  peek","p"));
     const archived=cachedArchivedRuns({});
@@ -197,6 +197,7 @@ const Entomatica = (() => {
     back.title="Return to the previous card or view.";
     const undo=btn("Undo clear",()=>eaUndo.click(),"ws-undo",icon("refresh"),"ws-undo");
     undo.title="Restore the search query and filters you just cleared.";
+    asPart("bar.back",back);asPart("bar.undo",undo);
     const create=newTaskBtn();create.prepend(icon("plus"));create.classList.add("ws-create");
     const widgets={
       brand:box("ws-brand",ui.logo(),text("","Entomatica","strong")),
@@ -207,7 +208,7 @@ const Entomatica = (() => {
     };
     widgets.customize.ariaLabel="Customize";
     widgets.customize.title="Customize colors, density, sort order, and panels for this workspace layout.";
-    widgets.tools.title="Open workspace tools: Customize, Controls, Accounts, and keyboard shortcuts.";
+    widgets.tools.title="Open workspace tools: Customize, Settings, Accounts, and keyboard shortcuts.";
     Object.assign(widgets,d.widgets?.(ui,widgets));
     const header=el("header",{className:"ws-header"},widgets.brand,widgets.history,...p.toolbar.map(k=>widgets[k]));
     const footer=el("footer",{className:"ws-footer"},widgets.counts,widgets.utilities);

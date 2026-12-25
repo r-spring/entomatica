@@ -257,9 +257,10 @@ pub fn carry_over(look: &mut Value) {
         ("providerStrip", "strip.agents"),
         ("agentKey", "new.agentKey"),
     ];
-    const NAMED: [(&str, &str); 9] = [
+    const NAMED: [(&str, &str); 10] = [
         ("loadHandoff", "new.loadHandoff"),
         ("previousTask", "new.previousTask"),
+        ("previousTask", "new.mention"),
         ("promptManage", "new.managePrompts"),
         ("timeline", "open.timeline"),
         ("cardUsage", "card.usage"),
@@ -279,8 +280,8 @@ pub fn carry_over(look: &mut Value) {
     }
     for (i, (word, id)) in NAMED.into_iter().enumerate() {
         let own = named.as_ref().and_then(|n| n.get(word)).and_then(Value::as_bool);
-        // Everyday left out the first four, unless one was switched on by name.
-        if !own.unwrap_or(!(everyday && i < 4)) {
+        // Everyday left out the first four (five here), unless one was switched on by name.
+        if !own.unwrap_or(!(everyday && i < 5)) {
             off.push(id);
         }
     }

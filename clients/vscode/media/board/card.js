@@ -31,7 +31,7 @@
 // View transcript (F215 there) and Generate title with… (F102 there) are sent to the editor, which
 // builds the one and asks the choices of the other. Every menu of a card ends with Settings…, and a
 // provider's pill and a lane's heading have a menu too (arrange.js). Each part of
-// an open card is shown, collapsed or hidden as Controls sets it for this board (the idea of F130
+// an open card is shown, collapsed or hidden as Settings sets it (parts.js; the idea of F130
 // there, where it was a setting for each part in VS Code).
 const PLACE_WORDS ={ terminal: "This terminal", held: "Keeps running", panel: "Claude’s panel" };
 // A panel task opens in its own agent's panel: Claude's, or with a 0.13.0 command Antigravity's,
@@ -126,7 +126,7 @@ const pointsWord = (p) => { const v = Math.round(p * 10) / 10; return `+${v} ${v
 // a task with no runs.
 function taskUsageLine(t) {
   const u = t.usage;
-  if (!u || !scheduling() || !boardControlVisible("cardUsage")) return null;
+  if (!u || !scheduling() || !partOn("card.usage")) return null;
   const how = state.readsItself ? USAGE_TIP : `${USAGE_TIP} ${USAGE_HOW}`, parts = [];
   let partial = false;
   for (const w of u.windows) {
@@ -402,9 +402,9 @@ function cardActions(t, full) {
     main.push(start);
     // With a 0.16.0 command, for a task with an agent: a start by itself after its sign-in's next
     // reset or at a time he types, and Cancel schedule once one is set. Start stays as it was.
-    if (scheduling() && PROVIDER_NAMES[t.provider] && boardControlVisible("scheduleReset")) {
+    if (scheduling() && PROVIDER_NAMES[t.provider]) {
       if (t.schedule) main.push(taskAction(t, "Cancel schedule", "schedule", "Cancel its scheduled start. It stays queued, and Start works as before.", "b-sec", "clock", { how: "cancel" }));
-      else {
+      else if (partOn("act.schedule")) {
         rest.push(taskAction(t, "Schedule after reset", "schedule", "Wait and start this task by itself after its sign-in’s next known reset. Start stays available.", "b-sec", "clock", { how: "reset" }));
         rest.push(taskAction(t, "Start at a time…", "schedule", "Start this task by itself at a time you type, once a slot is free and an editor window has this board open. Start stays available.", "b-sec", "clock", { how: "at" }));
       }
@@ -449,7 +449,8 @@ function cardActions(t, full) {
     (only && !confirms ? main : rest).push(taskAction(t, confirms ? "Mark done…" : "Mark done", "done",
       `Change its status to Done and nothing else. Nothing is committed, merged, deleted or published${t.isolated ? ", and its folder and branch stay" : ""}.${confirms ? " You confirm first." : ""}`, only && !confirms ? "b-pri" : "b-sec", "done"));
   }
-  if (mayCarryOn(t)) (t.flag === "limited" ? main : rest).push(carryOnButton(t));
+  // At a usage limit it is the way on, so it stays.
+  if (mayCarryOn(t)) { if (t.flag === "limited") main.push(carryOnButton(t)); else if (partOn("act.carryOn")) rest.push(asPart("act.carryOn", carryOnButton(t))); }
   if (!(isRunning(t) && t.held)) rest.push(taskAction(t, "Message…", "send", "Left for the task to read when it next runs", "b-sec", "send"));
   // Fix it (the original app's): what its failed checks said, as the command kept it, is left for
   // its session with a request to fix the cause.
@@ -457,7 +458,7 @@ function cardActions(t, full) {
   if (finishing() && t.checks === "failed" && ranChecks && ranChecks.passed === false && t.state !== "done") {
     card.push(taskAction(t, "Fix it", "fixChecks", "Leave what its failed checks said for its session, asking it to fix the cause. A held session gets it typed in. Run checks again afterwards."));
   }
-  rest.push(button("Add subtask", (e) => { e.stopPropagation(); composeSubtask(t); }, "Queue a new task under this one", "b-sec", "branch"));
+  rest.push(asPart("act.addSubtask", button("Add subtask", (e) => { e.stopPropagation(); composeSubtask(t); }, "Queue a new task under this one", "b-sec", "branch")));
   // An older command changes a title only while no session runs it (edit --title); 0.14.0 at any
   // time. A Claude conversation that runs keeps the name it was started with.
   if (!isRunning(t) || stopsAnywhere()) {
@@ -492,7 +493,7 @@ function cardActions(t, full) {
     rest.push(taskAction(t, "Auto-sync to main…", "chooseDelivery", "Choose how often this worktree task automatically commits its changes, merges main, and fast-forwards your main folder while running (or turn it off). Never pushes or closes the task."));
   }
   if (!isRunning(t)) {
-    rest.push(button("Edit…", (e) => { e.stopPropagation(); openTaskEditor(t); }, "Change its title, prompt, agent or where it opens", "b-sec"));
+    rest.push(asPart("act.edit", button("Edit…", (e) => { e.stopPropagation(); openTaskEditor(t); }, "Change its title, prompt, agent or where it opens", "b-sec")));
     if (finishing() && t.state !== "interrupted" && hasChecks(t)) card.push(taskAction(t, "Run checks", "check", "Run its checks where its work is, in a terminal you can watch"));
     rest.push(taskAction(t, "Delete…", "delete", t.isolated ? "Take it off the board. You choose whether its folder and branch go too, and confirm first." : "Take it off the board with its history. You confirm first.", "b-ghost"));
   }
@@ -532,6 +533,9 @@ function openMenu(anchor, items, { at = null, back = anchor, label = "" } = {}) 
     list[(to + list.length) % list.length].focus();
   });
   document.body.append(menu);
+  // What Settings leaves out, and nothing at all when that was all of it.
+  for (const b of [...menu.children]) if (getComputedStyle(b).display === "none") b.remove();
+  if (!menu.childElementCount) { menu.remove(); return; }
   const w = menu.offsetWidth, h = menu.offsetHeight;
   if (at) {
     menu.style.left = `${Math.max(6, Math.min(at.x, window.innerWidth - w - 6))}px`;
@@ -559,9 +563,9 @@ function moreButton(t, onCard = false) {
   };
   return more;
 }
-// What every menu of a card ends with: Settings… (F198 in the original app's list), which opens this
-// extension's settings in VS Code.
-const cardMenuEnd = () => [settingsItem("all", "Open VS Code Settings at this extension’s settings: where a task’s terminal opens, its messages, usage limits and the programs offered")];
+// What every menu of a card ends with: Settings… (F198 in the original app's list), at the buttons
+// and menu of a card.
+const cardMenuEnd = () => [asPart("act.settings", settingsItem("act", "Choose which buttons and menu items a card has"))];
 
 // Right-click a summary (a tile, a row, a table row, a workspace's task) or an open card, or press
 // the menu key or Shift+F10 on it, for one menu of what its own buttons and its More menu offer.
@@ -600,7 +604,7 @@ function openCardMenu({ hit, t }, at) {
 document.addEventListener("contextmenu", (e) => {
   // The menu's own items, and a menu the keyboard has just opened, are not menued again.
   if (openMenuEl?.contains(e.target)) { e.preventDefault(); return; }
-  if (typingInBox(e.target) || selectionOn(e.target)) return;
+  if (!partOn("keys.menu") || typingInBox(e.target) || selectionOn(e.target)) return;
   const found = summaryAt(e.target);
   // A provider's pill and a lane's heading have a menu of their own (boardMenuAt, arrange.js).
   const other = found ? null : boardMenuAt(e.target);
@@ -638,48 +642,49 @@ const quietWhy = (t) => (t.beganAt ? "Nothing reported since then. A long tool c
   : "No word from the session since it started. It may be waiting at a question of its own: look at its terminal.");
 function noticeChips(t) {
   const chips = [], flagged = FLAG_WORDS[t.flag], quiet = quietSince(t);
-  if (quiet) chips.push(el("span", { className: "chip warn", textContent: ageText(quiet, "quiet"), data: { age: String(quiet), ageForm: "quiet" }, title: quietWhy(t) }));
-  else if (flagged) chips.push(chipEl(flagged[0], "warn", (t.flag === "billing" && limitText(t)) || flagged[1]));
+  if (quiet) { if (partOn("card.quiet")) chips.push(asPart("card.quiet", el("span", { className: "chip warn", textContent: ageText(quiet, "quiet"), data: { age: String(quiet), ageForm: "quiet" }, title: quietWhy(t) }))); }
+  else if (flagged) chips.push(keepChip(asPart("card.limit", chipEl(flagged[0], "warn", (t.flag === "billing" && limitText(t)) || flagged[1]))));
   // To-dos its agent left unchecked when its turn ended (F207 in the original app's list).
-  if (handing() && t.openTodos > 0 && turnEnded(t)) {
-    chips.push(chipEl(`Stopped with ${plural(t.openTodos, "open to-do")}`, "warn",
-      `This task ended its turn with ${t.openTodos === 1 ? "1 unchecked agent to-do" : `${t.openTodos} unchecked agent to-dos`} still pending or in progress.`));
+  if (handing() && t.openTodos > 0 && turnEnded(t) && partOn("card.todosLeft")) {
+    chips.push(asPart("card.todosLeft", chipEl(`Stopped with ${plural(t.openTodos, "open to-do")}`, "warn",
+      `This task ended its turn with ${t.openTodos === 1 ? "1 unchecked agent to-do" : `${t.openTodos} unchecked agent to-dos`} still pending or in progress.`)));
   }
-  if (t.checks === "passed") chips.push(chipEl("Checks passed", "ok", "Its checks passed the last time they ran"));
-  else if (t.checks === "failed") chips.push(chipEl("Checks failed", "err", "A check failed the last time they ran. Its card shows what it said."));
+  if (!partOn("card.checks")) { /* left out in Settings */ }
+  else if (t.checks === "passed") chips.push(asPart("card.checks", chipEl("Checks passed", "ok", "Its checks passed the last time they ran")));
+  else if (t.checks === "failed") chips.push(asPart("card.checks", chipEl("Checks failed", "err", "A check failed the last time they ran. Its card shows what it said.")));
   if (t.state !== "done" && !state.finishing?.[t.id]) {
     const finLog = state.finishLogs?.[t.id];
     const finFact = detailOf(t)?.finish;
     if ((finLog && finLog.ok === false) || (finFact && finFact.ok === false)) {
       const tip = String((finFact && finFact.text) || (finLog && finLog.error) || "The last Finish stopped.").split(/\r?\n/)[0];
-      chips.push(chipEl("Finish stopped", "err", tip));
+      chips.push(keepChip(asPart("card.finishStopped", chipEl("Finish stopped", "err", tip))));
     }
   }
   return chips;
 }
 function cardChips(t) {
   // The task whose session opened it (0.17.0).
-  const chips = [chipEl(`#${t.id}`, "", `Task ${t.id}`), ...noticeChips(t), openedUnderChip(t)].filter(Boolean);
-  if (waiting(t)) chips.push(chipEl(`Waits for ${numbered(waitsFor(t))}`, "", "It can start once each of these is done"));
+  const chips = [asPart("card.number", chipEl(`#${t.id}`, "", `Task ${t.id}`)), ...noticeChips(t), keepChip(asPart("card.openedBy", openedUnderChip(t)))].filter(Boolean);
+  if (waiting(t)) chips.push(asPart("card.waitsFor", chipEl(`Waits for ${numbered(waitsFor(t))}`, "", "It can start once each of these is done")));
   const next = continuedNext(t);
   if (next) {
     const doc = docName(next.handoff), was = next.from && typeof next.from.account === "string" && next.from.account ? next.from.account : "";
-    chips.push(chipEl("Continues in a new conversation", "", [`Its next start is a new conversation${next.mode === "switch" ? ` on another sign-in${was ? `, not ${was}` : ""}` : ""},`,
-      doc ? `given the handoff doc ${doc}.` : "given its last answer.", "Nothing starts until you press Start."].join(" ")));
+    chips.push(asPart("card.newConversation", chipEl("Continues in a new conversation", "", [`Its next start is a new conversation${next.mode === "switch" ? ` on another sign-in${was ? `, not ${was}` : ""}` : ""},`,
+      doc ? `given the handoff doc ${doc}.` : "given its last answer.", "Nothing starts until you press Start."].join(" "))));
   }
-  if (t.isolated) chips.push(chipEl("Worktree", "", `Its own branch ${t.branch}, in ${t.worktree}`));
-  if (t.place !== "terminal") chips.push(chipEl(placeWords(t), "", t.place === "held" ? "The command keeps this session running when its terminal or the editor closes" : `It opens as a conversation in ${panelName(t)}`));
-  if (t.attempt > 1) chips.push(chipEl(`Attempt ${t.attempt}`));
-  if (t.unread) chips.push(chipEl(`${t.unread} message${t.unread === 1 ? "" : "s"}`, "warn", "Left for this task and not read by it yet"));
-  if (t.permission === "bypass") chips.push(chipEl(permissionName(t.provider, "bypass"), "warn", "This task was set to skip the provider’s permission prompts"));
-  else if (t.permission) chips.push(chipEl(permissionName(t.provider, t.permission), "", permissionAbout(t.provider, t.permission) || "Its permission mode"));
+  if (t.isolated) chips.push(asPart("card.worktree", chipEl("Worktree", "", `Its own branch ${t.branch}, in ${t.worktree}`)));
+  if (t.place !== "terminal") chips.push(asPart("card.place", chipEl(placeWords(t), "", t.place === "held" ? "The command keeps this session running when its terminal or the editor closes" : `It opens as a conversation in ${panelName(t)}`)));
+  if (t.attempt > 1) chips.push(asPart("card.attempt", chipEl(`Attempt ${t.attempt}`)));
+  if (t.unread) chips.push(asPart("card.messages", chipEl(`${t.unread} message${t.unread === 1 ? "" : "s"}`, "warn", "Left for this task and not read by it yet")));
+  if (t.permission === "bypass") chips.push(keepChip(asPart("card.bypass", chipEl(permissionName(t.provider, "bypass"), "warn", "This task was set to skip the provider’s permission prompts"))));
+  else if (t.permission) chips.push(asPart("card.permission", chipEl(permissionName(t.provider, t.permission), "", permissionAbout(t.provider, t.permission) || "Its permission mode")));
   return chips;
 }
 function summaryOf(t) {
   const { main, stop } = cardActions(t, false), line = statusLine(t);
   // A session that asked has waited since it asked.
   return { t, id: t.id, status: columnOf(t), title: t.title, age: t.statusAt || t.updatedAt, live: renderLiveSet.has(t.id), line,
-    chips: cardChips(t).slice(0, 4), notes: noticeChips(t), kids: [], main, stop, more: moreButton(t) };
+    chips: capChips(cardChips(t).filter((c) => partOn(c.dataset.part)), partValue("card.chipsMost") ?? 4), notes: noticeChips(t), kids: [], main, stop, more: moreButton(t) };
 }
 
 function cardSection(key, h3, ...blocks) {
@@ -690,10 +695,10 @@ function cardSection(key, h3, ...blocks) {
 // The open cards are asked of the feed too, for their prompts, activity and checks.
 let activeVisibleCards = new Set(), watchedKey = "", detailCards = new Set(), detailKey = "";
 const cardShowsTerminal = (t) => isRunning(t) && t.held && !t.ticket;
-// A screen hidden in Controls is not asked for.
+// A screen hidden in Settings is not asked for.
 function noteVisibleCard(t) {
   if (!cardShowsTerminal(t)) cardTermFellBack.delete(t.id);
-  if (cardShowsTerminal(t) && cardPartMode("screen") !== "hidden" && !cardTermOn(t)) activeVisibleCards.add(t.id);
+  if (cardShowsTerminal(t) && partOn("open.screen") && !cardTermOn(t)) activeVisibleCards.add(t.id);
   detailCards.add(t.id);
 }
 function syncWatch() {
@@ -772,7 +777,8 @@ function deliveryWarning(t) {
 function deliveryView(t) {
   if (!delivering() || !t.isolated) return [];
   const out = [], d = t.delivery;
-  if (d) out.push(el("p", { className: d.ok ? "ln plain" : "ln warn", title: d.at ? stamp(d.at) : "" }, icon(d.ok ? "done" : "alert"), el("span", { textContent: d.text + (d.at ? ` · ${clock(d.at)}` : "") })));
+  // One that went can be left out. One that was refused is always said.
+  if (d) out.push(asPart(d.ok ? "open.delivery" : "", el("p", { className: d.ok ? "ln plain" : "ln warn", title: d.at ? stamp(d.at) : "" }, icon(d.ok ? "done" : "alert"), el("span", { textContent: d.text + (d.at ? ` · ${clock(d.at)}` : "") }))));
   if (t.deliveryWaits) out.push(el("p", { className: "muted", textContent: t.deliveryWaits }));
   return out;
 }
@@ -1043,7 +1049,7 @@ function terminalView(t) {
   // A live conversation in Antigravity's panel takes a line, sent by the window that opened it.
   if (agyLive(t) || codexLive(t) || grokLive(t)) return typeInView(t, true);
   if (!cardShowsTerminal(t)) return null;
-  const how = cardPartMode("screen");
+  const how = partValue("open.screen");
   if (how !== "hidden" && cardTermOn(t)) {
     const term = cardTermView(t);
     return how === "collapsed" ? withToggle(el("details", { className: "part-fold" }, el("summary", { textContent: "Terminal", title: "Expand or collapse the live interactive terminal for this running session." }), term), partsOpen, `screen:${t.id}`) : term;
@@ -1212,18 +1218,17 @@ function card(t, opts = {}) {
   const { main, card, stop } = cardActions(t, true);
   const acts = el("div", { className: "acts" }, ...main, ...card, el("span", { className: "sp" }), el("span", { className: "acts-end" }, moreButton(t, true), stop));
   noteVisibleCard(t);
-  // Each part is shown, collapsed or hidden as Controls sets it for this board (cardPart, arrange.js).
-  const promptsSec = cardPart("prompts", cardSection("prompts", el("h3", { textContent: "Prompt" }), promptView(t)), t);
-  const turnsSec = cardPart("prompts", cardSection("turns", el("h3", { textContent: "Prompts and answers" }), turnsView(t)), t);
-  const activitySec = cardPart("activity", cardSection("activity", el("h3", { textContent: "Activity" }), sessionActivity(t), activityView(t)), t);
-  // Everyday leaves the timeline out (see boardControlVisible).
-  const timelineSec = boardControlVisible("timeline") ? cardPart("timeline", cardSection("timeline", null, timelineView(t)), t) : null;
-  const detailsSec = cardPart("details", cardSection("details", el("h3", { textContent: "Details" }), detailsView(t)), t);
+  // Each part is shown, collapsed or hidden as Settings sets it (cardPart, arrange.js).
+  const promptsSec = cardPart("open.prompt", cardSection("prompts", el("h3", { textContent: "Prompt" }), promptView(t)), t);
+  const turnsSec = cardPart("open.turns", cardSection("turns", el("h3", { textContent: "Prompts and answers" }), turnsView(t)), t);
+  const activitySec = cardPart("open.activity", cardSection("activity", el("h3", { textContent: "Activity" }), sessionActivity(t), activityView(t)), t);
+  const timelineSec = cardPart("open.timeline", cardSection("timeline", null, timelineView(t)), t);
+  const detailsSec = cardPart("open.details", cardSection("details", el("h3", { textContent: "Details" }), detailsView(t)), t);
   // Who did what under delegation (0.17.0), closed as Timeline is. No setting hides it.
   const delegationSec = cardSection("delegation", null, delegationLogView(t));
-  // What a reviewer weighs before Merge or Finish. The shared look can hide it, as the reference board's could.
-  const workSec = boardControl("reviewEvidence", cardPart("work", cardSection("work", el("h3", { textContent: "What changed" }), changesView(t)), t));
-  const checksSec = boardControl("reviewEvidence", cardPart("checks", cardSection("checks", el("h3", { textContent: "Checks" }), checksView(t)), t));
+  // What a reviewer weighs before Merge or Finish.
+  const workSec = cardPart("open.work", cardSection("work", el("h3", { textContent: "What changed" }), changesView(t)), t);
+  const checksSec = cardPart("open.checks", cardSection("checks", el("h3", { textContent: "Checks" }), checksView(t)), t);
   const reply = t.reply && !(isRunning(t) && t.attention === "asked") ? el("div", { className: "reply quote", textContent: `↩ ${t.reply}`, title: "The last thing it said" }) : null;
   // Wave 4 inline badges and sections (zero innerHTML; all gated by safe checks).
   const det = detailOf(t) || {};
@@ -1232,7 +1237,7 @@ function card(t, opts = {}) {
     ? BoardGoalBadge.parseGoalFact(goalData)
     : null;
   const goalNode = parsedGoal && typeof BoardGoalBadge === "object" && BoardGoalBadge.renderGoalBadge
-    ? cardPart("goal", cardSection("goal", el("h3", { textContent: "Goal" }), BoardGoalBadge.renderGoalBadge(parsedGoal, {
+    ? cardPart("open.goal", cardSection("goal", el("h3", { textContent: "Goal" }), BoardGoalBadge.renderGoalBadge(parsedGoal, {
       controls: true,
       onAction: (action) => send(action, { id: t.id, objective: parsedGoal.objective }),
     })), t)
@@ -1243,6 +1248,7 @@ function card(t, opts = {}) {
   const contextNode = typeof BoardCardBadges === "object" && BoardCardBadges.renderContextWarmth
     // The context budget is det.context_budget; det.context is only one when it has its shape.
     ? BoardCardBadges.renderContextWarmth(det.context_budget || (det.context && (typeof det.context.percent === "number" || det.context.tier) ? det.context : null), {
+      warmAt: partValue("open.contextWarm"), hotAt: partValue("open.contextHot"),
       onCarryOn: mayCarryOn(t) ? () => openCarryOn(renderTasksById.get(t.id) || t) : undefined,
     })
     : null;
@@ -1251,18 +1257,18 @@ function card(t, opts = {}) {
       const rendered = BoardCardBadges.renderActivityStrip(det.activity_strip, det.child_lanes, {
         onOpenTask: (kidId) => openCard(String(kidId)),
       });
-      return rendered ? cardPart("activityStrip", cardSection("activityStrip", el("h3", { textContent: "Activity strip" }), rendered), t) : null;
+      return rendered ? cardPart("open.activityStrip", cardSection("activityStrip", el("h3", { textContent: "Activity strip" }), rendered), t) : null;
     })()
     : null;
   node.append(acts, el("div", { className: "d-body" },
     goalNode,
     contextNode,
     cardSection("now", el("h3", { textContent: "Now" }), nowBlocks(t)),
-    cardPart("subtasks", cardSection("run", el("h3", { textContent: "Agents and subtasks" }), BoardAgents.section(t)), t),
+    cardPart("open.subtasks", cardSection("run", el("h3", { textContent: "Agents and subtasks" }), BoardAgents.section(t)), t),
     activityStripNode,
-    cardSection("reply", el("h3", { textContent: "Latest reply" }), partialNode, reply),
+    cardPart("open.reply", cardSection("reply", el("h3", { textContent: "Latest reply" }), partialNode, reply), t),
     cardSection("terminal", el("h3", { textContent: agyLive(t) || codexLive(t) || grokLive(t) ? panelName(t) : "Terminal" }), terminalView(t)),
-    workSec, checksSec, cardPart("todos", cardSection("todos", el("h3", {}, el("span", { textContent: "Its own list" }),
+    workSec, checksSec, cardPart("open.todos", cardSection("todos", el("h3", {}, el("span", { textContent: "Its own list" }),
       handing() && t.openTodos > 0 ? el("span", { className: "muted todo-open", textContent: `${t.openTodos} open`, title: "Left pending or in progress when its last turn ended" }) : null), todoView(t)), t),
     brief ? null : turnsSec, brief ? null : promptsSec, brief ? null : activitySec, brief ? null : timelineSec, brief ? null : delegationSec, brief ? null : detailsSec,
     brief && (turnsSec || promptsSec || activitySec || timelineSec || delegationSec || detailsSec) ? withToggle(el("details", { className: "more" },
@@ -1372,9 +1378,9 @@ const draft = savedDrafts.draft || {};
 // is not, it starts on the board's last task, and follows it when a task is added elsewhere.
 let formOwn = BoardStart.own(savedDrafts.draft), startPick = null, startSig = "";
 let parentId = "";
-// "Show title bar in New task", a switch in Controls kept for the board as ui.title-field (bar.js).
-// Off by default so task naming stays with each provider's default title.
-const showTitleBox = () => boardPref("title-field", false) === true;
+// The title box above the prompt (Settings, new.title). Off by default so task naming stays with
+// each provider's default title.
+const showTitleBox = () => partOn("new.title");
 const titleLabel = el("label", { className: "vh", htmlFor: "task-title", textContent: "Task title", hidden: !showTitleBox() });
 const titleBox = el("input", { type: "text", id: "task-title", className: "cmp-title", placeholder: "Title (optional: the prompt’s first line is used)", maxLength: 200, value: draft.title || "", ariaLabel: "Task title", hidden: !showTitleBox() });
 // The title Load handoff put in the box, which counts as nobody's typing while it is unchanged.
@@ -1388,7 +1394,7 @@ const effortBox = choose("Effort", Object.entries(EFFORT_NAMES),
   "How hard the model thinks before answering. Higher effort gives deeper reasoning but takes longer and uses more quota.");
 const permissionBox = choose("Permissions", ANY_PERMISSIONS,
   "What the agent may do without asking, in that agent’s own words. Point at a choice to read what it does.");
-// The settings one agent starts on: yours from Controls, else its last task's (form-start.js).
+// The settings one agent starts on: yours from Settings, else its last task's (form-start.js).
 const providerStart = (provider) => {
   const s = BoardStart.forProvider(provider, { defaults: boardPref("defaults", null), last: boardPref("last." + provider, null), recent: boardPref("new-task", null) });
   const kept = boardPref("account." + provider, null);
@@ -1427,7 +1433,7 @@ const afterBox = el("input", { type: "text", className: "cmp-after", placeholder
   title: "Wait to start until these task numbers are marked Done (for example: 3, 5). Leave blank to start right away.", value: draft.after || "" });
 const checksBox = el("textarea", { rows: 2, className: "cmp-checks", placeholder: "Checks · one command a line, run in its folder", ariaLabel: "Checks", value: draft.checks || "",
   title: "Shell commands (one per line) run in the task’s folder before Finish accepts the work. They run under your own user account." });
-const orderRow = el("div", { className: "cmp-more", hidden: true }, field("", afterBox), field("", checksBox));
+const orderRow = el("div", { className: "cmp-more", hidden: true }, asPart("new.after", field("", afterBox)), asPart("new.checks", field("", checksBox)));
 // An on/off choice is a button whose own words say what is chosen (the idea of F100 in the original
 // app's list; written here for this board). It keeps `checked` and says "change", as the checkbox it
 // took the place of did, so the form sends the same.
@@ -1442,6 +1448,7 @@ function toggleButton(checked, onText, offText, title) {
 }
 const worktreeBox = toggleButton(!!draft.worktree, "Own worktree", "In the project’s folder",
   "Own worktree: creates an isolated Git branch and folder so this task won’t disturb your main workspace. In the project’s folder: edits your current workspace directly. Click to switch.");
+asPart("new.worktree", worktreeBox);
 // With a 0.9.0 command and Own worktree: how often uncommitted work in the worktree is committed,
 // merged with main, and fast-forwarded into the main folder while the task keeps running.
 const SYNC_TO_MAIN_TIP = "Automatically commits uncommitted work in this task’s worktree, merges main into its branch, and fast-forwards your main project folder every few turns while the task keeps running. Never pushes, never stops the task, and leaves its worktree in place.";
@@ -1474,9 +1481,9 @@ const [accountRoom, accountNote] = signInHintEls();
 const accountField = field("", accountBox, accountRoom, accountNote);
 // Start from: a handoff doc's text, or a done task named by its title and a command (F101, F226).
 // The editor shows the list and sends back only the words that go in. Nothing is added or started.
-const loadButton = boardControl("loadHandoff", button("Load handoff…", () => send("loadHandoff"),
-  "Pick a handoff doc from docs/handoffs/ and put its text in the prompt box. Nothing starts."));
-const previousButton = boardControl("previousTask", button("Previous task…", () => askPreviousTask(), "Name a done task by its title. You can also type @task followed by a space."));
+const loadButton = button("Load handoff…", () => send("loadHandoff"),
+  "Pick a handoff doc from docs/handoffs/ and put its text in the prompt box. Nothing starts.");
+const previousButton = button("Previous task…", () => askPreviousTask(), "Name a done task by its title. You can also type @task followed by a space.");
 // F72 / F116: a plan from .entomatica/plans, previewed with its variables before you approve and
 // queue it (plan-setup.js), with a 0.22.0 command. Nothing runs until you press Run there.
 const planButton = button("Run a plan…", () => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.open) BoardPlanSetup.open(); },
@@ -1566,16 +1573,17 @@ function dropDictation(target) {
   dictating = null;
   send("dictateCancel");
 }
-const promptDictate = dictateButton("prompt", "");
+const promptDictate = asPart("new.dictate", dictateButton("prompt", ""));
 
 // Attach: the editor's file dialog, and one line for each file picked (the file half of F127 in the
 // original app's list; written here for this board). Nothing is copied, and no image is pasted.
 const attachButton = button("Attach…", () => send("attach"), "Pick files. Each file’s path goes in the prompt on a line of its own, for the session to open. Nothing is copied.", "", "file");
+asPart("new.attach", attachButton);
 // F127: an image or file pasted into the prompt box (with no text beside it on the clipboard) is
 // sent to the editor, which keeps it under .entomatica/attachments and sends its path back, to go
 // in at the caret (attachPasted). Over 20 MB is not sent. Text pastes stay ordinary pastes.
 if (typeof BoardDrafts === "object" && BoardDrafts.wirePasteAttachment) {
-  BoardDrafts.wirePasteAttachment(promptBox, { target: "new", send });
+  BoardDrafts.wirePasteAttachment(promptBox, { target: "new", send, wanted: () => partOn("new.pasteFiles") });
 }
 // The paths the editor wrote for a paste, each on its own line at the box's caret.
 function attachPasted(target, paths) {
@@ -1649,14 +1657,14 @@ function promptTip(p) {
 }
 function syncPromptRow() {
   const shown = handing() && Array.isArray(state.prompts), on = shown ? state.prompts.filter((p) => p.enabled) : [];
-  const manage = shown && state.prompts.length > 0 && boardControlVisible("promptManage");
-  const key = JSON.stringify([shown, on.map((p) => [p.id, p.name, promptTip(p)]), manage]);
+  const manage = shown && state.prompts.length > 0 && partOn("new.managePrompts"), save = shown && partOn("new.savePrompt");
+  const key = JSON.stringify([shown, on.map((p) => [p.id, p.name, promptTip(p)]), manage, save]);
   if (key !== promptRowKey) {
     promptRowKey = key;
-    promptRow.hidden = !shown;
+    promptRow.hidden = !on.length && !manage && !save;
     promptRow.replaceChildren(...(shown ? [el("span", { textContent: "Prompts" }), ...on.map((p) => button(p.name, () => requestPrompt(p), promptTip(p))),
-      button("Save as prompt…", () => send("promptSave", { text: promptBox.value }),
-        "Save the words in the prompt box as a prompt with a button of its own. Write {{subject}} where the subject goes: the words in the box when you press its button."),
+      save ? button("Save as prompt…", () => send("promptSave", { text: promptBox.value }),
+        "Save the words in the prompt box as a prompt with a button of its own. Write {{subject}} where the subject goes: the words in the box when you press its button.") : "",
       manage ? button("Manage…", () => send("promptManage"), "Switch saved prompts on or off, or delete one. You confirm a delete first.") : "", promptUndo] : []));
   }
   paintPromptNote();
@@ -1882,6 +1890,8 @@ function syncComposer() {
   const showTitle = showTitleBox();
   titleLabel.hidden = !showTitle;
   titleBox.hidden = !showTitle;
+  const rows = partValue("new.promptRows") || 4;
+  if (promptBox.rows !== rows) promptBox.rows = rows;
   const hasText = !!(promptBox.value.trim() || (showTitle && titleBox.value.trim()));
   taskForm.classList.toggle("has-text", hasText);
   paintAlike();
@@ -1908,16 +1918,16 @@ function syncComposer() {
         ? "Left empty, the prompt’s first line stands in and the provider keeps its default IDE tab title. A title you type stays."
         : "Optional title for this card. Leave blank to use the first line of your prompt.";
   }
-  // The shared look may hide a control by name or by its Everyday preset, so this is asked each time.
-  for (const node of [loadButton, previousButton]) node.hidden = !boardControlVisible(node.dataset.boardControl);
-  planButton.hidden = !plansShown();
-  startFrom.hidden = (!handing() || (loadButton.hidden && previousButton.hidden)) && planButton.hidden;
-  if (!handing()) { loadButton.hidden = true; previousButton.hidden = true; }
+  loadButton.hidden = !handing() || !partOn("new.loadHandoff");
+  previousButton.hidden = !handing() || !partOn("new.previousTask");
+  planButton.hidden = !plansShown() || !partOn("new.runPlan");
+  startFrom.hidden = loadButton.hidden && previousButton.hidden && planButton.hidden;
   syncPromptRow();
   noAgentNote.hidden = !!provider || !promptBox.value.trim();
   const ordering = finishing();
   orderRow.hidden = !ordering;
-  const after = ordering ? pageTaskList(afterBox.value) : [], checks = ordering ? pageCheckList(checksBox.value) : [];
+  // A box left out in Settings sends nothing, whatever a draft still holds for it.
+  const after = ordering ? pageTaskList(orderText("after")) : [], checks = ordering ? pageCheckList(orderText("checks")) : [];
   const reason = !snapshotReady ? "Loading board…" : !hasText ? "Write a task first" : !after ? "After takes task numbers, such as 3, 5" : !checks ? "At most 20 checks, each one line" : "";
   taskButton.disabled = !!reason; taskButton.title = reason || "Adds this task and starts it right away in the chosen place (Ctrl+Enter). If all slots are full or it waits on another task, it stays in Queued.";
   queueButton.disabled = !!reason; queueButton.title = reason || "Adds this task to Queued without starting it, so you can review, edit, or start it later.";
@@ -1937,6 +1947,7 @@ function syncComposer() {
     eaRun.replaceChildren(el("strong", { textContent: action }), el("div", { textContent: settings, className: permissionBox.value === "bypass" ? "warn" : "muted" }));
   }
 }
+const orderText = (which) => (partOn("new." + which) ? (which === "after" ? afterBox : checksBox).value.trim() : "");
 function submitTask(startNow = true) {
   const start = startNow !== false;
   const prompt = promptBox.value.trim(), provider = providerBox.value;
@@ -1946,7 +1957,7 @@ function submitTask(startNow = true) {
   const title = (typed || first).replace(/\s+/g, " ").slice(0, 120).trim();
   if (!title) { promptBox.focus(); return; }
   // What it waits for and its checks go only to a command that has them, and only when given.
-  const order = finishing() ? { after: afterBox.value.trim() || undefined, checks: checksBox.value.trim() || undefined } : {};
+  const order = finishing() ? { after: orderText("after") || undefined, checks: orderText("checks") || undefined } : {};
   // A title nobody typed is said to be one: with a 0.7.0 command the provider keeps its default
   // title (and Claude Code's title updates the card). No helper model call is spawned.
   // A Long Horizon test case at the end of the prompt goes with its labels (horizon.js). The editor
@@ -2040,7 +2051,7 @@ function previousTaskAnswer(requestId, text) {
 }
 // Typing "@task " opens the same list. The two words are replaced by what is picked, or stay.
 promptBox.addEventListener("input", (e) => {
-  if (!handing() || !boardControlVisible("previousTask") || e.inputType !== "insertText" || e.data !== " ") return;
+  if (!handing() || !partOn("new.mention") || e.inputType !== "insertText" || e.data !== " ") return;
   const end = promptBox.selectionEnd, before = promptBox.value.slice(0, end);
   if (/(?:^|\s)@task $/i.test(before)) askPreviousTask([end - "@task ".length, end]);
 });

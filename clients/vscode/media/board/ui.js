@@ -117,6 +117,13 @@ function chipEl(textOrProps, kind, title) {
   if (chip.textContent === "Bypass") { chip.classList.add("bypass"); chip.prepend(icon("shield")); }
   return chip;
 }
+// At most so many marks, but always those that must be seen: Bypass, a usage limit, a Finish that
+// stopped, and who opened it.
+const keepChip = (chip) => { if (chip) chip.dataset.keep = "1"; return chip; };
+function capChips(chips, most) {
+  let room = most - chips.filter((c) => c.dataset.keep).length;
+  return chips.filter((c) => c.dataset.keep || room-- > 0);
+}
 const titledChips = (chips) => chips.map((c) => { if (!c.title) c.title = c.textContent; return c; });
 const countBadge = (n) => el("span", { className: "count", textContent: String(n) });
 function uiScale() {
@@ -306,7 +313,7 @@ function summaryCells(m, { kid = false, tree = null } = {}) {
   const isKid = kid || (tree?.depth > 0);
   const tr = summaryRoot("tr", isKid ? "r kid" : "r", m,
     el("td", { className: "c-st" }, statusPill(m.status)),
-    el("td", { className: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, summaryTitle(m), eaPeekButton(m, true), treeRootBadge(tree), ...(isKid ? [] : titledChips(m.chips.slice(0, 2)))), BoardAgents.strip(m.t)),
+    el("td", { className: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, summaryTitle(m), eaPeekButton(m, true), treeRootBadge(tree), ...(isKid ? [] : titledChips(capChips(m.chips, 2)))), BoardAgents.strip(m.t)),
     el("td", { className: "c-agent" }, isKid ? null : agentTag(m.t, "short")),
     el("td", { className: "c-now" }, summaryLine(m, true)),
     el("td", { className: "c-age" }, ageSpan(m.age, "short")),

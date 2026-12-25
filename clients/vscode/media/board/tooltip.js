@@ -159,6 +159,8 @@
       clearTimer();
       active = node;
       stashTitle(node);
+      // Turned off in Settings: neither this one nor the browser's own.
+      if (typeof partOn === 'function' && !partOn('notice.tips')) return;
       const warm = shown || Date.now() - lastShownAt < 250;
       timer = setTimeout(() => {
         timer = null;

@@ -1,17 +1,13 @@
 'use strict';
-// Host polish helpers for the Entomatica sidebar: timings in the Output channel (F145) and the
-// settings menu with Speech / Dictate settings (F128).
+// Host polish helper for the Entomatica sidebar: timings in the Output channel (F145).
 //
 // Adapted from Robert's own Entomatical board (the reference snapshot in this repository, imported
 // from r-spring/entomatical development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
 // GNU GPL version 3 by its LICENSE file):
-//   src/extension.ts (openSettings and its settings topics)
+//   src/extension.ts
 // Changed: written as a small CommonJS module with no dependencies so it can be tested without a
-// VS Code host; the settings topics follow this extension's SETTINGS_FOR map plus speech and
-// cardTerminal; the timing line is new to this project and never carries prompts or tokens.
+// VS Code host; the timing line is new to this project and never carries prompts or tokens.
 // This file is GPLv3, as the source it adapts.
-
-const EXTENSION_ID = 'r-spring.entomatica';
 
 // Control characters (newlines included) are turned into spaces so a line stays one line.
 // eslint-disable-next-line no-control-regex
@@ -63,45 +59,7 @@ async function measureTiming(outputChannel, op, id, fn, nowFn) {
   }
 }
 
-// The settings menu. Topic ids match extension.js openSettings(about) where they overlap.
-const SETTINGS_TOPICS = [
-  { topic: 'usageMeters', label: 'Usage Meters', keyword: 'usage', description: 'Turn each provider\u2019s usage meters on or off' },
-  { topic: 'all', label: 'All Entomatica Settings', keyword: '', description: 'Every setting of this extension' },
-  { topic: 'speech', label: 'Speech / Dictate Settings', keyword: 'speech', description: 'Which program, which language, and how long a pause ends it' },
-  { topic: 'cardTerminal', label: 'Card Terminal', keyword: 'cardTerminal', description: 'The terminal inside a card' },
-  { topic: 'usage', label: 'Usage & Limits', keyword: 'usage', description: 'How often usage is refreshed' },
-  { topic: 'terminal', label: 'Terminal & Tabs', keyword: 'terminal', description: 'Where task terminals open' },
-  { topic: 'notifications', label: 'Notifications', keyword: 'notifications', description: 'Which events notify you' },
-  { topic: 'programs', label: 'Programs & Paths', keyword: 'programs', description: 'Where each provider\u2019s program is' },
-];
-
-function settingsQuickPickItems() {
-  return SETTINGS_TOPICS.map((t) => ({ label: t.label, description: t.description, topic: t.topic }));
-}
-
-// The VS Code Settings search for a topic; an unknown topic shows all of this extension's settings.
-function settingsQuery(topic, extensionId) {
-  const id = typeof extensionId === 'string' && /^[A-Za-z0-9._-]+$/.test(extensionId) ? extensionId : EXTENSION_ID;
-  const found = SETTINGS_TOPICS.find((t) => t.topic === topic);
-  const keyword = found ? found.keyword : '';
-  return `@ext:${id}${keyword ? ' ' + keyword : ''}`;
-}
-
-async function openSettingsMenu(vscode, openSettingsFn) {
-  const picked = await vscode.window.showQuickPick(settingsQuickPickItems(), {
-    title: 'Entomatica Settings',
-    placeHolder: 'Which settings?',
-  });
-  if (!picked || !picked.topic) return undefined;
-  if (typeof openSettingsFn === 'function') return openSettingsFn(picked.topic);
-  return vscode.commands.executeCommand('workbench.action.openSettings', settingsQuery(picked.topic));
-}
-
 module.exports = {
-  EXTENSION_ID,
   formatTimingLine,
   measureTiming,
-  settingsQuickPickItems,
-  settingsQuery,
-  openSettingsMenu,
 };
