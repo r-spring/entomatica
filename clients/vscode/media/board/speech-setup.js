@@ -121,7 +121,11 @@ const BoardSpeechSetup = (() => {
     if (view.folder && view.folder !== before.folder) folderBox.value = view.folder;
     for (const key of Object.keys(own)) if (view.own && view.own[key] !== before.own?.[key]) own[key].value = view.own[key];
     if (view.stage !== "choose" || view.error) why = "";
-    if (open) { openDialog(dlg); ask("look"); }
+    if (open) {
+      openDialog(dlg);
+      if (first) holdDialog(dlg); // a stray click on the board must not be remembered as "no"
+      ask("look");
+    }
     if (dlg.open) draw();
   }
   return { receive, box: () => (dlg.open && tryBox.isConnected ? tryBox : null) };

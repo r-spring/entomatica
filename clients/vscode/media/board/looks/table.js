@@ -1,7 +1,8 @@
 // Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
 // Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
 //   media/board/looks/table.js
-// Changed: "No tasks match." in place of "No cards match.".
+// Changed: "No tasks match." in place of "No cards match."; the shade behind New task has no click of
+// its own, since a click elsewhere closes the form in every look (click-away.js).
 // Entomatical board, Table look: status-sorted table with inline expanded cards (dense list when narrow) and modal composer.
 function tableLines(model) {
   const lines = [], all = boardUi.filter === "all";
@@ -76,7 +77,7 @@ registerLook("table", {
     } else {
       main.append(el("div", { className: "l-top" }, newTaskBtn(), el("span", { className: "sp" }), notifTopCtrl(), chatTopCtrl(), mlTopCtrl(), themeButton(true), settingsButton(true)), searchBox, chips, usageStrip, noticeBox, mlCrownCtrl(), body);
     }
-    const modal = layerModal("New task", "cmp", closeComposer);
+    const modal = layerModal("New task", "cmp");
     modal.box.removeAttribute("data-scroll");
     modal.box.append(el("div", { className: "pop-body", data: { scroll: "cmp" } }, composerBox), edgeGrip("cmp-wl"), edgeGrip("cmp-w"), edgeGrip("cmp-h"), edgeGrip("cmp-whl"), edgeGrip("cmp-wh"));
     root.append(main, modal.shade, modal.box);

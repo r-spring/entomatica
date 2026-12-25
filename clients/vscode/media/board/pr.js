@@ -8,7 +8,8 @@
 // page's own `ea-dialog` frame (no hdrDialog, shutActionMenu or reportFocusState here); the state is
 // kept in this file and given to it by `BoardPr.receive`; the merge, push-to-PR, pull-comments,
 // review and work-on-PR actions and the PR Review Comments dialog are left out, as the command does
-// not offer them yet; a card's branch is `entomatica/<id>`, as `finish` names it.
+// not offer them yet; a card's branch is `entomatica/<id>`, as `finish` names it; a click outside the
+// list closes it, and Create PR too until something in it is changed or sent (core.js, openDialog).
 const PR_HOST_NAMES = { gitlab: "GitLab", azure: "Azure DevOps", bitbucket: "Bitbucket", github: "GitHub" };
 const prHostName = (host) => PR_HOST_NAMES[host] || "Git";
 const prPrefixOf = (host) => host === "gitlab" ? "!" : "#";
@@ -89,7 +90,7 @@ prListStateSelect.onchange = requestPrListRefresh;
 prListSearchInput.oninput = () => { clearTimeout(prListSearchTimer); prListSearchTimer = setTimeout(syncPrListDialog, 120); };
 prListSearchInput.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); clearTimeout(prListSearchTimer); requestPrListRefresh(); } };
 function openPrListDialog() {
-  openDialog(prListDialog); syncPrListDialog();
+  openDialog(prListDialog, { live: true }); syncPrListDialog();
   if (!prState.loading) requestPrListRefresh();
   prListSearchInput.focus();
 }
@@ -203,6 +204,7 @@ function submitPrCreate() {
   const title = prCreateTitleInput.value.trim();
   if (!title) { prCreateError.textContent = "Enter a pull request title."; prCreateError.hidden = false; prCreateTitleInput.focus(); return; }
   prCreateSubmitting = prCreateFields.disabled = prCreateSubmitBtn.disabled = prCreateError.hidden = true;
+  holdDialog(prCreateDialog);
   syncPrCreateButtonLabel();
   send("prCreate", { id: prCreateTaskId, head: prCreatePreview.head, base: prCreateBaseSelect.value || prCreatePreview.base, title,
     body: prCreateBodyInput.value, draft: prCreateDraftBox.checked, push: prCreatePushBox.checked });

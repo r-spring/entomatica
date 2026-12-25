@@ -66,6 +66,8 @@ With the `entomatica` command 0.12.0 or later:
 
 Select text in a task's reply, an answer or its prompt and **New task from selection** opens the form with that text quoted, as a subtask of that task. Text you select on the board, outside a box you type in, is copied to the clipboard. A click on a card brings up the terminal or panel its session runs in, and **Peek** (or P) opens the card on the board; a card with no session to show opens on the board. Set `entomatica.card.click` to `card` to have a click open the card instead. In a workspace theme a click still selects the task. Triple-click an open task's title to show its session, as **Show** does. In the accounts list, each sign-in shows its provider under its name, and a Claude or Codex sign-in has a gear that opens its settings page on claude.ai or chatgpt.com in your browser.
 
+A click anywhere else on the board closes what is open in front of the cards, as its own X does: an open card, New task, Chat, Filters, Accounts, the bell's list, Controls and the other dialogs. Only the one on top closes, and the click still does what it was for. What you typed in New task, in Chat or in a card's box is kept for the next time you open it. Two things stay open until you close them yourself: New task, or a card, while you dictate into it, and a dialog such as **Edit** or Appearance with changes you have not saved. A card that opens in its own place, as in Table, Focus and a wide Inbox, is in front of nothing and stays. In a narrow sidebar an open card fills the board, so **Board** or Escape goes back.
+
 ## A worktree task's work in the main folder while it goes on
 
 This needs the `entomatica` command 0.9.0 or later. With an older one none of it is shown, and nothing is delivered.

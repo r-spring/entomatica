@@ -17,7 +17,7 @@
 // wave preview, and deterministic SVG DAG coordinate layout (`layoutDagSvg` + `renderDagSvg`);
 // aligned tabs to Variables / Steps / Dependencies / Presets, added bounded `may_open` /
 // `delegation` validation, and kept all DOM creation strictly on `el()` / `createElementNS` /
-// `textContent` with zero `innerHTML`.
+// `textContent` with zero `innerHTML`; a click outside closes the dialog until the plan is changed.
 (function (root) {
   'use strict';
 
@@ -865,6 +865,8 @@
     function mutateDraft(fn, recordHistory) {
       if (recordHistory) history.push(clone(draft));
       fn();
+      // Changed by a button, not by typing: a click outside no longer closes it (core.js, openDialog).
+      element.closest?.('dialog')?.setAttribute('closedby', 'closerequest');
       draft.approvedDigest = null;
       previewData = null;
       previewError = '';
