@@ -5184,8 +5184,9 @@ class Client {
 
   // Show a task where it runs, whichever button or click asked and whoever runs it: its terminal
   // here, a new terminal on a session the command holds, or its conversation in its provider's panel.
-  // It comes to the front with the keyboard in it. A terminal and Claude's panel are scrolled to the
-  // end too. Antigravity's, Codex's and Grok's panels take no such request, and stay where they were.
+  // It comes to the front with the keyboard in it. A terminal, and Claude's panel while the task runs,
+  // are scrolled to the end too. Antigravity's, Codex's and Grok's panels take no such request, and
+  // stay where they were.
   async showTask(id) {
     return timings.measureTiming(this.timingChannel(), 'show', id, () => this._showTaskInner(id));
   }

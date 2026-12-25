@@ -347,12 +347,13 @@ test('asked for the keyboard, the tab passes it on to Antigravity\u2019s message
 
   const fresh = open();
   fresh.ask();
-  assert.deepEqual(fresh.did(), []);
+  assert.deepEqual(fresh.did(), ['frame'], 'its page has the keyboard meanwhile');
   fresh.load();
   assert.deepEqual(fresh.did(), given);
 
   const left = open(false);
   left.ask();
+  left.did();
   left.load();
   assert.deepEqual(left.did(), []);
 });

@@ -291,7 +291,7 @@ function tabHtml(iframeUrl, origin, state) {
     '    return;',
     '  }',
     "  if(ev.data&&ev.data.type==='agyFocus'&&ev.origin===window.origin&&ev.source!==frame){",
-    '    if(ready)focusBox(el);else wanted=true;',
+    '    if(ready)focusBox(el);else{wanted=true;el.focus();}',
     '    return;',
     '  }',
     "  if(ev.origin!==allowOrigin||ev.source!==frame)return;",
