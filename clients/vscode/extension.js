@@ -5416,7 +5416,11 @@ class Client {
         vscode.window.showWarningMessage(`Entomatica: only one line of plain text can be typed into ${name}. Use the keys under the box for Enter, Tab and the others.`);
         return answer(false);
       }
-      out = await this.withFile('type', text, (file) => this.runQuiet(['type', String(id), '--text-file', file, '--enter']));
+      try {
+        out = await this.withFile('type', text, (file) => this.runQuiet(['type', String(id), '--text-file', file, '--enter']));
+      } catch (error) {
+        out = { ok: false, error: reason(error) };
+      }
     } else return answer(false);
     if (!out.ok) vscode.window.showErrorMessage(`Entomatica: nothing was typed into ${name}. ${out.error || 'The command did not say why.'}`);
     return answer(out.ok);

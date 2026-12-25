@@ -1698,6 +1698,22 @@ test('a look that could not be written is said, and the next one is saved', asyn
   assert.equal(s.shown.errors.length, 1);
 });
 
+test('a line that could not be handed to the command goes back to its box', async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  await page.tell({ type: 'add', title: 'First card', provider: 'claude', place: 'held', prompt: 'One' });
+  Object.assign(s.fake.board.tasks[0], { state: 'running', group: 'running', held: true, attempt: 1 });
+  await page.tell({ type: 'refresh' });
+  // The folder for the file on its way to the command cannot be made: a file has its name.
+  const folder = s.context.globalStorageUri.fsPath;
+  fs.rmSync(folder, { recursive: true, force: true });
+  fs.writeFileSync(folder, '');
+  await page.tell({ type: 'typeIn', id: 1, ask: 7, text: 'Go on' });
+  assert.deepEqual(page.last('typed'), { type: 'typed', id: 1, ask: 7, ok: false });
+  assert.match(s.shown.errors.join('\n'), /nothing was typed into #1 First card/);
+});
+
 test('search opens the card picked, and the error log is shown oldest first', async (t) => {
   const s = await open(t, true, { command: '0.4.0' });
   await s.say({ type: 'add', title: 'Navigation' });
