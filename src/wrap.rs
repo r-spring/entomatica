@@ -341,13 +341,16 @@ fn adopted_run(real: &OsStr, args: &[OsString], adopted: Adopted) -> Result<Exit
         return Ok(code(status));
     };
     // The first prompt goes in right after the extension's own opening line, as one ordinary
-    // user message, so that it arrives once the session is set up.
+    // user message, so that it arrives once the session is set up. It carries the mark the
+    // extension puts on a prompt typed in its own box: the panel names its tab, the way it names
+    // any conversation's, only from a prompt that has it. Without it the tab stays "Claude Code".
     let mut first = adopted
         .prompt
         .as_ref()
         .map(|prompt| {
             let mut line = json!({
                 "type": "user",
+                "origin": { "kind": "human" },
                 "message": { "role": "user", "content": prompt },
             })
             .to_string()
