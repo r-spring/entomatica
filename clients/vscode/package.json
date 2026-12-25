@@ -6,6 +6,9 @@
   "publisher": "r-spring",
   "icon": "media/icon.png",
   "license": "GPL-3.0-only",
+  "sponsor": {
+    "url": "https://github.com/sponsors/r-spring"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/r-spring/entomatica.git",

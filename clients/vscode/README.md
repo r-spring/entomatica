@@ -8,7 +8,8 @@
 <a href="https://marketplace.visualstudio.com/items?itemName=r-spring.entomatica">VS Code Marketplace</a> ·
 <a href="https://open-vsx.org/extension/r-spring/entomatica">Open VSX (VSCodium)</a> ·
 <a href="https://github.com/r-spring/entomatica/releases/latest">Downloads</a> ·
-<a href="https://entomati.ca">entomati.ca</a>
+<a href="https://entomati.ca">entomati.ca</a> ·
+<a href="https://github.com/sponsors/r-spring">Buy me a beer 🍺</a>
 </p>
 
 **Want to use every AI sub across multiple providers through one interface, instead of constantly switching back and forth?**
@@ -67,7 +68,7 @@ The engine is written in Rust and runs without an editor too: `entomatica watch`
 
 ## Please complain!
 
-If you think I missed something, [PLEASE COMPLAIN](https://github.com/r-spring/entomatica/issues)! I'm just one guy, but I'll do my best to include it or fix it, especially if you buy me a beer. I only have so many tokens to burn, but I really will do my best. You don't even have to be nice about it :D
+If you think I missed something, [PLEASE COMPLAIN](https://github.com/r-spring/entomatica/issues)! I'm just one guy, but I'll do my best to include it or fix it, especially if you [buy me a beer](https://github.com/sponsors/r-spring). I only have so many tokens to burn, but I really will do my best. You don't even have to be nice about it :D
 
 ---
 
