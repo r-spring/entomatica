@@ -3790,6 +3790,58 @@ fn background() {
     );
     assert_eq!(bench.task(2)["group"], "review");
     assert_eq!(settled(), 1);
+
+    // 9. A sub-agent's permission request puts the task under Needs you until that request is
+    // answered, not until the main session's next step. Another sub-agent's step, or a call of
+    // its own that ran beside the request, does not answer it.
+    let doing = || {
+        let task = bench.task(2);
+        (task["group"].as_str().unwrap().to_owned(), task["line"].as_str().unwrap().to_owned())
+    };
+    let at = |group: &str, line: &str| (group.to_owned(), line.to_owned());
+    let ask = |agent: &str, command: &str| {
+        said("PermissionRequest", json!({ "agent_id": agent, "tool_name": "Bash", "tool_input": { "command": command } }));
+    };
+    let ran = |agent: &str, command: &str, ms: i64| {
+        said("PostToolUse", json!({ "agent_id": agent, "tool_name": "Bash", "tool_input": { "command": command }, "duration_ms": ms }));
+    };
+    said("UserPromptSubmit", json!({ "prompt": "Ask around" }));
+    said("SubagentStart", json!({ "agent_id": "a3", "agent_type": "Explore" }));
+    said("SubagentStart", json!({ "agent_id": "a4", "agent_type": "Explore" }));
+    ask("a3", "make");
+    assert_eq!(doing(), at("needs-input", "Wants to use Bash"));
+    said("PostToolUse", json!({ "tool_name": "Read", "tool_input": { "file_path": "a.md" } }));
+    said("Notification", json!({ "message": "Claude needs your permission" }));
+    ran("a4", "make", 5);
+    ran("a3", "ls", 60_000);
+    assert_eq!(doing().0, "needs-input", "nothing answered it yet");
+    ran("a3", "make", 5);
+    assert_eq!(doing(), at("running", "Read"));
+    // Refused: the sub-agent goes on to a call it began after the request.
+    ask("a3", "make install");
+    let board_file = board();
+    board_file
+        .execute("UPDATE facts SET value=json_set(value,'$.waiting[0].at',json_extract(value,'$.waiting[0].at')-10) WHERE task=2 AND key='asks.inner'", [])
+        .unwrap();
+    ran("a3", "ls", 5);
+    assert_eq!(doing(), at("running", "Read"));
+    // The main session's own question is not answered by a sub-agent's.
+    said("PreToolUse", json!({ "tool_name": "AskUserQuestion" }));
+    ask("a3", "make");
+    ran("a3", "make", 5);
+    assert_eq!(doing().0, "needs-input");
+    said("PostToolUse", json!({ "tool_name": "AskUserQuestion" }));
+    // A held turn goes back to being held, and ends when its last sub-agent stops while asking.
+    said("SubagentStop", json!({ "agent_id": "a2", "agent_type": "Explore" }));
+    said("SubagentStop", json!({ "agent_id": "a4", "agent_type": "Explore" }));
+    stop("One agent is looking.", json!([]));
+    ask("a3", "make");
+    assert_eq!(doing().0, "needs-input");
+    ran("a3", "make", 5);
+    assert_eq!(doing().0, "running");
+    ask("a3", "make");
+    said("SubagentStop", json!({ "agent_id": "a3", "agent_type": "Explore" }));
+    assert_eq!(bench.task(2)["group"], "review", "{}", bench.task(2));
     bench.quit(2);
 }
 

@@ -1225,6 +1225,23 @@ test('a session the command keeps running can be shown, sent a message and stopp
   assert.deepEqual(s.fake.sent('stop'), [['stop', '1']]);
 });
 
+test('after an update restarts the extension, Focus goes back to the terminal that is open, not to a new one', async (t) => {
+  const s = await open(t);
+  for (const title of ['Open since before', 'Not open here']) await s.say({ type: 'add', title, provider: 'claude', place: 'held' });
+  for (const task of s.fake.board.tasks) Object.assign(task, { state: 'running', group: 'running', attention: 'working', held: true, attempt: 1 });
+  // The command that came with an older version of the extension opened these, before the restart.
+  const older = path.join(scratch, 'r-spring.entomatica-0.0.1', 'bin', process.platform === 'win32' ? 'entomatica.exe' : 'entomatica');
+  let shows = 0;
+  const opened = (shellPath, id) => ({ creationOptions: { shellPath, shellArgs: ['--project', s.root, 'attach', id] }, exitStatus: undefined, show: () => void (shows += 1) });
+  s.vscode.window.terminals = [opened(older, '1'), opened(path.join(scratch, 'something-else.exe'), '2')];
+  await s.say({ type: 'refresh' });
+
+  await s.say({ type: 'show', id: 1 });
+  assert.deepEqual([shows, s.terminals.length], [1, 0]);
+  await s.say({ type: 'show', id: 2 });
+  assert.deepEqual([shows, s.terminals.length], [1, 1], 'another program\u2019s terminal is not taken');
+});
+
 test('the board is pushed to the page, and the look and the pins go back through the command', async (t) => {
   const s = await open(t);
   const page = s.page();
