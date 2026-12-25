@@ -2,7 +2,7 @@
   "name": "entomatica",
   "displayName": "Entomatica",
   "description": "A board for the standalone Entomatica command, in eight layouts with themes. Queue tasks and run each one where you can see it.",
-  "version": "0.27.0",
+  "version": "0.28.0",
   "publisher": "r-spring",
   "icon": "media/icon.png",
   "license": "GPL-3.0-only",
