@@ -43,7 +43,8 @@
 // page, the bridge and the saved state are answered as plain values for the caller to act on, the
 // view type is Entomatica's own, and the saved state names the folder `folder`. A conversation's
 // parent, root, kill and own title are kept in its entry; the tab is titled with that title, never
-// the task's, and its saved state holds none.
+// the task's, and its saved state holds none. The tab's page can be asked for the keyboard, and passes
+// it on to Antigravity's message box, whose draft stays as it is.
 
 const crypto = require('crypto');
 const path = require('path');
@@ -249,8 +250,15 @@ function tabUrl(port, conversation, opts = {}) {
   return url.toString();
 }
 
+// What Google's own extension asks of the frame to put the keyboard in its message box.
+const FOCUS_BOX = {
+  type: 'postmessage-rpc', channel: 'agy-ext-antigravity-api', source: 'antigravity-extension', requestId: 'focus',
+  rpcPath: '/gemini_coder.agent_ui_toolkit.iframe.AntigravityApi/SendCommand', payload: { commandId: 'focusInput' },
+};
+
 // The webview's page: one full-size frame of that address, allowed from that origin only, and a
-// script that passes the frame's link and file requests to the editor and answers each one.
+// script that passes the frame's link and file requests to the editor and answers each one, and the
+// keyboard to the frame when the editor asks.
 function tabHtml(iframeUrl, origin, state) {
   const safeOrigin = new URL(origin).origin;
   const escapedUrl = iframeUrl.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -269,6 +277,10 @@ function tabHtml(iframeUrl, origin, state) {
     'var api=null;',
     `try{if(typeof acquireVsCodeApi==='function'){api=acquireVsCodeApi();api.setState(${safeJson(state)});}}catch(e){}`,
     `var allowOrigin=${safeJson(safeOrigin)};`,
+    'var ready=false,wanted=false;',
+    `function toBox(el){el.focus();el.contentWindow.postMessage(${safeJson(FOCUS_BOX)},allowOrigin);}`,
+    // Twice, as Google's extension does: the editor may still be moving the focus itself.
+    'function focusBox(el){toBox(el);setTimeout(function(){toBox(el);},50);}',
     "window.addEventListener('message',function(ev){",
     "  var el=document.getElementById('agy-frame'),frame=el&&el.contentWindow;",
     '  if(!frame)return;',
@@ -278,10 +290,21 @@ function tabHtml(iframeUrl, origin, state) {
     '    frame.postMessage(ev.data.response,allowOrigin);',
     '    return;',
     '  }',
+    "  if(ev.data&&ev.data.type==='agyFocus'&&ev.origin===window.origin&&ev.source!==frame){",
+    '    if(ready)focusBox(el);else{wanted=true;el.focus();}',
+    '    return;',
+    '  }',
     "  if(ev.origin!==allowOrigin||ev.source!==frame)return;",
     '  var d=ev.data;',
     "  if(!d||typeof d!=='object'||d.type!=='postmessage-rpc'||d.source!=='antigravity-iframe'||d.channel!=='agy-ext-extension-api'||d.error||typeof d.rpcPath!=='string')return;",
     "  var p=d.payload&&typeof d.payload==='object'?d.payload:{};",
+    // The frame has its message box from here on. In a new tab that takes a while, and the person may
+    // have gone elsewhere by then.
+    "  if(d.rpcPath.endsWith('/OnAntigravityReady')){",
+    '    ready=true;',
+    '    if(wanted&&document.hasFocus())focusBox(el);',
+    '    wanted=false;',
+    '  }',
     '  if(api){',
     "    if(d.rpcPath.endsWith('/StorageGetItems')||d.rpcPath.endsWith('/StorageUpdateItems')){",
     "      api.postMessage({type:'agyStorage',requestId:d.requestId,rpcPath:d.rpcPath,payload:p});",

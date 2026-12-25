@@ -102,7 +102,7 @@ test('a click on a card brings up its session, or opens the card when the settin
   assert.ok(rule && clicks && byClick && activate, 'showsSession, openByClick and activateCard present');
 
   const tasks = [
-    { id: '1', n: 1, state: 'running', place: 'held', held: true, asks: 'Yes or no?' },
+    { id: '1', n: 1, state: 'running', place: 'held', held: true },
     { id: '2', n: 2, state: 'running', place: 'terminal' }, // its terminal is open in this window
     { id: '3', n: 3, state: 'running', place: 'panel', sessionId: 'abc' },
     { id: '4', n: 4, state: 'running', place: 'terminal' }, // in another window's terminal
@@ -115,18 +115,32 @@ test('a click on a card brings up its session, or opens the card when the settin
     state: {}, ea: { seen: new Map() }, LOOK_IMPLS: {}, currentLook: () => 'control',
     renderTasksById: new Map(tasks.map((t) => [t.id, t])), renderOwnSet: new Set(['2']),
     isRunning: (t) => t.state === 'running' || t.state === 'starting', eaRevision: () => 'r',
-    openCard: (id) => did.push(['card', id]), eaQuestion: (t) => t.asks || '',
-    send: (type, { id, bottom }) => did.push([type, bottom ? `${id} at the bottom` : id]),
+    openCard: (id) => did.push(['card', id]), send: (type, { id }) => did.push([type, id]),
     saveBoardUi() {}, announce() {}, render() {},
   });
   vm.runInContext([rule[0], clicks[0], byClick[0], activate[0]].join('\n'), ctx);
   const click = () => { did.length = 0; for (const t of tasks) ctx.activateCard(t.id); return did.map(([what, id]) => `${what} ${id}`); };
 
-  assert.deepEqual(click(), ['show 1 at the bottom', 'show 2', 'show 3', 'card 4', 'card 5', 'card 6', 'card 7']);
+  assert.deepEqual(click(), ['show 1', 'show 2', 'show 3', 'card 4', 'card 5', 'card 6', 'card 7']);
   assert.deepEqual([...ctx.ea.seen.keys()], ['1', '2', '3'], 'a session brought up counts as looked at');
   ctx.state.cardClick = 'card';
   assert.deepEqual(click(), tasks.map((t) => `card ${t.id}`));
 
   const setting = require('../package.json').contributes.configuration.properties['entomatica.card.click'];
   assert.deepEqual([setting.enum, setting.default], [['session', 'card'], 'session']);
+});
+
+test('a redrawn card gets the focus back only while the board has the keyboard, not from the session it brought up', () => {
+  const keeper = fs.readFileSync(here('media/board/shell.js'), 'utf8').match(/^function keepFocus\(fn\) \{[\s\S]*?^\}/m);
+  const redraw = (hasFocus) => {
+    const focused = [], body = {};
+    const title = (name) => ({ isConnected: true, dataset: { focusKey: 'tt:1' }, focus: () => focused.push(name) });
+    const old = title('the title before'), next = title('the title redrawn');
+    const document = { body, activeElement: old, hasFocus: () => hasFocus };
+    const ctx = vm.createContext({ document, firstShown: () => next, cssEsc: String });
+    vm.runInContext(keeper[0], ctx);
+    ctx.keepFocus(() => { old.isConnected = false; document.activeElement = body; });
+    return focused;
+  };
+  assert.deepEqual([redraw(true), redraw(false)], [['the title redrawn'], []]);
 });

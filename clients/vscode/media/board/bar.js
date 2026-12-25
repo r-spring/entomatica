@@ -298,7 +298,7 @@ function eaPeekButton(m, compact) {
 }
 // Open question goes to the session itself, at its newest line, where the question is answered.
 function eaQuestionButton(m, compact) {
-  const b = button(compact ? "" : "Open question", (e) => { e.stopPropagation(); ea.seen.set(m.id, eaRevision(m.t)); send("show", { id: m.t.n, bottom: true }); },
+  const b = button(compact ? "" : "Open question", (e) => { e.stopPropagation(); ea.seen.set(m.id, eaRevision(m.t)); send("show", { id: m.t.n }); },
     "Open the panel or terminal it runs in, at the bottom, to answer it", compact ? "b-ghost" : "b-pri", compact ? "eye" : undefined);
   b.classList.add("ea-peek"); b.dataset.focusKey = "question:" + m.id; b.ariaLabel = "Open question · " + m.title;
   return b;
@@ -340,8 +340,7 @@ function activateCard(id) {
   // It has been looked at, so its New mark goes. Back is for cards read on the board, and stays as it is.
   ea.seen.set(t.id, eaRevision(t));
   saveBoardUi();
-  // One that asked is shown at its question, as Open question shows it.
-  send("show", { id: t.n, ...(eaQuestion(t) ? { bottom: true } : {}) });
+  send("show", { id: t.n });
   announce(`Showing the session of ${t.title}`);
   render();
 }

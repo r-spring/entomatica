@@ -241,10 +241,14 @@ const HORIZON_QUESTION_LIMIT = 600;
 // names, and `entomatica-claude` adopts the one a board task is waiting for.
 const CLAUDE_EXTENSION = 'anthropic.claude-code';
 const OPEN_PANEL = 'claude-vscode.editor.open';
-// Claude Code's own commands that take its panel to the bottom. The first goes to the question it
-// waits on, or to its last message, whose top it shows when it is long. The second goes on to the
-// end, and once more so that the panel follows what comes next.
-const PANEL_BOTTOM = ['claude-vscode.focusLastMessage', 'claude-vscode.nextPrompt', 'claude-vscode.nextPrompt'];
+// Claude Code's own commands that take its panel to the end. PANEL_LAST goes to the last message,
+// whose top it shows when it is long, and does not scroll while a question or an approval waits.
+// PANEL_STEP goes one prompt down, and past the last prompt to the very end, where one more makes the
+// panel follow what comes next. PANEL_KEYBOARD, given 'keyboardOnly', puts the keyboard where an
+// answer is given: in the question that waits, else in the message box. It inserts nothing.
+const PANEL_LAST = 'claude-vscode.focusLastMessage';
+const PANEL_STEP = 'claude-vscode.nextPrompt';
+const PANEL_KEYBOARD = 'claude-vscode.focus';
 const TERMINAL_BOTTOM = 'workbench.action.terminal.scrollToBottom';
 const WRAPPER_SECTION = 'claudeCode';
 const WRAPPER_KEY = 'claudeProcessWrapper';
@@ -5192,59 +5196,76 @@ class Client {
     if (pick) await this.run(['edit', String(task.id), '--place', pick.value]);
   }
 
-  // Show a task where it runs: its terminal here, a new terminal on a session the command holds,
-  // or its conversation in Claude's panel. With `bottom` (Open question) a terminal that was open
-  // and Claude's panel are scrolled to the end too. Antigravity's, Codex's and Grok's panels take no
-  // such request, and are only brought to the front.
-  async showTask(id, bottom = false) {
-    return timings.measureTiming(this.timingChannel(), 'show', id, () => this._showTaskInner(id, bottom));
+  // Show a task where it runs, whichever button or click asked and whoever runs it: its terminal
+  // here, a new terminal on a session the command holds, or its conversation in its provider's panel.
+  // It comes to the front with the keyboard in it. A terminal, and Claude's panel while the task runs,
+  // are scrolled to the end too. Antigravity's, Codex's and Grok's panels take no such request, and
+  // stay where they were.
+  async showTask(id) {
+    return timings.measureTiming(this.timingChannel(), 'show', id, () => this._showTaskInner(id));
   }
 
-  async scrollDown(commands) {
+  // Commands of the editor or of another extension, [name, ...arguments] each, in order. One that is
+  // not there ends them quietly.
+  async tryCommands(...commands) {
     try {
-      for (const name of commands) await vscode.commands.executeCommand(name);
+      for (const [name, ...args] of commands) await vscode.commands.executeCommand(name, ...args);
     } catch {
       // An older Claude Code without the command: the session is in front all the same.
     }
   }
 
-  async _showTaskInner(id, bottom = false) {
+  async _showTaskInner(id) {
     // A terminal the window listed only after the last board line is looked for once more.
     if (!this.terminals.has(id) && this.adoptTerminals()) this.setState();
+    const task = this.task(id);
+    if (this.terminals.has(id)) this.terminals.get(id).show();
+    else if (task && task.held) this.openTerminal(task, ['attach', String(id)]);
     const terminal = this.terminals.get(id);
     if (terminal) {
-      terminal.show();
       // The editor scrolls whichever terminal is active, so only once that is this one.
-      if (bottom && (await this.until(() => vscode.window.activeTerminal === terminal, 1000))) await this.scrollDown([TERMINAL_BOTTOM]);
+      if (await this.until(() => vscode.window.activeTerminal === terminal, 1000)) await this.tryCommands([TERMINAL_BOTTOM]);
       return;
     }
-    const task = this.task(id);
     if (!task) return;
-    if (task.held) {
-      this.openTerminal(task, ['attach', String(id)]);
-      return;
-    }
     if (task.place === 'panel' && task.provider === 'antigravity') return this.showInAntigravity(task);
     if (task.place === 'panel' && task.provider === 'codex' && atLeast(this.command, CODEX_PANELING)) return this.showInCodex(task);
     if (task.place === 'panel' && task.provider === 'grok' && atLeast(this.command, GROK_PANELING)) return this.showInGrok(task);
-    if (task.place === 'panel' && task.session && vscode.extensions.getExtension(CLAUDE_EXTENSION)) {
-      const front = () => vscode.window.tabGroups && vscode.window.tabGroups.activeTabGroup && vscode.window.tabGroups.activeTabGroup.activeTab;
-      const before = front();
-      try {
-        await vscode.commands.executeCommand(OPEN_PANEL, task.session);
-      } catch (error) {
-        vscode.window.showErrorMessage(`Entomatica: Claude\u2019s panel did not open (${reason(error)}).`);
-        return;
-      }
-      if (!bottom) return;
-      // Claude Code scrolls the panel that is on screen, so its tab is given time to come to the
-      // front (it may be there already), and Claude Code a moment to hear of it.
-      if (await this.until(() => front() !== before, 500)) await new Promise((done) => setTimeout(done, 100));
-      await this.scrollDown(PANEL_BOTTOM);
-      return;
-    }
+    // With an older command another provider's conversation comes this far, and is not Claude's to open.
+    const others = ['antigravity', 'codex', 'grok'].includes(task.provider);
+    if (task.place === 'panel' && !others && task.session && vscode.extensions.getExtension(CLAUDE_EXTENSION)) return this.showInClaude(task);
     // A triple click on a title asks for any task, so the person is told when there is nothing to show.
     vscode.window.showInformationMessage(`Entomatica: #${id} ${short(task.title)} has no session this window can show.`);
+  }
+
+  // Claude Code itself chooses the chat its commands go to: the one opened last once that is on
+  // screen, and until then any other it has, which it then brings to the front. So they wait for the
+  // tab, and are left out when something else is in front by then. They are left out as well for a
+  // task that is not running: its tab may be one from before a reload, which Claude Code has not
+  // loaded and does not count.
+  async showInClaude(task) {
+    const groups = vscode.window.tabGroups;
+    const front = () => groups && groups.activeTabGroup && groups.activeTabGroup.activeTab;
+    const before = front();
+    try {
+      await vscode.commands.executeCommand(OPEN_PANEL, task.session);
+    } catch (error) {
+      vscode.window.showErrorMessage(`Entomatica: Claude\u2019s panel did not open (${reason(error)}).`);
+      return;
+    }
+    if (task.state !== 'running') return;
+    // The tab in front stays the same when it is this one already, or the chat is in the side bar.
+    if (groups && (await this.until(() => front() !== before, 500))) {
+      // Claude Code hears that its panel is on screen a moment after the tab is in front.
+      await new Promise((done) => setTimeout(done, 200));
+      if (!/(^|-)claudeVSCodePanel$/.test(viewTypeOf(front()))) return;
+    }
+    // While it waits on a question only the steps scroll, so there are enough for one read far up.
+    // A step at the end does nothing.
+    await this.tryCommands([PANEL_LAST], ...Array(task.attention === 'asked' ? 20 : 2).fill([PANEL_STEP]));
+    // A Claude Code that does not know the word would put the text selected in a file in its box.
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.selection.isEmpty) await this.tryCommands([PANEL_KEYBOARD, 'keyboardOnly']);
   }
 
   // Stop, after a yes. With 0.14.0 a task is stopped wherever it runs, asked in words that fit
@@ -6027,10 +6048,21 @@ class Client {
       }
       if (!(await this.agreeAntigravity())) return;
     }
+    let tab;
     try {
-      await this.openAgyTab(conversation, { folder: owner ? owner.folder : '' });
+      tab = await this.openAgyTab(conversation, { folder: owner ? owner.folder : '' });
     } catch (error) {
       vscode.window.showErrorMessage(`Entomatica: the conversation of #${id} did not open. ${reason(error)}`);
+      return;
+    }
+    // The editor puts the keyboard on the tab's own page, a moment after the tab is in front. Asked
+    // after that, the page passes it on to Antigravity's message box, in a new tab once it is there.
+    try {
+      if (!(await this.until(() => tab.active, 1000))) return;
+      await new Promise((done) => setTimeout(done, 100));
+      if (tab.active) await tab.webview.postMessage({ type: 'agyFocus' });
+    } catch {
+      // The tab was closed meanwhile.
     }
   }
 
@@ -6687,7 +6719,10 @@ class Client {
 
   openCodexConversation(thread, editor = CODEX_EDITOR, automatic = false) {
     const uri = vscode.Uri.from({ scheme: 'openai-codex', authority: 'route', path: '/local/' + thread });
-    const column = this.tabColumn(automatic);
+    // A tab it has already is shown where it is: asked for in another group, the editor moves it there.
+    const groups = (!automatic && vscode.window.tabGroups && vscode.window.tabGroups.all) || [];
+    const home = groups.find((group) => group.tabs.some(({ input }) => input && input.uri && input.uri.scheme === uri.scheme && input.uri.path === uri.path));
+    const column = home ? home.viewColumn : this.tabColumn(automatic);
     return vscode.commands.executeCommand('vscode.openWith', uri, editor, { preview: false, ...(column !== undefined ? { viewColumn: column } : {}) });
   }
 
@@ -6805,7 +6840,7 @@ class Client {
       case 'start':
         return id ? this.start(id) : undefined;
       case 'show':
-        return id ? this.showTask(id, message.bottom === true) : undefined;
+        return id ? this.showTask(id) : undefined;
       case 'stop':
         return id ? this.stopTask(id) : undefined;
       case 'send':
