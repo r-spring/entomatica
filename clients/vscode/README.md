@@ -46,7 +46,7 @@ If you feel the same way, start using it. It works with the big four providers p
 2. Click the four-petal button in the activity bar, then **Create board**.
 3. Choose **New task**, pick an agent, and go.
 
-The engine comes inside the extension on 64-bit Windows and Linux (x64). You bring the agents you already use, installed and signed in. On anything else, [build the command from source](https://github.com/r-spring/entomatica/blob/main/docs/reference.md#build-and-install) first.
+The engine comes inside the extension on 64-bit Windows and Linux (x64). You bring the agents you already use, installed and signed in. On anything else, [build the command from source](https://github.com/r-spring/entomatica/blob/main/docs/reference.md#build-and-install) first. Want only the command, for a terminal? The wiki has [every way to install it](https://entomati.ca/wiki/install.html).
 
 ## Want the whole story? There's a wiki
 

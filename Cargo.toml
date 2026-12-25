@@ -1,6 +1,6 @@
 [package]
 name = "entomatica"
-version = "0.28.1"
+version = "0.28.2"
 edition = "2021"
 rust-version = "1.89"
 description = "All your AI accounts in one workspace: Claude, Codex, Grok and Antigravity tasks on one board, from any terminal"
