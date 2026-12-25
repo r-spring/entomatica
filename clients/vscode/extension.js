@@ -3101,7 +3101,9 @@ class Client {
       log('no extra matching panel tabs found to close');
     }
     if (task.provider === 'claude' && task.place === 'panel') await this.closeClaudeTab(task, log);
-    return termPidPromise;
+    // Not the promise by itself: this function would wait for it, and a terminal whose program never
+    // started never says its process id.
+    return { termPidPromise };
   }
 
   // End the task's panel owner process and any lingering task terminal process tree so orphans do
@@ -3233,7 +3235,7 @@ class Client {
 
         this.setFinishing(id, 'Closing panel\u2026');
         log('step 2/4: closing panel tabs and task terminal before repository actions');
-        const termPidPromise = await this.closeTaskPanel(liveTask, log);
+        const { termPidPromise } = await this.closeTaskPanel(liveTask, log);
 
         this.setFinishing(id, 'Cleaning up helpers\u2026');
         log('step 3/4: killing leftover panel/terminal helper processes');
@@ -4090,7 +4092,8 @@ class Client {
       // unread, which looks like a list that does not load.
       this.mayRead(minutes);
       ask();
-      feed.readTimer = setInterval(() => (due() ? ask() : undefined), minutes * 60000);
+      // A delay longer than a timer can hold would run every millisecond.
+      feed.readTimer = setInterval(() => (due() ? ask() : undefined), Math.min(minutes * 60000, 2 ** 31 - 1));
     };
     feed.readSoon = setTimeout(begin, READ_SOON);
   }
@@ -5422,7 +5425,11 @@ class Client {
         vscode.window.showWarningMessage(`Entomatica: only one line of plain text can be typed into ${name}. Use the keys under the box for Enter, Tab and the others.`);
         return answer(false);
       }
-      out = await this.withFile('type', text, (file) => this.runQuiet(['type', String(id), '--text-file', file, '--enter']));
+      try {
+        out = await this.withFile('type', text, (file) => this.runQuiet(['type', String(id), '--text-file', file, '--enter']));
+      } catch (error) {
+        out = { ok: false, error: reason(error) };
+      }
     } else return answer(false);
     if (!out.ok) vscode.window.showErrorMessage(`Entomatica: nothing was typed into ${name}. ${out.error || 'The command did not say why.'}`);
     return answer(out.ok);
@@ -5455,6 +5462,8 @@ class Client {
         const out = await this.withFile('look', text, (file) => exec(cli, ['look', '--set-file', file]));
         if (!out.ok) vscode.window.showErrorMessage('Entomatica: the look was not saved. ' + out.error);
       }
+    } catch (error) {
+      vscode.window.showErrorMessage('Entomatica: the look was not saved. ' + reason(error));
     } finally {
       this.lookBusy = false;
     }
@@ -5475,6 +5484,9 @@ class Client {
         : await this.withFile('pref', value, (file) => exec(cli, ['--project', root, 'pref', key, '--value-file', file]));
       if (!out.ok) vscode.window.showErrorMessage('Entomatica: that was not remembered. ' + out.error);
       await this.changed();
+    }).catch((error) => {
+      // Caught here, or every later one would be refused with it.
+      vscode.window.showErrorMessage('Entomatica: that was not remembered. ' + reason(error));
     });
     return this.prefs_;
   }

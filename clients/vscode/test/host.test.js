@@ -1711,6 +1711,84 @@ test('a task that needs you or ended is said in a message with a way to its card
   assert.deepEqual(await say([23, 'attention', 'working'], [24, 'attention', 'idle'], [25, 'hook', stop]), []);
 });
 
+test('sign-ins set to be asked every month are not asked without a pause', async (t) => {
+  const s = await open(t, true, { command: '0.6.0' });
+  await s.page().tell({ type: 'ready' });
+  s.config.entomatica['usage.refreshMinutes'] = 43200;
+  const delays = [];
+  t.mock.method(global, 'setInterval', (_use, delay) => void delays.push(delay));
+  t.mock.method(global, 'setTimeout', (use) => void setImmediate(use));
+  s.client.paceReading(s.client.feed);
+  await new Promise((done) => setImmediate(done));
+  // A longer delay than a timer can hold is run as one millisecond.
+  assert.equal(delays.length, 1);
+  assert.ok(delays[0] > 0 && delays[0] <= 2 ** 31 - 1, `every ${delays[0]} ms`);
+});
+
+test('Finish goes on when the program of the task\u2019s terminal never started', { timeout: 10000 }, async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  await page.tell({ type: 'add', title: 'First card', provider: 'claude', place: 'terminal', prompt: 'One' });
+  Object.assign(s.fake.board.tasks[0], { state: 'review', group: 'review' });
+  await page.tell({ type: 'refresh' });
+  // The editor says a terminal's process id only once its program runs.
+  s.client.terminals.set(1, { options: {}, show() {}, dispose() {}, processId: new Promise(() => {}) });
+  await page.tell({ type: 'finish', id: 1 });
+  assert.deepEqual(s.fake.sent('done'), [['done', '1']]);
+  assert.deepEqual(page.last('finishing').active, {}, 'the next Finish does not wait for it');
+});
+
+test('a pin that could not be written is said, and the next one is remembered', async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  // The folder for the file on its way to the command cannot be made: a file has its name.
+  const folder = s.context.globalStorageUri.fsPath;
+  fs.rmSync(folder, { recursive: true, force: true });
+  fs.writeFileSync(folder, '');
+  await page.tell({ type: 'pref', key: 'ui.pins', value: '[1]' });
+  assert.equal(s.shown.errors.length, 1);
+  assert.match(s.shown.errors[0], /that was not remembered/);
+  fs.rmSync(folder);
+  await page.tell({ type: 'pref', key: 'ui.pins', value: '[2]' });
+  assert.equal(s.fake.kept.prefs['ui.pins'], '[2]');
+  assert.equal(s.shown.errors.length, 1);
+});
+
+test('a look that could not be written is said, and the next one is saved', async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  // The folder for the file on its way to the command cannot be made: a file has its name.
+  const folder = s.context.globalStorageUri.fsPath;
+  fs.rmSync(folder, { recursive: true, force: true });
+  fs.writeFileSync(folder, '');
+  await page.tell({ type: 'look', look: { theme: 'dark' } });
+  assert.equal(s.shown.errors.length, 1);
+  assert.match(s.shown.errors[0], /the look was not saved/);
+  fs.rmSync(folder);
+  await page.tell({ type: 'look', look: { theme: 'light' } });
+  assert.deepEqual(s.fake.kept.look, { theme: 'light' });
+  assert.equal(s.shown.errors.length, 1);
+});
+
+test('a line that could not be handed to the command goes back to its box', async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  await page.tell({ type: 'add', title: 'First card', provider: 'claude', place: 'held', prompt: 'One' });
+  Object.assign(s.fake.board.tasks[0], { state: 'running', group: 'running', held: true, attempt: 1 });
+  await page.tell({ type: 'refresh' });
+  // The folder for the file on its way to the command cannot be made: a file has its name.
+  const folder = s.context.globalStorageUri.fsPath;
+  fs.rmSync(folder, { recursive: true, force: true });
+  fs.writeFileSync(folder, '');
+  await page.tell({ type: 'typeIn', id: 1, ask: 7, text: 'Go on' });
+  assert.deepEqual(page.last('typed'), { type: 'typed', id: 1, ask: 7, ok: false });
+  assert.match(s.shown.errors.join('\n'), /nothing was typed into #1 First card/);
+});
+
 test('search opens the card picked, and the error log is shown oldest first', async (t) => {
   const s = await open(t, true, { command: '0.4.0' });
   await s.say({ type: 'add', title: 'Navigation' });
