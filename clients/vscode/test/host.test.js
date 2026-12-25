@@ -2935,6 +2935,40 @@ test('Finish finds an Antigravity tab restored by a reload and not shown since b
   assert.deepEqual(closed, []);
 });
 
+test('Finish closes a running Claude card\u2019s tab, named by its title, before its process ends', async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  await page.tell({ type: 'add', title: 'Usage display settings for the sidebar', worktree: true, provider: 'claude', place: 'panel', prompt: 'Do work' });
+  const task = s.fake.board.tasks[0];
+  Object.assign(task, { state: 'running', group: 'review', attention: 'idle', session: 'abc12345-session', attempt: 1 });
+  await page.tell({ type: 'refresh' });
+  const tab = (label) => ({ label, input: { viewType: 'mainThreadWebview-claudeVSCodePanel' } });
+  const mine = tab('Usage display settings fo\u2026');
+  const group = { tabs: [mine, tab('Another conversation')] };
+  const closed = [];
+  let stateAtClose = '';
+  s.vscode.window.tabGroups = {
+    all: [group],
+    close: async (tabs) => {
+      closed.push(...tabs);
+      group.tabs = group.tabs.filter((one) => !tabs.includes(one));
+      stateAtClose = task.state;
+      Object.assign(task, { state: 'review', attention: '' });
+    },
+  };
+  const run = s.fake.run.bind(s.fake);
+  s.fake.run = (argv, done) => (argv.includes('stop') ? setImmediate(() => done(null, '#1 is stopping\n', '')) : run(argv, done));
+  s.fake.spawn = () => {
+    const child = fakeChild();
+    setImmediate(() => child.emit('close', 0));
+    return child;
+  };
+  await page.tell({ type: 'finishReview', id: 1 });
+  assert.deepEqual(closed, [mine]);
+  assert.equal(stateAtClose, 'running', 'the tab goes before the session has ended');
+});
+
 test('finishReview serializes concurrent finishes, broadcasts progress, and offers Finish Locally on remote failure', async (t) => {
   const s = await open(t, true, { command: '0.26.0' });
   const page = s.page();
