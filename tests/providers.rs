@@ -1001,6 +1001,8 @@ fn migration() {
          INSERT INTO tasks(title,isolated,state,attempt,pid) VALUES ('Old three',0,'running',1,4242);",
     )
     .unwrap();
+    // The program it names still runs, so only the user can say that the session is over.
+    old.execute("UPDATE tasks SET pid=?1 WHERE id=3", [std::process::id()]).unwrap();
 
     let board: Value = serde_json::from_str(&bench.ok(&["list", "--json"])).unwrap();
     assert_eq!(board["version"], 1, "The first sidebar reads only version 1");
@@ -2587,7 +2589,8 @@ fn panel() {
         .unwrap();
     bench.started("claude");
     until("the panel task to run", || bench.task(2)["state"] == "running");
-    bench.hook(2, 2, json!({ "hook_event_name": "SessionStart", "source": "startup", "session_id": "never-saved" }));
+    // Its third attempt: the first was taken back and the second went back by itself.
+    bench.hook(2, 3, json!({ "hook_event_name": "SessionStart", "source": "startup", "session_id": "never-saved" }));
     open.kill().unwrap();
     open.wait().unwrap();
     until("the closed conversation to settle", || {

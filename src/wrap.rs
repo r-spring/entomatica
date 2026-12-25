@@ -494,6 +494,85 @@ mod tests {
     use super::*;
     use crate::board::Fields;
 
+    // A session whose owner went without a word is over once its program has gone too, and nobody is
+    // asked. It is lost, for the user to confirm, only where that cannot be told.
+    #[test]
+    fn a_session_ended_with_its_editor_settles_by_itself_and_can_be_adopted_again() {
+        // A process number no system gives out.
+        const GONE: u32 = i32::MAX as u32;
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home_dir = root.join("home");
+        let project = root.join("repo");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let prev_home = env::var_os("ENTOMATICA_HOME");
+        env::set_var("ENTOMATICA_HOME", &home_dir);
+
+        let res = (|| -> Result<()> {
+            Board::init(&project, 9)?;
+            let mut db = Board::open(&project)?;
+            let add = |db: &mut Board, provider: &str, place: &str| {
+                db.add(
+                    Some("Left"),
+                    true,
+                    false,
+                    &Fields {
+                        provider: Some(provider.to_owned()),
+                        place: Some(place.to_owned()),
+                        prompt: Some("Go".to_owned()),
+                        ..Fields::default()
+                    },
+                )
+            };
+            // The owner goes: its claim is dropped, and nothing says how the session ended.
+            let leave = |db: &Board, claim: Claim, pid: u32| db.running(&claim, pid, true);
+
+            // The editor brings the conversation back before anyone has read the board.
+            let id = add(&mut db, "claude", "panel")?;
+            let claim = db.claim(Some(id))?;
+            db.set_session(id, "sess-left")?;
+            leave(&db, claim, GONE)?;
+            let claim = db.adopt_resumed("claude", "sess-left")?.expect("the ended session to be adopted");
+            assert_eq!((claim.id, claim.attempt), (id, 2));
+
+            // One it brought back is known as the panel's own, and settles as any other.
+            leave(&db, claim, GONE)?;
+            assert_eq!(db.task(id)?.state, "review");
+            let last = db.events(Some(id), 0, 100)?.pop().map(|e| e.data);
+            assert_eq!(last.as_deref(), Some("the editor closed the conversation"));
+
+            // While its program runs it is lost, and is not started a second time.
+            let claim = db.adopt_resumed("claude", "sess-left")?.expect("the settled session to be adopted");
+            leave(&db, claim, std::process::id())?;
+            assert_eq!(db.task(id)?.state, "interrupted");
+            assert!(db.adopt_resumed("claude", "sess-left")?.is_none());
+
+            // A terminal's settles too. When it ended is not known, so its usage is not guessed.
+            let id = add(&mut db, "claude", "terminal")?;
+            let claim = db.claim(Some(id))?;
+            leave(&db, claim, GONE)?;
+            assert_eq!(db.task(id)?.state, "review");
+            assert!(db.runs()?.iter().filter(|r| r.task == id).all(|r| r.lost && r.ended.is_some()));
+
+            // These run in the app's own server, which outlives the process that owned the task.
+            for provider in ["codex", "grok", "antigravity"] {
+                let id = add(&mut db, provider, "panel")?;
+                let claim = db.claim(Some(id))?;
+                leave(&db, claim, GONE)?;
+                assert_eq!(db.task(id)?.state, "interrupted", "{provider}");
+            }
+            Ok(())
+        })();
+
+        match prev_home {
+            Some(v) => env::set_var("ENTOMATICA_HOME", v),
+            None => env::remove_var("ENTOMATICA_HOME"),
+        }
+        res.unwrap();
+    }
+
     #[test]
     fn arguments_replace_model_effort_and_permission_mode_and_adopt_resumed_without_ticket() {
         let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
