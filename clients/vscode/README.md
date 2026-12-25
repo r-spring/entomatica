@@ -4,7 +4,7 @@ A board for the standalone `entomatica` command, in the sidebar or an editor tab
 
 ## Using it
 
-1. Install the `entomatica` command first. See the README in the repository root.
+1. Install the extension. On 64-bit Windows and Linux (x64) it brings its own `entomatica` command. On other systems, install the command first: see the README in the repository root.
 2. Click the four-petal Entomatica button in the activity bar.
 3. In a folder with no board, choose **Create board**. This makes a private `.entomatica` folder there.
 4. Choose **New task**. Write what it should do, choose an agent, its model, effort and permissions, where it opens and which sign-in it uses, and choose **Add task**. **Start it now** starts it as soon as it is added, where it opens. The next New task form, in every view and window of the board, starts on the same agent, sign-in, model, effort, permissions, place and switches. Bypass permissions is carried over only when **New tasks start on the permission used last** is on in Controls (off until you turn it on), and the form then says "Bypass, as on your last task". A form you have changed or written in and not sent keeps your choices.
