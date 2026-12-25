@@ -5245,9 +5245,16 @@ class Client {
     // a new conversation tab (read from the original app, F196; not documented by Claude Code). With
     // no group known, it is called as before.
     const column = this.tabColumn(automatic);
+    // The start forgets a conversation that closed before its first prompt, so what this window
+    // knew before it may name one that is gone. The feed may not have said so yet: ask.
+    let session = task.session;
+    if (session) {
+      const now = await this.readObject(['show', String(task.id), '--json'], true);
+      if (now && now.task && now.task.id === task.id) session = now.task.session;
+    }
     try {
       // A task that had a conversation before resumes it. Otherwise the panel opens a new one.
-      await vscode.commands.executeCommand(OPEN_PANEL, ...(column !== undefined ? [task.session || undefined, undefined, column] : task.session ? [task.session] : []));
+      await vscode.commands.executeCommand(OPEN_PANEL, ...(column !== undefined ? [session || undefined, undefined, column] : session ? [session] : []));
     } catch (error) {
       const retry = 'Retry';
       const answer = await vscode.window.showErrorMessage(
