@@ -15,7 +15,8 @@
 // also carries the meters of its sign-in with the most room, and Accounts lists every sign-in with
 // what its program said (accounts.js); with an older one Accounts lists the names the command keeps.
 // A click on a provider's pill opens Accounts on that provider, with the tasks running on each
-// sign-in; it does not filter the board.
+// sign-in; it does not filter the board. What is open in front of the cards is one list (openLayers):
+// Escape and a click elsewhere on the board (click-away.js) both close the topmost.
 const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table"];
 let NARROW_BELOW = 720, lookOverride = null, modeOverride = null;
 const LOOK_IMPLS = {};

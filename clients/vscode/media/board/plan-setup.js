@@ -17,7 +17,7 @@
 // wave preview, and deterministic SVG DAG coordinate layout (`layoutDagSvg` + `renderDagSvg`);
 // aligned tabs to Variables / Steps / Dependencies / Presets, added bounded `may_open` /
 // `delegation` validation, and kept all DOM creation strictly on `el()` / `createElementNS` /
-// `textContent` with zero `innerHTML`.
+// `textContent` with zero `innerHTML`; a click outside closes the dialog until the plan is changed.
 (function (root) {
   'use strict';
 

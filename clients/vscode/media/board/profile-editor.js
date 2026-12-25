@@ -8,7 +8,7 @@
 // `textContent` construction with zero `innerHTML`; edits per-provider MCP/skill/plugin allow and
 // deny chips, built-in template presets, strict-mode toggle, and explicit verification badge (never
 // auto-verifies); posts explicit `profileLoad`, `profileSave`, `profileDelete`, `profileVerify`,
-// and `profileApply` host messages.
+// and `profileApply` host messages; a click outside closes the dialog while nothing in it is unsaved.
 (function (root) {
   'use strict';
 

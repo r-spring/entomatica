@@ -7,7 +7,7 @@
 //   media/board/core.js
 // Changed: the state and the task shape are the standalone command's; el() also takes nested lists
 // and skips empty data values; card terminals and drafts for plans are not here. Copy on select is
-// in board/copy-select.js.
+// in board/copy-select.js. A click outside a dialog closes it while it holds nothing unsaved.
 const vscode = acquireVsCodeApi();
 const savedDrafts = vscode.getState?.() || {};
 // Every look is drawn in the Entomatica presentation: there is no other one in this project.

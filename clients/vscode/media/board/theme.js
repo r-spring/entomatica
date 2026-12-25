@@ -7,7 +7,8 @@
  *   media/board/theme-editor.js (the Appearance dialog)
  *   media/board/ui.js (applyAppearance, applyAgentColors)
  * Changed: the host's theme resolution, validation and library run in the page over the look store, Harbour and the
- * colour presets are built-in palettes, and the dialog gains a Board group for animations and optional marks.
+ * colour presets are built-in palettes, and the dialog gains a Board group for animations and optional marks. A click
+ * elsewhere on the board closes the dialog while it holds no theme that is not in use (layer).
  */
 const BoardTheme = (() => {
   const HEX = "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$";

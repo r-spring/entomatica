@@ -10,7 +10,7 @@
 // the shared look. Controls also holds this board's card size, the order set by hand and the parts
 // of an open card (arrange.js). The draft copied between views, the delivery preview and the composer's folding
 // groups are not here. A question is the line a session
-// said when it asked, since the command has no planner.
+// said when it asked, since the command has no planner. A click outside Controls closes it.
 const eaSaved = savedDrafts.boardUi?.edition || {};
 const ea = {
   look: knownLook(eaSaved.look) || "", marks: eaSaved.marks !== false,
