@@ -62,13 +62,28 @@ function limitTime(at, now = Date.now()) {
 }
 const resetText = (at) => `Resets ${formatHostDate(at, null, "toLocaleString", { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`;
 const agoText = (at) => { const age = shortAge(at); return age === "now" ? "just now" : `${age} ago`; };
+// Which windows are shown, on the pills, in Accounts and in a Sign-in choice. The person's picks are
+// in the shared look (`meters`), only where they differ from these: a window for the whole sign-in is
+// shown, and so are Antigravity's Gemini ones; one kept for other models is not until it is turned on.
+// Limits are worked out from every window, shown or not.
+const meterKey = (provider, w) => `${provider}|${windowOf(w)}|${Number(w.minutes) || 0}`;
+const meterDefault = (provider, w) => !windowOf(w) || (provider === "antigravity" && /gemini/i.test(windowOf(w)));
+function meterShown(provider, w) {
+  const picked = state.look?.meters?.[meterKey(provider, w)];
+  return typeof picked === "boolean" ? picked : meterDefault(provider, w);
+}
+function setMeter(provider, w, on) {
+  const meters = { ...(state.look?.meters || {}) }, key = meterKey(provider, w);
+  if (on === meterDefault(provider, w)) delete meters[key]; else meters[key] = on;
+  saveLook({ meters: Object.keys(meters).length ? meters : undefined });
+}
 function windowReading(r, w, now) {
   const used = typeof w.used === "number" && Number.isFinite(w.used) ? Math.max(0, Math.min(100, w.used)) : undefined;
   const resets = usageMs(w.resets), passed = !!resets && resets <= now;
   // With a 0.16.0 command: when it runs out at the present rate, only when the command gives one
   // still ahead, and the rate in points an hour.
   const out = usageMs(w.runs_out), runsOut = !passed && used !== undefined && out > now ? out : 0;
-  return { label: windowLabel(r.provider, w), word: windowWord(r.provider, w), scoped: scopedWindow(r.provider, w),
+  return { label: windowLabel(r.provider, w), word: windowWord(r.provider, w), scoped: scopedWindow(r.provider, w), of: windowOf(w), shown: meterShown(r.provider, w),
     pct: used === undefined || passed ? undefined : Math.round(used), resets: passed ? 0 : resets, passed,
     runsOut, rate: runsOut && typeof w.rate === "number" && Number.isFinite(w.rate) ? w.rate : 0 };
 }
@@ -79,6 +94,10 @@ function windowReading(r, w, now) {
 const runsOutText = (x, now = Date.now()) => (x.runsOut ? `runs out ~${commandTime(x.runsOut, now)}` : "");
 const runsOutTip = (x) => (x.runsOut ? `When ${x.label.toLowerCase()} runs out at the present rate${x.rate ? `, about ${Math.round(x.rate * 10) / 10} points an hour` : ""}: a straight line through its last readings. It changes with use.` : "");
 const signInReadings = (r, now) => (Array.isArray(r.windows) ? r.windows.filter((w) => w && typeof w === "object") : []).map((w) => windowReading(r, w, now));
+
+const shownReadings = (r, now) => signInReadings(r, now).filter((x) => x.shown);
+// The model groups at 100% that are not shown, for the places where a model is being chosen.
+const hiddenLimits = (r, now) => { const shown = new Set(shownReadings(r, now).map((x) => x.of)); return scopedLimits(r, now).filter((g) => !shown.has(g.name)); };
 
 // A sign-in's row: a provider's own, or the one an account names.
 function signInRow(provider, name) {
@@ -136,17 +155,17 @@ function stripEntry(provider, now = Date.now()) {
   const scored = able.map((r, idx) => {
     const read = signInReadings(r, now), most = (list) => (list.length ? Math.max(...list) : -1);
     return { r, idx, lim: signInLimit(r, now), read, wide: most(read.filter((x) => !x.scoped && x.pct !== undefined).map((x) => x.pct)),
-      scoped: most(read.filter((x) => x.scoped && x.pct !== undefined).map((x) => x.pct)) };
+      scoped: most(read.filter((x) => x.scoped && x.shown && x.pct !== undefined).map((x) => x.pct)) };
   }).sort((a, b) => (!!a.lim - !!b.lim) || (a.wide < 0 ? 101 : a.wide) - (b.wide < 0 ? 101 : b.wide) || a.scoped - b.scoped || a.idx - b.idx);
-  const best = scored[0], capped = scored.every((s) => s.lim), known = best.read.filter((x) => x.pct !== undefined);
-  // At most three bars: the fullest, in the order the program gave them.
-  const keep = new Set([...known].sort((a, b) => b.pct - a.pct).slice(0, 3));
+  const best = scored[0], capped = scored.every((s) => s.lim), shown = best.read.filter((x) => x.shown), known = shown.filter((x) => x.pct !== undefined);
+  // At most four bars: the fullest, in the order the program gave them.
+  const keep = new Set([...known].sort((a, b) => b.pct - a.pct).slice(0, 4));
   const bars = known.filter((x) => keep.has(x)).map((x) => ({ word: x.word, label: x.label, pct: x.pct }));
   const who = signInWho(best.r), head = able.length > 1 ? `${able.length} ${name} sign-ins; most room on ${who}.` : `${name} on ${who}.`;
-  const detail = best.read.map((x) => `${x.word} ${x.pct !== undefined ? `${x.pct}%` : "not read"}${x.resets ? `, resets ${limitTime(x.resets, now)}` : ""}${x.runsOut ? `, ${runsOutText(x, now)}` : ""}`).join(" · ");
+  const detail = shown.map((x) => `${x.word} ${x.pct !== undefined ? `${x.pct}%` : "not read"}${x.resets ? `, resets ${limitTime(x.resets, now)}` : ""}${x.runsOut ? `, ${runsOutText(x, now)}` : ""}`).join(" · ");
   const first = scored.map((s) => s.lim?.until).filter(Boolean).sort((a, b) => a - b)[0];
   const tip = [head, capped ? `Every one is at a limit${first ? `; the first comes back ${limitTime(first, now)}` : ""}.` : best.lim ? `It is ${limitWords(best.lim, now)}.` : "",
-    detail ? `${detail}.` : "Nothing read yet."].filter(Boolean).join(" ");
+    detail ? `${detail}.` : best.read.length ? "Its usage meters are turned off." : "Nothing read yet."].filter(Boolean).join(" ");
   return { count: able.length, bars, capped, tip, bestAccount: isOwnSignIn(best.r) ? "" : (best.r.accounts?.[0] || "") };
 }
 function bestFreeAccount(provider, now = Date.now()) {
@@ -179,7 +198,7 @@ function signInMark(r, now) {
 // development/entomatica at 1a7e7f0, GNU GPL v3): what is left of its tightest window, from the
 // usage its program last gave. Those at a limit come last. Changed: in the choice itself.
 function signInLeft(r, now) {
-  const read = r ? signInReadings(r, now).filter((x) => x.pct !== undefined) : [];
+  const read = r ? shownReadings(r, now).filter((x) => x.pct !== undefined) : [];
   if (!read.length) return "";
   const top = read.reduce((a, b) => (b.pct > a.pct ? b : a));
   return ` · ${Math.max(0, 100 - top.pct)}% left`;
@@ -214,10 +233,11 @@ function freeSignIn(provider, now = Date.now()) {
 }
 // The line under the choice: how much of the fullest allowance is used, and when it comes back.
 function signInHeadroom(provider, name, now = Date.now()) {
-  const r = signInRow(provider, name), read = r ? signInReadings(r, now).filter((x) => x.pct !== undefined) : [];
-  if (!read.length) return { text: "Usage unknown", high: false };
+  const r = signInRow(provider, name), read = r ? shownReadings(r, now).filter((x) => x.pct !== undefined) : [];
+  const full = hiddenLimits(r, now).map((g) => `${g.name} at 100%`);
+  if (!read.length) return { text: full.join(" · ") || "Usage unknown", high: full.length > 0 };
   const top = read.reduce((a, b) => (b.pct > a.pct ? b : a));
-  return { text: [`Headroom: ${top.word} ${top.pct}% (${100 - top.pct}% left)`, top.resets ? resetText(top.resets) : "", runsOutText(top, now)].filter(Boolean).join(" · "), high: top.pct >= 80 };
+  return { text: [`Headroom: ${top.word} ${top.pct}% (${100 - top.pct}% left)`, top.resets ? resetText(top.resets) : "", runsOutText(top, now), ...full].filter(Boolean).join(" · "), high: top.pct >= 80 };
 }
 // The note when the chosen sign-in is at a limit: the first free one of the same provider, or,
 // when every one is at a limit, when the first comes back.
@@ -330,9 +350,33 @@ function takeDaily(m) {
   state = { ...state, daily: m.daily && typeof m.daily === "object" ? m.daily : null, dailyError: typeof m.error === "string" ? m.error : "" };
 }
 
+// ---- Usage meters: which windows are shown ------------------------------------------------------
+// One switch for each window any sign-in of a provider has, under the Meters button, the Settings
+// gear's menu and a pill's menu. A switch works at once, on every board.
+let metersOpen = false;
+const metersBox = el("div", { className: "ac-meters", hidden: true, ariaLabel: "Usage meters to show", attr: { role: "group" } });
+const metersButton = button("Meters", () => { metersOpen = !metersOpen; paintSignIns(); }, "Choose which usage meters are shown, for each provider.", "b-ghost");
+metersButton.dataset.focusKey = "ac-meters";
+function openMeters(provider = "") { metersOpen = true; setUi({ accounts: true, accountsProvider: provider, filtersOpen: false }); }
+function paintMeters(rows, filter) {
+  metersButton.setAttribute("aria-expanded", String(metersOpen));
+  metersBox.hidden = !metersOpen;
+  if (!metersOpen) return;
+  const groups = AGENT_PROVIDERS.filter(([key]) => (!filter || filter === key) && rows.some((r) => r.provider === key)).map(([key, name]) => {
+    const windows = new Map();
+    for (const r of rows) if (r.provider === key && Array.isArray(r.windows)) for (const w of r.windows) if (w && typeof w === "object") windows.set(meterKey(key, w), w);
+    return el("div", { className: "ac-mg", data: { provider: key } }, el("b", { textContent: name }),
+      ...(windows.size ? [...windows].map(([id, w]) => {
+        const box = el("input", { type: "checkbox", checked: meterShown(key, w), data: { focusKey: `meter:${id}` }, onchange: () => setMeter(key, w, box.checked) });
+        return el("label", { className: "toggle", title: `Show or hide ${name}’s ${windowLabel(key, w)}.` }, box, windowWord(key, w));
+      }) : [el("span", { className: "ac-x", textContent: "No usage read yet" })]));
+  });
+  metersBox.replaceChildren(...(groups.length ? groups : [el("span", { className: "ac-x", textContent: "No usage read yet" })]));
+}
+
 const signInsBox = el("section", { className: "accounts" },
-  el("header", {}, el("h3", { textContent: "Accounts" }), signInAge, signInRefresh, iconButton("Close", "x", () => toggleAccounts(false))),
-  signInTabs, signInList, dailyBox,
+  el("header", {}, el("h3", { textContent: "Accounts" }), signInAge, metersButton, signInRefresh, iconButton("Close", "x", () => toggleAccounts(false))),
+  signInTabs, metersBox, signInList, dailyBox,
   el("footer", {}, signInAdd,
     el("p", { className: "ac-x", textContent: "Entomatica asks each program who is signed in and how much is used. It keeps the address, the plan and the percentages, never a password or token." })));
 
@@ -405,7 +449,7 @@ function runningSummary(key, live) {
 
 function signInEl(r, now, mine = []) {
   const provider = r.provider, name = PROVIDER_NAMES[provider], own = isOwnSignIn(r), account = signInAccount(r), id = `${provider}:${r.dir}`;
-  const lim = signInLimit(r, now), read = signInReadings(r, now), at = usageMs(r.at), who = signInWho(r);
+  const lim = signInLimit(r, now), read = shownReadings(r, now), at = usageMs(r.at), who = signInWho(r);
   const act = (label, type, title) => {
     const b = button(label, () => send(type, { provider, ...(account ? { account } : {}) }), title, "b-sec");
     b.dataset.focusKey = `${id}:${type}`;
@@ -426,7 +470,7 @@ function signInEl(r, now, mine = []) {
   const order = signInOrder(r, account, id);
   const readText = at ? `Read ${agoText(at)}${now - at > USAGE_STALE ? " · stale reading" : ""}` : "";
   const limText = !lim ? "" : lim.seen ? `Seen at a limit ${agoText(lim.seen)}${lim.text ? `: ${lim.text}` : "."}` : lim.until ? `At its limit until ${limitTime(lim.until, now)}.` : "At its limit.";
-  const partialNote = !lim ? scopedLimits(r, now).map((g) => `${g.name} at 100%${g.until ? ` until ${limitTime(g.until, now)}` : ""}; other models still have room.`).join(" ") : "";
+  const partialNote = !lim ? scopedLimits(r, now).filter((g) => read.some((x) => x.of === g.name)).map((g) => `${g.name} at 100%${g.until ? ` until ${limitTime(g.until, now)}` : ""}; other models still have room.`).join(" ") : "";
   return el("div", { className: "account", data: { provider } },
     el("div", { className: "ac-h" },
       el("span", { className: "pb", title: name, textContent: name[0] }),
@@ -470,11 +514,12 @@ function paintSignIns() {
   paintDaily();
   if (!boardUi.accounts) return;
   const filter = boardUi.accountsProvider || "", rows = shownSignIns(), live = runningNow();
-  const key = stateHash([state.usage, state.limits, state.accounts, busy, filter, [...signInOpen], Math.floor(now / 60_000), rows.length, live.map(runSig), modelsRev]);
+  const key = stateHash([state.usage, state.limits, state.accounts, busy, filter, [...signInOpen], Math.floor(now / 60_000), rows.length, live.map(runSig), modelsRev, metersOpen, state.look?.meters]);
   if (key === signInsKey) return;
   signInsKey = key;
   const focusKey = signInsBox.contains(document.activeElement) ? document.activeElement.dataset.focusKey : undefined;
   paintSignInTabs(rows, live);
+  paintMeters(rows, filter);
   const visible = filter ? rows.filter((r) => r.provider === filter) : rows, placed = new Set();
   // Each sign-in with the tasks running on it: a task that names no account runs on its provider's own.
   const parts = visible.map((r) => {

@@ -2,7 +2,7 @@
   "name": "entomatica",
   "displayName": "Entomatica",
   "description": "All your AI accounts in one workspace. One extension to rule them all, and in the dark theme bind them.",
-  "version": "0.28.2",
+  "version": "0.28.3",
   "publisher": "r-spring",
   "icon": "media/icon.png",
   "license": "GPL-3.0-only",
@@ -737,7 +737,7 @@
   },
   "scripts": {
     "vscode:prepublish": "node recorder/build.js",
-    "test": "node --test test/host.test.js test/bundled-cli.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/runs-council.test.js test/card-badges.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js",
+    "test": "node --test test/host.test.js test/bundled-cli.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/runs-council.test.js test/card-badges.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js test/usage-meters.test.js",
     "package": "npx --yes @vscode/vsce package --no-dependencies -o entomatica.vsix",
     "install-local": "npm run package && code --install-extension entomatica.vsix --force"
   }

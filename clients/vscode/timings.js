@@ -65,6 +65,7 @@ async function measureTiming(outputChannel, op, id, fn, nowFn) {
 
 // The settings menu. Topic ids match extension.js openSettings(about) where they overlap.
 const SETTINGS_TOPICS = [
+  { topic: 'usageMeters', label: 'Usage Meters', keyword: 'usage', description: 'Turn each provider\u2019s usage meters on or off' },
   { topic: 'all', label: 'All Entomatica Settings', keyword: '', description: 'Every setting of this extension' },
   { topic: 'speech', label: 'Speech / Dictate Settings', keyword: 'speech', description: 'Dictation provider, models and language' },
   { topic: 'cardTerminal', label: 'Card Terminal', keyword: 'cardTerminal', description: 'The terminal inside a card' },

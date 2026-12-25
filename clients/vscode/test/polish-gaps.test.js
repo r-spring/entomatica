@@ -54,7 +54,7 @@ test('measureTiming ignores a missing or broken output channel', async () => {
 test('settings menu includes Speech / Dictate and maps queries', () => {
   const items = t.settingsQuickPickItems();
   const topics = items.map((i) => i.topic);
-  assert.deepEqual(topics, ['all', 'speech', 'cardTerminal', 'usage', 'terminal', 'notifications', 'programs']);
+  assert.deepEqual(topics, ['usageMeters', 'all', 'speech', 'cardTerminal', 'usage', 'terminal', 'notifications', 'programs']);
   assert.equal(items.find((i) => i.topic === 'speech').label, 'Speech / Dictate Settings');
   assert.equal(t.settingsQuery('speech'), '@ext:r-spring.entomatica speech');
   assert.equal(t.settingsQuery('all'), '@ext:r-spring.entomatica');

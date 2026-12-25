@@ -199,6 +199,8 @@ window.addEventListener("message", (event) => {
     // whether their programs are being asked now.
     case "usage": state = { ...state, usage: Array.isArray(m.usage) ? m.usage.filter((r) => r && PROVIDER_NAMES[r.provider] && typeof r.dir === "string") : [] }; break;
     case "limits": state = { ...state, limits: Array.isArray(m.limits) ? m.limits.filter((r) => r && PROVIDER_NAMES[r.provider] && typeof r.dir === "string") : [] }; break;
+    // Usage Meters, picked from the Settings gear's menu: Accounts opens with the switches.
+    case "usageMeters": if (state.mode === "board") openMeters(); return;
     case "usageBusy": state = { ...state, usageBusy: m.busy === true }; break;
     // With a 0.16.0 command: the days Daily usage in Accounts asked for (accounts.js).
     case "daily": takeDaily(m); break;

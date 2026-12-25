@@ -266,7 +266,8 @@ function pillMenuItems(key) {
   // A click on the pill opens Accounts on this provider (shell.js), so the board's filter is here.
   items.push(button(on ? "Show every provider" : `Show only ${name}`, () => setUi({ provider: on ? "" : key }),
     on ? "Show every provider’s tasks on the board again" : `Show only ${name}’s tasks on the board`));
-  if (key !== "none") items.push(button("Accounts…", () => toggleAccounts(true, key), `${name}’s sign-ins, how much of each is used and the tasks running on each`));
+  if (key !== "none") items.push(button("Accounts…", () => toggleAccounts(true, key), `${name}’s sign-ins, how much of each is used and the tasks running on each`),
+    button("Usage meters…", () => openMeters(key), `Choose which of ${name}’s usage meters are shown`));
   items.push(key === "none" ? settingsItem("programs", "Open VS Code Settings at: the programs offered when you start a task with no agent")
     : settingsItem("usage", "Open VS Code Settings at: how often sign-ins are asked how much is used, and what happens at a usage limit"));
   return items;

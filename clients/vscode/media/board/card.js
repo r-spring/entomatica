@@ -2014,7 +2014,7 @@ function panelPlaces(provider) {
 function syncComposer() {
   const provider = providerBox.value, names = (state.accounts || []).filter((a) => a.provider === provider).map((a) => a.name);
   const reading = usageOn() && !!provider;
-  const sig = JSON.stringify([provider, names, reading ? [state.usage, state.limits, Math.floor(Date.now() / 60_000)] : null, agyPanels(), codexPanels(), grokPanels()]);
+  const sig = JSON.stringify([provider, names, reading ? [state.usage, state.limits, state.look?.meters, Math.floor(Date.now() / 60_000)] : null, agyPanels(), codexPanels(), grokPanels()]);
   if (sig !== composerSig) {
     composerSig = sig;
     // A new provider, or sign-ins read for the first time: its remembered pick is chosen, unless the

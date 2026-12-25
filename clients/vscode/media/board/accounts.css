@@ -46,6 +46,10 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .accounts .accou
   background: none; color: var(--muted); font: inherit; font-size: 11px; font-weight: 500; cursor: pointer; }
 .vs .ac-tab:hover { background: var(--sec); color: var(--fg); }
 .vs .ac-tab.on { background: color-mix(in srgb, var(--p, var(--strong)) 16%, transparent); border-color: color-mix(in srgb, var(--p, var(--strong)) 55%, transparent); color: var(--p, var(--strong)); font-weight: 600; }
+.vs .ac-meters { display: flex; flex-direction: column; gap: 6px; padding: 6px 10px 8px; border-top: 1px solid var(--hair); }
+.vs .ac-meters[hidden] { display: none; }
+.vs .ac-mg { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 12px; }
+.vs .ac-mg > b { flex: 0 0 76px; color: var(--p, var(--strong)); font-weight: 600; }
 .vs .ac-empty { margin: 0; padding: 10px; font-size: 12px; border-top: 1px solid var(--hair); }
 .vs .account-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2); font-size: 12px; color: var(--muted); }
 .vs .account-status > span { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
@@ -56,10 +60,12 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .accounts .accou
 .vs .account-login .acct-gear { width: 24px; height: 24px; min-height: 24px; padding: 0; }
 .vs .account-login .acct-gear .ic { width: 13px; height: 13px; }
 
-/* The provider strip: up to three bars of the sign-in with the most room, or "capped". */
+/* The provider strip: up to four bars of the sign-in with the most room, or "capped". */
 .vs .up-pill.blocked .up-name { opacity: 0.75; }
 .vs .up-bars[data-count="3"] { gap: 1.5px; }
 .vs .up-bars[data-count="3"] .up-bar { height: 3px; }
+.vs .up-bars[data-count="4"] { gap: 1px; }
+.vs .up-bars[data-count="4"] .up-bar { height: 2px; }
 .vs .up-bar > i[data-zero] { min-width: 3px; }
 .vs .up-cap { font-size: 10px; font-weight: 600; color: var(--meter-hot); }
 .vs .ib-usage .up-pill.rail-pill .up-bars { width: 34px; }
