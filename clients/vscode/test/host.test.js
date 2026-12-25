@@ -2,8 +2,8 @@
 // Drives the extension the way the board page does. Every call to the entomatica command, and the
 // feed it keeps open, goes to an in-memory board below, and terminals, dialogs, settings and
 // Claude's panel are a fake editor, so no real board, home folder, terminal or agent is touched.
-// The first test drives the installed command on a throwaway board instead, and only when
-// ENTOMATICA_TEST_COMMAND=1 is set.
+// The first test drives the real command on a throwaway board instead: the one cargo built here, if
+// it is of this version, or the one ENTOMATICA_TEST_COMMAND names.
 const test = require('node:test');
 const assert = require('node:assert');
 const cp = require('child_process');
@@ -470,13 +470,32 @@ async function open(t, feed = true, options = {}) {
   return { ...editor, fake, client, root, say, settle, page };
 }
 
+function realCommand() {
+  const named = process.env.ENTOMATICA_TEST_COMMAND;
+  if (named && named !== '1') return named;
+  const folder = named ? path.join(os.homedir(), '.cargo', 'bin') : path.join(__dirname, '..', '..', '..', 'target', 'debug');
+  const file = path.join(folder, 'entomatica' + exe);
+  if (!fs.existsSync(file)) return undefined;
+  const said = cp.spawnSync(file, ['--version'], { encoding: 'utf8', windowsHide: true }).stdout || '';
+  return named || said.trim().endsWith(' ' + require('../package.json').version) ? file : undefined;
+}
 test('the board page can create a board, add a task and turn it off', async (t) => {
-  if (process.env.ENTOMATICA_TEST_COMMAND !== '1') {
-    t.skip('drives the installed entomatica command: set ENTOMATICA_TEST_COMMAND=1 to run it');
+  const real = realCommand();
+  if (!real) {
+    t.skip('no command of this version is built: cargo build, or name one in ENTOMATICA_TEST_COMMAND');
     return;
   }
+  // It gets a home of its own too, so that no sign-in or telemetry of the person's is read.
+  const before = { ...process.env };
+  const person = fs.mkdtempSync(path.join(scratch, 'person-'));
+  Object.assign(process.env, { PATH: path.dirname(real) + path.delimiter + process.env.PATH, HOME: person, USERPROFILE: person, ENTOMATICA_HORIZON_DIR: path.join(person, 'horizon') });
+  for (const name of ['ENTOMATICA_PROJECT', 'ENTOMATICA_TASK', 'ENTOMATICA_ATTEMPT']) delete process.env[name];
+  t.after(() => {
+    for (const name of Object.keys(process.env)) if (!(name in before)) delete process.env[name];
+    Object.assign(process.env, before);
+  });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'entomatica-client-'));
-  const { vscode, context, shown } = fakeEditor(root);
+  const { vscode, context, shown, answers } = fakeEditor(root);
   command = null;
   const lookBefore = path.join(process.env.ENTOMATICA_HOME, 'look.json');
   assert.equal(fs.existsSync(lookBefore), false, 'the throwaway home starts with no look');
@@ -488,10 +507,7 @@ test('the board page can create a board, add a task and turn it off', async (t) 
     for (const item of context.subscriptions) item.dispose();
     await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   });
-  if (!extension.which('entomatica') && !extension.which(path.join(os.homedir(), '.cargo', 'bin', 'entomatica'))) {
-    t.skip('the entomatica command is not installed');
-    return;
-  }
+  assert.equal(path.dirname(extension.which('entomatica')), path.dirname(real), 'the command under test is the one that runs');
 
   const client = extension.activate(context);
   const posted = [];
@@ -528,10 +544,14 @@ test('the board page can create a board, add a task and turn it off', async (t) 
   assert.equal(tasks()[0].state, 'queued');
   await until('its event is pushed', () => posted.some((m) => m.type === 'events' && m.events.some((e) => e.kind === 'added')));
 
-  // The command refuses to finish a task that never ran, and its own words reach the person.
+  // Done takes a task that never ran. Asked again the command refuses, and its own words reach the person.
+  answers.push('Mark done');
   await say({ type: 'done', id: 1 });
-  assert.match(shown.errors.join('\n'), /while it is queued/);
-  assert.equal(tasks()[0].state, 'queued');
+  await until('the task is done', () => tasks()[0].state === 'done');
+  assert.deepEqual(shown.errors, []);
+  await say({ type: 'done', id: 1 });
+  assert.match(shown.errors.join('\n'), /while it is done/);
+  assert.equal(tasks()[0].state, 'done');
 
   // What the board remembers for its clients, and the look every board shares, go through the command.
   await say({ type: 'pref', key: 'ui.pins', value: '[1]' });
