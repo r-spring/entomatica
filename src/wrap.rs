@@ -12,7 +12,9 @@
 //! Changed: rewritten in Rust without rewriting the session's output (the original was a Node script);
 //! forwards `--model` and `--effort` on the CLI (replacing extension defaults so e.g. `--effort max`
 //! is respected by Claude Code) and adopts a known task's `--resume <session>` on a trusted board even
-//! after a panel ticket expires or when resumed directly from the panel.
+//! after a panel ticket expires or when resumed directly from the panel; and marks the first prompt
+//! as the extension marks a typed one, so that the panel titles its own tab (the original read the
+//! title from the transcript and told the panel of it).
 use crate::board::{Board, Claim, Step, Task};
 use crate::session::{checkout, plain};
 use crate::{ending, home, provider};
