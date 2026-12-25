@@ -113,6 +113,11 @@ pub fn checkout(project: &Path, claim: &Claim) -> Result<PathBuf> {
     local_dir(&parent)?;
     let worktree = parent.join(claim.id.to_string());
     let branch = format!("entomatica/{}", claim.id);
+    // A Finish that could not delete the whole folder leaves one git no longer knows. When the
+    // branch holds all of it, it goes, and the folder is made again from the branch below.
+    if claim.attempt > 1 {
+        clear_leftover(project, claim.id, &branch)?;
+    }
     if !worktree.try_exists()? {
         let path = format!(".entomatica/worktrees/{}", claim.id);
         // A task that has run before, whose folder was removed and whose branch was kept, goes on
@@ -238,6 +243,174 @@ pub(crate) fn belongs_to_repo(project: &Path, worktree: &Path) -> Result<bool> {
         return Ok(false);
     }
     Ok(top(worktree)? == worktree && common(worktree)? == common(project)?)
+}
+
+/// Has git let go of this folder? `git worktree remove` takes a folder's `.git` link and its own
+/// record of the worktree even when a program with a file open there keeps it from deleting the
+/// rest. What stays is a plain folder: no link, or one that names a record git no longer has.
+fn let_go(project: &Path, worktree: &Path) -> Result<bool> {
+    let link = worktree.join(".git");
+    match link.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.into()),
+        Ok(found) if !found.is_file() => return Ok(false),
+        Ok(_) => {}
+    }
+    let text = fs::read_to_string(&link)?;
+    let Some(target) = text.trim_end_matches(['\r', '\n']).strip_prefix("gitdir: ") else {
+        return Ok(false);
+    };
+    let target = worktree.join(target);
+    if target.try_exists()? {
+        return Ok(false);
+    }
+    // Only a record of this repository counts. Another one may be on a drive that is away.
+    let Some(records) = target.parent().filter(|dir| dir.file_name() == Some(OsStr::new("worktrees"))) else {
+        return Ok(false);
+    };
+    let ours = common(project)?;
+    Ok(records
+        .parent()
+        .and_then(|dir| dir.canonicalize().ok())
+        .is_some_and(|dir| dir == ours))
+}
+
+/// The files in a folder git has let go of that its branch does not hold as they are: changed
+/// ones, and new ones git does not ignore. The look is the one `git status` takes, through an
+/// index of its own, so neither the project's index nor the folder is changed.
+fn unsaved(project: &Path, worktree: &Path, branch: &str) -> Result<Vec<String>> {
+    let ours = common(project)?;
+    let place = scratch(&ours)?;
+    let index = place.0.join("index");
+    let run = |args: &[&str], input: &[u8], may_fail: bool| -> Result<Vec<u8>> {
+        let mut cmd = git(worktree);
+        cmd.args(["-c", "core.sparseCheckout=false", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"])
+            .args(args)
+            .env("GIT_DIR", plain(&ours))
+            .env("GIT_WORK_TREE", plain(worktree))
+            .env("GIT_INDEX_FILE", plain(&place.0).join("index"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        // Dropped at once, so that git sees the end of it. The paths are written before anything
+        // is read back: the one command given any prints nothing.
+        child.stdin.take().context("Git took no input")?.write_all(input)?;
+        let out = child.wait_with_output()?;
+        ensure!(
+            may_fail || out.status.success(),
+            "Git could not compare {} with {branch}\n{}",
+            plain(worktree).display(),
+            said(&out)
+        );
+        Ok(out.stdout)
+    };
+    run(&["read-tree", &format!("refs/heads/{branch}")], b"", false)?;
+    ensure!(index.is_file(), "Git made no index to compare {} with", plain(worktree).display());
+
+    let mut found = Vec::new();
+    // An ignore file that is gone already is read from the branch instead, which git does for an
+    // entry marked skip-worktree. Without it, build output would look like new work.
+    let mut gone = Vec::new();
+    for entry in run(&["ls-files", "--stage", "-z"], b"", false)?.split(|byte| *byte == 0) {
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        let name = &entry[tab + 1..];
+        let Ok(path) = std::str::from_utf8(name) else {
+            continue;
+        };
+        if entry.starts_with(b"160000 ") {
+            // Git does not look inside a submodule from here, so one with files in it is kept.
+            if fs::read_dir(worktree.join(path)).is_ok_and(|mut dir| dir.next().is_some()) {
+                found.push(path.to_owned());
+            }
+        } else if (path == ".gitignore" || path.ends_with("/.gitignore"))
+            && worktree.join(path).symlink_metadata().is_err()
+        {
+            gone.extend_from_slice(name);
+            gone.push(0);
+        }
+    }
+    if !gone.is_empty() {
+        run(&["update-index", "-z", "--skip-worktree", "--stdin"], &gone, false)?;
+    }
+    // It fails when a file differs, which is what the next command lists.
+    run(&["update-index", "-q", "--refresh"], b"", true)?;
+    for args in [
+        // A file the branch has and the folder does not is one git had deleted already.
+        &["diff-files", "--name-only", "--diff-filter=d", "-z"][..],
+        &["ls-files", "--others", "--exclude-standard", "-z"][..],
+    ] {
+        found.extend(
+            run(args, b"", false)?
+                .split(|byte| *byte == 0)
+                .filter(|name| !name.is_empty())
+                .map(|name| String::from_utf8_lossy(name).into_owned()),
+        );
+    }
+    Ok(found)
+}
+
+// A new folder inside the repository's own .git, removed when it is dropped.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(inside: &Path) -> Result<Scratch> {
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |at| at.as_nanos());
+    let dir = inside.join(format!("entomatica-compare-{}-{at}", std::process::id()));
+    fs::create_dir(&dir)?;
+    Ok(Scratch(dir))
+}
+
+/// Finish deleting a task's folder that git has let go of, when the task's branch holds everything
+/// in it. Files git ignores go with it, as they do with `git worktree remove`. Returns whether
+/// there was such a folder. One that holds anything else is left as it is, and the error names it.
+pub(crate) fn clear_leftover(project: &Path, id: u32, branch: &str) -> Result<bool> {
+    let worktree = folder(project, id);
+    if !worktree.try_exists()? {
+        return Ok(false);
+    }
+    local_dir(&worktree)?;
+    if !let_go(project, &worktree)? || !branched(project, branch) {
+        return Ok(false);
+    }
+    let shown = plain(&worktree);
+    let kept = unsaved(project, &worktree, branch)?;
+    ensure!(
+        kept.is_empty(),
+        "Task #{id}'s folder is no longer a Git worktree, and it holds files that {branch} does not have: {}{}. Nothing was deleted. Move what you want to keep out of {}, delete that folder, then try again",
+        kept.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+        if kept.len() > 5 { ", ..." } else { "" },
+        shown.display()
+    );
+    let mut last = None;
+    for wait in [0u64, 350, 800] {
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        match fs::remove_dir_all(&worktree) {
+            Ok(()) => last = None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => last = None,
+            Err(error) => last = Some(error),
+        }
+        if last.is_none() {
+            break;
+        }
+    }
+    if let Some(error) = last {
+        bail!(
+            "Task #{id}'s leftover folder could not be deleted, because a program still has something in it open. Its work is safe in {branch}. Close what has {} open, then try again\n{error}",
+            shown.display()
+        );
+    }
+    let _ = git(project).args(["worktree", "prune"]).output();
+    Ok(true)
 }
 
 fn dirty_summary(worktree: &Path) -> String {
@@ -376,6 +549,7 @@ pub fn discard_with_review(
 ) -> Result<()> {
     let branch = settled(db, id)?;
     let pre_worktree = Some(folder(&db.project, id));
+    clear_leftover(&db.project, id, &branch)?;
     if folder(&db.project, id).try_exists()? {
         let worktree = if force {
             let wt = folder(&db.project, id);
