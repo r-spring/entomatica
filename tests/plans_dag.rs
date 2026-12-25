@@ -644,8 +644,9 @@ fn refused(project: &Path, args: &[&str]) -> String {
 fn board_with(plan: &serde_json::Value) -> (tempfile::TempDir, std::path::PathBuf) {
     let temp = tempdir().unwrap();
     let project = temp.path().join("project");
-    write_file(&project.join(".entomatica/plans/shared/ship.plan.json"), plan.to_string().as_bytes());
+    fs::create_dir(&project).unwrap();
     said(&project, &["init", "2"]);
+    write_file(&project.join(".entomatica/plans/shared/ship.plan.json"), plan.to_string().as_bytes());
     (temp, project)
 }
 
