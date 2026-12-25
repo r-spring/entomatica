@@ -1166,6 +1166,43 @@ test('however a session is shown, it comes to the front with the keyboard in it,
   assert.match(s.shown.info.pop(), /#3 In another panel has no session this window can show/);
 });
 
+test('Open panel links a conversation kept under an account into the folder Claude\u2019s panel reads', async (t) => {
+  // Claude\u2019s folders are found from the home folder, so this test has one of its own.
+  const home = fs.mkdtempSync(path.join(scratch, 'claude-home-'));
+  const before = Object.fromEntries(['HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR'].map((name) => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(before)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  });
+  Object.assign(process.env, { HOME: home, USERPROFILE: home });
+  delete process.env.CLAUDE_CONFIG_DIR;
+
+  const s = await open(t);
+  s.installed.add('anthropic.claude-code');
+  const account = path.join(home, '.claude-accounts', 'work');
+  const settings = path.join(home, '.claude-accounts', 'editor');
+  s.config.claudeCode = { claudeProcessWrapper: wrapperFile, environmentVariables: [{ name: 'CLAUDE_CONFIG_DIR', value: settings }] };
+  const at = (dir, session) => path.join(dir, 'projects', s.root.replace(/[^A-Za-z0-9]/g, '-'), `${session}.jsonl`);
+  await s.say({ type: 'add', title: 'Finished', provider: 'claude', place: 'panel', prompt: 'Look around' });
+  await s.say({ type: 'add', title: 'Waiting', provider: 'claude', place: 'panel', prompt: 'Look again' });
+  for (const [i, type, state] of [[0, 'show', 'done'], [1, 'start', 'starting']]) {
+    const session = `session-${i}-kept`;
+    fs.mkdirSync(path.dirname(at(account, session)), { recursive: true });
+    fs.writeFileSync(at(account, session), '{}\n');
+    Object.assign(s.fake.board.tasks[i], { state, attempt: 1, session, account: 'work', ticket: state === 'starting' });
+    await s.say({ type: 'refresh' });
+    // Looked at when the panel is asked to open: a link made later would be too late.
+    let links;
+    const run = s.vscode.commands.executeCommand;
+    s.vscode.commands.executeCommand = async (name, ...args) => {
+      if (name === OPEN_PANEL) links = [path.join(home, '.claude'), settings].map((dir) => fs.existsSync(at(dir, session)) && fs.statSync(at(dir, session)).nlink);
+      return run(name, ...args);
+    };
+    await s.say({ type, id: i + 1 });
+    s.vscode.commands.executeCommand = run;
+    assert.deepEqual(links, [3, 3], `${type}: the same file in the folder the panel reads and in the one its setting names`);
+  }
+});
+
 test('a session the command keeps running can be shown, sent a message and stopped after a yes', async (t) => {
   const s = await open(t);
   await s.say({ type: 'add', title: 'Kept running', provider: 'codex', place: 'held' });
@@ -2933,6 +2970,40 @@ test('Finish finds an Antigravity tab restored by a reload and not shown since b
   listed.get('conv-other').title = 'Tour of the project';
   await s.client.closeTaskPanel(task, () => {});
   assert.deepEqual(closed, []);
+});
+
+test('Finish closes a running Claude card\u2019s tab, named by its title, before its process ends', async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  await page.tell({ type: 'add', title: 'Usage display settings for the sidebar', worktree: true, provider: 'claude', place: 'panel', prompt: 'Do work' });
+  const task = s.fake.board.tasks[0];
+  Object.assign(task, { state: 'running', group: 'review', attention: 'idle', session: 'abc12345-session', attempt: 1 });
+  await page.tell({ type: 'refresh' });
+  const tab = (label) => ({ label, input: { viewType: 'mainThreadWebview-claudeVSCodePanel' } });
+  const mine = tab('Usage display settings fo\u2026');
+  const group = { tabs: [mine, tab('Another conversation')] };
+  const closed = [];
+  let stateAtClose = '';
+  s.vscode.window.tabGroups = {
+    all: [group],
+    close: async (tabs) => {
+      closed.push(...tabs);
+      group.tabs = group.tabs.filter((one) => !tabs.includes(one));
+      stateAtClose = task.state;
+      Object.assign(task, { state: 'review', attention: '' });
+    },
+  };
+  const run = s.fake.run.bind(s.fake);
+  s.fake.run = (argv, done) => (argv.includes('stop') ? setImmediate(() => done(null, '#1 is stopping\n', '')) : run(argv, done));
+  s.fake.spawn = () => {
+    const child = fakeChild();
+    setImmediate(() => child.emit('close', 0));
+    return child;
+  };
+  await page.tell({ type: 'finishReview', id: 1 });
+  assert.deepEqual(closed, [mine]);
+  assert.equal(stateAtClose, 'running', 'the tab goes before the session has ended');
 });
 
 test('finishReview serializes concurrent finishes, broadcasts progress, and offers Finish Locally on remote failure', async (t) => {

@@ -3131,6 +3131,7 @@ class Client {
     } else if (!toClose.length) {
       log('no extra matching panel tabs found to close');
     }
+    if (task.provider === 'claude' && task.place === 'panel') await this.closeClaudeTab(task, log);
     return termPidPromise;
   }
 
@@ -3234,6 +3235,9 @@ class Client {
           const stopRes = await this.runQuiet(['stop', String(id)]);
           if (stopRes.stdout.trim()) log(`stop stdout: ${stopRes.stdout.trim()}`);
           if (!stopRes.ok) log(`stop note/error: ${stopRes.error}`);
+          // Before the wait below: a Claude tab still open when its process ends shows the stop as a
+          // crash ("Claude Code stopped unexpectedly", exit code 1).
+          else if (liveTask.provider === 'claude' && liveTask.place === 'panel') await this.closeClaudeTab(liveTask, log);
           if (owner && owner.kind === 'antigravity' && !owner.closing && !owner.gone) {
             log('asking Antigravity panel owner directly to cancel');
             await this.ownerStop(owner);
@@ -5038,10 +5042,11 @@ class Client {
   }
 
   // Close a stale Claude panel tab for this task before resuming it, so `claude-vscode.editor.open`
-  // creates a fresh panel that spawns `claude --resume` instead of only focusing a dead tab.
+  // creates a fresh panel that spawns `claude --resume` instead of only focusing a dead tab. Finish
+  // closes it here too: Claude names its tab by the conversation's title, with no task number.
   // Adapted from `closeClaudeTab` in `src/extension.ts` (r-spring/entomatical, development/entomatica
   // at 1a7e7f0, GNU GPL v3).
-  async closeClaudeTab(task) {
+  async closeClaudeTab(task, log = () => {}) {
     const groups = vscode.window.tabGroups && Array.isArray(vscode.window.tabGroups.all) ? vscode.window.tabGroups.all : [];
     if (!groups.length || typeof vscode.window.tabGroups.close !== 'function') return;
     const session = typeof task.session === 'string' ? task.session.trim() : '';
@@ -5065,18 +5070,20 @@ class Client {
       }
     }
     if (toClose.length) {
+      log(`closing ${toClose.length} Claude tab(s): ${toClose.map((tab) => tab.label).join(', ')}`);
       try {
         await vscode.window.tabGroups.close(toClose);
-      } catch {
-        // Best-effort: opening the panel still proceeds.
+      } catch (error) {
+        // Best-effort: opening the panel, or Finish, still proceeds.
+        log(`could not close Claude tab(s): ${reason(error)}`);
       }
     }
   }
 
-  // Ensure a resumed Claude panel conversation's transcript is visible to BOTH the IDE's Claude Code
-  // extension (under the IDE's CLAUDE_CONFIG_DIR + main workspace folder) and the task's own Claude
-  // process (under the task's account config dir + task worktree/folder) via hard links — same
-  // append-only file, never a copy. Adapted from `locateTranscript` / `linkTranscript` /
+  // Before a Claude conversation is shown or resumed, make its transcript visible to BOTH the IDE's
+  // Claude Code extension (under each config folder it may read + main workspace folder) and the
+  // task's own Claude process (under the task's account config dir + task worktree/folder) via hard
+  // links — same append-only file, never a copy. A panel that does not find it opens blank. Adapted from `locateTranscript` / `linkTranscript` /
   // `linkIntoHistory` in `src/board.ts` and `src/sessions.ts` (r-spring/entomatical,
   // development/entomatica at 1a7e7f0, GNU GPL v3).
   prepareClaudePanelResume(task) {
@@ -5087,6 +5094,11 @@ class Client {
     const defaultDir = path.join(os.homedir(), '.claude');
     const sanitize = (p) => String(p || '').replace(/[^A-Za-z0-9]/g, '-');
     const transcriptAt = (dir, cwd) => path.join(dir, 'projects', sanitize(cwd), `${session}.jsonl`);
+    // While claudeProcessWrapper is set, which Connect does, Claude Code (read in 2.1.358) lists its
+    // conversations from the editor's own CLAUDE_CONFIG_DIR, else ~/.claude, whatever folder its
+    // environmentVariables setting names. That one is what the claude it starts gets. So both count.
+    const own = process.env.CLAUDE_CONFIG_DIR;
+    const editorDir = own && path.isAbsolute(own) ? own : defaultDir;
     const ideDir = (() => {
       try {
         const vars = vscode.workspace.getConfiguration(WRAPPER_SECTION).get('environmentVariables');
@@ -5100,7 +5112,7 @@ class Client {
       } catch {
         // Fall back to env/default.
       }
-      return (process.env.CLAUDE_CONFIG_DIR && path.isAbsolute(process.env.CLAUDE_CONFIG_DIR) ? process.env.CLAUDE_CONFIG_DIR : '') || defaultDir;
+      return editorDir;
     })();
     const taskCwd = task.isolated ? path.join(root, '.entomatica', 'worktrees', String(task.id)) : root;
     const claudeDirs = [];
@@ -5122,6 +5134,7 @@ class Client {
     }
     pushDir(taskDir);
     pushDir(ideDir);
+    pushDir(editorDir);
     pushDir(defaultDir);
     for (const r of Array.isArray(this.usage) ? this.usage : []) {
       if (r && r.provider === 'claude' && typeof r.dir === 'string' && r.dir.trim()) pushDir(r.dir.trim());
@@ -5176,6 +5189,7 @@ class Client {
     };
     hardLink(transcriptAt(taskDir, taskCwd));
     hardLink(transcriptAt(ideDir, root));
+    hardLink(transcriptAt(editorDir, root));
   }
 
   async startInPanel(task, automatic = false, opts = {}) {
@@ -5283,6 +5297,7 @@ class Client {
     const groups = vscode.window.tabGroups;
     const front = () => groups && groups.activeTabGroup && groups.activeTabGroup.activeTab;
     const before = front();
+    this.prepareClaudePanelResume(task);
     try {
       await vscode.commands.executeCommand(OPEN_PANEL, task.session);
     } catch (error) {
