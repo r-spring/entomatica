@@ -827,6 +827,9 @@ function isRemoteFinishText(text) {
     || lower.includes("non-fast-forward")
     || lower.includes("protected branch");
 }
+function isNoBranchFinishText(text) {
+  return String(text || "").toLowerCase().includes("has no branch");
+}
 // What the last Finish said when it stopped: the command keeps it with the task, and this window has
 // what it saw of one it ran itself. Null when nothing stopped.
 function finishStopped(t) {
@@ -834,20 +837,25 @@ function finishStopped(t) {
   const kept = fact && fact.ok === false && typeof fact.text === "string" ? fact.text.trim() : "";
   const seen = log && log.ok === false ? [log.error, log.text].map((s) => (typeof s === "string" ? s.trim() : "")).find(Boolean) || "" : "";
   if (!kept && !seen) return null;
-  return { text: kept || seen, at: (kept && fact.at) || (seen && log.at) || 0, kept: !!kept, remote: !!seen && log.canFinishLocal === true };
+  return { text: kept || seen, at: (kept && fact.at) || (seen && log.at) || 0, kept: !!kept, remote: !!seen && log.canFinishLocal === true, noBranch: !!seen && log.canMarkDone === true };
 }
-// With what can be done about it: finish without the push when only that failed or the work has
-// landed already, leave it for the task, read all of it, or have a new conversation fix it.
+// With what can be done about it: mark done when no branch remains, finish without the push when
+// only that failed or the work has landed already, resume its own conversation to fix it, leave it
+// for the task, read all of it, or have a new conversation fix it.
 function finishStopView(t) {
   const stopped = finishStopped(t);
   const doneWithoutBranch = t.state === "done" && !(t.isolated && changesOf(t)?.data?.has_branch === true);
   if (!finishing() || doneWithoutBranch || !stopped) return null;
-  const canLocal = t.isolated && (stopped.remote || isRemoteFinishText(stopped.text) || landed(t));
+  const noBranch = stopped.noBranch || isNoBranchFinishText(stopped.text);
+  const canLocal = !noBranch && t.isolated && (stopped.remote || isRemoteFinishText(stopped.text) || landed(t));
+  const canResumeFix = !noBranch && !canLocal && t.state !== "done" && !!t.sessionId && (t.provider === "claude" || t.place === "panel");
   const acts = el("div", { className: "acts" },
+    noBranch && t.state !== "done" ? taskAction(t, "Mark done", "done", "This task has no branch left to merge. Mark it done.", "b-pri", "done") : null,
     canLocal ? taskAction(t, "Finish, no push", "finishLocal", "Bring its work into the project here, clear its folder away and mark it done. Nothing is pushed.", "b-pri", "done") : null,
+    canResumeFix ? taskAction(t, "Resume to fix", "resumeFixFinish", "Resume this task’s own conversation and ask it to read the Finish error, fix it and commit in its folder", "b-pri", "send") : null,
     stopped.kept ? taskAction(t, "Leave this for the task", "leaveFinish", "Leave these words as a message the task reads when it next runs. Nothing is sent until you click.", "b-sec", "send") : null,
     button("Show output", (e) => { e.stopPropagation(); send("showFinishOutput"); }, "Open the verbose Entomatica: Finish output channel", "b-sec", "term"),
-    handing() && t.runs >= 1 ? carryOnButton(t, "Fix error…", "finish", "Have a new conversation find and fix what stopped it, on the agent, account and model you pick", canLocal ? "b-sec" : "b-pri") : null);
+    handing() && t.runs >= 1 && !noBranch ? carryOnButton(t, "Fix error…", "finish", "Have a new conversation find and fix what stopped it, on the agent, account and model you pick", canLocal || canResumeFix ? "b-sec" : "b-pri") : null);
   return el("div", { className: "finish-stop" },
     el("p", { className: "ln err" }, icon("alert"), el("span", { textContent: "The last Finish stopped" + (stopped.at ? ` at ${clock(stopped.at * 1000)}.` : ".") })),
     el("pre", { className: "ev-tail", textContent: stopped.text }),

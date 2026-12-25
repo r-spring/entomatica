@@ -241,6 +241,9 @@ pub fn finish_next_steps(id: u32, stage: &str, error: &str) -> Vec<String> {
         "removing the task's folder and branch" => vec![format!(
             "The work has landed. Close any program that has the task's folder open, {again} to finish the cleanup."
         )],
+        _ if contains(error, "has no branch") => vec![format!(
+            "This task has no branch left to merge. Mark it done with  entomatica done {id}  instead."
+        )],
         _ if contains(error, "checked out on branch") || contains(error, "detached HEAD") => vec![format!(
             "Switch the worktree back to entomatica/{id} using the git checkout command above, {again}."
         )],

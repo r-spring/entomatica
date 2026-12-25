@@ -3659,3 +3659,69 @@ test('Finish runs one at a time, broadcasts progress, and offers Finish, no push
   await page.tell({ type: 'finish', id: 2 });
   assert.match(spawns[ran + 2], /finish 2 --skip-checks --stop/);
 });
+
+test('Finish settles via show fallback when feed lags, offers Mark done when no branch, and Resume to fix keeps the conversation', async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  await page.tell({ type: 'add', title: 'Lagging Claude task', worktree: true, provider: 'claude', place: 'panel', prompt: 'Work' });
+  const task = s.fake.board.tasks[0];
+  Object.assign(task, { state: 'running', group: 'review', attention: 'idle', session: 'sess-lag-1', attempt: 1 });
+  await page.tell({ type: 'refresh' });
+
+  // Stop succeeds, feed stays stale (`running`), but direct `show` settles to `review`: Finish must proceed.
+  const origRun = s.fake.run.bind(s.fake);
+  let finishSpawns = 0;
+  s.fake.run = (argv, done) => {
+    if (argv.includes('stop')) return setImmediate(() => done(null, '#1 is stopping\n', ''));
+    if (argv.includes('show')) {
+      Object.assign(task, { state: 'review', attention: '' });
+      return setImmediate(() => done(null, JSON.stringify({ task }), ''));
+    }
+    return origRun(argv, done);
+  };
+  s.fake.spawn = () => {
+    finishSpawns += 1;
+    const child = fakeChild();
+    setImmediate(() => child.emit('close', 0));
+    return child;
+  };
+  await s.client.finishReview(1, { push: false, stopWaitMs: 60 });
+  assert.equal(finishSpawns, 1, 'Finish must proceed when direct show confirms the session already settled');
+
+  // No-branch error sets canMarkDone and offers Mark done.
+  Object.assign(task, { state: 'review', group: 'review' });
+  await page.tell({ type: 'refresh' });
+  s.fake.spawn = () => {
+    const child = fakeChild();
+    setImmediate(() => {
+      child.stderr.emit('data', 'Finish stopped while checking the task: Task #1 has no branch.\n');
+      child.emit('close', 1);
+    });
+    return child;
+  };
+  s.answers.push('Show Output');
+  await page.tell({ type: 'finish', id: 1 });
+  assert.equal(s.client.finishLogs.get(1)?.canMarkDone, true);
+  assert.deepEqual(s.shown.asked[s.shown.asked.length - 1]?.buttons, ['Mark done', 'Show Output']);
+
+  // Merge conflict on a resumable panel task offers Resume to fix and sends a single-line fix prompt.
+  s.fake.spawn = () => {
+    const child = fakeChild();
+    setImmediate(() => {
+      child.stderr.emit('data', "Finish stopped while merging the project's branch into the task's: main and entomatica/1 changed the same places: a.js\n");
+      child.emit('close', 1);
+    });
+    return child;
+  };
+  s.answers.push('Show Output');
+  await page.tell({ type: 'finish', id: 1 });
+  assert.deepEqual(s.shown.asked[s.shown.asked.length - 1]?.buttons, ['Resume to fix', 'Show Output', 'Fix Error\u2026']);
+
+  let resumedOpts;
+  s.client.resumeTask = async (id, opts) => { resumedOpts = { id, opts }; };
+  await page.tell({ type: 'resumeFixFinish', id: 1 });
+  assert.equal(resumedOpts?.id, 1);
+  assert.match(resumedOpts?.opts?.message || '', /Finish stopped.*entomatica show 1/);
+  assert.equal(/[\r\n]/.test(resumedOpts?.opts?.message || ''), false, 'fix prompt must stay single-line for all panel providers');
+});

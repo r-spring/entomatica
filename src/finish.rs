@@ -90,7 +90,7 @@ const KEPT: usize = 8 << 10;
 const MOST_FILES: usize = 500;
 const MAX_CHECK_TIMEOUT_SECS: u64 = 86_400;
 const MAX_CATALOGUE_BYTES: u64 = 64 * 1024;
-const DEFAULT_STOP_WAIT_MS: u64 = 15_000;
+const DEFAULT_STOP_WAIT_MS: u64 = 30_000;
 const DEFAULT_FINISH_LOCK_MS: u64 = 30_000;
 
 struct FinishLock {
@@ -1716,36 +1716,63 @@ fn remove_worktree_resilient(
             let again = cleanup_worktree_helpers(project, id, done);
             thread::sleep(Duration::from_millis(if again > 0 { (*delay).max(350) } else { *delay }));
         }
-        let mut removed = git_out(project, &["worktree", "remove", "--", &wt_rel])?;
-        if removed.status.success() {
-            last_err.clear();
-            break;
-        }
-        let msg = said(&removed);
-        if clean_worktree
-            && msg
-                .to_ascii_lowercase()
-                .contains("use --force to delete it")
-        {
-            vlog("worktree has no uncommitted non-ignored work; retrying git worktree remove --force");
-            removed = git_out(project, &["worktree", "remove", "--force", "--", &wt_rel])?;
+        let has_git_link = wt_path.join(".git").symlink_metadata().is_ok();
+        if has_git_link {
+            let mut removed = git_out(project, &["worktree", "remove", "--", &wt_rel])?;
             if removed.status.success() {
                 last_err.clear();
                 break;
             }
-            last_err = said(&removed);
-        } else {
-            last_err = msg;
+            let msg = said(&removed);
+            if clean_worktree
+                && msg
+                    .to_ascii_lowercase()
+                    .contains("use --force to delete it")
+            {
+                vlog("worktree has no uncommitted non-ignored work; retrying git worktree remove --force");
+                removed = git_out(project, &["worktree", "remove", "--force", "--", &wt_rel])?;
+                if removed.status.success() {
+                    last_err.clear();
+                    break;
+                }
+                last_err = said(&removed);
+            } else {
+                last_err = msg;
+            }
         }
         // Git forgets the worktree even when it could not delete all of it, and refuses to try
-        // again. The rest is deleted here.
-        if clear_leftover(project, id, branch)
-            .with_context(|| format!(
-                "The work is in {onto}. Git could not delete all of the task's folder. If a program has it open, close that first\n{last_err}\n"
-            ))?
-        {
-            last_err.clear();
-            break;
+        // again. The rest is deleted here; a transient lock error retries on the next attempt so
+        // helper cleanup and backoff still run.
+        match clear_leftover(project, id, branch) {
+            Ok(true) => {
+                last_err.clear();
+                break;
+            }
+            Ok(false) => {
+                if !has_git_link {
+                    break;
+                }
+            }
+            Err(err) => {
+                let err_text = format!("{err:#}");
+                let transient_lock = err_text.contains("could not be deleted")
+                    || is_transient_remove_error(&err_text);
+                if transient_lock && attempt + 1 < delays_ms.len() {
+                    vlog(&format!("leftover folder still locked on attempt {}: {err_text}", attempt + 1));
+                    last_err = err_text;
+                    continue;
+                }
+                if last_err.is_empty() {
+                    return Err(err).with_context(|| {
+                        format!("The work is in {onto}. Git could not delete all of the task's folder. If a program has it open, close that first")
+                    });
+                }
+                return Err(err).with_context(|| {
+                    format!(
+                        "The work is in {onto}. Git could not delete all of the task's folder. If a program has it open, close that first\n{last_err}\n"
+                    )
+                });
+            }
         }
         if !is_transient_remove_error(&last_err) {
             break;
@@ -1786,6 +1813,7 @@ fn steps(
         if killed > 0 {
             thread::sleep(Duration::from_millis(300));
         }
+        *stage = "checking the task";
     }
     let onto = ready(&project, id, &branch)?;
     vlog(&format!("branch={branch} onto={onto} project={}", plain(&project).display()));
@@ -2892,6 +2920,56 @@ mod opt_tests {
 
         drop(open);
         finish(&mut db, id, &Options::default()).expect("Finish again should complete the cleanup");
+        assert!(!wt.exists());
+        assert_eq!(db.task(id).unwrap().state, "done");
+    }
+
+    #[test]
+    fn finish_with_kill_helpers_reports_checking_stage_and_done_hint_when_no_branch() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let id = db.add(Some("Never started"), true, true, &Fields::default()).unwrap();
+
+        let err = finish(
+            &mut db,
+            id,
+            &Options {
+                kill_helpers: true,
+                ..Options::default()
+            },
+        )
+        .expect_err("task without branch must fail Finish");
+        let text = format!("{err:#}");
+        assert!(text.contains("Finish stopped while checking the task:"), "{text}");
+        assert!(!text.contains("ending leftover helper processes"), "{text}");
+        assert!(text.contains(&format!("entomatica done {id}")), "{text}");
+        assert!(!text.contains(&format!("then run  entomatica finish {id}  again")), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn finish_retries_transient_lock_on_half_removed_worktree() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let (id, wt) = landed_task(&project, &mut db);
+        let target_file = wt.join("target/built.bin");
+        let open = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&target_file)
+            .unwrap();
+        // Hold the file longer than one clear_leftover pass (~1.15s) so only the outer retry clears it.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1400));
+            drop(open);
+        });
+
+        finish(&mut db, id, &Options::default())
+            .expect("outer retry should clear a transiently locked half-removed worktree");
+        releaser.join().unwrap();
         assert!(!wt.exists());
         assert_eq!(db.task(id).unwrap().state, "done");
     }
