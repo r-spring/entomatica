@@ -619,13 +619,6 @@ const samePath = (a, b) =>
 const checkCount = (text) => (/^[1-9]\d{0,3}$/.test(String(text).trim()) ? undefined : 'Type a whole number, 1 or more.');
 const short = (title) => (title.length > 40 ? title.slice(0, 39) + '\u2026' : title);
 // ---- Wave 5 wiring: the bell, a draft copied between views, pasted attachments, governed runs ----
-// The bell's kind for a live event noticeOf says: a question, Review, or a failure.
-function bellKindOf(event) {
-  if (event && event.kind === 'attention' && event.data === 'asked') return 'needs-you';
-  if (event && event.kind === 'state' && event.data === 'review') return 'finished';
-  if (event && event.kind === 'state' && event.data === 'failed') return 'error';
-  return 'info';
-}
 // A draft copied between the sidebar and the editor tab (F229): only the New task form's own fields,
 // each within a size, ever cross. Anything else in the page's message is dropped.
 const PEER_TEXT_KEYS = ['title', 'prompt', 'provider', 'model', 'effort', 'permission', 'place', 'account', 'after', 'checks', 'parentId'];
@@ -811,13 +804,36 @@ function checkList(value) {
   if (lines.length > MOST_CHECKS || lines.some((line) => line.length > CHECK_LIMIT)) return undefined;
   return lines;
 }
-// What a live event says to a person who is not looking at the board. Only these three.
-function noticeOf(event) {
+// What a live event says to a person who is not looking at the board: a question, a turn or a session
+// that ended, a failure. `kind` is the bell's. The command records the end of a turn as attention
+// idle, with the hook that said so (`hook`) after it, and the end of a session as exit. `before` is
+// what the task's session was at until then, and `stopped` whether the person asked it to end.
+function noticeOf(event, { hook, before, stopped = false } = {}) {
   if (!event || typeof event !== 'object') return undefined;
-  if (event.kind === 'attention' && event.data === 'asked') return { text: 'needs your answer.', warn: true };
-  if (event.kind === 'state' && event.data === 'review') return { text: 'is ready for review.', warn: false };
-  if (event.kind === 'state' && event.data === 'failed') return { text: 'failed.', warn: true };
+  const ready = { text: 'is ready for review.', warn: false, kind: 'finished' };
+  if (event.kind === 'attention' && event.data === 'asked') return { text: 'needs your answer.', warn: true, kind: 'needs-you' };
+  if (event.kind === 'attention' && event.data === 'idle') {
+    if (hook && hook.event === 'Interrupt') return undefined;
+    if (hook && hook.event === 'StopFailure') return { text: `stopped ${hook.limit === true ? 'at a usage limit' : 'on an error'}.`, warn: true, kind: 'error' };
+    return ready;
+  }
+  if (event.kind === 'exit' && !stopped) {
+    if (/^(no exit code|exit (?!0$)-?\d+)$/.test(String(event.data))) return { text: 'failed.', warn: true, kind: 'error' };
+    // Its last turn was already over, and was said then.
+    if (before !== 'idle') return ready;
+  }
   return undefined;
+}
+// The hook a session's turn ended with: the first word on the task after it, other than what it left
+// running, as the command writes both at once.
+function hookAfter(event, events) {
+  const next = events.find((e) => e && e.task === event.task && e.id > event.id && e.kind !== 'background');
+  if (!next || next.kind !== 'hook') return undefined;
+  try {
+    return JSON.parse(next.data) || undefined;
+  } catch {
+    return undefined;
+  }
 }
 // One saved prompt as `entomatica prompts --json` prints it, or undefined when it cannot be one.
 function promptOf(p) {
@@ -1897,14 +1913,40 @@ class Client {
     this.ask({ type: 'detail', ids });
   }
 
+  // Whether the task's own session is what the person has in front of them: its terminal tab, or
+  // the provider's tab with its title.
+  inFront(task) {
+    const { state, tabGroups } = vscode.window;
+    const tab = tabGroups && tabGroups.activeTabGroup && tabGroups.activeTabGroup.activeTab;
+    if (!task || !tab || !state || state.focused !== true) return false;
+    const label = String(tab.label || ''), title = String(task.title || '').trim();
+    if (isTaskTab(tab)) return label.startsWith(`#${task.id} `);
+    const cut = label.endsWith('\u2026') && label.length > 1 && title.startsWith(label.slice(0, -1));
+    return CONVERSATION_TAB.test(viewTypeOf(tab)) && !!title && (label === title || cut);
+  }
+
   // A live event that needs the person is said in a message with a way to the card. It is only
-  // said: nothing is answered, started or stopped because of it.
+  // said: nothing is answered, started or stopped because of it. What the person did themselves, or
+  // sees happen in the session in front of them, is not news.
   notify(events) {
     if (!events.length) return;
     const latest = new Map();
     for (const event of events) {
-      const said = noticeOf(event);
-      if (said && positive(event.task)) latest.set(event.task, { ...said, kind: bellKindOf(event) });
+      const id = event && positive(event.task);
+      if (!id) continue;
+      // Answered, or at work again, by the time this window heard of it.
+      if (event.kind === 'attention' && event.data === 'working') latest.delete(id);
+      const task = this.task(id);
+      const was = this.events.findLast((e) => e && e.task === id && e.id < event.id && (e.kind === 'attention' || e.kind === 'state'));
+      const said = noticeOf(event, {
+        hook: hookAfter(event, events),
+        before: was && was.kind === 'attention' ? was.data : '',
+        stopped: !!(task && task.stopped) || this.closing.has(id) || this.finishingIds.has(id),
+      });
+      if (!said || (said.kind !== 'needs-you' && this.inFront(task))) continue;
+      // The owner of a panel task here says itself how it ended.
+      if (event.kind === 'exit' && this.owners.has(id)) continue;
+      latest.set(id, said);
     }
     // The bell keeps each one, also with the messages turned off: it is only a list on the page.
     for (const [id, said] of latest) {
@@ -1913,6 +1955,8 @@ class Client {
     }
     if (vscode.workspace.getConfiguration('entomatica').get('notifications', true) === false) return;
     for (const [id, said] of latest) {
+      // limitStops says that one, with a sign-in to move to.
+      if (said.text === 'stopped at a usage limit.' && this.signing()) continue;
       const task = this.task(id);
       const name = task ? `#${id} ${short(task.title)}` : `Task #${id}`;
       const show = said.warn ? 'showWarningMessage' : 'showInformationMessage';
@@ -5080,10 +5124,10 @@ class Client {
     }
   }
 
-  // Ensure a resumed Claude panel conversation's transcript is visible to BOTH the IDE's Claude Code
-  // extension (under the IDE's CLAUDE_CONFIG_DIR + main workspace folder) and the task's own Claude
-  // process (under the task's account config dir + task worktree/folder) via hard links — same
-  // append-only file, never a copy. Adapted from `locateTranscript` / `linkTranscript` /
+  // Before a Claude conversation is shown or resumed, make its transcript visible to BOTH the IDE's
+  // Claude Code extension (under each config folder it may read + main workspace folder) and the
+  // task's own Claude process (under the task's account config dir + task worktree/folder) via hard
+  // links — same append-only file, never a copy. A panel that does not find it opens blank. Adapted from `locateTranscript` / `linkTranscript` /
   // `linkIntoHistory` in `src/board.ts` and `src/sessions.ts` (r-spring/entomatical,
   // development/entomatica at 1a7e7f0, GNU GPL v3).
   prepareClaudePanelResume(task) {
@@ -5094,6 +5138,11 @@ class Client {
     const defaultDir = path.join(os.homedir(), '.claude');
     const sanitize = (p) => String(p || '').replace(/[^A-Za-z0-9]/g, '-');
     const transcriptAt = (dir, cwd) => path.join(dir, 'projects', sanitize(cwd), `${session}.jsonl`);
+    // While claudeProcessWrapper is set, which Connect does, Claude Code (read in 2.1.358) lists its
+    // conversations from the editor's own CLAUDE_CONFIG_DIR, else ~/.claude, whatever folder its
+    // environmentVariables setting names. That one is what the claude it starts gets. So both count.
+    const own = process.env.CLAUDE_CONFIG_DIR;
+    const editorDir = own && path.isAbsolute(own) ? own : defaultDir;
     const ideDir = (() => {
       try {
         const vars = vscode.workspace.getConfiguration(WRAPPER_SECTION).get('environmentVariables');
@@ -5107,7 +5156,7 @@ class Client {
       } catch {
         // Fall back to env/default.
       }
-      return (process.env.CLAUDE_CONFIG_DIR && path.isAbsolute(process.env.CLAUDE_CONFIG_DIR) ? process.env.CLAUDE_CONFIG_DIR : '') || defaultDir;
+      return editorDir;
     })();
     const taskCwd = task.isolated ? path.join(root, '.entomatica', 'worktrees', String(task.id)) : root;
     const claudeDirs = [];
@@ -5129,6 +5178,7 @@ class Client {
     }
     pushDir(taskDir);
     pushDir(ideDir);
+    pushDir(editorDir);
     pushDir(defaultDir);
     for (const r of Array.isArray(this.usage) ? this.usage : []) {
       if (r && r.provider === 'claude' && typeof r.dir === 'string' && r.dir.trim()) pushDir(r.dir.trim());
@@ -5183,6 +5233,7 @@ class Client {
     };
     hardLink(transcriptAt(taskDir, taskCwd));
     hardLink(transcriptAt(ideDir, root));
+    hardLink(transcriptAt(editorDir, root));
   }
 
   async startInPanel(task, automatic = false, opts = {}) {
@@ -5287,6 +5338,7 @@ class Client {
     const groups = vscode.window.tabGroups;
     const front = () => groups && groups.activeTabGroup && groups.activeTabGroup.activeTab;
     const before = front();
+    this.prepareClaudePanelResume(task);
     try {
       await vscode.commands.executeCommand(OPEN_PANEL, task.session);
     } catch (error) {

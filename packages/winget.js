@@ -11,7 +11,7 @@ if (!/^\d+\.\d+\.\d+$/.test(version || '') || !/^[0-9a-f]{64}$/i.test(sha || '')
   throw new Error('Use: node packages/winget.js VERSION SHA256 YYYY-MM-DD OUT');
 }
 const id = 'r-spring.Entomatica';
-const schema = '1.10.0';
+const schema = '1.28.0';
 const repo = 'https://github.com/r-spring/entomatica';
 const folder = path.join(out, 'manifests', 'r', ...id.split('.'), version);
 fs.mkdirSync(folder, { recursive: true });

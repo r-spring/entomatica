@@ -1835,7 +1835,7 @@ function syncPromptRow() {
     promptRow.replaceChildren(...(shown ? [el("span", { textContent: "Prompts" }), ...on.map((p) => button(p.name, () => requestPrompt(p), promptTip(p))),
       button("Save as prompt…", () => send("promptSave", { text: promptBox.value }),
         "Save the words in the prompt box as a prompt with a button of its own. Write {{subject}} where the subject goes: the words in the box when you press its button."),
-      manage ? button("Manage…", () => send("promptManage"), "Switch saved prompts on or off, or delete one. You confirm a delete first.") : null, promptUndo] : []));
+      manage ? button("Manage…", () => send("promptManage"), "Switch saved prompts on or off, or delete one. You confirm a delete first.") : "", promptUndo] : []));
   }
   paintPromptNote();
 }

@@ -1166,6 +1166,43 @@ test('however a session is shown, it comes to the front with the keyboard in it,
   assert.match(s.shown.info.pop(), /#3 In another panel has no session this window can show/);
 });
 
+test('Open panel links a conversation kept under an account into the folder Claude\u2019s panel reads', async (t) => {
+  // Claude\u2019s folders are found from the home folder, so this test has one of its own.
+  const home = fs.mkdtempSync(path.join(scratch, 'claude-home-'));
+  const before = Object.fromEntries(['HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR'].map((name) => [name, process.env[name]]));
+  t.after(() => {
+    for (const [name, value] of Object.entries(before)) if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  });
+  Object.assign(process.env, { HOME: home, USERPROFILE: home });
+  delete process.env.CLAUDE_CONFIG_DIR;
+
+  const s = await open(t);
+  s.installed.add('anthropic.claude-code');
+  const account = path.join(home, '.claude-accounts', 'work');
+  const settings = path.join(home, '.claude-accounts', 'editor');
+  s.config.claudeCode = { claudeProcessWrapper: wrapperFile, environmentVariables: [{ name: 'CLAUDE_CONFIG_DIR', value: settings }] };
+  const at = (dir, session) => path.join(dir, 'projects', s.root.replace(/[^A-Za-z0-9]/g, '-'), `${session}.jsonl`);
+  await s.say({ type: 'add', title: 'Finished', provider: 'claude', place: 'panel', prompt: 'Look around' });
+  await s.say({ type: 'add', title: 'Waiting', provider: 'claude', place: 'panel', prompt: 'Look again' });
+  for (const [i, type, state] of [[0, 'show', 'done'], [1, 'start', 'starting']]) {
+    const session = `session-${i}-kept`;
+    fs.mkdirSync(path.dirname(at(account, session)), { recursive: true });
+    fs.writeFileSync(at(account, session), '{}\n');
+    Object.assign(s.fake.board.tasks[i], { state, attempt: 1, session, account: 'work', ticket: state === 'starting' });
+    await s.say({ type: 'refresh' });
+    // Looked at when the panel is asked to open: a link made later would be too late.
+    let links;
+    const run = s.vscode.commands.executeCommand;
+    s.vscode.commands.executeCommand = async (name, ...args) => {
+      if (name === OPEN_PANEL) links = [path.join(home, '.claude'), settings].map((dir) => fs.existsSync(at(dir, session)) && fs.statSync(at(dir, session)).nlink);
+      return run(name, ...args);
+    };
+    await s.say({ type, id: i + 1 });
+    s.vscode.commands.executeCommand = run;
+    assert.deepEqual(links, [3, 3], `${type}: the same file in the folder the panel reads and in the one its setting names`);
+  }
+});
+
 test('a session the command keeps running can be shown, sent a message and stopped after a yes', async (t) => {
   const s = await open(t);
   await s.say({ type: 'add', title: 'Kept running', provider: 'codex', place: 'held' });
@@ -1273,9 +1310,18 @@ test('a command version, a list of tasks and a list of checks are read the way t
   assert.deepEqual(checkList('cargo test\n\n  npm test  \r\n'), ['cargo test', 'npm test']);
   assert.equal(checkList(Array(21).fill('x')), undefined);
   assert.equal(checkList(['x'.repeat(2001)]), undefined);
-  assert.deepEqual(noticeOf({ kind: 'attention', data: 'asked' }), { text: 'needs your answer.', warn: true });
-  assert.deepEqual(noticeOf({ kind: 'state', data: 'review' }), { text: 'is ready for review.', warn: false });
-  for (const quiet of [{ kind: 'attention', data: 'idle' }, { kind: 'state', data: 'running' }, { kind: 'checks', data: 'passed' }]) assert.equal(noticeOf(quiet), undefined);
+  const idle = { kind: 'attention', data: 'idle' }, exit = (data) => ({ kind: 'exit', data });
+  assert.deepEqual(noticeOf({ kind: 'attention', data: 'asked' }), { text: 'needs your answer.', warn: true, kind: 'needs-you' });
+  assert.deepEqual(noticeOf(idle, { hook: { event: 'Stop' } }), { text: 'is ready for review.', warn: false, kind: 'finished' });
+  assert.equal(noticeOf(idle, { hook: { event: 'StopFailure' } }).text, 'stopped on an error.');
+  assert.equal(noticeOf(idle, { hook: { event: 'StopFailure', limit: true } }).text, 'stopped at a usage limit.');
+  assert.equal(noticeOf(exit('exit 0'), { before: 'working' }).text, 'is ready for review.');
+  for (const data of ['exit 3', 'exit -1073741510', 'no exit code']) assert.deepEqual(noticeOf(exit(data), { before: 'idle' }), { text: 'failed.', warn: true, kind: 'error' });
+  // The end of a session whose turn was over, what the person asked for, and what is no end at all.
+  assert.equal(noticeOf(exit('exit 0'), { before: 'idle' }), undefined);
+  for (const data of ['exit 0', 'exit 1']) assert.equal(noticeOf(exit(data), { before: 'working', stopped: true }), undefined);
+  assert.equal(noticeOf(idle, { hook: { event: 'Interrupt' } }), undefined);
+  for (const quiet of [{ kind: 'attention', data: 'working' }, { kind: 'state', data: 'running' }, { kind: 'checks', data: 'passed' }]) assert.equal(noticeOf(quiet), undefined);
 });
 
 test('an older command is never sent Finish, checks, what a task waits for or a request for details', async (t) => {
@@ -1407,10 +1453,37 @@ test('a task that needs you or ended is said in a message with a way to its card
   assert.ok(s.executed.some(([name]) => name === 'entomatica.board.focus'));
   assert.deepEqual(page.last('do'), { type: 'do', what: 'open', value: 1 });
 
+  // As the command records them: the turn ends, then its session does, which is not said again.
+  const say = async (...events) => {
+    s.fake.feeds[0].say({ type: 'events', events: events.map(([id, kind, data]) => ({ id, task: 1, at: id, kind, data })) });
+    await s.settle();
+    return s.shown.asked.splice(0).map((asked) => asked.text);
+  };
+  const stop = JSON.stringify({ event: 'Stop' });
+  s.shown.asked.length = 0;
+  assert.match((await say([5, 'attention', 'working'], [6, 'attention', 'idle'], [7, 'hook', stop])).join(), /#1 Asks is ready for review\.$/);
+  assert.deepEqual(await say([8, 'exit', 'exit 0']), []);
+  // A new session that breaks in its turn, and a question answered before this window heard of it.
+  assert.match((await say([9, 'state', 'running'], [10, 'attention', 'working'], [11, 'exit', 'exit 3'])).join(), /#1 Asks failed\.$/);
+  assert.deepEqual(await say([12, 'state', 'running'], [13, 'attention', 'asked'], [14, 'attention', 'working']), []);
+  // Stopped by the person.
+  s.fake.board.tasks[0].stopped = true;
+  await s.client.changed();
+  s.fake.feeds[0].say({ type: 'board', board: s.fake.board, trusted: true });
+  assert.deepEqual(await say([15, 'exit', 'exit 1']), []);
+  s.fake.board.tasks[0].stopped = false;
+  s.fake.feeds[0].say({ type: 'board', board: s.fake.board, trusted: true });
+  // Its session is what the person is looking at: a finished turn is not said, a question is.
+  s.vscode.window.state = { focused: true };
+  s.vscode.TabInputTerminal ||= class {};
+  s.vscode.window.tabGroups = { all: [], activeTabGroup: { activeTab: { label: '#1 Asks', input: new s.vscode.TabInputTerminal() } } };
+  assert.deepEqual(await say([16, 'attention', 'working'], [17, 'attention', 'idle'], [18, 'hook', stop]), []);
+  assert.match((await say([19, 'attention', 'asked'])).join(), /needs your answer/);
+  s.vscode.window.state = { focused: false };
+  assert.match((await say([20, 'attention', 'working'], [21, 'attention', 'idle'], [22, 'hook', stop])).join(), /is ready for review/);
+
   s.config.entomatica.notifications = false;
-  s.fake.feeds[0].say({ type: 'events', events: [{ id: 5, task: 1, at: 4, kind: 'state', data: 'review' }] });
-  await s.settle();
-  assert.equal(s.shown.asked.length, 1);
+  assert.deepEqual(await say([23, 'attention', 'working'], [24, 'attention', 'idle'], [25, 'hook', stop]), []);
 });
 
 test('search opens the card picked, and the error log is shown oldest first', async (t) => {

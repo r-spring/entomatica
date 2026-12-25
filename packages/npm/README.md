@@ -3,8 +3,11 @@
 **All your AI accounts in one workspace.** A board of Claude, Codex, Grok and Antigravity tasks, every account on one board, that you can run from any terminal.
 
 ```sh
-npm install -g entomatica
+npm login --scope=@r-spring --auth-type=legacy --registry=https://npm.pkg.github.com
+npm install -g @r-spring/entomatica --registry=https://npm.pkg.github.com
 ```
+
+GitHub asks everybody to sign in first. The password is a [personal access token (classic)](https://github.com/settings/tokens) with the right `read:packages`.
 
 This installs the `entomatica` command for 64-bit Windows and Linux (x64). Nothing is compiled and nothing is downloaded after the install. You bring the agents you already use, installed and signed in.
 
