@@ -140,7 +140,7 @@ Entomatica.register({
     }
     const details=t ? box("tr-read",box("ws-overline",ui.status(t),ui.provider(t)),text("",t.title,"h2"),
       event ? text("tr-fact",date(event.time)+" · "+event.word,"p"):null,
-      text("tr-brief",ui.brief(t),"p"),ui.actions(t,{more:true}))
+      text("tr-brief",ui.brief(t),"p"),BoardAgents.strip(t),ui.actions(t,{more:true}))
       : box("tr-read",text("","No current sessions","h2"),
         text("tr-brief",ui.filter==="done"?"Done tasks are hidden while Current sessions is selected.":"All matching tasks are in Done.","p"),
         box("ws-actions",btn("Fit all",()=>ui.set({window:0,event:null}),"",icon("filter"),"tr-fit-all")));

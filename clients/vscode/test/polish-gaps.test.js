@@ -306,7 +306,7 @@ test('Timeline (Tracks) defaults to Current sessions, filters non-Done tasks, an
     return out;
   };
 
-  const ctx = vm.createContext({
+  const ctx = vm.createContext({ BoardAgents: { strip: () => null },
     Entomatica: { register(def) { registered = def; } },
     columnOf: (t) => t.status,
     formatHostDate: (time) => `T:${time}`,

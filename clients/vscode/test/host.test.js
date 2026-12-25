@@ -1506,6 +1506,31 @@ test('an open card is sent its details and changes, and what the last Finish sai
   assert.equal(late.posted.some((message) => message.type === 'detail'), false);
 });
 
+test('every page is told of the agents, and an open one\u2019s record is asked for', async (t) => {
+  const s = await open(t, true, { command: '0.29.0' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  const feed = s.fake.feeds[0];
+  feed.say({ type: 'agents', id: 1, reset: true, agents: [{ id: 'a', state: 'running' }, { id: 'b', state: 'running' }], gone: [] });
+  feed.say({ type: 'agents', id: 1, reset: false, agents: [{ id: 'a', state: 'completed' }], gone: ['b'] });
+  await s.settle();
+  assert.equal(page.posted.filter((message) => message.type === 'agents').length, 2, 'no card needs to be open');
+  // A page opened later is told how they stand now.
+  const other = s.page();
+  await other.tell({ type: 'ready' });
+  assert.deepEqual(other.last('agents'), { type: 'agents', id: 1, reset: true, agents: [{ id: 'a', state: 'completed' }], gone: [] });
+
+  const asked = () => feed.asked.filter((request) => /^agent_/.test(request.type)).pop();
+  await page.tell({ type: 'agentOpen', id: 1, agent: 'a' });
+  assert.deepEqual(asked(), { type: 'agent_open', open: [{ id: 1, agent: 'a' }] });
+  await page.tell({ type: 'agentBefore', id: 1, agent: 'a', o: 512 });
+  assert.deepEqual(asked(), { type: 'agent_before', id: 1, agent: 'a', o: 512, i: 0 });
+  await page.tell({ type: 'agentEntry', id: 1, agent: 'a', o: '512', i: 0 });
+  assert.equal(asked().type, 'agent_before', 'a place that is not a number is not passed on');
+  await page.tell({ type: 'agentOpen' });
+  assert.deepEqual(asked(), { type: 'agent_open', open: [] });
+});
+
 test('a task that needs you or ended is said in a message with a way to its card, but not what happened before', async (t) => {
   const backlog = [{ id: 1, task: 1, at: 1, kind: 'attention', data: 'asked' }, { id: 2, task: 1, at: 1, kind: 'state', data: 'failed' }];
   const s = await open(t, true, { command: '0.4.0', backlog });

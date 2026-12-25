@@ -20,6 +20,7 @@
 //   ?speech=choose|own|installing|done (Dictate's setup, as a first run offers it, on a sample computer)
 //   ?horizon=1 (the setting Long Horizon is on: its button in the strip and on New task, and a sample
 //     test case for any draft; Queue question and Save local check are answered as saved)
+//   ?agent=a3 (#1's agent of that id open as a card of its own)   ?many=1 (#12 with sixty agents)
 //   ?command=0.18.0 (#24, #25 and #26 kept in Running by work their turns left running, with the
 //     figures that tick each second; #27 an ordinary running task beside them; with 0.17.0 the same
 //     three are in Review, as that command sent them)
@@ -304,6 +305,23 @@ const sampleRefine = (message, pick) => {
   return { type: 'refined', id: message.id, kind: how, revision, questions, assumptions: how === 'revision' ? ['The page is linked only from the nav and the help pages.'] : [],
     mode: handoff ? 'handoff' : 'draft', pick };
 };
+// The agents of #1's session (Claude: a workflow, and agents three deep), and of #3's (Codex). An
+// agent's card shows a sample record. ?agent=ID opens #1's agent of that id, and ?many=1 gives #12 sixty.
+const agent = (id, parent, title, state, extra) => ({ id, parent, group: false, provider: 'claude', role: 'general-purpose', title, model: 'claude-opus-5-6', effort: null, state, doing: '', steps: 12, started: now - 1500,
+  updated: now - 20, ended: state === 'running' || state === 'quiet' ? null : now - 300, record: true, ...extra });
+const sampleAgents = tasks.length ? {
+  1: [agent('a1', null, 'Map the navigation code', 'running', { role: 'Explore', doing: 'Grep navigate( in src', steps: 41 }), agent('a2', 'a1', 'Read the router', 'completed', { role: 'searcher', started: now - 1300, steps: 9 }),
+    agent('a3', 'a1', 'Trace every redirect', 'running', { started: now - 1200, doing: 'Read src/router.ts', effort: 'high' }), agent('a4', 'a3', 'Check the old addresses', 'running', { role: 'searcher', started: now - 200, doing: 'Bash curl -I /settings', steps: 3 }),
+    agent('wf_1', null, 'review-all', 'running', { group: true, role: 'workflow', steps: null, model: null, record: false, started: null }),
+    ...['nav', 'menu', 'footer', 'search'].map((n, i) => agent('w' + i, 'wf_1', 'review:' + n, ['completed', 'failed', 'running', 'quiet'][i], { role: 'Review', started: now - 900 + i, doing: 'Reading test/' + n + '.test.ts', steps: i ? null : 22 }))],
+  3: [agent('01a2a457', null, 'column types', 'completed', { provider: 'codex', role: 'Nash', model: 'gpt-6.2-sol' }), agent('01a2a458', '01a2a457', 'read the schema', 'interrupted', { provider: 'codex', role: 'Fermat', model: 'gpt-6.2-sol' })],
+  ...(query.get('many') ? { 12: Array.from({ length: 60 }, (_, i) => agent('m' + i, i % 6 ? 'm' + (i - i % 6) : null, 'Part ' + (i + 1), i > 50 ? 'running' : 'completed', { started: now - 3000 + i, doing: 'Bash npm test -- part' + i })) } : {}),
+} : {};
+const agentEntry = (o, kind, text, extra) => ({ o, i: 0, at: now - 1500 + o, kind, text, ...extra });
+const sampleRecord = [agentEntry(100, 'prompt', 'Map how the settings page is reached.\nList every link, redirect and test, with file and line.'), agentEntry(120, 'thinking', 'The router is the place to start. The menu may build links of its own.'),
+  agentEntry(140, 'text', 'I will read the router first, then look for links built by hand.'), agentEntry(160, 'tool', 'pattern: navigate(\npath: src', { name: 'Grep', call: 'c1' }), agentEntry(161, 'tool', 'file_path: src/router.ts', { name: 'Read', call: 'c2' }),
+  agentEntry(180, 'result', 'src/nav.ts:41\nsrc/menu.ts:12', { call: 'c1' }), agentEntry(190, 'result', 'export const routes = [\n' + '  { path: "/settings" },\n'.repeat(40), { call: 'c2', size: 9120 }), agentEntry(220, 'tool', 'npm test -- nav', { name: 'Bash', call: 'c3' }),
+  agentEntry(240, 'result', 'FAIL test/nav.test.ts\nexpected 404 to be 301', { call: 'c3', error: true }), agentEntry(300, 'text', 'Two links are built by hand, in src/nav.ts:41 and src/menu.ts:12. The old address has no redirect yet.'), agentEntry(1400, 'tool', 'command: rg -n "/settings" src\ndescription: Look for the old address', { name: 'Bash', call: 'c4' })];
 const sent = [];
 // Dictate's setup as the editor would say it. Nothing is downloaded, and Install shows the progress.
 const speechFile = (name, file, from, size) => ({ name, file, from, size });
@@ -348,6 +366,8 @@ window.acquireVsCodeApi = () => {
         post({ type: 'prefs', prefs });
         post({ type: 'look', look });
         post({ type: 'accounts', accounts });
+        for (const [id, agents] of Object.entries(sampleAgents)) post({ type: 'agents', id: Number(id), reset: true, agents, gone: [] });
+        if (query.get('agent')) setTimeout(() => BoardAgents.show('1', query.get('agent')), 300);
         if (sampleHanding) { post({ type: 'prompts', prompts: samplePrompts }); post({ type: 'models', providers: ownModels() }); }
         if (sampleSignIns) { post({ type: 'limits', limits: sampleLimits }); post({ type: 'usage', usage: sampleUsage }); }
       }
@@ -399,6 +419,12 @@ window.acquireVsCodeApi = () => {
       if (message.type === 'watch') for (const id of message.ids || []) post({ type: 'screen', id, text: screenOf(id) });
       if (message.type === 'detail') for (const id of message.ids || []) post(sampleDetail(id));
       if (message.type === 'changes') post(sampleChanges(message.id));
+      if (message.type === 'agentOpen' && message.id) {
+        post({ type: 'agent_log', id: message.id, agent: message.agent, how: 'start', from: 100, whole: false, path: '', entries: sampleRecord });
+        setTimeout(() => post({ type: 'agent_log', id: message.id, agent: message.agent, how: 'more', entries: [agentEntry(1450, 'result', 'src/help.ts:8', { call: 'c4' }), agentEntry(1460, 'text', 'One more, in src/help.ts:8.')] }), 1200);
+      }
+      if (message.type === 'agentBefore') setTimeout(() => post({ type: 'agent_log', id: message.id, agent: message.agent, how: 'before', before: message.o, from: 0, whole: true, entries: [agentEntry(10, 'prompt', 'An earlier task, already answered.'), agentEntry(20, 'text', 'Done with that one.')] }), 200);
+      if (message.type === 'agentEntry') post({ type: 'agent_log', id: message.id, agent: message.agent, how: 'entry', entries: [{ ...sampleRecord.find((e) => e.o === message.o), text: 'export const routes = [\n' + '  { path: "/settings" },\n'.repeat(340), size: undefined }] });
       if (message.type === 'importTheme') post({ type: 'importedTheme', error: 'The harness has no files to import.' });
       // As if the person picked the first item in the editor's list.
       if (message.type === 'loadHandoff') post({ type: 'insertPrompt', title: 'Settings rename, part two',

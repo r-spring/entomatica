@@ -1303,6 +1303,7 @@ class Client {
     this.accounts = [];
     this.screens = new Map();
     this.details = new Map(); // task id -> the last `detail` line, for the cards that are open
+    this.agents = new Map(); // task id -> the agents its session started, by id
     this.prompts = undefined; // the saved prompts, with a 0.5.0 command
     this.models = undefined; // each provider's models, with a 0.5.0 command
     this.modelAsks = new Map(); // provider -> the asking for its models under way, or waiting its turn
@@ -1588,6 +1589,7 @@ class Client {
     if (this.horizonStatus) webview.postMessage({ type: 'horizon', horizon: this.horizonStatus });
     for (const screen of this.screens.values()) webview.postMessage(screen);
     for (const detail of this.details.values()) webview.postMessage(detail);
+    for (const [id, agents] of this.agents) webview.postMessage({ type: 'agents', id, reset: true, agents: [...agents.values()], gone: [] });
     if (this.finishing.size) webview.postMessage({ type: 'finishing', active: Object.fromEntries(this.finishing) });
     for (const [id, log] of this.finishLogs.entries()) webview.postMessage({ type: 'finishLog', id, log });
   }
@@ -1697,6 +1699,10 @@ class Client {
         }
         // The open cards were asked for before this feed said which command it is.
         this.askDetails();
+        // This feed sends every task's agents itself.
+        this.agents.clear();
+        this.post({ type: 'agentsClear' });
+        this.askAgents();
         // The saved prompts and the models listed, read once for each feed. Both only read.
         this.readPrompts();
         this.readModels();
@@ -1775,6 +1781,18 @@ class Client {
       case 'detail':
         if (!positive(message.id) || !this.detailing.split(',').includes(String(message.id))) return;
         this.details.set(message.id, message);
+        break;
+      // The agents a task's session started: those that changed since the last line. Kept for pages
+      // opened later. An agent's record goes only to the pages open now, which ask for it.
+      case 'agents': {
+        if (!positive(message.id) || !Array.isArray(message.agents)) return;
+        const kept = (!message.reset && this.agents.get(message.id)) || new Map();
+        for (const agent of message.agents) if (agent && typeof agent.id === 'string') kept.set(agent.id, agent);
+        for (const id of Array.isArray(message.gone) ? message.gone : []) kept.delete(id);
+        if (kept.size) this.agents.set(message.id, kept); else this.agents.delete(message.id);
+        break;
+      }
+      case 'agent_log':
         break;
       case 'horizon':
         this.horizonStatus = message.horizon && typeof message.horizon === 'object' ? message.horizon : undefined;
@@ -1876,6 +1894,14 @@ class Client {
     this.detailing = text;
     for (const id of [...this.details.keys()]) if (!ids.includes(id)) this.details.delete(id);
     this.ask({ type: 'detail', ids });
+  }
+
+  // The agents whose own cards the pages have open. The feed sends each one's record from its last
+  // page on, and what is added to it. Asked again, it sends that page again, for a page opened since.
+  askAgents() {
+    const open = [];
+    for (const { agent } of this.sinks) if (agent && open.length < MOST_WATCHED && !open.some((a) => a.id === agent.id && a.agent === agent.agent)) open.push(agent);
+    this.ask({ type: 'agent_open', open });
   }
 
   // Whether the task's own session is what the person has in front of them: its terminal tab, or
@@ -6967,6 +6993,16 @@ class Client {
         sink.detail = (Array.isArray(message.ids) ? message.ids : []).filter(positive).slice(0, MOST_WATCHED);
         return this.askDetails();
       }
+      case 'agentOpen': {
+        const sink = [...this.sinks].find((s) => s.webview === webview);
+        if (!sink) return undefined;
+        sink.agent = positive(message.id) && typeof message.agent === 'string' ? { id: message.id, agent: message.agent } : undefined;
+        return this.askAgents();
+      }
+      case 'agentBefore':
+      case 'agentEntry':
+        if (!positive(message.id) || typeof message.agent !== 'string' || !Number.isSafeInteger(message.o)) return undefined;
+        return this.ask({ type: message.type === 'agentBefore' ? 'agent_before' : 'agent_entry', id: message.id, agent: message.agent, o: message.o, i: Number.isSafeInteger(message.i) && message.i >= 0 ? message.i : 0 });
       case 'look':
         return this.saveLook(message.look, webview);
       case 'pref':

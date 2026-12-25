@@ -101,7 +101,7 @@ const Entomatica = (() => {
     return tint(box("ws-info",box("ws-overline",status(t),ui.age(t.updatedAt,"short")),
       text("ws-heading",t.title,"h2"),
       box("ws-by",provider(t),text("ws-model",ui.modelName(t)),...noticeChips(t)),
-      prompt && t.prompt && t.prompt!==t.title ? text("ws-copy ws-request",t.prompt,"p") : null,body,
+      prompt && t.prompt && t.prompt!==t.title ? text("ws-copy ws-request",t.prompt,"p") : null,body,BoardAgents.strip(t),
       facts && evidence && columnOf(t)==="review" ? text("ws-fact",evidence,"p") : null,
       actions(t,{primary:!answer,more:true})),t);
   }

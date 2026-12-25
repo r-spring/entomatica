@@ -79,7 +79,7 @@ Entomatica.register({
     if(t.asana?.name)notes.append(box("ed-note",ui.icon("clip"),t.asana.name));
     if(ui.parent(t))notes.append(btn(ui.parent(t).title,()=>ui.open(ui.parent(t)),"",ui.icon("left")));
     const content=question ? ui.answer(t) : text("ed-prose",ui.brief(t),"p");
-    article.append(kicker,text("ed-head",t.title,"h2"),by,...[request,content,ui.actions(t,{primary:!question,more:true}),
+    article.append(kicker,text("ed-head",t.title,"h2"),by,...[request,content,BoardAgents.strip(t),ui.actions(t,{primary:!question,more:true}),
       notes.children.length>1?notes:null,box("ed-footer",previous,next)].filter(Boolean));
     paint(v.lead,article);
     if(v.last!==t.id){ui.scroll(v.lead);v.last=t.id;}
