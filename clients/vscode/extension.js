@@ -7568,11 +7568,38 @@ class Client {
       this.runQuiet(['profiles', 'list', '--json'], 15000),
       this.runQuiet(['profiles', 'templates', '--json'], 15000),
     ]);
-    let profiles = [];
-    let templates = [];
-    try { if (listOut.ok) profiles = JSON.parse(listOut.stdout || '[]'); } catch { profiles = []; }
-    try { if (tplOut.ok) templates = JSON.parse(tplOut.stdout || '[]'); } catch { templates = []; }
-    return { profiles, templates, scopes: { personal: true, board: Boolean(this.root()) }, errors: [] };
+    const errors = [];
+    const rows = (out, what) => {
+      try {
+        if (!out.ok) throw new Error(out.error);
+        const found = JSON.parse(out.stdout || '[]');
+        if (!Array.isArray(found)) throw new Error('the command did not answer with a list');
+        return found;
+      } catch (error) {
+        errors.push(`${what} could not be read: ${reason(error)}`);
+        return [];
+      }
+    };
+    const profiles = rows(listOut, 'The saved profiles');
+    const templates = rows(tplOut, 'The templates');
+    // A row of the list names a profile's providers and nothing of what it allows them: `show` has the
+    // rest. One that cannot be read keeps its row, without a `profile`, and says why.
+    const whole = async (row) => {
+      if (!row || !validProfileName(row.name)) return row;
+      const out = await this.runQuiet(['profiles', 'show', row.name, '--json'], 15000);
+      try {
+        if (!out.ok) throw new Error(out.error);
+        const { profile } = JSON.parse(out.stdout);
+        if (!profile || typeof profile !== 'object') throw new Error('the command did not say what it holds');
+        return { ...row, profile };
+      } catch (error) {
+        errors.push(`The profile "${row.name}" could not be read: ${reason(error)}`);
+        return row;
+      }
+    };
+    const full = [];
+    for (let at = 0; at < profiles.length; at += 6) full.push(...(await Promise.all(profiles.slice(at, at + 6).map(whole))));
+    return { profiles: full, templates, scopes: { personal: true, board: Boolean(this.root()) }, errors };
   }
 
   async handleProfileMessage(message, webview) {
@@ -7670,10 +7697,15 @@ class Client {
         vscode.window.showErrorMessage(`Plan approval failed: ${approved.error}`);
         return undefined;
       }
-      let snap;
-      try { snap = JSON.parse(approved.stdout || '{}').snapshot; }
+      let snap, digest;
+      try { ({ snapshot: snap, digest } = JSON.parse(approved.stdout || '{}')); }
       catch (err) {
         vscode.window.showErrorMessage(`Plan approval returned invalid JSON: ${reason(err)}`);
+        return undefined;
+      }
+      // The command read the plan again just now. Only the one the person was shown is run.
+      if (message.digest && digest !== message.digest) {
+        vscode.window.showErrorMessage(`Entomatica: plan "${file}" has changed since its preview, or its values have, so nothing was queued. Preview it again, then Run plan.`);
         return undefined;
       }
       if (!validNonFlag(snap)) {
