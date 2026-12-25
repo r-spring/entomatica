@@ -31,7 +31,7 @@
 // View transcript (F215 there) and Generate title with… (F102 there) are sent to the editor, which
 // builds the one and asks the choices of the other. Every menu of a card ends with Settings…, and a
 // provider's pill and a lane's heading have a menu too (arrange.js). Each part of
-// an open card is shown, collapsed or hidden as Controls sets it for this board (the idea of F130
+// an open card is shown, collapsed or hidden as Settings sets it (parts.js; the idea of F130
 // there, where it was a setting for each part in VS Code).
 const PLACE_WORDS ={ terminal: "This terminal", held: "Keeps running", panel: "Claude’s panel" };
 // A panel task opens in its own agent's panel: Claude's, or with a 0.13.0 command Antigravity's,
@@ -126,7 +126,7 @@ const pointsWord = (p) => { const v = Math.round(p * 10) / 10; return `+${v} ${v
 // a task with no runs.
 function taskUsageLine(t) {
   const u = t.usage;
-  if (!u || !scheduling() || !boardControlVisible("cardUsage")) return null;
+  if (!u || !scheduling() || !partOn("card.usage")) return null;
   const how = state.readsItself ? USAGE_TIP : `${USAGE_TIP} ${USAGE_HOW}`, parts = [];
   let partial = false;
   for (const w of u.windows) {
@@ -384,27 +384,42 @@ function carryOnButton(t, label = "Carry on…", from = "", title = `${inSession
   b.dataset.cardAction = "carryOn"; b.dataset.focusKey = `act:${t.id}:${label}`;
   return b;
 }
-// What can be done with a task. `main` is what a summary shows, `rest` is what the open card adds.
-// A task ends in three ways and no more: Finish, Mark done and Delete. It goes on in two: Resume,
-// which keeps the conversation, and Carry on…, which starts a new one.
-function cardActions(t, full) {
-  const main = [], card = [], rest = [], asks = isRunning(t) && t.attention === "asked", lead = asks ? "b-pri" : "b-sec";
-  const resume = (kind = "b-sec") => taskAction(t, "Resume", "resume",
-    t.runs < 1 ? "Put it back in Queued. It has not run yet."
+// What Resume does, in the words of its tooltip. An open session that waits at its prompt is sent
+// "Resume." as the user's own message. One that ended is opened again first, and then sent it once
+// it says that it is open: Claude's does, and any in a panel. A task that is done is only opened.
+function resumeHint(t) {
+  if (isRunning(t)) return showsSession(t) ? "Send “Resume.” to this session as your message, so that it goes on from where it stopped, and show it"
+    : "Its session is in a terminal of another window. Type there to go on.";
+  return t.runs < 1 ? "Put it back in Queued. It has not run yet."
     : t.flag === "limited" && PROVIDER_NAMES[t.provider] && scheduling() ? "Go on with the same conversation, now or once its account’s limit resets"
     : !state.trusted && t.provider ? "Put it back in Queued: this board is not trusted on this computer yet. Its next start goes on with the same conversation."
     : !freeSlot() ? `Put it back in Queued: all ${state.limit} slots are in use. Its next start goes on with the same conversation.`
     : !t.provider ? "Open its terminal again and choose a program"
-    : `Go on with the same conversation in ${placeWords(t)}`, kind);
+    : !t.sessionId ? `Start it again in ${placeWords(t)}, in a new conversation with its prompt`
+    : t.state !== "done" && (t.provider === "claude" || t.place === "panel") ? `Go on with the same conversation in ${placeWords(t)}: it is opened again and sent “Resume.” as your message`
+    : `Open the same conversation again in ${placeWords(t)}. Nothing is sent.`;
+}
+// What can be done with a task. `main` is what a summary shows, `rest` is what the open card adds.
+// A task ends in three ways and no more: Finish, Mark done and Delete. It goes on in two: Resume,
+// which keeps the conversation, and Carry on…, which starts a new one. In Review every card has, in
+// this order, what shows its session, Resume and Finish, with Stop next to it (stopInRow, ui.js).
+function cardActions(t, full) {
+  const main = [], card = [], rest = [], asks = isRunning(t) && t.attention === "asked", lead = asks ? "b-pri" : "b-sec";
+  const inReview = columnOf(t) === "review", needsYou = columnOf(t) === "needs-input", stage = finishing() && state.finishing?.[t.id];
+  const resume = (kind = "b-sec") => {
+    const b = taskAction(t, "Resume", "resume", stage ? "Not while its Finish is under way" : resumeHint(t), kind);
+    b.disabled = !!stage;
+    return b;
+  };
   if (t.state === "queued") {
     const start = taskAction(t, "Start", "start", startHint(t) + (scheduledNow(t) ? ". Starting it now cancels its scheduled start" : ""), "b-pri");
     start.disabled = !freeSlot() || (!state.trusted && !!t.provider) || waiting(t);
     main.push(start);
     // With a 0.16.0 command, for a task with an agent: a start by itself after its sign-in's next
     // reset or at a time he types, and Cancel schedule once one is set. Start stays as it was.
-    if (scheduling() && PROVIDER_NAMES[t.provider] && boardControlVisible("scheduleReset")) {
+    if (scheduling() && PROVIDER_NAMES[t.provider]) {
       if (t.schedule) main.push(taskAction(t, "Cancel schedule", "schedule", "Cancel its scheduled start. It stays queued, and Start works as before.", "b-sec", "clock", { how: "cancel" }));
-      else {
+      else if (partOn("act.schedule")) {
         rest.push(taskAction(t, "Schedule after reset", "schedule", "Wait and start this task by itself after its sign-in’s next known reset. Start stays available.", "b-sec", "clock", { how: "reset" }));
         rest.push(taskAction(t, "Start at a time…", "schedule", "Start this task by itself at a time you type, once a slot is free and an editor window has this board open. Start stays available.", "b-sec", "clock", { how: "at" }));
       }
@@ -424,21 +439,31 @@ function cardActions(t, full) {
   } else if (t.state === "interrupted") {
     main.push(taskAction(t, "Confirm it stopped…", "resolve", "Its terminal went away. Check that the program has stopped, then confirm.", "b-pri"));
   } else if (t.state === "failed") main.push(resume("b-pri"));
-  else if (t.state === "review" || t.state === "done") main.push(resume());
+  else if (t.state === "review" || t.state === "done") {
+    // Grok's extension opens its panel, but has no command that opens one conversation in it.
+    if (inReview && t.place === "panel" && t.sessionId) main.push(taskAction(t, "Open panel", "show", t.provider === "grok"
+      ? "Open Grok’s panel, at the conversation it has in front. Resume opens this one again."
+      : `Open this conversation in ${panelName(t)}, to read it or to write to it. Nothing is sent.`));
+    main.push(resume());
+  }
+  if (inReview && isRunning(t)) main.push(resume());
+  // One stopped at a usage limit has Carry on… brought forward, in Review beside Resume.
+  const carryOn = mayCarryOn(t) ? carryOnButton(t) : null, limited = t.flag === "limited";
+  if (carryOn && limited && inReview) main.push(carryOn);
   // Finish, on every card in Review or Needs you, whatever its state: an idle or asking session, a
   // failed one or a lost one. The editor ends the session and closes its panel, then commits, merges,
   // checks, pushes when the board's setting says so, clears the folder away and marks it done. In
-  // Review it is the main button; in Needs you what answers the card stays first. A worktree task
-  // elsewhere has it in its open card, and it asks first.
-  const needsYou = columnOf(t) === "needs-input", stage = state.finishing?.[t.id], branch = changesOf(t)?.data?.has_branch;
-  if (finishing() && stage) main.unshift(taskAction(t, "Finishing…", "finish", `Finish in progress: ${stage}. Click to show what it says.`, "b-pri", "spin"));
-  else if (finishing() && (needsYou || columnOf(t) === "review")) {
+  // Review it is the main button, and stays in its place while it runs. A worktree task elsewhere has
+  // it in its open card, and it asks first.
+  const branch = changesOf(t)?.data?.has_branch;
+  if (stage) main[inReview ? "push" : "unshift"](taskAction(t, "Finishing…", "finish", `Finish in progress: ${stage}. Click to show what it says.`, "b-pri", "spin"));
+  else if (finishing() && (needsYou || inReview)) {
     const push = finishPush(), asksFirst = t.isolated && push === "ask";
     const finish = taskAction(t, asksFirst ? "Finish…" : "Finish", "finish", (asks ? "Its question is left unanswered. " : "") + (!t.isolated
       ? "End its session, close its panel and mark it done. It worked in the project folder, so nothing is merged or pushed."
       : `End its session and close its panel, commit its work, merge it once its checks pass${push === "push" ? ", push" : ""}${pruneWorktreeOnFinish() ? ", remove its folder and branch" : ""} and mark it done.${push === "local" ? " Nothing is pushed." : push === "ask" ? " You choose first whether to push." : ""}`),
       needsYou ? "b-sec" : "b-pri", "done");
-    if (needsYou) main.push(finish); else main.unshift(finish);
+    main.push(finish);
   } else if (finishing() && t.isolated && !inSession(t) && (branch === true || (branch === undefined && t.runs >= 1 && t.state !== "done"))) {
     card.push(taskAction(t, "Finish…", "finish", "Commit its work, merge it once its checks pass and mark it done. You confirm first, and choose whether to push."));
   }
@@ -449,7 +474,9 @@ function cardActions(t, full) {
     (only && !confirms ? main : rest).push(taskAction(t, confirms ? "Mark done…" : "Mark done", "done",
       `Change its status to Done and nothing else. Nothing is committed, merged, deleted or published${t.isolated ? ", and its folder and branch stay" : ""}.${confirms ? " You confirm first." : ""}`, only && !confirms ? "b-pri" : "b-sec", "done"));
   }
-  if (mayCarryOn(t)) (t.flag === "limited" ? main : rest).push(carryOnButton(t));
+  // At a usage limit it is the way on, so it stays.
+  if (carryOn && limited && !inReview) main.push(carryOn);
+  if (carryOn && !limited && partOn("act.carryOn")) rest.push(asPart("act.carryOn", carryOn));
   if (!(isRunning(t) && t.held)) rest.push(taskAction(t, "Message…", "send", "Left for the task to read when it next runs", "b-sec", "send"));
   // Fix it (the original app's): what its failed checks said, as the command kept it, is left for
   // its session with a request to fix the cause.
@@ -457,7 +484,7 @@ function cardActions(t, full) {
   if (finishing() && t.checks === "failed" && ranChecks && ranChecks.passed === false && t.state !== "done") {
     card.push(taskAction(t, "Fix it", "fixChecks", "Leave what its failed checks said for its session, asking it to fix the cause. A held session gets it typed in. Run checks again afterwards."));
   }
-  rest.push(button("Add subtask", (e) => { e.stopPropagation(); composeSubtask(t); }, "Queue a new task under this one", "b-sec", "branch"));
+  rest.push(asPart("act.addSubtask", button("Add subtask", (e) => { e.stopPropagation(); composeSubtask(t); }, "Queue a new task under this one", "b-sec", "branch")));
   // An older command changes a title only while no session runs it (edit --title); 0.14.0 at any
   // time. A Claude conversation that runs keeps the name it was started with.
   if (!isRunning(t) || stopsAnywhere()) {
@@ -469,6 +496,12 @@ function cardActions(t, full) {
   const c = changesOf(t)?.data;
   if (finishing() && t.isolated && !(c && c.has_branch === false && !c.has_folder)) {
     rest.push(taskAction(t, "Review diff", "reviewDiff", "Open every file it changed in VS Code’s diff editor: each as it was where it started, beside the file in its folder. Nothing changes."));
+  }
+  // F227 / F216, with a 0.21.0 command: what it did since the commit you last marked reviewed, and a
+  // review of its diff by a model you pick, as a task that waits for your Start (review-editor.js).
+  if (commandAtLeast("0.21.0") && t.isolated && t.runs >= 1 && !(c && c.has_branch === false)) {
+    rest.push(taskAction(t, "Since my last review", "reviewOpen", "Open what it changed since you last marked it reviewed, in one read-only tab where you can leave notes for it. The first time, that is everything.", "b-sec", undefined, { title: t.title }));
+    rest.push(taskAction(t, "Review diff with…", "reviewDiffWith", "Pick a model to review its diff. A read-only task is added after you confirm, and starts only when you start it.", "b-sec", undefined, { title: t.title }));
   }
   // F199 / F176: a pull request from its branch, in a form that shows the title, base and commits
   // first (pr.js). Nothing is pushed or created until you press Create.
@@ -492,7 +525,7 @@ function cardActions(t, full) {
     rest.push(taskAction(t, "Auto-sync to main…", "chooseDelivery", "Choose how often this worktree task automatically commits its changes, merges main, and fast-forwards your main folder while running (or turn it off). Never pushes or closes the task."));
   }
   if (!isRunning(t)) {
-    rest.push(button("Edit…", (e) => { e.stopPropagation(); openTaskEditor(t); }, "Change its title, prompt, agent or where it opens", "b-sec"));
+    rest.push(asPart("act.edit", button("Edit…", (e) => { e.stopPropagation(); openTaskEditor(t); }, "Change its title, prompt, agent or where it opens", "b-sec")));
     if (finishing() && t.state !== "interrupted" && hasChecks(t)) card.push(taskAction(t, "Run checks", "check", "Run its checks where its work is, in a terminal you can watch"));
     rest.push(taskAction(t, "Delete…", "delete", t.isolated ? "Take it off the board. You choose whether its folder and branch go too, and confirm first." : "Take it off the board with its history. You confirm first.", "b-ghost"));
   }
@@ -532,6 +565,9 @@ function openMenu(anchor, items, { at = null, back = anchor, label = "" } = {}) 
     list[(to + list.length) % list.length].focus();
   });
   document.body.append(menu);
+  // What Settings leaves out, and nothing at all when that was all of it.
+  for (const b of [...menu.children]) if (getComputedStyle(b).display === "none") b.remove();
+  if (!menu.childElementCount) { menu.remove(); return; }
   const w = menu.offsetWidth, h = menu.offsetHeight;
   if (at) {
     menu.style.left = `${Math.max(6, Math.min(at.x, window.innerWidth - w - 6))}px`;
@@ -559,9 +595,9 @@ function moreButton(t, onCard = false) {
   };
   return more;
 }
-// What every menu of a card ends with: Settings… (F198 in the original app's list), which opens this
-// extension's settings in VS Code.
-const cardMenuEnd = () => [settingsItem("all", "Open VS Code Settings at this extension’s settings: where a task’s terminal opens, its messages, usage limits and the programs offered")];
+// What every menu of a card ends with: Settings… (F198 in the original app's list), at the buttons
+// and menu of a card.
+const cardMenuEnd = () => [asPart("act.settings", settingsItem("act", "Choose which buttons and menu items a card has"))];
 
 // Right-click a summary (a tile, a row, a table row, a workspace's task) or an open card, or press
 // the menu key or Shift+F10 on it, for one menu of what its own buttons and its More menu offer.
@@ -600,7 +636,7 @@ function openCardMenu({ hit, t }, at) {
 document.addEventListener("contextmenu", (e) => {
   // The menu's own items, and a menu the keyboard has just opened, are not menued again.
   if (openMenuEl?.contains(e.target)) { e.preventDefault(); return; }
-  if (typingInBox(e.target) || selectionOn(e.target)) return;
+  if (!partOn("keys.menu") || typingInBox(e.target) || selectionOn(e.target)) return;
   const found = summaryAt(e.target);
   // A provider's pill and a lane's heading have a menu of their own (boardMenuAt, arrange.js).
   const other = found ? null : boardMenuAt(e.target);
@@ -638,48 +674,53 @@ const quietWhy = (t) => (t.beganAt ? "Nothing reported since then. A long tool c
   : "No word from the session since it started. It may be waiting at a question of its own: look at its terminal.");
 function noticeChips(t) {
   const chips = [], flagged = FLAG_WORDS[t.flag], quiet = quietSince(t);
-  if (quiet) chips.push(el("span", { className: "chip warn", textContent: ageText(quiet, "quiet"), data: { age: String(quiet), ageForm: "quiet" }, title: quietWhy(t) }));
-  else if (flagged) chips.push(chipEl(flagged[0], "warn", (t.flag === "billing" && limitText(t)) || flagged[1]));
+  if (quiet) { if (partOn("card.quiet")) chips.push(asPart("card.quiet", el("span", { className: "chip warn", textContent: ageText(quiet, "quiet"), data: { age: String(quiet), ageForm: "quiet" }, title: quietWhy(t) }))); }
+  else if (flagged) chips.push(keepChip(asPart("card.limit", chipEl(flagged[0], "warn", (t.flag === "billing" && limitText(t)) || flagged[1]))));
   // To-dos its agent left unchecked when its turn ended (F207 in the original app's list).
-  if (handing() && t.openTodos > 0 && turnEnded(t)) {
-    chips.push(chipEl(`Stopped with ${plural(t.openTodos, "open to-do")}`, "warn",
-      `This task ended its turn with ${t.openTodos === 1 ? "1 unchecked agent to-do" : `${t.openTodos} unchecked agent to-dos`} still pending or in progress.`));
+  if (handing() && t.openTodos > 0 && turnEnded(t) && partOn("card.todosLeft")) {
+    chips.push(asPart("card.todosLeft", chipEl(`Stopped with ${plural(t.openTodos, "open to-do")}`, "warn",
+      `This task ended its turn with ${t.openTodos === 1 ? "1 unchecked agent to-do" : `${t.openTodos} unchecked agent to-dos`} still pending or in progress.`)));
   }
-  if (t.checks === "passed") chips.push(chipEl("Checks passed", "ok", "Its checks passed the last time they ran"));
-  else if (t.checks === "failed") chips.push(chipEl("Checks failed", "err", "A check failed the last time they ran. Its card shows what it said."));
+  if (!partOn("card.checks")) { /* left out in Settings */ }
+  else if (t.checks === "passed") chips.push(asPart("card.checks", chipEl("Checks passed", "ok", "Its checks passed the last time they ran")));
+  else if (t.checks === "failed") chips.push(asPart("card.checks", chipEl("Checks failed", "err", "A check failed the last time they ran. Its card shows what it said.")));
+  // Its pull request, as last read (pr.js). The open card has the rest.
+  if (partOn("card.pr") && typeof BoardPr === "object") chips.push(...BoardPr.chips(t).slice(0, 1).map((chip) => asPart("card.pr", chip)));
   if (t.state !== "done" && !state.finishing?.[t.id]) {
     const finLog = state.finishLogs?.[t.id];
     const finFact = detailOf(t)?.finish;
     if ((finLog && finLog.ok === false) || (finFact && finFact.ok === false)) {
       const tip = String((finFact && finFact.text) || (finLog && finLog.error) || "The last Finish stopped.").split(/\r?\n/)[0];
-      chips.push(chipEl("Finish stopped", "err", tip));
+      chips.push(keepChip(asPart("card.finishStopped", chipEl("Finish stopped", "err", tip))));
     }
   }
   return chips;
 }
 function cardChips(t) {
   // The task whose session opened it (0.17.0).
-  const chips = [chipEl(`#${t.id}`, "", `Task ${t.id}`), ...noticeChips(t), openedUnderChip(t)].filter(Boolean);
-  if (waiting(t)) chips.push(chipEl(`Waits for ${numbered(waitsFor(t))}`, "", "It can start once each of these is done"));
+  const chips = [asPart("card.number", chipEl(`#${t.id}`, "", `Task ${t.id}`)), ...noticeChips(t), keepChip(asPart("card.openedBy", openedUnderChip(t)))].filter(Boolean);
+  if (waiting(t)) chips.push(asPart("card.waitsFor", chipEl(`Waits for ${numbered(waitsFor(t))}`, "", "It can start once each of these is done")));
   const next = continuedNext(t);
   if (next) {
     const doc = docName(next.handoff), was = next.from && typeof next.from.account === "string" && next.from.account ? next.from.account : "";
-    chips.push(chipEl("Continues in a new conversation", "", [`Its next start is a new conversation${next.mode === "switch" ? ` on another sign-in${was ? `, not ${was}` : ""}` : ""},`,
-      doc ? `given the handoff doc ${doc}.` : "given its last answer.", "Nothing starts until you press Start."].join(" ")));
+    chips.push(asPart("card.newConversation", chipEl("Continues in a new conversation", "", [`Its next start is a new conversation${next.mode === "switch" ? ` on another sign-in${was ? `, not ${was}` : ""}` : ""},`,
+      doc ? `given the handoff doc ${doc}.` : "given its last answer.", "Nothing starts until you press Start."].join(" "))));
   }
-  if (t.isolated) chips.push(chipEl("Worktree", "", `Its own branch ${t.branch}, in ${t.worktree}`));
-  if (t.place !== "terminal") chips.push(chipEl(placeWords(t), "", t.place === "held" ? "The command keeps this session running when its terminal or the editor closes" : `It opens as a conversation in ${panelName(t)}`));
-  if (t.attempt > 1) chips.push(chipEl(`Attempt ${t.attempt}`));
-  if (t.unread) chips.push(chipEl(`${t.unread} message${t.unread === 1 ? "" : "s"}`, "warn", "Left for this task and not read by it yet"));
-  if (t.permission === "bypass") chips.push(chipEl(permissionName(t.provider, "bypass"), "warn", "This task was set to skip the provider’s permission prompts"));
-  else if (t.permission) chips.push(chipEl(permissionName(t.provider, t.permission), "", permissionAbout(t.provider, t.permission) || "Its permission mode"));
+  if (t.isolated) chips.push(asPart("card.worktree", chipEl("Worktree", "", `Its own branch ${t.branch}, in ${t.worktree}`)));
+  if (t.goalMode) chips.push(chipEl("Goal", "", t.provider === "codex" ? "Starts with Codex’s native Goal mode active in Codex’s panel" : "Starts with /goal so Antigravity keeps working until the objective is complete"));
+  if (t.swarmMode) chips.push(chipEl("Swarm", "", "Starts with /swarm so Antigravity coordinates named workers and a verifier"));
+  if (t.place !== "terminal") chips.push(asPart("card.place", chipEl(placeWords(t), "", t.place === "held" ? "The command keeps this session running when its terminal or the editor closes" : `It opens as a conversation in ${panelName(t)}`)));
+  if (t.attempt > 1) chips.push(asPart("card.attempt", chipEl(`Attempt ${t.attempt}`)));
+  if (t.unread) chips.push(asPart("card.messages", chipEl(`${t.unread} message${t.unread === 1 ? "" : "s"}`, "warn", "Left for this task and not read by it yet")));
+  if (t.permission === "bypass") chips.push(keepChip(asPart("card.bypass", chipEl(permissionName(t.provider, "bypass"), "warn", "This task was set to skip the provider’s permission prompts"))));
+  else if (t.permission) chips.push(asPart("card.permission", chipEl(permissionName(t.provider, t.permission), "", permissionAbout(t.provider, t.permission) || "Its permission mode")));
   return chips;
 }
 function summaryOf(t) {
   const { main, stop } = cardActions(t, false), line = statusLine(t);
   // A session that asked has waited since it asked.
   return { t, id: t.id, status: columnOf(t), title: t.title, age: t.statusAt || t.updatedAt, live: renderLiveSet.has(t.id), line,
-    chips: cardChips(t).slice(0, 4), notes: noticeChips(t), kids: [], main, stop, more: moreButton(t) };
+    chips: capChips(cardChips(t).filter((c) => partOn(c.dataset.part)), partValue("card.chipsMost") ?? 4), notes: noticeChips(t), kids: [], main, stop, more: moreButton(t) };
 }
 
 function cardSection(key, h3, ...blocks) {
@@ -690,10 +731,10 @@ function cardSection(key, h3, ...blocks) {
 // The open cards are asked of the feed too, for their prompts, activity and checks.
 let activeVisibleCards = new Set(), watchedKey = "", detailCards = new Set(), detailKey = "";
 const cardShowsTerminal = (t) => isRunning(t) && t.held && !t.ticket;
-// A screen hidden in Controls is not asked for.
+// A screen hidden in Settings is not asked for.
 function noteVisibleCard(t) {
   if (!cardShowsTerminal(t)) cardTermFellBack.delete(t.id);
-  if (cardShowsTerminal(t) && cardPartMode("screen") !== "hidden" && !cardTermOn(t)) activeVisibleCards.add(t.id);
+  if (cardShowsTerminal(t) && partOn("open.screen") && !cardTermOn(t)) activeVisibleCards.add(t.id);
   detailCards.add(t.id);
 }
 function syncWatch() {
@@ -772,7 +813,8 @@ function deliveryWarning(t) {
 function deliveryView(t) {
   if (!delivering() || !t.isolated) return [];
   const out = [], d = t.delivery;
-  if (d) out.push(el("p", { className: d.ok ? "ln plain" : "ln warn", title: d.at ? stamp(d.at) : "" }, icon(d.ok ? "done" : "alert"), el("span", { textContent: d.text + (d.at ? ` · ${clock(d.at)}` : "") })));
+  // One that went can be left out. One that was refused is always said.
+  if (d) out.push(asPart(d.ok ? "open.delivery" : "", el("p", { className: d.ok ? "ln plain" : "ln warn", title: d.at ? stamp(d.at) : "" }, icon(d.ok ? "done" : "alert"), el("span", { textContent: d.text + (d.at ? ` · ${clock(d.at)}` : "") }))));
   if (t.deliveryWaits) out.push(el("p", { className: "muted", textContent: t.deliveryWaits }));
   return out;
 }
@@ -1043,7 +1085,7 @@ function terminalView(t) {
   // A live conversation in Antigravity's panel takes a line, sent by the window that opened it.
   if (agyLive(t) || codexLive(t) || grokLive(t)) return typeInView(t, true);
   if (!cardShowsTerminal(t)) return null;
-  const how = cardPartMode("screen");
+  const how = partValue("open.screen");
   if (how !== "hidden" && cardTermOn(t)) {
     const term = cardTermView(t);
     return how === "collapsed" ? withToggle(el("details", { className: "part-fold" }, el("summary", { textContent: "Terminal", title: "Expand or collapse the live interactive terminal for this running session." }), term), partsOpen, `screen:${t.id}`) : term;
@@ -1164,6 +1206,8 @@ function detailsView(t) {
     ["Task", `#${t.id}`], ["Opens in", t.provider || t.place !== "terminal" ? placeWords(t) : "A terminal, with the program you pick"],
     ["Works in", t.isolated ? `${t.worktree} on branch ${t.branch}` : "The project folder"],
     t.provider ? ["Agent", [providerLabel(t), t.model, t.effort && `${effortName(t.provider, t.effort)} effort`, t.ultracode && `Ultracode ${t.ultracode}`].filter(Boolean).join(" · ")] : null, startedAs,
+    t.agyOrchestrator && agyOrchSummary(t.agyOrchestrator) ? ["Orchestrator", agyOrchSummary(t.agyOrchestrator)] : null,
+    (t.goalMode || t.swarmMode) ? ["Modes", [t.goalMode && "Goal", t.swarmMode && "Swarm"].filter(Boolean).join(" · ")] : null,
     t.account ? ["Account", t.account] : moved ? ["Account", "This computer’s sign-in"] : null, moved ? ["Account usage", moved.text, moved.title] : null,
     t.permission ? ["Permissions", permissionName(t.provider, t.permission)] : null,
     // With a 0.17.0 command: who opened it, when a session did.
@@ -1210,20 +1254,20 @@ function card(t, opts = {}) {
   const node = el("div", { className: "card d", data: { task: t.id, status: column, provider: providerKey(t), ...(treeInfo?.rootId ? { treeRoot: treeInfo.rootId, ...(treeInfo.tone >= 0 ? { treeTone: String(treeInfo.tone) } : {}) } : {}) } },
     head, statusLineEl(statusLine(t), null));
   const { main, card, stop } = cardActions(t, true);
-  const acts = el("div", { className: "acts" }, ...main, ...card, el("span", { className: "sp" }), el("span", { className: "acts-end" }, moreButton(t, true), stop));
+  const acts = el("div", { className: "acts" }, ...main, stopInRow(t) ? stop : null, ...card, el("span", { className: "sp" }), el("span", { className: "acts-end" }, moreButton(t, true), stopInRow(t) ? null : stop));
   noteVisibleCard(t);
-  // Each part is shown, collapsed or hidden as Controls sets it for this board (cardPart, arrange.js).
-  const promptsSec = cardPart("prompts", cardSection("prompts", el("h3", { textContent: "Prompt" }), promptView(t)), t);
-  const turnsSec = cardPart("prompts", cardSection("turns", el("h3", { textContent: "Prompts and answers" }), turnsView(t)), t);
-  const activitySec = cardPart("activity", cardSection("activity", el("h3", { textContent: "Activity" }), sessionActivity(t), activityView(t)), t);
-  // Everyday leaves the timeline out (see boardControlVisible).
-  const timelineSec = boardControlVisible("timeline") ? cardPart("timeline", cardSection("timeline", null, timelineView(t)), t) : null;
-  const detailsSec = cardPart("details", cardSection("details", el("h3", { textContent: "Details" }), detailsView(t)), t);
+  // Each part is shown, collapsed or hidden as Settings sets it (cardPart, arrange.js).
+  const promptsSec = cardPart("open.prompt", cardSection("prompts", el("h3", { textContent: "Prompt" }), promptView(t)), t);
+  const turnsSec = cardPart("open.turns", cardSection("turns", el("h3", { textContent: "Prompts and answers" }), turnsView(t)), t);
+  const activitySec = cardPart("open.activity", cardSection("activity", el("h3", { textContent: "Activity" }), sessionActivity(t), activityView(t)), t);
+  const timelineSec = cardPart("open.timeline", cardSection("timeline", null, timelineView(t)), t);
+  const detailsSec = cardPart("open.details", cardSection("details", el("h3", { textContent: "Details" }), detailsView(t)), t);
   // Who did what under delegation (0.17.0), closed as Timeline is. No setting hides it.
   const delegationSec = cardSection("delegation", null, delegationLogView(t));
-  // What a reviewer weighs before Merge or Finish. The shared look can hide it, as the reference board's could.
-  const workSec = boardControl("reviewEvidence", cardPart("work", cardSection("work", el("h3", { textContent: "What changed" }), changesView(t)), t));
-  const checksSec = boardControl("reviewEvidence", cardPart("checks", cardSection("checks", el("h3", { textContent: "Checks" }), checksView(t)), t));
+  // What a reviewer weighs before Merge or Finish.
+  const workSec = cardPart("open.work", cardSection("work", el("h3", { textContent: "What changed" }), changesView(t)), t);
+  const checksSec = cardPart("open.checks", cardSection("checks", el("h3", { textContent: "Checks" }), checksView(t)), t);
+  const prSec = typeof BoardPr === "object" ? cardPart("open.pr", cardSection("pr", el("h3", { textContent: "Pull request" }), BoardPr.section(t)), t) : null;
   const reply = t.reply && !(isRunning(t) && t.attention === "asked") ? el("div", { className: "reply quote", textContent: `↩ ${t.reply}`, title: "The last thing it said" }) : null;
   // Wave 4 inline badges and sections (zero innerHTML; all gated by safe checks).
   const det = detailOf(t) || {};
@@ -1232,7 +1276,7 @@ function card(t, opts = {}) {
     ? BoardGoalBadge.parseGoalFact(goalData)
     : null;
   const goalNode = parsedGoal && typeof BoardGoalBadge === "object" && BoardGoalBadge.renderGoalBadge
-    ? cardPart("goal", cardSection("goal", el("h3", { textContent: "Goal" }), BoardGoalBadge.renderGoalBadge(parsedGoal, {
+    ? cardPart("open.goal", cardSection("goal", el("h3", { textContent: "Goal" }), BoardGoalBadge.renderGoalBadge(parsedGoal, {
       controls: true,
       onAction: (action) => send(action, { id: t.id, objective: parsedGoal.objective }),
     })), t)
@@ -1243,6 +1287,7 @@ function card(t, opts = {}) {
   const contextNode = typeof BoardCardBadges === "object" && BoardCardBadges.renderContextWarmth
     // The context budget is det.context_budget; det.context is only one when it has its shape.
     ? BoardCardBadges.renderContextWarmth(det.context_budget || (det.context && (typeof det.context.percent === "number" || det.context.tier) ? det.context : null), {
+      warmAt: partValue("open.contextWarm"), hotAt: partValue("open.contextHot"),
       onCarryOn: mayCarryOn(t) ? () => openCarryOn(renderTasksById.get(t.id) || t) : undefined,
     })
     : null;
@@ -1251,18 +1296,18 @@ function card(t, opts = {}) {
       const rendered = BoardCardBadges.renderActivityStrip(det.activity_strip, det.child_lanes, {
         onOpenTask: (kidId) => openCard(String(kidId)),
       });
-      return rendered ? cardPart("activityStrip", cardSection("activityStrip", el("h3", { textContent: "Activity strip" }), rendered), t) : null;
+      return rendered ? cardPart("open.activityStrip", cardSection("activityStrip", el("h3", { textContent: "Activity strip" }), rendered), t) : null;
     })()
     : null;
   node.append(acts, el("div", { className: "d-body" },
     goalNode,
     contextNode,
     cardSection("now", el("h3", { textContent: "Now" }), nowBlocks(t)),
-    cardPart("subtasks", cardSection("run", el("h3", { textContent: "Agents and subtasks" }), BoardAgents.section(t)), t),
+    cardPart("open.subtasks", cardSection("run", el("h3", { textContent: "Agents and subtasks" }), BoardAgents.section(t)), t),
     activityStripNode,
-    cardSection("reply", el("h3", { textContent: "Latest reply" }), partialNode, reply),
+    cardPart("open.reply", cardSection("reply", el("h3", { textContent: "Latest reply" }), partialNode, reply), t),
     cardSection("terminal", el("h3", { textContent: agyLive(t) || codexLive(t) || grokLive(t) ? panelName(t) : "Terminal" }), terminalView(t)),
-    workSec, checksSec, cardPart("todos", cardSection("todos", el("h3", {}, el("span", { textContent: "Its own list" }),
+    workSec, checksSec, prSec, cardPart("open.todos", cardSection("todos", el("h3", {}, el("span", { textContent: "Its own list" }),
       handing() && t.openTodos > 0 ? el("span", { className: "muted todo-open", textContent: `${t.openTodos} open`, title: "Left pending or in progress when its last turn ended" }) : null), todoView(t)), t),
     brief ? null : turnsSec, brief ? null : promptsSec, brief ? null : activitySec, brief ? null : timelineSec, brief ? null : delegationSec, brief ? null : detailsSec,
     brief && (turnsSec || promptsSec || activitySec || timelineSec || delegationSec || detailsSec) ? withToggle(el("details", { className: "more" },
@@ -1301,8 +1346,20 @@ function modelMenu(providerOf, input, effort, keepEffort = "", { keepFor = "", s
   const note = el("span", {}), asks = el("span", {}, " ", ask, " · ", askAll);
   const line = el("p", { className: "muted cmp-models", hidden: true }, note, asks);
   const firstModel = (choices, def) => (def ? choices.find(def.is) : choices.find((c) => c.default) || choices.find((c) => !c.hidden) || choices[0]);
+  const effortTip = effort.title;
   let other = false, sig = "", wanted = "", lastProvider = "", showing = "";
   function fillEfforts(provider, choices, value, drop, def) {
+    if (provider === "antigravity" && isAgyOrchestrator(value)) {
+      const was = effort.value;
+      refillSelect(effort, [["", "Configured below"]], { drop: true });
+      effort.value = "";
+      effort.disabled = true;
+      effort.title = AGY_ORCH_EFFORT_TIP;
+      if (was) effort.dispatchEvent(new Event("change"));
+      return;
+    }
+    effort.disabled = false;
+    effort.title = effortTip;
     const chosen = choices.find((c) => c.value === value) || (!value ? firstModel(choices, def) : null);
     // A model listed with no efforts takes none, when its agent lists them for its other models.
     const says = chosen && choices.some((c) => c.efforts?.length), all = agentRow(provider)?.efforts;
@@ -1372,9 +1429,9 @@ const draft = savedDrafts.draft || {};
 // is not, it starts on the board's last task, and follows it when a task is added elsewhere.
 let formOwn = BoardStart.own(savedDrafts.draft), startPick = null, startSig = "";
 let parentId = "";
-// "Show title bar in New task", a switch in Controls kept for the board as ui.title-field (bar.js).
-// Off by default so task naming stays with each provider's default title.
-const showTitleBox = () => boardPref("title-field", false) === true;
+// The title box above the prompt (Settings, new.title). Off by default so task naming stays with
+// each provider's default title.
+const showTitleBox = () => partOn("new.title");
 const titleLabel = el("label", { className: "vh", htmlFor: "task-title", textContent: "Task title", hidden: !showTitleBox() });
 const titleBox = el("input", { type: "text", id: "task-title", className: "cmp-title", placeholder: "Title (optional: the prompt’s first line is used)", maxLength: 200, value: draft.title || "", ariaLabel: "Task title", hidden: !showTitleBox() });
 // The title Load handoff put in the box, which counts as nobody's typing while it is unchanged.
@@ -1388,7 +1445,7 @@ const effortBox = choose("Effort", Object.entries(EFFORT_NAMES),
   "How hard the model thinks before answering. Higher effort gives deeper reasoning but takes longer and uses more quota.");
 const permissionBox = choose("Permissions", ANY_PERMISSIONS,
   "What the agent may do without asking, in that agent’s own words. Point at a choice to read what it does.");
-// The settings one agent starts on: yours from Controls, else its last task's (form-start.js).
+// The settings one agent starts on: yours from Settings, else its last task's (form-start.js).
 const providerStart = (provider) => {
   const s = BoardStart.forProvider(provider, { defaults: boardPref("defaults", null), last: boardPref("last." + provider, null), recent: boardPref("new-task", null) });
   const kept = boardPref("account." + provider, null);
@@ -1427,7 +1484,7 @@ const afterBox = el("input", { type: "text", className: "cmp-after", placeholder
   title: "Wait to start until these task numbers are marked Done (for example: 3, 5). Leave blank to start right away.", value: draft.after || "" });
 const checksBox = el("textarea", { rows: 2, className: "cmp-checks", placeholder: "Checks · one command a line, run in its folder", ariaLabel: "Checks", value: draft.checks || "",
   title: "Shell commands (one per line) run in the task’s folder before Finish accepts the work. They run under your own user account." });
-const orderRow = el("div", { className: "cmp-more", hidden: true }, field("", afterBox), field("", checksBox));
+const orderRow = el("div", { className: "cmp-more", hidden: true }, asPart("new.after", field("", afterBox)), asPart("new.checks", field("", checksBox)));
 // An on/off choice is a button whose own words say what is chosen (the idea of F100 in the original
 // app's list; written here for this board). It keeps `checked` and says "change", as the checkbox it
 // took the place of did, so the form sends the same.
@@ -1442,11 +1499,19 @@ function toggleButton(checked, onText, offText, title) {
 }
 const worktreeBox = toggleButton(!!draft.worktree, "Own worktree", "In the project’s folder",
   "Own worktree: creates an isolated Git branch and folder so this task won’t disturb your main workspace. In the project’s folder: edits your current workspace directly. Click to switch.");
+asPart("new.worktree", worktreeBox);
+const GOAL_TIP_CODEX = "Goal mode (Codex’s panel): activates Codex’s native Goal mode on the new thread so it keeps working toward the objective until done or paused. Opens in Codex’s panel.";
+const GOAL_TIP_AGY = "Goal mode (/goal): starts the prompt with /goal so Antigravity keeps working and verifying until the objective is complete. Can be combined with Swarm.";
+const SWARM_TIP_AGY = "Swarm mode (/swarm): starts the prompt with /swarm so Antigravity coordinates named workers and a verifier on a shared board. Can be combined with Goal.";
+const goalBox = toggleButton(!!draft.goalMode, "Goal: On", "Goal: Off", GOAL_TIP_CODEX);
+goalBox.hidden = true;
+const swarmBox = toggleButton(!!draft.swarmMode, "Swarm: On", "Swarm: Off", SWARM_TIP_AGY);
+swarmBox.hidden = true;
 // Claude's Ultracode for this task, shown for an agent and a model that have it. Adapted from the
 // original app's Ultracode switch (F230, media/board/form.js, r-spring/entomatical at 4ebfa50b,
 // GNU GPL v3); changed: a button that says which it is, Claude is told off as well as on, and
 // Claude's next task starts on it as on its other settings.
-const ultracodeBox = toggleButton(draft.ultracode === "on", "Ultracode on", "Ultracode off", `${ULTRACODE_TIP} Click to switch.`);
+const ultracodeBox = asPart("new.ultracode", toggleButton(draft.ultracode === "on", "Ultracode: On", "Ultracode: Off", `${ULTRACODE_TIP} Click to switch.`));
 ultracodeBox.hidden = true;
 const ultracodeSet = () => (ultracodeBox.hidden ? "" : ultracodeBox.checked ? "on" : "off");
 // With a 0.9.0 command and Own worktree: how often uncommitted work in the worktree is committed,
@@ -1458,7 +1523,8 @@ let deliverTouched = false, deliverKey = "";
 deliverBox.addEventListener("change", () => { deliverTouched = true; });
 const modelPicker = modelMenu(() => providerBox.value, modelBox, effortBox, "", { shown: () => !!boardUi.compose });
 const permissionPicker = permissionMenu(() => providerBox.value, () => placeBox.value, permissionBox);
-liveModelMenus.add(modelPicker).add(permissionPicker);
+const agyOrchPicker = agyOrchestratorMenu(() => providerBox.value, () => modelBox.value, draft.agyOrchestrator, () => { rememberDraft(); syncComposer(); });
+liveModelMenus.add(modelPicker).add(permissionPicker).add(agyOrchPicker);
 const MODEL_HINTS = { claude: ["fable", "opus", "sonnet", "haiku"], codex: [], grok: [], antigravity: [] };
 providerBox.value = PROVIDER_NAMES[draft.provider] ? draft.provider : "";
 setSelect(effortBox, draft.effort);
@@ -1481,13 +1547,13 @@ const [accountRoom, accountNote] = signInHintEls();
 const accountField = field("", accountBox, accountRoom, accountNote);
 // Start from: a handoff doc's text, or a done task named by its title and a command (F101, F226).
 // The editor shows the list and sends back only the words that go in. Nothing is added or started.
-const loadButton = boardControl("loadHandoff", button("Load handoff…", () => send("loadHandoff"),
-  "Pick a handoff doc from docs/handoffs/ and put its text in the prompt box. Nothing starts."));
-const previousButton = boardControl("previousTask", button("Previous task…", () => askPreviousTask(), "Name a done task by its title. You can also type @task followed by a space."));
+const loadButton = button("Load handoff…", () => send("loadHandoff"),
+  "Pick a handoff doc from docs/handoffs/ and put its text in the prompt box. Nothing starts.");
+const previousButton = button("Previous task…", () => askPreviousTask(), "Name a done task by its title. You can also type @task followed by a space.");
 // F72 / F116: a plan from .entomatica/plans, previewed with its variables before you approve and
 // queue it (plan-setup.js), with a 0.22.0 command. Nothing runs until you press Run there.
 const planButton = button("Run a plan…", () => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.open) BoardPlanSetup.open(); },
-  "Pick a plan, fill in its variables and preview its tasks. Nothing is queued until you approve and press Run.");
+  "Pick one of the project’s plans, choose its agent and settings, and add its tasks to Queued. Nothing is started.");
 const plansShown = () => commandAtLeast("0.22.0") && typeof BoardPlanSetup === "object" && !!BoardPlanSetup.open;
 const startFrom = el("div", { className: "cmp-tpl cmp-from", hidden: true }, el("span", { textContent: "Start from" }), loadButton, previousButton, planButton);
 // Dictate: what you say goes in a box where its caret was, written by a speech program the editor
@@ -1573,16 +1639,17 @@ function dropDictation(target) {
   dictating = null;
   send("dictateCancel");
 }
-const promptDictate = dictateButton("prompt", "");
+const promptDictate = asPart("new.dictate", dictateButton("prompt", ""));
 
 // Attach: the editor's file dialog, and one line for each file picked (the file half of F127 in the
 // original app's list; written here for this board). Nothing is copied, and no image is pasted.
 const attachButton = button("Attach…", () => send("attach"), "Pick files. Each file’s path goes in the prompt on a line of its own, for the session to open. Nothing is copied.", "", "file");
+asPart("new.attach", attachButton);
 // F127: an image or file pasted into the prompt box (with no text beside it on the clipboard) is
 // sent to the editor, which keeps it under .entomatica/attachments and sends its path back, to go
 // in at the caret (attachPasted). Over 20 MB is not sent. Text pastes stay ordinary pastes.
 if (typeof BoardDrafts === "object" && BoardDrafts.wirePasteAttachment) {
-  BoardDrafts.wirePasteAttachment(promptBox, { target: "new", send });
+  BoardDrafts.wirePasteAttachment(promptBox, { target: "new", send, wanted: () => partOn("new.pasteFiles") });
 }
 // The paths the editor wrote for a paste, each on its own line at the box's caret.
 function attachPasted(target, paths) {
@@ -1615,7 +1682,8 @@ const peerCopy = button("Copy sidebar draft", () => { if (peerSync) peerSync.req
 const peerNote = el("span", { className: "muted", role: "status" });
 const peerRow = el("div", { className: "cmp-tpl cmp-peer", hidden: true }, peerCopy, peerNote);
 const composerDraft = () => ({ title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value,
-  ultracode: ultracodeBox.checked ? "on" : "off", place: placeBox.value, account: accountBox.value, after: afterBox.value, checks: checksBox.value, parentId, worktree: worktreeBox.checked, own: formOwn });
+  ultracode: ultracodeBox.checked ? "on" : "off", place: placeBox.value, account: accountBox.value, after: afterBox.value, checks: checksBox.value, parentId, worktree: worktreeBox.checked,
+  goalMode: goalBox.checked, swarmMode: swarmBox.checked, agyOrchestrator: agyOrchPicker.value() || null, own: formOwn });
 const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftSync ? BoardDrafts.createPeerDraftSync({
   send,
   // Idle: no prompt being written, refined or dictated into the box.
@@ -1630,7 +1698,9 @@ const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftS
     modelBox.value = d.model; setSelect(effortBox, d.effort);
     setSelect(permissionBox, d.permission);
     draft.place = d.place; draft.account = d.account; placeBox.value = d.place; accountBox.value = d.account;
-    afterBox.value = d.after; checksBox.value = d.checks; worktreeBox.checked = d.worktree; ultracodeBox.checked = d.ultracode === "on";
+    afterBox.value = d.after; checksBox.value = d.checks; worktreeBox.checked = d.worktree;
+    goalBox.checked = d.goalMode === true; swarmBox.checked = d.swarmMode === true; ultracodeBox.checked = d.ultracode === "on";
+    agyOrchPicker.set(d.agyOrchestrator || null);
     parentId = d.parentId && renderTasksById.has(d.parentId) ? d.parentId : "";
     // The places and sign-ins are offered again for its agent before its own are chosen.
     composerSig = ""; composerFor = null; formOwn = true; startPick = null;
@@ -1656,14 +1726,14 @@ function promptTip(p) {
 }
 function syncPromptRow() {
   const shown = handing() && Array.isArray(state.prompts), on = shown ? state.prompts.filter((p) => p.enabled) : [];
-  const manage = shown && state.prompts.length > 0 && boardControlVisible("promptManage");
-  const key = JSON.stringify([shown, on.map((p) => [p.id, p.name, promptTip(p)]), manage]);
+  const manage = shown && state.prompts.length > 0 && partOn("new.managePrompts"), save = shown && partOn("new.savePrompt");
+  const key = JSON.stringify([shown, on.map((p) => [p.id, p.name, promptTip(p)]), manage, save]);
   if (key !== promptRowKey) {
     promptRowKey = key;
-    promptRow.hidden = !shown;
+    promptRow.hidden = !on.length && !manage && !save;
     promptRow.replaceChildren(...(shown ? [el("span", { textContent: "Prompts" }), ...on.map((p) => button(p.name, () => requestPrompt(p), promptTip(p))),
-      button("Save as prompt…", () => send("promptSave", { text: promptBox.value }),
-        "Save the words in the prompt box as a prompt with a button of its own. Write {{subject}} where the subject goes: the words in the box when you press its button."),
+      save ? button("Save as prompt…", () => send("promptSave", { text: promptBox.value }),
+        "Save the words in the prompt box as a prompt with a button of its own. Write {{subject}} where the subject goes: the words in the box when you press its button.") : "",
       manage ? button("Manage…", () => send("promptManage"), "Switch saved prompts on or off, or delete one. You confirm a delete first.") : "", promptUndo] : []));
   }
   paintPromptNote();
@@ -1746,15 +1816,16 @@ const taskForm = el("section", { className: "form cmp" }, subtaskOf, recipeBarSl
   noAgentNote,
   el("strong", { className: "ea-label", textContent: "Run with" }),
   el("div", { className: "cmp-grid" }, field("", providerBox), field("", modelPicker.pick, modelBox, modelList), field("", effortBox), field("", permissionBox, permissionPicker.note), field("", placeBox, codexPlaceNote, grokPlaceNote), accountField),
+  agyOrchPicker.el,
   modelPicker.line,
   orderRow,
-  el("div", { className: "cmp-opts" }, worktreeBox, ultracodeBox, deliverField),
+  el("div", { className: "cmp-opts" }, worktreeBox, goalBox, swarmBox, ultracodeBox, deliverField),
   eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
 // Only what you do yourself to what the form keeps makes it this view's own: the page's own changes
 // to it say nothing. The switches say so with their click, since their change is the page's.
-const OWN_BOXES = new Set([titleBox, promptBox, providerBox, modelBox, modelPicker.pick, effortBox, permissionBox, placeBox, accountBox, afterBox, checksBox]);
+const OWN_BOXES = new Set([titleBox, promptBox, providerBox, modelBox, modelPicker.pick, effortBox, permissionBox, placeBox, accountBox, afterBox, checksBox, ...agyOrchPicker.boxes]);
 for (const type of ["input", "change"]) taskForm.addEventListener(type, (e) => { if (e.isTrusted && OWN_BOXES.has(e.target)) markFormOwn(); }, true);
-for (const box of [worktreeBox, ultracodeBox]) box.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
+for (const toggle of [worktreeBox, goalBox, swarmBox, ultracodeBox]) toggle.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
 const closeComposerBtn = iconButton("Close", "x", () => closeComposer());
 closeComposerBtn.title = "Close the New task form. Your unfinished draft stays saved.";
 const composerBox = el("div", { className: "cmp-wrap" },
@@ -1794,6 +1865,7 @@ function applyRecipeToComposer(r) {
 function rememberDraft() {
   vscode.setState({ ...(vscode.getState?.() || {}), draft: { title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value,
     effort: effortBox.value, permission: permissionBox.value, ultracode: ultracodeBox.checked ? "on" : "off", place: placeBox.value, account: accountBox.value, worktree: worktreeBox.checked,
+    goalMode: goalBox.checked, swarmMode: swarmBox.checked, agyOrchestrator: agyOrchPicker.value() || null,
     after: afterBox.value, checks: checksBox.value, own: formOwn } });
   // Whether this view has a draft another view could copy changed, perhaps (F229).
   if (peerSync) peerSync.syncOffer();
@@ -1820,10 +1892,13 @@ function startWhereLeft() {
 function startOn(provider, start = providerStart(provider)) {
   startPick = { provider, account: start.account };
   modelPicker.agentPicked(start);
+  agyOrchPicker.set(provider === "antigravity" ? start.agyOrchestrator : null);
   setSelect(permissionBox, start.permission); permissionPicker.agentPicked();
   ultracodeBox.checked = start.ultracode === "on";
   placeBox.value = start.place; draft.place = start.place;
   accountBox.value = ""; draft.account = start.account;
+  if (provider !== "codex" && provider !== "antigravity") goalBox.checked = false;
+  if (provider !== "antigravity") swarmBox.checked = false;
   composerSig = ""; composerFor = null;
 }
 function markFormOwn() {
@@ -1876,6 +1951,14 @@ function syncComposer() {
   paintSignInHints(provider, accountBox.value, accountRoom, accountNote, accountSwap);
   for (const box of [modelBox, effortBox, permissionBox, accountBox]) box.closest(".fld").hidden = !provider;
   // A window's Codex has one sign-in, so a task in Codex's panel takes no other: none is offered.
+  const codexGoalOk = provider === "codex" && codexPanels();
+  const agyOn = provider === "antigravity";
+  goalBox.hidden = !(codexGoalOk || agyOn);
+  goalBox.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
+  if (goalBox.hidden && goalBox.checked) goalBox.checked = false;
+  if (codexGoalOk && goalBox.checked && placeBox.value !== "panel") { placeBox.value = "panel"; draft.place = "panel"; }
+  swarmBox.hidden = !agyOn;
+  if (swarmBox.hidden && swarmBox.checked) swarmBox.checked = false;
   if (provider === "codex" && placeBox.value === "panel" && codexPanels()) {
     accountBox.closest(".fld").hidden = true;
     if (accountBox.value) { accountBox.value = ""; draft.account = ""; accountSwap = ""; }
@@ -1892,6 +1975,8 @@ function syncComposer() {
   const showTitle = showTitleBox();
   titleLabel.hidden = !showTitle;
   titleBox.hidden = !showTitle;
+  const rows = partValue("new.promptRows") || 4;
+  if (promptBox.rows !== rows) promptBox.rows = rows;
   const hasText = !!(promptBox.value.trim() || (showTitle && titleBox.value.trim()));
   taskForm.classList.toggle("has-text", hasText);
   paintAlike();
@@ -1918,16 +2003,16 @@ function syncComposer() {
         ? "Left empty, the prompt’s first line stands in and the provider keeps its default IDE tab title. A title you type stays."
         : "Optional title for this card. Leave blank to use the first line of your prompt.";
   }
-  // The shared look may hide a control by name or by its Everyday preset, so this is asked each time.
-  for (const node of [loadButton, previousButton]) node.hidden = !boardControlVisible(node.dataset.boardControl);
-  planButton.hidden = !plansShown();
-  startFrom.hidden = (!handing() || (loadButton.hidden && previousButton.hidden)) && planButton.hidden;
-  if (!handing()) { loadButton.hidden = true; previousButton.hidden = true; }
+  loadButton.hidden = !handing() || !partOn("new.loadHandoff");
+  previousButton.hidden = !handing() || !partOn("new.previousTask");
+  planButton.hidden = !plansShown() || !partOn("new.runPlan");
+  startFrom.hidden = loadButton.hidden && previousButton.hidden && planButton.hidden;
   syncPromptRow();
   noAgentNote.hidden = !!provider || !promptBox.value.trim();
   const ordering = finishing();
   orderRow.hidden = !ordering;
-  const after = ordering ? pageTaskList(afterBox.value) : [], checks = ordering ? pageCheckList(checksBox.value) : [];
+  // A box left out in Settings sends nothing, whatever a draft still holds for it.
+  const after = ordering ? pageTaskList(orderText("after")) : [], checks = ordering ? pageCheckList(orderText("checks")) : [];
   const reason = !snapshotReady ? "Loading board…" : !hasText ? "Write a task first" : !after ? "After takes task numbers, such as 3, 5" : !checks ? "At most 20 checks, each one line" : "";
   taskButton.disabled = !!reason; taskButton.title = reason || "Adds this task and starts it right away in the chosen place (Ctrl+Enter). If all slots are full or it waits on another task, it stays in Queued.";
   queueButton.disabled = !!reason; queueButton.title = reason || "Adds this task to Queued without starting it, so you can review, edit, or start it later.";
@@ -1936,8 +2021,14 @@ function syncComposer() {
   const holds = (after || []).filter((n) => { const k = renderTasksById.get(String(n)); return k && k.state !== "done"; });
   const action = holds.length ? `Will queue · it waits for ${numbered(holds)}`
     : freeSlot() ? "Add task starts immediately · Queue task leaves it queued" : `Will queue · ${state.occupied} of ${state.limit} slots in use`;
-  const settings = [provider ? PROVIDER_NAMES[provider] : "No agent: you pick a program when it starts", provider && modelBox.value.trim(), provider && effortBox.value && `${word(effortBox)} effort`,
-    ultracodeSet() === "on" && "Ultracode", provider && permissionBox.value && word(permissionBox), word(placeBox), provider && accountBox.value, worktreeBox.checked && "Own worktree",
+  const orchChosen = agyOrchPicker.value();
+  const settings = [provider ? PROVIDER_NAMES[provider] : "No agent: you pick a program when it starts", provider && modelBox.value.trim(),
+    provider && !effortBox.disabled && effortBox.value && `${word(effortBox)} effort`,
+    orchChosen && agyOrchSummary(orchChosen),
+    !goalBox.hidden && goalBox.checked && "Goal",
+    !swarmBox.hidden && swarmBox.checked && "Swarm",
+    ultracodeSet() === "on" && "Ultracode",
+    provider && permissionBox.value && word(permissionBox), word(placeBox), provider && accountBox.value, worktreeBox.checked && "Own worktree",
     delivers && deliverBox.value !== "0" && `Auto-syncs to main ${word(deliverBox).toLowerCase()}`,
     parent && `Subtask of ${parent.title}`,
     after?.length && `After ${numbered(after)}`, checks?.length && plural(checks.length, "check")].filter(Boolean).join(" · ");
@@ -1947,6 +2038,7 @@ function syncComposer() {
     eaRun.replaceChildren(el("strong", { textContent: action }), el("div", { textContent: settings, className: permissionBox.value === "bypass" ? "warn" : "muted" }));
   }
 }
+const orderText = (which) => (partOn("new." + which) ? (which === "after" ? afterBox : checksBox).value.trim() : "");
 function submitTask(startNow = true) {
   const start = startNow !== false;
   const prompt = promptBox.value.trim(), provider = providerBox.value;
@@ -1956,25 +2048,31 @@ function submitTask(startNow = true) {
   const title = (typed || first).replace(/\s+/g, " ").slice(0, 120).trim();
   if (!title) { promptBox.focus(); return; }
   // What it waits for and its checks go only to a command that has them, and only when given.
-  const order = finishing() ? { after: afterBox.value.trim() || undefined, checks: checksBox.value.trim() || undefined } : {};
+  const order = finishing() ? { after: orderText("after") || undefined, checks: orderText("checks") || undefined } : {};
   // A title nobody typed is said to be one: with a 0.7.0 command the provider keeps its default
   // title (and Claude Code's title updates the card). No helper model call is spawned.
   // A Long Horizon test case at the end of the prompt goes with its labels (horizon.js). The editor
   // checks them again against the prompt itself, and keeps a record only with the setting on.
   const longHorizon = provider && typeof activeHorizonAttachment === "function" ? activeHorizonAttachment(prompt) : undefined;
-  const ultracode = ultracodeSet();
-  send("add", { title, untitled, prompt: provider ? prompt : "", provider, model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "", permission: provider ? permissionBox.value : "",
+  const agyOrchestrator = agyOrchPicker.value(), ultracode = ultracodeSet();
+  const goalMode = !goalBox.hidden && goalBox.checked;
+  const swarmMode = !swarmBox.hidden && swarmBox.checked;
+  const effortVal = provider && !effortBox.disabled ? effortBox.value : "";
+  send("add", { title, untitled, prompt: provider ? prompt : "", provider, model: provider ? modelBox.value.trim() : "", effort: effortVal, permission: provider ? permissionBox.value : "",
     ultracode, place: placeBox.value, account: provider ? accountBox.value : "", worktree: worktreeBox.checked, start, parent: parentId ? Number(parentId) : undefined, ...order,
+    ...(goalMode ? { goalMode: true } : {}), ...(swarmMode ? { swarmMode: true } : {}), ...(agyOrchestrator ? { agyOrchestrator } : {}),
     // Its own delivery setting; the editor changes it after the add only when it differs from what the command gave.
     deliver: worktreeBox.checked && delivering() ? Number(deliverBox.value) : undefined, ...(longHorizon ? { longHorizon } : {}) });
   // Where the next task starts, in every view and window of this board (form-start.js): on this
   // agent, and each agent on what its own last task used.
-  const used = BoardStart.of({ provider, account: provider ? accountBox.value : "", model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "",
-    permission: provider ? permissionBox.value : "", ultracode, place: placeBox.value, worktree: worktreeBox.checked, start });
+  const used = BoardStart.of({ provider, account: provider ? accountBox.value : "", model: provider ? modelBox.value.trim() : "", effort: effortVal,
+    permission: provider ? permissionBox.value : "", ultracode, place: placeBox.value, worktree: worktreeBox.checked, start,
+    ...(agyOrchestrator ? { agyOrchestrator } : {}) });
   saveBoardPref("new-task", used);
-  if (provider) saveBoardPref("last." + provider, { account: used.account, model: used.model, effort: used.effort, permission: used.permission, ultracode: used.ultracode, place: used.place });
+  if (provider) saveBoardPref("last." + provider, { account: used.account, model: used.model, effort: used.effort, permission: used.permission, ultracode: used.ultracode, place: used.place, ...(used.agyOrchestrator ? { agyOrchestrator: used.agyOrchestrator } : {}) });
   formOwn = false; startSig = "";
   titleBox.value = ""; promptBox.value = ""; parentId = ""; afterBox.value = ""; checksBox.value = ""; filledTitle = ""; deliverTouched = false;
+  goalBox.checked = false; swarmBox.checked = false;
   // A refinement of the draft goes with it (refine.js).
   if (typeof dropRefinement === "function") dropRefinement();
   // So does its Long Horizon test case (horizon.js).
@@ -1989,7 +2087,13 @@ for (const box of [titleBox, promptBox, modelBox, afterBox, checksBox]) box.addE
 accountBox.addEventListener("change", () => { accountSwap = ""; startPick = null; draft.account = accountBox.value; if (usageOn() && providerBox.value) saveBoardPref("account." + providerBox.value, accountBox.value); });
 // Switching agents brings that agent's own settings.
 providerBox.addEventListener("change", () => startOn(providerBox.value));
-for (const box of [providerBox, effortBox, permissionBox, placeBox, accountBox, worktreeBox, ultracodeBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
+goalBox.addEventListener("change", () => {
+  if (goalBox.checked && providerBox.value === "codex" && codexPanels()) { placeBox.value = "panel"; draft.place = "panel"; }
+});
+placeBox.addEventListener("change", () => {
+  if (providerBox.value === "codex" && placeBox.value !== "panel" && goalBox.checked) goalBox.checked = false;
+});
+for (const box of [providerBox, effortBox, permissionBox, placeBox, accountBox, worktreeBox, goalBox, swarmBox, ultracodeBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
 taskForm.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !taskButton.disabled) { e.preventDefault(); submitTask(true); } });
 
 // Text the editor sends for the prompt box: a handoff doc's prompt (Load handoff), or the line that
@@ -2051,7 +2155,7 @@ function previousTaskAnswer(requestId, text) {
 }
 // Typing "@task " opens the same list. The two words are replaced by what is picked, or stay.
 promptBox.addEventListener("input", (e) => {
-  if (!handing() || !boardControlVisible("previousTask") || e.inputType !== "insertText" || e.data !== " ") return;
+  if (!handing() || !partOn("new.mention") || e.inputType !== "insertText" || e.data !== " ") return;
   const end = promptBox.selectionEnd, before = promptBox.value.slice(0, end);
   if (/(?:^|\s)@task $/i.test(before)) askPreviousTask([end - "@task ".length, end]);
 });
@@ -2147,9 +2251,27 @@ function openTaskEditor(t) {
     const asItWas = provider.value === t.provider && model.value.trim() === t.model;
     ultracodeField.hidden = !takesUltracode(provider.value, model.value.trim()) && !(asItWas && t.ultracode);
   } };
-  liveModelMenus.add(menu).add(allowed).add(ultracodeShown);
-  menu.sync(); allowed.sync(); ultracodeShown.sync();
-  model.addEventListener("input", () => ultracodeShown.sync());
+  const editOrch = agyOrchestratorMenu(() => provider.value, () => model.value, t.agyOrchestrator);
+  liveModelMenus.add(menu).add(allowed).add(editOrch).add(ultracodeShown);
+  menu.sync(); allowed.sync(); editOrch.sync(); ultracodeShown.sync();
+  const editGoal = toggleButton(!!t.goalMode, "Goal: On", "Goal: Off", GOAL_TIP_CODEX);
+  const editSwarm = toggleButton(!!t.swarmMode, "Swarm: On", "Swarm: Off", SWARM_TIP_AGY);
+  const editModes = el("div", { className: "cmp-opts" }, editGoal, editSwarm);
+  const syncEditModes = () => {
+    const p = provider.value, codexGoalOk = p === "codex" && codexPanels(), agyOn = p === "antigravity";
+    editGoal.hidden = !(codexGoalOk || agyOn);
+    editGoal.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
+    if (editGoal.hidden) editGoal.checked = false;
+    if (codexGoalOk && editGoal.checked && place.value !== "panel") place.value = "panel";
+    editSwarm.hidden = !agyOn;
+    if (editSwarm.hidden) editSwarm.checked = false;
+    editModes.hidden = editGoal.hidden && editSwarm.hidden;
+    editOrch.sync();
+  };
+  model.addEventListener("input", () => { editOrch.sync(); ultracodeShown.sync(); });
+  editGoal.addEventListener("change", () => {
+    if (editGoal.checked && provider.value === "codex" && codexPanels()) { place.value = "panel"; paintSignIn(); }
+  });
   // No account is offered for a task in Codex's panel (0.15.0): it runs on this window's own.
   const signInField = field("Account", account, accountRoomHere, accountNoteHere);
   const paintSignIn = () => { signInField.hidden = provider.value === "codex" && place.value === "panel" && codexPanels(); };
@@ -2164,13 +2286,17 @@ function openTaskEditor(t) {
     // Back on the agent it had: its own settings again. Another one starts on that agent's.
     const s = provider.value === t.provider ? t : providerStart(provider.value);
     menu.agentPicked(s); setSelect(permission, s.permission);
+    editOrch.set(provider.value === "antigravity" ? s.agyOrchestrator : null);
     ultracode.value = s.ultracode; ultracodeShown.sync();
     paintAccount(true);
     if ([...account.options].some((o) => o.value === s.account)) account.value = s.account;
-    paintAccount(false); placeChoices(); paintSignIn(); paintGrok(); allowed.agentPicked();
+    paintAccount(false); placeChoices(); syncEditModes(); paintSignIn(); paintGrok(); allowed.agentPicked();
   });
-  place.addEventListener("change", () => { paintSignIn(); paintGrok(); allowed.sync(); });
-  paintSignIn(); paintGrok();
+  place.addEventListener("change", () => {
+    if (provider.value === "codex" && place.value !== "panel" && editGoal.checked) editGoal.checked = false;
+    paintSignIn(); paintGrok(); allowed.sync();
+  });
+  syncEditModes(); paintSignIn(); paintGrok();
   // What it waits for, and its checks. Its checks are known once its card has been open, and they
   // are sent only when they were changed here, so that an edit of anything else leaves them alone.
   const ordering = finishing(), known = detailOf(t), had = Array.isArray(known?.checks) ? known.checks.filter((c) => typeof c === "string") : [];
@@ -2185,8 +2311,14 @@ function openTaskEditor(t) {
   const save = button("Save", () => {
     // A task in Codex's panel takes this window's one Codex sign-in, so it keeps none of its own.
     const inCodexPanel = provider.value === "codex" && place.value === "panel" && codexPanels();
-    const now = { title: title.value.trim(), prompt: prompt.value, provider: provider.value, model: model.value.trim(), effort: effort.value, permission: permission.value, ultracode: ultracodeField.hidden ? "" : ultracode.value, place: place.value, account: inCodexPanel ? "" : account.value };
+    const now = { title: title.value.trim(), prompt: prompt.value, provider: provider.value, model: model.value.trim(), effort: effort.disabled ? "" : effort.value, permission: permission.value, ultracode: ultracodeField.hidden ? "" : ultracode.value, place: place.value, account: inCodexPanel ? "" : account.value };
     const changes = Object.fromEntries(Object.entries(now).filter(([key, value]) => value !== t[key] && !(key === "title" && !value)));
+    const nextGoal = !editGoal.hidden && editGoal.checked;
+    const nextSwarm = !editSwarm.hidden && editSwarm.checked;
+    const nextOrch = editOrch.value() || null;
+    if (nextGoal !== !!t.goalMode) changes.goalMode = nextGoal;
+    if (nextSwarm !== !!t.swarmMode) changes.swarmMode = nextSwarm;
+    if (JSON.stringify(nextOrch) !== JSON.stringify(t.agyOrchestrator || null)) changes.agyOrchestrator = nextOrch;
     if (deliver && Number(deliver.value) !== t.deliver) changes.deliver = Number(deliver.value);
     if (ordering) {
       const waitFor = pageTaskList(after.value), commands = known && checksChanged ? pageCheckList(checks.value) : had;
@@ -2200,8 +2332,9 @@ function openTaskEditor(t) {
   dlg.append(el("div", { className: "row" }, el("h2", { textContent: `Edit #${t.id}` }), el("span", { className: "sp" }), button("Cancel", () => dlg.close(), "Close without saving changes.", "b-sec"), save),
     el("div", { className: "form" }, field("Title", title), field("Prompt", prompt),
       el("div", { className: "cmp-grid" }, field("Agent", provider), field("Model", menu.pick, model), field("Effort", effort), ultracodeField, field("Permissions", permission, allowed.note), field("Opens in", place, grokNote), signInField),
+      editOrch.el, editModes,
       menu.line, ordering ? field("After", after) : null, ordering ? field("Checks", checks) : null, deliver ? field("Sync to main", deliver) : null),
     problem);
-  dlg.addEventListener("close", () => { for (const live of [menu, allowed, ultracodeShown]) liveModelMenus.delete(live); dlg.remove(); }, { once: true });
+  dlg.addEventListener("close", () => { for (const live of [menu, allowed, editOrch, ultracodeShown]) liveModelMenus.delete(live); dlg.remove(); }, { once: true });
   openDialog(dlg); title.focus();
 }

@@ -216,6 +216,16 @@ impl<'a> Owner<'a> {
         });
     }
 
+    // Its panel has the conversation open again, and this attempt gives it nothing to say: it waits
+    // for the user. Whatever it already said of itself stands (Board::hooked).
+    fn reopened(&mut self) {
+        self.record(&Told {
+            reopened: true,
+            note: json!({ "event": "PanelState", "state": "idle", "panel": true }).to_string(),
+            ..Told::default()
+        });
+    }
+
     fn waiting(&mut self, method: &str) {
         let line = if method.contains("Approval") {
             "Waiting for your approval in Codex's panel"
@@ -865,6 +875,7 @@ pub fn run(db: &mut Board, id: u32, window: Option<u32>) -> Result<u8> {
             "conversation": text(&task.session),
             "permission": task.permission,
             "permission_note": mode(&task.permission),
+            "goal_mode": task.goal_mode,
             "window": window,
         }
     }));
@@ -1039,6 +1050,21 @@ fn begin(owner: &mut Owner, opening: &Opening, sent: &mut bool) -> std::result::
             Ok(result) => {
                 *sent = true;
                 owner.running(&result);
+                if task.goal_mode && task.session.is_empty() {
+                    let trimmed = prompt.trim();
+                    if !trimmed.is_empty() {
+                        let objective = if trimmed.chars().count() <= 4000 {
+                            trimmed.to_owned()
+                        } else {
+                            "Complete the entire task in the first user message, respecting all its constraints and completion criteria.".to_owned()
+                        };
+                        owner.ask(
+                            "thread/goal/set",
+                            json!({ "threadId": thread, "status": "active", "objective": objective }),
+                            "goal_set",
+                        );
+                    }
+                }
             }
             Err(Ok(why)) => {
                 owner.event(json!({ "hook_event_name": "Interrupt" }));
@@ -1047,7 +1073,12 @@ fn begin(owner: &mut Owner, opening: &Opening, sent: &mut bool) -> std::result::
             Err(Err(end)) => return Err(end),
         }
     }
+    let mut waits = opening.prompt.is_none() && !task.session.is_empty();
     loop {
+        if waits && owner.seen {
+            waits = false;
+            owner.reopened();
+        }
         if let Some(end) = owner.step(EVERY) {
             return Ok(end);
         }
@@ -1178,6 +1209,33 @@ mod tests {
         });
         assert_eq!(ended["state"], "review", "{ended}");
         assert_eq!(session, "");
+    }
+
+    #[test]
+    fn a_conversation_opened_again_waits_for_the_user_once_its_panel_has_it() {
+        attempt("", |db, claim, mut opening, to, far, heard| {
+            let (id, project) = (claim.id, db.project.clone());
+            db.set_session(id, "thread-1").unwrap();
+            opening.task = db.task(id).unwrap();
+            let playing = thread::spawn(move || {
+                let mut board = Board::open(&project).unwrap();
+                let mut told = |test: &dyn Fn(&Task) -> bool| {
+                    let until = Instant::now() + WAIT;
+                    while !test(&board.task(id).unwrap()) && Instant::now() < until {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    board.task(id).unwrap().attention
+                };
+                far.relay(json!({ "relay": { "ready": true } }));
+                let before = told(&|t| t.state == "running");
+                far.relay(json!({ "extension": { "method": "thread/resume", "thread": "thread-1" } }));
+                let after = told(&|t| !t.attention.is_empty());
+                let _ = far.tell.send(Heard::Window(None));
+                (before, after)
+            });
+            own(db, claim, &opening, to, heard).unwrap();
+            assert_eq!(playing.join().unwrap(), (String::new(), "idle".to_owned()));
+        });
     }
 
     #[test]

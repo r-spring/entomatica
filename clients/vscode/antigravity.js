@@ -192,7 +192,7 @@ function effortsFor(model, ids) {
 
 // The Orchestrator: a planner model and an executor model under one conversation.
 const ORCHESTRATOR_PLANNERS = ['gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5'];
-const ORCHESTRATOR_EXECUTORS = ['gemini-4-hydrogen', 'gemini-4-neon', 'claude-sonnet-5-5'];
+const ORCHESTRATOR_EXECUTORS = ['gemini-helium', 'gemini-4-hydrogen', 'gemini-4-neon', 'claude-sonnet-5-5'];
 const isOrchestrator = (model) => !!model && /^gemini-pro-orchestrator(?:-[a-z0-9-]+)?$/i.test(String(model).trim());
 function normalOrchestrator(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
@@ -209,13 +209,13 @@ function orchestratorVariants(model, raw, ids) {
   const groups = grouped(ids);
   const pick = (list) => (groups.length
     ? list.map((id) => groups.find((g) => g.id === id && g.efforts.length > 0)).filter(Boolean)
-    : list.map((id) => ({ id, efforts: id === 'gemini-4-neon' || id === 'gemini-4-hydrogen' ? ['low', 'medium', 'high', 'xhigh'] : ['low', 'medium', 'high'] })));
+    : list.map((id) => ({ id, efforts: id === 'gemini-4-neon' || id === 'gemini-helium' || id === 'gemini-4-hydrogen' ? ['low', 'medium', 'high', 'xhigh'] : ['low', 'medium', 'high'] })));
   const argon = groups.some((g) => g.id === 'gemini-4-argon' && g.efforts.length > 0);
   const planners = pick([...ORCHESTRATOR_PLANNERS, ...(argon ? ['gemini-4-argon'] : [])]), executors = pick(ORCHESTRATOR_EXECUTORS);
   const m = String(model).trim().toLowerCase();
   const defaultPlanner = m === 'gemini-pro-orchestrator-neon' ? 'gemini-4-neon' : m === 'gemini-pro-orchestrator' ? 'gemini-4-carbon'
     : m === 'gemini-pro-orchestrator-argon' && argon ? 'gemini-4-argon' : undefined;
-  const defaultExecutor = (executors.find((e) => e.id === 'gemini-4-hydrogen') || executors[0] || { id: 'gemini-4-hydrogen' }).id;
+  const defaultExecutor = (executors.find((e) => e.id === 'gemini-helium') || executors.find((e) => e.id === 'gemini-4-hydrogen') || executors[0] || { id: 'gemini-helium' }).id;
   const role = (name, base, effort, list) => {
     const entry = list.find((e) => e.id === base);
     if (!entry) throw new Error(`Unknown Orchestrator ${name} ${base}. Valid ${name}s: ${list.map((e) => e.id).join(', ') || 'none'}.`);
@@ -505,8 +505,9 @@ function create(host) {
   const selection = async (model, effort, orchestrator) => {
     const all = await configs(), ids = all.map((c) => c && c.modelId).filter(Boolean);
     if (model) {
-      const variants = isOrchestrator(model) ? orchestratorVariants(model, orchestrator, ids) : undefined;
-      if (!variants) { const m = resolveFrom(all, model, effort); return { requested: m, plan: m }; }
+      const orch = isOrchestrator(model);
+      const variants = orch ? orchestratorVariants(model, orchestrator, ids) : undefined;
+      if (!variants) { const m = resolveFrom(all, model, orch ? undefined : effort); return { requested: m, plan: m }; }
       const plan = resolveFrom(all, variants.planner || model);
       const ownEntry = all.some((c) => c && c.modelId === model && c.modelOrAlias && c.modelOrAlias.model);
       return { requested: ownEntry ? resolveFrom(all, model) : plan, plan, execution: variants.executor ? resolveFrom(all, variants.executor) : undefined };

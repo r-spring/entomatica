@@ -494,7 +494,7 @@ function paintHorizon() {
   if (lhInspectorDialog && lhInspectorDialog._toggleBtn) {
     lhInspectorDialog._toggleBtn.textContent = auto ? "Pause Capture" : "Enable Capture";
   }
-  horizonComposer.hidden = !on;
+  horizonComposer.hidden = !on || !partOn("horizon.composer");
   horizonComposer.disabled = !promptBox.value.trim();
   if (on) return;
   horizonRequest = undefined;

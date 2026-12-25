@@ -10,7 +10,7 @@
 // 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file). Changed: kept by
 // the board for every view and window rather than by the editor for the workspace; the place and
 // both switches come too; a draft you changed in this view is not overwritten; and each agent keeps
-// its own (Robert, 2026-12-25): what you set for it in Controls (the pref ui.defaults), else what
+// its own (Robert, 2026-12-25): what you set for it in Settings (the pref ui.defaults), else what
 // its last task used (ui.last.<agent>), else, for the permission, the most permissive it has.
 (function (root) {
   const PROVIDERS = ['claude', 'codex', 'grok', 'antigravity'];
@@ -25,10 +25,21 @@
   // The most permissive permission, which every agent has under a name of its own.
   const MOST_PERMISSIVE = 'bypass';
   const text = (value, most) => (typeof value === 'string' && value.length <= most && !/[\r\n]/.test(value) ? value.trim() : '');
+  function cleanOrch(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const out = {};
+    for (const k of ['planner', 'executor']) { const v = text(raw[k], 200); if (v) out[k] = v; }
+    for (const k of ['plannerEffort', 'executorEffort']) {
+      const v = typeof raw[k] === 'string' && EFFORT.test(raw[k]) ? raw[k].toLowerCase() : '';
+      if (v) out[k] = v;
+    }
+    return Object.keys(out).length ? out : null;
+  }
   // What the board kept, made safe to use. Null when it holds nothing usable.
   function take(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
     const provider = PROVIDERS.includes(value.provider) ? value.provider : '';
+    const agyOrchestrator = provider === 'antigravity' ? cleanOrch(value.agyOrchestrator) : null;
     return {
       provider,
       account: provider ? text(value.account, 200) : '',
@@ -40,13 +51,14 @@
       place: PLACES.includes(value.place) && (value.place !== 'panel' || PANELS.includes(provider)) ? value.place : 'terminal',
       worktree: value.worktree === true,
       start: value.start === true,
+      ...(agyOrchestrator ? { agyOrchestrator } : {}),
     };
   }
   // What a task added from the form leaves for the next one: the form's values, never its words.
   function of(form) {
     return take(form) || take({});
   }
-  // What you set for one agent in Controls: only the settings you set. A name left out follows the
+  // What you set for one agent in Settings: only the settings you set. A name left out follows the
   // last task. An account set to '' is this computer's own sign-in, so it counts as set.
   function setFor(defaults, provider) {
     const given = defaults && typeof defaults === 'object' && !Array.isArray(defaults) && Object.hasOwn(defaults, provider) ? defaults[provider] : null;
@@ -63,6 +75,7 @@
     const used = take(last && typeof last === 'object' ? { ...last, provider } : recent && recent.provider === provider ? recent : {}) || {};
     const out = { account: '', model: '', effort: '', permission: '', ultracode: '', place: 'terminal' };
     for (const key of SETTINGS) if (used[key]) out[key] = used[key];
+    if (provider === 'antigravity' && used.agyOrchestrator) out.agyOrchestrator = used.agyOrchestrator;
     Object.assign(out, setFor(defaults, provider));
     if (!out.permission) out.permission = MOST_PERMISSIVE;
     return out;

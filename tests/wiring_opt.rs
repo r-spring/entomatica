@@ -574,6 +574,9 @@ fn own_fails_closed_on_malformed_entomatica_task_and_user_only_gates() {
         &["limit", "3"][..],
         &["delete", "1"][..],
         &["resolve", "1"][..],
+        &["pref", "ui.limits.strict", "--value", "0"][..],
+        &["pref", "ui.codex.wsl", "--value", "1"][..],
+        &["pref", "ui.retention_days", "--value", "1"][..],
     ] {
         let stderr = err_with(&dir, args, &[("ENTOMATICA_TASK", Some("1"))]);
         assert!(stderr.contains("Only the user"), "{args:?} stderr: {stderr}");

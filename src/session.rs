@@ -767,7 +767,7 @@ pub fn run(db: &mut Board, chosen: Option<u32>, program: Program) -> Result<u8> 
     }
     // A session that tells the board nothing itself is followed in its program's own record.
     let follower = heard.map(|plan| plan.follow(&db.project, claim.id, claim.attempt));
-    let (code, end) = match ending::wait(db, &claim, &mut child, true) {
+    let (code, end) = match ending::wait(db, &claim, &mut child, true, |_| ()) {
         Ok(waited) => waited,
         Err(e) => bail!("Cannot confirm that the program stopped. Inspect task #{} before resolving it. {e}", claim.id),
     };

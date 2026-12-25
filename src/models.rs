@@ -802,6 +802,233 @@ pub fn sync(providers: &[&str], account: &str, now: i64) -> Result<Vec<(String, 
     Ok(went)
 }
 
+/// Whether `model` is an Antigravity Orchestrator preset id (`gemini-pro-orchestrator*`).
+pub fn is_antigravity_orchestrator(model: &str) -> bool {
+    let s = model.trim().to_ascii_lowercase();
+    s == "gemini-pro-orchestrator"
+        || s.strip_prefix("gemini-pro-orchestrator-")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+const AGY_ORCH_PLANNERS: [&str; 3] = ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5"];
+const AGY_ORCH_EXECUTORS: [&str; 4] = ["gemini-helium", "gemini-4-hydrogen", "gemini-4-neon", "claude-sonnet-5-5"];
+const AGY_ORCH_DEFAULT_EFFORT: &str = "high";
+
+fn agy_fallback_label(id: &str) -> &'static str {
+    match id {
+        "gemini-4-neon" => "Gemini Neon",
+        "gemini-4-carbon" => "Gemini Carbon",
+        "gemini-4-argon" => "Gemini Argon",
+        "gemini-helium" => "Gemini Helium",
+        "gemini-4-hydrogen" => "Gemini Hydrogen",
+        "claude-opus-5-5" => "Claude Opus 5.5",
+        "claude-sonnet-5-5" => "Claude Sonnet 5.5",
+        _ => "",
+    }
+}
+
+fn agy_fallback_efforts(id: &str) -> Vec<String> {
+    let list: &[&str] = match id {
+        "gemini-4-neon" | "gemini-helium" | "gemini-4-hydrogen" => &["low", "medium", "high", "xhigh"],
+        _ => &["low", "medium", "high"],
+    };
+    list.iter().map(|e| (*e).to_owned()).collect()
+}
+
+fn agy_orchestrator_default_planner(model: &str, has_argon: bool) -> Option<&'static str> {
+    match model.trim().to_ascii_lowercase().as_str() {
+        "gemini-pro-orchestrator-neon" => Some("gemini-4-neon"),
+        "gemini-pro-orchestrator" => Some("gemini-4-carbon"),
+        "gemini-pro-orchestrator-argon" if has_argon => Some("gemini-4-argon"),
+        _ => None,
+    }
+}
+
+/// Normalize and validate an Antigravity Orchestrator config object
+/// (`{ planner?, plannerEffort?, executor?, executorEffort? }`). Returns `None` when empty.
+pub fn normalize_agy_orchestrator(raw: &Value) -> Result<Option<Value>> {
+    let Some(obj) = raw.as_object() else {
+        bail!("Antigravity Orchestrator settings must be a JSON object");
+    };
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        ensure!(
+            matches!(k.as_str(), "planner" | "plannerEffort" | "executor" | "executorEffort"),
+            "Unknown Antigravity Orchestrator setting {k}"
+        );
+        if v.is_null() {
+            continue;
+        }
+        let Some(s) = v.as_str() else {
+            bail!("Antigravity Orchestrator setting {k} must be a string");
+        };
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        ensure!(
+            trimmed.len() <= 200 && !trimmed.chars().any(char::is_control),
+            "Invalid Antigravity Orchestrator setting {k}"
+        );
+        let value = if matches!(k.as_str(), "plannerEffort" | "executorEffort") {
+            let low = trimmed.to_ascii_lowercase();
+            ensure!(
+                EFFORTS.contains(&low.as_str()),
+                "Unknown Antigravity Orchestrator effort {trimmed}. Use one of: {}",
+                EFFORTS.join(", ")
+            );
+            low
+        } else {
+            trimmed.to_owned()
+        };
+        out.insert(k.clone(), Value::String(value));
+    }
+    Ok((!out.is_empty()).then_some(Value::Object(out)))
+}
+
+struct AgyOrchEntry {
+    id: String,
+    label: String,
+    efforts: Vec<String>,
+}
+
+fn agy_orchestrator_catalog(listed: Option<&Listed>) -> (Vec<AgyOrchEntry>, Vec<AgyOrchEntry>, BTreeMap<String, String>, String) {
+    let grouped: Vec<AgyOrchEntry> = listed
+        .map(|l| choices("antigravity", l))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|c| {
+            let id = c["value"].as_str()?.to_owned();
+            let label = c["label"].as_str().unwrap_or(&id).to_owned();
+            let efforts: Vec<String> = c["efforts"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default();
+            (!efforts.is_empty()).then_some(AgyOrchEntry { id, label, efforts })
+        })
+        .collect();
+    let pick = |ids: &[&str]| -> Vec<AgyOrchEntry> {
+        if grouped.is_empty() {
+            return ids
+                .iter()
+                .map(|id| AgyOrchEntry {
+                    id: (*id).to_owned(),
+                    label: {
+                        let fb = agy_fallback_label(id);
+                        if fb.is_empty() { (*id).to_owned() } else { fb.to_owned() }
+                    },
+                    efforts: agy_fallback_efforts(id),
+                })
+                .collect();
+        }
+        ids.iter()
+            .filter_map(|id| {
+                grouped.iter().find(|g| g.id == *id).map(|g| AgyOrchEntry {
+                    id: g.id.clone(),
+                    label: g.label.clone(),
+                    efforts: g.efforts.clone(),
+                })
+            })
+            .collect()
+    };
+    let has_argon = grouped.iter().any(|g| g.id == "gemini-4-argon");
+    let mut planner_ids: Vec<&str> = AGY_ORCH_PLANNERS.to_vec();
+    if has_argon {
+        planner_ids.push("gemini-4-argon");
+    }
+    let planners = pick(&planner_ids);
+    let executors = pick(&AGY_ORCH_EXECUTORS);
+    let mut default_planner_for = BTreeMap::new();
+    for orch in [
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-argon",
+    ] {
+        if let Some(def) = agy_orchestrator_default_planner(orch, has_argon) {
+            if planners.iter().any(|p| p.id == def) {
+                default_planner_for.insert(orch.to_owned(), def.to_owned());
+            }
+        }
+    }
+    let default_executor = executors
+        .iter()
+        .find(|e| e.id == "gemini-helium")
+        .or_else(|| executors.iter().find(|e| e.id == "gemini-4-hydrogen"))
+        .or_else(|| executors.first())
+        .map(|e| e.id.clone())
+        .unwrap_or_else(|| "gemini-helium".to_owned());
+    (planners, executors, default_planner_for, default_executor)
+}
+
+/// Planner and executor model/effort choices offered for Antigravity Orchestrator models.
+pub fn antigravity_orchestrator_options(listed: &Listed) -> Value {
+    let (planners, executors, default_planner_for, default_executor) = agy_orchestrator_catalog(Some(listed));
+    let pack = |list: Vec<AgyOrchEntry>| -> Vec<Value> {
+        list.into_iter()
+            .map(|e| json!({ "id": e.id, "label": e.label, "efforts": e.efforts }))
+            .collect()
+    };
+    json!({
+        "planners": pack(planners),
+        "executors": pack(executors),
+        "defaultPlannerFor": default_planner_for,
+        "defaultExecutor": default_executor,
+    })
+}
+
+/// The `--settings` JSON object (`{"orchestrator":{"planner":...,"executor":...}}`) for `agy`
+/// when an Antigravity Orchestrator task sets custom Planner/Executor models or efforts.
+pub fn antigravity_orchestrator_settings(model: &str, cfg: &Value, listed: Option<&Listed>) -> Result<Option<Value>> {
+    let Some(norm) = normalize_agy_orchestrator(cfg)? else {
+        return Ok(None);
+    };
+    ensure!(
+        is_antigravity_orchestrator(model),
+        "Orchestrator planner/executor settings apply only to Antigravity Orchestrator models"
+    );
+    let (planners, executors, default_planner_for, default_executor) = agy_orchestrator_catalog(listed);
+    let get = |key: &str| norm.get(key).and_then(Value::as_str);
+    let resolve_role = |role: &str, base: &str, effort: Option<&str>, list: &[AgyOrchEntry]| -> Result<String> {
+        let Some(entry) = list.iter().find(|e| e.id == base) else {
+            let valid: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
+            bail!("Unknown Orchestrator {role} {base}. Valid {role}s: {}", if valid.is_empty() { "none".to_owned() } else { valid.join(", ") });
+        };
+        let eff = effort.unwrap_or_else(|| {
+            if entry.efforts.iter().any(|e| e == AGY_ORCH_DEFAULT_EFFORT) {
+                AGY_ORCH_DEFAULT_EFFORT
+            } else {
+                entry.efforts.first().map(String::as_str).unwrap_or(AGY_ORCH_DEFAULT_EFFORT)
+            }
+        });
+        ensure!(
+            entry.efforts.iter().any(|e| e == eff),
+            "Unknown {role} effort {eff} for {base}. Valid levels: {}",
+            entry.efforts.join(", ")
+        );
+        let variant_id = format!("{base}-{eff}");
+        let label = listed
+            .and_then(|l| l.models.iter().find(|m| m.id == variant_id))
+            .map(|m| m.label.trim())
+            .filter(|l| !l.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(variant_id);
+        Ok(label)
+    };
+    let mut orch = serde_json::Map::new();
+    let model_low = model.trim().to_ascii_lowercase();
+    if get("planner").is_some() || get("plannerEffort").is_some() {
+        let base = get("planner")
+            .or_else(|| default_planner_for.get(&model_low).map(String::as_str))
+            .with_context(|| format!("Choose a Planner model for {model} before setting Planner effort"))?;
+        orch.insert("planner".to_owned(), Value::String(resolve_role("planner", base, get("plannerEffort"), &planners)?));
+    }
+    if get("executor").is_some() || get("executorEffort").is_some() {
+        let base = get("executor").unwrap_or(&default_executor);
+        orch.insert("executor".to_owned(), Value::String(resolve_role("executor", base, get("executorEffort"), &executors)?));
+    }
+    Ok((!orch.is_empty()).then(|| json!({ "orchestrator": Value::Object(orch) })))
+}
+
 /// What each provider listed when it was last asked, with what a menu offers for it.
 pub fn report(only: Option<&str>) -> Result<Value> {
     let all = kept()?;
@@ -816,7 +1043,7 @@ pub fn report(only: Option<&str>) -> Result<Value> {
                 .iter()
                 .map(|(word, name, about)| json!({ "value": word, "label": name, "about": about }))
                 .collect();
-            json!({
+            let mut row = json!({
                 "provider": provider,
                 "at": listed.at,
                 "account": listed.account,
@@ -827,7 +1054,11 @@ pub fn report(only: Option<&str>) -> Result<Value> {
                 "permissions": permissions,
                 "panel_takes_permission": provider::panel_takes_permission(provider),
                 "ultracode": provider::takes_ultracode(provider, &efforts),
-            })
+            });
+            if *provider == "antigravity" {
+                row["orchestrator"] = antigravity_orchestrator_options(&listed);
+            }
+            row
         })
         .collect();
     Ok(json!({ "providers": rows }))
@@ -1175,5 +1406,59 @@ mod tests {
         assert_eq!(all["claude"].models.len(), 2);
         assert_eq!(all["codex"].models.len(), 2);
         assert!(!all.contains_key("grok"));
+    }
+
+    #[test]
+    fn antigravity_orchestrator_catalog_and_settings_use_listed_models_and_efforts() {
+        let listed = Listed {
+            at: 1,
+            account: String::new(),
+            models: read_agy(
+                "gemini-4-neon-low\tGemini Neon (Low)\n\
+                 gemini-4-neon-medium\tGemini Neon (Medium)\n\
+                 gemini-4-neon-high\tGemini Neon (High)\n\
+                 gemini-4-neon-xhigh\tGemini Neon (XHigh)\n\
+                 gemini-4-carbon-high\tGemini Carbon (High)\n\
+                 gemini-helium-medium\tGemini Helium (Medium)\n\
+                 gemini-helium-high\tGemini Helium (High)\n\
+                 gemini-helium-xhigh\tGemini Helium (XHigh)\n\
+                 gemini-4-hydrogen-high\tGemini Hydrogen (High)\n\
+                 gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
+                 gemini-pro-orchestrator\tOrchestrator (Carbon)\n",
+            ),
+        };
+        assert!(is_antigravity_orchestrator("gemini-pro-orchestrator-neon"));
+        assert!(is_antigravity_orchestrator("gemini-pro-orchestrator"));
+        assert!(!is_antigravity_orchestrator("gemini-4-neon"));
+
+        let opts = antigravity_orchestrator_options(&listed);
+        assert_eq!(opts["defaultExecutor"], "gemini-helium");
+        assert_eq!(opts["defaultPlannerFor"]["gemini-pro-orchestrator-neon"], "gemini-4-neon");
+        assert_eq!(opts["defaultPlannerFor"]["gemini-pro-orchestrator"], "gemini-4-carbon");
+        assert_eq!(
+            opts["executors"][0]["efforts"],
+            json!(["medium", "high", "xhigh"])
+        );
+
+        let settings = antigravity_orchestrator_settings(
+            "gemini-pro-orchestrator-neon",
+            &json!({ "plannerEffort": "xhigh", "executorEffort": "medium" }),
+            Some(&listed),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            settings,
+            json!({ "orchestrator": { "planner": "Gemini Neon (XHigh)", "executor": "Gemini Helium (Medium)" } })
+        );
+
+        let err = antigravity_orchestrator_settings(
+            "gemini-pro-orchestrator",
+            &json!({ "plannerEffort": "xhigh" }),
+            Some(&listed),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Unknown planner effort xhigh"), "{err}");
     }
 }

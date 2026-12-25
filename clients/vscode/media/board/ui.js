@@ -117,6 +117,13 @@ function chipEl(textOrProps, kind, title) {
   if (chip.textContent === "Bypass") { chip.classList.add("bypass"); chip.prepend(icon("shield")); }
   return chip;
 }
+// At most so many marks, but always those that must be seen: Bypass, a usage limit, a Finish that
+// stopped, and who opened it.
+const keepChip = (chip) => { if (chip) chip.dataset.keep = "1"; return chip; };
+function capChips(chips, most) {
+  let room = most - chips.filter((c) => c.dataset.keep).length;
+  return chips.filter((c) => c.dataset.keep || room-- > 0);
+}
 const titledChips = (chips) => chips.map((c) => { if (!c.title) c.title = c.textContent; return c; });
 const countBadge = (n) => el("span", { className: "count", textContent: String(n) });
 function uiScale() {
@@ -149,6 +156,12 @@ function dress(b, kind, iconName) {
 }
 const iconButton = (label, iconName, onclick) => el("button", { type: "button", className: "b b-ghost b-ico", ariaLabel: label, title: label, onclick }, icon(iconName));
 const actionRow = (main, rest, stop, more) => el("div", { className: "acts" }, ...main, ...rest, el("span", { className: "sp" }), el("span", { className: "acts-end" }, stop, more));
+// Where a row of buttons has Stop. In Review it comes right after Finish, so that a card there reads
+// Peek, Open panel, Resume, Finish, Stop, all in one row (Robert, 2026-12-25). Elsewhere it is at the
+// row's end, away from the others.
+const stopInRow = (t) => columnOf(t) === "review";
+// The one button a table row or a folded subtask has room for: the highlighted one.
+const leadButton = (main) => main.find((b) => b.classList.contains("b-pri")) || main[0];
 
 function newTaskBtn(kind = "b-pri") {
   const b = dress(button("New task", () => openComposer(), "Open the New task form to create and start (or queue) a task (shortcut: N)."), kind);
@@ -287,7 +300,7 @@ function summaryTile(m, { tree = null } = {}) {
     // A delivery to the project folder that was refused says so on the tile (card.js).
     deliveryWarning(m.t),
     el("div", { className: "t-m" }, treeRootBadge(tree), agentTag(m.t, "short"), ...titledChips(m.chips)),
-    actionRow(eaCardButtons(m), [], m.stop, m.more));
+    actionRow(eaCardButtons(m), [], stopInRow(m.t) ? null : m.stop, m.more));
   return applyTreeAttrs(tile, tree);
 }
 function summaryRow(m, { narrow = false, kid = false, tree = null } = {}) {
@@ -306,11 +319,11 @@ function summaryCells(m, { kid = false, tree = null } = {}) {
   const isKid = kid || (tree?.depth > 0);
   const tr = summaryRoot("tr", isKid ? "r kid" : "r", m,
     el("td", { className: "c-st" }, statusPill(m.status)),
-    el("td", { className: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, summaryTitle(m), eaPeekButton(m, true), treeRootBadge(tree), ...(isKid ? [] : titledChips(m.chips.slice(0, 2)))), BoardAgents.strip(m.t)),
+    el("td", { className: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, summaryTitle(m), eaPeekButton(m, true), treeRootBadge(tree), ...(isKid ? [] : titledChips(capChips(m.chips, 2)))), BoardAgents.strip(m.t)),
     el("td", { className: "c-agent" }, isKid ? null : agentTag(m.t, "short")),
     el("td", { className: "c-now" }, summaryLine(m, true)),
     el("td", { className: "c-age" }, ageSpan(m.age, "short")),
-    el("td", { className: "c-act" }, isKid ? m.stop : actionRow(m.main.slice(0, 1), [], m.stop, m.more)));
+    el("td", { className: "c-act" }, isKid ? m.stop : actionRow([leadButton(m.main)], [], m.stop, m.more)));
   return applyTreeAttrs(tr, tree);
 }
 

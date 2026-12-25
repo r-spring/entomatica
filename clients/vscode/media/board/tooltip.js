@@ -171,6 +171,8 @@
     }
 
     function enter(node, delay) {
+      // Turned off in Settings: neither this one nor the browser's own.
+      if (typeof partOn === 'function' && !partOn('notice.tips')) { hide(); return; }
       if (node === active) return;
       if (active && !active.isConnected) {
         clearTimeout(gone);

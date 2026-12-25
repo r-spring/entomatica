@@ -353,6 +353,15 @@ pub struct Task {
     /// `waits`, the task's line. Absent for a task not held.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<serde_json::Value>,
+    /// Whether this task launches in Goal mode (Codex native goal in its panel, or Antigravity `/goal`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub goal_mode: bool,
+    /// Whether this Antigravity task launches in Swarm mode (`/swarm`; may be combined with Goal mode).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub swarm_mode: bool,
+    /// Per-role Planner and Executor model/effort overrides for an Antigravity Orchestrator model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agy_orchestrator: Option<serde_json::Value>,
     // What the session's last Stop left running, as the fact `background` keeps it for this attempt.
     #[serde(skip)]
     hold: Option<serde_json::Value>,
@@ -601,6 +610,12 @@ pub struct Fields {
     pub source: Option<String>,
     /// The task whose session adds this one. Under a grant of delegation its limits then apply.
     pub opener: Option<u32>,
+    /// Whether this task launches in Goal mode (Codex panel or Antigravity).
+    pub goal_mode: Option<bool>,
+    /// Whether this Antigravity task launches in Swarm mode (may be combined with Goal mode).
+    pub swarm_mode: Option<bool>,
+    /// Antigravity Orchestrator Planner/Executor overrides. `Some(None)` clears them.
+    pub agy_orchestrator: Option<Option<serde_json::Value>>,
 }
 
 // Every running terminal holds its own kernel lock until the final state is durable.
@@ -651,6 +666,9 @@ const COLUMNS: &str = "id,title,isolated,state,attempt,pid,exit_code,updated,pro
      (SELECT json_extract(f.value,'$.text') FROM facts f WHERE f.task=tasks.id AND f.key='said' AND json_valid(f.value) \
      AND json_extract(f.value,'$.attempt')=tasks.attempt) \
      ELSE (SELECT u.reply FROM turns u WHERE u.task=tasks.id AND u.reply<>'' ORDER BY u.id DESC LIMIT 1) END,\
+    EXISTS(SELECT 1 FROM facts f WHERE f.task=tasks.id AND f.key='goal_mode' AND f.value='1'),\
+    EXISTS(SELECT 1 FROM facts f WHERE f.task=tasks.id AND f.key='swarm_mode' AND f.value='1'),\
+    (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='agy.orchestrator'),\
     coalesce((SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='ultracode'),'')";
 
 // True for a queued task that has no scheduled start still to come, written for a query over
@@ -813,7 +831,7 @@ fn task(row: &Row) -> rusqlite::Result<Task> {
         effort: row.get(11)?,
         account: row.get(12)?,
         permission: row.get(13)?,
-        ultracode: row.get(45)?,
+        ultracode: row.get(48)?,
         place: row.get(14)?,
         parent: row.get(15)?,
         session: row.get(16)?,
@@ -861,6 +879,12 @@ fn task(row: &Row) -> rusqlite::Result<Task> {
         delegated_under: row.get::<_, Option<String>>(41)?.and_then(|n| n.trim().parse().ok()),
         said: row.get::<_, Option<String>>(44)?.filter(|text| !text.trim().is_empty()),
         background: None,
+        goal_mode: row.get(45)?,
+        swarm_mode: row.get(46)?,
+        agy_orchestrator: row
+            .get::<_, Option<String>>(47)?
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .filter(serde_json::Value::is_object),
         hold: row
             .get::<_, Option<String>>(42)?
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -1497,6 +1521,49 @@ impl Board {
         Ok(())
     }
 
+    fn validate_modes(
+        provider: &str,
+        place: &str,
+        model: &str,
+        goal_mode: bool,
+        swarm_mode: bool,
+        agy_orchestrator: Option<&serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>> {
+        if goal_mode {
+            ensure!(
+                matches!(provider, "codex" | "antigravity"),
+                "Goal mode is only available for Codex and Antigravity tasks"
+            );
+            if provider == "codex" {
+                ensure!(
+                    place == "panel",
+                    "Codex Goal mode requires Codex's panel (--place panel)"
+                );
+            }
+        }
+        if swarm_mode {
+            ensure!(
+                provider == "antigravity",
+                "Swarm mode is only available for Antigravity tasks"
+            );
+        }
+        if let Some(raw) = agy_orchestrator {
+            let norm = crate::models::normalize_agy_orchestrator(raw)?;
+            if let Some(norm) = norm {
+                ensure!(
+                    provider == "antigravity",
+                    "Orchestrator planner/executor settings apply only to Antigravity tasks"
+                );
+                ensure!(
+                    crate::models::is_antigravity_orchestrator(model),
+                    "Orchestrator planner/executor settings apply only to Antigravity Orchestrator models"
+                );
+                return Ok(Some(norm));
+            }
+        }
+        Ok(None)
+    }
+
     /// Queue a task. With no title it is titled for its prompt, and is not named. `named` says
     /// that the title given was typed by someone, and not made for them.
     pub fn add(&mut self, title: Option<&str>, named: bool, isolated: bool, f: &Fields) -> Result<u32> {
@@ -1508,9 +1575,27 @@ impl Board {
         ensure!(!title.is_empty(), "Supply a one-line title");
         self.check(f)?;
         let text = |v: &Option<String>| v.clone().unwrap_or_default().trim().to_owned();
+        let provider_str = text(&f.provider);
+        let place_str = f.place.clone().unwrap_or_else(|| "terminal".into());
+        let model_str = text(&f.model);
+        let goal_mode = f.goal_mode == Some(true);
+        let swarm_mode = f.swarm_mode == Some(true);
+        let agy_orch = Self::validate_modes(
+            &provider_str,
+            &place_str,
+            &model_str,
+            goal_mode,
+            swarm_mode,
+            f.agy_orchestrator.as_ref().and_then(Option::as_ref),
+        )?;
+        let effort_str = if provider_str == "antigravity" && crate::models::is_antigravity_orchestrator(&model_str) {
+            String::new()
+        } else {
+            text(&f.effort)
+        };
         crate::codex_panel::one_sign_in(
-            &text(&f.provider),
-            f.place.as_deref().unwrap_or("terminal"),
+            &provider_str,
+            &place_str,
             &text(&f.account),
         )?;
         let ultracode = text(&f.ultracode);
@@ -1552,17 +1637,26 @@ impl Board {
                 title,
                 isolated,
                 f.prompt.clone().unwrap_or_default(),
-                text(&f.provider),
-                text(&f.model),
-                text(&f.effort),
+                provider_str,
+                model_str,
+                effort_str,
                 text(&f.account),
                 permission,
-                f.place.clone().unwrap_or_else(|| "terminal".into()),
+                place_str,
                 f.parent,
                 listed(f.after.as_deref().unwrap_or_default()),
             ],
         )?;
         set_mark(&tx, id)?;
+        if goal_mode {
+            set_fact(&tx, id, "goal_mode", "1")?;
+        }
+        if swarm_mode {
+            set_fact(&tx, id, "swarm_mode", "1")?;
+        }
+        if let Some(orch) = &agy_orch {
+            set_fact(&tx, id, "agy.orchestrator", &orch.to_string())?;
+        }
         if let Some(checks) = f.checks.as_ref().filter(|c| !c.is_empty()) {
             set_fact(&tx, id, "checks", &serde_json::to_string(checks)?)?;
         }
@@ -1622,7 +1716,10 @@ impl Board {
         .any(|v| v.is_some())
             || f.parent.is_some()
             || f.after.is_some()
-            || f.checks.is_some();
+            || f.checks.is_some()
+            || f.goal_mode.is_some()
+            || f.swarm_mode.is_some()
+            || f.agy_orchestrator.is_some();
         ensure!(
             !(starts && matches!(state.as_str(), "starting" | "running")),
             "Task #{id} is in a session. Only its title can change until the session ends: stop it before changing how it starts"
@@ -1678,11 +1775,11 @@ impl Board {
                 params![listed(after), id],
             )?;
         }
-        // What the task now says of its provider, place and sign-in, taken together.
-        let (provider, place, account): (String, String, String) = tx.query_row(
-            "SELECT provider,place,account FROM tasks WHERE id=?1",
+        // What the task now says of its provider, place, model and sign-in, taken together.
+        let (provider, place, account, model): (String, String, String, String) = tx.query_row(
+            "SELECT provider,place,account,model FROM tasks WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         crate::codex_panel::one_sign_in(&provider, &place, &account)?;
         // Ultracode is Claude Code's own, so a task moved to another provider is told nothing of it.
@@ -1692,6 +1789,55 @@ impl Board {
             set_fact(&tx, id, "ultracode", ultracode)?;
         } else if f.ultracode.is_some() || provider != "claude" {
             tx.execute("DELETE FROM facts WHERE task=?1 AND key='ultracode'", [id])?;
+        }
+        let prev_goal = fact(&tx, id, "goal_mode")?.as_deref() == Some("1");
+        let prev_swarm = fact(&tx, id, "swarm_mode")?.as_deref() == Some("1");
+        let prev_orch = fact(&tx, id, "agy.orchestrator")?
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .filter(serde_json::Value::is_object);
+        let next_goal = match f.goal_mode {
+            Some(v) => v,
+            None => prev_goal && (provider == "antigravity" || (provider == "codex" && place == "panel")),
+        };
+        let next_swarm = match f.swarm_mode {
+            Some(v) => v,
+            None => prev_swarm && provider == "antigravity",
+        };
+        let next_orch_raw = match &f.agy_orchestrator {
+            Some(v) => v.clone(),
+            None => {
+                if provider == "antigravity" && crate::models::is_antigravity_orchestrator(&model) {
+                    prev_orch
+                } else {
+                    None
+                }
+            }
+        };
+        let next_orch = Self::validate_modes(
+            &provider,
+            &place,
+            &model,
+            next_goal,
+            next_swarm,
+            next_orch_raw.as_ref(),
+        )?;
+        if provider == "antigravity" && crate::models::is_antigravity_orchestrator(&model) {
+            tx.execute("UPDATE tasks SET effort='' WHERE id=?1", [id])?;
+        }
+        if next_goal {
+            set_fact(&tx, id, "goal_mode", "1")?;
+        } else {
+            tx.execute("DELETE FROM facts WHERE task=?1 AND key='goal_mode'", [id])?;
+        }
+        if next_swarm {
+            set_fact(&tx, id, "swarm_mode", "1")?;
+        } else {
+            tx.execute("DELETE FROM facts WHERE task=?1 AND key='swarm_mode'", [id])?;
+        }
+        if let Some(orch) = &next_orch {
+            set_fact(&tx, id, "agy.orchestrator", &orch.to_string())?;
+        } else {
+            tx.execute("DELETE FROM facts WHERE task=?1 AND key='agy.orchestrator'", [id])?;
         }
         // A reset belongs to the sign-in it was read on. A time the user gave stays.
         let mut cancelled = false;
@@ -2314,6 +2460,83 @@ fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: boo
     /// a later attempt is never taken for one that listens.
     pub fn listens(&self, lease: &Claim, owner: &str) -> Result<()> {
         set_fact(&self.db, lease.id, "stop.listens", &format!("{} {owner}", lease.attempt))
+    }
+
+    /// Whether this task's session runs in Claude Code's panel, by the word of the process that
+    /// owns it (`listens`).
+    pub fn in_claude_panel(&self, task: &Task) -> Result<bool> {
+        Ok(task.state == "running"
+            && fact(&self.db, task.id, "stop.listens")?.is_some_and(|said| said == format!("{} claude", task.attempt)))
+    }
+
+    /// Say that the process that owns this attempt also looks in the board for a line of the
+    /// user's, and gives it to the session as their next prompt: `entomatica-claude`, which holds
+    /// the input of a conversation in Claude Code's panel. Kept with the attempt, so that a session
+    /// an earlier version opened is never left a line nobody takes.
+    pub fn takes_lines(&self, lease: &Claim) -> Result<()> {
+        set_fact(&self.db, lease.id, "line.taker", &lease.attempt.to_string())
+    }
+
+    /// Leave a line of the user's for a session in Claude Code's panel. Its owner finds it on its
+    /// next look at the board (`line_left`), at least once a second. Refused unless the session's
+    /// turn is over: a line would not answer what it asks, and would cut into a turn under way.
+    pub fn leave_line(&mut self, id: u32, text: &str) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (attempt, attention, stopped): (u32, String, bool) = tx
+            .query_row(
+                "SELECT attempt,attention,stopped FROM tasks WHERE id=?1 AND state='running'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .with_context(|| format!("Task #{id} has no session"))?;
+        ensure!(!stopped, "Task #{id} is stopping");
+        ensure!(attention != "asked", "Task #{id} is waiting for your answer. Give it in its panel");
+        ensure!(attention == "idle", "Task #{id} is at work. It takes a line once its turn is over");
+        ensure!(
+            fact(&tx, id, "line.taker")?.is_some_and(|taker| taker == attempt.to_string()),
+            "Task #{id}'s conversation was opened by an earlier version of entomatica, which takes no line from the board"
+        );
+        // One left for an earlier attempt is nobody's, and this one takes its place.
+        let waits: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM facts WHERE task=?1 AND key='line.left' AND json_extract(value,'$.attempt')=?2)",
+            params![id, attempt],
+            |r| r.get(0),
+        )?;
+        ensure!(!waits, "Another line is on its way to task #{id}");
+        let left = serde_json::json!({ "attempt": attempt, "text": text });
+        set_fact(&tx, id, "line.left", &left.to_string())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The line left for this attempt's session, for its owner. It is taken by being removed, so
+    /// that it goes in at most once, and never after it was taken back.
+    pub fn line_left(&self, id: u32, attempt: u32) -> Result<Option<String>> {
+        // Looked for every half second, and only looked at while there is none: removing takes the
+        // board's one place for a writer.
+        if fact(&self.db, id, "line.left")?.is_none() {
+            return Ok(None);
+        }
+        Ok(self
+            .db
+            .query_row(
+                "DELETE FROM facts WHERE task=?1 AND key='line.left' AND json_extract(value,'$.attempt')=?2
+                 RETURNING json_extract(value,'$.text')",
+                params![id, attempt],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Take back the line left for a task. False once its session has it.
+    pub fn take_line_back(&self, id: u32) -> Result<bool> {
+        Ok(self
+            .db
+            .execute("DELETE FROM facts WHERE task=?1 AND key='line.left'", [id])?
+            == 1)
     }
 
     /// Ask the process that owns a session that has no pipe to end it: one in the foreground of a

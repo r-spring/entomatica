@@ -50,28 +50,6 @@ test('measureTiming ignores a missing or broken output channel', async () => {
   assert.equal(await t.measureTiming(broken, 'x', 1, () => 3), 3);
 });
 
-// F128
-test('settings menu includes Speech / Dictate and maps queries', () => {
-  const items = t.settingsQuickPickItems();
-  const topics = items.map((i) => i.topic);
-  assert.deepEqual(topics, ['usageMeters', 'all', 'speech', 'cardTerminal', 'usage', 'terminal', 'notifications', 'programs']);
-  assert.equal(items.find((i) => i.topic === 'speech').label, 'Speech / Dictate Settings');
-  assert.equal(t.settingsQuery('speech'), '@ext:r-spring.entomatica speech');
-  assert.equal(t.settingsQuery('all'), '@ext:r-spring.entomatica');
-  assert.equal(t.settingsQuery('nope'), '@ext:r-spring.entomatica');
-  assert.equal(t.settingsQuery('cardTerminal'), '@ext:r-spring.entomatica cardTerminal');
-});
-
-test('openSettingsMenu opens the picked topic and does nothing on cancel', async () => {
-  const opened = [];
-  let answer = { label: 'x', topic: 'speech' };
-  const vscode = { window: { showQuickPick: async (items) => { assert.ok(items.length >= 7); return answer; } } };
-  await t.openSettingsMenu(vscode, (topic) => opened.push(topic));
-  answer = undefined;
-  await t.openSettingsMenu(vscode, (topic) => opened.push(topic));
-  assert.deepEqual(opened, ['speech']);
-});
-
 // F200
 test('package.json has the focusBoard command and Ctrl+Alt+E / Cmd+Alt+E', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
@@ -108,40 +86,10 @@ test('ea-dialog has a solid opaque background', () => {
   assert.match(uiCss, /--raise:\s*var\(--vscode-editorWidget-background,\s*var\(--vscode-editor-background,\s*Canvas\)\)/);
 });
 
-test('New task title bar is hidden by default and toggled by ui.title-field', () => {
+test('New task title box is left out by default, and its title then counts for nothing', () => {
   const cardSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'card.js'), 'utf8');
-  const barSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'bar.js'), 'utf8');
-  assert.doesNotThrow(() => new vm.Script(cardSrc, { filename: 'card.js' }));
-  assert.doesNotThrow(() => new vm.Script(barSrc, { filename: 'bar.js' }));
-
-  const showMatch = cardSrc.match(/^const showTitleBox = .+$/m);
-  const fnMatch = barSrc.match(/^function newTaskControls\(\) \{[\s\S]*?^\}/m);
-  assert.ok(showMatch && fnMatch, 'showTitleBox and newTaskControls present');
-
-  const prefs = {};
-  const saved = [];
-  let syncs = 0;
-  const ctx = vm.createContext({
-    boardPref: (k, fb) => (k in prefs ? JSON.parse(prefs[k]) : fb),
-    saveBoardPref: (k, v) => { prefs[k] = JSON.stringify(v); saved.push([k, v]); },
-    startWhereLeft: () => {},
-    syncComposer: () => { syncs += 1; },
-    el: (tag, props = {}, ...kids) => ({ tag, ...props, kids }),
-  });
-  const showTitleBox = vm.runInContext(`${showMatch[0]}\n${fnMatch[0]}\nshowTitleBox;`, ctx, { filename: 'title-toggle.js' });
-
-  assert.equal(showTitleBox(), false);
-  const offControls = ctx.newTaskControls();
-  const titleLabelNode = offControls.find((n) => n.tag === 'label' && n.kids.includes(' Show title bar in New task'));
-  assert.ok(titleLabelNode, 'title bar checkbox in Controls > New tasks');
-  assert.equal(titleLabelNode.kids[0].checked, false);
-
-  titleLabelNode.kids[0].checked = true;
-  titleLabelNode.kids[0].onchange();
-  assert.deepEqual(saved.at(-1), ['title-field', true]);
-  assert.equal(showTitleBox(), true);
-  assert.equal(syncs, 1);
-
+  assert.match(cardSrc, /^const showTitleBox = \(\) => partOn\("new\.title"\);$/m);
+  assert.equal(require('../media/board/parts.json').parts.find((part) => part.id === 'new.title').default, false);
   assert.match(cardSrc, /titleLabel\.hidden\s*=\s*!showTitle;/);
   assert.match(cardSrc, /titleBox\.hidden\s*=\s*!showTitle;/);
   assert.match(cardSrc, /const hasText = !!\(promptBox\.value\.trim\(\) \|\| \(showTitle && titleBox\.value\.trim\(\)\)\);/);
@@ -197,6 +145,7 @@ test('Finish worktree delete and prune is on by default and toggled by ui.prune-
     saveBoardPref: (k, v) => { prefs[k] = JSON.stringify(v); saved.push([k, v]); },
     el: (tag, props = {}, ...kids) => ({ tag, ...props, kids }),
     choose: (label, items) => ({ tag: 'select', label, items, value: '' }),
+    field: (label, ...controls) => ({ tag: 'field', label, kids: controls }),
     render: () => {},
   });
   const pruneWorktreeOnFinish = vm.runInContext(
@@ -208,7 +157,7 @@ test('Finish worktree delete and prune is on by default and toggled by ui.prune-
   assert.equal(pruneWorktreeOnFinish(), true);
   const controls = ctx.finishControls();
   const labelNode = controls.find((n) => n.tag === 'label' && n.kids.includes(' Delete and prune worktrees when finished'));
-  assert.ok(labelNode, 'worktree cleanup checkbox in Controls > Finish');
+  assert.ok(labelNode, 'worktree cleanup checkbox in Settings > Finish and sync');
   assert.equal(labelNode.kids[0].checked, true);
 
   labelNode.kids[0].checked = false;
@@ -217,7 +166,9 @@ test('Finish worktree delete and prune is on by default and toggled by ui.prune-
   assert.equal(pruneWorktreeOnFinish(), false);
 
   // Whether Finish pushes: it does until he says otherwise, and a word that is not one of the three changes nothing.
-  const push = controls.find((n) => n.tag === 'select');
+  const asked = controls.flatMap((n) => n.kids || []).find((n) => n.tag === 'field');
+  assert.equal(asked.label, 'Finish in Review and Needs you');
+  const push = asked.kids[0];
   assert.deepEqual([push.value, Array.from(push.items, ([value]) => value)], ['push', ['push', 'local', 'ask']]);
   push.value = 'ask';
   push.onchange();
@@ -225,6 +176,16 @@ test('Finish worktree delete and prune is on by default and toggled by ui.prune-
   assert.equal(vm.runInContext('finishPush()', ctx), 'ask');
   prefs['finish-push'] = '"always"';
   assert.equal(vm.runInContext('finishPush()', ctx), 'push');
+});
+
+test('a board setting that is a word is read with or without its quotes, as a terminal may have written it', () => {
+  const core = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'core.js'), 'utf8');
+  const ctx = vm.createContext({ state: { prefs: { 'ui.finish-push': 'local', 'ui.defaults': 'local' } } });
+  vm.runInContext(core.match(/^function boardPref\(key, fallback\) \{[\s\S]*?^\}/m)[0], ctx);
+  assert.equal(vm.runInContext('boardPref("finish-push", "push")', ctx), 'local');
+  assert.equal(vm.runInContext('boardPref("defaults", null)', ctx), null);
+  ctx.state.prefs['ui.finish-push'] = '"ask"';
+  assert.equal(vm.runInContext('boardPref("finish-push", "push")', ctx), 'ask');
 });
 
 test('Add task starts immediately by default and light-orange Queue task queues without starting', () => {
@@ -276,6 +237,10 @@ test('Add task starts immediately by default and light-orange Queue task queues 
     rememberDraft: () => {},
     announce: (msg) => announced.push(msg),
     closeComposer: () => {},
+    // Goal, Swarm and the Orchestrator’s efforts, as the form has them for an agent that takes none.
+    goalBox: { hidden: true, checked: false },
+    swarmBox: { hidden: true, checked: false },
+    agyOrchPicker: { value: () => undefined },
   });
   const submitTask = vm.runInContext(`${fnMatch[0]}\nsubmitTask;`, ctx, { filename: 'submit-task.js' });
 

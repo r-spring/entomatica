@@ -431,3 +431,32 @@ test('dedicated tab storage persists onboarding and UI state under one private k
   }, { get: () => ({}), update: async () => { throw new Error('disk full'); } });
   assert.equal(broken.response.error, true);
 });
+
+test('Orchestrator prefers Gemini Helium as default executor when offered and ignores stale standalone effort', async () => {
+  const configs = [...MODELS,
+    { modelId: 'gemini-pro-orchestrator-neon', modelOrAlias: { model: 'ORCH_NEON' } },
+    { modelId: 'gemini-4-neon-xhigh', modelOrAlias: { model: 'NEON_XHIGH' } },
+    { modelId: 'gemini-helium-high', modelOrAlias: { model: 'HELIUM_HIGH' } },
+    { modelId: 'gemini-helium-medium', modelOrAlias: { model: 'HELIUM_MEDIUM' } },
+    { modelId: 'gemini-4-hydrogen-high', modelOrAlias: { model: 'HYDROGEN_HIGH' } }];
+  const all = {};
+  const f = fakeHost({
+    GetCascadeModelConfigData: { clientModelConfigs: configs }, SendUserCascadeMessage: {}, UpdateConversationAnnotations: {},
+    ListProjects: { projectIds: ['root'] }, ReadProjects: { projects: [{ id: 'root', projectResources: { resources: [{ folderUri: 'file:///c%3A/work/Repo' }] } }] },
+    StartCascade: () => { all.c1 = summary(WT_FOLDER, { meta: { projectId: 'root' } }); return { cascadeId: 'c1' }; },
+    GetAllCascadeTrajectories: () => ({ trajectorySummaries: all }),
+  });
+  const panel = agy.create(f.host);
+  await panel.begin({ folder: WORKTREE, repository: REPO, model: 'gemini-pro-orchestrator-neon', effort: 'high' });
+  await panel.send('c1', 'Default orch.', { model: 'gemini-pro-orchestrator-neon', effort: 'high' });
+  assert.deepEqual(f.posts.at(-1).request.cascadeConfig, { plannerConfig: { planModel: 'ORCH_NEON' } });
+
+  await panel.send('c1', 'Custom efforts.', {
+    model: 'gemini-pro-orchestrator-neon',
+    effort: 'high',
+    orchestrator: { plannerEffort: 'xhigh', executorEffort: 'medium' },
+  });
+  assert.deepEqual(f.posts.at(-1).request.cascadeConfig, {
+    plannerConfig: { planModel: 'NEON_XHIGH', planExecuteConfig: { executionModel: 'HELIUM_MEDIUM' } },
+  });
+});

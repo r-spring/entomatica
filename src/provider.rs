@@ -503,6 +503,30 @@ pub fn environment(db: &Board, task: &Task) -> Result<(Vec<(String, String)>, Ve
     Ok((set, unset))
 }
 
+/// Leading slash commands for an Antigravity first prompt (`/goal`, `/swarm`, or `/goal /swarm `),
+/// omitting any command already at the start of `prompt`.
+pub fn agy_mode_prefix_for(goal: bool, swarm: bool, prompt: &str) -> String {
+    let mut leading: Vec<String> = Vec::new();
+    let mut rest = prompt.trim_start();
+    while rest.starts_with('/') {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        leading.push(rest[..end].to_ascii_lowercase());
+        rest = rest[end..].trim_start();
+    }
+    let mut parts = Vec::new();
+    if goal && !leading.iter().any(|c| c == "/goal") {
+        parts.push("/goal");
+    }
+    if swarm && !leading.iter().any(|c| c == "/swarm") {
+        parts.push("/swarm");
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", parts.join(" "))
+    }
+}
+
 /// What to run for this task. `task.attempt` must already be the attempt being started.
 pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
     ensure!(
@@ -574,6 +598,10 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
             located("claude")?
         }
         "codex" => {
+            ensure!(
+                !task.goal_mode,
+                "Codex Goal mode requires Codex's panel (--place panel)"
+            );
             // F61, F186: in WSL, when the board says so on Windows. Nothing below changes for
             // Codex on Windows itself.
             let wsl = codex_wsl(db.pref(CODEX_WSL_PREF)?.as_deref());
@@ -689,11 +717,24 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
             if resume {
                 args.push(format!("--conversation={}", task.session));
             }
+            let is_orch = models::is_antigravity_orchestrator(&task.model);
             if !task.model.is_empty() {
                 args.push(format!("--model={}", task.model));
             }
-            if !task.effort.is_empty() {
+            if !task.effort.is_empty() && !is_orch {
                 args.push(format!("--effort={}", task.effort));
+            }
+            if is_orch {
+                if let Some(orch) = task.agy_orchestrator.as_ref() {
+                    let kept = models::kept().unwrap_or_default();
+                    if let Some(settings) = models::antigravity_orchestrator_settings(
+                        &task.model,
+                        orch,
+                        kept.get("antigravity"),
+                    )? {
+                        args.push(format!("--settings={settings}"));
+                    }
+                }
             }
             match task.permission.as_str() {
                 "" | "ask" => {}
@@ -703,7 +744,8 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
                 _ => args.push("--dangerously-skip-permissions".into()),
             }
             if !prompt.is_empty() && !resume {
-                args.push(format!("--prompt-interactive={prompt}"));
+                let prefix = agy_mode_prefix_for(task.goal_mode, task.swarm_mode, prompt);
+                args.push(format!("--prompt-interactive={prefix}{prompt}"));
             }
             located("antigravity")?
         }
@@ -726,4 +768,114 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
         unset,
         session,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::Fields;
+
+    #[test]
+    fn agy_mode_prefix_supports_goal_swarm_and_both_without_duplicating() {
+        assert_eq!(agy_mode_prefix_for(false, false, "Fix it"), "");
+        assert_eq!(agy_mode_prefix_for(true, false, "Fix it"), "/goal ");
+        assert_eq!(agy_mode_prefix_for(false, true, "Fix it"), "/swarm ");
+        assert_eq!(agy_mode_prefix_for(true, true, "Fix it"), "/goal /swarm ");
+        assert_eq!(agy_mode_prefix_for(true, true, "/goal Fix it"), "/swarm ");
+        assert_eq!(agy_mode_prefix_for(true, true, "/swarm /goal Fix it"), "");
+    }
+
+    #[test]
+    fn board_validates_codex_goal_antigravity_goal_and_swarm_and_orchestrator() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().canonicalize().unwrap();
+        Board::init(&project, 4).unwrap();
+        let mut db = Board::open(&project).unwrap();
+
+        // Codex Goal requires Codex's panel.
+        let err = db
+            .add(
+                Some("Bad codex goal"),
+                true,
+                false,
+                &Fields {
+                    provider: Some("codex".into()),
+                    place: Some("terminal".into()),
+                    goal_mode: Some(true),
+                    ..Fields::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--place panel"), "{err}");
+
+        let codex_id = db
+            .add(
+                Some("Codex goal"),
+                true,
+                false,
+                &Fields {
+                    provider: Some("codex".into()),
+                    place: Some("panel".into()),
+                    goal_mode: Some(true),
+                    ..Fields::default()
+                },
+            )
+            .unwrap();
+        let codex_task = db.task(codex_id).unwrap();
+        assert!(codex_task.goal_mode);
+        assert!(!codex_task.swarm_mode);
+
+        // Antigravity supports Goal + Swarm simultaneously plus Orchestrator overrides,
+        // and clears standalone effort on Orchestrator models.
+        let agy_id = db
+            .add(
+                Some("Agy goal+swarm+orch"),
+                true,
+                false,
+                &Fields {
+                    provider: Some("antigravity".into()),
+                    model: Some("gemini-pro-orchestrator-neon".into()),
+                    effort: Some("high".into()),
+                    place: Some("panel".into()),
+                    goal_mode: Some(true),
+                    swarm_mode: Some(true),
+                    agy_orchestrator: Some(Some(json!({
+                        "plannerEffort": "xhigh",
+                        "executor": "gemini-helium",
+                        "executorEffort": "medium"
+                    }))),
+                    ..Fields::default()
+                },
+            )
+            .unwrap();
+        let agy_task = db.task(agy_id).unwrap();
+        assert!(agy_task.goal_mode);
+        assert!(agy_task.swarm_mode);
+        assert!(agy_task.effort.is_empty());
+        assert_eq!(
+            agy_task.agy_orchestrator,
+            Some(json!({
+                "plannerEffort": "xhigh",
+                "executor": "gemini-helium",
+                "executorEffort": "medium"
+            }))
+        );
+
+        // Editing provider to claude clears goal, swarm, and orchestrator facts cleanly.
+        db.edit(
+            agy_id,
+            None,
+            &Fields {
+                provider: Some("claude".into()),
+                model: Some("opus".into()),
+                ..Fields::default()
+            },
+        )
+        .unwrap();
+        let edited = db.task(agy_id).unwrap();
+        assert!(!edited.goal_mode);
+        assert!(!edited.swarm_mode);
+        assert!(edited.agy_orchestrator.is_none());
+    }
 }

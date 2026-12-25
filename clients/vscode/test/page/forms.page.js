@@ -25,7 +25,7 @@ pageTest('a draft copied from the other view keeps the account it was written fo
   assert.deepEqual(await page.evaluate(() => [promptBox.value, accountBox.value]), ['Fix the nav', 'home']);
 });
 
-pageTest('Ultracode is a toggle for Claude on a model that has it, goes with the task and stays for the next one', 'command=0.29.2&view=editor&compose=1', async (page, { sent }) => {
+pageTest('Ultracode is a toggle for Claude on a model that has it, goes with the task and stays for the next one', 'command=0.30.2&view=editor&compose=1', async (page, { sent }) => {
   const shown = () => page.evaluate(() => (ultracodeBox.hidden ? '' : ultracodeBox.textContent));
   const choose = (box, value) => page.evaluate(([name, v]) => {
     const menu = name === 'agent' ? providerBox : modelPicker.pick;
@@ -33,20 +33,20 @@ pageTest('Ultracode is a toggle for Claude on a model that has it, goes with the
   }, [box, value]);
   await choose('agent', 'claude');
   await choose('model', 'opus');
-  assert.equal(await shown(), 'Ultracode off');
-  await page.getByRole('button', { name: 'Ultracode off' }).click();
-  assert.equal(await shown(), 'Ultracode on');
+  assert.equal(await shown(), 'Ultracode: Off');
+  await page.getByRole('button', { name: 'Ultracode: Off' }).click();
+  assert.equal(await shown(), 'Ultracode: On');
   assert.match(await page.evaluate(() => eaRun.textContent), / · Ultracode · /);
   // A model that does not have it, and back.
   await choose('model', 'sonnet');
   assert.equal(await shown(), '');
   await choose('model', 'opus');
-  assert.equal(await shown(), 'Ultracode on');
+  assert.equal(await shown(), 'Ultracode: On');
   await page.evaluate(() => { promptBox.value = 'Rename the page'; submitTask(false); });
   assert.equal((await sent('add'))[0].ultracode, 'on');
   // Claude's next task starts on it. No other agent has it.
   await page.evaluate(() => openComposer());
-  assert.equal(await shown(), 'Ultracode on');
+  assert.equal(await shown(), 'Ultracode: On');
   await choose('agent', 'codex');
   assert.equal(await shown(), '');
   await page.evaluate(() => { promptBox.value = 'Check the build'; submitTask(false); });
@@ -70,4 +70,106 @@ pageTest('a name in the chat opens its card', 'command=0.28.0&view=editor', asyn
   await say(page, { type: 'chat', messages: [{ id: 'm1', at: 1, from: '7', fromTitle: 'Rename the settings page', to: 'all', text: 'The router moved.' }] });
   await page.evaluate(() => { document.querySelector('.cb-btn').click(); document.querySelector('.cb-msg .cb-link').click(); });
   assert.equal(await page.evaluate(() => boardUi.sel), '7');
+});
+
+pageTest('Codex Goal toggle, Antigravity Goal+Swarm toggles, and Antigravity Orchestrator effort levels work in New task', 'command=0.28.0&view=editor&compose=1', async (page, { sent }) => {
+  await say(page, {
+    type: 'models',
+    providers: {
+      codex: { at: 1, choices: [{ value: 'gpt-6.2-sol', id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', efforts: ['low', 'medium', 'high'] }], efforts: ['low', 'medium', 'high'], effortNames: { low: 'Low', medium: 'Medium', high: 'High' } },
+      antigravity: {
+        at: 1,
+        choices: [
+          { value: 'gemini-4-neon', id: 'gemini-4-neon', label: 'Gemini Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
+          { value: 'gemini-pro-orchestrator-neon', id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)', efforts: [] },
+        ],
+        efforts: ['low', 'medium', 'high', 'xhigh'],
+        effortNames: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+        orchestrator: {
+          planners: [
+            { id: 'gemini-4-neon', label: 'Gemini Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
+            { id: 'gemini-4-carbon', label: 'Gemini Carbon', efforts: ['low', 'medium', 'high'] },
+          ],
+          executors: [
+            { id: 'gemini-helium', label: 'Gemini Helium', efforts: ['low', 'medium', 'high', 'xhigh'] },
+            { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', efforts: ['low', 'medium', 'high'] },
+          ],
+          defaultPlannerFor: { 'gemini-pro-orchestrator-neon': 'gemini-4-neon' },
+          defaultExecutor: 'gemini-helium',
+        },
+      },
+    },
+  });
+
+  // Codex: Goal toggle visible, Swarm hidden; turning Goal ON selects Codex's panel.
+  await page.evaluate(() => { providerBox.value = 'codex'; providerBox.dispatchEvent(new Event('change')); });
+  assert.deepEqual(await page.evaluate(() => [goalBox.hidden, swarmBox.hidden]), [false, true]);
+  await page.evaluate(() => { goalBox.click(); promptBox.value = 'Run Codex goal'; promptBox.dispatchEvent(new Event('input')); taskButton.click(); });
+  const codexAdd = (await sent('add')).at(-1);
+  assert.equal(codexAdd.provider, 'codex');
+  assert.equal(codexAdd.place, 'panel');
+  assert.equal(codexAdd.goalMode, true);
+  assert.equal(codexAdd.swarmMode, undefined);
+
+  // Antigravity: Goal and Swarm can BOTH be ON, and Orchestrator shows per-model Planner/Executor effort pickers.
+  await page.evaluate(() => {
+    openComposer();
+    providerBox.value = 'antigravity'; providerBox.dispatchEvent(new Event('change'));
+    modelPicker.pick.value = 'gemini-pro-orchestrator-neon'; modelPicker.pick.dispatchEvent(new Event('change'));
+    goalBox.click();
+    swarmBox.click();
+  });
+  const agyState = await page.evaluate(() => ({
+    goal: [goalBox.hidden, goalBox.checked],
+    swarm: [swarmBox.hidden, swarmBox.checked],
+    effortDisabled: effortBox.disabled,
+    effortText: effortBox.selectedOptions[0]?.textContent,
+    orchHidden: agyOrchPicker.el.hidden,
+    plannerEfforts: [...agyOrchPicker.boxes[1].options].map((o) => o.value),
+    executorEfforts: [...agyOrchPicker.boxes[3].options].map((o) => o.value),
+  }));
+  assert.deepEqual(agyState.goal, [false, true]);
+  assert.deepEqual(agyState.swarm, [false, true]);
+  assert.equal(agyState.effortDisabled, true);
+  assert.equal(agyState.effortText, 'Configured below');
+  assert.equal(agyState.orchHidden, false);
+  assert.deepEqual(agyState.plannerEfforts, ['', 'low', 'medium', 'high', 'xhigh']);
+  assert.deepEqual(agyState.executorEfforts, ['', 'low', 'medium', 'high', 'xhigh']);
+
+  // Picking Planner = Carbon restricts Planner effort to low/medium/high (no xhigh); Executor = Helium keeps xhigh.
+  await page.evaluate(() => {
+    agyOrchPicker.boxes[0].value = 'gemini-4-carbon'; agyOrchPicker.boxes[0].dispatchEvent(new Event('change'));
+    agyOrchPicker.boxes[1].value = 'high'; agyOrchPicker.boxes[1].dispatchEvent(new Event('change'));
+    agyOrchPicker.boxes[3].value = 'xhigh'; agyOrchPicker.boxes[3].dispatchEvent(new Event('change'));
+    promptBox.value = 'Run Antigravity goal+swarm+orch'; promptBox.dispatchEvent(new Event('input'));
+    taskButton.click();
+  });
+  const carbonEfforts = await page.evaluate(() => [...agyOrchPicker.boxes[1].options].map((o) => o.value));
+  assert.deepEqual(carbonEfforts, ['', 'low', 'medium', 'high']);
+  const agyAdd = (await sent('add')).at(-1);
+  assert.equal(agyAdd.provider, 'antigravity');
+  assert.equal(agyAdd.effort, '');
+  assert.equal(agyAdd.goalMode, true);
+  assert.equal(agyAdd.swarmMode, true);
+  assert.deepEqual(agyAdd.agyOrchestrator, { planner: 'gemini-4-carbon', plannerEffort: 'high', executorEffort: 'xhigh' });
+});
+
+pageTest('a card shows its pull request once it was read, and offers both reviews', 'command=0.29.1&view=editor&open=7', async (page, { sent }) => {
+  const box = page.locator('.pr-card-box');
+  assert.equal(await box.count(), 0);
+  const pr = { number: 12, host: 'github', title: 'Rename the settings page', url: 'https://github.com/x/y/pull/12', state: 'OPEN', headRefName: 'entomatica/7', baseRefName: 'main', checksState: 'FAILURE', checksSummary: '1 of 3 failed' };
+  await say(page, { type: 'prStatus', taskId: 7, pr, at: Date.now(), error: '' });
+  await box.getByText('PR #12: Rename the settings page').waitFor();
+  await page.locator('.chip', { hasText: 'PR #12 · Open' }).first().waitFor();
+  // Only a click reads it again. What was read stays when that fails, with why.
+  assert.equal((await sent('prStatus')).length, 0);
+  await box.getByRole('button', { name: 'Refresh PR' }).click();
+  assert.deepEqual(await sent('prStatus'), [{ type: 'prStatus', id: 7 }]);
+  await say(page, { type: 'prStatus', taskId: 7, pr: null, error: 'gh is not signed in' });
+  await box.getByText('It could not be read: gh is not signed in').waitFor();
+  assert.equal(await box.getByText('PR #12: Rename the settings page').count(), 1);
+
+  await page.locator('.card.d[data-task="7"] [aria-label^="More"]').first().click();
+  await page.getByRole('menuitem', { name: 'Since my last review' }).click();
+  assert.deepEqual((await sent('reviewOpen'))[0], { type: 'reviewOpen', id: 7, title: 'Rename the settings page' });
 });

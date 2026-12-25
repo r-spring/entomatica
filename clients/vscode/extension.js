@@ -16,6 +16,13 @@ const path = require('path');
 const { StringDecoder } = require('string_decoder');
 // The files of the board page, in the order they load.
 const PAGE = require('./media/board/manifest.js');
+// Every part of the board that can be shown, hidden or set (Settings; `entomatica look parts`).
+const PART_LIST = require('./media/board/parts.json');
+const PARTS = new Map(PART_LIST.parts.map((part) => [part.id, part]));
+// The first command that sets one part of the look at a time.
+const LOOK_PARTS = '0.30.0';
+// What VS Code Settings has for this extension, for the board's own Settings page.
+const SETTINGS_HERE = require('./package.json').contributes.configuration.properties;
 // Dictate: the microphone and the local speech programs.
 const speech = require('./speech.js');
 const { createSpeechSetup } = require('./speech-setup.js');
@@ -152,6 +159,15 @@ const MOVE_WAIT = 10 * 60 * 1000;
 // `entomatica type --key` takes, and the longest line it sends.
 const TYPE_KEYS = ['enter', 'esc', 'up', 'down', 'tab', 'ctrl-c'];
 const TYPE_MOST = 4000;
+// What Resume says to a conversation, as the person's own message, so that it goes on from where it
+// stopped. A conversation opened again is given this long to say that it waits at its prompt, and one
+// in a terminal takes a line only a moment after that. The board shows within GO_ON_SEEN that it went on.
+const GO_ON = 'Resume.';
+const GO_ON_OPEN = 60000;
+const GO_ON_SETTLE = 1500;
+const GO_ON_SEEN = 5000;
+// Claude's conversations, and any in a panel, tell the board that they are open again.
+const saysOpen = (task) => !!task.session && (task.provider === 'claude' || task.place === 'panel');
 // Where a task's own terminal opens: "editor" (a tab in the editor area) or "panel".
 const TERMINAL_AT = 'terminal.location';
 // What is installed is looked at again every this many ticks of two seconds: five minutes. Also at
@@ -613,13 +629,29 @@ const short = (title) => (title.length > 40 ? title.slice(0, 39) + '\u2026' : ti
 // A draft copied between the sidebar and the editor tab (F229): only the New task form's own fields,
 // each within a size, ever cross. Anything else in the page's message is dropped.
 const PEER_TEXT_KEYS = ['title', 'prompt', 'provider', 'model', 'effort', 'permission', 'ultracode', 'place', 'account', 'after', 'checks', 'parentId'];
-const PEER_BOOL_KEYS = ['worktree', 'start', 'own'];
+const PEER_BOOL_KEYS = ['worktree', 'start', 'own', 'goalMode', 'swarmMode'];
+const AGY_ORCH_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+function cleanAgyOrchestrator(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out = {};
+  for (const key of ['planner', 'executor']) {
+    const v = typeof raw[key] === 'string' ? raw[key].trim() : '';
+    if (v && v.length <= 200 && !v.startsWith('-') && !/[\0\r\n]/.test(v)) out[key] = v;
+  }
+  for (const key of ['plannerEffort', 'executorEffort']) {
+    const v = typeof raw[key] === 'string' ? raw[key].trim().toLowerCase() : '';
+    if (v && AGY_ORCH_EFFORTS.has(v)) out[key] = v;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
 const peerRequestId = (value) => typeof value === 'string' && /^[\w-]{1,64}$/.test(value);
 function peerDraftFields(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const out = {};
   for (const key of PEER_TEXT_KEYS) out[key] = typeof raw[key] === 'string' ? raw[key].slice(0, key === 'prompt' ? PROMPT_LIMIT : 2000) : '';
   for (const key of PEER_BOOL_KEYS) out[key] = raw[key] === true;
+  const orch = cleanAgyOrchestrator(raw.agyOrchestrator);
+  if (orch) out.agyOrchestrator = orch;
   return out;
 }
 // Pasted images and files (F127): written only under <workspace>/.entomatica/attachments/, each at
@@ -653,31 +685,50 @@ function normalizePlanPresets(raw) {
   }
   return [];
 }
-function collectPlanVars(message) {
-  const source = message.values && typeof message.values === 'object' && !Array.isArray(message.values)
-    ? message.values
-    : (message.vars && typeof message.vars === 'object' && !Array.isArray(message.vars) ? message.vars : {});
-  const args = [];
+// What the person chose for one run of a plan, as the command takes it in `--setup-file`
+// (docs/reference.md, Plans), which checks every part of it again: the values, the settings for every
+// step and for single ones, the order, and what a step waits for.
+const PLAN_REL = /^(?:shared|private)\/[^/\\:]+\.json$/i;
+const PLAN_SETTINGS = ['provider', 'account', 'model', 'effort', 'permission'];
+const isPlain = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+function planSetup(message) {
+  const source = isPlain(message.values) ? message.values : isPlain(message.vars) ? message.vars : {};
+  const values = {};
   let total = 0;
   for (const [k, v] of Object.entries(source)) {
     if (!PLAN_VAR_KEY.test(k) || PRESET_BAD_KEYS.has(k)) {
       return { error: `Invalid plan variable name: ${JSON.stringify(k.slice(0, 64))}` };
     }
     if (v === undefined || v === null) continue;
-    const text = Array.isArray(v)
-      ? v.map((item) => String(item)).join(',')
-      : (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' ? String(v) : undefined);
-    if (text === undefined || /[\0]/.test(text)) {
+    const plain = (x) => (['string', 'number', 'boolean'].includes(typeof x) && !/[\0]/.test(String(x)) ? String(x) : undefined);
+    const value = Array.isArray(v) ? v.map(plain) : plain(v);
+    if (value === undefined || (Array.isArray(value) && value.includes(undefined))) {
       return { error: `Invalid value for plan variable "${k}".` };
     }
-    total += k.length + text.length;
+    total += k.length + String(value).length;
     if (total > PLAN_VARS_MAX_CHARS) {
       return { error: 'Plan variables exceed the maximum size.' };
     }
-    args.push('--var', `${k}=${text}`);
+    values[k] = value;
   }
-  return { args };
+  const settings = (raw) => Object.fromEntries(PLAN_SETTINGS.filter((k) => isPlain(raw) && typeof raw[k] === 'string').map((k) => [k, raw[k]]));
+  const words = (raw) => (Array.isArray(raw) ? raw.filter((x) => typeof x === 'string') : []);
+  const steps = (raw, read) => Object.fromEntries(Object.entries(isPlain(raw) ? raw : {}).filter(([id]) => !PRESET_BAD_KEYS.has(id)).map(([id, x]) => [id, read(x)]));
+  return { setup: { values, defaults: settings(message.defaults), steps: steps(message.steps, settings), order: words(message.order), after: steps(message.after, words) } };
 }
+// The plan Make an example writes, for a project that has none.
+const PLAN_EXAMPLE = {
+  v: 1,
+  name: 'Example plan',
+  about: 'Two steps, and the second waits for the first. Change it to what you need.',
+  review: 'model',
+  vars: { part: 'src' },
+  steps: [
+    { id: 'tests', title: 'Cover {{part}}', goal: 'Add the tests that are missing for {{part}}.' },
+    { id: 'tidy', title: 'Tidy {{part}}', goal: 'Tidy the code in {{part}}. Its tests must still pass.', after: ['tests'] },
+  ],
+};
+const PLAN_DOCS = 'https://github.com/r-spring/entomatica/blob/main/docs/reference.md#plans';
 const ATTACH_TARGET = /^(?:new|edit|task:[1-9]\d{0,8})$/;
 const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|com\d|lpt\d|conin\$|conout\$)(?:\..*)?$/i;
 // The name a pasted file is kept under, or undefined when its name tries to be a path: separators,
@@ -879,6 +930,24 @@ function modelsOf(found) {
     if (row.ultracode === true) own.ultracode = true;
     if (row.effort_names && typeof row.effort_names === 'object') {
       own.effortNames = Object.fromEntries(Object.entries(row.effort_names).filter(([e, name]) => effort(e) && line(name, 40)).map(([e, name]) => [e, line(name, 40)]));
+    }
+    if (row.orchestrator && typeof row.orchestrator === 'object' && !Array.isArray(row.orchestrator)) {
+      const readRole = (list) => (Array.isArray(list) ? list : [])
+        .filter((e) => e && typeof e.id === 'string' && e.id.trim() && e.id.length <= 200)
+        .map((e) => ({
+          id: e.id.trim(),
+          label: line(e.label, 120) || e.id.trim(),
+          efforts: (Array.isArray(e.efforts) ? e.efforts : []).filter(effort),
+        }));
+      const defaultPlannerFor = row.orchestrator.defaultPlannerFor && typeof row.orchestrator.defaultPlannerFor === 'object' && !Array.isArray(row.orchestrator.defaultPlannerFor)
+        ? Object.fromEntries(Object.entries(row.orchestrator.defaultPlannerFor).filter(([k, v]) => typeof k === 'string' && k.trim() && typeof v === 'string' && v.trim()).map(([k, v]) => [k.trim(), v.trim()]))
+        : {};
+      own.orchestrator = {
+        planners: readRole(row.orchestrator.planners),
+        executors: readRole(row.orchestrator.executors),
+        defaultPlannerFor,
+        defaultExecutor: line(row.orchestrator.defaultExecutor, 200),
+      };
     }
     out[row.provider] = own;
   }
@@ -1136,7 +1205,9 @@ class Client {
       post: (webview, message) => webview.postMessage(message),
     });
     this.output = undefined; // the error log, made the first time it is shown
-    this.lookNext = undefined;
+    this.lookWork = []; // what is still to be written: a whole look, or some of its parts
+    this.partsTold = '';
+    this.settingsShown = false; // a page has asked for this extension's settings, and follows them
     this.lookBusy = false;
     this.prefs_ = Promise.resolve();
     this.asked = undefined; // something a command wants the page to do once it is open
@@ -1175,6 +1246,7 @@ class Client {
     this.finishingIds = new Set();
     this.finishing = new Map();
     this.finishQueue = Promise.resolve();
+    this.goingOn = new Set(); // the tasks whose Resume has said its line, until the board shows it
     // Codex's panel (0.15.0): the tasks starting now, the log, what chatgpt.cliExecutable named when
     // this window last looked (so that a change by another app is said once), whether this window is
     // writing it now, and the connection last told to the pages.
@@ -1275,6 +1347,7 @@ class Client {
           this.syncPolicyPrefs();
         }
         if (event.affectsConfiguration('entomatica')) this.refresh();
+        if (event.affectsConfiguration('entomatica') && this.settingsShown) this.post(this.settingsMessage());
         // Codex's setting changed: said once if another app took it, and nothing is changed back.
         if (event.affectsConfiguration(CODEX_SECTION + '.' + CODEX_KEY)) this.codexSettingChanged();
         // Claude's or Grok's, by hand or in another window: their switches in Settings follow it.
@@ -1581,6 +1654,7 @@ class Client {
     if (this.state.mode !== 'board' || !this.board) return;
     webview.postMessage({ type: 'board', trusted: this.trusted, board: this.board });
     if (this.events.length) webview.postMessage({ type: 'events', events: this.events });
+    for (const known of this.prMessages()) webview.postMessage(known);
     webview.postMessage({ type: 'prefs', prefs: this.prefs });
     webview.postMessage({ type: 'look', look: this.look || {} });
     webview.postMessage({ type: 'accounts', accounts: this.accounts });
@@ -1599,7 +1673,7 @@ class Client {
 
   showStatus() {
     const board = this.state && this.state.mode === 'board' ? this.board : undefined;
-    if (!board) {
+    if (!board || !this.part('vscode.statusBar')) {
       this.status.hide();
       return;
     }
@@ -1712,7 +1786,7 @@ class Client {
         this.readChat();
         this.claudeByItself();
         return;
-      case 'board':
+      case 'board': {
         this.starting = false;
         if (!message.board || message.board.version !== SNAPSHOT_VERSION || !Array.isArray(message.board.tasks)) {
           this.setState({ mode: 'error', error: 'This board was written by a different version of the entomatica command. Update this extension.' });
@@ -1723,11 +1797,13 @@ class Client {
         this.doneInPanel(this.board, message.board);
         // With 0.16.0: a task that went Running or left it has its sign-in asked, where allowed.
         this.readAtRuns(this.board, message.board);
+        const first = !this.board;
         this.board = message.board;
         this.trusted = message.trusted !== false;
         this.adoptTerminals();
         this.pruneClosing();
         this.setState({ mode: 'board', error: '' });
+        if (first) for (const known of this.prMessages()) this.post(known);
         this.showStatus();
         // A worktree task the board says is due brings its work into the project folder.
         this.deliverDue();
@@ -1737,6 +1813,7 @@ class Client {
         this.scheduledStarts();
         this.codexByItself();
         break;
+      }
       case 'events': {
         if (!Array.isArray(message.events)) return;
         const last = this.events.length ? this.events[this.events.length - 1].id : 0;
@@ -1756,9 +1833,7 @@ class Client {
       case 'look': {
         // While a look from this window is on its way to the command, what the command still holds is old.
         if (this.lookBusy) return;
-        const look = message.look && typeof message.look === 'object' && !Array.isArray(message.look) ? message.look : {};
-        if (this.look && stable(look) === stable(this.look)) return;
-        this.look = look;
+        if (!this.takeLook(message.look)) return;
         break;
       }
       case 'accounts':
@@ -1944,14 +2019,18 @@ class Client {
       latest.set(id, said);
     }
     // The bell keeps each one, also with the messages turned off: it is only a list on the page.
+    const BELL = { 'needs-you': 'bell.needsYou', finished: 'bell.finished', error: 'bell.error' };
     for (const [id, said] of latest) {
+      if (!this.part(BELL[said.kind] || 'bell.other')) continue;
       const task = this.task(id);
       this.bell.push({ kind: said.kind, title: `${task ? `#${id} ${short(task.title)}` : `Task #${id}`} ${said.text}`, cardId: String(id) });
     }
     if (vscode.workspace.getConfiguration('entomatica').get('notifications', true) === false) return;
     for (const [id, said] of latest) {
+      const limit = said.text === 'stopped at a usage limit.';
       // limitStops says that one, with a sign-in to move to.
-      if (said.text === 'stopped at a usage limit.' && this.signing()) continue;
+      if (limit && this.signing()) continue;
+      if (!this.part(limit ? 'msg.limit' : said.kind === 'needs-you' ? 'msg.needsYou' : said.kind === 'finished' ? 'msg.finished' : 'msg.failed')) continue;
       const task = this.task(id);
       const name = task ? `#${id} ${short(task.title)}` : `Task #${id}`;
       const show = said.warn ? 'showWarningMessage' : 'showInformationMessage';
@@ -2146,7 +2225,7 @@ class Client {
     }
   }
 
-  // Controls: every how many turns a worktree task added from now on syncs its work to main. Tasks
+  // Settings: every how many turns a worktree task added from now on syncs its work to main. Tasks
   // already on the board keep their own setting.
   async deliverEvery(value) {
     if (!this.awake()) return;
@@ -2272,6 +2351,11 @@ class Client {
       if (this.codexPanelState() !== 'connected') return 'it opens in Codex\u2019s panel, and Codex in this window does not run through entomatica-codex yet.';
       return '';
     }
+    if (task.provider === 'grok') {
+      if (!vscode.extensions.getExtension(grokPanel.GROK_EXTENSION)) return 'it opens in Grok\u2019s panel, and the Grok extension is not installed in this VS Code profile.';
+      if (this.grokPanelState() !== 'connected') return 'it opens in Grok\u2019s panel, and Grok in this window does not run through entomatica-grok yet.';
+      return '';
+    }
     return `it opens in ${providerName(task)}\u2019s panel, which Entomatica cannot open.`;
   }
 
@@ -2389,6 +2473,14 @@ class Client {
     const search = this.prArgs(message.search);
     const out = await this.runQuiet(['pr', 'list', '--state', state, ...(search ? ['--search', search] : []), '--json'], 60000);
     let data; try { data = out.ok ? JSON.parse(out.stdout) : undefined; } catch { data = undefined; }
+    // The newest one from a task's own branch is that task's, and its card shows it.
+    const mine = {};
+    for (const pr of Array.isArray(data?.prs) ? data.prs : []) {
+      const id = Number(/^entomatica\/([1-9]\d{0,8})$/.exec(pr && pr.headRefName)?.[1]);
+      const known = mine[id] || this.keptPrs()[id]?.pr;
+      if (this.task(id)?.isolated && !(known && known.number > pr.number)) mine[id] = pr;
+    }
+    await this.keepPrs(mine);
     webview.postMessage({ type: 'prList', repo: data?.repo || null, prs: Array.isArray(data?.prs) ? data.prs : [],
       available: !!data || !/not on GitHub, GitLab|no Git remote/i.test(out.error), error: data ? '' : out.error || 'Could not read pull requests.' });
   }
@@ -2398,6 +2490,7 @@ class Client {
     const base = this.prArgs(message.base);
     const out = await this.runQuiet(['pr', 'preview', '--task', String(id), ...(base ? ['--base', base] : []), '--json'], 60000);
     let preview; try { preview = out.ok ? JSON.parse(out.stdout) : undefined; } catch { preview = undefined; }
+    if (preview?.existingPr) await this.keepPrs({ [id]: preview.existingPr });
     webview.postMessage({ type: 'prPreview', taskId: id, request: message.request, preview, error: preview ? '' : out.error || 'Could not read the PR preview.' });
   }
   async prCreate(id, webview, message) {
@@ -2427,7 +2520,31 @@ class Client {
     if (!atLeast(this.command, PR_CLI)) return this.tooOld('Pull requests', PR_CLI);
     const out = await this.runQuiet(['pr', 'status', '--task', String(id), '--json'], 60000);
     let data; try { data = out.ok ? JSON.parse(out.stdout) : undefined; } catch { data = undefined; }
-    webview.postMessage({ type: 'prStatus', taskId: id, pr: data?.pr || null, error: data ? '' : out.error || '' });
+    if (data) await this.keepPrs({ [id]: data.pr || null });
+    else webview.postMessage({ type: 'prStatus', taskId: id, pr: null, error: out.error || 'The command answered with something this board cannot read.' });
+  }
+  // What was last read of each task's pull request, by task id: { pr, at }. It is kept with this
+  // folder's own state, so that its card still shows it after the window is loaded again, with the
+  // time it was read. Nothing here reads one by itself.
+  keptPrs() {
+    const kept = this.context.workspaceState.get('prs', {})[this.root()];
+    return isPlain(kept) ? kept : {};
+  }
+  prMessages() {
+    return Object.entries(this.keptPrs()).filter(([id]) => this.task(Number(id))).map(([id, { pr, at }]) => ({ type: 'prStatus', taskId: Number(id), pr, at, error: '' }));
+  }
+  async keepPrs(found) {
+    const ids = Object.keys(found);
+    if (!ids.length) return;
+    // A task taken off the board takes its own along.
+    const kept = Object.fromEntries(Object.entries(this.keptPrs()).filter(([id]) => this.task(Number(id))));
+    const at = Date.now();
+    for (const id of ids) {
+      if (found[id]) kept[id] = { pr: found[id], at };
+      else delete kept[id];
+    }
+    await this.context.workspaceState.update('prs', { ...this.context.workspaceState.get('prs', {}), [this.root()]: kept });
+    for (const id of ids) this.post({ type: 'prStatus', taskId: Number(id), pr: found[id], at, error: '' });
   }
 
   async readDaily(webview) {
@@ -2695,6 +2812,9 @@ class Client {
     if (!title) return;
     const provider = PROVIDERS[form.provider] ? form.provider : '';
     let place = PLACES.includes(form.place) ? form.place : 'terminal';
+    const goalMode = form.goalMode === true && (provider === 'codex' || provider === 'antigravity');
+    const swarmMode = form.swarmMode === true && provider === 'antigravity';
+    if (goalMode && provider === 'codex') place = 'panel';
     if (place === 'panel' && provider === 'antigravity' && !atLeast(this.command, PANELING)) return this.tooOld('Opening a task in Antigravity\u2019s panel', PANELING);
     if (place === 'panel' && provider === 'codex' && !atLeast(this.command, CODEX_PANELING)) return this.tooOld('Opening a task in Codex\u2019s panel', CODEX_PANELING);
     if (place === 'panel' && !['claude', 'antigravity', 'codex', ...(atLeast(this.command, GROK_PANELING) ? ['grok'] : [])].includes(provider)) place = 'terminal';
@@ -2704,11 +2824,26 @@ class Client {
     if (form.worktree) args.push('--worktree');
     if (provider) {
       args.push('--provider', provider);
+      const isAgyOrch = provider === 'antigravity' && agy.isOrchestrator(word(form.model));
       // The agent's own settings, exactly as the form gave them. Nothing is added to them.
-      for (const key of ['model', 'effort', 'account']) if (word(form[key])) args.push('--' + key, word(form[key]));
+      for (const key of ['model', 'effort', 'account']) {
+        if (key === 'effort' && isAgyOrch) continue;
+        if (word(form[key])) args.push('--' + key, word(form[key]));
+      }
       if (PERMISSIONS.includes(form.permission)) args.push('--permission', form.permission);
       // The form has it only where the command says the agent takes it.
       if (ULTRACODE.includes(form.ultracode)) args.push('--ultracode', form.ultracode);
+      if (goalMode) args.push('--goal');
+      if (swarmMode) args.push('--swarm');
+      if (isAgyOrch) {
+        const orch = cleanAgyOrchestrator(form.agyOrchestrator);
+        if (orch) {
+          if (orch.planner) args.push('--agy-planner', orch.planner);
+          if (orch.plannerEffort) args.push('--agy-planner-effort', orch.plannerEffort);
+          if (orch.executor) args.push('--agy-executor', orch.executor);
+          if (orch.executorEffort) args.push('--agy-executor-effort', orch.executorEffort);
+        }
+      }
     }
     if (place !== 'terminal') args.push('--place', place);
     if (positive(form.parent)) args.push('--parent', String(form.parent));
@@ -2830,6 +2965,21 @@ class Client {
       }
       args.push('--' + key, val);
     }
+    if (typeof changes.goalMode === 'boolean') args.push(changes.goalMode ? '--goal' : '--no-goal');
+    if (typeof changes.swarmMode === 'boolean') args.push(changes.swarmMode ? '--swarm' : '--no-swarm');
+    if (Object.hasOwn(changes, 'agyOrchestrator')) {
+      const orch = cleanAgyOrchestrator(changes.agyOrchestrator);
+      if (!orch) {
+        args.push('--no-agy-orchestrator');
+      } else {
+        args.push(
+          '--agy-planner', orch.planner || '',
+          '--agy-planner-effort', orch.plannerEffort || '',
+          '--agy-executor', orch.executor || '',
+          '--agy-executor-effort', orch.executorEffort || '',
+        );
+      }
+    }
     const after = typeof changes.after === 'string' ? changes.after : undefined;
     const checks = Array.isArray(changes.checks) ? changes.checks : undefined;
     if (!this.order(args, after, checks, true)) return false;
@@ -2943,12 +3093,11 @@ class Client {
   // What Finish does about the remote for a task in Review, and whether it keeps the task's folder
   // and branch: this board's own settings, which the command reads too.
   finishPush() {
-    let kept;
+    // Set from a terminal it may be the bare word.
+    let kept = this.prefs['ui.finish-push'];
     try {
-      kept = JSON.parse(this.prefs['ui.finish-push']);
-    } catch {
-      kept = undefined;
-    }
+      kept = JSON.parse(kept);
+    } catch {}
     return FINISH_PUSH.includes(kept) ? kept : 'push';
   }
 
@@ -3393,20 +3542,28 @@ class Client {
   // entomatical.task.resume and entomatical.task.rename; media/board/
   // card-parts.js: checksButtons' Fix it; r-spring/entomatical development/entomatica at 1a7e7f0,
   // GNU GPL v3). Changed: each is made of the command's own verbs (requeue and start, edit --title,
-  // send), and Fix it sends the words the command kept of the failed checks, never the page's.
+  // send), and Fix it sends the words the command kept of the failed checks, never the page's. That
+  // Resume says "Resume." to the conversation is that app's too (src/extension.ts: resumeTask;
+  // src/board.ts: continueTaskNow). Changed: it goes the way a line typed on a card goes.
 
-  // Resume, the way on that keeps the conversation: the task goes back to Queued and starts at once,
-  // from Review, Failed or Done, or from a ticket nobody took. It only goes back to Queued, and says
-  // why, when it has never run, no slot is free, the board is not trusted here or it waits for
-  // another task. Stopped at a usage limit (0.16.0), it goes on now or once the limit resets, as the
-  // person says.
+  // Resume, the way on that keeps the conversation. A session that is open, its turn over, goes on
+  // where it is. One that ended goes back to Queued and starts at once, from Review, Failed or Done,
+  // or from a ticket nobody took, and goes on once it is open again; from Done it is only opened. It
+  // only goes back to Queued, and says why, when it has never run, no slot is free, the board is not
+  // trusted here or it waits for another task. Stopped at a usage limit (0.16.0), it goes on now, or
+  // is opened once the limit resets, as the person says.
   async resumeTask(id) {
     const task = this.task(id);
     if (!task || !this.awake()) return;
+    if (this.finishingIds.has(id)) {
+      vscode.window.showInformationMessage(`Entomatica: the Finish of #${id} ${short(task.title)} is under way, so nothing was resumed.`);
+      return;
+    }
     if (task.state === 'starting' && task.ticket) {
       await this.start(id);
       return;
     }
+    if (task.state === 'running' && task.attention === 'idle') return this.goOn(task);
     if (!['review', 'failed', 'done'].includes(task.state)) return;
     const name = `#${id} ${short(task.title)}`;
     const ran = Number.isInteger(task.attempt) && task.attempt >= 1;
@@ -3416,7 +3573,7 @@ class Client {
       const later = 'Wait for the reset';
       const answer = await vscode.window.showWarningMessage(
         `Resume ${name}?`,
-        { modal: true, detail: `It stopped at a usage limit. Either way it goes on with the same conversation.\n\n${later} starts it by itself once its sign-in\u2019s limit resets, while an editor window has this board open.` },
+        { modal: true, detail: `It stopped at a usage limit. ${now} opens the same conversation again${saysOpen(task) ? ` and sends it \u201c${GO_ON}\u201d as your message` : ''}.\n\n${later} opens it by itself once its sign-in\u2019s limit resets, while an editor window has this board open. Nothing is sent to it then.` },
         now,
         later,
       );
@@ -3431,6 +3588,77 @@ class Client {
       return;
     }
     await this.start(id, false, { freshTicket: true });
+    // Not waited for: a conversation takes a while to open.
+    if (task.state !== 'done' && saysOpen(task)) this.goOnOnceOpen(task).catch((error) => vscode.window.showErrorMessage(`Entomatica: nothing was sent to ${name}. ${reason(error)}`));
+  }
+
+  // Say "Resume." to a session whose turn is over, once it is in front for the person to see. A
+  // second press before the board shows that it went on says nothing more.
+  async goOn(task, show = true) {
+    const id = task.id;
+    if (this.goingOn.has(id)) return;
+    this.goingOn.add(id);
+    try {
+      if (!this.terminals.has(id) && this.adoptTerminals()) this.setState();
+      if (!task.held && task.place !== 'panel' && !this.terminals.has(id)) {
+        vscode.window.showInformationMessage(`Entomatica: #${id} ${short(task.title)} runs in a terminal of another window. Type there to go on.`);
+        return;
+      }
+      if (show) await this.showTask(id);
+      if (!(await this.sayTo(task, GO_ON))) return;
+      await this.until(() => {
+        const now = this.task(id);
+        return this.gone || !now || now.attempt !== task.attempt || now.state !== 'running' || now.attention !== 'idle';
+      }, GO_ON_SEEN);
+    } finally {
+      this.goingOn.delete(id);
+    }
+  }
+
+  // The rest of Resume for a session that had ended: once its conversation is open again and waits at
+  // its prompt, it goes on as an open one does. One at work by then is left to it, and so is a new
+  // conversation, which was given its task's prompt.
+  async goOnOnceOpen(before) {
+    const id = before.id;
+    const again = () => {
+      const task = this.task(id);
+      return !this.gone && task && task.state === 'running' && task.attempt > before.attempt ? task : undefined;
+    };
+    const waits = (task) => !!task && task.attention === 'idle' && task.session === before.session;
+    await this.until(() => this.gone || !this.task(id) || !!(again() && again().attention), GO_ON_OPEN);
+    const open = again();
+    if (open && !open.attention) vscode.window.showWarningMessage(`Entomatica: #${id} ${short(open.title)} was opened again, but it has not said that it waits at its prompt, so nothing was sent to it.`);
+    if (!waits(open)) return;
+    if (open.place !== 'panel') await new Promise((done) => setTimeout(done, GO_ON_SETTLE));
+    const task = again();
+    if (waits(task) && !this.finishingIds.has(id)) await this.goOn(task, false);
+  }
+
+  // One line said in the person's name to a task's open session, wherever this window reaches it. What
+  // stood in the way is said here. Answers whether it went.
+  async sayTo(task, text) {
+    const id = task.id;
+    // A held session, and Antigravity's, Codex's and Grok's panels, as from the box on the card.
+    if (task.held || (task.place === 'panel' && task.provider !== 'claude')) return this.typeIn(id, { text });
+    if (task.place === 'panel') {
+      // Claude Code has no command that sends a message in its panel. The process that runs the
+      // conversation takes the line from the board and hands it to claude, and the panel shows it.
+      let out;
+      try {
+        out = await this.withFile('type', text, (file) => this.runQuiet(['type', String(id), '--text-file', file, '--enter']));
+      } catch (error) {
+        out = { ok: false, error: reason(error) };
+      }
+      if (!out.ok) vscode.window.showWarningMessage(`Entomatica: nothing was sent to #${id} ${short(task.title)}. Type in its panel to go on. ${out.error || 'The command did not say why.'}`);
+      return out.ok;
+    }
+    const terminal = this.terminals.get(id);
+    if (!terminal) return false;
+    // The Enter by itself, a moment later: a program that gets both at once takes them for a paste.
+    terminal.sendText(text, false);
+    await new Promise((done) => setTimeout(done, 150));
+    terminal.sendText('', true);
+    return true;
   }
 
   // Why a task that goes back to Queued cannot start now, or nothing.
@@ -3999,7 +4227,7 @@ class Client {
     const other = provider !== task.provider;
     const next = choice.next === true && !other && this.signing() ? await this.nextFor(id, task.attempt) : undefined;
     if (choice.next === true && !other && (!next || !next.next)) {
-      if (next) vscode.window.showWarningMessage(`Entomatica: no other ${PROVIDERS[provider]} sign-in can take ${name} now. Open Carry on\u2026 again.`);
+      if (next) vscode.window.showWarningMessage(`Entomatica: no other ${PROVIDERS[provider]} account can take ${name} now. Open Carry on\u2026 again.`);
       return;
     }
     const args = start === 'handoff' ? [] : ['--no-handoff'];
@@ -4211,7 +4439,7 @@ class Client {
         // A command that could not run says why. One that ran and read nothing printed every
         // sign-in's own reason, which the Accounts list shows, so the message stays short.
         const why = /^Command failed/.test(out.error) ? '' : out.error;
-        vscode.window.showWarningMessage('Entomatica: ' + (why || 'none of the sign-ins asked could be read. The Accounts list says why for each one.'));
+        vscode.window.showWarningMessage('Entomatica: ' + (why || 'none of the accounts asked could be read. The Accounts list says why for each one.'));
       }
     } finally {
       this.syncing = false;
@@ -4411,7 +4639,7 @@ class Client {
     // Codex's panel has this window's one sign-in, so on another one the task goes on in a terminal.
     if (plan.next && task.provider === 'codex' && task.place === 'panel' && atLeast(this.command, FINISH_VERBOSE)) Object.assign(plan, { place: 'terminal', args: ['--next', '--place', 'terminal'] });
     if (plan.next && this.movesOnItself()) return this.moveOn(id, plan);
-    if (vscode.workspace.getConfiguration('entomatica').get('notifications', true) === false) return;
+    if (vscode.workspace.getConfiguration('entomatica').get('notifications', true) === false || !this.part('msg.limit')) return;
     if (!plan.next) {
       const answer = await vscode.window.showWarningMessage(
         `Entomatica: ${name} stopped at a usage limit, and no other ${PROVIDERS[plan.provider]} sign-in can take it now.`,
@@ -5405,10 +5633,13 @@ class Client {
   // is handed to the command in a file that lives only while it runs, so that it is never on a
   // command line an error message could repeat, and it is kept nowhere: not in preferences, not in
   // a log. The page is told whether a line went, by the number it gave it, so that a line that did
-  // not go is put back in its box.
+  // not go is put back in its box. Answers the same.
   async typeIn(id, message, webview) {
     const ask = positive(message.ask);
-    const answer = (ok) => (webview && ask ? webview.postMessage({ type: 'typed', id, ask, ok }) : undefined);
+    const answer = (ok) => {
+      if (webview && ask) webview.postMessage({ type: 'typed', id, ask, ok });
+      return ok;
+    };
     const task = this.task(id);
     if (!task || !this.awake()) return answer(false);
     const name = `#${id} ${short(task.title)}`;
@@ -5449,35 +5680,120 @@ class Client {
   // ---- The look, and what one board remembers ----------------------------------------------------
 
   // The look belongs to the user and every board and client shares it, so the command keeps it.
-  // The newest one wins: a look still on its way is replaced by the one after it.
+  // A look saved whole is what the page shows, so it stands for everything still to be written.
   saveLook(look, from) {
     if (!look || typeof look !== 'object' || Array.isArray(look)) return;
     if (Buffer.byteLength(JSON.stringify(look)) > LOOK_LIMIT) {
       vscode.window.showErrorMessage('Entomatica: that look is larger than 512 KiB and was not saved.');
       return;
     }
+    this.lookWork = [{ look }];
+    return this.showLook(look, from);
+  }
+
+  // Parts of the board that were set in Settings. Only those are written, so what another board or a
+  // terminal set meanwhile stays. A command too old to know them is given the whole look.
+  saveLookParts(message, from) {
+    if (!atLeast(this.command, LOOK_PARTS)) return this.saveLook(message.look, from);
+    const given = message.set && typeof message.set === 'object' && !Array.isArray(message.set) ? message.set : {};
+    const set = Object.entries(given).filter(([id, value]) => PARTS.has(id) && (typeof value === 'boolean' || typeof value === 'string' || Number.isInteger(value)));
+    const unset = (Array.isArray(message.unset) ? message.unset : []).filter((id) => PARTS.has(id));
+    if (!set.length && !unset.length) return;
+    this.lookWork.push({ set, unset });
+    return this.showLook(message.look, from);
+  }
+
+  showLook(look, from) {
+    if (this.takeLook(look)) for (const sink of this.sinks) if (sink.webview !== from) sink.webview.postMessage({ type: 'look', look: this.look });
+    if (!this.lookBusy) return this.writeLook();
+  }
+
+  // Whether it is another look than the one shown until now.
+  takeLook(given) {
+    const look = given && typeof given === 'object' && !Array.isArray(given) ? given : {};
+    if (this.look && stable(look) === stable(this.look)) return false;
     this.look = look;
-    for (const sink of this.sinks) if (sink.webview !== from) sink.webview.postMessage({ type: 'look', look });
-    this.lookNext = look;
-    if (!this.lookBusy) this.writeLook();
+    this.showParts();
+    return true;
   }
 
   async writeLook() {
+    const cli = cliPath();
     this.lookBusy = true;
     try {
-      while (this.lookNext) {
-        const text = JSON.stringify(this.lookNext);
-        this.lookNext = undefined;
-        const cli = cliPath();
-        if (!cli) return;
-        const out = await this.withFile('look', text, (file) => exec(cli, ['look', '--set-file', file]));
-        if (!out.ok) vscode.window.showErrorMessage('Entomatica: the look was not saved. ' + out.error);
+      while (cli && this.lookWork.length) {
+        const { look, set, unset } = this.lookWork.shift();
+        const calls = look ? [() => this.withFile('look', JSON.stringify(look), (file) => exec(cli, ['look', '--set-file', file]))]
+          : [set.length ? () => exec(cli, ['look', 'set', ...set.flatMap(([id, value]) => [id, String(value)])]) : null, unset.length ? () => exec(cli, ['look', 'unset', ...unset]) : null].filter(Boolean);
+        let refused = false;
+        for (const call of calls) {
+          const out = await call();
+          if (!out.ok) { refused = true; vscode.window.showErrorMessage('Entomatica: the look was not saved. ' + out.error); }
+        }
+        // What was set elsewhere while this was on its way, and what the command refused.
+        if (this.lookWork.length || (look && !refused)) continue;
+        const kept = await exec(cli, ['look']);
+        let now;
+        try { now = kept.ok ? JSON.parse(kept.stdout) : undefined; } catch { /* a look that cannot be read is left as it is shown */ }
+        if (now && !this.lookWork.length && this.takeLook(now)) this.post({ type: 'look', look: this.look });
       }
     } catch (error) {
       vscode.window.showErrorMessage('Entomatica: the look was not saved. ' + reason(error));
     } finally {
       this.lookBusy = false;
     }
+  }
+
+  // One part of the board as the shared look has it, or its default.
+  part(id) {
+    const known = PARTS.get(id), standard = known.default !== undefined ? known.default : !known.kind;
+    const kept = this.look && this.look.parts && typeof this.look.parts === 'object' ? this.look.parts[id] : undefined;
+    return typeof kept === typeof standard ? kept : standard;
+  }
+
+  // The parts that are the editor's own: the buttons over the board, the status bar and the bell.
+  showParts() {
+    const now = ['addTask', 'openBoard', 'search'].map((name) => [name, !this.part('vscode.' + name)]), told = JSON.stringify(now);
+    if (told !== this.partsTold && (this.partsTold || now.some(([, off]) => off))) {
+      this.partsTold = told;
+      for (const [name, off] of now) vscode.commands.executeCommand('setContext', 'entomatica.off.' + name, off);
+    }
+    this.bell.keep(this.part('bell.keep'));
+    this.showStatus();
+  }
+
+  // ---- This extension's settings, on the board's Settings page -----------------------------------
+
+  // As VS Code Settings lists them: each with its name, what it takes, and whether it was set.
+  settingsMessage() {
+    const config = vscode.workspace.getConfiguration('entomatica');
+    const words = (text) => text.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, (c) => c.toUpperCase());
+    const settings = Object.entries(SETTINGS_HERE).map(([key, about]) => {
+      const name = key.slice('entomatica.'.length), path_ = name.split('.').map(words), last = path_.pop(), seen = config.inspect ? config.inspect(name) : undefined;
+      return { key, name: path_.length ? `${path_.join(' › ')}: ${last}` : last, type: about.type, about: String(about.markdownDescription || about.description || '').replace(/[`*]|#(?=[\w.]+#)|(?<=[\w.])#/g, ''),
+        value: config.get(name, about.default), own: !!seen && [seen.globalValue, seen.workspaceValue, seen.workspaceFolderValue].some((v) => v !== undefined),
+        ...(about.enum ? { choices: about.enum.map((value, i) => [value, (about.enumItemLabels || [])[i] || value, false, (about.enumDescriptions || [])[i] || '']) } : {}),
+        ...(about.minimum !== undefined ? { min: about.minimum } : {}), ...(about.maximum !== undefined ? { max: about.maximum } : {}) };
+    });
+    return { type: 'vscodeSettings', settings };
+  }
+
+  // One of them, changed on the board: where it has a value already, else for every folder. Nothing
+  // given puts it back to its default.
+  async setSetting(key, value) {
+    const about = typeof key === 'string' && Object.hasOwn(SETTINGS_HERE, key) ? SETTINGS_HERE[key] : undefined;
+    if (!about) return;
+    const fits = value === undefined || (about.enum ? about.enum.includes(value)
+      : about.type === 'boolean' ? typeof value === 'boolean'
+      : about.type === 'number' || about.type === 'integer' ? Number.isFinite(value) && (about.type !== 'integer' || Number.isInteger(value)) && value >= (about.minimum ?? -Infinity) && value <= (about.maximum ?? Infinity)
+      : about.type === 'array' ? Array.isArray(value) && value.every((v) => typeof v === 'string') : typeof value === 'string');
+    if (fits) {
+      const config = vscode.workspace.getConfiguration('entomatica'), name = key.slice('entomatica.'.length), seen = config.inspect(name) || {}, { Global, Workspace, WorkspaceFolder } = vscode.ConfigurationTarget;
+      const has = [[WorkspaceFolder, seen.workspaceFolderValue], [Workspace, seen.workspaceValue], [Global, seen.globalValue]].filter(([, kept]) => kept !== undefined).map(([target]) => target);
+      if (value === undefined) for (const target of has) await config.update(name, undefined, target);
+      else await config.update(name, value, has[0] ?? Global);
+    }
+    this.post(this.settingsMessage());
   }
 
   // What one board remembers for its clients: pinned tasks and each workspace's lists. One at a
@@ -5873,6 +6189,7 @@ class Client {
     owner.folder = typeof ready.folder === 'string' ? ready.folder : '';
     owner.model = typeof ready.model === 'string' ? ready.model : '';
     owner.effort = typeof ready.effort === 'string' ? ready.effort : '';
+    owner.orchestrator = cleanAgyOrchestrator(ready.orchestrator);
     // From here, a step that fails tells the owner the attempt ended, and why.
     const end = (how, why) => {
       owner.quiet = true;
@@ -5883,7 +6200,7 @@ class Client {
     let model = '';
     if (!conversation) {
       try {
-        const begun = await panel.begin({ folder: owner.folder, repository: typeof ready.project === 'string' ? ready.project : '', model: owner.model || undefined, effort: owner.effort || undefined });
+        const begun = await panel.begin({ folder: owner.folder, repository: typeof ready.project === 'string' ? ready.project : '', model: owner.model || undefined, effort: owner.effort || undefined, orchestrator: owner.orchestrator });
         conversation = begun.conversation;
         model = typeof begun.model === 'string' ? begun.model : '';
       } catch (error) {
@@ -5909,7 +6226,7 @@ class Client {
     if (prompt && !owner.closing && !owner.gone) {
       owner.settle = Date.now() + SETTLE;
       try {
-        await panel.send(conversation, prompt, { model: owner.model || undefined, effort: owner.effort || undefined });
+        await panel.send(conversation, prompt, { model: owner.model || undefined, effort: owner.effort || undefined, orchestrator: owner.orchestrator });
       } catch (error) {
         // A send that failed half way may have started a turn the board would not follow.
         await panel.stop(conversation).catch(() => undefined);
@@ -5935,7 +6252,7 @@ class Client {
     } catch (error) {
       return { error: reason(error) };
     }
-    const owner = { id, kind, child, rest: '', said: '', waiters: [], conversation: '', thread: '', session: '', told: '', running: false, settle: 0, missing: 0, closing: false, gone: false, quiet: false, title: '', folder: '', model: '', effort: '' };
+    const owner = { id, kind, child, rest: '', said: '', waiters: [], conversation: '', thread: '', session: '', told: '', running: false, settle: 0, missing: 0, closing: false, gone: false, quiet: false, title: '', folder: '', model: '', effort: '', orchestrator: undefined };
     // Its ready line, waited for before anything it says can be read.
     owner.first = this.ownerAnswer(owner, (m) => !!(m.ready && typeof m.ready === 'object'), READY_WAIT);
     child.stdout.setEncoding('utf8');
@@ -6194,7 +6511,7 @@ class Client {
     }
     try {
       owner.settle = Date.now() + SETTLE;
-      await this.antigravity().send(owner.conversation, text, { model: owner.model || undefined, effort: owner.effort || undefined });
+      await this.antigravity().send(owner.conversation, text, { model: owner.model || undefined, effort: owner.effort || undefined, orchestrator: owner.orchestrator });
     } catch (error) {
       vscode.window.showErrorMessage(`Entomatica: nothing was sent to ${name}. ${reason(error)}`);
       return false;
@@ -6944,6 +7261,10 @@ class Client {
           untitled: message.untitled === true,
           // Every how many turns a worktree task's work is delivered, with a 0.9.0 command.
           deliver: message.deliver,
+          // Launch modes: Codex/Antigravity Goal mode, Antigravity Swarm mode, and Orchestrator planner/executor settings.
+          goalMode: message.goalMode === true,
+          swarmMode: message.swarmMode === true,
+          agyOrchestrator: cleanAgyOrchestrator(message.agyOrchestrator),
           // The labels of a Long Horizon test case at the end of the prompt, checked again in add().
           longHorizon: message.longHorizon && typeof message.longHorizon === 'object' ? message.longHorizon : undefined,
         });
@@ -7107,6 +7428,13 @@ class Client {
         return this.ask({ type: message.type === 'agentBefore' ? 'agent_before' : 'agent_entry', id: message.id, agent: message.agent, o: message.o, i: Number.isSafeInteger(message.i) && message.i >= 0 ? message.i : 0 });
       case 'look':
         return this.saveLook(message.look, webview);
+      case 'lookParts':
+        return this.saveLookParts(message, webview);
+      case 'vscodeSettings':
+        this.settingsShown = true;
+        return webview.postMessage(this.settingsMessage());
+      case 'vscodeSetting':
+        return this.setSetting(message.key, message.value);
       case 'pref':
         return this.savePref(message.key, message.value);
       case 'watch': {
@@ -7127,12 +7455,9 @@ class Client {
         return this.openPanel();
       case 'settings':
         return this.openSettings('all');
-      // Settings… at the end of a card's, a provider's or a lane's menu.
+      // VS Code's own page of this extension's settings, from the board's Settings.
       case 'openSettings':
         return this.openSettings(message.about);
-      // F128: Settings gear picker covering All, Speech / Dictate, Card Terminal, Usage, etc.
-      case 'openSettingsMenu':
-        return timings.openSettingsMenu(vscode, (topic) => (topic === 'usageMeters' ? webview.postMessage({ type: 'usageMeters' }) : this.openSettings(topic)));
       // The banner of a newer sidebar, and the palette command: asked first.
       case 'restartExtensions':
         return this.restartExtensions();
@@ -7196,6 +7521,8 @@ class Client {
       case 'profileApply':
         return this.handleProfileMessage(message, webview);
       // F72 / F116: plan setup UI host messages.
+      case 'planPick':
+        return this.pickPlan(webview);
       case 'planPreview':
       case 'planRun':
       case 'planPresetSave':
@@ -7699,72 +8026,122 @@ class Client {
     return undefined;
   }
 
+  // Run a plan\u2026 (plan-setup.js): the project's plans, as the command lists them, for the person to
+  // pick one. The page is given what its file says and draws the window. Nothing is queued or started.
+  async pickPlan(webview) {
+    if (!this.awake()) return undefined;
+    if (!atLeast(this.command, WAVE5_CLI)) return this.tooOld('Run a plan', WAVE5_CLI);
+    const folder = path.join(this.root(), '.entomatica', 'plans');
+    const out = await this.runQuiet(['plans', 'list', '--json'], 30000);
+    let found;
+    try { found = out.ok ? JSON.parse(out.stdout) : undefined; } catch { found = undefined; }
+    if (!Array.isArray(found)) return vscode.window.showErrorMessage(`Entomatica: the plans could not be listed. ${out.error || ''}`.trim());
+    const items = found.filter((p) => p && PLAN_REL.test(p.rel)).map((p) => ({
+      label: p.name || p.rel, description: p.rel, detail: p.error ? `Cannot run: ${p.error}` : p.about || '', plan: p,
+    }));
+    if (!items.length) return this.noPlans();
+    const pick = await vscode.window.showQuickPick(items, { title: 'Run a plan', placeHolder: 'Pick a plan. Its agent and settings come next.', matchOnDescription: true, matchOnDetail: true });
+    if (!pick) return undefined;
+    const { rel, error } = pick.plan;
+    const file = path.join(folder, ...rel.split('/'));
+    const wrong = async (why) => {
+      const answer = await vscode.window.showWarningMessage(`Entomatica: plan ${rel} cannot run. ${why}`, 'Open file');
+      if (answer === 'Open file') await vscode.window.showTextDocument(vscode.Uri.file(file));
+    };
+    if (error) return wrong(error);
+    let plan, hash;
+    try {
+      const bytes = fs.readFileSync(file);
+      hash = crypto.createHash('sha256').update(bytes).digest('hex');
+      plan = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
+    } catch (err) {
+      return wrong(reason(err));
+    }
+    const opened = { file: rel, plan, hash, presets: this.readPlanPresets() };
+    return webview ? webview.postMessage({ type: 'planSetupOpen', ...opened }) : this.pageDo('planSetup', opened);
+  }
+
+  async noPlans() {
+    const answer = await vscode.window.showInformationMessage(
+      'Entomatica: this project has no plan yet. A plan is a JSON file in .entomatica/plans/shared that lists steps, each a task with a title and a goal.',
+      'Make an example', 'Open the docs',
+    );
+    if (answer === 'Open the docs') return vscode.env.openExternal(vscode.Uri.parse(PLAN_DOCS));
+    if (answer !== 'Make an example') return undefined;
+    const out = await this.runQuiet(['plans', 'resolve-path', 'shared/example.plan.json'], 15000);
+    try {
+      if (!out.ok || !out.stdout.trim()) throw new Error(out.error || 'The command did not say where plans go.');
+      const file = out.stdout.trim();
+      fs.writeFileSync(file, JSON.stringify(PLAN_EXAMPLE, null, 2) + '\n', { flag: 'wx' });
+      return await vscode.window.showTextDocument(vscode.Uri.file(file));
+    } catch (err) {
+      return vscode.window.showErrorMessage(`Entomatica: the example was not made. ${reason(err)}`);
+    }
+  }
+
+  // `plans preview` or `plans approve`, with what the person chose in a file of its own.
+  async planCommand(verb, file, setup) {
+    const out = await this.withFile('plan-setup', JSON.stringify(setup), (at) => this.runQuiet(['plans', verb, file, '--setup-file', at, '--json'], 30000));
+    if (out.ok || !/Unknown option --setup-file/.test(out.error)) return out;
+    return { ...out, error: `Run a plan needs a newer entomatica command than ${this.command}. Install the current one: this window starts using it by itself.` };
+  }
+
+  // The plan as the person set it up, after they confirm: its tasks are added, and none is started.
+  // Whether they were.
+  async runPlan(message) {
+    const no = (text) => {
+      vscode.window.showErrorMessage(text);
+      return false;
+    };
+    if (!validPlanFile(message.file)) return no('Invalid plan file path.');
+    const { setup, error } = planSetup(message);
+    if (error) return no(error);
+    if (message.digest !== undefined && message.digest !== null && message.digest !== ''
+      && (typeof message.digest !== 'string' || !PLAN_DIGEST.test(message.digest))) return no('Invalid plan approval digest.');
+    const file = message.file.trim();
+    const pick = await vscode.window.showWarningMessage(
+      `Add the tasks of plan "${file}" to Queued?`,
+      { modal: true, detail: 'A copy of the plan as it is now is kept with them. Nothing is started.' },
+      'Run plan',
+    );
+    if (pick !== 'Run plan') return false;
+    const approved = await this.planCommand('approve', file, setup);
+    if (!approved.ok) return no(`Entomatica: plan "${file}" was not run, and nothing was queued. ${approved.error}`);
+    let made;
+    try { made = JSON.parse(approved.stdout || '{}'); } catch (err) { return no(`Entomatica: approving plan "${file}" gave invalid JSON, so nothing was queued. ${reason(err)}`); }
+    // The command read the plan again just now. Only the one the person was shown is run.
+    if (message.digest && made.digest !== message.digest) {
+      return no(`Entomatica: plan "${file}" has changed since its preview, or its values have, so nothing was queued. Preview it again, then Run plan.`);
+    }
+    if (message.hash && made.plan_hash !== message.hash) {
+      return no(`Entomatica: plan "${file}" has changed since you opened it, so nothing was queued. Open it again from Run a plan\u2026`);
+    }
+    if (!validNonFlag(made.snapshot)) return no(`Entomatica: approving plan "${file}" did not say where its copy is, so nothing was queued.`);
+    const launched = await this.runQuiet(['plans', 'run', made.snapshot.trim(), '--json'], 30000);
+    if (!launched.ok) return no(`Entomatica: plan "${file}" was not run. ${launched.error}`);
+    let count = 0;
+    try { count = Object.keys(JSON.parse(launched.stdout).created).length; } catch { /* said without a number */ }
+    vscode.window.showInformationMessage(`Entomatica: ${count === 1 ? 'the task' : count ? `the ${count} tasks` : 'the tasks'} of plan "${file}" ${count === 1 ? 'is' : 'are'} in Queued. Nothing was started.`);
+    return true;
+  }
+
   async handlePlanMessage(message, webview) {
     if (!this.awake()) return undefined;
     if (!atLeast(this.command, WAVE5_CLI)) return this.tooOld('Run a plan', WAVE5_CLI);
     if (message.type === 'planPreview') {
-      if (!validPlanFile(message.file)) {
-        webview.postMessage({ type: 'planPreviewResult', preview: null, error: 'Invalid plan file path.' });
-        return undefined;
-      }
-      const vars = collectPlanVars(message);
-      if (vars.error) {
-        webview.postMessage({ type: 'planPreviewResult', preview: null, error: vars.error });
-        return undefined;
-      }
-      const file = message.file.trim();
-      const res = await this.runQuiet(['plans', 'preview', file, ...vars.args, '--json'], 30000);
-      if (res.ok) {
-        try { webview.postMessage({ type: 'planPreviewResult', preview: JSON.parse(res.stdout || '{}'), error: null }); }
-        catch (err) { webview.postMessage({ type: 'planPreviewResult', preview: null, error: reason(err) }); }
-      } else {
-        webview.postMessage({ type: 'planPreviewResult', preview: null, error: res.error || 'Plan preview failed.' });
-      }
+      const said = (preview, error) => void webview.postMessage({ type: 'planPreviewResult', preview, error });
+      if (!validPlanFile(message.file)) return said(null, 'Invalid plan file path.');
+      const { setup, error } = planSetup(message);
+      if (error) return said(null, error);
+      const res = await this.planCommand('preview', message.file.trim(), setup);
+      if (!res.ok) return said(null, res.error || 'Plan preview failed.');
+      let preview;
+      try { preview = JSON.parse(res.stdout || '{}'); } catch (err) { return said(null, reason(err)); }
+      if (message.hash && preview.plan_hash !== message.hash) return said(null, 'The plan\u2019s file was changed while this window was open. Open it again from Run a plan\u2026');
+      return said(preview, null);
     } else if (message.type === 'planRun') {
-      if (!validPlanFile(message.file)) {
-        vscode.window.showErrorMessage('Invalid plan file path.');
-        return undefined;
-      }
-      const vars = collectPlanVars(message);
-      if (vars.error) {
-        vscode.window.showErrorMessage(vars.error);
-        return undefined;
-      }
-      if (message.digest !== undefined && message.digest !== null && message.digest !== ''
-        && (typeof message.digest !== 'string' || !PLAN_DIGEST.test(message.digest))) {
-        vscode.window.showErrorMessage('Invalid plan approval digest.');
-        return undefined;
-      }
-      const file = message.file.trim();
-      const pick = await vscode.window.showWarningMessage(
-        `Approve and run plan "${file}"?`,
-        { modal: true, detail: 'This snapshots the plan inputs and queues its tasks.' },
-        'Run plan',
-      );
-      if (pick !== 'Run plan') return undefined;
-      const approved = await this.runQuiet(['plans', 'approve', file, ...vars.args, '--json'], 30000);
-      if (!approved.ok) {
-        vscode.window.showErrorMessage(`Plan approval failed: ${approved.error}`);
-        return undefined;
-      }
-      let snap, digest;
-      try { ({ snapshot: snap, digest } = JSON.parse(approved.stdout || '{}')); }
-      catch (err) {
-        vscode.window.showErrorMessage(`Plan approval returned invalid JSON: ${reason(err)}`);
-        return undefined;
-      }
-      // The command read the plan again just now. Only the one the person was shown is run.
-      if (message.digest && digest !== message.digest) {
-        vscode.window.showErrorMessage(`Entomatica: plan "${file}" has changed since its preview, or its values have, so nothing was queued. Preview it again, then Run plan.`);
-        return undefined;
-      }
-      if (!validNonFlag(snap)) {
-        vscode.window.showErrorMessage('Plan approval did not return a valid snapshot path.');
-        return undefined;
-      }
-      const launched = await this.runQuiet(['plans', 'run', snap.trim(), '--json'], 30000);
-      if (launched.ok) vscode.window.showInformationMessage(`Entomatica: plan "${file}" queued.`);
-      else vscode.window.showErrorMessage(`Plan launch failed: ${launched.error}`);
+      const ok = await this.runPlan(message);
+      webview.postMessage({ type: 'planRunResult', ok, file: message.file });
     } else if (message.type === 'planPresetSave' || message.type === 'planPresetDelete') {
       const presets = this.readPlanPresets();
       const rawName = typeof message.name === 'string' ? message.name.trim() : '';
@@ -8363,6 +8740,7 @@ ${styles}
 <title>Entomatica</title>
 </head>
 <body data-view="${kind}">
+<script type="application/json" id="board-parts" nonce="${nonce}">${JSON.stringify(PART_LIST).replace(/</g, '\\u003c')}</script>
 ${scripts}
 </body>
 </html>`;
@@ -8470,7 +8848,7 @@ function activate(context) {
     command('connectGrokPanel', () => client.connectGrokPanel()),
     command('disconnectGrokPanel', () => client.disconnectGrokPanel()),
     command('manageProfileTemplates', () => client.pageDo('profiles')),
-    command('runPlan', () => client.pageDo('planSetup')),
+    command('runPlan', () => client.pickPlan()),
     // F199 / F176: the Pull Requests list, from the palette.
     command('openPrs', () => client.pageDo('prs')),
     command('planFirst', async () => {
@@ -8512,7 +8890,8 @@ function activate(context) {
       }),
       models: () => client.reviewModels(),
       tasks: () => client.reviewable(),
-      start: (taskId) => client.runQuiet(['start', String(taskId)]),
+      // Where the task opens, as Start on its card does, once the board has it.
+      start: async (id) => { if (await client.until(() => client.task(id))) await client.start(id, true); },
     });
     reviewEditor.register(context);
   } else {

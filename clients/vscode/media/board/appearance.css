@@ -2,7 +2,7 @@
  * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
  * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
  *   media/board/appearance.css (the data-* flags, theme variables and the theme editor dialog)
- * Changed: added the rules at the end for the Appearance dialog's Board group (animations and Show toggles).
+ * Changed: what is hidden is said by parts.json and drawn by parts.js, in place of the data-hide rules.
  */
 body[data-accent] .vs button.primary:not(.b) { background: var(--btn); color: var(--btn-fg); }
 body[data-accent-text] .vs button.primary:not(.b) { color: var(--btn-fg); }
@@ -81,11 +81,6 @@ body[data-inbox-list] .vs[data-look="inbox"] .ib { grid-template-columns: 208px 
 body[data-focus-side] .vs[data-look="focus"] .f-grid { grid-template-columns: minmax(0, 1fr) min(var(--focus-side-w), 50%); }
 body[data-term-height] .card-terminal-screen { height: var(--term-height); max-height: none; }
 
-body[data-hide~="ages"] .vs :is(.tile, .srow, .tb, .hero) .age { display: none; }
-body[data-hide~="providerBadges"] .vs .agent-tag:has(.provider-name) > .pb { display: none; }
-body[data-hide~="providerStrip"] .vs .usage-strip .up-pill { display: none; }
-body[data-hide~="agentKey"] .vs .agent-key { display: none; }
-
 body[data-scale] { zoom: var(--ui-scale); }
 body[data-scale] .card-terminal { zoom: calc(1 / var(--ui-scale)); }
 body[data-motion="off"] .vs .spin { animation: none; }
@@ -137,8 +132,3 @@ body[data-board-theme][data-density="spacious"] .vs .cmp { gap: 10px; }
 body[data-density="compact"] .theme-fields { gap: 5px; padding: 6px 8px; }
 body[data-density="spacious"] .theme-fields { gap: 12px; padding: 12px 14px; }
 @media (max-width: 680px) { .vs.theme-editor { width: calc(100% - 16px); max-height: 58vh; } }
-
-/* Entomatica: the Board group sits first in the dialog, above the theme picker. */
-.theme-fields > .theme-board { padding-top: 0; border-top: 0; }
-.theme-toggles { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 6px 2px 2px; }
-.theme-toggles > span { margin-right: 2px; color: var(--muted); }

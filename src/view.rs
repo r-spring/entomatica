@@ -251,6 +251,42 @@ pub fn detail(t: &Task, events: &[Event], more: &Value) -> Result<()> {
             writeln!(out, "  {name:<11} {}", clean(value))?;
         }
     }
+    if t.goal_mode || t.swarm_mode {
+        let mut modes = Vec::new();
+        if t.goal_mode {
+            modes.push("goal");
+        }
+        if t.swarm_mode {
+            modes.push("swarm");
+        }
+        writeln!(out, "  modes       {}", modes.join(", "))?;
+    }
+    if let Some(orch) = t.agy_orchestrator.as_ref().and_then(Value::as_object) {
+        let mut parts = Vec::new();
+        let planner = orch.get("planner").and_then(Value::as_str).unwrap_or("");
+        let planner_effort = orch.get("plannerEffort").and_then(Value::as_str).unwrap_or("");
+        if !planner.is_empty() || !planner_effort.is_empty() {
+            let p = [if planner.is_empty() { "default" } else { planner }, planner_effort]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            parts.push(format!("planner: {p}"));
+        }
+        let executor = orch.get("executor").and_then(Value::as_str).unwrap_or("");
+        let executor_effort = orch.get("executorEffort").and_then(Value::as_str).unwrap_or("");
+        if !executor.is_empty() || !executor_effort.is_empty() {
+            let e = [if executor.is_empty() { "default" } else { executor }, executor_effort]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            parts.push(format!("executor: {e}"));
+        }
+        if !parts.is_empty() {
+            writeln!(out, "  orchestrator {}", clean(&parts.join(" · ")))?;
+        }
+    }
     // A turn that ended with work still running, kept in Running. The label is not "held", which
     // `opens in` says of a session in a held terminal.
     if let Some(b) = &t.background {

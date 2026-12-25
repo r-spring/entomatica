@@ -82,6 +82,7 @@ function updateFocusBody(model, mode, slots) {
     }
   }
   if (mode === "narrow") syncChildren(slots.body, [...first, ...second]);
+  else if (!partOn("focus.side")) syncChildren(slots.body, first);
   else { syncChildren(f.firstCol, first); syncChildren(f.secondCol, second); syncChildren(slots.body, [f.grid]); }
 }
 function paintFocusDock(slots) {

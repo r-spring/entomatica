@@ -17,16 +17,16 @@
 // nothing is read here, and Refresh asks the editor to have the command ask again. Times are the
 // command's seconds. Use in IDE, the model chips, the folder notes and the Meters, Colors and Sync
 // models buttons are left out; with a 0.16.0 command a window's "runs out" and Daily usage are here,
-// as the command works them out (see each below). The meters' levels are fixed: 75 and 85
-// percent. A provider's own sign-in is left out of the list only when its program is not on this
+// as the command works them out (see each below). The meters' levels are in Settings: 75 and 85
+// percent at first. A provider's own sign-in is left out of the list only when its program is not on this
 // computer and nothing else names it. An older command keeps the list it had (shell.js).
 // New here, asked for by Robert on 20 December 2026: a click on a provider's pill opens this list on
 // that provider (shell.js), and each sign-in lists the tasks running on it, which the original's
 // list never did. A row opens its task's card. The tasks with no agent have a tab of their own.
-const USAGE_WARM = 75, USAGE_HOT = 85, USAGE_STALE = 30 * 60_000, LIMIT_KEPT = 7 * 86_400_000;
+const USAGE_STALE = 30 * 60_000, LIMIT_KEPT = 7 * 86_400_000;
 // Whether the command sends sign-ins and their allowances (0.6.0 and later).
 const usageOn = () => Array.isArray(state.usage);
-const usageLevel = (pct) => (pct >= USAGE_HOT ? "lv-hot" : pct >= USAGE_WARM ? "lv-warm" : "lv-ok");
+const usageLevel = (pct) => (pct >= (partValue("acct.hot") || 85) ? "lv-hot" : pct >= (partValue("acct.warm") || 75) ? "lv-warm" : "lv-ok");
 // The command's seconds, as milliseconds; 0 for never.
 const usageMs = (s) => (typeof s === "number" && Number.isFinite(s) && s > 0 ? s * 1000 : 0);
 // A provider's own sign-in here: the command marks it, and its folder may be one an environment
@@ -158,8 +158,8 @@ function stripEntry(provider, now = Date.now()) {
       scoped: most(read.filter((x) => x.scoped && x.shown && x.pct !== undefined).map((x) => x.pct)) };
   }).sort((a, b) => (!!a.lim - !!b.lim) || (a.wide < 0 ? 101 : a.wide) - (b.wide < 0 ? 101 : b.wide) || a.scoped - b.scoped || a.idx - b.idx);
   const best = scored[0], capped = scored.every((s) => s.lim), shown = best.read.filter((x) => x.shown), known = shown.filter((x) => x.pct !== undefined);
-  // At most four bars: the fullest, in the order the program gave them.
-  const keep = new Set([...known].sort((a, b) => b.pct - a.pct).slice(0, 4));
+  // The fullest few, in the order the program gave them.
+  const keep = new Set([...known].sort((a, b) => b.pct - a.pct).slice(0, partValue("strip.barsMost") || 4));
   const bars = known.filter((x) => keep.has(x)).map((x) => ({ word: x.word, label: x.label, pct: x.pct }));
   const who = signInWho(best.r), head = able.length > 1 ? `${able.length} ${name} sign-ins; most room on ${who}.` : `${name} on ${who}.`;
   const detail = shown.map((x) => `${x.word} ${x.pct !== undefined ? `${x.pct}%` : "not read"}${x.resets ? `, resets ${limitTime(x.resets, now)}` : ""}${x.runsOut ? `, ${runsOutText(x, now)}` : ""}`).join(" · ");
@@ -265,6 +265,7 @@ const signInOpen = new Set();
 const signInRefresh = iconButton("Refresh", "refresh", () => send("accountSync"));
 signInRefresh.title = "Ask each sign-in’s own program who is signed in and how much is used. No prompt is sent and no model is called.";
 signInRefresh.dataset.focusKey = "ac-refresh";
+asPart("acct.refresh", signInRefresh);
 let signInAge = el("span", { className: "age", hidden: true });
 const signInTabs = el("div", { className: "ac-tabs", ariaLabel: "Show one provider’s sign-ins", attr: { role: "tablist" }, hidden: true });
 const signInList = el("div", { className: "ac-list" });
@@ -277,6 +278,7 @@ const signInAdd = el("select", {
   },
 }, el("option", { value: "", textContent: "Add account" }), ...AGENT_PROVIDERS.map(([value, textContent]) =>
   el("option", { value, textContent, title: value === "antigravity" ? "Antigravity keeps one Google sign-in for this computer, so this signs it in." : "" })));
+asPart("acct.add", signInAdd);
 // ---- Daily usage (0.16.0) ----------------------------------------------------------------------
 // After the original app's F173, Daily usage in its Accounts popover (docs/
 // parity/FEATURES.md: "Daily usage", "No daily usage readings recorded yet.", "concurrent",
@@ -344,12 +346,13 @@ function takeDaily(m) {
 }
 
 // ---- Usage meters: which windows are shown ------------------------------------------------------
-// One switch for each window any sign-in of a provider has, under the Meters button, the Settings
-// gear's menu and a pill's menu. A switch works at once, on every board.
+// One switch for each window any sign-in of a provider has, under the Meters button and a
+// pill's menu. A switch works at once, on every board.
 let metersOpen = false;
 const metersBox = el("div", { className: "ac-meters", hidden: true, ariaLabel: "Usage meters to show", attr: { role: "group" } });
 const metersButton = button("Meters", () => { metersOpen = !metersOpen; paintSignIns(); }, "Choose which usage meters are shown, for each provider.", "b-ghost");
 metersButton.dataset.focusKey = "ac-meters";
+asPart("acct.meters", metersButton);
 function openMeters(provider = "") { metersOpen = true; setUi({ accounts: true, accountsProvider: provider, filtersOpen: false }); }
 function paintMeters(rows, filter) {
   metersButton.setAttribute("aria-expanded", String(metersOpen));
@@ -507,7 +510,7 @@ function paintSignIns() {
   paintDaily();
   if (!boardUi.accounts) return;
   const filter = boardUi.accountsProvider || "", rows = shownSignIns(), live = runningNow();
-  const key = stateHash([state.usage, state.limits, state.accounts, busy, filter, [...signInOpen], Math.floor(now / 60_000), rows.length, live.map(runSig), modelsRev, metersOpen, state.look?.meters]);
+  const key = stateHash([state.usage, state.limits, state.accounts, busy, filter, [...signInOpen], Math.floor(now / 60_000), rows.length, live.map(runSig), modelsRev, metersOpen, state.look?.meters, partsSig()]);
   if (key === signInsKey) return;
   signInsKey = key;
   const focusKey = signInsBox.contains(document.activeElement) ? document.activeElement.dataset.focusKey : undefined;

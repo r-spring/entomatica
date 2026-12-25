@@ -1,4 +1,4 @@
-//! The agent chat board (F218): an append-only list of notes that any card, or Robert, can post and
+//! The agent chat board (F218): an append-only list of notes that any card, or the user, can post and
 //! any card can read. A priority note is injected into the sessions it names, and only parents take
 //! part in that: a subtask card can never send a priority note, and never receive one.
 //!
@@ -6,7 +6,7 @@
 //! development/entomatica, revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by
 //! its LICENSE file). Changes: stored in an SQLite table `chat` with triggers that refuse UPDATE and
 //! DELETE instead of a JSONL file; card ids are this board's integers; the sender of a priority note
-//! must also be a parent card or Robert (the original only checked the targets); `read` pages by the
+//! must also be a parent card or the user (the original only checked the targets); `read` pages by the
 //! row id (`--since N`) and can keep only priority notes; delivery of priority notes is left to the
 //! caller, which gets the notice text for each target from `notices`.
 
@@ -60,7 +60,7 @@ impl ChatCard {
 pub struct ChatMessage {
     pub id: i64,
     pub at: i64,
-    /// None when Robert posted it.
+    /// None when the user posted it.
     pub sender_task: Option<u32>,
     /// `all`, or `cards:3,5` for notes addressed to named parent cards.
     pub channel: String,
@@ -88,7 +88,7 @@ impl ChatMessage {
         };
         let from_title = match self.sender_task {
             Some(id) => titles.get(&id).map(|t| t.to_string()).unwrap_or_else(|| id.to_string()),
-            None => "Robert".to_string(),
+            None => "the user".to_string(),
         };
         let targets = self.targets();
         let to = if targets.is_empty() {
@@ -134,7 +134,7 @@ fn from_title(cards: &[ChatCard], sender: Option<u32>) -> String {
             .find(|c| c.id == id)
             .map(|c| c.title.clone())
             .unwrap_or_else(|| id.to_string()),
-        None => "Robert".to_string(),
+        None => "the user".to_string(),
     }
 }
 
@@ -173,7 +173,7 @@ pub fn validate(cards: &[ChatCard], sender: Option<u32>, targets: &[u32], priori
     if let Some(from) = sender {
         let Some(card) = find(from) else { bail!("No card {from} on this board.") };
         if priority && !card.is_parent() {
-            bail!("Card {from} ({}) is a subtask; only parent cards or Robert can send priority messages.", card.title);
+            bail!("Card {from} ({}) is a subtask; only parent cards or the user can send priority messages.", card.title);
         }
     }
     let mut unique: Vec<u32> = Vec::new();
@@ -286,7 +286,7 @@ pub fn notices(msg: &ChatMessage, cards: &[ChatCard]) -> Vec<(u32, String)> {
             Some(c) => format!("Card {id} ({})", c.title),
             None => format!("Card {id}"),
         },
-        None => "Robert".to_string(),
+        None => "the user".to_string(),
     };
     msg.targets()
         .into_iter()

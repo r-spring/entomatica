@@ -322,7 +322,16 @@ function fakeBoard(root, options = {}) {
         return reply(JSON.stringify(snapshot().board));
       // Both are read from a file while the command runs, as the real one does.
       case 'look':
-        kept.look = JSON.parse(fs.readFileSync(rest[rest.indexOf('--set-file') + 1], 'utf8'));
+        if (rest[0] === '--set-file') kept.look = JSON.parse(fs.readFileSync(rest[1], 'utf8'));
+        else if (rest[0] === 'set') {
+          const parts = { ...kept.look.parts };
+          for (let i = 1; i < rest.length; i += 2) parts[rest[i]] = { true: true, false: false }[rest[i + 1]] ?? rest[i + 1];
+          kept.look = { ...kept.look, parts };
+        } else if (rest[0] === 'unset') {
+          const parts = { ...kept.look.parts };
+          for (const id of rest.slice(1)) delete parts[id];
+          kept.look = { ...kept.look, parts };
+        } else return reply(JSON.stringify(kept.look));
         return reply('Saved the look.');
       case 'pref':
         if (rest[1] === '--clear') delete kept.prefs[rest[0]];
@@ -752,6 +761,16 @@ test('a task set to Bypass permissions never opens in Claude\u2019s panel with l
   const before = said();
   await s.client.showInClaude({ ...s.client.task(3), session: 'session-3' });
   assert.deepEqual([wrote().length, said()], [2, before]);
+});
+
+test('a scheduled task for Grok\u2019s panel starts by itself once Grok runs through Entomatica, and says what is missing until then', async (t) => {
+  const s = await open(t);
+  const task = { id: 9, provider: 'grok', place: 'panel', permission: 'auto' };
+  assert.match(s.client.startBlocked(task), /the Grok extension is not installed/);
+  s.installed.add('pawelhuryn.grok-vscode-phuryn');
+  assert.match(s.client.startBlocked(task), /does not run through entomatica-grok yet/);
+  s.client.grokPanelState = () => 'connected';
+  assert.equal(s.client.startBlocked(task), '');
 });
 
 test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its conversation is recorded before its prompt goes, the hub is followed and a stop is answered', async (t) => {
@@ -1802,6 +1821,48 @@ test('a pin that could not be written is said, and the next one is remembered', 
   assert.equal(s.shown.errors.length, 1);
 });
 
+test('a part set in Settings is written by itself, so what a terminal set meanwhile stays; an older command is given the whole look', async (t) => {
+  const s = await open(t, true, { command: '0.30.0' });
+  const page = s.page(), other = s.page();
+  await page.tell({ type: 'ready' });
+  await other.tell({ type: 'ready' });
+  s.fake.kept.look = { layout: 'lanes', parts: { 'bar.chat': false } };
+  await page.tell({ type: 'lookParts', set: { 'card.age': false, 'no.such': false, 'color.text': '#112233' }, unset: ['bar.logo', 'nor.this'], look: { parts: { 'card.age': false, 'color.text': '#112233' } } });
+  assert.deepEqual(s.fake.sent('look'), [['look', 'set', 'card.age', 'false', 'color.text', '#112233'], ['look', 'unset', 'bar.logo'], ['look']]);
+  const all = { layout: 'lanes', parts: { 'bar.chat': false, 'card.age': false, 'color.text': '#112233' } };
+  assert.deepEqual([page.last('look').look, other.last('look').look], [all, all]);
+
+  // The editor's own parts follow it: the buttons over the board, the status bar and the bell.
+  const told = () => s.executed.filter(([name, key]) => name === 'setContext' && key.startsWith('entomatica.off.')).map(([, ...rest]) => rest);
+  assert.deepEqual(told(), [], 'nothing is off, so nothing is said');
+  await page.tell({ type: 'lookParts', set: { 'vscode.search': false }, unset: [], look: {} });
+  assert.deepEqual(told(), [['entomatica.off.addTask', false], ['entomatica.off.openBoard', false], ['entomatica.off.search', true]]);
+
+  const old = await open(t, true, { command: '0.29.1' });
+  const before = old.page();
+  await before.tell({ type: 'ready' });
+  await before.tell({ type: 'lookParts', set: { 'card.age': false }, unset: [], look: { layout: 'table', parts: { 'card.age': false } } });
+  assert.equal(old.fake.sent('look')[0][1], '--set-file');
+  assert.deepEqual(old.fake.kept.look, { layout: 'table', parts: { 'card.age': false } });
+});
+
+test('Settings lists this extension\u2019s settings and writes one where it already has a value', async (t) => {
+  const s = await open(t);
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  await page.tell({ type: 'vscodeSettings' });
+  const row = (key) => page.last('vscodeSettings').settings.find((one) => one.key === key);
+  assert.equal(page.last('vscodeSettings').settings.length, Object.keys(require('../package.json').contributes.configuration.properties).length);
+  assert.equal(row('entomatica.cardTerminal.fontSize').name, 'Card Terminal: Font Size');
+  assert.deepEqual(row('entomatica.card.click').choices.map(([value]) => value), ['session', 'card']);
+  assert.doesNotMatch(page.last('vscodeSettings').settings.map((one) => one.about).join(' '), /[`*#]/);
+  // One this extension does not have, and a value it does not take, change nothing.
+  const kept = JSON.stringify(s.settings);
+  await page.tell({ type: 'vscodeSetting', key: 'editor.fontSize', value: 20 });
+  await page.tell({ type: 'vscodeSetting', key: 'entomatica.card.click', value: 'both' });
+  assert.equal(JSON.stringify(s.settings), kept);
+});
+
 test('a look that could not be written is said, and the next one is saved', async (t) => {
   const s = await open(t, true, { command: '0.26.0' });
   const page = s.page();
@@ -2209,7 +2270,7 @@ test('Carry on ends a running session only after a yes and goes on once it has e
   s.fake.answers.next.next = null;
   const sent = s.fake.sent('continue').filter((args) => !args.includes('--check')).length;
   await page.tell({ type: 'carryOn', id: 2, attempt: 1, state: 'review', choice: { ...form, next: true } });
-  assert.match(s.shown.warnings.join('\n'), /no other Claude sign-in can take #2 At its limit now/);
+  assert.match(s.shown.warnings.join('\n'), /no other Claude account can take #2 At its limit now/);
   assert.equal(s.fake.sent('continue').filter((args) => !args.includes('--check')).length, sent);
 });
 
@@ -2704,6 +2765,7 @@ test('Resume only queues a task that never ran or finds no slot, and at a usage 
   await stopped();
   await s.say({ type: 'resume', id: 2 });
   assert.deepEqual(s.shown.asked[0].buttons, ['Resume now', 'Wait for the reset']);
+  assert.match(s.shown.asked[0].detail, /opens it by itself once its sign-in’s limit resets, .* Nothing is sent to it then\.$/);
   assert.equal(asked().length, 1, 'neither: nothing is changed');
   s.answers.push('Wait for the reset');
   await s.say({ type: 'resume', id: 2 });
@@ -2724,6 +2786,108 @@ test('Resume only queues a task that never ran or finds no slot, and at a usage 
   assert.deepEqual(asked().slice(4), [['requeue', '2']]);
   assert.match(s.shown.info.pop(), /#2 At its limit is in Queued\. The one slot is in use\./);
   assert.equal(s.terminals.length, 1);
+});
+
+// A session goes on once a line reached it, and its board says so.
+function goesOn(s) {
+  const run = s.fake.run;
+  s.fake.run = (argv, done) => {
+    const at = argv.indexOf('type');
+    if (at >= 0 && !s.fake.refuse.has('type')) s.fake.board.tasks.find((x) => x.id === Number(argv[at + 1])).attention = 'working';
+    run(argv, done);
+  };
+}
+
+test('Resume says “Resume.” to a session that waits at its prompt, wherever it runs, and neither queues nor starts it', async (t) => {
+  const s = await open(t, true, { command: '0.29.0' });
+  s.installed.add('anthropic.claude-code');
+  s.config.claudeCode = { claudeProcessWrapper: wrapperFile };
+  goesOn(s);
+  await s.say({ type: 'add', title: 'In the panel', provider: 'claude', place: 'panel', prompt: 'Go' });
+  await s.say({ type: 'add', title: 'Kept running', provider: 'grok', place: 'held', prompt: 'Go' });
+  await s.say({ type: 'add', title: 'In a terminal', provider: 'claude', prompt: 'Go' });
+  await s.say({ type: 'add', title: 'In another window', provider: 'claude', prompt: 'Go' });
+  await s.say({ type: 'start', id: 3 });
+  const [panel, held, own, elsewhere] = s.fake.board.tasks;
+  const waits = async (task, more) => { Object.assign(task, { state: 'running', group: 'review', attention: 'idle', attempt: 1 }, more); await s.say({ type: 'refresh' }); };
+  await waits(panel, { session: 'session-7' });
+  await waits(held, { held: true });
+  await waits(own);
+  await waits(elsewhere);
+  s.fake.calls.length = 0;
+  const words = () => s.fake.typed.map((x) => x.text);
+
+  // Claude's panel comes to the front, and the line goes through the board. Pressed twice, it goes once.
+  await Promise.all([s.say({ type: 'resume', id: 1 }), s.say({ type: 'resume', id: 1 })]);
+  assert.deepEqual(s.executed.filter(([name]) => name === OPEN_PANEL), [[OPEN_PANEL, 'session-7']]);
+  assert.deepEqual(words(), ['Resume.']);
+  assert.deepEqual(s.fake.sent('type').map((call) => [call[1], call[2], call[4]]), [['1', '--text-file', '--enter']]);
+  // At work again, it is told nothing more.
+  await s.say({ type: 'resume', id: 1 });
+  assert.equal(words().length, 1);
+
+  // A held session is shown in a terminal, and is typed into through the board too.
+  await s.say({ type: 'resume', id: 2 });
+  assert.deepEqual(s.terminals.at(-1).options.shellArgs.slice(-2), ['attach', '2']);
+  assert.deepEqual(words(), ['Resume.', 'Resume.']);
+
+  // A terminal of this window gets the words, then Enter. One of another window is left to the person.
+  const line = [];
+  s.terminals[0].sendText = (text, enter) => {
+    line.push([text, enter]);
+    if (enter) waits(own, { attention: 'working' });
+  };
+  await s.say({ type: 'resume', id: 3 });
+  assert.deepEqual(line, [['Resume.', false], ['', true]]);
+  await s.say({ type: 'resume', id: 4 });
+  assert.match(s.shown.info.pop(), /#4 In another window runs in a terminal of another window\. Type there to go on\./);
+  assert.equal(words().length, 2);
+
+  // A conversation that takes no line, such as one opened before this version, is left in front to type in.
+  await waits(panel);
+  s.fake.refuse.set('type', 'it was opened by an older version');
+  await s.say({ type: 'resume', id: 1 });
+  assert.match(s.shown.warnings.pop(), /nothing was sent to #1 In the panel\. Type in its panel to go on\. .*it was opened by an older version/);
+  s.fake.refuse.delete('type');
+
+  // Under a Finish nothing is said.
+  s.client.finishingIds.add(1);
+  await s.say({ type: 'resume', id: 1 });
+  assert.match(s.shown.info.pop(), /the Finish of #1 In the panel is under way, so nothing was resumed\./);
+  assert.equal(words().length, 2);
+  assert.deepEqual(s.fake.calls.filter(([verb]) => ['requeue', 'start'].includes(verb)), []);
+});
+
+test('Resume on a session that ended opens it again and says “Resume.” once it waits at its prompt, and nothing to one at work, in a new conversation or resumed from Done', async (t) => {
+  const s = await open(t, true, { command: '0.29.0' });
+  s.installed.add('anthropic.claude-code');
+  s.config.claudeCode = { claudeProcessWrapper: wrapperFile };
+  goesOn(s);
+  await s.say({ type: 'add', title: 'In the panel', provider: 'claude', place: 'panel', prompt: 'Go' });
+  const [task] = s.fake.board.tasks;
+  const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+  // Resumed from `state`, and open again as `back` says: how many lines it was sent.
+  const resumed = async (state, back) => {
+    Object.assign(task, { state, group: state, attempt: 1, attention: '', session: 'session-7', ticket: false });
+    await s.say({ type: 'refresh' });
+    const before = s.fake.typed.length;
+    await s.say({ type: 'resume', id: 1 });
+    await wait(100);
+    assert.equal(s.fake.typed.length, before, 'nothing is sent before it says that it is open');
+    Object.assign(task, { state: 'running', group: 'review', ticket: false, attempt: 2, ...back });
+    await s.say({ type: 'refresh' });
+    for (let i = 0; i < 100 && s.fake.typed.length === before && back.attention === 'idle' && state !== 'done' && !back.session; i += 1) await wait(20);
+    await wait(200);
+    assert.equal(s.client.goingOn.size, 0);
+    return s.fake.typed.length - before;
+  };
+  assert.equal(await resumed('review', { attention: 'idle' }), 1);
+  assert.equal(s.fake.typed[0].text, 'Resume.');
+  assert.equal(await resumed('failed', { attention: 'idle' }), 1);
+  assert.equal(await resumed('review', { attention: 'working' }), 0);
+  assert.equal(await resumed('review', { attention: 'idle', session: 'session-8' }), 0);
+  assert.equal(await resumed('done', { attention: 'idle' }), 0);
+  assert.equal(s.fake.sent('requeue').length, 5);
 });
 
 test('with 0.14.0 Stop on a task in a terminal runs stop only after a yes, Rename on a running task runs edit --title and Mark done on a queued task runs done after a yes; 0.13.0 runs none of them', async (t) => {
@@ -3496,7 +3660,7 @@ test('Finish runs one at a time, broadcasts progress, and offers Finish, no push
   assert.equal(s.terminals.length, 0, 'what it says goes to the output channel, not to a terminal');
   assert.deepEqual([spawns.length, spawns[ran].includes('--push')], [ran + 1, false]);
   // Push nothing: one click again. Work the project's branch already has needs no checks again.
-  await page.tell({ type: 'pref', key: 'ui.finish-push', value: '"local"' });
+  await page.tell({ type: 'pref', key: 'ui.finish-push', value: 'local' });
   const questions = s.shown.asked.length;
   await page.tell({ type: 'finish', id: 2 });
   assert.equal(s.shown.asked.length, questions);

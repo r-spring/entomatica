@@ -1,6 +1,6 @@
 // Entomatica board page, arranging the board by hand: dragging a card up or down its list (or Alt with
-// the up or down arrow on it), how much a card in Lanes shows, which parts an open card shows, and the
-// menus of a lane's heading and a provider's pill, each ending with Settings….
+// the up or down arrow on it), drawing a part of an open card as Settings sets it, and the menus of a
+// lane's heading and a provider's pill, each ending with Settings….
 //
 // Adapted from Robert's own Entomatical board (r-spring/entomatical, the reference snapshot in this
 // repository, imported from development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
@@ -10,9 +10,9 @@
 //   src/extension.ts        (F198: featureSettingsQuery, as Settings… here)
 // Changed: the order is a board pref kept by the command (order.js), with no time a card entered its
 // lane; a tile's height, a lane's width, the open card's width and the New task window are not
-// dragged, and a card's size is one choice in Controls (compact, normal or roomy) instead. The parts
-// of an open card (F130 there, ten settings in VS Code) are one choice each in Controls, kept for
-// this board: shown, collapsed or hidden. Alt+Up and Alt+Down work in every look, and dragging in
+// dragged, and a card's size is one choice in Settings (compact, normal or roomy) instead. The parts
+// of an open card (F130 there, ten settings in VS Code) are one choice each in Settings: shown,
+// collapsed or hidden. Alt+Up and Alt+Down work in every look, and dragging in
 // Control Desk, Lanes, Inbox, Focus and Table. Dragging only ever reorders what is shown: as in the
 // original, a card is dragged only within its lane, so no task's state changes, and nothing is
 // started, stopped or queued. On Control Desk a queued card can also be dropped on an agent
@@ -81,7 +81,8 @@ function placeTile(blocks, from, to) {
 }
 const dragWithin = (n, min, max) => Math.max(min, Math.min(max, n));
 function dragTile(tile, from) {
-  const blocks = laneBlocks(tile), mine = blocks.findIndex((b) => b[0] === tile);
+  // With its order not to be dragged (Settings, card.drag), a card has nothing to trade places with.
+  const blocks = laneBlocks(tile).filter((b) => partOn("card.drag") || b[0] === tile), mine = blocks.findIndex((b) => b[0] === tile);
   // The agents of Control Desk, for a queued card, which can be dropped on one (looks/control.js).
   const docks = typeof dockTargets === "function" ? dockTargets(tile) : null;
   if (mine < 0 || (blocks.length < 2 && !docks)) return null;
@@ -164,7 +165,7 @@ window.addEventListener("blur", () => endDrag(false));
 window.addEventListener("click", (e) => { if (dragJustEnded) { e.preventDefault(); e.stopPropagation(); } }, true);
 window.addEventListener("keydown", (e) => {
   if (dragGesture && e.key === "Escape") { e.preventDefault(); e.stopPropagation(); endDrag(false); return; }
-  if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
+  if (!partOn("keys.reorder") || !e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
   const node = document.activeElement;
   if (openMenuEl || typingInBox(node)) return;
   const found = summaryAt(node);
@@ -175,19 +176,9 @@ window.addEventListener("keydown", (e) => {
 
 // ---- How much a card in Lanes shows ----------------------------------------------------------------
 
-const CARD_SIZES = [["compact", "Compact · its title, one line and its buttons"], ["normal", "Normal"], ["roomy", "Roomy · more of what it last said, or its prompt"]];
-function takeCardSize(value) {
-  boardUi.cardSize = value === "compact" || value === "roomy" ? value : "";
-  boardRoot.dataset.cardSize = boardUi.cardSize || "normal";
-}
-function setCardSize(value) {
-  takeCardSize(value);
-  saveBoardPref("card-size", boardUi.cardSize || "normal");
-  render();
-}
 // A roomy tile shows more of what its session last said, or its prompt before it has said anything.
 function arrangeTile(tile, t) {
-  if (boardUi.cardSize !== "roomy" || t.said) return tile;
+  if (partValue("card.size") !== "roomy" || t.said) return tile;
   const line = tile.querySelector(":scope > .ln"), first = (line?.textContent || "").trim(), text = (t.line || t.prompt || "").trim();
   const more = text.startsWith(first) ? text.slice(first.length).trim() : text;
   if (more && line) line.after(el("p", { className: "t-more", textContent: more }));
@@ -196,65 +187,27 @@ function arrangeTile(tile, t) {
 
 // ---- The parts of an open card ---------------------------------------------------------------------
 
-// Each part, the words Controls shows for it, and what it holds. The Screen part is the screen of a
-// session the command keeps running; the box to type into that session stays with every choice.
-const CARD_PARTS = [
-  ["prompts", "Prompts", "Its prompt, and each prompt with the start of its answer"],
-  ["work", "What changed", "The files a task in its own worktree changed"],
-  ["checks", "Checks", "Its checks, and how they went the last time"],
-  ["subtasks", "Agents and subtasks", "Every agent its session started and every subtask, in one tree"],
-  ["activity", "Activity", "What its session did, step by step"],
-  ["timeline", "Timeline", "What its sessions did, as the command keeps it"],
-  ["screen", "Screen", "The screen of a session the command keeps running. The box to type into it stays."],
-  ["todos", "Its own list", "The to-do list its session keeps"],
-  ["details", "Details", "Its number, agent, folder and times"],
-];
-const PART_CHOICES = [["shown", "Shown"], ["collapsed", "Collapsed"], ["hidden", "Hidden"]];
-function takeCardParts(value) {
-  const out = {};
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    for (const [part] of CARD_PARTS) if (value[part] === "collapsed" || value[part] === "hidden") out[part] = value[part];
-  }
-  return out;
-}
-const cardPartMode = (part) => boardUi.cardParts[part] || "shown";
-function setCardPart(part, how) {
-  const next = { ...boardUi.cardParts };
-  if (how === "collapsed" || how === "hidden") next[part] = how; else delete next[part];
-  boardUi.cardParts = next;
-  saveBoardPref("card-parts", next);
-  render();
-}
-// A part drawn as Controls sets it: as it is, folded under its heading until clicked, or not at all.
+// A part drawn as Settings sets it: as it is, folded under its heading until clicked, or not at all.
 // A part that is already one fold, such as the prompt, stays as it is when collapsed.
 const partsOpen = new Set();
-function cardPart(part, sec, t) {
+function cardPart(id, sec, t) {
   if (!sec) return null;
-  const how = cardPartMode(part);
+  const how = partValue(id);
   if (how === "hidden") return null;
   if (how !== "collapsed") return sec;
   const h3 = sec.querySelector(":scope > h3"), rest = [...sec.childNodes].filter((n) => n !== h3);
   if (rest.length === 1 && rest[0].tagName === "DETAILS") return sec;
-  const label = h3 || el("h3", { textContent: CARD_PARTS.find(([k]) => k === part)?.[1] || part });
-  sec.replaceChildren(withToggle(el("details", { className: "part-fold" }, el("summary", { title: "Expand or collapse this section of the card." }, label), ...rest), partsOpen, `${part}:${t.id}`));
+  const label = h3 || el("h3", { textContent: PARTS.get(id)?.name || id });
+  sec.replaceChildren(withToggle(el("details", { className: "part-fold" }, el("summary", { title: "Expand or collapse this section of the card." }, label), ...rest), partsOpen, `${id}:${t.id}`));
   return sec;
 }
 
 // ---- Settings… and the menus of a lane's heading and a provider's pill ----------------------------
 
-// VS Code Settings, narrowed by the editor to what governs that part of the board.
-const settingsItem = (about, title) => button("Settings…", () => send("openSettings", { about }), title);
-const LANE_SETTINGS = { "needs-input": ["notifications", "Whether a message says so when a task needs you, is ready for review or failed"],
-  review: ["notifications", "Whether a message says so when a task needs you, is ready for review or failed"],
-  running: ["terminal", "Where a task’s terminal opens"], queued: ["programs", "The programs offered when you start a task with no agent"],
-  done: ["all", "This extension’s settings"] };
-function laneMenuItems(key) {
-  const items = [];
-  items.push(button("Card size and parts…", () => eaShowControls(), "Controls: how much a card shows, and which parts an open card shows, on this board"));
-  const [about, title] = LANE_SETTINGS[key] || LANE_SETTINGS.done;
-  items.push(settingsItem(about, `Open VS Code Settings at: ${title}`));
-  return items;
-}
+// Settings, at the parts of the board it is asked from (settings.js).
+const settingsItem = (group, title) => button("Settings…", () => openSettings(group), title);
+const laneMenuItems = () => [settingsItem("card", "How much a card shows, and in what order"),
+  button("Parts of an open card…", () => openSettings("open"), "Show, collapse or hide each part of an open card")];
 function pillMenuItems(key) {
   const name = PROVIDER_NAMES[key] || "Terminal", on = boardUi.provider === key, items = [];
   // A click on the pill opens Accounts on this provider (shell.js), so the board's filter is here.
@@ -262,8 +215,7 @@ function pillMenuItems(key) {
     on ? "Show every provider’s tasks on the board again" : `Show only ${name}’s tasks on the board`));
   if (key !== "none") items.push(button("Accounts…", () => toggleAccounts(true, key), `${name}’s sign-ins, how much of each is used and the tasks running on each`),
     button("Usage meters…", () => openMeters(key), `Choose which of ${name}’s usage meters are shown`));
-  items.push(key === "none" ? settingsItem("programs", "Open VS Code Settings at: the programs offered when you start a task with no agent")
-    : settingsItem("usage", "Open VS Code Settings at: how often sign-ins are asked how much is used, and what happens at a usage limit"));
+  items.push(settingsItem("strip", "What this strip shows, and its menus"));
   return items;
 }
 // The lane a heading, a folded lane or a lane's counter belongs to, in Lanes.
@@ -277,38 +229,11 @@ function laneKeyOf(node) {
 // lane's heading. Undefined elsewhere, which leaves the editor's own menu.
 function boardMenuAt(node) {
   const pill = node?.closest?.(".up-pill[data-provider]");
-  if (pill && !pill.classList.contains("slots-pill") && !pill.classList.contains("task-pill")) {
+  if (pill && partOn("strip.pillMenu") && !pill.classList.contains("slots-pill") && !pill.classList.contains("task-pill")) {
     const key = pill.dataset.provider;
     return { anchor: pill, items: pillMenuItems(key), label: `${PROVIDER_NAMES[key] || "Terminal"} menu` };
   }
   const key = laneKeyOf(node);
-  if (key) return { anchor: node.closest(".col-h, .rail, .ctr"), items: laneMenuItems(key), label: `${STATUS_INFO[key].word} menu` };
+  if (key) return { anchor: node.closest(".col-h, .rail, .ctr"), items: laneMenuItems(), label: `${STATUS_INFO[key].word} menu` };
   return undefined;
-}
-
-// ---- Controls -----------------------------------------------------------------------------------
-
-// The cards part of Controls: size, the order you set, and the parts of an open card.
-function cardsControls() {
-  const size = choose("Card size in Lanes", CARD_SIZES, "Choose how much detail each card shows in Lanes: Compact (one line), Normal, or Roomy (more prompt and reply text).");
-  size.value = boardUi.cardSize || "normal";
-  size.onchange = () => setCardSize(size.value);
-  const putBack = button("Put every lane back in its own order", () => {
-    saveLayout({ order: Object.fromEntries(BoardOrder.LANES.map((k) => [k, null])) });
-    putBack.disabled = true;
-  }, "Forget the order you set in every lane. Only the order shown changes.", "b-sec");
-  putBack.disabled = !Object.keys(boardUi.order).length;
-  const parts = CARD_PARTS.map(([part, label, title]) => {
-    const pick = choose(label, PART_CHOICES);
-    pick.value = cardPartMode(part); pick.title = title;
-    pick.onchange = () => setCardPart(part, pick.value);
-    return field(label, pick);
-  });
-  return [el("h3", { textContent: "Cards on this board" }),
-    el("div", { className: "form" }, el("div", { className: "cmp-grid" }, field("Card size in Lanes", size))),
-    el("p", { className: "muted", textContent: "Drag a card up or down its list, or press Alt+Up or Alt+Down on it, to set the order. Only the order shown changes: nothing starts, stops or moves to another lane." }),
-    el("div", { className: "row" }, putBack),
-    el("h3", { textContent: "Parts of an open card" }),
-    el("div", { className: "form" }, el("div", { className: "cmp-grid parts-grid" }, ...parts)),
-    el("p", { className: "muted", textContent: "Everyday also leaves out the Timeline, and the shared look can leave out What changed and Checks." })];
 }

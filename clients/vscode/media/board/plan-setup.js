@@ -2,9 +2,11 @@
 //
 // Provides pure state, validation, preset, and SVG DAG layout helpers (exported via CommonJS
 // `module.exports` for Node tests and `window.BoardPlanSetup` in the browser), plus a safe DOM
-// tabbed setup view (`Variables`, `Steps`, `Dependencies`, `Presets`) that never uses innerHTML
-// and emits a validated `planRun` launch spec to the host so the Rust engine re-validates before
-// launching. Nothing auto-launches without explicit user action.
+// tabbed setup view (`Setup`, `Steps`, `Order`, `Presets`) that never uses innerHTML. It sends the
+// editor what the person chose, over what the plan says: the agent, account, model, effort and
+// permission for every step or for one, the values, the order and what waits for what. The command
+// checks all of it again (src/plans.rs, Setup). Nothing is queued before Run plan is pressed and
+// confirmed, and nothing is started. Opened with no plan, it asks the editor for the list of them.
 //
 // Adapted from Robert's own Entomatical board (the reference snapshot in this repository, imported
 // from r-spring/entomatical, revision 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3
@@ -17,25 +19,27 @@
 // wave preview, and deterministic SVG DAG coordinate layout (`layoutDagSvg` + `renderDagSvg`);
 // aligned tabs to Variables / Steps / Dependencies / Presets, added bounded `may_open` /
 // `delegation` validation, and kept all DOM creation strictly on `el()` / `createElementNS` /
-// `textContent` with zero `innerHTML`; a click outside closes the dialog until the plan is changed.
+// `textContent` with zero `innerHTML`; a click outside closes the dialog until the plan is changed; the
+// agent is one of the choices, what the plan says is shown in each menu and sent only when changed,
+// and the preview lists the tasks. The board has its own number of slots, so there is none here.
 (function (root) {
   'use strict';
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const TABS = [
-    ['variables', 'Variables'],
+    ['variables', 'Setup'],
     ['steps', 'Steps'],
-    ['dependencies', 'Dependencies'],
+    ['dependencies', 'Order'],
     ['presets', 'Presets'],
   ];
-  const RUNTIME_FIELDS = ['account', 'model', 'effort', 'permission'];
+  const RUNTIME_FIELDS = ['provider', 'account', 'model', 'effort', 'permission'];
+  const FIELD_LABELS = { provider: 'Agent', account: 'Account', model: 'Model', effort: 'Effort', permission: 'Permissions' };
   const STEP_ID_RE = /^[a-z0-9][a-z0-9-]{0,29}$/;
   const CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
   const NEWLINE_RE = /[\r\n]/;
 
   const VAR_CAP = 2000;
   const MAX_EACH = 20;
-  const MAX_RUNNING_STEPS = 32;
   const DEFAULT_RUNNING_STEPS = 4;
   const MOST_OPEN = 32;
   const MOST_TOTAL = 1000;
@@ -55,11 +59,34 @@
     return typeof v === 'string' && v.length <= VAR_CAP && !CONTROL_RE.test(v);
   }
 
+  // An account chosen to be '' is this computer's own sign-in, so it counts as a choice.
+  const chose = (src, k) => isObj(src) && typeof src[k] === 'string' && (src[k].trim() !== '' || k === 'account');
+
   function pickRuntime(src) {
     const out = {};
-    if (!isObj(src)) return out;
-    for (const k of RUNTIME_FIELDS) {
-      if (typeof src[k] === 'string' && src[k].trim()) out[k] = src[k].trim();
+    for (const k of RUNTIME_FIELDS) if (chose(src, k)) out[k] = src[k].trim();
+    return out;
+  }
+
+  /**
+   * The settings one step's tasks start with, by the rule of `settle` in src/plans.rs: the person's
+   * choice for the step, what the plan gives the step, the person's choice for every step, then what
+   * the plan gives every step. An account, a model or an effort meant for another agent is passed over.
+   */
+  function settle(plan, draft, step, chosen = draft?.steps?.[step?.id]) {
+    const general = draft?.defaults;
+    const agent = (s) => (chose(s, 'provider') ? s.provider : '');
+    const provider = agent(chosen) || agent(step) || agent(general) || agent(plan);
+    const places = [
+      [provider, chosen],
+      [agent(step) || agent(plan) || agent(general), step],
+      [agent(general) || agent(plan), general],
+      [agent(plan) || agent(general), plan],
+    ];
+    const out = { provider };
+    for (const k of RUNTIME_FIELDS.slice(1)) {
+      const found = places.find(([owner, s]) => chose(s, k) && (k === 'permission' || !owner || owner === provider));
+      out[k] = found ? found[1][k].trim() : '';
     }
     return out;
   }
@@ -87,7 +114,6 @@
             running: Number.isInteger(s?.delegation?.running) ? s.delegation.running : DEFAULT_DELEGATION.running,
           }
         : null,
-      ...pickRuntime(s),
     }));
 
     const vars = {};
@@ -116,16 +142,14 @@
       name: typeof src.name === 'string' ? src.name : '',
       about: typeof src.about === 'string' ? src.about : '',
       review: src.review === 'model' ? 'model' : 'checks',
-      defaults: pickRuntime(src),
+      // Only what the person changes. What the plan says is shown beside it (settle).
+      defaults: {},
       vars,
       inputs,
-      max_running: Number.isInteger(src.max_running) && src.max_running >= 1 ? src.max_running : DEFAULT_RUNNING_STEPS,
-      resources: isObj(src.resources) ? { ...src.resources } : {},
       order: steps.map((s) => s.id),
       dependencies,
-      steps: Object.fromEntries(steps.map((s) => [s.id, pickRuntime(s)])),
+      steps: Object.fromEntries(steps.map((s) => [s.id, {}])),
       stepMeta: steps,
-      approvedDigest: null,
     };
   }
 
@@ -450,10 +474,6 @@
       }
     }
 
-    if (draft.max_running !== undefined && (!Number.isInteger(draft.max_running) || draft.max_running < 1 || draft.max_running > MAX_RUNNING_STEPS)) {
-      errors.push(`max_running must be an integer from 1 to ${MAX_RUNNING_STEPS}.`);
-    }
-
     if (v === 1) {
       const declared = isObj(plan.vars) ? plan.vars : {};
       if (isObj(draft.vars)) {
@@ -544,7 +564,7 @@
     }
 
     const ordered = orderedSteps(plan, draft);
-    const analysis = detectCyclesAndOrder(ordered, deps, draft.resources || plan.resources, draft.max_running || plan.max_running);
+    const analysis = detectCyclesAndOrder(ordered, deps, plan.resources, plan.max_running);
     if (!analysis.ok) {
       errors.push(`Steps wait for each other in a circle: ${analysis.cycle.join(' -> ')}.`);
     }
@@ -552,6 +572,8 @@
     return {
       ok: errors.length === 0,
       errors,
+      // The steps that have no agent yet. The plan can be previewed without, and not run.
+      noAgent: steps.filter((s) => isObj(s) && !settle(plan, draft, s).provider).map((s) => s.id),
       topoOrder: analysis.order,
       waves: analysis.waves,
     };
@@ -626,7 +648,7 @@
         const prev = before?.[key] || '';
         const curr = nextObj?.[key] || '';
         if (prev !== curr) {
-          changes.push(`${prefix}${key}: ${prev || 'inherit'} -> ${curr || 'inherit'}`);
+          changes.push(`${prefix}${key}: ${prev || 'as the plan says'} -> ${curr || 'as the plan says'}`);
         }
       }
     };
@@ -638,47 +660,41 @@
   }
 
   /**
-   * Builds the validated `planRun` launch message emitted to the extension host.
-   * The Rust engine always re-validates the plan, approval digest, and snapshots before launching.
+   * What the editor is sent for Preview plan (`planPreview`) and Run plan (`planRun`): the plan's
+   * file, its hash when the window opened, the preview's digest, and the setup the command takes
+   * (src/plans.rs, Setup). The order and what a step waits for are there only when changed.
    */
-  function buildPlanRunMessage(plan, draft, options) {
+  function buildPlanMessage(type, plan, draft, options) {
     const opts = isObj(options) ? options : {};
     const check = validateDraft(plan, draft);
     if (!check.ok) return { ok: false, errors: check.errors };
-    const v = plan.v === 2 ? 2 : 1;
-    const values = v === 2 ? clone(draft.inputs || {}) : clone(draft.vars || {});
-    const ordered = orderedSteps(plan, draft);
-    const stepSpecs = ordered.map((s) => {
-      const ov = pickRuntime(draft.steps?.[s.id]);
-      const spec = {
-        id: s.id,
-        after: [...(draft.dependencies?.[s.id] || [])],
-        ...ov,
-      };
-      if (s.may_open) {
-        spec.may_open = true;
-        spec.delegation = s.delegation ? clone(s.delegation) : { ...DEFAULT_DELEGATION };
-      }
-      return spec;
-    });
+    if (type === 'planRun' && check.noAgent.length) return { ok: false, errors: [noAgentText(plan, check.noAgent)] };
+    const picked = capturePreset(draft);
+    const given = (Array.isArray(plan.steps) ? plan.steps : []).map((s) => [s.id, Array.isArray(s.after) ? s.after : []]);
+    const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+    const order = Array.isArray(draft.order) && !same(draft.order, given.map(([id]) => id)) ? [...draft.order] : [];
+    const after = {};
+    for (const [id, was] of given) {
+      const now = draft.dependencies?.[id];
+      if (Array.isArray(now) && !same([...now].sort(), [...was].sort())) after[id] = [...now];
+    }
     return {
       ok: true,
       message: {
-        type: 'planRun',
+        type,
         file: draft.rel || plan.rel || '',
-        v,
-        digest: opts.digest || draft.approvedDigest || null,
-        approved: Boolean(opts.approved),
-        defaults: pickRuntime(draft.defaults),
-        values,
-        max_running: draft.max_running,
-        order: [...(draft.order || ordered.map((s) => s.id))],
-        dependencies: clone(draft.dependencies || {}),
-        steps: stepSpecs,
-        topoOrder: check.topoOrder,
-        waves: check.waves,
+        hash: opts.hash || null,
+        ...(type === 'planRun' ? { digest: opts.digest || null } : {}),
+        values: clone((plan.v === 2 ? draft.inputs : draft.vars) || {}),
+        defaults: picked.defaults,
+        steps: picked.steps,
+        order,
+        after,
       },
     };
+  }
+  function noAgentText(plan, ids) {
+    return ids.length === (plan.steps || []).length ? 'Choose an agent.' : `Choose an agent for ${ids.join(', ')}.`;
   }
 
   // ----- Safe DOM helpers (zero innerHTML) -----
@@ -715,8 +731,8 @@
       viewBox: layout.viewBox,
       role: 'img',
       'aria-label': layout.hasCycle
-        ? `Plan dependency graph with cycle: ${layout.cycle.join(' -> ')}`
-        : `Plan dependency graph with ${layout.nodes.length} steps`,
+        ? `The steps, which wait for each other in a circle: ${layout.cycle.join(' -> ')}`
+        : `What each of the ${layout.nodes.length} steps waits for`,
     });
 
     const defs = makeSvg(doc, 'defs');
@@ -765,9 +781,8 @@
       g.append(makeSvg(doc, 'text', { x: 10, y: 18, class: 'plan-dag-node-id' }, truncate(n.id, 18)));
       g.append(makeSvg(doc, 'text', { x: 10, y: 34, class: 'plan-dag-node-title' }, truncate(n.title, 22)));
       const tags = [];
-      if (n.resources.length) tags.push(n.resources.join(', '));
-      if (n.mayOpen) tags.push('may_open');
-      if (n.inCycle) tags.push('CYCLE');
+      if (n.mayOpen) tags.push('may open tasks');
+      if (n.inCycle) tags.push('waits in a circle');
       if (tags.length) {
         g.append(makeSvg(doc, 'text', { x: 10, y: 48, class: 'plan-dag-node-tag' }, truncate(tags.join(' · '), 24)));
       }
@@ -786,6 +801,7 @@
     const sendMsg = typeof opts.send === 'function' ? opts.send : () => {};
     const onCancel = typeof opts.onCancel === 'function' ? opts.onCancel : () => {};
     const h = (tag, props, ...kids) => makeEl(doc, tag, props, ...kids);
+    const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
     const element = h('section', {
       className: 'plan-setup',
@@ -797,55 +813,96 @@
     let currentPlan = null;
     let draft = null;
     let originalDraft = null;
+    let source = { file: '', hash: '' };
     let hostState = {};
     let previewData = null;
     let previewError = '';
+    let previewing = ''; // '', 'asked', or 'stale' when something changed before the answer came
+    let running = false;
     let presetList = [];
     let history = [];
     let activeTab = 'variables';
     let presetNotice = '';
+    let settingRows = []; // each group of the five menus on screen, brought up to date in place
+    const openSteps = new Set();
 
-    function accounts() {
-      return (hostState.accounts || [])
-        .map((a) => (typeof a === 'string' ? a : a?.name))
-        .filter(Boolean);
+    // ---- The agent, account, model, effort and permission menus ----
+    // `state.providers` lists the agents and `state.choices(agent, model)` what one offers, both as
+    // [value, name] pairs; lists that hold for every agent can be given instead.
+    const LISTS = { provider: 'providers', account: 'accounts', model: 'models', effort: 'efforts', permission: 'permissions' };
+    let offered = new Map(); // what each agent and model offers, read once for one drawing
+    function choicesOf(field, agent, model) {
+      const key = `${agent}\n${model}`;
+      if (!offered.has(key)) offered.set(key, { ...hostState, ...(typeof hostState.choices === 'function' ? hostState.choices(agent, model) : null) });
+      const list = offered.get(key)[LISTS[field]];
+      return (Array.isArray(list) ? list : []).map((c) => (Array.isArray(c) ? c : [c, c])).filter(([v]) => v !== '');
+    }
+    const nameOf = (field, value, agent, model) => choicesOf(field, agent, model).find(([v]) => v === value)?.[1]
+      || (field === 'model' && typeof hostState.modelName === 'function' && hostState.modelName(agent, value)) || value;
+    const NOTHING = { provider: 'Choose an agent', account: 'This computer’s sign-in', model: 'Its own default', effort: 'Its own default', permission: 'Its own default' };
+    const OWN = '\u0001own'; // this computer's own sign-in, when the plan names another
+
+    function settingsLine(s) {
+      if (!s.provider) return 'No agent yet';
+      return RUNTIME_FIELDS.filter((k) => s[k]).map((k) => (k === 'account' ? s[k] : nameOf(k, s[k], s.provider, s.model))).join(' · ');
     }
 
-    function runtimeChoices() {
-      return {
-        acctChoices: accounts(),
-        modelChoices: hostState.models || [],
-        effortChoices: hostState.efforts || ['low', 'medium', 'high', 'max'],
-        permChoices: hostState.permissions || ['ask', 'edits', 'auto', 'bypass'],
+    // The five menus for every step (`step` null) or for one. An empty choice follows what is said
+    // beside it: the plan, or for a step what is set for every step.
+    function settingsRow(step) {
+      const target = () => (step ? draft.steps[step.id] || (draft.steps[step.id] = {}) : draft.defaults);
+      // What the settings are with none of these menus changed, but perhaps the agent.
+      const without = (provider) => {
+        const kept = provider ? { provider } : {};
+        return step ? settle(currentPlan, draft, step, kept) : settle(currentPlan, { defaults: kept }, null, null);
       };
-    }
-
-    function runtimeControl(label, value, choices, onChange) {
-      const box = h('label', { className: 'plan-setup-field' }, h('span', { textContent: label }));
-      if (Array.isArray(choices) && choices.length) {
-        const sel = h('select', { attr: { 'aria-label': label } });
-        sel.append(h('option', { value: '', textContent: 'As the plan says' }));
-        for (const item of choices) {
-          const [v, t] = Array.isArray(item) ? item : [item, item];
-          sel.append(h('option', { value: v, textContent: t }));
-        }
-        if (value && !choices.some((c) => (Array.isArray(c) ? c[0] : c) === value)) {
-          sel.append(h('option', { value, textContent: value }));
-        }
-        sel.value = value || '';
-        sel.addEventListener('change', () => onChange(sel.value));
-        box.append(sel);
-      } else {
-        const inp = h('input', {
-          type: 'text',
-          value: value || '',
-          placeholder: 'As the plan says',
-          attr: { 'aria-label': label },
+      const boxes = {}, drawn = {};
+      const grid = h('div', { className: 'plan-setup-grid plan-setup-agent' });
+      for (const field of RUNTIME_FIELDS) {
+        const sel = h('select', { attr: { 'aria-label': step ? `${FIELD_LABELS[field]} (${step.id})` : FIELD_LABELS[field] } });
+        sel.addEventListener('change', () => {
+          updateField(() => {
+            const picked = target();
+            if (sel.value === '') delete picked[field];
+            else picked[field] = sel.value === OWN ? '' : sel.value;
+            // Another agent has accounts, models and efforts of its own.
+            if (field === 'provider') for (const k of ['account', 'model', 'effort']) delete picked[k];
+          });
         });
-        inp.addEventListener('input', () => onChange(inp.value));
-        box.append(inp);
+        boxes[field] = sel;
+        grid.append(h('label', { className: 'plan-setup-field' }, h('span', { textContent: FIELD_LABELS[field] }), sel));
       }
-      return box;
+      const summary = step ? h('summary') : null;
+      function sync() {
+        const picked = target(), from = { ...without(picked.provider), provider: without('').provider };
+        const now = step ? settle(currentPlan, draft, step) : { ...from, ...picked, provider: picked.provider || from.provider };
+        if (now.provider && typeof opts.wantModels === 'function') opts.wantModels(now.provider);
+        for (const field of RUNTIME_FIELDS) {
+          const said = from[field] ? `${step ? 'As set' : 'As the plan says'}: ${nameOf(field, from[field], now.provider, from.model)}` : NOTHING[field];
+          const items = [['', said]];
+          if (field === 'account' && from.account) items.push([OWN, NOTHING.account]);
+          if (field === 'provider' || now.provider) items.push(...choicesOf(field, now.provider, now.model));
+          const value = !chose(picked, field) ? '' : picked[field] || (from.account ? OWN : '');
+          if (value && !items.some(([v]) => v === value)) items.push([value, nameOf(field, value, now.provider, now.model)]);
+          const key = JSON.stringify([items, value]);
+          if (drawn[field] !== key) {
+            drawn[field] = key;
+            boxes[field].replaceChildren(...items.map(([v, t]) => h('option', { value: v, textContent: t })));
+            boxes[field].value = value;
+            boxes[field].title = items.find(([v]) => v === value)[1];
+          }
+          boxes[field].disabled = field !== 'provider' && !now.provider;
+        }
+        if (summary) summary.textContent = settingsLine(now);
+      }
+      const row = { grid, summary, sync };
+      settingRows.push(row);
+      sync();
+      return row;
+    }
+    function syncSettings() {
+      offered = new Map();
+      if (currentPlan && draft) for (const row of settingRows) row.sync();
     }
 
     function selectTab(tabId) {
@@ -854,11 +911,18 @@
       render();
     }
 
+    function forgetPreview() {
+      if (previewing) previewing = 'stale';
+      previewError = '';
+      previewData = null;
+    }
+
+    // A change typed or picked in a control, which keeps the focus.
     function updateField(fn) {
       fn();
-      draft.approvedDigest = null;
-      previewData = null;
-      previewError = '';
+      forgetPreview();
+      syncSettings();
+      renderPreview();
       renderSummary();
     }
 
@@ -867,9 +931,7 @@
       fn();
       // Changed by a button, not by typing: a click outside no longer closes it (core.js, openDialog).
       element.closest?.('dialog')?.setAttribute('closedby', 'closerequest');
-      draft.approvedDigest = null;
-      previewData = null;
-      previewError = '';
+      forgetPreview();
       render();
     }
 
@@ -880,115 +942,29 @@
         hidden: activeTab !== 'variables',
         attr: { role: 'tabpanel', 'aria-labelledby': 'plan-tab-variables' },
       });
+      panel.append(h('section', { className: 'plan-setup-section' },
+        h('h3', { textContent: 'For every step' }),
+        settingsRow(null).grid,
+        h('p', { className: 'plan-setup-note', textContent: 'What the plan gives a step of its own stays, unless you change that step in Steps.' }),
+      ));
 
-      const defSec = h('section', { className: 'plan-setup-section' }, h('h3', { textContent: 'Run defaults' }));
-      const grid = h('div', { className: 'plan-setup-grid' });
-      const { acctChoices, modelChoices, effortChoices, permChoices } = runtimeChoices();
-
-      grid.append(
-        runtimeControl('Account', draft.defaults.account, acctChoices, (v) => updateField(() => { draft.defaults.account = v; })),
-        runtimeControl('Model', draft.defaults.model, modelChoices, (v) => updateField(() => { draft.defaults.model = v; })),
-        runtimeControl('Effort', draft.defaults.effort, effortChoices, (v) => updateField(() => { draft.defaults.effort = v; })),
-        runtimeControl('Permission', draft.defaults.permission, permChoices, (v) => updateField(() => { draft.defaults.permission = v; })),
-      );
-      const maxInp = h('input', {
-        type: 'number',
-        min: '1',
-        max: String(MAX_RUNNING_STEPS),
-        value: String(draft.max_running),
-        attr: { 'aria-label': 'Max parallel steps' },
-      });
-      maxInp.addEventListener('change', () => {
-        const parsed = Number.parseInt(maxInp.value, 10);
-        updateField(() => { draft.max_running = Number.isNaN(parsed) ? 0 : parsed; });
-      });
-      grid.append(h('label', { className: 'plan-setup-field' }, h('span', { textContent: 'Max parallel steps' }), maxInp));
-      defSec.append(grid);
-      panel.append(defSec);
-
-      const varSec = h('section', { className: 'plan-setup-section' });
-      if (draft.v === 1) {
-        varSec.append(h('h3', { textContent: 'Variables' }));
-        const entries = Object.entries(currentPlan.vars || {});
-        if (!entries.length) {
-          varSec.append(h('p', { className: 'plan-setup-note', textContent: 'This plan defines no variables.' }));
-        } else {
-          for (const [k] of entries) {
-            const inp = h('input', {
-              type: 'text',
-              value: draft.vars[k] ?? '',
-              attr: { 'aria-label': `Variable ${k}`, 'data-var': k },
-            });
-            inp.addEventListener('input', () => {
-              draft.vars[k] = inp.value;
-              draft.approvedDigest = null;
-              previewData = null;
-              renderSummary();
-            });
-            varSec.append(h('label', { className: 'plan-setup-field' }, h('span', { textContent: k }), inp));
-          }
-        }
-      } else {
-        varSec.append(h('h3', { textContent: 'Typed inputs (v2)' }));
-        const entries = Object.entries(currentPlan.inputs || {});
-        if (!entries.length) {
-          varSec.append(h('p', { className: 'plan-setup-note', textContent: 'This v2 plan defines no typed inputs.' }));
-        } else {
-          for (const [k, def] of entries) {
-            const labelText = `${k} (${def.type}${def.required ? ', required' : ''})`;
-            if (def.type === 'list') {
-              const ta = h('textarea', {
-                value: Array.isArray(draft.inputs[k]) ? draft.inputs[k].join('\n') : '',
-                placeholder: 'One item per line',
-                attr: { 'aria-label': `Input ${k}`, 'data-input': k },
-              });
-              ta.addEventListener('input', () => {
-                draft.inputs[k] = ta.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-                draft.approvedDigest = null;
-                previewData = null;
-                renderSummary();
-              });
-              varSec.append(h('label', { className: 'plan-setup-field' }, h('span', { textContent: labelText }), ta));
-            } else {
-              const inp = h('input', {
-                type: 'text',
-                value: typeof draft.inputs[k] === 'string' ? draft.inputs[k] : '',
-                attr: { 'aria-label': `Input ${k}`, 'data-input': k },
-              });
-              inp.addEventListener('input', () => {
-                draft.inputs[k] = inp.value;
-                draft.approvedDigest = null;
-                previewData = null;
-                renderSummary();
-              });
-              varSec.append(h('label', { className: 'plan-setup-field' }, h('span', { textContent: labelText }), inp));
-            }
-          }
-        }
-        if (previewData && Array.isArray(previewData.inputs) && previewData.inputs.length) {
-          const box = h('div', { className: 'plan-setup-inputs-status' }, h('strong', { textContent: 'Input snapshot integrity' }));
-          const ul = h('ul');
-          for (const item of previewData.inputs) {
-            const li = h('li');
-            if (item.problem) {
-              li.className = 'plan-setup-integrity-err';
-              li.textContent = `${item.rel}: ${item.problem}`;
-            } else {
-              const status = item.snapshot || 'pending approval';
-              li.className = status === 'tampered' || status === 'copy-missing'
-                ? 'plan-setup-integrity-err'
-                : status === 'changed' || status === 'live-missing'
-                  ? 'plan-setup-integrity-warn'
-                  : 'plan-setup-integrity-ok';
-              li.textContent = `${item.rel} (${String(item.hash || '').slice(0, 12)}) [${status}]`;
-            }
-            ul.append(li);
-          }
-          box.append(ul);
-          varSec.append(box);
-        }
+      const v2 = draft.v === 2;
+      const entries = Object.entries((v2 ? currentPlan.inputs : currentPlan.vars) || {});
+      const varSec = h('section', { className: 'plan-setup-section' }, h('h3', { textContent: 'Its values' }));
+      for (const [k, def] of entries) {
+        const list = v2 && def?.type === 'list';
+        const kept = v2 ? draft.inputs : draft.vars;
+        const box = h(list ? 'textarea' : 'input', {
+          ...(list ? { placeholder: 'One item per line' } : { type: 'text' }),
+          value: list ? (Array.isArray(kept[k]) ? kept[k].join('\n') : '') : (typeof kept[k] === 'string' ? kept[k] : ''),
+          attr: { 'aria-label': k, 'data-value': k },
+        });
+        box.addEventListener('input', () => updateField(() => {
+          kept[k] = list ? box.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : box.value;
+        }));
+        varSec.append(h('label', { className: 'plan-setup-field' }, h('span', { textContent: k + (v2 && def?.required ? ' (needed)' : '') }), box));
       }
-      panel.append(varSec);
+      if (entries.length) panel.append(varSec);
       return panel;
     }
 
@@ -999,44 +975,29 @@
         hidden: activeTab !== 'steps',
         attr: { role: 'tabpanel', 'aria-labelledby': 'plan-tab-steps' },
       });
-      const sec = h('section', { className: 'plan-setup-section' }, h('h3', { textContent: 'Steps' }));
       const list = h('ol', { className: 'plan-setup-step-list' });
-      const steps = orderedSteps(currentPlan, draft);
-      const { acctChoices, modelChoices, effortChoices, permChoices } = runtimeChoices();
-
-      for (const s of steps) {
-        const card = h('li', { className: 'plan-setup-step-card', data: { step: s.id } });
-        const head = h('div', { className: 'plan-setup-step-head' }, h('strong', { textContent: `${s.id}: ${s.title}` }));
+      for (const s of orderedSteps(currentPlan, draft)) {
         const badges = h('div', { className: 'plan-setup-step-badges' });
-        for (const c of s.checks || []) badges.append(h('span', { className: 'plan-setup-badge', textContent: `check:${c}` }));
-        for (const r of s.resources || []) badges.append(h('span', { className: 'plan-setup-badge is-lock', textContent: `lock:${r}` }));
+        if (s.each) badges.append(h('span', { className: 'plan-setup-badge', textContent: `One task for each of ${s.each}` }));
+        for (const c of s.checks || []) badges.append(h('span', { className: 'plan-setup-badge', textContent: `Check: ${c}` }));
         if (s.may_open) {
           const d = s.delegation || DEFAULT_DELEGATION;
           badges.append(h('span', {
             className: 'plan-setup-badge is-open',
-            textContent: `may_open (open ${d.open}, total ${d.total}, depth ${d.depth}, running ${d.running})`,
+            textContent: 'May open tasks',
+            title: `${d.open} open at once, ${d.total} in all, ${plural(d.depth, 'level')} deep, ${d.running} running at once`,
           }));
         }
-        head.append(badges);
-        card.append(head);
-
-        const ov = draft.steps[s.id] || (draft.steps[s.id] = {});
-        const grid = h('div', { className: 'plan-setup-grid' });
-        grid.append(
-          runtimeControl(`Account (${s.id})`, ov.account, acctChoices, (v) => updateField(() => { ov.account = v; })),
-          runtimeControl(`Model (${s.id})`, ov.model, modelChoices, (v) => updateField(() => { ov.model = v; })),
-          runtimeControl(`Effort (${s.id})`, ov.effort, effortChoices, (v) => updateField(() => { ov.effort = v; })),
-          runtimeControl(`Permission (${s.id})`, ov.permission, permChoices, (v) => updateField(() => { ov.permission = v; })),
-        );
-        card.append(grid);
-        if (s.goal) {
-          const details = h('details', {}, h('summary', { textContent: 'Goal' }), h('p', { textContent: s.goal }));
-          card.append(details);
-        }
-        list.append(card);
+        const row = settingsRow(s);
+        const settings = h('details', { open: openSteps.has(s.id) }, row.summary, row.grid);
+        settings.addEventListener('toggle', () => { openSteps[settings.open ? 'add' : 'delete'](s.id); });
+        list.append(h('li', { className: 'plan-setup-step-card', data: { step: s.id } },
+          h('div', { className: 'plan-setup-step-head' }, h('strong', { textContent: `${s.id}: ${s.title}` }), badges),
+          settings,
+          s.goal ? h('details', {}, h('summary', { textContent: 'Goal' }), h('p', { className: 'plan-setup-text', textContent: s.goal })) : null,
+        ));
       }
-      sec.append(list);
-      panel.append(sec);
+      panel.append(h('section', { className: 'plan-setup-section' }, list));
       return panel;
     }
 
@@ -1047,88 +1008,54 @@
         hidden: activeTab !== 'dependencies',
         attr: { role: 'tabpanel', 'aria-labelledby': 'plan-tab-dependencies' },
       });
-      const sec = h('section', { className: 'plan-setup-section' }, h('h3', { textContent: 'Dependencies DAG' }));
-      const steps = orderedSteps(currentPlan, draft);
-      const layout = layoutDagSvg(steps, draft.dependencies, {
-        resources: draft.resources,
-        maxRunning: draft.max_running,
-      });
+      const sec = h('section', { className: 'plan-setup-section' });
+      // What waits for what, and nothing else: how many run at once is the board's own number.
+      const steps = orderedSteps(currentPlan, draft).map(({ resources, ...s }) => s);
+      const layout = layoutDagSvg(steps, draft.dependencies, { maxRunning: Math.max(1, steps.length) });
+      sec.append(h('div', { className: 'plan-setup-dag-wrap' }, renderDagSvg(doc, layout)));
 
-      const wrap = h('div', { className: 'plan-setup-dag-wrap' }, renderDagSvg(doc, layout));
-      sec.append(wrap);
-
-      if (layout.hasCycle) {
-        sec.append(h('p', {
-          className: 'plan-setup-error',
-          attr: { role: 'alert' },
-          textContent: `Cycle detected: ${layout.cycle.join(' -> ')}`,
-        }));
-      } else if (layout.waves.length) {
-        const waveBox = h('div', { className: 'plan-setup-waves' });
-        layout.waves.forEach((wave, i) => {
-          waveBox.append(h('span', { className: 'plan-setup-badge', textContent: `Wave ${i + 1}: ${wave.join(', ')}` }));
-        });
-        sec.append(waveBox);
-      }
-
-      const controlsBar = h('div', { className: 'plan-setup-actions' });
-      const undoBtn = h('button', { type: 'button', textContent: 'Undo edit', disabled: !history.length });
+      const undoBtn = h('button', { type: 'button', textContent: 'Undo', disabled: !history.length });
       undoBtn.addEventListener('click', () => {
         if (!history.length) return;
         draft = history.pop();
-        draft.approvedDigest = null;
-        previewData = null;
+        forgetPreview();
         render();
       });
-      const resetBtn = h('button', { type: 'button', textContent: 'Reset dependencies', disabled: !history.length });
-      resetBtn.addEventListener('click', () => {
+      const resetBtn = h('button', { type: 'button', textContent: 'As the plan says', disabled: !history.length });
+      resetBtn.addEventListener('click', () => mutateDraft(() => {
         history = [];
         draft.order = [...originalDraft.order];
         draft.dependencies = clone(originalDraft.dependencies);
-        draft.approvedDigest = null;
-        previewData = null;
-        render();
-      });
-      controlsBar.append(undoBtn, resetBtn);
-      sec.append(controlsBar);
+      }));
+      sec.append(h('div', { className: 'plan-setup-actions' }, undoBtn, resetBtn));
 
       const list = h('ol', { className: 'plan-setup-step-list' });
       const allIds = steps.map((s) => s.id);
       steps.forEach((s, index) => {
-        const row = h('li', { className: 'plan-setup-step-card', data: { step: s.id } });
-        const head = h('div', { className: 'plan-setup-step-head' }, h('strong', { textContent: `${s.id}: ${s.title}` }));
-        const moveGroup = h('div', { className: 'plan-setup-step-badges' });
         const up = h('button', { type: 'button', textContent: 'Up', disabled: index === 0, attr: { 'aria-label': `Move ${s.id} up` } });
         up.addEventListener('click', () => mutateDraft(() => { draft = editDependency(draft, { type: 'move', id: s.id, direction: -1 }); }, true));
         const down = h('button', { type: 'button', textContent: 'Down', disabled: index === steps.length - 1, attr: { 'aria-label': `Move ${s.id} down` } });
         down.addEventListener('click', () => mutateDraft(() => { draft = editDependency(draft, { type: 'move', id: s.id, direction: 1 }); }, true));
-        moveGroup.append(up, down);
-        head.append(moveGroup);
-        row.append(head);
 
         const deps = draft.dependencies[s.id] || [];
         const chips = h('ul', { className: 'plan-setup-dep-chips' });
         for (const depId of deps) {
-          const rm = h('button', { type: 'button', textContent: 'x', attr: { 'aria-label': `Remove ${depId} from ${s.id}` } });
+          const rm = h('button', { type: 'button', textContent: '×', attr: { 'aria-label': `${s.id} no longer waits for ${depId}` } });
           rm.addEventListener('click', () => mutateDraft(() => { draft = editDependency(draft, { type: 'removeDependency', id: s.id, dependency: depId }); }, true));
-          chips.append(h('li', { className: 'plan-setup-dep-chip' }, h('span', { textContent: depId }), rm));
+          chips.append(h('li', { className: 'plan-setup-dep-chip' }, h('span', { textContent: `Waits for ${depId}` }), rm));
         }
-        row.append(chips);
-
         const available = allIds.filter((id) => id !== s.id && !deps.includes(id));
-        const sel = h('select', { disabled: !available.length, attr: { 'aria-label': `Add dependency for ${s.id}` } });
-        if (!available.length) {
-          sel.append(h('option', { value: '', textContent: 'No more steps' }));
-        } else {
-          for (const id of available) sel.append(h('option', { value: id, textContent: id }));
-        }
-        const addBtn = h('button', { type: 'button', textContent: 'Add dependency', disabled: !available.length });
+        const sel = h('select', { disabled: !available.length, attr: { 'aria-label': `Another step ${s.id} waits for` } },
+          ...(available.length ? available.map((id) => h('option', { value: id, textContent: id })) : [h('option', { value: '', textContent: 'No more steps' })]));
+        const addBtn = h('button', { type: 'button', textContent: 'Wait for it', disabled: !available.length });
         addBtn.addEventListener('click', () => {
           if (!sel.value) return;
           mutateDraft(() => { draft = editDependency(draft, { type: 'addDependency', id: s.id, dependency: sel.value }); }, true);
         });
-        row.append(h('div', { className: 'plan-setup-dep-controls' }, sel, addBtn));
-        list.append(row);
+        list.append(h('li', { className: 'plan-setup-step-card', data: { step: s.id } },
+          h('div', { className: 'plan-setup-step-head' }, h('strong', { textContent: `${s.id}: ${s.title}` }), h('div', { className: 'plan-setup-step-badges' }, up, down)),
+          deps.length ? chips : null,
+          h('div', { className: 'plan-setup-dep-controls' }, sel, addBtn)));
       });
       sec.append(list);
       panel.append(sec);
@@ -1143,8 +1070,7 @@
         attr: { role: 'tabpanel', 'aria-labelledby': 'plan-tab-presets' },
       });
       const sec = h('section', { className: 'plan-setup-section' },
-        h('h3', { textContent: 'Personal presets' }),
-        h('p', { className: 'plan-setup-note', textContent: 'Save execution choices for reuse. Task text, variables, inputs, and credentials are never saved.' }),
+        h('p', { className: 'plan-setup-note', textContent: 'Keep these agents, accounts, models, efforts and permissions for another run. The values are not kept.' }),
       );
       const sel = h('select', { disabled: !presetList.length, attr: { 'aria-label': 'Saved preset' } });
       if (!presetList.length) sel.append(h('option', { value: '', textContent: 'No saved presets' }));
@@ -1174,9 +1100,8 @@
       applyBtn.addEventListener('click', () => {
         const chosen = presetList.find((p) => p.id === sel.value);
         if (!chosen) return;
-        mutateDraft(() => { draft = applyPreset(draft, chosen.settings); }, true);
         presetNotice = `Applied preset "${chosen.name}".`;
-        render();
+        mutateDraft(() => { draft = applyPreset(draft, chosen.settings); }, true);
       });
 
       const delBtn = h('button', { type: 'button', textContent: 'Delete preset', disabled: !presetList.length });
@@ -1192,66 +1117,83 @@
       return panel;
     }
 
-    let summaryBox = null;
-    function renderSummary() {
-      if (!summaryBox || !currentPlan || !draft) return;
-      const check = validateDraft(currentPlan, draft);
-      const statusEl = h('p', {
-        className: `plan-setup-status ${check.ok ? 'is-ready' : 'is-error'}`,
-        textContent: check.ok
-          ? `Ready (${check.topoOrder.length} step${check.topoOrder.length === 1 ? '' : 's'}, ${check.waves.length} wave${check.waves.length === 1 ? '' : 's'})`
-          : `${check.errors.length} issue${check.errors.length === 1 ? '' : 's'} to fix before running`,
-      });
+    // The tasks a run would add, as the command worked them out, and the files of a v2 plan it keeps.
+    let previewBox = null;
+    function renderPreview() {
+      if (!previewBox) return;
+      const specs = Array.isArray(previewData?.specs) ? previewData.specs : [];
+      const order = Array.isArray(previewData?.order) ? previewData.order : specs.map((s) => s.key);
+      const byKey = new Map(specs.map((s) => [s.key, s]));
+      const tasks = order.map((key) => byKey.get(key)).filter(Boolean);
+      const kids = [];
+      if (tasks.length) {
+        kids.push(h('h3', { textContent: `${plural(tasks.length, 'task')} it adds` }), h('ol', { className: 'plan-setup-tasks' }, ...tasks.map((s) => {
+          const waits = (s.after || []).map((key) => byKey.get(key)?.title || key);
+          return h('li', {}, h('details', {},
+            h('summary', {}, h('strong', { textContent: s.title }), h('span', { className: 'plan-setup-note', textContent: ` ${settingsLine(s)}${waits.length ? ` · after ${waits.join(', ')}` : ''}` })),
+            h('p', { className: 'plan-setup-text', textContent: s.prompt || '' })));
+        })));
+      }
+      const files = Array.isArray(previewData?.inputs) ? previewData.inputs : [];
+      if (files.length) {
+        kids.push(h('ul', { className: 'plan-setup-inputs-status' }, ...files.map((f) => {
+          const damaged = f.problem || f.snapshot === 'tampered' || f.snapshot === 'copy-missing';
+          const changed = f.snapshot === 'changed' || f.snapshot === 'live-missing';
+          return h('li', {
+            className: damaged ? 'plan-setup-integrity-err' : changed ? 'plan-setup-integrity-warn' : 'plan-setup-integrity-ok',
+            textContent: `${f.rel}: ${f.problem || (damaged ? 'the copy kept of it is damaged' : changed ? 'changed since it was approved; the copy kept then is used' : 'a copy is kept for its tasks')}`,
+          });
+        })));
+      }
+      previewBox.hidden = !kids.length;
+      previewBox.replaceChildren(...kids);
+    }
 
-      const kids = [statusEl];
-      if (!check.ok) {
-        const errList = h('ul', { className: 'plan-setup-error-list', attr: { role: 'alert' } });
-        for (const msg of check.errors) errList.append(h('li', { textContent: msg }));
-        kids.push(errList);
-      }
-      if (previewError) {
-        kids.push(h('p', { className: 'plan-setup-error', attr: { role: 'alert' }, textContent: previewError }));
-      }
-      if (previewData?.digest) {
-        kids.push(h('p', { className: 'plan-setup-digest', textContent: `Approval digest: ${previewData.digest}` }));
-      }
-
-      const actions = h('div', { className: 'plan-setup-actions' });
-      const previewBtn = h('button', { type: 'button', textContent: 'Preview plan', disabled: !check.ok });
+    // Made once for a drawing and brought up to date in place, so that its buttons keep the focus.
+    let summaryBox = null, says = {};
+    function makeSummary() {
+      const previewBtn = h('button', { type: 'button', title: 'List the tasks it would add. Nothing is added yet.' });
       previewBtn.addEventListener('click', () => {
-        const built = buildPlanRunMessage(currentPlan, draft, { approved: false });
+        const built = buildPlanMessage('planPreview', currentPlan, draft, { hash: source.hash });
         if (!built.ok) return;
-        sendMsg({
-          type: 'planPreview',
-          file: built.message.file,
-          values: built.message.values,
-        });
-      });
-
-      const runBtn = h('button', {
-        type: 'button',
-        className: 'primary',
-        textContent: 'Run plan',
-        disabled: !check.ok || Boolean(previewData && previewData.approvable === false),
-      });
-      runBtn.addEventListener('click', () => {
-        const built = buildPlanRunMessage(currentPlan, draft, {
-          digest: previewData?.digest || draft.approvedDigest,
-          approved: true,
-        });
-        if (!built.ok) return;
+        previewing = 'asked';
         sendMsg(built.message);
+        renderSummary();
       });
-
+      const runBtn = h('button', { type: 'button', className: 'primary', textContent: 'Run plan', title: 'Add its tasks to Queued, after you confirm. Nothing is started.' });
+      runBtn.addEventListener('click', () => {
+        const built = buildPlanMessage('planRun', currentPlan, draft, { hash: source.hash, digest: previewData?.digest });
+        if (!built.ok || running) return;
+        running = true;
+        sendMsg(built.message);
+        renderSummary();
+      });
       const cancelBtn = h('button', { type: 'button', textContent: 'Cancel' });
       cancelBtn.addEventListener('click', () => {
         close();
         onCancel();
       });
-
-      actions.append(previewBtn, runBtn, cancelBtn);
-      kids.push(actions);
-      summaryBox.replaceChildren(...kids);
+      says = { previewBtn, runBtn, status: h('p', { attr: { role: 'status' } }), wrong: h('div') };
+      return h('section', { id: 'plan-setup-summary' }, says.status, says.wrong, h('div', { className: 'plan-setup-actions' }, previewBtn, runBtn, cancelBtn));
+    }
+    function renderSummary() {
+      if (!summaryBox || !currentPlan || !draft) return;
+      const check = validateDraft(currentPlan, draft);
+      const unread = (previewData?.inputs || []).some((f) => f.problem);
+      const ready = check.ok && !check.noAgent.length;
+      const { status, wrong, previewBtn, runBtn } = says;
+      status.className = `plan-setup-status ${check.ok ? (ready ? 'is-ready' : '') : 'is-error'}`;
+      status.textContent = running ? 'Adding its tasks…'
+        : !check.ok ? `${plural(check.errors.length, 'thing')} to put right first`
+        : !ready ? noAgentText(currentPlan, check.noAgent)
+        : 'Ready. Its tasks go to Queued. Nothing is started.';
+      wrong.replaceChildren(
+        ...(check.ok ? [] : [h('ul', { className: 'plan-setup-error-list', attr: { role: 'alert' } }, ...check.errors.map((msg) => h('li', { textContent: msg })))]),
+        ...(previewError ? [h('p', { className: 'plan-setup-error', attr: { role: 'alert' }, textContent: previewError })] : []),
+      );
+      previewBtn.textContent = previewing ? 'Reading…' : 'Preview plan';
+      previewBtn.disabled = !check.ok || running || !!previewing;
+      runBtn.disabled = !ready || unread || running;
     }
 
     function render() {
@@ -1263,16 +1205,12 @@
       element.hidden = false;
 
       const header = h('header', { className: 'plan-setup-header' },
-        h('div', { className: 'plan-setup-eyebrow', textContent: `Run a plan · v${draft.v}` }),
         h('h2', { textContent: draft.name || draft.rel || 'Untitled plan' }),
         draft.about ? h('p', { className: 'plan-setup-description', textContent: draft.about }) : null,
+        h('div', { className: 'plan-setup-meta' },
+          h('span', { className: 'plan-setup-badge', textContent: plural(draft.order.length, 'step') }),
+          draft.rel ? h('span', { className: 'plan-setup-badge', textContent: draft.rel }) : null),
       );
-      const meta = h('div', { className: 'plan-setup-meta' },
-        h('span', { className: 'plan-setup-badge', textContent: `review: ${draft.review}` }),
-        h('span', { className: 'plan-setup-badge', textContent: `${draft.order.length} step${draft.order.length === 1 ? '' : 's'}` }),
-        draft.rel ? h('span', { className: 'plan-setup-badge', textContent: draft.rel }) : null,
-      );
-      header.append(meta);
 
       const tabBar = h('div', { className: 'plan-setup-tabs', attr: { role: 'tablist', 'aria-label': 'Plan setup sections' } });
       TABS.forEach(([id, label], idx) => {
@@ -1294,12 +1232,16 @@
           if (nextIdx >= 0) {
             ev.preventDefault?.();
             selectTab(TABS[nextIdx][0]);
+            doc.getElementById?.(`plan-tab-${TABS[nextIdx][0]}`)?.focus();
           }
         });
         tabBar.append(tab);
       });
 
-      summaryBox = h('section', { id: 'plan-setup-summary' });
+      settingRows = [];
+      offered = new Map();
+      previewBox = h('section', { className: 'plan-setup-section plan-setup-preview', hidden: true });
+      summaryBox = makeSummary();
       element.replaceChildren(
         header,
         tabBar,
@@ -1307,29 +1249,54 @@
         renderStepsTab(),
         renderDependenciesTab(),
         renderPresetsTab(),
+        previewBox,
         summaryBox,
       );
+      renderPreview();
       renderSummary();
     }
 
-    function open(plan, state) {
+    /** `from`: { file, hash } of the plan as the editor read it. */
+    function open(plan, state, from) {
       currentPlan = clone(plan);
       draft = createDraft(currentPlan);
       originalDraft = clone(draft);
+      source = { file: from?.file || draft.rel, hash: from?.hash || '' };
       hostState = isObj(state) ? state : {};
       previewData = null;
       previewError = '';
+      previewing = '';
+      running = false;
       history = [];
+      openSteps.clear();
       presetNotice = '';
       activeTab = 'variables';
       render();
     }
 
     function setPreview(preview, error) {
-      previewData = isObj(preview) ? clone(preview) : null;
-      previewError = typeof error === 'string' && error.trim() ? error.trim() : '';
-      if (draft && previewData?.digest) draft.approvedDigest = previewData.digest;
-      if (currentPlan && draft) render();
+      const stale = previewing === 'stale';
+      previewing = '';
+      previewData = !stale && isObj(preview) ? clone(preview) : null;
+      previewError = !stale && typeof error === 'string' && error.trim() ? error.trim() : '';
+      if (currentPlan && draft) {
+        renderPreview();
+        renderSummary();
+        if (!previewBox.hidden) previewBox.scrollIntoView?.({ block: 'center' });
+      }
+    }
+
+    /** How a run ended: true when its tasks are queued, so there is nothing more to do here. */
+    function setResult(result) {
+      if (!currentPlan) return false;
+      if (result?.ok) {
+        if (result.file && result.file !== source.file) return false;
+        close();
+        return true;
+      }
+      running = false;
+      renderSummary();
+      return false;
     }
 
     function setPresets(presets) {
@@ -1343,7 +1310,10 @@
       originalDraft = null;
       previewData = null;
       previewError = '';
+      previewing = '';
+      running = false;
       history = [];
+      settingRows = [];
       element.hidden = true;
       element.replaceChildren();
     }
@@ -1352,8 +1322,10 @@
       element,
       open,
       setPreview,
+      setResult,
       setPresets,
       selectTab,
+      sync: syncSettings,
       getDraft: () => (draft ? clone(draft) : null),
       close,
     };
@@ -1364,6 +1336,7 @@
     RUNTIME_FIELDS,
     DEFAULT_DELEGATION,
     createDraft,
+    settle,
     validateDraft,
     detectCyclesAndOrder,
     layoutDagSvg,
@@ -1371,24 +1344,20 @@
     capturePreset,
     applyPreset,
     presetDiff,
-    buildPlanRunMessage,
+    buildPlanMessage,
     renderDagSvg,
     createPlanSetup,
   };
 
-  function resolvePlanInput(planFile) {
-    if (isObj(planFile) && Array.isArray(planFile.steps)) {
-      return { plan: planFile, state: null, presets: null };
-    }
-    if (isObj(planFile) && isObj(planFile.plan)) {
-      const plan = planFile.file && !planFile.plan.rel ? { ...planFile.plan, rel: planFile.file } : planFile.plan;
-      return {
-        plan,
-        state: isObj(planFile.state) ? planFile.state : null,
-        presets: Array.isArray(planFile.presets) ? planFile.presets : null,
-      };
-    }
-    return { plan: null, state: null, presets: null };
+  // What the editor posts: { file, plan, presets, hash }. Nothing when there is no plan in it.
+  function resolvePlanInput(message) {
+    if (!isObj(message) || !isObj(message.plan)) return null;
+    const file = typeof message.file === 'string' ? message.file : '';
+    return {
+      plan: { ...message.plan, rel: file },
+      from: { file, hash: typeof message.hash === 'string' ? message.hash : '' },
+      presets: Array.isArray(message.presets) ? message.presets : null,
+    };
   }
 
   if (typeof module === 'object' && module.exports) {
@@ -1403,7 +1372,26 @@
     && typeof openDialog === 'function'
     && typeof send === 'function'
   ) {
+    // The agents and what each offers, from what the page has: the same lists as New task's menus.
+    const pageChoices = () => ({
+      providers: typeof AGENT_PROVIDERS === 'object' ? AGENT_PROVIDERS : [],
+      modelName: (agent, model) => (typeof modelName === 'function' ? modelName({ provider: agent, model }) : model),
+      choices: (agent, model) => {
+        const listed = typeof listedModels === 'function' ? listedModels(agent)?.choices : null;
+        const models = (listed?.length ? listed : (typeof FALLBACK_MODEL_CHOICES === 'object' && FALLBACK_MODEL_CHOICES[agent]) || [])
+          .filter((c) => c && typeof c.value === 'string' && !c.hidden);
+        const efforts = models.find((c) => c.value === model)?.efforts || (typeof agentRow === 'function' && agentRow(agent)?.efforts) || Object.keys(typeof EFFORT_NAMES === 'object' ? EFFORT_NAMES : {});
+        return {
+          accounts: typeof usageOn === 'function' && usageOn() ? signInChoices(agent) : (state?.accounts || []).filter((a) => a.provider === agent).map((a) => a.name),
+          models: models.map((c) => [c.value, c.label || c.value]),
+          efforts: efforts.map((e) => [e, typeof effortName === 'function' ? effortName(agent, e) : e]),
+          permissions: typeof permissionItems === 'function' ? permissionItems(agent) : [],
+        };
+      },
+    });
     const dlg = el('dialog', { className: 'vs ea-dialog plan-setup-dialog', ariaLabel: 'Run a plan' });
+    // An agent whose models were never listed, or a day ago, is asked for them, as New task does.
+    const wanted = new Set();
     const ctrl = createPlanSetup({
       doc: document,
       send: (msg) => {
@@ -1411,34 +1399,37 @@
         const { type, ...rest } = msg;
         send(type, rest);
       },
+      wantModels: (provider) => {
+        if (wanted.has(provider)) return;
+        wanted.add(provider);
+        send('modelsWanted', { provider });
+      },
       onCancel: () => { if (dlg.open && typeof dlg.close === 'function') dlg.close(); },
     });
-    const closeBtn = typeof iconButton === 'function'
-      ? iconButton('Close', 'x', () => { ctrl.close(); if (dlg.open && typeof dlg.close === 'function') dlg.close(); })
-      : (typeof button === 'function'
-        ? button('Close', () => { ctrl.close(); if (dlg.open && typeof dlg.close === 'function') dlg.close(); }, '', 'b-ghost')
-        : makeEl(document, 'button', { type: 'button', textContent: 'Close' }));
-    if (typeof iconButton !== 'function' && typeof button !== 'function') {
-      closeBtn.addEventListener('click', () => { ctrl.close(); if (dlg.open && typeof dlg.close === 'function') dlg.close(); });
-    }
+    const shut = () => { ctrl.close(); if (dlg.open && typeof dlg.close === 'function') dlg.close(); };
+    const closeBtn = typeof iconButton === 'function' ? iconButton('Close', 'x', shut) : makeEl(document, 'button', { type: 'button', textContent: 'Close', onclick: shut });
     dlg.append(
       el('header', { className: 'row' }, el('h3', { textContent: 'Run a plan' }), el('span', { className: 'sp' }), closeBtn),
       ctrl.element,
     );
-    dlg.addEventListener('close', () => ctrl.close());
+    dlg.addEventListener('close', () => {
+      if (typeof liveModelMenus === 'object') liveModelMenus.delete(ctrl);
+      ctrl.close();
+    });
     root.BoardPlanSetup.controller = ctrl;
     root.BoardPlanSetup.dialog = dlg;
-    root.BoardPlanSetup.open = (planFile, hostOpts) => {
-      const resolved = resolvePlanInput(planFile);
+    // With no plan: the editor lists the project's plans, and the one picked comes back here.
+    root.BoardPlanSetup.open = (message) => {
+      const resolved = resolvePlanInput(message);
+      if (!resolved) return send('planPick', {});
       if (resolved.presets) ctrl.setPresets(resolved.presets);
-      if (!resolved.plan) return;
-      const boardState = isObj(hostOpts)
-        ? hostOpts
-        : (resolved.state || (typeof state === 'object' && state ? { accounts: state.accounts || [] } : {}));
-      ctrl.open(resolved.plan, boardState);
+      wanted.clear();
+      ctrl.open(resolved.plan, pageChoices(), resolved.from);
+      if (typeof liveModelMenus === 'object') liveModelMenus.add(ctrl);
       openDialog(dlg);
     };
     root.BoardPlanSetup.setPreview = (preview, error) => ctrl.setPreview(preview, error);
     root.BoardPlanSetup.setPresets = (presets) => ctrl.setPresets(presets);
+    root.BoardPlanSetup.setResult = (result) => { if (ctrl.setResult(result)) shut(); };
   }
 })(typeof globalThis !== 'undefined' ? globalThis : this);
