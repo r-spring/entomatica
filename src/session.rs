@@ -1,4 +1,4 @@
-use crate::board::{local_dir, Board, Claim, Step};
+use crate::board::{local_dir, Board, Claim, Step, Task};
 use anyhow::{bail, ensure, Context, Result};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -490,6 +490,43 @@ fn launch(db: &Board, claim: &Claim, program: Program) -> Result<(Child, Option<
         .context("Unable to start the requested program. Use its executable in your PATH")?;
     Ok((child, chosen, heard))
 }
+
+/// Before a start: a Claude conversation that closed before its first prompt was never saved, so
+/// it cannot be resumed, and a panel asked for it opens an empty one the board does not know.
+/// Forget it, so that this start opens a new one with the task's prompt. Only when the record
+/// shows that nothing was said in it and no Claude folder has its file. On any doubt it is kept.
+pub(crate) fn forget_unbegun(db: &mut Board, task: &Task) -> Result<bool> {
+    if task.provider != "claude" || task.session.is_empty() || !db.unspoken(task.id)? || saved(&task.session) {
+        return Ok(false);
+    }
+    db.forget_unbegun(task.id, &task.session)
+}
+
+// Whether any of the user's Claude folders has this conversation, under any project. A folder
+// that cannot be read counts as having it.
+fn saved(session: &str) -> bool {
+    let (Ok(user), Ok(_)) = (home::user(), home::accounts()) else {
+        return true;
+    };
+    let mut folders = vec![user.join(".claude")];
+    folders.extend(
+        crate::usage::sign_ins()
+            .into_iter()
+            .filter(|s| s.provider == "claude" && !s.dir.is_empty())
+            .map(|s| PathBuf::from(s.dir)),
+    );
+    folders.iter().any(|folder| {
+        let projects = match std::fs::read_dir(folder.join("projects")) {
+            Ok(projects) => projects,
+            Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+        };
+        projects.into_iter().any(|project| match project {
+            Ok(project) => crate::discover::claude_transcript_in(&project.path(), session).is_none_or(|file| file.try_exists().unwrap_or(true)),
+            Err(_) => true,
+        })
+    })
+}
+
 /// Set a panel task aside for an editor to open. The provider's own extension starts the session.
 /// This command only issues the ticket and the one-time key that lets the panel's wrapper adopt it:
 /// `entomatica-claude` for Claude's panel, and for Antigravity's the `panel ID` owner that the
@@ -503,6 +540,7 @@ pub fn ticket(db: &mut Board, id: u32) -> Result<u8> {
     crate::codex_panel::one_sign_in(&task.provider, &task.place, &task.account)?;
     let key = crate::wire::secret()?;
     home::key_put(&key, db, id)?;
+    forget_unbegun(db, &task)?;
     let (id, _) = db.issue(Some(id), &key)?;
     let panel = match task.provider.as_str() {
         "claude" => "Claude Code's",

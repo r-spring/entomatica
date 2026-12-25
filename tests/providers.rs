@@ -1131,6 +1131,14 @@ fn held() {
     let again = words(&bench.started("claude"));
     assert!(has(&again, &["--resume", "claude-session-1"]), "{again:?}");
     assert!(!again.iter().any(|a| a == "--name"), "{again:?}");
+    // Opened again, it waits for the user: in Review, with no word of a turn that ended.
+    let idles = || bench.ok(&["events", "1"]).matches("\"data\":\"idle\"").count();
+    let before = idles();
+    until("the opened conversation to wait in Review", || bench.task(1)["group"] == "review");
+    assert_eq!((bench.task(1)["state"].as_str(), idles()), (Some("running"), before));
+    bench.hook(1, 2, json!({ "hook_event_name": "UserPromptSubmit", "session_id": "claude-session-1", "prompt": "Go on" }));
+    bench.hook(1, 2, json!({ "hook_event_name": "SessionStart", "session_id": "claude-session-1", "source": "resume" }));
+    assert_eq!(bench.task(1)["group"], "running");
     bench.quit(1);
     let prompts = bench.ok(&["events", "1"]).matches("\"kind\":\"prompt\"").count();
     assert_eq!(prompts, 1, "The prompt was typed again");
@@ -2568,12 +2576,32 @@ fn panel() {
         .unwrap();
     bench.started("claude");
     until("the panel task to run", || bench.task(2)["state"] == "running");
+    bench.hook(2, 2, json!({ "hook_event_name": "SessionStart", "source": "startup", "session_id": "never-saved" }));
     open.kill().unwrap();
     open.wait().unwrap();
     until("the closed conversation to settle", || {
         bench.task(2)["state"] == "review"
     });
     assert!(bench.ok(&["events", "2"]).contains("the editor closed the conversation"));
+
+    // It closed before its first prompt, so Claude Code never saved it. With its file in one of
+    // Claude's folders it would be resumed; without, the next start opens a new conversation,
+    // which the panel's program adopts.
+    assert_eq!(bench.task(2)["session"], "never-saved");
+    let kept = bench.temp.path().join("user").join(".claude").join("projects").join("elsewhere");
+    fs::create_dir_all(&kept).unwrap();
+    fs::write(kept.join("never-saved.jsonl"), "{}\n").unwrap();
+    bench.ok(&["requeue", "2"]);
+    bench.ok(&["start", "2"]);
+    assert_eq!(bench.task(2)["session"], "never-saved");
+    bench.ok(&["requeue", "2"]);
+    fs::remove_file(kept.join("never-saved.jsonl")).unwrap();
+    bench.ok(&["start", "2"]);
+    assert_eq!(bench.task(2)["session"], "");
+    fs::remove_file(bench.record.join("claude.linger")).unwrap();
+    converse("{\"type\":\"control_request\"}\n");
+    let task = bench.task(2);
+    assert_eq!((task["state"].as_str(), task["ticket"].as_bool()), (Some("review"), Some(false)));
 }
 
 // An editor window, as the sidebar is to Antigravity's panel: it runs `panel ID` with pipes and
