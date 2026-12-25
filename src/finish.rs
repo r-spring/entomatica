@@ -1740,7 +1740,9 @@ fn remove_worktree_resilient(
         // Git forgets the worktree even when it could not delete all of it, and refuses to try
         // again. The rest is deleted here.
         if clear_leftover(project, id, branch)
-            .with_context(|| format!("The work is in {onto}. Git could not delete all of the task's folder"))?
+            .with_context(|| format!(
+                "The work is in {onto}. Git could not delete all of the task's folder. If a program has it open, close that first\n{last_err}\n"
+            ))?
         {
             last_err.clear();
             break;
@@ -1809,7 +1811,7 @@ fn steps(
     // What it left goes now, when the branch holds all of it.
     if has_folder && contains(&project, &onto, &branch) && clear_leftover(&project, id, &branch)? {
         has_folder = false;
-        done.push("removed the folder an earlier Finish left behind".to_owned());
+        done.push("cleared the folder an earlier Finish left behind".to_owned());
     }
     ensure!(
         has_folder || checks.is_empty(),
@@ -2865,6 +2867,49 @@ mod opt_tests {
             }
         }
         assert_eq!(git_ok(&project, &["status", "--porcelain", "--untracked-files=no"]).trim(), "");
+    }
+
+    // A shell whose current folder is the task's keeps that folder, and nothing in it, from going.
+    #[cfg(windows)]
+    #[test]
+    fn finish_passes_an_empty_folder_a_shell_is_in() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let (id, wt) = landed_task(&project, &mut db);
+        let _held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&wt)
+            .unwrap();
+        finish(&mut db, id, &Options::default()).expect("an empty folder should not stop Finish");
+        assert!(wt.exists(), "the folder should have been held");
+        assert_eq!(db.task(id).unwrap().state, "done");
+    }
+
+    // Git passes over a path too long for it with a warning, so it must not be taken for saved.
+    #[cfg(windows)]
+    #[test]
+    fn finish_keeps_a_new_file_whose_path_is_too_long_for_git() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        // The setting is off by default, and one in the user's own configuration would turn it on.
+        let none = project.parent().unwrap().join("no-config");
+        fs::write(&none, "").unwrap();
+        let _global = EnvGuard::set("GIT_CONFIG_GLOBAL", plain(&none).as_os_str());
+        let _system = EnvGuard::set("GIT_CONFIG_NOSYSTEM", std::ffi::OsStr::new("1"));
+        let (id, wt) = landed_task(&project, &mut db);
+        let deep = wt.join("d".repeat(90)).join("e".repeat(90)).join("f".repeat(90));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("mine.txt"), "mine").unwrap();
+        assert!(loose(&wt).unwrap().is_empty(), "git should not have seen the file");
+        let error = finish(&mut db, id, &Options::default()).unwrap_err();
+        assert!(format!("{error:#}").contains("mine.txt"), "{error:#}");
+        assert_eq!(fs::read_to_string(deep.join("mine.txt")).unwrap(), "mine");
     }
 
     // The failure itself: git gives up part of the way because a program has a file open.

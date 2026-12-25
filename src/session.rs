@@ -115,10 +115,8 @@ pub fn checkout(project: &Path, claim: &Claim) -> Result<PathBuf> {
     let branch = format!("entomatica/{}", claim.id);
     // A Finish that could not delete the whole folder leaves one git no longer knows. When the
     // branch holds all of it, it goes, and the folder is made again from the branch below.
-    if claim.attempt > 1 {
-        clear_leftover(project, claim.id, &branch)?;
-    }
-    if !worktree.try_exists()? {
+    let cleared = claim.attempt > 1 && clear_leftover(project, claim.id, &branch)?;
+    if cleared || !worktree.try_exists()? {
         let path = format!(".entomatica/worktrees/{}", claim.id);
         // A task that has run before, whose folder was removed and whose branch was kept, goes on
         // from that branch. A branch of this name that is there before the task's first start is
@@ -282,9 +280,11 @@ fn unsaved(project: &Path, worktree: &Path, branch: &str) -> Result<Vec<String>>
     let ours = common(project)?;
     let place = scratch(&ours)?;
     let index = place.0.join("index");
-    let run = |args: &[&str], input: &[u8], may_fail: bool| -> Result<Vec<u8>> {
+    // Long paths are on because git otherwise passes over what is under one with a warning only.
+    let run = |args: &[&str], input: &[u8], may_fail: bool| -> Result<std::process::Output> {
         let mut cmd = git(worktree);
         cmd.args(["-c", "core.sparseCheckout=false", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"])
+            .args(["-c", "core.longpaths=true", "-c", "core.safecrlf=false"])
             .args(args)
             .env("GIT_DIR", plain(&ours))
             .env("GIT_WORK_TREE", plain(worktree))
@@ -303,7 +303,7 @@ fn unsaved(project: &Path, worktree: &Path, branch: &str) -> Result<Vec<String>>
             plain(worktree).display(),
             said(&out)
         );
-        Ok(out.stdout)
+        Ok(out)
     };
     run(&["read-tree", &format!("refs/heads/{branch}")], b"", false)?;
     ensure!(index.is_file(), "Git made no index to compare {} with", plain(worktree).display());
@@ -312,7 +312,7 @@ fn unsaved(project: &Path, worktree: &Path, branch: &str) -> Result<Vec<String>>
     // An ignore file that is gone already is read from the branch instead, which git does for an
     // entry marked skip-worktree. Without it, build output would look like new work.
     let mut gone = Vec::new();
-    for entry in run(&["ls-files", "--stage", "-z"], b"", false)?.split(|byte| *byte == 0) {
+    for entry in run(&["ls-files", "--stage", "-z"], b"", false)?.stdout.split(|byte| *byte == 0) {
         let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
             continue;
         };
@@ -342,8 +342,17 @@ fn unsaved(project: &Path, worktree: &Path, branch: &str) -> Result<Vec<String>>
         &["diff-files", "--name-only", "--diff-filter=d", "-z"][..],
         &["ls-files", "--others", "--exclude-standard", "-z"][..],
     ] {
+        let out = run(args, b"", false)?;
+        // Git only warns about a folder or file it could not read, and what it did not read may
+        // be somebody's work.
+        ensure!(
+            out.stderr.is_empty(),
+            "Git could not read all of {}, so nothing more in it was deleted\n{}",
+            plain(worktree).display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
         found.extend(
-            run(args, b"", false)?
+            out.stdout
                 .split(|byte| *byte == 0)
                 .filter(|name| !name.is_empty())
                 .map(|name| String::from_utf8_lossy(name).into_owned()),
@@ -373,6 +382,7 @@ fn scratch(inside: &Path) -> Result<Scratch> {
 /// Finish deleting a task's folder that git has let go of, when the task's branch holds everything
 /// in it. Files git ignores go with it, as they do with `git worktree remove`. Returns whether
 /// there was such a folder. One that holds anything else is left as it is, and the error names it.
+/// An empty folder may stay, when a program such as a shell is in it: git can use it again.
 pub(crate) fn clear_leftover(project: &Path, id: u32, branch: &str) -> Result<bool> {
     let worktree = folder(project, id);
     if !worktree.try_exists()? {
@@ -386,7 +396,7 @@ pub(crate) fn clear_leftover(project: &Path, id: u32, branch: &str) -> Result<bo
     let kept = unsaved(project, &worktree, branch)?;
     ensure!(
         kept.is_empty(),
-        "Task #{id}'s folder is no longer a Git worktree, and it holds files that {branch} does not have: {}{}. Nothing was deleted. Move what you want to keep out of {}, delete that folder, then try again",
+        "Task #{id}'s folder is no longer a Git worktree, and it holds files that {branch} does not have: {}{}. They were left where they are. Move what you want to keep out of {}, delete that folder, then try again",
         kept.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
         if kept.len() > 5 { ", ..." } else { "" },
         shown.display()
@@ -403,7 +413,8 @@ pub(crate) fn clear_leftover(project: &Path, id: u32, branch: &str) -> Result<bo
             break;
         }
     }
-    if let Some(error) = last {
+    let emptied = || fs::read_dir(&worktree).is_ok_and(|mut dir| dir.next().is_none());
+    if let Some(error) = last.filter(|_| !emptied()) {
         bail!(
             "Task #{id}'s leftover folder could not be deleted, because a program still has something in it open. Its work is safe in {branch}. Close what has {} open, then try again\n{error}",
             shown.display()
@@ -549,8 +560,8 @@ pub fn discard_with_review(
 ) -> Result<()> {
     let branch = settled(db, id)?;
     let pre_worktree = Some(folder(&db.project, id));
-    clear_leftover(&db.project, id, &branch)?;
-    if folder(&db.project, id).try_exists()? {
+    let cleared = clear_leftover(&db.project, id, &branch)?;
+    if !cleared && folder(&db.project, id).try_exists()? {
         let worktree = if force {
             let wt = folder(&db.project, id);
             local_dir(&wt)?;
