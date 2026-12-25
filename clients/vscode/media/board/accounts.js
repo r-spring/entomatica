@@ -93,7 +93,7 @@ function windowReading(r, w, now) {
 // the command works it out from the readings it keeps; this only shows it.
 const runsOutText = (x, now = Date.now()) => (x.runsOut ? `runs out ~${commandTime(x.runsOut, now)}` : "");
 const runsOutTip = (x) => (x.runsOut ? `When ${x.label.toLowerCase()} runs out at the present rate${x.rate ? `, about ${Math.round(x.rate * 10) / 10} points an hour` : ""}: a straight line through its last readings. It changes with use.` : "");
-const signInReadings = (r, now) => (Array.isArray(r.windows) ? r.windows.filter((w) => w && typeof w === "object") : []).map((w) => windowReading(r, w, now));
+const signInReadings = (r, now) => (Array.isArray(r?.windows) ? r.windows.filter((w) => w && typeof w === "object") : []).map((w) => windowReading(r, w, now));
 
 const shownReadings = (r, now) => signInReadings(r, now).filter((x) => x.shown);
 // The model groups at 100% that are not shown, for the places where a model is being chosen.

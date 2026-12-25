@@ -1626,7 +1626,7 @@ const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftS
     afterBox.value = d.after; checksBox.value = d.checks; worktreeBox.checked = d.worktree;
     parentId = d.parentId && renderTasksById.has(d.parentId) ? d.parentId : "";
     // The places and sign-ins are offered again for its agent before its own are chosen.
-    composerSig = ""; composerFor = null; formOwn = true;
+    composerSig = ""; composerFor = null; formOwn = true; startPick = null;
     syncComposer(); rememberDraft(); settlePrompt();
     promptBox.focus();
   },

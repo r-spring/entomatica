@@ -112,25 +112,28 @@ function syncRefine() {
 // Gone with the task it was for.
 function dropRefinement() { refineAsked = null; if (refinement) setRefinement(null); }
 
+// Pressed again before the editor has said the first round began: one round, not two, whose answers
+// would be taken for each other's. A press the editor never answers is let go after a few seconds.
+const refineBusy = () => !!refinement?.pending || (!!refineAsked && Date.now() - refineAsked.at < 10_000);
 function askRefine() {
-  if (refinement?.pending) return;
+  if (refineBusy()) return;
   openRefineWith(false);
   const draft = promptBox.value;
   if (!draft.trim()) { setRefinement({ id: "", note: "Write a draft first." }); promptBox.focus(); return; }
   if (refinement?.note) setRefinement(null);
-  refineAsked = { id: newRefineId(), draft, previous: null };
+  refineAsked = { id: newRefineId(), draft, previous: null, at: Date.now() };
   send("refine", { id: refineAsked.id, draft, pick: refineChoice() });
 }
 // A second round, on the draft the questions were asked about, with the same model.
 function answerRefine() {
   const r = refinement;
-  if (!r || r.kind !== "questions" || r.pending) return;
+  if (!r || r.kind !== "questions" || refineBusy()) return;
   if (promptBox.value !== r.draft) {
     setRefinement({ ...r, notice: "Your draft changed after these questions were asked. Refine the current draft before using these answers." });
     return;
   }
   const answers = r.questions.map((q, i) => ({ question: q.question, answer: String(r.answers?.[i] ?? q.suggested ?? "").trim() }));
-  refineAsked = { id: newRefineId(), draft: r.draft, previous: { ...r, notice: "" } };
+  refineAsked = { id: newRefineId(), draft: r.draft, previous: { ...r, notice: "" }, at: Date.now() };
   send("refine", { id: refineAsked.id, draft: r.draft, answers, pick: r.pick || undefined });
 }
 
