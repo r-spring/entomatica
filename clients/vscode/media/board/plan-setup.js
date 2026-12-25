@@ -865,6 +865,8 @@
     function mutateDraft(fn, recordHistory) {
       if (recordHistory) history.push(clone(draft));
       fn();
+      // Changed by a button, not by typing: a click outside no longer closes it (core.js, openDialog).
+      element.closest?.('dialog')?.setAttribute('closedby', 'closerequest');
       draft.approvedDigest = null;
       previewData = null;
       previewError = '';

@@ -89,7 +89,7 @@ prListStateSelect.onchange = requestPrListRefresh;
 prListSearchInput.oninput = () => { clearTimeout(prListSearchTimer); prListSearchTimer = setTimeout(syncPrListDialog, 120); };
 prListSearchInput.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); clearTimeout(prListSearchTimer); requestPrListRefresh(); } };
 function openPrListDialog() {
-  openDialog(prListDialog); syncPrListDialog();
+  openDialog(prListDialog, { live: true }); syncPrListDialog();
   if (!prState.loading) requestPrListRefresh();
   prListSearchInput.focus();
 }
@@ -203,6 +203,7 @@ function submitPrCreate() {
   const title = prCreateTitleInput.value.trim();
   if (!title) { prCreateError.textContent = "Enter a pull request title."; prCreateError.hidden = false; prCreateTitleInput.focus(); return; }
   prCreateSubmitting = prCreateFields.disabled = prCreateSubmitBtn.disabled = prCreateError.hidden = true;
+  holdDialog(prCreateDialog);
   syncPrCreateButtonLabel();
   send("prCreate", { id: prCreateTaskId, head: prCreatePreview.head, base: prCreateBaseSelect.value || prCreatePreview.base, title,
     body: prCreateBodyInput.value, draft: prCreateDraftBox.checked, push: prCreatePushBox.checked });

@@ -282,6 +282,11 @@ document.addEventListener("keydown", (e) => {
   const pop = e.key === "Escape" && typeof notifBoardPopup === "function" ? notifBoardPopup() : null;
   if (pop) { e.stopPropagation(); pop.close(); }
 });
+// So does everything else in front of the cards, once the click has done what it was for. Heard at the
+// window, first, while a menu this press is about to close (card.js, refine.js) still says it is open.
+const clickAway = BoardClickAway.create({ layers: openLayers, menuOpen: () => !!openMenuEl || !refineWith.hidden, focused: () => document.activeElement });
+window.addEventListener("pointerdown", clickAway.down, true);
+window.addEventListener("click", clickAway.click, true);
 // Ages such as "5 min" go stale without this, and a snoozed task whose time has passed comes back.
 // A running task that has gone Stale since (card.js, staleSince) is drawn again too.
 let staleShown = "";

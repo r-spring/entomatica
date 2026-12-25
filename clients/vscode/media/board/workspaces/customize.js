@@ -1,7 +1,8 @@
 // Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
 // Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
 //   media/board/workspaces/customize.js
-// Changed: nothing but this note.
+// Changed: nothing but this note, and that the order and Restore defaults, changed by buttons, keep a click
+// outside the dialog from closing it (core.js, holdDialog).
 // A portable recipe customizes a registered workspace. A recipe is data, never evaluated source.
 const WorkspaceEditor = (() => {
   const sources=new Map();
@@ -105,7 +106,7 @@ const WorkspaceEditor = (() => {
           function move(direction) {
             const target=i+direction;
             items.splice(i,1);items.splice(target,0,key);
-            list();
+            holdDialog(dlg);list();
             const buttons=group.children[target].querySelectorAll("button");
             const preferred=buttons[direction<0?0:1];
             (preferred.disabled?buttons[direction<0?1:0]:preferred).focus();
@@ -166,7 +167,7 @@ const WorkspaceEditor = (() => {
       try {validate(def,draft);} catch(e){fail(e);return;}
       applied=true;close();Entomatica.updateProfile(def.id,draft);announce("Theme applied");
     },"ws-primary");
-    const reset=btn("Restore defaults",()=>{draft=base(def);note.hidden=true;sample(draft);tab="edit";draw();});
+    const reset=btn("Restore defaults",()=>{holdDialog(dlg);draft=base(def);note.hidden=true;sample(draft);tab="edit";draw();});
     dlg.append(box("ws-tools-title",text("","Customize "+def.name,"h2"),tool("Close editor",icon("x"),close)),
       toolbar,body,note,box("ws-edit-actions",reset,status,btn("Cancel",close),apply));
     dlg.onclose=()=>{

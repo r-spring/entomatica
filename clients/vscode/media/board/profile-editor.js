@@ -621,6 +621,8 @@
       applyBtn.hidden = !targetTaskId || draft.isNew;
       applyBtn.disabled = busy || draft.isNew || draft.dirty;
       closeBtn.disabled = busy && !!pendingReq && pendingReq.action !== 'load';
+      // A click outside closes it only while there is nothing here to lose (core.js, openDialog).
+      dialog.setAttribute('closedby', busy || draft.dirty ? 'closerequest' : 'any');
     }
 
     function selectSavedProfile(name, scope) {

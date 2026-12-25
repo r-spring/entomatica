@@ -410,5 +410,9 @@ const BoardTheme = (() => {
     return true;
   }
 
-  return { PALETTES, choices, kind, resolve, apply, openEditor, receive, validate };
+  // The open dialog, for a click elsewhere on the board to close (shell.js, openLayers). Not while it
+  // holds a theme that is not in use yet: that one can be tried out on the board as you click around.
+  const layer = () => (dialog.open && same() && draft.choice === (state.look?.palette || "editor") ? { el: dialog, close: () => dialog.close() } : null);
+
+  return { PALETTES, choices, kind, resolve, apply, openEditor, receive, validate, layer };
 })();

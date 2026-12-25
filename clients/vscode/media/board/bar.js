@@ -113,7 +113,6 @@ function eaSyncHeader() {
 
 const eaDialog = el("dialog", { className: "vs ea-dialog", ariaLabel: "Entomatica controls" });
 function eaShowControls() {
-  if (!eaDialog.isConnected) document.body.append(eaDialog);
   const close = () => eaDialog.close(), then = (fn) => () => { close(); fn(); };
   const marks = el("input", { type: "checkbox", checked: ea.marks, onchange: () => { ea.marks = marks.checked; saveBoardUi(); drawnKey = ""; render(); } });
   const looks = visibleLooks();
@@ -155,8 +154,8 @@ function eaShowControls() {
       state.entomaticalTasks > 0 ? button(`Import from Entomatical (${state.entomaticalTasks})…`, then(() => send("importEntomatical")), "Convert open and done Entomatical cards with their history into this board. Leaves .entomatical/ untouched.", "b-sec") : null,
       button("Settings", then(() => send("settings")), "Where the command is, and the programs offered for a task with no agent", "b-sec", "gear"),
       button("Turn off in this folder", then(() => send("off")), "Stop showing and reading this folder’s board. Tasks and running sessions are left alone.", "b-ghost")),
-    el("p", { className: "muted", textContent: "J / K move between titles. Shift + Left / Right changes lane. P peeks. N starts a task. / searches. Escape closes what is open." }));
-  if (!eaDialog.open) eaDialog.showModal();
+    el("p", { className: "muted", textContent: "J / K move between titles. Shift + Left / Right changes lane. P peeks. N starts a task. / searches. Escape, or a click elsewhere, closes what is open." }));
+  openDialog(eaDialog, { live: true });
 }
 
 // New task switches kept for this board so every view and window follows them:

@@ -17,7 +17,7 @@
       'board/chat.js', 'board/profile-editor.js', 'board/plan-setup.js', 'board/runs.js',
       'board/looks/lanes.js', 'board/looks/inbox.js', 'board/looks/focus.js', 'board/looks/table.js', 'board/looks/control.js',
       'board/workspaces/customize.js', 'board/workspaces/kit.js', 'board/workspaces/orbit.js', 'board/workspaces/tracks.js',
-      'board/workspaces/edition.js', 'board/workspaces/deck.js', 'board/bar.js', 'board.js',
+      'board/workspaces/edition.js', 'board/workspaces/deck.js', 'board/bar.js', 'board/click-away.js', 'board.js',
     ],
   };
   if (typeof module === 'object' && module.exports) module.exports = files;

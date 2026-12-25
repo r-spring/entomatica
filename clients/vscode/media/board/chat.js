@@ -250,10 +250,10 @@
     setUi({ chatOpen: true, ...(lastId ? { chatSeenId: lastId } : {}) });
     requestAnimationFrame(() => { if (!cbDrawer.hidden) cbInput.focus(); });
   }
-  function cbCloseDrawer() {
+  function cbCloseDrawer({ away = false } = {}) {
     if (!boardUi.chatOpen) return;
     setUi({ chatOpen: false });
-    if (typeof isShown === 'function' && isShown(cbTopBtn)) cbTopBtn.focus();
+    if (isShown(cbTopBtn)) focusBack(cbTopBtn, away);
   }
   function cbToggleDrawer() {
     if (boardUi.chatOpen) cbCloseDrawer();
