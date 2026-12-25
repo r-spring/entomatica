@@ -607,3 +607,143 @@ fn review_regressions_plans_and_dag() {
     assert_eq!(r_unknown.launch, vec!["a"]);
     assert_eq!(r_unknown.waiting, vec![("b", Wait::Slots), ("c", Wait::Slots)]);
 }
+
+// ---------------------------------------------------------------------------------------------
+// A run set up by the person, through the command itself, on a board of the test's own.
+
+fn entomatica(project: &Path, args: &[&str]) -> std::process::Output {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_entomatica"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.current_dir(project)
+        .env("ENTOMATICA_HOME", project.parent().unwrap().join("home"))
+        .env("ENTOMATICA_PROJECT", project)
+        .env_remove("ENTOMATICA_TASK")
+        .env_remove("ENTOMATICA_ATTEMPT")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn said(project: &Path, args: &[&str]) -> String {
+    let out = entomatica(project, args);
+    assert!(out.status.success(), "{args:?} failed\n{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn refused(project: &Path, args: &[&str]) -> String {
+    let out = entomatica(project, args);
+    assert!(!out.status.success(), "{args:?} was not refused");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+/// A board with one plan on it, `shared/ship.plan.json`.
+fn board_with(plan: &serde_json::Value) -> (tempfile::TempDir, std::path::PathBuf) {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("project");
+    write_file(&project.join(".entomatica/plans/shared/ship.plan.json"), plan.to_string().as_bytes());
+    said(&project, &["init", "2"]);
+    (temp, project)
+}
+
+fn approved(project: &Path, args: &[&str]) -> String {
+    let out = said(project, &[&["plans", "approve", "ship.plan.json", "--json"][..], args].concat());
+    let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+    out["snapshot"].as_str().unwrap().to_owned()
+}
+
+fn queued(project: &Path) -> Vec<[String; 7]> {
+    let db = rusqlite::Connection::open(project.join(".entomatica/board.sqlite3")).unwrap();
+    let mut rows = db
+        .prepare("SELECT title,provider,account,model,effort,permission,needs FROM tasks ORDER BY id")
+        .unwrap();
+    let rows = rows
+        .query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?]))
+        .unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+#[test]
+fn a_run_queues_its_tasks_as_the_person_set_it_up() {
+    let (temp, project) = board_with(&json!({
+        "v": 1,
+        "name": "Ship it",
+        "review": "model",
+        "provider": "claude",
+        "model": "opus",
+        "steps": [
+            { "id": "last", "title": "Last", "goal": "Wrap up", "after": ["first"] },
+            { "id": "first", "title": "First", "goal": "Begin", "model": "haiku" },
+            { "id": "other", "title": "Other", "goal": "Beside it", "provider": "codex", "model": "sol" }
+        ]
+    }));
+    let folder = temp.path().join("work");
+    fs::create_dir(&folder).unwrap();
+    said(&project, &["account", "add", "work", "--provider", "claude", "--dir", folder.to_str().unwrap()]);
+    let setup = temp.path().join("setup.json");
+    let choices = json!({
+        "defaults": { "account": "work", "effort": "high", "permission": "edits" },
+        "steps": { "other": { "effort": "low", "permission": "plan" } },
+        "order": ["other", "last", "first"],
+        "after": { "other": ["first"] }
+    });
+    fs::write(&setup, choices.to_string()).unwrap();
+
+    let snapshot = approved(&project, &["--setup-file", setup.to_str().unwrap()]);
+    said(&project, &["plans", "run", &snapshot]);
+    // First what the others wait for, then the order asked for. The step's own model wins over the
+    // plan's, and an account of Claude's is not given to Codex.
+    assert_eq!(
+        queued(&project),
+        [
+            ["First", "claude", "work", "haiku", "high", "edits", ""],
+            ["Other", "codex", "", "sol", "low", "plan", "1"],
+            ["Last", "claude", "work", "opus", "high", "edits", "1"],
+        ]
+    );
+}
+
+#[test]
+fn a_run_that_cannot_be_right_queues_nothing() {
+    let plan = json!({
+        "v": 1,
+        "name": "Ship it",
+        "review": "model",
+        "steps": [
+            { "id": "one", "title": "One", "goal": "Begin", "provider": "claude" },
+            { "id": "two", "title": "Two", "goal": "Go on", "after": ["one"] }
+        ]
+    });
+    let (temp, project) = board_with(&plan);
+    let setup = temp.path().join("setup.json");
+    let setup_file = setup.to_str().unwrap();
+
+    // A step with no agent, though the one before it has one.
+    let snapshot = approved(&project, &[]);
+    assert!(refused(&project, &["plans", "run", &snapshot]).contains("Step \"two\" has no agent"));
+
+    for (choices, says) in [
+        (json!({ "defaults": { "permission": "yolo" } }), "unknown permission \"yolo\""),
+        (json!({ "defaults": { "provider": "nobody" } }), "unknown agent \"nobody\""),
+        (json!({ "steps": { "three": { "model": "opus" } } }), "no step \"three\""),
+        (json!({ "order": ["one"] }), "every step of the plan once"),
+        (json!({ "after": { "one": ["two"] } }), "in a circle"),
+    ] {
+        fs::write(&setup, choices.to_string()).unwrap();
+        let err = refused(&project, &["plans", "preview", "ship.plan.json", "--setup-file", setup_file]);
+        assert!(err.contains(says), "{err}");
+    }
+
+    // An account nobody named, and a plan that changed after it was approved.
+    fs::write(&setup, json!({ "defaults": { "provider": "claude", "account": "gone" } }).to_string()).unwrap();
+    let snapshot = approved(&project, &["--setup-file", setup_file]);
+    assert!(refused(&project, &["plans", "run", &snapshot]).contains("No claude account is named gone"));
+    fs::write(&setup, json!({ "defaults": { "provider": "claude" } }).to_string()).unwrap();
+    let snapshot = approved(&project, &["--setup-file", setup_file]);
+    write_file(&project.join(".entomatica/plans/shared/ship.plan.json"), format!("{plan} ").as_bytes());
+    assert!(refused(&project, &["plans", "run", &snapshot]).contains("changed after approval"));
+    assert!(queued(&project).is_empty());
+}

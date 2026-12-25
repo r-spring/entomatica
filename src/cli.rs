@@ -3997,6 +3997,20 @@ fn command() -> Result<u8> {
                 }
                 Ok(map)
             };
+            // What the person chose for this run: a file with it all, as the sidebar's window writes
+            // it, then the values given one by one.
+            let read_setup = |o: &Opts| -> Result<crate::plans::Setup> {
+                let mut setup: crate::plans::Setup = match o.get("setup-file") {
+                    Some(path) => {
+                        let text = std::fs::read_to_string(&path).with_context(|| format!("Cannot read {path}"))?;
+                        serde_json::from_str(text.trim_start_matches('\u{feff}'))
+                            .context("The setup file is one JSON object with values, defaults, steps, order and after")?
+                    }
+                    None => crate::plans::Setup::default(),
+                };
+                setup.values.extend(parse_vars(o.all("var"))?);
+                Ok(setup)
+            };
             match sub {
                 "list" => {
                     let o = Opts::parse(rest, &[], &["json"])?;
@@ -4014,11 +4028,11 @@ fn command() -> Result<u8> {
                     }
                 }
                 "preview" => {
-                    let o = Opts::parse(rest, &["var"], &["json"])?;
-                    let file = o.one("plans preview FILE [--var K=V]... [--json]")?;
-                    let values = parse_vars(o.all("var"))?;
+                    let o = Opts::parse(rest, &["var", "setup-file"], &["json"])?;
+                    let file = o.one("plans preview FILE [--var K=V]... [--setup-file FILE] [--json]")?;
+                    let setup = read_setup(&o)?;
                     let checks = crate::plans::load_checks(&db.project)?;
-                    let prev = crate::plans::preview(&db.project, &file, &values, &checks, crate::vault::sha256_hex)?;
+                    let prev = crate::plans::preview_with(&db.project, &file, &setup, &checks, crate::vault::sha256_hex)?;
                     if o.has("json") {
                         println!("{}", serde_json::to_string_pretty(&prev)?);
                     } else {
@@ -4027,14 +4041,14 @@ fn command() -> Result<u8> {
                 }
                 "approve" => {
                     user_only("approves a plan")?;
-                    let o = Opts::parse(rest, &["var"], &["json"])?;
-                    let file = o.one("plans approve FILE [--var K=V]... [--json]")?;
-                    let values = parse_vars(o.all("var"))?;
+                    let o = Opts::parse(rest, &["var", "setup-file"], &["json"])?;
+                    let file = o.one("plans approve FILE [--var K=V]... [--setup-file FILE] [--json]")?;
+                    let setup = read_setup(&o)?;
                     let checks = crate::plans::load_checks(&db.project)?;
-                    let prev = crate::plans::preview(&db.project, &file, &values, &checks, crate::vault::sha256_hex)?;
+                    let prev = crate::plans::preview_with(&db.project, &file, &setup, &checks, crate::vault::sha256_hex)?;
                     let snap = crate::plans::approve(&db.project, &prev, crate::vault::sha256_hex)?;
                     if o.has("json") {
-                        println!("{}", serde_json::json!({ "snapshot": snap, "digest": prev.digest }));
+                        println!("{}", serde_json::json!({ "snapshot": snap, "digest": prev.digest, "plan_hash": prev.plan_hash }));
                     } else {
                         println!("Approved plan {file} -> {}", snap.display());
                     }
@@ -4045,33 +4059,63 @@ fn command() -> Result<u8> {
                     let snap = PathBuf::from(o.one("plans run SNAPSHOT_DIR [--json]")?);
                     let checks = crate::plans::load_checks(&db.project)?;
                     let plan_run = crate::plans::run_plan(&db.project, &snap, &checks, crate::vault::sha256_hex)?;
-                    let mut created = std::collections::BTreeMap::<String, u32>::new();
-                    for spec in &plan_run.specs {
-                        let mut fields = Fields::default();
-                        fields.prompt = Some(spec.prompt.clone());
-                        fields.account = spec.account.clone();
-                        fields.model = spec.model.clone();
-                        fields.effort = spec.effort.clone();
-                        fields.permission = spec.permission.clone();
-                        let check_cmds: Vec<String> = spec.checks.iter().map(|c| c.run.clone()).collect();
-                        if !check_cmds.is_empty() {
-                            fields.checks = Some(check_cmds);
+                    // Every task is checked, as `add` checks its own, before the first is queued. A
+                    // step comes after all it waits for.
+                    let mut tasks = Vec::with_capacity(plan_run.order.len());
+                    for spec in plan_run.order.iter().filter_map(|key| plan_run.specs.iter().find(|s| s.key == *key)) {
+                        let provider = spec.provider.as_deref().with_context(|| {
+                            format!(
+                                "Step \"{}\" has no agent, so nothing was queued. Choose one in Run a plan in the sidebar, or give the plan or the step a \"provider\": {}",
+                                spec.step,
+                                PROVIDERS.join(", ")
+                            )
+                        })?;
+                        let mut given: Vec<OsString> = vec!["--prompt".into(), spec.prompt.clone().into(), "--provider".into(), provider.into()];
+                        for (name, value) in [
+                            ("--account", &spec.account),
+                            ("--model", &spec.model),
+                            ("--effort", &spec.effort),
+                            ("--permission", &spec.permission),
+                        ] {
+                            if let Some(value) = value {
+                                given.push(name.into());
+                                given.push(value.into());
+                            }
                         }
+                        for check in &spec.checks {
+                            given.push("--check".into());
+                            given.push(check.run.clone().into());
+                        }
+                        let refused = || format!("Step \"{}\" cannot be queued, so nothing was", spec.step);
+                        let mut fields = Opts::parse(&given, &FIELDS, &[])
+                            .and_then(|o| o.fields(&mut db))
+                            .with_context(refused)?;
+                        if let Some(account) = &spec.account {
+                            home::account(account, provider).with_context(refused)?;
+                        }
+                        fields.source = Some(format!("plan {}", plan_run.name));
+                        tasks.push((spec, fields));
+                    }
+                    let mut created = std::collections::BTreeMap::<String, u32>::new();
+                    for (spec, mut fields) in tasks {
                         let after_ids: Vec<u32> = spec.after.iter().filter_map(|k| created.get(k).copied()).collect();
                         if !after_ids.is_empty() {
                             fields.after = Some(after_ids);
                         }
-                        fields.source = Some(format!("plan {}", plan_run.name));
                         let id = db.add(Some(&spec.title), true, true, &fields)?;
                         let _ = db.set_fact(id, "plan.file", &plan_run.name);
                         if let (true, Some(d)) = (spec.may_open, spec.delegation) {
-                            let _ = db.delegate(id, &crate::board::delegation::Limits {
+                            let limits = crate::board::delegation::Limits {
                                 open: Some(d.open),
                                 total: Some(d.total),
                                 depth: Some(d.depth),
                                 running: Some(d.running),
-                            });
+                            };
+                            if let Err(err) = db.delegate(id, &limits) {
+                                eprintln!("Note: the plan's limits for the tasks #{id} may open were not set: {err:#}");
+                            }
                         }
+                        point_out(&mut db, id)?;
                         created.insert(spec.key.clone(), id);
                     }
                     if o.has("json") {

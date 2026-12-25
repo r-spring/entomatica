@@ -239,6 +239,36 @@ A handoff doc is the first prompt of a session that has none of another's contex
 - `reference ID` prints the board's record of a done task (what it was asked, how it ended, the commit, the files its sessions wrote, its last answer) with a command, `entomatica reference ID STAMP`, for another task's prompt to carry. Run with the stamp, it answers only while the record is still the one that was picked. Nothing is read from a transcript.
 - `report` counts how tasks ended by where their prompts came from: typed by you, added by a session, or a handoff doc. A done task has failed when its work was discarded or its checks failed, passed when its checks passed, and is unverified otherwise. These are signs, not a judgement of a prompt.
 
+## Plans
+
+A plan is one JSON file that lists steps, each a task of its own. Plans are kept in the project: `.entomatica/plans/shared/` for those that go with the repository, `.entomatica/plans/private/` for your own.
+
+```json
+{ "v": 1, "name": "Tidy the parser", "review": "model", "provider": "claude",
+  "vars": { "files": "lexer.rs ast.rs" },
+  "steps": [
+    { "id": "tests", "title": "Cover it", "goal": "Add the tests that are missing." },
+    { "id": "split", "title": "Split {{file}}", "goal": "Split {{file}}.", "each": "files", "after": ["tests"] }
+  ] }
+```
+
+- `provider` (`claude`, `codex`, `grok` or `antigravity`), `account`, `model`, `effort` and `permission` can be given for the whole plan and for one step. `after` names the steps a step waits for. `checks` names commands from `.entomatica/checks.json`; with `"review": "checks"` every step needs one. `each` makes one task for each item of a variable.
+- `plans list` shows them, and says what is wrong with one that cannot be read. `plans preview FILE [--var NAME=VALUE]` prints every task it would add, with its prompt. Neither changes anything.
+- `plans approve FILE` keeps what you approved in `.entomatica/plans/snapshots/` and prints that folder. `plans run FOLDER` adds the tasks, those that others wait for first, each in a worktree of its own. It starts none of them. A plan or a check that changed since you approved it is refused. Both are yours alone: a session that asks is refused.
+- `--setup-file FILE`, for `preview` and `approve`, is what you choose for one run. The plan's file stays as it is:
+
+```json
+{ "values": { "files": "lexer.rs" },
+  "defaults": { "provider": "codex", "account": "work", "effort": "high", "permission": "edits" },
+  "steps": { "tests": { "provider": "claude", "model": "opus" } },
+  "order": ["tests", "split"],
+  "after": { "split": [] } }
+```
+
+`steps` wins over what the plan gives that step, which wins over `defaults`, which win over what the plan gives every step. An empty text is the agent's own default. An account, a model or an effort meant for another agent than the step's is passed over. `order` names every step once.
+
+- Each task is checked as `add` checks one, and its account must be on `account list`. When one cannot be added, or has no agent, none is.
+- `max_running` and `resources` shape the order `plans preview` and `plans dag` show. The board does not hold tasks to them: how many run at once is its own number of slots.
 ## Saved prompts
 
 A saved prompt is one you use often, kept in `~/.entomatica/prompts.json` for every board and client. `{{subject}}` in its text is where what you are asking about goes. None is built in.
