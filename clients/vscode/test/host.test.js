@@ -240,6 +240,7 @@ function fakeBoard(root, options = {}) {
   const feeds = []; // every `follow` the extension has open
   const messages = []; // what was left for tasks with send
   const typed = []; // what `type` was given: a line read from its file, or a key
+  const carried = []; // each prompt `continue` was given, read while it runs
   // What `changes`, `search` and `errors` answer.
   const answers = {
     changes: { id: 1, isolated: true, branch: 'entomatica/1', onto: 'main', has_branch: true, has_folder: true, ahead: 1, behind: 0, total: 1,
@@ -374,8 +375,11 @@ function fakeBoard(root, options = {}) {
         // With --check it only says where --next would send the task, and changes nothing.
         if (rest.includes('--check')) return reply(JSON.stringify(answers.next));
         if (task && rest.includes('--next') && answers.next.next) task.account = answers.next.next.account;
-        if (task && rest.includes('--account')) task.account = rest[rest.indexOf('--account') + 1];
-        if (task) Object.assign(task, { state: 'queued', group: 'queued' });
+        if (task) {
+          for (const key of ['provider', 'account', 'model', 'effort', 'permission', 'place']) if (rest.includes('--' + key)) task[key] = rest[rest.indexOf('--' + key) + 1];
+          Object.assign(task, { state: 'queued', group: 'queued', session: '' });
+        }
+        if (rest.includes('--prompt-file')) carried.push(fs.readFileSync(rest[rest.indexOf('--prompt-file') + 1], 'utf8'));
         return reply(`#${rest[0]} will carry on in a new conversation. Start it with  entomatica start ${rest[0]}`);
       case 'start':
         if (task && task.place === 'panel') Object.assign(task, { state: 'starting', group: 'running', ticket: true });
@@ -416,7 +420,7 @@ function fakeBoard(root, options = {}) {
     }
   };
   const sent = (verb) => calls.filter((args) => args[0] === verb);
-  return { board, calls, refuse, kept, feeds, run, follow, sent, messages, typed, answers, subjects, saved };
+  return { board, calls, refuse, kept, feeds, run, follow, sent, messages, typed, carried, answers, subjects, saved };
 }
 
 // A client on a fake board with nothing on it yet but the board itself.
@@ -612,8 +616,7 @@ test('a panel task opens in Claude\u2019s panel only once the panel is connected
   assert.equal(s.client.task(1).ticket, true);
 
   // Taken back, then started again with a conversation to resume. A refused start opens nothing.
-  await s.say({ type: 'requeue', id: 1 });
-  s.fake.board.tasks[0].session = 'session-7';
+  Object.assign(s.fake.board.tasks[0], { state: 'queued', group: 'queued', ticket: false, session: 'session-7' });
   s.fake.refuse.set('start', 'No free slot');
   await s.say({ type: 'refresh' });
   await s.say({ type: 'start', id: 1 });
@@ -1247,8 +1250,6 @@ test('the board is pushed to the page, and the look and the pins go back through
   // An edit sends only what changed. An empty value clears a setting.
   await page.tell({ type: 'edit', id: 1, changes: { title: 'Later', model: '', place: 'held' } });
   assert.deepEqual(s.fake.sent('edit'), [['edit', '1', '--title', 'Later', '--model', '', '--place', 'held']]);
-  await page.tell({ type: 'requeue', id: 1, fresh: true });
-  assert.deepEqual(s.fake.sent('requeue'), [['requeue', '1', '--fresh']]);
 
   // The look is the command's to keep, and another open page hears of it at once.
   const other = s.page();
@@ -1270,10 +1271,11 @@ test('the board is pushed to the page, and the look and the pins go back through
   await page.tell({ type: 'watch', ids: [1, 'x', 1.5] });
   assert.deepEqual(s.fake.feeds[0].asked.filter((request) => request.type === 'watch').pop(), { type: 'watch', ids: [1], lines: 40 });
 
-  // Deleting, merging and removing a worktree each ask first, in a dialog the page cannot answer.
-  for (const type of ['delete', 'merge', 'discard']) await page.tell({ type, id: 1 });
-  assert.deepEqual(s.shown.asked.map((asked) => asked.modal), [true, true, true]);
-  assert.deepEqual([...s.fake.sent('delete'), ...s.fake.sent('merge'), ...s.fake.sent('discard')], []);
+  // Deleting asks first, in a dialog the page cannot answer. Merging and removing a worktree by
+  // themselves are not the board's to do any more: Finish and Delete are.
+  for (const type of ['delete', 'merge', 'discard', 'requeue', 'closeLanded']) await page.tell({ type, id: 1 });
+  assert.deepEqual(s.shown.asked.map((asked) => asked.modal), [true]);
+  for (const verb of ['delete', 'merge', 'discard', 'requeue', 'close']) assert.deepEqual(s.fake.sent(verb), []);
   s.answers.push('Delete');
   await page.tell({ type: 'delete', id: 1 });
   assert.deepEqual(s.fake.sent('delete'), [['delete', '1']]);
@@ -1369,14 +1371,15 @@ test('with 0.4.0 a task can wait for others and carry checks, and Finish runs in
   await page.tell({ type: 'finish', id: 2 });
   assert.match(s.shown.info.join('\n'), /Only a task with its own worktree can be finished/);
   assert.equal(s.shown.asked.length, 0);
-  // No is no. Finish is the default answer and pushing is a separate one.
+  // No is no. Pushing is a separate answer, and never the default.
   await page.tell({ type: 'finish', id: 1 });
   const asked = s.shown.asked[0];
   assert.equal(asked.modal, true);
-  assert.deepEqual(asked.buttons, ['Finish', 'Finish and push']);
-  assert.match(asked.detail, /Finish pushes nothing/);
+  assert.deepEqual(asked.buttons, ['Finish, no push', 'Finish and push']);
+  assert.match(asked.detail, /In a terminal you can watch/);
+  assert.match(asked.detail, /Finish, no push pushes nothing/);
   assert.equal(s.terminals.length, 0);
-  s.answers.push('Finish');
+  s.answers.push('Finish, no push');
   await page.tell({ type: 'finish', id: 1, push: true });
   s.answers.push('Finish and push');
   await page.tell({ type: 'finish', id: 1 });
@@ -1556,38 +1559,57 @@ test('with 0.5.0 a handoff doc fills the form, Archive asks first, and a done ta
   assert.match(s.shown.errors.join('\n'), /without a stamp/);
 });
 
-test('Continue only queues a task for a new conversation, Write handoff asks its session, and 0.4.0 is told it needs 0.5.0', async (t) => {
-  const accounts = [{ name: 'work', provider: 'claude', dir: '' }, { name: 'home', provider: 'claude', dir: '' }, { name: 'other', provider: 'codex', dir: '' }];
-  const s = await open(t, true, { command: '0.5.0', accounts });
+test('Carry on starts an ended task in a new conversation as its form says, Write handoff asks its session, and 0.4.0 is told it needs 0.5.0', async (t) => {
+  const accounts = [{ name: 'work', provider: 'claude', dir: '' }, { name: 'home', provider: 'claude', dir: '' }];
+  const s = await open(t, true, { command: '0.26.0', accounts });
+  s.config.entomatica['usage.refreshMinutes'] = 0;
   const page = s.page();
   await page.tell({ type: 'ready' });
   await page.tell({ type: 'add', title: 'Carry on' });
   await page.tell({ type: 'add', title: 'Never ran' });
-  Object.assign(s.fake.board.tasks[0], { provider: 'claude', account: 'work', attempt: 1, state: 'review', group: 'review' });
-  await page.tell({ type: 'refresh' });
-  await page.tell({ type: 'detail', ids: [1] });
-  s.fake.feeds[0].say({ type: 'detail', id: 1, turns: [], timeline: [], continued: null, handoff: 'C:/p/docs/handoffs/2026-12-19-carry-on.md', limit: null });
-  await s.settle();
+  const task = s.fake.board.tasks[0];
+  const form = { from: 'handoff', provider: 'claude', account: 'work', model: 'opus', effort: '', permission: '', place: 'terminal' };
+  const carry = async (choice, said = {}) => {
+    Object.assign(task, { prompt: 'Look around', provider: 'claude', account: 'work', model: 'opus', effort: '', permission: '', place: 'terminal', attempt: 1, state: 'review', group: 'review', session: 'old', ticket: false });
+    await page.tell({ type: 'refresh' });
+    await page.tell({ type: 'carryOn', id: 1, attempt: 1, state: 'review', choice: { ...form, ...choice }, ...said });
+    return s.fake.sent('continue').pop();
+  };
 
-  let offered;
-  s.answers.push((items) => (offered = items)[1]);
-  await page.tell({ type: 'continue', id: 1 });
-  assert.deepEqual(offered.map((item) => item.label), ['In a new conversation', 'In a new conversation on home', 'Without a handoff doc'], 'only another sign-in of the same provider');
-  assert.match(offered[0].description, /2026-12-19-carry-on\.md/);
-  s.answers.push((items) => items[2]);
-  await page.tell({ type: 'continue', id: 1 });
-  s.answers.push((items) => items[0]);
-  await page.tell({ type: 'continue', id: 1 });
-  assert.deepEqual(s.fake.sent('continue'), [['continue', '1', '--account', 'home'], ['continue', '1', '--no-handoff'], ['continue', '1']]);
-  assert.match(s.shown.info.join('\n'), /Start it with {2}entomatica start 1/);
-  assert.deepEqual(s.fake.sent('start'), []);
-  assert.equal(s.terminals.length, 0);
-  // A task that never ran has nothing to carry on.
-  await page.tell({ type: 'continue', id: 2 });
-  assert.match(s.shown.info.join('\n'), /once it has run/);
-  assert.equal(s.fake.sent('continue').length, 3);
+  // Left as it is, only the verb goes out: the command takes its handoff doc, or its last answer.
+  assert.deepEqual(await carry({}), ['continue', '1']);
+  assert.deepEqual(s.terminals[0].options.shellArgs.slice(-2), ['start', '1'], 'the form\u2019s button is the yes, so it starts');
+  assert.match(s.shown.info.pop(), /#1 Carry on carries on, in a new conversation\.$/);
+  // Only what was changed is said.
+  assert.deepEqual(await carry({ from: 'answer', account: 'home' }), ['continue', '1', '--no-handoff', '--account', 'home']);
+  assert.match(s.shown.info.pop(), /carries on on home, in a new conversation/);
+  assert.equal(s.fake.kept.prefs['ui.account.claude'], undefined, 'an account chosen for one task is not New task\u2019s next pick');
+  const first = await carry({ from: 'prompt', model: '', place: 'held' });
+  assert.deepEqual([first.slice(0, 7), first[7]], [['continue', '1', '--no-handoff', '--model', '', '--place', 'held'], '--prompt-file']);
+  assert.deepEqual(s.fake.carried, ['Look around']);
+  assert.equal(fs.existsSync(first[8]), false, 'the file lives only as long as the command that reads it');
+  // Another agent takes nothing over from this one, so each setting is said.
+  assert.deepEqual(await carry({ from: 'answer', provider: 'codex', account: '', model: 'gpt', effort: 'high' }),
+    ['continue', '1', '--no-handoff', '--provider', 'codex', '--account', '', '--model', 'gpt', '--effort', 'high', '--permission', '']);
+  assert.match(s.shown.info.pop(), /carries on on Codex, in a new conversation/);
+  assert.equal(s.terminals.length, 4);
 
-  Object.assign(s.fake.board.tasks[0], { state: 'running', group: 'running' });
+  // It changed while the form was open, or has never run: nothing goes out.
+  const before = s.fake.sent('continue').length;
+  await carry({}, { attempt: 2 });
+  await carry({}, { state: 'running' });
+  assert.equal(s.shown.warnings.filter((text) => /changed while you chose/.test(text)).length, 2);
+  await page.tell({ type: 'carryOn', id: 2, attempt: 0, state: 'queued', choice: form });
+  assert.match(s.shown.info.pop(), /once it has run, and before it is done/);
+  assert.equal(s.fake.sent('continue').length, before);
+  // With every slot in use it is queued, and the person is told why it did not start.
+  s.fake.board.limit = 1;
+  Object.assign(s.fake.board.tasks[1], { state: 'running', group: 'running', provider: 'claude', attempt: 1 });
+  await carry({});
+  assert.match(s.shown.info.pop(), /It waits in Queued\. The one slot is in use\./);
+  assert.equal(s.terminals.length, 4);
+
+  Object.assign(task, { state: 'running', group: 'running' });
   await page.tell({ type: 'refresh' });
   await page.tell({ type: 'writeHandoff', id: 1 });
   assert.deepEqual(s.fake.sent('handoff'), [['handoff', '1']]);
@@ -1597,6 +1619,8 @@ test('Continue only queues a task for a new conversation, Write handoff asks its
   for (const provider of ['claude', 'grok', 'javascript:alert(1)']) await page.tell({ type: 'accountSettings', provider });
   assert.deepEqual(s.opened, ['https://claude.ai/settings/usage']);
   // A triple click on a title with no session to show says so.
+  Object.assign(s.fake.board.tasks[1], { state: 'queued', group: 'queued' });
+  await page.tell({ type: 'refresh' });
   await page.tell({ type: 'show', id: 2 });
   assert.match(s.shown.info.join('\n'), /#2 Never ran has no session this window can show/);
 
@@ -1604,7 +1628,7 @@ test('Continue only queues a task for a new conversation, Write handoff asks its
   const oldPage = old.page();
   await oldPage.tell({ type: 'ready' });
   await oldPage.tell({ type: 'add', title: 'Carry on' });
-  for (const type of ['loadHandoff', 'writeHandoff', 'continue', 'previousTask']) await oldPage.tell({ type, id: 1, requestId: 'r' });
+  for (const type of ['loadHandoff', 'writeHandoff', 'carryOn', 'previousTask']) await oldPage.tell({ type, id: 1, requestId: 'r' });
   assert.equal(old.shown.info.filter((text) => /needs the entomatica command 0\.5\.0 or later/.test(text)).length, 4);
   assert.deepEqual(['handoffs', 'handoff', 'continue', 'reference'].flatMap((verb) => old.fake.sent(verb)), []);
   assert.deepEqual(oldPage.last('previousTask'), { type: 'previousTask', requestId: 'r', text: '' });
@@ -1786,9 +1810,9 @@ test('with 0.6.0 a live stop at a usage limit asks once, and Move ends the sessi
   assert.equal(s.shown.asked.length, 1);
 });
 
-test('Switch sign-in offers the sign-ins as New task does, then edits a queued task, continues an ended one after a yes, and ends a running one first after Move\u2019s question; a pick of nothing runs nothing', async (t) => {
+test('Carry on ends a running session only after a yes and goes on once it has ended; at a usage limit it takes the account the command picks', async (t) => {
   const accounts = [{ name: 'work', provider: 'claude', dir: 'C:/x/.claude-work' }, { name: 'home', provider: 'claude', dir: 'C:/x/.claude-home' }];
-  const s = await open(t, true, { command: '0.6.0', accounts });
+  const s = await open(t, true, { command: '0.26.0', accounts });
   s.config.entomatica['usage.refreshMinutes'] = 0;
   const until = async (test) => {
     for (let i = 0; i < 400 && !test(); i += 1) await new Promise((done) => setTimeout(done, 5));
@@ -1796,73 +1820,102 @@ test('Switch sign-in offers the sign-ins as New task does, then edits a queued t
   const boardNow = () => s.fake.feeds[0].say({ type: 'board', trusted: true, board: JSON.parse(JSON.stringify(s.fake.board)) });
   const page = s.page();
   await page.tell({ type: 'ready' });
-  // Claude's own sign-in has 36% left of its tightest allowance, work is at its 5-hour limit, home has 80% left.
-  s.fake.feeds[0].say({ type: 'usage', usage: [
-    { provider: 'claude', dir: '', accounts: [], default: true, signed_in: true, email: 'you@example.com', windows: [{ minutes: 300, used: 12 }, { minutes: 10080, used: 64 }], at: 1766200000, asked: 1766200000 },
-    { provider: 'claude', dir: 'C:/x/.claude-work', accounts: ['work'], default: false, signed_in: true, email: 'work@example.com', windows: [{ minutes: 300, used: 100, resets: 4070908800 }], at: 1766200000, asked: 1766200000 },
-    { provider: 'claude', dir: 'C:/x/.claude-home', accounts: ['home'], default: false, signed_in: true, email: 'home@example.com', windows: [{ minutes: 10080, used: 20 }], at: 1766200000, asked: 1766200000 },
-  ] });
-  await s.settle();
-  for (const title of ['Never ran', 'Ended', 'Running']) await page.tell({ type: 'add', title });
-  const [queued, ended, running] = s.fake.board.tasks;
-  Object.assign(queued, { provider: 'claude', account: '' });
-  Object.assign(ended, { provider: 'claude', account: 'home', attempt: 1, state: 'review', group: 'review' });
+  for (const title of ['Running', 'At its limit']) await page.tell({ type: 'add', title });
+  const [running, limited] = s.fake.board.tasks;
   Object.assign(running, { provider: 'claude', account: '', attempt: 1, state: 'running', group: 'running', held: true });
+  Object.assign(limited, { provider: 'claude', account: '', attempt: 1, state: 'review', group: 'review', flag: 'limited' });
   await page.tell({ type: 'refresh' });
-  const pickOf = (value) => (items) => items.find((item) => item.value === value);
+  const form = { from: 'answer', provider: 'claude', account: 'home', model: '', effort: '', permission: '', place: 'terminal' };
 
-  // The list New task shows: what is left, the one at a limit marked and last, the task's own marked.
-  // He picks nothing, and nothing is asked or run.
-  let offered;
-  s.answers.push((items) => void (offered = items));
-  await page.tell({ type: 'switchSignIn', id: 1 });
-  assert.deepEqual(offered.map((item) => [item.label, item.description]), [
-    ['Its own sign-in', 'you@example.com \u00b7 36% left \u00b7 its sign-in now'],
-    ['home', 'home@example.com \u00b7 80% left'],
-    ['work', 'work@example.com \u00b7 at a limit'],
-  ]);
-  assert.equal(s.shown.asked.length, 0);
-  assert.deepEqual([...s.fake.sent('edit'), ...s.fake.sent('continue'), ...s.fake.sent('stop'), ...s.fake.sent('start')], []);
-
-  // Never run: its sign-in changes at once, with no question.
-  s.answers.push(pickOf('home'));
-  await page.tell({ type: 'switchSignIn', id: 1 });
-  assert.deepEqual(s.fake.sent('edit'), [['edit', '1', '--account', 'home']]);
-  assert.equal(s.shown.asked.length, 0);
-
-  // Its session ended: asked first, since its conversation is not copied. A No runs nothing; a yes
-  // queues it on the sign-in picked, and starts nothing.
-  s.answers.push(pickOf('work'), undefined);
-  await page.tell({ type: 'switchSignIn', id: 2 });
-  assert.equal(s.shown.asked.length, 1);
-  assert.deepEqual(s.fake.sent('continue'), []);
-  s.answers.push(pickOf(''), 'Carry on there');
-  await page.tell({ type: 'switchSignIn', id: 2 });
-  assert.match(s.shown.asked[1].text, /^Carry #2 on on Claude.s own sign-in\?$/);
-  assert.ok(s.shown.asked[1].modal);
-  assert.match(s.shown.asked[1].detail, /not copied.*nothing starts until you press Start/);
-  assert.deepEqual(s.shown.asked[1].buttons, ['Carry on there']);
-  assert.deepEqual(s.fake.sent('continue'), [['continue', '2', '--account', '']]);
-  assert.deepEqual(s.fake.sent('start'), []);
-  assert.equal(s.terminals.length, 0);
-
-  // Its session runs: Move to next sign-in's own question. A yes ends the session, and only once
-  // the board shows it ended does the task carry on there and start, as Move does.
-  s.answers.push(pickOf('home'), 'Move');
-  await page.tell({ type: 'switchSignIn', id: 3 });
-  assert.equal(s.shown.asked[2].text, 'Move #3 to home?');
-  assert.equal(s.shown.asked[2].detail, 'Its session is ended, and a new conversation starts there from its handoff doc or its last answer.');
-  assert.deepEqual(s.fake.sent('stop'), [['stop', '3']]);
-  assert.equal(s.fake.sent('continue').length, 1, 'nothing carries on while its session still runs');
+  // A No ends nothing.
+  await page.tell({ type: 'carryOn', id: 1, attempt: 1, state: 'running', choice: form });
+  assert.equal(s.shown.asked[0].modal, true);
+  assert.equal(s.shown.asked[0].text, 'Carry #1 Running on in a new conversation on home?');
+  assert.match(s.shown.asked[0].detail, /^Its session is ended first\. The new conversation starts from its last answer\.$/);
+  assert.deepEqual([...s.fake.sent('stop'), ...s.fake.sent('continue')], []);
+  // A yes ends its session, and only once the board shows it ended does the task go on and start.
+  s.answers.push('End it and carry on');
+  await page.tell({ type: 'carryOn', id: 1, attempt: 1, state: 'running', choice: form });
+  assert.deepEqual(s.fake.sent('stop'), [['stop', '1']]);
+  assert.deepEqual(s.fake.sent('continue'), [], 'nothing goes on while its session still runs');
   Object.assign(running, { state: 'failed', group: 'needs-input', held: false });
   boardNow();
   await until(() => s.terminals.length);
-  assert.deepEqual(s.fake.sent('continue'), [['continue', '2', '--account', ''], ['continue', '3', '--account', 'home']]);
-  assert.equal(s.terminals.length, 1);
-  assert.deepEqual(s.terminals[0].options.shellArgs.slice(-2), ['start', '3']);
-  assert.ok(s.shown.info.some((text) => /#3 Running carries on on home, in a new conversation\./.test(text)));
-  assert.equal(s.fake.kept.prefs['ui.account.claude'], undefined, 'a sign-in chosen for one task is not New task\u2019s next pick');
-  assert.equal(s.fake.sent('edit').length, 1);
+  assert.deepEqual(s.fake.sent('continue'), [['continue', '1', '--no-handoff', '--account', 'home']]);
+  assert.deepEqual(s.terminals[0].options.shellArgs.slice(-2), ['start', '1']);
+  assert.ok(s.shown.info.some((text) => /#1 Running carries on on home, in a new conversation\./.test(text)));
+
+  // At a limit the form asks where the command would move it, which changes nothing.
+  s.fake.answers.next = { task: 2, provider: 'claude', from: '', next: { account: 'work', called: 'work (work@example.com)' }, passed: [{ called: 'home', why: 'at its weekly limit' }], fallback: { model: 'haiku', from: 'opus', why: 'Haiku still has room' } };
+  await page.tell({ type: 'carryOnNext', id: 2 });
+  assert.deepEqual(page.last('carryOnNext'), { type: 'carryOnNext', id: 2, provider: 'claude', next: { account: 'work', called: 'work (work@example.com)' }, passed: [{ called: 'home', why: 'at its weekly limit' }], smaller: { model: 'haiku', why: 'Haiku still has room' } });
+  // Left as suggested, --next goes out, so that the command keeps where the limit was met, and New
+  // task starts there next.
+  await page.tell({ type: 'carryOn', id: 2, attempt: 1, state: 'review', choice: { ...form, from: 'handoff', account: 'work', next: true } });
+  assert.deepEqual(s.fake.sent('continue').pop(), ['continue', '2', '--next']);
+  assert.ok(s.shown.info.some((text) => /#2 At its limit carries on on work \(work@example\.com\), in a new conversation\./.test(text)));
+  await until(() => s.fake.kept.prefs['ui.account.claude']);
+  assert.equal(s.fake.kept.prefs['ui.account.claude'], '"work"');
+  // Nowhere to go any more: the person is told, and nothing goes out.
+  Object.assign(limited, { state: 'review', group: 'review', flag: 'limited' });
+  await page.tell({ type: 'refresh' });
+  s.fake.answers.next.next = null;
+  const sent = s.fake.sent('continue').filter((args) => !args.includes('--check')).length;
+  await page.tell({ type: 'carryOn', id: 2, attempt: 1, state: 'review', choice: { ...form, next: true } });
+  assert.match(s.shown.warnings.join('\n'), /no other Claude sign-in can take #2 At its limit now/);
+  assert.equal(s.fake.sent('continue').filter((args) => !args.includes('--check')).length, sent);
+});
+
+test('Delete says what a worktree task\u2019s folder and branch hold, and only its own button takes them too', async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  await s.say({ type: 'add', title: 'Own folder', worktree: true });
+  await s.say({ type: 'add', title: 'Project folder' });
+  Object.assign(s.fake.board.tasks[0], { state: 'review', group: 'review', attempt: 1 });
+  await s.say({ type: 'refresh' });
+  const verbs = () => s.fake.calls.filter(([verb]) => ['discard', 'delete'].includes(verb));
+  const last = () => s.shown.asked[s.shown.asked.length - 1];
+  const changes = (more) => { s.fake.answers.changes = { id: 1, isolated: true, onto: 'main', has_folder: true, has_branch: true, ahead: 0, loose: [], ...more }; };
+
+  // Work that is nowhere else is named, and a No throws nothing away.
+  changes({ ahead: 2, loose: [{ state: '??', path: 'notes.txt' }] });
+  await s.say({ type: 'delete', id: 1 });
+  assert.equal(last().modal, true);
+  assert.deepEqual(last().buttons, ['Delete the task only', 'Throw its work away too']);
+  assert.match(last().detail, /2 commits and 1 uncommitted file that main does not have will be lost for good/);
+  assert.deepEqual(verbs(), []);
+  s.answers.push('Delete the task only');
+  await s.say({ type: 'delete', id: 1 });
+  assert.deepEqual(verbs(), [['delete', '1']]);
+  // The folder goes before the task, which `discard` needs.
+  s.answers.push('Throw its work away too');
+  await s.say({ type: 'delete', id: 1 });
+  assert.deepEqual(verbs().slice(1), [['discard', '1', '--force'], ['delete', '1']]);
+  // Nothing to lose: Git itself still refuses to lose work, since nothing overrides it.
+  changes();
+  s.answers.push('Delete with its folder and branch');
+  await s.say({ type: 'delete', id: 1 });
+  assert.match(last().detail, /main already has everything in them/);
+  assert.deepEqual(verbs().slice(3), [['discard', '1'], ['delete', '1']]);
+  // The folder could not go: its words are shown and the task stays.
+  s.fake.refuse.set('discard', 'Git kept the folder of task #1');
+  s.answers.push('Delete with its folder and branch');
+  await s.say({ type: 'delete', id: 1 });
+  assert.deepEqual(verbs().slice(5), [['discard', '1']]);
+  assert.match(s.shown.errors.join('\n'), /Git kept the folder/);
+  s.fake.refuse.delete('discard');
+  // What they hold cannot be said: the project folder is on no branch, or the command could not read it.
+  changes({ onto: null });
+  await s.say({ type: 'delete', id: 1 });
+  assert.deepEqual(last().buttons, ['Delete the task only']);
+  s.fake.refuse.set('changes', 'not now');
+  await s.say({ type: 'delete', id: 1 });
+  assert.deepEqual(last().buttons, ['Delete']);
+  assert.match(last().detail, /could not be read, so they are left as they are/);
+  // A task in the project folder has neither.
+  await s.say({ type: 'delete', id: 2 });
+  assert.deepEqual(last().buttons, ['Delete']);
+  assert.equal(last().detail, 'It is taken off the board with its history.');
+  assert.equal(verbs().length, 6);
 });
 
 test('typing from an open card types a line with Enter or one key into a held running session, and nothing into a task that is not held', async (t) => {
@@ -2236,11 +2289,11 @@ test('Resume queues a task again and starts it, Rename changes only its title, a
   await page.tell({ type: 'resume', id: 2 });
   assert.equal(asked().length, 5, 'ticketed card opens panel directly without requeue/start');
   assert.equal(s.executed.filter(([name]) => name === OPEN_PANEL).length, 3);
-  // Nothing for one with no agent, a queued one or a running one; and no start when requeue fails.
+  // Nothing for a queued one or a running one; and no start when requeue fails.
   Object.assign(s.fake.board.tasks[1], { state: 'running', group: 'running', ticket: false });
   Object.assign(s.fake.board.tasks[0], { state: 'queued', group: 'queued' });
   await page.tell({ type: 'refresh' });
-  for (const id of [1, 2, 3]) await page.tell({ type: 'resume', id });
+  for (const id of [1, 2]) await page.tell({ type: 'resume', id });
   assert.equal(asked().length, 5);
   Object.assign(s.fake.board.tasks[0], { state: 'review', group: 'review' });
   await page.tell({ type: 'refresh' });
@@ -2250,6 +2303,11 @@ test('Resume queues a task again and starts it, Rename changes only its title, a
   assert.deepEqual(asked().slice(5), [['requeue', '1']]);
   assert.equal(s.terminals.length, 1);
   assert.equal(asked().filter(([verb]) => verb === 'start').length, 2);
+  // One with no agent goes back to Queued too, and its start asks for the program.
+  s.answers.push((items) => items[0]);
+  await page.tell({ type: 'resume', id: 3 });
+  assert.deepEqual(asked().slice(6), [['requeue', '3']]);
+  assert.deepEqual(s.terminals[1].options.shellArgs.slice(2, 4), ['run', '3']);
 
   // Rename: the typed title, trimmed. Nothing when the box is cancelled, empty or unchanged, and
   // no box at all while a session runs.
@@ -2291,6 +2349,45 @@ test('Resume queues a task again and starts it, Rename changes only its title, a
   assert.equal(s.fake.sent('send').length, 1);
 });
 
+test('Resume only queues a task that never ran or finds no slot, and at a usage limit it goes on now or after the reset, as the person says', async (t) => {
+  const s = await open(t, true, { command: '0.16.0' });
+  s.config.entomatica['usage.refreshMinutes'] = 0;
+  await s.say({ type: 'add', title: 'Marked by mistake', provider: 'claude' });
+  await s.say({ type: 'add', title: 'At its limit', provider: 'claude' });
+  const [never, limited] = s.fake.board.tasks;
+  const asked = () => s.fake.calls.filter(([verb]) => ['requeue', 'start', 'schedule'].includes(verb));
+  Object.assign(never, { state: 'done', group: 'done' });
+  await s.say({ type: 'refresh' });
+  await s.say({ type: 'resume', id: 1 });
+  assert.deepEqual(asked(), [['requeue', '1']]);
+  assert.match(s.shown.info.pop(), /#1 Marked by mistake is in Queued\. It has not run yet\./);
+
+  const stopped = async () => { Object.assign(limited, { state: 'review', group: 'review', attempt: 1, flag: 'limited' }); await s.say({ type: 'refresh' }); };
+  await stopped();
+  await s.say({ type: 'resume', id: 2 });
+  assert.deepEqual(s.shown.asked[0].buttons, ['Resume now', 'Wait for the reset']);
+  assert.equal(asked().length, 1, 'neither: nothing is changed');
+  s.answers.push('Wait for the reset');
+  await s.say({ type: 'resume', id: 2 });
+  assert.deepEqual(asked().slice(1), [['requeue', '2'], ['schedule', '2', '--after-reset']]);
+  assert.equal(s.terminals.length, 0);
+  await stopped();
+  s.answers.push('Resume now');
+  await s.say({ type: 'resume', id: 2 });
+  assert.deepEqual(asked().slice(3), [['requeue', '2']]);
+  assert.deepEqual(s.terminals[0].options.shellArgs.slice(-2), ['start', '2']);
+
+  // Every slot in use: it waits in Queued, and the person is told why.
+  s.fake.board.limit = 1;
+  Object.assign(never, { state: 'running', group: 'running', attempt: 1 });
+  Object.assign(limited, { state: 'review', group: 'review', flag: '' });
+  await s.say({ type: 'refresh' });
+  await s.say({ type: 'resume', id: 2 });
+  assert.deepEqual(asked().slice(4), [['requeue', '2']]);
+  assert.match(s.shown.info.pop(), /#2 At its limit is in Queued\. The one slot is in use\./);
+  assert.equal(s.terminals.length, 1);
+});
+
 test('with 0.14.0 Stop on a task in a terminal runs stop only after a yes, Rename on a running task runs edit --title and Mark done on a queued task runs done after a yes; 0.13.0 runs none of them', async (t) => {
   const tasks = async (command) => {
     const s = await open(t, true, { command });
@@ -2328,7 +2425,7 @@ test('with 0.14.0 Stop on a task in a terminal runs stop only after a yes, Renam
   assert.deepEqual(s.fake.sent('done'), []);
   const asked = s.shown.asked[s.shown.asked.length - 1];
   assert.equal(asked.text, 'Mark task #2 Not started done?');
-  assert.match(asked.detail, /\.entomatica\/worktrees\/2 and its branch entomatica\/2 stay as they are\. Finish\u2026 brings their work into the project; Discard worktree\u2026 discards them\./);
+  assert.match(asked.detail, /\.entomatica\/worktrees\/2 and its branch entomatica\/2 stay as they are\. Finish\u2026 brings their work into the project; Delete\u2026 can remove them\./);
   s.answers.push('Mark done');
   await s.say({ type: 'done', id: 2 });
   assert.deepEqual(s.fake.sent('done'), [['done', '2']]);
@@ -2899,7 +2996,7 @@ test('with 0.17.0 delegation is the person\u2019s: Allow on the form runs delega
   assert.equal(old.shown.info.filter((text) => /^Entomatica: Delegation needs the entomatica command 0\.17\.0 or later/.test(text)).length, 2);
 });
 
-test('finishReview stops, closes panel first, streams verbose output, and fixFinishError opens a fresh session', async (t) => {
+test('Finish in Review stops, closes its panel first and streams what it says, and Fix error opens a fresh session', async (t) => {
   const s = await open(t, true, { command: '0.26.0' });
   const order = [];
   const closedTabs = [];
@@ -2907,7 +3004,7 @@ test('finishReview stops, closes panel first, streams verbose output, and fixFin
   await page.tell({ type: 'ready' });
   await page.tell({ type: 'add', title: 'Review task', worktree: true, provider: 'antigravity', model: 'gemini', effort: 'high', permission: 'auto', place: 'panel', prompt: 'Do work' });
   const task = s.fake.board.tasks[0];
-  Object.assign(task, { state: 'running', group: 'review', attention: 'idle', session: 'conv-abc123', attempt: 1 });
+  Object.assign(task, { state: 'running', group: 'review', attention: 'idle', session: 'conv-abc123', attempt: 1, model: 'gemini', effort: 'high', permission: 'auto' });
   await page.tell({ type: 'refresh' });
 
   // Track panel tab disposal and tabGroups.close ordering.
@@ -2935,9 +3032,7 @@ test('finishReview stops, closes panel first, streams verbose output, and fixFin
     }
     if (argv.includes('continue')) {
       order.push('continue');
-      s.fake.calls.push(argv.slice(2));
-      Object.assign(task, { state: 'queued', group: 'queued' });
-      return setImmediate(() => done(null, 'Queued #1 to continue\n', ''));
+      return origRun(argv, done);
     }
     return origRun(argv, done);
   };
@@ -2953,7 +3048,7 @@ test('finishReview stops, closes panel first, streams verbose output, and fixFin
   };
 
   s.answers.push('Show Output');
-  await page.tell({ type: 'finishReview', id: 1 });
+  await page.tell({ type: 'finish', id: 1 });
   assert.equal(tabObj.disposed, true);
   assert.equal(closedTabs.length, 1);
   assert.ok(order.indexOf('stop') < order.indexOf('tab-disposed'), 'stops before closing panel');
@@ -2970,19 +3065,20 @@ test('finishReview stops, closes panel first, streams verbose output, and fixFin
   assert.equal(page.last('finishLog').id, 1);
   assert.equal(page.last('finishLog').log.ok, false);
 
-  // Same-settings fix session in a new terminal.
-  await page.tell({ type: 'fixFinishError', id: 1, choice: { mode: 'same', place: 'terminal' } });
+  // Fix error… is the Carry on form, starting from what Finish said. On the settings it has, in a terminal.
+  const fix = (choice) => page.tell({ type: 'carryOn', id: 1, attempt: 1, state: 'review', choice: { from: 'finish', ...choice } });
+  await fix({ provider: 'antigravity', model: 'gemini', effort: 'high', permission: 'auto', place: 'terminal', account: '' });
   const sameCall = s.fake.sent('continue')[0];
-  assert.ok(sameCall, 'continue called for same-settings fix');
-  assert.ok(sameCall.includes('--prompt-file'));
-  assert.ok(sameCall.includes('--provider') && sameCall.includes('antigravity'));
-  assert.ok(sameCall.includes('--place') && sameCall.includes('terminal'));
+  assert.deepEqual(sameCall.slice(0, 6), ['continue', '1', '--no-handoff', '--place', 'terminal', '--prompt-file']);
+  assert.match(s.fake.carried[0], /stopped with an error[\s\S]*test failed/);
+  assert.deepEqual(s.terminals[0].options.shellArgs.slice(-2), ['start', '1']);
 
-  // Custom-settings fix session with different provider, model, effort, permission, place, account.
+  // On another agent, with settings of its own.
   Object.assign(task, { state: 'review', group: 'review' });
-  await page.tell({ type: 'fixFinishError', id: 1, choice: { mode: 'custom', provider: 'claude', model: 'sonnet', effort: 'medium', permission: 'auto', place: 'panel', account: 'acct1' } });
+  await page.tell({ type: 'refresh' });
+  await fix({ provider: 'claude', model: 'sonnet', effort: 'medium', permission: 'auto', place: 'panel', account: 'acct1' });
   const customCall = s.fake.sent('continue')[1];
-  assert.ok(customCall, 'continue called for custom-settings fix');
+  assert.ok(customCall, 'continue called for a fix with other settings');
   assert.deepEqual(
     ['--provider', '--model', '--effort', '--permission', '--place', '--account'].map((flag) => customCall[customCall.indexOf(flag) + 1]),
     ['claude', 'sonnet', 'medium', 'auto', 'panel', 'acct1'],
@@ -3037,12 +3133,12 @@ test('Finish closes a running Claude card\u2019s tab, named by its title, before
     setImmediate(() => child.emit('close', 0));
     return child;
   };
-  await page.tell({ type: 'finishReview', id: 1 });
+  await page.tell({ type: 'finish', id: 1 });
   assert.deepEqual(closed, [mine]);
   assert.equal(stateAtClose, 'running', 'the tab goes before the session has ended');
 });
 
-test('finishReview serializes concurrent finishes, broadcasts progress, and offers Finish Locally on remote failure', async (t) => {
+test('Finish runs one at a time, broadcasts progress, and offers Finish, no push when the remote refused; the board\u2019s setting says whether it pushes', async (t) => {
   const s = await open(t, true, { command: '0.26.0' });
   const page = s.page();
   await page.tell({ type: 'ready' });
@@ -3074,9 +3170,9 @@ test('finishReview serializes concurrent finishes, broadcasts progress, and offe
     return child;
   };
 
-  // Start two finishes concurrently: they must serialize, and #1's remote failure must offer Finish Locally.
-  const p1 = page.tell({ type: 'finishReview', id: 1 });
-  const p2 = page.tell({ type: 'finishReview', id: 2 });
+  // Start two finishes concurrently: they must serialize, and #1's remote failure must offer Finish, no push.
+  const p1 = page.tell({ type: 'finish', id: 1 });
+  const p2 = page.tell({ type: 'finish', id: 2 });
   await Promise.all([p1, p2]);
   assert.equal(maxConcurrent, 1, 'concurrent Finish runs must serialize');
   assert.ok(spawns.some((c) => /finish 1 --push --stop --verbose --kill-helpers/.test(c)));
@@ -3084,17 +3180,33 @@ test('finishReview serializes concurrent finishes, broadcasts progress, and offe
   assert.equal(page.last('finishLog').id, 2);
   assert.equal(page.last('finishLog').log, null, 'successful finish clears finishLog');
   const err1 = s.client.finishLogs.get(1);
-  assert.ok(err1 && err1.ok === false && err1.canFinishLocal === true, 'remote failure enables Finish Locally');
+  assert.ok(err1 && err1.ok === false && err1.canFinishLocal === true, 'a refused push enables Finish, no push');
   assert.deepEqual(page.last('finishing').active, {}, 'finishing map clears when queue drains');
 
-  // Trigger one-click Finish Locally on #1: runs without --push and clears error log on success.
-  await page.tell({ type: 'finishReviewLocal', id: 1 });
+  // Finish, no push on #1: runs without --push and clears the error on success.
+  await page.tell({ type: 'finishLocal', id: 1 });
   assert.ok(spawns.some((c) => /finish 1 --stop --verbose --kill-helpers/.test(c) && !c.includes('--push')));
   assert.equal(s.client.finishLogs.has(1), false);
 
-  // On 0.26.0+, Finish… modal routes through finishReview instead of spawning a --pause terminal.
-  s.answers.push('Finish');
+  // The board's own setting: ask each time, and pushing is a separate answer.
+  await page.tell({ type: 'pref', key: 'ui.finish-push', value: '"ask"' });
+  await page.tell({ type: 'pref', key: 'ui.prune-worktree-on-finish', value: 'false' });
   await page.tell({ type: 'finish', id: 2 });
-  assert.equal(s.terminals.length, 0, 'modern Finish modal streams via finishReview instead of opening a --pause terminal');
-  assert.ok(spawns.some((c) => /finish 2 --stop --verbose --kill-helpers/.test(c) && !c.includes('--push')));
+  const question = s.shown.asked[s.shown.asked.length - 1];
+  assert.deepEqual(question.buttons, ['Finish, no push', 'Finish and push']);
+  assert.match(question.detail, /marks it done, and keeps the task.s folder and branch/);
+  const ran = spawns.length;
+  s.answers.push('Finish, no push');
+  await page.tell({ type: 'finish', id: 2 });
+  assert.equal(s.terminals.length, 0, 'what it says goes to the output channel, not to a terminal');
+  assert.deepEqual([spawns.length, spawns[ran].includes('--push')], [ran + 1, false]);
+  // Push nothing: one click again. Work the project's branch already has needs no checks again.
+  await page.tell({ type: 'pref', key: 'ui.finish-push', value: '"local"' });
+  const questions = s.shown.asked.length;
+  await page.tell({ type: 'finish', id: 2 });
+  assert.equal(s.shown.asked.length, questions);
+  assert.match(spawns[ran + 1], /finish 2 --stop --verbose --kill-helpers/);
+  s.fake.answers.changes = { id: 2, isolated: true, onto: 'main', has_branch: true, has_folder: true, ahead: 0, loose: [] };
+  await page.tell({ type: 'finish', id: 2 });
+  assert.match(spawns[ran + 2], /finish 2 --skip-checks --stop/);
 });

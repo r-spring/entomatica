@@ -284,6 +284,8 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   // them, and the record of who did what an open card last read.
   if (t.openedBy || t.delegatedUnder) sig += `|dg${renderTasksById.has(t.openedBy) ? 1 : 0}${renderTasksById.has(t.delegatedUnder) ? 1 : 0}`;
   if (delegating()) sig += `|dl${delegationRevs.get(id) || 0}:${delegationSeen.get(id) || 0}`;
+  // What Finish on a card in Review does, by this board's own settings (bar.js), which its tip says.
+  if (t.isolated && columnOf(t) === "review") sig += `|fp${finishPush()}${pruneWorktreeOnFinish() ? 1 : 0}`;
   const finStage = state.finishing?.[id];
   if (finStage) sig += `|fin:${finStage}`;
   const finLog = state.finishLogs?.[id];
@@ -295,9 +297,8 @@ function openCardSig(t, { brief = false, nohead = false, pagerSig = "" } = {}) {
   const id = t.id, tree = taskTreeInfo(t);
   const kids = (state.tasks || []).filter((k) => k.parentId === id).map((k) => `${k.id}:${taskSig(k)}`).join(",");
   // An open card also shows what the command sent about it, and what it changed.
-  // Which controls the shared look shows, and how many sign-ins its provider
-  // has (Switch sign-in…), change its actions.
-  const more = `|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|s${t.provider ? signInCount(t.provider) : 0}|${controlsSig()}|r${state.readsItself ? 1 : 0}|g${JSON.stringify(state.goals?.[id] || null)}`;
+  // Which controls the shared look shows changes its actions.
+  const more = `|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|${controlsSig()}|r${state.readsItself ? 1 : 0}|g${JSON.stringify(state.goals?.[id] || null)}`;
   return `${summarySig(t)}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|k${kids}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}${more}`;
 }
 

@@ -228,12 +228,10 @@ window.addEventListener("message", (event) => {
     case "ended": if (!Number.isInteger(m.id)) return; changesAsked.delete(String(m.id)); changesRevs.set(String(m.id), (changesRevs.get(String(m.id)) || 0) + 1); break;
     case "finishLog": if (!Number.isInteger(m.id)) return; state = { ...state, finishLogs: { ...(state.finishLogs || {}), [String(m.id)]: m.log || null } }; break;
     case "finishing": state = { ...state, finishing: m.active && typeof m.active === "object" && !Array.isArray(m.active) ? m.active : {} }; break;
-    case "openFinishFix": {
-      if (!Number.isInteger(m.id)) return;
-      const target = renderTasksById.get(String(m.id));
-      if (target && typeof openFinishFixDialog === "function") openFinishFixDialog(target);
-      return;
-    }
+    // Carry on…, asked for from a message of the editor: the one about a usage limit, or about a
+    // Finish that stopped. And where the command would move a task at a limit, for the open form.
+    case "openCarryOn": openCarryOn(renderTasksById.get(String(m.id)), m.from === "finish" ? "finish" : ""); return;
+    case "carryOnNext": takeCarryOnNext(m); return;
     case "error": state = { ...state, error: typeof m.error === "string" ? m.error : "" }; break;
     case "do": hostAsked(m.what, m.value); return;
     // Words for the New task form, sent only after the person picked them in the editor.

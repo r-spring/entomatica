@@ -37,7 +37,7 @@
 //   ?command=0.13.0 (#17 running in Antigravity's panel, #18 waiting for an editor to open it there)
 //   ?command=0.9.0 (delivery to the main folder: the board's setting, #1 delivered and #7 refused)
 //   ?command=0.5.0 (before sign-ins and how much of each one's allowance is used)
-//   ?command=0.4.0 (before handoff docs, Continue, open to-dos and the timeline, saved prompts and model lists too)
+//   ?command=0.4.0 (before handoff docs, Carry on…, open to-dos and the timeline, saved prompts and model lists too)
 //   ?command=0.3.0 (before Finish and checks too)
 const query = new URLSearchParams(location.search);
 const command = query.get('command') || '0.6.0';
@@ -86,7 +86,7 @@ const tasks = query.get('tasks') === '0' ? [] : [
   task(5, 'Check the Linux build', 'queued', { provider: 'grok', prompt: 'Build on Linux and report what fails.', unread: 1, needs: [7], ready: false }),
   task(6, 'Sort the issue labels', 'queued'),
   task(7, 'Rename the settings page', 'review', { exit_code: 0, attempt: 2, provider: 'claude', model: 'opus', account: 'work', isolated: true, checks: 'failed', has_checks: true, open_todos: 2, prompt: 'Rename the settings page and fix its links.', line: 'Renamed the page and its three links. The old address redirects.' }),
-  task(8, 'Update the dependency list', 'failed', { exit_code: 2, provider: 'claude', flag: 'limited', line: 'Claude stopped at the weekly limit: resets Dec 23, 8pm (America/Vancouver)' }),
+  task(8, 'Update the dependency list', 'failed', { exit_code: 2, provider: 'claude', account: 'work', flag: 'limited', line: 'Claude stopped at the weekly limit: resets Dec 23, 8pm (America/Vancouver)' }),
   task(9, 'Draft the migration notes', 'interrupted', { pid: 9120 }),
   task(10, 'Fix the worktree path on Windows', 'done', { exit_code: 0, provider: 'claude', line: 'Paths over 260 characters are shortened.' }),
   task(11, 'First smoke check', 'done', { exit_code: 0 }),
@@ -386,6 +386,8 @@ window.acquireVsCodeApi = () => {
         }, 700 * (i + 1)));
       }
       // As if the command read the days from what this computer kept (0.16.0).
+      // #8 is on the work account, at its limit: the default account has room, home is signed out.
+      if (message.type === 'carryOnNext' && sampleSignIns) setTimeout(() => post({ type: 'carryOnNext', id: message.id, provider: 'claude', next: { account: '', called: 'you@example.com' }, passed: [{ called: 'home', why: 'signed out' }], smaller: null }), 400);
       if (message.type === 'usageDaily' && sampleScheduling) setTimeout(() => post({ type: 'daily', daily: sampleDaily, error: '' }), 300);
       // As if `show ID --json` gave the task's record of who did what under delegation (0.17.0).
       if (message.type === 'delegationLog' && sampleDelegating) post({ type: 'delegationLog', id: message.id, log: sampleDelegationLog[message.id] || [], error: '' });
@@ -439,10 +441,13 @@ for (const src of BOARD_FILES.scripts) document.write('<script src="../media/' +
 // ?accounts=1 opens Accounts once the board is drawn, as a click on its button would; ?daily=1 opens
 // Daily usage in it too.
 // ?delegate=ID opens the delegation form on that task, as Allow delegation… or Change limits… would
-// (0.17.0); ?fold=1 opens the open card's Delegation fold.
+// (0.17.0); ?fold=1 opens the open card's Delegation fold. ?carry=ID opens the Carry on form on that
+// task: #8 stopped at a usage limit, #7 has a Finish that stopped.
 window.addEventListener('load', () => setTimeout(() => {
   const delegateOn = query.get('delegate') && renderTasksById.get(query.get('delegate'));
   if (delegateOn) openDelegationForm(delegateOn);
+  const carried = query.get('carry') && renderTasksById.get(query.get('carry'));
+  if (carried) openCarryOn(carried, query.get('from') || '');
   if (query.get('fold') === '1') for (const box of document.querySelectorAll('details.deleg-sec')) box.open = true;
 }, 400));
 window.addEventListener('load', () => setTimeout(() => {

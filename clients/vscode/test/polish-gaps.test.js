@@ -72,27 +72,6 @@ test('openSettingsMenu opens the picked topic and does nothing on cancel', async
   assert.deepEqual(opened, ['speech']);
 });
 
-// F120
-test('confirmCloseLanded asks modally and only Close confirms', async () => {
-  const calls = [];
-  let reply;
-  const vscode = { window: { showWarningMessage: async (msg, opts, ...buttons) => { calls.push({ msg, opts, buttons }); return reply; } } };
-  const task = { id: 12, title: 'Line\none ' + 'x'.repeat(200) };
-  reply = undefined;
-  assert.equal(await t.confirmCloseLanded(vscode, task), false);
-  reply = 'Cancel';
-  assert.equal(await t.confirmCloseLanded(vscode, task), false);
-  reply = 'Close';
-  assert.equal(await t.confirmCloseLanded(vscode, task), true);
-  const c = calls[0];
-  assert.equal(c.opts.modal, true);
-  assert.deepEqual(c.buttons, ['Close']);
-  assert.match(c.msg, /#12 Line one x/);
-  assert.ok(!c.msg.includes('\n') && c.msg.length < 100, c.msg);
-  assert.match(c.opts.detail, /Nothing is committed, merged, or pushed\./);
-  assert.match(c.opts.detail, /worktree and branch are removed/);
-});
-
 // F200
 test('package.json has the focusBoard command and Ctrl+Alt+E / Cmd+Alt+E', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
@@ -192,8 +171,9 @@ test('Finish worktree delete and prune is on by default and toggled by ui.prune-
   assert.doesNotThrow(() => new vm.Script(barSrc, { filename: 'bar.js' }));
 
   const prefMatch = barSrc.match(/^const pruneWorktreeOnFinish = .+$/m);
+  const pushMatch = barSrc.match(/^const FINISH_PUSH = [\s\S]*?^const finishPush = .+$/m);
   const fnMatch = barSrc.match(/^function finishControls\(\) \{[\s\S]*?^\}/m);
-  assert.ok(prefMatch && fnMatch, 'pruneWorktreeOnFinish and finishControls present');
+  assert.ok(prefMatch && pushMatch && fnMatch, 'pruneWorktreeOnFinish, finishPush and finishControls present');
 
   const prefs = {};
   const saved = [];
@@ -201,9 +181,11 @@ test('Finish worktree delete and prune is on by default and toggled by ui.prune-
     boardPref: (k, fb) => (k in prefs ? JSON.parse(prefs[k]) : fb),
     saveBoardPref: (k, v) => { prefs[k] = JSON.stringify(v); saved.push([k, v]); },
     el: (tag, props = {}, ...kids) => ({ tag, ...props, kids }),
+    choose: (label, items) => ({ tag: 'select', label, items, value: '' }),
+    render: () => {},
   });
   const pruneWorktreeOnFinish = vm.runInContext(
-    `${prefMatch[0]}\n${fnMatch[0]}\npruneWorktreeOnFinish;`,
+    `${prefMatch[0]}\n${pushMatch[0]}\n${fnMatch[0]}\npruneWorktreeOnFinish;`,
     ctx,
     { filename: 'finish-prune-toggle.js' },
   );
@@ -218,6 +200,16 @@ test('Finish worktree delete and prune is on by default and toggled by ui.prune-
   labelNode.kids[0].onchange();
   assert.deepEqual(saved.at(-1), ['prune-worktree-on-finish', false]);
   assert.equal(pruneWorktreeOnFinish(), false);
+
+  // Whether Finish pushes: it does until he says otherwise, and a word that is not one of the three changes nothing.
+  const push = controls.find((n) => n.tag === 'select');
+  assert.deepEqual([push.value, Array.from(push.items, ([value]) => value)], ['push', ['push', 'local', 'ask']]);
+  push.value = 'ask';
+  push.onchange();
+  assert.deepEqual(saved.at(-1), ['finish-push', 'ask']);
+  assert.equal(vm.runInContext('finishPush()', ctx), 'ask');
+  prefs['finish-push'] = '"always"';
+  assert.equal(vm.runInContext('finishPush()', ctx), 'push');
 });
 
 test('Add task starts immediately by default and light-orange Queue task queues without starting', () => {
@@ -525,13 +517,11 @@ test('Deliver is renamed to Sync to main with plain-language mouseover and Board
   assert.equal(btn.getAttribute('title'), 'Updated while hovered');
 });
 
-test('Model picker always stays a dropdown with fallback Claude choices and Refresh action, and Resume is immediate in cardActions', () => {
+test('Model picker always stays a dropdown with fallback Claude choices and Refresh action', () => {
   const cardSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'card.js'), 'utf8');
   assert.doesNotThrow(() => new vm.Script(cardSrc, { filename: 'card.js' }));
 
-  // Card actions expose immediate Resume on main for review, failed, and done, plus Open panel on Claude tickets.
-  assert.match(cardSrc, /const label = t\.runs >= 1 \? "Resume" : "Start again";/);
-  assert.match(cardSrc, /const returnToQueue = \(\) => taskAction\(t, "Return to queue", "requeue"/);
+  // Open panel on Claude tickets.
   assert.match(cardSrc, /if \(t\.provider === "claude" && t\.place === "panel"\) main\.push\(taskAction\(t, "Open panel", "start"/);
   assert.match(cardSrc, /providerBox\.addEventListener\("change", \(\) => \{ modelPicker\.agentPicked\(\); permissionPicker\.agentPicked\(\); \}\);/);
 

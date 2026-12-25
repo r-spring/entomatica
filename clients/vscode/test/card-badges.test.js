@@ -1,5 +1,5 @@
 'use strict';
-// Focused Node unit tests for Wave 4 card-badges (F143, F13/F211, F204/F225, F172, F12, F120, F130).
+// Focused Node unit tests for Wave 4 card-badges (F143, F13/F211, F204/F225, F172, F12, F130).
 //
 // Attribution: tests Entomatica's board card-badges module adapted from Robert's Entomatical board
 // (media/board/{card.js,card-parts.js,ui.js,card.css}, r-spring/entomatical,
@@ -169,15 +169,15 @@ test('F13 / F211: renderSubagents renders role, short id, state tones, and steps
   assert.deepEqual(steps, ['4 steps', '1 step', '2 steps']);
 });
 
-test('F204: renderContextWarmth meters, tiers and click-only onHandoff', () => {
+test('F204: renderContextWarmth meters, tiers and click-only Carry on…', () => {
   const doc = fakeDoc();
   assert.equal(badges.renderContextWarmth(null, { doc }), null);
 
-  // Normal tier: never shows Handoff & switch even when onHandoff is supplied.
-  let handoffs = 0;
+  // Normal tier: never shows Carry on… even when onCarryOn is supplied.
+  let asked = 0;
   const normalEl = badges.renderContextWarmth(
     { percent: 42 },
-    { doc, onHandoff: () => { handoffs += 1; } },
+    { doc, onCarryOn: () => { asked += 1; } },
   );
   assert.ok(normalEl);
   assert.ok(hasClass(normalEl, 'cb-context-warmth'));
@@ -187,21 +187,21 @@ test('F204: renderContextWarmth meters, tiers and click-only onHandoff', () => {
   assert.equal(findAll(normalEl, (n) => hasClass(n, 'cb-cw-cue'))[0].textContent, 'normal');
   assert.equal(findAll(normalEl, (n) => n.tagName === 'button').length, 0);
 
-  // Warm tier + onHandoff: button fires ONLY on click.
+  // Warm tier + onCarryOn: button fires ONLY on click.
   const warmEl = badges.renderContextWarmth(
     { percent: 72, label: '144k / 200k' },
-    { doc, onHandoff: () => { handoffs += 1; } },
+    { doc, onCarryOn: () => { asked += 1; } },
   );
   assert.equal(warmEl.attrs['data-tier'], 'warm');
   assert.equal(findAll(warmEl, (n) => hasClass(n, 'cb-cw-cue'))[0].textContent, 'warm');
   const warmBtn = findAll(warmEl, (n) => n.tagName === 'button')[0];
   assert.ok(warmBtn);
-  assert.equal(warmBtn.textContent, 'Handoff & switch');
-  assert.equal(handoffs, 0, 'onHandoff must not fire during render');
+  assert.equal(warmBtn.textContent, 'Carry on\u2026');
+  assert.equal(asked, 0, 'onCarryOn must not fire during render');
   warmBtn.click();
-  assert.equal(handoffs, 1, 'onHandoff must fire on click');
+  assert.equal(asked, 1, 'onCarryOn must fire on click');
 
-  // Hot tier without onHandoff: no button rendered.
+  // Hot tier without onCarryOn: no button rendered.
   const hotEl = badges.renderContextWarmth(
     { percent: 91 },
     { doc },
@@ -275,24 +275,6 @@ test('F12: renderPartialReply renders streaming dot and trimmed text, or null wh
   assert.equal(textNode.textContent, 'Drafting <script>safe</script> response...');
 });
 
-test('F120: canCloseLanded enforces isolated worktree, review state, and inactive session', () => {
-  assert.equal(badges.canCloseLanded({ isolated: true, state: 'review' }), true);
-  assert.equal(badges.canCloseLanded({ isolated: true, state: 'review', held: false }), true);
-  assert.equal(badges.canCloseLanded({ isolated: true, state: 'review', held: true }), false);
-  assert.equal(badges.canCloseLanded({ isolated: false, state: 'review' }), false);
-  assert.equal(badges.canCloseLanded({ isolated: 'true', state: 'review' }), false);
-  assert.equal(badges.canCloseLanded({ state: 'review' }), false);
-  assert.equal(badges.canCloseLanded({ isolated: true, state: 'running' }), false);
-  assert.equal(badges.canCloseLanded({ isolated: true, state: 'starting' }), false);
-  assert.equal(badges.canCloseLanded({ isolated: true, state: 'interrupted' }), false);
-  assert.equal(badges.canCloseLanded({ isolated: true, state: 'queued' }), false);
-  assert.equal(badges.canCloseLanded({ isolated: true, state: 'done' }), false);
-  assert.equal(badges.canCloseLanded({ isolated: true, state: 'review', sessionState: 'running' }), false);
-  assert.equal(badges.canCloseLanded({ isolated: true, state: 'review', session: { state: 'interrupted' } }), false);
-  assert.equal(badges.canCloseLanded(null), false);
-  assert.equal(badges.canCloseLanded(undefined), false);
-});
-
 test('F130: EXTRA_CARD_PART_DEFS exports subagents, goal, and activityStrip metadata', () => {
   assert.ok(Array.isArray(badges.EXTRA_CARD_PART_DEFS));
   assert.deepEqual(
@@ -316,7 +298,7 @@ test('Wave 3 regressions: card.js, board.js, core.js, and attribution headers', 
   const coreSrc = fs.readFileSync(path.join(boardDir, 'core.js'), 'utf8');
   const termSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'card-terminal.js'), 'utf8');
 
-  assert.match(cardSrc, /onHandoff:\s*\(\)\s*=>\s*send\("writeHandoff",\s*\{\s*id:\s*t\.n\s*\}\)/);
+  assert.match(cardSrc, /onCarryOn: mayCarryOn\(t\) \? \(\) => openCarryOn\(/);
   assert.match(cardSrc, /onOpenTask:\s*\(kidId\)\s*=>\s*openCard\(String\(kidId\)\)/);
   assert.match(cardSrc, /const parsedGoal = goalData[\s\S]*BoardGoalBadge\.parseGoalFact\(goalData\)/);
   assert.match(cardSrc, /objective:\s*parsedGoal\.objective/);

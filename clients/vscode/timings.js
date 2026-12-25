@@ -1,11 +1,11 @@
 'use strict';
-// Host polish helpers for the Entomatica sidebar: timings in the Output channel (F145), the
-// settings menu with Speech / Dictate settings (F128) and the Close (work landed) dialog (F120).
+// Host polish helpers for the Entomatica sidebar: timings in the Output channel (F145) and the
+// settings menu with Speech / Dictate settings (F128).
 //
 // Adapted from Robert's own Entomatical board (the reference snapshot in this repository, imported
 // from r-spring/entomatical development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
 // GNU GPL version 3 by its LICENSE file):
-//   src/extension.ts (openSettings, its settings topics, the confirm dialogs)
+//   src/extension.ts (openSettings and its settings topics)
 // Changed: written as a small CommonJS module with no dependencies so it can be tested without a
 // VS Code host; the settings topics follow this extension's SETTINGS_FOR map plus speech and
 // cardTerminal; the timing line is new to this project and never carries prompts or tokens.
@@ -97,23 +97,6 @@ async function openSettingsMenu(vscode, openSettingsFn) {
   return vscode.commands.executeCommand('workbench.action.openSettings', settingsQuery(picked.topic));
 }
 
-// Close (work landed): asks in a modal dialog the board page cannot answer.
-async function confirmCloseLanded(vscode, task) {
-  const id = clean(task && task.id, 40);
-  const title = clean(task && task.title, 60);
-  const detail = [
-    'Only work that is already in the project\u2019s branch is closed.',
-    'The task\u2019s worktree and branch are removed.',
-    'Nothing is committed, merged, or pushed.',
-  ].join('\n\n');
-  const answer = await vscode.window.showWarningMessage(
-    `Close task #${id}${title ? ' ' + title : ''}?`,
-    { modal: true, detail },
-    'Close',
-  );
-  return answer === 'Close';
-}
-
 module.exports = {
   EXTENSION_ID,
   formatTimingLine,
@@ -121,5 +104,4 @@ module.exports = {
   settingsQuickPickItems,
   settingsQuery,
   openSettingsMenu,
-  confirmCloseLanded,
 };

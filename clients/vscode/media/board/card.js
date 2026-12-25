@@ -16,7 +16,7 @@
 // session: the editor runs the command's own `type` for each. What a worktree task
 // changed and how its checks went are drawn from what the command says (`changes`, and the
 // `detail` line of the feed); the reference board's review evidence (card.js, reviewEvidenceView)
-// is where they sit, and the markup is new. Load handoff, Previous task, Write handoff, Continue,
+// is where they sit, and the markup is new. Load handoff, Previous task, Carry on,
 // open to-dos, the billing flag and the timeline use what the 0.5.0 command lists and says; the
 // editor runs each command, and only after a click. A summary's context menu stands in for the
 // original's, which was the editor's own menu (data-vscode-context on a summary, in
@@ -29,8 +29,8 @@
 // brought into the project folder while it goes on (F108 there): the card says how the last time
 // went, Deliver now and Deliver every… are in its menu, and New task and Edit carry the setting.
 // View transcript (F215 there) and Generate title with… (F102 there) are sent to the editor, which
-// builds the one and asks the choices of the other. Every menu of a card ends with Move up, Move down and
-// Settings…, and a provider's pill and a lane's heading have a menu too (arrange.js). Each part of
+// builds the one and asks the choices of the other. Every menu of a card ends with Settings…, and a
+// provider's pill and a lane's heading have a menu too (arrange.js). Each part of
 // an open card is shown, collapsed or hidden as Controls sets it for this board (the idea of F130
 // there, where it was a setting for each part in VS Code).
 const PLACE_WORDS ={ terminal: "This terminal", held: "Keeps running", panel: "Claude’s panel" };
@@ -434,20 +434,31 @@ function cardStopButton(t) {
 // command keeps it running, or its conversation is in a panel. Focus, Focus terminal and Open panel
 // are offered by this rule, and a click on a card goes by it too (activateCard, bar.js).
 const showsSession = (t) => renderOwnSet.has(t.id) || (isRunning(t) && !t.ticket && (!!t.held || (t.place === "panel" && !!t.sessionId)));
+// Work its last Finish could not land, or that the project's branch already has: by the command's own
+// count, with its folder and branch still there.
+function landed(t) {
+  const c = changesOf(t)?.data;
+  return !!c && c.has_folder === true && c.has_branch === true && typeof c.onto === "string" && c.ahead === 0 && Array.isArray(c.loose) && !c.loose.length;
+}
+// Carry on… is for a task that has run, before it is done: its form starts a new conversation.
+const mayCarryOn = (t) => handing() && t.runs >= 1 && !t.ticket && !!PROVIDER_NAMES[t.provider] && t.state !== "done";
+function carryOnButton(t, label = "Carry on…", from = "", title = `${inSession(t) ? "End its session and go" : "Go"} on in a new conversation, on the agent, account and model you pick.${inSession(t) ? " You confirm first." : " Resume keeps the conversation it has."}`, kind = "b-sec") {
+  const b = button(label, (e) => { e.stopPropagation(); openCarryOn(renderTasksById.get(t.id) || t, from); }, title, kind);
+  b.dataset.cardAction = "carryOn"; b.dataset.focusKey = `act:${t.id}:${label}`;
+  return b;
+}
 // What can be done with a task. `main` is what a summary shows, `rest` is what the open card adds.
+// A task ends in three ways and no more: Finish, Mark done and Delete. It goes on in two: Resume,
+// which keeps the conversation, and Carry on…, which starts a new one.
 function cardActions(t, full) {
   const main = [], card = [], rest = [], asks = isRunning(t) && t.attention === "asked", lead = asks ? "b-pri" : "b-sec";
-  const resumeBtn = (kind = "b-sec") => {
-    const label = t.runs >= 1 ? "Resume" : "Start again";
-    const tip = !state.trusted ? "This board is not trusted on this computer yet"
-      : !freeSlot() ? `All ${state.limit} slots are in use`
-      : t.runs >= 1 ? `Resume this conversation right now in ${placeWords(t)}.`
-      : `Start this task right now in ${placeWords(t)}.`;
-    const b = taskAction(t, label, "resume", tip, kind);
-    b.disabled = !freeSlot() || !state.trusted;
-    return b;
-  };
-  const returnToQueue = () => taskAction(t, "Return to queue", "requeue", "Move back to Queued without starting it yet. Its next start resumes the same conversation.");
+  const resume = (kind = "b-sec") => taskAction(t, "Resume", "resume",
+    t.runs < 1 ? "Put it back in Queued. It has not run yet."
+    : t.flag === "limited" && PROVIDER_NAMES[t.provider] && scheduling() ? "Go on with the same conversation, now or once its account’s limit resets"
+    : !state.trusted && t.provider ? "Put it back in Queued: this board is not trusted on this computer yet. Its next start goes on with the same conversation."
+    : !freeSlot() ? `Put it back in Queued: all ${state.limit} slots are in use. Its next start goes on with the same conversation.`
+    : !t.provider ? "Open its terminal again and choose a program"
+    : `Go on with the same conversation in ${placeWords(t)}`, kind);
   if (t.state === "queued") {
     const start = taskAction(t, "Start", "start", startHint(t) + (scheduledNow(t) ? ". Starting it now cancels its scheduled start" : ""), "b-pri");
     start.disabled = !freeSlot() || (!state.trusted && !!t.provider) || waiting(t);
@@ -475,59 +486,31 @@ function cardActions(t, full) {
     else if (showsSession(t)) main.push(taskAction(t, "Open panel", "show", `Show this conversation in ${panelName(t)}${agyLive(t) ? ". Board commands it runs are not fenced." : ""}`, lead));
   } else if (t.state === "interrupted") {
     main.push(taskAction(t, "Confirm it stopped…", "resolve", "Its terminal went away. Check that the program has stopped, then confirm.", "b-pri"));
-  } else if (t.state === "failed") {
-    if (t.provider) { main.push(resumeBtn("b-pri")); rest.push(returnToQueue()); }
-    else main.push(returnToQueue());
-    rest.push(taskAction(t, "Queue a fresh start", "requeue", "Return it to Queued and start a new conversation next time", "b-sec", undefined, { fresh: true }));
-  } else if (t.state === "review") {
-    if (t.isolated && finishing()) {
-      rest.push(taskAction(t, "Mark done (keep worktree)", "done", "Changes status to Done only — leaves its worktree and branch on disk. Use Finish to merge and clean up.", "b-sec", "done"));
-    } else {
-      main.push(taskAction(t, "Mark done", "done", "Changes status only. Nothing is merged, deleted or published.", finishing() ? "b-sec" : "b-pri", "done"));
-    }
-    if (t.provider) { main.push(resumeBtn("b-sec")); rest.push(returnToQueue()); }
-    else main.push(returnToQueue());
-  } else if (t.state === "done") {
-    if (t.provider) { main.push(resumeBtn("b-sec")); rest.push(returnToQueue()); }
-    else main.push(returnToQueue());
+  } else if (t.state === "failed") main.push(resume("b-pri"));
+  else if (t.state === "review" || t.state === "done") main.push(resume());
+  // Finish. In Review it is the card's main button, an idle session still open included: the editor
+  // ends the session and closes its panel, then commits, merges, checks, pushes when the board's
+  // setting says so, clears the folder away and marks it done. A worktree task elsewhere has it in
+  // its open card, and it asks first.
+  const inReview = columnOf(t) === "review", stage = state.finishing?.[t.id], branch = changesOf(t)?.data?.has_branch;
+  if (finishing() && stage) main.unshift(taskAction(t, "Finishing…", "finish", `Finish in progress: ${stage}. Click to show what it says.`, "b-pri", "spin"));
+  else if (finishing() && inReview) {
+    const push = finishPush(), asksFirst = t.isolated && push === "ask";
+    main.unshift(taskAction(t, asksFirst ? "Finish…" : "Finish", "finish", !t.isolated
+      ? "End its session, close its panel and mark it done. It worked in the project folder, so nothing is merged or pushed."
+      : `End its session and close its panel, commit its work, merge it once its checks pass${push === "push" ? ", push" : ""}${pruneWorktreeOnFinish() ? ", remove its folder and branch" : ""} and mark it done.${push === "local" ? " Nothing is pushed." : push === "ask" ? " You choose first whether to push." : ""}`,
+      "b-pri", "done"));
+  } else if (finishing() && t.isolated && !inSession(t) && (branch === true || (branch === undefined && t.runs >= 1 && t.state !== "done"))) {
+    card.push(taskAction(t, "Finish…", "finish", "Commit its work, merge it once its checks pass and mark it done. You confirm first, and choose whether to push."));
   }
-  // Every card sitting in the Review column gets a Finish button, including an idle running panel
-  // or held session. Finish stops the card, closes its panel and kills helper processes first,
-  // then commits, merges, checks, fast-forwards, pushes (for worktree tasks), and marks it done.
-  if (columnOf(t) === "review" && finishing()) {
-    const finStage = state.finishing?.[t.id];
-    if (finStage) {
-      const busy = taskAction(t, "Finishing…", "finishReview", `Finish in progress: ${finStage}. Click to show Entomatica: Finish output.`, "b-pri", "spin");
-      main.unshift(busy);
-    } else {
-      const finishTip = t.isolated
-        ? "Stop the card, close its panel and kill helper processes, then commit, merge, run checks, push, remove its worktree, and mark it done. Verbose output goes to Entomatica: Finish."
-        : "Stop the card, close its panel and kill helper processes, then mark it done. No branch is merged or pushed because this task worked in the main folder.";
-      main.unshift(taskAction(t, "Finish", "finishReview", finishTip, "b-pri", "done"));
-      if (t.isolated) {
-        rest.unshift(taskAction(t, "Finish locally (no push)", "finishReviewLocal", "Stop the card, close its panel, commit, merge into the local branch, remove its worktree and branch, and mark it done without pushing to any remote.", "b-sec", "done"));
-      }
-    }
+  // Mark done changes the status and nothing else: at once from Review, and after a question from
+  // Queued or Failed (0.14.0). A task in a session is never offered it.
+  if (t.state === "review" || (stopsAnywhere() && (t.state === "queued" || t.state === "failed"))) {
+    const confirms = t.state !== "review", only = !finishing();
+    (only && !confirms ? main : rest).push(taskAction(t, confirms ? "Mark done…" : "Mark done", "done",
+      `Change its status to Done and nothing else. Nothing is committed, merged, deleted or published${t.isolated ? ", and its folder and branch stay" : ""}.${confirms ? " You confirm first." : ""}`, only && !confirms ? "b-pri" : "b-sec", "done"));
   }
-  // With a 0.14.0 command a queued or failed task can be marked done too: in the menu, never as the
-  // main button, and the editor asks first. A task in a session is never offered it.
-  if (stopsAnywhere() && (t.state === "queued" || t.state === "failed")) {
-    rest.push(taskAction(t, "Mark done…", "done", `Change its status to Done without ${t.state === "queued" ? "starting it" : "running it again"}. Nothing is committed, merged, deleted or published${t.isolated ? ", and its folder and branch stay" : ""}. You confirm first.`, "b-sec", "done"));
-  }
-  // A turn stopped at a usage limit (not a billing problem): with a 0.6.0 command it can carry on
-  // with the next sign-in that has room. The editor says where, and asks first.
-  if (t.flag === "limited" && PROVIDER_NAMES[t.provider] && commandAtLeast("0.6.0") && ["running", "review", "failed"].includes(t.state) && !t.ticket) {
-    main.push(taskAction(t, "Move to next account", "moveOn", "End its session and carry it on with the next account that has room, in a new conversation. You confirm first."));
-  }
-  // Switch account… (F41): the account he picks, from the list New task shows, when its provider has
-  // more than one. The editor decides what runs from where the task is, and asks first where a
-  // session would end or a new conversation begin.
-  if (PROVIDER_NAMES[t.provider] && commandAtLeast("0.6.0") && t.state !== "done" && !t.ticket && signInCount(t.provider) > 1) {
-    const live = isRunning(t) || t.state === "interrupted";
-    rest.push(taskAction(t, "Switch account…", "switchSignIn", t.state === "queued" && t.runs < 1 ? "Choose the account it starts on"
-      : live ? "End its session and carry it on with an account you choose, in a new conversation. You confirm first."
-      : "Carry it on with an account you choose, in a new conversation. Its conversation is not copied. You confirm first, and nothing starts until you press Start."));
-  }
+  if (mayCarryOn(t)) (t.flag === "limited" ? main : rest).push(carryOnButton(t));
   if (!(isRunning(t) && t.held)) rest.push(taskAction(t, "Message…", "send", "Left for the task to read when it next runs", "b-sec", "send"));
   // Fix it (the original app's): what its failed checks said, as the command kept it, is left for
   // its session with a request to fix the cause.
@@ -573,10 +556,6 @@ function cardActions(t, full) {
   if (handing() && t.runs >= 1) {
     rest.push(taskAction(t, "View transcript", "viewTranscript", "Open its prompts, the answers that ended its turns, and its timeline in a read-only tab, without starting or resuming a session"));
   }
-  // F120: close an isolated worktree task in Review whose work is already in the project branch.
-  if (typeof BoardCardBadges === "object" && BoardCardBadges.canCloseLanded(t)) {
-    rest.push(taskAction(t, "Close (work landed)…", "closeLanded", "Remove its worktree and branch and mark it done. Nothing is committed, merged or pushed. You confirm first."));
-  }
   // With a 0.9.0 command: sync a worktree task's work into the main folder while it keeps running.
   if (deliverable(t)) {
     rest.push(taskAction(t, "Sync to main now…", "deliverNow", "Commits uncommitted files in this task’s worktree, merges main into its branch, and fast-forwards your main project folder right now. Never pushes, never runs checks, and keeps the task and worktree open. Asks to confirm first."));
@@ -584,26 +563,8 @@ function cardActions(t, full) {
   }
   if (!isRunning(t)) {
     rest.push(button("Edit…", (e) => { e.stopPropagation(); openTaskEditor(t); }, "Change its title, prompt, agent or where it opens", "b-sec"));
-    if (finishing() && t.state !== "interrupted") {
-      // A finished task has no branch left. One marked done by hand may still have its work to bring in.
-      const branch = changesOf(t)?.data?.has_branch;
-      if (t.isolated && columnOf(t) !== "review" && (t.state === "done" ? branch === true : branch !== false)) {
-        card.push(taskAction(t, "Finish…", "finish", "Commit its work, bring it into the project’s branch after its checks pass, then remove its folder and branch and mark it done. Pushes only if you choose to. You confirm first."));
-      }
-      if (hasChecks(t)) card.push(taskAction(t, "Run checks", "check", "Run its checks where its work is, in a terminal you can watch"));
-    }
-    if (t.isolated) {
-      rest.push(taskAction(t, "Merge…", "merge", "Bring its branch into the project’s current branch. Never pushes. You confirm first."));
-      rest.push(taskAction(t, "Discard worktree…", "discard", "Remove its folder and branch. Git refuses to lose unmerged work. You confirm first."));
-    }
-    rest.push(taskAction(t, "Delete…", "delete", "Remove this task from the board. You confirm first.", "b-ghost"));
-  }
-  // Handoff docs and a new conversation, with a command that has them. Neither starts anything.
-  if (handing() && t.runs >= 1 && boardControlVisible("handoffContinue")) {
-    if (isRunning(t) && !t.ticket) rest.splice(1, 0, taskAction(t, "Write handoff", "writeHandoff",
-      "Ask its session to write a handoff doc in docs/handoffs. Typed in when it waits at its prompt, or left for it to read.", "b-sec"));
-    if (["review", "failed", "queued"].includes(t.state)) rest.splice(1, 0, taskAction(t, "Continue…", "continue",
-      "Queue it to carry on in a new conversation, on this sign-in or another, given its handoff doc or its last answer. Nothing starts until you press Start.", "b-sec"));
+    if (finishing() && t.state !== "interrupted" && hasChecks(t)) card.push(taskAction(t, "Run checks", "check", "Run its checks where its work is, in a terminal you can watch"));
+    rest.push(taskAction(t, "Delete…", "delete", t.isolated ? "Take it off the board. You choose whether its folder and branch go too, and confirm first." : "Take it off the board with its history. You confirm first.", "b-ghost"));
   }
   const all = [...card, ...rest];
   return { main, card: full ? card : [], rest: full ? rest : [], all, stop: cardStopButton(t) };
@@ -658,7 +619,7 @@ let menuDismissed = false;
 document.addEventListener("pointerdown", (e) => { menuDismissed = !!openMenuEl && !openMenuEl.contains(e.target); if (menuDismissed) closeMenu(); }, true);
 window.addEventListener("blur", closeMenu);
 function moreButton(t, onCard = false) {
-  const more = el("button", { type: "button", className: "b b-sec b-ico", ariaLabel: `More actions for ${t.title}`, title: "Open all actions for this card: edit, sync to main, diff, merge, finish, delete, and more.", data: { focusKey: `more:${t.id}` }, attr: { "aria-haspopup": "menu" } }, icon("more"));
+  const more = el("button", { type: "button", className: "b b-sec b-ico", ariaLabel: `More actions for ${t.title}`, title: "Everything else you can do with this card: carry on, edit, look at its diff, sync to main, delete and more", data: { focusKey: `more:${t.id}` }, attr: { "aria-haspopup": "menu" } }, icon("more"));
   more.onclick = (e) => {
     e.stopPropagation();
     const live = renderTasksById.get(t.id);
@@ -895,145 +856,149 @@ function isRemoteFinishText(text) {
     || lower.includes("non-fast-forward")
     || lower.includes("protected branch");
 }
-// What the last Finish said when it stopped, with actions to leave it for the task, inspect the
-// verbose Output panel, finish locally when only push failed, or open a fresh panel/terminal to fix it.
+// What the last Finish said when it stopped: the command keeps it with the task, and this window has
+// what it saw of one it ran itself. Null when nothing stopped.
+function finishStopped(t) {
+  const fact = detailOf(t)?.finish, log = state.finishLogs?.[t.id];
+  const kept = fact && fact.ok === false && typeof fact.text === "string" ? fact.text.trim() : "";
+  const seen = log && log.ok === false ? [log.error, log.text].map((s) => (typeof s === "string" ? s.trim() : "")).find(Boolean) || "" : "";
+  if (!kept && !seen) return null;
+  return { text: kept || seen, at: (kept && fact.at) || (seen && log.at) || 0, kept: !!kept, remote: !!seen && log.canFinishLocal === true };
+}
+// With what can be done about it: finish without the push when only that failed or the work has
+// landed already, leave it for the task, read all of it, or have a new conversation fix it.
 function finishStopView(t) {
-  const f = detailOf(t)?.finish;
-  const liveLog = state.finishLogs?.[t.id];
-  const hasFact = f && f.ok === false && typeof f.text === "string" && f.text.trim();
-  const hasLive = liveLog && liveLog.ok === false && (typeof liveLog.error === "string" && liveLog.error.trim() || typeof liveLog.text === "string" && liveLog.text.trim());
+  const stopped = finishStopped(t);
   const doneWithoutBranch = t.state === "done" && !(t.isolated && changesOf(t)?.data?.has_branch === true);
-  if (!finishing() || doneWithoutBranch || (!hasFact && !hasLive)) return null;
-  const at = hasFact && f.at ? f.at : hasLive && liveLog.at ? liveLog.at : 0;
-  const body = hasFact ? f.text.trim() : (liveLog.error || liveLog.text).trim();
-  const canLocal = t.isolated && (liveLog?.canFinishLocal === true || isRemoteFinishText(body));
+  if (!finishing() || doneWithoutBranch || !stopped) return null;
+  const canLocal = t.isolated && (stopped.remote || isRemoteFinishText(stopped.text) || landed(t));
   const acts = el("div", { className: "acts" },
-    canLocal ? taskAction(t, "Finish locally (no push)", "finishReviewLocal", "Land locally, delete the worktree and branch, and mark this card done without pushing to the remote.", "b-pri", "done") : null,
-    hasFact ? taskAction(t, "Leave this for the task", "leaveFinish", "Leave these words as a message the task reads when it next runs. Nothing is sent until you click.", "b-sec", "send") : null,
+    canLocal ? taskAction(t, "Finish, no push", "finishLocal", "Bring its work into the project here, clear its folder away and mark it done. Nothing is pushed.", "b-pri", "done") : null,
+    stopped.kept ? taskAction(t, "Leave this for the task", "leaveFinish", "Leave these words as a message the task reads when it next runs. Nothing is sent until you click.", "b-sec", "send") : null,
     button("Show output", (e) => { e.stopPropagation(); send("showFinishOutput"); }, "Open the verbose Entomatica: Finish output channel", "b-sec", "term"),
-    button("Fix error…", (e) => { e.stopPropagation(); openFinishFixDialog(t); }, "Open a new panel or terminal to diagnose and fix this Finish error, using the same settings or different dropdown choices", canLocal ? "b-sec" : "b-pri"));
+    handing() && t.runs >= 1 ? carryOnButton(t, "Fix error…", "finish", "Have a new conversation find and fix what stopped it, on the agent, account and model you pick", canLocal ? "b-sec" : "b-pri") : null);
   return el("div", { className: "finish-stop" },
-    el("p", { className: "ln err" }, icon("alert"), el("span", { textContent: "The last Finish stopped" + (at ? ` at ${clock(at * 1000)}.` : ".") })),
-    el("pre", { className: "ev-tail", textContent: body }),
+    el("p", { className: "ln err" }, icon("alert"), el("span", { textContent: "The last Finish stopped" + (stopped.at ? ` at ${clock(stopped.at * 1000)}.` : ".") })),
+    el("pre", { className: "ev-tail", textContent: stopped.text }),
     acts);
 }
 
-// Dialog launched from a failed Finish to start a fresh panel or terminal fixing the error,
-// either keeping the card's own provider/model/settings or switching them via dropdowns.
-function openFinishFixDialog(t) {
-  if (!t) return;
-  const dlg = el("dialog", { className: "vs ea-dialog task-editor", ariaLabel: `Fix Finish error for ${t.title}` });
-  const canUseSame = !!PROVIDER_NAMES[t.provider];
-  const mode = choose("Settings", [
-    ["same", "Same provider & settings"],
-    ["custom", "Different provider, model & settings"],
-  ], "Choose whether to reuse this task’s agent and settings or pick different ones to diagnose and fix the Finish error.");
-  mode.value = canUseSame ? "same" : "custom";
+// ---- Carry on… -----------------------------------------------------------------------------------
+// One form for every way on that is not Resume: a new conversation from the task's handoff doc, its
+// last answer, its prompt as first given or the error its last Finish gave, on the agent, account,
+// model and place it has or on others. At a usage limit it opens on the account the command would
+// move it to. The editor checks each field again, and asks before it ends a session.
+let carryForm = null;
+function carryStarts(t) {
+  const d = detailOf(t), doc = docName(d?.handoff);
+  const finish = finishStopped(t) ? [["finish", "The error its last Finish gave", "It is asked to find and fix the cause. Then press Finish again."]] : [];
+  if (t.state === "done") return finish;
+  return [
+    ...(doc || !d ? [["handoff", doc ? `Its handoff doc · ${doc}` : "Its handoff doc, else its last answer", "The new conversation reads that first."]] : []),
+    ["answer", "Its last answer", "The new conversation is given its last answer and goes on from there."],
+    ...(t.prompt.trim() ? [["prompt", "Its prompt, from the beginning", `As if it had never run.${t.isolated ? " Its folder keeps the work done so far." : ""}`]] : []),
+    ...finish,
+  ];
+}
+function openCarryOn(t, from = "") {
+  const starts = t && t.runs >= 1 && !t.ticket && handing() ? carryStarts(t) : [];
+  if (!starts.length) return;
+  const live = inSession(t), limited = t.flag === "limited";
+  const dlg = el("dialog", { className: "vs ea-dialog task-editor carry-on", ariaLabel: `Carry on ${t.title}` });
+  // Its note, below it, says what the choice means, so it has no hint to cover that note.
+  const start = choose("Start from", starts.map(([value, label]) => [value, label]));
+  start.title = "";
+  start.value = starts.some(([value]) => value === from) ? from : starts[0][0];
+  const startNote = el("p", { className: "muted" }), syncStart = () => { startNote.textContent = starts.find(([value]) => value === start.value)?.[2] || ""; };
+  start.addEventListener("change", syncStart); syncStart();
 
-  const placeItemsFor = (prov) => {
-    const panels = panelPlaces(prov).map(([v, label]) => [v, label.replace(/^Opens in /, "").replace(/^./, (c) => c.toUpperCase())]);
-    return [...panels, ["terminal", "New terminal"], ["held", "Held terminal"]];
-  };
-
-  // Same-settings target: keeps provider/model/effort/permission/account, lets user pick panel or terminal.
-  const samePlace = choose("Open fix session in", placeItemsFor(t.provider), "Where the fix session opens: an IDE panel, a regular terminal tab, or a held terminal that keeps running.");
-  samePlace.value = [...samePlace.options].some((o) => o.value === t.place) ? t.place : (samePlace.options[0]?.value || "terminal");
-  const sameSummaryText = canUseSame
-    ? [PROVIDER_NAMES[t.provider], t.model || "default model", t.effort && effortName(t.provider, t.effort), t.permission && permissionName(t.provider, t.permission), t.account || "default account"].filter(Boolean).join(" · ")
-    : "This card has no agent provider. Choose Different provider, model & settings.";
-  const sameBox = el("div", { className: "form" },
-    el("p", { className: "muted", textContent: `Uses: ${sameSummaryText}` }),
-    field("Open in", samePlace));
-
-  // Custom-settings dropdowns: reuse the exact existing controls from openTaskEditor.
-  const provider = choose("Agent", AGENT_PROVIDERS, "Choose which AI agent runs the fix session.");
+  const provider = choose("Agent", AGENT_PROVIDERS, "Which agent goes on with it.");
   provider.value = PROVIDER_NAMES[t.provider] ? t.provider : AGENT_PROVIDERS[0][0];
-  const model = el("input", { type: "text", value: t.provider === provider.value ? t.model : "", placeholder: "Its default", title: "Type a custom model ID, or leave empty to use the agent’s default model." });
+  const same = () => provider.value === t.provider;
+  const model = el("input", { type: "text", value: same() ? t.model : "", placeholder: "Its default", title: "Type a custom model ID, or leave empty for the agent’s default model." });
   const effort = choose("Effort", [["", "Its default"], ...Object.entries(EFFORT_NAMES)], "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost.");
-  setSelect(effort, t.provider === provider.value ? t.effort : "");
-  const permission = choose("Permissions", [["", "Its default"], ...ANY_PERMISSIONS],
-    "Controls what the agent can do without asking: Ask prompts first, Edits accepts file edits, Auto approves routine steps, Plan is read-only, Bypass skips all prompts.");
-  setSelect(permission, t.provider === provider.value ? t.permission : "");
-  const place = choose("Opens in", placeItemsFor(provider.value), "Where the fix session opens: an IDE panel, a regular terminal tab, or a held terminal.");
-  const syncCustomPlaces = () => {
-    const was = place.value || t.place;
-    fillSelect(place, placeItemsFor(provider.value));
-    place.value = [...place.options].some((o) => o.value === was) ? was : (place.options[0]?.value || "terminal");
+  setSelect(effort, same() ? t.effort : "");
+  const permission = choose("Permissions", [["", "Its default"], ...ANY_PERMISSIONS], "What the agent may do without asking, in that agent’s own words. Point at a choice to read what it does.");
+  setSelect(permission, same() ? t.permission : "");
+  const place = choose("Opens in", [["terminal", "This terminal"]], "Where the new conversation opens: a terminal in this window, one that keeps running, or the agent’s own panel.");
+  const placeChoices = () => {
+    const was = place.value || t.place, panels = panelPlaces(provider.value).map(([v, label]) => [v, label.replace(/^Opens in /, "").replace(/^./, (c) => c.toUpperCase())]);
+    if (!panels.length && t.place === "panel" && same()) panels.push(["panel", panelName(t)]);
+    fillSelect(place, [["terminal", "This terminal"], ["held", "A terminal that keeps running"], ...panels]);
+    place.value = [...place.options].some((o) => o.value === was) ? was : "terminal";
   };
-  syncCustomPlaces();
-  place.value = [...place.options].some((o) => o.value === t.place) ? t.place : (place.options[0]?.value || "terminal");
-
-  const account = choose("Account", [["", "Default account"], ...(state.accounts || []).map((a) => [a.name, `${a.name} · ${PROVIDER_NAMES[a.provider] || a.provider}`])],
-    "Choose which logged-in account runs this fix session.");
-  account.value = t.provider === provider.value ? t.account : "";
+  placeChoices();
+  // Codex's panel has this window's one account, so a task at its limit there goes on in a terminal.
+  place.value = limited && codexPanelTask(t) ? "terminal" : [...place.options].some((o) => o.value === t.place) ? t.place : "terminal";
+  const account = choose("Account", [["", "Default account"], ...(state.accounts || []).map((a) => [a.name, `${a.name} · ${PROVIDER_NAMES[a.provider] || a.provider}`])], "Which logged-in account it goes on with.");
+  account.value = same() ? t.account : "";
   const [accountRoomHere, accountNoteHere] = signInHintEls();
   const paintAccount = (fill) => {
     if (!usageOn()) return;
-    if (fill) {
-      const was = account.value;
-      fillSelect(account, PROVIDER_NAMES[provider.value] ? signInChoices(provider.value) : [["", "Default account"]]);
-      account.value = [...account.options].some((o) => o.value === was) ? was : "";
-    }
+    if (fill) { const was = account.value; fillSelect(account, signInChoices(provider.value)); account.value = [...account.options].some((o) => o.value === was) ? was : ""; }
     paintSignInHints(provider.value, account.value, accountRoomHere, accountNoteHere);
   };
   paintAccount(true);
-  account.addEventListener("change", () => paintAccount(false));
-  const signInField = field("Account", account, accountRoomHere, accountNoteHere);
-  const paintSignIn = () => { signInField.hidden = provider.value === "codex" && place.value === "panel" && codexPanels(); };
-  const menu = modelMenu(() => provider.value, model, effort, t.effort, { keepFor: t.provider, shown: () => mode.value === "custom" });
+  const accountField = field("Account", account, accountRoomHere, accountNoteHere);
+  const inCodexPanel = () => provider.value === "codex" && place.value === "panel" && codexPanels();
+  const paintPlace = () => { accountField.hidden = inCodexPanel(); };
+  const menu = modelMenu(() => provider.value, model, effort, t.effort, { keepFor: t.provider });
   const allowed = permissionMenu(() => provider.value, () => place.value, permission, { keep: t.permission, keepFor: t.provider });
   liveModelMenus.add(menu).add(allowed);
   menu.sync(); allowed.sync();
+  // The account the command would move a task at a usage limit to, until another is picked here.
+  let suggested = null, touched = false;
+  const room = el("p", { className: "muted", role: "status", hidden: !limited, textContent: `It stopped at a usage limit.${usageOn() ? " Looking for an account that has room…" : ""}` });
   provider.addEventListener("change", () => {
+    touched = true;
     menu.agentPicked();
-    paintAccount(true);
-    syncCustomPlaces();
-    paintSignIn();
-    allowed.agentPicked();
+    // Back on the agent it had: its own model, effort and permission again.
+    if (same()) { model.value = t.model; setSelect(effort, t.effort); setSelect(permission, t.permission); menu.sync(); }
+    paintAccount(true); placeChoices(); paintPlace(); allowed.agentPicked();
   });
-  place.addEventListener("change", () => { paintSignIn(); allowed.sync(); });
-  paintSignIn();
-
-  const customBox = el("div", { className: "form" },
-    el("div", { className: "cmp-grid" }, field("Provider", provider), field("Model", menu.pick, model), field("Effort", effort), field("Permissions", permission, allowed.note), field("Opens in", place), signInField),
-    menu.line);
-
-  const problem = el("p", { className: "ln err", role: "alert", hidden: true });
-  const syncMode = () => {
-    const isCustom = mode.value === "custom";
-    sameBox.hidden = isCustom;
-    customBox.hidden = !isCustom;
-    problem.hidden = true;
-    menu.sync();
-  };
-  mode.addEventListener("change", syncMode);
-  syncMode();
-
-  const startBtn = button("Start fix session", () => {
-    if (mode.value === "same" && !canUseSame) {
-      problem.textContent = "This card has no agent provider. Switch to Different provider, model & settings.";
-      problem.hidden = false;
-      return;
+  account.addEventListener("change", () => { touched = true; paintAccount(false); });
+  place.addEventListener("change", () => { paintPlace(); allowed.sync(); });
+  paintPlace();
+  const take = (m) => {
+    const passed = (Array.isArray(m.passed) ? m.passed : []).filter((p) => p && typeof p.called === "string").map((p) => p.called + (p.why ? `: ${p.why}` : ""));
+    const to = m.next && typeof m.next.account === "string" && m.provider === t.provider && [...account.options].some((o) => o.value === m.next.account) ? m.next : null;
+    if (m.unknown) room.textContent = "It stopped at a usage limit. Which account has room could not be read.";
+    else if (to) {
+      suggested = to.account;
+      if (!touched) { account.value = to.account; paintAccount(false); }
+      room.textContent = `It stopped at a usage limit. ${to.called || choiceLabel(to.account)} has room.`;
+    } else {
+      room.textContent = `It stopped at a usage limit, and no other ${PROVIDER_NAMES[t.provider]} account can take it now${passed.length ? ` (${passed.join("; ")})` : ""}. ${m.smaller?.why || "Another agent may."}`;
+      if (m.smaller?.model && !touched && same()) { model.value = m.smaller.model; menu.sync(); }
     }
-    const inCodexPanel = mode.value === "custom" && provider.value === "codex" && place.value === "panel" && codexPanels();
-    const choice = mode.value === "custom"
-      ? { mode: "custom", provider: provider.value, model: model.value.trim(), effort: effort.value, permission: permission.value, place: place.value, account: inCodexPanel ? "" : account.value }
-      : { mode: "same", place: samePlace.value };
-    dlg.close();
-    send("fixFinishError", { id: t.n, choice });
-  }, "Open a new panel or terminal with the Finish error and verbose output to fix it", "b-pri");
+    room.title = passed.join("\n");
+  };
 
+  const go = button("Carry on", () => {
+    const next = suggested !== null && same() && !inCodexPanel() && account.value === suggested;
+    dlg.close();
+    send("carryOn", { id: t.n, attempt: t.runs, state: t.state, choice: { from: start.value, provider: provider.value, account: inCodexPanel() ? "" : account.value,
+      model: model.value.trim(), effort: effort.value, permission: permission.value, place: place.value, ...(next ? { next: true } : {}) } });
+  }, live ? "End its session and start the new conversation. You confirm first." : "Start the new conversation", "b-pri");
+  // A running session can write down where it is before it is ended.
+  const handoff = isRunning(t) ? button("Ask it for a handoff first", () => { dlg.close(); send("writeHandoff", { id: t.n }); },
+    "Ask its session to write a handoff doc in docs/handoffs. It is typed in when the session waits at its prompt, or left for it to read. Open Carry on… again once it is written.", "b-sec") : null;
+  const says = [live ? "Its session is ended first. You confirm that." : !freeSlot() ? `All ${state.limit} slots are in use, so it waits in Queued.` : "", t.schedule ? "Its scheduled start is cancelled." : "",
+    "Its old conversation is kept and is not copied."].filter(Boolean).join(" ");
   dlg.append(
-    el("div", { className: "row" }, el("h2", { textContent: `Fix Finish error for #${t.id}` }), el("span", { className: "sp" }), button("Cancel", () => dlg.close(), "Close without starting a fix session.", "b-sec"), startBtn),
-    el("div", { className: "form" }, field("Mode", mode)),
-    sameBox,
-    customBox,
-    problem,
-    el("p", { className: "muted", textContent: "Opens a fresh conversation on this task’s worktree with the Finish error and verbose output tail. You can also view the full log in Entomatica: Finish." }));
-  dlg.addEventListener("close", () => { liveModelMenus.delete(menu); liveModelMenus.delete(allowed); dlg.remove(); }, { once: true });
+    el("div", { className: "row" }, el("h2", { textContent: `Carry on #${t.id}` }), el("span", { className: "sp" }), handoff, button("Cancel", () => dlg.close(), "Close and change nothing.", "b-sec"), go),
+    el("div", { className: "form" }, room, field("Start from", start, startNote),
+      el("div", { className: "cmp-grid" }, field("Agent", provider), accountField, field("Model", menu.pick, model), field("Effort", effort), field("Permissions", permission, allowed.note), field("Opens in", place)),
+      menu.line),
+    el("p", { className: "muted", textContent: says }));
+  carryForm = { id: t.id, take };
+  dlg.addEventListener("close", () => { liveModelMenus.delete(menu); liveModelMenus.delete(allowed); if (carryForm?.take === take) carryForm = null; dlg.remove(); }, { once: true });
   openDialog(dlg);
-  mode.focus();
+  start.focus();
+  if (limited && usageOn()) send("carryOnNext", { id: t.n });
 }
+// Where the command would move a task at a usage limit, for the form that asked.
+function takeCarryOnNext(m) { if (carryForm?.id === String(m.id)) carryForm.take(m); }
 
 // ---- What a worktree task changed, and how its checks went -------------------------------------
 // Read when the card opens and again when the task, its last Finish or its last checks change.
@@ -1352,7 +1317,7 @@ function card(t, opts = {}) {
   const contextNode = typeof BoardCardBadges === "object" && BoardCardBadges.renderContextWarmth
     // The context budget is det.context_budget; det.context is only one when it has its shape.
     ? BoardCardBadges.renderContextWarmth(det.context_budget || (det.context && (typeof det.context.percent === "number" || det.context.tier) ? det.context : null), {
-      onHandoff: () => send("writeHandoff", { id: t.n }),
+      onCarryOn: mayCarryOn(t) ? () => openCarryOn(renderTasksById.get(t.id) || t) : undefined,
     })
     : null;
   const subagentsNode = typeof BoardCardBadges === "object" && BoardCardBadges.renderSubagents

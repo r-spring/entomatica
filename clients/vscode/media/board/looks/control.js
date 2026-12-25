@@ -345,9 +345,6 @@
       const q = (isRunning(t) && t.attention === "asked" ? (t.line || "Waiting for your answer") : t.flag === "limited" && t.line ? t.line : line.text) || "Needs your attention";
       const acts = cardActions(t, false);
       const quick = [...acts.main];
-      if (t.flag === "limited" && PROVIDER_NAMES[t.provider] && commandAtLeast("0.6.0") && signInCount(t.provider) > 1) {
-        quick.push(taskAction(t, "Switch account…", "switchSignIn", "Move this card to another logged-in account that still has usage headroom.", "b-sec"));
-      }
       quick.push(button("Inspect", (e) => { e.stopPropagation(); openCard(t.id); }, "Open this card to read its prompt, reply, git changes, and actions.", "b-ghost"));
       quick.push(moreButton(t));
       return el("div", { className: "cd-dec-row", data: { id: t.id, provider: key } },

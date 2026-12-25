@@ -1,0 +1,107 @@
+'use strict';
+// What a card offers in each state. Its ways to end a task are Finish, Mark done and Delete, and its
+// ways to carry one on are Resume and Carry on…: Robert cut ten and eight down to these (2026-12-24),
+// and every button of a card is listed here so that another one is added on purpose or not at all.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const source = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'card.js'), 'utf8').replace(/\r\n/g, '\n');
+const block = (start) => {
+  const at = source.indexOf('\n' + start);
+  assert.ok(at >= 0, start);
+  const rest = source.slice(at + 1);
+  return start.startsWith('function') ? rest.slice(0, rest.indexOf('\n}\n') + 3) : rest.slice(0, rest.indexOf('\n') + 1);
+};
+
+const made = (label, title, kind) => ({ label, title, kind, dataset: {} });
+function page(more = {}) {
+  const context = vm.createContext({
+    state: { trusted: true, limit: 3, occupied: 0, command: '0.27.0', finishing: {}, ...more.state },
+    changes: null, push: 'push', keeps: false, renderOwnSet: new Set(), renderTasksById: new Map(),
+    PROVIDER_NAMES: { claude: 'Claude', codex: 'Codex' }, FLAG_WORDS: {},
+    button: made,
+    taskAction: (t, label, type, title, kind) => { const b = made(label, title, kind); b.dataset.cardAction = type; return b; },
+    placeWords: () => 'this terminal', panelName: () => 'Claude’s panel', startHint: () => 'Start it', columnOf: (t) => t.group || t.state,
+    scheduling: () => true, scheduledNow: () => false, waiting: () => false, handing: () => true, finishing: () => true, stopsAnywhere: () => true, agyPanels: () => true,
+    boardControlVisible: () => true, codexPanelTask: () => false, grokPanelTask: () => false, agyLive: () => false,
+    detailOf: () => null, hasChecks: () => true, mayAllowDelegation: () => false, holdsDelegation: () => false, deliverable: (t) => t.isolated && t.state !== 'done',
+    cardStopButton: () => null, composeSubtask() {}, openTaskEditor() {}, openCarryOn() {}, BoardPr: { openCreate() {} },
+  });
+  vm.runInContext([
+    'const freeSlot = () => state.occupied < state.limit;',
+    'const changesOf = () => (changes ? { data: changes } : null);',
+    'const finishPush = () => push;',
+    'const pruneWorktreeOnFinish = () => !keeps;',
+    ...['const isRunning', 'const inSession', 'const showsSession', 'function landed', 'const mayCarryOn', 'function carryOnButton', 'function cardActions'].map(block),
+  ].join('\n'), context);
+  Object.assign(context, more.set);
+  return (t) => {
+    const acts = context.cardActions({ id: '1', n: 1, title: 'One', provider: 'claude', place: 'terminal', isolated: false, runs: 1, flag: '', attention: '', ticket: false, held: false, ...t }, true);
+    return { main: Array.from(acts.main, (b) => b.label), more: Array.from(acts.all, (b) => b.label), tip: (label) => [...acts.main, ...acts.all].find((b) => b.label === label).title };
+  };
+}
+
+test('a card in each state offers these buttons and no others', () => {
+  const card = page();
+  const common = ['Add subtask', 'Rename…'];
+  const own = ['Review diff', 'Create pull request…', 'Open folder in new window…', 'Copy folder path'];
+  const sync = ['Sync to main now…', 'Auto-sync to main…'];
+  const later = ['Schedule after reset', 'Start at a time…'];
+
+  // Never run: nothing to carry on, and nothing to finish.
+  assert.deepEqual(card({ state: 'queued', runs: 0 }).main, ['Start']);
+  assert.deepEqual(card({ state: 'queued', runs: 0 }).more, ['Run checks', ...later, 'Mark done…', 'Message…', ...common, 'Edit…', 'Delete…']);
+  // Queued again after a run, with its own worktree.
+  assert.deepEqual(card({ state: 'queued', isolated: true }).more,
+    ['Finish…', 'Run checks', ...later, 'Mark done…', 'Carry on…', 'Message…', ...common, ...own, 'View transcript', ...sync, 'Edit…', 'Delete…']);
+
+  assert.deepEqual(card({ state: 'running', held: true }).main, ['Focus']);
+  assert.deepEqual(card({ state: 'running', held: true }).more, ['Message…', 'Carry on…', ...common, 'View transcript']);
+  assert.deepEqual(card({ state: 'interrupted' }).main, ['Confirm it stopped…']);
+  assert.deepEqual(card({ state: 'interrupted' }).more, ['Carry on…', 'Message…', ...common, 'View transcript', 'Edit…', 'Delete…']);
+
+  assert.deepEqual(card({ state: 'review' }).main, ['Finish', 'Resume']);
+  assert.deepEqual(card({ state: 'review' }).more, ['Run checks', 'Mark done', 'Carry on…', 'Message…', ...common, 'View transcript', 'Edit…', 'Delete…']);
+  assert.deepEqual(card({ state: 'review', isolated: true }).main, ['Finish', 'Resume']);
+  assert.deepEqual(card({ state: 'review', isolated: true }).more,
+    ['Run checks', 'Mark done', 'Carry on…', 'Message…', ...common, ...own, 'View transcript', ...sync, 'Edit…', 'Delete…']);
+
+  assert.deepEqual(card({ state: 'failed', isolated: true }).main, ['Resume']);
+  assert.deepEqual(card({ state: 'failed', isolated: true }).more,
+    ['Finish…', 'Run checks', 'Mark done…', 'Carry on…', 'Message…', ...common, ...own, 'View transcript', ...sync, 'Edit…', 'Delete…']);
+  // Done: Resume first, then carry on. Its Finish is there only when its branch still is.
+  assert.deepEqual(card({ state: 'done' }).main, ['Resume']);
+  assert.deepEqual(card({ state: 'done' }).more, ['Run checks', 'Message…', ...common, 'View transcript', 'Edit…', 'Delete…']);
+  const left = page({ set: { changes: { has_branch: true, has_folder: true } } });
+  assert.deepEqual(left({ state: 'done', isolated: true }).more.slice(0, 2), ['Finish…', 'Run checks']);
+});
+
+test('an idle session in Review is finished from its card, a limit brings Carry on… forward, and a Finish under way says so', () => {
+  const card = page();
+  assert.deepEqual(card({ state: 'running', group: 'review', held: true, isolated: true }).main, ['Finish', 'Focus']);
+  assert.deepEqual(card({ state: 'review', flag: 'limited' }).main, ['Finish', 'Resume', 'Carry on…']);
+  assert.ok(!card({ state: 'review', flag: 'limited' }).more.includes('Carry on…'));
+  // A task waiting for its panel, one with no agent and one that has never run have no conversation to leave.
+  for (const t of [{ state: 'starting', ticket: true }, { state: 'review', provider: '' }, { state: 'failed', runs: 0 }]) {
+    assert.ok(![...card(t).main, ...card(t).more].includes('Carry on…'), JSON.stringify(t));
+  }
+  const busy = page({ state: { finishing: { 1: 'Running checks…' } } });
+  assert.deepEqual(busy({ state: 'review', isolated: true }).main, ['Finishing…', 'Resume']);
+});
+
+test('Resume is never dead: with no slot it queues, and Finish says what the board’s own settings make it do', () => {
+  const full = page({ state: { occupied: 3 } });
+  assert.match(full({ state: 'review' }).tip('Resume'), /^Put it back in Queued: all 3 slots are in use/);
+  assert.match(page()({ state: 'done', runs: 0 }).tip('Resume'), /It has not run yet/);
+  assert.match(page()({ state: 'review' }).tip('Resume'), /same conversation/);
+
+  const mine = { state: 'review', isolated: true };
+  assert.match(page()(mine).tip('Finish'), /checks pass, push, remove its folder and branch and mark it done\.$/);
+  assert.match(page({ set: { push: 'local', keeps: true } })(mine).tip('Finish'), /checks pass and mark it done\. Nothing is pushed\.$/);
+  assert.deepEqual(page({ set: { push: 'ask' } })(mine).main, ['Finish…', 'Resume']);
+  assert.match(page()({ state: 'review' }).tip('Finish'), /nothing is merged or pushed/);
+});

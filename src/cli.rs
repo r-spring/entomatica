@@ -1462,13 +1462,19 @@ fn pref_name(key: &str) -> Result<&str> {
     Ok(key)
 }
 
-const POLICY_PREFS: [&str; 6] = [
+// Settings a session may not change for the person: what the board lets sessions do, whether their
+// Finish pushes and clears the task's folder away, and which permissions New task starts on.
+const POLICY_PREFS: [&str; 10] = [
     "ui.auto_delegate",
     "ui.auto_delegate_limits",
     "ui.strict_models",
     "ui.check_timeout_secs",
     "ui.repeat_stop_after",
     "ui.bypass_guard",
+    "ui.finish-push",
+    "ui.prune-worktree-on-finish",
+    "ui.new-task",
+    "ui.carry-permission",
 ];
 
 fn parse_check_timeout(raw: Option<String>) -> Result<Option<u64>> {

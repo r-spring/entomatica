@@ -225,38 +225,38 @@ test('follow feed forwards horizon frames', (t) => {
   assert.deepEqual(s.posted[0], { type: 'horizon', horizon: { enabled: true, auto: false, through: 12 } });
 });
 
-test('Finish and Discard offer optional --pass/--miss verdicts only when Long Horizon is on', async (t) => {
-  const task = { id: 7, title: 'Sample task', state: 'review', isolated: true, place: 'terminal', provider: 'claude' };
-  const sOn = setup(t, { longHorizon: true, command: '0.20.0', tasks: [task] });
+test('Finish offers Pass and Miss, and Delete a Miss, only when Long Horizon is on', async (t) => {
+  const task = { id: 7, title: 'Sample task', state: 'failed', isolated: true, place: 'terminal', provider: 'claude' };
+  const onCli = (args, done) => setImmediate(() => done(null, args[0] === 'changes' ? JSON.stringify({ has_folder: true, has_branch: true, onto: 'main', ahead: 0, loose: [] }) : '{}', ''));
+  const sOn = setup(t, { longHorizon: true, command: '0.20.0', tasks: [task], onCli });
   const openedJobs = [];
   sOn.client.openJob = (_t, _what, args) => void openedJobs.push(args);
 
   sOn.answers.push('Finish \u00b7 Pass');
   await sOn.client.finishTask(7);
-  assert.deepEqual(sOn.asked[0].buttons, ['Finish \u00b7 Pass', 'Finish \u00b7 Miss', 'Finish', 'Finish and push']);
+  assert.deepEqual(sOn.asked[0].buttons, ['Finish \u00b7 Pass', 'Finish \u00b7 Miss', 'Finish, no push', 'Finish and push']);
   assert.deepEqual(openedJobs[0], ['finish', '7', '--pass']);
 
   sOn.answers.push('Finish \u00b7 Miss');
   await sOn.client.finishTask(7);
   assert.deepEqual(openedJobs[1], ['finish', '7', '--miss']);
 
-  sOn.answers.push('Discard \u00b7 Miss');
-  await sOn.client.discardTask(7);
-  assert.deepEqual(sOn.asked[2].buttons, ['Remove', 'Discard \u00b7 Miss']);
-  assert.deepEqual(sOn.calls[0], ['discard', '7', '--miss']);
+  sOn.answers.push('Delete with its folder and branch \u00b7 Miss');
+  await sOn.client.deleteTask(7);
+  assert.deepEqual(sOn.asked[2].buttons, ['Delete the task only', 'Delete with its folder and branch', 'Delete with its folder and branch \u00b7 Miss']);
+  assert.deepEqual(sOn.calls.filter(([verb]) => verb !== 'changes'), [['discard', '7', '--miss'], ['delete', '7']]);
 
-  const sOff = setup(t, { longHorizon: false, command: '0.20.0', tasks: [task] });
+  const sOff = setup(t, { longHorizon: false, command: '0.20.0', tasks: [task], onCli });
   sOff.client.openJob = () => {};
-  sOff.answers.push('Finish');
   await sOff.client.finishTask(7);
-  assert.deepEqual(sOff.asked[0].buttons, ['Finish', 'Finish and push']);
-  sOff.answers.push('Remove');
-  await sOff.client.discardTask(7);
-  assert.deepEqual(sOff.asked[1].buttons, ['Remove']);
-  assert.deepEqual(sOff.calls[0], ['discard', '7']);
+  assert.deepEqual(sOff.asked[0].buttons, ['Finish, no push', 'Finish and push']);
+  sOff.answers.push('Delete with its folder and branch');
+  await sOff.client.deleteTask(7);
+  assert.deepEqual(sOff.asked[1].buttons, ['Delete the task only', 'Delete with its folder and branch']);
+  assert.deepEqual(sOff.calls.filter(([verb]) => verb !== 'changes'), [['discard', '7'], ['delete', '7']]);
 });
 
-test('Merge verdicts, auto-enable on opt-in, insights, backfill, and greet horizon status', async (t) => {
+test('auto-enable on opt-in, insights, backfill, and greet horizon status', async (t) => {
   const task = { id: 9, title: 'Horizon task', state: 'review', isolated: true, place: 'panel', provider: 'antigravity' };
   const s = setup(t, {
     longHorizon: true,
@@ -288,12 +288,6 @@ test('Merge verdicts, auto-enable on opt-in, insights, backfill, and greet horiz
   const greeted = [];
   s.client.greet({ postMessage: (m) => greeted.push(m) });
   assert.ok(greeted.some((m) => m.type === 'horizon' && m.horizon && m.horizon.auto === true));
-
-  // Merge offers Pass / Miss when Long Horizon is on.
-  s.answers.push('Merge \u00b7 Pass');
-  await s.client.mergeTask(9);
-  assert.deepEqual(s.asked[0].buttons, ['Merge \u00b7 Pass', 'Merge \u00b7 Miss', 'Merge']);
-  assert.ok(s.calls.some((c) => c[0] === 'merge' && c[1] === '9' && c[2] === '--pass'));
 
   // Insights, backfill, and advise route cleanly to CLI.
   await s.client.handle({ type: 'longHorizonInsights', allProjects: true }, s.webview);

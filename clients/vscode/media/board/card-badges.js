@@ -1,17 +1,16 @@
 // Entomatica board page, card badges & compact card helpers:
 //   - F143: short session ID & formatted session label above card title
 //   - F13 / F211: compact sub-agent chips with tone-styled state pills & step counts
-//   - F204: context usage meter with normal/warm/hot cue, and click-only Handoff & switch
+//   - F204: context usage meter with normal/warm/hot cue, and Carry on… once it is getting full
 //   - F172: time-sliced activity intensity strip and child-lane status chips
 //   - F12: subtle live-streaming partial reply preview line
-//   - F120: pure canCloseLanded(task) predicate
 //   - F130: EXTRA_CARD_PART_DEFS metadata for additional card sections
 //
 // Adapted from Robert's own Entomatical board (the reference snapshot in this repository, imported
 // from r-spring/entomatical, branch development/entomatica, revision
 // 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 (GPLv3) by its LICENSE file):
 //   media/board/card.js       (session-label, subagentActivity, activityView,
-//                                                    ctx-warm/ctx-hot & Handoff & switch,
+//                                                    ctx-warm/ctx-hot & Carry on…,
 //                                                    replyView partial reply)
 //   media/board/card-parts.js (card-part definitions, landed close guards)
 //   media/board/ui.js         (sessionShort)
@@ -23,10 +22,9 @@
   'use strict';
 
   const SEP = ' \u00B7 ';
-  const HANDOFF_TOOLTIP = 'Context is getting full. Write a handoff doc and continue in a fresh session.';
+  const CARRY_ON_TOOLTIP = 'Its context is getting full. Go on in a new conversation, from its handoff doc or its last answer.';
   const PARTIAL_REPLY_TITLE = 'Partial reply; the turn has not completed.';
   const DEFAULT_PARTIAL_MAX_LENGTH = 600;
-  const ACTIVE_SESSION_STATES = new Set(['running', 'starting', 'interrupted']);
 
   // F130: Additional open-card part definitions extending CARD_PART_DEFS.
   const EXTRA_CARD_PART_DEFS = Object.freeze([
@@ -251,8 +249,8 @@
 
   /**
    * Renders `.cb-context-warmth` (F204): the context usage `%` meter + `normal`/`warm`/`hot` cue, plus an optional
-   * "Handoff & switch" button that emits `opts.onHandoff()` ONLY on click, ONLY when
-   * tier is `warm` or `hot` and `typeof opts.onHandoff === 'function'`.
+   * "Carry on…" button that calls `opts.onCarryOn()` ONLY on click, ONLY when
+   * tier is `warm` or `hot` and `typeof opts.onCarryOn === 'function'`.
    * Returns `null` when there is no context to show.
    */
   function renderContextWarmth(context, opts = {}) {
@@ -310,23 +308,17 @@
         title: cueTitle,
       }));
 
-      if ((tier === 'warm' || tier === 'hot') && typeof o.onHandoff === 'function') {
-        const pending = Boolean(o.pendingHandoff || context.pendingHandoff);
-        const btn = makeEl(doc, 'button', 'cb-cw-handoff', {
+      if ((tier === 'warm' || tier === 'hot') && typeof o.onCarryOn === 'function') {
+        const btn = makeEl(doc, 'button', 'cb-cw-carry', {
           type: 'button',
-          'data-action': 'handoff',
-          textContent: 'Handoff & switch',
-          title: HANDOFF_TOOLTIP,
+          'data-action': 'carry-on',
+          textContent: 'Carry on\u2026',
+          title: CARRY_ON_TOOLTIP,
         });
-        if (pending) {
-          btn.disabled = true;
-          btn.setAttribute('disabled', 'disabled');
-        }
-        const onHandoff = o.onHandoff;
+        const onCarryOn = o.onCarryOn;
         btn.addEventListener('click', (e) => {
           if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
-          if (btn.disabled) return;
-          onHandoff();
+          onCarryOn();
         });
         ctxRow.appendChild(btn);
       }
@@ -544,23 +536,6 @@
     return line;
   }
 
-  // ---- F120: Close (work landed) pure predicate ----------------------------------------------
-
-  /**
-   * Returns `true` only for an isolated worktree task (`task.isolated === true`) whose state is
-   * `'review'` and whose session is neither held nor running/starting/interrupted.
-   */
-  function canCloseLanded(task) {
-    if (!task || typeof task !== 'object') return false;
-    if (task.isolated !== true) return false;
-    if (task.state !== 'review') return false;
-    if (task.held) return false;
-    if (ACTIVE_SESSION_STATES.has(task.state)) return false;
-    if (typeof task.sessionState === 'string' && ACTIVE_SESSION_STATES.has(task.sessionState)) return false;
-    if (task.session && typeof task.session === 'object' && ACTIVE_SESSION_STATES.has(task.session.state)) return false;
-    return true;
-  }
-
   const api = {
     EXTRA_CARD_PART_DEFS,
     shortSessionId,
@@ -570,7 +545,6 @@
     renderContextWarmth,
     renderActivityStrip,
     renderPartialReply,
-    canCloseLanded,
   };
 
   if (typeof module === 'object' && module.exports) module.exports = api;

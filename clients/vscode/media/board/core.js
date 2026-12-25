@@ -132,7 +132,7 @@ const NOT_BUILT = new Set(["planFirst", "contextLinks", "metaLord"]);
 // Everyday hides the specialist controls and Full shows every one built (the idea of F223 in the
 // original app's list; written here for this board). The shared look keeps the choice as `preset`;
 // with none it is Full. A control the shared look names on or off keeps that under either.
-const EVERYDAY_HIDES = new Set(["loadHandoff", "previousTask", "handoffContinue", "promptManage", "timeline"]);
+const EVERYDAY_HIDES = new Set(["loadHandoff", "previousTask", "promptManage", "timeline"]);
 const boardPreset = () => (state.look?.preset === "everyday" ? "everyday" : "full");
 function boardControlVisible(feature) {
   if (NOT_BUILT.has(feature)) return false;

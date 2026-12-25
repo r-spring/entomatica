@@ -34,7 +34,7 @@ const grokPanel = require('./grok-panel.js');
 const { keepRelay, relayIn } = require('./codex-relay.js');
 // Obsidian context, Asana context/refresh, GitHub issues, and encrypted vault upload helpers.
 const { createIntegrations } = require('./integrations.js');
-// F145 / F128 / F120: Output channel timings, Settings menu (incl. Speech), Close landed modal.
+// F145 / F128: Output channel timings, Settings menu (incl. Speech).
 const timings = require('./timings.js');
 
 const VIEW = 'entomatica.board';
@@ -315,6 +315,11 @@ const DELEGATING = '0.17.0';
 // chosen settings and the exact verbose error log as its one-attempt prompt.
 const FINISH_VERBOSE = '0.26.0';
 const FINISH_STOP_WAIT = 15000;
+// What Finish does about the remote for a task in Review (ui.finish-push): it pushes, it pushes
+// nothing, or it asks each time.
+const FINISH_PUSH = ['push', 'local', 'ask'];
+// The most uncommitted files `changes` lists for a task.
+const MOST_LOOSE = 500;
 const FINISH_LOG_TAIL = 6000;
 const PR_CLI = '0.21.0';
 const WAVE5_CLI = '0.22.0';
@@ -976,26 +981,6 @@ function tabColumn(groups, place, automatic = false) {
   return (mostTabs(free, (g) => g.tabs.length) || free[0]).viewColumn;
 }
 
-// Whether a sign-in is at a limit now, as the board page says it (signInLimit in
-// media/board/accounts.js): an allowance used up with its reset still ahead, or a stop at a limit
-// seen in the last seven days after its last reading that showed room.
-function signInLimited(row, limits, now = Date.now()) {
-  const ms = (s) => (typeof s === 'number' && Number.isFinite(s) && s > 0 ? s * 1000 : 0);
-  const wide = (Array.isArray(row.windows) ? row.windows : []).filter((w) => w && typeof w.used === 'number' && !(row.provider === 'claude' && typeof w.of === 'string' && w.of.trim()));
-  if (wide.some((w) => w.used >= 100 && (!ms(w.resets) || ms(w.resets) > now))) return true;
-  const room = ms(row.at) && wide.length && wide.every((w) => w.used < 100) ? ms(row.at) : 0;
-  return (Array.isArray(limits) ? limits : []).some((l) => l && l.provider === row.provider && l.dir === row.dir && ms(l.at) > Math.max(room, now - 7 * 86400000));
-}
-
-// What is left of a sign-in's tightest allowance, "36% left", as New task says it (signInLeft in
-// media/board/accounts.js). Empty when nothing was read, or every reading is past its reset.
-function signInLeft(row, now = Date.now()) {
-  const used = (Array.isArray(row.windows) ? row.windows : [])
-    .filter((w) => w && typeof w.used === 'number' && Number.isFinite(w.used) && !(typeof w.resets === 'number' && w.resets > 0 && w.resets * 1000 <= now))
-    .map((w) => Math.round(Math.max(0, Math.min(100, w.used))));
-  return used.length ? `${Math.max(0, 100 - Math.max(...used))}% left` : '';
-}
-
 // A newer copy of this sidebar installed beside the one this window runs: the sibling folders of its
 // own folder with the same id, as VS Code names them (id-version, with a platform after it on some).
 // Adapted from the original app's newerInstalledVersion (src/extension.ts,
@@ -1497,7 +1482,7 @@ class Client {
       [...this.owners.values()].some((o) => o.kind === 'grok')
         ? 'A task this window opened in Grok\u2019s panel ends its attempt: Review if no turn was running, Failed if one was cut off. Resume on its card carries the conversation on.'
         : '',
-      waiting ? `${waiting === 1 ? 'A task waiting' : `${waiting} tasks waiting`} to move on from a usage limit ${waiting === 1 ? 'is' : 'are'} not moved: use Move to next sign-in on ${waiting === 1 ? 'its card' : 'their cards'} after.` : '',
+      waiting ? `${waiting === 1 ? 'A task waiting' : `${waiting} tasks waiting`} to move on from a usage limit ${waiting === 1 ? 'is' : 'are'} not moved: use Carry on\u2026 on ${waiting === 1 ? 'its card' : 'their cards'} after.` : '',
       this.jobs.size ? 'A Finish or a run of checks keeps running in its terminal, but this window does not say how it ended.' : '',
       this.signIns.size ? 'A sign-in or sign-out still open in a terminal is not read again when it closes: choose Refresh in Accounts after.' : '',
     ].filter(Boolean);
@@ -2890,10 +2875,9 @@ class Client {
     if (answer === yes) await this.run(['resolve', String(id)]);
   }
 
-  // Mark done. From Review it is the card's main button and runs at once, as it always has. From
-  // Queued or Failed (0.14.0) it is in the menu and asks first, saying that only the status changes
-  // and, for a worktree task, that its folder and branch stay and what would deal with them. A task
-  // in a session is never marked done from here.
+  // Mark done changes the status and nothing else. From Review it runs at once. From Queued or
+  // Failed (0.14.0) it asks first and, for a worktree task, says that its folder and branch stay and
+  // what would deal with them. A task in a session is never marked done from here.
   async markDone(id) {
     const task = this.task(id);
     if (!task || !this.awake()) return;
@@ -2902,98 +2886,117 @@ class Client {
     const yes = 'Mark done';
     const detail = [
       task.state === 'queued' ? 'It leaves Queued and does not start.' : 'It stays as it ended and is not run again.',
-      'Only its status changes, to Done. Nothing is committed, merged, deleted or published. Reopen brings it back.',
+      'Only its status changes, to Done. Nothing is committed, merged, deleted or published. Resume brings it back.',
       task.isolated
-        ? `Its folder .entomatica/worktrees/${id} and its branch entomatica/${id} stay as they are. Finish\u2026 brings their work into the project; Discard worktree\u2026 discards them.`
+        ? `Its folder .entomatica/worktrees/${id} and its branch entomatica/${id} stay as they are. Finish\u2026 brings their work into the project; Delete\u2026 can remove them.`
         : '',
     ].filter(Boolean);
     const answer = await vscode.window.showWarningMessage(`Mark task #${id} ${short(task.title)} done?`, { modal: true, detail: detail.join('\n\n') }, yes);
     if (answer === yes) await this.run(['done', String(id)]);
   }
 
-  // The three that cannot be taken back. Each asks first, in a dialog the page cannot answer.
-  async confirmed(id, question, detail, yes, args) {
+  // Delete, the one way a task leaves the board, with its work or without. For a task with its own
+  // worktree the command first says what its folder and branch hold. They can stay, go when nothing
+  // would be lost, or be thrown away, each behind a button of its own in a dialog the page cannot
+  // answer. The folder goes before the task, since `discard` needs the task; when it cannot go, the
+  // command's words are shown and the task stays.
+  async deleteTask(id) {
     const task = this.task(id);
     if (!task || !this.awake()) return;
-    const answer = await vscode.window.showWarningMessage(`${question} #${id} ${short(task.title)}?`, { modal: true, detail }, yes);
-    if (answer === yes) await this.run(args, true);
-  }
-
-  async mergeTask(id) {
-    const task = this.task(id);
-    if (!task || !this.awake()) return;
-    const detail = 'Its branch is merged into the branch the project folder has checked out. Nothing is pushed, and the task\u2019s folder and branch stay.';
-    if (!this.horizonOn()) {
-      return this.confirmed(id, 'Merge the work of task', detail, 'Merge', ['merge', String(id)]);
+    const question = `Delete task #${id} ${short(task.title)}?`;
+    const found = task.isolated && this.newer() ? await this.readObject(['changes', String(id), '--json'], true) : undefined;
+    if (!found || (found.has_folder !== true && found.has_branch !== true)) {
+      const yes = 'Delete';
+      const detail = 'It is taken off the board with its history.' + (task.isolated && !found ? ' What its folder and branch hold could not be read, so they are left as they are.' : '');
+      const answer = await vscode.window.showWarningMessage(question, { modal: true, detail }, yes);
+      if (answer === yes) await this.run(['delete', String(id)], true);
+      return;
     }
-    const answer = await vscode.window.showWarningMessage(
-      `Merge the work of task #${id} ${short(task.title)}?`,
-      { modal: true, detail },
-      'Merge \u00b7 Pass',
-      'Merge \u00b7 Miss',
-      'Merge',
-    );
-    if (answer === 'Merge \u00b7 Pass') await this.run(['merge', String(id), '--pass'], true);
-    else if (answer === 'Merge \u00b7 Miss') await this.run(['merge', String(id), '--miss'], true);
-    else if (answer === 'Merge') await this.run(['merge', String(id)], true);
-  }
-
-  async discardTask(id, verdict) {
-    const task = this.task(id);
-    if (!task || !this.awake()) return;
-    const detail = 'Its folder and its branch are removed. Git refuses if that would lose work that is not committed or not merged, and nothing here overrides it.';
-    if (verdict === 'pass' || verdict === 'miss') {
-      return this.confirmed(id, 'Remove the worktree of task', detail, verdict === 'miss' ? 'Discard \u00b7 Miss' : 'Remove', ['discard', String(id), '--' + verdict]);
+    // The command counts commits against the branch the project folder is on. With none, it cannot.
+    const onto = typeof found.onto === 'string' ? found.onto : '';
+    const commits = Number.isInteger(found.ahead) ? found.ahead : 0;
+    const files = Array.isArray(found.loose) ? found.loose.length : 0;
+    const lost = [
+      commits ? `${commits} commit${commits === 1 ? '' : 's'}` : '',
+      files ? `${files >= MOST_LOOSE ? MOST_LOOSE + ' or more' : files} uncommitted file${files === 1 ? '' : 's'}` : '',
+    ].filter(Boolean).join(' and ');
+    const only = 'Delete the task only';
+    const all = lost ? 'Throw its work away too' : 'Delete with its folder and branch';
+    const miss = `${all} \u00b7 Miss`;
+    const detail = [
+      `${only}: its folder .entomatica/worktrees/${id} and its branch entomatica/${id} stay as they are.`,
+      !onto
+        ? 'The project folder is on no branch, so what they hold that is nowhere else cannot be said. Only the task can be deleted from here.'
+        : lost
+          ? `${all}: ${lost} that ${onto} does not have will be lost for good. Files Git ignores in that folder go too.`
+          : `${all}: ${onto} already has everything in them. Files Git ignores in that folder go too.`,
+    ].join('\n\n');
+    const buttons = [only, ...(onto ? [all, ...(this.horizonOn() ? [miss] : [])] : [])];
+    const answer = await vscode.window.showWarningMessage(question, { modal: true, detail }, ...buttons);
+    if (!buttons.includes(answer)) return;
+    if (answer !== only) {
+      const args = ['discard', String(id), ...(lost ? ['--force'] : []), ...(answer === miss ? ['--miss'] : [])];
+      if (!(await this.run(args))) return;
     }
-    if (!this.horizonOn()) {
-      return this.confirmed(id, 'Remove the worktree of task', detail, 'Remove', ['discard', String(id)]);
+    await this.run(['delete', String(id)], true);
+  }
+
+  // What Finish does about the remote for a task in Review, and whether it keeps the task's folder
+  // and branch: this board's own settings, which the command reads too.
+  finishPush() {
+    let kept;
+    try {
+      kept = JSON.parse(this.prefs['ui.finish-push']);
+    } catch {
+      kept = undefined;
     }
-    const answer = await vscode.window.showWarningMessage(
-      `Remove the worktree of task #${id} ${short(task.title)}?`,
-      { modal: true, detail },
-      'Remove',
-      'Discard \u00b7 Miss',
-    );
-    if (answer === 'Remove') await this.run(['discard', String(id)], true);
-    else if (answer === 'Discard \u00b7 Miss') await this.run(['discard', String(id), '--miss'], true);
+    return FINISH_PUSH.includes(kept) ? kept : 'push';
   }
 
-  deleteTask(id) {
-    return this.confirmed(id, 'Delete task', 'It is taken off the board with its history. Its branch and folder, if it has any, are left alone.', 'Delete', ['delete', String(id)]);
+  keepsWorktrees() {
+    return /^\s*(false|0|off)\s*$/i.test(String(this.prefs['ui.prune-worktree-on-finish']));
   }
 
-  // Finish asks first, like the others, and then runs in a terminal the person can watch: it can
-  // take minutes, and one ended between its merge and its clean-up would leave the work half done.
-  // Pushing is a second, separate answer, and is never the default.
+  // Finish. For a task in Review one click does it all, an idle session still open included, and it
+  // pushes or not by the board's own setting. When that setting is to ask, and for a task outside
+  // Review, it asks first: pushing is then a separate answer, and never the default. Before 0.26.0 it
+  // runs in a terminal the person can watch: it can take minutes, and one ended between its merge and
+  // its clean-up would leave the work half done.
   async finishTask(id, opts = {}) {
     const task = this.task(id);
     if (!task || !this.awake()) return;
     if (!this.newer()) return this.tooOld('Finish');
+    if (this.finishingIds.has(id)) return this.showFinishOutput();
+    const review = laneOf(task) === 'review';
+    const wanted = this.finishPush();
+    if (review && (wanted !== 'ask' || !task.isolated)) return this.finishReview(id, { push: wanted === 'push', verdict: opts.verdict });
     if (!task.isolated) {
       vscode.window.showInformationMessage(`Entomatica: task #${id} works in the project folder. Only a task with its own worktree can be finished.`);
       return;
     }
-    if (IN_SESSION.includes(task.state)) {
+    if (!review && IN_SESSION.includes(task.state)) {
       vscode.window.showInformationMessage(`Entomatica: task #${id} is in a session. Finish it once the session has ended.`);
       return;
     }
+    const streams = review || atLeast(this.command, FINISH_VERBOSE);
     const kept = this.details.get(id);
     const checks = kept && Array.isArray(kept.checks) ? kept.checks.length : 0;
-    const yes = 'Finish';
+    const yes = 'Finish, no push';
     const push = 'Finish and push';
     const passBtn = 'Finish \u00b7 Pass';
     const missBtn = 'Finish \u00b7 Miss';
     const detail = [
-      'In a terminal you can watch, it:',
+      ...(IN_SESSION.includes(task.state) ? ['Its session is ended and its panel closed first.', ''] : []),
+      streams ? 'What it says is in the output channel Entomatica: Finish. It:' : 'In a terminal you can watch, it:',
       '\u2022 commits what is not committed in the task\u2019s folder',
       '\u2022 merges the project\u2019s branch into the task\u2019s branch, in the task\u2019s folder',
       checks ? `\u2022 runs its ${checks === 1 ? 'check' : checks + ' checks'}` : '\u2022 runs its checks, if it has any',
       '\u2022 moves the project\u2019s branch up to the task\u2019s work',
-      '\u2022 removes the task\u2019s folder and branch, and marks it done',
+      this.keepsWorktrees() ? '\u2022 marks it done, and keeps the task\u2019s folder and branch' : '\u2022 removes the task\u2019s folder and branch, and marks it done',
       '',
       'A file that looks like a secret, a conflict or a failed check stops it before the project folder is touched.',
       '',
-      'Finish pushes nothing.',
+      `${yes} pushes nothing.`,
       '',
       'Finish and push first fetches the branch the project\u2019s branch follows and merges it in too, so the project folder also receives what others pushed. It then pushes the project\u2019s branch: every commit on it that the remote lacks goes, not only this task\u2019s.',
     ];
@@ -3002,7 +3005,7 @@ class Client {
     if (!buttons.includes(answer)) return;
     const verdict = answer === passBtn ? 'pass' : answer === missBtn ? 'miss'
       : (opts.verdict === 'pass' || opts.verdict === 'miss' ? opts.verdict : undefined);
-    if (atLeast(this.command, FINISH_VERBOSE)) {
+    if (streams) {
       await this.finishReview(id, { push: answer === push, verdict });
       return;
     }
@@ -3145,7 +3148,7 @@ class Client {
     }
   }
 
-  // Record and announce a failed Finish from the Review button with verbose output and a Fix button.
+  // Record and announce a failed Finish, with what it said and a button to have it fixed.
   finishReviewFailed(id, task, errText, fullLog, stage = '', pushed = true) {
     const out = this.finishOutput();
     out.appendLine(`[${new Date().toISOString()}] FAILED #${id} (${stage || 'finish'}): ${errText}`);
@@ -3155,7 +3158,7 @@ class Client {
     this.finishLogs.set(id, entry);
     this.post({ type: 'finishLog', id, log: entry });
     const name = `#${id}` + (task ? ' ' + short(task.title) : '');
-    const localBtn = 'Finish Locally';
+    const localBtn = 'Finish, no push';
     const showBtn = 'Show Output';
     const fixBtn = 'Fix Error\u2026';
     const buttons = canFinishLocal ? [localBtn, showBtn, fixBtn] : [showBtn, fixBtn];
@@ -3166,12 +3169,12 @@ class Client {
       else if (answer === showBtn) this.showFinishOutput();
       else if (answer === fixBtn) {
         await this.reveal(id);
-        this.post({ type: 'openFinishFix', id });
+        this.post({ type: 'openCarryOn', id, from: 'finish' });
       }
     }, () => {});
   }
 
-  // Finish from the Review column (or modern Finish… modal): serialize repo mutations across cards,
+  // Finish itself: serialize repo mutations across cards,
   // stop card -> close panel & kill helper processes -> repository actions (commit -> merge -> check
   // -> fast-forward -> optional push -> cleanup -> mark done) with live card status and verbose
   // streaming output in the Entomatica: Finish output channel.
@@ -3273,6 +3276,12 @@ class Client {
         const args = ['--project', root, 'finish', String(id)];
         if (push) args.push('--push');
         if (verdict) args.push('--' + verdict);
+        // Work the project's branch already has needs no checks again: with nothing to push either,
+        // Finish only clears the folder away and marks the task done.
+        if (!push && (await this.landed(id))) {
+          log('its work is already in the project\u2019s branch: its checks are not run again');
+          args.push('--skip-checks');
+        }
         args.push('--stop');
         if (atLeast(this.command, FINISH_VERBOSE)) args.push('--verbose', '--kill-helpers');
         log(`$ ${cli} ${args.join(' ')}`);
@@ -3314,70 +3323,11 @@ class Client {
     return next;
   }
 
-  // Launch a fresh panel or terminal session on the task's worktree to diagnose and fix a Finish error,
-  // either keeping the card's own provider/model/settings or using the user's dropdown selections.
-  async fixFinishError(id, choice) {
-    const task = this.task(id);
-    if (!task || !this.awake()) return;
-    if (IN_SESSION.includes(task.state)) {
-      vscode.window.showInformationMessage(`Entomatica: task #${id} is still running. Stop it before starting a fix session.`);
-      return;
-    }
-    const mode = choice && choice.mode === 'custom' ? 'custom' : 'same';
-    const provider = mode === 'custom' && PROVIDERS[choice.provider] ? choice.provider : task.provider;
-    if (!provider || !PROVIDERS[provider]) {
-      vscode.window.showWarningMessage(`Entomatica: choose a provider (Claude, Codex, Grok, or Antigravity) to start a fix session for #${id}.`);
-      return;
-    }
-    const canPanel = provider === 'claude'
-      || (provider === 'antigravity' && atLeast(this.command, PANELING))
-      || (provider === 'codex' && atLeast(this.command, CODEX_PANELING))
-      || (provider === 'grok' && atLeast(this.command, GROK_PANELING));
-    let place = PLACES.includes(choice && choice.place) ? choice.place : (task.place || 'terminal');
-    if (place === 'panel' && !canPanel) place = 'terminal';
-
-    const model = mode === 'custom' ? (typeof choice.model === 'string' ? choice.model.trim() : '') : (task.model || '');
-    const effort = mode === 'custom' ? (typeof choice.effort === 'string' ? choice.effort.trim() : '') : (task.effort || '');
-    const permission = mode === 'custom' ? (PERMISSIONS.includes(choice.permission) ? choice.permission : '') : (task.permission || '');
-    const account = mode === 'custom' ? (ACCOUNT_NAME.test(String(choice.account || '')) ? String(choice.account) : '') : (task.account || '');
-
-    const kept = this.details.get(id);
-    const finishFact = kept && kept.finish && typeof kept.finish === 'object' ? kept.finish : undefined;
-    const savedLog = this.finishLogs.get(id);
-    const errText = (finishFact && typeof finishFact.text === 'string' && finishFact.text.trim()) || (savedLog && savedLog.error) || 'Finish stopped with an error.';
-    const verboseText = (savedLog && savedLog.text) || '';
-    const prompt = finishFixPromptText(task, errText, verboseText);
-
-    if (atLeast(this.command, FINISH_VERBOSE)) {
-      const ok = await this.withFile('fix-prompt', prompt, async (file) => {
-        const args = ['continue', String(id), '--no-handoff', '--prompt-file', file, '--provider', provider, '--place', place];
-        if (mode === 'custom') {
-          args.push('--model', model, '--effort', effort, '--permission', permission, '--account', account);
-        }
-        return this.run(args, true);
-      });
-      if (!ok) return;
-    } else {
-      const changes = [];
-      if (provider !== task.provider) changes.push('--provider', provider);
-      if (place !== task.place) changes.push('--place', place);
-      if (mode === 'custom') {
-        if (model !== (task.model || '')) changes.push('--model', model);
-        if (effort !== (task.effort || '')) changes.push('--effort', effort);
-        if (permission !== (task.permission || '')) changes.push('--permission', permission);
-        if (account !== (task.account || '')) changes.push('--account', account);
-      }
-      if (changes.length && !(await this.run(['edit', String(id), ...changes]))) return;
-      if (!(await this.run(['requeue', String(id), '--fresh']))) return;
-      await this.withFile('fix-prompt', prompt, (file) => this.run(['send', String(id), '--text-file', file], true));
-    }
-
-    await this.changed();
-    await this.until(() => {
-      const cur = this.task(id);
-      return cur && cur.state === 'queued';
-    }, 5000);
-    await this.start(id);
+  // Whether the project's branch already has everything a worktree task did, by the command's own
+  // count, with its folder and branch still there.
+  async landed(id) {
+    const c = await this.readObject(['changes', String(id), '--json'], true);
+    return !!c && c.has_folder === true && c.has_branch === true && typeof c.onto === 'string' && c.ahead === 0 && Array.isArray(c.loose) && !c.loose.length;
   }
 
   // The task's checks, run where its work is, in a terminal the person can watch.
@@ -3441,18 +3391,50 @@ class Client {
   // GNU GPL v3). Changed: each is made of the command's own verbs (requeue and start, edit --title,
   // send), and Fix it sends the words the command kept of the failed checks, never the page's.
 
-  // A task whose session ended carries on in the same conversation right away: requeue (if needed),
-  // then Start immediately. Works from Review, Failed, Done, or an unclaimed waiting ticket.
+  // Resume, the way on that keeps the conversation: the task goes back to Queued and starts at once,
+  // from Review, Failed or Done, or from a ticket nobody took. It only goes back to Queued, and says
+  // why, when it has never run, no slot is free, the board is not trusted here or it waits for
+  // another task. Stopped at a usage limit (0.16.0), it goes on now or once the limit resets, as the
+  // person says.
   async resumeTask(id) {
     const task = this.task(id);
-    if (!task || !task.provider || !this.awake()) return;
+    if (!task || !this.awake()) return;
     if (task.state === 'starting' && task.ticket) {
       await this.start(id);
       return;
     }
     if (!['review', 'failed', 'done'].includes(task.state)) return;
+    const name = `#${id} ${short(task.title)}`;
+    const ran = Number.isInteger(task.attempt) && task.attempt >= 1;
+    let wait = false;
+    if (ran && task.provider && task.flag === 'limited' && atLeast(this.command, SCHEDULING)) {
+      const now = 'Resume now';
+      const later = 'Wait for the reset';
+      const answer = await vscode.window.showWarningMessage(
+        `Resume ${name}?`,
+        { modal: true, detail: `It stopped at a usage limit. Either way it goes on with the same conversation.\n\n${later} starts it by itself once its sign-in\u2019s limit resets, while an editor window has this board open.` },
+        now,
+        later,
+      );
+      if (answer !== now && answer !== later) return;
+      wait = answer === later;
+    }
+    const why = ran ? this.startHeld(task) : 'It has not run yet.';
     if (!(await this.run(['requeue', String(id)]))) return;
+    if (wait) return this.run(['schedule', String(id), '--after-reset'], true);
+    if (why) {
+      vscode.window.showInformationMessage(`Entomatica: ${name} is in Queued. ${why}`);
+      return;
+    }
     await this.start(id, false, { freshTicket: true });
+  }
+
+  // Why a task that goes back to Queued cannot start now, or nothing.
+  startHeld(task) {
+    if (task.provider && !this.trusted) return 'This board is not trusted on this computer yet: run  entomatica trust  in this folder.';
+    if (task.ready === false) return 'It waits for another task to be done.';
+    if (this.board && this.board.occupied >= this.board.limit) return this.board.limit === 1 ? 'The one slot is in use.' : `All ${this.board.limit} slots are in use.`;
+    return '';
   }
 
   // With 0.14.0 a running task takes a new title too (edit ID --title, and nothing else). A Claude
@@ -3957,33 +3939,110 @@ class Client {
     await this.run(['handoff', String(id)], true);
   }
 
-  // Queue a task to carry on in a new conversation. It starts nothing: the person presses Start.
-  async continueTask(id) {
+  // Carry on…, the way on that starts a new conversation: for a task that has run, on the agent,
+  // sign-in, model and settings its form names. It starts from its handoff doc, its last answer, its
+  // prompt as first given, or the error its last Finish gave (Fix error…). A task whose session has
+  // ended is queued so and started, since the form's button is the yes. One whose session still runs
+  // is asked about first, in a dialog the page cannot answer, and goes on once that session has ended
+  // (moveOn). When the person left the sign-in the command itself would pick, `continue --next` goes
+  // out, so that the command keeps where the limit was met.
+  async carryOnTask(id, message) {
     const task = this.task(id);
     if (!task || !this.awake()) return;
-    if (!this.handing()) return this.tooOld('Continue', HANDING);
+    if (!this.handing()) return this.tooOld('Carry on', HANDING);
+    const name = `#${id} ${short(task.title)}`;
+    const choice = message.choice && typeof message.choice === 'object' ? message.choice : {};
+    const start = ['answer', 'prompt', 'finish'].includes(choice.from) ? choice.from : 'handoff';
+    const live = IN_SESSION.includes(task.state);
     const ran = Number.isInteger(task.attempt) && task.attempt >= 1;
-    if (!ran || !(['review', 'failed'].includes(task.state) || task.state === 'queued')) {
-      vscode.window.showInformationMessage(`Entomatica: task #${id} can carry on in a new conversation once it has run and is in Review, has failed or is queued again.`);
+    // A finished task whose Finish stopped is opened again to have that fixed. Any other one is resumed.
+    if (!ran || task.ticket || (task.state === 'done' && start !== 'finish')) {
+      vscode.window.showInformationMessage(`Entomatica: ${name} can carry on in a new conversation once it has run, and before it is done.`);
       return;
     }
-    const kept = this.details.get(id);
-    const known = !!kept;
-    const doc = kept && typeof kept.handoff === 'string' && kept.handoff ? path.basename(kept.handoff) : '';
-    const from = doc ? `given the handoff doc ${doc}` : known ? 'from its last answer' : 'given the handoff doc its session wrote, else its last answer';
-    const here = typeof task.account === 'string' ? task.account : '';
-    const items = [{ label: 'In a new conversation', description: `${here ? 'On ' + here : 'On its own sign-in'}, ${from}`, args: [] }];
-    for (const account of this.accounts) {
-      if (!account || account.provider !== task.provider || typeof account.name !== 'string' || !account.name || account.name === here) continue;
-      items.push({ label: `In a new conversation on ${account.name}`, description: `Another sign-in for ${providerName(task)}, ${from}`, args: ['--account', account.name] });
+    // The task may have moved on while the form was open.
+    if (message.attempt !== task.attempt || message.state !== task.state) {
+      vscode.window.showWarningMessage(`Entomatica: ${name} changed while you chose, so it was not carried on. Open Carry on\u2026 again.`);
+      return;
     }
-    if (doc || !known) items.push({ label: 'Without a handoff doc', description: `${here ? 'On ' + here : 'On its own sign-in'}, from its last answer`, args: ['--no-handoff'] });
-    const pick = await vscode.window.showQuickPick(items, {
-      title: `Continue #${id} ${short(task.title)}`,
-      placeHolder: 'It is queued to carry on in a new conversation. Nothing starts until you press Start.',
-    });
-    if (!pick) return;
-    await this.run(['continue', String(id), ...pick.args], true);
+    const provider = Object.hasOwn(PROVIDERS, choice.provider) ? choice.provider : task.provider;
+    if (!Object.hasOwn(PROVIDERS, provider)) {
+      vscode.window.showWarningMessage(`Entomatica: choose an agent to carry ${name} on with.`);
+      return;
+    }
+    const text = (value) => (typeof value === 'string' ? value.trim() : '');
+    let place = PLACES.includes(choice.place) ? choice.place : task.place || 'terminal';
+    if (place === 'panel' && !this.takesPanel(provider)) place = 'terminal';
+    const wanted = {
+      model: text(choice.model),
+      effort: text(choice.effort),
+      permission: PERMISSIONS.includes(choice.permission) ? choice.permission : '',
+      place,
+      // Codex's panel has this window's one sign-in, so a task in it keeps none of its own.
+      account: !(provider === 'codex' && place === 'panel') && ACCOUNT_NAME.test(text(choice.account)) ? text(choice.account) : '',
+    };
+    const prompt = start === 'prompt' ? text(task.prompt) : start === 'finish' ? this.finishErrorPrompt(task) : undefined;
+    if (prompt === '') {
+      vscode.window.showInformationMessage(`Entomatica: ${name} has no prompt to start from. Choose its last answer.`);
+      return;
+    }
+    // Another agent takes nothing over from this one, so each setting is said.
+    const other = provider !== task.provider;
+    const next = choice.next === true && !other && this.signing() ? await this.nextFor(id, task.attempt) : undefined;
+    if (choice.next === true && !other && (!next || !next.next)) {
+      if (next) vscode.window.showWarningMessage(`Entomatica: no other ${PROVIDERS[provider]} sign-in can take ${name} now. Open Carry on\u2026 again.`);
+      return;
+    }
+    const args = start === 'handoff' ? [] : ['--no-handoff'];
+    if (next) args.push('--next');
+    else if (other) args.push('--provider', provider, '--account', wanted.account);
+    else if (wanted.account !== (task.account || '')) args.push('--account', wanted.account);
+    for (const key of ['model', 'effort', 'permission', 'place']) {
+      if (key === 'place' ? wanted.place !== (task.place || 'terminal') : other || wanted[key] !== (task[key] || '')) args.push('--' + key, wanted[key]);
+    }
+    if ((prompt !== undefined || args.includes('--permission') || args.includes('--place')) && !atLeast(this.command, FINISH_VERBOSE)) {
+      return this.tooOld('Carrying on that way', FINISH_VERBOSE);
+    }
+    const called = next ? next.next.called
+      : other ? PROVIDERS[provider] + (wanted.account ? ` (${wanted.account})` : '')
+        : args.includes('--account') ? wanted.account || `${PROVIDERS[provider]}\u2019s own sign-in` : '';
+    const plan = { attempt: task.attempt, provider, place, next: { account: next ? next.next.account : wanted.account, called }, chosen: !next, args, prompt };
+    if (!live) {
+      if (task.state === 'done' && !(await this.run(['requeue', String(id)]))) return;
+      return this.finishMove(id, plan);
+    }
+    const yes = 'End it and carry on';
+    const answer = await vscode.window.showWarningMessage(
+      `Carry ${name} on in a new conversation${called ? ` on ${called}` : ''}?`,
+      { modal: true, detail: `Its session is ended first. The new conversation starts from ${{ handoff: 'its handoff doc, or its last answer when it has none', answer: 'its last answer', prompt: 'its prompt, as if it had never run', finish: 'the error its last Finish gave' }[start]}.` },
+      yes,
+    );
+    if (answer === yes) await this.moveOn(id, plan);
+  }
+
+  // The prompt of a session that is to fix what stopped a task's last Finish: the command's own
+  // words, and the end of what Finish said in this window.
+  finishErrorPrompt(task) {
+    const kept = this.details.get(task.id);
+    const fact = kept && kept.finish && typeof kept.finish === 'object' ? kept.finish : undefined;
+    const log = this.finishLogs.get(task.id);
+    const said = (fact && typeof fact.text === 'string' && fact.text.trim()) || (log && log.error) || 'Finish stopped with an error.';
+    return finishFixPromptText(task, said, (log && log.text) || '');
+  }
+
+  // Whether an agent's own panel can open a task, with the command this window follows.
+  takesPanel(provider) {
+    const since = { antigravity: PANELING, codex: CODEX_PANELING, grok: GROK_PANELING }[provider];
+    return provider === 'claude' || (!!since && atLeast(this.command, since));
+  }
+
+  // For the Carry on form of a task at a usage limit: the sign-in the command would move it to, why
+  // it passes over the others, and a smaller model that still has room where it is. Only read.
+  async carryOnNext(id, webview) {
+    const task = this.task(id);
+    if (!task || !this.awake() || !this.signing()) return;
+    const plan = await this.nextFor(id, task.attempt);
+    webview.postMessage({ type: 'carryOnNext', id, ...(plan ? { provider: plan.provider, next: plan.next, passed: plan.passed, smaller: plan.smaller } : { unknown: true }) });
   }
 
   // An account's own settings page, in the browser. The address is this extension's, never the page's.
@@ -4323,13 +4382,14 @@ class Client {
       : null;
     const passed = (Array.isArray(found.passed) ? found.passed : []).filter((p) => p && typeof p === 'object').map((p) => ({ called: text(p.called), why: text(p.why) })).filter((p) => p.called);
     const from = text(found.from);
-    return { attempt, provider, from: from || `${PROVIDERS[provider]}\u2019s own sign-in`, next, passed };
+    const smaller = found.fallback && typeof found.fallback === 'object' && text(found.fallback.model) ? { model: text(found.fallback.model), why: text(found.fallback.why) } : null;
+    return { attempt, provider, from: from || `${PROVIDERS[provider]}\u2019s own sign-in`, next, passed, smaller };
   }
 
   // A turn stopped at a usage limit: the person is asked, or, with the setting on, it moves.
   async limitStopped(id, attempt) {
     const plan = await this.nextFor(id, attempt);
-    // The event can arrive before the board that carries the task's flag, which carryOn reads.
+    // The event can arrive before the board that carries the task's flag, which moveOn reads.
     await this.changed();
     await this.until(() => {
       const now = this.task(id);
@@ -4338,174 +4398,58 @@ class Client {
     const task = this.task(id);
     if (!plan || !task) return;
     const name = `#${id} ${short(task.title)}`;
-    if (plan.next && this.movesOnItself()) return this.carryOn(id, plan);
+    // Codex's panel has this window's one sign-in, so on another one the task goes on in a terminal.
+    if (plan.next && task.provider === 'codex' && task.place === 'panel' && atLeast(this.command, FINISH_VERBOSE)) Object.assign(plan, { place: 'terminal', args: ['--next', '--place', 'terminal'] });
+    if (plan.next && this.movesOnItself()) return this.moveOn(id, plan);
     if (vscode.workspace.getConfiguration('entomatica').get('notifications', true) === false) return;
     if (!plan.next) {
       const answer = await vscode.window.showWarningMessage(
         `Entomatica: ${name} stopped at a usage limit, and no other ${PROVIDERS[plan.provider]} sign-in can take it now.`,
+        'Carry on\u2026',
         'Accounts',
         'Open',
       );
+      if (answer === 'Carry on\u2026') {
+        await this.reveal(id);
+        this.post({ type: 'openCarryOn', id });
+        return;
+      }
       if (answer === 'Accounts') return this.pageDo('accounts');
       if (answer === 'Open') return this.reveal(id);
       return;
     }
     const move = `Move to ${plan.next.called}`;
     const answer = await vscode.window.showWarningMessage(`Entomatica: ${name} stopped at a usage limit on ${plan.from}.`, move, 'Open');
-    if (answer === move) return this.carryOn(id, plan);
+    if (answer === move) return this.moveOn(id, plan);
     if (answer === 'Open') return this.reveal(id);
-  }
-
-  // Move to next sign-in, on a card: where it would go, then a yes.
-  async moveOnAsked(id) {
-    const task = this.task(id);
-    if (!task || !this.awake()) return;
-    if (!this.signing()) return this.tooOld('Move to next sign-in', SIGNING);
-    // A billing problem is not a limit another sign-in gets round, and a session at work is left alone.
-    if (task.flag === 'billing' || (['running', 'starting'].includes(task.state) && task.flag !== 'limited')) {
-      vscode.window.showInformationMessage(`Entomatica: #${id} ${short(task.title)} is not stopped at a usage limit, so it is not moved.`);
-      return;
-    }
-    const plan = await this.nextFor(id, task.attempt);
-    if (!plan) return;
-    if (!plan.next) {
-      await vscode.window.showWarningMessage(`#${id} ${short(task.title)} cannot move to another ${PROVIDERS[plan.provider]} sign-in now.`, {
-        modal: true,
-        detail: plan.passed.length ? plan.passed.map((p) => `${p.called}: ${p.why || 'passed over'}`).join('\n') : `No other ${PROVIDERS[plan.provider]} sign-in is listed. Add one under Accounts.`,
-      });
-      return;
-    }
-    const yes = 'Move';
-    const answer = await vscode.window.showWarningMessage(
-      `Move #${id} to ${plan.next.called}?`,
-      { modal: true, detail: 'Its session is ended, and a new conversation starts there from its handoff doc or its last answer.' },
-      yes,
-    );
-    if (answer === yes) await this.carryOn(id, plan);
-  }
-
-  // Switch sign-in…, on a card whose provider has more than one sign-in (F41): the person picks the
-  // sign-in from the list New task shows. Only verbs the command already has run, and only after
-  // the pick:
-  //   never run (queued, no attempt yet)        edit ID --account NAME, at once
-  //   its session ended (review, failed, or queued again after a run)
-  //                                             after a yes, continue ID --account NAME: queued in a
-  //                                             new conversation; nothing starts until Start
-  //   its session runs (starting, running, or interrupted)
-  //                                             after Move's own question, as Move to next sign-in does:
-  //                                             its session is ended, then continue ID --account NAME
-  //                                             and Start
-  // NAME is empty for the provider's own sign-in, as Edit sends it.
-  async switchSignIn(id) {
-    const task = this.task(id);
-    if (!task || !this.awake()) return;
-    if (!this.signing()) return this.tooOld('Switch sign-in', SIGNING);
-    const name = `#${id} ${short(task.title)}`;
-    if (!Object.hasOwn(PROVIDERS, task.provider) || task.state === 'done' || task.ticket) {
-      vscode.window.showInformationMessage(`Entomatica: ${name} cannot change its sign-in now.`);
-      return;
-    }
-    const items = this.switchSignIns(task);
-    if (items.length < 2) {
-      vscode.window.showInformationMessage(`Entomatica: ${PROVIDERS[task.provider]} has only one sign-in here. Add one under Accounts.`);
-      return;
-    }
-    const ran = Number.isInteger(task.attempt) && task.attempt >= 1;
-    const live = ['running', 'starting', 'interrupted'].includes(task.state);
-    const pick = await vscode.window.showQuickPick(items, {
-      title: `Switch sign-in for ${name}`,
-      placeHolder: !ran && task.state === 'queued' ? 'The sign-in it starts on' : live ? 'Its session ends first. You are asked before it does.' : 'It carries on there in a new conversation. You are asked first.',
-      matchOnDescription: true,
-    });
-    if (!pick) return;
-    // The task may have moved on while the list was open.
-    const now = this.task(id);
-    if (!now || now.attempt !== task.attempt || now.state !== task.state) {
-      vscode.window.showWarningMessage(`Entomatica: ${name} changed while you chose, so its sign-in was not switched. Try again.`);
-      return;
-    }
-    if (pick.current) {
-      vscode.window.showInformationMessage(`Entomatica: ${name} is already on ${pick.called}. Nothing changed.`);
-      return;
-    }
-    if (!ran && task.state === 'queued') return this.run(['edit', String(id), '--account', pick.value]);
-    if (!live) {
-      const yes = 'Carry on there';
-      const answer = await vscode.window.showWarningMessage(
-        `Carry #${id} on on ${pick.called}?`,
-        { modal: true, detail: 'Its conversation is not copied: a new conversation starts there from its handoff doc or its last answer. It is queued, and nothing starts until you press Start.' },
-        yes,
-      );
-      if (answer === yes) await this.run(['continue', String(id), '--account', pick.value], true);
-      return;
-    }
-    const yes = 'Move';
-    const answer = await vscode.window.showWarningMessage(
-      `Move #${id} to ${pick.called}?`,
-      { modal: true, detail: 'Its session is ended, and a new conversation starts there from its handoff doc or its last answer.' },
-      yes,
-    );
-    if (answer !== yes) return;
-    const from = typeof task.account === 'string' && task.account ? task.account : `${PROVIDERS[task.provider]}\u2019s own sign-in`;
-    await this.carryOn(id, { attempt: task.attempt, provider: task.provider, from, next: { account: pick.value, called: pick.called }, passed: [], chosen: true });
-  }
-
-  // The sign-ins a task's provider has, as New task lists them (signInChoices in accounts.js): each
-  // with what is left of its tightest allowance, one at a limit or signed out marked and listed last,
-  // and the task's own marked. With the command's readings, one for each sign-in it read; before
-  // them, the provider's own and the names the command keeps.
-  switchSignIns(task) {
-    const provider = task.provider;
-    const here = typeof task.account === 'string' ? task.account : '';
-    const own = `${PROVIDERS[provider]}\u2019s own sign-in`;
-    const now = Date.now();
-    const free = [];
-    const last = [];
-    if (Array.isArray(this.usage)) {
-      for (const r of this.usage) {
-        if (!r || r.provider !== provider || r.missing === true) continue;
-        const names = Array.isArray(r.accounts) ? r.accounts.filter((a) => typeof a === 'string' && ACCOUNT_NAME.test(a)) : [];
-        if (r.default !== true && !names.length) continue;
-        const value = r.default === true ? '' : names[0];
-        const limited = signInLimited(r, this.limits, now);
-        const out = r.signed_in === false;
-        const who = typeof r.email === 'string' && r.email && r.email !== value ? r.email : '';
-        const current = here ? names.includes(here) : r.default === true;
-        const mark = limited ? 'at a limit' : out ? 'nobody signed in' : signInLeft(r, now);
-        const item = { label: value || 'Its own sign-in', description: [who, mark, current ? 'its sign-in now' : ''].filter(Boolean).join(' \u00b7 ') || undefined, value, called: value || own, current };
-        (limited || out ? last : free).push(item);
-      }
-      return [...free, ...last];
-    }
-    const names = ['', ...new Set(this.accounts.filter((a) => a && a.provider === provider && typeof a.name === 'string' && ACCOUNT_NAME.test(a.name)).map((a) => a.name))];
-    return names.map((value) => ({ label: value || 'Its own sign-in', description: value === here ? 'its sign-in now' : undefined, value, called: value || own, current: value === here }));
   }
 
   // The move, once the person said so: its session is ended, then the task carries on. With 0.14.0
   // `stop ID` ends it wherever it runs; when the command refuses (a session an earlier version
   // started, an owner that has gone) the move falls back to what it did before and says why. A
-  // session this window cannot end waits for the person to close it, for up to ten minutes. A move to a
-  // sign-in the person chose (Switch sign-in…) goes even though no limit stopped it.
-  async carryOn(id, plan) {
+  // session this window cannot end waits for the person to close it, for up to ten minutes. One the
+  // person asked for in the Carry on form goes even though no limit stopped it.
+  async moveOn(id, plan) {
     const task = this.task(id);
     const name = task ? `#${id} ${short(task.title)}` : `Task #${id}`;
     if (!task || task.attempt !== plan.attempt) {
-      vscode.window.showWarningMessage(`Entomatica: ${name} was not moved: it changed since ${plan.chosen ? 'you chose where it goes' : 'it stopped at the limit'}.`);
+      vscode.window.showWarningMessage(`Entomatica: ${name} was not carried on: it changed since ${plan.chosen ? 'you chose' : 'it stopped at the limit'}.`);
       return;
     }
     // A late click on a message must not end a session that has gone on working since.
     if (!plan.chosen && ['running', 'starting'].includes(task.state) && task.flag !== 'limited') {
-      vscode.window.showWarningMessage(`Entomatica: ${name} was not moved: its session is no longer stopped at a usage limit.`);
+      vscode.window.showWarningMessage(`Entomatica: ${name} was not carried on: its session is no longer stopped at a usage limit.`);
       return;
     }
     // A session that has already ended, or a task queued again, needs nothing ended first.
     if (['review', 'failed', 'queued'].includes(task.state)) return this.finishMove(id, plan);
+    const goes = plan.next.called ? `carries on on ${plan.next.called}` : 'carries on';
     const wait = { ...plan, timer: undefined };
     this.pendingMoves.set(id, wait);
     wait.timer = setTimeout(() => {
       if (this.pendingMoves.get(id) !== wait) return;
       this.pendingMoves.delete(id);
-      vscode.window.showWarningMessage(`Entomatica: ${name} was not moved to ${plan.next.called}: its session did not end within ten minutes. Use ${plan.chosen ? 'Switch sign-in…' : 'Move to next sign-in'} on its card once it has.`);
+      vscode.window.showWarningMessage(`Entomatica: ${name} was not carried on: its session did not end within ten minutes. Use Carry on\u2026 on its card once it has.`);
     }, MOVE_WAIT);
     if (wait.timer.unref) wait.timer.unref();
     if (!this.terminals.has(id) && this.adoptTerminals()) this.setState();
@@ -4517,12 +4461,12 @@ class Client {
     // Why the board could not stop it, when the move falls back to what it did before 0.14.0.
     let why = '';
     if (stops) {
-      // The person clicked Move, or turned moving on by itself: that is the yes Stop would ask for.
+      // The person said to end it, or turned moving on by itself: that is the yes Stop would ask for.
       const out = await this.runQuiet(['stop', String(id)]);
       if (!out.ok && (task.held || !(STOP_CANNOT.test(out.error) || STOP_NO_OWNER.test(out.error)))) {
         if (this.pendingMoves.get(id) === wait) this.pendingMoves.delete(id);
         clearTimeout(wait.timer);
-        vscode.window.showWarningMessage(`Entomatica: ${name} was not moved: its session could not be stopped. ${out.error}`);
+        vscode.window.showWarningMessage(`Entomatica: ${name} was not carried on: its session could not be stopped. ${out.error}`);
         return;
       }
       if (!out.ok) why = ` The board could not stop it: ${out.error}`;
@@ -4531,19 +4475,19 @@ class Client {
       // Stopping: the board says when its session has ended.
     } else if (why && STOP_NO_OWNER.test(why)) {
       wait.told = true;
-      vscode.window.showInformationMessage(`Entomatica: ${name} moves to ${plan.next.called} once you confirm on its card that its program stopped.${why}`);
+      vscode.window.showInformationMessage(`Entomatica: ${name} ${goes} once you confirm on its card that its program stopped.${why}`);
     } else if (live && own) {
       this.terminals.delete(id);
       this.closedHere(id);
       own.dispose();
       this.setState();
-      if (why) vscode.window.showInformationMessage(`Entomatica: ${name} moves to ${plan.next.called} once its session has ended: its terminal in this window was closed instead.${why}`);
+      if (why) vscode.window.showInformationMessage(`Entomatica: ${name} ${goes} once its session has ended: its terminal in this window was closed instead.${why}`);
     } else if (task.state === 'interrupted') {
       wait.told = true;
-      vscode.window.showInformationMessage(`Entomatica: ${name} moves to ${plan.next.called} once you confirm on its card that its program stopped.`);
+      vscode.window.showInformationMessage(`Entomatica: ${name} ${goes} once you confirm on its card that its program stopped.`);
     } else {
       const where = task.place === 'panel' ? 'its conversation in Claude\u2019s panel' : 'its session in the terminal it runs in';
-      vscode.window.showInformationMessage(`Entomatica: ${name} moves to ${plan.next.called} once you close ${where}. ${why ? why.trim() : 'It cannot be ended from this window.'}`);
+      vscode.window.showInformationMessage(`Entomatica: ${name} ${goes} once you close ${where}. ${why ? why.trim() : 'It cannot be ended from this window.'}`);
     }
     // The board says when the session has ended (movePending).
     await this.changed();
@@ -4561,12 +4505,12 @@ class Client {
       } else if (!wait.chosen && ['running', 'starting'].includes(task.state) && task.flag !== 'limited') {
         this.pendingMoves.delete(id);
         clearTimeout(wait.timer);
-        vscode.window.showWarningMessage(`Entomatica: #${id} ${short(task.title)} was not moved to ${wait.next.called}: its session went on working.`);
+        vscode.window.showWarningMessage(`Entomatica: #${id} ${short(task.title)} was not carried on: its session went on working.`);
       } else if (task.state === 'interrupted') {
         // A terminal of this window that was closed leaves its task here until the person confirms:
         // before 0.14.0 always, and with it only when the command could not record the end in time.
         if (this.closing.has(id)) continue;
-        if (!wait.told)vscode.window.showInformationMessage(`Entomatica: #${id} ${short(task.title)} moves to ${wait.next.called} once you confirm on its card that its program stopped.`);
+        if (!wait.told) vscode.window.showInformationMessage(`Entomatica: #${id} ${short(task.title)} carries on once you confirm on its card that its program stopped.`);
         wait.told = true;
       } else if (['review', 'failed'].includes(task.state)) {
         this.pendingMoves.delete(id);
@@ -4576,26 +4520,33 @@ class Client {
     }
   }
 
-  // Queue it on the next sign-in, or the one the person chose, start it as Start does, remember the
-  // next one for New task (not one chosen for this task alone), and say so.
+  // Queue it in a new conversation as the plan says, start it as Start does, and say so. A sign-in the
+  // command picked at a usage limit is New task's next one too; one the person chose for this task is
+  // not. The start waits until the board shows the task as it now is: the place and the agent it
+  // showed before would open the wrong one, or the old conversation.
   async finishMove(id, plan) {
     const before = this.task(id);
     const name = before ? `#${id} ${short(before.title)}` : `Task #${id}`;
-    const out = await this.runQuiet(['continue', String(id), ...(plan.chosen ? ['--account', plan.next.account] : ['--next'])]);
+    const args = ['continue', String(id), ...(plan.args || ['--next'])];
+    const out = plan.prompt === undefined ? await this.runQuiet(args) : await this.withFile('carry-on', plan.prompt, (file) => this.runQuiet([...args, '--prompt-file', file]));
     if (!out.ok) {
-      vscode.window.showWarningMessage(`Entomatica: ${name} was not moved to ${plan.next.called}. ${out.error}`);
+      vscode.window.showWarningMessage(`Entomatica: ${name} was not carried on${plan.next.called ? ` on ${plan.next.called}` : ''}. ${out.error}`);
       await this.changed();
       return;
     }
     await this.changed();
-    await this.until(() => this.task(id) && this.task(id).state === 'queued', 5000);
+    const shown = () => {
+      const t = this.task(id);
+      return !!t && t.state === 'queued' && !t.session && t.provider === plan.provider && (!plan.place || (t.place || 'terminal') === plan.place);
+    };
+    await this.until(shown, 5000);
     const task = this.task(id);
     const account = task && typeof task.account === 'string' ? task.account : plan.next.account;
-    const called = account === plan.next.account ? plan.next.called : account || `${PROVIDERS[plan.provider]}\u2019s own sign-in`;
+    const called = plan.chosen || account === plan.next.account ? plan.next.called : account || `${PROVIDERS[plan.provider]}\u2019s own sign-in`;
     if (!plan.chosen) this.savePref(`ui.account.${plan.provider}`, JSON.stringify(account));
-    vscode.window.showInformationMessage(`Entomatica: ${name} carries on on ${called}, in a new conversation.`);
-    if (task && task.state === 'queued') await this.start(id);
-    else vscode.window.showWarningMessage(`Entomatica: ${name} is queued on ${called} but did not start. Press Start on its card.`);
+    const why = shown() ? this.startHeld(task) : 'The board does not show it yet: press Start on its card.';
+    vscode.window.showInformationMessage(`Entomatica: ${name} carries on${called ? ` on ${called}` : ''}, in a new conversation.${why ? ` It waits in Queued. ${why}` : ''}`);
+    if (!why) await this.start(id);
   }
 
   // ---- Saved prompts, the models each provider lists, and attached files ---------------------------
@@ -6876,8 +6827,6 @@ class Client {
         return id ? this.typeIn(id, message, webview) : undefined;
       case 'done':
         return id ? this.markDone(id) : undefined;
-      case 'requeue':
-        return id ? this.run(['requeue', String(id), ...(message.fresh === true ? ['--fresh'] : [])]) : undefined;
       // Resume, Rename… and Fix it, from a card's More menu or its right-click menu.
       case 'resume':
         return id ? this.resumeTask(id) : undefined;
@@ -6887,22 +6836,15 @@ class Client {
         return id ? this.fixChecks(id) : undefined;
       case 'resolve':
         return id ? this.resolveTask(id) : undefined;
-      case 'merge':
-        return id ? this.mergeTask(id) : undefined;
-      case 'discard':
-        return id ? this.discardTask(id, message.verdict) : undefined;
       case 'delete':
         return id ? this.deleteTask(id) : undefined;
       case 'finish':
         return id ? this.finishTask(id, { verdict: message.verdict }) : undefined;
-      case 'finishReview':
-        return id ? this.finishReview(id, { verdict: message.verdict }) : undefined;
-      case 'finishReviewLocal':
+      // On a card whose Finish stopped at the remote, or whose work has already landed.
+      case 'finishLocal':
         return id ? this.finishReview(id, { push: false, verdict: message.verdict }) : undefined;
       case 'showFinishOutput':
         return this.showFinishOutput();
-      case 'fixFinishError':
-        return id ? this.fixFinishError(id, message.choice) : undefined;
       case 'prList':
         return this.prList(webview, message);
       case 'prPreview':
@@ -6948,8 +6890,11 @@ class Client {
         return typeof message.requestId === 'string' && message.requestId.length <= 64 ? this.previousTask(message.requestId, webview) : undefined;
       case 'writeHandoff':
         return id ? this.writeHandoff(id) : undefined;
-      case 'continue':
-        return id ? this.continueTask(id) : undefined;
+      // Carry on…: what its form chose, and, for a task at a usage limit, where it could go.
+      case 'carryOn':
+        return id ? this.carryOnTask(id, message) : undefined;
+      case 'carryOnNext':
+        return id ? this.carryOnNext(id, webview) : undefined;
       case 'accountSettings':
         return this.openAccountSettings(message.provider);
       // With a 0.6.0 command. Each field is checked before it reaches a command line.
@@ -6965,12 +6910,6 @@ class Client {
         return this.removeSignIn(message);
       case 'accountMove':
         return this.moveSignIn(message);
-      // Move to next sign-in, on a task stopped at a usage limit. Asked first.
-      case 'moveOn':
-        return id ? this.moveOnAsked(id) : undefined;
-      // Switch sign-in…, on a card: the sign-in the person picks. Asked first where a session would end.
-      case 'switchSignIn':
-        return id ? this.switchSignIn(id) : undefined;
       // With a 0.16.0 command: Schedule after reset, Start at a time… and Cancel schedule on a queued
       // card ({ id, how: 'reset' | 'at' | 'cancel' }), and Daily usage in Accounts. Each from a click.
       case 'schedule':
@@ -7052,18 +6991,6 @@ class Client {
       // F128: Settings gear picker covering All, Speech / Dictate, Card Terminal, Usage, etc.
       case 'openSettingsMenu':
         return timings.openSettingsMenu(vscode, (topic) => (topic === 'usageMeters' ? webview.postMessage({ type: 'usageMeters' }) : this.openSettings(topic)));
-      // F120: close an isolated worktree task in Review whose work already landed.
-      case 'closeLanded': {
-        const id = positive(message.id);
-        const task = id ? this.task(id) : undefined;
-        if (!task) return undefined;
-        const ok = await timings.confirmCloseLanded(vscode, task);
-        if (!ok) return undefined;
-        const out = await this.runQuiet(['close', String(id)], 30000);
-        if (!out.ok) vscode.window.showErrorMessage(`Close failed: ${out.error}`);
-        else vscode.window.showInformationMessage(out.stdout.trim() || `Closed #${id}.`);
-        return undefined;
-      }
       // The banner of a newer sidebar, and the palette command: asked first.
       case 'restartExtensions':
         return this.restartExtensions();

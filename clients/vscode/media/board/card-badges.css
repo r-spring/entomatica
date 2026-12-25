@@ -173,7 +173,7 @@
   background: color-mix(in srgb, var(--err, #f14c4c) 18%, transparent);
 }
 
-.cb-cw-handoff {
+.cb-cw-carry {
   display: inline-flex;
   align-items: center;
   min-height: 20px;
@@ -188,17 +188,17 @@
   cursor: pointer;
 }
 
-.cb-cw-handoff:enabled:hover {
+.cb-cw-carry:enabled:hover {
   border-color: var(--accent, var(--focus, #3794ff));
   background: color-mix(in srgb, var(--accent, #3794ff) 14%, var(--bg-2, transparent));
 }
 
-.cb-cw-handoff:focus-visible {
+.cb-cw-carry:focus-visible {
   outline: 1px solid var(--accent, var(--focus, #3794ff));
   outline-offset: 1px;
 }
 
-.cb-cw-handoff:disabled {
+.cb-cw-carry:disabled {
   opacity: 0.5;
   cursor: default;
 }

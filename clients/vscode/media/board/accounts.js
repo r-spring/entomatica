@@ -218,13 +218,6 @@ function signInChoices(provider, now = Date.now()) {
   return [...free, ...limited];
 }
 const choiceLabel = (name) => name || "Default account";
-// How many sign-ins a provider has here: one for each the command read (a name that is the
-// provider's own folder is the same sign-in), or its own and the names kept before readings came.
-// Switch sign-in… on a card is offered from two (card.js).
-function signInCount(provider) {
-  if (usageOn()) return state.usage.filter((r) => r.provider === provider && !r.missing && (isOwnSignIn(r) || (Array.isArray(r.accounts) && r.accounts.length))).length;
-  return 1 + new Set((state.accounts || []).filter((a) => a.provider === provider).map((a) => a.name)).size;
-}
 // The first sign-in of a provider, in the order of the choice, that is neither at a limit nor
 // signed out. Undefined when there is none.
 function freeSignIn(provider, now = Date.now()) {

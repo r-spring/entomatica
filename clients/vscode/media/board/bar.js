@@ -122,7 +122,7 @@ function eaShowControls() {
   here.onchange = () => { eaLayout.value = here.value; eaLayout.onchange(); };
   // Everyday or Full, kept in the shared look like the layout above.
   const preset = choose("Controls shown", [["full", "Full · every control"], ["everyday", "Everyday · the specialist ones hidden"]],
-    "Everyday hides Load handoff, Previous task, Write handoff, Continue, Manage saved prompts and Timeline. Full shows every control.");
+    "Everyday hides Load handoff, Previous task, Manage saved prompts and Timeline. Full shows every control.");
   preset.value = boardPreset();
   preset.onchange = () => saveLook({ preset: preset.value });
   const chrome = choose("Board chrome", [["classic", "Classic · Entomatical 0.15.6"], ["redesign", "Redesign bar · Entomatica"]],
@@ -183,9 +183,16 @@ function deliveryControls() {
 // and runs `git worktree prune` after commit/merge/push succeed. On by default; kept for the board
 // as ui.prune-worktree-on-finish so both the sidebar and CLI follow it.
 const pruneWorktreeOnFinish = () => boardPref("prune-worktree-on-finish", true) !== false;
+// What Finish does about the remote for a card in Review (ui.finish-push): one click pushes, one
+// click pushes nothing, or it asks each time.
+const FINISH_PUSH = [["push", "Finish pushes"], ["local", "Finish pushes nothing"], ["ask", "Finish asks whether to push"]];
+const finishPush = () => { const kept = boardPref("finish-push", "push"); return FINISH_PUSH.some(([value]) => value === kept) ? kept : "push"; };
 function finishControls() {
+  const push = choose("Finish in Review", FINISH_PUSH, "What Finish does about the remote for a card in Review. Outside Review it always asks.");
+  push.value = finishPush();
+  push.onchange = () => { saveBoardPref("finish-push", push.value); render(); };
   const box = el("input", { type: "checkbox", checked: pruneWorktreeOnFinish(), onchange: () => saveBoardPref("prune-worktree-on-finish", box.checked) });
-  return [el("h3", { textContent: "Finish" }),
+  return [el("h3", { textContent: "Finish" }), push,
     el("label", { title: "When Finish succeeds, stop leftover helper processes, delete the task’s worktree and branch, and prune stale git worktree entries." }, box, " Delete and prune worktrees when finished"),
     el("p", { className: "muted", textContent: "On by default. After Finish commits, merges, and pushes cleanly, it ends leftover helper processes, deletes the task’s worktree and branch, and runs git worktree prune. Turn off to keep finished worktrees on disk." })];
 }
