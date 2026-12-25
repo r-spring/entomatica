@@ -340,6 +340,12 @@ test('browser branch mounts BoardPlanSetup.open/setPreview/setPresets inside a d
   assert.equal(openedDlg.open, true);
   assert.equal(sent.length, 0);
 
+  // Moving a step is an edit made by a button: a click outside the dialog no longer closes it.
+  api.controller.element.closest = (tag) => (tag === 'dialog' ? api.dialog : null);
+  assert.equal(api.dialog.getAttribute('closedby'), null, 'left as openDialog set it until then');
+  api.dialog.find((n) => n.tagName === 'BUTTON' && n.textContent === 'Down' && !n.disabled).dispatch('click');
+  assert.equal(api.dialog.getAttribute('closedby'), 'closerequest');
+
   api.setPreview({ digest: 'feedface1234', approvable: true }, '');
   const runBtn = api.dialog.find((n) => n.tagName === 'BUTTON' && n.textContent === 'Run plan');
   runBtn.dispatch('click');

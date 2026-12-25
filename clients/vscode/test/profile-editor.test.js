@@ -269,3 +269,22 @@ test('DOM editor controller posts explicit profileLoad/Save/Verify/Apply/Delete 
   // Dead profileEditorState message alias is no longer accepted.
   assert.equal(ctrl.receive({ type: 'profileEditorState', state: {} }), false);
 });
+
+test('a click outside closes the editor only while there is nothing in it to lose', () => {
+  const ctrl = pe.createProfileEditorController(makeFakeDomDeps([]));
+  const state = { profiles: [], templates: pe.BUILTIN_TEMPLATES, scopes: { personal: true, board: true } };
+  const answer = (action, requestId, more = {}) => ctrl.receive({ type: 'profileEditorResult', action, requestId, state: { ...state, ...more } });
+  const outside = () => ctrl.dialog.getAttribute('closedby');
+
+  ctrl.open();
+  assert.equal(outside(), 'any', 'while it loads, as Close does');
+  answer('load', 'req-1');
+  assert.equal(outside(), 'any', 'a new profile nobody has touched');
+  ctrl.elements.nameInput.value = 'mine';
+  ctrl.elements.nameInput.oninput();
+  assert.equal(outside(), 'closerequest', 'a name is typed');
+  ctrl.requestSave();
+  assert.equal(outside(), 'closerequest', 'it is being saved');
+  answer('save', 'req-2', { profiles: [{ name: 'mine', scope: 'personal', profile: { name: 'mine' } }] });
+  assert.equal(outside(), 'any', 'it is saved');
+});

@@ -43,10 +43,9 @@ function finishHorizonSave(reply) {
 }
 function requestHorizonCase() {
   if (!horizonOn()) return;
-  // Its button in the strip is outside the form, so the form takes the keyboard back and stays open.
-  openComposer();
+  if (!boardUi.compose) openComposer();
   const draft = promptBox.value;
-  if (!draft.trim()) return;
+  if (!draft.trim()) { promptBox.focus(); return; }
   const marker = draft.lastIndexOf(horizonPrefix);
   const attached = marker >= 0 && draft.endsWith(horizonSuffix);
   const original = attached ? draft.slice(0, marker) : draft;

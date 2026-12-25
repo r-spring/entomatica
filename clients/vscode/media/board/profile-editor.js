@@ -495,6 +495,8 @@
     let selectedKey = '';
     let activeProvider = 'claude';
     let draft = createEmptyDraft('personal');
+    // A new profile as it was opened. Each edit makes another draft, so this one holds nothing to lose.
+    let untouched = draft;
     let targetTaskId = null;
     let busy = false;
     let pendingReq = null;
@@ -621,8 +623,8 @@
       applyBtn.hidden = !targetTaskId || draft.isNew;
       applyBtn.disabled = busy || draft.isNew || draft.dirty;
       closeBtn.disabled = busy && !!pendingReq && pendingReq.action !== 'load';
-      // A click outside closes it only while there is nothing here to lose (core.js, openDialog).
-      dialog.setAttribute('closedby', busy || draft.dirty ? 'closerequest' : 'any');
+      // A click outside closes it when Close would and there is nothing here to lose (core.js, openDialog).
+      dialog.setAttribute('closedby', closeBtn.disabled || (draft.dirty && draft !== untouched) ? 'closerequest' : 'any');
     }
 
     function selectSavedProfile(name, scope) {
@@ -640,7 +642,7 @@
     function selectNewProfile() {
       const scopes = editorState.scopes || { personal: true, board: true };
       selectedKey = '__new__';
-      draft = createEmptyDraft(scopes.personal ? 'personal' : 'board');
+      draft = untouched = createEmptyDraft(scopes.personal ? 'personal' : 'board');
       syncInputsFromDraft();
       setNameError('');
       setError('');
