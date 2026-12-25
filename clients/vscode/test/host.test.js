@@ -1636,6 +1636,20 @@ test('a task that needs you or ended is said in a message with a way to its card
   assert.deepEqual(await say([23, 'attention', 'working'], [24, 'attention', 'idle'], [25, 'hook', stop]), []);
 });
 
+test('sign-ins set to be asked every month are not asked without a pause', async (t) => {
+  const s = await open(t, true, { command: '0.6.0' });
+  await s.page().tell({ type: 'ready' });
+  s.config.entomatica['usage.refreshMinutes'] = 43200;
+  const delays = [];
+  t.mock.method(global, 'setInterval', (_use, delay) => void delays.push(delay));
+  t.mock.method(global, 'setTimeout', (use) => void setImmediate(use));
+  s.client.paceReading(s.client.feed);
+  await new Promise((done) => setImmediate(done));
+  // A longer delay than a timer can hold is run as one millisecond.
+  assert.equal(delays.length, 1);
+  assert.ok(delays[0] > 0 && delays[0] <= 2 ** 31 - 1, `every ${delays[0]} ms`);
+});
+
 test('search opens the card picked, and the error log is shown oldest first', async (t) => {
   const s = await open(t, true, { command: '0.4.0' });
   await s.say({ type: 'add', title: 'Navigation' });

@@ -4081,7 +4081,8 @@ class Client {
       // unread, which looks like a list that does not load.
       this.mayRead(minutes);
       ask();
-      feed.readTimer = setInterval(() => (due() ? ask() : undefined), minutes * 60000);
+      // A delay longer than a timer can hold would run every millisecond.
+      feed.readTimer = setInterval(() => (due() ? ask() : undefined), Math.min(minutes * 60000, 2 ** 31 - 1));
     };
     feed.readSoon = setTimeout(begin, READ_SOON);
   }
