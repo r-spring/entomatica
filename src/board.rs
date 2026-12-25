@@ -330,6 +330,11 @@ pub struct Task {
     /// For the same: the task that holds the grant it was opened under.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delegated_under: Option<u32>,
+    /// The whole of what the session last said, for a task that waits for the user (Needs you and
+    /// Review): what it said before the question it asks, with the question, or the answer that
+    /// ended its last turn. Absent for any other task, so that the feed stays small.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
     /// For a Claude task whose turn ended while work it started still runs, held in the Running
     /// group: `since` (its Stop, seconds since 1970), `until` (the latest its commands hold it,
     /// or null while a sub-agent holds it, which has no latest),
@@ -634,7 +639,12 @@ const COLUMNS: &str = "id,title,isolated,state,attempt,pid,exit_code,updated,pro
     (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='background' AND json_valid(f.value) \
      AND json_extract(f.value,'$.attempt')=tasks.attempt),\
     (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='agents.open' AND json_valid(f.value) \
-     AND json_extract(f.value,'$.attempt')=tasks.attempt)";
+     AND json_extract(f.value,'$.attempt')=tasks.attempt),\
+    CASE WHEN state IN ('queued','done') THEN NULL \
+     WHEN state IN ('starting','running') AND attention='asked' THEN \
+     (SELECT json_extract(f.value,'$.text') FROM facts f WHERE f.task=tasks.id AND f.key='said' AND json_valid(f.value) \
+     AND json_extract(f.value,'$.attempt')=tasks.attempt) \
+     ELSE (SELECT u.reply FROM turns u WHERE u.task=tasks.id AND u.reply<>'' ORDER BY u.id DESC LIMIT 1) END";
 
 // True for a queued task that has no scheduled start still to come, written for a query over
 // `tasks`: `next` passes over one whose time has not come.
@@ -842,6 +852,7 @@ fn task(row: &Row) -> rusqlite::Result<Task> {
             .filter(serde_json::Value::is_object),
         opened_by: row.get::<_, Option<String>>(41)?.and_then(|n| n.trim().parse().ok()),
         delegated_under: row.get::<_, Option<String>>(42)?.and_then(|n| n.trim().parse().ok()),
+        said: row.get::<_, Option<String>>(45)?.filter(|text| !text.trim().is_empty()),
         background: None,
         hold: row
             .get::<_, Option<String>>(43)?
@@ -1797,6 +1808,9 @@ fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: boo
                 }
                 fill_hold(&mut t, now);
                 t.group = group(&t.state, &t.attention);
+                if !matches!(t.group, "needs-input" | "review") {
+                    t.said = None;
+                }
                 // A schedule belongs to a queued task. One left on any other is not shown.
                 if t.state != "queued" {
                     t.schedule = None;

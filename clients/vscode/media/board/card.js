@@ -785,7 +785,7 @@ function paintScreens() {
 }
 function answerView(t) {
   const acts = cardActions(t, false);
-  return el("div", { className: "asks plan-first" }, el("p", { className: "quote", textContent: t.line || "It is waiting for your answer." }),
+  return el("div", { className: "asks plan-first" }, el("p", { className: "quote", textContent: t.said || t.line || "It is waiting for your answer." }),
     el("div", { className: "acts" }, ...acts.main));
 }
 const planFirstView = answerView;

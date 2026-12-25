@@ -629,6 +629,12 @@ pub fn run(db: &mut Board, provider: &str, task: Option<u32>, attempt: Option<u3
     if provider == "claude" && !inner && titled && !db.named(task).unwrap_or(true) {
         told.title = claude_title(word("transcript_path"), word("session_id"));
     }
+    // What it said before it asked, and what it asks, kept first so that the board never shows the
+    // question without them. A notification of a question that is there already adds nothing.
+    if !inner && told.attention == Some("asked") && !(name == "Notification" && db.attention(task)? == "asked") {
+        let text = asked_text(Path::new(word("transcript_path").trim()), tool_asks(&event));
+        db.set_fact(task, "said", &json!({ "attempt": attempt, "text": text }).to_string())?;
+    }
     let taken = db.hooked(task, attempt, &told.hooked())?;
     // Where the session's own transcript is, as its provider says, so that `show` and the feed
     // can read its sub-agents and context without looking for it. Written only when it changes.
@@ -660,6 +666,35 @@ pub fn run(db: &mut Board, provider: &str, task: Option<u32>, attempt: Option<u3
         db.set_fact(task, "handoff", &doc)?;
     }
     after(db, provider, task, attempt, &event, attention)
+}
+
+// The newest words of the session's own record, then what its prompt asks.
+fn asked_text(transcript: &Path, asks: String) -> String {
+    let before = crate::activity::partial_reply(transcript, crate::board::TURN_TEXT).unwrap_or_default();
+    [before, asks].into_iter().filter(|part| !part.trim().is_empty()).collect::<Vec<_>>().join("\n\n")
+}
+
+// The questions with their choices, or the plan, that a prompt puts to the user.
+fn tool_asks(event: &Value) -> String {
+    let input = &event["tool_input"];
+    match event["tool_name"].as_str().unwrap_or_default() {
+        "AskUserQuestion" => {
+            let mut lines = Vec::new();
+            for asked in input["questions"].as_array().into_iter().flatten() {
+                lines.extend(asked["question"].as_str().map(str::to_owned));
+                for choice in asked["options"].as_array().into_iter().flatten() {
+                    let label = choice["label"].as_str().unwrap_or_default();
+                    match choice["description"].as_str().filter(|about| !about.is_empty()) {
+                        Some(about) => lines.push(format!("- {label}: {about}")),
+                        None => lines.push(format!("- {label}")),
+                    }
+                }
+            }
+            lines.join("\n")
+        }
+        "ExitPlanMode" => input["plan"].as_str().unwrap_or_default().to_owned(),
+        _ => String::new(),
+    }
 }
 
 // The main session's latest identical calls, as `fence::repeat_stop` reads them: no more than

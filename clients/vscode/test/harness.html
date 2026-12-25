@@ -24,9 +24,8 @@
 //   ?command=0.18.0 (#24, #25 and #26 kept in Running by work their turns left running, with the
 //     figures that tick each second; #27 an ordinary running task beside them; with 0.17.0 the same
 //     three are in Review, as that command sent them)
-//   ?command=0.17.0 (#21 holds a grant of delegation, with its chip; #22 and #23 were opened under it;
-//     an open card shows its Delegation row and fold)   ?delegate=ID (the delegation form open on that
-//     task)   ?fold=1 (the open card's Delegation fold opened)
+//   ?command=0.17.0 (#21 holds a grant of delegation, as the default gives it; #22 and #23 were opened under it;
+//     an open card shows its Delegation fold)   ?fold=1 (the open card's Delegation fold opened)
 //   ?command=0.16.0 (#20 queued with a start scheduled after a reset, and Cancel schedule; #7's card says
 //     what its sessions moved; Claude's own weekly window runs out before its reset; Daily usage in
 //     Accounts)   ?accounts=1 (Accounts open once the page is drawn)   ?daily=1 (and Daily usage opened)
@@ -82,11 +81,11 @@ const tasks = query.get('tasks') === '0' ? [] : [
   task(1, 'Review the navigation changes', 'running', { isolated: true, pid: 18244, provider: 'claude', model: 'fable', effort: 'high', place: 'held', held: true, attention: 'working', session: '6b1f0c2e-77aa-4d10-9a51-0c9be41d2f07',
     prompt: 'Review the navigation changes on this branch.\nRead src/nav.ts and the two tests that cover it, then say what is risky.', line: 'Reading src/nav.ts and the two tests that cover it' }),
   task(2, 'Tidy the release notes', 'running', { pid: 20112 }),
-  task(3, 'Choose the column type', 'running', { provider: 'codex', model: 'gpt-6.2-sol', place: 'held', held: true, attention: 'asked', pid: 7711, turned: now - 1260, prompt: 'Add the new column to the bookings table.', line: 'Should the new column allow empty values? 1. Yes  2. No' }),
+  task(3, 'Choose the column type', 'running', { provider: 'codex', model: 'gpt-6.2-sol', place: 'held', held: true, attention: 'asked', pid: 7711, turned: now - 1260, prompt: 'Add the new column to the bookings table.', line: 'Asked you something', said: 'The bookings table has 41 rows with no value for this column.\n\nIf it cannot be empty, I have to fill those rows first, and I would use 0.\n\nShould the new column allow empty values?\n- Yes: nothing else changes\n- No: I fill the 41 rows with 0' }),
   task(4, 'Port the Inbox layout', 'starting', { isolated: true, provider: 'claude', place: 'panel', ticket: true, prompt: 'Port the Inbox layout to the new page.' }),
   task(5, 'Check the Linux build', 'queued', { provider: 'grok', prompt: 'Build on Linux and report what fails.', unread: 1, needs: [7], ready: false }),
   task(6, 'Sort the issue labels', 'queued'),
-  task(7, 'Rename the settings page', 'review', { exit_code: 0, attempt: 2, provider: 'claude', model: 'opus', account: 'work', isolated: true, checks: 'failed', has_checks: true, open_todos: 2, prompt: 'Rename the settings page and fix its links.', line: 'Renamed the page and its three links. The old address redirects.' }),
+  task(7, 'Rename the settings page', 'review', { exit_code: 0, attempt: 2, provider: 'claude', model: 'opus', account: 'work', isolated: true, checks: 'failed', has_checks: true, open_todos: 2, prompt: 'Rename the settings page and fix its links.', line: 'Renamed the page and its three links. The old address redirects.', said: 'Renamed the page and its three links. The old address redirects.\n\nWhat changed:\n- src/settings.ts\n- docs/settings.md\n\nThe checks fail on one link I did not touch. Do you want me to fix it too?' }),
   task(8, 'Update the dependency list', 'failed', { exit_code: 2, provider: 'claude', flag: 'limited', line: 'Claude stopped at the weekly limit: resets Dec 23, 8pm (America/Vancouver)' }),
   task(9, 'Draft the migration notes', 'interrupted', { pid: 9120 }),
   task(10, 'Fix the worktree path on Windows', 'done', { exit_code: 0, provider: 'claude', line: 'Paths over 260 characters are shortened.' }),
@@ -465,11 +464,8 @@ document.body.className = theme === 'light' ? 'vscode-light' : theme === 'hc' ? 
 for (const src of BOARD_FILES.scripts) document.write('<script src="../media/' + src + '"><\/script>');
 // ?accounts=1 opens Accounts once the board is drawn, as a click on its button would; ?daily=1 opens
 // Daily usage in it too.
-// ?delegate=ID opens the delegation form on that task, as Allow delegation… or Change limits… would
-// (0.17.0); ?fold=1 opens the open card's Delegation fold.
+// ?fold=1 opens the open card's Delegation fold.
 window.addEventListener('load', () => setTimeout(() => {
-  const delegateOn = query.get('delegate') && renderTasksById.get(query.get('delegate'));
-  if (delegateOn) openDelegationForm(delegateOn);
   if (query.get('fold') === '1') for (const box of document.querySelectorAll('details.deleg-sec')) box.open = true;
 }, 400));
 window.addEventListener('load', () => setTimeout(() => {

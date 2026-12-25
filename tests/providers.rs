@@ -1094,6 +1094,7 @@ fn held() {
     let task = bench.task(1);
     assert_eq!(task["group"], "review");
     assert_eq!(task["line"], "Here is the plan.");
+    assert_eq!(task["said"], "Here is the plan.\n\nShall I go on?", "the whole answer, not its first line");
     assert_eq!(task["session"], "claude-session-1");
     let waited = bench.ok(&["wait", "--ids", "1", "--after", "0", "--timeout", "5"]);
     assert!(waited.contains("\"attention\"") && waited.contains("idle"), "{waited}");
@@ -1355,8 +1356,16 @@ fn reports() {
         }
         hook(event);
     };
+    // A question shows what was said before it, with its choices; a notification of it adds nothing.
+    let record = bench.dir.join("asked.jsonl");
+    fs::write(&record, format!("{}\n", json!({ "type": "assistant", "message": { "role": "assistant", "content": [{ "type": "text", "text": "Two ways.\n\nBoth work." }] } }))).unwrap();
+    said("PreToolUse", json!({ "tool_name": "AskUserQuestion", "transcript_path": record.to_string_lossy(),
+        "tool_input": { "questions": [{ "question": "Which one?", "options": [{ "label": "First", "description": "Fast" }, { "label": "Second" }] }] } }));
+    said("Notification", json!({ "message": "Claude needs your input" }));
+    assert_eq!(bench.task(1)["said"], "Two ways.\n\nBoth work.\n\nWhich one?\n- First: Fast\n- Second");
     said("UserPromptSubmit", json!({ "prompt": "Second question\nwith more" }));
     assert_eq!(bench.task(1)["attention"], "working");
+    assert!(bench.task(1).get("said").is_none(), "a working task carries none");
     assert_eq!(bench.task(1)["flag"], "");
     clock("updated=unixepoch()-700");
     assert_eq!(bench.task(1)["flag"], "quiet");

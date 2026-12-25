@@ -243,7 +243,7 @@ function eaSyncBody() {
   }
 }
 // What a session asked, when it is waiting for the person.
-const eaQuestion = (t) => (isRunning(t) && t.attention === "asked" ? (t.line || "It is waiting for your answer").trim() : "");
+const eaQuestion = (t) => (isRunning(t) && t.attention === "asked" ? (t.said || t.line || "It is waiting for your answer").trim() : "");
 const eaEvidence = (t) => [t.isolated ? `Its own worktree · branch ${t.branch}` : "", t.checks === "passed" ? "Checks passed" : t.checks === "failed" ? "Checks failed" : ""].filter(Boolean).join(" · ");
 // Only a fingerprint is kept, never the words. A step or the passing of time is not a new decision.
 function eaRevision(t) {
