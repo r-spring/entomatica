@@ -216,7 +216,11 @@ fn unwrap_user_request(raw: &str) -> String {
             return after_open[..end].to_owned();
         }
     }
-    cleaned
+    // A long prompt is cut in the record, and its closing tag with it.
+    match cleaned.strip_prefix("<USER_REQUEST>") {
+        Some(cut) => cut.to_owned(),
+        None => cleaned,
+    }
 }
 
 // A prompt as it is compared: without the space around it, and with one kind of line end.
@@ -290,7 +294,7 @@ fn kind(line: &[u8]) -> Kind {
         return Kind::Tools(tools);
     }
     match step.get("type").and_then(Value::as_str) {
-        Some("USER_INPUT") => Kind::Prompt(text(step.get("content"))),
+        Some("USER_INPUT") => Kind::Prompt(unwrap_user_request(&text(step.get("content"))).trim().to_owned()),
         Some("PLANNER_RESPONSE") => Kind::Reply(text(step.get("content"))),
         Some("ERROR_MESSAGE") => {
             let said = text(step.get("error"));
@@ -416,6 +420,25 @@ mod tests {
         let mut line = serde_json::to_string(&first_step).unwrap();
         line.push('\n');
         fs::write(path, line).unwrap();
+    }
+
+    // Every prompt in a real record has the program's own tags around it. The board shows its
+    // first line on the card, so it is told as the user wrote it.
+    #[test]
+    fn a_prompt_is_read_without_the_tags_around_it() {
+        let root = temp_root("prompt");
+        let after = "\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T18:48:41Z.\n</ADDITIONAL_METADATA>";
+        for (content, prompt) in [
+            (format!("<USER_REQUEST>\nBuild the shed.\n\nThen paint it.\n</USER_REQUEST>{after}"), "Build the shed.\n\nThen paint it."),
+            // A long prompt is cut in the record, and its closing tag with it.
+            ("<USER_REQUEST>\nBuild the shed.\nAnd then".to_owned(), "Build the shed.\nAnd then"),
+            ("Explain <USER_REQUEST> to me".to_owned(), "Explain <USER_REQUEST> to me"),
+            ("Build the shed.".to_owned(), "Build the shed."),
+        ] {
+            write_transcript(&root, "conv", json!({ "type": "USER_INPUT", "status": "DONE", "content": content }));
+            assert_eq!(read(&root, "conv", 0, None).unwrap().events, [Event::Prompt(prompt.to_owned())]);
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
