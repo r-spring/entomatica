@@ -107,9 +107,13 @@ const cardRuns = (gpu) => !!gpu && gpu.driver >= 551 && gpu.memory >= 4 * GB * 0
 
 // The setups this computer can run, the recommended one first. The recommendation is a starting point
 // from what the computer has; the check after installing says how long it really takes.
-// Parakeet on a good processor comes before a graphics card: on a busy 32-thread computer it loaded in
-// about 2 seconds and the card's libraries in 10 or more, so a 2-second sentence took 0.9 seconds after
-// Stop and not 10.9. The card is ahead only once a recording lasts longer than its loading.
+// Parakeet on a large processor comes before a graphics card, because the card's libraries take longer to
+// load. Single runs on a 32-thread computer with every thread busy, in seconds from Stop to the words:
+//   recording     card    processor, 8 threads used    4 used
+//   2 seconds     10.9    0.9
+//   6 seconds      0.9    0.8
+//   30 seconds     0.8    4.0                          6.1
+// So the card is ahead for long recordings, and with fewer than 16 threads (half are used) it goes first.
 function setupsFor(system, language = 'en') {
   const lang = String(language || 'en').toLowerCase().split('-')[0];
   const program = (gpu) => Object.keys(PROGRAMS).find((id) => PROGRAMS[id].platform === system.platform && PROGRAMS[id].arch === system.arch && PROGRAMS[id].gpu === gpu);
@@ -121,7 +125,7 @@ function setupsFor(system, language = 'en') {
     processor && { id: 'parakeet-processor', program: processor, model: 'parakeet-small', name: 'Parakeet, on the processor', about: 'Starts quickly, so a short sentence comes back soonest. A much smaller download. English and 24 other European languages.' },
     processor && { id: 'whisper-processor', program: processor, model: lang === 'en' ? 'whisper-base-en' : 'whisper-base', name: 'Whisper Base, on the processor', about: 'The smallest download, for any computer. It makes more mistakes.' },
   ].filter(Boolean);
-  const [best, why] = strong && parakeet && processor
+  const [best, why] = strong && parakeet && processor && (!card || system.threads >= 16)
     ? ['parakeet-processor', 'your processor and memory are enough, and it starts quickly']
     : card
       ? [parakeet ? 'parakeet-card' : 'whisper-card', parakeet ? 'your graphics card can do more than this processor' : 'your graphics card can run it, and Parakeet does not write your language']
