@@ -565,9 +565,9 @@ fn f225_sweep_plan_enumerates_orphans_and_requires_confirmation() {
     run_git(dir.path(), &["commit", "-m", "unmerged commit"]);
     run_git(dir.path(), &["checkout", "main"]);
 
-    // Create 2 worktree folders under .entomatica/wt/: one owned by task 1, one orphan.
-    let wt_active = dir.path().join(".entomatica").join("wt").join("1");
-    let wt_orphan = dir.path().join(".entomatica").join("wt").join("orphan-77");
+    // Create 2 worktree folders under .entomatica/worktrees/: one owned by task 1, one orphan.
+    let wt_active = dir.path().join(".entomatica").join("worktrees").join("1");
+    let wt_orphan = dir.path().join(".entomatica").join("worktrees").join("orphan-77");
     fs::create_dir_all(&wt_active).expect("mkdir active wt");
     fs::create_dir_all(&wt_orphan).expect("mkdir orphan wt");
     fs::write(wt_orphan.join("leftover.txt"), "hello orphan").expect("write orphan file");
@@ -645,6 +645,21 @@ fn f225_sweep_plan_enumerates_orphans_and_requires_confirmation() {
     assert!(remaining.lines().any(|l| l == "entomatica/1"));
     assert!(remaining.lines().any(|l| l == "entomatica/3"));
     assert!(!remaining.lines().any(|l| l == "entomatica/2"));
+
+    // A worktree git knows, with work that is not committed, is kept; without any, it goes.
+    let wt_real = dir.path().join(".entomatica").join("worktrees").join("88");
+    run_git(dir.path(), &["worktree", "add", "-b", "side", &wt_real.to_string_lossy()]);
+    fs::write(wt_real.join("draft.txt"), "not committed").expect("write draft");
+    let sweep = || {
+        let plan = sweep_plan(dir.path(), &tasks, &SweepOptions::default()).expect("sweep_plan");
+        execute_sweep_plan(dir.path(), &plan, &ConfirmAction::yes(&plan.confirmation_token)).expect("sweep")
+    };
+    let kept = sweep();
+    assert!(kept.removed_worktrees.is_empty() && wt_real.join("draft.txt").exists());
+    assert!(kept.summary_text().contains("which git would not remove"), "{}", kept.summary_text());
+    fs::remove_file(wt_real.join("draft.txt")).expect("remove draft");
+    assert_eq!(sweep().removed_worktrees.len(), 1);
+    assert!(!wt_real.exists());
 }
 
 // ---- F70 / F187: Status-line formatter & CLI aliases --------------------------------------------
@@ -764,9 +779,9 @@ fn f225_sweep_plan_keeps_done_task_and_refuses_symlinks() {
     run_git(dir.path(), &["add", "README.md"]);
     run_git(dir.path(), &["commit", "-m", "base"]);
 
-    let wt_done = dir.path().join(".entomatica").join("wt").join("10");
+    let wt_done = dir.path().join(".entomatica").join("worktrees").join("10");
     let wt_target = dir.path().join("outside-active");
-    let wt_link = dir.path().join(".entomatica").join("wt").join("link-to-active");
+    let wt_link = dir.path().join(".entomatica").join("worktrees").join("link-to-active");
     fs::create_dir_all(&wt_done).expect("mkdir done wt");
     fs::create_dir_all(&wt_target).expect("mkdir target");
     fs::write(wt_target.join("keep.txt"), "do not delete").expect("write keep");

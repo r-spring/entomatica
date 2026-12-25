@@ -78,10 +78,12 @@ fn arrived(prompt: &str) -> Option<&'static str> {
     }
 }
 
+// The first line a person would read: a line that is only a comment, such as the one that names the
+// handoff doc a prompt came from, is passed over.
 fn first_line(text: &str) -> String {
     text.lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
+        .find(|l| !l.is_empty() && !(l.starts_with("<!--") && l.ends_with("-->")))
         .unwrap_or_default()
         .chars()
         .take(200)

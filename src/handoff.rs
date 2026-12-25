@@ -918,7 +918,7 @@ pub fn continuation(db: &mut Board, id: u32, doc: Option<&Doc>, switched: bool) 
         if switched {
             "This task switched to another account or provider and continues here in a fresh session."
         } else {
-            "This task continues here in a fresh session on the same account."
+            "This task continues here in a fresh session."
         }
     );
     let written = match doc {
@@ -1003,7 +1003,7 @@ mod tests {
         let out = continuation(&mut db, id, None, false).unwrap();
         assert!(!out.contains(PROGRESS), "unexpected progress summary:\n{out}");
         assert!(out.contains("Latest assistant reply:\nLast assistant reply before switch."));
-        assert!(out.contains("continues here in a fresh session on the same account."));
+        assert!(out.contains("continues here in a fresh session."));
     }
 
     #[test]

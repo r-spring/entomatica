@@ -1362,7 +1362,8 @@ class Client {
   closedHere(id) {
     if (!this.stopping()) return;
     const task = this.task(id);
-    if (!task || !['running', 'starting'].includes(task.state)) return;
+    // One held by the command keeps running without a terminal: closing its tab ends nothing.
+    if (!task || task.held || !['running', 'starting'].includes(task.state)) return;
     clearTimeout(this.closing.get(id));
     const timer = setTimeout(() => {
       if (this.closing.get(id) !== timer) return;
@@ -3826,12 +3827,14 @@ class Client {
   async loadHandoff(webview) {
     if (!this.awake()) return;
     if (!this.handing()) return this.tooOld('Load handoff', HANDING);
+    let archived = false;
     for (;;) {
       const docs = await this.readList(['handoffs', '--json']);
       if (!docs) return;
       const usable = docs.filter((d) => d && typeof d.name === 'string' && DOC_NAME.test(d.name) && !/[\\/]/.test(d.name));
       if (!usable.length) {
-        vscode.window.showInformationMessage('Entomatica: there are no handoff docs in docs/handoffs yet.');
+        // After the last one was archived here there is nothing to tell.
+        if (!archived) vscode.window.showInformationMessage('Entomatica: there are no handoff docs in docs/handoffs yet.');
         return;
       }
       const archive = { iconPath: new vscode.ThemeIcon('archive'), tooltip: 'Archive: move this doc to docs/handoffs/archive. You confirm first.' };
@@ -3861,7 +3864,10 @@ class Client {
           { modal: true, detail: 'It moves to docs/handoffs/archive. Nothing is committed: that is yours to do.' },
           yes,
         );
-        if (answer === yes) await this.call(['handoffs', 'archive', picked.item.name], true);
+        if (answer === yes) {
+          const out = await this.call(['handoffs', 'archive', picked.item.name], true);
+          archived = archived || !!(out && out.ok);
+        }
         continue; // the list again, without the doc that moved
       }
       const doc = await this.readObject(['handoffs', '--show', picked.item.name, '--json']);
@@ -4239,7 +4245,7 @@ class Client {
     if (provider === 'antigravity') return this.signInTerminal(provider, '', false);
     const name = PROVIDERS[provider];
     const typed = await vscode.window.showInputBox({
-      title: `Add a ${name} sign-in`,
+      title: `Add a ${name} account`,
       prompt: `A short name for it, such as work. A task names it to run on it. Entomatica makes an empty folder where ${name} keeps this sign-in, then ${name}\u2019s own sign-in opens in a terminal.`,
       validateInput: (value) => (ACCOUNT_NAME.test(String(value || '').trim()) ? undefined : 'Use letters, digits and - _ . @ only, and do not start with -.'),
     });
@@ -4427,7 +4433,7 @@ class Client {
     }
     // A session that has already ended, or a task queued again, needs nothing ended first.
     if (['review', 'failed', 'queued'].includes(task.state)) return this.finishMove(id, plan);
-    const goes = plan.next.called ? `carries on on ${plan.next.called}` : 'carries on';
+    const goes = plan.next.called ? `carries on with ${plan.next.called}` : 'carries on';
     const wait = { ...plan, timer: undefined };
     this.pendingMoves.set(id, wait);
     wait.timer = setTimeout(() => {
@@ -4529,7 +4535,7 @@ class Client {
     const called = plan.chosen || account === plan.next.account ? plan.next.called : account || `${PROVIDERS[plan.provider]}\u2019s own sign-in`;
     if (!plan.chosen) this.savePref(`ui.account.${plan.provider}`, JSON.stringify(account));
     const why = shown() ? this.startHeld(task) : 'The board does not show it yet: press Start on its card.';
-    vscode.window.showInformationMessage(`Entomatica: ${name} carries on${called ? ` on ${called}` : ''}, in a new conversation.${why ? ` It waits in Queued. ${why}` : ''}`);
+    vscode.window.showInformationMessage(`Entomatica: ${name} carries on${called ? ` with ${called}` : ''}, in a new conversation.${why ? ` It waits in Queued. ${why}` : ''}`);
     if (!why) await this.start(id);
   }
 
@@ -4672,6 +4678,21 @@ class Client {
       // The list shows it on or off when it comes back.
       await this.call(['prompts', 'save', '--id', picked.item.id, picked.item.enabled ? '--off' : '--on']);
     }
+  }
+
+  // What "Review diff with…" offers: every model the providers listed, as one list.
+  async reviewModels() {
+    if (!this.models) await this.readModels();
+    return Object.keys(PROVIDERS).flatMap((provider) => {
+      const row = this.models && this.models[provider];
+      return ((row && row.choices) || []).filter((c) => !c.hidden).map((c) => ({ label: c.label, description: PROVIDERS[provider], provider, model: c.value }));
+    });
+  }
+
+  // The tasks whose diff can be reviewed: those with a worktree of their own that have run.
+  reviewable() {
+    const board = this.state && this.state.mode === 'board' ? this.board : undefined;
+    return (board ? board.tasks : []).filter((t) => t.isolated && t.attempt > 0).map((t) => ({ id: t.id, title: t.title, state: t.state })).reverse();
   }
 
   // What every page is told of the models: the lists, which providers are being asked now, and why
@@ -8386,7 +8407,8 @@ function activate(context) {
         if (!o.ok) throw new Error(o.error || 'review command failed');
         return o.stdout;
       }),
-      models: async () => [],
+      models: () => client.reviewModels(),
+      tasks: () => client.reviewable(),
       start: (taskId) => client.runQuiet(['start', String(taskId)]),
     });
     reviewEditor.register(context);
@@ -8421,14 +8443,21 @@ function activate(context) {
       }
       const count = Array.isArray(plan && plan.to_park) ? plan.to_park.length : 0;
       const pick = await vscode.window.showWarningMessage(
-        `Park ${count} active task session(s) and scan orphan worktrees?`,
+        `Park ${count} active ${count === 1 ? 'session' : 'sessions'} and look for leftover worktrees?`,
         { modal: true },
         'Confirm',
       );
       if (pick !== 'Confirm') return undefined;
       const parked = token ? await client.runQuiet(['park', '--confirm', token], 30000) : { ok: true };
       if (!parked.ok) return bell.push({ kind: 'error', title: 'Park and sweep failed', detail: String(parked.error || '') });
-      return bell.push({ kind: 'info', title: 'Park and sweep completed', detail: `${count} session(s) parked; orphan worktrees scanned.` });
+      // Nothing is removed here: the command lists what is left over, and removes it on its own yes.
+      const swept = await client.runQuiet(['sweep', '--json'], 30000);
+      let left;
+      try {
+        left = JSON.parse(swept.ok ? swept.stdout : '').orphan_worktrees.length;
+      } catch { /* the count is not known */ }
+      const folders = left === undefined ? 'The leftover worktrees could not be read.' : left ? `${left} leftover ${left === 1 ? 'worktree' : 'worktrees'}: run  entomatica sweep  to see and remove.` : 'No leftover worktrees.';
+      return bell.push({ kind: 'info', title: 'Sessions parked', detail: `${count} ${count === 1 ? 'session' : 'sessions'} parked. ${folders}` });
     }),
     vscode.commands.registerCommand('entomatica.setupLocalSpeech', () => speechWizard.runLocalSpeechWizard({ vscode, config: { update: (key, value) => client.saveSpeech({ [key]: value }) } })),
     vscode.commands.registerCommand('entomatica.parakeetFiles', async () => {

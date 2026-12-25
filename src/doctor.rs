@@ -132,7 +132,13 @@ fn board(db: &mut Board, checks: &mut Vec<Value>) -> Result<()> {
         "slots",
         "Slots",
         "ok",
-        format!("{} of {} in use, {} tasks", snapshot.occupied, snapshot.limit, snapshot.tasks.len()),
+        format!(
+            "{} of {} in use, {} task{}",
+            snapshot.occupied,
+            snapshot.limit,
+            snapshot.tasks.len(),
+            if snapshot.tasks.len() == 1 { "" } else { "s" }
+        ),
     ));
     for task in &snapshot.tasks {
         if task.state == "interrupted" {

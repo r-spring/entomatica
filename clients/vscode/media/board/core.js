@@ -185,7 +185,9 @@ function eventWord(e) {
   switch (e.kind) {
     case "added": return "Added";
     case "state": return STATE_WORDS[data] || data;
-    case "exit": return data === "" ? "Ended" : "Ended with exit code " + data;
+    // The command writes "exit 1", "no exit code", or why its session ended in words.
+    case "exit": { const code = /^(?:exit )?(-?\d+)$/.exec(data);
+      return code ? "Ended with exit code " + code[1] : data === "no exit code" ? "Ended without an exit code" : data ? "Ended: " + data : "Ended"; }
     case "stop": return "Stopped by you";
     case "attention": return data === "asked" ? "Asked you something" : data === "idle" ? "Turn ended" : data === "working" ? "Working"
       : data === "background" ? "Its turn left work running" : "";
@@ -228,8 +230,9 @@ function takeEvents(events) {
     const last = list[list.length - 1];
     if (last && last.id >= e.id) continue;
     // The same step many times in a row is one line that moves forward.
-    if (last && last.text === text && t - last.t < 60_000) { last.id = e.id; last.t = t; last.n = (last.n || 1) + 1; if (tip) last.tip = tip; continue; }
-    list.push(tip ? { id: e.id, t, text, tip } : { id: e.id, t, text });
+    // The board and the session's own hook may both tell of one step ("Turn ended"): that is one, not two.
+    if (last && last.text === text && t - last.t < 60_000) { last.id = e.id; last.t = t; if (e.kind === last.kind) last.n = (last.n || 1) + 1; if (tip) last.tip = tip; continue; }
+    list.push({ id: e.id, t, text, kind: e.kind, ...(tip ? { tip } : {}) });
     if (list.length > MOST_ACTIVITY) list.splice(0, list.length - MOST_ACTIVITY);
   }
 }

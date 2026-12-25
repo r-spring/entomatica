@@ -5,7 +5,7 @@ A board for the standalone `entomatica` command, in the sidebar or an editor tab
 ## Using it
 
 1. Install the extension. On 64-bit Windows and Linux (x64) it brings its own `entomatica` command. On other systems, install the command first: see the [command reference](reference.md#build-and-install).
-2. Click the four-petal Entomatica button in the activity bar.
+2. Click the Entomatica button (two stacked diamonds) in the activity bar.
 3. In a folder with no board, choose **Create board**. This makes a private `.entomatica` folder there.
 4. Choose **New task**. Write what it should do, choose an agent, its model, effort and permissions, where it opens and which sign-in it uses, and choose **Add task**, which adds it and starts it where it opens. It stays queued while every slot is in use or while it waits for another task. **Queue task** adds it without starting it. The next New task form, in every view and window of the board, starts on the same agent and switches, and each agent keeps the sign-in, model, effort, permissions and place its own last task used. An agent with no task yet starts on its most permissive permission. **What new tasks start on**, in Controls, fixes any of these for one agent. A form you have changed or written in and not sent keeps your choices.
 5. Choose **Start** on a queued task.

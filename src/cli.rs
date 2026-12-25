@@ -3530,7 +3530,7 @@ fn command() -> Result<u8> {
                 .filter(|t| !t.session.is_empty())
                 .map(|t| t.session)
                 .collect();
-            let cfg = crate::discover::DiscoverConfig::default();
+            let cfg = crate::discover::DiscoverConfig::for_machine();
             let report = crate::discover::discover_sessions(&db.project, &cfg, &tracked, &tombstones);
             if o.has("json") {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -3708,7 +3708,11 @@ fn command() -> Result<u8> {
                         db.ask_stop(entry.id).map(|_| ())
                     }
                 })?;
-                println!("{}", serde_json::to_string_pretty(&out)?);
+                if o.has("json") {
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    println!("{}", out.summary_text());
+                }
             } else if o.has("json") {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
@@ -3732,7 +3736,11 @@ fn command() -> Result<u8> {
                 let mut confirm = crate::setup::ConfirmAction::yes(tok);
                 confirm.allow_unmerged_branches = o.has("allow-unmerged");
                 let out = crate::setup::execute_sweep_plan(&db.project, &plan, &confirm)?;
-                println!("{}", serde_json::to_string_pretty(&out)?);
+                if o.has("json") {
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    println!("{}", out.summary_text());
+                }
             } else if o.has("json") {
                 println!("{}", serde_json::to_string_pretty(&plan)?);
             } else {
