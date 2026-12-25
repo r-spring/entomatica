@@ -103,9 +103,11 @@
       const cardId = input.cardId != null && String(input.cardId).trim() ? String(input.cardId).trim() : undefined;
       const at = typeof input.at === 'string' && input.at.trim() ? input.at.trim() : this.now().toISOString();
 
+      // The same thing again is the same line, until that line was read: then it is news.
       const head = this.items[0];
       if (
         head
+        && head.id !== this.lastReadId
         && head.kind === kind
         && head.title === title
         && (head.detail || '') === (detail || '')

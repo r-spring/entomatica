@@ -272,7 +272,12 @@ if (typeof ResizeObserver === "function") {
     else { placeFilters(); placeAccounts(); }
   }).observe(boardRoot);
 }
-document.addEventListener("visibilitychange", () => document.body.classList.toggle("page-hidden", document.hidden));
+// A change of VS Code's own theme is said by the body's classes alone, with no message to draw for.
+if (typeof MutationObserver === "function") {
+  let drawnKind = BoardTheme.kind();
+  new MutationObserver(() => { const kind = BoardTheme.kind(); if (kind !== drawnKind) { drawnKind = kind; render(); } }).observe(document.body, { attributes: true, attributeFilter: ["class"] });
+}
+document.addEventListener("visibilitychange",() => document.body.classList.toggle("page-hidden", document.hidden));
 // The bell's popover and the Accounts card close on a click elsewhere or on Escape.
 document.addEventListener("pointerdown", (e) => {
   const pop = typeof notifBoardPopup === "function" ? notifBoardPopup() : null;
