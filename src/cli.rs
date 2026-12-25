@@ -1555,8 +1555,9 @@ fn pref_name(key: &str) -> Result<&str> {
 }
 
 // Settings a session may not change for the person: what the board lets sessions do, whether their
-// Finish pushes and clears the task's folder away, and which permissions New task starts on.
-const POLICY_PREFS: [&str; 10] = [
+// Finish pushes and clears the task's folder away, which permissions New task starts on, whether a
+// task may start on a sign-in at its limit, where Codex runs, and how long records are kept.
+const POLICY_PREFS: [&str; 13] = [
     "ui.auto_delegate",
     "ui.auto_delegate_limits",
     "ui.strict_models",
@@ -1567,6 +1568,9 @@ const POLICY_PREFS: [&str; 10] = [
     "ui.prune-worktree-on-finish",
     "ui.new-task",
     "ui.carry-permission",
+    "ui.limits.strict",
+    "ui.codex.wsl",
+    "ui.retention_days",
 ];
 
 fn parse_check_timeout(raw: Option<String>) -> Result<Option<u64>> {
@@ -3947,7 +3951,7 @@ fn command() -> Result<u8> {
             let caller = own_checked()?;
             // F188 security gate: a session can NEVER pass --user by itself to approve or deny.
             if matches!(cmd, "approve" | "deny") && caller.is_some() && raw.iter().any(|a| a == "--user") {
-                bail!("{cmd}: --user is only accepted from Robert's own terminal or UI, never from an agent session. Pass --token with Robert's operator token if he gave you one.");
+                bail!("{cmd}: --user is only accepted from the user's own terminal or editor, never from an agent session. Pass --token with the user's operator token if they gave you one.");
             }
             let conn = crate::claim::open(db.state_dir())?;
             let cards: Vec<crate::claim::Card> = db

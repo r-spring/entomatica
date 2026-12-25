@@ -336,7 +336,8 @@ function saveLook(patch) {
 function boardPref(key, fallback) {
   const text = state.prefs?.["ui." + key];
   if (typeof text !== "string") return fallback;
-  try { return JSON.parse(text); } catch { return fallback; }
+  // A word set from a terminal may be there without its quotes.
+  try { return JSON.parse(text); } catch { return typeof fallback === "string" ? text : fallback; }
 }
 function saveBoardPref(key, value) {
   const text = JSON.stringify(value);
