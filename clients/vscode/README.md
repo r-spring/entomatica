@@ -5,11 +5,19 @@
 <p align="center"><b>All your AI accounts in one workspace. One extension to rule them all, and in the dark theme bind them.</b></p>
 
 <p align="center">
-<a href="https://marketplace.visualstudio.com/items?itemName=r-spring.entomatica">VS Code Marketplace</a> ·
-<a href="https://open-vsx.org/extension/r-spring/entomatica">Open VSX (VSCodium)</a> ·
-<a href="https://github.com/r-spring/entomatica/releases/latest">Downloads</a> ·
-<a href="https://entomati.ca">entomati.ca</a> ·
-<a href="https://buymeacoffee.com/r.spring">Buy me a beer 🍺</a>
+<a href="https://marketplace.visualstudio.com/items?itemName=r-spring.entomatica"><img src="https://img.shields.io/badge/VS_Code-Marketplace-0078D4" alt="VS Code Marketplace"></a>
+<a href="https://open-vsx.org/extension/r-spring/entomatica"><img src="https://img.shields.io/open-vsx/v/r-spring/entomatica?label=Open%20VSX" alt="Open VSX version"></a>
+<a href="https://github.com/r-spring/entomatica/releases/latest"><img src="https://img.shields.io/github/v/release/r-spring/entomatica" alt="Latest release"></a>
+<a href="https://github.com/r-spring/entomatica/blob/main/LICENSE"><img src="https://img.shields.io/github/license/r-spring/entomatica" alt="License"></a>
+<a href="https://github.com/r-spring/entomatica#no-telemetry"><img src="https://img.shields.io/badge/telemetry-none-2ea44f" alt="No telemetry"></a>
+<a href="https://github.com/r-spring/entomatica#built-in-rust-for-solo-coders"><img src="https://img.shields.io/badge/built_in-Rust-B7410E?logo=rust" alt="Built in Rust"></a>
+<a href="https://entomati.ca"><img src="https://img.shields.io/badge/web-entomati.ca-5B5BD6" alt="entomati.ca"></a>
+</p>
+
+<p align="center">
+<a href="https://buymeacoffee.com/r.spring"><img src="https://img.shields.io/badge/Buy_me_a_beer-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black" alt="Buy me a beer"></a>
+<a href="https://github.com/sponsors/r-spring"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
+<a href="https://github.com/r-spring/entomatica"><img src="https://img.shields.io/badge/Star_this_repo-24292F?style=for-the-badge&logo=github&logoColor=white" alt="Star this repo"></a>
 </p>
 
 **Want to use every AI sub across multiple providers through one interface, instead of constantly switching back and forth?**
@@ -69,6 +77,12 @@ The engine is written in Rust and runs without an editor too: `entomatica watch`
 ## Please complain!
 
 If you think I missed something, [PLEASE COMPLAIN](https://github.com/r-spring/entomatica/issues)! I'm just one guy, but I'll do my best to include it or fix it, especially if you [buy me a beer](https://buymeacoffee.com/r.spring) or [sponsor me on GitHub](https://github.com/sponsors/r-spring). I only have so many tokens to burn, but I really will do my best. You don't even have to be nice about it :D
+
+<p align="center">
+<a href="https://buymeacoffee.com/r.spring"><img src="https://img.shields.io/badge/Buy_me_a_beer-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black" alt="Buy me a beer"></a>
+<a href="https://github.com/sponsors/r-spring"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
+<a href="https://github.com/r-spring/entomatica"><img src="https://img.shields.io/badge/Star_this_repo-24292F?style=for-the-badge&logo=github&logoColor=white" alt="Star this repo"></a>
+</p>
 
 ---
 
