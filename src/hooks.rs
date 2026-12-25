@@ -742,6 +742,9 @@ pub(crate) struct Told {
     pub background: Option<background::Left>,
     pub agent: Option<String>,
     pub inner: bool,
+    pub who: Option<String>,
+    pub asks: Option<String>,
+    pub ran: Option<i64>,
 }
 
 impl Told {
@@ -768,6 +771,9 @@ impl Told {
             background: self.background.clone(),
             agent: self.agent.clone(),
             inner: self.inner,
+            who: self.who.as_deref(),
+            asks: self.asks.clone(),
+            ran: self.ran,
         }
     }
 }
@@ -914,6 +920,12 @@ pub(crate) fn told(provider: &str, event: &Value) -> Told {
     }
     // Any report that carries a sub-agent's id says that sub-agent is still there.
     told.inner = inner;
+    // Which sub-agent, so that the task stops asking once that one's request was answered.
+    if inner {
+        told.who = Some(word("agent_id").to_owned());
+        told.asks = (attention == Some("asked")).then(|| same(tool, input));
+        told.ran = event.get("duration_ms").and_then(Value::as_f64).map(|ms| ms as i64);
+    }
     // The main session's last word says whether its turn is over. The end of a turn says it is;
     // any word but these says it is at work, which errs toward holding a delivery back. A
     // notification says neither: Claude Code sends one for a permission prompt within a turn,
