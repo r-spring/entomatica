@@ -75,6 +75,8 @@ test('a card in each state offers these buttons and no others', () => {
   assert.deepEqual(card({ state: 'running', group: 'review', attention: 'idle', ...panel }).main, ['Open panel', 'Resume', 'Finish']);
   assert.deepEqual(card({ state: 'running', attention: 'working', ...panel }).main, ['Open panel']);
   assert.deepEqual(card({ state: 'done', ...panel }).main, ['Resume']);
+  assert.match(card({ state: 'review', ...panel }).tip('Open panel'), /^Open this conversation in Claude’s panel/);
+  assert.match(card({ state: 'review', provider: 'grok', ...panel }).tip('Open panel'), /^Open Grok’s panel, at the conversation it has in front/);
   assert.deepEqual(card({ state: 'review' }).more, ['Run checks', 'Mark done', 'Carry on…', 'Message…', ...common, 'View transcript', 'Edit…', 'Delete…']);
   assert.deepEqual(card({ state: 'review', isolated: true }).main, ['Resume', 'Finish']);
   assert.deepEqual(card({ state: 'review', isolated: true }).more,

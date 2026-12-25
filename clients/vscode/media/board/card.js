@@ -440,7 +440,10 @@ function cardActions(t, full) {
     main.push(taskAction(t, "Confirm it stopped…", "resolve", "Its terminal went away. Check that the program has stopped, then confirm.", "b-pri"));
   } else if (t.state === "failed") main.push(resume("b-pri"));
   else if (t.state === "review" || t.state === "done") {
-    if (inReview && t.place === "panel" && t.sessionId) main.push(taskAction(t, "Open panel", "show", `Open this conversation in ${panelName(t)}, to read it or to write to it. Nothing is sent.`));
+    // Grok's extension opens its panel, but has no command that opens one conversation in it.
+    if (inReview && t.place === "panel" && t.sessionId) main.push(taskAction(t, "Open panel", "show", t.provider === "grok"
+      ? "Open Grok’s panel, at the conversation it has in front. Resume opens this one again."
+      : `Open this conversation in ${panelName(t)}, to read it or to write to it. Nothing is sent.`));
     main.push(resume());
   }
   if (inReview && isRunning(t)) main.push(resume());
