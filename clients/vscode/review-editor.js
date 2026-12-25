@@ -51,7 +51,10 @@ function reviewText(summary) {
     ...(s.local || []).map((e) => `# ${e.state} ${JSON.stringify(e.path)}${e.state === '??' ? ' (untracked, contents omitted)' : ''}`),
     s.local_patch ? String(s.local_patch).replace(/\r?\n$/, '') : '',
   ].filter(Boolean);
-  return { text: description.concat(working).join('\n'), localStart: description.join('\n').split(/\r?\n/).length };
+  // The editor also breaks a line at a carriage return on its own, which git and the engine do not:
+  // it is shown as a mark, so that a row here stays a line of the document.
+  const text = description.concat(working).join('\n').replace(/\r(?!\n)/g, '\u240d');
+  return { text, localStart: description.join('\n').split(/\r?\n/).length };
 }
 
 function unescapeCQuoted(inner) {
@@ -214,6 +217,7 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
     disposables.push(vscode.workspace.onDidCloseTextDocument((doc) => {
       const key = doc && doc.uri && doc.uri.toString();
       if (!key || !key.startsWith(`${SCHEME}:`)) return;
+      if (doc.isClosed === false) return; // Only its language changed, which VS Code also reports here.
       const review = reviews.get(key);
       if (!review) return;
       for (const t of review.threads) t.dispose();
@@ -223,7 +227,10 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
 
   const json = async (args) => JSON.parse(await cli(args));
 
-  function showNotes(review, notes) {
+  // On the review its document shows now: `of` may have been closed, or opened again, meanwhile.
+  function showNotes(of, notes) {
+    const review = reviews.get(of.uri.toString());
+    if (!review) return;
     for (const t of review.threads) t.dispose();
     review.threads = [];
     review.notes = notes || [];
@@ -271,7 +278,7 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
     if (old) changed.fire(uri);
     const doc = await vscode.workspace.openTextDocument(uri);
     await vscode.window.showTextDocument(doc, { preview: false });
-    showNotes(review, summary.notes);
+    if (reviews.get(uri.toString()) === review) showNotes(review, summary.notes);
     return review;
   }
 

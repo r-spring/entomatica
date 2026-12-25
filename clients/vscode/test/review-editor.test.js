@@ -251,6 +251,56 @@ test('PATCH_CAP wording, CRLF localStart, C-quoted diffPath, reopen change event
   assert.ok(h.calls.threads.every((t) => t.disposed));
 });
 
+test('a lone carriage return inside a changed line does not move the notes below it', async () => {
+  // The editor breaks a line at \r\n, \r and \n alike, git and the engine only at \n.
+  const patch = ['diff --git a/a.txt b/a.txt', '--- a/a.txt', '+++ b/a.txt', '@@ -1,3 +1,3 @@', '-10%\r20%\r30%\r', '+10%\r90%\r', ' kept\r', '-two\r', '+TWO\r', ''].join('\n');
+  const h = harness({ diff: summary({ patch, clean: false, local: [{ state: 'M', path: 'a.txt' }], local_patch: patch }), respond: (kind) => (kind === 'input' ? 'Why?' : undefined) });
+  const review = await h.editor.open(1, 'Edit a');
+  const shown = h.vscode.window.activeTextEditor.document.getText().split(/\r\n|\r|\n/);
+  assert.deepEqual(shown, review.rows, 'a row of the review is a line of the document');
+  assert.match(shown.join('\n'), /^\+10%.90%$/m);
+
+  h.select(shown.indexOf('+TWO'));
+  await h.editor.addNote();
+  const args = h.calls.cli.at(-1);
+  assert.deepEqual([args[args.indexOf('--file') + 1], args[args.indexOf('--line') + 1], args[args.indexOf('--side') + 1]], ['a.txt', '3', 'new']);
+  assert.equal(h.calls.threads.at(-1).range.start.line, shown.indexOf('+TWO'));
+});
+
+test('changing the review document\u2019s language keeps the review and its notes', async () => {
+  const h = harness({ diff: summary({ notes: [{ id: 1, file: 'a.txt', line: 2, side: 'new', body: 'Why?' }] }) });
+  const review = await h.editor.open(1, 'Edit a');
+  // VS Code says a document closed, then opened, when its language changes. It is still open.
+  h.closeDocument({ ...h.vscode.window.activeTextEditor.document, isClosed: false });
+  assert.equal(h.editor.reviews.get(review.uri.toString()), review);
+  assert.equal(h.calls.threads.at(-1).disposed, false);
+  h.closeDocument({ ...h.vscode.window.activeTextEditor.document, isClosed: true });
+  assert.equal(h.editor.reviews.size, 0);
+  assert.equal(h.calls.threads.at(-1).disposed, true);
+});
+
+test('a review opened twice at once, or closed while a note is saved, leaves no comment behind', async () => {
+  const note = { id: 1, file: 'a.txt', line: 2, side: 'new', body: 'Why?' };
+  const shownNow = (h) => h.calls.threads.filter((t) => !t.disposed).length;
+  const twice = harness({ diff: summary({ notes: [note] }) });
+  await Promise.all([twice.editor.open(1, 'Edit a'), twice.editor.open(1, 'Edit a')]);
+  assert.equal(shownNow(twice), 1, 'the note shows once');
+
+  let saved;
+  const h = harness({
+    respond: (kind) => (kind === 'input' ? 'Why?' : undefined),
+    onCli: (args) => (args[1] === 'note' ? new Promise((resolve) => { saved = () => resolve(JSON.stringify({ notes: [note] })); }) : undefined),
+  });
+  const review = await h.editor.open(1, 'Edit a');
+  h.select(review.rows.indexOf('+TWO'));
+  const adding = h.editor.addNote();
+  while (!saved) await new Promise((resolve) => setImmediate(resolve));
+  h.closeDocument({ ...h.vscode.window.activeTextEditor.document, isClosed: true });
+  saved();
+  assert.equal((await adding).notes.length, 1, 'the note is stored all the same');
+  assert.equal(shownNow(h), 0, 'nothing shows for a review that is no longer open');
+});
+
 test('saveFromReply guards busy/validation/failure and removeNote removes a note thread', async () => {
   let failSave = true;
   const h = harness({

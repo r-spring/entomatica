@@ -222,6 +222,35 @@ test('send carries the planner settings, and an Orchestrator with settings gets 
   await assert.rejects(panel.send('c1', 'x', { model: 'gemini-pro-orchestrator', orchestrator: { executor: 'nope' } }), /Unknown Orchestrator executor nope\./);
 });
 
+test('a message still waiting for the model list when its conversation is stopped is never sent', async () => {
+  let answerModels;
+  const f = fakeHost({
+    GetCascadeModelConfigData: () => new Promise((resolve) => { answerModels = () => resolve({ clientModelConfigs: MODELS }); }),
+    GetAllCascadeTrajectories: { trajectorySummaries: {} }, CancelCascadeInvocation: {}, SendUserCascadeMessage: {},
+  });
+  const panel = agy.create(f.host);
+  const waiting = () => new Promise((resolve) => setImmediate(resolve));
+
+  const sending = panel.send('c1', 'Do the task.', { model: 'carbon' });
+  const refused = assert.rejects(sending, /stopped before its message was sent/);
+  await waiting();
+  await panel.stop('c1');
+  answerModels();
+  await refused;
+  assert.ok(!f.posts.some((p) => p.op === 'SendUserCascadeMessage'), 'no turn starts after Stop');
+
+  // Stop is about that message only: the next one goes out, and so does another conversation's.
+  for (const [id, stopped] of [['c1', undefined], ['c2', 'c1']]) {
+    const next = panel.send(id, 'Go on.', { model: 'carbon' });
+    await waiting();
+    if (stopped) await panel.stop(stopped);
+    answerModels();
+    await next;
+    assert.equal(f.posts.at(-1).op, 'SendUserCascadeMessage');
+    assert.equal(f.posts.at(-1).request.cascadeId, id);
+  }
+});
+
 test('a refused connection is tried again, and a missing server or a bad answer says so', async () => {
   let posts = 0;
   const f = fakeHost();
