@@ -2,7 +2,6 @@
 // Focused unit tests for Wave 2 UI & speech modules:
 //   - clients/vscode/media/board/notifications.js (F225 Notification Bell + ring buffer)
 //   - clients/vscode/media/board/drafts.js        (F229 sidebar<->tab draft sync + F127 paste image)
-//   - clients/vscode/media/board/card-parts.js    (F192/F198 part visibility + F225 cache warmth cue)
 //   - clients/vscode/speech-wizard.js             (F221 local Whisper/Parakeet verification & file wrapper)
 // Zero real VS Code windows, zero downloads, zero network calls, temp dirs only.
 
@@ -14,7 +13,6 @@ const path = require('node:path');
 
 const notifications = require('../media/board/notifications.js');
 const drafts = require('../media/board/drafts.js');
-const cardParts = require('../media/board/card-parts.js');
 const speechWizard = require('../speech-wizard.js');
 
 function withTempDir(fn) {
@@ -192,45 +190,6 @@ test('drafts: paste-image filter ignores text pastes, enforces 20 MB cap, and in
     inserted.value,
     'Inspect this screenshot:\n[attached image: C:/repo/.entomatica/attachments/shot.png]\n[attached file: C:/repo/notes.pdf]\nThen fix it.',
   );
-});
-
-// ---- F192 / F198 / F225: Card parts visibility & prompt-cache warmth cue ------------------------
-
-test('card-parts: resolves visibility across prefs/presets/F198 context and computes 5-minute cache warmth cue', () => {
-  assert.equal(cardParts.resolvePartVisibility('timeline', {}, {}, 'everyday').visible, false);
-  assert.equal(cardParts.resolvePartVisibility('timeline', {}, {}, 'full').visible, true);
-  assert.equal(cardParts.resolvePartVisibility('checks', { checks: 'collapsed' }, {}, 'full').collapsed, true);
-  assert.equal(cardParts.resolvePartVisibility('checks', {}, { checks: false }, 'full').visible, false);
-
-  assert.equal(cardParts.featureSettingsTopic('dictate'), 'speech');
-  assert.equal(cardParts.featureSettingsTopic('cacheWarmth'), 'card.cacheWarmthCue');
-  const ctx = JSON.parse(cardParts.featureContextAttr('dictate'));
-  assert.equal(ctx.entomaticaFeatureSettings, 'dictate');
-  assert.equal(ctx.preventDefaultContextMenuItems, false);
-
-  const nowMs = 1_766_000_300_000;
-  // 2 minutes ago in Unix seconds -> ~3m left.
-  const reviewTask = {
-    id: 7,
-    state: 'review',
-    group: 'review',
-    session: 'sess-123',
-    updated: Math.floor((nowMs - 120_000) / 1000),
-  };
-  const warm = cardParts.cardCacheWarmth(reviewTask, { nowMs, enabled: true });
-  assert.ok(warm);
-  assert.equal(warm.label, 'Cache warm \u00b7 ~3m left');
-  assert.equal(warm.tooltip, cardParts.CACHE_WARMTH_TOOLTIP);
-
-  // Under 1 minute left -> <1m left.
-  const almostCold = { ...reviewTask, updated: Math.floor((nowMs - 260_000) / 1000) };
-  assert.equal(cardParts.cardCacheWarmth(almostCold, { nowMs, enabled: true }).label, 'Cache warm \u00b7 <1m left');
-
-  // Expired (>5 min), disabled, queued, or no session -> null.
-  assert.equal(cardParts.cardCacheWarmth({ ...reviewTask, updated: Math.floor((nowMs - 301_000) / 1000) }, { nowMs, enabled: true }), null);
-  assert.equal(cardParts.cardCacheWarmth(reviewTask, { nowMs, enabled: false }), null);
-  assert.equal(cardParts.cardCacheWarmth({ ...reviewTask, state: 'queued', group: 'queued' }, { nowMs, enabled: true }), null);
-  assert.equal(cardParts.cardCacheWarmth({ ...reviewTask, session: '' }, { nowMs, enabled: true }), null);
 });
 
 // ---- F221: Guided local speech setup wizard & Parakeet file wrapper (zero downloads/cloud) ------

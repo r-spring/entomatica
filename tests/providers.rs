@@ -1346,7 +1346,9 @@ fn reports() {
     };
     assert_eq!(bench.task(1)["flag"], "");
     clock("began=NULL,updated=unixepoch()-30");
-    assert_eq!(bench.task(1)["flag"], "unstarted");
+    assert_eq!(bench.task(1)["flag"], "");
+    clock("began=NULL,updated=unixepoch()-70");
+    assert_eq!(bench.task(1)["flag"], "quiet");
     let hook = |event: Value| bench.hook(1, 1, event);
     let said = |name: &str, more: Value| {
         let mut event = json!({ "hook_event_name": name, "session_id": "claude-session-1" });
@@ -1366,7 +1368,7 @@ fn reports() {
             json!({ "tool_name": "Edit", "tool_input": { "file_path": "C:\\work\\a.rs", "old_string": "a" } }),
         );
     }
-    assert_eq!(bench.task(1)["flag"], "repeating");
+    assert_eq!(bench.task(1)["flag"], "", "a report ends Quiet, and the same call again is no mark");
     said(
         "PostToolUseFailure",
         json!({ "tool_name": "Bash", "tool_input": { "command": "false" } }),

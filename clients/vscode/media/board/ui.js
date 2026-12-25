@@ -135,8 +135,8 @@ function ageText(at, form) {
   // How long a session has waited for an answer, and how long work has waited for review.
   if (form === "wait" && age) return age === "now" ? "Waiting for you since just now" : `Waiting for you for ${age}`;
   if (form === "review" && age) return age === "now" ? "In review since just now" : `In review for ${age}`;
-  // A running session that has reported nothing for a long while (card.js, staleSince).
-  if (form === "stale") return age && age !== "now" ? `Stale ${age}` : "Stale";
+  // A running session that has reported nothing for a while (card.js, quietSince).
+  if (form === "quiet") return age && age !== "now" ? `Quiet ${age}` : "Quiet";
   return (form === "short" || !age) ? age : age === "now" ? "Updated just now" : `Updated ${age} ago`;
 }
 const ageSpan = (at, form) => el("span", { className: "age", textContent: ageText(Number(at), form), title: at ? stamp(Number(at)) : "", data: { age: String(at || ""), ageForm: form } });
@@ -201,12 +201,11 @@ function syncFilterChips(container, model, filter, onPick) {
 function summaryRoot(tag, className, m, ...kids) {
   const on = boardUi.sel === m.id;
   return el(tag, {
-    className: `${className} ${STATUS_INFO[m.status].cls}${on ? " on" : ""}${m.pinned ? " pinned" : ""}`,
-    data: { id: m.id, status: m.status, provider: providerKey(m.t), ...(m.pinned ? { pinned: "true" } : {}) },
+    className: `${className} ${STATUS_INFO[m.status].cls}${on ? " on" : ""}`,
+    data: { id: m.id, status: m.status, provider: providerKey(m.t) },
     attr: on ? { "aria-current": "true" } : undefined,
   }, ...kids);
 }
-const summaryBadges = (m) => m.pinned ? [el("span", { className: "pin-mark", ariaLabel: "Pinned", title: "Pinned to the top of its column" }, icon("pin"))] : [];
 const summaryTitle = (m) => el("button", { type: "button", className: "tt", textContent: m.title, title: m.title, data: { open: "", focusKey: `tt:${m.id}` } });
 // How long ago a live line was said, by the second, as the original app's live line counted
 // (media/board/card.js, its data-live-line spans ticked each second;
@@ -279,7 +278,7 @@ function applyTreeAttrs(node, tree) {
 function summaryTile(m, { tree = null } = {}) {
   const tile = summaryRoot("article", "tile", m,
     treeGutter(tree), treeOrigin(tree),
-    el("div", { className: "t-h" }, ...summaryBadges(m), el("h3", {}, summaryTitle(m)), eaBadge(m), ageSpan(m.age, "short")),
+    el("div", { className: "t-h" }, el("h3", {}, summaryTitle(m)), ageSpan(m.age, "short")),
     summaryLine(m, false),
     // A delivery to the project folder that was refused says so on the tile (card.js).
     deliveryWarning(m.t),
@@ -292,7 +291,7 @@ function summaryRow(m, { narrow = false, kid = false, tree = null } = {}) {
   const row = summaryRoot("li", isKid ? "srow kid" : "srow", m,
     treeGutter(tree), statusIcon(m.status), el("span", { className: "vh", textContent: STATUS_INFO[m.status].word }),
     el("div", { className: "row-m" }, treeOrigin(tree),
-      el("div", { className: "row-t" }, ...summaryBadges(m), summaryTitle(m), eaBadge(m), ageSpan(m.age, "short"), eaPeekButton(m, true)),
+      el("div", { className: "row-t" }, summaryTitle(m), ageSpan(m.age, "short"), eaPeekButton(m, true)),
       el("div", { className: "row-s" }, summaryLine(m, true), ...(m.notes || []), treeRootBadge(tree), isKid ? null : agentTag(m.t, narrow ? "mini" : "short"))),
     m.stop);
   return applyTreeAttrs(row, tree);
@@ -301,7 +300,7 @@ function summaryCells(m, { kid = false, tree = null } = {}) {
   const isKid = kid || (tree?.depth > 0);
   const tr = summaryRoot("tr", isKid ? "r kid" : "r", m,
     el("td", { className: "c-st" }, statusPill(m.status)),
-    el("td", { className: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, ...summaryBadges(m), summaryTitle(m), eaBadge(m), eaPeekButton(m, true), treeRootBadge(tree), ...(isKid ? [] : titledChips(m.chips.slice(0, 2))))),
+    el("td", { className: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, summaryTitle(m), eaPeekButton(m, true), treeRootBadge(tree), ...(isKid ? [] : titledChips(m.chips.slice(0, 2))))),
     el("td", { className: "c-agent" }, isKid ? null : agentTag(m.t, "short")),
     el("td", { className: "c-now" }, summaryLine(m, true)),
     el("td", { className: "c-age" }, ageSpan(m.age, "short")),

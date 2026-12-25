@@ -111,7 +111,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .chip:is(.asks, .rep
 .vs .card .plan-first > details > summary { cursor: pointer; color: var(--muted); }
 .vs .card .plan-first > details > p { margin: 4px 0 0; }
 .report .readout { margin-bottom: var(--s1); }
-.vs .card .d-top .b.pinned { color: var(--running); background: var(--sec); }
 .vs .review-ev { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--hair2); border-radius: 6px; background: var(--sec); }
 .vs .review-ev-h { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .vs .review-ev-h strong { font-size: 12px; color: var(--strong); }
@@ -144,7 +143,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .chip:is(.asks, .rep
 .vs .act-todos .td-completed { color: var(--muted); text-decoration: line-through; }
 .vs .act-todos .td-in_progress .td-st { color: var(--running); }
 .vs .act-path { font-family: var(--font-mono); font-size: 11px; overflow-wrap: anywhere; }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card .d-top .b.pinned { border-color: var(--vscode-contrastActiveBorder); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .act-sl { border: 1px solid var(--vscode-contrastBorder); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .act-ctx:is(.ctx-warm, .ctx-hot) :is(.muted, .chip) { color: var(--fg); border-color: var(--vscode-contrastActiveBorder, currentColor); }
 .sel-action { position: fixed; z-index: 60; padding: 2px; border-radius: 6px; background: var(--card, var(--raise)); border: 1px solid var(--hair2); box-shadow: 0 4px 12px var(--shadow); }

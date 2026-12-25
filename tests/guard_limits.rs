@@ -164,14 +164,13 @@ fn breaker_is_off_unless_a_threshold_is_set() {
     assert!(fence::repeat_trips(10, 10));
 }
 
-// ---- F80: Quiet and its orange tier
+// ---- F80: Quiet
 
 #[test]
-fn quiet_has_two_tiers() {
+fn quiet_starts_at_ten_minutes() {
     assert_eq!(rules::quiet(599), None);
     assert_eq!(rules::quiet(600), Some("quiet"));
-    assert_eq!(rules::quiet(1199), Some("quiet"));
-    assert_eq!(rules::quiet(1200), Some("quiet_severe"));
+    assert_eq!(rules::quiet(1200), Some("quiet"));
 }
 
 // ---- F48 and F175: the next family down on the same sign-in

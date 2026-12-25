@@ -43,8 +43,5 @@
 .vs .nf-title { color: var(--strong); overflow-wrap: anywhere; line-height: 1.35; }
 .vs .nf-detail { color: var(--muted); font-size: 11.5px; overflow-wrap: anywhere; line-height: 1.35; }
 
-.vs .card .chip.cache-warmth { border-color: color-mix(in srgb, var(--link) 45%, var(--hair2)); color: var(--link); }
-
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .nf-pop { background: var(--bg); border-color: var(--vscode-contrastBorder); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .nf-badge { border-color: var(--vscode-contrastBorder); }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card .chip.cache-warmth { color: var(--fg); border-color: var(--vscode-contrastActiveBorder, currentColor); }

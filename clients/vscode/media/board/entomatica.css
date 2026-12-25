@@ -61,7 +61,6 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
   white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere;
 }
 .entomatica .vs .s-needs .ln.warn { font-weight: 600; }
-.entomatica .vs .ea-changed { color: var(--link); font-size: 12px; font-weight: 600; }
 .entomatica .vs .ea-peek { flex: none; }
 .entomatica .vs .ea-peek:has(.ic) { padding: 2px 5px; }
 .entomatica .vs .ea-strip {

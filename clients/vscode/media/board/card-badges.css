@@ -203,20 +203,6 @@
   cursor: default;
 }
 
-.cb-cw-cache {
-  display: inline-flex;
-  align-items: center;
-  min-height: 20px;
-  padding: 1px 7px;
-  border: 1px solid color-mix(in srgb, var(--ok, var(--meter-ok, #3fa95a)) 45%, var(--line, transparent));
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--ok, var(--meter-ok, #3fa95a)) 10%, var(--bg-2, transparent));
-  color: var(--ok, var(--meter-ok, #3fa95a));
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
 /* ---- F172: Activity intensity strip & child-lane chips ------------------------------------- */
 .cb-activity {
   display: flex;
@@ -402,7 +388,6 @@
 /* ---- High-contrast overrides --------------------------------------------------------------- */
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .cb-subagent,
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .cb-cw-ctx,
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .cb-cw-cache,
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .cb-child-lane,
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .cb-act-bar {
   background: transparent;

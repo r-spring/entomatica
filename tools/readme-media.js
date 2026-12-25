@@ -23,7 +23,6 @@ function sample() {
     task(46, 'Tidy the release notes', 'queued', { provider: 'codex', prompt: 'Tidy the release notes.', needs: [44], ready: false }),
     task(47, 'Upgrade the test runner', 'done', { provider: 'claude', exit_code: 0, line: 'Upgraded.' }));
   tasks.forEach((t, i) => { t.updated = now - 90 - i * 140; });
-  prefs['ui.pins'] = '[]';
   window.demoPost = () => {
     board.limit = 4; delete board.deliver;
     board.occupied = tasks.filter((t) => t.state === 'running').length;

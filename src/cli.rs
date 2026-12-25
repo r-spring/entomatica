@@ -1510,7 +1510,7 @@ fn pref(db: &Board, args: &[OsString]) -> Result<()> {
     let Some(key) = o.rest.first() else {
         ensure!(
             value.is_none() && !o.has("clear"),
-            "Name the preference, as in  pref ui.pins --value [1]"
+            "Name the preference, as in  pref ui.card-size --value roomy"
         );
         let all = db
             .prefs("ui.")?
@@ -3722,9 +3722,9 @@ fn command() -> Result<u8> {
                         .into_iter()
                         .map(|task| {
                             let asks = (task.attention == "asked").then_some(true);
-                            let quiet_minutes = (task.flag == "quiet" || task.flag == "quiet_severe")
+                            let quiet_minutes = (task.flag == "quiet")
                                 .then(|| now_ts.saturating_sub(task.updated) as u64 / 60);
-                            let repeating = (task.flag == "repeating" || task.flag == "paused_repeating")
+                            let repeating = (task.flag == "paused_repeating")
                                 .then(|| task.flag.clone());
                             let input = crate::setup::StatusLineInput {
                                 id: task.id,

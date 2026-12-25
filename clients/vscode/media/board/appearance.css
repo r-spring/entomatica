@@ -82,7 +82,6 @@ body[data-focus-side] .vs[data-look="focus"] .f-grid { grid-template-columns: mi
 body[data-term-height] .card-terminal-screen { height: var(--term-height); max-height: none; }
 
 body[data-hide~="ages"] .vs :is(.tile, .srow, .tb, .hero) .age { display: none; }
-body[data-hide~="pinMarks"] .vs .pin-mark { display: none; }
 body[data-hide~="providerBadges"] .vs .agent-tag:has(.provider-name) > .pb { display: none; }
 body[data-hide~="providerStrip"] .vs .usage-strip .up-pill { display: none; }
 body[data-hide~="agentKey"] .vs .agent-key { display: none; }

@@ -108,8 +108,13 @@
     return out;
   }
 
+  // The tasks as the columns draw them: in the board's own order for each lane, which is the one you
+  // set by dragging, and with what a search or a filter leaves. What waits for you comes first.
+  const COLUMN_LANES = ["needs-input", "running", "review", "queued", "done"];
+  const inOrder = (model) => COLUMN_LANES.flatMap((key) => model.byKey[key]?.cards || []);
+
   const ControlDesk = {
-    EFFORT_LEVELS, DEFAULT_RECIPES,
+    EFFORT_LEVELS, DEFAULT_RECIPES, inOrder,
     effortLevel, permPosture, sanitizeRecipe, resolveRecipes, dispatchChanges, buildPods, decisionCards,
   };
   if (typeof module === "object" && module.exports) module.exports = ControlDesk;
@@ -119,7 +124,37 @@
 
   // ---- Browser UI -------------------------------------------------------------------------------
   const collapsedPods = new Set();
-  let draggingTaskId = "";
+  // The docks of the last fleet strip, and what dropping a queued card on one does. The gesture is the
+  // board's own (arrange.js), so the same press reorders a card in its list or hands it to an agent.
+  const dockable = (tile) => tile.classList.contains("cd-card") && renderTasksById.get(tile.dataset.id)?.state === "queued";
+  function dockTargets(tile) {
+    if (!dockable(tile)) return null;
+    const docks = [...boardRoot.querySelectorAll(".cd-dock")], id = tile.dataset.id;
+    for (const d of docks) d.classList.add("drag-target");
+    const over = (x, y) => {
+      const hit = document.elementFromPoint(x, y)?.closest?.(".cd-dock") || null;
+      for (const d of docks) d.classList.toggle("drag-over", d === hit);
+      return hit;
+    };
+    return {
+      over,
+      end: (done, x, y) => {
+        const hit = done ? over(x, y) : null;
+        for (const d of docks) d.classList.remove("drag-target", "drag-over");
+        if (hit) assignTo(id, hit.dataset.provider);
+        return !!hit;
+      },
+    };
+  }
+  function assignTo(id, key) {
+    const task = renderTasksById.get(id);
+    if (!task || task.state !== "queued") return;
+    const changes = dispatchChanges(task, key, typeof bestFreeAccount === "function" ? bestFreeAccount(key) : "");
+    if (!changes) return;
+    send("edit", { id: task.n, changes });
+    announce(`Assigned #${task.n} ${task.title} to ${PROVIDER_NAMES[key] || key}`);
+  }
+  root.dockable = dockable; root.dockTargets = dockTargets;
 
   function effortMeterEl(effort, provider) {
     const lvl = effortLevel(effort);
@@ -259,31 +294,10 @@
       const dropHint = el("span", { className: "cd-drop-hint", textContent: `Drop to assign to ${name}` });
 
       const dock = el("div", {
-        className: `cd-dock${open ? " selected" : ""}${capped ? " capped" : ""}${draggingTaskId ? " drag-target" : ""}`,
+        className: `cd-dock${open ? " selected" : ""}${capped ? " capped" : ""}`,
         data: { provider: key },
       }, head, meter, liveRow, dropHint);
 
-      dock.addEventListener("dragover", (e) => {
-        if (!draggingTaskId) return;
-        e.preventDefault();
-        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
-        dock.classList.add("drag-over");
-      });
-      dock.addEventListener("dragleave", () => dock.classList.remove("drag-over"));
-      dock.addEventListener("drop", (e) => {
-        e.preventDefault();
-        dock.classList.remove("drag-over");
-        const taskId = draggingTaskId || (e.dataTransfer && e.dataTransfer.getData("text/plain")) || "";
-        draggingTaskId = "";
-        for (const d of slots.fleet.querySelectorAll(".cd-dock.drag-target")) d.classList.remove("drag-target");
-        const task = renderTasksById.get(taskId);
-        if (!task || task.state !== "queued") return;
-        const bestAcct = typeof bestFreeAccount === "function" ? bestFreeAccount(key) : "";
-        const changes = dispatchChanges(task, key, bestAcct);
-        if (!changes) return;
-        send("edit", { id: task.n, changes });
-        announce(`Assigned #${task.n} ${task.title} to ${name}`);
-      });
       return dock;
     });
 
@@ -358,14 +372,13 @@
   // Peek opens the card on the board, where a click elsewhere on it brings up its session (bar.js).
   const peekOf = (t, main) => ({ t, id: t.id, status: columnOf(t), title: t.title, main });
 
-  function controlCardEl(t, { queuedDraggable = false } = {}) {
+  function controlCardEl(t) {
     const st = columnOf(t), info = STATUS_INFO[st] || STATUS_INFO.queued, key = providerKey(t);
     const perm = permPosture(t.permission), line = statusLine(t);
     const { main, stop } = cardActions(t, false);
-    const draggable = queuedDraggable && t.state === "queued";
-    const cardNode = el("article", {
+    return el("article", {
       className: `cd-card ${info.cls}${boardUi.sel === t.id ? " on" : ""}`,
-      data: { id: t.id, status: st, provider: key, perm, queued: draggable ? "1" : "" },
+      data: { id: t.id, status: st, provider: key, perm, queued: t.state === "queued" ? "1" : "" },
     },
       el("div", { className: "cd-head" },
         statusIcon(st),
@@ -377,28 +390,11 @@
         effortMeterEl(t.effort, key),
         permBadgeEl(t.permission, t.provider),
         t.account ? el("span", { textContent: t.account }) : null,
-        t.isolated ? el("span", { textContent: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." }) : null),
+        t.isolated ? el("span", { textContent: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." }) : null,
+        ...noticeChips(t)),
       line.text ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null,
       el("div", { className: "cd-acts" }, ...eaCardButtons(peekOf(t, main)), el("span", { className: "cd-acts-end" }, moreButton(t), stop)));
 
-    if (draggable) {
-      cardNode.draggable = true;
-      cardNode.title = "Drag onto a provider dock above to assign provider and best free account";
-      cardNode.addEventListener("dragstart", (e) => {
-        draggingTaskId = t.id;
-        cardNode.classList.add("dragging");
-        if (e.dataTransfer) { e.dataTransfer.setData("text/plain", t.id); e.dataTransfer.effectAllowed = "move"; }
-        const rootEl = cardNode.closest(".vs");
-        if (rootEl) for (const d of rootEl.querySelectorAll(".cd-dock")) d.classList.add("drag-target");
-      });
-      cardNode.addEventListener("dragend", () => {
-        draggingTaskId = "";
-        cardNode.classList.remove("dragging");
-        const rootEl = cardNode.closest(".vs");
-        if (rootEl) for (const d of rootEl.querySelectorAll(".cd-dock")) d.classList.remove("drag-target", "drag-over");
-      });
-    }
-    return cardNode;
   }
 
   function missionPodEl(pod) {
@@ -428,13 +424,14 @@
         const kst = columnOf(k), kkey = providerKey(k), kperm = permPosture(k.permission);
         const kacts = cardActions(k, false);
         return el("div", { className: `cd-kid ${(STATUS_INFO[kst] || STATUS_INFO.queued).cls}${boardUi.sel === k.id ? " on" : ""}`, data: { id: k.id, provider: kkey, perm: kperm } },
-          el("button", { type: "button", className: "cd-kid-btn", title: `Subtask #${k.n}: ${k.title}`, data: { open: "1", id: k.id } },
+          el("button", { type: "button", className: "cd-kid-btn", title: `Subtask #${k.n}: ${k.title}`, data: { open: "1", id: k.id, focusKey: `tt:${k.id}` } },
             statusIcon(kst),
             el("span", { className: "cd-dot" }),
             effortMeterEl(k.effort, kkey),
             el("span", { className: "cd-id", textContent: `#${k.n}` }),
             el("span", { className: "cd-kid-title", textContent: k.title, title: k.title }),
             el("span", { className: "cd-kid-meta", textContent: modelName(k) || providerLabel(k) })),
+          ...noticeChips(k),
           kperm === "bypass" ? el("span", { className: "cd-perm bypass", title: "Bypass permissions: skips all approval prompts." }, icon("shield")) : null,
           eaPeekButton(peekOf(k, kacts.main), true), ...(kacts.main.slice(0, 1)), moreButton(k));
       }));
@@ -452,7 +449,8 @@
         el("span", { className: "cd-agent" }, el("span", { className: "cd-dot" }), providerLabel(t), modelName(t) ? ` · ${modelName(t)}` : ""),
         effortMeterEl(t.effort, key),
         permBadgeEl(t.permission, t.provider),
-        t.account ? el("span", { textContent: t.account }) : null),
+        t.account ? el("span", { textContent: t.account }) : null,
+        ...noticeChips(t)),
       line.text ? el("p", { className: `cd-line ${line.kind || ""}`, textContent: line.text, title: line.title || line.text }) : null,
       el("div", { className: "cd-pod-bar" }, track, toggleBtn),
       el("div", { className: "cd-acts" }, ...eaCardButtons(peekOf(t, main)), el("span", { className: "cd-acts-end" }, moreButton(t), stop)),
@@ -472,13 +470,14 @@
       slots.body.replaceChildren(emptyState());
       return;
     }
-    const pods = buildPods(model.tasks);
+    if (model.none) { slots.body.replaceChildren(el("p", { className: "none", textContent: "No cards match." })); return; }
+    const pods = buildPods(inOrder(model));
     const buckets = { active: [], review: [], queued: [], done: [] };
     for (const p of pods) buckets[podColumn(p)].push(p);
 
-    const makeCol = (title, iconKey, items, emptyText, queued = false) => {
+    const makeCol = (title, iconKey, items, emptyText) => {
       const list = items.length
-        ? items.map((p) => (p.kids.length ? missionPodEl(p) : controlCardEl(p.root, { queuedDraggable: queued })))
+        ? items.map((p) => (p.kids.length ? missionPodEl(p) : controlCardEl(p.root)))
         : [el("p", { className: "cd-empty", textContent: emptyText })];
       return el("section", { className: "cd-col", ariaLabel: title },
         el("h2", { className: "cd-col-h" }, statusIcon(iconKey), el("span", { textContent: title }), countBadge(items.length)),
@@ -488,7 +487,7 @@
     const grid = el("div", { className: "cd-grid" },
       makeCol("Running & Needs You", "running", buckets.active, "No active agents. Pick a Run Recipe above or start a queued card."),
       makeCol("Review", "review", buckets.review, "Nothing waiting for review."),
-      makeCol("Queued", "queued", buckets.queued, "Queue empty. Drag any queued card onto a provider dock above to route it.", true));
+      makeCol("Queued", "queued", buckets.queued, "Queue empty. Drag any queued card onto a provider dock above to route it."));
 
     const parts = [grid];
     if (buckets.done.length) {

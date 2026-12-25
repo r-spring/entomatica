@@ -374,7 +374,7 @@ test('entomatica.openPrs is contributed, registered and opens the Pull Requests 
 test('card.js passes det.context_budget, and det.context only when it has the budget shape', () => {
   const card = source('media/board/card.js');
   assert.doesNotMatch(card, /renderContextWarmth\(det\.context,/);
-  const m = /renderContextWarmth\((det\.context_budget \|\| [^\n]*? \? det\.context : null\)), cacheWarmth/.exec(card);
+  const m = /renderContextWarmth\((det\.context_budget \|\| [^\n]*? \? det\.context : null\)), \{/.exec(card);
   assert.ok(m, 'the guarded argument is there');
   const expr = m[1];
   const pick = (det) => vm.runInNewContext(expr, { det });

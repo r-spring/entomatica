@@ -277,8 +277,8 @@ pub struct Task {
     /// When the session last changed between working, asking and its turn being over.
     pub turned: Option<i64>,
     /// Something a person may want to look at in a running session that is not a question:
-    /// `unstarted` (it was started and has said nothing), `quiet` (it is working and has said
-    /// nothing for ten minutes) or `repeating` (it made the same call five times in a row).
+    /// `quiet` (it is working and has said nothing for ten minutes, or nothing for a minute since
+    /// it started), `limited`, `billing` or `paused_repeating`.
     pub flag: String,
     /// The tasks this one waits for, by number. It starts once each is done.
     pub needs: Vec<u32>,
@@ -530,9 +530,7 @@ pub struct Hooked<'a> {
 
 // A session that was started with hooks and has said nothing for this long may be waiting at a
 // question of its own, before its first turn.
-const UNSTARTED: i64 = 20;
-// The same call this many times in a row.
-const REPEATS: u64 = 5;
+const UNSTARTED: i64 = 60;
 const MOST_FILES: usize = 40;
 const MOST_TOOLS: usize = 60;
 // The lines of a task's timeline that are kept, and how many the feed sends.
@@ -1746,9 +1744,10 @@ fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: boo
                     occupied += 1;
                     if t.reports && !t.ticket {
                         t.flag = match t.began {
-                            None if now - t.updated >= UNSTARTED => "unstarted".to_owned(),
+                            None if now - t.updated >= UNSTARTED => "quiet".to_owned(),
                             None => String::new(),
-                            Some(_) if !stored.is_empty() => stored,
+                            // Named, so that a word an older command stored says nothing.
+                            Some(_) if matches!(stored.as_str(), "limited" | "billing" | "paused_repeating") => stored,
                             Some(_) if t.attention == "working" => crate::limits::rules::quiet(now - t.updated)
                                 .map(str::to_owned)
                                 .unwrap_or_default(),
@@ -2839,7 +2838,6 @@ fn take(tx: &rusqlite::Transaction, id: u32, attempt: u32, h: &Hooked) -> Result
             );
             let run = seen["same"].as_u64().unwrap_or(0);
             let paused = crate::fence::repeat_trips(run, threshold);
-            let repeating = run >= REPEATS;
             set_fact(&tx, id, "activity", &seen.to_string())?;
             // `hooks.rs` owns the `paused_repeating` event and stop request via `repeat.window`.
             // Keep `tasks.flag = 'paused_repeating'` until a new prompt starts so a follow-up
@@ -2848,8 +2846,6 @@ fn take(tx: &rusqlite::Transaction, id: u32, attempt: u32, h: &Hooked) -> Result
                 "paused_repeating"
             } else if current_flag == "paused_repeating" && h.prompt.is_none() {
                 "paused_repeating"
-            } else if repeating {
-                "repeating"
             } else {
                 ""
             };

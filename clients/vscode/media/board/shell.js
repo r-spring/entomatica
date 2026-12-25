@@ -8,9 +8,9 @@
 //                                                  account's name, and its settings gear)
 // Changed: the model is built from the standalone command's lanes, so a task's column is the one the
 // command gave it. Dragged sizes, the setup chooser and the typing and terminal-focus guards are not
-// here; a frozen review round is kept in this view's page state, not as a board pref. The order you set in a lane is kept as a board pref (order.js, arrange.js),
-// and a newer sidebar installed beside this one is said in a line of its own (newerBar). Snoozing a
-// Review task is written again, smaller: see takeSnoozes. The strip
+// here, and neither are pins, snoozes and frozen review rounds: the order you set in a lane is the one
+// way to sort it, kept as a board pref (order.js, arrange.js). A newer sidebar installed beside this
+// one is said in a line of its own (newerBar). The strip
 // counts sessions by provider and shows the board's slots. With a 0.6.0 command each provider's pill
 // also carries the meters of its sign-in with the most room, and Accounts lists every sign-in with
 // what its program said (accounts.js); with an older one Accounts lists the names the command keeps.
@@ -23,18 +23,18 @@ let NARROW_BELOW = 720, lookOverride = null, modeOverride = null;
 const LOOK_IMPLS = {};
 const boardUi = {
   sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "",
-  pinned: [], folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, reviewRound: null, snoozed: [], notifOpen: false,
-  snoozes: {},
-  // The board's own choices, kept by the command as prefs as pins are (board.js, takePrefs): the order
+  folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, notifOpen: false,
+  // The board's own choices, kept by the command as prefs (board.js, takePrefs): the order
   // you set in each lane (order.js), how much a card in Lanes shows, and which parts an open card shows.
   order: {}, cardSize: "", cardParts: {},
 };
-const BOARD_KEPT = new Set(["pinned", "snoozed", "snoozes", "order", "cardSize", "cardParts"]);
+const BOARD_KEPT = new Set(["order", "cardSize", "cardParts"]);
+const STATE_FILTERS = [["", "All states"], ["waiting", "Needs you"], ["waited", "Waiting over an hour"], ["quiet", "Quiet"]];
 for (const [key, value] of Object.entries(savedDrafts.boardUi || {})) {
   if (!(key in boardUi) || BOARD_KEPT.has(key)) continue;
   if (key === "sel") { if (typeof value === "string") boardUi.sel = value; }
-  // A frozen review round is this view's own, kept while the editor keeps the page's state.
-  else if (key === "reviewRound") { if (value && Array.isArray(value.ids)) boardUi.reviewRound = { ids: value.ids.filter((x) => typeof x === "string") }; }
+  // A filter an older version kept and this one does not have would hide cards with nothing to show for it.
+  else if (key === "stateFilter") { if (STATE_FILTERS.some(([k]) => k === value)) boardUi.stateFilter = value; }
   else if (key === "folded") { if (Array.isArray(value)) boardUi.folded = value.filter((x) => typeof x === "string"); }
   else if (typeof value === typeof boardUi[key]) boardUi[key] = value;
 }
@@ -47,52 +47,12 @@ const liveAnnouncer = el("div", { className: "vh", role: "status", attr: { "aria
 document.body.append(liveAnnouncer);
 function announce(text) { if (!text) return; liveAnnouncer.textContent = ""; queueMicrotask(() => { liveAnnouncer.textContent = text; }); }
 
-// Pins belong to the board, so every client of it shows the same ones.
-const isPinned = (id) => boardUi.pinned.includes(id);
-function togglePin(id) {
-  const t = renderTasksById.get(id), was = isPinned(id);
-  boardUi.pinned = was ? boardUi.pinned.filter((x) => x !== id) : [id, ...boardUi.pinned];
-  if (t) announce(was ? `Unpinned ${t.title}` : `Pinned ${t.title}`);
-  saveBoardPref("pins", boardUi.pinned.map(Number));
-  render();
-}
-// A Review task can be snoozed (the idea of F228 in the original app's list; written here for this
-// board). Snoozes belong to the board, as pins do, under ui.snooze: task id -> { until, updated },
-// both in milliseconds. A snoozed task leaves the Review list until its time passes or the task
-// changes. Its state on the board, its session and its work are left alone.
-function takeSnoozes(value) {
-  const out = {};
-  for (const [id, s] of Object.entries(value && typeof value === "object" && !Array.isArray(value) ? value : {})) {
-    if (/^\d+$/.test(id) && s && Number.isFinite(s.until) && Number.isFinite(s.updated)) out[id] = { until: s.until, updated: s.updated };
-  }
-  return out;
-}
-const snoozeOf = (t) => { const s = boardUi.snoozes[t.id]; return s && columnOf(t) === "review" && s.until > Date.now() && s.updated === t.updatedAt ? s : null; };
-const isSnoozed = (t) => !!snoozeOf(t);
-// Those still in effect, with `change` applied, are kept. The rest are let go.
-function keepSnoozes(change) {
-  const next = {};
-  for (const [id, s] of Object.entries(boardUi.snoozes)) { const t = renderTasksById.get(id); if (t && snoozeOf(t)) next[id] = s; }
-  change(next);
-  boardUi.snoozes = next;
-  saveBoardPref("snooze", next);
-  render();
-}
-function snoozeTask(t, until) {
-  keepSnoozes((next) => { next[t.id] = { until, updated: t.updatedAt }; });
-  announce(`Snoozed ${t.title} until ${stamp(until)}`);
-}
-function wakeTasks(ids) {
-  keepSnoozes((next) => { for (const id of ids) delete next[id]; });
-  announce(ids.length === 1 ? "It is back in Review" : `${ids.length} tasks are back in Review`);
-}
-const tomorrowMorning = () => { const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(9, 0, 0, 0); return d.getTime(); };
-const STALE_WAIT_MS = 60 * 60_000;
+const LONG_WAIT_MS = 60 * 60_000;
 const sinceMs = (t) => parseTs(t.statusAt || t.updatedAt || t.createdAt) || 0;
-function isStaleCard(t) {
+function waitedLong(t) {
   if (!t || t.status === "done") return false;
   const col = columnOf(t);
-  return (col === "review" || col === "needs-input") && Date.now() - sinceMs(t) >= STALE_WAIT_MS;
+  return (col === "review" || col === "needs-input") && Date.now() - sinceMs(t) >= LONG_WAIT_MS;
 }
 const activeExtraFilterCount = () => (boardUi.provider ? 1 : 0) + (boardUi.account ? 1 : 0) + (boardUi.stateFilter ? 1 : 0);
 
@@ -250,40 +210,14 @@ function localTreeLayout(cards, treeIndex) {
 const taskTreeInfo = (t) => (t && cachedBoardModel?.treeIndex?.get(t.id)) || null;
 const treeSig = (tr) => !tr ? "" : `${tr.depth}:${tr.isLast ? 1 : 0}${tr.hasLocalKids ? 1 : 0}${tr.detached ? 1 : 0}:${tr.guides.map((g) => (g ? 1 : 0)).join("")}:${tr.rootId}:${tr.tone}:${tr.totalKids}:${tr.kidSummary}:${tr.ancestors.map((a) => `${a.id}:${a.title}`).join("\0")}`;
 
-// A frozen review round (F209 in the original app's list): the Needs you and Review tasks there were
-// when you froze it stay; a task that arrives in either after that waits, counted in the round bar,
-// until Next round or Unfreeze. Carried over from media/board/shell.js
-// (applyReviewRound, currentReviewRoundIds, toggleReviewRound, advanceReviewRound; r-spring/entomatical
-// development/entomatica at 1a7e7f0, GNU GPL v3). Changed: every task in those lanes counts, as this
-// board folds no subtasks away, and the counts at the top of the board (model.counts) still count the
-// tasks that wait; a lane's own badge counts the round.
-function applyReviewRound(needsCards, reviewCards, roundIds) {
-  if (!Array.isArray(roundIds)) return { needs: needsCards, review: reviewCards, heldNeeds: [], heldReview: [], heldTotal: 0 };
-  const kept = new Set(roundIds);
-  const split = (list) => { const inRound = [], held = []; for (const t of list) (kept.has(t.id) ? inRound : held).push(t); return { inRound, held }; };
-  const n = split(needsCards), r = split(reviewCards);
-  return { needs: n.inRound, review: r.inRound, heldNeeds: n.held, heldReview: r.held, heldTotal: n.held.length + r.held.length };
-}
-function currentReviewRoundIds() {
-  const ids = [];
-  for (const t of state.tasks || []) if (["needs-input", "review"].includes(columnOf(t))) ids.push(t.id);
-  return ids;
-}
-function toggleReviewRound() {
-  setUi({ reviewRound: boardUi.reviewRound ? null : { ids: currentReviewRoundIds() } });
-  announce(boardUi.reviewRound ? "Review round frozen" : "Review round unfrozen");
-}
-function advanceReviewRound() { setUi({ reviewRound: { ids: currentReviewRoundIds() } }); announce("Started next review round"); }
-
-// Within a lane: pinned first, then the lane's own order, with each task's subtasks under it. A card
-// you placed by dragging or with Move up and Move down keeps its place (order.js).
+// A lane's own order, with each task's subtasks under it. A card you placed by dragging, or with
+// Alt+Up and Alt+Down, keeps its place (order.js).
 function orderedCards(key, cards) {
   const newest = (a, b) => b.updatedAt - a.updatedAt || b.n - a.n, oldest = (a, b) => a.n - b.n;
   const oldestLead = key === "queued" || key === "running", hand = boardUi.order[key];
   const sorted = BoardOrder.arrange([...cards].sort(oldestLead ? oldest : newest), hand, oldestLead);
-  const pinned = sorted.filter((t) => isPinned(t.id)), rest = sorted.filter((t) => !isPinned(t.id));
   const inLane = new Set(cards.map((t) => t.id)), kidsOf = new Map(), out = [];
-  for (const t of [...pinned, ...rest]) {
+  for (const t of sorted) {
     if (t.parentId && inLane.has(t.parentId)) { const list = kidsOf.get(t.parentId); if (list) list.push(t); else kidsOf.set(t.parentId, [t]); }
   }
   const place = (t, seen) => {
@@ -292,7 +226,7 @@ function orderedCards(key, cards) {
     for (const kid of BoardOrder.arrange((kidsOf.get(t.id) || []).sort(oldest), hand, true)) place(kid, seen);
   };
   const seen = new Set();
-  for (const t of [...pinned, ...rest]) if (!(t.parentId && inLane.has(t.parentId))) place(t, seen);
+  for (const t of sorted) if (!(t.parentId && inLane.has(t.parentId))) place(t, seen);
   for (const t of sorted) place(t, seen);
   return out;
 }
@@ -300,7 +234,7 @@ function orderedCards(key, cards) {
 let cachedBoardModel = null, cachedBoardModelDeps = null;
 function boardModel(look, mode) {
   const tasks = state.tasks || [];
-  const deps = [look, mode, tasks, snapshotReady, boardUi.query, boardUi.provider, boardUi.account, boardUi.stateFilter, boardUi.pinned, boardUi.snoozes, boardUi.order, boardUi.reviewRound, Math.floor(Date.now() / 60_000)];
+  const deps = [look, mode, tasks, snapshotReady, boardUi.query, boardUi.provider, boardUi.account, boardUi.stateFilter, boardUi.order, Math.floor(Date.now() / 60_000)];
   if (cachedBoardModel && sameRefs(deps, cachedBoardModelDeps)) {
     const open = renderTasksById.get(boardUi.sel) || null;
     return cachedBoardModel.open === open ? cachedBoardModel : (cachedBoardModel = { ...cachedBoardModel, open });
@@ -308,35 +242,21 @@ function boardModel(look, mode) {
   const words = boardUi.query ? String(boardUi.query).toLowerCase().split(/\s+/).filter(Boolean) : [];
   const treeIndex = buildTreeIndex(tasks), buckets = Object.create(null);
   for (const key of STATUS_ORDER) buckets[key] = { cards: [], total: 0 };
-  let staleCount = 0;
-  const snoozed = [];
   for (const t of tasks) {
     const b = buckets[columnOf(t)];
     if (!b) continue;
-    if (isSnoozed(t)) { snoozed.push(t); continue; }
     b.total++;
     if ((boardUi.provider && providerKey(t) !== boardUi.provider) || (boardUi.account && t.account !== boardUi.account)) continue;
     if (words.length && !matchesQuery(t, words)) continue;
-    const stale = isStaleCard(t);
-    if (stale) staleCount++;
-    // "quiet": a running session marked Stale on its card, quiet for 20 minutes (card.js, staleFor; F171).
-    if ((boardUi.stateFilter === "stale" && !stale) || (boardUi.stateFilter === "quiet" && !staleFor(t)) || (boardUi.stateFilter === "waiting" && columnOf(t) !== "needs-input") || (boardUi.stateFilter === "pinned" && !isPinned(t.id))) continue;
+    if ((boardUi.stateFilter === "waited" && !waitedLong(t)) || (boardUi.stateFilter === "quiet" && !quietSince(t)) || (boardUi.stateFilter === "waiting" && columnOf(t) !== "needs-input")) continue;
     b.cards.push(t);
   }
   const byKey = Object.create(null);
   const groups = STATUS_ORDER.map((key) => (byKey[key] = { key, word: STATUS_INFO[key].word, cards: orderedCards(key, buckets[key].cards), total: buckets[key].total }));
-  const counts = { all: 0, stale: staleCount };
+  const counts = { all: 0 };
   for (const g of groups) { counts[g.key] = g.cards.length; counts.all += g.cards.length; }
-  // A frozen round holds back what arrived since, where a look shows the round, and only while no
-  // search or filter is on (a search finds every task).
-  let roundHeld = null;
-  if (LOOK_IMPLS[look]?.reviewRound && boardUi.reviewRound && !words.length && !boardUi.provider && !boardUi.account && !boardUi.stateFilter) {
-    const rr = applyReviewRound(byKey["needs-input"].cards, byKey.review.cards, boardUi.reviewRound.ids);
-    byKey["needs-input"].cards = rr.needs; byKey.review.cards = rr.review;
-    roundHeld = { active: true, needs: rr.heldNeeds.length, review: rr.heldReview.length, total: rr.heldTotal };
-  }
   cachedBoardModel = {
-    look, mode, tasks, groups, byKey, kidOf: new Set(), treeIndex, counts, roundHeld, queue: [...byKey["needs-input"].cards, ...byKey.review.cards], snoozed,
+    look, mode, tasks, groups, byKey, kidOf: new Set(), treeIndex, counts, queue: [...byKey["needs-input"].cards, ...byKey.review.cards],
     open: renderTasksById.get(boardUi.sel) || null, empty: snapshotReady && tasks.length === 0, none: tasks.length > 0 && counts.all === 0, setup: false,
   };
   cachedBoardModelDeps = deps;
@@ -348,13 +268,12 @@ const groupsFor = (model, filter) => filter === "all" ? model.groups : [model.by
 function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   const id = t.id, free = state.occupied < state.limit;
   // The command's version decides which buttons a summary has, so a newer one draws it again.
-  let sig = `${taskSig(t)}|${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${isPinned(id) ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${free ? 1 : 0}${state.trusted ? 1 : 0}|${state.command || ""}`;
-  if (eaChanged(t)) sig += "|changed";
+  let sig = `${taskSig(t)}|${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${free ? 1 : 0}${state.trusted ? 1 : 0}|${state.command || ""}`;
   if (state.cardClick === "card") sig += "|click";
   // The model's listed name, its agent's names for its effort and permission, and whether it has
-  // gone stale, change with no new snapshot.
+  // gone quiet, change with no new snapshot.
   if (t.model || t.effort || t.permission) sig += `|m${modelsRev}`;
-  if (staleFor(t)) sig += "|stale";
+  if (quietSince(t)) sig += "|quiet";
   if (tree) sig += `|tr${treeSig(tree)}`;
   // What a queued task waits for depends on the other tasks, which its own snapshot does not show.
   if (t.state === "queued" && !t.ready) sig += `|w${waitsFor(t).join(",")}`;
@@ -376,9 +295,9 @@ function openCardSig(t, { brief = false, nohead = false, pagerSig = "" } = {}) {
   const id = t.id, tree = taskTreeInfo(t);
   const kids = (state.tasks || []).filter((k) => k.parentId === id).map((k) => `${k.id}:${taskSig(k)}`).join(",");
   // An open card also shows what the command sent about it, and what it changed.
-  // Which controls the shared look shows, whether it is snoozed, and how many sign-ins its provider
+  // Which controls the shared look shows, and how many sign-ins its provider
   // has (Switch sign-in…), change its actions.
-  const more = `|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|z${isSnoozed(t) ? 1 : 0}|s${t.provider ? signInCount(t.provider) : 0}|${controlsSig()}|r${state.readsItself ? 1 : 0}|g${JSON.stringify(state.goals?.[id] || null)}`;
+  const more = `|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|s${t.provider ? signInCount(t.provider) : 0}|${controlsSig()}|r${state.readsItself ? 1 : 0}|g${JSON.stringify(state.goals?.[id] || null)}`;
   return `${summarySig(t)}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|k${kids}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}${more}`;
 }
 
@@ -529,7 +448,7 @@ searchInput.addEventListener("input", () => {
 searchInput.addEventListener("keydown", (e) => { if (e.key === "Escape" && searchInput.value) { e.preventDefault(); searchInput.value = ""; setUi({ query: "" }); } });
 const filterProviderBox = choose("Filter by provider", [["", "All providers"], ...AGENT_PROVIDERS, ["none", "Terminal only"]], "Show only cards assigned to one AI provider, or plain Terminal tasks.");
 const filterAccountBox = choose("Filter by account", [["", "All accounts"]], "Show only cards assigned to one logged-in account.");
-const filterStateBox = choose("Filter by state", [["", "All states"], ["waiting", "Needs you"], ["stale", "Waiting over an hour"], ["quiet", "Stale · running, quiet 20 min"], ["pinned", "Pinned only"]], "Show only cards matching a special condition such as waiting on you, stale, or pinned.");
+const filterStateBox = choose("Filter by state", STATE_FILTERS, "Show only cards that need you, have waited for you over an hour, or whose session has gone quiet.");
 // The words a state filter is shown by, where a look says what it is filtered to (bar.js).
 const stateFilterWord = (key) => [...filterStateBox.options].find((o) => o.value === key)?.textContent || key;
 filterProviderBox.onchange = () => setUi({ provider: filterProviderBox.value });
@@ -541,7 +460,7 @@ const filterPop = el("div", { className: "pop flt-pop", role: "dialog", ariaLabe
   el("div", { className: "flt-grid" }, filterProviderBox, filterAccountBox, filterStateBox),
   el("p", { className: "muted flt-hint", textContent: "Shortcuts: J / K move between cards, Enter opens, P peeks, Esc closes" }));
 const filterToggleCount = el("span", { className: "flt-n", hidden: true });
-const filterToggle = el("button", { type: "button", className: "flt-btn", ariaLabel: "Filters", title: "Show or hide extra filters for provider, account, stale cards, and pinned cards.", data: { focusKey: "filters-toggle" }, attr: { "aria-expanded": "false" },
+const filterToggle = el("button", { type: "button", className: "flt-btn", ariaLabel: "Filters", title: "Show or hide extra filters for provider, account and state.", data: { focusKey: "filters-toggle" }, attr: { "aria-expanded": "false" },
   onclick: (e) => { e.stopPropagation(); setUi({ filtersOpen: !boardUi.filtersOpen, accounts: false }); } }, icon("filter"), filterToggleCount);
 const searchBox = el("div", { className: "find" }, el("label", { className: "vh", htmlFor: "board-search", textContent: "Search cards" }), icon("search"), searchInput, filterToggle);
 function syncFiltersUi() {

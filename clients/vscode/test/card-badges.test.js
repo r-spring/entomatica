@@ -169,16 +169,14 @@ test('F13 / F211: renderSubagents renders role, short id, state tones, and steps
   assert.deepEqual(steps, ['4 steps', '1 step', '2 steps']);
 });
 
-test('F204 / F225: renderContextWarmth meters, tiers, click-only onHandoff, and cache warmth chip', () => {
+test('F204: renderContextWarmth meters, tiers and click-only onHandoff', () => {
   const doc = fakeDoc();
-  assert.equal(badges.renderContextWarmth(null, null, { doc }), null);
-  assert.equal(badges.renderContextWarmth(null, { remainingMs: 0 }, { doc }), null);
+  assert.equal(badges.renderContextWarmth(null, { doc }), null);
 
   // Normal tier: never shows Handoff & switch even when onHandoff is supplied.
   let handoffs = 0;
   const normalEl = badges.renderContextWarmth(
     { percent: 42 },
-    null,
     { doc, onHandoff: () => { handoffs += 1; } },
   );
   assert.ok(normalEl);
@@ -189,10 +187,9 @@ test('F204 / F225: renderContextWarmth meters, tiers, click-only onHandoff, and 
   assert.equal(findAll(normalEl, (n) => hasClass(n, 'cb-cw-cue'))[0].textContent, 'normal');
   assert.equal(findAll(normalEl, (n) => n.tagName === 'button').length, 0);
 
-  // Warm tier + onHandoff + remainingMs cache warmth: button fires ONLY on click.
+  // Warm tier + onHandoff: button fires ONLY on click.
   const warmEl = badges.renderContextWarmth(
     { percent: 72, label: '144k / 200k' },
-    { remainingMs: 180_000 },
     { doc, onHandoff: () => { handoffs += 1; } },
   );
   assert.equal(warmEl.attrs['data-tier'], 'warm');
@@ -204,28 +201,14 @@ test('F204 / F225: renderContextWarmth meters, tiers, click-only onHandoff, and 
   warmBtn.click();
   assert.equal(handoffs, 1, 'onHandoff must fire on click');
 
-  const cacheChip = findAll(warmEl, (n) => hasClass(n, 'cb-cw-cache'))[0];
-  assert.ok(cacheChip);
-  assert.equal(cacheChip.textContent, 'Cache warm \u00B7 ~3m left');
-  assert.ok(cacheChip.title.includes('5 min'));
-
-  // Hot tier without onHandoff: no button rendered; explicit { label, title } cache warmth works.
+  // Hot tier without onHandoff: no button rendered.
   const hotEl = badges.renderContextWarmth(
     { percent: 91 },
-    { label: 'Cache warm \u00B7 <1m left', title: 'Custom warmth note' },
     { doc },
   );
   assert.equal(hotEl.attrs['data-tier'], 'hot');
   assert.equal(findAll(hotEl, (n) => hasClass(n, 'cb-cw-cue'))[0].textContent, 'hot');
   assert.equal(findAll(hotEl, (n) => n.tagName === 'button').length, 0);
-  const customCache = findAll(hotEl, (n) => hasClass(n, 'cb-cw-cache'))[0];
-  assert.equal(customCache.textContent, 'Cache warm \u00B7 <1m left');
-  assert.equal(customCache.title, 'Custom warmth note');
-
-  // Cache-only (no context): still renders chip cleanly.
-  const cacheOnly = badges.renderContextWarmth(null, { remainingMs: 30_000 }, { doc });
-  assert.ok(cacheOnly);
-  assert.equal(findAll(cacheOnly, (n) => hasClass(n, 'cb-cw-cache'))[0].textContent, 'Cache warm \u00B7 <1m left');
 });
 
 test('F172: renderActivityStrip renders data-level 0..4 bars and clickable child-lane chips', () => {

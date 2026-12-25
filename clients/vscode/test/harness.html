@@ -10,9 +10,9 @@
 // "ready" with the lines the command would send for a sample board, and runs nothing. In the address:
 //   ?mode=board|empty|off|nocli|nofolder|error   ?theme=dark|light|hc
 //   ?layout=control|lanes|inbox|focus|table|orbit|tracks|edition|deck   ?palette=harbour|vivid|soft|colorblind|mono|editor|...
-//   ?open=ID (a card)   ?compose=1   ?untrusted=1   ?tasks=0   ?snoozed=1 (#13 snoozed out of Review)   ?preset=everyday
-//   ?stale=1 (#2 a working session the command marked Quiet, which has reported nothing for 25 minutes)
-//   ?state=quiet (the board filtered to Stale, as Filters > state would; with ?stale=1 only #2 is left)
+//   ?open=ID (a card)   ?compose=1   ?untrusted=1   ?tasks=0   ?preset=everyday
+//   ?quiet=1 (#2 a working session that has reported nothing for 25 minutes)
+//   ?state=quiet (the board filtered to Quiet, as Filters > state would; with ?quiet=1 only #2 is left)
 //   ?title=Rename+the+settings+page+links (with ?compose=1: a title in the New task form, which
 //     looks like #7 Rename the settings page, so the line under the title names it)
 //   ?refine=revision|questions|unchanged|failed (what Refine draft gives, with ?command=0.12.0 or later)
@@ -90,7 +90,7 @@ const tasks = query.get('tasks') === '0' ? [] : [
   task(9, 'Draft the migration notes', 'interrupted', { pid: 9120 }),
   task(10, 'Fix the worktree path on Windows', 'done', { exit_code: 0, provider: 'claude', line: 'Paths over 260 characters are shortened.' }),
   task(11, 'First smoke check', 'done', { exit_code: 0 }),
-  task(12, 'Read the two nav tests', 'running', { parent: 1, provider: 'claude', model: 'haiku', place: 'held', held: true, attention: 'working', pid: 18301, line: 'Running the nav tests', permission: 'bypass', flag: 'repeating' }),
+  task(12, 'Read the two nav tests', 'running', { parent: 1, provider: 'claude', model: 'haiku', place: 'held', held: true, attention: 'working', pid: 18301, line: 'Running the nav tests', permission: 'bypass' }),
   task(13, 'List every renamed link', 'review', { parent: 7, provider: 'codex', exit_code: 0, line: 'Found three links. All updated.' }),
   task(14, 'Summarize the review', 'running', { parent: 1, provider: 'claude', place: 'held', held: true, attention: 'idle', pid: 18390, line: 'The change is safe. One test is missing for the empty menu.' }),
   task(15, 'Refresh the price table', 'failed', { exit_code: 1, provider: 'codex', flag: 'billing', line: 'Your workspace is out of credits. Add a payment method to continue.' }),
@@ -103,9 +103,9 @@ if (sampleDelivering && tasks.length) {
   Object.assign(tasks.find((t) => t.id === 7), { deliver: 2, delivery_due: false,
     delivery: { at: now - 400, ok: false, sha: '', files: 0, committed: false, skipped: [], text: 'Not delivered: the main folder has changes of its own to src/settings.ts' } });
 }
-// ?stale=1: #2 is a Claude session at work that the command marked Quiet, last heard 25 minutes ago,
-// so its card shows Stale with its age, and its live line counts from then.
-if (query.get('stale') && tasks.length) {
+// ?quiet=1: #2 is a Claude session at work that the command marked Quiet, last heard 25 minutes ago,
+// so its card shows Quiet with its age, and its live line counts from then.
+if (query.get('quiet') && tasks.length) {
   Object.assign(tasks.find((t) => t.id === 2), { provider: 'claude', model: 'opus', place: 'held', held: true, attention: 'working', began: now - 3600, updated: now - 25 * 60,
     flag: 'quiet', line: 'Running the full test suite', session: '0e5d2a77-1c3b-4f6e-9a08-5b7d3c2e1f40' });
 }
@@ -214,8 +214,7 @@ const events = tasks.flatMap((t) => {
   return made.map((e) => ({ id: ++eventId, task: t.id, at: t.updated - e.back, kind: e.kind, data: e.data }));
 }).concat(delegationEvents, holdEvents).sort((a, b) => a.at - b.at).map((e, i) => ({ ...e, id: i + 1 }));
 let look = { palette: query.get('palette') || 'harbour', layout: query.get('layout') || 'control', ...(query.get('preset') ? { preset: query.get('preset') } : {}) };
-const prefs = { 'ui.pins': '[7]' };
-if (query.get('snoozed') && tasks.length) prefs['ui.snooze'] = JSON.stringify({ 13: { until: (now + 4 * 3600) * 1000, updated: tasks.find((t) => t.id === 13).updated * 1000 } });
+const prefs = {};
 // With a 0.5.0 command: saved prompts, and the models Claude and Codex listed. Grok has not been asked.
 const sampleHanding = harnessAtLeast('0.5.0') >= 0;
 const samplePrompts = [

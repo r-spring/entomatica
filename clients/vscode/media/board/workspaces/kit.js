@@ -3,8 +3,7 @@
 //   media/board/workspaces/kit.js
 // Changed: a recipe is saved in the look the command keeps for every client, and a workspace's lists in this
 // board's own preferences. The review-round and settings entries of the tools dialog are taken out, and the
-// More button names its task. The counts row has Snoozed N while Review tasks are snoozed out of the board
-// (as the bar above the first four layouts has), which brings them back. A click on the shade behind New
+// More button names its task. A click on the shade behind New
 // task is a click elsewhere, as in every layout (click-away.js). Everything else is as it was.
 // Entomatica workspace author API. A registered theme is trusted extension source.
 // Only data (never scripts, markup or CSS) comes from the user-editable recipes.
@@ -70,10 +69,6 @@ const Entomatica = (() => {
     const b = btn("",onClick,"tt ws-title "+cls,null,key+":"+t.id);
     b.title=t.title; b.ariaLabel=t.title+" · "+names[columnOf(t)];
     b.append(label);
-    if (eaChanged(t)) {
-      b.classList.add("ws-changed");
-      b.title=b.ariaLabel=b.ariaLabel+" · Changed since you looked";
-    }
     return b;
   }
   function item(t,cls,...kids) {
@@ -119,7 +114,7 @@ const Entomatica = (() => {
     const task=renderTasksById.get(taskId);
     if (task) {
       const view=views.get(id) || {};
-      // Clear only a conflicting local status. Keep board search, snoozes and review rounds intact.
+      // Clear only a conflicting local status. Keep board search intact.
       if (view.filter && view.filter!==columnOf(task)) view.filter="all";
       themes.get(id).reveal?.(view,task);
       views.set(id,view);
@@ -174,7 +169,7 @@ const Entomatica = (() => {
       remember(lists) {saveBoardPref("ws."+def.id,lists);},
       select(t, focus=false) {
         if (!t) return;
-        inspected=t.id;ea.seen.set(t.id,eaRevision(t));
+        inspected=t.id;
         ensureDetails(t);
         saveBoardUi();render();
         if (focus) firstShown('[data-focus-key="tt:'+cssEsc(t.id)+'"]')?.focus();
@@ -190,7 +185,6 @@ const Entomatica = (() => {
       filterBy(key) {ui.set({filter:view.filter===key?"all":key});},
       clear:eaClear,
       open:t=>eaPeek(t), session:t=>openCard(t.id,{focus:true}), create:openComposer, close:closeCard,
-      pin:t=>togglePin(t.id), pinned:t=>isPinned(t.id), changed:t=>eaChanged(t),
       phase:columnOf, symbol:t=>icon(STATUS_INFO[columnOf(t)].icon), agent:providerKey, providerName:providerLabel, modelName:agentModel,
       summary:summaryOf, age:ageSpan, time:clock, line:statusLine, question:eaQuestion,
       evidence:eaEvidence, answer:planFirstView, compact:summaryRow, full:memoCard, controls:cardActions,
@@ -291,8 +285,7 @@ const Entomatica = (() => {
     if (p.sort==="title") ui.tasks.sort((a,b)=>a.title.localeCompare(b.title));
     if (d.order) ui.tasks=d.order(ui,ui.tasks);
     ui.scope(ui.tasks,ui.tasks.find(t=>t.id===inspected) || ui.tasks[0] || null);
-    const snoozed=model.snoozed || [];
-    const sig=JSON.stringify([model.counts,ui.filter,model.roundHeld,boardUi.query,activeExtraFilterCount(),snoozed.map(t=>t.id+":"+boardUi.snoozes[t.id]?.until)]);
+    const sig=JSON.stringify([model.counts,ui.filter,boardUi.query,activeExtraFilterCount()]);
     if (s.countSig!==sig) {
       s.countSig=sig;
       s.counts.replaceChildren(...["all",...p.order].map(k=>{
@@ -301,20 +294,6 @@ const Entomatica = (() => {
         b.append(text("ws-count",model.counts[k]));b.dataset.phase=k;
         b.setAttribute("aria-pressed",String(ui.filter===k));return b;
       }));
-      if (model.roundHeld) {
-        const nextBtn=btn("Next round · "+model.roundHeld.total,advanceReviewRound);
-        nextBtn.title="Bring waiting Needs you and Review cards into the active batch.";
-        const unfreezeBtn=btn("Unfreeze",toggleReviewRound);
-        unfreezeBtn.title="Stop holding newly arriving cards out of Review and Needs you.";
-        s.counts.append(nextBtn,unfreezeBtn);
-      }
-      // The Review tasks snoozed out of every look, as the bar above the first four says (bar.js,
-      // eaSnoozed): a click brings them back now.
-      if (snoozed.length) {
-        const z=btn("Snoozed "+snoozed.length,()=>wakeTasks(snoozed.map(t=>t.id)),"ws-snoozed",icon("clock"),"ws-snoozed");
-        z.title="Snoozed out of Review: "+snoozed.map(t=>"#"+t.id+" "+t.title+", until "+stamp(boardUi.snoozes[t.id].until)).join("; ")+". Click to show "+(snoozed.length===1?"it":"them")+" again now.";
-        s.counts.append(z);
-      }
       if (boardUi.query || activeExtraFilterCount()) {
         const clr=btn("Clear filters",()=>ui.clear(),"",icon("x"));
         clr.title="Clear search text and all active filters.";
@@ -325,8 +304,7 @@ const Entomatica = (() => {
     s.main.hidden=!ui.tasks.length;s.blank.hidden=!!ui.tasks.length;
     if (!ui.tasks.length) {
       const empty = model.empty && !model.setup;
-      const message = !snapshotReady ? state.error || "Loading board…" : model.setup ? "" : empty ? "Your first task" :
-        model.roundHeld?.total ? "Review round frozen" : "No matching tasks";
+      const message = !snapshotReady ? state.error || "Loading board…" : model.setup ? "" : empty ? "Your first task" : "No matching tasks";
       const archive=cachedArchivedRuns(s);
       const elements=[text("",message,"h2"),empty ? emptyState() :
         snapshotReady && !model.setup ? btn("Clear filters",ui.clear,"",icon("filter")) : null,
@@ -370,7 +348,7 @@ const Entomatica = (() => {
     registerLook(def.id,{
       workspace:def, mount(root,mode) {return active=build(createUI(def,root,mode));},
       update(model,mode,ui) {draw(ui,model);}, key, unmount,
-      search:()=>true,cardOverlay:()=>true,toggleOpen:false,reviewRound:true,
+      search:()=>true,cardOverlay:()=>true,toggleOpen:false,
     });
   }
   return {register,themes,preferences,navigate,openWorkspace,capture,restore,loadProfiles,loadLists,updateProfile,box,text,btn,tool,shape,svg,logo};

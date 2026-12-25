@@ -1,8 +1,7 @@
 // Entomatica board page, card badges & compact card helpers:
 //   - F143: short session ID & formatted session label above card title
 //   - F13 / F211: compact sub-agent chips with tone-styled state pills & step counts
-//   - F204 / F225: context usage meter with normal/warm/hot cue, click-only Handoff & switch,
-//     and passive 5-minute prompt-cache warmth chip
+//   - F204: context usage meter with normal/warm/hot cue, and click-only Handoff & switch
 //   - F172: time-sliced activity intensity strip and child-lane status chips
 //   - F12: subtle live-streaming partial reply preview line
 //   - F120: pure canCloseLanded(task) predicate
@@ -13,7 +12,7 @@
 // 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 (GPLv3) by its LICENSE file):
 //   media/board/card.js       (session-label, subagentActivity, activityView,
 //                                                    ctx-warm/ctx-hot & Handoff & switch,
-//                                                    cardCacheWarmth, replyView partial reply)
+//                                                    replyView partial reply)
 //   media/board/card-parts.js (card-part definitions, landed close guards)
 //   media/board/ui.js         (sessionShort)
 // Changed: packaged as a standalone zero-dependency UMD module (`BoardCardBadges` in the browser,
@@ -24,8 +23,6 @@
   'use strict';
 
   const SEP = ' \u00B7 ';
-  const CACHE_WARMTH_WINDOW_MS = 5 * 60_000;
-  const DEFAULT_CACHE_WARMTH_TITLE = 'Prompt cache is likely still warm for a quick follow-up (~5 min window). Passive time estimate only.';
   const HANDOFF_TOOLTIP = 'Context is getting full. Write a handoff doc and continue in a fresh session.';
   const PARTIAL_REPLY_TITLE = 'Partial reply; the turn has not completed.';
   const DEFAULT_PARTIAL_MAX_LENGTH = 600;
@@ -252,40 +249,13 @@
     return 'normal';
   }
 
-  function formatCacheWarmth(cacheWarmth) {
-    if (!cacheWarmth || typeof cacheWarmth !== 'object') return null;
-    if (cacheWarmth.warm === false) return null;
-
-    const explicitLabel = cleanStr(cacheWarmth.label);
-    const title = cleanStr(cacheWarmth.title || cacheWarmth.tooltip) || DEFAULT_CACHE_WARMTH_TITLE;
-
-    if (explicitLabel) {
-      return { label: explicitLabel, title };
-    }
-
-    if (typeof cacheWarmth.remainingMs === 'number' && Number.isFinite(cacheWarmth.remainingMs)) {
-      if (cacheWarmth.remainingMs <= 0) return null;
-      const clamped = Math.min(CACHE_WARMTH_WINDOW_MS, cacheWarmth.remainingMs);
-      const mins = Math.ceil(clamped / 60_000);
-      const label = clamped < 60_000
-        ? `Cache warm${SEP}<1m left`
-        : `Cache warm${SEP}~${mins}m left`;
-      return { label, title };
-    }
-
-    return null;
-  }
-
   /**
-   * Renders `.cb-context-warmth` combining:
-   *  - F204: context usage `%` meter + `normal`/`warm`/`hot` cue, plus an optional
-   *    "Handoff & switch" button that emits `opts.onHandoff()` ONLY on click, ONLY when
-   *    tier is `warm` or `hot` and `typeof opts.onHandoff === 'function'`.
-   *  - F225: passive 5-minute prompt-cache warmth chip when `cacheWarmth` is provided
-   *    (`{ label, title }` or `{ remainingMs }`).
-   * Returns `null` when both parts are absent.
+   * Renders `.cb-context-warmth` (F204): the context usage `%` meter + `normal`/`warm`/`hot` cue, plus an optional
+   * "Handoff & switch" button that emits `opts.onHandoff()` ONLY on click, ONLY when
+   * tier is `warm` or `hot` and `typeof opts.onHandoff === 'function'`.
+   * Returns `null` when there is no context to show.
    */
-  function renderContextWarmth(context, cacheWarmth, opts = {}) {
+  function renderContextWarmth(context, opts = {}) {
     const o = opts || {};
     const doc = resolveDoc(o);
     if (!doc) return null;
@@ -293,9 +263,8 @@
     const pct = resolveContextPercent(context);
     const ctxLabelRaw = context && typeof context === 'object' ? cleanStr(context.label) : '';
     const hasContext = Boolean(context && typeof context === 'object' && (pct !== null || ctxLabelRaw));
-    const cacheInfo = formatCacheWarmth(cacheWarmth);
 
-    if (!hasContext && !cacheInfo) return null;
+    if (!hasContext) return null;
 
     const wrap = makeEl(doc, 'div', 'cb-context-warmth');
 
@@ -363,14 +332,6 @@
       }
 
       wrap.appendChild(ctxRow);
-    }
-
-    if (cacheInfo) {
-      wrap.appendChild(makeEl(doc, 'span', 'cb-cw-cache', {
-        'data-warmth': 'cache',
-        textContent: cacheInfo.label,
-        title: cacheInfo.title,
-      }));
     }
 
     return wrap;
@@ -602,7 +563,6 @@
 
   const api = {
     EXTRA_CARD_PART_DEFS,
-    CACHE_WARMTH_WINDOW_MS,
     shortSessionId,
     formatSessionLabel,
     normalizeSubagentState,

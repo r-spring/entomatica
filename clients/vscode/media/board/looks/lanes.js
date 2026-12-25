@@ -3,11 +3,10 @@
 //   media/board/looks/lanes.js
 // Changed: the lanes keep their set widths, so dragging a lane wider is taken out, and the three names
 // below stand in for that part. Dragging a card up or down its lane is in arrange.js (arrangeTile,
-// handPlaces, saveLayout), and only changes the order shown. A tile's size is one choice in Controls,
+// saveLayout), and only changes the order shown. A tile's size is one choice in Controls,
 // not dragged. An empty lane says "No tasks here." in place of "No cards here.". A lane holds its order
 // while keyboard focus is in it as well as while the pointer is (holdLane), holds again at once after
-// you move a card in it or apply what it held, and the one lane of the narrow view holds too.
-// Freeze batch on Needs you and Review is the original's (F209 there).
+// you move a card in it, and the one lane of the narrow view holds too. There is no Freeze batch.
 const growLane = () => {}, laneShare = () => 0, lanesShared = () => false;
 // Entomatical board, Lanes look: status lanes (folded to rails when empty/collapsed), drawer card view, and popover composer.
 function lanesTile(t, tree) {
@@ -70,7 +69,7 @@ function holdLane(sec, keyOf) {
   sec.addEventListener("focusout", (e) => { if (!sec.contains(e.relatedTarget)) setTimeout(release); });
 }
 // The cards a lane draws: in the order it holds, if it holds one. A lane the pointer is over that
-// holds nothing (just after you moved a card in it, or applied what it held) holds from now.
+// holds nothing (just after you moved a card in it) holds from now.
 function heldLane(key, sec, group) {
   if (sec.classList.contains("arranging")) { clearLaneAnchor(key); return { group, pending: false, arrivals: 0 }; }
   let entry = laneAnchors.get(key);
@@ -86,28 +85,14 @@ function heldLane(key, sec, group) {
 }
 function makeLanesColumn(key, foldBtn) {
   const word = STATUS_INFO[key].word, badge = countBadge(0);
-  const undo = Object.assign(iconButton(`Put ${word} back in its own order`, "refresh", () => { clearLaneAnchor(key); saveLayout({ order: { [key]: null } }); }), { hidden: true });
-  const anchorBtn = Object.assign(button("Order held", () => { clearLaneAnchor(key); render(); }, "Background updates are held so cards stay under your cursor. Click to apply now.", "b-ghost"), { hidden: true });
-  anchorBtn.classList.add("lane-pill");
-  const roundBtn = key === "review" || key === "needs-input" ? button("Freeze batch", () => toggleReviewRound(), "Freeze the current Needs you and Review batch so newly arriving cards wait for the next round", "b-ghost") : null;
-  if (roundBtn) roundBtn.classList.add("lane-pill");
-  const head = withFeatureSettings(`order.${key}`, el("h2", { className: "col-h" }, statusIcon(key), el("span", { textContent: word }), badge, anchorBtn, roundBtn, el("span", { className: "sp" }), undo, foldBtn));
+  const head = withFeatureSettings(`order.${key}`, el("h2", { className: "col-h" }, statusIcon(key), el("span", { textContent: word }), badge, el("span", { className: "sp" }), foldBtn));
   const sec = el("section", { className: `col ${STATUS_INFO[key].cls}`, ariaLabel: word, data: { lane: key } }, foldBtn ? edgeGrip("lane") : null, head);
   holdLane(sec, () => key);
-  return { sec, head, badge, undo, anchorBtn, roundBtn };
+  return { sec, head, badge };
 }
 function syncLanesColumn(col, model, group) {
-  const countText = String(group.cards.length), places = handPlaces(group.key);
-  setText(col.badge, countText);
-  col.undo.hidden = !group.cards.some((t) => places.has(t.id));
-  if (col.roundBtn) {
-    const frozen = !!boardUi.reviewRound;
-    setText(col.roundBtn, frozen ? "Frozen" : "Freeze batch");
-    col.roundBtn.setAttribute("aria-pressed", String(frozen));
-  }
+  setText(col.badge, String(group.cards.length));
   const held = heldLane(group.key, col.sec, group);
-  col.anchorBtn.hidden = !held.pending;
-  if (held.pending) setText(col.anchorBtn, held.arrivals > 0 ? `${held.arrivals} new` : "Order held");
   syncLanesContent(col.sec, col.head, model, held.group);
 }
 function makeLanesEmptyRail(key) {
@@ -162,29 +147,16 @@ function ensureLanesNarrow(slots) {
   holdLane(single, () => (STATUS_ORDER.includes(boardUi.tab) ? "tab:" + boardUi.tab : ""));
   return (slots.narrowState = { counters, tabs, lanes, stack: el("div", { className: "narrow-lanes" }), single, panel: el("div", { className: "narrow-panel", id: "lanes-panel" }), noneEl: el("p", { className: "none", textContent: "No cards here." }) });
 }
-function lanesRoundBar(model, slots) {
-  if (!model.roundHeld?.active) return null;
-  if (!slots.roundBar) {
-    const label = el("span", { className: "round-msg" });
-    const nextBtn = button("Next round", () => advanceReviewRound(), "Bring newly arrived Needs you and Review cards into the active batch", "b-sec");
-    slots.roundBar = { bar: el("div", { className: "round-bar", role: "status" }, label, nextBtn, button("Unfreeze", () => toggleReviewRound(), "Stop holding newly arrived cards out of Review and Needs you", "b-ghost")), label, nextBtn };
-  }
-  const held = model.roundHeld.total;
-  setText(slots.roundBar.label, held > 0 ? `Review round frozen · ${held} waiting` : "Review round frozen");
-  slots.roundBar.nextBtn.disabled = held === 0;
-  return slots.roundBar.bar;
-}
 function updateLanesBody(model, mode, slots) {
-  const roundBar = lanesRoundBar(model, slots);
   if (!model.tasks.length) {
     clearAllLaneAnchors();
-    syncEmptyArchive(slots, model, roundBar ? [roundBar] : []);
+    syncEmptyArchive(slots, model);
     return;
   }
   if (model.none) {
     clearAllLaneAnchors();
     const noneEl = slots.noneMatchEl || (slots.noneMatchEl = el("p", { className: "none", textContent: "No cards match." }));
-    syncChildren(slots.body, roundBar ? [roundBar, noneEl] : [noneEl]);
+    syncChildren(slots.body, [noneEl]);
     return;
   }
   if (mode === "wide") {
@@ -204,7 +176,7 @@ function updateLanesBody(model, mode, slots) {
       const firstOpen = colEls.findIndex((lane) => lane.classList.contains("col")), before = colEls.slice(0, firstOpen), after = colEls.slice(firstOpen);
       syncChildren(w.cols, [...before, ...after.filter((l) => l.classList.contains("col")), ...after.filter((l) => l.classList.contains("rail"))]);
     } else syncChildren(w.cols, colEls);
-    syncChildren(slots.body, roundBar ? [roundBar, w.cols] : [w.cols]);
+    syncChildren(slots.body, [w.cols]);
     return;
   }
   const n = ensureLanesNarrow(slots), tab = STATUS_ORDER.includes(boardUi.tab) ? boardUi.tab : "";
@@ -227,7 +199,7 @@ function updateLanesBody(model, mode, slots) {
     }
     syncChildren(n.stack, colEls.length ? colEls : [n.noneEl]); syncChildren(n.panel, [n.stack]);
   }
-  syncChildren(slots.body, roundBar ? [roundBar, n.counters, n.panel] : [n.counters, n.panel]);
+  syncChildren(slots.body, [n.counters, n.panel]);
 }
 
 registerLook("lanes", {
@@ -263,5 +235,5 @@ registerLook("lanes", {
     }
     sizeComposer(slots.composer);
   },
-  search: () => true, searchOnRequest: true, cardOverlay: () => true, toggleOpen: false, reviewRound: true,
+  search: () => true, searchOnRequest: true, cardOverlay: () => true, toggleOpen: false,
 });

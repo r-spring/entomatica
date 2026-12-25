@@ -88,7 +88,7 @@ pub fn show(board: &Snapshot) -> Result<()> {
         if !t.line.is_empty() && matches!(t.state.as_str(), "running" | "starting") {
             writeln!(out, "{:>9}{}", "", clean(&t.line))?;
         }
-        if let Some(said) = flag(&t.flag) {
+        if let Some(said) = flag(t) {
             writeln!(out, "{:>9}{said}", "")?;
         }
         if t.state == "queued" && !t.ready {
@@ -115,26 +115,36 @@ pub fn show(board: &Snapshot) -> Result<()> {
 
 // What the board has noticed about a session's manner, in words. It only ever says so: nothing
 // is stopped, answered or restarted because of it.
-pub fn flag(flag: &str) -> Option<&'static str> {
-    match flag {
-        "unstarted" => Some("No word from the session since it started. It may be waiting at a question of its own: look at its terminal"),
-        "quiet" => Some("Working, and nothing reported for ten minutes"),
-        "quiet_severe" => Some(crate::limits::rules::QUIET_SEVERE_WORDS),
-        "repeating" => Some("The same call five times in a row"),
-        "paused_repeating" => Some("Paused after identical consecutive tool calls"),
-        "limited" => Some("Stopped at a usage limit"),
-        "billing" => Some("Stopped on a billing or subscription problem. Waiting does not mend it: check the account with its provider"),
-        _ => None,
-    }
+pub fn flag(t: &Task) -> Option<String> {
+    let said = match t.flag.as_str() {
+        // A clock time and not a count: `watch` prints again only when the board changes.
+        "quiet" => {
+            let at = u64::try_from(t.updated).unwrap_or(0);
+            let when = crate::history::when(at, now());
+            return Some(if t.began.is_none() {
+                format!("Quiet: no word since it started at {when}. It may be waiting at a question of its own: look at its terminal")
+            } else {
+                format!("Quiet: working, and nothing reported since {when}")
+            });
+        }
+        "paused_repeating" => "Paused after identical consecutive tool calls",
+        "limited" => "Stopped at a usage limit",
+        "billing" => "Stopped on a billing or subscription problem. Waiting does not mend it: check the account with its provider",
+        _ => return None,
+    };
+    Some(said.to_owned())
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 // A start the user scheduled, in words: "starts after 14:00, after a reset of claude's own sign-in".
 fn scheduled(t: &Task) -> Option<String> {
     let s = t.schedule.as_ref()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let when = crate::history::when(s["at"].as_u64()?, now);
+    let when = crate::history::when(s["at"].as_u64()?, now());
     let why = match s["how"].as_str() {
         Some("after-reset") => format!(", after a reset of {}", clean(s["called"].as_str().unwrap_or_default())),
         _ => String::new(),
@@ -330,7 +340,7 @@ pub fn detail(t: &Task, events: &[Event], more: &Value) -> Result<()> {
             writeln!(out, "                {}", clean(check.as_str().unwrap_or_default()))?;
         }
     }
-    if let Some(said) = flag(&t.flag) {
+    if let Some(said) = flag(t) {
         writeln!(out, "  noticed     {said}")?;
     }
     // A session that ended its turn with some of its own list still open may have stopped early.

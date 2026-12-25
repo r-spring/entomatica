@@ -528,11 +528,6 @@
           "default": "session",
           "description": "What a click on a card does. Peek (or P) always opens the card on the board."
         },
-        "entomatica.card.cacheWarmthCue": {
-          "type": "boolean",
-          "default": true,
-          "description": "Show a subtle prompt-cache warmth indicator on active Claude cards (5-minute TTL)."
-        },
         "entomatica.usage.refreshMinutes": {
           "type": "number",
           "default": 15,

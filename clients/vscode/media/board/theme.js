@@ -68,7 +68,6 @@ const BoardTheme = (() => {
   const AGENTS = ["claude", "codex", "grok", "antigravity"];
   const SHOW_PARTS = [
     ["ages", "Ages", "Show how long ago each card changed, on tiles and rows."],
-    ["pinMarks", "Pin marks", "Show the pin mark on pinned cards."],
     ["providerBadges", "Agent badges", "Show the agent's initial badge in a small colored box before the agent's name on cards."],
     ["providerStrip", "Usage pills", "Show each agent's usage meter pill in the top bar. Off: only the All accounts button stays there."],
     ["agentKey", "Agent key", "Show the agent color key in the New task pop-up."],

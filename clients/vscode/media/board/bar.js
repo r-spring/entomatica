@@ -1,6 +1,6 @@
 // Entomatica board page, the bar above every original look: back, counts, search, the layout of
-// this view, controls and appearance. Also peeking at a card, going back to what was being read,
-// the "changed since you looked" mark and the keys that move between cards.
+// this view, controls and appearance. Also peeking at a card, going back to what was being read and
+// the keys that move between cards.
 //
 // Adapted from Robert's own Entomatical board (the reference snapshot in this repository, imported
 // from r-spring/entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
@@ -13,15 +13,14 @@
 // said when it asked, since the command has no planner. A click outside Controls closes it.
 const eaSaved = savedDrafts.boardUi?.edition || {};
 const ea = {
-  look: knownLook(eaSaved.look) || "", marks: eaSaved.marks !== false,
-  seen: new Map(Object.entries(eaSaved.seen || {})), history: [], laneFocus: new Map(), undo: null, created: "",
+  look: knownLook(eaSaved.look) || "", history: [], laneFocus: new Map(), undo: null, created: "",
 };
 // Classic Entomatical 0.15.6 chrome is the default: Follow VS Code, no top Entomatica bar, and the
 // original stylesheets. Turning classic off restores the redesign bar (ea-bar + entomatica.css).
 lookOverride = ea.look || null;
 document.body.classList.toggle("entomatica", !classicMode());
 function eaPreferences() {
-  return { look: ea.look, marks: ea.marks, seen: Object.fromEntries(ea.seen), workspaces: Entomatica.preferences() };
+  return { look: ea.look, workspaces: Entomatica.preferences() };
 }
 const eaLookName = (id) => (id === "control" ? "Control Desk" : LOOK_IMPLS[id]?.workspace?.name || id[0].toUpperCase() + id.slice(1));
 function eaSelect(label, fn) {
@@ -47,9 +46,6 @@ const eaUndo = button("Undo clear", () => {
 }, "Restore the search query and filters you just cleared.", "b-ghost");
 const eaControls = button("Controls", eaShowControls, "Open board controls: layout, theme, slot limit, card sections, worktree auto-sync, and finish cleanup.", "b-sec");
 const eaCounts = el("span", { className: "ea-counts" });
-// The Review tasks snoozed out of the list, beside the count they left. A click brings them back.
-const eaSnoozed = button("", () => wakeTasks((cachedBoardModel?.snoozed || []).map((t) => t.id)), "", "b-ghost");
-eaSnoozed.classList.add("ea-snoozed"); eaSnoozed.hidden = true;
 const eaSearch = iconButton("Search cards", "search", openSearch);
 eaSearch.title = "Search cards by title, prompt text, or task number (shortcut: /).";
 const eaSettings = iconButton("Settings", "gear", () => send("openSettingsMenu"));
@@ -62,7 +58,7 @@ const eaPrs = iconButton("Pull requests", "branch", () => { if (typeof BoardPr =
 eaPrs.title = "View open and recent pull requests on this project’s remote. Nothing is pushed or opened until you choose to.";
 const eaBarSp = el("span", { className: "sp" });
 const eaBar = el("div", { className: "vs ea-bar", role: "region", ariaLabel: "Entomatica" },
-  Entomatica.logo(), el("strong", { textContent: "Entomatica" }), eaBack, eaCounts, eaSnoozed, eaUndo, eaBarSp, eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaLayout, eaControls, eaSettings, eaPalette);
+  Entomatica.logo(), el("strong", { textContent: "Entomatica" }), eaBack, eaCounts, eaUndo, eaBarSp, eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaLayout, eaControls, eaSettings, eaPalette);
 const classicTools = el("span", { className: "classic-tools" });
 let classicPlaced = null;
 function placeHeaderTools(classic) {
@@ -72,7 +68,7 @@ function placeHeaderTools(classic) {
     return;
   }
   const target = classic ? (currentLook() === "inbox" && currentMode() === "wide" ? usageRail : usageStrip) : eaBar;
-  const tools = [eaBack, eaSnoozed, eaUndo, eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaControls].filter(Boolean);
+  const tools = [eaBack, eaUndo, eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaControls].filter(Boolean);
   const intact = classic ? (classicTools.parentNode === target && tools.every((n) => n.parentNode === classicTools)) : tools.every((n) => n.parentNode === eaBar);
   if (classicPlaced === target && intact) return;
   classicPlaced = target;
@@ -81,7 +77,7 @@ function placeHeaderTools(classic) {
     target.append(classicTools);
   } else {
     classicTools.remove();
-    eaBar.replaceChildren(Entomatica.logo(), el("strong", { textContent: "Entomatica" }), eaBack, eaCounts, eaSnoozed, eaUndo, eaBarSp,
+    eaBar.replaceChildren(Entomatica.logo(), el("strong", { textContent: "Entomatica" }), eaBack, eaCounts, eaUndo, eaBarSp,
       ...[eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs].filter(Boolean), eaSearch, eaLayout, eaControls, eaSettings, eaPalette);
   }
 }
@@ -115,7 +111,6 @@ function eaSyncHeader() {
 const eaDialog = el("dialog", { className: "vs ea-dialog", ariaLabel: "Entomatica controls" });
 function eaShowControls() {
   const close = () => eaDialog.close(), then = (fn) => () => { close(); fn(); };
-  const marks = el("input", { type: "checkbox", checked: ea.marks, onchange: () => { ea.marks = marks.checked; saveBoardUi(); drawnKey = ""; render(); } });
   const looks = visibleLooks();
   const shared = choose("Shared layout", looks.map((x) => [x, eaLookName(x)]),
     "Default board layout shared across all Entomatica views and clients for this project.");
@@ -127,7 +122,7 @@ function eaShowControls() {
   here.onchange = () => { eaLayout.value = here.value; eaLayout.onchange(); };
   // Everyday or Full, kept in the shared look like the layout above.
   const preset = choose("Controls shown", [["full", "Full · every control"], ["everyday", "Everyday · the specialist ones hidden"]],
-    "Everyday hides Load handoff, Previous task, Write handoff, Continue, Manage saved prompts, Timeline, and Snooze. Full shows every control.");
+    "Everyday hides Load handoff, Previous task, Write handoff, Continue, Manage saved prompts and Timeline. Full shows every control.");
   preset.value = boardPreset();
   preset.onchange = () => saveLook({ preset: preset.value });
   const chrome = choose("Board chrome", [["classic", "Classic · Entomatical 0.15.6"], ["redesign", "Redesign bar · Entomatica"]],
@@ -143,7 +138,6 @@ function eaShowControls() {
       button("Open board in a tab", then(() => send("openTab")), "Open a wide copy of this board in an editor tab beside your code.", "b-sec"),
       // F110 / F224: the capability profiles a task may use (profile-editor.js).
       typeof openProfileEditor === "function" ? button("Capability profiles\u2026", then(() => openProfileEditor()), "Create, check and apply the capability profiles tasks use. Nothing is applied until you choose to.", "b-sec") : null),
-    el("label", { title: "Highlight Needs you and Review cards with a “New” badge whenever they change after you last opened them." }, marks, " Mark what changed since I looked"),
     // Card size, the order you set and the parts of an open card, kept for this board (arrange.js).
     ...cardsControls(),
     ...newTaskControls(),
@@ -211,12 +205,6 @@ function eaSyncBody() {
   const model = boardModel(currentLook(), currentMode());
   const n = model.counts["needs-input"], r = model.counts.review;
   setText(eaCounts, n + (n === 1 ? " needs you · " : " need you · ") + r + " to review");
-  const z = model.snoozed || [];
-  eaSnoozed.hidden = !z.length;
-  if (z.length) {
-    setText(eaSnoozed, `Snoozed ${z.length}`);
-    eaSnoozed.title = `Snoozed out of Review: ${z.map((t) => `#${t.id} ${t.title}, until ${stamp(boardUi.snoozes[t.id].until)}`).join("; ")}. Click to show ${z.length === 1 ? "it" : "them"} again now.`;
-  }
   const filter = eaFilters();
   const terms = [filter.query, PROVIDER_NAMES[filter.provider] || (filter.provider && "Terminal"), filter.account, filter.stateFilter && stateFilterWord(filter.stateFilter), STATUS_INFO[filter.filter]?.word].filter(Boolean);
   for (const p of boardRoot.querySelectorAll(".none")) {
@@ -237,25 +225,11 @@ function eaSyncBody() {
     }
     running.hidden = !model.counts.running;
   }
-  if (snapshotReady && ea.seenTasks !== state.tasks) {
-    ea.seenTasks = state.tasks;
-    for (const id of ea.seen.keys()) if (!renderTasksById.has(id)) ea.seen.delete(id);
-  }
 }
 // What a session asked, when it is waiting for the person.
 const eaQuestion = (t) => (isRunning(t) && t.attention === "asked" ? (t.line || "It is waiting for your answer").trim() : "");
 const eaEvidence = (t) => [t.isolated ? `Its own worktree · branch ${t.branch}` : "", t.checks === "passed" ? "Checks passed" : t.checks === "failed" ? "Checks failed" : ""].filter(Boolean).join(" · ");
-// Only a fingerprint is kept, never the words. A step or the passing of time is not a new decision.
-function eaRevision(t) {
-  let h = 2166136261;
-  for (const ch of [eaQuestion(t), columnOf(t), t.state, t.reply || ""].join("\u0001")) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); }
-  return String(h >>> 0);
-}
-function eaChanged(t) {
-  return ea.marks && ea.seen.has(t.id) && ea.seen.get(t.id) !== eaRevision(t) && (columnOf(t) === "needs-input" || columnOf(t) === "review");
-}
 function eaVisit(t) {
-  ea.seen.set(t.id, eaRevision(t));
   if (boardUi.sel === t.id) return;
   const active = document.activeElement;
   const titles = [...boardRoot.querySelectorAll("button.tt")].filter(isShown);
@@ -298,7 +272,7 @@ function eaPeekButton(m, compact) {
 }
 // Open question goes to the session itself, at its newest line, where the question is answered.
 function eaQuestionButton(m, compact) {
-  const b = button(compact ? "" : "Open question", (e) => { e.stopPropagation(); ea.seen.set(m.id, eaRevision(m.t)); send("show", { id: m.t.n }); },
+  const b = button(compact ? "" : "Open question", (e) => { e.stopPropagation(); send("show", { id: m.t.n }); },
     "Open the panel or terminal it runs in, at the bottom, to answer it", compact ? "b-ghost" : "b-pri", compact ? "eye" : undefined);
   b.classList.add("ea-peek"); b.dataset.focusKey = "question:" + m.id; b.ariaLabel = "Open question · " + m.title;
   return b;
@@ -310,7 +284,6 @@ function eaCardButtons(m) {
   return [eaPeekButton(m, false), ...(asks && clickShowsSession() ? [eaPeekButton(m, true)] : []),
     ...(asks ? m.main.filter((b) => b.dataset.cardAction !== "show") : m.main)];
 }
-const eaBadge = (m) => (eaChanged(m.t) ? el("span", { className: "ea-changed", textContent: "New", title: "Changed since you looked" }) : null);
 function eaJump(target) {
   target.tabIndex = -1; target.focus({ preventScroll: true });
   target.scrollIntoView({ block: "nearest" });
@@ -337,12 +310,9 @@ function activateCard(id) {
   const t = renderTasksById.get(id);
   if (!t) return;
   if (!clickShowsSession() || !showsSession(t)) { openByClick(id); return; }
-  // It has been looked at, so its New mark goes. Back is for cards read on the board, and stays as it is.
-  ea.seen.set(t.id, eaRevision(t));
-  saveBoardUi();
+  // Back is for cards read on the board, and stays as it is.
   send("show", { id: t.n });
   announce(`Showing the session of ${t.title}`);
-  render();
 }
 // One click handler for every card: its title, or anywhere on it that is not a control of its own.
 // Peek, and a subtask's row inside an open card, always open the card on the board.

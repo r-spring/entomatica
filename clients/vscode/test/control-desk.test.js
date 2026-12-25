@@ -112,17 +112,16 @@ test('a click on a card brings up its session, or opens the card when the settin
   ];
   const did = [];
   const ctx = vm.createContext({
-    state: {}, ea: { seen: new Map() }, LOOK_IMPLS: {}, currentLook: () => 'control',
+    state: {}, LOOK_IMPLS: {}, currentLook: () => 'control',
     renderTasksById: new Map(tasks.map((t) => [t.id, t])), renderOwnSet: new Set(['2']),
-    isRunning: (t) => t.state === 'running' || t.state === 'starting', eaRevision: () => 'r',
+    isRunning: (t) => t.state === 'running' || t.state === 'starting',
     openCard: (id) => did.push(['card', id]), send: (type, { id }) => did.push([type, id]),
-    saveBoardUi() {}, announce() {}, render() {},
+    announce() {},
   });
   vm.runInContext([rule[0], clicks[0], byClick[0], activate[0]].join('\n'), ctx);
   const click = () => { did.length = 0; for (const t of tasks) ctx.activateCard(t.id); return did.map(([what, id]) => `${what} ${id}`); };
 
   assert.deepEqual(click(), ['show 1', 'show 2', 'show 3', 'card 4', 'card 5', 'card 6', 'card 7']);
-  assert.deepEqual([...ctx.ea.seen.keys()], ['1', '2', '3'], 'a session brought up counts as looked at');
   ctx.state.cardClick = 'card';
   assert.deepEqual(click(), tasks.map((t) => `card ${t.id}`));
 
@@ -143,4 +142,24 @@ test('a redrawn card gets the focus back only while the board has the keyboard, 
     return focused;
   };
   assert.deepEqual([redraw(true), redraw(false)], [['the title redrawn'], []]);
+});
+
+test('the columns draw the order kept for each lane, what needs you first, and only what a filter left', () => {
+  const card = (id, parentId = '') => ({ id, parentId });
+  const model = { tasks: [card('1'), card('2'), card('3'), card('4')], byKey: { running: { cards: [card('3'), card('1')] }, 'needs-input': { cards: [card('2')] }, review: { cards: [] } } };
+  assert.deepEqual(ControlDesk.inOrder(model).map((t) => t.id), ['2', '3', '1']);
+  // A subtask whose parent a search hid is a card of its own.
+  assert.deepEqual(ControlDesk.buildPods([card('5', '9')]).map((p) => [p.root.id, p.kids.length]), [['5', 0]]);
+});
+
+test('a quiet session has one mark with its time, whichever word the command used', () => {
+  const src = fs.readFileSync(here('media/board/card.js'), 'utf8');
+  const code = src.match(/^const QUIET_FLAGS = [\s\S]*?^\}/m);
+  assert.ok(code, 'quietSince present');
+  const ctx = vm.createContext({ isRunning: (t) => t.state === 'running', heldForWork: (t) => !!t.bg });
+  vm.runInContext(code[0], ctx);
+  const since = (more) => ctx.quietSince({ state: 'running', attention: 'working', updatedAt: 5, ...more });
+  for (const flag of ['quiet', 'quiet_severe', 'unstarted']) assert.equal(since({ flag }), 5, flag);
+  for (const flag of ['', 'repeating', 'limited']) assert.equal(since({ flag }), 0, flag);
+  for (const more of [{ attention: 'asked' }, { ticket: true }, { bg: true }, { state: 'review' }]) assert.equal(since({ flag: 'quiet', ...more }), 0);
 });

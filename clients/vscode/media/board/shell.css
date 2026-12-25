@@ -24,12 +24,6 @@ body:has(> .vs) { overflow: hidden; }
 .vs .note-body { flex: 1; padding: 4px 0; color: var(--fg); }
 .vs .note-body p { margin: 0; }
 .vs .note b { color: var(--strong); }
-.vs .snoozed { padding: 5px 8px; border: 1px solid var(--hair); border-radius: 6px; font-size: 12px; }
-.vs .snoozed summary { cursor: pointer; color: var(--fg); }
-.vs .snooze-item { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
-.vs .snooze-item span { flex: 1 1 120px; overflow-wrap: anywhere; }
-.vs .snooze-item time { color: var(--muted); }
-.vs .d-top .snooze-picker { width: auto; max-width: 100%; font-size: 12px; }
 .vs .setup-panel { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--hair); display: flex; flex-direction: column; gap: 6px; max-width: 100%; }
 .vs .setup-group { display: flex; flex-direction: column; gap: 6px; max-width: 100%; }
 .vs .setup-head { font-size: 11px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }

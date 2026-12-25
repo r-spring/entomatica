@@ -297,7 +297,7 @@ fn inspector(db: &Board, t: &Task, desk: &Desk) -> Result<Vec<Line<'static>>> {
     if let Some(text) = scheduled(t) {
         lines.push(clean(&text).into());
     }
-    if let Some(text) = flag(&t.flag) {
+    if let Some(text) = flag(t) {
         lines.push(Line::styled(text, desk.ink(Color::LightYellow)));
     }
     if !t.line.is_empty() {

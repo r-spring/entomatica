@@ -111,9 +111,6 @@ copyOnSelect.onRelease(() => { if (renderHeld) { renderHeld = false; queueRender
 
 function takePrefs(prefs) {
   state = { ...state, prefs: prefs && typeof prefs === "object" ? prefs : {} };
-  const pins = boardPref("pins", []);
-  boardUi.pinned = Array.isArray(pins) ? pins.map(String) : [];
-  boardUi.snoozes = takeSnoozes(boardPref("snooze", {}));
   // The order set in each lane, how much a card in Lanes shows and which parts an open card shows
   // (arrange.js). The order is replaced only when it changed, since the board is ordered again then.
   const order = BoardOrder.take(boardPref("order", {}));
@@ -290,16 +287,8 @@ document.addEventListener("keydown", (e) => {
 const clickAway = BoardClickAway.create({ layers: openLayers, menuOpen: () => !!openMenuEl || !refineWith.hidden, focused: () => document.activeElement });
 window.addEventListener("pointerdown", clickAway.down, true);
 window.addEventListener("click", clickAway.click, true);
-// Ages such as "5 min" go stale without this, and a snoozed task whose time has passed comes back.
-// A running task that has gone Stale since (card.js, staleSince) is drawn again too.
-let staleShown = "";
-setInterval(() => {
-  if (state.mode !== "board") return;
-  paintAges(document.body);
-  const stale = (state.tasks || []).filter(staleFor).map((t) => t.id).join(",");
-  if (cachedBoardModel?.snoozed?.some((t) => !isSnoozed(t))) { cachedBoardModel = null; staleShown = stale; render(); }
-  else if (stale !== staleShown) { staleShown = stale; render(); }
-}, 30_000);
+// Ages such as "5 min" go stale without this.
+setInterval(() => { if (state.mode === "board") paintAges(document.body); }, 30_000);
 // A working session's live line counts its seconds (ui.js, liveAgo), while the board is in view.
 setInterval(() => { if (state.mode === "board" && !document.hidden) paintLive(document.body); }, 1000);
 render();

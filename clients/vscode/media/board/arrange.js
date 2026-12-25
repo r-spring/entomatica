@@ -1,7 +1,6 @@
-// Entomatica board page, arranging the board by hand: dragging a card up or down its lane in Lanes,
-// Move up and Move down in a card's menu (and Alt with the up or down arrow), how much a card in
-// Lanes shows, which parts an open card shows, and the menus of a lane's heading and a provider's
-// pill, each ending with Settings….
+// Entomatica board page, arranging the board by hand: dragging a card up or down its list (or Alt with
+// the up or down arrow on it), how much a card in Lanes shows, which parts an open card shows, and the
+// menus of a lane's heading and a provider's pill, each ending with Settings….
 //
 // Adapted from Robert's own Entomatical board (r-spring/entomatical, the reference snapshot in this
 // repository, imported from development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
@@ -13,19 +12,14 @@
 // lane; a tile's height, a lane's width, the open card's width and the New task window are not
 // dragged, and a card's size is one choice in Controls (compact, normal or roomy) instead. The parts
 // of an open card (F130 there, ten settings in VS Code) are one choice each in Controls, kept for
-// this board: shown, collapsed or hidden. Move up and Move down work in every look. Dragging only
-// ever reorders what is shown: as in the original, a card is dragged only within its lane, so no
-// task's state changes, and nothing is started, stopped or queued.
+// this board: shown, collapsed or hidden. Alt+Up and Alt+Down work in every look, and dragging in
+// Control Desk, Lanes, Inbox, Focus and Table. Dragging only ever reorders what is shown: as in the
+// original, a card is dragged only within its lane, so no task's state changes, and nothing is
+// started, stopped or queued. On Control Desk a queued card can also be dropped on an agent
+// (looks/control.js), which only sets who will run it.
 
 // ---- The order you set --------------------------------------------------------------------------
 
-// The cards of a lane that keep a place you set, by id.
-function handPlaces(key) {
-  const list = boardUi.order[key];
-  if (!list) return new Set();
-  const cards = (state.tasks || []).filter((t) => columnOf(t) === key);
-  return new Set([...BoardOrder.places(list, cards).keys()].map(String));
-}
 // A lane's order changes (null puts the lane back in its own order). The command keeps it for this
 // board as ui.order, so every view of the board shows it.
 function saveLayout(change) {
@@ -39,17 +33,17 @@ function saveLayout(change) {
   saveBoardPref("order", boardUi.order);
   render();
 }
-// A card's neighbours in its lane as drawn: the cards of the same parent, pinned as it is.
+// A card's neighbours in its lane as drawn: the cards of the same parent.
 function laneNeighbours(t) {
   const cards = cachedBoardModel?.byKey?.[columnOf(t)]?.cards || [], ids = new Set(cards.map((c) => c.id));
   const parentIn = (x) => (x.parentId && ids.has(x.parentId) ? x.parentId : "");
-  const mine = parentIn(t), pin = isPinned(t.id);
-  return cards.filter((x) => parentIn(x) === mine && isPinned(x.id) === pin);
+  const mine = parentIn(t);
+  return cards.filter((x) => parentIn(x) === mine);
 }
 // Put a card just before or just after another of its lane. Every card of the lane, those a search
 // hides too, keeps the place it has now.
 function moveCard(t, beside, after, to, of) {
-  const key = columnOf(t), all = (state.tasks || []).filter((x) => columnOf(x) === key && !isSnoozed(x));
+  const key = columnOf(t), all = (state.tasks || []).filter((x) => columnOf(x) === key);
   const list = BoardOrder.move(orderedCards(key, all), t, beside.n, after);
   if (!list) return;
   if (typeof clearLaneAnchor === "function") clearLaneAnchor(key);
@@ -62,30 +56,20 @@ function moveBy(t, by) {
   moveCard(t, list[to], by > 0, to, list.length);
   return true;
 }
-// Move up and Move down, for a card's menus: a way to set the order without a mouse.
-function moveItems(t) {
-  const list = laneNeighbours(t), i = list.findIndex((x) => x.id === t.id);
-  if (i < 0 || list.length < 2) return [];
-  const item = (label, by, title) => {
-    const b = button(label, () => { const live = renderTasksById.get(t.id); if (live) moveBy(live, by); }, title);
-    b.disabled = !list[i + by];
-    return b;
-  };
-  return [item("Move up", -1, "Put it one place higher in its lane (Alt+Up). Only the order shown changes."),
-    item("Move down", 1, "Put it one place lower in its lane (Alt+Down). Only the order shown changes.")];
-}
+// ---- Dragging a card --------------------------------------------------------------------------------
 
-// ---- Dragging a card in Lanes --------------------------------------------------------------------
-
-// The tiles of a lane that a tile can trade places with, each with the tiles drawn under it.
+// A card that can be dragged, in each layout that draws its cards as a list.
+const DRAG_CARD = ":is(.col > .tile, .cd-col-list > .cd-card, .cd-col-list > .cd-pod, ul > .srow, tbody > tr.r)[data-id]";
+// The cards of a list that a card can trade places with, each with the ones drawn under it. A list
+// that mixes lanes (Up next in Focus, the table, Control Desk's first column) keeps them apart.
 function laneBlocks(tile) {
-  const tiles = [...tile.parentElement.querySelectorAll(":scope > .tile[data-id]")], ids = new Set(tiles.map((n) => n.dataset.id));
+  const lane = tile.dataset.status, tiles = [...tile.parentElement.children].filter((n) => n.matches(DRAG_CARD) && n.dataset.status === lane), ids = new Set(tiles.map((n) => n.dataset.id));
   const parentOf = (n) => { const p = renderTasksById.get(n.dataset.id)?.parentId; return p && ids.has(p) ? p : ""; };
-  const blocks = [], own = parentOf(tile), pin = isPinned(tile.dataset.id);
+  const blocks = [], own = parentOf(tile);
   let under = new Set();
   for (const n of tiles) {
     const id = n.dataset.id, parent = parentOf(n);
-    if (parent === own && isPinned(id) === pin) { blocks.push([n]); under = new Set([id]); }
+    if (parent === own) { blocks.push([n]); under = new Set([id]); }
     else if (parent && under.has(parent) && blocks.length) { blocks.at(-1).push(n); under.add(id); }
   }
   return blocks;
@@ -98,15 +82,23 @@ function placeTile(blocks, from, to) {
 const dragWithin = (n, min, max) => Math.max(min, Math.min(max, n));
 function dragTile(tile, from) {
   const blocks = laneBlocks(tile), mine = blocks.findIndex((b) => b[0] === tile);
-  if (blocks.length < 2 || mine < 0) return null;
+  // The agents of Control Desk, for a queued card, which can be dropped on one (looks/control.js).
+  const docks = typeof dockTargets === "function" ? dockTargets(tile) : null;
+  if (mine < 0 || (blocks.length < 2 && !docks)) return null;
   const lane = tile.parentElement, scroller = tile.closest("[data-scroll]"), scale = uiScale(), scrolled = scroller ? scroller.scrollTop : 0;
   lane.classList.add("arranging");
   const boxes = blocks.map((b) => ({ top: b[0].getBoundingClientRect().top, bottom: b.at(-1).getBoundingClientRect().bottom }));
-  const own = boxes[mine], span = own.bottom - own.top + boxes[1].top - boxes[0].bottom;
-  const slide = (block, by) => { for (const n of block) n.style.transform = by ? `translateY(${by / scale}px)` : ""; };
+  const own = boxes[mine], span = own.bottom - own.top + (boxes.length > 1 ? boxes[1].top - boxes[0].bottom : 0), side = lane.getBoundingClientRect();
+  const slide = (block, by, across = 0) => { for (const n of block) n.style.transform = by || across ? `translate(${across / scale}px, ${by / scale}px)` : ""; };
   for (const n of blocks[mine]) n.classList.add("lifted");
-  let y = from.y, to = mine, frame;
+  let x = from.x, y = from.y, to = mine, frame;
   const place = () => {
+    // Outside its own list, a card that an agent can take follows the pointer.
+    if (docks && (docks.over(x, y) || x < side.left || x > side.right || y < boxes[0].top || y > boxes.at(-1).bottom)) {
+      to = mine;
+      blocks.forEach((block, i) => (i === mine ? slide(block, y - from.y, x - from.x) : slide(block, 0)));
+      return;
+    }
     const by = dragWithin(y - from.y + ((scroller ? scroller.scrollTop : 0) - scrolled) * scale, boxes[0].top - own.top, boxes.at(-1).bottom - own.bottom);
     to = mine;
     boxes.forEach((box, i) => {
@@ -125,22 +117,24 @@ function dragTile(tile, from) {
   };
   frame = requestAnimationFrame(creep);
   return {
-    move: (e) => { y = e.clientY; place(); },
+    move: (e) => { x = e.clientX; y = e.clientY; place(); },
     end: (done) => {
+      const dropped = docks?.end(done, x, y);
       cancelAnimationFrame(frame); lane.classList.remove("arranging");
       for (const block of blocks) { slide(block, 0); for (const n of block) n.classList.remove("lifted"); }
-      if (done) placeTile(blocks, mine, to);
+      if (done && !dropped) placeTile(blocks, mine, to);
     },
   };
 }
-// Press on a tile anywhere but a button or a box, and move up or down. Moving sideways over its text
-// still selects it, a plain click still opens it, and Escape gives the drag up.
+// Press on a card anywhere but a button or a box, and move up or down. Moving sideways over its text
+// still selects it (except a queued card on Control Desk, which can go to an agent), a plain click
+// still opens it, and Escape gives the drag up.
 let dragPressed = null, dragGesture = null, dragJustEnded = false;
 boardRoot.addEventListener("pointerdown", (e) => {
   dragPressed = null;
-  if (e.button !== 0 || e.pointerType === "touch" || openMenuEl || currentLook() !== "lanes") return;
-  const tile = e.target.closest?.(".col > .tile[data-id]");
-  if (!tile || e.target.closest("button:not(.tt), select, input, textarea, label, summary, a, pre")) return;
+  if (e.button !== 0 || e.pointerType === "touch" || openMenuEl) return;
+  const tile = e.target.closest?.(DRAG_CARD);
+  if (!tile || e.target.closest("button:not(.tt), select, input, textarea, label, summary, a, pre, .card[data-task], .cd-pod-kids")) return;
   dragPressed = { node: tile, at: { x: e.clientX, y: e.clientY } };
 });
 boardRoot.addEventListener("pointermove", (e) => {
@@ -148,7 +142,8 @@ boardRoot.addEventListener("pointermove", (e) => {
   if (!dragPressed) return;
   if (!(e.buttons & 1)) { dragPressed = null; return; }
   const dx = Math.abs(e.clientX - dragPressed.at.x), dy = Math.abs(e.clientY - dragPressed.at.y);
-  if (dy < 6 || dy <= dx) { if (dx >= 6 && getSelection()?.toString()) dragPressed = null; return; }
+  const anyWay = typeof dockable === "function" && dockable(dragPressed.node);
+  if (anyWay ? Math.max(dx, dy) < 6 : dy < 6 || dy <= dx) { if (dx >= 6 && getSelection()?.toString()) dragPressed = null; return; }
   const { node, at } = dragPressed; dragPressed = null;
   if (!node.isConnected) return;
   dragGesture = dragTile(node, at);
@@ -254,8 +249,7 @@ const LANE_SETTINGS = { "needs-input": ["notifications", "Whether a message says
   running: ["terminal", "Where a task’s terminal opens"], queued: ["programs", "The programs offered when you start a task with no agent"],
   done: ["all", "This extension’s settings"] };
 function laneMenuItems(key) {
-  const word = STATUS_INFO[key].word, items = [];
-  if (handPlaces(key).size) items.push(button(`Put ${word} back in its own order`, () => saveLayout({ order: { [key]: null } }), "Forget the order you set in this lane. Only the order shown changes."));
+  const items = [];
   items.push(button("Card size and parts…", () => eaShowControls(), "Controls: how much a card shows, and which parts an open card shows, on this board"));
   const [about, title] = LANE_SETTINGS[key] || LANE_SETTINGS.done;
   items.push(settingsItem(about, `Open VS Code Settings at: ${title}`));
@@ -312,7 +306,7 @@ function cardsControls() {
   });
   return [el("h3", { textContent: "Cards on this board" }),
     el("div", { className: "form" }, el("div", { className: "cmp-grid" }, field("Card size in Lanes", size))),
-    el("p", { className: "muted", textContent: "Drag a card up or down its lane in Lanes, or use Move up and Move down in its menu, to set the order. Only the order shown changes: nothing starts, stops or moves to another lane." }),
+    el("p", { className: "muted", textContent: "Drag a card up or down its list, or press Alt+Up or Alt+Down on it, to set the order. Only the order shown changes: nothing starts, stops or moves to another lane." }),
     el("div", { className: "row" }, putBack),
     el("h3", { textContent: "Parts of an open card" }),
     el("div", { className: "form" }, el("div", { className: "cmp-grid parts-grid" }, ...parts)),

@@ -3,7 +3,7 @@
 //!
 //! They follow what `docs/parity/FEATURES.md` describes for F48 (a Fable
 //! limit carries on with Opus on the same sign-in), F175 (the family chain below a limited
-//! model, and refusing a limited sign-in), F80 (Quiet, orange from twenty minutes) and F154
+//! model, and refusing a limited sign-in), F80 (Quiet) and F154
 //! (what to do when Finish stops), in r-spring/entomatical `development/entomatica` at 1a7e7f0
 //! (GNU GPL version 3, by its LICENSE file). No code is carried over. What differs:
 //!
@@ -16,26 +16,14 @@
 //!   again and no permission is raised by itself: the original's "Try fixing it" put the
 //!   card in Bypass, which this does not do.
 
-/// From this long without a word a working session is `quiet`, and from this long
-/// `quiet_severe`, in seconds.
+/// From this long without a word a working session is `quiet`, in seconds.
 pub const QUIET: i64 = 10 * 60;
-pub const QUIET_SEVERE: i64 = 20 * 60;
 
 /// The flag for a working session that has reported nothing for this many seconds: `quiet`
-/// from ten minutes, `quiet_severe` from twenty, or None. It only says so.
+/// from ten minutes, or None. It only says so.
 pub fn quiet(silent_for: i64) -> Option<&'static str> {
-    if silent_for >= QUIET_SEVERE {
-        Some("quiet_severe")
-    } else if silent_for >= QUIET {
-        Some("quiet")
-    } else {
-        None
-    }
+    (silent_for >= QUIET).then_some("quiet")
 }
-
-/// The words for the twenty-minute flag, beside `view::flag`'s for the others.
-pub const QUIET_SEVERE_WORDS: &str =
-    "Working, and nothing reported for twenty minutes. A long command can be this quiet: look at its terminal";
 
 // ---------------------------------------------------------------------------------------------
 // Carrying on with the next Claude family down (F48, F175).

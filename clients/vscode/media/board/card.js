@@ -101,9 +101,6 @@ const freeSlot = () => state.occupied < state.limit;
 // What the board has noticed about a session, in the command's own words (src/view.rs, flag). It is
 // only ever shown: nothing is answered, stopped or started because of it.
 const FLAG_WORDS = {
-  unstarted: ["No word yet", "No word from the session since it started. It may be waiting at a question of its own: look at its terminal"],
-  quiet: ["Quiet", "Working, and nothing reported for ten minutes"],
-  repeating: ["Repeating", "The same call five times in a row"],
   limited: ["Usage limit", "Stopped at a usage limit"],
   billing: ["Billing problem", "Stopped at a billing problem"],
 };
@@ -608,29 +605,8 @@ function cardActions(t, full) {
     if (["review", "failed", "queued"].includes(t.state)) rest.splice(1, 0, taskAction(t, "Continue…", "continue",
       "Queue it to carry on in a new conversation, on this sign-in or another, given its handoff doc or its last answer. Nothing starts until you press Start.", "b-sec"));
   }
-  // A task in Review can be snoozed out of the list for a while. Only this board's view changes.
-  if (columnOf(t) === "review" && boardControlVisible("snooze")) rest.push(snoozeButton(t));
   const all = [...card, ...rest];
   return { main, card: full ? card : [], rest: full ? rest : [], all, stop: cardStopButton(t) };
-}
-function snoozeItems(t) {
-  // The click goes on to the menu, which closes itself.
-  const item = (label, until, title) => button(label, () => snoozeTask(t, until()), title);
-  return [item("Snooze for 1 hour", () => Date.now() + 3_600_000, "Leave the Review list for an hour. It comes back sooner if it changes."),
-    item("Snooze for 4 hours", () => Date.now() + 4 * 3_600_000, "Leave the Review list for four hours. It comes back sooner if it changes."),
-    item("Snooze until tomorrow", tomorrowMorning, "Leave the Review list until 9 AM tomorrow, your time. It comes back sooner if it changes.")];
-}
-function snoozeButton(t) {
-  if (isSnoozed(t)) {
-    const wake = button("Wake now", (e) => { e.stopPropagation(); wakeTasks([t.id]); }, `Snoozed until ${stamp(snoozeOf(t).until)}. Put it back in the Review list now.`, "b-sec");
-    wake.dataset.cardAction = "wake"; wake.dataset.focusKey = `act:${t.id}:wake`;
-    return wake;
-  }
-  const b = button("Snooze…", (e) => { e.stopPropagation(); openMenu(b, snoozeItems(t)); },
-    "Take it out of the Review list for 1 hour, 4 hours or until tomorrow. Its state does not change, and it comes back sooner if it changes.", "b-sec", "clock");
-  b.dataset.cardAction = "snooze"; b.dataset.focusKey = `act:${t.id}:snooze`;
-  attrs(b, { "aria-haspopup": "menu" });
-  return b;
 }
 
 // A small menu for the actions a summary has no room for. It opens under the button that asked
@@ -681,8 +657,6 @@ function openMenu(anchor, items, { at = null, back = anchor, label = "" } = {}) 
 let menuDismissed = false;
 document.addEventListener("pointerdown", (e) => { menuDismissed = !!openMenuEl && !openMenuEl.contains(e.target); if (menuDismissed) closeMenu(); }, true);
 window.addEventListener("blur", closeMenu);
-// A menu cannot open another, so Snooze's three choices are listed in place of its button.
-const menuRest = (t, rest) => rest.flatMap((b) => (b.dataset.cardAction === "snooze" ? snoozeItems(t) : [b]));
 function moreButton(t, onCard = false) {
   const more = el("button", { type: "button", className: "b b-sec b-ico", ariaLabel: `More actions for ${t.title}`, title: "Open all actions for this card: edit, sync to main, diff, merge, finish, delete, and more.", data: { focusKey: `more:${t.id}` }, attr: { "aria-haspopup": "menu" } }, icon("more"));
   more.onclick = (e) => {
@@ -690,20 +664,20 @@ function moreButton(t, onCard = false) {
     const live = renderTasksById.get(t.id);
     if (!live) return;
     const acts = cardActions(live, true);
-    openMenu(more, [...menuRest(live, onCard ? acts.rest : acts.all), ...cardMenuEnd(live)]);
+    openMenu(more, [...(onCard ? acts.rest : acts.all), ...cardMenuEnd()]);
   };
   return more;
 }
-// What every menu of a card ends with: Move up and Move down in its lane, then Settings… (F198 in
-// the original app's list), which opens this extension's settings in VS Code.
-const cardMenuEnd = (t) => [...moveItems(t), settingsItem("all", "Open VS Code Settings at this extension’s settings: where a task’s terminal opens, its messages, usage limits and the programs offered")];
+// What every menu of a card ends with: Settings… (F198 in the original app's list), which opens this
+// extension's settings in VS Code.
+const cardMenuEnd = () => [settingsItem("all", "Open VS Code Settings at this extension’s settings: where a task’s terminal opens, its messages, usage limits and the programs offered")];
 
 // Right-click a summary (a tile, a row, a table row, a workspace's task) or an open card, or press
 // the menu key or Shift+F10 on it, for one menu of what its own buttons and its More menu offer.
 // On selected text, or in a box you type in, the editor's own menu stays, with Copy.
 function cardMenuItems(t) {
   const { main, all, stop } = cardActions(t, true);
-  return [...main, ...menuRest(t, all), stop, ...cardMenuEnd(t)].filter(Boolean);
+  return [...main, ...all, stop, ...cardMenuEnd()].filter(Boolean);
 }
 function summaryAt(node) {
   if (openMenuEl?.contains(node)) return null;
@@ -759,26 +733,22 @@ document.addEventListener("keydown", (e) => {
 });
 
 // What the board noticed about a session, and how a task's checks last went. Every summary shows these.
-// F171, after the original app's quiet and stale marks (media/board/
-// card-parts.js quietChip, QUIET_FROM 10 and QUIET_LATE 20 minutes, and shell.js isStale;
-// r-spring/entomatical development/entomatica at 1a7e7f0, GNU GPL v3). The command marks a working
-// session Quiet after ten minutes; one that has reported nothing for twenty is marked Stale here,
-// in its place. Changed: the chip says Stale and counts from the last thing the session reported.
-// It is only shown: nothing is stopped, answered or marked done because of it.
-const STALE_AFTER = 20 * 60_000;
-function staleSince(t) {
-  // Only a session the command already marked Quiet: one that never reports (no agent, or No word yet) keeps its own mark.
+// F171, after the original app's quiet mark (media/board/card-parts.js quietChip; r-spring/entomatical
+// development/entomatica at 1a7e7f0, GNU GPL v3). Changed: one mark, with the time since the session
+// last reported. The command says when (its flag `quiet`, src/board.rs); an older one had three words
+// for it. It is only shown: nothing is stopped, answered or marked done because of it.
+const QUIET_FLAGS = new Set(["quiet", "quiet_severe", "unstarted"]);
+function quietSince(t) {
   // A task kept in Running by work its turn left running (0.18.0) has its own figures and limits instead.
-  if (t.flag !== "quiet" || !isRunning(t) || t.ticket || t.state === "starting" || t.attention === "asked" || t.attention === "idle" || heldForWork(t)) return 0;
-  const last = Math.max(t.updatedAt || 0, t.lastEventAt || 0);
-  return last && Date.now() - last >= STALE_AFTER ? last : 0;
+  if (!QUIET_FLAGS.has(t.flag) || !isRunning(t) || t.ticket || t.attention === "asked" || heldForWork(t)) return 0;
+  return t.updatedAt || 0;
 }
-const staleFor = (t) => !!staleSince(t);
+const quietWhy = (t) => (t.beganAt ? "Nothing reported since then. A long tool call can be this quiet."
+  : "No word from the session since it started. It may be waiting at a question of its own: look at its terminal.");
 function noticeChips(t) {
-  const chips = [], flagged = FLAG_WORDS[t.flag], stale = staleSince(t);
-  if (stale) chips.push(el("span", { className: "chip warn", textContent: ageText(stale, "stale"), data: { age: String(stale), ageForm: "stale" },
-    title: "Nothing reported since then. A long tool call can be quiet while it still works. This is only shown: nothing is stopped or marked done because of it." }));
-  else if (flagged) chips.push(chipEl(flagged[0], t.flag === "quiet" ? "" : "warn", (t.flag === "billing" && limitText(t)) || flagged[1]));
+  const chips = [], flagged = FLAG_WORDS[t.flag], quiet = quietSince(t);
+  if (quiet) chips.push(el("span", { className: "chip warn", textContent: ageText(quiet, "quiet"), data: { age: String(quiet), ageForm: "quiet" }, title: quietWhy(t) }));
+  else if (flagged) chips.push(chipEl(flagged[0], "warn", (t.flag === "billing" && limitText(t)) || flagged[1]));
   // To-dos its agent left unchecked when its turn ended (F207 in the original app's list).
   if (handing() && t.openTodos > 0 && turnEnded(t)) {
     chips.push(chipEl(`Stopped with ${plural(t.openTodos, "open to-do")}`, "warn",
@@ -818,7 +788,7 @@ function summaryOf(t) {
   const { main, stop } = cardActions(t, false), line = statusLine(t);
   // A session that asked has waited since it asked.
   return { t, id: t.id, status: columnOf(t), title: t.title, age: t.statusAt || t.updatedAt, live: renderLiveSet.has(t.id), line,
-    chips: cardChips(t).slice(0, 4), notes: noticeChips(t), kids: [], main, stop, more: moreButton(t), pinned: isPinned(t.id) };
+    chips: cardChips(t).slice(0, 4), notes: noticeChips(t), kids: [], main, stop, more: moreButton(t) };
 }
 
 function cardSection(key, h3, ...blocks) {
@@ -875,7 +845,8 @@ function nowBlocks(t) {
   if (!state.trusted && t.state === "queued" && t.provider) blocks.push(el("p", { className: "muted", textContent: "This board came from somewhere else, so the command will not start an agent from it until you run  entomatica trust  in this folder." }));
   if (t.unread) blocks.push(el("p", { className: "muted", textContent: `${t.unread} message${t.unread === 1 ? " waits" : "s wait"} for this task. It reads them when it next runs.` }));
   const flagged = FLAG_WORDS[t.flag], said = limitText(t);
-  if (flagged) blocks.push(el("p", { className: "muted", textContent: (t.flag === "limited" || t.flag === "billing") && said ? `${flagged[1]}: ${said}` : flagged[1] + "." }));
+  if (quietSince(t)) blocks.push(el("p", { className: "muted", textContent: quietWhy(t) }));
+  else if (flagged) blocks.push(el("p", { className: "muted", textContent: said ? `${flagged[1]}: ${said}` : flagged[1] + "." }));
   if (waiting(t)) blocks.push(el("p", { className: "muted", textContent: startHint(t) + ". Start stays off until then." }));
   // A start the person scheduled (0.16.0): when, who starts it, and why it waits for him if it does.
   if (scheduledNow(t)) {
@@ -1325,17 +1296,13 @@ function titleHeading(t) {
   return h;
 }
 function card(t, opts = {}) {
-  const { brief = false, nohead = false, pager = null } = opts, live = renderLiveSet.has(t.id), column = columnOf(t), pinned = isPinned(t.id);
+  const { brief = false, nohead = false, pager = null } = opts, live = renderLiveSet.has(t.id), column = columnOf(t);
   const sessionId = sessionShort(t), treeInfo = taskTreeInfo(t);
-  const pinBtn = iconButton(pinned ? "Unpin card" : "Pin card", "pin", () => togglePin(t.id));
-  pinBtn.title = pinned ? "Unpin this card so it returns to normal column order." : "Pin this card to the top of its column so it stays easy to find.";
-  attrs(pinBtn, { "aria-pressed": String(pinned), "data-focus-key": `pin:${t.id}` }); if (pinned) pinBtn.classList.add("pinned");
   const chips = cardChips(t);
   // A session waiting for an answer says how long it has waited, and work in review how long it has been there.
   const ageForm = live && column === "running" ? "live" : column === "needs-input" && isRunning(t) && t.attention === "asked" && t.turnedAt ? "wait" : column === "review" ? "review" : "full";
   const head = el("header", { className: "d-head" },
-    nohead ? el("div", { className: "d-top" }, el("span", { className: "sp" }), pinBtn)
-      : el("div", { className: "d-top" }, statusPill(column), ageSpan(ageForm === "wait" ? t.statusAt : t.updatedAt, ageForm), pinBtn, pager),
+    nohead ? null : el("div", { className: "d-top" }, statusPill(column), ageSpan(ageForm === "wait" ? t.statusAt : t.updatedAt, ageForm), pager),
     !nohead && treeInfo?.parentId ? treeOrigin(treeInfo, true) : null,
     // Opened by a session under a grant of delegation (0.17.0), beside where its parent is said.
     openedUnderLine(t),
@@ -1382,12 +1349,9 @@ function card(t, opts = {}) {
   const partialNode = isRunning(t) && typeof BoardCardBadges === "object" && BoardCardBadges.renderPartialReply
     ? BoardCardBadges.renderPartialReply(det.partial_reply)
     : null;
-  const cacheWarmth = typeof BoardCardParts === "object" && BoardCardParts.cardCacheWarmth
-    ? BoardCardParts.cardCacheWarmth(t)
-    : null;
   const contextNode = typeof BoardCardBadges === "object" && BoardCardBadges.renderContextWarmth
     // The context budget is det.context_budget; det.context is only one when it has its shape.
-    ? BoardCardBadges.renderContextWarmth(det.context_budget || (det.context && (typeof det.context.percent === "number" || det.context.tier) ? det.context : null), cacheWarmth, {
+    ? BoardCardBadges.renderContextWarmth(det.context_budget || (det.context && (typeof det.context.percent === "number" || det.context.tier) ? det.context : null), {
       onHandoff: () => send("writeHandoff", { id: t.n }),
     })
     : null;

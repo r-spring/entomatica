@@ -54,9 +54,6 @@
 .vs[data-look="lanes"] .tile.sized > :not(.edge, .tree-g) { flex: none; width: 100%; box-sizing: border-box; }
 .vs[data-look="lanes"] .tile.sized > .t-more { flex: 1 1 1lh; min-height: 0; margin: 0; overflow: hidden; column-count: 1; column-fill: auto;
   color: var(--muted); font-size: 13px; line-height: 1.4; white-space: pre-line; overflow-wrap: anywhere; }
-.vs[data-look="lanes"] .arranging > .tile { content-visibility: visible; transition: transform .12s; }
-.vs[data-look="lanes"] .arranging > .tile.lifted { z-index: 2; transition: none; border-color: var(--focus); box-shadow: 0 8px 24px -6px var(--shadow); }
-@media (prefers-reduced-motion: reduce) { .vs[data-look="lanes"] .arranging > .tile { transition: none; } }
 
 .vs[data-look="lanes"] .counters { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; }
 .vs[data-look="lanes"] .ctr { display: flex; flex-direction: column; align-items: center; padding: 6px 0 5px; border: 1px solid var(--hair);
@@ -73,11 +70,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="lanes
 .vs[data-look="lanes"] .narrow-panel { display: flex; flex-direction: column; }
 .vs[data-look="lanes"] .narrow-lanes { display: flex; flex-direction: column; gap: 10px; }
 
-.vs[data-look="lanes"] .lane-pill { flex: none; height: 24px; min-height: 24px; padding: 0 6px; font-size: 11px; font-weight: 500; border: 1px solid var(--hair2); border-radius: 999px; }
-.vs[data-look="lanes"] .lane-pill[aria-pressed="true"] { border-color: var(--needs); color: var(--needs); background: color-mix(in srgb, var(--needs) 12%, var(--card)); }
-.vs[data-look="lanes"] .round-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 10px; border: 1px solid var(--hair2); border-radius: 6px; background: var(--card); font-size: 12px; }
-.vs[data-look="lanes"] .round-bar .round-msg { margin-right: auto; font-weight: 500; color: var(--strong); }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="lanes"] .lane-pill[aria-pressed="true"] { background: transparent; border-color: var(--vscode-contrastActiveBorder); color: var(--fg); }
 @media (max-width: 259px) { .vs[data-look="lanes"] .ctr span { display: none; } }
 
 .vs[data-look="lanes"] .cmp-pop { --cmp-gap: max(var(--pad), 8px); top: var(--cmp-gap); left: var(--cmp-gap);

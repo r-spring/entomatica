@@ -1,4 +1,4 @@
-// The order of the cards in a lane that you set by dragging, or with Move up and Move down. The
+// The order of the cards in a lane that you set by dragging, or with Alt+Up and Alt+Down. The
 // board keeps it under the pref ui.order: lane -> [[task number, attempt], ...], in the order set.
 // The page draws with it (shell.js, orderedCards) and the host test reads it, so it is written to
 // load in both, as manifest.js is.

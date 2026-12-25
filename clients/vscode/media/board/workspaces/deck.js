@@ -1,8 +1,7 @@
 // Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
 // Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
 //   media/board/workspaces/deck.js
-// Changed: a snooze counts as a filter (the board's model.snoozed, where the original read its own list),
-// so Review tasks snoozed out of the board do not move the saved deck.
+// Changed: this board has no snoozes and no review rounds, so only a filter or a search counts as one.
 // Deck · fixed addresses for live sessions. Locks are local to this view, never board pins.
 Entomatica.register({
   id:"deck",name:"Deck",description:"Monitor multiple sessions. Lock a slot, swap tasks or expand one.",
@@ -30,7 +29,7 @@ Entomatica.register({
     const tasks=ui.tasks, map=new Map(tasks.map(t=>[t.id,t]));
     const capacity={four:4,two:2,one:1}[profile.options.count], max=Math.min(tasks.length,capacity);
     const locked=new Set(view.locked||[]), toggled=new Set(view.toggled||[]);
-    const filtered=ui.filter!=="all" || !!(ui.board.query || ui.filters() || ui.model.roundHeld || ui.model.snoozed?.length);
+    const filtered=ui.filter!=="all" || !!(ui.board.query || ui.filters());
     const slots=Array.from({length:max},(_,i)=>map.get(view.slots?.[i]));
     const candidates=[...new Set([ui.selected,...profile.order.map(k=>tasks.find(t=>ui.phase(t)===k)),...tasks])].filter(t=>t && !slots.includes(t));
     for(let i=0;i<max;i++) if (!slots[i])slots[i]=candidates.shift();

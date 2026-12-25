@@ -58,8 +58,6 @@ body.ws-active #board { top:0 }
 .vs .ws-btn:disabled {opacity:.45;cursor:default}
 :is(#board[data-workspace],.ws-dialog) :is(button,textarea,select,summary,input,[tabindex]):focus-visible {outline:2px solid var(--w-accent);outline-offset:2px;z-index:2}
 .vs .ws-frame .ws-title {background:none;color:inherit;border:0;padding:0;text-align:left;cursor:pointer;overflow-wrap:anywhere;white-space:normal;justify-content:start;min-height:24px;font:inherit}
-.ws-frame .ws-title.ws-changed {position:relative}
-.ws-frame .ws-title.ws-changed::after {content:"";position:absolute;top:5px;right:4px;width:8px;height:8px;background:var(--w-accent);border-radius:50%;box-shadow:0 0 0 2px var(--w-background)}
 .ws-header,.ws-footer,.ws-tabs,.ws-brand,.ws-counts,.ws-utilities,.ws-history,.ws-actions,.ws-by,.ws-overline,.ws-tools-title,.ws-edit-actions,.ws-edit-tabs {display:flex;align-items:center}
 .ws-header {grid-area:head;min-height:64px;flex-wrap:wrap;gap:10px;padding:6px var(--w-gutter);border-bottom:1px solid var(--w-rule);background:var(--w-surface);min-width:0}
 .ws-brand {gap:9px;flex:none;margin-right:clamp(0px,1.2vw,24px);font:650 18px/1 var(--w-ui);letter-spacing:-.75px}

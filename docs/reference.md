@@ -113,9 +113,7 @@ The board also says what it notices, on `list` and to clients as a task's `flag`
 
 | Flag | What it means |
 |---|---|
-| `unstarted` | No word from the session 20 seconds after it started. It may be waiting at a question of its own, such as whether to trust the folder. Look at its terminal. |
-| `quiet` | The session is working and has reported nothing for ten minutes. |
-| `repeating` | The same call five times in a row. |
+| `quiet` | The session has reported nothing for ten minutes while at work, or for a minute since it started. One that never reported may be waiting at a question of its own, such as whether to trust the folder. Look at its terminal. |
 | `limited` | The turn stopped at a usage limit. The task's line says which, and when the provider says it resets. Nothing moves the task by itself: `continue ID --next` carries it on with another sign-in when you ask. The stop is also kept for the sign-in: see below. |
 | `billing` | The turn stopped because the account cannot be billed: a subscription past due, a payment that failed, credit used up. Waiting does not mend it, so it is not called a limit. Only a turn that stops this way is read; a program that fails to start for the same reason is not. |
 

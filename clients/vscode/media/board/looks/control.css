@@ -462,14 +462,11 @@
   clip-path: polygon(0 0, 100% 0, 100% 100%);
   pointer-events: none;
 }
-.vs[data-look="control"] .cd-card[draggable="true"] {
+.vs[data-look="control"] .cd-card[data-queued="1"] {
   cursor: grab;
 }
-.vs[data-look="control"] .cd-card[draggable="true"]:active {
+.vs[data-look="control"] .cd-card[data-queued="1"]:active {
   cursor: grabbing;
-}
-.vs[data-look="control"] .cd-card.dragging {
-  opacity: 0.5;
 }
 .vs[data-look="control"] .cd-head {
   display: flex;

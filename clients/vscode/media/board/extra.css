@@ -208,7 +208,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b.queue-task-bt
 .vs .todos li[data-status="completed"] { color: var(--muted); text-decoration: line-through; }
 .vs .todos li[data-status="in_progress"] { color: var(--strong); font-weight: 600; }
 
-/* Saved prompts, Attach, the model menus, the on/off buttons, Snooze and the line a run started as. */
+/* Saved prompts, Attach, the model menus, the on/off buttons and the line a run started as. */
 .vs .cmp-prompts > span:first-child, .vs .cmp-built > span:first-child { margin-right: 2px; }
 .vs .cmp-built { padding-bottom: 3px; }
 .vs .cmp-built > .chip { font-size: 11px; }
@@ -222,8 +222,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b.queue-task-bt
 .vs .b.tgl { min-width: 0; }
 .vs .b.tgl[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 16%, var(--sec)); border-color: color-mix(in srgb, var(--accent) 55%, var(--sec-b)); color: var(--strong); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b.tgl[aria-pressed="true"] { border-color: var(--vscode-contrastActiveBorder); }
-.vs .ea-bar .ea-snoozed { min-height: 22px; padding: 0 6px; font-size: 12px; color: var(--muted); }
-.vs .ea-bar .ea-snoozed[hidden] { display: none; }
 .vs .ran-note { margin: 4px 0 0; font-size: 12px; }
 
 /* How much a card in Lanes shows: compact keeps its title, one line and its buttons; roomy shows more

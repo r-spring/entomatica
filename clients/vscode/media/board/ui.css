@@ -288,6 +288,8 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tree-of, .t
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .tree-hi :is(.tree-of, .tree-tag) { border-color: var(--vscode-contrastActiveBorder); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow).tree-hi:not(.on) { box-shadow: none; outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }
 
-.vs .pin-mark { display: inline-flex; align-items: center; color: var(--muted); flex: none; }
-.vs .pin-mark .ic { width: 13px; height: 13px; }
-.vs .fc-stale { --c: var(--needs); }
+/* A card being dragged up or down its list (arrange.js), in every layout that draws one. */
+.vs .arranging > :is(.tile, .srow, .cd-card, .cd-pod, tr.r) { content-visibility: visible; transition: transform .12s; }
+.vs .arranging > .lifted { position: relative; z-index: 5; pointer-events: none; transition: none; border-color: var(--focus); box-shadow: 0 8px 24px -6px var(--shadow); }
+.vs .arranging > .srow.lifted, .vs .arranging > tr.lifted { background: var(--card); }
+@media (prefers-reduced-motion: reduce) { .vs .arranging > * { transition: none; } }
