@@ -2137,38 +2137,6 @@ pub fn finish(db: &mut Board, id: u32, o: &Options) -> Result<()> {
             bail!("{text}");
         }
     };
-    // F112: when a task belongs to a governed run in runs.sqlite3, gate Finish on readiness.
-    if db.state_dir().join(crate::runs::RUNS_FILE).exists() {
-        let runs_conn = crate::runs::open(db.state_dir())
-            .context("Finish blocked: could not open governed-run state (runs.sqlite3)")?;
-        let run_id = crate::runs::run_for_card_checked(&runs_conn, i64::from(id))
-            .context("Finish blocked: could not check governed-run membership")?;
-        if let Some(run_id) = run_id {
-            let cwd = if task.isolated { folder(&db.project, id) } else { db.project.clone() };
-            let commit_sha = ask(&cwd, &["rev-parse", "HEAD"]).unwrap_or_default();
-            let clean = loose(&cwd).map(|l| l.is_empty()).unwrap_or(false);
-            let input = crate::runs::ReadinessInput {
-                card: i64::from(id),
-                commit_sha,
-                clean,
-                push: o.push,
-                caller: None,
-                now: now() as i64,
-            };
-            match crate::runs::readiness(&runs_conn, run_id, &input) {
-                Ok(r) if !r.ready => {
-                    bail!(
-                        "Finish blocked by governed run #{run_id} readiness gate: {}",
-                        r.blockers.join("; ")
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    bail!("Finish blocked while checking governed run #{run_id} readiness: {err:#}");
-                }
-            }
-        }
-    }
     match steps(db, id, o, &mut stage, &mut done) {
         Ok(text) => {
             let _ = db.set_fact(

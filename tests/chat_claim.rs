@@ -65,7 +65,7 @@ fn chat_priority_is_parent_only_and_append_only() {
 }
 
 fn card(id: u32, parent: Option<u32>, active: bool, done: bool) -> claim::Card {
-    claim::Card { id, title: format!("c{id}"), parent, done, active, governed: false }
+    claim::Card { id, title: format!("c{id}"), parent, done, active }
 }
 
 #[test]

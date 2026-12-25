@@ -44,11 +44,6 @@
       description: 'Codex goal status, elapsed time, token budget meter and pause/resume controls',
     }),
     Object.freeze({
-      key: 'run',
-      label: 'Governed run',
-      description: 'Governed run status, cap usage, readiness checks and milestone council judgments',
-    }),
-    Object.freeze({
       key: 'activityStrip',
       label: 'Activity strip',
       description: 'Time-sliced activity intensity bars, context warmth and child-lane status chips',

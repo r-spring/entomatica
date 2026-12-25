@@ -68,8 +68,6 @@ pub struct Card {
     pub done: bool,
     /// Its session is live: running, starting or held by a terminal.
     pub active: bool,
-    /// In a governed run (F111), which keeps its own rules.
-    pub governed: bool,
 }
 
 /// Robert's explicit word, the only key to `approve` and `deny`.
@@ -227,9 +225,7 @@ fn claim_refusal(conn: &Connection, cards: &[Card], by: u32, target: &Card) -> R
     if target.done {
         return Ok(Some(format!("claim: card {} is Done; nothing to take over", target.id)));
     }
-    if target.governed || find(cards, by)?.governed {
-        return Ok(Some(format!("governed run {} keeps its own rules", target.id)));
-    }
+    find(cards, by)?;
     let Some(holder) = owner else {
         return Ok(Some(format!("Card {} is a root; a root stays with Robert. {}", target.id, ask())));
     };
@@ -268,10 +264,7 @@ pub fn claim(conn: &Connection, cards: &[Card], by: u32, target: u32, reason: &s
 pub fn claim_tree(conn: &Connection, cards: &[Card], by: u32, root: u32, reason: &str) -> Result<Outcome> {
     need_reason("claim-tree", reason)?;
     let top = find(cards, root)?;
-    let me = find(cards, by)?;
-    if top.governed || me.governed {
-        bail!("governed run {root} keeps its own rules");
-    }
+    find(cards, by)?;
     let tx = begin_immediate(conn)?;
     if root == by || same_run(&tx, cards, by, root)? {
         bail!("claim-tree: card {root} is in your own run");
@@ -340,9 +333,6 @@ pub fn transfer(conn: &Connection, cards: &[Card], by: u32, card: u32, to: u32, 
     }
     if dest.done {
         bail!("transfer: card {to} is done; give it to a card that still works");
-    }
-    if target.governed || dest.governed {
-        bail!("governed run {card} keeps its own rules");
     }
     if reason.chars().count() > 500 {
         bail!("transfer: the reason is longer than 500 characters");
@@ -467,14 +457,9 @@ fn answer(
 ) -> Result<Outcome> {
     let op = if approve { "approve" } else { "deny" };
     let via = check_word(op, caller, word, expected_token)?;
-    let card = find(cards, target)?;
+    find(cards, target)?;
     if let Some(c) = caller {
-        if find(cards, c)?.governed {
-            bail!("governed run {c} keeps its own rules");
-        }
-    }
-    if card.governed {
-        bail!("governed run {target} keeps its own rules");
+        find(cards, c)?;
     }
     let tx = begin_immediate(conn)?;
     let Some((kind, asker, _reason)) = waiting(&tx, target)? else {

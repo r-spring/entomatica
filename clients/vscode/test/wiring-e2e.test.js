@@ -1,7 +1,7 @@
 'use strict';
 // Wave 5 sidebar wiring, end to end through the extension host: the notification bell (F225), the
 // draft copied between views (F229), pasted attachments (F127), Pull Requests (F199 / F176), the
-// context budget on an open card, Run a plan, Capability profiles, Grok's panel and governed runs.
+// context budget on an open card, Run a plan, Capability profiles and Grok's panel.
 // The editor is a fake one and every call to the entomatica command goes to a stub below, so no real
 // board, provider session, terminal or home folder is touched. Files are written only in a
 // throwaway folder.
@@ -28,11 +28,10 @@ const cliFile = path.join(scratch, 'bin', 'entomatica' + (WINDOWS ? '.exe' : '')
 fs.mkdirSync(path.dirname(cliFile), { recursive: true });
 fs.writeFileSync(cliFile, '', { mode: 0o755 });
 
-// The command: only `runs report` and `runs readiness` answer; everything else is refused. A feed
-// ends at once. Nothing real is started.
+// The command: everything is refused unless a test answers it. A feed ends at once. Nothing real is
+// started.
 const calls = [];
 let customReply = null;
-const runReport = { run: { id: 3, root: 7, title: 'Governed', state: 'active' }, tasks: [], submissions: [{ card: 7, commit_sha: 'a'.repeat(40) }] };
 const realExecFile = cp.execFile;
 const realSpawn = cp.spawn;
 cp.execFile = (file, args, options, done) => {
@@ -43,8 +42,6 @@ cp.execFile = (file, args, options, done) => {
     const handled = customReply(argv);
     if (handled) return reply(handled.err || null, handled.out ?? '', handled.stderr || '');
   }
-  if (argv[0] === 'runs' && argv[1] === 'report') return reply(null, JSON.stringify(runReport));
-  if (argv[0] === 'runs' && argv[1] === 'readiness') return reply(null, JSON.stringify({ ready: false, blockers: ['check unit has not run'] }));
   return reply(new Error('refused'), '');
 };
 cp.spawn = () => {
@@ -389,7 +386,7 @@ test('card.js passes det.context_budget, and det.context only when it has the bu
   assert.equal(pick({}), null);
 });
 
-// ---- Plans, profiles, Grok's panel, governed runs -------------------------------------------------
+// ---- Plans, profiles, Grok's panel ----------------------------------------------------------------
 
 test('Run a plan, Capability profiles and Grok panel entries are wired', () => {
   const card = source('media/board/card.js');
@@ -413,45 +410,6 @@ test('Run a plan, Capability profiles and Grok panel entries are wired', () => {
   assert.match(source('media/board/bar.js'), /notifBoardTopControl\(\)/);
   assert.match(card, /BoardDrafts\.wirePasteAttachment\(promptBox/);
   assert.match(card, /BoardDrafts\.createPeerDraftSync\(/);
-});
-
-test('governed run: a detail naming a run delivers runReport and runReadiness live, once', async () => {
-  assert.equal(ext.runOfDetail({ run_id: 3 }), 3);
-  assert.equal(ext.runOfDetail({ runs: [{ id: 1 }, { id: 4 }] }), 4);
-  assert.equal(ext.runOfDetail({ run: { id: '9' } }), 9);
-  assert.equal(ext.runOfDetail({ run_id: -1 }), undefined);
-  const a = fakeWebview('sidebar');
-  const b = fakeWebview('editor');
-  const detach = [client.attach(a, () => false, 'sidebar'), client.attach(b, () => false, 'editor')];
-  calls.length = 0;
-  try {
-    client.runForDetail({ type: 'detail', id: 7, run_id: 3 });
-    await until(() => ofType(b, 'runReadiness').length);
-    for (const w of [a, b]) {
-      assert.deepEqual(ofType(w, 'runReport').map((m) => [m.root, m.runId, m.report.run.id]), [['7', 3, 3]]);
-      assert.deepEqual(ofType(w, 'runReadiness').map((m) => [m.root, m.runId, m.readiness.ready]), [['7', 3, false]]);
-    }
-    assert.deepEqual(calls[0], ['runs', 'report', '3', '--json']);
-    assert.deepEqual(calls[1], ['runs', 'readiness', '3', '7', '--commit', 'a'.repeat(40), '--json']);
-    client.runForDetail({ type: 'detail', id: 7, run_id: 3 });
-    await settle();
-    assert.equal(calls.length, 2, 'the same run is not read again for every detail');
-    // The open card asks for it itself (requestRun): only that page hears.
-    await client.handle({ type: 'requestRun', id: 7, runId: 3 }, b);
-    await settle();
-    assert.equal(ofType(b, 'runReport').length, 2);
-    assert.equal(ofType(a, 'runReport').length, 1);
-    await client.handle({ type: 'requestRun', id: 7, runId: 'x; rm' }, b);
-    assert.equal(calls.length, 4, 'a run id that is not a number is not passed on');
-    // BoardRuns files the report under the card, so section(card) finds it.
-    const BoardRuns = require('../media/board/runs.js');
-    BoardRuns._reset();
-    BoardRuns.receive(ofType(a, 'runReport')[0]);
-    assert.match(source('media/board/card.js'), /BoardRuns\.section\(t\.id\)/);
-    assert.match(source('media/board/card.js'), /send\("requestRun", \{ id: t\.n, runId: run \}\)/);
-  } finally {
-    for (const d of detach) d();
-  }
 });
 
 // ---- Wave 4 behavioral tests for host handlers --------------------------------------------------
@@ -600,7 +558,7 @@ test('prCreate uses --body-file and refuses invalid non-empty head without fallb
   }
 });
 
-test('chatPost uses --text-file, editFields enforces allowlists, park validates JSON/token, and runDoctor runs doctor', async () => {
+test('chatPost uses --text-file, editFields enforces allowlists, and park validates JSON/token', async () => {
   const w = fakeWebview('sidebar');
   const detach = client.attach(w, () => false, 'sidebar');
   const prevCommand = client.command;
@@ -615,7 +573,6 @@ test('chatPost uses --text-file, editFields enforces allowlists, park validates 
     }
     if (argv[0] === 'chat' && argv[1] === 'read') return { out: JSON.stringify([{ id: 1, text: seenChat }]) };
     if (argv[0] === 'park' && argv[1] === '--json') return { out: 'not-json' };
-    if (argv[0] === 'doctor') return { out: 'Doctor OK' };
     return null;
   };
   editor.shown.errors.length = 0;
@@ -639,10 +596,6 @@ test('chatPost uses --text-file, editFields enforces allowlists, park validates 
 
     // Verify all review fallback commands are registered when vscode.comments is absent.
     assert.equal(typeof editor.commands.get('entomatica.review.removeNote'), 'function');
-    assert.equal(typeof editor.commands.get('entomatica.runDoctor'), 'function');
-    customReply = (argv) => (argv[0] === 'doctor' ? { out: 'Doctor OK' } : null);
-    await editor.commands.get('entomatica.runDoctor')();
-    assert.deepEqual(editor.shown.outputs.get('Entomatica doctor'), ['Doctor OK']);
   } finally {
     customReply = null;
     client.command = prevCommand;

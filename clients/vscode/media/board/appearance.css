@@ -47,7 +47,7 @@ body[data-density="spacious"] .vs .b.split-arrow { padding: 0 !important; }
 body[data-density="spacious"] .vs :is(.cmp .add > select, .card .acts select, .accounts footer select) { height: 28px; }
 body[data-density="spacious"] .vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *) { min-height: 28px !important; padding: 4px 10px !important; }
 
-body[data-radius] .vs :is(.tile, .card, .rows, .srows, .kids, .note, .review-ev, .governed, .ctr, .rail, .quote, .cmp-box) { border-radius: var(--r-card) !important; }
+body[data-radius] .vs :is(.tile, .card, .rows, .srows, .kids, .note, .review-ev, .ctr, .rail, .quote, .cmp-box) { border-radius: var(--r-card) !important; }
 body[data-radius] .vs :is(.b, .chip, .newbar, .task-btn, .find, .badge, .ac-mod, .setup-opt, .setup-url, .dock-set, .up-pill, .usage-btn, select, input, textarea) { border-radius: var(--r-ctl) !important; }
 body[data-radius] .vs .cmp-box textarea { border-radius: var(--r-card) var(--r-card) 0 0 !important; }
 body[data-radius] .vs .split > .b:has(~ :not([hidden])) { border-top-right-radius: 0 !important; border-bottom-right-radius: 0 !important; }

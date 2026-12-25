@@ -141,8 +141,8 @@ function eaShowControls() {
     el("div", { className: "row" }, button("Appearance…", then(() => BoardTheme.openEditor()), "Customize colors, fonts, spacing, and saved themes for this board.", "b-sec", "layout"),
       button(`${state.occupied} of ${state.limit} slots…`, then(() => send("limit")), "Change the maximum number of tasks allowed to run at the same time.", "b-sec"),
       button("Open board in a tab", then(() => send("openTab")), "Open a wide copy of this board in an editor tab beside your code.", "b-sec"),
-      // F110 / F224: the capability profiles a task or a governed run may use (profile-editor.js).
-      typeof openProfileEditor === "function" ? button("Capability profiles\u2026", then(() => openProfileEditor()), "Create, check and apply the capability profiles tasks and governed runs use. Nothing is applied until you choose to.", "b-sec") : null),
+      // F110 / F224: the capability profiles a task may use (profile-editor.js).
+      typeof openProfileEditor === "function" ? button("Capability profiles\u2026", then(() => openProfileEditor()), "Create, check and apply the capability profiles tasks use. Nothing is applied until you choose to.", "b-sec") : null),
     el("label", { title: "Highlight Needs you and Review cards with a “New” badge whenever they change after you last opened them." }, marks, " Mark what changed since I looked"),
     // Card size, the order you set and the parts of an open card, kept for this board (arrange.js).
     ...cardsControls(),

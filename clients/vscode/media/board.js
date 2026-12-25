@@ -180,8 +180,6 @@ window.addEventListener("message", (event) => {
       if (state.mode !== "board") {
         snapshotReady = false; timelines.clear(); adapted.clear(); changesAsked.clear(); delegationSeen.clear(); delegationAsked.clear();
         if (typeof disposeCardTerminals === "function") disposeCardTerminals();
-        if (typeof resetCardPanels === "function") resetCardPanels();
-        if (typeof BoardRuns === "object") BoardRuns?._reset?.();
         if (typeof BoardPr === "object") BoardPr?.reset?.();
         state = { ...state, tasks: [], live: [], screens: {}, details: {}, changes: {}, usage: null, limits: null, usageBusy: false, daily: null, dailyError: "", delegationLogs: {}, finishLogs: {}, finishing: {}, chat: [] };
       }
@@ -258,7 +256,6 @@ window.addEventListener("message", (event) => {
     case "planSetupOpen": if (typeof BoardPlanSetup === "object" && BoardPlanSetup.open) BoardPlanSetup.open(m); return;
     case "planPreviewResult": if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPreview) BoardPlanSetup.setPreview(m.preview || null, m.error || null); return;
     case "planPresets": if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPresets) BoardPlanSetup.setPresets(Array.isArray(m.presets) ? m.presets : []); return;
-    case "runReport": case "runReadiness": case "runEvidenceExported": case "runError": if (typeof BoardRuns === "object" && BoardRuns.receive) BoardRuns.receive(m); return;
     case "codexGoal": state = { ...state, goals: { ...(state.goals || {}), [String(m.id)]: m.goal || null } }; break;
     default: BoardTheme.receive(m); return;
   }

@@ -110,10 +110,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .chip:is(.asks, .rep
 .vs .card .plan-first > * { margin: 0; }
 .vs .card .plan-first > details > summary { cursor: pointer; color: var(--muted); }
 .vs .card .plan-first > details > p { margin: 4px 0 0; }
-.vs .card .governed { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 8px 12px 12px; border: 1px solid var(--hair2); border-radius: 6px; }
-.vs .card .governed > * { margin: 0; }
-.vs .card .governed > legend { padding: 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
-.vs .card .governed > .toggle { align-self: flex-start; }
 .report .readout { margin-bottom: var(--s1); }
 .vs .card .d-top .b.pinned { color: var(--running); background: var(--sec); }
 .vs .review-ev { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--hair2); border-radius: 6px; background: var(--sec); }

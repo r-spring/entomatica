@@ -310,14 +310,13 @@ test('F120: canCloseLanded enforces isolated worktree, review state, and inactiv
   assert.equal(badges.canCloseLanded(undefined), false);
 });
 
-test('F130: EXTRA_CARD_PART_DEFS exports subagents, goal, run, and activityStrip metadata', () => {
+test('F130: EXTRA_CARD_PART_DEFS exports subagents, goal, and activityStrip metadata', () => {
   assert.ok(Array.isArray(badges.EXTRA_CARD_PART_DEFS));
   assert.deepEqual(
     badges.EXTRA_CARD_PART_DEFS.map((d) => ({ key: d.key, label: d.label })),
     [
       { key: 'subagents', label: 'Sub-agents' },
       { key: 'goal', label: 'Goal' },
-      { key: 'run', label: 'Governed run' },
       { key: 'activityStrip', label: 'Activity strip' },
     ],
   );
@@ -339,11 +338,8 @@ test('Wave 3 regressions: card.js, board.js, core.js, and attribution headers', 
   assert.match(cardSrc, /const parsedGoal = goalData[\s\S]*BoardGoalBadge\.parseGoalFact\(goalData\)/);
   assert.match(cardSrc, /objective:\s*parsedGoal\.objective/);
   assert.match(cardSrc, /function disposeCardTerminals\(\)/);
-  assert.match(cardSrc, /function resetCardPanels\(\)/);
 
   assert.match(boardSrc, /disposeCardTerminals\(\)/);
-  assert.match(boardSrc, /resetCardPanels\(\)/);
-  assert.match(boardSrc, /BoardRuns\?\._reset\?\.\(\)/);
   assert.match(boardSrc, /BoardPr\?\.reset\?\.\(\)/);
   assert.match(boardSrc, /chat:\s*\[\]/);
   assert.match(boardSrc, /if \(e\.defaultPrevented\) return;/);

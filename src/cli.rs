@@ -352,10 +352,6 @@ Wave 3 (Parity)
                                Capability profiles, strict attestations and delegable subset checks
   plans list|preview|approve|run|archive|resolve-path|plan-first|dag ...
                                Versioned plans (v1/v2), worktree path resolver and DAG scheduler
-  runs create|approve|show|report|pause|resume|stop|archive|recover|watcher|lease|assign|submit|readiness|export ...
-                               Governed runs, leases, readiness gate and SHA-256 evidence manifests
-  council members|save|package|judge|reconcile|override|specs ...
-                               Milestone council packages, stale-digest checks and reconciliation
   helpers list|show|replay|regression ...
                                List, read and replay helper receipts offline; run fixture regression
 
@@ -405,26 +401,6 @@ fn target(s: &str) -> Result<u32> {
         return own_checked()?.context("self works only inside a session this command started");
     }
     number(s)
-}
-
-fn parse_id_list(raw: Option<String>, flag: &str) -> Result<Vec<i64>> {
-    let Some(text) = raw else {
-        return Ok(Vec::new());
-    };
-    if text.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for part in text.split(',') {
-        let item = part.trim();
-        ensure!(!item.is_empty(), "{flag}: empty task id in {text:?}");
-        let id = item
-            .parse::<i64>()
-            .with_context(|| format!("{flag}: invalid task id {item:?}"))?;
-        ensure!(id > 0, "{flag}: task id must be positive, got {id}");
-        out.push(id);
-    }
-    Ok(out)
 }
 
 fn task_entries(db: &Board, tasks: Vec<crate::board::Task>) -> Result<Vec<crate::setup::TaskEntry>> {
@@ -2167,12 +2143,6 @@ fn command() -> Result<u8> {
                     more["goal"] = goal_val;
                 }
             }
-            if db.state_dir().join(crate::runs::RUNS_FILE).exists() {
-                let rconn = crate::runs::open(db.state_dir())?;
-                if let Some(run_id) = crate::runs::run_for_card_checked(&rconn, i64::from(id))? {
-                    more["run_id"] = serde_json::json!(run_id);
-                }
-            }
             // F172: time-sliced activity strip and direct child lanes. Only the strip's window of
             // events is read, and only the task's own children.
             let (window, older) = db.activity_window(id, STRIP_WIDTH, STRIP_BUCKETS as i64)?;
@@ -3844,26 +3814,18 @@ fn command() -> Result<u8> {
                 bail!("{cmd}: --user is only accepted from Robert's own terminal or UI, never from an agent session. Pass --token with Robert's operator token if he gave you one.");
             }
             let conn = crate::claim::open(db.state_dir())?;
-            let runs_conn = db.state_dir().join(crate::runs::RUNS_FILE).exists().then(|| crate::runs::open(db.state_dir())).transpose()?;
             let cards: Vec<crate::claim::Card> = db
                 .snapshot()?
                 .tasks
                 .into_iter()
-                .map(|t| {
-                    let governed = match runs_conn.as_ref() {
-                        Some(c) => crate::runs::run_for_card_checked(c, i64::from(t.id))?.is_some(),
-                        None => false,
-                    };
-                    Ok(crate::claim::Card {
-                        id: t.id,
-                        title: t.title,
-                        parent: t.parent,
-                        done: t.state == "done",
-                        active: matches!(t.state.as_str(), "running" | "starting") || t.held,
-                        governed,
-                    })
+                .map(|t| crate::claim::Card {
+                    id: t.id,
+                    title: t.title,
+                    parent: t.parent,
+                    done: t.state == "done",
+                    active: matches!(t.state.as_str(), "running" | "starting") || t.held,
                 })
-                .collect::<Result<Vec<_>>>()?;
+                .collect();
             let op_token = home::dir()
                 .ok()
                 .and_then(|d| std::fs::read_to_string(d.join("operator-token")).ok())
@@ -4111,264 +4073,6 @@ fn command() -> Result<u8> {
                     }
                 }
                 other => bail!("Unknown plans subcommand {other:?}. Use list, preview, approve, run, archive, resolve-path, plan-first or dag"),
-            }
-        }
-        "runs" => {
-            let Some((sub_os, rest)) = args.split_first() else {
-                bail!("Use runs create|approve|show|report|pause|resume|stop|archive|recover|watcher|lease|assign|submit|readiness|export ...");
-            };
-            let sub = sub_os.to_str().context("Arguments must be text")?;
-            let conn = crate::runs::open(db.state_dir())?;
-            let caller = own_checked()?.map(i64::from);
-            let run_id_arg = |s: &str| -> Result<i64> { s.parse::<i64>().context("Expected a run id") };
-            match sub {
-                "create" => {
-                    let o = Opts::parse(rest, &["profile"], &["json"])?;
-                    ensure!(o.rest.len() >= 2, "Use runs create ROOT_ID TITLE [--profile P]");
-                    let root = target(&o.rest[0])?;
-                    let title = o.rest[1..].join(" ");
-                    let id = crate::runs::create_run(&conn, i64::from(root), &title, o.get("profile").as_deref())?;
-                    if o.has("json") {
-                        println!("{}", serde_json::json!({ "id": id, "root": root, "title": title }));
-                    } else {
-                        println!("Created governed run #{id} for root #{root} (awaiting approval).");
-                    }
-                }
-                "approve" => {
-                    let o = Opts::parse(rest, &["max-open", "max-total", "max-depth", "max-running", "check", "allow", "deny", "pending-threshold", "max-watchers", "per-watcher-cap"], &["watchers", "json"])?;
-                    let id = run_id_arg(&o.one("runs approve RUN_ID [OPTIONS]")?)?;
-                    let mut p = crate::runs::PlanApproval::default();
-                    if let Some(v) = o.get("max-open") { p.caps.max_open = number(&v)?; }
-                    if let Some(v) = o.get("max-total") { p.caps.max_total = number(&v)?; }
-                    if let Some(v) = o.get("max-depth") { p.caps.max_depth = number(&v)?; }
-                    if let Some(v) = o.get("max-running") { p.caps.max_running = number(&v)?; }
-                    p.checks = o.all("check");
-                    p.allow = o.all("allow");
-                    p.deny = o.all("deny");
-                    p.watchers.enabled = o.has("watchers");
-                    if let Some(v) = o.get("pending-threshold") { p.watchers.pending_threshold = number(&v)?; }
-                    if let Some(v) = o.get("max-watchers") { p.watchers.max_watchers = number(&v)?; }
-                    if let Some(v) = o.get("per-watcher-cap") { p.watchers.per_watcher_cap = number(&v)?; }
-                    crate::runs::approve_plan(&conn, id, caller, &p)?;
-                    if o.has("json") { println!("{}", serde_json::json!({ "approved": true, "run": id })); }
-                    else { println!("Approved run #{id}."); }
-                }
-                "show" => {
-                    let o = Opts::parse(rest, &[], &["json"])?;
-                    let id = run_id_arg(&o.one("runs show RUN_ID [--json]")?)?;
-                    let r = crate::runs::run(&conn, id)?;
-                    if o.has("json") { println!("{}", serde_json::to_string_pretty(&r)?); }
-                    else { println!("Run #{}: {} ({})", r.id, r.title, r.state.as_str()); }
-                }
-                "report" => {
-                    let o = Opts::parse(rest, &[], &["json"])?;
-                    let id = run_id_arg(&o.one("runs report RUN_ID [--json]")?)?;
-                    let rep = crate::runs::report(&conn, id)?;
-                    println!("{}", serde_json::to_string_pretty(&rep)?);
-                }
-                "pause" => {
-                    let o = Opts::parse(rest, &[], &["json"])?;
-                    let id = run_id_arg(&o.one("runs pause RUN_ID")?)?;
-                    crate::runs::pause(&conn, id)?;
-                    if o.has("json") { println!("{}", serde_json::json!({ "paused": true, "run": id })); }
-                    else { println!("Paused run #{id} (branches and worktrees kept)."); }
-                }
-                "resume" => {
-                    let o = Opts::parse(rest, &[], &["json"])?;
-                    let id = run_id_arg(&o.one("runs resume RUN_ID")?)?;
-                    crate::runs::resume(&conn, id, caller)?;
-                    if o.has("json") { println!("{}", serde_json::json!({ "resumed": true, "run": id })); }
-                    else { println!("Resumed run #{id}."); }
-                }
-                "stop" => {
-                    let o = Opts::parse(rest, &[], &["json"])?;
-                    let id = run_id_arg(&o.one("runs stop RUN_ID")?)?;
-                    let out = crate::runs::stop(&conn, id)?;
-                    if o.has("json") { println!("{}", serde_json::to_string_pretty(&out)?); }
-                    else { println!("Stopped run #{id} ({} interrupted, branches and worktrees kept).", out.interrupted.len()); }
-                }
-                "archive" => {
-                    let o = Opts::parse(rest, &[], &["json"])?;
-                    let id = run_id_arg(&o.one("runs archive RUN_ID")?)?;
-                    crate::runs::archive(&conn, id, caller)?;
-                    if o.has("json") { println!("{}", serde_json::json!({ "archived": true, "run": id })); }
-                    else { println!("Archived run #{id} (branches and worktrees kept)."); }
-                }
-                "recover" => {
-                    user_only("recovers a governed run")?;
-                    let o = Opts::parse(rest, &["live"], &["json"])?;
-                    let id = run_id_arg(&o.one("runs recover RUN_ID [--live A,B]")?)?;
-                    let live = parse_id_list(o.get("live"), "--live")?;
-                    let rec = crate::runs::recover_on_reload(&conn, id, &live)?;
-                    println!("{}", serde_json::to_string_pretty(&rec)?);
-                }
-                "watcher" => {
-                    let o = Opts::parse(rest, &["pending"], &["json"])?;
-                    let id = run_id_arg(&o.one("runs watcher RUN_ID [--pending A,B]")?)?;
-                    let pending = parse_id_list(o.get("pending"), "--pending")?;
-                    let brief = std::fs::read_to_string(db.project.join(crate::runs::WATCHER_BRIEF_PATH)).unwrap_or_default();
-                    let spec = crate::runs::watcher_trigger_spec(&conn, id, &pending, &brief)?;
-                    println!("{}", serde_json::to_string_pretty(&spec)?);
-                }
-                "lease" => {
-                    let Some((act_os, lrest)) = rest.split_first() else { bail!("Use runs lease acquire|heartbeat|release|expire ...") };
-                    match act_os.to_str().unwrap_or_default() {
-                        "acquire" => {
-                            let o = Opts::parse(lrest, &["ttl"], &[])?;
-                            ensure!(o.rest.len() == 3, "Use runs lease acquire RUN_ID CARD RESOURCE [--ttl S]");
-                            let card = i64::from(target(&o.rest[1])?);
-                            if let Some(me) = caller {
-                                ensure!(me == card, "A session may only acquire leases for its own card (#{me}), not #{card}");
-                            }
-                            let l = crate::runs::acquire_lease(&conn, run_id_arg(&o.rest[0])?, card, &o.rest[2], o.get("ttl").and_then(|s| s.parse().ok()).unwrap_or(300), now() as i64)?;
-                            println!("{}", serde_json::to_string_pretty(&l)?);
-                        }
-                        "heartbeat" => {
-                            let o = Opts::parse(lrest, &["ttl"], &[])?;
-                            ensure!(o.rest.len() == 2, "Use runs lease heartbeat RESOURCE CARD [--ttl S]");
-                            let card = i64::from(target(&o.rest[1])?);
-                            if let Some(me) = caller {
-                                ensure!(me == card, "A session may only heartbeat leases for its own card (#{me}), not #{card}");
-                            }
-                            let l = crate::runs::heartbeat(&conn, &o.rest[0], card, o.get("ttl").and_then(|s| s.parse().ok()).unwrap_or(300), now() as i64)?;
-                            println!("{}", serde_json::to_string_pretty(&l)?);
-                        }
-                        "release" => {
-                            let o = Opts::parse(lrest, &[], &[])?;
-                            ensure!(o.rest.len() == 2, "Use runs lease release RESOURCE CARD");
-                            let card = i64::from(target(&o.rest[1])?);
-                            if let Some(me) = caller {
-                                ensure!(me == card, "A session may only release leases for its own card (#{me}), not #{card}");
-                            }
-                            crate::runs::release_lease(&conn, &o.rest[0], card)?;
-                            println!("Released lease {}.", o.rest[0]);
-                        }
-                        "expire" => {
-                            user_only("expires leases in a governed run")?;
-                            let gone = crate::runs::expire_leases(&conn, now() as i64)?;
-                            println!("{}", serde_json::to_string_pretty(&gone)?);
-                        }
-                        other => bail!("Unknown lease action {other:?}"),
-                    }
-                }
-                "assign" => {
-                    user_only("assigns work inside a governed run")?;
-                    let o = Opts::parse(rest, &["goal", "file", "accept"], &[])?;
-                    ensure!(o.rest.len() == 2, "Use runs assign RUN_ID CARD --goal G [--file F]... [--accept A]...");
-                    let a = crate::runs::Assignment {
-                        goal: o.get("goal").context("--goal required")?,
-                        files: o.all("file"),
-                        acceptance: o.all("accept"),
-                    };
-                    crate::runs::assign(&conn, run_id_arg(&o.rest[0])?, i64::from(target(&o.rest[1])?), &a)?;
-                    println!("Assigned card #{}.", o.rest[1]);
-                }
-                "submit" => {
-                    let o = Opts::parse(rest, &["commit", "summary", "file"], &[])?;
-                    ensure!(o.rest.len() == 2, "Use runs submit RUN_ID CARD --commit SHA --summary S [--file F]...");
-                    let card = i64::from(target(&o.rest[1])?);
-                    if let Some(me) = caller {
-                        ensure!(me == card, "A session may only submit for its own card (#{me}), not #{card}");
-                    }
-                    let s = crate::runs::Submission {
-                        commit_sha: o.get("commit").context("--commit required")?,
-                        summary: o.get("summary").context("--summary required")?,
-                        files: o.all("file"),
-                        submitted_at: now() as i64,
-                    };
-                    let sid = crate::runs::submit(&conn, run_id_arg(&o.rest[0])?, card, &s)?;
-                    println!("Recorded submission #{sid}.");
-                }
-                "readiness" => {
-                    let o = Opts::parse(rest, &["commit"], &["clean", "push", "json"])?;
-                    ensure!(o.rest.len() == 2, "Use runs readiness RUN_ID CARD --commit SHA [--clean] [--push] [--json]");
-                    let input = crate::runs::ReadinessInput {
-                        card: i64::from(target(&o.rest[1])?),
-                        commit_sha: o.get("commit").context("--commit required")?,
-                        clean: o.has("clean"),
-                        push: o.has("push"),
-                        caller,
-                        now: now() as i64,
-                    };
-                    let r = crate::runs::readiness(&conn, run_id_arg(&o.rest[0])?, &input)?;
-                    println!("{}", serde_json::to_string_pretty(&r)?);
-                }
-                "export" => {
-                    user_only("exports evidence from a governed run")?;
-                    let o = Opts::parse(rest, &["out", "file"], &["json"])?;
-                    let id = run_id_arg(&o.one("runs export RUN_ID --out DIR [--file F]...")?)?;
-                    let out_dir = PathBuf::from(o.get("out").context("--out required")?);
-                    let files = o.all("file");
-                    let refs: Vec<&str> = files.iter().map(String::as_str).collect();
-                    let manifest = crate::runs::export_evidence(&conn, id, &db.project, &refs, &out_dir, crate::vault::sha256_hex)?;
-                    if o.has("json") { println!("{}", serde_json::to_string_pretty(&manifest)?); }
-                    else { println!("Exported {} evidence artifact(s) to {}.", manifest.artifacts.len(), out_dir.display()); }
-                }
-                other => bail!("Unknown runs subcommand {other:?}"),
-            }
-        }
-        "council" => {
-            let Some((sub_os, rest)) = args.split_first() else {
-                bail!("Use council members|save|package|judge|reconcile|override|specs ...");
-            };
-            let sub = sub_os.to_str().context("Arguments must be text")?;
-            let conn = crate::runs::open(db.state_dir())?;
-            let caller = own_checked()?.map(i64::from);
-            let run_id_arg = |s: &str| -> Result<i64> { s.parse::<i64>().context("Expected a run id") };
-            match sub {
-                "members" => {
-                    let o = Opts::parse(rest, &[], &["json"])?;
-                    let id = run_id_arg(&o.one("council members RUN_ID")?)?;
-                    println!("{}", serde_json::to_string_pretty(&crate::council::members(&conn, id)?)?);
-                }
-                "save" => {
-                    let o = Opts::parse(rest, &["file"], &[])?;
-                    let id = run_id_arg(&o.one("council save RUN_ID --file F")?)?;
-                    let text = std::fs::read_to_string(o.get("file").context("--file required")?)?;
-                    let members: Vec<crate::council::Member> = serde_json::from_str(&text)?;
-                    crate::council::save_members(&conn, id, caller, &members)?;
-                    println!("Saved {} council member(s) for run #{id}.", members.len());
-                }
-                "package" => {
-                    user_only("creates a council review package")?;
-                    let o = Opts::parse(rest, &["commit", "diff"], &["json"])?;
-                    let id = run_id_arg(&o.one("council package RUN_ID --commit SHA --diff TEXT")?)?;
-                    let pkg = crate::council::build_package(&conn, id, &o.get("commit").context("--commit required")?, &o.get("diff").unwrap_or_default(), &[], crate::vault::sha256_hex)?;
-                    println!("{}", serde_json::to_string_pretty(&pkg)?);
-                }
-                "judge" => {
-                    let o = Opts::parse(rest, &["member", "digest", "verdict", "rationale"], &[])?;
-                    let id = run_id_arg(&o.one("council judge RUN_ID --member M --digest D --verdict V --rationale R")?)?;
-                    let member = o.get("member").context("--member required")?;
-                    if let Some(me) = caller {
-                        let bound_run = crate::runs::run_for_card_checked(&conn, me)?;
-                        let bound_member = db.fact(me as u32, "council.member")?;
-                        ensure!(
-                            bound_run == Some(id) && bound_member.as_deref() == Some(member.as_str()),
-                            "Card #{me} may only submit council judgments for its own run and assigned member"
-                        );
-                    }
-                    let verdict = crate::council::Verdict::parse(&o.get("verdict").context("--verdict required")?)?;
-                    crate::council::judge(&conn, id, &member, &o.get("digest").context("--digest required")?, verdict, &o.get("rationale").context("--rationale required")?)?;
-                    println!("Recorded council judgment for run #{id}.");
-                }
-                "reconcile" => {
-                    let o = Opts::parse(rest, &[], &["json"])?;
-                    let id = run_id_arg(&o.one("council reconcile RUN_ID")?)?;
-                    println!("{}", serde_json::to_string_pretty(&crate::council::reconcile(&conn, id)?)?);
-                }
-                "override" => {
-                    let o = Opts::parse(rest, &["digest", "reason"], &[])?;
-                    let id = run_id_arg(&o.one("council override RUN_ID --digest D --reason R")?)?;
-                    crate::council::override_verdict(&conn, id, caller, &o.get("digest").context("--digest required")?, &o.get("reason").context("--reason required")?)?;
-                    println!("Recorded user override for run #{id}.");
-                }
-                "specs" => {
-                    let o = Opts::parse(rest, &[], &["json"])?;
-                    let id = run_id_arg(&o.one("council specs RUN_ID")?)?;
-                    println!("{}", serde_json::to_string_pretty(&crate::council::member_task_specs(&conn, id)?)?);
-                }
-                other => bail!("Unknown council subcommand {other:?}"),
             }
         }
         "helpers" => {

@@ -618,7 +618,7 @@ const samePath = (a, b) =>
   typeof a === 'string' && typeof b === 'string' && (WINDOWS ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b));
 const checkCount = (text) => (/^[1-9]\d{0,3}$/.test(String(text).trim()) ? undefined : 'Type a whole number, 1 or more.');
 const short = (title) => (title.length > 40 ? title.slice(0, 39) + '\u2026' : title);
-// ---- Wave 5 wiring: the bell, a draft copied between views, pasted attachments, governed runs ----
+// ---- Wave 5 wiring: the bell, a draft copied between views, pasted attachments ----
 // A draft copied between the sidebar and the editor tab (F229): only the New task form's own fields,
 // each within a size, ever cross. Anything else in the page's message is dropped.
 const PEER_TEXT_KEYS = ['title', 'prompt', 'provider', 'model', 'effort', 'permission', 'place', 'account', 'after', 'checks', 'parentId'];
@@ -645,7 +645,6 @@ const GOAL_OBJECTIVE_MAX = 2000;
 const validProfileName = (raw) => typeof raw === 'string' && raw.trim().length > 0 && raw.length <= 120 && !raw.startsWith('-') && !raw.trim().startsWith('-');
 const validPlanFile = (raw) => typeof raw === 'string' && raw.trim().length > 0 && !raw.startsWith('-') && !raw.trim().startsWith('-') && !/[\0\r\n]/.test(raw);
 const validNonFlag = (raw) => typeof raw === 'string' && raw.trim().length > 0 && !raw.startsWith('-') && !raw.trim().startsWith('-') && !/[\0\r\n]/.test(raw);
-const reportMembers = (report) => (Array.isArray(report?.council?.members) ? report.council.members : (Array.isArray(report?.members) ? report.members : undefined));
 function normalizePlanPresets(raw) {
   if (Array.isArray(raw)) {
     return raw.filter((p) => p && typeof p === 'object' && !Array.isArray(p)
@@ -748,23 +747,6 @@ function writeAttachment(base, name, bytes) {
     }
     return undefined;
   }
-}
-// A governed run's id as a detail or a page names it: a positive whole number, or undefined.
-const runIdOf = (value) => positive(typeof value === 'string' && /^\d{1,12}$/.test(value) ? Number(value) : value);
-// The run an open card's detail names: run_id, runId, run ({ id } or a number), or the last of runs.
-function runOfDetail(detail) {
-  const d = detail && typeof detail === 'object' ? detail : {};
-  const direct = runIdOf(d.run_id) || runIdOf(d.runId) || (d.run && typeof d.run === 'object' ? runIdOf(d.run.id) : runIdOf(d.run));
-  if (direct) return direct;
-  if (!Array.isArray(d.runs) || !d.runs.length) return undefined;
-  const last = d.runs[d.runs.length - 1];
-  return runIdOf(last && typeof last === 'object' ? last.id : last);
-}
-// The commit of a card's latest submission in a run's report, when it is a full hash.
-function latestSubmissionCommit(report, card) {
-  const subs = Array.isArray(report && report.submissions) ? report.submissions.filter((s) => s && Number(s.card) === card) : [];
-  const sha = subs.length ? subs[subs.length - 1].commit_sha : '';
-  return typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(sha) ? sha : undefined;
 }
 const providerName = (task) => PROVIDERS[task.provider] || 'its agent';
 const reason = (error) => (error && error.message ? error.message : String(error));
@@ -1172,9 +1154,6 @@ class Client {
     this.views = new Set(); // the sidebar views, whose title is this folder's name
     // F225: the recent notifications bell, newest first and at most 20, which every open page shows.
     this.bell = new NotificationRingBuffer({ onChange: () => this.postNotifications() });
-    // Governed runs: the run last read for each open card, and the reads on their way.
-    this.runAsked = new Map();
-    this.runReading = new Set();
     this.cardTerminals = new CardTerminalHost({
       cliPath: () => cliPath(),
       root: () => this.root(),
@@ -1809,7 +1788,6 @@ class Client {
       case 'detail':
         if (!positive(message.id) || !this.detailing.split(',').includes(String(message.id))) return;
         this.details.set(message.id, message);
-        this.runForDetail(message);
         break;
       case 'horizon':
         this.horizonStatus = message.horizon && typeof message.horizon === 'object' ? message.horizon : undefined;
@@ -2050,53 +2028,6 @@ class Client {
     ].filter(Boolean);
     if (said.length) vscode.window.showWarningMessage('Entomatica: ' + said.join(' '));
     return undefined;
-  }
-
-  // An open card's detail that names a governed run: its report (and its readiness, at the card's
-  // latest submitted commit) goes to every page, once for each run the card names.
-  runForDetail(detail) {
-    const card = positive(detail && detail.id);
-    const run = runOfDetail(detail);
-    if (!card || !run || this.runAsked.get(card) === run) return;
-    this.runAsked.set(card, run);
-    void this.readRun(card, run);
-  }
-
-  // `runs report RUN --json`, then `runs readiness RUN CARD --commit SHA --json`: both only read.
-  // Keyed for the page by the card (BoardRuns.section(card)). With `webview`, only that page hears.
-  async readRun(card, run, webview) {
-    const key = `${card}:${run}`;
-    if (this.runReading.has(key)) return;
-    this.runReading.add(key);
-    const tell = (message) => (webview ? webview.postMessage(message) : this.post(message));
-    try {
-      const rep = await this.runQuiet(['runs', 'report', String(run), '--json'], 15000);
-      let report;
-      try {
-        report = rep.ok ? JSON.parse(rep.stdout || '{}') : undefined;
-      } catch {
-        report = undefined;
-      }
-      if (!report || typeof report !== 'object' || !report.run) {
-        if (webview) tell({ type: 'runError', root: String(card), runId: run, error: rep.error || 'The governed run could not be read.' });
-        return;
-      }
-      const verifiedRoot = positive(Number(card)) || positive(Number(report.run && report.run.root));
-      const members = reportMembers(report);
-      tell({ type: 'runReport', ...(verifiedRoot ? { root: String(verifiedRoot) } : {}), runId: run, report, ...(members ? { members } : {}) });
-      const sha = latestSubmissionCommit(report, card);
-      if (!sha) return;
-      const ready = await this.runQuiet(['runs', 'readiness', String(run), String(card), '--commit', sha, '--json'], 15000);
-      let readiness;
-      try {
-        readiness = ready.ok ? JSON.parse(ready.stdout || '{}') : undefined;
-      } catch {
-        readiness = undefined;
-      }
-      if (readiness && typeof readiness === 'object') tell({ type: 'runReadiness', root: String(card), runId: run, readiness });
-    } finally {
-      this.runReading.delete(key);
-    }
   }
 
   // Show the board and open one card on it.
@@ -7079,11 +7010,6 @@ class Client {
       case 'markNotificationsRead':
         this.bell.markAllRead();
         return undefined;
-      // A governed run an open card names ({ id, runId }): its report and readiness, to that page.
-      case 'requestRun': {
-        const run = runIdOf(message.runId);
-        return id && run ? this.readRun(id, run, webview) : undefined;
-      }
       // Dictate: a press of a box's Dictate, which is Stop while that box records, and its Cancel.
       case 'dictate':
         return this.dictate(webview, message.target);
@@ -7200,13 +7126,6 @@ class Client {
       case 'planPresetSave':
       case 'planPresetDelete':
         return this.handlePlanMessage(message, webview);
-      // F75 / F114: governed run lifecycle & evidence export.
-      case 'pauseRun':
-      case 'resumeRun':
-      case 'stopRun':
-      case 'archiveRun':
-      case 'exportEvidence':
-        return this.handleRunMessage(message, webview);
       // Long Horizon, routed to native `entomatica horizon` commands.
       case 'longHorizon':
         return this.horizonPreview(message, webview);
@@ -7768,103 +7687,6 @@ class Client {
       webview.postMessage({ type: 'planPresets', presets });
     }
     return undefined;
-  }
-
-  async runLifecycle(verb, rawRunId, options = {}) {
-    if (!this.awake()) return undefined;
-    if (!atLeast(this.command, WAVE5_CLI)) return this.tooOld('Governed runs', WAVE5_CLI);
-    const runId = runIdOf(typeof rawRunId === 'string' ? rawRunId.trim() : rawRunId);
-    if (!runId) {
-      vscode.window.showErrorMessage('Entomatica: Enter a positive run ID.');
-      return undefined;
-    }
-    const webview = options.webview;
-    if (verb === 'stop' || verb === 'archive') {
-      const label = verb === 'stop' ? 'Stop' : 'Archive';
-      const pick = await vscode.window.showWarningMessage(
-        `${label} governed run #${runId}? Branches and worktrees are preserved.`,
-        { modal: true },
-        label,
-      );
-      if (pick !== label) return undefined;
-    }
-    const args = ['runs', verb, String(runId), '--json'];
-    let outDir;
-    if (verb === 'export') {
-      const typed = await vscode.window.showInputBox({
-        prompt: `Export evidence directory for run #${runId}`,
-        value: path.join(this.root() || '', '.entomatica', 'evidence', `run-${runId}`),
-        validateInput: (v) => (validNonFlag(v) ? undefined : 'Enter a valid output directory path.'),
-      });
-      if (!typed) return undefined;
-      if (!validNonFlag(typed)) {
-        vscode.window.showErrorMessage('Entomatica: Invalid output directory path.');
-        return undefined;
-      }
-      outDir = typed.trim();
-      args.push('--out', outDir);
-    }
-    // Keyed by the card the section is drawn on (BoardRuns.section), which is the run's root.
-    const hintRoot = positive(Number(options.root));
-    const res = await this.runQuiet(args, 30000);
-    if (!res.ok) {
-      const msg = res.error || `Run ${verb} failed.`;
-      vscode.window.showErrorMessage(`Run ${verb} failed: ${msg}`);
-      if (webview) webview.postMessage({ type: 'runError', root: hintRoot ? String(hintRoot) : undefined, runId, error: msg });
-      return undefined;
-    }
-    if (verb === 'export') {
-      let manifest;
-      try { manifest = JSON.parse(res.stdout || '{}'); } catch { manifest = undefined; }
-      if (webview) {
-        webview.postMessage({
-          type: 'runEvidenceExported',
-          root: hintRoot ? String(hintRoot) : undefined,
-          runId,
-          path: outDir,
-          ...(manifest ? { manifest } : {}),
-        });
-      } else {
-        vscode.window.showInformationMessage(`Entomatica: exported evidence for run #${runId} to ${outDir}.`);
-      }
-      return undefined;
-    }
-    const rep = await this.runQuiet(['runs', 'report', String(runId), '--json'], 15000);
-    if (rep.ok && webview) {
-      try {
-        const report = JSON.parse(rep.stdout || '{}');
-        const verifiedRoot = hintRoot || positive(Number(report && report.run && report.run.root));
-        const members = reportMembers(report);
-        webview.postMessage({
-          type: 'runReport',
-          ...(verifiedRoot ? { root: String(verifiedRoot) } : {}),
-          runId,
-          report,
-          ...(members ? { members } : {}),
-        });
-      } catch { /* ignore malformed */ }
-    }
-    return undefined;
-  }
-
-  async handleRunMessage(message, webview) {
-    const verbMap = { pauseRun: 'pause', resumeRun: 'resume', stopRun: 'stop', archiveRun: 'archive', exportEvidence: 'export' };
-    const verb = verbMap[message.type];
-    if (!verb) return undefined;
-    return this.runLifecycle(verb, message.runId, { root: message.root, webview });
-  }
-
-  async runDoctor() {
-    const out = await this.runQuiet(['doctor'], 30000);
-    if (!this.doctorOutput) {
-      this.doctorOutput = vscode.window.createOutputChannel('Entomatica doctor');
-      this.context.subscriptions.push(this.doctorOutput);
-    }
-    this.doctorOutput.clear();
-    if (out.stdout) this.doctorOutput.appendLine(out.stdout.trimEnd());
-    if (!out.ok && out.error) this.doctorOutput.appendLine(`Error: ${out.error}`);
-    this.doctorOutput.show(true);
-    return out;
   }
 
   // ---- Long Horizon -----------------------------------------------------------------------------
@@ -8503,32 +8325,6 @@ function activate(context) {
       else vscode.window.showErrorMessage(`Plan First failed: ${res.error}`);
       return undefined;
     }),
-    command('pauseRun', async () => {
-      const id = await vscode.window.showInputBox({ prompt: 'Run ID to pause', validateInput: (v) => (runIdOf((v || '').trim()) ? undefined : 'Enter a positive run ID.') });
-      if (id) return client.runLifecycle('pause', id);
-      return undefined;
-    }),
-    command('resumeRun', async () => {
-      const id = await vscode.window.showInputBox({ prompt: 'Run ID to resume', validateInput: (v) => (runIdOf((v || '').trim()) ? undefined : 'Enter a positive run ID.') });
-      if (id) return client.runLifecycle('resume', id);
-      return undefined;
-    }),
-    command('stopRun', async () => {
-      const id = await vscode.window.showInputBox({ prompt: 'Run ID to stop', validateInput: (v) => (runIdOf((v || '').trim()) ? undefined : 'Enter a positive run ID.') });
-      if (id) return client.runLifecycle('stop', id);
-      return undefined;
-    }),
-    command('archiveRun', async () => {
-      const id = await vscode.window.showInputBox({ prompt: 'Run ID to archive', validateInput: (v) => (runIdOf((v || '').trim()) ? undefined : 'Enter a positive run ID.') });
-      if (id) return client.runLifecycle('archive', id);
-      return undefined;
-    }),
-    command('exportEvidence', async () => {
-      const id = await vscode.window.showInputBox({ prompt: 'Run ID to export evidence for', validateInput: (v) => (runIdOf((v || '').trim()) ? undefined : 'Enter a positive run ID.') });
-      if (id) return client.runLifecycle('export', id);
-      return undefined;
-    }),
-    command('runDoctor', () => client.runDoctor()),
     command('context.obsidian', () => client.runObsidianContext()),
     command('context.obsidianScan', () => client.runObsidianScan()),
     command('context.asana', () => client.runAsanaContext()),
@@ -8634,4 +8430,4 @@ function deactivate() {
   return client ? client.cancelDictation() : undefined;
 }
 
-module.exports = { activate, deactivate, which, bundledCliPath, splitCommand, atLeast, taskList, checkList, noticeOf, transcriptOf, tabColumn, safeAttachName, decodeAttachment, runOfDetail, policyPrefArgs, ATTACH_MAX_BYTES };
+module.exports = { activate, deactivate, which, bundledCliPath, splitCommand, atLeast, taskList, checkList, noticeOf, transcriptOf, tabColumn, safeAttachName, decodeAttachment, policyPrefArgs, ATTACH_MAX_BYTES };

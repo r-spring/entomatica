@@ -33,7 +33,6 @@
     { key: 'details', label: 'Details', description: 'Its number, agent, folder and times' },
     { key: 'subagents', label: 'Sub-agents', description: 'Native and delegated sub-agents spawned by this session, with their state and step counts' },
     { key: 'goal', label: 'Goal', description: 'Codex goal status, elapsed time, token budget meter and pause/resume controls' },
-    { key: 'run', label: 'Governed run', description: 'Governed run status, cap usage, readiness checks and milestone council judgments' },
     { key: 'activityStrip', label: 'Activity strip', description: 'Time-sliced activity intensity bars, context warmth and child-lane status chips' },
   ];
   const KNOWN_PARTS = new Set(CARD_PART_DEFS.map((d) => d.key));

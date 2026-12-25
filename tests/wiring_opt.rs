@@ -551,7 +551,6 @@ fn own_fails_closed_on_malformed_entomatica_task_and_user_only_gates() {
             &["limit", "3"][..],
             &["delete", "1"][..],
             &["resolve", "1"][..],
-            &["runs", "recover", "1"][..],
         ] {
             let stderr = err_with(&dir, args, &[("ENTOMATICA_TASK", Some(bad))]);
             assert!(
@@ -566,17 +565,8 @@ fn own_fails_closed_on_malformed_entomatica_task_and_user_only_gates() {
         &["limit", "3"][..],
         &["delete", "1"][..],
         &["resolve", "1"][..],
-        &["runs", "recover", "1"][..],
-        &["runs", "export", "1", "--out", "out"][..],
-        &["council", "package", "1", "--commit", "0123456789abcdef0123456789abcdef01234567"][..],
     ] {
         let stderr = err_with(&dir, args, &[("ENTOMATICA_TASK", Some("1"))]);
         assert!(stderr.contains("Only the user"), "{args:?} stderr: {stderr}");
     }
-
-    // Non-numeric items in --live / --pending are rejected loudly.
-    let live_err = err_with(&dir, &["runs", "recover", "1", "--live", "1,bad"], &[]);
-    assert!(live_err.contains("invalid task id"), "live stderr: {live_err}");
-    let pending_err = err_with(&dir, &["runs", "watcher", "1", "--pending", "1,bad"], &[]);
-    assert!(pending_err.contains("invalid task id"), "pending stderr: {pending_err}");
 }

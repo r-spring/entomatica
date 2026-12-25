@@ -1405,14 +1405,6 @@ function card(t, opts = {}) {
       return rendered ? cardPart("activityStrip", cardSection("activityStrip", el("h3", { textContent: "Activity strip" }), rendered), t) : null;
     })()
     : null;
-  const runNode = typeof BoardRuns === "object" && BoardRuns.section
-    ? (() => {
-      const sec = BoardRuns.section(t.id);
-      // A governed run its detail names, not read yet: the editor is asked for it once.
-      if (!sec) askRun(t, det);
-      return sec ? cardPart("run", cardSection("run", null, sec), t) : null;
-    })()
-    : null;
   node.append(acts, el("div", { className: "d-body" },
     goalNode,
     contextNode,
@@ -1420,7 +1412,6 @@ function card(t, opts = {}) {
     cardPart("subtasks", cardSection("run", el("h3", { textContent: "Subtasks" }), kidsView(t)), t),
     subagentsNode,
     activityStripNode,
-    runNode,
     cardSection("reply", el("h3", { textContent: "Latest reply" }), partialNode, reply),
     cardSection("terminal", el("h3", { textContent: agyLive(t) || codexLive(t) || grokLive(t) ? panelName(t) : "Terminal" }), terminalView(t)),
     workSec, checksSec, cardPart("todos", cardSection("todos", el("h3", {}, el("span", { textContent: "Its own list" }),
@@ -1430,27 +1421,6 @@ function card(t, opts = {}) {
       el("summary", { title: "Expand or collapse this card’s full prompt, turn history, activity log, timeline, and technical details." }, icon("right"), el("span", { textContent: "Prompt and details" })), el("div", { className: "d-body" }, turnsSec, promptsSec, activitySec, timelineSec, delegationSec, detailsSec)), briefOpen, t.id) : null));
   eaCardTools(node, t, acts);
   return node;
-}
-
-// ---- Model menus -----------------------------------------------------------------------------
-// Governed runs (F75 / F114): the run an open card's detail names (run_id, runId, run or the last
-// of runs), asked of the editor once per card and run. The editor reads `runs report` and, at the
-// card's latest submitted commit, `runs readiness`; BoardRuns draws them.
-const runsAsked = new Set();
-function resetCardPanels() { runsAsked.clear(); }
-function detailRunId(d) {
-  const num = (v) => (Number.isInteger(v) && v > 0 ? v : typeof v === "string" && /^\d{1,12}$/.test(v) && Number(v) > 0 ? Number(v) : 0);
-  if (!d || typeof d !== "object") return 0;
-  const direct = num(d.run_id) || num(d.runId) || (d.run && typeof d.run === "object" ? num(d.run.id) : num(d.run));
-  if (direct || !Array.isArray(d.runs) || !d.runs.length) return direct;
-  const last = d.runs[d.runs.length - 1];
-  return num(last && typeof last === "object" ? last.id : last);
-}
-function askRun(t, det) {
-  const run = detailRunId(det), key = `${t.id}:${run}`;
-  if (!run || runsAsked.has(key)) return;
-  runsAsked.add(key);
-  send("requestRun", { id: t.n, runId: run });
 }
 
 // ---- Model menus -----------------------------------------------------------------------------
