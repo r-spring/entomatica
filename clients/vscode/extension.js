@@ -278,6 +278,7 @@ const CODEX_EDITOR = 'chatgpt.conversationEditor';
 const CODEX_PROGRAM = 'codex-program'; // in Entomatica's home: the real codex, for entomatica-codex
 const CODEX_RELAYS = 'codex-relay'; // in Entomatica's home: <window pid>.json, each relay's announcement
 const CODEX_BEFORE = 'codex-panel-before.json'; // in Entomatica's home: what the setting named before Connect
+const CODEX_TOLD = 'codexPanelTold'; // globalState: what the setting named when connecting by itself was last told
 const CODEX_AGREED = 'codexPanelAgreed'; // globalState: yes to the first-time question, in this profile
 const CODEX_SEND_WAIT = 40000; // for the owner's answer to a typed line: it may wait 30 s for Codex
 const CODEX_THREAD = /^[A-Za-z0-9._:-]{1,200}$/;
@@ -425,6 +426,33 @@ const relayBeside = (cli) => path.join(path.dirname(cli), WINDOWS ? 'entomatica-
 const isOurRelay = (value) => typeof value === 'string' && /^entomatica-codex(\.exe)?$/i.test(path.basename(value.trim()));
 // The original app's relay, named only so that the person is told whose setting is taken.
 const isEntomaticalRelay = (value) => typeof value === 'string' && /^entomatical-codex(\.exe|\.cmd|\.js)?$/i.test(path.basename(value.trim()));
+
+// VS Code writes chatgpt.cliExecutable to the default profile's settings, for every profile. A copy
+// left in another profile's own settings.json, from when that profile was made out of the default
+// one, still wins in its windows, for Codex too, and no setting call reaches it. So a line there that
+// names either app's relay is taken out. `storage` is this extension's global storage folder, which
+// says the profile. 'removed', 'stuck' when it is there and could not be, or '' when there is none.
+function dropCodexLeftover(storage) {
+  const profile = /^(.*[\\/]User[\\/]profiles[\\/][^\\/]+)[\\/]globalStorage[\\/][^\\/]+[\\/]?$/.exec(storage || '');
+  if (!profile) return '';
+  const file = path.join(profile[1], 'settings.json');
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
+  const lines = [...text.matchAll(/^[ \t]*"chatgpt\.cliExecutable"[ \t]*:[ \t]*("(?:[^"\\\r\n]|\\.)*")[ \t]*,?[ \t]*(?:\r?\n|$)/gm)];
+  if (!lines.length) return /^[^/\r\n]*"chatgpt\.cliExecutable"/m.test(text) ? 'stuck' : '';
+  try {
+    const named = JSON.parse(lines[0][1]);
+    if (lines.length > 1 || !(isOurRelay(named) || isEntomaticalRelay(named))) return 'stuck';
+    fs.writeFileSync(file, text.slice(0, lines[0].index) + text.slice(lines[0].index + lines[0][0].length), 'utf8');
+    return 'removed';
+  } catch {
+    return 'stuck';
+  }
+}
 
 // The first line of a small file that names a program, or ''.
 function firstLine(file) {
@@ -6355,9 +6383,10 @@ class Client {
       return false;
     }
     this.codexWriting = true;
+    let leftover = '';
     try {
       if (through && !ours) this.keepCodexRelay(found);
-      else await this.takeCodexPanel(found, current);
+      else leftover = await this.takeCodexPanel(found, current);
     } catch (error) {
       this.codexSeen = this.codexSetting();
       this.codexLog('not connected: ' + reason(error));
@@ -6368,12 +6397,19 @@ class Client {
     }
     this.setState();
     if (through) return true;
+    // Said once for what the setting named: a window that finds the same again only logs it.
+    if (!now && this.context.globalState.get(CODEX_TOLD) === (current || 'nothing')) return true;
+    this.context.globalState.update(CODEX_TOLD, current || 'nothing');
+    if (leftover === 'stuck') {
+      vscode.window.showWarningMessage('Entomatica: Codex\u2019s panel is not connected in this VS Code profile. Its own settings.json has an old chatgpt.cliExecutable line that wins over the setting for every profile. Take that line out, then restart extensions.');
+      return true;
+    }
     const restart = 'Restart extensions\u2026';
     const undo = 'Disconnect\u2026';
     const running = (now || extension.isActive) && !this.codexAnnounced();
     const text = [
       `Entomatica: ${lead}Codex\u2019s panel is connected, so that Codex tasks can open in it. chatgpt.cliExecutable names entomatica-codex now, in every VS Code profile on this PC.`,
-      theirs ? 'Entomatical joins it when it next starts, and both apps then have the panel.' : '',
+      leftover ? 'An old copy of that setting in this profile\u2019s own settings.json was in the way and has been taken out.' : theirs ? 'Entomatical joins it when it next starts, and both apps then have the panel.' : '',
       running ? `Codex in this window has to start again first${now ? ', then press Start again' : ''}.` : '',
     ];
     Promise.resolve(vscode.window.showInformationMessage(text.filter(Boolean).join(' '), ...(running ? [restart] : []), undo)).then((answer) =>
@@ -6441,14 +6477,18 @@ class Client {
 
   // Point chatgpt.cliExecutable at entomatica-codex, and keep what it named. The program is there
   // before the setting names it. Taken again from entomatica-codex itself, what was kept stays.
+  // Returns what became of a copy left in this profile's own settings.
   async takeCodexPanel(found, current) {
     const relay = this.keepCodexRelay(found);
     if (!isOurRelay(current)) fs.writeFileSync(found.before, JSON.stringify({ value: current || null }) + '\n', { encoding: 'utf8', mode: 0o600 });
+    const leftover = dropCodexLeftover(this.context.globalStorageUri && this.context.globalStorageUri.fsPath);
+    if (leftover) this.codexLog(`an old chatgpt.cliExecutable line in this profile\u2019s own settings.json: ${leftover}`);
     if (!samePath(current, relay)) {
       this.codexSeen = relay;
       await vscode.workspace.getConfiguration(CODEX_SECTION).update(CODEX_KEY, relay, vscode.ConfigurationTarget.Global);
     }
     this.codexLog(`connected: chatgpt.cliExecutable names ${relay} (it named ${current || 'nothing'}); ${found.program} names ${found.codex}`);
+    return leftover;
   }
 
   // entomatica.codex.connect, for every profile as the setting it is about is. Written when it changes.

@@ -979,8 +979,10 @@ test('with 0.28.1 a window with a board connects Codex\u2019s panel by itself, o
   }
   fs.writeFileSync(inner, own + '\n');
   // A window whose Codex setting names `named`: what it wrote there, once it had the time to.
-  const window = async (named, { command = '0.28.1', connect, remote } = {}) => {
+  const window = async (named, { command = '0.28.1', connect, remote, storage, told } = {}) => {
     const s = await open(t, true, { command });
+    if (storage) s.context.globalStorageUri = { fsPath: storage };
+    if (told) await s.context.globalState.update('codexPanelTold', told);
     s.config.chatgpt = { cliExecutable: named };
     if (connect !== undefined) s.config.entomatica['codex.connect'] = connect;
     if (remote) s.vscode.env.remoteName = remote;
@@ -1029,6 +1031,27 @@ test('with 0.28.1 a window with a board connects Codex\u2019s panel by itself, o
   assert.equal(fs.readFileSync(relayFile, 'utf8'), 'a newer relay');
   // A relay in a folder that an update took away is named no longer.
   assert.deepEqual((await window(path.join(scratch, 'gone', 'entomatica-codex' + exe))).wrote, taken);
+
+  // A copy left in a profile's own settings.json wins in its windows: that line alone is taken out,
+  // and the same value found again is not told a second time.
+  const profile = path.join(scratch, 'Code', 'User', 'profiles', 'abc');
+  const settings = path.join(profile, 'settings.json');
+  fs.mkdirSync(profile, { recursive: true });
+  const line = (named) => `{\n  // mine\n  "a": 1,\n  "chatgpt.cliExecutable": ${JSON.stringify(named)},\n  "b": 2\n}\n`;
+  fs.writeFileSync(settings, line(theirs));
+  fs.writeFileSync(inner, own + '\n');
+  const storage = path.join(profile, 'globalStorage', 'r-spring.entomatica');
+  const left = await window(theirs, { storage });
+  assert.deepEqual(left.wrote, taken);
+  assert.equal(fs.readFileSync(settings, 'utf8'), '{\n  // mine\n  "a": 1,\n  "b": 2\n}\n');
+  assert.match(left.shown.asked[0].text, /old copy of that setting/);
+  const again = await window(theirs, { storage, told: theirs });
+  assert.deepEqual([again.wrote, again.shown.asked], [taken, []]);
+  // One that names the person's own program is theirs to take out.
+  fs.writeFileSync(settings, line(own));
+  const stuck = await window(theirs, { storage });
+  assert.equal(fs.readFileSync(settings, 'utf8'), line(own));
+  assert.match(JSON.stringify(stuck.shown.warnings), /Take that line out/);
 
   // Left alone: the person's own program, a remote window, a no in the settings, an older command.
   for (const [named, how] of [[own, {}], [undefined, { remote: 'wsl' }], [undefined, { connect: false }], [undefined, { command: '0.28.0' }]]) {
