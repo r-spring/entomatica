@@ -849,6 +849,7 @@ fn provided_task(db: &mut Board, task: crate::board::Task) -> Result<hold::Spec>
 // Start a task where it says it opens.
 fn begin_task(db: &mut Board, task: &crate::board::Task, detach: bool, tail: Option<Vec<OsString>>) -> Result<u8> {
     let id = task.id;
+    crate::horizon::observe_started_warn(db, id);
     match (tail, task.place.as_str()) {
         (Some(_), "panel") => bail!(
             "Task #{id} opens in its provider's panel, which starts the provider itself. Leave out the program, or change where it opens with  entomatica edit {id} --place held"
@@ -1870,6 +1871,7 @@ fn command() -> Result<u8> {
             if o.has("allow-unlisted") {
                 db.set_fact(id, "allow_unlisted", "1")?;
             }
+            crate::horizon::observe_queued_warn(&db, id);
             if o.has("worktree") {
                 println!("Queued #{id} in an isolated worktree");
             } else {
@@ -2493,6 +2495,7 @@ fn command() -> Result<u8> {
                     _ => println!("#{id} is stopping: the command that runs it in its terminal ends its program within a few seconds"),
                 }
             }
+            crate::horizon::observe_control_warn(&db, id, "task_stopped");
             if let Some(me) = caller {
                 db.acted(me, id, &format!("Stopped #{id}"), &format!("Stopped by #{me} under its delegation"))?;
             }
@@ -2990,6 +2993,7 @@ fn command() -> Result<u8> {
                 })
                 .to_string(),
             )?;
+            crate::horizon::observe_control_warn(&db, id, if switched { "task_switched" } else { "task_continued" });
             println!(
                 "#{id} is queued to carry on in a new conversation{}, from {}. Start it with  entomatica start {id}",
                 match (switched, next.1.as_str()) {
@@ -3057,6 +3061,9 @@ fn command() -> Result<u8> {
                 println!("#{id} moved to {status}. Its next start is a new conversation");
             } else {
                 println!("#{id} moved to {status}");
+            }
+            if cmd == "requeue" {
+                crate::horizon::observe_control_warn(&db, id, "task_requeued");
             }
             if cmd == "done" {
                 crate::horizon::capture_outcome_warn(
@@ -3213,6 +3220,7 @@ fn command() -> Result<u8> {
                     at: now() as i64,
                 }
             });
+            crate::horizon::observe_deleted_warn(&db, id);
             db.delete(id)?;
             if let Some(tomb) = tombstone {
                 let _ = crate::activity::append_tombstone(db.state_dir(), &tomb);
