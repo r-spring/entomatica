@@ -30,13 +30,19 @@ impl Place {
         place
     }
 
-    // The project and the user folder are both named outright, so that nothing here can reach the
-    // board this test runs beside.
+    // The project and every folder of the user's are named outright, so that nothing here can reach
+    // the board this test runs beside, or the sign-ins and sessions of whoever runs it.
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(CLI);
         command
             .current_dir(self.root.join("project"))
             .env("ENTOMATICA_HOME", self.root.join("home"))
+            .env("ENTOMATICA_HORIZON_DIR", self.root.join("horizon"))
+            .env("HOME", self.root.join("user"))
+            .env("USERPROFILE", self.root.join("user"))
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("GROK_HOME")
             .env_remove("ENTOMATICA_PROJECT")
             .env_remove("ENTOMATICA_TASK")
             .env_remove("ENTOMATICA_ATTEMPT")
