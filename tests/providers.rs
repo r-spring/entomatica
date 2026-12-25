@@ -2539,10 +2539,17 @@ fn panel() {
     assert_eq!(bench.seen("claude.stdin").unwrap(), "{\"type\":\"plain\"}\n");
     assert!(started["env"].get("ENTOMATICA_TASK").is_none());
 
-    // A panel task nobody opened can be taken back.
+    // A panel task nobody opened can be taken back, and goes back by itself after two minutes.
     bench.ok(&["add", "--provider", "claude", "--place", "panel", "Unopened"]);
     bench.ok(&["start", "2"]);
     bench.ok(&["requeue", "2"]);
+    assert_eq!(bench.task(2)["state"], "queued");
+    bench.ok(&["start", "2"]);
+    assert_eq!(bench.task(2)["state"], "starting");
+    rusqlite::Connection::open(bench.dir.join(".entomatica").join("board.sqlite3"))
+        .unwrap()
+        .execute("UPDATE tickets SET issued=issued-121 WHERE task=2", [])
+        .unwrap();
     assert_eq!(bench.task(2)["state"], "queued");
 
     // An editor ends a conversation by ending the program it started. The task is then over, not
@@ -3439,6 +3446,8 @@ fn delegation() {
     run(None, &["add", "--prompt", "Lead the work", "Lead"]);
     run(None, &["add", "--provider", "grok", "--place", "held", "--prompt", "Go", "Not below"]);
 
+    // With the default turned off, only a grant the user gives counts.
+    run(None, &["pref", "ui.auto_delegate", "--value", "0"]);
     // Without the grant a session is refused stop and close, in words that say the user grants it.
     for args in [&["stop", "2"][..], &["close", "2"]] {
         let said = refused(lead, args);
@@ -3547,6 +3556,14 @@ fn delegation() {
     let said = refused(lead, &["stop", "3"]);
     assert!(said.contains("unless the user lets task #1 delegate"), "{said}");
     assert!(bench.task(1).get("delegation").is_none());
+
+    // By default every session has it, with nothing given: it stops what it opened, and no more.
+    run(None, &["pref", "ui.auto_delegate", "--clear"]);
+    run(lead, &["start", "6"]);
+    until("#6 to be ready", || bench.ok(&["screen", "6"]).contains("grok-ready"));
+    assert!(refused(lead, &["stop", "2"]).contains("Task #2 is not below #1"));
+    assert!(run(lead, &["stop", "6"]).contains("#6 is stopping"));
+    until("#6 to be in Review", || bench.task(6)["state"] == "review");
 }
 
 // A Claude turn that ends while work it started still runs stays in Running, with what it waits

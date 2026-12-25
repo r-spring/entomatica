@@ -1917,7 +1917,7 @@ pub(crate) fn run(db: &mut Board, id: u32, window: u32) -> Result<u8> {
     };
     let link = connect(window).map_err(|why| {
         anyhow::anyhow!(
-            "{NO_RELAY} ({why:#}). Connect Grok's panel to Entomatica, restart Grok so that it starts again through entomatica-grok, then open task #{id} again. Until then it waits for an editor: take it back with  entomatica requeue {id}"
+            "{NO_RELAY} ({why:#}). Connect Grok's panel to Entomatica, restart Grok so that it starts again through entomatica-grok, then open task #{id} again. If no editor opens it within two minutes, it returns to Queued"
         )
     })?;
     run_with_link(db, id, window, &key, link, io::stdin(), io::stdout())

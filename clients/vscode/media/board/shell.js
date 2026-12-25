@@ -109,6 +109,8 @@ function openCard(id, { toggle } = {}) {
   const t = renderTasksById.get(id);
   if (!t) return false;
   if (toggle && boardUi.sel === id) { closeCard(); return true; }
+  // From one of its agents' cards back to its own (agents.js).
+  BoardAgents.leave();
   eaVisit(t);
   setUi({ sel: id, compose: false, accounts: false, filtersOpen: false });
   announce(`Opened ${t.title}`);
@@ -373,12 +375,13 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
 }
 const openPrompts = new Set(), showAll = new Set(), detailOpen = new Set(), briefOpen = new Set(), turnsAll = new Set();
 function openCardSig(t, { brief = false, nohead = false, pagerSig = "" } = {}) {
-  const id = t.id, tree = taskTreeInfo(t);
+  const id = t.id, tree = taskTreeInfo(t), agent = BoardAgents.sig(id);
+  if (agent) return agent;
   const kids = (state.tasks || []).filter((k) => k.parentId === id).map((k) => `${k.id}:${taskSig(k)}`).join(",");
   // An open card also shows what the command sent about it, and what it changed.
   // Which controls the shared look shows, whether it is snoozed, and how many sign-ins its provider
   // has (Switch sign-in…), change its actions.
-  const more = `|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|z${isSnoozed(t) ? 1 : 0}|s${t.provider ? signInCount(t.provider) : 0}|${controlsSig()}|r${state.readsItself ? 1 : 0}|g${JSON.stringify(state.goals?.[id] || null)}`;
+  const more = `|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|z${isSnoozed(t) ? 1 : 0}|s${t.provider ? signInCount(t.provider) : 0}|${controlsSig()}|r${state.readsItself ? 1 : 0}|g${JSON.stringify(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}`;
   return `${summarySig(t)}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|k${kids}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}${more}`;
 }
 

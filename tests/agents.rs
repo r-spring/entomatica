@@ -1,0 +1,263 @@
+//! The agents a task's session started, read from the records each provider's own program keeps:
+//! one tree at every depth for all four, what one agent did, and both as the feed sends them while
+//! an agent works. The records here are made up. No provider, network or editor.
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const CLI: &str = env!("CARGO_BIN_EXE_entomatica");
+
+struct Place {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Place {
+    fn new() -> Self {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join(".scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        let temp = tempfile::Builder::new().prefix("agents-").tempdir_in(scratch).unwrap();
+        let root = temp.path().to_owned();
+        fs::create_dir(root.join("project")).unwrap();
+        let place = Place { _temp: temp, root };
+        place.ok(&["init", "9"]);
+        place
+    }
+
+    // The project and the user folder are both named outright, so that nothing here can reach the
+    // board this test runs beside.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(CLI);
+        command
+            .current_dir(self.root.join("project"))
+            .env("ENTOMATICA_HOME", self.root.join("home"))
+            .env_remove("ENTOMATICA_PROJECT")
+            .env_remove("ENTOMATICA_TASK")
+            .env_remove("ENTOMATICA_ATTEMPT")
+            .arg("--project")
+            .arg(self.root.join("project"))
+            .args(args);
+        command
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.command(args).stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    // A task whose session, of `provider`, keeps its record at `path`.
+    fn session(&self, id: u32, provider: &str, state: &str, path: &Path) {
+        let db = rusqlite::Connection::open(self.root.join("project/.entomatica/board.sqlite3")).unwrap();
+        db.execute("UPDATE tasks SET provider=?1,state=?2,attempt=1,session='s' WHERE id=?3", rusqlite::params![provider, state, id]).unwrap();
+        db.execute("INSERT INTO facts(task,key,value) VALUES (?1,'transcript.path',?2)", rusqlite::params![id, path.to_str().unwrap()]).unwrap();
+    }
+
+    fn write(&self, path: &str, lines: &[Value]) -> PathBuf {
+        let path = self.root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    // The tree, as `title -> (parent's id, depth, state, steps)`.
+    fn tree(&self, id: &str) -> BTreeMap<String, (String, u64, String, u64)> {
+        let rows: Vec<Value> = serde_json::from_str(&self.ok(&["agents", id, "--json"])).unwrap();
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        rows.iter()
+            .map(|r| (text(&r["title"]), (text(&r["parent"]), r["depth"].as_u64().unwrap(), text(&r["state"]), r["steps"].as_u64().unwrap_or(0))))
+            .collect()
+    }
+}
+
+fn row(parent: &str, depth: u64, state: &str, steps: u64) -> (String, u64, String, u64) {
+    (parent.to_owned(), depth, state.to_owned(), steps)
+}
+
+fn asked(text: &str) -> Value {
+    json!({ "type": "user", "message": { "role": "user", "content": text } })
+}
+
+fn did(name: &str, id: &str, input: Value) -> Value {
+    json!({ "type": "assistant", "message": { "model": "claude-opus-5-6", "stop_reason": "tool_use", "content": [{ "type": "tool_use", "id": id, "name": name, "input": input }] } })
+}
+
+fn answered(text: &str) -> Value {
+    json!({ "type": "assistant", "message": { "model": "claude-opus-5-6", "stop_reason": "end_turn", "content": [{ "type": "text", "text": text }] } })
+}
+
+fn claude(place: &Place) -> PathBuf {
+    let own = "claude/p/s1/subagents";
+    let main = place.write("claude/p/s1.jsonl", &[asked("Lead")]);
+    place.write(&format!("{own}/agent-a1.jsonl"), &[asked("Map the code"), did("Bash", "t1", json!({ "command": "ls src" }))]);
+    place.write(&format!("{own}/agent-a1.meta.json"), &[json!({ "agentType": "Explore", "description": "Map code", "toolUseId": "toolu_1" })]);
+    place.write(&format!("{own}/agent-a2.jsonl"), &[asked("Read the docs"), answered("Read them")]);
+    place.write(&format!("{own}/agent-a2.meta.json"), &[json!({ "agentType": "researcher", "description": "Read docs", "parentAgentId": "a1" })]);
+    // A workflow's agents are under its run, which names them and says how each ended.
+    let run = format!("{own}/workflows/wf_1");
+    place.write(&format!("{run}/agent-b1.jsonl"), &[asked("Judge it"), did("Read", "t2", json!({ "file_path": "a.md" }))]);
+    place.write(&format!("{run}/agent-b1.meta.json"), &[json!({ "agentType": "workflow-subagent", "description": "judge:one", "workflowPhase": "Judge" })]);
+    place.write(&format!("{run}/journal.jsonl"), &[json!({ "type": "started", "agentId": "b1" }), json!({ "type": "failed", "agentId": "b1" })]);
+    place.write("claude/p/s1/workflows/scripts/review-all-wf_1.js", &[]);
+    main
+}
+
+fn codex_thread(place: &Place, id: &str, parent: &str, path: &str, rest: &[Value]) -> PathBuf {
+    let mut lines = vec![json!({ "type": "session_meta", "payload": { "id": id, "parent_thread_id": parent, "agent_path": path, "agent_nickname": "Nash", "subagent_history_start_ordinal": 2 } }),
+        // Its parent's own history, which a forked thread starts with.
+        json!({ "type": "response_item", "payload": { "type": "function_call", "name": "inherited", "arguments": "{}", "call_id": "c0" } })];
+    if parent.is_empty() {
+        lines = vec![json!({ "type": "session_meta", "payload": { "id": id } })];
+    }
+    lines.extend_from_slice(rest);
+    place.write(&format!("codex/sessions/2026/01/05/rollout-2026-01-05T10-00-00-{id}.jsonl"), &lines)
+}
+
+fn codex(place: &Place) -> PathBuf {
+    let id = |n: u32| format!("01a2a457-103e-77f2-b02d-{n:012}");
+    let call = json!({ "type": "response_item", "payload": { "type": "function_call", "name": "exec", "arguments": "{\"command\":\"cargo test\"}", "call_id": "c1" } });
+    let over = json!({ "type": "event_msg", "payload": { "type": "task_complete" } });
+    let main = codex_thread(place, &id(1), "", "", &[]);
+    codex_thread(place, &id(2), &id(1), "/root/check_build", &[call.clone(), over.clone()]);
+    codex_thread(place, &id(3), &id(2), "/root/check_build/read_log", &[call.clone(), call, json!({ "type": "event_msg", "payload": { "type": "task_complete", "error": { "message": "Out of credits" } } })]);
+    // Another session's agent, on the same day.
+    codex_thread(place, &id(4), &id(9), "/root/not_ours", &[over]);
+    main
+}
+
+fn grok(place: &Place) -> PathBuf {
+    let main = place.write("grok/sessions/cwd/g1/chat_history.jsonl", &[]);
+    let agent = |parent: &str, id: &str, title: &str, status: &str| {
+        place.write(&format!("grok/sessions/cwd/{parent}/subagents/{id}/meta.json"),
+            &[json!({ "subagent_id": id, "child_session_id": id, "subagent_type": "searcher", "description": title, "status": status, "tool_calls": 7 })]);
+        place.write(&format!("grok/sessions/cwd/{id}/chat_history.jsonl"), &[json!({ "type": "user", "content": [{ "type": "text", "text": "<system-reminder>rules</system-reminder>Look" }] }),
+            json!({ "type": "assistant", "content": "Looking", "tool_calls": [{ "id": "k1", "name": "web_fetch", "arguments": "{\"url\":\"https://example.com\"}" }], "model_id": "grok-4.7" })]);
+    };
+    agent("g1", "g2", "Search the archive", "completed");
+    agent("g2", "g3", "Open each page", "failed");
+    main
+}
+
+fn agy(place: &Place) -> PathBuf {
+    let path = |id: &str| format!("agy/brain/{id}/.system_generated/logs/transcript.jsonl");
+    let start = |role: &str| json!({ "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{ "name": "invoke_subagent", "args": { "Role": format!("\"{role}\""), "TypeName": "\"self\"", "Prompt": "\"Do it\"" } }] });
+    let made = |id: &str| json!({ "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": format!("Created At: x\nCompleted At: y\nCreated the following subagent:\n{{\n  \"conversationId\":  \"{id}\"\n}}") });
+    let over = json!({ "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Finished" });
+    // A file it read that holds the same words names no agent.
+    let read = json!({ "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": "Created At: x\nShowing lines\nCreated the following subagent:\n \"conversationId\": \"y9\"" });
+    let main = place.write(&path("y1"), &[start("builder"), made("y2"), read]);
+    place.write(&path("y2"), &[start("checker"), made("y3"), over.clone()]);
+    place.write(&path("y3"), &[over]);
+    main
+}
+
+#[test]
+fn every_provider_gives_one_tree_at_every_depth() {
+    let place = Place::new();
+    for title in ["Claude", "Codex", "Grok", "Antigravity"] {
+        place.ok(&["add", title]);
+    }
+    place.ok(&["add", "Subtask", "--parent", "1"]);
+    // One whose terminal has gone may still be at work, so its agents may be too.
+    place.session(1, "claude", "running", &claude(&place));
+    place.session(2, "codex", "review", &codex(&place));
+    place.session(3, "grok", "review", &grok(&place));
+    place.session(4, "antigravity", "review", &agy(&place));
+
+    let tree = place.tree("1");
+    assert_eq!(tree["Map code"], row("", 1, "running", 1), "{tree:?}");
+    assert_eq!(tree["Read docs"], row("a1", 2, "completed", 0));
+    assert_eq!(tree["review-all"].1, 1);
+    assert_eq!(tree["judge:one"], row("wf_1", 2, "failed", 1));
+    assert_eq!(tree["Subtask"].1, 1, "A subtask is in its parent's tree");
+
+    let first = "01a2a457-103e-77f2-b02d-000000000002";
+    let tree = place.tree("2");
+    assert_eq!(tree.len(), 3, "Its own agents only: {tree:?}");
+    assert_eq!(tree["check build"], row("", 1, "completed", 1));
+    assert_eq!(tree["read log"], row(first, 2, "failed", 2));
+
+    let tree = place.tree("3");
+    assert_eq!(tree["Search the archive"], row("", 1, "completed", 7));
+    assert_eq!(tree["Open each page"], row("g2", 2, "failed", 7));
+
+    let tree = place.tree("4");
+    assert_eq!(tree.len(), 3, "{tree:?}");
+    assert_eq!(tree["builder"], row("", 1, "completed", 1));
+    assert_eq!(tree["checker"], row("y2", 2, "completed", 0));
+
+    let kinds = |id: &str, agent: &str| -> Vec<(String, String)> {
+        let all: Vec<Value> = serde_json::from_str(&place.ok(&["agents", id, agent, "--json"])).unwrap();
+        all.iter().map(|e| (e["kind"].as_str().unwrap().to_owned(), e["text"].as_str().unwrap().to_owned())).collect()
+    };
+    let pair = |kind: &str, text: &str| (kind.to_owned(), text.to_owned());
+    assert_eq!(kinds("1", "a1"), [pair("prompt", "Map the code"), pair("tool", "ls src")]);
+    // Not its parent's history.
+    assert_eq!(kinds("2", first), [pair("tool", "cargo test")]);
+    assert_eq!(kinds("3", "g3"), [pair("prompt", "Look"), pair("text", "Looking"), pair("tool", "https://example.com")]);
+    assert_eq!(kinds("4", "y3"), [pair("text", "Finished")]);
+}
+
+#[test]
+fn the_feed_follows_an_agent_as_it_works() {
+    let place = Place::new();
+    place.ok(&["add", "Claude"]);
+    place.session(1, "claude", "running", &claude(&place));
+    let record = place.root.join("claude/p/s1/subagents/agent-a1.jsonl");
+
+    let mut feed = place.command(&["follow"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let (send, lines) = mpsc::channel();
+    let out = feed.stdout.take().unwrap();
+    thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if send.send(serde_json::from_str::<Value>(&line).unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let find = |kind: &str, check: &dyn Fn(&Value) -> bool| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let line = lines.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("No such {kind} line"));
+            if line["type"] == kind && check(&line) {
+                return line;
+            }
+        }
+    };
+    // A card need not be open for its agents to be known.
+    let all = find("agents", &|_| true);
+    assert_eq!((all["id"].as_u64(), all["reset"].as_bool(), all["agents"].as_array().unwrap().len()), (Some(1), Some(true), 4), "{all}");
+
+    let mut input = feed.stdin.take().unwrap();
+    writeln!(input, "{}", json!({ "type": "agent_open", "open": [{ "id": 1, "agent": "a1" }] })).unwrap();
+    let log = find("agent_log", &|v| v["how"] == "start");
+    assert_eq!((log["entries"].as_array().unwrap().len(), log["whole"].as_bool()), (2, Some(true)), "{log}");
+
+    // It gets a long answer and ends its turn: only what is new is sent, and long text is cut.
+    let long = "x".repeat(9000);
+    let mut file = fs::OpenOptions::new().append(true).open(&record).unwrap();
+    writeln!(file, "{}", json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": long }] } })).unwrap();
+    writeln!(file, "{}", answered("Mapped")).unwrap();
+    drop(file);
+    let mut more = Vec::new();
+    while more.len() < 2 {
+        more.extend(find("agent_log", &|v| v["how"] == "more")["entries"].as_array().unwrap().clone());
+    }
+    assert_eq!((more[0]["kind"].as_str(), more[0]["call"].as_str(), more[0]["size"].as_u64()), (Some("result"), Some("t1"), Some(9000)));
+    assert_eq!(more[1]["text"], "Mapped");
+    let news = find("agents", &|v| v["reset"] == false);
+    assert_eq!(news["agents"].as_array().unwrap().len(), 1, "Only the agent that changed: {news}");
+    assert_eq!(news["agents"][0]["state"], "completed");
+
+    writeln!(input, "{}", json!({ "type": "agent_entry", "id": 1, "agent": "a1", "o": more[0]["o"], "i": 0 })).unwrap();
+    assert_eq!(find("agent_log", &|v| v["how"] == "entry")["entries"][0]["text"], long);
+    drop(input);
+    assert!(feed.wait().unwrap().success());
+}

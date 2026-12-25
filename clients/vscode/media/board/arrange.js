@@ -207,7 +207,7 @@ const CARD_PARTS = [
   ["prompts", "Prompts", "Its prompt, and each prompt with the start of its answer"],
   ["work", "What changed", "The files a task in its own worktree changed"],
   ["checks", "Checks", "Its checks, and how they went the last time"],
-  ["subtasks", "Subtasks", "Its subtasks"],
+  ["subtasks", "Agents and subtasks", "Every agent its session started and every subtask, in one tree"],
   ["activity", "Activity", "What its session did, step by step"],
   ["timeline", "Timeline", "What its sessions did, as the command keeps it"],
   ["screen", "Screen", "The screen of a session the command keeps running. The box to type into it stays."],

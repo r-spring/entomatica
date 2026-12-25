@@ -209,6 +209,20 @@ pub const PLACES: [&str; 3] = ["terminal", "held", "panel"];
 // How long an editor has to open a panel task before the start is treated as never having happened.
 const TICKET_LIFE: i64 = 120;
 
+/// A ticket nobody claimed in time is a start that never happened: put those tasks back in Queued.
+fn return_unopened(tx: &Connection) -> Result<()> {
+    tx.execute(
+        "UPDATE tasks SET state='queued',updated=unixepoch() WHERE state='starting' AND id IN
+         (SELECT task FROM tickets WHERE claimed IS NULL AND issued < unixepoch()-?1)",
+        [TICKET_LIFE],
+    )?;
+    tx.execute(
+        "DELETE FROM tickets WHERE claimed IS NULL AND issued < unixepoch()-?1",
+        [TICKET_LIFE],
+    )?;
+    Ok(())
+}
+
 pub struct Board {
     pub project: PathBuf,
     state: PathBuf,
@@ -1695,12 +1709,18 @@ impl Board {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// End every hold of a turn's background work whose time has come, so that whoever reads the
-    /// board first records it, once, and every reader after sees the same. The command has no
-    /// timer: each reader calls this, and it writes only when a hold is over.
+    /// End every hold of a turn's background work whose time has come, and every wait for a panel
+    /// that never opened, so that whoever reads the board first records it, once, and every reader
+    /// after sees the same. The command has no timer: each reader calls this, and it writes only
+    /// when a hold or a wait is over.
     pub fn release_holds(&mut self) -> Result<()> {
         let now: i64 = self.db.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
-        if !background::any_over(&self.db, now)? {
+        let unopened: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tickets WHERE claimed IS NULL AND issued < ?1-?2)",
+            [now, TICKET_LIFE],
+            |r| r.get(0),
+        )?;
+        if !unopened && !background::any_over(&self.db, now)? {
             return Ok(());
         }
         let tx = self
@@ -1708,6 +1728,7 @@ impl Board {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
         background::release(&tx, None, now)?;
+        return_unopened(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -2238,7 +2259,7 @@ fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: boo
         );
         ensure!(
             !unopened,
-            "Task #{id} is waiting for an editor to open it. Take it back with  entomatica requeue {id}"
+            "Task #{id} is waiting for an editor to open it. It returns to Queued by itself after two minutes, or now with  entomatica requeue {id}"
         );
         // Which owner says it listens, for this attempt. An Antigravity panel task opened by
         // 0.13.0, which did not say so, listens all the same.
@@ -3357,16 +3378,7 @@ impl Board {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // A ticket nobody claimed is a start that never happened. Put those tasks back first.
-        tx.execute(
-            "UPDATE tasks SET state='queued',updated=unixepoch() WHERE state='starting' AND id IN
-             (SELECT task FROM tickets WHERE claimed IS NULL AND issued < unixepoch()-?1)",
-            [TICKET_LIFE],
-        )?;
-        tx.execute(
-            "DELETE FROM tickets WHERE claimed IS NULL AND issued < unixepoch()-?1",
-            [TICKET_LIFE],
-        )?;
+        return_unopened(&tx)?;
         let used: u32 = tx.query_row(
             "SELECT count(*) FROM tasks WHERE state IN ('starting','running')",
             [],
@@ -3495,16 +3507,8 @@ impl Board {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Return expired unclaimed tickets to queued first so a late resume adopts cleanly.
-        tx.execute(
-            "UPDATE tasks SET state='queued',updated=unixepoch() WHERE state='starting' AND id IN
-             (SELECT task FROM tickets WHERE claimed IS NULL AND issued < unixepoch()-?1)",
-            [TICKET_LIFE],
-        )?;
-        tx.execute(
-            "DELETE FROM tickets WHERE claimed IS NULL AND issued < unixepoch()-?1",
-            [TICKET_LIFE],
-        )?;
+        // First, so that a late resume adopts cleanly.
+        return_unopened(&tx)?;
         let found: Option<(u32, bool, u32, Option<u32>)> = tx
             .query_row(
                 "SELECT id, isolated, attempt+1,
