@@ -123,11 +123,13 @@ function currentMode() {
 }
 const registerLook = (name, impl) => { LOOK_IMPLS[name] = impl; };
 
-const cardSearchText = new WeakMap();
+let cardSearchText = new WeakMap(), searchTextRev = -1;
 function matchesQuery(t, words) {
+  // The names of its model and effort come with the lists of models, which may arrive after the board.
+  if (searchTextRev !== modelsRev) { searchTextRev = modelsRev; cardSearchText = new WeakMap(); }
   let text = cardSearchText.get(t);
   if (text === undefined) {
-    text = [t.title, "#" + t.id, sessionShort(t), t.account, agentModel(t), STATUS_INFO[columnOf(t)].word, providerLabel(t), t.line].filter(Boolean).join("\n").toLowerCase();
+    text = [t.title, "#" + t.id, sessionShort(t), t.account, agentModel(t), STATUS_INFO[columnOf(t)].word, providerLabel(t), t.line, t.prompt].filter(Boolean).join("\n").toLowerCase();
     cardSearchText.set(t, text);
   }
   for (const word of words) if (!text.includes(word)) return false;
@@ -233,7 +235,7 @@ function orderedCards(key, cards) {
 let cachedBoardModel = null, cachedBoardModelDeps = null;
 function boardModel(look, mode) {
   const tasks = state.tasks || [];
-  const deps = [look, mode, tasks, snapshotReady, boardUi.query, boardUi.provider, boardUi.account, boardUi.stateFilter, boardUi.order, Math.floor(Date.now() / 60_000)];
+  const deps = [look, mode, tasks, snapshotReady, boardUi.query, boardUi.provider, boardUi.account, boardUi.stateFilter, boardUi.order, Math.floor(Date.now() / 60_000), modelsRev];
   if (cachedBoardModel && sameRefs(deps, cachedBoardModelDeps)) {
     const open = renderTasksById.get(boardUi.sel) || null;
     return cachedBoardModel.open === open ? cachedBoardModel : (cachedBoardModel = { ...cachedBoardModel, open });
