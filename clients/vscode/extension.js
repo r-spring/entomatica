@@ -31,7 +31,7 @@ const { NotificationRingBuffer } = require('./media/board/notifications.js');
 // F131: Grok's own panel relay connect/disconnect and IPC helpers.
 const grokPanel = require('./grok-panel.js');
 // The copy of entomatica-codex that Codex's setting names.
-const { keepRelay, relayIn } = require('./codex-relay.js');
+const { keepRelay, keepWrapper, relayIn, wrapperIn } = require('./codex-relay.js');
 // Obsidian context, Asana context/refresh, GitHub issues, and encrypted vault upload helpers.
 const { createIntegrations } = require('./integrations.js');
 // F145 / F128: Output channel timings, Settings menu (incl. Speech).
@@ -404,7 +404,7 @@ function homeDir() {
 
 // The command by its name, wherever it is installed and whichever version it is.
 const isOurCommand = (value) => typeof value === 'string' && /^entomatica(\.exe)?$/i.test(path.basename(value.trim()));
-// `entomatica-claude` is installed beside `entomatica`.
+// `entomatica-claude` is installed beside `entomatica`. Claude's panel is given a copy of both.
 const wrapperBeside = (cli) => path.join(path.dirname(cli), WINDOWS ? 'entomatica-claude.exe' : 'entomatica-claude');
 const isOurWrapper = (value) => typeof value === 'string' && /^entomatica-claude(\.exe)?$/i.test(path.basename(value.trim()));
 // `entomatica-codex` is installed beside it too, with 0.15.0.
@@ -1362,7 +1362,8 @@ class Client {
   closedHere(id) {
     if (!this.stopping()) return;
     const task = this.task(id);
-    if (!task || !['running', 'starting'].includes(task.state)) return;
+    // One held by the command keeps running without a terminal: closing its tab ends nothing.
+    if (!task || task.held || !['running', 'starting'].includes(task.state)) return;
     clearTimeout(this.closing.get(id));
     const timer = setTimeout(() => {
       if (this.closing.get(id) !== timer) return;
@@ -1697,6 +1698,7 @@ class Client {
         this.readPrompts();
         this.readModels();
         this.readChat();
+        this.claudeByItself();
         return;
       case 'board':
         this.starting = false;
@@ -3825,12 +3827,14 @@ class Client {
   async loadHandoff(webview) {
     if (!this.awake()) return;
     if (!this.handing()) return this.tooOld('Load handoff', HANDING);
+    let archived = false;
     for (;;) {
       const docs = await this.readList(['handoffs', '--json']);
       if (!docs) return;
       const usable = docs.filter((d) => d && typeof d.name === 'string' && DOC_NAME.test(d.name) && !/[\\/]/.test(d.name));
       if (!usable.length) {
-        vscode.window.showInformationMessage('Entomatica: there are no handoff docs in docs/handoffs yet.');
+        // After the last one was archived here there is nothing to tell.
+        if (!archived) vscode.window.showInformationMessage('Entomatica: there are no handoff docs in docs/handoffs yet.');
         return;
       }
       const archive = { iconPath: new vscode.ThemeIcon('archive'), tooltip: 'Archive: move this doc to docs/handoffs/archive. You confirm first.' };
@@ -3860,7 +3864,10 @@ class Client {
           { modal: true, detail: 'It moves to docs/handoffs/archive. Nothing is committed: that is yours to do.' },
           yes,
         );
-        if (answer === yes) await this.call(['handoffs', 'archive', picked.item.name], true);
+        if (answer === yes) {
+          const out = await this.call(['handoffs', 'archive', picked.item.name], true);
+          archived = archived || !!(out && out.ok);
+        }
         continue; // the list again, without the doc that moved
       }
       const doc = await this.readObject(['handoffs', '--show', picked.item.name, '--json']);
@@ -4238,7 +4245,7 @@ class Client {
     if (provider === 'antigravity') return this.signInTerminal(provider, '', false);
     const name = PROVIDERS[provider];
     const typed = await vscode.window.showInputBox({
-      title: `Add a ${name} sign-in`,
+      title: `Add a ${name} account`,
       prompt: `A short name for it, such as work. A task names it to run on it. Entomatica makes an empty folder where ${name} keeps this sign-in, then ${name}\u2019s own sign-in opens in a terminal.`,
       validateInput: (value) => (ACCOUNT_NAME.test(String(value || '').trim()) ? undefined : 'Use letters, digits and - _ . @ only, and do not start with -.'),
     });
@@ -4426,7 +4433,7 @@ class Client {
     }
     // A session that has already ended, or a task queued again, needs nothing ended first.
     if (['review', 'failed', 'queued'].includes(task.state)) return this.finishMove(id, plan);
-    const goes = plan.next.called ? `carries on on ${plan.next.called}` : 'carries on';
+    const goes = plan.next.called ? `carries on with ${plan.next.called}` : 'carries on';
     const wait = { ...plan, timer: undefined };
     this.pendingMoves.set(id, wait);
     wait.timer = setTimeout(() => {
@@ -4528,7 +4535,7 @@ class Client {
     const called = plan.chosen || account === plan.next.account ? plan.next.called : account || `${PROVIDERS[plan.provider]}\u2019s own sign-in`;
     if (!plan.chosen) this.savePref(`ui.account.${plan.provider}`, JSON.stringify(account));
     const why = shown() ? this.startHeld(task) : 'The board does not show it yet: press Start on its card.';
-    vscode.window.showInformationMessage(`Entomatica: ${name} carries on${called ? ` on ${called}` : ''}, in a new conversation.${why ? ` It waits in Queued. ${why}` : ''}`);
+    vscode.window.showInformationMessage(`Entomatica: ${name} carries on${called ? ` with ${called}` : ''}, in a new conversation.${why ? ` It waits in Queued. ${why}` : ''}`);
     if (!why) await this.start(id);
   }
 
@@ -4671,6 +4678,21 @@ class Client {
       // The list shows it on or off when it comes back.
       await this.call(['prompts', 'save', '--id', picked.item.id, picked.item.enabled ? '--off' : '--on']);
     }
+  }
+
+  // What "Review diff with…" offers: every model the providers listed, as one list.
+  async reviewModels() {
+    if (!this.models) await this.readModels();
+    return Object.keys(PROVIDERS).flatMap((provider) => {
+      const row = this.models && this.models[provider];
+      return ((row && row.choices) || []).filter((c) => !c.hidden).map((c) => ({ label: c.label, description: PROVIDERS[provider], provider, model: c.value }));
+    });
+  }
+
+  // The tasks whose diff can be reviewed: those with a worktree of their own that have run.
+  reviewable() {
+    const board = this.state && this.state.mode === 'board' ? this.board : undefined;
+    return (board ? board.tasks : []).filter((t) => t.isolated && t.attempt > 0).map((t) => ({ id: t.id, title: t.title, state: t.state })).reverse();
   }
 
   // What every page is told of the models: the lists, which providers are being asked now, and why
@@ -5544,6 +5566,31 @@ class Client {
     return isFile(value.trim()) ? 'connected' : 'broken';
   }
 
+  // Bring the programs a connected panel runs up to date with the command this window follows, once
+  // for each window and command version. A panel an earlier version connected names a program elsewhere,
+  // which no update of this extension reaches, or which one takes away: its setting is moved to the
+  // copy, and that is said. A panel that is not connected, or runs another program, is left alone.
+  async claudeByItself() {
+    if (this.gone || this.claudeKept === this.command) return;
+    const config = vscode.workspace.getConfiguration(WRAPPER_SECTION);
+    const current = ((config.inspect && config.inspect(WRAPPER_KEY)) || {}).globalValue;
+    const [cli, home] = [cliPath(), homeDir()];
+    if (!isOurWrapper(current) || !cli || !home || !isFile(wrapperBeside(cli))) return;
+    this.claudeKept = this.command;
+    try {
+      const wrapper = keepWrapper(cli, home, this.command);
+      // From here the setting of another machine is not this one's to move.
+      if (samePath(current.trim(), wrapper) || vscode.env.remoteName) return;
+      await config.update(WRAPPER_KEY, wrapper, vscode.ConfigurationTarget.Global);
+      this.setState();
+      vscode.window.showInformationMessage(
+        `Entomatica: Claude\u2019s panel now runs the same command as this board, from ${wrapper}, and updates with it. claudeCode.claudeProcessWrapper named ${current.trim()}. A conversation already open keeps the old command until it is stopped and resumed.`,
+      );
+    } catch (error) {
+      vscode.window.showWarningMessage(`Entomatica: the command Claude\u2019s panel runs could not be brought up to date, so it still runs ${current.trim()}. ${reason(error)}`);
+    }
+  }
+
   // Changes one user setting of this VS Code profile, and only after the person says yes.
   async connectClaudePanel(lead = '') {
     if (!vscode.extensions.getExtension(CLAUDE_EXTENSION)) {
@@ -5556,9 +5603,9 @@ class Client {
       return false;
     }
     // Naming a program that is not there would break every panel conversation in this profile.
-    const wrapper = wrapperBeside(cli);
-    if (!isFile(wrapper)) {
-      vscode.window.showErrorMessage(`Entomatica: entomatica-claude was not found beside the entomatica command, at ${wrapper}. Install the command again.`);
+    const beside = wrapperBeside(cli);
+    if (!isFile(beside)) {
+      vscode.window.showErrorMessage(`Entomatica: entomatica-claude was not found beside the entomatica command, at ${beside}. Install the command again.`);
       return false;
     }
     const home = homeDir();
@@ -5573,6 +5620,7 @@ class Client {
       if (!lead) vscode.window.showInformationMessage('Entomatica: Claude\u2019s panel is already connected.');
       return true;
     }
+    const wrapper = wrapperIn(home);
     const inner = path.join(home, INNER_WRAPPER);
     // A wrapper set before keeps running after entomatica-claude, which only runs a full path.
     const other = current && !isOurWrapper(current) ? current : '';
@@ -5580,7 +5628,7 @@ class Client {
     const detail = [
       'Every Claude panel conversation in this VS Code profile will start through entomatica-claude:',
       wrapper,
-      'It passes straight through unless a board task is waiting to open in the panel.',
+      'It is a copy of the one this board uses, brought up to date with it. It passes straight through unless a board task is waiting to open in the panel.',
     ];
     if (keep) detail.push('', `The program this setting names now keeps running after it. Its path is saved in ${inner}:`, keep);
     else if (other) detail.push('', `The setting now names ${other}, which was not found as a program, so it would stop running.`);
@@ -5593,6 +5641,7 @@ class Client {
     );
     if (answer !== yes) return false;
     try {
+      keepWrapper(cli, home, this.command);
       if (keep) {
         fs.mkdirSync(home, { recursive: true, mode: 0o700 });
         fs.writeFileSync(inner, keep, { encoding: 'utf8', mode: 0o600 });
@@ -8358,7 +8407,8 @@ function activate(context) {
         if (!o.ok) throw new Error(o.error || 'review command failed');
         return o.stdout;
       }),
-      models: async () => [],
+      models: () => client.reviewModels(),
+      tasks: () => client.reviewable(),
       start: (taskId) => client.runQuiet(['start', String(taskId)]),
     });
     reviewEditor.register(context);
@@ -8393,14 +8443,21 @@ function activate(context) {
       }
       const count = Array.isArray(plan && plan.to_park) ? plan.to_park.length : 0;
       const pick = await vscode.window.showWarningMessage(
-        `Park ${count} active task session(s) and scan orphan worktrees?`,
+        `Park ${count} active ${count === 1 ? 'session' : 'sessions'} and look for leftover worktrees?`,
         { modal: true },
         'Confirm',
       );
       if (pick !== 'Confirm') return undefined;
       const parked = token ? await client.runQuiet(['park', '--confirm', token], 30000) : { ok: true };
       if (!parked.ok) return bell.push({ kind: 'error', title: 'Park and sweep failed', detail: String(parked.error || '') });
-      return bell.push({ kind: 'info', title: 'Park and sweep completed', detail: `${count} session(s) parked; orphan worktrees scanned.` });
+      // Nothing is removed here: the command lists what is left over, and removes it on its own yes.
+      const swept = await client.runQuiet(['sweep', '--json'], 30000);
+      let left;
+      try {
+        left = JSON.parse(swept.ok ? swept.stdout : '').orphan_worktrees.length;
+      } catch { /* the count is not known */ }
+      const folders = left === undefined ? 'The leftover worktrees could not be read.' : left ? `${left} leftover ${left === 1 ? 'worktree' : 'worktrees'}: run  entomatica sweep  to see and remove.` : 'No leftover worktrees.';
+      return bell.push({ kind: 'info', title: 'Sessions parked', detail: `${count} ${count === 1 ? 'session' : 'sessions'} parked. ${folders}` });
     }),
     vscode.commands.registerCommand('entomatica.setupLocalSpeech', () => speechWizard.runLocalSpeechWizard({ vscode, config: { update: (key, value) => client.saveSpeech({ [key]: value }) } })),
     vscode.commands.registerCommand('entomatica.parakeetFiles', async () => {

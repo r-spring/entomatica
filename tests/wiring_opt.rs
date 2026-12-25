@@ -123,6 +123,15 @@ fn show_json_fills_subagents_and_context_budget_without_touching_context() {
     ];
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     std::fs::write(&transcript, &text).unwrap();
+    // The agent's own record, beside the session's, is what puts it in the list.
+    let agents = tmp.path().join("session").join("subagents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(agents.join("agent-a1.meta.json"), json!({"agentType": "Explore", "description": "Inspect parser"}).to_string()).unwrap();
+    std::fs::write(
+        agents.join("agent-a1.jsonl"),
+        format!("{}\n", json!({"type": "user", "timestamp": "2026-12-20T12:00:01Z", "message": {"role": "user", "content": "Inspect parser"}})),
+    )
+    .unwrap();
 
     let context = json!({"kind": "obsidian", "folder": "Vault", "note": "Plan.md"});
     {

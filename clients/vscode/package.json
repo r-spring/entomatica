@@ -2,7 +2,7 @@
   "name": "entomatica",
   "displayName": "Entomatica",
   "description": "All your AI accounts in one workspace. One extension to rule them all, and in the dark theme bind them.",
-  "version": "0.28.4",
+  "version": "0.29.1",
   "publisher": "r-spring",
   "icon": "media/icon.png",
   "license": "GPL-3.0-only",

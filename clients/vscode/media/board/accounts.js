@@ -269,7 +269,7 @@ let signInAge = el("span", { className: "age", hidden: true });
 const signInTabs = el("div", { className: "ac-tabs", ariaLabel: "Show one provider’s sign-ins", attr: { role: "tablist" }, hidden: true });
 const signInList = el("div", { className: "ac-list" });
 const signInAdd = el("select", {
-  ariaLabel: "Add account", title: "Add a sign-in. Its own program’s sign-in opens in a terminal.", data: { focusKey: "ac-add" },
+  ariaLabel: "Add account", title: "Add an account. Its own program’s sign-in opens in a terminal.", data: { focusKey: "ac-add" },
   onchange() {
     const provider = signInAdd.value;
     signInAdd.value = "";

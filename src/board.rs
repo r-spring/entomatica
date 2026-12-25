@@ -355,9 +355,6 @@ pub struct Task {
     // What a held task's delivery waits on, in words.
     #[serde(skip)]
     held_by: Option<String>,
-    // A session an editor's panel is running, or ran.
-    #[serde(skip)]
-    adopted: bool,
     // Whether this attempt's program was started with the hooks that report to the board.
     #[serde(skip)]
     reports: bool,
@@ -616,7 +613,6 @@ const COLUMNS: &str = "id,title,isolated,state,attempt,pid,exit_code,updated,pro
     effort,account,permission,place,parent,session,attention,line,stopped,created,\
     EXISTS(SELECT 1 FROM endpoints e WHERE e.task=tasks.id AND e.attempt=tasks.attempt),\
     EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL),\
-    EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NOT NULL),\
     (SELECT count(*) FROM notes n WHERE n.task=tasks.id AND n.seen=0),\
     began,turned,flag,needs,reports,\
     coalesce((SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='checks.state'),''),\
@@ -815,51 +811,50 @@ fn task(row: &Row) -> rusqlite::Result<Task> {
         created: row.get(20)?,
         held: row.get(21)?,
         ticket: row.get(22)?,
-        adopted: row.get(23)?,
-        unread: row.get(24)?,
-        began: row.get(25)?,
-        turned: row.get(26)?,
-        flag: row.get(27)?,
-        needs: numbers(&row.get::<_, String>(28)?),
+        unread: row.get(23)?,
+        began: row.get(24)?,
+        turned: row.get(25)?,
+        flag: row.get(26)?,
+        needs: numbers(&row.get::<_, String>(27)?),
         ready: true,
-        reports: row.get(29)?,
-        checks: row.get(30)?,
-        has_checks: row.get(31)?,
-        open_todos: row.get(32)?,
-        named: row.get(33)?,
+        reports: row.get(28)?,
+        checks: row.get(29)?,
+        has_checks: row.get(30)?,
+        open_todos: row.get(31)?,
+        named: row.get(32)?,
         deliver: row
-            .get::<_, Option<String>>(34)?
+            .get::<_, Option<String>>(33)?
             .and_then(|n| n.trim().parse::<u32>().ok())
             .filter(|n| *n > 0),
         delivery_due: false,
         delivery_waits: None,
         delivery: row
-            .get::<_, Option<String>>(35)?
+            .get::<_, Option<String>>(34)?
             .and_then(|text| serde_json::from_str(&text).ok()),
         counted: row
-            .get::<_, Option<String>>(36)?
+            .get::<_, Option<String>>(35)?
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default(),
-        turn_over: row.get(37)?,
-        agents_open: row.get(38)?,
+        turn_over: row.get(36)?,
+        agents_open: row.get(37)?,
         schedule: row
-            .get::<_, Option<String>>(39)?
+            .get::<_, Option<String>>(38)?
             .and_then(|text| serde_json::from_str(&text).ok()),
         usage: None,
         delegation: row
-            .get::<_, Option<String>>(40)?
+            .get::<_, Option<String>>(39)?
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .filter(serde_json::Value::is_object),
-        opened_by: row.get::<_, Option<String>>(41)?.and_then(|n| n.trim().parse().ok()),
-        delegated_under: row.get::<_, Option<String>>(42)?.and_then(|n| n.trim().parse().ok()),
-        said: row.get::<_, Option<String>>(45)?.filter(|text| !text.trim().is_empty()),
+        opened_by: row.get::<_, Option<String>>(40)?.and_then(|n| n.trim().parse().ok()),
+        delegated_under: row.get::<_, Option<String>>(41)?.and_then(|n| n.trim().parse().ok()),
+        said: row.get::<_, Option<String>>(44)?.filter(|text| !text.trim().is_empty()),
         background: None,
         hold: row
-            .get::<_, Option<String>>(43)?
+            .get::<_, Option<String>>(42)?
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .filter(serde_json::Value::is_object),
         agents: row
-            .get::<_, Option<String>>(44)?
+            .get::<_, Option<String>>(43)?
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .filter(serde_json::Value::is_object)
             .unwrap_or_else(|| serde_json::json!({})),
@@ -1025,6 +1020,78 @@ fn alive(pid: Option<u32>) -> bool {
         CloseHandle(process);
         running
     }
+}
+
+// Is a session whose owner went without a word over as well? It is once the program it ran has
+// gone. An Antigravity conversation, and one in Codex's or Grok's panel, runs in that app's own
+// server: the number kept is its owner's, and says nothing of the conversation. No number means the
+// owner went before it recorded one. Neither is ever taken as over: only the user can say.
+fn over(provider: &str, place: &str, pid: Option<u32>) -> bool {
+    let elsewhere = provider == "antigravity" || (place == "panel" && provider != "claude");
+    !elsewhere && pid.is_some() && !alive(pid)
+}
+
+// Record the end of a session that is over (`over`) and whose owner did not. Everything is read
+// again here, inside the caller's write, since the owner may have recorded the end meanwhile or a
+// new attempt begun. False, having changed nothing, when there is nothing to record.
+fn settle(tx: &Connection, state: &Path, id: u32) -> Result<bool> {
+    let found: Option<(String, String, Option<u32>, bool, bool)> = tx
+        .query_row(
+            "SELECT provider,place,pid,
+             EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL),
+             EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NOT NULL)
+             FROM tasks WHERE id=?1 AND state IN ('starting','running')",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((provider, place, pid, unopened, adopted)) = found else {
+        return Ok(false);
+    };
+    if unopened || !over(&provider, &place, pid) || try_owner(state, id)?.is_none() {
+        return Ok(false);
+    }
+    // An editor ends a panel conversation by ending the program that ran it, which then cannot say
+    // so. That is seen at once. Any other owner that went without a word may have gone hours ago.
+    let (event, how) = if adopted {
+        ("the editor closed the conversation", "ended: the editor closed its conversation (Review)")
+    } else {
+        lose_runs(tx, id)?;
+        (
+            "its program had ended, and nothing was left to record it",
+            "ended: its program had gone (Review)",
+        )
+    };
+    tx.execute(
+        "UPDATE tasks SET state='review',pid=NULL,attention='',updated=unixepoch() WHERE id=?1",
+        [id],
+    )?;
+    tx.execute("DELETE FROM endpoints WHERE task=?1", [id])?;
+    tx.execute("DELETE FROM facts WHERE task=?1 AND key='background'", [id])?;
+    tx.execute("INSERT INTO events(task,kind,data) VALUES (?1,'exit',?2)", params![id, event])?;
+    tx.execute("UPDATE runs SET ended=unixepoch() WHERE task=?1 AND ended IS NULL", [id])?;
+    delegation::settled(tx, id, how)?;
+    Ok(true)
+}
+
+// Keep a task's open runs as lost. Their end is recorded now, which may be hours after it came, so
+// their usage counts as unknown and not as all that other sessions moved in those hours.
+fn lose_runs(tx: &Connection, id: u32) -> Result<()> {
+    let open: Vec<u32> = {
+        let mut query = tx.prepare("SELECT attempt FROM runs WHERE task=?1 AND ended IS NULL")?;
+        let rows = query.query_map([id], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    if open.is_empty() {
+        return Ok(());
+    }
+    let mut lost: Vec<u32> = fact(tx, id, "runs.lost")?
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    lost.extend(open);
+    lost.sort_unstable();
+    lost.dedup();
+    set_fact(tx, id, "runs.lost", &serde_json::to_string(&lost)?)
 }
 
 fn try_owner(dir: &Path, id: u32) -> Result<Option<File>> {
@@ -1286,7 +1353,7 @@ impl Board {
             && !t.ticket
             && try_owner(&self.state, id)?.is_some()
         {
-            t.state = if t.adopted && t.pid.is_some() && !alive(t.pid) {
+            t.state = if over(&t.provider, &t.place, t.pid) {
                 "review".to_owned()
             } else {
                 "interrupted".to_owned()
@@ -1773,26 +1840,16 @@ fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: boo
                             Some(_) => String::new(),
                         };
                     }
-                    // A crashed owner may have left a live child. Reserve its slot until explicitly
-                    // resolved. A panel task waiting for an editor has no owner yet.
+                    // A crashed owner may have left a live child: the task then shows as
+                    // interrupted and keeps its slot until that program ends or the user resolves
+                    // it. A panel task waiting for an editor has no owner yet.
                     let unowned = if readonly {
                         !t.ticket && is_unowned_readonly(state, t.id)?
                     } else {
                         !t.ticket && try_owner(state, t.id)?.is_some()
                     };
                     if unowned {
-                        // Antigravity's panel conversation runs in Antigravity's own server, and
-                        // a Codex panel conversation in its editor window's Codex server, not in
-                        // the process that owned the task, so one whose owner went without a
-                        // word may still be running there: it is lost, not over.
-                        let elsewhere = t.provider == "antigravity" || (t.provider == "codex" && t.place == "panel");
-                        if t.adopted && !elsewhere && t.pid.is_some() && !alive(t.pid) {
-                            // An editor ends a panel conversation by ending the program that ran
-                            // it, which then cannot say so. Once the provider's own program is
-                            // gone as well, the session is over, not lost. While that program
-                            // still runs, or when the wrapper went before it recorded which
-                            // program it started, the task is shown as interrupted and keeps its
-                            // slot until the user resolves it.
+                        if over(&t.provider, &t.place, t.pid) {
                             occupied -= 1;
                             closed.push(t.id);
                             t.state = "review".to_owned();
@@ -1884,24 +1941,18 @@ fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: boo
         self.release_holds()?;
         let tx = self.db.transaction()?;
         let (snapshot, closed) = Self::snapshot_inner(&self.project, &self.state, &tx, false)?;
-        for id in closed {
-            let ended = tx.execute(
-                "UPDATE tasks SET state='review',pid=NULL,attention='',updated=unixepoch()
-                 WHERE id=?1 AND state IN ('starting','running')",
-                [id],
-            )?;
-            if ended == 1 {
-                tx.execute(
-                    "INSERT INTO events(task,kind,data) VALUES (?1,'exit','the editor closed the conversation')",
-                    [id],
-                )?;
-                tx.execute(
-                    "UPDATE runs SET ended=unixepoch() WHERE task=?1 AND ended IS NULL",
-                    [id],
-                )?;
-                delegation::settled(&tx, id, "ended: the editor closed its conversation (Review)")?;
-            }
+        tx.commit()?;
+        if closed.is_empty() {
+            return Ok(snapshot);
         }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for id in closed {
+            settle(&tx, &self.state, id)?;
+        }
+        // Read again, for what an owner recorded in the meantime.
+        let (snapshot, _) = Self::snapshot_inner(&self.project, &self.state, &tx, false)?;
         tx.commit()?;
         Ok(snapshot)
     }
@@ -1960,24 +2011,8 @@ fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: boo
         tx.execute("DELETE FROM endpoints WHERE task=?1", [id])?;
         tx.execute("DELETE FROM tickets WHERE task=?1", [id])?;
         tx.execute("DELETE FROM facts WHERE task=?1 AND key='background'", [id])?;
-        // A lost session that is resolved ended at the latest now, which may be hours after it
-        // died: its run is kept as lost, so that its usage counts as unknown and not as all that
-        // other sessions moved in those hours.
         if command == "resolve" {
-            let open: Vec<u32> = {
-                let mut query = tx.prepare("SELECT attempt FROM runs WHERE task=?1 AND ended IS NULL")?;
-                let rows = query.query_map([id], |r| r.get(0))?;
-                rows.collect::<rusqlite::Result<_>>()?
-            };
-            if !open.is_empty() {
-                let mut lost: Vec<u32> = fact(&tx, id, "runs.lost")?
-                    .and_then(|text| serde_json::from_str(&text).ok())
-                    .unwrap_or_default();
-                lost.extend(open);
-                lost.sort_unstable();
-                lost.dedup();
-                set_fact(&tx, id, "runs.lost", &serde_json::to_string(&lost)?)?;
-            }
+            lose_runs(&tx, id)?;
         }
         tx.execute(
             "UPDATE runs SET ended=unixepoch() WHERE task=?1 AND ended IS NULL",
@@ -2479,11 +2514,12 @@ fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: boo
 
     /// The direct children of a task, by id, as lanes show them: one query on the tasks that
     /// name it as their parent, never a snapshot of the whole board. A session whose owner has
-    /// gone is shown as interrupted, as the snapshot shows it.
+    /// gone is shown as over or as interrupted, as the snapshot shows it.
     pub fn children(&self, parent: u32) -> Result<Vec<Child>> {
         let mut query = self.db.prepare(
             "SELECT id,parent,title,state,attention,line,
-             EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL)
+             EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL),
+             provider,place,pid
              FROM tasks WHERE parent=?1 ORDER BY id",
         )?;
         let rows = query.query_map([parent], |r| {
@@ -2495,13 +2531,19 @@ fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: boo
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, bool>(6)?,
+                (r.get::<_, String>(7)?, r.get::<_, String>(8)?, r.get::<_, Option<u32>>(9)?),
             ))
         })?;
         let mut kids = Vec::new();
         for row in rows {
-            let (id, parent, title, mut state, attention, line, ticket) = row?;
+            let (id, parent, title, mut state, mut attention, line, ticket, (provider, place, pid)) = row?;
             if matches!(state.as_str(), "starting" | "running") && !ticket && try_owner(&self.state, id)?.is_some() {
-                state = "interrupted".to_owned();
+                if over(&provider, &place, pid) {
+                    state = "review".to_owned();
+                    attention = String::new();
+                } else {
+                    state = "interrupted".to_owned();
+                }
             }
             let group = group(&state, &attention);
             kids.push(Child { id, parent, title, state, group, line });
@@ -3568,8 +3610,9 @@ impl Board {
     }
 
     /// Adopt a panel conversation that is resuming a task's known session when no active ticket
-    /// matched (for example after a ticket expired while the panel showed history, or when the
-    /// user resumed the conversation directly from the panel). Never steals a live session.
+    /// matched (for example after a ticket expired while the panel showed history, when the user
+    /// resumed the conversation directly from the panel, or when an editor that was ended opens
+    /// its tabs again, before anyone read the board). Never steals a live session.
     pub fn adopt_resumed(&mut self, provider: &str, session: &str) -> Result<Option<Claim>> {
         let session = session.trim();
         if session.is_empty() {
@@ -3578,8 +3621,18 @@ impl Board {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // First, so that a late resume adopts cleanly.
+        // First, so that a late resume adopts cleanly, and so does one of a session that was ended
+        // with its editor and is still stored as running.
         return_unopened(&tx)?;
+        let left: Vec<u32> = {
+            let mut query =
+                tx.prepare("SELECT id FROM tasks WHERE provider=?1 AND session=?2 AND state IN ('starting','running')")?;
+            let rows = query.query_map(params![provider, session], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for id in left {
+            settle(&tx, &self.state, id)?;
+        }
         let found: Option<(u32, bool, u32, Option<u32>)> = tx
             .query_row(
                 "SELECT id, isolated, attempt+1,
@@ -3603,7 +3656,11 @@ impl Board {
             params![attempt, id],
         )?;
         tx.execute("DELETE FROM endpoints WHERE task=?1", [id])?;
-        tx.execute("DELETE FROM tickets WHERE task=?1", [id])?;
+        // Opened by an editor's panel, as a claimed ticket says of any other. Its key opens nothing.
+        tx.execute(
+            "INSERT OR REPLACE INTO tickets(task,attempt,key,claimed) VALUES (?1,?2,'',unixepoch())",
+            params![id, attempt],
+        )?;
         tx.execute("DELETE FROM facts WHERE task=?1 AND key IN ('limit','background')", [id])?;
         unschedule(&tx, id, "started")?;
         tx.execute(

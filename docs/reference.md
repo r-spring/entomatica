@@ -37,7 +37,7 @@ This compiles a release build and copies four programs into Cargo's own folder, 
 npm run install-local
 ```
 
-Click the four-petal Entomatica button in the activity bar. The [extension guide](vscode.md) covers the rest.
+Click the Entomatica button (two stacked diamonds) in the activity bar. The [extension guide](vscode.md) covers the rest.
 
 ## Clients
 
@@ -91,7 +91,7 @@ entomatica start next
 
 ### In an editor's panel
 
-Claude Code's extension can start its panel conversations through a program you name in its `claudeCode.claudeProcessWrapper` setting. Set it to the full path of `entomatica-claude` and a `panel` task is adopted by the next Claude panel conversation opened in that project: it runs in the task's folder, on the task's account, with the task's prompt, and reports to the board. Every other panel conversation passes straight through. The sidebar's **Connect Claude's Panel** command, or the switch **Claude's panel** in its Settings, writes the setting after asking, and keeps an earlier wrapper running behind it. **Disconnect Claude's Panel** puts the setting back.
+Claude Code's extension can start its panel conversations through a program you name in its `claudeCode.claudeProcessWrapper` setting. Set it to the full path of `entomatica-claude` and a `panel` task is adopted by the next Claude panel conversation opened in that project: it runs in the task's folder, on the task's account, with the task's prompt, and reports to the board. Every other panel conversation passes straight through. The sidebar's **Connect Claude's Panel** command, or the switch **Claude's panel** in its Settings, writes the setting after asking, and keeps an earlier wrapper running behind it. It names a copy, kept with a copy of the command in `~/.entomatica/bin`, which the sidebar brings up to date after an update. **Disconnect Claude's Panel** puts the setting back.
 
 A panel start needs a one-time key that the command keeps in your own folder, outside the project. A board file that arrives with a repository cannot make a panel conversation run anything.
 
@@ -224,7 +224,7 @@ The guard reads the words of a command: a `cd` or `pushd` before it, `-C`, `--wo
 - `add` says so when the new task looks like one that is still open: the same name for a piece of work, the same file, or most of the same words in the title. A name is `F205`, one of `BUG-12`, `FR-9`, `GAP-3`, `M-2` and `ISSUE-7` in any case, any other capitals with a number such as `PROJ-12`, or a hyphened name between backticks. The name of a standard or a model (`UTF-8`, `SHA-256`, `GPT-6`) is not one. It is a note on the error stream, and the task is added all the same.
 - `run ID -- PROGRAM` and `start ID -- PROGRAM` run a program you name, whatever the task stores. Use Git projects and programs you trust. A worktree separates changes. It is not a sandbox.
 - `list --json` is the snapshot for a client, `events` the record of what happened, and `limit N` the capacity. Reducing capacity leaves existing work running. `done` never merges, deletes or publishes anything.
-- An interrupted owner keeps its slot reserved. Check the terminal and the process before using `resolve ID` to confirm it has stopped. This moves the task to Review. `requeue ID` allows another explicit start.
+- A session whose owner went without a word (a crash, or an editor or a PC that was shut down) moves to Review by itself once its program has gone as well. It shows as interrupted, and keeps its slot, only when the board cannot tell: its program still runs, or the owner went before it recorded one, or the conversation runs in another app's own server (Antigravity, and Codex's and Grok's panels). Check there before using `resolve ID` to confirm it has stopped. This moves the task to Review. `requeue ID` allows another explicit start.
 - A board you did not create on this computer (one that came with a repository, or from the first release) lists and shows its tasks, and starts nothing from what it stores until you run `entomatica trust` there.
 
 ## Handoffs, and carrying a task on

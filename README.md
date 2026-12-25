@@ -44,7 +44,7 @@ If you feel the same way, start using it. It works with the big four providers p
 ## Works out of the box
 
 1. Install **Entomatica** from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=r-spring.entomatica) or [Open VSX](https://open-vsx.org/extension/r-spring/entomatica).
-2. Click the four-petal button in the activity bar, then **Create board**.
+2. Click the Entomatica button (two stacked diamonds) in the activity bar, then **Create board**.
 3. Choose **New task**, pick an agent, and go.
 
 The engine comes inside the extension on 64-bit Windows and Linux (x64). You bring the agents you already use, installed and signed in. On anything else, [build the command from source](docs/reference.md#build-and-install) first. Want only the command, for a terminal? The wiki has [every way to install it](https://entomati.ca/wiki/install.html).

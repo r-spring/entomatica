@@ -192,9 +192,10 @@ function rowOf(rows, note) {
 /**
  * @param {{ vscode: any, cli: (args: string[]) => Promise<string>,
  *   models?: () => Promise<Array<{ label: string, description?: string, provider?: string, model?: string, account?: string, effort?: string }>>,
+ *   tasks?: () => Array<{ id: number, title: string, state?: string }>,
  *   start?: (id: number) => Promise<unknown> }} deps
  */
-function createReviewEditor({ vscode, cli, models, start }) {
+function createReviewEditor({ vscode, cli, models, tasks, start }) {
   const reviews = new Map(); // document uri -> { id, title, summary, rows, ranges, uri, threads, notes, busy }
   const commentMeta = new WeakMap(); // Comment or CommentThread -> { review, noteId }
   const disposables = [];
@@ -243,7 +244,21 @@ function createReviewEditor({ vscode, cli, models, start }) {
     }
   }
 
+  // Run from the command palette, a command names no task: the person picks one.
+  async function pickTask(placeHolder) {
+    const offered = tasks ? tasks() : [];
+    if (!offered.length) throw new Error('No task with a worktree of its own has run yet, so there is no diff to review.');
+    const picked = await vscode.window.showQuickPick(
+      offered.map((t) => ({ label: `#${t.id} ${t.title}`, description: t.state, id: t.id, title: t.title })), { title: 'Which task?', placeHolder });
+    return picked;
+  }
+
   async function open(id, title) {
+    if (id === undefined) {
+      const picked = await pickTask('Its diff opens as a read-only document.');
+      if (!picked) return undefined;
+      ({ id, title } = picked);
+    }
     const summary = await json(['review', 'diff', String(id), '--json']);
     const { text } = reviewText(summary);
     const rows = text.split(/\r?\n/);
@@ -372,9 +387,14 @@ function createReviewEditor({ vscode, cli, models, start }) {
   }
 
   async function diffWith(id, title) {
-    if (id === undefined) { const { review } = active(); id = review.id; title = review.title; }
+    if (id === undefined) {
+      const editor = vscode.window.activeTextEditor;
+      const from = (editor && reviews.get(editor.document.uri.toString())) || (await pickTask('Another model reviews its diff.'));
+      if (!from) return undefined;
+      ({ id, title } = from);
+    }
     const choices = models ? await models() : [];
-    if (!choices.length) throw new Error('No model is available to review with.');
+    if (!choices.length) throw new Error('No model is listed yet. Pick an agent in New task, which lists its models, then try again.');
     const pick = await vscode.window.showQuickPick(choices, {
       title: 'Review diff with\u2026',
       placeHolder: 'The review runs as its own read-only task, and starts only when you start it.',

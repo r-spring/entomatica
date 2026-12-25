@@ -45,13 +45,15 @@ pub fn show(board: &Snapshot) -> Result<()> {
     let mut out = io::stdout().lock();
     let count = |state: &str| board.tasks.iter().filter(|t| t.state == state).count();
     let asking = board.tasks.iter().filter(|t| label(t) == "needs you").count();
+    // A session that is open with its turn ended waits for a look as much as one that has closed.
+    let review = board.tasks.iter().filter(|t| matches!(label(t), "review" | "turn ended")).count();
     write!(
         out,
         "Entomatica   {}/{} slots occupied   {} queued   {} to review",
         board.occupied,
         board.limit,
         count("queued"),
-        count("review")
+        review
     )?;
     if asking > 0 {
         write!(out, "   {asking} need you")?;

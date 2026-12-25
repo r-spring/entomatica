@@ -215,7 +215,7 @@ const pruneWorktreeOnFinish = () => boardPref("prune-worktree-on-finish", true) 
 const FINISH_PUSH = [["push", "Finish pushes"], ["local", "Finish pushes nothing"], ["ask", "Finish asks whether to push"]];
 const finishPush = () => { const kept = boardPref("finish-push", "push"); return FINISH_PUSH.some(([value]) => value === kept) ? kept : "push"; };
 function finishControls() {
-  const push = choose("Finish in Review", FINISH_PUSH, "What Finish does about the remote for a card in Review. Outside Review it always asks.");
+  const push = choose("Finish in Review and Needs you", FINISH_PUSH, "What Finish does about the remote for a card in Review or Needs you. On any other card it always asks.");
   push.value = finishPush();
   push.onchange = () => { saveBoardPref("finish-push", push.value); render(); };
   const box = el("input", { type: "checkbox", checked: pruneWorktreeOnFinish(), onchange: () => saveBoardPref("prune-worktree-on-finish", box.checked) });

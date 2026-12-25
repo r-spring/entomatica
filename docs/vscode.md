@@ -5,7 +5,7 @@ A board for the standalone `entomatica` command, in the sidebar or an editor tab
 ## Using it
 
 1. Install the extension. On 64-bit Windows and Linux (x64) it brings its own `entomatica` command. On other systems, install the command first: see the [command reference](reference.md#build-and-install).
-2. Click the four-petal Entomatica button in the activity bar.
+2. Click the Entomatica button (two stacked diamonds) in the activity bar.
 3. In a folder with no board, choose **Create board**. This makes a private `.entomatica` folder there.
 4. Choose **New task**. Write what it should do, choose an agent, its model, effort and permissions, where it opens and which sign-in it uses, and choose **Add task**, which adds it and starts it where it opens. It stays queued while every slot is in use or while it waits for another task. **Queue task** adds it without starting it. The next New task form, in every view and window of the board, starts on the same agent and switches, and each agent keeps the sign-in, model, effort, permissions and place its own last task used. An agent with no task yet starts on its most permissive permission. **What new tasks start on**, in Controls, fixes any of these for one agent. A form you have changed or written in and not sent keeps your choices.
 5. Choose **Start** on a queued task.
@@ -26,7 +26,7 @@ The rest is under the card's **More** button: Message, Add subtask, Rename, Edit
 
 With the `entomatica` command 0.14.0 or later:
 
-- **Stop** is on every running task's card and in its menu, wherever it runs: in a terminal, held, in Claude's panel or in Antigravity's panel. It asks first, in words for where it runs: its program and what it started are ended within a few seconds, the task moves to Review, and nothing is committed or merged; for Claude's panel, the panel then shows the conversation as ended. What the command answers is shown. A session started by an earlier version of the command cannot take a stop from the board: stop it in its own terminal (**Show terminal** brings it forward). One whose owner has gone offers **Confirm it stopped…**. With an older command, Stop is offered only for a held session and a task in Antigravity's panel.
+- **Stop** is on every running task's card and in its menu, wherever it runs: in a terminal, held, in Claude's panel or in Antigravity's panel. It asks first, in words for where it runs: its program and what it started are ended within a few seconds, the task moves to Review, and nothing is committed or merged; for Claude's panel, the panel then shows the conversation as ended. What the command answers is shown. A session started by an earlier version of the command cannot take a stop from the board: stop it in its own terminal (**Show terminal** brings it forward). One whose owner has gone moves to Review by itself once its program has gone too, and offers **Confirm it stopped…** only when the board cannot tell. With an older command, Stop is offered only for a held session and a task in Antigravity's panel.
 - **Rename…** is offered while a task runs too. A Claude conversation keeps the name it was started with; only a new conversation takes the new title.
 - **Mark done…**, in the menu of a queued or failed task, asks first. For a worktree task its folder and branch stay as they are: **Finish…** brings their work into the project, and **Delete…** can remove them.
 
@@ -198,7 +198,7 @@ A board made by an older command, or copied from elsewhere, shows a notice until
 
 ## Claude's panel
 
-A panel task needs the Claude Code extension and its panel connected: the switch **Claude's panel** in Settings, or **Entomatica: Connect Claude's Panel**. After you agree, it sets `claudeCode.claudeProcessWrapper` in this profile's user settings to `entomatica-claude`, installed beside `entomatica`. Every panel conversation then starts through it, and it passes straight through unless a board task is waiting. A wrapper you had set before keeps running after it: its path is saved in `claude-inner-wrapper` in the Entomatica home folder (`ENTOMATICA_HOME`, or `~/.entomatica`). Turning the switch off, or **Entomatica: Disconnect Claude's Panel**, puts the setting back.
+A panel task needs the Claude Code extension and its panel connected: the switch **Claude's panel** in Settings, or **Entomatica: Connect Claude's Panel**. After you agree, it sets `claudeCode.claudeProcessWrapper` in this profile's user settings to a copy of `entomatica-claude`, kept with a copy of `entomatica` in `bin` in the Entomatica home folder. Every panel conversation then starts through it, and it passes straight through unless a board task is waiting. After an update of Entomatica, the next window with a board brings both copies up to date. If the setting still names an `entomatica-claude` somewhere else, that window moves it to the copy and says so. A conversation already open keeps the older command until it is stopped and resumed. A wrapper you had set before keeps running after it: its path is saved in `claude-inner-wrapper` in the Entomatica home folder (`ENTOMATICA_HOME`, or `~/.entomatica`). Turning the switch off, or **Entomatica: Disconnect Claude's Panel**, puts the setting back.
 
 ## Antigravity's panel
 

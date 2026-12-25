@@ -64,11 +64,21 @@ fn main() {
         ("background", background),
         ("consoles", consoles),
     ];
+    // One that fails does not hide what the ones after it would say.
+    let mut failed = Vec::new();
     for (name, check) in checks {
         if wanted.is_empty() || wanted.iter().any(|w| w == name) {
-            check();
-            println!("ok {name}");
+            if std::panic::catch_unwind(check).is_ok() {
+                println!("ok {name}");
+            } else {
+                println!("FAILED {name}");
+                failed.push(name);
+            }
         }
+    }
+    if !failed.is_empty() {
+        eprintln!("failed: {}", failed.join(", "));
+        std::process::exit(1);
     }
 }
 
@@ -1001,6 +1011,8 @@ fn migration() {
          INSERT INTO tasks(title,isolated,state,attempt,pid) VALUES ('Old three',0,'running',1,4242);",
     )
     .unwrap();
+    // The program it names still runs, so only the user can say that the session is over.
+    old.execute("UPDATE tasks SET pid=?1 WHERE id=3", [std::process::id()]).unwrap();
 
     let board: Value = serde_json::from_str(&bench.ok(&["list", "--json"])).unwrap();
     assert_eq!(board["version"], 1, "The first sidebar reads only version 1");
@@ -1460,7 +1472,9 @@ fn reports() {
         "Claude stopped at the weekly limit: resets Dec 3, 8pm (America/Vancouver)"
     );
     // A turn that stopped for another reason is not called a limit.
-    said("UserPromptSubmit", json!({ "prompt": "Again" }));
+    // The line that names the handoff doc a prompt came from is for the command, not for the card.
+    said("UserPromptSubmit", json!({ "prompt": "<!-- handoff: docs/handoffs/a.md -->\nAgain" }));
+    assert_eq!(bench.task(1)["line"], "Again");
     said(
         "StopFailure",
         json!({ "error": "authentication_failed", "last_assistant_message": "Please run /login" }),
@@ -2415,7 +2429,7 @@ fn handoffs() {
     let text = fresh["prompt"].as_str().unwrap();
     assert!(text.starts_with("Continuation from this task."), "{text}");
     assert!(text.contains("Latest assistant reply:\nIt is already written."), "{text}");
-    assert!(text.contains("continues here in a fresh session on the same account"), "{text}");
+    assert!(text.contains("continues here in a fresh session."), "{text}");
 
     // Asked again while it is queued, now for another sign-in, and by default from the doc its
     // own session wrote. A further change keeps it a switch: the last session's sign-in is
@@ -2587,7 +2601,8 @@ fn panel() {
         .unwrap();
     bench.started("claude");
     until("the panel task to run", || bench.task(2)["state"] == "running");
-    bench.hook(2, 2, json!({ "hook_event_name": "SessionStart", "source": "startup", "session_id": "never-saved" }));
+    // Its third attempt: the first was taken back and the second went back by itself.
+    bench.hook(2, 3, json!({ "hook_event_name": "SessionStart", "source": "startup", "session_id": "never-saved" }));
     open.kill().unwrap();
     open.wait().unwrap();
     until("the closed conversation to settle", || {

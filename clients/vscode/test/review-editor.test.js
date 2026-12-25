@@ -23,7 +23,7 @@ function summary(extra = {}) {
   return { from: 'a'.repeat(40), head: HEAD, label: 'First review \u00b7 full branch', patch: PATCH, clean: true, truncated: false, local: [], local_patch: '', notes: [], ...extra };
 }
 
-function harness({ diff = summary(), respond = () => undefined, models = [], onCli } = {}) {
+function harness({ diff = summary(), respond = () => undefined, models = [], tasks, onCli } = {}) {
   const calls = { cli: [], threads: [], clipboard: [], prompts: [], started: [], errors: [], changed: [] };
   let notes = [];
   let currentDiff = diff;
@@ -99,7 +99,7 @@ function harness({ diff = summary(), respond = () => undefined, models = [], onC
     if (verb === 'task') return JSON.stringify({ id: 9 });
     throw new Error('unexpected ' + args.join(' '));
   };
-  const editor = re.createReviewEditor({ vscode, cli, models: async () => models, start: async (id) => { calls.started.push(id); } });
+  const editor = re.createReviewEditor({ vscode, cli, models: async () => models, tasks: tasks && (() => tasks), start: async (id) => { calls.started.push(id); } });
   const select = (from, to = from) => { vscode.window.activeTextEditor.selection = new Range(from, 0, to, 0); };
   const setDiff = (next) => { currentDiff = next; };
   const closeDocument = (doc) => closeDoc(doc);
@@ -206,6 +206,23 @@ test('Review diff with adds a read-only task after confirmation and never starts
 
   const none = harness();
   await assert.rejects(none.editor.diffWith(1, 'Edit a'), /No model/);
+});
+
+test('From the command palette, which names no task, the person picks the task to review', async () => {
+  const model = { label: 'Model X', provider: 'claude', model: 'model-x' };
+  const h = harness({
+    models: [model],
+    tasks: [{ id: 4, title: 'Fix the nav', state: 'review' }],
+    respond: (kind, title, items) => (kind === 'pick' ? (title === 'Which task?' ? items[0] : model) : kind === 'info' && items && items.modal ? 'Add review task' : undefined),
+  });
+  await h.editor.diffWith();
+  assert.deepEqual(h.calls.cli.at(-1), ['review', 'task', '4', '--provider', 'claude', '--model', 'model-x', '--json']);
+  assert.equal((await h.editor.open()).title, 'Fix the nav');
+  assert.deepEqual(h.calls.cli.at(-1), ['review', 'diff', '4', '--json']);
+  // With its document in front, that task is the one meant.
+  await h.editor.diffWith();
+  assert.equal(h.calls.cli.at(-1)[2], '4');
+  await assert.rejects(harness({ tasks: [] }).editor.open(), /no diff to review/);
 });
 
 test('PATCH_CAP wording, CRLF localStart, C-quoted diffPath, reopen change event and commenting ranges', async () => {
