@@ -152,12 +152,16 @@ struct Owner<'a> {
     seen: bool,
     turn: Option<String>,
     busy: bool,
+    /// A turn has run in the thread, whoever asked for it, so Codex keeps the conversation.
+    spoken: bool,
     questions: HashSet<String>,
     reply: String,
     /// The working state of the next turn was recorded with its prompt.
     announced: bool,
     /// A line from the card on its way, by the id of its request.
     sending: Option<(String, String)>,
+    /// A turn asked for that Codex has not answered yet, by the id of its request, and since when.
+    starting: Option<(String, Instant)>,
     interrupting: Option<Instant>,
     looked: Option<Instant>,
     /// The turn that ended last, so that a late answer does not start it again.
@@ -166,7 +170,34 @@ struct Owner<'a> {
     goal: Option<relay::GoalState>,
 }
 
-impl Owner<'_> {
+impl<'a> Owner<'a> {
+    fn new(db: &'a mut Board, claim: &'a Claim, to: wire::Pipe, heard: Receiver<Heard>) -> Self {
+        Owner {
+            db,
+            claim,
+            to,
+            heard,
+            next: 0,
+            asked: HashMap::new(),
+            answers: HashMap::new(),
+            ready: false,
+            thread: String::new(),
+            seen: false,
+            turn: None,
+            busy: false,
+            spoken: false,
+            questions: HashSet::new(),
+            reply: String::new(),
+            announced: false,
+            sending: None,
+            starting: None,
+            interrupting: None,
+            looked: None,
+            done: None,
+            goal: None,
+        }
+    }
+
     fn step_line(&mut self, text: &str) {
         let _ = self.db.stepped(self.claim.id, self.claim.attempt, &Step { text: text.to_owned(), fold: None });
     }
@@ -326,6 +357,9 @@ impl Owner<'_> {
             self.answers.insert(id.clone(), Err("the relay has gone".to_owned()));
         } else {
             self.asked.insert(id.clone(), what);
+            if method == "turn/start" {
+                self.starting = Some((id.clone(), Instant::now()));
+            }
         }
         id
     }
@@ -364,7 +398,12 @@ impl Owner<'_> {
             self.interrupting = Some(Instant::now());
             return None;
         }
-        let why = if self.busy {
+        // A turn asked for is about to run. The next look interrupts it, once Codex has named it.
+        let starting = self.starting.as_ref().map(|(_, at)| at.elapsed());
+        if starting.is_some_and(|since| since < ANSWERED) {
+            return None;
+        }
+        let why = if self.busy || starting.is_some() {
             "you asked with entomatica stop. Codex had not said which turn runs, so none could be interrupted: stop it in Codex's panel"
         } else {
             "you asked with entomatica stop. No turn was running, so nothing was interrupted"
@@ -381,7 +420,7 @@ impl Owner<'_> {
         } else {
             ("Codex's server in the editor window went away", "gone")
         };
-        if self.busy || !self.questions.is_empty() || self.sending.is_some() {
+        if self.busy || !self.questions.is_empty() || self.starting.is_some() {
             let why = format!("{who} in the middle of a turn, so that turn was cut off");
             self.step_line(&format!("Interrupted: {why}"));
             End::Interrupted(why, how)
@@ -549,6 +588,7 @@ impl Owner<'_> {
             ("turn/started", None) => {
                 self.turn = params["turn"]["id"].as_str().map(str::to_owned);
                 self.busy = true;
+                self.spoken = true;
                 self.reply.clear();
                 if !std::mem::take(&mut self.announced) {
                     self.working();
@@ -666,6 +706,9 @@ impl Owner<'_> {
         let Some(what) = self.asked.remove(id) else {
             return None;
         };
+        if self.starting.as_ref().is_some_and(|(turn, _)| turn == id) {
+            self.starting = None;
+        }
         match what {
             "send" => {
                 let Some((sent, text)) = self.sending.take() else { return None };
@@ -868,32 +911,20 @@ pub fn run(db: &mut Board, id: u32, window: Option<u32>) -> Result<u8> {
         }
         let _ = to_owner.send(Heard::Relay(None));
     });
+    say(&own(db, claim, &opening, send, heard)?);
+    Ok(0)
+}
+
+// Own the attempt until it ends, and record how. Returns the last line the window is told.
+fn own(db: &mut Board, claim: Claim, opening: &Opening, to: wire::Pipe, heard: Receiver<Heard>) -> Result<Value> {
+    let id = claim.id;
     let fresh = opening.task.session.is_empty();
     let mut sent = false;
     let end = {
-        let mut owner = Owner {
-        db: &mut *db,
-        claim: &claim,
-        to: send,
-        heard,
-        next: 0,
-        asked: HashMap::new(),
-        answers: HashMap::new(),
-        ready: false,
-        thread: String::new(),
-        seen: false,
-        turn: None,
-        busy: false,
-        questions: HashSet::new(),
-        reply: String::new(),
-        announced: false,
-        sending: None,
-        interrupting: None,
-        looked: None,
-        done: None,
-        goal: None,
-        };
-        begin(&mut owner, &opening, &mut sent).unwrap_or_else(|end| end)
+        let mut owner = Owner::new(db, &claim, to, heard);
+        let end = begin(&mut owner, opening, &mut sent).unwrap_or_else(|end| end);
+        sent |= owner.spoken;
+        end
     };
     let (code, how, why, said) = match &end {
         End::Stopped(why, how) => (None, *how, why.clone(), format!("stopped: {why}")),
@@ -907,7 +938,7 @@ pub fn run(db: &mut Board, id: u32, window: Option<u32>) -> Result<u8> {
     }
     let state = if code == Some(0) || stopped { "review" } else { "failed" };
     db.ended(&claim, code, Some(&said))?;
-    // A thread made for this attempt that was never given its prompt is not carried on.
+    // A thread made for this attempt that was never given a prompt is not carried on.
     if fresh && !sent {
         let thread = db.task(id)?.session;
         if !thread.is_empty() {
@@ -915,8 +946,7 @@ pub fn run(db: &mut Board, id: u32, window: Option<u32>) -> Result<u8> {
         }
     }
     drop(claim);
-    say(&json!({ "ended": { "state": state, "how": how, "why": why } }));
-    Ok(0)
+    Ok(json!({ "ended": { "state": state, "how": how, "why": why } }))
 }
 
 // The start, in its order, then the conversation until it ends. A turn nobody can see is never
@@ -1021,5 +1051,161 @@ fn begin(owner: &mut Owner, opening: &Opening, sent: &mut bool) -> std::result::
         if let Some(end) = owner.step(EVERY) {
             return Ok(end);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::Fields;
+    use interprocess::local_socket::{prelude::*, GenericNamespaced, Stream};
+    use std::io::BufRead;
+    use std::sync::mpsc::Sender;
+
+    const WAIT: Duration = Duration::from_secs(20);
+
+    // The relay's end of the pipe and the window, both played by the test.
+    struct Far {
+        asked: Receiver<Value>,
+        tell: Sender<Heard>,
+    }
+
+    impl Far {
+        // The next request the owner made of the server.
+        fn next(&self, method: &str) -> Value {
+            let asked = self.asked.recv_timeout(WAIT).unwrap_or_else(|_| panic!("the owner never asked for {method}"));
+            assert_eq!(asked["method"], method, "{asked}");
+            asked
+        }
+
+        fn relay(&self, message: Value) {
+            let _ = self.tell.send(Heard::Relay(Some(message)));
+        }
+
+        fn server(&self, message: Value) {
+            self.relay(json!({ "server": message }));
+        }
+
+        fn answer(&self, to: &Value, result: Value) {
+            self.server(json!({ "id": to["id"], "result": result }));
+        }
+
+        // The start of a new conversation, up to where the panel has it open.
+        fn begin(&self) {
+            self.relay(json!({ "relay": { "ready": true } }));
+            self.answer(&self.next("thread/start"), json!({ "thread": { "id": "thread-1" } }));
+            self.relay(json!({ "extension": { "method": "thread/resume", "thread": "thread-1" } }));
+        }
+
+        fn turn(&self, method: &str, id: &str, status: &str) {
+            self.server(json!({ "method": method, "params": { "threadId": "thread-1", "turn": { "id": id, "status": status, "items": [] } } }));
+        }
+    }
+
+    // A board of its own with one Codex panel task that has just been taken for an attempt.
+    fn attempt(prompt: &str, check: impl FnOnce(&mut Board, Claim, Opening, wire::Pipe, Far, Receiver<Heard>)) {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let project = root.join("repo");
+        std::fs::create_dir_all(&project).unwrap();
+        let before = std::env::var_os("ENTOMATICA_HOME");
+        std::env::set_var("ENTOMATICA_HOME", root.join("home"));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Board::init(&project, 2).unwrap();
+            let mut db = Board::open(&project).unwrap();
+            let text = |value: &str| Some(value.to_owned());
+            let fields = Fields { provider: text("codex"), place: text("panel"), prompt: text(prompt), ..Fields::default() };
+            let id = db.add(Some("Shed"), false, false, &fields).unwrap();
+            let claim = db.claim(Some(id)).unwrap();
+            db.listens(&claim, "codex").unwrap();
+            let task = db.task(id).unwrap();
+            let prompt = db.prompt_once(id, claim.attempt).unwrap();
+            let opening = Opening { task, folder: forward(&project), model: String::new(), prompt };
+            let endpoint = wire::endpoint().unwrap();
+            let listener = wire::listen(&endpoint).unwrap();
+            let near = Stream::connect(endpoint.name.as_str().to_ns_name::<GenericNamespaced>().unwrap()).unwrap();
+            let far = wire::Link::new(listener.accept().unwrap());
+            let (note, asked) = mpsc::channel();
+            thread::spawn(move || {
+                for line in far.recv.lines().map_while(std::result::Result::ok) {
+                    if note.send(serde_json::from_str(&line).unwrap()).is_err() {
+                        break;
+                    }
+                }
+            });
+            let (tell, heard) = mpsc::channel();
+            check(&mut db, claim, opening, wire::Link::new(near).send, Far { asked, tell }, heard);
+        }));
+        match before {
+            Some(home) => std::env::set_var("ENTOMATICA_HOME", home),
+            None => std::env::remove_var("ENTOMATICA_HOME"),
+        }
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    // Own an attempt to its end while `play` plays the relay and the window. Returns the last line
+    // and the conversation the task keeps.
+    fn owned(prompt: &str, play: impl FnOnce(Far) + Send + 'static) -> (Value, String) {
+        let mut kept = (Value::Null, String::new());
+        attempt(prompt, |db, claim, opening, to, far, heard| {
+            let id = claim.id;
+            let playing = thread::spawn(move || play(far));
+            let ended = own(db, claim, &opening, to, heard).unwrap();
+            playing.join().unwrap();
+            kept = (ended["ended"].clone(), db.task(id).unwrap().session);
+        });
+        kept
+    }
+
+    #[test]
+    fn a_conversation_the_person_typed_in_stays_the_tasks_own() {
+        // Opened with no prompt of its own: the person types the first message in the panel.
+        let (ended, session) = owned("", |far| {
+            far.begin();
+            far.turn("turn/started", "turn-1", "inProgress");
+            far.turn("turn/completed", "turn-1", "completed");
+            let _ = far.tell.send(Heard::Window(None));
+        });
+        assert_eq!(ended["state"], "review", "{ended}");
+        assert_eq!(session, "thread-1");
+        // One nobody said anything in was never kept by Codex, and cannot be carried on.
+        let (ended, session) = owned("", |far| {
+            far.begin();
+            let _ = far.tell.send(Heard::Window(None));
+        });
+        assert_eq!(ended["state"], "review", "{ended}");
+        assert_eq!(session, "");
+    }
+
+    #[test]
+    fn a_window_that_goes_as_the_prompt_is_sent_cuts_the_turn_off() {
+        let (ended, _) = owned("Build it", |far| {
+            far.begin();
+            far.next("turn/start");
+            let _ = far.tell.send(Heard::Window(None));
+        });
+        assert_eq!((&ended["state"], &ended["how"]), (&json!("failed"), &json!("went")), "{ended}");
+    }
+
+    #[test]
+    fn a_stop_that_meets_a_turn_on_its_way_interrupts_it() {
+        attempt("", |db, claim, _, to, far, heard| {
+            let mut owner = Owner { thread: "thread-1".to_owned(), seen: true, ..Owner::new(db, &claim, to, heard) };
+            assert!(owner.window(r#"{"send":"Paint it"}"#).is_none());
+            let sent = far.next("turn/start");
+            // Codex has not said yet which turn this is.
+            if let Some(End::Stopped(why, _)) = owner.stop() {
+                panic!("the turn runs on after a stop that said: {why}");
+            }
+            owner.relayed(json!({ "server": { "id": sent["id"], "result": { "turn": { "id": "turn-1" } } } }));
+            assert!(owner.stop().is_none());
+            assert_eq!(far.next("turn/interrupt")["params"], json!({ "threadId": "thread-1", "turnId": "turn-1" }));
+            let end = owner.relayed(json!({ "server": { "method": "turn/completed", "params": {
+                "threadId": "thread-1", "turn": { "id": "turn-1", "status": "interrupted", "items": [] } } } }));
+            assert!(matches!(end, Some(End::Stopped(_, "stopped"))));
+        });
     }
 }
