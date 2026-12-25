@@ -10,7 +10,7 @@ repository = "https://github.com/r-spring/entomatica"
 readme = "README.md"
 keywords = ["agents", "claude", "codex", "kanban", "tui"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["/src/**/*.rs", "/docs/handoff-guide.md", "/README.md", "/LICENSE"]
+include = ["/src/**/*.rs", "/clients/vscode/media/board/parts.json", "/docs/handoff-guide.md", "/README.md", "/LICENSE"]
 
 [workspace]
 members = [

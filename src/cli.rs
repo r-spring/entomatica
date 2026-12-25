@@ -2,7 +2,7 @@ use crate::board::{Board, Fields};
 use crate::provider::{Shown, PERMISSIONS, PROVIDERS};
 use crate::session::Program;
 use crate::{
-    attach, deliver, faults, fence, finish, follow, handoff, helper, hold, home, hooks, limits, models, program,
+    attach, deliver, faults, fence, finish, follow, handoff, helper, hold, home, hooks, limits, look as parts, models, program,
     prompts, provider, recall, refine, session, usage, view,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -343,8 +343,11 @@ Clients
                                accounts, what each sign-in's program last said (usage), and the
                                screens a client asks for on its input
   look [--set-file F | --reset]
-                               The look every board and client shares, one JSON object. The command
-                               keeps it and never reads inside it
+                               The look every board and client shares, one JSON object
+  look parts [--json]          Every part of the board that can be shown, hidden or set: each button,
+                               mark, section, color and size, with how it is set now
+  look get ID | set ID VALUE [ID VALUE ...] | unset ID ...
+                               Read one part, set some, or put some back to their defaults
   pref [KEY [--value V | --value-file F | --clear]]
                                A client's small settings for this board. Names start with ui.
 
@@ -1445,16 +1448,69 @@ fn listed(args: &[OsString]) -> Result<u8> {
     Ok(0)
 }
 
+// A part that decides what the user sees of the sessions at work is the user's to hide.
+fn look_allowed(parts: &[&str]) -> Result<()> {
+    match parts.is_empty() {
+        true => Ok(()),
+        false => user_only(&format!("sets {}", parts.join(", "))),
+    }
+}
+
+// The parts of the board, one at a time.
+fn look_parts(verb: &str, args: &[OsString]) -> Result<u8> {
+    let o = Opts::parse(args, &[], if verb == "parts" { &["json"] } else { &[] })?;
+    match (verb, &o.rest[..]) {
+        ("parts", []) => {
+            let look = home::look()?;
+            if o.has("json") {
+                println!("{}", parts::parts_json(&look));
+            } else {
+                print!("{}", parts::parts_text(&look));
+            }
+        }
+        ("get", [id]) => println!("{}", parts::part(id)?.say(&parts::get(&home::look()?, id)?)),
+        ("set", pairs) if !pairs.is_empty() && pairs.len() % 2 == 0 => {
+            let mut values = Vec::new();
+            for pair in pairs.chunks(2) {
+                values.push((parts::part(&pair[0])?, parts::part(&pair[0])?.read(&pair[1])?));
+            }
+            look_change(values.iter().map(|(part, value)| (*part, Some(value.clone()))).collect())?;
+            for (part, value) in values {
+                println!("{}: {}", part.id, part.say(&value));
+            }
+        }
+        ("unset", ids) if !ids.is_empty() => {
+            let all = ids.iter().map(|id| parts::part(id)).collect::<Result<Vec<_>>>()?;
+            look_change(all.iter().map(|part| (*part, None)).collect())?;
+            let look = home::look()?;
+            for part in all {
+                println!("{}: {}", part.id, part.say(&parts::get(&look, &part.id)?));
+            }
+        }
+        _ => bail!("Use look parts [--json], look get ID, look set ID VALUE [ID VALUE ...], or look unset ID ..."),
+    }
+    Ok(0)
+}
+
+fn look_change(values: Vec<(&parts::Part, Option<serde_json::Value>)>) -> Result<()> {
+    look_allowed(&values.iter().filter(|(p, _)| p.person).map(|(p, _)| p.id.as_str()).collect::<Vec<_>>())?;
+    home::look_change(|look| values.into_iter().try_for_each(|(part, value)| parts::set(look, &part.id, value)))
+}
+
 fn look(args: &[OsString]) -> Result<u8> {
+    if let Some(verb) = args.first().and_then(|a| a.to_str()).filter(|a| ["parts", "get", "set", "unset"].contains(a)) {
+        return look_parts(verb, &args[1..]);
+    }
     let o = Opts::parse(args, &["set-file"], &["reset"])?;
-    ensure!(o.rest.is_empty(), "Use look [--set-file F | --reset]");
+    ensure!(o.rest.is_empty(), "Use look [--set-file F | --reset], or look parts, get, set or unset");
     match (o.get("set-file"), o.has("reset")) {
         (Some(_), true) => bail!("Use --set-file or --reset, not both"),
         (Some(file), false) => {
-            home::look_set(Path::new(&file))?;
+            home::look_set(Path::new(&file), look_allowed)?;
             println!("Saved the look. Every board and client shares it.");
         }
         (None, true) => {
+            look_allowed(&parts::check(&serde_json::json!({}), &home::look().unwrap_or_default())?)?;
             if home::look_reset()? {
                 println!("Removed the look. Clients go back to their own defaults.");
             } else {
