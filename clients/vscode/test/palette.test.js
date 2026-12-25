@@ -168,3 +168,32 @@ test('Run plan queues only the plan that was previewed: one that changed since i
   await w.client.handle({ type: 'planRun', file: 'ship.md', values: {}, digest: null }, page);
   assert.equal(w.sent('plans', 'run').length, 2);
 });
+
+test('Capability profiles: a saved profile comes with everything it holds, and one or a list that cannot be read is said', async (t) => {
+  const w = open(t);
+  const page = w.page();
+  const row = (name, scope) => ({ name, scope, strict: true, description: 'Reviews', digest: 'd-' + name, providers: ['claude'], verified_providers: ['claude'], stale_providers: [] });
+  const whole = { schema_version: 1, name: 'reviewer', strict: true, description: 'Reviews', notes: 'Read only', providers: { claude: { mcp_allow: ['github'], mcp_deny: ['*'] } } };
+  let list = { out: JSON.stringify([row('reviewer', 'personal'), row('broken', 'board')]) };
+  w.reply = (argv) => {
+    if (argv[0] !== 'profiles') return {};
+    if (argv[1] === 'list') return list;
+    if (argv[1] === 'templates') return { out: '[]' };
+    if (argv[1] === 'show' && argv[2] === 'reviewer') return { out: JSON.stringify({ scope: 'personal', digest: 'd-reviewer', profile: whole, attestations: { claude: { verified: true } } }) };
+    return { refused: 'reading broken.json: not valid JSON' };
+  };
+  await w.client.handle({ type: 'profileLoad', requestId: 'r1' }, page);
+  const { state, requestId } = page.last('profileEditorResult');
+  assert.equal(requestId, 'r1');
+  // The row of the list names only its providers. Drawn from that alone, Save would empty the profile.
+  assert.deepEqual(state.profiles[0], { ...row('reviewer', 'personal'), profile: whole });
+  assert.deepEqual(state.profiles[1], row('broken', 'board'), 'it is listed, with nothing made up for it');
+  assert.equal(state.errors.length, 1);
+  assert.match(state.errors[0], /broken.*not valid JSON/);
+
+  list = { refused: 'two profiles have one name' };
+  await w.client.handle({ type: 'profileLoad', requestId: 'r2' }, page);
+  const failed = page.last('profileEditorResult').state;
+  assert.deepEqual(failed.profiles, []);
+  assert.match(failed.errors.join('\n'), /two profiles have one name/, 'a list that failed is not an empty one');
+});
