@@ -345,7 +345,7 @@ Clients
 Wave 3 (Parity)
   chat post|read ...           Append-only chat board; priority notes target parent cards only
   claim|claim-tree|transfer|request-takeover|approve|deny ...
-                               Take over abandoned cards; approve/deny need Robert (--user or --token)
+                               Take over abandoned cards; approve/deny need the user (--user or --token)
   subagent brief|gate|hooks|roles
                                Scoped sub-agent briefs, receipt gates and card hook config
   profiles list|show|save|delete|verify|templates|apply|check ...
