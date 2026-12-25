@@ -854,15 +854,16 @@ function paintScreens() {
     setText(pre, shot ? (shot.gone ? "The session’s screen cannot be read right now." : shot.text.replace(/\s+$/, "") || " ") : "Reading the session’s screen…");
   }
 }
-function answerView(t) {
-  const acts = cardActions(t, false);
+// What a waiting session asked. An open card has its buttons in the row at its top already, so only
+// a view without that row (the workspaces) shows them here.
+function answerView(t, buttons = true) {
   return el("div", { className: "asks plan-first" }, el("p", { className: "quote", textContent: t.line || "It is waiting for your answer." }),
-    el("div", { className: "acts" }, ...acts.main));
+    buttons ? el("div", { className: "acts" }, ...cardActions(t, false).main) : null);
 }
-const planFirstView = answerView;
+const planFirstView = (t) => answerView(t);
 function nowBlocks(t) {
   const blocks = [];
-  if (isRunning(t) && t.attention === "asked") blocks.push(answerView(t));
+  if (isRunning(t) && t.attention === "asked") blocks.push(answerView(t, false));
   else if (t.state === "interrupted") blocks.push(el("p", { className: "muted", textContent: "The terminal that owned this task went away, and its program may still be running. Check before you confirm that it stopped. The task then moves to Review." }));
   else if (isRunning(t) && t.ticket) blocks.push(el("p", { className: "muted", textContent: t.provider === "antigravity" && t.place === "panel"
     ? "Nothing has started yet. Start opens it in Antigravity’s panel in this window, within two minutes of being set aside. Take it back to return it to Queued."
