@@ -165,6 +165,22 @@ test('open card omits static panel and delivery boilerplate blurbs', () => {
   assert.match(deliveryFn[0], /if \(t\.deliveryWaits\) out\.push/);
 });
 
+test('open card shows a waiting session\u2019s buttons once, in its top row, not again beside its question', () => {
+  const cardSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'card.js'), 'utf8');
+  const answerFn = cardSrc.match(/^function answerView\([\s\S]*?^\}/m);
+  const nowFn = cardSrc.match(/^function nowBlocks\(t\) \{[\s\S]*?^\}/m);
+  assert.ok(answerFn && nowFn, 'answerView and nowBlocks present');
+  const ctx = vm.createContext({
+    el: (tag, props, ...kids) => ({ ...props, kids: kids.filter(Boolean) }),
+    cardActions: () => ({ main: ['Open panel'] }),
+  });
+  vm.runInContext(answerFn[0], ctx);
+  const rows = (code) => vm.runInContext(code, ctx).kids.filter((k) => k.className === 'acts').length;
+  assert.equal(rows('answerView({ line: "Which one?" }, false)'), 0);
+  assert.equal(rows('answerView({ line: "Which one?" })'), 1, 'a workspace, which has no top row, keeps them');
+  assert.match(nowFn[0], /blocks\.push\(answerView\(t, false\)\)/);
+});
+
 test('Finish worktree delete and prune is on by default and toggled by ui.prune-worktree-on-finish', () => {
   const barSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'bar.js'), 'utf8');
   assert.doesNotThrow(() => new vm.Script(barSrc, { filename: 'bar.js' }));
