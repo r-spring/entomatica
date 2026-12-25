@@ -522,7 +522,7 @@ test('Deliver is renamed to Sync to main with plain-language mouseover and Board
   assert.equal(tip.findTipTarget(makeEl('OPTION', 'Choice')), null);
 
   tip.stashTitle(btn);
-  assert.equal(btn.hasAttribute('title'), false);
+  assert.equal(btn.getAttribute('title'), '');
   assert.equal(tip.tipTextOf(btn), 'Plain-language help');
   tip.restoreTitle(btn);
   assert.equal(btn.getAttribute('title'), 'Plain-language help');

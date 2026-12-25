@@ -244,6 +244,7 @@ const PANEL_KEYBOARD = 'claude-vscode.focus';
 const TERMINAL_BOTTOM = 'workbench.action.terminal.scrollToBottom';
 const WRAPPER_SECTION = 'claudeCode';
 const WRAPPER_KEY = 'claudeProcessWrapper';
+const BYPASS_KEY = 'allowDangerouslySkipPermissions';
 const INNER_WRAPPER = 'claude-inner-wrapper';
 const BEFORE = 'claudePanelBefore'; // globalState: what this profile's setting held before Connect
 
@@ -2257,6 +2258,7 @@ class Client {
     if (task.provider === 'claude') {
       if (!vscode.extensions.getExtension(CLAUDE_EXTENSION)) return 'it opens in Claude\u2019s panel, and the Claude Code extension is not installed in this VS Code profile.';
       if (!this.panelConnected()) return 'it opens in Claude\u2019s panel, which is not connected to Entomatica yet.';
+      if (task.permission === 'bypass' && this.bypassTurnedOff()) return 'it is set to Bypass permissions, which your settings turn off in Claude\u2019s panel.';
       return '';
     }
     if (task.provider === 'antigravity') {
@@ -5158,6 +5160,7 @@ class Client {
       const connected = await this.connectClaudePanel(`Task #${task.id} opens in Claude\u2019s panel, which is not connected to Entomatica yet.`);
       if (!connected) return;
     }
+    if (!(await this.allowBypass(task))) return;
     if (task.session) {
       await this.closeClaudeTab(task);
       this.prepareClaudePanelResume(task);
@@ -5252,6 +5255,8 @@ class Client {
     const groups = vscode.window.tabGroups;
     const front = () => groups && groups.activeTabGroup && groups.activeTabGroup.activeTab;
     const before = front();
+    // One whose tab is closed is resumed by this.
+    if (!(await this.allowBypass(task))) return;
     this.prepareClaudePanelResume(task);
     try {
       await vscode.commands.executeCommand(OPEN_PANEL, task.session);
@@ -5616,6 +5621,44 @@ class Client {
     } catch (error) {
       vscode.window.showWarningMessage(`Entomatica: the command Claude\u2019s panel runs could not be brought up to date, so it still runs ${current.trim()}. ${reason(error)}`);
     }
+  }
+
+  // The person's own settings say that Claude's panel may not run Bypass permissions.
+  bypassTurnedOff() {
+    const config = vscode.workspace.getConfiguration(WRAPPER_SECTION);
+    return ((config.inspect && config.inspect(BYPASS_KEY)) || {}).globalValue === false;
+  }
+
+  // A task set to Bypass permissions never runs with less (Robert, 2026-12-25). Claude's panel does
+  // not offer that mode, and puts a session started in it back to Manual, until a setting of its own
+  // allows it (read in Claude Code 2.1.358). So the setting is turned on before such a task opens
+  // there, and that is said. It is asked about first only where the person turned it off. False when
+  // it is still off: the task then does not open.
+  async allowBypass(task) {
+    if (task.permission !== 'bypass') return true;
+    const config = vscode.workspace.getConfiguration(WRAPPER_SECTION);
+    if (config.get(BYPASS_KEY) === true) return true;
+    const name = `#${task.id} ${short(task.title)}`;
+    if (this.bypassTurnedOff()) {
+      const yes = 'Allow and open';
+      const answer = await vscode.window.showWarningMessage(
+        'Allow Bypass permissions in Claude\u2019s panel?',
+        { modal: true, detail: `${name} is set to it, and your settings turn it off (${WRAPPER_SECTION}.${BYPASS_KEY}). Allowing it changes that setting for this VS Code profile. Every Claude conversation can then be put in that mode, and each stays in its own until you do.` },
+        yes,
+      );
+      if (answer !== yes) return false;
+    }
+    try {
+      await config.update(BYPASS_KEY, true, vscode.ConfigurationTarget.Global);
+    } catch (error) {
+      vscode.window.showErrorMessage(`Entomatica: ${name} was not opened. It is set to Bypass permissions, and Claude\u2019s panel could not be made to allow that. ${reason(error)}`);
+      return false;
+    }
+    const see = 'Show the setting';
+    Promise.resolve(
+      vscode.window.showInformationMessage(`Entomatica: Claude\u2019s panel now allows Bypass permissions in this VS Code profile, because ${name} is set to it. Other conversations stay in their own mode.`, see),
+    ).then((answer) => (answer === see ? vscode.commands.executeCommand('workbench.action.openSettings', `${WRAPPER_SECTION}.${BYPASS_KEY}`) : undefined), () => {});
+    return true;
   }
 
   // Changes one user setting of this VS Code profile, and only after the person says yes.

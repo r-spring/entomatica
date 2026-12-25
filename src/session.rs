@@ -193,17 +193,7 @@ pub(crate) fn transcript(db: &Board, id: u32) -> Option<(crate::transcripts::Pro
     if provider != "claude" || conversation.is_empty() {
         return None;
     }
-    let dir = if account.is_empty() {
-        std::env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home::user().ok().map(|user| user.join(".claude")))?
-    } else {
-        match home::account(&account, "claude").ok()?.dir {
-            dir if dir.is_empty() => home::user().ok()?.join(".claude"),
-            dir => PathBuf::from(dir),
-        }
-    };
+    let dir = home::claude_dir(&account)?;
     let cwd = plain(&if isolated { folder(&db.project, id) } else { db.project.clone() });
     let path = crate::discover::claude_transcript_path(&dir, &cwd.to_string_lossy(), &conversation)?;
     Some((kind, path))
