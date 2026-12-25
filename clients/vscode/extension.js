@@ -2604,6 +2604,8 @@ class Client {
         done.worktrees_adopted ? `${done.worktrees_adopted} branch${done.worktrees_adopted === 1 ? '' : 'es'} adopted` : '',
       ].filter(Boolean);
       vscode.window.showInformationMessage(`Entomatica: ${parts.join(', ')}.`);
+      const lost = (Array.isArray(done.warnings) ? done.warnings : []).filter((why) => typeof why === 'string' && why.trim());
+      if (lost.length) vscode.window.showWarningMessage(`Entomatica: not everything was carried over. ${lost.slice(0, 10).join('; ')}${lost.length > 10 ? `; and ${lost.length - 10} more` : ''}.`);
     } else {
       vscode.window.showInformationMessage('Entomatica: imported tasks from Entomatical.');
     }

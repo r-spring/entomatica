@@ -590,6 +590,21 @@ test('Finish shows a letter whole when the command\u2019s words arrive in pieces
   assert.equal(s.client.finishLogs.get(1).error, 'Conflict in na\u00efve.txt');
 });
 
+test('an import says what could not be carried over', async (t) => {
+  const s = await open(t, true, { command: '0.28.1' });
+  const run = s.fake.run;
+  const report = { total: 2, imported: 2, imported_open: 1, imported_done: 1, skipped_existing: 0, skipped_running: 0, turns_imported: 3, worktrees_adopted: 0, warnings: ['Task #2 (ab12cd): its branch is checked out in another folder'] };
+  s.fake.run = (argv, done) => (argv.includes('import-entomatical') ? setImmediate(() => done(null, JSON.stringify(report), '')) : run(argv, done));
+  s.answers.push('Import');
+  await s.say({ type: 'importEntomatical' });
+  assert.match(s.shown.info.join('\n'), /Imported 2 cards \(1 open, 1 done\), 3 turns\./);
+  assert.match(s.shown.warnings.join('\n'), /Task #2 \(ab12cd\): its branch is checked out in another folder/);
+  report.warnings = [];
+  s.answers.push('Import');
+  await s.say({ type: 'importEntomatical' });
+  assert.equal(s.shown.warnings.length, 1, 'nothing is said when everything was carried over');
+});
+
 test('a task keeps its agent, where it opens and its prompt, and starts where it opens', async (t) => {
   const s = await open(t);
   const add = (form) => s.say({ type: 'add', worktree: false, provider: '', place: 'terminal', prompt: '', ...form });
