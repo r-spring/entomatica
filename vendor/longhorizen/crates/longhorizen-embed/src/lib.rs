@@ -573,8 +573,8 @@ pub fn emit_and_ingest(input: TaskOutcomeInput, horizon_dir: &Path) -> Result<Em
         (end >= start).then_some(u64::try_from(end.saturating_sub(start)).ok()?)
     });
 
-    let requested_model = clean_word(input.requested_model.as_deref());
-    let served_model = clean_word(input.served_model.as_deref())
+    let requested_model = clean_model(input.requested_model.as_deref());
+    let served_model = clean_model(input.served_model.as_deref())
         .or_else(|| measured.as_ref().and_then(|m| m.served_model.clone()));
     let requested_effort = clean_word(input.requested_effort.as_deref());
     let tokens_measured = measured.as_ref().map(|m| m.tokens);
@@ -674,7 +674,11 @@ pub fn emit_and_ingest(input: TaskOutcomeInput, horizon_dir: &Path) -> Result<Em
     let _collect = collect_card_outcomes(&mut db, &outcomes_dir)?;
     // Already collected outcomes above, so pass false to avoid a duplicate outcomes scan while
     // still rebuilding catalog-v1.json for custom or default horizon_dir alike.
-    let _cat = refresh_catalog(&mut db, horizon_dir, false)?;
+    // A ledger that has taken in no outcome yet (the first task was discarded) has no catalog.
+    let catalog_refreshed = !db.all_live_history()?.is_empty();
+    if catalog_refreshed {
+        let _cat = refresh_catalog(&mut db, horizon_dir, false)?;
+    }
     let catalog_through = read_fresh_catalog(horizon_dir, now_unix_secs())
         .and_then(|c| c.get("through").and_then(Value::as_i64));
 
@@ -687,7 +691,7 @@ pub fn emit_and_ingest(input: TaskOutcomeInput, horizon_dir: &Path) -> Result<Em
         usage_source: measured.and_then(|m| m.source_path),
         ingested: true,
         catalog_through,
-        catalog_refreshed: true,
+        catalog_refreshed,
     })
 }
 
@@ -1095,12 +1099,38 @@ fn merge_existing_receipt(
     path: &Path,
     incoming: &Map<String, Value>,
 ) -> Result<Map<String, Value>> {
-    let existing_text = fs::read_to_string(path)?;
-    let mut existing: Map<String, Value> = serde_json::from_str::<Value>(&existing_text)?
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
+    let existing_text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+    let existing_text = existing_text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&existing_text);
+    // A damaged receipt (cut short, empty) holds nothing to keep: the new one replaces it.
+    let Ok(Value::Object(mut existing)) = serde_json::from_str::<Value>(existing_text) else {
+        return Ok(incoming.clone());
+    };
 
+    // The ledger never took in an unfinished ending, so the finished one replaces it. Only what
+    // was measured before is kept, where the new receipt has nothing.
+    if is_unfinished(&existing) && !is_unfinished(incoming) {
+        existing.remove("human_review");
+        return Ok(merge_receipts(incoming.clone(), &existing));
+    }
+    Ok(merge_receipts(existing, incoming))
+}
+
+/// True for a receipt that the ledger leaves out: interrupted, cancelled, or discarded without
+/// a review.
+fn is_unfinished(receipt: &Map<String, Value>) -> bool {
+    let resolution = receipt.get("resolution").and_then(Value::as_str);
+    receipt.get("interrupted").and_then(Value::as_bool) == Some(true)
+        || resolution == Some("cancelled")
+        || (resolution == Some("discarded") && is_missing_or_null(receipt.get("human_review")))
+}
+
+/// Patches `existing` with the late measurements of `incoming`.
+fn merge_receipts(
+    mut existing: Map<String, Value>,
+    incoming: &Map<String, Value>,
+) -> Map<String, Value> {
     // Immutable fields from the existing receipt are preserved verbatim.
     for key in [
         "version",
@@ -1195,7 +1225,7 @@ fn merge_existing_receipt(
         existing.insert("usage_runs".to_string(), json!(new_runs));
     }
 
-    Ok(existing)
+    existing
 }
 
 fn is_missing_or_null(opt: Option<&Value>) -> bool {
@@ -1383,6 +1413,15 @@ fn clean_word(raw: Option<&str>) -> Option<String> {
     }
 }
 
+/// Drops a model name that the ledger cannot hold, such as `claude-opus-5-6[1m]`: with it the
+/// whole receipt would be turned away.
+fn clean_model(raw: Option<&str>) -> Option<String> {
+    clean_word(raw).filter(|name| {
+        let model = normalize_model(name);
+        model == "unknown" || valid_model(&model)
+    })
+}
+
 fn sanitize_card_segment(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw
         .trim()
@@ -1466,6 +1505,150 @@ mod tests {
             bps_to_json_number(0).map(|v| v.to_string()),
             Some("0".to_string())
         );
+    }
+
+    type TestRes = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    /// A new, empty folder that is removed when the test ends.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Result<Self> {
+            let dir = std::env::temp_dir().join(format!("longhorizen-embed-{}", random_hex_16()?));
+            fs::create_dir_all(&dir)?;
+            Ok(Self(dir))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A settled task with nothing measured.
+    fn outcome(task: &str, resolution: Resolution) -> TaskOutcomeInput {
+        TaskOutcomeInput {
+            task_id: task.to_string(),
+            parent_id: None,
+            repo_path: PathBuf::from("/work/site"),
+            provider: "claude".to_string(),
+            requested_model: Some("claude-opus-5-6".to_string()),
+            served_model: None,
+            requested_effort: Some("high".to_string()),
+            worktree_path: None,
+            session_id: None,
+            config_dir: None,
+            usage_source_path: None,
+            prompt: format!("Fix the sign-in form, part {task}"),
+            attachment: None,
+            active_seconds: Some(60),
+            elapsed_seconds: Some(90),
+            quota_delta_bps: None,
+            turns_count: Some(2),
+            checks_status: None,
+            interrupted: false,
+            resolution,
+            human_review: None,
+            created_at: Some("2026-12-24T10:00:00Z".to_string()),
+            resolved_at: Some("2026-12-24T11:00:00Z".to_string()),
+            profile: None,
+            source: None,
+            db_path: None,
+        }
+    }
+
+    /// How many events the ledger in `dir` holds.
+    fn recorded(dir: &Path) -> Result<usize> {
+        let db = HubDb::open(&dir.join("research.sqlite3"))?;
+        Ok(db.all_live_history()?.len())
+    }
+
+    #[test]
+    fn a_first_task_that_was_not_finished_is_captured_without_an_error() -> TestRes {
+        for (resolution, interrupted) in [
+            (Resolution::Discarded, false),
+            (Resolution::Cancelled, false),
+            (Resolution::Finished, true),
+        ] {
+            let dir = TempDir::new()?;
+            let mut input = outcome("1", resolution);
+            input.interrupted = interrupted;
+            let summary = emit_and_ingest(input, &dir.0)?;
+            assert!(summary.receipt_path.is_file());
+            assert!(!summary.catalog_refreshed, "{resolution:?}");
+            assert_eq!(summary.catalog_through, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_model_name_the_ledger_cannot_hold_does_not_lose_the_outcome() -> TestRes {
+        for name in ["claude-opus-5-6[1m]", "Gemini 3 Pro (High)"] {
+            let dir = TempDir::new()?;
+            emit_and_ingest(outcome("1", Resolution::Finished), &dir.0)?;
+            let before = recorded(&dir.0)?;
+            let mut input = outcome("2", Resolution::Finished);
+            input.requested_model = Some(name.to_string());
+            emit_and_ingest(input, &dir.0)?;
+            assert!(recorded(&dir.0)? > before, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stopped_task_that_is_finished_later_is_counted() -> TestRes {
+        let dir = TempDir::new()?;
+        emit_and_ingest(outcome("1", Resolution::Finished), &dir.0)?;
+        let before = recorded(&dir.0)?;
+        let mut stopped = outcome("2", Resolution::Discarded);
+        stopped.interrupted = true;
+        emit_and_ingest(stopped, &dir.0)?;
+        assert_eq!(recorded(&dir.0)?, before);
+
+        let mut merged = outcome("2", Resolution::Merged);
+        merged.resolved_at = Some("2026-12-24T12:00:00Z".to_string());
+        merged.elapsed_seconds = None;
+        let summary = emit_and_ingest(merged, &dir.0)?;
+        assert!(recorded(&dir.0)? > before);
+        let receipt: Value = serde_json::from_slice(&fs::read(&summary.receipt_path)?)?;
+        assert_eq!(receipt["resolution"], "merged");
+        assert_eq!(receipt["interrupted"], false);
+        assert_eq!(receipt["resolved_at"], "2026-12-24T12:00:00Z");
+
+        // An ending the ledger has taken in stays as it is.
+        emit_and_ingest(outcome("2", Resolution::Cancelled), &dir.0)?;
+        let receipt: Value = serde_json::from_slice(&fs::read(&summary.receipt_path)?)?;
+        assert_eq!(receipt["resolution"], "merged");
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_receipt_file_does_not_stop_the_capture() -> TestRes {
+        let whole = {
+            let dir = TempDir::new()?;
+            let summary = emit_and_ingest(outcome("1", Resolution::Finished), &dir.0)?;
+            fs::read(&summary.receipt_path)?
+        };
+        let with_mark = [&b"\xEF\xBB\xBF"[..], &whole].concat();
+        for (what, bytes) in [
+            ("cut short", &whole[..whole.len() / 2]),
+            ("empty", &b""[..]),
+            ("not text", &b"\xFF\xFE\x00"[..]),
+            ("a list", &b"[]"[..]),
+            ("byte order mark", &with_mark),
+        ] {
+            let dir = TempDir::new()?;
+            let name = card_code(SOURCE, Path::new("/work/site"), "1");
+            let path = dir.0.join("outcomes").join(format!("{name}.json"));
+            fs::create_dir_all(dir.0.join("outcomes"))?;
+            fs::write(&path, bytes)?;
+            let summary = emit_and_ingest(outcome("1", Resolution::Finished), &dir.0)
+                .map_err(|e| format!("{what}: {e:#}"))?;
+            assert_eq!(summary.receipt_path, path);
+            assert!(recorded(&dir.0)? > 0, "{what}");
+        }
+        Ok(())
     }
 
     #[test]
