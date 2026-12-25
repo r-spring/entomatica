@@ -8,20 +8,24 @@
 //! `--settings` (including `ENTOMATICA_BYPASS_GUARD` and sub-agent hooks via
 //! `subagent_hooks::write_scoped_settings`), supports optional WSL Codex launches, escapes Codex
 //! `-c` TOML strings, and falls back to on-request and read-only on unknown `codex_limits`
-//! permission words. Also says who reviews a Codex approval, and names each provider's permissions
-//! as that provider does.
+//! permission words. Also says who reviews a Codex approval, names each provider's permissions as
+//! that provider does, and lets a Claude session in a terminal be put in Bypass permissions later.
 use crate::board::{Board, Task};
 use crate::session::plain;
 use crate::{home, models, program};
 use anyhow::{bail, ensure, Context, Result};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::env;
 use std::ffi::OsStr;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const PROVIDERS: [&str; 4] = ["claude", "codex", "grok", "antigravity"];
 /// How much a session may do without asking. Empty leaves the provider's own setting alone.
 pub const PERMISSIONS: [&str; 5] = ["ask", "edits", "auto", "bypass", "plan"];
+/// Claude Code's option that makes Bypass permissions a mode the user may switch to. It turns
+/// nothing on. Its panel passes it while the editor's own setting allows the mode.
+pub(crate) const ALLOWS_BYPASS: &str = "--allow-dangerously-skip-permissions";
 
 pub struct Plan {
     pub program: PathBuf,
@@ -279,6 +283,38 @@ pub fn claude_permission(word: &str) -> Result<Option<&'static str>> {
     }))
 }
 
+// Whether Shift+Tab in a Claude session in a terminal goes to Bypass permissions too. Claude Code
+// lets nobody into that mode in a session that was started without it (its permission-modes page and
+// 2.1.358, read 2026-12-25). The option is left out where it would do more than offer the mode:
+// - this sign-in has not accepted Claude Code's warning about the mode, which would then stand in
+//   front of every start. Starting one task in Bypass asks it, once;
+// - the session starts in Plan, which lets edits and commands through in a terminal that allows it;
+// - it runs as root, where Claude Code does not start with the option.
+fn offers_bypass(task: &Task) -> bool {
+    let Some(settings) = home::claude_dir(&task.account)
+        .and_then(|dir| fs::read_to_string(dir.join("settings.json")).ok())
+        .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok())
+    else {
+        return false;
+    };
+    let mode = match task.permission.as_str() {
+        "" => settings["permissions"]["defaultMode"].as_str().unwrap_or_default(),
+        set => set,
+    };
+    settings["skipDangerousModePermissionPrompt"] == true && !matches!(mode, "plan" | "bypass") && !root()
+}
+
+#[cfg(unix)]
+fn root() -> bool {
+    // SAFETY: takes nothing, changes nothing and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+fn root() -> bool {
+    false
+}
+
 /// What a board permission word means to Codex, in a terminal and in its panel alike: the
 /// approval policy, the sandbox, and who reviews an approval. The reviewer is always said, since
 /// Codex may otherwise start on its automatic one. None leaves Codex's own settings alone.
@@ -511,6 +547,9 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
             }
             if let Some(mode) = claude_permission(&task.permission)? {
                 args.extend(["--permission-mode".into(), mode.into()]);
+            }
+            if offers_bypass(task) {
+                args.push(ALLOWS_BYPASS.into());
             }
             // A held Claude session has its prompt pasted in by its own start hook, so that no
             // prompt is cut short by a command line or read as an option.

@@ -14,7 +14,8 @@
 //! is respected by Claude Code) and adopts a known task's `--resume <session>` on a trusted board even
 //! after a panel ticket expires or when resumed directly from the panel; and marks the first prompt
 //! as the extension marks a typed one, so that the panel titles its own tab (the original read the
-//! title from the transcript and told the panel of it).
+//! title from the transcript and told the panel of it). A task set to Bypass permissions is never
+//! started in a narrower mode: where the panel does not allow the mode, it is not started.
 use crate::board::{Board, Claim, Step, Task};
 use crate::session::{checkout, plain};
 use crate::{ending, home, provider};
@@ -22,6 +23,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -34,6 +36,24 @@ struct Adopted {
     cwd: PathBuf,
     prompt: Option<String>,
 }
+
+// Why a task set to Bypass permissions does not start in a panel that does not allow the mode. The
+// panel says that it does with an option of its own. Without it, it puts a session that was started
+// in Bypass back to Manual by itself (read in Claude Code 2.1.358), so asking for the mode is not
+// enough. The user's choice is never traded for less (Robert, 2026-12-25), and so neither does the
+// conversation open outside the task, in whatever mode the panel is in.
+#[derive(Debug)]
+struct BypassOff;
+
+impl fmt::Display for BypassOff {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(
+            "it is set to Bypass permissions, which Claude's panel does not allow here. Start or resume it from the board, which allows it first, or turn on claudeCode.allowDangerouslySkipPermissions in the editor's settings",
+        )
+    }
+}
+
+impl std::error::Error for BypassOff {}
 
 // The value of an option given as `--name value` or `--name=value`.
 fn option<'a>(args: &'a [OsString], name: &str) -> Option<&'a str> {
@@ -92,6 +112,10 @@ fn adopt(args: &[OsString]) -> Result<Option<Adopted>> {
     // that it is shown as failed and not as a session that went missing.
     let ready = (|| -> Result<(Task, PathBuf, Option<String>)> {
         let task = db.task(id)?;
+        // Before its prompt is taken, which an attempt gives out once.
+        if task.permission == "bypass" && !args.iter().any(|a| a == provider::ALLOWS_BYPASS) {
+            return Err(BypassOff.into());
+        }
         let cwd = plain(&checkout(&db.project, &claim)?);
         let prompt = if resumed.is_none() {
             db.prompt_once(id, claim.attempt)?
@@ -109,6 +133,8 @@ fn adopt(args: &[OsString]) -> Result<Option<Adopted>> {
             prompt,
         })),
         Err(error) => {
+            let why = Step { text: format!("Not started: {error:#}"), fold: None };
+            let _ = db.stepped(id, claim.attempt, &why);
             let _ = db.finished(&claim, None);
             Err(error.context(format!("task #{id} could not start")))
         }
@@ -283,12 +309,7 @@ fn arguments_with(
     resolved_model: Option<String>,
 ) -> Result<Vec<OsString>> {
     let mut out: Vec<OsString> = Vec::with_capacity(args.len() + 10);
-    let allowed = args
-        .iter()
-        .any(|a| a == "--allow-dangerously-skip-permissions");
-    // Asking for no checks at all needs the editor's own setting to allow it as well.
-    let mode = provider::claude_permission(&adopted.task.permission)?
-        .filter(|mode| *mode != "bypassPermissions" || allowed);
+    let mode = provider::claude_permission(&adopted.task.permission)?;
     let effort = (!adopted.task.effort.is_empty()).then_some(adopted.task.effort.as_str());
     let mut skip = false;
     let mut replaced_mode = false;
@@ -484,6 +505,9 @@ pub fn claude() -> ExitCode {
         Ok(None) => pass_through(real, args),
         Err(error) => {
             eprintln!("entomatica-claude: {error:#}");
+            if error.is::<BypassOff>() {
+                return ExitCode::FAILURE;
+            }
             pass_through(real, args)
         }
     }

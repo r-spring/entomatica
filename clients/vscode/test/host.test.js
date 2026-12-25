@@ -350,7 +350,7 @@ function fakeBoard(root, options = {}) {
         const needs = given.after ? given.after.split(',').map(Number) : [];
         board.tasks.push({
           id, title: given.title.join(' '), isolated: !!given.worktree, state: 'queued', group: 'queued', attempt: 0, pid: null, exit_code: null, updated: 0,
-          prompt, provider: given.provider || '', place: given.place || 'terminal', session: '', attention: '', line: '', held: false, ticket: false,
+          prompt, provider: given.provider || '', permission: given.permission || '', place: given.place || 'terminal', session: '', attention: '', line: '', held: false, ticket: false,
           needs, ready: !needs.some((n) => board.tasks.some((t) => t.id === n && t.state !== 'done')),
         });
         // The real command says so, beside its answer, when a new task looks like one still open.
@@ -723,6 +723,44 @@ test('a panel task opens in Claude\u2019s panel only once the panel is connected
   await s.say({ type: 'start', id: 1 });
   assert.deepEqual(opened()[2], [OPEN_PANEL]);
   assert.equal(s.updates.length, 1, 'connected once, never written again');
+});
+
+test('a task set to Bypass permissions never opens in Claude\u2019s panel with less: the panel is made to allow it first, which is said once, asked about where the person turned it off, and nothing starts while it is off', async (t) => {
+  const s = await open(t);
+  s.installed.add('anthropic.claude-code');
+  s.config.claudeCode = { claudeProcessWrapper: wrapperFile };
+  const opened = () => s.executed.filter(([name]) => name === OPEN_PANEL).length;
+  const allowed = { section: 'claudeCode', key: 'allowDangerouslySkipPermissions', value: true, target: 1 };
+  const wrote = () => s.updates.filter(({ key }) => key === allowed.key);
+  await s.say({ type: 'add', title: 'Asks first', provider: 'claude', place: 'panel', permission: 'auto', prompt: 'Go' });
+  await s.say({ type: 'add', title: 'Runs all', provider: 'claude', place: 'panel', permission: 'bypass', prompt: 'Go' });
+  await s.say({ type: 'add', title: 'Runs all too', provider: 'claude', place: 'panel', permission: 'bypass', prompt: 'Go' });
+
+  // Another mode leaves the setting alone.
+  await s.say({ type: 'start', id: 1 });
+  assert.deepEqual([opened(), wrote()], [1, []]);
+
+  // Turned off by the person: no is no, a start nobody clicked waits, and yes opens it.
+  s.config.claudeCode.allowDangerouslySkipPermissions = false;
+  assert.match(s.client.startBlocked(s.client.task(2)), /Bypass permissions, which your settings turn off/);
+  await s.say({ type: 'start', id: 2 });
+  assert.equal(s.shown.asked.at(-1).modal, true);
+  assert.deepEqual([opened(), wrote(), s.fake.sent('start').length], [1, [], 1]);
+  s.answers.push('Allow and open');
+  await s.say({ type: 'start', id: 2 });
+  assert.deepEqual([opened(), wrote()], [2, [allowed]]);
+
+  // Never set: turned on without a question, and said. Once it is on, nothing more is.
+  s.config.claudeCode.allowDangerouslySkipPermissions = undefined;
+  assert.equal(s.client.startBlocked(s.client.task(3)), '');
+  const asked = s.shown.asked.filter(({ modal }) => modal).length;
+  await s.say({ type: 'start', id: 3 });
+  assert.deepEqual([opened(), wrote()], [3, [allowed, allowed]]);
+  assert.equal(s.shown.asked.filter(({ modal }) => modal).length, asked);
+  const said = () => s.shown.asked.concat(s.shown.info).filter((m) => /now allows Bypass permissions/.test(m.text || m)).length;
+  const before = said();
+  await s.client.showInClaude({ ...s.client.task(3), session: 'session-3' });
+  assert.deepEqual([wrote().length, said()], [2, before]);
 });
 
 test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its conversation is recorded before its prompt goes, the hub is followed and a stop is answered', async (t) => {

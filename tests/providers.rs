@@ -36,7 +36,7 @@ fn main() {
         std::process::exit(Command::new(next).args(env::args_os().skip(1)).status().unwrap().code().unwrap_or(1));
     }
     let wanted: Vec<String> = env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
-    let checks: [(&str, fn()); 26] = [
+    let checks: [(&str, fn()); 27] = [
         ("migration", migration),
         ("held", held),
         ("frames", frames),
@@ -47,6 +47,7 @@ fn main() {
         ("delivery", delivery),
         ("handoffs", handoffs),
         ("panel", panel),
+        ("bypass", bypass),
         ("antigravity_panel", antigravity_panel),
         ("codex_panel", codex_panel),
         ("others", others),
@@ -2628,6 +2629,70 @@ fn panel() {
     converse("{\"type\":\"control_request\"}\n");
     let task = bench.task(2);
     assert_eq!((task["state"].as_str(), task["ticket"].as_bool()), (Some("review"), Some(false)));
+}
+
+// Bypass permissions is never traded for a narrower mode. Claude's panel says with an option that it
+// allows the mode, and would put the session back to Manual if it did not: there the task does not
+// start, says why, and keeps its prompt for the start that does. In a terminal the same option lets
+// the user switch to the mode later, and is left out where it would do more than that.
+fn bypass() {
+    const ALLOWS: &str = "--allow-dangerously-skip-permissions";
+    let bench = Bench::new("bypass-");
+    bench.ok(&["init", "1"]);
+    bench.ok(&[
+        "add", "--provider", "claude", "--place", "panel", "--prompt", "Go on", "--permission", "bypass", "All",
+    ]);
+    let claude = bench.bin.join(program("claude"));
+    let open = |more: &[&str]| {
+        let mut child = bench
+            .command(WRAPPER)
+            .arg(&claude)
+            .args(["--output-format", "stream-json", "--input-format", "stream-json", "--permission-mode=auto"])
+            .args(more)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // One that did not start reads nothing.
+        let _ = child.stdin.take().unwrap().write_all(b"{\"type\":\"control_request\"}\n");
+        child.wait_with_output().unwrap()
+    };
+
+    bench.ok(&["start", "1"]);
+    let refused = open(&[]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && said.contains("set to Bypass permissions"), "{said}");
+    assert!(bench.seen("claude.json").is_none(), "It was opened with less");
+    assert_eq!(bench.task(1)["state"], "failed");
+    let shown = bench.ok(&["show", "1"]);
+    assert!(shown.contains("Not started: it is set to Bypass permissions"), "{shown}");
+
+    bench.ok(&["requeue", "1"]);
+    bench.ok(&["start", "1"]);
+    assert!(open(&[ALLOWS]).status.success());
+    let args = words(&bench.started("claude"));
+    assert!(has(&args, &["--permission-mode=bypassPermissions"]) && has(&args, &[ALLOWS]), "{args:?}");
+    assert!(bench.seen("claude.stdin").unwrap().contains("Go on"));
+
+    // In a terminal, for a sign-in that has accepted Claude Code's warning about the mode.
+    let own = bench.temp.path().join("user").join(".claude");
+    fs::create_dir_all(&own).unwrap();
+    let offered = |id: &str, permission: &[&str], settings: &str| {
+        fs::write(own.join("settings.json"), settings).unwrap();
+        fs::remove_file(bench.record.join("claude.json")).unwrap();
+        bench.ok(&[&["add", "--provider", "claude", "--prompt", "Go on"], permission, &["Here"]].concat());
+        let (code, text) = in_terminal(&bench, &["start", id], "claude-ready", "quit\r");
+        assert_eq!(code, 0, "{text:?}");
+        words(&bench.started("claude")).iter().any(|a| a == ALLOWS)
+    };
+    let accepted = r#"{"skipDangerousModePermissionPrompt":true}"#;
+    assert!(!offered("2", &["--permission", "auto"], "{}"));
+    assert!(offered("3", &["--permission", "auto"], accepted));
+    assert!(offered("4", &[], accepted));
+    // Plan lets edits through in a terminal that allows the mode, whoever chose Plan.
+    assert!(!offered("5", &["--permission", "plan"], accepted));
+    let plans = r#"{"skipDangerousModePermissionPrompt":true,"permissions":{"defaultMode":"plan"}}"#;
+    assert!(!offered("6", &[], plans));
 }
 
 // An editor window, as the sidebar is to Antigravity's panel: it runs `panel ID` with pipes and

@@ -375,6 +375,18 @@ pub fn account(name: &str, provider: &str) -> Result<Account> {
         })
 }
 
+/// The folder Claude Code keeps a sign-in, its settings and its conversations in: the named
+/// account's, or with no name the one Claude Code itself takes.
+pub(crate) fn claude_dir(name: &str) -> Option<PathBuf> {
+    let dir = if name.is_empty() {
+        env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)
+    } else {
+        Some(PathBuf::from(account(name, "claude").ok()?.dir))
+    };
+    dir.filter(|dir| !dir.as_os_str().is_empty())
+        .or_else(|| user().ok().map(|user| user.join(".claude")))
+}
+
 pub fn account_add(account: Account) -> Result<()> {
     ensure!(
         nameable(&account.name),
