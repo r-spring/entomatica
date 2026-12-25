@@ -147,28 +147,11 @@ function taskUsageLine(t) {
 // After the original app's F117 and F189 (docs/parity/FEATURES.md: "Allow
 // delegation" in a card's menu, its limits on open, total and depth tasks, and the record of what a
 // coordinator did; Robert's own Entomatical, r-spring/entomatical development/entomatica at 1a7e7f0,
-// GNU GPL v3). Changed: the original dropped its menu item on 10 December 2026 and lets every card
-// control its subcards from the first one; here the person gives the grant explicitly, in a form
-// that shows every limit before he allows it, the command keeps it and its record, and the editor
-// runs `delegate` only on his Allow, or on his yes to Take back. The chip, the Details row, the line
-// of a task opened under a grant and the Delegation fold are new, and only show what the command says.
-const DELEGATE_ABOUT = "Lets this task’s session start, stop, edit and close the tasks it opens, and those they open, within these limits. Each thing it does is recorded on both tasks. You can take it back at any time.";
-const DELEGATE_MORE = "Its session is told when you allow it. The tasks it starts run in a terminal that keeps running, or in their own panel, where you can watch and stop them. A task you add yourself counts against none of these limits, and none of them keeps you from starting a task.";
+// GNU GPL v3). As there, every task's session runs subtasks of its own, with nothing to allow on
+// the board: the setting entomatica.delegation.autoOnSubcard turns it off. The line of a task a
+// session opened and the Delegation fold only show what the command says.
 const DELEGATION_MOST = 40;
-// Allow delegation…: a task with an agent, not done, holding no grant and not opened under one.
-const mayAllowDelegation = (t) => delegating() && !!PROVIDER_NAMES[t.provider] && t.state !== "done" && !t.delegation && !t.delegatedUnder;
-const holdsDelegation = (t) => delegating() && !!t.delegation;
 const openedUnder = (t) => delegating() && !!t.openedBy && !!t.delegatedUnder;
-// "2 of 4 open, 2 of 100 opened in all, 0 of 3 running, 1 of 4 levels deep".
-function delegationUse(d) {
-  return `${d.used.open} of ${d.open} open, ${d.used.total} of ${d.total} opened in all, ${d.used.running} of ${d.running} running, ${d.used.depth} of ${d.depth} ${d.depth === 1 ? "level" : "levels"} deep`;
-}
-const delegationGiven = (d) => (d.since ? `Given ${stamp(d.since)}.` : "");
-function delegationChip(t) {
-  if (!holdsDelegation(t)) return null;
-  const d = t.delegation;
-  return chipEl(`Delegates ${d.used.open}/${d.open}`, "", `${delegationUse(d)}. ${delegationGiven(d)} Its session may start, stop, edit and close the tasks it opens, and those they open.`.replace(/\s+/g, " ").trim());
-}
 // "Opened by #3 under #1's delegation", or "under its delegation" when they are the same task.
 function openedUnderWords(t) {
   return `Opened by #${t.openedBy} under ${t.openedBy === t.delegatedUnder ? "its" : `#${t.delegatedUnder}’s`} delegation`;
@@ -187,57 +170,11 @@ function openedUnderParts(t) {
 }
 // On the open card, where its parent is said.
 const openedUnderLine = (t) => (openedUnder(t) ? el("p", { className: "deleg-by muted", title: openedUnderWords(t) }, ...openedUnderParts(t)) : null);
-function changeDelegationButton(t, label = "Change limits…") {
-  return button(label, (e) => { e.stopPropagation(); const live = renderTasksById.get(t.id); if (live && holdsDelegation(live)) openDelegationForm(live); },
-    "Open the form with its present limits. Nothing changes until you press Allow.", "b-sec");
-}
-const takeBackDelegationButton = (t, label = "Take back…") => taskAction(t, label, "delegateOff",
-  "Take back what this task’s session may do to the tasks it opened. The tasks it opened stay as they are. You confirm first.");
-// The form: the whole grant before it is given, each limit with its default. Allow sends the four
-// numbers to the editor, which runs `delegate`; Cancel, Escape or closing it sends nothing.
-function openDelegationForm(t) {
-  const d = holdsDelegation(t) ? t.delegation : null, limit = Math.max(1, Number(state.limit) || 1);
-  const box = (key, label, value, hint, max) => {
-    const input = el("input", { type: "number", min: "1", step: "1", value: String(value), ariaLabel: label, ...(max ? { max: String(max) } : {}), data: { limit: key } });
-    return { key, label, input, node: field(label, input, el("p", { className: "muted", textContent: hint })) };
-  };
-  const boxes = [
-    box("open", "Open at once", d ? d.open : 4, "Tasks it opened that are not done yet. Default 4."),
-    box("total", "Opened in all", d ? d.total : 100, "Every task it opens while it holds this grant, done ones too. Default 100."),
-    box("depth", "Levels deep", d ? d.depth : 4, "A task it opens is 1 level deep, and one that task opens is 2. At most 8. Default 4.", 8),
-    box("running", "Running at once", d ? Math.min(d.running || limit, limit) : limit, `Tasks it opened that run at the same time. The board’s limit is ${limit}, which is also the most it can be. Default ${limit}.`, limit),
-  ];
-  const dlg = el("dialog", { className: "vs ea-dialog deleg-form", ariaLabel: d ? `Change the delegation of ${t.title}` : `Allow ${t.title} to delegate` });
-  const problem = el("p", { className: "ln err", role: "alert", hidden: true });
-  const allow = button("Allow", () => {
-    const limits = {};
-    for (const b of boxes) {
-      const text = b.input.value.trim();
-      if (!/^\d{1,9}$/.test(text) || Number(text) < 1) { problem.textContent = `${b.label} must be a whole number above 0.`; problem.hidden = false; b.input.focus(); return; }
-      limits[b.key] = Number(text);
-    }
-    dlg.close();
-    send("delegateForm", { id: t.n, ...limits });
-  }, d ? "Change its limits to these. The command answers with what it allows now." : "Give this grant. The command answers with what it allows.", "b-pri");
-  dlg.append(el("div", { className: "row" }, el("h2", { textContent: d ? `Change #${t.id}’s delegation` : `Allow #${t.id} to delegate` }), el("span", { className: "sp" }),
-    button("Cancel", () => dlg.close(), "Close this form. Nothing changes.", "b-sec"), allow),
-    el("p", { className: "deleg-about", textContent: DELEGATE_ABOUT }),
-    ...(d ? [el("p", { className: "muted", textContent: `Now: ${delegationUse(d)}. ${delegationGiven(d)}`.trim() })] : []),
-    el("div", { className: "form deleg-limits" }, ...boxes.map((b) => b.node)),
-    problem,
-    el("p", { className: "muted", textContent: DELEGATE_MORE }));
-  dlg.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target?.matches?.("input")) { e.preventDefault(); allow.click(); } });
-  dlg.addEventListener("close", () => dlg.remove(), { once: true });
-  openDialog(dlg); boxes[0].input.focus(); boxes[0].input.select();
-}
-// The Details row: what the grant allows and how much is used, with Change limits… and Take back…;
-// or, for a task opened under one, who opened it.
+// The Details row of a task a session opened: who opened it.
 function delegationFacts(t) {
-  if (holdsDelegation(t)) return ["Delegation", `${delegationUse(t.delegation)}. ${delegationGiven(t.delegation)}`.trim(), "What its session may do to the tasks it opens. Only you give, change or take back this grant."];
   if (openedUnder(t)) return ["Delegation", el("span", {}, ...openedUnderParts(t)), openedUnderWords(t)];
   return null;
 }
-const delegationActs = (t) => (holdsDelegation(t) ? el("div", { className: "acts deleg-acts" }, changeDelegationButton(t), takeBackDelegationButton(t)) : null);
 // Who did what under a grant, or to a task opened under one: the command's record (`show ID --json`,
 // detail.delegation_log), newest first. Read when the card opens, and again when the grant changes
 // or the feed shows a new delegation event for it.
@@ -538,15 +475,6 @@ function cardActions(t, full) {
   if (finishing() && t.checks === "failed" && ranChecks && ranChecks.passed === false && t.state !== "done") {
     card.push(taskAction(t, "Fix it", "fixChecks", "Leave what its failed checks said for its session, asking it to fix the cause. A held session gets it typed in. Run checks again afterwards."));
   }
-  // With a 0.17.0 command: the person lets this task's session act on the tasks it opens, within
-  // limits, from a form that shows the whole grant first; a task that holds one offers its change and
-  // its taking back instead. Nothing a button of his does changes because of a grant.
-  if (mayAllowDelegation(t)) {
-    rest.push(button("Allow delegation…", (e) => { e.stopPropagation(); const live = renderTasksById.get(t.id); if (live && mayAllowDelegation(live)) openDelegationForm(live); },
-      "Let this task’s session start, stop, edit and close the tasks it opens, within limits you set. A form shows the whole grant first, and nothing changes until you press Allow.", "b-sec"));
-  } else if (holdsDelegation(t)) {
-    rest.push(changeDelegationButton(t, "Change delegation limits…"), takeBackDelegationButton(t, "Take back delegation…"));
-  }
   rest.push(button("Add subtask", (e) => { e.stopPropagation(); composeSubtask(t); }, "Queue a new task under this one", "b-sec", "branch"));
   // An older command changes a title only while no session runs it (edit --title); 0.14.0 at any
   // time. A Claude conversation that runs keeps the name it was started with.
@@ -797,8 +725,8 @@ function noticeChips(t) {
   return chips;
 }
 function cardChips(t) {
-  // A grant of delegation it holds, or the task whose session opened it under one (0.17.0).
-  const chips = [chipEl(`#${t.id}`, "", `Task ${t.id}`), ...noticeChips(t), delegationChip(t), openedUnderChip(t)].filter(Boolean);
+  // The task whose session opened it (0.17.0).
+  const chips = [chipEl(`#${t.id}`, "", `Task ${t.id}`), ...noticeChips(t), openedUnderChip(t)].filter(Boolean);
   if (waiting(t)) chips.push(chipEl(`Waits for ${numbered(waitsFor(t))}`, "", "It can start once each of these is done"));
   const next = continuedNext(t);
   if (next) {
@@ -1296,7 +1224,7 @@ function detailsView(t) {
     t.provider ? ["Agent", [providerLabel(t), t.model, t.effort && `${effortName(t.provider, t.effort)} effort`].filter(Boolean).join(" · ")] : null, startedAs,
     t.account ? ["Account", t.account] : moved ? ["Account", "Default account"] : null, moved ? ["Account usage", moved.text, moved.title] : null,
     t.permission ? ["Permissions", permissionName(t.provider, t.permission)] : null,
-    // With a 0.17.0 command: the grant it holds, or who opened it under one.
+    // With a 0.17.0 command: who opened it, when a session did.
     delegationFacts(t),
     // With a 0.18.0 command: why a task whose turn ended is still in Running, and until when.
     backgroundFacts(t),
@@ -1304,7 +1232,7 @@ function detailsView(t) {
     t.exitCode != null ? ["Exit code", String(t.exitCode)] : null, ["Created", stamp(t.createdAt)], ["Changed", stamp(t.updatedAt)],
   ].filter(Boolean);
   return [el("dl", { className: "facts" }, ...facts.flatMap(([k, v, title]) => [el("dt", { textContent: k }),
-    typeof v === "string" ? el("dd", { textContent: v, ...(title ? { title } : {}) }) : el("dd", { ...(title ? { title } : {}) }, v)])), delegationActs(t), ranNote];
+    typeof v === "string" ? el("dd", { textContent: v, ...(title ? { title } : {}) }) : el("dd", { ...(title ? { title } : {}) }, v)])), ranNote];
 }
 // A triple click on an open task's title shows its session, as Show does (F67 in the original app's
 // list). The editor says so when there is none to show.

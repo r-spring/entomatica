@@ -3446,6 +3446,8 @@ fn delegation() {
     run(None, &["add", "--prompt", "Lead the work", "Lead"]);
     run(None, &["add", "--provider", "grok", "--place", "held", "--prompt", "Go", "Not below"]);
 
+    // With the default turned off, only a grant the user gives counts.
+    run(None, &["pref", "ui.auto_delegate", "--value", "0"]);
     // Without the grant a session is refused stop and close, in words that say the user grants it.
     for args in [&["stop", "2"][..], &["close", "2"]] {
         let said = refused(lead, args);
@@ -3554,6 +3556,14 @@ fn delegation() {
     let said = refused(lead, &["stop", "3"]);
     assert!(said.contains("unless the user lets task #1 delegate"), "{said}");
     assert!(bench.task(1).get("delegation").is_none());
+
+    // By default every session has it, with nothing given: it stops what it opened, and no more.
+    run(None, &["pref", "ui.auto_delegate", "--clear"]);
+    run(lead, &["start", "6"]);
+    until("#6 to be ready", || bench.ok(&["screen", "6"]).contains("grok-ready"));
+    assert!(refused(lead, &["stop", "2"]).contains("Task #2 is not below #1"));
+    assert!(run(lead, &["stop", "6"]).contains("#6 is stopping"));
+    until("#6 to be in Review", || bench.task(6)["state"] == "review");
 }
 
 // A Claude turn that ends while work it started still runs stays in Running, with what it waits

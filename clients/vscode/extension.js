@@ -225,7 +225,8 @@ function policyPrefArgs(config) {
   return POLICY_PREF_MAP.map(({ setting, pref, kind }) => {
     const raw = config.get(setting);
     if (kind === 'bool') {
-      const value = raw === true ? '1' : '';
+      // Delegation is the command's default, so only turning it off is said.
+      const value = pref === 'ui.auto_delegate' ? (raw === false ? '0' : '') : raw === true ? '1' : '';
       return { pref, value, args: value ? ['pref', pref, '--value', value] : ['pref', pref, '--clear'] };
     }
     const n = Number(raw);
@@ -298,16 +299,11 @@ const TIMER_MOST = 60 * 60 * 1000; // one timer for the earliest schedule, looke
 const START_SEEN = 15000; // how long a scheduled start has to leave Queued before it is said to have failed
 const RUN_READ_FRESH = 60; // a sign-in asked less than a minute ago is left alone at a task's start or end
 const DAILY_DAYS = 14;
-// With a 0.17.0 command: delegation with limits. The person lets one task's session start, stop,
-// edit and close the tasks it opens (`delegate ID --open N --total N --depth N --running N`),
-// changes the limits with the same verb, and takes it back (`delegate ID --off`). This window runs
-// `delegate` only from his click on the form's Allow, or on his yes to Take back: never by itself,
-// never for a session. After the idea of F117 and F189 in the original app's list
-// (docs/parity/FEATURES.md, "Allow delegation" and its limits; Robert's own
-// Entomatical, r-spring/entomatical development/entomatica at 1a7e7f0, GNU GPL version 3). Changed:
-// the original dropped its menu item and lets every card control its subcards; here the grant is
-// explicit, its limits are the command's, and every act under it is the command's record, which
-// this window only reads (`show ID --json`, detail.delegation_log).
+// With a 0.17.0 command: every task's session may run subtasks of its own, unless the setting
+// entomatica.delegation.autoOnSubcard is off. After the idea of F117 and F189 in the original app's
+// list (docs/parity/FEATURES.md; Robert's own Entomatical, r-spring/entomatical
+// development/entomatica at 1a7e7f0, GNU GPL version 3). The limits and the record of every act are
+// the command's; this window only reads them (`show ID --json`, detail.delegation_log).
 const DELEGATING = '0.17.0';
 // With 0.26.0: `finish` accepts `--verbose` (every git command, stdout/stderr, and step) and
 // `--kill-helpers` (reap orphan worktree helpers safely), and `continue` accepts `--permission`,
@@ -319,12 +315,6 @@ const FINISH_LOG_TAIL = 6000;
 const PR_CLI = '0.21.0';
 const WAVE5_CLI = '0.22.0';
 const GROK_PANELING = '0.22.0';
-const DELEGATE_LIMITS = [
-  ['open', 'Open at once'],
-  ['total', 'Opened in all'],
-  ['depth', 'Levels deep'],
-  ['running', 'Running at once'],
-];
 
 // What the person is told once, before the first task opens in Codex's panel.
 const CODEX_QUESTION = [
@@ -2523,45 +2513,7 @@ class Client {
     webview.postMessage({ type: 'daily', daily: ok ? daily : null, error: ok ? '' : out.error || 'The command answered with something this board cannot read.' });
   }
 
-  // ---- Delegation with limits ---------------------------------------------------------------------
-  // With a 0.17.0 command. Only the person's click runs `delegate`: Allow on the form a card opens
-  // (Allow delegation… or Change limits…), which the page sends as `delegateForm`, and his yes to
-  // Take back. The page sends what was typed; this window checks only that the task is on this
-  // board and that each limit is a whole number above 0, and leaves every other judgment to the
-  // command, whose sentence or refusal is shown as it words it. Nothing is typed into a session,
-  // and no session is started, stopped or changed here: the command leaves the session a message.
-
-  // Allow on the form: the four limits, each a whole number above 0, or nothing runs.
-  async delegateTask(id, message) {
-    const task = this.task(id);
-    if (!task || !this.awake()) return;
-    if (!this.delegating()) return this.tooOld('Delegation', DELEGATING);
-    const args = ['delegate', String(id)];
-    for (const [key, label] of DELEGATE_LIMITS) {
-      const value = message[key];
-      if (!Number.isSafeInteger(value) || value < 1) {
-        vscode.window.showErrorMessage(`Entomatica: ${label} must be a whole number above 0. Nothing was run, and #${id}\u2019s delegation is as it was.`);
-        return;
-      }
-      args.push('--' + key, String(value));
-    }
-    return this.run(args, true);
-  }
-
-  // Take back: asked once, in a question the page cannot answer, and run only on yes.
-  async undelegateTask(id) {
-    const task = this.task(id);
-    if (!task || !this.awake()) return;
-    if (!this.delegating()) return this.tooOld('Delegation', DELEGATING);
-    const yes = 'Take back';
-    const detail = [
-      `Task #${id}\u2019s session can no longer stop or close other tasks. The tasks it opened stay as they are.`,
-      'Its session is told. You can allow delegation again at any time.',
-    ];
-    const answer = await vscode.window.showWarningMessage(`Take back the delegation of task #${id} ${short(task.title)}?`, { modal: true, detail: detail.join('\n\n') }, yes);
-    if (answer === yes) await this.run(['delegate', String(id), '--off'], true);
-  }
-
+  // ---- Delegation ---------------------------------------------------------------------------------
   // Who did what under a grant, for an open card: `show ID --json`, which only reads. The page that
   // asked is told the record, or why it could not be read.
   async readDelegationLog(id, webview) {
@@ -5423,6 +5375,20 @@ class Client {
     return 'terminal';
   }
 
+  // The tasks at work below this one that a session opened, at any depth. A subtask the person added
+  // is theirs, and is not one of them.
+  openedBelow(id) {
+    const found = [];
+    const seen = new Set([id]);
+    for (let level = [id]; level.length;) {
+      const next = this.board.tasks.filter((x) => level.includes(x.parent) && !seen.has(x.id));
+      for (const x of next) seen.add(x.id);
+      found.push(...next.filter((x) => x.delegated_under && ['starting', 'running'].includes(x.state)));
+      level = next.map((x) => x.id);
+    }
+    return found;
+  }
+
   async stopAnywhere(task, yes) {
     const id = task.id;
     const name = `#${id} ${short(task.title)}`;
@@ -5437,9 +5403,20 @@ class Client {
       claude: `The process that runs its conversation in Claude Code\u2019s panel ends it, and everything it started, within a few seconds. The panel then shows the conversation as ended. The task moves to Review. ${kept}`,
       terminal: `The command that runs it in its terminal${here ? ' in this window' : ''} ends its program, and everything that program started, within a few seconds. The task moves to Review. ${kept}`,
     };
-    const answer = await vscode.window.showWarningMessage(`Stop task ${name}?`, { modal: true, detail: details[this.stopPlace(task)] }, yes);
+    const under = this.openedBelow(id);
+    const also = under.length ? `\n\nThis also stops what it started: ${under.map((x) => `#${x.id} ${short(x.title)}`).join(', ')}.` : '';
+    const answer = await vscode.window.showWarningMessage(`Stop task ${name}?`, { modal: true, detail: details[this.stopPlace(task)] + also }, yes);
     if (answer !== yes) return;
     const out = await this.runQuiet(['stop', String(id)]);
+    // The task itself first, so that it starts nothing more. Only what the question named.
+    const missed = [];
+    for (const { id: child } of under) {
+      const now = this.task(child);
+      if (!now || !['starting', 'running'].includes(now.state)) continue;
+      const done = await this.runQuiet([now.ticket ? 'requeue' : 'stop', String(child)]);
+      if (!done.ok) missed.push(`#${child}: ${done.error}`);
+    }
+    if (missed.length) vscode.window.showErrorMessage(`Entomatica: not everything ${name} started could be stopped. ${missed.join(' ')}`);
     await this.changed();
     if (out.ok) {
       vscode.window.showInformationMessage('Entomatica: ' + (out.stdout.trim() || `${name} is stopping.`));
@@ -7076,12 +7053,7 @@ class Client {
         return id && ['reset', 'at', 'cancel'].includes(message.how) ? this.scheduleTask(id, message.how) : undefined;
       case 'usageDaily':
         return this.readDaily(webview);
-      // With a 0.17.0 command: Allow on a card's delegation form ({ id, open, total, depth, running }),
-      // Take back ({ id }), asked first here, and the record of who did what, for an open card.
-      case 'delegateForm':
-        return id ? this.delegateTask(id, message) : undefined;
-      case 'delegateOff':
-        return id ? this.undelegateTask(id) : undefined;
+      // With a 0.17.0 command: the record of who did what, for an open card.
       case 'delegationLog':
         return id ? this.readDelegationLog(id, webview) : undefined;
       case 'promptBuild':

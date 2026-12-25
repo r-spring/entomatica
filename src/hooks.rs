@@ -524,9 +524,25 @@ fn engine_name() -> String {
 }
 
 /// What a session whose task holds a grant of delegation is told of it, with the grant's limits as
-/// they stand. None for a task with no grant.
+/// they stand: its own, the one it falls under, or the default every task has. None when the user
+/// turned delegation off and it holds none.
 pub(crate) fn delegation_brief(db: &Board, task: u32) -> Option<String> {
-    let grant = db.grant(task).ok().flatten()?;
+    use crate::board::delegation::{auto_delegate_enabled, default_limits, TOTAL};
+    let own = db.grant(task).ok().flatten();
+    let grant = if own.is_some() || !auto_delegate_enabled(db) {
+        own?
+    } else if let Some(holder) = db.under_grant(task).ok()? {
+        db.grant(holder).ok().flatten()?
+    } else {
+        let limits = default_limits(db);
+        serde_json::json!({
+            "open": limits.open,
+            "total": limits.total.unwrap_or(TOTAL),
+            "depth": limits.depth,
+            "running": limits.running,
+            "used": { "total": 0 },
+        })
+    };
     let n = |key: &str| grant[key].as_u64().unwrap_or(0);
     Some(format!(
         "The user lets task #{task} delegate: start, stop, edit and close the tasks this session opens, \

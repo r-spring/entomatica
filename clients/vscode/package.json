@@ -581,8 +581,8 @@
         },
         "entomatica.delegation.autoOnSubcard": {
           "type": "boolean",
-          "default": false,
-          "description": "Automatically grant scoped delegation on a task's first subcard (syncs board pref ui.auto_delegate)."
+          "default": true,
+          "description": "Every task's session can open, start and stop subtasks of its own. Turn this off to keep that to yourself."
         },
         "entomatica.checks.timeoutSeconds": {
           "type": "integer",
