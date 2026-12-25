@@ -335,6 +335,8 @@ fn app_server(record: &Path) -> i32 {
     };
     let (mut threads, mut turns) = (0, 0);
     let mut turn = String::new();
+    // The threads that have had a message. The real server lists no other.
+    let mut listed: Vec<Value> = Vec::new();
     for line in io::stdin().lines() {
         let Ok(line) = line else { break };
         let mut log = fs::OpenOptions::new().create(true).append(true).open(record.join("codex.server")).unwrap();
@@ -361,6 +363,11 @@ fn app_server(record: &Path) -> i32 {
             (Some("test/say"), None) => {
                 let thread = "thread-1";
                 match params["what"].as_str().unwrap() {
+                    "prompted" => {
+                        listed.push(json!({ "id": thread, "name": null, "preview": "Build the shed" }));
+                        say(json!({ "method": "item/completed", "params": { "threadId": thread, "turnId": turn,
+                            "item": { "id": "item-0", "type": "userMessage", "content": [] } } }));
+                    }
                     "started" => say(json!({ "method": "turn/started", "params": { "threadId": thread,
                         "turn": { "id": turn, "status": "inProgress", "items": [] } } })),
                     "approval" => say(json!({ "id": 100, "method": "item/commandExecution/requestApproval",
@@ -374,6 +381,7 @@ fn app_server(record: &Path) -> i32 {
                     other => panic!("The stand-in cannot say {other}"),
                 }
             }
+            (Some("thread/list"), Some(id)) => say(json!({ "id": id, "result": { "data": listed } })),
             (Some(_), Some(id)) => say(json!({ "id": id, "result": {} })),
             (None, Some(id)) if id == 100 => say(json!({ "method": "serverRequest/resolved",
                 "params": { "threadId": "thread-1", "requestId": 100 } })),
@@ -2887,15 +2895,32 @@ fn codex_panel() {
     let task = bench.task(1);
     assert_eq!((task["state"].as_str(), task["session"].as_str()), (Some("running"), Some("thread-1")));
 
+    // As the tab opens, the extension asks once what to title it with. The server does not list the
+    // thread yet, so the question waits for the first message. It does not say that the panel has
+    // the thread open. The same question from a panel, which has a time limit, does not wait.
+    let lookup = |id: &str| json!({ "id": id, "method": "thread/list", "params": { "includedThreadIds": ["thread-1"], "limit": 50 } });
+    extension.send(lookup("extension-request:7"));
+    extension.send(lookup("app-server-manager:8"));
+    assert_eq!(extension.next("the answer to the panel's own list"), json!({ "id": "app-server-manager:8", "result": { "data": [] } }));
+
     // The prompt waits until the extension's own traffic names the thread.
     thread::sleep(Duration::from_millis(1500));
     assert!(!server_log().contains("turn/start"));
+    assert!(!server_log().contains("extension-request:7"));
     extension.send(json!({ "id": 2, "method": "thread/resume", "params": { "threadId": "thread-1" } }));
     assert_eq!(extension.next("the answer to the extension's own request")["id"], 2);
     until("the prompt to be sent", || server_log().contains("turn/start"));
     let turn: Value = server_log().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).find(|m| m["method"] == "turn/start").unwrap();
     assert_eq!(turn["params"]["input"][0]["text"], "Build the shed");
     assert_eq!(turn["params"]["effort"], "high");
+
+    // The first message is in: the tab's title is looked up now, and later lookups do not wait.
+    extension.send(json!({ "method": "test/say", "params": { "what": "prompted" } }));
+    assert_eq!(extension.next("the first message")["params"]["item"]["type"], "userMessage");
+    let titled = extension.next("the answer to the title lookup");
+    assert_eq!((titled["id"].as_str(), titled["result"]["data"][0]["preview"].as_str()), (Some("extension-request:7"), Some("Build the shed")));
+    extension.send(lookup("extension-request:9"));
+    assert_eq!(extension.next("the answer to a later lookup")["id"], "extension-request:9");
 
     // The turn's state reaches the board: working, waiting for the person, working, idle.
     extension.send(json!({ "method": "test/say", "params": { "what": "started" } }));
