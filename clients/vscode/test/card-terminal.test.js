@@ -174,6 +174,60 @@ process.stdin.on('end', () => process.exit(0));
   }
 });
 
+const soon = () => new Promise((resolve) => setImmediate(resolve));
+// A host whose attaches are fake children, in the order they were started, and what its pages were told.
+function fakeHost(extra = {}) {
+  const children = [], posted = [];
+  const host = new ct.CardTerminalHost({
+    cliPath: () => 'entomatica', root: () => 'C:/work', command: () => '0.19.0', settings: () => ct.readSettings(undefined),
+    spawn: () => { const child = fakeChild(); children.push(child); return child; },
+    post: (page, message) => posted.push({ page, ...message }), ...extra,
+  });
+  return { host, children, posted };
+}
+
+test('Fit to card resizes the session again after another terminal changed its size', async () => {
+  const { host, children, posted } = fakeHost();
+  const page = {};
+  host.handle({ type: 'cardTermOpen', id: 4, gen: 1 }, page);
+  const [child] = children;
+  const sizes = () => new ct.FrameParser().push(Buffer.concat(child.written)).filter((f) => f.tag === TAG.RESIZE).map((f) => ct.readSize(f.payload));
+  child.stdout.write(frames([TAG.SIZE, ct.sizeBytes(120, 40)]));
+  await soon();
+  host.handle({ type: 'cardTermResize', id: 4, gen: 1, cols: 80, rows: 20 }, page);
+  child.stdout.write(frames([TAG.SIZE, ct.sizeBytes(80, 20)]));
+  await soon();
+  // A terminal attached to the same session is made larger, and the page is told.
+  child.stdout.write(frames([TAG.SIZE, ct.sizeBytes(120, 40)]));
+  await soon();
+  assert.deepEqual(posted.filter((m) => m.type === 'cardTermSize').map((m) => m.cols), [120, 80, 120]);
+  host.handle({ type: 'cardTermResize', id: 4, gen: 1, cols: 80, rows: 20 }, page);
+  await soon();
+  assert.deepEqual(sizes(), [{ cols: 80, rows: 20 }, { cols: 80, rows: 20 }]);
+  host.dispose();
+});
+
+test('an attach that was replaced says nothing more to the page, whose count starts again at 1 when it reloads', async () => {
+  const { host, children, posted } = fakeHost();
+  const page = {};
+  host.handle({ type: 'cardTermOpen', id: 4, gen: 1 }, page);
+  children[0].stdout.write(frames([TAG.SIZE, ct.sizeBytes(80, 24)]));
+  await soon();
+  // The page reloaded: the same task, and the same count as before.
+  host.handle({ type: 'cardTermOpen', id: 4, gen: 1 }, page);
+  children[1].stdout.write(frames([TAG.SIZE, ct.sizeBytes(80, 24)]));
+  await soon();
+  posted.length = 0;
+  children[0].stdout.write(frames([TAG.OUTPUT, 'x'.repeat(ct.BATCH_BYTES)], [TAG.EXIT, exitBytes(0)]));
+  await soon();
+  children[0].emit('close', 0);
+  assert.deepEqual(posted, [], 'the old attach is over for this page');
+  children[1].stdout.write(frames([TAG.OUTPUT, 'y'.repeat(ct.BATCH_BYTES)]));
+  await soon();
+  assert.deepEqual(posted.map((m) => [m.type, m.data[0]]), [['cardTermData', 'y']]);
+  host.dispose();
+});
+
 test('close is idempotent, clears timer on sync end throw, oversized frame stops processing, and MAX_HISTORY caps attach', async () => {
   const child = fakeChild();
   let endCalls = 0;

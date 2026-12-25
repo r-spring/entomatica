@@ -199,6 +199,8 @@ class CardTerminalSession extends EventEmitter {
         if (!size) continue;
         this.flush();
         this.sized = true;
+        // Another terminal changed it: the size asked for last is no longer the session's.
+        if (`${size.cols}x${size.rows}` !== this.lastSize) this.lastSize = '';
         this.emit('size', size);
       } else if (tag === TAG.HISTORY) {
         this.flush();
@@ -372,19 +374,19 @@ class CardTerminalHost {
     if (!sessions) this.pages.set(webview, (sessions = new Map()));
     const entry = { gen, session };
     sessions.set(id, entry);
-    const current = () => sessions.get(id) === entry;
-    session.on('size', (size) => tell('cardTermSize', size));
-    session.on('history', (data) => tell('cardTermHistory', { data }));
-    session.on('output', (data) => tell('cardTermData', { data }));
-    session.on('exit', ({ code }) => tell('cardTermExit', { code }));
-    session.on('fallback', (why) => {
-      if (current()) sessions.delete(id);
-      tell('cardTermFallback', why);
+    // Only the attach the page has now is heard. A page that reloads counts from 1 again, so an
+    // older attach that is still ending could not be told apart there.
+    const hear = (event, type) => session.on(event, (what) => {
+      if (sessions.get(id) !== entry) return;
+      if (event === 'fallback' || event === 'closed') sessions.delete(id);
+      tell(type, typeof what === 'string' ? { data: what } : what);
     });
-    session.on('closed', (why) => {
-      if (current()) sessions.delete(id);
-      tell('cardTermClosed', why);
-    });
+    hear('size', 'cardTermSize');
+    hear('history', 'cardTermHistory');
+    hear('output', 'cardTermData');
+    hear('exit', 'cardTermExit');
+    hear('fallback', 'cardTermFallback');
+    hear('closed', 'cardTermClosed');
     try {
       session.start();
     } catch (error) {
