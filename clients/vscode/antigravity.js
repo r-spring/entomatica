@@ -116,6 +116,9 @@ function conversationsFrom(answer, platform = process.platform) {
     };
     if (parent) entry.parent = parent;
     if (root) entry.root = root;
+    // The title Antigravity shows for it: the one the person gave it there, else the one it made.
+    const title = [s.annotations && s.annotations.title, s.summary].map((v) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '')).find(Boolean);
+    if (title) entry.title = title;
     out.set(id, entry);
   }
   const propagate = (ids, apply) => {
@@ -295,14 +298,13 @@ function tabHtml(iframeUrl, origin, state) {
   ].join('\n');
 }
 
-// A tab's saved state, read back after a reload: { conversation, title?, folder? }, or nothing.
+// A tab's saved state, read back after a reload: { conversation, folder? }, or nothing.
 function savedState(raw) {
   if (!raw || typeof raw !== 'object') return undefined;
   const conversation = typeof raw.conversation === 'string' && raw.conversation ? raw.conversation : undefined;
   if (!conversation) return undefined;
   return {
     conversation,
-    ...(typeof raw.title === 'string' && raw.title ? { title: raw.title } : {}),
     ...(typeof raw.folder === 'string' && raw.folder ? { folder: raw.folder } : {}),
   };
 }
@@ -608,8 +610,9 @@ function create(host) {
     },
 
     // Everything a webview needs to show the conversation in a tab of its own, with a token minted
-    // for this one open. Throws NO_TOKEN when the server gives none.
-    async tab(conversation, { title, folder, dark = true } = {}) {
+    // for this one open. Throws NO_TOKEN when the server gives none. The title is what Antigravity
+    // calls its own panel: the window puts the conversation's own title there once it has one.
+    async tab(conversation, { folder, dark = true } = {}) {
       if (!conversation) throw new Error('The Antigravity panel needs a conversation to show.');
       const api = await waitForApi(false);
       if (!named(api)) throw new Error(NO_SERVER);
@@ -627,9 +630,9 @@ function create(host) {
         bootstrapToken: token, workspaceUri: folder ? host.fileUri(folder) : undefined,
         theme: dark ? 'dark' : 'light', platform: web ? 'web' : 'electron',
       });
-      const state = { conversation, ...(title ? { title } : {}), ...(folder ? { folder } : {}) };
+      const state = { conversation, ...(folder ? { folder } : {}) };
       return {
-        viewType: VIEW_TYPE, title: title ? `Antigravity · ${title}` : 'Antigravity',
+        viewType: VIEW_TYPE, title: 'Antigravity',
         options: { enableScripts: true, retainContextWhenHidden: true },
         url, origin, html: tabHtml(url, origin, state), state,
       };

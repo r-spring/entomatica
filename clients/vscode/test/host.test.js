@@ -762,9 +762,9 @@ test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its con
   // The tab's page is the module's, with a token minted for this one open.
   assert.equal(tabs.length, 1);
   assert.equal(tabs[0].viewType, 'entomatica.antigravityTab');
-  assert.equal(tabs[0].title, 'Antigravity \u00b7 Panel');
+  assert.equal(tabs[0].title, 'Antigravity', 'the board puts no title of its own on it');
   const url = agyModule.tabUrl(4100, 'conv-1', { bootstrapToken: 'boot', workspaceUri: hub.fileUri(s.root), theme: 'dark', platform: 'electron' });
-  assert.equal(tabs[0].webview.html, agyModule.tabHtml(url, 'http://127.0.0.1:4100', { conversation: 'conv-1', title: 'Panel', folder: s.root }));
+  assert.equal(tabs[0].webview.html, agyModule.tabHtml(url, 'http://127.0.0.1:4100', { conversation: 'conv-1', folder: s.root }));
 
   // A change in the hub's list reaches the owner, once.
   hub.summaries['conv-1'].waitingSteps = [{ step: 1 }];
@@ -774,6 +774,14 @@ test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its con
   hub.summaries['conv-1'].status = 'CASCADE_RUN_STATUS_RUNNING';
   await s.client.followPanels();
   assert.deepEqual(owners[0].asked.slice(2), [{ state: 'waiting' }, { state: 'running' }]);
+
+  // Its tab takes the title Antigravity gives the conversation, and follows a change of it.
+  hub.summaries['conv-1'].summary = 'Look around the project';
+  await s.client.followPanels();
+  assert.equal(tabs[0].title, 'Look around the project');
+  hub.summaries['conv-1'].annotations = { title: 'Tour' };
+  await s.client.followPanels();
+  assert.equal(tabs[0].title, 'Tour');
 
   // Show brings its tab forward; a line from the card goes into the conversation.
   await s.say({ type: 'show', id: 1 });
@@ -2722,6 +2730,25 @@ test('finishReview stops, closes panel first, streams verbose output, and fixFin
     ['--provider', '--model', '--effort', '--permission', '--place', '--account'].map((flag) => customCall[customCall.indexOf(flag) + 1]),
     ['claude', 'sonnet', 'medium', 'auto', 'panel', 'acct1'],
   );
+});
+
+test('Finish finds an Antigravity tab restored by a reload and not shown since by the title Antigravity gave its conversation', async (t) => {
+  const s = await open(t, true, { command: '0.26.0' });
+  const task = { id: 4, title: 'Look around', provider: 'antigravity', place: 'panel', session: 'conv-abc123' };
+  const tab = (label) => ({ label, input: { viewType: 'mainThreadWebview-entomatica.antigravityTab' } });
+  const mine = tab('Tour of the project');
+  const closed = [];
+  s.vscode.window.tabGroups = { all: [{ tabs: [mine, tab('Another conversation')] }], close: async (tabs) => void closed.push(...tabs) };
+  const listed = new Map([['conv-abc123', { title: 'Tour of the project' }], ['conv-other', { title: 'Another conversation' }]]);
+  s.client.antigravity = () => ({ conversations: async () => listed });
+  await s.client.closeTaskPanel(task, () => {});
+  assert.deepEqual(closed, [mine]);
+
+  // Two conversations with one title: neither tab is taken for the task's.
+  closed.length = 0;
+  listed.get('conv-other').title = 'Tour of the project';
+  await s.client.closeTaskPanel(task, () => {});
+  assert.deepEqual(closed, []);
 });
 
 test('finishReview serializes concurrent finishes, broadcasts progress, and offers Finish Locally on remote failure', async (t) => {
