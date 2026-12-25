@@ -2261,7 +2261,7 @@ test('Carry on ends a running session only after a yes and goes on once it has e
   s.fake.answers.next.next = null;
   const sent = s.fake.sent('continue').filter((args) => !args.includes('--check')).length;
   await page.tell({ type: 'carryOn', id: 2, attempt: 1, state: 'review', choice: { ...form, next: true } });
-  assert.match(s.shown.warnings.join('\n'), /no other Claude sign-in can take #2 At its limit now/);
+  assert.match(s.shown.warnings.join('\n'), /no other Claude account can take #2 At its limit now/);
   assert.equal(s.fake.sent('continue').filter((args) => !args.includes('--check')).length, sent);
 });
 
