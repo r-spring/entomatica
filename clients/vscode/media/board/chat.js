@@ -208,8 +208,7 @@
 
   function cbOpenCardLink(id) {
     cbCloseDrawer();
-    const n = Number(id);
-    openCard(Number.isFinite(n) ? n : id);
+    openCard(String(id));
   }
 
   function cbRenderMessages(msgs, jumpToBottom) {
