@@ -1,40 +1,42 @@
-// Entomatica board page, the bar above every original look: back, counts, search, the layout of
-// this view, controls and appearance. Also peeking at a card, going back to what was being read and
+// Entomatica board page, the bar above every original look: back, counts, search, controls and
+// appearance. Also peeking at a card, going back to what was being read and
 // the keys that move between cards.
 //
 // Adapted from Robert's own Entomatical board (the reference snapshot in this repository, imported
 // from r-spring/entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
 //   media/board/entomatica.js
-// Changed: the layout and appearance a view shows are stored by the command (the shared look), with
-// this view's own layout kept beside it. The control presets are one switch, Everyday or Full, in
+// Changed: the layout and appearance every view shows are stored by the command (the shared look),
+// and picked in Controls. The control presets are one switch, Everyday or Full, in
 // the shared look. Controls also holds this board's card size, the order set by hand and the parts
 // of an open card (arrange.js). The draft copied between views, the delivery preview and the composer's folding
 // groups are not here. A question is the line a session
 // said when it asked, since the command has no planner. A click outside Controls closes it.
 const eaSaved = savedDrafts.boardUi?.edition || {};
-const ea = {
-  look: knownLook(eaSaved.look) || "", history: [], laneFocus: new Map(), undo: null, created: "",
-};
-lookOverride = ea.look || null;
+const ea = { history: [], laneFocus: new Map(), undo: null, created: "" };
 document.body.classList.add("entomatica");
-function eaPreferences() {
-  return { look: ea.look, workspaces: Entomatica.preferences() };
+const eaPreferences = () => ({ workspaces: Entomatica.preferences() });
+// A view could once keep a layout of its own. The first time such a view has the shared look, its
+// own layout is written there, so the board still opens as it was left: a side bar's becomes the one
+// layout, and what the others showed until then stays the layout of the board's tab.
+let eaOwnLook = eaSaved.look;
+function eaTakeOwnLook() {
+  const own = knownLook(eaOwnLook), was = sharedLook();
+  eaOwnLook = null;
+  if (!own || own === was || tabLook()) return;
+  saveLook({ ...(inTab ? {} : { layout: own }), parts: { ...(state.look?.parts || {}), "layout.tab": inTab ? own : was } });
 }
-const eaLookName = (id) => (id === "control" ? "Control Desk" : LOOK_IMPLS[id]?.workspace?.name || id[0].toUpperCase() + id.slice(1));
-function eaSelect(label, fn) {
-  const sel = el("select", { ariaLabel: label, title: label });
-  sel.onchange = () => { fn(sel.value); saveBoardUi(); };
-  return sel;
+// Another layout has other places to go back to, and nothing of the last one stays open over it.
+function eaNewLook() {
+  ea.history.length = 0; ea.undo = null;
+  Object.assign(boardUi, { filtersOpen: false, accounts: false, notifOpen: false });
 }
-const eaLayout = eaSelect("Layout for this view", (value) => {
-  ea.look = value; ea.history.length = 0; ea.undo = null; setLookOverride(value || null);
-  if (eaBar.hidden) firstShown("[data-ws-switch][aria-pressed=true]")?.focus({ preventScroll: true });
-});
-fillSelect(eaLayout, [["", "Shared layout"], ...LOOK_NAMES.map((x) => [x, eaLookName(x)])]);
-const eaPalette = eaSelect("Appearance", (value) => {
+const eaLookName = (id) => (id === "control" ? "Control Desk" : Entomatica.nameOf(id) || id[0].toUpperCase() + id.slice(1));
+const eaPalette = el("select", { ariaLabel: "Appearance", title: "Appearance" });
+eaPalette.onchange = () => {
+  const { value } = eaPalette;
   if (value === "edit") { eaPalette.value = state.look?.palette || "editor"; BoardTheme.openEditor(); return; }
   saveLook({ palette: value });
-});
+};
 const eaBack = button("Back", eaReturn, "Return to the card or view you were looking at before.", "b-sec", "left");
 const eaUndo = button("Undo clear", () => {
   if (!ea.undo) return;
@@ -56,7 +58,7 @@ const eaPrs = iconButton("Pull requests", "branch", () => { if (typeof BoardPr =
 eaPrs.title = "View open and recent pull requests on this project’s remote. Nothing is pushed or opened until you choose to.";
 const eaBarSp = el("span", { className: "sp" });
 const eaBar = el("div", { className: "vs ea-bar", role: "region", ariaLabel: "Entomatica" },
-  Entomatica.logo(), el("strong", { textContent: "Entomatica" }), eaBack, eaCounts, eaUndo, eaBarSp, eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaLayout, eaControls, eaSettings, eaPalette);
+  Entomatica.logo(), el("strong", { textContent: "Entomatica" }), eaBack, eaCounts, eaUndo, eaBarSp, eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaControls, eaSettings, eaPalette);
 boardRoot.before(eaBar);
 // The bell, Chat, Pull requests and Long Horizon are one set of buttons: in the bar, or at the foot of
 // a workspace, which draws a header of its own in the bar's place.
@@ -82,9 +84,7 @@ function eaSyncHeader() {
   if (sig !== paletteSig) { paletteSig = sig; fillSelect(eaPalette, choices); }
   const palette = state.look?.palette || "editor";
   eaPalette.value = choices.some(([v]) => v === palette) ? palette : "editor";
-  eaLayout.value = knownLook(ea.look) || "";
   eaPalette.title = isHighContrast() ? "High contrast keeps the editor’s colors" : "Appearance · shared by every board and client";
-  setText(eaLayout.options[0], "Shared · " + eaLookName(sharedLook()));
   if (ea.created) {
     const added = renderTasksById.get(ea.created);
     if (added) { announce(added.title + " · " + STATUS_INFO[columnOf(added)].word); ea.created = ""; }
@@ -95,14 +95,13 @@ const eaDialog = el("dialog", { className: "vs ea-dialog", ariaLabel: "Entomatic
 function eaShowControls() {
   settingsLive = [];
   const close = () => eaDialog.close(), then = (fn) => () => { close(); fn(); };
-  const shared = choose("Shared layout", LOOK_NAMES.map((x) => [x, eaLookName(x)]),
-    "Default board layout shared across all Entomatica views and clients for this project.");
-  shared.value = sharedLook();
-  shared.onchange = () => saveLook({ layout: shared.value });
-  const here = choose("Layout for this view", [["", "Follow the shared layout"], ...LOOK_NAMES.map((x) => [x, eaLookName(x)])],
-    "Override the layout in this specific view (sidebar or editor tab) only, or follow the shared layout.");
-  here.value = knownLook(ea.look) || "";
-  here.onchange = () => { eaLayout.value = here.value; eaLayout.onchange(); };
+  const looks = LOOK_NAMES.map((x) => [x, eaLookName(x)]);
+  const layout = choose("Layout", looks, "The layout of every Entomatica board on this computer.");
+  layout.value = sharedLook();
+  layout.onchange = () => saveLook({ layout: layout.value });
+  const tab = choose("Layout of the board in a tab", [["", "The same"], ...looks], "The board opened in an editor tab has more room, and can have another layout.");
+  tab.value = tabLook() || "";
+  tab.onchange = () => saveLook({ parts: { ...(state.look?.parts || {}), "layout.tab": tab.value || undefined } });
   // Everyday or Full, kept in the shared look like the layout above.
   const preset = choose("Controls shown", [["full", "Full · every control"], ["everyday", "Everyday · the specialist ones hidden"]],
     "Everyday hides Load handoff, Previous task, Manage saved prompts and Timeline. Full shows every control.");
@@ -110,8 +109,8 @@ function eaShowControls() {
   preset.onchange = () => saveLook({ preset: preset.value });
   eaDialog.replaceChildren(
     el("div", { className: "row" }, el("h2", { textContent: "Entomatica" }), el("span", { className: "sp" }), button("Close", close, "Close Controls. All changes apply immediately.", "b-sec")),
-    el("p", { textContent: "The shared layout and appearance are kept by the entomatica command, so every board and every client shows them. A view can also keep a layout of its own." }),
-    el("div", { className: "form" }, el("div", { className: "cmp-grid" }, field("Shared layout", shared), field("This view", here), field("Controls", preset))),
+    el("p", { textContent: "The layout and appearance are kept by the entomatica command, so every board and every client shows them." }),
+    el("div", { className: "form" }, el("div", { className: "cmp-grid" }, field("Layout", layout), field("In the board’s tab", tab), field("Controls", preset))),
     el("div", { className: "row" }, button("Appearance…", then(() => BoardTheme.openEditor()), "Customize colors, fonts, spacing, and saved themes for this board.", "b-sec", "layout"),
       button(`${state.occupied} of ${state.limit} slots…`, then(() => send("limit")), "Change the maximum number of tasks allowed to run at the same time.", "b-sec"),
       button("Open board in a tab", then(() => send("openTab")), "Open a wide copy of this board in an editor tab beside your code.", "b-sec"),
@@ -237,7 +236,7 @@ function eaReturn() {
   queueMicrotask(() => { for (const [k, y, x] of scroll) firstShown('[data-scroll="' + cssEsc(k) + '"]')?.scrollTo(x, y); });
   const target = firstShown('[data-focus-key="' + cssEsc(focus) + '"]');
   const titles = [...boardRoot.querySelectorAll("button.tt")].filter(isShown);
-  (target || titles[Math.min(index, titles.length - 1)] || eaLayout).focus({ preventScroll: !!target });
+  (target || titles[Math.min(index, titles.length - 1)] || firstShown("[data-focus-key=ws-tools]") || eaControls).focus({ preventScroll: !!target });
   if (missing || !target) announce("The previous item is no longer visible. Returned to the nearest available item.");
 }
 function eaPeek(t) {

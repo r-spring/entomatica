@@ -50,17 +50,6 @@ const FEED_PROTOCOL = 1;
 const PROVIDERS = { claude: 'Claude', codex: 'Codex', grok: 'Grok', antigravity: 'Antigravity' };
 const PLACES = ['terminal', 'held', 'panel'];
 const PERMISSIONS = ['ask', 'edits', 'auto', 'bypass', 'plan'];
-const LAYOUTS = [
-  ['control', 'Control Desk', 'Run recipes, effort/permission cues, drag-to-dispatch, decision bar, and mission pods'],
-  ['lanes', 'Lanes', 'A column for each state'],
-  ['inbox', 'Inbox', 'A list on the left, the open task on the right'],
-  ['focus', 'Focus', 'The task that needs you, with the rest beside it'],
-  ['table', 'Table', 'One row for each task'],
-  ['orbit', 'Orbit', 'Tasks around the one you select'],
-  ['tracks', 'Tracks', 'Tasks on a timeline'],
-  ['edition', 'Edition', 'Tasks as stories to read'],
-  ['deck', 'Deck', 'A wall of sessions'],
-];
 const WORKSPACES = ['orbit', 'tracks', 'edition', 'deck'];
 // A prompt this long, or on several lines, goes to the command in a file and not as an argument.
 const LONG_PROMPT = 1000;
@@ -5446,17 +5435,6 @@ class Client {
     return this.prefs_;
   }
 
-  async chooseLayout() {
-    if (!this.awake()) return;
-    const raw = this.look && typeof this.look.layout === 'string' ? this.look.layout : 'control';
-    const current = LAYOUTS.some(([value]) => value === raw) ? raw : 'control';
-    const pick = await vscode.window.showQuickPick(
-      LAYOUTS.map(([value, label, description]) => ({ label, description: description + (value === current ? ' \u00b7 current' : ''), value })),
-      { title: 'Layout for every board', placeHolder: 'Every Entomatica board on this computer opens with it' },
-    );
-    if (pick) this.saveLook({ ...(this.look || {}), layout: pick.value });
-  }
-
   // Ask the page to open one of its own dialogs, once a page is there to do it.
   // Focus Board: the board, and in it the open card or the New task form's box (board.js, hostAsked).
   async focusBoard() {
@@ -8200,7 +8178,7 @@ class Client {
 
   // The page is the files the manifest lists and nothing else: no inline script or style, and
   // nothing from the network.
-  html(webview) {
+  html(webview, kind) {
     const file = (name) => webview.asWebviewUri(vscode.Uri.joinPath(this.media(), ...name.split('/')));
     const nonce = crypto.randomBytes(16).toString('base64');
     const styles = PAGE.styles.map((name) => `<link rel="stylesheet" href="${file(name)}">`).join('\n');
@@ -8214,7 +8192,7 @@ class Client {
 ${styles}
 <title>Entomatica</title>
 </head>
-<body>
+<body data-view="${kind}">
 ${scripts}
 </body>
 </html>`;
@@ -8228,7 +8206,7 @@ ${scripts}
     const listening = webview.onDidReceiveMessage((message) => {
       this.handle(message, webview).catch((error) => vscode.window.showErrorMessage('Entomatica: ' + reason(error)));
     });
-    webview.html = this.html(webview);
+    webview.html = this.html(webview, sink.kind);
     if (visible()) this.seen();
     return () => {
       this.sinks.delete(sink);
@@ -8311,7 +8289,6 @@ function activate(context) {
     command('openDesk', () => client.openDesk()),
     command('refresh', () => client.refresh()),
     command('setLimit', () => client.setLimit()),
-    command('chooseLayout', () => client.chooseLayout()),
     command('appearance', () => client.pageDo('appearance')),
     command('turnOn', () => client.turnOn()),
     command('turnOff', () => client.turnOff()),

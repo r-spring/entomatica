@@ -5,7 +5,7 @@
  * Changed: widened .tr-window to fit "Current sessions" and added padding for .tr-empty.
  */
 /* Tracks · one continuous time ruler and a separate current-state readout. */
-[data-workspace=tracks] .ws-frame :is(button,.ws-tabs,.find,.b){border-radius:3px}
+[data-workspace=tracks] .ws-frame :is(button,.find,.b){border-radius:3px}
 .tr-studio {height:100%;min-height:560px;display:grid;grid-template-rows:auto minmax(210px,1fr) minmax(206px,33%);--tracks-label:clamp(246px,25%,410px)}
 .tr-bar,.tr-controls,.tr-brand,.tr-name,.tr-head,.tr-top,.tr-read .ws-overline {display:flex;align-items:center}
 .tr-bar {justify-content:space-between;gap:14px;padding:10px var(--w-gutter);color:var(--w-ink);background:var(--w-surface);border-bottom:1px solid var(--w-rule)}

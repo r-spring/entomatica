@@ -19,7 +19,7 @@
 // Escape and a click elsewhere on the board (click-away.js) both close the topmost. A redraw moves
 // the focus only while the board has the keyboard (keepFocus).
 const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table"];
-let NARROW_BELOW = 720, lookOverride = null, modeOverride = null;
+const NARROW_BELOW = 720;
 const LOOK_IMPLS = {};
 const boardUi = {
   sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "",
@@ -39,7 +39,7 @@ for (const [key, value] of Object.entries(savedDrafts.boardUi || {})) {
   else if (typeof value === typeof boardUi[key]) boardUi[key] = value;
 }
 boardUi.accounts = false; boardUi.filtersOpen = false;
-let lastMode = "wide", lastWidth = 0, composerOpener = null, scrollDirty = false, mounted = null, drawnKey = "", lastSyncedHostState = null;
+let lastMode = "wide", lastWidth = 0, composerOpener = null, scrollDirty = false, mounted = null, drawnKey = "";
 let renderTasksById = new Map(), renderLiveSet = new Set(), renderOwnSet = new Set(), renderClosingSet = new Set();
 const isShown = (node) => node.getClientRects().length > 0;
 const firstShown = (selector) => [...document.querySelectorAll(selector)].find(isShown);
@@ -111,13 +111,14 @@ function toggleAccounts(open = !boardUi.accounts, provider = undefined) {
 
 const knownLook = (name) => (LOOK_NAMES.includes(name) && LOOK_IMPLS[name] ? name : null);
 const sharedLook = () => knownLook(state.look?.layout) || "control";
-const currentLook = () => knownLook(lookOverride) ?? sharedLook();
+// One layout for every board. The board in an editor tab has more room, and may be given another.
+const inTab = document.body.dataset.view === "editor";
+const tabLook = () => knownLook(state.look?.parts?.["layout.tab"]);
+const currentLook = () => (inTab && tabLook()) || sharedLook();
 function currentMode() {
-  if (modeOverride != null) return modeOverride;
   if (!lastWidth && boardRoot.clientWidth) { lastWidth = boardRoot.clientWidth; lastMode = lastWidth < NARROW_BELOW ? "narrow" : "wide"; }
   return lastMode;
 }
-const setLookOverride = (look) => { lookOverride = look; render(); };
 const registerLook = (name, impl) => { LOOK_IMPLS[name] = impl; };
 
 const cardSearchText = new WeakMap();

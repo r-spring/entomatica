@@ -9,7 +9,7 @@
 // Stands in for the editor so the board page can be looked at in a browser. It answers the page's
 // "ready" with the lines the command would send for a sample board, and runs nothing. In the address:
 //   ?mode=board|empty|off|nocli|nofolder|error   ?theme=dark|light|hc
-//   ?layout=control|lanes|inbox|focus|table|orbit|tracks|edition|deck   ?palette=harbour|vivid|soft|colorblind|mono|editor|...
+//   ?view=editor (the board in a tab)   ?layout=control|lanes|inbox|focus|table|orbit|tracks|edition|deck   ?palette=harbour|vivid|soft|colorblind|mono|editor|...
 //   ?open=ID (a card)   ?compose=1   ?untrusted=1   ?tasks=0   ?preset=everyday
 //   ?quiet=1 (#2 a working session that has reported nothing for 25 minutes)
 //   ?state=quiet (the board filtered to Quiet, as Filters > state would; with ?quiet=1 only #2 is left)
@@ -438,6 +438,7 @@ window.harnessSent = sent;
 </head>
 <body class="vscode-dark">
 <script>
+document.body.dataset.view = query.get('view') || 'sidebar';
 document.body.className = theme === 'light' ? 'vscode-light' : theme === 'hc' ? 'vscode-high-contrast' : 'vscode-dark';
 for (const src of BOARD_FILES.scripts) document.write('<script src="../media/' + src + '"><\/script>');
 // ?accounts=1 opens Accounts once the board is drawn, as a click on its button would; ?daily=1 opens

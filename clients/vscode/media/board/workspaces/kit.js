@@ -3,7 +3,8 @@
 //   media/board/workspaces/kit.js
 // Changed: a recipe is saved in the look the command keeps for every client, and a workspace's lists in this
 // board's own preferences. The review-round and settings entries of the tools dialog are taken out, and the
-// More button names its task. A click on the shade behind New
+// More button names its task. The tabs that switched layouts are taken out: the layout is picked in one place,
+// Controls (bar.js). A click on the shade behind New
 // task is a click elsewhere, as in every layout (click-away.js). Everything else is as it was.
 // Entomatica workspace author API. A registered theme is trusted extension source.
 // Only data (never scripts, markup or CSS) comes from the user-editable recipes.
@@ -39,6 +40,8 @@ const Entomatica = (() => {
   const order = ["needs-input", "review", "running", "queued", "done"];
   const names = { all: "All tasks", ...Object.fromEntries(order.map(k => [k, STATUS_INFO[k].word])) };
   let active, inspected = stored.inspected || "";
+  // What a person called a workspace in Customize, or its own name.
+  const nameOf = id => themes.has(id) ? profiles.get(id)?.name || themes.get(id).name : "";
   const preferences = () => ({ profiles: Object.fromEntries(profiles), views: Object.fromEntries(views), inspected });
   const svg = (tag, attributes, ...children) => {
     const node = attrs(document.createElementNS(ICON_NS,tag),attributes);
@@ -109,38 +112,6 @@ const Entomatica = (() => {
     if (!prior || active?.def.id!==prior.id) return;
     inspected=prior.inspected;active.view.filter=prior.filter;
   }
-  function openWorkspace(id,taskId) {
-    if (!themes.has(id)) return;
-    const task=renderTasksById.get(taskId);
-    if (task) {
-      const view=views.get(id) || {};
-      // Clear only a conflicting local status. Keep board search intact.
-      if (view.filter && view.filter!==columnOf(task)) view.filter="all";
-      themes.get(id).reveal?.(view,task);
-      views.set(id,view);
-    }
-    navigate(id,task);
-    if (boardUi.compose) {
-      if (isShown(promptBox)) promptBox.focus({preventScroll:true});
-      return;
-    }
-    if (!task) return;
-    // A global filter or a fully pinned Deck can exclude a card. Let the drawer show it without displacing a pin.
-    if (active?.selected?.id!==task.id) {eaPeek(task);return;}
-    firstShown('[data-focus-key="tt:'+cssEsc(task.id)+'"]')?.focus();
-  }
-  function navigate(id,task) {
-    if (id && !knownLook(id)) return;
-    if (task) inspected=task.id;
-    else if (boardUi.sel) inspected=boardUi.sel;
-    ea.look=id; ea.history.length=0; ea.undo=null;
-    boardUi.sel=null; boardUi.filtersOpen=false; boardUi.accounts=false; boardUi.notifOpen=false;
-    lookOverride=id || null;
-    lastSyncedHostState=null;
-    render(); saveBoardUi();
-    announce(id ? eaLookName(id) : "Shared layout");
-    (firstShown("[data-ws-switch][aria-pressed=true]") || eaLayout).focus({preventScroll:true});
-  }
   function updateProfile(id,p) {
     const def=themes.get(id);
     const recipe=structuredClone(p ? WorkspaceEditor.validate(def,p) : WorkspaceEditor.base(def));
@@ -159,7 +130,7 @@ const Entomatica = (() => {
     const ui = {
       root, def, mode, profile, view, signal:controller.signal, controller,
       h:el, box, text, btn, tool, icon, shape, svg, region, item, title, tint, status, provider, names, logo,
-      nav:()=>makeNav(ui), tools:()=>tools(ui), filters:()=>activeExtraFilterCount(),
+      tools:()=>tools(ui), filters:()=>activeExtraFilterCount(),
       model:null, tasks:[], selected:null, rows:[], filter:"all",
       get host() {return state;}, get board() {return boardUi;},
       get inspected() {return inspected;},
@@ -189,7 +160,7 @@ const Entomatica = (() => {
       summary:summaryOf, age:ageSpan, time:clock, line:statusLine, question:eaQuestion,
       evidence:eaEvidence, answer:planFirstView, compact:summaryRow, full:memoCard, controls:cardActions,
       actions:(t,opts)=>actions(ui,t,opts), info:(t,opts)=>taskInfo(ui,t,opts), brief, parent:t=>renderTasksById.get(t.parentId), children:t=>ui.rows.filter(child=>child.parentId===t.id),
-      switch:navigate, dialog:openDialog, customize:()=>WorkspaceEditor.open(ui),
+      dialog:openDialog, customize:()=>WorkspaceEditor.open(ui),
       paint(node,...kids) {scrollDirty=true;node.replaceChildren(...kids.filter(x=>x!=null));},
       scroll(node,top=0) {
         // Apply intentional navigation after the shared shell restores scroll for background updates.
@@ -199,26 +170,6 @@ const Entomatica = (() => {
     };
     return Object.assign(ui,def.components?.(ui));
   }
-  const originalLayouts = () => LOOK_NAMES.filter(id => !themes.has(id));
-  function makeNav(ui) {
-    const tabs = el("nav",{className:"ws-tabs",ariaLabel:"Workspaces"});
-    const lanes=ui.btn(eaLookName("lanes"),()=>ui.switch("lanes"),"ws-tab ws-lanes",icon("layout"),"workspace:lanes");
-    lanes.dataset.wsSwitch="lanes";
-    lanes.title="Switch to the Lanes multi-column Kanban view.";
-    const more=el("select",{ariaLabel:"Board layouts",title:"Switch this view to another board layout, or follow the shared board layout."});
-    fillSelect(more,[...originalLayouts().map(id=>[id,eaLookName(id)]),["","Shared layout"]]);
-    more.selectedIndex=-1;
-    more.onchange=()=>ui.switch(more.value);
-    tabs.append(box("ws-originals",lanes,box("ws-layout-list",icon("down"),more)));
-    for (const d of themes.values()) {
-      const b=ui.btn(profiles.get(d.id)?.name || d.name,()=>ui.switch(d.id),"ws-tab",ui.shape(d.mark),"workspace:"+d.id);
-      b.dataset.wsSwitch=d.id;
-      b.title=d.description;
-      b.setAttribute("aria-pressed",String(d===ui.def));
-      tabs.append(b);
-    }
-    return tabs;
-  }
   function tools(ui) {
     const chooser=el("dialog",{className:"vs ws-dialog ws-tools",ariaLabel:"Workspace controls"});
     const run=fn=>()=>{chooser.close();fn();};
@@ -226,10 +177,8 @@ const Entomatica = (() => {
     const theme=btn("Appearance",run(()=>BoardTheme.openEditor()),"",icon("layout"));
     theme.title="Customize board colors, fonts, density, and saved appearance themes.";
     chooser.append(box("ws-tools-title",text("","Workspace controls","h2"),x),
-      box("ws-tool-list",btn("Customize",run(ui.customize),"",icon("filter")),btn("Controls",run(eaShowControls),"",icon("gear")),
+      box("ws-tool-list",btn("Customize",run(ui.customize),"",icon("filter")),btn("Controls and layout",run(eaShowControls),"",icon("gear")),
         btn("Accounts",run(()=>toggleAccounts(true)),"",icon("goal")),theme),
-      text("ws-kicker","Board layouts","h3"),box("ws-tool-list",...originalLayouts().map(id=>
-        btn(eaLookName(id),run(()=>navigate(id)),"",icon("layout"))),btn("Shared layout",run(()=>navigate("")))),
       text("ws-kicker","Keyboard shortcuts","h3"),text("ws-shortcuts",Object.entries(ui.profile.keys).map(([action,k])=>k+"  "+action).join("      ")+"      J / K  move      P  peek","p"));
     const archived=cachedArchivedRuns({});
     if (archived) chooser.append(archived);
@@ -251,16 +200,16 @@ const Entomatica = (() => {
     const create=newTaskBtn();create.prepend(icon("plus"));create.classList.add("ws-create");
     const widgets={
       brand:box("ws-brand",ui.logo(),text("","Entomatica","strong")),
-      tabs:ui.nav(),search:searchBox,create,
+      search:searchBox,create,
       customize:btn("Customize",ui.customize,"ws-custom",icon("filter"),"ws-customize"),
       tools:tool("Tools",icon("more"),ui.tools,"ws-tools"),
       history:box("ws-history",back,undo), counts, utilities, activity,
     };
     widgets.customize.ariaLabel="Customize";
     widgets.customize.title="Customize colors, density, sort order, and panels for this workspace layout.";
-    widgets.tools.title="Open workspace tools: Customize, Controls, Accounts, layout switcher, and keyboard shortcuts.";
+    widgets.tools.title="Open workspace tools: Customize, Controls, Accounts, and keyboard shortcuts.";
     Object.assign(widgets,d.widgets?.(ui,widgets));
-    const header=el("header",{className:"ws-header"},widgets.brand,widgets.tabs,widgets.history,...p.toolbar.map(k=>widgets[k]));
+    const header=el("header",{className:"ws-header"},widgets.brand,widgets.history,...p.toolbar.map(k=>widgets[k]));
     const footer=el("footer",{className:"ws-footer"},widgets.counts,widgets.utilities);
     const main=region("ws-main","canvas"), blank=box("ws-blank"), stage=box("ws-stage",main,blank);
     const frame=box("ws-frame",header,widgets.activity,stage,footer);
@@ -351,6 +300,6 @@ const Entomatica = (() => {
       search:()=>true,cardOverlay:()=>true,toggleOpen:false,
     });
   }
-  return {register,themes,preferences,navigate,openWorkspace,capture,restore,loadProfiles,loadLists,updateProfile,box,text,btn,tool,shape,svg,logo};
+  return {register,themes,preferences,nameOf,capture,restore,loadProfiles,loadLists,updateProfile,box,text,btn,tool,shape,svg,logo};
 })();
 window.Entomatica = Entomatica;

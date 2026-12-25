@@ -9,7 +9,7 @@ Entomatica.register({
   colors:{background:"#141619",surface:"#202226",ink:"#f5f5f2",muted:"#b8bec8",accent:"#ffda46",button:"#181818",
     "needs-input":"#ff9067",review:"#6ce5a8",running:"#52c4ff",queued:"#c8a3ff",done:"#acb5c0",
     claude:"#ff9472",codex:"#62b9ff",grok:"#6ee2af",antigravity:"#cb9fff"},
-  defaults:{density:"compact",composer:"bottom",inspector:"wide",navigation:"left"},
+  defaults:{density:"compact",composer:"bottom",inspector:"wide"},
   reveal(view,task) {view.event=null;if ((view.window===undefined || view.window==="current") && task && columnOf(task)==="done") view.window=0;},
   options:{color:{label:"Track color",values:["status","provider"]},labels:{label:"Time labels",values:["clock","elapsed"]}},
   mount(ui,main) {

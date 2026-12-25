@@ -81,14 +81,24 @@ test('Control Desk: mission pods group parent + cross-provider descendants and d
   assert.deepEqual(urgent.map((t) => t.id), ['2', '4']);
 });
 
-test('Control Desk: default shared layout in shell.js and extension.js', () => {
-  const shell = fs.readFileSync(here('media/board/shell.js'), 'utf8');
-  assert.match(shell, /const sharedLook = \(\) => knownLook\(state\.look\?\.layout\) \|\| "control";/);
-
-  const ext = fs.readFileSync(here('extension.js'), 'utf8');
-  assert.match(ext, /const LAYOUTS = \[\s*\['control', 'Control Desk'/);
-  assert.match(ext, /typeof this\.look\.layout === 'string' \? this\.look\.layout : 'control';/);
-  assert.match(ext, /LAYOUTS\.some\(\(\[value\]\) => value === raw\) \? raw : 'control';/);
+test('one layout for every board, the tab\'s own where one is set, and a view\'s own from before is kept', () => {
+  const read = (name, code) => { const m = fs.readFileSync(here('media/board', name), 'utf8').match(code); assert.ok(m, String(code)); return m[0]; };
+  const page = (view, look, saved) => {
+    const ctx = vm.createContext({ document: { body: { dataset: { view } } }, state: { look }, LOOK_NAMES: ['control', 'lanes', 'orbit'], LOOK_IMPLS: { control: {}, lanes: {}, orbit: {} }, eaSaved: { look: saved } });
+    vm.runInContext('const saveLook = (patch) => { state.look = JSON.parse(JSON.stringify({ ...state.look, ...patch })); };\n'
+      + read('shell.js', /^const knownLook = [\s\S]*?^const currentLook = .+$/m) + '\n' + read('bar.js', /^let eaOwnLook = [\s\S]*?^\}/m)
+      + '\nglobalThis.shown = () => currentLook(); globalThis.take = () => eaTakeOwnLook();', ctx);
+    ctx.take();
+    return [ctx.shown(), JSON.parse(JSON.stringify(ctx.state.look))];
+  };
+  assert.equal(page('sidebar', {})[0], 'control');
+  assert.equal(page('sidebar', { layout: 'lanes', parts: { 'layout.tab': 'orbit' } })[0], 'lanes');
+  assert.equal(page('editor', { layout: 'lanes', parts: { 'layout.tab': 'orbit' } })[0], 'orbit');
+  // A side bar that kept Lanes for itself makes it the one layout, and the tab stays as it was.
+  assert.deepEqual(page('sidebar', { layout: 'control' }, 'lanes'), ['lanes', { layout: 'lanes', parts: { 'layout.tab': 'control' } }]);
+  assert.deepEqual(page('editor', { layout: 'control' }, 'lanes'), ['lanes', { layout: 'control', parts: { 'layout.tab': 'lanes' } }]);
+  // Only the first view does so: once the tab has its layout, nothing old is written over it.
+  assert.equal(page('sidebar', { layout: 'lanes', parts: { 'layout.tab': 'control' } }, 'orbit')[0], 'lanes');
 });
 
 test('a click on a card brings up its session, or opens the card when the setting says so or there is no session to show', () => {

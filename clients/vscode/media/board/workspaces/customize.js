@@ -1,7 +1,7 @@
 // Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
 // Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
 //   media/board/workspaces/customize.js
-// Changed: nothing but this note, and that the order and Restore defaults, changed by buttons, keep a click
+// Changed: the header stands at the top or the bottom, with no tabs at a side, and the order and Restore defaults, changed by buttons, keep a click
 // outside the dialog from closing it (core.js, holdDialog).
 // A portable recipe customizes a registered workspace. A recipe is data, never evaluated source.
 const WorkspaceEditor = (() => {
@@ -44,7 +44,8 @@ const WorkspaceEditor = (() => {
     return p;
   }
   function resolve(d,p) {
-    if (p) try {return validate(d,structuredClone(p));} catch { /* incompatible stored recipe after a version change */ }
+    // The header was once tabs that could stand at a side. A recipe that says so still reads, with the header on top.
+    if (p) try {const r=validate(d,structuredClone(p));if (r.navigation!=="bottom") r.navigation="top";return r;} catch { /* incompatible stored recipe after a version change */ }
     return base(d);
   }
   const display = s=>s[0].toUpperCase()+s.slice(1);
@@ -157,8 +158,8 @@ const WorkspaceEditor = (() => {
       body.replaceChildren(box("ws-edit-grid",label("Theme name",name),label("Text size",size)),
         text("ws-kicker","Colors","h3"),box("ws-swatches",...swatches),
         text("ws-kicker","Layout","h3"),
-        box("ws-edit-grid",...Object.entries({font:"Type",density:"Density",navigation:"Navigation",sort:"Task order",inspector:"Inspector",composer:"Composer"})
-          .map(([k,v])=>select(v,k,choices[k])),
+        box("ws-edit-grid",...Object.entries({font:"Type",density:"Density",navigation:"Header",sort:"Task order",inspector:"Inspector",composer:"Composer"})
+          .map(([k,v])=>select(v,k,k==="navigation"?["top","bottom"]:choices[k])),
           ...Object.entries(def.options || {}).map(([k,o])=>select(o.label,k,o.values,draft.options))));
     }
     const close=()=>dlg.close();

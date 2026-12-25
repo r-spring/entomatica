@@ -8,7 +8,7 @@
 // Changed: written again. The board arrives as the command's own lines (board, events, prefs,
 // look, accounts, limits, usage, screen), pushed when something changes, and not as one
 // editor-made state.
-let indexedTasks, indexedHere, indexedClosing, hostFrame, blankFor = "", workspaceSig = "";
+let indexedTasks, indexedHere, indexedClosing, hostFrame, blankFor = "", workspaceSig = "", lastLook = "";
 function syncRenderIndexes() {
   if (indexedTasks !== state.tasks) {
     indexedTasks = state.tasks;
@@ -26,6 +26,8 @@ function unmountLook() {
 function mountLook() {
   const look = currentLook(), mode = currentMode(), impl = LOOK_IMPLS[look];
   if (!impl) return null;
+  if (lastLook && lastLook !== look) eaNewLook();
+  lastLook = look;
   if (mounted?.look !== look || mounted.mode !== mode) {
     keepFocus(() => {
       unmountLook();
@@ -125,6 +127,7 @@ function takePrefs(prefs) {
 }
 function takeLook(look) {
   state = { ...state, look: look && typeof look === "object" && !Array.isArray(look) ? look : {} };
+  eaTakeOwnLook();
   const recipes = state.look.workspaces && typeof state.look.workspaces === "object" ? state.look.workspaces : {}, sig = JSON.stringify(recipes);
   if (sig === workspaceSig) return;
   workspaceSig = sig;

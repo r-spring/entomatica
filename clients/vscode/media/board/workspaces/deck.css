@@ -2,11 +2,10 @@
  * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
  * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
  *   media/board/workspaces/deck.css
- * Changed: nothing but this note.
+ * Changed: no styles for the tabs that switched layouts.
  */
 /* Deck · colored slot addresses stay put when a session changes state. */
 [data-workspace=deck] .ws-header {min-height:55px;height:auto}
-[data-workspace=deck] .ws-tab[aria-pressed=true] {color:var(--w-button);background:var(--w-accent)}
 [data-workspace=deck] .ws-header .ws-create {background:transparent;border:1px solid var(--w-accent);color:var(--w-accent)}
 [data-slot="0"] {--slot:var(--w-one)}[data-slot="1"] {--slot:var(--w-two)}[data-slot="2"] {--slot:var(--w-three)}[data-slot="3"] {--slot:var(--w-four)}
 .dk-grid {height:100%;display:grid;grid-template-columns:clamp(232px,21%,372px) minmax(0,1fr);min-height:594px}

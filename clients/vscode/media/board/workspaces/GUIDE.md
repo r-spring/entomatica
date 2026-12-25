@@ -2,7 +2,7 @@
 
 Orbit, Tracks, Edition and Deck are workspaces: whole-page layouts over the same board. Control Desk is the default layout, alongside Lanes, Inbox, Focus and Table. Every one of them shows the same tasks and offers the same actions.
 
-Choose a layout with the tabs at the top of a workspace, with **Layout for this view** on an original layout, or in **Controls**. The shared layout is kept by the `entomatica` command, so every board and every client on this computer opens with it. A layout chosen for one view stays with that view.
+Choose a layout in **Controls**: one box for every board, and one for the board opened in a tab. The layout is kept by the `entomatica` command, so every board and every client on this computer opens with it.
 
 ## Change a workspace without code
 
@@ -12,10 +12,10 @@ Open **Customize** in a workspace. Change a value to see it on the board, then c
 
 | Recipe key | What you can change |
 | --- | --- |
-| `name` | The label on the switcher, up to 20 characters. |
+| `name` | The label in the layout box, up to 20 characters. |
 | `colors` | Every listed colour, as a six-digit hex value such as `#21d4c5`. |
 | `font`, `textSize`, `density` | System, serif or mono type, 13 to 21 pixels, and compact, regular or roomy spacing. |
-| `navigation`, `inspector`, `composer` | Navigation at the top, bottom, left or right. Details on the right, on the left or wide. The new-task form in the centre, on the right or at the bottom. |
+| `navigation`, `inspector`, `composer` | The header at the `top` or the `bottom`; `left` and `right`, from an older recipe, read as `top`. Details on the right, on the left or wide. The new-task form in the centre, on the right or at the bottom. |
 | `sort`, `order` | Board order, title or most recent. The five states, once each, in the order you want them. |
 | `toolbar` | The order of search, customize, create and tools. Keep one of each. |
 | `keys` | The keys for previous, next, open, search, create and customize. J, K and P are reserved. |

@@ -2,13 +2,12 @@
  * Carried over from Robert's own Entomatical board (the reference snapshot in this repository, imported from
  * Entomatical's development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3 by its LICENSE file):
  *   media/board/workspaces/edition.css
- * Changed: nothing but this note.
+ * Changed: no styles for the tabs that switched layouts.
  */
 /* Edition · a two-column broadsheet with a persistent reading list. */
 #board[data-workspace=edition] {color-scheme:light;--err:#ab3218;--bypass:#a32f10}
-[data-workspace=edition] .ws-frame :is(.ws-btn,.b,.ws-tabs,.find) {border-radius:2px}
+[data-workspace=edition] .ws-frame :is(.ws-btn,.b,.find) {border-radius:2px}
 [data-workspace=edition] .ws-header,[data-workspace=edition] .ws-footer {background:var(--w-background);border-color:var(--w-rule)}
-[data-workspace=edition] .ws-header .ws-tab[aria-pressed=true] {background:var(--w-ink);color:var(--w-surface)}
 [data-workspace=edition] .ws-brand strong {font:700 1.17em var(--w-serif)}
 [data-workspace=edition] .ws-emblem path {fill:var(--w-accent)}
 .ed-page {height:100%;min-height:520px;display:flex;flex-direction:column;padding:0 max(3vw,var(--w-gutter));max-width:1810px;margin:auto}

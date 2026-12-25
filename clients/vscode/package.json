@@ -81,11 +81,6 @@
         "category": "Entomatica"
       },
       {
-        "command": "entomatica.chooseLayout",
-        "title": "Choose Layout",
-        "category": "Entomatica"
-      },
-      {
         "command": "entomatica.appearance",
         "title": "Edit Appearance",
         "category": "Entomatica"
