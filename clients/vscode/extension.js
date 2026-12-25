@@ -7033,7 +7033,7 @@ class Client {
         return this.openSettings(message.about);
       // F128: Settings gear picker covering All, Speech / Dictate, Card Terminal, Usage, etc.
       case 'openSettingsMenu':
-        return timings.openSettingsMenu(vscode, (topic) => this.openSettings(topic));
+        return timings.openSettingsMenu(vscode, (topic) => (topic === 'usageMeters' ? webview.postMessage({ type: 'usageMeters' }) : this.openSettings(topic)));
       // F120: close an isolated worktree task in Review whose work already landed.
       case 'closeLanded': {
         const id = positive(message.id);

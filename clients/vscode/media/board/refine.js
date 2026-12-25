@@ -58,7 +58,7 @@ let refineWithSig = "", refineFilling = false;
 function paintRefineWith() {
   const c = refineChoice(), own = REFINE_OWN[c.provider];
   const names = (state.accounts || []).filter((a) => a.provider === c.provider).map((a) => a.name);
-  const sig = JSON.stringify([c, names, modelsRev, usageOn() ? [state.usage, state.limits, Math.floor(Date.now() / 60_000)] : null]);
+  const sig = JSON.stringify([c, names, modelsRev, usageOn() ? [state.usage, state.limits, state.look?.meters, Math.floor(Date.now() / 60_000)] : null]);
   if (sig === refineWithSig) return;
   refineWithSig = sig;
   // Filling the boxes changes nothing that is kept.
