@@ -1,18 +1,30 @@
 [package]
 name = "entomatica"
-version = "0.28.1"
+version = "0.28.2"
 edition = "2021"
 rust-version = "1.89"
-publish = false
-description = "Manage interactive agent sessions without an editor"
+description = "All your AI accounts in one workspace: Claude, Codex, Grok and Antigravity tasks on one board, from any terminal"
 license = "GPL-3.0-only"
+homepage = "https://entomati.ca"
+repository = "https://github.com/r-spring/entomatica"
+readme = "README.md"
+keywords = ["agents", "claude", "codex", "kanban", "tui"]
+categories = ["command-line-utilities", "development-tools"]
+include = ["/src/**/*.rs", "/docs/handoff-guide.md", "/README.md", "/LICENSE"]
+
+[workspace]
+members = [
+    "vendor/longhorizen/crates/longhorizen-core",
+    "vendor/longhorizen/crates/longhorizen-embed",
+    "vendor/longhorizen/crates/longhorizen-store",
+]
 
 [dependencies]
 anyhow = "1"
 ctrlc = "3.4"
 getrandom = "0.3"
 interprocess = "2.4"
-longhorizen-embed = { path = "vendor/longhorizen/crates/longhorizen-embed" }
+longhorizen-embed = { version = "0.1.0", path = "vendor/longhorizen/crates/longhorizen-embed" }
 portable-pty = "0.9"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 rusqlite = { version = "0.37", features = ["bundled"] }

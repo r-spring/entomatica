@@ -12,6 +12,7 @@
 <a href="https://github.com/r-spring/entomatica#no-telemetry"><img src="https://img.shields.io/badge/telemetry-none-2ea44f" alt="No telemetry"></a>
 <a href="https://github.com/r-spring/entomatica#built-in-rust-for-solo-coders"><img src="https://img.shields.io/badge/built_in-Rust-B7410E?logo=rust" alt="Built in Rust"></a>
 <a href="https://entomati.ca"><img src="https://img.shields.io/badge/web-entomati.ca-5B5BD6" alt="entomati.ca"></a>
+<a href="https://entomati.ca/wiki/"><img src="https://img.shields.io/badge/wiki-how_it_all_works-0E7490" alt="Wiki: how it all works"></a>
 </p>
 
 <p align="center">
@@ -45,7 +46,15 @@ If you feel the same way, start using it. It works with the big four providers p
 2. Click the four-petal button in the activity bar, then **Create board**.
 3. Choose **New task**, pick an agent, and go.
 
-The engine comes inside the extension on 64-bit Windows and Linux (x64). You bring the agents you already use, installed and signed in. On anything else, [build the command from source](docs/reference.md#build-and-install) first.
+The engine comes inside the extension on 64-bit Windows and Linux (x64). You bring the agents you already use, installed and signed in. On anything else, [build the command from source](docs/reference.md#build-and-install) first. Want only the command, for a terminal? The wiki has [every way to install it](https://entomati.ca/wiki/install.html).
+
+## Want the whole story? There's a wiki
+
+This page is the short version. **[entomati.ca/wiki](https://entomati.ca/wiki/)** has the rest:
+
+- **Tutorials**, step by step: your first task, two agents side by side, several accounts, and scripting the board.
+- **Every feature**, each on its own page, with every setting and every command.
+- **How it all works** under the hood: the engine, the board's database, the live feed, the panels, and what it does and doesn't touch on your computer.
 
 ## Make it yours
 
@@ -88,6 +97,6 @@ If you think I missed something, [PLEASE COMPLAIN](https://github.com/r-spring/e
 
 ---
 
-[Extension guide](docs/vscode.md) · [Command reference](docs/reference.md) · [Contributing](CONTRIBUTING.md) · GPL-3.0-only, [adapted from Entomatical](docs/reference.md#source-record)
+[Wiki](https://entomati.ca/wiki/) · [Extension guide](docs/vscode.md) · [Command reference](docs/reference.md) · [Contributing](CONTRIBUTING.md) · GPL-3.0-only, [adapted from Entomatical](docs/reference.md#source-record)
 
 <sub>The recordings show the real board with made-up tasks.</sub>

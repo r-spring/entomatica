@@ -7,7 +7,7 @@ A board for the standalone `entomatica` command, in the sidebar or an editor tab
 1. Install the extension. On 64-bit Windows and Linux (x64) it brings its own `entomatica` command. On other systems, install the command first: see the [command reference](reference.md#build-and-install).
 2. Click the four-petal Entomatica button in the activity bar.
 3. In a folder with no board, choose **Create board**. This makes a private `.entomatica` folder there.
-4. Choose **New task**. Write what it should do, choose an agent, its model, effort and permissions, where it opens and which sign-in it uses, and choose **Add task**. **Start it now** starts it as soon as it is added, where it opens. The next New task form, in every view and window of the board, starts on the same agent, sign-in, model, effort, permissions, place and switches. Bypass permissions is carried over only when **New tasks start on the permission used last** is on in Controls (off until you turn it on), and the form then says "Bypass, as on your last task". A form you have changed or written in and not sent keeps your choices.
+4. Choose **New task**. Write what it should do, choose an agent, its model, effort and permissions, where it opens and which sign-in it uses, and choose **Add task**, which adds it and starts it where it opens. It stays queued while every slot is in use or while it waits for another task. **Queue task** adds it without starting it. The next New task form, in every view and window of the board, starts on the same agent, sign-in, model, effort, permissions, place and switches. Bypass permissions is carried over only when **New tasks start on the permission used last** is on in Controls (off until you turn it on), and the form then says "Bypass, as on your last task". A form you have changed or written in and not sent keeps your choices.
 5. Choose **Start** on a queued task.
    - With no agent, pick the program to run, for example `claude` or a plain shell, and type your prompt there.
    - With an agent, the command starts it with the task's prompt.
@@ -53,11 +53,7 @@ A worktree task's **More** menu also has these:
 - The editor looks at the copies of this extension VS Code installed beside the one this window runs: when the window opens, when it gains focus and every five minutes. Nothing is fetched from the network. When a newer one is there, every board in the window says **Sidebar 0.6.4 is installed. This window still runs 0.6.3.** with **Restart extensions…**. That button, and **Entomatica: Restart Extensions in This Window**, ask first and say what happens: every extension in this window restarts, terminals and the tasks running in them keep running, and a conversation in Claude's panel that is mid-turn is interrupted. The window is never reloaded, and other windows are left alone: each shows its own line. A reload would close the task terminals, which ends their tasks: with the command 0.14.0 or later they move to Review, and with an older one they wait for you to confirm that they stopped.
 - When the `entomatica` command is installed again, on the same schedule, the editor starts reading the board with the new one by itself and the status bar says **Entomatica: now using command 0.8.0**. Nothing is asked, because reading starts nothing.
 
-With the `entomatica` command 0.8.0 or later:
-
-- **Generate title…**, on a task with a prompt, asks a model for a title after you confirm. It makes one small call with no tools: Codex's small model for a Codex task, otherwise Claude's haiku. The call runs in a terminal in the panel, so you can see what is sent and what comes back. The terminal waits for Enter at the end.
-- **Generate title with…** lets you choose who is asked: Claude or Codex, the sign-in (one at a limit is marked and listed last), a model from the list its program gave, and the effort. One question then names all four before anything runs, in the same terminal. The board remembers the last choice and offers **Same as last time** first; a sign-in that has gone since falls back to the default.
-- On New task, **Auto title** appears for a Codex, Grok or Antigravity task. It is off until you turn it on, and the board remembers your choice. When it is on and the title box is empty, the same call names the task after it is added. A Claude task needs none, because Claude Code names it.
+The sidebar asks no model for a title. A task with no title takes the first line of its prompt, and a Claude task then takes the name Claude Code gives its conversation. **Rename…**, in a card's menu, changes it at any time. In a terminal, `entomatica title ID` asks Claude or Codex for one when you run it.
 
 With the `entomatica` command 0.12.0 or later:
 
@@ -73,11 +69,11 @@ A click anywhere else on the board closes what is open in front of the cards, as
 This needs the `entomatica` command 0.9.0 or later. With an older one none of it is shown, and nothing is delivered.
 
 - A delivery commits what is loose in a worktree task's folder (a new file that looks like a secret is left out and named), merges the project's branch into the task's branch there, and moves the main folder up to it. Nothing is pushed, no check runs, and the task goes on as it is. It is refused while its session is writing, and when the main folder has changes of its own to the same files.
-- It is off until you turn it on. **Controls** has **Deliver worktree tasks to the main folder**: Off, after every turn, or every 2, 3 or 5 turns, and when the session ends. It applies to worktree tasks added from then on; tasks already on the board keep their own setting.
-- New task shows the same choice for that one task when **Own worktree** is on, starting at the board's setting (Off for a subtask). **Edit**, and **Deliver every…** in a worktree task's menu, change it for a task already on the board; Deliver every… works while it runs too.
+- It is off until you turn it on. **Controls** has **Auto-sync worktree tasks to main**: Off, after every turn, or every 2, 3 or 5 turns, and when the session ends. It applies to worktree tasks added from then on; tasks already on the board keep their own setting.
+- New task shows the same choice for that one task when **Own worktree** is on, starting at the board's setting (Off for a subtask). **Edit**, and **Auto-sync to main…** in a worktree task's menu, change it for a task already on the board; Auto-sync to main… works while it runs too.
 - When the board says a task is due, this window runs `entomatica deliver ID --due` by itself, out of sight, since it is git work the task records: once while it stays due. A second window that asks too delivers nothing, because the board claims each delivery. It never forces one.
 - An open card says how the last delivery went, such as **In the main folder at abc1234: 3 files**, or **Not delivered:** and why, with why one is waiting when the command says. A card on the board shows only a refusal.
-- **Deliver now…**, in the menu of a worktree task that is not done, delivers once after you confirm. The command has no terminal mode for it, so it runs out of sight and its words are shown in a message when it ends.
+- **Sync to main now…**, in the menu of a worktree task that is not done, delivers once after you confirm. The command has no terminal mode for it, so it runs out of sight and its words are shown in a message when it ends.
 
 ## Handoff docs and carrying a task on
 
@@ -146,7 +142,7 @@ Saved prompts and model lists need the `entomatica` command 0.5.0 or later. With
 - A form that shows an agent whose list is missing or a day old asks that agent's own program for it, and says so under the menu: it starts for a few seconds, sends no prompt and calls no model. When it does not answer, the line says why. **Refresh**, beside how long ago it was asked, asks at once, and **Refresh all** asks every agent, one at a time. The choices on **Refine draft**'s arrow work the same way.
 - An open task's **Details** says **Started as** with the model it ran when the task named a shorter name, and any note the command kept about it. Its **Activity** says **Refused:** and the git command when the board stopped its session changing the project's own folder; rest the pointer on it for why.
 - **Attach…**, beside the prompt box, picks files in the editor and adds a line `Attached file: <path>` to the prompt for each. Nothing is copied.
-- **Own worktree** / **In the project's folder** and **Start it now** / **Leave it queued** are buttons whose words say what is chosen. Click one to switch it.
+- **Own worktree** / **In the project's folder** is a button whose words say what is chosen. Click it to switch.
 - **Snooze…** on a task in Review takes it out of the Review list and its count for 1 hour, 4 hours or until 9 AM tomorrow. It comes back sooner if the task changes. Its state on the board does not change. **Snoozed 2**, at the top, shows them again. A snoozed task is left out of every layout, Orbit, Tracks, Edition and Deck too, where **Snoozed 2** is beside the counts at the bottom. Snoozes are kept in the board, like pins.
 - The **Controls** button at the top has **Controls shown**: **Everyday**, which hides Load handoff, Previous task, Write handoff, Continue, Manage, the Timeline and Snooze, and **Full**, which shows everything. It is kept with the shared layout.
 
@@ -167,7 +163,7 @@ Saved prompts and model lists need the `entomatica` command 0.5.0 or later. With
 
 These need the `entomatica` command 0.4.0 or later. With an older one their controls are not shown.
 
-- **Finish** brings a worktree task's work into the project in one step. It asks first and says what it will do. **Finish** pushes nothing; **Finish and push** is a second, separate answer. It runs in a terminal of its own, which waits for Enter at the end so that you can read what it said. If it stops, the card says in which step and why, and **Leave this for the task** passes those words to the task as a message. Nothing is sent until you click.
+- **Finish** brings a worktree task's work into the project in one step. On a card in Review it also pushes the project's branch; **Finish locally (no push)**, in the same card's menu, does everything but the push. **Finish…** in another card's menu asks first: **Finish** there pushes nothing, and **Finish and push** is a second, separate answer. What it said is in the output channel **Entomatica: Finish**, or with an older command in a terminal of its own that waits for Enter. If it stops, the card says in which step and why, and **Leave this for the task** passes those words to the task as a message. Nothing is sent until you click.
 - **Checks** are commands that must succeed in the task's folder for its work to be accepted. Write them one a line on the New task form or under **Edit**. **Run checks** runs them in a terminal, and Finish runs them before the project changes. Nothing runs them unasked.
 - **After** on the form takes task numbers. The task then waits until those are done: its card says what it waits for, and Start stays off until then.
 - An open card of a worktree task shows **What changed** (the files on its branch with lines added and removed, and what is not committed) and how its **Checks** last went, with the end of a failed check's output.
@@ -247,9 +243,9 @@ Off by default unless you turn on `entomatica.experimental.longHorizon` (globall
 - It stops a session only after you confirm, or when you turned on moving on from a usage limit. With a command older than 0.14.0, only one the command keeps running, one in Antigravity's panel or a terminal of this window: stop any other in its own terminal.
 - It never chooses the program for you, and it starts nothing from a task's title or from an earlier run.
 - It never changes a setting without asking, and never changes another profile or the original Entomatical app's folder, where it reads one line: which Codex program that app's relay runs (`codex-inner`). The one exception is `chatgpt.cliExecutable`, which Codex keeps for every profile: a window with a board sets it once, as described under Codex's panel, and tells you. It never takes it back from another app or from you after that, and never replaces a program of your own without your yes.
-- It never starts a session out of sight: **Start it now** opens the task where you can watch it.
+- It never starts a session out of sight: **Add task** and **Start** open the task where you can watch it.
 - It runs no check and no Finish by itself, and it moves a task to another sign-in at a usage limit only when you click Move or turned `entomatica.limits.moveOn` on. It delivers a task's work to the main folder by itself only when you turned that on and the board says it is due.
-- It shows no plans or pull requests yet. The command does not report them. The strip above the board shows slots in use, how many tasks each agent is running and, with a 0.6.0 command, how much its sign-in with the most room has used.
+- It merges no pull requests. **Pull requests**, at the top, lists the ones on your project's remote, and **Run a plan…** on New task shows a plan's tasks first: nothing is queued until you approve it and press Run. The strip above the board shows slots in use, how many tasks each agent is running and, with a 0.6.0 command, how much its sign-in with the most room has used.
 - With a command older than 0.3.0 it reads the board every two seconds, and the look and pins are not saved.
 
 ## What opening a window does by itself
@@ -275,6 +271,13 @@ Opening a window, or the board, opens no terminal, asks no question and calls no
 - `entomatica.path`: where the command is, if it is not on your PATH.
 - `entomatica.programs`: the programs offered when you start a task.
 - `entomatica.notifications`: a message when a task needs you, is ready for review or failed. On by default.
+- `entomatica.card.click`: what a click on a card does: `session` shows its terminal or panel (the default), `card` opens the card.
+- `entomatica.card.cacheWarmthCue`: a small mark on a working Claude card while its prompt cache is warm. On by default.
+- `entomatica.cardTerminal.enabled`: a real terminal in the open card of a task whose terminal keeps running. On by default. `fontSize`, `fontFamily`, `scrollback`, `height` and `cursorBlink`, beside it, say how it looks.
+- `entomatica.usage.refreshMinutes`: how often each sign-in's own program is asked how much is used, 15 by default. `0` asks only when you choose Refresh.
+- `entomatica.models.strict`: refuse a model name that is not on the agent's list, unless the task was added with `--allow-unlisted`. Off by default.
+- `entomatica.delegation.autoOnSubcard`: allow a task to delegate as soon as it gets its first subtask. Off by default.
+- `entomatica.checks.timeoutSeconds`: how long each check may run. `0`, the default, sets no limit.
 - `entomatica.limits.moveOn`: a task that stops at a usage limit moves on to the next sign-in with room without asking, and you are told. Off by default.
 - `entomatica.terminal.location`: where a task's terminal opens: `editor`, as a tab in the editor area (the default), or `panel`, in the terminal panel. Sign-ins, Finish and checks still open in the terminal panel.
 - `entomatica.terminal.tabs`: which editor group a task's tab opens in: `otherTabs`, with the other task and conversation tabs (the default), `first`, `active` or `right`. It also places a task's new conversation in Claude's panel, and a task's tab in Antigravity's panel.

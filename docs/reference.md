@@ -13,7 +13,7 @@ Run `entomatica watch` in an initialized project or choose **Entomatica: Open Li
 - Press **Enter** to inspect a task. Scroll with arrows or Page Up/Down. **v** shows the full record, **d** shows changes, **s** starts and **a** attaches to a held session. Start and attach ask first and use the foreground terminal.
 - Press **q** or Ctrl+C to leave the board. Sessions keep running. For a static snapshot use `entomatica list`.
 
-The VS Code board keeps its eight layouts. In a wide editor, the status counters in the standard toolbar jump through matching tasks without clearing your filters.
+The VS Code board has nine layouts. In a wide editor, the status counters in the standard toolbar jump through matching tasks without clearing your filters.
 
 ## Build and install
 
@@ -31,7 +31,7 @@ This compiles a release build and copies four programs into Cargo's own folder, 
 
 ## In VS Code
 
-`clients/vscode` is an optional board for the command, in VS Code's sidebar or an editor tab. It shows the board in eight layouts with themes, adds and edits tasks, starts each one where the task says it opens, and shows held sessions in ordinary terminals. Install the command first, then from `clients/vscode`:
+`clients/vscode` is an optional board for the command, in VS Code's sidebar or an editor tab. It shows the board in nine layouts with themes, adds and edits tasks, starts each one where the task says it opens, and shows held sessions in ordinary terminals. Install the command first, then from `clients/vscode`:
 
 ```powershell
 npm run install-local
@@ -85,7 +85,7 @@ entomatica start next
 |---|---|---|
 | `terminal` (the default) | The agent runs in the terminal that ran `start` or `run`. | That terminal closes. |
 | `held` | A separate copy of the command holds the session's terminal. `start` shows it. **Ctrl+]** leaves it running. `attach ID` shows it again from any terminal, with what is on the screen. | The agent exits, or you run `stop ID`. Closing the terminal or the editor does not end it. |
-| `panel` | The task waits, for up to two minutes, for an editor to open it in the provider's own panel. Claude Code's panel only, so far. | The panel conversation closes. |
+| `panel` | The task waits, for up to two minutes, for an editor to open it in the provider's own panel: Claude Code's, Codex's, Antigravity's or Grok's. | The panel conversation closes. |
 
 `type ID --text ... --enter` types into a held session from anywhere, `screen ID` reads its terminal as text (its last 60 lines, or `--lines N`), and `stop ID` ends it. A held session is one visible process per task: `list` shows it, and nothing runs that the board does not show. There is no network port. A holder listens on a local pipe with a name and key that only the board file holds.
 
@@ -103,7 +103,7 @@ Claude Code and Codex are given hooks for the one session, on the command line. 
 
 Antigravity has no hooks that can be given for one session, so its task is followed another way since 0.11.0. The process that owns the session reads the record Antigravity itself keeps of that conversation, a `transcript.jsonl` under `~/.gemini/antigravity-cli`, every half second while the session lasts, and tells the board what it says: each prompt, each tool, the reply that ended a turn, an error. It only reads: no hook is registered, no database is opened, nothing is written there. A new conversation is known by its first prompt, which must be the one the board sent, recorded within two minutes of the start, with no other record and no other task that could be meant. Then it is followed, and when that still holds at the end of the two minutes or of the session it becomes the task's own conversation, which the next start resumes. When the record cannot be told, the task's timeline says so once and the board shows Running, as before. What the record does not give: sub-agents, the files a tool wrote, and a question asked in Antigravity's own interface.
 
-The same reports are kept with the task, and `show ID` prints them: each prompt with the answer that ended its turn, how often each tool was used and how many calls failed, the files the session wrote, its sub-agents, and its own to-do list. `search WORDS` finds tasks by what was asked and answered, and the project's handoff docs that hold the words. Nothing is read from a provider's own transcript.
+The same reports are kept with the task, and `show ID` prints them: each prompt with the answer that ended its turn, how often each tool was used and how many calls failed, the files the session wrote, its sub-agents, and its own to-do list. `search WORDS` finds tasks by what was asked and answered, and the project's handoff docs that hold the words. All of this comes from the hooks. The conversation file of a task is read as well, never written, for its title, how full its context is, its sub-agents and whether its last turn was interrupted.
 
 Since 0.5.0 `show ID` also prints a timeline: what the session did, one line a step, in plain words (`Prompt: …`, `Checking git status`, `running tests (pass)`, `Finished turn: …`). Steps of one kind that follow each other are one line with a count, `Edit ×5`. A sub-agent's steps are left out, the last 80 lines are kept, and anything that looks like a credential is masked before a line is stored. A task whose session ended its turn with some of its own to-do list still open says so, and the snapshot carries the number as `open_todos`: such a session may have stopped early.
 
@@ -130,7 +130,7 @@ More sign-ins are more folders, and `account list` shows every one a task can ru
 - Each folder inside `~/.claude-accounts`, `~/.codex-accounts` and `~/.grok-accounts` is found by looking and goes by its folder's name. So is each folder inside `~/.entomatica/sign-ins/claude`, `.../codex` and `.../grok`, which comes first when two have one name. Only the folders' names are read. A name that ends in `.lock` or starts with a dot is not a sign-in, and neither is one with characters an account's name cannot have.
 - `entomatica account add NAME --provider P --dir FOLDER` names a sign-in kept anywhere else, or gives a found one another name. `account remove` forgets a name you gave. A found folder is listed for as long as it is there.
 
-The command points the program at the folder. It never reads or writes inside it.
+The command points the program at the folder and never writes inside it. It reads there only the file of a conversation that belongs to a task, Grok's list of models, and the address of the account in Grok's sign-in file and Antigravity's newest logs. Keys are never kept, shown or sent.
 
 Adding, signing in and out, ordering and removing are yours alone, as `account sync` is. A session that asks is refused:
 
@@ -150,11 +150,11 @@ Adding, signing in and out, ordering and removing are yours alone, as `account s
 
 `--provider P` asks one provider's sign-ins, `--account NAME` one sign-in, and `--fresh SECONDS` leaves alone any that was asked less than that long ago. `account list` then shows each sign-in with its address and plan and, for each allowance, how much is used and when it starts again. `account usage --json` gives a client each sign-in's `provider`, `dir`, `accounts` (the names it goes by), `default` (whether a task with no account would run on it from here), `signed_in`, `email`, `plan`, `windows` (each with `minutes`, `used` from 0 to 100, `resets` in seconds since 1970, and `of` when it counts one model or group), `at` (when the allowances were read), `asked`, `error` and `missing` (its program is not installed).
 
-A sign-in where nobody is signed in stays on the list and says so. Nothing is refused because of a reading.
+A sign-in where nobody is signed in stays on the list and says so. Nothing is refused because of a reading, unless you turned on strict limits for the board with `entomatica pref ui.limits.strict --value true`. `start ID --anyway` then still starts one.
 
 ### A sign-in that was seen at a usage limit
 
-When a turn stops at a usage limit, the stop is also kept for the sign-in it happened on, in `~/.entomatica/limits/`, so that every board on this computer sees it. It is pointed out where that sign-in is picked: `add`, `edit --account`, `continue` and `show ID` of a task that could be started say `the sign-in #3 uses was seen at a limit 2 h ago: Claude stopped at the weekly limit: resets Dec 3, 8pm`, and `account list` says it under the account. The task is added, changed or started all the same. Nothing is refused and nothing moves to another sign-in.
+When a turn stops at a usage limit, the stop is also kept for the sign-in it happened on, in `~/.entomatica/limits/`, so that every board on this computer sees it. It is pointed out where that sign-in is picked: `add`, `edit --account`, `continue` and `show ID` of a task that could be started say `the sign-in #3 uses was seen at a limit 2 h ago: Claude stopped at the weekly limit: resets Dec 3, 8pm`, and `account list` says it under the account. The task is added, changed or started all the same. Nothing is refused, unless strict limits are on, and nothing moves to another sign-in.
 
 `account limits` lists the notes, and `account limits --json` gives a client each one's `provider`, `accounts` (the names that sign-in goes by), `default` (whether a task with no account would run on it from here), `text`, `at`, `task` and `project`. `account list --json` gives each account its `limit` when it has one. A note goes when a turn on that sign-in next ends as usual, after a week, or when you run `account limits forget --provider P [--account NAME]`.
 
@@ -263,11 +263,11 @@ A saved prompt is one you use often, kept in `~/.entomatica/prompts.json` for ev
 
 ## What to carry forward
 
-- Keep Lanes as the default alongside Inbox, Focus and Table.
+- Keep Control Desk as the default, alongside Lanes, Inbox, Focus and Table.
 - Use Orbit for task relationships, Tracks for recorded events, Edition for careful reading and Deck for monitoring several sessions.
 - Keep explicit controls for accounts, worktrees, approvals, drafts and session input. Preserve the theme and keyboard extension points.
 
-All eight layouts, the board themes and the theme editor are in the VS Code client since 0.3.0, drawn from the Rust command's feed. What they cannot show yet is what the command does not report: usage and quota, plans and runs, review rounds and pull requests.
+All nine layouts, the board themes and the theme editor are in the VS Code client, drawn from the Rust command's feed.
 
 ## Source record
 

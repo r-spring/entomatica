@@ -146,9 +146,105 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # One npm package with the programs for both systems, made from the archives above. Its name on
+  # npmjs.com is entomatica, and on GitHub Packages @r-spring/entomatica.
+  build-npm:
+    name: Make the npm package
+    needs: [build-binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Test the launcher
+        run: node --test packages/npm/test.js
+      - name: Pack the released programs
+        run: |
+          set -euo pipefail
+          gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --name entomatica-windows-x64 --dir dl
+          gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --name entomatica-linux-x64 --dir dl
+          mkdir -p bins/win32-x64 bins/linux-x64 pack
+          unzip -q dl/entomatica-windows-x64.zip -d bins/win32-x64
+          tar -xzf dl/entomatica-linux-x64.tar.gz -C bins/linux-x64
+          node packages/npm/pack.js bins pack
+          ls -la pack
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: entomatica-npm
+          path: pack/*.tgz
+          if-no-files-found: error
+          retention-days: 14
+
+  try-npm:
+    name: Install the npm package on ${{ matrix.runner }}
+    needs: [build-npm]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Take the package
+        run: gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --name entomatica-npm --dir pack
+      - name: Install it and make a board with it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pack = (Get-ChildItem pack -Filter 'entomatica-*.tgz').FullName
+          npm install -g $pack
+          if ($LASTEXITCODE) { throw 'npm install failed' }
+          $want = [regex]::Match((Split-Path $pack -Leaf), '\d+\.\d+\.\d+').Value
+          $said = entomatica --version
+          if ("$said" -notmatch [regex]::Escape($want)) { throw "Expected $want, got: $said" }
+          $env:ENTOMATICA_HOME = Join-Path $env:RUNNER_TEMP 'home'
+          New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'project') | Set-Location
+          git init -q .
+          entomatica init 2
+          if ($LASTEXITCODE) { throw 'entomatica init failed' }
+          entomatica add --provider claude --prompt 'Say hello' 'Greeting'
+          $board = entomatica list --json | ConvertFrom-Json
+          if ($board.tasks[0].title -ne 'Greeting') { throw 'The board does not hold the task' }
+          Write-Host "Installed from npm's package: $said"
+
+  # What crates.io would get, packed and compiled as a user's `cargo install` does.
+  try-crate:
+    name: Pack and compile the crates
+    needs: [privacy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: cargo package --workspace --locked
+
   release:
     name: Publish GitHub Release
-    needs: [privacy, build-binaries, build-vsix]
+    needs: [privacy, build-binaries, build-vsix, try-npm, try-crate]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -174,16 +270,97 @@ jobs:
           done
           vsix_count="$(find . -maxdepth 1 -name '*.vsix' | wc -l)"
           test "$vsix_count" -eq 1
-          sha256sum entomatica-linux-x64.tar.gz entomatica-windows-x64.zip entomatica.vsix > SHA256SUMS
+          mv entomatica-[0-9]*.tgz entomatica-npm.tgz
+          sha256sum entomatica-linux-x64.tar.gz entomatica-windows-x64.zip entomatica.vsix entomatica-npm.tgz > SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Create or update GitHub Release
         working-directory: release-assets
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          assets=(entomatica-linux-x64.tar.gz entomatica-windows-x64.zip entomatica.vsix SHA256SUMS)
+          assets=(entomatica-linux-x64.tar.gz entomatica-windows-x64.zip entomatica.vsix entomatica-npm.tgz SHA256SUMS)
           if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$tag" "${assets[@]}" --repo "${{ github.repository }}" --clobber
           else
             gh release create "$tag" "${assets[@]}" --repo "${{ github.repository }}" --verify-tag --generate-notes
           fi
+
+  # The "Packages" box of this repository. It needs no secret: the run's own token may write there.
+  github-package:
+    name: Publish to GitHub Packages
+    needs: [release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+          registry-url: https://npm.pkg.github.com
+          scope: '@r-spring'
+      - name: Take the package
+        run: gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --name entomatica-npm --dir pack
+      - name: Publish it, unless this version is there
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if npm view "@r-spring/entomatica@$version" version 2>/dev/null | grep -qx "$version"; then echo "Already there"; exit 0; fi
+          npm publish ./pack/r-spring-entomatica-*.tgz
+
+  # npmjs.com and crates.io trust this workflow by name (their "trusted publishing"), so no secret is
+  # kept here. Each takes that only for a package that exists, so the first version of each is
+  # published by hand, and then its repository variable is set to true.
+  npm-package:
+    name: Publish to npmjs.com
+    needs: [release]
+    if: vars.PUBLISH_NPM == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+          registry-url: https://registry.npmjs.org
+      - name: Take the package
+        run: gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --name entomatica-npm --dir pack
+      - name: Publish it, unless this version is there
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if npm view "entomatica@$version" version 2>/dev/null | grep -qx "$version"; then echo "Already there"; exit 0; fi
+          npm publish ./pack/entomatica-[0-9]*.tgz
+
+  crates:
+    name: Publish to crates.io
+    needs: [release]
+    if: vars.PUBLISH_CRATES == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish each crate whose version is not there
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: bash packages/crates.sh
