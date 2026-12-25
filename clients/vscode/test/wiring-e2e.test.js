@@ -185,7 +185,7 @@ test('bell: pushes reach every view, a view that connects is told, read and clea
   const detachA = client.attach(a, () => false, 'sidebar');
   const detachB = client.attach(b, () => false, 'editor');
   try {
-    client.notify([{ task: 5, kind: 'attention', data: 'asked' }, { task: 6, kind: 'state', data: 'failed' }]);
+    client.notify([{ task: 5, kind: 'attention', data: 'asked' }, { task: 6, kind: 'exit', data: 'exit 1' }]);
     for (const w of [a, b]) {
       const last = ofType(w, 'notifications').at(-1);
       assert.ok(last, `${w.name} heard the bell`);
