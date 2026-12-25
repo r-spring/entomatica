@@ -147,6 +147,9 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b.queue-task-bt
 /* Edit a task, and the controls dialog's own form. */
 .vs.ea-dialog .form { display: flex; flex-direction: column; gap: 8px; margin: 8px 0; }
 .vs.ea-dialog .fld { display: flex; flex-direction: column; gap: 3px; }
+/* An agent's own panel in Settings: its switch, how it stands, and the way on (settings.js). */
+.vs.ea-dialog .set-panel:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; }
+.vs.ea-dialog .set-panel label { margin: 4px 0; min-width: 130px; }
 .vs.ea-dialog .fld > label { font-size: 12px; color: var(--muted); }
 .vs.ea-dialog .fld > :is(select, input, textarea) { margin: 0; width: 100%; }
 .vs.ea-dialog .cmp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }

@@ -353,94 +353,19 @@
           "group": "navigation@1"
         },
         {
-          "command": "entomatica.startNext",
+          "command": "entomatica.openBoard",
           "when": "view == entomatica.board",
           "group": "navigation@2"
         },
         {
-          "command": "entomatica.openBoard",
-          "when": "view == entomatica.board",
+          "command": "entomatica.search",
+          "when": "view == entomatica.board && entomatica.on && entomatica.newer",
           "group": "navigation@3"
-        },
-        {
-          "command": "entomatica.refresh",
-          "when": "view == entomatica.board",
-          "group": "navigation@4"
         },
         {
           "command": "entomatica.openSettings",
           "when": "view == entomatica.board",
-          "group": "navigation@5"
-        },
-        {
-          "command": "entomatica.setLimit",
-          "when": "view == entomatica.board",
-          "group": "1_board@1"
-        },
-        {
-          "command": "entomatica.chooseLayout",
-          "when": "view == entomatica.board && entomatica.on",
-          "group": "1_board@2"
-        },
-        {
-          "command": "entomatica.appearance",
-          "when": "view == entomatica.board && entomatica.on",
-          "group": "1_board@3"
-        },
-        {
-          "command": "entomatica.search",
-          "when": "view == entomatica.board && entomatica.on && entomatica.newer",
-          "group": "1_board@4"
-        },
-        {
-          "command": "entomatica.showErrors",
-          "when": "view == entomatica.board && entomatica.on && entomatica.newer",
-          "group": "1_board@5"
-        },
-        {
-          "command": "entomatica.turnOn",
-          "when": "view == entomatica.board && !entomatica.on",
-          "group": "2_power@1"
-        },
-        {
-          "command": "entomatica.turnOff",
-          "when": "view == entomatica.board && entomatica.on",
-          "group": "2_power@2"
-        },
-        {
-          "command": "entomatica.connectClaudePanel",
-          "when": "view == entomatica.board",
-          "group": "3_panel@1"
-        },
-        {
-          "command": "entomatica.disconnectClaudePanel",
-          "when": "view == entomatica.board",
-          "group": "3_panel@2"
-        },
-        {
-          "command": "entomatica.connectCodexPanel",
-          "when": "view == entomatica.board && entomatica.codexPanels",
-          "group": "3_panel@3"
-        },
-        {
-          "command": "entomatica.disconnectCodexPanel",
-          "when": "view == entomatica.board && entomatica.codexPanels",
-          "group": "3_panel@4"
-        },
-        {
-          "command": "entomatica.connectGrokPanel",
-          "when": "view == entomatica.board && entomatica.grokPanels",
-          "group": "3_panel@5"
-        },
-        {
-          "command": "entomatica.disconnectGrokPanel",
-          "when": "view == entomatica.board && entomatica.grokPanels",
-          "group": "3_panel@6"
-        },
-        {
-          "command": "entomatica.openPrs",
-          "when": "view == entomatica.board && entomatica.on",
-          "group": "1_board@6"
+          "group": "navigation@4"
         }
       ],
       "comments/comment/title": [
@@ -595,12 +520,12 @@
           "type": "boolean",
           "default": true,
           "scope": "application",
-          "markdownDescription": "Connect Codex's panel by itself in a window with a board (command 0.28.1 or later), so that Codex tasks can open in it: `#chatgpt.cliExecutable#` then names `entomatica-codex`, for every VS Code profile on this PC. A program of your own named there is left alone. Turn this off if you also use Codex in a remote (SSH, WSL or container) window, which reads the same setting and cannot run a program on this PC. **Disconnect Codex's Panel** puts the setting back and turns this off."
+          "markdownDescription": "Connect Codex's panel by itself in a window with a board (command 0.28.1 or later), so that Codex tasks can open in it: `#chatgpt.cliExecutable#` then names `entomatica-codex`, for every VS Code profile on this PC. A program of your own named there is left alone. Turn this off if you also use Codex in a remote (SSH, WSL or container) window, which reads the same setting and cannot run a program on this PC. The switch **Codex's panel** in the board's Settings puts the setting back and turns this off."
         },
         "entomatica.experimental.longHorizon": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "Experimental integration with the separate LongHoriZen research repository (off by default; can be enabled per workspace). Shows a MetaLord-style **Long Horizon On/Off** toggle and algorithm inspector on the board, passively accumulates anonymized task lifecycle telemetry and metered outcomes under `~/.longhorizen/` when on, surfaces zero-LLM turn/retry control signals and shadow-mode routing insights, adds **Long Horizon** to New task, and offers optional **Pass / Miss** verdicts on Finish, Merge, and Discard. Never starts a session or calls any model automatically; no raw prompt, title, path, or email is written. Off: nothing shows or runs."
+          "markdownDescription": "Experimental integration with the separate LongHoriZen research repository (off by default; can be enabled per workspace). Shows a MetaLord-style **Long Horizon On/Off** toggle and algorithm inspector on the board, passively accumulates anonymized task lifecycle telemetry and metered outcomes under `~/.longhorizen/` when on, surfaces zero-LLM turn/retry control signals and shadow-mode routing insights, adds **Long Horizon** to New task, and offers optional **Pass / Miss** verdicts when a task is finished or its work is thrown away. Never starts a session or calls any model automatically; no raw prompt, title, path, or email is written. Off: nothing shows or runs."
         },
         "entomatica.speech.provider": {
           "type": "string",
@@ -614,58 +539,11 @@
             "Dictate is not set up. Pressing it opens its setup.",
             "Local Whisper: whisper-cli on this computer, with a Whisper model.",
             "Local Parakeet: parakeet-cli on this computer, with a Parakeet model.",
-            "A program of your own, set below."
+            "A program of your own, named in Set Up Dictate."
           ],
           "default": "off",
           "scope": "machine",
-          "markdownDescription": "The speech program Dictate uses, on this computer. **Entomatica: Set Up Dictate** recommends one, downloads it when you say so, and fills in the settings below."
-        },
-        "entomatica.speech.whisperPath": {
-          "type": "string",
-          "default": "",
-          "scope": "machine",
-          "markdownDescription": "The full path of `whisper-cli` (`whisper-cli.exe` on Windows), for Local Whisper."
-        },
-        "entomatica.speech.modelPath": {
-          "type": "string",
-          "default": "",
-          "scope": "machine",
-          "markdownDescription": "The full path of the Whisper model file (`ggml-*.bin`), for Local Whisper."
-        },
-        "entomatica.speech.parakeetPath": {
-          "type": "string",
-          "default": "",
-          "scope": "machine",
-          "markdownDescription": "The full path of `parakeet-cli` (`parakeet-cli.exe` on Windows), for Local Parakeet."
-        },
-        "entomatica.speech.parakeetModelPath": {
-          "type": "string",
-          "default": "",
-          "scope": "machine",
-          "markdownDescription": "The full path of the Parakeet model file (`ggml-parakeet-*.bin`), for Local Parakeet."
-        },
-        "entomatica.speech.customPath": {
-          "type": "string",
-          "default": "",
-          "scope": "machine",
-          "markdownDescription": "The full path of your own dictation program, when `#entomatica.speech.provider#` is `custom`. It should print the words."
-        },
-        "entomatica.speech.customModelPath": {
-          "type": "string",
-          "default": "",
-          "scope": "machine",
-          "markdownDescription": "The full path of the model file for your own program, if it takes one: `{model}` in its arguments."
-        },
-        "entomatica.speech.customArgs": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": [
-            "{audio}"
-          ],
-          "scope": "machine",
-          "markdownDescription": "The arguments of your own program. `{audio}` is the recording, a 16 kHz mono WAV file; `{model}` is the model file; `{output}` is a name to which it may write the words, with `.txt` added. Without `{audio}` the program is started when you press Dictate and given the WAV on its input when you stop, so its model can load while you speak."
+          "markdownDescription": "The speech program Dictate uses, on this computer. **Entomatica: Set Up Dictate** recommends one, downloads it when you say so, and remembers where the program and its model are."
         },
         "entomatica.speech.language": {
           "type": "string",
@@ -679,30 +557,13 @@
           "minimum": 0.5,
           "maximum": 60,
           "markdownDescription": "Seconds of silence after which a recording ends by itself, as if you pressed Stop. A recording also ends after two minutes."
-        },
-        "entomatica.speech.parakeetThreads": {
-          "type": "integer",
-          "default": 4,
-          "minimum": 1,
-          "markdownDescription": "How many processor threads Local Parakeet uses."
-        },
-        "entomatica.speech.parakeetUseGpu": {
-          "type": "boolean",
-          "default": true,
-          "markdownDescription": "Let Local Parakeet use the graphics card, when its build has GPU support."
-        },
-        "entomatica.speech.parakeetGpuDevice": {
-          "type": "integer",
-          "default": 0,
-          "minimum": 0,
-          "markdownDescription": "Which graphics card Local Parakeet uses, counted from 0."
         }
       }
     }
   },
   "scripts": {
     "vscode:prepublish": "node recorder/build.js",
-    "test": "node --test test/host.test.js test/bundled-cli.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/card-badges.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js test/usage-meters.test.js",
+    "test": "node --test test/host.test.js test/bundled-cli.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/integrations.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/card-badges.test.js test/card-actions.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js test/usage-meters.test.js",
     "package": "npx --yes @vscode/vsce package --no-dependencies -o entomatica.vsix",
     "install-local": "npm run package && code --install-extension entomatica.vsix --force"
   }

@@ -349,7 +349,7 @@ test('attachData: names that try to be paths are refused, and nothing lands outs
 test('entomatica.openPrs is contributed, registered and opens the Pull Requests list', async () => {
   const pkg = JSON.parse(source('package.json'));
   assert.ok(pkg.contributes.commands.some((c) => c.command === 'entomatica.openPrs'));
-  assert.ok(pkg.contributes.menus['view/title'].some((m) => m.command === 'entomatica.openPrs'));
+  assert.ok(pkg.contributes.menus.commandPalette.some((m) => m.command === 'entomatica.openPrs'));
   assert.match(pkg.scripts.test, /test\/wiring-e2e\.test\.js/);
   assert.equal(typeof editor.commands.get('entomatica.openPrs'), 'function');
   const a = fakeWebview('sidebar');
@@ -399,9 +399,15 @@ test('Run a plan, Capability profiles and Grok panel entries are wired', () => {
   assert.match(source('media/board/bar.js'), /button\("Capability profiles\\u2026", then\(\(\) => openProfileEditor\(\)\)/);
   const pkg = JSON.parse(source('package.json'));
   for (const name of ['entomatica.connectGrokPanel', 'entomatica.disconnectGrokPanel']) {
-    assert.ok(pkg.contributes.menus['view/title'].some((m) => m.command === name), `${name} in view/title`);
     assert.ok(pkg.contributes.menus.commandPalette.some((m) => m.command === name), `${name} in the palette`);
   }
+  // Four icons over the board, and nothing under "...": the rest is in the palette, and connecting a
+  // panel is a switch on the Settings page.
+  assert.deepEqual(pkg.contributes.menus['view/title'].map((m) => [m.command, m.group]),
+    [['entomatica.addTask', 'navigation@1'], ['entomatica.openBoard', 'navigation@2'], ['entomatica.search', 'navigation@3'], ['entomatica.openSettings', 'navigation@4']]);
+  assert.deepEqual(Object.keys(pkg.contributes.configuration.properties).filter((key) => key.startsWith('entomatica.speech.')),
+    ['entomatica.speech.provider', 'entomatica.speech.language', 'entomatica.speech.silenceSeconds']);
+  for (const type of ['claudeConnect', 'claudeDisconnect', 'codexConnect', 'codexDisconnect', 'grokConnect', 'grokDisconnect']) assert.ok(source('extension.js').includes(`case '${type}':`), type);
   // The page hands the editor's bell and relayed drafts to their modules.
   const board = source('media/board.js');
   assert.match(board, /case "notifications":/);

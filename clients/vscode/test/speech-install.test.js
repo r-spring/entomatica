@@ -126,14 +126,16 @@ test('a file that is not the one expected is thrown away, and Cancel leaves noth
 // The setup screen's editor half, with a stand-in for the sidebar.
 function setupScreen(parts) {
   const kept = new Map(), saved = {}, posted = [];
-  const config = { get: (key, fallback) => (key in saved ? saved[key] : fallback), update: async (key, value) => void (saved[key] = value) };
+  const read = (key, fallback) => (key in saved ? saved[key] : fallback);
   const client = {
     context: { globalState: { get: (key) => kept.get(key), update: async (key, value) => void kept.set(key, value) } },
-    speechOptions: () => speech.speechSettings(config.get), speechFolder: () => path.join(scratch, 'passes'),
+    speechOptions: () => speech.speechSettings(read), speechReader: () => read, speechFolder: () => path.join(scratch, 'passes'),
+    saveSpeech: async (values) => void Object.assign(saved, values),
     hasEntomaticalSpeech: async () => false, post: (message) => void posted.push(message),
   };
-  const vscode = { ConfigurationTarget: { Global: 1 }, workspace: { getConfiguration: () => config }, window: {} };
-  const setup = createSpeechSetup({ vscode, client, splitCommand: (line) => line.split(' '), parts: { readSystem: async () => pc(), ...parts } });
+  // As extension.js takes a line apart: both quotes, no escapes.
+  const splitCommand = (line) => [...line.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]);
+  const setup = createSpeechSetup({ vscode: { window: {} }, client, splitCommand, parts: { readSystem: async () => pc(), ...parts } });
   return { setup, saved, posted, kept, last: () => posted.at(-1) };
 }
 
@@ -166,6 +168,27 @@ test('setup is offered once in a profile, and saves its settings only after the 
   assert.deepEqual(good.saved, { provider: 'local', whisperPath: 'W', modelPath: 'M' });
   assert.equal(good.last().stage, 'done');
   assert.deepEqual([good.last().took, good.last().writing], [1234, 200]);
+});
+
+test('the setup screen gives a program of your own its arguments back unchanged, and an empty box means none', async () => {
+  const folder = path.join(scratch, 'own');
+  const s = setupScreen({ check: async () => ({ took: 1, writing: 1 }) });
+  await s.setup.handle({ do: 'look' });
+  assert.equal(s.last().own.args, '{audio}', 'where nothing is set yet');
+  await s.setup.handle({ do: 'own', program: '/bin/say', model: '', args: '', folder });
+  assert.deepEqual([s.saved.provider, s.saved.customPath, s.saved.customArgs], ['custom', '/bin/say', []]);
+  // One nobody could type: both quotes and a space. Shown, and saved again as it was.
+  const args = ['--as', 'a b', '--say "it"', '', `both " and '`];
+  s.saved.customArgs = args;
+  const again = setupScreen({ check: async () => ({ took: 1, writing: 1 }) });
+  Object.assign(again.saved, s.saved);
+  await again.setup.handle({ do: 'look' });
+  const shown = again.last().own;
+  assert.equal(shown.args.startsWith(`--as "a b" '--say "it"' ""`), true);
+  await again.setup.handle({ do: 'own', ...shown, folder });
+  assert.deepEqual(again.saved.customArgs, args);
+  await again.setup.handle({ do: 'own', ...shown, args: `--as "a b" '--say "it"'`, folder });
+  assert.deepEqual(again.saved.customArgs, ['--as', 'a b', '--say "it"']);
 });
 
 test('a program of your own is given the recording as a file or on its input, and its printed words are used', async () => {

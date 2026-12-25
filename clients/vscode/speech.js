@@ -25,8 +25,9 @@
 // not only Parakeet. The program is started with the recording, not after it, and reads the audio from
 // its input (`-f -`), so Parakeet's text while you speak, which loaded the model again for every pass,
 // is gone. The words are read from the text file, as the original did, and from what the program prints
-// when that file is missing or empty. Settings are read from `entomatica.speech.*`, and Entomatical's
-// are only read, when you ask to copy them.
+// when that file is missing or empty. Which program, which language and the pause that ends a recording
+// are settings (`entomatica.speech.*`); where the programs and models are is kept in a file of this
+// extension's (KEPT, below). Entomatical's settings are only read, when you ask to copy them.
 const cp = require('child_process');
 const fs = require('fs');
 const os = require('os');
@@ -49,7 +50,37 @@ const TARGET = /^(prompt|setup|type:\d{1,9})$/;
 
 // ---- Settings -----------------------------------------------------------------------------------
 
-// What Dictate is set up with, from entomatica.speech.*: `get(key, fallback)` reads one setting.
+// What Set Up Dictate finds or is told: each engine's program and model, and how Parakeet runs. They
+// were ten settings nobody types by hand. They are one JSON object in this extension's own storage,
+// so no project's settings can name the program Dictate runs.
+const KEPT = {
+  whisperPath: 'string', modelPath: 'string', parakeetPath: 'string', parakeetModelPath: 'string',
+  customPath: 'string', customModelPath: 'string', customArgs: 'list',
+  parakeetThreads: 'number', parakeetUseGpu: 'boolean', parakeetGpuDevice: 'number',
+};
+// Only those names, each with a value of its kind.
+function keptValues(from) {
+  const fits = (key, value) => (KEPT[key] === 'list' ? Array.isArray(value) && value.every((v) => typeof v === 'string') : typeof value === KEPT[key]);
+  const given = from && typeof from === 'object' && !Array.isArray(from) ? from : {};
+  return Object.fromEntries(Object.keys(KEPT).filter((key) => fits(key, given[key])).map((key) => [key, given[key]]));
+}
+// Undefined when there is no such file yet, or it cannot be read.
+function readKept(file) {
+  try {
+    return keptValues(JSON.parse(fs.readFileSync(file, 'utf8')));
+  } catch {
+    return undefined;
+  }
+}
+// Whole or not at all: another window may read it at any time.
+function writeKept(file, values) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const next = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(next, JSON.stringify(keptValues(values), null, 2) + '\n', { mode: 0o600 });
+  fs.renameSync(next, file);
+}
+
+// What Dictate is set up with: `get(key, fallback)` reads one value, of the settings or of the above.
 function speechSettings(get) {
   const provider = get('provider', 'off');
   const engine = Object.keys(ENGINES).includes(provider) ? provider : 'off';
@@ -238,8 +269,8 @@ const engineFailure = (options, stderr = '') =>
   options.provider === 'custom'
     ? `Your own dictation program could not transcribe${stderr.trim() ? ': ' + stderr.trim().split(/\r?\n/).pop().slice(0, 200) : ''}. Check it and its arguments in Set Up Dictate.`
     : options.provider === 'parakeet'
-    ? 'Local Parakeet could not transcribe. Check parakeet-cli, its model and its GPU settings in Settings.'
-    : 'Local Whisper could not transcribe. Check whisper-cli, its model and the language in Settings.';
+    ? 'Local Parakeet could not transcribe. Set Up Dictate checks parakeet-cli and its model again.'
+    : 'Local Whisper could not transcribe. Set Up Dictate checks whisper-cli and its model again; the language is in Settings.';
 
 // The last line of the report both programs print once the text file is written. The words are taken
 // then: ending the program at once skips the seconds it can spend letting go of the graphics card.
@@ -552,7 +583,7 @@ function entomaticalSpeech(settings) {
   const read = (key) => all['entomatical.speech.' + key];
   const provider = read('provider');
   if (provider === 'local' || provider === 'parakeet') values.provider = provider;
-  else if (typeof provider === 'string' && provider) notes.push(`Its speech service is ${provider}, which Entomatica does not use: choose Local Whisper or Local Parakeet in Settings.`);
+  else if (typeof provider === 'string' && provider) notes.push(`Its speech service is ${provider}, which Entomatica does not use: choose Local Whisper or Local Parakeet in Set Up Dictate.`);
   for (const [key, type] of Object.entries(COPIED)) {
     const value = read(key);
     if (typeof value !== type) continue;
@@ -562,9 +593,9 @@ function entomaticalSpeech(settings) {
   // Entomatical's own default was Local Whisper.
   if (provider === undefined && values.whisperPath && values.modelPath) values.provider = 'local';
   for (const [folder, program, name] of [['whisperFolder', 'whisperPath', 'whisper-cli'], ['parakeetFolder', 'parakeetPath', 'parakeet-cli']]) {
-    if (typeof read(folder) === 'string' && read(folder).trim() && !values[program]) notes.push(`Only a folder is set for ${name} there (${read(folder).trim()}): choose ${name} in it in Settings.`);
+    if (typeof read(folder) === 'string' && read(folder).trim() && !values[program]) notes.push(`Only a folder is set for ${name} there (${read(folder).trim()}): name ${name} in it in Set Up Dictate.`);
   }
   return { values, notes };
 }
 
-module.exports = { ENGINES, TARGET, speechSettings, setupProblem, speechEnv, recorderFor, trackChild, transcriptOf, record, check, defaultSettingsFile, readJsonc, entomaticalSpeech };
+module.exports = { ENGINES, TARGET, KEPT, keptValues, readKept, writeKept, speechSettings, setupProblem, speechEnv, recorderFor, trackChild, transcriptOf, record, check, defaultSettingsFile, readJsonc, entomaticalSpeech };

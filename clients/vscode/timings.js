@@ -67,7 +67,7 @@ async function measureTiming(outputChannel, op, id, fn, nowFn) {
 const SETTINGS_TOPICS = [
   { topic: 'usageMeters', label: 'Usage Meters', keyword: 'usage', description: 'Turn each provider\u2019s usage meters on or off' },
   { topic: 'all', label: 'All Entomatica Settings', keyword: '', description: 'Every setting of this extension' },
-  { topic: 'speech', label: 'Speech / Dictate Settings', keyword: 'speech', description: 'Dictation provider, models and language' },
+  { topic: 'speech', label: 'Speech / Dictate Settings', keyword: 'speech', description: 'Which program, which language, and how long a pause ends it' },
   { topic: 'cardTerminal', label: 'Card Terminal', keyword: 'cardTerminal', description: 'The terminal inside a card' },
   { topic: 'usage', label: 'Usage & Limits', keyword: 'usage', description: 'How often usage is refreshed' },
   { topic: 'terminal', label: 'Terminal & Tabs', keyword: 'terminal', description: 'Where task terminals open' },

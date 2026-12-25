@@ -32,6 +32,8 @@
 //   ?command=0.15.0 (#19 running in Codex's panel, with Open panel, Stop and a box for a line; New task
 //     offers Codex's panel for a Codex task)   ?codex=connected|restart|off|missing (whether Codex's
 //     panel in this window runs through entomatica-codex, as the editor would say; connected by default)
+//   ?claude=connected|broken|off|missing  ?grok=connected|restart|off|missing (the same of Claude's and
+//     Grok's; Grok's is not said by default)   ?settings=1 (Settings open once the page is drawn)
 //   ?command=0.14.0 (Stop on #2, running in a terminal of this window; Rename in a running task's menu;
 //     Mark done… in the menu of a queued task such as #6 and a failed one such as #8)
 //   ?command=0.13.0 (#17 running in Antigravity's panel, #18 waiting for an editor to open it there)
@@ -339,7 +341,7 @@ window.acquireVsCodeApi = () => {
         if (message.type === 'off') mode = 'off';
         if (message.type === 'on' || message.type === 'create') mode = 'board';
         post({ type: 'state', state: { mode, folder: 'Entomatica', error: mode === 'error' ? 'Unrecognized board format. Existing data left in place' : '', here: [2], pushed: true, command,
-          sidebar: '0.6.3', newer: query.get('newer') || '', longHorizon: query.get('horizon') === '1', codexPanel } });
+          sidebar: '0.6.3', newer: query.get('newer') || '', longHorizon: query.get('horizon') === '1', codexPanel, claudePanel: query.get('claude') || 'connected', grokPanel: query.get('grok') || '' } });
         if (mode !== 'board') return;
         post({ type: 'board', trusted: !query.get('untrusted'), board });
         post({ type: 'events', events });
@@ -446,6 +448,7 @@ for (const src of BOARD_FILES.scripts) document.write('<script src="../media/' +
 window.addEventListener('load', () => setTimeout(() => {
   const delegateOn = query.get('delegate') && renderTasksById.get(query.get('delegate'));
   if (delegateOn) openDelegationForm(delegateOn);
+  if (query.get('settings') === '1') eaShowControls();
   const carried = query.get('carry') && renderTasksById.get(query.get('carry'));
   if (carried) openCarryOn(carried, query.get('from') || '');
   if (query.get('fold') === '1') for (const box of document.querySelectorAll('details.deleg-sec')) box.open = true;

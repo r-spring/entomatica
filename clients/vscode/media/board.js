@@ -137,11 +137,11 @@ function hostAsked(what, value) {
   if (what === "compose") openComposer();
   else if (what === "search") openSearch();
   else if (what === "appearance") BoardTheme.openEditor();
-  else if (what === "controls") eaShowControls();
+  else if (what === "settings") eaShowControls();
   else if (what === "accounts") toggleAccounts(true);
   else if (what === "profiles" && typeof openProfileEditor === "function") openProfileEditor(value);
   else if (what === "planSetup" && typeof BoardPlanSetup === "object" && BoardPlanSetup.open) BoardPlanSetup.open(value);
-  // Pull Requests, from the view's title menu or the palette (pr.js, F199).
+  // Pull Requests, from the palette (pr.js, F199).
   else if (what === "prs" && typeof BoardPr === "object" && BoardPr.openList) BoardPr.openList();
   // Focus Board lands on the open card, else in the New task form's box (the original app's F200,
   // media/board.js boardAction "focus"; r-spring/entomatical

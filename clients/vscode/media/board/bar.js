@@ -84,6 +84,7 @@ function placeHeaderTools(classic) {
 boardRoot.before(eaBar);
 let paletteSig = "", layoutSig = "";
 function eaSyncHeader() {
+  syncSettings();
   const classic = classicMode();
   document.body.classList.toggle("entomatica", !classic);
   placeHeaderTools(classic);
@@ -110,6 +111,7 @@ function eaSyncHeader() {
 
 const eaDialog = el("dialog", { className: "vs ea-dialog", ariaLabel: "Entomatica controls" });
 function eaShowControls() {
+  settingsLive = [];
   const close = () => eaDialog.close(), then = (fn) => () => { close(); fn(); };
   const looks = visibleLooks();
   const shared = choose("Shared layout", looks.map((x) => [x, eaLookName(x)]),
@@ -143,6 +145,7 @@ function eaShowControls() {
     ...newTaskControls(),
     ...deliveryControls(),
     ...finishControls(),
+    ...panelControls(),
     el("h3", { textContent: state.folder ? `This folder · ${state.folder}` : "This folder" }),
     el("p", { className: "muted", textContent: [state.command ? `entomatica ${state.command}` : "", state.pushed ? "Live updates from the command" : "Reading the board every two seconds"].filter(Boolean).join(" · ") }),
     el("div", { className: "row" },

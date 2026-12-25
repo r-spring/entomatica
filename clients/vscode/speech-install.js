@@ -380,7 +380,7 @@ async function install(setup, { folder, signal, onProgress = () => {}, open, run
   return settingsFor(setup, folder, { ownModel, system });
 }
 
-// entomatica.speech.* for a setup in a folder.
+// What a setup in a folder saves: Dictate's program, and where it and its model are.
 function settingsFor(setup, folder, { ownModel, system } = {}) {
   const provider = ownModel ? ownModel.provider : MODELS[setup.model].provider;
   const model = ownModel ? ownModel.path : modelFile(folder, setup.model), program = programFile(folder, setup.program, provider);

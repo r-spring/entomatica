@@ -24,7 +24,7 @@ const BoardSpeechSetup = (() => {
   const own = {
     model: ownBox("model", "Model file", "Optional: C:\\models\\my-model.bin"),
     program: ownBox("program", "Program", "Not needed for a Whisper or Parakeet model"),
-    args: ownBox("args", "Arguments", "{audio}"),
+    args: ownBox("args", "Arguments", "None"),
   };
   const ownNow = () => ({ model: own.model.value, program: own.program.value, args: own.args.value });
   const browse = (what) => button("Browse\u2026", () => ask("browse", { what, own: ownNow() }), "", "b-sec");
@@ -60,7 +60,7 @@ const BoardSpeechSetup = (() => {
         field("Model file", withBrowse(own.model, "model")),
         field("Program", withBrowse(own.program, "program")),
         field("Arguments for the program", own.args),
-        p("A Whisper or Parakeet model (ggml-*.bin) needs nothing else: the right program is downloaded for it. For another program, {audio} is the recording, a WAV file, and {model} is your model file. It should print the words.", "muted")));
+        p("A Whisper or Parakeet model (ggml-*.bin) needs nothing else: the right program is downloaded for it. For another program, {audio} is the recording, a WAV file, {model} your model file, and {output} a name it may write the words to, with .txt added. Without {audio} it starts when you press Dictate and is given the recording on its input. It should print the words, or write them.", "muted")));
     }
     if (now ? now.download : picked === "own" && setups.length) {
       parts.push(el("div", { className: "form" }, field("Install in", withBrowse(folderBox, "folder")),

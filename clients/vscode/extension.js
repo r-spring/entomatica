@@ -1171,6 +1171,7 @@ class Client {
     this.dictationItem = undefined;
     this.dictatingShown = false; // what entomatica.dictating was last set to
     this.speechRecorder = undefined; // the recorder to run, when not this sidebar's own (a test's)
+    this.keepOldSpeech(); // before a page is offered the setup
     this.speechSetup = createSpeechSetup({ vscode, client: this, splitCommand }); // its screen, and its downloads
     // Antigravity's panel: the host its module is given (this window's own, unless a test gives one),
     // the module made from it, the `entomatica panel ID` this window runs for each task it opened
@@ -1285,6 +1286,8 @@ class Client {
         if (event.affectsConfiguration('entomatica')) this.refresh();
         // Codex's setting changed: said once if another app took it, and nothing is changed back.
         if (event.affectsConfiguration(CODEX_SECTION + '.' + CODEX_KEY)) this.codexSettingChanged();
+        // Claude's or Grok's, by hand or in another window: their switches in Settings follow it.
+        if ((event.affectsConfiguration(WRAPPER_SECTION + '.' + WRAPPER_KEY) || event.affectsConfiguration(grokPanel.GROK_SECTION + '.' + grokPanel.GROK_KEY)) && this.state) this.setState();
       }),
     );
   }
@@ -1493,6 +1496,12 @@ class Client {
     await vscode.commands.executeCommand(RESTART_HOST);
   }
 
+  // The Settings icon and Open Settings: the board's own page of them, or, with no board to show it
+  // on, this extension's in VS Code Settings, where the command's location is set.
+  showSettings() {
+    return this.state && this.state.mode === 'board' ? this.pageDo('settings') : this.openSettings('all');
+  }
+
   // VS Code Settings, narrowed to what governs one part of the board.
   openSettings(about) {
     const narrower = typeof about === 'string' && Object.hasOwn(SETTINGS_FOR, about) ? SETTINGS_FOR[about] : '';
@@ -1546,6 +1555,8 @@ class Client {
     this.codexShown = state.codexPanel;
     // F131: whether Grok's panel in this window starts through entomatica-grok.
     state.grokPanel = this.grokPanelState();
+    // And Claude's, through entomatica-claude: its switch in Settings shows this, never the click.
+    state.claudePanel = this.claudePanelState();
     // With a 0.16.0 command: why a scheduled task whose time has come waits for Start, by its number,
     // and whether sign-ins are asked by themselves (the card's "unknown" says how to get figures).
     state.scheduleHeld = Object.fromEntries(this.scheduleHeld || []);
@@ -5533,6 +5544,17 @@ class Client {
     return isOurWrapper(value) && isFile(value.trim());
   }
 
+  // How the user setting Connect and Disconnect change stands: 'missing' without the Claude Code
+  // extension; 'off' while Claude's panel starts through something else; 'broken' when it names an
+  // entomatica-claude that is no longer there, which stops every conversation in the panel.
+  claudePanelState() {
+    if (!vscode.extensions.getExtension(CLAUDE_EXTENSION)) return 'missing';
+    const config = vscode.workspace.getConfiguration(WRAPPER_SECTION);
+    const value = ((config.inspect && config.inspect(WRAPPER_KEY)) || {}).globalValue;
+    if (!isOurWrapper(value)) return 'off';
+    return isFile(value.trim()) ? 'connected' : 'broken';
+  }
+
   // Changes one user setting of this VS Code profile, and only after the person says yes.
   async connectClaudePanel(lead = '') {
     if (!vscode.extensions.getExtension(CLAUDE_EXTENSION)) {
@@ -5594,6 +5616,7 @@ class Client {
       vscode.window.showErrorMessage('Entomatica: Claude\u2019s panel could not be connected. ' + reason(error));
       return false;
     }
+    this.setState();
     vscode.window.showInformationMessage('Entomatica: Claude\u2019s panel is connected.');
     return true;
   }
@@ -5633,6 +5656,7 @@ class Client {
       vscode.window.showErrorMessage('Entomatica: Claude\u2019s panel could not be disconnected. ' + reason(error));
       return false;
     }
+    this.setState();
     vscode.window.showInformationMessage('Entomatica: Claude\u2019s panel is disconnected.');
     return true;
   }
@@ -6998,10 +7022,16 @@ class Client {
       // The banner of a newer sidebar, and the palette command: asked first.
       case 'restartExtensions':
         return this.restartExtensions();
-      // Connect Codex's panel, from the New task form or a Codex panel task's card (0.15.0): it asks first.
+      // The switches of Settings, New task and a panel task's card: each names the one setting of that
+      // agent's own extension it changes, and asks first.
+      case 'claudeConnect':
+        return this.connectClaudePanel();
+      case 'claudeDisconnect':
+        return this.disconnectClaudePanel();
       case 'codexConnect':
         return this.connectCodexPanel();
-      // Connect/disconnect Grok's panel (F131): modal confirmation naming grok.cliPath, previous and new value.
+      case 'codexDisconnect':
+        return this.disconnectCodexPanel();
       case 'grokConnect':
         return this.connectGrokPanel();
       case 'grokDisconnect':
@@ -7874,8 +7904,59 @@ class Client {
   // by its name; a hidden page cancels too; the setting up is its own question; the status bar item
   // stops the recording on a click.
   speechOptions() {
+    return speech.speechSettings(this.speechReader());
+  }
+
+  // Where the programs and models Set Up Dictate found are kept, for every window of this profile.
+  // Not under speech/, which holds recordings until their words are read.
+  speechFile() {
+    const storage = this.context.globalStorageUri && this.context.globalStorageUri.fsPath;
+    return storage ? path.join(storage, 'speech-programs.json') : '';
+  }
+
+  // Reads one of Dictate's values as it is now: the three settings from VS Code, the rest from that
+  // file, so that a setup made in another window counts at once.
+  speechReader() {
     const settings = vscode.workspace.getConfiguration('entomatica.speech');
-    return speech.speechSettings((key, fallback) => settings.get(key, fallback));
+    const kept = speech.readKept(this.speechFile()) || this.oldSpeech();
+    return (key, fallback) => (Object.hasOwn(speech.KEPT, key) ? (Object.hasOwn(kept, key) ? kept[key] : fallback) : settings.get(key, fallback));
+  }
+
+  // The same ten as an earlier version kept them, in the user's settings.json. Only the user's own
+  // value counts: they are no longer declared, so VS Code would also hand over a project's, and a
+  // cloned project must not name the program Dictate runs.
+  oldSpeech() {
+    const settings = vscode.workspace.getConfiguration('entomatica.speech');
+    const of = (key) => ((settings.inspect && settings.inspect(key)) || {}).globalValue;
+    return speech.keptValues(Object.fromEntries(Object.keys(speech.KEPT).map((key) => [key, of(key)])));
+  }
+
+  // Taken over once. The old lines stay in settings.json, unread from then on: another profile can
+  // share that file, and a window still on the earlier version reads them.
+  keepOldSpeech() {
+    const file = this.speechFile();
+    if (!file || fs.existsSync(file)) return;
+    const old = this.oldSpeech();
+    if (!Object.keys(old).length) return;
+    try {
+      speech.writeKept(file, old);
+    } catch {
+      // Read from settings.json again until it can be written.
+    }
+  }
+
+  // A setup that works: the programs first, so that no window sees one chosen with nothing behind it.
+  async saveSpeech(values) {
+    const kept = speech.keptValues(values);
+    if (Object.keys(kept).length) {
+      const file = this.speechFile();
+      if (!file) throw new Error('This editor gives Entomatica no folder to keep the setup in');
+      speech.writeKept(file, { ...(speech.readKept(file) || this.oldSpeech()), ...kept });
+    }
+    const settings = vscode.workspace.getConfiguration('entomatica.speech');
+    for (const key of ['language', 'silenceSeconds', 'provider']) {
+      if (Object.hasOwn(values, key)) await settings.update(key, values[key], vscode.ConfigurationTarget.Global);
+    }
   }
 
   // Where a pass of a speech program keeps its files until its words are read.
@@ -8029,7 +8110,7 @@ class Client {
   }
 
   // Reads entomatical.speech.* from VS Code's settings file of the default profile, says what it
-  // found, and after a yes writes Entomatica's own settings. Nothing of Entomatical's is written.
+  // found, and after a yes saves it as Entomatica's own setup. Nothing of Entomatical's is written.
   async hasEntomaticalSpeech() {
     const storage = this.context.globalStorageUri && this.context.globalStorageUri.fsPath;
     try {
@@ -8046,13 +8127,11 @@ class Client {
     try {
       found = speech.entomaticalSpeech(speech.readJsonc(await fs.promises.readFile(file, 'utf8')));
     } catch (error) {
-      return vscode.window.showWarningMessage(`Entomatica: VS Code's settings could not be read from ${file || 'its folder'} (${reason(error)}). Choose the programs yourself in Settings.`);
+      return vscode.window.showWarningMessage(`Entomatica: VS Code's settings could not be read from ${file || 'its folder'} (${reason(error)}). Choose a setup, or name your own program, in Set Up Dictate.`);
     }
     const keys = Object.keys(found.values);
     if (!keys.length) {
-      const open = 'Open Settings';
-      const picked = await vscode.window.showWarningMessage(`Entomatica: no speech settings of Entomatical that Entomatica can use were found in ${file}.${found.notes.length ? ' ' + found.notes.join(' ') : ''}`, open);
-      return picked === open ? vscode.commands.executeCommand('workbench.action.openSettings', `@ext:${this.extensionId} speech`) : undefined;
+      return vscode.window.showWarningMessage(`Entomatica: no speech settings of Entomatical that Entomatica can use were found in ${file}.${found.notes.length ? ' ' + found.notes.join(' ') : ''}`);
     }
     const shown = (value) => (typeof value === 'string' ? value : JSON.stringify(value));
     const missing = (key) => /Path$/.test(key) && !(path.isAbsolute(found.values[key]) && fs.existsSync(found.values[key]));
@@ -8062,18 +8141,19 @@ class Client {
       'Copy your Dictate setup from Entomatical?',
       {
         modal: true,
-        detail: [`Found in ${file}:`, '', ...lines, ...(found.notes.length ? ['', ...found.notes] : []), '', 'They are saved as Entomatica\u2019s own speech settings. Entomatical\u2019s settings are not changed, and the programs and models stay where they are.'].join('\n'),
+        detail: [`Found in ${file}:`, '', ...lines, ...(found.notes.length ? ['', ...found.notes] : []), '', 'They are saved as Entomatica\u2019s own setup. Entomatical\u2019s settings are not changed, and the programs and models stay where they are.'].join('\n'),
       },
       yes,
     );
     if (picked !== yes) return undefined;
-    const settings = vscode.workspace.getConfiguration('entomatica.speech');
-    for (const key of keys) await settings.update(key, found.values[key], vscode.ConfigurationTarget.Global);
+    try {
+      await this.saveSpeech(found.values);
+    } catch (error) {
+      return vscode.window.showErrorMessage('Entomatica: the setup could not be saved. ' + reason(error));
+    }
     const problem = speech.setupProblem(this.speechOptions());
     if (!problem) return vscode.window.showInformationMessage('Entomatica: copied. Press Dictate to record.');
-    const open = 'Open Settings';
-    const next = await vscode.window.showWarningMessage(`Entomatica: copied, but Dictate cannot record yet: ${problem}.`, open);
-    return next === open ? vscode.commands.executeCommand('workbench.action.openSettings', `@ext:${this.extensionId} speech`) : undefined;
+    return vscode.window.showWarningMessage(`Entomatica: copied, but Dictate cannot record yet: ${problem}. Choose a setup, or name your own program, in Set Up Dictate.`);
   }
 
   // F8 in a terminal, or Dictate into the Terminal: a second press stops it. The words are typed into
@@ -8246,7 +8326,7 @@ function activate(context) {
     command('disconnectGrokPanel', () => client.disconnectGrokPanel()),
     command('manageProfileTemplates', () => client.pageDo('profiles')),
     command('runPlan', () => client.pageDo('planSetup')),
-    // F199 / F176: the Pull Requests list, from the view's title menu or the palette.
+    // F199 / F176: the Pull Requests list, from the palette.
     command('openPrs', () => client.pageDo('prs')),
     command('planFirst', async () => {
       const name = await vscode.window.showInputBox({ prompt: 'Plan name for Plan First task' });
@@ -8267,7 +8347,7 @@ function activate(context) {
     command('showErrors', () => client.showErrors()),
     // This extension's settings only, as the original app's openSettings did (
     // src/extension.ts, r-spring/entomatical development/entomatica at 1a7e7f0, GNU GPL v3).
-    command('openSettings', () => client.openSettings('all')),
+    command('openSettings', () => client.showSettings()),
     command('restartExtensions', () => client.restartExtensions()),
     // Dictate: F8 in a terminal, the status bar item's Stop, Cancel, and its setting up.
     command('dictateTerminal', () => client.dictateTerminal()),
@@ -8329,10 +8409,10 @@ function activate(context) {
       if (!parked.ok) return bell.push({ kind: 'error', title: 'Park and sweep failed', detail: String(parked.error || '') });
       return bell.push({ kind: 'info', title: 'Park and sweep completed', detail: `${count} session(s) parked; orphan worktrees scanned.` });
     }),
-    vscode.commands.registerCommand('entomatica.setupLocalSpeech', () => speechWizard.runLocalSpeechWizard({ vscode, config: vscode.workspace.getConfiguration('entomatica.speech') })),
+    vscode.commands.registerCommand('entomatica.setupLocalSpeech', () => speechWizard.runLocalSpeechWizard({ vscode, config: { update: (key, value) => client.saveSpeech({ [key]: value }) } })),
     vscode.commands.registerCommand('entomatica.parakeetFiles', async () => {
-      const settings = vscode.workspace.getConfiguration('entomatica.speech');
-      const options = speech.speechSettings((key, fallback) => (key === 'provider' ? 'parakeet' : settings.get(key, fallback)));
+      const read = client.speechReader();
+      const options = speech.speechSettings((key, fallback) => (key === 'provider' ? 'parakeet' : read(key, fallback)));
       try {
         return await speechWizard.runParakeetFileCommand({ vscode, options });
       } catch (error) {

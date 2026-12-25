@@ -2,8 +2,8 @@
 // Dictate's setup, the editor's half: what the setup screen of the board page (media/board/speech-setup.js)
 // is told, and what its buttons do. It is offered once in a profile where Dictate is not set up, and
 // opened by Dictate, or Set Up Dictate, after that. Looking at this computer starts when the screen
-// opens. Downloading starts only from its button, and goes on if the page is closed. Settings are saved
-// only after the program has run once with them. New to this project. This file is GPLv3, as the rest
+// opens. Downloading starts only from its button, and goes on if the page is closed. A setup is saved
+// (saveSpeech in extension.js) only after the program has run once with it. New to this project. This file is GPLv3, as the rest
 // of the sidebar.
 const path = require('path');
 const installer = require('./speech-install.js');
@@ -12,12 +12,13 @@ const { hasWhisperHeader, hasParakeetHeader } = require('./speech-wizard.js');
 
 const ANSWERED = 'speechSetupAnswered'; // globalState: the first-run offer was answered, in this profile
 const text = (value) => (typeof value === 'string' && value.length <= 4000 ? value.trim() : '');
+// Arguments as one line that splitCommand takes apart again: it knows both quotes and no escapes.
+const joined = (args) => args.map((arg) => (arg && !/[\s"']/.test(arg) ? arg : arg.includes('"') ? `'${arg}'` : `"${arg}"`)).join(' ');
 
 // `client` is the sidebar (extension.js). `parts` stands in for the installer and the check in a test.
 function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
   const { install, readSystem, check } = { install: installer.install, readSystem: installer.readSystem, check: speech.check, ...parts };
   const memo = client.context.globalState;
-  const settings = () => vscode.workspace.getConfiguration('entomatica.speech');
   const problem = () => speech.setupProblem(client.speechOptions());
   // What every open setup screen shows. `stage`: choose, installing, checking, done.
   let view = { stage: 'choose', error: '', folder: '' };
@@ -46,7 +47,7 @@ function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
       ready: true, folder: at, setups, free,
       computer: installer.describeSystem(system), note: system.gpuNote,
       now: own.provider !== 'off' && !problem() ? speech.ENGINES[own.provider] : '',
-      own: view.own || (own.provider === 'custom' ? { program: own.executable, model: own.modelPath, args: own.args.map((arg) => (/\s/.test(arg) || !arg ? `"${arg}"` : arg)).join(' ') } : { program: '', model: '', args: '' }),
+      own: view.own || (own.provider === 'custom' ? { program: own.executable, model: own.modelPath, args: joined(own.args) } : { program: '', model: '', args: '{audio}' }),
       entomatical: await client.hasEntomaticalSpeech(),
     });
   }
@@ -54,10 +55,10 @@ function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
   // Check a setup by running it once, and only then save it.
   async function finish(values, signal) {
     show({ stage: 'checking', error: '', progress: undefined });
-    const config = settings();
-    const options = speech.speechSettings((key, fallback) => (key in values ? values[key] : config.get(key, fallback)));
+    const kept = client.speechReader();
+    const options = speech.speechSettings((key, fallback) => (key in values ? values[key] : kept(key, fallback)));
     const { took, writing } = await check(options, client.speechFolder(), signal);
-    for (const [key, value] of Object.entries(values)) await config.update(key, value, vscode.ConfigurationTarget.Global);
+    await client.saveSpeech(values);
     await memo.update(ANSWERED, true);
     show({ stage: 'done', took, writing, engine: speech.ENGINES[options.provider], error: '' });
   }
@@ -104,10 +105,14 @@ function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
     if (!own.program && !provider) return show({ error: own.model ? 'That is not a Whisper or Parakeet model file (ggml-*.bin), so name the program that runs it too.' : 'Choose a model file, a program, or both.' });
     return work(async (signal) => {
       if (own.program && provider && /^(whisper|parakeet)-cli(\.exe)?$/i.test(path.basename(own.program))) {
-        return finish(provider === 'parakeet' ? { provider, parakeetPath: own.program, parakeetModelPath: own.model } : { provider, whisperPath: own.program, modelPath: own.model }, signal);
+        // A parakeet-cli of your own may use the graphics card, whatever an earlier setup of ours needed.
+        return finish(provider === 'parakeet' ? { provider, parakeetPath: own.program, parakeetModelPath: own.model, parakeetUseGpu: true, parakeetThreads: 4 }
+          : { provider, whisperPath: own.program, modelPath: own.model }, signal);
       }
       if (own.program) {
-        return finish({ provider: 'custom', customPath: own.program, customModelPath: own.model, customArgs: own.args ? splitCommand(own.args) : ['{audio}'] }, signal);
+        // The line as it was shown is the arguments as they are kept, whatever quotes they hold.
+        const now = client.speechOptions(), same = now.provider === 'custom' && own.args === joined(now.args);
+        return finish({ provider: 'custom', customPath: own.program, customModelPath: own.model, customArgs: same ? now.args : splitCommand(own.args) }, signal);
       }
       const wrong = folderProblem(folder);
       if (wrong) throw new Error(wrong);

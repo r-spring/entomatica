@@ -91,7 +91,7 @@ entomatica start next
 
 ### In an editor's panel
 
-Claude Code's extension can start its panel conversations through a program you name in its `claudeCode.claudeProcessWrapper` setting. Set it to the full path of `entomatica-claude` and a `panel` task is adopted by the next Claude panel conversation opened in that project: it runs in the task's folder, on the task's account, with the task's prompt, and reports to the board. Every other panel conversation passes straight through. The sidebar's **Connect Claude's Panel** command writes the setting after asking, and keeps an earlier wrapper running behind it. **Disconnect Claude's Panel** puts the setting back.
+Claude Code's extension can start its panel conversations through a program you name in its `claudeCode.claudeProcessWrapper` setting. Set it to the full path of `entomatica-claude` and a `panel` task is adopted by the next Claude panel conversation opened in that project: it runs in the task's folder, on the task's account, with the task's prompt, and reports to the board. Every other panel conversation passes straight through. The sidebar's **Connect Claude's Panel** command, or the switch **Claude's panel** in its Settings, writes the setting after asking, and keeps an earlier wrapper running behind it. **Disconnect Claude's Panel** puts the setting back.
 
 A panel start needs a one-time key that the command keeps in your own folder, outside the project. A board file that arrives with a repository cannot make a panel conversation run anything.
 

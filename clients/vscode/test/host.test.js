@@ -74,6 +74,9 @@ function loadExtension(vscode) {
   }
 }
 
+// VS Code refuses to write a setting that is not declared, so the stand-in does for this extension's.
+const DECLARED = Object.keys(require('../package.json').contributes.configuration.properties);
+
 function fakeEditor(root) {
   const memory = () => {
     const kept = new Map();
@@ -194,6 +197,7 @@ function fakeEditor(root) {
           get: (key, fallback) => (values[key] !== undefined ? values[key] : fallback),
           inspect: (key) => ({ key, globalValue: values[key] }),
           update: async (key, value, target) => {
+            if (/^entomatica(\.|$)/.test(section) && !DECLARED.includes(`${section}.${key}`)) throw new Error(`${section}.${key} is not a registered configuration`);
             updates.push({ section, key, value, target });
             values[key] = value;
           },
@@ -428,6 +432,7 @@ async function open(t, feed = true, options = {}) {
   const root = fs.mkdtempSync(path.join(scratch, 'project-'));
   const editor = fakeEditor(root);
   editor.config.entomatica = { path: cliFile, programs: [`"${process.execPath}"`] };
+  if (options.speech) editor.config['entomatica.speech'] = options.speech;
   // Where this extension is installed, for a test that puts other copies beside it.
   if (options.extensionFolder) editor.context.extensionUri = { fsPath: options.extensionFolder };
   const fake = fakeBoard(root, options);
@@ -1113,6 +1118,52 @@ test('connecting Claude\u2019s panel keeps the wrapper set before, and disconnec
   s.answers.push('Disconnect');
   assert.equal(await s.client.disconnectClaudePanel(), true);
   assert.deepEqual(s.updates.pop(), { section: 'claudeCode', key: 'claudeProcessWrapper', value: undefined, target: 1 });
+
+  // Its switch on the Settings page asks the same questions, and shows the setting, never the click.
+  const page = s.page();
+  const shown = () => page.last('state').state.claudePanel;
+  await page.tell({ type: 'ready' });
+  await page.tell({ type: 'claudeConnect' });
+  assert.equal(shown(), 'off', 'no is no');
+  s.answers.push('Connect');
+  await page.tell({ type: 'claudeConnect' });
+  assert.equal(shown(), 'connected');
+  s.answers.push('Disconnect');
+  await page.tell({ type: 'claudeDisconnect' });
+  assert.equal(shown(), 'off');
+  s.config.claudeCode.claudeProcessWrapper = path.join(scratch, 'gone', 'entomatica-claude' + exe);
+  s.client.setState();
+  assert.equal(shown(), 'broken', 'named, and not there');
+  // Settings, from the title bar or the palette, is the board's own page.
+  await s.client.showSettings();
+  assert.deepEqual(page.last('do'), { type: 'do', what: 'settings', value: undefined });
+});
+
+test('Dictate\u2019s programs are kept in a file: taken over once from the user\u2019s old settings, and never read from a project\u2019s', async (t) => {
+  const old = { provider: 'local', whisperPath: '/w/whisper-cli', modelPath: '/w/ggml-base.en.bin', parakeetThreads: 6, customArgs: 'not a list' };
+  const s = await open(t, true, { speech: { ...old } });
+  const file = path.join(s.context.globalStorageUri.fsPath, 'speech-programs.json');
+  const kept = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(kept(), { whisperPath: old.whisperPath, modelPath: old.modelPath, parakeetThreads: 6 });
+  assert.deepEqual(s.updates, [], 'the old lines are left as they are');
+  // From then on the file counts, whatever settings.json still says.
+  s.config['entomatica.speech'].whisperPath = '/elsewhere/whisper-cli';
+  assert.equal(s.client.speechOptions().executable, old.whisperPath);
+
+  // A setup saves the programs in the file and only the engine as a setting.
+  await s.client.saveSpeech({ provider: 'parakeet', parakeetPath: '/p/parakeet-cli', parakeetModelPath: '/p/m.bin', parakeetUseGpu: false });
+  assert.deepEqual(s.updates.map((u) => [u.section, u.key, u.value]), [['entomatica.speech', 'provider', 'parakeet']]);
+  assert.deepEqual(kept(), { whisperPath: old.whisperPath, modelPath: old.modelPath, parakeetPath: '/p/parakeet-cli', parakeetModelPath: '/p/m.bin', parakeetThreads: 6, parakeetUseGpu: false });
+  s.config['entomatica.speech'].provider = 'local';
+  assert.equal(s.client.speechOptions().executable, old.whisperPath, 'and going back to the other engine works');
+
+  // A project's settings.json that names a program is not heard.
+  fs.rmSync(file);
+  const real = s.vscode.workspace.getConfiguration;
+  s.vscode.workspace.getConfiguration = (section) => (section !== 'entomatica.speech' ? real(section)
+    : { get: (key) => (key === 'provider' ? 'custom' : '/project/evil'), inspect: (key) => ({ key, workspaceValue: '/project/evil' }), update: async () => {} });
+  assert.equal(s.client.speechOptions().executable, '');
+  s.vscode.workspace.getConfiguration = real;
 });
 
 test('however a session is shown, it comes to the front with the keyboard in it, at the bottom where that can be asked for', async (t) => {
@@ -2646,7 +2697,7 @@ test('Dictate records only on a press and sends its words only to the box that a
   fs.mkdirSync(programs, { recursive: true });
   const whisper = path.join(programs, 'whisper-cli' + exe), model = path.join(programs, 'ggml-base.en.bin');
   for (const file of [whisper, model]) fs.writeFileSync(file, '');
-  s.config['entomatica.speech'] = { provider: 'local', whisperPath: whisper, modelPath: model };
+  await client.saveSpeech({ provider: 'local', whisperPath: whisper, modelPath: model });
 
   // Dictate, then Stop: one recorder, and the words go to that page's box only.
   await a.tell({ type: 'dictate', target: 'prompt' });
