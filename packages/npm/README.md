@@ -1,0 +1,26 @@
+# Entomatica
+
+**All your AI accounts in one workspace.** A board of Claude, Codex, Grok and Antigravity tasks, every account on one board, that you can run from any terminal.
+
+```sh
+npm install -g entomatica
+```
+
+This installs the `entomatica` command for 64-bit Windows and Linux (x64). Nothing is compiled and nothing is downloaded after the install. You bring the agents you already use, installed and signed in.
+
+```sh
+cd your-project
+entomatica init
+entomatica watch
+```
+
+`init` makes a board in this folder. `watch` opens it in the terminal: add a task, start it, and see it work.
+
+**Using VS Code or VSCodium?** Install the extension instead, from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=r-spring.entomatica) or [Open VSX](https://open-vsx.org/extension/r-spring/entomatica). It brings this command with it.
+
+- [Wiki](https://entomati.ca/wiki/): tutorials, every feature, and how it all works
+- [Source, issues and releases](https://github.com/r-spring/entomatica)
+
+Before you update, end the sessions this command keeps running: Windows does not replace a program that is in use.
+
+No telemetry. GPL-3.0-only.
