@@ -112,7 +112,6 @@
     { "id": "open.context", "name": "How full its context is", "css": ".cb-context-warmth" },
     { "id": "open.contextWarm", "name": "Context is getting full at (%)", "kind": "number", "default": 65, "min": 1, "max": 100 },
     { "id": "open.contextHot", "name": "Context is nearly full at (%)", "kind": "number", "default": 85, "min": 1, "max": 100 },
-    { "id": "open.delivery", "name": "What the last sync to main did" },
     { "id": "open.subtasks", "name": "Agents and subtasks", "kind": "section", "person": true, "tip": "Every agent its session started and every subtask, in one tree" },
     { "id": "open.activityStrip", "name": "Activity strip", "kind": "section" },
     { "id": "open.childLanes", "name": "Child sessions in that strip", "css": ".cb-child-lanes" },
@@ -154,8 +153,6 @@
     { "id": "act.openFolder", "name": "Open folder in new window", "css": "[data-card-action=\"openFolder\"]" },
     { "id": "act.copyFolder", "name": "Copy folder path", "css": "[data-card-action=\"copyFolder\"]" },
     { "id": "act.transcript", "name": "View transcript", "css": "[data-card-action=\"viewTranscript\"]" },
-    { "id": "act.syncNow", "name": "Sync to main now", "css": "[data-card-action=\"deliverNow\"]" },
-    { "id": "act.autoSync", "name": "Auto-sync to main", "css": "[data-card-action=\"chooseDelivery\"]" },
     { "id": "act.settings", "name": "Settings at the end of the menu" },
     { "id": "act.fromSelection", "name": "New card from selected text", "css": ".sel-action" },
 
@@ -193,7 +190,6 @@
     { "id": "new.ultracode", "name": "Ultracode, for Claude", "tip": "Left out, a new task starts as your last Claude task did, or as set in What new tasks start on" },
     { "id": "new.goal", "name": "Goal, for Codex and Antigravity", "tip": "Left out, a new task starts without it" },
     { "id": "new.swarm", "name": "Swarm, for Antigravity", "tip": "Left out, a new task starts without it" },
-    { "id": "new.syncToMain", "name": "Sync to main", "css": ".cmp-dlv" },
     { "id": "new.summary", "name": "What will run", "css": ".ea-run" },
     { "id": "new.queue", "name": "Queue task", "css": ".queue-task-btn" },
 

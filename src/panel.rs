@@ -217,7 +217,7 @@ pub(crate) struct RelayOwner<'a, D: PanelDriver> {
     pub db: &'a mut Board, pub claim: &'a Claim, pub to: wire::Pipe, pub out: Out, pub heard: Receiver<Heard>,
     pub next: u64, pub asked: HashMap<String, &'static str>, pub answers: HashMap<String, std::result::Result<Value, String>>,
     pub ready: bool, pub seen: bool, pub busy: bool, pub questions: HashSet<String>, pub reply: String,
-    pub announced: bool, pub interrupting: Option<Instant>, pub looked: Option<Instant>, pub driver: D,
+    pub announced: bool, pub interrupting: Option<Instant>, pub looked: Option<Instant>, pub server_pid: u32, pub driver: D,
 }
 
 impl<'a, D: PanelDriver> RelayOwner<'a, D> {
@@ -225,9 +225,10 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
         Self {
             db, claim, to, out, heard, next: 0, asked: HashMap::new(), answers: HashMap::new(),
             ready: false, seen: false, busy: false, questions: HashSet::new(), reply: String::new(),
-            announced: false, interrupting: None, looked: None, driver,
+            announced: false, interrupting: None, looked: None, server_pid: std::process::id(), driver,
         }
     }
+    pub(crate) fn with_server_pid(mut self, pid: u32) -> Self { self.server_pid = pid; self }
     pub(crate) fn emit(&self, line: &Value) { emit(&self.out, line); }
     pub(crate) fn step_line(&mut self, text: &str) { let _ = self.db.stepped(self.claim.id, self.claim.attempt, &Step { text: text.to_owned(), fold: None }); }
     pub(crate) fn record(&mut self, told: &Told) { let _ = self.db.hooked(self.claim.id, self.claim.attempt, &told.hooked()); }
@@ -299,7 +300,7 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
             Ok(false) => return Err(self.fail(format!("{}'s {noun} {conv} is another task's own, or this attempt is over", D::DISPLAY_NAME), "refused")),
             Err(e) => return Err(self.fail(format!("the board could not record the {noun}: {e:#}"), "refused")),
         }
-        if let Err(e) = self.db.running(self.claim, std::process::id(), false) { eprintln!("Task #{id}: could not record the session as running. {e:#}"); }
+        if let Err(e) = self.db.running(self.claim, self.server_pid, false) { eprintln!("Task #{id}: could not record the session as running. {e:#}"); }
         Ok(())
     }
     pub(crate) fn gone(&mut self, window: bool) -> PanelEnd {

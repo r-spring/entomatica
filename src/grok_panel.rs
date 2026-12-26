@@ -19,7 +19,7 @@ use crate::panel::{
 };
 pub use crate::relay::RelayAnnouncement;
 use crate::relay::{
-    self, announced_in, connect_window, contains, contains_ascii_ci, find_program, match_notice,
+    self, announced_in, connect_window, connect_window_pid, contains, contains_ascii_ci, find_program, match_notice,
     parsed, read_announcement_in, refuse, relay_main, write_to_ext, write_to_server, RelayCore,
     RelayDriver, ToExtension, ToServer, LOOKED,
 };
@@ -418,6 +418,7 @@ pub fn grok() -> ExitCode { relay_main(real_grok, serving, GrokRelay::default, s
 pub fn announced(window: u32) -> Result<PathBuf> { announced_in(FOLDER, window) }
 pub fn read_announcement(window: u32) -> Result<RelayAnnouncement> { read_announcement_in(FOLDER, window) }
 pub fn connect(window: u32) -> Result<Link> { connect_window(FOLDER, window, None) }
+pub fn connect_pid(window: u32) -> Result<(Link, u32)> { connect_window_pid(FOLDER, window, None) }
 pub fn connect_with_token(window: u32, token: &str) -> Result<Link> { connect_window(FOLDER, window, Some(token)) }
 
 // ---------------------------------------------------------------------------
@@ -632,13 +633,18 @@ pub(crate) fn run(db: &mut Board, id: u32, window: u32) -> Result<u8> {
         ensure!(task.provider == "grok", "Task #{id} runs on {}, not on Grok", if task.provider.is_empty() { "no provider" } else { task.provider.as_str() });
         Ok(())
     })?;
-    let link = connect(window).map_err(|why| anyhow::anyhow!(
+    let (link, server_pid) = connect_pid(window).map_err(|why| anyhow::anyhow!(
         "{NO_RELAY} ({why:#}). Connect Grok's panel to Entomatica, restart Grok so that it starts again through entomatica-grok, then open task #{id} again. If no editor opens it within two minutes, it returns to Queued"
     ))?;
-    run_with_link(db, id, window, &key, link, io::stdin(), stdout_out())
+    run_with_link_pid(db, id, window, &key, link, server_pid, io::stdin(), stdout_out())
 }
 
+#[cfg(test)]
 fn run_with_link(db: &mut Board, id: u32, window: u32, key: &str, link: Link, input: impl Read + Send + 'static, out: Out) -> Result<u8> {
+    run_with_link_pid(db, id, window, key, link, std::process::id(), input, out)
+}
+
+fn run_with_link_pid(db: &mut Board, id: u32, window: u32, key: &str, link: Link, server_pid: u32, input: impl Read + Send + 'static, out: Out) -> Result<u8> {
     let (claim, opening) = adopt_task(db, id, key, "grok", |db, claim| {
         let (mut task, folder) = (db.task(id)?, forward(&checkout(&db.project, claim)?));
         task.attempt = claim.attempt;
@@ -648,7 +654,7 @@ fn run_with_link(db: &mut Board, id: u32, window: u32, key: &str, link: Link, in
     let (send, heard) = spawn_panel_readers(link, input, out.clone());
     let (fresh, mut sent) = (opening.task.session.is_empty(), false);
     let end = {
-        let mut owner = RelayOwner::new(db, &claim, send, out.clone(), heard, GrokDriver::default());
+        let mut owner = RelayOwner::new(db, &claim, send, out.clone(), heard, GrokDriver::default()).with_server_pid(server_pid);
         begin(&mut owner, &opening, &mut sent).unwrap_or_else(|e| e)
     };
     emit(&out, &finalize_end(db, claim, end, "Grok's panel", fresh && !sent)?);

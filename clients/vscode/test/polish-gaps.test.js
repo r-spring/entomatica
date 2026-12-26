@@ -102,15 +102,12 @@ test('open card omits static panel and delivery boilerplate blurbs', () => {
   const cardSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'card.js'), 'utf8');
   assert.doesNotThrow(() => new vm.Script(cardSrc, { filename: 'card.js' }));
   const nowFn = cardSrc.match(/^function nowBlocks\(t\) \{[\s\S]*?^\}/m);
-  const deliveryFn = cardSrc.match(/^function deliveryView\(t\) \{[\s\S]*?^\}/m);
-  assert.ok(nowFn && deliveryFn, 'nowBlocks and deliveryView present');
+  assert.ok(nowFn, 'nowBlocks present');
   assert.doesNotMatch(nowFn[0], /board cannot fence it as it fences a terminal session/);
   assert.doesNotMatch(nowFn[0], /Its conversation runs in Codex’s own panel\./);
   assert.doesNotMatch(nowFn[0], /Its conversation runs in Grok’s own panel,/);
-  assert.doesNotMatch(deliveryFn[0], /Its work is not brought into the main folder by itself\./);
-  assert.doesNotMatch(deliveryFn[0], /Its work is brought into the main folder /);
+  assert.doesNotMatch(cardSrc, /function deliveryView\(/);
   assert.match(cardSrc, /Board commands it runs are not fenced\./);
-  assert.match(deliveryFn[0], /if \(t\.deliveryWaits\) out\.push/);
 });
 
 test('open card shows a waiting session\u2019s buttons once, in its top row, not again beside its question', () => {
@@ -435,19 +432,19 @@ test('Deliver is renamed to Sync to main with plain-language mouseover and Board
   assert.ok(manifest.scripts.indexOf('board/tooltip.js') < manifest.scripts.indexOf('board/ui.js'));
   assert.match(extraCss, /\.vs\.ea-tip\s*\{/);
 
-  // Deliver UI labels are renamed to Sync to main with clear three-step explanations.
+  // Worktree auto-commit/sync lives in Settings (bar.js), not on individual cards (card.js).
   const cardSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'card.js'), 'utf8');
   const barSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'bar.js'), 'utf8');
   const extSrc = fs.readFileSync(path.join(__dirname, '..', 'extension.js'), 'utf8');
   assert.doesNotMatch(cardSrc, /"Deliver now…"/);
   assert.doesNotMatch(cardSrc, /"Deliver every…"/);
-  assert.match(cardSrc, /"Sync to main now…"/);
-  assert.match(cardSrc, /"Auto-sync to main…"/);
-  assert.match(cardSrc, /textContent: "Sync to main"/);
-  assert.match(cardSrc, /SYNC_TO_MAIN_TIP = "Automatically commits uncommitted work in this task’s worktree, merges main into its branch, and fast-forwards your main project folder/);
-  assert.match(barSrc, /textContent: "Sync worktrees to main"/);
-  assert.match(barSrc, /choose\("Auto-sync worktree tasks to main"/);
-  assert.match(extSrc, /const yes = 'Sync to main';/);
+  assert.doesNotMatch(cardSrc, /"Sync to main now…"/);
+  assert.doesNotMatch(cardSrc, /"Auto-sync to main…"/);
+  assert.doesNotMatch(cardSrc, /textContent: "Sync to main"/);
+  assert.match(barSrc, /textContent: "Auto-commit and sync worktrees"/);
+  assert.match(barSrc, /choose\("Auto-commit and sync worktrees"/);
+  assert.match(barSrc, /choose\("Sync destination"/);
+  assert.match(extSrc, /deliverTarget\(/);
 
   // BoardTooltip positioning: below by default, flips above near bottom, clamps horizontally.
   const below = tip.computeTipPosition(

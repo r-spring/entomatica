@@ -68,7 +68,7 @@ const SNAPSHOT_FACT_KEYS: &str = "'checks.state','checks','todos','untitled','de
 pub struct Board { pub project: PathBuf, state: PathBuf, db: Connection }
 
 #[derive(Serialize, PartialEq)]
-pub struct Snapshot { pub version: u32, pub limit: u32, pub deliver: u32, pub occupied: usize, pub tasks: Vec<Task> }
+pub struct Snapshot { pub version: u32, pub limit: u32, pub deliver: u32, pub deliver_target: String, pub occupied: usize, pub tasks: Vec<Task> }
 
 #[derive(Serialize, PartialEq, Clone, Default)]
 pub struct Task {
@@ -172,6 +172,13 @@ fn mark(db: &Connection) -> Result<u32> { Ok(query_opt(db, "SELECT value FROM pr
 fn set_mark(db: &Connection, id: u32) -> Result<()> { db.execute("INSERT INTO prefs(key,value) VALUES ('seq.task',?1) ON CONFLICT(key) DO UPDATE SET value=?1 WHERE CAST(value AS INTEGER) < CAST(?1 AS INTEGER)", [id.to_string()])?; Ok(()) }
 fn capacity(db: &Connection) -> Result<u32> { Ok(db.query_row("SELECT capacity FROM settings WHERE id=1", [], |r| r.get(0))?) }
 fn every(db: &Connection) -> Result<u32> { Ok(query_opt(db, "SELECT value FROM prefs WHERE key='deliver'", [], |r| r.get::<_, String>(0))?.and_then(|n| n.trim().parse().ok()).unwrap_or(0)) }
+fn deliver_target_pref(db: &Connection) -> Result<String> {
+    Ok(match query_opt(db, "SELECT value FROM prefs WHERE key='deliver.target'", [], |r| r.get::<_, String>(0))?.as_deref().map(str::trim) {
+        Some("remote") => "remote".to_owned(),
+        Some("both") => "both".to_owned(),
+        _ => "local".to_owned(),
+    })
+}
 fn format_ver(db: &Connection) -> Result<i64> { Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?) }
 fn unschedule(db: &Connection, task: u32, why: &str) -> Result<bool> { let g = db.execute("DELETE FROM facts WHERE task=?1 AND key='schedule'", [task])? == 1; if g { insert_event(db, task, "schedule", why)?; } Ok(g) }
 fn return_unopened(tx: &Connection) -> Result<()> {
@@ -466,7 +473,7 @@ fn alive(pid: Option<u32>) -> bool {
     }
 }
 
-fn over(provider: &str, place: &str, pid: Option<u32>) -> bool { !(provider == "antigravity" || (place == "panel" && provider != "claude")) && pid.is_some() && !alive(pid) }
+fn over(provider: &str, place: &str, pid: Option<u32>) -> bool { !(place == "panel" && provider == "antigravity") && pid.is_some() && !alive(pid) }
 
 fn lose_runs(tx: &Connection, id: u32) -> Result<()> {
     let open = query_vec(tx, "SELECT attempt FROM runs WHERE task=?1 AND ended IS NULL", [id], |r| r.get::<_, u32>(0))?;
@@ -674,6 +681,23 @@ impl Board {
     pub(crate) fn conn_mut(&mut self) -> &mut Connection { &mut self.db }
     pub fn set_limit(&self, limit: u32) -> Result<()> { self.db.execute("UPDATE settings SET capacity=?1 WHERE id=1", [limit])?; Ok(()) }
     pub fn set_every(&self, turns: u32) -> Result<()> { self.set_pref("deliver", &turns.to_string()) }
+    pub fn set_every_all(&mut self, turns: u32) -> Result<()> {
+        self.tx(|tx| {
+            tx.execute("INSERT INTO prefs(key,value) VALUES ('deliver',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [turns.to_string()])?;
+            if turns == 0 {
+                tx.execute("DELETE FROM facts WHERE key='deliver' AND task IN (SELECT id FROM tasks WHERE isolated=1 AND parent IS NULL AND state<>'done')", [])?;
+            } else {
+                tx.execute("INSERT INTO facts(task,key,value) SELECT id,'deliver',?1 FROM tasks WHERE isolated=1 AND parent IS NULL AND state<>'done' ON CONFLICT(task,key) DO UPDATE SET value=excluded.value", [turns.to_string()])?;
+            }
+            tx.execute("UPDATE tasks SET updated=unixepoch() WHERE isolated=1 AND parent IS NULL AND state<>'done'", [])?;
+            Ok(())
+        })
+    }
+    pub fn deliver_target(&self) -> Result<String> { deliver_target_pref(&self.db) }
+    pub fn set_deliver_target(&self, target: &str) -> Result<()> {
+        ensure!(matches!(target, "local" | "remote" | "both"), "Use --target local, remote, or both");
+        self.set_pref("deliver.target", target)
+    }
     pub fn record(&self, id: u32, kind: &str, data: &str) -> Result<()> { insert_event(&self.db, id, kind, data) }
     pub fn attention(&self, id: u32) -> Result<String> { Ok(query_opt(&self.db, "SELECT attention FROM tasks WHERE id=?1", [id], |r| r.get(0))?.unwrap_or_default()) }
     pub fn fact(&self, id: u32, key: &str) -> Result<Option<String>> { fact(&self.db, id, key) }
@@ -1004,7 +1028,7 @@ impl Board {
     }
 
     fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: bool) -> Result<(Snapshot, Vec<u32>)> {
-        let (limit, deliver, now) = (capacity(conn)?, every(conn)?, now_epoch(conn)?);
+        let (limit, deliver, deliver_target, now) = (capacity(conn)?, every(conn)?, deliver_target_pref(conn)?, now_epoch(conn)?);
         let mut tasks = load_tasks_bulk(conn, None)?;
         let (mut occupied, mut closed) = (0usize, Vec::new());
         for t in &mut tasks {
@@ -1026,7 +1050,7 @@ impl Board {
                 }
             }
         }
-        Ok((Snapshot { version: 1, limit, deliver, occupied, tasks }, closed))
+        Ok((Snapshot { version: 1, limit, deliver, deliver_target, occupied, tasks }, closed))
     }
 
     pub fn snapshot_readonly(&self) -> Result<Snapshot> { Ok(Self::snapshot_inner(&self.project, &self.state, &self.db, true)?.0) }

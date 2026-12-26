@@ -51,7 +51,6 @@ test('a card in each state offers these buttons and no others', () => {
   const common = ['Add subtask', 'Rename…'];
   // The two reviews are for a task that has run: its branch has something to review.
   const own = ['Review diff', 'Since my last review', 'Review diff with…', 'Create pull request…', 'Open folder in new window…', 'Copy folder path'];
-  const sync = ['Sync to main now…', 'Auto-sync to main…'];
   const later = ['Schedule after reset', 'Start at a time…'];
 
   // Never run: nothing to carry on, and nothing to finish.
@@ -60,7 +59,7 @@ test('a card in each state offers these buttons and no others', () => {
   assert.deepEqual(card({ state: 'queued', runs: 0, isolated: true }).more.filter((label) => own.includes(label)), own.filter((label) => !/^Since|with…$/.test(label)));
   // Queued again after a run, with its own worktree.
   assert.deepEqual(card({ state: 'queued', isolated: true }).more,
-    ['Finish…', 'Run checks', ...later, 'Mark done…', 'Carry on…', 'Message…', ...common, ...own, 'View transcript', ...sync, 'Edit…', 'Delete…']);
+    ['Finish…', 'Run checks', ...later, 'Mark done…', 'Carry on…', 'Message…', ...common, ...own, 'View transcript', 'Edit…', 'Delete…']);
 
   assert.deepEqual(card({ state: 'running', held: true }).main, ['Focus']);
   assert.deepEqual(card({ state: 'running', held: true }).more, ['Message…', 'Carry on…', ...common, 'View transcript']);
@@ -80,11 +79,11 @@ test('a card in each state offers these buttons and no others', () => {
   assert.deepEqual(card({ state: 'review' }).more, ['Run checks', 'Mark done', 'Carry on…', 'Message…', ...common, 'View transcript', 'Edit…', 'Delete…']);
   assert.deepEqual(card({ state: 'review', isolated: true }).main, ['Resume', 'Finish']);
   assert.deepEqual(card({ state: 'review', isolated: true }).more,
-    ['Run checks', 'Mark done', 'Carry on…', 'Message…', ...common, ...own, 'View transcript', ...sync, 'Edit…', 'Delete…']);
+    ['Run checks', 'Mark done', 'Carry on…', 'Message…', ...common, ...own, 'View transcript', 'Edit…', 'Delete…']);
 
   assert.deepEqual(card({ state: 'failed', group: 'needs-input', isolated: true }).main, ['Resume', 'Finish']);
   assert.deepEqual(card({ state: 'failed', group: 'needs-input', isolated: true }).more,
-    ['Run checks', 'Mark done…', 'Carry on…', 'Message…', ...common, ...own, 'View transcript', ...sync, 'Edit…', 'Delete…']);
+    ['Run checks', 'Mark done…', 'Carry on…', 'Message…', ...common, ...own, 'View transcript', 'Edit…', 'Delete…']);
   // Done: Resume first, then carry on. Its Finish is there only when its branch still is.
   assert.deepEqual(card({ state: 'done' }).main, ['Resume']);
   assert.deepEqual(card({ state: 'done' }).more, ['Run checks', 'Message…', ...common, 'View transcript', 'Edit…', 'Delete…']);

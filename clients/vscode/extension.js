@@ -655,6 +655,7 @@ class Client {
       asked: undefined, panel: undefined, dueAsked: new Set(), dueRunning: new Set(),
       dictation: undefined, dictationItem: undefined, dictatingShown: false, speechRecorder: undefined,
       agyHost: undefined, agyPanel: undefined, owners: new Map(), panelStarting: new Set(), agyTabs: new Map(), agyFollow: undefined,
+      reconcilingPanels: false, reconcileTimer: undefined, agyReconcileWoke: false,
       finishLogs: new Map(), finishingIds: new Set(), finishing: new Map(), pendingFinishes: new Map(), finishQueue: Promise.resolve(), goingOn: new Set(),
       conflicts: null, conflictsBusy: false, conflictsPending: false, conflictsTimer: undefined, conflictsSig: '',
       codexSeen: relaySetting(vscode, CODEX_SEC, CODEX_KEY), codexWriting: false, codexShown: '', grokShown: '', codexDone: '', codexLastWhy: '',
@@ -690,8 +691,8 @@ class Client {
   }
   dispose() {
     this.gone = true;
-    clearInterval(this.timer); clearTimeout(this.retry); clearTimeout(this.lookTimer); clearTimeout(this.scheduleTimer); clearTimeout(this.agyFollow); clearTimeout(this.conflictsTimer);
-    this.lookTimer = this.agyFollow = this.conflictsTimer = undefined;
+    clearInterval(this.timer); clearTimeout(this.retry); clearTimeout(this.lookTimer); clearTimeout(this.scheduleTimer); clearTimeout(this.agyFollow); clearTimeout(this.conflictsTimer); clearTimeout(this.reconcileTimer);
+    this.lookTimer = this.agyFollow = this.conflictsTimer = this.reconcileTimer = undefined;
     for (const t of this.openTimers) clearTimeout(t);
     this.openTimers.clear();
     for (const t of this.closing.values()) clearTimeout(t);
@@ -1055,6 +1056,7 @@ class Client {
         if (first) for (const known of this.prMessages()) this.post(known);
         if (this.sent === prevSent) this.showStatus();
         this.deliverDue();
+        this.reconcileInterruptedPanels();
         this.scheduleConflicts();
         if (this.pendingMoves.size) this.movePending();
         if (this.pendingFinishes.size) this.checkPendingFinishes();
@@ -1213,6 +1215,7 @@ class Client {
           this.setState({ mode: 'board', folder: at.folder, error: '' });
           if (!unchanged) { this.post({ type: 'board', trusted: true, board }); this.showStatus(); }
           this.deliverDue();
+          this.reconcileInterruptedPanels();
         }
       } while (this.again);
     } finally { this.reading = false; }
@@ -1244,9 +1247,13 @@ class Client {
     finally { this.dueRunning.delete(id); this.listing -= 1; }
   }
   async deliverEvery(v) {
-    if (!this.guard(VER.delivering, 'Auto-syncing worktrees to main')) return;
+    if (!this.guard(VER.delivering, 'Auto-syncing worktrees')) return;
     const t = deliveryTurns(v);
-    if (t !== undefined) await this.run(['deliver', '--every', String(t)]);
+    if (t !== undefined) await this.run(['deliver', '--every', String(t), '--all']);
+  }
+  async deliverTarget(v) {
+    if (!this.guard(VER.delivering, 'Auto-syncing worktrees')) return;
+    if (['local', 'remote', 'both'].includes(v)) await this.run(['deliver', '--target', v]);
   }
   async chooseDelivery(id) {
     const task = this.task(id);
@@ -3591,6 +3598,49 @@ class Client {
     }
     this.followSoon();
   }
+  async reconcileInterruptedPanels() {
+    if (this.gone || this.reconcilingPanels || !this.trusted || !this.on()) return;
+    const tasks = Array.isArray(this.board?.tasks) ? this.board.tasks : [];
+    const lost = tasks.filter((t) => t && t.state === 'interrupted' && t.provider === 'antigravity' && t.place === 'panel' && positive(t.id) && !this.owners.has(t.id));
+    if (!lost.length) { clearTimeout(this.reconcileTimer); this.reconcileTimer = undefined; return; }
+    const root = this.root(), cli = cliPath();
+    if (!root || !cli) return;
+    this.reconcilingPanels = true;
+    clearTimeout(this.reconcileTimer); this.reconcileTimer = undefined;
+    let resolved = false, stillRunning = false;
+    try {
+      const noConv = lost.filter((t) => !t.session), withConv = lost.filter((t) => !!t.session);
+      for (const t of noConv) {
+        const out = await exec(cli, ['--project', root, 'resolve', String(t.id)]);
+        if (out.ok) resolved = true;
+      }
+      if (withConv.length && vscode.extensions.getExtension(agy.EXTENSION)) {
+        let all = await this.antigravity().conversations(true).catch(() => undefined);
+        if (!all && !this.agyReconcileWoke && this.context.globalState.get('antigravityPanelAgreed') === true) {
+          this.agyReconcileWoke = true;
+          all = await this.antigravity().conversations(false).catch(() => undefined);
+        }
+        if (all instanceof Map) {
+          for (const t of withConv) {
+            const c = all.get(t.session);
+            if (!c || (!c.running && !c.waiting)) {
+              const out = await exec(cli, ['--project', root, 'resolve', String(t.id)]);
+              if (out.ok) resolved = true;
+            } else {
+              stillRunning = true;
+            }
+          }
+        }
+      }
+      if (resolved && !this.gone) await this.changed();
+    } finally {
+      this.reconcilingPanels = false;
+      if (stillRunning && !this.gone) {
+        this.reconcileTimer = setTimeout(() => this.reconcileInterruptedPanels(), MS.followWaiting);
+        if (this.reconcileTimer.unref) this.reconcileTimer.unref();
+      }
+    }
+  }
   validatePanelSend(label, task, m, keyHint) {
     const name = `#${task.id} ${short(task.title)}`, text = typeof m.text === 'string' ? m.text : '';
     if (!text.trim() || (typeof m.key === 'string' && m.key)) { this.warn(`only a line of text goes to a conversation in ${label}\u2019s panel. ${keyHint}`); return null; }
@@ -4438,7 +4488,7 @@ for (const [k, fn, mode] of [
   ['delegationLog', 'readDelegationLog', 'idw'], ['prList', 'prList', 'wm'], ['prWatch', 'prWatch', 'm'], ['prTackle', 'prTackle', 'wm'], ['refine', 'refine', 'mw'], ['loadHandoff', 'loadHandoff', 'w'],
   ['usageDaily', 'readDaily', 'w'], ['promptBuild', 'buildPrompt', 'mw'], ['attach', 'attachFiles', 'w'], ['attachData', 'attachData', 'mw'],
   ['peerDraft', 'relayPeerDraft', 'mw'], ['importTheme', 'importTheme', 'w'], ['accountSync', 'refreshSignIns', 'm'], ['accountRemove', 'removeSignIn', 'm'],
-  ['accountMove', 'moveSignIn', 'm'], ['deliverEvery', 'deliverEvery', 'turns'], ['accountAdd', 'addSignIn', 'provider'], ['modelsSync', 'syncModels', 'provider'],
+  ['accountMove', 'moveSignIn', 'm'], ['deliverEvery', 'deliverEvery', 'turns'], ['deliverTarget', 'deliverTarget', 'target'], ['accountAdd', 'addSignIn', 'provider'], ['modelsSync', 'syncModels', 'provider'],
   ['modelsWanted', 'wantModels', 'provider'], ['promptSave', 'savePrompt', 'text'], ['copyText', 'copyText', 'text'], ['openSettings', 'openSettings', 'about'],
   ['longHorizon', 'horizonPreview', 'mw'], ['longHorizonQueue', 'horizonQueue', 'mw'], ['longHorizonLocal', 'horizonLocal', 'mw'],
   ['longHorizonToggle', 'horizonToggle', 'm'], ['longHorizonInsights', 'horizonInsights', 'mw'], ['longHorizonBackfill', 'horizonBackfill', 'w'], ['longHorizonAdvise', 'horizonAdvise', 'mw'],

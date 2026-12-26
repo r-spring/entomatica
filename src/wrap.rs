@@ -337,13 +337,30 @@ mod tests {
             assert_eq!(db.task(id)?.state, "review");
             assert!(db.runs()?.iter().filter(|r| r.task == id).all(|r| r.lost && r.ended.is_some()));
 
-            // These run in the app's own server, which outlives the process that owned the task.
-            for provider in ["codex", "grok", "antigravity"] {
+            // Antigravity in a terminal runs its own process and settles when that PID exits.
+            let id = add(&mut db, "antigravity", "terminal")?;
+            let claim = db.claim(Some(id))?;
+            leave(&db, claim, GONE)?;
+            assert_eq!(db.task(id)?.state, "review", "antigravity terminal");
+
+            // Codex and Grok panels record their relay's server PID: dead settles to review, alive stays interrupted.
+            for provider in ["codex", "grok"] {
                 let id = add(&mut db, provider, "panel")?;
                 let claim = db.claim(Some(id))?;
                 leave(&db, claim, GONE)?;
-                assert_eq!(db.task(id)?.state, "interrupted", "{provider}");
+                assert_eq!(db.task(id)?.state, "review", "{provider} dead server");
+
+                let id_live = add(&mut db, provider, "panel")?;
+                let claim_live = db.claim(Some(id_live))?;
+                leave(&db, claim_live, std::process::id())?;
+                assert_eq!(db.task(id_live)?.state, "interrupted", "{provider} live server");
             }
+
+            // Antigravity's panel runs in its own extension server; the editor checks trajectory status.
+            let id = add(&mut db, "antigravity", "panel")?;
+            let claim = db.claim(Some(id))?;
+            leave(&db, claim, GONE)?;
+            assert_eq!(db.task(id)?.state, "interrupted", "antigravity panel");
             Ok(())
         })();
 

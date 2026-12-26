@@ -373,7 +373,11 @@ function takeBoard(board) {
   for (const id of [...adapted.keys()]) if (!ids.has(id)) { adapted.delete(id); timelines.delete(id); }
   const rawLive = tasks.filter((t) => t.state === "running" || t.state === "starting").map((t) => t.id);
   const live = sameRefs(rawLive, state.live) ? state.live : rawLive;
-  state = { ...state, tasks, live, limit: board?.limit || 0, occupied: board?.occupied || 0, deliver: Number.isInteger(board?.deliver) && board.deliver >= 0 ? board.deliver : null };
+  state = {
+    ...state, tasks, live, limit: board?.limit || 0, occupied: board?.occupied || 0,
+    deliver: Number.isInteger(board?.deliver) && board.deliver >= 0 ? board.deliver : null,
+    deliverTarget: ["local", "remote", "both"].includes(board?.deliver_target) ? board.deliver_target : "local",
+  };
   snapshotReady = true;
 }
 const rawOf = (t) => t?._raw || null;

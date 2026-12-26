@@ -293,8 +293,6 @@ function cardActions(t, full) {
     [hasFolder, rest, () => act("Open folder in new window…", "openFolder", "Open its own folder in a new VS Code window. You confirm first.")],
     [hasFolder, rest, () => act("Copy folder path", "copyFolder", "Copy the path of its own folder")],
     [handing() && t.runs >= 1, rest, () => act("View transcript", "viewTranscript", "Open its prompts, the answers that ended its turns, and its timeline in a read-only tab, without starting or resuming a session")],
-    [deliverable(t), rest, () => act("Sync to main now…", "deliverNow", "Commits uncommitted files in this task’s worktree, merges main into its branch, and fast-forwards your main project folder right now. Never pushes, never runs checks, and keeps the task and worktree open. Asks to confirm first.")],
-    [deliverable(t), rest, () => act("Auto-sync to main…", "chooseDelivery", "Choose how often this worktree task automatically commits its changes, merges main, and fast-forwards your main folder while running (or turn it off). Never pushes or closes the task.")],
     [!isRunning(t), rest, () => asPart("act.edit", button("Edit…", (e) => { e.stopPropagation(); openTaskEditor(t); }, "Change its title, prompt, agent or where it opens", "b-sec"))],
     [!isRunning(t) && finishing() && t.state !== "interrupted" && hasChecks(t), card, () => act("Run checks", "check", "Run its checks where its work is, in a terminal you can watch")],
     [!isRunning(t), rest, () => act("Delete…", "delete", t.isolated ? "Take it off the board. You choose whether its folder and branch go too, and confirm first." : "Take it off the board with its history. You confirm first.", "b-ghost")],
@@ -440,21 +438,12 @@ function nowBlocks(t) {
     blocks.push(mutedP(`${scheduleWords(t)}. An editor window with this board open starts it by itself then, once a slot is free, as Start would. Start stays available, and starting it now cancels the schedule.`));
     if (held) blocks.push(el("p", { cls: "warn", role: "status", text: `Its time has come, but ${held} It waits for your Start, and its schedule is kept.` }));
   }
-  blocks.push(finishStopView(t), conflictRadarView(t), ...deliveryView(t));
+  blocks.push(finishStopView(t), conflictRadarView(t));
   return blocks;
 }
 
 const DELIVER_TURNS = [[0, "Off"], [1, "After every turn"], [2, "Every 2 turns"], [3, "Every 3 turns"], [5, "Every 5 turns"]];
 const deliverChoices = (now) => (DELIVER_TURNS.some(([n]) => n === now) || !Number.isInteger(now) ? DELIVER_TURNS : [...DELIVER_TURNS, [now, `Every ${now} turns`]].sort((a, b) => a[0] - b[0])).map(([n, w]) => [String(n), w]);
-const deliverable = (t) => delivering() && t.isolated && t.state !== "done";
-const deliveryWarning = (t) => { const d = delivering() && t.isolated ? t.delivery : null; return d && !d.ok ? el("p", { cls: "ln warn t-dlv", title: d.text }, icon("alert"), el("span", { text: d.text })) : null; };
-function deliveryView(t) {
-  if (!delivering() || !t.isolated) return [];
-  const out = [], d = t.delivery;
-  if (d) out.push(asPart(d.ok ? "open.delivery" : "", el("p", { cls: d.ok ? "ln plain" : "ln warn", title: d.at ? stamp(d.at) : "" }, icon(d.ok ? "done" : "alert"), el("span", { text: d.text + (d.at ? ` · ${clock(d.at)}` : "") }))));
-  if (t.deliveryWaits) out.push(mutedP(t.deliveryWaits));
-  return out;
-}
 let conflictsRef = null, conflictsById = null;
 function conflictOf(t) {
   if (!t || !t.isolated || t.state === "done") return null;
@@ -795,10 +784,6 @@ const ultracodeBox = Object.assign(asPart("new.ultracode", toggleButton(draft.ul
 const ultracodeSet = () => (ultracodeBox.hidden ? "" : ultracodeBox.checked ? "on" : "off");
 const agyOrchPicker = agyOrchestratorMenu(composerProvider, () => modelBox.value, draft.agyOrchestrator, () => { rememberDraft(); syncComposer(); });
 liveModelMenus.add(agyOrchPicker);
-const SYNC_TO_MAIN_TIP = "Automatically commits uncommitted work in this task’s worktree, merges main into its branch, and fast-forwards your main project folder every few turns while the task keeps running. Never pushes, never stops the task, and leaves its worktree in place.";
-const deliverBox = choose("Sync to main", DELIVER_TURNS.map(([n, w]) => [String(n), w]), SYNC_TO_MAIN_TIP);
-const deliverField = el("label", { cls: "cmp-dlv", hidden: true, title: SYNC_TO_MAIN_TIP }, el("span", { textContent: "Sync to main" }), deliverBox);
-let deliverTouched = false, deliverKey = ""; deliverBox.addEventListener("change", () => { deliverTouched = true; });
 
 const subtaskName = el("span", {}), subtaskOf = el("div", { cls: "cmp-sub", hidden: true }, icon("branch"), subtaskName, Object.assign(iconButton("Not a subtask", "x", () => { parentId = ""; syncComposer(); }), { title: "Detach from the parent task and create this as a standalone top-level task instead." }));
 const eaRun = el("div", { cls: "ea-run", id: "ea-run" }), eaReason = el("p", { cls: "ea-reason", id: "ea-reason", role: "status" });
@@ -933,7 +918,7 @@ const taskForm = el("section", { cls: "form cmp" }, subtaskOf, recipeBarSlot,
     el("div", { cls: "cmp-tools" }, el("span", { cls: "muted", id: "ea-prompt-hint", text: "Ctrl+Enter adds and starts the task" }), el("div", { cls: "row prompt-row" }, promptDictate, attachButton)), startFrom, promptRow, promptNote, peerRow),
   noAgentNote,
   el("div", { cls: "cmp-grid" }, agentField, field("", modelPicker.pick, modelBox, modelList), field("", effortBox), field("", permissionBox, permissionPicker.note), field("", placeBox, composerPanelNotes.el)),
-  agyOrchPicker.el, modelPicker.line, orderRow, el("div", { cls: "cmp-opts" }, worktreeBox, goalBox, swarmBox, ultracodeBox, deliverField), eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
+  agyOrchPicker.el, modelPicker.line, orderRow, el("div", { cls: "cmp-opts" }, worktreeBox, goalBox, swarmBox, ultracodeBox), eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
 const OWN_BOXES = new Set([titleBox, promptBox, providerBox, modelBox, modelPicker.pick, effortBox, permissionBox, placeBox, afterBox, checksBox, ...agyOrchPicker.boxes]);
 for (const type of ["input", "change"]) taskForm.addEventListener(type, (e) => { if (e.isTrusted && OWN_BOXES.has(e.target)) markFormOwn(); }, true);
 for (const toggle of [worktreeBox, goalBox, swarmBox, ultracodeBox]) toggle.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
@@ -1008,7 +993,7 @@ function syncComposerText({ debounceAlike = false } = {}) {
     provider && !effortBox.disabled && effortBox.value && `${word(effortBox)} effort`,
     orchChosen && agyOrchSummary(orchChosen), !goalBox.hidden && goalBox.checked && "Goal", !swarmBox.hidden && swarmBox.checked && "Swarm", ultracodeSet() === "on" && "Ultracode",
     provider && permissionBox.value && word(permissionBox), word(placeBox), provider && account, worktreeBox.checked && "Own worktree",
-    delivers && deliverBox.value !== "0" && `Auto-syncs to main ${word(deliverBox).toLowerCase()}`, parent && `Subtask of ${parent.title}`,
+    parent && `Subtask of ${parent.title}`,
     after?.length && `After ${numbered(after)}`, checks?.length && plural(checks.length, "check")].filter(Boolean).join(" · ");
   const runSig = JSON.stringify([action, settings, permissionBox.value]);
   if (eaRun.dataset.signature !== runSig) { eaRun.dataset.signature = runSig; eaRun.replaceChildren(el("strong", { text: action }), el("div", { text: settings, cls: permissionBox.value === "bypass" ? "warn" : "muted" })); }
@@ -1051,13 +1036,7 @@ function syncComposer({ force = false } = {}) {
   const parent = parentId && renderTasksById.get(parentId); if (parentId && !parent && snapshotReady) parentId = "";
   subtaskOf.hidden = !parent; if (parent) setText(subtaskName, `Subtask of ${parent.title}`);
   const rows = partValue("new.promptRows") || 4; if (promptBox.rows !== rows) promptBox.rows = rows;
-  const namedByClaude = curProvider === "claude" && commandAtLeast("0.7.0"), delivers = worktreeBox.checked && delivering(), given = parent ? 0 : state.deliver ?? 0;
-  deliverField.hidden = !delivers;
-  if (delivers) {
-    const key = JSON.stringify(deliverChoices(given));
-    if (key !== deliverKey) { const was = deliverBox.value; deliverKey = key; fillSelect(deliverBox, deliverChoices(given)); deliverBox.value = was; }
-    if (!deliverTouched || ![...deliverBox.options].some((o) => o.value === deliverBox.value)) deliverBox.value = String(given);
-  }
+  const namedByClaude = curProvider === "claude" && commandAtLeast("0.7.0");
   const titleHint = namedByClaude ? "Title (optional: Claude Code names it after its first reply)" : curProvider && commandAtLeast("0.7.0") ? "Title (optional: uses provider default title)" : "Title (optional: the prompt’s first line is used)";
   if (titleBox.placeholder !== titleHint) {
     titleBox.placeholder = titleHint;
@@ -1085,11 +1064,11 @@ function submitTask(startNow = true) {
   send("add", { title, untitled, prompt: provider ? prompt : "", provider, model: provider ? modelBox.value.trim() : "", effort: effortVal, permission: provider ? permissionBox.value : "",
     ultracode, place: placeBox.value, account: provider ? account : "", worktree: worktreeBox.checked, start, parent: parentId ? Number(parentId) : undefined, ...order,
     ...(goalMode ? { goalMode: true } : {}), ...(swarmMode ? { swarmMode: true } : {}), ...(agyOrchestrator ? { agyOrchestrator } : {}),
-    deliver: worktreeBox.checked && delivering() ? Number(deliverBox.value) : undefined, ...(longHorizon ? { longHorizon } : {}) });
+    ...(longHorizon ? { longHorizon } : {}) });
   const used = BoardStart.of({ provider, account: provider ? account : "", model: provider ? modelBox.value.trim() : "", effort: effortVal, permission: provider ? permissionBox.value : "", ultracode, place: placeBox.value, worktree: worktreeBox.checked, start, ...(agyOrchestrator ? { agyOrchestrator } : {}) });
   saveBoardPref("new-task", used);
   if (provider) saveBoardPref("last." + provider, { account: used.account, model: used.model, effort: used.effort, permission: used.permission, ultracode: used.ultracode, place: used.place, ...(used.agyOrchestrator ? { agyOrchestrator: used.agyOrchestrator } : {}) });
-  formOwn = false; startSig = ""; titleBox.value = ""; promptBox.value = ""; parentId = ""; afterBox.value = ""; checksBox.value = ""; filledTitle = ""; deliverTouched = false;
+  formOwn = false; startSig = ""; titleBox.value = ""; promptBox.value = ""; parentId = ""; afterBox.value = ""; checksBox.value = ""; filledTitle = "";
   goalBox.checked = false; swarmBox.checked = false;
   if (typeof dropRefinement === "function") dropRefinement(); if (typeof clearHorizonAttachment === "function") clearHorizonAttachment();
   startWhereLeft(); rememberDraft(); announce(`${start ? "Added" : "Queued"} ${title}`); closeComposer();
@@ -1116,7 +1095,7 @@ goalBox.addEventListener("change", () => {
 placeBox.addEventListener("change", () => {
   if (composerProvider() === "codex" && placeBox.value !== "panel" && goalBox.checked) goalBox.checked = false;
 });
-for (const box of [providerBox, effortBox, permissionBox, placeBox, worktreeBox, goalBox, swarmBox, ultracodeBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
+for (const box of [providerBox, effortBox, permissionBox, placeBox, worktreeBox, goalBox, swarmBox, ultracodeBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
 taskForm.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !taskButton.disabled) { e.preventDefault(); submitTask(true); } });
 
 // ---- Prompt insertion, previous task, selection bar & Edit dialog -------------------------------
@@ -1170,8 +1149,7 @@ function openTaskEditor(t) {
   const after = el("input", { type: "text", value: t.needs.join(", "), placeholder: "Task numbers, such as 3, 5. Empty: it waits for none", title: "Wait to start until these task numbers are Done (for example: 3, 5). Clear to remove dependencies.", maxLength: 200 });
   let checksChanged = false, dlgObj = null, af = null, editOrch = null, ultracodeShown = null;
   const checks = el("textarea", { rows: 3, value: had.join("\n"), disabled: !known, placeholder: known ? "One command a line, run in its folder. Empty: no checks" : "Open its card first to read and change its checks", title: "Shell commands (one per line) run in the task’s folder before Finish accepts the work.", on: { input: () => { checksChanged = true; } } });
-  const problem = el("p", { cls: "ln err", role: "alert", hidden: true }), deliver = deliverable(t) ? choose("Sync to main", deliverChoices(t.deliver), SYNC_TO_MAIN_TIP) : null;
-  if (deliver) deliver.value = String(t.deliver);
+  const problem = el("p", { cls: "ln err", role: "alert", hidden: true });
   const ultracode = choose("Ultracode", [["", "Claude’s own setting"], ["on", "On"], ["off", "Off"]], ULTRACODE_TIP); ultracode.value = t.ultracode;
   const ultracodeField = field("Ultracode", ultracode);
   const editGoal = toggleButton(!!t.goalMode, "Goal: On", "Goal: Off", GOAL_TIP_CODEX);
@@ -1184,7 +1162,6 @@ function openTaskEditor(t) {
     if (nextGoal !== !!t.goalMode) changes.goalMode = nextGoal;
     if (nextSwarm !== !!t.swarmMode) changes.swarmMode = nextSwarm;
     if (JSON.stringify(nextOrch) !== JSON.stringify(t.agyOrchestrator || null)) changes.agyOrchestrator = nextOrch;
-    if (deliver && Number(deliver.value) !== t.deliver) changes.deliver = Number(deliver.value);
     if (ordering) {
       const waitFor = pageTaskList(after.value), cmds = known && checksChanged ? pageCheckList(checks.value) : had;
       if (!waitFor || !cmds) { problem.textContent = !waitFor ? "After takes task numbers, such as 3, 5." : "At most 20 checks, each one line."; problem.hidden = false; return; }
@@ -1219,6 +1196,6 @@ function openTaskEditor(t) {
   editGoal.addEventListener("change", () => { if (editGoal.checked && af.providerOf() === "codex" && codexPanels()) { af.place.value = "panel"; af.place.dispatchEvent(new Event("change")); } });
   af.place.addEventListener("change", () => { if (af.providerOf() === "codex" && af.place.value !== "panel" && editGoal.checked) editGoal.checked = false; });
   syncEditModes();
-  dlgObj.dlg.append(el("div", { cls: "form" }, field("Title", title), field("Prompt", prompt), el("div", { cls: "cmp-grid" }, af.fields.slice(0, 3), ultracodeField, af.fields.slice(3)), editOrch.el, editModes, af.modelLine, ordering && field("After", after), ordering && field("Checks", checks), deliver && field("Sync to main", deliver)), problem);
+  dlgObj.dlg.append(el("div", { cls: "form" }, field("Title", title), field("Prompt", prompt), el("div", { cls: "cmp-grid" }, af.fields.slice(0, 3), ultracodeField, af.fields.slice(3)), editOrch.el, editModes, af.modelLine, ordering && field("After", after), ordering && field("Checks", checks)), problem);
   dlgObj.open(); title.focus();
 }

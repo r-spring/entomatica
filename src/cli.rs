@@ -890,14 +890,31 @@ fn cmd_edit(db: &mut Board, args: &[OsString]) -> Result<()> {
 }
 
 fn cmd_deliver(db: &mut Board, args: &[OsString]) -> Result<u8> {
-    let o = Opts::parse(args, &["every"], &["due", "anyway"])?;
-    if o.given("every") {
-        user_only("sets how often tasks bring their work into the project's branch")?;
-        ensure!(o.rest.is_empty() && !o.has("due") && !o.has("anyway"), "Use deliver --every N");
-        let t = o.opt_num::<u32>("every", "Use deliver --every N, a number of turns, or 0 for never")?.unwrap_or(0);
-        db.set_every(t)?;
-        println!("{}", if t == 0 { "Worktree tasks added from now on are not delivered by themselves. Tasks already on the board keep their own setting.".to_owned() }
-            else { format!("A worktree task added from now on brings its work into the project's branch every {t} turns, and when its session ends. Tasks already on the board are not changed: opt one in with  entomatica edit ID --deliver {t}") });
+    let o = Opts::parse(args, &["every", "target"], &["due", "anyway", "all"])?;
+    if o.given("every") || o.given("target") {
+        user_only("sets how often and where tasks auto-commit and sync worktrees")?;
+        ensure!(o.rest.is_empty() && !o.has("due") && !o.has("anyway"), "Use deliver [--every N [--all]] [--target local|remote|both]");
+        if o.given("every") {
+            let t = o.opt_num::<u32>("every", "Use deliver --every N, a number of turns, or 0 for never")?.unwrap_or(0);
+            if o.has("all") {
+                db.set_every_all(t)?;
+                println!("{}", if t == 0 { "Auto-sync is off for all open and future worktree tasks.".to_owned() }
+                    else { format!("All open and future worktree tasks auto-sync every {t} turns, and when their session ends.") });
+            } else {
+                db.set_every(t)?;
+                println!("{}", if t == 0 { "Worktree tasks added from now on are not delivered by themselves. Tasks already on the board keep their own setting.".to_owned() }
+                    else { format!("A worktree task added from now on brings its work in every {t} turns, and when its session ends. Tasks already on the board are not changed: opt one in with  entomatica edit ID --deliver {t}") });
+            }
+        }
+        if let Some(target) = o.get("target") {
+            let target = target.trim().to_ascii_lowercase();
+            db.set_deliver_target(&target)?;
+            println!("{}", match target.as_str() {
+                "remote" => "Worktree auto-sync pushes each task's branch to the remote without touching local main.",
+                "both" => "Worktree auto-sync merges into local main and pushes to the remote.",
+                _ => "Worktree auto-sync merges into local main only and pushes nothing.",
+            });
+        }
         return Ok(0);
     }
     user_only("brings a task's work into the project's branch")?;

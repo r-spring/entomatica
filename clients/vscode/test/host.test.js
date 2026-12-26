@@ -2434,9 +2434,10 @@ test('with 0.9.0 a task due for delivery is delivered once while it stays due, C
   await s.say({ type: 'refresh' });
   assert.deepEqual(s.fake.sent('deliver'), [['deliver', '1', '--due'], ['deliver', '1', '--due']]);
 
-  // Controls' choice is the board's setting.
+  // Controls' choice is the board's setting, including local/remote target.
   await page.tell({ type: 'deliverEvery', turns: 3 });
-  assert.deepEqual(s.fake.sent('deliver').slice(2), [['deliver', '--every', '3']]);
+  await page.tell({ type: 'deliverTarget', target: 'both' });
+  assert.deepEqual(s.fake.sent('deliver').slice(2), [['deliver', '--every', '3', '--all'], ['deliver', '--target', 'both']]);
   assert.ok(s.fake.sent('deliver').every((args) => !args.includes('--anyway')));
 
   // With 0.8.0 nothing is delivered, no setting is sent, and the editor says what it needs.
@@ -3874,4 +3875,25 @@ test('Finish on a conflicted idle panel keeps the session alive, prepares confli
   await page.tell({ type: 'finish', id: 1 });
   assert.equal(prepCalls, 1, 'stop mode must not invoke prepare-resolve');
   assert.equal(finishSpawns, 2, 'stop mode must run Finish directly');
+});
+
+test('reconcileInterruptedPanels auto-resolves stopped Antigravity panel tasks and keeps running ones guarded', async (t) => {
+  const s = await open(t, true, { command: '0.31.2' });
+  s.installed.add('google.google-antigravity');
+  await s.say({ type: 'add', title: 'Stopped panel task', prompt: 'p1', provider: 'antigravity', place: 'panel' });
+  await s.say({ type: 'add', title: 'Active panel task', prompt: 'p2', provider: 'antigravity', place: 'panel' });
+  Object.assign(s.fake.board.tasks[0], { state: 'interrupted', group: 'needs-input', provider: 'antigravity', place: 'panel', session: 'conv-stopped' });
+  Object.assign(s.fake.board.tasks[1], { state: 'interrupted', group: 'needs-input', provider: 'antigravity', place: 'panel', session: 'conv-active' });
+  s.client.agyPanel = {
+    conversations: async () => new Map([
+      ['conv-stopped', { running: false, waiting: false }],
+      ['conv-active', { running: true, waiting: false }],
+    ]),
+  };
+  await s.say({ type: 'refresh' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(s.fake.sent('resolve'), [['resolve', '1']]);
+  assert.ok(s.client.reconcileTimer, 'reconcileTimer should stay armed while conv-active is running');
+  clearTimeout(s.client.reconcileTimer);
+  s.client.reconcileTimer = undefined;
 });

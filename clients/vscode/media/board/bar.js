@@ -87,12 +87,15 @@ function agentDefaultControls() {
     el("p", { cls: "muted", text: "Set for each agent. Last used follows that agent’s last task here. An agent with no task yet starts on its most permissive permission." })];
 }
 
+const DELIVER_TARGETS = [["local", "Local git only"], ["remote", "Remote git only"], ["both", "Local and remote git"]];
 function deliveryControls() {
   if (!delivering() || state.deliver == null) return [];
-  const every = choose("Auto-sync worktree tasks to main", deliverChoices(state.deliver), "Automatically commits uncommitted worktree changes, merges main into the task’s branch, and fast-forwards your main folder every few turns and when a session ends. Never pushes, never runs checks, and keeps the task running.");
+  const every = choose("Auto-commit and sync worktrees", deliverChoices(state.deliver), "Automatically commits uncommitted worktree files (skipping secrets) and syncs them to local and/or remote git every few turns and when a session ends. Keeps the task and worktree open.");
   every.value = String(state.deliver); every.onchange = () => send("deliverEvery", { turns: Number(every.value) });
-  return [el("h3", { textContent: "Sync worktrees to main" }), el("div", { cls: "form" }, field("Auto-sync worktree tasks to main", every)),
-    el("p", { cls: "muted", text: "Automatically commits uncommitted files in a task’s worktree, merges the main branch into it, and fast-forwards your main folder every few turns and when its session ends. Nothing is pushed, checked, or removed, and the task stays open. Applies to new worktree tasks; change an existing card from its menu (Auto-sync to main…)." })];
+  const target = choose("Sync destination", DELIVER_TARGETS, "Choose whether worktree auto-sync updates local main only, pushes the task’s branch to the remote only, or merges into local main and pushes to the remote.");
+  target.value = state.deliverTarget || "local"; target.onchange = () => send("deliverTarget", { target: target.value });
+  return [el("h3", { textContent: "Auto-commit and sync worktrees" }), el("div", { cls: "form" }, field("Auto-commit and sync worktrees", every), field("Sync destination", target)),
+    el("p", { cls: "muted", text: "Applies to all open and new worktree tasks. Commits uncommitted files (skipping secrets) every few turns and when a session ends, then merges into local main, pushes the worktree branch to the remote, or both. Tasks and worktrees stay open." })];
 }
 
 const pruneWorktreeOnFinish = () => boardPref("prune-worktree-on-finish", true) !== false;

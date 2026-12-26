@@ -295,7 +295,7 @@ struct Opening { task: Task, folder: String, model: String, prompt: Option<Strin
 pub fn run(db: &mut Board, id: u32, window: Option<u32>) -> Result<u8> {
     let (_, key) = validate_ticket(db, id, "codex", |t| one_sign_in(&t.provider, &t.place, &t.account))?;
     let window = window.with_context(|| format!("Name the editor window with  entomatica panel {id} --window PID,  where PID is the process id of its extension host"))?;
-    let link = relay::connect(window).map_err(|why| anyhow::anyhow!(
+    let (link, server_pid) = relay::connect_pid(window).map_err(|why| anyhow::anyhow!(
         "{NO_RELAY} ({why:#}). Connect Codex's panel to Entomatica, reload this window so that Codex starts again through entomatica-codex, then open task #{id} again. If no editor opens it within two minutes, it returns to Queued"
     ))?;
     let (claim, opening) = adopt_task(db, id, &key, "codex", |db, claim| {
@@ -308,14 +308,14 @@ pub fn run(db: &mut Board, id: u32, window: Option<u32>) -> Result<u8> {
     let out = stdout_out();
     emit_ready(&out, &claim, &opening.task, &opening.folder, &forward(&db.project), opening.prompt.as_deref().unwrap_or(""), &opening.model, &mode(&opening.task.permission), Some(window));
     let (send, heard) = spawn_panel_readers(link, io::stdin(), out.clone());
-    emit(&out, &own(db, claim, &opening, send, out.clone(), heard)?);
+    emit(&out, &own(db, claim, &opening, send, out.clone(), heard, server_pid)?);
     Ok(0)
 }
 
-fn own(db: &mut Board, claim: Claim, opening: &Opening, to: wire::Pipe, out: Out, heard: Receiver<Heard>) -> Result<Value> {
+fn own(db: &mut Board, claim: Claim, opening: &Opening, to: wire::Pipe, out: Out, heard: Receiver<Heard>, server_pid: u32) -> Result<Value> {
     let (fresh, mut sent) = (opening.task.session.is_empty(), false);
     let end = {
-        let mut owner = RelayOwner::new(db, &claim, to, out, heard, CodexDriver::default());
+        let mut owner = RelayOwner::new(db, &claim, to, out, heard, CodexDriver::default()).with_server_pid(server_pid);
         let end = begin(&mut owner, opening, &mut sent).unwrap_or_else(|e| e);
         sent |= owner.driver.spoken;
         end
@@ -450,7 +450,7 @@ mod tests {
         let mut kept = (Value::Null, String::new());
         attempt(prompt, |db, claim, opening, to, far, heard| {
             let (id, playing) = (claim.id, thread::spawn(move || play(far)));
-            let ended = own(db, claim, &opening, to, stdout_out(), heard).unwrap();
+            let ended = own(db, claim, &opening, to, stdout_out(), heard, std::process::id()).unwrap();
             playing.join().unwrap();
             kept = (ended["ended"].clone(), db.task(id).unwrap().session);
         });
@@ -488,7 +488,7 @@ mod tests {
                 let _ = far.tell.send(Heard::Window(None));
                 (before, after)
             });
-            own(db, claim, &opening, to, stdout_out(), heard).unwrap();
+            own(db, claim, &opening, to, stdout_out(), heard, std::process::id()).unwrap();
             assert_eq!(playing.join().unwrap(), (String::new(), "idle".to_owned()));
         });
     }

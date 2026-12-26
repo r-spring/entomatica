@@ -52,7 +52,14 @@ const NOTICES: [&str; 16] = [
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayAnnouncement { pub relay: u32, pub window: u32, pub name: String, pub token: String }
+pub struct RelayAnnouncement {
+    pub relay: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<u32>,
+    pub window: u32,
+    pub name: String,
+    pub token: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalState {
@@ -371,6 +378,10 @@ pub(crate) fn read_announcement_in(folder: &str, window: u32) -> Result<RelayAnn
 }
 
 pub(crate) fn connect_window(folder: &str, window: u32, token_override: Option<&str>) -> Result<wire::Link> {
+    Ok(connect_window_pid(folder, window, token_override)?.0)
+}
+
+pub(crate) fn connect_window_pid(folder: &str, window: u32, token_override: Option<&str>) -> Result<(wire::Link, u32)> {
     let info = read_announcement_in(folder, window)?;
     let token = token_override.unwrap_or(&info.token);
     #[cfg(windows)] let stream = Stream::connect(info.name.as_str().to_ns_name::<GenericNamespaced>()?);
@@ -378,7 +389,7 @@ pub(crate) fn connect_window(folder: &str, window: u32, token_override: Option<&
     let mut link = wire::Link::new(stream.context("the relay that said it serves this window has gone")?);
     link.send.write_all(format!("{token}\n").as_bytes())?;
     link.send.flush()?;
-    Ok(link)
+    Ok((link, info.server.unwrap_or(info.relay)))
 }
 
 pub(crate) trait RelayDriver: Send + Sync + 'static {
@@ -425,7 +436,7 @@ fn handle_owner<D: RelayDriver>(stream: Stream, token: &str, driver: Arc<D>, to:
     driver.disconnect_client(me);
 }
 
-fn serve_endpoint<D: RelayDriver>(driver: &Arc<D>, to: &ToServer, ext: &ToExtension) -> Result<Served> {
+fn serve_endpoint<D: RelayDriver>(driver: &Arc<D>, to: &ToServer, ext: &ToExtension, server_pid: u32) -> Result<Served> {
     let window = driver.window_pid().context("the window that started this program cannot be found")?;
     let (file, token, tag) = (announced_in(D::FOLDER, window)?, wire::secret()?, wire::secret()?);
     #[cfg(windows)] let (name, listener) = {
@@ -438,7 +449,7 @@ fn serve_endpoint<D: RelayDriver>(driver: &Arc<D>, to: &ToServer, ext: &ToExtens
         let l = ListenerOptions::new().name(socket.as_path().to_fs_name::<GenericFilePath>()?).create_sync().context("could not open the board's socket")?;
         (socket.to_string_lossy().into_owned(), l, socket)
     };
-    let bytes = serde_json::to_vec(&RelayAnnouncement { relay: std::process::id(), window, name, token: token.clone() })?;
+    let bytes = serde_json::to_vec(&RelayAnnouncement { relay: std::process::id(), server: Some(server_pid), window, name, token: token.clone() })?;
     if let Err(err) = fsx::atomic_write(&file, &bytes) { #[cfg(unix)] let _ = fs::remove_file(&socket); return Err(err); }
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600)); }
     let (drv, to, ext, kept) = (Arc::clone(driver), Arc::clone(to), Arc::clone(ext), token.clone());
@@ -485,10 +496,11 @@ pub(crate) fn relay_main<D: RelayDriver>(
     wrap::end_with_me(&mut cmd);
     let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => { driver.log(&format!("could not start {}: {e}", real.display())); return ExitCode::from(127); } };
     wrap::end_together(&child);
+    let server_pid = child.id();
     let to: ToServer = Arc::new(Mutex::new(child.stdin.take()));
     let Some(from) = child.stdout.take() else { return wrap::code(wrap::wait(child)); };
     let ext: ToExtension = Arc::new(Mutex::new(io::stdout()));
-    let served = serve_endpoint(&driver, &to, &ext).map_err(|e| driver.log(&format!("the board cannot reach {} in this window: {e:#}", D::PANEL_NAME))).ok();
+    let served = serve_endpoint(&driver, &to, &ext, server_pid).map_err(|e| driver.log(&format!("the board cannot reach {} in this window: {e:#}", D::PANEL_NAME))).ok();
     let (drv_e, to_e, ext_e) = (Arc::clone(&driver), Arc::clone(&to), Arc::clone(&ext));
     thread::spawn(move || {
         pipe_stream(io::stdin().lock(), &*to_e, |l| drv_e.on_extension_line(l, &to_e, &ext_e),
@@ -645,7 +657,7 @@ impl RelayDriver for CodexDriver {
 pub fn codex() -> ExitCode { relay_main(real_codex, serving, CodexDriver::default, say) }
 #[allow(dead_code)]
 pub fn announced(window: u32) -> Result<PathBuf> { announced_in(FOLDER, window) }
-pub fn connect(window: u32) -> Result<wire::Link> { connect_window(FOLDER, window, None) }
+pub fn connect_pid(window: u32) -> Result<(wire::Link, u32)> { connect_window_pid(FOLDER, window, None) }
 
 #[cfg(test)]
 mod tests {
