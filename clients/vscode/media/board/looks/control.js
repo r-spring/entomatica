@@ -146,7 +146,8 @@
       }, "Save the current Agent, Model, Effort, Goal, Swarm, Ultracode, Permission, Place and Account as a one-click Run Recipe", "b-ghost");
       nameIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveBtn.click(); } else if (e.key === "Escape") { e.preventDefault(); closeSave(); } });
       const resetBtn = button("Reset", () => saveLook({ recipes: undefined }), "Restore the five default Run Recipes", "b-ghost");
-      recipeBarSlot.replaceChildren(sp("cmp-recipes-label", "Recipes:"), pills, sp("cmp-recipe-save", null, nameIn, saveBtn), resetBtn);
+      recipeBarSlot.replaceChildren(el("summary", { text: "Recipes" }),
+        dv("cmp-recipe-list", null, pills, sp("cmp-recipe-save", null, nameIn, saveBtn), resetBtn));
       st = recipeBarSlot._cd = { pills, nameIn, resetBtn, sig: "", lookRef: null, modelsRev: -1 };
     }
     if (st.lookRef === state.look && st.modelsRev === modelsRev) return;

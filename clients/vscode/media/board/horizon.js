@@ -171,7 +171,7 @@ composerBox.querySelector(".cmp-h h3").after(horizonComposer);
 promptBox.addEventListener("input", () => { horizonComposer.disabled = !promptBox.value.trim(); });
 const lhPillDot = el("span", { cls: "lh-dot" }), lhPillSwText = el("span", { text: "Off" }), lhPillBadge = el("span", { cls: "lh-badge", hidden: true });
 const lhPillSw = el("button", { type: "button", cls: "lh-sw", title: "Turn Long Horizon passive data accumulation On or Off for this workspace.", attr: { "aria-pressed": "false" }, onclick: () => send("longHorizonToggle", { on: !horizonAutoOn() }) }, lhPillDot, lhPillSwText);
-const lhPillOpen = el("button", { type: "button", cls: "lh-open", title: "Open Long Horizon status, active control signals, accumulated telemetry, and routing insights.", onclick: () => openHorizonInspector() }, el("span", { text: "Long Horizon" }), lhPillBadge);
+const lhPillOpen = el("button", { type: "button", cls: "lh-open", ariaLabel: "Long Horizon", title: "Open Long Horizon status, active control signals, accumulated telemetry, and routing insights.", onclick: () => openHorizonInspector() }, el("span", { text: "Long Horizon" }), lhPillBadge);
 const horizonPill = el("div", { cls: "lh-pill", hidden: true, role: "group", ariaLabel: "Long Horizon" }, lhPillSw, lhPillOpen);
 const horizonButton = horizonPill, horizonTopControl = () => horizonPill;
 

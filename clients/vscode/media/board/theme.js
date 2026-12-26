@@ -82,7 +82,19 @@ const BoardTheme = (() => {
   }
   // Files contain known part ids and typed values only. Selectors stay in the client.
   const surfaces = new Map([
-    ["header", ["Board header", ".ea-bar, .ws-header"]], ["tiles", ["Task cards", ".tile, .srow, .tb tr.r"]],
+    ["header", ["Board header", ".ea-bar, .ws-header"]], ["tiles", ["Task cards", ".tile, .srow, .tb tr.r, .cd-card, .cd-pod, .cd-kid, .cd-dec-row, .orb-row, .orb-label, .tr-row, .ed-story, .dk-entry, .dk-monitor"]],
+    ["board", ["Board", "#board"]], ["toolbar", ["Workspace footer", ".ws-footer"]],
+    ["tools", ["Workspace tools", ".ws-tool"]], ["customize", ["Workspace Customize", ".ws-custom"]],
+    ["dialogs", ["Dialogs", "dialog.vs, .ea-dialog, .pop"]], ["filters", ["Filters", ".flt-pop"]],
+    ["dock", ["Provider dock heading", ".cd-dock-head"]], ["recipe", ["Recipe buttons", ".cd-recipe"]],
+    ["decisions", ["Decision rows", ".cd-dec-row"]], ["columns", ["Columns", ".cd-col, .col, .f-col"]],
+    ["actions", ["Action rows", ".acts, .cd-acts, .cd-dec-acts, .ws-actions"]],
+    ["badges", ["Card badges", ".chip"]], ["icons", ["Icons", ".ic, .sti"]],
+    ["agent", ["Agent labels", ".agent-tag, .cd-agent, .ws-agent"]],
+    ["search", ["Search input", "#board-search"]], ["labels", ["Field labels", ".fld > label"]],
+    ["status", ["Status labels", ".ws-state, .pill"]], ["headings", ["Headings", ".vs :is(h1,h2,h3)"]],
+    ["orbit", ["Orbit · Task map", ".orb-map"]], ["tracks", ["Tracks · Timeline", ".tr-lane"]],
+    ["edition", ["Edition · Article", ".ed-lead"]], ["deck", ["Deck · Session", ".dk-monitor"]],
     ["detail", ["Open card", ".card.d"]], ["composer", ["New task", "section.form.cmp"]],
     ["buttons", ["Buttons", ".b, .ws-btn"]], ["fields", ["Fields", ".vs :is(input, textarea, select)"]],
     ["menus", ["Menus", ".menu, .menu-item"]], ["accounts", ["Accounts", ".accounts, .account"]],
@@ -94,9 +106,12 @@ const BoardTheme = (() => {
     "filter.none": ".none[data-ea-empty]", "card.agents": ".ag-strip", "notice.tips": ".ea-tip",
     "new.title": "#task-title", "act.cancelSchedule": '[data-card-action="schedule"][data-cancel]',
     "act.schedule": '[data-card-action="schedule"]:not([data-cancel])',
-    "strip.newTask": ".task-btn", "card.title": ".tt", "card.question": ".asks", "card.more": '[data-focus-key^="more:"]',
+    "strip.newTask": ".task-btn", "card.title": ".tt, .orb-title, .ed-title, .ed-head, .tr-label strong, .dk-label strong", "card.question": ".asks, .cd-dec-q", "card.more": '[data-focus-key^="more:"]',
     "open.title": ".d-title", "open.now": '[data-sec="now"]', "open.typeBox": ".type-in textarea",
     "open.finishStop": ".finish-stop", "open.delegationLog": ".deleg-sec", "open.screen": ".screen",
+    "new.model": '.cmp-grid [aria-label="Model"]', "new.effort": '.cmp-grid [aria-label="Effort"]',
+    "new.agent": '.cmp-grid select:is([aria-label="Agent"], [aria-label="Agent and account"])',
+    "new.permission": '.cmp-grid select[aria-label="Permissions"]', "new.place": '.cmp-grid select[aria-label="Opens in"]',
     "new.prompt": "#task-prompt", "new.reason": "#ea-reason", "new.orchestrator": ".cmp-orch",
     "acct.manage": ".account-login", "bell.needsYou": ".nf-item.k-needs-you", "notice.error": ".note.err",
   };
@@ -116,17 +131,33 @@ const BoardTheme = (() => {
     "border-radius": { title: "Corners (px)", type: "integer", minimum: 0, maximum: 32 },
   };
   const styleKey = (id, property) => "style." + id + "." + property;
-  for (const id of surfaces.keys()) for (const [property, spec] of Object.entries(styles)) CONTROLS[styleKey(id, property)] = spec;
+  // A picked element may have no catalog entry. Only accept a tag and a single
+  // class token. Never persist a task id, user text, a DOM path or arbitrary CSS.
+  const pickedToken = /^element:([a-z][a-z0-9]{0,19}):([a-z][a-z0-9-]{0,59})$/;
+  function surface(id) {
+    if (surfaces.has(id)) return surfaces.get(id);
+    const match = pickedToken.exec(id);
+    if (!match) return null;
+    const [, tag, cls] = match;
+    return [cls.replaceAll("-", " ") + " · " + tag, tag + "." + cls];
+  }
+  function styleSpec(key) {
+    if (!key.startsWith("style.")) return null;
+    const dot = key.lastIndexOf("."), prop = key.slice(dot + 1);
+    return Object.hasOwn(styles, prop) && surface(key.slice(6, dot)) ? styles[prop] : null;
+  }
+  const pickedIds = (props) => new Set(Object.keys(props || {}).filter((key) => key.startsWith("style.element:")).map((key) => key.slice(6, key.lastIndexOf("."))));
   let styleSheet, previousStyles = "";
   function applyStyles(props, hc) {
     const rules = [];
-    for (const [id, [, css]] of surfaces) {
+    for (const id of [...surfaces.keys(), ...pickedIds(props)]) {
+      const [, css] = surface(id);
       const declarations = [];
       for (const [property, spec] of Object.entries(styles)) {
         const value = props?.[styleKey(id, property)];
         if (value !== undefined && !(hc && spec.pattern)) declarations.push(property + ":" + value + (spec.pattern ? "" : "px") + " !important");
       }
-      if (declarations.length) rules.push(css + "{" + declarations.join(";") + "}");
+      if (declarations.length) rules.push(":is(body.entomatica, #board) :is(" + css + "){" + declarations.join(";") + "}");
     }
     const text = rules.join("\n");
     if (previousStyles === text || typeof CSSStyleSheet !== "function") return;
@@ -151,8 +182,9 @@ const BoardTheme = (() => {
     if (!record(value.properties)) throw new Error("properties: use an object.");
     const properties = {};
     for (const [k, e] of Object.entries(value.properties)) {
-      if (!Object.hasOwn(CONTROLS, k)) throw new Error(`properties.${k}: unknown property.`);
-      const err = propertyError(e, CONTROLS[k]);
+      const spec = Object.hasOwn(CONTROLS, k) ? CONTROLS[k] : styleSpec(k);
+      if (!spec) throw new Error(`properties.${k}: unknown property.`);
+      const err = propertyError(e, spec);
       if (err) throw new Error(`properties.${k}: ${err}`);
       properties[k] = e;
     }
@@ -274,9 +306,61 @@ const BoardTheme = (() => {
   const exportBtn = button("Export theme", () => submit("export"), "Save the current theme settings to a JSON file on disk.");
   const saveBtn = el("button", { cls: "b b-pri", type: "submit", text: "Save theme", title: "Save this theme and apply it across all Entomatica views." });
   const fieldFor = (l, c, id = c.id) => { const f = field(l, c), lb = f.querySelector("label"); if (lb) lb.htmlFor = id; return f; };
-  const target = fillSelect(el("select", { id: "theme-target" }), [...surfaces].map(([id, [name]]) => [id, name]));
+  const target = el("select", { id: "theme-target" });
+  function selectPart(id) {
+    const ids = new Set([...surfaces.keys(), ...pickedIds(draft.properties)]);
+    if (surface(id)) ids.add(id);
+    fillSelect(target, [...ids].map((key) => [key, surface(key)[0]]));
+    target.value = ids.has(id) ? id : "header";
+    showTarget();
+  }
+  const generic = ["board", "buttons", "fields", "icons", "labels", "headings", "badges", "dialogs"];
+  const namedParts = [...surfaces].filter(([id]) => !generic.includes(id));
+  function partAt(node) {
+    for (let n = node; n && n !== document.body; n = n.parentElement) {
+      if (n instanceof SVGElement) continue;
+      const part = n.dataset.part?.split(" ").find((id) => surfaces.has(id));
+      if (part) return part;
+      for (const [id, [, css]] of namedParts) if (n.matches(css)) return id;
+      for (const cls of n.classList) {
+        if (["vs", "b", "ws-btn", "on", "selected", "hidden"].includes(cls)) continue;
+        const id = "element:" + n.localName + ":" + cls;
+        if (pickedToken.test(id)) return id;
+      }
+      for (const id of generic) if (n.matches(surface(id)[1])) return id;
+    }
+    return "";
+  }
+  function pickOnBoard() {
+    const overlay = el("div", { cls: "theme-pick", tabIndex: -1, ariaLabel: "Pick a board part. Escape cancels." });
+    const outline = el("span"), hint = el("strong", { text: "Pick a board part · Esc to cancel" });
+    overlay.append(outline, hint);
+    const at = (e) => document.elementsFromPoint(e.clientX, e.clientY).find((n) => !overlay.contains(n) && n.closest(".vs, .ea-dialog"));
+    const finish = (id) => {
+      dialog.removeEventListener("close", cancel);
+      overlay.remove(); dialog.style.visibility = "";
+      if (id) selectPart(id);
+      target.focus();
+    };
+    const cancel = () => finish("");
+    dialog.addEventListener("close", cancel);
+    overlay.onpointermove = (e) => {
+      const node = at(e), id = partAt(node);
+      outline.hidden = !id;
+      if (!id) return;
+      const rect = node.getBoundingClientRect();
+      Object.assign(outline.style, { left: rect.left + "px", top: rect.top + "px", width: rect.width + "px", height: rect.height + "px" });
+      hint.textContent = surface(id)[0] + " · Esc to cancel";
+      hint.style.top = e.clientY < 55 ? "auto" : "8px";
+      hint.style.bottom = e.clientY < 55 ? "8px" : "auto";
+    };
+    overlay.onclick = (e) => { e.stopPropagation(); finish(partAt(at(e))); };
+    overlay.onkeydown = (e) => { e.stopPropagation(); e.preventDefault(); if (e.key === "Escape") finish(""); };
+    overlay.oncontextmenu = (e) => { e.preventDefault(); cancel(); };
+    dialog.style.visibility = "hidden"; document.body.append(overlay); overlay.focus();
+  }
   const styleGrid = el("div", { cls: "theme-grid" });
-  const partInspector = el("details", { cls: "theme-group" }, el("summary", { text: "Style an individual part" }), fieldFor("Part", target), styleGrid);
+  const partInspector = el("details", { cls: "theme-group" }, el("summary", { text: "Style an individual part" }), button("Pick on board", pickOnBoard, "Click a board element to style similar parts. Escape cancels.", "b-sec"), fieldFor("Part", target), styleGrid);
   function showTarget() {
     styleGrid.replaceChildren();
     for (const [property, spec] of Object.entries(styles)) {
@@ -327,7 +411,7 @@ const BoardTheme = (() => {
   }
   function setDraft({ choice = "draft", id = "", name = "", properties, unsaved = false }) {
     draft = { choice: unsaved ? "draft" : choice, id, unsaved, properties: { ...properties }, baseName: name, baseJson: JSON.stringify(properties) };
-    nameInput.value = name; showTarget();
+    nameInput.value = name; selectPart(target.value);
     fillSelect(picker, [...PALETTES, ...library.map((r) => ["theme:" + r.id, r.theme.name]), ...(unsaved ? [["draft", "Unsaved theme"]] : [])]);
     picker.value = draft.choice;
     for (const [, { input }] of inputs) { input.setCustomValidity(""); input.removeAttribute("aria-invalid"); }
@@ -345,7 +429,6 @@ const BoardTheme = (() => {
   function buildInputs() {
     const groups = new Map();
     for (const [key, spec] of Object.entries(CONTROLS)) {
-      if (key.startsWith("style.")) continue;
       const id = `board-theme-${key}`;
       const input = spec.enum ? fillSelect(el("select", { id }), [["", "Default"], ...(spec.options || spec.enum.map((v) => [v, v[0].toUpperCase() + v.slice(1)]))])
         : el("input", spec.type === "integer" ? { id, type: "number", min: spec.minimum, max: spec.maximum, step: 1, placeholder: "Default" } : { id, type: "text", maxLength: spec.maxLength ?? 9, placeholder: "Default", spellcheck: false });
@@ -433,7 +516,7 @@ const BoardTheme = (() => {
     } catch (e) { showError(e.message); importBtn.focus(); }
     return true;
   }
-  const layer = () => (dialog.open && same() && draft.choice === (state.look?.palette || "editor") ? { el: dialog, close: () => dialog.close() } : null);
+  const layer = () => (dialog.open && !dialog.style.visibility && same() && draft.choice === (state.look?.palette || "editor") ? { el: dialog, close: () => dialog.close() } : null);
   const rev = () => themeRev;
   return { PALETTES, TOKENS, choices, kind, resolve, apply, openEditor, receive, validate, layer, drawnColors, rev };
 })();

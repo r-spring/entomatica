@@ -7,7 +7,7 @@
     return {
       down(e) {
         pressed = null;
-        if (e.button !== 0 || menuOpen() || e.target?.closest?.('dialog, .sel-action')) return;
+        if (e.button !== 0 || menuOpen() || e.target?.closest?.('dialog, .sel-action, .theme-pick')) return;
         const top = layers().find((layer) => layer.el);
         if (top && !top.el.contains(e.target)) pressed = { el: top.el, id: top.id, x: e.clientX, y: e.clientY };
       },

@@ -54,3 +54,65 @@ pageTest('header themes across layouts, launch choices and saved board parts', '
       [await page.evaluate((hex) => { const e = document.createElement('span'); e.style.color = hex; return e.style.color; }, color), logo]);
   }
 });
+
+pageTest('compact header, recipe disclosure and picking a part without triggering its action', 'command=0.31.2&palette=paper&horizon=1', async (page, { sent }) => {
+  const header = page.locator('.ea-bar');
+  assert.ok(await header.evaluate((n) => n.scrollWidth <= n.clientWidth && eaSettings.offsetTop < eaPalette.offsetTop + eaPalette.offsetHeight && n.getBoundingClientRect().bottom <= boardRoot.getBoundingClientRect().top + 1));
+  const task = page.locator('.cd-fleet .task-btn');
+  await task.click();
+  assert.equal(await page.locator('.cmp-recipes').evaluate((n) => n.open), false);
+  await page.evaluate(() => { providerBox.value = 'claude'; providerBox.dispatchEvent(new Event('change')); });
+  assert.deepEqual(await page.evaluate(() => [...placeBox.options].map((o) => o.textContent)), ['Panel', 'Terminal', 'VS Code terminal']);
+  assert.equal(await page.evaluate(() => getComputedStyle(placeBox).backgroundColor), 'rgb(250, 246, 236)');
+  await page.evaluate(() => closeComposer());
+  await page.selectOption('select[aria-label="Appearance"]', 'edit');
+  await page.click('.theme-editor .theme-fields > details > summary');
+  const pick = page.getByRole('button', { name: 'Pick on board' });
+  const choose = async (locator) => {
+    await pick.click();
+    const box = await locator.boundingBox();
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    return page.inputValue('#theme-target');
+  };
+  assert.equal(await choose(task), 'strip.newTask');
+  assert.equal(await page.evaluate(() => boardUi.compose), false);
+  const name = page.locator('.cd-dock-name').first();
+  assert.equal(await choose(name), 'element:span:cd-dock-name');
+  await page.fill('#theme-color', '#394812');
+  await page.fill('#board-theme-name', 'Studio');
+  await page.click('.theme-editor button[type=submit]');
+  await page.click('.theme-editor header button');
+  await page.waitForFunction(() => !previewParts && getComputedStyle(document.querySelector('.cd-dock-name')).color === 'rgb(57, 72, 18)');
+  assert.equal((await sent('look')).at(-1).look.themes.at(-1).theme.properties['style.element:span:cd-dock-name.color'], '#394812');
+  await page.selectOption('select[aria-label="Appearance"]', 'graphite');
+  assert.notEqual(await name.evaluate((node) => getComputedStyle(node).color), 'rgb(57, 72, 18)');
+}, { width: 360, height: 680 });
+
+pageTest('the editor covers the visual parts catalog and preserves high contrast', 'command=0.31.2&layout=control&theme=hc', async (page) => {
+  await page.selectOption('select[aria-label="Appearance"]', 'edit');
+  const coverage = await page.evaluate(() => {
+    const target = document.querySelector('#theme-target');
+    const ids = new Set([...target.options].map((o) => o.value));
+    const outside = new Set(['strip.pillMenu', 'card.drag', 'new.pasteFiles', 'new.mention', 'control.dockDrop', 'control.pods',
+      'bell.finished', 'bell.error', 'bell.other', 'bell.keep', 'motion.all']);
+    const visual = PART_LIST.parts.filter((p) => !outside.has(p.id) && !/^(keys|msg|vscode|layout)\./.test(p.id));
+    const missing = visual.filter((p) => !ids.has(p.id) && !document.getElementById('board-theme-' + (p.theme || 'part.' + p.id)));
+    const invalid = [...ids].filter((id) => {
+      target.value = id;
+      target.dispatchEvent(new Event('change'));
+      return document.querySelectorAll('.theme-editor .theme-grid #theme-color').length !== 1;
+    });
+    return { missing: missing.map((p) => p.id), invalid, targets: ids.size, catalog: visual.length };
+  });
+  assert.deepEqual(coverage.missing, []);
+  assert.deepEqual(coverage.invalid, []);
+  assert.ok(coverage.targets > 200 && coverage.catalog > 250);
+  const headerColor = () => page.locator('.ea-bar').evaluate((n) => getComputedStyle(n).backgroundColor);
+  const before = await headerColor();
+  await page.click('.theme-fields > details > summary');
+  await page.selectOption('#theme-target', 'header');
+  await page.fill('#theme-background', '#AABBCC');
+  await page.fill('#theme-font-size', '17');
+  await page.waitForFunction(() => getComputedStyle(eaBar).fontSize === '17px');
+  assert.equal(await headerColor(), before);
+});

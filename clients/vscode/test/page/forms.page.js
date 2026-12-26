@@ -208,6 +208,7 @@ pageTest('a copied draft and a recipe keep Goal, Swarm and the Orchestrator’s 
   await say(page, { type: 'peerDraft', requestId, fields: { prompt: 'Fix the nav', provider: 'antigravity', model: 'gemini-pro-orchestrator-neon', place: 'terminal', goalMode: true, swarmMode: true, agyOrchestrator: orchestrator } });
   assert.deepEqual(await chosen(), [true, true, orchestrator]);
   // Kept as a recipe, and used once the form is on another agent.
+  await page.locator('.cmp-recipes > summary').click();
   await page.getByRole('button', { name: '+ Save recipe' }).click();
   await page.getByLabel('New recipe name').fill('Mine');
   await page.getByLabel('New recipe name').press('Enter');

@@ -19,10 +19,10 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
 .ea-dialog input[type=search] { height: 28px; padding: 2px 6px; width: 100%; min-width: 0; }
 
 .entomatica {
-  #board { top: var(--ea-height); } &:has(.ea-bar[hidden]) #board { top: 0; }
+  #board { top: var(--header-height, var(--ea-height)); } &:has(.ea-bar[hidden]) #board { top: 0; }
   &[data-theme-selection] .vs .fc.on { color: var(--strong); border-color: var(--focus); }
   .ea-lanes-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
-  .ea-bar { display: flex; align-items: center; gap: 7px; padding: 0 10px; inset: 0 0 auto; height: var(--ea-height); background: var(--editor);
+  .ea-bar { display: flex; align-items: center; gap: 7px; padding: 0 10px; inset: 0 0 auto; min-height: var(--ea-height); flex-wrap: wrap; row-gap: 2px; padding-block: 3px; background: var(--editor);
     border-bottom: 1px solid var(--hair2); box-sizing: border-box; font-size: 13px; white-space: nowrap; overflow-x: auto; scrollbar-width: thin;
     > * { flex: none; } > strong { letter-spacing: -.25px; font-size: 15px; color: var(--strong); } .ea-counts { color: var(--muted); font-variant-numeric: tabular-nums; }
     .sp { flex: 1; } select { height: 28px; padding: 2px 6px; width: auto; max-width: 156px; text-overflow: ellipsis; } }
@@ -62,5 +62,22 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
 @media (min-width: 1150px) { .entomatica .vs[data-look=table] .tb th.c-act { width: 234px; } }
 @media (max-width: 870px) { .ea-bar .ea-counts { display: none; } }
 @media (max-width: 650px) {
-  .entomatica { .ea-bar { padding-inline: 5px; gap: 4px; > strong, .sp { display: none; } select { flex: 1 1 110px; min-width: 85px; max-width: 140px; } .b { padding-inline: 5px; } } .vs[data-look=lanes] .ctr span { font-size: 12px; } }
+  .entomatica { .ea-bar { padding-inline: 5px; gap: 4px; > strong, .sp { display: none; } select { flex: 1 1 94px; min-width: 85px; max-width: 140px; } .b { padding-inline: 5px; } } .vs[data-look=lanes] .ctr span { font-size: 12px; } }
+}
+
+@media (max-width: 520px) {
+  .entomatica .ea-bar {
+    justify-content: flex-end; column-gap: 2px;
+    > select { margin-right: auto; }
+    .cb-btn > span:not(.cb-badge) { display: none; }
+    .lh-pill button { padding-inline: 5px; }
+    .lh-open > span:first-child { display: none; }
+    .lh-open::before { content: "LH"; }
+    .b.b-ico, .cb-btn { width: 24px; justify-content: center; padding-inline: 2px; }
+    .cb-btn:has(.cb-badge:not([hidden])) { width: auto; }
+  }
+}
+
+@media (max-width: 345px) {
+  .entomatica .ea-bar:has(.lh-pill:not([hidden])) > .ws-emblem { display: none; }
 }

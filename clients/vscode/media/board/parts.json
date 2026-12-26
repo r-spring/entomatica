@@ -156,7 +156,9 @@
     { "id": "act.fromSelection", "name": "New card from selected text", "css": ".sel-action" },
 
     { "id": "new.prompt", "name": "Prompt", "always": true },
-    { "id": "new.agent", "name": "Agent, model and effort", "always": true },
+    { "id": "new.agent", "name": "Agent", "always": true },
+    { "id": "new.model", "name": "Model", "always": true },
+    { "id": "new.effort", "name": "Effort", "always": true },
     { "id": "new.orchestrator", "name": "Orchestrator’s Planner and Executor", "always": true },
     { "id": "new.permission", "name": "Permissions", "always": true },
     { "id": "new.place", "name": "Opens in", "always": true },

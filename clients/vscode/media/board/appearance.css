@@ -87,3 +87,26 @@ body {
 :is(.theme-status, .theme-error, .theme-contrast) { margin: 0; color: var(--muted); } .theme-error { grid-column: 1 / -1; color: var(--err); }
 @media (max-width: 1039px) { body[data-inbox-list] .vs[data-look="inbox"] .ib { grid-template-columns: 168px min(var(--inbox-list-w), 50%) minmax(0, 1fr); } }
 @media (max-width: 680px) { .vs.theme-editor { width: calc(100% - 16px); max-height: 58vh; } }
+
+/* The base input rules use editor colors. A full theme also owns native form controls. */
+body[data-board-theme]:not(.vscode-high-contrast, .vscode-high-contrast-light) {
+  .vs :is(input:not([type=checkbox], [type=radio], [type=range], [type=color]), textarea, select) {
+    color: var(--fg); caret-color: var(--fg); background-color: var(--input); border-color: var(--inb);
+    &::placeholder { color: var(--muted); opacity: 1; }
+    option, optgroup { color: var(--fg); background: var(--input); }
+  }
+  .vs .b.queue-task-btn {
+    color: var(--fg); border-color: var(--hair2); background: var(--card); box-shadow: none;
+    &:enabled:hover { background: var(--sec); border-color: var(--focus); }
+  }
+  .theme-editor .theme-picker .b { background: var(--card); color: var(--fg); border: 1px solid var(--hair2); }
+  .theme-editor .theme-picker .b:hover { background: var(--sec); }
+}
+
+.theme-pick {
+  position: fixed; inset: 0; z-index: 2147483647; cursor: crosshair;
+  > * { position: fixed; pointer-events: none; }
+  > span { outline: 2px solid var(--focus); outline-offset: 1px; background: color-mix(in srgb, var(--focus) 12%, transparent); }
+  > strong { top: 8px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 90%; padding: 5px 8px;
+    color: var(--fg); background: var(--raise); border: 1px solid var(--focus); border-radius: var(--r-ctl, 4px); }
+}

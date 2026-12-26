@@ -68,11 +68,10 @@ body {
     text-decoration: underline; text-underline-offset: 2px; &:hover { text-decoration-thickness: 2px; } }
   :where(.task-btn) { border-radius: 4px; }
   .task-btn.task-btn.task-btn {
-    --gold: #e3b341; display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: var(--btn-h); box-sizing: border-box;
-    padding: 2px 8px; border: 1px solid color-mix(in srgb, var(--gold) 50%, var(--btn)); color: var(--btn-fg); cursor: pointer;
-    background: linear-gradient(180deg, color-mix(in srgb, var(--btn) 80%, white 20%), var(--btn)); font: inherit; font-size: 13px; font-weight: 600; line-height: 18px; white-space: nowrap;
-    box-shadow: inset 0 1px 0 rgb(255 255 255 / .2), 0 0 0 0.5px rgb(227 179 65 / .45), 0 0 4px rgb(227 179 65 / .3);
-    &:enabled:hover { background: linear-gradient(180deg, color-mix(in srgb, var(--btn-hover) 75%, white 25%), var(--btn-hover)); }
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: var(--btn-h); box-sizing: border-box;
+    padding: 2px 8px; border: 1px solid var(--btn); color: var(--btn-fg); cursor: pointer;
+    background: var(--btn); font: inherit; font-size: 13px; font-weight: 600; line-height: 18px; white-space: nowrap;
+    &:enabled:hover { background: var(--btn-hover); }
   }
 
   :is(.s-needs, [data-status="needs-input"]) { --c: var(--needs); } :is(.s-review, [data-status="review"]) { --c: var(--review); }

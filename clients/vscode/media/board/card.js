@@ -912,7 +912,7 @@ function scheduleAlike() {
   alikeTimer = setTimeout(() => { alikeTimer = null; paintAlike(); }, 150);
 }
 
-const recipeBarSlot = el("div", { cls: "cmp-recipes", hidden: true });
+const recipeBarSlot = el("details", { cls: "cmp-recipes", hidden: true });
 const taskForm = el("section", { cls: "form cmp" }, subtaskOf, recipeBarSlot,
   el("div", { cls: "cmp-box" }, titleLabel, titleBox, alikeLine, el("label", { cls: "vh", htmlFor: "task-prompt", text: "Task prompt" }), promptBox,
     el("div", { cls: "cmp-tools" }, el("span", { cls: "muted", id: "ea-prompt-hint", text: "Ctrl+Enter adds and starts the task" }), el("div", { cls: "row prompt-row" }, promptDictate, attachButton)), startFrom, promptRow, promptNote, peerRow),

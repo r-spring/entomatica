@@ -218,7 +218,12 @@ function statusLineEl(line, _progress, { inRow = false, status = "" } = {}) {
 }
 const saidRepeats = (t, line) => !!t.said && (line.kind === "plain" || line.kind === "warn") && t.said.startsWith(line.text);
 const saidEl = (t, cls = "said") => (t.said ? el("p", { cls, text: t.said }) : null);
-const summaryLine = (m, inRow) => (saidRepeats(m.t, m.line) ? null : statusLineEl(m.line, null, { inRow, status: m.status }));
+function summaryLine(m, inRow) {
+  if (saidRepeats(m.t, m.line)) return null;
+  // Rows may omit the chip. Keep their status even when a full tile already shows it.
+  if (!inRow && m.chips.some((c) => c.dataset.part === "card.waitsFor" && c.textContent === m.line.text)) return null;
+  return statusLineEl(m.line, null, { inRow, status: m.status });
+}
 
 const TREE_TONE_COUNT = 6, TREE_MAX_DEPTH = 4;
 function treeGutter(tree) {

@@ -56,8 +56,9 @@ const Entomatica = (() => {
   }
   function tools(ui) {
     const run = (fn) => () => { d.close(); fn(); };
-    const entries = [["Customize", "filter", ui.customize], ["Settings", "gear", () => openSettings()], ["Accounts", "goal", () => toggleAccounts(true)],
-      ["Appearance", "layout", () => BoardTheme.openEditor(), "Customize board colors, fonts, density, and saved appearance themes."]];
+    const entries = [["Settings", "gear", () => openSettings()], ["Accounts", "goal", () => toggleAccounts(true)]];
+    if (!isShown(ui.widgets.customize)) entries.unshift(["Customize", "layout", ui.customize]);
+    if (!partOn("bar.theme")) entries.push(["Appearance", "layout", () => BoardTheme.openEditor()]);
     const d = dialogBox("ws-dialog ws-tools", "Workspace controls", [
       box("ws-tool-list", entries.map(([l, ic, fn, t]) => Object.assign(btn(l, run(fn), "", icon(ic)), t ? { title: t } : {}))),
       text("ws-kicker", "Keyboard shortcuts", "h3"),
@@ -102,7 +103,7 @@ const Entomatica = (() => {
     const create = newTaskBtn(); create.prepend(icon("plus")); create.classList.add("ws-create");
     const counts = box("ws-counts"), widgets = {
       brand: box("ws-brand", logo(), el("strong", { text: "Entomatica" })), search: searchBox, create, counts,
-      customize: Object.assign(btn("Customize", ui.customize, "ws-custom", icon("filter"), "ws-customize"), { ariaLabel: "Customize", title: "Customize colors, density, sort order, and panels for this workspace layout." }),
+      customize: Object.assign(btn("Customize", ui.customize, "ws-custom", icon("layout"), "ws-customize"), { ariaLabel: "Customize", title: "Customize colors, density, sort order, and panels for this workspace layout." }),
       tools: Object.assign(tool("Tools", icon("more"), ui.tools, "ws-tools"), { title: "Open workspace tools: Customize, Settings, Accounts, and keyboard shortcuts." }),
       history: box("ws-history", back, undo), utilities: box("ws-utilities", usageStrip), activity: box("ws-notices", noticeBox),
     };
