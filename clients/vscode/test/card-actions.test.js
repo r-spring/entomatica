@@ -129,6 +129,26 @@ test('a conflict that stopped Finish is shown until the radar, read after the st
   assert.deepEqual([stopped({ text: remote }), stopped({ text: checks })], [remote, checks], 'the radar knows nothing of the remote’s branch or of checks');
 });
 
+// One whose session was at work on the conflict, with Finish waiting for it, still offered to stop that
+// session or to send another (2026-12-26).
+test('while its own session resolves a conflict for Finish, a card offers no second fix of it', () => {
+  const offers = ({ armed, before }) => {
+    const button = (label) => ({ label }), kids = (node) => (node?.label ? [node.label] : (node?.kids || []).flat().flatMap(kids));
+    const context = vm.createContext({
+      state: { conflicts: { onto: 'main', at: 50, tasks: [{ id: 1, ahead: 2, behind: 1, conflicts_with_main: ['bar.js'] }] }, pendingFinishes: armed ? { 1: { onto: 'main', files: ['bar.js'] } } : {} },
+      detailOf: () => (before ? { finish: { ok: false, at: 100, text: 'main and entomatica/1 changed the same places: bar.js' } } : null),
+      el: (_tag, _props, ...kids) => ({ kids }), icon: () => null, mutedP: () => null, clock: () => '', send() {}, button, taskAction: (_t, label) => button(label), carryOnButton: (_t, label) => button(label),
+      finishing: () => true, handing: () => true, landed: () => false, changesOf: () => null, renderOwnSet: new Set(),
+    });
+    vm.runInContext(['let conflictsRef', 'const REMOTE_FINISH_RE', ...['conflictOf', 'conflictRadarView', 'conflictFixed', 'finishStopped', 'finishStopView'].map((name) => 'function ' + name)].map(block).join('\n'), context);
+    const t = { id: '1', n: 1, isolated: true, state: 'running', runs: 1, sessionId: 'session-7' };
+    return Array.from([...kids(context.finishStopView(t)), ...kids(context.conflictRadarView(t))]);
+  };
+  assert.deepEqual(offers({ before: true }), ['Resume to fix', 'Leave this for the task', 'Show output', 'Fix error…']);
+  assert.deepEqual(offers({ before: false }), ['Resolve conflicts']);
+  assert.deepEqual([offers({ armed: true, before: true }), offers({ armed: true, before: false })], [[], []]);
+});
+
 test('Resume is never dead: with no slot it queues, and Finish says what the board’s own settings make it do', () => {
   const full = page({ state: { occupied: 3 } });
   assert.match(full({ state: 'review' }).tip('Resume'), /^Put it back in Queued: all 3 slots are in use/);

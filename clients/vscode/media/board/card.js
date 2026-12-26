@@ -463,7 +463,8 @@ function conflictRadarView(t) {
   const onto = state.conflicts?.onto || "main", mainFiles = Array.isArray(cf.conflicts_with_main) ? cf.conflicts_with_main : [], peers = Array.isArray(cf.conflicts_with) ? cf.conflicts_with : [];
   if (!mainFiles.length && !peers.length) return null;
   const lines = [mainFiles.length && `Conflicts with ${onto}: ${mainFiles.join(", ")}`, peers.length && `May conflict with ${peers.map((p) => `#${p.id} (${(p.files || []).join(", ")})`).join("; ")}`].filter(Boolean);
-  const canResolve = mainFiles.length > 0 && t.state !== "done" && (!!t.sessionId || renderOwnSet.has(t.id));
+  // Not while its session resolves them already: this would stop that session and begin again.
+  const canResolve = mainFiles.length > 0 && !state.pendingFinishes?.[t.id] && t.state !== "done" && (!!t.sessionId || renderOwnSet.has(t.id));
   return el("div", { cls: "finish-stop" },
     el("p", { cls: mainFiles.length ? "ln err" : "ln warn" }, icon("alert"), el("span", { text: mainFiles.length ? `Merge conflict radar (${onto})` : "Pairwise conflict radar" })),
     mutedP(lines.join(" · ")),
@@ -476,9 +477,11 @@ function conflictFixed(t, text, at) {
   const row = conflictOf(t), radar = state.conflicts;
   return !!row && radar.at > at && row.ahead > 0 && row.behind === 0 && text.includes(`: ${radar.onto} and entomatica/${t.id} changed the same places`);
 }
-// What the last Finish said when it stopped. Null when nothing stopped, and once the conflict that did is
-// fixed: a card that still showed it would have a new conversation sent to fix what is fixed.
+// What the last Finish said when it stopped. Null when nothing stopped, while the task's own session resolves
+// the conflict that did and Finish waits for that, and once it is fixed: a card that still showed it would have
+// a new conversation sent to fix what is fixed, or is being fixed.
 function finishStopped(t) {
+  if (state.pendingFinishes?.[t.id]) return null;
   const fact = detailOf(t)?.finish, log = state.finishLogs?.[t.id], kept = fact?.ok === false && typeof fact.text === "string" ? fact.text.trim() : "";
   const seen = log?.ok === false ? [log.error, log.text].map((s) => (typeof s === "string" ? s.trim() : "")).find(Boolean) || "" : "";
   const text = kept || seen, at = (kept && fact.at) || (seen && log.at) || 0;
