@@ -76,6 +76,13 @@ const turnEnded = (t) => columnOf(t) === "review" || columnOf(t) === "needs-inpu
 
 const AGENT_PROVIDERS = [["claude", "Claude"], ["codex", "Codex"], ["grok", "Grok"], ["antigravity", "Antigravity"]];
 const PROVIDER_NAMES = Object.fromEntries(AGENT_PROVIDERS);
+const signInValue = (provider, account = "") => (!provider ? "" : account ? `${provider}:${account}` : provider);
+const parseSignInValue = (value) => {
+  const s = typeof value === "string" ? value : "";
+  if (!s) return { provider: "", account: "" };
+  const i = s.indexOf(":");
+  return i < 0 ? { provider: s, account: "" } : { provider: s.slice(0, i), account: s.slice(i + 1) };
+};
 const providerLabel = (t) => PROVIDER_NAMES[t.provider] || "Terminal";
 const providerKey = (t) => (PROVIDER_NAMES[t.provider] ? t.provider : "none");
 const sessionShort = (t) => (t.sessionId || "").replace(/[^a-z0-9]/gi, "").slice(-6).toUpperCase();
@@ -496,62 +503,103 @@ function createAgentFields(opts = {}) {
   }
 
   const inc = { model: true, effort: true, permission: true, place: true, account: true, ...(opts.include || {}) };
-  const provider = choose("Agent", providers, opts.providerTip || "Choose which AI agent runs this task.");
-  provider.value = init.provider && providers.some(([v]) => v === init.provider) ? init.provider : (providers[0]?.[0] ?? "");
+  const provider = choose(inc.account ? "Agent and account" : "Agent", providers, opts.providerTip || "Choose which AI agent and signed-in account run this task.");
+  const initProvider = init.provider && providers.some(([v]) => v === init.provider) ? init.provider : (providers[0]?.[0] ?? "");
+  const initAccount = initProvider && inc.account && typeof init.account === "string" ? init.account : "";
+  const providerOf = () => parseSignInValue(provider.value).provider;
+  const accountOf = () => (inc.account ? parseSignInValue(provider.value).account : "");
+  const setChoice = (p, a = "") => {
+    const cleanP = p && providers.some(([v]) => v === p) ? p : (providers.some(([v]) => v === "") ? "" : (providers[0]?.[0] ?? ""));
+    const want = inc.account ? signInValue(cleanP, cleanP ? a : "") : cleanP;
+    if ([...provider.options].some((o) => o.value === want)) provider.value = want;
+    else if ([...provider.options].some((o) => o.value === cleanP)) provider.value = cleanP;
+    else provider.value = provider.options[0]?.value ?? "";
+  };
+  const [accountRoom, accountNote] = inc.account && opts.accountHints !== false && typeof signInHintEls === "function" ? signInHintEls() : [null, null];
+  const agentField = field(opts.providerLabel ?? "Agent", provider, accountRoom, accountNote);
+  const fillProviderChoices = (keepP = initProvider, keepA = initAccount) => {
+    if (!inc.account) return;
+    if (typeof fillAgentSignInSelect === "function") {
+      fillAgentSignInSelect(provider, providers, { keepProvider: keepP || keep.provider || "", keepAccount: keepA || keep.account || "" });
+    } else {
+      const nodes = [];
+      for (const [p, label] of providers) {
+        if (!p) { nodes.push(el("option", { value: "", textContent: label })); continue; }
+        const extras = (state.accounts || []).filter((a) => a.provider === p).map((a) => [signInValue(p, a.name), `${label} · ${a.name}`]);
+        const items = [[p, `${label} · This computer’s sign-in`], ...extras];
+        if (keepA && p === keepP && !items.some(([v]) => v === signInValue(p, keepA))) items.push([signInValue(p, keepA), `${label} · ${keepA}`]);
+        nodes.push(el("optgroup", { label }, optList(items)));
+      }
+      provider.replaceChildren(...nodes);
+    }
+  };
+  fillProviderChoices(initProvider, initAccount);
+  setChoice(initProvider, initAccount);
   const model = inc.model ? el("input", { type: "text", cls: "cmp-model", placeholder: opts.modelPlaceholder || "Model ID", ariaLabel: "Model", title: opts.modelTip || "Type a model ID the agent understands.", value: init.model || "", attr: opts.datalistId ? { list: opts.datalistId } : undefined }) : null;
   const modelList = opts.datalistId ? el("datalist", { id: opts.datalistId }) : null;
-  const effort = inc.effort ? choose("Effort", Object.entries(EFFORT_NAMES), opts.effortTip || "How hard the model thinks before answering.") : null;
+  const effort = inc.effort ? choose("Effort", [...(opts.unset?.effort ? [["", ""]] : []), ...Object.entries(EFFORT_NAMES)], opts.effortTip || "How hard the model thinks before answering.") : null;
   if (effort && init.effort && typeof setSelect === "function") setSelect(effort, init.effort);
-  const permission = inc.permission ? choose("Permissions", typeof ANY_PERMISSIONS !== "undefined" ? ANY_PERMISSIONS : [], opts.permissionTip || "What the agent may do without asking, in that agent’s own words.") : null;
+  const permission = inc.permission ? choose("Permissions", [...(opts.unset?.permission ? [["", ""]] : []), ...(typeof ANY_PERMISSIONS !== "undefined" ? ANY_PERMISSIONS : [])], opts.permissionTip || "What the agent may do without asking, in that agent’s own words.") : null;
   if (permission && init.permission && typeof setSelect === "function") setSelect(permission, init.permission);
   const place = inc.place ? choose("Opens in", [["terminal", "This terminal"]], opts.placeTip || "Where the session opens.") : null;
-  const account = inc.account ? choose("Account", [["", "This computer’s sign-in"]], opts.accountTip || "Choose which logged-in account runs this task.") : null;
-  const [accountRoom, accountNote] = inc.account && opts.accountHints !== false && typeof signInHintEls === "function" ? signInHintEls() : [null, null];
-  const accountField = account ? field(opts.accountLabel ?? "Account", account, accountRoom, accountNote) : null;
-  const menu = model && effort && typeof modelMenu === "function" ? modelMenu(() => provider.value, model, effort, keep.effort || "", { keepFor: keep.provider || "", shown: opts.shown, ownDefault: opts.ownDefault, unset: opts.unset }) : null;
-  const allowed = permission && typeof permissionMenu === "function" ? permissionMenu(() => provider.value, () => (place ? place.value : "terminal"), permission, { keep: keep.permission || "", keepFor: keep.provider || "", unset: !!opts.unset?.permission }) : null;
+  const menu = model && effort && typeof modelMenu === "function" ? modelMenu(providerOf, model, effort, keep.effort || "", { keepFor: keep.provider || "", shown: opts.shown, ownDefault: opts.ownDefault, unset: opts.unset }) : null;
+  const allowed = permission && typeof permissionMenu === "function" ? permissionMenu(providerOf, () => (place ? place.value : "terminal"), permission, { keep: keep.permission || "", keepFor: keep.provider || "", unset: !!opts.unset?.permission }) : null;
   if (menu) liveSet?.add(menu);
   if (allowed) liveSet?.add(allowed);
 
-  const inCodexPanel = () => !!place && provider.value === "codex" && place.value === "panel" && typeof codexPanels === "function" && codexPanels();
+  const inCodexPanel = () => !!place && providerOf() === "codex" && place.value === "panel" && typeof codexPanels === "function" && codexPanels();
   const hideInCodex = opts.hideAccountInCodexPanel !== false;
-  const syncPlaceVis = () => { if (accountField && hideInCodex) accountField.hidden = inCodexPanel(); };
+  const syncPlaceVis = () => {
+    if (inc.account && hideInCodex && inCodexPanel() && accountOf()) setChoice("codex", "");
+  };
   const fillPlaces = () => {
     if (!place) return;
-    const was = place.value || init.place || "terminal";
-    const panels = typeof panelPlaces === "function" ? panelPlaces(provider.value).map(([v, l]) => [v, opts.placeLabelPrefix ? l : l.replace(/^Opens in /, "").replace(/^./, (c) => c.toUpperCase())]) : [];
-    if (!panels.length && keep.place === "panel" && provider.value === keep.provider && typeof panelName === "function") panels.push(["panel", panelName({ provider: keep.provider })]);
+    const p = providerOf(), was = place.value || init.place || "terminal";
+    const panels = typeof panelPlaces === "function" ? panelPlaces(p).map(([v, l]) => [v, opts.placeLabelPrefix ? l : l.replace(/^Opens in /, "").replace(/^./, (c) => c.toUpperCase())]) : [];
+    if (!panels.length && keep.place === "panel" && p === keep.provider && typeof panelName === "function") panels.push(["panel", panelName({ provider: keep.provider })]);
     fillSelect(place, [["terminal", "This terminal"], ["held", "A terminal that keeps running"], ...panels]);
     place.value = [...place.options].some((o) => o.value === was) ? was : "terminal";
   };
   const fillAccounts = (refill = true) => {
-    if (!account) return;
-    if (typeof usageOn === "function" && usageOn()) {
-      if (refill) { const was = account.value; fillSelect(account, PROVIDER_NAMES[provider.value] ? signInChoices(provider.value) : [["", "This computer’s sign-in"]]); account.value = [...account.options].some((o) => o.value === was) ? was : ""; }
-      if (accountRoom && accountNote && typeof paintSignInHints === "function") paintSignInHints(provider.value, account.value, accountRoom, accountNote);
-    } else if (refill) {
-      const was = account.value;
-      fillSelect(account, [["", "This computer’s sign-in"], ...(state.accounts || []).filter((a) => !provider.value || a.provider === provider.value).map((a) => [a.name, provider.value ? a.name : `${a.name} · ${PROVIDER_NAMES[a.provider] || a.provider}`])]);
-      account.value = [...account.options].some((o) => o.value === was) ? was : "";
+    const p = providerOf(), a = accountOf();
+    if (inc.account && refill) {
+      fillProviderChoices(p, a);
+      setChoice(p, a);
     }
+    const curP = providerOf(), curA = accountOf();
+    if (curP) agentField.dataset.provider = curP; else delete agentField.dataset.provider;
+    if (inc.account && accountRoom && accountNote && typeof paintSignInHints === "function") paintSignInHints(curP, curA, accountRoom, accountNote);
   };
-  const sync = () => { menu?.sync(); allowed?.sync(); fillPlaces(); fillAccounts(true); syncPlaceVis(); };
+  const sync = () => { menu?.sync(); allowed?.sync(); fillPlaces(); syncPlaceVis(); fillAccounts(true); };
   const agentPicked = (own = {}) => {
+    const p = providerOf(), chosenAccount = own.account != null ? own.account : accountOf();
     menu?.agentPicked(own);
     if (permission && typeof setSelect === "function") setSelect(permission, own.permission);
     fillAccounts(true);
-    if (account && own.account != null && [...account.options].some((o) => o.value === own.account)) account.value = own.account;
-    fillAccounts(false); fillPlaces();
+    if (inc.account) setChoice(p, chosenAccount);
+    fillPlaces();
     if (place && own.place && [...place.options].some((o) => o.value === own.place)) place.value = own.place;
-    syncPlaceVis(); allowed?.agentPicked();
+    if (hideInCodex && p === "codex" && accountOf() && place?.value === "panel") place.value = "terminal";
+    syncPlaceVis(); fillAccounts(false); allowed?.agentPicked();
   };
   if (init.place && place) { fillPlaces(); if ([...place.options].some((o) => o.value === init.place)) place.value = init.place; }
-  if (init.account && account) { fillAccounts(true); if ([...account.options].some((o) => o.value === init.account)) account.value = init.account; }
   sync();
   if (opts.autoWire !== false) {
-    provider.addEventListener("change", () => { if (opts.onProviderChange) opts.onProviderChange(provider.value); else agentPicked({}); opts.onChange?.("provider", provider.value); });
-    place?.addEventListener("change", () => { syncPlaceVis(); allowed?.sync(); opts.onChange?.("place", place.value); });
-    account?.addEventListener("change", () => { fillAccounts(false); opts.onChange?.("account", account.value); });
+    let lastP = providerOf();
+    provider.addEventListener("change", () => {
+      const p = providerOf(), a = accountOf();
+      if (p !== lastP) {
+        lastP = p;
+        if (opts.onProviderChange) opts.onProviderChange(p);
+        else agentPicked({ account: a });
+      } else {
+        if (hideInCodex && p === "codex" && a && place?.value === "panel") { place.value = "terminal"; allowed?.sync(); }
+        fillAccounts(false);
+      }
+      opts.onChange?.("provider", p);
+      if (inc.account) opts.onChange?.("account", accountOf());
+    });
+    place?.addEventListener("change", () => { syncPlaceVis(); fillAccounts(false); allowed?.sync(); opts.onChange?.("place", place.value); });
     model?.addEventListener("input", () => opts.onChange?.("model", model.value));
     effort?.addEventListener("change", () => opts.onChange?.("effort", effort.value));
     permission?.addEventListener("change", () => opts.onChange?.("permission", permission.value));
@@ -559,29 +607,32 @@ function createAgentFields(opts = {}) {
   const dispose = () => { if (disposed) return; disposed = true; if (menu) liveSet?.delete(menu); if (allowed) liveSet?.delete(allowed); };
   opts.dialog?.addEventListener("close", dispose, { once: true });
   const fields = [
-    field("Agent", provider),
+    agentField,
     model ? field("Model", menu?.pick, model, modelList) : null,
     effort ? field("Effort", effort) : null,
     permission ? field("Permissions", permission, allowed?.note) : null,
     place ? field("Opens in", place) : null,
-    accountField,
   ].filter(Boolean);
   return {
-    provider, model, modelPick: menu?.pick || null, modelLine: menu?.line || null, modelList,
-    effort, permission, permissionNote: allowed?.note || null, place, account, accountRoom, accountNote, accountField,
+    provider, providerOf, accountOf, setChoice, agentField,
+    model, modelPick: menu?.pick || null, modelLine: menu?.line || null, modelList,
+    effort, permission, permissionNote: allowed?.note || null, place, account: null, accountRoom, accountNote, accountField: agentField,
     menu, allowed, fields, sync, agentPicked, fillPlaces, fillAccounts, inCodexPanel, dispose,
-    values: () => ({
-      provider: provider.value, model: model ? model.value.trim() : "", effort: effort && !effort.disabled ? effort.value : "",
-      permission: permission ? permission.value : "", place: place ? place.value : "",
-      account: account && !(hideInCodex && inCodexPanel()) ? account.value : "",
-    }),
+    values: () => {
+      const p = providerOf(), a = accountOf();
+      return {
+        provider: p, model: model ? model.value.trim() : "", effort: effort && !effort.disabled ? effort.value : "",
+        permission: permission ? permission.value : "", place: place ? place.value : "",
+        account: inc.account && p && !(hideInCodex && inCodexPanel()) ? a : "",
+      };
+    },
     setValues: (v = {}) => {
-      if (v.provider != null) provider.value = v.provider;
+      const p = v.provider != null ? v.provider : providerOf(), a = v.account != null ? v.account : accountOf();
+      fillProviderChoices(p, a); setChoice(p, a);
       if (model && v.model != null) model.value = v.model;
       if (effort && v.effort != null && typeof setSelect === "function") setSelect(effort, v.effort);
       if (permission && v.permission != null && typeof setSelect === "function") setSelect(permission, v.permission);
       fillPlaces(); if (place && v.place != null && [...place.options].some((o) => o.value === v.place)) place.value = v.place;
-      fillAccounts(true); if (account && v.account != null && [...account.options].some((o) => o.value === v.account)) account.value = v.account;
       sync();
     },
   };
@@ -589,7 +640,7 @@ function createAgentFields(opts = {}) {
 
 globalThis.EntomaticaUi = {
   ICON_MARKUP, ICONS, ICON_NS, icon, STATUS_ORDER, STATUS_INFO, STATUS_TIPS, statusIcon, statusPill, columnOf, turnEnded,
-  AGENT_PROVIDERS, PROVIDER_NAMES, providerLabel, providerKey, sessionShort, EFFORT_NAMES, modelName, agentModel, agentLegend, agentTag,
+  AGENT_PROVIDERS, PROVIDER_NAMES, signInValue, parseSignInValue, providerLabel, providerKey, sessionShort, EFFORT_NAMES, modelName, agentModel, agentLegend, agentTag,
   chipEl, keepChip, capChips, titledChips, countBadge, uiScale, shortAge, ageText, ageSpan, paintAges,
   dress, iconButton, actionRow, stopInRow, leadButton, newTaskBtn, emptyState, groupHead, filterChips, syncFilterChips,
   summaryRoot, summaryTitle, liveAgo, paintLive, statusLineEl, saidRepeats, saidEl, summaryLine,
@@ -598,5 +649,5 @@ globalThis.EntomaticaUi = {
   dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields,
 };
 if (typeof EntomaticaCore === "object" && EntomaticaCore) {
-  Object.assign(EntomaticaCore, { icon, iconButton, dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields });
+  Object.assign(EntomaticaCore, { icon, iconButton, dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields, signInValue, parseSignInValue });
 }

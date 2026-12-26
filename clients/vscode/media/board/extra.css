@@ -47,7 +47,6 @@ body { margin: 0; padding: 0; display: flex; flex-direction: column; min-height:
   .cmp-box { .cmp-title { margin: 0; border: 0; border-bottom: 1px solid var(--hair); border-radius: 0; background: transparent; font-weight: 600; padding: 7px 9px; &:focus-visible { outline: none; border-bottom-color: var(--focus); } }
     .cmp-alike { flex: 1 1 100%; padding: 3px 9px; border-bottom: 1px solid var(--hair); font-size: 11px; line-height: 1.35; color: var(--muted); p { margin: 0; overflow-wrap: anywhere; } } }
   .fld { :is(.cmp-model, > input[type="text"]) { min-height: 26px; padding: 2px 6px; font-size: 13px; } > select + .cmp-model:not([hidden]) { margin-top: 3px; } }
-  .cmp .ea-label { display: block; font-size: 12px; color: var(--muted); }
   &[data-look="blank"] { display: flex; }
   .blank { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px 16px;
     .empty { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 420px; text-align: center; }

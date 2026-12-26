@@ -210,14 +210,14 @@ test('Add task starts immediately by default and light-orange Queue task queues 
   const announced = [];
   const ctx = vm.createContext({
     BoardStart,
+    parseSignInValue: (v) => { const s = String(v || ''); const i = s.indexOf(':'); return !s ? { provider: '', account: '' } : i < 0 ? { provider: s, account: '' } : { provider: s.slice(0, i), account: s.slice(i + 1) }; },
     promptBox: { value: '', focus() {} },
     titleBox: { value: '' },
-    providerBox: { value: 'claude' },
+    providerBox: { value: 'claude:work' },
     modelBox: { value: 'opus' },
     effortBox: { value: 'high' },
     permissionBox: { value: '' },
     placeBox: { value: 'panel' },
-    accountBox: { value: '' },
     worktreeBox: { checked: true },
     ultracodeSet: () => 'on',
     goalBox: { hidden: true, checked: false },
@@ -248,6 +248,8 @@ test('Add task starts immediately by default and light-orange Queue task queues 
   submitTask(true);
   assert.equal(sent.at(-1).type, 'add');
   assert.equal(sent.at(-1).payload.start, true);
+  assert.equal(sent.at(-1).payload.provider, 'claude');
+  assert.equal(sent.at(-1).payload.account, 'work');
   assert.equal(sent.at(-1).payload.ultracode, 'on');
   assert.equal(announced.at(-1), 'Added Run this now');
 
@@ -502,9 +504,9 @@ test('Model picker always stays a dropdown with fallback Claude choices and Refr
   const cardSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'card.js'), 'utf8');
   assert.doesNotThrow(() => new vm.Script(cardSrc, { filename: 'card.js' }));
 
-  // Open panel on Claude tickets.
+  // Open panel on Claude tickets, and provider/account change uses startOn on provider switch.
   assert.match(cardSrc, /if \(t\.provider === "claude" && t\.place === "panel"\) main\.push\(taskAction\(t, "Open panel", "start"/);
-  assert.match(cardSrc, /providerBox\.addEventListener\("change", \(\) => startOn\(providerBox\.value\)\);/);
+  assert.match(cardSrc, /startOn\(provider, start, \{ pickFree: false \}\)/);
 
   // Exercise modelMenu directly in a lightweight DOM stub.
   const menuBlock = cardSrc.match(/^const OTHER_MODEL =[\s\S]*?^function modelMenu[\s\S]*?^\}/m);

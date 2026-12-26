@@ -73,7 +73,7 @@ let defaultsFor = "", defaultsFields = null;
 
 function agentDefaultControls() {
   defaultsFields?.dispose();
-  if (!PROVIDER_NAMES[defaultsFor]) defaultsFor = PROVIDER_NAMES[providerBox.value] ? providerBox.value : AGENT_PROVIDERS[0][0];
+  if (!PROVIDER_NAMES[defaultsFor]) defaultsFor = PROVIDER_NAMES[composerProvider()] ? composerProvider() : AGENT_PROVIDERS[0][0];
   defaultsFields = createAgentFields({
     lastUsed: true, dialog: eaDialog, initial: { provider: defaultsFor },
     getSet: (p) => BoardStart.setFor(boardPref("defaults", null), p), onProviderChange: (p) => { defaultsFor = p; },

@@ -17,12 +17,11 @@ attrs(refineArrow, { "aria-label": "Choose who refines the draft", "aria-expande
 
 refineFields = createAgentFields({
   providers: REFINERS, include: { permission: false, place: false }, datalistId: "refine-models", autoWire: false,
-  shown: () => !!refineWith && !refineWith.hidden, ownDefault: () => REFINE_OWN[refineFields?.provider?.value || "claude"],
-  providerTip: "Which agent refines the draft.", modelTip: "Type a model name, or leave blank for its most capable one.",
+  shown: () => !!refineWith && !refineWith.hidden, ownDefault: () => REFINE_OWN[refineFields?.providerOf?.() || "claude"],
+  providerTip: "Which agent and signed-in account refine the draft. That account’s allowance is used.", modelTip: "Type a model name, or leave blank for its most capable one.",
   effortTip: "How hard the model thinks about the draft. Higher effort takes longer and uses more of the allowance.",
-  accountTip: "Which signed-in account refines the draft. Its allowance is used.",
 });
-const { provider: refineProvider, model: refineModel, modelList: refineModelList, modelPick: refinePick, effort: refineEffort, account: refineAccount, menu: refineMenu } = refineFields;
+const { provider: refineProvider, model: refineModel, modelList: refineModelList, modelPick: refinePick, effort: refineEffort, menu: refineMenu } = refineFields;
 refinePick.title = "Which model refines the draft.";
 refineWith = el("div", { id: "refine-with", cls: "refine-with", role: "group", ariaLabel: "Who refines the draft", hidden: true }, el("div", { cls: "cmp-grid" }, refineFields.fields), refineFields.modelLine);
 const refineWho = el("span", { cls: "muted" }), refineOut = el("div", { cls: "refine-out", hidden: true });
@@ -33,14 +32,16 @@ function refineChoice() {
   if (!kept || !REFINERS.some(([p]) => p === kept.provider)) return { provider: "claude", account: "", model: "", effort: "" };
   return { provider: kept.provider, account: (state.accounts || []).some((a) => a.provider === kept.provider && a.name === kept.account) ? kept.account : "", model: ok(kept.model, /^(?!-)\S{1,200}$/), effort: ok(kept.effort, /^[a-z0-9_-]{1,20}$/i) };
 }
+let lastRefineProvider = "claude";
 function paintRefineWith() {
-  const c = refineChoice(), own = REFINE_OWN[c.provider], names = (state.accounts || []).filter((a) => a.provider === c.provider).map((a) => a.name);
+  const c = refineChoice(), own = REFINE_OWN[c.provider], names = (state.accounts || []).filter((a) => REFINERS.some(([p]) => p === a.provider)).map((a) => `${a.provider}:${a.name}`);
   const sig = JSON.stringify([c, names, modelsRev, usageOn() ? [state.usage, state.limits, state.look?.meters, Math.floor(Date.now() / 60_000)] : null]);
   if (sig === refineWithSig) return;
-  refineWithSig = sig; refineFilling = true; refineProvider.value = c.provider;
+  refineWithSig = sig; refineFilling = true;
+  refineFields.fillAccounts(true); refineFields.setChoice(c.provider, c.account); lastRefineProvider = c.provider;
   if (document.activeElement !== refineModel) refineModel.value = c.model;
   refineModel.placeholder = own.label; replaceKids(refineModelList, MODEL_HINTS[c.provider].map((value) => el("option", { value })));
-  setSelect(refineEffort, c.effort); refineMenu.sync(); refineFields.fillAccounts(true); refineAccount.value = c.account; refineFields.fillAccounts(false);
+  setSelect(refineEffort, c.effort); refineMenu.sync(); refineFields.fillAccounts(false);
   refineFilling = false;
   const who = [PROVIDER_NAMES[c.provider], c.model ? modelName(c) : own.model, c.effort ? effortName(c.provider, c.effort) : own.effort, choiceLabel(c.account)].join(" · ");
   setText(refineWho, who);
@@ -48,12 +49,17 @@ function paintRefineWith() {
 }
 function keepRefineWith() {
   if (refineFilling) return;
-  const next = { provider: refineProvider.value, account: refineAccount.value, model: refineModel.value.trim(), effort: refineEffort.value };
+  const { provider, account } = parseSignInValue(refineProvider.value);
+  const next = { provider, account, model: refineModel.value.trim(), effort: refineEffort.value };
   if (JSON.stringify(next) !== JSON.stringify(refineChoice())) saveBoardPref("refine-with", next);
   refineWithSig = ""; paintRefineWith();
 }
-refineProvider.addEventListener("change", () => { refineModel.value = refineEffort.value = refineAccount.value = ""; keepRefineWith(); });
-for (const box of [refinePick, refineModel, refineEffort, refineAccount]) box.addEventListener("change", keepRefineWith);
+refineProvider.addEventListener("change", () => {
+  const p = refineFields.providerOf();
+  if (p !== lastRefineProvider) { lastRefineProvider = p; refineModel.value = refineEffort.value = ""; }
+  keepRefineWith();
+});
+for (const box of [refinePick, refineModel, refineEffort]) box.addEventListener("change", keepRefineWith);
 const openRefineWith = (open) => { refineWith.hidden = !open; setAttr(refineArrow, "aria-expanded", String(open)); refineMenu.sync(); };
 document.addEventListener("pointerdown", (e) => { if (!refineWith.hidden && !refineWith.contains(e.target) && !refineArrow.contains(e.target)) openRefineWith(false); }, true);
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !refineWith.hidden) { e.preventDefault(); e.stopPropagation(); openRefineWith(false); refineArrow.focus(); } }, true);

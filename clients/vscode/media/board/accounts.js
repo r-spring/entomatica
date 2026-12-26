@@ -90,6 +90,34 @@ function signInChoices(provider, now = Date.now()) {
   for (const a of state.accounts || []) if (a.provider === provider) { const r = signInRow(provider, a.name); add(a.name, `${a.name}${r?.email && r.email !== a.name ? ` · ${r.email}` : ""}`, r); }
   return [...free, ...limited];
 }
+function agentSignInChoices(provider, label = PROVIDER_NAMES[provider] || provider, now = Date.now(), keepAccount = "") {
+  const reading = usageOn(), free = [], limited = [];
+  const add = (n, who, r) => {
+    const suffix = reading ? (signInMark(r, now) || signInLeft(r, now)) : "";
+    const item = [signInValue(provider, n), `${label} · ${who}${suffix}`];
+    (reading && signInLimit(r, now) ? limited : free).push(item);
+  };
+  const own = reading ? signInRow(provider, "") : null;
+  add("", own?.email || "This computer’s sign-in", own);
+  const seen = new Set([""]);
+  for (const a of state.accounts || []) {
+    if (a.provider !== provider || seen.has(a.name)) continue;
+    seen.add(a.name);
+    const r = reading ? signInRow(provider, a.name) : null;
+    add(a.name, `${a.name}${r?.email && r.email !== a.name ? ` · ${r.email}` : ""}`, r);
+  }
+  if (keepAccount && !seen.has(keepAccount)) free.push([signInValue(provider, keepAccount), `${label} · ${keepAccount}`]);
+  return [...free, ...limited];
+}
+function fillAgentSignInSelect(box, providers, { keepProvider = "", keepAccount = "", now = Date.now() } = {}) {
+  const nodes = [];
+  for (const [p, label] of providers) {
+    if (!p) { nodes.push(el("option", { value: "", textContent: label })); continue; }
+    nodes.push(el("optgroup", { label }, optList(agentSignInChoices(p, label, now, p === keepProvider ? keepAccount : ""))));
+  }
+  box.replaceChildren(...nodes);
+  return box;
+}
 const choiceLabel = (n) => n || "This computer’s sign-in";
 const freeSignIn = (p, now = Date.now()) => provAccountNames(p).find((n) => { const r = signInRow(p, n); return !r || (!signInLimit(r, now) && r.signed_in !== false && !r.missing); });
 function signInHeadroom(provider, name, now = Date.now()) {

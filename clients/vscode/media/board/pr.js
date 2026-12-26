@@ -131,8 +131,33 @@ function buildPrAssignControls(initial, { onChange } = {}) {
   const mode = choose("Action", PR_TACKLE_MODES, "Work on PR fixes feedback and failing checks; Review PR performs a read-only review.");
   mode.value = cfg.mode;
   const providerList = typeof AGENT_PROVIDERS !== "undefined" ? AGENT_PROVIDERS : [["claude", "Claude"], ["codex", "Codex"], ["grok", "Grok"], ["antigravity", "Antigravity"]];
-  const provider = choose("Agent", providerList, "Choose which AI provider tackles the pull request. Its available models, efforts, and permissions load automatically.");
-  provider.value = cfg.provider;
+  const parseChoice = (v) => (typeof parseSignInValue === "function" ? parseSignInValue(v) : { provider: v || "", account: "" });
+  const joinChoice = (p, a = "") => (typeof signInValue === "function" ? signInValue(p, a) : p);
+  const provider = choose("Agent and account", providerList, "Choose which AI provider and signed-in account tackle the pull request. Its available models, efforts, and permissions load automatically.");
+  const providerOf = () => parseChoice(provider.value).provider;
+  const accountOf = () => parseChoice(provider.value).account;
+  const setChoice = (p, a = "") => {
+    const want = joinChoice(p, a);
+    if ([...provider.options].some((o) => o.value === want)) provider.value = want;
+    else if ([...provider.options].some((o) => o.value === p)) provider.value = p;
+    else provider.value = provider.options[0]?.value ?? "";
+  };
+  const [accountRoom, accountNote] = typeof signInHintEls === "function" ? signInHintEls() : [el("span", { hidden: true }), el("span", { hidden: true })];
+  const agentField = field("Agent", provider, accountRoom, accountNote);
+  const paintAccount = (fill, keepP = cfg.provider, keepA = cfg.account) => {
+    if (fill && typeof fillAgentSignInSelect === "function") {
+      const cur = provider.options.length ? parseChoice(provider.value) : { provider: keepP, account: keepA };
+      fillAgentSignInSelect(provider, providerList, { keepProvider: cur.provider || keepP, keepAccount: cur.account || keepA });
+      setChoice(cur.provider || keepP, cur.account || keepA);
+    }
+    const p = providerOf(), a = accountOf();
+    if (p) agentField.dataset.provider = p; else delete agentField.dataset.provider;
+    if (typeof usageOn === "function" && usageOn() && typeof paintSignInHints === "function") paintSignInHints(p, a, accountRoom, accountNote);
+  };
+  paintAccount(true, cfg.provider, cfg.account);
+  setChoice(cfg.provider, cfg.account);
+  paintAccount(false);
+
   const model = el("input", { type: "text", value: cfg.model, placeholder: "Model ID", title: "Type a custom model ID." });
   const effortItems = typeof EFFORT_NAMES === "object" ? Object.entries(EFFORT_NAMES) : [["low", "Low"], ["medium", "Medium"], ["high", "High"]];
   const effort = choose("Effort", effortItems, "How hard the model thinks before answering.");
@@ -143,39 +168,24 @@ function buildPrAssignControls(initial, { onChange } = {}) {
   const place = choose("Opens in", [["terminal", "This terminal"]], "Where the task’s session opens: This terminal, a held terminal, or the agent’s IDE panel.");
   const placeChoices = () => {
     const was = place.value || cfg.place;
-    const panels = typeof panelPlaces === "function" ? panelPlaces(provider.value).map(([v, label]) => [v, label.replace(/^Opens in /, "").replace(/^./, (c) => c.toUpperCase())]) : [];
+    const panels = typeof panelPlaces === "function" ? panelPlaces(providerOf()).map(([v, label]) => [v, label.replace(/^Opens in /, "").replace(/^./, (c) => c.toUpperCase())]) : [];
     fillSelect(place, [["terminal", "This terminal"], ["held", "A terminal that keeps running"], ...panels]);
     place.value = [...place.options].some((o) => o.value === was) ? was : (panels[0]?.[0] || "terminal");
   };
   placeChoices();
   if ([...place.options].some((o) => o.value === cfg.place)) place.value = cfg.place;
 
-  const account = choose("Account", [["", "This computer’s sign-in"], ...((state.accounts || []).map((a) => [a.name, `${a.name} · ${(typeof PROVIDER_NAMES === "object" && PROVIDER_NAMES[a.provider]) || a.provider}`]))], "Which logged-in account runs this task.");
-  account.value = cfg.account;
-  const [accountRoom, accountNote] = typeof signInHintEls === "function" ? signInHintEls() : [el("span", { hidden: true }), el("span", { hidden: true })];
-  const paintAccount = (fill) => {
-    if (typeof usageOn === "function" && usageOn()) {
-      if (fill && typeof signInChoices === "function") {
-        const was = account.value;
-        fillSelect(account, signInChoices(provider.value));
-        account.value = [...account.options].some((o) => o.value === was) ? was : "";
-      }
-      if (typeof paintSignInHints === "function") paintSignInHints(provider.value, account.value, accountRoom, accountNote);
-    }
-  };
-  paintAccount(true);
-  const accountField = field("Account", account, accountRoom, accountNote);
-  const inCodexPanel = () => provider.value === "codex" && place.value === "panel" && typeof codexPanels === "function" && codexPanels();
-  const paintSignIn = () => { accountField.hidden = inCodexPanel(); };
+  const inCodexPanel = () => providerOf() === "codex" && place.value === "panel" && typeof codexPanels === "function" && codexPanels();
+  const paintSignIn = () => { if (inCodexPanel() && accountOf()) { setChoice("codex", ""); paintAccount(false); } };
 
   const menu = typeof modelMenu === "function"
-    ? modelMenu(() => provider.value, model, effort, cfg.effort, { keepFor: cfg.provider, unset: { model: !cfg.model, effort: !cfg.effort } })
+    ? modelMenu(providerOf, model, effort, cfg.effort, { keepFor: cfg.provider, unset: { model: !cfg.model, effort: !cfg.effort } })
     : { pick: el("span", { hidden: true }), line: el("span", { hidden: true }), sync() {}, agentPicked() {} };
   const allowed = typeof permissionMenu === "function"
-    ? permissionMenu(() => provider.value, () => place.value, permission, { keep: cfg.permission, keepFor: cfg.provider, unset: !cfg.permission })
+    ? permissionMenu(providerOf, () => place.value, permission, { keep: cfg.permission, keepFor: cfg.provider, unset: !cfg.permission })
     : { note: el("span", { hidden: true }), sync() {}, agentPicked() {} };
   const orch = typeof agyOrchestratorMenu === "function"
-    ? agyOrchestratorMenu(() => provider.value, () => model.value, cfg.agyOrchestrator)
+    ? agyOrchestratorMenu(providerOf, () => model.value, cfg.agyOrchestrator)
     : { el: el("span", { hidden: true }), sync() {}, set() {}, value: () => null };
   if (typeof liveModelMenus === "object" && liveModelMenus.add) liveModelMenus.add(menu).add(allowed).add(orch);
   menu.sync(); allowed.sync(); orch.sync();
@@ -187,7 +197,7 @@ function buildPrAssignControls(initial, { onChange } = {}) {
   const worktreeToggle = el("label", { cls: "toggle", title: "Run in its own isolated Git worktree branch so your main folder stays untouched." }, worktreeBox, "Own worktree");
 
   const syncModes = () => {
-    const p = provider.value, codexGoalOk = p === "codex" && typeof codexPanels === "function" && codexPanels(), agyOn = p === "antigravity";
+    const p = providerOf(), codexGoalOk = p === "codex" && typeof codexPanels === "function" && codexPanels(), agyOn = p === "antigravity";
     goalBtn.hidden = !(codexGoalOk || agyOn);
     if (typeof GOAL_TIP_AGY === "string" && typeof GOAL_TIP_CODEX === "string") goalBtn.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
     if (goalBtn.hidden) goalBtn.checked = false;
@@ -198,24 +208,33 @@ function buildPrAssignControls(initial, { onChange } = {}) {
     orch.sync();
   };
   const read = () => cleanPrTackleConfig({
-    mode: mode.value, provider: provider.value, model: model.value.trim(), effort: effort.disabled ? "" : effort.value,
-    permission: permission.value, place: place.value, account: inCodexPanel() ? "" : account.value,
+    mode: mode.value, provider: providerOf(), model: model.value.trim(), effort: effort.disabled ? "" : effort.value,
+    permission: permission.value, place: place.value, account: inCodexPanel() ? "" : accountOf(),
     worktree: worktreeBox.checked, goalMode: !goalBtn.hidden && !!goalBtn.checked, swarmMode: !swarmBtn.hidden && !!swarmBtn.checked,
     agyOrchestrator: orch.value() || undefined,
   });
   const notify = () => { if (typeof onChange === "function") onChange(read()); };
 
+  let lastProvider = providerOf();
   provider.addEventListener("change", () => {
-    const s = typeof providerStart === "function" ? providerStart(provider.value) : {};
-    menu.agentPicked(s);
-    if (typeof setSelect === "function") setSelect(permission, s.permission || "bypass");
-    orch.set(provider.value === "antigravity" ? s.agyOrchestrator : null);
-    paintAccount(true);
-    if (s.account && [...account.options].some((o) => o.value === s.account)) account.value = s.account;
-    paintAccount(false); placeChoices(); syncModes(); paintSignIn(); allowed.agentPicked(); notify();
+    const p = providerOf(), a = accountOf();
+    if (p !== lastProvider) {
+      lastProvider = p;
+      const s = typeof providerStart === "function" ? providerStart(p) : {};
+      menu.agentPicked(s);
+      if (typeof setSelect === "function") setSelect(permission, s.permission || "bypass");
+      orch.set(p === "antigravity" ? s.agyOrchestrator : null);
+      placeChoices();
+      if (p === "codex" && a && place.value === "panel") place.value = "terminal";
+      syncModes(); paintSignIn(); paintAccount(false); allowed.agentPicked();
+    } else {
+      if (p === "codex" && a && place.value === "panel") place.value = "terminal";
+      paintAccount(false); allowed.sync();
+    }
+    notify();
   });
   place.addEventListener("change", () => {
-    if (provider.value === "codex" && place.value !== "panel" && goalBtn.checked) goalBtn.checked = false;
+    if (providerOf() === "codex" && place.value !== "panel" && goalBtn.checked) goalBtn.checked = false;
     paintSignIn(); allowed.sync(); notify();
   });
   mode.addEventListener("change", notify);
@@ -223,10 +242,9 @@ function buildPrAssignControls(initial, { onChange } = {}) {
   model.addEventListener("input", () => { orch.sync(); notify(); });
   effort.addEventListener("change", notify);
   permission.addEventListener("change", notify);
-  account.addEventListener("change", () => { paintAccount(false); notify(); });
   worktreeBox.addEventListener("change", notify);
   goalBtn.addEventListener("change", () => {
-    if (goalBtn.checked && provider.value === "codex" && typeof codexPanels === "function" && codexPanels()) { place.value = "panel"; paintSignIn(); }
+    if (goalBtn.checked && providerOf() === "codex" && typeof codexPanels === "function" && codexPanels()) { place.value = "panel"; paintSignIn(); }
     notify();
   });
   swarmBtn.addEventListener("change", notify);
@@ -234,7 +252,7 @@ function buildPrAssignControls(initial, { onChange } = {}) {
 
   syncModes(); paintSignIn();
   const rootEl = el("div", { cls: "form" },
-    el("div", { cls: "cmp-grid" }, field("Action", mode), field("Agent", provider), field("Model", menu.pick, model), field("Effort", effort), field("Permissions", permission, allowed.note), field("Opens in", place), accountField),
+    el("div", { cls: "cmp-grid" }, field("Action", mode), agentField, field("Model", menu.pick, model), field("Effort", effort), field("Permissions", permission, allowed.note), field("Opens in", place)),
     orch.el, el("div", { cls: "pr-toggles" }, worktreeToggle, modeRow), menu.line);
   return {
     el: rootEl, read, focus: () => provider.focus(),

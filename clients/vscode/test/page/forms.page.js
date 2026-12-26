@@ -22,7 +22,52 @@ pageTest('a draft copied from the other view keeps the account it was written fo
   const requestId = await page.evaluate(() => window.harnessSent.findLast((m) => m.type === 'peerDraft' && m.action === 'request')?.requestId);
   assert.ok(requestId, 'the other view was asked for its draft');
   await say(page, { type: 'peerDraft', requestId, fields: { prompt: 'Fix the nav', provider: 'claude', model: 'opus', account: 'home', place: 'terminal' } });
-  assert.deepEqual(await page.evaluate(() => [promptBox.value, accountBox.value]), ['Fix the nav', 'home']);
+  assert.deepEqual(await page.evaluate(() => [promptBox.value, composerProvider(), composerAccount(), providerBox.value]), ['Fix the nav', 'claude', 'home', 'claude:home']);
+});
+
+pageTest('New task removes Run with and puts provider and account in one grouped dropdown before Model', 'command=0.30.2&view=editor&compose=1', async (page, { sent }) => {
+  // Add a second Antigravity account to verify multi-account providers in the single dropdown.
+  await say(page, {
+    type: 'accounts',
+    accounts: [
+      { name: 'work', provider: 'claude', dir: 'C:/Users/sample/.claude-work' },
+      { name: 'home', provider: 'claude', dir: 'C:/Users/sample/.claude-home' },
+      { name: 'studio', provider: 'antigravity', dir: 'C:/Users/sample/.agy-studio' },
+    ],
+  }, {
+    type: 'usage',
+    usage: [
+      { provider: 'claude', dir: '', accounts: [], default: true, signed_in: true, email: 'you@example.com', windows: [{ minutes: 300, used: 12 }] },
+      { provider: 'claude', dir: 'C:/Users/sample/.claude-work', accounts: ['work'], default: false, signed_in: true, email: 'work@example.com', windows: [{ minutes: 300, used: 40 }] },
+      { provider: 'antigravity', dir: '', accounts: [], default: true, signed_in: true, email: 'main@example.com', windows: [{ minutes: 10080, used: 20, of: 'Gemini' }] },
+      { provider: 'antigravity', dir: 'C:/Users/sample/.agy-studio', accounts: ['studio'], default: false, signed_in: true, email: 'studio@example.com', windows: [{ minutes: 10080, used: 10, of: 'Gemini' }] },
+    ],
+    limits: [],
+  });
+  const ui = await page.evaluate(() => ({
+    hasRunWith: [...taskForm.querySelectorAll('.ea-label')].length > 0 || taskForm.textContent.includes('Run with'),
+    selectAria: [...taskForm.querySelectorAll(':scope > .cmp-grid select')].map((s) => s.getAttribute('aria-label')),
+    refineAria: [...taskForm.querySelectorAll('#refine-with .cmp-grid select')].map((s) => s.getAttribute('aria-label')),
+    groups: [...providerBox.querySelectorAll('optgroup')].map((g) => [g.label, [...g.querySelectorAll('option')].map((o) => [o.value, o.textContent])]),
+  }));
+  assert.equal(ui.hasRunWith, false);
+  assert.deepEqual(ui.selectAria, ['Agent and account', 'Model', 'Effort', 'Permissions', 'Opens in']);
+  assert.deepEqual(ui.refineAria, ['Agent and account', 'Model', 'Effort']);
+  const claudeGroup = ui.groups.find(([g]) => g === 'Claude')[1];
+  assert.ok(claudeGroup.some(([v, t]) => v === 'claude' && t.includes('Claude') && t.includes('you@example.com')));
+  assert.ok(claudeGroup.some(([v, t]) => v === 'claude:work' && t.includes('work@example.com')));
+  const agyGroup = ui.groups.find(([g]) => g === 'Antigravity')[1];
+  assert.ok(agyGroup.some(([v, t]) => v === 'antigravity' && t.includes('main@example.com')));
+  assert.ok(agyGroup.some(([v, t]) => v === 'antigravity:studio' && t.includes('studio@example.com')));
+
+  // Selecting an Antigravity account directly submits that provider + account without any second dropdown.
+  await page.evaluate(() => {
+    providerBox.value = 'antigravity:studio'; providerBox.dispatchEvent(new Event('change'));
+    promptBox.value = 'Check studio account'; promptBox.dispatchEvent(new Event('input'));
+    submitTask(false);
+  });
+  const add = (await sent('add')).at(-1);
+  assert.deepEqual([add.provider, add.account], ['antigravity', 'studio']);
 });
 
 pageTest('Ultracode is a toggle for Claude on a model that has it, goes with the task and stays for the next one', 'command=0.30.2&view=editor&compose=1', async (page, { sent }) => {
