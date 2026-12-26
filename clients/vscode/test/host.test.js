@@ -3822,6 +3822,7 @@ test('Conflict radar drives Finish clean (skipping newly conflicted cards) and e
   await page.tell({ type: 'finishClean' });
   assert.deepEqual(finishedIds, [1], 'Finish clean must finish #1 and skip #2 once radar sees #2 conflicted');
   assert.equal(page.last('conflicts')?.conflicts?.tasks?.[0]?.id, 2);
+  assert.ok(Math.abs(page.last('conflicts').conflicts.at - Date.now() / 1000) < 60, 'when it was read, in seconds, by which a card knows a stop from before it');
 
   // Resolve conflicts calls prepare-resolve and resumes with the marked file list.
   const resumed = [];

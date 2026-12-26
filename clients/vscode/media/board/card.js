@@ -374,8 +374,8 @@ function noticeChips(t) {
   }
   if (partOn("card.pr") && typeof BoardPr === "object") chips.push(...BoardPr.chips(t).slice(0, 1).map((chip) => asPart("card.pr", chip)));
   if (t.state !== "done" && !state.finishing?.[t.id]) {
-    const finLog = state.finishLogs?.[t.id], finFact = detailOf(t)?.finish;
-    if (finLog?.ok === false || finFact?.ok === false) chips.push(keepChip(asPart("card.finishStopped", chipEl("Finish stopped", "err", String(finFact?.text || finLog?.error || "The last Finish stopped.").split(/\r?\n/)[0]))));
+    const stopped = finishStopped(t);
+    if (stopped) chips.push(keepChip(asPart("card.finishStopped", chipEl("Finish stopped", "err", stopped.text.split(/\r?\n/)[0]))));
     const cf = conflictOf(t);
     if (cf) {
       const mainFiles = Array.isArray(cf.conflicts_with_main) ? cf.conflicts_with_main : [], peers = Array.isArray(cf.conflicts_with) ? cf.conflicts_with : [], onto = state.conflicts?.onto || "main";
@@ -470,10 +470,19 @@ function conflictRadarView(t) {
     canResolve && el("div", { cls: "acts" }, taskAction(t, "Resolve conflicts", "resolveConflicts", `Commit loose work, mark ${onto} conflicts in this worktree, send them to this card’s own conversation, and auto-finish once committed`, "b-pri", "send")));
 }
 const REMOTE_FINISH_RE = /unrelated (?:git )?histories|while pushing|refused the push|could not fetch|follows no branch on a remote|non-fast-forward|protected branch/i;
+// Whether the conflict that stopped a Finish is fixed: the radar, read after that stop, finds all of the
+// project's branch in the task's. It counts 0 and 0 when git could not, so the task's own commits have to be there.
+function conflictFixed(t, text, at) {
+  const row = conflictOf(t), radar = state.conflicts;
+  return !!row && radar.at > at && row.ahead > 0 && row.behind === 0 && text.includes(`: ${radar.onto} and entomatica/${t.id} changed the same places`);
+}
+// What the last Finish said when it stopped. Null when nothing stopped, and once the conflict that did is
+// fixed: a card that still showed it would have a new conversation sent to fix what is fixed.
 function finishStopped(t) {
   const fact = detailOf(t)?.finish, log = state.finishLogs?.[t.id], kept = fact?.ok === false && typeof fact.text === "string" ? fact.text.trim() : "";
   const seen = log?.ok === false ? [log.error, log.text].map((s) => (typeof s === "string" ? s.trim() : "")).find(Boolean) || "" : "";
-  return kept || seen ? { text: kept || seen, at: (kept && fact.at) || (seen && log.at) || 0, kept: !!kept, remote: !!seen && log.canFinishLocal === true, noBranch: !!seen && log.canMarkDone === true } : null;
+  const text = kept || seen, at = (kept && fact.at) || (seen && log.at) || 0;
+  return text && !conflictFixed(t, text, at) ? { text, at, kept: !!kept, remote: !!seen && log.canFinishLocal === true, noBranch: !!seen && log.canMarkDone === true } : null;
 }
 function finishStopView(t) {
   const stopped = finishStopped(t);

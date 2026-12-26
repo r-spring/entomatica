@@ -143,7 +143,7 @@ function boardModel(look, mode) {
 const groupsFor = (m, f) => (f === "all" ? m.groups : [m.byKey[f]].filter(Boolean));
 
 function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
-  const id = t.id, cf = typeof conflictOf === "function" ? conflictOf(t) : null, pf = state.pendingFinishes?.[id];
+  const id = t.id, cf = typeof conflictOf === "function" ? conflictOf(t) : null, pf = state.pendingFinishes?.[id], stopped = typeof finishStopped === "function" ? finishStopped(t) : null;
   return [
     taskRawSig(t), `${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${state.occupied < state.limit ? 1 : 0}${state.trusted ? 1 : 0}`, state.command || "",
     state.cardClick === "card" && "click", `p${partsSig()}`, (t.model || t.effort || t.permission) && `m${modelsRev}`, quietSince(t) && "quiet", tree && `tr${treeSig(tree)}`,
@@ -154,7 +154,7 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
     typeof BoardPr === "object" && BoardPr.rev(id) && `pr${BoardPr.rev(id)}`,
     state.finishing?.[id] && `fin:${state.finishing[id]}`,
     !!pf && `pfin:${pf.onto || ""}:${(pf.files || []).join(",")}:${pf.attempt || 0}`,
-    state.finishLogs?.[id]?.ok === false && `finerr:${state.finishLogs[id].at || 1}`,
+    stopped && `finerr:${stopped.at || 1}`,
     cf && `cf:${(cf.conflicts_with_main || []).join(",")}|cp:${(cf.conflicts_with || []).map((p) => `${p.id}:${(p.files || []).join(",")}`).join(";")}`,
   ].filter((x) => x !== false && x !== undefined).join("|");
 }

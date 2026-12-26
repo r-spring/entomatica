@@ -2613,9 +2613,11 @@ class Client {
     if (!this.has('conflictRadar')) return null;
     this.conflictsBusy = true;
     this.conflictsPending = false;
+    // When it was asked, by which a card tells whether a Finish stopped before or after it.
+    const at = Date.now() / 1000;
     try {
       const got = await this.readObj(['conflicts', '--json'], true);
-      if (got && Array.isArray(got.tasks)) { this.conflicts = got; this.post({ type: 'conflicts', conflicts: got }); return got; }
+      if (got && Array.isArray(got.tasks)) { this.conflicts = { ...got, at }; this.post({ type: 'conflicts', conflicts: this.conflicts }); }
       return this.conflicts;
     } finally {
       this.conflictsBusy = false;

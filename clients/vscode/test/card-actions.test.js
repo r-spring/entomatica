@@ -110,6 +110,25 @@ test('an idle session in Review goes on or is finished from its card, a limit br
   assert.ok(busy({ state: 'review', isolated: true }).off('Resume') && !card({ state: 'review' }).off('Resume'), 'nothing is resumed under a Finish');
 });
 
+// A card that went on showing a conflict its session had fixed had a second one sent to fix it (2026-12-25).
+test('a conflict that stopped Finish is shown until the radar, read after the stop, finds it fixed', () => {
+  const said = "Finish stopped while merging the project's branch into the task's: main and entomatica/1 changed the same places: bar.js. The project folder was not touched";
+  const stopped = ({ text = said, at = 200, row = {} } = {}) => {
+    const context = vm.createContext({
+      state: { conflicts: { onto: 'main', at, tasks: [{ id: 1, ahead: 2, behind: 0, ...row }] } },
+      detailOf: () => ({ finish: { ok: false, at: 100, text } }),
+    });
+    vm.runInContext(['let conflictsRef', 'function conflictOf', 'function conflictFixed', 'function finishStopped'].map(block).join('\n'), context);
+    return context.finishStopped({ id: '1', n: 1, isolated: true, state: 'review' })?.text;
+  };
+  assert.equal(stopped(), undefined);
+  assert.equal(stopped({ row: { behind: 1 } }), said, 'main is not in the task’s branch yet');
+  assert.equal(stopped({ at: 50 }), said, 'the radar was read before the stop');
+  assert.equal(stopped({ row: { ahead: 0 } }), said, 'git could not count');
+  const remote = said.replace(': main and', ': origin/main and'), checks = 'Finish stopped while running the checks: Check 1 failed';
+  assert.deepEqual([stopped({ text: remote }), stopped({ text: checks })], [remote, checks], 'the radar knows nothing of the remote’s branch or of checks');
+});
+
 test('Resume is never dead: with no slot it queues, and Finish says what the board’s own settings make it do', () => {
   const full = page({ state: { occupied: 3 } });
   assert.match(full({ state: 'review' }).tip('Resume'), /^Put it back in Queued: all 3 slots are in use/);
