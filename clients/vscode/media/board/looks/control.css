@@ -62,19 +62,21 @@
   .cd-empty { margin: 0; padding: 10px 12px; border: 1px dashed var(--hair2); border-radius: var(--r-card, 6px); font-size: 12px; color: var(--muted); line-height: 1.45; }
 
   :is(.cd-card, .cd-pod, .cd-kid, .cd-dec-row) { cursor: pointer; }
-  :is(.cd-card, .cd-pod) { position: relative; display: flex; flex-direction: column; gap: 7px; padding: 10px 11px; border: 1px solid var(--hair2);
+  :is(.cd-card, .cd-pod) { position: relative; display: flex; flex-direction: column; gap: var(--tile-gap, 7px); padding: var(--tile-pad, 10px 11px); border: 1px solid var(--hair2);
     border-radius: var(--r-card, 6px); background: var(--card); color: var(--fg); overflow: hidden; transition: border-color 150ms ease, background-color 150ms ease;
     contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 110px;
     &:hover { border-color: color-mix(in srgb, var(--c, var(--fg)) 55%, var(--hair2)); }
     &.on { border-color: var(--focus); background: color-mix(in srgb, var(--selbg) 60%, var(--card)); }
     &[data-perm="plan"] { border-style: dashed; border-width: 1.5px; }
     &[data-perm="bypass"] { border-color: color-mix(in srgb, var(--bypass) 58%, var(--hair2));
+      > .cd-meta { padding-right: 12px; }
       &::after { content: ""; position: absolute; top: 0; right: 0; width: 13px; height: 13px; background: var(--bypass); clip-path: polygon(0 0, 100% 0, 100% 100%); pointer-events: none; } } }
   .cd-card[data-queued="1"] { cursor: grab; &:active { cursor: grabbing; } }
   .cd-head { display: flex; align-items: flex-start; gap: 6px;
     .tt { flex: 1 1 auto; min-width: 0; padding: 0; border: 0; background: none; color: var(--strong); font: inherit; font-size: 13.5px; font-weight: 600; line-height: 1.35; text-align: left; cursor: pointer; overflow-wrap: anywhere; &:hover { color: var(--link); } } }
   .cd-id { font-size: 11px; font-weight: 600; color: var(--muted); flex: none; padding-top: 2px; }
-  .cd-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; font-size: 12px; color: var(--muted); }
+  .cd-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; padding-bottom: 1px; font-size: 12px; color: var(--muted); }
+  &[data-mode="narrow"] { .cd-meta { gap: 2px 5px; padding-bottom: 2px; font-size: 11.5px; } .cd-head .tt { font-size: 13px; line-height: 1.3; } }
   .cd-agent { display: inline-flex; align-items: center; gap: 5px; color: var(--fg); font-weight: 500; }
   .cd-perm { display: inline-flex; align-items: center; gap: 3px; padding: 0 5px; height: 18px; border-radius: 3px; font-size: 10.5px; font-weight: 600; border: 1px solid var(--hair2); color: var(--muted);
     &.plan { border-style: dashed; } &.bypass { border-color: color-mix(in srgb, var(--bypass) 55%, transparent); color: var(--bypass); } .ic { width: 11px; height: 11px; } }

@@ -14,7 +14,9 @@ body {
 
   &[data-density="compact"] {
     .vs[data-mode] { --pad: 5px; --scroll-gap: 5px; --sec-gap: 6px; --tile-pad: 5px 8px; --tile-gap: 3px; --srow-pad: 3px 8px; --rows-srow-pad: 3px 6px; --card-pad: 6px 8px; --btn-h: 24px; --btn-pad: 1px 4px; --kid-sep: 4px;
-      --td-pad: 2px 6px; --td-x: 6px; --col-gap: 4px; --tree-step: 14px; --tree-x: 6px; --tree-y: 15px; --row-pad-l: 8px; --tree-row-y: 13px; --tree-stem-top: 20px; .rows { --row-pad-l: 6px; } }
+      --td-pad: 2px 6px; --td-x: 6px; --col-gap: 4px; --tree-step: 14px; --tree-x: 6px; --tree-y: 15px; --row-pad-l: 8px; --tree-row-y: 13px; --tree-stem-top: 20px; .rows { --row-pad-l: 6px; }
+      .tile .t-m { gap: 2px 4px; padding-bottom: 2px; font-size: 12px; .agent-tag { font-size: 12px; } .chip:not(details) { font-size: 11px; line-height: 16px; padding: 0 5px; } }
+      .card .d-meta { gap: 2px 4px; padding-bottom: 2px; font-size: 12px; .agent-tag { font-size: 12px; } .chip { font-size: 11px; min-height: 18px; line-height: 16px; padding: 0 5px; } } }
     .theme-fields { gap: 5px; padding: 6px 8px; } &[data-board-theme] .vs .cmp { gap: 4px; }
   }
   &[data-density="spacious"] {

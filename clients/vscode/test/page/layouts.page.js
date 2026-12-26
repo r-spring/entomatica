@@ -45,3 +45,33 @@ for (const [layout, cardSel, metaSel, headSel] of [
     }
   });
 }
+
+pageTest('compact density and narrow sidebar keep card metadata above the title without overflow', 'command=0.30.2&layout=lanes', async (page) => {
+  await page.evaluate(() => saveParts({ 'size.density': 'compact' }));
+  const lanes = await page.locator('.tile').first().evaluate((el) => {
+    const meta = el.querySelector('.t-m'), head = el.querySelector('.t-h');
+    return {
+      above: !!(meta && head && meta.getBoundingClientRect().bottom <= head.getBoundingClientRect().top + 1),
+      overflowX: el.scrollWidth > el.clientWidth + 1,
+      metaFont: meta ? getComputedStyle(meta).fontSize : '',
+      pad: getComputedStyle(el).padding,
+    };
+  });
+  assert.deepEqual(lanes, { above: true, overflowX: false, metaFont: '12px', pad: '5px 8px' });
+
+  await page.evaluate(() => saveParts({ 'card.size': 'compact' }));
+  const hidden = await page.locator('.tile .t-m').first().evaluate((m) => getComputedStyle(m).display);
+  assert.equal(hidden, 'none');
+
+  await page.evaluate(() => saveParts({ 'card.size': 'normal', 'layout.board': 'control' }));
+  await page.locator('.cd-card, .cd-pod').first().waitFor();
+  const control = await page.locator('.cd-card, .cd-pod').first().evaluate((el) => {
+    const meta = el.querySelector('.cd-meta'), head = el.querySelector('.cd-head');
+    return {
+      above: !!(meta && head && meta.getBoundingClientRect().bottom <= head.getBoundingClientRect().top + 1),
+      overflowX: el.scrollWidth > el.clientWidth + 1,
+      pad: getComputedStyle(el).padding,
+    };
+  });
+  assert.deepEqual(control, { above: true, overflowX: false, pad: '5px 8px' });
+}, { width: 280, height: 800 });
