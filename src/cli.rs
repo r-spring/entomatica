@@ -31,10 +31,11 @@ const FIELDS: [&str; 16] = [
     "permission", "ultracode", "place", "parent", "after", "check",
     "agy-planner", "agy-planner-effort", "agy-executor", "agy-executor-effort",
 ];
-const POLICY_PREFS: [&str; 13] = [
+const POLICY_PREFS: [&str; 14] = [
     "ui.auto_delegate", "ui.auto_delegate_limits", "ui.strict_models", "ui.check_timeout_secs",
-    "ui.repeat_stop_after", "ui.bypass_guard", "ui.finish-push", "ui.prune-worktree-on-finish",
-    "ui.new-task", "ui.carry-permission", "ui.limits.strict", "ui.codex.wsl", "ui.retention_days",
+    "ui.repeat_stop_after", "ui.bypass_guard", "ui.finish-push", "ui.finish-conflicts",
+    "ui.prune-worktree-on-finish", "ui.new-task", "ui.carry-permission", "ui.limits.strict",
+    "ui.codex.wsl", "ui.retention_days",
 ];
 
 const HELP: &str = "\
@@ -1851,20 +1852,27 @@ fn command() -> Result<u8> {
         }
         "prepare-resolve" => {
             user_only("prepares a task's worktree to resolve merge conflicts")?;
-            let (o, id) = Opts::parse_id(args, &[], &["json"], "prepare-resolve ID [--json]")?;
-            let res = conflicts::prepare_resolve(&mut db, id)?;
+            let (o, id) = Opts::parse_id(args, &[], &["push", "json"], "prepare-resolve ID [--push] [--json]")?;
+            let res = conflicts::prepare_resolve(&mut db, id, o.has("push"))?;
             if o.has("json") { println!("{}", serde_json::to_string(&res)?); }
             else {
+                let target_name = res["target"].as_str().or_else(|| res["onto"].as_str()).unwrap_or("main");
                 match jstr(&res, "status") {
-                    "up_to_date" => println!("Task #{id} is already up to date with {}.", res["onto"].as_str().unwrap_or("main")),
-                    "clean" => println!("Merged {} cleanly into #{id}; ready for Finish.", res["onto"].as_str().unwrap_or("main")),
+                    "up_to_date" => println!("Task #{id} is already up to date with {target_name}."),
+                    "clean" => println!("Merged {target_name} cleanly into #{id}; ready for Finish."),
                     "conflicts" => {
                         let files: Vec<&str> = res["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                        println!("Prepared merge conflicts for #{id} in: {}", files.join(", "));
+                        println!("Prepared merge conflicts with {target_name} for #{id} in: {}", files.join(", "));
                     }
                     _ => println!("{res}"),
                 }
             }
+        }
+        "finish-check" => {
+            let (o, id) = Opts::parse_id(args, &["expect-ancestor"], &["push", "json"], "finish-check ID [--push] [--expect-ancestor SHA]... [--json]")?;
+            let res = conflicts::finish_check(&mut db, id, o.has("push"), &o.all("expect-ancestor"))?;
+            if o.has("json") { println!("{}", serde_json::to_string(&res)?); }
+            else { println!("Task #{id}: {}", if res["ready_to_finish"].as_bool().unwrap_or(false) { "ready to finish" } else { "needs attention before finish" }); }
         }
         "sync-main" => {
             user_only("merges the project's branch into a clean task worktree")?;

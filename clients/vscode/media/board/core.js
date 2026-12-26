@@ -13,7 +13,7 @@ let state = {
   prompts: null, models: null, modelAsks: [], modelFails: {},
   usage: null, limits: null, usageBusy: false,
   daily: null, dailyError: "", scheduleHeld: {}, readsItself: false,
-  delegationLogs: {}, finishLogs: {}, finishing: {}, conflicts: null,
+  delegationLogs: {}, finishLogs: {}, finishing: {}, pendingFinishes: {}, conflicts: null,
 };
 let snapshotReady = false;
 

@@ -135,8 +135,9 @@ test('Finish worktree delete and prune is on by default and toggled by ui.prune-
 
   const prefMatch = barSrc.match(/^const pruneWorktreeOnFinish = .+$/m);
   const pushMatch = barSrc.match(/^const FINISH_PUSH = [\s\S]*?^const finishPush = .+$/m);
+  const conflictsMatch = barSrc.match(/^const FINISH_CONFLICTS = [\s\S]*?^const finishConflicts = .+$/m);
   const fnMatch = barSrc.match(/^function finishControls\(\) \{[\s\S]*?^\}/m);
-  assert.ok(prefMatch && pushMatch && fnMatch, 'pruneWorktreeOnFinish, finishPush and finishControls present');
+  assert.ok(prefMatch && pushMatch && conflictsMatch && fnMatch, 'pruneWorktreeOnFinish, finishPush, finishConflicts and finishControls present');
 
   const prefs = {};
   const saved = [];
@@ -149,7 +150,7 @@ test('Finish worktree delete and prune is on by default and toggled by ui.prune-
     render: () => {},
   });
   const pruneWorktreeOnFinish = vm.runInContext(
-    `${prefMatch[0]}\n${pushMatch[0]}\n${fnMatch[0]}\npruneWorktreeOnFinish;`,
+    `${prefMatch[0]}\n${pushMatch[0]}\n${conflictsMatch[0]}\n${fnMatch[0]}\npruneWorktreeOnFinish;`,
     ctx,
     { filename: 'finish-prune-toggle.js' },
   );

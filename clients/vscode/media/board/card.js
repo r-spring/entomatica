@@ -147,8 +147,12 @@ const pageCheckList = (text) => { const ls = String(text || "").split(/\r?\n/).m
 
 // ---- Status line & actions ----------------------------------------------------------------------
 function statusLine(t) {
-  const line = (kind, text, title = text) => ({ text, kind, title }), finStage = state.finishing?.[t.id], said = (t.line || "").split("\n")[0];
+  const line = (kind, text, title = text) => ({ text, kind, title }), finStage = state.finishing?.[t.id], pendingFin = state.pendingFinishes?.[t.id], said = (t.line || "").split("\n")[0];
   if (finStage) return line("live", `Finishing: ${finStage}`, `Finish in progress: ${finStage}`);
+  if (pendingFin) {
+    const files = Array.isArray(pendingFin.files) && pendingFin.files.length ? ` (${pendingFin.files.slice(0, 2).join(", ")}${pendingFin.files.length > 2 ? ", …" : ""})` : "";
+    return line("live", `Resolving conflicts${files} · auto-finish armed`, `Waiting for this task’s session to commit resolved conflicts with ${pendingFin.onto || "main"}, then Entomatica will finish it automatically.`);
+  }
   if (t.state === "interrupted") return line("warn", "Its terminal went away", "Its terminal went away. The program may still be running. Check before you confirm.");
   if (t.state === "failed") return line("err", t.exitCode == null ? "It could not start, or ended without an exit code" : `Ended with exit code ${t.exitCode}`);
   if (closingNow(t)) return line("plain", "Its terminal was closed: ending its program…", "Its terminal was closed. The command ends its program and what it started, and the task moves to Review within a few seconds.");
@@ -250,9 +254,9 @@ function cardActions(t, full) {
   if (inReview && isRunning(t)) main.push(resume());
   const carryOn = mayCarryOn(t) ? carryOnButton(t) : null, limited = t.flag === "limited";
   if (carryOn && limited && inReview) main.push(carryOn);
-
-  const c = changesOf(t)?.data, branch = c?.has_branch;
+  const c = changesOf(t)?.data, branch = c?.has_branch, pendingFin = state.pendingFinishes?.[t.id];
   if (stage) main[inReview ? "push" : "unshift"](act("Finishing…", "finish", `Finish in progress: ${stage}. Click to show what it says.`, "b-pri", "spin"));
+  else if (pendingFin) main.push(act("Cancel auto-finish", "cancelPendingFinish", "Stop waiting to automatically finish this card once its conflicts are committed", "b-sec", "stop"));
   else if (finishing() && (needsYou || inReview)) {
     const push = finishPush(), fin = act(t.isolated && push === "ask" ? "Finish…" : "Finish", "finish", (asks ? "Its question is left unanswered. " : "") + (!t.isolated
       ? "End its session, close its panel and mark it done. It worked in the project folder, so nothing is merged or pushed."
@@ -460,11 +464,11 @@ function conflictRadarView(t) {
   const onto = state.conflicts?.onto || "main", mainFiles = Array.isArray(cf.conflicts_with_main) ? cf.conflicts_with_main : [], peers = Array.isArray(cf.conflicts_with) ? cf.conflicts_with : [];
   if (!mainFiles.length && !peers.length) return null;
   const lines = [mainFiles.length && `Conflicts with ${onto}: ${mainFiles.join(", ")}`, peers.length && `May conflict with ${peers.map((p) => `#${p.id} (${(p.files || []).join(", ")})`).join("; ")}`].filter(Boolean);
-  const canResolve = mainFiles.length > 0 && t.state !== "done" && !!t.sessionId && (t.provider === "claude" || t.place === "panel");
+  const canResolve = mainFiles.length > 0 && t.state !== "done" && (!!t.sessionId || renderOwnSet.has(t.id));
   return el("div", { cls: "finish-stop" },
     el("p", { cls: mainFiles.length ? "ln err" : "ln warn" }, icon("alert"), el("span", { text: mainFiles.length ? `Merge conflict radar (${onto})` : "Pairwise conflict radar" })),
     mutedP(lines.join(" · ")),
-    canResolve && el("div", { cls: "acts" }, taskAction(t, "Resolve conflicts", "resolveConflicts", `Commit loose work, mark ${onto} conflicts in this worktree, and resume this card’s own conversation to resolve them`, "b-pri", "send")));
+    canResolve && el("div", { cls: "acts" }, taskAction(t, "Resolve conflicts", "resolveConflicts", `Commit loose work, mark ${onto} conflicts in this worktree, send them to this card’s own conversation, and auto-finish once committed`, "b-pri", "send")));
 }
 const REMOTE_FINISH_RE = /unrelated (?:git )?histories|while pushing|refused the push|could not fetch|follows no branch on a remote|non-fast-forward|protected branch/i;
 function finishStopped(t) {
@@ -477,7 +481,7 @@ function finishStopView(t) {
   if (!finishing() || (t.state === "done" && !(t.isolated && changesOf(t)?.data?.has_branch === true)) || !stopped) return null;
   const noBranch = stopped.noBranch || /has no branch/i.test(stopped.text);
   const canLocal = !noBranch && t.isolated && (stopped.remote || REMOTE_FINISH_RE.test(stopped.text) || landed(t));
-  const canResumeFix = !noBranch && !canLocal && t.state !== "done" && !!t.sessionId && (t.provider === "claude" || t.place === "panel");
+  const canResumeFix = !noBranch && !canLocal && t.state !== "done" && (!!t.sessionId || renderOwnSet.has(t.id));
   return el("div", { cls: "finish-stop" }, el("p", { cls: "ln err" }, icon("alert"), el("span", { text: "The last Finish stopped" + (stopped.at ? ` at ${clock(stopped.at * 1000)}.` : ".") })),
     el("pre", { cls: "ev-tail", text: stopped.text }), el("div", { cls: "acts" },
       noBranch && t.state !== "done" && taskAction(t, "Mark done", "done", "This task has no branch left to merge. Mark it done.", "b-pri", "done"),

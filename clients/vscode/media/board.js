@@ -122,7 +122,7 @@ const RENDER_MSG = {
     const switched = !!(prevFolder && state.folder && prevFolder !== state.folder);
     if (!isBoard() || switched) {
       clearBoardRuntime(); if (switched) boardUi.sel = null;
-      state = { ...state, tasks: [], live: [], screens: {}, details: {}, changes: {}, usage: null, limits: null, usageBusy: false, daily: null, dailyError: "", delegationLogs: {}, finishLogs: {}, finishing: {}, conflicts: null, chat: [] };
+      state = { ...state, tasks: [], live: [], screens: {}, details: {}, changes: {}, usage: null, limits: null, usageBusy: false, daily: null, dailyError: "", delegationLogs: {}, finishLogs: {}, finishing: {}, pendingFinishes: {}, conflicts: null, chat: [] };
     }
   },
   board: (m) => { takeBoard(m.board); state = { ...state, trusted: m.trusted !== false, error: "" }; },
@@ -139,6 +139,7 @@ const RENDER_MSG = {
   ended: byId((_, id) => { changesAsked.delete(id); changesRevs.set(id, (changesRevs.get(id) || 0) + 1); }),
   finishLog: byId((m, id) => { state = { ...state, finishLogs: { ...(state.finishLogs || {}), [id]: m.log || null } }; }),
   finishing: (m) => { state = { ...state, finishing: m.active && typeof m.active === "object" && !Array.isArray(m.active) ? m.active : {} }; },
+  pendingFinishes: (m) => { state = { ...state, pendingFinishes: m.active && typeof m.active === "object" && !Array.isArray(m.active) ? m.active : {} }; },
   conflicts: (m) => { state = { ...state, conflicts: m.conflicts && typeof m.conflicts === "object" ? m.conflicts : null }; },
   error: (m) => { state = { ...state, error: typeof m.error === "string" ? m.error : "" }; },
   codexGoal: (m) => { state = { ...state, goals: { ...(state.goals || {}), [String(m.id)]: m.goal || null } }; },

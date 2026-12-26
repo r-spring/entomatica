@@ -325,13 +325,206 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
     })
 }
 
+fn idle_or_settled(db: &mut Board, id: u32) -> Result<String> {
+    let task = db.task(id)?;
+    ensure!(
+        task.isolated,
+        "Task #{id} works in the project folder itself. It has no branch of its own"
+    );
+    let active_turn = matches!(task.state.as_str(), "starting" | "interrupted")
+        || (task.state == "running" && task.attention != "idle");
+    ensure!(
+        !active_turn,
+        "Task #{id} is actively running a turn. Wait for its turn to end or stop it first"
+    );
+    Ok(format!("entomatica/{id}"))
+}
+
+fn commits_touching(worktree: &Path, range: &str, files: &[String]) -> Vec<String> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let mut cmd = git_readonly(worktree);
+    cmd.args(["log", "--oneline", "--no-merges", "-n", "12", range, "--"]);
+    for f in files.iter().take(20) {
+        cmd.arg(f);
+    }
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn save_recovery_ref(project: &Path, id: u32, tip: &str) -> Option<String> {
+    if tip.is_empty() {
+        return None;
+    }
+    let short = &tip[..tip.len().min(12)];
+    let refname = format!("refs/entomatica/finish-recovery/{id}/{short}");
+    let ok = git(project)
+        .args(["update-ref", &refname, tip])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    ok.then_some(refname)
+}
+
+/// Zero-touch pre-Finish and post-resolution verification (`entomatica finish-check ID`).
+/// Purely read-only (`--no-optional-locks`): never modifies any worktree, index, or ref.
+pub fn finish_check(
+    db: &mut Board,
+    id: u32,
+    include_remote: bool,
+    expect_ancestors: &[String],
+) -> Result<Value> {
+    let task = db.task(id)?;
+    let project = db.project.clone();
+    if !task.isolated {
+        return Ok(json!({
+            "id": id,
+            "isolated": false,
+            "ready_to_finish": true,
+        }));
+    }
+    let branch = format!("entomatica/{id}");
+    let onto = ask_ro(&project, &["symbolic-ref", "--short", "HEAD"])
+        .context("The project folder is not on a branch")?;
+    let has_branch = branched(&project, &branch);
+    let wt = folder(&project, id);
+    let has_folder = wt.join(".git").symlink_metadata().is_ok();
+    let head = if has_folder {
+        ask_ro(&wt, &["rev-parse", "HEAD"]).unwrap_or_default()
+    } else if has_branch {
+        ask_ro(&project, &["rev-parse", &format!("refs/heads/{branch}")]).unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    let midway = has_folder && finish::midway(&wt);
+    let unmerged_files = if has_folder {
+        unmerged_files(&wt)
+    } else {
+        Vec::new()
+    };
+    let loose_entries = if has_folder {
+        finish::loose(&wt).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let dirty = !loose_entries.is_empty();
+    let secret_files: Vec<String> = loose_entries
+        .iter()
+        .filter(|(state, path)| (state == "??" || state.starts_with('A')) && finish::secret_like(path))
+        .map(|(_, path)| path.clone())
+        .collect();
+    let marker_files: Vec<String> = if has_folder {
+        loose_entries
+            .iter()
+            .filter(|(state, path)| !state.contains('D') && finish::has_conflict_markers(&wt, path))
+            .map(|(_, path)| path.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let sim_ref = if has_branch {
+        if has_folder && dirty && !midway {
+            snapshot_dirty_commit(&project, &wt, &branch)
+                .unwrap_or_else(|| format!("refs/heads/{branch}"))
+        } else {
+            format!("refs/heads/{branch}")
+        }
+    } else {
+        String::new()
+    };
+
+    let conflicts_with_main = if !has_branch || midway {
+        Vec::new()
+    } else {
+        match simulate_merge(&project, &onto, &sim_ref) {
+            MergeSim::Conflicts(files) => files,
+            MergeSim::Clean | MergeSim::Unavailable(_) => Vec::new(),
+        }
+    };
+
+    let mut remote_target: Option<String> = None;
+    let mut conflicts_with_remote: Vec<String> = Vec::new();
+    let vault_on = crate::vault::load_config(db).ok().flatten().is_some();
+    if include_remote && !vault_on && has_branch && !midway {
+        if let Ok((remote, theirs)) = finish::follows(&project, &onto) {
+            let short_theirs = theirs.strip_prefix("refs/heads/").unwrap_or(&theirs);
+            let tracking = format!("refs/remotes/{remote}/{short_theirs}");
+            if ask_ro(&project, &["rev-parse", "-q", "--verify", &tracking]).is_some() {
+                remote_target = Some(format!("{remote}/{short_theirs}"));
+                if let MergeSim::Conflicts(files) = simulate_merge(&project, &tracking, &sim_ref) {
+                    conflicts_with_remote = files;
+                }
+            }
+        }
+    }
+
+    let mut missing_ancestors = Vec::new();
+    if !head.is_empty() {
+        for sha in expect_ancestors {
+            let trimmed = sha.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if ask_ro(&project, &["merge-base", "--is-ancestor", trimmed, &head]).is_none() {
+                missing_ancestors.push(trimmed.to_owned());
+            }
+        }
+    } else if !expect_ancestors.is_empty() {
+        missing_ancestors.extend(expect_ancestors.iter().cloned());
+    }
+    let ancestors_ok = missing_ancestors.is_empty();
+    let ready_to_finish = has_branch
+        && !midway
+        && unmerged_files.is_empty()
+        && marker_files.is_empty()
+        && secret_files.is_empty()
+        && conflicts_with_main.is_empty()
+        && conflicts_with_remote.is_empty()
+        && ancestors_ok;
+
+    Ok(json!({
+        "id": id,
+        "isolated": true,
+        "onto": onto,
+        "branch": branch,
+        "has_branch": has_branch,
+        "has_folder": has_folder,
+        "head": head,
+        "midway": midway,
+        "unmerged_files": unmerged_files,
+        "marker_files": marker_files,
+        "dirty": dirty,
+        "secret_files": secret_files,
+        "conflicts_with_main": conflicts_with_main,
+        "remote_target": remote_target,
+        "conflicts_with_remote": conflicts_with_remote,
+        "ancestors_ok": ancestors_ok,
+        "missing_ancestors": missing_ancestors,
+        "ready_to_finish": ready_to_finish,
+    }))
+}
+
 /// Engine-prepared conflict resolution for task `id`:
-/// commits loose changes in its worktree, runs `git merge <onto>` WITHOUT aborting on conflict,
-/// and leaves the conflict markers in place so the user or resumed session only has to resolve
-/// files and commit. Never calls a model and releases `finish.lock` immediately.
-pub fn prepare_resolve(db: &mut Board, id: u32) -> Result<Value> {
+/// commits loose changes in its worktree, saves a recovery ref, runs `git merge <onto>` (and
+/// `<remote>/<onto>` when `include_remote` is true) WITHOUT aborting on conflict, and leaves the
+/// conflict markers in place so the user or task session only has to resolve files and commit.
+/// Works on both stopped tasks and idle running sessions (`attention == "idle"`). Never calls a
+/// model and releases `finish.lock` immediately.
+pub fn prepare_resolve(db: &mut Board, id: u32, include_remote: bool) -> Result<Value> {
     let _lock = finish::acquire_finish_lock(db.state_dir())?;
-    let branch = settled(db, id)?;
+    let branch = idle_or_settled(db, id)?;
     let task = db.task(id)?;
     let project = db.project.clone();
     let onto = finish::ready(&project, id, &branch)?;
@@ -339,83 +532,139 @@ pub fn prepare_resolve(db: &mut Board, id: u32) -> Result<Value> {
 
     if finish::midway(&worktree) {
         let files = unmerged_files(&worktree);
-        ensure!(
-            !files.is_empty(),
-            "A merge is already in progress in {} with no conflicted files left. Commit or abort it there first",
-            plain(&worktree).display()
-        );
-        return Ok(json!({
-            "id": id,
-            "status": "conflicts",
-            "onto": onto,
-            "branch": branch,
-            "files": files,
-            "already_merging": true,
-        }));
+        if !files.is_empty() {
+            let task_tip = finish::ask(&worktree, &["rev-parse", "HEAD"]).unwrap_or_default();
+            let base_tip = finish::ask(&worktree, &["rev-parse", "MERGE_HEAD"]).unwrap_or_default();
+            let ours_commits = if !task_tip.is_empty() && !base_tip.is_empty() {
+                commits_touching(&worktree, &format!("{base_tip}..{task_tip}"), &files)
+            } else {
+                Vec::new()
+            };
+            let theirs_commits = if !task_tip.is_empty() && !base_tip.is_empty() {
+                commits_touching(&worktree, &format!("{task_tip}..{base_tip}"), &files)
+            } else {
+                Vec::new()
+            };
+            return Ok(json!({
+                "id": id,
+                "status": "conflicts",
+                "onto": onto,
+                "target": onto,
+                "branch": branch,
+                "task_tip": task_tip,
+                "base_tip": base_tip,
+                "files": files,
+                "ours_commits": ours_commits,
+                "theirs_commits": theirs_commits,
+                "already_merging": true,
+            }));
+        }
+        // Zero unmerged files remain; let commit_loose complete a clean resolved merge (or fail if
+        // conflict markers or a rebase/cherry-pick are still present).
     }
 
     let committed = finish::commit_loose(&worktree, Bringing::Finish, |files| {
         finish::message(&task.title, files, 0)
     })?;
+    let task_tip = finish::ask(&worktree, &["rev-parse", "HEAD"]).unwrap_or_default();
+    let recovery_ref = save_recovery_ref(&project, id, &task_tip);
 
-    if finish::ask(&worktree, &["merge-base", "--is-ancestor", &onto, "HEAD"]).is_some() {
-        return Ok(json!({
-            "id": id,
-            "status": "up_to_date",
-            "onto": onto,
-            "branch": branch,
-            "committed": committed.files.len(),
-            "files": [],
-        }));
-    }
-    if finish::ask(&worktree, &["merge-base", &onto, "HEAD"]).is_none() {
+    let mut did_merge = false;
+    let try_target = |target_rev: &str, target_name: &str, db: &Board| -> Result<Option<Value>> {
+        if finish::ask(&worktree, &["merge-base", "--is-ancestor", target_rev, "HEAD"]).is_some() {
+            return Ok(None);
+        }
+        if finish::ask(&worktree, &["merge-base", target_rev, "HEAD"]).is_none() {
+            bail!(
+                "{target_name} and {branch} have unrelated Git histories (no shared base commit), so merge cannot be prepared automatically"
+            );
+        }
+        let msg = format!("Merge {target_name} into {branch}");
+        let merged = git(&worktree)
+            .args(["merge", "--no-edit", "-m", &msg, target_rev])
+            .output()?;
+        if merged.status.success() {
+            db.record(id, "sync", &format!("merged {target_name} cleanly into {branch}"))?;
+            return Ok(Some(json!({ "merged": true })));
+        }
+        let files = unmerged_files(&worktree);
+        if !files.is_empty() && finish::midway(&worktree) {
+            let base_tip = finish::ask(&worktree, &["rev-parse", "MERGE_HEAD"])
+                .unwrap_or_else(|| target_rev.to_owned());
+            let ours_commits = if !task_tip.is_empty() && !base_tip.is_empty() {
+                commits_touching(&worktree, &format!("{base_tip}..{task_tip}"), &files)
+            } else {
+                Vec::new()
+            };
+            let theirs_commits = if !task_tip.is_empty() && !base_tip.is_empty() {
+                commits_touching(&worktree, &format!("{task_tip}..{base_tip}"), &files)
+            } else {
+                Vec::new()
+            };
+            db.record(
+                id,
+                "prepare-resolve",
+                &format!("left merge conflicts with {target_name} marked in {}", files.join(", ")),
+            )?;
+            return Ok(Some(json!({
+                "id": id,
+                "status": "conflicts",
+                "onto": onto,
+                "target": target_name,
+                "branch": branch,
+                "task_tip": task_tip,
+                "base_tip": base_tip,
+                "recovery_ref": recovery_ref,
+                "committed": committed.files.len(),
+                "files": files,
+                "ours_commits": ours_commits,
+                "theirs_commits": theirs_commits,
+                "already_merging": false,
+            })));
+        }
+        if finish::midway(&worktree) {
+            let _ = git(&worktree).args(["merge", "--abort"]).output();
+        }
         bail!(
-            "{onto} and {branch} have unrelated Git histories (no shared base commit), so merge cannot be prepared automatically"
-        );
+            "Git could not prepare the merge of {target_name} into {branch} in {}\n{}",
+            plain(&worktree).display(),
+            said(&merged)
+        )
+    };
+
+    if let Some(res) = try_target(&onto, &onto, db)? {
+        if res.get("status").and_then(Value::as_str) == Some("conflicts") {
+            return Ok(res);
+        }
+        did_merge = true;
     }
 
-    let msg = format!("Merge {onto} into {branch}");
-    let merged = git(&worktree)
-        .args(["merge", "--no-edit", "-m", &msg, &onto])
-        .output()?;
-    if merged.status.success() {
-        db.record(id, "sync", &format!("merged {onto} cleanly into {branch}"))?;
-        return Ok(json!({
-            "id": id,
-            "status": "clean",
-            "onto": onto,
-            "branch": branch,
-            "committed": committed.files.len(),
-            "files": [],
-        }));
+    let vault_dest = crate::vault::load_config(db)?;
+    if include_remote && vault_dest.is_none() {
+        if let Ok((remote, theirs)) = finish::follows(&project, &onto) {
+            let remote_name = format!("{remote}/{}", theirs.trim_start_matches("refs/heads/"));
+            if let Ok(tip) = finish::fetch(&worktree, &remote, &theirs, &remote_name) {
+                if let Some(res) = try_target(&tip, &remote_name, db)? {
+                    if res.get("status").and_then(Value::as_str) == Some("conflicts") {
+                        return Ok(res);
+                    }
+                    did_merge = true;
+                }
+            }
+        }
     }
 
-    let files = unmerged_files(&worktree);
-    if !files.is_empty() && finish::midway(&worktree) {
-        db.record(
-            id,
-            "prepare-resolve",
-            &format!("left merge conflicts with {onto} marked in {}", files.join(", ")),
-        )?;
-        return Ok(json!({
-            "id": id,
-            "status": "conflicts",
-            "onto": onto,
-            "branch": branch,
-            "committed": committed.files.len(),
-            "files": files,
-            "already_merging": false,
-        }));
-    }
-
-    if finish::midway(&worktree) {
-        let _ = git(&worktree).args(["merge", "--abort"]).output();
-    }
-    bail!(
-        "Git could not prepare the merge of {onto} into {branch} in {}\n{}",
-        plain(&worktree).display(),
-        said(&merged)
-    )
+    Ok(json!({
+        "id": id,
+        "status": if did_merge { "clean" } else { "up_to_date" },
+        "onto": onto,
+        "target": onto,
+        "branch": branch,
+        "task_tip": task_tip,
+        "recovery_ref": recovery_ref,
+        "committed": committed.files.len(),
+        "files": [],
+    }))
 }
 
 fn unmerged_files(worktree: &Path) -> Vec<String> {
@@ -623,11 +872,80 @@ mod tests {
         );
 
         // prepare-resolve commits loose wt1 work and leaves conflict markers in hub.txt.
-        let prep = prepare_resolve(&mut db, id1).unwrap();
+        let prep = prepare_resolve(&mut db, id1, false).unwrap();
         assert_eq!(prep["status"], "conflicts");
         assert_eq!(prep["files"], json!(["hub.txt"]));
+        assert!(prep["task_tip"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(prep["base_tip"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(prep["recovery_ref"].as_str().is_some_and(|s| s.starts_with("refs/entomatica/finish-recovery/")));
         assert!(finish::midway(&wt1), "worktree must remain in merge state with markers");
         let text = fs::read_to_string(wt1.join("hub.txt")).unwrap();
         assert!(text.contains("<<<<<<<") && text.contains(">>>>>>>"), "{text}");
+
+        // finish_check sees midway conflict before resolution, and ready_to_finish after resolution.
+        let chk_before = finish_check(&mut db, id1, false, &[]).unwrap();
+        assert_eq!(chk_before["midway"], true);
+        assert_eq!(chk_before["unmerged_files"], json!(["hub.txt"]));
+        assert_eq!(chk_before["ready_to_finish"], false);
+
+        fs::write(wt1.join("hub.txt"), "branch1+main-change\nline2\nline3\n").unwrap();
+        git_ok(&wt1, &["add", "hub.txt"]);
+        git_ok(&wt1, &["commit", "--no-edit"]);
+        let expect = vec![
+            prep["task_tip"].as_str().unwrap().to_owned(),
+            prep["base_tip"].as_str().unwrap().to_owned(),
+        ];
+        let chk_after = finish_check(&mut db, id1, false, &expect).unwrap();
+        assert_eq!(chk_after["midway"], false);
+        assert_eq!(chk_after["ancestors_ok"], true);
+        assert_eq!(chk_after["ready_to_finish"], true);
+    }
+
+    #[test]
+    fn prepare_resolve_allows_idle_running_session_and_detects_remote_conflicts() {
+        let (_tmp, project, mut db) = setup_board();
+        let bare = _tmp.path().join("origin.git");
+        git_ok(_tmp.path(), &["init", "--bare", "-b", "main", bare.to_str().unwrap()]);
+        git_ok(&project, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git_ok(&project, &["push", "-u", "origin", "main"]);
+
+        let id = db.add(Some("Idle panel task"), true, true, &Fields::default()).unwrap();
+        let claim = db.claim(Some(id)).unwrap();
+        let wt = crate::session::checkout(&project, &claim).unwrap();
+        db.running(&claim, 4242, false).unwrap();
+        db.hooked(
+            id,
+            claim.attempt,
+            &crate::board::Hooked {
+                attention: Some("idle"),
+                line: Some("Done"),
+                note: "{}".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        fs::write(wt.join("hub.txt"), "task-edit\nline2\nline3\n").unwrap();
+        git_ok(&wt, &["add", "."]);
+        git_ok(&wt, &["commit", "-qm", "Task edit"]);
+
+        // Push a conflicting commit directly to origin/main from a second clone so local main is clean
+        // while origin/main conflicts.
+        let other = _tmp.path().join("other");
+        git_ok(_tmp.path(), &["clone", bare.to_str().unwrap(), other.to_str().unwrap()]);
+        git_ok(&other, &["config", "user.name", "Other"]);
+        git_ok(&other, &["config", "user.email", "other@example.com"]);
+        fs::write(other.join("hub.txt"), "remote-edit\nline2\nline3\n").unwrap();
+        git_ok(&other, &["add", "."]);
+        git_ok(&other, &["commit", "-qm", "Remote edit"]);
+        git_ok(&other, &["push", "origin", "main"]);
+
+        // Without stopping the idle running session, prepare_resolve(include_remote=true) fetches and
+        // marks the origin/main conflict.
+        let prep = prepare_resolve(&mut db, id, true).unwrap();
+        assert_eq!(prep["status"], "conflicts");
+        assert_eq!(prep["target"], "origin/main");
+        assert_eq!(prep["files"], json!(["hub.txt"]));
+        assert!(finish::midway(&wt));
     }
 }
