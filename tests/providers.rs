@@ -4382,7 +4382,8 @@ fn records() {
     );
 
     // Runs placed at chosen times. #2 ran at noon two days ago, across a reset of the five hours,
-    // and across last night's midnight. #3 ran at the same time as #2's first run on the same
+    // and across the midnight that began yesterday: soon after midnight, one across last night's
+    // would overlap #1's run of just now. #3 ran at the same time as #2's first run on the same
     // sign-in, with no reading near its end. #4 ran the day before with no reading before it: the
     // first one of its first two minutes stands for its start, as one asked for when a task
     // starts arrives seconds later.
@@ -4391,13 +4392,14 @@ fn records() {
     bench.ok(&["add", "--prompt", "Fourth", "Fourth"]);
     let now = epoch();
     let clock = rusqlite::Connection::open_in_memory().unwrap();
-    let midnight: u64 = clock
-        .query_row("SELECT CAST(strftime('%s',date('now','localtime'),'utc') AS INTEGER)", [], |r| r.get::<_, i64>(0))
-        .unwrap() as u64;
-    let noon = midnight - 2 * 86_400 + 12 * 3600;
+    let midnight = |days_ago: u32| -> u64 {
+        let asked = format!("SELECT CAST(strftime('%s',date('now','localtime','-{days_ago} days'),'utc') AS INTEGER)");
+        clock.query_row(&asked, [], |r| r.get::<_, i64>(0)).unwrap() as u64
+    };
+    let noon = midnight(2) + 12 * 3600;
     let (s2, e2) = (noon, noon + 600);
     let (s3, e3) = (noon + 200, noon + 4200);
-    let (sy, ey) = (midnight - 600, midnight + 600);
+    let (sy, ey) = (midnight(1) - 600, midnight(1) + 600);
     let (s4, e4) = (noon - 86_400, noon - 86_400 + 600);
     place("claude", &[
         claude_line(s4 + 40, 30.0, far, 10.0),
