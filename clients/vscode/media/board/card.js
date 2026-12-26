@@ -696,6 +696,11 @@ function noticeChips(t) {
   }
   return chips;
 }
+// Goal and Swarm, on a task that starts in them. `draw` makes the mark from its word and its tooltip.
+const modeMarks = (t, draw) => [
+  t.goalMode && asPart("card.goal", draw("Goal", t.provider === "codex" ? "Starts with Codex’s native Goal mode active in Codex’s panel" : "Starts with /goal so Antigravity keeps working until the objective is complete")),
+  t.swarmMode && asPart("card.swarm", draw("Swarm", "Starts with /swarm so Antigravity coordinates named workers and a verifier")),
+].filter(Boolean);
 function cardChips(t) {
   // The task whose session opened it (0.17.0).
   const chips = [asPart("card.number", chipEl(`#${t.id}`, "", `Task ${t.id}`)), ...noticeChips(t), keepChip(asPart("card.openedBy", openedUnderChip(t)))].filter(Boolean);
@@ -707,8 +712,7 @@ function cardChips(t) {
       doc ? `given the handoff doc ${doc}.` : "given its last answer.", "Nothing starts until you press Start."].join(" "))));
   }
   if (t.isolated) chips.push(asPart("card.worktree", chipEl("Worktree", "", `Its own branch ${t.branch}, in ${t.worktree}`)));
-  if (t.goalMode) chips.push(chipEl("Goal", "", t.provider === "codex" ? "Starts with Codex’s native Goal mode active in Codex’s panel" : "Starts with /goal so Antigravity keeps working until the objective is complete"));
-  if (t.swarmMode) chips.push(chipEl("Swarm", "", "Starts with /swarm so Antigravity coordinates named workers and a verifier"));
+  chips.push(...modeMarks(t, (word, tip) => chipEl(word, "", tip)));
   if (t.place !== "terminal") chips.push(asPart("card.place", chipEl(placeWords(t), "", t.place === "held" ? "The command keeps this session running when its terminal or the editor closes" : `It opens as a conversation in ${panelName(t)}`)));
   if (t.attempt > 1) chips.push(asPart("card.attempt", chipEl(`Attempt ${t.attempt}`)));
   if (t.unread) chips.push(asPart("card.messages", chipEl(`${t.unread} message${t.unread === 1 ? "" : "s"}`, "warn", "Left for this task and not read by it yet")));
@@ -1836,7 +1840,8 @@ const composerBox = el("div", { className: "cmp-wrap" },
 function currentComposerRecipe() {
   return {
     provider: providerBox.value, model: modelBox.value.trim(), effort: effortBox.value,
-    permission: permissionBox.value, ultracode: ultracodeSet(), place: placeBox.value, account: accountBox.value,
+    permission: permissionBox.value, ultracode: ultracodeSet(), goalMode: goalBox.checked, swarmMode: swarmBox.checked, agyOrchestrator: agyOrchPicker.value(),
+    place: placeBox.value, account: accountBox.value,
   };
 }
 function applyRecipeToComposer(r) {
@@ -1847,7 +1852,8 @@ function applyRecipeToComposer(r) {
   modelBox.value = typeof r.model === "string" ? r.model : "";
   setSelect(effortBox, r.effort);
   setSelect(permissionBox, r.permission);
-  ultracodeBox.checked = r.ultracode === "on";
+  ultracodeBox.checked = r.ultracode === "on"; goalBox.checked = r.goalMode === true; swarmBox.checked = r.swarmMode === true;
+  agyOrchPicker.set(r.agyOrchestrator);
   const bestAcct = provider && !r.account && typeof bestFreeAccount === "function" ? bestFreeAccount(provider) : (r.account || "");
   draft.place = typeof r.place === "string" ? r.place : "";
   draft.account = provider === "antigravity" ? "" : bestAcct;
@@ -1953,11 +1959,11 @@ function syncComposer() {
   // A window's Codex has one sign-in, so a task in Codex's panel takes no other: none is offered.
   const codexGoalOk = provider === "codex" && codexPanels();
   const agyOn = provider === "antigravity";
-  goalBox.hidden = !(codexGoalOk || agyOn);
+  goalBox.hidden = !(codexGoalOk || agyOn) || !partOn("new.goal");
   goalBox.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
   if (goalBox.hidden && goalBox.checked) goalBox.checked = false;
   if (codexGoalOk && goalBox.checked && placeBox.value !== "panel") { placeBox.value = "panel"; draft.place = "panel"; }
-  swarmBox.hidden = !agyOn;
+  swarmBox.hidden = !agyOn || !partOn("new.swarm");
   if (swarmBox.hidden && swarmBox.checked) swarmBox.checked = false;
   if (provider === "codex" && placeBox.value === "panel" && codexPanels()) {
     accountBox.closest(".fld").hidden = true;

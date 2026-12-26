@@ -154,6 +154,30 @@ pageTest('Codex Goal toggle, Antigravity Goal+Swarm toggles, and Antigravity Orc
   assert.deepEqual(agyAdd.agyOrchestrator, { planner: 'gemini-4-carbon', plannerEffort: 'high', executorEffort: 'xhigh' });
 });
 
+pageTest('a copied draft and a recipe keep Goal, Swarm and the Orchestrator’s settings, and a toggle left out in Settings is not sent', 'command=0.30.2&view=editor&compose=1', async (page, { sent }) => {
+  const orchestrator = { planner: 'gemini-4-carbon', plannerEffort: 'high', executorEffort: 'xhigh' };
+  const chosen = () => page.evaluate(() => [goalBox.checked, swarmBox.checked, agyOrchPicker.value()]);
+  await say(page, { type: 'peerDraft', available: true, from: 'sidebar' });
+  await page.evaluate(() => peerCopy.click());
+  const { requestId } = (await sent('peerDraft')).findLast((m) => m.action === 'request');
+  await say(page, { type: 'peerDraft', requestId, fields: { prompt: 'Fix the nav', provider: 'antigravity', model: 'gemini-pro-orchestrator-neon', place: 'terminal', goalMode: true, swarmMode: true, agyOrchestrator: orchestrator } });
+  assert.deepEqual(await chosen(), [true, true, orchestrator]);
+  // Kept as a recipe, and used once the form is on another agent.
+  await page.getByRole('button', { name: '+ Save recipe' }).click();
+  await page.getByLabel('New recipe name').fill('Mine');
+  await page.getByLabel('New recipe name').press('Enter');
+  await page.evaluate(() => { providerBox.value = 'claude'; providerBox.dispatchEvent(new Event('change')); });
+  assert.deepEqual(await chosen(), [false, false, undefined]);
+  await page.locator('.cmp-recipes .cd-recipe', { hasText: 'Mine' }).click();
+  assert.deepEqual(await chosen(), [true, true, orchestrator]);
+  // Left out in Settings, a toggle goes at once and the task starts without it.
+  await page.evaluate(() => saveParts({ 'new.goal': false, 'new.swarm': false }));
+  assert.deepEqual(await page.evaluate(() => [goalBox.hidden, swarmBox.hidden, agyOrchPicker.el.hidden]), [true, true, false]);
+  await page.evaluate(() => submitTask(false));
+  const [add] = await sent('add');
+  assert.deepEqual([add.goalMode, add.swarmMode, add.agyOrchestrator], [undefined, undefined, orchestrator]);
+});
+
 pageTest('a card shows its pull request once it was read, and offers both reviews', 'command=0.29.1&view=editor&open=7', async (page, { sent }) => {
   const box = page.locator('.pr-card-box');
   assert.equal(await box.count(), 0);

@@ -2,7 +2,7 @@
 // across multiple providers, accounts, models, effort levels, and permission modes.
 //
 // Five core elements wired directly to Entomatica's real engine:
-//   1. One-click Run Recipes (saved provider + model + effort + permission + ultracode + place + account pills)
+//   1. One-click Run Recipes (saved provider + model + effort + permission + ultracode, goal and swarm + place + account pills)
 //   2. Visual Effort Signal Meter (1-5 bars) & Permission Posture (dashed=plan, solid=ask/edits/auto, hazard corner=bypass)
 //   3. Drag-to-Dispatch Fleet Strip (live headroom bars, clickable running-task dots, drag queued cards onto provider docks)
 //   4. Pinned Decision Bar (surfaces needs-input / limited / interrupted cards with exact question + inline actions)
@@ -46,7 +46,9 @@
     const place = VALID_PLACES.has(placeRaw) ? placeRaw : "";
     const account = provider === "antigravity" ? "" : (typeof raw.account === "string" ? raw.account.trim().slice(0, 80) : "");
     const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim().slice(0, 40) : name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "recipe";
-    return { id, name, provider, model, effort, permission, ultracode, place, account };
+    const goalMode = raw.goalMode === true && (provider === "codex" || provider === "antigravity"), swarmMode = raw.swarmMode === true && provider === "antigravity";
+    const agyOrchestrator = provider === "antigravity" && raw.agyOrchestrator && typeof raw.agyOrchestrator === "object" ? raw.agyOrchestrator : null;
+    return { id, name, provider, model, effort, permission, ultracode, goalMode, swarmMode, agyOrchestrator, place, account };
   }
 
   function resolveRecipes(look) {
@@ -188,7 +190,7 @@
 
   function recipeMeta(r) {
     const prov = r.provider ? (PROVIDER_NAMES[r.provider] || r.provider) : "Terminal";
-    const parts = [prov.toLowerCase() === r.name.toLowerCase() ? "" : prov, r.model, r.effort && effortName(r.provider, r.effort), r.ultracode === "on" && "Ultracode", r.permission === "plan" || r.permission === "bypass" ? permissionName(r.provider, r.permission) : ""].filter(Boolean);
+    const parts = [prov.toLowerCase() === r.name.toLowerCase() ? "" : prov, r.model, r.effort && effortName(r.provider, r.effort), r.ultracode === "on" && "Ultracode", r.goalMode && "Goal", r.swarmMode && "Swarm", r.permission === "plan" || r.permission === "bypass" ? permissionName(r.provider, r.permission) : ""].filter(Boolean);
     return parts.join(" · ");
   }
 
@@ -198,7 +200,7 @@
     const pill = el("button", {
       type: "button", className: "cd-recipe",
       data: { provider: key, perm, recipe: r.id },
-      title: `Pre-fill New task with the ${r.name} preset (${recipeMeta(r)}). Nothing starts until you click Add task.`,
+      title: `Pre-fill New task with the ${r.name} preset (${[recipeMeta(r), agyOrchSummary(r.agyOrchestrator)].filter(Boolean).join(" · ")}). Nothing starts until you click Add task.`,
       onclick: () => { if (typeof applyRecipeToComposer === "function") applyRecipeToComposer(r); },
     },
       el("span", { className: "cd-dot" }),
@@ -244,7 +246,7 @@
       if (made) saveRecipesList([...recipes, made]);
       nameIn.hidden = true;
       setText(saveBtn, "+ Save recipe");
-    }, "Save the current Agent, Model, Effort, Ultracode, Permission, Place and Account as a one-click Run Recipe", "b-ghost");
+    }, "Save the current Agent, Model, Effort, Goal, Swarm, Ultracode, Permission, Place and Account as a one-click Run Recipe", "b-ghost");
     nameIn.addEventListener("keydown", (e) => {
       if (e.key === "Enter") { e.preventDefault(); saveBtn.click(); }
       else if (e.key === "Escape") { e.preventDefault(); nameIn.hidden = true; setText(saveBtn, "+ Save recipe"); }
@@ -384,7 +386,7 @@
         ageSpan(t.updatedAt, "short")),
       el("div", { className: "cd-meta" },
         el("span", { className: "cd-agent" }, el("span", { className: "cd-dot" }), providerLabel(t), modelName(t) ? ` · ${modelName(t)}` : ""),
-        effortMeterEl(t.effort, key), ultracodeEl(t),
+        effortMeterEl(t.effort, key), ultracodeEl(t), ...modeMarks(t, (textContent, title) => el("span", { textContent, title })),
         permBadgeEl(t.permission, t.provider),
         accountMark(t),
         t.isolated ? asPart("card.worktree", el("span", { textContent: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." })) : null,
@@ -445,7 +447,7 @@
         ageSpan(t.updatedAt, "short")),
       el("div", { className: "cd-meta" },
         el("span", { className: "cd-agent" }, el("span", { className: "cd-dot" }), providerLabel(t), modelName(t) ? ` · ${modelName(t)}` : ""),
-        effortMeterEl(t.effort, key), ultracodeEl(t),
+        effortMeterEl(t.effort, key), ultracodeEl(t), ...modeMarks(t, (textContent, title) => el("span", { textContent, title })),
         permBadgeEl(t.permission, t.provider),
         accountMark(t),
         ...noticeChips(t)),

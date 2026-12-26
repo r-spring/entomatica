@@ -39,11 +39,13 @@ test('Control Desk: run recipes default, sanitize, deduplicate, and strip Antigr
       { name: '   ', provider: 'claude' },
       { id: 'r2', name: 'Bad fields', provider: 'nope', effort: 'warp', permission: 'root', place: 'moon' },
       { id: 'r3', name: 'Ultra', provider: 'claude', ultracode: 'on' },
-      { id: 'r4', name: 'Not Claude', provider: 'codex', ultracode: 'on' },
+      { id: 'r4', name: 'Not Claude', provider: 'codex', ultracode: 'on', goalMode: true, swarmMode: true, agyOrchestrator: { planner: 'gemini-4-carbon' } },
+      { id: 'r5', name: 'Orchestrator', provider: 'antigravity', goalMode: true, swarmMode: true, agyOrchestrator: { planner: 'gemini-4-carbon' } },
     ],
   });
-  assert.equal(custom.length, 4);
-  assert.deepEqual(custom.map((r) => r.ultracode), ['', '', 'on', ''], 'Ultracode is Claude’s alone');
+  assert.equal(custom.length, 5);
+  assert.deepEqual(custom.map((r) => r.ultracode), ['', '', 'on', '', ''], 'Ultracode is Claude’s alone');
+  assert.deepEqual(custom.slice(2).map((r) => [r.goalMode, r.swarmMode, r.agyOrchestrator]), [[false, false, null], [true, false, null], [true, true, { planner: 'gemini-4-carbon' }]], 'Goal is for Codex and Antigravity, Swarm and the Orchestrator for Antigravity');
   assert.equal(custom[0].account, '', 'Antigravity recipes never carry an account');
   assert.equal(custom[0].effort, 'xhigh');
   assert.equal(custom[0].permission, 'bypass');

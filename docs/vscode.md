@@ -163,7 +163,11 @@ Saved prompts and model lists need the `entomatica` command 0.5.0 or later. With
 - **Attach…**, beside the prompt box, picks files in the editor and adds a line `Attached file: <path>` to the prompt for each. Nothing is copied.
 - **Own worktree** / **In the project's folder** is a button whose words say what is chosen. Click it to switch.
 - **Ultracode: On** / **Ultracode: Off**, beside it, is there for Claude on a model that has it (one that takes the effort Extra high), with a command later than 0.30.1. On, the task's Claude sessions run dynamic workflows, many agents in parallel, which use far more of the account's limits. Off, they run none by themselves, even where your own Claude settings turn it on. The next Claude task starts as you left it, unless **What new tasks start on** fixes it. **Edit** changes it on a task, and a card with it on says **Ultracode**.
-- **Settings**, under **New task**, hides what you do not use in this form. The prompt, the agent with its model and effort, Permissions, Opens in, Account and **Add task** always show.
+- **Goal: On** / **Goal: Off** is there for Codex and Antigravity, with a command later than 0.30.1. On, the agent keeps working until what the prompt asks for is done. A Codex task then opens in Codex's panel, where the prompt becomes Codex's own goal, and choosing another place turns Goal off. An Antigravity task's prompt is sent with `/goal` in front.
+- **Swarm: On** / **Swarm: Off** is there for Antigravity, with the same command. On, the prompt is sent with `/swarm` in front, and Antigravity coordinates named workers and a verifier. Goal and Swarm can both be on.
+- Goal and Swarm are off again after each task you add, and only a new conversation starts in them. **Edit** changes them on a task, and a card with them on says **Goal** or **Swarm**.
+- On one of Antigravity's Orchestrator models, **Planner** and **Executor** each have a model and an effort of their own, and the task's **Effort** is not used. **Default** is what Antigravity uses by itself. The next Antigravity task starts on the ones you chose last.
+- **Settings**, under **New task**, hides what you do not use in this form. The prompt, the agent with its model and effort, an Orchestrator's Planner and Executor, Permissions, Opens in, Account and **Add task** always show.
 
 ## Plans
 

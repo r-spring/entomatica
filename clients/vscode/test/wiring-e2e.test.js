@@ -243,7 +243,8 @@ test('peerDraft: Copy sidebar draft works end to end through the host with draft
   const a = fakeWebview('sidebar');
   const b = fakeWebview('editor');
   const detach = [client.attach(a, () => false, 'sidebar'), client.attach(b, () => false, 'editor')];
-  let draftA = { prompt: 'Refactor the parser', provider: 'codex', place: 'terminal' };
+  const orchestrator = { planner: 'gemini-4-carbon', plannerEffort: 'high', executorEffort: 'xhigh' };
+  let draftA = { prompt: 'Refactor the parser', provider: 'antigravity', model: 'gemini-pro-orchestrator-neon', place: 'terminal', goalMode: true, swarmMode: true, agyOrchestrator: orchestrator };
   let draftB = {};
   const applied = [];
   const sync = (webview, get, set) => BoardDrafts.createPeerDraftSync({
@@ -267,6 +268,7 @@ test('peerDraft: Copy sidebar draft works end to end through the host with draft
     assert.equal(applied.length, 1);
     assert.equal(applied[0][0], 'editor');
     assert.equal(draftB.prompt, 'Refactor the parser');
+    assert.deepEqual([draftB.goalMode, draftB.swarmMode, draftB.agyOrchestrator], [true, true, orchestrator], 'its modes and the Orchestrator’s settings come along');
     assert.equal(draftA.prompt, 'Refactor the parser', 'the original draft stays in place');
     assert.equal(syncB.getUiState().notice, BoardDrafts.COPY_MESSAGES.copied);
   } finally {
