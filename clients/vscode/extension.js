@@ -601,6 +601,7 @@ let agyAgent;
 const getAgyAgent = () => agyAgent || (agyAgent = new http.Agent({ keepAlive: true, maxSockets: 4 }));
 const destroyAgyAgent = () => { if (agyAgent) { agyAgent.destroy(); agyAgent = undefined; } };
 const sinkVisible = (s) => !s || typeof s.visible !== 'function' || s.visible() !== false;
+const DEFER_WHEN_HIDDEN = new Set(['state', 'board', 'events', 'screen', 'agents', 'details', 'changes', 'conflicts', 'usage', 'limits', 'finishLog', 'finishing', 'pendingFinishes']);
 
 function agyPost(url, headers, body, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
@@ -766,9 +767,9 @@ class Client {
   }
   boardName() { const r = this.root(); return vscode.workspace.name || (r ? path.basename(r) : '') || 'Board'; }
   post(message) {
-    const force = message && (message.type === 'do' || message.type === 'openCarryOn');
+    const defer = Boolean(message && DEFER_WHEN_HIDDEN.has(message.type));
     for (const s of this.sinks) {
-      if (force || sinkVisible(s)) s.webview.postMessage(message);
+      if (!defer || sinkVisible(s)) s.webview.postMessage(message);
       else s.dirty = true;
     }
   }
