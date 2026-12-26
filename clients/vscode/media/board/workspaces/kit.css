@@ -67,6 +67,7 @@ body.ws-active #board { top: 0; }
 .ws-footer { grid-area: foot; justify-content: space-between; min-height: 46px; padding: 6px var(--w-gutter); background: var(--w-surface); border-top: 1px solid var(--w-rule); gap: 10px; flex-wrap: wrap;
   .ws-filter { min-height: 30px; color: var(--w-muted); font-size: 12px; gap: 6px; padding: 4px 8px; flex: none; :is(.sti, .ic) { color: var(--tone); } &[aria-pressed=true] { background: var(--w-soft); color: var(--w-ink); border-color: var(--w-rule); } } }
 .ws-counts { gap: 4px; flex-wrap: wrap; } .ws-filter .ws-count { font: 600 12px/1.1 var(--w-mono); color: var(--tone, var(--w-ink)); }
+.ws-header > select[data-part~="bar.theme"] { width: clamp(94px, 14vw, 154px); min-width: 0; height: 30px; text-overflow: ellipsis; }
 .ws-utilities { gap: 7px; min-width: 0; max-width: 100%; flex-wrap: wrap;
   .up-pill.idle { &, .up-name { opacity: 1; color: var(--w-muted); } }
   .up-pill[data-provider=claude] { --p: var(--w-claude) !important; } .up-pill[data-provider=codex] { --p: var(--w-codex) !important; }

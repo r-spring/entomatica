@@ -138,6 +138,7 @@ function cardPart(id, sec, t) {
   if (!sec) return null;
   const how = partValue(id);
   if (how === "hidden") return null;
+  asPart(id, sec);
   if (how !== "collapsed") return sec;
   const h3 = sec.querySelector(":scope > h3"), rest = [...sec.childNodes].filter((n) => n !== h3);
   if (rest.length === 1 && rest[0].tagName === "DETAILS") return sec;

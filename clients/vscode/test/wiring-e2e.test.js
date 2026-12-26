@@ -403,10 +403,9 @@ test('Run a plan, Capability profiles and Grok panel entries are wired', () => {
   for (const name of ['entomatica.connectGrokPanel', 'entomatica.disconnectGrokPanel']) {
     assert.ok(pkg.contributes.menus.commandPalette.some((m) => m.command === name), `${name} in the palette`);
   }
-  // Four icons over the board, and nothing under "...": the rest is in the palette, and connecting a
-  // panel is a switch on the Settings page.
+  // Keep Open Board on the title bar. The view menu keeps full-text search and alternate ways into Add Task and Settings.
   assert.deepEqual(pkg.contributes.menus['view/title'].map((m) => [m.command, m.group]),
-    [['entomatica.addTask', 'navigation@1'], ['entomatica.openBoard', 'navigation@2'], ['entomatica.search', 'navigation@3'], ['entomatica.openSettings', 'navigation@4']]);
+    [['entomatica.addTask', 'board@1'], ['entomatica.openBoard', 'navigation@2'], ['entomatica.search', 'board@3'], ['entomatica.openSettings', 'board@4']]);
   assert.deepEqual(Object.keys(pkg.contributes.configuration.properties).filter((key) => key.startsWith('entomatica.speech.')),
     ['entomatica.speech.provider', 'entomatica.speech.language', 'entomatica.speech.silenceSeconds']);
   for (const type of ['claudeConnect', 'claudeDisconnect', 'codexConnect', 'codexDisconnect', 'grokConnect', 'grokDisconnect']) assert.ok(source('extension.js').includes(`case '${type}':`), type);

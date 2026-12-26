@@ -36,7 +36,16 @@ const BoardTheme = (() => {
     ["colorblind", ["#e69f00", "#009e73", "#56b4e9", "#999999", "#6e6e6e", "#d55e00", "#4a9fe0", "#f0e442", "#cc79a7"], ["#b86e00", "#007a5a", "#0072b2", "#6e6e6e", "#9a9a9a", "#b84a00", "#005a8c", "#8a7f00", "#a8558a"]],
     ["mono", ["#f5f5f5", "#c8c8c8", "#a8a8a8", "#808080", "#5c5c5c", "#d0d0d0", "#b0b0b0", "#909090", "#707070"], ["#111111", "#333333", "#555555", "#777777", "#9a9a9a", "#222222", "#444444", "#666666", "#888888"]],
   ].map(([k, d, l]) => [k, { dark: zip(P_KEYS, d), light: zip(P_KEYS, l) }]));
-  const PALETTES = [["editor", "Follow VS Code"], ["harbour", "Harbour · Auto"], ["harbour-dark", "Harbour Dark"], ["harbour-light", "Harbour Light"], ["vivid", "Vivid"], ["soft", "Soft"], ["colorblind", "Color-blind safe"], ["mono", "Monochrome"]];
+  // Full palettes include geometry and typography as well as status colors.
+  const LOOKS = {
+    paper: zip(H_KEYS, ["#F2EDE2", "#EAE4D7", "#FFFCF5", "#FFFCF5", "#FAF6EC", "#34312B", "#665F53", "#251F18", "#8B3922", "#BEB29F", "#963F26", "#FFFFFF", "#74311D", "#EFE5D5", "#EDDAC6", "#12665D", "#AD242E", "#9D4500", "#076A56", "#24558C", "#665F53", "#53654B", "#983B1C", "#265984", "#166442", "#754693"],
+      { ...H_BASE, cornerRadius: 2, statusStripeWidth: 2, fontFamily: "Georgia, serif" }),
+    spruce: zip(H_KEYS, ["#0E1C19", "#10221E", "#172D27", "#1D362F", "#10211C", "#DFEDE5", "#ACC6BA", "#F4FFF7", "#91E8CC", "#426358", "#BCE77D", "#14240F", "#D4F59B", "#274439", "#315345", "#FFD889", "#FFA7A3", "#FFC476", "#BCE77D", "#75D7F2", "#C6BDE9", "#A4B8AD", "#FFBE99", "#92D9FF", "#ABE99C", "#DEB7FF"],
+      { ...H_BASE, scale: 100, cornerRadius: 11, statusStripeWidth: 3, borderWidth: 0 }),
+    graphite: zip(H_KEYS, ["#151519", "#19191F", "#222229", "#282830", "#1B1B21", "#E3E3EA", "#B5B5C5", "#FFFFFF", "#C1B6FF", "#484857", "#BDAAFF", "#1C1332", "#D6CAFF", "#33323C", "#403856", "#A5D7FF", "#FF989F", "#FFBC69", "#8ADBC3", "#97C5FF", "#C1BBD6", "#ADADBD", "#FFAF8F", "#92CBFF", "#8AE2AA", "#D4A7FF"],
+      { ...H_BASE, scale: 100, density: "compact", cornerRadius: 0, statusStripeWidth: 2, providerEdgeWidth: 1 }),
+  };
+  const PALETTES = [["editor", "Follow VS Code"], ["paper", "Paper"], ["spruce", "Spruce"], ["graphite", "Graphite"], ["harbour", "Harbour · Auto"], ["harbour-dark", "Harbour Dark"], ["harbour-light", "Harbour Light"], ["vivid", "Vivid"], ["soft", "Soft"], ["colorblind", "Color-blind safe"], ["mono", "Monochrome"]];
   const AGENTS = ["claude", "codex", "grok", "antigravity"];
   const COLOR_VARS = [
     ["needsYou", ["--needs", "--status-needs-input"]], ["review", ["--review", "--status-review"]], ["running", ["--running", "--status-running"]],
@@ -54,6 +63,79 @@ const BoardTheme = (() => {
     boardBackground: "--bg", columnBackground: "--bg", cardBackground: "--card", inputBackground: "--input", text: "--fg", mutedText: "--muted", accentHover: "--btn-hover", hoverBackground: "--sec", selectionBackground: "--selbg",
   };
 
+  // Generate visual controls from the same catalog as Settings. A theme cannot
+  // change shortcuts, notification delivery, approvals, or protected controls.
+  const behavior = new Set(["strip.pillMenu", "card.drag", "new.pasteFiles", "new.mention", "control.dockDrop", "control.pods"]);
+  // Hiding these fields also changes the launch payload. Only style them here.
+  const launchFields = new Set(["new.title", "new.after", "new.checks", "new.worktree", "new.ultracode", "new.goal", "new.swarm"]);
+  const visualParts = new Map();
+  for (const p of PART_LIST.parts) {
+    if (behavior.has(p.id) || launchFields.has(p.id) || p.always || p.person || p.theme || p.at || /^(keys|msg|vscode|layout)\./.test(p.id) || /^bell\.(finished|error|other|keep)$/.test(p.id)) continue;
+    const key = "part." + p.id, group = PART_LIST.groups.find(([id]) => p.id.startsWith(id + "."))[1];
+    const options = p.kind ? partChoices(p) : [["on", "Show"], ["off", "Hide"]];
+    const spec = p.kind === "number" ? { type: "integer", minimum: p.min, maximum: p.max }
+      : p.kind === "color" ? { type: "string", pattern: HEX, "x-control": "color" }
+      : { type: "string", enum: options.map(([v]) => v), options };
+    CONTROLS[key] = { ...spec, title: p.name, "x-group": group };
+    if (p.var) TOKENS[key] = p.var;
+    visualParts.set(key, p);
+  }
+  // Files contain known part ids and typed values only. Selectors stay in the client.
+  const surfaces = new Map([
+    ["header", ["Board header", ".ea-bar, .ws-header"]], ["tiles", ["Task cards", ".tile, .srow, .tb tr.r"]],
+    ["detail", ["Open card", ".card.d"]], ["composer", ["New task", "section.form.cmp"]],
+    ["buttons", ["Buttons", ".b, .ws-btn"]], ["fields", ["Fields", ".vs :is(input, textarea, select)"]],
+    ["menus", ["Menus", ".menu, .menu-item"]], ["accounts", ["Accounts", ".accounts, .account"]],
+    ["chat", ["Chat", ".cb-drawer"]], ["notifications", ["Notifications", ".nf-pop"]],
+    ["settings", ["Settings", "dialog.settings"]], ["editor", ["Theme editor", ".theme-editor"]],
+    ["horizon", ["Long Horizon", ".lh-inspector"]], ["prs", ["Pull requests", ".pr-dialog"]],
+  ]);
+  const selectors = {
+    "filter.none": ".none[data-ea-empty]", "card.agents": ".ag-strip", "notice.tips": ".ea-tip",
+    "new.title": "#task-title", "act.cancelSchedule": '[data-card-action="schedule"][data-cancel]',
+    "act.schedule": '[data-card-action="schedule"]:not([data-cancel])',
+    "strip.newTask": ".task-btn", "card.title": ".tt", "card.question": ".asks", "card.more": '[data-focus-key^="more:"]',
+    "open.title": ".d-title", "open.now": '[data-sec="now"]', "open.typeBox": ".type-in textarea",
+    "open.finishStop": ".finish-stop", "open.delegationLog": ".deleg-sec", "open.screen": ".screen",
+    "new.prompt": "#task-prompt", "new.reason": "#ea-reason", "new.orchestrator": ".cmp-orch",
+    "acct.manage": ".account-login", "bell.needsYou": ".nf-item.k-needs-you", "notice.error": ".note.err",
+  };
+  for (const p of PART_LIST.parts) {
+    const [group, name] = p.id.split(".");
+    if ((p.kind && p.kind !== "section") || ["keys", "vscode", "motion", "msg"].includes(group)) continue;
+    if (behavior.has(p.id)) continue;
+    if (group === "bell" && !p.css && !selectors[p.id]) continue;
+    const action = group === "act" && !["addSubtask", "edit", "settings"].includes(name);
+    const css = p.css || selectors[p.id] || (action ? '[data-card-action="' + name + '"]' : '[data-part~="' + p.id + '"]');
+    surfaces.set(p.id, [PART_LIST.groups.find(([id]) => id === group)[1] + " · " + p.name, css]);
+  }
+  const styles = {
+    color: { title: "Text", pattern: HEX, "x-control": "color" },
+    background: { title: "Background", pattern: HEX, "x-control": "color" },
+    "font-size": { title: "Text size (px)", type: "integer", minimum: 10, maximum: 32 },
+    "border-radius": { title: "Corners (px)", type: "integer", minimum: 0, maximum: 32 },
+  };
+  const styleKey = (id, property) => "style." + id + "." + property;
+  for (const id of surfaces.keys()) for (const [property, spec] of Object.entries(styles)) CONTROLS[styleKey(id, property)] = spec;
+  let styleSheet, previousStyles = "";
+  function applyStyles(props, hc) {
+    const rules = [];
+    for (const [id, [, css]] of surfaces) {
+      const declarations = [];
+      for (const [property, spec] of Object.entries(styles)) {
+        const value = props?.[styleKey(id, property)];
+        if (value !== undefined && !(hc && spec.pattern)) declarations.push(property + ":" + value + (spec.pattern ? "" : "px") + " !important");
+      }
+      if (declarations.length) rules.push(css + "{" + declarations.join(";") + "}");
+    }
+    const text = rules.join("\n");
+    if (previousStyles === text || typeof CSSStyleSheet !== "function") return;
+    if (!styleSheet) {
+      styleSheet = new CSSStyleSheet();
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, styleSheet];
+    }
+    styleSheet.replaceSync(text); previousStyles = text;
+  }
   const record = (v) => !!v && typeof v === "object" && !Array.isArray(v), compiled = new Map();
   const matches = (v, p) => { if (!compiled.has(p)) compiled.set(p, new RegExp(p)); return compiled.get(p).exec(v)?.[0] === v; };
   function propertyError(v, c) {
@@ -97,6 +179,7 @@ const BoardTheme = (() => {
   function source(look, k) {
     const p = typeof look?.palette === "string" ? look.palette : "editor";
     if (!p || p === "editor") return [{}, false];
+    if (Object.hasOwn(LOOKS, p)) return [LOOKS[p], true];
     if (Object.hasOwn(PRESETS, p)) return [k === "hc" ? {} : PRESETS[p][k === "light" ? "light" : "dark"], false];
     const saved = p.startsWith("theme:") && readThemes(look).find((r) => r.id === p.slice(6));
     if (saved) return [saved.theme.properties, true];
@@ -124,14 +207,31 @@ const BoardTheme = (() => {
       for (const [p, f] of [["cardBackground", "themeCard"], ["selectionBackground", "themeSelection"], ["hoverBackground", "themeHover"], ["focus", "themeFocus"]]) if (props[p] !== undefined) data[f] = "1";
     }
     if (props.cornerRadius === 6) { vars["--r-card"] = "6px"; vars["--r-ctl"] = "4px"; vars["--r-pop"] = "8px"; data.radius = "1"; }
+    if (!hc) {
+      const workspace = { background: "boardBackground", surface: "cardBackground", ink: "text", muted: "mutedText", button: "accentText", accent: "accent", "needs-input": "needsYou" };
+      for (const name of [...Object.keys(workspace), "review", "running", "queued", "done", ...AGENTS]) {
+        const value = props[workspace[name] || name];
+        if (value) vars["--theme-w-" + name] = value;
+      }
+    }
     return { colors, vars, data, agentColors };
   }
   const resolve = (look, k, own) => { const [props, theme] = source(look, k); return resolveWith({ ...props, ...own }, k, theme, look); };
 
-  let preview, lastIn = "", lastOut = "", setVars = [], setData = [], themeRev = 0, lastLookRef, lastKind, lastPreview, lastPartsSig;
+  let lastProps, wasPreview, preview, lastIn = "", lastOut = "", setVars = [], setData = [], themeRev = 0, lastLookRef, lastKind, lastPreview, lastPartsSig;
   function apply(look) {
     look = record(look) ? look : {};
-    const k = kind(), pSig = typeof partsSig === "function" ? partsSig() : "";
+    const k = kind();
+    const palette = (preview || look).palette;
+    const props = preview?.properties || (typeof palette === "string" && palette.startsWith("theme:") ? source(look, k)[0] : null);
+    if (props !== lastProps || k !== lastKind) applyStyles(props, k === "hc");
+    if (props !== lastProps || !!preview !== wasPreview || k !== lastKind) {
+      lastProps = props; wasPreview = !!preview;
+      const values = {};
+      for (const [key, p] of visualParts) if (props && Object.hasOwn(props, key) && !(k === "hc" && p.kind === "color")) values[p.id] = p.kind ? props[key] : props[key] === "on";
+      setThemeParts(values, wasPreview);
+    }
+    const pSig = typeof partsSig === "function" ? partsSig() : "";
     if (look === lastLookRef && k === lastKind && preview === lastPreview && pSig === lastPartsSig) return false;
     lastLookRef = look; lastKind = k; lastPreview = preview; lastPartsSig = pSig;
     const p = typeof look.palette === "string" ? look.palette : "editor";
@@ -174,6 +274,24 @@ const BoardTheme = (() => {
   const exportBtn = button("Export theme", () => submit("export"), "Save the current theme settings to a JSON file on disk.");
   const saveBtn = el("button", { cls: "b b-pri", type: "submit", text: "Save theme", title: "Save this theme and apply it across all Entomatica views." });
   const fieldFor = (l, c, id = c.id) => { const f = field(l, c), lb = f.querySelector("label"); if (lb) lb.htmlFor = id; return f; };
+  const target = fillSelect(el("select", { id: "theme-target" }), [...surfaces].map(([id, [name]]) => [id, name]));
+  const styleGrid = el("div", { cls: "theme-grid" });
+  const partInspector = el("details", { cls: "theme-group" }, el("summary", { text: "Style an individual part" }), fieldFor("Part", target), styleGrid);
+  function showTarget() {
+    styleGrid.replaceChildren();
+    for (const [property, spec] of Object.entries(styles)) {
+      const key = styleKey(target.value, property);
+      const input = el("input", { id: "theme-" + property, type: spec.pattern ? "text" : "number", placeholder: "Default", value: draft.properties[key] ?? "" });
+      if (spec.pattern) input.maxLength = 9;
+      else { input.min = spec.minimum; input.max = spec.maximum; }
+      const swatch = spec.pattern && el("input", { type: "color", ariaLabel: spec.title, value: draft.properties[key]?.slice(0, 7) || "#000000" });
+      const entry = { input, swatch, spec };
+      input.oninput = () => updateField(key, entry);
+      if (swatch) swatch.oninput = () => { input.value = swatch.value; input.oninput(); };
+      styleGrid.append(fieldFor(spec.title, swatch ? el("span", { cls: "theme-color" }, swatch, input) : input, input.id));
+    }
+  }
+  target.onchange = showTarget;
   const dialog = el("dialog", { cls: "vs theme-editor", ariaLabel: "Appearance",
     on: { keydown: (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); dialog.close(); } }, cancel: (e) => { e.preventDefault(); dialog.close(); }, close: () => { clearTimeout(timer); preview = undefined; render(); } } },
     el("header", { cls: "row" }, el("h3", { text: "Appearance" }), el("span", { cls: "sp" }), button("Cancel preview", () => dialog.close(), "Discard unsaved preview changes and close Appearance.", "b-ghost")),
@@ -182,7 +300,7 @@ const BoardTheme = (() => {
         el("div", { cls: "theme-picker" }, fieldFor("Theme", picker), button("Duplicate theme", duplicate, "Make an editable copy of the currently selected theme."), importBtn, exportBtn),
         fieldFor("Theme name", nameInput),
         button("Restore default theme", () => { showError(); saveLook({ palette: "editor" }); loadDraft("editor"); status.textContent = "Default theme restored."; picker.focus(); }, "Reset board colors and typography back to the default VS Code theme.", "b-ghost"),
-        contrast, groupsBox)),
+        contrast, partInspector, groupsBox)),
       el("footer", { cls: "theme-footer" }, status, error, saveBtn)));
 
   let draft, library = [], timer;
@@ -195,6 +313,7 @@ const BoardTheme = (() => {
     if (!inputs.size) buildInputs();
     if (!dialog.isConnected) document.body.append(dialog);
     dialog.show();
+    const find = groupsBox.querySelector("input[type=search]"); find.value = ""; find.oninput();
     const look = record(state.look) ? state.look : {};
     contrast.hidden = !isHighContrast(); showError(); loadDraft(typeof look.palette === "string" ? look.palette : "editor"); picker.focus();
   }
@@ -208,7 +327,7 @@ const BoardTheme = (() => {
   }
   function setDraft({ choice = "draft", id = "", name = "", properties, unsaved = false }) {
     draft = { choice: unsaved ? "draft" : choice, id, unsaved, properties: { ...properties }, baseName: name, baseJson: JSON.stringify(properties) };
-    nameInput.value = name;
+    nameInput.value = name; showTarget();
     fillSelect(picker, [...PALETTES, ...library.map((r) => ["theme:" + r.id, r.theme.name]), ...(unsaved ? [["draft", "Unsaved theme"]] : [])]);
     picker.value = draft.choice;
     for (const [, { input }] of inputs) { input.setCustomValidity(""); input.removeAttribute("aria-invalid"); }
@@ -226,8 +345,9 @@ const BoardTheme = (() => {
   function buildInputs() {
     const groups = new Map();
     for (const [key, spec] of Object.entries(CONTROLS)) {
+      if (key.startsWith("style.")) continue;
       const id = `board-theme-${key}`;
-      const input = spec.enum ? fillSelect(el("select", { id }), [["", "Default"], ...spec.enum.map((v) => [v, v[0].toUpperCase() + v.slice(1)])])
+      const input = spec.enum ? fillSelect(el("select", { id }), [["", "Default"], ...(spec.options || spec.enum.map((v) => [v, v[0].toUpperCase() + v.slice(1)]))])
         : el("input", spec.type === "integer" ? { id, type: "number", min: spec.minimum, max: spec.maximum, step: 1, placeholder: "Default" } : { id, type: "text", maxLength: spec.maxLength ?? 9, placeholder: "Default", spellcheck: false });
       const swatch = spec["x-control"] === "color" ? el("input", { type: "color", ariaLabel: spec.title, title: spec.title }) : undefined;
       const entry = { input, swatch, spec }; inputs.set(key, entry);
@@ -237,7 +357,17 @@ const BoardTheme = (() => {
       if (!groups.has(g)) groups.set(g, el("details", { cls: "theme-group", open: g === G_C }, el("summary", { text: g }), el("div", { cls: "theme-grid" })));
       groups.get(g).lastElementChild.append(fieldFor(spec.title, swatch ? el("span", { cls: "theme-color" }, swatch, input) : input, id));
     }
-    groupsBox.replaceChildren(...groups.values());
+    const find = el("input", { type: "search", ariaLabel: "Find theme controls", placeholder: "Find a color, button or board part…" });
+    const rows = [...groups].map(([name, group]) => ({ name, group, fields: [...group.querySelectorAll(".fld")] }));
+    find.oninput = () => {
+      const q = find.value.trim().toLowerCase();
+      for (const { name, group, fields } of rows) {
+        for (const f of fields) f.hidden = !((name + " " + f.querySelector("label").textContent).toLowerCase().includes(q));
+        group.hidden = fields.every((f) => f.hidden);
+        group.open = q ? !group.hidden : name === G_C;
+      }
+    };
+    groupsBox.replaceChildren(find, ...groups.values());
   }
   function updateField(key, { input, swatch, spec }) {
     showError();
@@ -280,8 +410,8 @@ const BoardTheme = (() => {
     if (action === "save" && same() && !draft.id) { saveLook({ palette: draft.choice }); status.textContent = "Theme saved."; picker.focus(); return; }
     const name = nameInput.value.trim() || (action === "export" ? label(draft.choice) : "");
     nameInput.required = action === "save"; nameInput.setCustomValidity(name ? "" : "Enter a theme name.");
-    const invalid = [nameInput, ...[...inputs.values()].map(({ input }) => input)].find((i) => !i.checkValidity());
-    if (invalid) { const g = invalid.closest("details"); if (g) g.open = true; invalid.reportValidity(); invalid.focus(); return; }
+    const invalid = [nameInput, ...styleGrid.querySelectorAll("input"), ...[...inputs.values()].map(({ input }) => input)].find((i) => !i.checkValidity());
+    if (invalid) { const find = groupsBox.querySelector("input[type=search]"); find.value = ""; find.oninput(); const g = invalid.closest("details"); if (g) g.open = true; invalid.reportValidity(); invalid.focus(); return; }
     let theme;
     try { theme = validate({ version: VERSION, name, properties: draft.properties }); } catch (e) { fail(e.message, action === "export" ? exportBtn : saveBtn); return; }
     if (action === "export") { send("exportTheme", { name: theme.name, text: `${JSON.stringify(theme, null, 2)}\n` }); return; }

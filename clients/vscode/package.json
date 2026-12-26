@@ -345,7 +345,7 @@
         {
           "command": "entomatica.addTask",
           "when": "view == entomatica.board && !entomatica.off.addTask",
-          "group": "navigation@1"
+          "group": "board@1"
         },
         {
           "command": "entomatica.openBoard",
@@ -355,12 +355,12 @@
         {
           "command": "entomatica.search",
           "when": "view == entomatica.board && entomatica.on && entomatica.newer && !entomatica.off.search",
-          "group": "navigation@3"
+          "group": "board@3"
         },
         {
           "command": "entomatica.openSettings",
           "when": "view == entomatica.board",
-          "group": "navigation@4"
+          "group": "board@4"
         }
       ],
       "comments/comment/title": [

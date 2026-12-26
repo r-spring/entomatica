@@ -93,7 +93,7 @@ const Entomatica = (() => {
 
   function build(ui) {
     const { profile: p, def: d, root } = ui;
-    for (const [k, v] of Object.entries(p.colors)) root.style.setProperty(`--w-${k}`, v);
+    for (const [k, v] of Object.entries(p.colors)) root.style.setProperty(`--w-${k}`, v !== d.colors[k] ? v : `var(--theme-w-${k}, ${v})`);
     root.style.setProperty("--w-size", `${p.textSize}px`); root.style.setProperty("--w-space", p.density === "compact" ? "0.74" : p.density === "roomy" ? "1.24" : "1");
     Object.assign(root.dataset, { workspace: d.id, inspector: p.inspector, composer: p.composer, type: p.font, nav: p.navigation });
     const back = Object.assign(tool("Back", icon("left"), eaReturn, "ws-back"), { title: "Return to the previous card or view." });

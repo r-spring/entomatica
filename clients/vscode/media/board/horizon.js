@@ -165,7 +165,7 @@ function previewHorizonCase(reply) {
   box.open(); (local.open ? local.querySelector("select") : plan).focus();
 }
 
-const horizonComposer = button("Long Horizon", requestHorizonCase, "", "b-sec");
+const horizonComposer = asPart("horizon.composer", button("Long Horizon", requestHorizonCase, "", "b-sec"));
 horizonComposer.hidden = true; horizonComposer.classList.add("horizon-btn");
 composerBox.querySelector(".cmp-h h3").after(horizonComposer);
 promptBox.addEventListener("input", () => { horizonComposer.disabled = !promptBox.value.trim(); });

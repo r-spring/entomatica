@@ -80,6 +80,7 @@ body {
 .theme-scroll { overflow: auto; min-height: 0; }
 .theme-fields { display: grid; gap: 8px; min-width: 0; margin: 0; padding: 8px 10px; border: 0; > button { justify-self: start; } }
 .theme-picker { display: flex; flex-wrap: wrap; align-items: end; gap: 4px; > .fld { flex: 1 1 100%; } }
+.theme-groups > input[type=search] { box-sizing: border-box; width: 100%; margin-bottom: 8px; }
 .theme-group { padding: 6px 0; border-top: 1px solid var(--hair); > summary { cursor: pointer; color: var(--strong); } }
 .theme-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(134px, 100%), 1fr)); gap: 7px; padding: 6px 2px 2px; }
 .theme-footer { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px; padding: 7px 10px; border-top: 1px solid var(--hair); > button { grid-column: 2; grid-row: 1; } }

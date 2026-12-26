@@ -5,7 +5,7 @@
 // Changed: standalone CLI actions, interactive card terminal (F89), unified createAgentFields +
 // dialogBox + clampPopup + rpcGate across Composer/Carry on/Edit, unified Codex & Grok panel notices.
 
-const PLACE_WORDS = { terminal: "This terminal", held: "Keeps running", panel: "Claude’s panel" };
+const PLACE_WORDS = { terminal: "VS Code terminal", held: "Terminal", panel: "Claude’s panel" };
 const PANEL_NAMES = { antigravity: "Antigravity’s panel", codex: "Codex’s panel", grok: "Grok’s panel" };
 const panelName = (t) => PANEL_NAMES[t.provider] || "Claude’s panel";
 const placeWords = (t) => (t.place === "panel" ? panelName(t) : PLACE_WORDS[t.place] || t.place);
@@ -181,6 +181,7 @@ function statusLine(t) {
 
 function taskAction(t, label, type, title, kind = "b-sec", iconName, extra) {
   const b = button(label, (e) => { e.stopPropagation(); send(type, { id: t.n, ...extra }); }, title, kind, iconName);
+  if (type === "schedule" && extra?.how === "cancel") b.dataset.cancel = "1";
   b.dataset.cardAction = type; b.dataset.focusKey = `act:${t.id}:${label}`; return b;
 }
 function startHint(t) {
@@ -435,7 +436,7 @@ function nowBlocks(t) {
   if (waiting(t)) blocks.push(mutedP(startHint(t) + ". Start stays off until then."));
   if (scheduledNow(t)) {
     const held = scheduleHeldWhy(t);
-    blocks.push(mutedP(`${scheduleWords(t)}. An editor window with this board open starts it by itself then, once a slot is free, as Start would. Start stays available, and starting it now cancels the schedule.`));
+    blocks.push(asPart("card.schedule", mutedP(`${scheduleWords(t)}. An editor window with this board open starts it by itself then, once a slot is free, as Start would. Start stays available, and starting it now cancels the schedule.`)));
     if (held) blocks.push(el("p", { cls: "warn", role: "status", text: `Its time has come, but ${held} It waits for your Start, and its schedule is kept.` }));
   }
   blocks.push(finishStopView(t), conflictRadarView(t));
@@ -540,8 +541,7 @@ function openCarryOn(t, from = "") {
   ({ dlgObj, af } = mountAgentDialog("task-editor carry-on", `Carry on #${t.id}`, `Carry on ${t.title}`, [handoff, button("Cancel", () => dlgObj.close(), "Close and change nothing.", "b-sec"), go],
     { initial: { provider: initProvider, model: initSame ? t.model : "", effort: initSame ? t.effort : "", permission: initSame ? t.permission : "", place: limited && codexPanelTask(t) ? "terminal" : t.place, account: initSame ? t.account : "" },
       keep: { provider: t.provider, account: t.account, effort: t.effort, permission: t.permission, place: t.place }, unset: { model: !t.model, effort: !t.effort, permission: !t.permission },
-      providerTip: "Which agent and signed-in account go on with it.", modelTip: "Type a custom model ID.", effortTip: "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost.",
-      placeTip: "Where the new conversation opens: a terminal in this window, one that keeps running, or the agent’s own panel." },
+      providerTip: "Which agent and signed-in account go on with it.", modelTip: "Type a custom model ID.", effortTip: "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost." },
     { onProvider: () => { touched = true; const s = same() ? t : providerStart(af.providerOf()); af.agentPicked({ ...s, account: af.accountOf() }); }, onAccount: () => { touched = true; }, onClose: () => { if (carryForm?.take === take) carryForm = null; } }));
   dlgObj.dlg.append(el("div", { cls: "form" }, room, field("Start from", start, startNote), el("div", { cls: "cmp-grid" }, af.fields), af.modelLine),
     mutedP([live ? "Its session is ended first. You confirm that." : !freeSlot() && `All ${state.limit} slots are in use, so it waits in Queued.`, t.schedule && "Its scheduled start is cancelled.", "Its old conversation is kept and is not copied."].filter(Boolean).join(" ")));
@@ -623,7 +623,11 @@ function typeInView(t, lineOnly = false) {
     ariaLabel: lineOnly ? `Send a message to the conversation of ${t.title}` : `Type into the live session of ${t.title}`, data: { focusKey: `type:${id}` }, attr: { autocomplete: "off", spellcheck: "false" },
     on: { input: () => { if (box.value) typeDrafts.set(id, box.value); else typeDrafts.delete(id); }, keydown: (e) => { if (e.key !== "Enter" || e.isComposing || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || !box.value.trim()) return; e.preventDefault(); const text = box.value; typeAsk += 1; typeSent.set(typeAsk, { id, text }); typeDrafts.delete(id); box.value = ""; send("typeIn", { id: t.n, text, ask: typeAsk }); } },
   });
-  const keys = lineOnly ? [] : TYPE_KEYS.map(([l, key, title]) => Object.assign(button(l, (e) => { e.stopPropagation(); send("typeIn", { id: t.n, key }); }, title, "b-sec"), { dataset: { focusKey: `typekey:${id}:${key}` } }));
+  const keys = lineOnly ? [] : TYPE_KEYS.map(([l, key, title]) => {
+    const b = button(l, (e) => { e.stopPropagation(); send("typeIn", { id: t.n, key }); }, title, "b-sec");
+    b.dataset.focusKey = `typekey:${id}:${key}`;
+    return b;
+  });
   const note = !lineOnly ? "This types into the live session, as if you typed in its terminal. Enter sends the line, and each key is pressed at once. Show opens the terminal itself."
     : t.provider === "codex" || t.provider === "grok" ? `Enter sends the line to its conversation in ${panelName(t)} as your own message, through the window that opened it, once no turn is running. Open panel shows the conversation.` : "Enter sends the line to its conversation in Antigravity’s panel as your own message, from the window that opened it. Open panel shows the conversation.";
   return el("div", { cls: "type-in", role: "group", ariaLabel: `${lineOnly ? "Send to" : "Type into"} ${t.title}` }, box, el("div", { cls: "type-keys" }, dictateButton(`type:${t.n}`, "b-sec"), keys), mutedP(note));
@@ -646,7 +650,7 @@ function detailsView(t) {
     t.account ? ["Account", t.account] : moved && ["Account", "This computer’s sign-in"], moved && ["Account usage", moved.text, moved.title], t.permission && ["Permissions", permissionName(t.provider, t.permission)],
     delegationFacts(t), backgroundFacts(t), t.sessionId && ["Conversation", t.sessionId], t.attempt > 1 && ["Attempt", String(t.attempt)], t.pid && ["Process", String(t.pid)], t.exitCode != null && ["Exit code", String(t.exitCode)],
     ["Created", stamp(t.createdAt)], ["Changed", stamp(t.updatedAt)]].filter(Boolean);
-  return [el("dl", { cls: "facts" }, facts.flatMap(([k, v, title]) => [el("dt", { text: k }), el("dd", { ...(title ? { title } : {}), ...(typeof v === "string" ? { text: v } : {}) }, typeof v === "string" ? null : v)])),
+  return [el("dl", { cls: "facts" }, facts.flatMap(([k, v, title]) => [el("dt", { text: k }), el("dd", { ...(k === "Account usage" ? { data: { part: "card.usage" } } : {}), ...(title ? { title } : {}), ...(typeof v === "string" ? { text: v } : {}) }, typeof v === "string" ? null : v)])),
     typeof ran?.note === "string" && ran.note.trim() && mutedP(ran.note.trim(), { cls: "muted ran-note" })];
 }
 
@@ -745,12 +749,9 @@ const showTitleBox = () => partOn("new.title");
 const titleLabel = el("label", { cls: "vh", htmlFor: "task-title", text: "Task title", hidden: !showTitleBox() });
 const titleBox = el("input", { type: "text", id: "task-title", cls: "cmp-title", placeholder: "Title (optional: the prompt’s first line is used)", maxLength: 200, value: draft.title || "", ariaLabel: "Task title", hidden: !showTitleBox() });
 const promptBox = el("textarea", { id: "task-prompt", rows: 4, placeholder: "What should it do?", title: "Describe what you want the agent to do. Press Ctrl+Enter to add and start right away, or click Queue task to hold it in Queued.", value: draft.prompt || "", attr: { "aria-describedby": "ea-prompt-hint ea-reason" } });
-function panelPlaces(provider) {
-  if (provider === "claude") return [["panel", "Opens in Claude’s panel"]];
-  if (provider === "antigravity" && agyPanels()) return [["panel", "Opens in Antigravity’s panel"]];
-  if (provider === "codex" && codexPanels()) return [["panel", "Opens in Codex’s panel"]];
-  if (provider === "grok" && grokPanels()) return [["panel", "Opens in Grok’s panel"]];
-  return [];
+function panelAvailable(provider) {
+  return provider === "claude" || (provider === "antigravity" && agyPanels())
+    || (provider === "codex" && codexPanels()) || (provider === "grok" && grokPanels());
 }
 const providerStart = (provider) => {
   const defs = boardPref("defaults", null), s = BoardStart.forProvider(provider, { defaults: defs, last: boardPref("last." + provider, null), recent: boardPref("new-task", null) }), kept = boardPref("account." + provider, null);
@@ -758,10 +759,9 @@ const providerStart = (provider) => {
   return s;
 };
 const composerFields = createAgentFields({
-  allowEmpty: true, datalistId: "task-models", autoWire: false, placeLabelPrefix: true, providerLabel: "", shown: () => !!boardUi.compose,
+  allowEmpty: true, datalistId: "task-models", autoWire: false, providerLabel: "", shown: () => !!boardUi.compose,
   initial: { provider: PROVIDER_NAMES[draft.provider] ? draft.provider : "", account: draft.account || "", model: draft.model || "", effort: draft.effort || "", permission: draft.permission || "" },
   providerTip: "Choose which AI agent and signed-in account run this task, or pick No agent to open a plain terminal with a program you choose.", effortTip: "How hard the model thinks before answering. Higher effort gives deeper reasoning but takes longer and uses more quota.",
-  placeTip: "Where the session opens: This terminal (ends if its tab closes), Terminal that keeps running (survives closing VS Code), or the agent’s own IDE panel.",
 });
 const { provider: providerBox, providerOf: composerProvider, accountOf: composerAccount, setChoice: setComposerChoice, agentField, model: modelBox, modelList, effort: effortBox, permission: permissionBox, place: placeBox, accountRoom, accountNote, menu: modelPicker, allowed: permissionPicker } = composerFields;
 const composerPanelNotes = panelPlaceNotes(composerProvider, () => placeBox.value, () => permissionBox.value);
@@ -871,8 +871,8 @@ function syncPromptRow() {
   if (key !== promptRowKey) {
     promptRowKey = key; promptRow.hidden = !on.length && !manage && !save;
     replaceKids(promptRow, shown ? [el("span", { text: "Prompts" }), ...on.map((p) => button(p.name, () => requestPrompt(p), promptTip(p))),
-      save && button("Save as prompt…", () => send("promptSave", { text: promptBox.value }), "Save the words in the prompt box as a prompt with a button of its own. Write {{subject}} where the subject goes: the words in the box when you press its button."),
-      manage && button("Manage…", () => send("promptManage"), "Switch saved prompts on or off, or delete one. You confirm a delete first."), promptUndo] : []);
+      save && asPart("new.savePrompt", button("Save as prompt…", () => send("promptSave", { text: promptBox.value }), "Save the words in the prompt box as a prompt with a button of its own. Write {{subject}} where the subject goes: the words in the box when you press its button.")),
+      manage && asPart("new.managePrompts", button("Manage…", () => send("promptManage"), "Switch saved prompts on or off, or delete one. You confirm a delete first.")), promptUndo] : []);
   }
   paintPromptNote();
 }
@@ -919,6 +919,10 @@ const taskForm = el("section", { cls: "form cmp" }, subtaskOf, recipeBarSlot,
   noAgentNote,
   el("div", { cls: "cmp-grid" }, agentField, field("", modelPicker.pick, modelBox, modelList), field("", effortBox), field("", permissionBox, permissionPicker.note), field("", placeBox, composerPanelNotes.el)),
   agyOrchPicker.el, modelPicker.line, orderRow, el("div", { cls: "cmp-opts" }, worktreeBox, goalBox, swarmBox, ultracodeBox), eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
+asPart("new.goal", goalBox); asPart("new.swarm", swarmBox); asPart("new.runPlan", planButton);
+asPart("new.loadHandoff", loadButton); asPart("new.previousTask", previousButton);
+asPart("new.permission", permissionBox); asPart("new.place", placeBox); asPart("new.agent", providerBox);
+asPart("new.add", taskButton); asPart("new.account", accountRoom);
 const OWN_BOXES = new Set([titleBox, promptBox, providerBox, modelBox, modelPicker.pick, effortBox, permissionBox, placeBox, afterBox, checksBox, ...agyOrchPicker.boxes]);
 for (const type of ["input", "change"]) taskForm.addEventListener(type, (e) => { if (e.isTrusted && OWN_BOXES.has(e.target)) markFormOwn(); }, true);
 for (const toggle of [worktreeBox, goalBox, swarmBox, ultracodeBox]) toggle.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
@@ -1010,7 +1014,7 @@ function syncComposer({ force = false } = {}) {
     const names = (state.accounts || []).filter((a) => a.provider === provider).map((a) => a.name);
     if (startPick?.provider === provider && (fresh || startPick.unseen)) { account = startPick.account; startPick.unseen = !!account && !names.includes(account); fromBoard = true; }
     else if (fresh && composerPickFree && reading && provider && !(first && draft.account)) { const saved = boardPref("account." + provider, null); if (typeof saved === "string") account = saved; }
-    const places = [["terminal", "Opens in this terminal"], ["held", "Opens in a terminal that keeps running"], ...panelPlaces(provider)];
+    const places = placeOptions(provider);
     fillSelect(placeBox, places); placeBox.value = places.some(([v]) => v === place) ? place : "terminal";
     fillAgentSignInSelect(providerBox, [["", "No agent · a terminal"], ...AGENT_PROVIDERS], { keepProvider: provider, keepAccount: account });
     let resolved = provider && names.includes(account) ? account : "";
@@ -1182,7 +1186,7 @@ function openTaskEditor(t) {
   ({ dlgObj, af } = mountAgentDialog("task-editor", `Edit #${t.id}`, `Edit ${t.title}`, [button("Cancel", () => dlgObj.close(), "Close without saving changes.", "b-sec"), save],
     { allowEmpty: true, initial: { provider: t.provider, model: t.model, effort: t.effort, permission: t.permission, place: t.place, account: t.account },
       keep: { provider: t.provider, account: t.account, effort: t.effort, permission: t.permission, place: t.place }, unset: { model: !t.model, effort: !t.effort, permission: !t.permission },
-      providerTip: "Choose which AI agent and signed-in account run this task, or No agent to run a terminal program you pick.", modelTip: "Type a custom model ID.", effortTip: "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost.", placeTip: "Where this task’s session opens: This terminal, a held terminal that keeps running, or the agent’s IDE panel." },
+      providerTip: "Choose which AI agent and signed-in account run this task, or No agent to run a terminal program you pick.", modelTip: "Type a custom model ID.", effortTip: "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost." },
     { onProvider: () => {
         const p = af.providerOf(), s = p === t.provider ? t : providerStart(p);
         af.agentPicked({ ...s, account: af.accountOf() }); editOrch.set(p === "antigravity" ? s.agyOrchestrator : null);

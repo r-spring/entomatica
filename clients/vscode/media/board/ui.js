@@ -436,6 +436,12 @@ function syncSummaryList(container, model, cards, { narrow = false, sigExtra = n
   return trees;
 }
 
+const PLACE_TIP = "Panel opens the agent’s conversation. Terminal keeps running after you close VS Code. Closing a VS Code terminal ends its session.";
+function placeOptions(provider, keepPanel = false) {
+  const panel = keepPanel || (typeof panelAvailable === "function" && panelAvailable(provider));
+  return [...(panel ? [["panel", "Panel"]] : []), ["held", "Terminal"], ["terminal", "VS Code terminal"]];
+}
+
 function createAgentFields(opts = {}) {
   const providers = opts.providers || (opts.allowEmpty ? [["", "No agent · a terminal"], ...AGENT_PROVIDERS] : AGENT_PROVIDERS);
   const init = opts.initial || {}, keep = opts.keep || {};
@@ -449,7 +455,7 @@ function createAgentFields(opts = {}) {
       model: choose("Model", [], "The model a new task starts on."), effort: choose("Effort", [], "The effort a new task starts on."),
       ultracode: choose("Ultracode", [], typeof ULTRACODE_TIP === "string" ? ULTRACODE_TIP : "Ultracode"),
       permission: choose("Permissions", [], "The permission a new task starts on. Until this agent has run a task, Last used is its most permissive one."),
-      place: choose("Opens in", [], "Where a new task opens."), account: choose("Account", [], "The account a new task runs on."),
+      place: choose("Opens in", [], PLACE_TIP), account: choose("Account", [], "The account a new task runs on."),
     };
     const ultracodeField = field("Ultracode", boxes.ultracode), accountField = field("Account", boxes.account), effortTip = boxes.effort.title;
     let sig = "";
@@ -461,13 +467,12 @@ function createAgentFields(opts = {}) {
       const chosen = choices.find((c) => c.value === set.model), all = row?.efforts;
       const isOrch = p === "antigravity" && typeof isAgyOrchestrator === "function" && isAgyOrchestrator(set.model);
       const efforts = isOrch ? [] : chosen && choices.some((c) => c.efforts?.length) ? chosen.efforts || [] : all?.length ? all : Object.keys(EFFORT_NAMES);
-      const panels = typeof panelPlaces === "function" ? panelPlaces(p).map(([v, l]) => [v, l.replace(/^Opens in /, "")]) : [];
       const items = {
         model: choices.map((c) => [c.value, c.label]),
         effort: efforts.map((e) => [e, typeof effortName === "function" ? effortName(p, e) : EFFORT_NAMES[e] || e]),
         ultracode: [["on", "On"], ["off", "Off"]],
         permission: typeof permissionItems === "function" ? permissionItems(p) : [],
-        place: [["terminal", "This terminal"], ["held", "A terminal that keeps running"], ...panels],
+        place: placeOptions(p),
         account: typeof usageOn === "function" && usageOn() ? signInChoices(p) : [["", "This computer’s sign-in"], ...(state.accounts || []).filter((a) => a.provider === p).map((a) => [a.name, a.name])],
       };
       const now = JSON.stringify([p, set, items, isOrch]);
@@ -542,7 +547,7 @@ function createAgentFields(opts = {}) {
   if (effort && init.effort && typeof setSelect === "function") setSelect(effort, init.effort);
   const permission = inc.permission ? choose("Permissions", [...(opts.unset?.permission ? [["", ""]] : []), ...(typeof ANY_PERMISSIONS !== "undefined" ? ANY_PERMISSIONS : [])], opts.permissionTip || "What the agent may do without asking, in that agent’s own words.") : null;
   if (permission && init.permission && typeof setSelect === "function") setSelect(permission, init.permission);
-  const place = inc.place ? choose("Opens in", [["terminal", "This terminal"]], opts.placeTip || "Where the session opens.") : null;
+  const place = inc.place ? choose("Opens in", [["terminal", "VS Code terminal"]], PLACE_TIP) : null;
   const menu = model && effort && typeof modelMenu === "function" ? modelMenu(providerOf, model, effort, keep.effort || "", { keepFor: keep.provider || "", shown: opts.shown, ownDefault: opts.ownDefault, unset: opts.unset }) : null;
   const allowed = permission && typeof permissionMenu === "function" ? permissionMenu(providerOf, () => (place ? place.value : "terminal"), permission, { keep: keep.permission || "", keepFor: keep.provider || "", unset: !!opts.unset?.permission }) : null;
   if (menu) liveSet?.add(menu);
@@ -556,9 +561,7 @@ function createAgentFields(opts = {}) {
   const fillPlaces = () => {
     if (!place) return;
     const p = providerOf(), was = place.value || init.place || "terminal";
-    const panels = typeof panelPlaces === "function" ? panelPlaces(p).map(([v, l]) => [v, opts.placeLabelPrefix ? l : l.replace(/^Opens in /, "").replace(/^./, (c) => c.toUpperCase())]) : [];
-    if (!panels.length && keep.place === "panel" && p === keep.provider && typeof panelName === "function") panels.push(["panel", panelName({ provider: keep.provider })]);
-    fillSelect(place, [["terminal", "This terminal"], ["held", "A terminal that keeps running"], ...panels]);
+    fillSelect(place, placeOptions(p, keep.place === "panel" && p === keep.provider));
     place.value = [...place.options].some((o) => o.value === was) ? was : "terminal";
   };
   const fillAccounts = (refill = true) => {

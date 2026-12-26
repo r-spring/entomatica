@@ -9,7 +9,7 @@
   "parts": [
     { "id": "layout.board", "name": "Layout", "kind": "choice", "at": "layout", "default": "control", "choices": [["control", "Control Desk"], ["lanes", "Lanes"], ["inbox", "Inbox"], ["focus", "Focus"], ["table", "Table"], ["orbit", "Orbit"], ["tracks", "Tracks"], ["edition", "Edition"], ["deck", "Deck"]] },
     { "id": "layout.tab", "name": "Layout of the board in a tab", "kind": "choice", "default": "", "choices": [["", "The same"], ["control", "Control Desk"], ["lanes", "Lanes"], ["inbox", "Inbox"], ["focus", "Focus"], ["table", "Table"], ["orbit", "Orbit"], ["tracks", "Tracks"], ["edition", "Edition"], ["deck", "Deck"]] },
-    { "id": "layout.theme", "name": "Theme", "kind": "theme", "at": "palette", "default": "editor", "tip": "editor, harbour, harbour-dark, harbour-light, vivid, soft, colorblind, mono, or theme: and the id of a saved theme" },
+    { "id": "layout.theme", "name": "Theme", "kind": "theme", "at": "palette", "default": "editor", "tip": "editor, paper, spruce, graphite, harbour, harbour-dark, harbour-light, vivid, soft, colorblind, mono, or theme: and the id of a saved theme" },
     { "id": "layout.narrowBelow", "name": "Narrow layout below this width (px)", "kind": "number", "default": 720, "min": 300, "max": 2000 },
 
     { "id": "bar.logo", "name": "Logo", "css": ".ea-bar > .ws-emblem, .ws-brand > .ws-emblem" },
@@ -329,10 +329,10 @@
     { "id": "notice.tips", "name": "Tips on pointing at a control" },
     { "id": "notice.titlePreview", "name": "Full title of the card you are on", "css": ".ea-preview" },
 
-    { "id": "vscode.settings", "name": "Settings, over the board", "always": true },
-    { "id": "vscode.addTask", "name": "Add Task, over the board" },
+    { "id": "vscode.settings", "name": "Settings in the view menu", "always": true },
+    { "id": "vscode.addTask", "name": "Add Task in the view menu" },
     { "id": "vscode.openBoard", "name": "Open Board, over the board" },
-    { "id": "vscode.search", "name": "Search, over the board" },
+    { "id": "vscode.search", "name": "Search Tasks in the view menu" },
     { "id": "vscode.statusBar", "name": "Slots and counts in the status bar" }
   ]
 }

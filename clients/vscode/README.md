@@ -63,7 +63,7 @@ This page is the short version. **[entomati.ca/wiki](https://entomati.ca/wiki/)*
 
 ![The same tasks in all nine layouts](https://raw.githubusercontent.com/r-spring/entomatica/main/docs/media/layouts.gif)
 
-**Eight themes, and your own.** Change the colors, shape, fonts and motion, then save, import and export what you make.
+**Eleven themes, and your own.** Pick a theme in the board header. Try Paper for warm light, Spruce for soft edges or Graphite for compact rows. Choose **Edit theme…** to find a board part, preview changes and save or export your design.
 
 ![The board in six of its themes](https://raw.githubusercontent.com/r-spring/entomatica/main/docs/media/themes.gif)
 

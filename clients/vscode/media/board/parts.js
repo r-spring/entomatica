@@ -13,7 +13,11 @@ const PART_LIST = (() => {
 const PARTS = new Map(PART_LIST.parts.map((p) => [p.id, p]));
 const PART_SECTIONS = [["shown", "Shown"], ["collapsed", "Collapsed"], ["hidden", "Hidden"]];
 const partChoices = (p) => (p.kind === "section" ? PART_SECTIONS : p.choices || []);
-const partDefault = (p) => p.default ?? (!p.kind ? true : p.kind === "section" ? "shown" : null);
+let themeParts = {}, previewParts = false;
+function setThemeParts(values, preview) {
+  themeParts = values; previewParts = preview; partsOf = undefined;
+}
+const partDefault = (p) => themeParts[p.id] ?? p.default ?? (!p.kind ? true : p.kind === "section" ? "shown" : null);
 const PART_FONT = /^(?:[-\w][-\w ]*|"[-\w][-\w ]*"|'[-\w][-\w ]*')(?:\s*,\s*(?:[-\w][-\w ]*|"[-\w][-\w ]*"|'[-\w][-\w ]*'))*$/;
 // Whether a value is one this part takes, by the rules the command checks it with (src/look.rs).
 function partFits(p, value) {
@@ -29,7 +33,7 @@ const partKept = (p) => (p.at ? state.look?.[p.at] : state.look?.parts?.[p.id]);
 function partValue(id) {
   const p = PARTS.get(id);
   if (!p) return undefined;
-  const kept = partKept(p);
+  const kept = previewParts && Object.hasOwn(themeParts, id) ? themeParts[id] : partKept(p);
   return !p.always && partFits(p, kept) ? kept : partDefault(p);
 }
 // Shown, or collapsed to its heading. A part the list does not have is shown.
@@ -63,7 +67,7 @@ const ifPart = (id, node) => (partOn(id) ? asPart(id, node) : null);
 // Changes with every part that is set: what a drawn card is kept by (shell.js).
 let partsOf, partsText = "";
 function partsSig() {
-  if (partsOf !== state.look) { partsOf = state.look; partsText = JSON.stringify(state.look?.parts ?? null); }
+  if (partsOf !== state.look) { partsOf = state.look; partsText = JSON.stringify([state.look?.parts ?? null, themeParts, previewParts]); }
   return partsText;
 }
 
@@ -92,7 +96,7 @@ function applyParts() {
 // The parts without those a saved theme now sets itself (theme.js).
 function partsBeside(properties) {
   const parts = { ...(state.look?.parts || {}) };
-  for (const p of PART_LIST.parts) if (p.theme && p.theme in properties) delete parts[p.id];
+  for (const p of PART_LIST.parts) if ((p.theme && p.theme in properties) || Object.hasOwn(properties, "part." + p.id)) delete parts[p.id];
   return parts;
 }
 // The values set for a theme's own properties, which go before the theme's.

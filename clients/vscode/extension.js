@@ -1734,9 +1734,9 @@ class Client {
       { key: 'worktree', pick: [{ label: 'Project folder', description: 'Works in this folder', value: false }, { label: 'Own worktree', description: 'A new Git branch and folder for this task alone', value: true }], opts: { title: 'Where should this task work?' } },
       { key: 'provider', pick: [{ label: 'None', description: 'You pick a program each time you start it', value: '' }, ...Object.entries(PROVIDERS).map(([value, label]) => ({ label, description: 'Starts with your prompt', value }))], opts: { title: 'Which agent runs it?' } },
       { key: 'place', pick: (r) => {
-        const items = [{ label: 'This terminal', description: 'A terminal in this window. Closing it ends the session.', value: 'terminal' }, { label: 'A terminal that keeps running', description: 'Closing the terminal or the editor leaves it running', value: 'held' }];
+        const items = [{ label: 'Terminal', description: 'Closing the terminal or the editor leaves it running', value: 'held' }, { label: 'VS Code terminal', description: 'A terminal in this window. Closing it ends the session.', value: 'terminal' }];
         const p = pDesc[r.provider];
-        if (p && (!p[2] || atLeast(this.command, p[2]))) items.push({ label: p[0], description: p[1], value: 'panel' });
+        if (p && (!p[2] || atLeast(this.command, p[2]))) items.unshift({ label: 'Panel', description: p[1], value: 'panel' });
         return items;
       }, opts: { title: 'Where does it open?' } },
       { key: 'prompt', when: (r) => !!r.provider, optional: true, keepRaw: true, opts: { title: 'Prompt', prompt: 'What should it do? Optional: leave it empty to type it once it opens.' } },
@@ -3066,7 +3066,7 @@ class Client {
   }
   async offerPlace(task, why) {
     if ((await vscode.window.showWarningMessage(why, 'Change where it opens')) !== 'Change where it opens') return;
-    const pick = await vscode.window.showQuickPick([{ label: 'This terminal', description: 'A terminal in this window. Closing it ends the session.', value: 'terminal' }, { label: 'A terminal that keeps running', description: 'Closing the terminal or the editor leaves it running', value: 'held' }], { title: `Where does #${task.id} ${short(task.title)} open?` });
+    const pick = await vscode.window.showQuickPick([{ label: 'Terminal', description: 'Closing the terminal or the editor leaves it running', value: 'held' }, { label: 'VS Code terminal', description: 'A terminal in this window. Closing it ends the session.', value: 'terminal' }], { title: `Where does #${task.id} ${short(task.title)} open?` });
     if (pick) await this.run(['edit', String(task.id), '--place', pick.value]);
   }
   async tryCommands(...cmds) { try { for (const [name, ...args] of cmds) await vscode.commands.executeCommand(name, ...args); } catch { /* older ext */ } }

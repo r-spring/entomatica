@@ -122,7 +122,7 @@ function formatPrTackleSummary(cfg) {
   const permPart = typeof permissionItems === "function"
     ? (permissionItems(c.provider).find(([v]) => v === c.permission)?.[1] || c.permission || "Default permissions")
     : (c.permission || "Default permissions");
-  const placePart = c.place === "panel" ? "Panel" : c.place === "held" ? "Held terminal" : "Terminal";
+  const placePart = c.place === "panel" ? "Panel" : c.place === "held" ? "Terminal" : "VS Code terminal";
   return [PR_TACKLE_SHORT[c.mode] || "Work on PR", provName, modelPart, permPart, placePart, c.worktree ? "Worktree" : "Main folder"].filter(Boolean).join(" · ");
 }
 
@@ -165,12 +165,12 @@ function buildPrAssignControls(initial, { onChange } = {}) {
   const permItems = typeof ANY_PERMISSIONS !== "undefined" ? ANY_PERMISSIONS : [["ask", "Ask"], ["edits", "Edits"], ["auto", "Auto"], ["plan", "Plan"], ["bypass", "Bypass"]];
   const permission = choose("Permissions", permItems, "What the agent may do without asking, in that agent’s own words.");
   if (typeof setSelect === "function") setSelect(permission, cfg.permission); else permission.value = cfg.permission;
-  const place = choose("Opens in", [["terminal", "This terminal"]], "Where the task’s session opens: This terminal, a held terminal, or the agent’s IDE panel.");
+  const place = choose("Opens in", [["terminal", "VS Code terminal"]], PLACE_TIP);
   const placeChoices = () => {
     const was = place.value || cfg.place;
-    const panels = typeof panelPlaces === "function" ? panelPlaces(providerOf()).map(([v, label]) => [v, label.replace(/^Opens in /, "").replace(/^./, (c) => c.toUpperCase())]) : [];
-    fillSelect(place, [["terminal", "This terminal"], ["held", "A terminal that keeps running"], ...panels]);
-    place.value = [...place.options].some((o) => o.value === was) ? was : (panels[0]?.[0] || "terminal");
+    const places = placeOptions(providerOf());
+    fillSelect(place, places);
+    place.value = [...place.options].some((o) => o.value === was) ? was : (places[0][0] === "panel" ? "panel" : "terminal");
   };
   placeChoices();
   if ([...place.options].some((o) => o.value === cfg.place)) place.value = cfg.place;

@@ -20,3 +20,37 @@ for (const [what, look] of [['a palette of a newer version', { palette: 'aurora'
     assert.equal(await page.evaluate(() => document.body.dataset.boardTheme), undefined);
   });
 }
+
+pageTest('header themes across layouts, launch choices and saved board parts', 'command=0.31.2&palette=paper', async (page) => {
+  const summary = await page.evaluate(() => {
+    const layouts = PARTS.get('layout.board').choices.map(([layout]) => {
+      state = { ...state, look: { layout, palette: 'paper' } };
+      render();
+      const header = eaPalette.closest('.ea-bar, .ws-header');
+      return [currentLook(), !!header && isShown(eaPalette), isShown(eaSearch) && isShown(searchBox),
+        getComputedStyle(boardRoot).getPropertyValue('--side').trim()];
+    });
+    return { layouts, options: placeOptions('claude'), plain: placeOptions('') };
+  });
+  assert.deepEqual(summary.options, [['panel', 'Panel'], ['held', 'Terminal'], ['terminal', 'VS Code terminal']]);
+  assert.deepEqual(summary.plain, summary.options.slice(1));
+  assert.deepEqual(summary.layouts, ['control', 'lanes', 'inbox', 'focus', 'table', 'orbit', 'tracks', 'edition', 'deck']
+    .map((layout) => [layout, true, false, '#F2EDE2']));
+  await page.selectOption('select[aria-label="Appearance"]', 'edit');
+  await page.fill('#board-theme-name', 'Quiet');
+  await page.click('.theme-editor .theme-fields > details > summary');
+  await page.fill('#theme-background', '#783456');
+  await page.fill('.theme-groups input[type=search]', 'top bar');
+  await page.selectOption('[id="board-theme-part.bar.logo"]', 'off');
+  await page.click('.theme-editor button[type=submit]');
+  await page.click('.theme-editor header button');
+  await page.waitForFunction(() => !previewParts && !partOn('bar.logo'));
+  assert.equal(await page.locator('.ws-header').evaluate((n) => getComputedStyle(n).backgroundColor), 'rgb(120, 52, 86)');
+  const saved = await page.evaluate(() => eaPalette.value);
+  assert.match(saved, /^theme:/);
+  for (const [palette, color, logo] of [['spruce', '#0E1C19', true], ['graphite', '#151519', true], [saved, '#F2EDE2', false]]) {
+    await page.selectOption('select[aria-label="Appearance"]', palette);
+    assert.deepEqual(await page.evaluate(() => [getComputedStyle(boardRoot).backgroundColor, partOn('bar.logo')]),
+      [await page.evaluate((hex) => { const e = document.createElement('span'); e.style.color = hex; return e.style.color; }, color), logo]);
+  }
+});

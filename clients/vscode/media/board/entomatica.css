@@ -62,5 +62,5 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
 @media (min-width: 1150px) { .entomatica .vs[data-look=table] .tb th.c-act { width: 234px; } }
 @media (max-width: 870px) { .ea-bar .ea-counts { display: none; } }
 @media (max-width: 650px) {
-  .entomatica { .ea-bar { padding-inline: 5px; gap: 4px; > strong, .sp { display: none; } select { flex: 1 1 90px; max-width: none; } .b { padding-inline: 5px; } } .vs[data-look=lanes] .ctr span { font-size: 12px; } }
+  .entomatica { .ea-bar { padding-inline: 5px; gap: 4px; > strong, .sp { display: none; } select { flex: 1 1 110px; min-width: 85px; max-width: 140px; } .b { padding-inline: 5px; } } .vs[data-look=lanes] .ctr span { font-size: 12px; } }
 }

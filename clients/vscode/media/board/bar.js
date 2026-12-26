@@ -30,14 +30,18 @@ const eaHorizonBtn = typeof horizonTopControl === "function" ? horizonTopControl
 const eaNotifBtn = typeof notifBoardTopControl === "function" ? notifBoardTopControl() : null;
 const eaPrs = Object.assign(iconButton("Pull requests", "branch", () => { if (typeof BoardPr === "object" && BoardPr.openList) BoardPr.openList(); }), { title: "View open and recent pull requests on this project’s remote. Nothing is pushed or opened until you choose to." });
 if (typeof BoardPr === "object" && BoardPr.attachTopButton) BoardPr.attachTopButton(eaPrs);
-for (const [id, node] of [["bar.theme", eaPalette], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.finishClean", eaFinishClean], ["bar.search", eaSearch], ["bar.prs", eaPrs]]) asPart(id, node);
+for (const [id, node] of [["bar.theme", eaPalette], ["bar.settings", eaSettings], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.finishClean", eaFinishClean], ["bar.search", eaSearch], ["bar.prs", eaPrs]]) asPart(id, node);
 const eaBar = el("div", { cls: "vs ea-bar", role: "region", ariaLabel: "Entomatica" },
-  Entomatica.logo(), el("strong", { text: "Entomatica" }), eaBack, eaCounts, eaUndo, eaFinishClean, el("span", { cls: "sp" }),
-  eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaSettings, eaPalette);
+  Entomatica.logo(), el("strong", { text: "Entomatica" }), eaPalette, eaBack, eaCounts, eaUndo, eaFinishClean, el("span", { cls: "sp" }),
+  eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaSettings);
 boardRoot.before(eaBar);
 
 const eaTools = [eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs].filter(Boolean);
 function placeTools() {
+  const header = eaBar.hidden && boardRoot.querySelector(".ws-header");
+  if (header && eaPalette.parentNode !== header) header.querySelector(".ws-brand").after(eaPalette);
+  else if (!header && eaPalette.parentNode !== eaBar) eaBack.before(eaPalette);
+  eaSearch.hidden = searchBox.parentNode !== popSearchSlot && isShown(searchBox);
   const foot = eaBar.hidden ? boardRoot.querySelector(".ws-utilities") : null;
   if (!eaTools.every((n) => n.parentNode === (foot || eaBar))) { if (foot) foot.append(...eaTools); else eaSearch.before(...eaTools); }
 }
@@ -60,7 +64,7 @@ function eaSyncHeader() {
   const rawChoices = BoardTheme.choices(state.look), palette = state.look?.palette || "editor";
   if (rawChoices !== paletteChoicesRef) {
     paletteChoicesRef = rawChoices;
-    const choices = [...rawChoices, ["edit", "Edit appearance…"]], sig = JSON.stringify(choices);
+    const choices = [...rawChoices, ["edit", "Edit theme…"]], sig = JSON.stringify(choices);
     if (sig !== paletteSig) { paletteSig = sig; fillSelect(eaPalette, choices); }
   }
   eaPalette.value = rawChoices.some(([v]) => v === palette) ? palette : "editor";
