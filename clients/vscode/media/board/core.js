@@ -25,9 +25,10 @@ let state = {
   // With a 0.17.0 command: each open card's record of who did what under delegation, by task
   // number ({ log, error }), as `show ID --json` last gave it.
   delegationLogs: {},
-  // Latest failed Finish output and active in-progress Finish stages captured by this window.
+  // Latest failed Finish output, active in-progress Finish stages, and zero-touch Conflict Radar.
   finishLogs: {},
   finishing: {},
+  conflicts: null,
 };
 let snapshotReady = false;
 // The command this page's editor follows: is it at least this version? One that cannot be read is older.

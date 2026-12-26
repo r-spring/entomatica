@@ -318,7 +318,8 @@ const DELEGATING = '0.17.0';
 // `--place`, and `--prompt-file` so Finish Error recovery opens a fresh panel/terminal with the
 // chosen settings and the exact verbose error log as its one-attempt prompt.
 const FINISH_VERBOSE = '0.26.0';
-const FINISH_STOP_WAIT = 15000;
+const CONFLICT_RADAR = '0.30.1';
+const FINISH_STOP_WAIT = 30000;
 // What Finish does about the remote for a task in Review (ui.finish-push): it pushes, it pushes
 // nothing, or it asks each time.
 const FINISH_PUSH = ['push', 'local', 'ask'];
@@ -1246,6 +1247,10 @@ class Client {
     this.finishingIds = new Set();
     this.finishing = new Map();
     this.finishQueue = Promise.resolve();
+    this.conflicts = null;
+    this.conflictsBusy = false;
+    this.conflictsTimer = undefined;
+    this.conflictsSig = '';
     this.goingOn = new Set(); // the tasks whose Resume has said its line, until the board shows it
     // Codex's panel (0.15.0): the tasks starting now, the log, what chatgpt.cliExecutable named when
     // this window last looked (so that a change by another app is said once), whether this window is
@@ -1378,6 +1383,12 @@ class Client {
     this.accounts = [];
     this.screens = new Map();
     this.details = new Map(); // task id -> the last `detail` line, for the cards that are open
+    this.conflicts = null;
+    this.conflictsSig = '';
+    if (this.conflictsTimer) {
+      clearTimeout(this.conflictsTimer);
+      this.conflictsTimer = undefined;
+    }
     this.agents = new Map(); // task id -> the agents its session started, by id
     this.prompts = undefined; // the saved prompts, with a 0.5.0 command
     this.models = undefined; // each provider's models, with a 0.5.0 command
@@ -1669,6 +1680,7 @@ class Client {
     for (const [id, agents] of this.agents) webview.postMessage({ type: 'agents', id, reset: true, agents: [...agents.values()], gone: [] });
     if (this.finishing.size) webview.postMessage({ type: 'finishing', active: Object.fromEntries(this.finishing) });
     for (const [id, log] of this.finishLogs.entries()) webview.postMessage({ type: 'finishLog', id, log });
+    if (this.conflicts) webview.postMessage({ type: 'conflicts', conflicts: this.conflicts });
   }
 
   showStatus() {
@@ -1807,6 +1819,7 @@ class Client {
         this.showStatus();
         // A worktree task the board says is due brings its work into the project folder.
         this.deliverDue();
+        this.scheduleConflicts();
         // A task waiting to move on from a usage limit carries on once its session has ended.
         if (this.pendingMoves.size) this.movePending();
         // With 0.16.0: a task the person scheduled is started once its time has come.
@@ -3170,6 +3183,10 @@ class Client {
     this.post({ type: 'finishing', active: Object.fromEntries(this.finishing) });
   }
 
+  isNoBranchFinishError(errText) {
+    return String(errText || '').toLowerCase().includes('has no branch');
+  }
+
   isRemoteFinishError(errText, stage = '') {
     const hay = `${stage}\n${errText || ''}`.toLowerCase();
     return (
@@ -3303,19 +3320,31 @@ class Client {
     const out = this.finishOutput();
     out.appendLine(`[${new Date().toISOString()}] FAILED #${id} (${stage || 'finish'}): ${errText}`);
     out.show(true);
-    const canFinishLocal = Boolean(pushed && task && task.isolated && this.isRemoteFinishError(errText, stage));
-    const entry = { ok: false, at: Date.now() / 1000, stage, error: errText, text: fullLog, canFinishLocal };
+    const canMarkDone = Boolean(task && task.state !== 'done' && this.isNoBranchFinishError(errText));
+    const canFinishLocal = Boolean(!canMarkDone && pushed && task && task.isolated && this.isRemoteFinishError(errText, stage));
+    const canResumeFix = Boolean(!canMarkDone && !canFinishLocal && task && task.state !== 'done' && saysOpen(task));
+    const entry = { ok: false, at: Date.now() / 1000, stage, error: errText, text: fullLog, canFinishLocal, canMarkDone };
     this.finishLogs.set(id, entry);
     this.post({ type: 'finishLog', id, log: entry });
     const name = `#${id}` + (task ? ' ' + short(task.title) : '');
+    const doneBtn = 'Mark done';
     const localBtn = 'Finish, no push';
+    const resumeFixBtn = 'Resume to fix';
     const showBtn = 'Show Output';
     const fixBtn = 'Fix Error\u2026';
-    const buttons = canFinishLocal ? [localBtn, showBtn, fixBtn] : [showBtn, fixBtn];
+    const buttons = canMarkDone
+      ? [doneBtn, showBtn]
+      : canFinishLocal
+        ? [localBtn, showBtn, fixBtn]
+        : canResumeFix
+          ? [resumeFixBtn, showBtn, fixBtn]
+          : [showBtn, fixBtn];
     Promise.resolve(
       vscode.window.showErrorMessage(`Entomatica: Finish of ${name} failed. ${short(errText.split(/\r?\n/)[0] || errText)}`, ...buttons),
     ).then(async (answer) => {
-      if (answer === localBtn) await this.finishReview(id, { push: false });
+      if (answer === doneBtn) await this.markDone(id);
+      else if (answer === localBtn) await this.finishReview(id, { push: false });
+      else if (answer === resumeFixBtn) await this.resumeFixFinish(id);
       else if (answer === showBtn) this.showFinishOutput();
       else if (answer === fixBtn) {
         await this.reveal(id);
@@ -3374,13 +3403,31 @@ class Client {
             await this.ownerStop(owner);
           }
           await this.changed();
-          const stopped = await this.until(() => {
+          const stopWait = Number.isFinite(opts.stopWaitMs) && opts.stopWaitMs > 0 ? opts.stopWaitMs : FINISH_STOP_WAIT;
+          let lastPing = Date.now();
+          let stopped = await this.until(() => {
             const cur = this.task(id);
-            return !cur || !IN_SESSION.includes(cur.state);
-          }, FINISH_STOP_WAIT);
+            if (!cur || !IN_SESSION.includes(cur.state)) return true;
+            if (Date.now() - lastPing >= 2000) {
+              lastPing = Date.now();
+              if (this.feed) this.ask({ type: 'refresh' });
+            }
+            return false;
+          }, stopWait);
+          if (!stopped) {
+            // A direct `show` runs Board::snapshot(), which settles a wrapper process that already
+            // exited even when the feed has not ticked yet.
+            const fresh = await this.readObject(['show', String(id), '--json'], true);
+            const freshTask = fresh && fresh.task && fresh.task.id === id ? fresh.task : undefined;
+            if (!freshTask || !IN_SESSION.includes(freshTask.state)) {
+              log(`session already settled in board (${freshTask ? freshTask.state : 'gone'}); continuing Finish`);
+              await this.changed();
+              stopped = true;
+            }
+          }
           if (!stopped) {
             const cur = this.task(id);
-            const why = `Task #${id} is still ${cur ? cur.state : 'running'} after waiting ${FINISH_STOP_WAIT}ms to stop. Repository actions were skipped so nothing is merged while it is writing.`;
+            const why = `Task #${id} is still ${cur ? cur.state : 'running'} after waiting ${stopWait}ms to stop. Repository actions were skipped so nothing is merged while it is writing.`;
             log(`ERROR: ${why}`);
             this.finishReviewFailed(id, liveTask, why, fullLog(), 'stopping the session', push);
             return;
@@ -3463,6 +3510,7 @@ class Client {
         this.finishLogs.delete(id);
         this.post({ type: 'finishLog', id, log: null });
         log(`Finished #${id} cleanly${push ? '' : ' (local only)'}.`);
+        this.scheduleConflicts(true);
         vscode.window.showInformationMessage(
           `Entomatica: finished #${id} ${short(liveTask.title)}${push ? '' : ' (local only; nothing pushed)'}.`,
         );
@@ -3474,6 +3522,75 @@ class Client {
     const next = this.finishQueue.then(run, run);
     this.finishQueue = next.catch(() => {});
     return next;
+  }
+
+  // Zero-touch Conflict Radar (`entomatica conflicts --json`): read-only, debounced, never
+  // mutates worktrees. Re-runs on board load, after Finish, and when open isolated tasks change state.
+  scheduleConflicts(force = false) {
+    if (!this.on() || !this.board || !atLeast(this.command, CONFLICT_RADAR)) return;
+    const sig = (this.board.tasks || [])
+      .filter((t) => t && t.isolated)
+      .map((t) => `${t.id}:${t.state}:${t.attention || ''}:${t.attempt || 0}`)
+      .join(',');
+    if (!force && sig === this.conflictsSig) return;
+    this.conflictsSig = sig;
+    if (this.conflictsTimer) clearTimeout(this.conflictsTimer);
+    this.conflictsTimer = setTimeout(() => {
+      this.conflictsTimer = undefined;
+      this.refreshConflicts().catch(() => {});
+    }, force ? 150 : 600);
+  }
+
+  async refreshConflicts() {
+    if (this.gone || !this.on() || !this.board || this.conflictsBusy) return this.conflicts;
+    if (!atLeast(this.command, CONFLICT_RADAR)) return null;
+    this.conflictsBusy = true;
+    try {
+      const got = await this.readObject(['conflicts', '--json'], true);
+      if (got && Array.isArray(got.tasks)) {
+        this.conflicts = got;
+        this.post({ type: 'conflicts', conflicts: got });
+        return got;
+      }
+      return this.conflicts;
+    } finally {
+      this.conflictsBusy = false;
+    }
+  }
+
+  // Finish every clean Review card in Conflict Radar order, re-checking radar before each card so
+  // any card that becomes conflicted as earlier ones land is skipped rather than halting the queue.
+  async finishClean() {
+    if (!this.awake() || !this.newer()) return;
+    const radar = await this.refreshConflicts();
+    const candidates = radar && Array.isArray(radar.clean_review) ? [...radar.clean_review] : [];
+    if (!candidates.length) {
+      vscode.window.showInformationMessage('Entomatica: no clean Review cards are ready to Finish right now.');
+      return;
+    }
+    const push = this.finishPush() !== 'local';
+    let finished = 0;
+    const skipped = [];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const id = candidates[i];
+      if (i > 0) {
+        const latest = await this.refreshConflicts();
+        const row = latest && Array.isArray(latest.tasks) ? latest.tasks.find((t) => t && t.id === id) : undefined;
+        if (row && Array.isArray(row.conflicts_with_main) && row.conflicts_with_main.length > 0) {
+          skipped.push(id);
+          continue;
+        }
+      }
+      await this.finishReview(id, { push });
+      if (!this.finishLogs.has(id)) finished += 1;
+      else skipped.push(id);
+    }
+    await this.refreshConflicts();
+    if (skipped.length) {
+      vscode.window.showInformationMessage(
+        `Entomatica: finished ${finished} clean card${finished === 1 ? '' : 's'}; skipped ${skipped.map((n) => `#${n}`).join(', ')} (conflicted or stopped).`,
+      );
+    }
   }
 
   // Whether the project's branch already has everything a worktree task did, by the command's own
@@ -3552,18 +3669,19 @@ class Client {
   // only goes back to Queued, and says why, when it has never run, no slot is free, the board is not
   // trusted here or it waits for another task. Stopped at a usage limit (0.16.0), it goes on now, or
   // is opened once the limit resets, as the person says.
-  async resumeTask(id) {
+  async resumeTask(id, opts = {}) {
     const task = this.task(id);
     if (!task || !this.awake()) return;
     if (this.finishingIds.has(id)) {
       vscode.window.showInformationMessage(`Entomatica: the Finish of #${id} ${short(task.title)} is under way, so nothing was resumed.`);
       return;
     }
+    const line = typeof opts.message === 'string' && opts.message.trim() ? opts.message.trim() : GO_ON;
     if (task.state === 'starting' && task.ticket) {
       await this.start(id);
       return;
     }
-    if (task.state === 'running' && task.attention === 'idle') return this.goOn(task);
+    if (task.state === 'running' && task.attention === 'idle') return this.goOn(task, true, line);
     if (!['review', 'failed', 'done'].includes(task.state)) return;
     const name = `#${id} ${short(task.title)}`;
     const ran = Number.isInteger(task.attempt) && task.attempt >= 1;
@@ -3589,12 +3707,64 @@ class Client {
     }
     await this.start(id, false, { freshTicket: true });
     // Not waited for: a conversation takes a while to open.
-    if (task.state !== 'done' && saysOpen(task)) this.goOnOnceOpen(task).catch((error) => vscode.window.showErrorMessage(`Entomatica: nothing was sent to ${name}. ${reason(error)}`));
+    if (task.state !== 'done' && saysOpen(task)) this.goOnOnceOpen(task, line).catch((error) => vscode.window.showErrorMessage(`Entomatica: nothing was sent to ${name}. ${reason(error)}`));
   }
 
-  // Say "Resume." to a session whose turn is over, once it is in front for the person to see. A
-  // second press before the board shows that it went on says nothing more.
-  async goOn(task, show = true) {
+  // Resume a task's own conversation and ask it to fix what stopped its last Finish (e.g., merge
+  // conflicts or failing checks) without losing its conversation memory. For merge conflicts,
+  // runs `entomatica prepare-resolve ID --json` first so the engine commits loose work and leaves
+  // conflict markers in place (and skips starting a model altogether if the merge is already clean).
+  // User-clicked only.
+  async resumeFixFinish(id, opts = {}) {
+    const task = this.task(id);
+    if (!task || !this.awake()) return;
+    const kept = this.details.get(id);
+    const fact = kept && kept.finish && typeof kept.finish === 'object' ? kept.finish : undefined;
+    const log = this.finishLogs.get(id);
+    const stageRaw = String((fact && fact.stage) || (log && log.stage) || '').replace(/[\r\n\t]+/g, ' ').trim();
+    const errRaw = String((fact && fact.text) || (log && log.error) || '').toLowerCase();
+    const radarRow = this.conflicts && Array.isArray(this.conflicts.tasks) ? this.conflicts.tasks.find((t) => t && t.id === id) : undefined;
+    const isConflict = Boolean(
+      opts.prepareConflict
+      || stageRaw.includes('merging')
+      || errRaw.includes('changed the same places')
+      || errRaw.includes('conflict')
+      || (radarRow && Array.isArray(radarRow.conflicts_with_main) && radarRow.conflicts_with_main.length > 0),
+    );
+    if (isConflict && task.isolated && atLeast(this.command, CONFLICT_RADAR)) {
+      if (IN_SESSION.includes(task.state)) {
+        await this.runQuiet(['stop', String(id)]);
+        await this.changed();
+        const settled = await this.until(() => {
+          const cur = this.task(id);
+          return !cur || !IN_SESSION.includes(cur.state);
+        }, FINISH_STOP_WAIT);
+        if (!settled) {
+          vscode.window.showWarningMessage(`Entomatica: task #${id} is still stopping; wait a moment and click Resolve conflicts again.`);
+          return;
+        }
+      }
+      const prep = await this.readObject(['prepare-resolve', String(id), '--json'], true);
+      if (prep && (prep.status === 'clean' || prep.status === 'up_to_date')) {
+        await this.refreshConflicts();
+        vscode.window.showInformationMessage(`Entomatica: merged ${prep.onto || 'main'} cleanly into #${id} — ready to Finish.`);
+        return;
+      }
+      if (prep && prep.status === 'conflicts' && Array.isArray(prep.files) && prep.files.length) {
+        const shownFiles = prep.files.slice(0, 8).join(', ') + (prep.files.length > 8 ? ` (+${prep.files.length - 8} more)` : '');
+        const message = `Merge conflicts with ${prep.onto || 'main'} are already marked in: ${shownFiles}. Resolve every conflict marker keeping both changes intact, run focused checks, and commit on your branch. Do not push, merge into ${prep.onto || 'main'}, or switch branches.`;
+        await this.resumeTask(id, { message });
+        return;
+      }
+    }
+    const stagePart = stageRaw ? ` while ${stageRaw}` : '';
+    const message = `Finish stopped${stagePart}. Read \`entomatica show ${id}\`, fix the cause (resolve any merge conflicts) and commit in your worktree. Do not push, merge into the project's branch, or switch branches.`;
+    await this.resumeTask(id, { message });
+  }
+
+  // Say "Resume." (or a user-clicked fix instruction) to a session whose turn is over, once it is
+  // in front for the person to see. A second press before the board shows that it went on says nothing more.
+  async goOn(task, show = true, message = GO_ON) {
     const id = task.id;
     if (this.goingOn.has(id)) return;
     this.goingOn.add(id);
@@ -3605,7 +3775,7 @@ class Client {
         return;
       }
       if (show) await this.showTask(id);
-      if (!(await this.sayTo(task, GO_ON))) return;
+      if (!(await this.sayTo(task, message))) return;
       await this.until(() => {
         const now = this.task(id);
         return this.gone || !now || now.attempt !== task.attempt || now.state !== 'running' || now.attention !== 'idle';
@@ -3618,7 +3788,7 @@ class Client {
   // The rest of Resume for a session that had ended: once its conversation is open again and waits at
   // its prompt, it goes on as an open one does. One at work by then is left to it, and so is a new
   // conversation, which was given its task's prompt.
-  async goOnOnceOpen(before) {
+  async goOnOnceOpen(before, message = GO_ON) {
     const id = before.id;
     const again = () => {
       const task = this.task(id);
@@ -3631,7 +3801,7 @@ class Client {
     if (!waits(open)) return;
     if (open.place !== 'panel') await new Promise((done) => setTimeout(done, GO_ON_SETTLE));
     const task = again();
-    if (waits(task) && !this.finishingIds.has(id)) await this.goOn(task, false);
+    if (waits(task) && !this.finishingIds.has(id)) await this.goOn(task, false, message);
   }
 
   // One line said in the person's name to a task's open session, wherever this window reaches it. What
@@ -7301,6 +7471,12 @@ class Client {
       // On a card whose Finish stopped at the remote, or whose work has already landed.
       case 'finishLocal':
         return id ? this.finishReview(id, { push: false, verdict: message.verdict }) : undefined;
+      case 'finishClean':
+        return this.finishClean();
+      case 'resumeFixFinish':
+        return id ? this.resumeFixFinish(id) : undefined;
+      case 'resolveConflicts':
+        return id ? this.resumeFixFinish(id, { prepareConflict: true }) : undefined;
       case 'showFinishOutput':
         return this.showFinishOutput();
       case 'prList':

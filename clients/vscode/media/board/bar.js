@@ -43,6 +43,8 @@ const eaUndo = button("Undo clear", () => {
   Entomatica.restore(workspace);
   searchInput.value = patch.query; setUi(patch);
 }, "Restore the search query and filters you just cleared.", "b-ghost");
+const eaFinishClean = button("Finish clean", () => send("finishClean"), "Finish every clean Review card in conflict-radar order, skipping any that conflict.", "b-sec", "done");
+eaFinishClean.hidden = true;
 const eaCounts = el("span", { className: "ea-counts" });
 const eaSearch = iconButton("Search cards", "search", openSearch);
 eaSearch.title = "Search cards by title, prompt text, or task number (shortcut: /).";
@@ -54,10 +56,10 @@ const eaHorizonBtn = typeof horizonTopControl === "function" ? horizonTopControl
 const eaNotifBtn = typeof notifBoardTopControl === "function" ? notifBoardTopControl() : null;
 const eaPrs = iconButton("Pull requests", "branch", () => { if (typeof BoardPr === "object" && BoardPr.openList) BoardPr.openList(); });
 eaPrs.title = "View open and recent pull requests on this project’s remote. Nothing is pushed or opened until you choose to.";
-for (const [id, node] of [["bar.theme", eaPalette], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.search", eaSearch], ["bar.prs", eaPrs]]) asPart(id, node);
+for (const [id, node] of [["bar.theme", eaPalette], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.finishClean", eaFinishClean], ["bar.search", eaSearch], ["bar.prs", eaPrs]]) asPart(id, node);
 const eaBarSp = el("span", { className: "sp" });
 const eaBar = el("div", { className: "vs ea-bar", role: "region", ariaLabel: "Entomatica" },
-  Entomatica.logo(), el("strong", { textContent: "Entomatica" }), eaBack, eaCounts, eaUndo, eaBarSp, eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaSettings, eaPalette);
+  Entomatica.logo(), el("strong", { textContent: "Entomatica" }), eaBack, eaCounts, eaUndo, eaFinishClean, eaBarSp, eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaSettings, eaPalette);
 boardRoot.before(eaBar);
 // The bell, Chat, Pull requests and Long Horizon are one set of buttons: in the bar, or at the foot of
 // a workspace, which draws a header of its own in the bar's place.
@@ -79,6 +81,14 @@ function eaSyncHeader() {
   eaBack.title = eaBack.ariaLabel = backTo ? "Back to " + backTo.title : "Return to what I was reading";
   eaCounts.hidden = currentLook() === "focus";
   eaUndo.hidden = !ea.undo;
+  const cleanReview = Array.isArray(state.conflicts?.clean_review) ? state.conflicts.clean_review : [];
+  const hasAnyConflict = Array.isArray(state.conflicts?.tasks) && state.conflicts.tasks.some((t) => t && Array.isArray(t.conflicts_with_main) && t.conflicts_with_main.length > 0);
+  const showFinishClean = finishing() && partOn("bar.finishClean") && (cleanReview.length >= 2 || (cleanReview.length >= 1 && hasAnyConflict));
+  eaFinishClean.hidden = !showFinishClean;
+  if (showFinishClean) {
+    setText(eaFinishClean, `Finish clean (${cleanReview.length})`);
+    eaFinishClean.title = `Finish ${cleanReview.length} clean Review ${cleanReview.length === 1 ? "card" : "cards"} in radar order (${cleanReview.map((id) => `#${id}`).join(", ")}), skipping any that conflict.`;
+  }
   const choices = [...BoardTheme.choices(state.look), ["edit", "Edit appearance…"]], sig = JSON.stringify(choices);
   if (sig !== paletteSig) { paletteSig = sig; fillSelect(eaPalette, choices); }
   const palette = state.look?.palette || "editor";

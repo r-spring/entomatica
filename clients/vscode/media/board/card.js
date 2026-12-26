@@ -693,6 +693,21 @@ function noticeChips(t) {
       const tip = String((finFact && finFact.text) || (finLog && finLog.error) || "The last Finish stopped.").split(/\r?\n/)[0];
       chips.push(keepChip(asPart("card.finishStopped", chipEl("Finish stopped", "err", tip))));
     }
+    const cf = conflictOf(t);
+    if (cf) {
+      const mainFiles = Array.isArray(cf.conflicts_with_main) ? cf.conflicts_with_main : [];
+      const peers = Array.isArray(cf.conflicts_with) ? cf.conflicts_with : [];
+      const onto = state.conflicts?.onto || "main";
+      if (mainFiles.length) {
+        chips.push(keepChip(asPart("card.conflicts", chipEl(`Conflicts with ${onto}`, "err",
+          `Merge simulation shows conflicts with ${onto} in: ${mainFiles.join(", ")}. Open the card to resolve.`))));
+      } else if (peers.length) {
+        const peerIds = peers.map((p) => `#${p.id}`).join(", ");
+        const detail = peers.map((p) => `#${p.id} (${(p.files || []).join(", ")})`).join("; ");
+        chips.push(keepChip(asPart("card.conflicts", chipEl(`May conflict with ${peerIds}`, "warn",
+          `Simulated pairwise merge shows overlapping edits with ${detail}. Finish one first.`))));
+      }
+    }
   }
   return chips;
 }
@@ -791,7 +806,7 @@ function nowBlocks(t) {
     blocks.push(el("p", { className: "muted", textContent: `${scheduleWords(t)}. An editor window with this board open starts it by itself then, once a slot is free, as Start would. Start stays available, and starting it now cancels the schedule.` }));
     if (held) blocks.push(el("p", { className: "warn", role: "status", textContent: `Its time has come, but ${held} It waits for your Start, and its schedule is kept.` }));
   }
-  blocks.push(finishStopView(t), ...deliveryView(t));
+  blocks.push(finishStopView(t), conflictRadarView(t), ...deliveryView(t));
   return blocks;
 }
 
@@ -822,6 +837,34 @@ function deliveryView(t) {
   if (t.deliveryWaits) out.push(el("p", { className: "muted", textContent: t.deliveryWaits }));
   return out;
 }
+function conflictOf(t) {
+  if (!t || !t.isolated || t.state === "done") return null;
+  const list = state.conflicts?.tasks;
+  if (!Array.isArray(list)) return null;
+  return list.find((row) => row && row.id === t.n) || null;
+}
+function conflictRadarView(t) {
+  if (!finishing() || finishStopped(t)) return null;
+  const cf = conflictOf(t);
+  if (!cf) return null;
+  const onto = state.conflicts?.onto || "main";
+  const mainFiles = Array.isArray(cf.conflicts_with_main) ? cf.conflicts_with_main : [];
+  const peers = Array.isArray(cf.conflicts_with) ? cf.conflicts_with : [];
+  if (!mainFiles.length && !peers.length) return null;
+  const lines = [];
+  if (mainFiles.length) lines.push(`Conflicts with ${onto}: ${mainFiles.join(", ")}`);
+  if (peers.length) lines.push(`May conflict with ${peers.map((p) => `#${p.id} (${(p.files || []).join(", ")})`).join("; ")}`);
+  const canResolve = mainFiles.length > 0 && t.state !== "done" && !!t.sessionId && (t.provider === "claude" || t.place === "panel");
+  const acts = canResolve
+    ? el("div", { className: "acts" },
+      taskAction(t, "Resolve conflicts", "resolveConflicts", `Commit loose work, mark ${onto} conflicts in this worktree, and resume this card’s own conversation to resolve them`, "b-pri", "send"))
+    : null;
+  return el("div", { className: "finish-stop" },
+    el("p", { className: mainFiles.length ? "ln err" : "ln warn" }, icon("alert"),
+      el("span", { textContent: mainFiles.length ? `Merge conflict radar (${onto})` : "Pairwise conflict radar" })),
+    el("p", { className: "muted", textContent: lines.join(" · ") }),
+    acts);
+}
 function isRemoteFinishText(text) {
   const lower = String(text || "").toLowerCase();
   return lower.includes("unrelated git histories")
@@ -833,6 +876,9 @@ function isRemoteFinishText(text) {
     || lower.includes("non-fast-forward")
     || lower.includes("protected branch");
 }
+function isNoBranchFinishText(text) {
+  return String(text || "").toLowerCase().includes("has no branch");
+}
 // What the last Finish said when it stopped: the command keeps it with the task, and this window has
 // what it saw of one it ran itself. Null when nothing stopped.
 function finishStopped(t) {
@@ -840,20 +886,25 @@ function finishStopped(t) {
   const kept = fact && fact.ok === false && typeof fact.text === "string" ? fact.text.trim() : "";
   const seen = log && log.ok === false ? [log.error, log.text].map((s) => (typeof s === "string" ? s.trim() : "")).find(Boolean) || "" : "";
   if (!kept && !seen) return null;
-  return { text: kept || seen, at: (kept && fact.at) || (seen && log.at) || 0, kept: !!kept, remote: !!seen && log.canFinishLocal === true };
+  return { text: kept || seen, at: (kept && fact.at) || (seen && log.at) || 0, kept: !!kept, remote: !!seen && log.canFinishLocal === true, noBranch: !!seen && log.canMarkDone === true };
 }
-// With what can be done about it: finish without the push when only that failed or the work has
-// landed already, leave it for the task, read all of it, or have a new conversation fix it.
+// With what can be done about it: mark done when no branch remains, finish without the push when
+// only that failed or the work has landed already, resume its own conversation to fix it, leave it
+// for the task, read all of it, or have a new conversation fix it.
 function finishStopView(t) {
   const stopped = finishStopped(t);
   const doneWithoutBranch = t.state === "done" && !(t.isolated && changesOf(t)?.data?.has_branch === true);
   if (!finishing() || doneWithoutBranch || !stopped) return null;
-  const canLocal = t.isolated && (stopped.remote || isRemoteFinishText(stopped.text) || landed(t));
+  const noBranch = stopped.noBranch || isNoBranchFinishText(stopped.text);
+  const canLocal = !noBranch && t.isolated && (stopped.remote || isRemoteFinishText(stopped.text) || landed(t));
+  const canResumeFix = !noBranch && !canLocal && t.state !== "done" && !!t.sessionId && (t.provider === "claude" || t.place === "panel");
   const acts = el("div", { className: "acts" },
+    noBranch && t.state !== "done" ? taskAction(t, "Mark done", "done", "This task has no branch left to merge. Mark it done.", "b-pri", "done") : null,
     canLocal ? taskAction(t, "Finish, no push", "finishLocal", "Bring its work into the project here, clear its folder away and mark it done. Nothing is pushed.", "b-pri", "done") : null,
+    canResumeFix ? taskAction(t, "Resume to fix", "resumeFixFinish", "Resume this task’s own conversation and ask it to read the Finish error, fix it and commit in its folder", "b-pri", "send") : null,
     stopped.kept ? taskAction(t, "Leave this for the task", "leaveFinish", "Leave these words as a message the task reads when it next runs. Nothing is sent until you click.", "b-sec", "send") : null,
     button("Show output", (e) => { e.stopPropagation(); send("showFinishOutput"); }, "Open the verbose Entomatica: Finish output channel", "b-sec", "term"),
-    handing() && t.runs >= 1 ? carryOnButton(t, "Fix error…", "finish", "Have a new conversation find and fix what stopped it, on the agent, account and model you pick", canLocal ? "b-sec" : "b-pri") : null);
+    handing() && t.runs >= 1 && !noBranch ? carryOnButton(t, "Fix error…", "finish", "Have a new conversation find and fix what stopped it, on the agent, account and model you pick", canLocal || canResumeFix ? "b-sec" : "b-pri") : null);
   return el("div", { className: "finish-stop" },
     el("p", { className: "ln err" }, icon("alert"), el("span", { textContent: "The last Finish stopped" + (stopped.at ? ` at ${clock(stopped.at * 1000)}.` : ".") })),
     el("pre", { className: "ev-tail", textContent: stopped.text }),
