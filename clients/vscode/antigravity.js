@@ -18,7 +18,7 @@ const EFFORT_RANK = { low: 0, medium: 1, xhigh: 2, max: 3, high: 4 };
 const FAMILIES = ['neon', 'opus', 'argon', 'carbon'];
 const ALIASES = /^(default|auto|latest|best|recommended)$|(^|-)(latest|preview)$/i, BUSY_STATUS = /RUNNING|BUSY|CANCELING/;
 const ORCHESTRATOR_PLANNERS = ['gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5'];
-const ORCHESTRATOR_EXECUTORS = ['gemini-4-hydrogen', 'gemini-4-neon', 'claude-sonnet-5-5'];
+const ORCHESTRATOR_EXECUTORS = ['gemini-helium', 'gemini-4-hydrogen', 'gemini-4-neon', 'claude-sonnet-5-5'];
 const LINK_SCHEMES = new Set(['http:', 'https:', 'mailto:', 'vscode:', 'vscode-insiders:', 'vscodium:']);
 const NOT_INSTALLED = 'The Antigravity panel is not available in this window: its extension is off or not installed.';
 const NO_SERVER = 'The Antigravity extension named no local server to ask (it may still be starting).';
@@ -149,10 +149,10 @@ function orchestratorVariants(model, raw, ids) {
   const groups = grouped(ids), argon = groups.some((g) => g.id === 'gemini-4-argon' && g.efforts.length > 0);
   const pick = (list) => (groups.length
     ? list.map((id) => groups.find((g) => g.id === id && g.efforts.length > 0)).filter(Boolean)
-    : list.map((id) => ({ id, efforts: id === 'gemini-4-neon' || id === 'gemini-4-hydrogen' ? ['low', 'medium', 'high', 'xhigh'] : ['low', 'medium', 'high'] })));
+    : list.map((id) => ({ id, efforts: id === 'gemini-4-neon' || id === 'gemini-helium' || id === 'gemini-4-hydrogen' ? ['low', 'medium', 'high', 'xhigh'] : ['low', 'medium', 'high'] })));
   const planners = pick([...ORCHESTRATOR_PLANNERS, ...(argon ? ['gemini-4-argon'] : [])]), executors = pick(ORCHESTRATOR_EXECUTORS);
   const defaultPlanner = { 'gemini-pro-orchestrator-neon': 'gemini-4-neon', 'gemini-pro-orchestrator': 'gemini-4-carbon', ...(argon ? { 'gemini-pro-orchestrator-argon': 'gemini-4-argon' } : {}) }[String(model).trim().toLowerCase()];
-  const defaultExecutor = (executors.find((e) => e.id === 'gemini-4-hydrogen') || executors[0] || { id: 'gemini-4-hydrogen' }).id;
+  const defaultExecutor = (executors.find((e) => e.id === 'gemini-helium') || executors.find((e) => e.id === 'gemini-4-hydrogen') || executors[0] || { id: 'gemini-helium' }).id;
   const role = (name, base, effort, list) => {
     const entry = list.find((e) => e.id === base);
     if (!entry) throw new Error(`Unknown Orchestrator ${name} ${base}. Valid ${name}s: ${list.map((e) => e.id).join(', ') || 'none'}.`);
@@ -324,8 +324,9 @@ function create(host) {
   const selection = async (model, effort, orchestrator) => {
     const all = await configs(), ids = all.map((c) => c?.modelId).filter(Boolean);
     if (model) {
-      const variants = isOrchestrator(model) ? orchestratorVariants(model, orchestrator, ids) : undefined;
-      if (!variants) { const m = resolveFrom(all, model, effort, ids); return { requested: m, plan: m }; }
+      const orch = isOrchestrator(model);
+      const variants = orch ? orchestratorVariants(model, orchestrator, ids) : undefined;
+      if (!variants) { const m = resolveFrom(all, model, orch ? undefined : effort, ids); return { requested: m, plan: m }; }
       const plan = resolveFrom(all, variants.planner || model, undefined, ids);
       const own = all.some((c) => c?.modelId === model && c.modelOrAlias?.model);
       return { requested: own ? resolveFrom(all, model, undefined, ids) : plan, plan, execution: variants.executor ? resolveFrom(all, variants.executor, undefined, ids) : undefined };

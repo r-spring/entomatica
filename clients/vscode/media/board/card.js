@@ -370,9 +370,19 @@ function noticeChips(t) {
   if (t.state !== "done" && !state.finishing?.[t.id]) {
     const finLog = state.finishLogs?.[t.id], finFact = detailOf(t)?.finish;
     if (finLog?.ok === false || finFact?.ok === false) chips.push(keepChip(asPart("card.finishStopped", chipEl("Finish stopped", "err", String(finFact?.text || finLog?.error || "The last Finish stopped.").split(/\r?\n/)[0]))));
+    const cf = conflictOf(t);
+    if (cf) {
+      const mainFiles = Array.isArray(cf.conflicts_with_main) ? cf.conflicts_with_main : [], peers = Array.isArray(cf.conflicts_with) ? cf.conflicts_with : [], onto = state.conflicts?.onto || "main";
+      if (mainFiles.length) chips.push(keepChip(asPart("card.conflicts", chipEl(`Conflicts with ${onto}`, "err", `Merge simulation shows conflicts with ${onto} in: ${mainFiles.join(", ")}. Open the card to resolve.`))));
+      else if (peers.length) chips.push(keepChip(asPart("card.conflicts", chipEl(`May conflict with ${peers.map((p) => `#${p.id}`).join(", ")}`, "warn", `Simulated pairwise merge shows overlapping edits with ${peers.map((p) => `#${p.id} (${(p.files || []).join(", ")})`).join("; ")}. Finish one first.`))));
+    }
   }
   return chips;
 }
+const modeMarks = (t, draw) => [
+  t.goalMode && asPart("card.goal", draw("Goal", t.provider === "codex" ? "Starts with Codex’s native Goal mode active in Codex’s panel" : "Starts with /goal so Antigravity keeps working until the objective is complete")),
+  t.swarmMode && asPart("card.swarm", draw("Swarm", "Starts with /swarm so Antigravity coordinates named workers and a verifier")),
+].filter(Boolean);
 function cardChips(t, notes = noticeChips(t)) {
   const next = continuedNext(t), doc = next && docName(next.handoff), was = typeof next?.from?.account === "string" ? next.from.account : "";
   return [
@@ -380,6 +390,7 @@ function cardChips(t, notes = noticeChips(t)) {
     waiting(t) && asPart("card.waitsFor", chipEl(`Waits for ${numbered(waitsFor(t))}`, "", "It can start once each of these is done")),
     next && asPart("card.newConversation", chipEl("Continues in a new conversation", "", [`Its next start is a new conversation${next.mode === "switch" ? ` on another sign-in${was ? `, not ${was}` : ""}` : ""},`, doc ? `given the handoff doc ${doc}.` : "given its last answer.", "Nothing starts until you press Start."].join(" "))),
     t.isolated && asPart("card.worktree", chipEl("Worktree", "", `Its own branch ${t.branch}, in ${t.worktree}`)),
+    ...modeMarks(t, (word, tip) => chipEl(word, "", tip)),
     t.place !== "terminal" && asPart("card.place", chipEl(placeWords(t), "", t.place === "held" ? "The command keeps this session running when its terminal or the editor closes" : `It opens as a conversation in ${panelName(t)}`)),
     t.attempt > 1 && asPart("card.attempt", chipEl(`Attempt ${t.attempt}`)),
     t.unread && asPart("card.messages", chipEl(`${t.unread} message${t.unread === 1 ? "" : "s"}`, "warn", "Left for this task and not read by it yet")),
@@ -423,7 +434,7 @@ function nowBlocks(t) {
     blocks.push(mutedP(`${scheduleWords(t)}. An editor window with this board open starts it by itself then, once a slot is free, as Start would. Start stays available, and starting it now cancels the schedule.`));
     if (held) blocks.push(el("p", { cls: "warn", role: "status", text: `Its time has come, but ${held} It waits for your Start, and its schedule is kept.` }));
   }
-  blocks.push(finishStopView(t), ...deliveryView(t));
+  blocks.push(finishStopView(t), conflictRadarView(t), ...deliveryView(t));
   return blocks;
 }
 
@@ -438,22 +449,43 @@ function deliveryView(t) {
   if (t.deliveryWaits) out.push(mutedP(t.deliveryWaits));
   return out;
 }
+function conflictOf(t) {
+  if (!t || !t.isolated || t.state === "done") return null;
+  const list = state.conflicts?.tasks;
+  return Array.isArray(list) ? list.find((row) => row && row.id === t.n) || null : null;
+}
+function conflictRadarView(t) {
+  if (!finishing() || finishStopped(t)) return null;
+  const cf = conflictOf(t); if (!cf) return null;
+  const onto = state.conflicts?.onto || "main", mainFiles = Array.isArray(cf.conflicts_with_main) ? cf.conflicts_with_main : [], peers = Array.isArray(cf.conflicts_with) ? cf.conflicts_with : [];
+  if (!mainFiles.length && !peers.length) return null;
+  const lines = [mainFiles.length && `Conflicts with ${onto}: ${mainFiles.join(", ")}`, peers.length && `May conflict with ${peers.map((p) => `#${p.id} (${(p.files || []).join(", ")})`).join("; ")}`].filter(Boolean);
+  const canResolve = mainFiles.length > 0 && t.state !== "done" && !!t.sessionId && (t.provider === "claude" || t.place === "panel");
+  return el("div", { cls: "finish-stop" },
+    el("p", { cls: mainFiles.length ? "ln err" : "ln warn" }, icon("alert"), el("span", { text: mainFiles.length ? `Merge conflict radar (${onto})` : "Pairwise conflict radar" })),
+    mutedP(lines.join(" · ")),
+    canResolve && el("div", { cls: "acts" }, taskAction(t, "Resolve conflicts", "resolveConflicts", `Commit loose work, mark ${onto} conflicts in this worktree, and resume this card’s own conversation to resolve them`, "b-pri", "send")));
+}
 const REMOTE_FINISH_RE = /unrelated (?:git )?histories|while pushing|refused the push|could not fetch|follows no branch on a remote|non-fast-forward|protected branch/i;
 function finishStopped(t) {
   const fact = detailOf(t)?.finish, log = state.finishLogs?.[t.id], kept = fact?.ok === false && typeof fact.text === "string" ? fact.text.trim() : "";
   const seen = log?.ok === false ? [log.error, log.text].map((s) => (typeof s === "string" ? s.trim() : "")).find(Boolean) || "" : "";
-  return kept || seen ? { text: kept || seen, at: (kept && fact.at) || (seen && log.at) || 0, kept: !!kept, remote: !!seen && log.canFinishLocal === true } : null;
+  return kept || seen ? { text: kept || seen, at: (kept && fact.at) || (seen && log.at) || 0, kept: !!kept, remote: !!seen && log.canFinishLocal === true, noBranch: !!seen && log.canMarkDone === true } : null;
 }
 function finishStopView(t) {
   const stopped = finishStopped(t);
   if (!finishing() || (t.state === "done" && !(t.isolated && changesOf(t)?.data?.has_branch === true)) || !stopped) return null;
-  const canLocal = t.isolated && (stopped.remote || REMOTE_FINISH_RE.test(stopped.text) || landed(t));
+  const noBranch = stopped.noBranch || /has no branch/i.test(stopped.text);
+  const canLocal = !noBranch && t.isolated && (stopped.remote || REMOTE_FINISH_RE.test(stopped.text) || landed(t));
+  const canResumeFix = !noBranch && !canLocal && t.state !== "done" && !!t.sessionId && (t.provider === "claude" || t.place === "panel");
   return el("div", { cls: "finish-stop" }, el("p", { cls: "ln err" }, icon("alert"), el("span", { text: "The last Finish stopped" + (stopped.at ? ` at ${clock(stopped.at * 1000)}.` : ".") })),
     el("pre", { cls: "ev-tail", text: stopped.text }), el("div", { cls: "acts" },
+      noBranch && t.state !== "done" && taskAction(t, "Mark done", "done", "This task has no branch left to merge. Mark it done.", "b-pri", "done"),
       canLocal && taskAction(t, "Finish, no push", "finishLocal", "Bring its work into the project here, clear its folder away and mark it done. Nothing is pushed.", "b-pri", "done"),
+      canResumeFix && taskAction(t, "Resume to fix", "resumeFixFinish", "Resume this task’s own conversation and ask it to read the Finish error, fix it and commit in its folder", "b-pri", "send"),
       stopped.kept && taskAction(t, "Leave this for the task", "leaveFinish", "Leave these words as a message the task reads when it next runs. Nothing is sent until you click.", "b-sec", "send"),
       button("Show output", (e) => { e.stopPropagation(); send("showFinishOutput"); }, "Open the verbose Entomatica: Finish output channel", "b-sec", "term"),
-      handing() && t.runs >= 1 && carryOnButton(t, "Fix error…", "finish", "Have a new conversation find and fix what stopped it, on the agent, account and model you pick", canLocal ? "b-sec" : "b-pri")));
+      handing() && t.runs >= 1 && !noBranch && carryOnButton(t, "Fix error…", "finish", "Have a new conversation find and fix what stopped it, on the agent, account and model you pick", canLocal || canResumeFix ? "b-sec" : "b-pri")));
 }
 
 // ---- Shared dialog builder for Carry on… & Edit -------------------------------------------------
@@ -599,7 +631,9 @@ const timelineView = (t) => { const rows = (handing() && Array.isArray(detailOf(
 function detailsView(t) {
   const ran = detailOf(t)?.ran, ranId = typeof ran?.id === "string" ? ran.id.trim() : "", moved = taskUsageLine(t);
   const facts = [["Task", `#${t.id}`], ["Opens in", t.provider || t.place !== "terminal" ? placeWords(t) : "A terminal, with the program you pick"], ["Works in", t.isolated ? `${t.worktree} on branch ${t.branch}` : "The project folder"],
-    t.provider && ["Agent", [providerLabel(t), t.model, t.effort && `${effortName(t.provider, t.effort)} effort`].filter(Boolean).join(" · ")], t.provider && ranId && ranId !== t.model && ran.name === t.model && ["Started as", ranId],
+    t.provider && ["Agent", [providerLabel(t), t.model, t.effort && `${effortName(t.provider, t.effort)} effort`, t.ultracode && `Ultracode ${t.ultracode}`].filter(Boolean).join(" · ")], t.provider && ranId && ranId !== t.model && ran.name === t.model && ["Started as", ranId],
+    t.agyOrchestrator && agyOrchSummary(t.agyOrchestrator) && ["Orchestrator", agyOrchSummary(t.agyOrchestrator)],
+    (t.goalMode || t.swarmMode) && ["Modes", [t.goalMode && "Goal", t.swarmMode && "Swarm"].filter(Boolean).join(" · ")],
     t.account ? ["Account", t.account] : moved && ["Account", "This computer’s sign-in"], moved && ["Account usage", moved.text, moved.title], t.permission && ["Permissions", permissionName(t.provider, t.permission)],
     delegationFacts(t), backgroundFacts(t), t.sessionId && ["Conversation", t.sessionId], t.attempt > 1 && ["Attempt", String(t.attempt)], t.pid && ["Process", String(t.pid)], t.exitCode != null && ["Exit code", String(t.exitCode)],
     ["Created", stamp(t.createdAt)], ["Changed", stamp(t.updatedAt)]].filter(Boolean);
@@ -646,8 +680,17 @@ function modelMenu(providerOf, input, effort, keepEffort = "", { keepFor = "", s
   const askAll = Object.assign(button("", () => send("modelsSync", { provider: "all" })), { className: "link" });
   const note = el("span", {}), asks = el("span", {}, " ", ask, " · ", askAll), line = el("p", { className: "muted cmp-models", hidden: true }, note, asks);
   const firstModel = (choices, def) => (def ? choices.find(def.is) : choices.find((c) => c.default) || choices.find((c) => !c.hidden) || choices[0]);
+  const effortTip = effort.title;
   let other = false, sig = "", wanted = "", lastProvider = "", showing = "";
   function fillEfforts(provider, choices, value, drop, def) {
+    if (provider === "antigravity" && isAgyOrchestrator(value)) {
+      const was = effort.value;
+      refillSelect(effort, [["", "Configured below"]], { drop: true });
+      effort.value = ""; effort.disabled = true; effort.title = AGY_ORCH_EFFORT_TIP;
+      if (was) effort.dispatchEvent(new Event("change"));
+      return;
+    }
+    effort.disabled = false; effort.title = effortTip;
     const chosen = choices.find((c) => c.value === value) || (!value ? firstModel(choices, def) : null), all = agentRow(provider)?.efforts;
     const efforts = chosen && choices.some((c) => c.efforts?.length) ? chosen.efforts || [] : all?.length ? all : Object.keys(EFFORT_NAMES);
     const named = (e) => effortName(provider, e), was = effort.value, none = !PROVIDER_NAMES[provider] || (unset.effort && provider === keepFor) ? NOT_SET : efforts.length ? "" : "No effort levels";
@@ -722,6 +765,16 @@ function toggleButton(checked, onText, offText, title) {
   Object.defineProperty(b, "checked", { get: () => on, set: (v) => { on = !!v; paint(); } }); b.addEventListener("click", () => { on = !on; paint(); b.dispatchEvent(new Event("change")); }); paint(); return b;
 }
 const worktreeBox = asPart("new.worktree", toggleButton(!!draft.worktree, "Own worktree", "In the project’s folder", "Own worktree: creates an isolated Git branch and folder so this task won’t disturb your main workspace. In the project’s folder: edits your current workspace directly. Click to switch."));
+const GOAL_TIP_CODEX = "Goal mode (Codex’s panel): activates Codex’s native Goal mode on the new thread so it keeps working toward the objective until done or paused. Opens in Codex’s panel.";
+const GOAL_TIP_AGY = "Goal mode (/goal): starts the prompt with /goal so Antigravity keeps working and verifying until the objective is complete. Can be combined with Swarm.";
+const SWARM_TIP_AGY = "Swarm mode (/swarm): starts the prompt with /swarm so Antigravity coordinates named workers and a verifier on a shared board. Can be combined with Goal.";
+const goalBox = Object.assign(toggleButton(!!draft.goalMode, "Goal: On", "Goal: Off", GOAL_TIP_CODEX), { hidden: true });
+const swarmBox = Object.assign(toggleButton(!!draft.swarmMode, "Swarm: On", "Swarm: Off", SWARM_TIP_AGY), { hidden: true });
+// Adapted from r-spring/entomatical (4ebfa50b, GNU GPL v3): media/board/form.js (F230 Ultracode).
+const ultracodeBox = Object.assign(asPart("new.ultracode", toggleButton(draft.ultracode === "on", "Ultracode: On", "Ultracode: Off", `${ULTRACODE_TIP} Click to switch.`)), { hidden: true });
+const ultracodeSet = () => (ultracodeBox.hidden ? "" : ultracodeBox.checked ? "on" : "off");
+const agyOrchPicker = agyOrchestratorMenu(() => providerBox.value, () => modelBox.value, draft.agyOrchestrator, () => { rememberDraft(); syncComposer(); });
+liveModelMenus.add(agyOrchPicker);
 const SYNC_TO_MAIN_TIP = "Automatically commits uncommitted work in this task’s worktree, merges main into its branch, and fast-forwards your main project folder every few turns while the task keeps running. Never pushes, never stops the task, and leaves its worktree in place.";
 const deliverBox = choose("Sync to main", DELIVER_TURNS.map(([n, w]) => [String(n), w]), SYNC_TO_MAIN_TIP);
 const deliverField = el("label", { cls: "cmp-dlv", hidden: true, title: SYNC_TO_MAIN_TIP }, el("span", { textContent: "Sync to main" }), deliverBox);
@@ -782,14 +835,19 @@ function attachPasted(target, paths) {
 const noAgentNote = mutedP("With no agent, the prompt is not kept: the task opens a terminal with the program you pick. Choose an agent to keep it.", { hidden: true });
 const promptUndo = Object.assign(button("Undo", () => undoBuiltPrompt(), "Put back what was in the box before the prompt was written"), { hidden: true });
 const peerCopy = button("Copy sidebar draft", () => peerSync?.requestCopy(), "", "b-sec"), peerNote = el("span", { cls: "muted", role: "status" }), peerRow = el("div", { cls: "cmp-tpl cmp-peer", hidden: true }, peerCopy, peerNote);
-const composerDraft = () => ({ title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value, place: placeBox.value, account: accountBox.value, after: afterBox.value, checks: checksBox.value, parentId, worktree: worktreeBox.checked, own: formOwn });
+const composerDraft = () => ({ title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value,
+  ultracode: ultracodeBox.checked ? "on" : "off", place: placeBox.value, account: accountBox.value, after: afterBox.value, checks: checksBox.value, parentId, worktree: worktreeBox.checked,
+  goalMode: goalBox.checked, swarmMode: swarmBox.checked, agyOrchestrator: agyOrchPicker.value() || null, own: formOwn });
 const promptGate = rpcGate(), prevTaskGate = rpcGate();
 const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftSync ? BoardDrafts.createPeerDraftSync({
   send, isIdle: () => !promptGate.busy && !(dictating && dictating.target === "prompt"), getDraft: composerDraft, controlsCompatible: (d) => !d.provider || !!PROVIDER_NAMES[d.provider],
   applyDraft: (d) => withComposer(() => {
     titleBox.value = d.title; promptBox.value = d.prompt; providerBox.value = PROVIDER_NAMES[d.provider] ? d.provider : ""; modelBox.value = d.model;
     setSelect(effortBox, d.effort); setSelect(permissionBox, d.permission); draft.place = d.place; draft.account = d.account; placeBox.value = d.place; accountBox.value = d.account;
-    afterBox.value = d.after; checksBox.value = d.checks; worktreeBox.checked = d.worktree; parentId = d.parentId && renderTasksById.has(d.parentId) ? d.parentId : "";
+    afterBox.value = d.after; checksBox.value = d.checks; worktreeBox.checked = d.worktree;
+    goalBox.checked = d.goalMode === true; swarmBox.checked = d.swarmMode === true; ultracodeBox.checked = d.ultracode === "on";
+    agyOrchPicker.set(d.agyOrchestrator || null);
+    parentId = d.parentId && renderTasksById.has(d.parentId) ? d.parentId : "";
     composerSig = ""; composerFor = null; formOwn = true; startPick = null; syncComposer(); rememberDraft();
   }),
   onUpdate: (ui) => { peerRow.hidden = ui.buttonHidden && !ui.notice; peerCopy.hidden = ui.buttonHidden; setText(peerCopy, ui.buttonLabel); peerCopy.title = ui.buttonTooltip; peerCopy.disabled = ui.buttonDisabled; setText(peerNote, ui.notice || ""); },
@@ -847,17 +905,19 @@ const taskForm = el("section", { cls: "form cmp" }, subtaskOf, recipeBarSlot,
     el("div", { cls: "cmp-tools" }, el("span", { cls: "muted", id: "ea-prompt-hint", text: "Ctrl+Enter adds and starts the task" }), el("div", { cls: "row prompt-row" }, promptDictate, attachButton)), startFrom, promptRow, promptNote, peerRow),
   noAgentNote, el("strong", { cls: "ea-label", text: "Run with" }),
   el("div", { cls: "cmp-grid" }, field("", providerBox), field("", modelPicker.pick, modelBox, modelList), field("", effortBox), field("", permissionBox, permissionPicker.note), field("", placeBox, composerPanelNotes.el), accountField),
-  modelPicker.line, orderRow, el("div", { cls: "cmp-opts" }, worktreeBox, deliverField), eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
-const OWN_BOXES = new Set([titleBox, promptBox, providerBox, modelBox, modelPicker.pick, effortBox, permissionBox, placeBox, accountBox, afterBox, checksBox]);
+  agyOrchPicker.el, modelPicker.line, orderRow, el("div", { cls: "cmp-opts" }, worktreeBox, goalBox, swarmBox, ultracodeBox, deliverField), eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
+const OWN_BOXES = new Set([titleBox, promptBox, providerBox, modelBox, modelPicker.pick, effortBox, permissionBox, placeBox, accountBox, afterBox, checksBox, ...agyOrchPicker.boxes]);
 for (const type of ["input", "change"]) taskForm.addEventListener(type, (e) => { if (e.isTrusted && OWN_BOXES.has(e.target)) markFormOwn(); }, true);
-worktreeBox.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
+for (const toggle of [worktreeBox, goalBox, swarmBox, ultracodeBox]) toggle.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
 const composerBox = el("div", { cls: "cmp-wrap" }, el("div", { cls: "cmp-h" }, el("h3", { text: "New task" }), agentLegend(), Object.assign(iconButton("Close", "x", () => closeComposer()), { title: "Close the New task form. Your unfinished draft stays saved." })), taskForm);
 
-const currentComposerRecipe = () => ({ provider: providerBox.value, model: modelBox.value.trim(), effort: effortBox.value, permission: permissionBox.value, place: placeBox.value, account: accountBox.value });
+const currentComposerRecipe = () => ({ provider: providerBox.value, model: modelBox.value.trim(), effort: effortBox.value, permission: permissionBox.value,
+  ultracode: ultracodeSet(), goalMode: goalBox.checked, swarmMode: swarmBox.checked, agyOrchestrator: agyOrchPicker.value(), place: placeBox.value, account: accountBox.value });
 function applyRecipeToComposer(r) {
   if (!r || typeof r !== "object") return; markFormOwn();
   const p = PROVIDER_NAMES[r.provider] ? r.provider : "";
   providerBox.value = p; modelBox.value = typeof r.model === "string" ? r.model : ""; setSelect(effortBox, r.effort); setSelect(permissionBox, r.permission);
+  ultracodeBox.checked = r.ultracode === "on"; goalBox.checked = r.goalMode === true; swarmBox.checked = r.swarmMode === true; agyOrchPicker.set(r.agyOrchestrator);
   draft.place = typeof r.place === "string" ? r.place : ""; draft.account = p === "antigravity" ? "" : (p && !r.account && typeof bestFreeAccount === "function" ? bestFreeAccount(p) : (r.account || ""));
   composerSig = ""; composerFor = null; if (!boardUi.compose) openComposer(); syncComposer();
   if (r.place && [...placeBox.options].some((o) => o.value === r.place)) placeBox.value = r.place;
@@ -866,7 +926,9 @@ function applyRecipeToComposer(r) {
   rememberDraft(); syncComposer(); promptBox.focus();
 }
 function rememberDraft() {
-  vscode.setState({ ...(vscode.getState?.() || {}), draft: { title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value, place: placeBox.value, account: accountBox.value, worktree: worktreeBox.checked, after: afterBox.value, checks: checksBox.value, own: formOwn } });
+  vscode.setState({ ...(vscode.getState?.() || {}), draft: { title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value,
+    ultracode: ultracodeBox.checked ? "on" : "off", place: placeBox.value, account: accountBox.value, worktree: worktreeBox.checked,
+    goalMode: goalBox.checked, swarmMode: swarmBox.checked, agyOrchestrator: agyOrchPicker.value() || null, after: afterBox.value, checks: checksBox.value, own: formOwn } });
   peerSync?.syncOffer();
 }
 function startWhereLeft() {
@@ -875,7 +937,14 @@ function startWhereLeft() {
   const start = last.provider ? providerStart(last.provider) : { ...last }, sig = JSON.stringify([last.provider, last.worktree, start]);
   if (sig === startSig) return; startSig = sig; providerBox.value = last.provider; worktreeBox.checked = last.worktree; startOn(last.provider, start); syncComposer(); rememberDraft();
 }
-const startOn = (provider, start = providerStart(provider)) => { startPick = { provider, account: start.account }; modelPicker.agentPicked(start); setSelect(permissionBox, start.permission); permissionPicker.agentPicked(); placeBox.value = start.place; draft.place = start.place; accountBox.value = ""; draft.account = start.account; composerSig = ""; composerFor = null; };
+function startOn(provider, start = providerStart(provider)) {
+  startPick = { provider, account: start.account }; modelPicker.agentPicked(start); agyOrchPicker.set(provider === "antigravity" ? start.agyOrchestrator : null);
+  setSelect(permissionBox, start.permission); permissionPicker.agentPicked(); ultracodeBox.checked = start.ultracode === "on";
+  placeBox.value = start.place; draft.place = start.place; accountBox.value = ""; draft.account = start.account;
+  if (provider !== "codex" && provider !== "antigravity") goalBox.checked = false;
+  if (provider !== "antigravity") swarmBox.checked = false;
+  composerSig = ""; composerFor = null;
+}
 const markFormOwn = () => { if (!formOwn) { formOwn = true; startPick = null; rememberDraft(); } };
 
 let composerSig = "", composerFor = null, accountSwap = "";
@@ -896,9 +965,15 @@ function syncComposer() {
   }
   paintSignInHints(provider, accountBox.value, accountRoom, accountNote, accountSwap);
   for (const box of [modelBox, effortBox, permissionBox, accountBox]) box.closest(".fld").hidden = !provider;
+  const codexGoalOk = provider === "codex" && codexPanels(), agyOn = provider === "antigravity";
+  goalBox.hidden = !(codexGoalOk || agyOn) || !partOn("new.goal"); goalBox.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
+  if (goalBox.hidden && goalBox.checked) goalBox.checked = false;
+  if (codexGoalOk && goalBox.checked && placeBox.value !== "panel") { placeBox.value = "panel"; draft.place = "panel"; }
+  swarmBox.hidden = !agyOn || !partOn("new.swarm"); if (swarmBox.hidden && swarmBox.checked) swarmBox.checked = false;
   if (composerFields.inCodexPanel()) { accountBox.closest(".fld").hidden = true; if (accountBox.value) { accountBox.value = ""; draft.account = ""; accountSwap = ""; } }
   composerPanelNotes.sync(); if (typeof syncRefine === "function") syncRefine();
   for (const menu of liveModelMenus) menu.sync();
+  ultracodeBox.hidden = !takesUltracode(provider, modelBox.value.trim());
   const parent = parentId && renderTasksById.get(parentId); if (parentId && !parent && snapshotReady) parentId = "";
   subtaskOf.hidden = !parent; if (parent) setText(subtaskName, `Subtask of ${parent.title}`);
   const showTitle = showTitleBox();
@@ -933,7 +1008,13 @@ function syncComposer() {
   setText(eaReason, reason); eaReason.hidden = !reason;
   const word = (box) => box.selectedOptions[0]?.textContent?.trim() || "", holds = (after || []).filter((n) => { const k = renderTasksById.get(String(n)); return k && k.state !== "done"; });
   const action = holds.length ? `Will queue · it waits for ${numbered(holds)}` : freeSlot() ? "Add task starts immediately · Queue task leaves it queued" : `Will queue · ${state.occupied} of ${state.limit} slots in use`;
-  const settings = [provider ? PROVIDER_NAMES[provider] : "No agent: you pick a program when it starts", provider && modelBox.value.trim(), provider && effortBox.value && `${word(effortBox)} effort`, provider && permissionBox.value && word(permissionBox), word(placeBox), provider && accountBox.value, worktreeBox.checked && "Own worktree", delivers && deliverBox.value !== "0" && `Auto-syncs to main ${word(deliverBox).toLowerCase()}`, parent && `Subtask of ${parent.title}`, after?.length && `After ${numbered(after)}`, checks?.length && plural(checks.length, "check")].filter(Boolean).join(" · ");
+  const orchChosen = agyOrchPicker.value();
+  const settings = [provider ? PROVIDER_NAMES[provider] : "No agent: you pick a program when it starts", provider && modelBox.value.trim(),
+    provider && !effortBox.disabled && effortBox.value && `${word(effortBox)} effort`,
+    orchChosen && agyOrchSummary(orchChosen), !goalBox.hidden && goalBox.checked && "Goal", !swarmBox.hidden && swarmBox.checked && "Swarm", ultracodeSet() === "on" && "Ultracode",
+    provider && permissionBox.value && word(permissionBox), word(placeBox), provider && accountBox.value, worktreeBox.checked && "Own worktree",
+    delivers && deliverBox.value !== "0" && `Auto-syncs to main ${word(deliverBox).toLowerCase()}`, parent && `Subtask of ${parent.title}`,
+    after?.length && `After ${numbered(after)}`, checks?.length && plural(checks.length, "check")].filter(Boolean).join(" · ");
   const runSig = JSON.stringify([action, settings, permissionBox.value]);
   if (eaRun.dataset.signature !== runSig) { eaRun.dataset.signature = runSig; eaRun.replaceChildren(el("strong", { text: action }), el("div", { text: settings, cls: permissionBox.value === "bypass" ? "warn" : "muted" })); }
 }
@@ -946,10 +1027,18 @@ function submitTask(startNow = true) {
   if (!title) { promptBox.focus(); return; }
   const order = finishing() ? { after: orderText("after") || undefined, checks: orderText("checks") || undefined } : {};
   const longHorizon = provider && typeof activeHorizonAttachment === "function" ? activeHorizonAttachment(prompt) : undefined;
-  send("add", { title, untitled, prompt: provider ? prompt : "", provider, model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "", permission: provider ? permissionBox.value : "", place: placeBox.value, account: provider ? accountBox.value : "", worktree: worktreeBox.checked, start, parent: parentId ? Number(parentId) : undefined, ...order, deliver: worktreeBox.checked && delivering() ? Number(deliverBox.value) : undefined, ...(longHorizon ? { longHorizon } : {}) });
-  const used = BoardStart.of({ provider, account: provider ? accountBox.value : "", model: provider ? modelBox.value.trim() : "", effort: provider ? effortBox.value : "", permission: provider ? permissionBox.value : "", place: placeBox.value, worktree: worktreeBox.checked, start });
-  saveBoardPref("new-task", used); if (provider) saveBoardPref("last." + provider, { account: used.account, model: used.model, effort: used.effort, permission: used.permission, place: used.place });
+  const agyOrchestrator = agyOrchPicker.value(), ultracode = ultracodeSet();
+  const goalMode = !goalBox.hidden && goalBox.checked, swarmMode = !swarmBox.hidden && swarmBox.checked;
+  const effortVal = provider && !effortBox.disabled ? effortBox.value : "";
+  send("add", { title, untitled, prompt: provider ? prompt : "", provider, model: provider ? modelBox.value.trim() : "", effort: effortVal, permission: provider ? permissionBox.value : "",
+    ultracode, place: placeBox.value, account: provider ? accountBox.value : "", worktree: worktreeBox.checked, start, parent: parentId ? Number(parentId) : undefined, ...order,
+    ...(goalMode ? { goalMode: true } : {}), ...(swarmMode ? { swarmMode: true } : {}), ...(agyOrchestrator ? { agyOrchestrator } : {}),
+    deliver: worktreeBox.checked && delivering() ? Number(deliverBox.value) : undefined, ...(longHorizon ? { longHorizon } : {}) });
+  const used = BoardStart.of({ provider, account: provider ? accountBox.value : "", model: provider ? modelBox.value.trim() : "", effort: effortVal, permission: provider ? permissionBox.value : "", ultracode, place: placeBox.value, worktree: worktreeBox.checked, start, ...(agyOrchestrator ? { agyOrchestrator } : {}) });
+  saveBoardPref("new-task", used);
+  if (provider) saveBoardPref("last." + provider, { account: used.account, model: used.model, effort: used.effort, permission: used.permission, ultracode: used.ultracode, place: used.place, ...(used.agyOrchestrator ? { agyOrchestrator: used.agyOrchestrator } : {}) });
   formOwn = false; startSig = ""; titleBox.value = ""; promptBox.value = ""; parentId = ""; afterBox.value = ""; checksBox.value = ""; filledTitle = ""; deliverTouched = false;
+  goalBox.checked = false; swarmBox.checked = false;
   if (typeof dropRefinement === "function") dropRefinement(); if (typeof clearHorizonAttachment === "function") clearHorizonAttachment();
   startWhereLeft(); rememberDraft(); announce(`${start ? "Added" : "Queued"} ${title}`); closeComposer();
 }
@@ -957,7 +1046,13 @@ const composeSubtask = (t) => { parentId = t.id; openComposer(); };
 for (const box of [titleBox, promptBox, modelBox, afterBox, checksBox]) box.addEventListener("input", () => { rememberDraft(); syncComposer(); });
 accountBox.addEventListener("change", () => { accountSwap = ""; startPick = null; draft.account = accountBox.value; if (usageOn() && providerBox.value) saveBoardPref("account." + providerBox.value, accountBox.value); });
 providerBox.addEventListener("change", () => startOn(providerBox.value));
-for (const box of [providerBox, effortBox, permissionBox, placeBox, accountBox, worktreeBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
+goalBox.addEventListener("change", () => {
+  if (goalBox.checked && providerBox.value === "codex" && codexPanels()) { placeBox.value = "panel"; draft.place = "panel"; }
+});
+placeBox.addEventListener("change", () => {
+  if (providerBox.value === "codex" && placeBox.value !== "panel" && goalBox.checked) goalBox.checked = false;
+});
+for (const box of [providerBox, effortBox, permissionBox, placeBox, accountBox, worktreeBox, goalBox, swarmBox, ultracodeBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
 taskForm.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !taskButton.disabled) { e.preventDefault(); submitTask(true); } });
 
 // ---- Prompt insertion, previous task, selection bar & Edit dialog -------------------------------
@@ -1009,12 +1104,22 @@ function openTaskEditor(t) {
   const prompt = el("textarea", { rows: 6, value: t.prompt, title: "Instructions sent to the agent when this task starts." });
   const ordering = finishing(), known = detailOf(t), had = Array.isArray(known?.checks) ? known.checks.filter((c) => typeof c === "string") : [];
   const after = el("input", { type: "text", value: t.needs.join(", "), placeholder: "Task numbers, such as 3, 5. Empty: it waits for none", title: "Wait to start until these task numbers are Done (for example: 3, 5). Clear to remove dependencies.", maxLength: 200 });
-  let checksChanged = false, dlgObj = null, af = null;
+  let checksChanged = false, dlgObj = null, af = null, editOrch = null, ultracodeShown = null;
   const checks = el("textarea", { rows: 3, value: had.join("\n"), disabled: !known, placeholder: known ? "One command a line, run in its folder. Empty: no checks" : "Open its card first to read and change its checks", title: "Shell commands (one per line) run in the task’s folder before Finish accepts the work.", on: { input: () => { checksChanged = true; } } });
   const problem = el("p", { cls: "ln err", role: "alert", hidden: true }), deliver = deliverable(t) ? choose("Sync to main", deliverChoices(t.deliver), SYNC_TO_MAIN_TIP) : null;
   if (deliver) deliver.value = String(t.deliver);
+  const ultracode = choose("Ultracode", [["", "Claude’s own setting"], ["on", "On"], ["off", "Off"]], ULTRACODE_TIP); ultracode.value = t.ultracode;
+  const ultracodeField = field("Ultracode", ultracode);
+  const editGoal = toggleButton(!!t.goalMode, "Goal: On", "Goal: Off", GOAL_TIP_CODEX);
+  const editSwarm = toggleButton(!!t.swarmMode, "Swarm: On", "Swarm: Off", SWARM_TIP_AGY);
+  const editModes = el("div", { cls: "cmp-opts" }, editGoal, editSwarm);
   const save = button("Save", () => {
-    const changes = Object.fromEntries(Object.entries({ title: title.value.trim(), prompt: prompt.value, ...af.values() }).filter(([k, v]) => v !== t[k] && !(k === "title" && !v)));
+    const now = { title: title.value.trim(), prompt: prompt.value, ...af.values(), ultracode: ultracodeField.hidden ? "" : ultracode.value };
+    const changes = Object.fromEntries(Object.entries(now).filter(([k, v]) => v !== t[k] && !(k === "title" && !v)));
+    const nextGoal = !editGoal.hidden && editGoal.checked, nextSwarm = !editSwarm.hidden && editSwarm.checked, nextOrch = editOrch.value() || null;
+    if (nextGoal !== !!t.goalMode) changes.goalMode = nextGoal;
+    if (nextSwarm !== !!t.swarmMode) changes.swarmMode = nextSwarm;
+    if (JSON.stringify(nextOrch) !== JSON.stringify(t.agyOrchestrator || null)) changes.agyOrchestrator = nextOrch;
     if (deliver && Number(deliver.value) !== t.deliver) changes.deliver = Number(deliver.value);
     if (ordering) {
       const waitFor = pageTaskList(after.value), cmds = known && checksChanged ? pageCheckList(checks.value) : had;
@@ -1024,11 +1129,32 @@ function openTaskEditor(t) {
     }
     dlgObj.close(); if (Object.keys(changes).length) send("edit", { id: t.n, changes });
   }, "Save your edits to this task.", "b-pri");
+  const syncEditModes = () => {
+    const p = af.provider.value, codexGoalOk = p === "codex" && codexPanels(), agyOn = p === "antigravity";
+    editGoal.hidden = !(codexGoalOk || agyOn); editGoal.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
+    if (editGoal.hidden) editGoal.checked = false;
+    if (codexGoalOk && editGoal.checked && af.place.value !== "panel") { af.place.value = "panel"; af.sync(); }
+    editSwarm.hidden = !agyOn; if (editSwarm.hidden) editSwarm.checked = false;
+    editModes.hidden = editGoal.hidden && editSwarm.hidden;
+    editOrch.sync(); ultracodeShown.sync();
+  };
   ({ dlgObj, af } = mountAgentDialog("task-editor", `Edit #${t.id}`, `Edit ${t.title}`, [button("Cancel", () => dlgObj.close(), "Close without saving changes.", "b-sec"), save],
     { allowEmpty: true, initial: { provider: t.provider, model: t.model, effort: t.effort, permission: t.permission, place: t.place, account: t.account },
       keep: { provider: t.provider, effort: t.effort, permission: t.permission, place: t.place }, unset: { model: !t.model, effort: !t.effort, permission: !t.permission },
       providerTip: "Choose which AI agent runs this task, or No agent to run a terminal program you pick.", modelTip: "Type a custom model ID.", effortTip: "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost.", placeTip: "Where this task’s session opens: This terminal, a held terminal that keeps running, or the agent’s IDE panel." },
-    { onProvider: () => af.agentPicked(af.provider.value === t.provider ? t : providerStart(af.provider.value)) }));
-  dlgObj.dlg.append(el("div", { cls: "form" }, field("Title", title), field("Prompt", prompt), el("div", { cls: "cmp-grid" }, af.fields), af.modelLine, ordering && field("After", after), ordering && field("Checks", checks), deliver && field("Sync to main", deliver)), problem);
+    { onProvider: () => {
+        const s = af.provider.value === t.provider ? t : providerStart(af.provider.value);
+        af.agentPicked(s); editOrch.set(af.provider.value === "antigravity" ? s.agyOrchestrator : null);
+        ultracode.value = s.ultracode || ""; syncEditModes();
+      },
+      onClose: () => { liveModelMenus.delete(editOrch); liveModelMenus.delete(ultracodeShown); } }));
+  ultracodeShown = { sync: () => { const asItWas = af.provider.value === t.provider && af.model.value.trim() === t.model; ultracodeField.hidden = !takesUltracode(af.provider.value, af.model.value.trim()) && !(asItWas && t.ultracode); } };
+  editOrch = agyOrchestratorMenu(() => af.provider.value, () => af.model.value, t.agyOrchestrator);
+  liveModelMenus.add(editOrch).add(ultracodeShown);
+  af.model.addEventListener("input", () => { editOrch.sync(); ultracodeShown.sync(); });
+  editGoal.addEventListener("change", () => { if (editGoal.checked && af.provider.value === "codex" && codexPanels()) { af.place.value = "panel"; af.place.dispatchEvent(new Event("change")); } });
+  af.place.addEventListener("change", () => { if (af.provider.value === "codex" && af.place.value !== "panel" && editGoal.checked) editGoal.checked = false; });
+  syncEditModes();
+  dlgObj.dlg.append(el("div", { cls: "form" }, field("Title", title), field("Prompt", prompt), el("div", { cls: "cmp-grid" }, af.fields.slice(0, 3), ultracodeField, af.fields.slice(3)), editOrch.el, editModes, af.modelLine, ordering && field("After", after), ordering && field("Checks", checks), deliver && field("Sync to main", deliver)), problem);
   dlgObj.open(); title.focus();
 }

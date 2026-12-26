@@ -20,6 +20,7 @@ const eaPalette = el("select", { ariaLabel: "Appearance", title: "Appearance", o
 } } });
 const eaBack = button("Back", eaReturn, "Return to the card or view you were looking at before.", "b-sec", "left");
 const eaUndo = button("Undo clear", () => { if (!ea.undo) return; const { workspace, ...patch } = ea.undo; ea.undo = null; Entomatica.restore(workspace); searchInput.value = patch.query; setUi(patch); }, "Restore the search query and filters you just cleared.", "b-ghost");
+const eaFinishClean = Object.assign(button("Finish clean", () => send("finishClean"), "Finish every clean Review card in conflict-radar order, skipping any that conflict.", "b-sec", "done"), { hidden: true });
 const eaCounts = el("span", { cls: "ea-counts" });
 const tipIcon = (l, ic, fn, title) => Object.assign(iconButton(l, ic, fn), { title });
 const eaSearch = tipIcon("Search cards", "search", openSearch, "Search cards by title, prompt text, or task number (shortcut: /).");
@@ -28,9 +29,9 @@ const eaChatBtn = typeof chatBoardTopControl === "function" ? chatBoardTopContro
 const eaHorizonBtn = typeof horizonTopControl === "function" ? horizonTopControl() : null;
 const eaNotifBtn = typeof notifBoardTopControl === "function" ? notifBoardTopControl() : null;
 const eaPrs = Object.assign(iconButton("Pull requests", "branch", () => { if (typeof BoardPr === "object" && BoardPr.openList) BoardPr.openList(); }), { title: "View open and recent pull requests on this project’s remote. Nothing is pushed or opened until you choose to." });
-for (const [id, node] of [["bar.theme", eaPalette], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.search", eaSearch], ["bar.prs", eaPrs]]) asPart(id, node);
+for (const [id, node] of [["bar.theme", eaPalette], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.finishClean", eaFinishClean], ["bar.search", eaSearch], ["bar.prs", eaPrs]]) asPart(id, node);
 const eaBar = el("div", { cls: "vs ea-bar", role: "region", ariaLabel: "Entomatica" },
-  Entomatica.logo(), el("strong", { text: "Entomatica" }), eaBack, eaCounts, eaUndo, el("span", { cls: "sp" }),
+  Entomatica.logo(), el("strong", { text: "Entomatica" }), eaBack, eaCounts, eaUndo, eaFinishClean, el("span", { cls: "sp" }),
   eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaSettings, eaPalette);
 boardRoot.before(eaBar);
 
@@ -47,6 +48,14 @@ function eaSyncHeader() {
   const backTo = renderTasksById.get(ea.history.at(-1)?.sel);
   eaBack.title = eaBack.ariaLabel = backTo ? "Back to " + backTo.title : "Return to what I was reading";
   eaCounts.hidden = currentLook() === "focus"; eaUndo.hidden = !ea.undo;
+  const cleanReview = Array.isArray(state.conflicts?.clean_review) ? state.conflicts.clean_review : [];
+  const hasAnyConflict = Array.isArray(state.conflicts?.tasks) && state.conflicts.tasks.some((t) => Array.isArray(t?.conflicts_with_main) && t.conflicts_with_main.length > 0);
+  const showFinishClean = finishing() && partOn("bar.finishClean") && (cleanReview.length >= 2 || (cleanReview.length >= 1 && hasAnyConflict));
+  eaFinishClean.hidden = !showFinishClean;
+  if (showFinishClean) {
+    setText(eaFinishClean, `Finish clean (${cleanReview.length})`);
+    eaFinishClean.title = `Finish ${cleanReview.length} clean Review ${cleanReview.length === 1 ? "card" : "cards"} in radar order (${cleanReview.map((id) => `#${id}`).join(", ")}), skipping any that conflict.`;
+  }
   const choices = [...BoardTheme.choices(state.look), ["edit", "Edit appearance…"]], sig = JSON.stringify(choices), palette = state.look?.palette || "editor";
   if (sig !== paletteSig) { paletteSig = sig; fillSelect(eaPalette, choices); }
   eaPalette.value = choices.some(([v]) => v === palette) ? palette : "editor";

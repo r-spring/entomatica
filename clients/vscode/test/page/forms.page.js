@@ -25,6 +25,41 @@ pageTest('a draft copied from the other view keeps the account it was written fo
   assert.deepEqual(await page.evaluate(() => [promptBox.value, accountBox.value]), ['Fix the nav', 'home']);
 });
 
+pageTest('Ultracode is a toggle for Claude on a model that has it, goes with the task and stays for the next one', 'command=0.30.2&view=editor&compose=1', async (page, { sent }) => {
+  const shown = () => page.evaluate(() => (ultracodeBox.hidden ? '' : ultracodeBox.textContent));
+  const choose = (box, value) => page.evaluate(([name, v]) => {
+    const menu = name === 'agent' ? providerBox : modelPicker.pick;
+    menu.value = v; menu.dispatchEvent(new Event('change'));
+  }, [box, value]);
+  await choose('agent', 'claude');
+  await choose('model', 'opus');
+  assert.equal(await shown(), 'Ultracode: Off');
+  await page.getByRole('button', { name: 'Ultracode: Off' }).click();
+  assert.equal(await shown(), 'Ultracode: On');
+  assert.match(await page.evaluate(() => eaRun.textContent), / · Ultracode · /);
+  // A model that does not have it, and back.
+  await choose('model', 'sonnet');
+  assert.equal(await shown(), '');
+  await choose('model', 'opus');
+  assert.equal(await shown(), 'Ultracode: On');
+  await page.evaluate(() => { promptBox.value = 'Rename the page'; submitTask(false); });
+  assert.equal((await sent('add'))[0].ultracode, 'on');
+  // Claude's next task starts on it. No other agent has it.
+  await page.evaluate(() => openComposer());
+  assert.equal(await shown(), 'Ultracode: On');
+  await choose('agent', 'codex');
+  assert.equal(await shown(), '');
+  await page.evaluate(() => { promptBox.value = 'Check the build'; submitTask(false); });
+  assert.equal((await sent('add'))[1].ultracode, '');
+  // Edit has what the task was given, and sends only a change.
+  await page.evaluate(() => openTaskEditor(renderTasksById.get('7')));
+  const menu = page.locator('.task-editor select[aria-label="Ultracode"]');
+  assert.equal(await menu.inputValue(), 'on');
+  await menu.selectOption('off');
+  await page.locator('.task-editor').getByRole('button', { name: 'Save' }).click();
+  assert.deepEqual((await sent('edit')).map((m) => m.changes), [{ ultracode: 'off' }]);
+});
+
 pageTest('Refine draft pressed twice asks once, and its answer is shown', 'command=0.28.0&view=editor&compose=1', async (page, { sent }) => {
   await page.evaluate(() => { promptBox.value = 'Rename the settings page'; refineButton.click(); refineButton.click(); });
   assert.equal((await sent('refine')).length, 1);
@@ -35,6 +70,112 @@ pageTest('a name in the chat opens its card', 'command=0.28.0&view=editor', asyn
   await say(page, { type: 'chat', messages: [{ id: 'm1', at: 1, from: '7', fromTitle: 'Rename the settings page', to: 'all', text: 'The router moved.' }] });
   await page.evaluate(() => { document.querySelector('.cb-btn').click(); document.querySelector('.cb-msg .cb-link').click(); });
   assert.equal(await page.evaluate(() => boardUi.sel), '7');
+});
+
+pageTest('Codex Goal toggle, Antigravity Goal+Swarm toggles, and Antigravity Orchestrator effort levels work in New task', 'command=0.28.0&view=editor&compose=1', async (page, { sent }) => {
+  await say(page, {
+    type: 'models',
+    providers: {
+      codex: { at: 1, choices: [{ value: 'gpt-6.2-sol', id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', efforts: ['low', 'medium', 'high'] }], efforts: ['low', 'medium', 'high'], effortNames: { low: 'Low', medium: 'Medium', high: 'High' } },
+      antigravity: {
+        at: 1,
+        choices: [
+          { value: 'gemini-4-neon', id: 'gemini-4-neon', label: 'Gemini Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
+          { value: 'gemini-pro-orchestrator-neon', id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)', efforts: [] },
+        ],
+        efforts: ['low', 'medium', 'high', 'xhigh'],
+        effortNames: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+        orchestrator: {
+          planners: [
+            { id: 'gemini-4-neon', label: 'Gemini Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
+            { id: 'gemini-4-carbon', label: 'Gemini Carbon', efforts: ['low', 'medium', 'high'] },
+          ],
+          executors: [
+            { id: 'gemini-helium', label: 'Gemini Helium', efforts: ['low', 'medium', 'high', 'xhigh'] },
+            { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', efforts: ['low', 'medium', 'high'] },
+          ],
+          defaultPlannerFor: { 'gemini-pro-orchestrator-neon': 'gemini-4-neon' },
+          defaultExecutor: 'gemini-helium',
+        },
+      },
+    },
+  });
+
+  // Codex: Goal toggle visible, Swarm hidden; turning Goal ON selects Codex's panel.
+  await page.evaluate(() => { providerBox.value = 'codex'; providerBox.dispatchEvent(new Event('change')); });
+  assert.deepEqual(await page.evaluate(() => [goalBox.hidden, swarmBox.hidden]), [false, true]);
+  await page.evaluate(() => { goalBox.click(); promptBox.value = 'Run Codex goal'; promptBox.dispatchEvent(new Event('input')); taskButton.click(); });
+  const codexAdd = (await sent('add')).at(-1);
+  assert.equal(codexAdd.provider, 'codex');
+  assert.equal(codexAdd.place, 'panel');
+  assert.equal(codexAdd.goalMode, true);
+  assert.equal(codexAdd.swarmMode, undefined);
+
+  // Antigravity: Goal and Swarm can BOTH be ON, and Orchestrator shows per-model Planner/Executor effort pickers.
+  await page.evaluate(() => {
+    openComposer();
+    providerBox.value = 'antigravity'; providerBox.dispatchEvent(new Event('change'));
+    modelPicker.pick.value = 'gemini-pro-orchestrator-neon'; modelPicker.pick.dispatchEvent(new Event('change'));
+    goalBox.click();
+    swarmBox.click();
+  });
+  const agyState = await page.evaluate(() => ({
+    goal: [goalBox.hidden, goalBox.checked],
+    swarm: [swarmBox.hidden, swarmBox.checked],
+    effortDisabled: effortBox.disabled,
+    effortText: effortBox.selectedOptions[0]?.textContent,
+    orchHidden: agyOrchPicker.el.hidden,
+    plannerEfforts: [...agyOrchPicker.boxes[1].options].map((o) => o.value),
+    executorEfforts: [...agyOrchPicker.boxes[3].options].map((o) => o.value),
+  }));
+  assert.deepEqual(agyState.goal, [false, true]);
+  assert.deepEqual(agyState.swarm, [false, true]);
+  assert.equal(agyState.effortDisabled, true);
+  assert.equal(agyState.effortText, 'Configured below');
+  assert.equal(agyState.orchHidden, false);
+  assert.deepEqual(agyState.plannerEfforts, ['', 'low', 'medium', 'high', 'xhigh']);
+  assert.deepEqual(agyState.executorEfforts, ['', 'low', 'medium', 'high', 'xhigh']);
+
+  // Picking Planner = Carbon restricts Planner effort to low/medium/high (no xhigh); Executor = Helium keeps xhigh.
+  await page.evaluate(() => {
+    agyOrchPicker.boxes[0].value = 'gemini-4-carbon'; agyOrchPicker.boxes[0].dispatchEvent(new Event('change'));
+    agyOrchPicker.boxes[1].value = 'high'; agyOrchPicker.boxes[1].dispatchEvent(new Event('change'));
+    agyOrchPicker.boxes[3].value = 'xhigh'; agyOrchPicker.boxes[3].dispatchEvent(new Event('change'));
+    promptBox.value = 'Run Antigravity goal+swarm+orch'; promptBox.dispatchEvent(new Event('input'));
+    taskButton.click();
+  });
+  const carbonEfforts = await page.evaluate(() => [...agyOrchPicker.boxes[1].options].map((o) => o.value));
+  assert.deepEqual(carbonEfforts, ['', 'low', 'medium', 'high']);
+  const agyAdd = (await sent('add')).at(-1);
+  assert.equal(agyAdd.provider, 'antigravity');
+  assert.equal(agyAdd.effort, '');
+  assert.equal(agyAdd.goalMode, true);
+  assert.equal(agyAdd.swarmMode, true);
+  assert.deepEqual(agyAdd.agyOrchestrator, { planner: 'gemini-4-carbon', plannerEffort: 'high', executorEffort: 'xhigh' });
+});
+
+pageTest('a copied draft and a recipe keep Goal, Swarm and the Orchestrator’s settings, and a toggle left out in Settings is not sent', 'command=0.30.2&view=editor&compose=1', async (page, { sent }) => {
+  const orchestrator = { planner: 'gemini-4-carbon', plannerEffort: 'high', executorEffort: 'xhigh' };
+  const chosen = () => page.evaluate(() => [goalBox.checked, swarmBox.checked, agyOrchPicker.value()]);
+  await say(page, { type: 'peerDraft', available: true, from: 'sidebar' });
+  await page.evaluate(() => peerCopy.click());
+  const { requestId } = (await sent('peerDraft')).findLast((m) => m.action === 'request');
+  await say(page, { type: 'peerDraft', requestId, fields: { prompt: 'Fix the nav', provider: 'antigravity', model: 'gemini-pro-orchestrator-neon', place: 'terminal', goalMode: true, swarmMode: true, agyOrchestrator: orchestrator } });
+  assert.deepEqual(await chosen(), [true, true, orchestrator]);
+  // Kept as a recipe, and used once the form is on another agent.
+  await page.getByRole('button', { name: '+ Save recipe' }).click();
+  await page.getByLabel('New recipe name').fill('Mine');
+  await page.getByLabel('New recipe name').press('Enter');
+  await page.evaluate(() => { providerBox.value = 'claude'; providerBox.dispatchEvent(new Event('change')); });
+  assert.deepEqual(await chosen(), [false, false, undefined]);
+  await page.locator('.cmp-recipes .cd-recipe', { hasText: 'Mine' }).click();
+  assert.deepEqual(await chosen(), [true, true, orchestrator]);
+  // Left out in Settings, a toggle goes at once and the task starts without it.
+  await page.evaluate(() => saveParts({ 'new.goal': false, 'new.swarm': false }));
+  assert.deepEqual(await page.evaluate(() => [goalBox.hidden, swarmBox.hidden, agyOrchPicker.el.hidden]), [true, true, false]);
+  await page.evaluate(() => submitTask(false));
+  const [add] = await sent('add');
+  assert.deepEqual([add.goalMode, add.swarmMode, add.agyOrchestrator], [undefined, undefined, orchestrator]);
 });
 
 pageTest('a card shows its pull request once it was read, and offers both reviews', 'command=0.29.1&view=editor&open=7', async (page, { sent }) => {

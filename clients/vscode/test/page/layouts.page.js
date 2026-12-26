@@ -11,3 +11,12 @@ for (const layout of ['control', 'lanes', 'inbox', 'focus', 'table', 'orbit', 't
     assert.ok(await page.getByText('Review the navigation changes').count());
   });
 }
+
+for (const layout of ['control', 'lanes']) {
+  pageTest(`a card in the ${layout} layout says Goal and Swarm, and not what Settings leaves out`, `command=0.30.2&view=editor&layout=${layout}`, async (page) => {
+    const marks = () => page.evaluate(() => [...document.querySelectorAll('[data-part="card.goal"], [data-part="card.swarm"]')].filter(isShown).map((mark) => mark.textContent));
+    assert.deepEqual(await marks(), ['Goal', 'Swarm']);
+    await page.evaluate(() => saveParts({ 'card.goal': false }));
+    assert.deepEqual(await marks(), ['Swarm']);
+  });
+}

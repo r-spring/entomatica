@@ -150,8 +150,20 @@ pub fn detail(t: &Task, events: &[Event], more: &Value) -> Result<()> {
         ("folder", if t.isolated { "its own worktree" } else { "the project" }.into()),
         ("opens in", t.place.clone()),
     ];
-    for (k, v) in [("provider", &t.provider), ("model", &t.model), ("effort", &t.effort), ("account", &t.account), ("permission", &t.permission), ("session", &t.session), ("doing", &t.line)] {
+    for (k, v) in [("provider", &t.provider), ("model", &t.model), ("effort", &t.effort), ("account", &t.account), ("permission", &t.permission), ("ultracode", &t.ultracode), ("session", &t.session), ("doing", &t.line)] {
         if !v.is_empty() { fields.push((k, clean(v))); }
+    }
+    let modes: Vec<&str> = [(t.goal_mode, "goal"), (t.swarm_mode, "swarm")].into_iter().filter(|(on, _)| *on).map(|(_, s)| s).collect();
+    if !modes.is_empty() { fields.push(("modes", modes.join(", "))); }
+    if let Some(orch) = t.agy_orchestrator.as_ref().and_then(Value::as_object) {
+        let parts: Vec<String> = [("planner", "plannerEffort"), ("executor", "executorEffort")].into_iter().filter_map(|(mk, ek)| {
+            let (m, e) = (orch.get(mk).and_then(Value::as_str).unwrap_or(""), orch.get(ek).and_then(Value::as_str).unwrap_or(""));
+            (!m.is_empty() || !e.is_empty()).then(|| {
+                let val = [if m.is_empty() { "default" } else { m }, e].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+                format!("{mk}: {val}")
+            })
+        }).collect();
+        if !parts.is_empty() { fields.push(("orchestrator", clean(&parts.join(" · ")))); }
     }
     for opt in [
         t.background.as_ref().map(|b| {

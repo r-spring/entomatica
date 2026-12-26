@@ -17,7 +17,7 @@ fn write(db: &mut Board, action: &str, task: Option<u32>, stage: &str, message: 
     if let Some(id) = task {
         line["task"] = json!(id);
         if let Ok(t) = db.task(id) {
-            for (k, v) in [("title", &t.title), ("provider", &t.provider), ("account", &t.account), ("model", &t.model), ("effort", &t.effort), ("permission", &t.permission)] {
+            for (k, v) in [("title", &t.title), ("provider", &t.provider), ("account", &t.account), ("model", &t.model), ("effort", &t.effort), ("permission", &t.permission), ("ultracode", &t.ultracode)] {
                 if !v.is_empty() { line[k] = json!(v); }
             }
         }

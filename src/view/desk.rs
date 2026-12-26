@@ -118,7 +118,7 @@ fn inspector(db: &Board, t: &Task, desk: &Desk) -> Result<Vec<Line<'static>>> {
     let mut lines = vec![
         Line::styled(format!("#{}   {}", t.id, label(t)), desk.ink(LANES[lane(t)].2).bold()),
         Line::from(clean(&t.title)).bold(),
-        Line::from(format!("{}  {}  {}", clean(&t.provider), clean(&t.model), clean(&t.effort))),
+        Line::from(format!("{}  {}  {}{}", clean(&t.provider), clean(&t.model), clean(&t.effort), if t.ultracode == "on" { "  ultracode" } else { "" })),
         Line::from(format!("{} · {} · attempt {}", clean(&t.place), if t.isolated { "worktree" } else { "project" }, t.attempt)),
     ];
     for opt in [

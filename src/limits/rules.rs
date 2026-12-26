@@ -101,6 +101,7 @@ const FINISH_STEPS: &[(Option<&str>, &[&str], &str, bool)] = &[
     (Some("pushing"), &[], "The remote refused the push and the work is on this computer. Read git's words above, then run  entomatica finish {id} --push  again, or finish without --push.", false),
     (Some("bringing the work into the project"), &[], "The project's own folder could not take the work by a fast-forward. Commit or put aside what is loose there yourself (Entomatica does not change it), {again}.", false),
     (Some("removing the task's folder and branch"), &[], "The work has landed. Close any program that has the task's folder open, {again} to finish the cleanup.", false),
+    (None, &["has no branch"], "This task has no branch left to merge. Mark it done with  entomatica done {id}  instead.", false),
     (None, &["checked out on branch", "detached HEAD"], "Switch the worktree back to entomatica/{id} using the git checkout command above, {again}.", false),
     (None, &[], "Read why above. See the task with  entomatica show {id}, {again}.", false),
 ];

@@ -83,6 +83,10 @@ fn push_opt(args: &mut Vec<String>, flag: &str, val: &str) { if !val.is_empty() 
 fn push_eq(args: &mut Vec<String>, flag: &str, val: &str) { if !val.is_empty() { args.push(format!("{flag}={val}")); } }
 pub fn permissions(p: &str) -> &'static [(&'static str, &'static str, &'static str)] { spec(p).map_or(&[], |s| s.perms) }
 pub fn panel_takes_permission(p: &str) -> bool { spec(p).is_some_and(|s| s.panel_perm) }
+/// Whether a session can run with Ultracode on a model that takes these efforts (Claude models supporting `xhigh`).
+pub fn takes_ultracode(provider: &str, efforts: &[String]) -> bool {
+    provider == "claude" && efforts.iter().any(|e| e == "xhigh")
+}
 pub(crate) fn sign_in(p: &str) -> (&'static str, &'static [&'static str]) { spec(p).map_or(("", &[]), |s| (s.env_dir, s.env_keys)) }
 pub fn claude_settings(db: &Board, task: &Task, panel: bool) -> Result<PathBuf> { Ok(claude_settings_with_model(db, task, panel)?.0) }
 pub(crate) fn claude_panel_settings(db: &Board, task: &Task) -> Result<(PathBuf, Option<String>)> { claude_settings_with_model(db, task, true) }
@@ -156,6 +160,11 @@ fn claude_settings_with_model(db: &Board, task: &Task, panel: bool) -> Result<(P
             if let Some(list) = settings["hooks"][ev].as_array_mut() { list.push(json!({ "hooks": [asks(&["hook", kind])] })); }
         }
     }
+    // Ultracode has no CLI flag of its own (`--effort ultracode` would alter effort too); in
+    // settings.json it applies to terminal and panel alike without touching effort.
+    // Adapted from `writeHooks` in src/board.ts (r-spring/entomatical at 4ebfa50b, GNU GPL v3),
+    // extended so `off` can also override a user setting.
+    if !task.ultracode.is_empty() { settings["ultracode"] = json!(task.ultracode == "on"); }
     let mut resolved_model = None;
     if panel {
         if !task.model.is_empty() {
@@ -254,6 +263,21 @@ pub fn environment(db: &Board, task: &Task) -> Result<(Vec<(String, String)>, Ve
     Ok((set, unset))
 }
 
+/// Leading slash commands for an Antigravity first prompt (`/goal`, `/swarm`, or `/goal /swarm `),
+/// omitting any command already at the start of `prompt`.
+pub fn agy_mode_prefix_for(goal: bool, swarm: bool, prompt: &str) -> String {
+    let (mut leading, mut rest) = (Vec::new(), prompt.trim_start());
+    while rest.starts_with('/') {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        leading.push(rest[..end].to_ascii_lowercase());
+        rest = rest[end..].trim_start();
+    }
+    let mut parts = Vec::new();
+    if goal && !leading.iter().any(|c| c == "/goal") { parts.push("/goal"); }
+    if swarm && !leading.iter().any(|c| c == "/swarm") { parts.push("/swarm"); }
+    if parts.is_empty() { String::new() } else { format!("{} ", parts.join(" ")) }
+}
+
 pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
     ensure!(!task.provider.is_empty(), "Task #{} has no provider. Set one with  entomatica edit {} --provider claude,  or name a program after --", task.id, task.id);
     ensure!(task.permission.is_empty() || PERMISSIONS.contains(&task.permission.as_str()), "Unknown permission {}. Use one of: {}", task.permission, PERMISSIONS.join(", "));
@@ -276,6 +300,7 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
             located("claude")?
         }
         "codex" => {
+            ensure!(!task.goal_mode, "Codex Goal mode requires Codex's panel (--place panel)");
             let wsl = codex_wsl(db.pref(CODEX_WSL_PREF)?.as_deref());
             let distro = wsl.as_ref().and_then(Option::as_deref);
             if resume { crate::wsl::check_wsl_resumable(db.fact(task.id, "transcript.path")?.as_deref(), wsl.is_some())?; args.push("resume".into()); }
@@ -321,12 +346,24 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
         }
         "antigravity" => {
             if resume { push_eq(&mut args, "--conversation", &task.session); }
+            let is_orch = models::is_antigravity_orchestrator(&task.model);
             push_eq(&mut args, "--model", &task.model);
-            push_eq(&mut args, "--effort", &task.effort);
+            if !is_orch { push_eq(&mut args, "--effort", &task.effort); }
+            if is_orch {
+                if let Some(orch) = task.agy_orchestrator.as_ref() {
+                    let kept = models::kept().unwrap_or_default();
+                    if let Some(settings) = models::antigravity_orchestrator_settings(&task.model, orch, kept.get("antigravity"))? {
+                        args.push(format!("--settings={settings}"));
+                    }
+                }
+            }
             if let Some(f) = match task.permission.as_str() { "edits" => Some("--mode=accept-edits"), "auto" => Some("--mode=auto"), "plan" => Some("--mode=plan"), "bypass" => Some("--dangerously-skip-permissions"), _ => None } {
                 args.push(f.into());
             }
-            if !prompt.is_empty() && !resume { push_eq(&mut args, "--prompt-interactive", prompt); }
+            if !prompt.is_empty() && !resume {
+                let prefix = agy_mode_prefix_for(task.goal_mode, task.swarm_mode, prompt);
+                args.push(format!("--prompt-interactive={prefix}{prompt}"));
+            }
             located("antigravity")?
         }
         other => bail!("Unknown provider {other}. Use one of: {}, or name a program after --", PROVIDERS.join(", ")),
@@ -334,4 +371,53 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
     let length: usize = args.iter().map(|a| a.len() + 3).sum();
     ensure!(length < 30_000, "This prompt is too long for {}'s command line. Start the task with  --place held  so that it is typed in", task.provider);
     Ok(Plan { program, args, env, unset, session })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::Fields;
+
+    #[test]
+    fn agy_mode_prefix_supports_goal_swarm_and_both_without_duplicating() {
+        assert_eq!(agy_mode_prefix_for(false, false, "Fix it"), "");
+        assert_eq!(agy_mode_prefix_for(true, false, "Fix it"), "/goal ");
+        assert_eq!(agy_mode_prefix_for(false, true, "Fix it"), "/swarm ");
+        assert_eq!(agy_mode_prefix_for(true, true, "Fix it"), "/goal /swarm ");
+        assert_eq!(agy_mode_prefix_for(true, true, "/goal Fix it"), "/swarm ");
+        assert_eq!(agy_mode_prefix_for(true, true, "/swarm /goal Fix it"), "");
+    }
+
+    #[test]
+    fn board_validates_codex_goal_antigravity_goal_and_swarm_and_orchestrator() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().canonicalize().unwrap();
+        Board::init(&project, 4).unwrap();
+        let mut db = Board::open(&project).unwrap();
+
+        let err = db.add(Some("Bad codex goal"), true, false, &Fields {
+            provider: Some("codex".into()), place: Some("terminal".into()), goal_mode: Some(true), ..Fields::default()
+        }).unwrap_err().to_string();
+        assert!(err.contains("--place panel"), "{err}");
+
+        let codex_id = db.add(Some("Codex goal"), true, false, &Fields {
+            provider: Some("codex".into()), place: Some("panel".into()), goal_mode: Some(true), ..Fields::default()
+        }).unwrap();
+        let codex_task = db.task(codex_id).unwrap();
+        assert!(codex_task.goal_mode && !codex_task.swarm_mode);
+
+        let agy_id = db.add(Some("Agy goal+swarm+orch"), true, false, &Fields {
+            provider: Some("antigravity".into()), model: Some("gemini-pro-orchestrator-neon".into()),
+            effort: Some("high".into()), place: Some("panel".into()), goal_mode: Some(true), swarm_mode: Some(true),
+            agy_orchestrator: Some(Some(json!({ "plannerEffort": "xhigh", "executor": "gemini-helium", "executorEffort": "medium" }))),
+            ..Fields::default()
+        }).unwrap();
+        let agy_task = db.task(agy_id).unwrap();
+        assert!(agy_task.goal_mode && agy_task.swarm_mode && agy_task.effort.is_empty());
+        assert_eq!(agy_task.agy_orchestrator, Some(json!({ "plannerEffort": "xhigh", "executor": "gemini-helium", "executorEffort": "medium" })));
+
+        db.edit(agy_id, None, &Fields { provider: Some("claude".into()), model: Some("opus".into()), ..Fields::default() }).unwrap();
+        let edited = db.task(agy_id).unwrap();
+        assert!(!edited.goal_mode && !edited.swarm_mode && edited.agy_orchestrator.is_none());
+    }
 }

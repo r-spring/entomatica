@@ -13,7 +13,7 @@ let state = {
   prompts: null, models: null, modelAsks: [], modelFails: {},
   usage: null, limits: null, usageBusy: false,
   daily: null, dailyError: "", scheduleHeld: {}, readsItself: false,
-  delegationLogs: {}, finishLogs: {}, finishing: {},
+  delegationLogs: {}, finishLogs: {}, finishing: {}, conflicts: null,
 };
 let snapshotReady = false;
 
@@ -311,6 +311,8 @@ function adaptTask(raw) {
   const t = {
     id, n: raw.id, title: raw.title || "Task " + id, status, state: raw.state, attention: raw.attention || "",
     provider: raw.provider || "", model: raw.model || "", effort: raw.effort || "", account: raw.account || "", permission: raw.permission || "",
+    // Claude's Ultracode as set on the task: "on", "off", or "" where Claude's own settings decide.
+    ultracode: raw.ultracode === "on" || raw.ultracode === "off" ? raw.ultracode : "",
     place: raw.place || "terminal", held: !!raw.held, ticket: !!raw.ticket, isolated: !!raw.isolated,
     parentId: raw.parent ? String(raw.parent) : "", prompt: raw.prompt || "", sessionId: raw.session || "", line,
     attempt: raw.attempt || 1, pid: raw.pid || 0, exitCode: raw.exit_code ?? null, stopped: !!raw.stopped, unread: raw.unread || 0,
@@ -324,7 +326,9 @@ function adaptTask(raw) {
     schedule: scheduleOf(raw.schedule), usage: taskUsageOf(raw.usage),
     delegation: delegationOf(raw.delegation), openedBy: posInt(raw.opened_by) ? String(raw.opened_by) : "", delegatedUnder: posInt(raw.delegated_under) ? String(raw.delegated_under) : "",
     background: running && raw.attention === "background" ? backgroundOf(raw.background) : null,
-    said, reply: (running ? raw.attention === "idle" : status === "review" || status === "done") ? said || line : "",
+    said, goalMode: raw.goal_mode === true, swarmMode: raw.swarm_mode === true,
+    agyOrchestrator: raw.agy_orchestrator && typeof raw.agy_orchestrator === "object" && !Array.isArray(raw.agy_orchestrator) ? raw.agy_orchestrator : null,
+    reply: (running ? raw.attention === "idle" : status === "review" || status === "done") ? said || line : "",
     doing: running && raw.attention !== "idle" && line ? { text: line, at: updated } : null,
     timeline: list, lastEventAt: tail ? tail.t : 0, _raw: raw, _rawSig: rSig, _evSig: evSig, _sig: sig,
   };

@@ -2,12 +2,13 @@
 // and pasted image/file attachment helpers (F127). UMD module (`BoardDrafts` / CommonJS).
 // Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
 // GNU GPL version 3 by its LICENSE file): media/board/{drafts,entomatica,form}.js.
-// Changed: packaged as UMD for Entomatica composer fields; explicit on-request peer copy only.
+// Changed: packaged as UMD for Entomatica composer fields (incl. ultracode, goalMode, swarmMode,
+// agyOrchestrator); explicit on-request peer copy only.
 (function (root) {
   'use strict';
   const PEER_COPY_TIMEOUT_MS = 8000, ATTACH_MAX_BYTES = 20 * 1024 * 1024, IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
-  const TEXT_KEYS = ['title', 'prompt', 'provider', 'model', 'effort', 'permission', 'place', 'account', 'after', 'checks', 'parentId'];
-  const BOOL_KEYS = ['worktree', 'start', 'own'];
+  const TEXT_KEYS = ['title', 'prompt', 'provider', 'model', 'effort', 'permission', 'ultracode', 'place', 'account', 'after', 'checks', 'parentId'];
+  const BOOL_KEYS = ['worktree', 'start', 'own', 'goalMode', 'swarmMode'];
   const COPY_MESSAGES = {
     tooltip: 'Copy the prompt and run settings. The original draft stays in place.',
     copied: 'Draft copied. Check the run settings before submitting.',
@@ -21,6 +22,7 @@
     for (const k of TEXT_KEYS) out[k] = typeof src[k] === 'string' ? src[k] : '';
     for (const k of BOOL_KEYS) out[k] = src[k] === true;
     if (!out.place) out.place = 'terminal';
+    out.agyOrchestrator = src.agyOrchestrator && typeof src.agyOrchestrator === 'object' ? src.agyOrchestrator : null;
     return out;
   }
   const isDraftEmpty = (draft) => { const d = normalizeDraft(draft); return !d.prompt.trim() && !d.title.trim() && !d.parentId && !d.after.trim() && !d.checks.trim(); };

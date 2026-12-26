@@ -86,7 +86,7 @@ function modelName(t) {
   const c = list && Array.isArray(list.choices) ? list.choices.find((x) => x && (x.value === t.model || x.id === t.model)) : null;
   return c && typeof c.label === "string" && c.label.trim() ? c.label.trim() : t.model;
 }
-const agentModel = (t) => [modelName(t), t.effort && effortName(t.provider, t.effort)].filter(Boolean).join(" - ");
+const agentModel = (t) => [modelName(t), t.effort && effortName(t.provider, t.effort), t.ultracode === "on" && "Ultracode"].filter(Boolean).join(" - ");
 const agentLegend = () => el("span", { cls: "agent-key", title: "Agent colors", ariaLabel: "Agent colors: Claude, Codex, Grok, Antigravity" },
   AGENT_PROVIDERS.map(([provider, name]) => el("span", { cls: "ak-item", data: { provider } }, el("span", { cls: "ak-dot" }), el("span", { cls: "ak-name", text: name }))));
 function agentTag(t, how) {
@@ -434,28 +434,41 @@ function createAgentFields(opts = {}) {
     provider.value = init.provider && providers.some(([v]) => v === init.provider) ? init.provider : providers[0][0];
     const boxes = {
       model: choose("Model", [], "The model a new task starts on."), effort: choose("Effort", [], "The effort a new task starts on."),
+      ultracode: choose("Ultracode", [], typeof ULTRACODE_TIP === "string" ? ULTRACODE_TIP : "Ultracode"),
       permission: choose("Permissions", [], "The permission a new task starts on. Until this agent has run a task, Last used is its most permissive one."),
       place: choose("Opens in", [], "Where a new task opens."), account: choose("Account", [], "The account a new task runs on."),
     };
+    const ultracodeField = field("Ultracode", boxes.ultracode), accountField = field("Account", boxes.account), effortTip = boxes.effort.title;
     let sig = "";
     const sync = () => {
-      const p = provider.value, set = opts.getSet ? opts.getSet(p) : {};
+      const p = provider.value, set = opts.getSet ? opts.getSet(p) : {}, row = typeof agentRow === "function" ? agentRow(p) : null;
+      ultracodeField.hidden = !row?.ultracode;
       const list = typeof listedModels === "function" ? listedModels(p)?.choices || [] : [];
       const choices = list.length ? list : (typeof FALLBACK_MODEL_CHOICES !== "undefined" ? FALLBACK_MODEL_CHOICES[p] : null) || [];
-      const chosen = choices.find((c) => c.value === set.model), all = typeof agentRow === "function" ? agentRow(p)?.efforts : null;
-      const efforts = chosen && choices.some((c) => c.efforts?.length) ? chosen.efforts || [] : all?.length ? all : Object.keys(EFFORT_NAMES);
+      const chosen = choices.find((c) => c.value === set.model), all = row?.efforts;
+      const isOrch = p === "antigravity" && typeof isAgyOrchestrator === "function" && isAgyOrchestrator(set.model);
+      const efforts = isOrch ? [] : chosen && choices.some((c) => c.efforts?.length) ? chosen.efforts || [] : all?.length ? all : Object.keys(EFFORT_NAMES);
       const panels = typeof panelPlaces === "function" ? panelPlaces(p).map(([v, l]) => [v, l.replace(/^Opens in /, "")]) : [];
       const items = {
         model: choices.map((c) => [c.value, c.label]),
         effort: efforts.map((e) => [e, typeof effortName === "function" ? effortName(p, e) : EFFORT_NAMES[e] || e]),
+        ultracode: [["on", "On"], ["off", "Off"]],
         permission: typeof permissionItems === "function" ? permissionItems(p) : [],
         place: [["terminal", "This terminal"], ["held", "A terminal that keeps running"], ...panels],
         account: typeof usageOn === "function" && usageOn() ? signInChoices(p) : [["", "This computer’s sign-in"], ...(state.accounts || []).filter((a) => a.provider === p).map((a) => [a.name, a.name])],
       };
-      const now = JSON.stringify([p, set, items]);
+      const now = JSON.stringify([p, set, items, isOrch]);
       if (now === sig) return;
       sig = now;
       for (const [k, box] of Object.entries(boxes)) {
+        if (k === "effort" && isOrch) {
+          fillSelect(box, [[LAST, "Configured in New task"]]);
+          box.value = LAST; box.disabled = true;
+          if (typeof AGY_ORCH_EFFORT_TIP === "string") box.title = AGY_ORCH_EFFORT_TIP;
+          continue;
+        }
+        box.disabled = false;
+        if (k === "effort") box.title = effortTip;
         const has = k in set, known = !has || items[k].some(([v]) => v === set[k]);
         fillSelect(box, [[LAST, "Last used"], ...items[k], ...(known ? [] : [[set[k], set[k]]])]);
         box.value = has ? set[k] : LAST;
@@ -471,8 +484,8 @@ function createAgentFields(opts = {}) {
     const dispose = () => { if (!disposed) { disposed = true; liveSet?.delete(handle); } };
     opts.dialog?.addEventListener("close", dispose, { once: true });
     sync();
-    const fields = [field("Agent", provider), field("Model", boxes.model), field("Effort", boxes.effort), field("Permissions", boxes.permission), field("Opens in", boxes.place), field("Account", boxes.account)];
-    return { provider, ...boxes, modelPick: boxes.model, modelLine: null, modelList: null, permissionNote: null, accountRoom: null, accountNote: null, accountField: fields[5],
+    const fields = [field("Agent", provider), field("Model", boxes.model), field("Effort", boxes.effort), ultracodeField, field("Permissions", boxes.permission), field("Opens in", boxes.place), accountField];
+    return { provider, ...boxes, modelPick: boxes.model, modelLine: null, modelList: null, permissionNote: null, accountRoom: null, accountNote: null, accountField,
       menu: handle, allowed: null, fields, sync, dispose, inCodexPanel: () => false,
       values: () => Object.fromEntries([["provider", provider.value], ...Object.entries(boxes).map(([k, b]) => [k, b.value === LAST ? "" : b.value])]) };
   }
@@ -553,7 +566,7 @@ function createAgentFields(opts = {}) {
     effort, permission, permissionNote: allowed?.note || null, place, account, accountRoom, accountNote, accountField,
     menu, allowed, fields, sync, agentPicked, fillPlaces, fillAccounts, inCodexPanel, dispose,
     values: () => ({
-      provider: provider.value, model: model ? model.value.trim() : "", effort: effort ? effort.value : "",
+      provider: provider.value, model: model ? model.value.trim() : "", effort: effort && !effort.disabled ? effort.value : "",
       permission: permission ? permission.value : "", place: place ? place.value : "",
       account: account && !(hideInCodex && inCodexPanel()) ? account.value : "",
     }),

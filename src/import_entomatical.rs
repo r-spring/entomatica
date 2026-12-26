@@ -148,6 +148,7 @@ pub fn run(project: &Path, opts: Options) -> Result<Report> {
             let new_id = u32::try_from(tx.last_insert_rowid())?;
             if !hex.is_empty() { id_map.insert(hex.to_owned(), new_id); set_fact_tx(&tx, new_id, FACT_IMPORTED_ID, hex)?; }
             set_fact_tx(&tx, new_id, FACT_IMPORTED_META, &json!({ "from": "entomatical", "id": hex, "branch": branch, "baseBranch": json_str(item, "baseBranch").unwrap_or(""), "merged": merged }).to_string())?;
+            if provider == "claude" && item.get("ultracode").and_then(Value::as_bool) == Some(true) { set_fact_tx(&tx, new_id, "ultracode", "on")?; }
             if let Some(d) = item.get("delivery").filter(|v| v.is_object()) { set_fact_tx(&tx, new_id, "delivery", &d.to_string())?; }
             if !history.tools.is_empty() || !history.files.is_empty() || !history.turns.is_empty() {
                 let tools: Map<String, Value> = history.tools.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
@@ -368,6 +369,7 @@ mod tests {
                     "prompt": "Fix the parser",
                     "provider": "claude",
                     "model": "fable",
+                    "ultracode": true,
                     "launchIn": "panel",
                     "status": "done",
                     "createdAt": "2026-12-20T10:00:00Z",
@@ -452,6 +454,7 @@ mod tests {
         assert_eq!(t1.state, "done");
         assert_eq!(t1.line, "Fixed parser edge case.");
         assert_eq!(t1.session, "sess-1");
+        assert_eq!(t1.ultracode, "on");
 
         let t2 = db.task(2).unwrap();
         assert_eq!(t2.title, "Open review card");

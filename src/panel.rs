@@ -91,11 +91,22 @@ pub(crate) fn relay_prompt(db: &mut Board, id: u32, attempt: u32, session: &str)
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_ready(out: &Out, claim: &Claim, task: &Task, folder: &str, project: &str, prompt: &str, model: &str, note: &str, window: Option<u32>) {
     let opt = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+    let is_orch = task.provider == "antigravity" && crate::models::is_antigravity_orchestrator(model);
     let mut body = json!({
         "task": claim.id, "attempt": claim.attempt, "title": task.title, "folder": folder, "project": project,
-        "worktree": task.isolated, "prompt": prompt, "model": opt(model), "effort": opt(&task.effort),
+        "worktree": task.isolated, "prompt": prompt, "model": opt(model),
+        "effort": if is_orch { None } else { opt(&task.effort) },
         "conversation": opt(&task.session), "permission": task.permission, "permission_note": note,
     });
+    if task.provider == "antigravity" {
+        body["goal_mode"] = json!(task.goal_mode);
+        body["swarm_mode"] = json!(task.swarm_mode);
+        if is_orch {
+            if let Some(orch) = &task.agy_orchestrator { body["orchestrator"] = orch.clone(); }
+        }
+    } else if task.provider == "codex" {
+        body["goal_mode"] = json!(task.goal_mode);
+    }
     if let Some(pid) = window { body["window"] = json!(pid); }
     emit(out, &json!({ "ready": body }));
 }
@@ -425,7 +436,15 @@ pub fn run(db: &mut Board, id: u32) -> Result<u8> {
         let (task, cwd) = (db.task(id)?, plain(&checkout(&db.project, claim)?));
         let (prompt, lead) = if task.session.is_empty() {
             let lead = brief_note(db, &task, "Antigravity's panel");
-            match db.prompt_once(id, claim.attempt)? { Some(p) => (format!("{lead}\n\n{}", p.trim()), Some(lead)), None => (String::new(), None) }
+            match db.prompt_once(id, claim.attempt)? {
+                Some(p) => {
+                    let body = p.trim();
+                    let prefix = crate::provider::agy_mode_prefix_for(task.goal_mode, task.swarm_mode, body);
+                    let full_lead = format!("{prefix}{lead}");
+                    (format!("{full_lead}\n\n{body}"), Some(full_lead))
+                }
+                None => (String::new(), None),
+            }
         } else { (String::new(), None) };
         Ok((task, cwd, prompt, lead))
     })?;

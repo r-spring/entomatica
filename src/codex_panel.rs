@@ -358,7 +358,19 @@ fn begin(owner: &mut Owner<'_>, opening: &Opening, sent: &mut bool) -> std::resu
         owner.event(json!({ "hook_event_name": "UserPromptSubmit", "prompt": prompt }));
         owner.announced = true;
         match owner.answer("turn/start", params) {
-            Ok(res) => { *sent = true; CodexDriver::running(owner, &res); }
+            Ok(res) => {
+                *sent = true;
+                CodexDriver::running(owner, &res);
+                if task.goal_mode && task.session.is_empty() {
+                    let trimmed = prompt.trim();
+                    if !trimmed.is_empty() {
+                        let objective = if trimmed.chars().count() <= 4000 { trimmed.to_owned() } else {
+                            "Complete the entire task in the first user message, respecting all its constraints and completion criteria.".to_owned()
+                        };
+                        owner.ask("thread/goal/set", json!({ "threadId": thread, "status": "active", "objective": objective }), "goal_set");
+                    }
+                }
+            }
             Err(Ok(w)) => { owner.event(json!({ "hook_event_name": "Interrupt" })); return Err(owner.fail(w, "refused")); }
             Err(Err(e)) => return Err(e),
         }

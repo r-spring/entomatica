@@ -218,6 +218,10 @@ test('Add task starts immediately by default and light-orange Queue task queues 
     placeBox: { value: 'panel' },
     accountBox: { value: '' },
     worktreeBox: { checked: true },
+    ultracodeSet: () => 'on',
+    goalBox: { hidden: true, checked: false },
+    swarmBox: { hidden: true, checked: false },
+    agyOrchPicker: { value: () => '' },
     afterBox: { value: '' },
     checksBox: { value: '' },
     deliverBox: { value: '0' },
@@ -243,6 +247,7 @@ test('Add task starts immediately by default and light-orange Queue task queues 
   submitTask(true);
   assert.equal(sent.at(-1).type, 'add');
   assert.equal(sent.at(-1).payload.start, true);
+  assert.equal(sent.at(-1).payload.ultracode, 'on');
   assert.equal(announced.at(-1), 'Added Run this now');
 
   ctx.promptBox.value = 'Hold in queue';

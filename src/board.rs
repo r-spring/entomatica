@@ -16,6 +16,7 @@ pub mod background;
 pub(crate) const APP_ID: i64 = 1161905201;
 pub(crate) const FORMAT: i64 = 4;
 pub const PLACES: [&str; 3] = ["terminal", "held", "panel"];
+pub const ULTRACODE: [&str; 2] = ["on", "off"];
 pub const TURN_TEXT: usize = 6000;
 
 pub(crate) const BOARD_SCHEMA: &str = "
@@ -60,7 +61,7 @@ const READY: &str = "NOT EXISTS(SELECT 1 FROM tasks d WHERE d.state<>'done' AND 
 const NOT_WAITING: &str = "NOT EXISTS(SELECT 1 FROM facts f WHERE f.task=tasks.id AND f.key='schedule' AND json_valid(f.value) AND coalesce(json_extract(f.value,'$.at'),0) > unixepoch())";
 const COLUMNS: &str = "id,attempt,state,attention,(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='background' AND json_valid(f.value) AND json_extract(f.value,'$.attempt')=tasks.attempt),(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='agents.open' AND json_valid(f.value) AND json_extract(f.value,'$.attempt')=tasks.attempt)";
 const TASK_BASE: &str = "id,title,isolated,state,attempt,pid,exit_code,updated,prompt,provider,model,effort,account,permission,place,parent,session,attention,line,stopped,created,began,turned,flag,needs,reports";
-const SNAPSHOT_FACT_KEYS: &str = "'checks.state','checks','todos','untitled','deliver','delivery','delivery.count','turn.over','agents.open','schedule','delegation','delegation.opener','delegation.holder','background','said'";
+const SNAPSHOT_FACT_KEYS: &str = "'checks.state','checks','todos','untitled','deliver','delivery','delivery.count','turn.over','agents.open','schedule','delegation','delegation.opener','delegation.holder','background','said','goal_mode','swarm_mode','agy.orchestrator','ultracode'";
 
 pub struct Board { pub project: PathBuf, state: PathBuf, db: Connection }
 
@@ -72,7 +73,7 @@ pub struct Task {
     pub id: u32, pub title: String, pub isolated: bool, pub state: String, pub attempt: u32,
     pub pid: Option<u32>, pub exit_code: Option<i32>, pub updated: i64, pub group: &'static str,
     pub prompt: String, pub provider: String, pub model: String, pub effort: String,
-    pub account: String, pub permission: String, pub place: String, pub parent: Option<u32>,
+    pub account: String, pub permission: String, pub ultracode: String, pub place: String, pub parent: Option<u32>,
     pub session: String, pub attention: String, pub line: String, pub stopped: bool, pub created: i64,
     pub held: bool, pub ticket: bool, pub unread: u32, pub began: Option<i64>, pub turned: Option<i64>,
     pub flag: String, pub needs: Vec<u32>, pub ready: bool, pub checks: String, pub has_checks: bool,
@@ -86,6 +87,9 @@ pub struct Task {
     #[serde(skip_serializing_if = "Option::is_none")] pub delegated_under: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")] pub said: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")] pub background: Option<Value>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")] pub goal_mode: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")] pub swarm_mode: bool,
+    #[serde(skip_serializing_if = "Option::is_none")] pub agy_orchestrator: Option<Value>,
     #[serde(skip)] hold: Option<Value>, #[serde(skip)] agents: Value, #[serde(skip)] held_by: Option<String>,
     #[serde(skip)] reports: bool, #[serde(skip)] counted: Count, #[serde(skip)] turn_over: bool, #[serde(skip)] agents_open: i64,
 }
@@ -117,8 +121,9 @@ pub struct Child { pub id: u32, pub parent: Option<u32>, pub title: String, pub 
 #[derive(Default, Clone)]
 pub struct Fields {
     pub prompt: Option<String>, pub provider: Option<String>, pub model: Option<String>, pub effort: Option<String>,
-    pub account: Option<String>, pub permission: Option<String>, pub place: Option<String>, pub parent: Option<u32>,
-    pub after: Option<Vec<u32>>, pub checks: Option<Vec<String>>, pub source: Option<String>, pub opener: Option<u32>,
+    pub account: Option<String>, pub permission: Option<String>, pub ultracode: Option<String>, pub place: Option<String>,
+    pub parent: Option<u32>, pub after: Option<Vec<u32>>, pub checks: Option<Vec<String>>, pub source: Option<String>,
+    pub opener: Option<u32>, pub goal_mode: Option<bool>, pub swarm_mode: Option<bool>, pub agy_orchestrator: Option<Option<Value>>,
 }
 pub struct Claim { pub id: u32, pub isolated: bool, pub attempt: u32, pub parent: Option<u32>, _owner: File }
 pub struct Endpoint { pub name: String, pub token: String }
@@ -273,6 +278,10 @@ fn apply_fact(t: &mut Task, key: &str, val: String) {
             t.said = parse_obj(Some(val)).filter(|v| v["attempt"].as_u64() == Some(att))
                 .and_then(|v| v["text"].as_str().map(str::to_owned)).filter(|s| !s.trim().is_empty());
         }
+        "goal_mode" => t.goal_mode = val == "1",
+        "swarm_mode" => t.swarm_mode = val == "1",
+        "agy.orchestrator" => t.agy_orchestrator = parse_obj(Some(val)),
+        "ultracode" => t.ultracode = val,
         _ => {}
     }
 }
@@ -551,6 +560,27 @@ pub fn prompt_title(prompt: &str) -> String {
     }
 }
 
+fn claude_alone(ultracode: &str, provider: &str) -> Result<()> {
+    ensure!(ultracode.is_empty() || provider == "claude", "Ultracode is Claude Code's own, so only a task with --provider claude takes it");
+    Ok(())
+}
+
+fn validate_modes(provider: &str, place: &str, model: &str, goal_mode: bool, swarm_mode: bool, agy_orchestrator: Option<&Value>) -> Result<Option<Value>> {
+    if goal_mode {
+        ensure!(matches!(provider, "codex" | "antigravity"), "Goal mode is only available for Codex and Antigravity tasks");
+        if provider == "codex" { ensure!(place == "panel", "Codex Goal mode requires Codex's panel (--place panel)"); }
+    }
+    if swarm_mode { ensure!(provider == "antigravity", "Swarm mode is only available for Antigravity tasks"); }
+    if let Some(raw) = agy_orchestrator {
+        if let Some(norm) = crate::models::normalize_agy_orchestrator(raw)? {
+            ensure!(provider == "antigravity", "Orchestrator planner/executor settings apply only to Antigravity tasks");
+            ensure!(crate::models::is_antigravity_orchestrator(model), "Orchestrator planner/executor settings apply only to Antigravity Orchestrator models");
+            return Ok(Some(norm));
+        }
+    }
+    Ok(None)
+}
+
 fn one_line(text: &str, what: &str) -> Result<String> {
     let t = text.trim();
     ensure!(!t.chars().any(char::is_control), "Supply a one-line {what}");
@@ -562,6 +592,9 @@ fn validate_fields(conn: &Connection, f: &Fields) -> Result<()> {
         if let Some(v) = v { one_line(v, what)?; }
     }
     if let Some(place) = &f.place { ensure!(PLACES.contains(&place.as_str()), "A task opens in one of: {}", PLACES.join(", ")); }
+    if let Some(word) = f.ultracode.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+        ensure!(ULTRACODE.contains(&word), "Ultracode is one of: {}", ULTRACODE.join(", "));
+    }
     let mut ids: Vec<u32> = f.parent.into_iter().chain(f.after.iter().flatten().copied()).collect();
     ids.sort_unstable(); ids.dedup();
     if !ids.is_empty() {
@@ -786,7 +819,9 @@ impl Board {
         let title = match title { Some(t) => one_line(t, "title")?, None => prompt_title(f.prompt.as_deref().unwrap_or_default()) };
         ensure!(!title.is_empty(), "Supply a one-line title");
         let text = |v: &Option<String>| v.as_deref().unwrap_or_default().trim().to_owned();
-        crate::codex_panel::one_sign_in(&text(&f.provider), f.place.as_deref().unwrap_or("terminal"), &text(&f.account))?;
+        let (provider_str, place_str, model_str, ultracode) = (text(&f.provider), f.place.clone().unwrap_or_else(|| "terminal".into()), text(&f.model), text(&f.ultracode));
+        let (goal_mode, swarm_mode) = (f.goal_mode == Some(true), f.swarm_mode == Some(true));
+        let effort_str = if provider_str == "antigravity" && crate::models::is_antigravity_orchestrator(&model_str) { String::new() } else { text(&f.effort) };
         let existing_branches: HashSet<u32> = if isolated {
             crate::session::Git::new(&self.project).ask(&["for-each-ref", "--format=%(refname:short)", "refs/heads/entomatica/"])
                 .unwrap_or_default().lines().filter_map(|l| l.trim().strip_prefix("entomatica/")?.parse().ok()).collect()
@@ -794,17 +829,24 @@ impl Board {
         let state_dir = self.state.clone();
         self.tx(|tx| {
             validate_fields(tx, f)?;
+            let agy_orch = validate_modes(&provider_str, &place_str, &model_str, goal_mode, swarm_mode, f.agy_orchestrator.as_ref().and_then(Option::as_ref))?;
+            crate::codex_panel::one_sign_in(&provider_str, &place_str, &text(&f.account))?;
+            claude_alone(&ultracode, &provider_str)?;
             let admitted = match (f.opener, f.parent) { (Some(o), Some(p)) => delegation::admit(tx, p, o, f.permission.as_deref())?, _ => None };
             let perm = admitted.as_ref().map_or_else(|| text(&f.permission), |(_, p)| p.clone());
             let mut id = tx.query_row("SELECT coalesce(max(id),0) FROM tasks", [], |r| r.get::<_, u32>(0))?.max(mark(tx)?) + 1;
             while state_dir.join("worktrees").join(id.to_string()).symlink_metadata().is_ok() || existing_branches.contains(&id) { id += 1; }
             tx.execute(
                 "INSERT INTO tasks(id,title,isolated,state,prompt,provider,model,effort,account,permission,place,parent,created,needs) VALUES (?1,?2,?3,'queued',?4,?5,?6,?7,?8,?9,?10,?11,unixepoch(),?12)",
-                params![id, title, isolated, f.prompt.as_deref().unwrap_or_default(), text(&f.provider), text(&f.model), text(&f.effort), text(&f.account), perm, f.place.as_deref().unwrap_or("terminal"), f.parent, listed(f.after.as_deref().unwrap_or_default())],
+                params![id, title, isolated, f.prompt.as_deref().unwrap_or_default(), provider_str, model_str, effort_str, text(&f.account), perm, place_str, f.parent, listed(f.after.as_deref().unwrap_or_default())],
             )?;
             set_mark(tx, id)?;
+            if goal_mode { set_fact(tx, id, "goal_mode", "1")?; }
+            if swarm_mode { set_fact(tx, id, "swarm_mode", "1")?; }
+            if let Some(orch) = &agy_orch { set_fact(tx, id, "agy.orchestrator", &orch.to_string())?; }
             if let Some(checks) = f.checks.as_ref().filter(|c| !c.is_empty()) { set_fact_json(tx, id, "checks", checks)?; }
             if let Some(src) = &f.source { set_fact(tx, id, "source", src)?; }
+            if !ultracode.is_empty() { set_fact(tx, id, "ultracode", &ultracode)?; }
             if !named { set_fact(tx, id, "untitled", "1")?; }
             let deliver = every(tx)?;
             if isolated && f.parent.is_none() && deliver > 0 { set_fact(tx, id, "deliver", &deliver.to_string())?; }
@@ -816,8 +858,8 @@ impl Board {
 
     pub fn edit(&mut self, id: u32, title: Option<&str>, f: &Fields) -> Result<bool> {
         let new_title = match title { Some(t) => { let t = one_line(t, "title")?; ensure!(!t.is_empty(), "Supply a one-line title"); Some(t) } None => None };
-        let starts = [&f.prompt, &f.provider, &f.model, &f.effort, &f.account, &f.permission, &f.place].iter().any(|v| v.is_some())
-            || f.parent.is_some() || f.after.is_some() || f.checks.is_some();
+        let starts = [&f.prompt, &f.provider, &f.model, &f.effort, &f.account, &f.permission, &f.ultracode, &f.place].iter().any(|v| v.is_some())
+            || f.parent.is_some() || f.after.is_some() || f.checks.is_some() || f.goal_mode.is_some() || f.swarm_mode.is_some() || f.agy_orchestrator.is_some();
         self.tx(|tx| {
             validate_fields(tx, f)?;
             let (state, was_provider, was_account): (String, String, String) = query_opt(tx, "SELECT state,provider,account FROM tasks WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.context("Unknown task")?;
@@ -845,8 +887,29 @@ impl Board {
                 params![new_title, f.prompt.as_deref(), trim(&f.provider), trim(&f.model), trim(&f.effort), trim(&f.account), trim(&f.permission), trim(&f.place), f.parent, new_needs, id],
             )?;
             if new_title.is_some() { tx.execute("DELETE FROM facts WHERE task=?1 AND key='untitled'", [id])?; }
-            let (provider, place, account): (String, String, String) = tx.query_row("SELECT provider,place,account FROM tasks WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let (provider, place, account, model): (String, String, String, String) = tx.query_row("SELECT provider,place,account,model FROM tasks WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             crate::codex_panel::one_sign_in(&provider, &place, &account)?;
+            let ultracode = f.ultracode.as_deref().unwrap_or_default().trim();
+            claude_alone(ultracode, &provider)?;
+            if !ultracode.is_empty() { set_fact(tx, id, "ultracode", ultracode)?; }
+            else if f.ultracode.is_some() || provider != "claude" { tx.execute("DELETE FROM facts WHERE task=?1 AND key='ultracode'", [id])?; }
+            let prev_goal = fact(tx, id, "goal_mode")?.as_deref() == Some("1");
+            let prev_swarm = fact(tx, id, "swarm_mode")?.as_deref() == Some("1");
+            let prev_orch = parse_obj(fact(tx, id, "agy.orchestrator")?);
+            let next_goal = f.goal_mode.unwrap_or_else(|| prev_goal && (provider == "antigravity" || (provider == "codex" && place == "panel")));
+            let next_swarm = f.swarm_mode.unwrap_or_else(|| prev_swarm && provider == "antigravity");
+            let next_orch_raw = match &f.agy_orchestrator {
+                Some(v) => v.clone(),
+                None if provider == "antigravity" && crate::models::is_antigravity_orchestrator(&model) => prev_orch,
+                None => None,
+            };
+            let next_orch = validate_modes(&provider, &place, &model, next_goal, next_swarm, next_orch_raw.as_ref())?;
+            if provider == "antigravity" && crate::models::is_antigravity_orchestrator(&model) {
+                tx.execute("UPDATE tasks SET effort='' WHERE id=?1", [id])?;
+            }
+            if next_goal { set_fact(tx, id, "goal_mode", "1")?; } else { tx.execute("DELETE FROM facts WHERE task=?1 AND key='goal_mode'", [id])?; }
+            if next_swarm { set_fact(tx, id, "swarm_mode", "1")?; } else { tx.execute("DELETE FROM facts WHERE task=?1 AND key='swarm_mode'", [id])?; }
+            if let Some(orch) = &next_orch { set_fact(tx, id, "agy.orchestrator", &orch.to_string())?; } else { tx.execute("DELETE FROM facts WHERE task=?1 AND key='agy.orchestrator'", [id])?; }
             let cancelled = if (provider != was_provider || account != was_account) && fact_json::<Value>(tx, id, "schedule")?.is_some_and(|s| s["how"] == "after-reset") {
                 unschedule(tx, id, "cancelled: the task's sign-in changed")?
             } else { false };

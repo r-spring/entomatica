@@ -9,6 +9,7 @@ pub mod chat;
 pub mod claim;
 mod cli;
 mod codex_panel;
+pub mod conflicts;
 pub mod context_store;
 pub mod dag;
 mod deliver;

@@ -49,6 +49,7 @@ const BUNDLED_BINS = ['entomatica', 'entomatica-claude', 'entomatica-codex', 'en
 const PROVIDERS = { claude: 'Claude', codex: 'Codex', grok: 'Grok', antigravity: 'Antigravity' };
 const PLACES = ['terminal', 'held', 'panel'];
 const PERMISSIONS = ['ask', 'edits', 'auto', 'bypass', 'plan'];
+const ULTRACODE = ['on', 'off'];
 const WORKSPACES = ['orbit', 'tracks', 'edition', 'deck'];
 const IN_SESSION = ['starting', 'running', 'interrupted'];
 const TYPE_KEYS = ['enter', 'esc', 'up', 'down', 'tab', 'ctrl-c'];
@@ -93,7 +94,7 @@ const VER = {
   finishing: '0.4.0', handing: '0.5.0', signing: '0.6.0', titling: '0.7.0', delivering: '0.9.0',
   refining: '0.12.0', paneling: '0.13.0', stopping: '0.14.0', codex: '0.15.0', scheduling: '0.16.0',
   delegating: '0.17.0', pr: '0.21.0', wave5: '0.22.0', grok: '0.22.0', policy: '0.24.0',
-  finishVerbose: '0.26.0', codexSharing: '0.28.1', lookParts: '0.30.0',
+  finishVerbose: '0.26.0', codexSharing: '0.28.1', lookParts: '0.30.0', conflictRadar: '0.30.1',
 };
 const LIM = {
   longPrompt: 1000, look: 512 << 10, pref: 64 << 10, theme: 64 << 10, prompt: 64 << 10,
@@ -105,7 +106,7 @@ const MS = {
   deliver: 300000, closeGrace: 15000, ready: 60000, record: 30000, followBusy: 1000,
   followRest: 15000, settle: 4000, usage: 150000, readSoon: 5000, moveWait: 600000,
   lookSoon: 5000, sync: 90000, modelsAgain: 600000, codexSend: 40000, takeAgain: 30000,
-  takeEarly: 5000, timerMost: 3600000, startSeen: 15000, finishStop: 15000, panelTtl: 1500,
+  takeEarly: 5000, timerMost: 3600000, startSeen: 15000, finishStop: 30000, panelTtl: 1500,
   goOnOpen: 60000, goOnSettle: 1500, goOnSeen: 5000,
 };
 const RE = {
@@ -310,13 +311,29 @@ function finishFixPromptText(task, errText, verboseLog) {
   ].filter(Boolean).join('\n\n');
 }
 
+const AGY_ORCH_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+function cleanAgyOrchestrator(raw) {
+  if (!isObj(raw)) return undefined;
+  const out = {};
+  for (const k of ['planner', 'executor']) {
+    const v = typeof raw[k] === 'string' ? raw[k].trim() : '';
+    if (v && v.length <= 200 && !v.startsWith('-') && !/[\0\r\n]/.test(v)) out[k] = v;
+  }
+  for (const k of ['plannerEffort', 'executorEffort']) {
+    const v = typeof raw[k] === 'string' ? raw[k].trim().toLowerCase() : '';
+    if (v && AGY_ORCH_EFFORTS.has(v)) out[k] = v;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
 function peerDraftFields(raw) {
   if (!isObj(raw)) return undefined;
   const out = {};
-  for (const k of ['title', 'prompt', 'provider', 'model', 'effort', 'permission', 'place', 'account', 'after', 'checks', 'parentId']) {
+  for (const k of ['title', 'prompt', 'provider', 'model', 'effort', 'permission', 'ultracode', 'place', 'account', 'after', 'checks', 'parentId']) {
     out[k] = typeof raw[k] === 'string' ? raw[k].slice(0, k === 'prompt' ? LIM.prompt : 2000) : '';
   }
-  for (const k of ['worktree', 'start', 'own']) out[k] = raw[k] === true;
+  for (const k of ['worktree', 'start', 'own', 'goalMode', 'swarmMode']) out[k] = raw[k] === true;
+  const orch = cleanAgyOrchestrator(raw.agyOrchestrator);
+  if (orch) out.agyOrchestrator = orch;
   return out;
 }
 
@@ -435,7 +452,9 @@ function modelsOf(found) {
       value: c.value.trim(), id: typeof c.id === 'string' && c.id.trim() ? c.id.trim() : c.value.trim(),
       label: typeof c.label === 'string' && c.label.trim() ? c.label.trim().slice(0, 120) : c.value.trim(),
       efforts: (Array.isArray(c.efforts) ? c.efforts : []).filter(eff),
-      ...(eff(c.default_effort) ? { defaultEffort: c.default_effort } : {}), default: c.default === true, hidden: c.hidden === true,
+      ...(eff(c.default_effort) ? { defaultEffort: c.default_effort } : {}),
+      ...(c.ultracode === true ? { ultracode: true } : {}),
+      default: c.default === true, hidden: c.hidden === true,
     }));
     const own = { at: Number.isFinite(row.at) && row.at > 0 ? row.at : 0, choices };
     if (Array.isArray(row.permissions)) {
@@ -443,7 +462,20 @@ function modelsOf(found) {
       own.panelPermission = row.panel_takes_permission !== false;
     }
     if (Array.isArray(row.efforts)) own.efforts = row.efforts.filter(eff);
+    if (row.ultracode === true) own.ultracode = true;
     if (row.effort_names && typeof row.effort_names === 'object') own.effortNames = Object.fromEntries(Object.entries(row.effort_names).filter(([e, n]) => eff(e) && ln(n, 40)).map(([e, n]) => [e, ln(n, 40)]));
+    if (isObj(row.orchestrator)) {
+      const readRole = (list) => (Array.isArray(list) ? list : [])
+        .filter((e) => e && typeof e.id === 'string' && e.id.trim() && e.id.length <= 200)
+        .map((e) => ({ id: e.id.trim(), label: ln(e.label, 120) || e.id.trim(), efforts: (Array.isArray(e.efforts) ? e.efforts : []).filter(eff) }));
+      const defaultPlannerFor = isObj(row.orchestrator.defaultPlannerFor)
+        ? Object.fromEntries(Object.entries(row.orchestrator.defaultPlannerFor).filter(([k, v]) => typeof k === 'string' && k.trim() && typeof v === 'string' && v.trim()).map(([k, v]) => [k.trim(), v.trim()]))
+        : {};
+      own.orchestrator = {
+        planners: readRole(row.orchestrator.planners), executors: readRole(row.orchestrator.executors),
+        defaultPlannerFor, defaultExecutor: ln(row.orchestrator.defaultExecutor, 200),
+      };
+    }
     out[row.provider] = own;
   }
   return out;
@@ -567,6 +599,7 @@ class Client {
       dictation: undefined, dictationItem: undefined, dictatingShown: false, speechRecorder: undefined,
       agyHost: undefined, agyPanel: undefined, owners: new Map(), panelStarting: new Set(), agyTabs: new Map(), agyFollow: undefined,
       finishLogs: new Map(), finishingIds: new Set(), finishing: new Map(), finishQueue: Promise.resolve(), goingOn: new Set(),
+      conflicts: null, conflictsBusy: false, conflictsTimer: undefined, conflictsSig: '',
       codexSeen: relaySetting(vscode, CODEX_SEC, CODEX_KEY), codexWriting: false, codexShown: '', grokShown: '', codexDone: '', codexLastWhy: '',
       horizonStatus: undefined, horizonAutoAttempted: new Set(), scheduleTimer: undefined, scheduleTaking: new Set(), runReads: new Map(),
       folder: context.extension?.extensionUri?.fsPath || context.extensionUri?.fsPath || '',
@@ -599,8 +632,8 @@ class Client {
   }
   dispose() {
     this.gone = true;
-    clearInterval(this.timer); clearTimeout(this.retry); clearTimeout(this.lookTimer); clearTimeout(this.scheduleTimer); clearTimeout(this.agyFollow);
-    this.lookTimer = this.agyFollow = undefined;
+    clearInterval(this.timer); clearTimeout(this.retry); clearTimeout(this.lookTimer); clearTimeout(this.scheduleTimer); clearTimeout(this.agyFollow); clearTimeout(this.conflictsTimer);
+    this.lookTimer = this.agyFollow = this.conflictsTimer = undefined;
     for (const t of this.closing.values()) clearTimeout(t);
     for (const w of this.pendingMoves.values()) clearTimeout(w.timer);
     this.closing.clear(); this.pendingMoves.clear();
@@ -715,10 +748,10 @@ class Client {
   forget() {
     for (const w of (this.pendingMoves || new Map()).values()) clearTimeout(w.timer);
     for (const t of (this.closing || new Map()).values()) clearTimeout(t);
-    clearTimeout(this.scheduleTimer);
+    clearTimeout(this.scheduleTimer); clearTimeout(this.conflictsTimer);
     Object.assign(this, {
       board: undefined, trusted: true, events: [], prefs: {}, policySynced: new Map(), look: undefined, accounts: [],
-      screens: new Map(), details: new Map(), agents: new Map(), prompts: undefined, models: undefined,
+      screens: new Map(), details: new Map(), conflicts: null, conflictsTimer: undefined, conflictsSig: '', agents: new Map(), prompts: undefined, models: undefined,
       modelAsks: new Map(), modelFails: new Map(), limits: undefined, usage: undefined, moved: new Set(),
       pendingMoves: new Map(), horizonStatus: undefined, closing: new Map(), scheduleTimer: undefined,
       scheduleWait: new Map(), scheduleHeld: new Map(), scheduleErred: new Set(), boardText: '', boardRef: undefined, boardSeq: 0, lastPollJson: '',
@@ -841,6 +874,7 @@ class Client {
     for (const [id, agents] of this.agents) send({ type: 'agents', id, reset: true, agents: [...agents.values()], gone: [] });
     if (this.finishing.size) send({ type: 'finishing', active: Object.fromEntries(this.finishing) });
     for (const [id, log] of this.finishLogs.entries()) send({ type: 'finishLog', id, log });
+    if (this.conflicts) send({ type: 'conflicts', conflicts: this.conflicts });
   }
   showStatus() {
     const board = this.state?.mode === 'board' ? this.board : undefined;
@@ -896,6 +930,7 @@ class Client {
         if (first) for (const known of this.prMessages()) this.post(known);
         if (this.sent === prevSent) this.showStatus();
         this.deliverDue();
+        this.scheduleConflicts();
         if (this.pendingMoves.size) this.movePending();
         this.scheduledStarts(); this.codexByItself();
         break;
@@ -1377,13 +1412,32 @@ class Client {
     if (!title) return;
     const provider = PROVIDERS[form.provider] ? form.provider : '';
     let place = PLACES.includes(form.place) ? form.place : 'terminal';
+    const goalMode = form.goalMode === true && (provider === 'codex' || provider === 'antigravity');
+    const swarmMode = form.swarmMode === true && provider === 'antigravity';
+    if (goalMode && provider === 'codex') place = 'panel';
     if (place === 'panel' && (provider === 'antigravity' || provider === 'codex') && !atLeast(this.command, PANEL_SPECS[provider].minVer)) return this.tooOld(`Opening a task in ${PANEL_SPECS[provider].label}\u2019s panel`, PANEL_SPECS[provider].minVer);
     if (place === 'panel' && !this.takesPanel(provider)) place = 'terminal';
     const prompt = provider ? String(form.prompt || '').trim() : '', args = ['add', ...(form.worktree ? ['--worktree'] : [])];
     if (provider) {
       args.push('--provider', provider);
-      for (const k of ['model', 'effort', 'account']) if (word(form[k])) args.push('--' + k, word(form[k]));
+      const isAgyOrch = provider === 'antigravity' && agy.isOrchestrator(word(form.model));
+      for (const k of ['model', 'effort', 'account']) {
+        if (k === 'effort' && isAgyOrch) continue;
+        if (word(form[k])) args.push('--' + k, word(form[k]));
+      }
       if (PERMISSIONS.includes(form.permission)) args.push('--permission', form.permission);
+      if (ULTRACODE.includes(form.ultracode)) args.push('--ultracode', form.ultracode);
+      if (goalMode) args.push('--goal');
+      if (swarmMode) args.push('--swarm');
+      if (isAgyOrch) {
+        const orch = cleanAgyOrchestrator(form.agyOrchestrator);
+        if (orch) {
+          if (orch.planner) args.push('--agy-planner', orch.planner);
+          if (orch.plannerEffort) args.push('--agy-planner-effort', orch.plannerEffort);
+          if (orch.executor) args.push('--agy-executor', orch.executor);
+          if (orch.executorEffort) args.push('--agy-executor-effort', orch.executorEffort);
+        }
+      }
     }
     if (place !== 'terminal') args.push('--place', place);
     if (positive(form.parent)) args.push('--parent', String(form.parent));
@@ -1431,13 +1485,20 @@ class Client {
       const spec = PANEL_SPECS[provider];
       if (spec && !atLeast(this.command, spec.minVer)) { this.tooOld(`Opening a task in ${spec.label}\u2019s panel`, spec.minVer); return false; }
     }
-    const args = ['edit', String(id)], title = word(changes.title), allow = { provider: PROVIDERS, permission: PERMISSIONS, place: PLACES };
+    const args = ['edit', String(id)], title = word(changes.title), allow = { provider: PROVIDERS, permission: PERMISSIONS, ultracode: ULTRACODE, place: PLACES };
     if (title) { if (title.startsWith('-')) { this.err('Task title cannot start with "-".'); return false; } args.push('--title', title); }
-    for (const k of ['provider', 'model', 'effort', 'account', 'permission', 'place']) {
+    for (const k of ['provider', 'model', 'effort', 'account', 'permission', 'ultracode', 'place']) {
       if (typeof changes[k] !== 'string' || changes[k].length > 200) continue;
       const v = changes[k].trim();
       if (v.startsWith('-') || (v && allow[k] && !(Array.isArray(allow[k]) ? allow[k].includes(v) : Object.hasOwn(allow[k], v)))) { this.err(`Invalid ${k} value.`); return false; }
       args.push('--' + k, v);
+    }
+    if (typeof changes.goalMode === 'boolean') args.push(changes.goalMode ? '--goal' : '--no-goal');
+    if (typeof changes.swarmMode === 'boolean') args.push(changes.swarmMode ? '--swarm' : '--no-swarm');
+    if (Object.hasOwn(changes, 'agyOrchestrator')) {
+      const orch = cleanAgyOrchestrator(changes.agyOrchestrator);
+      if (!orch) args.push('--no-agy-orchestrator');
+      else args.push('--agy-planner', orch.planner || '', '--agy-planner-effort', orch.plannerEffort || '', '--agy-executor', orch.executor || '', '--agy-executor-effort', orch.executorEffort || '');
     }
     if (!this.order(args, typeof changes.after === 'string' ? changes.after : undefined, Array.isArray(changes.checks) ? changes.checks : undefined, true)) return false;
     if (typeof changes.prompt === 'string') {
@@ -1488,12 +1549,13 @@ class Client {
     await this.run(['delete', String(id)], true);
   }
   finishOutput() { return this.channel('finish', 'Entomatica: Finish'); }
+  finishPush() { const r = this.prefs['ui.finish-push'], k = parseJson(r, r); return FINISH_PUSH.includes(k) ? k : 'push'; }
   setFinishing(id, stage) { if (stage) this.finishing.set(String(id), stage); else this.finishing.delete(String(id)); this.post({ type: 'finishing', active: Object.fromEntries(this.finishing) }); }
   async finishTask(id, opts = {}) {
     const task = this.task(id);
     if (!task || !this.guard(VER.finishing, 'Finish')) return;
     if (this.finishingIds.has(id)) return this.finishOutput().show(true);
-    const review = ['review', 'needs'].includes(laneOf(task)), rawPush = this.prefs['ui.finish-push'], k = parseJson(rawPush, rawPush), wanted = FINISH_PUSH.includes(k) ? k : 'push';
+    const review = ['review', 'needs'].includes(laneOf(task)), wanted = this.finishPush();
     if (review && (wanted !== 'ask' || !task.isolated)) return this.finishReview(id, { push: wanted === 'push', verdict: opts.verdict });
     if (!task.isolated) return void this.info(`task #${id} works in the project folder. Only a task with its own worktree can be finished.`);
     if (!review && IN_SESSION.includes(task.state)) return void this.info(`task #${id} is in a session. Finish it once the session has ended.`);
@@ -1563,12 +1625,17 @@ class Client {
     const out = this.finishOutput();
     out.appendLine(`[${new Date().toISOString()}] FAILED #${id} (${stage || 'finish'}): ${errText}`);
     out.show(true);
-    const canFinishLocal = Boolean(pushed && task?.isolated && /unrelated (git )?histories|while pushing|refused the push|could not fetch|follows no branch on a remote|non-fast-forward|protected branch|has commits not in/i.test(`${stage}\n${errText || ''}`));
-    const entry = { ok: false, at: Date.now() / 1000, stage, error: errText, text: fullLog, canFinishLocal };
+    const canMarkDone = Boolean(task && task.state !== 'done' && String(errText || '').toLowerCase().includes('has no branch'));
+    const canFinishLocal = Boolean(!canMarkDone && pushed && task?.isolated && /unrelated (git )?histories|while pushing|refused the push|could not fetch|follows no branch on a remote|non-fast-forward|protected branch|has commits not in/i.test(`${stage}\n${errText || ''}`));
+    const canResumeFix = Boolean(!canMarkDone && !canFinishLocal && task && task.state !== 'done' && saysOpen(task));
+    const entry = { ok: false, at: Date.now() / 1000, stage, error: errText, text: fullLog, canFinishLocal, canMarkDone };
     this.finishLogs.set(id, entry); this.post({ type: 'finishLog', id, log: entry });
-    const [localBtn, showBtn, fixBtn] = ['Finish, no push', 'Show Output', 'Fix Error\u2026'];
-    Promise.resolve(this.err(`Finish of #${id}${task ? ' ' + short(task.title) : ''} failed. ${short(errText.split(/\r?\n/)[0] || errText)}`, ...(canFinishLocal ? [localBtn, showBtn, fixBtn] : [showBtn, fixBtn]))).then(async (a) => {
-      if (a === localBtn) await this.finishReview(id, { push: false });
+    const [doneBtn, localBtn, resumeFixBtn, showBtn, fixBtn] = ['Mark done', 'Finish, no push', 'Resume to fix', 'Show Output', 'Fix Error\u2026'];
+    const buttons = canMarkDone ? [doneBtn, showBtn] : canFinishLocal ? [localBtn, showBtn, fixBtn] : canResumeFix ? [resumeFixBtn, showBtn, fixBtn] : [showBtn, fixBtn];
+    Promise.resolve(this.err(`Finish of #${id}${task ? ' ' + short(task.title) : ''} failed. ${short(errText.split(/\r?\n/)[0] || errText)}`, ...buttons)).then(async (a) => {
+      if (a === doneBtn) await this.markDone(id);
+      else if (a === localBtn) await this.finishReview(id, { push: false });
+      else if (a === resumeFixBtn) await this.resumeFixFinish(id);
       else if (a === showBtn) out.show(true);
       else if (a === fixBtn) { await this.pageDo('open', id); this.post({ type: 'openCarryOn', id, from: 'finish' }); }
     }, () => {});
@@ -1596,8 +1663,25 @@ class Client {
           else if (liveTask.provider === 'claude' && liveTask.place === 'panel') await this.closeClaudeTab(liveTask, log);
           if (owner && owner.kind === 'antigravity' && !owner.closing && !owner.gone) await this.ownerStop(owner);
           await this.changed();
-          if (!(await this.until(() => { const c = this.task(id); return !c || !IN_SESSION.includes(c.state); }, MS.finishStop))) {
-            const c = this.task(id), why = `Task #${id} is still ${c ? c.state : 'running'} after waiting ${MS.finishStop}ms to stop. Repository actions were skipped so nothing is merged while it is writing.`;
+          const stopWait = Number.isFinite(opts.stopWaitMs) && opts.stopWaitMs > 0 ? opts.stopWaitMs : MS.finishStop;
+          let lastPing = Date.now();
+          let stopped = await this.until(() => {
+            const c = this.task(id);
+            if (!c || !IN_SESSION.includes(c.state)) return true;
+            if (Date.now() - lastPing >= 2000) { lastPing = Date.now(); if (this.feed) this.ask({ type: 'refresh' }); }
+            return false;
+          }, stopWait);
+          if (!stopped) {
+            const fresh = await this.readObj(['show', String(id), '--json'], true);
+            const freshTask = fresh?.task?.id === id ? fresh.task : undefined;
+            if (!freshTask || !IN_SESSION.includes(freshTask.state)) {
+              log(`session already settled in board (${freshTask ? freshTask.state : 'gone'}); continuing Finish`);
+              await this.changed();
+              stopped = true;
+            }
+          }
+          if (!stopped) {
+            const c = this.task(id), why = `Task #${id} is still ${c ? c.state : 'running'} after waiting ${stopWait}ms to stop. Repository actions were skipped so nothing is merged while it is writing.`;
             log(`ERROR: ${why}`);
             return this.finishReviewFailed(id, liveTask, why, fullLog(), 'stopping the session', push);
           }
@@ -1644,12 +1728,54 @@ class Client {
         this.post({ type: 'ended', id }); await this.changed();
         if (!res.ok) return this.finishReviewFailed(id, liveTask, res.error || `Finish exited with code ${res.code}`, fullLog(), 'finishing repository actions', push);
         this.finishLogs.delete(id); this.post({ type: 'finishLog', id, log: null });
+        log(`Finished #${id} cleanly${push ? '' : ' (local only)'}.`);
+        this.scheduleConflicts(true);
         this.info(`finished #${id} ${short(liveTask.title)}${push ? '' : ' (local only; nothing pushed)'}.`);
       } finally { this.finishingIds.delete(id); this.setFinishing(id, null); }
     };
     const next = this.finishQueue.then(run, run);
     this.finishQueue = next.catch(() => {});
     return next;
+  }
+  scheduleConflicts(force = false) {
+    if (!this.on() || !this.board || !this.has('conflictRadar')) return;
+    const sig = (this.board.tasks || []).filter((t) => t && t.isolated).map((t) => `${t.id}:${t.state}:${t.attention || ''}:${t.attempt || 0}`).join(',');
+    if (!force && sig === this.conflictsSig) return;
+    this.conflictsSig = sig;
+    if (this.conflictsTimer) clearTimeout(this.conflictsTimer);
+    this.conflictsTimer = setTimeout(() => { this.conflictsTimer = undefined; this.refreshConflicts().catch(() => {}); }, force ? 150 : 600);
+    if (this.conflictsTimer.unref) this.conflictsTimer.unref();
+  }
+  async refreshConflicts() {
+    if (this.gone || !this.on() || !this.board || this.conflictsBusy) return this.conflicts;
+    if (!this.has('conflictRadar')) return null;
+    this.conflictsBusy = true;
+    try {
+      const got = await this.readObj(['conflicts', '--json'], true);
+      if (got && Array.isArray(got.tasks)) { this.conflicts = got; this.post({ type: 'conflicts', conflicts: got }); return got; }
+      return this.conflicts;
+    } finally { this.conflictsBusy = false; }
+  }
+  async finishClean() {
+    if (!this.guard(VER.finishing, 'Finish')) return;
+    const radar = await this.refreshConflicts(), candidates = Array.isArray(radar?.clean_review) ? [...radar.clean_review] : [];
+    if (!candidates.length) return void this.info('no clean Review cards are ready to Finish right now.');
+    const push = this.finishPush() !== 'local';
+    let finished = 0;
+    const skipped = [];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const id = candidates[i];
+      if (i > 0) {
+        const latest = await this.refreshConflicts();
+        const row = Array.isArray(latest?.tasks) ? latest.tasks.find((t) => t && t.id === id) : undefined;
+        if (Array.isArray(row?.conflicts_with_main) && row.conflicts_with_main.length > 0) { skipped.push(id); continue; }
+      }
+      await this.finishReview(id, { push });
+      if (!this.finishLogs.has(id)) finished += 1;
+      else skipped.push(id);
+    }
+    await this.refreshConflicts();
+    if (skipped.length) this.info(`finished ${finished} clean card${finished === 1 ? '' : 's'}; skipped ${skipped.map((n) => `#${n}`).join(', ')} (conflicted or stopped).`);
   }
   checkTask(id) {
     const task = this.task(id);
@@ -1667,12 +1793,13 @@ class Client {
       : (code === 0 ? `every check of ${name} passed.` : `a check of ${name} failed. The card shows what it said.`);
     this.askOpen(code === 0 ? 'info' : 'warn', text, job.id);
   }
-  async resumeTask(id) {
+  async resumeTask(id, opts = {}) {
     const task = this.task(id);
     if (!task || !this.awake()) return;
     if (this.finishingIds.has(id)) return void this.info(`the Finish of #${id} ${short(task.title)} is under way, so nothing was resumed.`);
+    const line = typeof opts.message === 'string' && opts.message.trim() ? opts.message.trim() : GO_ON;
     if (task.state === 'starting' && task.ticket) return this.start(id);
-    if (task.state === 'running' && task.attention === 'idle') return this.goOn(task);
+    if (task.state === 'running' && task.attention === 'idle') return this.goOn(task, true, line);
     if (!['review', 'failed', 'done'].includes(task.state)) return;
     const name = `#${id} ${short(task.title)}`, ran = Number.isInteger(task.attempt) && task.attempt >= 1;
     let wait = false;
@@ -1688,9 +1815,43 @@ class Client {
     if (wait) return this.run(['schedule', String(id), '--after-reset'], true);
     if (why) return void this.info(`${name} is in Queued. ${why}`);
     await this.start(id, false, { freshTicket: true });
-    if (task.state !== 'done' && saysOpen(task)) this.goOnOnceOpen(task).catch((e) => this.err(`nothing was sent to ${name}. ${reason(e)}`));
+    if (task.state !== 'done' && saysOpen(task)) this.goOnOnceOpen(task, line).catch((e) => this.err(`nothing was sent to ${name}. ${reason(e)}`));
   }
-  async goOn(task, show = true) {
+  async resumeFixFinish(id, opts = {}) {
+    const task = this.task(id);
+    if (!task || !this.awake()) return;
+    const kept = this.details.get(id), fact = isObj(kept?.finish) ? kept.finish : undefined, log = this.finishLogs.get(id);
+    const stageRaw = String((fact && fact.stage) || (log && log.stage) || '').replace(/[\r\n\t]+/g, ' ').trim();
+    const errRaw = String((fact && fact.text) || (log && log.error) || '').toLowerCase();
+    const radarRow = Array.isArray(this.conflicts?.tasks) ? this.conflicts.tasks.find((t) => t && t.id === id) : undefined;
+    const isConflict = Boolean(
+      opts.prepareConflict || stageRaw.includes('merging') || errRaw.includes('changed the same places')
+      || errRaw.includes('conflict') || (Array.isArray(radarRow?.conflicts_with_main) && radarRow.conflicts_with_main.length > 0),
+    );
+    if (isConflict && task.isolated && this.has('conflictRadar')) {
+      if (IN_SESSION.includes(task.state)) {
+        await this.runQuiet(['stop', String(id)]);
+        await this.changed();
+        if (!(await this.until(() => { const c = this.task(id); return !c || !IN_SESSION.includes(c.state); }, MS.finishStop))) {
+          return void this.warn(`task #${id} is still stopping; wait a moment and click Resolve conflicts again.`);
+        }
+      }
+      const prep = await this.readObj(['prepare-resolve', String(id), '--json'], true);
+      if (prep && (prep.status === 'clean' || prep.status === 'up_to_date')) {
+        await this.refreshConflicts();
+        return void this.info(`merged ${prep.onto || 'main'} cleanly into #${id} \u2014 ready to Finish.`);
+      }
+      if (prep && prep.status === 'conflicts' && Array.isArray(prep.files) && prep.files.length) {
+        const shownFiles = prep.files.slice(0, 8).join(', ') + (prep.files.length > 8 ? ` (+${prep.files.length - 8} more)` : '');
+        const message = `Merge conflicts with ${prep.onto || 'main'} are already marked in: ${shownFiles}. Resolve every conflict marker keeping both changes intact, run focused checks, and commit on your branch. Do not push, merge into ${prep.onto || 'main'}, or switch branches.`;
+        return this.resumeTask(id, { message });
+      }
+    }
+    const stagePart = stageRaw ? ` while ${stageRaw}` : '';
+    const message = `Finish stopped${stagePart}. Read \`entomatica show ${id}\`, fix the cause (resolve any merge conflicts) and commit in your worktree. Do not push, merge into the project's branch, or switch branches.`;
+    await this.resumeTask(id, { message });
+  }
+  async goOn(task, show = true, message = GO_ON) {
     const id = task.id;
     if (this.goingOn.has(id)) return;
     this.goingOn.add(id);
@@ -1698,11 +1859,11 @@ class Client {
       if (!this.terminals.has(id) && this.adoptTerminals()) this.setState();
       if (!task.held && task.place !== 'panel' && !this.terminals.has(id)) return void this.info(`#${id} ${short(task.title)} runs in a terminal of another window. Type there to go on.`);
       if (show) await this.showTask(id);
-      if (!(await this.sayTo(task, GO_ON))) return;
+      if (!(await this.sayTo(task, message))) return;
       await this.until(() => { const now = this.task(id); return this.gone || !now || now.attempt !== task.attempt || now.state !== 'running' || now.attention !== 'idle'; }, MS.goOnSeen);
     } finally { this.goingOn.delete(id); }
   }
-  async goOnOnceOpen(before) {
+  async goOnOnceOpen(before, message = GO_ON) {
     const id = before.id;
     const again = () => { const t = this.task(id); return !this.gone && t && t.state === 'running' && t.attempt > before.attempt ? t : undefined; };
     const waits = (t) => !!t && t.attention === 'idle' && t.session === before.session;
@@ -1712,7 +1873,7 @@ class Client {
     if (!waits(open)) return;
     if (open.place !== 'panel') await new Promise((r) => setTimeout(r, MS.goOnSettle));
     const task = again();
-    if (waits(task) && !this.finishingIds.has(id)) await this.goOn(task, false);
+    if (waits(task) && !this.finishingIds.has(id)) await this.goOn(task, false, message);
   }
   async sayTo(task, text) {
     const id = task.id;
@@ -2732,7 +2893,7 @@ class Client {
       child = kind === 'grok' ? grokPanel.spawnGrokOwner(cp, cli, root, id, process.pid)
         : cp.spawn(cli, ['--project', root, 'panel', String(id), ...(kind === 'codex' ? ['--window', String(process.pid)] : [])], { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (e) { return { error: reason(e) }; }
-    const owner = { id, kind, child, said: '', waiters: [], conversation: '', thread: '', session: '', told: '', running: false, settle: 0, missing: 0, closing: false, gone: false, quiet: false, title: '', folder: '', model: '', effort: '' };
+    const owner = { id, kind, child, said: '', waiters: [], conversation: '', thread: '', session: '', told: '', running: false, settle: 0, missing: 0, closing: false, gone: false, quiet: false, title: '', folder: '', model: '', effort: '', orchestrator: undefined };
     owner.first = this.ownerAnswer(owner, (m) => isObj(m.ready), MS.ready);
     pipeJsonLines(child.stdout, (m) => (kind === 'codex' ? this.relaySaid('codex', owner, m) : kind === 'grok' ? this.grokSaid(owner, m) : this.ownerSaid(owner, m)));
     child.stderr.setEncoding('utf8'); child.stderr.on('data', (c) => { owner.said = (owner.said + c).slice(-2000); });
@@ -2820,11 +2981,11 @@ class Client {
       const first = await owner.first;
       if (!first) { this.closeOwner(owner); return failed(owner.said.trim().replace(/^Entomatica:\s*/, '') || 'The entomatica command did not say it was ready.'); }
       const r = first.ready;
-      Object.assign(owner, { ready: r, title: typeof r.title === 'string' && r.title ? r.title : task.title, folder: typeof r.folder === 'string' ? r.folder : '', model: typeof r.model === 'string' ? r.model : '', effort: typeof r.effort === 'string' ? r.effort : '' });
+      Object.assign(owner, { ready: r, title: typeof r.title === 'string' && r.title ? r.title : task.title, folder: typeof r.folder === 'string' ? r.folder : '', model: typeof r.model === 'string' ? r.model : '', effort: typeof r.effort === 'string' ? r.effort : '', orchestrator: cleanAgyOrchestrator(r.orchestrator) });
       const end = (how, why) => { owner.quiet = true; this.tellOwner(owner, { end: how, why }); return failed(why); };
       let conv = typeof r.conversation === 'string' && r.conversation ? r.conversation : '', model = '';
       if (!conv) {
-        try { const b = await panel.begin({ folder: owner.folder, repository: typeof r.project === 'string' ? r.project : '', model: owner.model || undefined, effort: owner.effort || undefined }); conv = b.conversation; model = typeof b.model === 'string' ? b.model : ''; }
+        try { const b = await panel.begin({ folder: owner.folder, repository: typeof r.project === 'string' ? r.project : '', model: owner.model || undefined, effort: owner.effort || undefined, orchestrator: owner.orchestrator }); conv = b.conversation; model = typeof b.model === 'string' ? b.model : ''; }
         catch (e) { return end('failed', `Antigravity\u2019s panel did not begin its conversation: ${reason(e)}`); }
       }
       if (owner.closing || owner.gone) return failed('The board ended the attempt while its conversation was being made. Nothing was sent to it.');
@@ -2837,7 +2998,7 @@ class Client {
       const prompt = typeof r.prompt === 'string' ? r.prompt : '';
       if (prompt && !owner.closing && !owner.gone) {
         owner.settle = Date.now() + MS.settle;
-        try { await panel.send(conv, prompt, { model: owner.model || undefined, effort: owner.effort || undefined }); }
+        try { await panel.send(conv, prompt, { model: owner.model || undefined, effort: owner.effort || undefined, orchestrator: owner.orchestrator }); }
         catch (e) { await panel.stop(conv).catch(() => undefined); return end('failed', `Its first prompt was not sent: ${reason(e)}`); }
         owner.running = true; this.tellState(owner, 'running');
       }
@@ -2890,7 +3051,7 @@ class Client {
     if (!v) return false;
     const owner = this.owners.get(task.id);
     if (!owner || !owner.conversation || owner.closing || owner.gone) { this.warn(`${v.name} is not open in Antigravity\u2019s panel in this window. A line from its card goes only through the window that opened it: type it in its tab there.`); return false; }
-    try { owner.settle = Date.now() + MS.settle; await this.antigravity().send(owner.conversation, v.text, { model: owner.model || undefined, effort: owner.effort || undefined }); }
+    try { owner.settle = Date.now() + MS.settle; await this.antigravity().send(owner.conversation, v.text, { model: owner.model || undefined, effort: owner.effort || undefined, orchestrator: owner.orchestrator }); }
     catch (e) { this.err(`nothing was sent to ${v.name}. ${reason(e)}`); return false; }
     owner.running = true; this.tellState(owner, 'running'); this.followSoon(MS.followBusy);
     return true;
@@ -3626,11 +3787,11 @@ const ID_ACTIONS = {
   start: 'start', show: 'showTask', stop: 'stopTask', send: 'sendTo', done: 'markDone', resume: 'resumeTask',
   rename: 'renameTask', fixChecks: 'fixChecks', resolve: 'resolveTask', delete: 'deleteTask', check: 'checkTask',
   leaveFinish: 'leaveFinish', openFolder: 'openTaskFolder', copyFolder: 'copyTaskFolder', viewTranscript: 'viewTranscript',
-  chooseDelivery: 'chooseDelivery', deliverNow: 'deliverNow', writeHandoff: 'writeHandoff',
+  chooseDelivery: 'chooseDelivery', deliverNow: 'deliverNow', writeHandoff: 'writeHandoff', resumeFixFinish: 'resumeFixFinish',
 };
 const SIMPLE_HANDLERS = {
   refresh: 'refresh', on: 'turnOn', off: 'turnOff', importEntomatical: 'importEntomatical', limit: 'setLimit',
-  promptManage: 'managePrompts', openTab: 'openPanel', restartExtensions: 'restartExtensions',
+  promptManage: 'managePrompts', openTab: 'openPanel', restartExtensions: 'restartExtensions', finishClean: 'finishClean',
 };
 const setSinkIds = (c, w, f, ids, run) => { const s = [...c.sinks].find((x) => x.webview === w); if (s) { s[f] = (Array.isArray(ids) ? ids : []).filter(positive).slice(0, LIM.watched); return c[run](); } };
 const askAgentMsg = (c, type, m) => (positive(m.id) && typeof m.agent === 'string' && Number.isSafeInteger(m.o) ? c.ask({ type, id: m.id, agent: m.agent, o: m.o, i: Number.isSafeInteger(m.i) && m.i >= 0 ? m.i : 0 }) : undefined);
@@ -3648,8 +3809,9 @@ const MESSAGE_HANDLERS = {
   add(m) {
     return this.add({
       title: String(m.title || ''), worktree: !!m.worktree, provider: String(m.provider || ''), model: m.model, effort: m.effort, account: m.account, permission: m.permission,
-      place: String(m.place || ''), prompt: String(m.prompt || ''), parent: m.parent, after: typeof m.after === 'string' && m.after.trim() ? m.after : undefined,
+      ultracode: m.ultracode, place: String(m.place || ''), prompt: String(m.prompt || ''), parent: m.parent, after: typeof m.after === 'string' && m.after.trim() ? m.after : undefined,
       checks: typeof m.checks === 'string' && m.checks.trim() ? m.checks : undefined, start: m.start === true, untitled: m.untitled === true, deliver: m.deliver,
+      goalMode: m.goalMode === true, swarmMode: m.swarmMode === true, agyOrchestrator: cleanAgyOrchestrator(m.agyOrchestrator),
       longHorizon: isObj(m.longHorizon) ? m.longHorizon : undefined,
     });
   },
@@ -3658,6 +3820,7 @@ const MESSAGE_HANDLERS = {
   edit(m, _, id) { return id ? this.edit(id, m.changes) : undefined; },
   finish(m, _, id) { return id ? this.finishTask(id, { verdict: m.verdict }) : undefined; },
   finishLocal(m, _, id) { return id ? this.finishReview(id, { push: false, verdict: m.verdict }) : undefined; },
+  resolveConflicts(_, __, id) { return id ? this.resumeFixFinish(id, { prepareConflict: true }) : undefined; },
   reviewOpen(m, _, id) { return id ? vscode.commands.executeCommand(REVIEW_COMMANDS.open, { id, title: m.title }) : undefined; },
   reviewDiffWith(m, _, id) { return id ? vscode.commands.executeCommand(REVIEW_COMMANDS.diffWith, { id, title: m.title }) : undefined; },
   openExternalUrl(m) { return typeof m.url === 'string' && /^https:\/\//i.test(m.url) ? vscode.env.openExternal(vscode.Uri.parse(m.url)) : undefined; },

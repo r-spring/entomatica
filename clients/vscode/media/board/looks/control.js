@@ -30,8 +30,11 @@
     if (!name) return null;
     const pRaw = str(raw.provider, 32), provider = VALID_PROVIDERS.has(pRaw) ? pRaw : "";
     const eRaw = str(raw.effort, 32).toLowerCase(), effort = Object.hasOwn(EFFORT_LEVELS, eRaw) ? eRaw : "";
+    const ultracode = provider === "claude" && (raw.ultracode === "on" || raw.ultracode === "off") ? raw.ultracode : "";
+    const goalMode = raw.goalMode === true && (provider === "codex" || provider === "antigravity"), swarmMode = raw.swarmMode === true && provider === "antigravity";
+    const agyOrchestrator = provider === "antigravity" && raw.agyOrchestrator && typeof raw.agyOrchestrator === "object" ? raw.agyOrchestrator : null;
     const id = str(raw.id, 40) || name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "recipe";
-    return { id, name, provider, model: str(raw.model, 80), effort, permission: pick(raw.permission, VALID_PERMS), place: pick(raw.place, VALID_PLACES), account: provider === "antigravity" ? "" : str(raw.account, 80) };
+    return { id, name, provider, model: str(raw.model, 80), effort, permission: pick(raw.permission, VALID_PERMS), ultracode, goalMode, swarmMode, agyOrchestrator, place: pick(raw.place, VALID_PLACES), account: provider === "antigravity" ? "" : str(raw.account, 80) };
   }
   function resolveRecipes(look) {
     if (!look || !Array.isArray(look.recipes)) return DEFAULT_RECIPES.map((r) => ({ ...r }));
@@ -102,20 +105,22 @@
     const about = permissionAbout(provider, p), [word, tip] = PERM_FALLBACK[p] || [p, `Permission: ${p}`];
     return el("span", { cls: `cd-perm ${p}`, title: about ? `${permissionName(provider, p)}: ${about}` : tip }, p === "bypass" ? icon("shield") : null, about ? permissionName(provider, p) : word);
   }
+  const ultracodeEl = (t) => (t.ultracode === "on" ? asPart("card.ultracode", el("span", { text: "Ultracode", title: "Its Claude sessions start with Ultracode on: many agents in parallel, which uses far more of the account’s limits." })) : null);
   const recipeMeta = (r) => {
     const prov = r.provider ? (PROVIDER_NAMES[r.provider] || r.provider) : "Terminal";
     return [prov.toLowerCase() === r.name.toLowerCase() ? "" : prov, r.model, r.effort && effortName(r.provider, r.effort),
+      r.ultracode === "on" && "Ultracode", r.goalMode && "Goal", r.swarmMode && "Swarm",
       r.permission === "plan" || r.permission === "bypass" ? permissionName(r.provider, r.permission) : ""].filter(Boolean).join(" · ");
   };
 
   const INLINE_BTN = { display: "inline-flex", alignItems: "center", gap: "5px", padding: "0", border: "0", background: "none", color: "inherit", font: "inherit", cursor: "pointer" };
   function recipePillEl(r, { editable = false, onDelete } = {}) {
     const key = r.provider && PROVIDER_NAMES[r.provider] ? r.provider : "none", perm = permPosture(r.permission);
-    const tip = `Pre-fill New task with the ${r.name} preset (${recipeMeta(r)}). Nothing starts until you click Add task.`;
+    const tip = `Pre-fill New task with the ${r.name} preset (${[recipeMeta(r), typeof agyOrchSummary === "function" && agyOrchSummary(r.agyOrchestrator)].filter(Boolean).join(" · ")}). Nothing starts until you click Add task.`;
     const apply = () => { if (typeof applyRecipeToComposer === "function") applyRecipeToComposer(r); };
     const body = [sp("cd-dot"), sp("cd-recipe-name", r.name), effortMeterEl(r.effort, key), perm === "bypass" ? icon("shield") : null, sp("cd-recipe-meta", recipeMeta(r))];
     if (!editable || !onDelete) return bt("cd-recipe", { data: { provider: key, perm, recipe: r.id }, title: tip, onclick: apply }, body);
-    return el("span", { cls: "cd-recipe", data: { provider: key, perm, recipe: r.id } },
+    return el("span", { cls: "cd-recipe", data: { provider: key, perm, recipe: r.id }, onclick: (e) => { if (!e.target?.closest?.("button")) apply(); } },
       bt("", { style: INLINE_BTN, title: tip, onclick: apply }, body),
       bt("cd-recipe-del", { title: `Remove ${r.name}`, ariaLabel: `Remove ${r.name}`, onclick: (e) => { e.stopPropagation(); onDelete(r.id); } }, icon("x")));
   }
@@ -138,7 +143,7 @@
           if (made) saveLook({ recipes: [...resolveRecipes(state.look), made] });
         }
         closeSave();
-      }, "Save the current Agent, Model, Effort, Permission, Place and Account as a one-click Run Recipe", "b-ghost");
+      }, "Save the current Agent, Model, Effort, Goal, Swarm, Ultracode, Permission, Place and Account as a one-click Run Recipe", "b-ghost");
       nameIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveBtn.click(); } else if (e.key === "Escape") { e.preventDefault(); closeSave(); } });
       const resetBtn = button("Reset", () => saveLook({ recipes: undefined }), "Restore the five default Run Recipes", "b-ghost");
       recipeBarSlot.replaceChildren(sp("cmp-recipes-label", "Recipes:"), pills, sp("cmp-recipe-save", null, nameIn, saveBtn), resetBtn);
@@ -217,7 +222,8 @@
     })) : null;
     return el("article", { cls: `${isPod ? "cd-pod" : "cd-card"} ${stCls(st, isPod ? "running" : "queued")}${boardUi.sel === t.id ? " on" : ""}`, data: { id: t.id, status: st, provider: key, perm, ...(!isPod ? { queued: t.state === "queued" ? "1" : "" } : {}) } },
       dv("cd-head", null, statusIcon(st), sp("cd-id", `#${t.n}`), bt("tt", { text: t.title, title: t.title, data: { open: "1", id: t.id, focusKey: `tt:${t.id}` } }), ageSpan(t.updatedAt, "short")),
-      dv("cd-meta", null, sp("cd-agent", null, sp("cd-dot"), providerLabel(t), modelName(t) ? ` · ${modelName(t)}` : ""), effortMeterEl(t.effort, key), permBadgeEl(t.permission, t.provider),
+      dv("cd-meta", null, sp("cd-agent", null, sp("cd-dot"), providerLabel(t), modelName(t) ? ` · ${modelName(t)}` : ""),
+        effortMeterEl(t.effort, key), ultracodeEl(t), modeMarks(t, (text, title) => el("span", { text, title })), permBadgeEl(t.permission, t.provider),
         accountMark(t), !isPod && t.isolated ? asPart("card.worktree", el("span", { text: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." })) : null, noticeChips(t)),
       line.text && !saidRepeats(t, line) ? el("p", { cls: `cd-line ${line.kind || ""}`, text: line.text, title: line.title || line.text }) : null,
       saidEl(t), BoardAgents.strip(t), podBar, actsRow(t, main, stop), kidsBox);

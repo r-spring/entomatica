@@ -6,11 +6,11 @@ use crate::util::path::{forward, norm_key, path_inside};
 use crate::util::text::{json_str, strip_bom};
 use crate::util::time::{now_i64, now_u64};
 use crate::{
-    activity, agents, alike, attach, chat, claim, codex_panel, context_store, deliver, discover,
-    doctor, faults, fence, finish, follow, grok_panel, handoff, helper, history, hold, home, hooks,
-    horizon, import_entomatical, limits, look as parts, models, panel, plans, pr, profiles, program,
-    prompts, provider, prune, recall, refine, review, schedule, search_index, session, setup,
-    subagent_hooks, transcripts, usage, vault, view,
+    activity, agents, alike, attach, chat, claim, codex_panel, conflicts, context_store, deliver,
+    discover, doctor, faults, fence, finish, follow, grok_panel, handoff, helper, history, hold,
+    home, hooks, horizon, import_entomatical, limits, look as parts, models, panel, plans, pr,
+    profiles, program, prompts, provider, prune, recall, refine, review, schedule, search_index,
+    session, setup, subagent_hooks, transcripts, usage, vault, view,
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::Serialize;
@@ -26,9 +26,10 @@ use std::{env, fs, thread};
 
 const STRIP_WIDTH: i64 = 300;
 const STRIP_BUCKETS: usize = 12;
-const FIELDS: [&str; 11] = [
+const FIELDS: [&str; 16] = [
     "prompt", "prompt-file", "provider", "model", "effort", "account",
-    "permission", "place", "parent", "after", "check",
+    "permission", "ultracode", "place", "parent", "after", "check",
+    "agy-planner", "agy-planner-effort", "agy-executor", "agy-executor-effort",
 ];
 const POLICY_PREFS: [&str; 13] = [
     "ui.auto_delegate", "ui.auto_delegate_limits", "ui.strict_models", "ui.check_timeout_secs",
@@ -57,10 +58,12 @@ Tasks
   add [OPTIONS] [TITLE] | edit ID [--title T] [OPTIONS]
       --worktree --start --untitled --plan-first --handoff NAME (add only)
       --prompt T|--prompt-file F --provider claude|codex|grok|antigravity --model M --effort E --account A
-      --permission ask|edits|auto|bypass|plan --place terminal|held|panel --parent ID --after A,B ('' clears)
+      --goal|--no-goal --swarm|--no-swarm --agy-planner M --agy-planner-effort E --agy-executor M --agy-executor-effort E --no-agy-orchestrator
+      --permission ask|edits|auto|bypass|plan --ultracode on|off --place terminal|held|panel --parent ID --after A,B ('' clears)
       --check CMD --check-preset NAME --no-checks --allow-unlisted (user only) --deliver N (edit, user only)
   deliver ID [--due|--anyway] | done ID [--pass|--miss] [--evidence T] | requeue ID [--fresh]
   resolve ID | handoff ID | close ID | delete ID | changes ID [--json]
+  conflicts [--json] | prepare-resolve ID [--json] | sync-main ID [--json]
   continue ID [--handoff NAME|--no-handoff] [--next [--check]|--account A] [--provider P] [--model M] [--effort E] [--permission PERM] [--place PLACE] [--prompt T|--prompt-file F] [--fallback-model]
   check ID [--timeout N] [--pause] | check --catalogue [--json]
   finish ID [--push] [--pr-on-reject] [--stop] [--kill-helpers] [--keep-worktree] [--verbose] [--check-timeout N] [--message T] [--skip-checks] [--pass|--miss] [--evidence T] [--pause]
@@ -220,10 +223,35 @@ impl Opts {
         let presets = self.all("check-preset");
         ensure!(presets.is_empty() || !self.has("no-checks"), "Use --check-preset or --no-checks, not both");
         if !presets.is_empty() { ensure!(own_checked()?.is_none(), "Only the user sets a task's checks. Say in the task's prompt what its work must pass"); }
+        let mode_flag = |on: &str, off: &str| -> Result<Option<bool>> {
+            match (self.has(on), self.has(off)) {
+                (true, true) => bail!("Use --{on} or --{off}, not both"),
+                (true, false) => Ok(Some(true)), (false, true) => Ok(Some(false)), (false, false) => Ok(None),
+            }
+        };
+        let (goal_mode, swarm_mode) = (mode_flag("goal", "no-goal")?, mode_flag("swarm", "no-swarm")?);
+        let orch_given = [("planner", self.get("agy-planner")), ("plannerEffort", self.get("agy-planner-effort")), ("executor", self.get("agy-executor")), ("executorEffort", self.get("agy-executor-effort"))];
+        let any_orch = orch_given.iter().any(|(_, v)| v.is_some());
+        ensure!(!(any_orch && self.has("no-agy-orchestrator")), "Use --agy-planner/--agy-executor options or --no-agy-orchestrator, not both");
+        let agy_orchestrator = if self.has("no-agy-orchestrator") {
+            Some(None)
+        } else if any_orch {
+            let mut map = match existing {
+                Some(id) => db.task(id)?.agy_orchestrator.and_then(|v| v.as_object().cloned()).unwrap_or_default(),
+                None => serde_json::Map::new(),
+            };
+            for (k, v) in orch_given {
+                if let Some(s) = v {
+                    if existing.is_some() && s.trim().is_empty() { map.remove(k); } else { map.insert(k.to_owned(), Value::String(s)); }
+                }
+            }
+            Some(models::normalize_agy_orchestrator(&Value::Object(map))?)
+        } else { None };
         let mut f = Fields {
             prompt: self.text("prompt")?, provider: self.opt_enum("provider", &PROVIDERS, "provider", true)?,
             model: self.get("model"), effort: self.get("effort"), account: self.get("account"),
-            permission: self.opt_enum("permission", &PERMISSIONS, "permission", true)?, place: self.get("place"),
+            permission: self.opt_enum("permission", &PERMISSIONS, "permission", true)?,
+            ultracode: self.get("ultracode"), place: self.get("place"),
             parent: self.get("parent").map(|p| target(&p)).transpose()?,
             after: self.opt_csv("after").map(|l| l.iter().map(|id| target(id)).collect::<Result<Vec<_>>>()).transpose()?,
             checks: match (self.all("check"), self.has("no-checks")) {
@@ -232,9 +260,10 @@ impl Opts {
                 (g, false) if g.is_empty() => None,
                 (g, false) => Some(g),
             },
-            source: None, opener: None,
+            source: None, opener: None, goal_mode, swarm_mode, agy_orchestrator,
         };
         ensure!(f.checks.is_none() || own_checked()?.is_none(), "Only the user sets a task's checks. Say in the task's prompt what its work must pass");
+        if f.ultracode.is_some() { user_only("turns Ultracode on or off for a task")?; }
         if let (Some(me), Some(p)) = (own_checked()?, f.permission.as_deref()) {
             let mine = db.task(me).map(|t| t.permission).unwrap_or_default();
             ensure!(p != "bypass" || mine == "bypass", "Only the user can let a task skip permission checks");
@@ -733,7 +762,7 @@ fn cmd_import(proj: &Path, args: &[OsString]) -> Result<()> {
 fn cmd_add(db: &mut Board, args: &[OsString]) -> Result<u8> {
     let mut valued = FIELDS.to_vec();
     valued.extend(["handoff", "check-preset"]);
-    let o = Opts::parse(args, &valued, &["worktree", "start", "no-checks", "untitled", "plan-first", "allow-unlisted"])?;
+    let o = Opts::parse(args, &valued, &["worktree", "start", "no-checks", "untitled", "plan-first", "allow-unlisted", "goal", "swarm"])?;
     if o.has("allow-unlisted") { user_only("allows an unlisted model on a task")?; }
     let (mut fields, caller) = (o.fields_checked(db, None)?, own_checked()?);
     (fields.source, fields.opener) = (Some(caller_source(caller)), caller);
@@ -782,13 +811,13 @@ fn cmd_add(db: &mut Board, args: &[OsString]) -> Result<u8> {
 fn cmd_edit(db: &mut Board, args: &[OsString]) -> Result<()> {
     let mut valued = FIELDS.to_vec();
     valued.extend(["title", "deliver", "check-preset"]);
-    let (o, id) = Opts::parse_id(args, &valued, &["no-checks", "allow-unlisted"], "edit ID [OPTIONS]")?;
+    let (o, id) = Opts::parse_id(args, &valued, &["no-checks", "allow-unlisted", "goal", "no-goal", "swarm", "no-swarm", "no-agy-orchestrator"], "edit ID [OPTIONS]")?;
     if let Some(me) = delegator(db, id)? {
         db.acting(me, id, "changes a task")?;
         let only = "Under delegation a session changes only a task's prompt, model, effort and permission. Nothing was changed";
         ensure!(!o.given("title") && !o.given("deliver") && !o.has("no-checks") && o.all("check-preset").is_empty() && !o.has("allow-unlisted"), "{only}");
         let f = o.fields_checked(db, None)?;
-        ensure!(f.provider.is_none() && f.account.is_none() && f.place.is_none() && f.parent.is_none() && f.after.is_none() && f.checks.is_none(), "{only}");
+        ensure!(f.provider.is_none() && f.account.is_none() && f.place.is_none() && f.parent.is_none() && f.after.is_none() && f.checks.is_none() && f.goal_mode.is_none() && f.swarm_mode.is_none() && f.agy_orchestrator.is_none(), "{only}");
         let task = db.task(id)?;
         ensure!(task.state == "queued" && task.attempt == 0, "Task #{id} has started. Under delegation only a task that has not started is changed. Nothing was changed");
         if let (Some(asked), Some(parent)) = (&f.permission, task.parent) {
@@ -811,7 +840,8 @@ fn cmd_edit(db: &mut Board, args: &[OsString]) -> Result<()> {
     if o.has("allow-unlisted") { user_only("allows an unlisted model on a task")?; }
     let f = o.fields_checked(db, Some(id))?;
     let changed = f.prompt.is_some() || f.provider.is_some() || f.model.is_some() || f.effort.is_some() || f.account.is_some()
-        || f.permission.is_some() || f.place.is_some() || f.parent.is_some() || f.after.is_some() || f.checks.is_some();
+        || f.permission.is_some() || f.ultracode.is_some() || f.place.is_some() || f.parent.is_some() || f.after.is_some()
+        || f.checks.is_some() || f.goal_mode.is_some() || f.swarm_mode.is_some() || f.agy_orchestrator.is_some();
     let cancelled = if o.given("title") || changed || (deliver.is_none() && !o.has("allow-unlisted")) { db.edit(id, o.get("title").as_deref(), &f)? } else { false };
     if let Some(turns) = deliver { db.set_deliver(id, turns)?; }
     if o.has("allow-unlisted") { db.set_fact(id, "allow_unlisted", "1")?; }
@@ -1799,6 +1829,50 @@ fn command() -> Result<u8> {
         "done" | "requeue" | "resolve" => cmd_state_change(&mut db, cmd, args)?,
         "merge" | "discard" => cmd_merge_discard(&mut db, cmd == "merge", args)?,
         "finish" => return cmd_finish(&mut db, args),
+        "conflicts" => {
+            let o = Opts::parse(args, &[], &["json"])?;
+            ensure!(o.rest.is_empty(), "Use conflicts [--json]");
+            let radar = conflicts::radar(&mut db)?;
+            if o.has("json") { println!("{}", serde_json::to_string(&radar)?); }
+            else if radar.tasks.is_empty() { println!("No open worktree branches to check against {}.", radar.onto); }
+            else {
+                println!("Conflict radar against {}:", radar.onto);
+                for t in &radar.tasks {
+                    let main_note = if t.conflicts_with_main.is_empty() { "clean vs main".to_owned() } else { format!("CONFLICTS with {}: {}", radar.onto, t.conflicts_with_main.join(", ")) };
+                    let pair_note = if t.conflicts_with.is_empty() { String::new() } else {
+                        format!(" | may conflict with {}", t.conflicts_with.iter().map(|p| format!("#{} ({})", p.id, p.files.join(", "))).collect::<Vec<_>>().join("; "))
+                    };
+                    println!("  #{}{}  {}{}", t.id, if t.dirty { " (dirty)" } else { "" }, main_note, pair_note);
+                }
+                if !radar.clean_review.is_empty() {
+                    println!("Clean in Review (finish order): {}", radar.clean_review.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", "));
+                }
+            }
+        }
+        "prepare-resolve" => {
+            user_only("prepares a task's worktree to resolve merge conflicts")?;
+            let (o, id) = Opts::parse_id(args, &[], &["json"], "prepare-resolve ID [--json]")?;
+            let res = conflicts::prepare_resolve(&mut db, id)?;
+            if o.has("json") { println!("{}", serde_json::to_string(&res)?); }
+            else {
+                match jstr(&res, "status") {
+                    "up_to_date" => println!("Task #{id} is already up to date with {}.", res["onto"].as_str().unwrap_or("main")),
+                    "clean" => println!("Merged {} cleanly into #{id}; ready for Finish.", res["onto"].as_str().unwrap_or("main")),
+                    "conflicts" => {
+                        let files: Vec<&str> = res["files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                        println!("Prepared merge conflicts for #{id} in: {}", files.join(", "));
+                    }
+                    _ => println!("{res}"),
+                }
+            }
+        }
+        "sync-main" => {
+            user_only("merges the project's branch into a clean task worktree")?;
+            let (o, id) = Opts::parse_id(args, &[], &["json"], "sync-main ID [--json]")?;
+            let res = conflicts::sync_main(&mut db, id)?;
+            if o.has("json") { println!("{}", serde_json::to_string(&res)?); }
+            else { println!("Task #{id}: {}", jstr(&res, "status")); }
+        }
         "check" => return cmd_check(&mut db, args),
         "changes" => { let (o, id) = Opts::parse_id(args, &[], &["json"], "changes ID [--json]")?; let f = finish::changes(&mut db, id)?; if o.has("json") { println!("{f}"); } else { view::changes(&f)?; } }
         "delete" => cmd_delete(&mut db, args)?,

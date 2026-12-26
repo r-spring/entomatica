@@ -98,7 +98,13 @@ pub fn checkout(project: &Path, claim: &Claim) -> Result<PathBuf> {
                 if before { ", and the branch that was already there is untouched" } else { "" }, String::from_utf8_lossy(&added.stderr).trim());
         }
     }
-    attached(project, claim.id, &branch)
+    let worktree = attached(project, claim.id, &branch)?;
+    // Safe turn-boundary sync: when resuming an existing clean worktree, bring in newer commits
+    // from the project's branch only if a zero-touch merge-tree precheck shows zero conflicts.
+    if claim.attempt > 1 {
+        let _ = crate::conflicts::try_sync_clean_worktree(project, &worktree, &branch);
+    }
+    Ok(worktree)
 }
 
 pub(crate) fn transcript(db: &Board, id: u32) -> Option<(crate::transcripts::ProviderKind, PathBuf)> {
