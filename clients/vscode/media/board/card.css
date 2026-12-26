@@ -36,7 +36,7 @@
   .d-head { display: flex; flex-direction: column; gap: 5px; } .d-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .d-title { font-size: 16px; font-weight: 600; color: var(--strong); line-height: 1.3; text-wrap: balance; }
   &[data-look="focus"][data-mode="wide"] .hero .d-title { font-size: 18px; }
-  .d-meta { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; .agent-tag { white-space: normal; } }
+  .d-meta { display: flex; flex-wrap: wrap; gap: 3px 5px; align-items: center; padding-bottom: 2px; .agent-tag { white-space: normal; } .chips { gap: 3px 4px; } }
   .d-body { display: flex; flex-direction: column; gap: var(--sec-gap, 10px); &:empty { display: none; } }
   .d-sec { display: flex; flex-direction: column; gap: 4px; > h3 { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--muted); }
     &[data-sec="details"] > details { > summary { cursor: pointer; color: var(--muted); } &[open] > summary { color: var(--fg); } } }

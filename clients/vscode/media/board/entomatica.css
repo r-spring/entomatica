@@ -31,6 +31,9 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
   .ea-strip { details { padding: 3px 6px; &[open] { flex-basis: 100%; background: var(--sec); } } summary { cursor: pointer; font-weight: 600; color: var(--link); } }
   .vs {
     --tile-gap: 7px; --tile-pad: 10px 11px;
+    &[data-mode="narrow"] { --tile-gap: 5px; --tile-pad: 7px 9px;
+      .tile { .tt { font-size: 14px; line-height: 1.35; } .t-m { gap: 2px 4px; padding-bottom: 2px; font-size: 12px; .agent-tag { font-size: 12px; } .chip:not(details) { font-size: 11px; line-height: 16px; padding: 0 5px; } } }
+      .card .d-meta { font-size: 12px; .agent-tag { font-size: 12px; } .chip { font-size: 11px; min-height: 18px; line-height: 16px; padding: 0 5px; } } }
     &[data-look=table] .tb tr.r.s-needs .tt, .card[data-status="needs-input"] .d-title, .s-needs .tt, .tile.s-needs .tt, .srow.s-needs .tt { color: var(--strong); }
     .ea-run .warn { color: var(--needs); font-weight: 600; }
     .cmp { .add { column-gap: 4px; > select { border: 1px solid var(--inb); border-radius: 4px; } > .b-pri { border-radius: 4px; } }
