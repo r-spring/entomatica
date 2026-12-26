@@ -90,6 +90,13 @@ Tasks
                                Claude Code titles the conversation (add only)
       --provider claude|codex|grok|antigravity
       --model M  --effort E  --account A
+      --goal / --no-goal       Start in Goal mode (Codex panel native goal, or Antigravity /goal)
+      --swarm / --no-swarm     Start Antigravity in Swarm mode (/swarm; combinable with --goal)
+      --agy-planner M          Antigravity Orchestrator planner model (empty clears)
+      --agy-planner-effort E   Antigravity Orchestrator planner effort (empty clears)
+      --agy-executor M         Antigravity Orchestrator executor model (empty clears)
+      --agy-executor-effort E  Antigravity Orchestrator executor effort (empty clears)
+      --no-agy-orchestrator    Clear Antigravity Orchestrator overrides (edit only)
       --permission ask|edits|auto|bypass|plan
       --place terminal|held|panel      Where the session opens. See Sessions
       --parent ID
@@ -614,6 +621,42 @@ impl Opts {
     }
 
     fn fields(&self, db: &mut Board) -> Result<Fields> {
+        let goal_mode = match (self.has("goal"), self.has("no-goal")) {
+            (true, true) => bail!("Use --goal or --no-goal, not both"),
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            (false, false) => None,
+        };
+        let swarm_mode = match (self.has("swarm"), self.has("no-swarm")) {
+            (true, true) => bail!("Use --swarm or --no-swarm, not both"),
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            (false, false) => None,
+        };
+        let orch_given = [
+            ("planner", self.get("agy-planner")),
+            ("plannerEffort", self.get("agy-planner-effort")),
+            ("executor", self.get("agy-executor")),
+            ("executorEffort", self.get("agy-executor-effort")),
+        ];
+        let any_orch = orch_given.iter().any(|(_, v)| v.is_some());
+        ensure!(
+            !(any_orch && self.has("no-agy-orchestrator")),
+            "Use --agy-planner/--agy-executor options or --no-agy-orchestrator, not both"
+        );
+        let agy_orchestrator = if self.has("no-agy-orchestrator") {
+            Some(None)
+        } else if any_orch {
+            let mut map = serde_json::Map::new();
+            for (k, v) in orch_given {
+                if let Some(s) = v {
+                    map.insert(k.to_owned(), serde_json::Value::String(s));
+                }
+            }
+            Some(models::normalize_agy_orchestrator(&serde_json::Value::Object(map))?)
+        } else {
+            None
+        };
         let fields = Fields {
             prompt: self.text("prompt")?,
             provider: self.get("provider"),
@@ -641,6 +684,9 @@ impl Opts {
             },
             source: None,
             opener: None,
+            goal_mode,
+            swarm_mode,
+            agy_orchestrator,
         };
         // A check is a command run in the user's name, with no question asked when it runs.
         ensure!(
@@ -692,9 +738,12 @@ fn changes(f: &Fields) -> bool {
         || f.parent.is_some()
         || f.after.is_some()
         || f.checks.is_some()
+        || f.goal_mode.is_some()
+        || f.swarm_mode.is_some()
+        || f.agy_orchestrator.is_some()
 }
 
-const FIELDS: [&str; 11] = [
+const FIELDS: [&str; 15] = [
     "prompt",
     "prompt-file",
     "provider",
@@ -706,6 +755,10 @@ const FIELDS: [&str; 11] = [
     "parent",
     "after",
     "check",
+    "agy-planner",
+    "agy-planner-effort",
+    "agy-executor",
+    "agy-executor-effort",
 ];
 
 // The project a command is about: the one named, the one a session was started for, or the
@@ -1875,7 +1928,7 @@ fn command() -> Result<u8> {
             let o = Opts::parse(
                 args,
                 &valued,
-                &["worktree", "start", "no-checks", "untitled", "plan-first", "allow-unlisted"],
+                &["worktree", "start", "no-checks", "untitled", "plan-first", "allow-unlisted", "goal", "swarm"],
             )?;
             let preset_names = o.all("check-preset");
             ensure!(
@@ -2006,7 +2059,11 @@ fn command() -> Result<u8> {
         "edit" => {
             let mut valued = FIELDS.to_vec();
             valued.extend(["title", "deliver", "check-preset"]);
-            let o = Opts::parse(args, &valued, &["no-checks", "allow-unlisted"])?;
+            let o = Opts::parse(
+                args,
+                &valued,
+                &["no-checks", "allow-unlisted", "goal", "no-goal", "swarm", "no-swarm", "no-agy-orchestrator"],
+            )?;
             let id = target(o.one("edit ID [OPTIONS]")?)?;
             let preset_names = o.all("check-preset");
             // A session whose task holds a grant changes only a task opened under it that has not
@@ -2025,7 +2082,15 @@ fn command() -> Result<u8> {
                 );
                 let f = o.fields(&mut db)?;
                 ensure!(
-                    f.provider.is_none() && f.account.is_none() && f.place.is_none() && f.parent.is_none() && f.after.is_none() && f.checks.is_none(),
+                    f.provider.is_none()
+                        && f.account.is_none()
+                        && f.place.is_none()
+                        && f.parent.is_none()
+                        && f.after.is_none()
+                        && f.checks.is_none()
+                        && f.goal_mode.is_none()
+                        && f.swarm_mode.is_none()
+                        && f.agy_orchestrator.is_none(),
                     "{only}"
                 );
                 let task = db.task(id)?;
@@ -2090,6 +2155,30 @@ fn command() -> Result<u8> {
                 user_only("allows an unlisted model on a task")?;
             }
             let mut fields = o.fields(&mut db)?;
+            // Partial --agy-planner/--agy-executor flags on edit merge with existing Orchestrator settings;
+            // passing an empty value clears that field, and --no-agy-orchestrator clears all of them.
+            if !o.has("no-agy-orchestrator") && fields.agy_orchestrator.is_some() {
+                let mut merged = db
+                    .task(id)?
+                    .agy_orchestrator
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                for (flag, key) in [
+                    ("agy-planner", "planner"),
+                    ("agy-planner-effort", "plannerEffort"),
+                    ("agy-executor", "executor"),
+                    ("agy-executor-effort", "executorEffort"),
+                ] {
+                    if let Some(val) = o.get(flag) {
+                        if val.trim().is_empty() {
+                            merged.remove(key);
+                        } else {
+                            merged.insert(key.to_owned(), serde_json::Value::String(val));
+                        }
+                    }
+                }
+                fields.agy_orchestrator = Some(models::normalize_agy_orchestrator(&serde_json::Value::Object(merged))?);
+            }
             if !preset_names.is_empty() {
                 let extra = preset_commands(&db.project, &preset_names)?;
                 let base = match fields.checks.take() {

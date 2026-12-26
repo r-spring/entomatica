@@ -305,6 +305,9 @@ function adaptTask(raw) {
     background: running && raw.attention === "background" ? backgroundOf(raw.background) : null,
     // The whole of what it last said, for a card in Needs you or Review; an older command sends none.
     said: typeof raw.said === "string" ? raw.said.trim() : "",
+    goalMode: raw.goal_mode === true,
+    swarmMode: raw.swarm_mode === true,
+    agyOrchestrator: raw.agy_orchestrator && typeof raw.agy_orchestrator === "object" && !Array.isArray(raw.agy_orchestrator) ? raw.agy_orchestrator : null,
     reply: (running ? raw.attention === "idle" : status === "review" || status === "done") ? (typeof raw.said === "string" && raw.said.trim()) || line : "",
     doing: running && raw.attention !== "idle" && line ? { text: line, at: updated } : null,
     timeline: list, lastEventAt: tail ? tail.t : 0, _sig: sig,
