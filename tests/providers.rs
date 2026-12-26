@@ -2001,7 +2001,7 @@ fn refine() {
     let (found, receipt) = result_of(&said);
     assert_eq!(found["mode"], "handoff");
     assert_eq!(found["revision"], format!("Goal: label the drawers.\n\nFull handoff: {doc_path}"));
-    assert_eq!(receipt["prompt_version"], "refine-handoff-2026-11-29");
+    assert_eq!(receipt["prompt_version"], "refine-handoff-2026-12-26");
     assert_eq!(receipt["handoff_path"], doc_path.as_str());
 
     // So is a draft that is only the doc's path, quoted, and a last line naming it is added.

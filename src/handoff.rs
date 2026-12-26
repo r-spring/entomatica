@@ -24,8 +24,103 @@ const PROGRESS: &str = "Progress summary (from board DB):";
 const PROGRESS_CAP: usize = 1200;
 const GAP: &str = "\n[… omitted to fit handoff …]\n";
 
-pub struct Doc { pub name: String, pub file: PathBuf, pub day: String, modified: u64, pub title: String, pub section: bool }
+pub struct Doc { pub name: String, pub file: PathBuf, pub day: String, modified: u64, pub title: String, pub section: bool, pub status: Option<String>, pub schema: Option<String> }
 pub fn dir(project: &Path) -> PathBuf { plain_path(project).join("docs").join("handoffs") }
+
+fn strip_frontmatter(text: &str) -> (Option<&str>, &str) {
+    let clean = strip_bom(text);
+    let Some(after_open) = clean.strip_prefix("---\r\n").or_else(|| clean.strip_prefix("---\n")) else {
+        return (None, clean);
+    };
+    let mut offset = 0;
+    for line in after_open.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        if bare == "---" || bare == "..." {
+            return (Some(&after_open[..offset]), &after_open[offset + line.len()..]);
+        }
+        offset += line.len();
+    }
+    (None, clean)
+}
+
+fn frontmatter_field(yaml: &str, key: &str) -> Option<String> {
+    for raw in yaml.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let Some((k, v)) = line.split_once(':') else { continue };
+        if !k.trim().eq_ignore_ascii_case(key) { continue; }
+        let v = v.trim();
+        let val = if let Some(rest) = v.strip_prefix('"') {
+            rest.split_once('"').map_or(rest, |(s, _)| s)
+        } else if let Some(rest) = v.strip_prefix('\'') {
+            rest.split_once('\'').map_or(rest, |(s, _)| s)
+        } else {
+            let cut = v.as_bytes().windows(2).position(|w| (w[0] == b' ' || w[0] == b'\t') && w[1] == b'#').unwrap_or(v.len());
+            v[..cut].trim()
+        };
+        let val = val.trim();
+        if !val.is_empty() { return Some(clip_chars(val, 40)); }
+    }
+    None
+}
+
+fn strip_line_suffix(path: &str) -> &str {
+    let Some((prefix, tail)) = path.rsplit_once(':') else { return path };
+    let valid_tail = !tail.is_empty() && match tail.split_once('-') {
+        Some((a, b)) => !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit()),
+        None => tail.bytes().all(|c| c.is_ascii_digit()),
+    };
+    if valid_tail && !prefix.is_empty() { prefix } else { path }
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
+fn outer_fence_wrapped(lines: &[&str]) -> bool {
+    if lines.len() < 2 { return false; }
+    let open = lines[0].trim_start();
+    let (ch, len) = if open.starts_with("```") {
+        (b'`', open.bytes().take_while(|&b| b == b'`').count())
+    } else if open.starts_with("~~~") {
+        (b'~', open.bytes().take_while(|&b| b == b'~').count())
+    } else {
+        return false;
+    };
+    let is_close = |l: &str| {
+        let t = l.trim();
+        t.len() >= len && t.bytes().all(|b| b == ch)
+    };
+    is_close(lines[lines.len() - 1]) && !lines[1..lines.len() - 1].iter().any(|l| is_close(l))
+}
+
+fn looks_like_path(span: &str) -> bool {
+    let span = span.trim();
+    if span.is_empty() { return false; }
+    let low = span.to_ascii_lowercase();
+    if ["http:", "https:", "mailto:", "data:", "file:", "vscode:", "#"].iter().any(|p| low.starts_with(p)) { return false; }
+    let path = strip_line_suffix(span);
+    if path.is_empty() || path.contains(" -") || path.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\t' | b'|' | b'&' | b';' | b'<' | b'>' | b'$' | b'(' | b')' | b'"' | b'\'' | b'*' | b'?')) {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    let (allow_spaces, rest) = if bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        (true, &path[3..])
+    } else if let Some(stripped) = path.strip_prefix('/') {
+        (true, stripped)
+    } else if path.contains('/') {
+        (false, path.strip_prefix("./").unwrap_or(path))
+    } else {
+        return false;
+    };
+    if rest.is_empty() || rest.ends_with('/') { return false; }
+    let segs: Vec<&str> = rest.split('/').collect();
+    if segs.iter().any(|s| s.is_empty() || s.starts_with(' ') || s.ends_with(' ') || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-@+".contains(&b) || (allow_spaces && b == b' '))) {
+        return false;
+    }
+    let last = *segs.last().unwrap_or(&"");
+    last.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.len() <= 12 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
 
 fn dated(name: &str) -> Option<&str> {
     let s = name.get(..10)?;
@@ -42,15 +137,17 @@ fn heading(line: &str) -> Option<(usize, &str)> {
 fn is_fence(line: &str) -> bool { let l = line.trim_start(); l.starts_with("```") || l.starts_with("~~~") }
 
 fn title_of(text: &str, name: &str) -> String {
+    let (_, body) = strip_frontmatter(text);
     let mut code = false;
-    for line in text.lines().take(200) {
+    for line in body.lines().take(200) {
         if is_fence(line) { code = !code; } else if !code { if let Some((1, t)) = heading(line) { return clip_chars(t, 200); } }
     }
     name.strip_suffix(".md").unwrap_or(name).to_owned()
 }
 
 fn section(text: &str) -> Option<String> {
-    let lines: Vec<&str> = text.lines().collect();
+    let (_, body) = strip_frontmatter(text);
+    let lines: Vec<&str> = body.lines().collect();
     let (mut code, mut level, mut start, mut end) = (false, 0, None, lines.len());
     for (at, line) in lines.iter().enumerate() {
         if is_fence(line) { code = !code; continue; }
@@ -64,35 +161,33 @@ fn section(text: &str) -> Option<String> {
     }
     fn bare<'a>(b: &[&'a str]) -> Vec<&'a str> { match (b.iter().position(|l| !l.trim().is_empty()), b.iter().rposition(|l| !l.trim().is_empty())) { (Some(a), Some(z)) => b[a..=z].to_vec(), _ => Vec::new() } }
     let mut kept = bare(&lines[start?..end]);
-    if kept.len() >= 2 && kept[0].trim_start().starts_with("```") && kept[kept.len() - 1].trim() == "```" { kept = bare(&kept[1..kept.len() - 1]); }
+    if outer_fence_wrapped(&kept) { kept = bare(&kept[1..kept.len() - 1]); }
     let body = kept.join("\n").trim().to_owned();
     (!body.is_empty()).then_some(body)
 }
 
 fn links(text: &str) -> Vec<String> {
+    let (_, body) = strip_frontmatter(text);
     let mut found = Vec::new();
     let mut add = |raw: &str| {
         let raw = raw.trim();
         let low = raw.to_ascii_lowercase();
-        if ["http:", "https:", "mailto:", "data:", "file:", "#"].iter().any(|p| low.starts_with(p)) { return; }
+        if ["http:", "https:", "mailto:", "data:", "file:", "vscode:", "#"].iter().any(|p| low.starts_with(p)) { return; }
         let c = raw.trim_start_matches('<').trim_end_matches('>').split('#').next().unwrap_or_default();
         let c = c.strip_prefix("./").unwrap_or(c);
-        if !c.is_empty() && !found.iter().any(|f| f == c) { found.push(c.to_owned()); }
+        if !c.is_empty() && !found.iter().any(|f: &String| same_path(f, c)) { found.push(c.to_owned()); }
     };
     let mut from = 0;
-    while let Some(at) = text[from..].find("](") {
-        let (close, target) = (from + at, &text[from + at + 2..]);
-        if text[..close].rfind('[').is_some_and(|o| o + 1 < close && !text[o + 1..close].contains(']')) {
+    while let Some(at) = body[from..].find("](") {
+        let (close, target) = (from + at, &body[from + at + 2..]);
+        if body[..close].rfind('[').is_some_and(|o| o + 1 < close && !body[o + 1..close].contains(']')) {
             if let Some(end) = target.find(')').filter(|&e| e > 0 && !target[..e].contains(char::is_whitespace)) { add(&target[..end]); }
         }
         from = close + 2;
     }
-    for line in text.lines() {
+    for line in body.lines() {
         for (at, span) in line.split('`').enumerate() {
-            if at % 2 == 1 && span.contains('/')
-                && span.split('/').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)))
-                && span.rsplit_once('.').is_some_and(|(_, e)| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()))
-            { add(span); }
+            if at % 2 == 1 && looks_like_path(span) { add(span); }
         }
     }
     found.truncate(20);
@@ -102,7 +197,10 @@ fn links(text: &str) -> Vec<String> {
 pub fn prompt_of(file: &Path, text: &str) -> (String, bool) {
     let shown = forward(file);
     let Some(body) = section(text) else { return (format!("<!-- handoff: {shown} -->\n{text}"), false) };
-    let extra: Vec<String> = links(text).into_iter().filter(|l| !body.contains(l.as_str())).collect();
+    let extra: Vec<String> = links(text).into_iter().filter(|l| {
+        let base = strip_line_suffix(l);
+        !same_path(base, &shown) && !body.contains(l.as_str()) && !body.contains(base)
+    }).collect();
     let mut parts = vec![body, format!("Full handoff: {shown}")];
     if !extra.is_empty() { parts.push(format!("Referenced files:\n{}", extra.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"))); }
     (format!("<!-- handoff: {shown} -->\n{}", parts.join("\n\n")), true)
@@ -116,7 +214,10 @@ pub fn list(project: &Path) -> Vec<Doc> {
         if !low.ends_with(".md") || low == "readme.md" || !meta.is_file() { return None; }
         let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         let text = if meta.len() <= 1 << 20 { fs::read_to_string(e.path()).unwrap_or_default() } else { String::new() };
-        Some(Doc { day: dated(&name).map_or_else(|| format_utc_day(modified as i64), str::to_owned), title: title_of(&text, &name), section: section(&text).is_some(), file: e.path(), name, modified })
+        let fm = strip_frontmatter(&text).0;
+        let status = fm.and_then(|y| frontmatter_field(y, "status"));
+        let schema = fm.and_then(|y| frontmatter_field(y, "schema"));
+        Some(Doc { day: dated(&name).map_or_else(|| format_utc_day(modified as i64), str::to_owned), title: title_of(&text, &name), section: section(&text).is_some(), status, schema, file: e.path(), name, modified })
     }).collect();
     docs.sort_by(|a, b| b.day.cmp(&a.day).then(b.modified.cmp(&a.modified)).then(a.name.cmp(&b.name)));
     docs
@@ -167,7 +268,7 @@ pub fn rows(db: &mut Board) -> Result<Vec<Value>> {
     Ok(list(&project).into_iter().map(|doc| {
         let started = tasks.iter().rev().find(|t| of_prompt(&t.prompt).is_some_and(|s| is_doc(&project, &s, &doc.file)));
         let by = writers.iter().rev().find(|(_, s)| is_doc(&project, s, &doc.file)).map(|(id, _)| *id);
-        json!({ "name": doc.name, "path": forward(&doc.file), "day": doc.day, "title": doc.title, "section": doc.section, "task": started.map(|t| t.id), "state": started.map(|t| t.state.clone()), "by": by })
+        json!({ "name": doc.name, "path": forward(&doc.file), "day": doc.day, "title": doc.title, "section": doc.section, "status": doc.status, "schema": doc.schema, "task": started.map(|t| t.id), "state": started.map(|t| t.state.clone()), "by": by })
     }).collect())
 }
 
@@ -196,7 +297,7 @@ pub fn request(db: &Board) -> Result<String> {
     };
     Ok([
         REQUEST.to_owned(),
-        format!("Follow the guide at {}: its sections, word budgets and template. Check each State claim against a tool result from this session; put the rest under done but unverified.", forward(&guide)),
+        format!("Follow the guide at {}: its sections, word budgets and template. Include the YAML frontmatter and a self-contained ## Handoff prompt section (mission, baseline, preflight re-check commands, hard boundaries, ordered steps with done-when gates, and at most 5 Read First pointers). Check each State claim against a tool result from this session; put anything unconfirmed under Unverified and list any dirty or in-flight files explicitly.", forward(&guide)),
         format!("Save it as {}/{}-<short-kebab-name>.md: that folder is in the project folder, not your own worktree, and the board lists it.", forward(&folder), db.clock("%Y-%m-%d")?),
         "Do not start the work it describes. Reply with the doc's path.".to_owned(),
     ].join(" "))
@@ -353,13 +454,38 @@ pub fn continuation(db: &mut Board, id: u32, doc: Option<&Doc>, switched: bool) 
     if switched && doc.is_none() { if let Some(s) = progress_summary(db, &task, &more)? { blocks.push(s); } }
     let footer = format!("{} {CARRY_ON}", if switched { "This task switched to another account or provider and continues here in a fresh session." } else { "This task continues here in a fresh session." });
     let written = match doc { Some(d) => fs::read_to_string(&d.file).with_context(|| format!("Cannot read {}", d.file.display()))?, None => String::new() };
-    let body = if !written.trim().is_empty() { format!("Written handoff:\n{}", portable(&written)) }
-        else if !reply.trim().is_empty() { format!("Latest assistant reply:\n{}", portable(&reply)) }
-        else { "No written handoff or previous reply available.".to_owned() };
     let before = blocks.join("\n\n");
     let used = before.chars().count() + footer.chars().count() + 4;
     ensure!(CAP >= used + 100, "There is too little room left for the handoff itself. Shorten the task's prompt");
-    Ok([before, excerpt(&body, CAP - used), footer].join("\n\n"))
+    let room = CAP - used;
+    let body = if !written.trim().is_empty() {
+        let full = format!("Written handoff:\n{}", portable(&written));
+        if full.chars().count() <= room {
+            full
+        } else if let (Some(d), Some(distilled)) = (doc, section(&written)) {
+            let shown = forward(&d.file);
+            let body_text = portable(&distilled);
+            let extra: Vec<String> = links(&written).into_iter().filter(|l| {
+                let base = strip_line_suffix(l);
+                !same_path(base, &shown) && !body_text.contains(l.as_str()) && !body_text.contains(base)
+            }).collect();
+            let mut parts = vec![
+                format!("Written handoff (Handoff prompt section; full doc exceeded continuation budget — read Full handoff below for detailed State/History):\n{body_text}"),
+                format!("Full handoff: {shown}"),
+            ];
+            if !extra.is_empty() {
+                parts.push(format!("Referenced files:\n{}", extra.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")));
+            }
+            parts.join("\n\n")
+        } else {
+            full
+        }
+    } else if !reply.trim().is_empty() {
+        format!("Latest assistant reply:\n{}", portable(&reply))
+    } else {
+        "No written handoff or previous reply available.".to_owned()
+    };
+    Ok([before, excerpt(&body, room), footer].join("\n\n"))
 }
 
 #[cfg(test)]
@@ -443,6 +569,8 @@ mod tests {
             modified: 0,
             title: "Test".to_owned(),
             section: false,
+            status: None,
+            schema: None,
         };
         let out = continuation(&mut db, id, Some(&doc), true).unwrap();
         assert!(!out.contains(PROGRESS), "progress summary should not appear when doc exists:\n{out}");
@@ -533,5 +661,58 @@ mod tests {
         let out = continuation(&mut db, id, None, true).unwrap();
         assert!(!out.contains(PROGRESS), "empty progress should omit summary:\n{out}");
         assert!(out.contains("No written handoff or previous reply available."));
+    }
+
+    #[test]
+    fn v2_frontmatter_nested_fences_and_absolute_links() {
+        let text = "\u{feff}---\n# YAML comment must not become H1\nschema: entomatica-handoff/v2\nstatus: partial # active\n---\n\n# Handoff: Auth refactor\n\n## Handoff prompt\n\n### Preflight Re-Check\n```bash\ngit status --short\n```\n\n### Execution Plan\n1. Update `C:/Users/me/repo/src/auth.rs:10-40`.\n\n```bash\ncargo test auth\n```\n\n## Reference Pointers\n- `C:/Users/me/Dev Stuff/Entomatica/src/handoff.rs:55`\n- `/home/me/repo/src/lib.rs:12`\n- `docs/spec.md`\n- Run `git status --short` and `cargo test --lib` (not paths).\n- Self: `C:/Users/me/repo/docs/handoffs/2026-12-26-auth.md`\n";
+        assert_eq!(title_of(text, "fallback.md"), "Handoff: Auth refactor");
+        let fm = strip_frontmatter(text).0.expect("frontmatter");
+        assert_eq!(frontmatter_field(fm, "schema").as_deref(), Some("entomatica-handoff/v2"));
+        assert_eq!(frontmatter_field(fm, "status").as_deref(), Some("partial"));
+        let file = Path::new("C:/Users/me/repo/docs/handoffs/2026-12-26-auth.md");
+        let (prompt, has_section) = prompt_of(file, text);
+        assert!(has_section);
+        // Inner code fences must remain intact (not stripped as an outer wrapper).
+        assert!(prompt.contains("```bash\ngit status --short\n```"), "{prompt}");
+        assert!(prompt.contains("```bash\ncargo test auth\n```"), "{prompt}");
+        // Unmentioned absolute and relative paths are extracted; self and already-mentioned paths are excluded.
+        assert!(prompt.contains("- C:/Users/me/Dev Stuff/Entomatica/src/handoff.rs:55"), "{prompt}");
+        assert!(prompt.contains("- /home/me/repo/src/lib.rs:12"), "{prompt}");
+        assert!(prompt.contains("- docs/spec.md"), "{prompt}");
+        assert!(!prompt.contains("- C:/Users/me/repo/src/auth.rs"), "{prompt}");
+        assert!(!prompt.contains("- C:/Users/me/repo/docs/handoffs/2026-12-26-auth.md"), "{prompt}");
+        assert!(!prompt.contains("- git status"), "{prompt}");
+        assert!(!prompt.contains("- cargo test"), "{prompt}");
+    }
+
+    #[test]
+    fn continuation_prefers_handoff_prompt_when_full_doc_overflows() {
+        let (_tmp, mut db) = board();
+        let id = seed_task(&mut db, "Build feature");
+        let doc_path = dir(&db.project).join("2026-12-26-big.md");
+        fs::create_dir_all(doc_path.parent().unwrap()).unwrap();
+        let huge_state = format!("## State\n{}\n", "Old verified history item. ".repeat(900));
+        let doc_text = format!(
+            "---\nschema: entomatica-handoff/v2\nstatus: partial\n---\n\n# Handoff: Big task\n\n## Handoff prompt\n\n### Hard Boundaries (Do Not)\n- Never touch production DB.\n\n### Execution Plan\n1. Finish `src/core.rs`. Done when `cargo test` passes.\n\n{huge_state}\n## Reference Pointers\n- `docs/architecture.md`\n"
+        );
+        fs::write(&doc_path, &doc_text).unwrap();
+        let doc = Doc {
+            name: "2026-12-26-big.md".to_owned(),
+            file: doc_path,
+            day: "2026-12-26".to_owned(),
+            modified: 0,
+            title: "Handoff: Big task".to_owned(),
+            section: true,
+            status: Some("partial".to_owned()),
+            schema: Some("entomatica-handoff/v2".to_owned()),
+        };
+        let out = continuation(&mut db, id, Some(&doc), false).unwrap();
+        assert!(out.chars().count() <= CAP);
+        assert!(out.contains("Never touch production DB."), "{out}");
+        assert!(out.contains("Finish `src/core.rs`."), "{out}");
+        assert!(out.contains("Full handoff:"), "{out}");
+        assert!(out.contains("- docs/architecture.md"), "{out}");
+        assert!(!out.contains("Old verified history item."), "overflow should distill to Handoff prompt instead of middle-chopping:\n{out}");
     }
 }
