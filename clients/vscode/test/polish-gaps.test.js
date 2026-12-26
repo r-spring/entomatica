@@ -219,6 +219,9 @@ test('Add task starts immediately by default and light-orange Queue task queues 
     accountBox: { value: '' },
     worktreeBox: { checked: true },
     ultracodeSet: () => 'on',
+    goalBox: { hidden: true, checked: false },
+    swarmBox: { hidden: true, checked: false },
+    agyOrchPicker: { value: () => '' },
     afterBox: { value: '' },
     checksBox: { value: '' },
     deliverBox: { value: '0' },
@@ -237,10 +240,6 @@ test('Add task starts immediately by default and light-orange Queue task queues 
     rememberDraft: () => {},
     announce: (msg) => announced.push(msg),
     closeComposer: () => {},
-    // Goal, Swarm and the Orchestrator’s efforts, as the form has them for an agent that takes none.
-    goalBox: { hidden: true, checked: false },
-    swarmBox: { hidden: true, checked: false },
-    agyOrchPicker: { value: () => undefined },
   });
   const submitTask = vm.runInContext(`${fnMatch[0]}\nsubmitTask;`, ctx, { filename: 'submit-task.js' });
 
