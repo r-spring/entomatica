@@ -185,12 +185,21 @@ const pruneWorktreeOnFinish = () => boardPref("prune-worktree-on-finish", true) 
 // click pushes nothing, or it asks each time.
 const FINISH_PUSH = [["push", "Finish pushes"], ["local", "Finish pushes nothing"], ["ask", "Finish asks whether to push"]];
 const finishPush = () => { const kept = boardPref("finish-push", "push"); return FINISH_PUSH.some(([value]) => value === kept) ? kept : "push"; };
+const FINISH_CONFLICTS = [
+  ["resolve", "Resolve in task’s session, then finish"],
+  ["ask", "Ask before resolving"],
+  ["stop", "Stop Finish on conflict"],
+];
+const finishConflicts = () => { const kept = boardPref("finish-conflicts", "resolve"); return FINISH_CONFLICTS.some(([value]) => value === kept) ? kept : "resolve"; };
 function finishControls() {
   const push = choose("Finish in Review and Needs you", FINISH_PUSH, "What Finish does about the remote for a card in Review or Needs you. On any other card it always asks.");
   push.value = finishPush();
   push.onchange = () => { saveBoardPref("finish-push", push.value); render(); };
+  const conflicts = choose("When Finish hits a merge conflict", FINISH_CONFLICTS, "What Finish does when a worktree branch conflicts with main (or origin/main when pushing).");
+  conflicts.value = finishConflicts();
+  conflicts.onchange = () => { saveBoardPref("finish-conflicts", conflicts.value); render(); };
   const box = el("input", { type: "checkbox", checked: pruneWorktreeOnFinish(), onchange: () => saveBoardPref("prune-worktree-on-finish", box.checked) });
-  return [el("h3", { textContent: "Finish" }), el("div", { className: "form" }, field("Finish in Review and Needs you", push)),
+  return [el("h3", { textContent: "Finish" }), el("div", { className: "form" }, field("Finish in Review and Needs you", push), field("When Finish hits a merge conflict", conflicts)),
     el("label", { title: "When Finish succeeds, stop leftover helper processes, delete the task’s worktree and branch, and prune stale git worktree entries." }, box, " Delete and prune worktrees when finished"),
     el("p", { className: "muted", textContent: "On by default. After Finish commits, merges, and pushes cleanly, it ends leftover helper processes, deletes the task’s worktree and branch, and runs git worktree prune. Turn off to keep finished worktrees on disk." })];
 }

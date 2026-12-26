@@ -1007,7 +1007,7 @@ pub fn changes(db: &mut Board, id: u32) -> Result<Value> {
 
 // The branch on a remote that the project's branch follows: the remote, and the branch's full
 // name there.
-fn follows(project: &Path, onto: &str) -> Result<(String, String)> {
+pub(crate) fn follows(project: &Path, onto: &str) -> Result<(String, String)> {
     let remote = ask(project, &["config", "--get", &format!("branch.{onto}.remote")])
         .filter(|remote| !remote.is_empty() && remote != ".")
         .with_context(|| {
@@ -1020,7 +1020,7 @@ fn follows(project: &Path, onto: &str) -> Result<(String, String)> {
 }
 
 // Fetch that branch into the task's folder and return the commit it is at.
-fn fetch(worktree: &Path, remote: &str, theirs: &str, name: &str) -> Result<String> {
+pub(crate) fn fetch(worktree: &Path, remote: &str, theirs: &str, name: &str) -> Result<String> {
     let args: Vec<&str> = if verbose_on() {
         vec!["fetch", "--", remote, theirs]
     } else {
@@ -1254,6 +1254,41 @@ fn unstage(worktree: &Path, paths: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// True if `path` in `worktree` is a regular text file containing raw Git conflict markers.
+pub(crate) fn has_conflict_markers(worktree: &Path, rel: &str) -> bool {
+    let full = worktree.join(rel);
+    let Ok(bytes) = fs::read(&full) else {
+        return false;
+    };
+    if bytes.len() > 8 * 1024 * 1024 || bytes.contains(&0) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut saw_start = false;
+    let mut saw_sep = false;
+    for line in text.lines() {
+        if line.starts_with("<<<<<<< ") || line == "<<<<<<<" {
+            saw_start = true;
+        } else if saw_start && line == "=======" {
+            saw_sep = true;
+        } else if saw_start && saw_sep && (line.starts_with(">>>>>>> ") || line == ">>>>>>>") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Remove any saved finish-recovery refs for task `id` once Finish succeeds.
+pub(crate) fn cleanup_recovery_refs(project: &Path, id: u32) {
+    let prefix = format!("refs/entomatica/finish-recovery/{id}");
+    let Some(list) = ask(project, &["for-each-ref", "--format=%(refname)", &prefix]) else {
+        return;
+    };
+    for refname in list.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let _ = git(project).args(["update-ref", "-d", refname]).output();
+    }
+}
+
 /// Commit what is loose in the task's folder on the task's branch. A file that still holds a
 /// conflict stops it. A new file that looks like a secret stops Finish, and a delivery leaves it
 /// uncommitted and names it, or stops with nothing committed when it cannot; a new file somebody
@@ -1266,13 +1301,17 @@ pub(crate) fn commit_loose(
     message: impl FnOnce(&[String]) -> String,
 ) -> Result<Committed> {
     let shown = plain(worktree);
+    let non_merge_midway = ["REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
+        .iter()
+        .any(|name| ask(worktree, &["rev-parse", "-q", "--verify", name]).is_some());
+    let merging = ask(worktree, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_some();
     ensure!(
-        !midway(worktree),
+        !non_merge_midway && (!merging || how == Bringing::Finish),
         "A merge is under way in the task's folder, {}. Finish or abort it there first",
         shown.display()
     );
     let changed = loose(worktree)?;
-    if changed.is_empty() {
+    if changed.is_empty() && !merging {
         return Ok(Committed::default());
     }
     let unmerged: Vec<&str> = changed
@@ -1286,6 +1325,19 @@ pub(crate) fn commit_loose(
         shown.display(),
         unmerged.join(", ")
     );
+    if merging {
+        let marked: Vec<&str> = changed
+            .iter()
+            .filter(|(state, path)| !state.contains('D') && has_conflict_markers(worktree, path))
+            .map(|(_, path)| path.as_str())
+            .collect();
+        ensure!(
+            marked.is_empty(),
+            "These files in {} still contain conflict markers: {}",
+            shown.display(),
+            marked.join(", ")
+        );
+    }
     if how == Bringing::Finish {
         let secrets: Vec<&str> = changed
             .iter()
@@ -1339,7 +1391,7 @@ pub(crate) fn commit_loose(
             .filter(|path| !path.is_empty())
             .map(str::to_owned)
             .collect();
-        if files.is_empty() {
+        if files.is_empty() && !merging {
             ensure!(
                 how == Bringing::Delivery,
                 "Nothing could be committed: what changed in {} is inside a folder git treats as a project of its own",
@@ -1347,13 +1399,22 @@ pub(crate) fn commit_loose(
             );
             return Ok(Committed { files, skipped });
         }
-        let text = message(&files);
-        let commit_args: Vec<&str> = if verbose_on() {
-            vec!["commit", "-m", text.trim()]
+        let committed = if merging {
+            let args: Vec<&str> = if verbose_on() {
+                vec!["commit", "--no-edit"]
+            } else {
+                vec!["commit", "-q", "--no-edit"]
+            };
+            git_out(worktree, &args)?
         } else {
-            vec!["commit", "-q", "-m", text.trim()]
+            let text = message(&files);
+            let commit_args: Vec<&str> = if verbose_on() {
+                vec!["commit", "-m", text.trim()]
+            } else {
+                vec!["commit", "-q", "-m", text.trim()]
+            };
+            git_out(worktree, &commit_args)?
         };
-        let committed = git_out(worktree, &commit_args)?;
         match how {
             Bringing::Finish => ensure!(
                 committed.status.success(),
@@ -2113,6 +2174,7 @@ fn steps(
     }
 
     *stage = "marking the task done";
+    cleanup_recovery_refs(&project, id);
     db.change(id, "finish")?;
     db.record(id, "finish", &format!("{branch} into {onto} at {head}{to}"))?;
     let cleanup_note = if cleanup_worktree {

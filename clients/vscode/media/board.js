@@ -183,7 +183,7 @@ window.addEventListener("message", (event) => {
         if (typeof disposeCardTerminals === "function") disposeCardTerminals();
         BoardAgents.reset();
         if (typeof BoardPr === "object") BoardPr?.reset?.();
-        state = { ...state, tasks: [], live: [], screens: {}, details: {}, changes: {}, usage: null, limits: null, usageBusy: false, daily: null, dailyError: "", delegationLogs: {}, finishLogs: {}, finishing: {}, chat: [] };
+        state = { ...state, tasks: [], live: [], screens: {}, details: {}, changes: {}, usage: null, limits: null, usageBusy: false, daily: null, dailyError: "", delegationLogs: {}, finishLogs: {}, finishing: {}, pendingFinishes: {}, chat: [] };
       }
       break;
     case "board": takeBoard(m.board); state = { ...state, trusted: m.trusted !== false, error: "" }; break;
@@ -235,6 +235,7 @@ window.addEventListener("message", (event) => {
     case "ended": if (!Number.isInteger(m.id)) return; changesAsked.delete(String(m.id)); changesRevs.set(String(m.id), (changesRevs.get(String(m.id)) || 0) + 1); break;
     case "finishLog": if (!Number.isInteger(m.id)) return; state = { ...state, finishLogs: { ...(state.finishLogs || {}), [String(m.id)]: m.log || null } }; break;
     case "finishing": state = { ...state, finishing: m.active && typeof m.active === "object" && !Array.isArray(m.active) ? m.active : {} }; break;
+    case "pendingFinishes": state = { ...state, pendingFinishes: m.active && typeof m.active === "object" && !Array.isArray(m.active) ? m.active : {} }; break;
     case "conflicts": state = { ...state, conflicts: m.conflicts && typeof m.conflicts === "object" ? m.conflicts : null }; break;
     // Carry on…, asked for from a message of the editor: the one about a usage limit, or about a
     // Finish that stopped. And where the command would move a task at a limit, for the open form.

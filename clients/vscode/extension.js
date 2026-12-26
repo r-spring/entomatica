@@ -319,10 +319,16 @@ const DELEGATING = '0.17.0';
 // chosen settings and the exact verbose error log as its one-attempt prompt.
 const FINISH_VERBOSE = '0.26.0';
 const CONFLICT_RADAR = '0.30.1';
+const FINISH_AUTO_RESOLVE_CLI = '0.30.2';
 const FINISH_STOP_WAIT = 30000;
+const FINISH_AUTO_RESOLVE_MAX = 2;
+const PENDING_FINISH_TTL = 20 * 60 * 1000;
 // What Finish does about the remote for a task in Review (ui.finish-push): it pushes, it pushes
 // nothing, or it asks each time.
 const FINISH_PUSH = ['push', 'local', 'ask'];
+// What Finish does when a worktree branch conflicts with main/origin (ui.finish-conflicts):
+// resolve in the task's own visible session and auto-finish, ask first, or stop with an error.
+const FINISH_CONFLICTS = ['resolve', 'ask', 'stop'];
 // The most uncommitted files `changes` lists for a task.
 const MOST_LOOSE = 500;
 const FINISH_LOG_TAIL = 6000;
@@ -1246,6 +1252,7 @@ class Client {
     this.finishLogs = new Map();
     this.finishingIds = new Set();
     this.finishing = new Map();
+    this.pendingFinishes = new Map();
     this.finishQueue = Promise.resolve();
     this.conflicts = null;
     this.conflictsBusy = false;
@@ -1679,6 +1686,7 @@ class Client {
     for (const detail of this.details.values()) webview.postMessage(detail);
     for (const [id, agents] of this.agents) webview.postMessage({ type: 'agents', id, reset: true, agents: [...agents.values()], gone: [] });
     if (this.finishing.size) webview.postMessage({ type: 'finishing', active: Object.fromEntries(this.finishing) });
+    if (this.pendingFinishes.size) webview.postMessage({ type: 'pendingFinishes', active: this.pendingFinishesSnapshot() });
     for (const [id, log] of this.finishLogs.entries()) webview.postMessage({ type: 'finishLog', id, log });
     if (this.conflicts) webview.postMessage({ type: 'conflicts', conflicts: this.conflicts });
   }
@@ -1822,6 +1830,8 @@ class Client {
         this.scheduleConflicts();
         // A task waiting to move on from a usage limit carries on once its session has ended.
         if (this.pendingMoves.size) this.movePending();
+        // A task resolving merge conflicts for Finish automatically completes Finish once committed.
+        if (this.pendingFinishes.size) this.checkPendingFinishes();
         // With 0.16.0: a task the person scheduled is started once its time has come.
         this.scheduledStarts();
         this.codexByItself();
@@ -3114,6 +3124,14 @@ class Client {
     return FINISH_PUSH.includes(kept) ? kept : 'push';
   }
 
+  finishConflicts() {
+    let kept = this.prefs['ui.finish-conflicts'];
+    try {
+      kept = JSON.parse(kept);
+    } catch {}
+    return FINISH_CONFLICTS.includes(kept) ? kept : 'resolve';
+  }
+
   keepsWorktrees() {
     return /^\s*(false|0|off)\s*$/i.test(String(this.prefs['ui.prune-worktree-on-finish']));
   }
@@ -3181,6 +3199,301 @@ class Client {
     if (stage) this.finishing.set(key, stage);
     else this.finishing.delete(key);
     this.post({ type: 'finishing', active: Object.fromEntries(this.finishing) });
+  }
+
+  pendingFinishesSnapshot() {
+    const out = {};
+    for (const [id, item] of this.pendingFinishes.entries()) {
+      out[String(id)] = {
+        onto: item.onto || 'main',
+        files: Array.isArray(item.files) ? item.files : [],
+        push: item.push !== false,
+        attempt: item.autoResolveAttempt || 0,
+      };
+    }
+    return out;
+  }
+
+  broadcastPendingFinishes() {
+    this.post({ type: 'pendingFinishes', active: this.pendingFinishesSnapshot() });
+  }
+
+  armPendingFinish(id, entry) {
+    this.disarmPendingFinish(id, false);
+    const timer = setTimeout(() => {
+      const cur = this.pendingFinishes.get(id);
+      if (cur !== item) return;
+      this.disarmPendingFinish(id, true);
+      const task = this.task(id);
+      vscode.window.showWarningMessage(
+        `Entomatica: auto-finish timed out for #${id}${task ? ' ' + short(task.title) : ''}. Press Finish once conflicts are resolved.`,
+      );
+    }, PENDING_FINISH_TTL);
+    if (timer.unref) timer.unref();
+    const item = { ...entry, id, timer, startedAt: Date.now(), checking: false };
+    this.pendingFinishes.set(id, item);
+    this.broadcastPendingFinishes();
+  }
+
+  disarmPendingFinish(id, broadcast = true) {
+    const cur = this.pendingFinishes.get(id);
+    if (!cur) return false;
+    if (cur.timer) clearTimeout(cur.timer);
+    this.pendingFinishes.delete(id);
+    if (broadcast) this.broadcastPendingFinishes();
+    return true;
+  }
+
+  cancelPendingFinish(id) {
+    if (!this.disarmPendingFinish(id, true)) return;
+    const task = this.task(id);
+    vscode.window.showInformationMessage(
+      `Entomatica: cancelled auto-finish for #${id}${task ? ' ' + short(task.title) : ''}. Press Finish manually when ready.`,
+    );
+  }
+
+  isConflictFinishError(errText, stage = '') {
+    const hay = `${stage}\n${errText || ''}`.toLowerCase();
+    return (
+      hay.includes('changed the same places')
+      || hay.includes('merge conflict')
+      || hay.includes('still hold a conflict')
+      || hay.includes('still contain conflict markers')
+      || (hay.includes('conflict') && (hay.includes('merging') || hay.includes('auto-merging')))
+    );
+  }
+
+  canDeliverToTask(task) {
+    if (!task || task.state === 'done') return false;
+    return Boolean(saysOpen(task) || task.session || this.terminals.has(task.id));
+  }
+
+  buildConflictResolvePrompt(task, prep, autoFinish = true) {
+    const target = String((prep && (prep.target || prep.onto)) || 'main').replace(/[\r\n\t]+/g, ' ').trim();
+    const files = Array.isArray(prep && prep.files) ? prep.files : [];
+    const shownFiles = files.slice(0, 10).join(', ') + (files.length > 10 ? ` (+${files.length - 10} more)` : '');
+    const ours = Array.isArray(prep && prep.ours_commits) ? prep.ours_commits.slice(0, 4).join('; ') : '';
+    const theirs = Array.isArray(prep && prep.theirs_commits) ? prep.theirs_commits.slice(0, 4).join('; ') : '';
+    const parts = [
+      `Merge conflicts with ${target} are already marked in your worktree (${shownFiles || 'see git status'}).`,
+      ours ? `Your branch commits on these files: ${ours}.` : '',
+      theirs ? `${target} commits on these files: ${theirs}.` : '',
+      `Resolve every conflict marker keeping both changes intact, verify zero conflict markers remain, run focused checks, and commit the merge with \`git add\` and \`git commit --no-edit\`.`,
+      `Do not push, do not merge into ${target}, and do not switch branches.`,
+      autoFinish ? 'End your turn once committed — Entomatica will automatically finish this card.' : 'End your turn once committed so the user can finish this card.',
+    ].filter(Boolean);
+    return parts.join(' ').replace(/[\r\n]+/g, ' ').trim();
+  }
+
+  async deliverMessageToTask(id, message) {
+    const task = this.task(id);
+    if (!task) return false;
+    if (task.state === 'running' && task.attention === 'idle') {
+      await this.goOn(task, true, message);
+      return true;
+    }
+    if (task.state === 'running' && this.terminals.has(id)) {
+      await this.showTask(id);
+      return this.sayTo(task, message);
+    }
+    if (['review', 'failed', 'done'].includes(task.state)) {
+      if (saysOpen(task)) {
+        await this.resumeTask(id, { message });
+        return true;
+      }
+      // Terminal-only provider without open-prompt hooks (e.g. Grok/Codex terminal):
+      // leave the prompt as a message, resume the session, and type it once the terminal spawns.
+      await this.withFile('message', message, (file) => this.runQuiet(['send', String(id), '--text-file', file]));
+      await this.resumeTask(id, { message });
+      const opened = await this.until(() => this.gone || this.terminals.has(id), 15000);
+      if (opened && !this.gone) {
+        await new Promise((r) => setTimeout(r, 2500));
+        const live = this.task(id);
+        if (live && live.state === 'running' && this.terminals.has(id) && !this.finishingIds.has(id)) {
+          await this.sayTo(live, message);
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
+  async handleFinishConflict(id, task, opts = {}) {
+    const push = opts.push !== false;
+    const verdict = opts.verdict;
+    const autoResolveAttempt = Number(opts.autoResolveAttempt) || 0;
+    const log = typeof opts.log === 'function' ? opts.log : () => {};
+    const mode = opts.forceResolve ? 'resolve' : this.finishConflicts();
+    if (mode === 'stop') return 'stop';
+    if (!task || !task.isolated || !this.canDeliverToTask(task)) return 'stop';
+
+    if (mode === 'ask') {
+      const files = Array.isArray(opts.files) ? opts.files : [];
+      const shown = files.length ? ` (${files.slice(0, 5).join(', ')}${files.length > 5 ? ', \u2026' : ''})` : '';
+      const resolveBtn = 'Resolve & auto-finish';
+      const stopBtn = 'Stop Finish';
+      const answer = await vscode.window.showWarningMessage(
+        `Finish of #${id} ${short(task.title)} hit merge conflicts${shown}. Resolve them in this task\u2019s session and auto-finish?`,
+        { modal: true },
+        resolveBtn,
+        stopBtn,
+      );
+      if (answer !== resolveBtn) return 'stop';
+    }
+
+    // If a session is actively mid-turn (not idle), stop it before touching the worktree.
+    const liveNow = this.task(id) || task;
+    if (liveNow.state === 'starting' || (liveNow.state === 'running' && liveNow.attention !== 'idle')) {
+      this.setFinishing(id, 'Stopping active turn before preparing conflicts\u2026');
+      await this.runQuiet(['stop', String(id)]);
+      await this.changed();
+      const settled = await this.until(() => {
+        const cur = this.task(id);
+        return !cur || !IN_SESSION.includes(cur.state) || (cur.state === 'running' && cur.attention === 'idle');
+      }, FINISH_STOP_WAIT);
+      if (!settled) {
+        log('could not settle active turn before prepare-resolve');
+        return 'stop';
+      }
+    }
+
+    this.setFinishing(id, 'Preparing merge conflicts\u2026');
+    const prepArgs = ['prepare-resolve', String(id)];
+    if (push && atLeast(this.command, FINISH_AUTO_RESOLVE_CLI)) prepArgs.push('--push');
+    prepArgs.push('--json');
+    const prep = await this.readObject(prepArgs, true);
+    if (!prep || typeof prep !== 'object') {
+      log('prepare-resolve returned no structured answer; falling back to Finish');
+      return 'stop';
+    }
+    if (prep.status === 'clean' || prep.status === 'up_to_date') {
+      log(`prepare-resolve reported ${prep.status}; continuing Finish directly`);
+      await this.refreshConflicts();
+      return 'clean';
+    }
+    if (prep.status !== 'conflicts' || !Array.isArray(prep.files) || !prep.files.length) {
+      log(`prepare-resolve returned status=${prep.status || 'unknown'}; stopping`);
+      return 'stop';
+    }
+
+    const latestTask = this.task(id) || liveNow;
+    const prompt = this.buildConflictResolvePrompt(latestTask, prep, true);
+    log(`prepared conflicts in ${prep.files.join(', ')} against ${prep.target || prep.onto || 'main'}; sending to task session and arming auto-finish`);
+    this.armPendingFinish(id, {
+      push,
+      verdict,
+      autoResolveAttempt,
+      taskTip: String(prep.task_tip || ''),
+      baseTip: String(prep.base_tip || ''),
+      onto: String(prep.target || prep.onto || 'main'),
+      files: prep.files,
+      attemptBefore: latestTask.attempt || 0,
+      sawWorking: false,
+    });
+    const sent = await this.deliverMessageToTask(id, prompt);
+    if (!sent) {
+      this.disarmPendingFinish(id, true);
+      log('could not deliver conflict resolution prompt to task session');
+      return 'stop';
+    }
+    vscode.window.showInformationMessage(
+      `Entomatica: #${id} ${short(latestTask.title)} is resolving conflicts in ${prep.files.slice(0, 3).join(', ')}${prep.files.length > 3 ? ` (+${prep.files.length - 3})` : ''} and will finish automatically once committed.`,
+    );
+    return 'armed';
+  }
+
+  checkPendingFinishes() {
+    for (const [id, pending] of [...this.pendingFinishes.entries()]) {
+      if (pending.checking || this.finishingIds.has(id)) continue;
+      const task = this.task(id);
+      if (!task || task.state === 'done') {
+        this.disarmPendingFinish(id, true);
+        continue;
+      }
+      if (task.stopped) {
+        this.disarmPendingFinish(id, true);
+        continue;
+      }
+      if (task.attention === 'asked') {
+        this.disarmPendingFinish(id, true);
+        vscode.window.showWarningMessage(
+          `Entomatica: auto-finish paused for #${id} ${short(task.title)} because it asked a question. Answer it, then press Finish.`,
+        );
+        continue;
+      }
+      if (task.flag === 'limited' || task.state === 'failed' || task.state === 'interrupted') {
+        this.disarmPendingFinish(id, true);
+        vscode.window.showWarningMessage(
+          `Entomatica: auto-finish paused for #${id} ${short(task.title)} (${task.flag === 'limited' ? 'usage limit reached' : task.state}). Press Finish once ready.`,
+        );
+        continue;
+      }
+      if ((task.state === 'running' && task.attention !== 'idle') || (task.attempt || 0) > (pending.attemptBefore || 0)) {
+        pending.sawWorking = true;
+      }
+      const turnDone = (task.state === 'running' && task.attention === 'idle') || task.state === 'review';
+      if (!turnDone) continue;
+      const elapsed = Date.now() - pending.startedAt;
+      if (!pending.sawWorking && elapsed < 3000) continue;
+
+      pending.checking = true;
+      this.verifyAndAutoFinish(id, pending).catch(() => {
+        if (this.pendingFinishes.get(id) === pending) pending.checking = false;
+      });
+    }
+  }
+
+  async verifyAndAutoFinish(id, pending) {
+    const task = this.task(id);
+    if (!task || this.pendingFinishes.get(id) !== pending) return;
+    const args = ['finish-check', String(id)];
+    if (pending.push) args.push('--push');
+    if (pending.taskTip) args.push('--expect-ancestor', pending.taskTip);
+    if (pending.baseTip) args.push('--expect-ancestor', pending.baseTip);
+    args.push('--json');
+
+    let check = null;
+    if (atLeast(this.command, FINISH_AUTO_RESOLVE_CLI)) {
+      check = await this.readObject(args, true);
+    }
+    if (this.pendingFinishes.get(id) !== pending) return;
+
+    // If the session hasn't even started working yet and HEAD hasn't moved, keep waiting quietly.
+    if (!pending.sawWorking && check && pending.taskTip && check.head === pending.taskTip) {
+      pending.checking = false;
+      return;
+    }
+
+    if (check) {
+      const unresolved = [];
+      if (check.midway) {
+        const list = Array.isArray(check.unmerged_files) && check.unmerged_files.length ? check.unmerged_files.join(', ') : 'merge still in progress';
+        unresolved.push(list);
+      }
+      if (Array.isArray(check.marker_files) && check.marker_files.length) {
+        unresolved.push(`conflict markers in ${check.marker_files.join(', ')}`);
+      }
+      if (Array.isArray(check.secret_files) && check.secret_files.length) {
+        unresolved.push(`secret-like files: ${check.secret_files.join(', ')}`);
+      }
+      if (check.ancestors_ok === false) {
+        unresolved.push('merge commit is missing task or base history');
+      }
+      if (unresolved.length) {
+        this.disarmPendingFinish(id, true);
+        vscode.window.showWarningMessage(
+          `Entomatica: auto-finish paused for #${id} ${short(task.title)} (${unresolved.join('; ')}). Resolve and press Finish.`,
+        );
+        return;
+      }
+    }
+
+    this.disarmPendingFinish(id, true);
+    await this.finishReview(id, {
+      push: pending.push,
+      verdict: pending.verdict,
+      autoResolveAttempt: (pending.autoResolveAttempt || 0) + 1,
+    });
   }
 
   isNoBranchFinishError(errText) {
@@ -3322,7 +3635,7 @@ class Client {
     out.show(true);
     const canMarkDone = Boolean(task && task.state !== 'done' && this.isNoBranchFinishError(errText));
     const canFinishLocal = Boolean(!canMarkDone && pushed && task && task.isolated && this.isRemoteFinishError(errText, stage));
-    const canResumeFix = Boolean(!canMarkDone && !canFinishLocal && task && task.state !== 'done' && saysOpen(task));
+    const canResumeFix = Boolean(!canMarkDone && !canFinishLocal && task && task.state !== 'done' && this.canDeliverToTask(task));
     const entry = { ok: false, at: Date.now() / 1000, stage, error: errText, text: fullLog, canFinishLocal, canMarkDone };
     this.finishLogs.set(id, entry);
     this.post({ type: 'finishLog', id, log: entry });
@@ -3360,6 +3673,7 @@ class Client {
   async finishReview(id, opts = {}) {
     const push = opts.push !== false;
     const verdict = opts.verdict === 'pass' || opts.verdict === 'miss' ? opts.verdict : undefined;
+    const autoResolveAttempt = Number(opts.autoResolveAttempt) || 0;
     const task = this.task(id);
     if (!task || !this.awake()) return;
     if (!this.newer()) return this.tooOld('Finish');
@@ -3370,6 +3684,7 @@ class Client {
     // A lost session's program may still be writing. Only the person can say it has stopped, so
     // Finish asks that first and goes on by itself on yes.
     if (task.state === 'interrupted' && !(await this.resolveTask(id))) return;
+    this.disarmPendingFinish(id, true);
     this.finishingIds.add(id);
     this.finishLogs.delete(id);
     this.post({ type: 'finishLog', id, log: null });
@@ -3387,7 +3702,46 @@ class Client {
       const fullLog = () => lines.join('\n');
       try {
         out.appendLine('');
-        log(`Starting Finish for #${id} ${liveTask.title} (state=${liveTask.state}, provider=${liveTask.provider || 'none'}, place=${liveTask.place}, isolated=${liveTask.isolated}, push=${push})`);
+        log(`Starting Finish for #${id} ${liveTask.title} (state=${liveTask.state}, provider=${liveTask.provider || 'none'}, place=${liveTask.place}, isolated=${liveTask.isolated}, push=${push}, autoResolveAttempt=${autoResolveAttempt})`);
+
+        // Zero-touch conflict precheck BEFORE stopping an idle session or closing its panel:
+        // if this worktree conflicts with main/origin, resolve inside its still-open visible
+        // session and auto-finish once committed, instead of killing the panel and failing.
+        if (
+          liveTask.isolated
+          && !opts.skipPrecheck
+          && autoResolveAttempt < FINISH_AUTO_RESOLVE_MAX
+          && this.finishConflicts() !== 'stop'
+          && atLeast(this.command, FINISH_AUTO_RESOLVE_CLI)
+        ) {
+          this.setFinishing(id, 'Checking for merge conflicts\u2026');
+          const chkArgs = ['finish-check', String(id)];
+          if (push) chkArgs.push('--push');
+          chkArgs.push('--json');
+          const pre = await this.readObject(chkArgs, true);
+          if (pre && typeof pre === 'object' && pre.has_branch) {
+            const clashFiles = [
+              ...(Array.isArray(pre.unmerged_files) ? pre.unmerged_files : []),
+              ...(Array.isArray(pre.conflicts_with_main) ? pre.conflicts_with_main : []),
+              ...(Array.isArray(pre.conflicts_with_remote) ? pre.conflicts_with_remote : []),
+            ];
+            if (clashFiles.length > 0) {
+              log(`precheck detected conflicts in ${clashFiles.join(', ')} before stopping session`);
+              const outcome = await this.handleFinishConflict(id, liveTask, {
+                push,
+                verdict,
+                autoResolveAttempt,
+                files: clashFiles,
+                onto: pre.remote_target || pre.onto || 'main',
+                log,
+              });
+              if (outcome === 'armed') {
+                return;
+              }
+            }
+          }
+        }
+
         const owner = this.owners.get(id);
         if (IN_SESSION.includes(liveTask.state) || (owner && !owner.gone)) {
           this.setFinishing(id, 'Stopping session\u2026');
@@ -3504,6 +3858,24 @@ class Client {
         await this.changed();
         if (!res.ok) {
           const errText = res.error || `Finish exited with code ${res.code}`;
+          if (
+            liveTask.isolated
+            && autoResolveAttempt < FINISH_AUTO_RESOLVE_MAX
+            && this.finishConflicts() !== 'stop'
+            && atLeast(this.command, CONFLICT_RADAR)
+            && this.isConflictFinishError(errText, 'merging')
+          ) {
+            log('Finish hit a merge conflict mid-flight; pivoting to conflict resolution + auto-finish');
+            const outcome = await this.handleFinishConflict(id, this.task(id) || liveTask, {
+              push,
+              verdict,
+              autoResolveAttempt: autoResolveAttempt + 1,
+              log,
+            });
+            if (outcome === 'armed') {
+              return;
+            }
+          }
           this.finishReviewFailed(id, liveTask, errText, fullLog(), 'finishing repository actions', push);
           return;
         }
@@ -3710,10 +4082,10 @@ class Client {
     if (task.state !== 'done' && saysOpen(task)) this.goOnOnceOpen(task, line).catch((error) => vscode.window.showErrorMessage(`Entomatica: nothing was sent to ${name}. ${reason(error)}`));
   }
 
-  // Resume a task's own conversation and ask it to fix what stopped its last Finish (e.g., merge
-  // conflicts or failing checks) without losing its conversation memory. For merge conflicts,
-  // runs `entomatica prepare-resolve ID --json` first so the engine commits loose work and leaves
-  // conflict markers in place (and skips starting a model altogether if the merge is already clean).
+  // Resume (or message an already-open idle) task conversation and ask it to fix what stopped its
+  // last Finish (e.g., merge conflicts or failing checks) without losing its conversation memory.
+  // For merge conflicts, runs `entomatica prepare-resolve ID [--push] --json` first so the engine
+  // commits loose work and leaves conflict markers in place (and finishes directly if already clean).
   // User-clicked only.
   async resumeFixFinish(id, opts = {}) {
     const task = this.task(id);
@@ -3731,35 +4103,57 @@ class Client {
       || errRaw.includes('conflict')
       || (radarRow && Array.isArray(radarRow.conflicts_with_main) && radarRow.conflicts_with_main.length > 0),
     );
+    const push = this.finishPush() !== 'local';
+    const autoFinish = opts.autoFinish !== false && this.finishConflicts() !== 'stop';
     if (isConflict && task.isolated && atLeast(this.command, CONFLICT_RADAR)) {
-      if (IN_SESSION.includes(task.state)) {
+      // Only stop if actively mid-turn (not idle); keep idle panels open so they don't restart.
+      if (task.state === 'starting' || (task.state === 'running' && task.attention !== 'idle')) {
         await this.runQuiet(['stop', String(id)]);
         await this.changed();
         const settled = await this.until(() => {
           const cur = this.task(id);
-          return !cur || !IN_SESSION.includes(cur.state);
+          return !cur || !IN_SESSION.includes(cur.state) || (cur.state === 'running' && cur.attention === 'idle');
         }, FINISH_STOP_WAIT);
         if (!settled) {
           vscode.window.showWarningMessage(`Entomatica: task #${id} is still stopping; wait a moment and click Resolve conflicts again.`);
           return;
         }
       }
-      const prep = await this.readObject(['prepare-resolve', String(id), '--json'], true);
+      const prepArgs = ['prepare-resolve', String(id)];
+      if (push && atLeast(this.command, FINISH_AUTO_RESOLVE_CLI)) prepArgs.push('--push');
+      prepArgs.push('--json');
+      const prep = await this.readObject(prepArgs, true);
       if (prep && (prep.status === 'clean' || prep.status === 'up_to_date')) {
         await this.refreshConflicts();
-        vscode.window.showInformationMessage(`Entomatica: merged ${prep.onto || 'main'} cleanly into #${id} — ready to Finish.`);
+        if (autoFinish && atLeast(this.command, FINISH_AUTO_RESOLVE_CLI)) {
+          await this.finishReview(id, { push, skipPrecheck: true });
+        } else {
+          vscode.window.showInformationMessage(`Entomatica: merged ${prep.target || prep.onto || 'main'} cleanly into #${id} — ready to Finish.`);
+        }
         return;
       }
       if (prep && prep.status === 'conflicts' && Array.isArray(prep.files) && prep.files.length) {
-        const shownFiles = prep.files.slice(0, 8).join(', ') + (prep.files.length > 8 ? ` (+${prep.files.length - 8} more)` : '');
-        const message = `Merge conflicts with ${prep.onto || 'main'} are already marked in: ${shownFiles}. Resolve every conflict marker keeping both changes intact, run focused checks, and commit on your branch. Do not push, merge into ${prep.onto || 'main'}, or switch branches.`;
-        await this.resumeTask(id, { message });
+        const message = this.buildConflictResolvePrompt(task, prep, autoFinish);
+        if (autoFinish) {
+          const latestTask = this.task(id) || task;
+          this.armPendingFinish(id, {
+            push,
+            autoResolveAttempt: 0,
+            taskTip: String(prep.task_tip || ''),
+            baseTip: String(prep.base_tip || ''),
+            onto: String(prep.target || prep.onto || 'main'),
+            files: prep.files,
+            attemptBefore: latestTask.attempt || 0,
+            sawWorking: false,
+          });
+        }
+        await this.deliverMessageToTask(id, message);
         return;
       }
     }
     const stagePart = stageRaw ? ` while ${stageRaw}` : '';
     const message = `Finish stopped${stagePart}. Read \`entomatica show ${id}\`, fix the cause (resolve any merge conflicts) and commit in your worktree. Do not push, merge into the project's branch, or switch branches.`;
-    await this.resumeTask(id, { message });
+    await this.deliverMessageToTask(id, message);
   }
 
   // Say "Resume." (or a user-clicked fix instruction) to a session whose turn is over, once it is
@@ -7477,6 +7871,8 @@ class Client {
         return id ? this.resumeFixFinish(id) : undefined;
       case 'resolveConflicts':
         return id ? this.resumeFixFinish(id, { prepareConflict: true }) : undefined;
+      case 'cancelPendingFinish':
+        return id ? this.cancelPendingFinish(id) : undefined;
       case 'showFinishOutput':
         return this.showFinishOutput();
       case 'prList':

@@ -1620,7 +1620,7 @@ fn pref_name(key: &str) -> Result<&str> {
 // Settings a session may not change for the person: what the board lets sessions do, whether their
 // Finish pushes and clears the task's folder away, which permissions New task starts on, whether a
 // task may start on a sign-in at its limit, where Codex runs, and how long records are kept.
-const POLICY_PREFS: [&str; 13] = [
+const POLICY_PREFS: [&str; 14] = [
     "ui.auto_delegate",
     "ui.auto_delegate_limits",
     "ui.strict_models",
@@ -1628,6 +1628,7 @@ const POLICY_PREFS: [&str; 13] = [
     "ui.repeat_stop_after",
     "ui.bypass_guard",
     "ui.finish-push",
+    "ui.finish-conflicts",
     "ui.prune-worktree-on-finish",
     "ui.new-task",
     "ui.carry-permission",
@@ -3381,25 +3382,41 @@ fn command() -> Result<u8> {
         }
         "prepare-resolve" => {
             user_only("prepares a task's worktree to resolve merge conflicts")?;
-            let o = Opts::parse(args, &[], &["json"])?;
-            let id = target(o.one("prepare-resolve ID [--json]")?)?;
-            let res = crate::conflicts::prepare_resolve(&mut db, id)?;
+            let o = Opts::parse(args, &[], &["push", "json"])?;
+            let id = target(o.one("prepare-resolve ID [--push] [--json]")?)?;
+            let res = crate::conflicts::prepare_resolve(&mut db, id, o.has("push"))?;
             if o.has("json") {
                 println!("{}", serde_json::to_string(&res)?);
             } else {
                 let status = res.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                let target_name = res["target"]
+                    .as_str()
+                    .or_else(|| res["onto"].as_str())
+                    .unwrap_or("main");
                 match status {
-                    "up_to_date" => println!("Task #{id} is already up to date with {}.", res["onto"].as_str().unwrap_or("main")),
-                    "clean" => println!("Merged {} cleanly into #{id}; ready for Finish.", res["onto"].as_str().unwrap_or("main")),
+                    "up_to_date" => println!("Task #{id} is already up to date with {target_name}."),
+                    "clean" => println!("Merged {target_name} cleanly into #{id}; ready for Finish."),
                     "conflicts" => {
                         let files: Vec<&str> = res["files"]
                             .as_array()
                             .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
                             .unwrap_or_default();
-                        println!("Prepared merge conflicts for #{id} in: {}", files.join(", "));
+                        println!("Prepared merge conflicts with {target_name} for #{id} in: {}", files.join(", "));
                     }
                     _ => println!("{res}"),
                 }
+            }
+        }
+        "finish-check" => {
+            let o = Opts::parse(args, &["expect-ancestor"], &["push", "json"])?;
+            let id = target(o.one("finish-check ID [--push] [--expect-ancestor SHA]... [--json]")?)?;
+            let expect = o.all("expect-ancestor");
+            let res = crate::conflicts::finish_check(&mut db, id, o.has("push"), &expect)?;
+            if o.has("json") {
+                println!("{}", serde_json::to_string(&res)?);
+            } else {
+                let ready = res["ready_to_finish"].as_bool().unwrap_or(false);
+                println!("Task #{id}: {}", if ready { "ready to finish" } else { "needs attention before finish" });
             }
         }
         "sync-main" => {
