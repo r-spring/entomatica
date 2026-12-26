@@ -4397,7 +4397,7 @@ fn records() {
     let noon = midnight - 2 * 86_400 + 12 * 3600;
     let (s2, e2) = (noon, noon + 600);
     let (s3, e3) = (noon + 200, noon + 4200);
-    let (sy, ey) = (midnight - 600, midnight + 600);
+    let (sy, ey) = (midnight - 86_400 - 600, midnight - 86_400 + 600);
     let (s4, e4) = (noon - 86_400, noon - 86_400 + 600);
     place("claude", &[
         claude_line(s4 + 40, 30.0, far, 10.0),
