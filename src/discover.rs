@@ -737,7 +737,7 @@ pub fn is_process_alive(pid: u32) -> bool {
     #[cfg(unix)] {
         let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
         // SAFETY: signal 0 performs only an existence/permission check.
-        unsafe { libc::kill(pid, 0) == 0 } || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        (unsafe { libc::kill(pid, 0) == 0 }) || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
     #[cfg(windows)] {
         use std::ffi::c_void;
