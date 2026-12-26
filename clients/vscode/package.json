@@ -454,6 +454,13 @@
           "minimum": 0,
           "markdownDescription": "How often, in minutes, Entomatica asks each sign-in's own program who is signed in and how much of its allowance is used, from the first time a board is on screen in this window. No prompt is sent and no model is called. 0 asks only when you choose Refresh in the accounts list."
         },
+        "entomatica.prs.refreshSeconds": {
+          "type": "integer",
+          "default": 60,
+          "minimum": 0,
+          "maximum": 3600,
+          "markdownDescription": "How often, in seconds, Entomatica checks your Git remote for open pull requests while a board is on screen. Reads only; never pushes or starts a model. 0 checks only when you open Pull Requests or press Refresh."
+        },
         "entomatica.limits.moveOn": {
           "type": "boolean",
           "default": false,
@@ -558,7 +565,7 @@
   },
   "scripts": {
     "vscode:prepublish": "node recorder/build.js",
-    "test": "node --test test/host.test.js test/bundled-cli.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/integrations.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/palette.test.js test/card-badges.test.js test/card-actions.test.js test/agents.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js test/usage-meters.test.js test/parts.test.js",
+    "test": "node --test test/host.test.js test/bundled-cli.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/integrations.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/palette.test.js test/card-badges.test.js test/card-actions.test.js test/agents.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js test/usage-meters.test.js test/parts.test.js test/pr-live.test.js",
     "test:page": "node --test \"test/page/*.page.js\"",
     "package": "npx --yes @vscode/vsce package --no-dependencies -o entomatica.vsix",
     "install-local": "npm run package && code --install-extension entomatica.vsix --force"

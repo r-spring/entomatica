@@ -101,6 +101,7 @@ function render() {
   eaSyncHeader(); eaSyncBody();
   if (typeof syncChatBoard === "function") syncChatBoard();
   if (typeof syncNotifications === "function") syncNotifications();
+  if (typeof BoardPr === "object" && BoardPr.sync) BoardPr.sync();
   paintScreens(); syncWatch(); syncDetail(); BoardAgents.paint();
 }
 // Several lines from the command arrive together. They are drawn once, on the next frame. While text
@@ -251,7 +252,7 @@ window.addEventListener("message", (event) => {
     case "longHorizonInsights": if (typeof takeHorizonInsights === "function") takeHorizonInsights(m); return;
     case "longHorizonBackfilled": if (typeof takeHorizonBackfill === "function") takeHorizonBackfill(m); return;
     case "workspaceSources": WorkspaceEditor.receive(m); return;
-    case "prList": case "prPreview": case "prCreated": case "prCreateError": case "prStatus": BoardPr.receive(m); return;
+    case "prList": case "prConfig": case "prSeen": case "prTackled": case "prTackleError": case "prPreview": case "prCreated": case "prCreateError": case "prStatus": BoardPr.receive(m); return;
     case "chat": state = { ...state, chat: Array.isArray(m.messages) ? m.messages : [] }; if (typeof syncChatBoard === "function") syncChatBoard(); return;
     case "chatFailed": if (typeof cbRestoreFailed === "function") cbRestoreFailed(m); return;
     case "profileEditorResult": case "profileEditorState": if (typeof BoardProfileEditor === "object" && BoardProfileEditor.receive) BoardProfileEditor.receive(m); return;

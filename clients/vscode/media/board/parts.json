@@ -23,6 +23,7 @@
     { "id": "bar.chat", "name": "Chat", "css": ".cb-btn" },
     { "id": "bar.chatBadge", "name": "Number on Chat", "css": ".cb-btn .cb-badge" },
     { "id": "bar.prs", "name": "Pull requests" },
+    { "id": "bar.prBadge", "name": "Open pull request count on Pull requests", "css": ".pr-top-btn .pr-badge" },
     { "id": "bar.search", "name": "Search" },
     { "id": "bar.settings", "name": "Settings", "always": true },
     { "id": "bar.theme", "name": "Theme menu" },

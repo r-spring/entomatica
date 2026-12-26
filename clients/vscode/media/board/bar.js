@@ -54,6 +54,7 @@ const eaHorizonBtn = typeof horizonTopControl === "function" ? horizonTopControl
 const eaNotifBtn = typeof notifBoardTopControl === "function" ? notifBoardTopControl() : null;
 const eaPrs = iconButton("Pull requests", "branch", () => { if (typeof BoardPr === "object" && BoardPr.openList) BoardPr.openList(); });
 eaPrs.title = "View open and recent pull requests on this project’s remote. Nothing is pushed or opened until you choose to.";
+if (typeof BoardPr === "object" && BoardPr.attachTopButton) BoardPr.attachTopButton(eaPrs);
 for (const [id, node] of [["bar.theme", eaPalette], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.search", eaSearch], ["bar.prs", eaPrs]]) asPart(id, node);
 const eaBarSp = el("span", { className: "sp" });
 const eaBar = el("div", { className: "vs ea-bar", role: "region", ariaLabel: "Entomatica" },

@@ -183,7 +183,7 @@ const THIS_EXTENSION = 'r-spring.entomatica';
 // only these filters are opened (the idea of F198 in the original app's list: featureSettingsQuery in
 // src/extension.ts, r-spring/entomatical development/entomatica at 1a7e7f0,
 // GNU GPL v3; changed: a short list for this extension's own settings, by the part's name).
-const SETTINGS_FOR = { all: '', speech: 'speech', cardTerminal: 'cardTerminal', usage: 'usage', programs: 'programs', notifications: 'notifications', terminal: 'terminal' };
+const SETTINGS_FOR = { all: '', speech: 'speech', cardTerminal: 'cardTerminal', usage: 'usage', prs: 'prs', programs: 'programs', notifications: 'notifications', terminal: 'terminal' };
 // A handoff doc's name, as `entomatica handoffs` lists it, and a done task's record stamp.
 const DOC_NAME = /^(?!-)[^\\/:*?"<>|\r\n]{1,200}\.md$/i;
 const STAMP = /^[0-9a-f]{16}$/;
@@ -325,6 +325,12 @@ const FINISH_PUSH = ['push', 'local', 'ask'];
 const MOST_LOOSE = 500;
 const FINISH_LOG_TAIL = 6000;
 const PR_CLI = '0.21.0';
+const PR_REFRESH_SETTING = 'prs.refreshSeconds';
+const PR_REFRESH_DEFAULT = 60;
+const PR_INITIAL_DELAY_MS = 4000;
+const PR_OPEN_INTERVAL_MS = 30000;
+const PR_MIN_POLL_MS = 10000;
+const PR_REMOTES_TTL_MS = 60000;
 const WAVE5_CLI = '0.22.0';
 const GROK_PANELING = '0.22.0';
 
@@ -1332,6 +1338,10 @@ class Client {
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (event.affectsConfiguration('entomatica.' + READ_EVERY) && this.feed && this.feed.paced) this.paceReading(this.feed);
         if (event.affectsConfiguration('entomatica.' + READ_EVERY) && this.state) this.setState();
+        if (event.affectsConfiguration('entomatica.' + PR_REFRESH_SETTING)) {
+          this.prNextPollAt = 0;
+          this.post({ type: 'prConfig', refreshSeconds: this.prRefreshSeconds() });
+        }
         if (event.affectsConfiguration('entomatica.cardTerminal') && this.state) this.setState();
         if (event.affectsConfiguration('entomatica.card.click') && this.state) this.setState();
         // Long Horizon turned on or off: every page is told at once.
@@ -1395,6 +1405,16 @@ class Client {
     this.scheduleWait = new Map(); // task id -> { seq, after }
     this.scheduleHeld = new Map(); // task id -> why it waits for Start, said once
     this.scheduleErred = new Set(); // task ids whose take failed, said once
+    this.prCache = null;
+    this.prSeenByRemote = new Map();
+    this.prNewByRemote = new Map();
+    this.prRemotes = null;
+    this.prRemotesAt = 0;
+    this.prReading = false;
+    this.prWatchOpen = false;
+    this.prWatchRemote = '';
+    this.prWatchState = 'open';
+    this.prNextPollAt = 0;
     this.boardText = '';
     this.boardSeq = 0;
   }
@@ -1651,6 +1671,8 @@ class Client {
     webview.postMessage({ type: 'board', trusted: this.trusted, board: this.board });
     if (this.events.length) webview.postMessage({ type: 'events', events: this.events });
     for (const known of this.prMessages()) webview.postMessage(known);
+    if (this.prCache) webview.postMessage(this.prListMessage());
+    else webview.postMessage({ type: 'prConfig', refreshSeconds: this.prRefreshSeconds() });
     webview.postMessage({ type: 'prefs', prefs: this.prefs });
     webview.postMessage({ type: 'look', look: this.look || {} });
     webview.postMessage({ type: 'accounts', accounts: this.accounts });
@@ -2173,6 +2195,7 @@ class Client {
     // A relay that announced this window, or went, since the pages were last told: only read.
     if (this.state && atLeast(this.command, CODEX_PANELING) && this.codexPanelState() !== this.codexShown) this.setState();
     this.codexByItself();
+    this.maybePollPrs();
     if (this.feed) return; // the feed says when something changes
     const watched = [...this.sinks].some((sink) => sink.visible());
     if (watched || this.ticks % 5 === 0) this.refresh();
@@ -2460,25 +2483,312 @@ class Client {
 
   // Daily usage in Accounts, when it is opened and on Refresh: `usage daily --json`, which reads only
   // this computer's files and asks no provider. The page that asked is told.
-  // Pull requests (0.21.0): `pr list|preview|create|status --json`. Only Create writes to the remote, after a click.
+  // Pull requests (0.21.0+): `pr list|preview|create|status|show --json`. Only Create writes to the
+  // remote, after a click; live polling and Tackle context fetches only read the Git remote and
+  // never start a model without an explicit user click.
   prArgs(text) { return typeof text === 'string' && text.length <= 200 && !text.startsWith('-') && !/[\0\r\n]/.test(text) ? text : ''; }
-  async prList(webview, message) {
+  prRefreshSeconds() {
+    const raw = vscode.workspace.getConfiguration('entomatica').get(PR_REFRESH_SETTING, PR_REFRESH_DEFAULT);
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) return PR_REFRESH_DEFAULT;
+    return Math.min(3600, Math.floor(n));
+  }
+  prPollDelayMs() {
+    const secs = this.prRefreshSeconds();
+    if (secs <= 0) return 0;
+    const ms = secs * 1000;
+    return this.prWatchOpen ? Math.max(PR_MIN_POLL_MS, Math.min(ms, PR_OPEN_INTERVAL_MS)) : Math.max(PR_MIN_POLL_MS, ms);
+  }
+  async listGitRemotes(force = false) {
+    const root = this.root();
+    if (!root) return [];
+    const now = Date.now();
+    if (!force && Array.isArray(this.prRemotes) && now - this.prRemotesAt < PR_REMOTES_TTL_MS) return this.prRemotes;
+    const out = await exec('git', ['-C', root, 'remote'], 5000);
+    if (!out.ok) return Array.isArray(this.prRemotes) ? this.prRemotes : [];
+    const list = [...new Set(out.stdout.split(/\r?\n/).map((line) => this.prArgs(line.trim())).filter(Boolean))];
+    list.sort((a, b) => (a === 'origin' ? -1 : b === 'origin' ? 1 : a.localeCompare(b)));
+    this.prRemotes = list;
+    this.prRemotesAt = now;
+    return list;
+  }
+  prListMessage(overrides = {}) {
+    const cache = this.prCache || {};
+    const rkey = (overrides.repo && overrides.repo.remote) || overrides.remote || (cache.repo && cache.repo.remote) || cache.remote || this.prWatchRemote || 'origin';
+    const freshSet = this.prNewByRemote.get(rkey);
+    const newNumbers = freshSet ? [...freshSet] : [];
+    return {
+      type: 'prList',
+      repo: cache.repo || null,
+      prs: Array.isArray(cache.prs) ? cache.prs : [],
+      remotes: Array.isArray(cache.remotes) ? cache.remotes : [],
+      remote: cache.remote || this.prWatchRemote || '',
+      state: cache.state || 'open',
+      openCount: Number.isInteger(cache.openCount) ? cache.openCount : 0,
+      at: cache.at || 0,
+      live: this.prRefreshSeconds() > 0,
+      refreshSeconds: this.prRefreshSeconds(),
+      newNumbers,
+      available: cache.available !== false,
+      error: cache.error || '',
+      ...overrides,
+    };
+  }
+  maybePollPrs() {
+    if (!this.state || this.state.mode !== 'board' || !this.board || !this.awake() || !atLeast(this.command, PR_CLI)) return;
+    if (this.prRefreshSeconds() <= 0 || this.prReading) return;
+    if (this.prCache && this.prCache.available === false) return;
+    const visible = [...this.sinks].some((sink) => sink.visible());
+    if (!visible && !this.prWatchOpen) return;
+    const now = Date.now();
+    if (!this.prNextPollAt) {
+      this.prNextPollAt = now + PR_INITIAL_DELAY_MS;
+      return;
+    }
+    if (now < this.prNextPollAt) return;
+    this.prList(null, { state: 'open', remote: this.prWatchRemote }, { background: true }).catch(() => {});
+  }
+  prWatch(message) {
+    if (!message || typeof message !== 'object') return;
+    if (typeof message.open === 'boolean') this.prWatchOpen = message.open;
+    if (typeof message.remote === 'string') {
+      const next = this.prArgs(message.remote);
+      if (next !== this.prWatchRemote) {
+        this.prWatchRemote = next;
+        this.prNextPollAt = 0;
+      }
+    }
+    if (['open', 'closed', 'merged', 'all'].includes(message.state)) this.prWatchState = message.state;
+    if (message.markSeen === true) {
+      const rkey = (this.prCache && this.prCache.repo && this.prCache.repo.remote) || this.prWatchRemote || 'origin';
+      const set = this.prNewByRemote.get(rkey);
+      if (set && set.size) {
+        set.clear();
+        if (this.prCache) this.prCache.newNumbers = [];
+        this.post({ type: 'prSeen', remote: rkey });
+      }
+    }
+    if (this.prWatchOpen && this.prRefreshSeconds() > 0) {
+      const delay = this.prPollDelayMs();
+      if (delay > 0 && (!this.prNextPollAt || this.prNextPollAt > Date.now() + delay)) {
+        this.prNextPollAt = Date.now() + delay;
+      }
+    }
+  }
+  async prList(webview, message = {}, opts = {}) {
     if (!this.awake()) return undefined;
-    if (!atLeast(this.command, PR_CLI)) return this.tooOld('Pull requests', PR_CLI);
+    if (!atLeast(this.command, PR_CLI)) return opts.background ? undefined : this.tooOld('Pull requests', PR_CLI);
+    if (opts.background && this.prReading) return undefined;
     const state = ['open', 'closed', 'merged', 'all'].includes(message.state) ? message.state : 'open';
     const search = this.prArgs(message.search);
-    const out = await this.runQuiet(['pr', 'list', '--state', state, ...(search ? ['--search', search] : []), '--json'], 60000);
-    let data; try { data = out.ok ? JSON.parse(out.stdout) : undefined; } catch { data = undefined; }
-    // The newest one from a task's own branch is that task's, and its card shows it.
-    const mine = {};
-    for (const pr of Array.isArray(data?.prs) ? data.prs : []) {
-      const id = Number(/^entomatica\/([1-9]\d{0,8})$/.exec(pr && pr.headRefName)?.[1]);
-      const known = mine[id] || this.keptPrs()[id]?.pr;
-      if (this.task(id)?.isolated && !(known && known.number > pr.number)) mine[id] = pr;
+    const remote = this.prArgs(message.remote) || (opts.background ? this.prWatchRemote : '');
+    if (!opts.background && typeof message.remote === 'string') this.prWatchRemote = remote;
+    this.prReading = true;
+    try {
+      const args = ['pr', 'list', '--state', state, ...(remote ? ['--remote', remote] : []), ...(search ? ['--search', search] : []), '--json'];
+      const [out, remotes] = await Promise.all([this.runQuiet(args, 60000), this.listGitRemotes(!opts.background)]);
+      let data; try { data = out.ok ? JSON.parse(out.stdout) : undefined; } catch { data = undefined; }
+      const prs = Array.isArray(data?.prs) ? data.prs.filter((p) => p && Number.isInteger(p.number)) : [];
+      const available = !!data || !/not on GitHub, GitLab|no Git remote|not a Git repository/i.test(out.error);
+      const at = Date.now();
+      const delay = this.prPollDelayMs();
+      this.prNextPollAt = !available ? 0 : data ? (delay > 0 ? at + delay : 0) : (delay > 0 ? at + Math.max(delay, 60000) : 0);
+
+      // The newest PR from a task's own branch is that task's, and any card already linked to a PR
+      // number (for example from Tackle PR) stays up to date as checks and reviews arrive.
+      const mine = {};
+      const keptNow = this.keptPrs();
+      const byNum = new Map();
+      for (const [tid, entry] of Object.entries(keptNow)) {
+        const num = entry?.pr?.number;
+        if (!Number.isInteger(num) || !this.task(Number(tid))) continue;
+        const list = byNum.get(num) || [];
+        list.push(Number(tid));
+        byNum.set(num, list);
+      }
+      for (const pr of prs) {
+        const id = Number(/^entomatica\/([1-9]\d{0,8})$/.exec(pr && pr.headRefName)?.[1]);
+        const known = mine[id] || keptNow[id]?.pr;
+        if (this.task(id)?.isolated && !(known && known.number > pr.number)) mine[id] = pr;
+        for (const linkedId of byNum.get(pr.number) || []) {
+          if (!mine[linkedId]) mine[linkedId] = pr;
+        }
+      }
+      await this.keepPrs(mine, (data?.repo && data.repo.remote) || remote || undefined);
+
+      const isOpenUnfiltered = state === 'open' && !search;
+      const rkey = (data?.repo && data.repo.remote) || remote || 'origin';
+      if (isOpenUnfiltered && data) {
+        const openPrs = prs.filter((p) => p.state === 'OPEN');
+        const seen = this.prSeenByRemote.get(rkey);
+        if (!seen) {
+          this.prSeenByRemote.set(rkey, new Set(openPrs.map((p) => p.number)));
+        } else {
+          const fresh = openPrs.filter((p) => !seen.has(p.number));
+          if (fresh.length) {
+            let news = this.prNewByRemote.get(rkey);
+            if (!news) { news = new Set(); this.prNewByRemote.set(rkey, news); }
+            for (const p of fresh) {
+              seen.add(p.number);
+              if (!this.prWatchOpen || opts.background) news.add(p.number);
+            }
+            if (this.part('bell.other')) {
+              if (fresh.length === 1) {
+                const p = fresh[0];
+                const prefix = p.host === 'gitlab' ? '!' : '#';
+                const shortTerm = p.host === 'gitlab' ? 'MR' : 'PR';
+                this.bell.push({
+                  kind: 'info',
+                  title: `${shortTerm} ${prefix}${p.number} opened: ${short(p.title)}`,
+                  detail: [p.author && `by ${p.author}`, p.headRefName && p.baseRefName ? `${p.headRefName} \u2192 ${p.baseRefName}` : p.headRefName].filter(Boolean).join(' \u00b7 '),
+                });
+              } else {
+                const nums = fresh.slice(0, 3).map((p) => `${p.host === 'gitlab' ? '!' : '#'}${p.number}`).join(', ');
+                this.bell.push({
+                  kind: 'info',
+                  title: `${fresh.length} new pull requests: ${nums}${fresh.length > 3 ? '\u2026' : ''}`,
+                });
+              }
+              this.postNotifications();
+            }
+            if (opts.background && !this.prWatchOpen && vscode.workspace.getConfiguration('entomatica').get('notifications', true) !== false) {
+              const label = fresh.length === 1
+                ? `New PR #${fresh[0].number}: ${short(fresh[0].title)}`
+                : `${fresh.length} new pull requests on ${data.repo?.nameWithOwner || rkey}`;
+              Promise.resolve(vscode.window.showInformationMessage(`Entomatica: ${label}`, 'Pull Requests')).then(
+                (answer) => (answer === 'Pull Requests' ? this.pageDo('prs') : undefined),
+                () => {},
+              );
+            }
+          }
+        }
+        this.prCache = {
+          repo: data.repo || null,
+          prs,
+          remotes,
+          remote: remote || (data.repo && data.repo.remote) || '',
+          state: 'open',
+          openCount: openPrs.length,
+          at,
+          available: true,
+          error: '',
+        };
+      } else if (isOpenUnfiltered && !data) {
+        if (!opts.background || !this.prCache) {
+          this.prCache = {
+            repo: this.prCache?.repo || null,
+            prs: opts.background && this.prCache ? this.prCache.prs : [],
+            remotes,
+            remote,
+            state: 'open',
+            openCount: opts.background && this.prCache ? this.prCache.openCount : 0,
+            at,
+            available,
+            error: out.error || 'Could not read pull requests.',
+          };
+        } else {
+          this.prCache = { ...this.prCache, remotes, available, error: available ? '' : (out.error || '') };
+        }
+      }
+
+      const freshSet = this.prNewByRemote.get(rkey);
+      const payload = {
+        type: 'prList',
+        repo: data?.repo || (opts.background && this.prCache ? this.prCache.repo : null),
+        prs: data ? prs : (opts.background && this.prCache ? this.prCache.prs : []),
+        remotes,
+        remote: remote || (data?.repo && data.repo.remote) || '',
+        state,
+        openCount: this.prCache && Number.isInteger(this.prCache.openCount) ? this.prCache.openCount : prs.filter((p) => p.state === 'OPEN').length,
+        at,
+        live: this.prRefreshSeconds() > 0,
+        refreshSeconds: this.prRefreshSeconds(),
+        background: opts.background === true,
+        newNumbers: freshSet ? [...freshSet] : [],
+        available,
+        error: data ? '' : out.error || 'Could not read pull requests.',
+      };
+      if (isOpenUnfiltered) {
+        if (webview && ![...this.sinks].some((s) => s.webview === webview)) webview.postMessage(payload);
+        this.post(payload);
+      } else if (webview) {
+        webview.postMessage(payload);
+      }
+    } finally {
+      this.prReading = false;
     }
-    await this.keepPrs(mine);
-    webview.postMessage({ type: 'prList', repo: data?.repo || null, prs: Array.isArray(data?.prs) ? data.prs : [],
-      available: !!data || !/not on GitHub, GitLab|no Git remote/i.test(out.error), error: data ? '' : out.error || 'Could not read pull requests.' });
+  }
+  async prTackle(webview, message) {
+    if (!this.awake()) return undefined;
+    if (!atLeast(this.command, PR_CLI)) return this.tooOld('Pull requests', PR_CLI);
+    const number = positive(message?.number);
+    const fail = (error) => {
+      if (webview) webview.postMessage({ type: 'prTackleError', number: number || 0, error });
+    };
+    if (!number) return fail('Give a pull request number.');
+    const review = message.mode === 'review';
+    const remote = this.prArgs(message.remote);
+    const showArgs = ['pr', 'show', String(number), '--context', ...(review ? ['--review'] : []), ...(remote ? ['--remote', remote] : []), '--json'];
+    const out = await this.runQuiet(showArgs, 60000);
+    let data; try { data = out.ok ? JSON.parse(out.stdout) : undefined; } catch { data = undefined; }
+    if (!data || typeof data.context !== 'string' || !data.context.trim()) {
+      return fail(out.error || `Could not read pull request #${number}.`);
+    }
+    const given = message.pr && typeof message.pr === 'object' ? message.pr : null;
+    const cached = this.prCache && Array.isArray(this.prCache.prs) ? this.prCache.prs.find((p) => p.number === number) : null;
+    const summary = given && given.number === number ? given : cached || null;
+    const host = (summary && summary.host) || (data.repo && data.repo.host) || 'github';
+    const shortTerm = host === 'gitlab' ? 'MR' : 'PR';
+    const prefix = host === 'gitlab' ? '!' : '#';
+    const rawTitle = typeof summary?.title === 'string' && summary.title.trim() ? summary.title.trim() : `${shortTerm} ${prefix}${number}`;
+    const title = `${review ? 'Review' : 'Tackle'} ${shortTerm} ${prefix}${number}: ${rawTitle}`.replace(/\s+/g, ' ').slice(0, 200);
+    const note = typeof message.instructions === 'string' ? message.instructions.trim().slice(0, 8000) : '';
+    const head = typeof summary?.headRefName === 'string' ? summary.headRefName.trim() : '';
+    const base = typeof summary?.baseRefName === 'string' ? summary.baseRefName.trim() : '';
+    const remoteLabel = remote || (data.repo && data.repo.remote) || '';
+    const branchHint = !review && head
+      ? `Target branch: ${head}${base ? ` \u2192 ${base}` : ''}${remoteLabel ? ` (remote: ${remoteLabel})` : ''}. Fetch and work from this ${shortTerm}\u2019s branch as needed; do not push to the remote unless explicitly asked.`
+      : '';
+    const prompt = [note ? `Instructions:\n${note}` : '', branchHint, data.context.trim()].filter(Boolean).join('\n\n');
+    const startNow = message.start !== false;
+    const taskId = await this.add({
+      title,
+      prompt,
+      provider: message.provider,
+      model: message.model,
+      effort: message.effort,
+      permission: message.permission,
+      place: message.place,
+      account: message.account,
+      worktree: message.worktree !== false,
+      goalMode: message.goalMode === true,
+      swarmMode: message.swarmMode === true,
+      agyOrchestrator: message.agyOrchestrator,
+      start: startNow,
+    });
+    if (!taskId) return fail(`Could not add a task for ${shortTerm} ${prefix}${number}.`);
+    if (!startNow) await this.until(() => this.task(taskId), 2000);
+    const linked = summary || {
+      host,
+      number,
+      title: rawTitle,
+      url: data.repo?.url ? `${data.repo.url}/${host === 'gitlab' ? '-/merge_requests' : 'pull'}/${number}` : '',
+      state: 'OPEN',
+      isDraft: false,
+      author: '',
+      headRefName: head,
+      baseRefName: base,
+      reviewDecision: '',
+      checksState: 'NONE',
+      mergeable: 'UNKNOWN',
+    };
+    await this.keepPrs({ [taskId]: linked }, remoteLabel || undefined);
+    const rkey = remoteLabel || 'origin';
+    const news = this.prNewByRemote.get(rkey);
+    if (news && news.delete(number) && this.prCache) this.prCache.newNumbers = [...news];
+    const done = { type: 'prTackled', number, taskId, started: startNow, mode: review ? 'review' : 'work' };
+    if (webview && ![...this.sinks].some((s) => s.webview === webview)) webview.postMessage(done);
+    this.post(done);
   }
   async prPreview(id, webview, message) {
     if (!this.awake()) return undefined;
@@ -2514,14 +2824,29 @@ class Client {
   async prStatus(id, webview) {
     if (!this.awake()) return undefined;
     if (!atLeast(this.command, PR_CLI)) return this.tooOld('Pull requests', PR_CLI);
+    const existing = this.keptPrs()[id];
+    const external = existing && existing.pr && Number.isInteger(existing.pr.number) && existing.pr.number > 0
+      && existing.pr.headRefName && existing.pr.headRefName !== `entomatica/${id}`;
+    if (external) {
+      const remote = this.prArgs(existing.remote);
+      const out = await this.runQuiet(['pr', 'show', String(existing.pr.number), ...(remote ? ['--remote', remote] : []), '--json'], 60000);
+      let data; try { data = out.ok ? JSON.parse(out.stdout) : undefined; } catch { data = undefined; }
+      if (data && data.pr && typeof data.pr === 'object') {
+        const { body: _b, comments: _c, reviews: _r, checks: _ch, files: _f, ...summary } = data.pr;
+        await this.keepPrs({ [id]: summary }, remote || undefined);
+      } else {
+        webview.postMessage({ type: 'prStatus', taskId: id, pr: null, error: out.error || 'The command answered with something this board cannot read.' });
+      }
+      return;
+    }
     const out = await this.runQuiet(['pr', 'status', '--task', String(id), '--json'], 60000);
     let data; try { data = out.ok ? JSON.parse(out.stdout) : undefined; } catch { data = undefined; }
     if (data) await this.keepPrs({ [id]: data.pr || null });
     else webview.postMessage({ type: 'prStatus', taskId: id, pr: null, error: out.error || 'The command answered with something this board cannot read.' });
   }
-  // What was last read of each task's pull request, by task id: { pr, at }. It is kept with this
-  // folder's own state, so that its card still shows it after the window is loaded again, with the
-  // time it was read. Nothing here reads one by itself.
+  // What was last read of each task's pull request, by task id: { pr, at, remote? }. It is kept
+  // with this folder's own state, so that its card still shows it after the window is loaded again,
+  // with the time it was read.
   keptPrs() {
     const kept = this.context.workspaceState.get('prs', {})[this.root()];
     return isPlain(kept) ? kept : {};
@@ -2529,15 +2854,18 @@ class Client {
   prMessages() {
     return Object.entries(this.keptPrs()).filter(([id]) => this.task(Number(id))).map(([id, { pr, at }]) => ({ type: 'prStatus', taskId: Number(id), pr, at, error: '' }));
   }
-  async keepPrs(found) {
+  async keepPrs(found, remote) {
     const ids = Object.keys(found);
     if (!ids.length) return;
     // A task taken off the board takes its own along.
-    const kept = Object.fromEntries(Object.entries(this.keptPrs()).filter(([id]) => this.task(Number(id))));
+    const prev = this.keptPrs();
+    const kept = Object.fromEntries(Object.entries(prev).filter(([id]) => this.task(Number(id))));
     const at = Date.now();
     for (const id of ids) {
-      if (found[id]) kept[id] = { pr: found[id], at };
-      else delete kept[id];
+      if (found[id]) {
+        const keepRemote = remote || prev[id]?.remote;
+        kept[id] = { pr: found[id], at, ...(keepRemote ? { remote: keepRemote } : {}) };
+      } else delete kept[id];
     }
     await this.context.workspaceState.update('prs', { ...this.context.workspaceState.get('prs', {}), [this.root()]: kept });
     for (const id of ids) this.post({ type: 'prStatus', taskId: Number(id), pr: found[id], at, error: '' });
@@ -2871,11 +3199,12 @@ class Client {
     }
     // Empty titles stay untitled so each provider keeps its own default IDE tab title (and Claude
     // Code's title updates the card). No helper model call is started on add.
-    if (!form.start || !id || !(await this.until(() => this.task(id)))) return;
+    if (!form.start || !id || !(await this.until(() => this.task(id)))) return id;
     // With no free slot, or tasks still to wait for, it stays queued, as the form said it would.
-    if (this.board.occupied >= this.board.limit || this.task(id).ready === false) return;
+    if (this.board.occupied >= this.board.limit || this.task(id).ready === false) return id;
     // Started from the form, its tab opens beside a board tab in front rather than over it.
     await this.start(id, true);
+    return id;
   }
 
   // The tasks one waits for and the commands that check its work, as the command takes them. Each
@@ -7298,6 +7627,10 @@ class Client {
         return this.showFinishOutput();
       case 'prList':
         return this.prList(webview, message);
+      case 'prWatch':
+        return this.prWatch(message);
+      case 'prTackle':
+        return this.prTackle(webview, message);
       case 'prPreview':
         return id ? this.prPreview(id, webview, message) : undefined;
       case 'prCreate':

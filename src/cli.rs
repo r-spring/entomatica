@@ -1610,7 +1610,7 @@ fn pref_name(key: &str) -> Result<&str> {
 // Settings a session may not change for the person: what the board lets sessions do, whether their
 // Finish pushes and clears the task's folder away, which permissions New task starts on, whether a
 // task may start on a sign-in at its limit, where Codex runs, and how long records are kept.
-const POLICY_PREFS: [&str; 13] = [
+const POLICY_PREFS: [&str; 14] = [
     "ui.auto_delegate",
     "ui.auto_delegate_limits",
     "ui.strict_models",
@@ -1620,6 +1620,7 @@ const POLICY_PREFS: [&str; 13] = [
     "ui.finish-push",
     "ui.prune-worktree-on-finish",
     "ui.new-task",
+    "ui.pr-tackle",
     "ui.carry-permission",
     "ui.limits.strict",
     "ui.codex.wsl",
