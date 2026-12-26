@@ -43,6 +43,8 @@ const eaUndo = button("Undo clear", () => {
   Entomatica.restore(workspace);
   searchInput.value = patch.query; setUi(patch);
 }, "Restore the search query and filters you just cleared.", "b-ghost");
+const eaFinishClean = button("Finish clean", () => send("finishClean"), "Finish every clean Review card in conflict-radar order, skipping any that conflict.", "b-sec", "done");
+eaFinishClean.hidden = true;
 const eaCounts = el("span", { className: "ea-counts" });
 const eaSearch = iconButton("Search cards", "search", openSearch);
 eaSearch.title = "Search cards by title, prompt text, or task number (shortcut: /).";
@@ -55,10 +57,10 @@ const eaNotifBtn = typeof notifBoardTopControl === "function" ? notifBoardTopCon
 const eaPrs = iconButton("Pull requests", "branch", () => { if (typeof BoardPr === "object" && BoardPr.openList) BoardPr.openList(); });
 eaPrs.title = "View open and recent pull requests on this project’s remote. Nothing is pushed or opened until you choose to.";
 if (typeof BoardPr === "object" && BoardPr.attachTopButton) BoardPr.attachTopButton(eaPrs);
-for (const [id, node] of [["bar.theme", eaPalette], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.search", eaSearch], ["bar.prs", eaPrs]]) asPart(id, node);
+for (const [id, node] of [["bar.theme", eaPalette], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.finishClean", eaFinishClean], ["bar.search", eaSearch], ["bar.prs", eaPrs]]) asPart(id, node);
 const eaBarSp = el("span", { className: "sp" });
 const eaBar = el("div", { className: "vs ea-bar", role: "region", ariaLabel: "Entomatica" },
-  Entomatica.logo(), el("strong", { textContent: "Entomatica" }), eaBack, eaCounts, eaUndo, eaBarSp, eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaSettings, eaPalette);
+  Entomatica.logo(), el("strong", { textContent: "Entomatica" }), eaBack, eaCounts, eaUndo, eaFinishClean, eaBarSp, eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaSettings, eaPalette);
 boardRoot.before(eaBar);
 // The bell, Chat, Pull requests and Long Horizon are one set of buttons: in the bar, or at the foot of
 // a workspace, which draws a header of its own in the bar's place.
@@ -80,6 +82,14 @@ function eaSyncHeader() {
   eaBack.title = eaBack.ariaLabel = backTo ? "Back to " + backTo.title : "Return to what I was reading";
   eaCounts.hidden = currentLook() === "focus";
   eaUndo.hidden = !ea.undo;
+  const cleanReview = Array.isArray(state.conflicts?.clean_review) ? state.conflicts.clean_review : [];
+  const hasAnyConflict = Array.isArray(state.conflicts?.tasks) && state.conflicts.tasks.some((t) => t && Array.isArray(t.conflicts_with_main) && t.conflicts_with_main.length > 0);
+  const showFinishClean = finishing() && partOn("bar.finishClean") && (cleanReview.length >= 2 || (cleanReview.length >= 1 && hasAnyConflict));
+  eaFinishClean.hidden = !showFinishClean;
+  if (showFinishClean) {
+    setText(eaFinishClean, `Finish clean (${cleanReview.length})`);
+    eaFinishClean.title = `Finish ${cleanReview.length} clean Review ${cleanReview.length === 1 ? "card" : "cards"} in radar order (${cleanReview.map((id) => `#${id}`).join(", ")}), skipping any that conflict.`;
+  }
   const choices = [...BoardTheme.choices(state.look), ["edit", "Edit appearance…"]], sig = JSON.stringify(choices);
   if (sig !== paletteSig) { paletteSig = sig; fillSelect(eaPalette, choices); }
   const palette = state.look?.palette || "editor";
@@ -101,17 +111,21 @@ function agentDefaultControls() {
   which.value = defaultsFor;
   const boxes = {
     model: choose("Model", [], "The model a new task starts on."), effort: choose("Effort", [], "The effort a new task starts on."),
+    ultracode: choose("Ultracode", [], ULTRACODE_TIP),
     permission: choose("Permissions", [], "The permission a new task starts on. Until this agent has run a task, Last used is its most permissive one."),
     place: choose("Opens in", [], "Where a new task opens."), account: choose("Account", [], "The account a new task runs on."),
   };
+  const ultracodeField = field("Ultracode", boxes.ultracode);
   let sig = "";
   const paint = () => {
+    ultracodeField.hidden = !agentRow(defaultsFor)?.ultracode;
     const p = defaultsFor, set = BoardStart.setFor(boardPref("defaults", null), p), list = listedModels(p)?.choices || [], choices = list.length ? list : FALLBACK_MODEL_CHOICES[p] || [];
     const chosen = choices.find((c) => c.value === set.model), all = agentRow(p)?.efforts;
     const isOrch = p === "antigravity" && isAgyOrchestrator(set.model);
     const efforts = isOrch ? [] : chosen && choices.some((c) => c.efforts?.length) ? chosen.efforts || [] : all?.length ? all : Object.keys(EFFORT_NAMES);
     const items = {
       model: choices.map((c) => [c.value, c.label]), effort: efforts.map((e) => [e, effortName(p, e)]), permission: permissionItems(p),
+      ultracode: [["on", "On"], ["off", "Off"]],
       place: [["terminal", "This terminal"], ["held", "A terminal that keeps running"], ...panelPlaces(p).map(([v, label]) => [v, label.replace(/^Opens in /, "")])],
       account: usageOn() ? signInChoices(p) : [["", "This computer’s sign-in"], ...(state.accounts || []).filter((a) => a.provider === p).map((a) => [a.name, a.name])],
     };
@@ -146,7 +160,7 @@ function agentDefaultControls() {
   liveModelMenus.add(defaultsMenu);
   paint();
   return [el("h3", { textContent: "What new tasks start on" }),
-    el("div", { className: "form" }, el("div", { className: "cmp-grid" }, field("Agent", which), field("Model", boxes.model), field("Effort", boxes.effort), field("Permissions", boxes.permission), field("Opens in", boxes.place), field("Account", boxes.account))),
+    el("div", { className: "form" }, el("div", { className: "cmp-grid" }, field("Agent", which), field("Model", boxes.model), field("Effort", boxes.effort), ultracodeField, field("Permissions", boxes.permission), field("Opens in", boxes.place), field("Account", boxes.account))),
     el("p", { className: "muted", textContent: "Set for each agent. Last used follows that agent’s last task here. An agent with no task yet starts on its most permissive permission." })];
 }
 let defaultsMenu = null;

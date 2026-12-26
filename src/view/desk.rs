@@ -254,10 +254,11 @@ fn inspector(db: &Board, t: &Task, desk: &Desk) -> Result<Vec<Line<'static>>> {
         ),
         Line::from(clean(&t.title)).bold(),
         Line::from(format!(
-            "{}  {}  {}",
+            "{}  {}  {}{}",
             clean(&t.provider),
             clean(&t.model),
-            clean(&t.effort)
+            clean(&t.effort),
+            if t.ultracode == "on" { "  ultracode" } else { "" }
         )),
         Line::from(format!(
             "{} · {} · attempt {}",

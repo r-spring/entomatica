@@ -151,6 +151,11 @@ pub fn checkout(project: &Path, claim: &Claim) -> Result<PathBuf> {
     }
     // Never reset, clean or silently reuse another project's checkout.
     let worktree = attached(project, claim.id, &branch)?;
+    // Safe turn-boundary sync: when resuming an existing clean worktree, bring in newer commits
+    // from the project's branch only if a zero-touch merge-tree precheck shows zero conflicts.
+    if claim.attempt > 1 {
+        let _ = crate::conflicts::try_sync_clean_worktree(project, &worktree, &branch);
+    }
     Ok(worktree)
 }
 

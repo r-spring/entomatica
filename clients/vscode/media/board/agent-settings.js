@@ -13,6 +13,15 @@ function permissionItems(provider) {
 const permissionName = (provider, word) => (permissionItems(provider).find(([w]) => w === word) || ANY_PERMISSIONS.find(([w]) => w === word) || [word, word])[1];
 const permissionAbout = (provider, word) => (permissionItems(provider).find(([w]) => w === word) || [])[3] || "";
 
+// Ultracode, a setting of Claude Code's. Whether a session of this agent's can run with it on this
+// model, as the command says with the models (src/provider.rs, `takes_ultracode`). A model it has not
+// listed may, so it is offered there. With an older command, which says nothing, it is not offered.
+function takesUltracode(provider, model) {
+  const row = agentRow(provider), known = row?.choices?.find((c) => c.value === model) || row?.choices?.find((c) => c.id === model);
+  return row?.ultracode === true && (!known || known.ultracode === true);
+}
+const ULTRACODE_TIP = "Ultracode on: this task’s Claude sessions run dynamic workflows, many agents in parallel, which use far more of the account’s limits. Ultracode off: they run none by themselves, even where your Claude settings turn it on.";
+
 // Choose a value a menu may not offer yet: a saved draft, a recipe or the last task sets the agent
 // and its settings together, before the menus have been filled for that agent.
 function setSelect(box, value, label = value) {

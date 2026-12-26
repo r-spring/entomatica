@@ -308,6 +308,10 @@ pub fn run(project: &Path, opts: Options) -> Result<Report> {
                 "merged": merged,
             });
             set_fact_tx(&tx, new_id, FACT_IMPORTED_META, &meta.to_string())?;
+            // A Claude card there can be told to start with Ultracode on (its F230).
+            if provider == "claude" && item.get("ultracode").and_then(Value::as_bool) == Some(true) {
+                set_fact_tx(&tx, new_id, "ultracode", "on")?;
+            }
 
             if let Some(delivery) = item.get("delivery").filter(|v| v.is_object()) {
                 set_fact_tx(&tx, new_id, "delivery", &delivery.to_string())?;
@@ -894,6 +898,7 @@ mod tests {
                     "prompt": "Fix the parser",
                     "provider": "claude",
                     "model": "fable",
+                    "ultracode": true,
                     "launchIn": "panel",
                     "status": "done",
                     "createdAt": "2026-12-20T10:00:00Z",
@@ -978,6 +983,7 @@ mod tests {
         assert_eq!(t1.state, "done");
         assert_eq!(t1.line, "Fixed parser edge case.");
         assert_eq!(t1.session, "sess-1");
+        assert_eq!(t1.ultracode, "on");
 
         let t2 = db.task(2).unwrap();
         assert_eq!(t2.title, "Open review card");

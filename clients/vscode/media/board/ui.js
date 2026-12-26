@@ -94,7 +94,7 @@ function modelName(t) {
   const c = list && Array.isArray(list.choices) ? list.choices.find((x) => x && (x.value === t.model || x.id === t.model)) : null;
   return c && typeof c.label === "string" && c.label.trim() ? c.label.trim() : t.model;
 }
-const agentModel = (t) => [modelName(t), t.effort && effortName(t.provider, t.effort)].filter(Boolean).join(" - ");
+const agentModel = (t) => [modelName(t), t.effort && effortName(t.provider, t.effort), t.ultracode === "on" && "Ultracode"].filter(Boolean).join(" - ");
 function agentLegend() {
   return el("span", { className: "agent-key", title: "Agent colors", ariaLabel: "Agent colors: Claude, Codex, Grok, Antigravity" },
     ...AGENT_PROVIDERS.map(([provider, name]) => el("span", { className: "ak-item", data: { provider } },

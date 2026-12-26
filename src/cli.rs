@@ -98,6 +98,10 @@ Tasks
       --agy-executor-effort E  Antigravity Orchestrator executor effort (empty clears)
       --no-agy-orchestrator    Clear Antigravity Orchestrator overrides (edit only)
       --permission ask|edits|auto|bypass|plan
+      --ultracode on|off       Whether a Claude task's sessions run with Ultracode: dynamic
+                               workflows, many agents at once, on every task. It uses far more of
+                               the account's limits, so only the user sets it. Without it, or with
+                               '', Claude Code's own settings decide
       --place terminal|held|panel      Where the session opens. See Sessions
       --parent ID
       --after A,B              Wait until these tasks are done before it may start. '' clears
@@ -664,6 +668,7 @@ impl Opts {
             effort: self.get("effort"),
             account: self.get("account"),
             permission: self.get("permission"),
+            ultracode: self.get("ultracode"),
             place: self.get("place"),
             parent: self.get("parent").map(|p| target(&p)).transpose()?,
             after: self
@@ -693,6 +698,9 @@ impl Opts {
             fields.checks.is_none() || own_checked()?.is_none(),
             "Only the user sets a task's checks. Say in the task's prompt what its work must pass"
         );
+        if fields.ultracode.is_some() {
+            user_only("turns Ultracode on or off for a task")?;
+        }
         if let Some(p) = fields.provider.as_deref().filter(|p| !p.is_empty()) {
             ensure!(
                 PROVIDERS.contains(&p),
@@ -734,6 +742,7 @@ fn changes(f: &Fields) -> bool {
         || f.effort.is_some()
         || f.account.is_some()
         || f.permission.is_some()
+        || f.ultracode.is_some()
         || f.place.is_some()
         || f.parent.is_some()
         || f.after.is_some()
@@ -743,7 +752,7 @@ fn changes(f: &Fields) -> bool {
         || f.agy_orchestrator.is_some()
 }
 
-const FIELDS: [&str; 15] = [
+const FIELDS: [&str; 16] = [
     "prompt",
     "prompt-file",
     "provider",
@@ -751,6 +760,7 @@ const FIELDS: [&str; 15] = [
     "effort",
     "account",
     "permission",
+    "ultracode",
     "place",
     "parent",
     "after",
@@ -3335,6 +3345,75 @@ fn command() -> Result<u8> {
                 plan_ended(&mut db, id);
             }
             return paused(o.has("pause"), outcome.map(|()| 0));
+        }
+        "conflicts" => {
+            let o = Opts::parse(args, &[], &["json"])?;
+            ensure!(o.rest.is_empty(), "Use conflicts [--json]");
+            let radar = crate::conflicts::radar(&mut db)?;
+            if o.has("json") {
+                println!("{}", serde_json::to_string(&radar)?);
+            } else if radar.tasks.is_empty() {
+                println!("No open worktree branches to check against {}.", radar.onto);
+            } else {
+                println!("Conflict radar against {}:", radar.onto);
+                for t in &radar.tasks {
+                    let main_note = if t.conflicts_with_main.is_empty() {
+                        "clean vs main".to_owned()
+                    } else {
+                        format!("CONFLICTS with {}: {}", radar.onto, t.conflicts_with_main.join(", "))
+                    };
+                    let pair_note = if t.conflicts_with.is_empty() {
+                        String::new()
+                    } else {
+                        let peers: Vec<String> = t
+                            .conflicts_with
+                            .iter()
+                            .map(|p| format!("#{} ({})", p.id, p.files.join(", ")))
+                            .collect();
+                        format!(" | may conflict with {}", peers.join("; "))
+                    };
+                    println!("  #{}{}  {}{}", t.id, if t.dirty { " (dirty)" } else { "" }, main_note, pair_note);
+                }
+                if !radar.clean_review.is_empty() {
+                    let list: Vec<String> = radar.clean_review.iter().map(|id| format!("#{id}")).collect();
+                    println!("Clean in Review (finish order): {}", list.join(", "));
+                }
+            }
+        }
+        "prepare-resolve" => {
+            user_only("prepares a task's worktree to resolve merge conflicts")?;
+            let o = Opts::parse(args, &[], &["json"])?;
+            let id = target(o.one("prepare-resolve ID [--json]")?)?;
+            let res = crate::conflicts::prepare_resolve(&mut db, id)?;
+            if o.has("json") {
+                println!("{}", serde_json::to_string(&res)?);
+            } else {
+                let status = res.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                match status {
+                    "up_to_date" => println!("Task #{id} is already up to date with {}.", res["onto"].as_str().unwrap_or("main")),
+                    "clean" => println!("Merged {} cleanly into #{id}; ready for Finish.", res["onto"].as_str().unwrap_or("main")),
+                    "conflicts" => {
+                        let files: Vec<&str> = res["files"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                            .unwrap_or_default();
+                        println!("Prepared merge conflicts for #{id} in: {}", files.join(", "));
+                    }
+                    _ => println!("{res}"),
+                }
+            }
+        }
+        "sync-main" => {
+            user_only("merges the project's branch into a clean task worktree")?;
+            let o = Opts::parse(args, &[], &["json"])?;
+            let id = target(o.one("sync-main ID [--json]")?)?;
+            let res = crate::conflicts::sync_main(&mut db, id)?;
+            if o.has("json") {
+                println!("{}", serde_json::to_string(&res)?);
+            } else {
+                let status = res.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                println!("Task #{id}: {status}");
+            }
         }
         "check" => {
             user_only("runs a task's checks: they are commands run in the user's name")?;

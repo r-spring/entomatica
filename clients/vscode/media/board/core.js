@@ -25,9 +25,10 @@ let state = {
   // With a 0.17.0 command: each open card's record of who did what under delegation, by task
   // number ({ log, error }), as `show ID --json` last gave it.
   delegationLogs: {},
-  // Latest failed Finish output and active in-progress Finish stages captured by this window.
+  // Latest failed Finish output, active in-progress Finish stages, and zero-touch Conflict Radar.
   finishLogs: {},
   finishing: {},
+  conflicts: null,
 };
 let snapshotReady = false;
 // The command this page's editor follows: is it at least this version? One that cannot be read is older.
@@ -280,6 +281,8 @@ function adaptTask(raw) {
   const t = {
     id, n: raw.id, title: raw.title || "Task " + id, status, state: raw.state, attention: raw.attention || "",
     provider: raw.provider || "", model: raw.model || "", effort: raw.effort || "", account: raw.account || "", permission: raw.permission || "",
+    // Claude's Ultracode as set on the task: "on", "off", or "" where Claude's own settings decide.
+    ultracode: raw.ultracode === "on" || raw.ultracode === "off" ? raw.ultracode : "",
     place: raw.place || "terminal", held: !!raw.held, ticket: !!raw.ticket, isolated: !!raw.isolated,
     parentId: raw.parent ? String(raw.parent) : "", prompt: raw.prompt || "", sessionId: raw.session || "", line,
     attempt: raw.attempt || 1, pid: raw.pid || 0, exitCode: raw.exit_code ?? null, stopped: !!raw.stopped, unread: raw.unread || 0,

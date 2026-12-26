@@ -295,6 +295,8 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   if (finStage) sig += `|fin:${finStage}`;
   const finLog = state.finishLogs?.[id];
   if (finLog && finLog.ok === false) sig += `|finerr:${finLog.at || 1}`;
+  const conflict = typeof conflictOf === "function" ? conflictOf(t) : null;
+  if (conflict) sig += `|cf:${(conflict.conflicts_with_main || []).join(",")}|cp:${(conflict.conflicts_with || []).map((p) => `${p.id}:${(p.files || []).join(",")}`).join(";")}`;
   return sig;
 }
 const openPrompts = new Set(), showAll = new Set(), detailOpen = new Set(), briefOpen = new Set(), turnsAll = new Set();

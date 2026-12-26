@@ -693,9 +693,29 @@ function noticeChips(t) {
       const tip = String((finFact && finFact.text) || (finLog && finLog.error) || "The last Finish stopped.").split(/\r?\n/)[0];
       chips.push(keepChip(asPart("card.finishStopped", chipEl("Finish stopped", "err", tip))));
     }
+    const cf = conflictOf(t);
+    if (cf) {
+      const mainFiles = Array.isArray(cf.conflicts_with_main) ? cf.conflicts_with_main : [];
+      const peers = Array.isArray(cf.conflicts_with) ? cf.conflicts_with : [];
+      const onto = state.conflicts?.onto || "main";
+      if (mainFiles.length) {
+        chips.push(keepChip(asPart("card.conflicts", chipEl(`Conflicts with ${onto}`, "err",
+          `Merge simulation shows conflicts with ${onto} in: ${mainFiles.join(", ")}. Open the card to resolve.`))));
+      } else if (peers.length) {
+        const peerIds = peers.map((p) => `#${p.id}`).join(", ");
+        const detail = peers.map((p) => `#${p.id} (${(p.files || []).join(", ")})`).join("; ");
+        chips.push(keepChip(asPart("card.conflicts", chipEl(`May conflict with ${peerIds}`, "warn",
+          `Simulated pairwise merge shows overlapping edits with ${detail}. Finish one first.`))));
+      }
+    }
   }
   return chips;
 }
+// Goal and Swarm, on a task that starts in them. `draw` makes the mark from its word and its tooltip.
+const modeMarks = (t, draw) => [
+  t.goalMode && asPart("card.goal", draw("Goal", t.provider === "codex" ? "Starts with Codex’s native Goal mode active in Codex’s panel" : "Starts with /goal so Antigravity keeps working until the objective is complete")),
+  t.swarmMode && asPart("card.swarm", draw("Swarm", "Starts with /swarm so Antigravity coordinates named workers and a verifier")),
+].filter(Boolean);
 function cardChips(t) {
   // The task whose session opened it (0.17.0).
   const chips = [asPart("card.number", chipEl(`#${t.id}`, "", `Task ${t.id}`)), ...noticeChips(t), keepChip(asPart("card.openedBy", openedUnderChip(t)))].filter(Boolean);
@@ -707,8 +727,7 @@ function cardChips(t) {
       doc ? `given the handoff doc ${doc}.` : "given its last answer.", "Nothing starts until you press Start."].join(" "))));
   }
   if (t.isolated) chips.push(asPart("card.worktree", chipEl("Worktree", "", `Its own branch ${t.branch}, in ${t.worktree}`)));
-  if (t.goalMode) chips.push(chipEl("Goal", "", t.provider === "codex" ? "Starts with Codex’s native Goal mode active in Codex’s panel" : "Starts with /goal so Antigravity keeps working until the objective is complete"));
-  if (t.swarmMode) chips.push(chipEl("Swarm", "", "Starts with /swarm so Antigravity coordinates named workers and a verifier"));
+  chips.push(...modeMarks(t, (word, tip) => chipEl(word, "", tip)));
   if (t.place !== "terminal") chips.push(asPart("card.place", chipEl(placeWords(t), "", t.place === "held" ? "The command keeps this session running when its terminal or the editor closes" : `It opens as a conversation in ${panelName(t)}`)));
   if (t.attempt > 1) chips.push(asPart("card.attempt", chipEl(`Attempt ${t.attempt}`)));
   if (t.unread) chips.push(asPart("card.messages", chipEl(`${t.unread} message${t.unread === 1 ? "" : "s"}`, "warn", "Left for this task and not read by it yet")));
@@ -787,7 +806,7 @@ function nowBlocks(t) {
     blocks.push(el("p", { className: "muted", textContent: `${scheduleWords(t)}. An editor window with this board open starts it by itself then, once a slot is free, as Start would. Start stays available, and starting it now cancels the schedule.` }));
     if (held) blocks.push(el("p", { className: "warn", role: "status", textContent: `Its time has come, but ${held} It waits for your Start, and its schedule is kept.` }));
   }
-  blocks.push(finishStopView(t), ...deliveryView(t));
+  blocks.push(finishStopView(t), conflictRadarView(t), ...deliveryView(t));
   return blocks;
 }
 
@@ -818,6 +837,34 @@ function deliveryView(t) {
   if (t.deliveryWaits) out.push(el("p", { className: "muted", textContent: t.deliveryWaits }));
   return out;
 }
+function conflictOf(t) {
+  if (!t || !t.isolated || t.state === "done") return null;
+  const list = state.conflicts?.tasks;
+  if (!Array.isArray(list)) return null;
+  return list.find((row) => row && row.id === t.n) || null;
+}
+function conflictRadarView(t) {
+  if (!finishing() || finishStopped(t)) return null;
+  const cf = conflictOf(t);
+  if (!cf) return null;
+  const onto = state.conflicts?.onto || "main";
+  const mainFiles = Array.isArray(cf.conflicts_with_main) ? cf.conflicts_with_main : [];
+  const peers = Array.isArray(cf.conflicts_with) ? cf.conflicts_with : [];
+  if (!mainFiles.length && !peers.length) return null;
+  const lines = [];
+  if (mainFiles.length) lines.push(`Conflicts with ${onto}: ${mainFiles.join(", ")}`);
+  if (peers.length) lines.push(`May conflict with ${peers.map((p) => `#${p.id} (${(p.files || []).join(", ")})`).join("; ")}`);
+  const canResolve = mainFiles.length > 0 && t.state !== "done" && !!t.sessionId && (t.provider === "claude" || t.place === "panel");
+  const acts = canResolve
+    ? el("div", { className: "acts" },
+      taskAction(t, "Resolve conflicts", "resolveConflicts", `Commit loose work, mark ${onto} conflicts in this worktree, and resume this card’s own conversation to resolve them`, "b-pri", "send"))
+    : null;
+  return el("div", { className: "finish-stop" },
+    el("p", { className: mainFiles.length ? "ln err" : "ln warn" }, icon("alert"),
+      el("span", { textContent: mainFiles.length ? `Merge conflict radar (${onto})` : "Pairwise conflict radar" })),
+    el("p", { className: "muted", textContent: lines.join(" · ") }),
+    acts);
+}
 function isRemoteFinishText(text) {
   const lower = String(text || "").toLowerCase();
   return lower.includes("unrelated git histories")
@@ -829,6 +876,9 @@ function isRemoteFinishText(text) {
     || lower.includes("non-fast-forward")
     || lower.includes("protected branch");
 }
+function isNoBranchFinishText(text) {
+  return String(text || "").toLowerCase().includes("has no branch");
+}
 // What the last Finish said when it stopped: the command keeps it with the task, and this window has
 // what it saw of one it ran itself. Null when nothing stopped.
 function finishStopped(t) {
@@ -836,20 +886,25 @@ function finishStopped(t) {
   const kept = fact && fact.ok === false && typeof fact.text === "string" ? fact.text.trim() : "";
   const seen = log && log.ok === false ? [log.error, log.text].map((s) => (typeof s === "string" ? s.trim() : "")).find(Boolean) || "" : "";
   if (!kept && !seen) return null;
-  return { text: kept || seen, at: (kept && fact.at) || (seen && log.at) || 0, kept: !!kept, remote: !!seen && log.canFinishLocal === true };
+  return { text: kept || seen, at: (kept && fact.at) || (seen && log.at) || 0, kept: !!kept, remote: !!seen && log.canFinishLocal === true, noBranch: !!seen && log.canMarkDone === true };
 }
-// With what can be done about it: finish without the push when only that failed or the work has
-// landed already, leave it for the task, read all of it, or have a new conversation fix it.
+// With what can be done about it: mark done when no branch remains, finish without the push when
+// only that failed or the work has landed already, resume its own conversation to fix it, leave it
+// for the task, read all of it, or have a new conversation fix it.
 function finishStopView(t) {
   const stopped = finishStopped(t);
   const doneWithoutBranch = t.state === "done" && !(t.isolated && changesOf(t)?.data?.has_branch === true);
   if (!finishing() || doneWithoutBranch || !stopped) return null;
-  const canLocal = t.isolated && (stopped.remote || isRemoteFinishText(stopped.text) || landed(t));
+  const noBranch = stopped.noBranch || isNoBranchFinishText(stopped.text);
+  const canLocal = !noBranch && t.isolated && (stopped.remote || isRemoteFinishText(stopped.text) || landed(t));
+  const canResumeFix = !noBranch && !canLocal && t.state !== "done" && !!t.sessionId && (t.provider === "claude" || t.place === "panel");
   const acts = el("div", { className: "acts" },
+    noBranch && t.state !== "done" ? taskAction(t, "Mark done", "done", "This task has no branch left to merge. Mark it done.", "b-pri", "done") : null,
     canLocal ? taskAction(t, "Finish, no push", "finishLocal", "Bring its work into the project here, clear its folder away and mark it done. Nothing is pushed.", "b-pri", "done") : null,
+    canResumeFix ? taskAction(t, "Resume to fix", "resumeFixFinish", "Resume this task’s own conversation and ask it to read the Finish error, fix it and commit in its folder", "b-pri", "send") : null,
     stopped.kept ? taskAction(t, "Leave this for the task", "leaveFinish", "Leave these words as a message the task reads when it next runs. Nothing is sent until you click.", "b-sec", "send") : null,
     button("Show output", (e) => { e.stopPropagation(); send("showFinishOutput"); }, "Open the verbose Entomatica: Finish output channel", "b-sec", "term"),
-    handing() && t.runs >= 1 ? carryOnButton(t, "Fix error…", "finish", "Have a new conversation find and fix what stopped it, on the agent, account and model you pick", canLocal ? "b-sec" : "b-pri") : null);
+    handing() && t.runs >= 1 && !noBranch ? carryOnButton(t, "Fix error…", "finish", "Have a new conversation find and fix what stopped it, on the agent, account and model you pick", canLocal || canResumeFix ? "b-sec" : "b-pri") : null);
   return el("div", { className: "finish-stop" },
     el("p", { className: "ln err" }, icon("alert"), el("span", { textContent: "The last Finish stopped" + (stopped.at ? ` at ${clock(stopped.at * 1000)}.` : ".") })),
     el("pre", { className: "ev-tail", textContent: stopped.text }),
@@ -1205,7 +1260,7 @@ function detailsView(t) {
   const facts = [
     ["Task", `#${t.id}`], ["Opens in", t.provider || t.place !== "terminal" ? placeWords(t) : "A terminal, with the program you pick"],
     ["Works in", t.isolated ? `${t.worktree} on branch ${t.branch}` : "The project folder"],
-    t.provider ? ["Agent", [providerLabel(t), t.model, t.effort && `${effortName(t.provider, t.effort)} effort`].filter(Boolean).join(" · ")] : null, startedAs,
+    t.provider ? ["Agent", [providerLabel(t), t.model, t.effort && `${effortName(t.provider, t.effort)} effort`, t.ultracode && `Ultracode ${t.ultracode}`].filter(Boolean).join(" · ")] : null, startedAs,
     t.agyOrchestrator && agyOrchSummary(t.agyOrchestrator) ? ["Orchestrator", agyOrchSummary(t.agyOrchestrator)] : null,
     (t.goalMode || t.swarmMode) ? ["Modes", [t.goalMode && "Goal", t.swarmMode && "Swarm"].filter(Boolean).join(" · ")] : null,
     t.account ? ["Account", t.account] : moved ? ["Account", "This computer’s sign-in"] : null, moved ? ["Account usage", moved.text, moved.title] : null,
@@ -1507,6 +1562,13 @@ const goalBox = toggleButton(!!draft.goalMode, "Goal: On", "Goal: Off", GOAL_TIP
 goalBox.hidden = true;
 const swarmBox = toggleButton(!!draft.swarmMode, "Swarm: On", "Swarm: Off", SWARM_TIP_AGY);
 swarmBox.hidden = true;
+// Claude's Ultracode for this task, shown for an agent and a model that have it. Adapted from the
+// original app's Ultracode switch (F230, media/board/form.js, r-spring/entomatical at 4ebfa50b,
+// GNU GPL v3); changed: a button that says which it is, Claude is told off as well as on, and
+// Claude's next task starts on it as on its other settings.
+const ultracodeBox = asPart("new.ultracode", toggleButton(draft.ultracode === "on", "Ultracode: On", "Ultracode: Off", `${ULTRACODE_TIP} Click to switch.`));
+ultracodeBox.hidden = true;
+const ultracodeSet = () => (ultracodeBox.hidden ? "" : ultracodeBox.checked ? "on" : "off");
 // With a 0.9.0 command and Own worktree: how often uncommitted work in the worktree is committed,
 // merged with main, and fast-forwarded into the main folder while the task keeps running.
 const SYNC_TO_MAIN_TIP = "Automatically commits uncommitted work in this task’s worktree, merges main into its branch, and fast-forwards your main project folder every few turns while the task keeps running. Never pushes, never stops the task, and leaves its worktree in place.";
@@ -1675,7 +1737,7 @@ const peerCopy = button("Copy sidebar draft", () => { if (peerSync) peerSync.req
 const peerNote = el("span", { className: "muted", role: "status" });
 const peerRow = el("div", { className: "cmp-tpl cmp-peer", hidden: true }, peerCopy, peerNote);
 const composerDraft = () => ({ title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value,
-  place: placeBox.value, account: accountBox.value, after: afterBox.value, checks: checksBox.value, parentId, worktree: worktreeBox.checked,
+  ultracode: ultracodeBox.checked ? "on" : "off", place: placeBox.value, account: accountBox.value, after: afterBox.value, checks: checksBox.value, parentId, worktree: worktreeBox.checked,
   goalMode: goalBox.checked, swarmMode: swarmBox.checked, agyOrchestrator: agyOrchPicker.value() || null, own: formOwn });
 const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftSync ? BoardDrafts.createPeerDraftSync({
   send,
@@ -1692,7 +1754,7 @@ const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftS
     setSelect(permissionBox, d.permission);
     draft.place = d.place; draft.account = d.account; placeBox.value = d.place; accountBox.value = d.account;
     afterBox.value = d.after; checksBox.value = d.checks; worktreeBox.checked = d.worktree;
-    goalBox.checked = d.goalMode === true; swarmBox.checked = d.swarmMode === true;
+    goalBox.checked = d.goalMode === true; swarmBox.checked = d.swarmMode === true; ultracodeBox.checked = d.ultracode === "on";
     agyOrchPicker.set(d.agyOrchestrator || null);
     parentId = d.parentId && renderTasksById.has(d.parentId) ? d.parentId : "";
     // The places and sign-ins are offered again for its agent before its own are chosen.
@@ -1812,24 +1874,25 @@ const taskForm = el("section", { className: "form cmp" }, subtaskOf, recipeBarSl
   agyOrchPicker.el,
   modelPicker.line,
   orderRow,
-  el("div", { className: "cmp-opts" }, worktreeBox, goalBox, swarmBox, deliverField),
+  el("div", { className: "cmp-opts" }, worktreeBox, goalBox, swarmBox, ultracodeBox, deliverField),
   eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
 // Only what you do yourself to what the form keeps makes it this view's own: the page's own changes
 // to it say nothing. The switches say so with their click, since their change is the page's.
 const OWN_BOXES = new Set([titleBox, promptBox, providerBox, modelBox, modelPicker.pick, effortBox, permissionBox, placeBox, accountBox, afterBox, checksBox, ...agyOrchPicker.boxes]);
 for (const type of ["input", "change"]) taskForm.addEventListener(type, (e) => { if (e.isTrusted && OWN_BOXES.has(e.target)) markFormOwn(); }, true);
-for (const toggle of [worktreeBox, goalBox, swarmBox]) toggle.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
+for (const toggle of [worktreeBox, goalBox, swarmBox, ultracodeBox]) toggle.addEventListener("click", (e) => { if (e.isTrusted) markFormOwn(); });
 const closeComposerBtn = iconButton("Close", "x", () => closeComposer());
 closeComposerBtn.title = "Close the New task form. Your unfinished draft stays saved.";
 const composerBox = el("div", { className: "cmp-wrap" },
   el("div", { className: "cmp-h" }, el("h3", { textContent: "New task" }), agentLegend(), closeComposerBtn), taskForm);
 
 // Control Desk Run Recipes: read or apply one preset combo (provider, model, effort, permission,
-// place, account) without auto-adding or auto-starting anything.
+// ultracode, place, account) without auto-adding or auto-starting anything.
 function currentComposerRecipe() {
   return {
     provider: providerBox.value, model: modelBox.value.trim(), effort: effortBox.value,
-    permission: permissionBox.value, place: placeBox.value, account: accountBox.value,
+    permission: permissionBox.value, ultracode: ultracodeSet(), goalMode: goalBox.checked, swarmMode: swarmBox.checked, agyOrchestrator: agyOrchPicker.value(),
+    place: placeBox.value, account: accountBox.value,
   };
 }
 function applyRecipeToComposer(r) {
@@ -1840,6 +1903,8 @@ function applyRecipeToComposer(r) {
   modelBox.value = typeof r.model === "string" ? r.model : "";
   setSelect(effortBox, r.effort);
   setSelect(permissionBox, r.permission);
+  ultracodeBox.checked = r.ultracode === "on"; goalBox.checked = r.goalMode === true; swarmBox.checked = r.swarmMode === true;
+  agyOrchPicker.set(r.agyOrchestrator);
   const bestAcct = provider && !r.account && typeof bestFreeAccount === "function" ? bestFreeAccount(provider) : (r.account || "");
   draft.place = typeof r.place === "string" ? r.place : "";
   draft.account = provider === "antigravity" ? "" : bestAcct;
@@ -1856,7 +1921,7 @@ function applyRecipeToComposer(r) {
 
 function rememberDraft() {
   vscode.setState({ ...(vscode.getState?.() || {}), draft: { title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value,
-    effort: effortBox.value, permission: permissionBox.value, place: placeBox.value, account: accountBox.value, worktree: worktreeBox.checked,
+    effort: effortBox.value, permission: permissionBox.value, ultracode: ultracodeBox.checked ? "on" : "off", place: placeBox.value, account: accountBox.value, worktree: worktreeBox.checked,
     goalMode: goalBox.checked, swarmMode: swarmBox.checked, agyOrchestrator: agyOrchPicker.value() || null,
     after: afterBox.value, checks: checksBox.value, own: formOwn } });
   // Whether this view has a draft another view could copy changed, perhaps (F229).
@@ -1886,6 +1951,7 @@ function startOn(provider, start = providerStart(provider)) {
   modelPicker.agentPicked(start);
   agyOrchPicker.set(provider === "antigravity" ? start.agyOrchestrator : null);
   setSelect(permissionBox, start.permission); permissionPicker.agentPicked();
+  ultracodeBox.checked = start.ultracode === "on";
   placeBox.value = start.place; draft.place = start.place;
   accountBox.value = ""; draft.account = start.account;
   if (provider !== "codex" && provider !== "antigravity") goalBox.checked = false;
@@ -1944,11 +2010,11 @@ function syncComposer() {
   // A window's Codex has one sign-in, so a task in Codex's panel takes no other: none is offered.
   const codexGoalOk = provider === "codex" && codexPanels();
   const agyOn = provider === "antigravity";
-  goalBox.hidden = !(codexGoalOk || agyOn);
+  goalBox.hidden = !(codexGoalOk || agyOn) || !partOn("new.goal");
   goalBox.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
   if (goalBox.hidden && goalBox.checked) goalBox.checked = false;
   if (codexGoalOk && goalBox.checked && placeBox.value !== "panel") { placeBox.value = "panel"; draft.place = "panel"; }
-  swarmBox.hidden = !agyOn;
+  swarmBox.hidden = !agyOn || !partOn("new.swarm");
   if (swarmBox.hidden && swarmBox.checked) swarmBox.checked = false;
   if (provider === "codex" && placeBox.value === "panel" && codexPanels()) {
     accountBox.closest(".fld").hidden = true;
@@ -1959,6 +2025,7 @@ function syncComposer() {
   // Refine draft, with a command that has it (refine.js, loaded after this file).
   if (typeof syncRefine === "function") syncRefine();
   for (const menu of liveModelMenus) menu.sync();
+  ultracodeBox.hidden = !takesUltracode(provider, modelBox.value.trim());
   const parent = parentId && renderTasksById.get(parentId);
   if (parentId && !parent && snapshotReady) parentId = "";
   subtaskOf.hidden = !parent; if (parent) setText(subtaskName, `Subtask of ${parent.title}`);
@@ -2017,6 +2084,7 @@ function syncComposer() {
     orchChosen && agyOrchSummary(orchChosen),
     !goalBox.hidden && goalBox.checked && "Goal",
     !swarmBox.hidden && swarmBox.checked && "Swarm",
+    ultracodeSet() === "on" && "Ultracode",
     provider && permissionBox.value && word(permissionBox), word(placeBox), provider && accountBox.value, worktreeBox.checked && "Own worktree",
     delivers && deliverBox.value !== "0" && `Auto-syncs to main ${word(deliverBox).toLowerCase()}`,
     parent && `Subtask of ${parent.title}`,
@@ -2043,22 +2111,22 @@ function submitTask(startNow = true) {
   // A Long Horizon test case at the end of the prompt goes with its labels (horizon.js). The editor
   // checks them again against the prompt itself, and keeps a record only with the setting on.
   const longHorizon = provider && typeof activeHorizonAttachment === "function" ? activeHorizonAttachment(prompt) : undefined;
-  const agyOrchestrator = agyOrchPicker.value();
+  const agyOrchestrator = agyOrchPicker.value(), ultracode = ultracodeSet();
   const goalMode = !goalBox.hidden && goalBox.checked;
   const swarmMode = !swarmBox.hidden && swarmBox.checked;
   const effortVal = provider && !effortBox.disabled ? effortBox.value : "";
   send("add", { title, untitled, prompt: provider ? prompt : "", provider, model: provider ? modelBox.value.trim() : "", effort: effortVal, permission: provider ? permissionBox.value : "",
-    place: placeBox.value, account: provider ? accountBox.value : "", worktree: worktreeBox.checked, start, parent: parentId ? Number(parentId) : undefined, ...order,
+    ultracode, place: placeBox.value, account: provider ? accountBox.value : "", worktree: worktreeBox.checked, start, parent: parentId ? Number(parentId) : undefined, ...order,
     ...(goalMode ? { goalMode: true } : {}), ...(swarmMode ? { swarmMode: true } : {}), ...(agyOrchestrator ? { agyOrchestrator } : {}),
     // Its own delivery setting; the editor changes it after the add only when it differs from what the command gave.
     deliver: worktreeBox.checked && delivering() ? Number(deliverBox.value) : undefined, ...(longHorizon ? { longHorizon } : {}) });
   // Where the next task starts, in every view and window of this board (form-start.js): on this
   // agent, and each agent on what its own last task used.
   const used = BoardStart.of({ provider, account: provider ? accountBox.value : "", model: provider ? modelBox.value.trim() : "", effort: effortVal,
-    permission: provider ? permissionBox.value : "", place: placeBox.value, worktree: worktreeBox.checked, start,
+    permission: provider ? permissionBox.value : "", ultracode, place: placeBox.value, worktree: worktreeBox.checked, start,
     ...(agyOrchestrator ? { agyOrchestrator } : {}) });
   saveBoardPref("new-task", used);
-  if (provider) saveBoardPref("last." + provider, { account: used.account, model: used.model, effort: used.effort, permission: used.permission, place: used.place, ...(used.agyOrchestrator ? { agyOrchestrator: used.agyOrchestrator } : {}) });
+  if (provider) saveBoardPref("last." + provider, { account: used.account, model: used.model, effort: used.effort, permission: used.permission, ultracode: used.ultracode, place: used.place, ...(used.agyOrchestrator ? { agyOrchestrator: used.agyOrchestrator } : {}) });
   formOwn = false; startSig = "";
   titleBox.value = ""; promptBox.value = ""; parentId = ""; afterBox.value = ""; checksBox.value = ""; filledTitle = ""; deliverTouched = false;
   goalBox.checked = false; swarmBox.checked = false;
@@ -2082,7 +2150,7 @@ goalBox.addEventListener("change", () => {
 placeBox.addEventListener("change", () => {
   if (providerBox.value === "codex" && placeBox.value !== "panel" && goalBox.checked) goalBox.checked = false;
 });
-for (const box of [providerBox, effortBox, permissionBox, placeBox, accountBox, worktreeBox, goalBox, swarmBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
+for (const box of [providerBox, effortBox, permissionBox, placeBox, accountBox, worktreeBox, goalBox, swarmBox, ultracodeBox, deliverBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
 taskForm.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !taskButton.disabled) { e.preventDefault(); submitTask(true); } });
 
 // Text the editor sends for the prompt box: a handoff doc's prompt (Load handoff), or the line that
@@ -2234,9 +2302,15 @@ function openTaskEditor(t) {
   // The agent's listed models, as on New task. Its own model and effort stay choices as they are.
   const menu = modelMenu(() => provider.value, model, effort, t.effort, { keepFor: t.provider, unset: { model: !t.model, effort: !t.effort } });
   const allowed = permissionMenu(() => provider.value, () => place.value, permission, { keep: t.permission, keepFor: t.provider, unset: !t.permission });
+  // Ultracode, for Claude on a model that has it. What the task has now stays a choice, as its effort does.
+  const ultracode = choose("Ultracode", [["", "Claude’s own setting"], ["on", "On"], ["off", "Off"]], ULTRACODE_TIP); ultracode.value = t.ultracode;
+  const ultracodeField = field("Ultracode", ultracode), ultracodeShown = { sync: () => {
+    const asItWas = provider.value === t.provider && model.value.trim() === t.model;
+    ultracodeField.hidden = !takesUltracode(provider.value, model.value.trim()) && !(asItWas && t.ultracode);
+  } };
   const editOrch = agyOrchestratorMenu(() => provider.value, () => model.value, t.agyOrchestrator);
-  liveModelMenus.add(menu).add(allowed).add(editOrch);
-  menu.sync(); allowed.sync(); editOrch.sync();
+  liveModelMenus.add(menu).add(allowed).add(editOrch).add(ultracodeShown);
+  menu.sync(); allowed.sync(); editOrch.sync(); ultracodeShown.sync();
   const editGoal = toggleButton(!!t.goalMode, "Goal: On", "Goal: Off", GOAL_TIP_CODEX);
   const editSwarm = toggleButton(!!t.swarmMode, "Swarm: On", "Swarm: Off", SWARM_TIP_AGY);
   const editModes = el("div", { className: "cmp-opts" }, editGoal, editSwarm);
@@ -2251,7 +2325,7 @@ function openTaskEditor(t) {
     editModes.hidden = editGoal.hidden && editSwarm.hidden;
     editOrch.sync();
   };
-  model.addEventListener("input", () => editOrch.sync());
+  model.addEventListener("input", () => { editOrch.sync(); ultracodeShown.sync(); });
   editGoal.addEventListener("change", () => {
     if (editGoal.checked && provider.value === "codex" && codexPanels()) { place.value = "panel"; paintSignIn(); }
   });
@@ -2270,6 +2344,7 @@ function openTaskEditor(t) {
     const s = provider.value === t.provider ? t : providerStart(provider.value);
     menu.agentPicked(s); setSelect(permission, s.permission);
     editOrch.set(provider.value === "antigravity" ? s.agyOrchestrator : null);
+    ultracode.value = s.ultracode; ultracodeShown.sync();
     paintAccount(true);
     if ([...account.options].some((o) => o.value === s.account)) account.value = s.account;
     paintAccount(false); placeChoices(); syncEditModes(); paintSignIn(); paintGrok(); allowed.agentPicked();
@@ -2293,7 +2368,7 @@ function openTaskEditor(t) {
   const save = button("Save", () => {
     // A task in Codex's panel takes this window's one Codex sign-in, so it keeps none of its own.
     const inCodexPanel = provider.value === "codex" && place.value === "panel" && codexPanels();
-    const now = { title: title.value.trim(), prompt: prompt.value, provider: provider.value, model: model.value.trim(), effort: effort.disabled ? "" : effort.value, permission: permission.value, place: place.value, account: inCodexPanel ? "" : account.value };
+    const now = { title: title.value.trim(), prompt: prompt.value, provider: provider.value, model: model.value.trim(), effort: effort.disabled ? "" : effort.value, permission: permission.value, ultracode: ultracodeField.hidden ? "" : ultracode.value, place: place.value, account: inCodexPanel ? "" : account.value };
     const changes = Object.fromEntries(Object.entries(now).filter(([key, value]) => value !== t[key] && !(key === "title" && !value)));
     const nextGoal = !editGoal.hidden && editGoal.checked;
     const nextSwarm = !editSwarm.hidden && editSwarm.checked;
@@ -2313,10 +2388,10 @@ function openTaskEditor(t) {
   }, "Save your edits to this task.", "b-pri");
   dlg.append(el("div", { className: "row" }, el("h2", { textContent: `Edit #${t.id}` }), el("span", { className: "sp" }), button("Cancel", () => dlg.close(), "Close without saving changes.", "b-sec"), save),
     el("div", { className: "form" }, field("Title", title), field("Prompt", prompt),
-      el("div", { className: "cmp-grid" }, field("Agent", provider), field("Model", menu.pick, model), field("Effort", effort), field("Permissions", permission, allowed.note), field("Opens in", place, grokNote), signInField),
+      el("div", { className: "cmp-grid" }, field("Agent", provider), field("Model", menu.pick, model), field("Effort", effort), ultracodeField, field("Permissions", permission, allowed.note), field("Opens in", place, grokNote), signInField),
       editOrch.el, editModes,
       menu.line, ordering ? field("After", after) : null, ordering ? field("Checks", checks) : null, deliver ? field("Sync to main", deliver) : null),
     problem);
-  dlg.addEventListener("close", () => { liveModelMenus.delete(menu); liveModelMenus.delete(allowed); liveModelMenus.delete(editOrch); dlg.remove(); }, { once: true });
+  dlg.addEventListener("close", () => { for (const live of [menu, allowed, editOrch, ultracodeShown]) liveModelMenus.delete(live); dlg.remove(); }, { once: true });
   openDialog(dlg); title.focus();
 }

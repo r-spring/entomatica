@@ -206,6 +206,11 @@ const HOT_INDEXES: &str = "
 /// Where a task's session runs. The names are stored and appear in the snapshot.
 pub const PLACES: [&str; 3] = ["terminal", "held", "panel"];
 
+/// What a Claude task may be told of Ultracode, Claude Code's setting that has a session run
+/// dynamic workflows (many agents in parallel) on every task. A task told neither leaves it to
+/// Claude Code's own settings.
+pub const ULTRACODE: [&str; 2] = ["on", "off"];
+
 // How long an editor has to open a panel task before the start is treated as never having happened.
 const TICKET_LIFE: i64 = 120;
 
@@ -258,6 +263,9 @@ pub struct Task {
     pub effort: String,
     pub account: String,
     pub permission: String,
+    /// Ultracode for the task's Claude sessions, as the user set it: `on`, `off`, or empty where
+    /// Claude Code's own settings decide.
+    pub ultracode: String,
     pub place: String,
     pub parent: Option<u32>,
     pub session: String,
@@ -589,6 +597,8 @@ pub struct Fields {
     pub effort: Option<String>,
     pub account: Option<String>,
     pub permission: Option<String>,
+    /// One of `ULTRACODE`, or empty to leave it to Claude Code's own settings.
+    pub ultracode: Option<String>,
     pub place: Option<String>,
     pub parent: Option<u32>,
     /// The tasks this one waits for. An empty list clears them.
@@ -658,7 +668,8 @@ const COLUMNS: &str = "id,title,isolated,state,attempt,pid,exit_code,updated,pro
      ELSE (SELECT u.reply FROM turns u WHERE u.task=tasks.id AND u.reply<>'' ORDER BY u.id DESC LIMIT 1) END,\
     EXISTS(SELECT 1 FROM facts f WHERE f.task=tasks.id AND f.key='goal_mode' AND f.value='1'),\
     EXISTS(SELECT 1 FROM facts f WHERE f.task=tasks.id AND f.key='swarm_mode' AND f.value='1'),\
-    (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='agy.orchestrator')";
+    (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='agy.orchestrator'),\
+    coalesce((SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='ultracode'),'')";
 
 // True for a queued task that has no scheduled start still to come, written for a query over
 // `tasks`: `next` passes over one whose time has not come.
@@ -820,6 +831,7 @@ fn task(row: &Row) -> rusqlite::Result<Task> {
         effort: row.get(11)?,
         account: row.get(12)?,
         permission: row.get(13)?,
+        ultracode: row.get(48)?,
         place: row.get(14)?,
         parent: row.get(15)?,
         session: row.get(16)?,
@@ -1199,6 +1211,15 @@ pub fn prompt_title(prompt: &str) -> String {
     }
 }
 
+// Ultracode is told only to a task of Claude's.
+fn claude_alone(ultracode: &str, provider: &str) -> Result<()> {
+    ensure!(
+        ultracode.is_empty() || provider == "claude",
+        "Ultracode is Claude Code's own, so only a task with --provider claude takes it"
+    );
+    Ok(())
+}
+
 fn one_line(text: &str, what: &str) -> Result<String> {
     let text = text.trim();
     ensure!(
@@ -1471,6 +1492,9 @@ impl Board {
                 PLACES.join(", ")
             );
         }
+        if let Some(word) = f.ultracode.as_deref().map(str::trim).filter(|word| !word.is_empty()) {
+            ensure!(ULTRACODE.contains(&word), "Ultracode is one of: {}", ULTRACODE.join(", "));
+        }
         if let Some(parent) = f.parent {
             let known: Option<u32> = self
                 .db
@@ -1574,6 +1598,8 @@ impl Board {
             &place_str,
             &text(&f.account),
         )?;
+        let ultracode = text(&f.ultracode);
+        claude_alone(&ultracode, &text(&f.provider))?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1637,6 +1663,9 @@ impl Board {
         if let Some(source) = &f.source {
             set_fact(&tx, id, "source", source)?;
         }
+        if !ultracode.is_empty() {
+            set_fact(&tx, id, "ultracode", &ultracode)?;
+        }
         // Only a task nobody named has this fact, so a task added before it was kept is named.
         if !named {
             set_fact(&tx, id, "untitled", "1")?;
@@ -1680,6 +1709,7 @@ impl Board {
             &f.effort,
             &f.account,
             &f.permission,
+            &f.ultracode,
             &f.place,
         ]
         .iter()
@@ -1752,6 +1782,14 @@ impl Board {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
         crate::codex_panel::one_sign_in(&provider, &place, &account)?;
+        // Ultracode is Claude Code's own, so a task moved to another provider is told nothing of it.
+        let ultracode = f.ultracode.as_deref().unwrap_or_default().trim();
+        claude_alone(ultracode, &provider)?;
+        if !ultracode.is_empty() {
+            set_fact(&tx, id, "ultracode", ultracode)?;
+        } else if f.ultracode.is_some() || provider != "claude" {
+            tx.execute("DELETE FROM facts WHERE task=?1 AND key='ultracode'", [id])?;
+        }
         let prev_goal = fact(&tx, id, "goal_mode")?.as_deref() == Some("1");
         let prev_swarm = fact(&tx, id, "swarm_mode")?.as_deref() == Some("1");
         let prev_orch = fact(&tx, id, "agy.orchestrator")?

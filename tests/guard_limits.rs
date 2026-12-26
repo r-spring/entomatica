@@ -366,4 +366,6 @@ fn a_stopped_finish_says_what_to_type() {
     for steps in [conflict, rules::finish_next_steps(9, "pushing", "rejected")] {
         assert!(steps.iter().all(|s| !s.to_ascii_lowercase().contains("bypass")), "{steps:?}");
     }
+    let no_branch = rules::finish_next_steps(9, "checking the task", "Task #9 has no branch. Mark it done with  entomatica done 9");
+    assert!(no_branch[0].contains("entomatica done 9") && !no_branch[0].contains("entomatica finish 9"), "{no_branch:?}");
 }

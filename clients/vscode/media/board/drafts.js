@@ -11,8 +11,9 @@
 //   media/board/form.js       (attachPasted, insertAttached, 20 MB cap,
 //                                                    text/plain guard on clipboard paste)
 // Changed: packaged as a UMD module (`BoardDrafts` in the browser, CommonJS export in Node) using
-// Entomatica's task composer fields (`title`, `prompt`, `provider`, `model`, `effort`,
-// `permission`, `place`, `account`, `worktree`, `start`, `after`, `checks`, `parentId`, `own`).
+// Entomatica's task composer fields (`title`, `prompt`, `provider`, `model`, `effort`, `permission`,
+// `ultracode`, `goalMode`, `swarmMode`, `agyOrchestrator`, `place`, `account`, `worktree`, `start`,
+// `after`, `checks`, `parentId`, `own`).
 // Draft contents never cross views automatically; copying happens only when the user clicks
 // "Copy sidebar draft" or "Copy editor draft" in an empty, idle composer.
 (function (root) {
@@ -21,8 +22,8 @@
   const PEER_COPY_TIMEOUT_MS = 8000;
   const ATTACH_MAX_BYTES = 20 * 1024 * 1024;
   const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
-  const DRAFT_TEXT_KEYS = ['title', 'prompt', 'provider', 'model', 'effort', 'permission', 'place', 'account', 'after', 'checks', 'parentId'];
-  const DRAFT_BOOL_KEYS = ['worktree', 'start', 'own'];
+  const DRAFT_TEXT_KEYS = ['title', 'prompt', 'provider', 'model', 'effort', 'permission', 'ultracode', 'place', 'account', 'after', 'checks', 'parentId'];
+  const DRAFT_BOOL_KEYS = ['worktree', 'start', 'own', 'goalMode', 'swarmMode'];
 
   function normalizeDraft(raw) {
     const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
@@ -34,6 +35,9 @@
       out[k] = src[k] === true;
     }
     if (!out.place) out.place = 'terminal';
+    // The Orchestrator's Planner and Executor. The host checks them on the way, and the form's menus
+    // take only what they offer.
+    out.agyOrchestrator = src.agyOrchestrator && typeof src.agyOrchestrator === 'object' ? src.agyOrchestrator : null;
     return out;
   }
 
