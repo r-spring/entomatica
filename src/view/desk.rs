@@ -152,10 +152,20 @@ fn inspector(db: &Board, t: &Task, desk: &Desk) -> Result<Vec<Line<'static>>> {
 
 enum Action { Quit, New, Command(&'static str, u32) }
 
+fn needs_live_poll(board: &Snapshot) -> bool {
+    board.tasks.iter().any(|t| {
+        matches!(t.state.as_str(), "starting" | "running" | "interrupted")
+            || t.held
+            || t.ticket
+            || t.background.is_some()
+            || t.schedule.is_some()
+    })
+}
+
 fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) -> Result<Action> {
     let project = clean(&db.project.file_name().unwrap_or_default().to_string_lossy());
     let (mut board, mut data_ver, mut board_rev) = (db.snapshot()?, db.data_version().unwrap_or(0), 0u64);
-    let mut cache: Option<((u32, i64, u64), Vec<Line<'static>>)> = None;
+    let mut cache: Option<((u32, i64, i64, u64), Vec<Line<'static>>)> = None;
     desk.lh_badge = crate::horizon::badge_text(db);
     let mut refreshed = Instant::now();
     loop {
@@ -181,7 +191,7 @@ fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) 
         }
         let detail: &[Line<'static>] = match desk.list.selected() {
             Some(i) => {
-                let key = (rows[i].id, data_ver, board_rev);
+                let key = (rows[i].id, rows[i].updated, data_ver, board_rev);
                 if cache.as_ref().is_none_or(|(k, _)| *k != key) {
                     cache = Some((key, inspector(db, rows[i], desk).unwrap_or_else(|e| vec![clean(&e.to_string()).into()])));
                 }
@@ -235,9 +245,11 @@ fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) 
         }
         if refreshed.elapsed() >= Duration::from_secs(2) {
             let ver = db.data_version().unwrap_or(0);
-            let next = db.snapshot()?;
-            if ver != data_ver || next != board { (data_ver, board, board_rev) = (ver, next, board_rev + 1); }
-            desk.lh_badge = crate::horizon::badge_text(db);
+            if ver != data_ver || needs_live_poll(&board) {
+                let next = db.snapshot()?;
+                if ver != data_ver || next != board { (data_ver, board, board_rev) = (ver, next, board_rev + 1); }
+                desk.lh_badge = crate::horizon::badge_text(db);
+            }
             refreshed = Instant::now();
         }
     }

@@ -2,6 +2,8 @@
 // Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
 // GNU GPL version 3 by its LICENSE file): media/board/workspaces/tracks.js
 // Changed: "Current sessions" default excludes Done tasks; added render signature short-circuiting.
+const TRACK_CLK_OPTS = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+const TRACK_DATE_OPTS = { month: "short", day: "numeric", ...TRACK_CLK_OPTS };
 Entomatica.register({
   id: "tracks", name: "Tracks", description: "Move through recorded events and inspect overlapping sessions.",
   mark: "M3 4h18M3 9h8m4 0h6M3 14h5m3 0h8M3 19h10M15 3v18",
@@ -41,9 +43,8 @@ Entomatica.register({
     const within = (o) => o.time >= begin && o.time <= end, visible = all.filter((e) => within(e) && (!view.solo || e.task === t));
     const event = visible.find((o) => o.task === t && o.time === view.event) || visible.findLast((o) => o.task === t);
     const index = visible.indexOf(event), pos = (at) => Math.min(100, Math.max(0, 100 * (at - begin) / span));
-    const clk = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
-    const date = (ms) => formatHostDate(ms, ui.host, "toLocaleString", { month: "short", day: "numeric", ...clk });
-    const fmt = (ms) => profile.options.labels === "elapsed" ? `+${Math.round((ms - begin) / 60000)}m` : span >= 86400000 ? date(ms) : formatHostDate(ms, ui.host, "toLocaleTimeString", clk);
+    const date = (ms) => formatHostDate(ms, ui.host, "toLocaleString", TRACK_DATE_OPTS);
+    const fmt = (ms) => profile.options.labels === "elapsed" ? `+${Math.round((ms - begin) / 60000)}m` : span >= 86400000 ? date(ms) : formatHostDate(ms, ui.host, "toLocaleTimeString", TRACK_CLK_OPTS);
     const eventLabel = (o) => `${date(o.time)} · ${o.word} · ${o.task.title}`;
     const go = (o) => { if (!o) return; view.event = o.time; ui.select(o.task); v.timeline.querySelector(".tr-on")?.scrollIntoView({ block: "nearest", inline: "nearest" }); };
 
@@ -84,8 +85,15 @@ Entomatica.register({
     }));
     paint(v.log, box("tr-top", text("", "Event log", "h2"), btn(view.solo ? "All sessions" : "Show selected only", () => ui.set({ solo: !view.solo }), "", icon("filter"), "tr-solo")), visible.length ? list : text("tr-quiet", "No recorded events"));
     if (event !== undefined && t && (v.last !== event.time || v.lastId !== t.id)) {
-      v.last = event.time; v.lastId = t.id; const hit = list.querySelector('[aria-pressed="true"]'), lh = hit?.offsetHeight || 1;
-      ui.scroll(v.log, hit ? Math.max(0, Math.round((hit.offsetTop - v.log.clientHeight / 2) / lh) * lh) : 0);
+      v.last = event.time; v.lastId = t.id;
+      const syncScroll = () => {
+        const hit = list.querySelector('[aria-pressed="true"]'), lh = hit?.offsetHeight || 1;
+        ui.scroll(v.log, hit ? Math.max(0, Math.round((hit.offsetTop - v.log.clientHeight / 2) / lh) * lh) : 0);
+      };
+      if (typeof requestAnimationFrame === "function") {
+        if (v._scrollRaf !== undefined) cancelAnimationFrame(v._scrollRaf);
+        v._scrollRaf = requestAnimationFrame(() => { v._scrollRaf = undefined; syncScroll(); });
+      } else syncScroll();
     }
     paint(v.summary, t
       ? box("tr-read", box("ws-overline", ui.status(t), ui.provider(t)), text("", t.title, "h2"), event ? text("tr-fact", `${date(event.time)} · ${event.word}`, "p") : null, text("tr-brief", ui.brief(t), "p"), BoardAgents.strip(t), ui.actions(t, { more: true }))

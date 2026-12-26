@@ -384,7 +384,7 @@ impl TranscriptCursor {
                 ProviderKind::Grok => &[b"turn_started", b"turn_ended", b"subagent", b"agent_", b"tool_started", b"tool_completed", b"tool_failed"],
                 ProviderKind::Antigravity => &[b"invoke_subagent", b"Created the following subagent", b"SUBAGENT_"],
             };
-            if !needles.iter().any(|n| line.windows(n.len()).any(|w| w == *n)) { return; }
+            if !needles.iter().any(|n| contains_bytes(line, n)) { return; }
         }
         let Ok(value) = serde_json::from_slice::<Value>(line) else { return };
         if !value.is_object() { return; }
@@ -778,6 +778,17 @@ fn parse_subagent_state(raw: &str, default: SubagentState) -> SubagentState {
 }
 
 fn first_line_clipped(s: &str, max: usize) -> String { clip_chars(first_line(s), max) }
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else { return true };
+    let mut pos = 0;
+    while pos + needle.len() <= haystack.len() {
+        let Some(rel) = haystack[pos..haystack.len() - rest.len()].iter().position(|&b| b == first) else { return false };
+        let start = pos + rel;
+        if haystack[start + 1..start + needle.len()] == *rest { return true; }
+        pos = start + 1;
+    }
+    false
+}
 fn file_inode(meta: &fs::Metadata) -> Option<u64> {
     #[cfg(unix)] { use std::os::unix::fs::MetadataExt; Some(meta.ino()) }
     #[cfg(not(unix))] { let _ = meta; None }

@@ -128,7 +128,9 @@ const backgroundData = (t, form) => ({ bg: JSON.stringify({ ...t.background, wai
 function paintBackground(root) {
   const now = Date.now();
   for (const node of root.querySelectorAll("[data-bg]")) {
-    let b; try { b = JSON.parse(node.dataset.bg); } catch { continue; }
+    const raw = node.dataset.bg;
+    if (!node._bg || node._bgRaw !== raw) { try { node._bg = JSON.parse(raw); } catch { node._bg = null; } node._bgRaw = raw; }
+    const b = node._bg;
     if (!b || !Number.isFinite(b.since)) continue;
     if (node.dataset.bgForm === "figures") { const f = backgroundFigures(b, now); setText(node, f ? `· ${f}` : ""); const p = node.closest("p.ln"); if (p) setAttr(p, "title", backgroundSentences(b, b.waits, now)); }
     else if (node.dataset.bgForm === "sentences") setText(node, backgroundSentences(b, b.waits, now));
@@ -453,10 +455,16 @@ function deliveryView(t) {
   if (t.deliveryWaits) out.push(mutedP(t.deliveryWaits));
   return out;
 }
+let conflictsRef = null, conflictsById = null;
 function conflictOf(t) {
   if (!t || !t.isolated || t.state === "done") return null;
-  const list = state.conflicts?.tasks;
-  return Array.isArray(list) ? list.find((row) => row && row.id === t.n) || null : null;
+  const c = state.conflicts;
+  if (!c || !Array.isArray(c.tasks)) return null;
+  if (c !== conflictsRef) {
+    conflictsRef = c; conflictsById = new Map();
+    for (const row of c.tasks) if (row && row.id != null) conflictsById.set(row.id, row);
+  }
+  return conflictsById.get(t.n) || null;
 }
 function conflictRadarView(t) {
   if (!finishing() || finishStopped(t)) return null;
@@ -893,14 +901,20 @@ function paintPromptNote() {
 }
 promptBox.addEventListener("input", paintPromptNote); peerSync?.syncOffer();
 
-const alikeLine = el("div", { cls: "cmp-alike muted", hidden: true, role: "status", attr: { "aria-live": "polite" } }); let alikeKey = "";
+const alikeLine = el("div", { cls: "cmp-alike muted", hidden: true, role: "status", attr: { "aria-live": "polite" } }); let alikeKey = "", alikeTimer = null;
 function paintAlike() {
+  if (alikeTimer !== null) { clearTimeout(alikeTimer); alikeTimer = null; }
   if (!boardUi.compose) return;
   const prompt = promptBox.value.trim(), first = prompt.split("\n").find((l) => l.trim() && !/^<!--.*-->$/.test(l.trim())) || "";
   const title = ((showTitleBox() ? titleBox.value.trim() : "") || first).replace(/\s+/g, " ").slice(0, 120).trim();
   const hits = title || prompt ? BoardAlike.overlap(title, providerBox.value ? prompt : "", state.tasks || [], parentId) : [], key = JSON.stringify(hits.map((h) => [h.t.n, h.t.title, h.t.state, h.reasons]));
   if (key === alikeKey) return; alikeKey = key; alikeLine.hidden = !hits.length;
   replaceKids(alikeLine, hits.map((h) => el("p", { text: `Looks like #${h.t.n} ${h.t.title} (${h.t.state}): both name ${h.reasons.join("; ")}.` })));
+}
+function scheduleAlike() {
+  if (!boardUi.compose) return;
+  if (alikeTimer !== null) clearTimeout(alikeTimer);
+  alikeTimer = setTimeout(() => { alikeTimer = null; paintAlike(); }, 150);
 }
 
 const recipeBarSlot = el("div", { cls: "cmp-recipes", hidden: true });
@@ -929,17 +943,22 @@ function applyRecipeToComposer(r) {
   if (draft.account && [...accountBox.options].some((o) => o.value === draft.account)) accountBox.value = draft.account;
   rememberDraft(); syncComposer(); promptBox.focus();
 }
+let draftTimer = null;
 function rememberDraft() {
+  if (draftTimer !== null) { clearTimeout(draftTimer); draftTimer = null; }
   vscode.setState({ ...(vscode.getState?.() || {}), draft: { title: titleBox.value, prompt: promptBox.value, provider: providerBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value,
     ultracode: ultracodeBox.checked ? "on" : "off", place: placeBox.value, account: accountBox.value, worktree: worktreeBox.checked,
     goalMode: goalBox.checked, swarmMode: swarmBox.checked, agyOrchestrator: agyOrchPicker.value() || null, after: afterBox.value, checks: checksBox.value, own: formOwn } });
   peerSync?.syncOffer();
 }
+function flushDraft() { if (draftTimer !== null) { clearTimeout(draftTimer); draftTimer = null; rememberDraft(); } }
+function scheduleRememberDraft() { if (draftTimer !== null) clearTimeout(draftTimer); draftTimer = setTimeout(() => { draftTimer = null; rememberDraft(); }, 220); }
+window.addEventListener("pagehide", flushDraft);
 function startWhereLeft() {
   if (parentId || BoardStart.own({ own: formOwn, title: titleBox.value, prompt: promptBox.value, after: afterBox.value, checks: checksBox.value })) return;
   const last = BoardStart.take(boardPref("new-task", null)); if (!last) return;
   const start = last.provider ? providerStart(last.provider) : { ...last }, sig = JSON.stringify([last.provider, last.worktree, start]);
-  if (sig === startSig) return; startSig = sig; providerBox.value = last.provider; worktreeBox.checked = last.worktree; startOn(last.provider, start); syncComposer(); rememberDraft();
+  if (sig === startSig) return; startSig = sig; providerBox.value = last.provider; worktreeBox.checked = last.worktree; startOn(last.provider, start); syncComposer({ force: true }); rememberDraft();
 }
 function startOn(provider, start = providerStart(provider)) {
   startPick = { provider, account: start.account }; modelPicker.agentPicked(start); agyOrchPicker.set(provider === "antigravity" ? start.agyOrchestrator : null);
@@ -951,8 +970,38 @@ function startOn(provider, start = providerStart(provider)) {
 }
 const markFormOwn = () => { if (!formOwn) { formOwn = true; startPick = null; rememberDraft(); } };
 
-let composerSig = "", composerFor = null, accountSwap = "";
-function syncComposer() {
+let composerSig = "", composerFor = null, accountSwap = "", composerDirty = true;
+function syncComposerText({ debounceAlike = false } = {}) {
+  const provider = providerBox.value, parent = parentId && renderTasksById.get(parentId), delivers = worktreeBox.checked && delivering();
+  const showTitle = showTitleBox();
+  titleLabel.hidden = !showTitle;
+  titleBox.hidden = !showTitle;
+  const hasText = !!(promptBox.value.trim() || (showTitle && titleBox.value.trim()));
+  taskForm.classList.toggle("has-text", hasText);
+  if (debounceAlike) scheduleAlike(); else if (alikeTimer === null) paintAlike();
+  noAgentNote.hidden = !!provider || !promptBox.value.trim();
+  const ordering = finishing(); orderRow.hidden = !ordering;
+  const after = ordering ? pageTaskList(orderText("after")) : [], checks = ordering ? pageCheckList(orderText("checks")) : [];
+  const reason = !snapshotReady ? "Loading board…" : !hasText ? "Write a task first" : !after ? "After takes task numbers, such as 3, 5" : !checks ? "At most 20 checks, each one line" : "";
+  taskButton.disabled = queueButton.disabled = !!reason;
+  taskButton.title = reason || "Adds this task and starts it right away in the chosen place (Ctrl+Enter). If all slots are full or it waits on another task, it stays in Queued.";
+  queueButton.title = reason || "Adds this task to Queued without starting it, so you can review, edit, or start it later.";
+  setText(eaReason, reason); eaReason.hidden = !reason;
+  const word = (box) => box.selectedOptions[0]?.textContent?.trim() || "", holds = (after || []).filter((n) => { const k = renderTasksById.get(String(n)); return k && k.state !== "done"; });
+  const action = holds.length ? `Will queue · it waits for ${numbered(holds)}` : freeSlot() ? "Add task starts immediately · Queue task leaves it queued" : `Will queue · ${state.occupied} of ${state.limit} slots in use`;
+  const orchChosen = agyOrchPicker.value();
+  const settings = [provider ? PROVIDER_NAMES[provider] : "No agent: you pick a program when it starts", provider && modelBox.value.trim(),
+    provider && !effortBox.disabled && effortBox.value && `${word(effortBox)} effort`,
+    orchChosen && agyOrchSummary(orchChosen), !goalBox.hidden && goalBox.checked && "Goal", !swarmBox.hidden && swarmBox.checked && "Swarm", ultracodeSet() === "on" && "Ultracode",
+    provider && permissionBox.value && word(permissionBox), word(placeBox), provider && accountBox.value, worktreeBox.checked && "Own worktree",
+    delivers && deliverBox.value !== "0" && `Auto-syncs to main ${word(deliverBox).toLowerCase()}`, parent && `Subtask of ${parent.title}`,
+    after?.length && `After ${numbered(after)}`, checks?.length && plural(checks.length, "check")].filter(Boolean).join(" · ");
+  const runSig = JSON.stringify([action, settings, permissionBox.value]);
+  if (eaRun.dataset.signature !== runSig) { eaRun.dataset.signature = runSig; eaRun.replaceChildren(el("strong", { text: action }), el("div", { text: settings, cls: permissionBox.value === "bypass" ? "warn" : "muted" })); }
+}
+function syncComposer({ force = false } = {}) {
+  if (!boardUi.compose && !force) { composerDirty = true; return; }
+  composerDirty = false;
   const provider = providerBox.value, names = (state.accounts || []).filter((a) => a.provider === provider).map((a) => a.name), reading = usageOn() && !!provider;
   const sig = JSON.stringify([provider, names, reading ? [state.usage, state.limits, state.look?.meters, Math.floor(Date.now() / 60_000)] : null, agyPanels(), codexPanels(), grokPanels()]);
   if (sig !== composerSig) {
@@ -980,12 +1029,7 @@ function syncComposer() {
   ultracodeBox.hidden = !takesUltracode(provider, modelBox.value.trim());
   const parent = parentId && renderTasksById.get(parentId); if (parentId && !parent && snapshotReady) parentId = "";
   subtaskOf.hidden = !parent; if (parent) setText(subtaskName, `Subtask of ${parent.title}`);
-  const showTitle = showTitleBox();
-  titleLabel.hidden = !showTitle;
-  titleBox.hidden = !showTitle;
   const rows = partValue("new.promptRows") || 4; if (promptBox.rows !== rows) promptBox.rows = rows;
-  const hasText = !!(promptBox.value.trim() || (showTitle && titleBox.value.trim()));
-  taskForm.classList.toggle("has-text", hasText); paintAlike();
   const namedByClaude = provider === "claude" && commandAtLeast("0.7.0"), delivers = worktreeBox.checked && delivering(), given = parent ? 0 : state.deliver ?? 0;
   deliverField.hidden = !delivers;
   if (delivers) {
@@ -1002,25 +1046,8 @@ function syncComposer() {
   previousButton.hidden = !handing() || !partOn("new.previousTask");
   planButton.hidden = !plansShown() || !partOn("new.runPlan");
   startFrom.hidden = loadButton.hidden && previousButton.hidden && planButton.hidden;
-  syncPromptRow(); noAgentNote.hidden = !!provider || !promptBox.value.trim();
-  const ordering = finishing(); orderRow.hidden = !ordering;
-  const after = ordering ? pageTaskList(orderText("after")) : [], checks = ordering ? pageCheckList(orderText("checks")) : [];
-  const reason = !snapshotReady ? "Loading board…" : !hasText ? "Write a task first" : !after ? "After takes task numbers, such as 3, 5" : !checks ? "At most 20 checks, each one line" : "";
-  taskButton.disabled = queueButton.disabled = !!reason;
-  taskButton.title = reason || "Adds this task and starts it right away in the chosen place (Ctrl+Enter). If all slots are full or it waits on another task, it stays in Queued.";
-  queueButton.title = reason || "Adds this task to Queued without starting it, so you can review, edit, or start it later.";
-  setText(eaReason, reason); eaReason.hidden = !reason;
-  const word = (box) => box.selectedOptions[0]?.textContent?.trim() || "", holds = (after || []).filter((n) => { const k = renderTasksById.get(String(n)); return k && k.state !== "done"; });
-  const action = holds.length ? `Will queue · it waits for ${numbered(holds)}` : freeSlot() ? "Add task starts immediately · Queue task leaves it queued" : `Will queue · ${state.occupied} of ${state.limit} slots in use`;
-  const orchChosen = agyOrchPicker.value();
-  const settings = [provider ? PROVIDER_NAMES[provider] : "No agent: you pick a program when it starts", provider && modelBox.value.trim(),
-    provider && !effortBox.disabled && effortBox.value && `${word(effortBox)} effort`,
-    orchChosen && agyOrchSummary(orchChosen), !goalBox.hidden && goalBox.checked && "Goal", !swarmBox.hidden && swarmBox.checked && "Swarm", ultracodeSet() === "on" && "Ultracode",
-    provider && permissionBox.value && word(permissionBox), word(placeBox), provider && accountBox.value, worktreeBox.checked && "Own worktree",
-    delivers && deliverBox.value !== "0" && `Auto-syncs to main ${word(deliverBox).toLowerCase()}`, parent && `Subtask of ${parent.title}`,
-    after?.length && `After ${numbered(after)}`, checks?.length && plural(checks.length, "check")].filter(Boolean).join(" · ");
-  const runSig = JSON.stringify([action, settings, permissionBox.value]);
-  if (eaRun.dataset.signature !== runSig) { eaRun.dataset.signature = runSig; eaRun.replaceChildren(el("strong", { text: action }), el("div", { text: settings, cls: permissionBox.value === "bypass" ? "warn" : "muted" })); }
+  syncPromptRow();
+  syncComposerText();
 }
 const orderText = (which) => (partOn("new." + which) ? (which === "after" ? afterBox : checksBox).value.trim() : "");
 function submitTask(startNow = true) {
@@ -1047,7 +1074,8 @@ function submitTask(startNow = true) {
   startWhereLeft(); rememberDraft(); announce(`${start ? "Added" : "Queued"} ${title}`); closeComposer();
 }
 const composeSubtask = (t) => { parentId = t.id; openComposer(); };
-for (const box of [titleBox, promptBox, modelBox, afterBox, checksBox]) box.addEventListener("input", () => { rememberDraft(); syncComposer(); });
+for (const box of [titleBox, promptBox, afterBox, checksBox]) box.addEventListener("input", () => { scheduleRememberDraft(); syncComposerText({ debounceAlike: true }); });
+modelBox.addEventListener("input", () => { scheduleRememberDraft(); syncComposer(); });
 accountBox.addEventListener("change", () => { accountSwap = ""; startPick = null; draft.account = accountBox.value; if (usageOn() && providerBox.value) saveBoardPref("account." + providerBox.value, accountBox.value); });
 providerBox.addEventListener("change", () => startOn(providerBox.value));
 goalBox.addEventListener("change", () => {

@@ -186,6 +186,11 @@ pub fn card_code(source: &str, repo_path: &Path, id: &str) -> String {
     card_code_with_hash(source, &project_hash(repo_path), id)
 }
 
+/// Pure in-memory bucket classification without reading `catalog-v1.json`.
+pub fn classify_bucket(prompt: &str, selection: Option<SelectionOverride>) -> Result<TaskBucket> {
+    resolve_bucket(classify_prompt(prompt).bucket, selection.as_ref())
+}
+
 /// Computes an advisory plan from `prompt`, optional `selection`, and the local catalog in `horizon_dir`.
 pub fn plan(prompt: &str, selection: Option<SelectionOverride>, horizon_dir: &Path) -> Result<AdvisoryPlan> {
     let classified = classify_prompt(prompt);

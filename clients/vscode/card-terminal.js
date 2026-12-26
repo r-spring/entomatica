@@ -42,20 +42,58 @@ function sizeBytes(cols, rows) {
 const readSize = (p) => (p && p.length === 4 ? { cols: p.readUInt16LE(0), rows: p.readUInt16LE(2) } : null);
 
 class FrameParser {
-  constructor(largest = LARGEST_IN) { this.largest = largest; this.buffer = Buffer.alloc(0); }
+  constructor(largest = LARGEST_IN) {
+    this.largest = largest;
+    this.chunks = [];
+    this.head = 0;
+    this.offset = 0;
+    this.buffered = 0;
+    this.hdr = Buffer.allocUnsafe(HEADER);
+  }
+  peekHeader() {
+    const first = this.chunks[this.head];
+    if (first.length - this.offset >= HEADER) {
+      return { tag: first[this.offset], size: first.readUInt32LE(this.offset + 1) };
+    }
+    let copied = 0, ci = this.head, off = this.offset;
+    while (copied < HEADER) {
+      const c = this.chunks[ci], take = Math.min(HEADER - copied, c.length - off);
+      c.copy(this.hdr, copied, off, off + take);
+      copied += take;
+      ci += 1;
+      off = 0;
+    }
+    return { tag: this.hdr[0], size: this.hdr.readUInt32LE(1) };
+  }
+  consume(n, dest) {
+    let copied = 0;
+    while (copied < n) {
+      const c = this.chunks[this.head], avail = c.length - this.offset, take = Math.min(n - copied, avail);
+      if (dest) c.copy(dest, copied, this.offset, this.offset + take);
+      copied += take;
+      this.offset += take;
+      if (this.offset === c.length) { this.head += 1; this.offset = 0; }
+    }
+    this.buffered -= n;
+    if (this.buffered === 0) { this.chunks.length = 0; this.head = 0; this.offset = 0; }
+    else if (this.head >= 64) { this.chunks = this.chunks.slice(this.head); this.head = 0; }
+  }
   push(chunk) {
-    this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : Buffer.from(chunk);
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (buf.length) { this.chunks.push(buf); this.buffered += buf.length; }
     const frames = [];
-    while (this.buffer.length >= HEADER) {
-      const size = this.buffer.readUInt32LE(1);
+    while (this.buffered >= HEADER) {
+      const { tag, size } = this.peekHeader();
       if (size > this.largest) throw new Error(`A frame of ${size} bytes is larger than ${this.largest}`);
-      if (this.buffer.length < HEADER + size) break;
-      frames.push({ tag: this.buffer[0], payload: Buffer.from(this.buffer.subarray(HEADER, HEADER + size)) });
-      this.buffer = this.buffer.subarray(HEADER + size);
+      if (this.buffered < HEADER + size) break;
+      this.consume(HEADER);
+      const payload = Buffer.allocUnsafe(size);
+      if (size > 0) this.consume(size, payload);
+      frames.push({ tag, payload });
     }
     return frames;
   }
-  get pending() { return this.buffer.length; }
+  get pending() { return this.buffered; }
 }
 
 function readSettings(config) {

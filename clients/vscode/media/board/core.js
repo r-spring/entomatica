@@ -17,12 +17,21 @@ let state = {
 };
 let snapshotReady = false;
 
+let cmdVerStr = null, cmdVerCache = new Map();
 function commandAtLeast(least) {
+  const cur = state.command || "";
+  if (cur !== cmdVerStr) { cmdVerStr = cur; cmdVerCache.clear(); }
+  const hit = cmdVerCache.get(least);
+  if (hit !== undefined) return hit;
   const parts = (t) => { const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(t || "").trim()); return m ? m.slice(1).map(Number) : null; };
-  const have = parts(state.command), want = parts(least);
-  if (!have || !want) return false;
-  for (let i = 0; i < 3; i++) if (have[i] !== want[i]) return have[i] > want[i];
-  return true;
+  const have = parts(cur), want = parts(least);
+  let res = false;
+  if (have && want) {
+    res = true;
+    for (let i = 0; i < 3; i++) if (have[i] !== want[i]) { res = have[i] > want[i]; break; }
+  }
+  cmdVerCache.set(least, res);
+  return res;
 }
 const verAt = (v) => () => commandAtLeast(v);
 const finishing = verAt("0.4.0"), handing = verAt("0.5.0"), delivering = verAt("0.9.0"), scheduling = verAt("0.16.0"), delegating = verAt("0.17.0");
@@ -149,12 +158,30 @@ function sameRefs(a, b) {
 }
 const stateHash = (value) => JSON.stringify(value ?? null);
 const taskSig = (t) => (t && t._sig) || "";
-const formatHostDate = (at, _clock, method = "toLocaleString", options = {}) => {
-  const d = new Date(parseTs(at));
-  return Number.isFinite(d.getTime()) ? d[method](undefined, options) : "";
-};
-const clock = (at) => formatHostDate(at, null, "toLocaleTimeString", { hour: "2-digit", minute: "2-digit" });
-const stamp = (at) => formatHostDate(at, null, "toLocaleString");
+const taskRawSig = (t) => (t && (t._rawSig || t._sig)) || "";
+const FMT_STAMP = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
+const FMT_CLOCK = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+const FMT_TIME = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" });
+const FMT_DATE = new Intl.DateTimeFormat(undefined);
+const fmtByRef = new WeakMap(), fmtByKey = new Map();
+function formatHostDate(at, _clock, method = "toLocaleString", options) {
+  const ms = parseTs(at);
+  if (!Number.isFinite(ms)) return "";
+  if (!options || (typeof options === "object" && !Object.keys(options).length)) {
+    const f = method === "toLocaleTimeString" ? FMT_TIME : method === "toLocaleDateString" ? FMT_DATE : FMT_STAMP;
+    return f.format(ms);
+  }
+  let f = typeof options === "object" ? fmtByRef.get(options) : undefined;
+  if (!f) {
+    const key = method + "|" + JSON.stringify(options);
+    f = fmtByKey.get(key);
+    if (!f) { f = new Intl.DateTimeFormat(undefined, options); fmtByKey.set(key, f); }
+    if (typeof options === "object") fmtByRef.set(options, f);
+  }
+  return f.format(ms);
+}
+const clock = (at) => { const ms = parseTs(at); return Number.isFinite(ms) ? FMT_CLOCK.format(ms) : ""; };
+const stamp = (at) => { const ms = parseTs(at); return Number.isFinite(ms) ? FMT_STAMP.format(ms) : ""; };
 const pad2 = (n) => String(n).padStart(2, "0");
 function commandTime(ms, now = Date.now()) {
   const d = new Date(ms);
@@ -223,20 +250,24 @@ function eventWord(e) {
 const MOST_ACTIVITY = 80;
 const timelines = new Map(), delegationSeen = new Map();
 function takeEvents(events) {
+  const touched = new Set();
   for (const e of Array.isArray(events) ? events : []) {
     if (!e || !Number.isFinite(e.id)) continue;
-    if (e.kind === "delegation" && e.id > (delegationSeen.get(String(e.task)) || 0)) delegationSeen.set(String(e.task), e.id);
+    const id = String(e.task);
+    if (e.kind === "delegation" && e.id > (delegationSeen.get(id) || 0)) { delegationSeen.set(id, e.id); touched.add(id); }
     const text = eventWord(e), tip = eventTip(e);
     if (!text) continue;
-    const id = String(e.task), t = Number(e.at) * 1000;
+    const t = Number(e.at) * 1000;
     let list = timelines.get(id);
     if (!list) timelines.set(id, list = []);
     const last = list[list.length - 1];
     if (last && last.id >= e.id) continue;
+    touched.add(id);
     if (last && last.text === text && t - last.t < 60_000) { last.id = e.id; last.t = t; if (e.kind === last.kind) last.n = (last.n || 1) + 1; if (tip) last.tip = tip; continue; }
     list.push({ id: e.id, t, text, kind: e.kind, ...(tip ? { tip } : {}) });
     if (list.length > MOST_ACTIVITY) list.splice(0, list.length - MOST_ACTIVITY);
   }
+  return touched;
 }
 
 // The command's own lanes. An older command sends only `state`.
@@ -336,18 +367,27 @@ function adaptTask(raw) {
   return t;
 }
 function takeBoard(board) {
-  const tasks = Array.isArray(board?.tasks) ? board.tasks.map(adaptTask) : [];
+  const rawTasks = Array.isArray(board?.tasks) ? board.tasks.map(adaptTask) : [];
+  const tasks = sameRefs(rawTasks, state.tasks) ? state.tasks : rawTasks;
   const ids = new Set(tasks.map((t) => t.id));
   for (const id of [...adapted.keys()]) if (!ids.has(id)) { adapted.delete(id); timelines.delete(id); }
-  const live = tasks.filter((t) => t.state === "running" || t.state === "starting").map((t) => t.id);
+  const rawLive = tasks.filter((t) => t.state === "running" || t.state === "starting").map((t) => t.id);
+  const live = sameRefs(rawLive, state.live) ? state.live : rawLive;
   state = { ...state, tasks, live, limit: board?.limit || 0, occupied: board?.occupied || 0, deliver: Number.isInteger(board?.deliver) && board.deliver >= 0 ? board.deliver : null };
   snapshotReady = true;
 }
 const rawOf = (t) => t?._raw || null;
-function refreshTasks() {
+function refreshTasks(touched) {
+  if (touched && !touched.size) return false;
   let changed = false;
-  const tasks = state.tasks.map((t) => { const u = t._raw ? adaptTask(t._raw) : t; if (u !== t) changed = true; return u; });
+  const tasks = state.tasks.map((t) => {
+    if (touched && !touched.has(t.id)) return t;
+    const u = t._raw ? adaptTask(t._raw) : t;
+    if (u !== t) changed = true;
+    return u;
+  });
   if (changed) state = { ...state, tasks };
+  return changed;
 }
 
 function saveLook(patch) {
@@ -373,7 +413,7 @@ globalThis.EntomaticaCore = {
   get snapshotReady() { return snapshotReady; },
   SVG_NS, attrs, appendKids, replaceKids, el, svgEl, setText, setAttr, setCls, optList, fillSelect, choose, field,
   isHighContrast, cssEsc, openDialog, holdDialog, send, button, rpcGate, clampPopup,
-  parseTs, sameRefs, stateHash, taskSig, formatHostDate, clock, stamp, pad2, commandTime,
+  parseTs, sameRefs, stateHash, taskSig, taskRawSig, formatHostDate, clock, stamp, pad2, commandTime,
   commandAtLeast, finishing, handing, delivering, scheduling, delegating, detailOf, changesOf,
   withFeatureSettings, heldForWork,
   takeEvents, adaptTask, takeBoard, refreshTasks, rawOf, saveLook, boardPref, saveBoardPref,

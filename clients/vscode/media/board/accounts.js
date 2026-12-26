@@ -12,8 +12,10 @@ const windowSpan = (minutes) => { const m = Number(minutes); return !Number.isFi
 const windowOf = (w) => (typeof w.of === "string" ? w.of.trim() : ""), scopedWindow = (p, w) => (p === "claude" || p === "antigravity") && !!windowOf(w);
 const windowLabel = (p, w) => { const s = windowSpan(w.minutes), of = windowOf(w); return !of ? `${s} limit` : p === "claude" ? `${of} ${s.toLowerCase()} limit` : `${of} · ${s} limit`; };
 const windowWord = (p, w) => (windowOf(w) ? `${windowOf(w)} ${windowSpan(w.minutes).toLowerCase()}` : windowSpan(w.minutes));
-const limitTime = (at, now = Date.now()) => (new Date(at).toDateString() === new Date(now).toDateString() ? clock(at) : formatHostDate(at, null, "toLocaleString", Math.abs(at - now) > 6 * 86_400_000 ? { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" } : { weekday: "short", hour: "2-digit", minute: "2-digit" }));
-const resetText = (at) => `Resets ${formatHostDate(at, null, "toLocaleString", { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`;
+const LIMIT_LONG_OPTS = { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" };
+const LIMIT_SHORT_OPTS = { weekday: "short", hour: "2-digit", minute: "2-digit" };
+const limitTime = (at, now = Date.now()) => (new Date(at).toDateString() === new Date(now).toDateString() ? clock(at) : formatHostDate(at, null, "toLocaleString", Math.abs(at - now) > 6 * 86_400_000 ? LIMIT_LONG_OPTS : LIMIT_SHORT_OPTS));
+const resetText = (at) => `Resets ${formatHostDate(at, null, "toLocaleString", LIMIT_LONG_OPTS)}`;
 const agoText = (at) => { const a = shortAge(at); return a === "now" ? "just now" : `${a} ago`; };
 const meterKey = (p, w) => `${p}|${windowOf(w)}|${Number(w.minutes) || 0}`;
 const meterDefault = (p, w) => !windowOf(w) || (p === "antigravity" && /gemini/i.test(windowOf(w)));
@@ -122,7 +124,7 @@ const signInAdd = asPart("acct.add", el("select", { ariaLabel: "Add account", ti
 const dailyRefresh = button("Refresh", () => askDaily(), "Read the days again from what this computer kept. No provider is asked.", "b-sec", "refresh"); dailyRefresh.dataset.focusKey = "ac-daily-refresh";
 const dailyBody = el("div", { cls: "ac-daily-b" });
 const dailyBox = el("details", { cls: "ac-daily", hidden: true }, el("summary", { text: "Daily usage", title: "What each sign-in’s windows moved while tasks ran, day by day, for the last 14 days", data: { focusKey: "ac-daily" } }), el("div", { cls: "ac-daily-h" }, dailyRefresh), dailyBody);
-dailyBox.ontoggle = () => { if (dailyBox.open && !dailyAsked) askDaily(); };
+dailyBox.ontoggle = () => { if (!dailyBox.open) return; if (!dailyAsked) askDaily(); else paintDaily(); };
 function askDaily() { dailyAsked = true; dailyBusy = true; send("usageDaily"); paintDaily(); }
 const dailyMoved = (ws) => { const m = (Array.isArray(ws) ? ws : []).filter((w) => w && typeof w.window === "string" && typeof w.points === "number" && Number.isFinite(w.points)); return m.length ? m.map((w) => `${pointsWord(w.points)} ${w.window}`).join(" · ") : "unknown"; };
 function dailyMarks(x) {
@@ -149,7 +151,7 @@ function dailyParts() {
     acNote(typeof d.note === "string" ? d.note.trim() : "", "ac-x ac-daily-note"),
   ].filter(Boolean);
 }
-function paintDaily() { dailyBox.hidden = !scheduling(); if (dailyBox.hidden) return; dailyRefresh.disabled = dailyBusy; const k = stateHash([state.daily, state.dailyError, dailyBusy, [...dailySignIns]]); if (k !== dailyKey) { dailyKey = k; dailyBody.replaceChildren(...dailyParts()); } }
+function paintDaily() { dailyBox.hidden = !scheduling(); if (dailyBox.hidden || !dailyBox.open) return; dailyRefresh.disabled = dailyBusy; const k = stateHash([state.daily, state.dailyError, dailyBusy, [...dailySignIns]]); if (k !== dailyKey) { dailyKey = k; dailyBody.replaceChildren(...dailyParts()); } }
 const takeDaily = (m) => { dailyBusy = false; state = { ...state, daily: m.daily && typeof m.daily === "object" ? m.daily : null, dailyError: typeof m.error === "string" ? m.error : "" }; };
 
 const metersBox = el("div", { cls: "ac-meters", hidden: true, ariaLabel: "Usage meters to show", attr: { role: "group" } });
@@ -215,12 +217,12 @@ function signInEl(r, now, mine = [], peers) {
     mine.length ? runningList(mine) : null, readText || manage ? el("div", { cls: "account-status" }, el("span", { text: readText, title: at ? stamp(at) : "" }), manage) : null);
 }
 function paintSignIns() {
-  if (!usageOn()) return;
+  if (!usageOn() || !boardUi.accounts) return;
   const now = Date.now(), busy = state.usageBusy === true;
   signInRefresh.disabled = busy; signInRefresh.ariaLabel = busy ? "Asking each program" : "Refresh"; signInRefresh.querySelector?.(".ic")?.classList.toggle("spin", busy);
   const newest = Math.max(0, ...state.usage.map((r) => usageMs(r.at)));
   if (String(newest || "") !== (signInAge.dataset.age || "")) { const age = newest ? ageSpan(newest, "full") : el("span", { cls: "age", hidden: true }); signInAge.replaceWith(age); signInAge = age; }
-  paintDaily(); if (!boardUi.accounts) return;
+  paintDaily();
   const filter = boardUi.accountsProvider || "", rows = shownSignIns(), live = runningNow();
   const key = stateHash([state.usage, state.limits, state.accounts, busy, filter, [...signInOpen], Math.floor(now / 60_000), rows.length, live.map(runSig), modelsRev, metersOpen, state.look?.meters, partsSig()]);
   if (key === signInsKey) return;

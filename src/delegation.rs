@@ -54,7 +54,7 @@ impl Grant {
 }
 
 pub fn auto_delegate_enabled(db: &Board) -> bool { on_by_default(&db.db) }
-fn on_by_default(db: &Connection) -> bool {
+pub(super) fn on_by_default(db: &Connection) -> bool {
     let kept: Option<String> = db.query_row("SELECT value FROM prefs WHERE key='ui.auto_delegate'", [], |r| r.get(0)).optional().ok().flatten();
     !matches!(kept.unwrap_or_default().trim().to_ascii_lowercase().as_str(), "0" | "false" | "off")
 }
@@ -71,6 +71,7 @@ fn grant(db: &Connection, id: u32) -> Result<Option<Grant>> {
     Ok(fact(db, id, "delegation")?.and_then(|t| serde_json::from_str::<Grant>(&t).ok()).filter(|g| !g.auto || on_by_default(db)))
 }
 pub(super) fn counts(db: &Connection, grant: &Value) -> bool { grant["auto"] != true || on_by_default(db) }
+pub(super) fn counts_with(grant: &Value, auto_on: bool) -> bool { grant["auto"] != true || auto_on }
 fn parent(db: &Connection, id: u32) -> Result<Option<u32>> {
     Ok(db.query_row("SELECT parent FROM tasks WHERE id=?1", [id], |r| r.get::<_, Option<u32>>(0)).optional()?.flatten())
 }
@@ -86,12 +87,16 @@ fn holder(db: &Connection, id: u32) -> Result<Option<(u32, u32)>> {
     Ok(None)
 }
 
-/// Every task below `id` by parent, with its state and how many levels below it is.
-pub(crate) fn descendants(all: &[(u32, Option<u32>, String)], id: u32) -> Vec<(u32, String, u32)> {
-    let mut children: HashMap<u32, Vec<(u32, &str)>> = HashMap::new();
+/// Pre-indexed parent -> children adjacency map for O(N) multi-grant traversal.
+pub(super) fn children_index<'a>(all: &'a [(u32, Option<u32>, String)]) -> HashMap<u32, Vec<(u32, &'a str)>> {
+    let mut children: HashMap<u32, Vec<(u32, &'a str)>> = HashMap::new();
     for (task, above, state) in all {
         if let Some(p) = *above { children.entry(p).or_default().push((*task, state.as_str())); }
     }
+    children
+}
+
+pub(super) fn descendants_from(children: &HashMap<u32, Vec<(u32, &str)>>, id: u32) -> Vec<(u32, String, u32)> {
     let (mut out, mut seen, mut queue) = (Vec::new(), HashSet::from([id]), VecDeque::from([(id, 0u32)]));
     while let Some((cur, depth)) = queue.pop_front() {
         if depth >= 64 { continue; }
@@ -100,6 +105,11 @@ pub(crate) fn descendants(all: &[(u32, Option<u32>, String)], id: u32) -> Vec<(u
         }
     }
     out
+}
+
+/// Every task below `id` by parent, with its state and how many levels below it is.
+pub(crate) fn descendants(all: &[(u32, Option<u32>, String)], id: u32) -> Vec<(u32, String, u32)> {
+    descendants_from(&children_index(all), id)
 }
 
 fn opened_under(db: &Connection, holder: u32) -> Result<Vec<(u32, String, u32)>> {

@@ -50,19 +50,25 @@
   const pure = { forest, flatten, tally, tallyWords, tookOf, duration, pair, merge, inOrder, size };
   if (typeof module === "object" && module.exports) { module.exports = pure; return; }
 
-  const agentsOf = new Map(), folds = new Map(), strips = new Set(), openCalls = new Set();
-  let view = null, asked = "", log = null, queued = false;
+  const agentsOf = new Map(), agentRevs = new Map(), folds = new Map(), strips = new Set(), openCalls = new Set();
+  let view = null, asked = "", log = null, queued = false, globalRev = 0, anyShown = false, hasRunning = false;
   const has = (id) => !!agentsOf.get(String(id))?.size;
+  const bumpTask = (id) => { globalRev += 1; agentRevs.set(id, (agentRevs.get(id) || 0) + 1); };
+  const recomputeRunning = () => {
+    hasRunning = false;
+    for (const m of agentsOf.values()) for (const a of m.values()) if (a.state === "running" && a.started) { hasRunning = true; return; }
+  };
   const later = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; paint(); }); } };
 
   function receive(m) {
-    if (m.type === "agentsClear") { agentsOf.clear(); later(); return; }
+    if (m.type === "agentsClear") { agentsOf.clear(); agentRevs.clear(); globalRev += 1; hasRunning = false; later(); return; }
     const id = String(m.id);
     if (m.type === "agents") {
       const had = has(id), kept = m.reset ? new Map() : agentsOf.get(id) || new Map();
       for (const a of Array.isArray(m.agents) ? m.agents : []) if (a && typeof a.id === "string") kept.set(a.id, a);
       for (const gone of Array.isArray(m.gone) ? m.gone : []) kept.delete(gone);
-      if (kept.size) agentsOf.set(id, kept); else agentsOf.delete(id);
+      if (kept.size) { agentsOf.set(id, kept); anyShown = true; } else agentsOf.delete(id);
+      bumpTask(id); recomputeRunning();
       if (had !== has(id)) queueRender();
       later(); return;
     }
@@ -77,7 +83,7 @@
     log.error = typeof m.error === "string" ? m.error : "";
     merge(log.entries, fresh); log.rev += 1; later();
   }
-  const reset = () => { agentsOf.clear(); folds.clear(); strips.clear(); openCalls.clear(); view = null; log = null; asked = ""; };
+  const reset = () => { agentsOf.clear(); agentRevs.clear(); folds.clear(); strips.clear(); openCalls.clear(); view = null; log = null; asked = ""; globalRev += 1; anyShown = false; hasRunning = false; };
 
   const stateIcon = (s) => el("span", { cls: `sti ${s.cls}`, title: s.tip ? `${s.word}. ${s.tip}` : s.word }, icon(s.icon));
   const lineMarks = (r) => (r.lines.length || !r.root ? el("span", { cls: "ag-g", attr: { "aria-hidden": "true" } }, r.lines.map((on) => el("i", { cls: on ? "v" : "" })), el("i", { cls: r.last ? "b last" : "b" })) : null);
@@ -87,7 +93,7 @@
 
   function rowEl(row, full) {
     const n = row.node, a = n.agent, t = n.sub;
-    const fold = n.kids.length ? el("button", { type: "button", cls: "ag-fold", title: row.open ? "Fold what is under it" : `Show the ${size(n.kids)} under it`, ariaLabel: `${row.open ? "Fold" : "Unfold"} ${t ? t.title : a.title}`, attr: { "aria-expanded": String(row.open) }, data: { focusKey: `agf:${n.key}` }, onclick: (e) => { e.stopPropagation(); folds.set(n.key, !row.open); paint(); } }, icon(row.open ? "down" : "right")) : el("span", { cls: "ag-fold" });
+    const fold = n.kids.length ? el("button", { type: "button", cls: "ag-fold", title: row.open ? "Fold what is under it" : `Show the ${size(n.kids)} under it`, ariaLabel: `${row.open ? "Fold" : "Unfold"} ${t ? t.title : a.title}`, attr: { "aria-expanded": String(row.open) }, data: { focusKey: `agf:${n.key}` }, onclick: (e) => { e.stopPropagation(); folds.set(n.key, !row.open); bumpTask(n.task); paint(); } }, icon(row.open ? "down" : "right")) : el("span", { cls: "ag-fold" });
     if (t) {
       const { word, cls } = STATUS_INFO[columnOf(t)];
       return el("li", { cls: `ag-row ${cls}`, data: { provider: providerKey(t) } }, lineMarks(row), fold,
@@ -107,10 +113,16 @@
 
   const strip = (t) => el("div", { cls: "ag-strip", hidden: true, data: { agents: t.id } });
   function paintStrip(node) {
-    const id = node.dataset.agents, own = agentsOf.get(id); node.hidden = !own?.size;
-    if (node.hidden) { node.replaceChildren(); node._ag = null; return; }
+    const id = node.dataset.agents, own = agentsOf.get(id), rev = `${agentRevs.get(id) || 0}|${modelsRev}`;
+    if (!own?.size) {
+      if (!node.hidden) { node.hidden = true; node.replaceChildren(); node._ag = null; }
+      node._agRev = rev;
+      return;
+    }
+    if (node._agRev === rev && !node.hidden && node._ag && node.contains(node._ag.head)) return;
+    node.hidden = false; node._agRev = rev;
     if (!node._ag || !node.contains(node._ag.head)) {
-      const head = el("button", { type: "button", cls: "ag-head", data: { focusKey: `ags:${id}` }, onclick: (e) => { e.stopPropagation(); strips[strips.has(id) ? "delete" : "add"](id); paint(); } }), list = el("ul", { cls: "ag-rows", ariaLabel: "Agents" });
+      const head = el("button", { type: "button", cls: "ag-head", data: { focusKey: `ags:${id}` }, onclick: (e) => { e.stopPropagation(); strips[strips.has(id) ? "delete" : "add"](id); bumpTask(id); paint(); } }), list = el("ul", { cls: "ag-rows", ariaLabel: "Agents" });
       node.replaceChildren(head, list); node._ag = { head, list, text: "" };
     }
     const { head, list } = node._ag, whole = strips.has(id), nodes = forest(agentsOf, id), n = tally(own.values());
@@ -124,7 +136,10 @@
   const section = (t) => (!has(t.id) && !(state.tasks || []).some((k) => k.parentId === t.id) ? null : el("ul", { cls: "ag-rows ag-tree", ariaLabel: "Agents and subtasks", data: { agentsTree: t.id } }));
   const findNode = (nodes, key) => { for (const n of nodes) { const hit = n.key === key ? n : findNode(n.kids, key); if (hit) return hit; } return null; };
   function paintTree(list) {
-    const id = list.dataset.agentsTree, under = list.dataset.under;
+    const id = list.dataset.agentsTree, under = list.dataset.under || "";
+    const rev = under ? `${agentRevs.get(id) || 0}|${modelsRev}` : `${globalRev}|${modelsRev}|${state.command || ""}`;
+    if (list._agRev === rev && (under || list._agTasks === state.tasks)) return;
+    list._agRev = rev; if (!under) list._agTasks = state.tasks;
     let nodes = forest(agentsOf, id, under ? null : state.tasks || []); if (under) nodes = findNode(nodes, `${id}:${under}`)?.kids || [];
     drawRows(list, flatten(nodes, { open: opener(size(nodes)) }).map((r) => ({ ...r, root: false })), true);
     const sec = list.closest(".ag-kids"); if (sec) sec.hidden = !nodes.length;
@@ -201,10 +216,13 @@
     if (view && !viewed()) leave();
     const want = view ? `${view.id}:${view.agent}` : "";
     if (want !== asked) { asked = want; send("agentOpen", view ? { id: Number(view.id), agent: view.agent } : {}); }
-    for (const n of boardRoot.querySelectorAll("[data-agents]")) paintStrip(n);
-    for (const n of boardRoot.querySelectorAll("[data-agents-tree]")) paintTree(n);
-    for (const n of boardRoot.querySelectorAll(".ag-card")) paintCard(n);
+    if (agentsOf.size || anyShown) {
+      for (const n of boardRoot.querySelectorAll("[data-agents]")) paintStrip(n);
+      if (!agentsOf.size) anyShown = false;
+    }
+    if (boardUi.sel) for (const n of boardRoot.querySelectorAll("[data-agents-tree]")) paintTree(n);
+    if (view) for (const n of boardRoot.querySelectorAll(".ag-card")) paintCard(n);
   }
-  const tick = () => { const now = Date.now() / 1000; for (const n of boardRoot.querySelectorAll("[data-ag-since]")) setText(n, duration(now - Number(n.dataset.agSince))); };
+  const tick = () => { if (document.hidden || !hasRunning) return; const now = Date.now() / 1000; for (const n of boardRoot.querySelectorAll("[data-ag-since]")) setText(n, duration(now - Number(n.dataset.agSince))); };
   root.BoardAgents = { ...pure, receive, reset, paint, tick, strip, section, card, sig, leave, show, has };
 })(typeof globalThis !== "undefined" ? globalThis : this);

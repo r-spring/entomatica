@@ -49,7 +49,7 @@ function dragTile(tile, from) {
   const own = boxes[mine], span = own.bottom - own.top + (boxes.length > 1 ? boxes[1].top - boxes[0].bottom : 0), side = lane.getBoundingClientRect();
   const slide = (block, by, across = 0) => { for (const n of block) n.style.transform = by || across ? `translate(${across / scale}px, ${by / scale}px)` : ""; };
   for (const n of blocks[mine]) n.classList.add("lifted");
-  let x = from.x, y = from.y, to = mine, frame;
+  let x = from.x, y = from.y, to = mine, moveRaf = null, creepFrame = null;
   const place = () => {
     if (docks && (docks.over(x, y) || x < side.left || x > side.right || y < boxes[0].top || y > boxes.at(-1).bottom)) {
       to = mine; blocks.forEach((b, i) => slide(b, i === mine ? y - from.y : 0, i === mine ? x - from.x : 0)); return;
@@ -62,11 +62,33 @@ function dragTile(tile, from) {
       to += up ? 1 : down ? -1 : 0; slide(blocks[i], up ? -span : down ? span : 0);
     });
   };
-  const creep = () => { frame = requestAnimationFrame(creep); if (!scroller) return; const v = scroller.getBoundingClientRect(), was = scroller.scrollTop; if (y < v.top + 32) scroller.scrollTop -= 8; else if (y > v.bottom - 32) scroller.scrollTop += 8; if (scroller.scrollTop !== was) place(); };
-  frame = requestAnimationFrame(creep);
+  const creep = () => {
+    creepFrame = null;
+    if (!scroller) return;
+    const v = scroller.getBoundingClientRect(), was = scroller.scrollTop;
+    if (y < v.top + 32) scroller.scrollTop -= 8;
+    else if (y > v.bottom - 32) scroller.scrollTop += 8;
+    else return;
+    if (scroller.scrollTop !== was) { place(); creepFrame = requestAnimationFrame(creep); }
+  };
+  const maybeCreep = () => {
+    if (!scroller || creepFrame !== null) return;
+    const v = scroller.getBoundingClientRect();
+    if (y < v.top + 32 || y > v.bottom - 32) creepFrame = requestAnimationFrame(creep);
+  };
   return {
-    move: (e) => { x = e.clientX; y = e.clientY; place(); },
-    end: (done) => { const dropped = docks?.end(done, x, y); cancelAnimationFrame(frame); lane.classList.remove("arranging"); for (const b of blocks) { slide(b, 0); for (const n of b) n.classList.remove("lifted"); } if (done && !dropped) placeTile(blocks, mine, to); },
+    move: (e) => {
+      x = e.clientX; y = e.clientY;
+      if (moveRaf === null) moveRaf = requestAnimationFrame(() => { moveRaf = null; place(); maybeCreep(); });
+    },
+    end: (done) => {
+      if (moveRaf !== null) { cancelAnimationFrame(moveRaf); moveRaf = null; if (done) place(); }
+      if (creepFrame !== null) { cancelAnimationFrame(creepFrame); creepFrame = null; }
+      const dropped = docks?.end(done, x, y);
+      lane.classList.remove("arranging");
+      for (const b of blocks) { slide(b, 0); for (const n of b) n.classList.remove("lifted"); }
+      if (done && !dropped) placeTile(blocks, mine, to);
+    },
   };
 }
 

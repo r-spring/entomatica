@@ -34,13 +34,16 @@ struct Request {
 #[derive(Deserialize)]
 struct AgentRef { id: u32, agent: String }
 
-struct Feed<W: Write> { out: W, said: Option<String> }
+struct Feed<W: Write> { out: W, buf: Vec<u8>, said: Option<String> }
 impl<W: Write> Feed<W> {
+    fn new(out: W) -> Self { Self { out, buf: Vec::with_capacity(8192), said: None } }
     fn send(&mut self, kind: &str, body: Value) -> io::Result<()> {
         #[derive(Serialize)]
         struct Line<'a> { #[serde(rename = "type")] kind: &'a str, #[serde(flatten)] body: Value }
-        serde_json::to_writer(&mut self.out, &Line { kind, body })?;
-        self.out.write_all(b"\n")?;
+        self.buf.clear();
+        serde_json::to_writer(&mut self.buf, &Line { kind, body })?;
+        self.buf.push(b'\n');
+        self.out.write_all(&self.buf)?;
         self.out.flush()?;
         if kind != "error" { self.said = None; }
         Ok(())
@@ -80,7 +83,7 @@ impl Tracked<Value> {
 
 pub fn follow(db: &mut Board, backlog: u32) -> Result<u8> {
     let requests = listen();
-    let mut feed = Feed { out: io::stdout().lock(), said: None };
+    let mut feed = Feed::new(io::stdout().lock());
     let _ = run(db, backlog, &requests, &mut feed);
     Ok(0)
 }
@@ -237,6 +240,7 @@ fn run<W: Write>(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, fee
     let (mut look_t, mut accounts_t, mut limits_t, mut usage_t) = (Tracked::new("look"), Tracked::new("accounts"), Tracked::new("limits"), Tracked::new("usage"));
     prefs_t.update_res(feed, prefs_val(db), "Cannot read the board's preferences")?;
     let mut horizon_stamp = crate::horizon::feed_stamp(db);
+    let mut horizon_auto = crate::horizon::auto_enabled(db);
     horizon_t.update(feed, crate::horizon::status_value(db))?;
 
     let look_file = home::look_file().ok();
@@ -280,7 +284,11 @@ fn run<W: Write>(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, fee
             send_board(db, feed, &mut sent_board, refresh)?;
             send_events(db, feed, &mut cursor)?;
             prefs_t.update_res(feed, prefs_val(db), "Cannot read the board's preferences")?;
-            horizon_t.update(feed, crate::horizon::status_value(db))?;
+            let auto_now = crate::horizon::auto_enabled(db);
+            if refresh || auto_now || auto_now != horizon_auto {
+                horizon_auto = auto_now;
+                horizon_t.update(feed, crate::horizon::status_value(db))?;
+            }
             (reopened, sourced) = (true, false);
         } else if looked.elapsed() >= LOOK_AGAIN {
             looked = Instant::now();

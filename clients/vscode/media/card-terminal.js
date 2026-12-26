@@ -46,16 +46,34 @@
   const frame = (fn) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(fn) : setTimeout(fn, 16));
   const unframe = (h) => (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame(h) : clearTimeout(h));
   const managers = new Set();
+  const anyCards = () => { for (const m of managers) if (m.size) return true; return false; };
   const stopSweep = () => { if (sweepTimer !== null) { clearInterval(sweepTimer); sweepTimer = null; } };
-  const ensureSweep = () => { if (sweepTimer === null) sweepTimer = setInterval(() => { for (const m of managers) if (m.size) m.sweep(); if (!managers.size) stopSweep(); }, 2000); };
+  const ensureSweep = () => {
+    if (sweepTimer === null && anyCards()) sweepTimer = setInterval(() => {
+      let live = false;
+      for (const m of managers) if (m.size) { m.sweep(); if (m.size) live = true; }
+      if (!live) stopSweep();
+    }, 2000);
+  };
 
   window.createCardTerminals = (send, options = {}) => {
-    const cards = new Map();
-    let gens = 0;
+    const cards = new Map(), cardsByN = new Map();
+    let gens = 0, cachedStamp = null, cachedTheme = null, cachedThemeKey = '', cachedEditorFont = '';
+    const readTheme = () => {
+      const stamp = `${typeof BoardTheme === 'object' && BoardTheme.rev ? BoardTheme.rev() : 0}|${document.body.className}`;
+      if (stamp !== cachedStamp) {
+        cachedStamp = stamp;
+        const st = getComputedStyle(document.body);
+        cachedTheme = themeOf(st);
+        cachedThemeKey = JSON.stringify(cachedTheme);
+        cachedEditorFont = st.getPropertyValue('--vscode-editor-font-family').trim() || 'monospace';
+      }
+      return { theme: cachedTheme, themeKey: cachedThemeKey, editorFont: cachedEditorFont };
+    };
     const termOptions = (s) => {
-      const st = getComputedStyle(document.body);
-      return { fontFamily: (s.fontFamily || '').trim() || st.getPropertyValue('--vscode-editor-font-family').trim() || 'monospace',
-        fontSize: s.fontSize || 12, scrollback: Number.isInteger(s.scrollback) ? s.scrollback : 2000, cursorBlink: s.cursorBlink === true, theme: themeOf(st) };
+      const { theme, themeKey, editorFont } = readTheme();
+      return { fontFamily: (s.fontFamily || '').trim() || editorFont,
+        fontSize: s.fontSize || 12, scrollback: Number.isInteger(s.scrollback) ? s.scrollback : 2000, cursorBlink: s.cursorBlink === true, theme, themeKey };
     };
     const status = (c, text) => { if (c.status.textContent !== text) c.status.textContent = text; };
     const live = (c) => c.state === 'live';
@@ -81,7 +99,7 @@
     const scheduleMount = (c) => { if (!c.disposed && !c.open && c.mountRaf === undefined) c.mountRaf = frame(() => { c.mountRaf = undefined; mount(c); }); };
     const init = (c, settings) => {
       if (c.disposed || c.term || !hasXterm()) return;
-      const initial = termOptions(settings); c.themeKey = JSON.stringify(initial.theme);
+      const { themeKey, ...initial } = termOptions(settings); c.themeKey = themeKey;
       c.term = new globalThis.Terminal({ documentOverride: termDocument, ...initial, disableStdin: true, allowProposedApi: false });
       c.fit = new globalThis.FitAddon.FitAddon(); c.term.loadAddon(c.fit);
       c.term.onData((data) => { if (!c.disposed && live(c)) send('cardTermInput', { id: c.n, gen: c.gen, data }); });
@@ -103,6 +121,8 @@
       if (c.mountRaf !== undefined) unframe(c.mountRaf);
       c.observer?.disconnect(); try { c.term?.dispose(); } catch {}
       c.term = undefined; cards.delete(c.id);
+      if (cardsByN.get(c.n) === c) cardsByN.delete(c.n);
+      if (!anyCards()) stopSweep();
     };
     const fallBack = (c, reason) => { if (!c.fellBack) { c.fellBack = true; dispose(c, false); options.onFallback?.(c.id, reason); } };
     const make = (t, settings) => {
@@ -129,23 +149,25 @@
     };
     const manager = {
       view(t, settings = {}) {
-        const card = cards.get(t.id) || cards.set(t.id, make(t, settings)).get(t.id);
+        let card = cards.get(t.id);
+        if (!card) { card = make(t, settings); cards.set(t.id, card); cardsByN.set(t.n, card); }
+        ensureSweep();
         card.away = 0;
         if (settings.height && settings.height !== card.height) { card.height = settings.height; card.screen.style.height = `${settings.height}px`; }
         if (card.term) {
-          const next = termOptions(settings), key = JSON.stringify(next.theme);
+          const next = termOptions(settings);
           for (const k of ['fontFamily', 'fontSize', 'scrollback', 'cursorBlink']) if (card.term.options[k] !== next[k]) card.term.options[k] = next[k];
-          if (card.themeKey !== key) { card.themeKey = key; card.term.options.theme = next.theme; }
+          if (card.themeKey !== next.themeKey) { card.themeKey = next.themeKey; card.term.options.theme = next.theme; }
         }
         scheduleMount(card); return card.node;
       },
-      message(m) { const c = [...cards.values()].find((x) => x.n === m.id); if (c && m.gen === c.gen) MSG[m.type]?.(c, m); },
+      message(m) { const c = cardsByN.get(m.id); if (c && m.gen === c.gen) MSG[m.type]?.(c, m); },
       focus(id) { const c = cards.get(id); if (c?.term && c.open) c.term.focus(); },
       sweep() { for (const c of [...cards.values()]) { if (c.node.isConnected) c.away = 0; else if (++c.away >= 2) dispose(c); } },
-      dispose() { for (const c of [...cards.values()]) dispose(c); managers.delete(manager); if (!managers.size) stopSweep(); },
+      dispose() { for (const c of [...cards.values()]) dispose(c); managers.delete(manager); if (!anyCards()) stopSweep(); },
       get size() { return cards.size; },
     };
-    managers.add(manager); ensureSweep();
+    managers.add(manager);
     return manager;
   };
   window.addEventListener('message', (e) => { if (typeof e.data?.type === 'string' && e.data.type.startsWith('cardTerm')) for (const mgr of managers) mgr.message(e.data); });

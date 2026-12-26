@@ -98,6 +98,26 @@ function locate(rows, start, end) {
   return anchor;
 }
 
+function indexReviewRows(rows) {
+  const ranges = [], rowIndex = new Map();
+  let lastHunk = -1;
+  walkDiff(rows, (s) => {
+    if (s.sign === '\\') return false;
+    if (ranges.length && ranges[ranges.length - 1][1] === s.i - 1 && lastHunk === s.hunkRow) ranges[ranges.length - 1][1] = s.i;
+    else { ranges.push([s.i, s.i]); lastHunk = s.hunkRow; }
+    if (s.sign === ' ' || s.sign === '-') {
+      const k = `${s.oldFile}\0old\0${s.oldLine}`;
+      if (!rowIndex.has(k)) rowIndex.set(k, s.i);
+    }
+    if (s.sign === ' ' || s.sign === '+') {
+      const k = `${s.newFile}\0new\0${s.newLine}`;
+      if (!rowIndex.has(k)) rowIndex.set(k, s.i);
+    }
+    return false;
+  });
+  return { ranges, rowIndex };
+}
+
 function rowOf(rows, note) {
   let found = -1;
   walkDiff(rows, (s) => {
@@ -139,7 +159,7 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
     dropThreads(review);
     review.notes = notes || [];
     for (const note of review.notes) {
-      const row = rowOf(review.rows, note);
+      const row = review.rowIndex ? (review.rowIndex.get(`${note.file}\0${note.side}\0${note.line}`) ?? -1) : rowOf(review.rows, note);
       if (row < 0) continue;
       const comment = { body: note.body, mode: vscode.CommentMode.Preview, author: { name: `Note ${note.id} \u00b7 ${note.file} L${note.line} (${note.side})` }, contextValue: 'entomatica.reviewNote' };
       const thread = controller.createCommentThread(review.uri, new vscode.Range(row, 0, row, 0), [comment]);
@@ -166,11 +186,12 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
     if (id === undefined) { const picked = await pickTask('Its diff opens as a read-only document.'); if (!picked) return undefined; ({ id, title } = picked); }
     const summary = await json(['review', 'diff', String(id), '--json']);
     const { text } = reviewText(summary), rows = text.split(/\r?\n/);
-    const ranges = commentRanges(rows).map(([a, b]) => new vscode.Range(a, 0, b, 0));
+    const { ranges: rawRanges, rowIndex } = indexReviewRows(rows);
+    const ranges = rawRanges.map(([a, b]) => new vscode.Range(a, 0, b, 0));
     const uri = vscode.Uri.parse(`${SCHEME}:/${id}/review-${String(summary.head || '').slice(0, 8)}.diff`);
     const old = reviewFor(uri);
     if (old) dropThreads(old);
-    const review = { id: String(id), title: title || `#${id}`, summary, text, rows, ranges, uri, threads: [], notes: [], busy: false };
+    const review = { id: String(id), title: title || `#${id}`, summary, text, rows, rowIndex, ranges, uri, threads: [], notes: [], busy: false };
     reviews.set(uri.toString(), review);
     if (old) changed.fire(uri);
     await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(uri), { preview: false });

@@ -41,7 +41,7 @@ function placeTools() {
   const foot = eaBar.hidden ? boardRoot.querySelector(".ws-utilities") : null;
   if (!eaTools.every((n) => n.parentNode === (foot || eaBar))) { if (foot) foot.append(...eaTools); else eaSearch.before(...eaTools); }
 }
-let paletteSig = "";
+let paletteSig = "", paletteChoicesRef = null;
 function eaSyncHeader() {
   syncSettings();
   eaBar.hidden = state.mode !== "board" || !!LOOK_IMPLS[currentLook()]?.workspace; placeTools();
@@ -57,9 +57,13 @@ function eaSyncHeader() {
     setText(eaFinishClean, `Finish clean (${cleanReview.length})`);
     eaFinishClean.title = `Finish ${cleanReview.length} clean Review ${cleanReview.length === 1 ? "card" : "cards"} in radar order (${cleanReview.map((id) => `#${id}`).join(", ")}), skipping any that conflict.`;
   }
-  const choices = [...BoardTheme.choices(state.look), ["edit", "Edit appearance…"]], sig = JSON.stringify(choices), palette = state.look?.palette || "editor";
-  if (sig !== paletteSig) { paletteSig = sig; fillSelect(eaPalette, choices); }
-  eaPalette.value = choices.some(([v]) => v === palette) ? palette : "editor";
+  const rawChoices = BoardTheme.choices(state.look), palette = state.look?.palette || "editor";
+  if (rawChoices !== paletteChoicesRef) {
+    paletteChoicesRef = rawChoices;
+    const choices = [...rawChoices, ["edit", "Edit appearance…"]], sig = JSON.stringify(choices);
+    if (sig !== paletteSig) { paletteSig = sig; fillSelect(eaPalette, choices); }
+  }
+  eaPalette.value = rawChoices.some(([v]) => v === palette) ? palette : "editor";
   eaPalette.title = isHighContrast() ? "High contrast keeps the editor’s colors" : "Appearance · shared by every board and client";
   const added = ea.created && renderTasksById.get(ea.created);
   if (added) { announce(added.title + " · " + STATUS_INFO[columnOf(added)].word); ea.created = ""; }
