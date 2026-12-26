@@ -3246,6 +3246,75 @@ fn command() -> Result<u8> {
             }
             return paused(o.has("pause"), outcome.map(|()| 0));
         }
+        "conflicts" => {
+            let o = Opts::parse(args, &[], &["json"])?;
+            ensure!(o.rest.is_empty(), "Use conflicts [--json]");
+            let radar = crate::conflicts::radar(&mut db)?;
+            if o.has("json") {
+                println!("{}", serde_json::to_string(&radar)?);
+            } else if radar.tasks.is_empty() {
+                println!("No open worktree branches to check against {}.", radar.onto);
+            } else {
+                println!("Conflict radar against {}:", radar.onto);
+                for t in &radar.tasks {
+                    let main_note = if t.conflicts_with_main.is_empty() {
+                        "clean vs main".to_owned()
+                    } else {
+                        format!("CONFLICTS with {}: {}", radar.onto, t.conflicts_with_main.join(", "))
+                    };
+                    let pair_note = if t.conflicts_with.is_empty() {
+                        String::new()
+                    } else {
+                        let peers: Vec<String> = t
+                            .conflicts_with
+                            .iter()
+                            .map(|p| format!("#{} ({})", p.id, p.files.join(", ")))
+                            .collect();
+                        format!(" | may conflict with {}", peers.join("; "))
+                    };
+                    println!("  #{}{}  {}{}", t.id, if t.dirty { " (dirty)" } else { "" }, main_note, pair_note);
+                }
+                if !radar.clean_review.is_empty() {
+                    let list: Vec<String> = radar.clean_review.iter().map(|id| format!("#{id}")).collect();
+                    println!("Clean in Review (finish order): {}", list.join(", "));
+                }
+            }
+        }
+        "prepare-resolve" => {
+            user_only("prepares a task's worktree to resolve merge conflicts")?;
+            let o = Opts::parse(args, &[], &["json"])?;
+            let id = target(o.one("prepare-resolve ID [--json]")?)?;
+            let res = crate::conflicts::prepare_resolve(&mut db, id)?;
+            if o.has("json") {
+                println!("{}", serde_json::to_string(&res)?);
+            } else {
+                let status = res.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                match status {
+                    "up_to_date" => println!("Task #{id} is already up to date with {}.", res["onto"].as_str().unwrap_or("main")),
+                    "clean" => println!("Merged {} cleanly into #{id}; ready for Finish.", res["onto"].as_str().unwrap_or("main")),
+                    "conflicts" => {
+                        let files: Vec<&str> = res["files"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                            .unwrap_or_default();
+                        println!("Prepared merge conflicts for #{id} in: {}", files.join(", "));
+                    }
+                    _ => println!("{res}"),
+                }
+            }
+        }
+        "sync-main" => {
+            user_only("merges the project's branch into a clean task worktree")?;
+            let o = Opts::parse(args, &[], &["json"])?;
+            let id = target(o.one("sync-main ID [--json]")?)?;
+            let res = crate::conflicts::sync_main(&mut db, id)?;
+            if o.has("json") {
+                println!("{}", serde_json::to_string(&res)?);
+            } else {
+                let status = res.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                println!("Task #{id}: {status}");
+            }
+        }
         "check" => {
             user_only("runs a task's checks: they are commands run in the user's name")?;
             let o = Opts::parse(args, &["timeout"], &["pause", "catalogue", "json"])?;

@@ -693,6 +693,21 @@ function noticeChips(t) {
       const tip = String((finFact && finFact.text) || (finLog && finLog.error) || "The last Finish stopped.").split(/\r?\n/)[0];
       chips.push(keepChip(asPart("card.finishStopped", chipEl("Finish stopped", "err", tip))));
     }
+    const cf = conflictOf(t);
+    if (cf) {
+      const mainFiles = Array.isArray(cf.conflicts_with_main) ? cf.conflicts_with_main : [];
+      const peers = Array.isArray(cf.conflicts_with) ? cf.conflicts_with : [];
+      const onto = state.conflicts?.onto || "main";
+      if (mainFiles.length) {
+        chips.push(keepChip(asPart("card.conflicts", chipEl(`Conflicts with ${onto}`, "err",
+          `Merge simulation shows conflicts with ${onto} in: ${mainFiles.join(", ")}. Open the card to resolve.`))));
+      } else if (peers.length) {
+        const peerIds = peers.map((p) => `#${p.id}`).join(", ");
+        const detail = peers.map((p) => `#${p.id} (${(p.files || []).join(", ")})`).join("; ");
+        chips.push(keepChip(asPart("card.conflicts", chipEl(`May conflict with ${peerIds}`, "warn",
+          `Simulated pairwise merge shows overlapping edits with ${detail}. Finish one first.`))));
+      }
+    }
   }
   return chips;
 }
@@ -785,7 +800,7 @@ function nowBlocks(t) {
     blocks.push(el("p", { className: "muted", textContent: `${scheduleWords(t)}. An editor window with this board open starts it by itself then, once a slot is free, as Start would. Start stays available, and starting it now cancels the schedule.` }));
     if (held) blocks.push(el("p", { className: "warn", role: "status", textContent: `Its time has come, but ${held} It waits for your Start, and its schedule is kept.` }));
   }
-  blocks.push(finishStopView(t), ...deliveryView(t));
+  blocks.push(finishStopView(t), conflictRadarView(t), ...deliveryView(t));
   return blocks;
 }
 
@@ -815,6 +830,34 @@ function deliveryView(t) {
   if (d) out.push(asPart(d.ok ? "open.delivery" : "", el("p", { className: d.ok ? "ln plain" : "ln warn", title: d.at ? stamp(d.at) : "" }, icon(d.ok ? "done" : "alert"), el("span", { textContent: d.text + (d.at ? ` · ${clock(d.at)}` : "") }))));
   if (t.deliveryWaits) out.push(el("p", { className: "muted", textContent: t.deliveryWaits }));
   return out;
+}
+function conflictOf(t) {
+  if (!t || !t.isolated || t.state === "done") return null;
+  const list = state.conflicts?.tasks;
+  if (!Array.isArray(list)) return null;
+  return list.find((row) => row && row.id === t.n) || null;
+}
+function conflictRadarView(t) {
+  if (!finishing() || finishStopped(t)) return null;
+  const cf = conflictOf(t);
+  if (!cf) return null;
+  const onto = state.conflicts?.onto || "main";
+  const mainFiles = Array.isArray(cf.conflicts_with_main) ? cf.conflicts_with_main : [];
+  const peers = Array.isArray(cf.conflicts_with) ? cf.conflicts_with : [];
+  if (!mainFiles.length && !peers.length) return null;
+  const lines = [];
+  if (mainFiles.length) lines.push(`Conflicts with ${onto}: ${mainFiles.join(", ")}`);
+  if (peers.length) lines.push(`May conflict with ${peers.map((p) => `#${p.id} (${(p.files || []).join(", ")})`).join("; ")}`);
+  const canResolve = mainFiles.length > 0 && t.state !== "done" && !!t.sessionId && (t.provider === "claude" || t.place === "panel");
+  const acts = canResolve
+    ? el("div", { className: "acts" },
+      taskAction(t, "Resolve conflicts", "resolveConflicts", `Commit loose work, mark ${onto} conflicts in this worktree, and resume this card’s own conversation to resolve them`, "b-pri", "send"))
+    : null;
+  return el("div", { className: "finish-stop" },
+    el("p", { className: mainFiles.length ? "ln err" : "ln warn" }, icon("alert"),
+      el("span", { textContent: mainFiles.length ? `Merge conflict radar (${onto})` : "Pairwise conflict radar" })),
+    el("p", { className: "muted", textContent: lines.join(" · ") }),
+    acts);
 }
 function isRemoteFinishText(text) {
   const lower = String(text || "").toLowerCase();

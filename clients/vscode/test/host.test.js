@@ -3725,3 +3725,58 @@ test('Finish settles via show fallback when feed lags, offers Mark done when no 
   assert.match(resumedOpts?.opts?.message || '', /Finish stopped.*entomatica show 1/);
   assert.equal(/[\r\n]/.test(resumedOpts?.opts?.message || ''), false, 'fix prompt must stay single-line for all panel providers');
 });
+
+test('Conflict radar drives Finish clean (skipping newly conflicted cards) and engine-prepared Resolve conflicts', async (t) => {
+  const s = await open(t, true, { command: '0.30.1' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  await page.tell({ type: 'add', title: 'Card A', worktree: true, provider: 'claude', place: 'panel', prompt: 'A' });
+  await page.tell({ type: 'add', title: 'Card B', worktree: true, provider: 'claude', place: 'panel', prompt: 'B' });
+  Object.assign(s.fake.board.tasks[0], { state: 'review', group: 'review', session: 'sess-a', attempt: 1 });
+  Object.assign(s.fake.board.tasks[1], { state: 'review', group: 'review', session: 'sess-b', attempt: 1 });
+  await page.tell({ type: 'refresh' });
+
+  let conflictCalls = 0;
+  let prepResponse = { id: 2, status: 'conflicts', onto: 'main', branch: 'entomatica/2', files: ['card.js', 'bar.js'] };
+  const origRun = s.fake.run.bind(s.fake);
+  s.fake.run = (argv, done) => {
+    if (argv.includes('conflicts')) {
+      conflictCalls += 1;
+      // First radar: both #1 and #2 clean; after #1 finishes, #2 becomes conflicted.
+      const radar = conflictCalls <= 1
+        ? { onto: 'main', tasks: [{ id: 1, conflicts_with_main: [], conflicts_with: [] }, { id: 2, conflicts_with_main: [], conflicts_with: [] }], finish_order: [1, 2], clean_review: [1, 2] }
+        : { onto: 'main', tasks: [{ id: 2, conflicts_with_main: ['card.js'], conflicts_with: [] }], finish_order: [2], clean_review: [] };
+      return setImmediate(() => done(null, JSON.stringify(radar), ''));
+    }
+    if (argv.includes('prepare-resolve')) {
+      return setImmediate(() => done(null, JSON.stringify(prepResponse), ''));
+    }
+    return origRun(argv, done);
+  };
+  const finishedIds = [];
+  s.fake.spawn = (argv) => {
+    const idx = argv.indexOf('finish');
+    if (idx >= 0) finishedIds.push(Number(argv[idx + 1]));
+    const child = fakeChild();
+    setImmediate(() => child.emit('close', 0));
+    return child;
+  };
+
+  await page.tell({ type: 'finishClean' });
+  assert.deepEqual(finishedIds, [1], 'Finish clean must finish #1 and skip #2 once radar sees #2 conflicted');
+  assert.equal(page.last('conflicts')?.conflicts?.tasks?.[0]?.id, 2);
+
+  // Resolve conflicts calls prepare-resolve and resumes with the marked file list.
+  const resumed = [];
+  s.client.resumeTask = async (id, opts) => { resumed.push({ id, opts }); };
+  await page.tell({ type: 'resolveConflicts', id: 2 });
+  assert.equal(resumed.length, 1);
+  assert.equal(resumed[0].id, 2);
+  assert.match(resumed[0].opts.message, /card\.js, bar\.js/);
+  assert.equal(/[\r\n]/.test(resumed[0].opts.message), false);
+
+  // When prepare-resolve merges cleanly, no model session is resumed.
+  prepResponse = { id: 2, status: 'clean', onto: 'main', branch: 'entomatica/2', files: [] };
+  await page.tell({ type: 'resolveConflicts', id: 2 });
+  assert.equal(resumed.length, 1, 'clean prepare-resolve must not start a model session');
+});

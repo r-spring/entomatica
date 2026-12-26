@@ -93,7 +93,7 @@ const MAX_CATALOGUE_BYTES: u64 = 64 * 1024;
 const DEFAULT_STOP_WAIT_MS: u64 = 30_000;
 const DEFAULT_FINISH_LOCK_MS: u64 = 30_000;
 
-struct FinishLock {
+pub(crate) struct FinishLock {
     _file: fs::File,
 }
 
@@ -104,7 +104,7 @@ fn finish_lock_wait_ms() -> u64 {
         .unwrap_or(DEFAULT_FINISH_LOCK_MS)
 }
 
-fn acquire_finish_lock(state_dir: &Path) -> Result<FinishLock> {
+pub(crate) fn acquire_finish_lock(state_dir: &Path) -> Result<FinishLock> {
     let path = state_dir.join("finish.lock");
     if let Ok(meta) = path.symlink_metadata() {
         ensure!(
@@ -485,7 +485,7 @@ fn now() -> u64 {
 }
 
 // What git answers, where having no answer is an answer too.
-fn ask(cwd: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn ask(cwd: &Path, args: &[&str]) -> Option<String> {
     let out = git(cwd).args(args).output().ok()?;
     out.status.success().then(|| {
         String::from_utf8_lossy(&out.stdout)
@@ -495,7 +495,7 @@ fn ask(cwd: &Path, args: &[&str]) -> Option<String> {
 }
 
 // Is a merge, a rebase or a pick under way in this checkout?
-fn midway(cwd: &Path) -> bool {
+pub(crate) fn midway(cwd: &Path) -> bool {
     ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
         .iter()
         .any(|name| ask(cwd, &["rev-parse", "-q", "--verify", name]).is_some())
@@ -542,7 +542,7 @@ pub fn secret_like(path: &str) -> bool {
 }
 
 // What is not committed in a checkout: git's two-letter state and the path, for each file.
-fn loose(cwd: &Path) -> Result<Vec<(String, String)>> {
+pub(crate) fn loose(cwd: &Path) -> Result<Vec<(String, String)>> {
     let out = git(cwd)
         .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
         .output()?;
