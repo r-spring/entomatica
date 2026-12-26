@@ -231,10 +231,10 @@
         eaPeekButton(peekOf(k, kacts.main), true), leadButton(kacts.main), moreButton(k)), BoardAgents.strip(k)];
     })) : null;
     return el("article", { cls: `${isPod ? "cd-pod" : "cd-card"} ${stCls(st, isPod ? "running" : "queued")}${boardUi.sel === t.id ? " on" : ""}`, data: { id: t.id, status: st, provider: key, perm, ...(!isPod ? { queued: t.state === "queued" ? "1" : "" } : {}) } },
-      dv("cd-head", null, statusIcon(st), sp("cd-id", `#${t.n}`), bt("tt", { text: t.title, title: t.title, data: { open: "1", id: t.id, focusKey: `tt:${t.id}` } }), ageSpan(t.updatedAt, "short")),
       dv("cd-meta", null, sp("cd-agent", null, sp("cd-dot"), providerLabel(t), modelName(t) ? ` · ${modelName(t)}` : ""),
         effortMeterEl(t.effort, key), ultracodeEl(t), modeMarks(t, (text, title) => el("span", { text, title })), permBadgeEl(t.permission, t.provider),
         accountMark(t), !isPod && t.isolated ? asPart("card.worktree", el("span", { text: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." })) : null, noticeChips(t)),
+      dv("cd-head", null, statusIcon(st), sp("cd-id", `#${t.n}`), bt("tt", { text: t.title, title: t.title, data: { open: "1", id: t.id, focusKey: `tt:${t.id}` } }), ageSpan(t.updatedAt, "short")),
       line.text && !saidRepeats(t, line) ? el("p", { cls: `cd-line ${line.kind || ""}`, text: line.text, title: line.title || line.text }) : null,
       saidEl(t), BoardAgents.strip(t), podBar, actsRow(t, main, stop), kidsBox);
   }

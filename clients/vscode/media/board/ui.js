@@ -259,10 +259,11 @@ function applyTreeAttrs(node, tree) {
 
 function summaryTile(m, { tree = null } = {}) {
   return applyTreeAttrs(summaryRoot("article", "tile", m,
-    treeGutter(tree), treeOrigin(tree),
+    treeGutter(tree),
+    el("div", { cls: "t-m" }, treeRootBadge(tree), agentTag(m.t, "short"), titledChips(m.chips)),
+    treeOrigin(tree),
     el("div", { cls: "t-h" }, el("h3", {}, summaryTitle(m)), ageSpan(m.age, "short")),
     summaryLine(m, false), saidEl(m.t), BoardAgents.strip(m.t), deliveryWarning(m.t),
-    el("div", { cls: "t-m" }, treeRootBadge(tree), agentTag(m.t, "short"), titledChips(m.chips)),
     actionRow(eaCardButtons(m), [], stopInRow(m.t) ? null : m.stop, m.more)), tree);
 }
 function summaryRow(m, { narrow = false, kid = false, tree = null } = {}) {

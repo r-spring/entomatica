@@ -667,9 +667,9 @@ function card(t, opts = {}) {
   const ageForm = live && column === "running" ? "live" : column === "needs-input" && isRunning(t) && t.attention === "asked" && t.turnedAt ? "wait" : column === "review" ? "review" : "full";
   const fmt = sid && (typeof BoardCardBadges === "object" && BoardCardBadges.formatSessionLabel ? BoardCardBadges.formatSessionLabel(providerLabel(t), t.provider ? modelName(t) : "", t.sessionId || sid) : { text: `${[providerLabel(t), t.provider ? modelName(t) : ""].filter(Boolean).join(" ")} Session ID: ${sid}`, title: t.sessionId });
   const head = el("header", { cls: "d-head" }, !nohead && el("div", { cls: "d-top" }, statusPill(column), ageSpan(ageForm === "wait" ? t.statusAt : t.updatedAt, ageForm), pager),
+    el("div", { cls: "d-meta" }, agentTag(t, "full"), chips.length && el("div", { cls: "chips" }, chips)),
     !nohead && tree?.parentId && treeOrigin(tree, true), openedUnderLine(t), fmt?.text && el("div", { cls: "session-label", text: fmt.text, title: fmt.title }),
-    !nohead && el("h2", { cls: "d-title", text: t.title, title: "Triple-click to show its session", on: { click: (e) => { if (e.detail === 3) send("show", { id: t.n }); } } }),
-    el("div", { cls: "d-meta" }, agentTag(t, "full"), chips.length && el("div", { cls: "chips" }, chips)));
+    !nohead && el("h2", { cls: "d-title", text: t.title, title: "Triple-click to show its session", on: { click: (e) => { if (e.detail === 3) send("show", { id: t.n }); } } }));
   const node = el("div", { cls: "card d", data: { task: t.id, status: column, provider: providerKey(t), ...(tree?.rootId ? { treeRoot: tree.rootId, ...(tree.tone >= 0 ? { treeTone: String(tree.tone) } : {}) } : {}) } }, head, statusLineEl(statusLine(t), null));
   const { main, card: cardBtns, stop } = cardActions(t, true), acts = el("div", { cls: "acts" }, main, stopInRow(t) ? stop : null, cardBtns, el("span", { cls: "sp" }), el("span", { cls: "acts-end" }, moreButton(t, true), stopInRow(t) ? null : stop));
   noteVisibleCard(t);
