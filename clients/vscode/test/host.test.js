@@ -3790,3 +3790,88 @@ test('Conflict radar drives Finish clean (skipping newly conflicted cards) and e
   await page.tell({ type: 'resolveConflicts', id: 2 });
   assert.equal(resumed.length, 1, 'clean prepare-resolve must not start a model session');
 });
+
+test('Finish on a conflicted idle panel keeps the session alive, prepares conflicts, and auto-finishes once committed', async (t) => {
+  const s = await open(t, true, { command: '0.30.2' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  await page.tell({ type: 'add', title: 'Conflicted panel card', worktree: true, provider: 'antigravity', place: 'panel', prompt: 'Work' });
+  const task = s.fake.board.tasks[0];
+  Object.assign(task, { state: 'running', group: 'review', attention: 'idle', session: 'agy-conv-1', attempt: 1 });
+  await page.tell({ type: 'refresh' });
+
+  let stopCalls = 0;
+  let prepCalls = 0;
+  let finishSpawns = 0;
+  let resolved = false;
+  const origRun = s.fake.run.bind(s.fake);
+  s.fake.run = (argv, done) => {
+    if (argv.includes('stop')) {
+      stopCalls += 1;
+      Object.assign(task, { state: 'review', attention: '' });
+      return setImmediate(() => done(null, '#1 stopped\n', ''));
+    }
+    if (argv.includes('finish-check')) {
+      const reply = resolved
+        ? { id: 1, isolated: true, onto: 'main', branch: 'entomatica/1', has_branch: true, has_folder: true, head: 'merge-sha', midway: false, unmerged_files: [], marker_files: [], dirty: false, secret_files: [], conflicts_with_main: [], conflicts_with_remote: [], ancestors_ok: true, missing_ancestors: [], ready_to_finish: true }
+        : { id: 1, isolated: true, onto: 'main', branch: 'entomatica/1', has_branch: true, has_folder: true, head: 'task-sha', midway: false, unmerged_files: [], marker_files: [], dirty: false, secret_files: [], conflicts_with_main: ['bar.js'], conflicts_with_remote: [], ancestors_ok: true, missing_ancestors: [], ready_to_finish: false };
+      return setImmediate(() => done(null, JSON.stringify(reply), ''));
+    }
+    if (argv.includes('prepare-resolve')) {
+      prepCalls += 1;
+      assert.ok(argv.includes('--push'), 'prepare-resolve should include --push when pushing');
+      return setImmediate(() => done(null, JSON.stringify({
+        id: 1, status: 'conflicts', onto: 'main', target: 'main', branch: 'entomatica/1',
+        task_tip: 'task-sha', base_tip: 'base-sha', files: ['bar.js'],
+        ours_commits: ['aaa1111 Add feature'], theirs_commits: ['bbb2222 Main edit'],
+      }), ''));
+    }
+    return origRun(argv, done);
+  };
+  s.fake.spawn = () => {
+    finishSpawns += 1;
+    const child = fakeChild();
+    setImmediate(() => child.emit('close', 0));
+    return child;
+  };
+  const sentPrompts = [];
+  s.client.goOn = async (liveTask, show, msg) => { sentPrompts.push({ id: liveTask.id, show, msg }); };
+
+  // One click on Finish: does NOT stop the idle session; prepares conflicts, sends prompt, arms auto-finish.
+  await page.tell({ type: 'finish', id: 1 });
+  assert.equal(stopCalls, 0, 'idle session must stay alive while resolving conflicts');
+  assert.equal(prepCalls, 1);
+  assert.equal(finishSpawns, 0);
+  assert.equal(sentPrompts.length, 1);
+  assert.match(sentPrompts[0].msg, /bar\.js/);
+  assert.match(sentPrompts[0].msg, /aaa1111 Add feature/);
+  assert.equal(/[\r\n]/.test(sentPrompts[0].msg), false, 'conflict prompt must stay single-line');
+  assert.equal(s.client.pendingFinishes.has(1), true);
+  assert.deepEqual(page.last('pendingFinishes')?.active?.['1']?.files, ['bar.js']);
+
+  // Session works, commits merge, and ends its turn -> board update triggers auto-finish!
+  Object.assign(task, { state: 'running', attention: '' });
+  await page.tell({ type: 'refresh' });
+  assert.equal(finishSpawns, 0, 'must not auto-finish while session is working');
+
+  resolved = true;
+  Object.assign(task, { state: 'running', attention: 'idle' });
+  await page.tell({ type: 'refresh' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(s.client.pendingFinishes.has(1), false, 'pending finish must disarm after auto-finish starts');
+  assert.equal(finishSpawns, 1, 'auto-finish must run Finish automatically once conflict is committed');
+
+  // Cancel auto-finish disarms cleanly, and ui.finish-conflicts=stop disables auto-resolve.
+  s.client.armPendingFinish(1, { push: true, autoResolveAttempt: 0, taskTip: 'x', baseTip: 'y', onto: 'main', files: ['bar.js'], attemptBefore: 1, sawWorking: false });
+  assert.equal(s.client.pendingFinishes.has(1), true);
+  await page.tell({ type: 'cancelPendingFinish', id: 1 });
+  assert.equal(s.client.pendingFinishes.has(1), false);
+
+  resolved = false;
+  Object.assign(task, { state: 'review', attention: '' });
+  await page.tell({ type: 'pref', key: 'ui.finish-conflicts', value: 'stop' });
+  await page.tell({ type: 'refresh' });
+  await page.tell({ type: 'finish', id: 1 });
+  assert.equal(prepCalls, 1, 'stop mode must not invoke prepare-resolve');
+  assert.equal(finishSpawns, 2, 'stop mode must run Finish directly');
+});

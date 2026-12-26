@@ -293,6 +293,8 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   if (typeof BoardPr === "object" && BoardPr.rev(id)) sig += `|pr${BoardPr.rev(id)}`;
   const finStage = state.finishing?.[id];
   if (finStage) sig += `|fin:${finStage}`;
+  const pendingFin = state.pendingFinishes?.[id];
+  if (pendingFin) sig += `|pfin:${pendingFin.onto || ""}:${(pendingFin.files || []).join(",")}:${pendingFin.attempt || 0}`;
   const finLog = state.finishLogs?.[id];
   if (finLog && finLog.ok === false) sig += `|finerr:${finLog.at || 1}`;
   const conflict = typeof conflictOf === "function" ? conflictOf(t) : null;

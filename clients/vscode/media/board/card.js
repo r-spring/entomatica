@@ -309,6 +309,11 @@ function statusLine(t) {
   const line = (kind, text, title = text) => ({ text, kind, title });
   const finStage = state.finishing?.[t.id];
   if (finStage) return line("live", `Finishing: ${finStage}`, `Finish in progress: ${finStage}`);
+  const pendingFin = state.pendingFinishes?.[t.id];
+  if (pendingFin) {
+    const files = Array.isArray(pendingFin.files) && pendingFin.files.length ? ` (${pendingFin.files.slice(0, 2).join(", ")}${pendingFin.files.length > 2 ? ", …" : ""})` : "";
+    return line("live", `Resolving conflicts${files} · auto-finish armed`, `Waiting for this task’s session to commit resolved conflicts with ${pendingFin.onto || "main"}, then Entomatica will finish it automatically.`);
+  }
   const said = (t.line || "").split("\n")[0];
   if (t.state === "interrupted") return line("warn", "Its terminal went away", "Its terminal went away. The program may still be running. Check before you confirm.");
   if (t.state === "failed") return line("err", t.exitCode == null ? "It could not start, or ended without an exit code" : `Ended with exit code ${t.exitCode}`);
@@ -456,8 +461,11 @@ function cardActions(t, full) {
   // Review it is the main button, and stays in its place while it runs. A worktree task elsewhere has
   // it in its open card, and it asks first.
   const branch = changesOf(t)?.data?.has_branch;
+  const pendingFin = state.pendingFinishes?.[t.id];
   if (stage) main[inReview ? "push" : "unshift"](taskAction(t, "Finishing…", "finish", `Finish in progress: ${stage}. Click to show what it says.`, "b-pri", "spin"));
-  else if (finishing() && (needsYou || inReview)) {
+  else if (pendingFin) {
+    main.push(taskAction(t, "Cancel auto-finish", "cancelPendingFinish", "Stop waiting to automatically finish this card once its conflicts are committed", "b-sec", "stop"));
+  } else if (finishing() && (needsYou || inReview)) {
     const push = finishPush(), asksFirst = t.isolated && push === "ask";
     const finish = taskAction(t, asksFirst ? "Finish…" : "Finish", "finish", (asks ? "Its question is left unanswered. " : "") + (!t.isolated
       ? "End its session, close its panel and mark it done. It worked in the project folder, so nothing is merged or pushed."
@@ -854,10 +862,10 @@ function conflictRadarView(t) {
   const lines = [];
   if (mainFiles.length) lines.push(`Conflicts with ${onto}: ${mainFiles.join(", ")}`);
   if (peers.length) lines.push(`May conflict with ${peers.map((p) => `#${p.id} (${(p.files || []).join(", ")})`).join("; ")}`);
-  const canResolve = mainFiles.length > 0 && t.state !== "done" && !!t.sessionId && (t.provider === "claude" || t.place === "panel");
+  const canResolve = mainFiles.length > 0 && t.state !== "done" && (!!t.sessionId || renderOwnSet.has(t.id));
   const acts = canResolve
     ? el("div", { className: "acts" },
-      taskAction(t, "Resolve conflicts", "resolveConflicts", `Commit loose work, mark ${onto} conflicts in this worktree, and resume this card’s own conversation to resolve them`, "b-pri", "send"))
+      taskAction(t, "Resolve conflicts", "resolveConflicts", `Commit loose work, mark ${onto} conflicts in this worktree, send them to this card’s own conversation, and auto-finish once committed`, "b-pri", "send"))
     : null;
   return el("div", { className: "finish-stop" },
     el("p", { className: mainFiles.length ? "ln err" : "ln warn" }, icon("alert"),
@@ -897,7 +905,7 @@ function finishStopView(t) {
   if (!finishing() || doneWithoutBranch || !stopped) return null;
   const noBranch = stopped.noBranch || isNoBranchFinishText(stopped.text);
   const canLocal = !noBranch && t.isolated && (stopped.remote || isRemoteFinishText(stopped.text) || landed(t));
-  const canResumeFix = !noBranch && !canLocal && t.state !== "done" && !!t.sessionId && (t.provider === "claude" || t.place === "panel");
+  const canResumeFix = !noBranch && !canLocal && t.state !== "done" && (!!t.sessionId || renderOwnSet.has(t.id));
   const acts = el("div", { className: "acts" },
     noBranch && t.state !== "done" ? taskAction(t, "Mark done", "done", "This task has no branch left to merge. Mark it done.", "b-pri", "done") : null,
     canLocal ? taskAction(t, "Finish, no push", "finishLocal", "Bring its work into the project here, clear its folder away and mark it done. Nothing is pushed.", "b-pri", "done") : null,
