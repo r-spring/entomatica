@@ -1489,7 +1489,7 @@ test('the board is pushed to the page, and the look and the pins go back through
   assert.match(page.webview.html, /default-src 'none'; style-src test: 'nonce-[^']+'; script-src 'nonce-[^']+';/);
 
   // A page that opens is told everything at once, and nothing was ever read by asking for a list.
-  assert.deepEqual(page.posted.map((m) => m.type), ['state', 'notifications', 'planPresets', 'board', 'events', 'prefs', 'look', 'accounts', 'speechSetup']);
+  assert.deepEqual(page.posted.map((m) => m.type), ['state', 'notifications', 'planPresets', 'board', 'events', 'prConfig', 'prefs', 'look', 'accounts', 'speechSetup']);
   assert.equal(page.last('state').state.mode, 'board');
   assert.equal(page.last('state').state.pushed, true);
   assert.deepEqual(s.fake.sent('list'), []);

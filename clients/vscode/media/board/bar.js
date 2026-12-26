@@ -29,6 +29,7 @@ const eaChatBtn = typeof chatBoardTopControl === "function" ? chatBoardTopContro
 const eaHorizonBtn = typeof horizonTopControl === "function" ? horizonTopControl() : null;
 const eaNotifBtn = typeof notifBoardTopControl === "function" ? notifBoardTopControl() : null;
 const eaPrs = Object.assign(iconButton("Pull requests", "branch", () => { if (typeof BoardPr === "object" && BoardPr.openList) BoardPr.openList(); }), { title: "View open and recent pull requests on this project’s remote. Nothing is pushed or opened until you choose to." });
+if (typeof BoardPr === "object" && BoardPr.attachTopButton) BoardPr.attachTopButton(eaPrs);
 for (const [id, node] of [["bar.theme", eaPalette], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.finishClean", eaFinishClean], ["bar.search", eaSearch], ["bar.prs", eaPrs]]) asPart(id, node);
 const eaBar = el("div", { cls: "vs ea-bar", role: "region", ariaLabel: "Entomatica" },
   Entomatica.logo(), el("strong", { text: "Entomatica" }), eaBack, eaCounts, eaUndo, eaFinishClean, el("span", { cls: "sp" }),

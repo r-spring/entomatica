@@ -31,11 +31,11 @@ const FIELDS: [&str; 16] = [
     "permission", "ultracode", "place", "parent", "after", "check",
     "agy-planner", "agy-planner-effort", "agy-executor", "agy-executor-effort",
 ];
-const POLICY_PREFS: [&str; 14] = [
+const POLICY_PREFS: [&str; 15] = [
     "ui.auto_delegate", "ui.auto_delegate_limits", "ui.strict_models", "ui.check_timeout_secs",
     "ui.repeat_stop_after", "ui.bypass_guard", "ui.finish-push", "ui.finish-conflicts",
-    "ui.prune-worktree-on-finish", "ui.new-task", "ui.carry-permission", "ui.limits.strict",
-    "ui.codex.wsl", "ui.retention_days",
+    "ui.prune-worktree-on-finish", "ui.new-task", "ui.pr-tackle", "ui.carry-permission",
+    "ui.limits.strict", "ui.codex.wsl", "ui.retention_days",
 ];
 
 const HELP: &str = "\

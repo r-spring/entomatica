@@ -74,6 +74,7 @@ function render() {
   placeFilters(); placeAccounts(); eaSyncHeader(); eaSyncBody();
   if (typeof syncChatBoard === "function") syncChatBoard();
   if (typeof syncNotifications === "function") syncNotifications();
+  if (typeof BoardPr === "object" && BoardPr.sync) BoardPr.sync();
   paintScreens(); syncWatch(); syncDetail(); BoardAgents.paint();
 }
 function queueRender() { if (copyOnSelect.holding()) { renderHeld = true; return; } if (hostFrame === undefined) hostFrame = requestAnimationFrame(() => { hostFrame = undefined; render(); }); }
@@ -167,7 +168,7 @@ const DIRECT_MSG = {
 for (const [types, fn] of [
   [["refining", "refined", "refineFailed"], (m) => takeRefine(m)],
   [["agents", "agent_log", "agentsClear"], (m) => BoardAgents.receive(m)],
-  [["prList", "prPreview", "prCreated", "prCreateError", "prStatus"], (m) => BoardPr.receive(m)],
+  [["prList", "prConfig", "prSeen", "prTackled", "prTackleError", "prPreview", "prCreated", "prCreateError", "prStatus"], (m) => BoardPr.receive(m)],
   [["profileEditorResult", "profileEditorState"], (m) => typeof BoardProfileEditor === "object" && BoardProfileEditor.receive?.(m)],
 ]) for (const t of types) DIRECT_MSG[t] = fn;
 

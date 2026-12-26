@@ -57,7 +57,7 @@ const FINISH_PUSH = ['push', 'local', 'ask'];
 const FINISH_CONFLICTS = ['resolve', 'ask', 'stop'];
 const TAB_PLACES = ['otherTabs', 'first', 'active', 'right'];
 const CONTEXTS = { none: 'Only its text and the subject', tasks: 'With related tasks', workspace: 'With related tasks and this project\u2019s own docs' };
-const SETTINGS_FOR = { all: '', speech: 'speech', cardTerminal: 'cardTerminal', usage: 'usage', programs: 'programs', notifications: 'notifications', terminal: 'terminal' };
+const SETTINGS_FOR = { all: '', speech: 'speech', cardTerminal: 'cardTerminal', usage: 'usage', prs: 'prs', programs: 'programs', notifications: 'notifications', terminal: 'terminal' };
 const SETTINGS_PAGES = { claude: 'https://claude.ai/settings/usage', codex: 'https://chatgpt.com/#settings' };
 const GO_ON = 'Resume.';
 const saysOpen = (t) => !!t.session && (t.provider === 'claude' || t.place === 'panel');
@@ -78,6 +78,7 @@ const WRAPPER_SEC = 'claudeCode', WRAPPER_KEY = 'claudeProcessWrapper', BYPASS_K
 const CODEX_EXT = 'openai.chatgpt', CODEX_SEC = 'chatgpt', CODEX_KEY = 'cliExecutable', CODEX_EDITOR = 'chatgpt.conversationEditor', CODEX_BEFORE = 'codex-panel-before.json';
 const TRANSCRIPT_SCHEME = 'entomatica-transcript', BASE_SCHEME = 'entomatica-base';
 const HORIZON_SETTING = 'experimental.longHorizon';
+const PR_REFRESH_SETTING = 'prs.refreshSeconds', PR_REFRESH_DEFAULT = 60;
 const HORIZON_RESUME_CMD = 'longhorizen --project longhorizen pending --live --all-projects';
 const HORIZON_CHOICES = {
   family: ['texture', 'mesh', 'motion', 'browser', 'import', 'build', 'validation', 'research', 'reporting', 'design', 'launcher', 'general'],
@@ -110,6 +111,7 @@ const MS = {
   lookSoon: 5000, sync: 90000, modelsAgain: 600000, codexSend: 40000, takeAgain: 30000,
   takeEarly: 5000, timerMost: 3600000, startSeen: 15000, finishStop: 30000, panelTtl: 1500,
   goOnOpen: 60000, goOnSettle: 1500, goOnSeen: 5000, pendingFinishTtl: 20 * 60 * 1000,
+  prInitialDelay: 4000, prOpenInterval: 30000, prMinPoll: 10000, prRemotesTtl: 60000,
 };
 const RE = {
   pref: /^ui\.[a-z0-9._-]{1,61}$/, refineId: /^[A-Za-z0-9-]{1,40}$/,
@@ -658,6 +660,7 @@ class Client {
     let needState = false, needRefresh = false;
     if (e.affectsConfiguration('entomatica.path')) { clearCliCache(); needRefresh = true; }
     if (e.affectsConfiguration('entomatica.usage.refreshMinutes')) { if (this.feed && this.feed.paced) this.paceReading(this.feed); needState = true; }
+    if (e.affectsConfiguration('entomatica.' + PR_REFRESH_SETTING)) { this.prNextPollAt = 0; this.post({ type: 'prConfig', refreshSeconds: this.prRefreshSeconds() }); }
     if (e.affectsConfiguration('entomatica.cardTerminal') || e.affectsConfiguration('entomatica.card.click')) needState = true;
     if (e.affectsConfiguration('entomatica.' + HORIZON_SETTING)) { needState = true; if (this.horizonOn()) this.horizonEnsureAuto(); }
     if (POLICY_PREF_MAP.some(({ setting }) => e.affectsConfiguration('entomatica.' + setting))) this.syncPolicyPrefs();
@@ -758,7 +761,10 @@ class Client {
       screens: new Map(), details: new Map(), conflicts: null, conflictsTimer: undefined, conflictsSig: '', agents: new Map(), prompts: undefined, models: undefined,
       modelAsks: new Map(), modelFails: new Map(), limits: undefined, usage: undefined, moved: new Set(),
       pendingMoves: new Map(), pendingFinishes: new Map(), horizonStatus: undefined, closing: new Map(), scheduleTimer: undefined,
-      scheduleWait: new Map(), scheduleHeld: new Map(), scheduleErred: new Set(), boardText: '', boardRef: undefined, boardSeq: 0, lastPollJson: '',
+      scheduleWait: new Map(), scheduleHeld: new Map(), scheduleErred: new Set(),
+      prCache: null, prSeenByRemote: new Map(), prNewByRemote: new Map(), prRemotes: null, prRemotesAt: 0,
+      prReading: false, prWatchOpen: false, prWatchRemote: '', prWatchState: 'open', prNextPollAt: 0,
+      boardText: '', boardRef: undefined, boardSeq: 0, lastPollJson: '',
     });
   }
   closedHere(id) {
@@ -867,6 +873,7 @@ class Client {
     send({ type: 'board', trusted: this.trusted, board: this.board });
     if (this.events.length) send({ type: 'events', events: this.events });
     for (const known of this.prMessages()) send(known);
+    send(this.prCache ? this.prListMessage() : { type: 'prConfig', refreshSeconds: this.prRefreshSeconds() });
     send({ type: 'prefs', prefs: this.prefs });
     send({ type: 'look', look: this.look || {} });
     send({ type: 'accounts', accounts: this.accounts });
@@ -1102,6 +1109,7 @@ class Client {
     if (this.ticks % 150 === 0) this.lookInstalled();
     if (this.state && ((this.has('codex') && this.codexPanelState() !== this.codexShown) || (this.has('grok') && this.grokPanelState() !== this.grokShown))) this.setState();
     if (this.codexDone !== this.command) this.codexByItself();
+    this.maybePollPrs();
     if (!this.feed && ([...this.sinks].some((s) => s.visible()) || this.ticks % 5 === 0)) this.refresh();
   }
   async changed() { if (this.feed) this.ask({ type: 'refresh' }); else await this.refresh(); }
@@ -1242,19 +1250,186 @@ class Client {
     if (at && at.length <= 64 && !at.startsWith('-')) return this.run(['schedule', String(id), '--at', at], true);
   }
   prArgs(t) { return typeof t === 'string' && t.length <= 200 && !t.startsWith('-') && !/[\0\r\n]/.test(t) ? t : ''; }
-  async prList(w, m) {
-    if (!this.guard(VER.pr, 'Pull requests')) return;
-    const st = ['open', 'closed', 'merged', 'all'].includes(m.state) ? m.state : 'open', q = this.prArgs(m.search);
-    const { data, out } = await this.cliJson(['pr', 'list', '--state', st, ...(q ? ['--search', q] : []), '--json'], { timeout: 60000, quiet: true });
-    const mine = {};
-    for (const pr of Array.isArray(data?.prs) ? data.prs : []) {
-      const id = Number(/^entomatica\/([1-9]\d{0,8})$/.exec(pr && pr.headRefName)?.[1]);
-      const known = mine[id] || this.keptPrs()[id]?.pr;
-      if (this.task(id)?.isolated && !(known && known.number > pr.number)) mine[id] = pr;
+  prRefreshSeconds() {
+    const n = Number(cfg().get(PR_REFRESH_SETTING, PR_REFRESH_DEFAULT));
+    return !Number.isFinite(n) || n < 0 ? PR_REFRESH_DEFAULT : Math.min(3600, Math.floor(n));
+  }
+  prPollDelayMs() {
+    const secs = this.prRefreshSeconds();
+    if (secs <= 0) return 0;
+    const ms = secs * 1000;
+    return this.prWatchOpen ? Math.max(MS.prMinPoll, Math.min(ms, MS.prOpenInterval)) : Math.max(MS.prMinPoll, ms);
+  }
+  async listGitRemotes(force = false) {
+    const root = this.root();
+    if (!root) return [];
+    const now = Date.now();
+    if (!force && Array.isArray(this.prRemotes) && now - this.prRemotesAt < MS.prRemotesTtl) return this.prRemotes;
+    const out = await exec('git', ['-C', root, 'remote'], 5000);
+    if (!out.ok) return Array.isArray(this.prRemotes) ? this.prRemotes : [];
+    const list = [...new Set(out.stdout.split(/\r?\n/).map((line) => this.prArgs(line.trim())).filter(Boolean))];
+    list.sort((a, b) => (a === 'origin' ? -1 : b === 'origin' ? 1 : a.localeCompare(b)));
+    this.prRemotes = list; this.prRemotesAt = now;
+    return list;
+  }
+  prListMessage(overrides = {}) {
+    const cache = this.prCache || {};
+    const rkey = overrides.repo?.remote || overrides.remote || cache.repo?.remote || cache.remote || this.prWatchRemote || 'origin';
+    const freshSet = this.prNewByRemote.get(rkey);
+    return {
+      type: 'prList', repo: cache.repo || null, prs: Array.isArray(cache.prs) ? cache.prs : [],
+      remotes: Array.isArray(cache.remotes) ? cache.remotes : [], remote: cache.remote || this.prWatchRemote || '',
+      state: cache.state || 'open', openCount: Number.isInteger(cache.openCount) ? cache.openCount : 0,
+      at: cache.at || 0, live: this.prRefreshSeconds() > 0, refreshSeconds: this.prRefreshSeconds(),
+      newNumbers: freshSet ? [...freshSet] : [], available: cache.available !== false, error: cache.error || '',
+      ...overrides,
+    };
+  }
+  maybePollPrs() {
+    if (this.state?.mode !== 'board' || !this.board || !this.on() || !this.has('pr')) return;
+    if (this.prRefreshSeconds() <= 0 || this.prReading || this.prCache?.available === false) return;
+    if (!this.prWatchOpen && ![...this.sinks].some((s) => s.visible())) return;
+    const now = Date.now();
+    if (!this.prNextPollAt) { this.prNextPollAt = now + MS.prInitialDelay; return; }
+    if (now < this.prNextPollAt) return;
+    this.prList(null, { state: 'open', remote: this.prWatchRemote }, { background: true }).catch(() => {});
+  }
+  prWatch(m) {
+    if (!isObj(m)) return;
+    if (typeof m.open === 'boolean') this.prWatchOpen = m.open;
+    if (typeof m.remote === 'string') {
+      const next = this.prArgs(m.remote);
+      if (next !== this.prWatchRemote) { this.prWatchRemote = next; this.prNextPollAt = 0; }
     }
-    await this.keepPrs(mine);
-    w.postMessage({ type: 'prList', repo: data?.repo || null, prs: Array.isArray(data?.prs) ? data.prs : [],
-      available: !!data || !/not on GitHub, GitLab|no Git remote/i.test(out.error), error: data ? '' : out.error || 'Could not read pull requests.' });
+    if (['open', 'closed', 'merged', 'all'].includes(m.state)) this.prWatchState = m.state;
+    if (m.markSeen === true) {
+      const rkey = this.prCache?.repo?.remote || this.prWatchRemote || 'origin';
+      const set = this.prNewByRemote.get(rkey);
+      if (set && set.size) {
+        set.clear();
+        if (this.prCache) this.prCache.newNumbers = [];
+        this.post({ type: 'prSeen', remote: rkey });
+      }
+    }
+    if (this.prWatchOpen && this.prRefreshSeconds() > 0) {
+      const delay = this.prPollDelayMs();
+      if (delay > 0 && (!this.prNextPollAt || this.prNextPollAt > Date.now() + delay)) this.prNextPollAt = Date.now() + delay;
+    }
+  }
+  async prList(w, m = {}, opts = {}) {
+    if (!this.awake()) return undefined;
+    if (!this.has('pr')) return opts.background ? undefined : this.tooOld('Pull requests', VER.pr);
+    if (opts.background && this.prReading) return undefined;
+    const state = ['open', 'closed', 'merged', 'all'].includes(m.state) ? m.state : 'open', search = this.prArgs(m.search);
+    const remote = this.prArgs(m.remote) || (opts.background ? this.prWatchRemote : '');
+    if (!opts.background && typeof m.remote === 'string') this.prWatchRemote = remote;
+    this.prReading = true;
+    try {
+      const args = ['pr', 'list', '--state', state, ...(remote ? ['--remote', remote] : []), ...(search ? ['--search', search] : []), '--json'];
+      const [{ data, out }, remotes] = await Promise.all([this.cliJson(args, { timeout: 60000, quiet: true }), this.listGitRemotes(!opts.background)]);
+      const prs = Array.isArray(data?.prs) ? data.prs.filter((p) => p && Number.isInteger(p.number)) : [];
+      const available = !!data || !/not on GitHub, GitLab|no Git remote|not a Git repository/i.test(out.error);
+      const at = Date.now(), delay = this.prPollDelayMs();
+      this.prNextPollAt = !available ? 0 : data ? (delay > 0 ? at + delay : 0) : (delay > 0 ? at + Math.max(delay, 60000) : 0);
+      const mine = {}, keptNow = this.keptPrs(), byNum = new Map();
+      for (const [tid, entry] of Object.entries(keptNow)) {
+        const num = entry?.pr?.number;
+        if (!Number.isInteger(num) || !this.task(Number(tid))) continue;
+        (byNum.get(num) || byNum.set(num, []).get(num)).push(Number(tid));
+      }
+      for (const pr of prs) {
+        const id = Number(/^entomatica\/([1-9]\d{0,8})$/.exec(pr && pr.headRefName)?.[1]);
+        const known = mine[id] || keptNow[id]?.pr;
+        if (this.task(id)?.isolated && !(known && known.number > pr.number)) mine[id] = pr;
+        for (const linkedId of byNum.get(pr.number) || []) if (!mine[linkedId]) mine[linkedId] = pr;
+      }
+      await this.keepPrs(mine, data?.repo?.remote || remote || undefined);
+      const isOpenUnfiltered = state === 'open' && !search, rkey = data?.repo?.remote || remote || 'origin';
+      if (isOpenUnfiltered && data) {
+        const openPrs = prs.filter((p) => p.state === 'OPEN'), seen = this.prSeenByRemote.get(rkey);
+        if (!seen) {
+          this.prSeenByRemote.set(rkey, new Set(openPrs.map((p) => p.number)));
+        } else {
+          const fresh = openPrs.filter((p) => !seen.has(p.number));
+          if (fresh.length) {
+            const news = this.prNewByRemote.get(rkey) || this.prNewByRemote.set(rkey, new Set()).get(rkey);
+            for (const p of fresh) { seen.add(p.number); if (!this.prWatchOpen || opts.background) news.add(p.number); }
+            if (this.part('bell.other')) {
+              if (fresh.length === 1) {
+                const p = fresh[0], prefix = p.host === 'gitlab' ? '!' : '#', shortTerm = p.host === 'gitlab' ? 'MR' : 'PR';
+                this.bell.push({
+                  kind: 'info', title: `${shortTerm} ${prefix}${p.number} opened: ${short(p.title)}`,
+                  detail: [p.author && `by ${p.author}`, p.headRefName && p.baseRefName ? `${p.headRefName} \u2192 ${p.baseRefName}` : p.headRefName].filter(Boolean).join(' \u00b7 '),
+                });
+              } else {
+                const nums = fresh.slice(0, 3).map((p) => `${p.host === 'gitlab' ? '!' : '#'}${p.number}`).join(', ');
+                this.bell.push({ kind: 'info', title: `${fresh.length} new pull requests: ${nums}${fresh.length > 3 ? '\u2026' : ''}` });
+              }
+            }
+            if (opts.background && !this.prWatchOpen && cfg().get('notifications', true) !== false) {
+              const label = fresh.length === 1 ? `New PR #${fresh[0].number}: ${short(fresh[0].title)}` : `${fresh.length} new pull requests on ${data.repo?.nameWithOwner || rkey}`;
+              Promise.resolve(this.info(label, 'Pull Requests')).then((a) => (a === 'Pull Requests' ? this.pageDo('prs') : undefined), () => {});
+            }
+          }
+        }
+        this.prCache = { repo: data.repo || null, prs, remotes, remote: remote || data.repo?.remote || '', state: 'open', openCount: openPrs.length, at, available: true, error: '' };
+      } else if (isOpenUnfiltered && !data) {
+        this.prCache = !opts.background || !this.prCache
+          ? { repo: this.prCache?.repo || null, prs: opts.background && this.prCache ? this.prCache.prs : [], remotes, remote, state: 'open', openCount: opts.background && this.prCache ? this.prCache.openCount : 0, at, available, error: out.error || 'Could not read pull requests.' }
+          : { ...this.prCache, remotes, available, error: available ? '' : (out.error || '') };
+      }
+      const freshSet = this.prNewByRemote.get(rkey);
+      const payload = {
+        type: 'prList', repo: data?.repo || (opts.background && this.prCache ? this.prCache.repo : null),
+        prs: data ? prs : (opts.background && this.prCache ? this.prCache.prs : []),
+        remotes, remote: remote || data?.repo?.remote || '', state,
+        openCount: this.prCache && Number.isInteger(this.prCache.openCount) ? this.prCache.openCount : prs.filter((p) => p.state === 'OPEN').length,
+        at, live: this.prRefreshSeconds() > 0, refreshSeconds: this.prRefreshSeconds(), background: opts.background === true,
+        newNumbers: freshSet ? [...freshSet] : [], available, error: data ? '' : out.error || 'Could not read pull requests.',
+      };
+      if (isOpenUnfiltered) {
+        if (w && ![...this.sinks].some((s) => s.webview === w)) w.postMessage(payload);
+        this.post(payload);
+      } else if (w) w.postMessage(payload);
+    } finally { this.prReading = false; }
+  }
+  async prTackle(w, m) {
+    if (!this.guard(VER.pr, 'Pull requests')) return undefined;
+    const number = positive(m?.number), fail = (error) => { if (w) w.postMessage({ type: 'prTackleError', number: number || 0, error }); };
+    if (!number) return fail('Give a pull request number.');
+    const review = m.mode === 'review', remote = this.prArgs(m.remote);
+    const { data, out } = await this.cliJson(['pr', 'show', String(number), '--context', ...(review ? ['--review'] : []), ...(remote ? ['--remote', remote] : []), '--json'], { timeout: 60000, quiet: true });
+    if (!data || typeof data.context !== 'string' || !data.context.trim()) return fail(out.error || `Could not read pull request #${number}.`);
+    const given = isObj(m.pr) ? m.pr : null;
+    const cached = Array.isArray(this.prCache?.prs) ? this.prCache.prs.find((p) => p.number === number) : null;
+    const summary = given && given.number === number ? given : cached || null;
+    const host = summary?.host || data.repo?.host || 'github', shortTerm = host === 'gitlab' ? 'MR' : 'PR', prefix = host === 'gitlab' ? '!' : '#';
+    const rawTitle = typeof summary?.title === 'string' && summary.title.trim() ? summary.title.trim() : `${shortTerm} ${prefix}${number}`;
+    const title = `${review ? 'Review' : 'Tackle'} ${shortTerm} ${prefix}${number}: ${rawTitle}`.replace(/\s+/g, ' ').slice(0, 200);
+    const note = typeof m.instructions === 'string' ? m.instructions.trim().slice(0, 8000) : '';
+    const head = typeof summary?.headRefName === 'string' ? summary.headRefName.trim() : '';
+    const base = typeof summary?.baseRefName === 'string' ? summary.baseRefName.trim() : '';
+    const remoteLabel = remote || data.repo?.remote || '';
+    const branchHint = !review && head ? `Target branch: ${head}${base ? ` \u2192 ${base}` : ''}${remoteLabel ? ` (remote: ${remoteLabel})` : ''}. Fetch and work from this ${shortTerm}\u2019s branch as needed; do not push to the remote unless explicitly asked.` : '';
+    const prompt = [note ? `Instructions:\n${note}` : '', branchHint, data.context.trim()].filter(Boolean).join('\n\n');
+    const startNow = m.start !== false;
+    const taskId = await this.add({
+      title, prompt, provider: m.provider, model: m.model, effort: m.effort, permission: m.permission,
+      place: m.place, account: m.account, worktree: m.worktree !== false, goalMode: m.goalMode === true,
+      swarmMode: m.swarmMode === true, agyOrchestrator: m.agyOrchestrator, start: startNow,
+    });
+    if (!taskId) return fail(`Could not add a task for ${shortTerm} ${prefix}${number}.`);
+    if (!startNow) await this.until(() => this.task(taskId), 2000);
+    const linked = summary || {
+      host, number, title: rawTitle, url: data.repo?.url ? `${data.repo.url}/${host === 'gitlab' ? '-/merge_requests' : 'pull'}/${number}` : '',
+      state: 'OPEN', isDraft: false, author: '', headRefName: head, baseRefName: base, reviewDecision: '', checksState: 'NONE', mergeable: 'UNKNOWN',
+    };
+    await this.keepPrs({ [taskId]: linked }, remoteLabel || undefined);
+    const news = this.prNewByRemote.get(remoteLabel || 'origin');
+    if (news && news.delete(number) && this.prCache) this.prCache.newNumbers = [...news];
+    const done = { type: 'prTackled', number, taskId, started: startNow, mode: review ? 'review' : 'work' };
+    if (w && ![...this.sinks].some((s) => s.webview === w)) w.postMessage(done);
+    this.post(done);
   }
   async prPreview(id, w, m) {
     if (!this.guard(VER.pr, 'Pull requests')) return;
@@ -1278,6 +1453,17 @@ class Client {
   }
   async prStatus(id, w) {
     if (!this.guard(VER.pr, 'Pull requests')) return;
+    const existing = this.keptPrs()[id];
+    const external = existing?.pr && positive(existing.pr.number) && existing.pr.headRefName && existing.pr.headRefName !== `entomatica/${id}`;
+    if (external) {
+      const remote = this.prArgs(existing.remote);
+      const { data, out } = await this.cliJson(['pr', 'show', String(existing.pr.number), ...(remote ? ['--remote', remote] : []), '--json'], { timeout: 60000, quiet: true });
+      if (isObj(data?.pr)) {
+        const { body: _b, comments: _c, reviews: _r, checks: _ch, files: _f, ...summary } = data.pr;
+        await this.keepPrs({ [id]: summary }, remote || undefined);
+      } else w.postMessage({ type: 'prStatus', taskId: id, pr: null, error: out.error || 'The command answered with something this board cannot read.' });
+      return;
+    }
     const { data, out } = await this.cliJson(['pr', 'status', '--task', String(id), '--json'], { timeout: 60000, quiet: true });
     if (data) await this.keepPrs({ [id]: data.pr || null });
     else w.postMessage({ type: 'prStatus', taskId: id, pr: null, error: out.error || 'The command answered with something this board cannot read.' });
@@ -1289,12 +1475,18 @@ class Client {
   prMessages() {
     return Object.entries(this.keptPrs()).filter(([id]) => this.task(Number(id))).map(([id, { pr, at }]) => ({ type: 'prStatus', taskId: Number(id), pr, at, error: '' }));
   }
-  async keepPrs(found) {
+  async keepPrs(found, remote) {
     const ids = Object.keys(found);
     if (!ids.length) return;
-    const kept = Object.fromEntries(Object.entries(this.keptPrs()).filter(([id]) => this.task(Number(id))));
+    const prev = this.keptPrs();
+    const kept = Object.fromEntries(Object.entries(prev).filter(([id]) => this.task(Number(id))));
     const at = Date.now();
-    for (const id of ids) { if (found[id]) kept[id] = { pr: found[id], at }; else delete kept[id]; }
+    for (const id of ids) {
+      if (found[id]) {
+        const keepRemote = remote || prev[id]?.remote;
+        kept[id] = { pr: found[id], at, ...(keepRemote ? { remote: keepRemote } : {}) };
+      } else delete kept[id];
+    }
     await this.context.workspaceState.update('prs', { ...this.context.workspaceState.get('prs', {}), [this.root()]: kept });
     for (const id of ids) this.post({ type: 'prStatus', taskId: Number(id), pr: found[id], at, error: '' });
   }
@@ -1461,6 +1653,7 @@ class Client {
       if (turns !== undefined && turns !== given) await this.run(['edit', String(id), '--deliver', String(turns)]);
     }
     if (form.start && id && (await this.until(() => this.task(id))) && this.board.occupied < this.board.limit && this.task(id).ready !== false) await this.start(id, true);
+    return id;
   }
   order(args, after, checks, editing) {
     if (after === undefined && checks === undefined) return true;
@@ -4065,7 +4258,7 @@ const MESSAGE_HANDLERS = {
 for (const [k, fn, mode] of [
   ['typeIn', 'typeIn', 'idmw'], ['prPreview', 'prPreview', 'idwm'], ['prCreate', 'prCreate', 'idwm'], ['prStatus', 'prStatus', 'idw'],
   ['changes', 'readChanges', 'idw'], ['reviewDiff', 'reviewDiff', 'idm'], ['carryOn', 'carryOnTask', 'idm'], ['carryOnNext', 'carryOnNext', 'idw'],
-  ['delegationLog', 'readDelegationLog', 'idw'], ['prList', 'prList', 'wm'], ['refine', 'refine', 'mw'], ['loadHandoff', 'loadHandoff', 'w'],
+  ['delegationLog', 'readDelegationLog', 'idw'], ['prList', 'prList', 'wm'], ['prWatch', 'prWatch', 'm'], ['prTackle', 'prTackle', 'wm'], ['refine', 'refine', 'mw'], ['loadHandoff', 'loadHandoff', 'w'],
   ['usageDaily', 'readDaily', 'w'], ['promptBuild', 'buildPrompt', 'mw'], ['attach', 'attachFiles', 'w'], ['attachData', 'attachData', 'mw'],
   ['peerDraft', 'relayPeerDraft', 'mw'], ['importTheme', 'importTheme', 'w'], ['accountSync', 'refreshSignIns', 'm'], ['accountRemove', 'removeSignIn', 'm'],
   ['accountMove', 'moveSignIn', 'm'], ['deliverEvery', 'deliverEvery', 'turns'], ['accountAdd', 'addSignIn', 'provider'], ['modelsSync', 'syncModels', 'provider'],
