@@ -1851,6 +1851,7 @@ fn command() -> Result<u8> {
             delegated_op(&mut db, id, "stops a session", "Stopped", "", |db| {
                 if db.task(id)?.held { attach::stop(db, id)?; println!("#{id} is stopping"); } else {
                     println!("#{id} is stopping: {}", match db.ask_stop(id)? {
+                        "settled" => "its session has stopped and moved to Review",
                         "antigravity" => "the editor window that has its conversation was asked to cancel it",
                         "codex" => "the process that runs its conversation in Codex's panel interrupts its turn, and the task moves to Review",
                         "claude" => "the process that runs its conversation in Claude Code's panel ends it within a few seconds, and the panel shows the conversation as ended",

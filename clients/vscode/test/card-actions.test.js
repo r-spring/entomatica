@@ -63,7 +63,7 @@ test('a card in each state offers these buttons and no others', () => {
 
   assert.deepEqual(card({ state: 'running', held: true }).main, ['Focus']);
   assert.deepEqual(card({ state: 'running', held: true }).more, ['Message…', 'Carry on…', ...common, 'View transcript']);
-  assert.deepEqual(card({ state: 'interrupted', group: 'needs-input' }).main, ['Confirm it stopped…', 'Finish']);
+  assert.deepEqual(card({ state: 'interrupted', group: 'needs-input' }).main, ['Finish']);
   assert.deepEqual(card({ state: 'interrupted', group: 'needs-input' }).more, ['Carry on…', 'Message…', ...common, 'View transcript', 'Edit…', 'Delete…']);
 
   // Review: what shows its session, Resume, Finish (Robert, 2026-12-25), whether the session is open or

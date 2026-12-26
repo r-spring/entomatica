@@ -155,7 +155,7 @@ function statusLine(t) {
     const files = Array.isArray(pendingFin.files) && pendingFin.files.length ? ` (${pendingFin.files.slice(0, 2).join(", ")}${pendingFin.files.length > 2 ? ", …" : ""})` : "";
     return line("live", `Resolving conflicts${files} · auto-finish armed`, `Waiting for this task’s session to commit resolved conflicts with ${pendingFin.onto || "main"}, then Entomatica will finish it automatically.`);
   }
-  if (t.state === "interrupted") return line("warn", "Its terminal went away", "Its terminal went away. The program may still be running. Check before you confirm.");
+  if (t.state === "interrupted") return line("live", "Checking session status…", "Checking whether this session is still active. It moves to Review automatically once stopped.");
   if (t.state === "failed") return line("err", t.exitCode == null ? "It could not start, or ended without an exit code" : `Ended with exit code ${t.exitCode}`);
   if (closingNow(t)) return line("plain", "Its terminal was closed: ending its program…", "Its terminal was closed. The command ends its program and what it started, and the task moves to Review within a few seconds.");
   if (isRunning(t)) {
@@ -191,7 +191,7 @@ function startHint(t) {
   return t.place === "panel" ? `Open it as a conversation in ${panelName(t)}` : t.place === "held" ? "Start it in a terminal that keeps running, and show it here" : `Start ${providerLabel(t)} in a terminal in this window`;
 }
 function cardStopButton(t) {
-  if (!isRunning(t) || t.ticket || closingNow(t) || !(t.held || agyLive(t) || stopsAnywhere())) return null;
+  if (!(isRunning(t) || t.state === "interrupted") || t.ticket || closingNow(t) || !(t.held || agyLive(t) || stopsAnywhere())) return null;
   const title = agyLive(t) ? `Cancel the conversation of ${t.title} in Antigravity’s panel. You confirm first.`
     : codexLive(t) ? `Interrupt the running turn of ${t.title} in Codex’s panel. It moves to Review, and nothing is committed or merged. You confirm first.`
     : grokLive(t) ? `Cancel the running turn of ${t.title} in Grok’s panel. It moves to Review, and nothing is committed or merged. You confirm first.`
@@ -245,8 +245,9 @@ function cardActions(t, full) {
   } else if (isRunning(t)) {
     if (renderOwnSet.has(t.id)) main.push(act("Focus terminal", "show", "Type to it or stop it there", lead, "term"));
     else if (showsSession(t)) main.push(act("Open panel", "show", `Show this conversation in ${panelName(t)}${agyLive(t) ? ". Board commands it runs are not fenced." : ""}`, lead));
-  } else if (t.state === "interrupted") main.push(act("Confirm it stopped…", "resolve", "Its terminal went away. Check that the program has stopped, then confirm.", "b-pri"));
-  else if (t.state === "failed") main.push(resume("b-pri"));
+  } else if (t.state === "interrupted") {
+    if (t.place === "panel" && t.sessionId) main.push(act("Open panel", "show", `Show this conversation in ${panelName(t)}`, lead));
+  } else if (t.state === "failed") main.push(resume("b-pri"));
   else if (t.state === "review" || t.state === "done") {
     if (inReview && t.place === "panel" && t.sessionId) main.push(act("Open panel", "show", t.provider === "grok"
       ? "Open Grok’s panel, at the conversation it has in front. Resume opens this one again."
@@ -422,7 +423,6 @@ const planFirstView = (t) => answerView(t);
 function nowBlocks(t) {
   const blocks = [], flagged = FLAG_WORDS[t.flag], said = limitText(t);
   if (isRunning(t) && t.attention === "asked") blocks.push(answerView(t, false));
-  else if (t.state === "interrupted") blocks.push(mutedP("The terminal that owned this task went away, and its program may still be running. Check before you confirm that it stopped. The task then moves to Review."));
   else if (isRunning(t) && t.ticket) blocks.push(mutedP((t.provider === "antigravity" && t.place === "panel") || codexPanelTask(t) || grokPanelTask(t)
     ? `Nothing has started yet. Start opens it in ${panelName(t)} in this window. If it is not opened within two minutes, it returns to Queued.`
     : "Waiting for Claude’s panel to open it. Click Open panel to launch it in this window. If it is not opened within two minutes, it returns to Queued."));

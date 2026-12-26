@@ -113,7 +113,7 @@ fn is_excluded_helper_name(name: &str) -> bool {
             | "entomatica" | "entomatica-claude" | "entomatica-codex" | "entomatica-grok" | "entomatical-claude" | "entomatical-codex")
 }
 
-fn kill_pid_tree(pid: u32) {
+pub(crate) fn kill_pid_tree(pid: u32) {
     #[cfg(windows)]
     if let Some(tk) = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("taskkill.exe")).filter(|p| p.is_file()).or_else(|| program::find(OsStr::new("taskkill")).ok()) {
         let mut cmd = Command::new(tk);

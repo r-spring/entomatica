@@ -473,7 +473,7 @@ fn alive(pid: Option<u32>) -> bool {
     }
 }
 
-fn over(provider: &str, place: &str, pid: Option<u32>) -> bool { !(place == "panel" && provider == "antigravity") && pid.is_some() && !alive(pid) }
+fn over(provider: &str, place: &str, pid: Option<u32>) -> bool { !(place == "panel" && provider == "antigravity") && !alive(pid) }
 
 fn lose_runs(tx: &Connection, id: u32) -> Result<()> {
     let open = query_vec(tx, "SELECT attempt FROM runs WHERE task=?1 AND ended IS NULL", [id], |r| r.get::<_, u32>(0))?;
@@ -1204,10 +1204,10 @@ impl Board {
     pub fn ask_stop(&mut self, id: u32) -> Result<&'static str> {
         let state_dir = self.state.clone();
         self.tx(|tx| {
-            let (state, attempt, unopened, opened, held, provider, listens): (String, u32, bool, bool, bool, String, Option<String>) = query_opt(
+            let (state, attempt, unopened, opened, held, provider, place, pid, listens): (String, u32, bool, bool, bool, String, String, Option<u32>, Option<String>) = query_opt(
                 tx,
-                "SELECT state,attempt,EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL),EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NOT NULL),EXISTS(SELECT 1 FROM endpoints e WHERE e.task=tasks.id AND e.attempt=tasks.attempt),provider,(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='stop.listens') FROM tasks WHERE id=?1",
-                [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                "SELECT state,attempt,EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL),EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NOT NULL),EXISTS(SELECT 1 FROM endpoints e WHERE e.task=tasks.id AND e.attempt=tasks.attempt),provider,place,pid,(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='stop.listens') FROM tasks WHERE id=?1",
+                [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
             )?.context("Unknown task")?;
             ensure!(matches!(state.as_str(), "starting" | "running"), "Task #{id} has no session. It is {state}");
             ensure!(!unopened, "Task #{id} is waiting for an editor to open it. It returns to Queued by itself after two minutes, or now with  entomatica requeue {id}");
@@ -1219,14 +1219,26 @@ impl Board {
                 _ if opened && provider == "antigravity" => "antigravity",
                 _ => "",
             };
-            let (gone_who, confirm, asked) = match owner {
-                "antigravity" => ("the editor window that had it", "that its conversation has stopped in Antigravity's panel", "asked of the editor window"),
-                "codex" => ("the process that ran it for Codex's panel", "in Codex's panel that its turn has stopped", "asked of the process that runs its conversation in Codex's panel"),
-                "grok" => ("the process that ran it for Grok's panel", "in Grok's panel that its turn has stopped", "asked of the process that runs its conversation in Grok's panel"),
-                "claude" => ("the process that ran it for Claude Code's panel", "that its conversation has stopped", "asked of the process that runs its conversation in Claude Code's panel"),
-                _ => ("the process that ran its session", "that its program has stopped", "asked of the command that runs it in its terminal"),
+            if try_owner(&state_dir, id)?.is_some() {
+                if place != "panel" {
+                    if let Some(p) = pid.filter(|&p| alive(Some(p))) {
+                        crate::finish::kill_pid_tree(p);
+                    }
+                }
+                lose_runs(tx, id)?;
+                tx.execute("UPDATE tasks SET state='review',pid=NULL,attention='',stopped=1,updated=unixepoch() WHERE id=?1", [id])?;
+                cleanup_ended(tx, id, None, true, false)?;
+                insert_event(tx, id, "stop", "stopped unowned session and moved to Review")?;
+                delegation::settled(tx, id, "was stopped after its watcher ended (Review)")?;
+                return Ok("settled");
+            }
+            let asked = match owner {
+                "antigravity" => "asked of the editor window",
+                "codex" => "asked of the process that runs its conversation in Codex's panel",
+                "grok" => "asked of the process that runs its conversation in Grok's panel",
+                "claude" => "asked of the process that runs its conversation in Claude Code's panel",
+                _ => "asked of the command that runs it in its terminal",
             };
-            ensure!(try_owner(&state_dir, id)?.is_none(), "Task #{id} has no owner: {gone_who} has gone. Confirm {confirm}, then  entomatica resolve {id}");
             ensure!(!held, "Task #{id} is held by a session holder, which is stopped through its pipe. Try  entomatica stop {id}  again");
             ensure!(!owner.is_empty(), "Task #{id} cannot take a stop from the board: it is still starting, or it was started by an earlier version of entomatica. Try again in a moment, or type and stop it in its own terminal");
             tx.execute("UPDATE tasks SET stopped=1,updated=unixepoch() WHERE id=?1 AND attempt=?2", params![id, attempt])?;

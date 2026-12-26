@@ -193,7 +193,7 @@ function commandTime(ms, now = Date.now()) {
 // Every part has a row in Settings (parts.js, settings.js).
 const withFeatureSettings = (_feature, node) => node;
 
-const STATE_WORDS = { queued: "Queued", starting: "Starting", running: "Running", review: "Ready for review", failed: "Failed", done: "Done", interrupted: "Its terminal went away" };
+const STATE_WORDS = { queued: "Queued", starting: "Starting", running: "Running", review: "Ready for review", failed: "Failed", done: "Done", interrupted: "Checking status" };
 const HOOK_WORDS = { UserPromptSubmit: "Prompt sent", SessionStart: "Session started", SessionEnd: "Session ended", Stop: "Turn ended", StopFailure: "Stopped on an error",
   Interrupt: "Interrupted", Notification: "Asked you something", SubagentStop: "A sub-agent finished", PreCompact: "Compacting its context" };
 const STATIC_EVENTS = { added: "Added", stop: "Stopped by you", prompt: "Prompt changed", merge: "Merged into the project", discard: "Worktree removed", deleted: "Deleted" };

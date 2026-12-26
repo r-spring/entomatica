@@ -3448,10 +3448,7 @@ test('Finish on a Needs you card ends an asking session, takes a failed one as i
   assert.deepEqual(s.fake.sent('done'), [['done', '1'], ['done', '2']]);
 
   await s.say({ type: 'finish', id: 3 });
-  assert.match(s.shown.asked[s.shown.asked.length - 1].text, /Has the program for task #3 stopped\?/);
-  assert.equal(s.fake.sent('done').length, 2, 'nothing runs on no');
-  s.answers.push('It has stopped');
-  await s.say({ type: 'finish', id: 3 });
+  assert.ok(!s.shown.asked.some((q) => /Has the program for task #3 stopped\?/.test(q.text)), 'Finish must not ask user to confirm stopped');
   assert.deepEqual(s.fake.sent('resolve'), [['resolve', '3']]);
   assert.deepEqual(s.fake.sent('done')[2], ['done', '3']);
 });

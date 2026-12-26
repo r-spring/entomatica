@@ -1847,8 +1847,16 @@ class Client {
     if (args.length > 2) await this.run(args);
     return true;
   }
-  async resolveTask(id) {
-    return (await this.confirmModal(`Has the program for task #${id} stopped?`, 'The terminal that owned this task went away, and its program may still be running. Check before you confirm. The task then moves to Review.', 'It has stopped')) && this.run(['resolve', String(id)]);
+  async autoResolveTask(task, cancelActive = false) {
+    if (!task || !positive(task.id)) return false;
+    const root = this.root(), cli = cliPath();
+    if (!root || !cli) return false;
+    if (cancelActive && task.provider === 'antigravity' && task.place === 'panel' && task.session && vscode.extensions.getExtension(agy.EXTENSION)) {
+      await this.antigravity().stop(task.session).catch(() => undefined);
+    }
+    const out = await exec(cli, ['--project', root, 'resolve', String(task.id)]);
+    if (out.ok && !this.gone) await this.changed();
+    return out.ok;
   }
   async markDone(id) {
     const task = this.task(id);
@@ -2142,7 +2150,7 @@ class Client {
     const push = opts.push !== false, verdict = ['pass', 'miss'].includes(opts.verdict) ? opts.verdict : undefined, autoResolveAttempt = Number(opts.autoResolveAttempt) || 0, task = this.task(id);
     if (!task || !this.guard(VER.finishing, 'Finish')) return;
     if (this.finishingIds.has(id)) return this.finishOutput().show(true);
-    if (task.state === 'interrupted' && !(await this.resolveTask(id))) return;
+    if (task.state === 'interrupted' && !(await this.autoResolveTask(task, true))) return;
     this.disarmPendingFinish(id, true);
     this.finishingIds.add(id); this.finishLogs.delete(id); this.post({ type: 'finishLog', id, log: null });
     this.setFinishing(id, this.finishing.size > 0 ? 'Queued behind another Finish\u2026' : 'Starting Finish\u2026');
@@ -2821,9 +2829,8 @@ class Client {
       if (!out.ok) why = ` The board could not stop it: ${out.error}`;
     }
     if (stops && !why) { /* waiting */ }
-    else if (why && RE.stopNoOwner.test(why)) { wait.told = true; this.info(`${name} ${goes} once you confirm on its card that its program stopped.${why}`); }
+    else if ((why && RE.stopNoOwner.test(why)) || task.state === 'interrupted') { await this.autoResolveTask(task, true); }
     else if (live && own) { this.terminals.delete(id); this.closedHere(id); own.dispose(); this.setState(); if (why) this.info(`${name} ${goes} once its session has ended: its terminal in this window was closed instead.${why}`); }
-    else if (task.state === 'interrupted') { wait.told = true; this.info(`${name} ${goes} once you confirm on its card that its program stopped.`); }
     else this.info(`${name} ${goes} once you close ${task.place === 'panel' ? 'its conversation in Claude\u2019s panel' : 'its session in the terminal it runs in'}. ${why ? why.trim() : 'It cannot be ended from this window.'}`);
     await this.changed(); this.movePending();
   }
@@ -2832,7 +2839,7 @@ class Client {
       const t = this.task(id);
       if (!t || t.attempt !== wait.attempt || ['done', 'queued'].includes(t.state)) this.dropPending(id, wait);
       else if (!wait.chosen && ['running', 'starting'].includes(t.state) && t.flag !== 'limited') { this.dropPending(id, wait); this.warn(`#${id} ${short(t.title)} was not carried on: its session went on working.`); }
-      else if (t.state === 'interrupted') { if (!this.closing.has(id) && !wait.told) { this.info(`#${id} ${short(t.title)} carries on once you confirm on its card that its program stopped.`); wait.told = true; } }
+      else if (t.state === 'interrupted') { if (!this.closing.has(id)) this.reconcileInterruptedPanels(); }
       else if (['review', 'failed'].includes(t.state)) { this.dropPending(id, wait); this.finishMove(id, wait); }
     }
   }
@@ -2958,7 +2965,7 @@ class Client {
     const found = await this.readList(['search', ...words, '--n', '50', '--json']);
     if (!found) return;
     if (!found.length) return void this.info('no task holds all of those words.');
-    const states = { queued: 'Queued', starting: 'Starting', running: 'Running', review: 'Review', failed: 'Failed', done: 'Done', interrupted: 'Its terminal went away' };
+    const states = { queued: 'Queued', starting: 'Starting', running: 'Running', review: 'Review', failed: 'Failed', done: 'Done', interrupted: 'Checking status' };
     const pick = await vscode.window.showQuickPick(found.filter((r) => r && positive(r.id)).map((r) => ({ label: `#${r.id} ${String(r.title || '')}`, description: states[r.state] || String(r.state || ''), detail: typeof r.match === 'string' && r.match !== String(r.title || '') ? r.match : undefined, id: r.id })), { title: `Tasks holding ${words.join(' ')}`, matchOnDescription: true, matchOnDetail: true });
     if (pick) await this.pageDo('open', pick.id);
   }
@@ -3121,7 +3128,7 @@ class Client {
     await this.changed();
     if (out.ok) return void this.info(out.stdout.trim() || `${name} is stopping.`);
     const text = 'Entomatica: ' + (out.error || `task #${id} could not be stopped.`);
-    if (RE.stopNoOwner.test(out.error)) { if ((await vscode.window.showWarningMessage(text, 'Confirm it stopped\u2026')) === 'Confirm it stopped\u2026') await this.resolveTask(id); }
+    if (RE.stopNoOwner.test(out.error)) { await this.autoResolveTask(task, true); }
     else if (RE.stopCannot.test(out.error)) {
       const show = this.terminals.has(id) ? 'Focus terminal' : (['claude', 'codex', 'grok'].includes(place) && task.session ? 'Open panel' : undefined);
       const more = { claude: ' A conversation in Claude\u2019s panel is ended in the panel itself.', codex: ' A turn in Codex\u2019s panel is stopped in the panel itself.', grok: ' A turn in Grok\u2019s panel is stopped in the panel itself.' }[place] || '';
@@ -3500,7 +3507,7 @@ class Client {
       const said = (why || owner.said).trim().replace(/^Entomatica:\s*/, ''), spec = PANEL_SPECS[owner.kind] || PANEL_SPECS.antigravity;
       if (owner.kind === 'codex' || owner.kind === 'grok') {
         this.codexLog(`${spec.logPrefix}#${owner.id}: its owner ended without a last line${said ? ': ' + said : ''}`);
-        if (!owner.quiet) this.warn(`the process that ran #${owner.id} ${short(owner.title || '')} in ${spec.label}\u2019s panel ended without a word${said ? ': ' + said : '.'} The board shows the task as interrupted: confirm in ${spec.label}\u2019s panel that its turn has stopped, then use Confirm it stopped\u2026 on its card.`);
+        if (!owner.quiet) this.warn(`the process that ran #${owner.id} ${short(owner.title || '')} in ${spec.label}\u2019s panel ended without a word${said ? ': ' + said : '.'} Entomatica will move it to Review automatically once its session stops.`);
       } else {
         this.agyLog(`#${owner.id}: its owner ended without a last line${said ? ': ' + said : ''}`);
         if (!owner.quiet) this.warn(`the board stopped following #${owner.id} ${short(owner.title || '')} in Antigravity\u2019s panel${said ? ': ' + said : '.'} Its conversation may still run there.`);
@@ -3601,7 +3608,7 @@ class Client {
   async reconcileInterruptedPanels() {
     if (this.gone || this.reconcilingPanels || !this.trusted || !this.on()) return;
     const tasks = Array.isArray(this.board?.tasks) ? this.board.tasks : [];
-    const lost = tasks.filter((t) => t && t.state === 'interrupted' && t.provider === 'antigravity' && t.place === 'panel' && positive(t.id) && !this.owners.has(t.id));
+    const lost = tasks.filter((t) => t && t.state === 'interrupted' && positive(t.id) && !this.owners.has(t.id));
     if (!lost.length) { clearTimeout(this.reconcileTimer); this.reconcileTimer = undefined; return; }
     const root = this.root(), cli = cliPath();
     if (!root || !cli) return;
@@ -3609,12 +3616,17 @@ class Client {
     clearTimeout(this.reconcileTimer); this.reconcileTimer = undefined;
     let resolved = false, stillRunning = false;
     try {
-      const noConv = lost.filter((t) => !t.session), withConv = lost.filter((t) => !!t.session);
-      for (const t of noConv) {
+      const agyLost = lost.filter((t) => t.provider === 'antigravity' && t.place === 'panel');
+      const otherLost = lost.filter((t) => !(t.provider === 'antigravity' && t.place === 'panel'));
+      if (otherLost.length) stillRunning = true;
+      const agyExt = vscode.extensions.getExtension(agy.EXTENSION);
+      const noCheck = agyLost.filter((t) => !t.session || !agyExt);
+      const withConv = agyLost.filter((t) => !!t.session && !!agyExt);
+      for (const t of noCheck) {
         const out = await exec(cli, ['--project', root, 'resolve', String(t.id)]);
         if (out.ok) resolved = true;
       }
-      if (withConv.length && vscode.extensions.getExtension(agy.EXTENSION)) {
+      if (withConv.length) {
         let all = await this.antigravity().conversations(true).catch(() => undefined);
         if (!all && !this.agyReconcileWoke && this.context.globalState.get('antigravityPanelAgreed') === true) {
           this.agyReconcileWoke = true;
@@ -3630,13 +3642,15 @@ class Client {
               stillRunning = true;
             }
           }
+        } else {
+          stillRunning = true;
         }
       }
       if (resolved && !this.gone) await this.changed();
     } finally {
       this.reconcilingPanels = false;
       if (stillRunning && !this.gone) {
-        this.reconcileTimer = setTimeout(() => this.reconcileInterruptedPanels(), MS.followWaiting);
+        this.reconcileTimer = setTimeout(() => { if (!this.gone) this.changed().then(() => this.reconcileInterruptedPanels()); }, MS.followWaiting);
         if (this.reconcileTimer.unref) this.reconcileTimer.unref();
       }
     }
@@ -4403,7 +4417,7 @@ const INTEGRATIONS = {
 
 const ID_ACTIONS = {
   start: 'start', show: 'showTask', stop: 'stopTask', send: 'sendTo', done: 'markDone', resume: 'resumeTask',
-  rename: 'renameTask', fixChecks: 'fixChecks', resolve: 'resolveTask', delete: 'deleteTask', check: 'checkTask',
+  rename: 'renameTask', fixChecks: 'fixChecks', delete: 'deleteTask', check: 'checkTask',
   leaveFinish: 'leaveFinish', openFolder: 'openTaskFolder', copyFolder: 'copyTaskFolder', viewTranscript: 'viewTranscript',
   chooseDelivery: 'chooseDelivery', deliverNow: 'deliverNow', writeHandoff: 'writeHandoff', resumeFixFinish: 'resumeFixFinish',
   cancelPendingFinish: 'cancelPendingFinish',

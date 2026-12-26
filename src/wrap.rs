@@ -356,6 +356,12 @@ mod tests {
                 assert_eq!(db.task(id_live)?.state, "interrupted", "{provider} live server");
             }
 
+            // A task whose watcher died before recording a PID settles to review automatically too.
+            let id_nopid = add(&mut db, "claude", "terminal")?;
+            let _claim_nopid = db.claim(Some(id_nopid))?;
+            drop(_claim_nopid);
+            assert_eq!(db.task(id_nopid)?.state, "review", "unrecorded pid");
+
             // Antigravity's panel runs in its own extension server; the editor checks trajectory status.
             let id = add(&mut db, "antigravity", "panel")?;
             let claim = db.claim(Some(id))?;

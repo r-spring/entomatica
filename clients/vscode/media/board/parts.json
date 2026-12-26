@@ -133,7 +133,6 @@
     { "id": "act.stop", "name": "Stop", "always": true },
     { "id": "act.show", "name": "Focus or Open panel", "always": true },
     { "id": "act.resume", "name": "Resume", "always": true },
-    { "id": "act.resolve", "name": "Confirm it stopped", "always": true },
     { "id": "act.finish", "name": "Finish", "always": true },
     { "id": "act.cancelSchedule", "name": "Cancel schedule", "always": true },
     { "id": "act.carryOn", "name": "Carry on (stays at a usage limit)" },
