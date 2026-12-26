@@ -24,8 +24,9 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PREF_AUTO: &str = "horizon.auto";
@@ -106,19 +107,74 @@ pub fn badge_text(db: &Board) -> Option<&'static str> {
     if auto_enabled(db) { Some("LH:ON") } else if horizon_dir().join("catalog-v1.json").is_file() { Some("LH:OFF") } else { None }
 }
 
-pub fn status_value(db: &Board) -> Value {
-    let dir = horizon_dir();
-    status_value_with(db, &dir, read_catalog_with_fresh(&dir).as_ref(), None, None)
+#[derive(Clone)]
+struct CachedCatalog {
+    stamp: (SystemTime, u64),
+    modified_secs: Option<i64>,
+    val: Arc<Value>,
+    through: Option<i64>,
+    pending: u64,
+    pending_live: u64,
+    pending_live_metered: u64,
+    buckets_with_advice: usize,
 }
 
-fn status_value_with(
-    db: &Board, dir: &Path, catalog: Option<&(Value, bool)>,
+static CATALOG_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedCatalog>>> = OnceLock::new();
+static LINE_COUNT_CACHE: OnceLock<Mutex<HashMap<PathBuf, (SystemTime, u64, u64)>>> = OnceLock::new();
+
+fn cached_catalog(dir: &Path) -> Option<(CachedCatalog, bool)> {
+    let path = dir.join("catalog-v1.json");
+    let meta = fs::metadata(&path).ok().filter(|m| m.is_file())?;
+    let stamp = (meta.modified().ok()?, meta.len());
+    let now_i = now_u64() as i64;
+    let is_fresh = |c: &CachedCatalog| {
+        c.val.get("version").and_then(Value::as_u64) == Some(1)
+            && c.modified_secs.is_some_and(|m| (0..CATALOG_MAX_AGE_SECS).contains(&now_i.saturating_sub(m)))
+    };
+    let cache = CATALOG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(hit) = g.get(&path).filter(|c| c.stamp == stamp) {
+            return Some((hit.clone(), is_fresh(hit)));
+        }
+    }
+    let val: Value = serde_json::from_str(strip_bom(&fs::read_to_string(&path).ok()?)).ok()?;
+    let modified_secs = stamp.0.duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok());
+    let through = val.get("through").and_then(Value::as_i64);
+    let pending = val.get("pending").and_then(Value::as_u64).unwrap_or(0);
+    let pending_live = val.get("pending_live").and_then(Value::as_u64).unwrap_or(0);
+    let pending_live_metered = val.get("pending_live_metered").and_then(Value::as_u64).unwrap_or(0);
+    let buckets_with_advice = val.get("buckets").and_then(Value::as_object).map_or(0, |bs| {
+        bs.values().filter(|b| {
+            b.get("suggestion").is_some_and(Value::is_object)
+                || b.get("scopes").and_then(Value::as_object).is_some_and(|sc| sc.values().any(|s| s.get("suggestion").is_some_and(Value::is_object)))
+        }).count()
+    });
+    let entry = CachedCatalog { stamp, modified_secs, val: Arc::new(val), through, pending, pending_live, pending_live_metered, buckets_with_advice };
+    let fresh = is_fresh(&entry);
+    if let Ok(mut g) = cache.lock() {
+        if g.len() > 16 { g.clear(); }
+        g.insert(path, entry.clone());
+    }
+    Some((entry, fresh))
+}
+
+pub fn status_value(db: &Board) -> Value {
+    let dir = horizon_dir();
+    status_value_cached(db, &dir, cached_catalog(&dir).as_ref(), None, None)
+}
+
+fn status_value_cached(
+    db: &Board, dir: &Path, catalog: Option<&(CachedCatalog, bool)>,
     precomputed_counts: Option<(u64, u64)>, precomputed_controls: Option<&[ControlDirective]>,
 ) -> Value {
     let auto_pref = db.pref(PREF_AUTO).ok().flatten();
     let auto = auto_pref.as_deref().is_some_and(is_truthy);
-    let st = longhorizen_embed::status(dir).ok();
-    let (pending, catalog_fresh) = catalog.map(|(v, f)| (v.get("pending").and_then(Value::as_u64).unwrap_or(0), *f)).unwrap_or((0, false));
+    let (catalog_fresh, pending) = catalog.map(|(c, f)| (*f, c.pending)).unwrap_or((false, 0));
+    let (through, buckets_with_advice, pending_live, pending_live_metered) = match catalog {
+        Some((c, true)) => (c.through, c.buckets_with_advice, c.pending_live, c.pending_live_metered),
+        _ => (None, 0, 0, 0),
+    };
+    let enabled = auto || catalog_fresh || dir.join("research.sqlite3").is_file();
     let (telemetry_this_board, telemetry_episodes) = precomputed_counts.unwrap_or_else(|| {
         let this_path = telemetry_path(dir, &db.project);
         let this = count_jsonl_lines(&this_path);
@@ -130,25 +186,15 @@ fn status_value_with(
         list.iter().filter(|d| d.signal != ControlSignal::Nominal).count()
     } else { 0 };
     json!({
-        "enabled": auto || st.as_ref().is_some_and(|s| s.enabled), "auto": auto, "auto_explicit": auto_pref.is_some(),
-        "algo_policy": horizon_algo::ALGO_POLICY, "through": st.as_ref().and_then(|s| s.through),
-        "buckets_with_advice": st.as_ref().map_or(0, |s| s.buckets_with_advice), "pending": pending,
-        "pending_live": st.as_ref().map_or(0, |s| s.pending_live), "pending_live_metered": st.as_ref().map_or(0, |s| s.pending_live_metered),
+        "enabled": enabled, "auto": auto, "auto_explicit": auto_pref.is_some(),
+        "algo_policy": horizon_algo::ALGO_POLICY, "through": through,
+        "buckets_with_advice": buckets_with_advice, "pending": pending,
+        "pending_live": pending_live, "pending_live_metered": pending_live_metered,
         "catalog_fresh": catalog_fresh, "telemetry_this_board": telemetry_this_board, "telemetry_episodes": telemetry_episodes, "active_alerts": active_alerts,
     })
 }
 
-fn read_catalog_with_fresh(dir: &Path) -> Option<(Value, bool)> {
-    let path = dir.join("catalog-v1.json");
-    let meta = fs::metadata(&path).ok().filter(|m| m.is_file())?;
-    let val: Value = serde_json::from_str(strip_bom(&fs::read_to_string(&path).ok()?)).ok()?;
-    let fresh = val.get("version").and_then(Value::as_u64) == Some(1)
-        && meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .and_then(|d| i64::try_from(d.as_secs()).ok())
-            .is_some_and(|m| (0..CATALOG_MAX_AGE_SECS).contains(&(now_u64() as i64).saturating_sub(m)));
-    Some((val, fresh))
-}
-fn read_catalog_json(dir: &Path) -> Option<Value> { read_catalog_with_fresh(dir).map(|(v, _)| v) }
+fn read_catalog_json(dir: &Path) -> Option<Arc<Value>> { cached_catalog(dir).map(|(c, _)| c.val) }
 
 pub fn capture_outcome(
     db: &Board, id: u32, resolution: &str, verdict: Option<&str>, evidence: Option<&str>, pre_worktree: Option<&Path>,
@@ -156,10 +202,10 @@ pub fn capture_outcome(
     let meta = task_meta(db, id);
     if meta.is_none() && !auto_enabled(db) { return Ok(None); }
     let task = read_task_row(db, id)?;
-    let runs = db.runs().unwrap_or_default();
+    let runs = db.runs_for(id).unwrap_or_default();
     let (active_seconds, task_runs) = task_run_stats(&runs, id);
     let quota_delta_bps = compute_quota_delta_bps(&task_runs);
-    let turns_count = db.turns(id, 1000).ok().map(|t| t.len() as u64).filter(|&n| n > 0);
+    let turns_count = db.turns_count(id).ok().filter(|&n| n > 0);
     let worktree_path = pre_worktree.map(Path::to_path_buf).or_else(|| task.isolated.then(|| session::folder(&db.project, id)).filter(|w| w.is_dir()));
     let usage_source_path = db.fact(id, "transcript.path").ok().flatten().and_then(|s| opt_non_empty(&s)).map(PathBuf::from).filter(|p| p.is_file());
     let config_dir = (!task.account.trim().is_empty() && !task.provider.trim().is_empty())
@@ -210,7 +256,7 @@ pub fn observe_deleted_warn(db: &Board, id: u32) {
     let dir = horizon_dir();
     if settled_task_ids_in_file(&telemetry_path(&dir, &db.project)).contains(&id) { return; }
     let res = read_task_row(db, id).and_then(|task| {
-        let runs = db.runs().unwrap_or_default();
+        let runs = db.runs_for(id).unwrap_or_default();
         record_settled_telemetry(db, &task, "cancelled", None, None, None, &runs, None, &dir)
     });
     if let Err(err) = res { eprintln!("LongHoriZen passive delete warning for #{id}: {err:#}"); }
@@ -334,7 +380,7 @@ pub fn cli_horizon(db: &mut Board, args: &[String]) -> Result<i32> {
         }
         "brief" => {
             let p = parse_args(rest, &["--family"], &["--json"])?;
-            let val = brief_from_catalog(read_catalog_json(&dir).as_ref(), p.opt("--family").map(|s| s.trim().to_ascii_lowercase()).as_deref());
+            let val = brief_from_catalog(read_catalog_json(&dir).as_deref(), p.opt("--family").map(|s| s.trim().to_ascii_lowercase()).as_deref());
             emit(p.has("--json"), &val, || {
                 let mut out = vec![format!("LongHoriZen brief (through={}, buckets={})", val["through"].as_i64().map_or_else(|| "none".into(), |n| n.to_string()), val["buckets"].as_array().map_or(0, Vec::len))];
                 for b in val["buckets"].as_array().into_iter().flatten() {
@@ -401,9 +447,9 @@ pub fn cli_horizon(db: &mut Board, args: &[String]) -> Result<i32> {
                 let (eps, n) = read_telemetry_file_counted(&this_path);
                 (eps, n, n.saturating_add(count_other_telemetry_lines(&dir, &this_path)))
             };
-            let (catalog, insights, controls) = (read_catalog_with_fresh(&dir), horizon_algo::compute_insights(&episodes), evaluate_board_controls(db));
-            let status = status_value_with(db, &dir, catalog.as_ref(), Some((this_n, total_n)), Some(&controls));
-            let payload = json!({ "scope": if all { "all_projects" } else { "workspace" }, "status": status, "insights": insights, "controls": controls, "catalog": brief_from_catalog(catalog.as_ref().map(|(v, _)| v), None) });
+            let (catalog, insights, controls) = (cached_catalog(&dir), horizon_algo::compute_insights(&episodes), evaluate_board_controls(db));
+            let status = status_value_cached(db, &dir, catalog.as_ref(), Some((this_n, total_n)), Some(&controls));
+            let payload = json!({ "scope": if all { "all_projects" } else { "workspace" }, "status": status, "insights": insights, "controls": controls, "catalog": brief_from_catalog(catalog.as_ref().map(|(c, _)| c.val.as_ref()), None) });
             emit(p.has("--json"), &payload, || {
                 let mut out = vec![
                     format!("LongHoriZen insights ({}, policy={}): {} settled ({} metered, {} graded: {} pass / {} miss)", if all { "all projects" } else { "this workspace" }, insights.policy, insights.settled_episodes, insights.metered_episodes, insights.verdict_episodes, insights.passes, insights.misses),
@@ -516,7 +562,39 @@ fn parse_i64_csv(raw: &str, flag: &str) -> Result<Vec<i64>> {
 
 fn telemetry_dir(dir: &Path) -> PathBuf { dir.join("telemetry") }
 fn telemetry_path(dir: &Path, project: &Path) -> PathBuf { telemetry_dir(dir).join(format!("{}.jsonl", longhorizen_embed::project_hash(project))) }
-fn count_jsonl_lines(path: &Path) -> u64 { fs::File::open(path).map(|f| BufReader::new(f).lines().filter_map(Result::ok).filter(|l| !l.trim().is_empty()).count() as u64).unwrap_or(0) }
+fn count_jsonl_lines(path: &Path) -> u64 {
+    let Some(stamp) = file_stamp(path) else { return 0 };
+    let cache = LINE_COUNT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(&(m, l, cnt)) = g.get(path) {
+            if (m, l) == stamp { return cnt; }
+        }
+    }
+    let cnt = match fs::File::open(path) {
+        Ok(mut f) => {
+            let mut buf = [0u8; 64 * 1024];
+            let (mut lines, mut has_non_ws) = (0u64, false);
+            loop {
+                let n = match f.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => n };
+                for &b in &buf[..n] {
+                    if b == b'\n' {
+                        if has_non_ws { lines += 1; has_non_ws = false; }
+                    } else if !b.is_ascii_whitespace() {
+                        has_non_ws = true;
+                    }
+                }
+            }
+            if has_non_ws { lines += 1; }
+            lines
+        }
+        Err(_) => 0,
+    };
+    if let Ok(mut g) = cache.lock() {
+        if g.len() > 256 { g.clear(); }
+        g.insert(path.to_path_buf(), (stamp.0, stamp.1, cnt));
+    }
+    cnt
+}
 fn telemetry_jsonl_files(dir: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = fs::read_dir(telemetry_dir(dir)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl")).collect();
     paths.sort(); paths
@@ -548,8 +626,8 @@ fn append_telemetry_episode(dir: &Path, project: &Path, episode: &TelemetryEpiso
     Ok(())
 }
 
-fn classify_bucket_for_prompt(prompt: &str, selection: Option<SelectionOverride>, has_parent: bool, dir: &Path) -> Result<BucketSpec> {
-    let val = serde_json::to_value(&longhorizen_embed::plan(prompt, selection, dir)?.bucket)?;
+fn classify_bucket_for_prompt(prompt: &str, selection: Option<SelectionOverride>, has_parent: bool, _dir: &Path) -> Result<BucketSpec> {
+    let val = serde_json::to_value(&longhorizen_embed::classify_bucket(prompt, selection)?)?;
     let str_or = |k: &str, def: &'static str| val.get(k).and_then(Value::as_str).unwrap_or(def);
     let u8_or = |k: &str| val.get(k).and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()).unwrap_or(2).clamp(1, 5);
     Ok(BucketSpec {
@@ -708,14 +786,14 @@ fn summarize_runs(runs: &[&Run], base_attempts: u32, created: i64, ev: &mut Even
 
 fn read_trajectory_stats(db: &Board, task: &TaskRow, all_runs: &[Run]) -> TrajectoryStats {
     let mut ev = EventStats::default();
-    if let Ok(mut stmt) = db.conn().prepare("SELECT kind, data FROM events WHERE task=?1 ORDER BY id") {
+    if let Ok(mut stmt) = db.conn().prepare_cached("SELECT kind, data FROM events WHERE task=?1 AND kind IN ('attention','limit','checks','continue','edit') ORDER BY id") {
         if let Ok(rows) = stmt.query_map([task.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
             for (kind, data) in rows.flatten() { ev.record(&kind, &data); }
         }
     }
     let task_runs: Vec<&Run> = all_runs.iter().filter(|r| r.task == task.id).collect();
     let (attempts, queue_wait_secs, active_secs) = summarize_runs(&task_runs, task.attempt, task.created, &mut ev);
-    let turns = db.turns(task.id, 1000).map(|t| t.len() as u64).unwrap_or(0);
+    let turns = db.turns_count(task.id).unwrap_or(0);
     let (child_count, distinct_child_providers) = db.conn()
         .query_row("SELECT COUNT(*), COUNT(DISTINCT NULLIF(provider,'')) FROM tasks WHERE parent=?1", [task.id], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap_or((0, 0));
@@ -778,7 +856,7 @@ fn observe_lifecycle_event(db: &Board, id: u32, event_kind: &str) -> Result<()> 
     let shape = horizon_algo::classify_prompt_shape(&task.prompt, has_parent, task.depends_on_count);
     let profile = horizon_algo::classify_horizon(&bucket, &shape);
     let pred = read_or_compute_prediction(db, id, &task.prompt, has_parent, task.depends_on_count, &dir);
-    let runs = db.runs().unwrap_or_default();
+    let runs = db.runs_for(id).unwrap_or_default();
     let traj = read_trajectory_stats(db, &task, &runs);
     let ep = build_episode(&db.project, event_kind, &task, bucket, &shape, &profile, &traj, pred.as_ref(), SettledExtras {
         served_model: None, tokens_total: None, tokens_fresh: None, quota_delta_bps: None,
@@ -818,11 +896,11 @@ fn evaluate_board_controls(db: &Board) -> Vec<ControlDirective> {
     let tasks = read_active_task_rows(db);
     if tasks.is_empty() { return Vec::new(); }
     let (dir, conn) = (horizon_dir(), db.conn());
-    let all_runs = db.runs().unwrap_or_default();
+    let all_runs = db.runs_active().unwrap_or_default();
     let mut runs_by_task: HashMap<u32, Vec<&Run>> = HashMap::new();
     for r in &all_runs { runs_by_task.entry(r.task).or_default().push(r); }
     let mut events_by_task: HashMap<u32, EventStats> = HashMap::new();
-    if let Ok(mut st) = conn.prepare("SELECT e.task,e.kind,e.data FROM events e JOIN tasks t ON t.id=e.task WHERE t.state NOT IN ('done','queued') ORDER BY e.id") {
+    if let Ok(mut st) = conn.prepare_cached("SELECT e.task,e.kind,e.data FROM events e JOIN tasks t ON t.id=e.task WHERE t.state NOT IN ('done','queued') AND e.kind IN ('attention','limit','checks','continue','edit') ORDER BY e.id") {
         if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
             for (tid, k, d) in rows.flatten() { events_by_task.entry(tid).or_default().record(&k, &d); }
         }

@@ -76,14 +76,23 @@ const BoardTheme = (() => {
     }
     return { version: VERSION, name: value.name.trim(), properties };
   }
+  let cachedThemesRef = null, cachedThemes = [], cachedChoices = null;
   const readThemes = (look) => {
+    const raw = Array.isArray(look?.themes) ? look.themes : null;
+    if (raw === cachedThemesRef) return cachedThemes;
+    cachedThemesRef = raw;
     const out = [];
-    for (const r of Array.isArray(look?.themes) ? look.themes : []) {
+    for (const r of raw || []) {
       if (record(r) && typeof r.id === "string" && r.id.trim() && !out.some((t) => t.id === r.id)) try { out.push({ id: r.id, theme: validate(r.theme) }); } catch {}
     }
+    cachedThemes = out; cachedChoices = null;
     return out;
   };
-  const choices = (look) => [...PALETTES, ...readThemes(look).map((r) => ["theme:" + r.id, r.theme.name])];
+  const choices = (look) => {
+    const lib = readThemes(look);
+    if (!cachedChoices) cachedChoices = [...PALETTES, ...lib.map((r) => ["theme:" + r.id, r.theme.name])];
+    return cachedChoices;
+  };
   const kind = () => (isHighContrast() ? "hc" : document.body.classList.contains("vscode-light") ? "light" : "dark");
   function source(look, k) {
     const p = typeof look?.palette === "string" ? look.palette : "editor";
@@ -119,10 +128,13 @@ const BoardTheme = (() => {
   }
   const resolve = (look, k, own) => { const [props, theme] = source(look, k); return resolveWith({ ...props, ...own }, k, theme, look); };
 
-  let preview, lastIn = "", lastOut = "", setVars = [], setData = [];
+  let preview, lastIn = "", lastOut = "", setVars = [], setData = [], themeRev = 0, lastLookRef, lastKind, lastPreview, lastPartsSig;
   function apply(look) {
     look = record(look) ? look : {};
-    const k = kind(), p = typeof look.palette === "string" ? look.palette : "editor";
+    const k = kind(), pSig = typeof partsSig === "function" ? partsSig() : "";
+    if (look === lastLookRef && k === lastKind && preview === lastPreview && pSig === lastPartsSig) return false;
+    lastLookRef = look; lastKind = k; lastPreview = preview; lastPartsSig = pSig;
+    const p = typeof look.palette === "string" ? look.palette : "editor";
     const rows = p.startsWith("theme:") && Array.isArray(look.themes) ? look.themes.filter((r) => record(r) && r.id === p.slice(6)) : null;
     const own = preview ? {} : partTheme();
     const inSig = JSON.stringify([k, p, look.motion, own, rows, preview]);
@@ -149,6 +161,7 @@ const BoardTheme = (() => {
     for (const [n, v] of Object.entries(a.vars)) if (!/[;{}]/.test(v)) putVar(n, v);
     for (const [n, v] of Object.entries(a.data)) putData(n, v);
     for (const [key, v] of Object.entries(a.agentColors)) if (okColor(v.trim())) putVar(`--${key}-color`, v.trim());
+    themeRev += 1;
     if (dialog.open) contrast.hidden = !isHighContrast();
     return true;
   }
@@ -243,9 +256,13 @@ const BoardTheme = (() => {
     const drawn = drawnColors([...inputs].filter(([k, { swatch }]) => swatch && !draft.properties[k]).map(([k]) => TOKENS[k]));
     for (const [k, { swatch }] of inputs) if (swatch) swatch.value = (draft.properties[k] || drawn[TOKENS[k]] || "#000000").slice(0, 7);
   }
+  let sampleCtx = null;
   function drawnColors(names) {
-    const probe = el("span", { hidden: true }), ctx = el("canvas", { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true }), out = {};
+    const out = {};
+    if (!sampleCtx) sampleCtx = el("canvas", { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
+    const ctx = sampleCtx;
     if (!ctx) return out;
+    const probe = el("span", { hidden: true });
     boardRoot.append(probe);
     const paint = (n) => { probe.style.color = `var(${n})`; ctx.fillStyle = getComputedStyle(probe).color; ctx.fillRect(0, 0, 1, 1); };
     for (const n of new Set(names)) {
@@ -287,5 +304,6 @@ const BoardTheme = (() => {
     return true;
   }
   const layer = () => (dialog.open && same() && draft.choice === (state.look?.palette || "editor") ? { el: dialog, close: () => dialog.close() } : null);
-  return { PALETTES, TOKENS, choices, kind, resolve, apply, openEditor, receive, validate, layer, drawnColors };
+  const rev = () => themeRev;
+  return { PALETTES, TOKENS, choices, kind, resolve, apply, openEditor, receive, validate, layer, drawnColors, rev };
 })();

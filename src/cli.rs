@@ -725,13 +725,50 @@ fn cmd_fence(args: &[OsString], named: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn fast_git_head_facts(dir: &Path) -> Option<Vec<(String, String)>> {
+    let dot = dir.join(".git");
+    let git_dir = if dot.is_dir() {
+        dot
+    } else {
+        let raw = fs::read_to_string(&dot).ok()?;
+        let ptr = raw.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+        let p = PathBuf::from(ptr);
+        if p.is_absolute() { p } else { dir.join(p) }
+    };
+    let head_raw = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head_raw.trim();
+    if let Some(ref_path) = head.strip_prefix("ref:").map(str::trim) {
+        let branch = ref_path.strip_prefix("refs/heads/").unwrap_or(ref_path);
+        let common = fs::read_to_string(git_dir.join("commondir")).ok()
+            .map(|c| { let p = PathBuf::from(c.trim()); if p.is_absolute() { p } else { git_dir.join(p) } })
+            .unwrap_or_else(|| git_dir.clone());
+        let sha_raw = fs::read_to_string(git_dir.join(ref_path)).or_else(|_| fs::read_to_string(common.join(ref_path))).ok()?;
+        let sha = sha_raw.trim();
+        if sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(vec![("branch".to_owned(), branch.to_owned()), ("head".to_owned(), sha[..7].to_owned())]);
+        }
+        None
+    } else if head.len() >= 7 && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(vec![("head".to_owned(), head[..7].to_owned())])
+    } else {
+        None
+    }
+}
+
 fn cmd_hook(args: &[OsString], named: Option<PathBuf>) -> Result<()> {
     if let Some(sub) = args.first().and_then(|s| s.to_str()).filter(|s| matches!(*s, "subagent-brief" | "receipt-gate")) {
         if let Ok(out) = (|| -> Result<String> {
             let (proj, stdin) = (project(named.clone(), false)?, read_stdin_capped(4 << 20)?);
             let (roles, gd) = (subagent_hooks::load_roles(&proj)?, subagent_git_dir(&proj, &stdin));
-            let facts: Vec<_> = [("branch", &["symbolic-ref", "--short", "HEAD"][..]), ("head", &["rev-parse", "--short", "HEAD"][..])]
-                .into_iter().filter_map(|(k, a)| session::read_git(&gd, a).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()).map(|v| (k.to_owned(), v))).collect();
+            let facts = fast_git_head_facts(&gd).unwrap_or_else(|| {
+                let mut out = Vec::new();
+                if let Ok(raw) = session::read_git(&gd, &["rev-parse", "--abbrev-ref", "HEAD", "--short", "HEAD"]) {
+                    let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+                    if let Some(b) = lines.next().filter(|&b| b != "HEAD") { out.push(("branch".to_owned(), b.to_owned())); }
+                    if let Some(h) = lines.next() { out.push(("head".to_owned(), h.to_owned())); }
+                }
+                out
+            });
             Ok(subagent_hooks::run_hook(sub, &stdin, &roles, &facts))
         })() { if !out.is_empty() { println!("{out}"); } }
         return Ok(());

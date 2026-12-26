@@ -46,6 +46,7 @@ function openComposer() {
   promptBox.focus();
 }
 function closeComposer({ away = false } = {}) {
+  if (typeof flushDraft === "function") flushDraft();
   dropDictation("prompt"); const opener = composerOpener; composerOpener = null; setUi({ compose: false });
   focusBack(opener && isShown(opener) ? opener : firstShown('[data-focus-key="new"]'), away);
 }
@@ -136,7 +137,7 @@ const groupsFor = (m, f) => (f === "all" ? m.groups : [m.byKey[f]].filter(Boolea
 function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   const id = t.id, cf = typeof conflictOf === "function" ? conflictOf(t) : null, pf = state.pendingFinishes?.[id];
   return [
-    taskSig(t), `${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${state.occupied < state.limit ? 1 : 0}${state.trusted ? 1 : 0}`, state.command || "",
+    taskRawSig(t), `${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${state.occupied < state.limit ? 1 : 0}${state.trusted ? 1 : 0}`, state.command || "",
     state.cardClick === "card" && "click", `p${partsSig()}`, (t.model || t.effort || t.permission) && `m${modelsRev}`, quietSince(t) && "quiet", tree && `tr${treeSig(tree)}`,
     t.state === "queued" && !t.ready && `w${waitsFor(t).join(",")}`, t.schedule && `sch${scheduleDue(t) ? 1 : 0}${commandTime(t.schedule.at)}|${scheduleHeldWhy(t)}`,
     (t.openedBy || t.delegatedUnder) && `dg${renderTasksById.has(t.openedBy) ? 1 : 0}${renderTasksById.has(t.delegatedUnder) ? 1 : 0}`,
@@ -154,7 +155,7 @@ function openCardSig(t, { brief = false, nohead = false, pagerSig = "" } = {}) {
   const id = t.id, tree = taskTreeInfo(t), agent = BoardAgents.sig(id);
   if (agent) return agent;
   const kids = (renderKidsByParent.get(id) || []).map((k) => `${k.id}:${taskSig(k)}`).join(",");
-  return `${summarySig(t)}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|k${kids}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|r${state.readsItself ? 1 : 0}|g${JSON.stringify(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}`;
+  return `${summarySig(t)}|ev${t._evSig || ""}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|k${kids}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|r${state.readsItself ? 1 : 0}|g${JSON.stringify(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}`;
 }
 
 function reconcileChildren(c, nodes, after = null, end = null) {
@@ -238,18 +239,29 @@ const filterPop = el("div", { cls: "pop flt-pop", role: "dialog", ariaLabel: "Fi
   el("p", { cls: "muted flt-hint", text: "Shortcuts: J / K move between cards, Enter opens, P peeks, Esc closes" }));
 const filterToggle = el("button", { type: "button", cls: "flt-btn", ariaLabel: "Filters", title: "Show or hide extra filters for provider, account and state.", data: { focusKey: "filters-toggle" }, attr: { "aria-expanded": "false" }, onclick: (e) => { e.stopPropagation(); setUi({ filtersOpen: !boardUi.filtersOpen, accounts: false }); } }, icon("filter"), filterToggleCount);
 const searchBox = el("div", { cls: "find" }, el("label", { cls: "vh", htmlFor: "board-search", text: "Search cards" }), icon("search"), searchInput, filterToggle);
+let lastFilterAccs, lastFilterTasks, lastFilterReady = false, lastFilterUi = "";
 function syncFiltersUi() {
-  const names = [...new Set([...(state.accounts || []).map((a) => a.name), ...(state.tasks || []).map((t) => t.account)].filter(Boolean))], key = JSON.stringify(names);
-  if (filterAccountBox.dataset.list !== key) { fillSelect(filterAccountBox, [["", "All accounts"], ...names.map((a) => [a, a])]); filterAccountBox.dataset.list = key; }
-  if (snapshotReady && boardUi.account && !names.includes(boardUi.account)) boardUi.account = "";
+  if (lastFilterAccs !== state.accounts || lastFilterTasks !== state.tasks || lastFilterReady !== snapshotReady) {
+    lastFilterAccs = state.accounts; lastFilterTasks = state.tasks; lastFilterReady = snapshotReady;
+    const names = [...new Set([...(state.accounts || []).map((a) => a.name), ...(state.tasks || []).map((t) => t.account)].filter(Boolean))], key = JSON.stringify(names);
+    if (filterAccountBox.dataset.list !== key) { fillSelect(filterAccountBox, [["", "All accounts"], ...names.map((a) => [a, a])]); filterAccountBox.dataset.list = key; lastFilterUi = ""; }
+    if (snapshotReady && boardUi.account && !names.includes(boardUi.account)) boardUi.account = "";
+  }
+  const uiKey = `${boardUi.provider}|${boardUi.account}|${boardUi.stateFilter}|${boardUi.query}|${boardUi.filter}|${boardUi.filtersOpen ? 1 : 0}`;
+  if (uiKey === lastFilterUi) return;
+  lastFilterUi = uiKey;
   filterProviderBox.value = boardUi.provider || ""; filterAccountBox.value = boardUi.account || ""; filterStateBox.value = boardUi.stateFilter || "";
   if (searchInput.value !== boardUi.query && document.activeElement !== searchInput) searchInput.value = boardUi.query;
   const n = activeExtraFilterCount();
   filterToggleCount.textContent = String(n); filterToggleCount.hidden = !n; filterToggle.classList.toggle("on", n > 0 || boardUi.filtersOpen);
   filterToggle.setAttribute("aria-expanded", String(boardUi.filtersOpen)); clearFiltersBtn.disabled = !n && !boardUi.query && boardUi.filter === "all";
 }
-function placeFilters() {
-  showLayer(filterPop, boardUi.filtersOpen); if (!boardUi.filtersOpen) return;
+function placeFilters(force = false) {
+  showLayer(filterPop, boardUi.filtersOpen);
+  if (!boardUi.filtersOpen) { filterPop._placeKey = ""; return; }
+  const pk = `${currentLook()}|${currentMode()}|${lastWidth}|${uiScale()}|${searchBox.parentNode === popSearchSlot ? 1 : 0}`;
+  if (!force && filterPop._placeKey === pk) return;
+  filterPop._placeKey = pk;
   if (isShown(searchBox)) { clampPopup(filterPop, searchBox, boardRoot, { gap: 4, align: "left", margin: 8 }); return; }
   filterPop.style.top = "8px"; filterPop.style.left = `${Math.max(8, Math.round((boardRoot.getBoundingClientRect().width / uiScale() - 280) / 2))}px`; filterPop.style.right = filterPop.style.bottom = "";
 }
@@ -271,7 +283,7 @@ const providerPills = el("span", { cls: "up-providers" }), usageStrip = el("div"
 const usageRail = el("div", { cls: "ib-usage" }, el("h3", { text: "Running" })), accountsList = el("div", { cls: "accts-list" });
 const accountsHead = el("div", { cls: "flt-head" }, el("strong", { text: "Accounts" }), el("span", { cls: "sp" }), iconButton("Close", "x", () => toggleAccounts(false)));
 const accountsPop = el("div", { cls: "pop accts", role: "dialog", ariaLabel: "Accounts", hidden: true, data: { scroll: "accounts" } }, accountsHead, accountsList);
-let lastUsageStripSig = "", accountsPos = null;
+let lastUsageStripSig = "", lastUsageDeps = null, accountsPos = null;
 
 function providerPill(key, name, running, total, rail, entry) {
   const open = boardUi.accounts && boardUi.accountsProvider === key, only = boardUi.provider === key, capped = !!entry?.count && entry.capped;
@@ -287,13 +299,17 @@ function accountSettingsButton(a) {
   b.title = `Open settings on ${site}. Your browser shows the account it is signed into.`; b.classList.add("acct-gear"); return b;
 }
 function paintUsage() {
-  const reading = usageOn(), now = Date.now(), entries = {}, counts = Object.create(null);
+  const reading = usageOn(), now = Date.now(), minBucket = reading ? Math.floor(now / 60_000) : 0;
+  if (reading) { if (accountsPop.firstElementChild !== signInsBox) accountsPop.replaceChildren(signInsBox); paintSignIns(); }
+  else if (accountsPop.firstElementChild !== accountsHead) accountsPop.replaceChildren(accountsHead, accountsList);
+  const deps = [reading, state.usage, state.limits, state.tasks, state.live, state.accounts, state.limit, state.occupied, boardUi.provider, boardUi.accounts, boardUi.accountsProvider, currentLook(), state.look?.meters, partsSig(), minBucket];
+  if (sameRefs(deps, lastUsageDeps)) return;
+  lastUsageDeps = deps;
+  const entries = {}, counts = Object.create(null);
   if (reading) for (const [k] of AGENT_PROVIDERS) entries[k] = stripEntry(k, now);
   for (const t of state.tasks || []) { const k = providerKey(t), c = counts[k] || (counts[k] = { total: 0, running: 0 }); c.total++; if (renderLiveSet.has(t.id)) c.running++; }
   const acctProvs = new Set((state.accounts || []).map((a) => a.provider));
   const rows = [...AGENT_PROVIDERS, ["none", "Terminal"]].map(([k, n]) => { const c = counts[k] || { total: 0, running: 0 }; return [k, n, c.running, c.total, acctProvs.has(k) || !!entries[k]?.count]; }).filter(([, , , tot, named]) => tot || named);
-  if (reading) { if (accountsPop.firstElementChild !== signInsBox) accountsPop.replaceChildren(signInsBox); paintSignIns(); }
-  else if (accountsPop.firstElementChild !== accountsHead) accountsPop.replaceChildren(accountsHead, accountsList);
   const sig = JSON.stringify([rows, state.limit, state.occupied, boardUi.provider, boardUi.accounts, boardUi.accountsProvider, state.accounts, currentLook(), reading ? entries : null, partsSig()]);
   if (sig === lastUsageStripSig) return;
   lastUsageStripSig = sig; taskPill.hidden = currentLook() !== "lanes";
@@ -317,8 +333,12 @@ function applyAccountsPos() {
   const pos = clampPopup(accountsPop, { left: ax, right: ax, top: ay, bottom: ay }, fr, { gap: 0, align: "left", scale: s, margin: 4 });
   accountsPos = { x: pos.left, y: pos.top }; accountsPop.style.right = accountsPop.style.bottom = "auto"; accountsPop.style.maxHeight = `${Math.max(160, fr.height / s - pos.top - 8)}px`;
 }
-function placeAccounts() {
-  showLayer(accountsPop, boardUi.accounts); if (!boardUi.accounts) return;
+function placeAccounts(force = false) {
+  showLayer(accountsPop, boardUi.accounts);
+  if (!boardUi.accounts) { accountsPop._placeKey = ""; return; }
+  const pk = `${currentLook()}|${currentMode()}|${lastWidth}|${uiScale()}|${accountsPos ? `${accountsPos.x},${accountsPos.y}` : ""}`;
+  if (!force && accountsPop._placeKey === pk) return;
+  accountsPop._placeKey = pk;
   applyAccountsPos(); if (accountsPos) return;
   const anchor = [usageStrip, usageRail, boardRoot.querySelector(".cd-fleet")].find((n) => n && isShown(n));
   if (!anchor) { accountsPop.style.setProperty("--accts-top", ""); return; }
@@ -334,7 +354,7 @@ accountsPop.addEventListener("pointerdown", (e) => {
   const onUp = () => { accountsPop.classList.remove("dragging"); document.removeEventListener("pointermove", onMove); document.removeEventListener("pointerup", onUp); document.removeEventListener("pointercancel", onUp); };
   document.addEventListener("pointermove", onMove); document.addEventListener("pointerup", onUp); document.addEventListener("pointercancel", onUp);
 });
-accountsPop.addEventListener("dblclick", (e) => { if (acctDragHandle(e)) { accountsPos = null; placeAccounts(); } });
+accountsPop.addEventListener("dblclick", (e) => { if (acctDragHandle(e)) { accountsPos = null; placeAccounts(true); } });
 
 const anyModalDialogOpen = () => !!document.querySelector("dialog[open]:not(.theme-editor)");
 const openLayers = () => [

@@ -147,8 +147,10 @@
       nameIn.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveBtn.click(); } else if (e.key === "Escape") { e.preventDefault(); closeSave(); } });
       const resetBtn = button("Reset", () => saveLook({ recipes: undefined }), "Restore the five default Run Recipes", "b-ghost");
       recipeBarSlot.replaceChildren(sp("cmp-recipes-label", "Recipes:"), pills, sp("cmp-recipe-save", null, nameIn, saveBtn), resetBtn);
-      st = recipeBarSlot._cd = { pills, resetBtn, sig: "" };
+      st = recipeBarSlot._cd = { pills, nameIn, resetBtn, sig: "", lookRef: null, modelsRev: -1 };
     }
+    if (st.lookRef === state.look && st.modelsRev === modelsRev) return;
+    st.lookRef = state.look; st.modelsRev = modelsRev;
     const recipes = resolveRecipes(state.look), custom = Array.isArray(state.look?.recipes), sig = JSON.stringify([recipes, custom, modelsRev]);
     if (st.sig === sig) return;
     st.sig = sig; st.resetBtn.hidden = !custom;
@@ -156,9 +158,17 @@
   }
 
   function renderFleetStrip(slots) {
-    const reading = usageOn(), now = Date.now(), tasks = state.tasks || [];
+    const reading = usageOn(), now = Date.now(), minBucket = reading ? Math.floor(now / 60_000) : 0;
+    const deps = [reading, state.tasks, state.live, state.occupied, state.limit, state.usage, state.limits, state.look, modelsRev, boardUi.accounts, boardUi.accountsProvider, minBucket];
+    if (sameRefs(deps, slots.fleetDeps)) return;
+    slots.fleetDeps = deps;
+    const liveByProv = Object.create(null);
+    for (const id of renderLiveSet) {
+      const t = renderTasksById.get(id);
+      if (t) { const pk = providerKey(t); (liveByProv[pk] || (liveByProv[pk] = [])).push(t); }
+    }
     const rows = AGENT_PROVIDERS.map(([key, name]) => {
-      const entry = reading ? stripEntry(key, now) : null, live = tasks.filter((t) => providerKey(t) === key && renderLiveSet.has(t.id));
+      const entry = reading ? stripEntry(key, now) : null, live = liveByProv[key] || [];
       const capped = !!entry?.count && entry.capped, topPct = entry?.bars?.length ? Math.max(...entry.bars.map((b) => b.pct)) : null;
       return { key, name, entry, live, capped, topPct, open: boardUi.accounts && boardUi.accountsProvider === key };
     });
@@ -282,8 +292,11 @@
     },
     update(model, mode, slots) {
       renderFleetStrip(slots);
-      const recs = resolveRecipes(state.look), rSig = JSON.stringify([recs, modelsRev]);
-      if (slots.recipesSig !== rSig) { slots.recipesSig = rSig; slots.recipes.replaceChildren(sp("cd-recipes-label", "Run recipes"), ...recs.map((r) => recipePillEl(r))); }
+      if (slots.recipesLook !== state.look || slots.recipesModelsRev !== modelsRev) {
+        slots.recipesLook = state.look; slots.recipesModelsRev = modelsRev;
+        const recs = resolveRecipes(state.look), rSig = JSON.stringify([recs, modelsRev]);
+        if (slots.recipesSig !== rSig) { slots.recipesSig = rSig; slots.recipes.replaceChildren(sp("cd-recipes-label", "Run recipes"), ...recs.map((r) => recipePillEl(r))); }
+      }
       renderDecisions(slots, model); renderBody(slots, model); renderComposerRecipes();
       memoCard(slots.drawer.body, model.open, {}, null, "closed");
       if (mode === "wide") sizeDrawer(slots.drawer.el);

@@ -9,7 +9,7 @@ use crate::board::{background, Board, Hooked, Step};
 use crate::{attach, handoff, limits, provider, util::{fsx, hash, path, text}};
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::{env, ffi::OsStr, io::{self, Read}, path::Path};
+use std::{env, ffi::OsStr, fs::File, io::{self, Read, Seek, SeekFrom}, path::Path};
 
 const LARGEST: u64 = 4 << 20;
 const TRANSCRIPT: u64 = 64 << 20;
@@ -205,19 +205,45 @@ pub fn limited(provider: &str, reply: &str, error: &str) -> Option<String> {
     Some(match resets { Some(r) => format!("{who} stopped at {which}: {r}"), None => format!("{who} stopped at {which}") })
 }
 
-fn claude_title(p: &str, session: &str) -> Option<String> {
-    let p = Path::new(p);
-    if session.is_empty() || p.file_name()? != OsStr::new(&format!("{session}.jsonl")) { return None; }
-    let meta = p.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > TRANSCRIPT { return None; }
-    let (bytes, on_boundary) = fsx::read_tail_bytes(p, TITLE_TAIL).ok()?;
-    let (mut given, mut made) = (None, None);
+fn claude_title(db: &Board, task: u32, p: &str, session: &str) -> Option<String> {
+    let path = Path::new(p);
+    if session.is_empty() || path.file_name()? != OsStr::new(&format!("{session}.jsonl")) { return None; }
+    let meta = path.symlink_metadata().ok()?;
+    let len = meta.len();
+    if !meta.is_file() || len > TRANSCRIPT { return None; }
+    const CURSOR_KEY: &str = "title.cursor";
+    let prev = db.fact(task, CURSOR_KEY).ok().flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let (mut offset, mut given, mut made) = match prev.as_ref().filter(|v| v["path"].as_str() == Some(p)) {
+        Some(v) => (
+            v["offset"].as_u64().unwrap_or(0),
+            v["given"].as_str().map(str::to_owned),
+            v["made"].as_str().map(str::to_owned),
+        ),
+        None => (0, None, None),
+    };
+    if offset == len && prev.as_ref().is_some_and(|v| v["path"].as_str() == Some(p)) {
+        return given.or(made);
+    }
+    let (bytes, on_boundary) = if offset > 0 && offset < len {
+        let delta = (len - offset).min(TITLE_TAIL as u64);
+        let start = len - delta;
+        let Ok(mut f) = File::open(path) else { return given.or(made) };
+        if f.seek(SeekFrom::Start(start)).is_err() { return given.or(made); }
+        let mut buf = Vec::with_capacity(delta as usize);
+        if f.take(delta).read_to_end(&mut buf).is_err() { return given.or(made); }
+        (buf, start == offset)
+    } else {
+        (given, made) = (None, None);
+        fsx::read_tail_bytes(path, TITLE_TAIL).ok()?
+    };
+    offset = len;
     for line in bytes.split(|&b| b == b'\n').skip(usize::from(!on_boundary)) {
         if !line.windows(7).any(|w| w == b"-title\"") { continue; }
         let Ok(entry) = serde_json::from_slice::<Value>(line) else { continue };
         let (slot, key) = match entry.get("type").and_then(Value::as_str) { Some("custom-title") => (&mut given, "customTitle"), Some("ai-title") => (&mut made, "aiTitle"), _ => continue };
         if let Some(t) = entry.get(key).and_then(Value::as_str).and_then(fitting) { *slot = Some(t); }
     }
+    let _ = db.set_fact(task, CURSOR_KEY, &json!({ "path": p, "offset": offset, "given": given, "made": made }).to_string());
     given.or(made)
 }
 
@@ -278,7 +304,7 @@ pub fn run(db: &mut Board, provider: &str, task: Option<u32>, attempt: Option<u3
         left.outputs = background::outputs(left.dir.as_deref(), word("session_id"));
     }
     if provider == "claude" && !inner && matches!(name, "UserPromptSubmit" | "Stop" | "StopFailure") && !db.named(task).unwrap_or(true) {
-        told.title = claude_title(word("transcript_path"), word("session_id"));
+        told.title = claude_title(db, task, word("transcript_path"), word("session_id"));
     }
     if !inner && told.attention == Some("asked") && !(name == "Notification" && db.attention(task)? == "asked") {
         let before = crate::activity::partial_reply(Path::new(word("transcript_path").trim()), crate::board::TURN_TEXT).unwrap_or_default();
@@ -331,7 +357,7 @@ fn repeating(db: &mut Board, task: u32, name: &str, told: &Told) -> Result<()> {
     let Some(repeat) = crate::fence::repeat_stop(&window, threshold) else {
         return db.set_fact(task, REPEAT_WINDOW, &Value::Array(window).to_string());
     };
-    let stopped = if db.task(task).map(|t| t.held).unwrap_or(false) { attach::stop(db, task) } else { db.ask_stop(task).map(|_| ()) };
+    let stopped = if db.is_held(task).unwrap_or(false) { attach::stop(db, task) } else { db.ask_stop(task).map(|_| ()) };
     match stopped {
         Ok(()) => { db.set_fact(task, REPEAT_WINDOW, "[]")?; db.record(task, "paused_repeating", &repeat.line())?; }
         Err(err) => { db.set_fact(task, REPEAT_WINDOW, &Value::Array(window).to_string())?; db.record(task, "repeat_stop_failed", &format!("{}: {err:#}", repeat.line()))?; }
@@ -477,7 +503,7 @@ fn after(db: &mut Board, provider: &str, task: u32, attempt: u32, event: &Value,
         if word("source") == "startup" {
             if let Some(prompt) = db.prompt_once(task, attempt)? { let _ = attach::type_later(db, task, &format!("\x1b[200~{}\x1b[201~", sanitize_paste(&prompt)), 1200); }
         }
-        let project = db.task(task).ok().filter(|t| t.isolated).map(|_| path::forward(&crate::session::plain(&db.project)));
+        let project = db.is_isolated(task).ok().filter(|&iso| iso).map(|_| path::forward(&crate::session::plain(&db.project)));
         println!("{}", json!({ "hookSpecificOutput": { "hookEventName": "SessionStart", "additionalContext": brief(db, task, project.as_deref()) } }));
     }
     Ok(())

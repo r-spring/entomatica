@@ -115,7 +115,12 @@ function capChips(chips, most) {
 }
 const titledChips = (chips) => chips.map((c) => { if (!c.title) c.title = c.textContent; return c; });
 const countBadge = (n) => el("span", { cls: "count", text: String(n) });
-function uiScale() { const s = parseFloat(document.body.style.getPropertyValue("--ui-scale")); return Number.isFinite(s) && s > 0 ? s : 1; }
+let uiScaleRaw, uiScaleVal = 1;
+function uiScale() {
+  const raw = document.body.style.getPropertyValue("--ui-scale");
+  if (raw !== uiScaleRaw) { uiScaleRaw = raw; const s = parseFloat(raw); uiScaleVal = Number.isFinite(s) && s > 0 ? s : 1; }
+  return uiScaleVal;
+}
 
 function shortAge(at) {
   const m = Math.round((Date.now() - parseTs(at)) / 60000);

@@ -242,6 +242,9 @@ fn scan_claude<F: Fn(u32) -> bool>(repo: &RepoMatcher, cfg: &DiscoverConfig, is_
             }
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") { continue; }
+            if let Some(file_pid) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok()) {
+                if file_pid == 0 || cfg.own_pids.contains(&file_pid) || !is_alive(file_pid) { continue; }
+            }
             let Some(v) = read_json(&path) else { continue };
             let Some(pid) = live_pid(&v, &cfg.own_pids, is_alive) else { continue };
             let Some(sid) = v.get("sessionId").and_then(Value::as_str).filter(|s| valid_session_id(s)) else { continue };
@@ -579,34 +582,95 @@ fn sqlite_immutable_uri(path: &Path) -> String {
     if enc.starts_with('/') { format!("file://{enc}?immutable=1") } else { format!("file:///{enc}?immutable=1") }
 }
 
-fn agy_summaries_immutable(store: &Path, db: &Path, repo: &RepoMatcher, pid: u32, now: u64, report: &mut DiscoverReport) -> Vec<FoundSession> {
-    let Some(sqlite) = open_sqlite_immutable(db, report) else { return Vec::new() };
-    let Ok(mut stmt) = sqlite.conn.prepare("SELECT conversation_id, title, status, not_fully_idle, killed, parent_conversation_id, workspace_uris FROM conversation_summaries")
-        .or_else(|_| sqlite.conn.prepare("SELECT conversation_id, title, status, 0, 0, '', workspace_uris FROM conversation_summaries")) else { return Vec::new() };
-    let Ok(rows) = stmt.query_map([], |r| Ok((
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AgySummaryStamp {
+    db_mtime: Option<u128>, db_len: u64, db_change_counter: Option<u32>,
+    wal_mtime: Option<u128>, wal_len: u64,
+}
+
+#[derive(Clone)]
+struct AgySummaryRow { id: String, title: Option<String>, busy: bool, workspaces: Vec<PathBuf> }
+
+struct CachedAgySummaries { stamp: AgySummaryStamp, rows: Arc<Vec<AgySummaryRow>>, truncated: bool }
+
+static AGY_SUMMARY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedAgySummaries>>> = OnceLock::new();
+
+fn sqlite_change_counter(path: &Path) -> Option<u32> {
+    let mut buf = [0u8; 28];
+    let mut f = File::open(path).ok()?;
+    f.read_exact(&mut buf).ok()?;
+    Some(u32::from_be_bytes([buf[24], buf[25], buf[26], buf[27]]))
+}
+
+fn agy_summary_stamp(db: &Path) -> AgySummaryStamp {
+    let (db_mtime, db_len) = fs::metadata(db).ok().map(|m| meta_stamp(&m)).unwrap_or((None, 0));
+    let (wal_mtime, wal_len) = fs::metadata(wal_sidecar_path(db)).ok().filter(|m| m.is_file()).map(|m| meta_stamp(&m)).unwrap_or((None, 0));
+    AgySummaryStamp { db_mtime, db_len, db_change_counter: sqlite_change_counter(db), wal_mtime, wal_len }
+}
+
+fn load_agy_summaries(db: &Path, report: &mut DiscoverReport) -> Option<(Arc<Vec<AgySummaryRow>>, bool)> {
+    let stamp = agy_summary_stamp(db);
+    let cache = AGY_SUMMARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().ok().and_then(|g| g.get(db).filter(|e| e.stamp == stamp).map(|e| (Arc::clone(&e.rows), e.truncated))) {
+        return Some(hit);
+    }
+    let sqlite = open_sqlite_immutable(db, report)?;
+    let mut stmt = sqlite.conn.prepare(
+        "SELECT conversation_id, title, status, not_fully_idle, workspace_uris \
+         FROM conversation_summaries \
+         WHERE COALESCE(killed, 0) = 0 AND (parent_conversation_id IS NULL OR parent_conversation_id = '') \
+         LIMIT ?1",
+    ).or_else(|_| sqlite.conn.prepare(
+        "SELECT conversation_id, title, status, 0, workspace_uris \
+         FROM conversation_summaries LIMIT ?1",
+    )).ok()?;
+    let limit = (MAX_SCAN_ENTRIES + 1) as i64;
+    let rows = stmt.query_map([limit], |r| Ok((
         r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, Option<String>>(1)?.unwrap_or_default(),
         r.get::<_, Option<String>>(2)?.unwrap_or_default(), r.get::<_, Option<i64>>(3)?.unwrap_or(0),
-        r.get::<_, Option<i64>>(4)?.unwrap_or(0), r.get::<_, Option<String>>(5)?.unwrap_or_default(),
-        r.get::<_, Option<String>>(6)?.unwrap_or_default(),
-    ))) else { return Vec::new() };
+        r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+    ))).ok()?;
 
-    let mut out = Vec::new();
-    for (scanned, (id, title, status_str, not_idle, killed, parent_id, uris_json)) in rows.flatten().enumerate() {
+    let (mut parsed, mut truncated) = (Vec::new(), false);
+    for (scanned, (id, title, status_str, not_idle, uris_json)) in rows.flatten().enumerate() {
         if scanned >= MAX_SCAN_ENTRIES {
-            report.truncated = true;
-            report.warnings.push(format!("Antigravity summaries scan truncated at {MAX_SCAN_ENTRIES} entries in {}", db.display()));
+            truncated = true;
             break;
         }
-        if !valid_session_id(&id) || killed != 0 || !parent_id.is_empty() { continue; }
-        let uris: Vec<String> = serde_json::from_str(&uris_json).unwrap_or_default();
-        let Some(cwd) = uris.iter().filter_map(|u| parse_workspace_uri(u)).find(|p| repo.matches(p)) else { continue };
+        if !valid_session_id(&id) { continue; }
+        let workspaces: Vec<PathBuf> = serde_json::from_str::<Vec<String>>(&uris_json)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|u| parse_workspace_uri(&u))
+            .collect();
+        if workspaces.is_empty() { continue; }
         let up = status_str.to_ascii_uppercase();
         let busy = not_idle != 0 || up.contains("RUNNING") || up.contains("BUSY") || up.contains("CANCELING");
-        let tx = agy_transcript_file(store, &id);
-        let waiting = !busy && tx.as_deref().is_some_and(|t| is_recent_file(t, now, AGY_WAIT_RECENT_SECS) && agy_transcript_status(t) == Some(FoundStatus::NeedsInput));
-        if !busy && !waiting { continue; }
-        let mut s = FoundSession::new(FoundProvider::Antigravity, id, pid, cwd, if waiting { FoundStatus::NeedsInput } else { FoundStatus::Running });
-        s.config_dir = Some(store.to_path_buf()); s.title = (!title.trim().is_empty()).then(|| title.trim().to_owned()); s.transcript = tx;
+        let title = (!title.trim().is_empty()).then(|| title.trim().to_owned());
+        parsed.push(AgySummaryRow { id, title, busy, workspaces });
+    }
+    let rows = Arc::new(parsed);
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= MAX_WAL_CACHE_ENTRIES { g.clear(); }
+        g.insert(db.to_path_buf(), CachedAgySummaries { stamp, rows: Arc::clone(&rows), truncated });
+    }
+    Some((rows, truncated))
+}
+
+fn agy_summaries_immutable(store: &Path, db: &Path, repo: &RepoMatcher, pid: u32, now: u64, report: &mut DiscoverReport) -> Vec<FoundSession> {
+    let Some((rows, truncated)) = load_agy_summaries(db, report) else { return Vec::new() };
+    if truncated {
+        report.truncated = true;
+        report.warnings.push(format!("Antigravity summaries scan truncated at {MAX_SCAN_ENTRIES} entries in {}", db.display()));
+    }
+    let mut out = Vec::new();
+    for row in rows.iter() {
+        let Some(cwd) = row.workspaces.iter().find(|p| repo.matches(p)).cloned() else { continue };
+        let tx = agy_transcript_file(store, &row.id);
+        let waiting = !row.busy && tx.as_deref().is_some_and(|t| is_recent_file(t, now, AGY_WAIT_RECENT_SECS) && agy_transcript_status(t) == Some(FoundStatus::NeedsInput));
+        if !row.busy && !waiting { continue; }
+        let mut s = FoundSession::new(FoundProvider::Antigravity, row.id.clone(), pid, cwd, if waiting { FoundStatus::NeedsInput } else { FoundStatus::Running });
+        s.config_dir = Some(store.to_path_buf()); s.title = row.title.clone(); s.transcript = tx;
         out.push(s);
     }
     out

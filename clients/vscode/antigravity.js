@@ -215,28 +215,64 @@ function tabHtml(iframeUrl, origin, state) {
 const savedState = (raw) => (isObj(raw) && typeof raw.conversation === 'string' && raw.conversation
   ? { conversation: raw.conversation, ...(typeof raw.folder === 'string' && raw.folder ? { folder: raw.folder } : {}) } : undefined);
 
-const storageQueues = new WeakMap();
+const storageStates = new WeakMap();
+function getStorageState(storage) {
+  let st = storageStates.get(storage);
+  if (!st) { st = { loaded: false, map: new Map(), flushing: null, dirty: false, waiters: [] }; storageStates.set(storage, st); }
+  return st;
+}
+function ensureStorageLoaded(storage, st) {
+  if (st.loaded) return;
+  const raw = storage.get(STORAGE_KEY, {});
+  st.map = new Map(Object.entries(isObj(raw) ? raw : {}));
+  st.loaded = true;
+}
+function flushStorage(storage, st) {
+  if (st.flushing) return st.flushing;
+  st.flushing = Promise.resolve().then(async () => {
+    try {
+      while (st.dirty) {
+        st.dirty = false;
+        const batch = st.waiters.splice(0);
+        try {
+          await storage.update(STORAGE_KEY, Object.fromEntries(st.map));
+          for (const w of batch) w.resolve();
+        } catch (err) {
+          st.loaded = false;
+          for (const w of batch) w.reject(err);
+        }
+      }
+    } finally {
+      st.flushing = null;
+      if (st.dirty) flushStorage(storage, st);
+    }
+  });
+  return st.flushing;
+}
 async function handleStorage(msg, storage) {
   if (!isObj(msg) || msg.type !== 'agyStorage' || !storage || typeof msg.rpcPath !== 'string' || !/\/Storage(Get|Update)Items$/.test(msg.rpcPath)) return undefined;
   const response = { type: 'postmessage-rpc', channel: 'agy-ext-extension-api', source: 'antigravity-extension', requestId: msg.requestId, rpcPath: msg.rpcPath, error: false, payload: {} };
-  const run = async () => {
-    try {
-      const p = isObj(msg.payload) ? msg.payload : {}, raw = storage.get(STORAGE_KEY, {});
-      const saved = new Map(Object.entries(isObj(raw) ? raw : {}));
-      if (msg.rpcPath.endsWith('/StorageGetItems')) {
-        const keys = Array.isArray(p.keys) ? p.keys.filter((k) => typeof k === 'string') : [];
-        response.payload = { items: Object.fromEntries(keys.length ? keys.filter((k) => saved.has(k)).map((k) => [k, saved.get(k)]) : [...saved.entries()]) };
-      } else {
-        if (isObj(p.items)) for (const [k, v] of Object.entries(p.items)) if (typeof v === 'string') saved.set(k, v);
-        if (Array.isArray(p.keysToDelete)) for (const k of p.keysToDelete) if (typeof k === 'string') saved.delete(k);
-        await storage.update(STORAGE_KEY, Object.fromEntries(saved));
+  const st = getStorageState(storage);
+  const p = isObj(msg.payload) ? msg.payload : {};
+  try {
+    ensureStorageLoaded(storage, st);
+    if (msg.rpcPath.endsWith('/StorageGetItems')) {
+      const keys = Array.isArray(p.keys) ? p.keys.filter((k) => typeof k === 'string') : [];
+      response.payload = { items: Object.fromEntries(keys.length ? keys.filter((k) => st.map.has(k)).map((k) => [k, st.map.get(k)]) : [...st.map.entries()]) };
+    } else {
+      let changed = false;
+      if (isObj(p.items)) for (const [k, v] of Object.entries(p.items)) if (typeof v === 'string' && st.map.get(k) !== v) { st.map.set(k, v); changed = true; }
+      if (Array.isArray(p.keysToDelete)) for (const k of p.keysToDelete) if (typeof k === 'string' && st.map.delete(k)) changed = true;
+      if (changed) {
+        await new Promise((resolve, reject) => {
+          st.dirty = true;
+          st.waiters.push({ resolve, reject });
+          flushStorage(storage, st);
+        });
       }
-    } catch { response.error = true; }
-    return { type: 'agyStorageReply', response };
-  };
-  const next = (storageQueues.get(storage) || Promise.resolve()).then(run, run);
-  storageQueues.set(storage, next.catch(() => undefined));
-  return next;
+    }
+  } catch { response.error = true; }
+  return { type: 'agyStorageReply', response };
 }
 
 function bridge(msg, platform = process.platform) {
@@ -291,6 +327,7 @@ function create(host) {
 
   const list = async (passive = false) => conversationsFrom(await call('GetAllCascadeTrajectories', {}, false, passive), platform);
   let pendingConfigs = null, configCache = null;
+  const projectCache = new Map();
   const configs = async () => {
     const ttl = typeof host.configCacheMs === 'number' && host.configCacheMs > 0 ? host.configCacheMs : 0;
     if (ttl && configCache && Date.now() - configCache.at < ttl) {
@@ -299,11 +336,13 @@ function create(host) {
     }
     if (pendingConfigs) return pendingConfigs;
     pendingConfigs = (async () => {
-      const read = (a) => (Array.isArray(a?.clientModelConfigs) ? a.clientModelConfigs : []);
-      let all = read(await call('GetCascadeModelConfigData', {}, true));
-      for (let i = 0; !all.length && i < 20; i++) { await sleep(500); all = read(await call('GetCascadeModelConfigData', {})); }
-      if (ttl && all.length) { const api = await readApi(false); if (named(api)) configCache = { key: `${api.port}:${api.csrfToken}`, at: Date.now(), all }; }
-      return all;
+      try {
+        const read = (a) => (Array.isArray(a?.clientModelConfigs) ? a.clientModelConfigs : []);
+        let all = read(await call('GetCascadeModelConfigData', {}, true));
+        for (let i = 0; !all.length && i < 20; i++) { await sleep(500); all = read(await call('GetCascadeModelConfigData', {})); }
+        if (ttl && all.length) { const api = await readApi(false); if (named(api)) configCache = { key: `${api.port}:${api.csrfToken}`, at: Date.now(), all }; }
+        return all;
+      } catch (e) { configCache = null; throw e; }
     })().finally(() => { pendingConfigs = null; });
     return pendingConfigs;
   };
@@ -339,6 +378,10 @@ function create(host) {
 
   const projectFor = async (repository) => {
     const uri = host.fileUri(repository), folder = normalFolder(uri, platform);
+    const api = await readApi(false);
+    const cacheKey = named(api) ? `${api.port}:${api.csrfToken}|${folder}` : '';
+    if (cacheKey && projectCache.has(cacheKey)) return projectCache.get(cacheKey);
+    const remember = (id) => { if (cacheKey && id) projectCache.set(cacheKey, id); return id; };
     const find = async () => {
       const { projectIds } = await call('ListProjects', {}, true);
       if (!Array.isArray(projectIds) || !projectIds.length) return undefined;
@@ -350,13 +393,18 @@ function create(host) {
       if (candidates.length > 1) throw new Error(`Several Antigravity projects include ${repository}. The board cannot choose between them.`);
       return candidates[0]?.id;
     };
-    const found = await find();
-    if (found) return found;
-    const make = async (name) => { const id = crypto.randomUUID(); await call('CreateProject', { project: { id, name, isWorkspaceOnly: true, projectResources: { resources: [{ folderUri: uri }] } } }); return id; };
-    const base = (platform === 'win32' ? path.win32 : path.posix).basename(repository);
-    try { return await make(base); } catch (e) {
-      if (e?.status !== 409) throw e;
-      return (await find()) || make(`${base} ${crypto.createHash('sha256').update(folder).digest('hex').slice(0, 8)}`);
+    try {
+      const found = await find();
+      if (found) return remember(found);
+      const make = async (name) => { const id = crypto.randomUUID(); await call('CreateProject', { project: { id, name, isWorkspaceOnly: true, projectResources: { resources: [{ folderUri: uri }] } } }); return id; };
+      const base = (platform === 'win32' ? path.win32 : path.posix).basename(repository);
+      try { return remember(await make(base)); } catch (e) {
+        if (e?.status !== 409) throw e;
+        return remember((await find()) || (await make(`${base} ${crypto.createHash('sha256').update(folder).digest('hex').slice(0, 8)}`)));
+      }
+    } catch (e) {
+      if (cacheKey) projectCache.delete(cacheKey);
+      throw e;
     }
   };
 
@@ -372,7 +420,9 @@ function create(host) {
     async begin({ folder, repository, model, effort, orchestrator } = {}) {
       if (!folder || !repository) throw new Error("The Antigravity panel needs the task's folder and its repository to start.");
       const chosen = await selection(model || undefined, effort || undefined, orchestrator), project = await projectFor(repository), uri = host.fileUri(folder);
-      const { cascadeId } = await call('StartCascade', { source: 'CORTEX_TRAJECTORY_SOURCE_VSCODE', requestedModel: chosen.requested, projectEnvConfig: { projectId: project }, workspaceUris: [uri], overrideWorkspaceUris: [uri] });
+      let cascadeId;
+      try { ({ cascadeId } = await call('StartCascade', { source: 'CORTEX_TRAJECTORY_SOURCE_VSCODE', requestedModel: chosen.requested, projectEnvConfig: { projectId: project }, workspaceUris: [uri], overrideWorkspaceUris: [uri] })); }
+      catch (e) { configCache = null; projectCache.clear(); throw e; }
       if (!cascadeId) throw new Error('Antigravity did not return a conversation ID.');
       const c = (await list()).get(cascadeId);
       if (!c || c.project !== project || !c.folders.includes(normalFolder(uri, platform))) throw new Error('Antigravity did not open the conversation in the selected project and task worktree.');
@@ -390,10 +440,14 @@ function create(host) {
         const summaries = (await call('GetAllCascadeTrajectories', {}))?.trajectorySummaries;
         if (isObj(summaries)) {
           const { parents, roots } = buildParentMap(summaries);
+          const descendants = [];
           for (const [id, s] of Object.entries(summaries)) {
             if (id !== conversation && isObj(s) && summaryRunning(s) && walkAncestors(id, parents, roots, (aid) => aid === conversation)) {
-              await call('CancelCascadeInvocation', { cascadeId: id }).catch(() => undefined);
+              descendants.push(id);
             }
+          }
+          if (descendants.length) {
+            await Promise.allSettled(descendants.map((id) => call('CancelCascadeInvocation', { cascadeId: id }).catch(() => undefined)));
           }
         }
       } catch {}

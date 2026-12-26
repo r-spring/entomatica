@@ -89,7 +89,11 @@ const settingsGrid = (rows) => el("div", { cls: "set-grid" }, rows);
 function partGrid(parts) {
   const swatches = [], grid = settingsGrid(parts.map((p) => partRow(p, swatches)));
   if (swatches.length) {
+    let lastStamp = "";
     const sync = () => {
+      const stamp = `${BoardTheme.rev?.() ?? 0}|${BoardTheme.kind()}|${partsSig()}`;
+      if (stamp === lastStamp) return;
+      lastStamp = stamp;
       const drawn = BoardTheme.drawnColors(swatches.filter(([p]) => !partValue(p.id)).map(([p]) => partDrawn(p)));
       for (const [p, swatch] of swatches) if (document.activeElement !== swatch) swatch.value = (partValue(p.id) || drawn[partDrawn(p)] || "#000000").slice(0, 7);
     };

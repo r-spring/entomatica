@@ -235,25 +235,25 @@ pub fn index_card(conn: &Connection, doc: &DoneCardDoc, backend: Backend) -> Res
 
 fn index_prepared_card(conn: &Connection, doc: &DoneCardDoc, p: &PreparedDoc, backend: Backend) -> Result<String> {
     let ids = refs_in(&format!("{}\n{}\n{}\n{}", p.title, p.prompt, p.turns, p.replies));
-    conn.execute(
+    conn.prepare_cached(
         "INSERT OR REPLACE INTO done_index (task_id, title, prompt, turns, replies, files_json, ids_json, outcome, provider, commit_sha, done_at, deleted, deleted_at, stamp)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        params![doc.task_id, &p.title, &p.prompt, &p.turns, &p.replies, serde_json::to_string(&p.files)?,
-            serde_json::to_string(&ids)?, &p.outcome, &p.provider, &p.commit_sha, doc.done_at, i64::from(doc.deleted), doc.deleted_at, &p.stamp],
-    ).context("upserting done_index row")?;
+    )?.execute(params![doc.task_id, &p.title, &p.prompt, &p.turns, &p.replies, serde_json::to_string(&p.files)?,
+        serde_json::to_string(&ids)?, &p.outcome, &p.provider, &p.commit_sha, doc.done_at, i64::from(doc.deleted), doc.deleted_at, &p.stamp])
+    .context("upserting done_index row")?;
 
     let files_text = p.files.join(" ");
     match backend {
         Backend::Fts5 => {
-            conn.execute("DELETE FROM done_index_fts WHERE rowid = ?1", params![doc.task_id])?;
-            conn.execute(
+            conn.prepare_cached("DELETE FROM done_index_fts WHERE rowid = ?1")?.execute(params![doc.task_id])?;
+            conn.prepare_cached(
                 "INSERT INTO done_index_fts (rowid, title, files, prompt, turns, replies, ids) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![doc.task_id, join_stems(&p.title), join_stems(&files_text), join_stems(&p.prompt),
-                    join_stems(&p.turns), join_stems(&p.replies), ids.join(" ").to_ascii_lowercase()],
-            ).context("updating done_index_fts row")?;
+            )?.execute(params![doc.task_id, join_stems(&p.title), join_stems(&files_text), join_stems(&p.prompt),
+                join_stems(&p.turns), join_stems(&p.replies), ids.join(" ").to_ascii_lowercase()])
+            .context("updating done_index_fts row")?;
         }
         Backend::InvertedBm25 => {
-            conn.execute("DELETE FROM done_index_postings WHERE task_id = ?1", params![doc.task_id])?;
+            conn.prepare_cached("DELETE FROM done_index_postings WHERE task_id = ?1")?.execute(params![doc.task_id])?;
             let (mut counts, mut doc_len) = (HashMap::<(String, &'static str), f64>::new(), 0.0);
             let cols = [p.title.as_str(), files_text.as_str(), p.prompt.as_str(), p.turns.as_str(), p.replies.as_str()];
             for (text, &(field, w, lengthy)) in cols.into_iter().zip(&FIELD_WEIGHTS) {
@@ -261,14 +261,14 @@ fn index_prepared_card(conn: &Connection, doc: &DoneCardDoc, p: &PreparedDoc, ba
             }
             let mut stmt = conn.prepare_cached("INSERT INTO done_index_postings (term, task_id, field, tf) VALUES (?1, ?2, ?3, ?4)")?;
             for ((term, field), tf) in counts { stmt.execute(params![term, doc.task_id, field, tf])?; }
-            conn.execute("INSERT OR REPLACE INTO done_index_stats (task_id, doc_len) VALUES (?1, ?2)", params![doc.task_id, doc_len])?;
+            conn.prepare_cached("INSERT OR REPLACE INTO done_index_stats (task_id, doc_len) VALUES (?1, ?2)")?.execute(params![doc.task_id, doc_len])?;
         }
     }
     Ok(p.stamp.clone())
 }
 
 pub fn mark_deleted(conn: &Connection, task_id: u32, deleted_at: i64) -> Result<bool> {
-    Ok(conn.execute("UPDATE done_index SET deleted = 1, deleted_at = COALESCE(deleted_at, ?2) WHERE task_id = ?1", params![task_id, deleted_at])? > 0)
+    Ok(conn.prepare_cached("UPDATE done_index SET deleted = 1, deleted_at = COALESCE(deleted_at, ?2) WHERE task_id = ?1")?.execute(params![task_id, deleted_at])? > 0)
 }
 
 pub fn record_tombstone(conn: &Connection, doc: &DoneCardDoc, deleted_at: i64, backend: Backend) -> Result<String> {
@@ -301,11 +301,16 @@ fn load_pair_map(conn: &Connection, table: &str, ids: &[u32], sql_tpl: &str) -> 
 fn sync_from_board_tables_inner(conn: &Connection, now_secs: i64, backend: Backend) -> Result<SyncCounts> {
     let mut counts = SyncCounts::default();
     if !table_exists(conn, "tasks").unwrap_or(false) { return Ok(counts); }
-    let existing: HashMap<u32, (String, i64, i64)> = conn.prepare("SELECT task_id, stamp, deleted, done_at FROM done_index")?
+    let existing: HashMap<u32, (String, i64, i64)> = conn.prepare_cached("SELECT task_id, stamp, deleted, done_at FROM done_index")?
         .query_map([], |r| Ok((r.get::<_, u32>(0)?, (r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))))?.collect::<rusqlite::Result<_>>()?;
-    let done_rows: Vec<(u32, String, String, String, i64)> = conn.prepare("SELECT id, title, prompt, provider, updated FROM tasks WHERE state = 'done' ORDER BY id")?
+    let done_rows: Vec<(u32, String, String, String, i64)> = conn.prepare_cached("SELECT id, title, prompt, provider, updated FROM tasks WHERE state = 'done' ORDER BY id")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
-    let live_ids: HashSet<u32> = conn.prepare("SELECT id FROM tasks")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let has_live_existing = existing.values().any(|(_, deleted, _)| *deleted == 0);
+    let live_ids: HashSet<u32> = if has_live_existing {
+        conn.prepare_cached("SELECT id FROM tasks")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    } else {
+        HashSet::new()
+    };
 
     let need_rows: Vec<_> = done_rows.into_iter().filter(|(id, _, _, _, upd)| !matches!(existing.get(id), Some((_, 0, d)) if *upd > 0 && *d == *upd)).collect();
     if !need_rows.is_empty() {
@@ -332,15 +337,24 @@ fn sync_from_board_tables_inner(conn: &Connection, now_secs: i64, backend: Backe
             } else if erows.iter().any(|(k, _)| k == "discard") { ("discarded".to_owned(), None) } else { ("done".to_owned(), None) };
             let doc = DoneCardDoc { task_id: id, title, prompt, turns, replies, files: files_map.remove(&id).unwrap_or_default(), outcome, provider, commit_sha, done_at: updated, deleted: false, deleted_at: None };
             let prepared = prepare_doc(&doc);
-            if matches!(existing.get(&id), Some((s, 0, _)) if s == &prepared.stamp) { continue; }
+            if let Some((s, 0, old_done)) = existing.get(&id) {
+                if s == &prepared.stamp {
+                    if updated > 0 && *old_done != updated {
+                        conn.prepare_cached("UPDATE done_index SET done_at = ?2 WHERE task_id = ?1")?.execute(params![id, updated])?;
+                    }
+                    continue;
+                }
+            }
             index_prepared_card(conn, &doc, &prepared, backend)?;
             counts.indexed += 1;
         }
     }
-    for (id, (_, deleted, _)) in existing {
-        if deleted == 0 && !live_ids.contains(&id) && mark_deleted(conn, id, now_secs)? { counts.tombstoned += 1; }
+    if has_live_existing {
+        for (id, (_, deleted, _)) in existing {
+            if deleted == 0 && !live_ids.contains(&id) && mark_deleted(conn, id, now_secs)? { counts.tombstoned += 1; }
+        }
     }
-    counts.total = conn.query_row("SELECT COUNT(*) FROM done_index", [], |r| r.get(0))?;
+    counts.total = conn.prepare_cached("SELECT COUNT(*) FROM done_index")?.query_row([], |r| r.get(0))?;
     Ok(counts)
 }
 
@@ -351,12 +365,17 @@ struct StoredRow {
     commit_sha: Option<String>, done_at: i64, deleted: bool, deleted_at: Option<i64>, stamp: String,
 }
 
+fn parse_str_list(raw: &str) -> Vec<String> {
+    if raw.is_empty() || raw == "[]" { Vec::new() } else { serde_json::from_str(raw).unwrap_or_default() }
+}
+
 fn load_row(r: &Row<'_>) -> rusqlite::Result<StoredRow> {
+    let files_raw: String = r.get(5)?;
+    let ids_raw: String = r.get(6)?;
     let commit_raw: String = r.get(9)?;
     Ok(StoredRow {
         task_id: r.get(0)?, title: r.get(1)?, prompt: r.get(2)?, turns: r.get(3)?, replies: r.get(4)?,
-        files: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
-        ids: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+        files: parse_str_list(&files_raw), ids: parse_str_list(&ids_raw),
         outcome: r.get(7)?, provider: r.get(8)?, commit_sha: (!commit_raw.is_empty()).then_some(commit_raw),
         done_at: r.get(10)?, deleted: r.get::<_, i64>(11)? != 0, deleted_at: r.get(12)?, stamp: r.get(13)?,
     })
@@ -456,12 +475,13 @@ fn load_features(
                         for tok in col.split_ascii_whitespace() {
                             if lengthy { d.doc_len += w; }
                             if written.contains_key(tok) {
-                                *d.tf.entry(tok.to_owned()).or_insert(0.0) += w;
-                                if is_t { d.title_stems.insert(tok.to_owned()); }
+                                if let Some(slot) = d.tf.get_mut(tok) { *slot += w; } else { d.tf.insert(tok.to_owned(), w); }
+                                if is_t && !d.title_stems.contains(tok) { d.title_stems.insert(tok.to_owned()); }
                                 if rec_p && !adj_pairs.is_empty() {
                                     if let Some(p) = prev.filter(|p: &&str| written.contains_key(*p)) {
-                                        let pair = (p.to_owned(), tok.to_owned());
-                                        if adj_pairs.contains(&pair) { d.pairs.insert(pair); }
+                                        if adj_pairs.iter().any(|(a, b)| a.as_str() == p && b.as_str() == tok) {
+                                            d.pairs.insert((p.to_owned(), tok.to_owned()));
+                                        }
                                     }
                                 }
                             }
@@ -480,7 +500,7 @@ fn corpus_term_df(conn: &Connection, backend: Backend, terms: &[String], include
     let mut df_map = HashMap::new();
     match backend {
         Backend::Fts5 if !terms.is_empty() => {
-            let mut s = conn.prepare("SELECT COUNT(*) FROM done_index_fts JOIN done_index d ON d.task_id = done_index_fts.rowid WHERE done_index_fts MATCH ?1 AND (?2 = 1 OR d.deleted = 0)")?;
+            let mut s = conn.prepare_cached("SELECT COUNT(*) FROM done_index_fts JOIN done_index d ON d.task_id = done_index_fts.rowid WHERE done_index_fts MATCH ?1 AND (?2 = 1 OR d.deleted = 0)")?;
             for w in terms { df_map.insert(w.clone(), s.query_row(params![fts_quote(w), include_del], |r| r.get(0)).unwrap_or(0)); }
         }
         Backend::InvertedBm25 => for ch in terms.chunks(SQL_CHUNK - 1) {
@@ -497,7 +517,7 @@ fn corpus_term_df(conn: &Connection, backend: Backend, terms: &[String], include
 }
 
 pub fn search(conn: &Connection, query: &str, opts: &SearchOptions, backend: Backend) -> Result<Vec<SearchHit>> {
-    let total_docs: usize = conn.query_row(if opts.include_deleted { "SELECT COUNT(*) FROM done_index" } else { "SELECT COUNT(*) FROM done_index WHERE deleted = 0" }, [], |r| r.get(0))?;
+    let total_docs: usize = conn.prepare_cached(if opts.include_deleted { "SELECT COUNT(*) FROM done_index" } else { "SELECT COUNT(*) FROM done_index WHERE deleted = 0" })?.query_row([], |r| r.get(0))?;
     if total_docs == 0 || opts.limit == 0 { return Ok(Vec::new()); }
 
     let asked = tokenize(query);
@@ -517,7 +537,7 @@ pub fn search(conn: &Connection, query: &str, opts: &SearchOptions, backend: Bac
                 .chain(query_refs.iter().map(|r| fts_quote(&r.to_ascii_lowercase()))).collect();
             if !fts_terms.is_empty() {
                 let pool = opts.limit.saturating_mul(10).clamp(50, 500) as i64;
-                let mut s = conn.prepare(
+                let mut s = conn.prepare_cached(
                     "SELECT done_index_fts.rowid, bm25(done_index_fts, 3.0, 2.0, 1.0, 1.0, 1.0, 4.0) AS rank
                      FROM done_index_fts JOIN done_index d ON d.task_id = done_index_fts.rowid
                      WHERE done_index_fts MATCH ?1 AND (?3 = 1 OR d.deleted = 0) ORDER BY rank ASC LIMIT ?2",
@@ -558,7 +578,7 @@ pub fn search(conn: &Connection, query: &str, opts: &SearchOptions, backend: Bac
     let avg_len: f64 = if backend == Backend::InvertedBm25 {
         let sql = if opts.include_deleted { "SELECT AVG(doc_len) FROM done_index_stats" }
             else { "SELECT AVG(s.doc_len) FROM done_index_stats s JOIN done_index d ON d.task_id = s.task_id WHERE d.deleted = 0" };
-        conn.query_row(sql, [], |r| r.get::<_, Option<f64>>(0)).ok().flatten().filter(|v| *v > 0.0).unwrap_or(1.0)
+        conn.prepare_cached(sql)?.query_row([], |r| r.get::<_, Option<f64>>(0)).ok().flatten().filter(|v| *v > 0.0).unwrap_or(1.0)
     } else {
         let avg = docs.iter().map(|d| d.doc_len).sum::<f64>() / (docs.len() as f64);
         if avg > 0.0 { avg } else { 1.0 }
@@ -569,8 +589,13 @@ pub fn search(conn: &Connection, query: &str, opts: &SearchOptions, backend: Bac
     let ref_idf: HashMap<_, _> = query_refs.iter().map(|r| (r.clone(), idf(total_docs, docs.iter().filter(|d| d.refs.contains(r)).count()))).collect();
     let file_idf: HashMap<_, _> = query_files.iter().map(|f| (f.clone(), idf(total_docs, docs.iter().filter(|d| d.files.contains(f)).count()))).collect();
 
-    let mut raw_hits: Vec<(SearchHit, f64, f64, bool)> = Vec::new();
-    for d in &docs {
+    struct ScoredCand {
+        doc_idx: usize, score: f64, word_score: f64, said_idf: f64, by_id: bool,
+        matched_words: Vec<String>, matched_ids: Vec<String>, matched_files: Vec<String>,
+    }
+
+    let mut raw_hits: Vec<ScoredCand> = Vec::new();
+    for (doc_idx, d) in docs.iter().enumerate() {
         let (mut word_score, mut said_idf, mut matched_words) = (0.0, 0.0, Vec::new());
         for (st, orig) in &written {
             if let Some(&tf_val) = d.tf.get(st) {
@@ -591,30 +616,37 @@ pub fn search(conn: &Connection, query: &str, opts: &SearchOptions, backend: Bac
         for (f, f_idf) in &file_idf { if d.files.contains(f) { score += WEIGHT_FILE_EXACT * *f_idf; matched_files.push(f.clone()); } }
         if score <= 0.0 { continue; }
 
-        let snippet = build_snippet(&d.row, &matched_words, &matched_ids);
-        raw_hits.push((SearchHit {
-            task_id: d.row.task_id, title: d.row.title.clone(), outcome: d.row.outcome.clone(), done_at: d.row.done_at,
-            deleted: d.row.deleted, deleted_at: d.row.deleted_at, provider: d.row.provider.clone(),
-            commit_sha: d.row.commit_sha.clone(), files: d.row.files.clone(), ids: d.row.ids.clone(),
-            matched_words, matched_ids, matched_files, snippet, score: (score * 100.0).round() / 100.0, stamp: d.row.stamp.clone(),
-        }, word_score, said_idf, by_id));
+        raw_hits.push(ScoredCand {
+            doc_idx, score: (score * 100.0).round() / 100.0, word_score, said_idf, by_id,
+            matched_words, matched_ids, matched_files,
+        });
     }
 
-    let best_word = raw_hits.iter().map(|h| h.1).fold(0.0_f64, f64::max);
+    let best_word = raw_hits.iter().map(|h| h.word_score).fold(0.0_f64, f64::max);
     let need_words = written.len().min(2);
     let enough_idf = idf(total_docs, if total_docs <= 5 { total_docs } else { 1 }).min(2.0);
     let floor_score = opts.floor * idf(total_docs, 1);
 
-    let mut kept: Vec<_> = raw_hits.into_iter().filter(|(h, ws, sidf, by_id)| {
-        *by_id || !h.matched_ids.is_empty() || !h.matched_files.is_empty()
-            || ((*sidf >= enough_idf || (!written.is_empty() && h.matched_words.len() >= written.len()))
-                && h.matched_words.len() >= need_words && *ws >= opts.near * best_word && *ws >= floor_score)
+    let mut kept: Vec<ScoredCand> = raw_hits.into_iter().filter(|h| {
+        h.by_id || !h.matched_ids.is_empty() || !h.matched_files.is_empty()
+            || ((h.said_idf >= enough_idf || (!written.is_empty() && h.matched_words.len() >= written.len()))
+                && h.matched_words.len() >= need_words && h.word_score >= opts.near * best_word && h.word_score >= floor_score)
     }).collect();
-    kept.sort_by(|a, b| b.3.cmp(&a.3)
-        .then_with(|| b.0.score.partial_cmp(&a.0.score).unwrap_or(std::cmp::Ordering::Equal))
-        .then_with(|| b.0.done_at.cmp(&a.0.done_at))
-        .then_with(|| b.0.task_id.cmp(&a.0.task_id)));
-    Ok(kept.into_iter().take(opts.limit).map(|(h, ..)| h).collect())
+    kept.sort_by(|a, b| b.by_id.cmp(&a.by_id)
+        .then_with(|| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal))
+        .then_with(|| docs[b.doc_idx].row.done_at.cmp(&docs[a.doc_idx].row.done_at))
+        .then_with(|| docs[b.doc_idx].row.task_id.cmp(&docs[a.doc_idx].row.task_id)));
+    Ok(kept.into_iter().take(opts.limit).map(|c| {
+        let r = &docs[c.doc_idx].row;
+        let snippet = build_snippet(r, &c.matched_words, &c.matched_ids);
+        SearchHit {
+            task_id: r.task_id, title: r.title.clone(), outcome: r.outcome.clone(), done_at: r.done_at,
+            deleted: r.deleted, deleted_at: r.deleted_at, provider: r.provider.clone(),
+            commit_sha: r.commit_sha.clone(), files: r.files.clone(), ids: r.ids.clone(),
+            matched_words: c.matched_words, matched_ids: c.matched_ids, matched_files: c.matched_files,
+            snippet, score: c.score, stamp: r.stamp.clone(),
+        }
+    }).collect())
 }
 
 pub fn format_hits_text(hits: &[SearchHit]) -> String {

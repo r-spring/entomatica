@@ -21,7 +21,7 @@
     if (!doc?.body || typeof doc.createElement !== 'function') return { hide() {}, destroy() {} };
     const tip = doc.createElement('div');
     tip.className = 'vs ea-tip'; tip.setAttribute('role', 'tooltip'); tip.hidden = true;
-    let active = null, hovered = null, shown = false, timer = null, gone = null, lastRawTarget = null, lastRawHadActive = false;
+    let active = null, hovered = null, shown = false, timer = null, gone = null, scrollRaf = null, lastRawTarget = null, lastRawHadActive = false;
 
     const retitled = typeof MutationObserver === 'function' ? new MutationObserver(() => stashTitle(hovered)) : null;
     function hover(node) {
@@ -31,6 +31,7 @@
     }
     function hide() {
       if (timer !== null) { clearTimeout(timer); timer = null; }
+      if (scrollRaf !== null && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(scrollRaf); scrollRaf = null; }
       clearTimeout(gone); gone = null;
       lastRawTarget = null; lastRawHadActive = false;
       shown = false; active = null;
@@ -100,7 +101,12 @@
     };
     const onWheel = () => { if (active) hide(); };
     const onFocusOut = () => { if (active !== hovered) hide(); };
-    const onScroll = () => { if (shown && active?.isConnected) showNow(active); };
+    const onScroll = () => {
+      if (!shown || !active?.isConnected || scrollRaf !== null) return;
+      if (typeof requestAnimationFrame === 'function') {
+        scrollRaf = requestAnimationFrame(() => { scrollRaf = null; if (shown && active?.isConnected) showNow(active); });
+      } else showNow(active);
+    };
     const onLeaveDoc = () => { hover(null); hide(); };
     const docEvs = [
       ['pointerover', onPointerMove, true], ['pointermove', onPointerMove, true], ['pointerdown', hide, true], ['click', hide, true], ['keydown', hide, true],

@@ -213,7 +213,9 @@ pub fn moved(windows: &[Total], what: &str) -> String {
 }
 
 pub fn fill(board: &Board, tasks: &mut [Task]) -> Result<()> {
-    let runs = board.runs()?;
+    if tasks.is_empty() { return Ok(()); }
+    let runs = if tasks.len() == 1 { board.runs_for(tasks[0].id)? } else { board.runs()? };
+    if runs.is_empty() { return Ok(()); }
     let (mut kept, mut by_task): (HashMap<(&str, &str), Arc<Vec<Line>>>, HashMap<u32, Vec<&Run>>) = (HashMap::new(), HashMap::new());
     for r in &runs {
         kept.entry((r.provider.as_str(), r.dir.as_str())).or_insert_with(|| read(&r.provider, &r.dir));

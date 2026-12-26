@@ -127,7 +127,7 @@ const RENDER_MSG = {
     }
   },
   board: (m) => { takeBoard(m.board); state = { ...state, trusted: m.trusted !== false, error: "" }; },
-  events: (m) => { takeEvents(m.events); refreshTasks(); },
+  events: (m) => refreshTasks(takeEvents(m.events)),
   prefs: (m) => takePrefs(m.prefs), look: (m) => takeLook(m.look), daily: (m) => takeDaily(m),
   accounts: (m) => { state = { ...state, accounts: Array.isArray(m.accounts) ? m.accounts.filter((a) => a && typeof a.name === "string") : [] }; },
   prompts: (m) => { state = { ...state, prompts: Array.isArray(m.prompts) ? m.prompts.filter((p) => p && typeof p.id === "string" && typeof p.name === "string") : [] }; },
@@ -188,7 +188,19 @@ window.addEventListener("message", (event) => {
   }
 });
 
-if (typeof ResizeObserver === "function") new ResizeObserver(() => { const w = boardRoot.clientWidth; if (!w) return; lastWidth = w; lastMode = w < narrowBelow() ? "narrow" : "wide"; if (boardRoot.dataset.mode && currentMode() !== boardRoot.dataset.mode) render(); else { placeFilters(); placeAccounts(); } }).observe(boardRoot);
+if (typeof ResizeObserver === "function") {
+  let resizeRaf;
+  new ResizeObserver(() => {
+    if (resizeRaf !== undefined) return;
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = undefined;
+      const w = boardRoot.clientWidth; if (!w) return;
+      lastWidth = w; lastMode = w < narrowBelow() ? "narrow" : "wide";
+      if (boardRoot.dataset.mode && currentMode() !== boardRoot.dataset.mode) queueRender();
+      else { placeFilters(true); placeAccounts(true); }
+    });
+  }).observe(boardRoot);
+}
 if (typeof MutationObserver === "function") { let drawnKind = BoardTheme.kind(); new MutationObserver(() => { const k = BoardTheme.kind(); if (k !== drawnKind) { drawnKind = k; render(); } }).observe(document.body, { attributes: true, attributeFilter: ["class"] }); }
 // accountsPop & notifPop click-away and Escape (guarded by if (e.defaultPrevented) return; in bar.js)
 // are unified through openLayers() + click-away.js; duplicate document listeners removed.
@@ -196,20 +208,17 @@ const clickAway = BoardClickAway.create({ layers: () => (partOn("keys.clickAway"
 window.addEventListener("pointerdown", clickAway.down, true);
 window.addEventListener("click", clickAway.click, true);
 
-function paintBackgroundCached(root) {
-  const now = Date.now();
-  for (const node of root.querySelectorAll("[data-bg]")) {
-    const raw = node.dataset.bg;
-    if (!node._bg || node._bgRaw !== raw) { try { node._bg = JSON.parse(raw); } catch { node._bg = null; } node._bgRaw = raw; }
-    const b = node._bg; if (!b || !Number.isFinite(b.since)) continue;
-    if (node.dataset.bgForm === "figures") { const f = backgroundFigures(b, now); setText(node, f ? `· ${f}` : ""); const p = node.closest("p.ln"); if (p) setAttr(p, "title", backgroundSentences(b, b.waits, now)); }
-    else if (node.dataset.bgForm === "sentences") setText(node, backgroundSentences(b, b.waits, now));
-  }
-}
 function boardTick(forceAges = false) {
   if (document.hidden) return;
   tickCount += 1;
-  if (isBoard()) { for (const s of document.body.querySelectorAll("[data-live-at]")) setText(s, liveAgo(Number(s.dataset.liveAt))); paintBackgroundCached(document.body); BoardAgents.tick?.(); if (forceAges || tickCount % 30 === 0) paintAges(document.body); }
+  if (isBoard()) {
+    if (state.live?.length) {
+      for (const s of boardRoot.querySelectorAll("[data-live-at]")) setText(s, liveAgo(Number(s.dataset.liveAt)));
+      paintBackground(boardRoot);
+    }
+    BoardAgents.tick?.();
+    if (forceAges || tickCount % 30 === 0) paintAges(document.body);
+  }
   if (tickCount % 60 === 0 && usageOn()) queueRender();
 }
 document.addEventListener("visibilitychange", () => { document.body.classList.toggle("page-hidden", document.hidden); if (!document.hidden) boardTick(true); });

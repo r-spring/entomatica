@@ -10,12 +10,17 @@ use crate::session::{attached, branched, folder, git, plain, said, settled};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_PAIRWISE_TASKS: usize = 24;
+const RADAR_THREADS: usize = 6;
+static SNAP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PairConflict {
@@ -83,17 +88,16 @@ fn worktree_dirty(wt: &Path) -> bool {
 /// Build an ephemeral commit object capturing all tracked + untracked changes in `wt` without
 /// touching `wt`'s real index or working files. Returns `None` on any error so callers fall back
 /// to the committed branch tip.
-fn snapshot_dirty_commit(project: &Path, wt: &Path, branch: &str) -> Option<String> {
-    let common = common_git_dir(project)?;
-    let parent_oid = ask_ro(project, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])?;
+fn snapshot_dirty_commit_with(project: &Path, common: &Path, wt: &Path, parent_oid: &str) -> Option<String> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let dir = common.join(format!("entomatica-radar-{}-{stamp}", std::process::id()));
+    let seq = SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = common.join(format!("entomatica-radar-{}-{seq}-{stamp}", std::process::id()));
     fs::create_dir_all(&dir).ok()?;
     let _guard = TempDir(dir.clone());
     let index = plain(&dir).join("index");
-    let git_dir = plain(&common);
+    let git_dir = plain(common);
     let work_tree = plain(wt);
 
     let run = |args: &[&str]| -> Option<std::process::Output> {
@@ -117,7 +121,7 @@ fn snapshot_dirty_commit(project: &Path, wt: &Path, branch: &str) -> Option<Stri
         out.status.success().then_some(out)
     };
 
-    run(&["read-tree", &parent_oid])?;
+    run(&["read-tree", parent_oid])?;
     run(&["add", "-A"])?;
     let tree_out = run(&["write-tree"])?;
     let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
@@ -125,7 +129,7 @@ fn snapshot_dirty_commit(project: &Path, wt: &Path, branch: &str) -> Option<Stri
         return None;
     }
     let commit_out = git_readonly(project)
-        .args(["commit-tree", &tree_oid, "-p", &parent_oid, "-m", "entomatica radar snapshot"])
+        .args(["commit-tree", &tree_oid, "-p", parent_oid, "-m", "entomatica radar snapshot"])
         .output()
         .ok()?;
     if !commit_out.status.success() {
@@ -133,6 +137,130 @@ fn snapshot_dirty_commit(project: &Path, wt: &Path, branch: &str) -> Option<Stri
     }
     let oid = String::from_utf8_lossy(&commit_out.stdout).trim().to_owned();
     (!oid.is_empty()).then_some(oid)
+}
+
+fn snapshot_dirty_commit(project: &Path, wt: &Path, branch: &str) -> Option<String> {
+    let common = common_git_dir(project)?;
+    let parent_oid = ask_ro(project, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])?;
+    snapshot_dirty_commit_with(project, &common, wt, &parent_oid)
+}
+
+fn entomatica_branch_oids(project: &Path) -> HashMap<String, String> {
+    let Some(raw) = ask_ro(
+        project,
+        &["for-each-ref", "--format=%(refname)%09%(objectname)", "refs/heads/entomatica"],
+    ) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let Some((refname, oid)) = line.split_once('\t') else { continue };
+        let Some(short) = refname.strip_prefix("refs/heads/") else { continue };
+        let oid = oid.trim();
+        if !oid.is_empty() {
+            map.insert(short.to_owned(), oid.to_owned());
+        }
+    }
+    map
+}
+
+#[derive(Default)]
+struct ChangedPaths {
+    files: HashSet<String>,
+    ancestors: HashSet<String>,
+    deleted_dirs: HashSet<String>,
+}
+
+fn insert_parent_dirs(set: &mut HashSet<String>, path: &str) {
+    let mut cur = path;
+    while let Some((dir, _)) = cur.rsplit_once('/') {
+        if !set.insert(dir.to_owned()) {
+            break;
+        }
+        cur = dir;
+    }
+}
+
+fn sets_disjoint(a: &HashSet<String>, b: &HashSet<String>) -> bool {
+    if a.len() <= b.len() {
+        a.iter().all(|x| !b.contains(x))
+    } else {
+        b.iter().all(|x| !a.contains(x))
+    }
+}
+
+impl ChangedPaths {
+    fn disjoint(&self, other: &Self) -> bool {
+        sets_disjoint(&self.files, &other.files)
+            && sets_disjoint(&self.files, &other.ancestors)
+            && sets_disjoint(&other.files, &self.ancestors)
+            && sets_disjoint(&self.deleted_dirs, &other.ancestors)
+            && sets_disjoint(&other.deleted_dirs, &self.ancestors)
+    }
+}
+
+fn changed_paths_between(project: &Path, base: &str, tip: &str) -> Option<ChangedPaths> {
+    let out = git_readonly(project)
+        .args(["diff", "--name-status", "--no-renames", "-z", base, tip])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut paths = ChangedPaths::default();
+    let mut parts = out.stdout.split(|b| *b == 0);
+    while let Some(status) = parts.next() {
+        if status.is_empty() {
+            continue;
+        }
+        let Some(raw_path) = parts.next() else { break };
+        if raw_path.is_empty() {
+            continue;
+        }
+        let path = String::from_utf8_lossy(raw_path).into_owned();
+        insert_parent_dirs(&mut paths.ancestors, &path);
+        if status.starts_with(b"D") {
+            insert_parent_dirs(&mut paths.deleted_dirs, &path);
+        }
+        paths.files.insert(path);
+    }
+    Some(paths)
+}
+
+fn parallel_map<T: Sync, R: Send>(
+    items: &[T],
+    max_threads: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    if items.len() <= 1 || max_threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let workers = items.len().min(max_threads);
+    let next = AtomicUsize::new(0);
+    let mut slots: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+    thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        local.push((idx, f(&items[idx])));
+                    }
+                    local
+                })
+            })
+            .collect();
+        for h in handles {
+            for (idx, val) in h.join().expect("radar worker panicked") {
+                slots[idx] = Some(val);
+            }
+        }
+    });
+    slots.into_iter().map(|v| v.expect("worker produced result")).collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -193,7 +321,18 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
     let project = db.project.clone();
     let onto = ask_ro(&project, &["symbolic-ref", "--short", "HEAD"])
         .context("The project folder is not on a branch")?;
+    let onto_oid = ask_ro(&project, &["rev-parse", "--verify", "HEAD"])
+        .unwrap_or_else(|| onto.clone());
     let snap = db.snapshot()?;
+    let branch_oids = entomatica_branch_oids(&project);
+
+    struct PrepJob<'a> {
+        id: u32,
+        state: &'a str,
+        reviewable: bool,
+        branch: String,
+        parent_oid: String,
+    }
 
     struct Candidate {
         id: u32,
@@ -203,25 +342,45 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
         ahead: u64,
         behind: u64,
         sim_ref: String,
+        base_oid: Option<String>,
+        changed: Option<ChangedPaths>,
         conflicts_with_main: Vec<String>,
         conflicts_with: Vec<PairConflict>,
     }
 
-    let mut items = Vec::new();
-    for task in &snap.tasks {
-        if !task.isolated || task.state == "done" {
-            continue;
-        }
-        let branch = format!("entomatica/{}", task.id);
-        if !branched(&project, &branch) {
-            continue;
-        }
-        let wt = folder(&project, task.id);
+    let jobs: Vec<PrepJob<'_>> = snap
+        .tasks
+        .iter()
+        .filter(|t| t.isolated && t.state != "done")
+        .filter_map(|task| {
+            let branch = format!("entomatica/{}", task.id);
+            let parent_oid = branch_oids.get(&branch)?.clone();
+            let reviewable = task.state == "review"
+                || (task.state == "running" && task.attention == "idle");
+            Some(PrepJob {
+                id: task.id,
+                state: task.state.as_str(),
+                reviewable,
+                branch,
+                parent_oid,
+            })
+        })
+        .collect();
+
+    let common = (!jobs.is_empty()).then(|| common_git_dir(&project)).flatten();
+
+    let mut items: Vec<Candidate> = parallel_map(&jobs, RADAR_THREADS, |job| {
+        let wt = folder(&project, job.id);
         let has_wt = wt.join(".git").symlink_metadata().is_ok();
         let dirty = has_wt && worktree_dirty(&wt);
         let (behind, ahead) = ask_ro(
             &project,
-            &["rev-list", "--left-right", "--count", &format!("{onto}...{branch}")],
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                &format!("{onto_oid}...{}", job.parent_oid),
+            ],
         )
         .map(|counts| {
             let mut it = counts.split_whitespace().map(|n| n.parse::<u64>().unwrap_or(0));
@@ -230,38 +389,69 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
         .unwrap_or((0, 0));
 
         let sim_ref = if dirty {
-            snapshot_dirty_commit(&project, &wt, &branch)
-                .unwrap_or_else(|| format!("refs/heads/{branch}"))
+            common
+                .as_deref()
+                .and_then(|c| snapshot_dirty_commit_with(&project, c, &wt, &job.parent_oid))
+                .unwrap_or_else(|| format!("refs/heads/{}", job.branch))
         } else {
-            format!("refs/heads/{branch}")
+            job.parent_oid.clone()
         };
 
-        let conflicts_with_main = if ahead == 0 && !dirty {
-            Vec::new()
+        let (conflicts_with_main, base_oid, changed) = if ahead == 0 && !dirty {
+            (Vec::new(), None, None)
         } else {
-            match simulate_merge(&project, &onto, &sim_ref) {
+            let conflicts = match simulate_merge(&project, &onto_oid, &sim_ref) {
                 MergeSim::Conflicts(files) => files,
                 MergeSim::Clean | MergeSim::Unavailable(_) => Vec::new(),
-            }
+            };
+            let base = if behind == 0 {
+                Some(onto_oid.clone())
+            } else {
+                ask_ro(&project, &["merge-base", &onto_oid, &job.parent_oid])
+            };
+            let ch = base
+                .as_deref()
+                .and_then(|b| changed_paths_between(&project, b, &sim_ref));
+            (conflicts, base, ch)
         };
 
-        let reviewable = task.state == "review"
-            || (task.state == "running" && task.attention == "idle");
-        items.push(Candidate {
-            id: task.id,
-            state: task.state.clone(),
-            reviewable,
+        Candidate {
+            id: job.id,
+            state: job.state.to_owned(),
+            reviewable: job.reviewable,
             dirty,
             ahead,
             behind,
             sim_ref,
+            base_oid,
+            changed,
             conflicts_with_main,
             conflicts_with: Vec::new(),
-        });
-    }
+        }
+    });
 
     // Pairwise simulation across open tasks that actually have changes against `onto`.
     let limit = items.len().min(MAX_PAIRWISE_TASKS);
+    let distinct_bases: HashSet<&str> = items[..limit]
+        .iter()
+        .filter(|it| it.ahead > 0 || it.dirty)
+        .filter_map(|it| it.base_oid.as_deref())
+        .collect();
+    let onto_diffs: HashMap<String, Option<ChangedPaths>> = if distinct_bases.len() > 1 {
+        let bases: Vec<String> = distinct_bases
+            .into_iter()
+            .filter(|&b| b != onto_oid)
+            .map(str::to_owned)
+            .collect();
+        let diffs = parallel_map(&bases, RADAR_THREADS, |b| {
+            changed_paths_between(&project, b, &onto_oid)
+        });
+        bases.into_iter().zip(diffs).collect()
+    } else {
+        HashMap::new()
+    };
+
+    let mut pairs_to_sim = Vec::new();
     for i in 0..limit {
         if items[i].ahead == 0 && !items[i].dirty {
             continue;
@@ -270,20 +460,56 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
             if items[j].ahead == 0 && !items[j].dirty {
                 continue;
             }
-            if let MergeSim::Conflicts(files) =
-                simulate_merge(&project, &items[i].sim_ref, &items[j].sim_ref)
-            {
-                let id_i = items[i].id;
-                let id_j = items[j].id;
-                items[i].conflicts_with.push(PairConflict {
-                    id: id_j,
-                    files: files.clone(),
-                });
-                items[j].conflicts_with.push(PairConflict {
-                    id: id_i,
-                    files,
-                });
+            let disjoint = match (
+                &items[i].base_oid,
+                &items[j].base_oid,
+                &items[i].changed,
+                &items[j].changed,
+            ) {
+                (Some(bi), Some(bj), Some(ci), Some(cj)) if ci.disjoint(cj) => {
+                    if bi == bj {
+                        true
+                    } else if items[i].conflicts_with_main.is_empty()
+                        && items[j].conflicts_with_main.is_empty()
+                    {
+                        let ok_i = bi == &onto_oid
+                            || onto_diffs
+                                .get(bi)
+                                .and_then(Option::as_ref)
+                                .is_some_and(|od| ci.disjoint(od));
+                        let ok_j = bj == &onto_oid
+                            || onto_diffs
+                                .get(bj)
+                                .and_then(Option::as_ref)
+                                .is_some_and(|od| cj.disjoint(od));
+                        ok_i && ok_j
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if !disjoint {
+                pairs_to_sim.push((i, j));
             }
+        }
+    }
+
+    let pair_results = parallel_map(&pairs_to_sim, RADAR_THREADS, |&(i, j)| {
+        simulate_merge(&project, &items[i].sim_ref, &items[j].sim_ref)
+    });
+    for ((i, j), sim) in pairs_to_sim.into_iter().zip(pair_results) {
+        if let MergeSim::Conflicts(files) = sim {
+            let id_i = items[i].id;
+            let id_j = items[j].id;
+            items[i].conflicts_with.push(PairConflict {
+                id: id_j,
+                files: files.clone(),
+            });
+            items[j].conflicts_with.push(PairConflict {
+                id: id_i,
+                files,
+            });
         }
     }
 

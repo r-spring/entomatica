@@ -37,6 +37,8 @@ pub(crate) const BOARD_SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS notes_by_task_seen ON notes(task, seen);
     CREATE INDEX IF NOT EXISTS tasks_by_session ON tasks(session) WHERE session<>'';
     CREATE INDEX IF NOT EXISTS runs_open_by_task ON runs(task) WHERE ended IS NULL;
+    CREATE INDEX IF NOT EXISTS facts_by_key ON facts(key, task);
+    CREATE INDEX IF NOT EXISTS events_by_task_kind ON events(task, kind, id);
 ";
 
 const UPGRADES: [&str; 3] = [
@@ -45,7 +47,7 @@ const UPGRADES: [&str; 3] = [
     "CREATE TABLE runs (task INTEGER NOT NULL, attempt INTEGER NOT NULL, provider TEXT NOT NULL, dir TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER, PRIMARY KEY (task, attempt)) STRICT;",
 ];
 
-const HOT_INDEXES: &str = "CREATE INDEX IF NOT EXISTS tasks_by_parent ON tasks(parent, id); CREATE INDEX IF NOT EXISTS notes_by_task_seen ON notes(task, seen); CREATE INDEX IF NOT EXISTS tasks_by_session ON tasks(session) WHERE session<>''; CREATE INDEX IF NOT EXISTS runs_open_by_task ON runs(task) WHERE ended IS NULL;";
+const HOT_INDEXES: &str = "CREATE INDEX IF NOT EXISTS tasks_by_parent ON tasks(parent, id); CREATE INDEX IF NOT EXISTS notes_by_task_seen ON notes(task, seen); CREATE INDEX IF NOT EXISTS tasks_by_session ON tasks(session) WHERE session<>''; CREATE INDEX IF NOT EXISTS runs_open_by_task ON runs(task) WHERE ended IS NULL; CREATE INDEX IF NOT EXISTS facts_by_key ON facts(key, task); CREATE INDEX IF NOT EXISTS events_by_task_kind ON events(task, kind, id);";
 
 const TICKET_LIFE: i64 = 120;
 const UNSTARTED: i64 = 60;
@@ -307,7 +309,7 @@ fn load_tasks_bulk(conn: &Connection, only: Option<u32>) -> Result<Vec<Task>> {
     let replies = match only {
         Some(id) if wants_reply(&tasks[0]) => query_opt(conn, "SELECT reply FROM turns WHERE task=?1 AND reply<>'' ORDER BY id DESC LIMIT 1", [id], |r| r.get::<_, String>(0))?.into_iter().map(|r| (id, r)).collect(),
         Some(_) => Vec::new(),
-        None => query_vec(conn, "SELECT task,reply FROM turns WHERE id IN (SELECT max(id) FROM turns WHERE reply<>'' GROUP BY task)", [], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?,
+        None => query_vec(conn, "SELECT task,reply FROM turns WHERE id IN (SELECT max(u.id) FROM turns u JOIN tasks t ON t.id=u.task WHERE t.state NOT IN ('queued','done') AND u.reply<>'' GROUP BY u.task)", [], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?,
     };
     for (id, reply) in replies {
         if let Some(&i) = idx_of.get(&id) { if wants_reply(&tasks[i]) && !reply.trim().is_empty() { tasks[i].said = Some(reply); } }
@@ -407,7 +409,7 @@ fn connect(state: &Path, create: bool) -> Result<Connection> {
     if create { flags |= OpenFlags::SQLITE_OPEN_CREATE; }
     let db = Connection::open_with_flags(state.join("board.sqlite3"), flags)?;
     db.busy_timeout(Duration::from_secs(5))?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8000;")?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8000; PRAGMA mmap_size=67108864;")?;
     Ok(db)
 }
 
@@ -652,7 +654,7 @@ impl Board {
         ensure!(db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? == APP_ID, "Unrecognized board format. Existing data left in place");
         ensure_journal(&db, true)?;
         if format_ver(&db)? != FORMAT { upgrade(&mut db, &state)?; db.execute_batch(HOT_INDEXES)?; }
-        else if db.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('tasks_by_parent','notes_by_task_seen','tasks_by_session','runs_open_by_task')", [], |r| r.get::<_, i64>(0))? < 4 {
+        else if db.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('tasks_by_parent','notes_by_task_seen','tasks_by_session','runs_open_by_task','facts_by_key','events_by_task_kind')", [], |r| r.get::<_, i64>(0))? < 6 {
             db.execute_batch(HOT_INDEXES)?;
         }
         Ok(Self { project: project.into(), state, db })
@@ -735,6 +737,15 @@ impl Board {
     pub fn turns(&self, id: u32, most: u32) -> Result<Vec<Turn>> {
         query_vec(&self.db, "SELECT id,attempt,at,prompt,reply,replied FROM (SELECT * FROM turns WHERE task=?1 ORDER BY id DESC LIMIT ?2) ORDER BY id", params![id, most],
             |r| Ok(Turn { id: r.get(0)?, attempt: r.get(1)?, at: r.get(2)?, prompt: r.get(3)?, reply: r.get(4)?, replied: r.get(5)? }))
+    }
+    pub fn turns_count(&self, id: u32) -> Result<u64> {
+        Ok(self.db.query_row("SELECT COUNT(*) FROM turns WHERE task=?1", [id], |r| r.get::<_, i64>(0))?.max(0) as u64)
+    }
+    pub fn is_isolated(&self, id: u32) -> Result<bool> {
+        Ok(query_opt(&self.db, "SELECT isolated FROM tasks WHERE id=?1", [id], |r| r.get::<_, bool>(0))?.unwrap_or(false))
+    }
+    pub fn is_held(&self, id: u32) -> Result<bool> {
+        exists(&self.db, "SELECT EXISTS(SELECT 1 FROM endpoints e JOIN tasks t ON t.id=e.task AND t.attempt=e.attempt WHERE e.task=?1 AND t.state IN ('starting','running'))", [id])
     }
     pub fn stop_asked(&self, id: u32, attempt: u32) -> Result<bool> {
         Ok(query_opt(&self.db, "SELECT stopped FROM tasks WHERE id=?1 AND attempt=?2 AND state IN ('starting','running')", params![id, attempt], |r| r.get(0))?.unwrap_or(false))
@@ -948,9 +959,43 @@ impl Board {
         })
     }
     pub fn runs(&self) -> Result<Vec<Run>> {
+        let mut lost_by_task: HashMap<u32, HashSet<u32>> = HashMap::new();
+        for (tid, raw) in query_vec(&self.db, "SELECT task,value FROM facts WHERE key='runs.lost'", [], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))? {
+            if let Ok(atts) = serde_json::from_str::<Vec<u32>>(&raw) {
+                lost_by_task.insert(tid, atts.into_iter().collect());
+            }
+        }
         query_vec(&self.db,
-            "SELECT task,attempt,provider,dir,started,ended,EXISTS(SELECT 1 FROM facts f, json_each(CASE WHEN json_valid(f.value) THEN f.value ELSE '[]' END) j WHERE f.task=runs.task AND f.key='runs.lost' AND j.value=runs.attempt) FROM runs ORDER BY started,task,attempt",
-            [], |r| Ok(Run { task: r.get(0)?, provider: r.get(2)?, dir: r.get(3)?, started: r.get::<_, i64>(4)?.max(0) as u64, ended: r.get::<_, Option<i64>>(5)?.map(|a| a.max(0) as u64), lost: r.get(6)? }))
+            "SELECT task,attempt,provider,dir,started,ended FROM runs ORDER BY started,task,attempt",
+            [], |r| {
+                let (task, att): (u32, u32) = (r.get(0)?, r.get(1)?);
+                let lost = lost_by_task.get(&task).is_some_and(|s| s.contains(&att));
+                Ok(Run { task, provider: r.get(2)?, dir: r.get(3)?, started: r.get::<_, i64>(4)?.max(0) as u64, ended: r.get::<_, Option<i64>>(5)?.map(|a| a.max(0) as u64), lost })
+            })
+    }
+    pub fn runs_for(&self, id: u32) -> Result<Vec<Run>> {
+        let lost_set: HashSet<u32> = fact_json::<Vec<u32>>(&self.db, id, "runs.lost")?.unwrap_or_default().into_iter().collect();
+        query_vec(&self.db,
+            "SELECT task,attempt,provider,dir,started,ended FROM runs WHERE task=?1 ORDER BY started,attempt",
+            [id], |r| {
+                let att: u32 = r.get(1)?;
+                Ok(Run { task: r.get(0)?, provider: r.get(2)?, dir: r.get(3)?, started: r.get::<_, i64>(4)?.max(0) as u64, ended: r.get::<_, Option<i64>>(5)?.map(|a| a.max(0) as u64), lost: lost_set.contains(&att) })
+            })
+    }
+    pub fn runs_active(&self) -> Result<Vec<Run>> {
+        let mut lost_by_task: HashMap<u32, HashSet<u32>> = HashMap::new();
+        for (tid, raw) in query_vec(&self.db, "SELECT f.task,f.value FROM facts f JOIN tasks t ON t.id=f.task WHERE f.key='runs.lost' AND t.state NOT IN ('done','queued')", [], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))? {
+            if let Ok(atts) = serde_json::from_str::<Vec<u32>>(&raw) {
+                lost_by_task.insert(tid, atts.into_iter().collect());
+            }
+        }
+        query_vec(&self.db,
+            "SELECT r.task,r.attempt,r.provider,r.dir,r.started,r.ended FROM runs r JOIN tasks t ON t.id=r.task WHERE t.state NOT IN ('done','queued') ORDER BY r.started,r.task,r.attempt",
+            [], |r| {
+                let (task, att): (u32, u32) = (r.get(0)?, r.get(1)?);
+                let lost = lost_by_task.get(&task).is_some_and(|s| s.contains(&att));
+                Ok(Run { task, provider: r.get(2)?, dir: r.get(3)?, started: r.get::<_, i64>(4)?.max(0) as u64, ended: r.get::<_, Option<i64>>(5)?.map(|a| a.max(0) as u64), lost })
+            })
     }
     pub fn release_holds(&mut self) -> Result<()> {
         let now = now_epoch(&self.db)?;
@@ -970,11 +1015,13 @@ impl Board {
         let unfinished: HashSet<u32> = tasks.iter().filter(|t| t.state != "done").map(|t| t.id).collect();
         for t in &mut tasks { t.ready = !t.needs.iter().any(|n| unfinished.contains(n)); }
         if tasks.iter().any(|t| t.delegation.is_some()) {
+            let auto_on = delegation::on_by_default(conn);
             let all: Vec<_> = tasks.iter().map(|t| (t.id, t.parent, if t.state == "interrupted" { "running".to_owned() } else { t.state.clone() })).collect();
+            let children = delegation::children_index(&all);
             let marked: HashMap<u32, Option<u32>> = tasks.iter().map(|t| (t.id, t.delegated_under)).collect();
             for t in &mut tasks {
-                if let Some(kept) = t.delegation.take().filter(|k| delegation::counts(conn, k)) {
-                    let under: Vec<_> = delegation::descendants(&all, t.id).into_iter().filter(|(id, _, _)| marked.get(id).copied().flatten() == Some(t.id)).collect();
+                if let Some(kept) = t.delegation.take().filter(|k| delegation::counts_with(k, auto_on)) {
+                    let under: Vec<_> = delegation::descendants_from(&children, t.id).into_iter().filter(|(id, _, _)| marked.get(id).copied().flatten() == Some(t.id)).collect();
                     t.delegation = Some(delegation::shown(&kept, &under, limit));
                 }
             }
@@ -1270,9 +1317,11 @@ impl Board {
 
     pub fn search(&self, words: &[String], most: u32) -> Result<Vec<Value>> {
         ensure!(!words.is_empty(), "Name something to search for");
-        let mut sql = String::from("WITH searchable AS MATERIALIZED (SELECT t.id,t.title,t.state,t.updated,t.title||char(10)||t.prompt||char(10)||t.line||char(10)||coalesce((SELECT group_concat(u.prompt||char(10)||u.reply,char(10)) FROM turns u WHERE u.task=t.id),'') AS all_text FROM tasks t) SELECT id,title,state,updated,all_text FROM searchable WHERE 1=1");
-        for i in 1..=words.len() { sql.push_str(&format!(" AND all_text LIKE ?{i} ESCAPE '\\'")); }
-        sql.push_str(&format!(" ORDER BY updated DESC, id DESC LIMIT {most}"));
+        let mut sql = String::from("SELECT t.id,t.title,t.state,t.updated,t.title||char(10)||t.prompt||char(10)||t.line||char(10)||coalesce((SELECT group_concat(u.prompt||char(10)||u.reply,char(10)) FROM turns u WHERE u.task=t.id),'') FROM tasks t WHERE 1=1");
+        for i in 1..=words.len() {
+            sql.push_str(&format!(" AND (t.title LIKE ?{i} ESCAPE '\\' OR t.prompt LIKE ?{i} ESCAPE '\\' OR t.line LIKE ?{i} ESCAPE '\\' OR EXISTS(SELECT 1 FROM turns u WHERE u.task=t.id AND (u.prompt LIKE ?{i} ESCAPE '\\' OR u.reply LIKE ?{i} ESCAPE '\\')))"));
+        }
+        sql.push_str(&format!(" ORDER BY t.updated DESC, t.id DESC LIMIT {most}"));
         let pats: Vec<String> = words.iter().map(|w| format!("%{}%", w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))).collect();
         let first = words[0].to_lowercase();
         query_vec(&self.db, &sql, params_from_iter(pats.iter()), |r| {
