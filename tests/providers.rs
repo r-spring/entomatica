@@ -4770,7 +4770,7 @@ fn fenced() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["matcher"] == "Bash|PowerShell")
+        .find(|entry| entry["matcher"] == "Bash|PowerShell|Monitor")
         .expect("no guard in the session's settings")
         .to_string();
     assert!(guard.contains("fence") && guard.contains("--task"), "{guard}");
