@@ -507,9 +507,12 @@ impl GrokDriver {
     fn answered(owner: &mut Owner<'_>, id: &str, answer: std::result::Result<Value, String>) -> Option<PanelEnd> {
         match owner.asked.remove(id)? {
             "prompt" => {
-                if owner.driver.pending_send.as_deref() == Some(id) && answer.is_err() {
-                    owner.driver.pending_send = None;
-                    owner.emit(&json!({ "error": format!("Grok did not take the line: {}", answer.as_ref().err().map_or("", String::as_str)) }));
+                if owner.driver.pending_send.take_if(|sent| sent == id).is_some() {
+                    match &answer {
+                        // An answer can overtake the relay's word that it sent the line. It proves the same.
+                        Ok(_) => owner.emit(&json!({ "sent": { "session": owner.driver.session, "id": id } })),
+                        Err(why) => owner.emit(&json!({ "error": format!("Grok did not take the line: {why}") })),
+                    }
                 }
                 Self::finish_turn(owner, answer)
             }
@@ -873,6 +876,21 @@ mod owner_tests {
             let send2_id = send2["id"].as_str().unwrap().to_owned();
             send(&mut mock.send, json!({ "sent": { "id": send2_id, "method": "session/prompt" } }));
             assert_eq!(recv_until(&out_json, "sent ack", |v| v.get("sent").is_some())["sent"]["session"], "grok-s1");
+            send(&mut mock.send, json!({ "server": { "id": send2_id, "result": { "stopReason": "end_turn" } } }));
+            wait_attention(&mut check, id, "idle", None);
+
+            // The answer comes before the relay's word that it sent the line, and the window hears of it once.
+            send(&mut win_far.send, json!({ "send": "Third turn" }));
+            let send3_id = recv_until(&relay_rx, "third prompt", |_| true)["id"].as_str().unwrap().to_owned();
+            send(&mut mock.send, json!({ "server": { "id": send3_id, "result": { "stopReason": "end_turn" } } }));
+            send(&mut mock.send, json!({ "sent": { "id": send3_id, "method": "session/prompt" } }));
+            assert_eq!(recv_until(&out_json, "sent before its word", |v| v.get("sent").is_some())["sent"]["id"], json!(send3_id));
+            wait_attention(&mut check, id, "idle", None);
+
+            send(&mut win_far.send, json!({ "send": "Fourth turn" }));
+            let send2_id = recv_until(&relay_rx, "fourth prompt", |_| true)["id"].as_str().unwrap().to_owned();
+            send(&mut mock.send, json!({ "sent": { "id": send2_id, "method": "session/prompt" } }));
+            assert_eq!(recv_until(&out_json, "fourth sent ack", |v| v.get("sent").is_some())["sent"]["id"], json!(send2_id));
 
             check.conn().execute("UPDATE tasks SET stopped=1 WHERE id=?1", [id]).unwrap();
             let cancel = recv_until(&relay_rx, "cancel", |_| true);
