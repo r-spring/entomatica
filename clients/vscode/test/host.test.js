@@ -635,6 +635,86 @@ test('an import says what could not be carried over', async (t) => {
   assert.equal(s.shown.warnings.length, 1, 'nothing is said when everything was carried over');
 });
 
+test('a command that cannot be started while it is being replaced is tried again, and what is remembered after that is still saved', async (t) => {
+  const options = { command: '0.28.0' };
+  const s = await open(t, true, options);
+  const run = s.fake.run;
+  // Windows refuses a program that is half written, or held by its installer, at once: execFile throws.
+  s.fake.run = () => {
+    throw Object.assign(new Error('spawn UNKNOWN'), { code: 'UNKNOWN', syscall: 'spawn' });
+  };
+  await s.say({ type: 'pref', key: 'ui.pins', value: '[1]' });
+  assert.match(s.shown.errors.join('\n'), /not remembered.*spawn UNKNOWN/);
+  options.command = '0.28.1';
+  fs.appendFileSync(cliFile, 'half');
+  for (let i = 0; i < 2; i += 1) {
+    s.focus();
+    await s.settle();
+  }
+  assert.deepEqual(s.statusMessages, []);
+  // The file is whole now: the next looks take it, and a pin is kept again.
+  s.fake.run = run;
+  for (let i = 0; i < 3; i += 1) {
+    s.focus();
+    await s.settle();
+    await s.settle();
+  }
+  assert.deepEqual(s.statusMessages, ['Entomatica: now using command 0.28.1']);
+  await s.say({ type: 'pref', key: 'ui.pins', value: '[2]' });
+  assert.equal(s.fake.kept.prefs['ui.pins'], '[2]');
+});
+
+test('a feed that cannot open the board for a moment is tried again, and its command is not taken for one that has no feed', async (t) => {
+  const s = await open(t, true, { command: '0.28.1' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  const follow = s.fake.follow;
+  s.fake.follow = () => {
+    const child = fakeChild();
+    setImmediate(() => {
+      child.stderr.emit('data', 'Entomatica: database is locked\n');
+      child.emit('close', 1);
+    });
+    return child;
+  };
+  const look = async () => {
+    await s.client.refresh();
+    for (let i = 0; i < 4; i += 1) await s.settle();
+  };
+  s.fake.feeds[0].emit('close', 0);
+  // Once is no news. A second time in a row its words are shown, and stay while it is tried again.
+  await look();
+  assert.equal(page.last('state').state.mode, 'board');
+  await look();
+  assert.deepEqual([page.last('state').state.mode, page.last('state').state.error], ['error', 'database is locked']);
+  const from = page.posted.length;
+  await look();
+  assert.deepEqual(page.posted.slice(from).filter((m) => m.type === 'state'), []);
+  s.fake.follow = follow;
+  await look();
+  const now = page.last('state').state;
+  assert.deepEqual([now.mode, now.error, now.pushed, now.command], ['board', '', true, '0.28.1']);
+});
+
+test('a command that cannot be started when the window opens its board is tried again, and says why from the second time', async (t) => {
+  const s = await open(t, true, { command: '0.28.1' });
+  const page = s.page();
+  await page.tell({ type: 'ready' });
+  const follow = s.fake.follow;
+  s.fake.follow = () => { throw Object.assign(new Error('spawn UNKNOWN'), { code: 'UNKNOWN', syscall: 'spawn' }); };
+  s.fake.feeds[0].emit('close', 0);
+  await s.client.refresh();
+  assert.equal(page.last('state').state.mode, 'board');
+  assert.ok(s.client.retry, 'it is tried again by itself');
+  await s.client.refresh();
+  assert.match(page.last('state').state.error, /could not be started: spawn UNKNOWN/);
+  assert.ok(s.client.retry);
+  s.fake.follow = follow;
+  await s.client.refresh();
+  await s.settle();
+  assert.deepEqual([page.last('state').state.mode, page.last('state').state.error], ['board', '']);
+});
+
 test('a task keeps its agent, where it opens and its prompt, and starts where it opens', async (t) => {
   const s = await open(t);
   const add = (form) => s.say({ type: 'add', worktree: false, provider: '', place: 'terminal', prompt: '', ...form });
@@ -778,6 +858,39 @@ test('a scheduled task for Grok\u2019s panel starts by itself once Grok runs thr
   assert.equal(s.client.startBlocked(task), '');
 });
 
+test('a window whose editor is gone leaves a scheduled task to another window, and takes it once its editor is back', async (t) => {
+  const s = await open(t, true, { command: '0.16.0' });
+  await s.say({ type: 'add', title: 'Bank import', provider: 'claude', place: 'terminal', prompt: 'Import it' });
+  const run = s.fake.run;
+  const takes = [];
+  s.fake.run = (argv, done) => {
+    const [verb, ...rest] = argv[0] === '--project' ? argv.slice(2) : argv;
+    if (verb !== 'schedule') return run(argv, done);
+    takes.push(rest);
+    delete s.fake.board.tasks[0].schedule;
+    setImmediate(() => done(null, 'yours to start', ''));
+  };
+  const boardNow = () => { for (const child of s.fake.feeds) child.say({ type: 'board', trusted: true, board: JSON.parse(JSON.stringify(s.fake.board)) }); };
+  const until = async (test) => { for (let i = 0; i < 400 && !test(); i++) await new Promise((done) => setTimeout(done, 5)); };
+  // The editor of an abandoned window answers nothing until it is connected again.
+  const { commands } = s.vscode, answer = commands.executeCommand;
+  const waiting = [];
+  commands.executeCommand = (...args) => new Promise((done) => waiting.push(() => done(answer(...args))));
+  s.fake.board.tasks[0].schedule = { at: Math.floor(Date.now() / 1000) - 60, how: 'at', due: true };
+  boardNow();
+  boardNow();
+  await new Promise((done) => setTimeout(done, 60));
+  assert.deepEqual(takes, [], 'the schedule is left for a window that can start it');
+  assert.equal(s.terminals.length, 0);
+  commands.executeCommand = answer;
+  for (const go of waiting) go();
+  await until(() => s.terminals.length === 1);
+  assert.deepEqual(takes, [['1', '--take']]);
+  assert.equal(s.terminals.length, 1);
+  Object.assign(s.fake.board.tasks[0], { state: 'running', group: 'running', attempt: 1 });
+  boardNow();
+  await until(() => s.shown.asked.length);
+});
 test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its conversation is recorded before its prompt goes, the hub is followed and a stop is answered', async (t) => {
   const agyModule = require('../antigravity.js');
   // The Antigravity extension's server, faked: canned answers by method name, and no network. Every

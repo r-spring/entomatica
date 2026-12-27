@@ -107,7 +107,9 @@
       if (!list.length) { nfList.replaceChildren(nfEmpty); return; }
       nfList.replaceChildren(...list.map((n, i) => {
         const kind = n.kind in NF_KIND_LABELS ? n.kind : 'info';
-        const age = n.at ? el('span', { className: 'nf-age', textContent: shortAge(n.at), data: { age: n.at, ageForm: 'short' } }) : null;
+        // In milliseconds, as every other age the page paints again (ui.js, paintAges).
+        const at = Date.parse(n.at);
+        const age = at ? el('span', { className: 'nf-age', textContent: shortAge(at), data: { age: String(at), ageForm: 'short' } }) : null;
         const link = n.cardId && byId.has(String(n.cardId))
           ? el('button', { type: 'button', className: 'nf-link', title: 'Open card', textContent: cardTitles[i] || `#${n.cardId}`, onclick: () => { closePopover(); openCard(String(n.cardId), { focus: true }); } })
           : n.cardId ? el('span', { className: 'nf-card-gone', textContent: `#${n.cardId}` }) : null;

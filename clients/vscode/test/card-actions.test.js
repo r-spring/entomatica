@@ -36,7 +36,7 @@ function page(more = {}) {
     'const changesOf = () => (changes ? { data: changes } : null);',
     'const finishPush = () => push;',
     'const pruneWorktreeOnFinish = () => !keeps;',
-    ...['const isRunning', 'const inSession', 'const showsSession', 'function landed', 'const mayCarryOn', 'function carryOnButton', 'function resumeHint', 'function cardActions'].map(block),
+    ...['const isRunning', 'const inSession', 'const showsSession', 'function landed', 'const mayCarryOn', 'function carryOnButton', 'function resumeHint', 'const grading', 'function cardActions'].map(block),
   ].join('\n'), context);
   Object.assign(context, more.set);
   return (t) => {
@@ -89,6 +89,18 @@ test('a card in each state offers these buttons and no others', () => {
   assert.deepEqual(card({ state: 'done' }).more, ['Run checks', 'Message…', ...common, 'View transcript', 'Edit…', 'Delete…']);
   const left = page({ set: { changes: { has_branch: true, has_folder: true } } });
   assert.deepEqual(left({ state: 'done', isolated: true }).more.slice(0, 2), ['Finish…', 'Run checks']);
+});
+
+test('a done card offers Pass and Miss only while Long Horizon records, and once graded only the other one, under More', () => {
+  const on = page({ state: { longHorizon: true, horizon: { auto: true, grading: true } } });
+  assert.deepEqual(on({ state: 'done' }).main, ['Resume', 'Pass', 'Miss']);
+  assert.deepEqual(on({ state: 'review' }).main, ['Resume', 'Finish'], 'the row of a card in Review stays as it is');
+  const graded = on({ state: 'done', grade: 'pass' });
+  assert.deepEqual(graded.main, ['Resume']);
+  assert.ok(graded.more.includes('Change grade to Miss') && !graded.more.includes('Change grade to Pass'));
+  for (const state of [{ longHorizon: false, horizon: { auto: true, grading: true } }, { longHorizon: true, horizon: { auto: false } }, { longHorizon: true, horizon: { auto: true } }]) {
+    assert.deepEqual(page({ state })({ state: 'done' }).main, ['Resume'], JSON.stringify(state));
+  }
 });
 
 test('an idle session in Review goes on or is finished from its card, a limit brings Carry on… forward, and a Finish under way says so', () => {

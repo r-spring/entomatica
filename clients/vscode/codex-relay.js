@@ -29,9 +29,10 @@ function keepCopy(name, from, home, version) {
     fs.copyFileSync(from, fresh);
     if (!WINDOWS) fs.chmodSync(fresh, 0o755);
     try { fs.renameSync(fresh, file); } catch {
-      const aside = path.join(home, `${name}-${Date.now()}-in-use${EXE}`);
-      fs.renameSync(file, aside);
-      try { fs.renameSync(fresh, file); } catch (error) { fs.renameSync(aside, file); throw error; }
+      let aside = path.join(home, `${name}-${Date.now()}-in-use${EXE}`);
+      // Gone already: another window, doing the same, has just moved it.
+      try { fs.renameSync(file, aside); } catch (error) { if (error.code !== 'ENOENT') throw error; aside = ''; }
+      try { fs.renameSync(fresh, file); } catch (error) { if (aside) fs.renameSync(aside, file); throw error; }
     }
   } finally {
     fs.rmSync(fresh, { force: true });
@@ -57,9 +58,9 @@ async function keepCopyAsync(name, from, home, version) {
     await fs.promises.copyFile(from, fresh);
     if (!WINDOWS) await fs.promises.chmod(fresh, 0o755);
     try { await fs.promises.rename(fresh, file); } catch {
-      const aside = path.join(home, `${name}-${Date.now()}-in-use${EXE}`);
-      await fs.promises.rename(file, aside);
-      try { await fs.promises.rename(fresh, file); } catch (error) { await fs.promises.rename(aside, file).catch(() => {}); throw error; }
+      let aside = path.join(home, `${name}-${Date.now()}-in-use${EXE}`);
+      try { await fs.promises.rename(file, aside); } catch (error) { if (error.code !== 'ENOENT') throw error; aside = ''; }
+      try { await fs.promises.rename(fresh, file); } catch (error) { if (aside) await fs.promises.rename(aside, file).catch(() => {}); throw error; }
     }
   } finally {
     await fs.promises.rm(fresh, { force: true }).catch(() => {});

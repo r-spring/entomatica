@@ -572,6 +572,50 @@ fn passive_telemetry_off_by_default_then_advise_control_insights_and_backfill() 
     assert_eq!(insights["insights"]["passes"], 1);
     assert_eq!(insights["insights"]["turn_4_plus_count"], 1);
 
+    // 7. A grade given later lands on the settled record: nothing is counted twice, a change replaces it.
+    let counts = || {
+        let v: Value = serde_json::from_str(&env.run_ok(&["horizon", "insights", "--json"])).unwrap();
+        let n = |k: &str| v["insights"][k].as_u64().unwrap();
+        (n("settled_episodes"), n("passes"), n("misses"))
+    };
+    let pre = pre_id.to_string();
+    env.run_ok(&["horizon", "grade", &pre, "pass"]);
+    assert_eq!(counts(), (2, 2, 0));
+    env.run_ok(&["horizon", "grade", &pre, "miss"]);
+    assert_eq!(counts(), (2, 1, 1));
+    assert_eq!(find_receipt_for_task(&env.horizon, pre_id).1["human_review"]["verdict"], "fail");
+    let shown: Value = serde_json::from_str(&env.run_ok(&["show", &pre, "--json"])).unwrap();
+    assert_eq!(shown["task"]["grade"], "fail");
+
+    // 8. A task stopped before it was done is kept as interrupted, and its grade makes it count.
+    let cut_id = add_task(&env, "claude", "opus", "high", "Rename one field", false);
+    let cut = cut_id.to_string();
+    seed_task_session(&env, cut_id, "sess-cut", 1, "review");
+    env.board_db().execute("UPDATE tasks SET stopped=1 WHERE id=?1", [cut_id]).unwrap();
+    assert!(env.run_err(&["horizon", "grade", &cut, "pass"]).contains("is not done"));
+    env.run_ok(&["done", &cut]);
+    assert_eq!(find_receipt_for_task(&env.horizon, cut_id).1["interrupted"], true);
+    env.run_ok(&["horizon", "grade", &cut, "pass"]);
+    let rec = find_receipt_for_task(&env.horizon, cut_id).1;
+    assert_eq!((&rec["interrupted"], &rec["human_review"]["verdict"]), (&Value::Bool(false), &Value::from("pass")));
+    assert_eq!(counts(), (3, 2, 1));
+    let verdicts: Vec<String> = Connection::open(env.horizon.join("research.sqlite3")).unwrap()
+        .prepare("SELECT kind || ' ' || json_extract(payload,'$.verdict') FROM events WHERE kind IN ('review','correct') ORDER BY seq").unwrap()
+        .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(verdicts, ["review pass", "review pass", "correct fail", "review pass"]);
+
+    // 9. Finish stops an open session first. That does not make the finished work an interrupted one.
+    let fin_id = add_task(&env, "claude", "opus", "high", "Rename one more field", true);
+    let wt = env.project.join(".entomatica").join("worktrees").join(fin_id.to_string());
+    fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    env.git_ok(&["worktree", "add", "-b", &format!("entomatica/{fin_id}"), wt.to_str().unwrap()]);
+    seed_task_session(&env, fin_id, "sess-fin", 1, "review");
+    env.board_db().execute("UPDATE tasks SET stopped=1 WHERE id=?1", [fin_id]).unwrap();
+    env.run_ok(&["finish", &fin_id.to_string(), "--pass"]);
+    let rec = find_receipt_for_task(&env.horizon, fin_id).1;
+    assert_eq!((&rec["interrupted"], &rec["human_review"]["verdict"]), (&Value::Bool(false), &Value::from("pass")));
+    assert_eq!(counts(), (4, 3, 1));
+
     // Confirm no raw prompt text leaked into telemetry JSONL.
     let mut all_text = String::new();
     for entry in fs::read_dir(&tel_dir).unwrap().flatten() {

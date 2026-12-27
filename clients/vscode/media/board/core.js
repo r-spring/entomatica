@@ -141,7 +141,7 @@ function clampPopup(pop, anchor, frame, { gap = 4, align = "right", scale = type
     : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
   const s = scale || 1, fw = fr.width / s, fh = fr.height / s;
   const ar = typeof anchor?.getBoundingClientRect === "function" ? anchor.getBoundingClientRect()
-    : anchor && anchor.x != null && anchor.y != null ? { left: anchor.x, right: anchor.x, top: anchor.y, bottom: anchor.y }
+    : anchor && anchor.x != null && anchor.y != null && anchor.bottom == null ? { left: anchor.x, right: anchor.x, top: anchor.y, bottom: anchor.y }
     : anchor || { left: fr.left, right: fr.left, top: fr.top, bottom: fr.top };
   const aL = (ar.left - fr.left) / s, aR = (ar.right - fr.left) / s, aT = (ar.top - fr.top) / s, aB = (ar.bottom - fr.top) / s;
   const pw = pop.offsetWidth || 240, ph = pop.offsetHeight || 200;
@@ -242,6 +242,7 @@ function eventWord(e) {
     case "note": return data;
     case "checks": return data === "passed" ? "Checks passed" : data || "A check failed";
     case "finish": return data.startsWith("stopped while") ? "Finish " + data : data ? "Finished: " + data : "Finished";
+    case "grade": return data === "pass" ? "You graded it Pass" : data === "fail" ? "You graded it Miss" : "";
     case "delivery": return data || "Synced worktree to main folder";
     case "fence": { const f = fenceOf(data); return f ? "Refused: " + (f.refused.length > 80 ? f.refused.slice(0, 80) + "…" : f.refused) : ""; }
     case "delegation": return delegationEventOf(e.data)?.text || "";
@@ -366,7 +367,7 @@ function adaptTask(raw) {
     schedule: scheduleOf(raw.schedule), usage: taskUsageOf(raw.usage),
     delegation: delegationOf(raw.delegation), openedBy: posInt(raw.opened_by) ? String(raw.opened_by) : "", delegatedUnder: posInt(raw.delegated_under) ? String(raw.delegated_under) : "",
     background: running && raw.attention === "background" ? backgroundOf(raw.background) : null,
-    said, goalMode: raw.goal_mode === true, swarmMode: raw.swarm_mode === true,
+    said, grade: raw.grade === "pass" || raw.grade === "fail" ? raw.grade : "", goalMode: raw.goal_mode === true, swarmMode: raw.swarm_mode === true,
     agyOrchestrator: raw.agy_orchestrator && typeof raw.agy_orchestrator === "object" && !Array.isArray(raw.agy_orchestrator) ? raw.agy_orchestrator : null,
     reply: (running ? raw.attention === "idle" : status === "review" || status === "done") ? said || line : "",
     doing: running && raw.attention !== "idle" && line ? { text: line, at: updated } : null,

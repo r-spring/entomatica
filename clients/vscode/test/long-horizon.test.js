@@ -54,6 +54,7 @@ function setup(t, { longHorizon = true, command = '0.26.0', tasks = [], onCli } 
   const calls = [];
   const copied = [];
   const answers = [];
+  const told = [];
   const asked = [];
   const errors = [];
   const posted = [];
@@ -93,7 +94,7 @@ function setup(t, { longHorizon = true, command = '0.26.0', tasks = [], onCli } 
       onDidCloseTerminal: () => never(),
       createTerminal: () => ({ show() {}, sendText() {}, dispose() {} }),
       createOutputChannel: () => ({ appendLine() {}, show() {}, dispose() {} }),
-      showInformationMessage: async () => undefined,
+      showInformationMessage: async (text, ...buttons) => { told.push({ text, buttons }); return answers.shift(); },
       showWarningMessage: async (text, opts, ...buttons) => {
         asked.push({ text, modal: !!(opts && opts.modal), buttons });
         return answers.shift();
@@ -148,7 +149,7 @@ function setup(t, { longHorizon = true, command = '0.26.0', tasks = [], onCli } 
       if (sub && typeof sub.dispose === 'function') sub.dispose();
     }
   });
-  return { client, feed, webview, calls, copied, answers, asked, errors, posted };
+  return { client, feed, webview, calls, copied, answers, asked, told, errors, posted };
 }
 
 const SELECTION = { family: 'validation', operation: 'validate', complexity: 2, difficulty: 2, role: 'standalone', sources: 'single' };
@@ -255,6 +256,34 @@ test('Finish offers Pass and Miss, and Delete a Miss, only when Long Horizon is 
   await sOff.client.deleteTask(7);
   assert.deepEqual(sOff.asked[1].buttons, ['Delete the task only', 'Delete with its folder and branch']);
   assert.deepEqual(sOff.calls.filter(([verb]) => verb !== 'changes'), [['discard', '7'], ['delete', '7']]);
+});
+
+test('a finished task offers Pass and Miss without waiting for an answer, and a done card grades with one command', async (t) => {
+  const task = { id: 8, title: 'Sample task', state: 'review', isolated: false, place: 'terminal', provider: 'claude' };
+  const s = setup(t, { tasks: [task] });
+  s.client.horizonStatus = { auto: true, grading: true };
+  const grades = () => s.calls.filter(([verb]) => verb === 'horizon');
+
+  await s.client.finishReview(8);
+  assert.deepEqual(s.told.at(-1).buttons, ['Pass', 'Miss']);
+  assert.deepEqual(s.calls.find(([verb]) => verb === 'done'), ['done', '8']);
+  assert.deepEqual(grades(), [], 'closing the notice grades nothing');
+
+  s.answers.push('Miss');
+  await s.client.finishReview(8);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(grades(), [['horizon', 'grade', '8', 'miss']]);
+
+  await s.client.handle({ type: 'grade', id: 8, verdict: 'pass' }, s.webview);
+  await s.client.handle({ type: 'grade', id: 8, verdict: 'maybe' }, s.webview);
+  assert.deepEqual(grades().slice(1), [['horizon', 'grade', '8', 'pass']]);
+
+  // A verdict given with the Finish is not asked for again, nor is one Long Horizon would not keep.
+  await s.client.finishReview(8, { verdict: 'pass' });
+  assert.deepEqual(s.told.at(-1).buttons, []);
+  s.client.horizonStatus = { auto: false };
+  await s.client.finishReview(8);
+  assert.deepEqual(s.told.at(-1).buttons, []);
 });
 
 test('auto-enable on opt-in, insights, backfill, and greet horizon status', async (t) => {

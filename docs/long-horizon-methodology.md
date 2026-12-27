@@ -65,6 +65,8 @@ Whenever `horizon.auto` is ON for a workspace, Entomatica appends anonymized `Te
 - **`task_started`** (`start`): attempt number, queue wait time, initial provider/model/effort.
 - **`task_requeued` / `task_switched` / `task_continued` / `task_stopped`**: mid-flight retries, model/effort escalations, provider failovers, and stops.
 - **`task_settled`** (`finish`, `merge`, `done`, `discard`, `close`, `delete`): end-to-end episode uniting turns, active/elapsed seconds, queue wait, human interventions (`needs_you`), check pass/fail counts, limit hits, child subtask count & distinct providers, anonymized diff counts (`files_changed`, `insertions`, `deletions`), transcript tokens (total + fresh), quota delta bps, verdict (`pass`/`fail`), and whether the actual tier matched the pre-execution shadow recommendation.
+- **`task_graded`** (`horizon grade`): the user's pass or miss on a task already done. It is a copy of the settled episode with the verdict, and readers put it on that episode, so nothing is counted twice and the last grade wins. No model grades.
+- **`interrupted`**: a task whose session was stopped and that was not finished, merged or graded. Finish stops an open session itself, so a finished task is never one.
 - **`entomatica horizon backfill`**: idempotently imports already-settled cards from the board's SQLite history without creating duplicates.
 
 ### Stage 4 — Tight Execution Control & Cause-Based Escalation
