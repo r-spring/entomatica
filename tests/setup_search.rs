@@ -671,8 +671,21 @@ fn f225_sweep_plan_enumerates_orphans_and_requires_confirmation() {
     assert!(kept.removed_worktrees.is_empty() && wt_real.join("draft.txt").exists());
     assert!(kept.summary_text().contains("which git would not remove"), "{}", kept.summary_text());
     fs::remove_file(wt_real.join("draft.txt")).expect("remove draft");
+    // What a junction in it leads to stays.
+    #[cfg(windows)]
+    let shared = {
+        let shared = dir.path().join("shared");
+        fs::create_dir_all(&shared).expect("mkdir shared");
+        fs::write(shared.join("kept.txt"), "kept").expect("write shared");
+        fs::write(dir.path().join(".git/info/exclude"), "linked\n").expect("write exclude");
+        let made = Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(wt_real.join("linked")).arg(&shared).output().expect("mklink");
+        assert!(made.status.success(), "{made:?}");
+        shared
+    };
     assert_eq!(sweep().removed_worktrees.len(), 1);
     assert!(!wt_real.exists());
+    #[cfg(windows)]
+    assert_eq!(fs::read_to_string(shared.join("kept.txt")).expect("the junction's target"), "kept");
 }
 
 // ---- F70 / F187: Status-line formatter & CLI aliases --------------------------------------------

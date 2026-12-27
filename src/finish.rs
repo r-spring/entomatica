@@ -107,10 +107,13 @@ fn matches_worktree_target(text: &str, worktree_norm: &str) -> bool {
 
 fn is_excluded_helper_name(name: &str) -> bool {
     let base = name.replace('\\', "/").rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
-    matches!(base.strip_suffix(".exe").unwrap_or(&base),
-        "code" | "code - insiders" | "antigravity" | "cursor" | "explorer" | "windowsterminal" | "wt"
-            | "openconsole" | "conhost" | "csrss" | "services" | "svchost" | "wininit" | "lsass"
-            | "entomatica" | "entomatica-claude" | "entomatica-codex" | "entomatica-grok" | "entomatical-claude" | "entomatical-codex")
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    // Linux gives only the first 15 letters of a program's name.
+    const CUT: usize = 15;
+    ["code", "code - insiders", "antigravity", "cursor", "explorer", "windowsterminal", "wt",
+        "openconsole", "conhost", "csrss", "services", "svchost", "wininit", "lsass",
+        "entomatica", "entomatica-claude", "entomatica-codex", "entomatica-grok", "entomatical-claude", "entomatical-codex"]
+        .iter().any(|n| *n == base || (base.len() == CUT && n.starts_with(base)))
 }
 
 pub(crate) fn kill_pid_tree(pid: u32) {
@@ -540,14 +543,43 @@ fn staged_added(worktree: &Path) -> Result<Vec<String>> {
     ensure!(out.status.success(), "Git could not read what is staged in {}\n{}", plain(worktree).display(), said(&out));
     Ok(String::from_utf8_lossy(&out.stdout).split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect())
 }
+fn on_paths(dir: &Path, args: &[&str], paths: &[String]) -> Result<Output> {
+    let mut child = Git::new(dir).cmd().env("GIT_LITERAL_PATHSPECS", "1")
+        .args(args).args(["--pathspec-from-file=-", "--pathspec-file-nul"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    if let Some(mut i) = child.stdin.take() { i.write_all(paths.join("\0").as_bytes())?; }
+    Ok(child.wait_with_output()?)
+}
 fn unstage(worktree: &Path, paths: &[String]) -> Result<()> {
     if paths.is_empty() { return Ok(()); }
-    let mut child = Git::new(worktree).cmd().env("GIT_LITERAL_PATHSPECS", "1")
-        .args(["reset", "-q", "--pathspec-from-file=-", "--pathspec-file-nul"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    if let Some(mut i) = child.stdin.take() { i.write_all(paths.join("\0").as_bytes())?; }
-    let out = child.wait_with_output()?;
+    let out = on_paths(worktree, &["reset", "-q"], paths)?;
     ensure!(out.status.success(), "Git could not unstage {}\n{}", paths.join(", "), said(&out));
     Ok(())
+}
+
+/// A checkout's index as it is now, to put back whole: `read-tree` would bring back what is staged and
+/// drop the marks on files kept out on purpose (skip-worktree), which the next commit then takes.
+struct KeptIndex { path: PathBuf, was: Option<(Vec<u8>, std::time::SystemTime)> }
+impl KeptIndex {
+    fn of(g: &Git) -> Result<Self> {
+        let path = PathBuf::from(g.read(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?);
+        let was = match fs::read(&path) {
+            Ok(bytes) => Some((bytes, fs::metadata(&path)?.modified()?)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("Could not note what is staged in {}", plain(&path).display())),
+        };
+        Ok(Self { path, was })
+    }
+    fn put_back(&self) -> io::Result<()> {
+        let Some((bytes, at)) = &self.was else {
+            return match fs::remove_file(&self.path) { Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e), _ => Ok(()) };
+        };
+        // Git's own way to change it: whoever makes index.lock may, and the time tells git which files to read again.
+        let lock = self.path.with_extension("lock");
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&lock)?;
+        let done = file.write_all(bytes).and_then(|()| file.set_modified(*at));
+        drop(file);
+        done.and_then(|()| fs::rename(&lock, &self.path)).inspect_err(|_| { let _ = fs::remove_file(&lock); })
+    }
 }
 
 /// True if `rel` in `worktree` is a regular text file containing raw Git conflict markers.
@@ -619,9 +651,7 @@ pub(crate) fn commit_loose(worktree: &Path, how: Bringing, message: impl FnOnce(
             .collect();
         ensure!(secrets.is_empty(), "These new files in {} look like they hold secrets, and are not committed for you: {}. Remove them, add them to .gitignore, or commit them yourself", shown.display(), secrets.join(", "));
     }
-    let tree = g.out(&["write-tree"])?;
-    ensure!(tree.status.success(), "Git could not note what is staged in {}\n{}", shown.display(), said(&tree));
-    let kept = String::from_utf8_lossy(&tree.stdout).trim().to_owned();
+    let kept = KeptIndex::of(&g)?;
     let before = staged_added(worktree)?;
     let made = (|| -> Result<Committed> {
         let added = git_out(worktree, &["add", "-A"])?;
@@ -657,8 +687,8 @@ pub(crate) fn commit_loose(worktree: &Path, how: Bringing, message: impl FnOnce(
     })();
     if let Err(error) = &made {
         if how == Bringing::Delivery || format!("{error:#}").contains("look like they hold secrets") {
-            if !g.ok(&["read-tree", &kept]) {
-                return Err(anyhow::anyhow!("{error:#}\nGit could not put back what was staged in {}. See what is staged there with  git status", shown.display()));
+            if let Err(e) = kept.put_back() {
+                return Err(anyhow::anyhow!("{error:#}\nWhat was staged in {} could not be put back ({e}). See what is staged there with  git status", shown.display()));
             }
         }
     }
@@ -742,6 +772,48 @@ fn batch_untracked_matches_branch(project: &Path, branch: &str, candidates: &[St
     results
 }
 
+/// The project folder before a merge there, to undo one that a file another program has open stopped
+/// part of the way: git then leaves the files it had already written.
+pub(crate) struct Undo { head: Option<String>, target: String, changed: Vec<String>, added: Vec<String>, there: Vec<String>, loose: Vec<String>, new_dirs: Vec<PathBuf> }
+impl Undo {
+    /// `target` is the commit or tree the merge should end with.
+    pub(crate) fn note(project: &Path, target: &str) -> Result<Self> {
+        let g = Git::new(project);
+        let list = |filter: &str| git_nul(&g, &["diff", "--name-only", "--no-renames", "-z", filter, "HEAD", target]);
+        let (changed, added) = (list("--diff-filter=a"), list("--diff-filter=A"));
+        let there = added.iter().filter(|p| project.join(p).symlink_metadata().is_ok()).cloned().collect();
+        let mut new_dirs: Vec<PathBuf> = added.iter().flat_map(|p| Path::new(p).ancestors().skip(1).filter(|d| !d.as_os_str().is_empty()).map(|d| project.join(d)).collect::<Vec<_>>())
+            .filter(|d| d.symlink_metadata().is_err()).collect();
+        new_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        new_dirs.dedup();
+        Ok(Self { head: g.ask(&["rev-parse", "HEAD"]), target: target.to_owned(), changed, added, there, loose: loose(project)?.into_iter().map(|(_, p)| p).collect(), new_dirs })
+    }
+
+    /// Put back what the merge had changed, and only that: a file is touched when it is gone or is
+    /// exactly what the merge writes. Says how the folder is now.
+    pub(crate) fn back(&self, project: &Path) -> String {
+        let g = Git::new(project);
+        if g.ask(&["rev-parse", "HEAD"]) != self.head { return "has moved on".into(); }
+        let new_here = || self.added.iter().filter(|p| !self.there.contains(p) && project.join(p).symlink_metadata().is_ok()).cloned().collect::<Vec<String>>();
+        let half = || -> Result<Vec<String>> { Ok(loose(project)?.into_iter().map(|(_, p)| p).filter(|p| self.changed.contains(p) && !self.loose.contains(p)).collect()) };
+        let ours = |paths: Vec<String>| -> Vec<String> {
+            let same = batch_untracked_matches_branch(project, &self.target, &paths);
+            paths.into_iter().zip(same).filter(|(p, same)| *same || project.join(p).symlink_metadata().is_err()).map(|(p, _)| p).collect()
+        };
+        for path in ours(new_here()) { let _ = fs::remove_file(project.join(path)); }
+        for dir in &self.new_dirs { let _ = fs::remove_dir(dir); }
+        let restore = half().map(ours).unwrap_or_default();
+        if !restore.is_empty() { let _ = on_paths(project, &["checkout", "-q", "HEAD"], &restore); }
+        match half() {
+            Ok(mut left) => {
+                left.extend(new_here());
+                if left.is_empty() { "is as it was".into() } else { format!("is not all as it was: git had begun, and left these changed: {}", left.join(", ")) }
+            }
+            Err(_) => "may not be as it was: see  git status  there".into(),
+        }
+    }
+}
+
 pub(crate) fn forward(project: &Path, onto: &str, branch: &str, how: Bringing) -> Result<(String, usize)> {
     let (lbl, nothing) = match how { Bringing::Finish => ("project folder", "the project folder was not touched"), Bringing::Delivery => ("main folder", "nothing was delivered") };
     let g = Git::new(project);
@@ -762,6 +834,7 @@ pub(crate) fn forward(project: &Path, onto: &str, branch: &str, how: Bringing) -
     }
     ensure!(overlap.is_empty(), "The {lbl} has uncommitted changes to files this task changed, so {nothing}: {}", overlap.join(", "));
     let before = g.ask(&["rev-parse", "HEAD"]).context("The project folder has no commit")?;
+    let undo = Undo::note(project, branch)?;
     let (mut backup_dir, mut moved) = (None::<PathBuf>, Vec::<(PathBuf, PathBuf)>::new());
     let restore = |mv: &[(PathBuf, PathBuf)], bd: Option<&PathBuf>| { for (o, s) in mv.iter().rev() { let _ = fs::rename(s, o); } if let Some(d) = bd { let _ = fs::remove_dir_all(d); } };
     if !matching.is_empty() {
@@ -779,7 +852,8 @@ pub(crate) fn forward(project: &Path, onto: &str, branch: &str, how: Bringing) -
     let res = if verbose_on() { git_out(project, &["merge", "--ff-only", "--no-overwrite-ignore", branch])? } else { git_out(project, &["merge", "--ff-only", "--no-overwrite-ignore", "-q", branch])? };
     if !res.status.success() {
         restore(&moved, backup_dir.as_ref());
-        bail!("Git {} move {onto} up to {branch} in the {lbl}, {}\n{}", match how { Bringing::Finish => "could not", Bringing::Delivery => "would not" }, match how { Bringing::Finish => "which is as it was", Bringing::Delivery => "so nothing was delivered" }, said(&res));
+        let now = undo.back(project);
+        bail!("Git {} move {onto} up to {branch} in the {lbl}, {}which {now}\n{}", match how { Bringing::Finish => "could not", Bringing::Delivery => "would not" }, match how { Bringing::Finish => "", Bringing::Delivery => "so nothing was delivered, and " }, said(&res));
     }
     if let Some(d) = &backup_dir { let _ = fs::remove_dir_all(d); }
     Ok((g.ask(&["rev-parse", "--short", "HEAD"]).unwrap_or_default(), git_nul(&g, &["diff", "--name-only", "--no-renames", "-z", &before, "HEAD"]).len()))
@@ -923,6 +997,14 @@ fn remove_worktree_resilient(project: &Path, id: u32, branch: &str, onto: &str, 
     Ok(())
 }
 
+/// Did these very checks pass on the commit the branch is at now?
+fn passed_on_tip(db: &Board, id: u32, project: &Path, branch: &str, checks: &[String]) -> Result<bool> {
+    let Some(last) = db.fact(id, "checks.results")?.and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return Ok(false) };
+    let (rev, tip) = (last["rev"].as_str().unwrap_or_default(), ask(project, &["rev-parse", &format!("refs/heads/{branch}")]).unwrap_or_default());
+    let ran: Vec<&str> = last["ran"].as_array().into_iter().flatten().filter_map(|r| r["command"].as_str()).collect();
+    Ok(last["passed"] == true && last["uncommitted"] == false && !rev.is_empty() && tip.starts_with(rev) && ran == checks)
+}
+
 fn steps(db: &mut Board, id: u32, o: &Options, stage: &mut &'static str, done: &mut Vec<String>) -> Result<(String, Option<crate::vault::VaultDestination>)> {
     if o.stop_running { vlog(&format!("stage: stopping running session for #{id}")); stop_if_running(db, id, stage, done)?; }
     let (branch, task, project) = (settled(db, id)?, db.task(id)?, db.project.clone());
@@ -947,6 +1029,10 @@ fn steps(db: &mut Board, id: u32, o: &Options, stage: &mut &'static str, done: &
         has_folder = false;
         done.push("cleared the folder an earlier Finish left behind".into());
     }
+    let checks = if !has_folder && already_in_onto && !checks.is_empty() && passed_on_tip(db, id, &project, &branch, &checks)? {
+        done.push("the checks had passed on this commit already".into());
+        Vec::new()
+    } else { checks };
     ensure!(has_folder || checks.is_empty(), "Task #{id} has checks and no folder to run them in. Start it once more, or finish it with --skip-checks");
     let worktree_opt = if has_folder {
         let wt = attached(&project, id, &branch)?;
@@ -1020,11 +1106,7 @@ fn steps(db: &mut Board, id: u32, o: &Options, stage: &mut &'static str, done: &
             }
         } else {
             *stage = "bringing the work into the project";
-            let landed = merge_in_project(&project, &branch)?;
-            if !landed.status.success() {
-                if midway(&project) { let _ = g_proj.out(&["merge", "--abort"]); }
-                bail!("Git could not merge {branch} into {onto}. The project folder is as it was\n{}", said(&landed));
-            }
+            merge_in_project(&project, &branch, &onto)?;
             head = g_proj.ask(&["rev-parse", "--short", "HEAD"]).unwrap_or_default();
             record_land(db, &head, done)?;
             if let Some(p) = &pctx {
@@ -1943,5 +2025,141 @@ mod opt_tests {
             }
             assert!(!midway(&project));
         }
+    }
+
+    #[test]
+    fn a_failed_commit_keeps_the_marks_on_files_kept_out_on_purpose() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        commit(&project, "config.txt", "shared\n");
+        let (_, wt) = ended_task(&project, &mut db, "Kept out");
+        git_ok(&wt, &["update-index", "--skip-worktree", "config.txt"]);
+        save(&wt, "config.txt", "mine only\n");
+        save(&wt, "work.txt", "work\n");
+        let hooks = tmp.path().join("hooks");
+        save(&hooks, "pre-commit", "#!/bin/sh\nexit 1\n");
+        #[cfg(unix)]
+        fs::set_permissions(hooks.join("pre-commit"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        git_ok(&project, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+        let before = git_ok(&wt, &["ls-files", "-v"]);
+
+        assert!(commit_loose(&wt, Bringing::Delivery, |_| "Deliver".into()).is_err(), "the hook should have refused");
+        assert_eq!(git_ok(&wt, &["ls-files", "-v"]), before);
+        fs::remove_file(hooks.join("pre-commit")).unwrap();
+        let again = commit_loose(&wt, Bringing::Delivery, |_| "Deliver".into()).unwrap();
+        assert_eq!(again.files, ["work.txt"]);
+        assert_eq!(git_ok(&wt, &["show", "HEAD:config.txt"]), "shared");
+    }
+
+    // A program that has a file open stops git part of the way through moving the project's files.
+    #[cfg(windows)]
+    #[test]
+    fn a_merge_an_open_file_stopped_leaves_the_project_folder_as_it_was() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        for name in ["a.txt", "gone.txt", "z.txt"] { commit(&project, name, "before\n"); }
+        // By Finish, and by merge with the project's branch where it was and moved on.
+        for (by_finish, moved) in [(true, false), (false, false), (false, true)] {
+            for name in ["a.txt", "gone.txt", "z.txt"] { commit(&project, name, &format!("before {by_finish} {moved}\n")); }
+            let (id, wt) = ended_task(&project, &mut db, "Stopped half way");
+            for name in ["a.txt", "new/deep.txt", "z.txt"] { commit(&wt, name, &format!("after {by_finish} {moved}\n")); }
+            git_ok(&wt, &["rm", "-q", "gone.txt"]);
+            git_ok(&wt, &["commit", "-qm", "Remove"]);
+            if moved { commit(&project, "later.txt", "later\n"); }
+            save(&project, "mine.txt", "loose\n");
+            let (head, status) = (git_ok(&project, &["rev-parse", "HEAD"]), git_ok(&project, &["status", "--porcelain"]));
+            let bring = |db: &mut Board| if by_finish { finish(db, id, &Options::default()) } else { crate::session::merge_with_review(db, id, None, None) };
+
+            let open = fs::OpenOptions::new().read(true).share_mode(1).open(project.join("z.txt")).unwrap();
+            let error = bring(&mut db).expect_err("z.txt is open");
+            assert!(format!("{error:#}").contains("as it was"), "{error:#}");
+            assert_eq!(git_ok(&project, &["status", "--porcelain"]), status, "finish {by_finish}, moved {moved}");
+            assert_eq!(git_ok(&project, &["rev-parse", "HEAD"]), head);
+            assert!(!project.join("new").exists() && project.join("gone.txt").exists());
+            drop(open);
+
+            bring(&mut db).expect("with the file closed it goes through");
+            assert!(project.join("new/deep.txt").exists() && !project.join("gone.txt").exists());
+            assert_eq!(fs::read_to_string(project.join("mine.txt")).unwrap(), "loose\n");
+            fs::remove_dir_all(project.join("new")).unwrap();
+            git_ok(&project, &["commit", "-qam", "Ready for the next"]);
+        }
+    }
+
+    #[test]
+    fn finish_again_after_the_checks_passed_and_the_folder_went() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        for passed in [true, false] {
+            let (id, wt) = if passed { landed_task(&project, &mut db) } else {
+                let (id, wt) = ended_task(&project, &mut db, "Never checked");
+                commit(&wt, "unchecked.txt", "x\n");
+                git_ok(&project, &["merge", "-q", "--ff-only", &format!("entomatica/{id}")]);
+                (id, wt)
+            };
+            db.set_fact(id, "checks", r#"["exit 0"]"#).unwrap();
+            if passed {
+                assert!(check(&mut db, id).unwrap());
+                half_removed(&project, &wt);
+            } else { git_ok(&project, &["worktree", "remove", "--", &format!(".entomatica/worktrees/{id}")]); }
+            let again = finish(&mut db, id, &Options::default());
+            if passed {
+                again.expect("its checks passed on this very commit");
+                assert_eq!(db.task(id).unwrap().state, "done");
+            } else { assert!(format!("{:#}", again.unwrap_err()).contains("--skip-checks")); }
+        }
+    }
+
+    #[test]
+    fn a_child_a_check_leaves_running_does_not_hold_finish() {
+        let (_lock, dir) = (crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()), tempfile::tempdir().unwrap());
+        let leaves = if cfg!(windows) { "Start-Process -NoNewWindow ping.exe -ArgumentList '-n','40','127.0.0.1'" } else { "sleep 40 &" };
+        let started = Instant::now();
+        assert_eq!(run_one(leaves, dir.path(), Some(35)).unwrap().0, Some(0));
+        assert!(started.elapsed() < Duration::from_secs(25), "{:?}", started.elapsed());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_check_that_times_out_takes_its_children_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        run_one("sleep 60 & echo $! > child; wait", dir.path(), Some(1)).expect_err("it should time out");
+        let child: u32 = fs::read_to_string(dir.path().join("child")).unwrap().trim().parse().unwrap();
+        let state = || fs::read_to_string(format!("/proc/{child}/stat")).ok().and_then(|t| t[t.rfind(')')? + 1..].split_whitespace().next().map(str::to_owned));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state().is_some_and(|s| s != "Z") {
+            assert!(Instant::now() < deadline, "the check's child is still running");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    // Linux gives only the first 15 letters of a program's name.
+    #[test]
+    fn helpers_are_left_alone_when_linux_cuts_their_names() {
+        for name in ["entomatica-claude", "entomatica-codex", "entomatica-grok", "entomatical-claude", "entomatical-codex"] {
+            assert!(is_excluded_helper_name(name) && is_excluded_helper_name(&name[..15]), "{name}");
+        }
+        for name in ["entomatica-cla", "entomatica-clean", "node", "sleep"] { assert!(!is_excluded_helper_name(name), "{name}"); }
+    }
+
+    #[test]
+    fn a_delivery_waits_for_finish_on_the_same_board() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let (id, wt) = ended_task(&project, &mut db, "Delivered meanwhile");
+        save(&wt, "work.txt", "work\n");
+        let _short = EnvGuard::set("ENTOMATICA_FINISH_LOCK_MS", OsStr::new("200"));
+        let held = acquire_finish_lock(db.state_dir()).unwrap();
+        let error = crate::deliver::deliver(&mut db, id, crate::board::Asked::Now).unwrap_err();
+        assert!(format!("{error:#}").contains("Another Finish"), "{error:#}");
+        assert_eq!(git_ok(&wt, &["status", "--porcelain"]), "?? work.txt");
+        drop(held);
+        crate::deliver::deliver(&mut db, id, crate::board::Asked::Now).unwrap();
+        assert!(project.join("work.txt").exists());
     }
 }
