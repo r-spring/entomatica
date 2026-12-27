@@ -1,6 +1,8 @@
 /*
  * Long Horizon (experimental) MetaLord-style workspace toggle pill and solid status/algorithm inspector.
  */
+/* The top bar and the inspector stand outside the board's own frame, which is where --card is set. */
+:is(.lh-pill, .lh-inspector) { --card: var(--card-ed); }
 .lh-pill {
   display: inline-flex; align-items: stretch; border: 1px solid var(--hair2); border-radius: 6px; background: var(--card); overflow: hidden; font-size: 12px; line-height: 1;
   &.on { border-color: color-mix(in srgb, var(--meter-ok, #3fb950) 55%, var(--hair2)); }
@@ -13,7 +15,7 @@
   &.alert { background: color-mix(in srgb, var(--meter-warn, #d29922) 28%, var(--card)); } }
 
 dialog.lh-inspector {
-  width: min(760px, 94vw); max-height: 86vh; background: var(--bg, var(--card)); color: var(--fg); border: 1px solid var(--hair2); border-radius: 8px;
+  width: min(760px, 94vw); max-height: 86vh; background: var(--raise); color: var(--fg); border: 1px solid var(--hair2); border-radius: 8px;
   padding: 14px 16px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); overflow: auto; font-variant-numeric: tabular-nums; contain: layout style paint;
   &::backdrop { background: rgba(0, 0, 0, 0.52); }
 }

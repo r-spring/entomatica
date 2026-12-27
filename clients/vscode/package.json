@@ -305,6 +305,14 @@
     "menus": {
       "commandPalette": [
         {
+          "command": "entomatica.review.saveNote",
+          "when": "false"
+        },
+        {
+          "command": "entomatica.review.removeNote",
+          "when": "false"
+        },
+        {
           "command": "entomatica.search",
           "when": "entomatica.newer"
         },
@@ -368,6 +376,13 @@
           "command": "entomatica.review.removeNote",
           "when": "commentController == entomatica.review && comment == entomatica.reviewNote"
         }
+      ],
+      "comments/commentThread/context": [
+        {
+          "command": "entomatica.review.saveNote",
+          "group": "inline",
+          "when": "commentController == entomatica.review && commentThreadIsEmpty"
+        }
       ]
     },
     "configuration": {
@@ -378,7 +393,7 @@
           "default": "",
           "scope": "machine",
           "restricted": true,
-          "markdownDescription": "Where the `entomatica` command is. Leave empty to use the bundled command inside this extension, then your PATH and `~/.cargo/bin`."
+          "markdownDescription": "Where the `entomatica` command is. Leave empty to use the bundled command inside this extension, then your PATH and `~/.cargo/bin`. On Windows it has to be the program itself, not a `.cmd` or `.bat` file."
         },
         "entomatica.programs": {
           "type": "array",

@@ -427,3 +427,52 @@ test('Run plan waits until every step has an agent, and says which have none', (
   run.dispatch('click');
   assert.deepEqual(sent[0].steps, { a: { provider: 'claude' } });
 });
+
+test('a circle names only its own steps, a resource may have any name, and delegation may be given in part', () => {
+  const step = (id, after = [], resources = []) => ({ id, title: id, after, resources });
+  const circle = planSetup.detectCyclesAndOrder([step('a', ['b']), step('b', ['a']), step('c', ['b'])]);
+  assert.deepEqual([circle.ok, circle.cycleSet], [false, ['a', 'b']]);
+  const shared = planSetup.detectCyclesAndOrder([step('a', [], ['constructor']), step('b', [], ['constructor'])]);
+  assert.deepEqual(shared.waves, [['a'], ['b']], 'one at a time, as one of it is all there is');
+  const over = planSetup.detectCyclesAndOrder([step('a', [], ['gpu', 'gpu'])], {}, { gpu: 1 });
+  assert.equal(over.ok, false);
+
+  const plan = { v: 1, name: 'P', provider: 'claude', steps: [{ id: 'a', title: 'A', may_open: true, delegation: { depth: 2 } }] };
+  assert.deepEqual(planSetup.validateDraft(plan, planSetup.createDraft(plan)).errors, []);
+  const setup = planSetup.createPlanSetup({ doc: createMockDocument() });
+  setup.open(plan);
+  setup.selectTab('steps');
+  assert.equal(setup.element.find((n) => n.tagName === 'SPAN' && n.textContent === 'May open tasks').title, '4 open at once, 100 in all, 2 levels deep, 4 running at once');
+});
+
+test('Undo puts back only the order, a preset stays picked, and an answer for another plan is passed over', () => {
+  const sent = [], setup = planSetup.createPlanSetup({ doc: createMockDocument(), send: (msg) => sent.push(msg) });
+  setup.open(sampleV2Plan);
+  const button = (text) => setup.element.find((n) => n.tagName === 'BUTTON' && n.textContent === text && !n.disabled);
+  const labelled = (name) => setup.element.find((n) => n.getAttribute('aria-label') === name);
+  setup.selectTab('dependencies');
+  button('Down').dispatch('click');
+  assert.deepEqual(setup.getDraft().order, ['coord', 'prep', 'verify']);
+  setup.selectTab('variables');
+  labelled('target').value = 'board';
+  labelled('target').dispatch('input');
+  setup.selectTab('dependencies');
+  button('Undo').dispatch('click');
+  assert.deepEqual(setup.getDraft().order, ['prep', 'coord', 'verify']);
+  assert.equal(setup.getDraft().inputs.target, 'board');
+
+  setup.setPresets([{ id: 'one', name: 'One', settings: {} }, { id: 'two', name: 'Two', settings: { defaults: { effort: 'high' } } }]);
+  setup.selectTab('presets');
+  labelled('Saved preset').value = 'two';
+  button('Apply preset').dispatch('click');
+  assert.equal(setup.getDraft().defaults.effort, 'high');
+  button('Delete preset').dispatch('click');
+  assert.deepEqual(sent.pop(), { type: 'planPresetDelete', id: 'two', name: 'Two' });
+
+  setup.setPreview(null, 'not this plan', 'shared/other.plan.json');
+  assert.equal(setup.element.find((n) => n.textContent === 'not this plan'), null);
+  button('Run plan').dispatch('click');
+  setup.setResult({ ok: false, cancelled: true, file: sampleV2Plan.rel });
+  assert.equal(button('Run plan').disabled, false);
+  assert.equal(setup.element.find((n) => n.textContent === 'Could not run plan.'), null, 'No is not a failure');
+});

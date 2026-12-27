@@ -27,7 +27,7 @@ const BoardSpeechSetup = (() => {
     const now = setups.find((s) => s.id === picked), best = setups.find((s) => s.recommended);
     const every = all || !best || picked !== best.id, shown = every ? setups : [best];
     const go = picked === "own" ? button("Check and use it", () => ask("own", { ...ownNow(), folder: folderBox.value }), "", "b-pri")
-      : button(now?.download ? "Download and install" : "Use it", () => ask("install", { setup: picked, folder: folderBox.value }), "", "b-pri");
+      : button(now?.download ? "Download and install" : "Use it", () => ask("install", { setup: picked, folder: now?.download ? folderBox.value : view.folder }), "", "b-pri");
     return [
       why ? p(why, "ss-error") : null, view.error ? el("p", { cls: "ss-error", text: view.error, attr: { role: "alert" } }) : null,
       p("Talk instead of typing. It runs on this computer, and Entomatica never sends your voice anywhere."),
@@ -56,7 +56,7 @@ const BoardSpeechSetup = (() => {
           : p(timed ? `${view.engine} works. Ten seconds of speech takes about ${sec(view.writing)} to write.` : `${view.engine} works. The check took ${sec(view.took)}.`),
         loading > 5000 ? p(`${timed ? `Its model takes ${sec(loading)} to load. That` : "Any loading"} happens while you speak, so only a sentence shorter than that waits for the rest of it.`, "muted") : null,
         field("Try it", tryBox), p("The same button is beside every prompt box. In a terminal, press F8.", "muted"),
-        el("div", { cls: "row ss-acts" }, dictateButton("setup", "b-sec"), button("Done", () => dlg.close(), "", "b-pri"), button("Choose another", () => ask("look"), "", "b-ghost")),
+        el("div", { cls: "row ss-acts" }, dictateButton("setup", "b-sec"), button("Done", () => dlg.close(), "", "b-pri"), button("Choose another", () => { dropDictation("setup"); ask("look"); }, "", "b-ghost")),
       ];
     },
   };

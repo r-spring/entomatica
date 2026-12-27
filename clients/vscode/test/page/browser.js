@@ -55,7 +55,8 @@ function pageTest(name, query, run, { width = 1200, height = 800 } = {}) {
       page.on('pageerror', (error) => errors.push(String(error.stack || error)));
       await page.goto('http://127.0.0.1:' + server.address().port + '/test/harness.html?' + query);
       // By a timer, not by frames: a busy computer may draw none for a while.
-      await page.waitForFunction(() => window.harnessSent?.some((m) => m.type === 'ready') && document.body.innerText.trim(), null, { polling: 100 });
+      // Ready is asked for before anything has come: the page is there once it has its state, and a board its look too.
+      await page.waitForFunction(() => window.harnessSent?.some((m) => m.type === 'ready') && state.mode !== 'loading' && (state.mode !== 'board' || lookArrived) && document.body.innerText.trim(), null, { polling: 100 });
       const sent = (type) => page.evaluate((wanted) => window.harnessSent.filter((m) => !wanted || m.type === wanted), type || '');
       await run(page, { sent, errors });
       assert.deepEqual(errors, [], 'the page threw');

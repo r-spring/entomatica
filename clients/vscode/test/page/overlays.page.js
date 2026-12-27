@@ -51,7 +51,7 @@ pageTest('a card is drawn again when what it shows beside its task changes', 'co
     const t = state.tasks[0], differs = (sig, change) => { const was = sig(t); change(); return sig(t) !== was; };
     state.occupied = state.limit;
     return {
-      panel: differs(openCardSig, () => { state.codexPanel = 'changed'; }), terminal: differs(openCardSig, () => { state.cardTerminal = { enabled: false }; }),
+      panel: differs(openCardSig, () => { state.codexPanel = 'changed'; }), terminal: differs(openCardSig, () => { state.cardTerminal = { enabled: true }; }),
       slots: differs(summarySig, () => { state.limit -= 1; }), closing: differs(summarySig, () => { renderClosingSet.add(t.id); }),
     };
   });

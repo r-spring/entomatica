@@ -163,7 +163,9 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
 
   const json = async (args) => JSON.parse(await cli(args));
   const validateInput = (v) => (String(v).trim().length > NOTE_CAP ? `A note is at most ${NOTE_CAP} characters.` : undefined);
-  const withBusy = async (review, fn) => { if (review.busy) throw new Error(MSG_BUSY); review.busy = true; try { return await fn(); } finally { review.busy = false; } };
+  // A task's review can be open at two commits. Its notes are the same ones, so one tab waits for the other and shows its changes.
+  const sameTask = (review) => [...reviews.values()].filter((r) => r.id === review.id);
+  const withBusy = async (review, fn) => { if (review.busy || sameTask(review).some((r) => r.busy)) throw new Error(MSG_BUSY); review.busy = true; try { return await fn(); } finally { review.busy = false; } };
 
   function showNotes(of, notes) {
     const review = reviewFor(of.uri);
@@ -183,7 +185,7 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
   }
 
   const applyNotes = (review, state) => {
-    showNotes(review, state.notes);
+    for (const r of sameTask(review)) showNotes(r, state.notes);
     void vscode.window.setStatusBarMessage?.(`Entomatica \u00b7 ${(state.notes || []).length} review notes`, 4500);
     return state;
   };
@@ -243,7 +245,7 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
     const problem = validateInput(body);
     if (problem) throw new Error(problem);
     let anchor;
-    try { anchor = locate(review.rows, reply.thread.range.start.line, reply.thread.range.end.line); }
+    try { anchor = locate(review.rows, reply.thread.range?.start.line ?? -1, reply.thread.range?.end.line ?? -1); }
     catch (err) { reply.thread.dispose(); throw err; }
     let state;
     try { state = await save(review, anchor, body); }
@@ -274,7 +276,7 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
       if (action === 'Copy notes') { await vscode.env.clipboard.writeText(text); return 'copied'; }
       if (action !== 'Send to task') return undefined;
       await cli(['review', 'notes', review.id, '--send']);
-      showNotes(review, []);
+      for (const r of sameTask(review)) showNotes(r, []);
       void vscode.window.showInformationMessage(`Entomatica: sent review notes to \u201c${review.title}\u201d.`);
       return 'sent';
     });

@@ -42,6 +42,7 @@ const THEIRS: &str = "entomatical-codex";
 const HOST_MARK: &str = "extension-request:";
 const UNLISTED_CAP: usize = 64;
 const LOOKUPS_CAP: usize = 16;
+const OPEN_CAP: usize = 256;
 const ASKED_CAP: usize = 512;
 const MAX_OWNER_THREADS: usize = 32;
 const AUTH_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -667,8 +668,19 @@ fn serving(args: &[OsString]) -> bool {
 
 struct Unlisted { thread: String, lookups: Vec<Vec<u8>> }
 #[derive(Default)]
-struct CodexState { core: RelayCore, unlisted: VecDeque<Unlisted> }
+struct CodexState { core: RelayCore, unlisted: VecDeque<Unlisted>, open: Vec<String> }
 impl CodexState {
+    /// The threads the extension has open, for an owner that comes later: it names a thread as its tab opens, not again.
+    fn note_open(&mut self, method: &str, thread: &str) {
+        match method {
+            "thread/resume" if !self.open.iter().any(|t| t == thread) => {
+                if self.open.len() >= OPEN_CAP { self.open.remove(0); }
+                self.open.push(thread.to_owned());
+            }
+            "thread/unsubscribe" | "thread/stop" | "thread/archive" | "thread/delete" => self.open.retain(|t| t != thread),
+            _ => {}
+        }
+    }
     fn keep(&mut self, msg: &Value, line: &[u8]) -> bool {
         if msg["method"] != "thread/list" || !msg["id"].as_str().is_some_and(|s| s.starts_with(HOST_MARK)) { return false; }
         let Some(thread) = msg["params"]["includedThreadIds"].as_array().and_then(|a| match a.as_slice() { [t] => t.as_str(), _ => None }) else { return false };
@@ -693,7 +705,7 @@ impl RelayDriver for CodexDriver {
     fn window_pid(&self) -> Option<u32> { unwrap_window_pid(&[THEIRS]) }
     fn connect_client(&self, tx: SyncSender<String>) -> Option<(u64, Behind)> {
         let mut s = self.state.lock().ok()?;
-        let greeting = json!({ "relay": { "ready": s.core.ready } });
+        let greeting = json!({ "relay": { "ready": s.core.ready, "threads": s.open } });
         Some((s.core.clients.add(&greeting, tx), s.core.clients.behind.clone()))
     }
     fn disconnect_client(&self, id: u64) { if let Ok(mut s) = self.state.lock() { s.core.clients.remove(id); } }
@@ -713,7 +725,10 @@ impl RelayDriver for CodexDriver {
             let p = &m["params"];
             let thread = p["threadId"].as_str().or_else(|| p["conversationId"].as_str());
             if let (Some(method), Some(thread), true) = (m["method"].as_str(), thread, m.get("id").is_some_and(|v| !v.is_null())) {
-                if let Ok(mut s) = self.state.lock() { s.core.clients.broadcast(&json!({ "extension": { "method": method, "thread": thread } })); }
+                if let Ok(mut s) = self.state.lock() {
+                    s.note_open(method, thread);
+                    s.core.clients.broadcast(&json!({ "extension": { "method": method, "thread": thread } }));
+                }
             }
         }
         sent

@@ -557,3 +557,29 @@ fn cli_save_supports_data_file_and_rejects_multiple_sources() {
     )
     .is_err());
 }
+
+#[test]
+fn profile_changes_made_at_the_same_time_all_stay() {
+    let tmp = TempDir::new().unwrap();
+    let (home, project) = (tmp.path().join("home"), tmp.path().join("repo"));
+    fs::create_dir_all(&project).unwrap();
+    let readonly = builtin_template(TEMPLATE_STRICT_READONLY).unwrap();
+    std::thread::scope(|scope| {
+        for id in 1..=8 {
+            let (home, project) = (&home, &project);
+            scope.spawn(move || {
+                apply_to_task(home, project, id, TEMPLATE_STANDARD_DEV, None, None, sha256_hex).unwrap()
+            });
+        }
+        for provider in profiles::PROVIDERS {
+            let (home, readonly) = (&home, &readonly);
+            scope.spawn(move || {
+                record_attestation(home, readonly, provider, "", None, sha256_hex).unwrap()
+            });
+        }
+    });
+    assert_eq!(load_board_profiles(&project).unwrap().task_profiles.len(), 8);
+    for provider in profiles::PROVIDERS {
+        verify_attestation(&home, &readonly, provider, sha256_hex).unwrap();
+    }
+}

@@ -284,7 +284,7 @@ test('a click outside closes the editor only while there is nothing in it to los
   ctrl.elements.nameInput.oninput();
   assert.equal(outside(), 'closerequest', 'a name is typed');
   ctrl.requestSave();
-  assert.equal(outside(), 'closerequest', 'it is being saved');
+  assert.equal(outside(), 'none', 'it is being saved, and what comes of it is told here');
   answer('save', 'req-2', { profiles: [{ name: 'mine', scope: 'personal', profile: { name: 'mine' } }] });
   assert.equal(outside(), 'any', 'it is saved');
 });
@@ -366,4 +366,52 @@ test('a word is a secret only where the engine says so', () => {
 test('a list the command could not read is said, not shown as no profiles', () => {
   const { ctrl } = openedWith([], { errors: ['parsing Docs.json'] });
   assert.match(ctrl.elements.errorEl.textContent, /parsing Docs\.json/);
+});
+
+test('Verify is only for an agent the profile names, and the list says verified only when all of them are', () => {
+  const row = (name, providers, verified, stale = []) => savedRow(name, { providers, verified_providers: verified, stale_providers: stale });
+  const { ctrl } = openedWith([savedRow('claude-only'), row('part', ['claude', 'codex'], ['claude']), row('all', ['claude', 'codex'], ['claude', 'codex']), row('old', ['claude', 'codex'], ['claude'], ['codex'])]);
+  const all = [], walk = (n) => { all.push(n); for (const c of n.children || []) walk(c); };
+  walk(ctrl.dialog);
+  const badge = (name) => all.find((n) => /pe-tpl-btn/.test(n.className) && n.children[0].textContent === name).children[1];
+  assert.deepEqual(['claude-only', 'part', 'all', 'old'].map((name) => badge(name).textContent), ['unverified', '1 of 2 verified', 'verified', 'changed']);
+  assert.equal(ctrl.elements.verifyBtn.disabled, false);
+  all.find((n) => n.dataset?.provider === 'codex').onclick();
+  assert.equal(ctrl.elements.verifyBtn.disabled, true);
+  assert.match(ctrl.elements.strictBadge.textContent, /Nothing for codex/);
+});
+
+test('a personal profile saved behind a board override stays the personal one, and deleting says so', () => {
+  const { ctrl, sent } = openedWith([savedRow('docs', { scope: 'board' })]);
+  ctrl.selectNewProfile();
+  ctrl.elements.nameInput.value = 'docs';
+  ctrl.elements.nameInput.oninput();
+  ctrl.requestSave();
+  const state = (profiles) => ({ profiles, templates: [], scopes: { personal: true, board: true }, errors: [] });
+  ctrl.receive({ type: 'profileEditorResult', action: 'save', requestId: 'req-2', saved: { name: 'docs' }, state: state([savedRow('docs', { scope: 'board', overrides_personal: true })]) });
+  assert.equal(ctrl.getDraft().scope, 'personal');
+  assert.equal(ctrl.elements.nameInput.readOnly, true);
+  assert.equal(ctrl.elements.applyBtn.disabled, true, 'the name means the override here');
+  assert.match(ctrl.elements.statusEl.textContent, /board override "docs"/);
+  ctrl.requestDelete();
+  assert.equal(sent.at(-1).payload.scope, 'personal');
+  ctrl.receive({ type: 'profileEditorResult', action: 'delete', requestId: 'req-3', state: state([]) });
+  assert.equal(ctrl.elements.statusEl.textContent, 'Profile deleted.');
+});
+
+test('Escape while it loads leaves nothing waiting, and it opens again without the last draft', () => {
+  const { ctrl, sent } = openedWith([]);
+  ctrl.elements.nameInput.value = 'half';
+  ctrl.elements.nameInput.oninput();
+  ctrl.dialog.open = false;
+  ctrl.dialog.onclose();
+  ctrl.open();
+  assert.equal(ctrl.getDraft().name, '');
+  ctrl.dialog.open = false;
+  ctrl.dialog.onclose();
+  ctrl.open();
+  assert.equal(sent.at(-1).type, 'profileLoad');
+  ctrl.receive({ type: 'profileEditorResult', action: 'load', requestId: sent.at(-1).payload.requestId, error: 'Entomatica is off in this folder.' });
+  assert.equal(ctrl.elements.closeBtn.disabled, false);
+  assert.match(ctrl.elements.errorEl.textContent, /is off/);
 });

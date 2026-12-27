@@ -78,7 +78,7 @@
   }
 
   function effectiveCapacities(steps, baseResources) {
-    const caps = {};
+    const caps = Object.create(null);
     if (isObj(baseResources)) for (const [k, n] of Object.entries(baseResources)) if (Number.isInteger(n) && n >= 1) caps[k] = n;
     for (const s of steps) for (const r of s.resources || []) if (!(r in caps)) caps[r] = 1;
     return caps;
@@ -122,16 +122,26 @@
         if (pos >= 0) { cycle = [...trail.slice(pos).map((i) => ids[i]), ids[at]].reverse(); break; }
         trail.push(at);
       }
-      return { ok: false, cycle, cycleSet: ids.filter((_, i) => indeg[i] > 0), order: orderIdx.map((i) => ids[i]), waves: [], levels };
+      // A step that only waits for a circle is left over too, but is not in it.
+      const inCircle = (i) => {
+        const seen = new Set(), ahead = [...after[i]];
+        while (ahead.length) {
+          const at = ahead.pop();
+          if (at === i) return true;
+          if (indeg[at] > 0 && !seen.has(at)) { seen.add(at); ahead.push(...after[at]); }
+        }
+        return false;
+      };
+      return { ok: false, cycle, cycleSet: ids.filter((_, i) => indeg[i] > 0 && inCircle(i)), order: orderIdx.map((i) => ids[i]), waves: [], levels };
     }
     const caps = effectiveCapacities(list, capacities), slots = Math.max(1, Number.isInteger(maxRunning) ? maxRunning : DEFAULT_RUNNING_STEPS);
     const finished = new Array(n).fill(false), waves = [];
     for (let left = n; left > 0;) {
-      const used = {}, wave = [];
+      const used = Object.create(null), wave = [];
       let free = slots;
       for (const idx of orderIdx) {
         if (finished[idx] || !free || !after[idx].every((d) => finished[d])) continue;
-        const need = {};
+        const need = Object.create(null);
         for (const r of list[idx].resources || []) need[r] = (need[r] || 0) + 1;
         if (Object.entries(need).some(([r, c]) => (used[r] || 0) + c > (caps[r] || 1))) continue;
         for (const [r, c] of Object.entries(need)) used[r] = (used[r] || 0) + c;
@@ -247,7 +257,7 @@
       if (!isObj(s.delegation)) { errors.push(`${where} delegation must be { open, total, depth, running }.`); continue; }
       const vals = {};
       for (const [k, hi] of Object.entries(DELEGATION_MAX)) {
-        const n = s.delegation[k];
+        const n = own(s.delegation, k) ? s.delegation[k] : DEFAULT_DELEGATION[k];
         if (!Number.isInteger(n) || n < 1 || n > hi) errors.push(`${where} delegation.${k} must be an integer from 1 to ${hi}.`);
         else vals[k] = n;
       }
@@ -380,7 +390,7 @@
     const element = h('section', { cls: 'plan-setup', hidden: true, tabIndex: -1, attr: { 'aria-label': 'Run a plan setup' } });
     let currentPlan = null, draft = null, originalDraft = null, source = { file: '', hash: '' }, hostState = {};
     let previewData = null, previewError = '', runError = '', previewing = '', running = false;
-    let presetList = [], history = [], activeTab = 'variables', presetNotice = '', presetNameDraft = '';
+    let presetList = [], history = [], activeTab = 'variables', presetNotice = '', presetNameDraft = '', presetPicked = '';
     let tabBtns = {}, panels = {}, previewBox = null, summaryBox = null, says = {}, dagSlot = null;
     let defaultRow = null, stepRows = [], offered = new Map(), rendered = {}, dagRendered = false;
     const openSteps = new Set();
@@ -460,7 +470,7 @@
             ...(list ? { placeholder: 'One item per line' } : { type: 'text' }),
             value: list ? (Array.isArray(kept[k]) ? kept[k].join('\n') : '') : str(kept[k]),
             attr: { 'aria-label': k, 'data-value': k },
-            on: { input: () => updateField(() => { kept[k] = list ? box.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : box.value; }, false) },
+            on: { input: () => updateField(() => { (v2 ? draft.inputs : draft.vars)[k] = list ? box.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : box.value; }, false) },
           });
           return fld(k + (v2 && def?.required ? ' (needed)' : ''), box);
         })));
@@ -471,7 +481,7 @@
     function fillStepsTab() {
       offered = new Map(); stepRows = [];
       panels.steps.replaceChildren(h('section', { cls: 'plan-setup-section' }, h('ol', { cls: 'plan-setup-step-list' }, orderedSteps(currentPlan, draft).map((s) => {
-        const d = s.delegation || DEFAULT_DELEGATION, row = settingsRow(s);
+        const d = { ...DEFAULT_DELEGATION, ...s.delegation }, row = settingsRow(s);
         stepRows.push(row);
         const settings = h('details', { open: openSteps.has(s.id), on: { toggle: () => { openSteps[settings.open ? 'add' : 'delete'](s.id); } } }, row.summary, row.grid);
         return h('li', { cls: 'plan-setup-step-card', data: { step: s.id } },
@@ -497,7 +507,7 @@
       dagSlot = h('div');
       panels.dependencies.replaceChildren(h('section', { cls: 'plan-setup-section' }, dagSlot,
         h('div', { cls: 'plan-setup-actions' },
-          btn('Undo', () => { if (history.length) { draft = history.pop(); forgetPreview(); rebuildAfterDraft(['variables', 'steps', 'dependencies', 'presets']); } }, { disabled: !history.length }),
+          btn('Undo', () => { if (history.length) { Object.assign(draft, history.pop()); forgetPreview(); rebuildAfterDraft(['steps', 'dependencies']); } }, { disabled: !history.length }),
           btn('As the plan says', () => mutateDraft(() => { history = []; draft.order = [...originalDraft.order]; draft.dependencies = clone(originalDraft.dependencies); }, false, ['steps', 'dependencies']), { disabled: !history.length })),
         h('ol', { cls: 'plan-setup-step-list' }, steps.map((s, idx) => {
           const deps = draft.dependencies[s.id] || [], avail = allIds.filter((id) => id !== s.id && !deps.includes(id));
@@ -516,7 +526,8 @@
       if (includeDag) renderDagIntoSlot();
     }
     function fillPresetsTab() {
-      const sel = h('select', { disabled: !presetList.length, attr: { 'aria-label': 'Saved preset' } }, presetList.length ? presetList.map((p) => h('option', { value: p.id, text: p.name })) : [h('option', { value: '', text: 'No saved presets' })]);
+      const sel = h('select', { disabled: !presetList.length, attr: { 'aria-label': 'Saved preset' }, on: { change: () => { presetPicked = sel.value; } } }, presetList.length ? presetList.map((p) => h('option', { value: p.id, text: p.name })) : [h('option', { value: '', text: 'No saved presets' })]);
+      if (presetList.length) sel.value = presetPicked = presetList.some((p) => p.id === presetPicked) ? presetPicked : presetList[0].id;
       const nameInp = h('input', { type: 'text', maxLength: 100, value: presetNameDraft, placeholder: 'Name your preset', attr: { 'aria-label': 'Preset name' }, on: { input: () => { presetNameDraft = nameInp.value; } } });
       const notice = h('p', { cls: 'plan-setup-note', attr: { role: 'status' }, text: presetNotice });
       const picked = () => presetList.find((p) => p.id === sel.value);
@@ -527,10 +538,10 @@
           btn('Save preset', () => {
             const name = nameInp.value.trim();
             if (!name) { notice.textContent = presetNotice = 'Enter a preset name first.'; return; }
-            presetNameDraft = name; notice.textContent = presetNotice = '';
+            presetNameDraft = presetPicked = name; notice.textContent = presetNotice = '';
             sendMsg({ type: 'planPresetSave', name, settings: capturePreset(draft) });
           }),
-          btn('Apply preset', () => { const c = picked(); if (c) { presetNotice = `Applied preset "${c.name}".`; mutateDraft(() => { draft = applyPreset(draft, c.settings); }, true, ['variables', 'steps', 'dependencies', 'presets']); } }, { disabled: !presetList.length }),
+          btn('Apply preset', () => { const c = picked(); if (c) { presetPicked = c.id; presetNotice = `Applied preset "${c.name}".`; mutateDraft(() => { draft = applyPreset(draft, c.settings); }, false, ['variables', 'steps', 'presets']); } }, { disabled: !presetList.length }),
           btn('Delete preset', () => { const c = picked(); if (c) sendMsg({ type: 'planPresetDelete', id: c.id, name: c.name }); }, { disabled: !presetList.length }))));
       rendered.presets = true;
     }
@@ -543,8 +554,9 @@
       else if (activeTab === 'presets' && !rendered.presets) fillPresetsTab();
       renderPreview(); renderSummary();
     }
+    // Undo is beside the order of the steps, so that is all it puts back.
     function mutateDraft(fn, recordHistory, dirtyTabs = ['steps', 'dependencies', 'presets']) {
-      if (recordHistory) history.push(clone(draft));
+      if (recordHistory) history.push(clone({ order: draft.order, dependencies: draft.dependencies }));
       fn();
       element.closest?.('dialog')?.setAttribute('closedby', 'closerequest');
       forgetPreview();
@@ -612,7 +624,7 @@
       const check = validateDraft(currentPlan, draft), unread = (previewData?.inputs || []).some((f) => f.problem), ready = check.ok && !check.noAgent.length;
       const { status, wrong, previewBtn, runBtn } = says;
       status.className = `plan-setup-status ${check.ok && !runError ? (ready ? 'is-ready' : '') : 'is-error'}`;
-      status.textContent = running ? 'Adding its tasks…' : !check.ok ? `${plural(check.errors.length, 'thing')} to put right first` : runError ? 'Could not run plan.' : !ready ? noAgentText(currentPlan, check.noAgent) : 'Ready. Its tasks go to Queued. Nothing is started.';
+      status.textContent = running ? 'Adding its tasks…' : !check.ok ? `${plural(check.errors.length, 'thing')} to put right first` : runError ? 'Could not run plan.' : !ready ? noAgentText(currentPlan, check.noAgent) : unread ? 'A file it needs cannot be read, so it cannot run.' : 'Ready. Its tasks go to Queued. Nothing is started.';
       wrong.replaceChildren(
         ...(check.ok ? [] : [h('ul', { cls: 'plan-setup-error-list', attr: { role: 'alert' } }, check.errors.map((m) => h('li', { text: m })))]),
         ...(runError ? [h('p', { cls: 'plan-setup-error', attr: { role: 'alert' }, text: runError })] : []),
@@ -626,7 +638,7 @@
       currentPlan = clone(plan); draft = createDraft(currentPlan); originalDraft = clone(draft);
       source = { file: from?.file || draft.rel, hash: from?.hash || '' };
       hostState = isObj(state) ? state : {}; previewData = null; previewError = ''; runError = ''; previewing = ''; running = false;
-      history = []; openSteps.clear(); presetNotice = ''; presetNameDraft = ''; activeTab = 'variables';
+      history = []; openSteps.clear(); presetNotice = ''; presetNameDraft = ''; presetPicked = ''; activeTab = 'variables';
       element.hidden = false; tabBtns = {}; panels = {}; defaultRow = null; stepRows = []; rendered = {}; dagRendered = false; dagSlot = null;
       const header = h('header', { cls: 'plan-setup-header' },
         h('h2', { text: draft.name || draft.rel || 'Untitled plan' }),
@@ -648,7 +660,8 @@
       fillVariablesTab();
       renderPreview(); renderSummary();
     }
-    function setPreview(preview, error) {
+    function setPreview(preview, error, file) {
+      if (file && file !== source.file) return;
       const stale = previewing === 'stale';
       previewing = '';
       previewData = !stale && isObj(preview) ? clone(preview) : null;
@@ -656,10 +669,10 @@
       if (currentPlan && draft) { renderPreview(); renderSummary(); if (!previewBox.hidden) previewBox.scrollIntoView?.({ block: 'center' }); }
     }
     function setResult(result) {
-      if (!currentPlan) return false;
-      if (result?.ok) { if (result.file && result.file !== source.file) return false; close(); return true; }
+      if (!currentPlan || (result?.file && result.file !== source.file)) return false;
+      if (result?.ok) { close(); return true; }
       running = false;
-      runError = typeof result?.error === 'string' && result.error.trim() ? result.error.trim() : 'Could not run plan.';
+      runError = result?.cancelled ? '' : typeof result?.error === 'string' && result.error.trim() ? result.error.trim() : 'Could not run plan.';
       renderSummary(); return false;
     }
     function setPresets(presets) {
@@ -724,7 +737,7 @@
         if (typeof liveModelMenus === 'object') liveModelMenus.add(ctrl);
         openDialog(dlg);
       },
-      setPreview: (p, e) => ctrl.setPreview(p, e),
+      setPreview: (p, e, file) => ctrl.setPreview(p, e, file),
       setPresets: (p) => ctrl.setPresets(p),
       setResult: (r) => { if (ctrl.setResult(r)) shut(); },
     });

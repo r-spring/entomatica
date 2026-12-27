@@ -13,7 +13,7 @@ const agyPanels = () => commandAtLeast("0.13.0"), codexPanels = () => commandAtL
 const agyLive = (t) => t.provider === "antigravity" && t.place === "panel" && isRunning(t) && !t.ticket;
 const codexPanelTask = (t) => t.provider === "codex" && t.place === "panel" && codexPanels();
 const codexLive = (t) => codexPanelTask(t) && isRunning(t) && !t.ticket;
-const grokPanels = () => commandAtLeast("0.15.0") && typeof state.grokPanel === "string" && !!state.grokPanel;
+const grokPanels = () => commandAtLeast("0.22.0") && typeof state.grokPanel === "string" && !!state.grokPanel;
 const grokPanelTask = (t) => t.provider === "grok" && t.place === "panel" && grokPanels();
 const grokLive = (t) => grokPanelTask(t) && isRunning(t) && !t.ticket;
 
@@ -407,7 +407,7 @@ function cardChips(t, notes = noticeChips(t)) {
     t.place !== "terminal" && asPart("card.place", chipEl(placeWords(t), "", t.place === "held" ? "The command keeps this session running when its terminal or the editor closes" : `It opens as a conversation in ${panelName(t)}`)),
     t.attempt > 1 && asPart("card.attempt", chipEl(`Attempt ${t.attempt}`)),
     t.unread && asPart("card.messages", chipEl(`${t.unread} message${t.unread === 1 ? "" : "s"}`, "warn", "Left for this task and not read by it yet")),
-    t.permission === "bypass" ? keepChip(asPart("card.bypass", chipEl(permissionName(t.provider, "bypass"), "warn", "This task was set to skip the provider’s permission prompts")))
+    t.permission === "bypass" ? keepChip(asPart("card.bypass", chipEl(permissionName(t.provider, "bypass"), "warn bypass", "This task was set to skip the provider’s permission prompts")))
       : t.permission && asPart("card.permission", chipEl(permissionName(t.provider, t.permission), "", permissionAbout(t.provider, t.permission) || "Its permission mode")),
   ].filter(Boolean);
 }
@@ -533,7 +533,7 @@ function openCarryOn(t, from = "") {
   start.title = ""; start.value = starts.some(([v]) => v === from) ? from : starts[0][0];
   const startNote = mutedP(""), syncStart = () => { startNote.textContent = starts.find(([v]) => v === start.value)?.[2] || ""; };
   start.addEventListener("change", syncStart); syncStart();
-  let suggested = null, touched = false, dlgObj = null, af = null;
+  let suggested = null, touched = false, modelPicked = false, dlgObj = null, af = null;
   const same = () => af.providerOf() === t.provider, initProvider = PROVIDER_NAMES[t.provider] ? t.provider : AGENT_PROVIDERS[0][0], initSame = initProvider === t.provider;
   const go = button("Carry on", () => { const v = af.values(), next = suggested !== null && same() && !af.inCodexPanel() && v.account === suggested; dlgObj.close(); send("carryOn", { id: t.n, attempt: t.runs, state: t.state, choice: { from: start.value, ...v, ...(next ? { next: true } : {}) } }); }, live ? "End its session and start the new conversation. You confirm first." : "Start the new conversation", "b-pri");
   const handoff = isRunning(t) && button("Ask it for a handoff first", () => { dlgObj.close(); send("writeHandoff", { id: t.n }); }, "Ask its session to write a handoff doc in docs/handoffs. It is typed in when the session waits at its prompt, or left for it to read. Open Carry on… again once it is written.", "b-sec");
@@ -543,7 +543,7 @@ function openCarryOn(t, from = "") {
     const to = m.next && typeof m.next.account === "string" && m.provider === t.provider && [...af.provider.options].some((o) => o.value === signInValue(t.provider, m.next.account)) ? m.next : null;
     if (m.unknown) room.textContent = "It stopped at a usage limit. Which account has room could not be read.";
     else if (to) { suggested = to.account; if (!touched) { af.setChoice(t.provider, to.account); af.fillAccounts(false); } room.textContent = `It stopped at a usage limit. ${to.called || choiceLabel(to.account)} has room.`; }
-    else { room.textContent = `It stopped at a usage limit, and no other ${PROVIDER_NAMES[t.provider]} account can take it now${passed.length ? ` (${passed.join("; ")})` : ""}. ${m.smaller?.why || "Another agent may."}`; if (m.smaller?.model && !touched && same()) { af.model.value = m.smaller.model; af.menu.sync(); } }
+    else { room.textContent = `It stopped at a usage limit, and no other ${PROVIDER_NAMES[t.provider]} account can take it now${passed.length ? ` (${passed.join("; ")})` : ""}. ${m.smaller?.why || "Another agent may."}`; if (m.smaller?.model && !touched && !modelPicked && same()) { af.model.value = m.smaller.model; af.menu.sync(); } }
     room.title = passed.join("\n");
   };
   ({ dlgObj, af } = mountAgentDialog("task-editor carry-on", `Carry on #${t.id}`, `Carry on ${t.title}`, [handoff, button("Cancel", () => dlgObj.close(), "Close and change nothing.", "b-sec"), go],
@@ -551,6 +551,7 @@ function openCarryOn(t, from = "") {
       keep: { provider: t.provider, account: t.account, effort: t.effort, permission: t.permission, place: t.place }, unset: { model: !t.model, effort: !t.effort, permission: !t.permission },
       providerTip: "Which agent and signed-in account go on with it.", modelTip: "Type a custom model ID.", effortTip: "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost." },
     { onProvider: () => { touched = true; const s = same() ? t : providerStart(af.providerOf()); af.agentPicked({ ...s, account: af.accountOf() }); }, onAccount: () => { touched = true; }, onClose: () => { if (carryForm?.take === take) carryForm = null; } }));
+  af.model.addEventListener("input", () => { modelPicked = true; });
   dlgObj.dlg.append(el("div", { cls: "form" }, room, field("Start from", start, startNote), el("div", { cls: "cmp-grid" }, af.fields), af.modelLine),
     mutedP([live ? "Its session is ended first. You confirm that." : !freeSlot() && `All ${state.limit} slots are in use, so it waits in Queued.`, t.schedule && "Its scheduled start is cancelled.", "Its old conversation is kept and is not copied."].filter(Boolean).join(" ")));
   carryForm = { id: t.id, take }; dlgObj.open(); start.focus(); if (limited && usageOn()) send("carryOnNext", { id: t.n });
@@ -883,7 +884,7 @@ function modelMenu(providerOf, input, effort, keepEffort = "", { keepFor = "", s
   }
   pick.addEventListener("change", () => { if (pick.value === SYNC_MODELS) { pick.value = showing; send("modelsSync", { provider: providerOf() }); return; } other = pick.value === OTHER_MODEL; if (!other) input.value = pick.value; sync(!other); input.dispatchEvent(new Event("input")); if (other) input.focus(); });
   input.addEventListener("input", () => sync());
-  return { pick, line, sync: () => sync(), agentPicked: (own = {}) => { other = false; input.value = own.model || ""; setSelect(effort, own.effort); sync(true); } };
+  return { pick, line, sync: () => sync(), fromList: () => { other = false; }, agentPicked: (own = {}) => { other = false; input.value = own.model || ""; setSelect(effort, own.effort); sync(true); } };
 }
 
 // ---- New task composer --------------------------------------------------------------------------
@@ -969,6 +970,8 @@ function dictationWords(m) {
 }
 const dictationState = (m) => { dictationNow = { state: typeof m.state === "string" ? m.state : "", target: typeof m.target === "string" ? m.target : "", elsewhere: m.elsewhere === true }; if (!dictationNow.state) dictating = null; paintDictateButtons(); };
 const dropDictation = (target) => { if (dictating?.target === target) { dictating = null; send("dictateCancel"); } };
+// Its box has gone, with a card or New task that closed: so has its Stop button, so the microphone stops.
+const dropLostDictation = () => { if (dictating && !dictationBox(dictating.target)) dropDictation(dictating.target); };
 const promptDictate = asPart("new.dictate", dictateButton("prompt", "")), settlePrompt = () => { promptBox.dispatchEvent(new Event("input")); titleBox.dispatchEvent(new Event("input")); };
 const withComposer = (fn, msg) => { if (!boardUi.compose) openComposer(); fn(); promptBox.focus(); settlePrompt(); if (msg) announce(msg); };
 const appendLines = (text) => { const now = promptBox.value.replace(/\s+$/, ""); promptBox.value = now ? `${now}\n\n${text}` : text; promptBox.setSelectionRange(promptBox.value.length, promptBox.value.length); };
@@ -992,7 +995,7 @@ const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftS
   send, isIdle: () => !promptGate.busy && !(dictating && dictating.target === "prompt"), getDraft: composerDraft, controlsCompatible: (d) => !d.provider || !!PROVIDER_NAMES[d.provider],
   applyDraft: (d) => withComposer(() => {
     const p = PROVIDER_NAMES[d.provider] ? d.provider : "";
-    titleBox.value = d.title; promptBox.value = d.prompt; modelBox.value = d.model;
+    titleBox.value = d.title; promptBox.value = d.prompt; modelBox.value = d.model; modelPicker.fromList();
     setSelect(effortBox, d.effort); setSelect(permissionBox, d.permission); draft.place = d.place; draft.account = p ? (d.account || "") : ""; placeBox.value = d.place;
     setComposerChoice(p, draft.account); lastComposerProvider = p; composerPickFree = false;
     afterBox.value = d.after; checksBox.value = d.checks; worktreeBox.checked = d.worktree;
@@ -1077,9 +1080,9 @@ const currentComposerRecipe = () => ({ provider: composerProvider(), model: mode
 function applyRecipeToComposer(r) {
   if (!r || typeof r !== "object") return; markFormOwn();
   const p = PROVIDER_NAMES[r.provider] ? r.provider : "";
-  modelBox.value = typeof r.model === "string" ? r.model : ""; setSelect(effortBox, r.effort); setSelect(permissionBox, r.permission);
+  modelBox.value = typeof r.model === "string" ? r.model : ""; modelPicker.fromList(); setSelect(effortBox, r.effort); setSelect(permissionBox, r.permission);
   ultracodeBox.checked = r.ultracode === "on"; goalBox.checked = r.goalMode === true; swarmBox.checked = r.swarmMode === true; agyOrchPicker.set(r.agyOrchestrator);
-  draft.place = typeof r.place === "string" ? r.place : ""; draft.account = p === "antigravity" ? (r.account || "") : (p && !r.account && typeof bestFreeAccount === "function" ? bestFreeAccount(p) : (r.account || ""));
+  draft.place = typeof r.place === "string" ? r.place : ""; if (draft.place) placeBox.value = draft.place; draft.account = p === "antigravity" ? (r.account || "") : (p && !r.account && typeof bestFreeAccount === "function" ? bestFreeAccount(p) : (r.account || ""));
   setComposerChoice(p, draft.account); lastComposerProvider = p; composerPickFree = false;
   composerSig = ""; composerFor = null; if (!boardUi.compose) openComposer(); syncComposer();
   if (r.place && [...placeBox.options].some((o) => o.value === r.place)) placeBox.value = r.place;
@@ -1241,7 +1244,7 @@ function restoreFailedAdd(m) {
   if (!d) return;
   const err = typeof m?.error === "string" && m.error.trim() ? m.error.trim() : "Could not add task. Your draft was restored.";
   if (promptBox.value.trim() || titleBox.value.trim()) { announce(err); return; }
-  titleBox.value = d.title; promptBox.value = d.prompt; modelBox.value = d.model; afterBox.value = d.after; checksBox.value = d.checks;
+  titleBox.value = d.title; promptBox.value = d.prompt; modelBox.value = d.model; modelPicker.fromList(); afterBox.value = d.after; checksBox.value = d.checks;
   parentId = d.parentId; filledTitle = d.filledTitle; worktreeBox.checked = d.worktree; goalBox.checked = d.goalMode; swarmBox.checked = d.swarmMode;
   ultracodeBox.checked = d.ultracode === "on"; agyOrchPicker.set(d.agyOrchestrator || null); draft.place = d.place; draft.account = d.account;
   setComposerChoice(d.provider, d.account); setSelect(effortBox, d.effort); setSelect(permissionBox, d.permission);
@@ -1270,7 +1273,7 @@ goalBox.addEventListener("change", () => {
 placeBox.addEventListener("change", () => {
   if (composerProvider() === "codex" && placeBox.value !== "panel" && goalBox.checked) goalBox.checked = false;
 });
-for (const box of [providerBox, effortBox, permissionBox, placeBox, worktreeBox, goalBox, swarmBox, ultracodeBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
+for (const box of [providerBox, effortBox, permissionBox, placeBox, worktreeBox, goalBox, swarmBox, ultracodeBox]) box.addEventListener("change", () => { syncComposer(); rememberDraft(); });
 taskForm.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !taskButton.disabled) { e.preventDefault(); submitTask(true); } });
 
 // ---- Prompt insertion, previous task, selection bar & Edit dialog -------------------------------

@@ -504,14 +504,19 @@ const BoardTheme = (() => {
   function submit(action) {
     if (!draft) return;
     showError();
+    const stopAt = (list) => {
+      const invalid = list.find((i) => !i.checkValidity()); if (!invalid) return false;
+      const find = groupsBox.querySelector("input[type=search]"); find.value = ""; find.oninput(); const g = invalid.closest("details"); if (g) g.open = true; invalid.reportValidity(); invalid.focus(); return true;
+    };
+    // First, since a value that is not valid never reached the draft, which would then look unchanged.
+    if (stopAt([...styleGrid.querySelectorAll("input"), ...[...inputs.values()].map(({ input }) => input)])) return;
     if (action === "save" && same() && !draft.id) {
       saveLook({ palette: draft.choice, parts: partsBeside(source({ palette: draft.choice }, kind())[0]) });
       status.textContent = "Theme saved."; picker.focus(); return;
     }
     const name = nameInput.value.trim() || (action === "export" ? label(draft.choice) : "");
     nameInput.required = action === "save"; nameInput.setCustomValidity(name ? "" : "Enter a theme name.");
-    const invalid = [nameInput, ...styleGrid.querySelectorAll("input"), ...[...inputs.values()].map(({ input }) => input)].find((i) => !i.checkValidity());
-    if (invalid) { const find = groupsBox.querySelector("input[type=search]"); find.value = ""; find.oninput(); const g = invalid.closest("details"); if (g) g.open = true; invalid.reportValidity(); invalid.focus(); return; }
+    if (stopAt([nameInput])) return;
     let theme;
     try { theme = validate({ version: VERSION, name, properties: draft.properties }); } catch (e) { fail(e.message, action === "export" ? exportBtn : saveBtn); return; }
     if (action === "export") { send("exportTheme", { name: theme.name, text: `${JSON.stringify(theme, null, 2)}\n` }); return; }

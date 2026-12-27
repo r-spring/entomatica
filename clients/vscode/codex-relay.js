@@ -12,6 +12,9 @@ const { parseVersion, atLeast, isFile, readJson, writeJsonAtomic, writeJsonAtomi
 const WINDOWS = process.platform === 'win32';
 const EXE = WINDOWS ? '.exe' : '';
 const relayIn = (home, win = WINDOWS) => path.join(home, 'entomatica-codex' + (win ? '.exe' : ''));
+// The name a running copy is moved aside under: its own for each move, as several windows may do it at once.
+const asideOf = (home, name) => path.join(home, `${name}-${Date.now()}-${crypto.randomInt(1e9)}-in-use${EXE}`);
+const staleOf = (name) => new RegExp(`^${name}-\\d+(-\\d+)?-in-use(\\.exe)?$`);
 const wrapperIn = (home, win = WINDOWS) => path.join(home, 'bin', 'entomatica-claude' + (win ? '.exe' : ''));
 const grokRelayIn = (home, win = WINDOWS) => path.join(home, 'bin', 'entomatica-grok' + (win ? '.exe' : ''));
 
@@ -29,16 +32,16 @@ function keepCopy(name, from, home, version) {
     fs.copyFileSync(from, fresh);
     if (!WINDOWS) fs.chmodSync(fresh, 0o755);
     try { fs.renameSync(fresh, file); } catch {
-      let aside = path.join(home, `${name}-${Date.now()}-in-use${EXE}`);
+      let aside = asideOf(home, name);
       // Gone already: another window, doing the same, has just moved it.
       try { fs.renameSync(file, aside); } catch (error) { if (error.code !== 'ENOENT') throw error; aside = ''; }
-      try { fs.renameSync(fresh, file); } catch (error) { if (aside) fs.renameSync(aside, file); throw error; }
+      try { fs.renameSync(fresh, file); } catch (error) { if (aside) try { fs.renameSync(aside, file); } catch { /* the first error says why */ } throw error; }
     }
   } finally {
-    fs.rmSync(fresh, { force: true });
+    try { fs.rmSync(fresh, { force: true }); } catch { /* pruning only */ }
   }
   writeJsonAtomic(note, { version, size: source.size, time: source.mtimeMs }, 0, { mode: 0o600, dirMode: 0o700 });
-  const stale = new RegExp(`^${name}-\\d+-in-use(\\.exe)?$`);
+  const stale = staleOf(name);
   for (const old of fs.readdirSync(home)) {
     if (stale.test(old)) try { fs.rmSync(path.join(home, old), { force: true }); } catch {}
   }
@@ -58,7 +61,7 @@ async function keepCopyAsync(name, from, home, version) {
     await fs.promises.copyFile(from, fresh);
     if (!WINDOWS) await fs.promises.chmod(fresh, 0o755);
     try { await fs.promises.rename(fresh, file); } catch {
-      let aside = path.join(home, `${name}-${Date.now()}-in-use${EXE}`);
+      let aside = asideOf(home, name);
       try { await fs.promises.rename(file, aside); } catch (error) { if (error.code !== 'ENOENT') throw error; aside = ''; }
       try { await fs.promises.rename(fresh, file); } catch (error) { if (aside) await fs.promises.rename(aside, file).catch(() => {}); throw error; }
     }
@@ -66,7 +69,7 @@ async function keepCopyAsync(name, from, home, version) {
     await fs.promises.rm(fresh, { force: true }).catch(() => {});
   }
   await writeJsonAtomicAsync(note, { version, size: source.size, time: source.mtimeMs }, 0, { mode: 0o600, dirMode: 0o700 });
-  const stale = new RegExp(`^${name}-\\d+-in-use(\\.exe)?$`);
+  const stale = staleOf(name);
   for (const old of await fs.promises.readdir(home).catch(() => [])) {
     if (stale.test(old)) await fs.promises.rm(path.join(home, old), { force: true }).catch(() => {});
   }

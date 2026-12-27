@@ -175,12 +175,13 @@ const lhPillOpen = el("button", { type: "button", cls: "lh-open", ariaLabel: "Lo
 const horizonPill = el("div", { cls: "lh-pill", hidden: true, role: "group", ariaLabel: "Long Horizon" }, lhPillSw, lhPillOpen);
 const horizonButton = horizonPill, horizonTopControl = () => horizonPill;
 
-let lhInspectorDialog = null, lhInspectorBody = null, lhInspectorMsg = null, lhInspectorAllProjects = false, lhLastInsights = null;
+let lhInspectorDialog = null, lhInspectorBody = null, lhInspectorMsg = null, lhInspectorAllProjects = false, lhLastInsights = null, lhDrawnStatus, lhBackfillNote = "";
 const lhFmtPct = (b) => (typeof b === "number" && Number.isFinite(b) ? `${(b / 100).toFixed(1)}%` : "—");
 const lhFmtBrier = (u) => (typeof u === "number" && Number.isFinite(u) ? (u / 1_000_000).toFixed(3) : "—");
 function renderHorizonInspector() {
   if (!lhInspectorBody) return;
-  const st = lhLastInsights?.status || state.horizon || {}, ins = lhLastInsights?.insights;
+  lhDrawnStatus = state.horizon;
+  const st = state.horizon || lhLastInsights?.status || {}, ins = lhLastInsights?.insights;
   const controls = Array.isArray(lhLastInsights?.controls) ? lhLastInsights.controls : [], alerts = controls.filter((c) => c?.signal && c.signal !== "nominal");
   const gaps = Array.isArray(ins?.top_evidence_gaps) ? ins.top_evidence_gaps : [], rows = Array.isArray(ins?.model_scorecard) ? ins.model_scorecard.slice(0, 8) : [];
   const sec = (t, b) => el("div", { cls: "lh-sec" }, el("h3", { text: t }), b);
@@ -214,7 +215,7 @@ function openHorizonInspector() {
     lhInspectorMsg.textContent = "Refreshing insights…"; send("longHorizonInsights", { allProjects: lhInspectorAllProjects });
   }, "Switch between this workspace and all workspaces in ~/.longhorizen/telemetry.", "b-sec");
   const backfillBtn = button("Backfill Completed Tasks", () => {
-    if (!lhBackfillGate.start("backfill", "longHorizonBackfill", {})) return;
+    if (!lhBackfillGate.start("backfill", "longHorizonBackfill", { allProjects: lhInspectorAllProjects })) return;
     backfillBtn.disabled = true; lhInspectorMsg.textContent = "Backfilling settled tasks idempotently…";
   }, "Capture already-completed tasks on this board into passive telemetry without duplicates.", "b-sec");
   const box = dialogBox("lh-inspector", "Long Horizon", [lhInspectorBody, el("div", { cls: "lh-foot" }, backfillBtn, scopeBtn,
@@ -232,7 +233,7 @@ function openHorizonInspector() {
 function takeHorizonInsights(reply) {
   if (!reply || !lhInspectorDialog) return;
   if (!reply.ok) { setText(lhInspectorMsg, reply.error || "Could not load insights."); return; }
-  lhLastInsights = reply.data; setText(lhInspectorMsg, `Updated · catalog #${reply.data?.status?.through ?? "—"}`);
+  lhLastInsights = reply.data; setText(lhInspectorMsg, lhBackfillNote || `Updated · catalog #${reply.data?.status?.through ?? "—"}`); lhBackfillNote = "";
   setText(lhInspectorDialog._toggleBtn, horizonAutoOn() ? "Pause Capture" : "Enable Capture"); renderHorizonInspector();
 }
 function takeHorizonBackfill(reply) {
@@ -240,7 +241,7 @@ function takeHorizonBackfill(reply) {
   if (!lhInspectorDialog) return;
   if (lhInspectorDialog._backfillBtn) lhInspectorDialog._backfillBtn.disabled = false;
   if (!reply?.ok) { setText(lhInspectorMsg, reply?.error || "Backfill failed."); return; }
-  const r = reply.report || {}; setText(lhInspectorMsg, `Backfilled ${r.captured ?? 0} task(s), skipped ${r.skipped ?? 0} already recorded.`);
+  const r = reply.report || {}; setText(lhInspectorMsg, lhBackfillNote = `Backfilled ${r.captured ?? 0} task(s), skipped ${r.skipped ?? 0} already recorded.`);
 }
 function paintHorizon() {
   const on = horizonOn() && state.mode === "board", auto = on && horizonAutoOn();
@@ -251,8 +252,9 @@ function paintHorizon() {
   if (alerts > 0) setText(lhPillBadge, `!${alerts}`); else if (eps > 0) setText(lhPillBadge, String(eps));
   setText(lhInspectorDialog?._toggleBtn, auto ? "Pause Capture" : "Enable Capture");
   horizonComposer.hidden = !on || !partOn("horizon.composer"); horizonComposer.disabled = !promptBox.value.trim();
-  if (on) return;
+  if (on) { if (lhInspectorDialog && lhDrawnStatus !== state.horizon) renderHorizonInspector(); return; }
   horizonRequest = undefined; lhPreviewGate.reset(); lhBackfillGate.reset(); horizonSaves.clear();
   for (const open of document.querySelectorAll("dialog.horizon-case[open], dialog.lh-inspector[open]")) open.close();
-  if (!horizonOn()) clearHorizonAttachment();
+  // Not while the page still waits to hear whether the setting is on: the attachment is kept across a reload.
+  if (state.longHorizon === false) clearHorizonAttachment();
 }

@@ -90,6 +90,7 @@ body {
 
 /* The base input rules use editor colors. A full theme also owns native form controls. */
 body[data-board-theme]:not(.vscode-high-contrast, .vscode-high-contrast-light) {
+  --code: color-mix(in srgb, var(--fg) 8%, var(--editor)); --track: color-mix(in srgb, var(--fg) 14%, transparent);
   .vs :is(input:not([type=checkbox], [type=radio], [type=range], [type=color]), textarea, select) {
     color: var(--fg); caret-color: var(--fg); background-color: var(--input); border-color: var(--inb);
     &::placeholder { color: var(--muted); opacity: 1; }
@@ -99,8 +100,6 @@ body[data-board-theme]:not(.vscode-high-contrast, .vscode-high-contrast-light) {
     color: var(--fg); border-color: var(--hair2); background: var(--card); box-shadow: none;
     &:enabled:hover { background: var(--sec); border-color: var(--focus); }
   }
-  .theme-editor .theme-picker .b { background: var(--card); color: var(--fg); border: 1px solid var(--hair2); }
-  .theme-editor .theme-picker .b:hover { background: var(--sec); }
 }
 
 .theme-pick {

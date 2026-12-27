@@ -390,16 +390,10 @@ pub fn execute_upload_with<F: FnMut(&mut VaultRecord) -> Result<()>>(
     record.uncertain = true;
     record.attempts = record.attempts.saturating_add(1);
     record.why = Some("upload started and has not reported a result yet".to_owned());
-    before_spawn(record)?;
-
-    let run = match run_command_trusted(board, dest, VaultRunKind::Upload, mode) {
+    let run = match before_spawn(record).and_then(|()| run_command_trusted(board, dest, VaultRunKind::Upload, mode)) {
         Ok(run) => run,
-        // It never ran, so nothing was sent, and it can be tried again.
         Err(e) => {
-            record.state = VaultState::Pending;
-            record.uncertain = false;
-            record.why = Some(format!("its helper could not be started ({e:#})"));
-            before_spawn(record)?;
+            (record.state, record.uncertain, record.why) = (VaultState::Pending, false, Some(format!("{e:#}")));
             return Err(e);
         }
     };

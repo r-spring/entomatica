@@ -63,12 +63,13 @@ function render() {
   if (state.mode !== "board") {
     const notice = [state.mode, state.error, state.folder, state.entomaticalTasks || 0].join("\n");
     if (notice !== blankFor) { unmountLook(); document.body.classList.remove("ws-active"); boardRoot.dataset.look = "blank"; boardRoot.dataset.mode = currentMode(); drawBlank(); blankFor = notice; }
-    eaSyncHeader(); return;
+    eaSyncHeader(); dropLostDictation(); return;
   }
   const m = mountLook(); if (!m) return;
   const impl = LOOK_IMPLS[m.look];
   if (boardUi.sel && snapshotReady && !renderTasksById.has(boardUi.sel)) boardUi.sel = null;
   syncFiltersUi();
+  if (!boardUi.compose && !refineWith.hidden) openRefineWith(false);
   if (boardUi.compose) syncComposer();
   else if (typeof liveModelMenus !== "undefined" && liveModelMenus.size) for (const menu of liveModelMenus) menu.sync();
   syncNotice(); paintUsage(); activeVisibleCards = new Set(); detailCards = new Set();
@@ -78,7 +79,7 @@ function render() {
   if (typeof syncChatBoard === "function") syncChatBoard();
   if (typeof syncNotifications === "function") syncNotifications();
   if (typeof BoardPr === "object" && BoardPr.sync) BoardPr.sync();
-  paintScreens(); syncWatch(); syncDetail(); BoardAgents.paint();
+  paintScreens(); syncWatch(); syncDetail(); BoardAgents.paint(); dropLostDictation();
 }
 function queueRender() { if (copyOnSelect.holding()) { renderHeld = true; return; } if (hostFrame === undefined) hostFrame = requestAnimationFrame(() => { hostFrame = undefined; render(); }); }
 function flushDirectDirty() {
@@ -109,6 +110,7 @@ const HOST_ACTIONS = {
   planSetup: (v) => typeof BoardPlanSetup === "object" && BoardPlanSetup.open?.(v),
   focus: () => { const open = boardUi.sel && firstShown('.card[data-task="' + cssEsc(boardUi.sel) + '"]'); if (open) { open.tabIndex = -1; open.focus(); } else openComposer(); },
   open: (v) => { if (v != null) { syncRenderIndexes(); eaPeek({ id: String(v) }); } },
+  carryOn: (v) => { if (v?.id != null) { HOST_ACTIONS.open(v.id); openCarryOn(renderTasksById.get(String(v.id)), v.from === "finish" ? "finish" : ""); } },
 };
 // Asked for while the board was still being read: done once it is here, since the editor asks once.
 let askedEarly = null;
@@ -144,6 +146,7 @@ function clearBoardRuntime() {
   for (const c of [timelines, adapted, changesAsked, delegationSeen, delegationAsked, detailRevs, changesRevs, openPrompts, showAll, detailOpen, briefOpen, turnsAll, openTimelines, openDelegationLogs, typeof openLoose !== "undefined" ? openLoose : null, partsOpen, cardTermFellBack, typeDrafts, typeSent, signInOpen, dailySignIns]) c?.clear?.();
   if (typeof delegationRevs !== "undefined") delegationRevs.clear();
   if (typeof disposeCardTerminals === "function") disposeCardTerminals();
+  resetDaily(); lhLastInsights = null;
   BoardAgents.reset();
   if (typeof BoardPr === "object") BoardPr?.reset?.();
 }
@@ -152,12 +155,13 @@ const isBoard = () => state.mode === "board", ifBoard = (fn) => (m) => { if (isB
 const filterProv = (a) => (Array.isArray(a) ? a.filter((r) => r && PROVIDER_NAMES[r.provider] && typeof r.dir === "string") : []);
 const RENDER_MSG = {
   state(m) {
-    const prevFolder = state.folder; state = { ...state, ...(m.state || {}) };
+    const prevFolder = state.folder, prevTerm = rawHash(state.cardTerminal); state = { ...state, ...(m.state || {}) };
+    if (rawHash(state.cardTerminal) !== prevTerm) cardTermFellBack.clear();
     const switched = !!(prevFolder && state.folder && prevFolder !== state.folder);
     if (!isBoard() && state.mode !== "loading") askedEarly = null;
     if (!isBoard() || switched) {
       clearBoardRuntime(); if (switched) boardUi.sel = null;
-      state = { ...state, tasks: [], live: [], screens: {}, details: {}, changes: {}, usage: null, limits: null, usageBusy: false, daily: null, dailyError: "", delegationLogs: {}, finishLogs: {}, finishing: {}, pendingFinishes: {}, conflicts: null, chat: [] };
+      state = { ...state, tasks: [], live: [], screens: {}, details: {}, changes: {}, usage: null, limits: null, usageBusy: false, daily: null, dailyError: "", delegationLogs: {}, finishLogs: {}, finishing: {}, pendingFinishes: {}, conflicts: null, chat: [], ...(switched ? { goals: {} } : {}) };
     }
   },
   board: (m) => {
@@ -205,7 +209,7 @@ const DIRECT_MSG = {
     if (copyOnSelect.holding()) { directDirty.screens = true; return; }
     paintScreens();
   },
-  openCarryOn: (m) => openCarryOn(renderTasksById.get(String(m.id)), m.from === "finish" ? "finish" : ""), carryOnNext: (m) => takeCarryOnNext(m),
+  carryOnNext: (m) => takeCarryOnNext(m),
   do: (m) => hostAsked(m.what, m.value), workspaceSources: (m) => WorkspaceEditor.receive(m), longHorizonSaved: (m) => finishHorizonSave(m),
   horizon: (m) => { const could = grading(); state = { ...state, horizon: m.horizon && typeof m.horizon === "object" ? m.horizon : null }; paintHorizon(); if (grading() !== could) queueRender(); },
   longHorizonInsights: (m) => typeof takeHorizonInsights === "function" && takeHorizonInsights(m),
@@ -213,7 +217,7 @@ const DIRECT_MSG = {
   chat: (m) => { state = { ...state, chat: Array.isArray(m.messages) ? m.messages : [] }; if (copyOnSelect.holding()) { directDirty.chat = true; return; } if (typeof syncChatBoard === "function") syncChatBoard(); },
   chatFailed: (m) => typeof cbRestoreFailed === "function" && cbRestoreFailed(m),
   planSetupOpen: (m) => typeof BoardPlanSetup === "object" && BoardPlanSetup.open?.(m),
-  planPreviewResult: (m) => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPreview) BoardPlanSetup.setPreview(m.preview || null, m.error || null); },
+  planPreviewResult: (m) => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPreview) BoardPlanSetup.setPreview(m.preview || null, m.error || null, m.file); },
   planRunResult: (m) => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setResult) BoardPlanSetup.setResult(m); },
   planPresets: (m) => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPresets) BoardPlanSetup.setPresets(Array.isArray(m.presets) ? m.presets : []); },
 };
