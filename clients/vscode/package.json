@@ -86,6 +86,11 @@
         "category": "Entomatica"
       },
       {
+        "command": "entomatica.themeEditor",
+        "title": "Open Theme Editor",
+        "category": "Entomatica"
+      },
+      {
         "command": "entomatica.turnOn",
         "title": "Turn On in This Folder",
         "category": "Entomatica"
