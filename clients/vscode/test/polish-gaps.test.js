@@ -257,148 +257,33 @@ test('Add task starts immediately by default and light-orange Queue task queues 
   assert.equal(announced.at(-1), 'Queued Hold in queue');
 });
 
-test('Timeline (Tracks) defaults to Current sessions, filters non-Done tasks, and handles empty states', () => {
-  const tracksSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'workspaces', 'tracks.js'), 'utf8');
-  const tracksCss = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'workspaces', 'tracks.css'), 'utf8');
-  assert.doesNotThrow(() => new vm.Script(tracksSrc, { filename: 'tracks.js' }));
-  assert.match(tracksCss, /\.tr-empty\s*\{/);
-
-  let registered = null;
-  const makeNode = (tag, props = {}, ...kids) => {
-    const node = {
-      tag,
-      ...props,
-      dataset: { ...(props.data || {}) },
-      style: {},
-      attrs: {},
-      children: kids.flat(Infinity).filter((k) => k != null && k !== false),
-      append(...more) { this.children.push(...more.flat(Infinity).filter((k) => k != null && k !== false)); },
-      replaceChildren(...more) { this.children = more.flat(Infinity).filter((k) => k != null && k !== false); },
-      setAttribute(k, v) { this.attrs[k] = String(v); },
-      querySelector() { return null; },
-    };
-    return node;
-  };
-  const findAll = (node, pred, out = []) => {
-    if (!node || typeof node !== 'object') return out;
-    if (pred(node)) out.push(node);
-    for (const c of node.children || []) findAll(c, pred, out);
-    return out;
-  };
-
-  const ctx = vm.createContext({ BoardAgents: { strip: () => null },
-    Entomatica: { register(def) { registered = def; } },
-    columnOf: (t) => t.status,
-    formatHostDate: (time) => `T:${time}`,
-    Date,
-    Math,
-    Map,
-    Number,
-    String,
-    Array,
-  });
-  vm.runInContext(tracksSrc, ctx, { filename: 'tracks.js' });
-  assert.ok(registered && registered.id === 'tracks', 'tracks workspace registered');
-
-  const now = 1_700_000_000_000;
-  const tasks = [
-    { id: '1', title: 'Active run', status: 'running', provider: 'claude', createdAt: now - 300_000, updatedAt: now - 60_000, timeline: [] },
-    { id: '2', title: 'Ready review', status: 'review', provider: 'codex', createdAt: now - 400_000, updatedAt: now - 120_000, timeline: [] },
-    { id: '3', title: 'Needs answer', status: 'needs-input', provider: 'grok', createdAt: now - 500_000, updatedAt: now - 180_000, timeline: [] },
-    { id: '4', title: 'Queued up', status: 'queued', provider: 'antigravity', createdAt: now - 600_000, updatedAt: now - 240_000, timeline: [] },
-    { id: '5', title: 'Old done task', status: 'done', provider: 'claude', createdAt: now - 10_000_000, updatedAt: now - 9_000_000, timeline: [] },
+test('The timelines name each stretch of a session by what it did, wait for you, and join the whole record to the feed', () => {
+  const sent = [];
+  const ctx = vm.createContext({ send: (type, m) => sent.push([type, ...m.ids]), state: {}, formatHostDate: (ms) => String(ms) });
+  const T = vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'workspaces', 'time.js'), 'utf8') + '\nBoardTime', ctx);
+  let id = 100;
+  const line = (at, kind, data) => ({ id: ++id, task: 1, at, kind, data: typeof data === 'string' ? data : JSON.stringify(data) });
+  const used = (at, tool, more) => line(at, 'hook', { event: 'PostToolUse', tool, ...more });
+  const all = [
+    line(1000, 'state', 'running'), line(1010, 'hook', { event: 'UserPromptSubmit' }),
+    used(1030, 'Bash', { did: 'read', about: 'git status' }), used(1040, 'Edit', { about: 'src/a.rs' }), used(1050, 'Edit', { about: 'src/b.rs' }),
+    used(1090, 'Bash', { did: 'test', about: 'cargo test' }), used(1100, 'Bash'),
+    used(1105, 'Read', { agent: 'Explore', about: 'inner.md' }),
+    line(1120, 'attention', 'idle'), line(1720, 'hook', { event: 'UserPromptSubmit' }), line(1730, 'attention', 'asked'),
   ];
-
-  const renderWith = (list, view, selected, filter = 'all') => {
-    const patches = [];
-    let scoped = null;
-    const v = {
-      bar: makeNode('div'),
-      timeline: makeNode('div'),
-      summary: makeNode('div'),
-      log: makeNode('div'),
-    };
-    const ui = {
-      def: registered,
-      profile: { options: { color: 'status', labels: 'clock' } },
-      host: {},
-      view,
-      tasks: list,
-      selected,
-      filter,
-      narrow: false,
-      names: { 'needs-input': 'Needs you', review: 'Review', running: 'Running', queued: 'Queued', done: 'Done' },
-      h: makeNode,
-      box: (cls, ...kids) => makeNode('div', { className: cls }, ...kids),
-      text: (cls, value, tag = 'span') => makeNode(tag, { className: cls, textContent: value ?? '' }),
-      btn: (label, onclick, cls = '', glyph = null, key = null) => makeNode('button', { className: cls, onclick, data: key ? { focusKey: key } : {} }, glyph, label ? makeNode('span', { textContent: label }) : null),
-      tool: (label, glyph, onclick, key) => makeNode('button', { ariaLabel: label, onclick, data: key ? { focusKey: key } : {} }, glyph),
-      icon: (name) => makeNode('svg', { name }),
-      shape: (d) => makeNode('svg', { d }),
-      item: (task, cls, ...kids) => makeNode('div', { className: cls, task }, ...kids),
-      title: (task, onclick, cls, label) => makeNode('button', { className: cls, onclick, task }, label),
-      tint: (node, task) => { node.task = task; return node; },
-      status: (task) => makeNode('span', { textContent: task.status }),
-      provider: (task) => makeNode('span', { textContent: task.provider }),
-      symbol: (task) => makeNode('span', { textContent: task.status }),
-      providerName: (task) => task.provider,
-      phase: (task) => task.status,
-      brief: (task) => task.title,
-      actions: (task) => makeNode('div', { className: 'ws-actions', task }),
-      visible: () => true,
-      shows: () => true,
-      select: () => {},
-      scroll: () => {},
-      set: (patch) => { Object.assign(view, patch); patches.push(patch); },
-      scope: (items, sel) => { scoped = { items, sel }; },
-      paint: (node, ...kids) => node.replaceChildren(...kids),
-    };
-    registered.render(ui, v);
-    return { v, patches, scoped };
-  };
-
-  // Default (unset view.window) selects Current sessions, excludes Done, and replaces a Done selection.
-  const defaultView = {};
-  const cur = renderWith(tasks, defaultView, tasks[4]);
-  const curSelect = findAll(cur.v.bar, (n) => n.tag === 'select' && n.className === 'tr-window')[0];
-  assert.ok(curSelect, 'time window selector rendered');
-  assert.deepEqual(
-    curSelect.children.map((o) => [o.value, o.textContent, !!o.selected]),
-    [
-      ['current', 'Current sessions', true],
-      ['0', 'Fit all', false],
-      ['3600000', 'Last hour', false],
-      ['86400000', 'Last 24 hours', false],
-    ],
-  );
-  assert.deepEqual(cur.scoped.items.map((x) => x.id), ['1', '2', '3', '4']);
-  assert.equal(cur.scoped.sel.id, '1');
-  const curRows = findAll(cur.v.timeline, (n) => (n.className || '').includes('tr-row'));
-  assert.deepEqual(curRows.map((r) => r.task.id), ['1', '2', '3', '4']);
-  const heading = findAll(cur.v.timeline, (n) => n.className === 'tr-heading')[0];
-  assert.equal(heading.textContent, '4 sessions');
-  const logItems = findAll(cur.v.log, (n) => (n.className || '').includes('tr-log-event'));
-  assert.ok(logItems.length > 0 && logItems.every((b) => b.task.status !== 'done'));
-
-  // Switching to Fit all (0) includes all 5 tasks including Done.
-  curSelect.onchange({ target: { value: '0' } });
-  assert.deepEqual({ ...cur.patches.at(-1) }, { window: 0, event: null });
-  const fit = renderWith(tasks, { window: 0 }, tasks[0]);
-  const fitSelect = findAll(fit.v.bar, (n) => n.tag === 'select' && n.className === 'tr-window')[0];
-  assert.equal(fitSelect.children.find((o) => o.value === '0').selected, true);
-  assert.equal(findAll(fit.v.timeline, (n) => (n.className || '').includes('tr-row')).length, 5);
-  fitSelect.onchange({ target: { value: 'current' } });
-  assert.deepEqual({ ...fit.patches.at(-1) }, { window: 'current', event: null });
-
-  // Empty state when only Done tasks are present does not throw and offers a Fit all reset button.
-  const emptyView = {};
-  const empty = renderWith([tasks[4]], emptyView, tasks[4], 'done');
-  assert.equal(findAll(empty.v.bar, (n) => n.tag === 'select').length, 1);
-  assert.equal(findAll(empty.v.timeline, (n) => n.className === 'tr-heading')[0].textContent, '0 sessions');
-  const fitBtn = findAll(empty.v.summary, (n) => n.tag === 'button' && n.dataset.focusKey === 'tr-fit-all')[0];
-  assert.ok(fitBtn, 'Fit all recovery button shown in empty summary');
-  fitBtn.onclick();
-  assert.deepEqual({ ...empty.patches.at(-1) }, { window: 0, event: null });
+  const task = { id: '1', n: 1, status: 'needs-input', state: 'running', attention: 'asked', updatedAt: 1730000, statusAt: 1730000, createdAt: 900000 };
+  T.take(all.slice(6)); // the feed has only the newest lines
+  T.want([task]); T.want([task]);
+  assert.deepEqual(sent, [['history', 1]], 'the whole record is asked for once');
+  T.takeHistory({ id: 1, events: all });
+  const r = T.of(task, 1800000), segs = r.segs.map((s) => [s.k, s.a / 1000, s.b / 1000]);
+  assert.equal(JSON.stringify(segs), JSON.stringify([['look', 1000, 1030], ['edit', 1030, 1050], ['test', 1050, 1090], ['run', 1090, 1100], ['think', 1100, 1120], ['idle', 1120, 1720], ['think', 1720, 1730]]));
+  assert.equal(T.say(r.segs[1]), 'Editing files · 20s · src/b.rs, src/a.rs');
+  assert.match(T.say(r.segs[3]), /Running commands · 10s · Bash$/, 'an older command has only its tool to go by');
+  assert.equal(r.helpers.length, 1, "a sub-agent's steps are not the session's own");
+  assert.equal(T.nowOf(task).k, 'ask');
+  const sum = T.sum(task, 0, 1730000);
+  assert.deepEqual([sum.you, sum.work, sum.tools, sum.prompts], [600000, 130000, 6, 2]);
 });
 
 test('Deliver is renamed to Sync to main with plain-language mouseover and BoardTooltip positions and restores titles', () => {

@@ -13,7 +13,7 @@ Run `entomatica watch` in an initialized project or choose **Entomatica: Open Li
 - Press **Enter** to inspect a task. Scroll with arrows or Page Up/Down. **v** shows the full record, **d** shows changes, **s** starts and **a** attaches to a held session. Start and attach ask first and use the foreground terminal.
 - Press **q** or Ctrl+C to leave the board. Sessions keep running. For a static snapshot use `entomatica list`.
 
-The VS Code board has eleven layouts. In a wide editor, the status counters in the standard toolbar jump through matching tasks without clearing your filters.
+The VS Code board has fourteen layouts. In a wide editor, the status counters in the standard toolbar jump through matching tasks without clearing your filters.
 
 ## Build and install
 
@@ -31,7 +31,7 @@ This compiles a release build and copies four programs into Cargo's own folder, 
 
 ## In VS Code
 
-`clients/vscode` is an optional board for the command, in VS Code's sidebar or an editor tab. It shows the board in eleven layouts with themes, adds and edits tasks, starts each one where the task says it opens, and shows held sessions in ordinary terminals. Install the command first, then from `clients/vscode`:
+`clients/vscode` is an optional board for the command, in VS Code's sidebar or an editor tab. It shows the board in fourteen layouts with themes, adds and edits tasks, starts each one where the task says it opens, and shows held sessions in ordinary terminals. Install the command first, then from `clients/vscode`:
 
 ```powershell
 npm run install-local
@@ -107,7 +107,7 @@ Claude Code and Codex are given hooks for the one session, on the command line. 
 
 Antigravity has no hooks that can be given for one session, so its task is followed another way since 0.11.0. The process that owns the session reads the record Antigravity itself keeps of that conversation, a `transcript.jsonl` under `~/.gemini/antigravity-cli`, every half second while the session lasts, and tells the board what it says: each prompt, each tool, the reply that ended a turn, an error. It only reads: no hook is registered, no database is opened, nothing is written there. A new conversation is known by its first prompt, which must be the one the board sent, recorded within two minutes of the start, with no other record and no other task that could be meant. Then it is followed, and when that still holds at the end of the two minutes or of the session it becomes the task's own conversation, which the next start resumes. When the record cannot be told, the task's timeline says so once and the board shows Running, as before. What this does not give: the files a tool wrote, and a question asked in Antigravity's own interface. Its sub-agents are read apart, as below.
 
-The same reports are kept with the task, and `show ID` prints them: each prompt with the answer that ended its turn, how often each tool was used and how many calls failed, the files the session wrote, its sub-agents, and its own to-do list. `search WORDS` finds tasks by what was asked and answered, and the project's handoff docs that hold the words. All of this comes from the hooks. The conversation file of a task is read as well, never written, for its title, how full its context is, its sub-agents and whether its last turn was interrupted.
+The same reports are kept with the task, and `show ID` prints them: each prompt with the answer that ended its turn, how often each tool was used and how many calls failed, the files the session wrote, its sub-agents, and its own to-do list. `events ID` prints the record itself. There the report of a tool call says what the call was about (`about`, up to 80 characters with secrets masked), and that of a shell command what it was for (`did`: `read`, `edit`, `test`, `git` or `run`), which the timelines in the sidebar draw. `search WORDS` finds tasks by what was asked and answered, and the project's handoff docs that hold the words. All of this comes from the hooks. The conversation file of a task is read as well, never written, for its title, how full its context is, its sub-agents and whether its last turn was interrupted.
 
 Since 0.5.0 `show ID` also prints a timeline: what the session did, one line a step, in plain words (`Prompt: …`, `Checking git status`, `running tests (pass)`, `Finished turn: …`). Steps of one kind that follow each other are one line with a count, `Edit ×5`. A sub-agent's steps are left out, the last 80 lines are kept, and anything that looks like a credential is masked before a line is stored. A task whose session ended its turn with some of its own to-do list still open says so, and the snapshot carries the number as `open_todos`: such a session may have stopped early.
 
@@ -202,7 +202,7 @@ Since 0.18.0 a Claude turn that ends while work it started still runs is not cal
 
 ### Subtasks and delegation
 
-Every task's session can open and run subtasks of its own automatically: auto-delegation defaults to **100 open at once**, **100 in all**, **8 levels deep**, and up to the board's running limit (`pref ui.auto_delegate --value 0` turns auto-delegation off for a board, and `pref ui.auto_delegate_limits` overrides its defaults). Since 0.17.0 `delegate ID` grants or overrides limits for one task (even when auto-delegation is off), with manual defaults of **4 open at once**, **100 in all**, **4 levels deep**, and up to the board's running limit (`--open`, `--total`, `--depth`, `--running`). Under either grant, a session may start, stop, edit and close the tasks it opens and those they open, never wider than its parent's or opener's own permission, running held or in its provider's panel where you can watch it, with every action recorded on both tasks in `show ID`. `close ID` closes a worktree task whose work is in the project's branch already: its folder and branch are removed, and nothing is committed, merged or pushed. With the command 0.32.3 or later, a session may also `delete ID` a task it opened, only while that task is queued, has never run, and has no task below it or waiting for it; the title stays on the record of the task that deleted it. Every other delete is yours alone. The task that opened another is left a message when that one ends its turn, asks a question or ends. `delegate ID --off` removes what `delegate ID` set. Only you can change limits or the default, and no session can give a task a wider permission than its own task has.
+Every task's session can open and run subtasks of its own automatically: auto-delegation defaults to **100 open at once**, **100 in all**, **8 levels deep**, and up to the board's running limit (`pref ui.auto_delegate --value 0` turns auto-delegation off for a board, and `pref ui.auto_delegate_limits` overrides its defaults). Since 0.17.0 `delegate ID` grants or overrides limits for one task (even when auto-delegation is off), with manual defaults of **4 open at once**, **100 in all**, **4 levels deep**, and up to the board's running limit (`--open`, `--total`, `--depth`, `--running`). Under either grant, a session may start, stop, edit and close the tasks it opens and those they open, never wider than its parent's or opener's own permission, running held or in its provider's panel where you can watch it, with every action recorded on both tasks in `show ID`. `close ID` closes a worktree task whose work is in the project's branch already: its folder and branch are removed, and nothing is committed, merged or pushed. With the command 0.32.3 or later, a session may also `delete ID` a task it opened, only while that task is queued, has never run, and has no task below it or waiting for it; the title stays on the record of the task that deleted it. Every other delete is yours alone. The task that opened another is left a message when that one ends its turn, asks a question or ends. `delegate ID --off` removes what `delegate ID` set. Only you can change limits or the default, and no session can give a task a wider permission than its own task has. A task that a session opens has that session's sign-in written on it, unless `--account` names another, so it is resumed on the sign-in that has its conversation. One that runs held goes on when the session that started it ends, also when that task is finished; the sidebar's Stop still stops both.
 
 ### Usage history and scheduled starts
 
@@ -337,10 +337,10 @@ A saved prompt is one you use often, kept in `~/.entomatica/prompts.json` for ev
 ## What to carry forward
 
 - Keep Control Desk as the default, alongside Lanes, Inbox, Focus and Table.
-- Use Orbit for task relationships, Tracks for recorded events, Edition for careful reading and Deck for monitoring several sessions.
+- Use Orbit for task relationships, Tracks, Rundown, Rails and Timesheet for what each session did over time, Edition for careful reading and Deck for monitoring several sessions.
 - Keep explicit controls for accounts, worktrees, approvals, drafts and session input. Preserve the theme and keyboard extension points.
 
-All eleven layouts, the board themes and the theme editor are in the VS Code client, drawn from the Rust command's feed.
+All fourteen layouts, the board themes and the theme editor are in the VS Code client, drawn from the Rust command's feed.
 
 ## Source record
 

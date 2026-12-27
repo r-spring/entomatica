@@ -105,7 +105,7 @@
     if (model.show(id, on) && !on) say(Design.get(id).warn || `${Design.get(id).title} is hidden. Its eye on the left brings it back.`);
   }
   // Picks a part by name, with the layout and view that show it when this one does not.
-  const LAYOUT_OF = { inbox: "inbox", focus: "focus", table: "table", tcol: "table", orbit: "orbit", tracks: "tracks", edition: "edition", deck: "deck", op: "operator", role: "starter", ws: "orbit", tile: "lanes", lane: "lanes", agent: "control", decision: "control", recipe: "control", recipes: "control", agents: "control", decisions: "control" };
+  const LAYOUT_OF = { inbox: "inbox", focus: "focus", table: "table", tcol: "table", orbit: "orbit", time: "tracks", tracks: "tracks", rundown: "rundown", rails: "rails", timesheet: "timesheet", edition: "edition", deck: "deck", op: "operator", role: "starter", ws: "orbit", tile: "lanes", lane: "lanes", agent: "control", decision: "control", recipe: "control", recipes: "control", agents: "control", decisions: "control" };
   function find(id) {
     if (!seen(id).length) {
       const { group } = Design.get(id), layout = LAYOUT_OF[id.split(".")[0]];

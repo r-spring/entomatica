@@ -95,6 +95,7 @@ const BoardTheme = (() => {
     ["search", ["Search input", "#board-search"]], ["labels", ["Field labels", ".fld > label"]],
     ["status", ["Status labels", ".ws-state, .pill"]], ["headings", ["Headings", ".vs :is(h1,h2,h3)"]],
     ["orbit", ["Orbit · Task map", ".orb-map"]], ["tracks", ["Tracks · Timeline", ".tr-lane"]],
+    ["rundown", ["Rundown · Session column", "[data-workspace=rundown] .tk-pane"]], ["rails", ["Rails · Log", "[data-workspace=rails] .tk-pane"]], ["timesheet", ["Timesheet · Table", "[data-workspace=timesheet] .tk-pane"]],
     ["edition", ["Edition · Article", ".ed-lead"]], ["deck", ["Deck · Session", ".dk-monitor"]],
     ["detail", ["Open card", ".card.d"]], ["composer", ["New task", "section.form.cmp"]],
     ["buttons", ["Buttons", ".b, .ws-btn"]], ["fields", ["Fields", ".vs :is(input, textarea, select)"]],

@@ -141,6 +141,7 @@ function pruneDeletedTasks(ids) {
   }
   if (typeof partsOpen !== "undefined") for (const k of [...partsOpen.values()]) { const i = k.lastIndexOf(":"); if (i >= 0 && !ids.has(k.slice(i + 1))) partsOpen.delete(k); }
   BoardAgents.prune?.(ids);
+  BoardTime.prune(ids);
 }
 function clearBoardRuntime() {
   state.addon = null; state.measure = null;
@@ -150,6 +151,7 @@ function clearBoardRuntime() {
   if (typeof disposeCardTerminals === "function") disposeCardTerminals();
   resetDaily(); lhLastInsights = null;
   BoardAgents.reset();
+  BoardTime.clear();
   if (typeof BoardPr === "object") BoardPr?.reset?.();
 }
 
@@ -170,7 +172,8 @@ const RENDER_MSG = {
     takeBoard(m.board); state = { ...state, trusted: m.trusted !== false, error: "" };
     if (askedEarly && isBoard()) { const asked = askedEarly; askedEarly = null; hostAsked(...asked); }
   },
-  events: (m) => refreshTasks(takeEvents(m.events)),
+  events: (m) => { BoardTime.take(m.events); return refreshTasks(takeEvents(m.events)); },
+  history: byId((m) => BoardTime.takeHistory(m)),
   prefs: (m) => takePrefs(m.prefs), look: (m) => takeLook(m.look), daily: (m) => takeDaily(m),
   accounts: (m) => { state = { ...state, accounts: Array.isArray(m.accounts) ? m.accounts.filter((a) => a && typeof a.name === "string") : [] }; },
   prompts: (m) => { state = { ...state, prompts: Array.isArray(m.prompts) ? m.prompts.filter((p) => p && typeof p.id === "string" && typeof p.name === "string") : [] }; },

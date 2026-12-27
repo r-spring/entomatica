@@ -59,6 +59,7 @@ window.acquireVsCodeApi = (() => {
         post({ type: "agents", id: 1, reset: true, gone: [], agents: [agent("a1", null, "Map the help pages", "running", { doing: "Reading src/help" }), agent("a2", "a1", "Read the index", "completed")] });
       }
       if (m.type === "detail") for (const id of m.ids || []) post(detail(id));
+      if (m.type === "history") for (const id of m.ids || []) post({ type: "history", id, events: events.filter((e) => e.task === id) });
       if (m.type === "changes") post(changes(m.id));
       if (m.type === "watch") for (const id of m.ids || []) post({ type: "screen", id, text: "> Read src/help/index.ts\n> Read test/help.test.ts\n\nThe index builds the list by hand. I will add the box above it." });
     },
