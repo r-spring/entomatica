@@ -26,10 +26,10 @@ body.ws-active #board { top: 0; }
   [data-agent=grok] { --agent: var(--w-grok, #66e7ae); } [data-agent=antigravity] { --agent: var(--w-antigravity, #dca6ff); } [data-agent=none] { --agent: var(--w-muted); }
   .ws-header { .ws-create { border-radius: 7px; min-height: 35px; flex: none; font: 650 13px var(--w-ui); padding-inline: 13px; gap: 6px; }
     .find { height: 34px; flex: 0 1 235px; width: 100%; min-width: 112px; background: var(--w-background); border-radius: 7px; border-color: var(--w-rule); font-size: 13px; input:focus-visible { outline: none; } } }
-  .drawer { width: min(585px, 96%); max-width: 100%; min-width: 0; height: 100%; border-radius: 0; } &[data-mode=narrow] .drawer { width: 100%; }
+  .drawer:not(.dr-sized) { width: min(585px, 96%); max-width: 100%; min-width: 0; height: 100%; border-radius: 0; } &[data-mode=narrow] .drawer:not(.dr-sized) { width: 100%; }
   .modal { padding: 0; box-shadow: 0 14px 60px #0005; .pop-body { overflow: auto; padding: 14px; } }
 }
-#board[data-inspector=left] .drawer { left: 0; right: auto; } #board[data-inspector=wide] .drawer { width: min(900px, 98%); }
+#board[data-inspector=left] .drawer:not(.dr-float) { left: 0; right: auto; } #board[data-inspector=wide] .drawer:not(.dr-sized) { width: min(900px, 98%); }
 #board[data-composer=bottom] .modal { bottom: 0; top: auto; width: min(1050px, 100%); }
 #board[data-composer=right] .modal { left: auto; right: 0; top: 0; bottom: 0; transform: none; width: min(605px, 100%); height: 100%; max-height: 100%; max-width: 100%; }
 

@@ -64,11 +64,12 @@ const ensureRefine = () => lazyRun("refine", () => typeof syncRefine === "functi
 const ensureHorizon = () => lazyRun("horizon", () => typeof paintHorizon === "function");
 const ensureSpeechSetup = (m) => lazyRun("speech-setup", () => typeof BoardSpeechSetup === "object", () => BoardSpeechSetup.receive(m));
 const narrowBelow = () => partValue("layout.narrowBelow") || 720;
-const boardUi = { sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "", folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, notifOpen: false, chatOpen: false, chatSeenId: "", order: {}, subtasks: {} };
+const boardUi = { sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "", folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, notifOpen: false, chatOpen: false, chatSeenId: "", order: {}, subtasks: {}, drawerRect: null };
 const BOARD_KEPT = new Set(["order", "subtasks"]), STATE_FILTERS = [["", "All states"], ["waiting", "Needs you"], ["waited", "Waiting over an hour"], ["quiet", "Quiet"]];
 for (const [k, v] of Object.entries(savedDrafts.boardUi || {})) {
   if (!(k in boardUi) || BOARD_KEPT.has(k)) continue;
   if (k === "sel") { if (typeof v === "string") boardUi.sel = v; }
+  else if (k === "drawerRect") { if (v && typeof v === "object" && ["x", "y", "w", "h"].every((f) => typeof v[f] === "number" && Number.isFinite(v[f])) && v.w > 0 && v.h > 0) boardUi.drawerRect = { x: v.x, y: v.y, w: v.w, h: v.h }; }
   else if (k === "stateFilter") { if (STATE_FILTERS.some(([x]) => x === v)) boardUi.stateFilter = v; }
   else if (k === "folded") { if (Array.isArray(v)) boardUi.folded = v.filter((x) => typeof x === "string"); }
   else if (typeof v === typeof boardUi[k]) boardUi[k] = v;
@@ -90,7 +91,7 @@ const announce = (text) => { if (text) { liveAnnouncer.textContent = ""; queueMi
 const sinceMs = (t) => parseTs(t.statusAt || t.updatedAt || t.createdAt) || 0;
 const waitedLong = (t) => !!t && t.status !== "done" && (columnOf(t) === "review" || columnOf(t) === "needs-input") && Date.now() - sinceMs(t) >= LONG_WAIT_MS;
 const activeExtraFilterCount = () => (boardUi.provider ? 1 : 0) + (boardUi.account ? 1 : 0) + (boardUi.stateFilter ? 1 : 0);
-const savedBoardUi = () => { const { sel, compose, tab, filter, query, idx, doneOpen, folded, provider, account, stateFilter, chatSeenId } = boardUi; return { sel, compose, tab, filter, query, idx, doneOpen, folded, provider, account, stateFilter, chatSeenId, edition: typeof eaPreferences === "function" ? eaPreferences() : savedDrafts.boardUi?.edition }; };
+const savedBoardUi = () => { const { sel, compose, tab, filter, query, idx, doneOpen, folded, provider, account, stateFilter, chatSeenId, drawerRect } = boardUi; return { sel, compose, tab, filter, query, idx, doneOpen, folded, provider, account, stateFilter, chatSeenId, drawerRect, edition: typeof eaPreferences === "function" ? eaPreferences() : savedDrafts.boardUi?.edition }; };
 const saveBoardUi = () => { if (!boardUiSaveQueued) { boardUiSaveQueued = true; queueMicrotask(() => { boardUiSaveQueued = false; vscode.setState({ ...(vscode.getState?.() || {}), boardUi: savedBoardUi() }); }); } };
 const setUi = (patch) => { Object.assign(boardUi, patch); saveBoardUi(); render(); };
 // Which tasks have their subtasks open (1) or closed (0), for every layout and view of this board.
@@ -320,10 +321,140 @@ function keepFocus(fn) {
 const showLayer = (n, on) => { n.hidden = !on; };
 const layerPopover = (ariaLabel, scroll) => el("div", { cls: "pop", role: "dialog", ariaLabel, hidden: true, data: { scroll } });
 const layerModal = (ariaLabel, scroll) => ({ shade: el("div", { cls: "shade", hidden: true }), box: el("div", { cls: "pop modal", role: "dialog", ariaLabel, hidden: true, data: { scroll }, attr: { "aria-modal": "true" } }) });
+const DRAWER_EDGES = ["n", "s", "e", "w", "ne", "nw", "se", "sw"];
+function clampDrawerRect(rect, hostW, hostH) {
+  const minW = Math.min(260, hostW), minH = Math.min(180, hostH);
+  const w = Math.max(minW, Math.min(Math.round(rect.w), hostW));
+  const h = Math.max(minH, Math.min(Math.round(rect.h), hostH));
+  const x = Math.max(0, Math.min(Math.round(rect.x), Math.max(0, hostW - w)));
+  const y = Math.max(0, Math.min(Math.round(rect.y), Math.max(0, hostH - h)));
+  return { x, y, w, h };
+}
+function drawerHostSize() {
+  const fr = boardRoot.getBoundingClientRect(), s = uiScale() || 1;
+  return { fr, s, hostW: Math.max(0, Math.floor(fr.width / s)), hostH: Math.max(0, Math.floor(fr.height / s)) };
+}
+function drawerCurrentRect(drawerEl, fr, s) {
+  const r = drawerEl.getBoundingClientRect();
+  return { x: (r.left - fr.left) / s, y: (r.top - fr.top) / s, w: r.width / s, h: r.height / s };
+}
+function placeDrawer(drawerEl = boardRoot.querySelector(".drawer")) {
+  if (!drawerEl || drawerEl.hidden) return;
+  const { hostW, hostH } = drawerHostSize();
+  if (!hostW || !hostH) return;
+  const resetBtn = drawerEl.querySelector(".dr-reset");
+  if (!boardUi.drawerRect) {
+    drawerEl.classList.remove("dr-float", "dr-sized");
+    drawerEl.style.left = drawerEl.style.top = drawerEl.style.right = drawerEl.style.bottom = drawerEl.style.width = drawerEl.style.height = drawerEl.style.maxWidth = drawerEl.style.maxHeight = "";
+    if (resetBtn) resetBtn.hidden = true;
+    return;
+  }
+  const c = clampDrawerRect(boardUi.drawerRect, hostW, hostH);
+  drawerEl.classList.add("dr-float", "dr-sized");
+  drawerEl.style.left = `${c.x}px`; drawerEl.style.top = `${c.y}px`;
+  drawerEl.style.right = "auto"; drawerEl.style.bottom = "auto";
+  drawerEl.style.width = `${c.w}px`; drawerEl.style.height = `${c.h}px`;
+  drawerEl.style.maxWidth = `${hostW}px`; drawerEl.style.maxHeight = `${hostH}px`;
+  if (resetBtn) resetBtn.hidden = false;
+}
 function layerDrawer(ariaLabel, scroll, narrow, onClose) {
   const close = button(narrow ? "Board" : "Close", onClose, "Close this card and return to the board (Escape).", "b-ghost", narrow ? "left" : "x"); close.dataset.focusKey = "close";
+  const move = el("button", { type: "button", cls: "b b-ghost dr-move", ariaLabel: "Move card. Drag or use arrow keys to move. Press Home or 0 to reset.", title: "Drag to move card, or use arrow keys. Double-click bar to reset." }, el("span", { attr: { "aria-hidden": "true" }, text: "⋮⋮" }));
+  const reset = button("Reset", () => { boardUi.drawerRect = null; saveBoardUi(); placeDrawer(drawerEl); announce("Card reset to fit tab"); }, "Reset card size and position to fit the tab", "b-ghost");
+  reset.classList.add("dr-reset"); reset.hidden = true;
+  const bar = el("div", { cls: "dr-bar" }, close, move, reset);
   const body = el("div", { cls: "dr-body", data: { scroll } });
-  return { el: el("aside", { cls: "drawer", role: "dialog", ariaLabel, hidden: true }, el("div", { cls: "dr-bar" }, close), body), body };
+  const edges = DRAWER_EDGES.map((edge) => el("div", { cls: "dr-edge", data: { edge }, attr: { "aria-hidden": "true" } }));
+  const drawerEl = el("aside", { cls: "drawer", role: "dialog", ariaLabel, hidden: true }, bar, body, ...edges);
+  const isBarHandle = (t) => !t?.closest?.("button:not(.dr-move), input, select, a, summary");
+  const resetDrawer = () => { if (!boardUi.drawerRect) return; boardUi.drawerRect = null; saveBoardUi(); placeDrawer(drawerEl); announce("Card reset to fit tab"); };
+  move.addEventListener("keydown", (e) => {
+    if (e.key === "Home" || e.key === "0") { e.preventDefault(); resetDrawer(); return; }
+    const dirs = { ArrowLeft: [-1, 0, "left"], ArrowRight: [1, 0, "right"], ArrowUp: [0, -1, "up"], ArrowDown: [0, 1, "down"] };
+    const d = dirs[e.key]; if (!d) return;
+    e.preventDefault();
+    const { fr, s, hostW, hostH } = drawerHostSize(); if (!hostW || !hostH) return;
+    const step = e.shiftKey ? 48 : 15, cur = boardUi.drawerRect || drawerCurrentRect(drawerEl, fr, s);
+    boardUi.drawerRect = clampDrawerRect({ ...cur, x: cur.x + d[0] * step, y: cur.y + d[1] * step }, hostW, hostH);
+    saveBoardUi(); placeDrawer(drawerEl); announce(`Card moved ${d[2]}`);
+  });
+  bar.addEventListener("dblclick", (e) => { if (isBarHandle(e.target)) resetDrawer(); });
+  bar.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || !isBarHandle(e.target)) return;
+    const { fr, s, hostW, hostH } = drawerHostSize(); if (!hostW || !hostH) return;
+    const start = drawerCurrentRect(drawerEl, fr, s), sx = e.clientX, sy = e.clientY;
+    let moved = false;
+    const onMove = (ev) => {
+      const dx = (ev.clientX - sx) / s, dy = (ev.clientY - sy) / s;
+      if (!moved && Math.hypot(dx, dy) < 3) return;
+      if (!moved) { moved = true; boardRoot.dataset.gesture = "move"; try { bar.setPointerCapture?.(e.pointerId); } catch {} }
+      boardUi.drawerRect = clampDrawerRect({ ...start, x: start.x + dx, y: start.y + dy }, hostW, hostH);
+      placeDrawer(drawerEl);
+    };
+    const onEnd = () => {
+      bar.removeEventListener("pointermove", onMove);
+      bar.removeEventListener("pointerup", onEnd);
+      bar.removeEventListener("pointercancel", onEnd);
+      bar.removeEventListener("lostpointercapture", onEnd);
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onEnd);
+      document.removeEventListener("pointercancel", onEnd);
+      if (moved) { delete boardRoot.dataset.gesture; saveBoardUi(); announce("Card moved"); }
+    };
+    bar.addEventListener("pointermove", onMove);
+    bar.addEventListener("pointerup", onEnd);
+    bar.addEventListener("pointercancel", onEnd);
+    bar.addEventListener("lostpointercapture", onEnd);
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", onEnd);
+    document.addEventListener("pointercancel", onEnd);
+  });
+  for (const edgeEl of edges) {
+    const edge = edgeEl.dataset.edge;
+    edgeEl.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault(); e.stopPropagation();
+      const { fr, s, hostW, hostH } = drawerHostSize(); if (!hostW || !hostH) return;
+      const start = drawerCurrentRect(drawerEl, fr, s), sx = e.clientX, sy = e.clientY;
+      const minW = Math.min(260, hostW), minH = Math.min(180, hostH);
+      const right = start.x + start.w, bottom = start.y + start.h;
+      boardRoot.dataset.gesture = "resize";
+      boardRoot.style.setProperty("--gesture-cursor", getComputedStyle(edgeEl).cursor || "nwse-resize");
+      try { edgeEl.setPointerCapture?.(e.pointerId); } catch {}
+      let resized = false;
+      const onMove = (ev) => {
+        const dx = (ev.clientX - sx) / s, dy = (ev.clientY - sy) / s;
+        let { x, y, w, h } = start;
+        if (edge.includes("e")) w = Math.max(minW, Math.min(start.w + dx, hostW - start.x));
+        if (edge.includes("w")) { x = Math.max(0, Math.min(start.x + dx, right - minW)); w = right - x; }
+        if (edge.includes("s")) h = Math.max(minH, Math.min(start.h + dy, hostH - start.y));
+        if (edge.includes("n")) { y = Math.max(0, Math.min(start.y + dy, bottom - minH)); h = bottom - y; }
+        resized = true;
+        boardUi.drawerRect = clampDrawerRect({ x, y, w, h }, hostW, hostH);
+        placeDrawer(drawerEl);
+      };
+      const onEnd = () => {
+        edgeEl.removeEventListener("pointermove", onMove);
+        edgeEl.removeEventListener("pointerup", onEnd);
+        edgeEl.removeEventListener("pointercancel", onEnd);
+        edgeEl.removeEventListener("lostpointercapture", onEnd);
+        document.removeEventListener("pointermove", onMove);
+        document.removeEventListener("pointerup", onEnd);
+        document.removeEventListener("pointercancel", onEnd);
+        delete boardRoot.dataset.gesture;
+        boardRoot.style.removeProperty("--gesture-cursor");
+        if (resized) { saveBoardUi(); announce("Card resized"); }
+      };
+      edgeEl.addEventListener("pointermove", onMove);
+      edgeEl.addEventListener("pointerup", onEnd);
+      edgeEl.addEventListener("pointercancel", onEnd);
+      edgeEl.addEventListener("lostpointercapture", onEnd);
+      document.addEventListener("pointermove", onMove);
+      document.addEventListener("pointerup", onEnd);
+      document.addEventListener("pointercancel", onEnd);
+    });
+  }
+  return { el: drawerEl, body };
 }
 const pageBar = (onBack) => { const b = button("Board", onBack, "Return to the board list (Escape).", "b-ghost", "left"); b.dataset.focusKey = "back"; return el("div", { cls: "page-bar" }, b); };
 function mountLookLayers(mode, { composer = "popover", label = "Card", onClose = () => closeCard() } = {}) {
@@ -343,6 +474,7 @@ function syncLookLayers(slots, model) {
   slots.lastOpenId = openId; slots.wasComposeOpen = !!boardUi.compose;
   memoCard(slots.drawer.body, model.open, {}, null, "closed");
   showLayer(slots.drawer.el, !!model.open);
+  if (model.open) placeDrawer(slots.drawer.el);
   if (cardChanged) resetScroll(slots.drawer.body);
   showLayer(slots.composer, boardUi.compose);
   if (composeOpened) resetScroll(slots.composer.querySelector(".pop-body"));

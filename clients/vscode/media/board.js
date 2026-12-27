@@ -81,7 +81,7 @@ function render() {
   syncNotice(); paintUsage(); activeVisibleCards = new Set(); detailCards = new Set();
   const model = boardModel(m.look, m.mode);
   keepFocus(() => keepScroll(() => { impl.update(model, m.mode, m.slots); impl.sync?.(m.mode, m.slots); }));
-  placeFilters(); placeAccounts(); eaSyncHeader(); eaSyncBody();
+  placeFilters(); placeAccounts(); placeDrawer(); eaSyncHeader(); eaSyncBody();
   if (typeof syncChatBoard === "function") syncChatBoard();
   if (typeof syncNotifications === "function") syncNotifications();
   if (typeof BoardPr === "object" && BoardPr.sync) BoardPr.sync();
@@ -278,7 +278,7 @@ if (typeof ResizeObserver === "function") {
       const w = boardRoot.clientWidth; if (!w) return;
       lastWidth = w; lastMode = w < narrowBelow() ? "narrow" : "wide";
       if (boardRoot.dataset.mode && currentMode() !== boardRoot.dataset.mode) queueRender();
-      else { placeFilters(true); placeAccounts(true); if (typeof syncNotifications === "function") syncNotifications(); }
+      else { placeFilters(true); placeAccounts(true); placeDrawer(); if (typeof syncNotifications === "function") syncNotifications(); }
     });
   }).observe(boardRoot);
 }

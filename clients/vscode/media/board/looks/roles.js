@@ -137,6 +137,7 @@
     syncChildren(list, nodes);
     memoCard(drawer.body, model.open, {}, null, "closed");
     showLayer(drawer.el, !!model.open);
+    if (model.open) placeDrawer(drawer.el);
     showLayer(modal.shade, boardUi.compose); showLayer(modal.box, boardUi.compose);
     if (slots.id !== model.open?.id) resetScroll(drawer.body);
     slots.id = model.open?.id;
