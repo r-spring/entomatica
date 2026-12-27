@@ -132,7 +132,8 @@ fn spawn(image: &[u8], command: CommandLine) -> Result<NativeChild> {
     if matches!(command, CommandLine::Probe) {
         fixture::packaged_canary(&dir)?;
     }
-    let network = network::Block::install(&sid).context("isolating package network")?;
+    let network = network::Block::install(&sid, &dir.join("addon.exe"))
+        .context("isolating package network")?;
     let job = job()?;
     let (stdin, input) = io::pipe()?;
     let (output, stdout) = io::pipe()?;

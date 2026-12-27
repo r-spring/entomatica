@@ -17,7 +17,15 @@ use windows_sys::{
     },
 };
 
-const LAYERS: [GUID; 4] = [
+const PACKAGE_LAYERS: usize = 4;
+const LAYERS: [GUID; 10] = [
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+    // Independently deny the unique locked image, including socket binding.
+    FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V4,
+    FWPM_LAYER_ALE_RESOURCE_ASSIGNMENT_V6,
     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
     FWPM_LAYER_ALE_AUTH_CONNECT_V6,
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
@@ -37,6 +45,7 @@ fn success(code: u32, operation: &str) -> Result<()> {
 pub(super) struct Block {
     engine: HANDLE,
     ids: [u64; LAYERS.len()],
+    app: Vec<u8>,
 }
 
 impl Drop for Block {
@@ -48,7 +57,28 @@ impl Drop for Block {
 }
 
 impl Block {
-    pub(super) fn install(sid: &Sid) -> Result<Self> {
+    pub(super) fn install(sid: &Sid, image: &std::path::Path) -> Result<Self> {
+        ensure!(image.is_absolute() && image.is_file());
+        let file = wide(crate::util::path::strip_verbatim(image));
+        let mut raw = null_mut();
+        // SAFETY: the locked staging file is fixed for this job. WFP returns
+        // its normalized device path, copied before freeing the allocation.
+        success(
+            unsafe { FwpmGetAppIdFromFileName0(file.as_ptr(), &mut raw) },
+            "image identity",
+        )?;
+        ensure!(!raw.is_null());
+        let app = unsafe {
+            let bytes = if (*raw).size > 2 && !(*raw).data.is_null() {
+                std::slice::from_raw_parts((*raw).data, (*raw).size as usize).to_owned()
+            } else {
+                Vec::new()
+            };
+            let mut allocation = raw.cast();
+            FwpmFreeMemory0(&mut allocation);
+            bytes
+        };
+        ensure!(!app.is_empty(), "missing image identity");
         // Accept only the shape of a specific package SID (S-1-15-2 plus
         // seven subauthorities), never a group such as All App Packages.
         // SAFETY: Sid owns a live SID from CreateAppContainerProfile.
@@ -71,17 +101,35 @@ impl Block {
         let mut block = Self {
             engine,
             ids: [0; LAYERS.len()],
+            app,
         };
         // SAFETY: session is live and no transaction is outstanding.
         success(unsafe { FwpmTransactionBegin0(engine, 0) }, "begin")?;
-        for (id, layer) in block.ids.iter_mut().zip(LAYERS) {
-            let mut condition = FWPM_FILTER_CONDITION0 {
-                fieldKey: FWPM_CONDITION_ALE_PACKAGE_ID,
-                matchType: FWP_MATCH_EQUAL,
-                conditionValue: FWP_CONDITION_VALUE0 {
-                    r#type: FWP_SID,
-                    Anonymous: FWP_CONDITION_VALUE0_0 { sid: sid.0.cast() },
-                },
+        let mut blob = FWP_BYTE_BLOB {
+            size: block.app.len() as u32,
+            data: block.app.as_mut_ptr(),
+        };
+        for (index, (id, layer)) in block.ids.iter_mut().zip(LAYERS).enumerate() {
+            let mut condition = if index < PACKAGE_LAYERS {
+                FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_ALE_PACKAGE_ID,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_SID,
+                        Anonymous: FWP_CONDITION_VALUE0_0 { sid: sid.0.cast() },
+                    },
+                }
+            } else {
+                FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_ALE_APP_ID,
+                    matchType: FWP_MATCH_EQUAL,
+                    conditionValue: FWP_CONDITION_VALUE0 {
+                        r#type: FWP_BYTE_BLOB_TYPE,
+                        Anonymous: FWP_CONDITION_VALUE0_0 {
+                            byteBlob: &mut blob,
+                        },
+                    },
+                }
             };
             let mut name = wide("Entomatica isolated add-on");
             let mut weight = u64::MAX;
@@ -122,7 +170,7 @@ impl Block {
     }
 
     fn verify(&self, sid: &Sid) -> Result<()> {
-        for (id, layer) in self.ids.into_iter().zip(LAYERS) {
+        for (index, (id, layer)) in self.ids.into_iter().zip(LAYERS).enumerate() {
             let mut raw = null_mut();
             // SAFETY: WFP returns a single allocation for the filter and its values.
             success(
@@ -147,15 +195,30 @@ impl Block {
                     && !filter.filterCondition.is_null()
                     && {
                         let condition = &*filter.filterCondition;
-                        same(condition.fieldKey, FWPM_CONDITION_ALE_PACKAGE_ID)
-                            && condition.matchType == FWP_MATCH_EQUAL
-                            && condition.conditionValue.r#type == FWP_SID
-                            && {
-                                let actual: PSID = condition.conditionValue.Anonymous.sid.cast();
-                                !actual.is_null()
-                                    && IsValidSid(actual) != 0
-                                    && EqualSid(actual, sid.0) != 0
-                            }
+                        if index >= PACKAGE_LAYERS {
+                            same(condition.fieldKey, FWPM_CONDITION_ALE_APP_ID)
+                                && condition.matchType == FWP_MATCH_EQUAL
+                                && condition.conditionValue.r#type == FWP_BYTE_BLOB_TYPE
+                                && {
+                                    let blob = condition.conditionValue.Anonymous.byteBlob;
+                                    !blob.is_null()
+                                        && !(*blob).data.is_null()
+                                        && (*blob).size as usize == self.app.len()
+                                        && std::slice::from_raw_parts((*blob).data, self.app.len())
+                                            == self.app.as_slice()
+                                }
+                        } else {
+                            same(condition.fieldKey, FWPM_CONDITION_ALE_PACKAGE_ID)
+                                && condition.matchType == FWP_MATCH_EQUAL
+                                && condition.conditionValue.r#type == FWP_SID
+                                && {
+                                    let actual: PSID =
+                                        condition.conditionValue.Anonymous.sid.cast();
+                                    !actual.is_null()
+                                        && IsValidSid(actual) != 0
+                                        && EqualSid(actual, sid.0) != 0
+                                }
+                        }
                     }
             };
             // SAFETY: free exactly the allocation returned above.
