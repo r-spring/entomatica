@@ -13,7 +13,7 @@ function updateTableBody(model, mode, slots) {
   const cardOpts = wide ? { nohead: true } : { nohead: true, brief: true }, items = [];
   for (const g of groups) {
     const done = g.key === "done";
-    if (done && all && g.cards.length) items.push({ kind: "fold", key: "fold:done", sig: `f:${g.cards.length}:${boardUi.doneOpen ? 1 : 0}`, count: g.cards.length, open: !!boardUi.doneOpen });
+    if (done && all && g.cards.length) items.push({ kind: "fold", key: "fold:done", sig: `f:${g.all.length}:${boardUi.doneOpen ? 1 : 0}`, count: g.all.length, open: !!boardUi.doneOpen });
     if (done && all && !boardUi.doneOpen) continue;
     const trees = localTreeLayout(g.cards, model.treeIndex);
     for (const t of g.cards) {

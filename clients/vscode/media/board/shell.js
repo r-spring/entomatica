@@ -3,8 +3,8 @@
 // GNU GPL version 3): media/board/shell.js & media/board/accounts.js.
 const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table", "starter", "operator"], LONG_WAIT_MS = 3_600_000, LOOK_IMPLS = {};
 const narrowBelow = () => partValue("layout.narrowBelow") || 720;
-const boardUi = { sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "", folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, notifOpen: false, chatOpen: false, chatSeenId: "", order: {} };
-const BOARD_KEPT = new Set(["order"]), STATE_FILTERS = [["", "All states"], ["waiting", "Needs you"], ["waited", "Waiting over an hour"], ["quiet", "Quiet"]];
+const boardUi = { sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "", folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, notifOpen: false, chatOpen: false, chatSeenId: "", order: {}, subtasks: {} };
+const BOARD_KEPT = new Set(["order", "subtasks"]), STATE_FILTERS = [["", "All states"], ["waiting", "Needs you"], ["waited", "Waiting over an hour"], ["quiet", "Quiet"]];
 for (const [k, v] of Object.entries(savedDrafts.boardUi || {})) {
   if (!(k in boardUi) || BOARD_KEPT.has(k)) continue;
   if (k === "sel") { if (typeof v === "string") boardUi.sel = v; }
@@ -32,6 +32,26 @@ const activeExtraFilterCount = () => (boardUi.provider ? 1 : 0) + (boardUi.accou
 const savedBoardUi = () => { const { sel, compose, tab, filter, query, idx, doneOpen, folded, provider, account, stateFilter, chatSeenId } = boardUi; return { sel, compose, tab, filter, query, idx, doneOpen, folded, provider, account, stateFilter, chatSeenId, edition: typeof eaPreferences === "function" ? eaPreferences() : savedDrafts.boardUi?.edition }; };
 const saveBoardUi = () => { if (!boardUiSaveQueued) { boardUiSaveQueued = true; queueMicrotask(() => { boardUiSaveQueued = false; vscode.setState({ ...(vscode.getState?.() || {}), boardUi: savedBoardUi() }); }); } };
 const setUi = (patch) => { Object.assign(boardUi, patch); saveBoardUi(); render(); };
+// Which tasks have their subtasks open (1) or closed (0), for every layout and view of this board.
+// A task that is not named shows the ones at work.
+const SUBTASKS_KEPT = 500;
+const takeSubtasks = (v) => Object.fromEntries(Object.entries(v && typeof v === "object" && !Array.isArray(v) ? v : {}).filter(([id, on]) => /^\d+$/.test(id) && (on === 0 || on === 1)));
+function setSubtasksOpen(id, open) {
+  const kept = Object.entries(boardUi.subtasks).filter(([k]) => k !== id && (!snapshotReady || renderTasksById.has(k))).slice(1 - SUBTASKS_KEPT);
+  boardUi.subtasks = { ...Object.fromEntries(kept), [id]: open ? 1 : 0 };
+  if (typeof clearAllLaneAnchors === "function") clearAllLaneAnchors();
+  saveBoardPref("subtasks", boardUi.subtasks); render();
+}
+// Subtasks whose parent, in the same list, is closed. One that needs the user or is open always stays.
+function withoutClosed(cards, shut, keep) {
+  const byId = new Map(cards.map((t) => [t.id, t]));
+  return cards.filter((t) => {
+    if (keep(t)) return true;
+    const seen = new Set([t.id]);
+    for (let p = byId.get(t.parentId); p && !seen.has(p.id); p = byId.get(p.parentId)) { if (shut[p.id] === 0) return false; seen.add(p.id); }
+    return true;
+  });
+}
 
 function openCard(id, { toggle } = {}) {
   const t = renderTasksById.get(id); if (!t) return false;
@@ -128,7 +148,7 @@ function orderedCards(key, cards) {
 
 let cachedBoardModel = null, cachedBoardModelDeps = null;
 function boardModel(look, mode) {
-  const tasks = state.tasks || [], deps = [look, mode, boardTasksRev, snapshotReady, boardUi.query, boardUi.provider, boardUi.account, boardUi.stateFilter, boardUi.order, Math.floor(Date.now() / 60_000), modelsRev];
+  const tasks = state.tasks || [], deps = [look, mode, boardTasksRev, snapshotReady, boardUi.query, boardUi.provider, boardUi.account, boardUi.stateFilter, boardUi.order, boardUi.subtasks, Object.values(boardUi.subtasks).includes(0) ? boardUi.sel : null, Math.floor(Date.now() / 60_000), modelsRev];
   if (cachedBoardModel && sameRefs(deps, cachedBoardModelDeps)) { const open = renderTasksById.get(boardUi.sel) || null; return cachedBoardModel.open === open && cachedBoardModel.tasks === tasks ? cachedBoardModel : (cachedBoardModel = { ...cachedBoardModel, tasks, open }); }
   const words = boardUi.query ? String(boardUi.query).toLowerCase().split(/\s+/).filter(Boolean) : [], treeIndex = buildTreeIndex(tasks), buckets = Object.create(null);
   for (const k of STATUS_ORDER) buckets[k] = { cards: [], total: 0 };
@@ -139,9 +159,11 @@ function boardModel(look, mode) {
     b.cards.push(t);
   }
   const byKey = Object.create(null), counts = { all: 0 };
-  const groups = STATUS_ORDER.map((k) => { const g = (byKey[k] = { key: k, word: STATUS_INFO[k].word, cards: orderedCards(k, buckets[k].cards), total: buckets[k].total }); counts[k] = g.cards.length; counts.all += g.cards.length; return g; });
+  const sought = !!(words.length || activeExtraFilterCount()), keep = (t) => sought || t.id === boardUi.sel || columnOf(t) === "needs-input";
+  // `all` is every card of the group, which is what is counted; `cards` leaves out closed subtasks.
+  const groups = STATUS_ORDER.map((k) => { const all = orderedCards(k, buckets[k].cards), g = (byKey[k] = { key: k, word: STATUS_INFO[k].word, all, cards: withoutClosed(all, boardUi.subtasks, keep), total: buckets[k].total }); counts[k] = all.length; counts.all += all.length; return g; });
   cachedBoardModelDeps = deps;
-  return (cachedBoardModel = { look, mode, tasks, groups, byKey, kidOf: new Set(), treeIndex, counts, queue: [...byKey["needs-input"].cards, ...byKey.review.cards], open: renderTasksById.get(boardUi.sel) || null, empty: snapshotReady && !tasks.length, none: tasks.length > 0 && !counts.all, setup: false });
+  return (cachedBoardModel = { look, mode, tasks, groups, byKey, kidOf: new Set(), treeIndex, counts, queue: [...byKey["needs-input"].all, ...byKey.review.all], open: renderTasksById.get(boardUi.sel) || null, empty: snapshotReady && !tasks.length, none: tasks.length > 0 && !counts.all, setup: false });
 }
 const groupsFor = (m, f) => (f === "all" ? m.groups : [m.byKey[f]].filter(Boolean));
 

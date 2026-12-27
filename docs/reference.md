@@ -121,7 +121,7 @@ The board also says what it notices, on `list` and to clients as a task's `flag`
 | `limited` | The turn stopped at a usage limit. The task's line says which, and when the provider says it resets. Nothing moves the task by itself: `continue ID --next` carries it on with another sign-in when you ask. The stop is also kept for the sign-in: see below. |
 | `billing` | The turn stopped because the account cannot be billed: a subscription past due, a payment that failed, credit used up. Waiting does not mend it, so it is not called a limit. Only a turn that stops this way is read; a program that fails to start for the same reason is not. |
 
-A session is told at its start which board commands it may use: `list`, `show`, `screen`, `add --parent self`, `send`, `receive`, `wait`, `handoffs`, `reference`. Typing into a session, attaching to one, stopping one and `trust` are the user's alone. `send` types a message into a held session that is at its prompt. A session that is busy or asking you something gets the message left for it instead, so that no stray Enter answers a question meant for you. When a task reads a message another session left it, that session is told so, with the message's first line.
+A session is told at its start which board commands it may use: `list`, `show`, `screen`, `add --parent self`, `send`, `receive`, `wait`, `handoffs`, `reference`, and, where it may open subtasks, `consult`. Typing into a session, attaching to one, stopping one and `trust` are the user's alone. `send` types a message into a held session that is at its prompt. A session that is busy or asking you something gets the message left for it instead, so that no stray Enter answers a question meant for you. When a task reads a message another session left it, that session is told so, with the message's first line.
 
 ### The agents a session starts
 
@@ -129,7 +129,15 @@ A session is told at its start which board commands it may use: `list`, `show`, 
 
 It is all read from the records each provider's own program writes as its agents work: Claude Code's `subagents` folder beside the conversation, workflows included; the rollout of each Codex thread, which names its parent; Grok's `subagents` folders and the sessions they name; and Antigravity's transcripts. Those files are only read. No hook, message or request reaches a session or an agent for this, and no provider's database is opened.
 
-An agent is `running`, `completed`, `failed`, `interrupted`, or `quiet`: at work by its record, which has had nothing new for 15 minutes, with no agent of its own at work. One whose record was already long when first read has no count of steps. Two things are not there to read: Codex encrypts the messages its agents send each other, and Claude Code may keep a thought without its words. A provider's program that a session runs as a plain command, such as `codex exec`, is not its agent, and is not in the tree.
+An agent is `running`, `completed`, `failed`, `interrupted`, or `quiet`: at work by its record, which has had nothing new for 15 minutes, with no agent of its own at work. One whose record was already long when first read has no count of steps. Two things are not there to read: Codex encrypts the messages its agents send each other, and Claude Code may keep a thought without its words. 
+
+A provider's program that a session, or one of its agents, runs as a plain command is in the tree too, marked `cli` in `--json`: `codex exec`, `claude -p`, `grok -p`, `agy --print`, `gemini -p`, `copilot -p`, `opencode run` and `cursor-agent -p`. It is known by the command line in the session's record, so nothing is hooked or started for it. Its model is the one the command named, and its state is that of the whole command. `agents ID AGENT` prints what it was asked, the command, and the end of its output. A program started inside a script that does not name it on its command line is not seen, and Codex may name a command only once it has ended. Of a record that was already long when first read, the last 256 MB of a session's own are looked through, and of an agent's the last 8 MB while its task runs and 1 MB after.
+
+### Asking a model of another provider
+
+`consult --provider P --prompt-file FILE [TITLE]`, from a task's session, opens a subtask on that provider, starts it held, waits for its answer and prints it. The user sees it as a card, and can open or stop it like any other. `--model`, `--effort`, `--account` and `--permission` are as for `add`; with no permission named it has its parent's, or, where that provider has no such permission, the widest one that is no wider. It works in the project folder, not in its parent's worktree. Once it has answered, its session is ended and the task is marked done; `--keep` leaves it open.
+
+It waits 540 seconds, or `--timeout S`. It exits with 0 and the answer, 1 when the task ended with no answer the board could read, 2 when it is still at work, and 3 when it waits for something only the user can answer. After 2 or 3, or when the command was cut off, `consult --again ID` goes on waiting for the same task and sends nothing.
 
 ### Sign-ins
 

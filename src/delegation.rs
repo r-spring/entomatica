@@ -77,6 +77,15 @@ pub fn widens(asked: &str, ceiling: &str) -> bool {
     width(a) > width(c)
 }
 
+/// The permission a subtask starts with when none was named: its parent's, or, where its own
+/// provider has no such permission, the widest that provider has which is no wider.
+pub(super) fn fit(inherited: String, provider: &str) -> Result<String> {
+    let has = crate::provider::permissions(provider);
+    if inherited.is_empty() || has.is_empty() || has.iter().any(|(p, ..)| *p == inherited) { return Ok(inherited); }
+    has.iter().map(|(p, ..)| *p).filter(|p| !widens(p, &inherited)).max_by_key(|p| width(p)).map(str::to_owned)
+        .with_context(|| format!("{provider} has no permission as narrow as its parent's, which is {inherited}. Nothing was added"))
+}
+
 fn said(p: &str) -> String { let t = p.trim(); if t.is_empty() { "the provider's own default".to_owned() } else { t.to_owned() } }
 fn grant(db: &Connection, id: u32) -> Result<Option<Grant>> {
     Ok(fact(db, id, "delegation")?.and_then(|t| serde_json::from_str::<Grant>(&t).ok()).filter(|g| !g.auto || on_by_default(db)))

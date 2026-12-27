@@ -39,7 +39,7 @@ function updateFocusBody(model, mode, slots) {
   if (restQueue.length) { setText(f.upNextBadge, String(restQueue.length)); syncSummaryList(f.upNextUl, model, restQueue, { narrow: true }); first.push(f.upNextHead, f.upNextUl); }
   for (const key of FOCUS_SIDE_GROUPS) {
     const group = model.byKey[key], rec = f.side.get(key), rest = group.cards.filter((t) => t !== cur);
-    setText(rec.badge, String(group.cards.length)); rec.head.classList.toggle("zero", !group.cards.length);
+    setText(rec.badge, String(group.all.length)); rec.head.classList.toggle("zero", !group.all.length);
     if (key === "done") syncDoneToggle(rec, !!boardUi.doneOpen, "btn", "open", "chev");
     second.push(rec.head);
     if ((key !== "done" || boardUi.doneOpen) && rest.length) { syncSummaryList(rec.ul, model, rest, { narrow: true }); second.push(rec.ul); }

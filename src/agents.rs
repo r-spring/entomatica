@@ -6,12 +6,14 @@
 //! - Codex: rollout files under `sessions/<day>/` or `archived_sessions/`, first line naming parent thread.
 //! - Grok: `<session>/subagents/<id>/meta.json` and child session folders.
 //! - Antigravity: conversation records naming spawned child conversations.
+//! - Provider programs run as a plain command, by a session or an agent: see `cli_runs.rs`.
 //!
 //! Runs on a dedicated thread (`watch`), reading incrementally and sampling head+tail on large records.
 use crate::board::{Board, Snapshot};
 use crate::transcripts::{parse_iso8601_secs, ProviderKind};
 use crate::util::text::clip_chars;
 use crate::util::time::now_u64;
+use crate::cli_runs::{Run, Runs};
 use crate::{agy, history, home, session};
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -32,7 +34,7 @@ const AGY_SPAWN_SCAN_CAP: u64 = 16 << 20;
 const ROLLOUT_LIST_TTL: Duration = Duration::from_secs(5);
 const ROLLOUT_HEADS_CAP: usize = 8192;
 const MOST_LINE: usize = 64 << 20; const READ_BUF_SIZE: usize = 64 << 10;
-const QUIET: u64 = 15 * 60; const MOST_AGENTS: usize = 4000; const MOST_DEPTH: usize = 6;
+pub(crate) const QUIET: u64 = 15 * 60; const MOST_AGENTS: usize = 4000; const MOST_DEPTH: usize = 6;
 const CLIP: usize = 4000; const PAGE: usize = 80; const MOST_OPEN: usize = 8;
 const LEAD: [&str; 8] = ["command", "CommandLine", "file_path", "TargetFile", "pattern", "query", "url", "description"];
 thread_local! { static READ_BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; READ_BUF_SIZE]); }
@@ -58,6 +60,7 @@ struct AgentView {
     id: String, parent: Option<String>, group: bool, provider: &'static str, role: String, title: String,
     model: Option<String>, effort: Option<String>, state: &'static str, doing: String, steps: Option<u32>,
     started: Option<u64>, updated: Option<u64>, ended: Option<u64>, record: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")] cli: bool,
     #[serde(skip_serializing_if = "Option::is_none")] depth: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")] task: Option<u32>,
 }
@@ -77,9 +80,9 @@ struct Line {
     asked: Vec<(String, String)>, made: Option<String>, inherited: Option<u64>,
 }
 
-fn word<'a>(value: &'a Value, key: &str) -> &'a str { value.get(key).and_then(Value::as_str).unwrap_or_default().trim() }
-fn first_line(text: &str, most: usize) -> String { clip_chars(text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default(), most) }
-fn time(value: &Value) -> Option<u64> { ["timestamp", "created_at", "ts"].iter().find_map(|k| moment(value.get(*k)?)) }
+pub(crate) fn word<'a>(value: &'a Value, key: &str) -> &'a str { value.get(key).and_then(Value::as_str).unwrap_or_default().trim() }
+pub(crate) fn first_line(text: &str, most: usize) -> String { clip_chars(text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default(), most) }
+pub(crate) fn time(value: &Value) -> Option<u64> { ["timestamp", "created_at", "ts"].iter().find_map(|k| moment(value.get(*k)?)) }
 fn moment(value: &Value) -> Option<u64> {
     match value {
         Value::String(text) => parse_iso8601_secs(text),
@@ -88,7 +91,7 @@ fn moment(value: &Value) -> Option<u64> {
     }
 }
 
-fn words(content: &Value) -> String {
+pub(crate) fn words(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
         Value::Array(parts) => parts.iter().filter_map(|part| match part {
@@ -119,7 +122,7 @@ fn given(input: &Value) -> String {
     }
 }
 
-fn arguments(value: Option<&Value>) -> Value {
+pub(crate) fn arguments(value: Option<&Value>) -> Value {
     match value {
         Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok().filter(Value::is_object).unwrap_or_else(|| Value::String(s.clone())),
         Some(other) => other.clone(),
@@ -308,7 +311,7 @@ fn agy_line(v: &Value) -> Line {
 // ---------------------------------------------------------------------------------------------
 // Reading a record (reusable 64 KiB buffer)
 
-fn lines(file: &mut File, from: u64, to: u64, mut each: impl FnMut(u64, &[u8]) -> bool) -> std::io::Result<u64> {
+pub(crate) fn lines(file: &mut File, from: u64, to: u64, mut each: impl FnMut(u64, &[u8]) -> bool) -> std::io::Result<u64> {
     let mut run = |chunk: &mut [u8]| -> std::io::Result<u64> {
         file.seek(SeekFrom::Start(from))?;
         let (mut kept, mut begins, mut at) = (Vec::new(), from, from);
@@ -648,10 +651,10 @@ fn grok_found(record: &Path, small: &mut Small) -> Vec<Found> {
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Source { pub task: u32, pub kind: ProviderKind, pub path: PathBuf, pub live: bool }
-struct Tree { source: Source, records: HashMap<String, Record>, small: Small, sent: BTreeMap<String, AgentView>, read: bool }
+struct Tree { source: Source, records: HashMap<String, Record>, runs: HashMap<String, Runs>, small: Small, sent: BTreeMap<String, AgentView>, read: bool }
 
 impl Tree {
-    fn new(source: Source) -> Self { Self { source, records: HashMap::new(), small: Small::default(), sent: BTreeMap::new(), read: false } }
+    fn new(source: Source) -> Self { Self { source, records: HashMap::new(), runs: HashMap::new(), small: Small::default(), sent: BTreeMap::new(), read: false } }
     fn agy_found(&mut self, whole: u64) -> Vec<Found> {
         let Some(brain) = self.source.path.ancestors().nth(4).map(Path::to_owned) else { return Vec::new() };
         let (mut out, mut seen, mut open) = (Vec::new(), HashSet::new(), VecDeque::from([(String::new(), self.source.path.clone(), 0usize)]));
@@ -692,11 +695,30 @@ impl Tree {
         }
         if !live { states.values_mut().filter(|s| **s == State::Running).for_each(|s| *s = State::Interrupted); }
         let parents: HashMap<&str, &str> = found.iter().filter_map(|f| Some((f.id.as_str(), f.parent.as_deref()?))).collect();
+        // What the session ran is read from its own record; what an agent ran, from the agent's.
+        let owners: Vec<(String, PathBuf)> = std::iter::once((String::new(), self.source.path.clone()))
+            .chain(found.iter().filter_map(|f| Some((f.id.clone(), f.path.clone()?)))).collect();
+        self.runs.retain(|id, _| id.is_empty() || known.contains(id.as_str()));
+        for (id, path) in &owners { self.runs.entry(id.clone()).or_default().advance(kind, path, if id.is_empty() { crate::cli_runs::MOST_READ } else { whole }); }
         let now = now_u64();
-        let fresh: Vec<&str> = states.iter().filter(|(id, s)| **s == State::Running && self.records.get(id.as_str()).and_then(|r| r.updated).is_none_or(|at| now.saturating_sub(at) < QUIET)).map(|(id, _)| id.as_str()).collect();
+        let mut ran = Vec::new();
+        for (owner, _) in &owners {
+            let going = live && states.get(owner).is_none_or(|s| matches!(s, State::Running | State::Quiet));
+            for run in &self.runs[owner].list { ran.push((owner.as_str(), run, run.now(live, going, now))); }
+        }
+        let fresh: Vec<&str> = states.iter().filter(|(id, s)| **s == State::Running && self.records.get(id.as_str()).and_then(|r| r.updated).is_none_or(|at| now.saturating_sub(at) < QUIET)).map(|(id, _)| id.as_str())
+            .chain(ran.iter().filter(|(o, _, s)| !o.is_empty() && *s == State::Running).map(|(o, ..)| *o)).collect();
         let mut working: HashSet<&str> = fresh.iter().copied().collect();
         for mut at in fresh { while let Some(&p) = parents.get(at) { if !working.insert(p) { break; } at = p; } }
         let prov = match kind { ProviderKind::Claude => "claude", ProviderKind::Codex => "codex", ProviderKind::Grok => "grok", ProviderKind::Antigravity => "antigravity" };
+        let clis = ran.iter().map(|(owner, run, state)| {
+            let done = !matches!(state, State::Running | State::Quiet);
+            (run.id.clone(), AgentView {
+                id: run.id.clone(), parent: some(owner), group: false, provider: run.asked.provider, role: String::new(), title: run.title.clone(),
+                model: some(&run.asked.model), effort: some(&run.asked.effort), state: state.word(), doing: String::new(), steps: None,
+                started: run.started, updated: run.ended.or(run.started), ended: run.ended.filter(|_| done), record: true, cli: true, depth: None, task: None,
+            })
+        });
         found.iter().map(|f| {
             let rec = self.records.get(&f.id);
             let state = if f.group { f.state.unwrap_or(match (working.contains(f.id.as_str()), live) { (true, _) => State::Running, (false, true) => State::Quiet, (false, false) => State::Interrupted }) }
@@ -709,9 +731,9 @@ impl Tree {
                 model: rec.and_then(|r| r.model.clone()).or_else(|| f.model.clone()), effort: f.effort.clone().or_else(|| rec.and_then(|r| r.effort.clone())),
                 state: state.word(), doing: rec.map(|r| r.doing.clone()).unwrap_or_default(), steps: f.steps.or_else(|| rec.and_then(|r| r.steps)),
                 started: f.started.or_else(|| rec.and_then(|r| r.started)), updated: rec.and_then(|r| r.updated),
-                ended: if done { f.ended.or_else(|| rec.and_then(|r| r.updated)) } else { None }, record: f.path.is_some(), depth: None, task: None,
+                ended: if done { f.ended.or_else(|| rec.and_then(|r| r.updated)) } else { None }, record: f.path.is_some(), cli: false, depth: None, task: None,
             })
-        }).collect()
+        }).chain(clis).collect()
     }
     fn news(&mut self, rollouts: &mut Rollouts, again: bool) -> Option<Value> {
         let (all, reset) = (self.look(rollouts), again || self.sent.is_empty());
@@ -721,6 +743,7 @@ impl Tree {
         self.sent = all;
         line
     }
+    fn run(&self, id: &str) -> Option<&Run> { self.runs.values().flat_map(|r| &r.list).find(|r| r.id == id) }
     fn record_of(&self, agent: &str) -> Option<PathBuf> {
         let path = &self.records.get(agent)?.path;
         let full = path.with_file_name("transcript_full.jsonl");
@@ -810,7 +833,7 @@ fn shown(at: u64, i: usize, e: &Entry, all: bool) -> ShownEntry {
     let cut = !all && size > CLIP;
     ShownEntry { o: at, i, at: e.at, kind: e.kind, text: if cut { clip_chars(&e.text, CLIP) } else { e.text.clone() }, name: e.name.clone(), call: e.call.clone(), size: cut.then_some(size), error: e.error }
 }
-fn own_start(kind: ProviderKind, file: &mut File, len: u64) -> u64 {
+pub(crate) fn own_start(kind: ProviderKind, file: &mut File, len: u64) -> u64 {
     if kind != ProviderKind::Codex { return 0; }
     let (mut left, mut first) = (0, true);
     lines(file, 0, len, |_, b| { if std::mem::take(&mut first) { left = read_line(kind, b).inherited.unwrap_or(0); } left = left.saturating_sub(1); left > 0 }).ok().filter(|_| !first).unwrap_or(0)
@@ -829,6 +852,33 @@ fn page(kind: ProviderKind, path: &Path, end: Option<u64>, begins: Option<u64>) 
         if entries.len() >= PAGE || from == begins || size > MOST_TAIL { return Ok(Page { entries, start, whole: from == begins, next }); }
         size *= 4;
     }
+}
+
+fn run_entries(run: &Run) -> Vec<Entry> {
+    let mut out = Vec::new();
+    push_ne(&mut out, run.started, "prompt", run.asked.prompt.clone());
+    out.push(Entry { name: "command".to_owned(), call: run.id.clone(), ..entry(run.started, "tool", run.command.clone()) });
+    let said = run.said();
+    if !said.trim().is_empty() || run.ended.is_some() { out.push(Entry { call: run.id.clone(), error: run.state == State::Failed, ..entry(run.ended, "result", said) }); }
+    out
+}
+
+/// Whether the last turn of a task's session has ended, by its own record, and what it said last.
+pub(crate) fn answer(db: &Board, id: u32) -> Option<(State, String)> {
+    let (kind, path) = record(db, id)?;
+    let (mut state, mut said) = (State::Running, String::new());
+    let mut file = File::open(&path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let begins = own_start(kind, &mut file, len);
+    lines(&mut file, begins, len, |_, bytes| {
+        let line = read_line(kind, bytes);
+        for e in line.entries {
+            match e.kind { "prompt" => { said.clear(); state = State::Running; } "text" if !e.text.trim().is_empty() => { said = e.text; state = State::Running; } "tool" => state = State::Running, _ => {} }
+        }
+        if let Some(end) = line.end { state = end; }
+        true
+    }).ok()?;
+    Some((state, said))
 }
 
 struct Open { task: u32, agent: String, kind: ProviderKind, path: PathBuf, begins: u64, offset: u64 }
@@ -866,6 +916,7 @@ pub fn watch() -> (Sender<Ask>, Receiver<(&'static str, Value)>) {
 fn read(asked: &Receiver<Ask>, tell: &Sender<(&'static str, Value)>) {
     let (mut trees, mut rollouts, mut open, mut wanted): (Vec<Tree>, Rollouts, Vec<Open>, Vec<(u32, String)>) = Default::default();
     let (mut again, mut next) = (false, Instant::now());
+    let mut ran: HashMap<(u32, String), Value> = HashMap::new();
     loop {
         let first = match asked.recv_timeout(Duration::from_millis(if trees.iter().all(|t| t.read) { 250 } else { 1 })) {
             Ok(ask) => Some(ask), Err(RecvTimeoutError::Timeout) => None, Err(RecvTimeoutError::Disconnected) => return,
@@ -880,7 +931,7 @@ fn read(asked: &Receiver<Ask>, tell: &Sender<(&'static str, Value)>) {
                     }).collect();
                     for (id, t) in kept { if !t.sent.is_empty() && tell.send(("agents", json!({ "id": id, "reset": true, "agents": [], "gone": [] }))).is_err() { return; } }
                 }
-                Ask::Open(list) => { open.clear(); wanted = list; wanted.truncate(MOST_OPEN); }
+                Ask::Open(list) => { open.clear(); ran.clear(); wanted = list; wanted.truncate(MOST_OPEN); }
                 Ask::Before(task, agent, before) => if let Some(o) = open.iter().find(|o| o.task == task && o.agent == agent) {
                     let line = match page(o.kind, &o.path, Some(before), Some(o.begins)) {
                         Ok(p) => o.line("before", json!({ "entries": p.entries, "from": p.start, "whole": p.whole, "before": before })),
@@ -896,8 +947,16 @@ fn read(asked: &Receiver<Ask>, tell: &Sender<(&'static str, Value)>) {
                 Ask::Again => again = true,
             }
         }
+        ran.retain(|(task, agent), _| wanted.iter().any(|(t, a)| t == task && a == agent));
         wanted.retain(|(task, agent)| {
             let Some(tree) = trees.iter().find(|t| t.source.task == *task) else { return true };
+            // A command is part of another record, so all of it is sent again when it changes.
+            if let Some(run) = tree.run(agent) {
+                let entries: Vec<ShownEntry> = run_entries(run).iter().enumerate().map(|(i, e)| shown(i as u64, 0, e, true)).collect();
+                let line = json!({ "id": task, "agent": agent, "how": "start", "entries": entries, "from": 0, "whole": true, "path": tree.source.path });
+                if ran.get(&(*task, agent.clone())) != Some(&line) { let _ = tell.send(("agent_log", line.clone())); ran.insert((*task, agent.clone()), line); }
+                return true;
+            }
             let Some(path) = tree.record_of(agent) else { return true };
             let mut o = Open { task: *task, agent: agent.clone(), kind: tree.source.kind, path, begins: 0, offset: 0 };
             let _ = tell.send(("agent_log", o.start()));
@@ -997,6 +1056,7 @@ pub fn log(db: &Board, id: u32, live: bool, agent: &str) -> Result<Vec<Entry>> {
         (Some(_), Some(_)) => anyhow::bail!("More than one agent of #{id} starts with {agent}"),
         _ => anyhow::bail!("#{id} has no agent {agent}. See  entomatica agents {id}"),
     };
+    if let Some(run) = tree.run(&found) { return Ok(run_entries(run)); }
     let path = tree.record_of(&found).with_context(|| format!("{found} keeps no record of its own"))?;
     let mut file = File::open(&path).with_context(|| format!("Cannot read {}", path.display()))?;
     let len = file.metadata()?.len();

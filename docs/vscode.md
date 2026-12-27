@@ -57,7 +57,7 @@ The title bar keeps **Open Board in Editor** visible. Its **…** menu holds Add
 
 - **Order.** Press on a card and drag it up or down its list, in Control Desk, Lanes, Inbox, Focus and Table. Alt+Up and Alt+Down move a focused card in every layout; a workspace sorted by recent or by title keeps its own sort. A card moves with the subtasks drawn under it, and trades places only with cards of the same lane and the same parent. Escape gives a drag up. Only the order shown changes: no task changes state, and nothing is started, stopped, queued or moved to another lane. A card keeps the place you gave it until it runs again; a new card goes last in Queued and Running and first elsewhere. **Put every lane back in its own order**, in **Settings** under **Cards**, forgets it. On Control Desk, a queued card dropped on an agent at the top is assigned to it, and nothing starts.
 - **Card size.** **Settings** has **Card size in Lanes** under **Cards**: Compact (its title, one line and its buttons), Normal, or Roomy (more of what it last said, or its prompt).
-- **Parts of an open card.** **Settings**, under **Open card**, sets each part as **Shown**, **Collapsed** (folded under its heading until clicked) or **Hidden**: Prompts, Latest reply, What changed, Checks, Pull request, Agents and subtasks, Activity, Timeline, Screen, Its own list and Details. A hidden screen is not read; the box to type into a held session stays.
+- **Parts of an open card.** **Settings**, under **Open card**, sets each part as **Shown**, **Collapsed** (folded under its heading until clicked) or **Hidden**: Prompts, Latest reply, What changed, Checks, Pull request, Subtasks, Activity, Timeline, Screen, Its own list and Details. A hidden screen is not read; the box to type into a held session stays.
 - The order is kept in the board (`entomatica pref`), so every view of this board shows it. The size and the parts are kept with the look, so every board on this computer has them. What you had set on a board before 0.30.0 is taken over when that board next opens.
 - **Cards hold still.** In Lanes, while the pointer is over a lane or keyboard focus is in it, its cards keep their places: a task that changes or arrives does not move the one you are reading. A new one goes at the end. The lane lets go a moment after the pointer and the focus leave it. After you move a card, the lane holds again from its new order.
 
@@ -135,12 +135,16 @@ This needs the `entomatica` command that comes with this version.
 - **A task a session opened** says so on its card and in its Details: **Opened by #3 under #1's delegation**. The numbers open those cards.
 - **Who did what:** an open card has a **Delegation** fold, read from `entomatica show ID --json`: each thing a session did to another task, newest first, with its time and who did it. A task with no such record has no fold.
 
-## The agents a session starts
+## Subtasks on a card
 
 This needs the `entomatica` command that comes with this version. It works the same for Claude, Codex, Grok and Antigravity, and only reads the records they keep: nothing is sent to a session or its agents.
 
-- **On a card**, in every layout: how many agents its session started and how many are running, and a tree of those at work, each under the one that started it, with what it is doing now. Click the count for all of them.
-- **On the open card**, **Agents and subtasks** is one tree: every agent, every subtask, and all under them. Click an agent or a subtask to open it.
+- **Everything a task starts is a subtask:** another task, an agent of its own provider, and another provider's program that its session runs as a command, such as `codex exec` or `claude -p`. A command has a terminal mark and names its model.
+- **On a card**, in every layout, one line counts them all: **5 subtasks · 2 running · 1 needs you**. Click it to collapse or expand them. The board remembers it for each task, in every layout and window.
+- **Collapsed**, the subtasks that have cards of their own under it are put away as well. The counts of a lane still hold them, and one that needs you, or is open, stays in sight. A search or filter shows them all.
+- **Until you choose**, a card shows its subtasks at work, and **Show all** has the rest.
+- **On the open card**, **Subtasks** is the whole tree, with the same line. Click one to open it.
+- **Asking another provider:** ask a session to consult another provider's model, and it can open that as a subtask with one command (`entomatica consult`), which you can watch, open and stop.
 - **An agent's own card** shows who started it, its state, model and time, its own agents, and **Everything it did**: what it was told, thought, said, ran and got back, written on as it works. Click a tool to see its input and output. **Show earlier** reads further back, **Newest** goes to the end and stays there, and the names at the top lead back.
 
 ## A turn that leaves work running

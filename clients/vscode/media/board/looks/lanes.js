@@ -54,7 +54,7 @@ function makeLanesColumn(key, foldBtn) {
   const sec = el("section", { cls: `col ${cls}`, ariaLabel: word, data: { lane: key } }, head);
   holdLane(sec, () => key); return { sec, head, badge };
 }
-const syncLanesColumn = (col, model, g) => { setText(col.badge, String(g.cards.length)); syncLanesContent(col.sec, col.head, model, heldLane(g.key, col.sec, g)); };
+const syncLanesColumn = (col, model, g) => { setText(col.badge, String(g.all.length)); syncLanesContent(col.sec, col.head, model, heldLane(g.key, col.sec, g)); };
 
 function ensureLanesWide(slots) {
   if (slots.wideState) return slots.wideState;
@@ -103,12 +103,12 @@ function updateLanesBody(model, mode, slots) {
     for (const key of openKeys) {
       const g = model.byKey[key], col = w.lanes.get(key);
       if (!g.cards.length) { clearLaneAnchor(key); if (col.filled) { syncLanesContent(col.sec, col.head, model, g); col.filled = false; } colEls.push(col.emptyRail); }
-      else if (boardUi.folded.includes(key)) { clearLaneAnchor(key); setText(col.foldedBadge, String(g.cards.length)); colEls.push(col.foldedRail); }
+      else if (boardUi.folded.includes(key)) { clearLaneAnchor(key); setText(col.foldedBadge, String(g.all.length)); colEls.push(col.foldedRail); }
       else { col.filled = true; syncLanesColumn(col, model, g); colEls.push(col.sec); }
     }
     const done = model.byKey.done;
     if (boardUi.doneOpen) { syncLanesColumn(w.doneCol, model, done); colEls.push(w.doneCol.sec); }
-    else { clearLaneAnchor("done"); setText(w.railBadge, String(done.cards.length)); colEls.push(w.rail); }
+    else { clearLaneAnchor("done"); setText(w.railBadge, String(done.all.length)); colEls.push(w.rail); }
     const hasActiveCol = colEls.some((l) => l.matches(".col:is(.s-running, .s-review)"));
     w.cols.classList.toggle("has-active-col", hasActiveCol);
     const ordered = hasActiveCol
@@ -118,7 +118,7 @@ function updateLanesBody(model, mode, slots) {
   }
   const n = ensureLanesNarrow(slots), tab = STATUS_ORDER.includes(boardUi.tab) ? boardUi.tab : "";
   for (const g of model.groups) {
-    const t = n.tabs.get(g.key), c = String(g.cards.length);
+    const t = n.tabs.get(g.key), c = String(g.all.length);
     setText(t.countEl, c); if (t.btn.ariaLabel !== `${t.word}, ${c}`) t.btn.ariaLabel = `${t.word}, ${c}`; setAttr(t.btn, "aria-pressed", String(g.key === tab));
   }
   if (tab) { clearAllLaneAnchors("tab:" + tab); syncLanesContent(n.single, null, model, heldLane("tab:" + tab, n.single, model.byKey[tab])); syncChildren(n.panel, [n.single]); }

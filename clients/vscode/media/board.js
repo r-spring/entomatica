@@ -93,6 +93,7 @@ copyOnSelect.onRelease(() => { if (renderHeld) { renderHeld = false; queueRender
 function takePrefs(prefs) {
   state = { ...state, prefs: prefs && typeof prefs === "object" ? prefs : {} };
   const order = BoardOrder.take(boardPref("order", {})); if (JSON.stringify(order) !== JSON.stringify(boardUi.order)) boardUi.order = order;
+  const subtasks = takeSubtasks(boardPref("subtasks", {})); if (JSON.stringify(subtasks) !== JSON.stringify(boardUi.subtasks)) boardUi.subtasks = subtasks;
   takeBoardParts();
   const lists = {}; for (const k of Object.keys(state.prefs)) if (k.startsWith("ui.ws.")) { const v = boardPref(k.slice(3)); if (v && typeof v === "object") lists[k.slice(6)] = v; }
   Entomatica.loadLists(lists); startWhereLeft();

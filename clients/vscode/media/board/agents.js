@@ -1,5 +1,6 @@
-// Entomatica board page: per-task agent trees (strips on cards, combined subtask+agent tree in open
-// cards, and read-only agent log cards). Painted into [data-agents] / [data-agents-tree] slots.
+// Entomatica board page: a task's subtasks, whatever started them: other tasks, agents of its own
+// provider, and provider programs run as a command. One tree on every card and in the open card, and
+// read-only log cards. Painted into [data-agents] / [data-agents-tree] slots.
 (function (root) {
   "use strict";
   const STATE = {
@@ -29,8 +30,18 @@
     shown.forEach((n, i) => { const last = i === shown.length - 1, isOpen = n.kids.length > 0 && open(n); out.push({ node: n, lines, last, open: isOpen }); if (isOpen) flatten(n.kids, { open, pick }, [...lines, !last], out); });
     return out;
   }
-  function tally(agents) { const n = { all: 0, running: 0, quiet: 0, failed: 0, done: 0 }; for (const a of agents) if (!a.group) { n.all += 1; n[a.state === "running" || a.state === "quiet" || a.state === "failed" ? a.state : "done"] += 1; } return n; }
-  const tallyWords = (n) => { const w = n.all === 1 ? "agent" : "agents", head = n.running ? (n.running === n.all ? `${n.all} ${w} running` : `${n.running} of ${n.all} ${w} running`) : `${n.all} ${w}`; return [head, n.quiet && `${n.quiet} quiet`, n.failed && `${n.failed} failed`].filter(Boolean).join(" · "); };
+  // Every subtask in a tree but the groups, which only hold others. `column` gives a task's status.
+  function tally(nodes, column = (t) => t.status, n = { all: 0, running: 0, needs: 0, quiet: 0, failed: 0, done: 0 }) {
+    for (const k of nodes) {
+      if (!k.agent?.group) {
+        const s = k.sub ? column(k.sub) : k.agent.state;
+        n.all += 1; n[s === "needs-input" ? "needs" : s === "running" || s === "quiet" || s === "failed" ? s : "done"] += 1;
+      }
+      tally(k.kids, column, n);
+    }
+    return n;
+  }
+  const tallyWords = (n) => { return [`${n.all} ${n.all === 1 ? "subtask" : "subtasks"}`, n.running && `${n.running} running`, n.needs && `${n.needs} ${n.needs === 1 ? "needs" : "need"} you`, n.quiet && `${n.quiet} quiet`, n.failed && `${n.failed} failed`].filter(Boolean).join(" · "); };
   const duration = (s) => { s = Math.max(0, Math.floor(s)); return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`; };
   const tookOf = (a, now = Date.now() / 1000) => (!a.started ? "" : duration((a.state === "running" ? now : a.ended || a.updated || now) - a.started));
   function pair(entries) {
@@ -51,7 +62,7 @@
   if (typeof module === "object" && module.exports) { module.exports = pure; return; }
 
   const LOG_CAP = 500;
-  const agentsOf = new Map(), agentRevs = new Map(), folds = new Map(), strips = new Set(), openCalls = new Set();
+  const agentsOf = new Map(), agentRevs = new Map(), folds = new Map(), openCalls = new Set();
   let view = null, asked = "", log = null, queued = false, deferred = false, globalRev = 0, clearRev = 0, entrySeq = 0, anyShown = false, hasRunning = false;
   const has = (id) => !!agentsOf.get(String(id))?.size;
   const bumpTask = (id) => {
@@ -121,20 +132,22 @@
   function prune(ids) {
     for (const k of [...agentsOf.keys()]) if (!ids.has(k)) agentsOf.delete(k);
     for (const k of [...agentRevs.keys()]) if (!ids.has(k)) agentRevs.delete(k);
-    for (const k of [...strips.values()]) if (!ids.has(k)) strips.delete(k);
     for (const k of [...folds.keys()]) {
       const tid = k.startsWith("#") ? k.slice(1) : k.split(":")[0];
       if (!ids.has(tid)) folds.delete(k);
     }
     recomputeRunning();
   }
-  const reset = () => { agentsOf.clear(); agentRevs.clear(); folds.clear(); strips.clear(); openCalls.clear(); view = null; log = null; asked = ""; globalRev += 1; clearRev += 1; deferred = false; anyShown = false; hasRunning = false; };
+  const reset = () => { agentsOf.clear(); agentRevs.clear(); folds.clear(); openCalls.clear(); view = null; log = null; asked = ""; globalRev += 1; clearRev += 1; deferred = false; anyShown = false; hasRunning = false; };
 
   const stateIcon = (s) => el("span", { cls: `sti ${s.cls}`, title: s.tip ? `${s.word}. ${s.tip}` : s.word }, icon(s.icon));
   const lineMarks = (r) => (r.lines.length || !r.root ? el("span", { cls: "ag-g", attr: { "aria-hidden": "true" } }, r.lines.map((on) => el("i", { cls: on ? "v" : "" })), el("i", { cls: r.last ? "b last" : "b" })) : null);
   const tookEl = (a) => el("span", { cls: "ag-took", text: tookOf(a), title: a.started ? `Started ${stamp(a.started * 1000)}${a.ended ? `, ended ${stamp(a.ended * 1000)}` : ""}` : "", data: a.state === "running" && a.started ? { agSince: String(a.started) } : {} });
   const plural = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
   const modelOf = (a) => [modelName({ provider: a.provider, model: a.model || "" }), a.effort ? effortName(a.provider, a.effort) : ""].filter(Boolean).join(" · ");
+
+  // Programs that are not providers of this board can still be asked by one of its sessions.
+  const cliName = (a) => ({ gemini: "Gemini", copilot: "Copilot", opencode: "OpenCode", cursor: "Cursor" })[a.provider] || providerLabel(a);
 
   function rowEl(row, full) {
     const n = row.node, a = n.agent, t = n.sub;
@@ -146,48 +159,60 @@
           statusIcon(columnOf(t)), el("span", { cls: "ag-main" }, el("span", { cls: "ag-t" }, el("b", { text: `#${t.id}` }), ` ${t.title}`), full && t.doing ? el("span", { cls: "ag-doing", text: t.doing.text }) : null),
           full ? el("span", { cls: "ag-facts", text: [providerLabel(t), agentModel(t)].filter(Boolean).join(" · ") }) : null, el("span", { cls: "ag-took", text: word })), full ? cardStopButton(t) : null);
     }
-    const s = stateOf(a), work = a.state === "running", facts = [PLAIN.has(a.role) ? "" : a.role, full ? modelOf(a) : "", full && a.steps != null && !a.group ? plural(a.steps, "step") : "", row.open || !n.kids.length ? "" : `${size(n.kids)} under it`].filter(Boolean).join(" · ");
+    const s = stateOf(a), work = a.state === "running", facts = [PLAIN.has(a.role) ? "" : a.role, a.cli ? "command" : "", full || a.cli ? modelOf(a) || cliName(a) : "", full && a.steps != null && !a.group ? plural(a.steps, "step") : "", row.open || !n.kids.length ? "" : `${size(n.kids)} under it`].filter(Boolean).join(" · ");
     return el("li", { cls: `ag-row ${s.cls}${a.group ? " ag-group" : ""}`, data: { provider: a.provider } }, lineMarks(row), fold,
-      el("button", { type: "button", cls: "ag-open", title: [a.title, s.word, a.role, modelOf(a), a.doing].filter(Boolean).join("\n"), data: { focusKey: `ag:${n.key}` }, onclick: (e) => { e.stopPropagation(); show(n.task, a.id); } },
-        stateIcon(s), el("span", { cls: "ag-main" }, el("span", { cls: "ag-t", text: a.title }), work && a.doing ? el("span", { cls: "ag-doing", text: a.doing }) : null),
+      el("button", { type: "button", cls: "ag-open", title: [a.title, s.word, a.cli ? "A provider’s program that the session ran as a command" : a.role, modelOf(a), a.doing].filter(Boolean).join("\n"), data: { focusKey: `ag:${n.key}` }, onclick: (e) => { e.stopPropagation(); show(n.task, a.id); } },
+        stateIcon(s), a.cli ? el("span", { cls: "sti", attr: { "aria-hidden": "true" } }, icon("term")) : null, el("span", { cls: "ag-main" }, el("span", { cls: "ag-t", text: a.title }), work && a.doing ? el("span", { cls: "ag-doing", text: a.doing }) : null),
         facts ? el("span", { cls: "ag-facts", text: facts }) : null, work ? null : el("span", { cls: "ag-word", text: s.word }), a.group && !a.started ? null : tookEl(a)));
   }
   const rowSig = (r, full) => { const n = r.node, a = n.agent; return `${full ? 1 : 0}${r.open ? 1 : 0}${r.last ? 1 : 0}${r.root ? 1 : 0}${r.lines.map((v) => (v ? 1 : 0)).join("")}|${size(n.kids)}|${modelsRev}|${a ? JSON.stringify([a.title, a.role, a.state, a.doing, a.steps, a.model, a.effort, a.ended]) : `${taskSig(n.sub)}|${state.command}`}`; };
   const drawRows = (list, rows, full) => reconcileKeyed(list, rows, (r) => r.node.key, (r) => rowSig(r, full), (r) => rowEl(r, full));
   const opener = (total) => (n) => folds.get(n.key) ?? (total <= SHORT || n.kids.some((k) => k.work));
 
-  const strip = (t) => el("div", { cls: "ag-strip", hidden: true, data: { agents: t.id } });
-  function paintStrip(node) {
-    const id = node.dataset.agents, own = agentsOf.get(id), rev = `${agentRevs.get(id) || 0}|${modelsRev}`;
-    if (!own?.size) {
-      if (!node.hidden) { node.hidden = true; node.replaceChildren(); node._ag = null; }
-      node._agRev = rev;
-      return;
-    }
-    if (node._agRev === rev && !node.hidden && node._ag && node.contains(node._ag.head)) return;
-    node.hidden = false; node._agRev = rev;
-    if (!node._ag || !node.contains(node._ag.head)) {
-      const head = el("button", { type: "button", cls: "ag-head", data: { focusKey: `ags:${id}` }, onclick: (e) => { e.stopPropagation(); strips[strips.has(id) ? "delete" : "add"](id); bumpTask(id); paint(); } }), list = el("ul", { cls: "ag-rows", ariaLabel: "Agents" });
-      node.replaceChildren(head, list); node._ag = { head, list, text: "" };
-    }
-    const { head, list } = node._ag, whole = strips.has(id), nodes = forest(agentsOf, id), n = tally(own.values());
-    const compact = node.closest(".op-row, .st-task");
-    let rows = whole ? flatten(nodes, { open: opener(size(nodes)) }) : compact ? [] : flatten(nodes, { pick: (k) => k.work });
-    const left = whole ? 0 : rows.slice(STRIP).filter((r) => !r.node.agent.group && r.node.agent.state === "running").length;
-    if (!whole) rows = rows.slice(0, STRIP);
-    const label = `${tallyWords(n)}${left > 0 ? ` · ${left} more at work` : ""}`, key = `${label}|${whole}`;
-    if (node._ag.text !== key) { node._ag.text = key; head.replaceChildren(icon(whole ? "down" : "right"), icon("branch"), el("span", { text: label })); head.title = whole ? (compact ? "Collapse agents" : "Show only the agents at work") : "Show every agent this session started"; setAttr(head, "aria-expanded", String(whole)); }
-    drawRows(list, rows, false);
+  // `nest` says where a card's subtasks have cards of their own: "lane", when they have its status and
+  // follow it, or "card", when they are all drawn inside it. Those are counted here and not listed twice.
+  const strip = (t, nest = "lane") => el("div", { cls: "ag-strip", hidden: true, data: { agents: t.id, nest } });
+  const chosen = (id) => boardUi.subtasks[id];
+  const headOf = (id) => el("button", { type: "button", cls: "ag-head", data: { focusKey: `ags:${id}` }, onclick: (e) => { e.stopPropagation(); setSubtasksOpen(id, e.currentTarget.getAttribute("aria-expanded") !== "true"); } });
+  function drawHead(head, label, open) {
+    const key = `${label}|${open}`; if (head._key === key) return;
+    head._key = key; head.replaceChildren(icon(open ? "down" : "right"), icon("branch"), el("span", { text: label }));
+    head.title = open ? "Collapse its subtasks" : "Expand its subtasks"; setAttr(head, "aria-expanded", String(open));
   }
-  const section = (t) => (!has(t.id) && !(state.tasks || []).some((k) => k.parentId === t.id) ? null : el("ul", { cls: "ag-rows ag-tree", ariaLabel: "Agents and subtasks", data: { agentsTree: t.id } }));
+  function paintStrip(node) {
+    const id = node.dataset.agents, rev = `${clearRev}|${agentRevs.get(id) || 0}|${modelsRev}|${boardTasksRev}|${chosen(id)}|${state.command || ""}`;
+    if (node._agRev === rev && (node.hidden || (node._ag && node.contains(node._ag.head)))) return;
+    node._agRev = rev;
+    const nodes = has(id) || renderKidsByParent.has(id) ? forest(agentsOf, id, state.tasks || []) : [];
+    if (!nodes.length) { if (!node.hidden) { node.hidden = true; node.replaceChildren(); node._ag = null; } return; }
+    node.hidden = false;
+    if (!node._ag || !node.contains(node._ag.head)) {
+      const head = headOf(id), list = el("ul", { cls: "ag-rows", ariaLabel: "Subtasks" }), all = el("button", { type: "button", cls: "link ag-all", title: "Show every subtask, finished ones too", data: { focusKey: `aga:${id}` }, onclick: (e) => { e.stopPropagation(); setSubtasksOpen(id, true); } });
+      node.replaceChildren(head, list, all); node._ag = { head, list, all };
+    }
+    const { head, list, all } = node._ag, own = renderTasksById.get(id), here = own && columnOf(own), n = tally(nodes, columnOf);
+    const nested = (k) => !!k.sub && (node.dataset.nest === "card" || columnOf(k.sub) === here), listed = nodes.filter((k) => !nested(k)), total = size(listed);
+    const compact = node.closest(".op-row, .st-task"), pick = chosen(id);
+    let rows = pick === 1 ? flatten(listed, { open: opener(total) }) : pick === 0 || compact ? [] : flatten(listed, { pick: (k) => k.work || (k.sub && columnOf(k.sub) !== "done") }).slice(0, STRIP);
+    const open = pick === 1 || (pick !== 0 && (rows.length > 0 || listed.length < nodes.length));
+    drawHead(head, tallyWords(n), open);
+    drawRows(list, rows, false);
+    all.hidden = pick !== undefined || !open || rows.length >= total; setText(all, `Show all ${total}`);
+  }
+  const section = (t) => {
+    if (!has(t.id) && !renderKidsByParent.has(t.id)) return null;
+    return el("div", { cls: "ag-strip ag-whole" }, headOf(t.id), el("ul", { cls: "ag-rows ag-tree", ariaLabel: "Subtasks", data: { agentsTree: t.id } }));
+  };
   const findNode = (nodes, key) => { for (const n of nodes) { const hit = n.key === key ? n : findNode(n.kids, key); if (hit) return hit; } return null; };
   function paintTree(list) {
     const id = list.dataset.agentsTree, under = list.dataset.under || "";
-    const rev = `${clearRev}|${agentRevs.get(id) || 0}|${modelsRev}|${under ? "" : (state.command || "")}`;
+    const rev = `${clearRev}|${agentRevs.get(id) || 0}|${modelsRev}|${under ? "" : `${chosen(id)}|${state.command || ""}`}`;
     if (list._agRev === rev && (under || list._agTasksRev === boardTasksRev)) return;
     list._agRev = rev; if (!under) list._agTasksRev = boardTasksRev;
     let nodes = forest(agentsOf, id, under ? null : state.tasks || []); if (under) nodes = findNode(nodes, `${id}:${under}`)?.kids || [];
     drawRows(list, flatten(nodes, { open: opener(size(nodes)) }).map((r) => ({ ...r, root: false })), true);
+    const head = under ? null : list.parentNode?.querySelector(":scope > .ag-head");
+    if (head) { const open = chosen(id) !== 0; drawHead(head, tallyWords(tally(nodes, columnOf)), open); list.hidden = !open; }
     const sec = list.closest(".ag-kids"); if (sec) sec.hidden = !nodes.length;
   }
 
@@ -225,7 +250,7 @@
       keepFocus(() => head.replaceChildren(
         el("div", { cls: "ag-crumbs", attr: { role: "navigation" }, ariaLabel: "Who started it" }, crumbs(id, agent)),
         el("h2", { cls: "d-title", text: a?.title || "This agent is no longer there" }),
-        ...(a ? [el("div", { cls: "d-meta" }, el("span", { cls: `pill ${s.cls}`, title: s.tip || s.word }, icon(s.icon), s.word), a.group ? null : agentTag({ provider: a.provider, model: a.model || "", effort: a.effort || "" }, "short"), el("div", { cls: "chips" }, [a.role, a.steps != null && !a.group ? plural(a.steps, "step") : ""].filter(Boolean).map((c) => chipEl(c))), tookEl(a)), a.state === "running" && a.doing ? el("p", { cls: "ln live" }, el("span", { text: a.doing })) : null] : []).filter(Boolean)));
+        ...(a ? [el("div", { cls: "d-meta" }, el("span", { cls: `pill ${s.cls}`, title: s.tip || s.word }, icon(s.icon), s.word), a.group ? null : agentTag({ provider: a.provider, model: a.model || "", effort: a.effort || "" }, "short"), el("div", { cls: "chips" }, [a.cli ? "Command" : a.role, a.steps != null && !a.group ? plural(a.steps, "step") : ""].filter(Boolean).map((c) => chipEl(c))), tookEl(a)), a.state === "running" && a.doing ? el("p", { cls: "ln live" }, el("span", { text: a.doing })) : null] : []).filter(Boolean)));
     }
     node.querySelector(".ag-work").hidden = !!a && !a.record; paintLog(node.querySelector(".ag-log"), id, agent);
   }
@@ -266,9 +291,10 @@
     if (view && !viewed()) leave();
     const want = view ? `${view.id}:${view.agent}` : "";
     if (want !== asked) { asked = want; send("agentOpen", view ? { id: Number(view.id), agent: view.agent } : {}); }
-    if (agentsOf.size || anyShown) {
+    if (agentsOf.size || renderKidsByParent.size || anyShown) {
+      anyShown = true;
       for (const n of boardRoot.querySelectorAll("[data-agents]")) paintStrip(n);
-      if (!agentsOf.size) anyShown = false;
+      if (!agentsOf.size && !renderKidsByParent.size) anyShown = false;
     }
     if (boardUi.sel) for (const n of boardRoot.querySelectorAll("[data-agents-tree]")) paintTree(n);
     if (view) for (const n of boardRoot.querySelectorAll(".ag-card")) paintCard(n);

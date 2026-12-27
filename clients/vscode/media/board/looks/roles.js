@@ -67,7 +67,7 @@
       const symbol = { "card.worktree": "branch", "card.bypass": "shield", "card.waitsFor": "clock" }[chip.dataset.part];
       if (symbol) chip.prepend(icon(symbol));
     }
-    const family = [tree?.parentId && "↳ #" + tree.parentId, tree?.totalKids && plural(tree.totalKids, "subtask")].filter(Boolean).join(" · ");
+    const family = tree?.parentId ? "↳ #" + tree.parentId : "";
     const marks = partKept(PARTS.get("card.chipsMost")) != null ? capChips(notes, partValue("card.chipsMost")) : notes;
     const effort = t.effort && effortName(t.provider, t.effort);
     const showLine = line && ![t.title, "Not started", "Working", "Finished", "Turn ended"].includes(line);
@@ -78,7 +78,7 @@
       box("op-facts", asPart("card.place", text("op-place", location(t)))),
       asPart("card.age", ageSpan(m.age, "short")),
       box("role-actions", details, m.main, m.stop, m.more),
-      (showLine || marks.length || family) && box("op-context", family && text("op-family", family, tree.kidSummary || tree.parentTitle), marks, showLine && text("op-line " + m.line.kind, line, question || m.line.title)), BoardAgents.strip(t));
+      (showLine || marks.length || family) && box("op-context", family && text("op-family", family, tree.parentTitle), marks, showLine && text("op-line " + m.line.kind, line, question || m.line.title)), BoardAgents.strip(t));
   }
 
   function starterForm() {
@@ -128,7 +128,7 @@
         sections.set(g.key, rec = { rows, section, count });
       }
       if (simple && g.key === "done" && (boardUi.query || g.cards.some((t) => t.id === boardUi.sel))) rec.section.open = true;
-      setText(rec.count, String(g.cards.length));
+      setText(rec.count, String(g.all.length));
       reconcileKeyed(rec.rows, g.cards, (t) => t.id, (t) => summarySig(t) + (simple ? "" : JSON.stringify(model.treeIndex.get(t.id))),
         (t) => simple ? starterTask(t) : operatorTask(t, model.treeIndex.get(t.id)));
       nodes.push(rec.section);

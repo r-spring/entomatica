@@ -36,7 +36,7 @@ fn main() {
         std::process::exit(Command::new(next).args(env::args_os().skip(1)).status().unwrap().code().unwrap_or(1));
     }
     let wanted: Vec<String> = env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
-    let checks: [(&str, fn()); 28] = [
+    let checks: [(&str, fn()); 29] = [
         ("migration", migration),
         ("held", held),
         ("frames", frames),
@@ -63,6 +63,7 @@ fn main() {
         ("stopping", stopping),
         ("rename_done", rename_done),
         ("delegation", delegation),
+        ("consult", consult),
         ("background", background),
         ("consoles", consoles),
     ];
@@ -3792,6 +3793,21 @@ fn delegation() {
     assert!(refused(lead, &["stop", "2"]).contains("Task #2 is not below #1"));
     assert!(run(lead, &["stop", "6"]).contains("#6 is stopping"));
     until("#6 to be in Review", || bench.task(6)["state"] == "review");
+}
+
+// A session asks a model of another provider with one command: a subtask the user can see, which it
+// waits for, whose answer it prints and which is done once it has answered.
+fn consult() {
+    let bench = Bench::new("consult-");
+    bench.ok(&["init", "3"]);
+    bench.ok(&["add", "--provider", "claude", "--permission", "ask", "--prompt", "Lead the work", "Lead"]);
+    let said = bench.inside("1", &["consult", "--provider", "codex", "--prompt", "Is it right?", "--timeout", "30", "Second view"]);
+    assert!(said.trim_end().ends_with("\nAll done."), "{said}");
+    let child = bench.task(2);
+    assert_eq!((child["parent"].as_u64(), child["provider"].as_str(), child["permission"].as_str(), child["state"].as_str()), (Some(1), Some("codex"), Some("ask"), Some("done")), "{child}");
+    // Antigravity has no "ask", so its subtask starts with the widest it has that is no wider.
+    bench.inside("1", &["add", "--provider", "antigravity", "--prompt", "Look", "Narrower"]);
+    assert_eq!(bench.task(3)["permission"], "plan");
 }
 
 // A Claude turn that ends while work it started still runs stays in Running, with what it waits

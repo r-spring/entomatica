@@ -268,3 +268,62 @@ fn the_feed_follows_an_agent_as_it_works() {
     drop(input);
     assert!(feed.wait().unwrap().success());
 }
+
+// A provider's program that a session, or an agent of its own, ran as a command is in the tree as well,
+// with the model it was asked for, how it ended, and what it was told and said.
+#[test]
+fn a_provider_program_run_as_a_command_is_in_the_tree() {
+    let place = Place::new();
+    for title in ["Claude", "Codex", "Grok", "Antigravity"] {
+        place.ok(&["add", title]);
+    }
+    let got = |id: &str, text: &str, error: bool| json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": id, "content": text, "is_error": error }] } });
+    let bash = |id: &str, command: &str| did("Bash", id, json!({ "command": command, "description": "Ask another model" }));
+    let main = place.write("claude/p/s1.jsonl", &[
+        asked("Consult the others"),
+        bash("c1", "codex exec -m gpt-6.2-sol 'Is it right?'"), got("c1", "It is.", false),
+        bash("c2", "grok -m grok-4.7 -p 'And this?'"), got("c2", "Exit code 1\nNo sign-in", true),
+        bash("c3", "agy --print 'Long one'"), got("c3", "Command running in background with ID: b77. Output is being written to: nowhere", false),
+        bash("c4", "gemini -p 'Other long one'"), got("c4", "Command running in background with ID: b78. Output is being written to: nowhere", false),
+        json!({ "type": "queue-operation", "operation": "enqueue", "content": "<task-notification>\n<task-id>b78</task-id>\n<status>completed</status>\n</task-notification>" }),
+        bash("c5", "rg 'claude -p' docs"), got("c5", "docs/a.md", false),
+    ]);
+    place.write("claude/p/s1/subagents/agent-a1.jsonl", &[asked("Check"), bash("d1", "claude -p --model opus 'Below an agent'")]);
+    place.write("claude/p/s1/subagents/agent-a1.meta.json", &[json!({ "agentType": "Explore", "description": "Checker" })]);
+    place.session(1, "claude", "running", &main);
+    let ran = |code: i64, command: &str| json!({ "type": "event_msg", "payload": { "type": "item_completed", "item": { "type": "CommandExecution", "id": "exec-1", "command": ["pwsh", "-Command", command], "status": "completed", "exit_code": code, "aggregated_output": "Looks fine" } } });
+    let main = codex_thread(&place, "01a2a457-103e-77f2-b02d-000000000001", "", "", &[
+        json!({ "type": "response_item", "payload": { "type": "custom_tool_call", "name": "exec", "call_id": "x1", "input": "await tools.exec_command({cmd:`claude -p --model opus 'Second view'`})" } }),
+        ran(0, "claude -p --model opus 'Second view'"),
+    ]);
+    place.session(2, "codex", "review", &main);
+    let main = place.write("grok/sessions/cwd/g1/chat_history.jsonl", &[
+        json!({ "type": "assistant", "content": "", "tool_calls": [{ "id": "k1", "name": "run_terminal_command", "arguments": "{\"command\":\"codex exec 'From Grok'\"}" }] }),
+        json!({ "type": "tool_result", "tool_call_id": "k1", "content": "exit: 2\nno" }),
+    ]);
+    place.session(3, "grok", "review", &main);
+    let step = |n: u64, text: &str| json!({ "step_index": n, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": text });
+    let main = place.write("agy/brain/y1/.system_generated/logs/transcript.jsonl", &[
+        json!({ "step_index": 4, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{ "name": "read_file", "args": {} }, { "name": "run_command", "args": { "CommandLine": "\"claude -p 'From Antigravity'\"" } }] }),
+        step(5, "Command exited with code 9."), step(6, "Command exited with code 0.\n\nYes"),
+    ]);
+    place.session(4, "antigravity", "review", &main);
+
+    let tree = place.tree("1");
+    assert_eq!(tree.len(), 7, "A search for the words is no run: {tree:?}");
+    for (title, state) in [("Is it right?", "completed"), ("And this?", "failed"), ("Long one", "running"), ("Other long one", "completed")] {
+        assert_eq!(tree[title], row("", 1, state, 0), "{title}");
+    }
+    assert_eq!(tree["Below an agent"], row("a1", 2, "running", 0));
+    let rows: Vec<Value> = serde_json::from_str(&place.ok(&["agents", "1", "--json"])).unwrap();
+    let codex = rows.iter().find(|r| r["title"] == "Is it right?").unwrap();
+    assert_eq!((codex["provider"].as_str(), codex["model"].as_str(), codex["cli"].as_bool()), (Some("codex"), Some("gpt-6.2-sol"), Some(true)));
+    let log: Vec<Value> = serde_json::from_str(&place.ok(&["agents", "1", codex["id"].as_str().unwrap(), "--json"])).unwrap();
+    assert_eq!(log.iter().map(|e| e["text"].as_str().unwrap()).collect::<Vec<_>>(), ["Is it right?", "codex exec -m gpt-6.2-sol 'Is it right?'", "It is."]);
+
+    // Codex names the command twice, before and after: it is one run.
+    let tree = place.tree("2");
+    assert_eq!((tree.len(), &tree["Second view"]), (2, &row("", 1, "completed", 0)), "{tree:?}");
+    assert_eq!(place.tree("3")["From Grok"], row("", 1, "failed", 0));
+    assert_eq!(place.tree("4")["From Antigravity"], row("", 1, "completed", 0));
+}

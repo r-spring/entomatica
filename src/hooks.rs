@@ -271,8 +271,12 @@ pub(crate) fn delegation_brief(db: &Board, task: u32) -> Option<String> {
          {} in all ({} opened so far), {} level{} deep, {} running at once. When a task you opened ends \
          its turn, asks a question or ends, you are left a message (receive). Everything you do to \
          another task is recorded on both tasks, where the user reads it. Do not act on tasks you did \
-         not open.",
+         not open. To ask a model of any provider, when the user wants one consulted, run  consult \
+         --provider {} --prompt-file FILE  (and --model, --effort): it opens a subtask that the user \
+         can watch, waits and prints the answer, or says how to go on waiting. Prefer it to running \
+         another provider's program yourself.",
         n("open"), n("total"), grant["used"]["total"].as_u64().unwrap_or(0), n("depth"), if n("depth") == 1 { "" } else { "s" }, n("running"),
+        provider::PROVIDERS.join("|"),
     ))
 }
 
