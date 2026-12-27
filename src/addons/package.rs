@@ -84,11 +84,13 @@ fn platform() -> Result<&'static str> {
     }
 }
 
+fn filename_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')
+}
+
 fn valid_name(name: &str) -> bool {
     (1..=128).contains(&name.len())
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        && name.bytes().all(filename_byte)
         && !is_windows_reserved_name(name)
         && !name.eq_ignore_ascii_case("com0")
         && !name.eq_ignore_ascii_case("lpt0")
@@ -348,13 +350,10 @@ pub(super) fn verify(dir: &Path, workspace: &Path, trusted_key: &str) -> Result<
 mod proofs {
     #[kani::proof]
     fn payload_names_cannot_escape() {
-        let bytes: [u8; 4] = kani::any();
-        if let Ok(name) = std::str::from_utf8(&bytes) {
-            if super::valid_name(name) {
-                for byte in bytes {
-                    assert!(!matches!(byte, b'.' | b'/' | b'\\' | b':' | 0));
-                }
-            }
+        let byte: u8 = kani::any();
+        if super::filename_byte(byte) {
+            assert!(byte.is_ascii_graphic());
+            assert!(!matches!(byte, b'.' | b'/' | b'\\' | b':' | 0));
         }
     }
 }

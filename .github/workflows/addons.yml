@@ -23,7 +23,16 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - run: cargo build --locked --example addon-counter
+      - name: Locate the counter from Cargo's artifact record
+        shell: pwsh
+        run: |
+          $records = cargo build --locked --example addon-counter --message-format=json-render-diagnostics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $fixture = @($records | ConvertFrom-Json | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'addon-counter' -and $_.executable
+          })
+          if ($fixture.Count -ne 1 -or !(Test-Path -LiteralPath $fixture[0].executable -PathType Leaf)) { throw 'Missing counter artifact' }
+          "ENTOMATICA_TEST_COUNTER=$($fixture[0].executable)" | Add-Content -LiteralPath $env:GITHUB_ENV
       - run: 'cargo test --locked --lib addons::'
       - run: cargo test --locked --lib addons::counter_test::session_with_counter -- --ignored --exact
       - name: Linux static counter containment

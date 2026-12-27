@@ -113,13 +113,10 @@ fn host_contract() -> Result<()> {
 #[test]
 #[ignore = "requires the remote CI addon-counter example build"]
 fn session_with_counter() -> Result<()> {
-    let binary = std::env::current_exe()?;
-    let examples = binary
-        .parent()
-        .and_then(|p| p.parent())
-        .context("missing target directory")?
-        .join("examples");
-    let fixture = examples.join(format!("addon-counter{}", std::env::consts::EXE_SUFFIX));
+    let fixture = std::env::var_os("ENTOMATICA_TEST_COUNTER")
+        .context("CI must supply Cargo's addon-counter artifact path")?;
+    ensure!(std::path::Path::new(&fixture).is_absolute() && std::path::Path::new(&fixture).is_file(),
+            "missing counter fixture");
     let dir = tempfile::tempdir()?;
     let mut command = Command::new(fixture);
     command

@@ -270,7 +270,7 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
         grants::allow_delivery(
             &grants::Grant {
                 user_activated: s.live(),
-                trusted: fs::read_to_string(&marker).is_ok_and(|v| v == trusted_path),
+                trusted: home::trusted_mark(&marker, &trusted_path),
                 package_approved: s.id == m.id && s.version == m.version,
                 approved_generation: epoch,
                 current_generation: s.generation,
