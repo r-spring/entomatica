@@ -208,7 +208,16 @@ fn stand_in(name: &str) -> i32 {
         "pid": std::process::id(),
         "program": env::current_exe().unwrap(),
     });
-    fs::write(record.join(format!("{name}.json")), about.to_string()).unwrap();
+    // Two may start at once, as when a sign-in is asked who it is and what it has used. Each record
+    // is put in place whole: written over each other, the longer one would leave its end behind.
+    let whole = record.join(format!("{name}.{}.new", std::process::id()));
+    fs::write(&whole, about.to_string()).unwrap();
+    let mut tries = 0;
+    while let Err(error) = fs::rename(&whole, record.join(format!("{name}.json"))) {
+        tries += 1;
+        assert!(tries < 100, "{name} could not leave its record: {error}");
+        thread::sleep(Duration::from_millis(20));
+    }
     let value = |flag: &str| {
         args.iter()
             .position(|a| a == flag)
@@ -3725,6 +3734,26 @@ fn delegation() {
     run(lead, &["stop", "5"]);
     until("#5 to be in Review", || bench.task(5)["state"] == "review");
 
+    // A session deletes a task it opened that has never run, and no other: not its own, not one it
+    // did not open, not one that has run, and not one another task waits for.
+    run(None, &["delegate", "1", "--open", "9"]);
+    let opened = |args: &[&str]| -> String {
+        let said = run(lead, args);
+        said.split("Queued #").nth(1).unwrap().chars().take_while(char::is_ascii_digit).collect()
+    };
+    let spare = opened(&["add", "--prompt", "Spare", "Spare"]);
+    let after = opened(&["add", "--prompt", "Later", "--after", &spare, "Later"]);
+    assert!(refused(lead, &["delete", "1"]).contains("this session's own task"));
+    assert!(refused(lead, &["delete", "2"]).contains("Task #2 is not below #1"));
+    assert!(refused(lead, &["delete", "5"]).contains("has run"));
+    assert!(refused(lead, &["delete", &spare]).contains(&format!("Task #{after} waits for #{spare}")));
+    for id in [&after, &spare] {
+        assert!(run(lead, &["delete", id]).contains(&format!("#{id} deleted")));
+        assert!(refused(None, &["show", id]).contains("Unknown task"));
+    }
+    assert!(run(None, &["show", "1"]).contains(&format!("Deleted #{spare} \"Spare\"")));
+    assert_eq!(bench.task(5)["state"], "review");
+
     // Taken back, the next request is refused.
     run(None, &["delegate", "1", "--off"]);
     let said = refused(lead, &["stop", "3"]);
@@ -4770,7 +4799,7 @@ fn fenced() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["matcher"] == "Bash|PowerShell")
+        .find(|entry| entry["matcher"] == "Bash|PowerShell|Monitor")
         .expect("no guard in the session's settings")
         .to_string();
     assert!(guard.contains("fence") && guard.contains("--task"), "{guard}");

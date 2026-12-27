@@ -266,7 +266,8 @@ pub(crate) fn delegation_brief(db: &Board, task: u32) -> Option<String> {
          with a permission no wider than its parent's); start it with  start ID  (it runs held or in its \
          provider's panel, where the user can watch it); stop it with  stop ID; change one that has not \
          started with  edit ID  and --prompt-file, --model, --effort or a narrower --permission; close one \
-         in Review whose work is in the project's branch already with  close ID. Limits: {} open at once, \
+         in Review whose work is in the project's branch already with  close ID; delete one that is \
+         queued and has never run with  delete ID. Limits: {} open at once, \
          {} in all ({} opened so far), {} level{} deep, {} running at once. When a task you opened ends \
          its turn, asks a question or ends, you are left a message (receive). Everything you do to \
          another task is recorded on both tasks, where the user reads it. Do not act on tasks you did \

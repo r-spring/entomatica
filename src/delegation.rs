@@ -154,6 +154,11 @@ fn both(db: &Connection, actor: u32, target: u32, mine: &str, theirs: &str) -> R
     note_on(db, target, Some(actor), target, theirs)
 }
 
+/// The deleted task's own record is gone with it, so its title is kept on the record of `actor`.
+pub(super) fn note_deleted(db: &Connection, actor: u32, target: u32, title: &str) -> Result<()> {
+    note_on(db, actor, Some(actor), target, &format!("Deleted #{target} \"{title}\", which had never run"))
+}
+
 pub(super) fn admit(db: &Connection, parent_id: u32, opener: u32, permission: Option<&str>) -> Result<Option<(u32, String)>> {
     let Some((holder_id, levels)) = holder(db, parent_id)? else { return Ok(None) };
     let own: String = db.query_row("SELECT permission FROM tasks WHERE id=?1", [opener], |r| r.get(0))

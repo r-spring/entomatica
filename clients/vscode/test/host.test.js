@@ -1260,6 +1260,8 @@ test('with 0.28.1 a window with a board connects Codex\u2019s panel by itself, o
       s.client.codexAttemptedAt = 0;
       s.client.tick();
       await new Promise((done) => setTimeout(done, 50));
+      // A slow disk takes longer than that: what it is writing is waited for.
+      for (let i = 0; i < 500 && s.client.codexWriting; i += 1) await new Promise((done) => setTimeout(done, 10));
       return s.updates.map((u) => [u.section + '.' + u.key, u.value]);
     };
     s.wrote = await s.settle();
