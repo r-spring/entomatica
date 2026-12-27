@@ -1634,7 +1634,8 @@ mod opt_tests {
         drop(claim);
 
         git_ok(&wt, &["checkout", "-qb", "public-release"]);
-        let err = finish(&mut db, id, &Options::default()).expect_err("wrong branch must stop Finish");
+        fs::write(wt.join("loose.txt"), "loose\n").unwrap();
+        let err = finish(&mut db, id, &Options::default()).expect_err("loose work on another branch must stop Finish");
         let msg = format!("{err:#}");
         assert!(
             msg.contains("public-release") && msg.contains(&format!("checkout entomatica/{id}")),
