@@ -1,0 +1,66 @@
+/* What the timeline workspaces share: colors of activity, tables and panes a person can size and move,
+   Follow and the legend. New to this project. This file is GPLv3, as the rest of the page. */
+#board[data-workspace] {
+  /* Reading, editing, commands and sub-agents were checked against each other for color blindness, dark and light.
+     Waiting is hatched and pale: only work is solid. Settings > Colors changes them (--act-*). */
+  --a-look: var(--act-look, #4a90ee); --a-edit: var(--act-edit, #0a8a55); --a-run: var(--act-run, #c29700); --a-agents: var(--act-agents, #dd4f9e); --a-think: var(--act-think, #8d95a1);
+  --a-idle: var(--act-idle, var(--w-muted)); --a-back: var(--w-running); --a-ask: var(--w-needs-input); --a-queued: var(--w-queued); --a-off: var(--w-muted); --a-bad: #ff6b6b;
+  &[data-tone=light] { --a-look: var(--act-look, #257de0); --a-edit: var(--act-edit, #00805f); --a-run: var(--act-run, #b87a00); --a-agents: var(--act-agents, #d9489a); --a-think: var(--act-think, #7d8490); --a-bad: #c62828; }
+}
+.tk-swatch, .tk-fill {
+  --k: var(--a-think); background: var(--k);
+  &[data-k=look] { --k: var(--a-look); } &[data-k=edit] { --k: var(--a-edit); } &[data-k=run] { --k: var(--a-run); } &[data-k=agents] { --k: var(--a-agents); }
+  &[data-k=ask] { --k: var(--a-ask); } &[data-k=idle] { --k: var(--a-idle); } &[data-k=back] { --k: var(--a-back); } &[data-k=queued] { --k: var(--a-queued); } &[data-k=off] { --k: var(--a-off); }
+  &:is([data-k=idle], [data-k=back]) { background: repeating-linear-gradient(135deg, var(--k) 0 1.5px, transparent 1.5px 5px), color-mix(in srgb, var(--k) 18%, transparent); }
+  &:is([data-k=queued], [data-k=off]) { background: linear-gradient(var(--k), var(--k)) 0 100% / 100% 2px no-repeat, color-mix(in srgb, var(--k) 10%, transparent); }
+}
+.tk-swatch { display: inline-block; flex: none; width: 11px; height: 11px; border-radius: 2px; }
+
+/* A table: the head and every row share the columns kept in --tk-cols. */
+.tk-cols { display: grid; grid-template-columns: var(--tk-cols); min-width: min-content; }
+.tk-cell { min-width: 0; overflow: hidden; }
+.tk-head { position: sticky; top: 0; z-index: 5; background: var(--w-surface); border-bottom: 1px solid var(--w-rule); color: var(--w-muted); font: 600 12px/1.2 var(--w-ui); min-height: 28px; }
+.tk-h { position: relative; display: flex; align-items: stretch; min-width: 0; border-right: 1px solid var(--w-rule); &:last-child { border-right: 0; }
+  &.tk-moving { opacity: .45; } &.tk-before::before, &.tk-after::after { content: ""; position: absolute; z-index: 7; inset-block: 0; width: 3px; background: var(--w-accent); } &.tk-before::before { left: 0; } &.tk-after::after { right: 0; } }
+.tk-grip { flex: 0 1 auto; min-width: 0; padding: 5px 9px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; border: 0; background: none; color: inherit; font: inherit; cursor: grab; touch-action: none;
+  &:hover { color: var(--w-ink); } }
+.tk-h > .tk-grip:only-child, .tk-h > .tk-grip:has(+ .tk-edge) { flex: 1; }
+.tk-edge { position: relative; flex: none; z-index: 6; touch-action: none; background: transparent; border-radius: 0;
+  &::after { content: ""; position: absolute; background: var(--w-rule); transition: background-color .12s; } &:is(:hover, :focus-visible)::after { background: var(--w-accent); } }
+.tk-edge-x { width: 9px; cursor: col-resize; &::after { inset: 0 4px; } } .tk-edge-y { height: 9px; cursor: row-resize; &::after { inset: 4px 0; } }
+.tk-h .tk-edge { position: absolute; right: -5px; inset-block: 0; &::after { background: transparent; inset: 0 3px; } &:is(:hover, :focus-visible)::after { background: var(--w-accent); } }
+body.tk-pulling { user-select: none; cursor: grabbing; &:has(.tk-edge-x:active) { cursor: col-resize; } &:has(.tk-edge-y:active) { cursor: row-resize; } }
+
+/* Panes beside each other, or under each other in a narrow board. */
+.tk-dock { display: flex; min-width: 0; min-height: 0; height: 100%; width: 100%; } .tk-dock-y { flex-direction: column; }
+.tk-pane { position: relative; display: flex; flex-direction: column; min-height: 0; overflow: hidden; background: var(--w-background); &.tk-moving { opacity: .5; } &.tk-over { outline: 2px solid var(--w-accent); outline-offset: -2px; } }
+.tk-pane-top { display: flex; align-items: center; gap: 4px; flex: none; min-height: 30px; padding-right: 6px; border-bottom: 1px solid var(--w-rule); background: var(--w-surface); color: var(--w-muted); font: 650 12px/1.2 var(--w-ui); > .tk-grip { flex: 1; } }
+.tk-fold { flex: none; display: grid; place-items: center; width: 24px; height: 24px; margin-left: 3px; padding: 0; border: 0; background: none; color: inherit; cursor: pointer; .ic { transition: transform .12s; } &[aria-expanded=true] .ic { transform: rotate(90deg); } &:hover { color: var(--w-ink); } }
+.tk-pane > :not(.tk-pane-top) { flex: 1; min-height: 0; } .tk-pane > [hidden] { display: none; }
+.tk-dock:not(.tk-dock-y) > .tk-folded { width: 30px; border-left: 1px solid var(--w-rule); .tk-pane-top { flex: 1; flex-direction: column; border: 0; padding: 3px 0; } .tk-grip { writing-mode: vertical-rl; flex: 0 1 auto; padding: 6px 4px; } .tk-fold { margin: 0; } }
+
+/* Follow, the legend and the bar they stand in. */
+.tk-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 6px 12px; background: var(--w-surface); border-bottom: 1px solid var(--w-rule);
+  h1 { display: flex; align-items: center; gap: 7px; font: 650 1.1em/1.2 var(--w-font); letter-spacing: -.02em; color: var(--w-ink); .ws-icon { color: var(--w-accent); } } .tk-gap { flex: 1; } }
+.vs .tk-bar .ws-btn, .tk-choice { min-height: 28px; padding: 3px 9px; border: 1px solid var(--w-rule); border-radius: 5px; background: var(--w-background); font: 600 12px/1.25 var(--w-ui); }
+.tk-choice { margin: 0; width: auto; min-width: 84px; max-width: 150px; color: var(--w-ink); }
+.tk-live { width: 8px; height: 8px; border-radius: 50%; background: var(--w-muted); }
+.tk-follow[aria-pressed=true] { &.ws-btn { border-color: var(--w-accent); color: var(--w-ink); } .tk-live { background: var(--w-accent); animation: tk-live 2s ease-in-out infinite; } }
+@keyframes tk-live { 50% { opacity: .35; } } body.page-hidden .tk-live, [data-motion=off] .tk-live { animation: none; } @media (prefers-reduced-motion: reduce) { .tk-live { animation: none !important; } }
+.vs .ws-btn.tk-jump { position: absolute; z-index: 8; bottom: 12px; left: 50%; translate: -50% 0; min-height: 28px; padding: 4px 14px; border-radius: 99px; background: var(--w-accent); color: var(--w-button); font: 650 12px/1.2 var(--w-ui); box-shadow: 0 3px 14px #0006; white-space: nowrap; &:enabled:hover { background: var(--w-accent); filter: brightness(1.08); } }
+.tk-legend { display: flex; flex-wrap: wrap; gap: 2px; min-width: 0; }
+.tk-chip { display: inline-flex; align-items: center; gap: 5px; min-height: 22px; padding: 2px 6px; border: 1px solid transparent; border-radius: 4px; background: none; color: var(--w-ink); font: 500 12px/1.2 var(--w-ui); white-space: nowrap; cursor: pointer;
+  .tk-share { color: var(--w-muted); font-variant-numeric: tabular-nums; } &:hover { background: var(--w-soft); } &[aria-pressed=true] { border-color: var(--w-accent); background: var(--w-spot); } &.tk-none { opacity: .5; } }
+.tk-note { padding: 14px; color: var(--w-muted); font-size: 13px; }
+.tk-num { font-variant-numeric: tabular-nums; }
+.tk-check { display: flex; align-items: center; gap: 8px; padding: 3px 0; cursor: pointer; .ws-dialog & input { width: 16px; height: 16px; flex: none; } }
+.tk-lane { display: block; width: 100%; height: 100%; }
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) #board[data-workspace] { --a-look: var(--w-ink); --a-edit: var(--w-ink); --a-run: var(--w-ink); --a-agents: var(--w-ink); --a-think: var(--w-ink); --a-idle: var(--w-ink); --a-bad: var(--w-ink);
+  .tk-edge::after { background: var(--w-ink); } .tk-jump { border-color: var(--w-ink) !important; } }
+
+/* The selected task. */
+.tk-inspect { display: grid; gap: 14px; padding: 14px; background: var(--w-surface); min-height: 100%; align-content: start; .ws-info { gap: 10px; .ws-heading { font-size: 1.25em; } } }
+.tk-fact { font: 12px/1.4 var(--w-mono); color: var(--w-accent); overflow-wrap: anywhere; }
+.tk-shares { display: flex; gap: 2px; height: 12px; min-width: 0; .tk-fill { min-width: 3px; border-radius: 1px; } }
+.tk-totals { display: grid; gap: 7px; p { display: flex; flex-wrap: wrap; gap: 3px 14px; color: var(--w-muted); font-size: 12px; } b { color: var(--w-ink); font-weight: 600; font-variant-numeric: tabular-nums; } }
