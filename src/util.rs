@@ -488,7 +488,7 @@ pub mod path {
 /// Atomic file writes, bounded reads, regular-file checks, and exact-boundary tail readers.
 pub mod fsx {
     use anyhow::{ensure, Context, Result};
-    use serde::Serialize;
+    use serde::{de::DeserializeOwned, Serialize};
     use std::fs::{self, File, OpenOptions};
     use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
     use std::path::Path;
@@ -546,6 +546,14 @@ pub mod fsx {
     pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> { atomic_write_impl(path, bytes, false) }
 
     pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> { atomic_write_impl(path, bytes, true) }
+
+    pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+        match fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str(crate::util::text::strip_bom(&raw)).with_context(|| format!("parsing {}", path.display())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
 
     pub fn write_json_atomic<T: Serialize>(path: &Path, val: &T, pretty: bool) -> Result<()> {
         let mut bytes = if pretty { serde_json::to_vec_pretty(val)? } else { serde_json::to_vec(val)? };
