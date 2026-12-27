@@ -141,7 +141,7 @@ function clampPopup(pop, anchor, frame, { gap = 4, align = "right", scale = type
     : { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
   const s = scale || 1, fw = fr.width / s, fh = fr.height / s;
   const ar = typeof anchor?.getBoundingClientRect === "function" ? anchor.getBoundingClientRect()
-    : anchor && anchor.x != null && anchor.y != null ? { left: anchor.x, right: anchor.x, top: anchor.y, bottom: anchor.y }
+    : anchor && anchor.x != null && anchor.y != null && anchor.bottom == null ? { left: anchor.x, right: anchor.x, top: anchor.y, bottom: anchor.y }
     : anchor || { left: fr.left, right: fr.left, top: fr.top, bottom: fr.top };
   const aL = (ar.left - fr.left) / s, aR = (ar.right - fr.left) / s, aT = (ar.top - fr.top) / s, aB = (ar.bottom - fr.top) / s;
   const pw = pop.offsetWidth || 240, ph = pop.offsetHeight || 200;
