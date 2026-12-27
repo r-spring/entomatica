@@ -188,7 +188,8 @@ pub(crate) fn end_together(child: &Child) {
         fn SetInformationJobObject(job: *mut c_void, class: u32, info: *const c_void, size: u32) -> i32;
         fn AssignProcessToJobObject(job: *mut c_void, proc: *mut c_void) -> i32;
     }
-    let limits = Extended { basic: Basic { flags: 0x2000, ..Basic::default() }, ..Extended::default() };
+    // KILL_ON_JOB_CLOSE, and BREAKAWAY_OK for the holder of another task's session (`session::start`).
+    let limits = Extended { basic: Basic { flags: 0x2000 | 0x800, ..Basic::default() }, ..Extended::default() };
     // SAFETY: matches JOBOBJECT_EXTENDED_LIMIT_INFORMATION; job handle kept until process exit.
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());

@@ -7,7 +7,7 @@ const { pageTest } = require('./browser');
 const measured = (page, selector, read, arg) => page.locator(selector).first().waitFor({ state: 'attached' })
   .then(() => page.evaluate(([at, code, given]) => (0, eval)('(' + code + ')')(document.querySelector(at), given), [selector, String(read), arg]));
 
-for (const layout of ['control', 'lanes', 'inbox', 'focus', 'table', 'orbit', 'tracks', 'edition', 'deck']) {
+for (const layout of ['control', 'lanes', 'inbox', 'focus', 'table', 'orbit', 'tracks', 'rundown', 'rails', 'timesheet', 'edition', 'deck']) {
   pageTest(`the ${layout} layout draws the board's tasks and opens one without an error`, `command=0.28.0&view=editor&layout=${layout}`, async (page) => {
     const card = page.getByText('Review the navigation changes').first();
     await card.waitFor();
@@ -128,4 +128,24 @@ pageTest('an open card shows its processes only while the section is open, and a
   assert.match(await box.textContent(), /4 more that ended are left out.*exit 2/);
   await say({ reset: false, processes: [], gone: ['b'] });
   await page.waitForFunction(() => document.querySelectorAll('[data-procs="1"] .ag-row').length === 1, null, { polling: 50 });
+});
+
+pageTest('Tracks follows the clock until it is moved, and its columns can be sized and moved', 'command=0.32.1&view=editor&layout=tracks', async (page) => {
+  await page.setViewportSize({ width: 1300, height: 800 });
+  const names = () => page.$$eval('.tk-h', (all) => all.map((c) => c.dataset.col)), wide = () => page.$eval('.tk-h[data-col="session"]', (c) => c.offsetWidth);
+  const drag = async (from, dx) => { const b = await from.boundingBox(), y = b.y + b.height / 2; await page.mouse.move(b.x + b.width / 2, y); await page.mouse.down(); await page.mouse.move(b.x + b.width / 2 + dx, y, { steps: 6 }); await page.mouse.up(); };
+  await page.waitForSelector('.tr-row');
+  const before = await wide();
+  await drag(page.locator('.tk-h[data-col="session"] .tk-edge'), 60);
+  assert.ok(await wide() > before + 40, 'the page may be zoomed, so the width is not checked to the pixel');
+  assert.deepEqual((await names()).slice(0, 3), ['session', 'now', 'worked']);
+  const grip = page.locator('.tk-h[data-col="now"] .tk-grip'), from = await grip.boundingBox(), past = await page.locator('.tk-h[data-col="worked"]').boundingBox();
+  await drag(grip, past.x + past.width * .75 - from.x - from.width / 2);
+  assert.deepEqual((await names()).slice(0, 3), ['session', 'worked', 'now']);
+  const follow = page.locator('.tk-follow').first();
+  assert.equal(await follow.getAttribute('aria-pressed'), 'true');
+  await page.locator('.tr-seek').evaluate((el) => { el.value = '400'; el.dispatchEvent(new Event('input')); });
+  assert.equal(await follow.getAttribute('aria-pressed'), 'false');
+  await follow.click();
+  assert.equal(await follow.getAttribute('aria-pressed'), 'true');
 });

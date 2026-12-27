@@ -248,7 +248,7 @@
   function takeProcs(m) {
     const id = String(m.id);
     procsOf.set(id, mergeProcs(procsOf.get(id), m));
-    if (copyOnSelect.holding()) { deferred = true; return; }
+    if (typeof selectHold === "object" && selectHold.holding?.()) { deferred = true; return; }
     if (!procsQueued && openProcs().length) { procsQueued = true; requestAnimationFrame(() => { procsQueued = false; paintProcs(); }); }
   }
   // Only the lists that are unfolded are read and sent.

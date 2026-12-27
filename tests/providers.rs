@@ -3694,8 +3694,12 @@ fn delegation() {
     let grant = bench.task(1)["delegation"].clone();
     assert_eq!((&grant["open"], &grant["used"]["open"], &grant["used"]["total"]), (&json!(2), &json!(2), &json!(2)), "{grant}");
 
-    // It starts one, and is refused a task that is not below it, and its own.
-    run(lead, &["start", "3"]);
+    // It starts one, and is refused a task that is not below it, and its own. The one it starts
+    // outlives the panel that the session runs in: the panel's wrapper ends all it holds as it goes.
+    // Nothing is read from it, as the one it starts may keep what it inherits open.
+    let ended = bench.command(WRAPPER).env("PATH", &path).env("ENTOMATICA_TASK", "1").args([CLI, "start", "3"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+    assert!(ended.success(), "{ended}");
     until("#3 to be ready", || bench.ok(&["screen", "3"]).contains("grok-ready"));
     for args in [&["stop", "2"][..], &["start", "2"], &["close", "2"]] {
         let said = refused(lead, args);
@@ -3814,6 +3818,18 @@ fn consult() {
     // Antigravity has no "ask", so its subtask starts with the widest it has that is no wider.
     bench.inside("1", &["add", "--provider", "antigravity", "--prompt", "Look", "Narrower"]);
     assert_eq!(bench.task(3)["permission"], "plan");
+
+    // What a session opens has the session's sign-in written down, so that it is resumed on the
+    // same one: its own for the same provider, and otherwise the one its environment names.
+    let spare = bench.temp.path().join("user").join(".claude-accounts").join("spare");
+    fs::create_dir_all(&spare).unwrap();
+    bench.ok(&["add", "--provider", "claude", "--account", "spare", "--prompt", "Lead", "On spare"]);
+    bench.inside("4", &["add", "--provider", "claude", "--prompt", "Part", "Same provider"]);
+    bench.inside("4", &["add", "--provider", "claude", "--account", "", "--prompt", "Part", "Named none"]);
+    let out = bench.command(CLI).env("ENTOMATICA_TASK", "3").env("CLAUDE_CONFIG_DIR", &spare)
+        .args(["add", "--provider", "claude", "--permission", "plan", "--prompt", "Part", "From another provider"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!([5, 6, 7].map(|id| bench.task(id)["account"].as_str().unwrap_or_default().to_owned()), ["spare", "", "spare"]);
 
     // A program that a session starts without a word of it in its own record is seen all the same.
     fs::write(bench.record.join("claude.child"), "codex\nexec\n-m\ngpt-6.2-sol\nHidden in a script\n").unwrap();

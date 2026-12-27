@@ -1,0 +1,63 @@
+/* Rundown: time down the page, a column for each session. New to this project. This file is GPLv3, as the rest of the page. */
+[data-workspace=rundown] .ws-frame :is(button, .find, .b) { border-radius: 3px; }
+.rd-studio { height: 100%; min-height: 420px; display: grid; grid-template-rows: auto auto minmax(0, 1fr); }
+.rd-key { padding: 3px 10px; border-bottom: 1px solid var(--w-rule); }
+.rd-read { flex: 1 1 200px; min-width: 0; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font: 12px var(--w-mono); color: var(--w-muted); }
+.tk-pane-grid > .tk-pane-top > .tk-grip { flex: 0 0 auto; }
+.tk-bar .rd-asks.ws-btn { border-color: var(--w-needs-input); }
+.rd-grid { position: relative; } .rd-scroll { height: 100%; isolation: isolate; overflow-anchor: none; scroll-padding-left: var(--rd-clock); }
+
+/* Headings */
+.rd-head { position: sticky; top: 0; z-index: 6; background: var(--w-surface); border-bottom: 1px solid var(--w-rule); &[hidden] { display: none; } }
+.rd-corner { position: sticky; left: 0; z-index: 8; display: flex; align-items: flex-end; padding: 6px 8px; background: var(--w-surface); border-right: 1px solid var(--w-rule); color: var(--w-muted); font: 600 12px/1.3 var(--w-ui); }
+.rd-h { border-top: 3px solid var(--tone); background: var(--w-surface); &:last-child { border-right: 1px solid var(--w-rule); } &.rd-on { background: linear-gradient(var(--w-spot), var(--w-spot)), var(--w-surface); } }
+.vs .rd-h > .ws-title.rd-grip { flex: 1; display: block; min-width: 0; padding: 5px 9px 6px; border: 0; border-radius: 0; text-align: left; cursor: grab; touch-action: none; &:hover { background: var(--w-soft); } }
+.rd-title { display: grid; gap: 2px; min-width: 0; > * { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; } strong { font: 600 13px/1.3 var(--w-font); color: var(--w-ink); } .rd-by { color: var(--w-muted); font: 12px/1.3 var(--w-ui); } }
+.rd-now { display: flex; align-items: center; gap: 6px; color: var(--w-ink); font: 500 12px/1.4 var(--w-ui); font-variant-numeric: tabular-nums; > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; } &.rd-need { font-weight: 700; } }
+.rd-thin { &.rd-h > .ws-title.rd-grip { padding-inline: 4px; } strong, .rd-now > span { display: none; } }
+
+/* Rows. Each is --rd-h high, so the lines are one background. */
+.rd-body { position: relative; grid-template-rows: 100%; background: repeating-linear-gradient(transparent 0 calc(var(--rd-h) - 1px), color-mix(in srgb, var(--w-rule) 60%, transparent) calc(var(--rd-h) - 1px) var(--rd-h)); &[hidden] { display: none; } }
+.rd-col { position: relative; min-width: 0; border-right: 1px solid var(--w-rule); &.rd-on { background: var(--w-spot); } }
+.rd-clock { position: sticky; left: 0; z-index: 4; background: var(--w-surface); border-right: 1px solid var(--w-rule); }
+.rd-time { position: absolute; inset-inline: 0; height: var(--rd-h); padding: 3px 8px; display: grid; align-content: start; border-bottom: 1px solid var(--w-rule); color: var(--w-ink); font: 12px/1.25 var(--w-ui); .rd-busy { color: var(--w-muted); white-space: nowrap; } &.rd-live { box-shadow: inset 3px 0 var(--w-accent); .rd-busy { color: var(--w-ink); font-weight: 700; } } }
+.rd-refold { width: 100%; height: 15px; padding: 0; border: 0; background: none; color: var(--w-muted); cursor: pointer; text-align: left; .ic { transform: rotate(90deg); } &:hover { color: var(--w-ink); } }
+.rd-folds { position: absolute; z-index: 5; top: 0; left: 0; width: 100%; height: 0; }
+.rd-fold { position: absolute; inset-inline: 0; height: var(--rd-h); background: var(--w-surface); border-block: 1px solid var(--w-rule); margin-top: -1px;
+  button { position: sticky; left: 0; width: var(--rd-port); height: 100%; display: flex; align-items: center; gap: 8px; padding: 0 8px; border: 0; background: none; color: var(--w-muted); font: 12px/1.3 var(--w-ui); text-align: left; cursor: pointer; &:hover { background: var(--w-soft); } }
+  .rd-from { flex: none; width: calc(var(--rd-clock) - 16px); color: var(--w-ink); } .rd-gap { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; } b { color: var(--w-ink); font-weight: 600; } }
+
+/* A slice, and a run of slices spent waiting. The label of a long block stays under the headings while it is in sight. */
+.rd-item { position: absolute; inset-inline: 0; display: block; min-width: 0; margin: 0; padding: 0; border: 0; border-radius: 0; background: none; color: var(--w-ink); font: 12px/1.3 var(--w-ui); text-align: left; cursor: pointer; [data-workspace=rundown] .ws-frame & { border-radius: 0; }
+  &:hover { box-shadow: inset 0 0 0 1px var(--w-muted); } .vs &:focus-visible { outline: 2px solid var(--w-accent); outline-offset: -2px; z-index: 2; } &[aria-pressed=true] { box-shadow: inset 0 0 0 2px var(--w-accent); z-index: 1; } b { font-weight: 600; } }
+.rd-cell { padding: 5px 7px 0; overflow: hidden; }
+.rd-strip { display: flex; height: 8px; background: color-mix(in srgb, var(--w-muted) 14%, transparent); border-radius: 2px; overflow: hidden; .tk-fill { flex: none; min-width: 2px; } .rd-open { background: repeating-linear-gradient(135deg, var(--k) 0 1.5px, transparent 1.5px 5px); } }
+.rd-words { display: flex; align-items: baseline; gap: 6px; margin-top: 3px; white-space: nowrap; .rd-main { flex: 1 1 0; min-width: 34px; overflow: hidden; text-overflow: ellipsis; color: var(--w-muted); b { color: var(--w-ink); } } }
+.rd-flags { flex: 0 1 auto; display: flex; gap: 7px; min-width: 12px; overflow: hidden; } .rd-flag { flex: none; font-weight: 650; i { margin-right: 3px; } }
+:is(.rd-flag i, .rd-glyph) { font-style: normal; font-weight: 800; text-align: center; } .rd-flag, .rd-glyph { &[data-mark=prompt] { color: var(--w-muted); font-weight: 500; } }
+:is(.rd-flag[data-mark=ask] i, .rd-glyph[data-mark=ask]) { color: var(--a-ask); } :is(.rd-flag:is([data-mark=fail], [data-mark=error], [data-mark=limit], [data-mark=refused]) i, .rd-glyph:is([data-mark=fail], [data-mark=error], [data-mark=limit], [data-mark=refused])) { color: var(--a-bad); }
+.rd-quiet .rd-main b { font-weight: 500; color: var(--w-muted); }
+.rd-block { display: flex; align-items: flex-start; --k: var(--a-idle); border-left: 3px solid color-mix(in srgb, var(--k) 65%, transparent); background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--k) 26%, transparent) 0 1.5px, transparent 1.5px 9px), color-mix(in srgb, var(--k) 7%, transparent); border-bottom: 1px solid var(--w-rule);
+  &[data-k=back] { --k: var(--a-back); } &[data-k=queued] { --k: var(--a-queued); } &:is([data-k=off], [data-k=queued]) { background: none; border-left: 1px dashed color-mix(in srgb, var(--k) 45%, transparent); } &[data-k=off] .rd-label { color: var(--w-muted); b { font-weight: 500; } } }
+.rd-label { position: sticky; top: calc(var(--rd-top, 70px) + 6px); display: grid; gap: 3px; margin: 6px 5px; justify-items: start; min-width: 0; .rd-one & { margin: 7px 2px; > span { padding-inline: 3px; } } > span { max-width: 100%; padding: 2px 5px; border-radius: 3px; background: var(--w-background); } .rd-what { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-variant-numeric: tabular-nums; } .rd-on & > span { background: linear-gradient(var(--w-spot), var(--w-spot)), var(--w-background); } }
+.rd-asked { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.rd-block[data-k=think] { --k: var(--a-think); }
+.rd-asked-then { --k: var(--a-ask); background: color-mix(in srgb, var(--a-ask) 16%, transparent); border-left-color: var(--a-ask); }
+.rd-ask { --k: var(--a-ask); background: color-mix(in srgb, var(--a-ask) 30%, transparent); box-shadow: inset 0 0 0 2px var(--a-ask); &.rd-block { border-left: 6px solid var(--a-ask); } .rd-main b, .rd-what b { font-weight: 750; color: var(--w-ink); } }
+.rd-slim .rd-flag[data-mark=prompt] span { display: none; }
+.rd-dim { opacity: .2; .rd-dim { opacity: 1; } }
+.rd-thin :is(.rd-words, .rd-label) { display: none; } .rd-thin .rd-cell { padding-inline: 3px; } .rd-thin .rd-strip { height: calc(100% - 5px); }
+.rd-tall { .rd-words { display: grid; gap: 1px; } .rd-strip { height: 10px; } }
+
+/* The picked slice and the session. With a question open, that comes first. */
+.rd-selected { display: flex; flex-direction: column; background: var(--w-surface); &.rd-asking .rd-steps { order: 2; } }
+.rd-info { flex: 1 0 auto; } .rd-steps { flex: none; border-bottom: 1px solid var(--w-rule); background: var(--w-background); &[hidden] { display: none; } }
+.rd-steps-top { display: flex; align-items: center; justify-content: space-between; padding: 4px 6px 2px 14px; font: 12px/1.3 var(--w-ui); }
+.rd-list { max-height: 210px; overflow: auto; padding: 0 14px 8px; scrollbar-width: thin; }
+.rd-step { display: grid; grid-template-columns: 56px 12px minmax(0, 1fr) auto; gap: 7px; align-items: center; min-height: 23px; font: 12px/1.3 var(--w-ui); .tk-num { color: var(--w-muted); } .rd-said { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; } }
+@container (max-width: 720px) {
+  .rd-studio { min-height: 480px; } .rd-key { padding: 2px 4px; } .rd-time { padding-inline: 6px; } .rd-title strong { font-size: 12px; } .rd-title .rd-by, .rd-now { font-size: 11px; }
+  .rd-cell { padding-inline: 5px; } .rd-flag { font-size: 11px; } .rd-flag span { display: none; } .rd-label { margin-inline: 3px; } .rd-block:not(.rd-one) .rd-what { white-space: normal; }
+  .rd-key .tk-legend { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .rd-item { border-bottom: 1px solid var(--w-ink); }

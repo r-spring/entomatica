@@ -561,6 +561,10 @@ pub fn run(db: &mut Board, chosen: Option<u32>, program: Program) -> Result<u8> 
 
 pub fn start(db: &mut Board, mut spec: Spec, detach: bool) -> Result<u8> {
     const MAX_HOLDERS_LOG_BYTES: u64 = 2 * 1024 * 1024;
+    // No window, a process group of its own, and out of the job of the panel whose session starts
+    // it: that job ends all it holds with the panel, and this task goes on after it.
+    #[cfg(windows)] const HOLDER_FLAGS: u32 = 0x0800_0000 | 0x200;
+    #[cfg(windows)] const BREAKAWAY: u32 = 0x0100_0000;
     let here = io::stdin().is_terminal() && io::stdout().is_terminal();
     (spec.cols, spec.rows) = tty::size().filter(|_| here).unwrap_or((120, 40));
     (spec.program, spec.args) = program::line(Path::new(&spec.program), &spec.args)?;
@@ -578,7 +582,7 @@ pub fn start(db: &mut Board, mut spec: Spec, detach: bool) -> Result<u8> {
     #[cfg(windows)]
     {
         use std::os::windows::{io::AsRawHandle, process::CommandExt};
-        holder.creation_flags(0x0800_0000 | 0x200);
+        holder.creation_flags(HOLDER_FLAGS | BREAKAWAY);
         #[link(name = "kernel32")] extern "system" { fn SetHandleInformation(h: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32; }
         for h in [io::stdin().as_raw_handle(), io::stdout().as_raw_handle(), io::stderr().as_raw_handle()] {
             // SAFETY: this process's own standard handles; missing ones are ignored.
@@ -591,7 +595,15 @@ pub fn start(db: &mut Board, mut spec: Spec, detach: bool) -> Result<u8> {
         // SAFETY: setsid is async-signal-safe and touches nothing shared with the parent.
         unsafe { holder.pre_exec(|| { libc::setsid(); Ok(()) }); }
     }
-    let mut holder = holder.spawn().context("Could not start the session holder")?;
+    #[cfg(windows)]
+    let spawned = holder.spawn().or_else(|e| {
+        use std::os::windows::process::CommandExt;
+        // Access denied: a job around this command lets nothing leave it.
+        if e.raw_os_error() == Some(5) { holder.creation_flags(HOLDER_FLAGS).spawn() } else { Err(e) }
+    });
+    #[cfg(not(windows))]
+    let spawned = holder.spawn();
+    let mut holder = spawned.context("Could not start the session holder")?;
     {
         let mut to = holder.stdin.take().context("No pipe to the holder")?;
         to.write_all(serde_json::to_string(&spec)?.as_bytes())?;
