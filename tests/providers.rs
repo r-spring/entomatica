@@ -1482,6 +1482,9 @@ fn reports() {
     );
     let task = bench.task(1);
     assert_eq!(task["flag"], "limited", "{task}");
+    let limits = rusqlite::Connection::open(bench.dir.join(".entomatica").join("board.sqlite3")).unwrap()
+        .query_row("SELECT count(*) FROM events WHERE kind='limit'", [], |r| r.get::<_, u32>(0)).unwrap();
+    assert_eq!(limits, 1);
     assert_eq!(
         task["line"],
         "Claude stopped at the weekly limit: resets Dec 3, 8pm (America/Vancouver)"
@@ -2976,6 +2979,24 @@ fn antigravity_panel() {
     assert!(bench.refused(&["panel", "2"]).contains("entomatica-claude"));
     assert_eq!(bench.task(2)["ticket"], true);
     bench.ok(&["requeue", "2"]);
+
+    // A new conversation whose first prompt was never sent is forgotten: the next start sends it in another.
+    bench.ok(&["add", "--provider", "antigravity", "--place", "panel", "--prompt", "Mend the roof", "Roof"]);
+    for made in ["0000c0a1-0000-4000-8000-000000000003", "0000c0a1-0000-4000-8000-000000000004"] {
+        bench.ok(&["start", "3"]);
+        let mut window = Window::open(&bench, "3");
+        let ready = window.next("the ready line of an unsent prompt")["ready"].clone();
+        assert_eq!(ready["conversation"], Value::Null, "{ready}");
+        assert!(ready["prompt"].as_str().unwrap().ends_with("Mend the roof"), "{ready}");
+        window.send(json!({ "conversation": made }));
+        assert_eq!(window.next("the unsent conversation to be recorded"), json!({ "recorded": made }));
+        window.send(json!({ "end": "failed", "why": "Its first prompt was not sent" }));
+        window.next("the end of an unsent prompt");
+        window.ended();
+        let task = bench.task(3);
+        assert_eq!((task["state"].as_str(), task["session"].as_str()), (Some("failed"), Some("")), "{task}");
+        bench.ok(&["requeue", "3"]);
+    }
 
     assert_eq!(listing(&store), [transcript_of(conversation)]);
 }

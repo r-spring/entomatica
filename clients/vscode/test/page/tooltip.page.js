@@ -16,9 +16,8 @@ const pointAt = async (page, selector) => {
 const tip = (page) => page.evaluate(() => document.querySelector('.ea-tip:not([hidden])')?.textContent || '');
 // What the browser would show by itself there: the nearest title around what is under the pointer.
 const browsersOwn = (page, at) => page.evaluate(({ x, y }) => document.elementFromPoint(x, y).closest('[title]')?.getAttribute('title') || '', at);
-// Task 1's session reports a step, so its card is drawn anew: now, or once the page's clock has run `after` ms.
-let step = 900000;
-const redraw = (page, after = 0) => page.evaluate(({ event, title, after }) => {
+// Task 1's title is drawn anew, as a new node: now, or once the page's clock has run `after` ms.
+const redraw = (page, after = 0) => page.evaluate(({ title, after }) => {
   const draw = () => {
     const was = document.querySelector(title);
     window.titleBack = false;
@@ -27,11 +26,11 @@ const redraw = (page, after = 0) => page.evaluate(({ event, title, after }) => {
       document.removeEventListener('pointerover', seen, true);
       window.titleBack = !was.isConnected;
     }, true);
-    window.dispatchEvent(new MessageEvent('message', { data: { type: 'events', events: [event] } }));
-    render();
+    const fresh = was.cloneNode(true), focused = document.activeElement === was;
+    BoardTooltip.restoreTitle(fresh); was.replaceWith(fresh); if (focused) fresh.focus({ preventScroll: true });
   };
   if (after) setTimeout(draw, after); else draw();
-}, { event: { id: ++step, task: 1, at: Math.floor(Date.now() / 1000), kind: 'hook', data: JSON.stringify({ event: 'PostToolUse', tool: 'Read' }) }, title: TITLE, after });
+}, { title: TITLE, after });
 // The browser says by itself, a frame or two later, that the new title is under the still pointer.
 const titleBack = (page) => page.waitForFunction(() => window.titleBack, null, { polling: 25 });
 
@@ -45,6 +44,22 @@ pageTest('a tooltip shows after a second and a half on a control, and the next c
     await page.clock.runFor(1);
     assert.equal(await tip(page), text);
   }
+});
+
+pageTest('a disabled button says what it is, and the blank beside it nothing of the card it covers', BOARD, async (page) => {
+  await stopClock(page);
+  await page.evaluate((title) => {
+    const box = document.querySelector(title).getBoundingClientRect(), off = button('Off', () => {}, 'Why it is off'), row = el('div', { cls: 'row', id: 'cover' }, off);
+    off.disabled = true; off.id = 'cover-off';
+    Object.assign(row.style, { position: 'fixed', zIndex: 99, left: box.left + 'px', top: box.top + 'px', width: box.width + 'px', height: Math.max(40, box.height) + 'px', background: 'black' });
+    boardRoot.append(row);
+  }, TITLE);
+  await pointAt(page, '#cover');
+  await page.clock.runFor(1600);
+  assert.equal(await tip(page), '');
+  await pointAt(page, '#cover-off');
+  await page.clock.runFor(1600);
+  assert.equal(await tip(page), 'Why it is off');
 });
 
 pageTest('a card drawn anew under the pointer keeps the wait, and then the tooltip', BOARD, async (page) => {

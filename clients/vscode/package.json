@@ -305,6 +305,14 @@
     "menus": {
       "commandPalette": [
         {
+          "command": "entomatica.review.saveNote",
+          "when": "false"
+        },
+        {
+          "command": "entomatica.review.removeNote",
+          "when": "false"
+        },
+        {
           "command": "entomatica.search",
           "when": "entomatica.newer"
         },
@@ -368,6 +376,13 @@
           "command": "entomatica.review.removeNote",
           "when": "commentController == entomatica.review && comment == entomatica.reviewNote"
         }
+      ],
+      "comments/commentThread/context": [
+        {
+          "command": "entomatica.review.saveNote",
+          "group": "inline",
+          "when": "commentController == entomatica.review && commentThreadIsEmpty"
+        }
       ]
     },
     "configuration": {
@@ -378,7 +393,7 @@
           "default": "",
           "scope": "machine",
           "restricted": true,
-          "markdownDescription": "Where the `entomatica` command is. Leave empty to use the bundled command inside this extension, then your PATH and `~/.cargo/bin`."
+          "markdownDescription": "Where the `entomatica` command is. Leave empty to use the bundled command inside this extension, then your PATH and `~/.cargo/bin`. On Windows it has to be the program itself, not a `.cmd` or `.bat` file."
         },
         "entomatica.programs": {
           "type": "array",
@@ -578,7 +593,7 @@
   "scripts": {
     "vscode:prepublish": "node recorder/build.js",
     "test": "node --test test/host.test.js test/bundled-cli.test.js test/codex-relay.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/integrations.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/palette.test.js test/card-badges.test.js test/card-actions.test.js test/agents.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js test/usage-meters.test.js test/parts.test.js test/pr-live.test.js test/notifications.test.js",
-    "test:page": "node --test \"test/page/*.page.js\"",
+    "test:page": "node --test --test-timeout=60000 \"test/page/*.page.js\"",
     "package": "npx --yes @vscode/vsce@3.4.2 package --no-dependencies -o entomatica.vsix",
     "install-local": "npm run package && code --install-extension entomatica.vsix --force"
   }

@@ -189,6 +189,8 @@ function activateCard(id) {
 }
 boardRoot.addEventListener("click", (e) => {
   const opener = e.target.closest?.("[data-open]");
+  // The click that closes an open menu opens nothing. A key press has no pointer, so it has no detail.
+  if (opener && menuDismissed && e.detail) return;
   if (opener && boardRoot.contains(opener)) { const id = opener.dataset.id || opener.closest("[data-id]")?.dataset.id; if (id) (opener.closest(".card[data-task]") ? openByClick : activateCard)(id); return; }
   if (menuDismissed || LOOK_IMPLS[currentLook()]?.workspace || e.target.closest?.("button, select, input, textarea, label, summary, a, pre, [contenteditable], .card[data-task]")) return;
   const found = summaryAt(e.target); if (found && !selectionOn(found.hit)) activateCard(found.t.id);
@@ -196,7 +198,7 @@ boardRoot.addEventListener("click", (e) => {
 document.addEventListener("keydown", (e) => {
   if (e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey) return;
   if (e.key === "Escape") { if (openMenuEl) { closeMenu(); e.preventDefault(); } else if (!anyModalDialogOpen() && !document.querySelector("dialog.theme-editor[open]") && closeTopLayer()) e.preventDefault(); return; }
-  if (state.mode !== "board" || anyModalDialogOpen() || e.target?.closest?.("input, textarea, select, [contenteditable], .card-terminal")) return;
+  if (state.mode !== "board" || anyModalDialogOpen() || e.target?.closest?.("input, textarea, select, [contenteditable], .card-terminal, dialog")) return;
   const impl = LOOK_IMPLS[currentLook()]; if (impl?.key?.(e)) { e.preventDefault(); return; }
   const title = e.target.closest?.("button.tt"), id = title?.closest("[data-id]")?.dataset.id;
   if (e.key === "p" && id && partOn("keys.peek")) { const t = renderTasksById.get(id); if (t) { e.preventDefault(); eaPeek(t); } return; }

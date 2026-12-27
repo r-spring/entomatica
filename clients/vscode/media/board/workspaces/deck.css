@@ -4,7 +4,8 @@
  *   media/board/workspaces/deck.css
  * Changed: native CSS nesting, deduplicated .dk-keys hide rule, containment on .dk-entry and .dk-monitor.
  */
-[data-workspace=deck] .ws-header { min-height: 55px; height: auto; .ws-create { background: transparent; border: 1px solid var(--w-accent); color: var(--w-accent); } }
+[data-workspace=deck] .ws-header { min-height: 55px; height: auto; }
+#board[data-workspace=deck] .ws-header .ws-create { background: transparent; border: 1px solid var(--w-accent); color: var(--w-accent); &:enabled:hover { background: var(--w-spot); } }
 [data-slot="0"] { --slot: var(--w-one); } [data-slot="1"] { --slot: var(--w-two); } [data-slot="2"] { --slot: var(--w-three); } [data-slot="3"] { --slot: var(--w-four); }
 .dk-grid { height: 100%; display: grid; grid-template-columns: clamp(232px, 21%, 372px) minmax(0, 1fr); min-height: 594px; }
 .dk-shelf { background: var(--w-surface); border-right: 1px solid var(--w-rule); padding: 0 9px 20px; }
@@ -28,7 +29,8 @@
   &.dk-hot { border-color: var(--slot); box-shadow: 0 0 0 2px var(--slot); } .dk-head { gap: 3px; background: var(--slot); color: var(--w-background); padding: 6px 8px; } }
 .dk-head { .ws-btn { min-height: 30px; padding: 5px 8px; font: 600 13px var(--w-ui); border-radius: 5px; } .dk-address { margin-right: auto; letter-spacing: -.4px; font: 700 15px var(--w-mono); white-space: pre; }
   .dk-solo, button[aria-pressed=true].ws-tool { background: var(--w-background); color: var(--slot); } }
-.vs { .dk-head .ws-btn:enabled:hover { background: color-mix(in srgb, var(--w-background) 11%, transparent); }
+.vs { .dk-foot .b.b-pri { &, &:enabled:hover { background: var(--slot); color: var(--w-background); } }
+  .dk-head .ws-btn:enabled:hover { background: color-mix(in srgb, var(--w-background) 11%, transparent); }
   .dk-head :is(.dk-solo, button[aria-pressed=true].ws-tool):enabled:hover { background: color-mix(in srgb, var(--w-background) 85%, var(--slot)); }
   .ws-btn.dk-heading { padding: 0; justify-content: start; font: 625 clamp(18px, 1.63vw, 27px)/1.17 var(--w-ui); letter-spacing: -.03em; max-width: 100%; text-wrap: balance; &:hover { background: none; color: var(--slot); } } }
 .dk-screen { padding: calc(1.45 * var(--w-gutter)); background: linear-gradient(117deg, color-mix(in srgb, var(--slot) 6%, var(--w-background)), var(--w-background) 70%); }
@@ -36,7 +38,7 @@
 .dk-meta { color: var(--w-muted); font: 12px var(--w-mono); flex-wrap: wrap; .age { margin-left: auto; } }
 .dk-stream { align-items: flex-start; gap: 10px; font: 400 .95em/1.52 var(--w-font); p { white-space: pre-wrap; overflow-wrap: anywhere; } .ic { color: var(--slot); font-weight: 700; margin-top: 1px; } }
 .dk-input { color: var(--w-muted); } .dk-prompt { color: var(--slot); font-weight: 700; margin-top: 1px; } .dk-result { font: 500 13px var(--w-ui); color: var(--tone); }
-.dk-foot { border-top: 1px solid var(--w-rule); padding: 10px var(--w-gutter); background: var(--w-surface); .b-pri { &, &:hover { background: var(--slot); color: var(--w-background); } } .b-danger { margin-left: auto; } }
+.dk-foot { border-top: 1px solid var(--w-rule); padding: 10px var(--w-gutter); background: var(--w-surface); .b-danger { margin-left: auto; } }
 @container (max-width: 1080px) {
   .dk-grid { grid-template-columns: 206px minmax(0, 1fr); } .dk-head .ws-btn { font-size: 12px; padding: 4px 6px; } .dk-head .dk-mode .ic, .dk-keys { display: none; }
   .dk-screen { padding: 14px; } .dk-foot { padding: 8px; .ws-actions { gap: 4px; .b { font-size: 12px; padding: 5px; } } .ws-open { font-size: 12px; padding: 5px; } }

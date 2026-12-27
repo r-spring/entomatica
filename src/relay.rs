@@ -42,6 +42,7 @@ const THEIRS: &str = "entomatical-codex";
 const HOST_MARK: &str = "extension-request:";
 const UNLISTED_CAP: usize = 64;
 const LOOKUPS_CAP: usize = 16;
+const OPEN_CAP: usize = 256;
 const ASKED_CAP: usize = 512;
 const MAX_OWNER_THREADS: usize = 32;
 const AUTH_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -283,8 +284,11 @@ pub(crate) fn refuse(send: &SyncSender<String>, id: &Value, why: &str) {
     let _ = send.try_send(format!("{}\n", json!({ "refused": { "id": id, "why": why } })));
 }
 
+/// The owners let go because they stopped reading.
+pub(crate) type Behind = Arc<Mutex<HashSet<u64>>>;
+
 #[derive(Default)]
-pub(crate) struct Clients { list: Vec<(u64, SyncSender<String>)>, next: u64 }
+pub(crate) struct Clients { list: Vec<(u64, SyncSender<String>)>, next: u64, pub(crate) behind: Behind }
 impl Clients {
     pub(crate) fn is_empty(&self) -> bool { self.list.is_empty() }
     pub(crate) fn add(&mut self, greeting: &Value, tx: SyncSender<String>) -> u64 {
@@ -293,11 +297,16 @@ impl Clients {
         self.list.push((self.next, tx));
         self.next
     }
-    pub(crate) fn remove(&mut self, id: u64) { self.list.retain(|(n, _)| *n != id); }
+    pub(crate) fn remove(&mut self, id: u64) { self.list.retain(|(n, _)| *n != id); if let Ok(mut b) = self.behind.lock() { b.remove(&id); } }
     pub(crate) fn broadcast(&mut self, msg: &Value) {
         if self.list.is_empty() { return; }
         let line = format!("{msg}\n");
-        self.list.retain(|(_, to)| !matches!(to.try_send(line.clone()), Err(TrySendError::Full(_) | TrySendError::Disconnected(_))));
+        let behind = &self.behind;
+        self.list.retain(|(id, to)| match to.try_send(line.clone()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => { if let Ok(mut b) = behind.lock() { b.insert(*id); } false }
+            Err(TrySendError::Disconnected(_)) => false,
+        });
     }
 }
 
@@ -485,7 +494,7 @@ pub(crate) trait RelayDriver: Send + Sync + 'static {
     const PANEL_NAME: &'static str;
     fn log(&self, msg: &str);
     fn window_pid(&self) -> Option<u32> { program::parent_id() }
-    fn connect_client(&self, tx: SyncSender<String>) -> Option<u64>;
+    fn connect_client(&self, tx: SyncSender<String>) -> Option<(u64, Behind)>;
     fn disconnect_client(&self, id: u64);
     fn on_extension_line(&self, line: &[u8], to: &ToServer, ext: &ToExtension) -> bool;
     fn on_server_line(&self, line: &[u8], to: &ToServer, ext: &ToExtension) -> bool;
@@ -505,6 +514,18 @@ impl Served {
     }
 }
 
+/// Writes an owner what is sent to it, until its connection ends or it is let go. That it is told,
+/// last: a connection that only falls silent would leave its task Working for good.
+fn pass_on(queue: &mpsc::Receiver<String>, out: &mut impl Write, behind: &Behind, me: u64) {
+    for l in queue {
+        if out.write_all(l.as_bytes()).and_then(|()| out.flush()).is_err() { break; }
+        if behind.lock().is_ok_and(|mut b| b.remove(&me)) {
+            let _ = writeln!(out, "{}", json!({ "relay": { "behind": true } })).and_then(|()| out.flush());
+            break;
+        }
+    }
+}
+
 fn handle_owner<D: RelayDriver>(mut stream: Stream, token: &str, driver: Arc<D>, to: ToServer, ext: ToExtension) {
     let _ = stream.set_recv_timeout(Some(AUTH_READ_TIMEOUT));
     let (authed, leftover) = {
@@ -517,9 +538,9 @@ fn handle_owner<D: RelayDriver>(mut stream: Stream, token: &str, driver: Arc<D>,
     let link = wire::Link::new(stream);
     let mut recv = BufReader::new(io::Cursor::new(leftover).chain(link.recv));
     let (send, queue) = mpsc::sync_channel::<String>(BEHIND);
-    let Some(me) = driver.connect_client(send.clone()) else { return };
+    let Some((me, behind)) = driver.connect_client(send.clone()) else { return };
     let mut out = link.send.clone();
-    thread::spawn(move || { for l in queue { if out.write_all(l.as_bytes()).and_then(|()| out.flush()).is_err() { break; } } });
+    thread::spawn(move || pass_on(&queue, &mut out, &behind, me));
     loop {
         let line = match read_line_bounded(&mut recv, OWNER_LINE) {
             LineRead::Eof => break,
@@ -647,8 +668,19 @@ fn serving(args: &[OsString]) -> bool {
 
 struct Unlisted { thread: String, lookups: Vec<Vec<u8>> }
 #[derive(Default)]
-struct CodexState { core: RelayCore, unlisted: VecDeque<Unlisted> }
+struct CodexState { core: RelayCore, unlisted: VecDeque<Unlisted>, open: Vec<String> }
 impl CodexState {
+    /// The threads the extension has open, for an owner that comes later: it names a thread as its tab opens, not again.
+    fn note_open(&mut self, method: &str, thread: &str) {
+        match method {
+            "thread/resume" if !self.open.iter().any(|t| t == thread) => {
+                if self.open.len() >= OPEN_CAP { self.open.remove(0); }
+                self.open.push(thread.to_owned());
+            }
+            "thread/unsubscribe" | "thread/stop" | "thread/archive" | "thread/delete" => self.open.retain(|t| t != thread),
+            _ => {}
+        }
+    }
     fn keep(&mut self, msg: &Value, line: &[u8]) -> bool {
         if msg["method"] != "thread/list" || !msg["id"].as_str().is_some_and(|s| s.starts_with(HOST_MARK)) { return false; }
         let Some(thread) = msg["params"]["includedThreadIds"].as_array().and_then(|a| match a.as_slice() { [t] => t.as_str(), _ => None }) else { return false };
@@ -671,10 +703,10 @@ impl RelayDriver for CodexDriver {
     const PANEL_NAME: &'static str = "Codex's panel";
     fn log(&self, msg: &str) { say(msg); }
     fn window_pid(&self) -> Option<u32> { unwrap_window_pid(&[THEIRS]) }
-    fn connect_client(&self, tx: SyncSender<String>) -> Option<u64> {
+    fn connect_client(&self, tx: SyncSender<String>) -> Option<(u64, Behind)> {
         let mut s = self.state.lock().ok()?;
-        let greeting = json!({ "relay": { "ready": s.core.ready } });
-        Some(s.core.clients.add(&greeting, tx))
+        let greeting = json!({ "relay": { "ready": s.core.ready, "threads": s.open } });
+        Some((s.core.clients.add(&greeting, tx), s.core.clients.behind.clone()))
     }
     fn disconnect_client(&self, id: u64) { if let Ok(mut s) = self.state.lock() { s.core.clients.remove(id); } }
 
@@ -693,7 +725,10 @@ impl RelayDriver for CodexDriver {
             let p = &m["params"];
             let thread = p["threadId"].as_str().or_else(|| p["conversationId"].as_str());
             if let (Some(method), Some(thread), true) = (m["method"].as_str(), thread, m.get("id").is_some_and(|v| !v.is_null())) {
-                if let Ok(mut s) = self.state.lock() { s.core.clients.broadcast(&json!({ "extension": { "method": method, "thread": thread } })); }
+                if let Ok(mut s) = self.state.lock() {
+                    s.note_open(method, thread);
+                    s.core.clients.broadcast(&json!({ "extension": { "method": method, "thread": thread } }));
+                }
             }
         }
         sent
@@ -815,5 +850,18 @@ mod tests {
         assert!(matches!(read_line_bounded(&mut reader, 8), LineRead::BadUtf8));
         assert!(matches!(read_line_bounded(&mut reader, 8), LineRead::Line(s) if s == "ok\n"));
         assert!(matches!(read_line_bounded(&mut reader, 8), LineRead::Eof));
+    }
+
+    // One that stopped reading is told so, last, once it reads again: silence would leave its task
+    // Working for good.
+    #[test]
+    fn an_owner_that_fell_behind_is_let_go_in_words() {
+        let (mut clients, (tx, rx)) = (Clients::default(), mpsc::sync_channel::<String>(2));
+        let me = clients.add(&json!({ "hello": 1 }), tx);
+        for n in 0..4 { clients.broadcast(&json!({ "n": n })); }
+        assert!(clients.is_empty());
+        let mut out = Vec::new();
+        pass_on(&rx, &mut out, &clients.behind, me);
+        assert!(String::from_utf8(out).unwrap().ends_with("{\"relay\":{\"behind\":true}}\n"));
     }
 }

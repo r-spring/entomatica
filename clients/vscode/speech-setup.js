@@ -21,17 +21,20 @@ const cleanOwn = (g) => ({ program: text(g.program), model: text(g.model), args:
 function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
   const { install, readSystem, check } = { install: installer.install, readSystem: installer.readSystem, check: speech.check, ...parts };
   const memo = client.context.globalState, problem = () => speech.setupProblem(client.speechOptions());
-  let view = { stage: 'choose', error: '', folder: '' }, system, offered = false, running, told = 0;
+  let view = { stage: 'choose', error: '', folder: '' }, system, offered = false, running, told = 0, looks = 0;
 
   const post = (more = {}) => client.post({ type: 'speechSetup', ...view, ...more });
   const show = (change) => { view = { ...view, ...change }; post(); };
   const ensureSystem = async () => (system || (system = await readSystem()));
-  const onProgress = (now) => { if (Date.now() - told >= 250 || now.got >= now.total) { told = Date.now(); show({ progress: now }); } };
+  const onProgress = (now) => { if (Date.now() - told >= 250 || now.what !== view.progress?.what || now.got >= now.total) { told = Date.now(); show({ progress: now }); } };
 
+  // Only the newest look is shown, and none that an install or a check has overtaken.
   async function look(folder) {
+    const turn = ++looks;
     await ensureSystem();
     const at = folder || view.folder || (await installer.knownFolder());
     const [have, free, entomatical] = await Promise.all([installer.installedIn(at), installer.freeSpace(at), client.hasEntomaticalSpeech()]);
+    if (turn !== looks) return;
     const setups = installer.setupsFor(system, client.speechOptions().language).map(({ id, name, about, recommended, why, program, model }) => ({ id, name, about, recommended, why, ...installer.needs({ program, model }, have) }));
     const own = client.speechOptions();
     show({
@@ -53,6 +56,7 @@ function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
   async function work(step) {
     if (running) return;
     const ctrl = (running = new AbortController());
+    looks++;
     try { await step(ctrl.signal); } catch (err) {
       show({ stage: 'choose', progress: undefined, error: ctrl.signal.aborted ? '' : reason(err).replace(/\.?$/, '.') });
       await look().catch(() => {});

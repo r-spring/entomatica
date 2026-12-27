@@ -185,7 +185,8 @@ fn ensure_search_exclude(dir: &Path) -> Result<(bool, Option<String>)> {
         Some(Value::Object(map)) => map.clone(),
         Some(_) => return Ok((false, Some("kept existing search.exclude unchanged (not an object)".to_owned()))),
     };
-    if exclude.get("**/.entomatica").and_then(Value::as_bool) == Some(true) { return Ok((false, None)); }
+    // Set either way, it is the user's own choice.
+    if exclude.contains_key("**/.entomatica") { return Ok((false, None)); }
     exclude.insert("**/.entomatica".to_owned(), Value::Bool(true));
     data.insert("search.exclude".to_owned(), Value::Object(exclude));
     fs::create_dir_all(&vscode_dir)?;
@@ -286,7 +287,7 @@ pub fn setup_workspace_with_options(dir: &Path, opts: &SetupOptions) -> Result<S
         if canonical_key(&top_dir) == canonical_key(dir) {
             existing_git_repo = true;
             notes.push("kept existing git repository and history".to_owned());
-        } else if git_stdout(dir, &["ls-files", "--", "."]).unwrap_or_default().trim().is_empty() {
+        } else if git_stdout(dir, &["ls-files", "--", "."]).is_ok_and(|s| s.trim().is_empty()) {
             git_stdout(dir, &["init", "-b", "main"])?;
             git_initialized = true;
             notes.push(format!("initialized standalone git repository (outer {} tracks none of its files)",
@@ -797,5 +798,21 @@ pub fn resolve_cli_alias(verb: &str, args: &[String]) -> Result<Option<CliAlias>
             Ok(Some(CliAlias::StatusLine { id, json }))
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_choice_of_the_users_own_about_search_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join(".vscode")).unwrap();
+        let (file, own) = (root.join(".vscode/settings.json"), "{ \"search.exclude\": { \"**/.entomatica\": false } }");
+        fs::write(&file, own).unwrap();
+        assert!(!ensure_search_exclude(&root).unwrap().0);
+        assert_eq!(fs::read_to_string(&file).unwrap(), own);
     }
 }

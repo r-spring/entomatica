@@ -99,3 +99,152 @@ fn setup_makes_a_board_that_can_start_tasks_in_the_folder_named() {
     let said = String::from_utf8_lossy(&said.stderr).into_owned();
     assert!(!said.contains("trust"), "{said}");
 }
+
+fn title_of(db: &Connection) -> String { db.query_row("SELECT title FROM tasks WHERE id=1", [], |r| r.get(0)).unwrap() }
+
+// A command that is refused halfway has changed nothing.
+#[test]
+fn a_refused_edit_or_continue_changes_nothing() {
+    let (_temp, project, db) = board();
+    ok(&project, &["add", "--provider", "claude", "--prompt", "Build it", "One"]);
+    assert!(!run(&project, None, &["edit", "1", "--title", "Two", "--deliver", "3"]).status.success());
+    assert_eq!(title_of(&db), "One");
+
+    db.execute_batch("UPDATE tasks SET state='review', attempt=1, session='s1' WHERE id=1;
+        CREATE TRIGGER no_room BEFORE INSERT ON facts WHEN NEW.key='continue' BEGIN SELECT RAISE(ABORT,'disk full'); END;").unwrap();
+    assert!(!run(&project, None, &["continue", "1", "--model", "opus", "--prompt", "Go on"]).status.success());
+    let (state, session, model): (String, String, String) = db.query_row("SELECT state,session,model FROM tasks", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!((state.as_str(), session.as_str(), model.as_str()), ("review", "s1", ""));
+}
+
+// Notes added at the same moment, by the page and by a terminal, are all kept.
+#[test]
+fn review_notes_added_at_once_are_all_kept() {
+    let (_temp, project, _db) = board();
+    ok(&project, &["add", "One"]);
+    std::thread::scope(|scope| {
+        for n in 1..=12 {
+            let project = &project;
+            scope.spawn(move || ok(project, &["review", "note", "1", "--file", "a.txt", "--line", &n.to_string(), "--text", "Mind this"]));
+        }
+    });
+    let notes: Value = serde_json::from_str(&ok(&project, &["review", "notes", "1"])).unwrap();
+    assert_eq!(notes.as_array().unwrap().len(), 12);
+}
+
+// The number of a task that is not there may be the next one's.
+#[test]
+fn nothing_is_linked_to_a_task_that_does_not_exist() {
+    let (temp, project, db) = board();
+    std::fs::write(temp.path().join("note.md"), "# Note").unwrap();
+    let folder = temp.path().to_str().unwrap();
+    for args in [
+        &["issues", "link", "9", "4"][..],
+        &["context", "asana", "link", "9", "--task", "123"],
+        &["context", "obsidian", "link", "9", "--folder", folder, "--note", "note.md"],
+        &["context", "obsidian", "create", "9", "--folder", folder, "--title", "Plan"],
+    ] {
+        assert!(!run(&project, None, args).status.success(), "{args:?}");
+    }
+    assert_eq!(db.query_row("SELECT count(*) FROM facts WHERE task=9", [], |r| r.get::<_, u32>(0)).unwrap(), 0);
+    let notes = std::fs::read_dir(temp.path()).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "md"));
+    assert_eq!(notes.count(), 1);
+}
+
+#[test]
+fn waiting_ends_for_a_task_that_is_done_and_takes_any_time() {
+    let (_temp, project, _db) = board();
+    ok(&project, &["add", "One"]);
+    ok(&project, &["done", "1"]);
+    let began = std::time::Instant::now();
+    assert!(ok(&project, &["wait", "--ids", "1", "--timeout", "20"]).contains("through"));
+    assert!(!run(&project, None, &["wait", "--ids", "7", "--timeout", "20"]).status.success());
+    assert!(began.elapsed().as_secs() < 15);
+    // Something has happened already, so it ends at once, whatever time it was given.
+    assert!(ok(&project, &["wait", "--after", "0", "--timeout", &u64::MAX.to_string()]).contains("done"));
+}
+
+#[test]
+fn a_prompt_file_and_a_parent_are_read_as_written() {
+    let (temp, project, db) = board();
+    let file = temp.path().join("prompt.md");
+    std::fs::write(&file, "\u{feff}Fix the shed").unwrap();
+    ok(&project, &["add", "--prompt-file", file.to_str().unwrap()]);
+    let (title, prompt): (String, String) = db.query_row("SELECT title,prompt FROM tasks", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!((title.as_str(), prompt.as_str()), ("Fix the shed", "Fix the shed"));
+    // After "--" there are no options, so a parent named there is not one that was checked.
+    let out = run(&project, None, &["profiles", "apply", "--", "1", "review", "--parent", "999"]);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(said.contains("before --"), "{said}");
+}
+
+#[test]
+fn a_posted_message_in_json_is_only_json() {
+    let (_temp, project, _db) = board();
+    ok(&project, &["add", "One"]);
+    let said = ok(&project, &["chat", "post", "--to", "1", "--priority", "--json", "Mind the cat"]);
+    serde_json::from_str::<Value>(&said).unwrap_or_else(|e| panic!("{e}: {said}"));
+}
+
+// Two plans of the same bytes are two plans: each has an approval of its own.
+#[test]
+fn a_copy_of_a_plan_is_approved_by_itself() {
+    let (_temp, project, _db) = board();
+    let folder = project.join(".entomatica/plans/shared");
+    std::fs::create_dir_all(&folder).unwrap();
+    let plan = r#"{"v":1,"name":"Ship","review":"model","provider":"claude","steps":[{"id":"one","title":"One","goal":"Begin"}]}"#;
+    let snapshot = |name: &str| {
+        std::fs::write(folder.join(name), plan).unwrap();
+        let out: Value = serde_json::from_str(&ok(&project, &["plans", "approve", name, "--json"])).unwrap();
+        out["snapshot"].as_str().unwrap().to_owned()
+    };
+    let (first, second) = (snapshot("a.plan.json"), snapshot("b.plan.json"));
+    assert_ne!(first, second);
+    let approval: Value = serde_json::from_slice(&std::fs::read(Path::new(&second).join("approval.json")).unwrap()).unwrap();
+    assert!(approval["plan"].as_str().unwrap().contains("b.plan.json"));
+    ok(&project, &["plans", "run", &second]);
+}
+
+fn vault_record(db: &Connection) -> Value {
+    let text: String = db.query_row("SELECT value FROM facts WHERE key='vault'", [], |r| r.get(0)).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn a_vault_upload_that_never_started_can_be_tried_again() {
+    let (temp, project, db) = board();
+    for args in [&["init", "-q", "-b", "main"][..], &["commit", "-q", "--allow-empty", "-m", "One"]] {
+        let git = Command::new("git").arg("-C").arg(&project).args(["-c", "user.name=T", "-c", "user.email=t@example.com"]).args(args).output().unwrap();
+        assert!(git.status.success());
+    }
+    ok(&project, &["add", "One"]);
+    let helper = temp.path().join(if cfg!(windows) { "helper.exe" } else { "helper" });
+    std::fs::write(&helper, "this is no program").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    ok(&project, &["vault", "set", "--command", helper.to_str().unwrap(), "--target", "box"]);
+    run(&project, None, &["vault", "upload", "1"]);
+    let mut record = vault_record(&db);
+    assert_eq!((&record["state"], &record["uncertain"]), (&"pending".into(), &false.into()), "{record}");
+    // One that was cut off is not repeated by itself, but is when the user says so.
+    record["state"] = "uploading".into();
+    record["uncertain"] = true.into();
+    db.execute("UPDATE facts SET value=?1 WHERE key='vault'", [record.to_string()]).unwrap();
+    let refused = String::from_utf8(run(&project, None, &["vault", "upload", "1"]).stderr).unwrap();
+    assert!(refused.contains("--again"), "{refused}");
+    run(&project, None, &["vault", "upload", "1", "--again"]);
+    assert_eq!(vault_record(&db)["uncertain"], false);
+}
+
+// How a task was changed between its tries is counted from its events.
+#[test]
+fn a_new_model_or_effort_for_a_task_that_has_run_is_an_event() {
+    let (_temp, project, db) = board();
+    ok(&project, &["add", "--provider", "claude", "--model", "sonnet", "--effort", "low", "One"]);
+    ok(&project, &["edit", "1", "--model", "opus"]);
+    db.execute_batch("UPDATE tasks SET state='review', attempt=1 WHERE id=1").unwrap();
+    ok(&project, &["edit", "1", "--model", "opus", "--effort", "high", "--title", "Two"]);
+    let events: Vec<String> = db.prepare("SELECT data FROM events WHERE kind='edit'").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    let events: Vec<Value> = events.iter().map(|e| serde_json::from_str(e).unwrap()).collect();
+    assert_eq!(events, [serde_json::json!({ "effort": { "from": "low", "to": "high" } })]);
+}

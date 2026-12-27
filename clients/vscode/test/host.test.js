@@ -731,12 +731,12 @@ test('a task keeps its agent, where it opens and its prompt, and starts where it
   const long = 'Read the plan.\nThen do the first step.';
   await add({ title: 'Panel', worktree: true, provider: 'claude', place: 'panel', prompt: long });
   const added = s.fake.sent('add');
-  assert.deepEqual(added[0], ['add', '--', 'Plain']);
-  assert.deepEqual(added[1], ['add', '--place', 'held', '--', 'Plain kept']);
-  assert.deepEqual(added[2], ['add', '--provider', 'codex', '--place', 'held', '--prompt', 'Fix the build', '--', 'Kept running']);
-  assert.deepEqual(added[3], ['add', '--provider', 'grok', '--', 'Grok here']);
+  assert.deepEqual(added[0], ['add', 'Plain']);
+  assert.deepEqual(added[1], ['add', '--place', 'held', 'Plain kept']);
+  assert.deepEqual(added[2], ['add', '--provider', 'codex', '--place', 'held', '--prompt', 'Fix the build', 'Kept running']);
+  assert.deepEqual(added[3], ['add', '--provider', 'grok', 'Grok here']);
   const promptFile = added[4][added[4].indexOf('--prompt-file') + 1];
-  assert.deepEqual(added[4], ['add', '--worktree', '--provider', 'claude', '--place', 'panel', '--prompt-file', promptFile, '--', 'Panel']);
+  assert.deepEqual(added[4], ['add', '--worktree', '--provider', 'claude', '--place', 'panel', '--prompt-file', promptFile, 'Panel']);
   assert.equal(path.dirname(promptFile), s.context.globalStorageUri.fsPath);
   assert.equal(s.fake.board.tasks[4].prompt, long);
   assert.equal(fs.existsSync(promptFile), false);
@@ -848,14 +848,42 @@ test('a task set to Bypass permissions never opens in Claude\u2019s panel with l
   assert.deepEqual([wrote().length, said()], [2, before]);
 });
 
+test('Retry opens Claude\u2019s panel for the start already made, and a second click or a start nobody clicked never opens a second terminal or takes the keyboard', async (t) => {
+  const s = await open(t);
+  s.installed.add('anthropic.claude-code');
+  s.config.claudeCode = { claudeProcessWrapper: wrapperFile };
+  await s.say({ type: 'add', title: 'In the panel', provider: 'claude', place: 'panel', prompt: 'Go' });
+  await s.say({ type: 'add', title: 'Clicked twice', provider: 'claude', place: 'terminal', prompt: 'Go' });
+  await s.say({ type: 'add', title: 'By itself', provider: 'claude', place: 'terminal', prompt: 'Go' });
+  const run = s.vscode.commands.executeCommand;
+  let tries = 0;
+  s.vscode.commands.executeCommand = async (name, ...args) => {
+    if (name === OPEN_PANEL && (tries += 1) === 1) throw new Error('not ready');
+    return run(name, ...args);
+  };
+  s.answers.push('Retry');
+  await s.say({ type: 'start', id: 1 });
+  assert.equal(tries, 2);
+  assert.deepEqual(s.fake.sent('start'), [['start', '1']], 'its ticket is still good: it is not started again');
+
+  await Promise.all([s.say({ type: 'start', id: 2 }), s.say({ type: 'start', id: 2 })]);
+  assert.equal(s.terminals.length, 1);
+  assert.equal(s.client.terminals.get(2), s.terminals[0]);
+  const make = s.vscode.window.createTerminal, kept = [];
+  s.vscode.window.createTerminal = (options) => Object.assign(make(options), { show: (keep) => void kept.push(keep) });
+  await s.client.start(3, true);
+  assert.deepEqual(kept, [true], 'the keyboard stays where it was');
+});
+
 test('a scheduled task for Grok\u2019s panel starts by itself once Grok runs through Entomatica, and says what is missing until then', async (t) => {
   const s = await open(t);
-  const task = { id: 9, provider: 'grok', place: 'panel', permission: 'auto' };
+  const task = { id: 9, provider: 'grok', place: 'panel', permission: 'auto', session: 'grok-9' };
   assert.match(s.client.startBlocked(task), /the Grok extension is not installed/);
   s.installed.add('pawelhuryn.grok-vscode-phuryn');
   assert.match(s.client.startBlocked(task), /does not run through entomatica-grok yet/);
   s.client.grokPanelState = () => 'connected';
   assert.equal(s.client.startBlocked(task), '');
+  assert.match(s.client.startBlocked({ ...task, session: '' }), /cannot show a conversation that the board starts/);
 });
 
 test('a window whose editor is gone leaves a scheduled task to another window, and takes it once its editor is back', async (t) => {
@@ -990,7 +1018,7 @@ test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its con
   };
 
   await s.say({ type: 'add', title: 'Panel', provider: 'antigravity', place: 'panel', prompt: 'Look around', model: 'neon', effort: 'high' });
-  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'antigravity', '--model', 'neon', '--effort', 'high', '--place', 'panel', '--prompt', 'Look around', '--', 'Panel']]);
+  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'antigravity', '--model', 'neon', '--effort', 'high', '--place', 'panel', '--prompt', 'Look around', 'Panel']]);
 
   // Without the Antigravity extension the person is told, and offered another place.
   await s.say({ type: 'start', id: 1 });
@@ -1057,6 +1085,20 @@ test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its con
   assert.deepEqual(tabs[0].told, [{ type: 'agyFocus' }]);
   await s.say({ type: 'typeIn', id: 1, text: 'Also check the footer', ask: 1 });
   assert.deepEqual(hubCalls.filter((c) => c.method === 'SendUserCascadeMessage').pop().body.items, [{ text: 'Also check the footer' }]);
+
+  // A line that takes long to send: the rest the list still shows meanwhile is the turn before, not this one.
+  const panel = s.client.antigravity(), send = panel.send, heard = owners[0].asked.length;
+  let sentNow;
+  panel.send = () => new Promise((done) => (sentNow = done));
+  hub.summaries['conv-1'].status = 'CASCADE_RUN_STATUS_IDLE';
+  const typing = s.client.sendInAntigravity(s.client.task(1), { text: 'Slowly' });
+  s.client.owners.get(1).settle = 0;
+  await s.client.followPanels();
+  assert.deepEqual(owners[0].asked.slice(heard), []);
+  sentNow();
+  assert.equal(await typing, true);
+  panel.send = send;
+  hub.summaries['conv-1'].status = 'CASCADE_RUN_STATUS_RUNNING';
 
   // `stop ID` reaches the owner, which asks: the turn is cancelled and the owner is answered.
   owners[0].say({ ask: 'stop' });
@@ -1131,7 +1173,7 @@ test('with 0.15.0 a Codex task opens in Codex\u2019s panel: Connect writes nothi
   };
 
   await s.say({ type: 'add', title: 'Panel', provider: 'codex', place: 'panel', prompt: 'Look around', permission: 'edits' });
-  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'codex', '--permission', 'edits', '--place', 'panel', '--prompt', 'Look around', '--', 'Panel']]);
+  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'codex', '--permission', 'edits', '--place', 'panel', '--prompt', 'Look around', 'Panel']]);
 
   // Without the Codex extension the person is told, and offered another place.
   await s.say({ type: 'start', id: 1 });
@@ -1202,6 +1244,15 @@ test('with 0.15.0 a Codex task opens in Codex\u2019s panel: Connect writes nothi
   assert.deepEqual(opens()[2], ['vscode.openWith', opens()[0][1], 'chatgpt.conversationEditor', { preview: false, viewColumn: 3 }]);
   delete s.vscode.window.tabGroups;
 
+  // A goal that is cleared leaves the board. One that could not be changed says so, and is no answer to a line.
+  const goalPage = s.page();
+  owners[0].say({ goal: null });
+  assert.deepEqual(goalPage.last('codexGoal'), { type: 'codexGoal', id: 1, goal: null });
+  const line = s.client.sendInRelayPanel('codex', s.client.task(1), { text: 'While a goal is refused' });
+  owners[0].say({ error: 'No active Codex goal to pause on this task', about: 'goal_set' });
+  assert.equal(await line, true);
+  assert.match(s.shown.warnings.join('\n'), /the goal of #1 Panel was not changed\. No active Codex goal/);
+
   // Stop runs `stop ID` only after a yes, asked in the words for Codex's panel.
   await s.say({ type: 'stop', id: 1 });
   const stopQuestion = s.shown.asked[s.shown.asked.length - 1];
@@ -1215,7 +1266,7 @@ test('with 0.15.0 a Codex task opens in Codex\u2019s panel: Connect writes nothi
   owners[0].say({ ended: { state: 'review', how: 'stopped', why: 'You asked with entomatica stop, and Codex interrupted the turn' } });
   owners[0].emit('close', 0);
   await until('the owner is let go', () => !s.client.owners.size);
-  assert.equal(owners[0].asked.length, 2, 'the window sent nothing more');
+  assert.equal(owners[0].asked.length, 3, 'the window sent nothing more');
 
   // Disconnect: a no changes nothing; a yes puts back what Connect kept, and the file stays.
   await s.client.disconnectCodexPanel();
@@ -1373,10 +1424,12 @@ test('connecting Claude\u2019s panel keeps the wrapper set before, and disconnec
   assert.deepEqual(s.updates.pop(), { section: 'claudeCode', key: 'claudeProcessWrapper', value: otherWrapper, target: 1 });
   assert.equal(fs.existsSync(inner), false);
 
-  // With nothing set before, nothing is chained, and disconnecting removes the setting.
+  // With nothing set before, nothing is chained, not even what an earlier Connect left, and disconnecting removes the setting.
   s.config.claudeCode.claudeProcessWrapper = undefined;
+  fs.writeFileSync(inner, otherWrapper);
   s.answers.push('Connect');
   assert.equal(await s.client.connectClaudePanel(), true);
+  assert.match(s.shown.asked.at(-1).detail, /still names a program from an earlier Connect/);
   assert.equal(fs.existsSync(inner), false);
   s.answers.push('Disconnect');
   assert.equal(await s.client.disconnectClaudePanel(), true);
@@ -1495,7 +1548,7 @@ test('however a session is shown, it comes to the front with the keyboard in it,
   let comes = 'claudeVSCodePanel';
   const run = s.vscode.commands.executeCommand;
   s.vscode.commands.executeCommand = async (name, ...args) => {
-    if (name === OPEN_PANEL) front.activeTab = tab(comes);
+    if (name === OPEN_PANEL && comes) front.activeTab = tab(comes);
     return run(name, ...args);
   };
   const shown = async (id) => {
@@ -1516,6 +1569,31 @@ test('however a session is shown, it comes to the front with the keyboard in it,
   // Claude Code would bring a chat of its choice to the front.
   comes = 'something.else';
   assert.deepEqual(await shown(1), [opened], 'the person went to another tab');
+  comes = '';
+  assert.deepEqual(await shown(1), [opened], 'its tab is still not there after three seconds');
+
+  // Another conversation is in front already, and this one's tab does not come.
+  const chat = (label) => ({ label, input: { viewType: 'mainThreadWebview-claudeVSCodePanel' } });
+  const from = async (tab, next) => {
+    s.executed.length = 0;
+    front.activeTab = tab;
+    comes = next || '';
+    s.vscode.commands.executeCommand = async (name, ...args) => {
+      if (name === OPEN_PANEL && next) front.activeTab = next;
+      return run(name, ...args);
+    };
+    await s.say({ type: 'show', id: 1 });
+    return s.executed.filter(([name]) => name.startsWith('claude-vscode.'));
+  };
+  const renamed = chat('A name of its own');
+  assert.deepEqual(await from(chat('Another conversation')), [opened], 'no key reaches a conversation that is not the task\u2019s');
+  assert.deepEqual(await from(chat('In the pan\u2026')), down(20), 'its own tab was in front already');
+  assert.deepEqual(await from(chat('Another conversation'), renamed), down(20), 'its tab came');
+  assert.deepEqual(await from(renamed), down(20), 'a tab it was shown in is known again, whatever its name');
+  s.vscode.commands.executeCommand = async (name, ...args) => {
+    if (name === OPEN_PANEL && comes) front.activeTab = tab(comes);
+    return run(name, ...args);
+  };
   comes = 'claudeVSCodePanel';
   await now(claude, { state: 'review', group: 'review', attention: null });
   assert.deepEqual(await shown(1), [opened], 'its conversation may not be loaded');
@@ -1621,7 +1699,7 @@ test('the board is pushed to the page, and the look and the pins go back through
 
   // Start it now: the command only queues it, and it starts in a terminal the person can see.
   await page.tell({ type: 'add', title: 'Now', provider: 'codex', model: 'gpt', effort: 'high', permission: 'plan', account: 'work', place: 'terminal', prompt: 'Go', parent: 0, start: true });
-  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'codex', '--model', 'gpt', '--effort', 'high', '--account', 'work', '--permission', 'plan', '--prompt', 'Go', '--', 'Now']]);
+  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'codex', '--model', 'gpt', '--effort', 'high', '--account', 'work', '--permission', 'plan', '--prompt', 'Go', 'Now']]);
   assert.deepEqual(s.terminals[0].options.shellArgs, ['--project', s.root, 'start', '1']);
   assert.deepEqual(page.last('state').state.here, [1]);
   assert.equal(page.last('board').board.tasks[0].title, 'Now');
@@ -1632,8 +1710,8 @@ test('the board is pushed to the page, and the look and the pins go back through
 
   // Ultracode goes to the command as it was set, on or off, and only for an agent.
   for (const [ultracode, provider] of [['on', 'claude'], ['off', 'claude'], ['', 'claude'], ['max', 'claude'], ['on', '']]) await page.tell({ type: 'add', title: 'Ultra', provider, ultracode, place: 'terminal' });
-  assert.deepEqual(s.fake.sent('add').slice(1), [['add', '--provider', 'claude', '--ultracode', 'on', '--', 'Ultra'], ['add', '--provider', 'claude', '--ultracode', 'off', '--', 'Ultra'],
-    ['add', '--provider', 'claude', '--', 'Ultra'], ['add', '--provider', 'claude', '--', 'Ultra'], ['add', '--', 'Ultra']]);
+  assert.deepEqual(s.fake.sent('add').slice(1), [['add', '--provider', 'claude', '--ultracode', 'on', 'Ultra'], ['add', '--provider', 'claude', '--ultracode', 'off', 'Ultra'],
+    ['add', '--provider', 'claude', 'Ultra'], ['add', '--provider', 'claude', 'Ultra'], ['add', 'Ultra']]);
   await page.tell({ type: 'edit', id: 1, changes: { ultracode: 'on' } });
   await page.tell({ type: 'edit', id: 1, changes: { ultracode: '' } });
   assert.deepEqual(s.fake.sent('edit').slice(1), [['edit', '1', '--ultracode', 'on'], ['edit', '1', '--ultracode', '']]);
@@ -1736,7 +1814,7 @@ test('with 0.4.0 a task can wait for others and carry checks, and Finish runs in
   await page.tell({ type: 'add', title: 'First', worktree: true });
   // It waits for #1, so starting it at once leaves it queued.
   await page.tell({ type: 'add', title: 'Second', after: '#1', checks: 'cargo test\n  npm test \n', start: true });
-  assert.deepEqual(s.fake.sent('add')[1], ['add', '--after', '1', '--check', 'cargo test', '--check', 'npm test', '--', 'Second']);
+  assert.deepEqual(s.fake.sent('add')[1], ['add', '--after', '1', '--check', 'cargo test', '--check', 'npm test', 'Second']);
   assert.equal(s.terminals.length, 0);
   await page.tell({ type: 'start', id: 2 });
   assert.match(s.shown.info.join('\n'), /task #2 waits for #1/);
@@ -2427,6 +2505,20 @@ test('Carry on ends a running session only after a yes and goes on once it has e
   assert.ok(s.shown.info.some((text) => /#2 At its limit carries on with work \(work@example\.com\), in a new conversation\./.test(text)));
   await until(() => s.fake.kept.prefs['ui.account.claude']);
   assert.equal(s.fake.kept.prefs['ui.account.claude'], '"work"');
+  // One that still runs, with the suggestion taken: the stop clears its flag, and it is carried on all the same.
+  Object.assign(limited, { account: '', state: 'running', group: 'running', held: true, flag: 'limited' });
+  await page.tell({ type: 'refresh' });
+  const before = s.fake.sent('continue').filter((args) => !args.includes('--check')).length;
+  const moves = () => s.fake.sent('continue').filter((args) => !args.includes('--check')).length - before;
+  s.answers.push('End it and carry on');
+  await page.tell({ type: 'carryOn', id: 2, attempt: limited.attempt, state: 'running', choice: { ...form, from: 'handoff', account: 'work', next: true } });
+  limited.flag = '';
+  boardNow();
+  assert.equal(moves(), 0);
+  Object.assign(limited, { state: 'review', group: 'review', held: false });
+  boardNow();
+  await until(() => moves());
+  assert.equal(moves(), 1);
   // Nowhere to go any more: the person is told, and nothing goes out.
   Object.assign(limited, { state: 'review', group: 'review', flag: 'limited' });
   await page.tell({ type: 'refresh' });
@@ -2526,9 +2618,9 @@ test('with 0.7.0 a task added with an empty title box is sent as untitled, and a
   await page.tell({ type: 'add', title: 'Older', untitled: true, provider: 'claude', prompt: 'Older' });
   const added = s.fake.sent('add');
   // A prompt on two lines goes in a file; the title is the one the page made from its first line.
-  assert.deepEqual([...added[0].slice(0, 5), ...added[0].slice(6)], ['add', '--provider', 'claude', '--untitled', '--prompt-file', '--', 'Fix the build']);
-  assert.deepEqual(added[1], ['add', '--provider', 'claude', '--prompt', 'Something small', '--', 'Typed title']);
-  assert.deepEqual(added[2], ['add', '--provider', 'claude', '--prompt', 'Older', '--', 'Older']);
+  assert.deepEqual([...added[0].slice(0, 5), ...added[0].slice(6)], ['add', '--provider', 'claude', '--untitled', '--prompt-file', 'Fix the build']);
+  assert.deepEqual(added[1], ['add', '--provider', 'claude', '--prompt', 'Something small', 'Typed title']);
+  assert.deepEqual(added[2], ['add', '--provider', 'claude', '--prompt', 'Older', 'Older']);
 });
 
 test('a file the command listed for a task opens in a diff, as it was at its base beside its folder, and a path it did not list opens nothing', async (t) => {
@@ -4057,4 +4149,82 @@ test('reconcileInterruptedPanels auto-resolves stopped Antigravity panel tasks a
   assert.ok(s.client.reconcileTimer, 'reconcileTimer should stay armed while conv-active is running');
   clearTimeout(s.client.reconcileTimer);
   s.client.reconcileTimer = undefined;
+});
+
+test('a title that starts with -- is a title and never an option, and an older command that cannot tell refuses it', async (t) => {
+  const s = await open(t, true, { command: '0.32.0' });
+  await s.say({ type: 'add', title: '--start', provider: 'claude', place: 'terminal', prompt: 'hi' });
+  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'claude', '--prompt', 'hi', '--', '--start']]);
+  const old = await open(t, true, { command: '0.31.2' });
+  const page = old.page();
+  await page.tell({ type: 'add', title: '--start', provider: 'claude', place: 'terminal', prompt: 'hi' });
+  await page.tell({ type: 'add', title: 'Plain', provider: 'claude', place: 'terminal', prompt: 'hi' });
+  assert.deepEqual(old.fake.sent('add'), [['add', '--provider', 'claude', '--prompt', 'hi', 'Plain']]);
+  assert.match(page.last('addFailed').error, /0\.32\.0 or later/);
+});
+
+test('what the editor asks of a page that is still loading is done once the page is ready', async (t) => {
+  const s = await open(t, true, { command: '0.32.0' });
+  await s.say({ type: 'add', title: 'Stopped', provider: 'claude', place: 'terminal' });
+  const page = s.page();
+  s.answers.push('Fix Error\u2026');
+  s.client.finishReviewFailed(1, s.client.task(1), 'a check failed', '');
+  await s.settle();
+  assert.equal(page.last('do'), undefined);
+  await page.tell({ type: 'ready' });
+  assert.deepEqual(page.posted.filter((m) => m.type === 'do'), [{ type: 'do', what: 'carryOn', value: { id: 1, from: 'finish' } }]);
+  assert.ok(page.posted.findIndex((m) => m.type === 'board') < page.posted.findIndex((m) => m.type === 'do'));
+  await s.client.pageDo('prs');
+  assert.deepEqual(page.last('do'), { type: 'do', what: 'prs', value: undefined });
+  assert.equal(page.posted.filter((m) => m.type === 'do').length, 2);
+});
+
+test('a page that waits for pull requests or daily usage is answered when they are refused', async (t) => {
+  const s = await open(t, true, { command: '0.15.0' });
+  const page = s.page();
+  const ask = async () => {
+    for (const message of [{ type: 'prList' }, { type: 'prPreview', id: 1, request: 3 }, { type: 'prCreate', id: 1, title: 'T' }, { type: 'prStatus', id: 1 }, { type: 'prTackle', number: 4 }, { type: 'usageDaily' }]) await page.tell(message);
+    return ['prList', 'prPreview', 'prCreateError', 'prStatus', 'prTackleError', 'daily'].map((type) => page.last(type)?.error);
+  };
+  for (const error of await ask()) assert.match(error, /needs the entomatica command 0\.(21|16)\.0 or later/);
+  assert.equal(page.last('prPreview').request, 3);
+  await page.tell({ type: 'off' });
+  for (const error of await ask()) assert.match(error, /is off in this folder/);
+});
+
+test('a folder that is turned off is left alone: no policy, no import, and no board from an answer that comes late', async (t) => {
+  const s = await open(t, false);
+  const run = s.fake.run;
+  let answer;
+  s.fake.run = (argv, done) => (argv.includes('list') ? void (answer = () => run(argv, done)) : run(argv, done));
+  const polling = s.client.poll();
+  await s.client.turnOff();
+  answer();
+  await polling;
+  assert.deepEqual([s.client.state.mode, s.client.board], ['off', undefined]);
+  s.fake.run = run;
+  s.client.command = '0.32.0';
+  s.config.entomatica['models.strict'] = true;
+  await s.client.syncPolicyPrefs();
+  await s.client.importEntomatical();
+  assert.deepEqual([s.fake.sent('pref'), s.fake.sent('import-entomatical')], [[], []]);
+});
+
+test('a policy the busy board did not take is sent again', async (t) => {
+  const s = await open(t, true, { command: '0.32.0' });
+  s.fake.refuse.set('pref', 'database is locked');
+  s.config.entomatica['models.strict'] = true;
+  await s.client.syncPolicyPrefs();
+  await s.client.syncPolicyPrefs();
+  assert.equal(s.fake.sent('pref').length, 2);
+});
+
+test('with several folders open the board is the one of the first folder that has one', async (t) => {
+  const s = await open(t);
+  const [here] = s.vscode.workspace.workspaceFolders;
+  const plain = { uri: { scheme: 'file', fsPath: fs.mkdtempSync(path.join(scratch, 'project-')) } };
+  s.vscode.workspace.workspaceFolders = [plain, here];
+  assert.equal(s.client.root(), s.root);
+  s.vscode.workspace.workspaceFolders = [plain];
+  assert.equal(s.client.root(), plain.uri.fsPath);
 });

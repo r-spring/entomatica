@@ -14,7 +14,8 @@ function takesUltracode(provider, model) {
 }
 const ULTRACODE_TIP = "Ultracode on: this task’s Claude sessions run dynamic workflows, many agents in parallel, which use far more of the account’s limits. Ultracode off: they run none by themselves, even where your Claude settings turn it on.";
 function setSelect(box, value, label = value) {
-  if (value && ![...box.options].some((o) => o.value === value)) box.append(el("option", { value, textContent: label }));
+  // What was added here is not what refillSelect last offered, so its next fill draws the list again.
+  if (value && ![...box.options].some((o) => o.value === value)) { delete box.dataset.offer; box.append(el("option", { value, textContent: label })); }
   box.value = value || "";
 }
 function refillSelect(box, items, { drop = false, keep = "", name = (v) => v } = {}) {

@@ -123,6 +123,10 @@ test('exit code 3 before any size falls back, through the host to the page', asy
   const old = new ct.CardTerminalHost({ cliPath: () => 'entomatica', command: () => '0.18.0', spawn: () => { throw new Error('spawned'); }, post: (w, m) => posted.push(m) });
   old.handle({ type: 'cardTermOpen', id: 9, gen: 3 }, page);
   assert.equal(posted.at(-1).type, 'cardTermFallback');
+  assert.match(posted.at(-1).reason, /0\.19\.0 or later/);
+  const off = new ct.CardTerminalHost({ cliPath: () => 'entomatica', command: () => '0.30.0', settings: () => ({ enabled: false }), spawn: () => { throw new Error('spawned'); }, post: (w, m) => said.push(m) }), said = [];
+  off.handle({ type: 'cardTermOpen', id: 9, gen: 3 }, page);
+  assert.match(said[0].reason, /turned off in Settings/);
   assert.equal(host.handle({ type: 'cardTermOpen', id: 'bad', gen: 4 }, page), true);
   assert.equal(posted.length, 2);
   assert.equal(host.handle({ type: 'other' }, page), false);

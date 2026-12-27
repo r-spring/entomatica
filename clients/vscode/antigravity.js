@@ -399,7 +399,7 @@ function create(host) {
     const all = await configs(), ids = all.map((c) => c?.modelId).filter(Boolean);
     if (model) {
       const orch = isOrchestrator(model);
-      const variants = orch ? orchestratorVariants(model, orchestrator, ids) : undefined;
+      const variants = orchestratorVariants(model, orchestrator, ids);
       if (!variants) { const m = resolveFrom(all, model, orch ? undefined : effort, ids); return { requested: m, plan: m }; }
       const plan = resolveFrom(all, variants.planner || model, undefined, ids);
       const own = all.some((c) => c?.modelId === model && c.modelOrAlias?.model);

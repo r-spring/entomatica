@@ -289,5 +289,15 @@ test('speech-wizard: validates local Whisper/Parakeet folders, rejects bad heade
     assert.equal(res.stdout, 'Hello from local parakeet');
     assert.equal(capturedEnv.OPENAI_API_KEY, undefined);
     assert.equal(capturedEnv.PARAKEET_FOO, '1');
+
+    // A window that closes ends the one that runs, starts no other, and leaves no folder.
+    const closing = new AbortController(), given = [];
+    const picks = [[{ fsPath: audioFile }], [{ fsPath: path.join(dir, 'whisper') }]];
+    const ran = await speechWizard.runParakeetFileCommand({
+      vscode: { window: { showOpenDialog: async () => picks.shift(), showQuickPick: async (items) => items[1] } }, options: parakeetOpts, platform: winPlatform, signal: closing.signal,
+      transcribe: async (_options, _files, { signal, outputPrefix }) => { given.push(outputPrefix); closing.abort(); assert.equal(signal.aborted, true); throw Object.assign(new Error('Cancelled'), { name: 'AbortError' }); },
+    });
+    assert.deepEqual([ran.cancelled, ran.transcribed], [true, 0]);
+    assert.equal(fs.existsSync(path.dirname(given[0])), false);
   });
 });

@@ -48,6 +48,7 @@ struct CodexDriver {
     model: String, effort: String, permission: String,
     sending: Option<(String, String)>, starting: Option<(String, Instant)>,
     done: Option<String>, goal: Option<relay::GoalState>,
+    open: Vec<String>,
 }
 type Owner<'a> = RelayOwner<'a, CodexDriver>;
 
@@ -139,10 +140,10 @@ impl CodexDriver {
                 Ok(res) => match relay::extract_goal_result(&owner.driver.thread, &res) {
                     Some(Some(g)) => Self::apply_goal(owner, g),
                     Some(None) => Self::clear_goal(owner),
-                    None if what == "goal_set" => owner.emit(&json!({ "error": "Codex did not confirm this task's goal state" })),
+                    None if what == "goal_set" => owner.emit(&json!({ "error": "Codex did not confirm this task's goal state", "about": what })),
                     None => {}
                 },
-                Err(why) => owner.emit(&json!({ "error": format!("Codex refused the goal request: {why}") })),
+                Err(why) => owner.emit(&json!({ "error": format!("Codex refused the goal request: {why}"), "about": what })),
             },
             _ => { owner.answers.insert(id.to_owned(), answer); }
         }
@@ -196,7 +197,8 @@ impl PanelDriver for CodexDriver {
             owner.emit(&json!({ "error": "A line sends a prompt, manages a goal, or ends the attempt" }));
             return None;
         };
-        let refuse = |why: &str| { owner.emit(&json!({ "error": why })); None };
+        // `about` keeps an error of a goal apart from the answer to a line the card sent meanwhile.
+        let refuse = |why: &str| { owner.emit(&json!({ "error": why, "about": "goal_set" })); None };
         if owner.driver.thread.is_empty() { return refuse("Codex's panel has not started this task's conversation yet"); }
         let expected = said.get("objective").and_then(Value::as_str).map(str::trim).filter(|o| !o.is_empty());
         let changed = |g: &relay::GoalState| expected.is_some_and(|o| o != g.objective.trim());
@@ -223,12 +225,20 @@ impl PanelDriver for CodexDriver {
         };
         let (method, kind) = if what == "read" { ("thread/goal/get", "goal_get") } else { ("thread/goal/set", "goal_set") };
         let id = owner.ask(method, params, kind);
-        if let Some(Err(why)) = owner.answers.remove(&id) { owner.emit(&json!({ "error": format!("Could not {what} the goal: {why}") })); }
+        if let Some(Err(why)) = owner.answers.remove(&id) { owner.emit(&json!({ "error": format!("Could not {what} the goal: {why}"), "about": kind })); }
         None
     }
 
+    fn on_relay_hello(owner: &mut Owner<'_>, relay: &Value) {
+        let open = relay["threads"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned);
+        owner.driver.open.extend(open);
+    }
+
     fn on_extension(owner: &mut Owner<'_>, ext: &Value) -> Option<PanelEnd> {
-        if ext["thread"].as_str().is_some_and(|t| !owner.driver.thread.is_empty() && t == owner.driver.thread) { owner.seen = true; }
+        let Some(thread) = ext["thread"].as_str() else { return None };
+        if matches!(ext["method"].as_str(), Some("thread/unsubscribe" | "thread/stop" | "thread/archive" | "thread/delete")) { owner.driver.open.retain(|t| t != thread); }
+        else if owner.driver.thread.is_empty() { owner.driver.open.push(thread.to_owned()); }
+        else if thread == owner.driver.thread { owner.seen = true; }
         None
     }
     fn on_refused(owner: &mut Owner<'_>, id: &str, why: String) -> Option<PanelEnd> { Self::answered(owner, id, Err(why)) }
@@ -367,6 +377,8 @@ fn begin(owner: &mut Owner<'_>, opening: &Opening, sent: &mut bool) -> std::resu
     } else { owner.driver.thread = task.session.clone(); }
     let thread = owner.driver.thread.clone();
     owner.bind_conversation(&thread, "thread")?;
+    // Its tab may be open from before, and then Codex's extension names it no more.
+    owner.seen |= owner.driver.open.contains(&thread);
     if task.named && task.session.is_empty() { owner.ask("thread/name/set", json!({ "threadId": thread, "name": task.title }), "name"); }
     if !task.session.is_empty() && owner.db.fact(id, GOAL_FACT).ok().flatten().is_some_and(|r| !matches!(r.trim(), "" | "null")) {
         owner.ask("thread/goal/get", json!({ "threadId": thread }), "goal_get");
@@ -510,6 +522,25 @@ mod tests {
             });
             own(db, claim, &opening, to, stdout_out(), heard, std::process::id()).unwrap();
             assert_eq!(playing.join().unwrap(), (String::new(), "idle".to_owned()));
+        });
+    }
+
+    #[test]
+    fn a_conversation_whose_tab_is_open_already_needs_no_new_word_from_it() {
+        attempt("", |db, claim, mut opening, to, far, heard| {
+            let (id, project) = (claim.id, db.project.clone());
+            db.set_session(id, "thread-1").unwrap();
+            opening.task = db.task(id).unwrap();
+            let playing = thread::spawn(move || {
+                far.relay(json!({ "relay": { "ready": true, "threads": ["thread-1"] } }));
+                let (mut board, until) = (Board::open(&project).unwrap(), Instant::now() + WAIT);
+                while board.task(id).unwrap().attention.is_empty() && Instant::now() < until { thread::sleep(Duration::from_millis(20)); }
+                let attention = board.task(id).unwrap().attention;
+                let _ = far.tell.send(Heard::Window(None));
+                attention
+            });
+            own(db, claim, &opening, to, stdout_out(), heard, std::process::id()).unwrap();
+            assert_eq!(playing.join().unwrap(), "idle");
         });
     }
 

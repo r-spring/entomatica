@@ -250,7 +250,10 @@ fn run(call: &Call, prog: &Path, args: &[String], folder: &Path, screen: &Shared
     { use std::os::unix::process::CommandExt; cmd.process_group(0); }
     STOPPED.store(false, Ordering::SeqCst);
     let _ = ctrlc::set_handler(|| STOPPED.store(true, Ordering::SeqCst));
+    // It ends with this command: closed with its terminal, a model would go on unseen, with no limit.
+    crate::wrap::end_with_me(&mut cmd);
     let mut child = cmd.spawn().with_context(|| format!("Could not start {}", prog.display()))?;
+    crate::wrap::end_together(&child);
     let (stdout, stderr) = (child.stdout.take().context("No output from the program")?, child.stderr.take().context("No error output from the program")?);
     let (out, errors) = if call.stream {
         let (claude, sc1, sc2, mut blocks) = (call.provider == "claude", screen.clone(), screen.clone(), HashMap::new());

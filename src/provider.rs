@@ -427,9 +427,22 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
         }
         other => bail!("Unknown provider {other}. Use one of: {}, or name a program after --", PROVIDERS.join(", ")),
     };
-    let length: usize = args.iter().map(|a| a.len() + 3).sum();
-    ensure!(length < 30_000, "This prompt is too long for {}'s command line. Start the task with  --place held  so that it is typed in", task.provider);
+    ensure!(fits_command_line(&program.to_string_lossy(), &args, cfg!(windows)), "This prompt is too long for {}'s command line. {}", task.provider,
+        if task.provider == "claude" { "Start the task with  --place held  so that it is typed in" } else { "Put the long part in a file in the project, and name that file in the prompt" });
     Ok(Plan { program, args, env, unset, session })
+}
+
+/// Whether the system starts a program with these arguments. Windows takes a line of 32,767 UTF-16
+/// units, with the quotes and backslashes that are added to it; some are left for what a wrapper adds.
+/// Linux takes 128 KiB an argument, and far more in all.
+fn fits_command_line(program: &str, args: &[String], windows: bool) -> bool {
+    if !windows { return args.iter().all(|a| a.len() < 128 * 1024) && args.iter().map(|a| a.len() + 9).sum::<usize>() < 1024 * 1024; }
+    let units = |a: &str| {
+        let (mut n, mut slashes) = (a.encode_utf16().count() + 3, 0);
+        for c in a.chars() { match c { '\\' => slashes += 1, '"' => { n += slashes + 1; slashes = 0; } _ => slashes = 0 } }
+        n + slashes
+    };
+    units(program) + args.iter().map(|a| units(a)).sum::<usize>() < 32_000
 }
 
 #[cfg(test)]
@@ -478,5 +491,14 @@ mod tests {
         db.edit(agy_id, None, &Fields { provider: Some("claude".into()), model: Some("opus".into()), ..Fields::default() }).unwrap();
         let edited = db.task(agy_id).unwrap();
         assert!(!edited.goal_mode && !edited.swarm_mode && edited.agy_orchestrator.is_none());
+    }
+
+    // Windows counts UTF-16 units and the quotes it adds. Linux counts bytes, 128 KiB an argument.
+    #[test]
+    fn a_prompt_is_too_long_only_where_the_system_says_so() {
+        let fits = |arg: String, windows: bool| fits_command_line("C:/bin/claude.exe", &[arg], windows);
+        assert!(fits("\u{6728}".repeat(12_000), true) && fits("a".repeat(100_000), false));
+        assert!(!fits("a".repeat(33_000), true) && !fits("a".repeat(140_000), false));
+        assert!(!fits("\" ".repeat(12_000), true), "every quote is written as two characters");
     }
 }

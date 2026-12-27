@@ -175,10 +175,11 @@ pub fn cli(conn: &Connection, cards: &[ChatCard], caller: Option<u32>, args: &[S
     let Some((verb, rest)) = args.split_first() else { bail!("usage: chat post|read ...") };
     match verb.as_str() {
         "post" => {
-            let (mut targets, mut priority, mut words, mut text_file, mut it) = (Vec::new(), false, Vec::new(), None::<String>, rest.iter());
+            let (mut targets, mut priority, mut json, mut words, mut text_file, mut it) = (Vec::new(), false, false, Vec::new(), None::<String>, rest.iter());
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--priority" => priority = true,
+                    "--json" => json = true,
                     "--to" => {
                         let parsed: Vec<u32> = it.next().context("--to needs card ids")?.split(',').filter(|s| !s.trim().is_empty())
                             .map(|id| id.trim().parse::<u32>().with_context(|| format!("Invalid card id \"{id}\"."))).collect::<Result<_>>()?;
@@ -208,6 +209,7 @@ pub fn cli(conn: &Connection, cards: &[ChatCard], caller: Option<u32>, args: &[S
                 None => words.join(" "),
             };
             let msg = post(conn, cards, caller, &targets, priority, &body)?;
+            if json { return Ok((serde_json::to_string(&msg.to_ui(cards))?, notices(&msg, cards))); }
             Ok((format!("Posted chat #{}{}.", msg.id, if msg.priority { " (priority)" } else { "" }), notices(&msg, cards)))
         }
         "read" => {

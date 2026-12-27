@@ -54,6 +54,7 @@ function openComposer() {
 }
 function closeComposer({ away = false } = {}) {
   if (typeof flushDraft === "function") flushDraft();
+  if (typeof peerSync !== "undefined") peerSync?.clearNotice();
   dropDictation("prompt"); const opener = composerOpener; composerOpener = null; setUi({ compose: false });
   focusBack(opener && isShown(opener) ? opener : firstShown('[data-focus-key="new"]'), away);
 }
@@ -75,8 +76,10 @@ let cardSearchText = new WeakMap(), searchTextRev = -1;
 function matchesQuery(t, words) {
   if (searchTextRev !== modelsRev) { searchTextRev = modelsRev; cardSearchText = new WeakMap(); }
   let text = cardSearchText.get(t);
-  if (text === undefined) cardSearchText.set(t, text = [t.title, "#" + t.id, sessionShort(t), t.account, agentModel(t), STATUS_INFO[columnOf(t)].word, providerLabel(t), t.line, t.prompt].filter(Boolean).join("\n").toLowerCase());
-  return words.every((w) => text.includes(w));
+  if (text === undefined) cardSearchText.set(t, text = [t.title, "#" + t.id, t.account, agentModel(t), STATUS_INFO[columnOf(t)].word, providerLabel(t), t.line, t.prompt].filter(Boolean).join("\n").toLowerCase());
+  // Six characters of a session's id, as an open card shows them, or more. Fewer would match nearly every id.
+  const session = (t.sessionId || "").toLowerCase(), plain = session.replace(/[^a-z0-9]/g, "");
+  return words.every((w) => text.includes(w) || (w.length >= 6 && (session.includes(w) || plain.includes(w))));
 }
 const treeToneOf = (id) => { let h = 2166136261; for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619); return (h >>> 0) % TREE_TONE_COUNT; };
 const pushMap = (m, k, v) => (m.get(k) || m.set(k, []).get(k)).push(v);
@@ -145,7 +148,8 @@ const groupsFor = (m, f) => (f === "all" ? m.groups : [m.byKey[f]].filter(Boolea
 function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   const id = t.id, cf = typeof conflictOf === "function" ? conflictOf(t) : null, pf = state.pendingFinishes?.[id];
   return [
-    taskRawSig(t), `${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${state.occupied < state.limit ? 1 : 0}${state.trusted ? 1 : 0}`, state.command || "",
+    taskRawSig(t), `${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${state.occupied < state.limit ? 1 : `f${state.limit}`}${state.trusted ? 1 : 0}`, state.command || "",
+    detailRevs.has(id) && `dt${detailRevs.get(id)}`,
     state.cardClick === "card" && "click", `p${partsSig()}`, (t.model || t.effort || t.permission) && `m${modelsRev}`, quietSince(t) && "quiet", tree && `tr${treeSig(tree)}`,
     t.state === "queued" && !t.ready && `w${waitsFor(t).join(",")}`, t.schedule && `sch${scheduleDue(t) ? 1 : 0}${commandTime(t.schedule.at)}|${scheduleHeldWhy(t)}`,
     (t.openedBy || t.delegatedUnder) && `dg${renderTasksById.has(t.openedBy) ? 1 : 0}${renderTasksById.has(t.delegatedUnder) ? 1 : 0}`,
@@ -153,6 +157,7 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
     t.isolated && (columnOf(t) === "review" || columnOf(t) === "needs-input") && `fp${finishPush()}${pruneWorktreeOnFinish() ? 1 : 0}`,
     typeof BoardPr === "object" && BoardPr.rev(id) && `pr${BoardPr.rev(id)}`,
     t.state === "done" && grading() && "grade",
+    renderClosingSet.has(id) && "closing",
     state.finishing?.[id] && `fin:${state.finishing[id]}`,
     !!pf && `pfin:${pf.onto || ""}:${(pf.files || []).join(",")}:${pf.attempt || 0}`,
     state.finishLogs?.[id]?.ok === false && `finerr:${state.finishLogs[id].at || 1}`,
@@ -164,7 +169,7 @@ function openCardSig(t, { brief = false, nohead = false, pagerSig = "" } = {}) {
   const id = t.id, tree = taskTreeInfo(t), agent = BoardAgents.sig(id);
   if (agent) return agent;
   const actEv = partValue("open.activity") === "hidden" ? "" : (t._evSig || "");
-  return `${summarySig(t)}|ev${actEv}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|r${state.readsItself ? 1 : 0}|g${rawHash(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}`;
+  return `${summarySig(t)}|ev${actEv}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|r${state.readsItself ? 1 : 0}|g${rawHash(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}|pl${state.codexPanel || ""}:${state.grokPanel || ""}|ct${rawHash(cardTermSettings())}`;
 }
 
 function reconcileChildren(c, nodes, after = null, end = null) {
@@ -202,13 +207,21 @@ function keepScroll(fn) {
   scrollDirty = false; fn(); if (!scrollDirty || !kept.length) return;
   for (const [orig, key, top] of kept) { const n = orig.isConnected ? orig : boardRoot.querySelector(`[data-scroll="${cssEsc(key)}"]`); if (n && !n.hidden && !n.closest?.("[hidden]") && n.scrollTop !== top) n.scrollTop = n._scrollTop = top; }
 }
+// A control with no key of its own is found again by what it is called, in the same card or place.
+const focusAlike = (n) => {
+  const home = (e) => { const c = e.closest("[data-task], [data-id]"); return c ? c.dataset.task || c.dataset.id : ""; }, name = (e) => e.getAttribute("aria-label") || e.textContent.trim().slice(0, 80);
+  const own = [n.tagName, name(n), home(n)], all = () => (own[1] ? [...boardRoot.querySelectorAll(n.tagName)].filter((e) => !e.dataset.focusKey && name(e) === own[1] && home(e) === own[2] && !e.closest("[hidden]")) : []);
+  const at = all().indexOf(n);
+  return () => (at < 0 ? null : all()[at] || null);
+};
 function keepFocus(fn) {
   const active = document.activeElement;
   if (!active || active === document.body || !document.hasFocus()) { fn(); return; }
   const key = active.dataset?.focusKey, sel = typeof active.selectionStart === "number" ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+  const alike = !key && /^(BUTTON|SUMMARY|SELECT)$/.test(active.tagName) && boardRoot.contains(active) ? focusAlike(active) : null;
   fn();
   if (document.activeElement === active) return;
-  const target = active.isConnected ? active : key && firstShown(`[data-focus-key="${cssEsc(key)}"]`);
+  const target = active.isConnected ? active : key ? firstShown(`[data-focus-key="${cssEsc(key)}"]`) : alike?.();
   if (!target) return;
   target.focus({ preventScroll: true });
   if (sel && typeof target.selectionStart === "number") { try { target.setSelectionRange(...sel); } catch {} }
@@ -243,7 +256,8 @@ const filterStateBox = choose("Filter by state", STATE_FILTERS, "Show only cards
 const stateFilterWord = (k) => [...filterStateBox.options].find((o) => o.value === k)?.textContent || k;
 filterProviderBox.onchange = () => setUi({ provider: filterProviderBox.value }); filterAccountBox.onchange = () => setUi({ account: filterAccountBox.value }); filterStateBox.onchange = () => setUi({ stateFilter: filterStateBox.value });
 for (const [id, box] of [["filter.agent", filterProviderBox], ["filter.account", filterAccountBox], ["filter.state", filterStateBox]]) asPart(id, box);
-const clearFiltersBtn = button("Clear filters", () => { searchInput.value = ""; setUi({ provider: "", account: "", stateFilter: "", query: "", filter: "all" }); }, "Clear search text and reset all active filters.", "b-ghost");
+const wsFiltered = () => (Entomatica.capture()?.filter ?? "all") !== "all";
+const clearFiltersBtn = button("Clear filters", () => { searchInput.value = ""; Entomatica.restore({ ...Entomatica.capture(), filter: "all" }); setUi({ provider: "", account: "", stateFilter: "", query: "", filter: "all" }); }, "Clear search text and reset all active filters.", "b-ghost");
 const popSearchSlot = el("div", { cls: "flt-find" }), filterToggleCount = el("span", { cls: "flt-n", hidden: true });
 const filterPop = el("div", { cls: "pop flt-pop", role: "dialog", ariaLabel: "Filters", hidden: true, data: { scroll: "filters" } },
   el("div", { cls: "flt-head" }, el("strong", { text: "Filters" }), clearFiltersBtn, iconButton("Close", "x", () => setUi({ filtersOpen: false }))),
@@ -259,25 +273,32 @@ function syncFiltersUi() {
     if (filterAccountBox.dataset.list !== key) { fillSelect(filterAccountBox, [["", "All accounts"], ...names.map((a) => [a, a])]); filterAccountBox.dataset.list = key; lastFilterUi = ""; }
     if (snapshotReady && boardUi.account && !names.includes(boardUi.account)) boardUi.account = "";
   }
-  const uiKey = `${boardUi.provider}|${boardUi.account}|${boardUi.stateFilter}|${boardUi.query}|${boardUi.filter}|${boardUi.filtersOpen ? 1 : 0}`;
+  const uiKey = `${boardUi.provider}|${boardUi.account}|${boardUi.stateFilter}|${boardUi.query}|${boardUi.filter}|${boardUi.filtersOpen ? 1 : 0}${wsFiltered() ? 1 : 0}`;
   if (uiKey === lastFilterUi) return;
   lastFilterUi = uiKey;
   filterProviderBox.value = boardUi.provider || ""; filterAccountBox.value = boardUi.account || ""; filterStateBox.value = boardUi.stateFilter || "";
   if (searchInput.value !== boardUi.query && document.activeElement !== searchInput) searchInput.value = boardUi.query;
   const n = activeExtraFilterCount();
   filterToggleCount.textContent = String(n); filterToggleCount.hidden = !n; filterToggle.classList.toggle("on", n > 0 || boardUi.filtersOpen);
-  filterToggle.setAttribute("aria-expanded", String(boardUi.filtersOpen)); clearFiltersBtn.disabled = !n && !boardUi.query && boardUi.filter === "all";
+  filterToggle.setAttribute("aria-expanded", String(boardUi.filtersOpen)); clearFiltersBtn.disabled = !n && !boardUi.query && boardUi.filter === "all" && !wsFiltered();
+}
+// The popover borrows the search box where the look shows none, and gives it back when it closes.
+const searchHome = document.createComment("search");
+function borrowSearch() {
+  if (searchBox.parentNode === popSearchSlot) return;
+  if (searchBox.parentNode) searchBox.replaceWith(searchHome);
+  popSearchSlot.append(searchBox);
 }
 function placeFilters(force = false) {
   showLayer(filterPop, boardUi.filtersOpen);
-  if (!boardUi.filtersOpen) { filterPop._placeKey = ""; return; }
+  if (!boardUi.filtersOpen) { filterPop._placeKey = ""; if (searchHome.isConnected && searchBox.parentNode === popSearchSlot) searchHome.replaceWith(searchBox); return; }
   const pk = `${currentLook()}|${currentMode()}|${lastWidth}|${uiScale()}|${searchBox.parentNode === popSearchSlot ? 1 : 0}`;
   if (!force && filterPop._placeKey === pk) return;
   filterPop._placeKey = pk;
-  if (isShown(searchBox)) { clampPopup(filterPop, searchBox, boardRoot, { gap: 4, align: "left", margin: 8 }); return; }
+  if (searchBox.parentNode !== popSearchSlot && isShown(searchBox)) { clampPopup(filterPop, searchBox, boardRoot, { gap: 4, align: "left", margin: 8 }); return; }
   filterPop.style.top = "8px"; filterPop.style.left = `${Math.max(8, Math.round((boardRoot.getBoundingClientRect().width / uiScale() - 280) / 2))}px`; filterPop.style.right = filterPop.style.bottom = "";
 }
-const openSearch = () => { if (!isShown(searchBox)) { popSearchSlot.append(searchBox); setUi({ ...overlayResetPatch("filters"), filtersOpen: true, compose: false }); } searchInput.focus(); searchInput.select(); };
+const openSearch = () => { if (!isShown(searchBox)) { borrowSearch(); setUi({ ...overlayResetPatch("filters"), filtersOpen: true, compose: false }); } searchInput.focus(); searchInput.select(); };
 
 const noticeText = el("span", {});
 const noticeBox = el("div", { cls: "note err", role: "status", hidden: true }, icon("alert"), el("div", { cls: "note-body" }, noticeText), iconButton("Dismiss", "x", () => setUi({ dismissed: noticeText.textContent })));

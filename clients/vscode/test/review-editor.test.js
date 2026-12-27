@@ -343,3 +343,21 @@ test('saveFromReply guards busy/validation/failure and removeNote removes a note
   assert.equal(removed.notes.length, 0);
   assert.equal(review.threads.length, 0);
 });
+
+test('a task reviewed at two commits has the same notes in both tabs, and one save at a time', async () => {
+  const h = harness({ respond: (kind) => (kind === 'input' ? 'Why?' : undefined) });
+  const first = await h.editor.open(1, 'Edit a');
+  h.setDiff(summary({ head: 'c'.repeat(40) }));
+  const second = await h.editor.open(1, 'Edit a');
+  h.select(second.rows.indexOf('+TWO'));
+  await h.editor.addNote();
+  assert.deepEqual([first.threads.length, second.threads.length], [1, 1]);
+  first.busy = true;
+  await assert.rejects(h.editor.removeNote(second.threads[0]), /already in progress/);
+  first.busy = false;
+  await h.editor.removeNote(second.threads[0]);
+  assert.deepEqual([first.threads.length, second.threads.length], [0, 0]);
+  // A reply whose thread has no lines is refused in words, and the box has a button that saves it.
+  await assert.rejects(h.editor.saveFromReply({ thread: { uri: second.uri, dispose() {} }, text: 'Note' }), /single diff hunk/);
+  assert.equal(require('../package.json').contributes.menus['comments/commentThread/context'][0].command, re.COMMANDS.saveNote);
+});

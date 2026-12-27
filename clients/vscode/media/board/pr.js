@@ -337,7 +337,7 @@ function filteredPrs() {
   return q ? all.filter((i) => (numQ && String(i.number) === numQ) || [i.title, i.headRefName, i.author].some((s) => (s || "").toLowerCase().includes(q))) : all;
 }
 function syncPrListStatusOnly() {
-  const p = prState, filtered = filteredPrs(), updated = p.at ? ` · updated ${shortAge(new Date(p.at).toISOString())} ago` : "";
+  const p = prState, filtered = filteredPrs(), updated = p.at ? ` · updated ${agoText(new Date(p.at).toISOString())}` : "";
   prListStatus.textContent = p.loading ? "Loading pull requests…" : !p.available && !p.error ? "No PR remote detected for this repository. Configure a GitHub, GitLab, Azure DevOps, or Bitbucket remote." : `${filtered.length} ${filtered.length === 1 ? "pull request" : "pull requests"}${updated}`;
   const liveOn = p.refreshSeconds > 0 && p.available;
   prListLivePill.classList.toggle("on", liveOn);
@@ -380,7 +380,7 @@ function syncPrListDialog() {
     const activeLinked = linked && linked.state !== "done" ? linked : null;
     const isNew = p.newNumbers.has(pr.number), busy = prTackling.has(pr.number), rowErr = prTackleErrors.get(pr.number);
     const linkedState = linked && typeof STATUS_INFO === "object" && typeof columnOf === "function" ? STATUS_INFO[columnOf(linked)]?.word || linked.state : linked?.state;
-    const meta = [`${pr.headRefName || "?"} → ${pr.baseRefName || "?"}`, pr.author && `by ${pr.author}`, pr.updatedAt && `${shortAge(pr.updatedAt)} ago`, typeof pr.commentCount === "number" && `${pr.commentCount} comment${pr.commentCount === 1 ? "" : "s"}`].filter(Boolean).join(" · ");
+    const meta = [`${pr.headRefName || "?"} → ${pr.baseRefName || "?"}`, pr.author && `by ${pr.author}`, pr.updatedAt && agoText(pr.updatedAt), typeof pr.commentCount === "number" && `${pr.commentCount} comment${pr.commentCount === 1 ? "" : "s"}`].filter(Boolean).join(" · ");
     const tackleBtn = busy
       ? Object.assign(button("Queueing…", () => {}, "Fetching PR context and queueing task…", "b-pri"), { disabled: true })
       : !activeLinked ? button("Tackle", () => quickTacklePr(pr), `Queue a task for ${short} ${prefix}${pr.number} with repo default: ${defaultSummary}. Nothing starts until you review and start it.`, "b-pri") : null;
@@ -559,8 +559,7 @@ const BoardPr = {
       case "prConfig":
         if (typeof m.refreshSeconds === "number") prState.refreshSeconds = m.refreshSeconds;
         prState.live = prState.refreshSeconds > 0;
-        if (keepVisibleList) syncPrTopButton();
-        else syncPrListDialog();
+        syncPrListDialog();
         return true;
       case "prSeen": prState.newNumbers.clear(); syncPrListDialog(); return true;
       case "prTackled": applyPrTackled(m); return true;

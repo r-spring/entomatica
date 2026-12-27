@@ -15,6 +15,7 @@ function focusPager(model, at) {
 
 function updateFocusBody(model, mode, slots) {
   if (!model.tasks.length) { syncEmptyArchive(slots, model); return; }
+  if (model.none && !model.open) { syncChildren(slots.body, [slots.noneEl || (slots.noneEl = el("p", { cls: "none", text: "No cards match." }))]); return; }
   let f = slots.fState;
   if (!f) {
     const firstCol = el("div", { cls: "f-col" }), secondCol = el("div", { cls: "f-col" }), upNextBadge = countBadge(0), side = new Map();

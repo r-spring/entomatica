@@ -3,7 +3,7 @@
 // for tests of what a person sees and clicks. Only the page runs: no command, agent or model.
 //   npm run test:page
 // Needs playwright-core and a Chromium or Chrome. PLAYWRIGHT_CORE names playwright-core's folder
-// where Node does not find it. Without them these tests are skipped, and say so.
+// where Node does not find it. Without them these tests fail: they are run only where asked for.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -45,9 +45,9 @@ after(async () => {
  * fails the test: `errors` holds them, and one that is expected is taken out of it.
  */
 function pageTest(name, query, run, { width = 1200, height = 800 } = {}) {
-  test(name, async (t) => {
+  test(name, async () => {
     await start();
-    if (missing) { t.skip(missing); return; }
+    if (missing) throw new Error(missing + '. Name playwright-core\'s folder in PLAYWRIGHT_CORE');
     const errors = [];
     const page = await browser.newPage({ viewport: { width, height } });
     try {
@@ -55,7 +55,8 @@ function pageTest(name, query, run, { width = 1200, height = 800 } = {}) {
       page.on('pageerror', (error) => errors.push(String(error.stack || error)));
       await page.goto('http://127.0.0.1:' + server.address().port + '/test/harness.html?' + query);
       // By a timer, not by frames: a busy computer may draw none for a while.
-      await page.waitForFunction(() => window.harnessSent?.some((m) => m.type === 'ready') && document.body.innerText.trim(), null, { polling: 100 });
+      // Ready is asked for before anything has come: the page is there once it has its state, and a board its look too.
+      await page.waitForFunction(() => window.harnessSent?.some((m) => m.type === 'ready') && state.mode !== 'loading' && (state.mode !== 'board' || lookArrived) && document.body.innerText.trim(), null, { polling: 100 });
       const sent = (type) => page.evaluate((wanted) => window.harnessSent.filter((m) => !wanted || m.type === wanted), type || '');
       await run(page, { sent, errors });
       assert.deepEqual(errors, [], 'the page threw');

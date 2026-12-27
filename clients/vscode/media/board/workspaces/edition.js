@@ -7,7 +7,6 @@ Entomatica.register({
   mark: "M3 5h7l2 2 2-2h7v14h-7l-2 2-2-2H3zM12 7v13M6 9h3M6 12h3M15 9h3M15 12h3",
   colors: { background: "#f6f0df", surface: "#fffaf0", ink: "#20291f", muted: "#615e52", button: "#fffaf0", accent: "#b4321b", "needs-input": "#b4321b", running: "#176277", review: "#076347", queued: "#693a8f", done: "#525851", claude: "#9e421a", codex: "#136174", grok: "#07543c", antigravity: "#6a398f" },
   defaults: { font: "serif", textSize: 17, inspector: "left" },
-  reveal(view, task) { if (view.reading && !view.saved?.includes(task.id)) view.reading = false; },
   options: { columns: { label: "Column order", values: ["story first", "headlines first"] }, headlines: { label: "Headline style", values: ["classic", "italic"] } },
   mount(ui, main) {
     const lead = ui.region("ed-article", "story"), index = ui.region("ed-index", "headlines"), date = ui.h("time", { className: "ed-date" }), stats = ui.box("ed-stats");

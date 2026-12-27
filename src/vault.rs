@@ -390,9 +390,13 @@ pub fn execute_upload_with<F: FnMut(&mut VaultRecord) -> Result<()>>(
     record.uncertain = true;
     record.attempts = record.attempts.saturating_add(1);
     record.why = Some("upload started and has not reported a result yet".to_owned());
-    before_spawn(record)?;
-
-    let run = run_command_trusted(board, dest, VaultRunKind::Upload, mode)?;
+    let run = match before_spawn(record).and_then(|()| run_command_trusted(board, dest, VaultRunKind::Upload, mode)) {
+        Ok(run) => run,
+        Err(e) => {
+            (record.state, record.uncertain, record.why) = (VaultState::Pending, false, Some(format!("{e:#}")));
+            return Err(e);
+        }
+    };
     let (outcome, uncertain, why) = classify_run(&run, dest);
     record.last = Some(VaultAttempt { at: now_utc.to_owned(), outcome, exit_code: run.exit_code, duration_ms: run.duration_ms });
     record.uncertain = uncertain;
@@ -528,13 +532,33 @@ fn redact_value(s: &str) -> String {
     out
 }
 
+/// Hides the values in `name=value`, `name:value` and `Bearer value` whose name says they are secret,
+/// wherever they are in an argument: in a list, an address's query, or a header.
+fn redact_pairs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for part in s.split_inclusive([',', '&', '?', ';', '#']) {
+        let (body, end) = part.strip_suffix([',', '&', '?', ';', '#']).map_or((part, ""), |b| (b, &part[b.len()..]));
+        match body.find(['=', ':']).filter(|&at| at > 0 && !body[at + 1..].is_empty() && !body[at..].starts_with("://")) {
+            Some(at) if is_secret_key(&body[..at]) => { out.push_str(&body[..=at]); out.push_str("[REDACTED]"); }
+            Some(at) if body.as_bytes()[at] == b'=' => { out.push_str(&body[..=at]); out.push_str(&redact_pairs(&body[at + 1..])); }
+            _ => match body.split_once(char::is_whitespace) {
+                Some((how, rest)) if (how.eq_ignore_ascii_case("bearer") || how.eq_ignore_ascii_case("basic")) && !rest.trim().is_empty() => { out.push_str(how); out.push_str(" [REDACTED]"); }
+                _ => out.push_str(body),
+            },
+        }
+        out.push_str(end);
+    }
+    out
+}
+
 pub fn redact_display_args(args: &[String]) -> Vec<String> {
     let (mut out, mut next) = (Vec::with_capacity(args.len()), false);
     for arg in args {
-        if std::mem::take(&mut next) {
+        // A flag with a secret's name can take no value, as --no-keyring does: the next one may.
+        if std::mem::take(&mut next) && !(arg.starts_with('-') && is_secret_key(arg)) {
             out.push("[REDACTED]".to_owned());
-        } else if let Some((k, v)) = arg.split_once('=') {
-            out.push(if is_secret_key(k) { format!("{k}=[REDACTED]") } else { format!("{k}={}", redact_value(v)) });
+        } else if arg.contains(['=', ':']) || arg.trim().contains(char::is_whitespace) {
+            out.push(redact_pairs(&redact_value(arg)));
         } else if (arg.starts_with('-') && is_secret_key(arg)) || arg.eq_ignore_ascii_case("bearer") || arg.eq_ignore_ascii_case("basic") {
             out.push(arg.clone());
             next = true;
@@ -569,4 +593,25 @@ fn split_display_tokens(line: &str) -> Vec<String> {
 pub fn redact_display(line: &str) -> String {
     let tokens = split_display_tokens(line);
     redact_display_args(&tokens).join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_secret_is_left_in_the_line_that_is_shown() {
+        for line in [
+            "https://alice:hunter2@host/x?ref=main", "https://alice:hu=hunter2@host/", "--env=TOKEN=hunter2", "--opts=user=a,password=hunter2",
+            "https://host/?user=a&token=hunter2", "--no-keyring --token hunter2", "--token:hunter2", "/password:hunter2",
+        ] {
+            let shown = redact_display(line);
+            assert!(!shown.contains("hunter2"), "{line} is shown as {shown}");
+        }
+        for arg in ["X-Api-Key: hunter2", "Authorization: Basic hunter2", "Bearer\nhunter2"] {
+            let shown = redact_display_args(&[arg.to_owned()]).join(" ");
+            assert!(!shown.contains("hunter2"), "{arg} is shown as {shown}");
+        }
+        assert_eq!(redact_display("--file C:/keep/it.txt --ref=main https://host/x"), "--file C:/keep/it.txt --ref=main https://host/x");
+    }
 }

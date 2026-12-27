@@ -53,12 +53,13 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
       border: 1px solid var(--focus); background: var(--raise); color: var(--strong); border-radius: 5px; pointer-events: none; overflow-wrap: anywhere; &.ea-above { bottom: auto; top: 44px; } }
   }
 }
-@container review-row (max-width: 403px) { .entomatica .vs .b:not(.b-ico) > .ic { display: none; } }
-@container review-row (max-width: 335px) { .entomatica .vs .b:not(.b-ico) { padding-inline: 3px !important; font-size: 12px; } }
-@container review-row (max-width: 288px) {
-  .entomatica .vs :is(.s-review, .card[data-status="review"]) > :is(.acts, .cd-acts) { flex-wrap: wrap; }
-  .entomatica .vs .b:not(.b-ico) { padding-inline: 4px !important; font-size: 11px; }
+/* In ch, so that a wider font reaches each step sooner: 403, 335 and 288 px in 13 px Segoe UI. */
+@container review-row (max-width: 57.5ch) { .entomatica .vs .b:not(.b-ico) > .ic { display: none; } }
+@container review-row (max-width: 47.8ch) { .entomatica .vs .b:not(.b-ico) { padding-inline: 3px !important; font-size: 12px; } }
+@container review-row (max-width: 41.1ch) {
+  .entomatica .vs .b:not(.b-ico) { padding-inline: 2px !important; margin-inline: -1px; font-size: 11px; }
 }
+@container review-row (max-width: 31ch) { .entomatica .vs .b:not(.b-ico) { padding-inline: 1px !important; font-size: 10px; } }
 @media (min-width: 1150px) { .entomatica .vs[data-look=table] .tb th.c-act { width: 234px; } }
 @media (max-width: 870px) { .ea-bar .ea-counts { display: none; } }
 @media (max-width: 650px) {

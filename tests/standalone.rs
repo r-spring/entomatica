@@ -126,6 +126,7 @@ struct Terminal {
     writer: Box<dyn Write + Send>,
     output: Receiver<Vec<u8>>,
     text: String,
+    screen: vt100::Parser,
 }
 
 impl Terminal {
@@ -171,16 +172,19 @@ impl Terminal {
             writer,
             output,
             text: String::new(),
+            screen: vt100::Parser::new(40.try_into().unwrap(), 140.try_into().unwrap(), 0),
         }
     }
 
     fn until(&mut self, target: &str) {
         let deadline = Instant::now() + WAIT;
-        while !self.text.contains(target) {
+        // Windows may draw one line in pieces, with the cursor moved in between: the screen has it whole.
+        while !self.text.contains(target) && !self.screen.screen().contents().contains(target) {
             let chunk = self
                 .output
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or_else(|e| panic!("Waiting for {target}: {e}. Screen: {:?}", self.text));
+            self.screen.process(&chunk);
             let chunk = String::from_utf8_lossy(&chunk).into_owned();
             // A Windows pseudo-terminal asks where the cursor is and holds all output until told.
             if chunk.contains("\x1b[6n") {

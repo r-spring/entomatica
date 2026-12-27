@@ -214,3 +214,58 @@ test('a program of your own is given the recording as a file or on its input, an
   assert.equal(checked.writing, 401);
   assert.ok(checked.took > 0);
 });
+
+test('a file held by a virus scanner is tried again, an archive a closed window left goes, and what is here needs no room', async (t) => {
+  const { asked, open, run } = smallFiles(t);
+  const where = { platform: 'win32', env: { LOCALAPPDATA: path.join(scratch, 'local-3') } };
+  const folder = path.join(scratch, 'held'), signal = new AbortController().signal;
+  const setup = installer.setupsFor(pc()).find((s) => s.id === 'whisper-processor');
+  const left = path.join(folder, 'downloads', installer.PROGRAMS['win-nvidia'].url.split('/').pop());
+  fs.mkdirSync(path.dirname(left), { recursive: true });
+  fs.writeFileSync(left, 'whole');
+  const rename = fs.promises.rename;
+  let held = 0;
+  t.mock.method(fs.promises, 'rename', async (...args) => {
+    if (String(args[0]).endsWith('.part') && !held++) throw Object.assign(new Error('busy'), { code: 'EBUSY' });
+    return rename(...args);
+  });
+  const seen = [];
+  await installer.install(setup, { folder, signal, open, run, where, onProgress: (p) => seen.push(p.what) });
+  assert.equal(asked.length, 2, 'nothing is downloaded twice');
+  assert.ok(seen.includes('Unpacking the speech programs'));
+  assert.equal(fs.existsSync(left), false);
+  t.mock.method(fs.promises, 'statfs', async () => ({ bavail: 1, bsize: 1 }));
+  assert.equal((await installer.install(setup, { folder, signal, open, run, where })).provider, 'local');
+});
+
+test('the setup screen says when it unpacks, and an older look does not take back the folder', async () => {
+  const s = setupScreen({ install: async (_setup, { onProgress }) => {
+    onProgress({ what: 'Speech programs', got: 1, total: 9 });
+    onProgress({ what: 'Unpacking the speech programs', got: 2, total: 9 });
+    return { provider: 'local' };
+  }, check: async () => ({ took: 1 }) });
+  const late = path.join(scratch, 'late'), folder = path.join(scratch, 'chosen');
+  const look = s.setup.handle({ do: 'folder', folder: late });
+  await s.setup.handle({ do: 'install', setup: 'whisper-processor', folder });
+  await look;
+  assert.ok(s.posted.some((m) => m.progress?.what === 'Unpacking the speech programs'));
+  assert.deepEqual([s.last().stage, s.last().folder], ['done', folder]);
+});
+
+test('a recording of silence is no words, a cancelled check starts nothing, and a helper left running is no failure', async () => {
+  const quiet = path.join(scratch, 'quiet.js'), passes = path.join(scratch, 'passes-2'), mark = path.join(scratch, 'started');
+  const options = (...args) => speech.speechSettings((key, fallback) => ({ provider: 'custom', customPath: process.execPath, customArgs: [quiet, ...args] })[key] ?? fallback);
+  fs.writeFileSync(quiet, "const fs = require('fs'); fs.writeFileSync(process.argv[3], ''); fs.readFileSync(0); if (process.argv[4]) require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 4000)'], { stdio: 'inherit' }).unref(); else fs.writeFileSync(process.argv[2] + '.txt', '[00:00:00.000 --> 00:00:02.000]  [BLANK_AUDIO]\\n');");
+  const stop = new AbortController();
+  stop.abort();
+  await assert.rejects(speech.check(options('{output}', mark), passes, stop.signal), /Cancelled/);
+  assert.equal(fs.existsSync(mark), false);
+  await speech.check(options('{output}', mark, 'helper'), passes, new AbortController().signal);
+
+  const mic = path.join(scratch, 'mic-2.js');
+  fs.writeFileSync(mic, "process.stdout.on('error', () => process.exit(0)); setInterval(() => process.stdout.write(Buffer.alloc(3200, 60)), 50);");
+  let said;
+  const run = speech.record(options('{output}', mark), { recording: () => setTimeout(() => run.stop(), 300), transcribing() {}, text: (words) => (said = words), error: (why) => (said = 'ERROR ' + why) }, { recorder: { file: process.execPath, args: [mic] }, tempRoot: passes });
+  await run.closed;
+  assert.match(said, /^ERROR No words were heard/);
+});

@@ -380,6 +380,7 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
     }
     pub(crate) fn relayed(&mut self, message: Value) -> Option<PanelEnd> {
         if let Some(r) = message.get("relay") {
+            if r["behind"] == true { return Some(self.gone(false)); }
             if let Some(ready) = r["ready"].as_bool() { self.ready = ready; }
             D::on_relay_hello(self, r);
             return None;
@@ -492,12 +493,24 @@ pub fn run(db: &mut Board, id: u32) -> Result<u8> {
     })?;
     let out = stdout_out();
     emit_ready(&out, &claim, &task, &cwd.to_string_lossy(), &plain(&db.project).to_string_lossy(), &prompt, &task.model, MODE, None);
-    let end = converse(db, &claim, &task, &cwd, lead, &out);
-    emit(&out, &finalize_end(db, claim, end, "Antigravity's panel", false)?);
+    let mut worked = false;
+    let end = converse(db, &claim, &task, &cwd, lead, &out, &mut worked);
+    let unused = task.session.is_empty() && !worked && never_begun(&end, !prompt.is_empty());
+    emit(&out, &finalize_end(db, claim, end, "Antigravity's panel", unused)?);
     Ok(0)
 }
 
-fn converse(db: &mut Board, claim: &Claim, task: &Task, cwd: &Path, mut lead: Option<String>, out: &Out) -> PanelEnd {
+/// Whether a new conversation that never worked was given nothing, so that the next start makes another and sends the
+/// prompt. One whose window went away without a word may have its prompt, and is kept.
+fn never_begun(end: &PanelEnd, prompted: bool) -> bool {
+    match end {
+        PanelEnd::Interrupted(_, "failed") => true,
+        PanelEnd::Stopped(_, "stopped") | PanelEnd::Interrupted(_, "gone") => prompted,
+        _ => false,
+    }
+}
+
+fn converse(db: &mut Board, claim: &Claim, task: &Task, cwd: &Path, mut lead: Option<String>, out: &Out, worked: &mut bool) -> PanelEnd {
     let id = claim.id;
     let (to, lines) = mpsc::channel::<Heard>();
     spawn_window_reader(io::stdin(), Arc::clone(out), to);
@@ -539,6 +552,7 @@ fn converse(db: &mut Board, claim: &Claim, task: &Task, cwd: &Path, mut lead: Op
         } else if let Some(state) = said.get("state").and_then(Value::as_str) {
             if last_state.as_deref() == Some(state) { continue; }
             let Some((told, next_hub)) = state_told(state) else { emit(out, &json!({ "error": "A state is running, waiting or idle" })); continue; };
+            *worked |= state != "idle";
             let mut guard = hub.lock().unwrap_or_else(|e| e.into_inner());
             if db.hooked(id, claim.attempt, &told.hooked()).unwrap_or(false) { *guard = next_hub; last_state = Some(state.to_owned()); }
         } else if said.get("end").and_then(Value::as_str).is_some() {

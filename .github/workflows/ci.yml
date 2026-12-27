@@ -68,3 +68,12 @@ jobs:
       - name: Test VS Code client
         working-directory: clients/vscode
         run: npm test
+      # In the Chrome that GitHub's machine has: nothing but the driver is installed. One system is enough for a page.
+      - name: Test the board's page in a browser
+        if: runner.os == 'Linux'
+        working-directory: clients/vscode
+        env:
+          PLAYWRIGHT_CORE: ${{ runner.temp }}/page/node_modules/playwright-core
+        run: |
+          npm install --prefix "$RUNNER_TEMP/page" --ignore-scripts --no-audit --no-fund playwright-core@1.66.1
+          npm run test:page

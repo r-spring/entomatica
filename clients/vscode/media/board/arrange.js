@@ -16,7 +16,7 @@ function laneNeighbours(t) {
 function moveCard(t, beside, after, to, of) {
   const key = columnOf(t), list = BoardOrder.move(orderedCards(key, (state.tasks || []).filter((x) => columnOf(x) === key)), t, beside.n, after);
   if (!list) return;
-  if (typeof clearLaneAnchor === "function") clearLaneAnchor(key);
+  if (typeof clearLaneAnchor === "function") { clearLaneAnchor(key); clearLaneAnchor("tab:" + key); }
   saveLayout({ order: { [key]: list } }); announce(`Moved ${t.title} to place ${to + 1} of ${of}`);
 }
 function moveBy(t, by) {
@@ -127,7 +127,7 @@ window.addEventListener("keydown", (e) => {
 
 function arrangeTile(tile, t) {
   if (partValue("card.size") !== "roomy" || t.said) return tile;
-  const line = tile.querySelector(":scope > .ln"), first = (line?.textContent || "").trim(), text = (t.line || t.prompt || "").trim();
+  const line = tile.querySelector(":scope > .ln"), first = (line?.querySelector(".ln-text")?.textContent || "").trim(), text = (t.line || t.prompt || "").trim();
   const more = text.startsWith(first) ? text.slice(first.length).trim() : text;
   if (more && line) line.after(el("p", { cls: "t-more", text: more }));
   return tile;

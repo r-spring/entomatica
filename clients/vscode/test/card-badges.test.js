@@ -209,12 +209,22 @@ test('F204: renderContextWarmth meters, tiers and click-only Carry on…', () =>
   assert.equal(hotEl.attrs['data-tier'], 'hot');
   assert.equal(findAll(hotEl, (n) => hasClass(n, 'cb-cw-cue'))[0].textContent, 'hot');
   assert.equal(findAll(hotEl, (n) => n.tagName === 'button').length, 0);
+
+  // The command knows the tokens and not the limit: they are said, with Carry on…, once they are many.
+  const many = badges.renderContextWarmth({ percent: null, tier: 'hot', tokens: 170000, limit: null }, { doc, onCarryOn: () => {} });
+  assert.equal(findAll(many, (n) => hasClass(n, 'cb-cw-label'))[0].textContent, 'Context 170k tokens');
+  assert.equal(findAll(many, (n) => n.tagName === 'button').length, 1);
+  assert.equal(findAll(many, (n) => n.tagName === 'meter').length, 0);
+  assert.equal(badges.renderContextWarmth({ percent: null, tier: 'normal', tokens: 9000, limit: null }, { doc }), null);
 });
 
 test('F172: renderActivityStrip renders data-level 0..4 bars and clickable child-lane chips', () => {
   const doc = fakeDoc();
   assert.equal(badges.renderActivityStrip([], [], { doc }), null);
   assert.equal(badges.renderActivityStrip(null, null, { doc }), null);
+  // The command's own scale, where the busiest bar is 4 however few its events are.
+  const scaled = badges.renderActivityStrip([{ count: 1, errors: 0, intensity: 4 }], [], { doc });
+  assert.equal(findAll(scaled, (n) => hasClass(n, 'cb-act-bar'))[0].attrs['data-level'], '4');
 
   const opened = [];
   const el = badges.renderActivityStrip(
@@ -325,7 +335,7 @@ test('Wave 3 regressions: card.js, board.js, core.js, and attribution headers', 
   assert.match(boardSrc, /BoardPr\?\.reset\?\.\(\)/);
   assert.match(boardSrc, /chat:\s*\[\]/);
   assert.match(boardSrc, /if \(e\.defaultPrevented\) return;/);
-  assert.match(boardSrc, /BoardPlanSetup\.setPreview\(m\.preview \|\| null, m\.error \|\| null\)/);
+  assert.match(boardSrc, /BoardPlanSetup\.setPreview\(m\.preview \|\| null, m\.error \|\| null, m\.file\)/);
   assert.match(boardSrc, /BoardPlanSetup\.setPresets\(Array\.isArray\(m\.presets\) \? m\.presets : \[\]\)/);
 
   assert.match(termSrc, /link\.onload\s*=/);

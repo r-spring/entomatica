@@ -8,7 +8,7 @@
 //! for native tab titling; refuses to start Bypass-permissions tasks when panel disallows bypass.
 use crate::board::{Board, Claim, Step, Task};
 use crate::session::{checkout, plain};
-use crate::{ending, home, provider};
+use crate::{ending, home, program, provider};
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::env;
@@ -79,7 +79,12 @@ fn adopt(args: &[OsString]) -> Result<AdoptOutcome> {
     let resumed = option(args, "--resume");
     let claim = if let Some((id, key)) = db.waiting("claude", resumed)? {
         if !key_matches(&key, &db, id)? { return Ok(AdoptOutcome::PassThrough); }
-        let Ok(c) = db.take(id, &key) else { return Ok(AdoptOutcome::PassThrough); };
+        let c = match db.take(id, &key) {
+            Ok(c) => c,
+            // A task's own conversation never goes on without the task's permission and account.
+            Err(err) if resumed.is_some() => return Ok(AdoptOutcome::AdoptedFailed(err.context(format!("task #{id} could not start")))),
+            Err(_) => return Ok(AdoptOutcome::PassThrough),
+        };
         match home::key_take(&key, &db, id) {
             Ok(true) => c,
             Ok(false) => {
@@ -112,7 +117,11 @@ fn adopt(args: &[OsString]) -> Result<AdoptOutcome> {
                 return Ok(AdoptOutcome::AdoptedFailed(err.context(format!("task #{cid} could not start"))));
             }
         }
-        let Some(c) = db.adopt_resumed("claude", sid_t)? else { return Ok(AdoptOutcome::PassThrough) };
+        let c = match db.adopt_resumed("claude", sid_t) {
+            Ok(Some(c)) => c,
+            Ok(None) => return Ok(AdoptOutcome::PassThrough),
+            Err(err) => return Ok(AdoptOutcome::AdoptedFailed(err.context("the task that has this conversation could not start"))),
+        };
         if active_exists {
             let acct = db.task(c.id).map(|t| t.account).unwrap_or_default();
             if let Err(err) = check_resume_guards(&db, c.id, &acct) {
@@ -162,6 +171,8 @@ fn command(real: &OsStr, args: &[OsString]) -> Command {
         }
     };
     cmd.args(args);
+    // A program started from a process that has no console opens a window of its own.
+    if !program::has_console() { program::windowless(&mut cmd); }
     cmd
 }
 
