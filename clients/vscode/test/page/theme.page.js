@@ -3,6 +3,12 @@
 const assert = require('node:assert/strict');
 const { pageTest } = require('./browser');
 
+async function chooseTheme(page, palette) {
+  await page.click('[data-part="bar.theme"]');
+  if (palette === 'edit') await page.getByRole('button', { name: 'Edit theme…', exact: true }).click();
+  else await page.click('.theme-menu [data-palette="' + palette + '"]');
+}
+
 const side = (page) => page.evaluate(() => document.body.style.getPropertyValue('--side'));
 
 pageTest('the board follows VS Code when it goes from dark to light, with nothing else sent', 'palette=harbour', async (page) => {
@@ -15,7 +21,7 @@ pageTest('the board follows VS Code when it goes from dark to light, with nothin
 for (const [what, look] of [['a palette of a newer version', { palette: 'aurora' }], ['a saved theme that is gone', { palette: 'theme:gone' }]]) {
   pageTest(`${what} is drawn as the Follow VS Code that the picker says`, 'palette=harbour', async (page) => {
     await page.evaluate((next) => window.postMessage({ type: 'look', look: { ...next, layout: 'control' } }, '*'), look);
-    await page.waitForFunction(() => document.querySelector('select[aria-label="Appearance"]').value === 'editor', null, { polling: 50 });
+    await page.waitForFunction(() => eaPalette.dataset.palette === 'editor', null, { polling: 50 });
     assert.equal(await side(page), '', 'no colour of a built-in theme is left on the page');
     assert.equal(await page.evaluate(() => document.body.dataset.boardTheme), undefined);
   });
@@ -34,9 +40,9 @@ pageTest('header themes across layouts, launch choices and saved board parts', '
   });
   assert.deepEqual(summary.options, [['panel', 'Panel'], ['held', 'Terminal'], ['terminal', 'VS Code terminal']]);
   assert.deepEqual(summary.plain, summary.options.slice(1));
-  assert.deepEqual(summary.layouts, ['control', 'lanes', 'inbox', 'focus', 'table', 'orbit', 'tracks', 'edition', 'deck']
+  assert.deepEqual(summary.layouts, ['starter', 'operator', 'control', 'lanes', 'inbox', 'focus', 'table', 'orbit', 'tracks', 'edition', 'deck']
     .map((layout) => [layout, true, false, '#F2EDE2']));
-  await page.selectOption('select[aria-label="Appearance"]', 'edit');
+  await chooseTheme(page, 'edit');
   await page.fill('#board-theme-name', 'Quiet');
   await page.click('.theme-editor .theme-fields > details > summary');
   await page.fill('#theme-background', '#783456');
@@ -46,10 +52,10 @@ pageTest('header themes across layouts, launch choices and saved board parts', '
   await page.click('.theme-editor header button');
   await page.waitForFunction(() => !previewParts && !partOn('bar.logo'));
   assert.equal(await page.locator('.ws-header').evaluate((n) => getComputedStyle(n).backgroundColor), 'rgb(120, 52, 86)');
-  const saved = await page.evaluate(() => eaPalette.value);
+  const saved = await page.evaluate(() => eaPalette.dataset.palette);
   assert.match(saved, /^theme:/);
   for (const [palette, color, logo] of [['spruce', '#0E1C19', true], ['graphite', '#151519', true], [saved, '#F2EDE2', false]]) {
-    await page.selectOption('select[aria-label="Appearance"]', palette);
+    await chooseTheme(page, palette);
     assert.deepEqual(await page.evaluate(() => [getComputedStyle(boardRoot).backgroundColor, partOn('bar.logo')]),
       [await page.evaluate((hex) => { const e = document.createElement('span'); e.style.color = hex; return e.style.color; }, color), logo]);
   }
@@ -65,7 +71,7 @@ pageTest('compact header, recipe disclosure and picking a part without triggerin
   assert.deepEqual(await page.evaluate(() => [...placeBox.options].map((o) => o.textContent)), ['Panel', 'Terminal', 'VS Code terminal']);
   assert.equal(await page.evaluate(() => getComputedStyle(placeBox).backgroundColor), 'rgb(250, 246, 236)');
   await page.evaluate(() => closeComposer());
-  await page.selectOption('select[aria-label="Appearance"]', 'edit');
+  await chooseTheme(page, 'edit');
   await page.click('.theme-editor .theme-fields > details > summary');
   const pick = page.getByRole('button', { name: 'Pick on board' });
   const choose = async (locator) => {
@@ -84,12 +90,12 @@ pageTest('compact header, recipe disclosure and picking a part without triggerin
   await page.click('.theme-editor header button');
   await page.waitForFunction(() => !previewParts && getComputedStyle(document.querySelector('.cd-dock-name')).color === 'rgb(57, 72, 18)');
   assert.equal((await sent('look')).at(-1).look.themes.at(-1).theme.properties['style.element:span:cd-dock-name.color'], '#394812');
-  await page.selectOption('select[aria-label="Appearance"]', 'graphite');
+  await chooseTheme(page, 'graphite');
   assert.notEqual(await name.evaluate((node) => getComputedStyle(node).color), 'rgb(57, 72, 18)');
 }, { width: 360, height: 680 });
 
 pageTest('the editor covers the visual parts catalog and preserves high contrast', 'command=0.31.2&layout=control&theme=hc', async (page) => {
-  await page.selectOption('select[aria-label="Appearance"]', 'edit');
+  await chooseTheme(page, 'edit');
   const coverage = await page.evaluate(() => {
     const target = document.querySelector('#theme-target');
     const ids = new Set([...target.options].map((o) => o.value));
@@ -116,3 +122,36 @@ pageTest('the editor covers the visual parts catalog and preserves high contrast
   await page.waitForFunction(() => getComputedStyle(eaBar).fontSize === '17px');
   assert.equal(await headerColor(), before);
 });
+
+pageTest('Starter and Operator switch from Themes and preview without saving until Apply', 'command=0.31.2&layout=control&palette=paper', async (page, { sent }) => {
+  const themes = () => page.click('[data-part="bar.theme"]');
+  const action = (name) => page.locator('.theme-menu').getByRole('button', { name, exact: true }).click();
+  const board = () => page.evaluate(() => [currentLook(), document.body.style.getPropertyValue('--side')]);
+  await themes();
+  await action('Starter');
+  assert.equal(await page.locator('.st-task').count(), 27);
+  await page.locator('.role-tools .task-btn').click();
+  await page.getByRole('button', { name: 'More options', exact: true }).click();
+  assert.equal(await page.locator('.cmp-wrap.st-options').count(), 1);
+  await page.evaluate(() => closeComposer());
+  const previous = (await sent('look')).length;
+  for (const save of [false, true]) {
+    await themes();
+    await action('Preview');
+    await action('Next interface');
+    await action('Next palette');
+    assert.deepEqual(await board(), ['operator', '#0E1C19']);
+    assert.equal((await sent('look')).length, previous);
+    if (save) await action('Apply');
+    else {
+      await page.keyboard.press('Escape');
+      assert.deepEqual(await board(), ['starter', '#F2EDE2']);
+    }
+  }
+  assert.equal((await sent('look')).length, previous + 1);
+  assert.equal(await page.locator('.op-row').evaluateAll((rows) => new Set(rows.map((r) => r.dataset.id)).size), 27);
+  assert.equal(await page.locator('.op-row').count(), 27);
+  assert.match(await page.locator('.op-line').first().innerText(), /allow empty values\?/);
+  await page.locator('.op-row').first().getByRole('button', { name: 'Details' }).click();
+  await page.locator('.drawer .card').first().waitFor();
+}, { width: 360, height: 700 });

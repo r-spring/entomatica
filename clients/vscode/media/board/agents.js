@@ -171,11 +171,12 @@
       node.replaceChildren(head, list); node._ag = { head, list, text: "" };
     }
     const { head, list } = node._ag, whole = strips.has(id), nodes = forest(agentsOf, id), n = tally(own.values());
-    let rows = whole ? flatten(nodes, { open: opener(size(nodes)) }) : flatten(nodes, { pick: (k) => k.work });
+    const compact = node.closest(".op-row, .st-task");
+    let rows = whole ? flatten(nodes, { open: opener(size(nodes)) }) : compact ? [] : flatten(nodes, { pick: (k) => k.work });
     const left = whole ? 0 : rows.filter((r) => !r.node.kids.length).length - rows.slice(0, STRIP).filter((r) => !r.node.kids.length).length;
     if (!whole) rows = rows.slice(0, STRIP);
     const label = `${tallyWords(n)}${left > 0 ? ` · ${left} more at work` : ""}`, key = `${label}|${whole}`;
-    if (node._ag.text !== key) { node._ag.text = key; head.replaceChildren(icon(whole ? "down" : "right"), icon("branch"), el("span", { text: label })); head.title = whole ? "Show only the agents at work" : "Show every agent this session started"; setAttr(head, "aria-expanded", String(whole)); }
+    if (node._ag.text !== key) { node._ag.text = key; head.replaceChildren(icon(whole ? "down" : "right"), icon("branch"), el("span", { text: label })); head.title = whole ? (compact ? "Collapse agents" : "Show only the agents at work") : "Show every agent this session started"; setAttr(head, "aria-expanded", String(whole)); }
     drawRows(list, rows, false);
   }
   const section = (t) => (!has(t.id) && !(state.tasks || []).some((k) => k.parentId === t.id) ? null : el("ul", { cls: "ag-rows ag-tree", ariaLabel: "Agents and subtasks", data: { agentsTree: t.id } }));

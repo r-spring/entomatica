@@ -13,7 +13,7 @@ Run `entomatica watch` in an initialized project or choose **Entomatica: Open Li
 - Press **Enter** to inspect a task. Scroll with arrows or Page Up/Down. **v** shows the full record, **d** shows changes, **s** starts and **a** attaches to a held session. Start and attach ask first and use the foreground terminal.
 - Press **q** or Ctrl+C to leave the board. Sessions keep running. For a static snapshot use `entomatica list`.
 
-The VS Code board has nine layouts. In a wide editor, the status counters in the standard toolbar jump through matching tasks without clearing your filters.
+The VS Code board has eleven layouts. In a wide editor, the status counters in the standard toolbar jump through matching tasks without clearing your filters.
 
 ## Build and install
 
@@ -31,7 +31,7 @@ This compiles a release build and copies four programs into Cargo's own folder, 
 
 ## In VS Code
 
-`clients/vscode` is an optional board for the command, in VS Code's sidebar or an editor tab. It shows the board in nine layouts with themes, adds and edits tasks, starts each one where the task says it opens, and shows held sessions in ordinary terminals. Install the command first, then from `clients/vscode`:
+`clients/vscode` is an optional board for the command, in VS Code's sidebar or an editor tab. It shows the board in eleven layouts with themes, adds and edits tasks, starts each one where the task says it opens, and shows held sessions in ordinary terminals. Install the command first, then from `clients/vscode`:
 
 ```powershell
 npm run install-local
@@ -332,7 +332,7 @@ A saved prompt is one you use often, kept in `~/.entomatica/prompts.json` for ev
 - Use Orbit for task relationships, Tracks for recorded events, Edition for careful reading and Deck for monitoring several sessions.
 - Keep explicit controls for accounts, worktrees, approvals, drafts and session input. Preserve the theme and keyboard extension points.
 
-All nine layouts, the board themes and the theme editor are in the VS Code client, drawn from the Rust command's feed.
+All eleven layouts, the board themes and the theme editor are in the VS Code client, drawn from the Rust command's feed.
 
 ## Source record
 

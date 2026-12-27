@@ -1,0 +1,16 @@
+{"id":"h1","method":"hello","params":{"protocol":1,"nonce":"demo","grants":["task.lifecycle"]}}
+{"id":"h1","result":{"protocol":1,"nonce":"demo","id":"example.counter"}}
+{"id":"a1","method":"subscribe","params":{"topics":["task.lifecycle","turn.usage"]}}
+{"id":"a1","error":{"code":"denied","retryable":false}}
+{"id":"a2","method":"subscribe","params":{"topics":["task.lifecycle"]}}
+{"id":"a2","result":{"topics":["task.lifecycle"],"stream":"counter"}}
+{"method":"event","params":{"stream":"counter","seq":1,"topic":"task.lifecycle","record":{"task_id":"t1","event_id":"e1","revision":1,"state":"running","elapsed_ms":0}}}
+{"id":"ack1","method":"ack","params":{"stream":"counter","seq":1}}
+{"id":"ack1","result":{"cursor":"c1"}}
+{"method":"event","params":{"stream":"counter","seq":2,"topic":"task.lifecycle","record":{"task_id":"t1","event_id":"e6","revision":1,"state":"done","elapsed_ms":20000}}}
+{"id":"ack2","method":"ack","params":{"stream":"counter","seq":2}}
+{"id":"ack2","result":{"cursor":"c2"}}
+{"id":"h2","method":"health","params":{}}
+{"id":"h2","result":{"state":"active","accepted":2,"dropped":0}}
+{"id":"h3","method":"shutdown","params":{"reason":"stop"}}
+{"id":"h3","result":{}}

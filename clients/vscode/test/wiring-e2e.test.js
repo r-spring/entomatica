@@ -404,7 +404,12 @@ test('Run a plan, Capability profiles and Grok panel entries are wired', () => {
   assert.match(card, /button\("Run a plan\\u2026"|button\("Run a plan…"/);
   assert.match(card, /BoardPlanSetup\.open\(\)/);
   assert.match(card, /commandAtLeast\("0\.22\.0"\) && typeof BoardPlanSetup/);
-  assert.match(card, /\(provider === "grok" && grokPanels\(\)\)/);
+  const available = card.match(/function panelAvailable\(provider\) \{[^}]+\}/)[0];
+  const places = source('media/board/ui.js').match(/function placeOptions\([^)]*\) \{[^}]+\}/)[0];
+  for (const enabled of [true, false]) {
+    const options = vm.runInNewContext(`${available}\n${places}\nplaceOptions("grok")`, { grokPanels: () => enabled });
+    assert.equal(options.some(([id]) => id === 'panel'), enabled);
+  }
   assert.match(card, /send\("grokConnect"\)/);
   assert.match(card, /state\.grokPanel/);
   assert.match(source('media/board/settings.js'), /button\("Capability profiles…", thenClose\(\(\) => openProfileEditor\(\)\)/);

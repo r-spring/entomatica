@@ -429,6 +429,10 @@ fn finalize_task(project: &Path, state: &Path, t: &mut Task, now: i64, readonly:
 fn connect(state: &Path, create: bool) -> Result<Connection> {
     let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     if create { flags |= OpenFlags::SQLITE_OPEN_CREATE; }
+    connect_with_flags(state, flags)
+}
+
+fn connect_with_flags(state: &Path, flags: OpenFlags) -> Result<Connection> {
     let db = Connection::open_with_flags(state.join("board.sqlite3"), flags)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8000; PRAGMA mmap_size=67108864;")?;
@@ -784,6 +788,15 @@ impl Board {
         ensure!(db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? == APP_ID, "Unrecognized board format. Existing data left in place");
         let ver = format_ver(&db)?;
         ensure!(ver == FORMAT, "Board format {ver} requires opening normally (expected {FORMAT})");
+        Ok(Self { project: project.into(), state, db })
+    }
+
+    pub(crate) fn open_preview(project: &Path) -> Result<Self> {
+        let state = project.join(".entomatica");
+        local_dir(&state)?;
+        let db = connect_with_flags(&state, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        ensure!(db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? == APP_ID
+            && format_ver(&db)? == FORMAT, "Preview requires a current board");
         Ok(Self { project: project.into(), state, db })
     }
 

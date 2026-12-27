@@ -25,7 +25,7 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
   .ea-bar { display: flex; align-items: center; gap: 7px; padding: 0 10px; inset: 0 0 auto; min-height: var(--ea-height); flex-wrap: wrap; row-gap: 2px; padding-block: 3px; background: var(--editor);
     border-bottom: 1px solid var(--hair2); box-sizing: border-box; font-size: 13px; white-space: nowrap; overflow-x: auto; scrollbar-width: thin;
     > * { flex: none; } > strong { letter-spacing: -.25px; font-size: 15px; color: var(--strong); } .ea-counts { color: var(--muted); font-variant-numeric: tabular-nums; }
-    .sp { flex: 1; } select { height: 28px; padding: 2px 6px; width: auto; max-width: 156px; text-overflow: ellipsis; } }
+    .sp { flex: 1; } }
   .ea-run, .ea-reason { padding: 6px 8px; border-left: 3px solid var(--running); background: var(--sec); overflow-wrap: anywhere; }
   .ea-reason { border-color: var(--needs); color: var(--needs); margin: 0; }
   .ea-strip { details { padding: 3px 6px; &[open] { flex-basis: 100%; background: var(--sec); } } summary { cursor: pointer; font-weight: 600; color: var(--link); } }
@@ -60,13 +60,13 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
 @media (min-width: 1150px) { .entomatica .vs[data-look=table] .tb th.c-act { width: 234px; } }
 @media (max-width: 870px) { .ea-bar .ea-counts { display: none; } }
 @media (max-width: 650px) {
-  .entomatica { .ea-bar { padding-inline: 5px; gap: 4px; > strong, .sp { display: none; } select { flex: 1 1 94px; min-width: 85px; max-width: 140px; } .b { padding-inline: 5px; } } .vs[data-look=lanes] .ctr span { font-size: 12px; } }
+  .entomatica { .ea-bar { padding-inline: 5px; gap: 4px; > strong, .sp { display: none; } .b { padding-inline: 5px; } } .vs[data-look=lanes] .ctr span { font-size: 12px; } }
 }
 
 @media (max-width: 520px) {
   .entomatica .ea-bar {
     justify-content: flex-end; column-gap: 2px;
-    > select { margin-right: auto; }
+    > [data-part~="bar.theme"] { margin-right: auto; }
     .cb-btn > span:not(.cb-badge) { display: none; }
     .lh-pill button { padding-inline: 5px; }
     .lh-open > span:first-child { display: none; }
@@ -78,4 +78,26 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
 
 @media (max-width: 345px) {
   .entomatica .ea-bar:has(.lh-pill:not([hidden])) > .ws-emblem { display: none; }
+}
+
+dialog.vs.theme-menu {
+  position: fixed; inset: 0; margin: auto; width: min(550px, 96vw); max-height: 94vh; height: fit-content;
+  overflow: auto; box-sizing: border-box; border: 1px solid var(--hair2); border-radius: var(--r-pop, 8px);
+  padding: 12px; background: var(--editor); color: var(--fg); box-shadow: 0 10px 36px #0005;
+  &::backdrop { background: #0004; }
+  h3, h4 { margin: 0; color: var(--strong); }
+  h4 { margin: 12px 0 6px; }
+  .row { display: flex; align-items: center; gap: 6px; }
+  .sp { flex: 1; }
+  .theme-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr)); gap: 4px; margin-bottom: 10px; }
+  .theme-grid button { justify-content: start; padding: 6px; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+  [aria-pressed=true] { outline: 1px solid var(--focus); outline-offset: -1px; background: var(--selbg); font-weight: 600; }
+  [aria-pressed=true]::after { content: "✓"; margin-left: auto; }
+  .theme-swatch { display: flex; flex: none; width: 21px; height: 14px; border: 1px solid var(--hair2); border-radius: 3px; overflow: hidden; }
+  .theme-swatch i { flex: 1; }
+  &.preview-dock { inset: auto 0 6px; width: min(340px, 96vw); padding: 8px; }
+  &.preview-dock::backdrop { background: transparent; }
+  &.preview-dock .row + .row { justify-content: space-between; margin-top: 5px; }
+  &.preview-dock .row + .row button { font-size: 19px; width: 36px; }
+  &.preview-dock strong { overflow-wrap: anywhere; }
 }

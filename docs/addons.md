@@ -6,6 +6,31 @@
 
 Trusted local clients can run `entomatica list --json` for a snapshot, `entomatica show ID --json` for task details and `entomatica follow` for a live JSON lines stream. The feed starts with a project path and can include accounts, terminal output and prompts. Read access can disclose private data. Never pipe that feed to an add-on. The host must build a separate projection from typed fields.
 
+## Local preview in development
+
+This source revision adds three JSON commands. The installed release may predate them. Run `entomatica addons describe` to check support and see the protocol version, accepted topics, preview topics and byte limit.
+
+1. Save the following UTF-8 manifest as counter.json without a byte order mark. Use a lowercase dotted ID up to 64 ASCII characters. Each segment begins with a letter and can contain digits and internal hyphens. Versions use three unsigned 32-bit decimal components without leading zeros. All five fields are required. Unknown or duplicate fields and repeated or unknown topics are rejected. Input is limited to 65,536 bytes including whitespace.
+2. Pipe it to `addons inspect` to check syntax and print the normalized declaration. This opens no board and verifies neither publisher nor code. No permission is granted.
+3. In a trusted, initialized project, the user can preview a single grant. This reads the stored task states once and prints aggregate counts on the user's terminal. No add-on runs. No access survives the command. Keep redirected output private.
+
+```json
+{"id":"example.counter","version":"1.0.0","protocol":1,"requires":["task.lifecycle"],"optional":[]}
+```
+
+```powershell
+Get-Content -Raw counter.json | entomatica addons inspect
+Get-Content -Raw counter.json | entomatica addons preview --grant task.lifecycle
+```
+
+On Linux use `entomatica addons preview --grant task.lifecycle < counter.json`. Input ends at EOF. Successful commands return exit code zero and one JSON document. On failure discard output and read the diagnostic on standard error.
+
+```json
+{"protocol":1,"stage":"local-preview","granted":["task.lifecycle"],"persisted":false,"executed":false,"counts":{"queued":2,"starting":0,"running":1,"review":1,"failed":0,"done":3}}
+```
+
+The preview accepts only task.lifecycle. A missing request or any other required topic blocks it. Other known optional topics are omitted. The six counts are stored states, including starting. They reveal workload volume. No task IDs, titles, timestamps or prompts are included. This preview has no subscription, executable package, automatic startup or background collection. The pipe endpoints below remain proposals.
+
 ## Rules for every integration
 
 User security and privacy come first. Flexibility and transparency are also mandatory. A release must satisfy all four. An add-on can be removed without breaking core workflows. Every grant, data flow, failure, version and revocation must be visible. No marketplace, model calls, network access, task mutations, executable UI, approval changes or background discovery in v1.

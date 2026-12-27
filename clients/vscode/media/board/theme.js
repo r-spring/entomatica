@@ -82,13 +82,13 @@ const BoardTheme = (() => {
   }
   // Files contain known part ids and typed values only. Selectors stay in the client.
   const surfaces = new Map([
-    ["header", ["Board header", ".ea-bar, .ws-header"]], ["tiles", ["Task cards", ".tile, .srow, .tb tr.r, .cd-card, .cd-pod, .cd-kid, .cd-dec-row, .orb-row, .orb-label, .tr-row, .ed-story, .dk-entry, .dk-monitor"]],
+    ["header", ["Board header", ".ea-bar, .ws-header"]], ["tiles", ["Task cards", ".op-row, .st-task, .tile, .srow, .tb tr.r, .cd-card, .cd-pod, .cd-kid, .cd-dec-row, .orb-row, .orb-label, .tr-row, .ed-story, .dk-entry, .dk-monitor"]],
     ["board", ["Board", "#board"]], ["toolbar", ["Workspace footer", ".ws-footer"]],
     ["tools", ["Workspace tools", ".ws-tool"]], ["customize", ["Workspace Customize", ".ws-custom"]],
     ["dialogs", ["Dialogs", "dialog.vs, .ea-dialog, .pop"]], ["filters", ["Filters", ".flt-pop"]],
     ["dock", ["Provider dock heading", ".cd-dock-head"]], ["recipe", ["Recipe buttons", ".cd-recipe"]],
     ["decisions", ["Decision rows", ".cd-dec-row"]], ["columns", ["Columns", ".cd-col, .col, .f-col"]],
-    ["actions", ["Action rows", ".acts, .cd-acts, .cd-dec-acts, .ws-actions"]],
+    ["actions", ["Action rows", ".role-actions, .acts, .cd-acts, .cd-dec-acts, .ws-actions"]],
     ["badges", ["Card badges", ".chip"]], ["icons", ["Icons", ".ic, .sti"]],
     ["agent", ["Agent labels", ".agent-tag, .cd-agent, .ws-agent"]],
     ["search", ["Search input", "#board-search"]], ["labels", ["Field labels", ".fld > label"]],

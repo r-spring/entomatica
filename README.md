@@ -59,9 +59,9 @@ This page is the short version. **[entomati.ca/wiki](https://entomati.ca/wiki/)*
 
 ## Make it yours
 
-**Nine layouts.** Control Desk, Lanes, Inbox, Focus, Table, Orbit, Tracks, Edition and Deck.
+**Eleven layouts.** Starter, Operator, Control Desk, Lanes, Inbox, Focus, Table, Orbit, Tracks, Edition and Deck.
 
-![The same tasks in all nine layouts](docs/media/layouts.gif)
+![The same tasks in nine of the layouts](docs/media/layouts.gif)
 
 **Eleven themes, and your own.** Pick a theme in the board header. Try Paper for warm light, Spruce for soft edges or Graphite for compact rows. Choose **Edit theme…** to find a board part, preview changes and save or export your design.
 

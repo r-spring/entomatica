@@ -52,6 +52,7 @@ Entomatica   |   a board of interactive agent sessions that needs no editor
 Board
   init [LIMIT] | setup [DIR] [--remote URL] [--no-board] [--json] | trust | limit N
   list [--json] | watch | follow [--events N] | doctor [--json] | report [--json]
+  addons describe | addons inspect < manifest.json | addons preview --grant task.lifecycle < manifest.json
   deliver --every N | show ID [--json] | agents ID [AGENT] [--json] | reference ID [STAMP]
   search WORDS [--n N] [--done] [--files A,B] [--no-deleted] [--json [--docs]]
   errors [--n N] [--json|--clear] | events [ID] [--from N] | wait [--ids A,B] [--after N] [--timeout S]
@@ -1927,6 +1928,23 @@ fn cmd_helpers(db: &Board, args: &[OsString]) -> Result<u8> {
     Ok(0)
 }
 
+fn cmd_addons(args: &[OsString], named: Option<PathBuf>) -> Result<u8> {
+    let usage = "Use addons describe | inspect | preview --grant task.lifecycle (inspect and preview read a manifest from stdin)";
+    let (sub, rest) = parse_sub(args, usage)?;
+    match sub {
+        "describe" if rest.is_empty() => print_pretty(&crate::addons::describe())?,
+        "inspect" if rest.is_empty() => print_pretty(&crate::addons::inspect(io::stdin().lock())?)?,
+        "preview" if rest.len() == 2 && rest[0] == "--grant" && rest[1] == crate::addons::LIFECYCLE => {
+            user_only("previews an add-on grant")?;
+            let manifest = crate::addons::inspect(io::stdin().lock())?;
+            let db = Board::open_preview(&project(named, false)?)?;
+            print_pretty(&crate::addons::preview(&db, &manifest)?)?;
+        }
+        _ => bail!("{usage}"),
+    }
+    Ok(0)
+}
+
 fn command() -> Result<u8> {
     let mut args: Vec<OsString> = env::args_os().skip(1).collect();
     let mut named = None;
@@ -1944,6 +1962,7 @@ fn command() -> Result<u8> {
     let _ = own_checked()?;
     match cmd {
         "account" => return cmd_account(args),
+        "addons" => return cmd_addons(args, named),
         "models" => return cmd_models(args),
         "look" => { cmd_look(args)?; return Ok(0); }
         "setup" => {

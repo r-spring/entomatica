@@ -56,7 +56,10 @@ jobs:
         run: cargo check --locked --tests
       - name: Lint with Clippy
         run: cargo clippy --locked --all-targets
-      # Full engine test suite with stand-in provider binaries runs on pull requests and manual dispatch.
+      - name: Check the data-only add-on counter
+        run: cargo test --locked --lib addons::tests::counter_contract -- --exact
+      # Every engine test, with stand-ins for the providers' programs. Started by hand before a release:
+      # gh workflow run CI --ref BRANCH
       - name: Test the whole engine
         if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         run: cargo test --locked --no-fail-fast

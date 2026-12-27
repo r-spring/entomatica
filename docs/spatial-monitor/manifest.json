@@ -1,0 +1,1 @@
+{"id":"example.spatial-monitor","version":"0.1.0","protocol":1,"requires":["task.lifecycle"],"optional":["task.shape","run.model"]}

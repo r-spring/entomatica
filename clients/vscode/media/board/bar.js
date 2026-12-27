@@ -14,10 +14,8 @@ function eaTakeOwnLook() {
 const eaNewLook = () => { ea.history.length = 0; ea.undo = null; closeAllOverlays(); };
 const eaLookName = (id) => (id === "control" ? "Control Desk" : Entomatica.nameOf(id) || id[0].toUpperCase() + id.slice(1));
 
-const eaPalette = el("select", { ariaLabel: "Appearance", title: "Appearance", on: { change: () => {
-  if (eaPalette.value === "edit") { eaPalette.value = state.look?.palette || "editor"; BoardTheme.openEditor(); }
-  else saveLook({ palette: eaPalette.value });
-} } });
+const eaPalette = button("Themes", openThemes, "Switch or preview a theme", "b-sec", "layout");
+eaPalette.setAttribute("aria-haspopup", "dialog");
 const eaBack = button("Back", eaReturn, "Return to the card or view you were looking at before.", "b-sec", "left");
 const eaUndo = button("Undo clear", () => { if (!ea.undo) return; const { workspace, ...patch } = ea.undo; ea.undo = null; Entomatica.restore(workspace); searchInput.value = patch.query; setUi(patch); }, "Restore the search query and filters you just cleared.", "b-ghost");
 const eaFinishClean = Object.assign(button("Finish clean", () => send("finishClean"), "Finish every clean Review card in conflict-radar order, skipping any that conflict.", "b-sec", "done"), { hidden: true });
@@ -51,14 +49,13 @@ function placeTools() {
   const foot = eaBar.hidden ? boardRoot.querySelector(".ws-utilities") : null;
   if (!eaTools.every((n) => n.parentNode === (foot || eaBar))) { if (foot) foot.append(...eaTools); else eaSearch.before(...eaTools); }
 }
-let paletteSig = "", paletteChoicesRef = null;
 function eaSyncHeader() {
   syncSettings();
   eaBar.hidden = state.mode !== "board" || !!LOOK_IMPLS[currentLook()]?.workspace; placeTools();
   eaBack.hidden = !ea.history.length;
   const backTo = renderTasksById.get(ea.history.at(-1)?.sel);
   eaBack.title = eaBack.ariaLabel = backTo ? "Back to " + backTo.title : "Return to what I was reading";
-  eaCounts.hidden = currentLook() === "focus"; eaUndo.hidden = !ea.undo;
+  eaCounts.hidden = ["focus", "operator", "starter"].includes(currentLook()); eaUndo.hidden = !ea.undo;
   const cleanReview = Array.isArray(state.conflicts?.clean_review) ? state.conflicts.clean_review : [];
   const hasAnyConflict = Array.isArray(state.conflicts?.tasks) && state.conflicts.tasks.some((t) => Array.isArray(t?.conflicts_with_main) && t.conflicts_with_main.length > 0);
   const showFinishClean = finishing() && partOn("bar.finishClean") && (cleanReview.length >= 2 || (cleanReview.length >= 1 && hasAnyConflict));
@@ -68,13 +65,9 @@ function eaSyncHeader() {
     eaFinishClean.title = `Finish ${cleanReview.length} clean Review ${cleanReview.length === 1 ? "card" : "cards"} in radar order (${cleanReview.map((id) => `#${id}`).join(", ")}), skipping any that conflict.`;
   }
   const rawChoices = BoardTheme.choices(state.look), palette = state.look?.palette || "editor";
-  if (rawChoices !== paletteChoicesRef) {
-    paletteChoicesRef = rawChoices;
-    const choices = [...rawChoices, ["edit", "Edit theme…"]], sig = JSON.stringify(choices);
-    if (sig !== paletteSig) { paletteSig = sig; fillSelect(eaPalette, choices); }
-  }
-  eaPalette.value = rawChoices.some(([v]) => v === palette) ? palette : "editor";
-  eaPalette.title = isHighContrast() ? "High contrast keeps the editor’s colors" : "Appearance · shared by every board and client";
+  const [id, name] = rawChoices.find(([key]) => key === palette) || rawChoices[0];
+  eaPalette.dataset.palette = id;
+  eaPalette.title = eaLookName(currentLook()) + " · " + name + " — switch or preview themes";
   const added = ea.created && renderTasksById.get(ea.created);
   if (added) { announce(added.title + " · " + STATUS_INFO[columnOf(added)].word); ea.created = ""; }
 }
