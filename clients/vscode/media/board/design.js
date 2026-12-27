@@ -224,7 +224,7 @@ const BoardDesign = (() => {
     ["open.heading", "Section heading", ".d-sec > h3", "tfbrpa", { flex: true }],
     ["open.quote", "Quoted reply", ".card[data-task] .quote", "tfbrsp"],
     ["open.code", "Output", ".card[data-task] pre", "tfbrsp"],
-    ...[["now", "Now", "", ASKS], ["goal", "Goal", "goal"], ["run", "Subtasks", "", `${AGENTS} Settings can fold it.`], ["activityStrip", "Activity strip", "activityStrip"], ["reply", "Latest reply", "reply"], ["terminal", "Screen or terminal", "screen"],
+    ...[["now", "Now", "", ASKS], ["goal", "Goal", "goal"], ["run", "Subtasks", "", `${AGENTS} Settings can fold it.`], ["processes", "Processes", "processes"], ["activityStrip", "Activity strip", "activityStrip"], ["reply", "Latest reply", "reply"], ["terminal", "Screen or terminal", "screen"],
       ["pr", "Pull request", "pr"], ["work", "What changed", "work"], ["checks", "Checks", "checks"], ["todos", "Its own list", "todos"], ["turns", "Prompts and answers", "turns"], ["prompts", "Prompt", "prompt"], ["activity", "Activity", "activity"], ["timeline", "Timeline", "timeline"],
       ["delegation", "Delegation", "", "It shows what the session did to other tasks."], ["details", "Details", "details"]]
       .map(([sec, title, part, keep]) => [`open.${sec}`, title, `.d-sec[data-sec="${sec}"]`, "Tfbrspg", { box: true, of: "open.section", ...(part ? { part: `open.${part}` } : { keep }) }]),

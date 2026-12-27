@@ -267,7 +267,12 @@ fn stand_in(name: &str) -> i32 {
     raw();
     // A program of its own that it leaves running, when a check asks for one.
     if record.join(format!("{name}.child")).exists() {
-        let child = Command::new(env::current_exe().unwrap())
+        // A line in that file names the program and what it is asked, as a script would run it.
+        let line = fs::read_to_string(record.join(format!("{name}.child"))).unwrap();
+        let mut words = line.lines();
+        let program = words.next().filter(|w| !w.is_empty()).unwrap_or(name);
+        let child = Command::new(env::current_exe().unwrap().with_file_name(format!("{program}{}", env::consts::EXE_SUFFIX)))
+            .args(words)
             .env("STAND_IN_SLEEP", "120")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -3825,6 +3830,20 @@ fn consult() {
         .args(["add", "--provider", "claude", "--permission", "plan", "--prompt", "Part", "From another provider"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!([5, 6, 7].map(|id| bench.task(id)["account"].as_str().unwrap_or_default().to_owned()), ["spare", "", "spare"]);
+
+    // A program that a session starts without a word of it in its own record is seen all the same.
+    fs::write(bench.record.join("claude.child"), "codex\nexec\n-m\ngpt-6.2-sol\nHidden in a script\n").unwrap();
+    bench.ok(&["start", "1", "--detach"]);
+    let list = |all: &[&str]| -> Vec<Value> {
+        let told: Value = serde_json::from_str(&bench.ok(&[&["processes", "1", "--json"], all].concat())).unwrap();
+        told["processes"].as_array().unwrap().clone()
+    };
+    until("the hidden program to be recorded", || list(&[]).iter().any(|p| p["kind"] == "asks"));
+    let rows = list(&[]);
+    let (hidden, root) = (rows.iter().find(|p| p["kind"] == "asks").unwrap(), rows.iter().find(|p| p["parent"].is_null()).unwrap());
+    assert_eq!((&hidden["doing"], &hidden["parent"], &hidden["state"]), (&json!("Asks codex (gpt-6.2-sol): Hidden in a script"), &root["id"], &json!("running")));
+    bench.ok(&["stop", "1"]);
+    until("every process to be recorded as ended", || { let all = list(&["--all"]); all.len() >= 2 && all.iter().all(|p| p["state"] == "ended") });
 }
 
 // A Claude turn that ends while work it started still runs stays in Running, with what it waits

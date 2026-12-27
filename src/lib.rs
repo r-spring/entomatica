@@ -42,6 +42,7 @@ mod panel;
 pub mod plans;
 pub mod pr;
 pub mod profiles;
+mod procs;
 mod program;
 mod prompts;
 mod provider;

@@ -853,6 +853,10 @@ impl Board {
     }
 
     pub fn state_dir(&self) -> &Path { &self.state }
+    /// Where the processes of a task's newest attempt are recorded.
+    pub(crate) fn processes(&self, id: u32) -> PathBuf {
+        crate::procs::record(&self.state, id, self.db.query_row("SELECT attempt FROM tasks WHERE id=?1", [id], |r| r.get(0)).unwrap_or(0))
+    }
     pub(crate) fn conn(&self) -> &Connection { &self.db }
     pub(crate) fn conn_mut(&mut self) -> &mut Connection { &mut self.db }
     pub fn set_limit(&self, limit: u32) -> Result<()> { self.db.execute("UPDATE settings SET capacity=?1 WHERE id=1", [limit])?; Ok(()) }

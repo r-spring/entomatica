@@ -120,6 +120,7 @@
     { "id": "open.contextWarm", "name": "Context is getting full at (%)", "kind": "number", "default": 65, "min": 1, "max": 100 },
     { "id": "open.contextHot", "name": "Context is nearly full at (%)", "kind": "number", "default": 85, "min": 1, "max": 100 },
     { "id": "open.subtasks", "name": "Subtasks", "kind": "section", "person": true, "tip": "Every task, agent and provider command its session started, in one tree" },
+    { "id": "open.processes", "name": "Processes", "kind": "section", "default": "collapsed", "tip": "The programs its session started: which still run, how long each took and which failed" },
     { "id": "open.activityStrip", "name": "Activity strip", "kind": "section" },
     { "id": "open.reply", "name": "Latest reply", "kind": "section" },
     { "id": "open.partial", "name": "Reply as it is written", "css": ".cb-partial-reply" },

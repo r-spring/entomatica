@@ -102,6 +102,34 @@ for (const layout of ['control', 'lanes', 'inbox', 'table', 'starter', 'operator
   });
 }
 
+pageTest('an open card shows its processes only while the section is open, and a command as plain text', 'command=0.30.2&view=editor&layout=lanes', async (page, { sent }) => {
+  const say = (message) => page.evaluate((m) => window.postMessage({ type: 'processes', id: 1, watched: true, shared: false, hidden: 0, gone: [], ...m }, '*'), message);
+  const nasty = '<img src=x onerror="window.pwned=1">', now = Date.now();
+  await page.evaluate(() => openCard('1'));
+  await page.locator('.card.d').first().waitFor();
+  assert.equal((await sent('procs')).length, 0, 'nothing is asked for while collapsed');
+  await say({ reset: true, hidden: 4, processes: [
+    { id: 'a', parent: null, pid: 10, program: 'bash', kind: 'shell', doing: 'Runs a shell', command: 'bash', state: 'ended', started: now - 9000, ended: now - 1000, exit: 2 },
+    { id: 'b', parent: 'a', pid: 11, program: 'cargo', kind: 'test', doing: nasty, command: nasty, state: 'running', started: now - 5000, ended: null, exit: null, shared: true }] });
+  const box = page.locator('[data-procs="1"]').first(), rows = box.locator('.ag-row');
+  await box.waitFor({ state: 'attached' });
+  assert.equal(await box.evaluate((n) => n.childNodes.length), 0, 'nothing is drawn while collapsed');
+  await page.locator('[data-sec="processes"] summary').first().click();
+  await rows.first().waitFor();
+  assert.deepEqual((await sent('procs')).at(-1).ids, [1]);
+  assert.equal(await rows.count(), 1);
+  assert.match(await box.textContent(), /1 running · 5 ended/);
+  assert.equal(await rows.locator('.ag-t').textContent(), nasty);
+  assert.match(await rows.textContent(), /shared with the panel/);
+  assert.ok((await rows.locator('.ag-open').getAttribute('title')).startsWith(nasty + '\nProcess 11'));
+  assert.deepEqual(await page.evaluate(() => [document.querySelectorAll('[data-procs] img').length, window.pwned]), [0, undefined]);
+  await box.getByText('Show ended').click();
+  assert.equal(await rows.count(), 2);
+  assert.match(await box.textContent(), /4 more that ended are left out.*exit 2/);
+  await say({ reset: false, processes: [], gone: ['b'] });
+  await page.waitForFunction(() => document.querySelectorAll('[data-procs="1"] .ag-row').length === 1, null, { polling: 50 });
+});
+
 pageTest('Tracks follows the clock until it is moved, and its columns can be sized and moved', 'command=0.32.1&view=editor&layout=tracks', async (page) => {
   await page.setViewportSize({ width: 1300, height: 800 });
   const names = () => page.$$eval('.tk-h', (all) => all.map((c) => c.dataset.col)), wide = () => page.$eval('.tk-h[data-col="session"]', (c) => c.offsetWidth);
