@@ -674,6 +674,9 @@ function transcriptOf(task, detail) {
 
 const BESIDE = -2;
 const viewTypeOf = (tab) => String((tab && tab.input && tab.input.viewType) || '');
+const isClaudeTab = (tab) => /(^|-)claudeVSCodePanel$/.test(viewTypeOf(tab));
+// A tab's label is its conversation's title, cut short with an ellipsis where it is long.
+const labelFits = (label, title) => !!title && (label === title || (label.endsWith('\u2026') && label.length > 1 && title.startsWith(label.slice(0, -1))));
 const isTaskTab = (tab) => !!(tab && vscode.TabInputTerminal && tab.input instanceof vscode.TabInputTerminal && /^#\d+ /.test(String(tab.label || '')));
 const isConvTab = (tab) => RE.convTab.test(viewTypeOf(tab)) || isTaskTab(tab);
 function tabColumn(groups, place, automatic = false) {
@@ -838,7 +841,7 @@ class Client {
       syncing: false, syncQueue: [], telling: undefined, lookWork: [], partsTold: '', settingsShown: false, lookBusy: false, prefs_: Promise.resolve(),
       asked: undefined, panel: undefined, dueAsked: new Set(), dueRunning: new Set(),
       ending: new AbortController(), fileRuns: new Set(), dictation: undefined, dictationItem: undefined, dictatingShown: false, speechRecorder: undefined,
-      agyHost: undefined, agyPanel: undefined, owners: new Map(), panelStarting: new Set(), agyTabs: new Map(), agyFollow: undefined, followingPanels: false, followPanelsAgain: false,
+      agyHost: undefined, agyPanel: undefined, owners: new Map(), panelStarting: new Set(), agyTabs: new Map(), claudeTabs: new WeakMap(), agyFollow: undefined, followingPanels: false, followPanelsAgain: false,
       reconcilingPanels: false, reconcileTimer: undefined, agyReconcileWoke: false,
       finishLogs: new Map(), finishingIds: new Set(), finishing: new Map(), pendingFinishes: new Map(), finishQueue: Promise.resolve(), goingOn: new Set(),
       conflicts: null, conflictsBusy: false, conflictsPending: false, conflictsTimer: undefined, conflictsSig: '',
@@ -1405,7 +1408,7 @@ class Client {
     if (this.agyTabs.get(this.owners.get(task.id)?.conversation || task.session)?.active) return true; // its tab has the conversation's title, not the task's
     const label = String(tab.label || ''), title = String(task.title || '').trim();
     if (isTaskTab(tab)) return label.startsWith(`#${task.id} `);
-    return RE.convTab.test(viewTypeOf(tab)) && !!title && (label === title || (label.endsWith('\u2026') && label.length > 1 && title.startsWith(label.slice(0, -1))));
+    return RE.convTab.test(viewTypeOf(tab)) && labelFits(label, title);
   }
   notify(events) {
     if (!events.length) return;
@@ -2476,9 +2479,8 @@ class Client {
   }
   async closeClaudeTab(task, log = () => {}) {
     const session = typeof task.session === 'string' ? task.session.trim() : '', title = typeof task.title === 'string' ? task.title.trim() : '';
-    const fits = (l, w) => !!w && (l === w || (l.endsWith('\u2026') && l.length > 1 && w.startsWith(l.slice(0, -1))));
     const liveOthers = (this.board?.tasks || []).filter((o) => o && o.id !== task.id && ['starting', 'running'].includes(o.state));
-    await this.closeTabsMatching((vt, label, hay) => /(^|-)claudeVSCodePanel$/.test(vt) && ((session && hay.includes(session)) || (fits(label, title) && !liveOthers.some((o) => fits(label, String(o.title || '').trim())))), 'Claude', log);
+    await this.closeTabsMatching((vt, label, hay) => /(^|-)claudeVSCodePanel$/.test(vt) && ((session && hay.includes(session)) || (labelFits(label, title) && !liveOthers.some((o) => labelFits(label, String(o.title || '').trim())))), 'Claude', log);
   }
   async closeTaskPanel(task, log) {
     const id = task.id, owner = this.owners.get(id);
@@ -3911,8 +3913,17 @@ class Client {
     await this.prepareClaudePanelResume(task);
     try { await vscode.commands.executeCommand(OPEN_PANEL, task.session); } catch (e) { return void this.err(`Claude\u2019s panel did not open (${reason(e)}).`); }
     if (task.state !== 'running') return;
-    // Its tab was in front already, or is still opening after half a second: these keys go to a Claude tab only.
-    if (groups) { if (await this.until(() => front() !== before, 500)) await new Promise((r) => setTimeout(r, 200)); if (!/(^|-)claudeVSCodePanel$/.test(viewTypeOf(front()))) return; }
+    // These keys go to whichever Claude tab is in front, so it has to be this conversation's: one that was there already
+    // only if it is known to be, and one that has just come only if it does not carry another task's title.
+    if (groups) {
+      const named = (tab, x) => labelFits(String(tab?.label || ''), String(x.title || '').trim());
+      const another = (tab) => (this.board?.tasks || []).some((x) => x.id !== task.id && IN_SESSION.includes(x.state) && named(tab, x));
+      const own = (tab) => isClaudeTab(tab) && (this.claudeTabs.get(tab) === task.session || (named(tab, task) && !another(tab)));
+      if (await this.until(() => front() !== before, own(before) ? 500 : 3000)) await new Promise((r) => setTimeout(r, 200));
+      const tab = front();
+      if (!isClaudeTab(tab) || (tab === before ? !own(tab) : another(tab) && !named(tab, task))) return;
+      this.claudeTabs.set(tab, task.session);
+    }
     await this.tryCommands(['claude-vscode.focusLastMessage'], ...Array(task.attention === 'asked' ? 20 : 2).fill(['claude-vscode.nextPrompt']));
     const ed = vscode.window.activeTextEditor;
     if (!ed || ed.selection.isEmpty) await this.tryCommands(['claude-vscode.focus', 'keyboardOnly']);

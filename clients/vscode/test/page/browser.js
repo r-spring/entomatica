@@ -3,7 +3,8 @@
 // for tests of what a person sees and clicks. Only the page runs: no command, agent or model.
 //   npm run test:page
 // Needs playwright-core and a Chromium or Chrome. PLAYWRIGHT_CORE names playwright-core's folder
-// where Node does not find it. Without them these tests are skipped, and say so.
+// where Node does not find it. Without them these tests are skipped, and say so; with PAGE_TESTS_REQUIRED
+// set, as on GitHub, they fail instead.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -47,6 +48,7 @@ after(async () => {
 function pageTest(name, query, run, { width = 1200, height = 800 } = {}) {
   test(name, async (t) => {
     await start();
+    if (missing && process.env.PAGE_TESTS_REQUIRED) throw new Error(missing);
     if (missing) { t.skip(missing); return; }
     const errors = [];
     const page = await browser.newPage({ viewport: { width, height } });

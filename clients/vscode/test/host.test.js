@@ -1570,7 +1570,30 @@ test('however a session is shown, it comes to the front with the keyboard in it,
   comes = 'something.else';
   assert.deepEqual(await shown(1), [opened], 'the person went to another tab');
   comes = '';
-  assert.deepEqual(await shown(1), [opened], 'its tab is still not there after half a second');
+  assert.deepEqual(await shown(1), [opened], 'its tab is still not there after three seconds');
+
+  // Another conversation is in front already, and this one's tab does not come.
+  const chat = (label) => ({ label, input: { viewType: 'mainThreadWebview-claudeVSCodePanel' } });
+  const from = async (tab, next) => {
+    s.executed.length = 0;
+    front.activeTab = tab;
+    comes = next || '';
+    s.vscode.commands.executeCommand = async (name, ...args) => {
+      if (name === OPEN_PANEL && next) front.activeTab = next;
+      return run(name, ...args);
+    };
+    await s.say({ type: 'show', id: 1 });
+    return s.executed.filter(([name]) => name.startsWith('claude-vscode.'));
+  };
+  const renamed = chat('A name of its own');
+  assert.deepEqual(await from(chat('Another conversation')), [opened], 'no key reaches a conversation that is not the task\u2019s');
+  assert.deepEqual(await from(chat('In the pan\u2026')), down(20), 'its own tab was in front already');
+  assert.deepEqual(await from(chat('Another conversation'), renamed), down(20), 'its tab came');
+  assert.deepEqual(await from(renamed), down(20), 'a tab it was shown in is known again, whatever its name');
+  s.vscode.commands.executeCommand = async (name, ...args) => {
+    if (name === OPEN_PANEL && comes) front.activeTab = tab(comes);
+    return run(name, ...args);
+  };
   comes = 'claudeVSCodePanel';
   await now(claude, { state: 'review', group: 'review', attention: null });
   assert.deepEqual(await shown(1), [opened], 'its conversation may not be loaded');
