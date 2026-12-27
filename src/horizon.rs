@@ -33,6 +33,10 @@ pub const PREF_AUTO: &str = "horizon.auto";
 pub const FACT_META: &str = "horizon_meta";
 pub const FACT_PREDICTION: &str = "horizon_prediction";
 const FACT_SETTLED: &str = "horizon_settled";
+/// The user's grade of the task as it last settled: `pass`, `fail`, or empty for none.
+pub const FACT_GRADE: &str = "horizon_grade";
+const EV_SETTLED: &str = "task_settled";
+const EV_GRADED: &str = "task_graded";
 pub const LEGACY_PREF_META: &str = "ui.horizon";
 const TELEMETRY_SCHEMA_VERSION: u32 = 1;
 const TELEMETRY_MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -232,7 +236,7 @@ fn status_value_cached(
         None => cached_active_alerts(db),
     };
     json!({
-        "enabled": true, "auto": true, "auto_explicit": auto_pref.is_some(),
+        "enabled": true, "auto": true, "auto_explicit": auto_pref.is_some(), "grading": true,
         "algo_policy": horizon_algo::ALGO_POLICY, "through": through,
         "buckets_with_advice": buckets_with_advice, "pending": pending,
         "pending_live": pending_live, "pending_live_metered": pending_live_metered,
@@ -289,7 +293,7 @@ fn capture_outcome_inner(
         served_model: served_model_fact, requested_effort: opt_non_empty(&task.effort), worktree_path, session_id: opt_non_empty(&task.session),
         config_dir, usage_source_path, prompt: task.prompt.clone(), attachment: meta.and_then(|v| serde_json::from_value::<HorizonAttachment>(v).ok()),
         active_seconds, elapsed_seconds: (task.created > 0).then(|| now_secs.saturating_sub(task.created as u64)), quota_delta_bps, turns_count,
-        checks_status, interrupted: task.stopped, resolution: serde_json::from_value(Value::String(res_norm.into())).context("Failed to construct horizon resolution")?,
+        checks_status, interrupted: cut_short(&task, res_norm, verdict), resolution: serde_json::from_value(Value::String(res_norm.into())).context("Failed to construct horizon resolution")?,
         human_review, created_at: (task.created > 0).then(|| format_utc_iso(task.created)), resolved_at: Some(format_utc_iso(now_secs as i64)),
         profile: None, source: None, db_path: None,
     };
@@ -299,6 +303,41 @@ fn capture_outcome_inner(
         eprintln!("LongHoriZen telemetry warning for #{id}: {err:#}");
     }
     Ok(Some(summary))
+}
+
+/// Finish stops an open session first, so a stopped task that was finished, merged or graded is whole.
+fn cut_short(task: &TaskRow, resolution: &str, verdict: Option<&str>) -> bool {
+    task.stopped && verdict.is_none() && !matches!(resolution, "finished" | "merged")
+}
+
+/// How a done or failed task ended, from the board's own record.
+fn settled_as(db: &Board, id: u32, state: &str) -> &'static str {
+    if state == "failed" { return "cancelled"; }
+    let fin = db.conn().query_row("SELECT EXISTS(SELECT 1 FROM events WHERE task=?1 AND kind IN ('finish','close'))", [id], |r| r.get(0)).unwrap_or(false);
+    if fin { "finished" } else { "done" }
+}
+
+/// The user's pass or miss on a task that is already done, or a change of it.
+fn grade_task(db: &Board, id: u32, verdict: &str, evidence: Option<&str>) -> Result<()> {
+    let task = read_task_row(db, id)?;
+    ensure!(task.state == "done", "Task #{id} is not done. Grade it with  --pass  or  --miss  as you finish it, or once it is done");
+    ensure!(auto_enabled(db), "Long Horizon capture is off on this board. Turn it on with  entomatica horizon toggle --on");
+    let (dir, res) = (horizon_dir(), settled_as(db, id, &task.state));
+    let note = clip_chars(evidence.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(if verdict == "pass" { "human pass" } else { "human miss" }), MAX_EVIDENCE_CHARS);
+    let code = longhorizen_embed::card_code(longhorizen_embed::SOURCE, &db.project, &id.to_string());
+    if longhorizen_embed::grade_card(&dir, &code, verdict, &note)? {
+        let settled = read_telemetry_file_counted(&telemetry_path(&dir, &db.project)).0.into_iter().rev().find(|e| e.event_kind == EV_SETTLED && e.task_id == id);
+        match settled {
+            Some(ep) => append_telemetry_episode(&dir, &db.project, &TelemetryEpisode {
+                event_kind: EV_GRADED.into(), recorded_at_secs: now_u64(), verdict: Some(verdict.into()), interrupted: false, ..ep
+            })?,
+            None => record_settled_telemetry(db, &task, res, Some(verdict), None, None, &db.runs_for(id).unwrap_or_default(), None, &dir)?,
+        }
+    } else {
+        capture_outcome(db, id, res, Some(verdict), Some(&note), None)?;
+    }
+    db.set_fact(id, FACT_GRADE, verdict)?;
+    db.record(id, "grade", verdict)
 }
 
 pub fn capture_outcome_warn(db: &Board, id: u32, resolution: &str, verdict: Option<&str>, evidence: Option<&str>, pre_worktree: Option<&Path>) {
@@ -379,7 +418,7 @@ fn read_prompt_flag(p: &CliArgs, usage: &str) -> Result<String> {
 /// CLI handler for `entomatica horizon <subcommand> ...`.
 pub fn cli_horizon(db: &mut Board, args: &[String]) -> Result<i32> {
     let Some((sub, rest)) = args.split_first() else {
-        bail!("Use horizon status|toggle|preview|advise|control|insights|backfill|queue|local|attach|brief|pending|review|suggest ...");
+        bail!("Use horizon status|toggle|preview|advise|control|insights|backfill|grade|queue|local|attach|brief|pending|review|suggest ...");
     };
     let dir = horizon_dir();
     match sub.as_str() {
@@ -519,13 +558,23 @@ pub fn cli_horizon(db: &mut Board, args: &[String]) -> Result<i32> {
                 out.join("\n")
             })?;
         }
+        "grade" => {
+            const USAGE: &str = "Use horizon grade ID pass|miss [--evidence TEXT] [--json]";
+            let p = parse_args(rest, &["--evidence"], &["--json"])?;
+            ensure!(p.positional.len() == 2, USAGE);
+            let id: u32 = p.positional[0].trim_start_matches('#').parse().context("Expected numeric task ID")?;
+            let word = p.positional[1].trim().to_ascii_lowercase();
+            let verdict = match word.as_str() { "pass" => "pass", "miss" | "fail" => "fail", _ => bail!(USAGE) };
+            grade_task(db, id, verdict, p.opt("--evidence"))?;
+            emit(p.has("--json"), &json!({ "id": id, "grade": verdict }), || format!("Graded #{id}: {}", if verdict == "pass" { "pass" } else { "miss" }))?;
+        }
         "backfill" => {
             let p = parse_args(rest, &[], &["--json"])?;
             ensure!(p.positional.is_empty(), "Use horizon backfill [--json]");
             let report = backfill_settled_tasks(db, &dir)?;
             emit(p.has("--json"), &report, || format!("LongHoriZen backfill: captured {} new settled task(s), skipped {} already recorded ({} errors).", report["captured"], report["skipped"], report["errors"]))?;
         }
-        other => bail!("Unknown horizon subcommand {other:?}. Use status, toggle, preview, advise, control, insights, backfill, queue, local, attach, brief, pending, review, or suggest"),
+        other => bail!("Unknown horizon subcommand {other:?}. Use status, toggle, preview, advise, control, insights, backfill, grade, queue, local, attach, brief, pending, review, or suggest"),
     }
     Ok(0)
 }
@@ -625,6 +674,19 @@ fn telemetry_jsonl_files(dir: &Path) -> Vec<PathBuf> {
     paths.sort(); paths
 }
 fn count_other_telemetry_lines(dir: &Path, skip: &Path) -> u64 { telemetry_jsonl_files(dir).into_iter().filter(|p| p != skip).map(|p| count_jsonl_lines(&p)).fold(0u64, u64::saturating_add) }
+/// Puts each later grade on the settled record it is about. One whose settled record was rotated
+/// away stands in for it, being a full copy.
+fn fold_grades(episodes: Vec<TelemetryEpisode>) -> Vec<TelemetryEpisode> {
+    let mut out: Vec<TelemetryEpisode> = Vec::with_capacity(episodes.len());
+    for mut ep in episodes {
+        if ep.event_kind != EV_GRADED { out.push(ep); continue; }
+        match out.iter_mut().rev().find(|e| e.event_kind == EV_SETTLED && e.task_id == ep.task_id && e.project_hash == ep.project_hash) {
+            Some(settled) => { settled.verdict = ep.verdict; settled.interrupted = false; }
+            None => { ep.event_kind = EV_SETTLED.into(); out.push(ep); }
+        }
+    }
+    out
+}
 fn read_telemetry_file_counted(path: &Path) -> (Vec<TelemetryEpisode>, u64) {
     let Ok(file) = fs::File::open(path) else { return (Vec::new(), 0) };
     let (mut out, mut lines) = (Vec::new(), 0u64);
@@ -632,7 +694,7 @@ fn read_telemetry_file_counted(path: &Path) -> (Vec<TelemetryEpisode>, u64) {
         let t = line.trim();
         if !t.is_empty() { lines += 1; if let Ok(ep) = serde_json::from_str::<TelemetryEpisode>(t) { out.push(ep); } }
     }
-    (out, lines)
+    (fold_grades(out), lines)
 }
 fn read_all_telemetry_counted(dir: &Path, this_path: &Path) -> (Vec<TelemetryEpisode>, u64, u64) {
     let (mut out, mut this_n, mut total_n) = (Vec::new(), 0u64, 0u64);
@@ -644,7 +706,7 @@ fn read_all_telemetry_counted(dir: &Path, this_path: &Path) -> (Vec<TelemetryEpi
     }
     (out, this_n, total_n)
 }
-fn settled_task_ids_in_file(path: &Path) -> HashSet<u32> { read_telemetry_file_counted(path).0.into_iter().filter(|e| e.event_kind == "task_settled").map(|e| e.task_id).collect() }
+fn settled_task_ids_in_file(path: &Path) -> HashSet<u32> { read_telemetry_file_counted(path).0.into_iter().filter(|e| e.event_kind == EV_SETTLED).map(|e| e.task_id).collect() }
 fn append_telemetry_episode(dir: &Path, project: &Path, episode: &TelemetryEpisode) -> Result<()> {
     fs::create_dir_all(telemetry_dir(dir))?;
     let path = telemetry_path(dir, project);
@@ -672,16 +734,7 @@ fn cached_settled_episodes(dir: &Path) -> Arc<Vec<TelemetryEpisode>> {
         }
     }
     let mut eps = Vec::new();
-    for p in &files {
-        if let Ok(f) = fs::File::open(p) {
-            for line in BufReader::new(f).lines().flatten() {
-                let t = line.trim();
-                if let Ok(ep) = serde_json::from_str::<TelemetryEpisode>(t) {
-                    if ep.event_kind == "task_settled" && !ep.interrupted { eps.push(ep); }
-                }
-            }
-        }
-    }
+    for p in &files { eps.extend(read_telemetry_file_counted(p).0.into_iter().filter(|e| e.event_kind == EV_SETTLED && !e.interrupted)); }
     let arc = Arc::new(eps);
     if let Ok(mut g) = cache.lock() {
         if g.len() > 8 { g.clear(); }
@@ -958,7 +1011,7 @@ fn build_episode(
         tokens_total: ex.tokens_total, tokens_fresh: ex.tokens_fresh, quota_delta_bps: ex.quota_delta_bps,
         checks_passed: traj.ev.checks_passed, checks_failed: traj.ev.checks_failed,
         files_changed: ex.diff_stats.map(|d| d.0), insertions: ex.diff_stats.map(|d| d.1), deletions: ex.diff_stats.map(|d| d.2),
-        resolution: ex.resolution.into(), verdict: ex.verdict.map(ToString::to_string), interrupted: task.stopped,
+        resolution: ex.resolution.into(), verdict: ex.verdict.map(ToString::to_string), interrupted: cut_short(task, ex.resolution, ex.verdict),
         checkpoint_turn_budget: profile.checkpoint_turn_budget, over_turn_budget: traj.turns >= profile.checkpoint_turn_budget,
         predicted_model: pred.and_then(|p| p.recommended_model.clone()), predicted_effort: pred.and_then(|p| p.recommended_effort.clone()),
         predicted_pass_bps: pred.and_then(|p| p.expected_pass_bps), predicted_hold_reason: pred.and_then(|p| p.hold_reason.clone()),
@@ -1006,12 +1059,13 @@ fn record_settled_telemetry(
         let effort_eq = match (p.recommended_effort.as_deref(), actual_effort.as_deref()) { (Some(pe), Some(ae)) => pe.eq_ignore_ascii_case(ae), _ => true };
         Some(model_eq && effort_eq)
     });
-    let ep = build_episode(&db.project, "task_settled", task, bucket, &shape, &profile, &traj, pred.as_ref(), SettledExtras {
+    let ep = build_episode(&db.project, EV_SETTLED, task, bucket, &shape, &profile, &traj, pred.as_ref(), SettledExtras {
         served_model, tokens_total: summary.and_then(|s| s.tokens_measured), tokens_fresh: summary.and_then(|s| s.fresh_tokens_measured),
         quota_delta_bps, diff_stats, resolution, verdict, matched_recommendation,
     });
     append_telemetry_episode(dir, &db.project, &ep)?;
     let _ = db.set_fact(task.id, FACT_SETTLED, "1");
+    let _ = db.set_fact(task.id, FACT_GRADE, verdict.unwrap_or_default());
     Ok(())
 }
 
@@ -1080,10 +1134,7 @@ fn backfill_settled_tasks(db: &Board, dir: &Path) -> Result<Value> {
     let mut captured_outcomes = false;
     for (id, state) in rows {
         if already.contains(&id) { skipped = skipped.saturating_add(1); continue; }
-        let res = if state == "failed" { "cancelled" } else {
-            let fin: bool = db.conn().query_row("SELECT EXISTS(SELECT 1 FROM events WHERE task=?1 AND kind IN ('finish','close'))", [id], |r| r.get(0)).unwrap_or(false);
-            if fin { "finished" } else { "done" }
-        };
+        let res = settled_as(db, id, &state);
         if was_auto || task_meta(db, id).is_some() {
             match capture_outcome_inner(db, id, res, None, None, None, false) {
                 Ok(Some(_)) => { captured += 1; captured_outcomes = true; }

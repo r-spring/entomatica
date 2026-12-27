@@ -48,7 +48,7 @@
 .prompt-list { max-height: 320px; overflow-y: auto; }
 .prompt { white-space: pre-wrap; overflow-wrap: anywhere; margin: var(--s1) 0; padding-left: 6px; border-left: 2px solid var(--link); }
 .timeline { margin-top: var(--s1); div { font-family: var(--font-mono); font-size: var(--fs-small); white-space: pre-wrap; margin: 1px 0; } }
-.sel-action { position: fixed; z-index: 60; padding: 2px; border-radius: 6px; background: var(--card, var(--raise)); border: 1px solid var(--hair2); box-shadow: 0 4px 12px var(--shadow); }
+.vs.sel-action { position: fixed; inset: auto; width: max-content; z-index: 60; padding: 2px; border-radius: 6px; background: var(--card, var(--raise)); border: 1px solid var(--hair2); box-shadow: 0 4px 12px var(--shadow); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
   .sel-action { border-color: var(--vscode-contrastActiveBorder); }
   .chip:is(.asks, .repeating, .quiet.late) { color: var(--fg); border-color: var(--vscode-contrastActiveBorder, currentColor); }

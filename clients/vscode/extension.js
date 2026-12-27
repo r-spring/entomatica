@@ -1587,6 +1587,13 @@ class Client {
   async takeScheduled(task) {
     const id = task.id;
     if (this.scheduleTaking.has(id) || this.scheduleHeld.has(id)) return;
+    // A window whose editor is gone (a dropped remote connection, a closed browser) runs on for a while and can
+    // open nothing. It gets no answer here until its editor is back, so it leaves the schedule to another window.
+    this.scheduleTaking.add(id);
+    try { await vscode.commands.executeCommand('setContext', 'entomatica.answers', true); } catch { /* an answer too */ }
+    this.scheduleTaking.delete(id);
+    task = this.task(id);
+    if (this.gone || !this.on() || !task || task.state !== 'queued' || !task.schedule) return;
     const name = `#${id} ${short(task.title)}`, blocked = this.startBlocked(task);
     if (blocked) { this.scheduleHeld.set(id, blocked); this.setState(); return this.askOpen('warn', `${name} was scheduled to start now, but ${blocked} It waits for your Start, and its schedule is kept.`, id); }
     this.scheduleTaking.add(id);
@@ -2558,7 +2565,7 @@ class Client {
           const doneRes = await this.runQuiet(['done', String(id), ...(verdict ? ['--' + verdict] : [])]);
           await this.changed();
           if (!doneRes.ok) return this.finishReviewFailed(id, liveTask, doneRes.error || 'Could not mark task done', fullLog(), 'marking the task done', false);
-          return void this.info(`finished #${id} ${short(liveTask.title)} (panel closed; marked done).`);
+          return this.finishedNote(id, `finished #${id} ${short(liveTask.title)} (panel closed; marked done).`, verdict);
         }
         const root = this.root(), cli = cliPath();
         if (!root || !cli) return this.finishReviewFailed(id, liveTask, 'the entomatica command was not found', fullLog(), 'checking command', push);
@@ -2591,7 +2598,7 @@ class Client {
         this.finishLogs.delete(id); this.post({ type: 'finishLog', id, log: null });
         log(`Finished #${id} cleanly${push ? '' : ' (local only)'}.`);
         if (!opts.skipConflictSchedule) this.scheduleConflicts(true);
-        this.info(`finished #${id} ${short(liveTask.title)}${push ? '' : ' (local only; nothing pushed)'}.`);
+        this.finishedNote(id, `finished #${id} ${short(liveTask.title)}${push ? '' : ' (local only; nothing pushed)'}.`, verdict);
       } finally { this.finishingIds.delete(id); this.setFinishing(id, null); }
     };
     const next = this.finishQueue.then(run, run);
@@ -4598,6 +4605,13 @@ class Client {
     const out = await this.runQuiet(['horizon', 'local', '--kind', kind, '--values', vals.join(','), '--preview', prev.join(','), '--request-id', rid, '--json'], 30000).catch(() => ({ ok: false }));
     this.horizonSaveResult(w, rid, 'local', out.ok, 'Long Horizon check saved. Preview the research queue to compare results. No worker started.', 'Could not save the local check. Check the numbers and inbox permissions.');
   }
+  canGrade() { return this.horizonOn() && this.horizonStatus?.auto === true && this.horizonStatus.grading === true; }
+  gradeTask(id, m = {}) { return this.canGrade() && ['pass', 'miss'].includes(m.verdict) ? this.run(['horizon', 'grade', String(id), m.verdict]) : undefined; }
+  // Says a task is finished. The grade is an offer: nothing waits for it, and closing the notice is an answer.
+  finishedNote(id, text, verdict) {
+    if (verdict || !this.canGrade()) return void this.info(text);
+    Promise.resolve(this.info(text, 'Pass', 'Miss')).then((a) => (a ? this.gradeTask(id, { verdict: a.toLowerCase() }) : undefined)).catch(() => {});
+  }
   async horizonEnsureAuto() {
     const root = this.root();
     if (!root || !this.awake() || !this.horizonOn() || this.horizonAutoAttempted.has(root) || this.horizonStatus?.auto === true || this.horizonStatus?.auto_explicit === true) return;
@@ -4969,7 +4983,7 @@ for (const [k, fn, mode] of [
   ['accountMove', 'moveSignIn', 'm'], ['deliverEvery', 'deliverEvery', 'turns'], ['deliverTarget', 'deliverTarget', 'target'], ['accountAdd', 'addSignIn', 'provider'], ['modelsSync', 'syncModels', 'provider'],
   ['modelsWanted', 'wantModels', 'provider'], ['promptSave', 'savePrompt', 'text'], ['copyText', 'copyText', 'text'], ['openSettings', 'openSettings', 'about'],
   ['longHorizon', 'horizonPreview', 'mw'], ['longHorizonQueue', 'horizonQueue', 'mw'], ['longHorizonLocal', 'horizonLocal', 'mw'],
-  ['longHorizonToggle', 'horizonToggle', 'm'], ['longHorizonInsights', 'horizonInsights', 'mw'], ['longHorizonBackfill', 'horizonBackfill', 'w'], ['longHorizonAdvise', 'horizonAdvise', 'mw'],
+  ['grade', 'gradeTask', 'idm'], ['longHorizonToggle', 'horizonToggle', 'm'], ['longHorizonInsights', 'horizonInsights', 'mw'], ['longHorizonBackfill', 'horizonBackfill', 'w'], ['longHorizonAdvise', 'horizonAdvise', 'mw'],
 ]) {
   MESSAGE_HANDLERS[k] = mode === 'idmw' ? function (m, w, id) { return id ? this[fn](id, m, w) : undefined; }
     : mode === 'idwm' ? function (m, w, id) { return id ? this[fn](id, w, m) : undefined; }

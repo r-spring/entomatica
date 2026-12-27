@@ -377,6 +377,35 @@ pub fn record_review(horizon_dir: &Path, ref_seq: i64, verdict: &str, evidence: 
     Ok(seq)
 }
 
+/// Records or changes the operator's verdict on a card whose receipt is already in `<horizon_dir>/outcomes/`.
+/// A graded card counts as finished work, so a receipt kept as interrupted becomes one that is ingested.
+/// Returns `false`, having changed nothing, when the card has no receipt.
+pub fn grade_card(horizon_dir: &Path, card_id: &str, verdict: &str, evidence: &str) -> Result<bool> {
+    const PROJECT: &str = "longhorizen";
+    const OPERATOR: &str = "human/operator";
+    let path = horizon_dir.join("outcomes").join(format!("{card_id}.json"));
+    if !path.is_file() { return Ok(false); }
+    let Value::Object(mut receipt) = read_json_bom(&path)? else { bail!("receipt payload not an object"); };
+    receipt.insert("interrupted".into(), json!(false));
+    receipt.insert("human_review".into(), json!({ "verdict": verdict, "reviewer": OPERATOR, "evidence": evidence }));
+    let task = format!("{}/{}/{card_id}", receipt.str("source"), receipt.str("project_hash"));
+    atomic_write(&path, &serde_json::to_vec(&Value::Object(receipt))?)?;
+
+    let mut db = HubDb::open(&horizon_dir.join("research.sqlite3"))?;
+    let took = ingest_single_outcome(&mut db, &path)?;
+    if took.invalid + took.conflict + took.unfinished > 0 { bail!("LongHoriZen could not take in the receipt {card_id}"); }
+    let prior = db.history(PROJECT, Some(&task), None)?;
+    let last = prior.iter().rev().find(|e| matches!(e.kind.as_str(), "review" | "correct"))
+        .ok_or_else(|| anyhow!("no review was recorded for {card_id}"))?;
+    if last.data.opt_str("verdict") != Some(verdict) {
+        let seq = last.seq.get();
+        db.record(PROJECT, OPERATOR, &format!("{task}/correct-{seq}"), "correct",
+            &json!({ "ref": seq, "verdict": verdict, "evidence": evidence, "reason": "The operator changed the grade" }))?;
+    }
+    if db.has_live_events()? { let _ = refresh_catalog(&mut db, horizon_dir, false)?; }
+    Ok(true)
+}
+
 /// Resolves 4-provider usage BEFORE cleanup, writes/patches the outcome receipt JSON in
 /// `<horizon_dir>/outcomes/`, ingests into SQLite, and refreshes `catalog-v1.json` in-process.
 pub fn emit_and_ingest(input: TaskOutcomeInput, horizon_dir: &Path) -> Result<EmitSummary> {
