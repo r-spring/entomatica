@@ -131,9 +131,14 @@ fn spawn(image: &[u8], command: CommandLine) -> Result<NativeChild> {
     #[cfg(test)]
     if matches!(command, CommandLine::Probe) {
         fixture::packaged_canary(&dir)?;
+        fixture::network_control(&dir, false)?;
     }
     let network = network::Block::install(&sid, &dir.join("addon.exe"))
         .context("isolating package network")?;
+    #[cfg(test)]
+    if matches!(command, CommandLine::Probe) {
+        fixture::network_control(&dir, true)?;
+    }
     let job = job()?;
     let (stdin, input) = io::pipe()?;
     let (output, stdout) = io::pipe()?;
@@ -652,9 +657,77 @@ mod fixture {
         Ok(())
     }
 
-    // Record native denial separately from a test-runtime or socket startup
-    // failure. A refused or unreachable listener cannot prove isolation.
-    fn confirm_denial(port: u16) -> Result<()> {
+    // Test the executable-specific WFP rule independently of LPAC's access
+    // to Winsock. Only the locked copy of this very test may run this way.
+    pub(super) fn network_control(dir: &Path, filtered: bool) -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        let image = dir.join("addon.exe");
+        ensure!(fs::read(&image)? == fs::read(std::env::current_exe()?)?);
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let mut child = Command::new(image)
+            .args([
+                "--exact",
+                "addons::windows::fixture::network_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .current_dir(dir)
+            .env_clear()
+            .env(
+                "SystemRoot",
+                std::env::var_os("SystemRoot").context("missing system root")?,
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        writeln!(
+            child.stdin.take().context("missing control pipe")?,
+            "{}",
+            listener.local_addr()?.port()
+        )?;
+        let out = child.wait_with_output()?;
+        let code = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("probe-winsock-")?.parse::<i32>().ok())
+            .context("missing network control result")?;
+        writeln!(io::stdout(), "Windows probe Winsock result {code}")?;
+        ensure!(out.status.success());
+        if filtered {
+            ensure!(
+                denied(code),
+                "expected explicit denial for the locked image"
+            );
+            ensure!(matches!(listener.accept(), Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+        } else {
+            ensure!(
+                code == 0 && listener.accept().is_ok(),
+                "network control could not connect"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "disposable local image control of isolated_fixture"]
+    fn network_child() -> Result<()> {
+        let mut port = String::new();
+        io::stdin().read_line(&mut port)?;
+        let (started, code) = connection_result(port.trim().parse()?)?;
+        ensure!(started && (code == 0 || denied(code)));
+        Ok(())
+    }
+
+    fn denied(code: i32) -> bool {
+        code == windows_sys::Win32::Networking::WinSock::WSAEACCES
+            || code == ERROR_ACCESS_DENIED as i32
+    }
+
+    fn connection_result(port: u16) -> Result<(bool, i32)> {
         use windows_sys::Win32::Networking::WinSock as ws;
         let mut data = ws::WSADATA::default();
         let target = ws::SOCKADDR_IN {
@@ -669,10 +742,10 @@ mod fixture {
         };
         // SAFETY: all buffers live through the calls. The sole destination is
         // the disposable test listener. The parent enforces a hard deadline.
-        let code = unsafe {
+        let (started, code) = unsafe {
             let startup = ws::WSAStartup(0x202, &mut data);
             if startup != 0 {
-                startup
+                (false, startup)
             } else {
                 let s = ws::socket(i32::from(ws::AF_INET), ws::SOCK_STREAM, ws::IPPROTO_TCP);
                 let code = if s == ws::INVALID_SOCKET {
@@ -689,13 +762,12 @@ mod fixture {
                     error
                 };
                 ws::WSACleanup();
-                code
+                (true, code)
             }
         };
-        writeln!(io::stdout(), "probe-winsock-{code}")?;
+        writeln!(io::stdout(), "\nprobe-winsock-{code}")?;
         io::stdout().flush()?;
-        ensure!(code == ws::WSAEACCES || code == ERROR_ACCESS_DENIED as i32);
-        Ok(())
+        Ok((started, code))
     }
 
     #[test]
@@ -741,7 +813,10 @@ mod fixture {
         step("pipe-denied")?;
         ensure!(File::open(pipe_name(pid)).is_err());
         step("socket-denied")?;
-        confirm_denial(port)?;
+        let (started, code) = connection_result(port)?;
+        // Winsock startup can itself be unavailable in LPAC. That case
+        // requires the independent direct WFP denial and empty listener above.
+        ensure!(denied(code) || (!started && code == 10107));
         step("process-denied")?;
         // SAFETY: the only target is the disposable parent, no process data
         // is read. Never request write access or run any external program.
