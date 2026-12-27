@@ -47,6 +47,16 @@ descriptor:
     cmp $-1, %rax
     jne fail
 
+    mov $18, %r12d
+    mov $14, %eax               /* rt_sigprocmask, which Rattle needs */
+    xor %edi, %edi
+    xor %esi, %esi
+    xor %edx, %edx
+    mov $8, %r10d
+    syscall
+    test %rax, %rax
+    jne fail
+
     mov $15, %r12d
     mov $9, %eax                /* mmap anonymous, private scratch */
     xor %edi, %edi

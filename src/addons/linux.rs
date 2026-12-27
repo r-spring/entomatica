@@ -373,6 +373,10 @@ fn restrict_syscalls(fd: RawFd) -> io::Result<()> {
         allow,
         op(0x15, libc::SYS_clock_gettime as u32, 0, 1),
         allow,
+        // Rattle's runtime makes this call before main and stops if refused.
+        // It reaches nothing outside the thread and cannot hold back SIGKILL.
+        op(0x15, libc::SYS_rt_sigprocmask as u32, 0, 1),
+        allow,
         deny,
     ];
     let program = libc::sock_fprog {
