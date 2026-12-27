@@ -327,6 +327,10 @@ pub fn refine(db: &Board, given: &Given) -> Result<u8> {
         let folder = file.parent().context("The result file has no folder")?;
         ensure!(folder.is_dir(), "The result file's folder {} does not exist", folder.display());
         ensure!(!file.is_dir(), "{} is a folder. Name a file for the result", file.display());
+        // The draft and the answers are only read.
+        let real = fs::canonicalize(&file).ok();
+        let read = |other: &Path| real.is_some() && fs::canonicalize(other).ok() == real;
+        ensure!(!read(&given.draft) && !given.answers.as_deref().is_some_and(read), "{} is what this reads. Name another file for the result", file.display());
         Ok(file)
     }).transpose()?;
 
@@ -403,4 +407,31 @@ pub fn refine(db: &Board, given: &Given) -> Result<u8> {
     println!("Receipt: {}", receipt.display());
     kept?;
     Ok(u8::from(error.is_some()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The draft and the answers are only read. The provider named is none there is, so nothing
+    // could be asked here.
+    #[test]
+    fn a_result_never_replaces_the_draft_or_the_answers() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        Board::init(&root, 1).unwrap();
+        let db = Board::open(&root).unwrap();
+        let (draft, answers) = (root.join("draft.md"), root.join("answers.json"));
+        fs::write(&draft, "Sort the drawers").unwrap();
+        fs::write(&answers, "[]").unwrap();
+        let ask = |result: &Path| {
+            let ask = Ask { provider: Some("nobody".to_owned()), account: None, model: None, effort: None };
+            let given = Given { draft: draft.clone(), answers: Some(answers.clone()), result: Some(result.to_owned()), ask };
+            refine(&db, &given).unwrap_err().to_string()
+        };
+        for result in [&draft, &answers, &temp.path().join("draft.md")] {
+            assert!(ask(result).contains("Name another file for the result"), "{}: {}", result.display(), ask(result));
+        }
+        assert!(ask(&root.join("result.json")).contains("Unknown provider nobody"));
+    }
 }
