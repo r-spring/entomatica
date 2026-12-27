@@ -131,6 +131,9 @@ pub struct Fields {
 }
 pub struct Claim { pub id: u32, pub isolated: bool, pub attempt: u32, pub parent: Option<u32>, _owner: File }
 pub struct Endpoint { pub name: String, pub token: String }
+impl Endpoint {
+    pub(crate) fn duplicate(&self) -> Self { Self { name: self.name.clone(), token: self.token.clone() } }
+}
 impl Drop for Endpoint {
     fn drop(&mut self) { crate::util::redact::zeroize_string(&mut self.token); }
 }
@@ -139,37 +142,42 @@ pub enum Taken { Yes, Early(u64), NoSlot, Waits(String), Nothing }
 
 // --- Shared SQLite & JSON helpers ---
 
-struct ImmediateGuard<'a>(&'a Connection, bool);
-impl Drop for ImmediateGuard<'_> {
-    fn drop(&mut self) { if !self.1 { let _ = self.0.execute_batch("ROLLBACK"); } }
-}
-
-/// Safe atomic `BEGIN IMMEDIATE` transaction for `&Connection` methods without `Transaction::new_unchecked`.
+/// Safe atomic `BEGIN IMMEDIATE` transaction (or nested `SAVEPOINT`) for `&Connection` methods.
 fn with_tx<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    if !conn.is_autocommit() { return f(conn); } // Part of what `Board::at_once` does.
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let mut guard = ImmediateGuard(conn, false);
-    let out = f(conn)?;
-    conn.execute_batch("COMMIT")?;
-    guard.1 = true;
-    Ok(out)
+    crate::util::sql::with_immediate_tx(conn, f)
 }
 
-fn query_opt<T, P: Params>(db: &Connection, sql: &str, p: P, f: impl FnOnce(&Row) -> rusqlite::Result<T>) -> Result<Option<T>> { Ok(db.query_row(sql, p, f).optional()?) }
+fn query_opt<T, P: Params>(db: &Connection, sql: &str, p: P, f: impl FnOnce(&Row) -> rusqlite::Result<T>) -> Result<Option<T>> {
+    let mut s = db.prepare_cached(sql)?;
+    Ok(s.query_row(p, f).optional()?)
+}
 fn query_vec<T, P: Params>(db: &Connection, sql: &str, p: P, f: impl FnMut(&Row) -> rusqlite::Result<T>) -> Result<Vec<T>> {
+    let mut s = db.prepare_cached(sql)?;
+    let rows = s.query_map(p, f)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+fn query_vec_dyn<T, P: Params>(db: &Connection, sql: &str, p: P, f: impl FnMut(&Row) -> rusqlite::Result<T>) -> Result<Vec<T>> {
     let mut s = db.prepare(sql)?;
     let rows = s.query_map(p, f)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
-fn exists<P: Params>(db: &Connection, sql: &str, p: P) -> Result<bool> { Ok(db.query_row(sql, p, |r| r.get(0))?) }
-fn now_epoch(db: &Connection) -> Result<i64> { Ok(db.query_row("SELECT unixepoch()", [], |r| r.get(0))?) }
+fn exists<P: Params>(db: &Connection, sql: &str, p: P) -> Result<bool> {
+    let mut s = db.prepare_cached(sql)?;
+    Ok(s.query_row(p, |r| r.get(0))?)
+}
 fn event_from_row(r: &Row) -> rusqlite::Result<Event> { Ok(Event { id: r.get(0)?, task: r.get(1)?, at: r.get(2)?, kind: r.get(3)?, data: r.get(4)? }) }
 fn parse_obj(raw: Option<String>) -> Option<Value> { raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(Value::is_object) }
 fn fact(db: &Connection, task: u32, key: &str) -> Result<Option<String>> { query_opt(db, "SELECT value FROM facts WHERE task=?1 AND key=?2", params![task, key], |r| r.get(0)) }
-fn set_fact(db: &Connection, task: u32, key: &str, value: &str) -> Result<()> { db.execute("INSERT INTO facts(task,key,value) VALUES (?1,?2,?3) ON CONFLICT(task,key) DO UPDATE SET value=?3", params![task, key, value])?; Ok(()) }
+fn set_fact(db: &Connection, task: u32, key: &str, value: &str) -> Result<()> {
+    db.prepare_cached("INSERT INTO facts(task,key,value) VALUES (?1,?2,?3) ON CONFLICT(task,key) DO UPDATE SET value=?3")?.execute(params![task, key, value])?;
+    Ok(())
+}
 fn fact_json<T: DeserializeOwned>(db: &Connection, task: u32, key: &str) -> Result<Option<T>> { Ok(fact(db, task, key)?.and_then(|t| serde_json::from_str(&t).ok())) }
 fn set_fact_json<T: Serialize>(db: &Connection, task: u32, key: &str, val: &T) -> Result<()> { set_fact(db, task, key, &serde_json::to_string(val)?) }
-fn insert_event(db: &Connection, task: u32, kind: &str, data: &str) -> Result<()> { db.execute("INSERT INTO events(task,kind,data) VALUES (?1,?2,?3)", params![task, kind, data])?; Ok(()) }
+fn insert_event(db: &Connection, task: u32, kind: &str, data: &str) -> Result<()> {
+    db.prepare_cached("INSERT INTO events(task,kind,data) VALUES (?1,?2,?3)")?.execute(params![task, kind, data])?;
+    Ok(())
+}
 fn numbers(list: &str) -> Vec<u32> { list.split(',').filter_map(|n| n.trim().parse().ok()).collect() }
 fn listed(ids: &[u32]) -> String { let mut v = ids.to_vec(); v.sort_unstable(); v.dedup(); v.iter().map(u32::to_string).collect::<Vec<_>>().join(",") }
 fn placeholders(n: usize) -> String { (1..=n).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",") }
@@ -209,7 +217,7 @@ fn opening(db: &Connection, id: u32, attempt: u32, own: &str) -> Result<String> 
 
 fn add_step(db: &Connection, id: u32, step: &Step) -> Result<()> {
     let mut steps: Vec<Value> = fact_json(db, id, "timeline")?.unwrap_or_default();
-    let now = now_epoch(db)?;
+    let now = crate::util::time::now_i64();
     let folded = match (steps.last_mut(), &step.fold) {
         (Some(last), Some((kind, name))) if last["kind"].as_str() == Some(kind.as_str()) => {
             let n = last["n"].as_u64().unwrap_or(1) + 1;
@@ -224,37 +232,6 @@ fn add_step(db: &Connection, id: u32, step: &Step) -> Result<()> {
     let extra = steps.len().saturating_sub(MOST_STEPS);
     steps.drain(..extra);
     set_fact(db, id, "timeline", &Value::Array(steps).to_string())
-}
-
-#[cfg(unix)]
-fn local_hhmm(secs: i64) -> String {
-    // SAFETY: localtime_r writes to a stack-allocated libc::tm and is thread-safe.
-    unsafe {
-        let (t, mut tm): (libc::time_t, libc::tm) = (secs as libc::time_t, std::mem::zeroed());
-        if !libc::localtime_r(&t, &mut tm).is_null() { return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min); }
-    }
-    "00:00".to_owned()
-}
-
-#[cfg(windows)]
-fn local_hhmm(secs: i64) -> String {
-    #[repr(C)] #[derive(Default)] struct FileTime { low: u32, high: u32 }
-    #[repr(C)] #[derive(Default)] struct SysTime { y: u16, mo: u16, dow: u16, d: u16, h: u16, mi: u16, s: u16, ms: u16 }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn FileTimeToSystemTime(ft: *const FileTime, st: *mut SysTime) -> i32;
-        fn SystemTimeToTzSpecificLocalTime(tz: *const std::ffi::c_void, utc: *const SysTime, loc: *mut SysTime) -> i32;
-    }
-    let ticks = (secs + 11_644_473_600).max(0) as u64 * 10_000_000;
-    let ft = FileTime { low: ticks as u32, high: (ticks >> 32) as u32 };
-    let (mut utc, mut loc) = (SysTime::default(), SysTime::default());
-    // SAFETY: plain stack structs matching FILETIME and SYSTEMTIME.
-    unsafe {
-        if FileTimeToSystemTime(&ft, &mut utc) != 0 && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut loc) != 0 {
-            return format!("{:02}:{:02}", loc.h, loc.mi);
-        }
-    }
-    "00:00".to_owned()
 }
 
 // --- Unified Task hydration (bulk for snapshot, O(1) single-row for task/claim_delivery) ---
@@ -429,7 +406,8 @@ fn finalize_task(project: &Path, state: &Path, t: &mut Task, now: i64, readonly:
     if t.state != "queued" { t.schedule = None; }
     if let Some(s) = t.schedule.as_mut().filter(|s| s.is_object()) { s["due"] = json!(s["at"].as_i64().unwrap_or(0) <= now); }
     if t.deliver.is_some() {
-        match due(t, crate::session::folder(project, t.id).is_dir()) {
+        let has_folder = t.isolated && t.state != "done" && crate::session::folder(project, t.id).is_dir();
+        match due(t, has_folder) {
             Due::Due => t.delivery_due = true,
             Due::Writing(w) => t.delivery_waits = Some(sentence(&w)),
             Due::Off(_) | Due::Waiting(_) => {}
@@ -498,66 +476,11 @@ pub fn local_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn alive(pid: Option<u32>) -> bool {
     pid.and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0)
         .is_some_and(|p| unsafe { libc::kill(p, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) })
 }
-
-#[cfg(windows)]
-fn alive(pid: Option<u32>) -> bool {
-    use std::ffi::c_void;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-        fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-    }
-    let Some(pid) = pid.filter(|&p| p > 0) else { return false };
-    // SAFETY: handle opened for query only and closed before returning.
-    unsafe {
-        let p = OpenProcess(0x1000, 0, pid);
-        if p.is_null() { return false; }
-        let mut code = 0u32;
-        let running = GetExitCodeProcess(p, &mut code) != 0 && code == 259;
-        CloseHandle(p);
-        running
-    }
-}
-
-#[cfg(windows)]
-fn proc_start_time(pid: u32) -> Option<u64> {
-    use std::ffi::c_void;
-    #[repr(C)] #[derive(Default)] struct FileTime { low: u32, high: u32 }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-        fn GetProcessTimes(h: *mut c_void, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
-        fn CloseHandle(h: *mut c_void) -> i32;
-    }
-    if pid == 0 { return None; }
-    // SAFETY: handle opened for query only and closed before returning.
-    unsafe {
-        let h = OpenProcess(0x1000, 0, pid);
-        if h.is_null() { return None; }
-        let (mut cr, mut ex, mut ke, mut us) = (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
-        let ok = GetProcessTimes(h, &mut cr, &mut ex, &mut ke, &mut us) != 0;
-        CloseHandle(h);
-        ok.then_some(((cr.high as u64) << 32) | (cr.low as u64))
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn proc_start_time(pid: u32) -> Option<u64> {
-    if pid == 0 { return None; }
-    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let mut f = text[text.rfind(')')? + 1..].split_whitespace();
-    if f.next()? == "Z" { return None; }
-    f.nth(18)?.parse().ok()
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn proc_start_time(_pid: u32) -> Option<u64> { None }
 
 fn parse_pid_start(raw: Option<&str>, attempt: u32, pid: Option<u32>) -> Option<u64> {
     let p = pid?;
@@ -577,11 +500,28 @@ fn parse_pid_start(raw: Option<&str>, attempt: u32, pid: Option<u32>) -> Option<
 
 fn pid_alive_verified(pid: Option<u32>, recorded_start: Option<u64>) -> bool {
     let Some(p) = pid.filter(|&p| p > 0) else { return false };
-    if !alive(Some(p)) { return false; }
-    if let (Some(expected), Some(actual)) = (recorded_start, proc_start_time(p)) {
-        return actual == expected;
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        match crate::program::process_start(p) {
+            Some(actual) => recorded_start.is_none_or(|expected| actual == expected),
+            None => {
+                #[cfg(target_os = "linux")]
+                {
+                    // Treat EPERM from kill(p, 0) as alive when /proc/{pid}/stat is hidden; zombies/missing are dead.
+                    i32::try_from(p).ok().is_some_and(|pid| unsafe {
+                        libc::kill(pid, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+                    })
+                }
+                #[cfg(windows)]
+                { false }
+            }
+        }
     }
-    true
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = recorded_start;
+        alive(Some(p))
+    }
 }
 
 fn over_verified(provider: &str, place: &str, pid: Option<u32>, recorded_start: Option<u64>) -> bool {
@@ -727,7 +667,7 @@ fn validate_fields(conn: &Connection, f: &Fields) -> Result<()> {
     let mut ids: Vec<u32> = f.parent.into_iter().chain(f.after.iter().flatten().copied()).collect();
     ids.sort_unstable(); ids.dedup();
     if !ids.is_empty() {
-        let found: HashSet<u32> = query_vec(conn, &format!("SELECT id FROM tasks WHERE id IN ({})", placeholders(ids.len())), params_from_iter(ids.iter()), |r| r.get(0))?.into_iter().collect();
+        let found: HashSet<u32> = query_vec_dyn(conn, &format!("SELECT id FROM tasks WHERE id IN ({})", placeholders(ids.len())), params_from_iter(ids.iter()), |r| r.get(0))?.into_iter().collect();
         if let Some(p) = f.parent { ensure!(found.contains(&p), "Unknown parent task #{p}"); }
         for n in f.after.iter().flatten() { ensure!(found.contains(n), "Unknown task #{n} to wait for"); }
     }
@@ -752,6 +692,7 @@ impl crate::prune::Store for Board {
     }
     fn remove(&mut self, id: u32) -> Result<()> { self.delete_if_done_leaf(id, None) }
     fn remove_due(&mut self, id: u32, before: i64) -> Result<()> { self.delete_if_done_leaf(id, Some(before)) }
+    fn in_tx<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> { self.at_once(f) }
 }
 
 impl Board {
@@ -800,7 +741,7 @@ impl Board {
         if format_ver(&db)? != FORMAT {
             upgrade(&mut db, &state)?;
             with_tx(&db, |tx| { tx.execute_batch(HOT_INDEXES)?; Ok(()) })?;
-        } else if db.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('tasks_by_parent','notes_by_task_seen','tasks_by_session','runs_open_by_task','facts_by_key','events_by_task_kind','tasks_by_updated')", [], |r| r.get::<_, i64>(0))? < 7 {
+        } else if db.query_row("SELECT 1 FROM sqlite_master WHERE type='index' AND name='tasks_by_updated'", [], |r| r.get::<_, i64>(0)).optional()?.is_none() {
             with_tx(&db, |tx| { tx.execute_batch(HOT_INDEXES)?; Ok(()) })?;
         }
         Ok(Self { project: project.into(), state, db })
@@ -885,11 +826,11 @@ impl Board {
     pub fn named(&self, id: u32) -> Result<bool> { Ok(fact(&self.db, id, "untitled")?.is_none()) }
     pub fn opening(&self, id: u32, attempt: u32, own: &str) -> Result<String> { opening(&self.db, id, attempt, own) }
     pub fn last_event(&self) -> Result<i64> { Ok(self.db.query_row("SELECT coalesce(max(id),0) FROM events", [], |r| r.get(0))?) }
-    pub fn data_version(&self) -> Result<i64> { Ok(self.db.query_row("PRAGMA data_version", [], |r| r.get(0))?) }
+    pub fn data_version(&self) -> Result<i64> { Ok(self.db.prepare_cached("PRAGMA data_version")?.query_row([], |r| r.get(0))?) }
     pub fn hooked(&mut self, id: u32, attempt: u32, h: &Hooked) -> Result<bool> { self.tx(|tx| take(tx, id, attempt, h)) }
     pub fn facts(&self, key: &str) -> Result<Vec<(u32, String)>> { query_vec(&self.db, "SELECT task,value FROM facts WHERE key=?1 ORDER BY task", [key], |r| Ok((r.get(0)?, r.get(1)?))) }
-    pub fn day(&self, at: i64) -> Result<String> { Ok(self.db.query_row("SELECT strftime('%Y-%m-%d',?1,'unixepoch','localtime')", [at], |r| r.get(0))?) }
-    pub fn clock(&self, format: &str) -> Result<String> { Ok(self.db.query_row("SELECT strftime(?1,'now','localtime')", [format], |r| r.get(0))?) }
+    pub fn day(&self, at: i64) -> Result<String> { Ok(crate::util::time::local_day(at)) }
+    pub fn clock(&self, format: &str) -> Result<String> { Ok(crate::util::time::format_local(crate::util::time::now_i64(), format)) }
     pub fn pref(&self, key: &str) -> Result<Option<String>> { query_opt(&self.db, "SELECT value FROM prefs WHERE key=?1", [key], |r| r.get(0)) }
     pub fn set_pref(&self, key: &str, value: &str) -> Result<()> { self.db.execute("INSERT INTO prefs(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2", params![key, value])?; Ok(()) }
     pub fn set_prefs_atomic(&self, pairs: &[(&str, &str)]) -> Result<()> {
@@ -941,6 +882,31 @@ impl Board {
     }
     pub fn events(&self, id: Option<u32>, after: i64, limit: u32) -> Result<Vec<Event>> {
         query_vec(&self.db, "SELECT id,task,at,kind,data FROM events WHERE (?1 IS NULL OR task=?1) AND id>?2 ORDER BY id LIMIT ?3", params![id, after, limit], event_from_row)
+    }
+    /// Returns up to `limit` most recent events per task (ordered oldest-first per task).
+    pub fn events_for_tasks(&self, ids: &[u32], limit: u32) -> Result<HashMap<u32, Vec<Event>>> {
+        let mut out: HashMap<u32, Vec<Event>> = HashMap::new();
+        if ids.is_empty() || limit == 0 { return Ok(out); }
+        let mut uniq = ids.to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
+        for &id in &uniq { out.insert(id, Vec::new()); }
+        for ch in uniq.chunks(500) {
+            let ph = placeholders(ch.len());
+            let limit_param = ch.len() + 1;
+            let sql = format!(
+                "SELECT id, task, at, kind, data FROM (\
+                    SELECT id, task, at, kind, data, ROW_NUMBER() OVER (PARTITION BY task ORDER BY id DESC) AS rn \
+                    FROM events WHERE task IN ({ph})\
+                 ) WHERE rn <= ?{limit_param} ORDER BY task, id"
+            );
+            let mut args: Vec<rusqlite::types::Value> = ch.iter().map(|&id| rusqlite::types::Value::Integer(i64::from(id))).collect();
+            args.push(rusqlite::types::Value::Integer(i64::from(limit)));
+            for ev in query_vec_dyn(&self.db, &sql, params_from_iter(args), event_from_row)? {
+                out.entry(ev.task).or_default().push(ev);
+            }
+        }
+        Ok(out)
     }
     pub fn recent_events(&self, id: u32, limit: u32) -> Result<Vec<Event>> {
         query_vec(&self.db, "SELECT id,task,at,kind,data FROM (SELECT id,task,at,kind,data FROM events WHERE task=?1 ORDER BY id DESC LIMIT ?2) ORDER BY id", params![id, limit], event_from_row)
@@ -1011,7 +977,7 @@ impl Board {
     pub(crate) fn claim_delivery(&mut self, id: u32, asked: Asked) -> Result<Claimed> {
         let (has_folder, state_dir, probe_fs) = (crate::session::folder(&self.project, id).is_dir(), self.state.clone(), trusted_conn(&self.project, &self.db));
         self.tx(|tx| {
-            let now = now_epoch(tx)?;
+            let now = crate::util::time::now_i64();
             background::release(tx, Some(id), now, probe_fs)?;
             let mut t = load_tasks_bulk(tx, Some(id))?.into_iter().next().context("Unknown task")?;
             fill_hold(&mut t, now, probe_fs);
@@ -1188,7 +1154,7 @@ impl Board {
         self.tx(|tx| {
             let (state, kept): (String, Option<String>) = query_opt(tx, "SELECT state,(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='schedule') FROM tasks WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?.context("Unknown task")?;
             let Some(at) = kept.filter(|_| state == "queued").and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|s| s["at"].as_i64()) else { return Ok(Taken::Nothing) };
-            if at > now_epoch(tx)? { return Ok(Taken::Early(u64::try_from(at).unwrap_or(0))); }
+            if at > crate::util::time::now_i64() { return Ok(Taken::Early(u64::try_from(at).unwrap_or(0))); }
             if let Some(why) = Self::waits(tx, id)? { return Ok(Taken::Waits(why)); }
             if tx.query_row("SELECT count(*) FROM tasks WHERE state IN ('starting','running')", [], |r| r.get::<_, u32>(0))? >= capacity(tx)? { return Ok(Taken::NoSlot); }
             unschedule(tx, id, "taken: its time had come and a slot was free")?;
@@ -1196,50 +1162,53 @@ impl Board {
             Ok(Taken::Yes)
         })
     }
-    pub fn runs(&self) -> Result<Vec<Run>> {
+    fn load_runs(&self, filter_task: Option<u32>, active_only: bool, since: Option<i64>) -> Result<Vec<Run>> {
         let mut lost_by_task: HashMap<u32, HashSet<u32>> = HashMap::new();
-        for (tid, raw) in query_vec(&self.db, "SELECT task,value FROM facts WHERE key='runs.lost'", [], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))? {
+        let (lost_sql, run_sql, p): (&str, &str, Vec<i64>) = match (filter_task, active_only, since) {
+            (Some(id), _, _) => (
+                "SELECT task,value FROM facts WHERE key='runs.lost' AND task=?1",
+                "SELECT task,attempt,provider,dir,started,ended FROM runs WHERE task=?1 ORDER BY started,attempt",
+                vec![i64::from(id)],
+            ),
+            (None, true, _) => (
+                "SELECT f.task,f.value FROM facts f JOIN tasks t ON t.id=f.task WHERE f.key='runs.lost' AND t.state NOT IN ('done','queued')",
+                "SELECT r.task,r.attempt,r.provider,r.dir,r.started,r.ended FROM runs r JOIN tasks t ON t.id=r.task WHERE t.state NOT IN ('done','queued') ORDER BY r.started,r.task,r.attempt",
+                Vec::new(),
+            ),
+            (None, false, Some(from)) => (
+                "SELECT task,value FROM facts WHERE key='runs.lost' AND task IN (SELECT task FROM runs WHERE ended IS NULL OR ended >= ?1)",
+                "SELECT task,attempt,provider,dir,started,ended FROM runs WHERE ended IS NULL OR ended >= ?1 ORDER BY started,task,attempt",
+                vec![from],
+            ),
+            (None, false, None) => (
+                "SELECT task,value FROM facts WHERE key='runs.lost'",
+                "SELECT task,attempt,provider,dir,started,ended FROM runs ORDER BY started,task,attempt",
+                Vec::new(),
+            ),
+        };
+        for (tid, raw) in query_vec(&self.db, lost_sql, params_from_iter(p.iter()), |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))? {
             if let Ok(atts) = serde_json::from_str::<Vec<u32>>(&raw) {
                 lost_by_task.insert(tid, atts.into_iter().collect());
             }
         }
-        query_vec(&self.db,
-            "SELECT task,attempt,provider,dir,started,ended FROM runs ORDER BY started,task,attempt",
-            [], |r| {
-                let (task, att): (u32, u32) = (r.get(0)?, r.get(1)?);
-                let lost = lost_by_task.get(&task).is_some_and(|s| s.contains(&att));
-                Ok(Run { task, provider: r.get(2)?, dir: r.get(3)?, started: r.get::<_, i64>(4)?.max(0) as u64, ended: r.get::<_, Option<i64>>(5)?.map(|a| a.max(0) as u64), lost })
-            })
+        query_vec(&self.db, run_sql, params_from_iter(p.iter()), |r| {
+            let (task, att): (u32, u32) = (r.get(0)?, r.get(1)?);
+            let lost = lost_by_task.get(&task).is_some_and(|s| s.contains(&att));
+            Ok(Run { task, provider: r.get(2)?, dir: r.get(3)?, started: r.get::<_, i64>(4)?.max(0) as u64, ended: r.get::<_, Option<i64>>(5)?.map(|a| a.max(0) as u64), lost })
+        })
     }
-    pub fn runs_for(&self, id: u32) -> Result<Vec<Run>> {
-        let lost_set: HashSet<u32> = fact_json::<Vec<u32>>(&self.db, id, "runs.lost")?.unwrap_or_default().into_iter().collect();
-        query_vec(&self.db,
-            "SELECT task,attempt,provider,dir,started,ended FROM runs WHERE task=?1 ORDER BY started,attempt",
-            [id], |r| {
-                let att: u32 = r.get(1)?;
-                Ok(Run { task: r.get(0)?, provider: r.get(2)?, dir: r.get(3)?, started: r.get::<_, i64>(4)?.max(0) as u64, ended: r.get::<_, Option<i64>>(5)?.map(|a| a.max(0) as u64), lost: lost_set.contains(&att) })
-            })
-    }
-    pub fn runs_active(&self) -> Result<Vec<Run>> {
-        let mut lost_by_task: HashMap<u32, HashSet<u32>> = HashMap::new();
-        for (tid, raw) in query_vec(&self.db, "SELECT f.task,f.value FROM facts f JOIN tasks t ON t.id=f.task WHERE f.key='runs.lost' AND t.state NOT IN ('done','queued')", [], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))? {
-            if let Ok(atts) = serde_json::from_str::<Vec<u32>>(&raw) {
-                lost_by_task.insert(tid, atts.into_iter().collect());
-            }
-        }
-        query_vec(&self.db,
-            "SELECT r.task,r.attempt,r.provider,r.dir,r.started,r.ended FROM runs r JOIN tasks t ON t.id=r.task WHERE t.state NOT IN ('done','queued') ORDER BY r.started,r.task,r.attempt",
-            [], |r| {
-                let (task, att): (u32, u32) = (r.get(0)?, r.get(1)?);
-                let lost = lost_by_task.get(&task).is_some_and(|s| s.contains(&att));
-                Ok(Run { task, provider: r.get(2)?, dir: r.get(3)?, started: r.get::<_, i64>(4)?.max(0) as u64, ended: r.get::<_, Option<i64>>(5)?.map(|a| a.max(0) as u64), lost })
-            })
-    }
+    pub fn runs(&self) -> Result<Vec<Run>> { self.load_runs(None, false, None) }
+    pub fn runs_for(&self, id: u32) -> Result<Vec<Run>> { self.load_runs(Some(id), false, None) }
+    pub fn runs_active(&self) -> Result<Vec<Run>> { self.load_runs(None, true, None) }
+    pub(crate) fn runs_since(&self, since: i64) -> Result<Vec<Run>> { self.load_runs(None, false, Some(since)) }
     pub fn release_holds(&mut self) -> Result<()> {
-        let now = now_epoch(&self.db)?;
         let probe_fs = trusted_conn(&self.project, &self.db);
+        self.release_holds_with_trust(probe_fs)
+    }
+    fn release_holds_with_trust(&mut self, probe_fs: bool) -> Result<()> {
+        let now = crate::util::time::now_i64();
         if !exists(&self.db, "SELECT EXISTS(SELECT 1 FROM tickets WHERE claimed IS NULL AND issued < ?1-?2)", [now, TICKET_LIFE])? && !background::any_over(&self.db, now, probe_fs)? { return Ok(()); }
-        self.tx(|tx| { let now = now_epoch(tx)?; background::release(tx, None, now, probe_fs)?; return_unopened(tx) })
+        self.tx(|tx| { let now = crate::util::time::now_i64(); background::release(tx, None, now, probe_fs)?; return_unopened(tx) })
     }
 
     /// Lightweight open-task projection for duplicate/overlap detection (no facts, turns, locks, or stats).
@@ -1277,9 +1246,8 @@ impl Board {
         )
     }
 
-    fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: bool) -> Result<(Snapshot, Vec<u32>)> {
-        let (limit, deliver, deliver_target, now) = (capacity(conn)?, every(conn)?, deliver_target_pref(conn)?, now_epoch(conn)?);
-        let probe_fs = trusted_conn(project, conn);
+    fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: bool, probe_fs: bool) -> Result<(Snapshot, Vec<u32>)> {
+        let (limit, deliver, deliver_target, now) = (capacity(conn)?, every(conn)?, deliver_target_pref(conn)?, crate::util::time::now_i64());
         let mut tasks = load_tasks_bulk(conn, None)?;
         let pid_starts: HashMap<u32, String> = if tasks.iter().any(|t| matches!(t.state.as_str(), "starting" | "running")) {
             query_vec(conn, "SELECT task, value FROM facts WHERE key='pid.start'", [], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?
@@ -1309,13 +1277,18 @@ impl Board {
         Ok((Snapshot { version: 1, limit, deliver, deliver_target, occupied, tasks }, closed))
     }
 
-    pub fn snapshot_readonly(&self) -> Result<Snapshot> { Ok(Self::snapshot_inner(&self.project, &self.state, &self.db, true)?.0) }
+    pub fn snapshot_readonly_with_trust(&self, trusted: bool) -> Result<Snapshot> {
+        Ok(Self::snapshot_inner(&self.project, &self.state, &self.db, true, trusted)?.0)
+    }
+    pub fn snapshot_readonly(&self) -> Result<Snapshot> {
+        self.snapshot_readonly_with_trust(trusted_conn(&self.project, &self.db))
+    }
 
-    pub fn snapshot(&mut self) -> Result<Snapshot> {
-        self.release_holds()?;
+    pub fn snapshot_with_trust(&mut self, trusted: bool) -> Result<Snapshot> {
+        self.release_holds_with_trust(trusted)?;
         // Probe locks read-only first so we never create task-*.lock files for live/queued tasks.
         let tx = self.db.transaction()?;
-        let (mut snap, closed) = Self::snapshot_inner(&self.project, &self.state, &tx, true)?;
+        let (mut snap, closed) = Self::snapshot_inner(&self.project, &self.state, &tx, true, trusted)?;
         tx.commit()?;
         if closed.is_empty() { return Ok(snap); }
         let state = self.state.clone();
@@ -1341,31 +1314,46 @@ impl Board {
         }
         Ok(snap)
     }
+    pub fn snapshot(&mut self) -> Result<Snapshot> {
+        let trusted = trusted_conn(&self.project, &self.db);
+        self.snapshot_with_trust(trusted)
+    }
+
+    fn load_task_readonly(db: &Connection, project: &Path, state: &Path, id: u32, probe_fs: bool) -> Result<(Task, bool)> {
+        let now = crate::util::time::now_i64();
+        let mut t = load_tasks_bulk(db, Some(id))?.into_iter().next().context("Unknown task")?;
+        let ps_raw = fact(db, id, "pid.start")?;
+        let ps = parse_pid_start(ps_raw.as_deref(), t.attempt, t.pid);
+        let (_, dead) = finalize_task(project, state, &mut t, now, true, probe_fs, ps)?;
+        if !t.needs.is_empty() {
+            t.ready = !db.prepare(&format!("SELECT EXISTS(SELECT 1 FROM tasks WHERE state<>'done' AND id IN ({}))", placeholders(t.needs.len())))?
+                .query_row(params_from_iter(t.needs.iter()), |r| r.get::<_, bool>(0))?;
+        }
+        if let Some(kept) = t.delegation.take().filter(|k| delegation::counts(db, k)) {
+            let limit = capacity(db)?;
+            let under = delegation::opened_under(db, t.id)?;
+            t.delegation = Some(delegation::shown(&kept, &under, limit));
+        }
+        Ok((t, dead))
+    }
+
+    pub fn task_readonly(&self, id: u32) -> Result<Task> {
+        let probe_fs = trusted_conn(&self.project, &self.db);
+        Ok(Self::load_task_readonly(&self.db, &self.project, &self.state, id, probe_fs)?.0)
+    }
 
     /// O(1) single-task load without snapshotting the board.
     pub fn task(&mut self, id: u32) -> Result<Task> {
-        let now = now_epoch(&self.db)?;
+        let now = crate::util::time::now_i64();
         let probe_fs = trusted_conn(&self.project, &self.db);
         if exists(&self.db, "SELECT EXISTS(SELECT 1 FROM tickets WHERE task=?1 AND claimed IS NULL AND issued < ?2-?3) OR EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND attention='background' AND state IN ('starting','running'))", params![id, now, TICKET_LIFE])? {
-            self.tx(|tx| { let now = now_epoch(tx)?; background::release(tx, Some(id), now, probe_fs)?; return_unopened(tx) })?;
+            self.tx(|tx| { let now = crate::util::time::now_i64(); background::release(tx, Some(id), now, probe_fs)?; return_unopened(tx) })?;
         }
         let load_consistent = |db: &mut Connection, project: &Path, state: &Path| -> Result<(Task, bool)> {
             let tx = db.transaction()?;
-            let now = now_epoch(&tx)?;
-            let mut t = load_tasks_bulk(&tx, Some(id))?.into_iter().next().context("Unknown task")?;
-            let ps_raw = fact(&tx, id, "pid.start")?;
-            let ps = parse_pid_start(ps_raw.as_deref(), t.attempt, t.pid);
-            let (_, dead) = finalize_task(project, state, &mut t, now, true, probe_fs, ps)?;
-            if !t.needs.is_empty() {
-                t.ready = !exists(&tx, &format!("SELECT EXISTS(SELECT 1 FROM tasks WHERE state<>'done' AND id IN ({}))", placeholders(t.needs.len())), params_from_iter(t.needs.iter()))?;
-            }
-            if let Some(kept) = t.delegation.take().filter(|k| delegation::counts(&tx, k)) {
-                let limit = capacity(&tx)?;
-                let under = delegation::opened_under(&tx, t.id)?;
-                t.delegation = Some(delegation::shown(&kept, &under, limit));
-            }
+            let res = Self::load_task_readonly(&tx, project, state, id, probe_fs)?;
             tx.commit()?;
-            Ok((t, dead))
+            Ok(res)
         };
         let (mut t, dead) = load_consistent(&mut self.db, &self.project, &self.state)?;
         if dead {
@@ -1470,7 +1458,7 @@ impl Board {
     fn waits(db: &Connection, id: u32) -> Result<Option<String>> {
         let needs = numbers(&query_opt(db, "SELECT needs FROM tasks WHERE id=?1", [id], |r| r.get::<_, String>(0))?.unwrap_or_default());
         if needs.is_empty() { return Ok(None); }
-        let unfinished: HashSet<u32> = query_vec(db, &format!("SELECT id FROM tasks WHERE state<>'done' AND id IN ({})", placeholders(needs.len())), params_from_iter(needs.iter()), |r| r.get(0))?.into_iter().collect();
+        let unfinished: HashSet<u32> = query_vec_dyn(db, &format!("SELECT id FROM tasks WHERE state<>'done' AND id IN ({})", placeholders(needs.len())), params_from_iter(needs.iter()), |r| r.get(0))?.into_iter().collect();
         let open: Vec<String> = needs.into_iter().filter(|n| unfinished.contains(n)).map(|n| format!("#{n}")).collect();
         Ok((!open.is_empty()).then(|| format!("Task #{id} waits for {}, which {} not done. Nothing was started", open.join(", "), if open.len() == 1 { "is" } else { "are" })))
     }
@@ -1519,7 +1507,7 @@ impl Board {
     pub fn issue(&mut self, chosen: Option<u32>, key: &str) -> Result<(u32, u32)> { let c = self.claim_slot(chosen, Some(key), None)?; Ok((c.id, c.attempt)) }
 
     pub fn running(&self, lease: &Claim, pid: u32, planned: bool) -> Result<()> {
-        let start_time = proc_start_time(pid);
+        let start_time = crate::program::process_start(pid);
         with_tx(&self.db, |tx| {
             ensure!(tx.execute("UPDATE tasks SET state='running',pid=?1,reports=(?4 AND provider IN ('claude','codex')),updated=unixepoch() WHERE id=?2 AND attempt=?3 AND state='starting'", params![pid, lease.id, lease.attempt, planned])? == 1, "Session ownership changed during startup");
             if let Some(st) = start_time {
@@ -1692,6 +1680,10 @@ impl Board {
     }
 
     pub fn detail(&self, id: u32, whole: bool) -> Result<Value> {
+        Ok(self.detail_with_facts(id, whole)?.0)
+    }
+
+    pub(crate) fn detail_with_facts(&self, id: u32, whole: bool) -> Result<(Value, HashMap<String, String>)> {
         let facts: HashMap<String, String> = query_vec(&self.db, "SELECT key,value FROM facts WHERE task=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?.into_iter().collect();
         let get_json = |k: &str| facts.get(k).and_then(|t| serde_json::from_str::<Value>(t).ok()).unwrap_or(Value::Null);
         let mut activity = get_json("activity");
@@ -1700,16 +1692,17 @@ impl Board {
         if !whole { for t in &mut turns { t.prompt = cut(&t.prompt, BRIEF_TEXT); t.reply = cut(&t.reply, BRIEF_TEXT); } }
         let steps: Vec<Value> = facts.get("timeline").and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default();
         let skip = steps.len().saturating_sub(if whole { MOST_STEPS } else { BRIEF_STEPS });
-        let timeline: Vec<Value> = steps[skip..].iter().map(|s| json!({"at": s["at"], "time": local_hhmm(s["at"].as_i64().unwrap_or(0)), "text": s["text"], "n": s["n"]})).collect();
+        let timeline: Vec<Value> = steps[skip..].iter().map(|s| json!({"at": s["at"], "time": crate::util::time::local_hhmm(s["at"].as_i64().unwrap_or(0)), "text": s["text"], "n": s["n"]})).collect();
         let mut carried = get_json("continue");
         if let Some(m) = carried.as_object_mut() { m.remove("prompt"); }
-        Ok(json!({
+        let val = json!({
             "id": id, "turns": turns, "activity": activity, "todos": get_json("todos"), "limit": get_json("limit"),
             "checks": get_json("checks"), "results": get_json("checks.results"), "finish": get_json("finish"),
             "delivery_count": get_json("delivery.count"), "continued": carried, "handoff": facts.get("handoff").cloned(),
             "ran": get_json("model"), "timeline": timeline, "context": get_json("context"), "vault": get_json("vault"),
             "transcript": get_json("transcript.cursor"), "review": get_json("review"), "issue": get_json("issue"),
-        }))
+        });
+        Ok((val, facts))
     }
 
     pub fn search(&self, words: &[String], most: u32) -> Result<Vec<Value>> {
@@ -1723,7 +1716,7 @@ impl Board {
         let pats: Vec<String> = words.iter().map(|w| format!("%{}%", w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))).collect();
         let mut params_vec: Vec<rusqlite::types::Value> = pats.iter().cloned().map(rusqlite::types::Value::Text).collect();
         params_vec.push(rusqlite::types::Value::Integer(i64::from(capped)));
-        let rows: Vec<(u32, String, String, i64, String, String)> = query_vec(
+        let rows: Vec<(u32, String, String, i64, String, String)> = query_vec_dyn(
             &self.db,
             &sql,
             params_from_iter(params_vec.iter()),
@@ -1731,21 +1724,37 @@ impl Board {
         )?;
         let first = words[0].to_lowercase();
         let first_pat = &pats[0];
-        let mut turn_stmt = self.db.prepare(
-            "SELECT prompt, reply FROM turns WHERE task=?1 AND (prompt LIKE ?2 ESCAPE '\\' OR reply LIKE ?2 ESCAPE '\\') ORDER BY id DESC LIMIT 1",
-        )?;
-        let mut out = Vec::with_capacity(rows.len());
-        for (id, title, state, updated, prompt, line) in rows {
-            let find_line = |s: &str| s.lines().find(|l| l.to_lowercase().contains(&first)).map(|l| l.trim().to_owned());
-            let mut found = find_line(&title).or_else(|| find_line(&prompt)).or_else(|| find_line(&line));
-            if found.is_none() {
-                if let Some((tp, tr)) = turn_stmt
-                    .query_row(params![id, first_pat], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                    .optional()?
-                {
-                    found = find_line(&tp).or_else(|| find_line(&tr));
+        let find_line = |s: &str| s.lines().find(|l| l.to_lowercase().contains(&first)).map(|l| l.trim().to_owned());
+        let mut matches_by_idx: Vec<Option<String>> = Vec::with_capacity(rows.len());
+        let mut need_turn: Vec<u32> = Vec::new();
+        for (id, title, _, _, prompt, line) in &rows {
+            let found = find_line(title).or_else(|| find_line(prompt)).or_else(|| find_line(line));
+            if found.is_none() { need_turn.push(*id); }
+            matches_by_idx.push(found);
+        }
+        let mut turn_hits: HashMap<u32, String> = HashMap::new();
+        if !need_turn.is_empty() {
+            for ch in need_turn.chunks(500) {
+                let mut args: Vec<rusqlite::types::Value> = ch.iter().map(|&id| rusqlite::types::Value::Integer(i64::from(id))).collect();
+                args.push(rusqlite::types::Value::Text(first_pat.clone()));
+                let pat_idx = ch.len() + 1;
+                let tsql = format!(
+                    "SELECT task, prompt, reply FROM (\
+                        SELECT task, prompt, reply, ROW_NUMBER() OVER (PARTITION BY task ORDER BY id DESC) AS rn \
+                        FROM turns WHERE task IN ({}) AND (prompt LIKE ?{pat_idx} ESCAPE '\\' OR reply LIKE ?{pat_idx} ESCAPE '\\')\
+                     ) WHERE rn = 1",
+                    placeholders(ch.len()),
+                );
+                for (tid, tp, tr) in query_vec_dyn(&self.db, &tsql, params_from_iter(args), |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
+                    if let Some(m) = find_line(&tp).or_else(|| find_line(&tr)) {
+                        turn_hits.insert(tid, m);
+                    }
                 }
             }
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for ((id, title, state, updated, _, _), mut found) in rows.into_iter().zip(matches_by_idx) {
+            if found.is_none() { found = turn_hits.remove(&id); }
             out.push(json!({"id": id, "title": title, "state": state, "updated": updated, "match": cut(found.as_deref().unwrap_or_default(), 200)}));
         }
         Ok(out)
@@ -1844,7 +1853,7 @@ fn inner_asks(tx: &Connection, id: u32, attempt: u32, h: &Hooked, before: (&str,
     const KEY: &str = "asks.inner";
     let kept = fact_json::<Value>(tx, id, KEY)?.filter(|k| k["attempt"].as_u64() == Some(u64::from(attempt))).unwrap_or_default();
     let mut waiting = kept["waiting"].as_array().cloned().unwrap_or_default();
-    let (mut was, mut said, now, mut over) = (kept["was"].as_str().unwrap_or_default().to_owned(), kept["line"].as_str().unwrap_or_default().to_owned(), now_epoch(tx)?, false);
+    let (mut was, mut said, now, mut over) = (kept["was"].as_str().unwrap_or_default().to_owned(), kept["line"].as_str().unwrap_or_default().to_owned(), crate::util::time::now_i64(), false);
     if let (Some(who), Some(call)) = (h.who, &h.asks) {
         if before.0 != "asked" || waiting.is_empty() { (was, said) = (if before.0.is_empty() { "working" } else { before.0 }.to_owned(), before.1.to_owned()); }
         waiting.push(json!({"agent": who, "call": call, "at": now}));
@@ -1877,7 +1886,7 @@ fn take(tx: &Connection, id: u32, attempt: u32, h: &Hooked) -> Result<bool> {
         let mut agents = fact_json::<Value>(tx, id, "agents.open")?.filter(|s| s["attempt"].as_u64() == Some(u64::from(attempt))).unwrap_or_default();
         if left.no_agents && agents["open"].as_i64().unwrap_or(0) > 0 { agents["open"] = 0.into(); set_fact(tx, id, "agents.open", &agents.to_string())?; }
         let ids: Vec<&str> = agents["ids"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        let (cmds, now) = (background::holding(left, &ids), now_epoch(tx)?);
+        let (cmds, now) = (background::holding(left, &ids), crate::util::time::now_i64());
         let open = background::live(&agents, now);
         if !cmds.is_empty() || open > 0 {
             line = Some(background::words(cmds.len(), open));
@@ -1889,11 +1898,11 @@ fn take(tx: &Connection, id: u32, attempt: u32, h: &Hooked) -> Result<bool> {
     if let Some((was, said)) = &answered { (attention, line) = (Some(was.as_str()), Some(said.clone())); }
     let changed = attention.is_some_and(|a| a != before);
     if h.reopened && attention.is_none() && before.is_empty() { attention = Some("idle"); }
-    tx.execute("UPDATE tasks SET attention=coalesce(?1,attention),line=coalesce(?2,line),session=CASE WHEN coalesce(?3,'')='' THEN session ELSE ?3 END,updated=unixepoch(),began=coalesce(began,unixepoch()),turned=CASE WHEN ?5 THEN unixepoch() ELSE turned END WHERE id=?4", params![attention, line, h.session, id, changed])?;
+    tx.prepare_cached("UPDATE tasks SET attention=coalesce(?1,attention),line=coalesce(?2,line),session=CASE WHEN coalesce(?3,'')='' THEN session ELSE ?3 END,updated=unixepoch(),began=coalesce(began,unixepoch()),turned=CASE WHEN ?5 THEN unixepoch() ELSE turned END WHERE id=?4")?.execute(params![attention, line, h.session, id, changed])?;
     if changed { insert_event(tx, id, "attention", attention.unwrap_or_default())?; }
     match (&hold, h.turn) {
         (Some(kept), _) => { set_fact(tx, id, "background", &kept.to_string())?; insert_event(tx, id, "background", &format!("held: {}", line.as_deref().unwrap_or_default()))?; }
-        (None, Some(over)) => if tx.execute("DELETE FROM facts WHERE task=?1 AND key='background'", [id])? == 1 && before == "background" {
+        (None, Some(over)) => if tx.prepare_cached("DELETE FROM facts WHERE task=?1 AND key='background'")?.execute([id])? == 1 && before == "background" {
             let why = match (over, h.stop) { (true, true) => "its next Stop left nothing running", (true, false) => "its turn stopped on an error or was interrupted", (false, _) if h.prompt.is_some() => "a new turn began", _ => "the session went on working" };
             insert_event(tx, id, "background", &format!("ended: {why}"))?;
         },
@@ -1901,20 +1910,20 @@ fn take(tx: &Connection, id: u32, attempt: u32, h: &Hooked) -> Result<bool> {
     }
     let settled = match (changed, attention) { (true, Some("asked")) => Some("is asking a question and waits for an answer (Needs input)"), (true, Some("idle")) => Some("ended its turn and waits (Review)"), _ => None };
     if !h.note.is_empty() { insert_event(tx, id, "hook", &h.note)?; }
-    if let Some(p) = h.prompt.map(str::trim).filter(|p| !p.is_empty()) { tx.execute("INSERT INTO turns(task,attempt,prompt) VALUES (?1,?2,?3)", params![id, attempt, cut(p, TURN_TEXT)])?; }
+    if let Some(p) = h.prompt.map(str::trim).filter(|p| !p.is_empty()) { tx.prepare_cached("INSERT INTO turns(task,attempt,prompt) VALUES (?1,?2,?3)")?.execute(params![id, attempt, cut(p, TURN_TEXT)])?; }
     if let Some(r) = h.reply.map(str::trim).filter(|r| !r.is_empty()) {
         match query_opt(tx, "SELECT id FROM turns WHERE task=?1 AND attempt=?2 AND replied IS NULL ORDER BY id DESC LIMIT 1", params![id, attempt], |row| row.get::<_, i64>(0))? {
-            Some(turn) => tx.execute("UPDATE turns SET reply=?1,replied=unixepoch() WHERE id=?2", params![cut(r, TURN_TEXT), turn])?,
-            None => tx.execute("INSERT INTO turns(task,attempt,prompt,reply,replied) VALUES (?1,?2,'',?3,unixepoch())", params![id, attempt, cut(r, TURN_TEXT)])?,
+            Some(turn) => tx.prepare_cached("UPDATE turns SET reply=?1,replied=unixepoch() WHERE id=?2")?.execute(params![cut(r, TURN_TEXT), turn])?,
+            None => tx.prepare_cached("INSERT INTO turns(task,attempt,prompt,reply,replied) VALUES (?1,?2,'',?3,unixepoch())")?.execute(params![id, attempt, cut(r, TURN_TEXT)])?,
         };
     }
     if let Some(how) = settled { delegation::settled(tx, id, how)?; }
     if let Some(todos) = &h.todos { set_fact(tx, id, "todos", &todos.to_string())?; }
     if let Some(step) = &h.step { add_step(tx, id, step)?; }
     if let Some(title) = h.title.as_deref() {
-        let (cur, unnamed): (String, bool) = tx.query_row("SELECT title,EXISTS(SELECT 1 FROM facts f WHERE f.task=tasks.id AND f.key='untitled') FROM tasks WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (cur, unnamed): (String, bool) = tx.prepare_cached("SELECT title,EXISTS(SELECT 1 FROM facts f WHERE f.task=tasks.id AND f.key='untitled') FROM tasks WHERE id=?1")?.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         if unnamed && cur != title {
-            tx.execute("UPDATE tasks SET title=?1 WHERE id=?2", params![title, id])?;
+            tx.prepare_cached("UPDATE tasks SET title=?1 WHERE id=?2")?.execute(params![title, id])?;
             insert_event(tx, id, "title", title)?;
             add_step(tx, id, &Step { text: format!("Titled by Claude Code: {title}"), fold: None })?;
         }
@@ -1945,18 +1954,18 @@ fn take(tx: &Connection, id: u32, attempt: u32, h: &Hooked) -> Result<bool> {
         let paused = crate::fence::repeat_trips(seen["same"].as_u64().unwrap_or(0), crate::fence::repeat_threshold(pref.as_deref()));
         set_fact(tx, id, "activity", &seen.to_string())?;
         let flag = if paused || (cur_flag == "paused_repeating" && h.prompt.is_none()) { "paused_repeating" } else { "" };
-        if flag != cur_flag { tx.execute("UPDATE tasks SET flag=?1 WHERE id=?2", params![flag, id])?; }
+        if flag != cur_flag { tx.prepare_cached("UPDATE tasks SET flag=?1 WHERE id=?2")?.execute(params![flag, id])?; }
     }
     for (msg, billing, flag) in [(h.limit, false, "limited"), (h.billing, true, "billing")] {
         if let Some(text) = msg {
             let sql = if billing { "INSERT INTO facts(task,key,value) VALUES (?1,'limit',json_object('text',?2,'at',unixepoch(),'kind','billing')) ON CONFLICT(task,key) DO UPDATE SET value=excluded.value" }
             else { "INSERT INTO facts(task,key,value) VALUES (?1,'limit',json_object('text',?2,'at',unixepoch())) ON CONFLICT(task,key) DO UPDATE SET value=excluded.value" };
-            tx.execute(sql, params![id, text])?;
+            tx.prepare_cached(sql)?.execute(params![id, text])?;
             // Said once, however often its session repeats it.
-            if tx.execute("UPDATE tasks SET flag=?1 WHERE id=?2 AND flag<>?1", params![flag, id])? == 1 && !billing { insert_event(tx, id, "limit", text)?; }
+            if tx.prepare_cached("UPDATE tasks SET flag=?1 WHERE id=?2 AND flag<>?1")?.execute(params![flag, id])? == 1 && !billing { insert_event(tx, id, "limit", text)?; }
         }
     }
-    match h.turn { Some(true) => set_fact(tx, id, "turn.over", &attempt.to_string())?, Some(false) => { tx.execute("DELETE FROM facts WHERE task=?1 AND key='turn.over'", [id])?; } None => {} }
+    match h.turn { Some(true) => set_fact(tx, id, "turn.over", &attempt.to_string())?, Some(false) => { tx.prepare_cached("DELETE FROM facts WHERE task=?1 AND key='turn.over'")?.execute([id])?; } None => {} }
     let seen = if h.agents != 0 || h.inner { fact_json::<Value>(tx, id, "agents.open")?.filter(|s| s["attempt"].as_u64() == Some(u64::from(attempt))) } else { None };
     if h.agents != 0 || seen.is_some() {
         let seen = seen.unwrap_or_default();
@@ -1964,7 +1973,7 @@ fn take(tx: &Connection, id: u32, attempt: u32, h: &Hooked) -> Result<bool> {
         let (open, started, stopped) = ((num("open") + i64::from(h.agents.signum())).max(0), num("started") + i64::from(h.agents > 0), num("stopped") + i64::from(h.agents < 0));
         let mut ids = seen["ids"].as_array().cloned().unwrap_or_default();
         if let Some(a) = h.agent.as_deref().filter(|_| h.agents > 0) { if ids.len() < 50 && !ids.iter().any(|k| k.as_str() == Some(a)) { ids.push(a.into()); } }
-        let now = now_epoch(tx)?;
+        let now = crate::util::time::now_i64();
         set_fact(tx, id, "agents.open", &json!({"attempt": attempt, "open": open, "started": started, "stopped": stopped, "ids": ids, "heard": now}).to_string())?;
         if h.agents < 0 && (before == "background" || attention == Some("background")) { background::release(tx, Some(id), now, true)?; }
     }
@@ -1974,4 +1983,31 @@ fn take(tx: &Connection, id: u32, attempt: u32, h: &Hooked) -> Result<bool> {
         set_fact_json(tx, id, "delivery.count", &c)?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_for_tasks_returns_newest_per_task_oldest_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        Board::init(&root, 2).unwrap();
+        let mut db = Board::open(&root).unwrap();
+        let t1 = db.add(Some("One"), true, false, &Fields::default()).unwrap();
+        let t2 = db.add(Some("Two"), true, false, &Fields::default()).unwrap();
+        let t3 = db.add(Some("Three"), true, false, &Fields::default()).unwrap();
+        for i in 0..4 { db.record(t1, "note", &format!("a{i}")).unwrap(); }
+        db.record(t2, "note", "b0").unwrap();
+        let got = db.events_for_tasks(&[t1, t2, t3, t1], 2).unwrap();
+        assert_eq!(got.len(), 3);
+        let d1: Vec<_> = got[&t1].iter().map(|e| e.data.as_str()).collect();
+        assert_eq!(d1, vec!["a2", "a3"]);
+        let d2: Vec<_> = got[&t2].iter().map(|e| e.data.as_str()).collect();
+        assert_eq!(d2, vec!["Two", "b0"]);
+        assert_eq!(got[&t3].len(), 1);
+        assert!(db.events_for_tasks(&[], 5).unwrap().is_empty());
+        assert!(db.events_for_tasks(&[t1], 0).unwrap().is_empty());
+    }
 }

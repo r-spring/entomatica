@@ -166,18 +166,44 @@ pub fn discover_sessions(repo: &Path, config: &DiscoverConfig, board_sessions: &
     discover_sessions_with_liveness(repo, config, board_sessions, tombstones, is_process_alive)
 }
 
-pub fn discover_sessions_with_liveness<F: Fn(u32) -> bool>(
+pub fn discover_sessions_with_liveness<F: Fn(u32) -> bool + Sync>(
     repo: &Path, config: &DiscoverConfig, board_sessions: &HashSet<String>, tombstones: &Tombstones, is_alive: F,
 ) -> DiscoverReport {
     let matcher = RepoMatcher::new(repo);
+    let (mut r_claude, mut r_grok, mut r_agy, mut r_proc) = (
+        DiscoverReport::default(),
+        DiscoverReport::default(),
+        DiscoverReport::default(),
+        DiscoverReport::default(),
+    );
+    let (b_claude, b_grok, b_agy, b_proc) = std::thread::scope(|s| {
+        let h_claude = s.spawn(|| scan_claude(&matcher, config, &is_alive, &mut r_claude));
+        let h_grok = s.spawn(|| {
+            let mut grok_seen = HashSet::new();
+            scan_grok_active_sessions(&matcher, config, &is_alive, &mut grok_seen, &mut r_grok)
+        });
+        let h_agy = s.spawn(|| {
+            let mut agy_seen = HashSet::new();
+            scan_antigravity_stores(&matcher, config, &is_alive, &mut agy_seen, &mut r_agy)
+        });
+        let h_proc = s.spawn(|| {
+            let (mut proc_grok, mut proc_agy) = (HashSet::new(), HashSet::new());
+            scan_proc(&matcher, config, &mut proc_grok, &mut proc_agy, &mut r_proc)
+        });
+        (
+            h_claude.join().unwrap_or_default(),
+            h_grok.join().unwrap_or_default(),
+            h_agy.join().unwrap_or_default(),
+            h_proc.join().unwrap_or_default(),
+        )
+    });
+
     let (mut report, mut seen) = (DiscoverReport::default(), HashSet::<(FoundProvider, String)>::new());
-    let (mut grok_seen, mut agy_seen) = (HashSet::new(), HashSet::new());
-    for batch in [
-        scan_claude(&matcher, config, &is_alive, &mut report),
-        scan_grok_active_sessions(&matcher, config, &is_alive, &mut grok_seen, &mut report),
-        scan_antigravity_stores(&matcher, config, &is_alive, &mut agy_seen, &mut report),
-        scan_proc(&matcher, config, &mut grok_seen, &mut agy_seen, &mut report),
-    ] {
+    for sub in [r_claude, r_grok, r_agy, r_proc] {
+        report.truncated |= sub.truncated;
+        report.warnings.extend(sub.warnings);
+    }
+    for batch in [b_claude, b_grok, b_agy, b_proc] {
         for item in batch { if seen.insert((item.provider, item.session_id.clone())) { report.sessions.push(item); } }
     }
 
@@ -244,11 +270,17 @@ fn scan_claude<F: Fn(u32) -> bool>(repo: &RepoMatcher, cfg: &DiscoverConfig, is_
             }
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") { continue; }
+            let mut checked_pid = None;
             if let Some(file_pid) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok()) {
                 if file_pid == 0 || cfg.own_pids.contains(&file_pid) || !is_alive(file_pid) { continue; }
+                checked_pid = Some(file_pid);
             }
             let Some(v) = read_json(&path) else { continue };
-            let Some(pid) = live_pid(&v, &cfg.own_pids, is_alive) else { continue };
+            let Some(pid) = (match json_u64(&v, "pid").and_then(|n| u32::try_from(n).ok()) {
+                Some(p) if checked_pid == Some(p) => Some(p),
+                Some(p) if p > 0 && !cfg.own_pids.contains(&p) && is_alive(p) => Some(p),
+                _ => None,
+            }) else { continue };
             let Some(sid) = v.get("sessionId").and_then(Value::as_str).filter(|s| valid_session_id(s)) else { continue };
             let Some(cwd_str) = v.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
             let cwd = PathBuf::from(cwd_str);

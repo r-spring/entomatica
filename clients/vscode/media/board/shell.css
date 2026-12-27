@@ -4,7 +4,7 @@
  *   media/board/shell.css
  * Changed: centralized .cmp-pop sizing, paint containment on overlays, removed unused setup/edge rules.
  */
-body:has(> .vs) { overflow: hidden; }
+body.has-vs { overflow: hidden; }
 .theme-scroll { scrollbar-width: thin; scrollbar-color: var(--hair2) transparent; }
 .vs {
   position: fixed; inset: 0; overflow: hidden; background: var(--bg); color: var(--fg); font-family: var(--font-ui); line-height: 1.45;

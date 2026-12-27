@@ -8,7 +8,7 @@
 
 const crypto = require('crypto');
 const path = require('path');
-const { compareVersions, isUncPath, reason } = require('./host-util');
+const { compareVersions, isObj, isUncPath, reason } = require('./host-util');
 
 const EXTENSION = 'google.google-antigravity', VIEW_TYPE = 'entomatica.antigravityTab';
 const STORAGE_KEY = 'entomatica.antigravity.tabStorage', SERVICE = 'exa.language_server_pb.LanguageServerService';
@@ -31,7 +31,6 @@ const FOCUS_BOX = {
   rpcPath: '/gemini_coder.agent_ui_toolkit.iframe.AntigravityApi/SendCommand', payload: { commandId: 'focusInput' },
 };
 
-const isObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 const tryOr = (fn, fb) => { try { return fn(); } catch { return fb; } };
 const nums = (s, sep = '.') => (s ? s.split(sep).map(Number) : []);
 const lineIn = (h) => { const m = /^#?L?(\d+)/i.exec(h); return m ? Number(m[1]) : undefined; };

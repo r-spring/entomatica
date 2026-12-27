@@ -3,29 +3,30 @@
 // GNU GPL version 3 by its LICENSE file): media/board/workspaces/kit.js
 // Changed: delegates DOM/SVG/dialog helpers to core.js/ui.js (el, svgEl, dialogBox); drops dead archive shims.
 const Entomatica = (() => {
-  const themes = new Map(), stored = savedDrafts.boardUi?.edition?.workspaces || {};
-  const profiles = new Map(Object.entries(stored.profiles || {})), views = new Map(Object.entries(stored.views || {}));
-  const listsSeen = new Map(), order = ["needs-input", "review", "running", "queued", "done"];
+  const host = globalThis.Entomatica;
+  const { themes, profiles, views, listsSeen } = host._state;
+  const order = ["needs-input", "review", "running", "queued", "done"];
   const names = { all: "All tasks", ...Object.fromEntries(order.map((k) => [k, STATUS_INFO[k].word])) };
-  let active, inspected = stored.inspected || "";
+  let active;
+  const getInspected = () => host._state.inspected;
+  const setInspected = (v) => { host._state.inspected = v; };
 
   // What the shared look holds, and no more: one that was reset is back at its defaults.
-  const loadProfiles = (recs) => { profiles.clear(); for (const [id, r] of Object.entries(recs)) if (themes.has(id)) try { profiles.set(id, WorkspaceEditor.validate(themes.get(id), structuredClone(r))); } catch { /* ignore */ } };
+  const loadProfiles = (recs) => { profiles.clear(); for (const [id, r] of Object.entries(recs || {})) if (themes.has(id)) try { profiles.set(id, WorkspaceEditor.validate(themes.get(id), structuredClone(r))); } catch { /* ignore */ } };
   // A kept list is taken when this page has none, and again whenever another board changed it.
-  const seeList = (id, k, ids) => { const key = `${id}.${k}`, was = listsSeen.get(key), now = JSON.stringify(ids); listsSeen.set(key, now); return was !== undefined && was !== now; };
+  const seeList = host.seeList;
   const loadLists = (saved) => {
-    for (const [id, lists] of Object.entries(saved)) if (themes.has(id) && lists) {
+    for (const [id, lists] of Object.entries(saved || {})) if (themes.has(id) && lists) {
       const v = views.get(id) || {}; views.set(id, v);
       for (const [k, ids] of Object.entries(lists)) if (Array.isArray(ids) && ids.every((x) => typeof x === "string") && (seeList(id, k, ids) || !Object.hasOwn(v, k))) v[k] = [...new Set(ids)];
     }
   };
   const nameOf = (id) => (themes.has(id) ? profiles.get(id)?.name || themes.get(id).name : "");
-  const preferences = () => ({ profiles: Object.fromEntries(profiles), views: Object.fromEntries(views), inspected });
+  const preferences = () => ({ profiles: Object.fromEntries(profiles), views: Object.fromEntries(views), inspected: getInspected() });
 
   const svg = svgEl;
   const shape = (d) => svgEl("svg", { class: "ws-icon", viewBox: "0 0 24 24", "aria-hidden": "true" }, svgEl("path", { d }));
-  const logo = () => svgEl("svg", { class: "ws-emblem", viewBox: "0 0 36 36", "aria-hidden": "true" },
-    ["#55e0df", "#a887ff", "#ff856c", "#ffd36e"].map((fill, i) => svgEl("path", { d: "M16.5 16.5C6 16.5 2 13 2 2c10.4 0 14.5 4.3 14.5 14.5Z", fill, transform: `rotate(${i * 90} 18 18)` })));
+  const logo = host.logo;
   const box = (cls, ...kids) => el("div", { cls }, kids);
   const text = (cls, value, tag = "span") => el(tag, { cls, text: value ?? "" });
   const btn = (label, onclick, cls = "", glyph, key) => el("button", { type: "button", cls: `ws-btn ${cls}`, onclick, data: key ? { focusKey: key } : undefined }, glyph, label ? el("span", { text: label }) : null);
@@ -53,8 +54,8 @@ const Entomatica = (() => {
       facts && ev && columnOf(t) === "review" ? text("ws-fact", ev, "p") : null, actions(ui, t, { primary: !ans, more: true })), t);
   }
 
-  const capture = () => (active ? { id: active.def.id, inspected, filter: order.includes(active.view.filter) ? active.view.filter : "all" } : undefined);
-  const restore = (p) => { if (p && active?.def.id === p.id) { inspected = p.inspected; active.view.filter = p.filter; } };
+  const capture = () => (active ? { id: active.def.id, inspected: getInspected(), filter: order.includes(active.view.filter) ? active.view.filter : "all" } : undefined);
+  const restore = (p) => { if (p && active?.def.id === p.id) { setInspected(p.inspected); active.view.filter = p.filter; } };
   function updateProfile(id, p) {
     const def = themes.get(id), recipe = structuredClone(p ? WorkspaceEditor.validate(def, p) : WorkspaceEditor.base(def));
     profiles.set(id, recipe); saveLook({ workspaces: { ...(state.look?.workspaces || {}), [id]: recipe } });
@@ -63,7 +64,7 @@ const Entomatica = (() => {
   }
   function tools(ui) {
     const run = (fn) => () => { d.close(); fn(); };
-    const entries = [["Settings", "gear", () => openSettings()], ["Accounts", "goal", () => toggleAccounts(true)]];
+    const entries = [["Settings", "gear", () => ensureSettings()], ["Accounts", "goal", () => toggleAccounts(true)]];
     if (!isShown(ui.widgets.customize)) entries.unshift(["Customize", "layout", ui.customize]);
     if (!partOn("bar.theme")) entries.push(["Appearance", "layout", () => BoardTheme.openEditor()]);
     const d = dialogBox("ws-dialog ws-tools", "Workspace controls", [
@@ -81,16 +82,16 @@ const Entomatica = (() => {
       root, def, mode, profile, view, signal: controller.signal, controller,
       h: el, box, text, btn, tool, icon, shape, svg, region, item, title, tint, status, provider, names, logo,
       tools: () => tools(ui), filters: () => activeExtraFilterCount(), model: null, tasks: [], selected: null, rows: [], filter: "all",
-      get host() { return state; }, get board() { return boardUi; }, get inspected() { return inspected; }, get narrow() { return mode === "narrow"; },
+      get host() { return state; }, get board() { return boardUi; }, get inspected() { return getInspected(); }, get narrow() { return mode === "narrow"; },
       redraw: () => render(), save: saveBoardUi, announce, place: syncChildren, isLive: (t) => renderLiveSet.has(t.id),
       set(patch) { Object.assign(view, patch); saveBoardUi(); render(); }, remember(lists) { for (const [k, ids] of Object.entries(lists)) seeList(def.id, k, ids); saveBoardPref(`ws.${def.id}`, lists); },
-      select(t, focus = false) { if (!t) return; inspected = t.id; saveBoardUi(); render(); if (focus) firstShown(`[data-focus-key="tt:${cssEsc(t.id)}"]`)?.focus(); },
+      select(t, focus = false) { if (!t) return; setInspected(t.id); saveBoardUi(); render(); if (focus) firstShown(`[data-focus-key="tt:${cssEsc(t.id)}"]`)?.focus(); },
       scope(list, selected, choose = ui.select) { ui.sequence = list; ui.selected = selected; ui.choose = choose; },
       step(delta, list = ui.sequence) { if (list.length) ui.choose(list[(list.findIndex((t) => t.id === ui.selected?.id) + delta + list.length) % list.length], true); },
       filterBy(k) { ui.set({ filter: view.filter === k ? "all" : k }); }, clear: eaClear, open: (t) => eaPeek(t), session: (t) => openCard(t.id, { focus: true }), create: openComposer, close: closeCard,
       phase: columnOf, symbol: (t) => icon(STATUS_INFO[columnOf(t)].icon), agent: providerKey, providerName: providerLabel, modelName: agentModel,
       summary: summaryOf, age: ageSpan, time: clock, line: statusLine, question: eaQuestion, evidence: eaEvidence, answer: planFirstView, compact: summaryRow, full: memoCard, controls: cardActions,
-      actions: (t, o) => actions(ui, t, o), info: (t, o) => taskInfo(ui, t, o), brief, parent: (t) => renderTasksById.get(t.parentId), children: (t) => ui.rows.filter((c) => c.parentId === t.id),
+      actions: (t, o) => actions(ui, t, o), info: (t, o) => taskInfo(ui, t, o), brief, parent: (t) => renderTasksById.get(t.parentId), children: (t) => { const kids = renderKidsByParent.get(t.id); return !kids?.length ? [] : ui.rowSet ? kids.filter((c) => ui.rowSet.has(c.id)) : kids; },
       dialog: openDialog, customize: () => WorkspaceEditor.open(ui),
       paint(node, ...kids) { scrollDirty = true; node.replaceChildren(...kids.flat(Infinity).filter((x) => x != null && x !== false)); },
       scroll(node, top = 0) { queueMicrotask(() => { if (node.isConnected) node.scrollTop = node._scrollTop = top; }); },
@@ -129,13 +130,13 @@ const Entomatica = (() => {
 
   function draw(ui, model) {
     const { def: d, slots: s, profile: p, view } = ui;
-    ui.model = model; ui.rows = p.order.flatMap((k) => model.byKey[k].cards);
+    ui.model = model; ui.rows = p.order.flatMap((k) => model.byKey[k].cards); ui.rowSet = new Set(ui.rows.map((r) => r.id));
     ui.filter = order.includes(view.filter) ? view.filter : "all";
     ui.tasks = ui.rows.filter((t) => ui.filter === "all" || columnOf(t) === ui.filter);
     if (p.sort === "recent") ui.tasks.sort((a, b) => (parseTs(b.updatedAt) || sinceMs(b)) - (parseTs(a.updatedAt) || sinceMs(a)));
     if (p.sort === "title") ui.tasks.sort((a, b) => a.title.localeCompare(b.title));
     if (d.order) ui.tasks = d.order(ui, ui.tasks);
-    ui.scope(ui.tasks, ui.tasks.find((t) => t.id === inspected) || ui.tasks[0] || null);
+    ui.scope(ui.tasks, ui.tasks.find((t) => t.id === getInspected()) || ui.tasks[0] || null);
     const sig = JSON.stringify([model.counts, ui.filter, boardUi.query, activeExtraFilterCount()]);
     if (s.countSig !== sig) {
       s.countSig = sig;
@@ -173,10 +174,13 @@ const Entomatica = (() => {
     return true;
   }
   function register(def) {
-    if (!/^[a-z][a-z0-9-]*$/.test(def.id) || LOOK_NAMES.includes(def.id) || typeof def.render !== "function") throw Error("Invalid or duplicate workspace");
-    LOOK_NAMES.push(def.id); themes.set(def.id, def);
+    if (!/^[a-z][a-z0-9-]*$/.test(def.id) || typeof def.render !== "function") throw Error("Invalid or duplicate workspace");
+    if (!LOOK_NAMES.includes(def.id)) LOOK_NAMES.push(def.id);
+    if (themes.has(def.id)) throw Error("Invalid or duplicate workspace");
+    themes.set(def.id, def);
+    if (Object.hasOwn(host._state.rawProfiles, def.id)) try { profiles.set(def.id, WorkspaceEditor.validate(def, structuredClone(host._state.rawProfiles[def.id]))); } catch { /* ignore */ }
+    if (Object.hasOwn(host._state.rawLists, def.id)) loadLists({ [def.id]: host._state.rawLists[def.id] });
     registerLook(def.id, { workspace: def, mount: (root, mode) => (active = build(createUI(def, root, mode))), update: (model, _m, ui) => draw(ui, model), key, unmount, search: () => true, cardOverlay: () => true, toggleOpen: false });
   }
-  return { register, themes, preferences, nameOf, capture, restore, loadProfiles, loadLists, updateProfile, box, text, btn, tool, shape, svg, logo };
+  return Object.assign(host, { register, themes, preferences, nameOf, capture, restore, loadProfiles, loadLists, updateProfile, box, text, btn, tool, shape, svg, logo, _wsKitReady: true });
 })();
-window.Entomatica = Entomatica;

@@ -72,16 +72,7 @@ function walkDiff(rows, cb) {
   }
 }
 
-function commentRanges(rows) {
-  const ranges = []; let lastHunk = -1;
-  walkDiff(rows, (s) => {
-    if (s.sign === '\\') return false;
-    if (ranges.length && ranges[ranges.length - 1][1] === s.i - 1 && lastHunk === s.hunkRow) ranges[ranges.length - 1][1] = s.i;
-    else { ranges.push([s.i, s.i]); lastHunk = s.hunkRow; }
-    return false;
-  });
-  return ranges;
-}
+const commentRanges = (rows) => indexReviewRows(rows).ranges;
 
 function locate(rows, start, end) {
   const invalid = () => new Error('Select lines inside a single diff hunk.');

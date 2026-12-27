@@ -28,6 +28,9 @@ dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
 undocumented_unsafe_blocks = "deny"
+[features]
+standalone-hub = ["longhorizen-core/standalone-hub"]
+
 [dependencies]
 longhorizen-core = { version = "0.1.0", path = "../longhorizen-core" }
 rusqlite = { version = "0.37", features = ["bundled"] }

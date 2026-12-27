@@ -2,6 +2,7 @@
 
 const os = require('os');
 const path = require('path');
+const { guardTrustedCli } = require('./host-util');
 
 // The webview selects an action only. Providers, permissions, how long to keep, and where a summary
 // is saved come from native editor dialogs. Never turn a measurement message into argv.
@@ -38,15 +39,9 @@ function project(data) {
 
 async function manage(client, vscode, cliPath, action, webview) {
   if (!actions.has(action)) return;
-  const root = client.root(), cli = cliPath();
-  const current = () => root && cli && client.on() && client.root() === root && cliPath() === cli &&
-    !client.gone && vscode.workspace.isTrusted === true;
-  const report = (error) => webview.postMessage({ type: 'measureStatus', error });
-  if (!current()) return report('Open a trusted project with Entomatica enabled and the command installed.');
-  const config = vscode.workspace.getConfiguration('entomatica').inspect('path');
-  if (config?.workspaceValue !== undefined || config?.workspaceFolderValue !== undefined) {
-    return report('Remove the workspace override for entomatica.path before using measurement. Choose the command in user settings.');
-  }
+  const guard = guardTrustedCli(client, vscode, cliPath, webview, 'measureStatus', 'using measurement');
+  if (!guard) return;
+  const { root, cli, current, report } = guard;
   const read = async (what) => {
     if (!current()) return {};
     const { data, out } = await client.cliJson(['measure', what], { quiet: true, timeout: 15000 });

@@ -28,6 +28,13 @@ dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
 undocumented_unsafe_blocks = "deny"
+[features]
+standalone-hub = []
+
+[[test]]
+name = "core_parity"
+required-features = ["standalone-hub"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

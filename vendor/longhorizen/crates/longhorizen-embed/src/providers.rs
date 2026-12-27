@@ -1,7 +1,7 @@
 //! Four-provider usage log locators and bounded-tail readers for Claude, Codex, Antigravity, and Grok.
 
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use longhorizen_core::normalize::{normalize_model, valid_model};
@@ -72,11 +72,53 @@ pub fn locate_and_read_usage(
     read_provider_file(&prov, &found)
 }
 
+fn bytes_contains_any(haystack: &[u8], needles: &[&[u8]]) -> bool {
+    for (i, &b) in haystack.iter().enumerate() {
+        for &needle in needles {
+            if let Some(&first) = needle.first()
+                && b == first
+                && haystack.get(i..).is_some_and(|rest| rest.starts_with(needle))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Streams up to the last `max_bytes` of a UTF-8 JSONL file via `BufReader`, retaining only lines
+/// containing at least one byte substring in `needles`.
+fn read_filtered_tail_utf8(path: &Path, max_bytes: usize, needles: &[&[u8]]) -> Option<String> {
+    if max_bytes == 0 { return Some(String::new()); }
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let truncated = len > cap;
+    let start = if truncated { len.saturating_sub(cap) } else { 0 };
+    if start > 0 { file.seek(SeekFrom::Start(start)).ok()?; }
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(cap));
+    let mut line_buf = Vec::new();
+    if truncated {
+        let _ = reader.read_until(b'\n', &mut line_buf).ok()?;
+    }
+    let mut out = String::new();
+    loop {
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf).ok()?;
+        if n == 0 { break; }
+        if bytes_contains_any(&line_buf, needles) {
+            out.push_str(&String::from_utf8_lossy(&line_buf));
+            if !out.ends_with('\n') { out.push('\n'); }
+        }
+    }
+    Some(out)
+}
+
 fn read_provider_file(provider: &str, path: &Path) -> Option<ProviderUsage> {
     let parsed: ParsedUsage = match provider {
-        "claude" => parse_claude_jsonl(&read_tail_utf8(path, FULL_JSONL_MAX_BYTES)?),
-        "codex" => parse_codex_jsonl(&read_tail_utf8(path, DEFAULT_TAIL_MAX_BYTES)?),
-        "antigravity" => parse_antigravity_jsonl(&read_tail_utf8(path, FULL_JSONL_MAX_BYTES)?),
+        "claude" => parse_claude_jsonl(&read_filtered_tail_utf8(path, FULL_JSONL_MAX_BYTES, &[b"\"usage\""])?),
+        "codex" => parse_codex_jsonl(&read_filtered_tail_utf8(path, DEFAULT_TAIL_MAX_BYTES, &[b"token_count", b"\"turn_context\""])?),
+        "antigravity" => parse_antigravity_jsonl(&read_filtered_tail_utf8(path, FULL_JSONL_MAX_BYTES, &[b"\"input_tokens\"", b"\"output_tokens\""])?),
         "grok" => parse_grok_usage_json(&read_full_capped(path, GROK_USAGE_MAX_BYTES)?),
         _ => return None,
     };
@@ -173,5 +215,19 @@ mod tests {
         assert!(!is_safe_session_id("a\\b"));
         assert_eq!(encode_path_segment("C:\\work\\repo", false), "C--work-repo");
         assert_eq!(encode_path_segment("C:\\my work\\repo.rs", true), "C--my-work-repo-rs");
+    }
+
+    #[test]
+    fn filtered_tail_keeps_matching_lines_only() {
+        let tmp = std::env::temp_dir().join(format!("lh-prov-filter-{}.jsonl", std::process::id()));
+        let content = "{\"noise\":1}\n{\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n{\"other\":true}\n";
+        if fs::write(&tmp, content).is_ok() {
+            let filtered = read_filtered_tail_utf8(&tmp, 1024, &[b"\"usage\""]);
+            let _ = fs::remove_file(&tmp);
+            assert_eq!(
+                filtered.as_deref(),
+                Some("{\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n")
+            );
+        }
     }
 }

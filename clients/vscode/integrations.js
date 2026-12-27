@@ -5,7 +5,7 @@
 // strict input validation, `awake()` guard, safe JSON parsing, and modal confirm before `vault upload`.
 
 const path = require('path');
-const { isUncPath, reason } = require('./host-util');
+const { isObj, isUncPath, reason } = require('./host-util');
 
 const DEFAULT_TIMEOUT_MS = 30_000, VAULT_TIMEOUT_MS = 600_000, VAULT_CONFIRM_LABEL = 'Upload';
 const CTRL_RE = /[\x00-\x1F\x7F]/, PROMPT_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/;
@@ -16,7 +16,6 @@ const OBSIDIAN_ACTIONS = Object.freeze(['link', 'create', 'unlink']);
 const ASANA_CONTEXT_ACTIONS = Object.freeze(['link', 'unlink']);
 const ASANA_REFRESH_ACTIONS = Object.freeze(['workspaces', 'projects', 'tasks']);
 
-const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const reqObj = (v, l) => { if (!isObj(v)) throw new Error(`${l}: expected an arguments object.`); return v; };
 const optBool = (v, l) => { if (v === undefined) return false; if (typeof v !== 'boolean') throw new Error(`${l}: expected a boolean.`); return v; };
 

@@ -115,11 +115,10 @@ function writeJsonAtomic(p, val, indent = 2, opts = {}) {
   }
 }
 
-async function writeJsonAtomicAsync(p, val, indent = 2, opts = {}) {
+async function writeAtomicAsync(p, data, opts = {}) {
   const fsp = (opts && opts.fsPromises) || fs.promises;
   const mode = opts && opts.mode !== undefined ? opts.mode : 0o600;
   const dirOpts = opts && opts.dirMode !== undefined ? { recursive: true, mode: opts.dirMode } : { recursive: true };
-  const data = JSON.stringify(val, null, indent) + '\n';
   await fsp.mkdir(path.dirname(p), dirOpts);
   const maxRetries = opts && Number.isInteger(opts.retries) && opts.retries >= 0 ? opts.retries : (process.platform === 'win32' ? 5 : 2);
   const tmp = `${p}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
@@ -143,6 +142,13 @@ async function writeJsonAtomicAsync(p, val, indent = 2, opts = {}) {
   }
 }
 
+const writeJsonAtomicAsync = (p, val, indent = 2, opts = {}) => writeAtomicAsync(p, JSON.stringify(val, null, indent) + '\n', opts);
+
+const inside = (base, target, allowSelf = false) => {
+  const rel = path.relative(path.resolve(base), path.resolve(target));
+  return (allowSelf ? rel === '' : Boolean(rel)) || (Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel));
+};
+
 const reason = (err) => (err && typeof err.message === 'string' && err.message ? err.message : String(err));
 
 function clampInt(v, min, max, fallback) {
@@ -153,15 +159,20 @@ function clampInt(v, min, max, fallback) {
 
 // ---- Child process helpers ----------------------------------------------------------------------
 
-function pipeJsonLines(stream, onMsg, onErr, maxBuf = 4 * 1024 * 1024) {
+function pipeJsonLines(stream, onMsg, onErr, maxBuf = 4 * 1024 * 1024, opts = {}) {
   if (!stream || typeof stream.on !== 'function') return () => {};
   const decoder = new StringDecoder('utf8');
+  const rawMode = Boolean(opts && opts.raw);
   let buf = '';
   let stopped = false;
   let discarding = false;
   const dispatch = (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
+    if (rawMode) {
+      if (typeof onMsg === 'function') onMsg(trimmed);
+      return;
+    }
     let msg;
     try { msg = JSON.parse(trimmed); } catch (err) {
       if (typeof onErr === 'function') onErr(err, trimmed);
@@ -266,12 +277,18 @@ function readJsonc(text) {
   return JSON.parse(stripped);
 }
 
-function readSettingFromJsonc(filePath, key, fsImpl = fs) {
-  if (typeof filePath !== 'string' || !filePath || typeof key !== 'string') return undefined;
-  try {
-    const obj = readJsonc(fsImpl.readFileSync(filePath, 'utf8'));
-    return isObj(obj) ? obj[key] : undefined;
-  } catch { return undefined; }
+function guardTrustedCli(client, vscode, cliPath, webview, outType, verb) {
+  const root = client.root(), cli = cliPath();
+  const current = () => root && cli && client.on() && client.root() === root && cliPath() === cli &&
+    !client.gone && vscode.workspace.isTrusted === true;
+  const report = (error) => webview.postMessage({ type: outType, error });
+  if (!current()) { report('Open a trusted project with Entomatica enabled and the command installed.'); return null; }
+  const config = vscode.workspace.getConfiguration('entomatica').inspect('path');
+  if (config?.workspaceValue !== undefined || config?.workspaceFolderValue !== undefined) {
+    report(`Remove the workspace override for entomatica.path before ${verb}. Choose the command in user settings.`);
+    return null;
+  }
+  return { root, cli, current, report };
 }
 
 function relaySetting(vscode, section, key) {
@@ -374,10 +391,11 @@ function relayDisconnectPlan({
 }
 
 module.exports = {
+  isObj, isPosInt, inside,
   parseVersion, compareVersions, atLeast,
-  isFile, isUncPath, samePath, parseJson, readJson, writeJsonAtomic, writeJsonAtomicAsync, reason, clampInt,
-  pipeJsonLines, endChild, defaultRelayMaxAgeMs,
-  relayBeside, readJsonc, readSettingFromJsonc, relaySetting,
+  isFile, isUncPath, samePath, parseJson, readJson, writeAtomicAsync, writeJsonAtomic, writeJsonAtomicAsync, reason, clampInt,
+  pipeJsonLines, endChild, defaultRelayMaxAgeMs, guardTrustedCli,
+  relayBeside, readJsonc, relaySetting,
   readRelayAnnouncement, relayAnnounced, relayBefore, saveRelayBefore,
   relayConnectPlan, relayDisconnectPlan,
 };

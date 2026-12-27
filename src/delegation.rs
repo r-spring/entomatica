@@ -172,10 +172,41 @@ pub(super) fn note_deleted(db: &Connection, actor: u32, target: u32, title: &str
     note_on(db, actor, Some(actor), target, &format!("Deleted #{target} \"{title}\", which had never run"))
 }
 
-pub(super) fn admit(db: &Connection, parent_id: u32, opener: u32, permission: Option<&str>) -> Result<Option<(u32, String)>> {
-    let Some((holder_id, levels)) = holder(db, parent_id)? else { return Ok(None) };
+fn resolve_permission(
+    db: &Connection, opener: u32, parent_id: Option<u32>, permission: Option<&str>, delegated: bool,
+) -> Result<String> {
     let own: String = db.query_row("SELECT permission FROM tasks WHERE id=?1", [opener], |r| r.get(0))
         .optional()?.with_context(|| format!("Task #{opener}, whose session asks, is not on this board. Nothing was added"))?;
+    let theirs: Option<String> = match parent_id {
+        Some(p) => db.query_row("SELECT permission FROM tasks WHERE id=?1", [p], |r| r.get(0)).optional()?,
+        None => None,
+    };
+    let perm = match permission.map(str::trim) {
+        Some(a) if delegated && theirs.as_deref().is_some_and(|t| widens(a, t)) => bail!(
+            "A task opened under delegation starts with a permission no wider than its parent's, and #{} has {}. Nothing was added",
+            parent_id.unwrap_or(0), said(theirs.as_deref().unwrap_or_default())
+        ),
+        Some(a) if widens(a, &own) => bail!(
+            "{}{}. Nothing was added",
+            if delegated {
+                format!("A task opened under delegation starts with a permission no wider than that of the task whose session opens it, and #{opener} has ")
+            } else {
+                "Only the user can give a task a wider permission than this session's own task has, which is ".to_owned()
+            },
+            said(&own)
+        ),
+        Some(a) if theirs.as_deref().is_some_and(|t| widens(a, t)) => bail!(
+            "A task opened from a session starts with a permission no wider than its parent's, and #{} has {}. Nothing was added",
+            parent_id.unwrap_or(0), said(theirs.as_deref().unwrap_or_default())
+        ),
+        Some(a) => a.to_owned(),
+        None => match theirs { Some(t) => inherited(own, t), None => own },
+    };
+    Ok(perm)
+}
+
+pub(super) fn admit(db: &Connection, parent_id: u32, opener: u32, permission: Option<&str>) -> Result<Option<(u32, String)>> {
+    let Some((holder_id, levels)) = holder(db, parent_id)? else { return Ok(None) };
     let g = grant(db, holder_id)?.context("The grant changed")?;
     let depth = levels + 1;
     ensure!(depth <= g.depth, "#{holder_id}'s delegation lets tasks be opened at most {} level{} below it (depth limit {}), and this one would be {depth} levels below. Nothing was added",
@@ -185,42 +216,14 @@ pub(super) fn admit(db: &Connection, parent_id: u32, opener: u32, permission: Op
         g.open, if g.open == 1 { "" } else { "s" }, g.open);
     ensure!(g.opened < g.total, "#{holder_id}'s delegation lets {} task{} be opened under it in all (total limit {}), and {} have been. Nothing was added",
         g.total, if g.total == 1 { "" } else { "s" }, g.total, g.opened);
-    let theirs: String = db.query_row("SELECT permission FROM tasks WHERE id=?1", [parent_id], |r| r.get(0))?;
-    let perm = match permission.map(str::trim) {
-        Some(a) if widens(a, &theirs) => bail!("A task opened under delegation starts with a permission no wider than its parent's, and #{parent_id} has {}. Nothing was added", said(&theirs)),
-        Some(a) if widens(a, &own) => bail!("A task opened under delegation starts with a permission no wider than that of the task whose session opens it, and #{opener} has {}. Nothing was added", said(&own)),
-        Some(a) => a.to_owned(),
-        None => inherited(own, theirs),
-    };
+    let perm = resolve_permission(db, opener, Some(parent_id), permission, true)?;
     Ok(Some((holder_id, perm)))
 }
 
 /// Enforces non-widening permission inheritance whenever a task is added from a session (`opener`),
 /// even if the target parent has no active delegation grant (prevents narrowing escape).
 pub(super) fn check_permission_ceiling(db: &Connection, opener: u32, parent_id: Option<u32>, permission: Option<&str>) -> Result<String> {
-    let own: String = db.query_row("SELECT permission FROM tasks WHERE id=?1", [opener], |r| r.get(0))
-        .optional()?.with_context(|| format!("Task #{opener}, whose session asks, is not on this board. Nothing was added"))?;
-    let theirs: Option<String> = match parent_id {
-        Some(p) => db.query_row("SELECT permission FROM tasks WHERE id=?1", [p], |r| r.get(0)).optional()?,
-        None => None,
-    };
-    let perm = match permission.map(str::trim) {
-        Some(a) if widens(a, &own) => bail!(
-            "Only the user can give a task a wider permission than this session's own task has, which is {}. Nothing was added",
-            said(&own)
-        ),
-        Some(a) if theirs.as_deref().is_some_and(|t| widens(a, t)) => bail!(
-            "A task opened from a session starts with a permission no wider than its parent's, and #{} has {}. Nothing was added",
-            parent_id.unwrap_or(0),
-            said(theirs.as_deref().unwrap_or_default())
-        ),
-        Some(a) => a.to_owned(),
-        None => match theirs {
-            Some(t) => inherited(own, t),
-            None => own,
-        },
-    };
-    Ok(perm)
+    resolve_permission(db, opener, parent_id, permission, false)
 }
 
 pub(super) fn may_run_tx(db: &Connection, caller: u32) -> Result<()> {

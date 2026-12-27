@@ -7,7 +7,7 @@
 use crate::board::{Board, Run, Task};
 use crate::limits;
 use crate::usage::{self, Reading, Window};
-use crate::util::{fsx::{atomic_write, read_capped, read_tail_bytes, read_tail_lines}, path::is_symlink_or_reparse, text::clip_chars, time::format_utc_day};
+use crate::util::{fsx::{atomic_write, read_capped, read_tail_bytes, read_tail_lines}, path::is_symlink_or_reparse, text::clip_chars, time::{format_local, local_day_bounds, parse_local_secs}};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -85,23 +85,14 @@ pub fn read(provider: &str, dir: &str) -> Arc<Vec<Line>> {
     lines
 }
 
-// ---- Local clock (shared lazy in-memory SQLite) + sorted binary-searched day boundaries
-
-static CLOCK: Mutex<Option<rusqlite::Connection>> = Mutex::new(None);
-
-fn with_clock<T>(f: impl FnOnce(&rusqlite::Connection) -> Option<T>) -> Option<T> {
-    let mut g = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if g.is_none() { *g = rusqlite::Connection::open_in_memory().ok(); }
-    f(g.as_ref()?)
-}
+// ---- Native local clock + sorted binary-searched day boundaries
 
 pub fn local(at: u64, format: &str) -> String {
     let Ok(ts) = i64::try_from(at) else { return String::new() };
-    with_clock(|c| c.query_row("SELECT strftime(?2,?1,'unixepoch','localtime')", rusqlite::params![ts, format], |r| r.get::<_, Option<String>>(0)).ok().flatten()).unwrap_or_default()
+    format_local(ts, format)
 }
 pub fn from_local(written: &str) -> Option<u64> {
-    with_clock(|c| c.query_row("SELECT CAST(strftime('%s',?1,'utc') AS INTEGER)", [written], |r| r.get::<_, Option<i64>>(0)).ok().flatten())
-        .and_then(|at| u64::try_from(at).ok())
+    parse_local_secs(written).and_then(|at| u64::try_from(at).ok())
 }
 pub fn day(at: u64) -> String { local(at, "%Y-%m-%d") }
 pub fn when(at: u64, now: u64) -> String { if day(at) == day(now) { local(at, "%H:%M") } else { local(at, "%Y-%m-%d %H:%M") } }
@@ -116,10 +107,7 @@ impl DayCache {
             let (s, e, ref d) = self.0[pos - 1];
             if t >= s && t < e { return (s, e, d.clone()); }
         }
-        let hit = with_clock(|c| c.query_row(
-            "SELECT d, CAST(strftime('%s',d,'utc') AS INTEGER), CAST(strftime('%s',d,'+1 day','utc') AS INTEGER) FROM (SELECT date(?1,'unixepoch','localtime') AS d)",
-            [t], |r| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(0)?)),
-        ).ok()).unwrap_or_else(|| { let s = t.div_euclid(86_400) * 86_400; (s, s + 86_400, format_utc_day(t)) });
+        let hit = local_day_bounds(t);
         let ins = self.0.partition_point(|&(s, _, _)| s < hit.0);
         if self.0.get(ins).is_none_or(|&(s, _, _)| s != hit.0) {
             self.0.insert(ins, hit.clone());
@@ -286,10 +274,16 @@ fn concurrent_flags(runs: &[Run], now: u64) -> Vec<bool> {
 }
 
 pub fn daily(board: &Board, tasks: &[Task], days: u32, now: u64) -> Result<Value> {
-    let runs = board.runs()?;
-    let (concurrent, titles) = (concurrent_flags(&runs, now), tasks.iter().map(|t| (t.id, t.title.as_str())).collect::<HashMap<_, _>>());
+    let titles: HashMap<u32, &str> = tasks.iter().map(|t| (t.id, t.title.as_str())).collect();
+    daily_with_titles(board, &titles, days, now)
+}
+
+pub fn daily_with_titles(board: &Board, titles: &HashMap<u32, &str>, days: u32, now: u64) -> Result<Value> {
     let mut cache = DayCache::default();
     let (from_start, _, from) = cache.bounds(now.saturating_sub(u64::from(days.max(1) - 1) * 86_400));
+    let runs = board.runs_since(from_start)?;
+    let concurrent = concurrent_flags(&runs, now);
+    let sign_in_list = usage::sign_ins();
     let mut by_day: BTreeMap<String, Vec<(&Run, bool, bool)>> = BTreeMap::new();
     for (idx, run) in runs.iter().enumerate() {
         let Some(ended) = run.ended.filter(|&e| e as i64 >= from_start) else { continue };
@@ -320,7 +314,7 @@ pub fn daily(board: &Board, tasks: &[Task], days: u32, now: u64) -> Result<Value
                 json!({ "id": id, "title": title.unwrap_or_default(), "deleted": title.is_none(), "windows": m.windows, "runs": m.runs, "unknown": m.unknown, "concurrent": conc, "crossed_midnight": cross })
             }).collect();
             json!({
-                "provider": provider, "dir": dir, "called": usage::called_at(provider, dir),
+                "provider": provider, "dir": dir, "called": usage::called_at_in(&sign_in_list, provider, dir),
                 "windows": whole.windows, "runs": whole.runs, "unknown": whole.unknown,
                 "concurrent": list.iter().any(|s| s.1), "crossed_midnight": list.iter().any(|s| s.2), "tasks": task_rows,
             })

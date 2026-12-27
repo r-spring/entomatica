@@ -286,7 +286,7 @@ function fakeBoard(root, options = {}) {
   };
   const follow = () => {
     const child = fakeChild((request) => {
-      if (request.type === 'refresh') child.say(snapshot());
+      if (request.type === 'refresh' || request.type === 'wake') child.say(snapshot());
     });
     child.on('close', () => feeds.splice(feeds.indexOf(child), 1));
     feeds.push(child);
@@ -1689,8 +1689,15 @@ test('the board is pushed to the page, and the look and the pins go back through
   const page = s.page();
   await page.tell({ type: 'ready' });
 
-  // The page is every file the manifest lists, with no inline script or style allowed.
-  for (const name of [...manifest.styles, ...manifest.scripts]) assert.ok(page.webview.html.includes(path.join(...name.split('/'))), name);
+  // The page loads core files eagerly and exposes every remaining manifest file in #board-lazy, with no inline script or style allowed.
+  const eagerStyles = manifest.coreStyles || manifest.styles;
+  const eagerScripts = manifest.coreScripts || manifest.scripts;
+  for (const name of [...eagerStyles, ...eagerScripts]) assert.ok(page.webview.html.includes(path.join(...name.split('/'))), name);
+  const lazyMatch = page.webview.html.match(/<script type="application\/json" id="board-lazy" nonce="[^"]+">([\s\S]*?)<\/script>/);
+  assert.ok(lazyMatch, 'missing #board-lazy manifest');
+  const lazyGroups = JSON.parse(lazyMatch[1].replace(/\\u003c/g, '<'));
+  const lazySet = new Set(Object.values(lazyGroups).flatMap((g) => [...(g.styles || []), ...(g.scripts || [])]));
+  for (const name of [...manifest.styles, ...manifest.scripts]) assert.ok(eagerStyles.includes(name) || eagerScripts.includes(name) || lazySet.has(name), `missing from eager+lazy: ${name}`);
   assert.match(page.webview.html, /default-src 'none'; style-src test: 'nonce-[^']+'; script-src 'nonce-[^']+';/);
 
   // A page that opens is told everything at once, and nothing was ever read by asking for a list.

@@ -3,9 +3,9 @@
 // once per profile where Dictate is unconfigured; downloads on click; saves only after check(). GPLv3.
 const path = require('path');
 const { isUncPath, reason } = require('./host-util');
-const installer = require('./speech-install.js');
 const speech = require('./speech.js');
-const { hasWhisperHeader, hasParakeetHeader } = require('./speech-wizard.js');
+const getInstaller = () => require('./speech-install.js');
+const getSpeechWizard = () => require('./speech-wizard.js');
 
 const ANSWERED = 'speechSetupAnswered';
 const text = (v) => (typeof v === 'string' && v.length <= 4000 ? v.trim() : '');
@@ -19,7 +19,9 @@ const folderProblem = (f) => (!f ? 'Choose a folder.' : isUncPath(f) ? 'The fold
 const cleanOwn = (g) => ({ program: text(g.program), model: text(g.model), args: text(g.args) });
 
 function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
-  const { install, readSystem, check } = { install: installer.install, readSystem: installer.readSystem, check: speech.check, ...parts };
+  const install = (...a) => (parts.install || getInstaller().install)(...a);
+  const readSystem = (...a) => (parts.readSystem || getInstaller().readSystem)(...a);
+  const check = parts.check || speech.check;
   const memo = client.context.globalState, problem = () => speech.setupProblem(client.speechOptions());
   let view = { stage: 'choose', error: '', folder: '' }, system, offered = false, running, told = 0, looks = 0;
 
@@ -30,7 +32,7 @@ function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
 
   // Only the newest look is shown, and none that an install or a check has overtaken.
   async function look(folder) {
-    const turn = ++looks;
+    const turn = ++looks, installer = getInstaller();
     await ensureSystem();
     const at = folder || view.folder || (await installer.knownFolder());
     const [have, free, entomatical] = await Promise.all([installer.installedIn(at), installer.freeSpace(at), client.hasEntomaticalSpeech()]);
@@ -67,7 +69,7 @@ function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
     const wrong = folderProblem(folder);
     if (wrong) return show({ error: wrong });
     return work(async (signal) => {
-      const sys = await ensureSystem(), setup = installer.setupsFor(sys, client.speechOptions().language).find((s) => s.id === id);
+      const sys = await ensureSystem(), setup = getInstaller().setupsFor(sys, client.speechOptions().language).find((s) => s.id === id);
       if (!setup) throw new Error('This computer cannot run that choice');
       show({ stage: 'installing', error: '', folder, progress: { what: 'Starting', got: 0, total: 0 } });
       await finish(await install(setup, { folder, signal, onProgress, system: sys }), signal);
@@ -95,12 +97,12 @@ function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
     return (await warn.call(vscode.window, 'Run this dictation program?', { modal: true, detail }, yes)) === yes;
   }
 
-  function useOwn(given, folder) {
+  async function useOwn(given, folder) {
     const own = cleanOwn(given); show({ own, error: '' });
     if (isUncPath(own.program) || isUncPath(own.model)) {
       return show({ error: 'Network (UNC) paths cannot be used for Dictate programs or models.' });
     }
-    const provider = own.model && hasParakeetHeader(own.model) ? 'parakeet' : own.model && hasWhisperHeader(own.model) ? 'local' : '';
+    const provider = own.model ? await getSpeechWizard().detectModelProviderAsync(own.model) : '';
     if (!own.program && !provider) return show({ error: own.model ? 'That is not a Whisper or Parakeet model file (ggml-*.bin), so name the program that runs it too.' : 'Choose a model file, a program, or both.' });
     return work(async (signal) => {
       if (own.program && provider && /^(whisper|parakeet)-cli(\.exe)?$/i.test(path.basename(own.program))) {
@@ -119,7 +121,7 @@ function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
       }
       const wrong = folderProblem(folder);
       if (wrong) throw new Error(wrong);
-      const sys = await ensureSystem(), best = installer.setupsFor(sys, client.speechOptions().language)[0];
+      const sys = await ensureSystem(), best = getInstaller().setupsFor(sys, client.speechOptions().language)[0];
       if (!best) throw new Error('There is no official program to download for this computer, so name the program that runs it too');
       show({ stage: 'installing', folder, progress: { what: 'Starting', got: 0, total: 0 } });
       return finish(await install({ program: best.program }, { folder, signal, onProgress, system: sys, ownModel: { path: own.model, provider } }), signal);
@@ -134,7 +136,7 @@ function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
     });
     const file = picked?.[0]?.fsPath;
     if (!file) return undefined;
-    return isFolder ? look(installer.folderIn(file)) : show({ own: { ...view.own, [what]: file } });
+    return isFolder ? look(getInstaller().folderIn(file)) : show({ own: { ...view.own, [what]: file } });
   }
 
   const actions = {

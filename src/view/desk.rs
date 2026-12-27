@@ -140,10 +140,12 @@ fn inspector(db: &Board, t: &Task, desk: &Desk) -> Result<Vec<Line<'static>>> {
         lines.extend(body.lines().map(|s| Line::from(clean(s))));
     };
     if !t.prompt.is_empty() { push_sec("PROMPT", &t.prompt); }
-    let more = db.detail(t.id, false)?;
-    for turn in more["turns"].as_array().into_iter().flatten().rev() {
-        for (k, title) in [("reply", "ANSWER · PREVIEW"), ("prompt", "REQUEST · PREVIEW")] {
-            if let Some(txt) = turn[k].as_str().filter(|s| !s.is_empty() && *s != t.prompt) { push_sec(title, txt); }
+    for turn in db.turns(t.id, 20)?.iter().rev() {
+        for (txt, title) in [(&turn.reply, "ANSWER · PREVIEW"), (&turn.prompt, "REQUEST · PREVIEW")] {
+            if !txt.is_empty() && txt != &t.prompt {
+                let preview = crate::util::text::truncate_chars(txt, 600, "…");
+                push_sec(title, &preview);
+            }
         }
     }
     lines.extend([Line::default(), head("RECENT ACTIVITY")]);

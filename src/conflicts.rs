@@ -156,6 +156,7 @@ fn snapshot_dirty_commit_in(
     scratch: &RadarScratch,
     wt: &Path,
     parent_oid: &str,
+    parent_tree: &str,
 ) -> Option<String> {
     let seq = SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
     let index = plain(&scratch.dir).join(format!("index-{seq}"));
@@ -191,7 +192,13 @@ fn snapshot_dirty_commit_in(
     if tree_oid.is_empty() {
         return None;
     }
-    if ask_ro(project, &["rev-parse", "--verify", &format!("{parent_oid}^{{tree}}")]).as_deref() == Some(tree_oid.as_str()) {
+    let same_tree = if !parent_tree.is_empty() {
+        parent_tree == tree_oid
+    } else {
+        ask_ro(project, &["rev-parse", "--verify", &format!("{parent_oid}^{{tree}}")]).as_deref()
+            == Some(tree_oid.as_str())
+    };
+    if same_tree {
         return Some(parent_oid.to_owned());
     }
     let commit_out = git_readonly_scratch(project, Some(scratch))
@@ -205,20 +212,26 @@ fn snapshot_dirty_commit_in(
     (!oid.is_empty()).then_some(oid)
 }
 
-fn entomatica_branch_oids(project: &Path) -> HashMap<String, String> {
+fn entomatica_branch_oids(project: &Path) -> HashMap<String, (String, String)> {
     let Some(raw) = ask_ro(
         project,
-        &["for-each-ref", "--format=%(refname)%09%(objectname)", "refs/heads/entomatica"],
+        &[
+            "for-each-ref",
+            "--format=%(refname)%09%(objectname)%09%(tree)",
+            "refs/heads/entomatica",
+        ],
     ) else {
         return HashMap::new();
     };
     let mut map = HashMap::new();
     for line in raw.lines() {
-        let Some((refname, oid)) = line.split_once('\t') else { continue };
+        let mut fields = line.splitn(3, '\t');
+        let (Some(refname), Some(oid)) = (fields.next(), fields.next()) else { continue };
+        let tree = fields.next().unwrap_or("").trim();
         let Some(short) = refname.strip_prefix("refs/heads/") else { continue };
         let oid = oid.trim();
         if !oid.is_empty() {
-            map.insert(short.to_owned(), oid.to_owned());
+            map.insert(short.to_owned(), (oid.to_owned(), tree.to_owned()));
         }
     }
     map
@@ -376,6 +389,85 @@ fn simulate_merge_in(project: &Path, scratch: Option<&RadarScratch>, rev_a: &str
     })
 }
 
+fn parse_merge_tree_stdin_z(stdout: &[u8], expected: usize) -> Option<Vec<MergeSim>> {
+    let fields: Vec<&[u8]> = stdout.split(|b| *b == 0).collect();
+    let mut pos = 0usize;
+    let mut results = Vec::with_capacity(expected);
+    while results.len() < expected {
+        let status = fields.get(pos)?;
+        pos += 1;
+        let _tree_oid = fields.get(pos)?;
+        pos += 1;
+        let mut files = Vec::new();
+        loop {
+            let raw = fields.get(pos)?;
+            pos += 1;
+            if raw.is_empty() {
+                break;
+            }
+            let path = String::from_utf8_lossy(raw).into_owned();
+            if !files.contains(&path) {
+                files.push(path);
+            }
+        }
+        match *status {
+            b"1" => results.push(MergeSim::Clean),
+            b"0" if !files.is_empty() => results.push(MergeSim::Conflicts(files)),
+            _ => return None,
+        }
+    }
+    // Ensure there are no unexpected trailing non-empty records.
+    if fields[pos..].iter().any(|f| !f.is_empty()) {
+        return None;
+    }
+    Some(results)
+}
+
+/// Simulate many merges in one `git merge-tree --stdin --write-tree --name-only --no-messages -z`
+/// process. Falls back to per-pair `simulate_merge_in` if git rejects `--stdin`, exits non-zero,
+/// or emits an unexpected record stream.
+fn simulate_merges_batch_in(
+    project: &Path,
+    scratch: Option<&RadarScratch>,
+    pairs: &[(&str, &str)],
+) -> Vec<MergeSim> {
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    if pairs.len() == 1 {
+        return vec![simulate_merge_in(project, scratch, pairs[0].0, pairs[0].1)];
+    }
+    let mut payload = String::with_capacity(pairs.len() * 84);
+    for &(a, b) in pairs {
+        payload.push_str(a);
+        payload.push(' ');
+        payload.push_str(b);
+        payload.push('\n');
+    }
+    let mut cmd = git_readonly_scratch(project, scratch);
+    cmd.args([
+        "merge-tree",
+        "--stdin",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        "-z",
+    ]);
+    if let Ok(run) = crate::util::proc::run_with_timeout(
+        &mut cmd,
+        Some(payload.as_bytes()),
+        Duration::from_secs(60),
+        16 << 20,
+    ) {
+        if !run.timed_out && run.success() {
+            if let Some(parsed) = parse_merge_tree_stdin_z(&run.stdout, pairs.len()) {
+                return parsed;
+            }
+        }
+    }
+    parallel_map(pairs, RADAR_THREADS, |&(a, b)| simulate_merge_in(project, scratch, a, b))
+}
+
 pub(crate) fn simulate_merge(project: &Path, rev_a: &str, rev_b: &str) -> MergeSim {
     let scratch = common_git_dir(project).and_then(|c| RadarScratch::new(&c));
     simulate_merge_in(project, scratch.as_ref(), rev_a, rev_b)
@@ -397,6 +489,7 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
         reviewable: bool,
         branch: String,
         parent_oid: String,
+        parent_tree: String,
     }
 
     struct Candidate {
@@ -420,7 +513,7 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
         .filter(|t| t.isolated && t.state != "done")
         .filter_map(|task| {
             let branch = format!("entomatica/{}", task.id);
-            let parent_oid = branch_oids.get(&branch)?.clone();
+            let (parent_oid, parent_tree) = branch_oids.get(&branch)?.clone();
             let reviewable = task.state == "review"
                 || (task.state == "running" && task.attention == "idle");
             Some(PrepJob {
@@ -429,6 +522,7 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
                 reviewable,
                 branch,
                 parent_oid,
+                parent_tree,
             })
         })
         .collect();
@@ -459,29 +553,12 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
             common
                 .as_deref()
                 .zip(scratch.as_ref())
-                .and_then(|(c, sc)| snapshot_dirty_commit_in(&project, c, sc, &wt, &job.parent_oid))
+                .and_then(|(c, sc)| {
+                    snapshot_dirty_commit_in(&project, c, sc, &wt, &job.parent_oid, &job.parent_tree)
+                })
                 .unwrap_or_else(|| format!("refs/heads/{}", job.branch))
         } else {
             job.parent_oid.clone()
-        };
-
-        let (conflicts_with_main, unavailable, base_oid, changed) = if ahead == 0 && !dirty {
-            (Vec::new(), None, None, None)
-        } else {
-            let (conflicts, unavail) = match simulate_merge_in(&project, scratch.as_ref(), &onto_oid, &sim_ref) {
-                MergeSim::Conflicts(files) => (files, None),
-                MergeSim::Clean => (Vec::new(), None),
-                MergeSim::Unavailable(why) => (Vec::new(), Some(why)),
-            };
-            let base = if behind == 0 {
-                Some(onto_oid.clone())
-            } else {
-                ask_ro(&project, &["merge-base", &onto_oid, &job.parent_oid])
-            };
-            let ch = base
-                .as_deref()
-                .and_then(|b| changed_paths_between(&project, scratch.as_ref(), b, &sim_ref));
-            (conflicts, unavail, base, ch)
         };
 
         Candidate {
@@ -492,15 +569,42 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
             ahead,
             behind,
             sim_ref,
-            base_oid,
-            changed,
-            conflicts_with_main,
+            base_oid: None,
+            changed: None,
+            conflicts_with_main: Vec::new(),
             conflicts_with: Vec::new(),
-            unavailable,
+            unavailable: None,
         }
     });
 
-    // Pairwise simulation across open tasks that actually have changes against `onto`.
+    let active_indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| it.ahead > 0 || it.dirty)
+        .map(|(idx, _)| idx)
+        .collect();
+
+    // Skip `merge-base` + `diff` when <= 1 candidate has changes.
+    if active_indices.len() > 1 {
+        let base_and_changed = parallel_map(&active_indices, RADAR_THREADS, |&idx| {
+            let it = &items[idx];
+            let base = if it.behind == 0 {
+                Some(onto_oid.clone())
+            } else {
+                ask_ro(&project, &["merge-base", &onto_oid, &jobs[idx].parent_oid])
+            };
+            let ch = base
+                .as_deref()
+                .and_then(|b| changed_paths_between(&project, scratch.as_ref(), b, &it.sim_ref));
+            (base, ch)
+        });
+        for (idx, (base, ch)) in active_indices.iter().copied().zip(base_and_changed) {
+            items[idx].base_oid = base;
+            items[idx].changed = ch;
+        }
+    }
+
+    // Batch main + pairwise merge-tree checks via `--stdin` (with automatic per-pair fallback).
     let truncated = items.len() > MAX_PAIRWISE_TASKS;
     let mut warnings = Vec::new();
     if truncated {
@@ -508,11 +612,6 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
             "Pairwise conflict checks capped at {MAX_PAIRWISE_TASKS} of {} open tasks; remaining tasks were not checked pairwise.",
             items.len()
         ));
-    }
-    for it in &items {
-        if let Some(why) = &it.unavailable {
-            warnings.push(format!("Task #{} merge check unavailable: {why}", it.id));
-        }
     }
     let limit = items.len().min(MAX_PAIRWISE_TASKS);
     let distinct_bases: HashSet<&str> = items[..limit]
@@ -534,53 +633,98 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
         HashMap::new()
     };
 
-    let mut pairs_to_sim = Vec::new();
-    for i in 0..limit {
-        if items[i].ahead == 0 && !items[i].dirty {
-            continue;
+    let apply_main = |items: &mut [Candidate], indices: &[usize], sims: Vec<MergeSim>| {
+        for (&idx, sim) in indices.iter().zip(sims) {
+            match sim {
+                MergeSim::Conflicts(files) => items[idx].conflicts_with_main = files,
+                MergeSim::Clean => {}
+                MergeSim::Unavailable(why) => items[idx].unavailable = Some(why),
+            }
         }
-        for j in (i + 1)..limit {
-            if items[j].ahead == 0 && !items[j].dirty {
+    };
+
+    let build_pairs = |items: &[Candidate]| -> Vec<(usize, usize)> {
+        let mut pairs = Vec::new();
+        for i in 0..limit {
+            if items[i].ahead == 0 && !items[i].dirty {
                 continue;
             }
-            let disjoint = match (
-                &items[i].base_oid,
-                &items[j].base_oid,
-                &items[i].changed,
-                &items[j].changed,
-            ) {
-                (Some(bi), Some(bj), Some(ci), Some(cj)) if ci.disjoint(cj) => {
-                    if bi == bj {
-                        true
-                    } else if items[i].conflicts_with_main.is_empty()
-                        && items[j].conflicts_with_main.is_empty()
-                    {
-                        let ok_i = bi == &onto_oid
-                            || onto_diffs
-                                .get(bi)
-                                .and_then(Option::as_ref)
-                                .is_some_and(|od| ci.disjoint(od));
-                        let ok_j = bj == &onto_oid
-                            || onto_diffs
-                                .get(bj)
-                                .and_then(Option::as_ref)
-                                .is_some_and(|od| cj.disjoint(od));
-                        ok_i && ok_j
-                    } else {
-                        false
-                    }
+            for j in (i + 1)..limit {
+                if items[j].ahead == 0 && !items[j].dirty {
+                    continue;
                 }
-                _ => false,
-            };
-            if !disjoint {
-                pairs_to_sim.push((i, j));
+                let disjoint = match (
+                    &items[i].base_oid,
+                    &items[j].base_oid,
+                    &items[i].changed,
+                    &items[j].changed,
+                ) {
+                    (Some(bi), Some(bj), Some(ci), Some(cj)) if ci.disjoint(cj) => {
+                        if bi == bj {
+                            true
+                        } else if items[i].conflicts_with_main.is_empty()
+                            && items[j].conflicts_with_main.is_empty()
+                        {
+                            let ok_i = bi == &onto_oid
+                                || onto_diffs
+                                    .get(bi)
+                                    .and_then(Option::as_ref)
+                                    .is_some_and(|od| ci.disjoint(od));
+                            let ok_j = bj == &onto_oid
+                                || onto_diffs
+                                    .get(bj)
+                                    .and_then(Option::as_ref)
+                                    .is_some_and(|od| cj.disjoint(od));
+                            ok_i && ok_j
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if !disjoint {
+                    pairs.push((i, j));
+                }
             }
         }
-    }
+        pairs
+    };
 
-    let pair_results = parallel_map(&pairs_to_sim, RADAR_THREADS, |&(i, j)| {
-        simulate_merge_in(&project, scratch.as_ref(), &items[i].sim_ref, &items[j].sim_ref)
-    });
+    let (pairs_to_sim, pair_results) = if onto_diffs.is_empty() {
+        // Common single-base case: main + pairwise checks share a single `merge-tree --stdin` spawn.
+        let pairs = build_pairs(&items);
+        let mut batch: Vec<(&str, &str)> = Vec::with_capacity(active_indices.len() + pairs.len());
+        for &idx in &active_indices {
+            batch.push((onto_oid.as_str(), items[idx].sim_ref.as_str()));
+        }
+        for &(i, j) in &pairs {
+            batch.push((items[i].sim_ref.as_str(), items[j].sim_ref.as_str()));
+        }
+        let mut all_results = simulate_merges_batch_in(&project, scratch.as_ref(), &batch);
+        let pair_res = all_results.split_off(active_indices.len());
+        apply_main(&mut items, &active_indices, all_results);
+        (pairs, pair_res)
+    } else {
+        let main_batch: Vec<(&str, &str)> = active_indices
+            .iter()
+            .map(|&idx| (onto_oid.as_str(), items[idx].sim_ref.as_str()))
+            .collect();
+        let main_results = simulate_merges_batch_in(&project, scratch.as_ref(), &main_batch);
+        apply_main(&mut items, &active_indices, main_results);
+        let pairs = build_pairs(&items);
+        let pair_batch: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|&(i, j)| (items[i].sim_ref.as_str(), items[j].sim_ref.as_str()))
+            .collect();
+        let pair_res = simulate_merges_batch_in(&project, scratch.as_ref(), &pair_batch);
+        (pairs, pair_res)
+    };
+
+    for it in &items {
+        if let Some(why) = &it.unavailable {
+            warnings.push(format!("Task #{} merge check unavailable: {why}", it.id));
+        }
+    }
     for ((i, j), sim) in pairs_to_sim.into_iter().zip(pair_results) {
         match sim {
             MergeSim::Conflicts(files) => {
@@ -1287,5 +1431,44 @@ mod tests {
         assert_eq!(prep["target"], "origin/main");
         assert_eq!(prep["files"], json!(["hub.txt"]));
         assert!(finish::midway(&wt));
+    }
+
+    #[test]
+    fn batched_merge_tree_matches_single_pair() {
+        let (_tmp, project, _db) = setup_board();
+        let base = ask_ro(&project, &["rev-parse", "HEAD"]).unwrap();
+        git_ok(&project, &["checkout", "-qb", "t1", &base]);
+        fs::write(project.join("hub.txt"), "t1\nline2\nline3\n").unwrap();
+        git_ok(&project, &["add", "hub.txt"]);
+        git_ok(&project, &["commit", "-qm", "t1"]);
+        let c1 = ask_ro(&project, &["rev-parse", "HEAD"]).unwrap();
+
+        git_ok(&project, &["checkout", "-qb", "t2", &base]);
+        fs::write(project.join("hub.txt"), "t2\nline2\nline3\n").unwrap();
+        git_ok(&project, &["add", "hub.txt"]);
+        git_ok(&project, &["commit", "-qm", "t2"]);
+        let c2 = ask_ro(&project, &["rev-parse", "HEAD"]).unwrap();
+
+        git_ok(&project, &["checkout", "-qb", "t3", &base]);
+        fs::write(project.join("other.txt"), "clean\n").unwrap();
+        git_ok(&project, &["add", "other.txt"]);
+        git_ok(&project, &["commit", "-qm", "t3"]);
+        let c3 = ask_ro(&project, &["rev-parse", "HEAD"]).unwrap();
+
+        let scratch = common_git_dir(&project).and_then(|c| RadarScratch::new(&c));
+        let pairs = [
+            (c1.as_str(), c3.as_str()),
+            (c1.as_str(), c2.as_str()),
+            (c2.as_str(), c3.as_str()),
+        ];
+        let batched = simulate_merges_batch_in(&project, scratch.as_ref(), &pairs);
+        let single: Vec<MergeSim> = pairs
+            .iter()
+            .map(|&(a, b)| simulate_merge_in(&project, scratch.as_ref(), a, b))
+            .collect();
+        assert_eq!(batched, single);
+        assert_eq!(batched[0], MergeSim::Clean);
+        assert_eq!(batched[1], MergeSim::Conflicts(vec!["hub.txt".to_owned()]));
+        assert_eq!(batched[2], MergeSim::Clean);
     }
 }

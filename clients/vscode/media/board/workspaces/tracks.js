@@ -65,7 +65,7 @@ Entomatica.register({
       const lane = e.target.closest?.(".tr-lane"); if (!lane || e.button) return;
       const x = e.clientX, r = v.range(), wide = v.laneBox().width; let moved = false;
       const go = (ev) => { if (!moved && Math.abs(ev.clientX - x) < 5) return; moved = true; v.lanes.classList.add("tr-pan"); v.hold(Math.max(r.first + r.span * .1, r.b - (ev.clientX - x) / wide * r.span)); };
-      const up = (ev) => { window.removeEventListener("pointermove", go); window.removeEventListener("pointerup", up); window.removeEventListener("pointercancel", up); v.lanes.classList.remove("tr-pan"); if (!moved && ev.type === "pointerup") { const t = v.tasks.find((q) => q.id === lane.dataset.lane); if (t) v.pick(t, v.timeAt(ev)); } };
+      const up = (ev) => { window.removeEventListener("pointermove", go); window.removeEventListener("pointerup", up); window.removeEventListener("pointercancel", up); v.lanes.classList.remove("tr-pan"); if (!moved && ev.type === "pointerup") { const t = v.byId?.get(lane.dataset.lane); if (t) v.pick(t, v.timeAt(ev)); } };
       window.addEventListener("pointermove", go); window.addEventListener("pointerup", up); window.addEventListener("pointercancel", up);
     });
     const seen = new ResizeObserver(() => v.draw?.()); seen.observe(v.lanes); ui.signal.addEventListener("abort", () => seen.disconnect());
@@ -75,7 +75,7 @@ Entomatica.register({
   render(ui, v) {
     const T = BoardTime, { h, box, text, view, profile } = ui, elapsed = profile.options.labels === "elapsed";
     const tasks = T.scoped(ui), t = tasks.includes(ui.selected) ? ui.selected : tasks[0] || null;
-    v.tasks = tasks; ui.scope(tasks, t); T.want(tasks); v.cols.sync(); v.dock.sync(); v.split.sync(); v.follow.sync();
+    v.tasks = tasks; v.byId = new Map(tasks.map((q) => [q.id, q])); ui.scope(tasks, t); T.want(tasks); v.cols.sync(); v.dock.sync(); v.split.sync(); v.follow.sync();
     const fmt = (ms, span) => (elapsed ? `${T.dur(Date.now() - ms)} ago` : T.at(ms, span));
     v.pick = (task, time) => { view.event = time; ui.select(task); };
     // The nearest thing that happened to this session before or after the one picked.
@@ -97,37 +97,40 @@ Entomatica.register({
 
     v.now = () => {
       for (const row of v.body.children) {
-        const x = tasks.find((q) => q.id === row.dataset.id), p = row._time; if (!x || !p) continue;
-        const n = T.nowOf(x); if (p.swatch.dataset.k !== n.k) p.swatch.dataset.k = n.k;
-        setText(p.words, n.busy && n.ms > 1500 ? `${n.words} · ${T.dur(n.ms)} ago` : `${n.words}${n.ms ? ` · ${T.dur(n.ms)}` : ""}`); p.words.classList.toggle("tr-quiet", !!n.quiet || n.k === "ask");
+        const x = v.byId.get(row.dataset.id), p = row._time; if (!x || !p) continue;
+        const st = T.nowStatus(x); if (p.swatch.dataset.k !== st.n.k) p.swatch.dataset.k = st.n.k;
+        setText(p.words, st.text); p.words.classList.toggle("tr-quiet", st.quiet);
       }
     };
     v.draw = () => {
       const r = v.range(), ink = T.inks(ui.root), only = v.legend.only, port = v.lanes.getBoundingClientRect(), totals = {};
-      for (const row of v.body.children) {
-        const x = tasks.find((q) => q.id === row.dataset.id), p = row._time; if (!x || !p) continue;
+      // Batch all geometry reads before DOM/canvas writes to kill per-row forced reflows.
+      const rowNodes = [...v.body.children], rects = rowNodes.map((row) => row.getBoundingClientRect());
+      const sizes = rowNodes.map((row) => (row._time ? [row._time.canvas.clientWidth, row._time.canvas.clientHeight] : [0, 0]));
+      const axisSize = [v.axis.clientWidth, v.axis.clientHeight];
+      for (let i = 0; i < rowNodes.length; i++) {
+        const row = rowNodes[i], x = v.byId.get(row.dataset.id), p = row._time; if (!x || !p) continue;
         const s = T.sum(x, r.a, r.b); for (const [k, ms] of Object.entries(s.ms)) totals[k] = (totals[k] || 0) + ms;
         setText(p.worked, s.work ? T.dur(s.work) : "–"); setText(p.waited, s.you ? T.dur(s.you) : "–");
-        const b = row.getBoundingClientRect(); if (b.bottom < port.top || b.top > port.bottom) continue;
-        T.paint(p.canvas, T.of(x), { a: r.a, b: r.b, ink, only, cursor: x === t && view.event ? view.event : null });
+        const b = rects[i]; if (b.bottom < port.top || b.top > port.bottom) continue;
+        T.paint(p.canvas, T.of(x), { a: r.a, b: r.b, ink, only, cursor: x === t && view.event ? view.event : null, w: sizes[i][0], h: sizes[i][1] });
       }
-      v.legend.sync(totals); v.scale(r, ink);
+      v.legend.sync(totals); v.scale(r, ink, axisSize[0], axisSize[1]);
       const part = Math.round(1000 * Math.min(1, Math.max(0, ((v.follow.on ? r.now : r.b) - r.first) / Math.max(1, r.now - r.first)))); if (document.activeElement !== v.seek || v.follow.on) v.seek.value = String(part);
       v.seek.setAttribute("aria-valuetext", `${fmt(r.a, r.span)} to ${fmt(Math.min(r.now, r.b), r.span)}`);
       if (!v.pointed) setText(v.read, `${T.at(r.a, r.span)} – ${v.follow.on ? "now" : T.at(r.b, r.span)}`);
     };
     // Round times under the headings, as many as fit.
-    v.scale = (r, ink) => {
-      const c = v.axis, w = c.clientWidth, hgt = c.clientHeight, dpr = window.devicePixelRatio || 1; if (!w || !hgt) return;
-      if (c.width !== Math.round(w * dpr) || c.height !== Math.round(hgt * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(hgt * dpr); }
-      const g = c.getContext("2d"), room = r.span > 86400000 || elapsed ? 100 : 62, step = [15e3, 30e3, 6e4, 12e4, 3e5, 6e5, 9e5, 18e5, 36e5, 72e5, 108e5, 216e5, 432e5, 864e5, 1728e5, 6048e5].find((s) => s / r.span * w >= room) || 6048e5, off = new Date().getTimezoneOffset() * 60000;
-      g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, hgt); g.font = "500 11px system-ui, sans-serif"; g.textBaseline = "middle"; g.strokeStyle = g.fillStyle = ink.muted;
+    v.scale = (r, ink, w = v.axis.clientWidth, hgt = v.axis.clientHeight) => {
+      const f = T.fitCanvas(v.axis, w, hgt); if (!f) return;
+      const { g } = f, room = r.span > 86400000 || elapsed ? 100 : 62, step = [15e3, 30e3, 6e4, 12e4, 3e5, 6e5, 9e5, 18e5, 36e5, 72e5, 108e5, 216e5, 432e5, 864e5, 1728e5, 6048e5].find((s) => s / r.span * w >= room) || 6048e5, off = new Date().getTimezoneOffset() * 60000;
+      g.font = "500 11px system-ui, sans-serif"; g.textBaseline = "middle"; g.strokeStyle = g.fillStyle = ink.muted;
       const stops = [];
       for (let x = Math.ceil((r.a - off) / step) * step + off; x < r.b; x += step) { const px = (x - r.a) / r.span * w; stops.push(px); g.globalAlpha = .5; g.fillRect(Math.round(px), hgt - 5, 1, 5); g.globalAlpha = 1; if (px < w - 72 - room * .5) g.fillText(fmt(x, r.span), px + 3, hgt / 2 - 1); }
       const lines = stops.map((px) => `linear-gradient(var(--w-rule), var(--w-rule)) ${Math.round(px)}px 0 / 1px 100% no-repeat`).join(", "); if (v.lines !== lines) { v.lines = lines; v.body.style.setProperty("--tr-lines", lines || "none"); }
     };
     v.point = (e) => {
-      const lane = e?.target.closest?.(".tr-lane"), x = lane && tasks.find((q) => q.id === lane.dataset.lane); v.pointed = !!x; v.hair.hidden = !x;
+      const lane = e?.target.closest?.(".tr-lane"), x = lane && v.byId.get(lane.dataset.lane); v.pointed = !!x; v.hair.hidden = !x;
       if (!x) { const r = v.range(); setText(v.read, `${T.at(r.a, r.span)} – ${v.follow.on ? "now" : T.at(r.b, r.span)}`); return; }
       const time = v.timeAt(e), r = v.range(), rec = T.of(x), slack = r.span / v.laneBox().width * 5, s = T.hit(rec, time, slack / 3), m = rec.marks.filter((q) => Math.abs(q.t - time) < slack).pop();
       const words = [T.at(time, Math.min(r.span, 300000)), `#${x.id}`, m && m.kind !== "note" ? m.text : "", s ? T.say(s) : "nothing recorded"].filter(Boolean).join(" · ");

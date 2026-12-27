@@ -275,7 +275,7 @@ fn headless(provider: &'static str, words: &[String]) -> Option<Invoked> {
 // ---------------------------------------------------------------------------------------------
 // Reading a record
 
-struct Call { id: String, command: String, about: String }
+struct Call { id: String, command: String, about: String, invoked: Option<Vec<Invoked>> }
 struct Got { call: String, text: String, state: Option<State>, waits: Option<String>, file: Option<PathBuf> }
 
 /// The strings written in a piece of JavaScript: Codex runs its commands from one.
@@ -309,8 +309,8 @@ fn argv(parts: &[Value]) -> String {
 }
 
 fn calls(kind: ProviderKind, v: &Value) -> Vec<Call> {
-    let call = |id: &str, input: &Value| Call { id: id.to_owned(), command: command_of(input), about: ["description", "toolSummary", "justification"].iter().map(|k| word(input, k)).find(|t| !t.is_empty()).unwrap_or_default().to_owned() };
-    let list = |v: &'_ Value| v.as_array().cloned().unwrap_or_default();
+    let call = |id: &str, input: &Value| Call { id: id.to_owned(), command: command_of(input), about: ["description", "toolSummary", "justification"].iter().map(|k| word(input, k)).find(|t| !t.is_empty()).unwrap_or_default().to_owned(), invoked: None };
+    let list = |v: &'_ Value| v.as_array().map_or(&[][..], Vec::as_slice);
     match kind {
         ProviderKind::Claude => list(&v["message"]["content"]).iter().filter(|p| word(p, "type") == "tool_use").map(|p| call(word(p, "id"), &p["input"])).collect(),
         ProviderKind::Grok => list(&v["tool_calls"]).iter().map(|c| call(word(c, "id"), &arguments(c.get("arguments")))).collect(),
@@ -326,7 +326,10 @@ fn calls(kind: ProviderKind, v: &Value) -> Vec<Call> {
             if word(v, "type") != "response_item" || !word(p, "type").ends_with("_call") { return Vec::new(); }
             let input = arguments(["arguments", "input", "action"].iter().find_map(|k| p.get(*k)));
             match input.as_str() {
-                Some(code) => literals(code).into_iter().filter(|text| !invoked(text).is_empty()).map(|command| Call { id: word(p, "call_id").to_owned(), command, about: String::new() }).collect(),
+                Some(code) => literals(code).into_iter().filter_map(|command| {
+                    let found = invoked(&command);
+                    (!found.is_empty()).then(|| Call { id: word(p, "call_id").to_owned(), command, about: String::new(), invoked: Some(found) })
+                }).collect(),
                 None => vec![call(word(p, "call_id"), &input)],
             }
         }
@@ -434,7 +437,8 @@ impl Runs {
     }
 
     fn add(&mut self, call: &Call, at: Option<u64>) {
-        for asked in invoked(&call.command) {
+        let parsed = call.invoked.as_deref().map(std::borrow::Cow::Borrowed).unwrap_or_else(|| std::borrow::Cow::Owned(invoked(&call.command)));
+        for asked in parsed.into_owned() {
             if self.list.len() >= MOST_RUNS { return; }
             let title = [first_line(&asked.prompt, 160), first_line(&call.about, 160)].into_iter().find(|t| !t.is_empty()).unwrap_or_else(|| format!("Asked {}", if asked.model.is_empty() { asked.provider } else { &asked.model }));
             let n = self.list.iter().filter(|r| r.call == call.id).count();
@@ -455,7 +459,7 @@ impl Runs {
             let known = self.list.iter().position(|r| !r.item && r.asked == asked);
             let i = known.unwrap_or_else(|| {
                 let id = [word(item, "id"), word(item, "call_id")].into_iter().find(|i| !i.is_empty()).unwrap_or_default().to_owned();
-                self.add(&Call { id, command: command.clone(), about: String::new() }, at.map(|at| at.saturating_sub(took)));
+                self.add(&Call { id, command: command.clone(), about: String::new(), invoked: Some(vec![asked]) }, at.map(|at| at.saturating_sub(took)));
                 self.list.len() - 1
             });
             let r = &mut self.list[i];

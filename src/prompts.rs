@@ -1,7 +1,7 @@
 //! Saved prompts filled with the current subject and project context (no model call).
 //! Adapted from `src/prompt-buttons.ts`, r-spring/entomatical `development/entomatica` @ 1a7e7f0
 //! (GNU GPL version 3). Stored in Entomatica's home folder; context uses IDF-weighted word overlap.
-use crate::{alike, board::Board, handoff, home, recall, session::plain, util::{fsx, path::is_symlink_or_reparse, text}};
+use crate::{alike, board::{Board, Task}, handoff, home, recall, session::plain, util::{fsx, path::is_symlink_or_reparse, text}};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -36,28 +36,33 @@ fn parse_saved(v: &Value) -> Option<Saved> {
 }
 
 fn read_raw_prompts(f: &Path) -> Result<Vec<Value>> {
-    let meta = match fs::symlink_metadata(f) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("Cannot inspect {}", f.display())),
+    let text = match fsx::read_regular_utf8_capped(f, PROMPTS_FILE_MOST, "saved prompts") {
+        Ok(t) => t,
+        Err(e) if e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound)) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
-    ensure!(!is_symlink_or_reparse(f) && meta.is_file(), "Refusing to read non-regular or symlinked {}", f.display());
-    let bytes = fsx::read_capped(f, PROMPTS_FILE_MOST + 1)?;
-    ensure!(bytes.len() <= PROMPTS_FILE_MOST, "{} exceeds the 1 MiB saved-prompts limit", f.display());
-    serde_json::from_slice(&bytes).with_context(|| format!("{} is not a JSON list", f.display()))
+    serde_json::from_str(&text).with_context(|| format!("{} is not a JSON list", f.display()))
+}
+
+fn scan_raw(raw: &[Value]) -> (Vec<(usize, Saved)>, BTreeSet<String>, Vec<usize>) {
+    let (mut valid, mut seen, mut bad) = (Vec::new(), BTreeSet::new(), Vec::new());
+    for (idx, v) in raw.iter().enumerate() {
+        match parse_saved(v) {
+            Some(s) if seen.insert(s.id.clone()) => valid.push((idx, s)),
+            _ => bad.push(idx),
+        }
+    }
+    (valid, seen, bad)
 }
 
 pub fn list() -> Result<Vec<Saved>> {
     let f = file()?;
     let all = read_raw_prompts(&f)?;
-    let (mut seen, mut out) = (BTreeSet::new(), Vec::new());
-    for (idx, v) in all.iter().enumerate() {
-        match parse_saved(v) {
-            Some(s) if seen.insert(s.id.clone()) => out.push(s),
-            _ => eprintln!("Warning: skipping invalid or duplicate saved prompt entry #{} in {}", idx + 1, f.display()),
-        }
+    let (valid, _, bad) = scan_raw(&all);
+    for idx in bad {
+        eprintln!("Warning: skipping invalid or duplicate saved prompt entry #{} in {}", idx + 1, f.display());
     }
-    Ok(out)
+    Ok(valid.into_iter().map(|(_, s)| s).collect())
 }
 
 #[derive(Default)]
@@ -70,16 +75,9 @@ pub fn save(c: Change) -> Result<String> {
     if let Some(ctx) = &c.context { ensure!(matches!(ctx.as_str(), "none" | "tasks" | "workspace"), "Use --context none, tasks or workspace"); }
     let f = file()?;
     let mut raw = read_raw_prompts(&f)?;
-    let mut valid_idx: Vec<(usize, Saved)> = Vec::new();
-    let (mut seen, mut invalid) = (BTreeSet::new(), 0usize);
-    for (idx, v) in raw.iter().enumerate() {
-        match parse_saved(v) {
-            Some(s) if seen.insert(s.id.clone()) => valid_idx.push((idx, s)),
-            _ => invalid += 1,
-        }
-    }
-    if invalid > 0 {
-        eprintln!("Warning: preserving {invalid} unrecognized saved prompt entry(ies) in {}", f.display());
+    let (mut valid_idx, seen, bad) = scan_raw(&raw);
+    if !bad.is_empty() {
+        eprintln!("Warning: preserving {} unrecognized saved prompt entry(ies) in {}", bad.len(), f.display());
     }
     let id = match &c.id {
         Some(id) => {
@@ -118,19 +116,13 @@ pub fn save(c: Change) -> Result<String> {
 pub fn delete(id: &str) -> Result<()> {
     let f = file()?;
     let mut raw = read_raw_prompts(&f)?;
-    let (mut found, mut invalid) = (None, 0usize);
-    let mut seen = BTreeSet::new();
-    for (idx, v) in raw.iter().enumerate() {
-        match parse_saved(v) {
-            Some(s) if seen.insert(s.id.clone()) => { if s.id == id && found.is_none() { found = Some(idx); } }
-            _ => invalid += 1,
-        }
+    let (valid_idx, _, bad) = scan_raw(&raw);
+    let (idx, _) = valid_idx.iter().find(|(_, s)| s.id == id)
+        .with_context(|| format!("No saved prompt {id}. List them with  entomatica prompts"))?;
+    if !bad.is_empty() {
+        eprintln!("Warning: preserving {} unrecognized saved prompt entry(ies) in {}", bad.len(), f.display());
     }
-    let idx = found.with_context(|| format!("No saved prompt {id}. List them with  entomatica prompts"))?;
-    if invalid > 0 {
-        eprintln!("Warning: preserving {invalid} unrecognized saved prompt entry(ies) in {}", f.display());
-    }
-    raw.remove(idx);
+    raw.remove(*idx);
     ensure!(!is_symlink_or_reparse(&f), "Refusing to overwrite symlinked {}", f.display());
     fsx::write_json_atomic(&f, &raw, true)
 }
@@ -161,14 +153,14 @@ fn clip(s: &str, most: usize) -> String {
     match s.char_indices().nth(most) { Some((i, _)) => format!("{}…", s[..i].trim_end()), None => s.into() }
 }
 fn one_line(s: &str) -> String { s.split_whitespace().collect::<Vec<_>>().join(" ") }
-fn read_doc(project: &Path, name: &str) -> String {
-    let base = plain(project);
+fn read_doc(base: &Path, root: Option<&Path>, name: &str) -> String {
+    let Some(root) = root else { return String::new() };
     let f = base.join(name);
     if is_symlink_or_reparse(&f) { return String::new(); }
     let Ok(m) = fs::symlink_metadata(&f) else { return String::new() };
     if !m.is_file() { return String::new(); }
-    let (Ok(root), Ok(real)) = (fs::canonicalize(&base), fs::canonicalize(&f)) else { return String::new() };
-    if !real.starts_with(&root) { return String::new(); }
+    let Ok(real) = fs::canonicalize(&f) else { return String::new() };
+    if !real.starts_with(root) { return String::new(); }
     fsx::read_capped(&real, DOC_MOST).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
 }
 fn day(db: &Board, at: Option<i64>) -> String { at.and_then(|a| db.day(a).ok()).unwrap_or_default() }
@@ -208,9 +200,11 @@ fn scan_workspace(project: &Path) -> (Vec<Line>, Vec<Line>) {
         let d = id[l..].trim_start_matches('-');
         (1..=5).contains(&l) && (1..=4).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit())
     };
+    let base = plain(project);
+    let root = fs::canonicalize(&base).ok();
     let (mut rows, mut decs) = (Vec::new(), Vec::new());
     for (file, is_backlog) in RULE_FILES.into_iter().map(|f| (f, false)).chain(BACKLOG_FILES.into_iter().map(|f| (f, true))) {
-        for (at, raw) in read_doc(project, file).lines().enumerate() {
+        for (at, raw) in read_doc(&base, root.as_deref(), file).lines().enumerate() {
             if is_backlog {
                 let row = raw.trim();
                 let cells: Vec<&str> = row.split('|').map(str::trim).collect();
@@ -234,8 +228,9 @@ fn scan_workspace(project: &Path) -> (Vec<Line>, Vec<Line>) {
     (rows, decs)
 }
 
-fn task_part(db: &mut Board, id: u32) -> Result<Value> {
-    let (task, more) = (db.task(id)?, db.detail(id, true)?);
+fn task_part(db: &mut Board, task: &Task) -> Result<Value> {
+    let id = task.id;
+    let more = db.detail(id, true)?;
     let mut lines = Vec::new();
     if task.state == "review" {
         let loc = if task.isolated { format!(" on branch entomatica/{id}") } else { " in the project folder itself".into() };
@@ -255,9 +250,9 @@ fn task_part(db: &mut Board, id: u32) -> Result<Value> {
     Ok(json!({ "label": "The task", "text": lines.join("\n") }))
 }
 
-fn related(db: &mut Board, request: &str, except: Option<u32>) -> Result<Option<Value>> {
+fn related(db: &mut Board, tasks: &[Task], request: &str, except: Option<u32>) -> Result<Option<Value>> {
     enum Found { Task(u32), Doc(handoff::Doc) }
-    let mut texts: Vec<(Found, String)> = db.snapshot()?.tasks.into_iter()
+    let mut texts: Vec<(Found, String)> = tasks.iter()
         .filter(|t| t.state == "done" && Some(t.id) != except)
         .map(|t| (Found::Task(t.id), format!("{}\n{}\n{}", t.title, t.prompt, t.line))).collect();
     for (doc, body) in handoff::list_with_text(&db.project) {
@@ -295,14 +290,14 @@ pub fn build(db: &mut Board, id: &str, subject: &str) -> Result<Value> {
     let mut parts = Vec::new();
     if saved.context != "none" && !said.is_empty() {
         let tasks = db.snapshot().ok().map(|s| s.tasks).unwrap_or_default();
-        let about = said.split(|c: char| !(c.is_ascii_digit() || c == '#'))
+        let about_task = said.split(|c: char| !(c.is_ascii_digit() || c == '#'))
             .filter_map(|w| w.strip_prefix('#')?.parse::<u32>().ok())
-            .find(|id| tasks.iter().any(|t| t.id == *id && matches!(t.state.as_str(), "review" | "done")));
+            .find_map(|id| tasks.iter().find(|t| t.id == id && matches!(t.state.as_str(), "review" | "done")));
+        let about = about_task.map(|t| t.id);
         let mut request = said.to_owned();
-        if let Some(tid) = about {
-            let t = db.task(tid)?;
+        if let Some(t) = about_task {
             request = format!("{request}\n{}\n{}", t.title, clip(&t.prompt, 1500));
-            parts.push(task_part(db, tid)?);
+            parts.push(task_part(db, t)?);
         }
         if saved.context == "workspace" {
             let (backlog_rows, dec_lines) = scan_workspace(&db.project);
@@ -319,7 +314,7 @@ pub fn build(db: &mut Board, id: &str, subject: &str) -> Result<Value> {
                 parts.push(json!({ "label": label, "text": txt.join("\n"), "guess": "decisions" }));
             }
         }
-        if let Some(part) = related(db, &request, about)? { parts.push(part); }
+        if let Some(part) = related(db, &tasks, &request, about)? { parts.push(part); }
     }
     let mut text = vec![instruction.clone()];
     if !parts.is_empty() {

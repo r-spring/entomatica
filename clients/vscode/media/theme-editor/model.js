@@ -11,6 +11,16 @@
     let look = {}, draft = null, saved = "", undo = [], redo = [], merging = "";
     const blank = (name) => ({ id: "", name, properties: {}, design: { elements: {}, place: {} } });
     const whole = (d) => ({ id: d.id || "", name: d.name, properties: { ...d.properties }, design: { ...(d.design?.base ? { base: d.design.base } : {}), elements: copy(d.design?.elements || {}), place: copy(d.design?.place || {}) } });
+    const shallowDraft = (d) => ({ ...d, properties: { ...d.properties }, design: { ...(d.design?.base ? { base: d.design.base } : {}), elements: { ...d.design?.elements }, place: { ...d.design?.place } } });
+    const sameMap = (a, b) => {
+      if (a === b) return true;
+      const ka = Object.keys(a), kb = Object.keys(b);
+      if (ka.length !== kb.length) return false;
+      for (const k of ka) { if (!Object.hasOwn(b, k)) return false; if (a[k] !== b[k] && text(a[k]) !== text(b[k])) return false; }
+      return true;
+    };
+    const sameDraft = (a, b) => a.id === b.id && a.name === b.name && a.design.base === b.design.base
+      && sameMap(a.properties, b.properties) && sameMap(a.design.elements, b.design.elements) && sameMap(a.design.place, b.design.place);
     const rowOf = (id) => Theme.readThemes(look).find((r) => r.id === id);
     const asSaved = (row) => whole({ id: row.id, ...row.theme, design: Theme.designOf(look, row.id) });
     function open(next, was) { draft = whole(next); saved = was ?? text(draft); undo = []; redo = []; merging = ""; changed(); }
@@ -46,9 +56,9 @@
 
     // Changes with the same `merge`, one after the other, are undone as one: a drag, or a slider.
     function change(fn, merge = "") {
-      const next = whole(draft);
+      const next = shallowDraft(draft);
       fn(next);
-      if (text(next) === text(draft)) return false;
+      if (sameDraft(next, draft)) return false;
       if (!merge || merge !== merging) { undo.push(draft); if (undo.length > HISTORY) undo.shift(); }
       merging = merge; redo = []; draft = next;
       changed();

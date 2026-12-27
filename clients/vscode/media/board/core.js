@@ -207,19 +207,113 @@ const HOOK_WORDS = { UserPromptSubmit: "Prompt sent", SessionStart: "Session sta
   Interrupt: "Interrupted", Notification: "Asked you something", SubagentStop: "A sub-agent finished", PreCompact: "Compacting its context" };
 const STATIC_EVENTS = { added: "Added", stop: "Stopped by you", prompt: "Prompt changed", merge: "Merged into the project", discard: "Worktree removed", deleted: "Deleted" };
 const ATTN_WORDS = { asked: "Asked you something", idle: "Turn ended", working: "Working", background: "Its turn left work running" };
+const CORE_SCRIPT = typeof document !== "undefined" ? document.currentScript : null;
+const LAZY_NONCE = CORE_SCRIPT?.nonce || "";
+const LAZY_LOADED = new Set(), LAZY_PENDING = new Map();
+let lazyMapCache = null;
+function lazyMap() {
+  if (lazyMapCache) return lazyMapCache;
+  if (globalThis.BOARD_LAZY && typeof globalThis.BOARD_LAZY === "object") return (lazyMapCache = globalThis.BOARD_LAZY);
+  if (typeof document !== "undefined") {
+    for (const raw of [document.getElementById?.("board-lazy")?.textContent, document.documentElement?.dataset?.lazy]) {
+      if (!raw) continue;
+      try { const p = JSON.parse(raw); if (p && typeof p === "object") return (lazyMapCache = p); } catch { /* ignore */ }
+    }
+  }
+  return {};
+}
+function mediaBaseOf() {
+  return (typeof document !== "undefined" && document.documentElement?.dataset?.mediaBase) || (CORE_SCRIPT?.src || "").replace(/board\/core\.js(?:[?#].*)?$/, "");
+}
+const hasLazyGroup = (name) => Object.hasOwn(lazyMap(), name);
+function loadAssetStyle(href, rel) {
+  if (LAZY_LOADED.has(rel)) return Promise.resolve(true);
+  if (document.querySelector?.(`link[data-lazy-asset="${rel}"],link[href$="/${rel}"]`)) { LAZY_LOADED.add(rel); return Promise.resolve(true); }
+  const prev = LAZY_PENDING.get(rel); if (prev) return prev;
+  const p = new Promise((res, rej) => {
+    const link = Object.assign(document.createElement("link"), { rel: "stylesheet", href });
+    link.dataset.lazyAsset = rel;
+    link.onload = () => { LAZY_LOADED.add(rel); LAZY_PENDING.delete(rel); res(true); };
+    link.onerror = () => { link.remove(); LAZY_PENDING.delete(rel); rej(new Error(`Could not load ${rel}`)); };
+    (document.head || document.documentElement).append(link);
+  });
+  LAZY_PENDING.set(rel, p);
+  return p;
+}
+function loadAssetScript(src, rel) {
+  if (LAZY_LOADED.has(rel)) return Promise.resolve(true);
+  if (document.querySelector?.(`script[data-lazy-asset="${rel}"],script[src$="/${rel}"]`)) { LAZY_LOADED.add(rel); return Promise.resolve(true); }
+  const prev = LAZY_PENDING.get(rel); if (prev) return prev;
+  const p = new Promise((res, rej) => {
+    const s = Object.assign(document.createElement("script"), { src, async: false });
+    if (LAZY_NONCE) s.nonce = LAZY_NONCE;
+    s.dataset.lazyAsset = rel;
+    s.onload = () => { LAZY_LOADED.add(rel); LAZY_PENDING.delete(rel); res(true); };
+    s.onerror = () => { s.remove(); LAZY_PENDING.delete(rel); rej(new Error(`Could not load ${rel}`)); };
+    (document.head || document.documentElement).append(s);
+  });
+  LAZY_PENDING.set(rel, p);
+  return p;
+}
+function loadAssets(groupOrFiles, opts = {}) {
+  if (opts.ready?.()) return Promise.resolve(true);
+  const base = mediaBaseOf();
+  if (!base || typeof document === "undefined") return Promise.resolve(false);
+  let styles = [], scripts = [];
+  if (typeof groupOrFiles === "string") {
+    const g = lazyMap()[groupOrFiles];
+    if (g && typeof g === "object") { styles = g.styles || []; scripts = g.scripts || []; }
+    else if (groupOrFiles.endsWith(".css")) styles = [groupOrFiles];
+    else if (groupOrFiles.endsWith(".js")) scripts = [groupOrFiles];
+    else return Promise.resolve(false);
+  } else if (Array.isArray(groupOrFiles)) {
+    for (const f of groupOrFiles) if (f.endsWith(".css")) styles.push(f); else if (f.endsWith(".js")) scripts.push(f);
+  } else if (groupOrFiles && typeof groupOrFiles === "object") {
+    styles = groupOrFiles.styles || []; scripts = groupOrFiles.scripts || [];
+  }
+  const key = typeof groupOrFiles === "string" ? `g:${groupOrFiles}` : `f:${styles.join(",")}|${scripts.join(",")}`;
+  if (LAZY_LOADED.has(key)) return Promise.resolve(true);
+  const pending = LAZY_PENDING.get(key); if (pending) return pending;
+  const p = (async () => {
+    try {
+      await Promise.all(styles.map((n) => loadAssetStyle(base + n, n)));
+      for (const n of scripts) await loadAssetScript(base + n, n);
+      LAZY_LOADED.add(key);
+      return true;
+    } finally {
+      LAZY_PENDING.delete(key);
+    }
+  })();
+  LAZY_PENDING.set(key, p);
+  return p;
+}
+
+function parseEventData(e) {
+  if (!e || typeof e !== "object") return null;
+  if (Object.hasOwn(e, "_data")) return e._data;
+  let parsed = null;
+  if (typeof e.data === "string") {
+    try { const o = JSON.parse(e.data); parsed = o && typeof o === "object" ? o : null; } catch { parsed = null; }
+  } else if (e.data && typeof e.data === "object") {
+    parsed = e.data;
+  }
+  if (Object.isExtensible(e)) e._data = parsed;
+  return parsed;
+}
 function fenceOf(data) {
-  let f; try { f = JSON.parse(data); } catch { return null; }
+  const f = typeof data === "object" ? data : (() => { try { return JSON.parse(data); } catch { return null; } })();
   return f && typeof f.refused === "string" && f.refused.trim() ? { refused: f.refused.trim(), why: typeof f.why === "string" ? f.why.trim() : "" } : null;
 }
 function delegationEventOf(data) {
-  let d; try { d = typeof data === "string" ? JSON.parse(data) : data; } catch { return null; }
+  let d = data;
+  if (typeof data === "string") { try { d = JSON.parse(data); } catch { return null; } }
   if (!d || typeof d !== "object" || typeof d.text !== "string" || !d.text.trim()) return null;
   return { by: Number.isInteger(d.by) && d.by > 0 ? d.by : null, task: Number.isInteger(d.task) && d.task > 0 ? d.task : null, text: d.text.trim() };
 }
 const delegationWho = (by) => (by ? `#${by}’s session` : "you");
 function eventTip(e) {
-  if (e.kind === "fence") return fenceOf(typeof e.data === "string" ? e.data : "")?.why || "";
-  if (e.kind === "delegation") { const d = delegationEventOf(e.data); return d ? `By ${delegationWho(d.by)}` : ""; }
+  if (e.kind === "fence") return fenceOf(parseEventData(e))?.why || "";
+  if (e.kind === "delegation") { const d = delegationEventOf(parseEventData(e)); return d ? `By ${delegationWho(d.by)}` : ""; }
   return "";
 }
 const HOLD_TO_REVIEW = /^(its next Stop left nothing running|its background commands? wrote nothing|60 minutes have passed|its sub-agents? (stopped|said nothing))/;
@@ -244,10 +338,10 @@ function eventWord(e) {
     case "finish": return data.startsWith("stopped while") ? "Finish " + data : data ? "Finished: " + data : "Finished";
     case "grade": return data === "pass" ? "You graded it Pass" : data === "fail" ? "You graded it Miss" : "";
     case "delivery": return data || "Synced worktree to main folder";
-    case "fence": { const f = fenceOf(data); return f ? "Refused: " + (f.refused.length > 80 ? f.refused.slice(0, 80) + "…" : f.refused) : ""; }
-    case "delegation": return delegationEventOf(e.data)?.text || "";
+    case "fence": { const f = fenceOf(parseEventData(e)); return f ? "Refused: " + (f.refused.length > 80 ? f.refused.slice(0, 80) + "…" : f.refused) : ""; }
+    case "delegation": return delegationEventOf(parseEventData(e))?.text || "";
     case "hook": {
-      let h; try { h = JSON.parse(data); } catch { return ""; }
+      const h = parseEventData(e);
       if (!h || typeof h.event !== "string") return "";
       if (h.event === "PostToolUse") return h.tool ? "Used " + h.tool : "";
       if (h.event === "PostToolUseFailure") return h.tool ? h.tool + " failed" : "";
@@ -435,4 +529,5 @@ globalThis.EntomaticaCore = {
   commandAtLeast, finishing, handing, delivering, scheduling, delegating, detailOf, changesOf,
   withFeatureSettings, heldForWork,
   takeEvents, adaptTask, takeBoard, refreshTasks, rawOf, saveLook, boardPref, saveBoardPref,
+  loadAssets, hasLazyGroup, parseEventData,
 };

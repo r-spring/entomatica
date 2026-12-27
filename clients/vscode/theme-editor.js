@@ -46,8 +46,8 @@ function createThemeEditor({ vscode, client }) {
     if (panel) return panel.reveal();
     const mine = panel = vscode.window.createWebviewPanel('entomatica.themeEditor', 'Entomatica Theme Editor', vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [media] });
     const { webview } = mine;
-    webview.onDidReceiveMessage((m) => Promise.resolve(take(m)).catch((e) => client.err(reason(e))));
-    mine.onDidDispose(() => { if (panel === mine) panel = undefined; });
+    const msgSub = webview.onDidReceiveMessage((m) => Promise.resolve(take(m)).catch((e) => client.err(reason(e))));
+    mine.onDidDispose(() => { msgSub?.dispose?.(); if (panel === mine) panel = undefined; });
     webview.html = pageHtml({ file: (n) => webview.asWebviewUri(vscode.Uri.joinPath(media, ...n.split('/'))), csp: webview.cspSource, nonce: crypto.randomBytes(16).toString('base64') });
     return undefined;
   }

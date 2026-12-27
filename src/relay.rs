@@ -376,32 +376,12 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let parent = path.parent().context("relay announcement has no parent directory")?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("relay");
-        let suffix = wire::secret()?;
-        let tmp = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), &suffix[..12]));
-        let write_res = (|| -> Result<()> {
-            let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err.into());
-        }
-        Ok(())
     }
-    #[cfg(not(unix))]
-    {
-        fsx::atomic_write(path, bytes)
-    }
+    fsx::atomic_write_private(path, bytes)
 }
 
 pub(crate) fn is_other_exe(path: &Path, me: Option<&Path>) -> bool {

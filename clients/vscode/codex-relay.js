@@ -80,12 +80,6 @@ const keepRelay = (from, home, version) => keepCopy('entomatica-codex', from, ho
 const keepRelayAsync = (from, home, version) => keepCopyAsync('entomatica-codex', from, home, version);
 
 // Keep both Claude panel binaries from `cli`'s folder (`entomatica` first so a new wrapper never meets an older one).
-function keepWrapper(cli, home, version) {
-  const [from, to] = [path.dirname(cli), path.dirname(wrapperIn(home))];
-  keepCopy('entomatica', cli, to, version);
-  return keepCopy('entomatica-claude', path.join(from, 'entomatica-claude' + EXE), to, version);
-}
-
 async function keepWrapperAsync(cli, home, version) {
   const [from, to] = [path.dirname(cli), path.dirname(wrapperIn(home))];
   await keepCopyAsync('entomatica', cli, to, version);
@@ -93,12 +87,6 @@ async function keepWrapperAsync(cli, home, version) {
 }
 
 // Keep Grok relay binary (+ sibling entomatica if present) under ENTOMATICA_HOME/bin.
-function keepGrokRelay(from, home, version, cli) {
-  const to = path.dirname(grokRelayIn(home));
-  if (cli && isFile(cli)) keepCopy('entomatica', cli, to, version);
-  return keepCopy('entomatica-grok', from, to, version);
-}
-
 async function keepGrokRelayAsync(from, home, version, cli) {
   const to = path.dirname(grokRelayIn(home));
   if (cli && await fs.promises.stat(cli).then((s) => s.isFile(), () => false)) await keepCopyAsync('entomatica', cli, to, version);
@@ -106,6 +94,6 @@ async function keepGrokRelayAsync(from, home, version, cli) {
 }
 
 module.exports = {
-  keepRelay, keepRelayAsync, keepWrapper, keepWrapperAsync, keepGrokRelay, keepGrokRelayAsync,
+  keepRelay, keepRelayAsync, keepWrapperAsync, keepGrokRelayAsync,
   relayIn, wrapperIn, grokRelayIn,
 };

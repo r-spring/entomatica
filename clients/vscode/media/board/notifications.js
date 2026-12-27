@@ -125,13 +125,7 @@
       if (typeof rootEl?.getBoundingClientRect !== 'function') return;
       if (currentMode() === 'narrow') { nfPop.style.top = nfPop.style.bottom = nfPop.style.left = nfPop.style.right = ''; return; }
       if (!isShown(nfTopBtn)) { nfPop.style.top = '36px'; nfPop.style.right = '12px'; nfPop.style.bottom = nfPop.style.left = ''; return; }
-      if (typeof root.EntomaticaCore?.clampPopup === 'function') { root.EntomaticaCore.clampPopup(nfPop, nfTopBtn, rootEl, { gap: 4, align: 'right', scale: uiScale(), margin: 8 }); return; }
-      const fr = rootEl.getBoundingClientRect(), s = uiScale(), r = nfTopBtn.getBoundingClientRect();
-      const fw = Math.round(fr.width / s), fh = Math.round(fr.height / s), maxW = Math.min(360, Math.max(220, fw - 16));
-      const popH = Math.min(nfPop.offsetHeight || 320, Math.max(160, fh - 16));
-      let top = Math.round((r.bottom - fr.top) / s) + 4;
-      if (top + popH > fh - 8) top = Math.max(8, Math.round((r.top - fr.top) / s) - popH - 4);
-      nfPop.style.top = `${Math.max(8, top)}px`; nfPop.style.left = `${Math.max(8, Math.min(Math.round((r.right - fr.left) / s) - maxW, fw - maxW - 8))}px`; nfPop.style.bottom = nfPop.style.right = '';
+      root.EntomaticaCore?.clampPopup?.(nfPop, nfTopBtn, rootEl, { gap: 4, align: 'right', scale: uiScale(), margin: 8 });
     }
     const openPopover = () => { setUi({ ...(typeof overlayResetPatch === 'function' ? overlayResetPatch('notif') : { accounts: false, filtersOpen: false }), notifOpen: true }); send('markNotificationsRead'); raf(() => { placePopover(); if (!nfPop.hidden) nfCloseBtn.focus?.(); }); };
     const closePopover = () => { if (!getUi().notifOpen) return; setUi({ notifOpen: false }); if (isShown(nfTopBtn)) nfTopBtn.focus?.(); };

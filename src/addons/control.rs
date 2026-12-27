@@ -17,9 +17,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 // Only categorical events in the foreground process. The last 64 entries
@@ -85,7 +85,7 @@ fn launch(image: &[u8]) -> Result<Child> {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Status {
     state: String,
@@ -200,11 +200,10 @@ impl Control {
             }
         }
         let mut current = self.read()?;
-        let before = serde_json::to_vec(&current)?;
+        let before = current.clone();
         let result = f(&mut current)?;
-        let after = serde_json::to_vec(&current)?;
-        if before != after {
-            fsx::atomic_write(&self.0, &after)?;
+        if current != before {
+            fsx::atomic_write(&self.0, &serde_json::to_vec(&current)?)?;
         }
         Ok(result)
     }
@@ -332,14 +331,58 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
         };
         Ok(owner)
     })?;
+    let status_cache: Mutex<Option<(Option<(SystemTime, u64)>, Status)>> = Mutex::new(None);
+    let trust_cache: Mutex<Option<((SystemTime, u64), bool)>> = Mutex::new(None);
+    let read_status_cached = || -> Result<Status> {
+        let stamp = match fs::metadata(&control.0) {
+            Ok(meta) => meta.modified().ok().map(|m| (m, meta.len())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(target) = stamp {
+            if let Ok(guard) = status_cache.lock() {
+                if let Some((cached_stamp, ref cached_status)) = *guard {
+                    if cached_stamp == Some(target) {
+                        return Ok(cached_status.clone());
+                    }
+                }
+            }
+        } else if let Ok(guard) = status_cache.lock() {
+            if let Some((None, ref cached_status)) = *guard {
+                return Ok(cached_status.clone());
+            }
+        }
+        let fresh = control.read()?;
+        if let Ok(mut guard) = status_cache.lock() {
+            *guard = Some((stamp, fresh.clone()));
+        }
+        Ok(fresh)
+    };
+    let trusted_cached = || -> bool {
+        let Ok(meta) = fs::metadata(&trusted_path) else { return false };
+        let Ok(modified) = meta.modified() else { return false };
+        let stamp = (modified, meta.len());
+        if let Ok(guard) = trust_cache.lock() {
+            if let Some((cached_stamp, ok)) = *guard {
+                if cached_stamp == stamp {
+                    return ok;
+                }
+            }
+        }
+        let ok = home::trusted_mark(&marker, &trusted_path);
+        if let Ok(mut guard) = trust_cache.lock() {
+            *guard = Some((stamp, ok));
+        }
+        ok
+    };
     let authorized = || {
-        let Ok(s) = control.read() else {
+        let Ok(s) = read_status_cached() else {
             return Access::Revoked;
         };
         let granted = grants::allow_delivery(
             &grants::Grant {
                 user_activated: s.live(),
-                trusted: home::trusted_mark(&marker, &trusted_path),
+                trusted: trusted_cached(),
                 package_approved: s.id == m.id && s.version == m.version,
                 approved_generation: epoch,
                 current_generation: s.generation,
@@ -370,10 +413,7 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
         let mut log = journal::Journal::begin(board, epoch)?;
         let run = (|| -> Result<()> {
             let mut initial = Some(log.initial(&mut projector)?);
-            ensure!(
-                authorized() == Access::Active && home::trusted(board)?,
-                "revoked"
-            );
+            ensure!(authorized() == Access::Active, "revoked");
             let child = launch(&checked.image)?;
             audit.record(json!({"action":"launched"}));
             session::run(
@@ -407,10 +447,7 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
                     if stopping {
                         return Ok(None);
                     }
-                    ensure!(
-                        authorized() != Access::Revoked && home::trusted(board)?,
-                        "revoked"
-                    );
+                    ensure!(authorized() != Access::Revoked, "revoked");
                     if let Some(snapshot) = initial.take() {
                         return Ok(Some(session::Batch::Snapshot(snapshot)));
                     }

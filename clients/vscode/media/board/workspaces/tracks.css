@@ -4,17 +4,15 @@
  *   media/board/workspaces/tracks.css
  * Changed: lanes are canvases drawn by kind of activity; sizes come from columns and panes a person sets (time.css).
  */
-[data-workspace=tracks] .ws-frame :is(button, .find, .b) { border-radius: 3px; }
 .tr-studio { height: 100%; min-height: 420px; display: grid; grid-template-rows: auto auto minmax(110px, 1fr) auto minmax(90px, var(--tr-dock, 36%)); }
 .tr-seek { flex: 1 1 120px; min-width: 60px; accent-color: var(--w-accent); height: 24px; margin: 0; cursor: ew-resize; }
 .tr-clock { min-width: 62px; text-align: center; font: 550 12px var(--w-mono); color: var(--w-accent); }
-.tr-key { display: flex; align-items: center; gap: 12px; padding: 3px 10px; border-bottom: 1px solid var(--w-rule); }
-.tr-read { flex: 1 1 200px; min-width: 0; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font: 12px var(--w-mono); color: var(--w-muted); }
 .tr-lanes { position: relative; min-height: 0; } .tr-scroll { position: relative; height: 100%; isolation: isolate; }
 .tr-axis { position: absolute; inset: 0; width: 100%; height: 100%; }
 /* The heading of the time column is only its scale: a word in it would push the times off their places. */
 .tk-c-time.tk-h > .tk-grip { position: absolute; z-index: 2; right: 0; inset-block: 0; background: linear-gradient(to right, transparent, var(--w-surface) 14px); padding-left: 20px; }
 .tr-row { height: calc(48px * max(.8, var(--w-space))); min-height: 34px; border-bottom: 1px solid var(--w-rule); --tr-color: var(--tone);
+  contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 48px;
   &[data-color=provider] { --tr-color: var(--agent); } &.tr-on { background: var(--w-spot); }
   > .tk-cell { display: flex; align-items: center; border-right: 1px solid var(--w-rule); } > .tk-c-time { border-right: 0; } }
 .vs .tr-row .ws-title.tr-task { display: flex; width: 100%; height: 100%; align-items: center; padding: 3px 9px; border-left: 3px solid var(--tr-color); border-radius: 0; &:hover { background: var(--w-soft); } }
@@ -26,7 +24,6 @@
 .tr-lane { position: relative; cursor: crosshair; touch-action: pan-y; background: var(--tr-lines, none); .tr-pan & { cursor: grabbing; } }
 .tr-hair { position: absolute; top: 0; width: 1px; background: var(--w-accent); pointer-events: none; z-index: 4; }
 .tr-log { padding-bottom: 6px; &.tr-none::before { content: "Nothing in the time shown"; display: block; padding: 12px; color: var(--w-muted); font-size: 13px; } }
-.tk-pane-top .ws-btn.tr-solo { min-height: 22px; padding: 1px 8px; font: 500 12px var(--w-ui); border-color: var(--w-rule); }
 .vs .ws-btn.tr-entry { width: 100%; display: grid; grid-template-columns: 40px 12px minmax(0, 1.6fr) 52px minmax(0, 1fr); gap: 8px; justify-content: stretch; min-height: 25px; padding: 2px 10px; border-radius: 0; font: 12px/1.3 var(--w-ui); contain: layout style;
   span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; } :is(.tr-time, .tr-took, .tr-who) { color: var(--w-muted); } .tr-took { text-align: right; } .tr-glyph { text-align: center; font-weight: 700; overflow: visible; } &[aria-pressed=true] { background: var(--w-spot); } }
 .vs .tr-long .ws-btn.tr-entry { grid-template-columns: 98px 12px minmax(0, 1.6fr) 52px minmax(0, 1fr); }

@@ -131,7 +131,13 @@ pub(super) struct Journal<'a> {
     expires: i64,
     renewed: Instant,
     cut: Option<i64>,
+    seen_data_version: Option<i64>,
+    seen_schema_version: Option<i64>,
     closed: bool,
+}
+
+fn pragma_i64(db: &Connection, name: &str) -> Result<i64> {
+    Ok(db.query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))?)
 }
 
 impl<'a> Journal<'a> {
@@ -146,6 +152,8 @@ impl<'a> Journal<'a> {
             expires,
             renewed,
             cut: None,
+            seen_data_version: None,
+            seen_schema_version: None,
             closed: false,
         })
     }
@@ -153,12 +161,16 @@ impl<'a> Journal<'a> {
     pub(super) fn initial(&mut self, projector: &mut Projector) -> Result<Vec<Value>> {
         ensure!(self.cut.is_none(), "invalid_request");
         let db = self.board.conn();
+        let dv = pragma_i64(db, "data_version")?;
+        let sv = pragma_i64(db, "schema_version")?;
         let tx = db.unchecked_transaction()?;
         let (cut, _) = head(&tx, &self.schema, self.expires, self.renewed)?;
         // Projector uses this very connection, so the SELECT shares the cut.
         let initial = projector.snapshot(self.board)?;
         tx.commit()?;
         self.cut = Some(cut);
+        self.seen_data_version = Some(dv);
+        self.seen_schema_version = Some(sv);
         Ok(initial)
     }
 
@@ -168,6 +180,11 @@ impl<'a> Journal<'a> {
         let db = self.board.conn();
         // Keep ordinary polls read-only. Reserve a writer only when renewing.
         let renew = self.renewed.elapsed() >= Duration::from_secs(5);
+        let dv = pragma_i64(db, "data_version")?;
+        let sv = pragma_i64(db, "schema_version")?;
+        if !renew && self.seen_data_version == Some(dv) && self.seen_schema_version == Some(sv) {
+            return Ok(Vec::new());
+        }
         let behavior = if renew {
             TransactionBehavior::Immediate
         } else {
@@ -196,6 +213,8 @@ impl<'a> Journal<'a> {
         }
         ensure!(home::trusted(self.board)?, "revoked");
         self.cut = Some(next);
+        self.seen_data_version = Some(dv);
+        self.seen_schema_version = Some(sv);
         Ok(changes)
     }
 

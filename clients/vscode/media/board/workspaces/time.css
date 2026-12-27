@@ -30,7 +30,12 @@
   &::after { content: ""; position: absolute; background: var(--w-rule); transition: background-color .12s; } &:is(:hover, :focus-visible)::after { background: var(--w-accent); } }
 .tk-edge-x { width: 9px; cursor: col-resize; &::after { inset: 0 4px; } } .tk-edge-y { height: 9px; cursor: row-resize; &::after { inset: 4px 0; } }
 .tk-h .tk-edge { position: absolute; right: -5px; inset-block: 0; &::after { background: transparent; inset: 0 3px; } &:is(:hover, :focus-visible)::after { background: var(--w-accent); } }
-body.tk-pulling { user-select: none; cursor: grabbing; &:has(.tk-edge-x:active) { cursor: col-resize; } &:has(.tk-edge-y:active) { cursor: row-resize; } }
+body.tk-pulling { user-select: none; cursor: grabbing; &.tk-pull-x { cursor: col-resize; } &.tk-pull-y { cursor: row-resize; } }
+:is([data-workspace=tracks], [data-workspace=rundown]) .ws-frame :is(button, .find, .b) { border-radius: 3px; }
+:is([data-workspace=timesheet], [data-workspace=rails]) .ws-frame :is(button, .find, .b) { border-radius: 4px; }
+:is(.tr-key, .ts-key, .ra-key, .rd-key) { display: flex; align-items: center; gap: 12px; padding: 3px 10px; border-bottom: 1px solid var(--w-rule); }
+:is(.tr-read, .ts-read, .ra-read, .rd-read) { flex: 1 1 200px; min-width: 0; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font: 12px var(--w-mono); color: var(--w-muted); }
+.tk-pane-top .ws-btn:is(.tr-solo, .ra-solo) { min-height: 22px; padding: 1px 8px; font: 500 12px var(--w-ui); border-color: var(--w-rule); white-space: nowrap; }
 
 /* Panes beside each other, or under each other in a narrow board. */
 .tk-dock { display: flex; min-width: 0; min-height: 0; height: 100%; width: 100%; } .tk-dock-y { flex-direction: column; }

@@ -5,11 +5,12 @@
 //! r-spring/entomatical `development/entomatica` at 1a7e7f0 (GNU GPL version 3, by its LICENSE
 //! file). Clean Rust implementation; parks no task, sweeps no process, skips Node/WSL/speech.
 use crate::board::Board;
-use crate::session::{branched, folder};
+use crate::session::folder;
 use crate::util::{path, proc};
 use crate::{home, program, provider};
 use anyhow::Result;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
@@ -70,11 +71,29 @@ fn board(db: &mut Board, checks: &mut Vec<Value>) -> Result<()> {
     });
     let snap = db.snapshot_readonly()?;
     checks.push(item("slots", "Slots", "ok", format!("{} of {} in use, {} task{}", snap.occupied, snap.limit, snap.tasks.len(), if snap.tasks.len() == 1 { "" } else { "s" })));
+    let mut branch_ids = HashSet::new();
+    let mut branch_names = Vec::new();
+    let mut branch_err = None;
+    match proc::git_cmd(&project).args(["for-each-ref", "--format=%(refname:short)", "refs/heads/entomatica/"]).output() {
+        Ok(out) if out.status.success() => {
+            for name in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(id) = name.strip_prefix("entomatica/").and_then(|n| n.parse::<u32>().ok()) {
+                    branch_ids.insert(id);
+                    branch_names.push((id, name.to_owned()));
+                }
+            }
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            branch_err = Some(if err.is_empty() { format!("git for-each-ref exited with {}", out.status) } else { format!("git for-each-ref failed: {err}") });
+        }
+        Err(e) => branch_err = Some(format!("Could not run git for-each-ref: {e}")),
+    }
     for t in &snap.tasks {
         if t.state == "interrupted" {
             checks.push(item("interrupted", "A session that lost its owner", "warn", format!("#{} \"{}\": look at its terminal and its program, then  entomatica resolve {}", t.id, t.title, t.id)));
         }
-        if t.isolated && t.state != "done" && branched(&project, &format!("entomatica/{}", t.id)) && !folder(&project, t.id).is_dir() {
+        if t.isolated && t.state != "done" && branch_ids.contains(&t.id) && !folder(&project, t.id).is_dir() {
             checks.push(item("no-folder", "A task whose folder is gone", "warn", format!("#{} \"{}\" has its branch and no folder. Starting it again makes the folder; entomatica finish {} brings the branch in", t.id, t.title, t.id)));
         }
     }
@@ -90,20 +109,15 @@ fn board(db: &mut Board, checks: &mut Vec<Value>) -> Result<()> {
             }
         }
     }
-    match proc::git_cmd(&project).args(["for-each-ref", "--format=%(refname:short)", "refs/heads/entomatica/"]).output() {
-        Ok(out) if out.status.success() => {
-            for name in String::from_utf8_lossy(&out.stdout).lines() {
-                if name.strip_prefix("entomatica/").and_then(|n| n.parse::<u32>().ok()).is_some_and(|id| !known(id)) {
+    match branch_err {
+        None => {
+            for (id, name) in branch_names {
+                if !known(id) {
                     checks.push(item("left-branch", "A branch no task owns", "warn", format!("{name} belongs to no task. If its work is merged or unwanted: git branch -d {name}")));
                 }
             }
         }
-        Ok(out) => {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            let detail = if err.is_empty() { format!("git for-each-ref exited with {}", out.status) } else { format!("git for-each-ref failed: {err}") };
-            checks.push(item("left-branch", "Branches left behind", "warn", detail));
-        }
-        Err(e) => checks.push(item("left-branch", "Branches left behind", "warn", format!("Could not run git for-each-ref: {e}"))),
+        Some(detail) => checks.push(item("left-branch", "Branches left behind", "warn", detail)),
     }
     let failures = crate::faults::read(db, 500).map(|a| a.len()).unwrap_or(0);
     if failures > 0 {

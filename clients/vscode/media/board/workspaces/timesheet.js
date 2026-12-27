@@ -125,8 +125,9 @@ Entomatica.register({
       const a = Math.min(b - 60000, span ? b - span : id === "all" ? from() : new Date(b).setHours(0, 0, 0, 0)); return { a, b, span: b - a };
     };
     v.stat = (t, r) => {
-      const rec = T.of(t, r.b), c = v.stats.get(t.id); if (c && c.rec === rec && c.a === r.a && c.b === r.b) return c;
-      const s = B.read(t, rec, r.a, r.b); Object.assign(s, { rec, a: r.a, b: r.b, all: B.total(s.ms, (k) => k !== "off") }); v.stats.set(t.id, s); return s;
+      const rec = T.of(t, r.b), isLive = t.status !== "done" && (t.state === "running" || t.state === "starting"), bKey = isLive ? r.b : rec.lastTs;
+      const c = v.stats.get(t.id); if (c && c.rec === rec && c.a === r.a && c.bKey === bKey) return c;
+      const s = B.read(t, rec, r.a, r.b); Object.assign(s, { rec, a: r.a, b: r.b, bKey, all: B.total(s.ms, (k) => k !== "off") }); v.stats.set(t.id, s); return s;
     };
     v.picked = (s) => { const only = v.legend.only; return only ? B.total(s.ms, (k) => only.has(k)) : s.work; };
     // Rows hold their places while a person is at them, and take the new ones when the pointer has left.
@@ -186,20 +187,23 @@ Entomatica.register({
   },
   render(ui, v) {
     const T = BoardTime, B = BoardSheet, { h, box, text, view, profile } = ui, tasks = T.scoped(ui);
-    const byId = new Map(tasks.map((x) => [x.id, x])); v.tasks = tasks; T.want(tasks);
+    const byId = new Map(tasks.map((x) => [x.id, x])); v.tasks = tasks; v.byId = byId; v.rowById ||= new Map(); T.want(tasks);
     for (const m of [v.stats, v.at]) for (const id of [...m.keys()]) if (!byId.has(id)) m.delete(id);
     v.cols.sync(); v.heads(); v.dock.sync(); v.split.sync(); v.sumSplit.sync(); v.follow.sync();
     const pickRow = (id) => { if (!v.pulled && !String(getSelection())) v.pick(id); };
-    v.rows = (list) => reconcileKeyed(v.body, list, (x) => x.id, (x) => `${x.title}|${ui.phase(x)}|${ui.agent(x)}|${v.cols.sig()}`, (x) => {
-      const withNow = v.cols.ids().includes("now"), p = { swatch: T.swatch("off"), words: text("ts-words", ""), bar: B.newBar(), nums: {} }, canvas = p.canvas = h("canvas", { className: "ts-canvas" });
-      const under = withNow ? text("ts-under", `#${x.id} · ${ui.providerName(x)} · ${ui.names[ui.phase(x)]}`) : box("ts-under ts-now", p.swatch, p.words);
-      p.strip = h("button", { type: "button", className: "ts-strip", ariaLabel: `Turns of ${x.title}. Arrow keys go from one to the next`, data: { focusKey: `turns:${x.id}`, strip: x.id }, onclick: (e) => { e.stopPropagation(); if (v.pulled) return; const at = e.detail ? v.itemAt(x.id, e.clientX) : null; v.pick(x.id, at?.turn?.id || (at?.after ? "after" : 0)); } }, canvas);
-      p.strip.addEventListener("keydown", (e) => { const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (!by || e.altKey) return; e.preventDefault(); e.stopPropagation(); const all = v.stat(byIdNow(x.id), v.range()).turns; if (!all.length) return; const i = all.findIndex((q) => v.turn === `${x.id}:${q.id}`); v.pick(x.id, all[i < 0 ? all.length - 1 : Math.max(0, Math.min(all.length - 1, i + by))].id); });
-      const cells = { session: box("", ui.title(x, () => v.pick(x.id), "ts-task", box("ts-label", text("", x.title, "strong"), under))), now: withNow ? box("ts-now", p.swatch, p.words) : box(""), share: box("ts-share", p.bar), turns: box("", p.strip) };
-      for (const id of ["worked", "waited", "other", "prompts", "tools", "fails", "longest"]) cells[id] = p.nums[id] = text("ts-n tk-num", "");
-      const row = ui.item(x, "ts-row tk-cols", v.cols.cells(cells)); row.addEventListener("click", (e) => { if (!e.target.closest("button")) pickRow(x.id); }); row._p = p; return row;
-    });
-    const byIdNow = (id) => v.tasks.find((x) => x.id === id);
+    v.rows = (list) => {
+      reconcileKeyed(v.body, list, (x) => x.id, (x) => `${x.title}|${ui.phase(x)}|${ui.agent(x)}|${v.cols.sig()}`, (x) => {
+        const withNow = v.cols.ids().includes("now"), p = { swatch: T.swatch("off"), words: text("ts-words", ""), bar: B.newBar(), nums: {} }, canvas = p.canvas = h("canvas", { className: "ts-canvas" });
+        const under = withNow ? text("ts-under", `#${x.id} · ${ui.providerName(x)} · ${ui.names[ui.phase(x)]}`) : box("ts-under ts-now", p.swatch, p.words);
+        p.strip = h("button", { type: "button", className: "ts-strip", ariaLabel: `Turns of ${x.title}. Arrow keys go from one to the next`, data: { focusKey: `turns:${x.id}`, strip: x.id }, onclick: (e) => { e.stopPropagation(); if (v.pulled) return; const at = e.detail ? v.itemAt(x.id, e.clientX) : null; v.pick(x.id, at?.turn?.id || (at?.after ? "after" : 0)); } }, canvas);
+        p.strip.addEventListener("keydown", (e) => { const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (!by || e.altKey) return; e.preventDefault(); e.stopPropagation(); const all = v.stat(v.byId.get(x.id), v.range()).turns; if (!all.length) return; const i = all.findIndex((q) => v.turn === `${x.id}:${q.id}`); v.pick(x.id, all[i < 0 ? all.length - 1 : Math.max(0, Math.min(all.length - 1, i + by))].id); });
+        const cells = { session: box("", ui.title(x, () => v.pick(x.id), "ts-task", box("ts-label", text("", x.title, "strong"), under))), now: withNow ? box("ts-now", p.swatch, p.words) : box(""), share: box("ts-share", p.bar), turns: box("", p.strip) };
+        for (const id of ["worked", "waited", "other", "prompts", "tools", "fails", "longest"]) cells[id] = p.nums[id] = text("ts-n tk-num", "");
+        const row = ui.item(x, "ts-row tk-cols", v.cols.cells(cells)); row.addEventListener("click", (e) => { if (!e.target.closest("button")) pickRow(x.id); }); row._p = p; return row;
+      });
+      v.rowById = new Map(); for (const row of v.body.children) v.rowById.set(row.dataset.id, row._p);
+    };
+    const byIdNow = (id) => v.byId.get(id);
     const list = v.arrange(v.sortedBy !== `${view.scope}|${ui.filter}`); v.sortedBy = `${view.scope}|${ui.filter}`; v.rows(list);
     // Nobody picked one yet: the first row, and it stays that one when the order changes.
     const chosen = tasks.includes(ui.selected) && ui.selected.id === ui.inspected ? ui.selected : byId.get(v.auto) || list[0] || null; v.auto = chosen?.id; v.chosen = chosen; ui.scope(list, chosen);
@@ -208,25 +212,27 @@ Entomatica.register({
     v.draw = () => {
       const r = v.range(), only = v.legend.only, ink = T.inks(ui.root), port = v.table.getBoundingClientRect(), rows = [], sums = {}, big = { all: 1, best: 1 };
       let work = 0, you = 0, fails = 0, open = 0; v.worst = null; v.shown = r;
-      for (const row of v.body.children) {
-        const x = byIdNow(row.dataset.id); if (!x) continue; const s = v.stat(x, r); rows.push([row, x, s]);
+      // Batch all geometry reads before any DOM write to prevent per-row forced reflow.
+      const rowNodes = [...v.body.children], rects = rowNodes.map((row) => row.getBoundingClientRect()), sizes = rowNodes.map((row) => [row._p.canvas.clientWidth, row._p.canvas.clientHeight]);
+      for (let i = 0; i < rowNodes.length; i++) {
+        const row = rowNodes[i], x = byIdNow(row.dataset.id); if (!x) continue; const s = v.stat(x, r); rows.push([row, x, s, rects[i], sizes[i][0], sizes[i][1]]);
         for (const k in s.ms) sums[k] = (sums[k] || 0) + s.ms[k];
         work += s.work; you += s.you; fails += s.fails; if (s.live) open += s.turns[s.turns.length - 1].open; big.all = Math.max(big.all, s.all); big.best = Math.max(big.best, s.best);
         if (s.longest > (v.worst?.ms || 0)) v.worst = { id: x.id, at: s.longestAt, ms: s.longest, title: x.title };
       }
       // Bars grow when there is room, by one measure for all rows, so that widths still compare.
-      const wide = rows[0]?.[0]._p.canvas.clientWidth || 0, most = Math.max(1, ...rows.map(([, , s]) => v.lay(s, 1).wide)), scale = Math.max(1, Math.min(2.5, Math.floor(wide / most * 2) / 2));
-      for (const [row, x, s] of rows) {
-        const p = row._p, n = T.nowOf(x), dash = (ms) => (ms >= 500 ? T.dur(ms) : "–"), some = (c) => (c ? String(c) : "–");
+      const wide = rows[0]?.[4] || 0, most = Math.max(1, ...rows.map(([, , s]) => v.lay(s, 1).wide)), scale = Math.max(1, Math.min(2.5, Math.floor(wide / most * 2) / 2));
+      for (const [row, x, s, b, cw, ch] of rows) {
+        const p = row._p, st = T.nowStatus(x), dash = (ms) => (ms >= 500 ? T.dur(ms) : "–"), some = (c) => (c ? String(c) : "–");
         row.classList.toggle("ts-on", x === v.chosen);
-        if (p.swatch.dataset.k !== n.k) p.swatch.dataset.k = n.k;
-        setText(p.words, n.busy && n.ms > 1500 ? `${n.words} · ${T.dur(n.ms)} ago` : `${n.words}${n.ms ? ` · ${T.dur(n.ms)}` : ""}`); p.words.classList.toggle("ts-calls", !!n.quiet || n.k === "ask");
+        if (p.swatch.dataset.k !== st.n.k) p.swatch.dataset.k = st.n.k;
+        setText(p.words, st.text); p.words.classList.toggle("ts-calls", st.quiet);
         const vals = { worked: dash(v.picked(s)), waited: dash(s.you), other: dash(s.machine), prompts: some(s.prompts), tools: some(s.tools), fails: some(s.fails), longest: dash(s.longest) };
         for (const id in vals) setText(p.nums[id], vals[id]);
-        const b = row.getBoundingClientRect(); if (b.bottom < port.top || b.top > port.bottom) continue;
+        if (b.bottom < port.top || b.top > port.bottom) continue;
         B.fill(p.bar, s.ms, s.live ? s.turns[s.turns.length - 1].open : 0, only);
         const len = `${view.compare === "all" ? Math.max(1, Math.round(1000 * s.all / big.all) / 10) : 100}%`; if (p.bar.style.width !== len) p.bar.style.width = len;
-        v.strip(p, x, s, scale, big.best, ink, only);
+        v.strip(p, x, s, scale, big.best, ink, only, cw, ch);
       }
       v.legend.sync(sums); B.fill(v.all, sums, open, only);
       const c = v.count(rows, r); v.counted = c;
@@ -245,7 +251,7 @@ Entomatica.register({
       for (const [at, by] of ev) { if (n) any += at - was; was = at; n += by; peak = Math.max(peak, n); const last = steps[steps.length - 1]; if (last[0] === at) last[1] = n; else steps.push([at, n]); }
       return { steps, any, peak };
     };
-    const fit = (c) => { const w = c.clientWidth, hgt = c.clientHeight, dpr = window.devicePixelRatio || 1; if (!w || !hgt) return null; if (c.width !== Math.round(w * dpr) || c.height !== Math.round(hgt * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(hgt * dpr); } const g = c.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, hgt); return { g, w, h: hgt }; };
+    const fit = T.fitCanvas;
     v.plot = (c, r, ink) => {
       const f = fit(v.chart); if (!f) return; const { g, w } = f, foot = 15, base = f.h - foot, top = 5, px = (time) => (time - r.a) / r.span * w, y = (n) => base - n / Math.max(1, c.peak) * (base - top);
       g.font = "500 11px system-ui, sans-serif"; g.textBaseline = "middle";
@@ -274,15 +280,19 @@ Entomatica.register({
       wait(s.gap, null); kept.set(scale, out = { items, wide: x }); return out;
     };
     const stack = T.ORDER.filter((k) => T.KINDS[k].group === "work").sort((x, y) => T.KINDS[y].level - T.KINDS[x].level);
-    v.strip = (p, x, s, scale, best, ink, only) => {
-      const { items, wide } = v.lay(s, scale), w = p.canvas.clientWidth, hgt = p.canvas.clientHeight; if (!w || !hgt) return;
+    v.strip = (p, x, s, scale, best, ink, only, w = p.canvas.clientWidth, hgt = p.canvas.clientHeight) => {
+      const { items, wide } = v.lay(s, scale); if (!w || !hgt) return;
       const end = wide - w, held = !v.follow.on && v.at.get(x.id), from = held && items.find((i) => (i.turn?.id || 0) === held.id && !!i.bar === held.bar);
       const left = from ? Math.max(Math.min(0, end), Math.min(end, from.x + held.dx)) : end; p.left = left; p.laid = items; p.end = end;
       if (!from) v.hold(x.id, p);
-      const sel = v.turn?.startsWith(`${x.id}:`) ? v.turn.slice(x.id.length + 1) : "", sig = `${s.b}|${s.a}|${w}|${hgt}|${left}|${scale}|${best}|${sel}|${only ? [...only] : ""}|${ink.bg}${ink.edit}${ink.accent}|${window.devicePixelRatio}`;
+      const sel = v.turn?.startsWith(`${x.id}:`) ? v.turn.slice(x.id.length + 1) : "", sig = `${s.bKey}|${s.a}|${w}|${hgt}|${left}|${scale}|${best}|${sel}|${only ? [...only] : ""}|${ink.bg}${ink.edit}${ink.accent}|${window.devicePixelRatio}`;
       if (p.rec === s.rec && p.sig === sig) return; p.rec = s.rec; p.sig = sig;
-      const picksFirst = only && [...stack.filter((k) => only.has(k)), ...stack.filter((k) => !only.has(k))], { g } = fit(p.canvas), base = hgt - 4, tall = base - 2, top = profile.options.heights === "session" ? s.best || 1 : best, paleOf = (k) => (only && !only.has(k) ? .14 : 1);
-      const hatched = (k, x0, y, wd, ht, solid) => { g.globalAlpha = (solid ? 1 : .2) * paleOf(k); g.fillStyle = ink[k]; g.fillRect(x0, y, wd, ht); g.globalAlpha = paleOf(k); g.save(); g.beginPath(); g.rect(x0, y, wd, ht); g.clip(); g.strokeStyle = solid ? ink.bg : ink[k]; g.lineWidth = 1.2; g.beginPath(); for (let q = x0 - ht - (x0 - ht) % 5; q < x0 + wd; q += 5) { g.moveTo(q, y + ht); g.lineTo(q + ht, y); } g.stroke(); g.restore(); g.globalAlpha = 1; };
+      const picksFirst = only && [...stack.filter((k) => only.has(k)), ...stack.filter((k) => !only.has(k))], { g, dpr } = fit(p.canvas, w, hgt), base = hgt - 4, tall = base - 2, top = profile.options.heights === "session" ? s.best || 1 : best, paleOf = (k) => (only && !only.has(k) ? .14 : 1);
+      const hatched = (k, x0, y, wd, ht, solid) => {
+        g.globalAlpha = (solid ? 1 : .2) * paleOf(k); g.fillStyle = ink[k]; g.fillRect(x0, y, wd, ht);
+        g.globalAlpha = paleOf(k); g.fillStyle = T.hatch(g, solid ? ink.bg : ink[k], dpr);
+        g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.fillRect(x0 * dpr, y * dpr, wd * dpr, ht * dpr); g.restore(); g.globalAlpha = 1;
+      };
       for (const i of items) {
         const x0 = i.x - left; if (x0 + i.w < 0) continue; if (x0 > w) break;
         const on = sel && (i.bar ? String(i.turn.id) === sel : i.after && sel === "after"); if (on) { g.globalAlpha = .3; g.fillStyle = ink.accent; g.fillRect(x0 - 1, 0, i.w + 2, hgt); g.globalAlpha = 1; g.fillRect(x0 - 1, hgt - 2, i.w + 2, 2); }
@@ -298,7 +308,7 @@ Entomatica.register({
     };
     // Where the left edge stands, by the turn that is there: turns that come in at the right do not move it.
     v.hold = (id, p) => { const i = p.laid.find((q) => q.x + q.w > p.left) || p.laid[0]; if (i) v.at.set(id, { id: i.turn?.id || 0, bar: !!i.bar, dx: p.left - i.x }); };
-    const partsOf = (id) => [...v.body.children].find((r) => r.dataset.id === id)?._p;
+    const partsOf = (id) => v.rowById?.get(id);
     v.slide = (id, by) => {
       const p = partsOf(id); if (!p?.laid || p.end <= 0) return; const to = Math.max(0, Math.min(p.end, p.left + by));
       if (to >= p.end - 1) { if (by > 0) v.follow.resume(); return; }

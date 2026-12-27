@@ -248,21 +248,19 @@ struct HistoryCache {
 
 impl HistoryCache {
     fn runs_sig(db: &Board) -> (i64, i64, i64, i64, i64, i64) {
-        let (cnt, max_id, max_end, open_cnt): (i64, i64, i64, i64) = db.conn()
-            .query_row(
-                "SELECT count(*), coalesce(max(id), 0), coalesce(max(ended), 0), coalesce(sum(CASE WHEN ended IS NULL THEN 1 ELSE 0 END), 0) FROM runs",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        let (cnt, max_start, max_end, open_cnt): (i64, i64, i64, i64) = db.conn()
+            .prepare_cached(
+                "SELECT count(*), coalesce(max(started), 0), coalesce(max(ended), 0), coalesce(sum(CASE WHEN ended IS NULL THEN 1 ELSE 0 END), 0) FROM runs",
             )
+            .and_then(|mut s| s.query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))
             .unwrap_or((0, 0, 0, 0));
         let (lost_cnt, lost_len): (i64, i64) = db.conn()
-            .query_row(
+            .prepare_cached(
                 "SELECT count(*), coalesce(sum(length(value)), 0) FROM facts WHERE key='runs.lost'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
             )
+            .and_then(|mut s| s.query_row([], |r| Ok((r.get(0)?, r.get(1)?))))
             .unwrap_or((0, 0));
-        (cnt, max_id, max_end, open_cnt, lost_cnt, lost_len)
+        (cnt, max_start, max_end, open_cnt, lost_cnt, lost_len)
     }
 
     fn fill(&mut self, db: &Board, tasks: &mut [crate::board::Task], usage_stamp: Option<(SystemTime, u64)>, force: bool) -> Result<()> {
@@ -286,12 +284,54 @@ impl HistoryCache {
     }
 }
 
+#[derive(Default)]
+struct TrustCache {
+    checked: bool,
+    board_id: Option<String>,
+    marker_file: Option<PathBuf>,
+    project: String,
+    stamp: Option<(SystemTime, u64)>,
+    trusted: bool,
+}
+
+impl TrustCache {
+    fn invalidate(&mut self) { self.checked = false; }
+    fn check(&mut self, db: &Board) -> bool {
+        let cur_id = db.pref("board").ok().flatten();
+        if !self.checked || cur_id != self.board_id {
+            self.checked = true;
+            self.board_id = cur_id;
+            self.stamp = None;
+            match home::mark(db).ok().flatten() {
+                Some((f, p)) => { self.marker_file = Some(f); self.project = p; }
+                None => { self.marker_file = None; self.project.clear(); self.trusted = false; return false; }
+            }
+            let now_stamp = stamp(self.marker_file.as_ref());
+            self.stamp = now_stamp;
+            self.trusted = self.marker_file.as_deref().is_some_and(|f| home::trusted_mark(f, &self.project));
+            return self.trusted;
+        }
+        let Some(ref file) = self.marker_file else { self.trusted = false; return false; };
+        let now_stamp = stamp(Some(file));
+        if now_stamp != self.stamp {
+            self.stamp = now_stamp;
+            self.trusted = home::trusted_mark(file, &self.project);
+        }
+        self.trusted
+    }
+    fn check_changed(&mut self, db: &Board) -> bool {
+        let prev = self.trusted;
+        self.check(db) != prev
+    }
+}
+
 fn send_board(
     db: &mut Board, feed: &mut Feed, tracked: &mut Tracked<(Snapshot, bool)>,
-    history_cache: &mut HistoryCache, usage_stamp: Option<(SystemTime, u64)>, force: bool,
+    history_cache: &mut HistoryCache, trust_cache: &mut TrustCache,
+    usage_stamp: Option<(SystemTime, u64)>, force: bool,
 ) -> io::Result<bool> {
-    let trusted = home::trusted(db).unwrap_or(false);
-    let mut snap = match if trusted { db.snapshot() } else { db.snapshot_readonly() } {
+    let trusted = trust_cache.check(db);
+    let mut snap = match if trusted { db.snapshot_with_trust(true) } else { db.snapshot_readonly_with_trust(false) } {
         Ok(s) => s,
         Err(e) => { feed.error(format!("Cannot read the board: {e:#}"))?; return Ok(false); }
     };
@@ -327,9 +367,10 @@ impl Drop for ThreadCountGuard {
 /// Reusable per-watched-task screen workers (strictly <= MOST_WATCHED OS threads, single in-flight
 /// probe per task ID) so silent or hung holders can never leak OS threads.
 struct Screens {
-    answers: Sender<(u32, u64, Option<String>)>,
-    answered: Receiver<(u32, u64, Option<String>)>,
+    answers: Sender<(u32, u64, Result<String, ()>)>,
+    answered: Receiver<(u32, u64, Result<String, ()>)>,
     workers: HashMap<u32, ScreenWorker>,
+    endpoints: HashMap<u32, (u32, Endpoint)>,
     active_threads: Arc<AtomicUsize>,
     next_gen: u64,
     asked: HashMap<u32, (u64, Instant)>,
@@ -340,13 +381,15 @@ impl Screens {
     fn new() -> Self {
         let (answers, answered) = mpsc::channel();
         Self {
-            answers, answered, workers: HashMap::new(),
+            answers, answered, workers: HashMap::new(), endpoints: HashMap::new(),
             active_threads: Arc::new(AtomicUsize::new(0)),
             next_gen: 0, asked: HashMap::new(), shown: HashMap::new(),
         }
     }
+    fn invalidate_endpoints(&mut self) { self.endpoints.clear(); }
     fn retain_watched(&mut self, w: &[u32]) {
         self.shown.retain(|id, _| w.contains(id));
+        self.endpoints.retain(|id, _| w.contains(id));
         self.workers.retain(|id, slot| w.contains(id) || slot.busy.load(Ordering::Acquire));
     }
     fn tell(&mut self, feed: &mut Feed, id: u32, text: Option<String>) -> io::Result<()> {
@@ -365,9 +408,13 @@ impl Screens {
         Ok(())
     }
     fn collect(&mut self, feed: &mut Feed, watched: &[u32]) -> io::Result<()> {
-        while let Ok((id, gen, text)) = self.answered.try_recv() {
+        while let Ok((id, gen, outcome)) = self.answered.try_recv() {
             if self.asked.get(&id).is_some_and(|&(cur, _)| cur == gen) {
                 self.asked.remove(&id);
+                let text = match outcome {
+                    Ok(t) => Some(t),
+                    Err(()) => { self.endpoints.remove(&id); None }
+                };
                 if watched.contains(&id) { self.tell(feed, id, text)?; }
             }
         }
@@ -380,15 +427,29 @@ impl Screens {
             }
         }
         for id in silent { self.tell(feed, id, None)?; }
-        for id in expired { self.asked.remove(&id); }
+        for id in expired { self.asked.remove(&id); self.endpoints.remove(&id); }
         self.workers.retain(|id, slot| watched.contains(id) || slot.busy.load(Ordering::Acquire));
         Ok(())
     }
-    fn ask(&mut self, db: &Board, feed: &mut Feed, watched: &[u32], lines: u16) -> io::Result<()> {
+    fn ask(&mut self, db: &Board, feed: &mut Feed, watched: &[u32], lines: u16, attempts: &HashMap<u32, u32>) -> io::Result<()> {
         for &id in watched {
             if self.asked.contains_key(&id) { continue; }
             if self.workers.get(&id).is_some_and(|w| w.busy.load(Ordering::Acquire)) { continue; }
-            let Ok(ep) = db.endpoint(id) else { self.tell(feed, id, None)?; continue };
+            let cur_attempt = attempts.get(&id).copied().unwrap_or(0);
+            let ep = match self.endpoints.get(&id).filter(|(att, _)| *att == cur_attempt && cur_attempt > 0) {
+                Some((_, cached)) => cached.duplicate(),
+                None => match db.endpoint(id) {
+                    Ok(fresh) => {
+                        if cur_attempt > 0 { self.endpoints.insert(id, (cur_attempt, fresh.duplicate())); }
+                        fresh
+                    }
+                    Err(_) => {
+                        self.endpoints.remove(&id);
+                        self.tell(feed, id, None)?;
+                        continue;
+                    }
+                },
+            };
             self.next_gen = self.next_gen.wrapping_add(1);
             let gen = self.next_gen;
             if !self.workers.contains_key(&id) {
@@ -403,7 +464,7 @@ impl Screens {
                     let _guard = ThreadCountGuard(count);
                     while let Ok((g, ep, r)) = req_rx.recv() {
                         busy_t.store(true, Ordering::Release);
-                        let res = attach::screen_at(&ep, r).ok();
+                        let res = attach::screen_at(&ep, r).map_err(|_| ());
                         busy_t.store(false, Ordering::Release);
                         if answers.send((id, g, res)).is_err() { break; }
                     }
@@ -422,17 +483,28 @@ impl Screens {
     }
 }
 
-// What a client shows for a task it has open, sent when it changes. Each is read again at every look,
-// whatever the task's `updated` says: the results of its checks, why a hold ended and what its
-// session's record says all change without it.
+// What a client shows for a task it has open, sent when it changes. Skips DB reads when neither
+// `data_version` nor the task's transcript `(mtime, len)` changed since the last send.
 fn details(
-    db: &Board, feed: &mut Feed, opened: &[u32], sent: &mut HashMap<u32, Value>, readers: &mut HashMap<u32, TranscriptCursor>,
+    db: &Board, feed: &mut Feed, opened: &[u32], version_changed: bool,
+    sent: &mut HashMap<u32, Value>, readers: &mut HashMap<u32, TranscriptCursor>,
+    transcript_stamps: &mut HashMap<u32, (PathBuf, Option<(SystemTime, u64)>)>,
 ) -> io::Result<()> {
     readers.retain(|id, _| opened.contains(id));
+    transcript_stamps.retain(|id, _| opened.contains(id));
     for &id in opened {
+        if !version_changed && sent.contains_key(&id) {
+            match transcript_stamps.get(&id) {
+                Some((path, old_stamp)) if stamp(Some(path)) == *old_stamp => continue,
+                None => continue,
+                _ => {}
+            }
+        }
         match db.detail(id, false) {
             Ok(mut detail) => {
                 if let Some((kind, path)) = session::transcript(db, id) {
+                    let cur_stamp = stamp(Some(&path));
+                    transcript_stamps.insert(id, (path.clone(), cur_stamp));
                     let reader = match readers.remove(&id).filter(|c| c.path == path && c.provider == kind) {
                         Some(mut r) => { let _ = r.advance(); Some(r) }
                         None => TranscriptCursor::resume(db.fact(id, session::TRANSCRIPT_READER).ok().flatten().as_deref(), &path, kind).ok().map(|(r, _)| r),
@@ -443,6 +515,8 @@ fn details(
                         // Strictly read-only: keep transcript reader cursor in memory rather than writing facts.
                         readers.insert(id, reader);
                     }
+                } else {
+                    transcript_stamps.remove(&id);
                 }
                 if sent.get(&id) != Some(&detail) {
                     feed.send_coalesced("detail", format!("detail:{id}"), &detail)?;
@@ -470,8 +544,9 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
     let (mut seen, mut looked, mut sent_board) = (db.data_version().ok(), Instant::now(), Tracked::<(Snapshot, bool)>::new("board"));
     let usage_dir = usage::folder().ok();
     let mut history_cache = HistoryCache::default();
+    let mut trust_cache = TrustCache::default();
     let mut usage_stamp = stamp(usage_dir.as_ref());
-    send_board(db, feed, &mut sent_board, &mut history_cache, usage_stamp, true)?;
+    send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, usage_stamp, true)?;
     let mut cursor = match if backlog > 0 { db.latest(backlog) } else { Ok(Vec::new()) } {
         Ok(r) if !r.is_empty() => { let last = r[r.len() - 1].id; feed.send_keyed("events", "events", &r, None)?; last }
         // From the start, everything that ever happened would be told as new.
@@ -500,13 +575,16 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
     let (mut checked, mut look_stamp) = (Instant::now(), stamp(look_file.as_ref()));
     let mut sign_in_stamp: Vec<_> = sign_in_files.iter().map(|f| stamp(Some(f))).collect();
     look_t.update_res(feed, home::look(), "")?;
-    accounts_t.update(feed, limits::accounts())?;
-    limits_t.update(feed, limits::rows())?;
-    usage_t.update(feed, usage::rows())?;
+    let initial_accounts = home::accounts().unwrap_or_default();
+    accounts_t.update(feed, limits::accounts_for(&initial_accounts))?;
+    limits_t.update(feed, limits::rows_for(&initial_accounts))?;
+    usage_t.update(feed, usage::rows_for(&initial_accounts))?;
 
     let (mut watched, mut opened, mut lines) = (Vec::new(), Vec::new(), 0u16);
     let (mut screens, mut screened) = (Screens::new(), Instant::now());
     let (mut sent_details, mut readers) = (HashMap::new(), HashMap::new());
+    let mut transcript_stamps: HashMap<u32, (PathBuf, Option<(SystemTime, u64)>)> = HashMap::new();
+    let mut attempts_by_task: HashMap<u32, u32> = sent_board.sent.iter().flat_map(|(b, _)| b.tasks.iter().map(|t| (t.id, t.attempt))).collect();
     let (ask, told) = agents::watch();
     let (mut unfolded, mut processed) = (Vec::new(), None::<Instant>);
     let mut processes: HashMap<u32, procs::Shown> = HashMap::new();
@@ -517,25 +595,31 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
-        let (mut refresh, mut rescreen, mut reopened) = (false, false, false);
+        let (mut refresh, mut wake, mut rescreen, mut reopened, mut detail_version_changed) = (false, false, false, false, false);
         for line in first.into_iter().chain(requests.try_iter()) {
             if line.iter().all(u8::is_ascii_whitespace) { continue; }
             match serde_json::from_slice::<Request>(&line) {
                 Ok(r) if r.kind == "watch" => { push_uniq(&mut watched, r.ids); lines = r.lines.unwrap_or(0).min(MAX_WATCH_LINES); screens.retain_watched(&watched); rescreen = true; }
-                Ok(r) if r.kind == "detail" => { push_uniq(&mut opened, r.ids); sent_details.clear(); reopened = true; }
+                Ok(r) if r.kind == "detail" => { push_uniq(&mut opened, r.ids); sent_details.clear(); transcript_stamps.clear(); reopened = true; detail_version_changed = true; }
                 Ok(r) if r.kind == "processes" => { push_uniq(&mut unfolded, r.ids); processes.retain(|id, _| unfolded.contains(id)); processed = None; }
                 Ok(r) if r.kind == "agent_open" => { let _ = ask.send(Ask::Open(r.open.into_iter().map(|a| (a.id, a.agent)).collect())); }
                 Ok(r) if r.kind == "agent_before" => { let _ = ask.send(Ask::Before(r.id, r.agent, r.o)); }
                 Ok(r) if r.kind == "agent_entry" => { let _ = ask.send(Ask::Entry(r.id, r.agent, r.o, r.i)); }
-                Ok(r) if r.kind == "refresh" => { let _ = ask.send(Ask::Again); sent_details.clear(); processes.clear(); refresh = true; }
+                Ok(r) if r.kind == "wake" => { wake = true; }
+                Ok(r) if r.kind == "refresh" => { let _ = ask.send(Ask::Again); sent_details.clear(); transcript_stamps.clear(); processes.clear(); trust_cache.invalidate(); screens.invalidate_endpoints(); refresh = true; }
                 Ok(_) => {}
                 Err(e) => feed.error(format!("Unreadable request: {e}"))?,
             }
         }
         let version = match db.data_version() { Ok(v) => Some(v), Err(e) => { feed.error(format!("Cannot read the board: {e:#}"))?; None } };
-        if refresh || version != seen {
+        let wake_trust_changed = wake && trust_cache.check_changed(db);
+        if refresh || version != seen || wake_trust_changed {
             (seen, looked) = (version, Instant::now());
-            let board_changed = send_board(db, feed, &mut sent_board, &mut history_cache, usage_stamp, refresh)?;
+            let board_changed = send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, usage_stamp, refresh)?;
+            if board_changed || refresh {
+                screens.invalidate_endpoints();
+                attempts_by_task = sent_board.sent.iter().flat_map(|(b, _)| b.tasks.iter().map(|t| (t.id, t.attempt))).collect();
+            }
             send_events(db, feed, &mut cursor)?;
             prefs_t.update_res(feed, prefs_val(db), "Cannot read the board's preferences")?;
             let auto_now = crate::horizon::auto_enabled(db);
@@ -550,15 +634,19 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
                 horizon_t.update(feed, json!({ "enabled": false, "auto": false, "auto_explicit": true }))?;
             }
             reopened = true;
+            detail_version_changed = true;
             if refresh || board_changed { sourced = false; }
-        } else if looked.elapsed() >= LOOK_AGAIN {
+        } else if wake || looked.elapsed() >= LOOK_AGAIN {
             looked = Instant::now();
             let active = sent_board.sent.as_ref().is_none_or(|(s, _)| is_active_board(s));
             if active {
                 reopened = true;
-                if send_board(db, feed, &mut sent_board, &mut history_cache, usage_stamp, false)? {
+                if send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, usage_stamp, false)? {
+                    screens.invalidate_endpoints();
+                    attempts_by_task = sent_board.sent.iter().flat_map(|(b, _)| b.tasks.iter().map(|t| (t.id, t.attempt))).collect();
                     seen = db.data_version().ok();
                     send_events(db, feed, &mut cursor)?;
+                    detail_version_changed = true;
                     sourced = false;
                 }
             }
@@ -573,14 +661,18 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
                 let new_usage_stamp = stamp(usage_dir.as_ref());
                 if new_usage_stamp != usage_stamp {
                     usage_stamp = new_usage_stamp;
-                    if send_board(db, feed, &mut sent_board, &mut history_cache, usage_stamp, false)? {
+                    if send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, usage_stamp, false)? {
+                        screens.invalidate_endpoints();
+                        attempts_by_task = sent_board.sent.iter().flat_map(|(b, _)| b.tasks.iter().map(|t| (t.id, t.attempt))).collect();
                         reopened = true;
+                        detail_version_changed = true;
                         sourced = false;
                     }
                 }
-                accounts_t.update(feed, limits::accounts())?;
-                limits_t.update(feed, limits::rows())?;
-                usage_t.update(feed, usage::rows())?;
+                let accts = home::accounts().unwrap_or_default();
+                accounts_t.update(feed, limits::accounts_for(&accts))?;
+                limits_t.update(feed, limits::rows_for(&accts))?;
+                usage_t.update(feed, usage::rows_for(&accts))?;
             }
             if horizon_auto {
                 let now = Some(crate::horizon::feed_stamp(db));
@@ -606,12 +698,41 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
             }
         }
         if reopened && !opened.is_empty() {
-            details(db, feed, &opened, &mut sent_details, &mut readers)?;
+            details(db, feed, &opened, detail_version_changed, &mut sent_details, &mut readers, &mut transcript_stamps)?;
         }
         screens.collect(feed, &watched)?;
         if !watched.is_empty() && (rescreen || screened.elapsed() >= SCREENS) {
             screened = Instant::now();
-            screens.ask(db, feed, &watched, lines)?;
+            screens.ask(db, feed, &watched, lines, &attempts_by_task)?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runs_sig_detects_started_and_ended_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        Board::init(&root, 2).unwrap();
+        let mut db = Board::open(&root).unwrap();
+        let id = db.add(Some("Run test"), true, false, &crate::board::Fields::default()).unwrap();
+        let s0 = HistoryCache::runs_sig(&db);
+        db.conn().execute(
+            "INSERT INTO runs(task,attempt,provider,dir,started,ended) VALUES (?1,1,'claude','',1000,NULL)",
+            [id],
+        ).unwrap();
+        let s1 = HistoryCache::runs_sig(&db);
+        assert_ne!(s0, s1, "runs_sig must detect newly started run");
+        assert_eq!((s1.0, s1.1, s1.2, s1.3), (1, 1000, 0, 1));
+        db.conn().execute(
+            "UPDATE runs SET ended=1050 WHERE task=?1 AND attempt=1",
+            [id],
+        ).unwrap();
+        let s2 = HistoryCache::runs_sig(&db);
+        assert_ne!(s1, s2, "runs_sig must detect newly ended run");
+        assert_eq!((s2.0, s2.1, s2.2, s2.3), (1, 1000, 1050, 0));
     }
 }

@@ -14,7 +14,7 @@ function eaTakeOwnLook() {
 const eaNewLook = () => { ea.history.length = 0; ea.undo = null; closeAllOverlays(); };
 const eaLookName = (id) => (id === "control" ? "Control Desk" : Entomatica.nameOf(id) || id[0].toUpperCase() + id.slice(1));
 
-const eaPalette = button("Themes", openThemes, "Switch or preview a theme", "b-sec", "layout");
+const eaPalette = button("Themes", () => ensureThemes(), "Switch or preview a theme", "b-sec", "layout");
 eaPalette.setAttribute("aria-haspopup", "dialog");
 const eaBack = button("Back", eaReturn, "Return to the card or view you were looking at before.", "b-sec", "left");
 const eaUndo = button("Undo clear", () => { if (!ea.undo) return; const { workspace, ...patch } = ea.undo; ea.undo = null; Entomatica.restore(workspace); searchInput.value = patch.query; setUi(patch); }, "Restore the search query and filters you just cleared.", "b-ghost");
@@ -22,12 +22,42 @@ const eaFinishClean = Object.assign(button("Finish clean", () => send("finishCle
 const eaCounts = el("span", { cls: "ea-counts" });
 const tipIcon = (l, ic, fn, title) => Object.assign(iconButton(l, ic, fn), { title });
 const eaSearch = tipIcon("Search cards", "search", openSearch, "Search cards by title, prompt text, or task number (shortcut: /).");
-const eaSettings = tipIcon("Settings", "gear", () => openSettings(), "Settings: the layout and theme, every part of the board, what new tasks start on, Finish, and this extension’s settings.");
+const eaSettings = tipIcon("Settings", "gear", () => ensureSettings(), "Settings: the layout and theme, every part of the board, what new tasks start on, Finish, and this extension’s settings.");
 const eaChatBtn = typeof chatBoardTopControl === "function" ? chatBoardTopControl() : null;
-const eaHorizonBtn = typeof horizonTopControl === "function" ? horizonTopControl() : null;
+const eaHorizonBtn = typeof horizonTopControl === "function" ? horizonTopControl() : el("div", { cls: "lh-pill", hidden: true });
 const eaNotifBtn = typeof notifBoardTopControl === "function" ? notifBoardTopControl() : null;
-const eaPrs = Object.assign(iconButton("Pull requests", "branch", () => { if (typeof BoardPr === "object" && BoardPr.openList) BoardPr.openList(); }), { title: "View open and recent pull requests on this project’s remote. Nothing is pushed or opened until you choose to." });
+const eaPrs = Object.assign(iconButton("Pull requests", "branch", () => ensurePr((pr) => pr.openList())), { title: "View open and recent pull requests on this project’s remote. Nothing is pushed or opened until you choose to." });
+const pendingPrMsgs = [];
+let lazyPrBadge = null, lazyPrOpen = 0, lazyPrNew = 0, lazyPrSecs = 60;
 if (typeof BoardPr === "object" && BoardPr.attachTopButton) BoardPr.attachTopButton(eaPrs);
+else { eaPrs.classList.add("pr-top-btn"); lazyPrBadge = el("span", { cls: "pr-badge", hidden: true }); eaPrs.append(lazyPrBadge); }
+function takeLazyPrBadge(m) {
+  if (!m || typeof m !== "object") return;
+  if (m.type === "prList" || m.type === "prConfig" || m.type === "prSeen" || m.type === "prStatus") {
+    if (pendingPrMsgs.length >= 24) pendingPrMsgs.shift();
+    pendingPrMsgs.push(m);
+  }
+  if (m.type === "prList") {
+    if (Number.isInteger(m.openCount) && m.openCount >= 0) lazyPrOpen = m.openCount;
+    else if (Array.isArray(m.prs) && (m.state || "open") === "open") lazyPrOpen = m.prs.filter((p) => p && p.state === "OPEN").length;
+    if (Array.isArray(m.newNumbers)) lazyPrNew = m.newNumbers.filter((n) => Number.isInteger(n)).length;
+  }
+  if (typeof m.refreshSeconds === "number") lazyPrSecs = m.refreshSeconds;
+  if (m.type === "prSeen") lazyPrNew = 0;
+  if (lazyPrBadge) {
+    lazyPrBadge.hidden = lazyPrOpen === 0;
+    lazyPrBadge.textContent = lazyPrOpen > 99 ? "99+" : String(lazyPrOpen);
+    lazyPrBadge.classList.toggle("has-new", lazyPrNew > 0);
+    const live = lazyPrSecs > 0 ? `Live every ${lazyPrSecs}s` : "Manual refresh";
+    eaPrs.title = `Pull requests · ${lazyPrOpen ? `${lazyPrOpen} open${lazyPrNew ? ` (${lazyPrNew} new)` : ""}` : "No open pull requests yet"} · ${live}. Click to view live PRs or assign a model to tackle them.`;
+    eaPrs.ariaLabel = lazyPrOpen ? `Pull requests (${lazyPrOpen} open${lazyPrNew ? `, ${lazyPrNew} new` : ""})` : "Pull requests";
+  }
+}
+function replayPendingPr() {
+  if (typeof BoardPr !== "object" || !BoardPr.receive) return;
+  if (BoardPr.attachTopButton) { lazyPrBadge?.remove(); lazyPrBadge = null; BoardPr.attachTopButton(eaPrs); }
+  for (const msg of pendingPrMsgs.splice(0)) BoardPr.receive(msg);
+}
 for (const [id, node] of [["bar.theme", eaPalette], ["bar.settings", eaSettings], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.finishClean", eaFinishClean], ["bar.search", eaSearch], ["bar.prs", eaPrs], ["bar.horizon", eaHorizonBtn], ["bar.bell", eaNotifBtn], ["bar.chat", eaChatBtn]]) asPart(id, node);
 const eaBar = el("div", { cls: "vs ea-bar", role: "region", ariaLabel: "Entomatica" },
   Entomatica.logo(), el("strong", { text: "Entomatica" }), eaPalette, eaBack, eaCounts, eaUndo, eaFinishClean, el("span", { cls: "sp" }),
@@ -52,8 +82,10 @@ function placeTools() {
   if (!eaTools.every((n) => n.parentNode === (foot || eaBar))) { if (foot) foot.append(...eaTools); else eaSearch.before(...eaTools); }
 }
 function eaSyncHeader() {
-  syncSettings();
-  eaBar.hidden = state.mode !== "board" || !!LOOK_IMPLS[currentLook()]?.workspace; placeTools();
+  if (typeof syncSettings === "function") syncSettings();
+  eaBar.hidden = state.mode !== "board" || !!LOOK_IMPLS[currentLook()]?.workspace;
+  document.body.classList.toggle("ea-bar-hidden", eaBar.hidden);
+  placeTools();
   eaBack.hidden = !ea.history.length;
   const backTo = renderTasksById.get(ea.history.at(-1)?.sel);
   eaBack.title = eaBack.ariaLabel = backTo ? "Back to " + backTo.title : "Return to what I was reading";

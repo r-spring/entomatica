@@ -109,7 +109,7 @@ Entomatica.register({
       }
       v.lanes = Math.max(1, ends.length);
       const old = v.follow.on ? null : v.rows[Math.floor(v.scroll.scrollTop / v.H)], off = v.scroll.scrollTop % v.H;
-      v.rows = rows; v.body.style.height = `${rows.length * v.H}px`;
+      v.rows = rows; v.rowByKey = new Map(rows.map((o) => [o.key, o])); v.body.style.height = `${rows.length * v.H}px`;
       // Held still: the first row in view stays where it is, whatever came in above it.
       if (old) { let i = rows.findIndex((o) => o.key === old.key); if (i < 0) i = rows.findIndex((o) => o.t >= old.t); if (i >= 0) { v.scroll.scrollTop = i * v.H + off; v.top = v.scroll.scrollTop; } }
       return true;
@@ -158,13 +158,13 @@ Entomatica.register({
     const laneX = (p, w) => 11 + p * Math.min(15, Math.max(0, w - 22) / Math.max(1, v.lanes - 1));
     v.railBox = () => { const c = v.cols.head.querySelector('[data-col="rails"]'); return c ? { x: c.offsetLeft, w: c.offsetWidth } : null; };
     v.paint = () => {
-      const c = v.canvas, at = v.railBox(), { H, start, end } = v, n = v.rows.length, high = (end - start) * H, dpr = window.devicePixelRatio || 1; c.hidden = !at || !n;
+      const c = v.canvas, at = v.railBox(), { H, start, end } = v, n = v.rows.length, high = (end - start) * H; c.hidden = !at || !n;
       if (c.hidden) return;
       const place = `${at.x}|${at.w}|${start}|${high}`; if (v.place !== place) { v.place = place; Object.assign(c.style, { left: `${at.x}px`, top: `${start * H}px`, width: `${at.w}px`, height: `${high}px` }); }
-      if (c.width !== Math.round(at.w * dpr) || c.height !== Math.round(high * dpr)) { c.width = Math.round(at.w * dpr); c.height = Math.round(high * dpr); }
-      const g = c.getContext("2d"), ink = T.inks(ui.root), css = getComputedStyle(ui.root), byAgent = ui.profile.options.rails === "provider", y = (i) => (i - start + .5) * H, order = [...v.pos].sort((a, b) => (a[0] === v.sel?.id) - (b[0] === v.sel?.id) || (a[0] === v.hot) - (b[0] === v.hot));
+      const fit = T.fitCanvas(c, at.w, high); if (!fit) return;
+      const g = fit.g, ink = T.inks(ui.root), css = getComputedStyle(ui.root), byAgent = ui.profile.options.rails === "provider", y = (i) => (i - start + .5) * H, order = [...v.pos].sort((a, b) => (a[0] === v.sel?.id) - (b[0] === v.sel?.id) || (a[0] === v.hot) - (b[0] === v.hot));
       const colorOf = (id) => (id === v.sel?.id ? ink.accent : byAgent ? css.getPropertyValue(`--w-${ui.agent(v.byId.get(id))}`).trim() || ink.muted : ink.muted);
-      g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, at.w, high); g.lineCap = "butt";
+      g.lineCap = "butt";
       for (const [id, rail] of order) {
         if (rail.b < start || rail.a > end) continue;
         const x = laneX(rail.p, at.w), rec = T.of(v.byId.get(id)), mine = id === v.sel?.id, lit = mine || id === v.hot; g.strokeStyle = colorOf(id);
@@ -200,7 +200,7 @@ Entomatica.register({
     };
     v.pick = (o, e) => { const rail = e.detail && v.railAt(e), other = rail && rail.id !== o.id; view.railRow = other ? "" : o.key; ui.select(v.byId.get(other ? rail.id : o.id)); };
     v.point = (e) => {
-      const row = e?.target.closest?.(".ra-row"), o = row && v.rows.find((q) => q.key === row.dataset.key), rail = o && v.railAt(e), x = rail && v.byId.get(rail.id), hot = rail?.id || o?.id || null;
+      const row = e?.target.closest?.(".ra-row"), o = row && v.rowByKey?.get(row.dataset.key), rail = o && v.railAt(e), x = rail && v.byId.get(rail.id), hot = rail?.id || o?.id || null;
       let say = o?.id ? v.say(o) : "";
       if (x && rail.id !== o.id) { const s = rail.i >= v.rows.length - 1 ? T.now(x) : T.hit(T.of(x), o.t); say = `${T.at(o.t, 300000)} · #${x.id} ${x.title} · ${s ? T.say(s) : "nothing recorded"}`; }
       setText(v.read, say); if (row?.dataset.id && say && row.title !== say) row.title = say;
@@ -261,7 +261,7 @@ Entomatica.register({
     const n = v.rows.reduce((c, o) => c + (o.id ? 1 : 0), 0); setText(v.count, n ? `${n.toLocaleString()} row${n === 1 ? "" : "s"}` : "");
     v.note.hidden = !!n; setText(v.note, !tasks.length ? "No open tasks. Choose “Done tasks too” to see finished work." : T.loading(tasks) ? "Reading the record…" : v.legend.only ? "Nothing of the kinds picked above. Click a picked kind again to let it go." : "Nothing recorded yet.");
     setText(v.soloWords, view.railSolo ? "All sessions" : "This session only"); v.solo.title = view.railSolo ? "Show every session again" : t ? `Show only ${t.title}` : "";
-    const row = view.railRow && v.rows.find((o) => o.key === view.railRow && o.id === t?.id);
-    T.inspect(ui, v.selected, t, { fact: row && row.type !== "turn" && !row.seg?.open ? v.say(row).replace(` · #${t.id} ${t.title}`, "") : "" });
+    const row = view.railRow && v.rowByKey?.get(view.railRow);
+    T.inspect(ui, v.selected, t, { fact: row && row.id === t?.id && row.type !== "turn" && !row.seg?.open ? v.say(row).replace(` · #${t.id} ${t.title}`, "") : "" });
   },
 });

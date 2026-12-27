@@ -2,7 +2,7 @@ use crate::board::{delegation, Asked, Board, Fields, Taken, Task, PLACES, TURN_T
 use crate::provider::{Shown, PERMISSIONS, PROVIDERS};
 use crate::session::Program;
 use crate::util::cli::emit;
-use crate::util::fsx::read_capped;
+use crate::util::fsx::{read_capped, read_regular_utf8_capped};
 use crate::util::path::{forward, is_symlink_or_reparse, is_unc_path, norm_key, path_inside};
 use crate::util::redact::zeroize_string;
 use crate::util::text::{json_str, strip_bom};
@@ -17,7 +17,7 @@ use crate::{
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -60,7 +60,7 @@ Board
   measure tag ID TAG | measure verdict ID pass|partial|rejected|withdrawn
   deliver --every N | show ID [--json] | agents ID [AGENT] [--json] | processes ID [--all] [--json] | reference ID [STAMP]
   search WORDS [--n N] [--done] [--files A,B] [--no-deleted] [--json [--docs]]
-  errors [--n N] [--json|--clear] | events [ID] [--from N] | wait [--ids A,B] [--after N] [--timeout S]
+  errors [--n N] [--json|--clear] | events [ID] [--from N] | events --ids A,B,C [--limit N] [--json] | wait [--ids A,B] [--after N] [--timeout S]
   prompts [--json] | prompts save --name N (--prompt T|--prompt-file F) [--description D] [--context none|tasks|workspace] [--id ID] [--on|--off]
   prompts build ID [--subject T|--subject-file F] [--json] | prompts delete ID
   handoffs [--json] | handoffs --show NAME [--json] | handoffs archive NAME
@@ -615,8 +615,12 @@ fn cmd_account(args: &[OsString]) -> Result<u8> {
     let req_p = || o.opt_enum("provider", &PROVIDERS, "provider", false)?.context("Name the provider with --provider");
     match o.rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["list"] | [] | ["usage"] => {
-            if o.has("json") { println!("{}", if o.rest.first().is_some_and(|w| w == "usage") { usage::rows() } else { limits::accounts() }); return Ok(0); }
-            let (accounts, rows) = (home::accounts()?, usage::rows().as_array().cloned().unwrap_or_default());
+            let accounts = home::accounts()?;
+            if o.has("json") {
+                println!("{}", if o.rest.first().is_some_and(|w| w == "usage") { usage::rows_for(&accounts) } else { limits::accounts_for(&accounts) });
+                return Ok(0);
+            }
+            let rows = usage::rows_for(&accounts).as_array().cloned().unwrap_or_default();
             for row in &rows { print_sign_in(row, &accounts); }
             if rows.iter().any(|r| r["asked"].as_u64().unwrap_or(0) == 0) { println!("Ask who is signed in and how much is used with  entomatica account sync"); }
         }
@@ -624,9 +628,10 @@ fn cmd_account(args: &[OsString]) -> Result<u8> {
             user_only("asks the providers' programs who is signed in and how much is used")?;
             let (only, fresh) = (o.opt_enum("provider", &PROVIDERS, "provider", false)?, o.opt_num::<u64>("fresh", "--fresh takes a number of seconds")?.unwrap_or(0));
             let went = usage::sync(only.as_deref(), o.get("account").as_deref(), fresh)?;
-            if o.has("json") { println!("{}", usage::rows()); } else {
-                let accounts = home::accounts()?;
-                for row in usage::rows().as_array().into_iter().flatten() {
+            let accounts = home::accounts()?;
+            let rows = usage::rows_for(&accounts);
+            if o.has("json") { println!("{rows}"); } else {
+                for row in rows.as_array().into_iter().flatten() {
                     if went.iter().any(|(s, _, asked)| *asked && row["provider"] == s.provider.as_str() && row["dir"] == s.dir.as_str()) { print_sign_in(row, &accounts); }
                 }
                 let left = went.iter().filter(|(_, _, asked)| !*asked).count();
@@ -1063,7 +1068,7 @@ fn cmd_show(db: &mut Board, args: &[OsString]) -> Result<()> {
     let (o, id) = Opts::parse_id(args, &[], &["json"], "show ID [--json]")?;
     let mut task = db.task(id)?;
     history::fill(db, std::slice::from_mut(&mut task))?;
-    let (recent, mut more) = (db.recent_events(id, 15)?, db.detail(id, true)?);
+    let (recent, (mut more, facts)) = (db.recent_events(id, 15)?, db.detail_with_facts(id, true)?);
     more["delegation_log"] = db.delegation_log(id)?;
     if task.place == "panel" {
         match task.provider.as_str() {
@@ -1073,7 +1078,7 @@ fn cmd_show(db: &mut Board, args: &[OsString]) -> Result<()> {
             _ => {}
         }
     }
-    if let Ok(Some(v)) = json_fact(db, id, "codex.goal") { more["goal"] = v; }
+    if let Some(v) = facts.get("codex.goal").and_then(|t| serde_json::from_str::<Value>(t).ok()) { more["goal"] = v; }
     let (window, older) = db.activity_window(id, STRIP_WIDTH, STRIP_BUCKETS as i64)?;
     let pts: Vec<_> = window.iter().map(|&(at, error)| activity::EventPoint { at, error }).collect();
     let mut strip = activity::activity_strip(&pts, STRIP_WIDTH, STRIP_BUCKETS);
@@ -1088,14 +1093,14 @@ fn cmd_show(db: &mut Board, args: &[OsString]) -> Result<()> {
     if !lanes.is_empty() { more["child_lanes"] = serde_json::to_value(&lanes)?; }
     if home::trusted(db).unwrap_or(false) {
         if let Some((kind, path)) = session::transcript(db, id).and_then(|(k, p)| Some((k, safe_transcript_path(&p)?))) {
-            if let Ok((cursor, moved)) = transcripts::TranscriptCursor::resume(db.fact(id, session::TRANSCRIPT_READER)?.as_deref(), &path, kind) {
+            if let Ok((cursor, moved)) = transcripts::TranscriptCursor::resume(facts.get(session::TRANSCRIPT_READER).map(String::as_str), &path, kind) {
                 if moved { let _ = db.set_fact(id, session::TRANSCRIPT_READER, &serde_json::to_string(&cursor)?); }
                 cursor.fill_card(&mut more);
                 more["subagents"] = Value::Array(agents::list(db, id, matches!(task.state.as_str(), "starting" | "running" | "interrupted")));
             }
         }
         if task.state == "running" {
-            if let Some(p) = db.fact(id, "transcript.path").ok().flatten()
+            if let Some(p) = facts.get("transcript.path")
                 .and_then(|tp| safe_transcript_path(Path::new(tp.trim())))
                 .and_then(|safe| activity::partial_reply(&safe, 400))
             {
@@ -1233,24 +1238,35 @@ fn cmd_consult(db: &mut Board, args: &[OsString]) -> Result<u8> {
         id
     };
     let deadline = Instant::now() + Duration::from_secs(timeout.min(86_400));
-    let (mut idle, mut looked) = (None::<Instant>, None::<Instant>);
+    let (mut idle, mut looked, mut seen, mut checked_at) = (None::<Instant>, None::<Instant>, None::<i64>, Instant::now());
+    let mut cached_task: Option<Task> = None;
     let (task, own) = loop {
-        let task = db.task(id)?;
+        let ver = db.data_version().ok();
+        let need_read = cached_task.is_none() || ver.is_none() || ver != seen || checked_at.elapsed() >= Duration::from_secs(2);
+        if need_read {
+            (seen, checked_at) = (ver, Instant::now());
+            cached_task = Some(db.task(id)?);
+        }
+        let task = cached_task.as_ref().expect("task loaded");
         ensure!(task.state != "queued", "#{id} has not started. Start it with  start {id}");
         if task.attention == "asked" {
             println!("#{id} waits for an answer that only the user can give, on its card. Then go on with  consult --again {id}");
             return Ok(3);
         }
-        if matches!(task.state.as_str(), "review" | "failed" | "done") { break (task, None); }
+        if matches!(task.state.as_str(), "review" | "failed" | "done") { break (cached_task.take().unwrap(), None); }
         if task.attention == "idle" {
             // The word that a turn ended can come a moment before its answer.
             let since = *idle.get_or_insert_with(Instant::now);
-            if db.turns(id, 1)?.last().is_some_and(|t| t.replied.is_some()) || since.elapsed() > Duration::from_secs(10) { break (task, None); }
+            if (need_read && db.turns(id, 1)?.last().is_some_and(|t| t.replied.is_some())) || since.elapsed() > Duration::from_secs(10) {
+                break (cached_task.take().unwrap(), None);
+            }
         } else { idle = None; }
         // Grok tells the board nothing in a terminal, so the end of its turn is read from its record.
         if task.provider == "grok" && looked.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
             looked = Some(Instant::now());
-            if let Some((state, said)) = agents::answer(db, id).filter(|(s, said)| *s != agents::State::Running && !said.is_empty()) { break (task, Some((state, said))); }
+            if let Some((state, said)) = agents::answer(db, id).filter(|(s, said)| *s != agents::State::Running && !said.is_empty()) {
+                break (cached_task.take().unwrap(), Some((state, said)));
+            }
         }
         if Instant::now() >= deadline {
             println!("#{id} is still at work. Go on waiting with  consult --again {id}");
@@ -1319,28 +1335,7 @@ fn cmd_panel(db: &mut Board, args: &[OsString]) -> Result<u8> {
 fn cmd_report(db: &mut Board, args: &[OsString]) -> Result<()> {
     let o = Opts::parse(args, &[], &["json"])?;
     ensure!(o.rest.is_empty(), "Use report [--json]");
-    let mut report = recall::report(db)?;
-    let tombstones = activity::load_tombstones(db.state_dir()).unwrap_or_default();
-    let (mut reviewed_ids, mut rows) = (Vec::new(), Vec::new());
-    {
-        let mut stmt = db.conn().prepare(
-            "SELECT t.id, t.state, t.attempt, \
-             coalesce((SELECT f.value FROM facts f WHERE f.task=t.id AND f.key='checks.state'),''), \
-             coalesce((SELECT f.value FROM facts f WHERE f.task=t.id AND f.key='source'),'unknown'), \
-             EXISTS(SELECT 1 FROM events e WHERE e.task=t.id AND e.kind='discard'), \
-             coalesce((SELECT f.value FROM facts f WHERE f.task=t.id AND f.key=?1),'') \
-             FROM tasks t ORDER BY t.id",
-        )?;
-        for row in stmt.query_map([review::FACT], |r| Ok((
-            r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, u32>(2)?,
-            r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, bool>(5)?, r.get::<_, String>(6)?,
-        )))? {
-            let (id, state, attempt, checks, source, discarded, rev) = row?;
-            if review::ReviewState::is_marked(&rev) { reviewed_ids.push(id); }
-            rows.push(activity::ReportTask { id, source, state, checks, discarded, follow_ups: attempt.saturating_sub(1) });
-        }
-    }
-    report["enhanced"] = activity::enhanced_report(&rows, &tombstones, &reviewed_ids);
+    let report = recall::report(db)?;
     emit(o.has("json"), &report, || recall::table(&report))
 }
 
@@ -1859,7 +1854,7 @@ fn cmd_alias(db: &mut Board, cmd: &str, args: &[OsString]) -> Result<u8> {
             println!("Renamed #{id} to {title}.");
         }
         Some(setup::CliAlias::StatusLine { id, json }) => {
-            let (now_ts, tasks) = (now_i64(), match id { Some(one) => vec![db.task(one)?], None => db.snapshot()?.tasks });
+            let (now_ts, tasks) = (now_i64(), match id { Some(one) => vec![db.task_readonly(one)?], None => db.snapshot_readonly()?.tasks });
             let lines: Vec<String> = tasks.into_iter().map(|t| setup::format_status_line(&setup::StatusLineInput {
                 id: t.id, title: t.title, state: t.state, group: t.group.to_owned(), since: t.turned.unwrap_or(t.updated),
                 checks: (!t.checks.is_empty()).then_some(t.checks), asks: (t.attention == "asked").then_some(true),
@@ -1877,17 +1872,13 @@ fn cmd_alias(db: &mut Board, cmd: &str, args: &[OsString]) -> Result<u8> {
 fn cmd_chat(db: &mut Board, args: &[OsString]) -> Result<()> {
     let (raw, caller) = (raw_args(args), own_checked()?);
     if raw.first().map(String::as_str) == Some("read") && !db.state_dir().join(chat::CHAT_FILE).exists() {
-        let (mut json, mut it) = (false, raw[1..].iter());
-        while let Some(a) = it.next() {
-            match a.as_str() {
-                "--since" => { it.next().context("--since needs a number")?.parse::<i64>()?; }
-                "--limit" => { it.next().context("--limit needs a number")?.parse::<u32>()?; }
-                "--priority" | "--mine" => {}
-                "--json" => json = true,
-                other => bail!("chat read: unknown option {other}"),
-            }
+        let parsed = crate::util::cli::CliArgs::parse(&raw[1..], &["--since", "--limit"])?;
+        if let Err(e) = parsed.reject_unknown(&["--since", "--limit", "--priority", "--mine", "--json"]) {
+            bail!("chat read: {}", e.to_string().replacen("Unknown option", "unknown option", 1));
         }
-        println!("{}", if json { "[]" } else { "No chat messages." });
+        if let Some(s) = parsed.opt("--since") { s.parse::<i64>()?; }
+        let _ = parsed.opt_u32("--limit")?;
+        println!("{}", if parsed.has("--json") { "[]" } else { "No chat messages." });
         return Ok(());
     }
     let conn = chat::open(db.state_dir())?;
@@ -1913,9 +1904,8 @@ fn cmd_claim(db: &mut Board, cmd: &str, args: &[OsString]) -> Result<()> {
     let cards: Vec<_> = db.claim_cards()?.into_iter().map(|(id, title, parent, state, held)| claim::Card { id, title, parent, done: state == "done", active: matches!(state.as_str(), "running" | "starting") || held }).collect();
     let home_dir = home::dir()?;
     let tok_path = home_dir.join("operator-token");
-    let mut op_token = (!is_symlink_or_reparse(&tok_path))
-        .then(|| fs::read_to_string(&tok_path).ok())
-        .flatten()
+    let mut op_token = read_regular_utf8_capped(&tok_path, 4096, "operator-token")
+        .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
     let outcome = claim::cli(&conn, &cards, caller, op_token.as_deref(), &raw);
@@ -1929,19 +1919,17 @@ fn cmd_claim(db: &mut Board, cmd: &str, args: &[OsString]) -> Result<()> {
 fn cmd_profiles(db: &mut Board, args: &[OsString]) -> Result<()> {
     let (caller, mut raw) = (own_checked()?, raw_args(args));
     if raw.first().map(String::as_str) == Some("apply") {
-        let mut filtered = vec!["apply".to_owned()];
-        let (mut req_parent, mut resolved_id, mut saw_pos, mut after_dd, mut i) = (None, None, false, false, 1);
-        while i < raw.len() {
-            let arg = &raw[i];
-            if !after_dd && arg == "--" { after_dd = true; i += 1; continue; }
+        let (mut filtered, mut req_parent, mut resolved_id, mut saw_pos, mut after_dd) = (vec!["apply".to_owned()], None, None, false, false);
+        let mut it = raw[1..].iter();
+        while let Some(arg) = it.next() {
+            if !after_dd && arg == "--" { after_dd = true; continue; }
             ensure!(!after_dd || !arg.starts_with('-'), "Put {arg} before --: after it only the task and the profile are named");
-            if !after_dd && arg == "--parent" { req_parent = Some(raw.get(i + 1).context("--parent needs a task id")?.clone()); i += 2; continue; }
             if !after_dd {
-                if let Some(val) = arg.strip_prefix("--parent=") { req_parent = Some(val.to_owned()); i += 1; continue; }
-                if arg.starts_with('-') { filtered.push(arg.clone()); i += 1; continue; }
+                if arg == "--parent" { req_parent = Some(it.next().context("--parent needs a task id")?.clone()); continue; }
+                if let Some(val) = arg.strip_prefix("--parent=") { req_parent = Some(val.to_owned()); continue; }
+                if arg.starts_with('-') { filtered.push(arg.clone()); continue; }
             }
             if !saw_pos { saw_pos = true; let id = target(arg)?; resolved_id = Some(id); filtered.push(id.to_string()); } else { filtered.push(arg.clone()); }
-            i += 1;
         }
         if let Some(tid) = resolved_id {
             let t = db.task(tid)?;
@@ -2007,15 +1995,23 @@ fn cmd_plans(db: &mut Board, args: &[OsString]) -> Result<()> {
                     "Step \"{}\" has no agent, so nothing was queued. Choose one in Run a plan in the sidebar, or give the plan or the step a \"provider\": {}",
                     spec.step, PROVIDERS.join(", ")
                 ))?;
-                let mut given: Vec<OsString> = vec!["--prompt".into(), spec.prompt.clone().into(), "--provider".into(), provider.into()];
-                for (name, value) in [("--account", &spec.account), ("--model", &spec.model), ("--effort", &spec.effort), ("--permission", &spec.permission)] {
-                    if let Some(value) = value { given.push(name.into()); given.push(value.into()); }
-                }
-                for check in &spec.checks { given.push("--check".into()); given.push(check.run.clone().into()); }
                 let refused = || format!("Step \"{}\" cannot be queued, so nothing was", spec.step);
-                let mut fields = Opts::parse(&given, &FIELDS, &[]).and_then(|o| o.fields_checked(db, None)).with_context(refused)?;
+                let fields = (|| -> Result<Fields> {
+                    if !provider.is_empty() { check_enum("provider", provider, &PROVIDERS)?; }
+                    if let Some(p) = spec.permission.as_deref().filter(|p| !p.is_empty()) { check_enum("permission", p, &PERMISSIONS)?; }
+                    Ok(Fields {
+                        prompt: Some(spec.prompt.clone()),
+                        provider: Some(provider.to_owned()),
+                        account: spec.account.clone(),
+                        model: spec.model.clone(),
+                        effort: spec.effort.clone(),
+                        permission: spec.permission.clone(),
+                        checks: (!spec.checks.is_empty()).then(|| spec.checks.iter().map(|c| c.run.clone()).collect()),
+                        source: Some(format!("plan {}", prun.name)),
+                        ..Fields::default()
+                    })
+                })().with_context(refused)?;
                 if let Some(account) = &spec.account { home::account(account, provider).with_context(refused)?; }
-                fields.source = Some(format!("plan {}", prun.name));
                 tasks.push((spec, fields));
             }
             let mut created = BTreeMap::<String, u32>::new();
@@ -2217,7 +2213,18 @@ fn command() -> Result<u8> {
         _ => {}
     }
 
-    let mut db = Board::open(&proj)?;
+    let has_flag_before_dd = |flags: &[&str]| {
+        args.iter().take_while(|a| *a != "--").any(|a| {
+            a.to_str().is_some_and(|s| flags.iter().any(|f| s == *f || s.strip_prefix(f).is_some_and(|r| r.starts_with('='))))
+        })
+    };
+    let read_only = match cmd {
+        "events" | "usage" | "status-line" | "processes" | "reference" => true,
+        "errors" => !has_flag_before_dd(&["--clear"]),
+        "pref" => !has_flag_before_dd(&["--value", "--value-file", "--clear"]),
+        _ => false,
+    };
+    let mut db = if read_only { Board::open_readonly(&proj)? } else { Board::open(&proj)? };
     match cmd {
         "trust" => { ensure!(own_checked()?.is_none(), "Only the user can say a board is theirs"); home::trust(&db)?; println!("This board's tasks can now start their providers from this computer."); }
         "add" => return cmd_add(&mut db, args),
@@ -2245,10 +2252,30 @@ fn command() -> Result<u8> {
         "search" => cmd_search(&db, args)?,
         "errors" => cmd_errors(&db, args)?,
         "events" => {
-            let o = Opts::parse(args, &["from"], &[])?;
-            ensure!(o.rest.len() <= 1, "Use events [ID] [--from N]");
-            let (id, from, mut out) = (o.rest.first().map(|s| target(s)).transpose()?, o.opt_parse::<i64>("from")?.unwrap_or(0), io::stdout().lock());
-            for e in db.events(id, from, 100_000)? { writeln!(out, "{}", serde_json::to_string(&e)?)?; }
+            let o = Opts::parse(args, &["from", "ids", "limit"], &["json"])?;
+            let mut out = io::stdout().lock();
+            if o.given("ids") {
+                ensure!(o.rest.is_empty() && !o.given("from"), "Use events --ids A,B,C [--limit N] [--json]");
+                let ids = o.opt_csv("ids").unwrap_or_default().iter().map(|s| target(s)).collect::<Result<Vec<_>>>()?;
+                let limit = o.opt_parse::<u32>("limit")?.unwrap_or(50);
+                let mut grouped = db.events_for_tasks(&ids, limit)?;
+                if o.has("json") {
+                    let mut map = serde_json::Map::with_capacity(ids.len());
+                    for id in ids {
+                        let evs = grouped.remove(&id).unwrap_or_default();
+                        map.insert(id.to_string(), serde_json::to_value(evs)?);
+                    }
+                    writeln!(out, "{}", Value::Object(map))?;
+                } else {
+                    for id in ids {
+                        for e in grouped.remove(&id).unwrap_or_default() { writeln!(out, "{}", serde_json::to_string(&e)?)?; }
+                    }
+                }
+            } else {
+                ensure!(o.rest.len() <= 1 && !o.given("limit") && !o.has("json"), "Use events [ID] [--from N]");
+                let (id, from) = (o.rest.first().map(|s| target(s)).transpose()?, o.opt_parse::<i64>("from")?.unwrap_or(0));
+                for e in db.events(id, from, 100_000)? { writeln!(out, "{}", serde_json::to_string(&e)?)?; }
+            }
         }
         "wait" => {
             let o = Opts::parse(args, &["ids", "after", "timeout"], &[])?;
@@ -2465,8 +2492,13 @@ fn command() -> Result<u8> {
         "usage" => {
             let o = Opts::parse(args, &["days"], &["json"])?;
             ensure!(o.rest.iter().map(String::as_str).eq(["daily"]), "Use usage daily [--days N] [--json]");
-            let tasks = db.snapshot_readonly()?.tasks;
-            let daily = history::daily(&db, &tasks, o.opt_u32("days")?.unwrap_or(14).min(366), now_u64())?;
+            let titles: Vec<(u32, String)> = {
+                let mut stmt = db.conn().prepare_cached("SELECT id, title FROM tasks")?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+                rows
+            };
+            let title_map: HashMap<u32, &str> = titles.iter().map(|(id, t)| (*id, t.as_str())).collect();
+            let daily = history::daily_with_titles(&db, &title_map, o.opt_u32("days")?.unwrap_or(14).min(366), now_u64())?;
             emit(o.has("json"), &daily, || history::table(&daily))?;
         }
         "chat" => cmd_chat(&mut db, args)?,

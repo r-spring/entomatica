@@ -373,13 +373,13 @@ test('entomatica.openPrs is contributed, registered and opens the Pull Requests 
   } finally {
     detach();
   }
-  // The page: "prs" opens the list; the bar has the button; a worktree card offers Create.
-  assert.match(source('media/board.js'), /what === "prs"[^\n]*BoardPr\.openList\(\)/);
-  assert.match(source('media/board/bar.js'), /iconButton\("Pull requests"[^\n]*BoardPr\.openList\(\)/);
+  // The page: "prs" opens the list (via lazy loader); the bar has the button; a worktree card offers Create.
+  assert.match(source('media/board.js'), /what === "prs"[^\n]*ensurePr\(\(pr\) => pr\.openList\(\)\)/);
+  assert.match(source('media/board/bar.js'), /iconButton\("Pull requests"[^\n]*ensurePr\(\(pr\) => pr\.openList\(\)\)/);
   const card = source('media/board/card.js');
-  assert.match(card, /if \(t\.isolated && [^\n]*BoardPr\.openCreate\)/);
+  assert.match(card, /if \(t\.isolated && [^\n]*(?:BoardPr\.openCreate|ensurePr)/);
   assert.match(card, /button\("Create pull request\\u2026"|button\("Create pull request…"/);
-  assert.match(card, /BoardPr\.openCreate\(t\.n\)/);
+  assert.match(card, /(?:BoardPr|p)\.openCreate\(t\.n\)/);
 });
 
 // ---- Open card context budget ---------------------------------------------------------------------
@@ -404,8 +404,8 @@ test('card.js passes det.context_budget, and det.context only when it has the bu
 test('Run a plan, Capability profiles and Grok panel entries are wired', () => {
   const card = source('media/board/card.js');
   assert.match(card, /button\("Run a plan\\u2026"|button\("Run a plan…"/);
-  assert.match(card, /BoardPlanSetup\.open\(\)/);
-  assert.match(card, /commandAtLeast\("0\.22\.0"\) && typeof BoardPlanSetup/);
+  assert.match(card, /(?:BoardPlanSetup\.open|ensurePlanSetup)\(\)/);
+  assert.match(card, /const plansShown = \(\) => commandAtLeast\("0\.22\.0"\)/);
   const available = card.match(/function panelAvailable\(provider\) \{[^}]+\}/)[0];
   const places = source('media/board/ui.js').match(/function placeOptions\([^)]*\) \{[^}]+\}/)[0];
   for (const enabled of [true, false]) {
@@ -414,7 +414,7 @@ test('Run a plan, Capability profiles and Grok panel entries are wired', () => {
   }
   assert.match(card, /send\("grokConnect"\)/);
   assert.match(card, /state\.grokPanel/);
-  assert.match(source('media/board/settings.js'), /button\("Capability profiles…", thenClose\(\(\) => openProfileEditor\(\)\)/);
+  assert.match(source('media/board/settings.js'), /button\("Capability profiles…", thenClose\(\(\) => .*?(?:openProfileEditor|ensureProfileEditor)\(\)/);
   const pkg = JSON.parse(source('package.json'));
   for (const name of ['entomatica.connectGrokPanel', 'entomatica.disconnectGrokPanel']) {
     assert.ok(pkg.contributes.menus.commandPalette.some((m) => m.command === name), `${name} in the palette`);
@@ -424,7 +424,8 @@ test('Run a plan, Capability profiles and Grok panel entries are wired', () => {
     [['entomatica.addTask', 'board@1'], ['entomatica.openBoard', 'navigation@2'], ['entomatica.search', 'board@3'], ['entomatica.openSettings', 'board@4']]);
   assert.deepEqual(Object.keys(pkg.contributes.configuration.properties).filter((key) => key.startsWith('entomatica.speech.')),
     ['entomatica.speech.provider', 'entomatica.speech.language', 'entomatica.speech.silenceSeconds']);
-  for (const type of ['claudeConnect', 'claudeDisconnect', 'codexConnect', 'codexDisconnect', 'grokConnect', 'grokDisconnect']) assert.ok(source('extension.js').includes(`case '${type}':`), type);
+  const extSrc = source('extension.js');
+  for (const type of ['claudeConnect', 'claudeDisconnect', 'codexConnect', 'codexDisconnect', 'grokConnect', 'grokDisconnect']) assert.match(extSrc, new RegExp(`(?:case '${type}':|\\b${type}\\s*[:(])`), type);
   // The page hands the editor's bell and relayed drafts to their modules.
   const board = source('media/board.js');
   assert.match(board, /case "notifications":/);

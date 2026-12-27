@@ -3,7 +3,7 @@
 //! Adapted from `src/profiles.ts`, `src/strict-attest.ts`, `src/strict-claude.ts`, and
 //! `src/profile-editor.ts` (r-spring/entomatical `development/entomatica` at 1a7e7f0, GNU GPL v3).
 use crate::util::cli::CliArgs;
-use crate::util::fsx::{read_capped, remove_if_exists};
+use crate::util::fsx::{atomic_write, atomic_write_private, read_capped, remove_if_exists};
 use crate::util::hash::sha256_hex;
 use crate::util::path::{ensure_private_dir, is_symlink_or_reparse, is_windows_reserved_name};
 use crate::util::redact::redact_text;
@@ -15,12 +15,10 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_PROFILE_BYTES: usize = 1 << 20;
-static PROFILE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const PROVIDERS: &[&str] = &["claude", "codex", "grok", "antigravity"];
@@ -437,31 +435,11 @@ fn write_json<T: Serialize>(path: &Path, value: &T, private: bool) -> Result<()>
     ensure_not_symlink(parent)?;
     let mut bytes = serde_json::to_vec_pretty(value)?;
     bytes.push(b'\n');
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("profile");
-    let seq = PROFILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    let write_res = (|| -> Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        if private {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("writing temp file {}", tmp.display()));
+    if private {
+        atomic_write_private(path, &bytes)
+    } else {
+        atomic_write(path, &bytes)
     }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("replacing {}", path.display()));
-    }
-    Ok(())
 }
 
 /// Held from reading a file that several commands change until it is written back, so none of them
@@ -586,7 +564,14 @@ pub fn delete_profile(home: &Path, project: Option<&Path>, scope: ProfileScope, 
     Ok(())
 }
 
-pub fn list_profiles(home: &Path, project: Option<&Path>, hash_fn: fn(&[u8]) -> String) -> Result<Vec<ProfileSummary>> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileFull {
+    #[serde(flatten)]
+    pub summary: ProfileSummary,
+    pub profile: CapabilityProfile,
+}
+
+fn collect_profiles(home: &Path, project: Option<&Path>, hash_fn: fn(&[u8]) -> String) -> Result<Vec<(ProfileSummary, CapabilityProfile)>> {
     let (mut personal, dir) = (BTreeMap::<String, CapabilityProfile>::new(), personal_dir(home));
     if dir.is_dir() && !is_symlink_or_reparse(&dir) {
         for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
@@ -624,13 +609,26 @@ pub fn list_profiles(home: &Path, project: Option<&Path>, hash_fn: fn(&[u8]) -> 
                 else { stale_providers.push(provider.clone()); }
             }
         }
-        out.push(ProfileSummary {
+        let summary = ProfileSummary {
             name: profile.name.clone(), scope, strict: profile.strict, description: profile.description.clone(),
             digest, providers: profile.providers.keys().cloned().collect(), verified_providers, stale_providers,
             updated_at: profile.updated_at.clone(), overrides_personal,
-        });
+        };
+        out.push((summary, profile.clone()));
     }
     Ok(out)
+}
+
+pub fn list_profiles(home: &Path, project: Option<&Path>, hash_fn: fn(&[u8]) -> String) -> Result<Vec<ProfileSummary>> {
+    Ok(collect_profiles(home, project, hash_fn)?.into_iter().map(|(s, _)| s).collect())
+}
+
+/// Lists all visible capability profiles with their full [`CapabilityProfile`] bodies inline.
+pub fn list_full(home: &Path, project: Option<&Path>, hash_fn: fn(&[u8]) -> String) -> Result<Vec<ProfileFull>> {
+    Ok(collect_profiles(home, project, hash_fn)?
+        .into_iter()
+        .map(|(summary, profile)| ProfileFull { summary, profile })
+        .collect())
 }
 
 // --- Attestations, start gate & task application ---
@@ -802,17 +800,20 @@ pub fn cli(home: &Path, project: Option<&Path>, caller: Option<u32>, args: &[Str
     };
     match verb.as_str() {
         "list" => {
-            let a = parse_opts(rest, &[], &["--json"])?;
-            ensure!(a.positional.is_empty(), "Usage: profiles list [--json]");
-            let items = list_profiles(home, project, hash_fn)?;
-            fmt_out(a.has("--json"), &items, || if items.is_empty() {
-                "No saved capability profiles. Run `entomatica profiles templates` to inspect built-in presets.".to_owned()
+            let a = parse_opts(rest, &[], &["--json", "--full"])?;
+            ensure!(a.positional.is_empty(), "Usage: profiles list [--full] [--json]");
+            let fmt_item = |i: &ProfileSummary| {
+                let tag = if !i.strict { String::new() } else if i.verified_providers.is_empty() { " [unverified]".to_owned() } else { format!(" [verified: {}]", i.verified_providers.join(",")) };
+                format!("{} ({}, {}, {}){tag}", i.name, i.scope.as_str(), if i.strict { "strict" } else { "standard" }, short_digest(&i.digest))
+            };
+            const EMPTY: &str = "No saved capability profiles. Run `entomatica profiles templates` to inspect built-in presets.";
+            if a.has("--full") {
+                let items = list_full(home, project, hash_fn)?;
+                fmt_out(a.has("--json"), &items, || if items.is_empty() { EMPTY.to_owned() } else { items.iter().map(|f| fmt_item(&f.summary)).collect::<Vec<_>>().join("\n") })
             } else {
-                items.iter().map(|i| {
-                    let tag = if !i.strict { String::new() } else if i.verified_providers.is_empty() { " [unverified]".to_owned() } else { format!(" [verified: {}]", i.verified_providers.join(",")) };
-                    format!("{} ({}, {}, {}){tag}", i.name, i.scope.as_str(), if i.strict { "strict" } else { "standard" }, short_digest(&i.digest))
-                }).collect::<Vec<_>>().join("\n")
-            })
+                let items = list_profiles(home, project, hash_fn)?;
+                fmt_out(a.has("--json"), &items, || if items.is_empty() { EMPTY.to_owned() } else { items.iter().map(fmt_item).collect::<Vec<_>>().join("\n") })
+            }
         }
         "templates" => {
             let a = parse_opts(rest, &[], &["--json"])?;

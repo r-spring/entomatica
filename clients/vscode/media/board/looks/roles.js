@@ -98,10 +98,7 @@
   }
 
   function mount(root, mode, simple) {
-    const drawer = layerDrawer("Task details", "drawer", mode === "narrow", () => closeCard());
-    const modal = layerModal("New task", "cmp");
-    modal.box.removeAttribute("data-scroll");
-    modal.box.append(el("div", { cls: "pop-body", data: { scroll: "cmp" } }, composerBox));
+    const { drawer, modal } = mountLookLayers(mode, { composer: "modal", label: "Task details" });
     const chips = box("role-filters"), list = box("role-list");
     const guide = simple && box("st-guide", el("h2", { text: "Your tasks" }), el("p", { text: "Start with New task. Open Details to follow progress or Review result to check changes." }));
     const tools = box("role-tools", searchBox, simple ? button("Accounts", () => toggleAccounts(true), "Manage your agents and accounts.", "b-sec") : chips, newTaskBtn());
@@ -129,7 +126,11 @@
       }
       if (simple && g.key === "done" && (boardUi.query || g.cards.some((t) => t.id === boardUi.sel))) rec.section.open = true;
       setText(rec.count, String(g.all.length));
-      reconcileKeyed(rec.rows, g.cards, (t) => t.id, (t) => summarySig(t) + (simple ? "" : JSON.stringify(model.treeIndex.get(t.id))),
+      reconcileKeyed(rec.rows, g.cards, (t) => t.id, (t) => {
+        if (simple) return summarySig(t);
+        const tr = model.treeIndex.get(t.id);
+        return summarySig(t) + (tr ? `|${treeSig({ depth: 0, guides: [], ...tr })}` : "");
+      },
         (t) => simple ? starterTask(t) : operatorTask(t, model.treeIndex.get(t.id)));
       nodes.push(rec.section);
     }

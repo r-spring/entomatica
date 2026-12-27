@@ -20,7 +20,7 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
 
 .entomatica {
   /* From the top: the bar, the newer sidebar banner, the board. */
-  --head: var(--header-height, var(--ea-height)); &:has(.ea-bar[hidden]) { --head: 0px; }
+  --head: var(--header-height, var(--ea-height)); &.ea-bar-hidden { --head: 0px; }
   #board { top: calc(var(--head) + var(--newer-height, 0px)); }
   &[data-theme-selection] .vs .fc.on { color: var(--strong); border-color: var(--focus); }
   .ea-lanes-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }

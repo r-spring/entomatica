@@ -155,8 +155,7 @@ impl Blocks {
     }
 }
 
-fn title_of(text: &str, name: &str) -> String {
-    let (_, body) = strip_frontmatter(text);
+fn title_of_body(body: &str, name: &str) -> String {
     let mut blocks = Blocks::default();
     for line in body.lines().take(200) {
         if !blocks.code(line) { if let Some((1, t)) = heading(line) { return clip_chars(t, 200); } }
@@ -164,8 +163,11 @@ fn title_of(text: &str, name: &str) -> String {
     name.strip_suffix(".md").unwrap_or(name).to_owned()
 }
 
-fn section(text: &str) -> Option<String> {
-    let (_, body) = strip_frontmatter(text);
+fn title_of(text: &str, name: &str) -> String {
+    title_of_body(strip_frontmatter(text).1, name)
+}
+
+fn section_of_body(body: &str) -> Option<String> {
     let lines: Vec<&str> = body.lines().collect();
     let (mut blocks, mut level, mut start, mut end) = (Blocks::default(), 0, None, lines.len());
     for (at, line) in lines.iter().enumerate() {
@@ -182,6 +184,10 @@ fn section(text: &str) -> Option<String> {
     if outer_fence_wrapped(&kept) { kept = bare(&kept[1..kept.len() - 1]); }
     let body = kept.join("\n").trim().to_owned();
     (!body.is_empty()).then_some(body)
+}
+
+fn section(text: &str) -> Option<String> {
+    section_of_body(strip_frontmatter(text).1)
 }
 
 fn links(text: &str) -> Vec<String> {
@@ -233,24 +239,36 @@ fn read_doc_capped(path: &Path) -> Result<String> {
     String::from_utf8(bytes).with_context(|| format!("{} is not valid UTF-8", path.display()))
 }
 
+fn build_doc_with_text(path: PathBuf, name: String) -> Option<(Doc, String)> {
+    let low = name.to_ascii_lowercase();
+    if !low.ends_with(".md") || low == "readme.md" || is_symlink_or_reparse(&path) { return None; }
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() { return None; }
+    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let text = if meta.len() <= MAX_DOC_BYTES as u64 { read_doc_capped(&path).unwrap_or_default() } else { String::new() };
+    let (fm, body) = strip_frontmatter(&text);
+    let status = fm.and_then(|y| frontmatter_field(y, "status"));
+    let schema = fm.and_then(|y| frontmatter_field(y, "schema"));
+    let doc = Doc {
+        day: dated(&name).map_or_else(|| crate::history::day(modified), str::to_owned),
+        title: title_of_body(body, &name),
+        section: section_of_body(body).is_some(),
+        status,
+        schema,
+        file: path,
+        name,
+        modified,
+    };
+    Some((doc, text))
+}
+
 pub(crate) fn list_with_text(project: &Path) -> Vec<(Doc, String)> {
     let folder = dir(project);
     if is_symlink_or_reparse(&folder) { return Vec::new(); }
     let Ok(entries) = fs::read_dir(&folder) else { return Vec::new() };
     let mut docs: Vec<(Doc, String)> = entries.flatten().filter_map(|e| {
-        let path = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
-        let low = name.to_ascii_lowercase();
-        if !low.ends_with(".md") || low == "readme.md" || is_symlink_or_reparse(&path) { return None; }
-        let meta = fs::symlink_metadata(&path).ok()?;
-        if !meta.is_file() { return None; }
-        let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-        let text = if meta.len() <= MAX_DOC_BYTES as u64 { read_doc_capped(&path).unwrap_or_default() } else { String::new() };
-        let fm = strip_frontmatter(&text).0;
-        let status = fm.and_then(|y| frontmatter_field(y, "status"));
-        let schema = fm.and_then(|y| frontmatter_field(y, "schema"));
-        let doc = Doc { day: dated(&name).map_or_else(|| crate::history::day(modified), str::to_owned), title: title_of(&text, &name), section: section(&text).is_some(), status, schema, file: path, name, modified };
-        Some((doc, text))
+        build_doc_with_text(e.path(), name)
     }).collect();
     docs.sort_by(|(a, _), (b, _)| b.day.cmp(&a.day).then(b.modified.cmp(&a.modified)).then(a.name.cmp(&b.name)));
     docs
@@ -269,6 +287,25 @@ pub fn named(project: &Path, said: &str) -> Result<Doc> {
         let p = Path::new(parent);
         let p = if p.is_absolute() { p.to_path_buf() } else { plain_path(project).join(p) };
         ensure!(matches!((p.canonicalize(), folder.canonicalize()), (Ok(a), Ok(b)) if a == b), "Only a doc directly in {} can be used", forward(&folder));
+    }
+    // Fast path: match an exact filename (or exact stem + `.md`) directly before scanning all docs.
+    if !is_symlink_or_reparse(&folder) && !name.contains(['/', '\\', '\0']) {
+        let candidates: [String; 2] = [name.to_owned(), format!("{name}.md")];
+        let count = if name.to_ascii_lowercase().ends_with(".md") { 1 } else { 2 };
+        for cand in &candidates[..count] {
+            let direct = folder.join(cand);
+            if direct.is_file() && !is_symlink_or_reparse(&direct) {
+                // On case-insensitive filesystems, confirm the actual directory entry casing matches.
+                let exact_case = direct.canonicalize().ok()
+                    .and_then(|c| c.file_name().map(|n| n.to_string_lossy() == *cand))
+                    .unwrap_or(false);
+                if exact_case {
+                    if let Some((doc, _)) = build_doc_with_text(direct, cand.clone()) {
+                        return Ok(doc);
+                    }
+                }
+            }
+        }
     }
     // Every name ends with `.md`. The name as it was given comes before one that only resembles it.
     let stem = |d: &Doc| d.name[..d.name.len() - 3].to_owned();

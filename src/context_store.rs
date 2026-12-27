@@ -762,21 +762,19 @@ impl AsanaClient {
 
     fn call(&self, method: &str, path_and_query: &str, data: Option<&Value>) -> Result<Value> {
         ensure!(path_and_query.starts_with('/'), "Asana API path must start with '/'");
-        let mut config = ZeroizedString(format!(
-            "url = {}\nrequest = {}\nheader = {}\nheader = \"Accept: application/json\"\n",
-            curl_quote(&format!("{ASANA_API_BASE}{path_and_query}")), curl_quote(method),
-            curl_quote(&format!("Authorization: Bearer {}", self.token.expose()))
-        ));
-        if let Some(payload) = data {
-            config.0.push_str(&format!("header = \"Content-Type: application/json\"\ndata-raw = {}\n", curl_quote(&serde_json::to_string(&json!({ "data": payload }))?)));
-        }
-
-        let mut cmd = Command::new(&self.curl_path);
-        cmd.args(["-q", "--silent", "--show-error", "--proto", "=https", "--max-redirs", "0",
-            "--max-time", &self.timeout_secs.to_string(), "--config", "-", "--write-out", "\n%{http_code}"]);
-        let res = run_with_timeout(&mut cmd, Some(config.0.as_bytes()), Duration::from_secs(self.timeout_secs.saturating_add(5)), MAX_CURL_STDOUT_BYTES)
-            .with_context(|| format!("Failed to run {}", self.curl_path.display()))?;
-        drop(config);
+        let auth_lines = ZeroizedString(format!("header = {}\n", curl_quote(&format!("Authorization: Bearer {}", self.token.expose()))));
+        let wrapped = data.map(|payload| json!({ "data": payload }));
+        let res = crate::pr::curl_json_stdin(
+            &self.curl_path,
+            None,
+            &format!("{ASANA_API_BASE}{path_and_query}"),
+            method,
+            &auth_lines.0,
+            wrapped.as_ref(),
+            Duration::from_secs(self.timeout_secs),
+            MAX_CURL_STDOUT_BYTES,
+        )?;
+        drop(auth_lines);
         if res.timed_out { bail!("Asana curl request timed out after {} seconds.", self.timeout_secs); }
 
         let mut stderr = redact_secret(String::from_utf8_lossy(&res.stderr[..res.stderr.len().min(MAX_CURL_STDERR_BYTES)]).trim(), self.token.expose());
@@ -896,15 +894,7 @@ fn validate_gid(gid: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
-fn curl_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch { '\\' => out.push_str("\\\\"), '"' => out.push_str("\\\""), '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"), other => out.push(other) }
-    }
-    out.push('"');
-    out
-}
+use crate::pr::curl_quote;
 
 fn redact_secret(text: &str, token: &str) -> String {
     if token.is_empty() { text.to_owned() } else { text.replace(token, "[REDACTED]") }

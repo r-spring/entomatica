@@ -118,10 +118,7 @@ fn is_excluded_helper_name(name: &str) -> bool {
 
 pub(crate) fn kill_pid_tree(pid: u32) {
     #[cfg(windows)]
-    if let Some(tk) = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("taskkill.exe")).filter(|p| p.is_file()).or_else(|| program::find(OsStr::new("taskkill")).ok()) {
-        let mut cmd = Command::new(tk);
-        let _ = program::windowless(&mut cmd).args(["/PID", &pid.to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    }
+    program::taskkill(pid, true);
     #[cfg(unix)]
     if let Ok(p) = libc::pid_t::try_from(pid) {
         unsafe { libc::kill(p, libc::SIGTERM); }
@@ -166,31 +163,23 @@ fn cleanup_worktree_helpers(project: &Path, id: u32, done: &mut Vec<String>) -> 
     vlog(&format!("checking helper processes referencing {wt_norm}"));
     let mut killed = Vec::new();
     #[cfg(windows)]
-    if let Ok(shell_path) = program::find(OsStr::new("pwsh")).or_else(|_| program::find(OsStr::new("powershell"))) {
-        #[derive(Deserialize)] struct ProcRow { pid: u32, parent: u32, #[serde(default)] name: String, #[serde(default)] cmd: String }
-        #[derive(Deserialize)] #[serde(untagged)] enum Rows { Many(Vec<ProcRow>), One(ProcRow) }
-        // Emit all rows so Rust can walk the full ancestor chain without losing parent links.
-        let script = "$ErrorActionPreference='SilentlyContinue';Get-CimInstance Win32_Process|ForEach-Object{[pscustomobject]@{pid=[int]$_.ProcessId;parent=[int]$_.ParentProcessId;name=[string]$_.Name;cmd=[string]$_.CommandLine}}|ConvertTo-Json -Compress";
-        let mut cmd = Command::new(shell_path);
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
-        if let Ok(run) = crate::util::proc::run_with_timeout(&mut cmd, None, Duration::from_secs(10), 4 << 20) {
-            if run.success() {
-                let rows = match serde_json::from_slice::<Rows>(&run.stdout) { Ok(Rows::Many(v)) => v, Ok(Rows::One(r)) => vec![r], Err(_) => Vec::new() };
-                let parents: HashMap<u32, u32> = rows.iter().map(|r| (r.pid, r.parent)).collect();
-                let mut skip_set = std::collections::HashSet::new();
-                let me = std::process::id();
-                let mut cur = Some(me);
-                while let Some(p) = cur {
-                    if p <= 4 || !skip_set.insert(p) { break; }
-                    cur = parents.get(&p).copied().or_else(|| if p == me { program::parent_id() } else { None });
-                }
-                for r in rows {
-                    if r.pid > 4 && !skip_set.contains(&r.pid) && !is_excluded_helper_name(&r.name) && matches_worktree_target(&r.cmd, &wt_norm) {
-                        vlog(&format!("ending orphan helper pid {} ({}): {}", r.pid, r.name, r.cmd));
-                        kill_pid_tree(r.pid);
-                        killed.push(format!("{}#{}", r.name, r.pid));
-                    }
-                }
+    {
+        let rows = program::everyone_named();
+        let parents: HashMap<u32, u32> = rows.iter().map(|&(pid, parent, _)| (pid, parent)).collect();
+        let mut skip_set = std::collections::HashSet::new();
+        let me = std::process::id();
+        let mut cur = Some(me);
+        while let Some(p) = cur {
+            if p <= 4 || !skip_set.insert(p) { break; }
+            cur = parents.get(&p).copied().or_else(|| if p == me { program::parent_id() } else { None });
+        }
+        for (pid, _parent, name) in rows {
+            if pid <= 4 || skip_set.contains(&pid) || is_excluded_helper_name(&name) { continue; }
+            let Some(cmd) = program::windows_cmdline(pid) else { continue };
+            if matches_worktree_target(&cmd, &wt_norm) {
+                vlog(&format!("ending orphan helper pid {pid} ({name}): {cmd}"));
+                kill_pid_tree(pid);
+                killed.push(format!("{name}#{pid}"));
             }
         }
     }
@@ -444,6 +433,35 @@ pub fn check(db: &mut Board, id: u32) -> Result<bool> {
     run_checks_on(db, id, &cwd, &checks, check_timeout_secs(db))
 }
 
+/// Parse stdout from `git diff --raw --numstat --no-renames -z` into
+/// `(state, path, added, removed)` rows in numstat order.
+pub(crate) fn parse_diff_raw_numstat_z(stdout: &[u8]) -> Vec<(String, String, Option<u64>, Option<u64>)> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut parts = text.split('\0');
+    let mut state_of: HashMap<&str, &str> = HashMap::new();
+    let mut out = Vec::new();
+    while let Some(entry) = parts.next() {
+        if entry.is_empty() { continue; }
+        if entry.starts_with(':') {
+            let status = entry.rsplit(' ').next().unwrap_or("M");
+            if let Some(path) = parts.next() {
+                state_of.insert(path, status);
+            }
+        } else {
+            let mut f = entry.splitn(3, '\t');
+            if let (Some(a), Some(r), Some(p)) = (f.next(), f.next(), f.next()) {
+                out.push((
+                    state_of.get(p).copied().unwrap_or("M").to_owned(),
+                    p.to_owned(),
+                    a.parse::<u64>().ok(),
+                    r.parse::<u64>().ok(),
+                ));
+            }
+        }
+    }
+    out
+}
+
 pub fn changes(db: &mut Board, id: u32) -> Result<Value> {
     let (task, project) = (db.task(id)?, db.project.clone());
     let listed = |cwd: &Path| -> Vec<Value> { loose(cwd).unwrap_or_default().into_iter().take(MOST_FILES).map(|(s, p)| json!({"state": s.trim(), "path": p})).collect() };
@@ -453,15 +471,9 @@ pub fn changes(db: &mut Board, id: u32) -> Result<Value> {
     let (mut files, mut ahead, mut behind) = (Vec::new(), 0u64, 0u64);
     if let (true, Some(onto)) = (has_branch, &onto) {
         if let Some(base) = g.ask(&["merge-base", onto, &branch]) {
-            let (counts, states) = (g.out(&["diff", "--numstat", "--no-renames", "-z", &base, &branch])?, g.out(&["diff", "--name-status", "--no-renames", "-z", &base, &branch])?);
-            let st_txt = String::from_utf8_lossy(&states.stdout);
-            let (mut state_of, mut parts) = (HashMap::new(), st_txt.split('\0'));
-            while let (Some(st), Some(p)) = (parts.next(), parts.next()) { state_of.insert(p, st); }
-            for entry in String::from_utf8_lossy(&counts.stdout).split('\0') {
-                let mut f = entry.splitn(3, '\t');
-                if let (Some(a), Some(r), Some(p)) = (f.next(), f.next(), f.next()) {
-                    files.push(json!({"path": p, "state": state_of.get(p).copied().unwrap_or("M"), "added": a.parse::<u64>().ok(), "removed": r.parse::<u64>().ok()}));
-                }
+            let diff = g.out(&["diff", "--raw", "--numstat", "--no-renames", "-z", &base, &branch])?;
+            for (state, path, added, removed) in parse_diff_raw_numstat_z(&diff.stdout) {
+                files.push(json!({"path": path, "state": state, "added": added, "removed": removed}));
             }
         }
         if let Some(c) = g.ask(&["rev-list", "--left-right", "--count", &format!("{onto}...{branch}")]) {
@@ -625,11 +637,10 @@ fn midway_state(worktree: &Path, g: &Git) -> (bool, bool) {
 
 /// A new folder that is a Git project of its own, of which git commits a pointer and none of the files.
 /// A submodule that `.gitmodules` names is meant that way.
-fn nested_project(worktree: &Path, state: &str, path: &str) -> bool {
+fn nested_project(worktree: &Path, state: &str, path: &str, submodules: &std::collections::HashSet<String>) -> bool {
     if state == "??" { return path.ends_with('/'); }
     if !state.contains('A') || worktree.join(path).join(".git").symlink_metadata().is_err() { return false; }
-    let known = Git::new(worktree).ask(&["config", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"]).unwrap_or_default();
-    !known.lines().any(|l| l.split_once(' ').is_some_and(|(_, p)| p == path))
+    !submodules.contains(path)
 }
 
 pub(crate) fn commit_loose(worktree: &Path, how: Bringing, message: impl FnOnce(&[String]) -> String) -> Result<Committed> {
@@ -642,7 +653,17 @@ pub(crate) fn commit_loose(worktree: &Path, how: Bringing, message: impl FnOnce(
     ensure!(unmerged.is_empty(), "These files in {} still hold a conflict: {}", shown.display(), unmerged.join(", "));
     let marked: Vec<&str> = changed.iter().filter(|(s, p)| !s.contains('D') && has_conflict_markers(worktree, p)).map(|(_, p)| p.as_str()).collect();
     ensure!(marked.is_empty(), "These files in {} still contain conflict markers: {}", shown.display(), marked.join(", "));
-    let nested: Vec<&str> = changed.iter().filter(|(s, p)| nested_project(worktree, s, p)).map(|(_, p)| p.trim_end_matches('/')).collect();
+    let needs_submodules = changed.iter().any(|(s, p)| s != "??" && s.contains('A') && worktree.join(p).join(".git").symlink_metadata().is_ok());
+    let submodules: std::collections::HashSet<String> = if needs_submodules {
+        g.ask(&["config", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"])
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once(' ').map(|(_, p)| p.to_owned()))
+            .collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let nested: Vec<&str> = changed.iter().filter(|(s, p)| nested_project(worktree, s, p, &submodules)).map(|(_, p)| p.trim_end_matches('/')).collect();
     ensure!(nested.is_empty(), "These new folders in {} are Git projects of their own, and Git would commit only a pointer to each and none of its files: {}. Move them out, add them to .gitignore, or delete the .git inside to commit their files", shown.display(), nested.join(", "));
     if how == Bringing::Finish {
         let secrets: Vec<&str> = changed.iter()
@@ -1165,7 +1186,7 @@ pub fn finish(db: &mut Board, id: u32, o: &Options) -> Result<()> {
     println!("{text}");
     crate::horizon::capture_outcome_warn(db, id, "finished", o.verdict.as_deref(), o.evidence.as_deref(), pre_worktree.as_deref());
     // The checks of tasks finished earlier have ended by now. Without gh or a network they wait for the next time.
-    let _ = crate::horizon::read_remote_checks(db);
+    let _ = crate::horizon::read_remote_checks_for_finish(db);
     context_write_back(db, id);
     if let Some(dest) = vault_dest {
         let g = Git::new(&db.project);

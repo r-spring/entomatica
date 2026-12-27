@@ -285,8 +285,7 @@
     mount(root, mode) {
       const fleet = dv("cd-fleet", { role: "region", ariaLabel: "Providers and dispatch" }), recipes = dv("cd-recipes", { role: "region", ariaLabel: "Run recipes" });
       const decisions = el("section", { cls: "cd-decisions", ariaLabel: "Decisions waiting on you", hidden: true }), body = dv("cd-body");
-      const drawer = layerDrawer("Card", "drawer", mode !== "wide", () => closeCard()), composer = layerPopover("New task", "cmp");
-      composer.classList.add("cmp-pop"); composer.removeAttribute("data-scroll"); composer.append(dv("pop-body", { data: { scroll: "cmp" } }, composerBox));
+      const { drawer, composer } = mountLookLayers(mode);
       root.append(dv("scroll cd-main", { data: { scroll: "main" } }, dv("cd-top", null, fleet, recipes), decisions, noticeBox, body), drawer.el, composer);
       return { fleet, recipes, decisions, body, drawer, composer };
     },
@@ -301,10 +300,9 @@
       const openId = model.open?.id ?? null, cardChanged = openId !== slots.lastOpenId, composeOpened = !!boardUi.compose && !slots.wasComposeOpen;
       slots.lastOpenId = openId; slots.wasComposeOpen = !!boardUi.compose;
       memoCard(slots.drawer.body, model.open, {}, null, "closed");
-      if (mode === "wide") sizeDrawer(slots.drawer.el);
       showLayer(slots.drawer.el, !!model.open);
       if (cardChanged) resetScroll(slots.drawer.body);
-      showLayer(slots.composer, boardUi.compose); if (composeOpened) resetScroll(slots.composer.querySelector(".pop-body")); sizeComposer(slots.composer);
+      showLayer(slots.composer, boardUi.compose); if (composeOpened) resetScroll(slots.composer.querySelector(".pop-body"));
     },
     unmount() { if (typeof recipeBarSlot !== "undefined" && recipeBarSlot) recipeBarSlot.hidden = true; },
     search: () => true, searchOnRequest: true, cardOverlay: () => true, toggleOpen: false,

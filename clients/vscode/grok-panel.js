@@ -7,7 +7,7 @@
 
 const path = require('path');
 const {
-  samePath, reason, relayBeside: utilRelayBeside, relaySetting, defaultRelayMaxAgeMs,
+  inside, samePath, reason, relayBeside: utilRelayBeside, relaySetting, defaultRelayMaxAgeMs,
   readRelayAnnouncement, relayAnnounced, relayBefore, relayConnectPlan, relayDisconnectPlan,
 } = require('./host-util');
 const { keepGrokRelayAsync, grokRelayIn } = require('./codex-relay');
@@ -31,7 +31,6 @@ const readBefore = (fsImpl, file) => relayBefore(file, '', fsImpl);
 const PLAN_BASE = { label: 'Grok', section: GROK_SECTION, key: GROK_KEY, binName: 'entomatica-grok', isOurs: isOurGrokRelay, isTheirs: isEntomaticalGrokRelay };
 const connectPlan = (o) => relayConnectPlan({ ...PLAN_BASE, ...o, tailDetail: ['Nothing under ~/.grok or any other provider\u2019s folder is written.', 'Grok has to start again for this to take effect.'] });
 const disconnectPlan = (o) => { const { question, detail, writes } = relayDisconnectPlan({ ...PLAN_BASE, ...o }); return { question, detail, writes }; };
-const inside = (home, file) => { const rel = path.relative(path.resolve(home), path.resolve(file)); return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel); };
 
 async function applyWrites({ vscode, fs, home }, writes) {
   for (const w of writes) {

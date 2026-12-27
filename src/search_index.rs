@@ -122,32 +122,39 @@ pub fn ensure_schema_with_backend(conn: &Connection, backend: Backend) -> Result
             CREATE INDEX IF NOT EXISTS done_index_postings_task ON done_index_postings(task_id);",
     };
     conn.execute_batch(ddl).context("creating done_index backend tables")?;
-    // Backfill lookup tables once when upgrading an existing index.
-    let need_files: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM done_index WHERE files_json <> '[]' AND files_json <> '' AND NOT EXISTS (SELECT 1 FROM done_index_files WHERE task_id = done_index.task_id))",
-        [], |r| r.get(0),
-    ).unwrap_or(false);
-    if need_files {
-        let rows: Vec<(u32, String)> = {
-            let mut s = conn.prepare("SELECT task_id, files_json FROM done_index WHERE files_json <> '[]' AND files_json <> ''")?;
-            let x = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-            x
-        };
-        let mut ins = conn.prepare("INSERT OR IGNORE INTO done_index_files (file, task_id) VALUES (?1, ?2)")?;
-        for (tid, raw) in rows { for f in parse_str_list(&raw) { ins.execute(params![f, tid])?; } }
-    }
-    let need_refs: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM done_index WHERE ids_json <> '[]' AND ids_json <> '' AND NOT EXISTS (SELECT 1 FROM done_index_refs WHERE task_id = done_index.task_id))",
-        [], |r| r.get(0),
-    ).unwrap_or(false);
-    if need_refs {
-        let rows: Vec<(u32, String)> = {
-            let mut s = conn.prepare("SELECT task_id, ids_json FROM done_index WHERE ids_json <> '[]' AND ids_json <> ''")?;
-            let x = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-            x
-        };
-        let mut ins = conn.prepare("INSERT OR IGNORE INTO done_index_refs (ref_id, task_id) VALUES (?1, ?2)")?;
-        for (tid, raw) in rows { for r in parse_str_list(&raw) { ins.execute(params![r, tid])?; } }
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS done_index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;")
+        .context("creating done_index_meta table")?;
+    // Backfill lookup tables once when upgrading an existing index (board.sqlite3 uses PRAGMA user_version for FORMAT).
+    let backfilled: Option<String> = conn.prepare_cached("SELECT value FROM done_index_meta WHERE key = 'lookup_backfill'")?
+        .query_row([], |r| r.get(0)).ok();
+    if backfilled.as_deref() != Some("1") {
+        let need_files: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM done_index WHERE files_json <> '[]' AND files_json <> '' AND NOT EXISTS (SELECT 1 FROM done_index_files WHERE task_id = done_index.task_id))",
+            [], |r| r.get(0),
+        ).unwrap_or(false);
+        if need_files {
+            let rows: Vec<(u32, String)> = {
+                let mut s = conn.prepare("SELECT task_id, files_json FROM done_index WHERE files_json <> '[]' AND files_json <> ''")?;
+                let x = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+                x
+            };
+            let mut ins = conn.prepare("INSERT OR IGNORE INTO done_index_files (file, task_id) VALUES (?1, ?2)")?;
+            for (tid, raw) in rows { for f in parse_str_list(&raw) { ins.execute(params![f, tid])?; } }
+        }
+        let need_refs: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM done_index WHERE ids_json <> '[]' AND ids_json <> '' AND NOT EXISTS (SELECT 1 FROM done_index_refs WHERE task_id = done_index.task_id))",
+            [], |r| r.get(0),
+        ).unwrap_or(false);
+        if need_refs {
+            let rows: Vec<(u32, String)> = {
+                let mut s = conn.prepare("SELECT task_id, ids_json FROM done_index WHERE ids_json <> '[]' AND ids_json <> ''")?;
+                let x = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+                x
+            };
+            let mut ins = conn.prepare("INSERT OR IGNORE INTO done_index_refs (ref_id, task_id) VALUES (?1, ?2)")?;
+            for (tid, raw) in rows { for r in parse_str_list(&raw) { ins.execute(params![r, tid])?; } }
+        }
+        conn.prepare_cached("INSERT OR REPLACE INTO done_index_meta (key, value) VALUES ('lookup_backfill', '1')")?.execute([])?;
     }
     Ok(backend)
 }
@@ -322,17 +329,6 @@ pub fn mark_deleted(conn: &Connection, task_id: u32, deleted_at: i64) -> Result<
     Ok(conn.prepare_cached("UPDATE done_index SET deleted = 1, deleted_at = COALESCE(deleted_at, ?2) WHERE task_id = ?1")?.execute(params![task_id, deleted_at])? > 0)
 }
 
-/// Removes tombstoned rows (and their FTS5/postings/lookup rows) deleted before `before_secs`.
-pub fn prune_tombstones(conn: &Connection, before_secs: i64, backend: Backend) -> Result<usize> {
-    let ids: Vec<u32> = {
-        let mut s = conn.prepare_cached("SELECT task_id FROM done_index WHERE deleted = 1 AND deleted_at IS NOT NULL AND deleted_at < ?1")?;
-        let x = s.query_map(params![before_secs], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        x
-    };
-    purge_ids(conn, &ids, backend)?;
-    Ok(ids.len())
-}
-
 fn purge_ids(conn: &Connection, ids: &[u32], backend: Backend) -> Result<()> {
     for &id in ids {
         conn.prepare_cached("DELETE FROM done_index WHERE task_id = ?1")?.execute(params![id])?;
@@ -379,11 +375,7 @@ pub fn sync_from_board_tables(conn: &Connection, now_secs: i64, backend: Backend
             return Ok(SyncCounts { indexed: 0, tombstoned: 0, total });
         }
     }
-    conn.execute_batch(if in_tx { "SAVEPOINT done_index_sync" } else { "BEGIN IMMEDIATE" })?;
-    match sync_from_board_tables_inner(conn, now_secs, backend) {
-        Ok(c) => { conn.execute_batch(if in_tx { "RELEASE SAVEPOINT done_index_sync" } else { "COMMIT" })?; Ok(c) }
-        Err(e) => { let _ = conn.execute_batch(if in_tx { "ROLLBACK TO SAVEPOINT done_index_sync; RELEASE SAVEPOINT done_index_sync;" } else { "ROLLBACK" }); Err(e) }
-    }
+    crate::util::sql::with_immediate_tx(conn, |tx| sync_from_board_tables_inner(tx, now_secs, backend))
 }
 
 fn load_pair_map(conn: &Connection, table: &str, ids: &[u32], sql_tpl: &str) -> Result<HashMap<u32, Vec<(String, String)>>> {
@@ -408,7 +400,7 @@ fn sync_from_board_tables_inner(conn: &Connection, now_secs: i64, backend: Backe
     let has_live_existing = existing.values().any(|(_, deleted, _)| *deleted == 0);
     // Only a task that is done is among the done ones: one opened again leaves until it is done again.
     let done_ids: HashSet<u32> = if has_live_existing {
-        conn.prepare_cached("SELECT id FROM tasks WHERE state = 'done'")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+        done_rows.iter().map(|r| r.0).collect()
     } else {
         HashSet::new()
     };
@@ -630,6 +622,23 @@ fn corpus_term_df(conn: &Connection, backend: Backend, terms: &[String], include
     Ok(df_map)
 }
 
+fn collect_lookup_ids(
+    conn: &Connection, table: &str, col: &str, vals: &[String], include_del: i64, cap: i64, cand_ids: &mut BTreeSet<u32>,
+) -> Result<()> {
+    for ch in vals.chunks(SQL_CHUNK - 2) {
+        let sql = format!(
+            "SELECT DISTINCT x.task_id FROM {table} x JOIN done_index d ON d.task_id = x.task_id \
+             WHERE x.{col} IN ({}) AND (?{} = 1 OR d.deleted = 0) ORDER BY d.done_at DESC, d.task_id DESC LIMIT ?{}",
+            placeholders(1, ch.len()), ch.len() + 1, ch.len() + 2
+        );
+        let args: Vec<SqlVal> = ch.iter().map(|s| SqlVal::Text(s.clone()))
+            .chain([SqlVal::Integer(include_del), SqlVal::Integer(cap)]).collect();
+        let mut s = conn.prepare(&sql)?;
+        for id in s.query_map(params_from_iter(args), |r| r.get::<_, u32>(0))? { cand_ids.insert(id?); }
+    }
+    Ok(())
+}
+
 pub fn search(conn: &Connection, query: &str, opts: &SearchOptions, backend: Backend) -> Result<Vec<SearchHit>> {
     let total_docs: usize = conn.prepare_cached(if opts.include_deleted { "SELECT COUNT(*) FROM done_index" } else { "SELECT COUNT(*) FROM done_index WHERE deleted = 0" })?.query_row([], |r| r.get(0))?;
     if total_docs == 0 || opts.limit == 0 { return Ok(Vec::new()); }
@@ -673,32 +682,8 @@ pub fn search(conn: &Connection, query: &str, opts: &SearchOptions, backend: Bac
     cand_ids.extend(&named_ids);
 
     let lookup_cap = opts.limit.saturating_mul(20).clamp(100, 1000) as i64;
-    if !query_files.is_empty() {
-        for ch in query_files.chunks(SQL_CHUNK - 2) {
-            let sql = format!(
-                "SELECT DISTINCT f.task_id FROM done_index_files f JOIN done_index d ON d.task_id = f.task_id \
-                 WHERE f.file IN ({}) AND (?{} = 1 OR d.deleted = 0) ORDER BY d.done_at DESC, d.task_id DESC LIMIT ?{}",
-                placeholders(1, ch.len()), ch.len() + 1, ch.len() + 2
-            );
-            let args: Vec<SqlVal> = ch.iter().map(|s| SqlVal::Text(s.clone()))
-                .chain([SqlVal::Integer(include_del), SqlVal::Integer(lookup_cap)]).collect();
-            let mut s = conn.prepare(&sql)?;
-            for id in s.query_map(params_from_iter(args), |r| r.get::<_, u32>(0))? { cand_ids.insert(id?); }
-        }
-    }
-    if !query_refs.is_empty() {
-        for ch in query_refs.chunks(SQL_CHUNK - 2) {
-            let sql = format!(
-                "SELECT DISTINCT r.task_id FROM done_index_refs r JOIN done_index d ON d.task_id = r.task_id \
-                 WHERE r.ref_id IN ({}) AND (?{} = 1 OR d.deleted = 0) ORDER BY d.done_at DESC, d.task_id DESC LIMIT ?{}",
-                placeholders(1, ch.len()), ch.len() + 1, ch.len() + 2
-            );
-            let args: Vec<SqlVal> = ch.iter().map(|s| SqlVal::Text(s.clone()))
-                .chain([SqlVal::Integer(include_del), SqlVal::Integer(lookup_cap)]).collect();
-            let mut s = conn.prepare(&sql)?;
-            for id in s.query_map(params_from_iter(args), |r| r.get::<_, u32>(0))? { cand_ids.insert(id?); }
-        }
-    }
+    if !query_files.is_empty() { collect_lookup_ids(conn, "done_index_files", "file", &query_files, include_del, lookup_cap, &mut cand_ids)?; }
+    if !query_refs.is_empty() { collect_lookup_ids(conn, "done_index_refs", "ref_id", &query_refs, include_del, lookup_cap, &mut cand_ids)?; }
     if let Some(ex) = opts.exclude { cand_ids.remove(&ex); }
 
     let candidates = fetch_rows_by_ids(conn, &cand_ids.into_iter().collect::<Vec<_>>(), opts.include_deleted)?;

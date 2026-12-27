@@ -350,6 +350,19 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
         }
         Ok(())
     }
+    pub(crate) fn run_reopen_loop(&mut self, mut waits: bool, every: Duration) -> PanelEnd {
+        loop {
+            if waits && self.seen {
+                waits = false;
+                self.record(&Told {
+                    reopened: true,
+                    note: json!({ "event": "PanelState", "state": "idle", "panel": true }).to_string(),
+                    ..Told::default()
+                });
+            }
+            if let Some(end) = self.step(every) { return end; }
+        }
+    }
     pub(crate) fn gone(&mut self, window: bool) -> PanelEnd {
         let (who, how) = if window { ("The editor window went away".into(), "went") }
             else { (format!("{} in the editor window went away", D::SERVER_LABEL), "gone") };

@@ -1,8 +1,5 @@
 /* Rundown: time down the page, a column for each session. New to this project. This file is GPLv3, as the rest of the page. */
-[data-workspace=rundown] .ws-frame :is(button, .find, .b) { border-radius: 3px; }
 .rd-studio { height: 100%; min-height: 420px; display: grid; grid-template-rows: auto auto minmax(0, 1fr); }
-.rd-key { padding: 3px 10px; border-bottom: 1px solid var(--w-rule); }
-.rd-read { flex: 1 1 200px; min-width: 0; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font: 12px var(--w-mono); color: var(--w-muted); }
 .tk-pane-grid > .tk-pane-top > .tk-grip { flex: 0 0 auto; }
 .tk-bar .rd-asks.ws-btn { border-color: var(--w-needs-input); }
 .rd-grid { position: relative; } .rd-scroll { height: 100%; isolation: isolate; overflow-anchor: none; scroll-padding-left: var(--rd-clock); }

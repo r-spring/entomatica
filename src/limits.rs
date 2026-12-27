@@ -142,7 +142,11 @@ pub fn forget(provider: &str, account: &str) -> Result<bool> {
 }
 
 pub fn accounts() -> Value {
-    Value::Array(home::accounts().unwrap_or_default().iter().map(|account| {
+    accounts_for(&home::accounts().unwrap_or_default())
+}
+
+pub fn accounts_for(accounts: &[home::Account]) -> Value {
+    Value::Array(accounts.iter().map(|account| {
         let mut row = serde_json::to_value(account).unwrap_or_default();
         let dir = if account.name.is_empty() { here(&account.provider) } else { spelled(&account.dir) };
         if let Some(stop) = standing_at(&account.provider, &dir) {
@@ -153,7 +157,10 @@ pub fn accounts() -> Value {
 }
 
 pub fn rows() -> Value {
-    let accounts = home::accounts().unwrap_or_default();
+    rows_for(&home::accounts().unwrap_or_default())
+}
+
+pub fn rows_for(accounts: &[home::Account]) -> Value {
     Value::Array(all().iter().map(|stop| {
         let names: Vec<&str> = accounts.iter()
             .filter(|a| a.provider == stop.provider && spelled(&a.dir) == stop.dir)

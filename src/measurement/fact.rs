@@ -101,5 +101,19 @@ pub(super) fn count(object: &Value, name: &str) -> Option<u64> {
 
 /// Whether a line has one of these words, so that other lines are never parsed.
 pub(super) fn mentions(line: &[u8], words: &[&str]) -> bool {
-    words.iter().any(|word| line.windows(word.len()).any(|part| part == word.as_bytes()))
+    if words.is_empty() { return false; }
+    let mut first = [false; 256];
+    for word in words {
+        let Some(&b) = word.as_bytes().first() else { return true };
+        first[usize::from(b)] = true;
+    }
+    for (i, &b) in line.iter().enumerate() {
+        if first[usize::from(b)] {
+            let rest = &line[i..];
+            if words.iter().any(|word| rest.starts_with(word.as_bytes())) {
+                return true;
+            }
+        }
+    }
+    false
 }

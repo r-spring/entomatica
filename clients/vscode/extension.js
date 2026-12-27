@@ -24,23 +24,22 @@ const { StringDecoder } = require('string_decoder');
 const PAGE = require('./media/board/manifest.js');
 const PART_LIST = require('./media/board/parts.json');
 const PARTS = new Map(PART_LIST.parts.map((part) => [part.id, part]));
+const safeInlineJson = (v) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+const PART_LIST_JSON = safeInlineJson(PART_LIST);
+const LAZY_JSON = safeInlineJson(PAGE.lazy || {});
 const SETTINGS_HERE = require('./package.json').contributes.configuration.properties;
 const speech = require('./speech.js');
-const { createSpeechSetup } = require('./speech-setup.js');
-const { createThemeEditor } = require('./theme-editor.js');
 const agy = require('./antigravity.js');
 const { CardTerminalHost, readSettings: cardTerminalSettings } = require('./card-terminal.js');
 const { createReviewEditor, COMMANDS: REVIEW_COMMANDS } = require('./review-editor.js');
-const speechWizard = require('./speech-wizard.js');
 const { NotificationRingBuffer } = require('./media/board/notifications.js');
 const grokPanel = require('./grok-panel.js');
-const { keepRelay, keepRelayAsync, keepWrapper, keepWrapperAsync, keepGrokRelayAsync, relayIn, wrapperIn, grokRelayIn } = require('./codex-relay.js');
-const { createIntegrations } = require('./integrations.js');
+const { keepRelay, keepRelayAsync, keepWrapperAsync, keepGrokRelayAsync, relayIn, wrapperIn, grokRelayIn } = require('./codex-relay.js');
 const timings = require('./timings.js');
 const {
-  atLeast, compareVersions, defaultRelayMaxAgeMs, endChild, isFile, isUncPath, parseJson, parseVersion,
-  pipeJsonLines, readJson, readJsonc, reason, relayAnnounced, relayBefore, relayBeside, relayConnectPlan,
-  relayDisconnectPlan, relaySetting, samePath, saveRelayBefore,
+  atLeast, compareVersions, defaultRelayMaxAgeMs, endChild, inside, isFile, isObj, isPosInt, isUncPath,
+  parseJson, parseVersion, pipeJsonLines, readJson, readJsonc, reason, relayAnnounced, relayBefore,
+  relayBeside, relayConnectPlan, relayDisconnectPlan, relaySetting, samePath, writeAtomicAsync, writeJsonAtomicAsync,
 } = require('./host-util.js');
 const WINDOWS = process.platform === 'win32';
 const VIEW = 'entomatica.board';
@@ -176,8 +175,7 @@ const PANEL_SPECS = {
 const LANE_MAP = { 'needs-input': 'needs', interrupted: 'needs', failed: 'needs', review: 'review', starting: 'running', running: 'running', queued: 'queued', done: 'done' };
 const laneOf = (t) => LANE_MAP[t.group] || LANE_MAP[t.state] || 'queued';
 const isExec = (p) => isFile(p, true);
-const isObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
-const positive = (v) => (Number.isInteger(v) && v > 0 ? v : undefined);
+const positive = (v) => (isPosInt(v) ? v : undefined);
 const checkCount = (t) => (/^[1-9]\d{0,3}$/.test(String(t).trim()) ? undefined : 'Type a whole number, 1 or more.');
 const idValidator = (v) => (positive(Number((v || '').trim())) ? undefined : 'Enter a positive integer task ID.');
 const short = (t) => (t.length > 40 ? t.slice(0, 39) + '\u2026' : t);
@@ -199,30 +197,23 @@ const exactSemver = (v) => (/^\d+\.\d+\.\d+$/.test(String(v || '').trim()) ? par
 const versionIn = (dir) => { const p = readJson(path.join(dir, 'package.json')); return p && exactSemver(p.version) ? String(p.version).trim() : ''; };
 const installed = (f) => { try { const s = fs.statSync(f); return `${f}|${s.mtimeMs}|${s.size}`; } catch { return f; } };
 const cfg = (sec = 'entomatica') => vscode.workspace.getConfiguration(sec);
-function globalSetting(sec, key, fallback) {
-  const c = cfg(sec);
-  if (!c) return fallback;
-  if (typeof c.inspect === 'function') {
-    const info = c.inspect(key);
+function readGlobalSetting(config, key, fallback) {
+  if (!config) return fallback;
+  if (typeof config.inspect === 'function') {
+    const info = config.inspect(key);
     if (info && typeof info === 'object') return info.globalValue !== undefined ? info.globalValue : (info.defaultValue !== undefined ? info.defaultValue : fallback);
   }
-  return c.get(key, fallback);
+  return config.get(key, fallback);
 }
+const globalSetting = (sec, key, fallback) => readGlobalSetting(cfg(sec), key, fallback);
 const extOf = (id) => vscode.extensions.getExtension(id);
 const homeDir = () => { const g = process.env.ENTOMATICA_HOME; return g ? (path.isAbsolute(g) ? g : undefined) : path.join(os.homedir(), '.entomatica'); };
 
 // ---- Pure helpers & exported contracts ----------------------------------------------------------
 
 function policyPrefArgs(config) {
-  const readGlobal = (setting) => {
-    if (config && typeof config.inspect === 'function') {
-      const info = config.inspect(setting);
-      if (info && typeof info === 'object') return info.globalValue !== undefined ? info.globalValue : info.defaultValue;
-    }
-    return config.get(setting);
-  };
   return POLICY_PREF_MAP.map(({ setting, pref, kind }) => {
-    const raw = readGlobal(setting), n = Number(raw);
+    const raw = readGlobalSetting(config, setting), n = Number(raw);
     const value = kind === 'bool'
       ? (pref === 'ui.auto_delegate' ? (raw === false ? '0' : '') : raw === true ? '1' : '')
       : (Number.isInteger(n) && n >= 1 && n <= 86400 ? String(n) : '');
@@ -280,24 +271,6 @@ function cliPath() {
   const resolved = chosen ? find(chosen) : bundledCliPath() || find('entomatica') || find(path.join(os.homedir(), '.cargo', 'bin', 'entomatica'));
   cliCache = { chosen, path: resolved, at: Date.now() };
   return resolved;
-}
-function writeTextAtomic(file, text) {
-  const tmp = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  try {
-    fs.writeFileSync(tmp, text, 'utf8');
-    for (let i = 0; ; i += 1) {
-      try { fs.renameSync(tmp, file); return; } catch (err) {
-        if (i < 5 && err && ['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) {
-          try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (i + 1)); } catch { /* ignore */ }
-          continue;
-        }
-        throw err;
-      }
-    }
-  } catch (err) {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* best-effort */ }
-    throw err;
-  }
 }
 function findTopLevelJsoncKeySpan(text, targetKey) {
   const matches = [];
@@ -362,11 +335,11 @@ function findTopLevelJsoncKeySpan(text, targetKey) {
   }
   return matches;
 }
-function dropCodexLeftover(storage) {
+async function dropCodexLeftover(storage) {
   const m = /^(.*[\\/]User[\\/]profiles[\\/][^\\/]+)[\\/]globalStorage[\\/][^\\/]+[\\/]?$/.exec(storage || '');
   if (!m) return '';
   const file = path.join(m[1], 'settings.json');
-  let text; try { text = fs.readFileSync(file, 'utf8'); } catch { return ''; }
+  let text; try { text = await fs.promises.readFile(file, 'utf8'); } catch { return ''; }
   let parsed; try { parsed = readJsonc(text); } catch { return ''; }
   if (!isObj(parsed) || !Object.hasOwn(parsed, 'chatgpt.cliExecutable')) return '';
   const named = parsed['chatgpt.cliExecutable'];
@@ -376,14 +349,14 @@ function dropCodexLeftover(storage) {
   let next = text.slice(0, matches[0].lineStart) + text.slice(matches[0].lineEnd);
   if (!matches[0].hadComma) {
     // Removing the last property can leave a trailing comma before `}`; strip it cleanly if present.
-    let before = text.slice(0, matches[0].lineStart);
+    const before = text.slice(0, matches[0].lineStart);
     const trimmed = before.replace(/,([ \t]*(?:\r?\n[ \t]*)*)$/, '$1');
     if (trimmed !== before) next = trimmed + text.slice(matches[0].lineEnd);
   }
   try {
     const check = readJsonc(next);
     if (!isObj(check) || Object.hasOwn(check, 'chatgpt.cliExecutable')) return 'stuck';
-    writeTextAtomic(file, next);
+    await writeAtomicAsync(file, next);
     return 'removed';
   } catch { return 'stuck'; }
 }
@@ -695,23 +668,6 @@ function tabColumn(groups, place, automatic = false) {
   return !free.length ? BESIDE : (best(free, (g) => g.tabs.length) || free[0]).viewColumn;
 }
 
-function newerInstalled(running, folder, id) {
-  let best = exactSemver(running), found = '';
-  if (!best || !folder || !id) return '';
-  const parent = path.dirname(folder), prefix = id.toLowerCase() + '-';
-  let entries;
-  try { entries = fs.readdirSync(parent, { withFileTypes: true }); } catch { return ''; }
-  const removed = readJson(path.join(parent, '.obsolete'), {}) || {};
-  for (const e of entries) {
-    if (!e.isDirectory() || !e.name.toLowerCase().startsWith(prefix) || removed[e.name] === true) continue;
-    const other = path.join(parent, e.name);
-    if (samePath(other, folder)) continue;
-    const v = versionIn(other), parts = exactSemver(v);
-    if (parts && compareVersions(parts, best) > 0) { best = parts; found = v; }
-  }
-  return found;
-}
-
 async function versionInAsync(dir) {
   try {
     const p = parseJson(await fs.promises.readFile(path.join(dir, 'package.json'), 'utf8'));
@@ -735,50 +691,6 @@ async function newerInstalledAsync(running, folder, id) {
     if (parts && compareVersions(parts, best) > 0) { best = parts; found = v; }
   }
   return found;
-}
-
-function pipeFeedLines(stream, onLine, onErr, maxBuf = 4 * 1024 * 1024) {
-  if (!stream || typeof stream.on !== 'function') return;
-  const decoder = new StringDecoder('utf8');
-  let buf = '', discarding = false;
-  const emit = (raw) => { const trimmed = raw.trim(); if (trimmed) onLine(trimmed); };
-  const overflow = () => { if (typeof onErr === 'function') onErr(Object.assign(new Error(`Feed line exceeded ${maxBuf} bytes; skipped oversized line`), { code: 'EOVERFLOW' })); };
-  stream.on('data', (chunk) => {
-    let text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
-    if (discarding) {
-      const nl = text.indexOf('\n');
-      if (nl === -1) return;
-      discarding = false;
-      text = text.slice(nl + 1);
-      if (!text) return;
-    }
-    let start = 0;
-    for (;;) {
-      const nl = text.indexOf('\n', start);
-      if (nl === -1) {
-        const rem = text.slice(start);
-        if (buf.length + rem.length > maxBuf) { buf = ''; discarding = true; overflow(); return; }
-        buf += rem;
-        return;
-      }
-      const part = text.slice(start, nl);
-      start = nl + 1;
-      if (buf.length + part.length > maxBuf) { buf = ''; overflow(); continue; }
-      const line = buf ? buf + part : part;
-      buf = '';
-      emit(line);
-    }
-  });
-  stream.on('end', () => {
-    const tail = decoder.end();
-    if (discarding) { discarding = false; buf = ''; return; }
-    if (tail) {
-      if (buf.length + tail.length > maxBuf) { buf = ''; overflow(); return; }
-      buf += tail;
-    }
-    if (buf) emit(buf);
-    buf = '';
-  });
 }
 
 let agyAgent;
@@ -862,8 +774,11 @@ class Client {
     });
     const sf = this.speechFile();
     if (sf && !fs.existsSync(sf)) { const old = this.oldSpeech(); if (Object.keys(old).length) try { speech.writeKept(sf, old); } catch { /* retry */ } }
-    this.speechSetup = createSpeechSetup({ vscode, client: this, splitCommand });
-    this.integrations = createIntegrations({ cli: (a, ms) => this.runQuiet(a, ms), vscode, awake: () => this.awake(), confirm: (m, o, l) => vscode.window.showWarningMessage(m, o, l) });
+    this.historyCache = new Map();
+    this.boardFoldersKey = undefined;
+    this.boardFolder = undefined;
+    this.speechKeepCache = undefined;
+    this.modelsReadAt = 0;
     this.forget();
     fs.promises.rm(this.refineFolder(), { recursive: true, force: true }).catch(() => {});
     this.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 0);
@@ -878,39 +793,67 @@ class Client {
       vscode.workspace.onDidChangeConfiguration((e) => this.onConfigChanged(e)),
     );
   }
-  dispose() {
-    this.gone = true;
-    clearInterval(this.timer); clearTimeout(this.retry); clearTimeout(this.lookTimer); clearTimeout(this.scheduleTimer); clearTimeout(this.agyFollow); clearTimeout(this.conflictsTimer); clearTimeout(this.reconcileTimer);
-    this.retry = this.lookTimer = this.scheduleTimer = this.agyFollow = this.conflictsTimer = this.reconcileTimer = undefined;
-    for (const t of this.openTimers) clearTimeout(t);
-    this.openTimers.clear();
-    for (const entry of this.postThrottle.values()) clearTimeout(entry.timer);
-    this.postThrottle.clear();
-    for (const t of this.closing.values()) clearTimeout(t);
-    for (const w of this.pendingMoves.values()) clearTimeout(w.timer);
-    for (const w of this.pendingFinishes.values()) clearTimeout(w.timer);
-    this.closing.clear(); this.pendingMoves.clear(); this.pendingFinishes.clear();
-    for (const w of [...this.waiters]) w(true);
-    this.waiters.clear();
-    this.stopFeed(); this.cancelDictation(); this.ending.abort();
+  get speechSetup() {
+    if (!this._speechSetup) {
+      const { createSpeechSetup } = require('./speech-setup.js');
+      this._speechSetup = createSpeechSetup({ vscode, client: this, splitCommand });
+    }
+    return this._speechSetup;
+  }
+  get integrations() {
+    if (!this._integrations) {
+      const { createIntegrations } = require('./integrations.js');
+      this._integrations = createIntegrations({ cli: (a, ms) => this.runQuiet(a, ms), vscode, awake: () => this.awake(), confirm: (m, o, l) => vscode.window.showWarningMessage(m, o, l) });
+    }
+    return this._integrations;
+  }
+  resetBoardState() {
+    for (const w of (this.pendingMoves || new Map()).values()) clearTimeout(w.timer);
+    for (const w of (this.pendingFinishes || new Map()).values()) clearTimeout(w.timer);
+    for (const t of (this.closing || new Map()).values()) clearTimeout(t);
+    for (const entry of (this.postThrottle || new Map()).values()) clearTimeout(entry.timer);
+    if (this.postThrottle) this.postThrottle.clear();
+    clearTimeout(this.scheduleTimer); clearTimeout(this.conflictsTimer); clearTimeout(this.reconcileTimer); clearTimeout(this.agyFollow);
+    this.scheduleTimer = this.conflictsTimer = this.reconcileTimer = this.agyFollow = undefined;
     if (this.cardTerminals) this.cardTerminals.dispose();
-    if (this.speechSetup) this.speechSetup.dispose();
-    if (this.themes) this.themes.dispose();
-    if (this.panel) { const p = this.panel; this.panel = undefined; try { p.dispose(); } catch { /* closed */ } }
-    for (const tab of [...this.agyTabs.values()]) { try { tab.dispose(); } catch { /* closed */ } }
-    this.agyTabs.clear();
-    this.finishLogs.clear(); this.finishing.clear(); this.finishingIds.clear(); this.goingOn.clear();
-    if (this.dictationItem) { this.dictationItem.dispose(); this.dictationItem = undefined; }
-    for (const o of [...this.owners.values()]) {
+    for (const o of [...(this.owners || new Map()).values()]) {
+      o.quiet = true;
       for (const w of o.waiters.splice(0)) w.done(undefined);
       this.closeOwner(o);
     }
-    this.owners.clear();
+    if (this.owners) this.owners.clear();
+    for (const tab of [...(this.agyTabs || new Map()).values()]) { try { tab.dispose(); } catch { /* closed */ } }
+    if (this.agyTabs) this.agyTabs.clear();
+    if (this.finishLogs) this.finishLogs.clear();
+    if (this.finishing) this.finishing.clear();
+    if (this.finishingIds) this.finishingIds.clear();
+    if (this.goingOn) this.goingOn.clear();
+    if (this.terminalStarts) this.terminalStarts.clear();
+    if (this.gradeSkipped) this.gradeSkipped.clear();
+    if (this.horizonAutoAttempted) this.horizonAutoAttempted.clear();
+    if (this.historyCache) this.historyCache.clear();
+  }
+  dispose() {
+    this.gone = true;
+    clearInterval(this.timer); clearTimeout(this.retry); clearTimeout(this.lookTimer);
+    this.retry = this.lookTimer = undefined;
+    for (const t of this.openTimers) clearTimeout(t);
+    this.openTimers.clear();
+    for (const w of [...this.waiters]) w(true);
+    this.waiters.clear();
+    this.stopFeed(); this.cancelDictation(); this.ending.abort();
+    this.resetBoardState();
+    if (this._speechSetup) this._speechSetup.dispose();
+    if (this.themes) this.themes.dispose();
+    if (this.panel) { const p = this.panel; this.panel = undefined; try { p.dispose(); } catch { /* closed */ } }
+    if (this.dictationItem) { this.dictationItem.dispose(); this.dictationItem = undefined; }
+    for (const ch of this.channels.values()) { try { ch.dispose?.(); } catch { /* closed */ } }
+    this.channels.clear();
     destroyAgyAgent();
   }
   onTerminalClosed(closed) {
     let ours = false;
-    for (const [id, term] of this.terminals) if (term === closed) { ours = true; this.terminals.delete(id); this.closedHere(id); }
+    for (const [id, term] of this.terminals) if (term === closed) { ours = true; this.terminals.delete(id); this.terminalStarts.delete(id); this.closedHere(id); }
     for (const [map, fn] of [[this.jobs, (v) => this.jobEnded(v, closed.exitStatus)], [this.refines, (v) => this.refineEnded(v, closed.exitStatus)], [this.signIns, (v) => this.syncSignIns({ ...v, wait: true })]]) {
       const hit = map.get(closed);
       if (hit) { ours = true; map.delete(closed); fn(hit); }
@@ -949,7 +892,11 @@ class Client {
   root() {
     const folders = (vscode.workspace.workspaceFolders || []).filter((x) => x.uri.scheme === 'file').map((x) => x.uri.fsPath);
     if (folders.length < 2) return folders[0];
-    if (!folders.includes(this.boardFolder)) this.boardFolder = folders.find((f) => fs.existsSync(path.join(f, '.entomatica', 'board.sqlite3')));
+    const key = folders.join('\0');
+    if (this.boardFoldersKey !== key || this.boardFolder === undefined) {
+      this.boardFoldersKey = key;
+      this.boardFolder = folders.find((f) => fs.existsSync(path.join(f, '.entomatica', 'board.sqlite3'))) || null;
+    }
     return this.boardFolder || folders[0];
   }
   on() { return this.context.workspaceState.get('on', true) !== false; }
@@ -977,11 +924,15 @@ class Client {
     return vscode.commands.executeCommand('workbench.action.openSettings', `@ext:${this.extensionId}${narrower ? ' ' + narrower : ''}`);
   }
   boardName() { const r = this.root(); return vscode.workspace.name || (r ? path.basename(r) : '') || 'Board'; }
+  dropPostThrottle(id) {
+    const key = `screen:${id}`, entry = this.postThrottle.get(key);
+    if (entry) { clearTimeout(entry.timer); this.postThrottle.delete(key); }
+  }
   postRaw(message) {
     const defer = Boolean(message && DEFER_WHEN_HIDDEN.has(message.type));
     for (const s of this.sinks) {
       if (!defer || sinkVisible(s)) s.webview.postMessage(message);
-      else s.dirty = true;
+      else { s.dirty = true; if (s.dirtyTypes) s.dirtyTypes.add(message.type); }
     }
   }
   post(message) {
@@ -1011,10 +962,17 @@ class Client {
   }
   flushSink(webview) {
     for (const s of this.sinks) {
-      if (s.webview === webview && s.dirty && sinkVisible(s)) {
+      if (s.webview !== webview || !s.dirty || !sinkVisible(s)) continue;
+      if (!s.dirtyTypes || !s.dirtyTypes.size || s.greetedMode !== this.state?.mode) {
         s.dirty = false;
+        s.dirtyTypes?.clear();
         this.greet(s.webview, true);
+        continue;
       }
+      const types = new Set(s.dirtyTypes);
+      s.dirty = false;
+      s.dirtyTypes.clear();
+      this.sendSinkTypes(s, types);
     }
   }
   tooOld(what, version = VER.finishing) { this.info(`${what} needs the entomatica command ${version} or later. This window follows ${this.command ? 'version ' + this.command : 'an older one'}. Install the current command: this window starts using it by itself within five minutes, or when the window gains focus.`); }
@@ -1086,28 +1044,10 @@ class Client {
     return res;
   }
   forget() {
-    for (const w of (this.pendingMoves || new Map()).values()) clearTimeout(w.timer);
-    for (const w of (this.pendingFinishes || new Map()).values()) clearTimeout(w.timer);
-    for (const t of (this.closing || new Map()).values()) clearTimeout(t);
-    for (const entry of (this.postThrottle || new Map()).values()) clearTimeout(entry.timer);
-    if (this.postThrottle) this.postThrottle.clear();
-    clearTimeout(this.scheduleTimer); clearTimeout(this.conflictsTimer); clearTimeout(this.reconcileTimer); clearTimeout(this.agyFollow);
-    if (this.cardTerminals) this.cardTerminals.dispose();
-    for (const o of [...(this.owners || new Map()).values()]) {
-      o.quiet = true;
-      for (const w of o.waiters.splice(0)) w.done(undefined);
-      this.closeOwner(o);
-    }
-    if (this.owners) this.owners.clear();
-    for (const tab of [...(this.agyTabs || new Map()).values()]) { try { tab.dispose(); } catch { /* closed */ } }
-    if (this.agyTabs) this.agyTabs.clear();
-    if (this.finishLogs) this.finishLogs.clear();
-    if (this.finishing) this.finishing.clear();
-    if (this.finishingIds) this.finishingIds.clear();
-    if (this.goingOn) this.goingOn.clear();
+    this.resetBoardState();
     Object.assign(this, {
-      board: undefined, command: '', dueAsked: new Set(), dueRunning: new Set(), taskById: new Map(), taskByIdBoard: undefined, trusted: false, events: [], prefs: {}, policySynced: new Map(), look: undefined, accounts: [],
-      screens: new Map(), details: new Map(), conflicts: null, conflictsPending: false, conflictsTimer: undefined, conflictsSig: '', agents: new Map(), processes: new Map(), prompts: undefined, models: undefined,
+      board: undefined, command: '', dueAsked: new Set(), dueRunning: new Set(), taskById: new Map(), taskByIdBoard: undefined, trusted: false, events: [], prefs: {}, policySynced: new Map(), look: undefined, lookStable: '', accounts: [],
+      screens: new Map(), details: new Map(), conflicts: null, conflictsPending: false, conflictsTimer: undefined, conflictsSig: '', agents: new Map(), processes: new Map(), prompts: undefined, models: undefined, modelsReadAt: 0,
       modelAsks: new Map(), modelFails: new Map(), limits: undefined, usage: undefined, moved: new Set(),
       pendingMoves: new Map(), pendingFinishes: new Map(), horizonStatus: undefined, closing: new Map(), scheduleTimer: undefined,
       reconcileTimer: undefined, agyFollow: undefined, followingPanels: false, followPanelsAgain: false,
@@ -1115,7 +1055,7 @@ class Client {
       prCache: null, prSeenByRemote: new Map(), prNewByRemote: new Map(), prRemotes: null, prRemotesAt: 0,
       prReading: false, prWatchOpen: false, prWatchRemote: '', prWatchState: 'open', prNextPollAt: 0,
       boardRev: 0, lastPollJson: '', lastChatJson: '', chatMessages: undefined, chatReadAt: 0,
-      legacyCache: undefined, legacyCheckedAt: 0, settingsShown: false,
+      legacyCache: undefined, legacyCheckedAt: 0, settingsShown: false, boardFoldersKey: undefined, boardFolder: undefined,
     });
   }
   closedHere(id) {
@@ -1227,8 +1167,32 @@ class Client {
       }
     }
   }
+  sendSinkTypes(sink, types) {
+    if (!this.state) return;
+    const send = (m) => sink.webview.postMessage(m), want = (t) => types.has(t);
+    if (want('state')) send({ type: 'state', state: this.state });
+    if (this.state.mode !== 'board' || !this.board) return;
+    if (want('board')) send({ type: 'board', trusted: this.trusted, board: this.board });
+    if (want('events') && this.events.length) send({ type: 'events', events: this.events });
+    if (want('prStatus')) for (const known of this.prMessages()) send(known);
+    if (want('prList')) send(this.prCache ? this.prListMessage() : { type: 'prConfig', refreshSeconds: this.prRefreshSeconds() });
+    if (want('prefs')) send({ type: 'prefs', prefs: this.prefs });
+    if (want('look')) send({ type: 'look', look: this.look || {} });
+    if (want('accounts')) send({ type: 'accounts', accounts: this.accounts });
+    for (const [k, v] of [['limits', this.limits], ['usage', this.usage], ['prompts', this.prompts], ['horizon', this.horizonStatus]]) if (want(k) && v) send({ type: k, [k]: v });
+    if (want('chat') && this.chatMessages) send({ type: 'chat', messages: this.chatMessages });
+    if (want('models') && this.models) send(this.modelsMessage());
+    if (want('screen')) for (const s of this.screens.values()) send(s);
+    if (want('detail')) for (const d of this.details.values()) send(d);
+    if (want('agents')) for (const [id, agents] of this.agents) send({ type: 'agents', id, reset: true, agents: [...agents.values()], gone: [] });
+    if (want('processes')) this.sendProcesses(sink, sink.procs);
+    if (want('finishing')) send({ type: 'finishing', active: Object.fromEntries(this.finishing) });
+    if (want('pendingFinishes')) send({ type: 'pendingFinishes', active: this.pendingFinishesSnapshot() });
+    if (want('finishLog')) for (const [id, log] of this.finishLogs.entries()) send({ type: 'finishLog', id, log });
+    if (want('conflicts') && this.conflicts) send({ type: 'conflicts', conflicts: this.conflicts });
+  }
   greet(webview, flush = false) {
-    for (const s of this.sinks) if (s.webview === webview) s.dirty = false;
+    for (const s of this.sinks) if (s.webview === webview) { s.dirty = false; s.dirtyTypes?.clear(); s.greetedMode = this.state?.mode; }
     if (!this.state) return;
     const send = (m) => webview.postMessage(m);
     send({ type: 'state', state: this.state });
@@ -1285,7 +1249,7 @@ class Client {
     catch (e) { return this.feedRefused('The entomatica command could not be started: ' + reason(e)); }
     const feed = { child, root: at.root, cli: at.cli, installed: installed(at.cli), greeted: false, live: false, said: '', lastBoardLine: '' };
     this.feed = feed; this.starting = true; this.watching = ''; this.detailing = ''; this.processing = '';
-    pipeFeedLines(child.stdout, (raw) => {
+    pipeJsonLines(child.stdout, (raw) => {
       if (feed !== this.feed) return;
       if (raw === feed.lastBoardLine && this.state?.mode === 'board') return;
       const m = parseJson(raw, undefined);
@@ -1294,7 +1258,7 @@ class Client {
       this.line(feed, m);
     }, (err) => {
       if (feed === this.feed) this.panelLog('feed', 'Entomatica: Feed', `stream warning: ${reason(err)}`);
-    });
+    }, 4 * 1024 * 1024, { raw: true });
     child.stderr.setEncoding('utf8'); child.stderr.on('data', (c) => { feed.said = (feed.said + c).slice(-2000); });
     child.stdin.on('error', () => {}); child.on('error', (e) => this.feedEnded(feed, reason(e))); child.on('close', () => this.feedEnded(feed));
     this.watch();
@@ -1316,6 +1280,11 @@ class Client {
         const first = !this.board;
         this.board = m.board; this.indexBoard(m.board); this.trusted = m.trusted === true; this.adoptTerminals(); this.pruneClosing();
         for (const aid of [...this.agents.keys()]) if (!this.taskById.has(aid)) this.agents.delete(aid);
+        const watched = new Set(this.watching ? this.watching.split(',').map(Number) : []);
+        for (const key of [...this.postThrottle.keys()]) {
+          const tid = Number(key.slice(7)), t = this.taskById.get(tid);
+          if (!t || (!watched.has(tid) && !IN_SESSION.includes(t.state))) this.dropPostThrottle(tid);
+        }
         const prevSent = this.sent;
         this.setState({ mode: 'board', error: '' });
         if (first) for (const known of this.prMessages()) this.post(known);
@@ -1361,7 +1330,7 @@ class Client {
         for (const p of m.processes) if (p && typeof p.id === 'string') rows.set(p.id, p);
         for (const id of Array.isArray(m.gone) ? m.gone : []) rows.delete(id);
         this.processes.set(m.id, { watched: m.watched, shared: m.shared, hidden: m.hidden, rows });
-        for (const s of this.sinks) if (s.procs.includes(m.id)) { if (sinkVisible(s)) s.webview.postMessage(m); else s.dirty = true; }
+        for (const s of this.sinks) if (s.procs.includes(m.id)) { if (sinkVisible(s)) s.webview.postMessage(m); else { s.dirty = true; s.dirtyTypes?.add('processes'); } }
         return;
       }
       case 'horizon':
@@ -1405,19 +1374,52 @@ class Client {
     const key = ids.join(','), tracked = { watch: 'watching', detail: 'detailing', procs: 'processing' }[field];
     if (key === this[tracked]) return;
     this[tracked] = key;
-    for (const id of [...cache.keys()]) if (!ids.includes(id)) cache.delete(id);
+    for (const id of [...cache.keys()]) if (!ids.includes(id)) { cache.delete(id); if (field === 'watch') this.dropPostThrottle(id); }
     send(ids);
   }
   // The whole record of some tasks, for the page that draws time. The feed brings only the board's newest lines.
-  // Three are read at once: a board can name forty tasks when it opens.
+  // Cached per (root, id, updated, attempt); multiple misses batch via `events --ids` when supported.
   async readHistory(ids, w) {
     const todo = [...new Set((Array.isArray(ids) ? ids : []).filter(positive))].slice(0, LIM.history), root = this.root();
+    const alive = () => !this.gone && this.root() === root && [...this.sinks].some((s) => s.webview === w);
+    const sigOf = (id) => { const t = this.task(id); return t ? `${root}|${t.updated ?? ''}|${t.attempt ?? ''}` : ''; };
+    const remember = (id, sig, events) => {
+      if (!sig) return;
+      this.historyCache.delete(id);
+      this.historyCache.set(id, { sig, events });
+      while (this.historyCache.size > LIM.history * 4) this.historyCache.delete(this.historyCache.keys().next().value);
+    };
+    const misses = [];
+    for (const id of todo) {
+      const sig = sigOf(id), hit = sig ? this.historyCache.get(id) : undefined;
+      if (hit && hit.sig === sig) {
+        if (!alive()) return;
+        w.postMessage({ type: 'history', id, events: hit.events });
+      } else misses.push({ id, sig });
+    }
+    if (!misses.length) return;
+    if (misses.length > 1) {
+      const out = await this.runQuiet(['events', '--ids', misses.map((m) => m.id).join(','), '--limit', String(LIM.historyLines), '--json'], 30000);
+      if (!alive()) return;
+      const parsed = out.ok ? parseJson(out.stdout, undefined) : undefined;
+      const byId = isObj(parsed) ? (isObj(parsed.events) ? parsed.events : parsed) : undefined;
+      if (byId && misses.every((m) => Array.isArray(byId[String(m.id)]))) {
+        for (const { id, sig } of misses) {
+          const events = byId[String(id)].slice(-LIM.historyLines).filter((e) => isObj(e) && e.task === id && Number.isFinite(e.id));
+          remember(id, sig, events);
+          w.postMessage({ type: 'history', id, events });
+        }
+        return;
+      }
+    }
+    const queue = misses.slice();
     const next = async () => {
-      for (let id = todo.shift(); id !== undefined; id = todo.shift()) {
-        const out = await this.runQuiet(['events', String(id)], 30000);
-        if (this.gone || this.root() !== root || ![...this.sinks].some((s) => s.webview === w)) return;
-        const events = out.ok ? out.stdout.split('\n').slice(-LIM.historyLines - 1).map((l) => parseJson(l, undefined)).filter((e) => isObj(e) && e.task === id && Number.isFinite(e.id)) : [];
-        w.postMessage({ type: 'history', id, events, ...(out.ok ? {} : { error: out.error }) });
+      for (let item = queue.shift(); item !== undefined; item = queue.shift()) {
+        const out = await this.runQuiet(['events', String(item.id)], 30000);
+        if (!alive()) return;
+        const events = out.ok ? out.stdout.split('\n').slice(-LIM.historyLines - 1).map((l) => parseJson(l, undefined)).filter((e) => isObj(e) && e.task === item.id && Number.isFinite(e.id)) : [];
+        if (out.ok) remember(item.id, item.sig, events);
+        w.postMessage({ type: 'history', id: item.id, events, ...(out.ok ? {} : { error: out.error }) });
       }
     };
     await Promise.all([next(), next(), next()]);
@@ -1565,7 +1567,8 @@ class Client {
     this.maybePollPrs();
     if (!this.feed && !this.retry && ([...this.sinks].some(sinkVisible) || this.ticks % 5 === 0)) this.refresh();
   }
-  async changed() { if (this.feed) this.ask({ type: 'refresh' }); else await this.refresh(); }
+  async changed(force = false) { if (this.feed) this.ask({ type: force ? 'refresh' : 'wake' }); else await this.refresh(); }
+  wake() { return this.changed(false); }
 
   // ---- Delivery, Scheduled Starts, PRs, Daily Usage, Delegation ---------------------------------
 
@@ -1850,20 +1853,22 @@ class Client {
           ? { repo: this.prCache?.repo || null, prs: opts.background && this.prCache ? this.prCache.prs : [], remotes, remote, state: 'open', openCount: opts.background && this.prCache ? this.prCache.openCount : 0, at, available, error: out.error || 'Could not read pull requests.' }
           : { ...this.prCache, remotes, available, error: available ? '' : (out.error || '') };
       }
-      const freshSet = this.prNewByRemote.get(rkey);
-      const payload = {
-        type: 'prList', repo: data?.repo || (opts.background && this.prCache ? this.prCache.repo : null),
+      const payload = this.prListMessage({
+        repo: data?.repo || (opts.background && this.prCache ? this.prCache.repo : null),
         prs: data ? prs : (opts.background && this.prCache ? this.prCache.prs : []),
         remotes, remote: remote || data?.repo?.remote || '', state,
         openCount: this.prCache && Number.isInteger(this.prCache.openCount) ? this.prCache.openCount : prs.filter((p) => p.state === 'OPEN').length,
-        at, live: this.prRefreshSeconds() > 0, refreshSeconds: this.prRefreshSeconds(), background: opts.background === true,
-        newNumbers: freshSet ? [...freshSet] : [], available, error: data ? '' : out.error || 'Could not read pull requests.',
-      };
+        at, background: opts.background === true, available, error: data ? '' : out.error || 'Could not read pull requests.',
+      });
       if (isOpenUnfiltered) {
         if (w && ![...this.sinks].some((s) => s.webview === w)) w.postMessage(payload);
         this.post(payload);
       } else if (w) w.postMessage(payload);
     } finally { this.prReading = false; }
+  }
+  prSummaryOf(raw) {
+    const { body: _b, comments: _c, reviews: _r, checks: _ch, files: _f, ...clean } = raw;
+    return clean;
   }
   async prTackle(w, m) {
     const number = positive(m?.number), fail = (error) => { if (w) w.postMessage({ type: 'prTackleError', number: number || 0, error }); };
@@ -1876,13 +1881,10 @@ class Client {
     const cacheRemote = this.prCache?.repo?.remote || this.prCache?.remote || '';
     const cached = (!remote || !cacheRemote || cacheRemote === remote) && Array.isArray(this.prCache?.prs)
       ? this.prCache.prs.find((p) => p && p.number === number) : null;
-    let summary = isObj(data.pr) && data.pr.number === number ? data.pr : cached || null;
+    let summary = isObj(data.pr) && data.pr.number === number ? this.prSummaryOf(data.pr) : cached || null;
     if (!summary) {
       const shown = await this.cliJson(['pr', 'show', String(number), ...(remote ? ['--remote', remote] : []), '--json'], { timeout: 60000, quiet: true });
-      if (isObj(shown.data?.pr) && shown.data.pr.number === number) {
-        const { body: _b, comments: _c, reviews: _r, checks: _ch, files: _f, ...clean } = shown.data.pr;
-        summary = clean;
-      }
+      if (isObj(shown.data?.pr) && shown.data.pr.number === number) summary = this.prSummaryOf(shown.data.pr);
     }
     const host = summary?.host || data.repo?.host || 'github', shortTerm = host === 'gitlab' ? 'MR' : 'PR', prefix = host === 'gitlab' ? '!' : '#';
     const rawTitle = typeof summary?.title === 'string' && summary.title.trim() ? summary.title.trim() : `${shortTerm} ${prefix}${number}`;
@@ -1939,10 +1941,7 @@ class Client {
     if (external) {
       const remote = this.prArgs(existing.remote);
       const { data, out } = await this.cliJson(['pr', 'show', String(existing.pr.number), ...(remote ? ['--remote', remote] : []), '--json'], { timeout: 60000, quiet: true });
-      if (isObj(data?.pr)) {
-        const { body: _b, comments: _c, reviews: _r, checks: _ch, files: _f, ...summary } = data.pr;
-        await this.keepPrs({ [id]: summary }, remote || undefined);
-      } else w.postMessage({ type: 'prStatus', taskId: id, pr: null, error: out.error || 'The command answered with something this board cannot read.' });
+      if (isObj(data?.pr)) await this.keepPrs({ [id]: this.prSummaryOf(data.pr) }, remote || undefined); else w.postMessage({ type: 'prStatus', taskId: id, pr: null, error: out.error || 'The command answered with something this board cannot read.' });
       return;
     }
     const { data, out } = await this.cliJson(['pr', 'status', '--task', String(id), '--json'], { timeout: 60000, quiet: true });
@@ -2159,15 +2158,7 @@ class Client {
       if (ULTRACODE.includes(form.ultracode)) args.push('--ultracode', form.ultracode);
       if (goalMode) args.push('--goal');
       if (swarmMode) args.push('--swarm');
-      if (isAgyOrch) {
-        const orch = cleanAgyOrchestrator(form.agyOrchestrator);
-        if (orch) {
-          if (orch.planner) args.push('--agy-planner', orch.planner);
-          if (orch.plannerEffort) args.push('--agy-planner-effort', orch.plannerEffort);
-          if (orch.executor) args.push('--agy-executor', orch.executor);
-          if (orch.executorEffort) args.push('--agy-executor-effort', orch.executorEffort);
-        }
-      }
+      if (isAgyOrch) this.pushOrchArgs(args, form.agyOrchestrator, false);
     }
     if (place !== 'terminal') args.push('--place', place);
     if (positive(form.parent)) args.push('--parent', String(form.parent));
@@ -2188,6 +2179,13 @@ class Client {
     }
     if (form.start && id && (await this.until(() => this.task(id))) && this.board.occupied < this.board.limit && this.task(id).ready !== false) await this.start(id, true);
     return id;
+  }
+  pushOrchArgs(args, rawOrch, clearEmpty = false) {
+    const orch = cleanAgyOrchestrator(rawOrch);
+    if (!orch) { if (clearEmpty) args.push('--no-agy-orchestrator'); return; }
+    for (const [k, flag] of [['planner', '--agy-planner'], ['plannerEffort', '--agy-planner-effort'], ['executor', '--agy-executor'], ['executorEffort', '--agy-executor-effort']]) {
+      if (orch[k] || clearEmpty) args.push(flag, orch[k] || '');
+    }
   }
   order(args, after, checks, editing) {
     if (after === undefined && checks === undefined) return true;
@@ -2234,11 +2232,7 @@ class Client {
     }
     if (typeof changes.goalMode === 'boolean') args.push(changes.goalMode ? '--goal' : '--no-goal');
     if (typeof changes.swarmMode === 'boolean') args.push(changes.swarmMode ? '--swarm' : '--no-swarm');
-    if (Object.hasOwn(changes, 'agyOrchestrator')) {
-      const orch = cleanAgyOrchestrator(changes.agyOrchestrator);
-      if (!orch) args.push('--no-agy-orchestrator');
-      else args.push('--agy-planner', orch.planner || '', '--agy-planner-effort', orch.plannerEffort || '', '--agy-executor', orch.executor || '', '--agy-executor-effort', orch.executorEffort || '');
-    }
+    if (Object.hasOwn(changes, 'agyOrchestrator')) this.pushOrchArgs(args, changes.agyOrchestrator, true);
     if (!this.order(args, typeof changes.after === 'string' ? changes.after : undefined, Array.isArray(changes.checks) ? changes.checks : undefined, true)) return false;
     if (typeof changes.prompt === 'string') {
       const p = changes.prompt.trim();
@@ -2413,6 +2407,32 @@ class Client {
     }
     return false;
   }
+  async prepareAndDeliverConflict(id, task, { push, verdict, autoResolveAttempt = 0, autoFinish = true, log = () => {}, onActiveSettleFail, onBeforePrep = () => {} }) {
+    const liveNow = this.task(id) || task;
+    if (liveNow.state === 'starting' || (liveNow.state === 'running' && liveNow.attention !== 'idle')) {
+      onBeforePrep('Stopping active turn before preparing conflicts\u2026');
+      await this.runQuiet(['stop', String(id)]);
+      await this.changed();
+      const settled = await this.until(() => { const c = this.task(id); return !c || !IN_SESSION.includes(c.state) || (c.state === 'running' && c.attention === 'idle'); }, MS.finishStop);
+      if (!settled) { if (onActiveSettleFail) onActiveSettleFail(); else log('could not settle active turn before prepare-resolve'); return { status: 'stop' }; }
+    }
+    onBeforePrep('Preparing merge conflicts\u2026');
+    const prepArgs = ['prepare-resolve', String(id), ...(push && this.has('finishAutoResolve') ? ['--push'] : []), '--json'];
+    const prep = await this.readObj(prepArgs, true);
+    if (!isObj(prep)) return { status: 'missing', prep };
+    if (prep.status === 'clean' || prep.status === 'up_to_date') return { status: 'clean', prep };
+    if (prep.status !== 'conflicts' || !Array.isArray(prep.files) || !prep.files.length) return { status: 'other', prep };
+    const latestTask = this.task(id) || liveNow, prompt = this.buildConflictResolvePrompt(latestTask, prep, autoFinish);
+    if (autoFinish) {
+      this.armPendingFinish(id, {
+        push, verdict, autoResolveAttempt, taskTip: String(prep.task_tip || ''), baseTip: String(prep.base_tip || ''),
+        onto: String(prep.target || prep.onto || 'main'), files: prep.files, attemptBefore: latestTask.attempt || 0, sawWorking: false,
+      });
+    }
+    const delivered = await this.deliverMessageToTask(id, prompt);
+    if (!delivered && autoFinish) this.disarmPendingFinish(id, true);
+    return { status: delivered ? 'armed' : 'undelivered', prep, latestTask };
+  }
   async handleFinishConflict(id, task, opts = {}) {
     const push = opts.push !== false, verdict = opts.verdict, autoResolveAttempt = Number(opts.autoResolveAttempt) || 0;
     const log = typeof opts.log === 'function' ? opts.log : () => {}, mode = opts.forceResolve ? 'resolve' : this.finishConflicts();
@@ -2427,27 +2447,17 @@ class Client {
       );
       if (answer !== resolveBtn) return 'stop';
     }
-    const liveNow = this.task(id) || task;
-    if (liveNow.state === 'starting' || (liveNow.state === 'running' && liveNow.attention !== 'idle')) {
-      this.setFinishing(id, 'Stopping active turn before preparing conflicts\u2026');
-      await this.runQuiet(['stop', String(id)]);
-      await this.changed();
-      const settled = await this.until(() => { const c = this.task(id); return !c || !IN_SESSION.includes(c.state) || (c.state === 'running' && c.attention === 'idle'); }, MS.finishStop);
-      if (!settled) { log('could not settle active turn before prepare-resolve'); return 'stop'; }
-    }
-    this.setFinishing(id, 'Preparing merge conflicts\u2026');
-    const prepArgs = ['prepare-resolve', String(id), ...(push && this.has('finishAutoResolve') ? ['--push'] : []), '--json'];
-    const prep = await this.readObj(prepArgs, true);
-    if (!prep || typeof prep !== 'object') { log('prepare-resolve returned no structured answer; falling back to Finish'); return 'stop'; }
-    if (prep.status === 'clean' || prep.status === 'up_to_date') { log(`prepare-resolve reported ${prep.status}; continuing Finish directly`); await this.refreshConflicts(); return 'clean'; }
-    if (prep.status !== 'conflicts' || !Array.isArray(prep.files) || !prep.files.length) { log(`prepare-resolve returned status=${prep.status || 'unknown'}; stopping`); return 'stop'; }
-    const latestTask = this.task(id) || liveNow, prompt = this.buildConflictResolvePrompt(latestTask, prep, true);
-    log(`prepared conflicts in ${prep.files.join(', ')} against ${prep.target || prep.onto || 'main'}; sending to task session and arming auto-finish`);
-    this.armPendingFinish(id, {
-      push, verdict, autoResolveAttempt, taskTip: String(prep.task_tip || ''), baseTip: String(prep.base_tip || ''),
-      onto: String(prep.target || prep.onto || 'main'), files: prep.files, attemptBefore: latestTask.attempt || 0, sawWorking: false,
+    const res = await this.prepareAndDeliverConflict(id, task, {
+      push, verdict, autoResolveAttempt, autoFinish: true, log,
+      onBeforePrep: (stage) => this.setFinishing(id, stage),
     });
-    if (!(await this.deliverMessageToTask(id, prompt))) { this.disarmPendingFinish(id, true); log('could not deliver conflict resolution prompt to task session'); return 'stop'; }
+    if (res.status === 'missing') { log('prepare-resolve returned no structured answer; falling back to Finish'); return 'stop'; }
+    if (res.status === 'clean') { log(`prepare-resolve reported ${res.prep.status}; continuing Finish directly`); await this.refreshConflicts(); return 'clean'; }
+    if (res.status === 'other') { log(`prepare-resolve returned status=${res.prep.status || 'unknown'}; stopping`); return 'stop'; }
+    if (res.status === 'undelivered') { log('could not deliver conflict resolution prompt to task session'); return 'stop'; }
+    if (res.status !== 'armed') return 'stop';
+    const { prep, latestTask } = res;
+    log(`prepared conflicts in ${prep.files.join(', ')} against ${prep.target || prep.onto || 'main'}; sending to task session and arming auto-finish`);
     this.info(`#${id} ${short(latestTask.title)} is resolving conflicts in ${prep.files.slice(0, 3).join(', ')}${prep.files.length > 3 ? ` (+${prep.files.length - 3})` : ''} and will finish automatically once committed.`);
     return 'armed';
   }
@@ -2613,7 +2623,7 @@ class Client {
           let stopped = await this.until(() => {
             const c = this.task(id);
             if (!c || !IN_SESSION.includes(c.state)) return true;
-            if (Date.now() - lastPing >= 2000) { lastPing = Date.now(); if (this.feed) this.ask({ type: 'refresh' }); }
+            if (Date.now() - lastPing >= 2000) { lastPing = Date.now(); if (this.feed) this.ask({ type: 'wake' }); }
             return false;
           }, stopWait);
           if (!stopped) {
@@ -2725,19 +2735,18 @@ class Client {
     const radar = await this.refreshConflicts(), candidates = Array.isArray(radar?.clean_review) ? [...radar.clean_review] : [];
     if (!candidates.length) return void this.info('no clean Review cards are ready to Finish right now.');
     const push = this.finishPush() !== 'local';
-    let finished = 0, radarFresh = true;
+    let finished = 0, radarFresh = true, needRefresh = false;
     const skipped = [];
     for (let i = 0; i < candidates.length; i += 1) {
       const id = candidates[i];
-      if (i > 0) {
+      if (needRefresh) {
         const latest = await this.refreshConflicts();
-        radarFresh = true;
+        radarFresh = true; needRefresh = false;
         const row = Array.isArray(latest?.tasks) ? latest.tasks.find((t) => t && t.id === id) : undefined;
         if (Array.isArray(row?.conflicts_with_main) && row.conflicts_with_main.length > 0) { skipped.push(id); continue; }
       }
       await this.finishReview(id, { push, skipConflictSchedule: true });
-      radarFresh = false;
-      if (!this.finishLogs.has(id)) finished += 1;
+      if (!this.finishLogs.has(id)) { finished += 1; radarFresh = false; needRefresh = true; }
       else skipped.push(id);
     }
     if (!radarFresh) await this.refreshConflicts();
@@ -2796,32 +2805,17 @@ class Client {
     );
     const push = this.finishPush() !== 'local', autoFinish = opts.autoFinish !== false && this.finishConflicts() !== 'stop';
     if (isConflict && task.isolated && this.has('conflictRadar')) {
-      if (task.state === 'starting' || (task.state === 'running' && task.attention !== 'idle')) {
-        await this.runQuiet(['stop', String(id)]);
-        await this.changed();
-        if (!(await this.until(() => { const c = this.task(id); return !c || !IN_SESSION.includes(c.state) || (c.state === 'running' && c.attention === 'idle'); }, MS.finishStop))) {
-          return void this.warn(`task #${id} is still stopping; wait a moment and click Resolve conflicts again.`);
-        }
-      }
-      const prepArgs = ['prepare-resolve', String(id), ...(push && this.has('finishAutoResolve') ? ['--push'] : []), '--json'];
-      const prep = await this.readObj(prepArgs, true);
-      if (prep && (prep.status === 'clean' || prep.status === 'up_to_date')) {
+      const res = await this.prepareAndDeliverConflict(id, task, {
+        push, autoResolveAttempt: 0, autoFinish,
+        onActiveSettleFail: () => this.warn(`task #${id} is still stopping; wait a moment and click Resolve conflicts again.`),
+      });
+      if (res.status === 'stop') return;
+      if (res.status === 'clean') {
         await this.refreshConflicts();
         if (autoFinish && this.has('finishAutoResolve')) return this.finishReview(id, { push, skipPrecheck: true });
-        return void this.info(`merged ${prep.target || prep.onto || 'main'} cleanly into #${id} \u2014 ready to Finish.`);
+        return void this.info(`merged ${res.prep.target || res.prep.onto || 'main'} cleanly into #${id} \u2014 ready to Finish.`);
       }
-      if (prep && prep.status === 'conflicts' && Array.isArray(prep.files) && prep.files.length) {
-        const message = this.buildConflictResolvePrompt(task, prep, autoFinish);
-        if (autoFinish) {
-          const latestTask = this.task(id) || task;
-          this.armPendingFinish(id, {
-            push, autoResolveAttempt: 0, taskTip: String(prep.task_tip || ''), baseTip: String(prep.base_tip || ''),
-            onto: String(prep.target || prep.onto || 'main'), files: prep.files, attemptBefore: latestTask.attempt || 0, sawWorking: false,
-          });
-        }
-        await this.deliverMessageToTask(id, message);
-        return;
-      }
+      if (res.status === 'armed' || res.status === 'undelivered') return;
     }
     const stagePart = stageRaw ? ` while ${stageRaw}` : '';
     const message = `Finish stopped${stagePart}. Read \`entomatica show ${id}\`, fix the cause (resolve any merge conflicts) and commit in your worktree. Do not push, merge into the project's branch, or switch branches.`;
@@ -2920,8 +2914,7 @@ class Client {
     if (!changes) return;
     const name = `#${id} ${short(task.title)}`, isolated = changes.isolated === true && !!task.isolated;
     const folder = isolated ? path.join(root, '.entomatica', 'worktrees', String(id)) : root, here = isolated ? !!this.taskFolder(id, task) : true;
-    const inside = (p) => { const r = path.relative(folder, path.resolve(folder, p)); return !!r && !r.startsWith('..') && !path.isAbsolute(r); };
-    const paths = [...new Set([...(Array.isArray(changes.files) ? changes.files : []), ...(Array.isArray(changes.loose) ? changes.loose : [])].map((f) => (f && typeof f.path === 'string' ? f.path : '')).filter((p) => p && !p.includes('\0') && inside(p)))];
+    const paths = [...new Set([...(Array.isArray(changes.files) ? changes.files : []), ...(Array.isArray(changes.loose) ? changes.loose : [])].map((f) => (f && typeof f.path === 'string' ? f.path : '')).filter((p) => p && !p.includes('\0') && inside(folder, path.resolve(folder, p))))];
     const asked = typeof message.path === 'string' ? message.path : undefined;
     if (asked !== undefined && !paths.includes(asked)) return void this.info(`that file is not among the files ${name} changed now. Look again on its card.`);
     if (!paths.length) return void this.info(`${name} has no changed files to show.`);
@@ -3149,7 +3142,7 @@ class Client {
       const out = await exec(cli, args, MS.usage);
       if (!out.ok && !quiet) this.warn((/^Command failed/.test(out.error) ? '' : out.error) || 'none of the accounts asked could be read. The Accounts list says why for each one.');
     } finally { this.syncing = false; this.post({ type: 'usageBusy', busy: false }); }
-    this.readModels();
+    if (!quiet || !this.models || Date.now() - (this.modelsReadAt || 0) >= MS.modelsAgain) this.readModels();
     const next = this.syncQueue.shift();
     if (next) await this.syncSignIns({ ...next, wait: true });
   }
@@ -3307,7 +3300,7 @@ class Client {
   async readModels() {
     if (!this.has('handing') || !this.root() || !cliPath()) return;
     this.listing += 1;
-    try { const found = await this.readObj(['models', '--json'], true); if (found) { this.models = modelsOf(found); this.post(this.modelsMessage()); } }
+    try { const found = await this.readObj(['models', '--json'], true); if (found) { this.models = modelsOf(found); this.modelsReadAt = Date.now(); this.post(this.modelsMessage()); } }
     finally { this.listing -= 1; }
   }
   async buildPrompt(m, w) {
@@ -3467,11 +3460,6 @@ class Client {
     if (!terminal) return;
     this.terminalStarts.set(task.id, { terminal, attempt: task.attempt, at: Date.now() });
     this.terminals.set(task.id, terminal); this.setState();
-    for (const wait of [400, 1500]) {
-      const timer = setTimeout(() => { this.openTimers.delete(timer); if (!this.gone) this.changed(); }, wait);
-      if (timer.unref) timer.unref();
-      this.openTimers.add(timer);
-    }
   }
   adoptTerminals() {
     const root = this.root(), cli = cliPath(), tasks = Array.isArray(this.board?.tasks) ? this.board.tasks : [];
@@ -3623,8 +3611,10 @@ class Client {
   }
   takeLook(given) {
     const look = isObj(given) ? given : {};
-    if (this.look && stable(look) === stable(this.look)) return false;
+    const nextStable = stable(look);
+    if (this.look && nextStable === this.lookStable) return false;
     this.look = look;
+    this.lookStable = nextStable;
     this.showParts();
     if (this.themes) this.themes.look(look);
     return true;
@@ -3637,7 +3627,7 @@ class Client {
   }
   openThemeEditor() {
     if (!cliPath() || vscode.workspace.isTrusted === false) return vscode.window.showWarningMessage('The theme editor needs a trusted folder and the Entomatica command installed.');
-    this.themes = this.themes || createThemeEditor({ vscode, client: this });
+    this.themes = this.themes || require('./theme-editor.js').createThemeEditor({ vscode, client: this });
     return this.themes.open();
   }
   async writeLook() {
@@ -3645,7 +3635,17 @@ class Client {
     this.lookBusy = true;
     try {
       while (cli && this.lookWork.length) {
-        const { look, set, unset } = this.lookWork.shift();
+        let item = this.lookWork.shift();
+        if (!item.look && this.lookWork.length && !this.lookWork[0].look) {
+          const setMap = new Map(item.set), unsetSet = new Set(item.unset);
+          while (this.lookWork.length && !this.lookWork[0].look) {
+            const next = this.lookWork.shift();
+            for (const [id, v] of next.set) { unsetSet.delete(id); setMap.set(id, v); }
+            for (const id of next.unset) { setMap.delete(id); unsetSet.add(id); }
+          }
+          item = { set: [...setMap.entries()], unset: [...unsetSet] };
+        }
+        const { look, set, unset } = item;
         const calls = look ? [() => this.withFile('look', JSON.stringify(look), (f) => exec(cli, ['look', '--set-file', f]))]
           : [set.length ? () => exec(cli, ['look', 'set', ...set.flatMap(([id, v]) => [id, String(v)])]) : null, unset.length ? () => exec(cli, ['look', 'unset', ...unset]) : null].filter(Boolean);
         let refused = false;
@@ -3796,17 +3796,28 @@ class Client {
     const val = relaySetting(vscode, WRAPPER_SEC, WRAPPER_KEY);
     return !isOurWrapper(val) ? 'off' : this.cachedPanel('claude', val, fresh, () => (isExec(val) ? 'connected' : 'broken'));
   }
-  async claudeByItself() {
-    if (this.gone || !this.trusted || this.claudeKept === this.command) return;
-    const cfg = vscode.workspace.getConfiguration(WRAPPER_SEC), cur = relaySetting(vscode, WRAPPER_SEC, WRAPPER_KEY), cli = cliPath(), home = homeDir();
-    if (!isOurWrapper(cur) || !cli || !home || !isExec(relayBeside(cli, 'entomatica-claude', WINDOWS))) return;
+  async refreshPanelBinary({ cacheKey, keptField, sec, key, binName, isOurs, copy, remoteBefore = false, onUpdated, onError }) {
+    if (this.gone || !this.trusted || this[keptField] === this.command) return;
+    if (remoteBefore && vscode.env.remoteName) return;
+    const cfg = vscode.workspace.getConfiguration(sec), cur = relaySetting(vscode, sec, key), cli = cliPath(), home = homeDir();
+    if (!isOurs(cur) || !cli || !home) return;
+    const beside = relayBeside(cli, binName, WINDOWS);
+    if (!isExec(beside)) return;
     try {
-      const wrapper = await keepWrapperAsync(cli, home, this.command);
-      if (samePath(cur, wrapper) || vscode.env.remoteName) { this.claudeKept = this.command; return; }
-      await cfg.update(WRAPPER_KEY, wrapper, vscode.ConfigurationTarget.Global);
-      this.claudeKept = this.command; this.panelCache.delete('claude'); this.setState();
-      this.info(`Claude\u2019s panel now runs the same command as this board, from ${wrapper}, and updates with it. claudeCode.claudeProcessWrapper named ${cur}. A conversation already open keeps the old command until it is stopped and resumed.`);
-    } catch (e) { this.warn(`the command Claude\u2019s panel runs could not be brought up to date, so it still runs ${cur}. ${reason(e)}`); }
+      const target = await copy({ cli, beside, home, version: this.command });
+      if (samePath(cur, target) || (!remoteBefore && vscode.env.remoteName)) { this[keptField] = this.command; return; }
+      await cfg.update(key, target, vscode.ConfigurationTarget.Global);
+      this[keptField] = this.command; this.panelCache.delete(cacheKey); this.setState();
+      onUpdated(target, cur);
+    } catch (e) { onError(e, cur); }
+  }
+  claudeByItself() {
+    return this.refreshPanelBinary({
+      cacheKey: 'claude', keptField: 'claudeKept', sec: WRAPPER_SEC, key: WRAPPER_KEY, binName: 'entomatica-claude',
+      isOurs: isOurWrapper, copy: ({ cli, home, version }) => keepWrapperAsync(cli, home, version),
+      onUpdated: (wrapper, cur) => this.info(`Claude\u2019s panel now runs the same command as this board, from ${wrapper}, and updates with it. claudeCode.claudeProcessWrapper named ${cur}. A conversation already open keeps the old command until it is stopped and resumed.`),
+      onError: (e, cur) => this.warn(`the command Claude\u2019s panel runs could not be brought up to date, so it still runs ${cur}. ${reason(e)}`),
+    });
   }
   async allowBypass(task) {
     if (task.permission !== 'bypass') return true;
@@ -4073,18 +4084,26 @@ class Client {
     this.panelStarting.add(key);
     try { await body(id, spec); } finally { this.panelStarting.delete(key); this.setState(); }
   }
+  async claimAndSpawnOwner(kind, task, opts, automatic) {
+    const id = task.id, root = this.root(), cli = cliPath();
+    if (!root || !cli || ((!task.ticket || opts.freshTicket) && !(await this.run(['start', String(id)])))) return null;
+    const owner = this.spawnOwner(id, root, cli, kind);
+    if (owner.error) return { error: owner.error };
+    owner.automatic = automatic;
+    this.owners.set(id, owner);
+    const first = await owner.first;
+    return { owner, first };
+  }
   startInAntigravity(task, automatic = false, opts = {}) {
     if (!this.has('paneling')) return this.tooOld('Opening a task in Antigravity\u2019s panel', VER.paneling);
     return this.runPanelStart('antigravity', task, opts, async (id) => {
       const failed = (why) => this.offerPlace(task, `Task #${id} did not open in Antigravity\u2019s panel. ${why}`), panel = this.antigravity();
       const reach = await panel.available();
       if (!reach.ok) return failed(reach.error);
-      const root = this.root(), cli = cliPath();
-      if (!root || !cli || ((!task.ticket || opts.freshTicket) && !(await this.run(['start', String(id)])))) return;
-      const owner = this.spawnOwner(id, root, cli);
-      if (owner.error) return failed(`The entomatica command could not be started (${owner.error}). The task returns to Queued within two minutes.`);
-      this.owners.set(id, owner);
-      const first = await owner.first;
+      const started = await this.claimAndSpawnOwner('antigravity', task, opts, automatic);
+      if (!started) return;
+      if (started.error) return failed(`The entomatica command could not be started (${started.error}). The task returns to Queued within two minutes.`);
+      const { owner, first } = started;
       if (!first) { this.closeOwner(owner); return failed(owner.said.trim().replace(/^Entomatica:\s*/, '') || 'The entomatica command did not say it was ready.'); }
       const r = first.ready;
       Object.assign(owner, { ready: r, title: typeof r.title === 'string' && r.title ? r.title : task.title, folder: typeof r.folder === 'string' ? r.folder : '', model: typeof r.model === 'string' ? r.model : '', effort: typeof r.effort === 'string' ? r.effort : '', orchestrator: cleanAgyOrchestrator(r.orchestrator) });
@@ -4179,15 +4198,15 @@ class Client {
     let resolved = false, stillRunning = false;
     try {
       const agyLost = lost.filter((t) => t.provider === 'antigravity' && t.place === 'panel');
-      const otherLost = lost.filter((t) => !(t.provider === 'antigravity' && t.place === 'panel'));
-      if (otherLost.length) stillRunning = true;
       const agyExt = vscode.extensions.getExtension(agy.EXTENSION);
       const noCheck = agyLost.filter((t) => !t.session || !agyExt);
       const withConv = agyLost.filter((t) => !!t.session && !!agyExt);
-      for (const t of noCheck) {
-        const out = await exec(cli, ['--project', root, 'resolve', String(t.id)]);
-        if (out.ok) resolved = true;
-      }
+      const resolveTasks = async (list) => {
+        if (!list.length) return false;
+        const results = await Promise.all(list.map((t) => exec(cli, ['--project', root, 'resolve', String(t.id)])));
+        return results.some((out) => out.ok);
+      };
+      if (await resolveTasks(noCheck)) resolved = true;
       if (withConv.length) {
         let all = await this.antigravity().conversations(true).catch(() => undefined);
         if (!all && !this.agyReconcileWoke && this.context.globalState.get('antigravityPanelAgreed') === true) {
@@ -4195,15 +4214,13 @@ class Client {
           all = await this.antigravity().conversations(false).catch(() => undefined);
         }
         if (all instanceof Map) {
+          const stopped = [];
           for (const t of withConv) {
             const c = all.get(t.session);
-            if (!c || (!c.running && !c.waiting)) {
-              const out = await exec(cli, ['--project', root, 'resolve', String(t.id)]);
-              if (out.ok) resolved = true;
-            } else {
-              stillRunning = true;
-            }
+            if (!c || (!c.running && !c.waiting)) stopped.push(t);
+            else stillRunning = true;
           }
+          if (await resolveTasks(stopped)) resolved = true;
         } else {
           stillRunning = true;
         }
@@ -4212,7 +4229,7 @@ class Client {
     } finally {
       this.reconcilingPanels = false;
       if (stillRunning && !this.gone) {
-        this.reconcileTimer = setTimeout(() => { if (!this.gone) this.changed().then(() => this.reconcileInterruptedPanels()); }, MS.followWaiting);
+        this.reconcileTimer = setTimeout(() => { this.reconcileTimer = undefined; if (!this.gone) this.reconcileInterruptedPanels(); }, MS.followWaiting);
         if (this.reconcileTimer.unref) this.reconcileTimer.unref();
       }
     }
@@ -4270,10 +4287,7 @@ class Client {
       path.join(os.homedir(), '.gemini', 'antigravity'),
       homeDir(),
     ].filter(Boolean);
-    return roots.some((base) => {
-      const rel = path.relative(path.resolve(base), resolved);
-      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-    });
+    return roots.some((base) => inside(base, resolved, true));
   }
   async agyBridge(m, tab) {
     if (tab && m && m.type === 'agyStorage') { const r = await agy.handleStorage(m, this.context.globalState); if (r) await tab.webview.postMessage(r); return; }
@@ -4339,20 +4353,14 @@ class Client {
     const s = grokPanel.grokSetting(vscode);
     return this.cachedPanel('grok', s, fresh, () => grokPanel.grokPanelState({ extensionInstalled: inst, setting: s, announced: grokPanel.grokAnnounced(homeDir(), process.pid) }));
   }
-  async grokByItself() {
-    if (this.gone || !this.trusted || this.grokKept === this.command || !this.has('grok')) return;
-    if (!vscode.extensions.getExtension(grokPanel.GROK_EXTENSION) || vscode.env.remoteName) return;
-    const cur = grokPanel.grokSetting(vscode), cli = cliPath(), home = homeDir();
-    if (!grokPanel.isOurGrokRelay(cur) || !cli || !home) return;
-    const beside = grokPanel.relayBeside(cli, WINDOWS);
-    if (!isExec(beside)) return;
-    try {
-      const relay = await keepGrokRelayAsync(beside, home, this.command, cli);
-      if (samePath(cur, relay)) { this.grokKept = this.command; return; }
-      await vscode.workspace.getConfiguration(grokPanel.GROK_SECTION).update(grokPanel.GROK_KEY, relay, vscode.ConfigurationTarget.Global);
-      this.grokKept = this.command; this.panelCache.delete('grok'); this.setState();
-      this.codexLog(`[grok] refreshed grok.cliPath to stable ${relay} (was ${cur})`);
-    } catch (e) { this.codexLog(`[grok] could not refresh entomatica-grok: ${reason(e)}`); }
+  grokByItself() {
+    if (!this.has('grok') || !vscode.extensions.getExtension(grokPanel.GROK_EXTENSION)) return;
+    return this.refreshPanelBinary({
+      cacheKey: 'grok', keptField: 'grokKept', sec: grokPanel.GROK_SECTION, key: grokPanel.GROK_KEY, binName: 'entomatica-grok',
+      isOurs: grokPanel.isOurGrokRelay, remoteBefore: true, copy: ({ beside, home, version, cli }) => keepGrokRelayAsync(beside, home, version, cli),
+      onUpdated: (relay, cur) => this.codexLog(`[grok] refreshed grok.cliPath to stable ${relay} (was ${cur})`),
+      onError: (e) => this.codexLog(`[grok] could not refresh entomatica-grok: ${reason(e)}`),
+    });
   }
   async codexByItself({ now = false, lead = '' } = {}) {
     if (this.gone || !this.trusted || this.codexWriting || (!now && this.codexDone === this.command) || this.state?.mode !== 'board' || !this.codexAuto()) return false;
@@ -4417,8 +4425,8 @@ class Client {
   }
   async takeCodexPanel(found, cur) {
     const relay = await this.keepCodexRelay(found);
-    if (!isOurRelay(cur)) saveRelayBefore(found.home, CODEX_BEFORE, cur);
-    const leftover = dropCodexLeftover(this.context.globalStorageUri?.fsPath);
+    if (!isOurRelay(cur)) await writeJsonAtomicAsync(path.join(found.home, CODEX_BEFORE), { value: cur || null }, 0, { mode: 0o600, dirMode: 0o700 });
+    const leftover = await dropCodexLeftover(this.context.globalStorageUri?.fsPath);
     if (leftover) this.codexLog(`an old chatgpt.cliExecutable line in this profile\u2019s own settings.json: ${leftover}`);
     if (!samePath(cur, relay)) { this.codexSeen = relay; await vscode.workspace.getConfiguration(CODEX_SEC).update(CODEX_KEY, relay, vscode.ConfigurationTarget.Global); }
     this.codexLog(`connected: chatgpt.cliExecutable names ${relay} (it named ${cur || 'nothing'}); ${found.program} names ${found.codex}`);
@@ -4492,12 +4500,10 @@ class Client {
   }
   startRelayPanel(kind, task, automatic = false, opts = {}) {
     return this.runPanelStart(kind, task, opts, async (id, spec) => {
-      const root = this.root(), cli = cliPath();
-      if (!root || !cli || ((!task.ticket || opts.freshTicket) && !(await this.run(['start', String(id)])))) return;
-      const owner = this.spawnOwner(id, root, cli, kind);
-      if (owner.error) return void this.err(`task #${id} did not open in ${spec.label}\u2019s panel: the entomatica command could not be started (${owner.error}). It returns to Queued within two minutes.`);
-      owner.automatic = automatic; this.owners.set(id, owner);
-      const first = await owner.first;
+      const started = await this.claimAndSpawnOwner(kind, task, opts, automatic);
+      if (!started) return;
+      if (started.error) return void this.err(`task #${id} did not open in ${spec.label}\u2019s panel: the entomatica command could not be started (${started.error}). It returns to Queued within two minutes.`);
+      const { owner, first } = started;
       if (!first) {
         owner.quiet = true; this.closeOwner(owner);
         const said = owner.said.trim().replace(/^Entomatica:\s*/, ''), st = kind === 'codex' ? this.codexPanelState(true) : this.grokPanelState(true);
@@ -4599,7 +4605,8 @@ class Client {
     return this.chatReading;
   }
   async loadProfileEditorState() {
-    const [listOut, tplOut] = await Promise.all([this.runQuiet(['profiles', 'list', '--json'], 15000), this.runQuiet(['profiles', 'templates', '--json'], 15000)]);
+    let [listOut, tplOut] = await Promise.all([this.runQuiet(['profiles', 'list', '--json', '--full'], 15000), this.runQuiet(['profiles', 'templates', '--json'], 15000)]);
+    if (!listOut.ok && /unknown|unexpected|unrecognized/i.test(listOut.error || '')) listOut = await this.runQuiet(['profiles', 'list', '--json'], 15000);
     const errors = [];
     const parse = (out, what, check, fb) => {
       try { if (!out.ok) throw new Error(out.error); const f = JSON.parse(out.stdout || fb); if (!check(f)) throw new Error(fb === '[]' ? 'the command did not answer with a list' : 'the command did not say what it holds'); return f; }
@@ -4607,7 +4614,7 @@ class Client {
     };
     const profiles = parse(listOut, 'The saved profiles', Array.isArray, '[]') || [], templates = parse(tplOut, 'The templates', Array.isArray, '[]') || [], full = [];
     const whole = async (row) => {
-      if (!row || !validProfileName(row.name)) return row;
+      if (!row || !validProfileName(row.name) || isObj(row.profile)) return row;
       const got = parse(await this.runQuiet(['profiles', 'show', row.name, '--json'], 15000), `The profile "${row.name}"`, (d) => isObj(d?.profile), '{}');
       return got ? { ...row, profile: got.profile, ...(isObj(got.attestations) ? { attestations: got.attestations } : {}) } : row;
     };
@@ -4660,6 +4667,8 @@ class Client {
     if (error) return wrong(error);
     let plan, hash;
     try {
+      const st = await fs.promises.stat(file);
+      if (st.size > 1024 * 1024) return wrong('Plan files must be 1 MiB or smaller.');
       const bytes = await fs.promises.readFile(file);
       hash = crypto.createHash('sha256').update(bytes).digest('hex');
       plan = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
@@ -4839,13 +4848,30 @@ class Client {
   speechFile() { const s = this.context.globalStorageUri?.fsPath; return s ? path.join(s, 'speech-programs.json') : ''; }
   speechFolder() { const s = this.context.globalStorageUri?.fsPath; return s ? path.join(s, 'speech') : ''; }
   oldSpeech() { const s = vscode.workspace.getConfiguration('entomatica.speech'); return speech.keptValues(Object.fromEntries(Object.keys(speech.KEPT).map((k) => [k, ((s.inspect && s.inspect(k)) || {}).globalValue]))); }
-  speechReader() { const s = vscode.workspace.getConfiguration('entomatica.speech'), kept = speech.readKept(this.speechFile()) || this.oldSpeech(); return (k, fb) => (Object.hasOwn(speech.KEPT, k) ? (Object.hasOwn(kept, k) ? kept[k] : fb) : s.get(k, fb)); }
+  speechReader() {
+    const s = vscode.workspace.getConfiguration('entomatica.speech'), file = this.speechFile();
+    let kept;
+    if (file) {
+      let st; try { st = fs.statSync(file); } catch { st = undefined; }
+      const c = this.speechKeepCache;
+      if (st && st.isFile() && c && c.file === file && c.mtimeMs === st.mtimeMs && c.size === st.size) kept = c.kept;
+      else if (st && st.isFile()) {
+        kept = speech.readKept(file);
+        this.speechKeepCache = kept ? { file, mtimeMs: st.mtimeMs, size: st.size, kept } : undefined;
+      } else { this.speechKeepCache = undefined; }
+    }
+    const vals = kept || this.oldSpeech();
+    return (k, fb) => (Object.hasOwn(speech.KEPT, k) ? (Object.hasOwn(vals, k) ? vals[k] : fb) : s.get(k, fb));
+  }
   async saveSpeech(values) {
     const kept = speech.keptValues(values);
     if (Object.keys(kept).length) {
       const file = this.speechFile();
       if (!file) throw new Error('This editor gives Entomatica no folder to keep the setup in');
-      speech.writeKept(file, { ...(speech.readKept(file) || this.oldSpeech()), ...kept });
+      let existing;
+      try { const parsed = parseJson(await fs.promises.readFile(file, 'utf8'), undefined); if (parsed !== undefined) existing = speech.keptValues(parsed); } catch { /* absent */ }
+      await writeJsonAtomicAsync(file, speech.keptValues({ ...(existing || this.oldSpeech()), ...kept }), 2, { mode: 0o600 });
+      this.speechKeepCache = undefined;
     }
     const s = vscode.workspace.getConfiguration('entomatica.speech');
     for (const k of ['language', 'silenceSeconds', 'provider']) if (Object.hasOwn(values, k)) await s.update(k, values[k], vscode.ConfigurationTarget.Global);
@@ -4949,11 +4975,12 @@ class Client {
   media() { return vscode.Uri.joinPath(this.context.extensionUri, 'media'); }
   html(webview, kind) {
     const file = (n) => webview.asWebviewUri(vscode.Uri.joinPath(this.media(), ...n.split('/'))), nonce = crypto.randomBytes(16).toString('base64');
-    return `<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}';">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n${PAGE.styles.map((n) => `<link rel="stylesheet" href="${file(n)}">`).join('\n')}\n<title>Entomatica</title>\n</head>\n<body data-view="${kind}">\n<script type="application/json" id="board-parts" nonce="${nonce}">${JSON.stringify(PART_LIST).replace(/</g, '\\u003c')}</script>\n${PAGE.scripts.map((n) => `<script nonce="${nonce}" src="${file(n)}"></script>`).join('\n')}\n</body>\n</html>`;
+    const styles = PAGE.coreStyles || PAGE.styles, scripts = PAGE.coreScripts || PAGE.scripts;
+    return `<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'nonce-${nonce}'; script-src 'nonce-${nonce}';">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n${styles.map((n) => `<link rel="stylesheet" href="${file(n)}">`).join('\n')}\n<title>Entomatica</title>\n</head>\n<body data-view="${kind}">\n<script type="application/json" id="board-parts" nonce="${nonce}">${PART_LIST_JSON}</script>\n<script type="application/json" id="board-lazy" nonce="${nonce}">${LAZY_JSON}</script>\n${scripts.map((n) => `<script nonce="${nonce}" src="${file(n)}"></script>`).join('\n')}\n</body>\n</html>`;
   }
   attach(webview, visible, kind = 'sidebar') {
     webview.options = { enableScripts: true, localResourceRoots: [this.media()] };
-    const sink = { webview, visible: typeof visible === 'function' ? visible : () => true, watch: [], detail: [], procs: [], kind: kind === 'editor' ? 'editor' : 'sidebar', offer: false, dirty: false, ready: false, held: [] };
+    const sink = { webview, visible: typeof visible === 'function' ? visible : () => true, watch: [], detail: [], procs: [], kind: kind === 'editor' ? 'editor' : 'sidebar', offer: false, dirty: false, dirtyTypes: new Set(), greetedMode: undefined, ready: false, held: [] };
     this.sinks.add(sink);
     const l = webview.onDidReceiveMessage((m) => this.handle(m, webview).catch((e) => this.err(reason(e))));
     webview.html = this.html(webview, sink.kind);
@@ -4996,14 +5023,6 @@ class Client {
     if (this.cardTerminals.handle(message, webview)) return undefined;
     const type = message && typeof message.type === 'string' ? message.type : '';
     if (!type) return undefined;
-    switch (type) {
-      case 'claudeConnect': return this.connectClaudePanel();
-      case 'claudeDisconnect': return this.disconnectClaudePanel();
-      case 'codexConnect': return this.connectCodexPanel();
-      case 'codexDisconnect': return this.disconnectCodexPanel();
-      case 'grokConnect': return this.toggleGrokPanel(true);
-      case 'grokDisconnect': return this.toggleGrokPanel(false);
-    }
     const id = positive(message && message.id);
     if (Object.hasOwn(ID_ACTIONS, type)) return id ? this[ID_ACTIONS[type]](id) : undefined;
     if (Object.hasOwn(SIMPLE_HANDLERS, type)) return this[SIMPLE_HANDLERS[type]]();
@@ -5079,6 +5098,8 @@ const SIMPLE_HANDLERS = {
   refresh: 'refresh', on: 'turnOn', off: 'turnOff', importEntomatical: 'importEntomatical', limit: 'setLimit',
   promptManage: 'managePrompts', openTab: 'openPanel', restartExtensions: 'restartExtensions', finishClean: 'finishClean',
   themeEditor: 'openThemeEditor',
+  claudeConnect: 'connectClaudePanel', claudeDisconnect: 'disconnectClaudePanel',
+  codexConnect: 'connectCodexPanel', codexDisconnect: 'disconnectCodexPanel',
 };
 const setSinkIds = (c, w, f, ids, run) => { const s = [...c.sinks].find((x) => x.webview === w); if (s) { s[f] = (Array.isArray(ids) ? ids : []).filter(positive).slice(0, LIM.watched); return c[run](); } };
 const askAgentMsg = (c, type, m) => (positive(m.id) && typeof m.agent === 'string' && Number.isSafeInteger(m.o) ? c.ask({ type, id: m.id, agent: m.agent, o: m.o, i: Number.isSafeInteger(m.i) && m.i >= 0 ? m.i : 0 }) : undefined);
@@ -5151,6 +5172,8 @@ const MESSAGE_HANDLERS = {
   exportTheme(m) { return this.exportTheme(m.name, m.text); },
   workspaceSources(m, w) { return this.workspaceSources(m.workspace, w); },
   settings() { return this.openSettings('all'); },
+  grokConnect() { return this.toggleGrokPanel(true); },
+  grokDisconnect() { return this.toggleGrokPanel(false); },
   pauseGoal(m) { return forwardGoal(this, m, 'pause'); },
   resumeGoal(m) { return forwardGoal(this, m, 'resume'); },
   longHorizonResume(m) { return this.horizonOn() ? vscode.env.clipboard.writeText(horizonResumeCmd(m.live === true)) : undefined; },
@@ -5172,6 +5195,16 @@ const MESSAGE_HANDLERS = {
     }
   },
 };
+const DISPATCH_MODES = {
+  idmw: (fn) => function (m, w, id) { return id ? this[fn](id, m, w) : undefined; },
+  idwm: (fn) => function (m, w, id) { return id ? this[fn](id, w, m) : undefined; },
+  idw: (fn) => function (_, w, id) { return id ? this[fn](id, w) : undefined; },
+  idm: (fn) => function (m, _, id) { return id ? this[fn](id, m) : undefined; },
+  wm: (fn) => function (m, w) { return this[fn](w, m); },
+  mw: (fn) => function (m, w) { return this[fn](m, w); },
+  w: (fn) => function (_, w) { return this[fn](w); },
+  m: (fn) => function (m) { return this[fn](m); },
+};
 for (const [k, fn, mode] of [
   ['typeIn', 'typeIn', 'idmw'], ['prPreview', 'prPreview', 'idwm'], ['prCreate', 'prCreate', 'idwm'], ['prStatus', 'prStatus', 'idw'],
   ['changes', 'readChanges', 'idw'], ['reviewDiff', 'reviewDiff', 'idm'], ['carryOn', 'carryOnTask', 'idm'], ['carryOnNext', 'carryOnNext', 'idw'],
@@ -5183,15 +5216,7 @@ for (const [k, fn, mode] of [
   ['longHorizon', 'horizonPreview', 'mw'], ['longHorizonQueue', 'horizonQueue', 'mw'], ['longHorizonLocal', 'horizonLocal', 'mw'],
   ['grade', 'gradeTask', 'idm'], ['longHorizonToggle', 'horizonToggle', 'm'], ['longHorizonInsights', 'horizonInsights', 'mw'], ['longHorizonBackfill', 'horizonBackfill', 'mw'],
 ]) {
-  MESSAGE_HANDLERS[k] = mode === 'idmw' ? function (m, w, id) { return id ? this[fn](id, m, w) : undefined; }
-    : mode === 'idwm' ? function (m, w, id) { return id ? this[fn](id, w, m) : undefined; }
-    : mode === 'idw' ? function (_, w, id) { return id ? this[fn](id, w) : undefined; }
-    : mode === 'idm' ? function (m, _, id) { return id ? this[fn](id, m) : undefined; }
-    : mode === 'wm' ? function (m, w) { return this[fn](w, m); }
-    : mode === 'mw' ? function (m, w) { return this[fn](m, w); }
-    : mode === 'w' ? function (_, w) { return this[fn](w); }
-    : mode === 'm' ? function (m) { return this[fn](m); }
-    : function (m) { return this[fn](m[mode]); };
+  MESSAGE_HANDLERS[k] = DISPATCH_MODES[mode] ? DISPATCH_MODES[mode](fn) : function (m) { return this[fn](m[mode]); };
 }
 for (const t of ['profileLoad', 'profileSave', 'profileDelete', 'profileVerify', 'profileApply']) MESSAGE_HANDLERS[t] = function (m, w) { return this.handleProfileMessage(m, w); };
 for (const t of ['planPreview', 'planRun', 'planPresetSave', 'planPresetDelete']) MESSAGE_HANDLERS[t] = function (m, w) { return this.handlePlanMessage(m, w); };
@@ -5248,8 +5273,8 @@ function activate(context) {
       await client.changed();
       return client.bell.push({ kind: missed.length ? 'error' : 'info', title: missed.length ? 'Not every session was parked' : 'Sessions parked', detail: [`${done} ${done === 1 ? 'session' : 'sessions'} parked.`, ...missed, folders].join(' ') });
     }],
-    ['setupLocalSpeech', () => speechWizard.runLocalSpeechWizard({ vscode, config: { update: (k, v) => client.saveSpeech({ [k]: v }), updateMany: (vals) => client.saveSpeech(vals) } })],
-    ['parakeetFiles', async () => { const read = client.speechReader(), options = speech.speechSettings((k, fb) => (k === 'provider' ? 'parakeet' : read(k, fb))); const run = speechWizard.runParakeetFileCommand({ vscode, options, signal: client.ending.signal }); client.fileRuns.add(run); try { return await run; } catch (e) { return client.err(reason(e)); } finally { client.fileRuns.delete(run); } }],
+    ['setupLocalSpeech', () => require('./speech-wizard.js').runLocalSpeechWizard({ vscode, config: { update: (k, v) => client.saveSpeech({ [k]: v }), updateMany: (vals) => client.saveSpeech(vals) } })],
+    ['parakeetFiles', async () => { const read = client.speechReader(), options = speech.speechSettings((k, fb) => (k === 'provider' ? 'parakeet' : read(k, fb))); const run = require('./speech-wizard.js').runParakeetFileCommand({ vscode, options, signal: client.ending.signal }); client.fileRuns.add(run); try { return await run; } catch (e) { return client.err(reason(e)); } finally { client.fileRuns.delete(run); } }],
   ];
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(VIEW, { resolveWebviewView: (v) => client.showIn(v) }, { webviewOptions: { retainContextWhenHidden: true } }),

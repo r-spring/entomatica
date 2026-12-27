@@ -504,16 +504,11 @@ fn run_patch(cwd: &Path, refs: &[&str]) -> Result<(String, bool)> {
 }
 
 fn file_stats(repo: &Path, from: &str, head: &str) -> Result<Vec<ReviewFile>> {
-    let counts = run(repo, &["diff", "--numstat", "--no-renames", "-z", from, head, "--"])?;
-    let states = run(repo, &["diff", "--name-status", "--no-renames", "-z", from, head, "--"])?;
-    let states_s = String::from_utf8_lossy(&states);
-    let (mut state_of, mut parts) = (HashMap::new(), states_s.split('\0'));
-    while let (Some(st), Some(p)) = (parts.next(), parts.next()) { state_of.insert(p.to_owned(), st.to_owned()); }
-    Ok(String::from_utf8_lossy(&counts).split('\0').filter_map(|e| {
-        let mut f = e.splitn(3, '\t');
-        let (added, removed, path) = (f.next()?, f.next()?, f.next()?);
-        Some(ReviewFile { state: state_of.get(path).cloned().unwrap_or_else(|| "M".to_owned()), path: path.to_owned(), added: added.parse().ok(), removed: removed.parse().ok() })
-    }).collect())
+    let out = run(repo, &["diff", "--raw", "--numstat", "--no-renames", "-z", from, head, "--"])?;
+    Ok(crate::finish::parse_diff_raw_numstat_z(&out)
+        .into_iter()
+        .map(|(state, path, added, removed)| ReviewFile { state, path, added, removed })
+        .collect())
 }
 
 fn local_entries(folder: &Path) -> Result<Vec<LocalEntry>> {

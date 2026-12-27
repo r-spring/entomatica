@@ -1,5 +1,7 @@
 'use strict';
 
+const { guardTrustedCli } = require('./host-util');
+
 // The webview selects an action only. Package location, trust and approval
 // come from native editor dialogs. Never turn an add-on message into argv.
 const actions = new Set(['status', 'grants', 'verify', 'start', 'stop', 'revoke', 'purge']);
@@ -13,15 +15,9 @@ const topics = (values) => Array.isArray(values) ? values.join(', ') || 'None' :
 
 async function manage(client, vscode, cliPath, action, webview) {
   if (!actions.has(action)) return;
-  const root = client.root(), cli = cliPath();
-  const current = () => root && cli && client.on() && client.root() === root && cliPath() === cli &&
-    !client.gone && vscode.workspace.isTrusted === true;
-  const report = (error) => webview.postMessage({ type: 'addonStatus', error });
-  if (!current()) return report('Open a trusted project with Entomatica enabled and the command installed.');
-  const config = vscode.workspace.getConfiguration('entomatica').inspect('path');
-  if (config?.workspaceValue !== undefined || config?.workspaceFolderValue !== undefined) {
-    return report('Remove the workspace override for entomatica.path before managing add-ons. Choose the command in user settings.');
-  }
+  const guard = guardTrustedCli(client, vscode, cliPath, webview, 'addonStatus', 'managing add-ons');
+  if (!guard) return;
+  const { root, cli, current, report } = guard;
   const read = async (...args) => {
     if (!current()) return;
     const { data } = await client.cliJson(['addons', ...args], { quiet: true, timeout: 15000 });

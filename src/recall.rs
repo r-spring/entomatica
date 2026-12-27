@@ -2,7 +2,7 @@
 //! Adapted from `reference`/`cardRow` (`tools/board.js`), `outcomeOf` (`src/efficiency.ts`), and
 //! `tools/prompt-outcomes.js`, r-spring/entomatical `development/entomatica` @ 1a7e7f0 (GNU GPL
 //! version 3). Built on demand with a 64-bit FNV-1a stamp.
-use crate::{board::{Board, Task}, handoff, util::{hash::fnv1a_hex, text::truncate_chars}};
+use crate::{activity, board::{Board, Task}, handoff, review, util::{hash::fnv1a_hex, text::truncate_chars}};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -32,7 +32,7 @@ fn ending(db: &Board, id: u32) -> Result<(&'static str, Option<String>)> {
 }
 
 fn record(db: &mut Board, id: u32) -> Result<Value> {
-    let task = db.task(id)?;
+    let task = db.task_readonly(id)?;
     ensure!(task.state == "done", "Task #{id} is {}. Only a task that is done can be pointed to", task.state);
     let (more, (outcome, commit)) = (db.detail(id, true)?, ending(db, id)?);
     let done = db.newest(id, "state")?.filter(|e| e.data == "done").map(|e| e.at);
@@ -80,6 +80,7 @@ fn source(task: &Task, recorded: Option<&String>) -> &'static str {
 pub fn report(db: &mut Board) -> Result<Value> {
     let tasks = db.snapshot()?.tasks;
     let recorded: BTreeMap<u32, String> = db.facts("source")?.into_iter().collect();
+    let reviewed: HashMap<u32, String> = db.facts(review::FACT)?.into_iter().collect();
     // Bulk-load outcomes and turn prompts in two queries instead of N+1 per-task queries.
     let mut merged_ids: HashMap<u32, bool> = HashMap::new();
     let mut discarded_ids: HashMap<u32, bool> = HashMap::new();
@@ -108,14 +109,25 @@ pub fn report(db: &mut Board) -> Result<Value> {
         }
     }
     let (mut rows, mut groups) = (Vec::with_capacity(tasks.len()), BTreeMap::<&str, Value>::new());
+    let (mut report_tasks, mut reviewed_ids) = (Vec::with_capacity(tasks.len()), Vec::new());
     for task in &tasks {
         let from = source(task, recorded.get(&task.id));
+        let discarded = discarded_ids.contains_key(&task.id);
         let ended = if task.state != "done" { "" } else {
             let outcome = if merged_ids.contains_key(&task.id) { "merged" }
-                else if discarded_ids.contains_key(&task.id) { "discarded" }
+                else if discarded { "discarded" }
                 else { "done" };
             match (outcome, task.checks.as_str()) { ("discarded", _) | (_, "failed") => "failed", (_, "passed") => "passed", _ => "unverified" }
         };
+        if reviewed.get(&task.id).is_some_and(|s| review::ReviewState::is_marked(s)) { reviewed_ids.push(task.id); }
+        report_tasks.push(activity::ReportTask {
+            id: task.id,
+            source: recorded.get(&task.id).cloned().unwrap_or_else(|| "unknown".to_owned()),
+            state: task.state.clone(),
+            checks: task.checks.clone(),
+            discarded,
+            follow_ups: task.attempt.saturating_sub(1),
+        });
         let later = follow_counts.get(&task.id).copied().unwrap_or(0);
         let checks = match (task.checks.as_str(), task.has_checks) { ("", true) => "not run", ("", false) => "none", (s, _) => s };
         let group = groups.entry(from).or_insert_with(|| json!({ "source": from, "tasks": 0, "states": {}, "checks": {}, "follow_ups": 0, "passed": 0, "failed": 0, "unverified": 0 }));
@@ -124,7 +136,9 @@ pub fn report(db: &mut Board) -> Result<Value> {
         if !ended.is_empty() { inc(&[ended], 1); }
         rows.push(json!({ "id": task.id, "title": task.title, "source": from, "state": task.state, "checks": checks, "follow_ups": later, "outcome": ended }));
     }
-    Ok(json!({ "groups": groups.into_values().collect::<Vec<_>>(), "tasks": rows }))
+    let tombstones = activity::load_tombstones(db.state_dir()).unwrap_or_default();
+    let enhanced = activity::enhanced_report(&report_tasks, &tombstones, &reviewed_ids);
+    Ok(json!({ "groups": groups.into_values().collect::<Vec<_>>(), "tasks": rows, "enhanced": enhanced }))
 }
 
 pub fn table(report: &Value) -> String {

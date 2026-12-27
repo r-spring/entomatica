@@ -256,12 +256,15 @@ fn read_catalog_json(dir: &Path) -> Option<Arc<Value>> { cached_catalog(dir).map
 pub fn capture_outcome(
     db: &Board, id: u32, resolution: &str, verdict: Option<&str>, evidence: Option<&str>, pre_worktree: Option<&Path>,
 ) -> Result<Option<EmitSummary>> {
-    capture_outcome_inner(db, id, resolution, verdict, evidence, pre_worktree, true)
+    capture_outcome_inner(db, id, resolution, verdict, evidence, pre_worktree, true, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_outcome_inner(
     db: &Board, id: u32, resolution: &str, verdict: Option<&str>, evidence: Option<&str>,
     pre_worktree: Option<&Path>, refresh_cat: bool,
+    hub_db: Option<&mut longhorizen_embed::HubDb>,
+    history_cache: Option<&mut HashMap<(String, String), Vec<history::Line>>>,
 ) -> Result<Option<EmitSummary>> {
     let auto_pref = db.pref(PREF_AUTO).ok().flatten();
     if auto_pref.as_deref().is_some_and(|r| !is_truthy(r)) { return Ok(None); }
@@ -270,7 +273,7 @@ fn capture_outcome_inner(
     let task = read_task_row(db, id)?;
     let runs = db.runs_for(id).unwrap_or_default();
     let (active_seconds, task_runs) = task_run_stats(&runs, id);
-    let quota_delta_bps = compute_quota_delta_bps(&task_runs);
+    let quota_delta_bps = compute_quota_delta_bps_cached(&task_runs, history_cache);
     let turns_count = db.turns_count(id).ok().filter(|&n| n > 0);
     let worktree_path = pre_worktree.map(Path::to_path_buf).or_else(|| task.isolated.then(|| session::folder(&db.project, id)).filter(|w| w.is_dir()));
     // Grok's hooks name the session's updates.jsonl; its token totals are in usage.json beside it.
@@ -308,7 +311,7 @@ fn capture_outcome_inner(
         profile: None, source: None, db_path: None,
     };
     let dir = horizon_dir();
-    let summary = longhorizen_embed::emit_and_ingest_opts(input, &dir, refresh_cat)?;
+    let summary = longhorizen_embed::emit_and_ingest_with_db(input, &dir, refresh_cat, hub_db)?;
     if let Err(err) = record_settled_telemetry(db, &task, res_norm, verdict.map(normalize_verdict), Some(&summary), diff_stats, &runs, Some(quota_delta_bps), &dir) {
         eprintln!("LongHoriZen telemetry warning for #{id}: {err:#}");
     }
@@ -410,14 +413,30 @@ fn landed_at(record: &str) -> Option<(&str, &str)> {
 /// Asks GitHub how its checks went for finished tasks that changed something, and keeps each answer once.
 /// Asks nothing when no task is waiting for one.
 pub fn read_remote_checks(db: &Board) -> Result<Value> {
+    read_remote_checks_with(db, 0)
+}
+
+/// Same as [`read_remote_checks`], deferring tasks finished less than 60 seconds ago so `finish`
+/// does not block on synchronous `gh run list` calls for brand-new commits.
+pub(crate) fn read_remote_checks_for_finish(db: &Board) -> Result<Value> {
+    read_remote_checks_with(db, 60)
+}
+
+fn read_remote_checks_with(db: &Board, min_age_secs: u64) -> Result<Value> {
     let (mut recorded, mut waiting) = (0u32, 0u32);
     if !auto_enabled(db) { return Ok(json!({ "recorded": recorded, "waiting": waiting })); }
-    let since = i64::try_from(now_u64().saturating_sub(REMOTE_CHECKS_SECS)).unwrap_or(0);
+    let now = now_u64();
+    let since = i64::try_from(now.saturating_sub(REMOTE_CHECKS_SECS)).unwrap_or(0);
+    let until = if min_age_secs == 0 {
+        i64::MAX
+    } else {
+        i64::try_from(now.saturating_sub(min_age_secs)).unwrap_or(0)
+    };
     let rows: Vec<(u32, String)> = db.conn().prepare(
         "SELECT e.task, e.data FROM events e JOIN tasks t ON t.id=e.task JOIN facts d ON d.task=e.task AND d.key=?1 \
-         WHERE t.state='done' AND e.kind='finish' AND e.at>=?2 AND e.data LIKE '% into % at %' \
+         WHERE t.state='done' AND e.kind='finish' AND e.at>=?2 AND e.at<=?4 AND e.data LIKE '% into % at %' \
          AND NOT EXISTS(SELECT 1 FROM facts f WHERE f.task=e.task AND f.key=?3) ORDER BY e.id",
-    )?.query_map(rusqlite::params![FACT_DIFF, since, FACT_REMOTE_CHECKS], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    )?.query_map(rusqlite::params![FACT_DIFF, since, FACT_REMOTE_CHECKS, until], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     let mut by_branch: BTreeMap<String, BTreeMap<u32, String>> = BTreeMap::new();
     for (id, record) in &rows {
         if let Some((onto, sha)) = landed_at(record) { by_branch.entry(onto.to_owned()).or_default().insert(*id, sha.to_owned()); }
@@ -429,10 +448,13 @@ pub fn read_remote_checks(db: &Board) -> Result<Value> {
         let client = crate::pr::Client::detect(&db.project, &remote, None, crate::pr::Tools::default())?.with_timeout(Duration::from_secs(10));
         let Some(runs) = client.push_runs(&onto)? else { continue };
         let commits = checked_commits(&runs);
-        let settled = read_telemetry_file_counted(&telemetry_path(&dir, &db.project)).0;
+        let mut settled_cache: Option<Vec<TelemetryEpisode>> = None;
         for (id, sha) in tasks {
             let Some(result) = result_at(&commits, &sha) else { waiting += 1; continue };
             if result != "unclear" {
+                let settled = settled_cache.get_or_insert_with(|| {
+                    read_telemetry_file_counted(&telemetry_path(&dir, &db.project)).0
+                });
                 let Some(ep) = settled.iter().rev().find(|e| e.event_kind == EV_SETTLED && e.task_id == id) else { continue };
                 let (ok, bad) = if result == "passed" { (1, 0) } else { (0, 1) };
                 append_telemetry_episode(&dir, &db.project, &TelemetryEpisode {
@@ -463,9 +485,25 @@ fn task_run_stats<'a>(runs: &'a [Run], id: u32) -> (Option<u64>, Vec<(&'a str, &
 }
 
 fn compute_quota_delta_bps(runs: &[(&str, &str, u64, u64)]) -> Option<i32> {
+    compute_quota_delta_bps_cached(runs, None)
+}
+
+fn compute_quota_delta_bps_cached(
+    runs: &[(&str, &str, u64, u64)],
+    mut cache: Option<&mut HashMap<(String, String), Vec<history::Line>>>,
+) -> Option<i32> {
     let (mut total_pts, mut measured) = (0.0_f64, false);
     for &(provider, dir, started, ended) in runs {
-        let lines = history::read(provider, dir);
+        let lines_owned;
+        let lines: &[history::Line] = match cache.as_deref_mut() {
+            Some(map) => map
+                .entry((provider.to_owned(), dir.to_owned()))
+                .or_insert_with(|| history::read(provider, dir)),
+            None => {
+                lines_owned = history::read(provider, dir);
+                &lines_owned
+            }
+        };
         let start = lines.iter().rev().find(|l| l.at <= started && started - l.at <= history::NEAR)
             .or_else(|| lines.iter().find(|l| l.at >= started && l.at - started <= 120));
         let end = lines.iter().find(|l| l.at >= ended && l.at - ended <= history::NEAR);
@@ -765,15 +803,27 @@ fn count_other_telemetry_lines(dir: &Path, skip: &Path) -> u64 { telemetry_jsonl
 /// away stands in for it, being a full copy.
 fn fold_grades(episodes: Vec<TelemetryEpisode>) -> Vec<TelemetryEpisode> {
     let mut out: Vec<TelemetryEpisode> = Vec::with_capacity(episodes.len());
+    let mut settled_idx: HashMap<(String, u32), usize> = HashMap::new();
     for mut ep in episodes {
         // Records from before 0.32.3 call work interrupted when Finish itself had stopped the session.
         if ep.event_kind == EV_SETTLED && matches!(ep.resolution.as_str(), "finished" | "merged") { ep.interrupted = false; }
         let checked = ep.event_kind == EV_CHECKED;
-        if !checked && ep.event_kind != EV_GRADED { out.push(ep); continue; }
-        match out.iter_mut().rev().find(|e| e.event_kind == EV_SETTLED && e.task_id == ep.task_id && e.project_hash == ep.project_hash) {
+        if !checked && ep.event_kind != EV_GRADED {
+            if ep.event_kind == EV_SETTLED {
+                settled_idx.insert((ep.project_hash.clone(), ep.task_id), out.len());
+            }
+            out.push(ep);
+            continue;
+        }
+        let key = (ep.project_hash.clone(), ep.task_id);
+        match settled_idx.get(&key).copied().and_then(|idx| out.get_mut(idx)) {
             Some(settled) if checked => { settled.checks_passed = ep.checks_passed; settled.checks_failed = ep.checks_failed; }
             Some(settled) => { settled.verdict = ep.verdict; settled.interrupted = false; }
-            None => { ep.event_kind = EV_SETTLED.into(); out.push(ep); }
+            None => {
+                ep.event_kind = EV_SETTLED.into();
+                settled_idx.insert(key, out.len());
+                out.push(ep);
+            }
         }
     }
     out
@@ -1223,17 +1273,20 @@ fn backfill_settled_tasks(db: &Board, dir: &Path) -> Result<Value> {
     let (mut captured, mut skipped, mut errors) = (0u64, 0u64, 0u64);
     let (was_auto, all_runs) = (auto_enabled(db), db.runs().unwrap_or_default());
     let mut captured_outcomes = false;
+    let mut history_cache: HashMap<(String, String), Vec<history::Line>> = HashMap::new();
+    let mut hub_db = longhorizen_embed::HubDb::open(&dir.join("research.sqlite3")).ok();
     for (id, state) in rows {
         if already.contains(&id) { skipped = skipped.saturating_add(1); continue; }
         let res = settled_as(db, id, &state);
         if was_auto || task_meta(db, id).is_some() {
-            match capture_outcome_inner(db, id, res, None, None, None, false) {
+            match capture_outcome_inner(db, id, res, None, None, None, false, hub_db.as_mut(), Some(&mut history_cache)) {
                 Ok(Some(_)) => { captured += 1; captured_outcomes = true; }
                 Ok(None) => skipped += 1,
                 Err(_) => errors += 1,
             }
         } else {
-            match read_task_row(db, id).and_then(|t| record_settled_telemetry(db, &t, res, None, None, None, &all_runs, None, dir)) { Ok(()) => captured += 1, Err(_) => errors += 1 }
+            let quota = compute_quota_delta_bps_cached(&task_run_stats(&all_runs, id).1, Some(&mut history_cache));
+            match read_task_row(db, id).and_then(|t| record_settled_telemetry(db, &t, res, None, None, None, &all_runs, Some(quota), dir)) { Ok(()) => captured += 1, Err(_) => errors += 1 }
         }
     }
     if captured_outcomes {

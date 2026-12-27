@@ -68,17 +68,42 @@ function verifyModelFile(filePath, engine = 'local') {
   return { ok: true, engine, path: p, label: modelLabel(p) };
 }
 
-function discoverLocalSpeech(folder, engine = 'local', opts = {}) {
+async function detectModelProviderAsync(filePath) {
+  const h = await readModelHeaderAsync(filePath);
+  return isParakeetHeaderBuf(h) ? 'parakeet' : isWhisperHeaderBuf(h) ? 'local' : '';
+}
+
+function finalizeDiscovery({ folder, engine, platform, files, models, maxEntries, maxDepth, entryCapped, depthCapped, skippedDirs }) {
+  const targetName = expectedBinaryName(engine, platform);
+  const executable = files.filter((f) => binaryMatches(f, targetName, platform)).sort((a, b) => a.length - b.length || a.localeCompare(b))[0];
+  const sortedModels = models.sort((a, b) => a.label.localeCompare(b.label) || a.path.localeCompare(b.path));
+  const issues = [];
+  if (!executable) issues.push(`Missing ${targetName} in ${folder}.`);
+  if (!sortedModels.length) issues.push(`No compatible ${LOCAL_ENGINES[engine].label} GGML model (ggml-*.bin) found in ${folder}.`);
+  if (entryCapped) issues.push(`Folder scan stopped after ${maxEntries} entries; pick a narrower subfolder if files were missed.`);
+  if (depthCapped > 0) issues.push(`${depthCapped} nested subfolder${depthCapped === 1 ? '' : 's'} skipped past depth ${maxDepth}; pick a narrower subfolder if files were missed.`);
+  if (skippedDirs > 0) issues.push(`${skippedDirs} subfolder${skippedDirs === 1 ? '' : 's'} could not be read.`);
+  return { engine, folder, executable, models: sortedModels, ready: Boolean(executable && sortedModels.length), truncated: entryCapped || depthCapped > 0 || skippedDirs > 0, issues };
+}
+
+function discoverOptions(folder, engine, opts) {
   const platform = opts.platform || process.platform;
   const maxEntries = Number.isInteger(opts.maxEntries) && opts.maxEntries > 0 ? opts.maxEntries : DEFAULT_DISCOVER_MAX_ENTRIES;
   const maxDepth = Number.isInteger(opts.maxDepth) && opts.maxDepth >= 0 ? opts.maxDepth : DEFAULT_DISCOVER_MAX_DEPTH;
   const empty = (f, msg) => ({ engine, folder: f, executable: undefined, models: [], ready: false, truncated: false, issues: [msg] });
-  if (!isLocalEngine(engine)) return empty('', 'Only local Whisper and local Parakeet are supported.');
-  if (!folder || typeof folder !== 'string' || isUncPath(folder) || !path.isAbsolute(folder)) return empty(String(folder || ''), 'Choose an existing absolute local folder.');
+  const bad = !isLocalEngine(engine) ? empty('', 'Only local Whisper and local Parakeet are supported.')
+    : (!folder || typeof folder !== 'string' || isUncPath(folder) || !path.isAbsolute(folder)) ? empty(String(folder || ''), 'Choose an existing absolute local folder.')
+    : null;
+  return { platform, maxEntries, maxDepth, empty, bad };
+}
+
+function discoverLocalSpeech(folder, engine = 'local', opts = {}) {
+  const { platform, maxEntries, maxDepth, empty, bad } = discoverOptions(folder, engine, opts);
+  if (bad) return bad;
   let stat; try { stat = fs.statSync(folder); } catch {}
   if (!stat || !stat.isDirectory()) return empty(folder, `Folder does not exist: ${folder}`);
 
-  const files = [], queue = [{ dir: folder, depth: 0 }], issues = [];
+  const files = [], queue = [{ dir: folder, depth: 0 }];
   let entries = 0, entryCapped = false, depthCapped = 0, skippedDirs = 0;
   for (let qi = 0; qi < queue.length && !entryCapped; qi++) {
     const { dir, depth } = queue[qi];
@@ -92,30 +117,19 @@ function discoverLocalSpeech(folder, engine = 'local', opts = {}) {
       }
     }
   }
-  const targetName = expectedBinaryName(engine, platform);
-  const executable = files.filter((f) => binaryMatches(f, targetName, platform)).sort((a, b) => a.length - b.length || a.localeCompare(b))[0];
   const models = files
     .filter((f) => /^ggml-.+\.bin$/i.test(path.basename(f)) && (engine === 'parakeet' ? hasParakeetHeader(f) : hasWhisperHeader(f)))
-    .map((f) => ({ label: modelLabel(f), path: f })).sort((a, b) => a.label.localeCompare(b.label) || a.path.localeCompare(b.path));
-  if (!executable) issues.push(`Missing ${targetName} in ${folder}.`);
-  if (!models.length) issues.push(`No compatible ${LOCAL_ENGINES[engine].label} GGML model (ggml-*.bin) found in ${folder}.`);
-  if (entryCapped) issues.push(`Folder scan stopped after ${maxEntries} entries; pick a narrower subfolder if files were missed.`);
-  if (depthCapped > 0) issues.push(`${depthCapped} nested subfolder${depthCapped === 1 ? '' : 's'} skipped past depth ${maxDepth}; pick a narrower subfolder if files were missed.`);
-  if (skippedDirs > 0) issues.push(`${skippedDirs} subfolder${skippedDirs === 1 ? '' : 's'} could not be read.`);
-  return { engine, folder, executable, models, ready: Boolean(executable && models.length), truncated: entryCapped || depthCapped > 0 || skippedDirs > 0, issues };
+    .map((f) => ({ label: modelLabel(f), path: f }));
+  return finalizeDiscovery({ folder, engine, platform, files, models, maxEntries, maxDepth, entryCapped, depthCapped, skippedDirs });
 }
 
 async function discoverLocalSpeechAsync(folder, engine = 'local', opts = {}) {
-  const platform = opts.platform || process.platform;
-  const maxEntries = Number.isInteger(opts.maxEntries) && opts.maxEntries > 0 ? opts.maxEntries : DEFAULT_DISCOVER_MAX_ENTRIES;
-  const maxDepth = Number.isInteger(opts.maxDepth) && opts.maxDepth >= 0 ? opts.maxDepth : DEFAULT_DISCOVER_MAX_DEPTH;
-  const empty = (f, msg) => ({ engine, folder: f, executable: undefined, models: [], ready: false, truncated: false, issues: [msg] });
-  if (!isLocalEngine(engine)) return empty('', 'Only local Whisper and local Parakeet are supported.');
-  if (!folder || typeof folder !== 'string' || isUncPath(folder) || !path.isAbsolute(folder)) return empty(String(folder || ''), 'Choose an existing absolute local folder.');
+  const { platform, maxEntries, maxDepth, empty, bad } = discoverOptions(folder, engine, opts);
+  if (bad) return bad;
   const stat = await fs.promises.stat(folder).catch(() => undefined);
   if (!stat || !stat.isDirectory()) return empty(folder, `Folder does not exist: ${folder}`);
 
-  const files = [], queue = [{ dir: folder, depth: 0 }], issues = [];
+  const files = [], queue = [{ dir: folder, depth: 0 }];
   let entries = 0, entryCapped = false, depthCapped = 0, skippedDirs = 0;
   for (let qi = 0; qi < queue.length && !entryCapped; qi++) {
     const { dir, depth } = queue[qi];
@@ -130,20 +144,12 @@ async function discoverLocalSpeechAsync(folder, engine = 'local', opts = {}) {
       }
     }
   }
-  const targetName = expectedBinaryName(engine, platform);
-  const executable = files.filter((f) => binaryMatches(f, targetName, platform)).sort((a, b) => a.length - b.length || a.localeCompare(b))[0];
   const candidateModels = files.filter((f) => /^ggml-.+\.bin$/i.test(path.basename(f)));
   const checked = await Promise.all(candidateModels.map(async (f) => {
     const h = await readModelHeaderAsync(f);
     return (engine === 'parakeet' ? isParakeetHeaderBuf(h) : isWhisperHeaderBuf(h)) ? { label: modelLabel(f), path: f } : null;
   }));
-  const models = checked.filter(Boolean).sort((a, b) => a.label.localeCompare(b.label) || a.path.localeCompare(b.path));
-  if (!executable) issues.push(`Missing ${targetName} in ${folder}.`);
-  if (!models.length) issues.push(`No compatible ${LOCAL_ENGINES[engine].label} GGML model (ggml-*.bin) found in ${folder}.`);
-  if (entryCapped) issues.push(`Folder scan stopped after ${maxEntries} entries; pick a narrower subfolder if files were missed.`);
-  if (depthCapped > 0) issues.push(`${depthCapped} nested subfolder${depthCapped === 1 ? '' : 's'} skipped past depth ${maxDepth}; pick a narrower subfolder if files were missed.`);
-  if (skippedDirs > 0) issues.push(`${skippedDirs} subfolder${skippedDirs === 1 ? '' : 's'} could not be read.`);
-  return { engine, folder, executable, models, ready: Boolean(executable && models.length), truncated: entryCapped || depthCapped > 0 || skippedDirs > 0, issues };
+  return finalizeDiscovery({ folder, engine, platform, files, models: checked.filter(Boolean), maxEntries, maxDepth, entryCapped, depthCapped, skippedDirs });
 }
 
 function verifyLocalSpeechSetup(options, { platform = process.platform } = {}) {
@@ -321,7 +327,7 @@ async function runParakeetFileCommand({ vscode, options, transcribe = transcribe
 }
 
 module.exports = {
-  LOCAL_ENGINES, AUDIO_EXTENSIONS, GGML_MAGIC, hasWhisperHeader, hasParakeetHeader, verifyModelFile,
+  LOCAL_ENGINES, AUDIO_EXTENSIONS, GGML_MAGIC, hasWhisperHeader, hasParakeetHeader, detectModelProviderAsync, verifyModelFile,
   discoverLocalSpeech, discoverLocalSpeechAsync, verifyLocalSpeechSetup, runLocalSpeechWizard, validateParakeetOptions,
   buildParakeetFileArgs, transcribeParakeetFiles, runParakeetFileCommand,
 };
