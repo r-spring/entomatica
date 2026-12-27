@@ -474,8 +474,9 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
     send_board(db, feed, &mut sent_board, &mut history_cache, usage_stamp, true)?;
     let mut cursor = match if backlog > 0 { db.latest(backlog) } else { Ok(Vec::new()) } {
         Ok(r) if !r.is_empty() => { let last = r[r.len() - 1].id; feed.send_keyed("events", "events", &r, None)?; last }
-        Ok(_) => db.last_event().unwrap_or(0),
-        Err(e) => { feed.error(format!("Cannot read the board's events: {e:#}"))?; db.last_event().unwrap_or(0) }
+        // From the start, everything that ever happened would be told as new.
+        Ok(_) => db.last_event().map_err(|e| io::Error::other(format!("{e:#}")))?,
+        Err(e) => { feed.error(format!("Cannot read the board's events: {e:#}"))?; db.last_event().map_err(|e| io::Error::other(format!("{e:#}")))? }
     };
     let prefs_val = |db: &Board| db.prefs("ui.").map(|m| Value::Object(m.into_iter().map(|(k, v)| (k, Value::String(v))).collect()));
     let push_uniq = |dst: &mut Vec<u32>, ids: Vec<u32>| { dst.clear(); for id in ids { if !dst.contains(&id) && dst.len() < MOST_WATCHED { dst.push(id); } } };

@@ -589,7 +589,9 @@ impl TranscriptCursor {
                     if let Some(only) = self.state.only_child_mut() { set_state(only, SubagentState::Interrupted, ts); }
                 }
                 Some("token_count") => if let Some(info) = p.get("info") {
-                    if let Some(toks) = info.pointer("/last_token_usage/input_tokens").and_then(Value::as_u64) {
+                    // Right after it compacts there is no input yet, only the total.
+                    let of = |k: &str| info.pointer(k).and_then(Value::as_u64).filter(|&n| n > 0);
+                    if let Some(toks) = of("/last_token_usage/input_tokens").or_else(|| of("/last_token_usage/total_tokens")) {
                         self.state.set_context(toks, json_u64(info, "model_context_window").filter(|&l| l > 0), ts);
                     }
                 },

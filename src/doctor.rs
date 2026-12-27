@@ -28,7 +28,7 @@ fn machine(at: &Path, checks: &mut Vec<Value>) {
                 None => item("git", "Git", "warn", format!("Found at {}, and it did not answer --version", shown(&found))),
             });
             if cfg!(windows) {
-                let long = proc::git_opt(at, &["config", "--get", "core.longpaths"]).is_some_and(|s| s.eq_ignore_ascii_case("true"));
+                let long = proc::git_opt(at, &["config", "--type=bool", "--get", "core.longpaths"]).is_some_and(|s| s.eq_ignore_ascii_case("true"));
                 checks.push(if long {
                     item("long-paths", "Long paths in Git", "ok", "core.longpaths is on")
                 } else {

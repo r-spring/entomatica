@@ -619,7 +619,7 @@ fn real_dirs(root: &Path, parts: &[&str], create: bool) -> Result<PathBuf> {
 fn split_name(name: &str) -> Result<(Option<&'static str>, String)> {
     let norm = name.replace('\\', "/");
     ensure!(!norm.starts_with('/') && !Path::new(name).is_absolute() && !norm.contains(':'), "Plan path {name} must be relative to the main checkout, not absolute.");
-    fn strip<'a>(s: &'a str, p: &str) -> Option<&'a str> { (s.len() >= p.len() && s.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())).then_some(&s[p.len()..]) }
+    fn strip<'a>(s: &'a str, p: &str) -> Option<&'a str> { (s.len() >= p.len() && s.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())).then(|| &s[p.len()..]) }
     let mut rest = norm.as_str();
     if let Some(after) = strip(rest, ".entomatica/") { rest = strip(after, "plans/").with_context(|| format!("Plan path {name} must be under .entomatica/plans/."))?; }
     ensure!(safe_rel(rest), "Plan path {name} is not a safe relative path.");
@@ -906,11 +906,13 @@ pub struct Preview {
 }
 #[derive(Serialize)]
 struct Pin<'a> {
+    /// Which plan it is: two can have the same bytes. Approvals of version 1 did not say.
+    #[serde(skip_serializing_if = "Option::is_none")] plan: Option<&'a str>,
     plan_hash: &'a str, values: &'a Values, checks: &'a Checks, inputs: &'a BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")] setup: Option<&'a Setup>,
 }
-fn digest(hash: HashFn, plan_hash: &str, values: &Values, checks: &Checks, inputs: &BTreeMap<String, String>, setup: Option<&Setup>) -> String {
-    hash(&serde_json::to_vec(&Pin { plan_hash, values, checks, inputs, setup }).expect("plain data serializes"))
+fn digest(hash: HashFn, plan: Option<&str>, plan_hash: &str, values: &Values, checks: &Checks, inputs: &BTreeMap<String, String>, setup: Option<&Setup>) -> String {
+    hash(&serde_json::to_vec(&Pin { plan, plan_hash, values, checks, inputs, setup }).expect("plain data serializes"))
 }
 fn pinned(plan: &Plan, catalogue: &Checks) -> Result<Checks, Vec<String>> {
     let (mut out, mut errs) = (Checks::new(), Vec::new());
@@ -945,7 +947,7 @@ pub fn preview_with(project: &Path, name: &str, setup: &Setup, catalogue: &Check
         }
     }).collect();
     let hashes: BTreeMap<String, String> = inputs.iter().filter_map(|i| i.hash.clone().map(|h| (i.rel.clone(), h))).collect();
-    let digest = digest(hash, &plan_hash, &values, &checks, &hashes, setup_choices.as_ref());
+    let digest = digest(hash, Some(&rel), &plan_hash, &values, &checks, &hashes, setup_choices.as_ref());
     let existing = plans_dir(project).join("snapshots").join(snapshot_name(&digest));
     if existing.is_dir() {
         let verified = {
@@ -1042,7 +1044,7 @@ pub fn approve(project: &Path, preview: &Preview, hash: HashFn) -> Result<PathBu
             let actual = copy_and_hash_bounded(&src, &target, MAX_INPUT_BYTES, "Input file", hash)?;
             ensure!(actual == *want, "Input file {rel} changed after the preview; preview it again before approving.");
         }
-        let approval = Approval { version: 1, plan: preview.rel.clone(), plan_hash: preview.plan_hash.clone(), digest: preview.digest.clone(), values: preview.values.clone(), checks: preview.checks.clone(), inputs, setup: preview.setup.clone() };
+        let approval = Approval { version: 2, plan: preview.rel.clone(), plan_hash: preview.plan_hash.clone(), digest: preview.digest.clone(), values: preview.values.clone(), checks: preview.checks.clone(), inputs, setup: preview.setup.clone() };
         write_new(&stage.join("approval.json"), &serde_json::to_vec_pretty(&approval).expect("plain data serializes"))
     })();
     if let Err(err) = build { let _ = fs::remove_dir_all(&stage); return Err(err); }
@@ -1076,7 +1078,7 @@ fn read_snapshot_approval(project: &Path, dir: &Path) -> Result<(PathBuf, Approv
 
 fn verify_snapshot_inner(project: &Path, dir: &Path, hash: HashFn, live_hashes: Option<&HashMap<&str, Option<&str>>>) -> Result<(Approval, Vec<InputCheck>)> {
     let (real, approval) = read_snapshot_approval(project, dir)?;
-    ensure!(approval.version == 1, "approval.json has an unknown version.");
+    ensure!(matches!(approval.version, 1 | 2), "approval.json has an unknown version.");
     ensure!(real.file_name().and_then(|n| n.to_str()) == Some(snapshot_name(&approval.digest)), "Snapshot {} does not match the digest it records.", dir.display());
     let mut out = Vec::with_capacity(approval.inputs.len());
     for (rel, want) in &approval.inputs {
@@ -1117,7 +1119,7 @@ pub fn run_plan(project: &Path, snapshot: &Path, catalogue: &Checks, hash: HashF
     for (name, pinned) in &approval.checks { ensure!(catalogue.get(name) == Some(pinned), "Check {name} changed after approval; preview and approve it again."); }
     let want = plan.input_files();
     ensure!(want.len() == approval.inputs.len() && want.iter().all(|f| approval.inputs.contains_key(*f)), "The approval does not cover the plan's input files; preview and approve it again.");
-    ensure!(digest(hash, &plan_hash, &approval.values, &approval.checks, &approval.inputs, approval.setup.as_ref()) == approval.digest, "approval.json does not match its own digest; approve the plan again.");
+    ensure!(digest(hash, (approval.version > 1).then_some(approval.plan.as_str()), &plan_hash, &approval.values, &approval.checks, &approval.inputs, approval.setup.as_ref()) == approval.digest, "approval.json does not match its own digest; approve the plan again.");
     let real = fs::canonicalize(snapshot)?;
     let copies = (plan.v == 2).then(|| real.join("inputs"));
     let (_, _, specs, order, waves, capacities) = prepare_run(&rel, &mut plan, &approval.values, approval.setup.as_ref(), |_| Ok(approval.checks.clone()), copies.as_deref())?;

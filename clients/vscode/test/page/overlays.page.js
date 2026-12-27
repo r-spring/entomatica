@@ -35,3 +35,36 @@ for (const width of [1200, 360]) {
     await page.waitForFunction(() => Math.abs(document.querySelector('#board').getBoundingClientRect().top - document.querySelector('.ea-bar').getBoundingClientRect().bottom) <= 1);
   }, { width });
 }
+
+pageTest('a button keeps the focus when the board is drawn again, though it has no key', 'command=0.28.0&view=editor&layout=lanes', async (page) => {
+  const after = await page.evaluate(() => {
+    const place = document.createElement('div'); boardRoot.append(place);
+    const draw = () => place.replaceChildren(...['One', 'Next page', 'Next page'].map((text) => Object.assign(document.createElement('button'), { textContent: text })));
+    draw(); place.children[2].focus(); keepFocus(draw);
+    return [...place.children].indexOf(document.activeElement);
+  });
+  assert.equal(after, 2);
+});
+
+pageTest('a card is drawn again when what it shows beside its task changes', 'command=0.28.0&view=editor&layout=lanes', async (page) => {
+  const changed = await page.evaluate(() => {
+    const t = state.tasks[0], differs = (sig, change) => { const was = sig(t); change(); return sig(t) !== was; };
+    state.occupied = state.limit;
+    return {
+      panel: differs(openCardSig, () => { state.codexPanel = 'changed'; }), terminal: differs(openCardSig, () => { state.cardTerminal = { enabled: false }; }),
+      slots: differs(summarySig, () => { state.limit -= 1; }), closing: differs(summarySig, () => { renderClosingSet.add(t.id); }),
+    };
+  });
+  assert.deepEqual(changed, { panel: true, terminal: true, slots: true, closing: true });
+});
+
+pageTest('the list of more targets stays open while the board is drawn again', 'command=0.28.0&view=editor&layout=lanes', async (page) => {
+  const stays = await page.evaluate(() => {
+    document.querySelector('.cb-btn').click();
+    const target = document.querySelector('.cb-select');
+    target.value = [...target.options].map((o) => o.value).filter(Boolean)[0]; target.dispatchEvent(new Event('change'));
+    const add = document.querySelector('.cb-add-select'), was = add.options[1]; target.dispatchEvent(new Event('change'));
+    return !!was && add.options[1] === was;
+  });
+  assert.equal(stays, true);
+});

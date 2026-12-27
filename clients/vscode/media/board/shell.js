@@ -145,7 +145,8 @@ const groupsFor = (m, f) => (f === "all" ? m.groups : [m.byKey[f]].filter(Boolea
 function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   const id = t.id, cf = typeof conflictOf === "function" ? conflictOf(t) : null, pf = state.pendingFinishes?.[id];
   return [
-    taskRawSig(t), `${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${state.occupied < state.limit ? 1 : 0}${state.trusted ? 1 : 0}`, state.command || "",
+    taskRawSig(t), `${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${state.occupied < state.limit ? 1 : `f${state.limit}`}${state.trusted ? 1 : 0}`, state.command || "",
+    renderClosingSet.has(id) && "closing", detailRevs.has(id) && `dt${detailRevs.get(id)}`,
     state.cardClick === "card" && "click", `p${partsSig()}`, (t.model || t.effort || t.permission) && `m${modelsRev}`, quietSince(t) && "quiet", tree && `tr${treeSig(tree)}`,
     t.state === "queued" && !t.ready && `w${waitsFor(t).join(",")}`, t.schedule && `sch${scheduleDue(t) ? 1 : 0}${commandTime(t.schedule.at)}|${scheduleHeldWhy(t)}`,
     (t.openedBy || t.delegatedUnder) && `dg${renderTasksById.has(t.openedBy) ? 1 : 0}${renderTasksById.has(t.delegatedUnder) ? 1 : 0}`,
@@ -164,7 +165,7 @@ function openCardSig(t, { brief = false, nohead = false, pagerSig = "" } = {}) {
   const id = t.id, tree = taskTreeInfo(t), agent = BoardAgents.sig(id);
   if (agent) return agent;
   const actEv = partValue("open.activity") === "hidden" ? "" : (t._evSig || "");
-  return `${summarySig(t)}|ev${actEv}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|r${state.readsItself ? 1 : 0}|g${rawHash(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}`;
+  return `${summarySig(t)}|ev${actEv}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|r${state.readsItself ? 1 : 0}|g${rawHash(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}|pn${state.codexPanel || ""}:${state.grokPanel || ""}|ct${rawHash(state.cardTerminal || null)}`;
 }
 
 function reconcileChildren(c, nodes, after = null, end = null) {
@@ -202,13 +203,21 @@ function keepScroll(fn) {
   scrollDirty = false; fn(); if (!scrollDirty || !kept.length) return;
   for (const [orig, key, top] of kept) { const n = orig.isConnected ? orig : boardRoot.querySelector(`[data-scroll="${cssEsc(key)}"]`); if (n && !n.hidden && !n.closest?.("[hidden]") && n.scrollTop !== top) n.scrollTop = n._scrollTop = top; }
 }
+// A control with no key of its own is found again by what it is called, in the same card or place.
+const focusAlike = (n) => {
+  const home = (e) => { const c = e.closest("[data-task], [data-id]"); return c ? c.dataset.task || c.dataset.id : ""; }, name = (e) => e.getAttribute("aria-label") || e.textContent.trim().slice(0, 80);
+  const own = [n.tagName, name(n), home(n)], all = () => (own[1] ? [...boardRoot.querySelectorAll(n.tagName)].filter((e) => !e.dataset.focusKey && name(e) === own[1] && home(e) === own[2] && !e.closest("[hidden]")) : []);
+  const at = all().indexOf(n);
+  return () => (at < 0 ? null : all()[at] || null);
+};
 function keepFocus(fn) {
   const active = document.activeElement;
   if (!active || active === document.body || !document.hasFocus()) { fn(); return; }
   const key = active.dataset?.focusKey, sel = typeof active.selectionStart === "number" ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+  const alike = !key && /^(BUTTON|SUMMARY|SELECT)$/.test(active.tagName) && boardRoot.contains(active) ? focusAlike(active) : null;
   fn();
   if (document.activeElement === active) return;
-  const target = active.isConnected ? active : key && firstShown(`[data-focus-key="${cssEsc(key)}"]`);
+  const target = active.isConnected ? active : key ? firstShown(`[data-focus-key="${cssEsc(key)}"]`) : alike?.();
   if (!target) return;
   target.focus({ preventScroll: true });
   if (sel && typeof target.selectionStart === "number") { try { target.setSelectionRange(...sel); } catch {} }

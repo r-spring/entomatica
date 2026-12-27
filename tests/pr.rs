@@ -519,3 +519,23 @@ fn preview_rejects_flag_base_and_max_chars_errors_on_typos() {
     let err = pr::run_issues(place.path(), &["show".into(), "1".into(), "--max-chars".into(), "0".into()]).unwrap_err();
     assert!(err.to_string().contains("--max-chars"), "{err}");
 }
+
+// gh and glab choose a repository by themselves where there are several remotes. One that was named
+// is the one that is asked.
+#[test]
+fn the_remote_that_was_named_is_the_one_asked() {
+    let place = Place::new();
+    let (gh, glab) = (place.program("gh"), place.program("glab"));
+    place.answer("gh.pr-list", "[]");
+    place.answer("glab.mr-list", "[]");
+    let of = |url: &str, remote: &str| {
+        let repo = pr::parse_remote_url(url, None, remote).unwrap();
+        Client::new(place.path(), repo, Tools { gh: Some(gh.clone()), glab: Some(glab.clone()), ..Tools::default() }).list(&ListOptions::default()).unwrap();
+    };
+    of("https://github.com/example/widgets.git", "origin");
+    of("https://github.com/upstream/widgets.git", "upstream");
+    of("https://gitlab.com/group/tool.git", "upstream");
+    assert!(!args_of(&place.log("gh")[0]).iter().any(|a| a.starts_with("--repo")));
+    assert!(args_of(&place.log("gh")[1]).contains(&"--repo=github.com/upstream/widgets".to_owned()));
+    assert!(args_of(&place.log("glab")[0]).contains(&"--repo=https://gitlab.com/group/tool".to_owned()));
+}
