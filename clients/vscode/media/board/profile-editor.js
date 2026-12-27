@@ -320,17 +320,11 @@
     strictBox.onchange = () => { pendingDiscardKey = ''; draft = setStrictMode(draft, strictBox.checked); syncAllChipCols(false); syncActionButtons(); };
 
     function startRpc(action, type, msg, payload, meta = {}) {
-      if (rpc) {
-        rpc.reset();
-        const requestId = rpc.start(action, type, payload);
-        pendingReq = { action, requestId, ...meta }; busy = true; statusEl.textContent = msg;
-        if (action === 'load') renderAll(false); else syncActionButtons();
-        return;
-      }
-      const requestId = makeRequestId();
+      let requestId;
+      if (rpc) { rpc.reset(); requestId = rpc.start(action, type, payload); }
+      else { requestId = makeRequestId(); send(type, { requestId, ...payload }); }
       pendingReq = { action, requestId, ...meta }; busy = true; statusEl.textContent = msg;
       if (action === 'load') renderAll(false); else syncActionButtons();
-      send(type, { requestId, ...payload });
     }
     function requestSave() {
       if (busy) return;

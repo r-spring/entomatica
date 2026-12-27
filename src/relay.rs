@@ -8,8 +8,6 @@
 //! (only for ids asked by this relay), Goal mode F195 extraction, and late title lookups. Changes:
 //! new Rust under `ENTOMATICA_HOME`, strict request-only allowlist (no approvals or budget
 //! overrides), and shared `RelayHost` + `RelayCore` + `RelayDriver`.
-#[cfg(not(unix))]
-use crate::util::fsx;
 use crate::{home, program, wire, wrap};
 use anyhow::{ensure, Context, Result};
 #[cfg(unix)]
@@ -80,12 +78,11 @@ pub struct GoalState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GoalEvent { Updated(GoalState), Cleared { thread_id: String } }
 
-fn comma_u64(n: u64) -> String {
+pub(crate) fn comma_u64(n: u64) -> String {
     let s = n.to_string();
     s.chars().enumerate().fold(String::with_capacity(s.len() + s.len() / 3), |mut out, (i, ch)| {
         if i > 0 && (s.len() - i) % 3 == 0 { out.push(','); }
-        out.push(ch);
-        out
+        out.push(ch); out
     })
 }
 
@@ -330,58 +327,27 @@ impl RelayCore {
             }
         }
     }
-    pub(crate) fn remove_asked(&mut self, id: &str) {
-        if self.asked.remove(id) {
-            if let Some(i) = self.asked_order.iter().position(|k| k == id) { self.asked_order.remove(i); }
-        }
+    pub(crate) fn remove_asked(&mut self, id: &str) -> bool {
+        let hit = self.asked.remove(id);
+        if hit { if let Some(i) = self.asked_order.iter().position(|k| k == id) { self.asked_order.remove(i); } }
+        hit
     }
     pub(crate) fn take_asked(&mut self, msg: &Value) -> bool {
-        let Some(id) = msg["id"].as_str() else { return false };
-        if self.asked.remove(id) {
-            if let Some(i) = self.asked_order.iter().position(|k| k == id) { self.asked_order.remove(i); }
-            true
-        } else { false }
+        msg["id"].as_str().is_some_and(|id| self.remove_asked(id))
     }
 }
 
 pub(crate) fn unwrap_window_pid(wrapper_hints: &[&str]) -> Option<u32> {
-    if let Ok(raw) = env::var("ENTOMATICA_WINDOW_PID") {
-        if let Ok(pid) = raw.trim().parse::<u32>() {
-            if pid > 0 { return Some(pid); }
-        }
-    }
+    if let Some(pid) = env::var("ENTOMATICA_WINDOW_PID").ok().and_then(|r| r.trim().parse::<u32>().ok()).filter(|&p| p > 0) { return Some(pid); }
     let above = program::above(4);
     let is_shim = |cmd: &str| {
         let low = cmd.to_ascii_lowercase();
-        wrapper_hints.iter().any(|h| contains_ascii_ci(&low, h))
-            || (cfg!(windows) && (low.ends_with("cmd.exe") || low.contains("cmd.exe ") || low.contains("\\cmd.exe")))
+        wrapper_hints.iter().any(|h| contains_ascii_ci(&low, h)) || (cfg!(windows) && (low.ends_with("cmd.exe") || low.contains("cmd.exe ") || low.contains("\\cmd.exe")))
     };
     let mut idx = 0;
-    while idx < above.len().saturating_sub(1) && idx < 3 && is_shim(&above[idx].1) {
-        idx += 1;
-    }
-    if idx == 0 && above.len() > 2 && wrapper_hints.iter().any(|h| contains_ascii_ci(&above[1].1, h)) {
-        idx = 2;
-    }
+    while idx < above.len().saturating_sub(1) && idx < 3 && is_shim(&above[idx].1) { idx += 1; }
+    if idx == 0 && above.len() > 2 && wrapper_hints.iter().any(|h| contains_ascii_ci(&above[1].1, h)) { idx = 2; }
     above.get(idx).map(|(pid, _)| *pid)
-}
-
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() { return false; }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) { diff |= x ^ y; }
-    diff == 0
-}
-
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Some(parent) = path.parent() {
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-    }
-    crate::util::fsx::atomic_write_private(path, bytes)
 }
 
 pub(crate) fn is_other_exe(path: &Path, me: Option<&Path>) -> bool {
@@ -510,7 +476,7 @@ fn handle_owner<D: RelayDriver>(mut stream: Stream, token: &str, driver: Arc<D>,
     let _ = stream.set_recv_timeout(Some(AUTH_READ_TIMEOUT));
     let (authed, leftover) = {
         let mut rdr = BufReader::new(&mut stream);
-        let ok = matches!(read_line_bounded(&mut rdr, 256), LineRead::Line(first) if ct_eq(first.trim_end().as_bytes(), token.as_bytes()));
+        let ok = matches!(read_line_bounded(&mut rdr, 256), LineRead::Line(first) if wire::ct_eq(first.trim_end().as_bytes(), token.as_bytes()));
         (ok, rdr.buffer().to_vec())
     };
     if !authed { return; }
@@ -552,7 +518,7 @@ fn serve_endpoint<D: RelayDriver>(driver: &Arc<D>, to: &ToServer, ext: &ToExtens
         (socket.to_string_lossy().into_owned(), l, socket)
     };
     let bytes = serde_json::to_vec(&RelayAnnouncement { relay: std::process::id(), server: Some(server_pid), window, name, token: token.clone() })?;
-    if let Err(err) = write_private_atomic(&file, &bytes) { #[cfg(unix)] let _ = fs::remove_file(&socket); return Err(err); }
+    if let Err(err) = crate::util::fsx::atomic_write_private(&file, &bytes) { #[cfg(unix)] let _ = fs::remove_file(&socket); return Err(err); }
     let (drv, to, ext, kept) = (Arc::clone(driver), Arc::clone(to), Arc::clone(ext), token.clone());
     thread::spawn(move || {
         let active = Arc::new(AtomicUsize::new(0));

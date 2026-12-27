@@ -255,29 +255,27 @@ pub fn check_timeout_secs(db: &Board) -> Option<u64> { db.pref("ui.check_timeout
 pub(crate) fn parse_checks_json(bytes: &[u8]) -> Result<Vec<CheckPreset>> {
     let text = std::str::from_utf8(bytes).context("Invalid UTF-8 in .entomatica/checks.json")?;
     let val: Value = serde_json::from_str(utext::strip_bom(text)).context("Invalid JSON in .entomatica/checks.json")?;
+    let push = |presets: &mut Vec<CheckPreset>, idx: usize, name: String, item: Value, cmd_keys: [&str; 2], desc_keys: [&str; 2], ctx: String| -> Result<()> {
+        let obj = item.as_object().with_context(|| format!("{ctx} in .entomatica/checks.json must be a JSON object"))?;
+        let pick = |ks: [&str; 2]| ks.into_iter().find_map(|k| obj.get(k).and_then(Value::as_str)).unwrap_or("").to_owned();
+        let (command, description) = (pick(cmd_keys), pick(desc_keys));
+        ensure!(!name.trim().is_empty(), "Check preset #{} has an empty name", idx + 1);
+        ensure!(!command.trim().is_empty(), "Check preset '{}' has an empty command", name.trim());
+        presets.push(CheckPreset { name, command, description });
+        Ok(())
+    };
     let mut presets = Vec::new();
     match val {
-        Value::Array(items) => {
-            for (idx, item) in items.into_iter().enumerate() {
-                let obj = item.as_object().with_context(|| format!("Check preset #{} in .entomatica/checks.json must be a JSON object", idx + 1))?;
-                let name = obj.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
-                let command = obj.get("command").or_else(|| obj.get("run")).and_then(Value::as_str).unwrap_or("").to_owned();
-                let description = obj.get("description").or_else(|| obj.get("what")).and_then(Value::as_str).unwrap_or("").to_owned();
-                ensure!(!name.trim().is_empty(), "Check preset #{} has an empty name", idx + 1);
-                ensure!(!command.trim().is_empty(), "Check preset '{}' has an empty command", name.trim());
-                presets.push(CheckPreset { name, command, description });
-            }
-        }
+        Value::Array(items) => for (idx, item) in items.into_iter().enumerate() {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+            push(&mut presets, idx, name, item, ["command", "run"], ["description", "what"], format!("Check preset #{}", idx + 1))?;
+        },
         Value::Object(map) => {
             let mut entries: Vec<(String, Value)> = map.into_iter().collect();
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             for (idx, (name, item)) in entries.into_iter().enumerate() {
-                let obj = item.as_object().with_context(|| format!("Check preset '{name}' in .entomatica/checks.json must be a JSON object"))?;
-                let command = obj.get("run").or_else(|| obj.get("command")).and_then(Value::as_str).unwrap_or("").to_owned();
-                let description = obj.get("what").or_else(|| obj.get("description")).and_then(Value::as_str).unwrap_or("").to_owned();
-                ensure!(!name.trim().is_empty(), "Check preset #{} has an empty name", idx + 1);
-                ensure!(!command.trim().is_empty(), "Check preset '{}' has an empty command", name.trim());
-                presets.push(CheckPreset { name, command, description });
+                let ctx = format!("Check preset '{name}'");
+                push(&mut presets, idx, name, item, ["run", "command"], ["what", "description"], ctx)?;
             }
         }
         _ => bail!("Invalid JSON in .entomatica/checks.json: expected a JSON object or array of check presets"),
@@ -287,18 +285,10 @@ pub(crate) fn parse_checks_json(bytes: &[u8]) -> Result<Vec<CheckPreset>> {
 
 pub fn load_catalogue(project: &Path) -> Result<Vec<CheckPreset>> {
     let dir = project.join(".entomatica");
-    let dm = match fs::symlink_metadata(&dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("Could not inspect {}", plain(&dir).display())),
-    };
+    let dm = match fs::symlink_metadata(&dir) { Ok(m) => m, Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()), Err(e) => return Err(e).with_context(|| format!("Could not inspect {}", plain(&dir).display())) };
     ensure!(!upath::is_symlink_or_reparse(&dir) && dm.file_type().is_dir(), "{} must be a regular directory (not a symlink)", plain(&dir).display());
     let path = dir.join("checks.json");
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("Could not inspect {}", plain(&path).display())),
-    };
+    let meta = match fs::symlink_metadata(&path) { Ok(m) => m, Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()), Err(e) => return Err(e).with_context(|| format!("Could not inspect {}", plain(&path).display())) };
     ensure!(!upath::is_symlink_or_reparse(&path) && meta.file_type().is_file(), ".entomatica/checks.json must be a regular file (not a symlink)");
     ensure!(path.canonicalize()?.parent() == Some(dir.canonicalize()?.as_path()), ".entomatica/checks.json must stay inside .entomatica");
     ensure!(meta.len() <= MAX_CATALOGUE_BYTES, ".entomatica/checks.json exceeds 64 KiB limit ({} bytes)", meta.len());
@@ -443,19 +433,11 @@ pub(crate) fn parse_diff_raw_numstat_z(stdout: &[u8]) -> Vec<(String, String, Op
     while let Some(entry) = parts.next() {
         if entry.is_empty() { continue; }
         if entry.starts_with(':') {
-            let status = entry.rsplit(' ').next().unwrap_or("M");
-            if let Some(path) = parts.next() {
-                state_of.insert(path, status);
-            }
+            if let Some(path) = parts.next() { state_of.insert(path, entry.rsplit(' ').next().unwrap_or("M")); }
         } else {
             let mut f = entry.splitn(3, '\t');
             if let (Some(a), Some(r), Some(p)) = (f.next(), f.next(), f.next()) {
-                out.push((
-                    state_of.get(p).copied().unwrap_or("M").to_owned(),
-                    p.to_owned(),
-                    a.parse::<u64>().ok(),
-                    r.parse::<u64>().ok(),
-                ));
+                out.push((state_of.get(p).copied().unwrap_or("M").to_owned(), p.to_owned(), a.parse::<u64>().ok(), r.parse::<u64>().ok()));
             }
         }
     }
@@ -655,21 +637,13 @@ pub(crate) fn commit_loose(worktree: &Path, how: Bringing, message: impl FnOnce(
     ensure!(marked.is_empty(), "These files in {} still contain conflict markers: {}", shown.display(), marked.join(", "));
     let needs_submodules = changed.iter().any(|(s, p)| s != "??" && s.contains('A') && worktree.join(p).join(".git").symlink_metadata().is_ok());
     let submodules: std::collections::HashSet<String> = if needs_submodules {
-        g.ask(&["config", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"])
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_once(' ').map(|(_, p)| p.to_owned()))
-            .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
+        g.ask(&["config", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"]).unwrap_or_default()
+            .lines().filter_map(|l| l.split_once(' ').map(|(_, p)| p.to_owned())).collect()
+    } else { std::collections::HashSet::new() };
     let nested: Vec<&str> = changed.iter().filter(|(s, p)| nested_project(worktree, s, p, &submodules)).map(|(_, p)| p.trim_end_matches('/')).collect();
     ensure!(nested.is_empty(), "These new folders in {} are Git projects of their own, and Git would commit only a pointer to each and none of its files: {}. Move them out, add them to .gitignore, or delete the .git inside to commit their files", shown.display(), nested.join(", "));
     if how == Bringing::Finish {
-        let secrets: Vec<&str> = changed.iter()
-            .filter(|(s, p)| (s == "??" || s.contains(['A', 'R', 'C'])) && secret_like(p))
-            .map(|(_, p)| p.as_str())
-            .collect();
+        let secrets: Vec<&str> = changed.iter().filter(|(s, p)| (s == "??" || s.contains(['A', 'R', 'C'])) && secret_like(p)).map(|(_, p)| p.as_str()).collect();
         ensure!(secrets.is_empty(), "These new files in {} look like they hold secrets, and are not committed for you: {}. Remove them, add them to .gitignore, or commit them yourself", shown.display(), secrets.join(", "));
     }
     let kept = KeptIndex::of(&g)?;

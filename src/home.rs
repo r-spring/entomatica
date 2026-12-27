@@ -18,25 +18,15 @@ pub fn dir() -> Result<PathBuf> {
         env::var_os("USERPROFILE").filter(|v| !v.is_empty()),
         env::var_os("HOME").filter(|v| !v.is_empty()),
     );
-    if let Ok(guard) = DIR_CACHE.lock() {
-        if let Some((ref cached_key, ref cached_dir)) = *guard {
-            if *cached_key == key { return Ok(cached_dir.clone()); }
-        }
-    }
+    let mut guard = DIR_CACHE.lock().ok();
+    if let Some((ck, cd)) = guard.as_deref().and_then(Option::as_ref) { if *ck == key { return Ok(cd.clone()); } }
     let dir = match key.0.as_ref() {
-        Some(g) => {
-            let chosen = PathBuf::from(g);
-            ensure!(chosen.is_absolute(), "ENTOMATICA_HOME must be a full path");
-            ensure!(!path::is_unc_path(&chosen), "ENTOMATICA_HOME must be a local path");
-            chosen
-        }
+        Some(g) => { let c = PathBuf::from(g); ensure!(c.is_absolute(), "ENTOMATICA_HOME must be a full path"); ensure!(!path::is_unc_path(&c), "ENTOMATICA_HOME must be a local path"); c }
         None => user()?.join(".entomatica"),
     };
     ensure!(dir.is_absolute(), "ENTOMATICA_HOME must be a full path");
     path::ensure_private_dir(&dir)?;
-    if let Ok(mut guard) = DIR_CACHE.lock() {
-        *guard = Some((key, dir.clone()));
-    }
+    if let Some(slot) = guard.as_deref_mut() { *slot = Some((key, dir.clone())); }
     Ok(dir)
 }
 pub fn user() -> Result<PathBuf> {
@@ -363,8 +353,7 @@ pub fn look_change(change: impl FnOnce(&mut Value) -> Result<()>) -> Result<()> 
 }
 
 pub fn look_set(from: &Path, allow: impl FnOnce(&[&str]) -> Result<()>) -> Result<()> {
-    ensure!(fs::metadata(from).with_context(|| format!("Cannot read {}", from.display()))?.len() <= LOOK_LIMIT, "A look can be at most 512 KiB");
-    let bytes = fs::read(from).with_context(|| format!("Cannot read {}", from.display()))?;
+    let bytes = fsx::read_capped(from, LOOK_LIMIT as usize + 1).with_context(|| format!("Cannot read {}", from.display()))?;
     ensure!(bytes.len() as u64 <= LOOK_LIMIT, "A look can be at most 512 KiB");
     let mut new: Value = serde_json::from_slice(&bytes).context("A look must be a JSON object")?;
     ensure!(new.is_object(), "A look must be a JSON object");

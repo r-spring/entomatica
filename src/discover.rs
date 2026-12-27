@@ -170,32 +170,13 @@ pub fn discover_sessions_with_liveness<F: Fn(u32) -> bool + Sync>(
     repo: &Path, config: &DiscoverConfig, board_sessions: &HashSet<String>, tombstones: &Tombstones, is_alive: F,
 ) -> DiscoverReport {
     let matcher = RepoMatcher::new(repo);
-    let (mut r_claude, mut r_grok, mut r_agy, mut r_proc) = (
-        DiscoverReport::default(),
-        DiscoverReport::default(),
-        DiscoverReport::default(),
-        DiscoverReport::default(),
-    );
+    let (mut r_claude, mut r_grok, mut r_agy, mut r_proc) = (DiscoverReport::default(), DiscoverReport::default(), DiscoverReport::default(), DiscoverReport::default());
     let (b_claude, b_grok, b_agy, b_proc) = std::thread::scope(|s| {
         let h_claude = s.spawn(|| scan_claude(&matcher, config, &is_alive, &mut r_claude));
-        let h_grok = s.spawn(|| {
-            let mut grok_seen = HashSet::new();
-            scan_grok_active_sessions(&matcher, config, &is_alive, &mut grok_seen, &mut r_grok)
-        });
-        let h_agy = s.spawn(|| {
-            let mut agy_seen = HashSet::new();
-            scan_antigravity_stores(&matcher, config, &is_alive, &mut agy_seen, &mut r_agy)
-        });
-        let h_proc = s.spawn(|| {
-            let (mut proc_grok, mut proc_agy) = (HashSet::new(), HashSet::new());
-            scan_proc(&matcher, config, &mut proc_grok, &mut proc_agy, &mut r_proc)
-        });
-        (
-            h_claude.join().unwrap_or_default(),
-            h_grok.join().unwrap_or_default(),
-            h_agy.join().unwrap_or_default(),
-            h_proc.join().unwrap_or_default(),
-        )
+        let h_grok = s.spawn(|| scan_grok_active_sessions(&matcher, config, &is_alive, &mut HashSet::new(), &mut r_grok));
+        let h_agy = s.spawn(|| scan_antigravity_stores(&matcher, config, &is_alive, &mut HashSet::new(), &mut r_agy));
+        let h_proc = s.spawn(|| scan_proc(&matcher, config, &mut HashSet::new(), &mut HashSet::new(), &mut r_proc));
+        (h_claude.join().unwrap_or_default(), h_grok.join().unwrap_or_default(), h_agy.join().unwrap_or_default(), h_proc.join().unwrap_or_default())
     });
 
     let (mut report, mut seen) = (DiscoverReport::default(), HashSet::<(FoundProvider, String)>::new());
@@ -619,34 +600,22 @@ fn open_sqlite_immutable(path: &Path, report: &mut DiscoverReport) -> Option<Imm
                 report.warnings.push(format!("Antigravity SQLite WAL copy skipped: failed to create temp dir for {}", path.display()));
                 return None;
             };
-            let guard = TempDirGuard(dir_path.clone());
-            let copy_db = dir_path.join(path.file_name()?);
+            let (guard, copy_db) = (TempDirGuard(dir_path.clone()), dir_path.join(path.file_name()?));
             if let Err(err) = fs::copy(path, &copy_db).and_then(|_| fs::copy(&wal_path, wal_sidecar_path(&copy_db))) {
                 if attempt == 0 { continue; }
                 report.warnings.push(format!("Antigravity SQLite WAL copy failed for {}: {err}", path.display()));
                 return None;
             }
-            let after_db = fs::metadata(path).ok().map(|m| meta_stamp(&m));
-            let after_wal = fs::metadata(&wal_path).ok().map(|m| meta_stamp(&m));
-            if attempt == 0 && (before_db != after_db || before_wal != after_wal) {
-                continue;
-            }
+            if attempt == 0 && (before_db != fs::metadata(path).ok().map(|m| meta_stamp(&m)) || before_wal != fs::metadata(&wal_path).ok().map(|m| meta_stamp(&m))) { continue; }
             let rw = match Connection::open_with_flags(&copy_db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
                 Ok(c) => c,
-                Err(err) => {
-                    if attempt == 0 { continue; }
-                    report.warnings.push(format!("Antigravity SQLite WAL copy open failed for {}: {err}", path.display()));
-                    return None;
-                }
+                Err(err) if attempt == 0 => { let _ = err; continue; }
+                Err(err) => { report.warnings.push(format!("Antigravity SQLite WAL copy open failed for {}: {err}", path.display())); return None; }
             };
             if rw.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").is_ok() {
                 drop(rw);
-                if let Some(conn) = open_immutable_conn(&copy_db) {
-                    return Some(ImmutableSqlite { conn, _temp_dir: Some(guard) });
-                }
-            } else {
-                return Some(ImmutableSqlite { conn: rw, _temp_dir: Some(guard) });
-            }
+                if let Some(conn) = open_immutable_conn(&copy_db) { return Some(ImmutableSqlite { conn, _temp_dir: Some(guard) }); }
+            } else { return Some(ImmutableSqlite { conn: rw, _temp_dir: Some(guard) }); }
         }
         return None;
     }
@@ -715,27 +684,16 @@ fn load_agy_summaries(db: &Path, report: &mut DiscoverReport) -> Option<(Arc<Vec
 
     let (mut parsed, mut truncated) = (Vec::new(), false);
     for (scanned, (id, title, status_str, not_idle, uris_json)) in rows.flatten().enumerate() {
-        if scanned >= MAX_SCAN_ENTRIES {
-            truncated = true;
-            break;
-        }
+        if scanned >= MAX_SCAN_ENTRIES { truncated = true; break; }
         if !valid_session_id(&id) { continue; }
-        let workspaces: Vec<PathBuf> = serde_json::from_str::<Vec<String>>(&uris_json)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|u| parse_workspace_uri(&u))
-            .collect();
+        let workspaces: Vec<PathBuf> = serde_json::from_str::<Vec<String>>(&uris_json).unwrap_or_default().into_iter().filter_map(|u| parse_workspace_uri(&u)).collect();
         if workspaces.is_empty() { continue; }
         let up = status_str.to_ascii_uppercase();
         let busy = not_idle != 0 || up.contains("RUNNING") || up.contains("BUSY") || up.contains("CANCELING");
-        let title = (!title.trim().is_empty()).then(|| title.trim().to_owned());
-        parsed.push(AgySummaryRow { id, title, busy, workspaces });
+        parsed.push(AgySummaryRow { id, title: (!title.trim().is_empty()).then(|| title.trim().to_owned()), busy, workspaces });
     }
     let rows = Arc::new(parsed);
-    if let Ok(mut g) = cache.lock() {
-        if g.len() >= MAX_SUMMARY_CACHE_ENTRIES { g.clear(); }
-        g.insert(db.to_path_buf(), CachedAgySummaries { stamp, rows: Arc::clone(&rows), truncated });
-    }
+    if let Ok(mut g) = cache.lock() { if g.len() >= MAX_SUMMARY_CACHE_ENTRIES { g.clear(); } g.insert(db.to_path_buf(), CachedAgySummaries { stamp, rows: Arc::clone(&rows), truncated }); }
     Some((rows, truncated))
 }
 

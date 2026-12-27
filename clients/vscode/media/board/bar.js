@@ -31,12 +31,17 @@ const pendingPrMsgs = [];
 let lazyPrBadge = null, lazyPrOpen = 0, lazyPrNew = 0, lazyPrSecs = 60;
 if (typeof BoardPr === "object" && BoardPr.attachTopButton) BoardPr.attachTopButton(eaPrs);
 else { eaPrs.classList.add("pr-top-btn"); lazyPrBadge = el("span", { cls: "pr-badge", hidden: true }); eaPrs.append(lazyPrBadge); }
+function paintPrBadge(btn, badge, open, fresh, secs) {
+  if (!btn || !badge) return;
+  const n = Number.isInteger(open) && open > 0 ? open : 0;
+  badge.hidden = n === 0; badge.textContent = n > 99 ? "99+" : String(n); badge.classList.toggle("has-new", fresh > 0);
+  const live = secs > 0 ? `Live every ${secs}s` : "Manual refresh";
+  btn.title = `Pull requests · ${n ? `${n} open${fresh ? ` (${fresh} new)` : ""}` : "No open pull requests yet"} · ${live}. Click to view live PRs or assign a model to tackle them.`;
+  btn.ariaLabel = n ? `Pull requests (${n} open${fresh ? `, ${fresh} new` : ""})` : "Pull requests";
+}
 function takeLazyPrBadge(m) {
   if (!m || typeof m !== "object") return;
-  if (m.type === "prList" || m.type === "prConfig" || m.type === "prSeen" || m.type === "prStatus") {
-    if (pendingPrMsgs.length >= 24) pendingPrMsgs.shift();
-    pendingPrMsgs.push(m);
-  }
+  if (["prList", "prConfig", "prSeen", "prStatus"].includes(m.type)) { if (pendingPrMsgs.length >= 24) pendingPrMsgs.shift(); pendingPrMsgs.push(m); }
   if (m.type === "prList") {
     if (Number.isInteger(m.openCount) && m.openCount >= 0) lazyPrOpen = m.openCount;
     else if (Array.isArray(m.prs) && (m.state || "open") === "open") lazyPrOpen = m.prs.filter((p) => p && p.state === "OPEN").length;
@@ -44,14 +49,7 @@ function takeLazyPrBadge(m) {
   }
   if (typeof m.refreshSeconds === "number") lazyPrSecs = m.refreshSeconds;
   if (m.type === "prSeen") lazyPrNew = 0;
-  if (lazyPrBadge) {
-    lazyPrBadge.hidden = lazyPrOpen === 0;
-    lazyPrBadge.textContent = lazyPrOpen > 99 ? "99+" : String(lazyPrOpen);
-    lazyPrBadge.classList.toggle("has-new", lazyPrNew > 0);
-    const live = lazyPrSecs > 0 ? `Live every ${lazyPrSecs}s` : "Manual refresh";
-    eaPrs.title = `Pull requests · ${lazyPrOpen ? `${lazyPrOpen} open${lazyPrNew ? ` (${lazyPrNew} new)` : ""}` : "No open pull requests yet"} · ${live}. Click to view live PRs or assign a model to tackle them.`;
-    eaPrs.ariaLabel = lazyPrOpen ? `Pull requests (${lazyPrOpen} open${lazyPrNew ? `, ${lazyPrNew} new` : ""})` : "Pull requests";
-  }
+  paintPrBadge(eaPrs, lazyPrBadge, lazyPrOpen, lazyPrNew, lazyPrSecs);
 }
 function replayPendingPr() {
   if (typeof BoardPr !== "object" || !BoardPr.receive) return;
@@ -131,7 +129,8 @@ function deliveryControls() {
   every.value = String(state.deliver); every.onchange = () => send("deliverEvery", { turns: Number(every.value) });
   const target = choose("Sync destination", DELIVER_TARGETS, "Choose whether worktree auto-sync updates local main only, pushes the task’s branch to the remote only, or merges into local main and pushes to the remote.");
   target.value = state.deliverTarget || "local"; target.onchange = () => send("deliverTarget", { target: target.value });
-  return [el("h3", { textContent: "Auto-commit and sync worktrees" }), el("div", { cls: "form" }, field("Auto-commit and sync worktrees", every), field("Sync destination", target)),
+  return [el("h3", { textContent: "Auto-commit and sync worktrees" }),
+    el("div", { cls: "form" }, field("Auto-commit and sync worktrees", every), field("Sync destination", target)),
     el("p", { cls: "muted", text: "Applies to all open and new worktree tasks. Commits uncommitted files (skipping secrets) every few turns and when a session ends, then merges into local main, pushes the worktree branch to the remote, or both. Tasks and worktrees stay open." })];
 }
 
@@ -141,12 +140,12 @@ const finishPush = () => { const kept = boardPref("finish-push", "push"); return
 const FINISH_CONFLICTS = [["resolve", "Resolve in task’s session, then finish"], ["ask", "Ask before resolving"], ["stop", "Stop Finish on conflict"]];
 const finishConflicts = () => { const kept = boardPref("finish-conflicts", "resolve"); return FINISH_CONFLICTS.some(([v]) => v === kept) ? kept : "resolve"; };
 function finishControls() {
-  const push = choose("Finish in Review and Needs you", FINISH_PUSH, "What Finish does about the remote for a card in Review or Needs you. On any other card it always asks.");
-  push.value = finishPush(); push.onchange = () => { saveBoardPref("finish-push", push.value); render(); };
-  const conflicts = choose("When Finish hits a merge conflict", FINISH_CONFLICTS, "What Finish does when a worktree branch conflicts with main (or origin/main when pushing).");
-  conflicts.value = finishConflicts(); conflicts.onchange = () => { saveBoardPref("finish-conflicts", conflicts.value); render(); };
+  const sel = (l, v, items, tip, onSet) => { const s = choose(l, items, tip); s.value = v; s.onchange = () => onSet(s.value); return field(l, s); };
   const box = el("input", { type: "checkbox", checked: pruneWorktreeOnFinish(), onchange: () => saveBoardPref("prune-worktree-on-finish", box.checked) });
-  return [el("h3", { textContent: "Finish" }), el("div", { className: "form" }, field("Finish in Review and Needs you", push), field("When Finish hits a merge conflict", conflicts)),
+  return [el("h3", { textContent: "Finish" }),
+    el("div", { className: "form" },
+      sel("Finish in Review and Needs you", finishPush(), FINISH_PUSH, "What Finish does about the remote for a card in Review or Needs you. On any other card it always asks.", (v) => { saveBoardPref("finish-push", v); render(); }),
+      sel("When Finish hits a merge conflict", finishConflicts(), FINISH_CONFLICTS, "What Finish does when a worktree branch conflicts with main (or origin/main when pushing).", (v) => { saveBoardPref("finish-conflicts", v); render(); })),
     el("label", { title: "When Finish succeeds, stop leftover helper processes, delete the task’s worktree and branch, and prune stale git worktree entries." }, box, " Delete and prune worktrees when finished"),
     el("p", { className: "muted", textContent: "On by default. After Finish commits, merges, and pushes cleanly, it ends leftover helper processes, deletes the task’s worktree and branch, and runs git worktree prune. Turn off to keep finished worktrees on disk." })];
 }

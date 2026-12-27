@@ -139,11 +139,7 @@ registerLook("lanes", {
   },
   update(model, mode, slots) {
     updateLanesBody(model, mode, slots);
-    const openId = model.open?.id ?? null, cardChanged = openId !== slots.lastOpenId, composeOpened = !!boardUi.compose && !slots.wasComposeOpen;
-    slots.lastOpenId = openId; slots.wasComposeOpen = !!boardUi.compose;
-    memoCard(slots.drawer.body, model.open, {}, null, "closed");
-    showLayer(slots.drawer.el, !!model.open); if (cardChanged) resetScroll(slots.drawer.body);
-    showLayer(slots.composer, boardUi.compose); if (composeOpened) resetScroll(slots.composer.querySelector(".pop-body"));
+    syncLookLayers(slots, model);
   },
   search: () => true, searchOnRequest: true, cardOverlay: () => true, toggleOpen: false,
 });

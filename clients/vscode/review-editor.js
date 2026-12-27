@@ -110,17 +110,7 @@ function indexReviewRows(rows) {
   return { ranges, rowIndex };
 }
 
-function rowOf(rows, note) {
-  let found = -1;
-  walkDiff(rows, (s) => {
-    if (s.sign === '\\') return false;
-    const onOld = note.side === 'old' && s.oldFile === note.file && s.oldLine === note.line;
-    const onNew = note.side === 'new' && s.newFile === note.file && s.newLine === note.line;
-    if ((s.sign === ' ' && (onOld || onNew)) || (s.sign === '-' && onOld) || (s.sign === '+' && onNew)) { found = s.i; return true; }
-    return false;
-  });
-  return found;
-}
+const rowOf = (rows, note) => indexReviewRows(rows).rowIndex.get(`${note.file}\0${note.side}\0${note.line}`) ?? -1;
 
 function createReviewEditor({ vscode, cli, models, tasks, start }) {
   const reviews = new Map(), commentMeta = new WeakMap(), changed = new vscode.EventEmitter();

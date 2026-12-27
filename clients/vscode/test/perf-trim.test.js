@@ -51,3 +51,18 @@ test('extension host keeps non-forcing wake, bounded caches, and avoids sync Ato
   assert.match(ext, /this\.terminalStarts\.delete\(/);
   assert.match(ext, /this\.postThrottle\.clear\(/);
 });
+
+test('manifest scripts have no colliding top-level const/let/class declarations', () => {
+  const manifest = require('../media/board/manifest.js');
+  const seen = new Map();
+  for (const rel of manifest.scripts) {
+    const src = read('media', ...rel.split('/'));
+    for (const line of src.split(/\r?\n/)) {
+      const m = /^(?:const|let|class)\s+([A-Za-z_$][\w$]*)\b/.exec(line);
+      if (!m) continue;
+      const name = m[1];
+      assert.equal(seen.has(name), false, `duplicate top-level ${name} in ${rel} and ${seen.get(name)}`);
+      seen.set(name, rel);
+    }
+  }
+});

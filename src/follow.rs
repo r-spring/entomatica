@@ -55,24 +55,11 @@ struct OutboundState {
 
 /// Non-blocking stdout JSONL writer with bounded ordered queue and latest-wins coalescing for
 /// replaceable snapshot frames so a stalled consumer never blocks the event loop or grows RAM.
-struct Feed {
-    state: Arc<(Mutex<OutboundState>, Condvar)>,
-    buf: Vec<u8>,
-    said: Option<String>,
-}
+struct Feed { state: Arc<(Mutex<OutboundState>, Condvar)>, buf: Vec<u8>, said: Option<String> }
 
 impl Feed {
     fn spawn_stdout() -> Self {
-        let state = Arc::new((
-            Mutex::new(OutboundState {
-                ordered: VecDeque::new(),
-                latest_keys: VecDeque::new(),
-                latest_frames: HashMap::new(),
-                closed: false,
-                broken: false,
-            }),
-            Condvar::new(),
-        ));
+        let state = Arc::new((Mutex::new(OutboundState { ordered: VecDeque::new(), latest_keys: VecDeque::new(), latest_frames: HashMap::new(), closed: false, broken: false }), Condvar::new()));
         let writer_state = Arc::clone(&state);
         thread::spawn(move || {
             let mut out = io::stdout().lock();
@@ -82,10 +69,7 @@ impl Feed {
                     let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         if let Some(f) = q.ordered.pop_front() { break Some(f); }
-                        if let Some(k) = q.latest_keys.pop_front() {
-                            if let Some(f) = q.latest_frames.remove(&k) { break Some(f); }
-                            continue;
-                        }
+                        if let Some(k) = q.latest_keys.pop_front() { if let Some(f) = q.latest_frames.remove(&k) { break Some(f); } continue; }
                         if q.closed { break None; }
                         q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
                     }
@@ -94,10 +78,7 @@ impl Feed {
                 if out.write_all(&frame).is_err() || out.flush().is_err() {
                     let (lock, cvar) = &*writer_state;
                     let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    q.broken = true;
-                    q.ordered.clear();
-                    q.latest_keys.clear();
-                    q.latest_frames.clear();
+                    (q.broken, _, _, _) = (true, q.ordered.clear(), q.latest_keys.clear(), q.latest_frames.clear());
                     cvar.notify_all();
                     break;
                 }
@@ -109,18 +90,12 @@ impl Feed {
     fn enqueue(&mut self, coalesce_key: Option<String>, frame: Vec<u8>) -> io::Result<()> {
         let (lock, cvar) = &*self.state;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if q.broken {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdout closed"));
-        }
+        if q.broken { return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdout closed")); }
         if let Some(key) = coalesce_key {
-            if !q.latest_frames.contains_key(&key) {
-                q.latest_keys.push_back(key.clone());
-            }
+            if !q.latest_frames.contains_key(&key) { q.latest_keys.push_back(key.clone()); }
             q.latest_frames.insert(key, frame);
         } else {
-            if q.ordered.len() >= MAX_OUTBOUND_ORDERED {
-                q.ordered.pop_front();
-            }
+            if q.ordered.len() >= MAX_OUTBOUND_ORDERED { q.ordered.pop_front(); }
             q.ordered.push_back(frame);
         }
         cvar.notify_one();
@@ -249,37 +224,24 @@ struct HistoryCache {
 impl HistoryCache {
     fn runs_sig(db: &Board) -> (i64, i64, i64, i64, i64, i64) {
         let (cnt, max_start, max_end, open_cnt): (i64, i64, i64, i64) = db.conn()
-            .prepare_cached(
-                "SELECT count(*), coalesce(max(started), 0), coalesce(max(ended), 0), coalesce(sum(CASE WHEN ended IS NULL THEN 1 ELSE 0 END), 0) FROM runs",
-            )
-            .and_then(|mut s| s.query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))
-            .unwrap_or((0, 0, 0, 0));
+            .prepare_cached("SELECT count(*), coalesce(max(started), 0), coalesce(max(ended), 0), coalesce(sum(CASE WHEN ended IS NULL THEN 1 ELSE 0 END), 0) FROM runs")
+            .and_then(|mut s| s.query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))).unwrap_or((0, 0, 0, 0));
         let (lost_cnt, lost_len): (i64, i64) = db.conn()
-            .prepare_cached(
-                "SELECT count(*), coalesce(sum(length(value)), 0) FROM facts WHERE key='runs.lost'",
-            )
-            .and_then(|mut s| s.query_row([], |r| Ok((r.get(0)?, r.get(1)?))))
-            .unwrap_or((0, 0));
+            .prepare_cached("SELECT count(*), coalesce(sum(length(value)), 0) FROM facts WHERE key='runs.lost'")
+            .and_then(|mut s| s.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))).unwrap_or((0, 0));
         (cnt, max_start, max_end, open_cnt, lost_cnt, lost_len)
     }
 
     fn fill(&mut self, db: &Board, tasks: &mut [crate::board::Task], usage_stamp: Option<(SystemTime, u64)>, force: bool) -> Result<()> {
         let sig = Self::runs_sig(db);
         if !force && self.sig == Some(sig) && self.usage_stamp == usage_stamp {
-            for t in tasks {
-                t.usage = self.by_task.get(&t.id).cloned();
-            }
+            for t in tasks { t.usage = self.by_task.get(&t.id).cloned(); }
             return Ok(());
         }
         crate::history::fill(db, tasks)?;
         self.by_task.clear();
-        for t in tasks {
-            if let Some(u) = &t.usage {
-                self.by_task.insert(t.id, u.clone());
-            }
-        }
-        self.sig = Some(sig);
-        self.usage_stamp = usage_stamp;
+        for t in tasks { if let Some(u) = &t.usage { self.by_task.insert(t.id, u.clone()); } }
+        (self.sig, self.usage_stamp) = (Some(sig), usage_stamp);
         Ok(())
     }
 }
@@ -530,13 +492,12 @@ fn details(
 }
 
 fn is_active_board(snap: &Snapshot) -> bool {
-    snap.occupied > 0
-        || snap.tasks.iter().any(|t| {
-            matches!(t.state.as_str(), "starting" | "running" | "interrupted")
-                || t.held
-                || t.ticket
-                || t.schedule.is_some()
-        })
+    snap.occupied > 0 || snap.tasks.iter().any(|t| matches!(t.state.as_str(), "starting" | "running" | "interrupted") || t.held || t.ticket || t.schedule.is_some())
+}
+
+fn note_board_change(screens: &mut Screens, attempts: &mut HashMap<u32, u32>, sent_board: &Tracked<(Snapshot, bool)>) {
+    screens.invalidate_endpoints();
+    *attempts = sent_board.sent.iter().flat_map(|(b, _)| b.tasks.iter().map(|t| (t.id, t.attempt))).collect();
 }
 
 fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Feed) -> io::Result<()> {
@@ -616,10 +577,7 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
         if refresh || version != seen || wake_trust_changed {
             (seen, looked) = (version, Instant::now());
             let board_changed = send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, usage_stamp, refresh)?;
-            if board_changed || refresh {
-                screens.invalidate_endpoints();
-                attempts_by_task = sent_board.sent.iter().flat_map(|(b, _)| b.tasks.iter().map(|t| (t.id, t.attempt))).collect();
-            }
+            if board_changed || refresh { note_board_change(&mut screens, &mut attempts_by_task, &sent_board); }
             send_events(db, feed, &mut cursor)?;
             prefs_t.update_res(feed, prefs_val(db), "Cannot read the board's preferences")?;
             let auto_now = crate::horizon::auto_enabled(db);
@@ -642,12 +600,10 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
             if active {
                 reopened = true;
                 if send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, usage_stamp, false)? {
-                    screens.invalidate_endpoints();
-                    attempts_by_task = sent_board.sent.iter().flat_map(|(b, _)| b.tasks.iter().map(|t| (t.id, t.attempt))).collect();
+                    note_board_change(&mut screens, &mut attempts_by_task, &sent_board);
                     seen = db.data_version().ok();
                     send_events(db, feed, &mut cursor)?;
-                    detail_version_changed = true;
-                    sourced = false;
+                    (detail_version_changed, sourced) = (true, false);
                 }
             }
         }
@@ -662,11 +618,8 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
                 if new_usage_stamp != usage_stamp {
                     usage_stamp = new_usage_stamp;
                     if send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, usage_stamp, false)? {
-                        screens.invalidate_endpoints();
-                        attempts_by_task = sent_board.sent.iter().flat_map(|(b, _)| b.tasks.iter().map(|t| (t.id, t.attempt))).collect();
-                        reopened = true;
-                        detail_version_changed = true;
-                        sourced = false;
+                        note_board_change(&mut screens, &mut attempts_by_task, &sent_board);
+                        (reopened, detail_version_changed, sourced) = (true, true, false);
                     }
                 }
                 let accts = home::accounts().unwrap_or_default();
@@ -720,17 +673,11 @@ mod tests {
         let mut db = Board::open(&root).unwrap();
         let id = db.add(Some("Run test"), true, false, &crate::board::Fields::default()).unwrap();
         let s0 = HistoryCache::runs_sig(&db);
-        db.conn().execute(
-            "INSERT INTO runs(task,attempt,provider,dir,started,ended) VALUES (?1,1,'claude','',1000,NULL)",
-            [id],
-        ).unwrap();
+        db.conn().execute("INSERT INTO runs(task,attempt,provider,dir,started,ended) VALUES (?1,1,'claude','',1000,NULL)", [id]).unwrap();
         let s1 = HistoryCache::runs_sig(&db);
         assert_ne!(s0, s1, "runs_sig must detect newly started run");
         assert_eq!((s1.0, s1.1, s1.2, s1.3), (1, 1000, 0, 1));
-        db.conn().execute(
-            "UPDATE runs SET ended=1050 WHERE task=?1 AND attempt=1",
-            [id],
-        ).unwrap();
+        db.conn().execute("UPDATE runs SET ended=1050 WHERE task=?1 AND attempt=1", [id]).unwrap();
         let s2 = HistoryCache::runs_sig(&db);
         assert_ne!(s1, s2, "runs_sig must detect newly ended run");
         assert_eq!((s2.0, s2.1, s2.2, s2.3), (1, 1000, 1050, 0));

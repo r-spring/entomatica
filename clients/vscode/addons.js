@@ -1,6 +1,6 @@
 'use strict';
 
-const { guardTrustedCli } = require('./host-util');
+const { guardTrustedCli, launchGuardedTerminal } = require('./host-util');
 
 // The webview selects an action only. Package location, trust and approval
 // come from native editor dialogs. Never turn an add-on message into argv.
@@ -61,11 +61,7 @@ async function manage(client, vscode, cliPath, action, webview) {
     // Launch the command directly as a visible foreground process. The
     // engine verifies the approved digest again and requires terminal consent.
     const args = ['--project', root, 'addons', 'start', ...selection, '--grant', 'task.lifecycle', '--digest', pkg.digest];
-    if ([cli, ...args].some((s) => /\$\{|[\x00-\x1f]/.test(s))) return client.warn('Choose a path without control characters or editor variables.');
-    const terminal = vscode.window.createTerminal({
-      name: 'Entomatica · Add-on', shellPath: cli, shellArgs: args, cwd: root, isTransient: true,
-    });
-    terminal.show();
+    launchGuardedTerminal(vscode, 'Entomatica · Add-on', cli, args, root, client);
     return;
   }
   if (Object.hasOwn(changes, action)) {

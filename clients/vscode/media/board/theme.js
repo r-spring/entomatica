@@ -589,22 +589,24 @@ const BoardTheme = (() => {
     overlay.oncontextmenu = (e) => { e.preventDefault(); cancel(); };
     dialog.style.visibility = "hidden"; document.body.append(overlay); overlay.focus();
   }
-  function showTarget() {
-    styleGrid.replaceChildren();
-    for (const [property, spec] of Object.entries(styles)) {
-      const key = styleKey(target.value, property), id = "theme-" + property;
-      let input, swatch, ctrl;
-      if (spec.pattern) {
-        const pair = colorPairInput({ id, label: spec.title, value: draft.properties[key] ?? "", onInput: () => updateField(key, entry) });
-        input = pair.input; swatch = pair.swatch; ctrl = pair.el;
-      } else {
-        input = el("input", { id, type: "number", placeholder: "Default", value: draft.properties[key] ?? "", min: spec.minimum, max: spec.maximum });
-        input.oninput = () => updateField(key, entry);
-        ctrl = input;
-      }
-      const entry = { input, swatch, spec };
-      styleGrid.append(fieldFor(spec.title, ctrl, id));
+  function makeThemeControl(id, spec, key, value) {
+    let entry;
+    if (spec["x-control"] === "color") {
+      const pair = colorPairInput({ id, label: spec.title, value, onInput: () => updateField(key, entry) });
+      entry = { input: pair.input, swatch: pair.swatch, spec, ctrl: pair.el };
+    } else {
+      const input = spec.enum ? fillSelect(el("select", { id }), [["", "Default"], ...(spec.options || spec.enum.map((v) => [v, v[0].toUpperCase() + v.slice(1)]))])
+        : el("input", spec.type === "integer" ? { id, type: "number", min: spec.minimum, max: spec.maximum, step: 1, placeholder: "Default", value } : { id, type: "text", maxLength: spec.maxLength ?? 9, placeholder: "Default", spellcheck: false, value });
+      input.oninput = () => updateField(key, entry);
+      entry = { input, swatch: undefined, spec, ctrl: input };
     }
+    return entry;
+  }
+  function showTarget() {
+    styleGrid.replaceChildren(...Object.entries(styles).map(([property, spec]) => {
+      const key = styleKey(target.value, property), id = "theme-" + property;
+      return fieldFor(spec.title, makeThemeControl(id, spec, key, draft.properties[key] ?? "").ctrl, id);
+    }));
   }
 
   let draft, library = [], timer;
@@ -654,18 +656,8 @@ const BoardTheme = (() => {
   function buildInputs() {
     const groups = new Map();
     for (const [key, spec] of Object.entries(CONTROLS)) {
-      const id = `board-theme-${key}`;
-      let input, swatch, ctrl, entry;
-      if (spec["x-control"] === "color") {
-        const pair = colorPairInput({ id, label: spec.title, onInput: () => updateField(key, entry) });
-        input = pair.input; swatch = pair.swatch; ctrl = pair.el;
-      } else {
-        input = spec.enum ? fillSelect(el("select", { id }), [["", "Default"], ...(spec.options || spec.enum.map((v) => [v, v[0].toUpperCase() + v.slice(1)]))])
-          : el("input", spec.type === "integer" ? { id, type: "number", min: spec.minimum, max: spec.maximum, step: 1, placeholder: "Default" } : { id, type: "text", maxLength: spec.maxLength ?? 9, placeholder: "Default", spellcheck: false });
-        input.oninput = () => updateField(key, entry);
-        ctrl = input;
-      }
-      entry = { input, swatch, spec }; inputs.set(key, entry);
+      const id = `board-theme-${key}`, { input, swatch, ctrl } = makeThemeControl(id, spec, key, "");
+      inputs.set(key, { input, swatch, spec });
       const g = spec["x-group"];
       if (!groups.has(g)) groups.set(g, el("details", { cls: "theme-group", open: g === G_C }, el("summary", { text: g }), el("div", { cls: "theme-grid" })));
       groups.get(g).lastElementChild.append(fieldFor(spec.title, ctrl, id));

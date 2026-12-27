@@ -181,7 +181,7 @@ Entomatica.register({
       if (v.list.scrollHeight - v.list.clientHeight - v.list.scrollTop > 16) v.follow.pause(); else if (!v.follow.on) v.follow.resume();
     }, { passive: true });
     v.pin = () => { const n = v.list, end = n.scrollHeight - n.clientHeight; if (n.scrollTop < end - 1) n.scrollTop = end; n._scrollTop = n.scrollTop; };
-    const seen = new ResizeObserver(() => { v.draw?.(); if (v.follow.on) v.pin(); }); for (const n of [v.table, v.chart, v.list]) seen.observe(n); ui.signal.addEventListener("abort", () => seen.disconnect());
+    T.watchSize(ui, [v.table, v.chart, v.list], () => { v.draw?.(); if (v.follow.on) v.pin(); });
     T.every(ui, () => { if (!v.draw) return; v.settle(); v.turns(); });
     return v;
   },
@@ -207,7 +207,7 @@ Entomatica.register({
     const list = v.arrange(v.sortedBy !== `${view.scope}|${ui.filter}`); v.sortedBy = `${view.scope}|${ui.filter}`; v.rows(list);
     // Nobody picked one yet: the first row, and it stays that one when the order changes.
     const chosen = tasks.includes(ui.selected) && ui.selected.id === ui.inspected ? ui.selected : byId.get(v.auto) || list[0] || null; v.auto = chosen?.id; v.chosen = chosen; ui.scope(list, chosen);
-    v.note.hidden = !!tasks.length && !T.loading(tasks); setText(v.note, tasks.length ? "Reading the record…" : "No open tasks. Choose “Done tasks too” to see finished work.");
+    v.note.hidden = !!tasks.length && !T.loading(tasks); setText(v.note, tasks.length ? "Reading the record…" : T.emptyMsg);
 
     v.draw = () => {
       const r = v.range(), only = v.legend.only, ink = T.inks(ui.root), port = v.table.getBoundingClientRect(), rows = [], sums = {}, big = { all: 1, best: 1 };
@@ -255,8 +255,8 @@ Entomatica.register({
     v.plot = (c, r, ink) => {
       const f = fit(v.chart); if (!f) return; const { g, w } = f, foot = 15, base = f.h - foot, top = 5, px = (time) => (time - r.a) / r.span * w, y = (n) => base - n / Math.max(1, c.peak) * (base - top);
       g.font = "500 11px system-ui, sans-serif"; g.textBaseline = "middle";
-      const room = r.span > 86400000 ? 100 : 56, step = [6e4, 3e5, 6e5, 9e5, 18e5, 36e5, 72e5, 108e5, 216e5, 432e5, 864e5, 1728e5, 6048e5].find((s) => s / r.span * w >= room) || 6048e5, off = new Date(r.b).getTimezoneOffset() * 60000;
-      for (let x = Math.ceil((r.a - off) / step) * step + off; x < r.b; x += step) { const at = Math.round(px(x)); g.fillStyle = ink.muted; g.globalAlpha = .22; g.fillRect(at, top, 1, base - top); g.globalAlpha = 1; const words = T.at(x, r.span); if (at + g.measureText(words).width / 2 < w && at > 14) { g.textAlign = "center"; g.fillText(words, at, f.h - foot / 2 + 1); } }
+      const room = r.span > 86400000 ? 100 : 56;
+      for (const x of T.axisTicks(r, w, room, 6e4)) { const at = Math.round(px(x)); g.fillStyle = ink.muted; g.globalAlpha = .22; g.fillRect(at, top, 1, base - top); g.globalAlpha = 1; const words = T.at(x, r.span); if (at + g.measureText(words).width / 2 < w && at > 14) { g.textAlign = "center"; g.fillText(words, at, f.h - foot / 2 + 1); } }
       // The most in each dot of width, so a short peak is not lost on a long period.
       const cols = new Uint16Array(Math.ceil(w)); c.steps.forEach(([at, n], i) => { const to = Math.min(cols.length - 1, Math.floor(px(c.steps[i + 1]?.[0] ?? r.b))); for (let x = Math.max(0, Math.floor(px(at))); x <= to; x++) if (cols[x] < n) cols[x] = n; });
       const path = () => { g.beginPath(); g.moveTo(0, y(cols[0])); for (let x = 1; x < cols.length; x++) if (cols[x] !== cols[x - 1]) { g.lineTo(x, y(cols[x - 1])); g.lineTo(x, y(cols[x])); } g.lineTo(w, y(cols[cols.length - 1])); };
@@ -290,8 +290,7 @@ Entomatica.register({
       const picksFirst = only && [...stack.filter((k) => only.has(k)), ...stack.filter((k) => !only.has(k))], { g, dpr } = fit(p.canvas, w, hgt), base = hgt - 4, tall = base - 2, top = profile.options.heights === "session" ? s.best || 1 : best, paleOf = (k) => (only && !only.has(k) ? .14 : 1);
       const hatched = (k, x0, y, wd, ht, solid) => {
         g.globalAlpha = (solid ? 1 : .2) * paleOf(k); g.fillStyle = ink[k]; g.fillRect(x0, y, wd, ht);
-        g.globalAlpha = paleOf(k); g.fillStyle = T.hatch(g, solid ? ink.bg : ink[k], dpr);
-        g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.fillRect(x0 * dpr, y * dpr, wd * dpr, ht * dpr); g.restore(); g.globalAlpha = 1;
+        g.globalAlpha = paleOf(k); T.hatchRect(g, solid ? ink.bg : ink[k], x0, y, wd, ht, dpr); g.globalAlpha = 1;
       };
       for (const i of items) {
         const x0 = i.x - left; if (x0 + i.w < 0) continue; if (x0 > w) break;

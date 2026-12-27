@@ -9,7 +9,7 @@ const cp = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { isFile, isUncPath } = require('./host-util');
+const { isFile, isUncPath, setTimer } = require('./host-util');
 const { speechEnv, trackChild, parakeetProblem, parakeetBaseArgs } = require('./speech.js');
 
 const LOCAL_ENGINES = {
@@ -97,30 +97,31 @@ function discoverOptions(folder, engine, opts) {
   return { platform, maxEntries, maxDepth, empty, bad };
 }
 
+function walkEntries(queueItem, children, files, queue, state, maxEntries, maxDepth) {
+  for (const child of children) {
+    if (++state.entries > maxEntries) { state.entryCapped = true; break; }
+    const full = path.join(queueItem.dir, child.name);
+    if (child.isFile()) files.push(full);
+    else if (child.isDirectory() && !child.name.startsWith('.') && child.name !== 'node_modules') {
+      if (queueItem.depth < maxDepth) queue.push({ dir: full, depth: queueItem.depth + 1 }); else state.depthCapped++;
+    }
+  }
+}
+
 function discoverLocalSpeech(folder, engine = 'local', opts = {}) {
   const { platform, maxEntries, maxDepth, empty, bad } = discoverOptions(folder, engine, opts);
   if (bad) return bad;
   let stat; try { stat = fs.statSync(folder); } catch {}
   if (!stat || !stat.isDirectory()) return empty(folder, `Folder does not exist: ${folder}`);
-
-  const files = [], queue = [{ dir: folder, depth: 0 }];
-  let entries = 0, entryCapped = false, depthCapped = 0, skippedDirs = 0;
-  for (let qi = 0; qi < queue.length && !entryCapped; qi++) {
-    const { dir, depth } = queue[qi];
-    let children; try { children = fs.readdirSync(dir, { withFileTypes: true }); } catch { skippedDirs++; continue; }
-    for (const child of children) {
-      if (++entries > maxEntries) { entryCapped = true; break; }
-      const full = path.join(dir, child.name);
-      if (child.isFile()) files.push(full);
-      else if (child.isDirectory() && !child.name.startsWith('.') && child.name !== 'node_modules') {
-        if (depth < maxDepth) queue.push({ dir: full, depth: depth + 1 }); else depthCapped++;
-      }
-    }
+  const files = [], queue = [{ dir: folder, depth: 0 }], state = { entries: 0, entryCapped: false, depthCapped: 0, skippedDirs: 0 };
+  for (let qi = 0; qi < queue.length && !state.entryCapped; qi++) {
+    let children; try { children = fs.readdirSync(queue[qi].dir, { withFileTypes: true }); } catch { state.skippedDirs++; continue; }
+    walkEntries(queue[qi], children, files, queue, state, maxEntries, maxDepth);
   }
   const models = files
     .filter((f) => /^ggml-.+\.bin$/i.test(path.basename(f)) && (engine === 'parakeet' ? hasParakeetHeader(f) : hasWhisperHeader(f)))
     .map((f) => ({ label: modelLabel(f), path: f }));
-  return finalizeDiscovery({ folder, engine, platform, files, models, maxEntries, maxDepth, entryCapped, depthCapped, skippedDirs });
+  return finalizeDiscovery({ folder, engine, platform, files, models, maxEntries, maxDepth, ...state });
 }
 
 async function discoverLocalSpeechAsync(folder, engine = 'local', opts = {}) {
@@ -128,28 +129,18 @@ async function discoverLocalSpeechAsync(folder, engine = 'local', opts = {}) {
   if (bad) return bad;
   const stat = await fs.promises.stat(folder).catch(() => undefined);
   if (!stat || !stat.isDirectory()) return empty(folder, `Folder does not exist: ${folder}`);
-
-  const files = [], queue = [{ dir: folder, depth: 0 }];
-  let entries = 0, entryCapped = false, depthCapped = 0, skippedDirs = 0;
-  for (let qi = 0; qi < queue.length && !entryCapped; qi++) {
-    const { dir, depth } = queue[qi];
-    const children = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => undefined);
-    if (!children) { skippedDirs++; continue; }
-    for (const child of children) {
-      if (++entries > maxEntries) { entryCapped = true; break; }
-      const full = path.join(dir, child.name);
-      if (child.isFile()) files.push(full);
-      else if (child.isDirectory() && !child.name.startsWith('.') && child.name !== 'node_modules') {
-        if (depth < maxDepth) queue.push({ dir: full, depth: depth + 1 }); else depthCapped++;
-      }
-    }
+  const files = [], queue = [{ dir: folder, depth: 0 }], state = { entries: 0, entryCapped: false, depthCapped: 0, skippedDirs: 0 };
+  for (let qi = 0; qi < queue.length && !state.entryCapped; qi++) {
+    const children = await fs.promises.readdir(queue[qi].dir, { withFileTypes: true }).catch(() => undefined);
+    if (!children) { state.skippedDirs++; continue; }
+    walkEntries(queue[qi], children, files, queue, state, maxEntries, maxDepth);
   }
   const candidateModels = files.filter((f) => /^ggml-.+\.bin$/i.test(path.basename(f)));
   const checked = await Promise.all(candidateModels.map(async (f) => {
     const h = await readModelHeaderAsync(f);
     return (engine === 'parakeet' ? isParakeetHeaderBuf(h) : isWhisperHeaderBuf(h)) ? { label: modelLabel(f), path: f } : null;
   }));
-  return finalizeDiscovery({ folder, engine, platform, files, models: checked.filter(Boolean), maxEntries, maxDepth, entryCapped, depthCapped, skippedDirs });
+  return finalizeDiscovery({ folder, engine, platform, files, models: checked.filter(Boolean), maxEntries, maxDepth, ...state });
 }
 
 function verifyLocalSpeechSetup(options, { platform = process.platform } = {}) {
@@ -229,8 +220,7 @@ function runCommandDirect(file, args, { env, signal, timeoutMs = DEFAULT_FILE_TI
     if (signal?.aborted) return reject(Object.assign(new Error('Cancelled'), { name: 'AbortError' }));
     let timedOut = false, tracked;
     const stop = () => tracked?.terminate();
-    const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
-    timer?.unref?.();
+    const timer = setTimer(() => { timedOut = true; stop(); }, timeoutMs);
     signal?.addEventListener('abort', stop, { once: true });
     const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', stop); };
     try {

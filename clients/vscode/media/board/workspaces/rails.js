@@ -220,7 +220,7 @@ Entomatica.register({
     v.scroll.addEventListener("scroll", () => { v.moved(); v.window(); }, { passive: true });
     v.scroll.addEventListener("wheel", (e) => { if (e.deltaY < 0 && !e.ctrlKey && !e.shiftKey && v.scroll.scrollTop > 0) v.follow.pause(); }, { passive: true });
     v.words = () => { let n = 0; if (v.held) for (let i = v.rows.length - 1; i >= 0 && v.rows[i].t > v.held; i--) if (v.rows[i].id) n++; v.follow.sync(n ? `${n} new · Back to now` : "Back to now"); };
-    const seen = new ResizeObserver(() => { if (v.follow.on) v.pin(); else v.window(); }); seen.observe(v.scroll); ui.signal.addEventListener("abort", () => seen.disconnect());
+    T.watchSize(ui, v.scroll, () => { if (v.follow.on) v.pin(); else v.window(); });
 
     // ---- What each session is at now
     v.now = () => {
@@ -259,7 +259,7 @@ Entomatica.register({
     if (v.follow.on) v.pin(); else v.window();
     v.words();
     const n = v.rows.reduce((c, o) => c + (o.id ? 1 : 0), 0); setText(v.count, n ? `${n.toLocaleString()} row${n === 1 ? "" : "s"}` : "");
-    v.note.hidden = !!n; setText(v.note, !tasks.length ? "No open tasks. Choose “Done tasks too” to see finished work." : T.loading(tasks) ? "Reading the record…" : v.legend.only ? "Nothing of the kinds picked above. Click a picked kind again to let it go." : "Nothing recorded yet.");
+    v.note.hidden = !!n; setText(v.note, !tasks.length ? T.emptyMsg : T.loading(tasks) ? "Reading the record…" : v.legend.only ? "Nothing of the kinds picked above. Click a picked kind again to let it go." : "Nothing recorded yet.");
     setText(v.soloWords, view.railSolo ? "All sessions" : "This session only"); v.solo.title = view.railSolo ? "Show every session again" : t ? `Show only ${t.title}` : "";
     const row = view.railRow && v.rowByKey?.get(view.railRow);
     T.inspect(ui, v.selected, t, { fact: row && row.id === t?.id && row.type !== "turn" && !row.seg?.open ? v.say(row).replace(` · #${t.id} ${t.title}`, "") : "" });

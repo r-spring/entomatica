@@ -893,9 +893,7 @@ pub(crate) fn answer_of(kind: ProviderKind, path: &Path) -> Option<(State, Strin
             if let Some(end) = line.end { state = end; }
             true
         }).ok()?;
-        if determined || from == begins || size > MOST_TAIL {
-            return Some((state, said));
-        }
+        if determined || from == begins || size > MOST_TAIL { return Some((state, said)); }
         size *= 4;
     }
 }

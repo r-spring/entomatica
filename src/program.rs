@@ -226,10 +226,7 @@ fn for_each_process(mut f: impl FnMut(u32, u32, &[u16]) -> bool) {
 #[cfg(windows)]
 pub(crate) fn everyone() -> Vec<(u32, u32)> {
     let mut out = Vec::with_capacity(512);
-    for_each_process(|pid, ppid, _| {
-        out.push((pid, ppid));
-        true
-    });
+    for_each_process(|pid, ppid, _| { out.push((pid, ppid)); true });
     out
 }
 
@@ -237,11 +234,7 @@ pub(crate) fn everyone() -> Vec<(u32, u32)> {
 #[cfg(windows)]
 pub(crate) fn everyone_named() -> Vec<(u32, u32, String)> {
     let mut out = Vec::with_capacity(512);
-    for_each_process(|pid, ppid, exe| {
-        let end = exe.iter().position(|&c| c == 0).unwrap_or(exe.len());
-        out.push((pid, ppid, String::from_utf16_lossy(&exe[..end])));
-        true
-    });
+    for_each_process(|pid, ppid, exe| { out.push((pid, ppid, String::from_utf16_lossy(&exe[..exe.iter().position(|&c| c == 0).unwrap_or(exe.len())]))); true });
     out
 }
 
@@ -262,15 +255,8 @@ pub(crate) fn above(most: usize) -> Vec<(u32, String)> {
     {
         let (me, mut all, mut direct_parent) = (std::process::id(), std::collections::HashMap::new(), None);
         for_each_process(|pid, ppid, exe| {
-            if most == 1 {
-                if pid == me {
-                    direct_parent = Some(ppid);
-                    return false;
-                }
-            } else {
-                let end = exe.iter().position(|&c| c == 0).unwrap_or(exe.len());
-                all.insert(pid, (ppid, String::from_utf16_lossy(&exe[..end])));
-            }
+            if most == 1 { if pid == me { direct_parent = Some(ppid); return false; } }
+            else { all.insert(pid, (ppid, String::from_utf16_lossy(&exe[..exe.iter().position(|&c| c == 0).unwrap_or(exe.len())]))); }
             true
         });
         if most == 1 { return direct_parent.filter(|&p| p > 0).map_or_else(Vec::new, |p| vec![(p, String::new())]); }
@@ -349,31 +335,27 @@ pub(crate) fn end_patiently(child: &mut std::process::Child, patience: std::time
 
 #[cfg(unix)]
 fn family(root: u32) -> Vec<(libc::pid_t, Option<u64>)> {
-    let mut found = Vec::new();
-    #[cfg(target_os = "linux")]
-    if let Ok(entries) = std::fs::read_dir("/proc") {
-        let all: Vec<_> = entries.flatten().filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
-            .filter_map(|pid| stat(pid).map(|(_, ppid, start)| (pid, ppid, start))).collect();
-        let mut stack = vec![root as libc::pid_t];
-        while let Some(parent) = stack.pop() {
-            for &(pid, of, start) in &all {
-                if of == parent && !found.iter().any(|&(k, _)| k == pid) { found.push((pid, Some(start))); stack.push(pid); }
-            }
+    let all: Vec<(libc::pid_t, libc::pid_t, Option<u64>)> = {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_dir("/proc").into_iter().flatten().flatten()
+                .filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
+                .filter_map(|pid| stat(pid).map(|(_, ppid, start)| (pid, ppid, Some(start)))).collect()
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    if let Ok(out) = Command::new("ps").args(["-eo", "pid=,ppid="]).output() {
-        if out.status.success() {
-            let all: Vec<(libc::pid_t, libc::pid_t)> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| {
-                let mut parts = line.split_whitespace();
-                Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
-            }).collect();
-            let mut stack = vec![root as libc::pid_t];
-            while let Some(parent) = stack.pop() {
-                for &(pid, of) in &all {
-                    if of == parent && !found.iter().any(|&(k, _)| k == pid) { found.push((pid, None)); stack.push(pid); }
-                }
-            }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Command::new("ps").args(["-eo", "pid=,ppid="]).output().ok().filter(|o| o.status.success()).map(|out| {
+                String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, None))
+                }).collect()
+            }).unwrap_or_default()
+        }
+    };
+    let (mut found, mut stack) = (Vec::new(), vec![root as libc::pid_t]);
+    while let Some(parent) = stack.pop() {
+        for &(pid, of, start) in &all {
+            if of == parent && !found.iter().any(|&(k, _)| k == pid) { found.push((pid, start)); stack.push(pid); }
         }
     }
     found

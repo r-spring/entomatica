@@ -16,7 +16,7 @@ use crate::handoff;
 use crate::helper::{self, capital, Ask, Call};
 use crate::models;
 use crate::session::{self, plain};
-use crate::util::fsx::{atomic_write, read_capped};
+use crate::util::fsx::{atomic_write, read_capped, read_regular_utf8_capped};
 use crate::util::path::is_symlink_or_reparse;
 use crate::util::proc::run_with_timeout;
 use crate::util::text::strip_bom;
@@ -119,19 +119,9 @@ struct Inventory<'a> {
 }
 
 fn count(text: &str) -> usize { text.chars().count() }
-fn thousands(n: usize) -> String {
-    let d = n.to_string();
-    d.chars().enumerate().fold(String::with_capacity(d.len() + d.len() / 3), |mut out, (at, ch)| {
-        if at > 0 && (d.len() - at) % 3 == 0 { out.push(','); }
-        out.push(ch); out
-    })
-}
+fn thousands(n: usize) -> String { crate::relay::comma_u64(n as u64) }
 fn read_text(file: &Path, what: &str) -> Result<String> {
-    let meta = fs::symlink_metadata(file).with_context(|| format!("Cannot read the {what} {}", file.display()))?;
-    ensure!(!is_symlink_or_reparse(file) && meta.is_file(), "Refusing to read non-regular or symlinked {what} {}", file.display());
-    let bytes = read_capped(file, MAX_INPUT_BYTES + 1).with_context(|| format!("Cannot read the {what} {}", file.display()))?;
-    ensure!(bytes.len() <= MAX_INPUT_BYTES, "The {what} {} exceeds the 2 MiB size limit", file.display());
-    let text = String::from_utf8(bytes).with_context(|| format!("Cannot read the {what} {} as UTF-8", file.display()))?;
+    let text = read_regular_utf8_capped(file, MAX_INPUT_BYTES, what)?;
     Ok(strip_bom(&text).replace("\r\n", "\n"))
 }
 fn in_handoffs(path: &Path) -> bool {
@@ -185,13 +175,9 @@ fn inventory(repo: &Path) -> String {
         .filter(|r| r.success()).map(|r| String::from_utf8_lossy(&r.stdout).into_owned());
     let files: Option<Vec<&str>> = raw.as_deref().map(|s| s.split('\0').filter(|f| !f.is_empty()).collect());
     let pkg_path = repo.join("package.json");
-    let package = (!is_symlink_or_reparse(&pkg_path))
-        .then(|| fs::symlink_metadata(&pkg_path).ok().filter(|m| m.is_file()))
-        .flatten()
-        .and_then(|_| read_capped(&pkg_path, MAX_PKG_BYTES + 1).ok())
-        .filter(|b| b.len() <= MAX_PKG_BYTES)
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| match v { Value::Object(m) => Some(m), _ => None });
+    let package = (!is_symlink_or_reparse(&pkg_path) && fs::symlink_metadata(&pkg_path).is_ok_and(|m| m.is_file()))
+        .then(|| read_capped(&pkg_path, MAX_PKG_BYTES + 1).ok()).flatten().filter(|b| b.len() <= MAX_PKG_BYTES)
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| match v { Value::Object(m) => Some(m), _ => None });
     let (tracked_files, file_types, root_entries, repository_inventory) = match &files {
         Some(list) => {
             let (mut order, mut idx): (Vec<(&str, usize)>, HashMap<&str, usize>) = (Vec::new(), HashMap::new());

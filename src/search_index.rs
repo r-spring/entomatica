@@ -99,6 +99,19 @@ pub fn ensure_schema(conn: &Connection) -> Result<Backend> {
     ensure_schema_with_backend(conn, if fts5_available(conn) { Backend::Fts5 } else { Backend::InvertedBm25 })
 }
 
+fn backfill_lookup(conn: &Connection, json_col: &str, table: &str, val_col: &str) -> Result<()> {
+    let needed: bool = conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM done_index WHERE {json_col} <> '[]' AND {json_col} <> '' AND NOT EXISTS (SELECT 1 FROM {table} WHERE task_id = done_index.task_id))"),
+        [], |r| r.get(0),
+    ).unwrap_or(false);
+    if !needed { return Ok(()); }
+    let rows: Vec<(u32, String)> = conn.prepare(&format!("SELECT task_id, {json_col} FROM done_index WHERE {json_col} <> '[]' AND {json_col} <> ''"))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut ins = conn.prepare(&format!("INSERT OR IGNORE INTO {table} ({val_col}, task_id) VALUES (?1, ?2)"))?;
+    for (tid, raw) in rows { for v in parse_str_list(&raw) { ins.execute(params![v, tid])?; } }
+    Ok(())
+}
+
 pub fn ensure_schema_with_backend(conn: &Connection, backend: Backend) -> Result<Backend> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS done_index (
@@ -128,32 +141,8 @@ pub fn ensure_schema_with_backend(conn: &Connection, backend: Backend) -> Result
     let backfilled: Option<String> = conn.prepare_cached("SELECT value FROM done_index_meta WHERE key = 'lookup_backfill'")?
         .query_row([], |r| r.get(0)).ok();
     if backfilled.as_deref() != Some("1") {
-        let need_files: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM done_index WHERE files_json <> '[]' AND files_json <> '' AND NOT EXISTS (SELECT 1 FROM done_index_files WHERE task_id = done_index.task_id))",
-            [], |r| r.get(0),
-        ).unwrap_or(false);
-        if need_files {
-            let rows: Vec<(u32, String)> = {
-                let mut s = conn.prepare("SELECT task_id, files_json FROM done_index WHERE files_json <> '[]' AND files_json <> ''")?;
-                let x = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-                x
-            };
-            let mut ins = conn.prepare("INSERT OR IGNORE INTO done_index_files (file, task_id) VALUES (?1, ?2)")?;
-            for (tid, raw) in rows { for f in parse_str_list(&raw) { ins.execute(params![f, tid])?; } }
-        }
-        let need_refs: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM done_index WHERE ids_json <> '[]' AND ids_json <> '' AND NOT EXISTS (SELECT 1 FROM done_index_refs WHERE task_id = done_index.task_id))",
-            [], |r| r.get(0),
-        ).unwrap_or(false);
-        if need_refs {
-            let rows: Vec<(u32, String)> = {
-                let mut s = conn.prepare("SELECT task_id, ids_json FROM done_index WHERE ids_json <> '[]' AND ids_json <> ''")?;
-                let x = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-                x
-            };
-            let mut ins = conn.prepare("INSERT OR IGNORE INTO done_index_refs (ref_id, task_id) VALUES (?1, ?2)")?;
-            for (tid, raw) in rows { for r in parse_str_list(&raw) { ins.execute(params![r, tid])?; } }
-        }
+        backfill_lookup(conn, "files_json", "done_index_files", "file")?;
+        backfill_lookup(conn, "ids_json", "done_index_refs", "ref_id")?;
         conn.prepare_cached("INSERT OR REPLACE INTO done_index_meta (key, value) VALUES ('lookup_backfill', '1')")?.execute([])?;
     }
     Ok(backend)
@@ -274,26 +263,22 @@ fn prepare_doc(doc: &DoneCardDoc) -> PreparedDoc {
 
 pub fn index_card(conn: &Connection, doc: &DoneCardDoc, backend: Backend) -> Result<String> { index_prepared_card(conn, doc, &prepare_doc(doc), backend) }
 
+fn sync_lookup(conn: &Connection, table: &str, col: &str, task_id: u32, vals: &[String]) -> Result<()> {
+    conn.prepare_cached(&format!("DELETE FROM {table} WHERE task_id = ?1"))?.execute(params![task_id])?;
+    if !vals.is_empty() {
+        let mut ins = conn.prepare_cached(&format!("INSERT OR IGNORE INTO {table} ({col}, task_id) VALUES (?1, ?2)"))?;
+        for v in vals { ins.execute(params![v, task_id])?; }
+    }
+    Ok(())
+}
+
 fn index_prepared_card(conn: &Connection, doc: &DoneCardDoc, p: &PreparedDoc, backend: Backend) -> Result<String> {
     let ids = refs_in(&format!("{}\n{}\n{}\n{}", p.title, p.prompt, p.turns, p.replies));
-    conn.prepare_cached(
-        "INSERT OR REPLACE INTO done_index (task_id, title, prompt, turns, replies, files_json, ids_json, outcome, provider, commit_sha, done_at, deleted, deleted_at, stamp)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-    )?.execute(params![doc.task_id, &p.title, &p.prompt, &p.turns, &p.replies, serde_json::to_string(&p.files)?,
-        serde_json::to_string(&ids)?, &p.outcome, &p.provider, &p.commit_sha, doc.done_at, i64::from(doc.deleted), doc.deleted_at, &p.stamp])
-    .context("upserting done_index row")?;
-
+    conn.prepare_cached("INSERT OR REPLACE INTO done_index (task_id, title, prompt, turns, replies, files_json, ids_json, outcome, provider, commit_sha, done_at, deleted, deleted_at, stamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)")?
+        .execute(params![doc.task_id, &p.title, &p.prompt, &p.turns, &p.replies, serde_json::to_string(&p.files)?, serde_json::to_string(&ids)?, &p.outcome, &p.provider, &p.commit_sha, doc.done_at, i64::from(doc.deleted), doc.deleted_at, &p.stamp]).context("upserting done_index row")?;
     let files_text = p.files.join(" ");
-    conn.prepare_cached("DELETE FROM done_index_files WHERE task_id = ?1")?.execute(params![doc.task_id])?;
-    if !p.files.is_empty() {
-        let mut ins_f = conn.prepare_cached("INSERT OR IGNORE INTO done_index_files (file, task_id) VALUES (?1, ?2)")?;
-        for f in &p.files { ins_f.execute(params![f, doc.task_id])?; }
-    }
-    conn.prepare_cached("DELETE FROM done_index_refs WHERE task_id = ?1")?.execute(params![doc.task_id])?;
-    if !ids.is_empty() {
-        let mut ins_r = conn.prepare_cached("INSERT OR IGNORE INTO done_index_refs (ref_id, task_id) VALUES (?1, ?2)")?;
-        for r in &ids { ins_r.execute(params![r, doc.task_id])?; }
-    }
+    sync_lookup(conn, "done_index_files", "file", doc.task_id, &p.files)?;
+    sync_lookup(conn, "done_index_refs", "ref_id", doc.task_id, &ids)?;
     match backend {
         Backend::Fts5 => {
             let (t_stems, f_stems, p_stems, u_stems, r_stems) = (
@@ -369,12 +354,8 @@ fn sync_needed_readonly(conn: &Connection) -> Result<Option<usize>> {
 }
 
 pub fn sync_from_board_tables(conn: &Connection, now_secs: i64, backend: Backend) -> Result<SyncCounts> {
-    let in_tx = !conn.is_autocommit();
-    if !in_tx {
-        if let Some(total) = sync_needed_readonly(conn)? {
-            return Ok(SyncCounts { indexed: 0, tombstoned: 0, total });
-        }
-    }
+    if !conn.is_autocommit() { /* already inside caller's transaction */ }
+    else if let Some(total) = sync_needed_readonly(conn)? { return Ok(SyncCounts { indexed: 0, tombstoned: 0, total }); }
     crate::util::sql::with_immediate_tx(conn, |tx| sync_from_board_tables_inner(tx, now_secs, backend))
 }
 
@@ -399,11 +380,7 @@ fn sync_from_board_tables_inner(conn: &Connection, now_secs: i64, backend: Backe
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
     let has_live_existing = existing.values().any(|(_, deleted, _)| *deleted == 0);
     // Only a task that is done is among the done ones: one opened again leaves until it is done again.
-    let done_ids: HashSet<u32> = if has_live_existing {
-        done_rows.iter().map(|r| r.0).collect()
-    } else {
-        HashSet::new()
-    };
+    let done_ids: HashSet<u32> = if has_live_existing { done_rows.iter().map(|r| r.0).collect() } else { HashSet::new() };
 
     let need_rows: Vec<_> = done_rows.into_iter().filter(|(id, _, _, _, upd)| !matches!(existing.get(id), Some((_, 0, d)) if *upd > 0 && *d == *upd)).collect();
     for chunk in need_rows.chunks(SYNC_BATCH) {
@@ -453,11 +430,8 @@ fn sync_from_board_tables_inner(conn: &Connection, now_secs: i64, backend: Backe
         }
     }
     // Bound tombstones so FTS5/postings cannot grow unbounded on long-lived boards.
-    let excess_tombs: Vec<u32> = {
-        let mut s = conn.prepare_cached("SELECT task_id FROM done_index WHERE deleted = 1 ORDER BY COALESCE(deleted_at, 0) DESC, task_id DESC LIMIT -1 OFFSET ?1")?;
-        let x = s.query_map(params![MAX_TOMBSTONES_KEEP as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        x
-    };
+    let excess_tombs: Vec<u32> = conn.prepare_cached("SELECT task_id FROM done_index WHERE deleted = 1 ORDER BY COALESCE(deleted_at, 0) DESC, task_id DESC LIMIT -1 OFFSET ?1")?
+        .query_map(params![MAX_TOMBSTONES_KEEP as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     if !excess_tombs.is_empty() { purge_ids(conn, &excess_tombs, backend)?; }
     counts.total = conn.prepare_cached("SELECT COUNT(*) FROM done_index")?.query_row([], |r| r.get(0))?;
     Ok(counts)
@@ -622,17 +596,10 @@ fn corpus_term_df(conn: &Connection, backend: Backend, terms: &[String], include
     Ok(df_map)
 }
 
-fn collect_lookup_ids(
-    conn: &Connection, table: &str, col: &str, vals: &[String], include_del: i64, cap: i64, cand_ids: &mut BTreeSet<u32>,
-) -> Result<()> {
+fn collect_lookup_ids(conn: &Connection, table: &str, col: &str, vals: &[String], include_del: i64, cap: i64, cand_ids: &mut BTreeSet<u32>) -> Result<()> {
     for ch in vals.chunks(SQL_CHUNK - 2) {
-        let sql = format!(
-            "SELECT DISTINCT x.task_id FROM {table} x JOIN done_index d ON d.task_id = x.task_id \
-             WHERE x.{col} IN ({}) AND (?{} = 1 OR d.deleted = 0) ORDER BY d.done_at DESC, d.task_id DESC LIMIT ?{}",
-            placeholders(1, ch.len()), ch.len() + 1, ch.len() + 2
-        );
-        let args: Vec<SqlVal> = ch.iter().map(|s| SqlVal::Text(s.clone()))
-            .chain([SqlVal::Integer(include_del), SqlVal::Integer(cap)]).collect();
+        let sql = format!("SELECT DISTINCT x.task_id FROM {table} x JOIN done_index d ON d.task_id = x.task_id WHERE x.{col} IN ({}) AND (?{} = 1 OR d.deleted = 0) ORDER BY d.done_at DESC, d.task_id DESC LIMIT ?{}", placeholders(1, ch.len()), ch.len() + 1, ch.len() + 2);
+        let args: Vec<SqlVal> = ch.iter().map(|s| SqlVal::Text(s.clone())).chain([SqlVal::Integer(include_del), SqlVal::Integer(cap)]).collect();
         let mut s = conn.prepare(&sql)?;
         for id in s.query_map(params_from_iter(args), |r| r.get::<_, u32>(0))? { cand_ids.insert(id?); }
     }

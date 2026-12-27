@@ -32,7 +32,7 @@ pub struct Outcome { pub summary: String, pub moved: Vec<u32>, pub notices: Vec<
 struct Graph<'a> { owners: HashMap<u32, Option<u32>>, by_id: HashMap<u32, &'a Card> }
 impl<'a> Graph<'a> {
     fn load(conn: &Connection, cards: &'a [Card]) -> Result<Self> {
-        let mut stmt = conn.prepare("SELECT card, owner FROM claim_owner")?;
+        let mut stmt = conn.prepare_cached("SELECT card, owner FROM claim_owner")?;
         let owners = stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<u32>>(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(Self { owners, by_id: cards.iter().map(|c| (c.id, c)).collect() })
     }
@@ -271,19 +271,12 @@ pub fn cli(conn: &Connection, cards: &[Card], caller: Option<u32>, expected_toke
     let raw = p.positional.first().with_context(|| format!("{verb}: name a card"))?;
     let id: u32 = raw.parse().with_context(|| format!("not a card id: {raw}"))?;
     let reason = p.opt("--reason").unwrap_or("");
-    let word = if p.has("--user") {
-        Some(UserWord::Flag)
-    } else if p.has("--token-stdin") {
-        Some(UserWord::Token(read_token_stdin()?))
-    } else if let Some(path) = p.opt("--token-file") {
-        Some(UserWord::Token(read_token_file(path)?))
-    } else if let Some(tok) = p.opt("--token") {
-        Some(UserWord::Token(tok.to_owned()))
-    } else if matches!(verb.as_str(), "approve" | "deny") {
-        std::env::var("ENTOMATICA_OPERATOR_TOKEN").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).map(UserWord::Token)
-    } else {
-        None
-    };
+    let word = if p.has("--user") { Some(UserWord::Flag) }
+        else if p.has("--token-stdin") { Some(UserWord::Token(read_token_stdin()?)) }
+        else if let Some(path) = p.opt("--token-file") { Some(UserWord::Token(read_token_file(path)?)) }
+        else if let Some(tok) = p.opt("--token") { Some(UserWord::Token(tok.to_owned())) }
+        else if matches!(verb.as_str(), "approve" | "deny") { std::env::var("ENTOMATICA_OPERATOR_TOKEN").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).map(UserWord::Token) }
+        else { None };
     let me = || caller.with_context(|| format!("{verb}: run this from a card's session"));
     match verb.as_str() {
         "claim" => claim(conn, cards, me()?, id, reason),

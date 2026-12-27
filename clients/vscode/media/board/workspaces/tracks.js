@@ -68,7 +68,7 @@ Entomatica.register({
       const up = (ev) => { window.removeEventListener("pointermove", go); window.removeEventListener("pointerup", up); window.removeEventListener("pointercancel", up); v.lanes.classList.remove("tr-pan"); if (!moved && ev.type === "pointerup") { const t = v.byId?.get(lane.dataset.lane); if (t) v.pick(t, v.timeAt(ev)); } };
       window.addEventListener("pointermove", go); window.addEventListener("pointerup", up); window.addEventListener("pointercancel", up);
     });
-    const seen = new ResizeObserver(() => v.draw?.()); seen.observe(v.lanes); ui.signal.addEventListener("abort", () => seen.disconnect());
+    T.watchSize(ui, v.lanes, () => v.draw?.());
     T.every(ui, () => { v.tick(); });
     return v;
   },
@@ -93,7 +93,7 @@ Entomatica.register({
       return row;
     });
     const empty = !tasks.length;
-    v.note.hidden = !empty && !T.loading(tasks); setText(v.note, empty ? "No open tasks. Choose “Done tasks too” to see finished work." : "Reading the record…");
+    v.note.hidden = !empty && !T.loading(tasks); setText(v.note, empty ? T.emptyMsg : "Reading the record…");
 
     v.now = () => {
       for (const row of v.body.children) {
@@ -123,10 +123,10 @@ Entomatica.register({
     // Round times under the headings, as many as fit.
     v.scale = (r, ink, w = v.axis.clientWidth, hgt = v.axis.clientHeight) => {
       const f = T.fitCanvas(v.axis, w, hgt); if (!f) return;
-      const { g } = f, room = r.span > 86400000 || elapsed ? 100 : 62, step = [15e3, 30e3, 6e4, 12e4, 3e5, 6e5, 9e5, 18e5, 36e5, 72e5, 108e5, 216e5, 432e5, 864e5, 1728e5, 6048e5].find((s) => s / r.span * w >= room) || 6048e5, off = new Date().getTimezoneOffset() * 60000;
+      const { g } = f, room = r.span > 86400000 || elapsed ? 100 : 62;
       g.font = "500 11px system-ui, sans-serif"; g.textBaseline = "middle"; g.strokeStyle = g.fillStyle = ink.muted;
       const stops = [];
-      for (let x = Math.ceil((r.a - off) / step) * step + off; x < r.b; x += step) { const px = (x - r.a) / r.span * w; stops.push(px); g.globalAlpha = .5; g.fillRect(Math.round(px), hgt - 5, 1, 5); g.globalAlpha = 1; if (px < w - 72 - room * .5) g.fillText(fmt(x, r.span), px + 3, hgt / 2 - 1); }
+      for (const x of T.axisTicks(r, w, room)) { const px = (x - r.a) / r.span * w; stops.push(px); g.globalAlpha = .5; g.fillRect(Math.round(px), hgt - 5, 1, 5); g.globalAlpha = 1; if (px < w - 72 - room * .5) g.fillText(fmt(x, r.span), px + 3, hgt / 2 - 1); }
       const lines = stops.map((px) => `linear-gradient(var(--w-rule), var(--w-rule)) ${Math.round(px)}px 0 / 1px 100% no-repeat`).join(", "); if (v.lines !== lines) { v.lines = lines; v.body.style.setProperty("--tr-lines", lines || "none"); }
     };
     v.point = (e) => {

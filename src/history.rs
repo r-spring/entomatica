@@ -73,8 +73,7 @@ pub fn read(provider: &str, dir: &str) -> Arc<Vec<Line>> {
         if let Some((a, l, ls)) = k.as_ref().and_then(|m| m.get(&path)) { if (*a, *l) == stamp { return ls.clone(); } }
     }
     let bytes = read_capped(&path, MAX_HISTORY_READ).unwrap_or_default();
-    let mut lines: Vec<Line> = String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str::<Line>(l).ok())
-        .filter(|l| l.provider == provider && l.dir == dir && l.at > 0).collect();
+        let mut lines: Vec<Line> = String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str::<Line>(l).ok()).filter(|l| l.provider == provider && l.dir == dir && l.at > 0).collect();
     lines.sort_by_key(|l| l.at);
     let lines = Arc::new(lines);
     if let Ok(mut k) = READ.lock() {
@@ -103,15 +102,10 @@ impl DayCache {
     fn bounds(&mut self, at: u64) -> (i64, i64, String) {
         let t = i64::try_from(at).unwrap_or(i64::MAX);
         let pos = self.0.partition_point(|&(s, _, _)| s <= t);
-        if pos > 0 {
-            let (s, e, ref d) = self.0[pos - 1];
-            if t >= s && t < e { return (s, e, d.clone()); }
-        }
+        if pos > 0 { let (s, e, ref d) = self.0[pos - 1]; if t >= s && t < e { return (s, e, d.clone()); } }
         let hit = local_day_bounds(t);
         let ins = self.0.partition_point(|&(s, _, _)| s < hit.0);
-        if self.0.get(ins).is_none_or(|&(s, _, _)| s != hit.0) {
-            self.0.insert(ins, hit.clone());
-        }
+        if self.0.get(ins).is_none_or(|&(s, _, _)| s != hit.0) { self.0.insert(ins, hit.clone()); }
         hit
     }
 }
@@ -235,12 +229,7 @@ pub fn said(usage: &Value) -> Option<(String, String)> {
     let moves: Vec<Total> = serde_json::from_value(usage.get("windows")?.clone()).ok()?;
     let (runs, unknown, open) = (usage["runs"].as_u64()?, usage["unknown"].as_u64().unwrap_or(0), usage["open"] == true);
     let line = moved(&moves, "task");
-    if line.is_empty() {
-        return Some((
-            format!("Account usage: unknown{}", if open { " so far" } else { "" }),
-            format!("No reading of its sign-in was taken within {} min before a run started and after it ended. Readings are taken with  entomatica account sync", NEAR / 60),
-        ));
-    }
+    if line.is_empty() { return Some((format!("Account usage: unknown{}", if open { " so far" } else { "" }), format!("No reading of its sign-in was taken within {} min before a run started and after it ended. Readings are taken with  entomatica account sync", NEAR / 60))); }
     let mut note = "What its sign-in moved while this task ran: other sessions on the same sign-in count too.".to_owned();
     if unknown > 0 { note.push_str(&format!(" {unknown} of {runs} runs had no reading within {} min of its start or end, so this is a part.", NEAR / 60)); }
     else if moves.iter().any(|t| t.unknown > 0) { note.push_str(" A window was not in the readings at both ends of every run, so its figure is a part."); }

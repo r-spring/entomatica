@@ -57,15 +57,11 @@ const BoardTime = (() => {
   const toolName = (name) => { const m = /^mcp__(.+?)__(.+)$/.exec(name); return m ? `${m[2].replace(/_/g, " ")} (${m[1].replace(/_/g, " ")})` : name; };
   const cutText = (s, n = 160) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
   const parsed = (e) => {
-    if (typeof parseEventData === "function") { const o = parseEventData(e); return o && typeof o === "object" ? o : {}; }
-    if (e && typeof e === "object") {
-      if (e._data) return e._data;
-      let j = {};
-      try { const x = JSON.parse(e.data); if (x && typeof x === "object") j = x; } catch {}
-      if (Object.isExtensible(e)) e._data = j;
-      return j;
-    }
-    try { const j = JSON.parse(e); return j && typeof j === "object" ? j : {}; } catch { return {}; }
+    if (typeof parseEventData === "function") return parseEventData(e) || {};
+    if (e && typeof e === "object" && e._data) return e._data;
+    let j = {}; try { const x = JSON.parse(e && typeof e === "object" ? e.data : e); if (x && typeof x === "object") j = x; } catch {}
+    if (e && typeof e === "object" && Object.isExtensible(e)) e._data = j;
+    return j;
   };
 
   // One line of the record, as what it changes: `mode` is what the session is at from then on.
@@ -264,16 +260,30 @@ const BoardTime = (() => {
   function lightness(hex) { const m = /^#([0-9a-f]{6})/i.exec(hex); if (!m) return 0; const n = parseInt(m[1], 16); return (.299 * (n >> 16) + .587 * ((n >> 8) & 255) + .114 * (n & 255)) / 255; }
   // The colors as the page has them now. Also tells the style sheet whether the board is light.
   let inksKey = "", inksVal = null;
+  const inkKey = (root) => `${typeof BoardTheme === "object" && BoardTheme.rev ? BoardTheme.rev() : 0}|${root.dataset.workspace || ""}|${root.dataset.tone || ""}|${root.style.getPropertyValue("--w-background")}|${typeof BoardTheme === "object" && BoardTheme.kind ? BoardTheme.kind() : ""}`;
   function inks(root) {
-    const key = `${typeof BoardTheme === "object" && BoardTheme.rev ? BoardTheme.rev() : 0}|${root.dataset.workspace || ""}|${root.dataset.tone || ""}|${root.style.getPropertyValue("--w-background")}|${typeof BoardTheme === "object" && BoardTheme.kind ? BoardTheme.kind() : ""}`;
+    const key = inkKey(root);
     if (inksVal && key === inksKey) return inksVal;
     const css = getComputedStyle(root), get = (n) => css.getPropertyValue(n).trim(), tone = lightness(get("--w-background")) > .55 ? "light" : "dark";
     if (root.dataset.tone !== tone) root.dataset.tone = tone;
     const out = { ink: get("--w-ink"), muted: get("--w-muted"), bg: get("--w-background"), accent: get("--w-accent"), bad: get("--a-bad") };
     for (const k of ORDER) out[k] = get(`--a-${k}`);
-    inksKey = `${typeof BoardTheme === "object" && BoardTheme.rev ? BoardTheme.rev() : 0}|${root.dataset.workspace || ""}|${root.dataset.tone || ""}|${root.style.getPropertyValue("--w-background")}|${typeof BoardTheme === "object" && BoardTheme.kind ? BoardTheme.kind() : ""}`;
+    inksKey = inkKey(root);
     return (inksVal = out);
   }
+  const hatchRect = (g, color, x, y, w, h, dpr) => { g.fillStyle = hatch(g, color, dpr); g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.fillRect(x * dpr, y * dpr, w * dpr, h * dpr); g.restore(); };
+  const TICKS = [15e3, 30e3, 6e4, 12e4, 3e5, 6e5, 9e5, 18e5, 36e5, 72e5, 108e5, 216e5, 432e5, 864e5, 1728e5, 6048e5];
+  function axisTicks(r, w, room, minStep = 0) {
+    const step = TICKS.find((s) => s >= minStep && s / r.span * w >= room) || 6048e5, off = new Date(r.b).getTimezoneOffset() * 60000, out = [];
+    for (let x = Math.ceil((r.a - off) / step) * step + off; x < r.b; x += step) out.push(x);
+    return out;
+  }
+  function watchSize(ui, nodes, fn) {
+    const seen = new ResizeObserver(fn);
+    for (const n of Array.isArray(nodes) ? nodes : [nodes]) seen.observe(n);
+    ui.signal.addEventListener("abort", () => seen.disconnect());
+  }
+  const emptyMsg = "No open tasks. Choose “Done tasks too” to see finished work.";
   function fitCanvas(canvas, w = canvas.clientWidth, h = canvas.clientHeight) {
     const dpr = window.devicePixelRatio || 1;
     if (!w || !h) return null;
@@ -304,12 +314,12 @@ const BoardTime = (() => {
       g.globalAlpha = only && !only.has(k) ? .13 : 1;
       if (k === "idle" || k === "back" || (s?.open && s.mode === "work")) {
         g.globalAlpha *= .22; g.fillStyle = ink[k]; g.fillRect(x0, y, wide, hgt); g.globalAlpha /= .22;
-        g.fillStyle = hatch(g, s?.quiet ? ink.ask : ink[k], dpr); g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.fillRect(x0 * dpr, y * dpr, wide * dpr, hgt * dpr); g.restore();
+        hatchRect(g, s?.quiet ? ink.ask : ink[k], x0, y, wide, hgt, dpr);
       } else if (k === "off" || k === "queued") { g.globalAlpha *= k === "off" ? .4 : .75; g.fillStyle = ink[k]; g.fillRect(x0, base - (k === "off" ? 1 : 2), wide, k === "off" ? 1 : 2); }
       else {
         g.fillStyle = ink[k]; g.fillRect(x0, y, wide, hgt);
         // Tests are commands too: the same color, striped.
-        if (k === "test" && wide > 3) { g.fillStyle = hatch(g, ink.bg, dpr); g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.fillRect(x0 * dpr, y * dpr, wide * dpr, hgt * dpr); g.restore(); }
+        if (k === "test" && wide > 3) hatchRect(g, ink.bg, x0, y, wide, hgt, dpr);
       }
     };
     // Stretches thinner than a dot share one, which goes to whichever took the most of it.
@@ -553,5 +563,5 @@ const BoardTime = (() => {
   const scoped = (ui) => (ui.view.scope === "all" || ui.filter === "done" ? ui.tasks : ui.tasks.filter((t) => t.status !== "done"));
   const scopeChoice = (ui) => choice(ui, "Which tasks", "scope", [["open", "Open tasks"], ["all", "Done tasks too"]], ui.view.scope || "open", (v) => ui.set({ scope: v }));
 
-  return { KINDS, ORDER, MARKS, QUIET_MS, take, takeHistory, want, loading, prune, clear, of, now, sum, hit, eachSeg, firstAfter, firstIndexAt, steps, nowOf, nowStatus, shares, inspect, kindOfTool, dur, at, say, what, namesOf, swatch, inks, hatch, fitCanvas, paint, pull, edge, pickList, readPlaces, writePlaces, columns, dock, split, follow, key, legend, every, choice, scoped, scopeChoice, get rev() { return rev; } };
+  return { KINDS, ORDER, MARKS, QUIET_MS, emptyMsg, take, takeHistory, want, loading, prune, clear, of, now, sum, hit, eachSeg, firstAfter, firstIndexAt, steps, nowOf, nowStatus, shares, inspect, kindOfTool, dur, at, say, what, namesOf, swatch, inks, hatch, hatchRect, axisTicks, watchSize, fitCanvas, paint, pull, edge, pickList, readPlaces, writePlaces, columns, dock, split, follow, key, legend, every, choice, scoped, scopeChoice, get rev() { return rev; } };
 })();

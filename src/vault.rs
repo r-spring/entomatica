@@ -157,35 +157,31 @@ fn resolve_outside_repo(project: &Path, cmd_path: &Path, must_exist: bool) -> Re
     Ok(cmd_real)
 }
 
+fn has_ctrl(s: &str) -> bool { s.bytes().any(|b| b < 0x20 || b == 0x7f) }
+
 pub fn load_config(board: &dyn VaultBoard) -> Result<Option<VaultDestination>> {
     let Some(cmd_str) = board.pref(PREF_COMMAND)?.filter(|s| !s.trim().is_empty()) else { return Ok(None) };
     let bad = |why: &str| anyhow::anyhow!("The vault configured in board preferences ({PREF_COMMAND}/{PREF_TARGET}) cannot be used: {why}.");
-
-    if cmd_str.bytes().any(|b| b < 0x20 || b == 0x7f) { return Err(bad("vault.command contains control characters")); }
+    if has_ctrl(&cmd_str) { return Err(bad("vault.command contains control characters")); }
     let cmd_path = PathBuf::from(cmd_str.trim());
     if !cmd_path.is_absolute() || is_unc_path(&cmd_path) { return Err(bad("vault.command must be the full local absolute path of an installed helper")); }
     let cmd_real = resolve_outside_repo(board.project(), &cmd_path, false).map_err(|e| bad(&e.to_string()))?;
-
     let target = board.pref(PREF_TARGET)?.map(|s| s.trim().to_owned()).unwrap_or_default();
-    if target.bytes().any(|b| b < 0x20 || b == 0x7f) { return Err(bad("vault.target contains control characters")); }
-
+    if has_ctrl(&target) { return Err(bad("vault.target contains control characters")); }
     let parse_args = |key: &str, non_empty: bool| -> Result<Option<Vec<String>>> {
         let Some(raw) = board.pref(key)?.filter(|s| !s.trim().is_empty()) else { return Ok(None) };
         let list: Vec<String> = serde_json::from_str(&raw).map_err(|_| bad(&format!("{key} must be a JSON array of strings")))?;
-        if (non_empty && list.is_empty()) || list.iter().any(|a| a.bytes().any(|b| b < 0x20 || b == 0x7f)) {
+        if (non_empty && list.is_empty()) || list.iter().any(|a| has_ctrl(a)) {
             return Err(bad(&format!("{key} must be a {}JSON array of strings without control characters", if non_empty { "non-empty " } else { "" })));
         }
         Ok(Some(list))
     };
     let args = match parse_args(PREF_ARGS, false)? {
         Some(list) => list,
-        None => {
-            if target.is_empty() { return Err(bad("set vault.target (or vault.args) alongside vault.command")); }
-            vec![target.clone()]
-        }
+        None if !target.is_empty() => vec![target.clone()],
+        None => return Err(bad("set vault.target (or vault.args) alongside vault.command")),
     };
     let verify_args = parse_args(PREF_VERIFY_ARGS, true)?;
-
     let timeout_secs = match board.pref(PREF_TIMEOUT_SECONDS)?.filter(|s| !s.trim().is_empty()) {
         Some(raw) => {
             let secs: u64 = raw.trim().parse().map_err(|_| bad("vault.timeout_seconds must be an integer from 1 to 3600"))?;
@@ -194,15 +190,11 @@ pub fn load_config(board: &dyn VaultBoard) -> Result<Option<VaultDestination>> {
         }
         None => DEFAULT_TIMEOUT_SECS,
     };
-
     let cleaned_name = sanitize_label(&board.pref(PREF_NAME)?.unwrap_or_default());
     let name = if !cleaned_name.is_empty() { cleaned_name }
         else if !target.is_empty() { sanitize_label(&target) }
         else { cmd_real.file_name().and_then(|n| n.to_str()).map(sanitize_label).filter(|s| !s.is_empty()).unwrap_or_else(|| "vault".to_owned()) };
-
-    let digest_input = serde_json::to_vec(&serde_json::json!([cmd_real.to_string_lossy(), target, args, verify_args]))?;
-    let id = sha256_hex(&digest_input)[..16].to_owned();
-
+    let id = sha256_hex(&serde_json::to_vec(&serde_json::json!([cmd_real.to_string_lossy(), target, args, verify_args]))?)[..16].to_owned();
     let mut parts = vec![quote_arg(&strip_controls(&cmd_real.to_string_lossy()))];
     parts.extend(redact_display_args(&args).into_iter().map(|a| quote_arg(&strip_controls(&a))));
     Ok(Some(VaultDestination { id, name, target, command: cmd_real, args, verify_args, timeout_secs, display: parts.join(" ") }))
@@ -370,19 +362,19 @@ pub fn execute_upload_with<F: FnMut(&mut VaultRecord) -> Result<()>>(
     board: &dyn VaultBoard, dest: &VaultDestination, record: &mut VaultRecord, mode: RunMode, now_utc: &str, mut before_spawn: F,
 ) -> Result<VaultOutcome> {
     // Check board trust ONCE to prevent TOCTOU divergence between recording Untrusted and refusing.
-    if !board.is_trusted()? {
+    let bad_attempt = |record: &mut VaultRecord, outcome: VaultOutcome, why: String| {
         record.state = VaultState::Pending;
-        record.why = Some("this board is not marked as trusted".to_owned());
-        record.last = Some(VaultAttempt { at: now_utc.to_owned(), outcome: VaultOutcome::Untrusted, exit_code: None, duration_ms: 0 });
+        record.why = Some(why);
+        record.last = Some(VaultAttempt { at: now_utc.to_owned(), outcome, exit_code: None, duration_ms: 0 });
+    };
+    if !board.is_trusted()? {
+        bad_attempt(record, VaultOutcome::Untrusted, "this board is not marked as trusted".to_owned());
         bail!("{UNTRUSTED_ERR}");
     }
     ensure!(record.destination.id == dest.id, "Vault destination changed since approval (expected {}, found {}). Re-approve before uploading.", record.destination.display, dest.display);
-
     if let Some(problem) = helper_missing(dest) {
-        record.state = VaultState::Pending;
         record.uncertain = false;
-        record.why = Some(problem);
-        record.last = Some(VaultAttempt { at: now_utc.to_owned(), outcome: VaultOutcome::MissingHelper, exit_code: None, duration_ms: 0 });
+        bad_attempt(record, VaultOutcome::MissingHelper, problem);
         return Ok(VaultOutcome::MissingHelper);
     }
 
@@ -398,15 +390,9 @@ pub fn execute_upload_with<F: FnMut(&mut VaultRecord) -> Result<()>>(
         }
     };
     let (outcome, uncertain, why) = classify_run(&run, dest);
-    record.last = Some(VaultAttempt { at: now_utc.to_owned(), outcome, exit_code: run.exit_code, duration_ms: run.duration_ms });
-    record.uncertain = uncertain;
-    record.why = why;
-    if outcome == VaultOutcome::Uploaded {
-        record.state = VaultState::Uploaded;
-        record.uploaded_at = Some(now_utc.to_owned());
-    } else {
-        record.state = VaultState::Pending;
-    }
+    (record.last, record.uncertain, record.why) = (Some(VaultAttempt { at: now_utc.to_owned(), outcome, exit_code: run.exit_code, duration_ms: run.duration_ms }), uncertain, why);
+    if outcome == VaultOutcome::Uploaded { (record.state, record.uploaded_at) = (VaultState::Uploaded, Some(now_utc.to_owned())); }
+    else { record.state = VaultState::Pending; }
     Ok(outcome)
 }
 
@@ -417,10 +403,7 @@ pub fn execute_verify(board: &dyn VaultBoard, dest: &VaultDestination, record: &
     let run = run_command_trusted(board, dest, VaultRunKind::Verify, mode)?;
     record.checked = Some(VaultCheck { at: now_utc.to_owned(), exit_code: run.exit_code, duration_ms: run.duration_ms, timed_out: run.timed_out });
     if !run.timed_out && run.exit_code == Some(0) {
-        record.state = VaultState::Uploaded;
-        record.uncertain = false;
-        record.why = None;
-        record.uploaded_at = Some(now_utc.to_owned());
+        (record.state, record.uncertain, record.why, record.uploaded_at) = (VaultState::Uploaded, false, None, Some(now_utc.to_owned()));
         record.last = Some(VaultAttempt { at: now_utc.to_owned(), outcome: VaultOutcome::Verified, exit_code: Some(0), duration_ms: run.duration_ms });
         return Ok(true);
     }

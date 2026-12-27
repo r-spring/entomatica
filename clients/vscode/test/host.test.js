@@ -1474,6 +1474,8 @@ test('a connected Claude\u2019s panel runs the board\u2019s own command after an
       s.client.trusted = true;
       s.client.line(s.client.feed, { type: 'hello', protocol: 1, command });
       await s.settle();
+      const waitKept = !remote && typeof s.config.claudeCode.claudeProcessWrapper === 'string' && path.basename(s.config.claudeCode.claudeProcessWrapper) === 'entomatica-claude' + exe && s.config.claudeCode.claudeProcessWrapper !== otherWrapper;
+      for (let i = 0; waitKept && i < 40 && s.client.claudeKept !== command; i += 1) await new Promise((done) => setTimeout(done, 25));
       await new Promise((done) => setTimeout(done, 50));
       return s.updates.map((u) => [u.section + '.' + u.key, u.value]);
     };

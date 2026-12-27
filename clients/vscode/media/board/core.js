@@ -226,31 +226,20 @@ function mediaBaseOf() {
   return (typeof document !== "undefined" && document.documentElement?.dataset?.mediaBase) || (CORE_SCRIPT?.src || "").replace(/board\/core\.js(?:[?#].*)?$/, "");
 }
 const hasLazyGroup = (name) => Object.hasOwn(lazyMap(), name);
-function loadAssetStyle(href, rel) {
+function loadAsset(kind, url, rel) {
   if (LAZY_LOADED.has(rel)) return Promise.resolve(true);
-  if (document.querySelector?.(`link[data-lazy-asset="${rel}"],link[href$="/${rel}"]`)) { LAZY_LOADED.add(rel); return Promise.resolve(true); }
+  const sel = kind === "style" ? `link[data-lazy-asset="${rel}"],link[href$="/${rel}"]` : `script[data-lazy-asset="${rel}"],script[src$="/${rel}"]`;
+  if (document.querySelector?.(sel)) { LAZY_LOADED.add(rel); return Promise.resolve(true); }
   const prev = LAZY_PENDING.get(rel); if (prev) return prev;
   const p = new Promise((res, rej) => {
-    const link = Object.assign(document.createElement("link"), { rel: "stylesheet", href });
-    link.dataset.lazyAsset = rel;
-    link.onload = () => { LAZY_LOADED.add(rel); LAZY_PENDING.delete(rel); res(true); };
-    link.onerror = () => { link.remove(); LAZY_PENDING.delete(rel); rej(new Error(`Could not load ${rel}`)); };
-    (document.head || document.documentElement).append(link);
-  });
-  LAZY_PENDING.set(rel, p);
-  return p;
-}
-function loadAssetScript(src, rel) {
-  if (LAZY_LOADED.has(rel)) return Promise.resolve(true);
-  if (document.querySelector?.(`script[data-lazy-asset="${rel}"],script[src$="/${rel}"]`)) { LAZY_LOADED.add(rel); return Promise.resolve(true); }
-  const prev = LAZY_PENDING.get(rel); if (prev) return prev;
-  const p = new Promise((res, rej) => {
-    const s = Object.assign(document.createElement("script"), { src, async: false });
-    if (LAZY_NONCE) s.nonce = LAZY_NONCE;
-    s.dataset.lazyAsset = rel;
-    s.onload = () => { LAZY_LOADED.add(rel); LAZY_PENDING.delete(rel); res(true); };
-    s.onerror = () => { s.remove(); LAZY_PENDING.delete(rel); rej(new Error(`Could not load ${rel}`)); };
-    (document.head || document.documentElement).append(s);
+    const n = kind === "style"
+      ? Object.assign(document.createElement("link"), { rel: "stylesheet", href: url })
+      : Object.assign(document.createElement("script"), { src: url, async: false });
+    if (kind === "script" && LAZY_NONCE) n.nonce = LAZY_NONCE;
+    n.dataset.lazyAsset = rel;
+    n.onload = () => { LAZY_LOADED.add(rel); LAZY_PENDING.delete(rel); res(true); };
+    n.onerror = () => { n.remove(); LAZY_PENDING.delete(rel); rej(new Error(`Could not load ${rel}`)); };
+    (document.head || document.documentElement).append(n);
   });
   LAZY_PENDING.set(rel, p);
   return p;
@@ -276,8 +265,8 @@ function loadAssets(groupOrFiles, opts = {}) {
   const pending = LAZY_PENDING.get(key); if (pending) return pending;
   const p = (async () => {
     try {
-      await Promise.all(styles.map((n) => loadAssetStyle(base + n, n)));
-      for (const n of scripts) await loadAssetScript(base + n, n);
+      await Promise.all(styles.map((n) => loadAsset("style", base + n, n)));
+      for (const n of scripts) await loadAsset("script", base + n, n);
       LAZY_LOADED.add(key);
       return true;
     } finally {
@@ -288,26 +277,25 @@ function loadAssets(groupOrFiles, opts = {}) {
   return p;
 }
 
+function parseObj(data) {
+  if (data && typeof data === "object") return data;
+  if (typeof data !== "string") return null;
+  try { const o = JSON.parse(data); return o && typeof o === "object" ? o : null; } catch { return null; }
+}
 function parseEventData(e) {
   if (!e || typeof e !== "object") return null;
   if (Object.hasOwn(e, "_data")) return e._data;
-  let parsed = null;
-  if (typeof e.data === "string") {
-    try { const o = JSON.parse(e.data); parsed = o && typeof o === "object" ? o : null; } catch { parsed = null; }
-  } else if (e.data && typeof e.data === "object") {
-    parsed = e.data;
-  }
+  const parsed = parseObj(e.data);
   if (Object.isExtensible(e)) e._data = parsed;
   return parsed;
 }
 function fenceOf(data) {
-  const f = typeof data === "object" ? data : (() => { try { return JSON.parse(data); } catch { return null; } })();
+  const f = parseObj(data);
   return f && typeof f.refused === "string" && f.refused.trim() ? { refused: f.refused.trim(), why: typeof f.why === "string" ? f.why.trim() : "" } : null;
 }
 function delegationEventOf(data) {
-  let d = data;
-  if (typeof data === "string") { try { d = JSON.parse(data); } catch { return null; } }
-  if (!d || typeof d !== "object" || typeof d.text !== "string" || !d.text.trim()) return null;
+  const d = parseObj(data);
+  if (!d || typeof d.text !== "string" || !d.text.trim()) return null;
   return { by: Number.isInteger(d.by) && d.by > 0 ? d.by : null, task: Number.isInteger(d.task) && d.task > 0 ? d.task : null, text: d.text.trim() };
 }
 const delegationWho = (by) => (by ? `#${by}’s session` : "you");

@@ -265,7 +265,7 @@ Entomatica.register({
       setText(v.stepWords, `${T.at(p.a)} – ${p.b ? T.at(p.b) : "now"}`); if (v.stepTop.parentNode !== v.steps) v.steps.replaceChildren(v.stepTop, v.stepList);
       v.stepList.replaceChildren(...all.slice(-150).map((s) => { const names = s.seg ? T.namesOf(s.seg, 2) : "", words = s.seg ? `${T.what(s.seg)}${names ? ` · ${names}` : ""}${s.seg.fails ? ` · ${s.seg.fails} failed` : ""}` : s.text; return h("div", { className: "rd-step", title: words }, text("tk-num", T.at(s.t, 300000)), s.seg ? T.swatch(s.seg.k) : h("i", { className: "rd-glyph", data: { mark: s.mark }, text: T.MARKS[s.mark].glyph }), text("rd-said", words), text("tk-num", s.seg ? T.dur(s.seg.b - s.seg.a) : "")); }));
     };
-    const seen = new ResizeObserver(() => v.sized()); seen.observe(v.scroll); ui.signal.addEventListener("abort", () => seen.disconnect());
+    T.watchSize(ui, v.scroll, () => v.sized());
     T.every(ui, () => { v.draw(); if (view.pick && !view.pick.b) v.list(); });
     return v;
   },
@@ -284,7 +284,7 @@ Entomatica.register({
     const sig = cols.map((x) => x.id).join(); if (v.colSig !== sig) { v.colSig = sig; v.geo = null; } v.measure();
     const asks = tasks.filter((x) => T.nowOf(x).k === "ask").length; v.asks.hidden = !asks; setText(v.askWords, asks === 1 ? "1 asks you" : `${asks} ask you`);
     const hidden = tasks.length - cols.length; v.dock.name("grid", `${cols.length} session${cols.length === 1 ? "" : "s"}${hidden ? `, ${hidden} hidden` : ""}`);
-    v.note.hidden = cols.length > 0 && !T.loading(tasks); setText(v.note, cols.length ? "Reading the record…" : tasks.length ? "All columns are hidden. “Columns” shows them." : view.scope === "live" ? "No live sessions." : "No open tasks. Choose “Done tasks too” to see finished work.");
+    v.note.hidden = cols.length > 0 && !T.loading(tasks); setText(v.note, cols.length ? "Reading the record…" : tasks.length ? "All columns are hidden. “Columns” shows them." : view.scope === "live" ? "No live sessions." : T.emptyMsg);
     v.head.hidden = v.body.hidden = !cols.length; v.ready = cols.length > 0;
     T.inspect(ui, v.info, t); v.selected.classList.toggle("rd-asking", !!(t && ui.question(t))); v.list(); v.draw();
     if (v.shown !== t?.id) { const first = v.shown === undefined; v.shown = t?.id; if (!first && t) v.reveal(t.id); }

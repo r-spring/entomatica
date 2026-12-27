@@ -90,9 +90,7 @@ fn board(db: &mut Board, checks: &mut Vec<Value>) -> Result<()> {
         Err(e) => branch_err = Some(format!("Could not run git for-each-ref: {e}")),
     }
     for t in &snap.tasks {
-        if t.state == "interrupted" {
-            checks.push(item("interrupted", "A session that lost its owner", "warn", format!("#{} \"{}\": look at its terminal and its program, then  entomatica resolve {}", t.id, t.title, t.id)));
-        }
+        if t.state == "interrupted" { checks.push(item("interrupted", "A session that lost its owner", "warn", format!("#{} \"{}\": look at its terminal and its program, then  entomatica resolve {}", t.id, t.title, t.id))); }
         if t.isolated && t.state != "done" && branch_ids.contains(&t.id) && !folder(&project, t.id).is_dir() {
             checks.push(item("no-folder", "A task whose folder is gone", "warn", format!("#{} \"{}\" has its branch and no folder. Starting it again makes the folder; entomatica finish {} brings the branch in", t.id, t.title, t.id)));
         }
@@ -110,13 +108,9 @@ fn board(db: &mut Board, checks: &mut Vec<Value>) -> Result<()> {
         }
     }
     match branch_err {
-        None => {
-            for (id, name) in branch_names {
-                if !known(id) {
-                    checks.push(item("left-branch", "A branch no task owns", "warn", format!("{name} belongs to no task. If its work is merged or unwanted: git branch -d {name}")));
-                }
-            }
-        }
+        None => for (id, name) in branch_names {
+            if !known(id) { checks.push(item("left-branch", "A branch no task owns", "warn", format!("{name} belongs to no task. If its work is merged or unwanted: git branch -d {name}"))); }
+        },
         Some(detail) => checks.push(item("left-branch", "Branches left behind", "warn", detail)),
     }
     let failures = crate::faults::read(db, 500).map(|a| a.len()).unwrap_or(0);

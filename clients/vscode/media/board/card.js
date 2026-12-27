@@ -764,82 +764,67 @@ function reconcileCardSpecs(container, specs, cache, end = null) {
     cache.set(sp.key, { sig: sp.sig, node });
   }
   for (const k of [...cache.keys()]) if (!nextKeys.has(k)) { cache.delete(k); changed = true; }
-  const kept = new Set(desired);
-  let cur = container.firstChild;
-  while (cur && cur !== end) { const nx = cur.nextSibling; if (!kept.has(cur)) cur.remove(); cur = nx; }
-  cur = container.firstChild;
-  for (const w of desired) { if (cur === w) cur = cur.nextSibling; else container.insertBefore(w, cur || end); }
+  reconcileChildren(container, desired, null, end);
   return changed;
 }
-function card(t, opts = {}) {
-  const agent = BoardAgents.card(t); if (agent) return agent;
-  const { brief = false, nohead = false, pager = null, pagerSig = "" } = opts, column = columnOf(t), tree = taskTreeInfo(t);
-  const sSig = opts.sSig ?? summarySig(t);
-  const head = cardHeadEl(t, { nohead, pager }), lineNode = statusLineEl(statusLine(t), null), acts = cardActsEl(t);
-  const node = el("div", { cls: "card d", data: { task: t.id, status: column, provider: providerKey(t), ...(tree?.rootId ? { treeRoot: tree.rootId, ...(tree.tone >= 0 ? { treeTone: String(tree.tone) } : {}) } : {}) } }, head, lineNode, acts);
-  noteVisibleCard(t);
-  const { mainSpecs, extraSpecs } = cardSectionSpecs(t, sSig);
-  const mainCache = new Map(), extraCache = new Map();
-  const body = el("div", { cls: "d-body" });
-  reconcileCardSpecs(body, brief ? mainSpecs : [...mainSpecs, ...extraSpecs], mainCache);
-  let moreEl = null, extraBody = null;
-  if (brief) {
-    extraBody = el("div", { cls: "d-body" });
-    reconcileCardSpecs(extraBody, extraSpecs, extraCache);
-    if (extraBody.childNodes.length) {
-      moreEl = withToggle(el("details", { cls: "more" }, el("summary", { title: "Expand or collapse this card’s full prompt, turn history, activity log, timeline, and technical details." }, icon("right"), el("span", { text: "Prompt and details" })), extraBody), briefOpen, t.id);
-      body.append(moreEl);
-    }
-  }
-  node.append(body);
-  eaCardTools(node, t, acts);
-  const dRev = detailRevs.get(t.id) || 0, cRev = changesRevs.get(t.id) || 0, prRev = typeof BoardPr === "object" ? BoardPr.rev(t.id) || 0 : 0;
-  node._cardState = {
-    brief, nohead, head, lineNode, acts, body, moreEl, extraBody, mainCache, extraCache,
-    headSig: `${sSig}|${nohead ? 1 : 0}|${pagerSig}|d${dRev}|c${cRev}|pr${prRev}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}`,
-    lineSig: `${rawHash(statusLine(t))}`,
-    actsSig: `${sSig}|d${dRev}|c${cRev}|pr${prRev}|${state.codexPanel || ""}|${state.grokPanel || ""}`,
-  };
-  return node;
-}
-function patchOpenCard(node, t, opts = {}) {
-  const st = node?._cardState;
-  const { brief = false, nohead = false, pager = null, pagerSig = "" } = opts;
-  if (!st || node.classList.contains("ag-card") || st.brief !== brief || st.nohead !== nohead) return false;
-  const tree = taskTreeInfo(t), column = columnOf(t);
+const setCardMeta = (node, t, column, tree) => {
   node.dataset.status = column; node.dataset.provider = providerKey(t);
   if (tree?.rootId) { node.dataset.treeRoot = tree.rootId; if (tree.tone >= 0) node.dataset.treeTone = String(tree.tone); else delete node.dataset.treeTone; }
   else { delete node.dataset.treeRoot; delete node.dataset.treeTone; }
-  noteVisibleCard(t);
+};
+const briefMoreEl = (extraBody, id) => withToggle(el("details", { cls: "more" }, el("summary", { title: "Expand or collapse this card’s full prompt, turn history, activity log, timeline, and technical details." }, icon("right"), el("span", { text: "Prompt and details" })), extraBody), briefOpen, id);
+const cardHeaderSigs = (t, sSig, nohead, pagerSig, tree) => {
   const dRev = detailRevs.get(t.id) || 0, cRev = changesRevs.get(t.id) || 0, prRev = typeof BoardPr === "object" ? BoardPr.rev(t.id) || 0 : 0;
-  const sSig = opts.sSig ?? summarySig(t);
-  let mutated = false;
-  const headSig = `${sSig}|${nohead ? 1 : 0}|${pagerSig}|d${dRev}|c${cRev}|pr${prRev}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}`;
-  if (headSig !== st.headSig) { st.headSig = headSig; const next = cardHeadEl(t, { nohead, pager }); st.head.replaceWith(next); st.head = next; mutated = true; }
-  const line = statusLine(t), lineSig = rawHash(line);
-  if (lineSig !== st.lineSig) { st.lineSig = lineSig; const next = statusLineEl(line, null); st.lineNode.replaceWith(next); st.lineNode = next; mutated = true; }
-  const actsSig = `${sSig}|d${dRev}|c${cRev}|pr${prRev}|${state.codexPanel || ""}|${state.grokPanel || ""}`;
-  let actsChanged = false;
-  if (actsSig !== st.actsSig) { st.actsSig = actsSig; actsChanged = true; mutated = true; const next = cardActsEl(t); st.acts.replaceWith(next); st.acts = next; }
-  const { mainSpecs, extraSpecs } = cardSectionSpecs(t, sSig);
-  let secChanged = false;
-  if (brief) {
-    secChanged = reconcileCardSpecs(st.body, mainSpecs, st.mainCache, st.moreEl && st.moreEl.parentNode === st.body ? st.moreEl : null);
-    if (!st.extraBody) st.extraBody = el("div", { cls: "d-body" });
-    if (reconcileCardSpecs(st.extraBody, extraSpecs, st.extraCache)) secChanged = true;
-    if (st.extraBody.childNodes.length) {
-      if (!st.moreEl) {
-        st.moreEl = withToggle(el("details", { cls: "more" }, el("summary", { title: "Expand or collapse this card’s full prompt, turn history, activity log, timeline, and technical details." }, icon("right"), el("span", { text: "Prompt and details" })), st.extraBody), briefOpen, t.id);
-        mutated = true;
-      } else { st.moreEl.open = briefOpen.has(t.id); }
-      if (st.moreEl.parentNode !== st.body || st.body.lastChild !== st.moreEl) { st.body.append(st.moreEl); mutated = true; }
-    } else if (st.moreEl) { st.moreEl.remove(); st.moreEl = null; mutated = true; }
-  } else {
-    secChanged = reconcileCardSpecs(st.body, [...mainSpecs, ...extraSpecs], st.mainCache);
+  return {
+    headSig: `${sSig}|${nohead ? 1 : 0}|${pagerSig}|d${dRev}|c${cRev}|pr${prRev}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}`,
+    actsSig: `${sSig}|d${dRev}|c${cRev}|pr${prRev}|${state.codexPanel || ""}|${state.grokPanel || ""}`,
+  };
+};
+function syncBriefMore(st, t, extraSpecs) {
+  if (!st.extraBody) st.extraBody = el("div", { cls: "d-body" });
+  const secChanged = reconcileCardSpecs(st.extraBody, extraSpecs, st.extraCache);
+  let mutated = secChanged;
+  if (st.extraBody.childNodes.length) {
+    if (!st.moreEl) { st.moreEl = briefMoreEl(st.extraBody, t.id); mutated = true; }
+    else st.moreEl.open = briefOpen.has(t.id);
+    if (st.moreEl.parentNode !== st.body || st.body.lastChild !== st.moreEl) { st.body.append(st.moreEl); mutated = true; }
+  } else if (st.moreEl) { st.moreEl.remove(); st.moreEl = null; mutated = true; }
+  return { secChanged, mutated };
+}
+function card(t, opts = {}) {
+  const agent = BoardAgents.card(t); if (agent) return agent;
+  const { brief = false, nohead = false, pager = null, pagerSig = "" } = opts, sSig = opts.sSig ?? summarySig(t);
+  const line = statusLine(t), node = el("div", { cls: "card d", data: { task: t.id } });
+  const st = {
+    brief, nohead, head: cardHeadEl(t, { nohead, pager }), lineNode: statusLineEl(line, null), acts: cardActsEl(t),
+    body: el("div", { cls: "d-body" }), moreEl: null, extraBody: null, mainCache: new Map(), extraCache: new Map(),
+    headSig: "", lineSig: rawHash(line), actsSig: "",
+  };
+  node.append(st.head, st.lineNode, st.acts, st.body);
+  node._cardState = st;
+  patchOpenCard(node, t, { ...opts, sSig }, true);
+  return node;
+}
+function patchOpenCard(node, t, opts = {}, fresh = false) {
+  const st = node?._cardState, { brief = false, nohead = false, pager = null, pagerSig = "" } = opts;
+  if (!st || node.classList.contains("ag-card") || st.brief !== brief || st.nohead !== nohead) return false;
+  const tree = taskTreeInfo(t), sSig = opts.sSig ?? summarySig(t);
+  setCardMeta(node, t, columnOf(t), tree); noteVisibleCard(t);
+  const { headSig, actsSig } = cardHeaderSigs(t, sSig, nohead, pagerSig, tree);
+  let mutated = fresh, actsChanged = fresh;
+  if (fresh) { st.headSig = headSig; st.actsSig = actsSig; }
+  else {
+    if (headSig !== st.headSig) { st.headSig = headSig; const n = cardHeadEl(t, { nohead, pager }); st.head.replaceWith(n); st.head = n; mutated = true; }
+    const line = statusLine(t), lineSig = rawHash(line);
+    if (lineSig !== st.lineSig) { st.lineSig = lineSig; const n = statusLineEl(line, null); st.lineNode.replaceWith(n); st.lineNode = n; mutated = true; }
+    if (actsSig !== st.actsSig) { st.actsSig = actsSig; actsChanged = mutated = true; const n = cardActsEl(t); st.acts.replaceWith(n); st.acts = n; }
   }
+  const { mainSpecs, extraSpecs } = cardSectionSpecs(t, sSig);
+  let secChanged = reconcileCardSpecs(st.body, brief ? mainSpecs : [...mainSpecs, ...extraSpecs], st.mainCache, brief && st.moreEl?.parentNode === st.body ? st.moreEl : null);
+  if (brief) { const b = syncBriefMore(st, t, extraSpecs); secChanged ||= b.secChanged; mutated ||= b.mutated; }
   if (secChanged) mutated = true;
   if (actsChanged || secChanged) { node.querySelector(".ea-strip")?.remove(); eaCardTools(node, t, st.acts); }
-  if (mutated) scrollDirty = true;
+  if (mutated && !fresh) scrollDirty = true;
   return true;
 }
 
@@ -939,6 +924,16 @@ const worktreeBox = asPart("new.worktree", toggleButton(!!draft.worktree, "Own w
 const GOAL_TIP_CODEX = "Goal mode (Codex’s panel): activates Codex’s native Goal mode on the new thread so it keeps working toward the objective until done or paused. Opens in Codex’s panel.";
 const GOAL_TIP_AGY = "Goal mode (/goal): starts the prompt with /goal so Antigravity keeps working and verifying until the objective is complete. Can be combined with Swarm.";
 const SWARM_TIP_AGY = "Swarm mode (/swarm): starts the prompt with /swarm so Antigravity coordinates named workers and a verifier on a shared board. Can be combined with Goal.";
+function syncModeToggles(p, place, goalBtn, swarmBtn, modeRow, { goalOn = true, swarmOn = true, onPanel } = {}) {
+  const codexGoalOk = p === "codex" && codexPanels(), agyOn = p === "antigravity";
+  goalBtn.hidden = !(codexGoalOk || agyOn) || !goalOn;
+  goalBtn.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
+  if (goalBtn.hidden) goalBtn.checked = false;
+  if (codexGoalOk && goalBtn.checked && place.value !== "panel") { place.value = "panel"; onPanel?.(); }
+  swarmBtn.hidden = !agyOn || !swarmOn;
+  if (swarmBtn.hidden) swarmBtn.checked = false;
+  if (modeRow) modeRow.hidden = goalBtn.hidden && swarmBtn.hidden;
+}
 const goalBox = Object.assign(toggleButton(!!draft.goalMode, "Goal: On", "Goal: Off", GOAL_TIP_CODEX), { hidden: true });
 const swarmBox = Object.assign(toggleButton(!!draft.swarmMode, "Swarm: On", "Swarm: Off", SWARM_TIP_AGY), { hidden: true });
 // Adapted from r-spring/entomatical (4ebfa50b, GNU GPL v3): media/board/form.js (F230 Ultracode).
@@ -1189,6 +1184,7 @@ function syncComposer({ force = false } = {}) {
     if (provider) agentField.dataset.provider = provider; else delete agentField.dataset.provider;
   }
   const curProvider = composerProvider();
+  syncModeToggles(curProvider, placeBox, goalBox, swarmBox, null, { goalOn: partOn("new.goal"), swarmOn: partOn("new.swarm"), onPanel: () => { draft.place = "panel"; } });
   if (composerFields.inCodexPanel() && composerAccount()) {
     const cleared = composerAccount();
     setComposerChoice("codex", ""); draft.account = "";
@@ -1198,17 +1194,6 @@ function syncComposer({ force = false } = {}) {
   }
   paintSignInHints(curProvider, composerAccount(), accountRoom, accountNote, accountSwap);
   for (const box of [modelBox, effortBox, permissionBox]) box.closest(".fld").hidden = !curProvider;
-  const codexGoalOk = curProvider === "codex" && codexPanels(), agyOn = curProvider === "antigravity";
-  goalBox.hidden = !(codexGoalOk || agyOn) || !partOn("new.goal"); goalBox.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
-  if (goalBox.hidden && goalBox.checked) goalBox.checked = false;
-  if (codexGoalOk && goalBox.checked && placeBox.value !== "panel") { placeBox.value = "panel"; draft.place = "panel"; }
-  swarmBox.hidden = !agyOn || !partOn("new.swarm"); if (swarmBox.hidden && swarmBox.checked) swarmBox.checked = false;
-  if (composerFields.inCodexPanel() && composerAccount()) {
-    const cleared = composerAccount();
-    setComposerChoice("codex", ""); draft.account = "";
-    accountSwap = `Codex’s panel uses this window’s sign-in; cleared account “${cleared}”.`;
-    paintSignInHints(curProvider, "", accountRoom, accountNote, accountSwap);
-  }
   composerPanelNotes.sync(); if (typeof syncRefine === "function") syncRefine();
   for (const menu of liveModelMenus) menu.sync();
   ultracodeBox.hidden = !takesUltracode(curProvider, modelBox.value.trim());
@@ -1380,12 +1365,7 @@ function openTaskEditor(t, restored = null) {
     dlgObj.close();
   }, "Save your edits to this task.", "b-pri");
   const syncEditModes = () => {
-    const p = af.providerOf(), codexGoalOk = p === "codex" && codexPanels(), agyOn = p === "antigravity";
-    editGoal.hidden = !(codexGoalOk || agyOn); editGoal.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
-    if (editGoal.hidden) editGoal.checked = false;
-    if (codexGoalOk && editGoal.checked && af.place.value !== "panel") { af.place.value = "panel"; af.sync(); }
-    editSwarm.hidden = !agyOn; if (editSwarm.hidden) editSwarm.checked = false;
-    editModes.hidden = editGoal.hidden && editSwarm.hidden;
+    syncModeToggles(af.providerOf(), af.place, editGoal, editSwarm, editModes, { onPanel: () => af.sync() });
     editOrch.sync(); ultracodeShown.sync();
   };
   const initVals = restored || t;

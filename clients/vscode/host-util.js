@@ -19,6 +19,17 @@ const endingChildren = new WeakSet();
 const isObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 const isPosInt = (n) => Number.isInteger(n) && n > 0;
 const isUncPath = (p) => typeof p === 'string' && /^(?:\\\\|\/\/)/.test(p.trim());
+const stripErr = (s) => String(s || '').trim().replace(/^Entomatica:\s*/, '');
+const safeNonce = () => crypto.randomBytes(16).toString('base64');
+const tmpFile = (p, bytes = 6) => `${p}.${process.pid}.${crypto.randomBytes(bytes).toString('hex')}.tmp`;
+const setTimer = (fn, ms) => { const t = setTimeout(fn, ms); t?.unref?.(); return t; };
+const isChildDone = (c) => (c.exitCode !== null && c.exitCode !== undefined) || (c.signalCode !== null && c.signalCode !== undefined) || Boolean(c.killed);
+const isFileAsync = (p) => (typeof p === 'string' && p ? fs.promises.stat(p).then((s) => s.isFile(), () => false) : Promise.resolve(false));
+const atomicOpts = (opts = {}) => ({
+  mode: opts.mode !== undefined ? opts.mode : 0o600,
+  dirOpts: opts.dirMode !== undefined ? { recursive: true, mode: opts.dirMode } : { recursive: true },
+  maxRetries: Number.isInteger(opts.retries) && opts.retries >= 0 ? opts.retries : (process.platform === 'win32' ? 5 : 2),
+});
 const sleepSync = (ms) => {
   try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* fallback no-op */ }
 };
@@ -81,65 +92,38 @@ function readJson(p, fallback = null, fsImpl = fs) {
 }
 
 function writeJsonAtomic(p, val, indent = 2, opts = {}) {
-  const fsImpl = (opts && opts.fs) || fs;
-  const mode = opts && opts.mode !== undefined ? opts.mode : 0o600;
-  const dirOpts = opts && opts.dirMode !== undefined ? { recursive: true, mode: opts.dirMode } : { recursive: true };
+  const fsImpl = (opts && opts.fs) || fs, { mode, dirOpts, maxRetries } = atomicOpts(opts);
   const data = JSON.stringify(val, null, indent) + '\n';
   fsImpl.mkdirSync(path.dirname(p), dirOpts);
-  if (typeof fsImpl.renameSync !== 'function') {
-    fsImpl.writeFileSync(p, data, { encoding: 'utf8', mode });
-    return;
-  }
-  const maxRetries = opts && Number.isInteger(opts.retries) && opts.retries >= 0 ? opts.retries : (process.platform === 'win32' ? 5 : 2);
-  const tmp = `${p}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  if (typeof fsImpl.renameSync !== 'function') return void fsImpl.writeFileSync(p, data, { encoding: 'utf8', mode });
+  const tmp = tmpFile(p);
   try {
     fsImpl.writeFileSync(tmp, data, { encoding: 'utf8', mode });
     for (let attempt = 0; ; attempt += 1) {
-      try {
-        fsImpl.renameSync(tmp, p);
-        break;
-      } catch (err) {
-        if (attempt < maxRetries && err && RENAME_RETRY_CODES.has(err.code)) {
-          sleepSync(20 * (attempt + 1));
-          continue;
-        }
+      try { fsImpl.renameSync(tmp, p); break; } catch (err) {
+        if (attempt < maxRetries && err && RENAME_RETRY_CODES.has(err.code)) { sleepSync(20 * (attempt + 1)); continue; }
         throw err;
       }
     }
   } catch (err) {
-    try {
-      if (typeof fsImpl.rmSync === 'function') fsImpl.rmSync(tmp, { force: true });
-      else if (typeof fsImpl.unlinkSync === 'function') fsImpl.unlinkSync(tmp);
-    } catch { /* best-effort temp cleanup */ }
+    try { (fsImpl.rmSync || fsImpl.unlinkSync)?.call(fsImpl, tmp, { force: true }); } catch { /* best-effort */ }
     throw err;
   }
 }
 
 async function writeAtomicAsync(p, data, opts = {}) {
-  const fsp = (opts && opts.fsPromises) || fs.promises;
-  const mode = opts && opts.mode !== undefined ? opts.mode : 0o600;
-  const dirOpts = opts && opts.dirMode !== undefined ? { recursive: true, mode: opts.dirMode } : { recursive: true };
+  const fsp = (opts && opts.fsPromises) || fs.promises, { mode, dirOpts, maxRetries } = atomicOpts(opts);
   await fsp.mkdir(path.dirname(p), dirOpts);
-  const maxRetries = opts && Number.isInteger(opts.retries) && opts.retries >= 0 ? opts.retries : (process.platform === 'win32' ? 5 : 2);
-  const tmp = `${p}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  const tmp = tmpFile(p);
   try {
     await fsp.writeFile(tmp, data, { encoding: 'utf8', mode });
     for (let attempt = 0; ; attempt += 1) {
-      try {
-        await fsp.rename(tmp, p);
-        break;
-      } catch (err) {
-        if (attempt < maxRetries && err && RENAME_RETRY_CODES.has(err.code)) {
-          await new Promise((r) => setTimeout(r, 20 * (attempt + 1)));
-          continue;
-        }
+      try { await fsp.rename(tmp, p); break; } catch (err) {
+        if (attempt < maxRetries && err && RENAME_RETRY_CODES.has(err.code)) { await new Promise((r) => setTimeout(r, 20 * (attempt + 1))); continue; }
         throw err;
       }
     }
-  } catch (err) {
-    await fsp.rm(tmp, { force: true }).catch(() => {});
-    throw err;
-  }
+  } catch (err) { await fsp.rm(tmp, { force: true }).catch(() => {}); throw err; }
 }
 
 const writeJsonAtomicAsync = (p, val, indent = 2, opts = {}) => writeAtomicAsync(p, JSON.stringify(val, null, indent) + '\n', opts);
@@ -244,16 +228,13 @@ function pipeJsonLines(stream, onMsg, onErr, maxBuf = 4 * 1024 * 1024, opts = {}
 function endChild(child, graceMs = 1500, killFn) {
   if (!child || endingChildren.has(child)) return () => {};
   endingChildren.add(child);
-  const done = (child.exitCode !== null && child.exitCode !== undefined)
-    || (child.signalCode !== null && child.signalCode !== undefined) || Boolean(child.killed);
-  if (done) return () => {};
+  if (isChildDone(child)) return () => {};
   const doKill = typeof killFn === 'function' ? () => killFn(child) : () => {
     try {
       if ((child.exitCode === null || child.exitCode === undefined) && !child.killed && typeof child.kill === 'function') child.kill();
     } catch { /* already gone */ }
   };
-  let timer = setTimeout(() => { timer = undefined; doKill(); }, graceMs);
-  if (timer && typeof timer.unref === 'function') timer.unref();
+  let timer = setTimer(() => { timer = undefined; doKill(); }, graceMs);
   const clear = () => { if (timer !== undefined) { clearTimeout(timer); timer = undefined; } };
   if (typeof child.once === 'function') { child.once('close', clear); child.once('exit', clear); }
   if (child.stdin && typeof child.stdin.end === 'function') {
@@ -289,6 +270,11 @@ function guardTrustedCli(client, vscode, cliPath, webview, outType, verb) {
     return null;
   }
   return { root, cli, current, report };
+}
+
+function launchGuardedTerminal(vscode, name, cli, args, root, client) {
+  if ([cli, ...args].some((s) => /\$\{|[\x00-\x1f]/.test(s))) return client.warn('Choose a path without control characters or editor variables.');
+  vscode.window.createTerminal({ name, shellPath: cli, shellArgs: args, cwd: root, isTransient: true }).show();
 }
 
 function relaySetting(vscode, section, key) {
@@ -391,10 +377,10 @@ function relayDisconnectPlan({
 }
 
 module.exports = {
-  isObj, isPosInt, inside,
+  isObj, isPosInt, inside, stripErr, safeNonce, tmpFile, setTimer, isChildDone,
   parseVersion, compareVersions, atLeast,
-  isFile, isUncPath, samePath, parseJson, readJson, writeAtomicAsync, writeJsonAtomic, writeJsonAtomicAsync, reason, clampInt,
-  pipeJsonLines, endChild, defaultRelayMaxAgeMs, guardTrustedCli,
+  isFile, isFileAsync, isUncPath, samePath, parseJson, readJson, writeAtomicAsync, writeJsonAtomic, writeJsonAtomicAsync, reason, clampInt,
+  pipeJsonLines, endChild, defaultRelayMaxAgeMs, guardTrustedCli, launchGuardedTerminal,
   relayBeside, readJsonc, relaySetting,
   readRelayAnnouncement, relayAnnounced, relayBefore, saveRelayBefore,
   relayConnectPlan, relayDisconnectPlan,

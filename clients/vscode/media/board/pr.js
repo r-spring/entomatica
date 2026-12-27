@@ -73,17 +73,10 @@ function attachPrTopButton(btn) {
   btn.append(prTopBadge);
   syncPrTopButton();
 }
+const prMetaLine = (pr, extra = []) => [`${pr.headRefName || "?"} → ${pr.baseRefName || "?"}`, pr.author && `by ${pr.author}`, ...extra].filter(Boolean).join(" · ");
+const prHeadRow = (pr) => el("div", { cls: "pr-item-head" }, el("span", { cls: "pr-item-num", text: `${prPrefixOf(pr.host)}${pr.number}` }), el("span", { cls: "pr-item-title", text: pr.title || "(untitled)" }));
 function syncPrTopButton() {
-  if (!prTopBtn || !prTopBadge) return;
-  const open = Number.isInteger(prState.openCount) && prState.openCount > 0 ? prState.openCount : 0;
-  const fresh = prState.newNumbers.size;
-  prTopBadge.hidden = open === 0;
-  prTopBadge.textContent = open > 99 ? "99+" : String(open);
-  prTopBadge.classList.toggle("has-new", fresh > 0);
-  const liveLabel = prState.refreshSeconds > 0 ? `Live every ${prState.refreshSeconds}s` : "Manual refresh";
-  const countPart = open ? `${open} open${fresh ? ` (${fresh} new)` : ""}` : "No open pull requests yet";
-  prTopBtn.title = `Pull requests · ${countPart} · ${liveLabel}. Click to view live PRs or assign a model to tackle them.`;
-  prTopBtn.ariaLabel = open ? `Pull requests (${open} open${fresh ? `, ${fresh} new` : ""})` : "Pull requests";
+  if (typeof paintPrBadge === "function") paintPrBadge(prTopBtn, prTopBadge, prState.openCount, prState.newNumbers.size, prState.refreshSeconds);
 }
 
 // ---- Repository PR Tackle defaults (`ui.pr-tackle`) ---------------------------------------------
@@ -151,17 +144,7 @@ function buildPrAssignControls(initial, { onChange } = {}) {
   const worktreeBox = el("input", { type: "checkbox", checked: cfg.worktree });
   const worktreeToggle = el("label", { cls: "toggle", title: "Run in its own isolated Git worktree branch so your main folder stays untouched." }, worktreeBox, "Own worktree");
 
-  const syncModes = () => {
-    const p = providerOf(), codexGoalOk = p === "codex" && typeof codexPanels === "function" && codexPanels(), agyOn = p === "antigravity";
-    goalBtn.hidden = !(codexGoalOk || agyOn);
-    if (typeof GOAL_TIP_AGY === "string" && typeof GOAL_TIP_CODEX === "string") goalBtn.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
-    if (goalBtn.hidden) goalBtn.checked = false;
-    if (codexGoalOk && goalBtn.checked && place.value !== "panel") place.value = "panel";
-    swarmBtn.hidden = !agyOn;
-    if (swarmBtn.hidden) swarmBtn.checked = false;
-    modeRow.hidden = goalBtn.hidden && swarmBtn.hidden;
-    orch.sync();
-  };
+  const syncModes = () => { syncModeToggles(providerOf(), place, goalBtn, swarmBtn, modeRow); orch.sync(); };
   const read = () => {
     const v = af.values();
     return cleanPrTackleConfig({
@@ -339,15 +322,15 @@ function syncPrListDialog() {
     const activeLinked = linked && linked.state !== "done" ? linked : null;
     const isNew = p.newNumbers.has(pr.number), busy = prTackling.has(pr.number), rowErr = prTackleErrors.get(pr.number);
     const linkedState = linked && typeof STATUS_INFO === "object" && typeof columnOf === "function" ? STATUS_INFO[columnOf(linked)]?.word || linked.state : linked?.state;
-    const meta = [`${pr.headRefName || "?"} → ${pr.baseRefName || "?"}`, pr.author && `by ${pr.author}`, pr.updatedAt && agoText(pr.updatedAt), typeof pr.commentCount === "number" && `${pr.commentCount} comment${pr.commentCount === 1 ? "" : "s"}`].filter(Boolean).join(" · ");
+    const meta = prMetaLine(pr, [pr.updatedAt && agoText(pr.updatedAt), typeof pr.commentCount === "number" && `${pr.commentCount} comment${pr.commentCount === 1 ? "" : "s"}`]);
+    const head = prHeadRow(pr);
+    if (isNew) head.append(chipEl("New", "pr-new", "Arrived since you last opened Pull Requests."));
+    if (linked) head.append(chipEl(`#${linked.id} · ${linkedState}`, activeLinked ? "pr-ok" : "", `Linked card #${linked.id}: ${linked.title}`));
     const tackleBtn = busy
       ? Object.assign(button("Queueing…", () => {}, "Fetching PR context and queueing task…", "b-pri"), { disabled: true })
       : !activeLinked ? button("Tackle", () => quickTacklePr(pr), `Queue a task for ${short} ${prefix}${pr.number} with repo default: ${defaultSummary}. Nothing starts until you review and start it.`, "b-pri") : null;
     const assignBtn = Object.assign(button("Assign…", () => openPrTackleDialog(pr), `Choose provider, model, effort, permissions, action, and instructions to tackle ${short} ${prefix}${pr.number}.`, "b-sec"), { disabled: busy });
-    return el("div", { cls: `pr-item${isNew ? " is-new" : ""}` },
-      el("div", { cls: "pr-item-head" }, el("span", { cls: "pr-item-num", text: `${prefix}${pr.number}` }), el("span", { cls: "pr-item-title", text: pr.title || "(untitled)" }),
-        isNew ? chipEl("New", "pr-new", "Arrived since you last opened Pull Requests.") : null,
-        linked ? chipEl(`#${linked.id} · ${linkedState}`, activeLinked ? "pr-ok" : "", `Linked card #${linked.id}: ${linked.title}`) : null),
+    return el("div", { cls: `pr-item${isNew ? " is-new" : ""}` }, head,
       el("div", { cls: "chips" }, prSummaryChipsFrom(pr)), el("div", { cls: "pr-item-meta", text: meta }),
       rowErr ? el("div", { cls: "pr-err", role: "alert", text: rowErr }) : null,
       el("div", { cls: "pr-item-acts" },
@@ -386,10 +369,7 @@ function openPrTackleDialog(pr) {
   prTacklePr = pr; prTackleSubmitting = false;
   const prefix = prPrefixOf(pr.host), short = prShortOf(pr.host);
   prTackleBox.titleEl.textContent = `Tackle ${short} ${prefix}${pr.number}`;
-  const meta = [`${pr.headRefName || "?"} → ${pr.baseRefName || "?"}`, pr.author && `by ${pr.author}`].filter(Boolean).join(" · ");
-  prTackleSummaryBox.replaceChildren(
-    el("div", { cls: "pr-item-head" }, el("span", { cls: "pr-item-num", text: `${prefix}${pr.number}` }), el("span", { cls: "pr-item-title", text: pr.title || "(untitled)" })),
-    el("div", { cls: "chips" }, prSummaryChipsFrom(pr)), el("div", { cls: "pr-item-meta", text: meta }));
+  prTackleSummaryBox.replaceChildren(prHeadRow(pr), el("div", { cls: "chips" }, prSummaryChipsFrom(pr)), el("div", { cls: "pr-item-meta", text: prMetaLine(pr) }));
   if (prTackleControls) { prTackleControls.dispose(); prTackleControls = null; }
   prTackleControls = buildPrAssignControls(readPrTacklePref());
   prTackleControlsHost.replaceChildren(prTackleControls.el);

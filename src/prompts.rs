@@ -57,11 +57,8 @@ fn scan_raw(raw: &[Value]) -> (Vec<(usize, Saved)>, BTreeSet<String>, Vec<usize>
 
 pub fn list() -> Result<Vec<Saved>> {
     let f = file()?;
-    let all = read_raw_prompts(&f)?;
-    let (valid, _, bad) = scan_raw(&all);
-    for idx in bad {
-        eprintln!("Warning: skipping invalid or duplicate saved prompt entry #{} in {}", idx + 1, f.display());
-    }
+    let (valid, _, bad) = scan_raw(&read_raw_prompts(&f)?);
+    for idx in bad { eprintln!("Warning: skipping invalid or duplicate saved prompt entry #{} in {}", idx + 1, f.display()); }
     Ok(valid.into_iter().map(|(_, s)| s).collect())
 }
 
@@ -76,9 +73,7 @@ pub fn save(c: Change) -> Result<String> {
     let f = file()?;
     let mut raw = read_raw_prompts(&f)?;
     let (mut valid_idx, seen, bad) = scan_raw(&raw);
-    if !bad.is_empty() {
-        eprintln!("Warning: preserving {} unrecognized saved prompt entry(ies) in {}", bad.len(), f.display());
-    }
+    if !bad.is_empty() { eprintln!("Warning: preserving {} unrecognized saved prompt entry(ies) in {}", bad.len(), f.display()); }
     let id = match &c.id {
         Some(id) => {
             let (slot, o) = valid_idx.iter_mut().find(|(_, x)| &x.id == id)
@@ -117,11 +112,8 @@ pub fn delete(id: &str) -> Result<()> {
     let f = file()?;
     let mut raw = read_raw_prompts(&f)?;
     let (valid_idx, _, bad) = scan_raw(&raw);
-    let (idx, _) = valid_idx.iter().find(|(_, s)| s.id == id)
-        .with_context(|| format!("No saved prompt {id}. List them with  entomatica prompts"))?;
-    if !bad.is_empty() {
-        eprintln!("Warning: preserving {} unrecognized saved prompt entry(ies) in {}", bad.len(), f.display());
-    }
+    let (idx, _) = valid_idx.iter().find(|(_, s)| s.id == id).with_context(|| format!("No saved prompt {id}. List them with  entomatica prompts"))?;
+    if !bad.is_empty() { eprintln!("Warning: preserving {} unrecognized saved prompt entry(ies) in {}", bad.len(), f.display()); }
     raw.remove(*idx);
     ensure!(!is_symlink_or_reparse(&f), "Refusing to overwrite symlinked {}", f.display());
     fsx::write_json_atomic(&f, &raw, true)
@@ -154,11 +146,8 @@ fn clip(s: &str, most: usize) -> String {
 }
 fn one_line(s: &str) -> String { s.split_whitespace().collect::<Vec<_>>().join(" ") }
 fn read_doc(base: &Path, root: Option<&Path>, name: &str) -> String {
-    let Some(root) = root else { return String::new() };
-    let f = base.join(name);
-    if is_symlink_or_reparse(&f) { return String::new(); }
-    let Ok(m) = fs::symlink_metadata(&f) else { return String::new() };
-    if !m.is_file() { return String::new(); }
+    let (Some(root), f) = (root, base.join(name)) else { return String::new() };
+    if is_symlink_or_reparse(&f) || !fs::symlink_metadata(&f).is_ok_and(|m| m.is_file()) { return String::new(); }
     let Ok(real) = fs::canonicalize(&f) else { return String::new() };
     if !real.starts_with(root) { return String::new(); }
     fsx::read_capped(&real, DOC_MOST).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()

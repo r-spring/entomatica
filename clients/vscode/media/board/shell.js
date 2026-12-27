@@ -47,20 +47,22 @@ function ensureLook(id) {
   lookLoading.set(id, p);
   return p;
 }
-const ensureSettings = (at = "") => (typeof openSettings === "function" ? (openSettings(at), Promise.resolve(true))
-  : loadAssets("settings").then((ok) => { if (ok && typeof openSettings === "function") { if (pendingEditorSettings && typeof takeEditorSettings === "function") { takeEditorSettings(pendingEditorSettings); pendingEditorSettings = null; } openSettings(at); } return ok; }));
-const ensureProfileEditor = (opts) => (typeof openProfileEditor === "function" ? (openProfileEditor(opts), Promise.resolve(true))
-  : loadAssets("profile-editor").then((ok) => { if (ok && typeof openProfileEditor === "function") openProfileEditor(opts); return ok; }));
-const ensurePlanSetup = (msg) => (typeof BoardPlanSetup === "object" && BoardPlanSetup.open ? (BoardPlanSetup.open(msg), Promise.resolve(true))
-  : loadAssets("plan-setup").then((ok) => { if (ok && typeof BoardPlanSetup === "object") { if (pendingPlanPresets && BoardPlanSetup.setPresets) { BoardPlanSetup.setPresets(pendingPlanPresets); pendingPlanPresets = null; } BoardPlanSetup.open?.(msg); } return ok; }));
-const ensurePr = (fn) => (typeof BoardPr === "object" && BoardPr.openList ? (fn(BoardPr), Promise.resolve(true))
-  : loadAssets("pr").then((ok) => { if (ok && typeof BoardPr === "object") { if (typeof replayPendingPr === "function") replayPendingPr(); fn(BoardPr); } return ok; }));
-const ensureThemes = () => (typeof openThemes === "function" ? (openThemes(), Promise.resolve(true))
-  : loadAssets("theme-menu").then((ok) => { if (ok && typeof openThemes === "function") openThemes(); return ok; }));
-const ensureRefine = () => (typeof syncRefine === "function" ? Promise.resolve(true) : loadAssets("refine", { ready: () => typeof syncRefine === "function" }));
-const ensureHorizon = () => (typeof paintHorizon === "function" ? Promise.resolve(true) : loadAssets("horizon", { ready: () => typeof paintHorizon === "function" }));
-const ensureSpeechSetup = (m) => (typeof BoardSpeechSetup === "object" ? (BoardSpeechSetup.receive(m), Promise.resolve(true))
-  : loadAssets("speech-setup").then((ok) => { if (ok && typeof BoardSpeechSetup === "object") BoardSpeechSetup.receive(m); return ok; }));
+const lazyRun = (group, ready, run) => (ready() ? (run?.(), Promise.resolve(true))
+  : loadAssets(group, run ? undefined : { ready }).then((ok) => { if (ok && ready()) run?.(); return ok; }));
+const ensureSettings = (at = "") => lazyRun("settings", () => typeof openSettings === "function", () => {
+  if (pendingEditorSettings && typeof takeEditorSettings === "function") { takeEditorSettings(pendingEditorSettings); pendingEditorSettings = null; }
+  openSettings(at);
+});
+const ensureProfileEditor = (opts) => lazyRun("profile-editor", () => typeof openProfileEditor === "function", () => openProfileEditor(opts));
+const ensurePlanSetup = (msg) => lazyRun("plan-setup", () => typeof BoardPlanSetup === "object" && !!BoardPlanSetup.open, () => {
+  if (pendingPlanPresets && BoardPlanSetup.setPresets) { BoardPlanSetup.setPresets(pendingPlanPresets); pendingPlanPresets = null; }
+  BoardPlanSetup.open?.(msg);
+});
+const ensurePr = (fn) => lazyRun("pr", () => typeof BoardPr === "object" && !!BoardPr.openList, () => { if (typeof replayPendingPr === "function") replayPendingPr(); fn(BoardPr); });
+const ensureThemes = () => lazyRun("theme-menu", () => typeof openThemes === "function", () => openThemes());
+const ensureRefine = () => lazyRun("refine", () => typeof syncRefine === "function");
+const ensureHorizon = () => lazyRun("horizon", () => typeof paintHorizon === "function");
+const ensureSpeechSetup = (m) => lazyRun("speech-setup", () => typeof BoardSpeechSetup === "object", () => BoardSpeechSetup.receive(m));
 const narrowBelow = () => partValue("layout.narrowBelow") || 720;
 const boardUi = { sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "", folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, notifOpen: false, chatOpen: false, chatSeenId: "", order: {}, subtasks: {} };
 const BOARD_KEPT = new Set(["order", "subtasks"]), STATE_FILTERS = [["", "All states"], ["waiting", "Needs you"], ["waited", "Waiting over an hour"], ["quiet", "Quiet"]];
@@ -334,6 +336,15 @@ function mountLookLayers(mode, { composer = "popover", label = "Card", onClose =
   const pop = layerPopover("New task", "cmp");
   pop.classList.add("cmp-pop"); pop.removeAttribute("data-scroll"); pop.append(body);
   return { drawer, composer: pop };
+}
+function syncLookLayers(slots, model) {
+  const openId = model.open?.id ?? null, cardChanged = openId !== slots.lastOpenId, composeOpened = !!boardUi.compose && !slots.wasComposeOpen;
+  slots.lastOpenId = openId; slots.wasComposeOpen = !!boardUi.compose;
+  memoCard(slots.drawer.body, model.open, {}, null, "closed");
+  showLayer(slots.drawer.el, !!model.open);
+  if (cardChanged) resetScroll(slots.drawer.body);
+  showLayer(slots.composer, boardUi.compose);
+  if (composeOpened) resetScroll(slots.composer.querySelector(".pop-body"));
 }
 
 const boardRoot = el("div", { cls: "vs", id: "board" }); document.body.classList.add("has-vs"); document.body.append(boardRoot);

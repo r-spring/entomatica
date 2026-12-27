@@ -8,12 +8,12 @@
 //! separate from Entomatical, and enforces enumerate-then-act confirmation tokens.
 
 use crate::board::Board;
-use crate::util::fsx::{read_capped, write_json_atomic};
+use crate::util::fsx::{read_regular_utf8_capped, write_json_atomic};
 use crate::util::hash::fnv1a_hex;
 use crate::util::path::{is_symlink_or_reparse, norm_key};
 use crate::util::proc::{git_ok, git_stdout};
 use crate::util::sql::open_wal_db;
-use crate::util::text::{first_line, strip_bom};
+use crate::util::text::{first_line, strip_bom, truncate_chars};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -165,12 +165,8 @@ fn ensure_search_exclude(dir: &Path) -> Result<(bool, Option<String>)> {
     let file = vscode_dir.join("settings.json");
     let mut data = Map::new();
     match fs::symlink_metadata(&file) {
-        Ok(meta) => {
-            ensure!(!is_symlink_or_reparse(&file) && meta.is_file(), "Refusing non-regular file or symlink at {}", file.display());
-            ensure!(meta.len() <= MAX_SETTINGS_BYTES as u64, "{} exceeds {} bytes", file.display(), MAX_SETTINGS_BYTES);
-            let bytes = read_capped(&file, MAX_SETTINGS_BYTES + 1).with_context(|| format!("reading {}", file.display()))?;
-            ensure!(bytes.len() <= MAX_SETTINGS_BYTES, "{} exceeds {} bytes", file.display(), MAX_SETTINGS_BYTES);
-            let raw = String::from_utf8(bytes).with_context(|| format!("{} is not valid UTF-8", file.display()))?;
+        Ok(_) => {
+            let raw = read_regular_utf8_capped(&file, MAX_SETTINGS_BYTES, ".vscode/settings.json")?;
             match serde_json::from_str::<Value>(strip_bom(&raw)) {
                 Ok(Value::Object(map)) => data = map,
                 Ok(_) => return Ok((false, Some("kept existing .vscode/settings.json unchanged (root is not an object)".to_owned()))),
@@ -221,12 +217,10 @@ fn init_board_dir(dir: &Path, limit: u32) -> Result<bool> {
     }
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let tmp = state.join(format!("board.sqlite3.tmp-{}-{nanos}", std::process::id()));
-    let cleanup = |p: &Path| {
-        for suf in ["", "-wal", "-shm"] {
-            let mut os = p.as_os_str().to_owned();
-            os.push(suf);
-            let _ = fs::remove_file(PathBuf::from(os));
-        }
+    let cleanup = |p: &Path| for suf in ["", "-wal", "-shm"] {
+        let mut os = p.as_os_str().to_owned();
+        os.push(suf);
+        let _ = fs::remove_file(PathBuf::from(os));
     };
     let res = open_wal_db(&tmp, 5_000).and_then(|c| c.execute_batch(&format!(
         "BEGIN IMMEDIATE; PRAGMA application_id = {}; {} PRAGMA user_version = {}; INSERT INTO settings(id, capacity) VALUES (1, {}); COMMIT; PRAGMA wal_checkpoint(TRUNCATE);",
@@ -409,10 +403,8 @@ pub fn park_plan(tasks: &[TaskEntry], opts: &ParkOptions) -> ParkPlan {
         let is_waiting = opts.include_waiting && (t.group == "needs-input" || t.state == "interrupted");
         if !is_running && !is_waiting { continue; }
         if t.completing || t.adopted {
-            skipped.push(ParkSkipped {
-                id: t.id, title: t.title.clone(),
-                reason: (if t.completing { "finish in progress" } else { "adopted external session" }).to_owned(),
-            });
+            let reason = if t.completing { "finish in progress" } else { "adopted external session" };
+            skipped.push(ParkSkipped { id: t.id, title: t.title.clone(), reason: reason.to_owned() });
             continue;
         }
         let reason = if is_running { "active running session" } else if t.state == "interrupted" { "interrupted session" } else { "waiting for input" };
@@ -432,10 +424,7 @@ pub fn execute_park_plan<F: FnMut(&ParkCandidate) -> Result<()>>(plan: &ParkPlan
     ensure!(confirmation.token == plan.confirmation_token, "Confirmation token mismatch: re-enumerate the park plan before confirming");
     let mut report = ParkExecutionReport::default();
     for c in &plan.to_park {
-        match stop_fn(c) {
-            Ok(()) => report.parked_ids.push(c.id),
-            Err(e) => report.errors.push((c.id, format!("{e:#}"))),
-        }
+        match stop_fn(c) { Ok(()) => report.parked_ids.push(c.id), Err(e) => report.errors.push((c.id, format!("{e:#}"))) }
     }
     Ok(report)
 }
@@ -709,7 +698,7 @@ pub struct LiveHeartbeat { pub cmd_started_at: Option<i64>, pub last_output_at: 
 
 fn clip_inline(text: &str, max_chars: usize) -> String {
     let first = first_line(text).replace('"', "'");
-    if first.chars().count() <= max_chars { first } else { format!("{}…", first.chars().take(max_chars.saturating_sub(1)).collect::<String>()) }
+    if first.chars().count() <= max_chars { first } else { truncate_chars(&first, max_chars.saturating_sub(1), "…") }
 }
 
 pub fn format_compact_duration(secs: u64) -> String {

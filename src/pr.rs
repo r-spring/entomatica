@@ -7,10 +7,9 @@ use crate::program;
 use crate::util::{
     cli::{emit, CliArgs},
     fsx,
-    path as upath,
     proc::{run_with_timeout, RunResult},
     redact::zeroize_string,
-    text::percent_decode,
+    text::{clip_chars, percent_decode},
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
@@ -248,13 +247,7 @@ fn configure_cli_env(cmd: &mut Command) {
         ("NO_COLOR", "1"), ("AZURE_CORE_ONLY_SHOW_ERRORS", "true"), ("AZURE_CORE_NO_COLOR", "true"),
     ]);
     // Scrub inherited GIT_* overrides and Bitbucket credential env vars from child CLIs.
-    for k in [
-        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "BITBUCKET_TOKEN", "BITBUCKET_APP_PASSWORD", "BITBUCKET_USERNAME",
-    ] {
-        cmd.env_remove(k);
-    }
+    for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "BITBUCKET_TOKEN", "BITBUCKET_APP_PASSWORD", "BITBUCKET_USERNAME"] { cmd.env_remove(k); }
 }
 
 pub fn run_captured(program: &Path, args: &[String], cwd: &Path, input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
@@ -262,56 +255,24 @@ pub fn run_captured(program: &Path, args: &[String], cwd: &Path, input: Option<&
     let mut cmd = Command::new(&file);
     cmd.args(&all).current_dir(cwd);
     configure_cli_env(&mut cmd);
-    let res = run_with_timeout(&mut cmd, input, timeout, MAX_CAPTURE_BYTES)
-        .with_context(|| format!("Could not start {}", file.display()))?;
-    Ok(Ran {
-        ok: res.success(),
-        code: res.exit_code,
-        timed_out: res.timed_out,
-        stdout: res.stdout_text(),
-        stderr: res.stderr_text(),
-    })
+    let res = run_with_timeout(&mut cmd, input, timeout, MAX_CAPTURE_BYTES).with_context(|| format!("Could not start {}", file.display()))?;
+    Ok(Ran { ok: res.success(), code: res.exit_code, timed_out: res.timed_out, stdout: res.stdout_text(), stderr: res.stderr_text() })
 }
 
 struct ZeroizedConfig(String);
-impl Drop for ZeroizedConfig {
-    fn drop(&mut self) { zeroize_string(&mut self.0); }
-}
+impl Drop for ZeroizedConfig { fn drop(&mut self) { zeroize_string(&mut self.0); } }
 
 /// Shared curl `--config -` HTTPS JSON helper so credentials never appear on argv or disk.
-pub(crate) fn curl_json_stdin(
-    curl: &Path,
-    cwd: Option<&Path>,
-    url: &str,
-    method: &str,
-    auth_lines: &str,
-    body: Option<&Value>,
-    timeout: Duration,
-    max_stdout: usize,
-) -> Result<RunResult> {
-    let mut config = ZeroizedConfig(format!(
-        "url = {}\nrequest = {}\nheader = \"Accept: application/json\"\n{auth_lines}",
-        curl_quote(url),
-        curl_quote(method),
-    ));
-    if let Some(payload) = body {
-        config.0.push_str(&format!(
-            "header = \"Content-Type: application/json\"\ndata-raw = {}\n",
-            curl_quote(&serde_json::to_string(payload)?)
-        ));
-    }
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn curl_json_stdin(curl: &Path, cwd: Option<&Path>, url: &str, method: &str, auth_lines: &str, body: Option<&Value>, timeout: Duration, max_stdout: usize) -> Result<RunResult> {
+    let mut config = ZeroizedConfig(format!("url = {}\nrequest = {}\nheader = \"Accept: application/json\"\n{auth_lines}", curl_quote(url), curl_quote(method)));
+    if let Some(payload) = body { config.0.push_str(&format!("header = \"Content-Type: application/json\"\ndata-raw = {}\n", curl_quote(&serde_json::to_string(payload)?))); }
     let secs = timeout.as_secs().clamp(1, 300).to_string();
     let mut cmd = Command::new(curl);
-    cmd.args([
-        "-q", "--silent", "--show-error", "--proto", "=https", "--max-redirs", "0",
-        "--max-time", &secs, "--config", "-", "--write-out", "\n%{http_code}",
-    ]);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
+    cmd.args(["-q", "--silent", "--show-error", "--proto", "=https", "--max-redirs", "0", "--max-time", &secs, "--config", "-", "--write-out", "\n%{http_code}"]);
+    if let Some(dir) = cwd { cmd.current_dir(dir); }
     configure_cli_env(&mut cmd);
-    let res = run_with_timeout(&mut cmd, Some(config.0.as_bytes()), timeout + Duration::from_secs(5), max_stdout)
-        .with_context(|| format!("Failed to run {}", curl.display()))?;
+    let res = run_with_timeout(&mut cmd, Some(config.0.as_bytes()), timeout + Duration::from_secs(5), max_stdout).with_context(|| format!("Failed to run {}", curl.display()))?;
     drop(config);
     Ok(res)
 }
@@ -346,7 +307,7 @@ impl BitbucketAuth {
         }
     }
 }
-fn bitbucket_said(text: &str, secret: Option<&str>) -> String { cap_chars(&redact(text.trim(), secret), 200) }
+fn bitbucket_said(text: &str, secret: Option<&str>) -> String { clip_chars(&redact(text.trim(), secret), 200) }
 fn redact(text: &str, secret: Option<&str>) -> String { match secret { Some(s) if s.len() >= 4 => text.replace(s, "[redacted]"), _ => text.to_owned() } }
 
 // --- Data models & normalizers ---
@@ -518,7 +479,6 @@ fn parse_json(raw: &str, ctx: &str, host: Host) -> Result<Value> {
     serde_json::from_str(raw.trim()).map_err(|_| pr_error(ErrorKind::Unknown, format!("{} returned something that is not JSON for {ctx}.", host.label())))
 }
 fn clamp_limit(limit: u32) -> u32 { if limit == 0 { DEFAULT_LIMIT } else { limit.min(MAX_LIMIT) } }
-fn cap_chars(text: &str, max: usize) -> String { match text.char_indices().nth(max) { Some((at, _)) => text[..at].to_owned(), None => text.to_owned() } }
 fn is_bitbucket_cloud(h: &str) -> bool { let h = h.trim().to_ascii_lowercase(); h == "bitbucket.org" || h.ends_with(".bitbucket.org") }
 
 /// Whether a GitHub pull request comes from this owner's copy of the repository. GitHub finds them by the
@@ -743,24 +703,16 @@ impl Client {
             }
             Host::Azure => {
                 let (raw_res, policy_res) = thread::scope(|s| {
-                    let h_raw = s.spawn(|| {
-                        self.cli_json(&self.az_args(argv!["repos", "pr", "show", format!("--id={n}")], false), &format!("pr #{n}"), "")
-                    });
-                    let h_pol = s.spawn(|| {
-                        self.cli_json(&self.az_args(argv!["repos", "pr", "policy", "list", format!("--id={n}")], false), "pr policy list", "[]")
-                    });
-                    (
-                        h_raw.join().unwrap_or_else(|_| Err(pr_error(ErrorKind::Unknown, "pr show thread panicked"))),
-                        h_pol.join().ok().and_then(Result::ok),
-                    )
+                    let h_raw = s.spawn(|| self.cli_json(&self.az_args(argv!["repos", "pr", "show", format!("--id={n}")], false), &format!("pr #{n}"), ""));
+                    let h_pol = s.spawn(|| self.cli_json(&self.az_args(argv!["repos", "pr", "policy", "list", format!("--id={n}")], false), "pr policy list", "[]"));
+                    (h_raw.join().unwrap_or_else(|_| Err(pr_error(ErrorKind::Unknown, "pr show thread panicked"))), h_pol.join().ok().and_then(Result::ok))
                 });
                 let raw = raw_res?;
-                let checks: Vec<Check> = policy_res
-                    .and_then(|v| v.as_array().cloned()).unwrap_or_default().into_iter().map(|p| {
-                        let st = text_at(&p, "status").to_ascii_lowercase();
-                        let status = match st.as_str() { "approved" => "SUCCESS", "rejected" | "broken" => "FAILURE", _ => "PENDING" };
-                        Check { name: p.pointer("/configuration/type/displayName").and_then(Value::as_str).unwrap_or("Policy").to_owned(), status: status.to_owned(), url: None, detail: Some(st) }
-                    }).collect();
+                let checks: Vec<Check> = policy_res.and_then(|v| v.as_array().cloned()).unwrap_or_default().into_iter().map(|p| {
+                    let st = text_at(&p, "status").to_ascii_lowercase();
+                    let status = match st.as_str() { "approved" => "SUCCESS", "rejected" | "broken" => "FAILURE", _ => "PENDING" };
+                    Check { name: p.pointer("/configuration/type/displayName").and_then(Value::as_str).unwrap_or("Policy").to_owned(), status: status.to_owned(), url: None, detail: Some(st) }
+                }).collect();
                 let mut summary = normalize_azure(&raw, &self.repo);
                 (summary.checks_state, summary.checks_summary) = summarize_checks(&checks);
                 let reviews = list_at(&raw, "reviewers").iter().map(|r| {
@@ -774,10 +726,7 @@ impl Client {
                 let (raw_res, comments_res) = thread::scope(|s| {
                     let h_raw = s.spawn(|| self.bitbucket("GET", &format!("/pullrequests/{n}"), None));
                     let h_com = s.spawn(|| self.bitbucket("GET", &format!("/pullrequests/{n}/comments?pagelen={MAX_PR_COMMENTS}"), None));
-                    (
-                        h_raw.join().unwrap_or_else(|_| Err(pr_error(ErrorKind::Unknown, "Bitbucket PR fetch panicked"))),
-                        h_com.join().ok().and_then(Result::ok),
-                    )
+                    (h_raw.join().unwrap_or_else(|_| Err(pr_error(ErrorKind::Unknown, "Bitbucket PR fetch panicked"))), h_com.join().ok().and_then(Result::ok))
                 });
                 let raw = raw_res?;
                 let comments = comments_res.map(|v| {
@@ -935,7 +884,7 @@ pub fn truncate_text(text: &str, limit: usize) -> String {
     if limit == 0 { return String::new(); }
     if chars(text) <= limit { return text.to_owned(); }
     let mark = chars(MARK);
-    if limit <= mark { cap_chars(text, limit) } else { format!("{}{MARK}", cap_chars(text, limit - mark).trim_end()) }
+    if limit <= mark { clip_chars(text, limit) } else { format!("{}{MARK}", clip_chars(text, limit - mark).trim_end()) }
 }
 fn fit_newest_lines(lines: &[String], available: usize, heading: impl Fn(usize) -> String) -> String {
     if lines.is_empty() || available <= 32 { return String::new(); }
@@ -1033,22 +982,14 @@ pub fn issue_prompt_context(project: &Path, number: u64) -> Result<String> {
 struct Args { inner: CliArgs }
 impl Args {
     fn parse(args: &[OsString], valued: &[&str], switches: &[&str]) -> Result<Args> {
-        let strs: Vec<String> = args
-            .iter()
-            .map(|raw| raw.to_str().context("An argument is not valid Unicode").map(str::to_owned))
-            .collect::<Result<_>>()?;
-        let mut val_flags: Vec<String> = vec!["--remote".into(), "--host".into()];
-        val_flags.extend(valued.iter().map(|n| format!("--{n}")));
+        let strs: Vec<String> = args.iter().map(|r| r.to_str().context("An argument is not valid Unicode").map(str::to_owned)).collect::<Result<_>>()?;
+        let val_flags: Vec<String> = ["--remote", "--host"].into_iter().map(str::to_owned).chain(valued.iter().map(|n| format!("--{n}"))).collect();
         let val_refs: Vec<&str> = val_flags.iter().map(String::as_str).collect();
-        let mut allowed: Vec<String> = val_flags.clone();
-        allowed.push("--json".into());
-        allowed.extend(switches.iter().map(|n| format!("--{n}")));
+        let allowed: Vec<String> = val_flags.iter().cloned().chain(["--json".into()]).chain(switches.iter().map(|n| format!("--{n}"))).collect();
         let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
         let inner = CliArgs::parse(&strs, &val_refs)?;
         inner.reject_unknown(&allowed_refs)?;
-        for s in switches.iter().copied().chain(["json"]) {
-            ensure!(!inner.values.contains_key(&format!("--{s}")), "Unknown option --{s}");
-        }
+        for s in switches.iter().copied().chain(["json"]) { ensure!(!inner.values.contains_key(&format!("--{s}")), "Unknown option --{s}"); }
         Ok(Args { inner })
     }
     fn get(&self, name: &str) -> Option<String> { self.inner.opt(&format!("--{name}")).map(str::to_owned) }
@@ -1144,15 +1085,7 @@ pub fn run_pr(project: &Path, args: &[OsString]) -> Result<u8> {
                     ensure!(buf.len() <= MAX_BODY_FILE_BYTES, "PR body from stdin exceeds {} KiB limit", MAX_BODY_FILE_BYTES >> 10);
                     String::from_utf8(buf).context("PR body from stdin is not valid UTF-8")?
                 }
-                (None, Some(f)) => {
-                    let p = Path::new(&f);
-                    let meta = std::fs::symlink_metadata(p).with_context(|| format!("Could not read {f}"))?;
-                    ensure!(!upath::is_symlink_or_reparse(p) && meta.is_file(), "{f} must be a regular file (not a symlink)");
-                    ensure!(meta.len() <= MAX_BODY_FILE_BYTES as u64, "{f} exceeds {} KiB limit", MAX_BODY_FILE_BYTES >> 10);
-                    let buf = fsx::read_capped(p, MAX_BODY_FILE_BYTES + 1).with_context(|| format!("Could not read {f}"))?;
-                    ensure!(buf.len() <= MAX_BODY_FILE_BYTES, "{f} exceeds {} KiB limit", MAX_BODY_FILE_BYTES >> 10);
-                    String::from_utf8(buf).with_context(|| format!("{f} is not valid UTF-8"))?
-                }
+                (None, Some(f)) => fsx::read_regular_utf8_capped(Path::new(&f), MAX_BODY_FILE_BYTES, "PR body file")?,
                 (None, None) => String::new(),
             };
             let made = client.create(&CreateOptions { head, base: a.get("base"), title, body, draft: a.has("draft"), push: a.has("push") })?;

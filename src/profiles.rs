@@ -3,9 +3,9 @@
 //! Adapted from `src/profiles.ts`, `src/strict-attest.ts`, `src/strict-claude.ts`, and
 //! `src/profile-editor.ts` (r-spring/entomatical `development/entomatica` at 1a7e7f0, GNU GPL v3).
 use crate::util::cli::CliArgs;
-use crate::util::fsx::{atomic_write, atomic_write_private, read_capped, remove_if_exists};
+use crate::util::fsx::{read_regular_utf8_capped, remove_if_exists, write_json_atomic, write_json_atomic_private};
 use crate::util::hash::sha256_hex;
-use crate::util::path::{ensure_private_dir, is_symlink_or_reparse, is_windows_reserved_name};
+use crate::util::path::{is_symlink_or_reparse, is_windows_reserved_name};
 use crate::util::redact::redact_text;
 use crate::util::text::strip_bom;
 use crate::util::time::{format_utc_iso, now_i64};
@@ -55,12 +55,9 @@ impl ProfileScope {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderCapabilities {
-    #[serde(default)] pub mcp_allow: Vec<String>,
-    #[serde(default)] pub mcp_deny: Vec<String>,
-    #[serde(default)] pub skills_allow: Vec<String>,
-    #[serde(default)] pub skills_deny: Vec<String>,
-    #[serde(default)] pub plugins_allow: Vec<String>,
-    #[serde(default)] pub plugins_deny: Vec<String>,
+    #[serde(default)] pub mcp_allow: Vec<String>, #[serde(default)] pub mcp_deny: Vec<String>,
+    #[serde(default)] pub skills_allow: Vec<String>, #[serde(default)] pub skills_deny: Vec<String>,
+    #[serde(default)] pub plugins_allow: Vec<String>, #[serde(default)] pub plugins_deny: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub credentials: Vec<String>,
 }
 
@@ -84,12 +81,9 @@ impl ProviderCapabilities {
 #[serde(deny_unknown_fields)]
 pub struct CapabilityProfile {
     #[serde(default = "default_schema_version")] pub schema_version: u32,
-    pub name: String,
-    #[serde(default)] pub description: String,
-    #[serde(default)] pub strict: bool,
+    pub name: String, #[serde(default)] pub description: String, #[serde(default)] pub strict: bool,
     #[serde(default)] pub providers: BTreeMap<String, ProviderCapabilities>,
-    #[serde(default)] pub notes: String,
-    #[serde(default)] pub updated_at: String,
+    #[serde(default)] pub notes: String, #[serde(default)] pub updated_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,33 +407,14 @@ fn ensure_not_symlink(path: &Path) -> Result<()> {
 }
 
 fn read_profile_text_capped(path: &Path) -> Result<String> {
-    let meta = fs::symlink_metadata(path).with_context(|| format!("reading {}", path.display()))?;
-    ensure_not_symlink(path)?;
-    ensure!(meta.is_file(), "Expected a regular file at {}.", path.display());
-    ensure!(meta.len() <= MAX_PROFILE_BYTES as u64, "{} exceeds {} bytes.", path.display(), MAX_PROFILE_BYTES);
-    let bytes = read_capped(path, MAX_PROFILE_BYTES + 1)?;
-    ensure!(bytes.len() <= MAX_PROFILE_BYTES, "{} exceeds {} bytes.", path.display(), MAX_PROFILE_BYTES);
-    let text = String::from_utf8(bytes).with_context(|| format!("{} is not valid UTF-8", path.display()))?;
-    Ok(strip_bom(&text).to_owned())
+    Ok(strip_bom(&read_regular_utf8_capped(path, MAX_PROFILE_BYTES, "profile")?).to_owned())
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T, private: bool) -> Result<()> {
     let parent = path.parent().context("profile path has no parent directory")?;
     ensure_not_symlink(path)?;
     if parent.exists() { ensure_not_symlink(parent)?; }
-    if private {
-        ensure_private_dir(parent)?;
-    } else if !parent.as_os_str().is_empty() {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    ensure_not_symlink(parent)?;
-    let mut bytes = serde_json::to_vec_pretty(value)?;
-    bytes.push(b'\n');
-    if private {
-        atomic_write_private(path, &bytes)
-    } else {
-        atomic_write(path, &bytes)
-    }
+    if private { write_json_atomic_private(path, value, true) } else { write_json_atomic(path, value, true) }
 }
 
 /// Held from reading a file that several commands change until it is written back, so none of them
@@ -447,7 +422,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T, private: bool) -> Result<()>
 fn lock_beside(path: &Path, private: bool) -> Result<File> {
     let parent = path.parent().context("profile path has no parent directory")?;
     if parent.exists() { ensure_not_symlink(parent)?; }
-    if private { ensure_private_dir(parent)?; } else { fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?; }
+    if private { crate::util::path::ensure_private_dir(parent)?; } else { fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?; }
     ensure_not_symlink(parent)?;
     let lock = path.with_extension("lock");
     ensure_not_symlink(&lock)?;
@@ -625,10 +600,7 @@ pub fn list_profiles(home: &Path, project: Option<&Path>, hash_fn: fn(&[u8]) -> 
 
 /// Lists all visible capability profiles with their full [`CapabilityProfile`] bodies inline.
 pub fn list_full(home: &Path, project: Option<&Path>, hash_fn: fn(&[u8]) -> String) -> Result<Vec<ProfileFull>> {
-    Ok(collect_profiles(home, project, hash_fn)?
-        .into_iter()
-        .map(|(summary, profile)| ProfileFull { summary, profile })
-        .collect())
+    Ok(collect_profiles(home, project, hash_fn)?.into_iter().map(|(summary, profile)| ProfileFull { summary, profile }).collect())
 }
 
 // --- Attestations, start gate & task application ---
@@ -790,6 +762,13 @@ fn refuse_from_session(caller: Option<u32>, verb: &str) -> Result<()> {
     ensure!(caller.is_none(), "Refusing `profiles {verb}` from agent session (task #{}): only the user may modify, delete, or verify capability profiles.", caller.unwrap_or(0));
     Ok(())
 }
+fn parse_scope(a: &CliArgs) -> Result<ProfileScope> {
+    a.opt("--scope").map(ProfileScope::parse_writable).transpose()?.unwrap_or(ProfileScope::Personal)
+}
+fn one_pos<'a>(a: &'a CliArgs, usage: &str) -> Result<&'a str> {
+    ensure!(a.positional.len() == 1, "{usage}");
+    Ok(&a.positional[0])
+}
 fn load_profile_req(home: &Path, project: Option<&Path>, name: &str) -> Result<ResolvedProfile> {
     load_profile(home, project, name)?.with_context(|| format!("No capability profile or template named {name:?}."))
 }
@@ -798,21 +777,23 @@ pub fn cli(home: &Path, project: Option<&Path>, caller: Option<u32>, args: &[Str
     let Some((verb, rest)) = args.split_first() else {
         bail!("Usage: entomatica profiles <list|show|save|delete|verify|templates|apply|check> [OPTIONS]");
     };
+    let fmt_item = |i: &ProfileSummary| {
+        let tag = if !i.strict { String::new() } else if i.verified_providers.is_empty() { " [unverified]".to_owned() } else { format!(" [verified: {}]", i.verified_providers.join(",")) };
+        format!("{} ({}, {}, {}){tag}", i.name, i.scope.as_str(), if i.strict { "strict" } else { "standard" }, short_digest(&i.digest))
+    };
     match verb.as_str() {
         "list" => {
             let a = parse_opts(rest, &[], &["--json", "--full"])?;
             ensure!(a.positional.is_empty(), "Usage: profiles list [--full] [--json]");
-            let fmt_item = |i: &ProfileSummary| {
-                let tag = if !i.strict { String::new() } else if i.verified_providers.is_empty() { " [unverified]".to_owned() } else { format!(" [verified: {}]", i.verified_providers.join(",")) };
-                format!("{} ({}, {}, {}){tag}", i.name, i.scope.as_str(), if i.strict { "strict" } else { "standard" }, short_digest(&i.digest))
-            };
             const EMPTY: &str = "No saved capability profiles. Run `entomatica profiles templates` to inspect built-in presets.";
+            let full = collect_profiles(home, project, hash_fn)?;
+            let text = || if full.is_empty() { EMPTY.to_owned() } else { full.iter().map(|(s, _)| fmt_item(s)).collect::<Vec<_>>().join("\n") };
             if a.has("--full") {
-                let items = list_full(home, project, hash_fn)?;
-                fmt_out(a.has("--json"), &items, || if items.is_empty() { EMPTY.to_owned() } else { items.iter().map(|f| fmt_item(&f.summary)).collect::<Vec<_>>().join("\n") })
+                let items: Vec<ProfileFull> = full.into_iter().map(|(summary, profile)| ProfileFull { summary, profile }).collect();
+                fmt_out(a.has("--json"), &items, text)
             } else {
-                let items = list_profiles(home, project, hash_fn)?;
-                fmt_out(a.has("--json"), &items, || if items.is_empty() { EMPTY.to_owned() } else { items.iter().map(fmt_item).collect::<Vec<_>>().join("\n") })
+                let items: Vec<ProfileSummary> = full.into_iter().map(|(s, _)| s).collect();
+                fmt_out(a.has("--json"), &items, text)
             }
         }
         "templates" => {
@@ -827,16 +808,13 @@ pub fn cli(home: &Path, project: Option<&Path>, caller: Option<u32>, args: &[Str
         }
         "show" => {
             let a = parse_opts(rest, &[], &["--json"])?;
-            ensure!(a.positional.len() == 1, "Usage: profiles show NAME [--json]");
-            let resolved = load_profile_req(home, project, &a.positional[0])?;
+            let resolved = load_profile_req(home, project, one_pos(&a, "Usage: profiles show NAME [--json]")?)?;
             let (digest, att_file) = (digest_validated(&resolved.profile, hash_fn)?, load_attestation_file(home, &resolved.profile.name)?);
-            let mut attestations = serde_json::Map::new();
-            for provider in resolved.profile.providers.keys() {
-                if let Some(att) = att_file.providers.get(provider) {
-                    let ok = att.profile == resolved.profile.name && att.provider == *provider && att.digest == digest;
-                    attestations.insert(provider.clone(), json!({ "verified": ok, "stale": !ok, "digest": &att.digest, "verified_at": &att.verified_at, "note": &att.note }));
-                }
-            }
+            let attestations: serde_json::Map<String, Value> = resolved.profile.providers.keys().filter_map(|provider| {
+                let att = att_file.providers.get(provider)?;
+                let ok = att.profile == resolved.profile.name && att.provider == *provider && att.digest == digest;
+                Some((provider.clone(), json!({ "verified": ok, "stale": !ok, "digest": &att.digest, "verified_at": &att.verified_at, "note": &att.note })))
+            }).collect();
             if a.has("--json") {
                 return Ok(serde_json::to_string_pretty(&json!({ "scope": resolved.scope, "digest": &digest, "profile": &resolved.profile, "attestations": Value::Object(attestations) }))?);
             }
@@ -846,15 +824,14 @@ pub fn cli(home: &Path, project: Option<&Path>, caller: Option<u32>, args: &[Str
             if !p.notes.is_empty() { out.push_str(&format!("\nNotes: {}", p.notes)); }
             for (provider, caps) in &p.providers {
                 let tag = match attestations.get(provider).and_then(|v| v["verified"].as_bool()) { Some(true) => " [verified]", Some(false) => " [stale]", None if p.strict => " [unverified]", None => "" };
-                let counts = caps.kinds().map(|(k, al, dn)| format!("{k}(+{}/-{})", al.len(), dn.len())).join(" ");
-                out.push_str(&format!("\n  {provider}{tag}: {counts}"));
+                out.push_str(&format!("\n  {provider}{tag}: {}", caps.kinds().map(|(k, al, dn)| format!("{k}(+{}/-{})", al.len(), dn.len())).join(" ")));
             }
             Ok(out)
         }
         "save" => {
             refuse_from_session(caller, "save")?;
             let a = parse_opts(rest, &["--file", "--data", "--data-file", "--scope"], &["--json"])?;
-            let scope = a.opt("--scope").map(ProfileScope::parse_writable).transpose()?.unwrap_or(ProfileScope::Personal);
+            let scope = parse_scope(&a)?;
             let sources = usize::from(a.opt("--file").is_some()) + usize::from(a.opt("--data-file").is_some()) + usize::from(a.opt("--data").is_some()) + usize::from(!a.positional.is_empty());
             ensure!(sources <= 1, "Pass only one of --file, --data-file, --data, or inline JSON.");
             let raw_json = if let Some(file) = a.opt("--file").or_else(|| a.opt("--data-file")) { read_profile_text_capped(Path::new(file)).with_context(|| format!("reading profile file {file}"))? }
@@ -870,16 +847,15 @@ pub fn cli(home: &Path, project: Option<&Path>, caller: Option<u32>, args: &[Str
         "delete" => {
             refuse_from_session(caller, "delete")?;
             let a = parse_opts(rest, &["--scope"], &["--json"])?;
-            ensure!(a.positional.len() == 1, "Usage: profiles delete NAME [--scope personal|board] [--json]");
-            let scope = a.opt("--scope").map(ProfileScope::parse_writable).transpose()?.unwrap_or(ProfileScope::Personal);
-            delete_profile(home, project, scope, &a.positional[0])?;
-            fmt_out(a.has("--json"), &json!({ "deleted": true, "scope": scope, "name": &a.positional[0] }), || format!("Deleted {} profile {:?}.", scope.as_str(), a.positional[0]))
+            let name = one_pos(&a, "Usage: profiles delete NAME [--scope personal|board] [--json]")?;
+            let scope = parse_scope(&a)?;
+            delete_profile(home, project, scope, name)?;
+            fmt_out(a.has("--json"), &json!({ "deleted": true, "scope": scope, "name": name }), || format!("Deleted {} profile {name:?}.", scope.as_str()))
         }
         "verify" => {
             refuse_from_session(caller, "verify")?;
             let a = parse_opts(rest, &["--provider", "--note", "--cli-version"], &["--json"])?;
-            ensure!(a.positional.len() == 1, "Usage: profiles verify NAME [--provider P] [--note TEXT] [--cli-version V] [--json]");
-            let resolved = load_profile_req(home, project, &a.positional[0])?;
+            let resolved = load_profile_req(home, project, one_pos(&a, "Usage: profiles verify NAME [--provider P] [--note TEXT] [--cli-version V] [--json]")?)?;
             let targets: Vec<&str> = match a.opt("--provider") {
                 Some(p) => vec![p],
                 None => { ensure!(!resolved.profile.providers.is_empty(), "Profile {:?} has no providers configured to verify.", resolved.profile.name); resolved.profile.providers.keys().map(String::as_str).collect() }
@@ -902,9 +878,9 @@ pub fn cli(home: &Path, project: Option<&Path>, caller: Option<u32>, args: &[Str
         }
         "check" => {
             let a = parse_opts(rest, &["--provider"], &["--json"])?;
-            ensure!(a.positional.len() == 1, "Usage: profiles check NAME --provider P [--json]");
+            let name = one_pos(&a, "Usage: profiles check NAME --provider P [--json]")?;
             let provider = a.opt("--provider").context("profiles check requires --provider claude|codex|grok|antigravity.")?;
-            let resolved = load_profile_req(home, project, &a.positional[0])?;
+            let resolved = load_profile_req(home, project, name)?;
             let result = check_start(home, &resolved.profile, provider, hash_fn)?;
             fmt_out(a.has("--json"), &result, || match &result {
                 StartCheck::AllowedNonStrict { digest } => format!("Profile {:?} ({provider}) allowed (non-strict, digest {}).", resolved.profile.name, short_digest(digest)),

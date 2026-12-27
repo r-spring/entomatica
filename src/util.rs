@@ -49,18 +49,18 @@ pub mod time {
         era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + i64::from(doy) - 719_468
     }
 
+    fn parse_digits<T: std::str::FromStr>(t: &str, a: usize, z: usize) -> Option<T> {
+        t.get(a..z).filter(|p| p.bytes().all(|c| c.is_ascii_digit()))?.parse().ok()
+    }
+
     /// Parses ISO-8601 into Unix seconds, validating real calendar days, leap years, time, and offset.
     pub fn parse_iso8601_secs(s: &str) -> Option<i64> {
         let t = s.trim();
         let b = t.as_bytes();
-        if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ')
-            || b[13] != b':' || b[16] != b':' { return None; }
-        let num = |a, z| t.get(a..z).filter(|p| p.bytes().all(|c| c.is_ascii_digit()))?.parse::<i64>().ok();
-        let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
-        let (hour, min, sec) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
-        let (month_u, day_u) = (u32::try_from(month).ok()?, u32::try_from(day).ok()?);
-        let max_day = max_day_in_month(year, month_u)?;
-        if !(1..=max_day).contains(&day_u) || hour > 23 || min > 59 || sec > 59 { return None; }
+        if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' { return None; }
+        let (year, month_u, day_u): (i64, u32, u32) = (parse_digits(t, 0, 4)?, parse_digits(t, 5, 7)?, parse_digits(t, 8, 10)?);
+        let (hour, min, sec): (i64, i64, i64) = (parse_digits(t, 11, 13)?, parse_digits(t, 14, 16)?, parse_digits(t, 17, 19)?);
+        if !(1..=max_day_in_month(year, month_u)?).contains(&day_u) || hour > 23 || min > 59 || sec > 59 { return None; }
         let mut rest = &t[19..];
         if let Some(frac) = rest.strip_prefix('.') {
             let after = frac.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -86,14 +86,7 @@ pub mod time {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct LocalTime {
-        pub year: i32,
-        pub month: u32,
-        pub day: u32,
-        pub hour: u32,
-        pub min: u32,
-        pub sec: u32,
-    }
+    pub struct LocalTime { pub year: i32, pub month: u32, pub day: u32, pub hour: u32, pub min: u32, pub sec: u32 }
 
     #[cfg(windows)]
     mod win_tz {
@@ -110,122 +103,63 @@ pub mod time {
     }
 
     pub fn local_parts(secs: i64) -> Option<LocalTime> {
-        #[cfg(unix)]
-        {
+        #[cfg(unix)] {
             let t = libc::time_t::try_from(secs).ok()?;
             // SAFETY: localtime_r writes to a stack-allocated libc::tm and is thread-safe.
             unsafe {
                 let mut tm: libc::tm = std::mem::zeroed();
                 if libc::localtime_r(&t, &mut tm).is_null() { return None; }
-                Some(LocalTime {
-                    year: tm.tm_year + 1900,
-                    month: (tm.tm_mon + 1) as u32,
-                    day: tm.tm_mday as u32,
-                    hour: tm.tm_hour as u32,
-                    min: tm.tm_min as u32,
-                    sec: tm.tm_sec as u32,
-                })
+                Some(LocalTime { year: tm.tm_year + 1900, month: (tm.tm_mon + 1) as u32, day: tm.tm_mday as u32, hour: tm.tm_hour as u32, min: tm.tm_min as u32, sec: tm.tm_sec as u32 })
             }
         }
-        #[cfg(windows)]
-        {
+        #[cfg(windows)] {
             let ticks = u64::try_from(secs.checked_add(win_tz::EPOCH_DIFF_SECS)?).ok()?.checked_mul(10_000_000)?;
-            let ft = win_tz::FileTime { low: ticks as u32, high: (ticks >> 32) as u32 };
-            let (mut utc, mut loc) = (win_tz::SysTime::default(), win_tz::SysTime::default());
+            let (ft, mut utc, mut loc) = (win_tz::FileTime { low: ticks as u32, high: (ticks >> 32) as u32 }, win_tz::SysTime::default(), win_tz::SysTime::default());
             // SAFETY: plain stack structs matching FILETIME and SYSTEMTIME.
-            unsafe {
-                if win_tz::FileTimeToSystemTime(&ft, &mut utc) == 0
-                    || win_tz::SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut loc) == 0
-                {
-                    return None;
-                }
-            }
-            Some(LocalTime {
-                year: i32::from(loc.y),
-                month: u32::from(loc.mo),
-                day: u32::from(loc.d),
-                hour: u32::from(loc.h),
-                min: u32::from(loc.mi),
-                sec: u32::from(loc.s),
-            })
+            unsafe { if win_tz::FileTimeToSystemTime(&ft, &mut utc) == 0 || win_tz::SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut loc) == 0 { return None; } }
+            Some(LocalTime { year: i32::from(loc.y), month: u32::from(loc.mo), day: u32::from(loc.d), hour: u32::from(loc.h), min: u32::from(loc.mi), sec: u32::from(loc.s) })
         }
     }
 
     pub fn local_to_unix(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Option<i64> {
-        let max_day = max_day_in_month(i64::from(year), month)?;
-        if !(1..=max_day).contains(&day) || hour > 23 || min > 59 || sec > 59 { return None; }
-        #[cfg(unix)]
-        {
+        if !(1..=max_day_in_month(i64::from(year), month)?).contains(&day) || hour > 23 || min > 59 || sec > 59 { return None; }
+        #[cfg(unix)] {
             // SAFETY: mktime reads and normalizes a stack-allocated libc::tm.
             unsafe {
                 let mut tm: libc::tm = std::mem::zeroed();
-                tm.tm_year = year.checked_sub(1900)?;
-                tm.tm_mon = (month - 1) as libc::c_int;
-                tm.tm_mday = day as libc::c_int;
-                tm.tm_hour = hour as libc::c_int;
-                tm.tm_min = min as libc::c_int;
-                tm.tm_sec = sec as libc::c_int;
-                tm.tm_isdst = -1;
+                (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_isdst) = (year.checked_sub(1900)?, (month - 1) as libc::c_int, day as libc::c_int, hour as libc::c_int, min as libc::c_int, sec as libc::c_int, -1);
                 let t = libc::mktime(&mut tm);
-                if t == -1 { return None; }
-                Some(t as i64)
+                (t != -1).then_some(t as i64)
             }
         }
-        #[cfg(windows)]
-        {
+        #[cfg(windows)] {
             if !(1601..=9999).contains(&year) { return None; }
-            let loc = win_tz::SysTime {
-                y: year as u16, mo: month as u16, dow: 0, d: day as u16,
-                h: hour as u16, mi: min as u16, s: sec as u16, ms: 0,
-            };
+            let loc = win_tz::SysTime { y: year as u16, mo: month as u16, dow: 0, d: day as u16, h: hour as u16, mi: min as u16, s: sec as u16, ms: 0 };
             let (mut utc, mut ft) = (win_tz::SysTime::default(), win_tz::FileTime::default());
             // SAFETY: plain stack structs matching SYSTEMTIME and FILETIME.
-            unsafe {
-                if win_tz::TzSpecificLocalTimeToSystemTime(std::ptr::null(), &loc, &mut utc) == 0
-                    || win_tz::SystemTimeToFileTime(&utc, &mut ft) == 0
-                {
-                    return None;
-                }
-            }
-            let ticks = (u64::from(ft.high) << 32) | u64::from(ft.low);
-            Some((ticks / 10_000_000) as i64 - win_tz::EPOCH_DIFF_SECS)
+            unsafe { if win_tz::TzSpecificLocalTimeToSystemTime(std::ptr::null(), &loc, &mut utc) == 0 || win_tz::SystemTimeToFileTime(&utc, &mut ft) == 0 { return None; } }
+            Some((((u64::from(ft.high) << 32) | u64::from(ft.low)) / 10_000_000) as i64 - win_tz::EPOCH_DIFF_SECS)
         }
     }
 
-    pub fn local_hhmm(secs: i64) -> String {
-        match local_parts(secs) {
-            Some(p) => format!("{:02}:{:02}", p.hour, p.min),
-            None => "00:00".to_owned(),
-        }
-    }
-
-    pub fn local_day(secs: i64) -> String {
-        match local_parts(secs) {
-            Some(p) => format!("{:04}-{:02}-{:02}", p.year, p.month, p.day),
-            None => format_utc_day(secs),
-        }
-    }
+    pub fn local_hhmm(secs: i64) -> String { local_parts(secs).map_or_else(|| "00:00".to_owned(), |p| format!("{:02}:{:02}", p.hour, p.min)) }
+    pub fn local_day(secs: i64) -> String { local_parts(secs).map_or_else(|| format_utc_day(secs), |p| format!("{:04}-{:02}-{:02}", p.year, p.month, p.day)) }
 
     pub fn format_local(secs: i64, fmt: &str) -> String {
         use std::fmt::Write as _;
         let Some(p) = local_parts(secs) else { return String::new() };
-        let mut out = String::with_capacity(fmt.len() + 8);
-        let mut chars = fmt.chars();
+        let (mut out, mut chars) = (String::with_capacity(fmt.len() + 8), fmt.chars());
         while let Some(c) = chars.next() {
-            if c == '%' {
-                match chars.next() {
-                    Some('Y') => { let _ = write!(out, "{:04}", p.year); }
-                    Some('m') => { let _ = write!(out, "{:02}", p.month); }
-                    Some('d') => { let _ = write!(out, "{:02}", p.day); }
-                    Some('H') => { let _ = write!(out, "{:02}", p.hour); }
-                    Some('M') => { let _ = write!(out, "{:02}", p.min); }
-                    Some('S') => { let _ = write!(out, "{:02}", p.sec); }
-                    Some('%') => out.push('%'),
-                    Some(other) => { out.push('%'); out.push(other); }
-                    None => out.push('%'),
-                }
-            } else {
-                out.push(c);
+            if c != '%' { out.push(c); continue; }
+            match chars.next() {
+                Some('Y') => { let _ = write!(out, "{:04}", p.year); }
+                Some('m') => { let _ = write!(out, "{:02}", p.month); }
+                Some('d') => { let _ = write!(out, "{:02}", p.day); }
+                Some('H') => { let _ = write!(out, "{:02}", p.hour); }
+                Some('M') => { let _ = write!(out, "{:02}", p.min); }
+                Some('S') => { let _ = write!(out, "{:02}", p.sec); }
+                Some('%') | None => out.push('%'),
+                Some(other) => { out.push('%'); out.push(other); }
             }
         }
         out
@@ -236,20 +170,11 @@ pub mod time {
         let t = written.trim();
         let b = t.as_bytes();
         if b.len() < 10 || b[4] != b'-' || b[7] != b'-' { return None; }
-        let num = |a, z| t.get(a..z).filter(|p| p.bytes().all(|c| c.is_ascii_digit()))?.parse::<u32>().ok();
-        let year = t.get(0..4).filter(|p| p.bytes().all(|c| c.is_ascii_digit()))?.parse::<i32>().ok()?;
-        let (month, day) = (num(5, 7)?, num(8, 10)?);
-        let (hour, min, sec) = if b.len() == 10 {
-            (0, 0, 0)
-        } else {
+        let (year, month, day): (i32, u32, u32) = (parse_digits(t, 0, 4)?, parse_digits(t, 5, 7)?, parse_digits(t, 8, 10)?);
+        let (hour, min, sec) = if b.len() == 10 { (0, 0, 0) } else {
             if !matches!(b[10], b' ' | b'T' | b't') || b.len() < 16 || b[13] != b':' { return None; }
-            let (h, m) = (num(11, 13)?, num(14, 16)?);
-            let (s, mut rest) = if b.len() == 16 {
-                (0, "")
-            } else {
-                if b.len() < 19 || b[16] != b':' { return None; }
-                (num(17, 19)?, &t[19..])
-            };
+            let (h, m): (u32, u32) = (parse_digits(t, 11, 13)?, parse_digits(t, 14, 16)?);
+            let (s, mut rest) = if b.len() == 16 { (0, "") } else { if b.len() < 19 || b[16] != b':' { return None; } (parse_digits(t, 17, 19)?, &t[19..]) };
             if let Some(frac) = rest.strip_prefix('.') {
                 let after = frac.trim_start_matches(|c: char| c.is_ascii_digit());
                 if after.len() == frac.len() { return None; }
@@ -1075,12 +1000,8 @@ pub mod proc {
         let timed_out_now = matches!(&wait_res, Ok((_, true)) | Err(_));
         let drain_grace = if timed_out_now { Duration::from_millis(250) } else { Duration::from_secs(2) };
         if let Some(rx) = writer_rx { let _ = rx.recv_timeout(drain_grace); }
-        let (stdout, stdout_truncated) = out_rx
-            .and_then(|rx| rx.recv_timeout(drain_grace).ok())
-            .unwrap_or_else(|| (Vec::new(), timed_out_now));
-        let (stderr, stderr_truncated) = err_rx
-            .and_then(|rx| rx.recv_timeout(drain_grace).ok())
-            .unwrap_or_else(|| (Vec::new(), timed_out_now));
+        let (stdout, stdout_truncated) = out_rx.and_then(|rx| rx.recv_timeout(drain_grace).ok()).unwrap_or_else(|| (Vec::new(), timed_out_now));
+        let (stderr, stderr_truncated) = err_rx.and_then(|rx| rx.recv_timeout(drain_grace).ok()).unwrap_or_else(|| (Vec::new(), timed_out_now));
         let (exit_code, timed_out) = wait_res?;
         Ok(RunResult { exit_code, stdout, stderr, stdout_truncated, stderr_truncated, timed_out })
     }
@@ -1182,41 +1103,25 @@ pub mod cli {
         pub fn opt(&self, flag: &str) -> Option<&str> { self.values.get(flag).and_then(|v| v.last()).map(String::as_str) }
         pub fn all(&self, flag: &str) -> &[String] { self.values.get(flag).map_or(&[], Vec::as_slice) }
 
-        fn opt_parse<T: FromStr>(&self, flag: &str) -> Result<Option<T>>
-        where
-            T::Err: std::error::Error + Send + Sync + 'static,
-        {
-            self.opt(flag)
-                .map(|s| s.trim().parse::<T>().with_context(|| format!("{flag} expects a whole number, not {s:?}")))
-                .transpose()
+        pub fn opt_parse<T: FromStr>(&self, flag: &str) -> Result<Option<T>> where T::Err: std::error::Error + Send + Sync + 'static {
+            self.opt(flag).map(|s| s.trim().parse::<T>().with_context(|| format!("{flag} expects a whole number, not {s:?}"))).transpose()
         }
-
         pub fn opt_u32(&self, flag: &str) -> Result<Option<u32>> { self.opt_parse(flag) }
         pub fn opt_u64(&self, flag: &str) -> Result<Option<u64>> { self.opt_parse(flag) }
         pub fn opt_usize(&self, flag: &str) -> Result<Option<usize>> { self.opt_parse(flag) }
-
         pub fn opt_enum<'a>(&self, flag: &str, allowed: &[&'a str]) -> Result<Option<&'a str>> {
             let Some(raw) = self.opt(flag) else { return Ok(None) };
-            let trimmed = raw.trim();
-            if let Some(&m) = allowed.iter().find(|a| a.eq_ignore_ascii_case(trimmed)) { return Ok(Some(m)); }
-            bail!("{flag} must be one of {}, not {raw:?}", allowed.join(", "))
+            allowed.iter().find(|a| a.eq_ignore_ascii_case(raw.trim())).copied().map(Some).with_context(|| format!("{flag} must be one of {}, not {raw:?}", allowed.join(", ")))
         }
-
         pub fn reject_unknown(&self, allowed: &[&str]) -> Result<()> {
-            for f in &self.flags {
-                if !allowed.contains(&f.as_str()) { bail!("Unknown option {f}"); }
-            }
+            if let Some(f) = self.flags.iter().find(|f| !allowed.contains(&f.as_str())) { bail!("Unknown option {f}"); }
             Ok(())
         }
     }
 
     pub fn emit<T: Serialize>(as_json: bool, val: &T, text: impl FnOnce() -> String) -> Result<()> {
-        if as_json {
-            println!("{}", serde_json::to_string_pretty(val)?);
-        } else {
-            let s = text();
-            if !s.is_empty() { println!("{s}"); }
-        }
+        if as_json { println!("{}", serde_json::to_string_pretty(val)?); }
+        else { let s = text(); if !s.is_empty() { println!("{s}"); } }
         Ok(())
     }
 }

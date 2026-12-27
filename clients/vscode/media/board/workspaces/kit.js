@@ -2,31 +2,17 @@
 // Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
 // GNU GPL version 3 by its LICENSE file): media/board/workspaces/kit.js
 // Changed: delegates DOM/SVG/dialog helpers to core.js/ui.js (el, svgEl, dialogBox); drops dead archive shims.
-const Entomatica = (() => {
+(() => {
   const host = globalThis.Entomatica;
-  const { themes, profiles, views, listsSeen } = host._state;
+  const { themes, profiles, views } = host._state;
   const order = ["needs-input", "review", "running", "queued", "done"];
   const names = { all: "All tasks", ...Object.fromEntries(order.map((k) => [k, STATUS_INFO[k].word])) };
   let active;
-  const getInspected = () => host._state.inspected;
-  const setInspected = (v) => { host._state.inspected = v; };
-
-  // What the shared look holds, and no more: one that was reset is back at its defaults.
-  const loadProfiles = (recs) => { profiles.clear(); for (const [id, r] of Object.entries(recs || {})) if (themes.has(id)) try { profiles.set(id, WorkspaceEditor.validate(themes.get(id), structuredClone(r))); } catch { /* ignore */ } };
-  // A kept list is taken when this page has none, and again whenever another board changed it.
-  const seeList = host.seeList;
-  const loadLists = (saved) => {
-    for (const [id, lists] of Object.entries(saved || {})) if (themes.has(id) && lists) {
-      const v = views.get(id) || {}; views.set(id, v);
-      for (const [k, ids] of Object.entries(lists)) if (Array.isArray(ids) && ids.every((x) => typeof x === "string") && (seeList(id, k, ids) || !Object.hasOwn(v, k))) v[k] = [...new Set(ids)];
-    }
-  };
-  const nameOf = (id) => (themes.has(id) ? profiles.get(id)?.name || themes.get(id).name : "");
-  const preferences = () => ({ profiles: Object.fromEntries(profiles), views: Object.fromEntries(views), inspected: getInspected() });
+  const getInspected = () => host._state.inspected, setInspected = (v) => { host._state.inspected = v; };
+  const { seeList, loadProfiles, loadLists, nameOf, preferences, logo } = host;
 
   const svg = svgEl;
   const shape = (d) => svgEl("svg", { class: "ws-icon", viewBox: "0 0 24 24", "aria-hidden": "true" }, svgEl("path", { d }));
-  const logo = host.logo;
   const box = (cls, ...kids) => el("div", { cls }, kids);
   const text = (cls, value, tag = "span") => el(tag, { cls, text: value ?? "" });
   const btn = (label, onclick, cls = "", glyph, key) => el("button", { type: "button", cls: `ws-btn ${cls}`, onclick, data: key ? { focusKey: key } : undefined }, glyph, label ? el("span", { text: label }) : null);
@@ -182,5 +168,5 @@ const Entomatica = (() => {
     if (Object.hasOwn(host._state.rawLists, def.id)) loadLists({ [def.id]: host._state.rawLists[def.id] });
     registerLook(def.id, { workspace: def, mount: (root, mode) => (active = build(createUI(def, root, mode))), update: (model, _m, ui) => draw(ui, model), key, unmount, search: () => true, cardOverlay: () => true, toggleOpen: false });
   }
-  return Object.assign(host, { register, themes, preferences, nameOf, capture, restore, loadProfiles, loadLists, updateProfile, box, text, btn, tool, shape, svg, logo, _wsKitReady: true });
+  Object.assign(host, { register, themes, preferences, nameOf, capture, restore, loadProfiles, loadLists, updateProfile, box, text, btn, tool, shape, svg, logo, _wsKitReady: true });
 })();

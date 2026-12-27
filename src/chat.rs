@@ -141,24 +141,11 @@ pub fn read(conn: &Connection, opts: &ReadOptions) -> Result<Vec<ChatMessage>> {
     let map_row = |r: &rusqlite::Row<'_>| Ok(ChatMessage {
         id: r.get(0)?, at: r.get(1)?, sender_task: r.get(2)?, channel: r.get(3)?, priority: r.get::<_, i64>(4)? != 0, body: r.get(5)?,
     });
-    let mut list = match opts.card {
-        None => {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, at, sender_task, channel, priority, body FROM chat WHERE id > ?1 AND (?2 = 0 OR priority = 1) ORDER BY id DESC LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![since, pri, limit], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        }
-        Some(card) => {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, at, sender_task, channel, priority, body FROM chat
-                 WHERE id > ?1 AND (?2 = 0 OR priority = 1)
-                   AND (channel = 'all' OR sender_task = ?3 OR id IN (SELECT msg_id FROM chat_targets WHERE task_id = ?3))
-                 ORDER BY id DESC LIMIT ?4",
-            )?;
-            let rows = stmt.query_map(params![since, pri, card, limit], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        }
+    let mut list: Vec<ChatMessage> = match opts.card {
+        None => conn.prepare_cached("SELECT id, at, sender_task, channel, priority, body FROM chat WHERE id > ?1 AND (?2 = 0 OR priority = 1) ORDER BY id DESC LIMIT ?3")?
+            .query_map(params![since, pri, limit], map_row)?.collect::<rusqlite::Result<_>>()?,
+        Some(card) => conn.prepare_cached("SELECT id, at, sender_task, channel, priority, body FROM chat WHERE id > ?1 AND (?2 = 0 OR priority = 1) AND (channel = 'all' OR sender_task = ?3 OR id IN (SELECT msg_id FROM chat_targets WHERE task_id = ?3)) ORDER BY id DESC LIMIT ?4")?
+            .query_map(params![since, pri, card, limit], map_row)?.collect::<rusqlite::Result<_>>()?,
     };
     list.reverse();
     Ok(list)
@@ -197,10 +184,7 @@ pub fn cli(conn: &Connection, cards: &[ChatCard], caller: Option<u32>, args: &[S
                 }
             }
             let body = match text_file {
-                Some(p) => {
-                    ensure!(words.is_empty(), "chat post: use either --text-file or message text, not both");
-                    read_regular_utf8_capped(Path::new(&p), CHAT_FILE_CAP, "--text-file")?
-                }
+                Some(p) => { ensure!(words.is_empty(), "chat post: use either --text-file or message text, not both"); read_regular_utf8_capped(Path::new(&p), CHAT_FILE_CAP, "--text-file")? }
                 None => words.join(" "),
             };
             let msg = post(conn, cards, caller, &targets, priority, &body)?;
@@ -211,18 +195,8 @@ pub fn cli(conn: &Connection, cards: &[ChatCard], caller: Option<u32>, args: &[S
             let p = CliArgs::parse(rest, &["--since", "--limit"])?;
             p.reject_unknown(&["--since", "--limit", "--priority", "--mine", "--json"])?;
             if let Some(extra) = p.positional.first() { bail!("chat read: unknown option {extra}"); }
-            let card = if p.has("--mine") {
-                Some(caller.context("chat read: --mine is only available inside a card session")?)
-            } else {
-                None
-            };
-            let opts = ReadOptions {
-                since: p.opt("--since").map(|s| s.parse::<i64>()).transpose()?,
-                limit: p.opt_u32("--limit")?,
-                priority_only: p.has("--priority"),
-                card,
-            };
-            let list = read(conn, &opts)?;
+            let card = if p.has("--mine") { Some(caller.context("chat read: --mine is only available inside a card session")?) } else { None };
+            let list = read(conn, &ReadOptions { since: p.opt("--since").map(|s| s.parse::<i64>()).transpose()?, limit: p.opt_u32("--limit")?, priority_only: p.has("--priority"), card })?;
             let titles: HashMap<u32, &str> = cards.iter().map(|c| (c.id, c.title.as_str())).collect();
             if p.has("--json") { return Ok((serde_json::to_string(&list.iter().map(|m| m.to_ui_with(&titles)).collect::<Vec<_>>())?, Vec::new())); }
             let lines: Vec<String> = list.iter().map(|m| {

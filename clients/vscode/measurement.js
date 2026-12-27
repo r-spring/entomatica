@@ -2,7 +2,7 @@
 
 const os = require('os');
 const path = require('path');
-const { guardTrustedCli } = require('./host-util');
+const { guardTrustedCli, launchGuardedTerminal } = require('./host-util');
 
 // The webview selects an action only. Providers, permissions, how long to keep, and where a summary
 // is saved come from native editor dialogs. Never turn a measurement message into argv.
@@ -111,10 +111,7 @@ async function manage(client, vscode, cliPath, action, webview) {
     // Launch the command directly as a visible foreground process. The engine asks for consent there.
     const args = ['--project', root, 'measure', 'start', ...chosen.flatMap((p) => ['--provider', p.id]),
       ...allowed.map((p) => p.flag), ...(days ? ['--keep', String(days)] : [])];
-    if ([cli, ...args].some((s) => /\$\{|[\x00-\x1f]/.test(s))) return client.warn('Choose a path without control characters or editor variables.');
-    vscode.window.createTerminal({
-      name: 'Entomatica · Measurement', shellPath: cli, shellArgs: args, cwd: root, isTransient: true,
-    }).show();
+    launchGuardedTerminal(vscode, 'Entomatica · Measurement', cli, args, root, client);
     return;
   }
   if (action === 'delete' && !(await client.confirmModal('Delete kept measurements?',

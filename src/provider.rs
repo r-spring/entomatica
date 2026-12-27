@@ -313,13 +313,8 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
     ensure!(task.permission.is_empty() || PERMISSIONS.contains(&task.permission.as_str()), "Unknown permission {}. Use one of: {}", task.permission, PERMISSIONS.join(", "));
     let supported = permissions(&task.provider);
     if !task.permission.is_empty() && !supported.is_empty() {
-        ensure!(
-            supported.iter().any(|(w, ..)| *w == task.permission),
-            "Permission {} is not supported for {}. Use one of: {}",
-            task.permission,
-            task.provider,
-            supported.iter().map(|(w, ..)| *w).collect::<Vec<_>>().join(", ")
-        );
+        ensure!(supported.iter().any(|(w, ..)| *w == task.permission), "Permission {} is not supported for {}. Use one of: {}",
+            task.permission, task.provider, supported.iter().map(|(w, ..)| *w).collect::<Vec<_>>().join(", "));
     }
     let (mut env, unset) = environment(db, task)?;
     if task.provider == "claude" {
@@ -354,18 +349,11 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
                 args.extend(["-a".into(), a.into(), "-s".into(), s.into(), "-c".into(), format!("approvals_reviewer=\"{r}\"")]);
             }
             let raw_eng = plain(&engine()?);
-            let eng = if wsl.is_some() {
-                crate::wsl::to_wsl(&raw_eng.to_string_lossy(), distro)?
-            } else {
-                forward(&raw_eng)
-            };
+            let eng = if wsl.is_some() { crate::wsl::to_wsl(&raw_eng.to_string_lossy(), distro)? } else { forward(&raw_eng) };
             let cmd = if wsl.is_some() || !cfg!(windows) {
                 format!("{} hook codex", text::posix_single_quote(&eng))
             } else {
-                ensure!(
-                    !eng.chars().any(|c| c.is_control() || matches!(c, '"' | '%' | '!')),
-                    "Engine path cannot be safely quoted for Codex hooks on Windows: {eng}"
-                );
+                ensure!(!eng.chars().any(|c| c.is_control() || matches!(c, '"' | '%' | '!')), "Engine path cannot be safely quoted for Codex hooks on Windows: {eng}");
                 format!("\"{eng}\" hook codex")
             };
             let line = toml_escaped(&cmd);
@@ -403,14 +391,11 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
             let is_orch = models::is_antigravity_orchestrator(&task.model);
             push_eq(&mut args, "--model", &task.model);
             if !is_orch { push_eq(&mut args, "--effort", &task.effort); }
-            if is_orch {
-                if let Some(orch) = task.agy_orchestrator.as_ref() {
-                    let kept = models::kept().unwrap_or_default();
-                    if let Some(settings) = models::antigravity_orchestrator_settings(&task.model, orch, kept.get("antigravity"))? {
-                        args.push(format!("--settings={settings}"));
-                    }
-                }
-            }
+    if let Some(orch) = task.agy_orchestrator.as_ref().filter(|_| is_orch) {
+        if let Some(settings) = models::antigravity_orchestrator_settings(&task.model, orch, models::kept().unwrap_or_default().get("antigravity"))? {
+            args.push(format!("--settings={settings}"));
+        }
+    }
             match task.permission.as_str() {
                 "" => {}
                 "edits" => args.push("--mode=accept-edits".into()),

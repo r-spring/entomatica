@@ -220,19 +220,7 @@ fn scan_vars<'a>(mut rest: &'a str, mut on_literal: impl FnMut(&'a str), mut on_
 }
 fn fill(text: &str, mut put: impl FnMut(&str, &mut String) -> bool) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(open) = rest.find("{{") {
-        let inner = &rest[open + 2..];
-        match inner.find("}}") {
-            Some(close) if is_var(inner[..close].trim()) => {
-                out.push_str(&rest[..open]);
-                if !put(inner[..close].trim(), &mut out) { out.push_str(&rest[open..open + close + 4]); }
-                rest = &inner[close + 2..];
-            }
-            _ => { out.push_str(&rest[..open + 2]); rest = inner; }
-        }
-    }
-    out.push_str(rest);
+    scan_vars(text, |lit| out.push_str(lit), |name, raw| if !put(name, &mut out) { out.push_str(raw); });
     out
 }
 fn placeholders(text: &str, names: &mut Vec<String>) {
@@ -288,16 +276,9 @@ impl<'a> Obj<'a> {
         None
     }
     fn settings(&self, e: &mut Errs) -> [Option<String>; 4] {
-        let account = self.opt_text(e, "account", 200, true, true);
-        let model = self.opt_text(e, "model", 200, true, true);
-        let effort = self.opt_text(e, "effort", 200, true, true);
+        let [account, model, effort] = ["account", "model", "effort"].map(|k| self.opt_text(e, k, 200, true, true));
         let permission = self.opt_text(e, "permission", 200, true, true).and_then(|p| {
-            if PERMISSIONS.contains(&p.as_str()) {
-                Some(p)
-            } else {
-                e.push(format!("{} must be one of: {}.", self.label("permission"), PERMISSIONS.join(", ")));
-                None
-            }
+            if PERMISSIONS.contains(&p.as_str()) { Some(p) } else { e.push(format!("{} must be one of: {}.", self.label("permission"), PERMISSIONS.join(", "))); None }
         });
         [account, model, effort, permission]
     }
@@ -657,39 +638,17 @@ fn is_std_sha256(hash: HashFn) -> bool {
         && hash(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 }
 
-fn hash_file_bounded(path: &Path, cap: u64, what: &str, hash: HashFn) -> Result<String> {
-    if !is_std_sha256(hash) {
-        return Ok(hash(&read_bounded(path, cap, what)?));
-    }
-    let meta = fs::metadata(path).with_context(|| format!("Cannot read {what} {}", path.display()))?;
-    ensure!(meta.len() <= cap, "{what} {} is larger than {} MiB.", path.display(), cap >> 20);
-    let mut f = fs::File::open(path).with_context(|| format!("Cannot read {what} {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut chunk = [0u8; 64 << 10];
-    let mut seen = 0u64;
-    loop {
-        let n = f.read(&mut chunk).with_context(|| format!("Cannot read {what} {}", path.display()))?;
-        if n == 0 { break; }
-        seen = seen.saturating_add(n as u64);
-        ensure!(seen <= cap, "{what} {} is larger than {} MiB.", path.display(), cap >> 20);
-        hasher.update(&chunk[..n]);
-    }
-    Ok(encode_lower_hex(&hasher.finalize()))
-}
-
-fn copy_and_hash_bounded(src: &Path, dst: &Path, cap: u64, what: &str, hash: HashFn) -> Result<String> {
+fn stream_hash(src: &Path, dst: Option<&Path>, cap: u64, what: &str, hash: HashFn) -> Result<String> {
     if !is_std_sha256(hash) {
         let bytes = read_bounded(src, cap, what)?;
-        write_new(dst, &bytes)?;
+        if let Some(d) = dst { write_new(d, &bytes)?; }
         return Ok(hash(&bytes));
     }
     let meta = fs::metadata(src).with_context(|| format!("Cannot read {what} {}", src.display()))?;
     ensure!(meta.len() <= cap, "{what} {} is larger than {} MiB.", src.display(), cap >> 20);
     let mut reader = fs::File::open(src).with_context(|| format!("Cannot read {what} {}", src.display()))?;
-    let mut writer = fs::OpenOptions::new().write(true).create_new(true).open(dst).with_context(|| format!("Cannot write {}", dst.display()))?;
-    let mut hasher = Sha256::new();
-    let mut chunk = [0u8; 64 << 10];
-    let mut seen = 0u64;
+    let mut writer = dst.map(|d| fs::OpenOptions::new().write(true).create_new(true).open(d).with_context(|| format!("Cannot write {}", d.display()))).transpose()?;
+    let (mut hasher, mut chunk, mut seen) = (Sha256::new(), [0u8; 64 << 10], 0u64);
     let res = (|| -> Result<()> {
         loop {
             let n = reader.read(&mut chunk).with_context(|| format!("Cannot read {what} {}", src.display()))?;
@@ -697,17 +656,19 @@ fn copy_and_hash_bounded(src: &Path, dst: &Path, cap: u64, what: &str, hash: Has
             seen = seen.saturating_add(n as u64);
             ensure!(seen <= cap, "{what} {} is larger than {} MiB.", src.display(), cap >> 20);
             hasher.update(&chunk[..n]);
-            writer.write_all(&chunk[..n]).with_context(|| format!("Cannot write {}", dst.display()))?;
+            if let Some(w) = writer.as_mut() { w.write_all(&chunk[..n]).with_context(|| format!("Cannot write {}", dst.unwrap_or(src).display()))?; }
         }
-        writer.sync_all().with_context(|| format!("Cannot sync {}", dst.display()))?;
+        if let Some(w) = writer.as_mut() { w.sync_all().with_context(|| format!("Cannot sync {}", dst.unwrap_or(src).display()))?; }
         Ok(())
     })();
     if let Err(err) = res {
-        let _ = fs::remove_file(dst);
+        if let Some(d) = dst { let _ = fs::remove_file(d); }
         return Err(err);
     }
     Ok(encode_lower_hex(&hasher.finalize()))
 }
+fn hash_file_bounded(path: &Path, cap: u64, what: &str, hash: HashFn) -> Result<String> { stream_hash(path, None, cap, what, hash) }
+fn copy_and_hash_bounded(src: &Path, dst: &Path, cap: u64, what: &str, hash: HashFn) -> Result<String> { stream_hash(src, Some(dst), cap, what, hash) }
 
 fn real_file(project: &Path, rel: &str) -> Result<PathBuf> {
     ensure!(safe_rel(rel), "Input file {rel} is not a safe repository-relative path.");

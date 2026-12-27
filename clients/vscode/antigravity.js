@@ -8,7 +8,7 @@
 
 const crypto = require('crypto');
 const path = require('path');
-const { compareVersions, isObj, isUncPath, reason } = require('./host-util');
+const { compareVersions, isObj, isUncPath, reason, safeNonce } = require('./host-util');
 
 const EXTENSION = 'google.google-antigravity', VIEW_TYPE = 'entomatica.antigravityTab';
 const STORAGE_KEY = 'entomatica.antigravity.tabStorage', SERVICE = 'exa.language_server_pb.LanguageServerService';
@@ -184,7 +184,7 @@ function tabUrl(port, conversation, opts = {}) {
 
 function tabHtml(iframeUrl, origin, state) {
   const safeOrigin = new URL(origin).origin;
-  const nonce = crypto.randomBytes(16).toString('base64');
+  const nonce = safeNonce();
   const escapedUrl = iframeUrl.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const safeJson = (v) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
   return [
@@ -297,13 +297,10 @@ async function handleStorage(msg, storage) {
 
 function isUncFileTarget(raw, parsed) {
   if (isUncPath(raw)) return true;
-  if (parsed && parsed.protocol === 'file:') {
-    const host = (parsed.hostname || '').toLowerCase();
-    if (host && host !== 'localhost') return true;
-    const dec = tryOr(() => decodeURIComponent(parsed.pathname || ''), parsed.pathname || '');
-    if (dec.startsWith('//') || /^\/[\\/]{2}/.test(dec)) return true;
-  }
-  return false;
+  if (parsed?.protocol !== 'file:') return false;
+  const host = (parsed.hostname || '').toLowerCase();
+  const dec = tryOr(() => decodeURIComponent(parsed.pathname || ''), parsed.pathname || '');
+  return (host && host !== 'localhost') || dec.startsWith('//') || /^\/[\\/]{2}/.test(dec);
 }
 
 function bridge(msg, platform = process.platform) {
@@ -337,18 +334,16 @@ function create(host) {
   const platform = host.platform || process.platform, sleep = host.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
   const named = (a) => Boolean(a && typeof a.port === 'number' && a.port && typeof a.csrfToken === 'string');
   const isInstalled = () => typeof host.installed !== 'function' || host.installed(EXTENSION);
-  const readApi = async (passive = false) => (passive && typeof host.exportsIfActive === 'function' ? host.exportsIfActive(EXTENSION) : host.activate(EXTENSION));
+  const readApi = (passive = false) => (passive && typeof host.exportsIfActive === 'function' ? host.exportsIfActive(EXTENSION) : host.activate(EXTENSION));
   const waitForApi = async (passive = false) => { let api = await readApi(passive); for (let i = 0; !named(api) && i < 20; i++) { await sleep(500); api = await readApi(passive); } return api; };
   const transient = (e) => ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT'].includes(e?.code) || /did not answer/i.test(reason(e)) || (e?.status >= 502 && e?.status <= 504);
-
   const call = async (method, body, patient = false, passive = false) => {
-    let target = patient ? await waitForApi(passive) : await readApi(passive), r;
+    let target = await (patient ? waitForApi(passive) : readApi(passive)), r;
     if (!named(target)) throw new Error(NO_SERVER);
     const maxAttempts = patient ? 3 : 2;
     for (let attempt = 1; ; attempt++) {
       try {
-        r = await host.post(`http://127.0.0.1:${target.port}/${SERVICE}/${method}`,
-          { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'x-codeium-csrf-token': target.csrfToken }, JSON.stringify(body), TIMEOUT_MS);
+        r = await host.post(`http://127.0.0.1:${target.port}/${SERVICE}/${method}`, { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1', 'x-codeium-csrf-token': target.csrfToken }, JSON.stringify(body), TIMEOUT_MS);
         if (r.status === 200 || attempt >= (patient ? maxAttempts : 1) || r.status < 502 || r.status > 504) break;
       } catch (e) { if (attempt >= maxAttempts || (e?.code !== 'ECONNREFUSED' && (!patient || !transient(e)))) throw e; }
       await sleep(500 * attempt);
@@ -446,10 +441,7 @@ function create(host) {
         if (e?.status !== 409) throw e;
         return remember((await find()) || (await make(`${base} ${crypto.createHash('sha256').update(folder).digest('hex').slice(0, 8)}`)));
       }
-    } catch (e) {
-      if (cacheKey) projectCache.delete(cacheKey);
-      throw e;
-    }
+    } catch (e) { if (cacheKey) projectCache.delete(cacheKey); throw e; }
   };
 
   const stops = new Map();

@@ -519,14 +519,15 @@
           btn('Delete preset', () => { const c = picked(); if (c) sendMsg({ type: 'planPresetDelete', id: c.id, name: c.name }); }, { disabled: !presetList.length }))));
       rendered.presets = true;
     }
-    function rebuildAfterDraft(dirtyTabs) {
-      for (const t of dirtyTabs) rendered[t] = false;
-      dagRendered = false;
+    function ensureActiveTab() {
       if (activeTab === 'variables' && !rendered.variables) fillVariablesTab();
       else if (activeTab === 'steps' && !rendered.steps) fillStepsTab();
-      else if (activeTab === 'dependencies' && !rendered.dependencies) fillDependenciesTab(true);
+      else if (activeTab === 'dependencies') { if (!rendered.dependencies) fillDependenciesTab(true); else if (!dagRendered) renderDagIntoSlot(); }
       else if (activeTab === 'presets' && !rendered.presets) fillPresetsTab();
-      renderPreview(); renderSummary();
+    }
+    function rebuildAfterDraft(dirtyTabs) {
+      for (const t of dirtyTabs) rendered[t] = false;
+      dagRendered = false; ensureActiveTab(); renderPreview(); renderSummary();
     }
     // Undo is beside the order of the steps, so that is all it puts back.
     function mutateDraft(fn, recordHistory, dirtyTabs = ['steps', 'dependencies', 'presets']) {
@@ -543,10 +544,7 @@
         if (tabBtns[id]) { tabBtns[id].setAttribute('aria-selected', String(on)); tabBtns[id].tabIndex = on ? 0 : -1; }
         if (panels[id]) panels[id].hidden = !on;
       }
-      if (activeTab === 'variables' && !rendered.variables) fillVariablesTab();
-      else if (activeTab === 'steps' && !rendered.steps) fillStepsTab();
-      else if (activeTab === 'dependencies') { if (!rendered.dependencies) fillDependenciesTab(true); else if (!dagRendered) renderDagIntoSlot(); }
-      else if (activeTab === 'presets' && !rendered.presets) fillPresetsTab();
+      ensureActiveTab();
     }
     function selectTab(tabId, focusTab = false) {
       if (!TABS.some(([id]) => id === tabId)) return;

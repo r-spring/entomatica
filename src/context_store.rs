@@ -80,14 +80,7 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> (&str, bool) {
     match text.char_indices().nth(max_chars) { Some((i, _)) => (&text[..i], true), None => (text, false) }
 }
 
-fn format_count(n: usize) -> String {
-    let (d, mut out) = (n.to_string(), String::new());
-    for (i, ch) in d.chars().enumerate() {
-        if i > 0 && (d.len() - i) % 3 == 0 { out.push(','); }
-        out.push(ch);
-    }
-    out
-}
+fn format_count(n: usize) -> String { crate::relay::comma_u64(n as u64) }
 
 fn clip_with_notice(text: &str, cap: usize) -> (String, bool) {
     let (p, cut) = truncate_chars(text, cap);
@@ -338,11 +331,7 @@ fn ensure_safe_vault_write_root(root: &Path) -> Result<()> {
     for comp in root.components() {
         if let Component::Normal(part) = comp {
             let low = part.to_string_lossy().to_ascii_lowercase();
-            ensure!(
-                !SENSITIVE_VAULT_DIRS.contains(&low.as_str()),
-                "Refusing to write Obsidian notes inside sensitive directory {}",
-                root.display()
-            );
+            ensure!(!SENSITIVE_VAULT_DIRS.contains(&low.as_str()), "Refusing to write Obsidian notes inside sensitive directory {}", root.display());
         }
     }
     Ok(())
@@ -476,12 +465,17 @@ fn final_path_of_file(file: &File) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..got as usize])))
 }
 
-fn open_nofollow_in(path: &Path, root: Option<&Path>, append: bool) -> Result<File> {
-    ensure!(!is_symlink_or_reparse(path), "The linked Obsidian note resolves through a symbolic link.");
+fn nofollow_opts() -> OpenOptions {
     let mut opts = OpenOptions::new();
-    if append { opts.write(true).append(true); } else { opts.read(true); }
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.custom_flags(libc::O_NOFOLLOW); }
     #[cfg(windows)] { use std::os::windows::fs::OpenOptionsExt; opts.custom_flags(0x0020_0000); }
+    opts
+}
+
+fn open_nofollow_in(path: &Path, root: Option<&Path>, append: bool) -> Result<File> {
+    ensure!(!is_symlink_or_reparse(path), "The linked Obsidian note resolves through a symbolic link.");
+    let mut opts = nofollow_opts();
+    if append { opts.write(true).append(true); } else { opts.read(true); }
     let file = opts.open(path).with_context(|| format!("Cannot open {}", path.display()))?;
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "The linked Obsidian note is not a file.");
@@ -491,10 +485,7 @@ fn open_nofollow_in(path: &Path, root: Option<&Path>, append: bool) -> Result<Fi
         ensure!(meta.file_attributes() & 0x0400 == 0, "The linked Obsidian note resolves through a symbolic link.");
         if let Some(expected_root) = root {
             if let Some(real) = final_path_of_file(&file) {
-                ensure!(
-                    path_inside(&real, expected_root) && norm_key(&real) != norm_key(expected_root),
-                    "The Obsidian note handle resolved outside its configured vault folder."
-                );
+                ensure!(path_inside(&real, expected_root) && norm_key(&real) != norm_key(expected_root), "The Obsidian note handle resolved outside its configured vault folder.");
             }
         }
     }
@@ -568,10 +559,8 @@ pub fn create_obsidian_note(folder: &Path, title: &str, prompt: &str) -> Result<
     for n in 1..=1000u32 {
         let note = if n == 1 { format!("{base}.md") } else { format!("{base} ({n}).md") };
         let target = root.join(&note);
-        let mut opts = OpenOptions::new();
+        let mut opts = nofollow_opts();
         opts.write(true).create_new(true);
-        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.custom_flags(libc::O_NOFOLLOW); }
-        #[cfg(windows)] { use std::os::windows::fs::OpenOptionsExt; opts.custom_flags(0x0020_0000); }
         match opts.open(&target) {
             Ok(mut f) => {
                 #[cfg(windows)]

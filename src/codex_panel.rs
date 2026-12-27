@@ -61,9 +61,7 @@ impl CodexDriver {
         if !self.model.is_empty() { params.insert("model".into(), json!(self.model)); }
         if !self.effort.is_empty() { params.insert("effort".into(), json!(self.effort)); }
         if let Some((a, s, r)) = provider::codex_limits(&self.permission) {
-            params.insert("approvalPolicy".into(), json!(a));
-            params.insert("sandbox".into(), json!(s));
-            params.insert("approvalsReviewer".into(), json!(r));
+            params.extend([("approvalPolicy".into(), json!(a)), ("sandbox".into(), json!(s)), ("approvalsReviewer".into(), json!(r))]);
         }
         Value::Object(params)
     }
@@ -205,17 +203,15 @@ impl PanelDriver for CodexDriver {
         let tid = &owner.driver.thread;
         let (params, what) = match action {
             "get" => (json!({ "threadId": tid }), "read"),
-            "pause" => match &owner.driver.goal {
-                Some(g) if g.status == "active" && !changed(g) => (json!({ "threadId": tid, "status": "paused" }), "pause"),
-                Some(g) if changed(g) => return refuse("The goal changed in Codex. Check the card before trying again"),
-                _ => return refuse("No active Codex goal to pause on this task"),
-            },
-            "resume" if !owner.questions.is_empty() => return refuse("Codex's panel is waiting for your answer. Resolve it in the panel before resuming the goal"),
-            "resume" => match &owner.driver.goal {
-                Some(g) if g.is_resumable() && !changed(g) => (json!({ "threadId": tid, "status": "active" }), "resume"),
-                Some(g) if changed(g) => return refuse("The goal changed in Codex. Check the card before trying again"),
-                _ => return refuse("This Codex goal is not paused, blocked or stalled"),
-            },
+            "pause" | "resume" => {
+                if action == "resume" && !owner.questions.is_empty() { return refuse("Codex's panel is waiting for your answer. Resolve it in the panel before resuming the goal"); }
+                let (want, target, miss) = if action == "pause" { (true, "paused", "No active Codex goal to pause on this task") } else { (false, "active", "This Codex goal is not paused, blocked or stalled") };
+                match &owner.driver.goal {
+                    Some(g) if (if want { g.status == "active" } else { g.is_resumable() }) && !changed(g) => (json!({ "threadId": tid, "status": target }), action),
+                    Some(g) if changed(g) => return refuse("The goal changed in Codex. Check the card before trying again"),
+                    _ => return refuse(miss),
+                }
+            }
             "set" if !owner.questions.is_empty() => return refuse("Codex's panel is waiting for your answer. Resolve it in the panel first"),
             "set" => match expected {
                 Some(obj) => (json!({ "threadId": tid, "status": "active", "objective": obj }), "set"),

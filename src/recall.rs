@@ -82,31 +82,19 @@ pub fn report(db: &mut Board) -> Result<Value> {
     let recorded: BTreeMap<u32, String> = db.facts("source")?.into_iter().collect();
     let reviewed: HashMap<u32, String> = db.facts(review::FACT)?.into_iter().collect();
     // Bulk-load outcomes and turn prompts in two queries instead of N+1 per-task queries.
-    let mut merged_ids: HashMap<u32, bool> = HashMap::new();
-    let mut discarded_ids: HashMap<u32, bool> = HashMap::new();
-    {
-        let mut s = db.conn().prepare("SELECT task, kind, data FROM events WHERE kind IN ('finish','merge','discard')")?;
-        for row in s.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
-            let (tid, kind, data) = row?;
-            if (kind == "finish" || kind == "merge") && landed(&data) {
-                merged_ids.insert(tid, true);
-            } else if kind == "discard" {
-                discarded_ids.insert(tid, true);
-            }
-        }
+    let (mut merged_ids, mut discarded_ids): (HashMap<u32, bool>, HashMap<u32, bool>) = (HashMap::new(), HashMap::new());
+    let mut s = db.conn().prepare_cached("SELECT task, kind, data FROM events WHERE kind IN ('finish','merge','discard')")?;
+    for row in s.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
+        let (tid, kind, data) = row?;
+        if (kind == "finish" || kind == "merge") && landed(&data) { merged_ids.insert(tid, true); }
+        else if kind == "discard" { discarded_ids.insert(tid, true); }
     }
     let prompt_by_task: HashMap<u32, &str> = tasks.iter().map(|t| (t.id, t.prompt.as_str())).collect();
     let mut follow_counts: HashMap<u32, usize> = HashMap::new();
-    {
-        let mut s = db.conn().prepare("SELECT task, prompt FROM turns WHERE prompt <> '' ORDER BY task, id ASC")?;
-        for row in s.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))? {
-            let (tid, prompt) = row?;
-            if let Some(&orig) = prompt_by_task.get(&tid) {
-                if handoff::is_follow_up(orig, &prompt) {
-                    *follow_counts.entry(tid).or_insert(0) += 1;
-                }
-            }
-        }
+    let mut s = db.conn().prepare_cached("SELECT task, prompt FROM turns WHERE prompt <> '' ORDER BY task, id ASC")?;
+    for row in s.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))? {
+        let (tid, prompt) = row?;
+        if prompt_by_task.get(&tid).is_some_and(|orig| handoff::is_follow_up(orig, &prompt)) { *follow_counts.entry(tid).or_insert(0) += 1; }
     }
     let (mut rows, mut groups) = (Vec::with_capacity(tasks.len()), BTreeMap::<&str, Value>::new());
     let (mut report_tasks, mut reviewed_ids) = (Vec::with_capacity(tasks.len()), Vec::new());
