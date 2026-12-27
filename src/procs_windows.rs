@@ -3,7 +3,7 @@
 //! between: it wakes for a start, an end, a word from its owner, and once in ten minutes.
 use super::{norm, Recorder, Word, LOOKS};
 use crate::program;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,7 +18,41 @@ extern "system" {
     fn PostQueuedCompletionStatus(port: HANDLE, bytes: u32, key: usize, overlapped: usize) -> i32;
 }
 #[link(name = "ntdll")]
-extern "system" { fn NtQueryInformationProcess(process: HANDLE, class: u32, info: *mut usize, len: u32, ret: *mut u32) -> i32; }
+extern "system" { fn NtQueryInformationProcess(process: HANDLE, class: u32, info: *mut std::ffi::c_void, len: u32, ret: *mut u32) -> i32; }
+
+fn cmdline_from_handle(h: HANDLE) -> Option<String> {
+    #[repr(C)]
+    struct UnicodeString { length: u16, _max_length: u16, buffer: *const u16 }
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = -1_073_741_820;
+    const STATUS_BUFFER_TOO_SMALL: i32 = -1_073_741_789;
+    const STATUS_BUFFER_OVERFLOW: i32 = -2_147_483_643;
+    const MAX_CMDLINE_BYTES: usize = 65_536;
+    if h.is_null() { return None; }
+    // SAFETY: caller passes a live query-limited handle; buffer is 8-byte aligned and bounds-checked.
+    unsafe {
+        let mut buf = vec![0u64; 512];
+        let mut ret = 0u32;
+        let mut byte_cap = buf.len() * size_of::<u64>();
+        let mut status = NtQueryInformationProcess(h, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr().cast(), byte_cap as u32, &mut ret);
+        if matches!(status, STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL | STATUS_BUFFER_OVERFLOW)
+            && (ret as usize) > byte_cap && (ret as usize) <= MAX_CMDLINE_BYTES
+        {
+            buf.resize((ret as usize).div_ceil(size_of::<u64>()), 0);
+            byte_cap = buf.len() * size_of::<u64>();
+            status = NtQueryInformationProcess(h, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr().cast(), byte_cap as u32, &mut ret);
+        }
+        if status != 0 || byte_cap < size_of::<UnicodeString>() { return None; }
+        let us = &*(buf.as_ptr().cast::<UnicodeString>());
+        if us.length == 0 || us.buffer.is_null() || us.length % 2 != 0 { return None; }
+        let base = buf.as_ptr() as usize;
+        let ptr = us.buffer as usize;
+        let byte_len = usize::from(us.length);
+        if ptr < base || ptr % align_of::<u16>() != 0 || ptr.checked_sub(base)?.checked_add(byte_len)? > byte_cap { return None; }
+        let words = std::slice::from_raw_parts(us.buffer, byte_len / 2);
+        Some(String::from_utf16_lossy(words))
+    }
+}
 
 const NEW: u32 = 6;
 const EXIT: u32 = 7;
@@ -35,7 +69,7 @@ unsafe impl Sync for Owned {}
 impl Drop for Owned { fn drop(&mut self) { unsafe { CloseHandle(self.0); } } } // SAFETY: owned and closed once.
 
 /// A process held by its handle, so that its number cannot pass to another meanwhile.
-pub(super) struct Kept { handle: Owned, pid: u32, start: u64 }
+pub(super) struct Kept { handle: Owned, start: u64 }
 
 impl Kept {
     pub fn open(pid: u32) -> Option<Self> {
@@ -47,7 +81,7 @@ impl Kept {
         let (mut made, mut gone, mut kernel, mut user) = (zero, zero, zero, zero);
         // SAFETY: the handle is live and every pointer is to a local.
         if unsafe { GetProcessTimes(handle.0, &mut made, &mut gone, &mut kernel, &mut user) } == 0 { return None; }
-        Some(Self { handle, pid, start: (u64::from(made.dwHighDateTime) << 32) | u64::from(made.dwLowDateTime) })
+        Some(Self { handle, start: (u64::from(made.dwHighDateTime) << 32) | u64::from(made.dwLowDateTime) })
     }
     pub fn start(&self) -> u64 { self.start }
     pub fn started_ms(&self) -> u64 { (self.start / 10_000).saturating_sub(11_644_473_600_000) }
@@ -61,7 +95,7 @@ impl Kept {
     pub fn parent(&self) -> Option<u32> {
         let mut info = [0usize; 6];
         // SAFETY: PROCESS_BASIC_INFORMATION is six words, the last of them the parent's number.
-        let got = unsafe { NtQueryInformationProcess(self.handle.0, 0, info.as_mut_ptr(), size_of_val(&info) as u32, std::ptr::null_mut()) };
+        let got = unsafe { NtQueryInformationProcess(self.handle.0, 0, info.as_mut_ptr().cast(), size_of_val(&info) as u32, std::ptr::null_mut()) };
         (got == 0).then_some(info[5] as u32).filter(|p| *p > 0)
     }
     pub fn facts(&self) -> (String, String) {
@@ -69,7 +103,7 @@ impl Kept {
         let mut len = name.len() as u32;
         // SAFETY: the length given is the buffer's.
         let path = if unsafe { QueryFullProcessImageNameW(self.handle.0, 0, name.as_mut_ptr(), &mut len) } != 0 { String::from_utf16_lossy(&name[..len as usize]) } else { String::new() };
-        let command = program::windows_cmdline(self.pid).unwrap_or_else(|| path.clone());
+        let command = cmdline_from_handle(self.handle.0).unwrap_or_else(|| path.clone());
         (path, command)
     }
 }
@@ -112,10 +146,15 @@ pub(super) fn children(pid: u32) -> Vec<u32> { program::everyone().into_iter().f
 
 /// Everything below `roots` now, parents first. One look at the whole list of processes.
 fn below(roots: &[u32]) -> Vec<(u32, u32)> {
-    let all = program::everyone();
+    let mut by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (pid, parent) in program::everyone() {
+        if pid != 0 { by_parent.entry(parent).or_default().push(pid); }
+    }
     let (mut out, mut open, mut seen) = (Vec::new(), roots.to_vec(), roots.iter().copied().collect::<HashSet<u32>>());
     while let Some(at) = open.pop() {
-        for &(pid, _) in all.iter().filter(|(pid, parent)| *parent == at && *pid != 0) { if seen.insert(pid) { out.push((pid, at)); open.push(pid); } }
+        if let Some(kids) = by_parent.get(&at) {
+            for &pid in kids { if seen.insert(pid) { out.push((pid, at)); open.push(pid); } }
+        }
     }
     out
 }

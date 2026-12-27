@@ -169,11 +169,8 @@ fn history(parser: &mut vt100::Parser, wanted: usize) -> Vec<u8> {
             if out.len() > MAX_HISTORY_BYTES {
                 // Keep the most recent lines by trimming from the front at a newline boundary.
                 let drop_at = out.len() - MAX_HISTORY_BYTES;
-                if let Some(nl) = out[drop_at..].iter().position(|&b| b == b'\n') {
-                    out.drain(..drop_at + nl + 1);
-                } else {
-                    out.drain(..drop_at);
-                }
+                let cut = out[drop_at..].iter().position(|&b| b == b'\n').map_or(drop_at, |nl| drop_at + nl + 1);
+                out.drain(..cut);
             }
         }
         offset -= take;
@@ -197,13 +194,9 @@ fn ask_main<T>(main: &SyncSender<Msg>, msg: impl FnOnce(Sender<T>) -> Msg) -> Op
 /// so unauthenticated connections can never allocate beyond [`PRE_AUTH_LIMIT`].
 fn prefix_has_valid_token(prefix: &str, expected: &str) -> bool {
     let Some(pos) = prefix.find("\"token\"") else { return false };
-    let rest = prefix[pos + 7..].trim_start();
-    let Some(rest) = rest.strip_prefix(':') else { return false };
-    let rest = rest.trim_start();
-    let Some(rest) = rest.strip_prefix('"') else { return false };
+    let Some(rest) = prefix[pos + 7..].trim_start().strip_prefix(':').map(str::trim_start).and_then(|s| s.strip_prefix('"')) else { return false };
     let Some(end) = rest.find('"') else { return false };
-    let candidate = &rest[..end];
-    !candidate.contains('\\') && wire::ct_eq(candidate.as_bytes(), expected.as_bytes())
+    !rest[..end].contains('\\') && wire::ct_eq(rest[..end].as_bytes(), expected.as_bytes())
 }
 
 fn handle_client(
@@ -332,12 +325,8 @@ fn serve(listener: Listener, token: SecretToken, main: SyncSender<Msg>) {
         }
         next_id += 1;
         let slot = SlotGuard(Arc::clone(&control_active));
-        let (id, token, main, type_tx, attach_active) = (
-            next_id, Arc::clone(&token), main.clone(), type_tx.clone(), Arc::clone(&attach_active),
-        );
-        thread::spawn(move || {
-            handle_client(stream, id, &token.0, &main, &type_tx, slot, &attach_active);
-        });
+        let (id, token, main, type_tx, attach_active) = (next_id, Arc::clone(&token), main.clone(), type_tx.clone(), Arc::clone(&attach_active));
+        thread::spawn(move || handle_client(stream, id, &token.0, &main, &type_tx, slot, &attach_active));
     }
 }
 
@@ -359,10 +348,7 @@ impl Session {
             #[cfg(unix)]
             if let Ok(pgid) = libc::pid_t::try_from(self.child_pid) {
                 // SAFETY: PTY child runs in its own session/process group; negative PID targets it.
-                unsafe {
-                    libc::kill(-pgid, libc::SIGTERM);
-                    libc::kill(-pgid, libc::SIGKILL);
-                }
+                unsafe { libc::kill(-pgid, libc::SIGTERM); libc::kill(-pgid, libc::SIGKILL); }
             }
             crate::finish::kill_pid_tree(self.child_pid);
         }
@@ -385,11 +371,7 @@ impl Session {
             let (row, col) = self.parser.screen().cursor_position();
             self.input(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
         }
-        if !shown.is_empty() {
-            for chunk in shown.chunks(wire::CHUNK) {
-                self.tell(framed(wire::OUTPUT, chunk));
-            }
-        }
+        if !shown.is_empty() { for chunk in shown.chunks(wire::CHUNK) { self.tell(framed(wire::OUTPUT, chunk)); } }
     }
 }
 
@@ -507,13 +489,7 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Resul
         return Err(err);
     }
     let plan = spec.attempt.and_then(|_| heard::Plan::new(db, claim.id, &spec.args, &cwd));
-    let mut child = match pair.slave.spawn_command(cmd) {
-        Ok(c) => c,
-        Err(err) => {
-            wire::cleanup_endpoint(&endpoint);
-            return Err(err).with_context(|| format!("Unable to start {}", spec.program));
-        }
-    };
+    let mut child = pair.slave.spawn_command(cmd).map_err(|err| { wire::cleanup_endpoint(&endpoint); err }).with_context(|| format!("Unable to start {}", spec.program))?;
     drop(pair.slave);
     let (killer, pid) = (child.clone_killer(), child.process_id().unwrap_or(0));
     let (mut reader, writer) = (pair.master.try_clone_reader()?, pair.master.take_writer()?);

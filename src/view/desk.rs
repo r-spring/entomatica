@@ -140,10 +140,12 @@ fn inspector(db: &Board, t: &Task, desk: &Desk) -> Result<Vec<Line<'static>>> {
         lines.extend(body.lines().map(|s| Line::from(clean(s))));
     };
     if !t.prompt.is_empty() { push_sec("PROMPT", &t.prompt); }
-    let more = db.detail(t.id, false)?;
-    for turn in more["turns"].as_array().into_iter().flatten().rev() {
-        for (k, title) in [("reply", "ANSWER · PREVIEW"), ("prompt", "REQUEST · PREVIEW")] {
-            if let Some(txt) = turn[k].as_str().filter(|s| !s.is_empty() && *s != t.prompt) { push_sec(title, txt); }
+    for turn in db.turns(t.id, 20)?.iter().rev() {
+        for (txt, title) in [(&turn.reply, "ANSWER · PREVIEW"), (&turn.prompt, "REQUEST · PREVIEW")] {
+            if !txt.is_empty() && txt != &t.prompt {
+                let preview = crate::util::text::truncate_chars(txt, 600, "…");
+                push_sec(title, &preview);
+            }
         }
     }
     lines.extend([Line::default(), head("RECENT ACTIVITY")]);
@@ -175,27 +177,25 @@ fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) 
     let (mut board, mut data_ver, mut board_rev) = (db.snapshot()?, db.data_version().unwrap_or(0), 0u64);
     let mut cache: Option<((u32, i64, i64, u64), Vec<Line<'static>>)> = None;
     desk.lh_badge = crate::horizon::badge_text(db);
+    fn handle_text_key(buf: &mut String, code: Key, dirty: &mut bool) -> bool {
+        match code {
+            Key::Backspace => { if buf.pop().is_some() { *dirty = true; } true }
+            Key::Char(c) if !c.is_control() => { buf.push(c); *dirty = true; true }
+            _ => false,
+        }
+    }
     let (mut refreshed, mut last_draw, mut dirty, mut size) = (Instant::now(), Instant::now(), true, Rect::default());
     loop {
         if desk.composing {
-            if dirty {
-                term.draw(|f| desk.draw_compose(f))?;
-                dirty = false;
-                last_draw = Instant::now();
-            }
+            if dirty { term.draw(|f| desk.draw_compose(f))?; (dirty, last_draw) = (false, Instant::now()); }
             match event::read()? {
-                Event::Resize(_, _) => { dirty = true; }
-                Event::Paste(txt) => {
-                    desk.draft.push_str(&txt.lines().map(clean).collect::<Vec<_>>().join("\n"));
-                    dirty = true;
-                }
-                Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
+                Event::Resize(_, _) => dirty = true,
+                Event::Paste(txt) => { desk.draft.push_str(&txt.lines().map(clean).collect::<Vec<_>>().join("\n")); dirty = true; }
+                Event::Key(k) if k.kind != KeyEventKind::Release && !handle_text_key(&mut desk.draft, k.code, &mut dirty) => match k.code {
                     Key::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(Action::Quit),
-                    Key::Esc => { desk.composing = false; dirty = true; }
-                    Key::Tab => { desk.provider = (desk.provider + 1) % AGENTS.len(); dirty = true; }
-                    Key::F(2) => { desk.isolated = !desk.isolated; dirty = true; }
-                    Key::Backspace => { if desk.draft.pop().is_some() { dirty = true; } }
-                    Key::Char(c) if !c.is_control() => { desk.draft.push(c); dirty = true; }
+                    Key::Esc => { (desk.composing, dirty) = (false, true); }
+                    Key::Tab => { (desk.provider, dirty) = ((desk.provider + 1) % AGENTS.len(), true); }
+                    Key::F(2) => { (desk.isolated, dirty) = (!desk.isolated, true); }
                     Key::Enter if !desk.draft.trim().is_empty() => return Ok(Action::New),
                     _ => {}
                 },
@@ -217,47 +217,42 @@ fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) 
                 None => &[],
             };
             size = term.draw(|f| desk.draw(f, &board, &project, &rows, detail))?.area;
-            dirty = false;
-            last_draw = Instant::now();
+            (dirty, last_draw) = (false, Instant::now());
         }
         if event::poll(Duration::from_millis(750))? {
             match event::read()? {
-                Event::Resize(_, _) => { dirty = true; }
+                Event::Resize(_, _) => dirty = true,
                 Event::Paste(txt) if desk.typing => { desk.query.push_str(&clean(&txt)); dirty = true; }
                 Event::Key(k) if k.kind != KeyEventKind::Release => {
                     if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == Key::Char('c') { return Ok(Action::Quit); }
                     if desk.typing {
-                        match k.code {
-                            Key::Esc => { desk.query.clear(); desk.typing = false; dirty = true; }
-                            Key::Enter => { desk.typing = false; dirty = true; }
-                            Key::Backspace => { if desk.query.pop().is_some() { dirty = true; } }
-                            Key::Char(c) if !c.is_control() => { desk.query.push(c); dirty = true; }
-                            _ => {}
+                        if !handle_text_key(&mut desk.query, k.code, &mut dirty) {
+                            match k.code {
+                                Key::Esc => { desk.query.clear(); (desk.typing, dirty) = (false, true); }
+                                Key::Enter => { (desk.typing, dirty) = (false, true); }
+                                _ => {}
+                            }
                         }
                     } else {
                         let page = size.height.saturating_sub(7).max(1);
                         match k.code {
                             Key::Char('q') => return Ok(Action::Quit),
-                            Key::Esc if desk.expanded => { desk.expanded = false; dirty = true; }
-                            Key::Esc => { desk.query.clear(); desk.lane = 0; dirty = true; }
-                            Key::Char('/') => { desk.typing = true; desk.expanded = false; dirty = true; }
-                            Key::Char('n') => { desk.composing = true; dirty = true; }
-                            Key::Char(c @ ('v' | 'd' | 'a' | 's')) if desk.id.is_some() => {
-                                let cmd = match c { 'v' => "show", 'd' => "changes", 'a' => "attach", _ => "start" };
-                                return Ok(Action::Command(cmd, desk.id.unwrap()));
-                            }
-                            Key::Enter if desk.id.is_some() => { desk.expanded = !desk.expanded; dirty = true; }
+                            Key::Esc if desk.expanded => { (desk.expanded, dirty) = (false, true); }
+                            Key::Esc => { desk.query.clear(); (desk.lane, dirty) = (0, true); }
+                            Key::Char('/') => { (desk.typing, desk.expanded, dirty) = (true, false, true); }
+                            Key::Char('n') => { (desk.composing, dirty) = (true, true); }
+                            Key::Char(c @ ('v' | 'd' | 'a' | 's')) if desk.id.is_some() => return Ok(Action::Command(match c { 'v' => "show", 'd' => "changes", 'a' => "attach", _ => "start" }, desk.id.unwrap())),
+                            Key::Enter if desk.id.is_some() => { (desk.expanded, dirty) = (!desk.expanded, true); }
                             Key::Left | Key::Right | Key::Tab | Key::BackTab => {
                                 desk.lane = (desk.lane + if matches!(k.code, Key::Left | Key::BackTab) { LANES.len() - 1 } else { 1 }) % LANES.len();
-                                desk.expanded = false;
-                                dirty = true;
+                                (desk.expanded, dirty) = (false, true);
                             }
-                            Key::Up | Key::Char('k') if desk.expanded => { desk.scroll = desk.scroll.saturating_sub(1); dirty = true; }
-                            Key::Down | Key::Char('j') if desk.expanded => { desk.scroll = desk.scroll.saturating_add(1); dirty = true; }
+                            Key::Up | Key::Char('k') if desk.expanded => { (desk.scroll, dirty) = (desk.scroll.saturating_sub(1), true); }
+                            Key::Down | Key::Char('j') if desk.expanded => { (desk.scroll, dirty) = (desk.scroll.saturating_add(1), true); }
                             Key::Up | Key::Char('k') => { let rows = desk.rows(&board); desk.select(&rows, -1); dirty = true; }
                             Key::Down | Key::Char('j') => { let rows = desk.rows(&board); desk.select(&rows, 1); dirty = true; }
-                            Key::PageUp => { desk.scroll = desk.scroll.saturating_sub(page); dirty = true; }
-                            Key::PageDown => { desk.scroll = desk.scroll.saturating_add(page); dirty = true; }
+                            Key::PageUp => { (desk.scroll, dirty) = (desk.scroll.saturating_sub(page), true); }
+                            Key::PageDown => { (desk.scroll, dirty) = (desk.scroll.saturating_add(page), true); }
                             _ => {}
                         }
                     }
@@ -269,15 +264,9 @@ fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) 
             let ver = db.data_version().unwrap_or(0);
             if ver != data_ver || needs_live_poll(&board) {
                 let next = db.snapshot()?;
-                if ver != data_ver || next != board {
-                    (data_ver, board, board_rev) = (ver, next, board_rev + 1);
-                    dirty = true;
-                }
+                if ver != data_ver || next != board { (data_ver, board, board_rev, dirty) = (ver, next, board_rev + 1, true); }
                 let next_badge = crate::horizon::badge_text(db);
-                if next_badge != desk.lh_badge {
-                    desk.lh_badge = next_badge;
-                    dirty = true;
-                }
+                if next_badge != desk.lh_badge { (desk.lh_badge, dirty) = (next_badge, true); }
             }
             refreshed = Instant::now();
         }

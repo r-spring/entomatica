@@ -166,18 +166,25 @@ pub fn discover_sessions(repo: &Path, config: &DiscoverConfig, board_sessions: &
     discover_sessions_with_liveness(repo, config, board_sessions, tombstones, is_process_alive)
 }
 
-pub fn discover_sessions_with_liveness<F: Fn(u32) -> bool>(
+pub fn discover_sessions_with_liveness<F: Fn(u32) -> bool + Sync>(
     repo: &Path, config: &DiscoverConfig, board_sessions: &HashSet<String>, tombstones: &Tombstones, is_alive: F,
 ) -> DiscoverReport {
     let matcher = RepoMatcher::new(repo);
+    let (mut r_claude, mut r_grok, mut r_agy, mut r_proc) = (DiscoverReport::default(), DiscoverReport::default(), DiscoverReport::default(), DiscoverReport::default());
+    let (b_claude, b_grok, b_agy, b_proc) = std::thread::scope(|s| {
+        let h_claude = s.spawn(|| scan_claude(&matcher, config, &is_alive, &mut r_claude));
+        let h_grok = s.spawn(|| scan_grok_active_sessions(&matcher, config, &is_alive, &mut HashSet::new(), &mut r_grok));
+        let h_agy = s.spawn(|| scan_antigravity_stores(&matcher, config, &is_alive, &mut HashSet::new(), &mut r_agy));
+        let h_proc = s.spawn(|| scan_proc(&matcher, config, &mut HashSet::new(), &mut HashSet::new(), &mut r_proc));
+        (h_claude.join().unwrap_or_default(), h_grok.join().unwrap_or_default(), h_agy.join().unwrap_or_default(), h_proc.join().unwrap_or_default())
+    });
+
     let (mut report, mut seen) = (DiscoverReport::default(), HashSet::<(FoundProvider, String)>::new());
-    let (mut grok_seen, mut agy_seen) = (HashSet::new(), HashSet::new());
-    for batch in [
-        scan_claude(&matcher, config, &is_alive, &mut report),
-        scan_grok_active_sessions(&matcher, config, &is_alive, &mut grok_seen, &mut report),
-        scan_antigravity_stores(&matcher, config, &is_alive, &mut agy_seen, &mut report),
-        scan_proc(&matcher, config, &mut grok_seen, &mut agy_seen, &mut report),
-    ] {
+    for sub in [r_claude, r_grok, r_agy, r_proc] {
+        report.truncated |= sub.truncated;
+        report.warnings.extend(sub.warnings);
+    }
+    for batch in [b_claude, b_grok, b_agy, b_proc] {
         for item in batch { if seen.insert((item.provider, item.session_id.clone())) { report.sessions.push(item); } }
     }
 
@@ -244,11 +251,17 @@ fn scan_claude<F: Fn(u32) -> bool>(repo: &RepoMatcher, cfg: &DiscoverConfig, is_
             }
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") { continue; }
+            let mut checked_pid = None;
             if let Some(file_pid) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok()) {
                 if file_pid == 0 || cfg.own_pids.contains(&file_pid) || !is_alive(file_pid) { continue; }
+                checked_pid = Some(file_pid);
             }
             let Some(v) = read_json(&path) else { continue };
-            let Some(pid) = live_pid(&v, &cfg.own_pids, is_alive) else { continue };
+            let Some(pid) = (match json_u64(&v, "pid").and_then(|n| u32::try_from(n).ok()) {
+                Some(p) if checked_pid == Some(p) => Some(p),
+                Some(p) if p > 0 && !cfg.own_pids.contains(&p) && is_alive(p) => Some(p),
+                _ => None,
+            }) else { continue };
             let Some(sid) = v.get("sessionId").and_then(Value::as_str).filter(|s| valid_session_id(s)) else { continue };
             let Some(cwd_str) = v.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
             let cwd = PathBuf::from(cwd_str);
@@ -587,34 +600,22 @@ fn open_sqlite_immutable(path: &Path, report: &mut DiscoverReport) -> Option<Imm
                 report.warnings.push(format!("Antigravity SQLite WAL copy skipped: failed to create temp dir for {}", path.display()));
                 return None;
             };
-            let guard = TempDirGuard(dir_path.clone());
-            let copy_db = dir_path.join(path.file_name()?);
+            let (guard, copy_db) = (TempDirGuard(dir_path.clone()), dir_path.join(path.file_name()?));
             if let Err(err) = fs::copy(path, &copy_db).and_then(|_| fs::copy(&wal_path, wal_sidecar_path(&copy_db))) {
                 if attempt == 0 { continue; }
                 report.warnings.push(format!("Antigravity SQLite WAL copy failed for {}: {err}", path.display()));
                 return None;
             }
-            let after_db = fs::metadata(path).ok().map(|m| meta_stamp(&m));
-            let after_wal = fs::metadata(&wal_path).ok().map(|m| meta_stamp(&m));
-            if attempt == 0 && (before_db != after_db || before_wal != after_wal) {
-                continue;
-            }
+            if attempt == 0 && (before_db != fs::metadata(path).ok().map(|m| meta_stamp(&m)) || before_wal != fs::metadata(&wal_path).ok().map(|m| meta_stamp(&m))) { continue; }
             let rw = match Connection::open_with_flags(&copy_db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
                 Ok(c) => c,
-                Err(err) => {
-                    if attempt == 0 { continue; }
-                    report.warnings.push(format!("Antigravity SQLite WAL copy open failed for {}: {err}", path.display()));
-                    return None;
-                }
+                Err(err) if attempt == 0 => { let _ = err; continue; }
+                Err(err) => { report.warnings.push(format!("Antigravity SQLite WAL copy open failed for {}: {err}", path.display())); return None; }
             };
             if rw.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").is_ok() {
                 drop(rw);
-                if let Some(conn) = open_immutable_conn(&copy_db) {
-                    return Some(ImmutableSqlite { conn, _temp_dir: Some(guard) });
-                }
-            } else {
-                return Some(ImmutableSqlite { conn: rw, _temp_dir: Some(guard) });
-            }
+                if let Some(conn) = open_immutable_conn(&copy_db) { return Some(ImmutableSqlite { conn, _temp_dir: Some(guard) }); }
+            } else { return Some(ImmutableSqlite { conn: rw, _temp_dir: Some(guard) }); }
         }
         return None;
     }
@@ -683,27 +684,16 @@ fn load_agy_summaries(db: &Path, report: &mut DiscoverReport) -> Option<(Arc<Vec
 
     let (mut parsed, mut truncated) = (Vec::new(), false);
     for (scanned, (id, title, status_str, not_idle, uris_json)) in rows.flatten().enumerate() {
-        if scanned >= MAX_SCAN_ENTRIES {
-            truncated = true;
-            break;
-        }
+        if scanned >= MAX_SCAN_ENTRIES { truncated = true; break; }
         if !valid_session_id(&id) { continue; }
-        let workspaces: Vec<PathBuf> = serde_json::from_str::<Vec<String>>(&uris_json)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|u| parse_workspace_uri(&u))
-            .collect();
+        let workspaces: Vec<PathBuf> = serde_json::from_str::<Vec<String>>(&uris_json).unwrap_or_default().into_iter().filter_map(|u| parse_workspace_uri(&u)).collect();
         if workspaces.is_empty() { continue; }
         let up = status_str.to_ascii_uppercase();
         let busy = not_idle != 0 || up.contains("RUNNING") || up.contains("BUSY") || up.contains("CANCELING");
-        let title = (!title.trim().is_empty()).then(|| title.trim().to_owned());
-        parsed.push(AgySummaryRow { id, title, busy, workspaces });
+        parsed.push(AgySummaryRow { id, title: (!title.trim().is_empty()).then(|| title.trim().to_owned()), busy, workspaces });
     }
     let rows = Arc::new(parsed);
-    if let Ok(mut g) = cache.lock() {
-        if g.len() >= MAX_SUMMARY_CACHE_ENTRIES { g.clear(); }
-        g.insert(db.to_path_buf(), CachedAgySummaries { stamp, rows: Arc::clone(&rows), truncated });
-    }
+    if let Ok(mut g) = cache.lock() { if g.len() >= MAX_SUMMARY_CACHE_ENTRIES { g.clear(); } g.insert(db.to_path_buf(), CachedAgySummaries { stamp, rows: Arc::clone(&rows), truncated }); }
     Some((rows, truncated))
 }
 

@@ -14,7 +14,7 @@ function eaTakeOwnLook() {
 const eaNewLook = () => { ea.history.length = 0; ea.undo = null; closeAllOverlays(); };
 const eaLookName = (id) => (id === "control" ? "Control Desk" : Entomatica.nameOf(id) || id[0].toUpperCase() + id.slice(1));
 
-const eaPalette = button("Themes", openThemes, "Switch or preview a theme", "b-sec", "layout");
+const eaPalette = button("Themes", () => ensureThemes(), "Switch or preview a theme", "b-sec", "layout");
 eaPalette.setAttribute("aria-haspopup", "dialog");
 const eaBack = button("Back", eaReturn, "Return to the card or view you were looking at before.", "b-sec", "left");
 const eaUndo = button("Undo clear", () => { if (!ea.undo) return; const { workspace, ...patch } = ea.undo; ea.undo = null; Entomatica.restore(workspace); searchInput.value = patch.query; setUi(patch); }, "Restore the search query and filters you just cleared.", "b-ghost");
@@ -22,12 +22,40 @@ const eaFinishClean = Object.assign(button("Finish clean", () => send("finishCle
 const eaCounts = el("span", { cls: "ea-counts" });
 const tipIcon = (l, ic, fn, title) => Object.assign(iconButton(l, ic, fn), { title });
 const eaSearch = tipIcon("Search cards", "search", openSearch, "Search cards by title, prompt text, or task number (shortcut: /).");
-const eaSettings = tipIcon("Settings", "gear", () => openSettings(), "Settings: the layout and theme, every part of the board, what new tasks start on, Finish, and this extension’s settings.");
+const eaSettings = tipIcon("Settings", "gear", () => ensureSettings(), "Settings: the layout and theme, every part of the board, what new tasks start on, Finish, and this extension’s settings.");
 const eaChatBtn = typeof chatBoardTopControl === "function" ? chatBoardTopControl() : null;
-const eaHorizonBtn = typeof horizonTopControl === "function" ? horizonTopControl() : null;
+const eaHorizonBtn = typeof horizonTopControl === "function" ? horizonTopControl() : el("div", { cls: "lh-pill", hidden: true });
 const eaNotifBtn = typeof notifBoardTopControl === "function" ? notifBoardTopControl() : null;
-const eaPrs = Object.assign(iconButton("Pull requests", "branch", () => { if (typeof BoardPr === "object" && BoardPr.openList) BoardPr.openList(); }), { title: "View open and recent pull requests on this project’s remote. Nothing is pushed or opened until you choose to." });
+const eaPrs = Object.assign(iconButton("Pull requests", "branch", () => ensurePr((pr) => pr.openList())), { title: "View open and recent pull requests on this project’s remote. Nothing is pushed or opened until you choose to." });
+const pendingPrMsgs = [];
+let lazyPrBadge = null, lazyPrOpen = 0, lazyPrNew = 0, lazyPrSecs = 60;
 if (typeof BoardPr === "object" && BoardPr.attachTopButton) BoardPr.attachTopButton(eaPrs);
+else { eaPrs.classList.add("pr-top-btn"); lazyPrBadge = el("span", { cls: "pr-badge", hidden: true }); eaPrs.append(lazyPrBadge); }
+function paintPrBadge(btn, badge, open, fresh, secs) {
+  if (!btn || !badge) return;
+  const n = Number.isInteger(open) && open > 0 ? open : 0;
+  badge.hidden = n === 0; badge.textContent = n > 99 ? "99+" : String(n); badge.classList.toggle("has-new", fresh > 0);
+  const live = secs > 0 ? `Live every ${secs}s` : "Manual refresh";
+  btn.title = `Pull requests · ${n ? `${n} open${fresh ? ` (${fresh} new)` : ""}` : "No open pull requests yet"} · ${live}. Click to view live PRs or assign a model to tackle them.`;
+  btn.ariaLabel = n ? `Pull requests (${n} open${fresh ? `, ${fresh} new` : ""})` : "Pull requests";
+}
+function takeLazyPrBadge(m) {
+  if (!m || typeof m !== "object") return;
+  if (["prList", "prConfig", "prSeen", "prStatus"].includes(m.type)) { if (pendingPrMsgs.length >= 24) pendingPrMsgs.shift(); pendingPrMsgs.push(m); }
+  if (m.type === "prList") {
+    if (Number.isInteger(m.openCount) && m.openCount >= 0) lazyPrOpen = m.openCount;
+    else if (Array.isArray(m.prs) && (m.state || "open") === "open") lazyPrOpen = m.prs.filter((p) => p && p.state === "OPEN").length;
+    if (Array.isArray(m.newNumbers)) lazyPrNew = m.newNumbers.filter((n) => Number.isInteger(n)).length;
+  }
+  if (typeof m.refreshSeconds === "number") lazyPrSecs = m.refreshSeconds;
+  if (m.type === "prSeen") lazyPrNew = 0;
+  paintPrBadge(eaPrs, lazyPrBadge, lazyPrOpen, lazyPrNew, lazyPrSecs);
+}
+function replayPendingPr() {
+  if (typeof BoardPr !== "object" || !BoardPr.receive) return;
+  if (BoardPr.attachTopButton) { lazyPrBadge?.remove(); lazyPrBadge = null; BoardPr.attachTopButton(eaPrs); }
+  for (const msg of pendingPrMsgs.splice(0)) BoardPr.receive(msg);
+}
 for (const [id, node] of [["bar.theme", eaPalette], ["bar.settings", eaSettings], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.finishClean", eaFinishClean], ["bar.search", eaSearch], ["bar.prs", eaPrs], ["bar.horizon", eaHorizonBtn], ["bar.bell", eaNotifBtn], ["bar.chat", eaChatBtn]]) asPart(id, node);
 const eaBar = el("div", { cls: "vs ea-bar", role: "region", ariaLabel: "Entomatica" },
   Entomatica.logo(), el("strong", { text: "Entomatica" }), eaPalette, eaBack, eaCounts, eaUndo, eaFinishClean, el("span", { cls: "sp" }),
@@ -52,8 +80,10 @@ function placeTools() {
   if (!eaTools.every((n) => n.parentNode === (foot || eaBar))) { if (foot) foot.append(...eaTools); else eaSearch.before(...eaTools); }
 }
 function eaSyncHeader() {
-  syncSettings();
-  eaBar.hidden = state.mode !== "board" || !!LOOK_IMPLS[currentLook()]?.workspace; placeTools();
+  if (typeof syncSettings === "function") syncSettings();
+  eaBar.hidden = state.mode !== "board" || !!LOOK_IMPLS[currentLook()]?.workspace;
+  document.body.classList.toggle("ea-bar-hidden", eaBar.hidden);
+  placeTools();
   eaBack.hidden = !ea.history.length;
   const backTo = renderTasksById.get(ea.history.at(-1)?.sel);
   eaBack.title = eaBack.ariaLabel = backTo ? "Back to " + backTo.title : "Return to what I was reading";
@@ -99,7 +129,8 @@ function deliveryControls() {
   every.value = String(state.deliver); every.onchange = () => send("deliverEvery", { turns: Number(every.value) });
   const target = choose("Sync destination", DELIVER_TARGETS, "Choose whether worktree auto-sync updates local main only, pushes the task’s branch to the remote only, or merges into local main and pushes to the remote.");
   target.value = state.deliverTarget || "local"; target.onchange = () => send("deliverTarget", { target: target.value });
-  return [el("h3", { textContent: "Auto-commit and sync worktrees" }), el("div", { cls: "form" }, field("Auto-commit and sync worktrees", every), field("Sync destination", target)),
+  return [el("h3", { textContent: "Auto-commit and sync worktrees" }),
+    el("div", { cls: "form" }, field("Auto-commit and sync worktrees", every), field("Sync destination", target)),
     el("p", { cls: "muted", text: "Applies to all open and new worktree tasks. Commits uncommitted files (skipping secrets) every few turns and when a session ends, then merges into local main, pushes the worktree branch to the remote, or both. Tasks and worktrees stay open." })];
 }
 
@@ -109,12 +140,12 @@ const finishPush = () => { const kept = boardPref("finish-push", "push"); return
 const FINISH_CONFLICTS = [["resolve", "Resolve in task’s session, then finish"], ["ask", "Ask before resolving"], ["stop", "Stop Finish on conflict"]];
 const finishConflicts = () => { const kept = boardPref("finish-conflicts", "resolve"); return FINISH_CONFLICTS.some(([v]) => v === kept) ? kept : "resolve"; };
 function finishControls() {
-  const push = choose("Finish in Review and Needs you", FINISH_PUSH, "What Finish does about the remote for a card in Review or Needs you. On any other card it always asks.");
-  push.value = finishPush(); push.onchange = () => { saveBoardPref("finish-push", push.value); render(); };
-  const conflicts = choose("When Finish hits a merge conflict", FINISH_CONFLICTS, "What Finish does when a worktree branch conflicts with main (or origin/main when pushing).");
-  conflicts.value = finishConflicts(); conflicts.onchange = () => { saveBoardPref("finish-conflicts", conflicts.value); render(); };
+  const sel = (l, v, items, tip, onSet) => { const s = choose(l, items, tip); s.value = v; s.onchange = () => onSet(s.value); return field(l, s); };
   const box = el("input", { type: "checkbox", checked: pruneWorktreeOnFinish(), onchange: () => saveBoardPref("prune-worktree-on-finish", box.checked) });
-  return [el("h3", { textContent: "Finish" }), el("div", { className: "form" }, field("Finish in Review and Needs you", push), field("When Finish hits a merge conflict", conflicts)),
+  return [el("h3", { textContent: "Finish" }),
+    el("div", { className: "form" },
+      sel("Finish in Review and Needs you", finishPush(), FINISH_PUSH, "What Finish does about the remote for a card in Review or Needs you. On any other card it always asks.", (v) => { saveBoardPref("finish-push", v); render(); }),
+      sel("When Finish hits a merge conflict", finishConflicts(), FINISH_CONFLICTS, "What Finish does when a worktree branch conflicts with main (or origin/main when pushing).", (v) => { saveBoardPref("finish-conflicts", v); render(); })),
     el("label", { title: "When Finish succeeds, stop leftover helper processes, delete the task’s worktree and branch, and prune stale git worktree entries." }, box, " Delete and prune worktrees when finished"),
     el("p", { className: "muted", textContent: "On by default. After Finish commits, merges, and pushes cleanly, it ends leftover helper processes, deletes the task’s worktree and branch, and runs git worktree prune. Turn off to keep finished worktrees on disk." })];
 }

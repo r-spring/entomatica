@@ -11,7 +11,6 @@
 //! tracking, exact JSON id matching, and session-scoped response envelopes.
 use crate::board::{Board, Task};
 use crate::home;
-use crate::hooks::Told;
 use crate::panel::{
     adopt_task, brief_note, emit, emit_ready, finalize_end, forward, opened_timeout,
     prepend_brief_preserving_slash, relay_prompt, request_id_key, spawn_panel_readers, stdout_out,
@@ -764,18 +763,7 @@ fn begin(owner: &mut Owner<'_>, opening: &Opening, sent: &mut bool) -> std::resu
             }
         }
     }
-    let mut waits = opening.prompt.is_none() && !task.session.is_empty();
-    loop {
-        if waits && owner.seen {
-            waits = false;
-            owner.record(&Told {
-                reopened: true,
-                note: json!({ "event": "PanelState", "state": "idle", "panel": true }).to_string(),
-                ..Told::default()
-            });
-        }
-        if let Some(end) = owner.step(EVERY) { return Ok(end); }
-    }
+    Ok(owner.run_reopen_loop(opening.prompt.is_none() && !task.session.is_empty(), EVERY))
 }
 
 #[cfg(test)]

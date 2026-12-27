@@ -136,13 +136,21 @@ impl Tail {
 
     /// False if the file got shorter, so that nothing connects it to what was read.
     pub(super) fn read(&mut self, adapter: &mut Adapter, out: &mut Vec<Fact>) -> Result<bool> {
+        let len = std::fs::metadata(&self.path)?.len();
+        if len < self.offset {
+            return Ok(false);
+        }
+        if len == self.offset {
+            return Ok(true);
+        }
         let mut file = File::open(&self.path)?;
         if file.metadata()?.len() < self.offset {
             return Ok(false);
         }
         file.seek(SeekFrom::Start(self.offset))?;
         let mut file = file.take(LOOK_LIMIT);
-        let mut chunk = vec![0; 1 << 16];
+        let cap = usize::try_from((len - self.offset).min(LOOK_LIMIT)).unwrap_or(1 << 16).min(1 << 16);
+        let mut chunk = vec![0; cap.max(1)];
         loop {
             let read = file.read(&mut chunk)?;
             if read == 0 {

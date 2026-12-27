@@ -70,11 +70,11 @@ function partRow(p, swatches) {
     return row(box, () => show(partKept(p)));
   }
   if (p.kind === "color") {
-    const box = el("input", { type: "text", maxLength: 9, spellcheck: false, placeholder: "Theme’s" }), swatch = el("input", { type: "color", ariaLabel: p.name });
-    const show = typedBox(box, (v) => partFits(p, v), "Use #RRGGBB or #RRGGBBAA.", save);
-    swatch.onchange = () => save(swatch.value + String(partValue(p.id) || "").slice(7));
-    swatches.push([p, swatch]);
-    return row(box, () => show(partValue(p.id)), el("span", { cls: "theme-color" }, swatch, box));
+    const pair = colorPairInput({ id: `set-${p.id}`, label: p.name, placeholder: "Theme’s" });
+    const show = typedBox(pair.input, (v) => partFits(p, v), "Use #RRGGBB or #RRGGBBAA.", save);
+    pair.swatch.onchange = () => save(pair.swatch.value + String(partValue(p.id) || "").slice(7));
+    swatches.push([p, pair.swatch]);
+    return row(pair.input, () => show(partValue(p.id)), pair.el);
   }
   const box = choose(p.name, []); let sig = "";
   const items = () => (p.kind === "theme" ? BoardTheme.choices(state.look) : partChoices(p));
@@ -145,7 +145,7 @@ function folderControls() {
     el("p", { cls: "muted", text: [state.command && `entomatica ${state.command}`, state.pushed ? "Live updates from the command" : "Reading the board every two seconds"].filter(Boolean).join(" · ") }),
     el("div", { cls: "row" },
       button(`${state.occupied} of ${state.limit} slots…`, thenClose(() => send("limit")), "Change the maximum number of tasks allowed to run at the same time.", "b-sec"),
-      typeof openProfileEditor === "function" && button("Capability profiles…", thenClose(() => openProfileEditor()), "Create, check and apply the capability profiles tasks use. Nothing is applied until you choose to.", "b-sec"),
+      (typeof ensureProfileEditor === "function" || typeof openProfileEditor === "function") && button("Capability profiles…", thenClose(() => (typeof ensureProfileEditor === "function" ? ensureProfileEditor() : openProfileEditor())), "Create, check and apply the capability profiles tasks use. Nothing is applied until you choose to.", "b-sec"),
       state.entomaticalTasks > 0 && button(`Import from Entomatical (${state.entomaticalTasks})…`, thenClose(() => send("importEntomatical")), "Convert open and done Entomatical cards with their history into this board. Leaves .entomatical/ untouched.", "b-sec"),
       button("Turn off in this folder", thenClose(() => send("off")), "Stop showing and reading this folder’s board. Tasks and running sessions are left alone.", "b-ghost"))];
 }

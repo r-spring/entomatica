@@ -131,13 +131,29 @@ fn ignored_in_the_way(project: &Path, branch: &str) -> Vec<String> {
         g.ask(&args).unwrap_or_default().split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect()
     };
     let absent: std::collections::HashSet<String> = list("--diff-filter=A", &["HEAD", branch]).into_iter().collect();
-    let mut found: Vec<String> = list("--diff-filter=d", &[&format!("HEAD...{branch}")]).into_iter().filter(|p| absent.contains(p)).filter_map(|path| {
+    let mut seen = std::collections::HashSet::new();
+    let candidates: Vec<String> = list("--diff-filter=d", &[&format!("HEAD...{branch}")]).into_iter().filter(|p| absent.contains(p)).filter_map(|path| {
         // What is there now may be a file where the branch has a folder.
         let ends = path.match_indices('/').map(|(at, _)| at).chain([path.len()]);
         ends.map(|end| &path[..end]).find(|p| project.join(p).symlink_metadata().is_ok_and(|m| p.len() == path.len() || !m.is_dir())).map(str::to_owned)
-    }).filter(|p| g.ok(&["check-ignore", "-q", "--", p])).collect();
-    found.dedup();
-    found
+    }).filter(|p| seen.insert(p.clone())).collect();
+    if candidates.is_empty() { return Vec::new(); }
+    let mut cmd = g.cmd();
+    cmd.args(["check-ignore", "--stdin", "-z"]);
+    let stdin_data = candidates.join("\0").into_bytes();
+    let Ok(run) = crate::util::proc::run_with_timeout(&mut cmd, Some(&stdin_data), std::time::Duration::from_secs(15), 4 << 20) else {
+        return candidates.into_iter().filter(|p| g.ok(&["check-ignore", "-q", "--", p])).collect();
+    };
+    if run.timed_out || !matches!(run.exit_code, Some(0) | Some(1)) {
+        return candidates.into_iter().filter(|p| g.ok(&["check-ignore", "-q", "--", p])).collect();
+    }
+    if run.exit_code == Some(1) { return Vec::new(); }
+    let ignored: std::collections::HashSet<String> = String::from_utf8_lossy(&run.stdout)
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    candidates.into_iter().filter(|p| ignored.contains(p)).collect()
 }
 
 /// Merge a task's branch in the project folder itself, or leave that folder as it was.

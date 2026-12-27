@@ -3,7 +3,7 @@
 //! `src/orchestrator.ts` (r-spring/entomatical `development/entomatica` @ `1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee`,
 //! GNU GPL version 3). Rewritten in Rust over SQLite with `UserWord` enforcement.
 
-use crate::util::{cli::CliArgs, fsx::read_capped, path::is_symlink_or_reparse, sql::open_wal_db, time::now_i64};
+use crate::util::{cli::CliArgs, fsx::read_regular_utf8_capped, sql::{open_wal_db, with_immediate_tx}, time::now_i64};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{collections::HashMap, io::Read, path::Path};
@@ -29,32 +29,10 @@ pub struct Notice { pub card: u32, pub text: String }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome { pub summary: String, pub moved: Vec<u32>, pub notices: Vec<Notice>, pub event: Option<&'static str> }
 
-/// Safe RAII transaction guard (`BEGIN IMMEDIATE` at top level, `SAVEPOINT` if nested).
-struct Tx<'a> { conn: &'a Connection, nested: bool, done: bool }
-impl<'a> Tx<'a> {
-    fn begin(conn: &'a Connection) -> Result<Self> {
-        let nested = !conn.is_autocommit();
-        conn.execute_batch(if nested { "SAVEPOINT claim_tx" } else { "BEGIN IMMEDIATE" })?;
-        Ok(Self { conn, nested, done: false })
-    }
-    fn commit(mut self) -> Result<()> {
-        self.conn.execute_batch(if self.nested { "RELEASE SAVEPOINT claim_tx" } else { "COMMIT" })?;
-        self.done = true;
-        Ok(())
-    }
-}
-impl Drop for Tx<'_> {
-    fn drop(&mut self) {
-        if !self.done {
-            let _ = self.conn.execute_batch(if self.nested { "ROLLBACK TO SAVEPOINT claim_tx; RELEASE SAVEPOINT claim_tx" } else { "ROLLBACK" });
-        }
-    }
-}
-
 struct Graph<'a> { owners: HashMap<u32, Option<u32>>, by_id: HashMap<u32, &'a Card> }
 impl<'a> Graph<'a> {
     fn load(conn: &Connection, cards: &'a [Card]) -> Result<Self> {
-        let mut stmt = conn.prepare("SELECT card, owner FROM claim_owner")?;
+        let mut stmt = conn.prepare_cached("SELECT card, owner FROM claim_owner")?;
         let owners = stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<u32>>(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(Self { owners, by_id: cards.iter().map(|c| (c.id, c)).collect() })
     }
@@ -110,19 +88,20 @@ fn need_reason(op: &str, reason: &str) -> Result<()> {
 pub fn claim(conn: &Connection, cards: &[Card], by: u32, target: u32, reason: &str) -> Result<Outcome> {
     need_reason("claim", reason)?;
     let (card, _) = (find(cards, target)?, find(cards, by)?);
-    let tx = Tx::begin(conn)?;
-    let g = Graph::load(tx.conn, cards)?;
-    let from = g.owner(target);
-    let ask = format!("Ask with `entomatica request-takeover {target} --reason \"...\"`");
-    ensure!(target != by && from != Some(by), "claim: card {target} is already yours");
-    ensure!(!g.holders(by).contains(&target), "claim: card {target} holds your own card; that would create a cycle");
-    ensure!(!card.done, "claim: card {target} is Done; nothing to take over");
-    let Some(holder) = from else { bail!("Card {target} is a root; a root stays with the user. {ask}"); };
-    ensure!(!card.active, "Card {target} is running; it is not abandoned. {ask}");
-    ensure!(!g.by_id.get(&holder).is_some_and(|c| c.active), "Card {target} is held by {}, which is still running. {ask}", label(cards, Some(holder)));
-    move_owner(tx.conn, target, "takeover", "claim", from, Some(by), Some(by), reason)?;
-    tx.conn.execute("DELETE FROM claim_ask WHERE card = ?1 AND kind = 'takeover'", [target])?;
-    tx.commit()?;
+    let holder = with_immediate_tx(conn, |tx| {
+        let g = Graph::load(tx, cards)?;
+        let from = g.owner(target);
+        let ask = format!("Ask with `entomatica request-takeover {target} --reason \"...\"`");
+        ensure!(target != by && from != Some(by), "claim: card {target} is already yours");
+        ensure!(!g.holders(by).contains(&target), "claim: card {target} holds your own card; that would create a cycle");
+        ensure!(!card.done, "claim: card {target} is Done; nothing to take over");
+        let Some(holder) = from else { bail!("Card {target} is a root; a root stays with the user. {ask}"); };
+        ensure!(!card.active, "Card {target} is running; it is not abandoned. {ask}");
+        ensure!(!g.by_id.get(&holder).is_some_and(|c| c.active), "Card {target} is held by {}, which is still running. {ask}", label(cards, Some(holder)));
+        move_owner(tx, target, "takeover", "claim", from, Some(by), Some(by), reason)?;
+        tx.execute("DELETE FROM claim_ask WHERE card = ?1 AND kind = 'takeover'", [target])?;
+        Ok(holder)
+    })?;
     let by_lbl = label(cards, Some(by));
     let notices = vec![
         Notice { card: target, text: format!("taken over by {by_lbl}: {}", reason.trim()) },
@@ -134,28 +113,29 @@ pub fn claim(conn: &Connection, cards: &[Card], by: u32, target: u32, reason: &s
 pub fn claim_tree(conn: &Connection, cards: &[Card], by: u32, root: u32, reason: &str) -> Result<Outcome> {
     need_reason("claim-tree", reason)?;
     let (top, _) = (find(cards, root)?, find(cards, by)?);
-    let tx = Tx::begin(conn)?;
-    let g = Graph::load(tx.conn, cards)?;
-    ensure!(root != by && g.root(by) != g.root(root), "claim-tree: card {root} is in your own run");
-    let (under, owner) = (g.below(cards, root), g.owner(root));
-    if let Some(live) = std::iter::once(root).chain(under.iter().copied()).chain(owner).filter_map(|id| g.by_id.get(&id).copied()).find(|c| c.active) {
-        bail!("Card {} is running; claim-tree takes only a finished or idle run. Ask with `entomatica request-takeover {root} --reason \"...\"`", live.id);
-    }
-    let mut moved = Vec::new();
-    if owner.is_some() && !top.done && owner != Some(by) {
-        move_owner(tx.conn, root, "takeover", "claim-tree", owner, Some(by), Some(by), reason)?;
-        moved.push(root);
-    } else {
-        for id in &under {
-            let from = g.owner(*id);
-            if g.by_id[id].done || from == Some(by) || !from.is_some_and(|h| h == root || g.by_id.get(&h).is_some_and(|x| x.done)) { continue; }
-            move_owner(tx.conn, *id, "takeover", "claim-tree", from, Some(by), Some(by), reason)?;
-            moved.push(*id);
+    let moved = with_immediate_tx(conn, |tx| {
+        let g = Graph::load(tx, cards)?;
+        ensure!(root != by && g.root(by) != g.root(root), "claim-tree: card {root} is in your own run");
+        let (under, owner) = (g.below(cards, root), g.owner(root));
+        if let Some(live) = std::iter::once(root).chain(under.iter().copied()).chain(owner).filter_map(|id| g.by_id.get(&id).copied()).find(|c| c.active) {
+            bail!("Card {} is running; claim-tree takes only a finished or idle run. Ask with `entomatica request-takeover {root} --reason \"...\"`", live.id);
         }
-    }
-    ensure!(!moved.is_empty(), "claim-tree: nothing to take under {root}");
-    for id in &moved { tx.conn.execute("DELETE FROM claim_ask WHERE card = ?1 AND kind = 'takeover'", [id])?; }
-    tx.commit()?;
+        let mut moved = Vec::new();
+        if owner.is_some() && !top.done && owner != Some(by) {
+            move_owner(tx, root, "takeover", "claim-tree", owner, Some(by), Some(by), reason)?;
+            moved.push(root);
+        } else {
+            for id in &under {
+                let from = g.owner(*id);
+                if g.by_id[id].done || from == Some(by) || !from.is_some_and(|h| h == root || g.by_id.get(&h).is_some_and(|x| x.done)) { continue; }
+                move_owner(tx, *id, "takeover", "claim-tree", from, Some(by), Some(by), reason)?;
+                moved.push(*id);
+            }
+        }
+        ensure!(!moved.is_empty(), "claim-tree: nothing to take under {root}");
+        for id in &moved { tx.execute("DELETE FROM claim_ask WHERE card = ?1 AND kind = 'takeover'", [id])?; }
+        Ok(moved)
+    })?;
     let by_lbl = label(cards, Some(by));
     let notices = moved.iter().map(|&id| Notice { card: id, text: format!("taken over by {by_lbl}: {}", reason.trim()) }).collect();
     let list = moved.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
@@ -167,12 +147,12 @@ pub fn transfer(conn: &Connection, cards: &[Card], by: u32, card: u32, to: u32, 
     ensure!(to != by, "transfer: that card is you");
     ensure!(!dest.done, "transfer: card {to} is done; give it to a card that still works");
     ensure!(reason.chars().count() <= 500, "transfer: the reason is longer than 500 characters");
-    let tx = Tx::begin(conn)?;
-    let g = Graph::load(tx.conn, cards)?;
-    ensure!(g.owner(card) == Some(by), "transfer: you do not hold card {card}");
-    ensure!(to != card && !g.holders(to).contains(&card), "transfer: card {to} is under card {card}; that would create a cycle");
-    move_owner(tx.conn, card, "transfer", "transfer", Some(by), Some(to), Some(by), reason)?;
-    tx.commit()?;
+    with_immediate_tx(conn, |tx| {
+        let g = Graph::load(tx, cards)?;
+        ensure!(g.owner(card) == Some(by), "transfer: you do not hold card {card}");
+        ensure!(to != card && !g.holders(to).contains(&card), "transfer: card {to} is under card {card}; that would create a cycle");
+        move_owner(tx, card, "transfer", "transfer", Some(by), Some(to), Some(by), reason)
+    })?;
     let suf = if reason.trim().is_empty() { String::new() } else { format!(": {}", reason.trim()) };
     let text = format!("handed to {}{suf}", label(cards, Some(to)));
     Ok(Outcome {
@@ -185,38 +165,39 @@ pub fn request_takeover(conn: &Connection, cards: &[Card], by: u32, target: u32,
     need_reason("request-takeover", reason)?;
     let (card, _) = (find(cards, target)?, find(cards, by)?);
     ensure!(!card.done, "request-takeover: card {target} is Done; nothing to take over");
-    let tx = Tx::begin(conn)?;
-    let g = Graph::load(tx.conn, cards)?;
-    ensure!(target != by && g.owner(target) != Some(by), "request-takeover: card {target} is already yours");
-    ensure!(!g.holders(by).contains(&target), "request-takeover: card {target} holds your own card; that would create a cycle");
-    if let Some((kind, asker, _)) = waiting(tx.conn, target)? {
-        ensure!(!(kind == "takeover" && asker == Some(by)), "request-takeover: you already asked; the answer comes as a message");
-        bail!("Card {target} already has a request waiting; wait for its answer");
-    }
-    tx.conn.execute("INSERT INTO claim_ask (card, kind, asker, at, reason) VALUES (?1,'takeover',?2,?3,?4)", params![target, by, now_i64(), reason.trim()])?;
-    tx.commit()?;
+    with_immediate_tx(conn, |tx| {
+        let g = Graph::load(tx, cards)?;
+        ensure!(target != by && g.owner(target) != Some(by), "request-takeover: card {target} is already yours");
+        ensure!(!g.holders(by).contains(&target), "request-takeover: card {target} holds your own card; that would create a cycle");
+        if let Some((kind, asker, _)) = waiting(tx, target)? {
+            ensure!(!(kind == "takeover" && asker == Some(by)), "request-takeover: you already asked; the answer comes as a message");
+            bail!("Card {target} already has a request waiting; wait for its answer");
+        }
+        tx.execute("INSERT INTO claim_ask (card, kind, asker, at, reason) VALUES (?1,'takeover',?2,?3,?4)", params![target, by, now_i64(), reason.trim()])?;
+        Ok(())
+    })?;
     Ok(Outcome { summary: format!("Asked to take over card {target}."), moved: vec![], notices: vec![], event: Some("TakeoverAsked") })
 }
 
 pub fn request_plan(conn: &Connection, card: u32) -> Result<()> {
-    let tx = Tx::begin(conn)?;
-    match waiting(tx.conn, card)?.map(|(k, _, _)| k).as_deref() {
-        Some("plan") => return Ok(()),
-        Some(kind) => bail!("request-plan: card {card} already has a {kind} request waiting"),
-        None => tx.conn.execute("INSERT INTO claim_ask (card, kind, asker, at) VALUES (?1,'plan',?1,?2)", params![card, now_i64()])?,
-    };
-    tx.commit()
+    with_immediate_tx(conn, |tx| {
+        match waiting(tx, card)?.map(|(k, _, _)| k).as_deref() {
+            Some("plan") => return Ok(()),
+            Some(kind) => bail!("request-plan: card {card} already has a {kind} request waiting"),
+            None => { tx.execute("INSERT INTO claim_ask (card, kind, asker, at) VALUES (?1,'plan',?1,?2)", params![card, now_i64()])?; }
+        }
+        Ok(())
+    })
 }
 pub fn waiting(conn: &Connection, card: u32) -> Result<Option<(String, Option<u32>, String)>> {
     Ok(conn.query_row("SELECT kind, asker, reason FROM claim_ask WHERE card = ?1", [card], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?)
 }
 pub fn check_word(op: &str, caller: Option<u32>, word: Option<&UserWord>, expected: Option<&str>) -> Result<&'static str> {
-    let eq = |a: &str, b: &str| a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0;
     match word {
         None => bail!("{op}: needs the user's explicit word. Pass --user only when they told you to answer, or pass the user's token via --token-stdin, --token-file, ENTOMATICA_OPERATOR_TOKEN (or deprecated --token); it is never assumed"),
         Some(UserWord::Flag) if caller.is_some() => bail!("{op}: a card session cannot use --user; pass the user's token via --token-stdin, --token-file, or --token"),
         Some(UserWord::Flag) => Ok("user-flag"),
-        Some(UserWord::Token(t)) if expected.is_some_and(|w| !w.is_empty() && !t.is_empty() && eq(t, w)) => Ok("user-token"),
+        Some(UserWord::Token(t)) if expected.is_some_and(|w| !w.is_empty() && !t.is_empty() && crate::wire::ct_eq(t.as_bytes(), w.as_bytes())) => Ok("user-token"),
         Some(UserWord::Token(_)) => bail!("{op}: that token is not the user's"),
     }
 }
@@ -226,39 +207,39 @@ fn answer(conn: &Connection, cards: &[Card], caller: Option<u32>, target: u32, o
     let via = check_word(op, caller, word, expected)?;
     let target_card = find(cards, target)?;
     if let Some(c) = caller { find(cards, c)?; }
-    let tx = Tx::begin(conn)?;
-    let Some((kind, asker, _)) = waiting(tx.conn, target)? else { bail!("{op}: nothing waits for an answer on card {target}"); };
-    ensure!(kind != "plan" || ok, "deny: plan previews can only be approved");
-    let g = Graph::load(tx.conn, cards)?;
-    if let Some(c) = caller {
-        let own = if kind == "plan" { g.root(c) == g.root(target) } else { asker.is_some_and(|a| a == c || g.root(c) == g.root(a)) };
-        ensure!(!own, "{op}: that is your own run's request; the user or a card outside the run answers it");
-    }
-    if kind == "takeover" && ok {
-        let Some(a) = asker else { bail!("approve: takeover request on card {target} has no requesting card"); };
-        let asker_card = find(cards, a)?;
-        ensure!(!target_card.done, "approve: card {target} is Done; cannot grant stale takeover");
-        ensure!(!asker_card.done, "approve: requesting card {a} is Done; cannot grant stale takeover");
-        ensure!(a != target, "approve: card {target} cannot take over itself");
-        ensure!(!g.holders(a).contains(&target), "approve: card {target} holds requesting card {a}; granting takeover would create a cycle");
-    }
-    let who = label(cards, caller);
-    ensure!(tx.conn.execute("DELETE FROM claim_ask WHERE card = ?1 AND kind = ?2", params![target, kind])? == 1, "{op}: nothing waits for an answer on card {target}");
-    let out = if kind == "plan" {
-        log(tx.conn, target, "plan-approved", via, None, None, caller, "")?;
-        Outcome { summary: format!("Approved the plan on card {target}."), moved: vec![], notices: vec![Notice { card: target, text: format!("Plan approved by {who}") }], event: Some("PlanApproved") }
-    } else if ok {
-        move_owner(tx.conn, target, "takeover", via, g.owner(target), asker, caller, "")?;
-        let mut notices = vec![Notice { card: target, text: format!("taken over by {}", label(cards, asker)) }];
-        if let Some(a) = asker { notices.push(Notice { card: a, text: format!("Takeover granted by {who}") }); }
-        Outcome { summary: format!("Granted the takeover of card {target}."), moved: vec![target], notices, event: Some("TakeoverGranted") }
-    } else {
-        log(tx.conn, target, "takeover-denied", via, None, asker, caller, "")?;
-        let notices = asker.map(|a| vec![Notice { card: a, text: format!("{who} denied your request") }]).unwrap_or_default();
-        Outcome { summary: format!("Denied the takeover of card {target}."), moved: vec![], notices, event: Some("TakeoverDenied") }
-    };
-    tx.commit()?;
-    Ok(out)
+    with_immediate_tx(conn, |tx| {
+        let Some((kind, asker, _)) = waiting(tx, target)? else { bail!("{op}: nothing waits for an answer on card {target}"); };
+        ensure!(kind != "plan" || ok, "deny: plan previews can only be approved");
+        let g = Graph::load(tx, cards)?;
+        if let Some(c) = caller {
+            let own = if kind == "plan" { g.root(c) == g.root(target) } else { asker.is_some_and(|a| a == c || g.root(c) == g.root(a)) };
+            ensure!(!own, "{op}: that is your own run's request; the user or a card outside the run answers it");
+        }
+        if kind == "takeover" && ok {
+            let Some(a) = asker else { bail!("approve: takeover request on card {target} has no requesting card"); };
+            let asker_card = find(cards, a)?;
+            ensure!(!target_card.done, "approve: card {target} is Done; cannot grant stale takeover");
+            ensure!(!asker_card.done, "approve: requesting card {a} is Done; cannot grant stale takeover");
+            ensure!(a != target, "approve: card {target} cannot take over itself");
+            ensure!(!g.holders(a).contains(&target), "approve: card {target} holds requesting card {a}; granting takeover would create a cycle");
+        }
+        let who = label(cards, caller);
+        ensure!(tx.execute("DELETE FROM claim_ask WHERE card = ?1 AND kind = ?2", params![target, kind])? == 1, "{op}: nothing waits for an answer on card {target}");
+        let out = if kind == "plan" {
+            log(tx, target, "plan-approved", via, None, None, caller, "")?;
+            Outcome { summary: format!("Approved the plan on card {target}."), moved: vec![], notices: vec![Notice { card: target, text: format!("Plan approved by {who}") }], event: Some("PlanApproved") }
+        } else if ok {
+            move_owner(tx, target, "takeover", via, g.owner(target), asker, caller, "")?;
+            let mut notices = vec![Notice { card: target, text: format!("taken over by {}", label(cards, asker)) }];
+            if let Some(a) = asker { notices.push(Notice { card: a, text: format!("Takeover granted by {who}") }); }
+            Outcome { summary: format!("Granted the takeover of card {target}."), moved: vec![target], notices, event: Some("TakeoverGranted") }
+        } else {
+            log(tx, target, "takeover-denied", via, None, asker, caller, "")?;
+            let notices = asker.map(|a| vec![Notice { card: a, text: format!("{who} denied your request") }]).unwrap_or_default();
+            Outcome { summary: format!("Denied the takeover of card {target}."), moved: vec![], notices, event: Some("TakeoverDenied") }
+        };
+        Ok(out)
+    })
 }
 
 pub fn approve(conn: &Connection, cards: &[Card], caller: Option<u32>, target: u32, word: Option<&UserWord>, expected_token: Option<&str>) -> Result<Outcome> {
@@ -269,13 +250,7 @@ pub fn deny(conn: &Connection, cards: &[Card], caller: Option<u32>, target: u32,
 }
 
 fn read_token_file(path: &str) -> Result<String> {
-    let p = Path::new(path);
-    let meta = std::fs::symlink_metadata(p).with_context(|| format!("reading --token-file {path}"))?;
-    ensure!(!is_symlink_or_reparse(p) && meta.is_file(), "--token-file {path} must be a regular file (not a symlink)");
-    ensure!(meta.len() <= MAX_TOKEN_BYTES as u64, "--token-file {path} exceeds {MAX_TOKEN_BYTES} bytes");
-    let buf = read_capped(p, MAX_TOKEN_BYTES + 1).with_context(|| format!("reading --token-file {path}"))?;
-    ensure!(buf.len() <= MAX_TOKEN_BYTES, "--token-file {path} exceeds {MAX_TOKEN_BYTES} bytes");
-    Ok(String::from_utf8(buf).context("--token-file is not valid UTF-8")?.trim().to_owned())
+    Ok(read_regular_utf8_capped(Path::new(path), MAX_TOKEN_BYTES, "--token-file")?.trim().to_owned())
 }
 
 fn read_token_stdin() -> Result<String> {
@@ -296,19 +271,12 @@ pub fn cli(conn: &Connection, cards: &[Card], caller: Option<u32>, expected_toke
     let raw = p.positional.first().with_context(|| format!("{verb}: name a card"))?;
     let id: u32 = raw.parse().with_context(|| format!("not a card id: {raw}"))?;
     let reason = p.opt("--reason").unwrap_or("");
-    let word = if p.has("--user") {
-        Some(UserWord::Flag)
-    } else if p.has("--token-stdin") {
-        Some(UserWord::Token(read_token_stdin()?))
-    } else if let Some(path) = p.opt("--token-file") {
-        Some(UserWord::Token(read_token_file(path)?))
-    } else if let Some(tok) = p.opt("--token") {
-        Some(UserWord::Token(tok.to_owned()))
-    } else if matches!(verb.as_str(), "approve" | "deny") {
-        std::env::var("ENTOMATICA_OPERATOR_TOKEN").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).map(UserWord::Token)
-    } else {
-        None
-    };
+    let word = if p.has("--user") { Some(UserWord::Flag) }
+        else if p.has("--token-stdin") { Some(UserWord::Token(read_token_stdin()?)) }
+        else if let Some(path) = p.opt("--token-file") { Some(UserWord::Token(read_token_file(path)?)) }
+        else if let Some(tok) = p.opt("--token") { Some(UserWord::Token(tok.to_owned())) }
+        else if matches!(verb.as_str(), "approve" | "deny") { std::env::var("ENTOMATICA_OPERATOR_TOKEN").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).map(UserWord::Token) }
+        else { None };
     let me = || caller.with_context(|| format!("{verb}: run this from a card's session"));
     match verb.as_str() {
         "claim" => claim(conn, cards, me()?, id, reason),

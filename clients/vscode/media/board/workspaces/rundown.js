@@ -35,10 +35,13 @@ Entomatica.register({
     // ---- The sessions' columns: order, widths and which are hidden. The set of them changes, so they are kept apart from the
     // shared tables, as "12:220" or "-12:220" when hidden. A width of 0 shares the room that is left.
     v.load = () => {
-      const kept = JSON.stringify(boardPref(PREF, [])); if (kept === v.kept) return; v.kept = kept; v.places.clear(); v.order = [];
-      const list = JSON.parse(kept); for (const word of Array.isArray(list) ? list : []) { const m = /^(-?)(.+):(\d+)$/.exec(word); if (m && !v.places.has(m[2])) { v.places.set(m[2], { w: Number(m[3]), hidden: !!m[1] }); v.order.push(m[2]); } }
+      const raw = boardPref(PREF, []), kept = JSON.stringify(raw); if (kept === v.kept) return; v.kept = kept; v.places.clear(); v.order = [];
+      for (const p of T.readPlaces(raw)) { v.places.set(p.id, { w: p.w, hidden: p.hidden }); v.order.push(p.id); }
     };
-    v.save = () => { const here = new Set(ui.rows.map((t) => t.id)); if (v.order.length > 200) v.order = v.order.filter((id) => here.has(id)); const list = v.order.map((id) => { const p = place(id); return `${p.hidden ? "-" : ""}${id}:${Math.round(p.w)}`; }); v.kept = JSON.stringify(list); saveBoardPref(PREF, list); };
+    v.save = () => {
+      const here = new Set(ui.rows.map((t) => t.id)); if (v.order.length > 200) v.order = v.order.filter((id) => here.has(id));
+      const list = T.writePlaces(v.order.map((id) => ({ id, ...place(id) }))); v.kept = JSON.stringify(list); saveBoardPref(PREF, list);
+    };
     const place = (id) => { let p = v.places.get(id); if (!p) v.places.set(id, p = { w: 0, hidden: false }); return p; };
     // At first: those that ask, those at work, those that wait, then the ended. A session new since then goes in by the
     // same order, but the others stay where they are, whatever becomes of them: a column must not walk off by itself.
@@ -66,21 +69,14 @@ Entomatica.register({
         box("ws-edit-actions", act("Show all", () => { for (const t of all) place(t.id).hidden = false; changed(); }), act("Reset order and widths", () => { v.places.clear(); v.order = []; v.save(); ui.redraw(); })),
       ], { onClose: () => { d.dlg.remove(); v.menu.focus(); } }); d.open();
     };
-    // A pull with the page's zoom taken out. Escape calls it off.
-    const pull = (node, { slack = 0, start, move, end, cancel }) => node.addEventListener("pointerdown", (e) => {
-      if (e.button) return; const z = uiScale() || 1, x = e.clientX, y = e.clientY; let on = !slack; start(e); if (on) e.preventDefault();
-      const stop = () => { for (const [n, f] of all) window.removeEventListener(n, f, true); document.body.classList.remove("tk-pulling"); };
-      const all = [["pointermove", (ev) => { if (!on && Math.hypot(ev.clientX - x, ev.clientY - y) < slack) return; on = true; document.body.classList.add("tk-pulling"); ev.preventDefault(); move((ev.clientX - x) / z, ev); }],
-        ["pointerup", () => { stop(); if (on) end(); }], ["pointercancel", () => { stop(); cancel(); }], ["keydown", (ev) => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); stop(); cancel(); } }]];
-      for (const [n, f] of all) window.addEventListener(n, f, true);
-    });
+    const pull = T.pull;
     v.makeHead = (t) => {
-      const id = t.id, words = text("", ""), name = text("", "", "strong"), by = text("rd-by", ""), swatch = T.swatch("off"); let pulled = false, to = null, from = 0, creep = 0;
-      const grip = ui.title(t, () => { if (!pulled) ui.select(v.tasks.find((x) => x.id === id)); }, "rd-grip", box("rd-title", name, by, box("rd-now", swatch, words)));
+      const id = t.id, words = text("", ""), name = text("", "", "strong"), by = text("rd-by", ""), swatch = T.swatch("off"); let pulled = false, to = null, creep = 0;
+      const grip = ui.title(t, () => { if (!pulled) ui.select(v.byId?.get(id)); }, "rd-grip", box("rd-title", name, by, box("rd-now", swatch, words)));
       const node = ui.item(t, "tk-h rd-h", grip); node._p = { grip, name, by, words, swatch };
       const line = () => { for (const [k, n] of v.heads) { n.classList.toggle("tk-before", to?.id === k && !to.after); n.classList.toggle("tk-after", to?.id === k && to.after); } };
       const over = () => { node.classList.remove("tk-moving"); clearInterval(creep); const at = to; to = null; line(); setTimeout(() => { pulled = false; }); return at; };
-      pull(grip, { slack: 5, start: () => { pulled = false; to = null; }, move: (_x, e) => {
+      pull(grip, { slack: 5, start: () => { pulled = false; to = null; }, move: (_x, _y, e) => {
         if (!pulled) { pulled = true; node.classList.add("tk-moving"); }
         const find = () => { to = null; for (const [k, n] of v.heads) { const r = n.getBoundingClientRect(); if (k !== id && e.clientX >= r.left && e.clientX < r.right) to = { id: k, after: e.clientX > r.left + r.width / 2 }; } line(); };
         // Held at a side of the window, the columns beyond it come in.
@@ -88,10 +84,14 @@ Entomatica.register({
         clearInterval(creep); if (way) creep = setInterval(() => { v.scroll.scrollLeft += way * 14; find(); }, 30); find();
       }, end: () => { const at = over(); if (at) v.moveCol(id, at.id, at.after); }, cancel: over });
       grip.addEventListener("keydown", (e) => { const by = e.altKey ? { ArrowLeft: -1, ArrowRight: 1 }[e.key] : 0; if (by) { e.preventDefault(); v.nudge(id, by); } });
-      const edge = h("div", { className: "tk-edge tk-edge-x", tabIndex: 0, title: "Drag to size this column. Double-click for its own width", data: { focusKey: `rd-edge:${id}` }, attr: { role: "separator", "aria-orientation": "vertical", "aria-label": `Width of ${t.title}` } }), reset = () => { v.setWidth(id, 0); v.save(); };
-      let was = 0; pull(edge, { start: () => { from = node.offsetWidth; was = place(id).w; }, move: (dx) => v.setWidth(id, from + dx), end: () => v.save(), cancel: () => v.setWidth(id, was) });
-      edge.addEventListener("dblclick", reset);
-      edge.addEventListener("keydown", (e) => { const by = { ArrowLeft: -16, ArrowRight: 16 }[e.key]; if (e.key === "Home") { e.preventDefault(); reset(); } else if (by) { e.preventDefault(); v.setWidth(id, node.offsetWidth + by); v.save(); } });
+      let was = 0;
+      const edge = T.edge(`Width of ${t.title}`, "Drag to size this column. Double-click for its own width", {
+        size: () => { was = place(id).w; return node.offsetWidth; },
+        set: (f, dx) => v.setWidth(id, f + dx),
+        done: () => v.save(),
+        reset: () => { v.setWidth(id, 0); v.save(); },
+      });
+      edge.dataset.focusKey = `rd-edge:${id}`;
       node.append(edge); return node;
     };
 
@@ -147,7 +147,7 @@ Entomatica.register({
     };
 
     // ---- What a session did in one slice ---------------------------------------------------------
-    const first = (list, t) => { let lo = 0, hi = list.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid].t < t) lo = mid + 1; else hi = mid; } return lo; };
+    const first = T.firstIndexAt;
     const FLAGS = { ask: "Asked you", fail: "failed", error: "Error", limit: "Limit", refused: "Refused", stop: "Stopped", merge: "Finished", checks: "Checks", prompt: "Prompt" };
     function sliceOf(r, a, b) {
       const c = { ms: {}, n: {}, open: 0, asks: false, flags: [] }, marks = {};
@@ -248,9 +248,9 @@ Entomatica.register({
       const port = Math.floor(v.scroll.scrollTop / H), at = Math.max(n._it.i, Math.min(n._it.e, port + 1)); let j = v.tasks.findIndex((t) => t.id === n.dataset.col), i = way[1] < 0 ? n._it.i : way[1] > 0 ? n._it.e : at;
       for (let k = 0; k < 400; k++) { j += way[0]; i += way[1]; if (!v.tasks[j] || !v.rows[i]) return; if (!v.rows[i].fold && v.goTo(v.tasks[j].id, i)) return; if (way[0] === 0 && v.rows[i].b <= T.of(v.tasks[j]).from) return; }
     });
-    v.body.addEventListener("click", (e) => { const n = nodeKey(e), t = n && v.tasks.find((x) => x.id === n.dataset.col); if (!t) return; const { a, b, seg } = n._it, off = view.pick?.id === t.id && view.pick.a === a; view.pick = off ? null : { id: t.id, a, b: seg?.open ? 0 : b }; ui.select(t); if (!off) v.selected.scrollTop = v.selected.classList.contains("rd-asking") ? v.steps.offsetTop - v.selected.offsetTop : 0; });
+    v.body.addEventListener("click", (e) => { const n = nodeKey(e), t = n && v.byId?.get(n.dataset.col); if (!t) return; const { a, b, seg } = n._it, off = view.pick?.id === t.id && view.pick.a === a; view.pick = off ? null : { id: t.id, a, b: seg?.open ? 0 : b }; ui.select(t); if (!off) v.selected.scrollTop = v.selected.classList.contains("rd-asking") ? v.steps.offsetTop - v.selected.offsetTop : 0; });
     const read = (e) => {
-      const n = e && nodeKey(e), t = n && v.tasks.find((x) => x.id === n.dataset.col); v.pointed = !!t; if (!t) return;
+      const n = e && nodeKey(e), t = n && v.byId?.get(n.dataset.col); v.pointed = !!t; if (!t) return;
       const it = n._it, c = it.seg ? null : sliceOf(T.of(t), it.a, it.b), words = [`${T.at(it.a)} – ${it.seg?.open ? "now" : T.at(it.b)}`, `#${t.id} ${t.title}`, ...(c ? [...T.ORDER.filter((k) => c.ms[k]).map((k) => `${T.KINDS[k].short} ${T.dur(c.ms[k])}`), c.open ? `Working, next report not in yet ${T.dur(c.open)}` : "", ...c.flags.map((f) => f[1])] : [T.say(it.seg)])].filter(Boolean).join(" · ");
       setText(v.read, words); if (n.title !== words) n.title = words;
     };
@@ -265,7 +265,7 @@ Entomatica.register({
       setText(v.stepWords, `${T.at(p.a)} – ${p.b ? T.at(p.b) : "now"}`); if (v.stepTop.parentNode !== v.steps) v.steps.replaceChildren(v.stepTop, v.stepList);
       v.stepList.replaceChildren(...all.slice(-150).map((s) => { const names = s.seg ? T.namesOf(s.seg, 2) : "", words = s.seg ? `${T.what(s.seg)}${names ? ` · ${names}` : ""}${s.seg.fails ? ` · ${s.seg.fails} failed` : ""}` : s.text; return h("div", { className: "rd-step", title: words }, text("tk-num", T.at(s.t, 300000)), s.seg ? T.swatch(s.seg.k) : h("i", { className: "rd-glyph", data: { mark: s.mark }, text: T.MARKS[s.mark].glyph }), text("rd-said", words), text("tk-num", s.seg ? T.dur(s.seg.b - s.seg.a) : "")); }));
     };
-    const seen = new ResizeObserver(() => v.sized()); seen.observe(v.scroll); ui.signal.addEventListener("abort", () => seen.disconnect());
+    T.watchSize(ui, v.scroll, () => v.sized());
     T.every(ui, () => { v.draw(); if (view.pick && !view.pick.b) v.list(); });
     return v;
   },
@@ -273,7 +273,7 @@ Entomatica.register({
     const T = BoardTime, { view } = ui; let tasks = T.scoped(ui); if (view.scope === "live") tasks = tasks.filter((t) => !["off", "queued"].includes(T.nowOf(t).k));
     const t = tasks.includes(ui.selected) ? ui.selected : tasks[0] || null;
     v.scopeTasks = tasks; v.t = t; T.want(tasks); v.dock.sync(); v.follow.sync();
-    const cols = v.tasks = v.arrange(tasks).filter((x) => !v.places.get(x.id)?.hidden); ui.scope(cols, t);
+    const cols = v.tasks = v.arrange(tasks).filter((x) => !v.places.get(x.id)?.hidden); v.byId = new Map(cols.map((x) => [x.id, x])); ui.scope(cols, t);
     const ids = new Set(cols.map((x) => x.id)); for (const m of [v.heads, v.cols]) for (const id of [...m.keys()]) if (!ids.has(id)) m.delete(id);
     for (const x of cols) {
       if (!v.heads.has(x.id)) { v.heads.set(x.id, v.makeHead(x)); v.cols.set(x.id, ui.box("rd-col")); }
@@ -284,7 +284,7 @@ Entomatica.register({
     const sig = cols.map((x) => x.id).join(); if (v.colSig !== sig) { v.colSig = sig; v.geo = null; } v.measure();
     const asks = tasks.filter((x) => T.nowOf(x).k === "ask").length; v.asks.hidden = !asks; setText(v.askWords, asks === 1 ? "1 asks you" : `${asks} ask you`);
     const hidden = tasks.length - cols.length; v.dock.name("grid", `${cols.length} session${cols.length === 1 ? "" : "s"}${hidden ? `, ${hidden} hidden` : ""}`);
-    v.note.hidden = cols.length > 0 && !T.loading(tasks); setText(v.note, cols.length ? "Reading the record…" : tasks.length ? "All columns are hidden. “Columns” shows them." : view.scope === "live" ? "No live sessions." : "No open tasks. Choose “Done tasks too” to see finished work.");
+    v.note.hidden = cols.length > 0 && !T.loading(tasks); setText(v.note, cols.length ? "Reading the record…" : tasks.length ? "All columns are hidden. “Columns” shows them." : view.scope === "live" ? "No live sessions." : T.emptyMsg);
     v.head.hidden = v.body.hidden = !cols.length; v.ready = cols.length > 0;
     T.inspect(ui, v.info, t); v.selected.classList.toggle("rd-asking", !!(t && ui.question(t))); v.list(); v.draw();
     if (v.shown !== t?.id) { const first = v.shown === undefined; v.shown = t?.id; if (!first && t) v.reveal(t.id); }

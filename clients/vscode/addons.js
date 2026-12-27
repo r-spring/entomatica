@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { guardTrustedCli } = require('./host-util');
 
 // Entomatica Add-on System v2 host manager.
 // Webview messages select an action and validated identifiers only.
@@ -429,16 +430,9 @@ async function manage(client, vscode, cliPath, message, webview) {
   const action = msg.action;
   if (!ACTIONS.has(action)) return;
 
-  const root = client.root(), cli = cliPath();
-  const current = () => root && cli && client.on() && client.root() === root && cliPath() === cli &&
-    !client.gone && vscode.workspace.isTrusted === true;
-  const report = (error) => webview.postMessage({ type: 'addonStatus', error });
-
-  if (!current()) return report('Open a trusted project with Entomatica enabled and the command installed.');
-  const config = vscode.workspace.getConfiguration('entomatica').inspect('path');
-  if (config?.workspaceValue !== undefined || config?.workspaceFolderValue !== undefined) {
-    return report('Remove the workspace override for entomatica.path before managing add-ons. Choose the command in user settings.');
-  }
+  const guard = guardTrustedCli(client, vscode, cliPath, webview, 'addonStatus', 'managing add-ons');
+  if (!guard) return;
+  const { root, current, report } = guard;
 
   const id = msg.id;
   if (NEEDS_ID.has(action) && !validId(id)) {
@@ -447,13 +441,11 @@ async function manage(client, vscode, cliPath, message, webview) {
   if (id !== undefined && !validId(id)) {
     return report('Invalid add-on identifier.');
   }
-
   const read = async (...args) => {
     if (!current()) return;
     const { data } = await client.cliJson(['addons', ...args], { quiet: true, timeout: 15000 });
     return current() ? data : undefined;
   };
-
   if (action === 'list') {
     const data = await read('list');
     if (!current()) return;

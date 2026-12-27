@@ -95,6 +95,8 @@ const BoardDesign = (() => {
   const tagged = (id) => `[data-part~="${id}"]`;
   const TASKS = "It is how a task is added.", AGENTS = "Every subtask and agent a session starts stays in sight.", ASKS = "It shows what is waiting for you.";
   const button = { edged: true, press: true, grow: true, states: ["hover"] };
+  const DOCK_BOX = { box: true, edged: true, vars: ["--card"], soft: true, quiet: ":is(.selected, .drag-over)", on: ".selected", states: ["hover", "selected"], w: "basis", h: "min" };
+  const COL_BOX = { of: "column", still: true, gapAt: LIST_GAP };
   const LIST = [
     ["Whole board"],
     ["page", "Board background", "#board", "f", { keep: "It is the board itself.", still: true, vars: ["--bg"] }],
@@ -114,9 +116,9 @@ const BoardDesign = (() => {
 
     ["Agents and starting work"],
     ["agents", "Agent strip", ".cd-fleet", "fbrspgz"],
-    ["agent", "Agent boxes", ".cd-dock", "Tfbrspgwhz", { box: true, edged: true, vars: ["--card"], soft: true, quiet: ":is(.selected, .drag-over)", on: ".selected", states: ["hover", "selected"], w: "basis", h: "min", kind: true, part: "control.docks" }],
+    ["agent", "Agent boxes", ".cd-dock", "Tfbrspgwhz", { ...DOCK_BOX, kind: true, part: "control.docks" }],
     ...[["claude", "Claude’s box"], ["codex", "Codex’s box"], ["grok", "Grok’s box"], ["antigravity", "Antigravity’s box"]]
-      .map(([key, title]) => [`agent.${key}`, title, `.cd-dock[data-provider="${key}"]`, "Tfbrspgwhz", { box: true, edged: true, vars: ["--card"], soft: true, quiet: ":is(.selected, .drag-over)", on: ".selected", states: ["hover", "selected"], w: "basis", h: "min", of: "agent" }]),
+      .map(([key, title]) => [`agent.${key}`, title, `.cd-dock[data-provider="${key}"]`, "Tfbrspgwhz", { ...DOCK_BOX, of: "agent" }]),
     ["agent.head", "Name and allowance", ".cd-dock-head", "g"],
     ["agent.dot", "Agent color dot", ".cd-dock-head > .cd-dot", "fri", { own: true }],
     ["agent.name", "Agent name", ".cd-dock-name", "tfbrp"],
@@ -157,12 +159,12 @@ const BoardDesign = (() => {
     ["column.empty", "“Nothing here” boxes", ".cd-empty", "tfbrp", { edged: true }],
     ["column.tab", "Status tabs", ".counters > .ctr", "tfbrsp", { edged: true, press: true, kids: ":is(b, span)", on: '[aria-pressed="true"]', states: ["hover", "selected"] }],
     ["column.rail", "Folded columns", ".cols > .rail", "tfbrsp", { edged: true, keep: "It opens the folded column again.", still: true }],
-    ["col.active", "Running & Needs You", '[data-col="active"]', "fbrspgq", { of: "column", still: true, gapAt: LIST_GAP, keep: "It holds what is running and what is waiting for you." }],
-    ["col.needs", "Needs you", '[data-col="needs-input"]', "fbrspgq", { of: "column", still: true, gapAt: LIST_GAP, keep: "It holds what is waiting for you." }],
-    ["col.running", "Running", '[data-col="running"]', "fbrspgq", { of: "column", still: true, gapAt: LIST_GAP, keep: "Running sessions stay in sight." }],
-    ["col.review", "Review", '[data-col="review"]', "fbrspgq", { of: "column", still: true, gapAt: LIST_GAP, keep: "It holds work waiting for your review." }],
-    ["col.queued", "Queued", '[data-col="queued"]', "fbrspgq", { of: "column", still: true, gapAt: LIST_GAP }],
-    ["col.done", "Done", '[data-col="done"]', "fbrspgq", { of: "column", still: true, gapAt: LIST_GAP, part: "lanes.done" }],
+    ...[["col.active", "Running & Needs You", "active", "It holds what is running and what is waiting for you."],
+      ["col.needs", "Needs you", "needs-input", "It holds what is waiting for you."],
+      ["col.running", "Running", "running", "Running sessions stay in sight."],
+      ["col.review", "Review", "review", "It holds work waiting for your review."],
+      ["col.queued", "Queued", "queued"], ["col.done", "Done", "done", "", "lanes.done"]]
+      .map(([id, title, col, keep, part]) => [id, title, `[data-col="${col}"]`, "fbrspgq", { ...COL_BOX, ...(keep ? { keep } : {}), ...(part ? { part } : {}) }]),
     ["done", "Done heading", ".cd-done-head", "tfbrpgi", { part: "control.done", press: true, grow: true, states: ["hover"] }],
     ["group", "List headings", ".vs :is(.grp, .st-group)", "tfbrpgi", { still: true }],
 
@@ -634,6 +636,9 @@ const BoardDesign = (() => {
     const [sel, st] = stateAt(e, state);
     return rule(quiet && e.quiet ? `:is(${sel}):not(${e.quiet})` : sel, decls, st);
   }
+  const borderRules = (e, sel, p, hc, st = "") => (e.stripe
+    ? [rule(`:is(${sel}):is(${e.stripe})`, borderDecls(e, p, hc, ["top", "right", "bottom"]), st), rule(`:is(${sel}):not(${e.stripe})`, borderDecls(e, p, hc, SIDES.all), st)]
+    : [rule(sel, borderDecls(e, p, hc, SIDES.all), st)]);
   function baseRules(e, p, hc) {
     const out = [], { sel } = e, plain = e.calm ? `:is(${sel}):not(${e.calm})` : sel, still = e.quiet ? `:is(${plain}):not(${e.quiet})` : plain;
     out.push(rule(plain, textDecls(e, p, hc)), rule(sel, typeDecls(e, p)));
@@ -644,12 +649,7 @@ const BoardDesign = (() => {
     out.push(rule(e.soft ? plain : still, fillDecls(e, p, "", hc)));
     // What answers the pointer still does with a color of its own.
     if (p.fill && !e.soft && !hc && e.states.includes("hover")) out.push(stateRule(e, "hover", [["background-color", `color-mix(in srgb, ${colorCss(p.fill)} 86%, var(--d-text))`]], true));
-    if (p.border !== undefined || p.borderWidth !== undefined || p.borderStyle || p.sides) {
-      if (e.stripe) {
-        out.push(rule(`:is(${still}):is(${e.stripe})`, borderDecls(e, p, hc, ["top", "right", "bottom"])));
-        out.push(rule(`:is(${still}):not(${e.stripe})`, borderDecls(e, p, hc, SIDES.all)));
-      } else out.push(rule(still, borderDecls(e, p, hc, SIDES.all)));
-    }
+    if (p.border !== undefined || p.borderWidth !== undefined || p.borderStyle || p.sides) out.push(...borderRules(e, still, p, hc));
     if (p.radius !== undefined) out.push(rule(sel, [["border-radius", `${p.radius}px`]]));
     if (p.shadow && !hc) out.push(rule(still, [["box-shadow", shadowCss(p.shadow)]]));
     if (p.opacity && !hc) out.push(rule(sel, [["opacity", p.opacity / 100]]));
@@ -668,8 +668,7 @@ const BoardDesign = (() => {
     const decls = [...textDecls(e, p, hc), ...(p.weight ? [["font-weight", p.weight]] : []), ...(p.italic ? [["font-style", "italic"]] : []), ...fillDecls(e, p, state, hc),
       ...(p.shadow ? [["box-shadow", shadowCss(p.shadow)]] : []), ...(p.opacity ? [["opacity", p.opacity / 100]] : [])];
     const out = [rule(sel, decls, st)], lines = p.border !== undefined || p.borderWidth !== undefined || p.borderStyle;
-    if (lines && e.stripe) out.push(rule(`:is(${sel}):is(${e.stripe})`, borderDecls(e, p, hc, ["top", "right", "bottom"]), st), rule(`:is(${sel}):not(${e.stripe})`, borderDecls(e, p, hc, SIDES.all), st));
-    else if (lines) out.push(rule(sel, borderDecls(e, p, hc, SIDES.all), st));
+    if (lines) out.push(...borderRules(e, sel, p, hc, st));
     if (e.kids && p.text) out.push(rule(`:is(${sel})${st} > ${e.kids}`, [["color", "inherit"]]));
     return out;
   }

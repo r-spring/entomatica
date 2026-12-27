@@ -519,14 +519,15 @@
           btn('Delete preset', () => { const c = picked(); if (c) sendMsg({ type: 'planPresetDelete', id: c.id, name: c.name }); }, { disabled: !presetList.length }))));
       rendered.presets = true;
     }
-    function rebuildAfterDraft(dirtyTabs) {
-      for (const t of dirtyTabs) rendered[t] = false;
-      dagRendered = false;
+    function ensureActiveTab() {
       if (activeTab === 'variables' && !rendered.variables) fillVariablesTab();
       else if (activeTab === 'steps' && !rendered.steps) fillStepsTab();
-      else if (activeTab === 'dependencies' && !rendered.dependencies) fillDependenciesTab(true);
+      else if (activeTab === 'dependencies') { if (!rendered.dependencies) fillDependenciesTab(true); else if (!dagRendered) renderDagIntoSlot(); }
       else if (activeTab === 'presets' && !rendered.presets) fillPresetsTab();
-      renderPreview(); renderSummary();
+    }
+    function rebuildAfterDraft(dirtyTabs) {
+      for (const t of dirtyTabs) rendered[t] = false;
+      dagRendered = false; ensureActiveTab(); renderPreview(); renderSummary();
     }
     // Undo is beside the order of the steps, so that is all it puts back.
     function mutateDraft(fn, recordHistory, dirtyTabs = ['steps', 'dependencies', 'presets']) {
@@ -543,10 +544,7 @@
         if (tabBtns[id]) { tabBtns[id].setAttribute('aria-selected', String(on)); tabBtns[id].tabIndex = on ? 0 : -1; }
         if (panels[id]) panels[id].hidden = !on;
       }
-      if (activeTab === 'variables' && !rendered.variables) fillVariablesTab();
-      else if (activeTab === 'steps' && !rendered.steps) fillStepsTab();
-      else if (activeTab === 'dependencies') { if (!rendered.dependencies) fillDependenciesTab(true); else if (!dagRendered) renderDagIntoSlot(); }
-      else if (activeTab === 'presets' && !rendered.presets) fillPresetsTab();
+      ensureActiveTab();
     }
     function selectTab(tabId, focusTab = false) {
       if (!TABS.some(([id]) => id === tabId)) return;
@@ -618,15 +616,25 @@
         h('h2', { text: draft.name || draft.rel || 'Untitled plan' }),
         draft.about ? h('p', { cls: 'plan-setup-description', text: draft.about }) : null,
         h('div', { cls: 'plan-setup-meta' }, h('span', { cls: 'plan-setup-badge', text: plural(draft.order.length, 'step') }), draft.rel ? h('span', { cls: 'plan-setup-badge', text: draft.rel }) : null));
-      const tabsEl = h('div', { cls: 'plan-setup-tabs', attr: { role: 'tablist', 'aria-label': 'Plan setup sections' } },
-        TABS.map(([id, label], idx) => (tabBtns[id] = h('button', {
-          type: 'button', id: `plan-tab-${id}`, text: label, tabIndex: id === activeTab ? 0 : -1,
-          attr: { role: 'tab', 'aria-selected': String(id === activeTab), 'aria-controls': `plan-panel-${id}` },
-          on: { click: () => selectTab(id, false), keydown: (ev) => {
-            const next = ev.key === 'ArrowRight' ? (idx + 1) % TABS.length : ev.key === 'ArrowLeft' ? (idx + TABS.length - 1) % TABS.length : ev.key === 'Home' ? 0 : ev.key === 'End' ? TABS.length - 1 : -1;
-            if (next >= 0) { ev.preventDefault?.(); selectTab(TABS[next][0], true); }
-          } },
-        }))));
+      let tabsEl;
+      if (typeof root.EntomaticaUi?.tabBar === 'function' && doc === (typeof document !== 'undefined' ? document : null)) {
+        tabsEl = root.EntomaticaUi.tabBar(TABS, activeTab, (id) => selectTab(id, false), { cls: 'plan-setup-tabs', label: 'Plan setup sections', doc });
+        TABS.forEach(([id], idx) => {
+          const b = tabsEl.buttons[idx];
+          b.id = `plan-tab-${id}`; b.setAttribute('aria-controls', `plan-panel-${id}`);
+          tabBtns[id] = b;
+        });
+      } else {
+        tabsEl = h('div', { cls: 'plan-setup-tabs', attr: { role: 'tablist', 'aria-label': 'Plan setup sections' } },
+          TABS.map(([id, label], idx) => (tabBtns[id] = h('button', {
+            type: 'button', id: `plan-tab-${id}`, text: label, tabIndex: id === activeTab ? 0 : -1,
+            attr: { role: 'tab', 'aria-selected': String(id === activeTab), 'aria-controls': `plan-panel-${id}` },
+            on: { click: () => selectTab(id, false), keydown: (ev) => {
+              const next = ev.key === 'ArrowRight' ? (idx + 1) % TABS.length : ev.key === 'ArrowLeft' ? (idx + TABS.length - 1) % TABS.length : ev.key === 'Home' ? 0 : ev.key === 'End' ? TABS.length - 1 : -1;
+              if (next >= 0) { ev.preventDefault?.(); selectTab(TABS[next][0], true); }
+            } },
+          }))));
+      }
       for (const [id] of TABS) panels[id] = h('div', { id: `plan-panel-${id}`, cls: 'plan-setup-panel', hidden: id !== activeTab, attr: { role: 'tabpanel', 'aria-labelledby': `plan-tab-${id}` } });
       previewBox = h('section', { cls: 'plan-setup-section plan-setup-preview', hidden: true });
       summaryBox = makeSummary();
@@ -685,35 +693,41 @@
         };
       },
     });
-    let dlg;
+    let dlg = null, ctrl = null, pendingPresets = null;
     const wanted = new Set();
-    const ctrl = createPlanSetup({
-      doc: document,
-      send: (m) => { if (isObj(m) && m.type) { const { type, ...rest } = m; send(type, rest); } },
-      wantModels: (provider) => { if (!wanted.has(provider)) { wanted.add(provider); send('modelsWanted', { provider }); } },
-      onCancel: () => { if (dlg.open && typeof dlg.close === 'function') dlg.close(); },
-    });
-    const shut = () => { ctrl.close(); if (dlg.open && typeof dlg.close === 'function') dlg.close(); };
-    if (typeof dialogBox === 'function') dlg = dialogBox('plan-setup-dialog', 'Run a plan', [ctrl.element], { onClose: () => { if (typeof liveModelMenus === 'object') liveModelMenus.delete(ctrl); ctrl.close(); } }).dlg;
-    else {
-      const closeBtn = typeof iconButton === 'function' ? iconButton('Close', 'x', shut) : hEl(document, 'button', { type: 'button', text: 'Close', on: { click: shut } });
-      dlg = el('dialog', { className: 'vs ea-dialog plan-setup-dialog', ariaLabel: 'Run a plan' }, el('header', { className: 'row' }, el('h3', { textContent: 'Run a plan' }), el('span', { className: 'sp' }), closeBtn), ctrl.element);
-      dlg.addEventListener('close', () => { if (typeof liveModelMenus === 'object') liveModelMenus.delete(ctrl); ctrl.close(); });
-    }
+    const shut = () => { ctrl?.close(); if (dlg?.open && typeof dlg.close === 'function') dlg.close(); };
+    const ensureUi = () => {
+      if (ctrl) return;
+      ctrl = createPlanSetup({
+        doc: document,
+        send: (m) => { if (isObj(m) && m.type) { const { type, ...rest } = m; send(type, rest); } },
+        wantModels: (provider) => { if (!wanted.has(provider)) { wanted.add(provider); send('modelsWanted', { provider }); } },
+        onCancel: () => { if (dlg?.open && typeof dlg.close === 'function') dlg.close(); },
+      });
+      if (typeof dialogBox === 'function') dlg = dialogBox('plan-setup-dialog', 'Run a plan', [ctrl.element], { onClose: () => { if (typeof liveModelMenus === 'object') liveModelMenus.delete(ctrl); ctrl.close(); } }).dlg;
+      else {
+        const closeBtn = typeof iconButton === 'function' ? iconButton('Close', 'x', shut) : hEl(document, 'button', { type: 'button', text: 'Close', on: { click: shut } });
+        dlg = el('dialog', { className: 'vs ea-dialog plan-setup-dialog', ariaLabel: 'Run a plan' }, el('header', { className: 'row' }, el('h3', { textContent: 'Run a plan' }), el('span', { className: 'sp' }), closeBtn), ctrl.element);
+        dlg.addEventListener('close', () => { if (typeof liveModelMenus === 'object') liveModelMenus.delete(ctrl); ctrl.close(); });
+      }
+      if (pendingPresets) { ctrl.setPresets(pendingPresets); pendingPresets = null; }
+    };
+    Object.defineProperty(root.BoardPlanSetup, 'controller', { enumerable: true, get: () => ctrl });
+    Object.defineProperty(root.BoardPlanSetup, 'dialog', { enumerable: true, get: () => dlg });
     Object.assign(root.BoardPlanSetup, {
-      controller: ctrl, dialog: dlg,
       open(message) {
         const r = resolvePlanInput(message);
         if (!r) return send('planPick', {});
+        ensureUi();
         if (r.presets) ctrl.setPresets(r.presets);
         wanted.clear();
         ctrl.open(r.plan, pageChoices(), r.from);
         if (typeof liveModelMenus === 'object') liveModelMenus.add(ctrl);
         openDialog(dlg);
       },
-      setPreview: (p, e, file) => ctrl.setPreview(p, e, file),
-      setPresets: (p) => ctrl.setPresets(p),
-      setResult: (r) => { if (ctrl.setResult(r)) shut(); },
+      setPreview: (p, e, file) => ctrl?.setPreview(p, e, file),
+      setPresets: (p) => { if (ctrl) ctrl.setPresets(p); else pendingPresets = p; },
+      setResult: (r) => { if (ctrl?.setResult(r)) shut(); },
     });
   }
 })(typeof globalThis !== 'undefined' ? globalThis : this);

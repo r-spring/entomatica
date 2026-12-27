@@ -56,11 +56,9 @@ fn segments(command: &str) -> Vec<Segment> {
         let (ch, next) = (chars[at], chars.get(at + 1).copied().unwrap_or('\0'));
         at += 1;
         if let Some(open) = quote {
-            s.word.push(ch);
-            s.raw.push(ch);
-            if ch == open {
-                quote = None;
-            } else if open == '"' && ch == '\\' && (next == '"' || next == '\\') {
+            s.word.push(ch); s.raw.push(ch);
+            if ch == open { quote = None; }
+            else if open == '"' && ch == '\\' && (next == '"' || next == '\\') {
                 let ends_path = next == '"' && chars.get(at + 1).copied().is_none_or(|c| c.is_whitespace() || ";|&)}".contains(c));
                 if !ends_path { s.word.push(next); s.raw.push(next); at += 1; }
             }
@@ -92,14 +90,8 @@ fn unquote(w: &str) -> String {
             Some(q) if ch == q => { quote = None; }
             Some('"') if ch == '\\' && i < chars.len() && matches!(chars[i], '"' | '\\' | '$' | '`') => {
                 // Keep trailing `\` before closing quote in Windows paths like `"C:\dir\"`.
-                if chars[i] == '"' && i + 1 == chars.len() {
-                    out.push('\\');
-                    quote = None;
-                    i += 1;
-                } else {
-                    out.push(chars[i]);
-                    i += 1;
-                }
+                if chars[i] == '"' && i + 1 == chars.len() { out.push('\\'); quote = None; } else { out.push(chars[i]); }
+                i += 1;
             }
             Some(_) => out.push(ch),
             None if ch == '"' || ch == '\'' => { quote = Some(ch); }
@@ -128,25 +120,15 @@ fn extract_substitutions(command: &str) -> Vec<String> {
         if ch == '"' { in_double = !in_double; i += 1; continue; }
         if ch == '$' && chars.get(i + 1) == Some(&'(') {
             i += 2;
-            let start = i;
-            let (mut depth, mut sq, mut dq) = (1usize, false, false);
+            let (start, mut depth, mut sq, mut dq) = (i, 1usize, false, false);
             while i < chars.len() && depth > 0 {
                 let c = chars[i];
-                if sq { if c == '\'' { sq = false; } }
+                if sq { sq = c != '\''; }
                 else if dq { if c == '\\' && i + 1 < chars.len() { i += 1; } else if c == '"' { dq = false; } }
-                else {
-                    match c {
-                        '\'' => sq = true,
-                        '"' => dq = true,
-                        '(' => depth += 1,
-                        ')' => depth -= 1,
-                        _ => {}
-                    }
-                }
+                else { match c { '\'' => sq = true, '"' => dq = true, '(' => depth += 1, ')' => depth -= 1, _ => {} } }
                 i += 1;
             }
-            let end = if depth == 0 { i - 1 } else { i };
-            let inner: String = chars[start..end].iter().collect();
+            let inner: String = chars[start..if depth == 0 { i - 1 } else { i }].iter().collect();
             if !inner.trim().is_empty() { out.push(inner); }
             continue;
         }
@@ -316,11 +298,7 @@ fn catastrophic(arg: &str) -> bool {
     if b[0] == b'/' || b[0] == b'\\' {
         let (parts, _) = norm_parts(trimmed);
         if is_root_wildcard(&parts) { return true; }
-        if b[0] == b'/' && parts.len() <= 2 && parts[0].len() == 1 && parts[0].as_bytes()[0].is_ascii_alphabetic()
-            && is_root_wildcard(&parts[1..])
-        {
-            return true;
-        }
+        if b[0] == b'/' && parts.len() <= 2 && parts[0].len() == 1 && parts[0].as_bytes()[0].is_ascii_alphabetic() && is_root_wildcard(&parts[1..]) { return true; }
         return false;
     }
     // Relative current directory wildcards (*, *.*, ./*, ./*.*, ./, .)
@@ -337,13 +315,11 @@ pub fn is_secret_path(arg: &str) -> bool {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     let Some(&name) = parts.last() else { return false };
     let folder = if parts.len() >= 2 { parts[parts.len() - 2] } else { "" };
-    name == ".env"
-        || name.strip_prefix(".env.").is_some_and(|k| ENV_KINDS.contains(&k))
+    name == ".env" || name.strip_prefix(".env.").is_some_and(|k| ENV_KINDS.contains(&k))
         || (folder == ".ssh" && name.len() > 3 && name.starts_with("id_") && !name.ends_with(".pub"))
         || (folder == ".claude" && matches!(name, ".credentials" | ".credentials.json"))
         || (folder == ".aws" && name == "credentials")
-        || (folder == ".grok" && name == "auth.json")
-        || (folder == ".codex" && name == "auth.json")
+        || (matches!(folder, ".grok" | ".codex") && name == "auth.json")
         || (folder == ".entomatica" && matches!(name, "board.sqlite3" | "board.sqlite3-wal" | "board.sqlite3-shm" | "operator-token"))
         || matches!(Path::new(name).extension().and_then(|e| e.to_str()), Some("pem" | "key" | "p12" | "pfx"))
 }

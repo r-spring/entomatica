@@ -34,7 +34,8 @@
   .st-group > .sti { color: var(--c); }
   .role-rows { display: grid; gap: 8px; }
   .st-task { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 18px; padding: 13px 15px;
-    border: 1px solid var(--hair2); border-inline-start: var(--stripe-w, 3px) solid var(--c); border-radius: var(--r-card, 8px); }
+    border: 1px solid var(--hair2); border-inline-start: var(--stripe-w, 3px) solid var(--c); border-radius: var(--r-card, 8px);
+    contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 110px; }
   .st-heading, .st-step, .st-meta { grid-column: 1; }
   .st-heading { justify-content: space-between; font-size: 15px; }
   .st-heading .tt { overflow-wrap: anywhere; line-height: 1.35; }
@@ -67,6 +68,7 @@
     display: grid; grid-template-columns: 90px minmax(150px, 1fr) minmax(135px, .72fr) minmax(95px, .36fr) 48px minmax(290px, .8fr);
     align-items: center; gap: 2px 9px; padding: 5px 7px; border-bottom: 1px solid var(--hair2);
     border-inline-start: var(--stripe-w, 3px) solid var(--c); line-height: 1.32; font-size: 13px;
+    contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 48px;
   }
   .op-state { color: var(--c); font-size: 12px; font-weight: 600; }
   .op-id, .op-effort, .op-family { font-family: var(--font-mono); font-size: 12px; color: var(--muted); white-space: nowrap; }

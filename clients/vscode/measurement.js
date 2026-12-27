@@ -2,6 +2,7 @@
 
 const os = require('os');
 const path = require('path');
+const { guardTrustedCli, launchGuardedTerminal } = require('./host-util');
 
 // The webview selects an action only. Providers, permissions, how long to keep, and where a summary
 // is saved come from native editor dialogs. Never turn a measurement message into argv.
@@ -38,15 +39,9 @@ function project(data) {
 
 async function manage(client, vscode, cliPath, action, webview) {
   if (!actions.has(action)) return;
-  const root = client.root(), cli = cliPath();
-  const current = () => root && cli && client.on() && client.root() === root && cliPath() === cli &&
-    !client.gone && vscode.workspace.isTrusted === true;
-  const report = (error) => webview.postMessage({ type: 'measureStatus', error });
-  if (!current()) return report('Open a trusted project with Entomatica enabled and the command installed.');
-  const config = vscode.workspace.getConfiguration('entomatica').inspect('path');
-  if (config?.workspaceValue !== undefined || config?.workspaceFolderValue !== undefined) {
-    return report('Remove the workspace override for entomatica.path before using measurement. Choose the command in user settings.');
-  }
+  const guard = guardTrustedCli(client, vscode, cliPath, webview, 'measureStatus', 'using measurement');
+  if (!guard) return;
+  const { root, cli, current, report } = guard;
   const read = async (what) => {
     if (!current()) return {};
     const { data, out } = await client.cliJson(['measure', what], { quiet: true, timeout: 15000 });
@@ -116,10 +111,7 @@ async function manage(client, vscode, cliPath, action, webview) {
     // Launch the command directly as a visible foreground process. The engine asks for consent there.
     const args = ['--project', root, 'measure', 'start', ...chosen.flatMap((p) => ['--provider', p.id]),
       ...allowed.map((p) => p.flag), ...(days ? ['--keep', String(days)] : [])];
-    if ([cli, ...args].some((s) => /\$\{|[\x00-\x1f]/.test(s))) return client.warn('Choose a path without control characters or editor variables.');
-    vscode.window.createTerminal({
-      name: 'Entomatica · Measurement', shellPath: cli, shellArgs: args, cwd: root, isTransient: true,
-    }).show();
+    launchGuardedTerminal(vscode, 'Entomatica · Measurement', cli, args, root, client);
     return;
   }
   if (action === 'delete' && !(await client.confirmModal('Delete kept measurements?',

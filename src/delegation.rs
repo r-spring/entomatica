@@ -40,16 +40,11 @@ impl Grant {
             self.open, self.total, self.depth, if self.depth == 1 { "" } else { "s" }, self.at_once(board_limit))
     }
     fn to_shown(&self, under: &[(u32, String, u32)], board_limit: u32) -> Value {
-        json!({
-            "open": self.open, "total": self.total, "depth": self.depth,
-            "running": self.at_once(board_limit), "since": self.at,
-            "used": {
-                "open": under.iter().filter(|(_, s, _)| s != "done").count(),
-                "total": self.opened,
-                "running": under.iter().filter(|(_, s, _)| matches!(s.as_str(), "starting" | "running")).count(),
-                "depth": under.iter().map(|(_, _, d)| *d).max().unwrap_or(0),
-            },
-        })
+        json!({ "open": self.open, "total": self.total, "depth": self.depth, "running": self.at_once(board_limit), "since": self.at, "used": {
+            "open": under.iter().filter(|(_, s, _)| s != "done").count(), "total": self.opened,
+            "running": under.iter().filter(|(_, s, _)| matches!(s.as_str(), "starting" | "running")).count(),
+            "depth": under.iter().map(|(_, _, d)| *d).max().unwrap_or(0),
+        }})
     }
 }
 
@@ -172,10 +167,31 @@ pub(super) fn note_deleted(db: &Connection, actor: u32, target: u32, title: &str
     note_on(db, actor, Some(actor), target, &format!("Deleted #{target} \"{title}\", which had never run"))
 }
 
-pub(super) fn admit(db: &Connection, parent_id: u32, opener: u32, permission: Option<&str>) -> Result<Option<(u32, String)>> {
-    let Some((holder_id, levels)) = holder(db, parent_id)? else { return Ok(None) };
+fn resolve_permission(db: &Connection, opener: u32, parent_id: Option<u32>, permission: Option<&str>, delegated: bool) -> Result<String> {
     let own: String = db.query_row("SELECT permission FROM tasks WHERE id=?1", [opener], |r| r.get(0))
         .optional()?.with_context(|| format!("Task #{opener}, whose session asks, is not on this board. Nothing was added"))?;
+    let theirs: Option<String> = match parent_id { Some(p) => db.query_row("SELECT permission FROM tasks WHERE id=?1", [p], |r| r.get(0)).optional()?, None => None };
+    let parent_err = |a: &str| {
+        if theirs.as_deref().is_some_and(|t| widens(a, t)) {
+            bail!("A task opened {} starts with a permission no wider than its parent's, and #{} has {}. Nothing was added", if delegated { "under delegation" } else { "from a session" }, parent_id.unwrap_or(0), said(theirs.as_deref().unwrap_or_default()));
+        }
+        Ok(())
+    };
+    let own_err = |a: &str| {
+        if widens(a, &own) {
+            let head = if delegated { format!("A task opened under delegation starts with a permission no wider than that of the task whose session opens it, and #{opener} has ") } else { "Only the user can give a task a wider permission than this session's own task has, which is ".to_owned() };
+            bail!("{head}{}. Nothing was added", said(&own));
+        }
+        Ok(())
+    };
+    match permission.map(str::trim) {
+        Some(a) => { if delegated { parent_err(a)?; own_err(a)?; } else { own_err(a)?; parent_err(a)?; } Ok(a.to_owned()) }
+        None => Ok(match theirs { Some(t) => inherited(own, t), None => own }),
+    }
+}
+
+pub(super) fn admit(db: &Connection, parent_id: u32, opener: u32, permission: Option<&str>) -> Result<Option<(u32, String)>> {
+    let Some((holder_id, levels)) = holder(db, parent_id)? else { return Ok(None) };
     let g = grant(db, holder_id)?.context("The grant changed")?;
     let depth = levels + 1;
     ensure!(depth <= g.depth, "#{holder_id}'s delegation lets tasks be opened at most {} level{} below it (depth limit {}), and this one would be {depth} levels below. Nothing was added",
@@ -185,42 +201,14 @@ pub(super) fn admit(db: &Connection, parent_id: u32, opener: u32, permission: Op
         g.open, if g.open == 1 { "" } else { "s" }, g.open);
     ensure!(g.opened < g.total, "#{holder_id}'s delegation lets {} task{} be opened under it in all (total limit {}), and {} have been. Nothing was added",
         g.total, if g.total == 1 { "" } else { "s" }, g.total, g.opened);
-    let theirs: String = db.query_row("SELECT permission FROM tasks WHERE id=?1", [parent_id], |r| r.get(0))?;
-    let perm = match permission.map(str::trim) {
-        Some(a) if widens(a, &theirs) => bail!("A task opened under delegation starts with a permission no wider than its parent's, and #{parent_id} has {}. Nothing was added", said(&theirs)),
-        Some(a) if widens(a, &own) => bail!("A task opened under delegation starts with a permission no wider than that of the task whose session opens it, and #{opener} has {}. Nothing was added", said(&own)),
-        Some(a) => a.to_owned(),
-        None => inherited(own, theirs),
-    };
+    let perm = resolve_permission(db, opener, Some(parent_id), permission, true)?;
     Ok(Some((holder_id, perm)))
 }
 
 /// Enforces non-widening permission inheritance whenever a task is added from a session (`opener`),
 /// even if the target parent has no active delegation grant (prevents narrowing escape).
 pub(super) fn check_permission_ceiling(db: &Connection, opener: u32, parent_id: Option<u32>, permission: Option<&str>) -> Result<String> {
-    let own: String = db.query_row("SELECT permission FROM tasks WHERE id=?1", [opener], |r| r.get(0))
-        .optional()?.with_context(|| format!("Task #{opener}, whose session asks, is not on this board. Nothing was added"))?;
-    let theirs: Option<String> = match parent_id {
-        Some(p) => db.query_row("SELECT permission FROM tasks WHERE id=?1", [p], |r| r.get(0)).optional()?,
-        None => None,
-    };
-    let perm = match permission.map(str::trim) {
-        Some(a) if widens(a, &own) => bail!(
-            "Only the user can give a task a wider permission than this session's own task has, which is {}. Nothing was added",
-            said(&own)
-        ),
-        Some(a) if theirs.as_deref().is_some_and(|t| widens(a, t)) => bail!(
-            "A task opened from a session starts with a permission no wider than its parent's, and #{} has {}. Nothing was added",
-            parent_id.unwrap_or(0),
-            said(theirs.as_deref().unwrap_or_default())
-        ),
-        Some(a) => a.to_owned(),
-        None => match theirs {
-            Some(t) => inherited(own, t),
-            None => own,
-        },
-    };
-    Ok(perm)
+    resolve_permission(db, opener, parent_id, permission, false)
 }
 
 pub(super) fn may_run_tx(db: &Connection, caller: u32) -> Result<()> {
@@ -288,26 +276,16 @@ impl Board {
                 ensure!(!active, "Task #{inner_id}, below #{id}, holds a grant of delegation. Take that one back first with  entomatica delegate {inner_id} --off. Nothing was changed");
             }
         }
-        let board_limit = capacity(&tx)?;
-        let before = grant(&tx, id)?;
-        let open = given.open.or_else(|| before.as_ref().map(|g| g.open).filter(|&n| n > 0)).unwrap_or(OPEN);
-        let total = given.total.or_else(|| before.as_ref().map(|g| g.total).filter(|&n| n > 0)).unwrap_or(TOTAL);
-        let depth = given.depth.or_else(|| before.as_ref().map(|g| g.depth).filter(|&n| n > 0)).unwrap_or(DEPTH);
-        let raw_running = given.running.or_else(|| before.as_ref().and_then(|g| g.running).filter(|&n| n > 0));
+        let (board_limit, before) = (capacity(&tx)?, grant(&tx, id)?);
+        let pick = |v: Option<u32>, f: fn(&Grant) -> Option<u32>| v.or_else(|| before.as_ref().and_then(f).filter(|&n| n > 0));
+        let (open, total, depth) = (pick(given.open, |g| Some(g.open)).unwrap_or(OPEN), pick(given.total, |g| Some(g.total)).unwrap_or(TOTAL), pick(given.depth, |g| Some(g.depth)).unwrap_or(DEPTH));
+        let raw_running = pick(given.running, |g| g.running);
         ensure!(open > 0 && total > 0 && depth > 0 && raw_running != Some(0), "Each limit is a positive number. Nothing was changed");
         ensure!(depth <= MOST_DEPTH, "Tasks can be opened at most {MOST_DEPTH} levels deep. Nothing was changed");
-        ensure!(auto || given.running.is_none_or(|n| n <= board_limit),
-            "At most {board_limit} of its tasks can run at once: that is the board's own limit, which  entomatica limit N  changes. Nothing was changed");
-        ensure!(auto || raw_running.is_none_or(|n| n <= open),
-            "At most {open} of its tasks can run at once: the open limit is {open}. Nothing was changed");
-        let running = if auto { raw_running.map(|n| n.min(open)) } else { raw_running };
-        let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
-        let kept_grant = Grant {
-            open, total, depth, running,
-            opened: before.as_ref().map_or(0, |g| g.opened),
-            at: Some(before.as_ref().and_then(|g| g.at).unwrap_or(now)),
-            auto,
-        };
+        ensure!(auto || given.running.is_none_or(|n| n <= board_limit), "At most {board_limit} of its tasks can run at once: that is the board's own limit, which  entomatica limit N  changes. Nothing was changed");
+        ensure!(auto || raw_running.is_none_or(|n| n <= open), "At most {open} of its tasks can run at once: the open limit is {open}. Nothing was changed");
+        let (running, now) = (if auto { raw_running.map(|n| n.min(open)) } else { raw_running }, tx.query_row("SELECT unixepoch()", [], |r| r.get::<_, i64>(0))?);
+        let kept_grant = Grant { open, total, depth, running, opened: before.as_ref().map_or(0, |g| g.opened), at: Some(before.as_ref().and_then(|g| g.at).unwrap_or(now)), auto };
         set_fact(&tx, id, "delegation", &serde_json::to_string(&kept_grant)?)?;
         let prefix = if auto { "May run subtasks of its own" } else if before.is_none() { "Delegation allowed by you" } else { "Delegation limits changed by you" };
         note_on(&tx, id, auto.then_some(id), id, &format!("{prefix}: {}", kept_grant.limits_text(board_limit)))?;
@@ -406,6 +384,10 @@ mod auto_delegate_tests {
         (tmp, db, id)
     }
 
+    fn check_grant(g: &Value, open: u32, total: u32, depth: u32, running: u32) {
+        assert_eq!((&g["open"], &g["total"], &g["depth"], &g["running"]), (&json!(open), &json!(total), &json!(depth), &json!(running)));
+    }
+
     #[test]
     fn on_by_default_and_off_by_the_setting() {
         let (_tmp, mut db, id) = board_with_task(4);
@@ -439,12 +421,11 @@ mod auto_delegate_tests {
         let (_tmp, mut db, id) = board_with_task(4);
         assert!(db.maybe_auto_delegate(id).unwrap());
         let grant = db.grant(id).unwrap().expect("grant should exist");
-        assert_eq!((&grant["open"], &grant["total"], &grant["depth"], &grant["running"]), (&json!(TOTAL), &json!(TOTAL), &json!(MOST_DEPTH), &json!(4)));
+        check_grant(&grant, TOTAL, TOTAL, MOST_DEPTH, 4);
         let events = db.events(Some(id), 0, 50).unwrap();
         let auto_events: Vec<_> = events.iter().filter(|e| e.kind == "auto_delegated").collect();
         assert_eq!(auto_events.len(), 1);
-        let payload: Value = serde_json::from_str(&auto_events[0].data).unwrap();
-        assert_eq!((&payload["open"], &payload["total"], &payload["depth"], &payload["running"]), (&json!(TOTAL), &json!(TOTAL), &json!(MOST_DEPTH), &json!(4)));
+        check_grant(&serde_json::from_str::<Value>(&auto_events[0].data).unwrap(), TOTAL, TOTAL, MOST_DEPTH, 4);
         assert!(!db.maybe_auto_delegate(id).unwrap());
         assert_eq!(db.events(Some(id), 0, 50).unwrap().into_iter().filter(|e| e.kind == "auto_delegated").count(), 1);
     }
@@ -558,7 +539,7 @@ mod auto_delegate_tests {
         assert_eq!(log[0]["text"], "Delegation allowed by you: 3 open at once, 5 in all, 1 level deep, 2 running at once");
         db.delegate(lead, &Limits { open: Some(4), ..Limits::default() }).unwrap();
         let kept = db.grant(lead).unwrap().unwrap();
-        assert_eq!((&kept["open"], &kept["total"], &kept["depth"], &kept["running"]), (&json!(4), &json!(5), &json!(1), &json!(2)));
+        check_grant(&kept, 4, 5, 1, 2);
         let mut under = |p: u32| db.add(Some("Sub"), true, false, &Fields { parent: Some(p), opener: Some(p), ..Fields::default() });
         let child = under(lead).unwrap();
         assert!(under(child).unwrap_err().to_string().contains("this one would be 2 levels below"));
@@ -595,6 +576,6 @@ mod auto_delegate_tests {
         db.set_pref("ui.auto_delegate_limits", r#"{"open": 2, "total": 15, "depth": 2, "running": 1}"#).unwrap();
         assert!(db.maybe_auto_delegate(id).unwrap());
         let grant = db.grant(id).unwrap().unwrap();
-        assert_eq!((&grant["open"], &grant["total"], &grant["depth"], &grant["running"]), (&json!(2), &json!(15), &json!(2), &json!(1)));
+        check_grant(&grant, 2, 15, 2, 1);
     }
 }

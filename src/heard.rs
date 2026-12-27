@@ -209,8 +209,12 @@ fn report(event: &Event, folder: &str) -> (&'static str, Told) {
     };
     let mut told = hooks::told("antigravity", &said);
     (told.turn, told.stop, told.session) = (None, false, None);
-    let mut note: Value = serde_json::from_str(&told.note).unwrap_or_else(|_| json!({}));
-    note["read"] = json!(true);
-    told.note = note.to_string();
+    told.note = if let Some(prefix) = told.note.strip_suffix('}').filter(|p| !p.contains("\"read\"")) {
+        if prefix.trim_end().ends_with('{') { "{\"read\":true}".to_owned() } else { format!("{prefix},\"read\":true}}") }
+    } else {
+        let mut note: Value = serde_json::from_str(&told.note).unwrap_or_else(|_| json!({}));
+        note["read"] = json!(true);
+        note.to_string()
+    };
     (name, told)
 }

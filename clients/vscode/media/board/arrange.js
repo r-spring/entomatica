@@ -146,8 +146,8 @@ function cardPart(id, sec, t) {
   return sec;
 }
 
-const settingsItem = (group, title) => button("Settings…", () => openSettings(group), title);
-const laneMenuItems = () => [settingsItem("card", "How much a card shows, and in what order"), button("Parts of an open card…", () => openSettings("open"), "Show, collapse or hide each part of an open card")];
+const settingsItem = (group, title) => button("Settings…", () => ensureSettings(group), title);
+const laneMenuItems = () => [settingsItem("card", "How much a card shows, and in what order"), button("Parts of an open card…", () => ensureSettings("open"), "Show, collapse or hide each part of an open card")];
 function pillMenuItems(key) {
   const name = PROVIDER_NAMES[key] || "Terminal", on = boardUi.provider === key;
   return [

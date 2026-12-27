@@ -2,7 +2,7 @@
 //! SOURCE: `src/chat-board.ts` (r-spring/entomatical `development/entomatica` @ `1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee`,
 //! GNU GPL version 3). Stored in SQLite with append-only triggers; caller delivers `notices`.
 
-use crate::util::{cli::CliArgs, fsx::read_capped, path::is_symlink_or_reparse, sql::open_wal_db, time::now_i64};
+use crate::util::{cli::CliArgs, fsx::read_regular_utf8_capped, sql::{open_wal_db, with_immediate_tx}, time::now_i64};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection};
 use serde::Serialize;
@@ -46,6 +46,9 @@ impl ChatMessage {
     }
     pub fn to_ui(&self, cards: &[ChatCard]) -> Value {
         let titles: HashMap<u32, &str> = cards.iter().map(|c| (c.id, c.title.as_str())).collect();
+        self.to_ui_with(&titles)
+    }
+    fn to_ui_with(&self, titles: &HashMap<u32, &str>) -> Value {
         let from = self.sender_task.map_or_else(|| json!("user"), |id| json!(id.to_string()));
         let from_title = self.sender_task.map_or_else(|| "the user".into(), |id| titles.get(&id).map_or_else(|| id.to_string(), |t| (*t).to_owned()));
         let targets = self.targets();
@@ -64,22 +67,26 @@ pub fn open(state_dir: &Path) -> Result<Connection> {
 pub fn ensure(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
     // Backfill chat_targets once for any legacy DB upgraded from before the index table existed.
-    let missing: Vec<(i64, String)> = {
-        let mut s = conn.prepare(
-            "SELECT id, channel FROM chat WHERE channel LIKE 'cards:%' AND NOT EXISTS (SELECT 1 FROM chat_targets WHERE msg_id = chat.id)",
-        )?;
-        let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        rows
-    };
-    if !missing.is_empty() {
-        let mut ins = conn.prepare("INSERT OR IGNORE INTO chat_targets (msg_id, task_id) VALUES (?1, ?2)")?;
-        for (mid, ch) in missing {
-            if let Some(list) = ch.strip_prefix("cards:") {
-                for tid in list.split(',').filter_map(|x| x.trim().parse::<u32>().ok()) {
-                    ins.execute(params![mid, tid])?;
+    let ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ver < 1 {
+        let missing: Vec<(i64, String)> = {
+            let mut s = conn.prepare(
+                "SELECT id, channel FROM chat WHERE channel LIKE 'cards:%' AND NOT EXISTS (SELECT 1 FROM chat_targets WHERE msg_id = chat.id)",
+            )?;
+            let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        if !missing.is_empty() {
+            let mut ins = conn.prepare("INSERT OR IGNORE INTO chat_targets (msg_id, task_id) VALUES (?1, ?2)")?;
+            for (mid, ch) in missing {
+                if let Some(list) = ch.strip_prefix("cards:") {
+                    for tid in list.split(',').filter_map(|x| x.trim().parse::<u32>().ok()) {
+                        ins.execute(params![mid, tid])?;
+                    }
                 }
             }
         }
+        conn.execute_batch("PRAGMA user_version = 1")?;
     }
     Ok(())
 }
@@ -111,23 +118,17 @@ pub fn post(conn: &Connection, cards: &[ChatCard], sender: Option<u32>, targets:
     ensure!(!body.is_empty(), "Chat message is empty.");
     ensure!(body.chars().count() <= CHAT_TEXT_CAP, "Chat message exceeds the {CHAT_TEXT_CAP}-character limit.");
     let (channel, at) = (validate(cards, sender, targets, priority)?, now_i64());
-    let in_tx = !conn.is_autocommit();
-    conn.execute_batch(if in_tx { "SAVEPOINT chat_post" } else { "BEGIN IMMEDIATE" })?;
-    let res = (|| -> Result<i64> {
-        conn.execute("INSERT INTO chat (at, sender_task, channel, priority, body) VALUES (?1,?2,?3,?4,?5)", params![at, sender, channel, priority as i64, body])?;
-        let id = conn.last_insert_rowid();
+    let id = with_immediate_tx(conn, |tx| {
+        tx.execute("INSERT INTO chat (at, sender_task, channel, priority, body) VALUES (?1,?2,?3,?4,?5)", params![at, sender, channel, priority as i64, body])?;
+        let id = tx.last_insert_rowid();
         if let Some(list) = channel.strip_prefix("cards:") {
-            let mut ins = conn.prepare_cached("INSERT OR IGNORE INTO chat_targets (msg_id, task_id) VALUES (?1, ?2)")?;
+            let mut ins = tx.prepare_cached("INSERT OR IGNORE INTO chat_targets (msg_id, task_id) VALUES (?1, ?2)")?;
             for tid in list.split(',').filter_map(|s| s.trim().parse::<u32>().ok()) {
                 ins.execute(params![id, tid])?;
             }
         }
         Ok(id)
-    })();
-    let id = match res {
-        Ok(id) => { conn.execute_batch(if in_tx { "RELEASE SAVEPOINT chat_post" } else { "COMMIT" })?; id }
-        Err(err) => { let _ = conn.execute_batch(if in_tx { "ROLLBACK TO SAVEPOINT chat_post; RELEASE SAVEPOINT chat_post" } else { "ROLLBACK" }); return Err(err); }
-    };
+    })?;
     Ok(ChatMessage { id, at, sender_task: sender, channel, priority, body: body.into() })
 }
 
@@ -140,24 +141,11 @@ pub fn read(conn: &Connection, opts: &ReadOptions) -> Result<Vec<ChatMessage>> {
     let map_row = |r: &rusqlite::Row<'_>| Ok(ChatMessage {
         id: r.get(0)?, at: r.get(1)?, sender_task: r.get(2)?, channel: r.get(3)?, priority: r.get::<_, i64>(4)? != 0, body: r.get(5)?,
     });
-    let mut list = match opts.card {
-        None => {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, at, sender_task, channel, priority, body FROM chat WHERE id > ?1 AND (?2 = 0 OR priority = 1) ORDER BY id DESC LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![since, pri, limit], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        }
-        Some(card) => {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, at, sender_task, channel, priority, body FROM chat
-                 WHERE id > ?1 AND (?2 = 0 OR priority = 1)
-                   AND (channel = 'all' OR sender_task = ?3 OR id IN (SELECT msg_id FROM chat_targets WHERE task_id = ?3))
-                 ORDER BY id DESC LIMIT ?4",
-            )?;
-            let rows = stmt.query_map(params![since, pri, card, limit], map_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        }
+    let mut list: Vec<ChatMessage> = match opts.card {
+        None => conn.prepare_cached("SELECT id, at, sender_task, channel, priority, body FROM chat WHERE id > ?1 AND (?2 = 0 OR priority = 1) ORDER BY id DESC LIMIT ?3")?
+            .query_map(params![since, pri, limit], map_row)?.collect::<rusqlite::Result<_>>()?,
+        Some(card) => conn.prepare_cached("SELECT id, at, sender_task, channel, priority, body FROM chat WHERE id > ?1 AND (?2 = 0 OR priority = 1) AND (channel = 'all' OR sender_task = ?3 OR id IN (SELECT msg_id FROM chat_targets WHERE task_id = ?3)) ORDER BY id DESC LIMIT ?4")?
+            .query_map(params![since, pri, card, limit], map_row)?.collect::<rusqlite::Result<_>>()?,
     };
     list.reverse();
     Ok(list)
@@ -196,16 +184,7 @@ pub fn cli(conn: &Connection, cards: &[ChatCard], caller: Option<u32>, args: &[S
                 }
             }
             let body = match text_file {
-                Some(p) => {
-                    ensure!(words.is_empty(), "chat post: use either --text-file or message text, not both");
-                    let path = Path::new(&p);
-                    let meta = std::fs::symlink_metadata(path).with_context(|| format!("reading --text-file {p}"))?;
-                    ensure!(!is_symlink_or_reparse(path) && meta.is_file(), "--text-file {p} must be a regular file (not a symlink)");
-                    ensure!(meta.len() <= CHAT_FILE_CAP as u64, "--text-file {p} exceeds {} KiB limit", CHAT_FILE_CAP >> 10);
-                    let buf = read_capped(path, CHAT_FILE_CAP + 1).with_context(|| format!("reading --text-file {p}"))?;
-                    ensure!(buf.len() <= CHAT_FILE_CAP, "--text-file {p} exceeds {} KiB limit", CHAT_FILE_CAP >> 10);
-                    String::from_utf8(buf).with_context(|| format!("--text-file {p} is not valid UTF-8"))?
-                }
+                Some(p) => { ensure!(words.is_empty(), "chat post: use either --text-file or message text, not both"); read_regular_utf8_capped(Path::new(&p), CHAT_FILE_CAP, "--text-file")? }
                 None => words.join(" "),
             };
             let msg = post(conn, cards, caller, &targets, priority, &body)?;
@@ -216,21 +195,12 @@ pub fn cli(conn: &Connection, cards: &[ChatCard], caller: Option<u32>, args: &[S
             let p = CliArgs::parse(rest, &["--since", "--limit"])?;
             p.reject_unknown(&["--since", "--limit", "--priority", "--mine", "--json"])?;
             if let Some(extra) = p.positional.first() { bail!("chat read: unknown option {extra}"); }
-            let card = if p.has("--mine") {
-                Some(caller.context("chat read: --mine is only available inside a card session")?)
-            } else {
-                None
-            };
-            let opts = ReadOptions {
-                since: p.opt("--since").map(|s| s.parse::<i64>()).transpose()?,
-                limit: p.opt_u32("--limit")?,
-                priority_only: p.has("--priority"),
-                card,
-            };
-            let list = read(conn, &opts)?;
-            if p.has("--json") { return Ok((serde_json::to_string(&list.iter().map(|m| m.to_ui(cards)).collect::<Vec<_>>())?, Vec::new())); }
+            let card = if p.has("--mine") { Some(caller.context("chat read: --mine is only available inside a card session")?) } else { None };
+            let list = read(conn, &ReadOptions { since: p.opt("--since").map(|s| s.parse::<i64>()).transpose()?, limit: p.opt_u32("--limit")?, priority_only: p.has("--priority"), card })?;
+            let titles: HashMap<u32, &str> = cards.iter().map(|c| (c.id, c.title.as_str())).collect();
+            if p.has("--json") { return Ok((serde_json::to_string(&list.iter().map(|m| m.to_ui_with(&titles)).collect::<Vec<_>>())?, Vec::new())); }
             let lines: Vec<String> = list.iter().map(|m| {
-                let from = m.sender_task.map_or_else(|| "the user".into(), |id| cards.iter().find(|c| c.id == id).map_or_else(|| id.to_string(), |c| c.title.clone()));
+                let from = m.sender_task.map_or_else(|| "the user".into(), |id| titles.get(&id).map_or_else(|| id.to_string(), |t| (*t).to_owned()));
                 let to = if m.channel == CHANNEL_ALL { "all" } else { m.channel.trim_start_matches("cards:") };
                 format!("#{} {from} -> {to}{}: {}", m.id, if m.priority { " [priority]" } else { "" }, m.body)
             }).collect();

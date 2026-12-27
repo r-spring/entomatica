@@ -56,7 +56,13 @@ const BoardTime = (() => {
   }
   const toolName = (name) => { const m = /^mcp__(.+?)__(.+)$/.exec(name); return m ? `${m[2].replace(/_/g, " ")} (${m[1].replace(/_/g, " ")})` : name; };
   const cutText = (s, n = 160) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
-  const parsed = (data) => { try { const o = JSON.parse(data); return o && typeof o === "object" ? o : {}; } catch { return {}; } };
+  const parsed = (e) => {
+    if (typeof parseEventData === "function") return parseEventData(e) || {};
+    if (e && typeof e === "object" && e._data) return e._data;
+    let j = {}; try { const x = JSON.parse(e && typeof e === "object" ? e.data : e); if (x && typeof x === "object") j = x; } catch {}
+    if (e && typeof e === "object" && Object.isExtensible(e)) e._data = j;
+    return j;
+  };
 
   // One line of the record, as what it changes: `mode` is what the session is at from then on.
   function readEvent(e) {
@@ -75,11 +81,11 @@ const BoardTime = (() => {
       case "finish": case "merge": case "delivery": mark(/^stopped while/.test(data) ? "error" : "merge", e.kind === "merge" ? `Merged: ${data}` : data || "Finished"); break;
       case "checks": mark(data === "passed" ? "checks" : "fail", data === "passed" ? "Checks passed" : data || "A check failed"); break;
       case "limit": case "billing": mark("limit", data); break;
-      case "fence": mark("refused", `Refused: ${parsed(data).refused || ""}`); break;
-      case "delegation": { const text = parsed(data).text; if (typeof text === "string") mark("note", text); break; }
+      case "fence": mark("refused", `Refused: ${parsed(e).refused || ""}`); break;
+      case "delegation": { const text = parsed(e).text; if (typeof text === "string") mark("note", text); break; }
       case "error": mark("error", data); break;
       case "hook": {
-        const h = parsed(data), inner = typeof h.agent === "string" && !!h.agent;
+        const h = parsed(e), inner = typeof h.agent === "string" && !!h.agent;
         if (inner) out.inner = true;
         switch (h.event) {
           case "PostToolUse": case "PostToolUseFailure":
@@ -183,7 +189,8 @@ const BoardTime = (() => {
     }
     // The last stretch is still open: it grows with the clock (tail). A task that is done has none.
     const tail = t.status === "done" ? null : { k: mode === "work" ? "think" : mode, a: cur, mode, n: 0, fails: 0, names: null, open: true };
-    return { segs, marks, helpers, tools, tail, from: segs[0]?.a || tail?.a || 0, rev: log?.rev || 0, quietAfter: helperAt };
+    const lastSeg = segs[segs.length - 1];
+    return { segs, marks, helpers, tools, tail, from: segs[0]?.a || tail?.a || 0, lastTs: tail ? tail.a : lastSeg?.b || 0, rev: log?.rev || 0, quietAfter: helperAt };
   }
   // The record of one task, its open stretch up to now included. The parts are shared: do not change them.
   function of(t, now = Date.now()) {
@@ -200,6 +207,7 @@ const BoardTime = (() => {
   const now = (t) => last(of(t));
   // The first stretch that ends after a time, by halves: a long record is asked many times a second.
   function firstAfter(segs, a) { let lo = 0, hi = segs.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (segs[mid].b <= a) lo = mid + 1; else hi = mid; } return lo; }
+  function firstIndexAt(list, t) { let lo = 0, hi = list.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid].t < t) lo = mid + 1; else hi = mid; } return lo; }
   function eachSeg(r, a, b, fn) {
     for (let i = firstAfter(r.segs, a); i < r.segs.length && r.segs[i].a < b; i++) fn(r.segs[i]);
     if (r.tail && r.tail.b > a && r.tail.a < b) fn(r.tail);
@@ -238,6 +246,7 @@ const BoardTime = (() => {
     const p = r.segs[r.segs.length - 1], k = p && p.b === s.a && KINDS[p.k].group === "work" ? p.k : "think";
     return { k, words: s.quiet ? "Nothing reported" : p?.k === k ? KINDS[k].short : "Working", ms: s.b - s.a, seg: s, quiet: s.quiet, busy: true };
   }
+  const nowStatus = (t) => { const n = nowOf(t); return { n, text: n.busy && n.ms > 1500 ? `${n.words} · ${dur(n.ms)} ago` : `${n.words}${n.ms ? ` · ${dur(n.ms)}` : ""}`, quiet: !!n.quiet || n.k === "ask" }; };
   // What happened to a task between two times, oldest first: its stretches, { t, task, seg }, and marks, { t, task, mark, text }.
   function steps(t, a = 0, b = Infinity) {
     const r = of(t), out = [];
@@ -250,12 +259,38 @@ const BoardTime = (() => {
   const swatch = (k) => el("i", { cls: "tk-swatch", data: { k } });
   function lightness(hex) { const m = /^#([0-9a-f]{6})/i.exec(hex); if (!m) return 0; const n = parseInt(m[1], 16); return (.299 * (n >> 16) + .587 * ((n >> 8) & 255) + .114 * (n & 255)) / 255; }
   // The colors as the page has them now. Also tells the style sheet whether the board is light.
+  let inksKey = "", inksVal = null;
+  const inkKey = (root) => `${typeof BoardTheme === "object" && BoardTheme.rev ? BoardTheme.rev() : 0}|${root.dataset.workspace || ""}|${root.dataset.tone || ""}|${root.style.getPropertyValue("--w-background")}|${typeof BoardTheme === "object" && BoardTheme.kind ? BoardTheme.kind() : ""}`;
   function inks(root) {
+    const key = inkKey(root);
+    if (inksVal && key === inksKey) return inksVal;
     const css = getComputedStyle(root), get = (n) => css.getPropertyValue(n).trim(), tone = lightness(get("--w-background")) > .55 ? "light" : "dark";
     if (root.dataset.tone !== tone) root.dataset.tone = tone;
     const out = { ink: get("--w-ink"), muted: get("--w-muted"), bg: get("--w-background"), accent: get("--w-accent"), bad: get("--a-bad") };
     for (const k of ORDER) out[k] = get(`--a-${k}`);
+    inksKey = inkKey(root);
+    return (inksVal = out);
+  }
+  const hatchRect = (g, color, x, y, w, h, dpr) => { g.fillStyle = hatch(g, color, dpr); g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.fillRect(x * dpr, y * dpr, w * dpr, h * dpr); g.restore(); };
+  const TICKS = [15e3, 30e3, 6e4, 12e4, 3e5, 6e5, 9e5, 18e5, 36e5, 72e5, 108e5, 216e5, 432e5, 864e5, 1728e5, 6048e5];
+  function axisTicks(r, w, room, minStep = 0) {
+    const step = TICKS.find((s) => s >= minStep && s / r.span * w >= room) || 6048e5, off = new Date(r.b).getTimezoneOffset() * 60000, out = [];
+    for (let x = Math.ceil((r.a - off) / step) * step + off; x < r.b; x += step) out.push(x);
     return out;
+  }
+  function watchSize(ui, nodes, fn) {
+    const seen = new ResizeObserver(fn);
+    for (const n of Array.isArray(nodes) ? nodes : [nodes]) seen.observe(n);
+    ui.signal.addEventListener("abort", () => seen.disconnect());
+  }
+  const emptyMsg = "No open tasks. Choose “Done tasks too” to see finished work.";
+  function fitCanvas(canvas, w = canvas.clientWidth, h = canvas.clientHeight) {
+    const dpr = window.devicePixelRatio || 1;
+    if (!w || !h) return null;
+    const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+    if (canvas.width !== pw || canvas.height !== ph) { canvas.width = pw; canvas.height = ph; }
+    const g = canvas.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+    return { g, w, h, dpr };
   }
   const patterns = new Map();
   function hatch(g, color, dpr) {
@@ -271,23 +306,20 @@ const BoardTime = (() => {
   }
   // One session across a canvas, from time `a` to `b`. `only`: a set of kinds to keep bright, the rest fade.
   // `marks: false` leaves the marks out; `helpers: false` the thin line of what its sub-agents do.
-  function paint(canvas, r, { a, b, ink, only = null, marks = true, helpers = true, cursor = null } = {}) {
-    const w = canvas.clientWidth, h = canvas.clientHeight, dpr = window.devicePixelRatio || 1;
-    if (!w || !h) return;
-    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
-    const g = canvas.getContext("2d"), x = (t) => (t - a) / (b - a) * w, top = marks && h >= 30 ? 11 : 1, foot = helpers && r.helpers.length && h >= 24 ? 5 : 0, base = h - foot - 1, tall = base - top;
-    g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+  function paint(canvas, r, { a, b, ink, only = null, marks = true, helpers = true, cursor = null, w = canvas.clientWidth, h = canvas.clientHeight } = {}) {
+    const f = fitCanvas(canvas, w, h); if (!f) return;
+    const { g, dpr } = f, x = (t) => (t - a) / (b - a) * w, top = marks && h >= 30 ? 11 : 1, foot = helpers && r.helpers.length && h >= 24 ? 5 : 0, base = h - foot - 1, tall = base - top;
     const bar = (k, x0, x1, s) => {
       const kind = KINDS[k], hgt = Math.max(2, Math.round(tall * kind.level)), y = base - hgt, wide = Math.max(1, x1 - x0 - (x1 - x0 > 4 ? 1 : 0));
       g.globalAlpha = only && !only.has(k) ? .13 : 1;
       if (k === "idle" || k === "back" || (s?.open && s.mode === "work")) {
         g.globalAlpha *= .22; g.fillStyle = ink[k]; g.fillRect(x0, y, wide, hgt); g.globalAlpha /= .22;
-        g.fillStyle = hatch(g, s?.quiet ? ink.ask : ink[k], dpr); g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.fillRect(x0 * dpr, y * dpr, wide * dpr, hgt * dpr); g.restore();
+        hatchRect(g, s?.quiet ? ink.ask : ink[k], x0, y, wide, hgt, dpr);
       } else if (k === "off" || k === "queued") { g.globalAlpha *= k === "off" ? .4 : .75; g.fillStyle = ink[k]; g.fillRect(x0, base - (k === "off" ? 1 : 2), wide, k === "off" ? 1 : 2); }
       else {
         g.fillStyle = ink[k]; g.fillRect(x0, y, wide, hgt);
         // Tests are commands too: the same color, striped.
-        if (k === "test" && wide > 3) { g.fillStyle = hatch(g, ink.bg, dpr); g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.fillRect(x0 * dpr, y * dpr, wide * dpr, hgt * dpr); g.restore(); }
+        if (k === "test" && wide > 3) hatchRect(g, ink.bg, x0, y, wide, hgt, dpr);
       }
     };
     // Stretches thinner than a dot share one, which goes to whichever took the most of it.
@@ -319,12 +351,12 @@ const BoardTime = (() => {
     ui.view[name] = list; ui.save();
     ui.remember(Object.fromEntries(LISTS.filter((k) => Array.isArray(ui.view[k])).map((k) => [k, ui.view[k]])));
   }
-  const readPlaces = (list, defs) => {
+  const readPlaces = (list, defs = null) => {
     const kept = new Map(), out = [];
-    for (const word of Array.isArray(list) ? list : []) { const m = /^(-?)([a-z]\w*):(\d+)$/i.exec(word); if (m && defs.some((d) => d.id === m[2])) kept.set(m[2], { id: m[2], w: Number(m[3]), hidden: m[1] === "-" }); }
+    for (const word of Array.isArray(list) ? list : []) { const m = /^(-?)([a-z0-9_.-]+):(\d+)$/i.exec(word); if (m && (!defs || defs.some((d) => d.id === m[2]))) kept.set(m[2], { id: m[2], w: Number(m[3]), hidden: m[1] === "-" }); }
     for (const p of kept.values()) out.push(p);
     // A column that is new since then goes where it stands in the list of all.
-    defs.forEach((d, i) => { if (!kept.has(d.id)) out.splice(kept.size ? Math.min(i, out.length) : out.length, 0, { id: d.id, w: 0, hidden: !!d.hidden }); });
+    if (defs) defs.forEach((d, i) => { if (!kept.has(d.id)) out.splice(kept.size ? Math.min(i, out.length) : out.length, 0, { id: d.id, w: 0, hidden: !!d.hidden }); });
     return out;
   };
   const writePlaces = (places) => places.map((p) => `${p.hidden ? "-" : ""}${p.id}:${Math.round(p.w || 0)}`);
@@ -336,7 +368,7 @@ const BoardTime = (() => {
       const z = (typeof uiScale === "function" && uiScale()) || 1, x = e.clientX, y = e.clientY; let on = slack === 0;
       if (start(e) === false) return;
       if (on) e.preventDefault();
-      const stop = () => { for (const [n, f] of [["pointermove", go], ["pointerup", up], ["pointercancel", off], ["keydown", key]]) window.removeEventListener(n, f, true); document.body.classList.remove("tk-pulling"); };
+      const stop = () => { for (const [n, f] of [["pointermove", go], ["pointerup", up], ["pointercancel", off], ["keydown", key]]) window.removeEventListener(n, f, true); document.body.classList.remove("tk-pulling", "tk-pull-x", "tk-pull-y"); };
       const go = (ev) => { const dx = (ev.clientX - x) / z, dy = (ev.clientY - y) / z; if (!on && Math.hypot(dx, dy) < slack) return; if (!on) on = true; document.body.classList.add("tk-pulling"); ev.preventDefault(); move(dx, dy, ev); };
       const up = (ev) => { stop(); if (on) end?.(ev); }, off = () => { stop(); cancel?.(); }, key = (ev) => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); off(); } };
       for (const [n, f] of [["pointermove", go], ["pointerup", up], ["pointercancel", off], ["keydown", key]]) window.addEventListener(n, f, true);
@@ -345,7 +377,7 @@ const BoardTime = (() => {
   function edge(label, tip, { axis = "x", size, set, done, reset }) {
     const bar = el("div", { cls: `tk-edge tk-edge-${axis}`, tabIndex: 0, title: tip, attr: { role: "separator", "aria-orientation": axis === "x" ? "vertical" : "horizontal", "aria-label": label } });
     let from = 0;
-    pull(bar, { start: (e) => { e.stopPropagation(); from = size(); }, move: (dx, dy) => set(from, axis === "x" ? dx : dy), end: () => done(), cancel: () => { set(from, 0); done(); } });
+    pull(bar, { start: (e) => { e.stopPropagation(); from = size(); document.body.classList.add(axis === "x" ? "tk-pull-x" : "tk-pull-y"); }, move: (dx, dy) => set(from, axis === "x" ? dx : dy), end: () => done(), cancel: () => { set(from, 0); done(); } });
     bar.addEventListener("dblclick", (e) => { e.stopPropagation(); reset(); });
     bar.addEventListener("click", (e) => e.stopPropagation());
     bar.addEventListener("keydown", (e) => {
@@ -531,5 +563,5 @@ const BoardTime = (() => {
   const scoped = (ui) => (ui.view.scope === "all" || ui.filter === "done" ? ui.tasks : ui.tasks.filter((t) => t.status !== "done"));
   const scopeChoice = (ui) => choice(ui, "Which tasks", "scope", [["open", "Open tasks"], ["all", "Done tasks too"]], ui.view.scope || "open", (v) => ui.set({ scope: v }));
 
-  return { KINDS, ORDER, MARKS, QUIET_MS, take, takeHistory, want, loading, prune, clear, of, now, sum, hit, eachSeg, steps, nowOf, shares, inspect, kindOfTool, dur, at, say, what, namesOf, swatch, inks, paint, columns, dock, split, follow, key, legend, every, choice, scoped, scopeChoice, get rev() { return rev; } };
+  return { KINDS, ORDER, MARKS, QUIET_MS, emptyMsg, take, takeHistory, want, loading, prune, clear, of, now, sum, hit, eachSeg, firstAfter, firstIndexAt, steps, nowOf, nowStatus, shares, inspect, kindOfTool, dur, at, say, what, namesOf, swatch, inks, hatch, hatchRect, axisTicks, watchSize, fitCanvas, paint, pull, edge, pickList, readPlaces, writePlaces, columns, dock, split, follow, key, legend, every, choice, scoped, scopeChoice, get rev() { return rev; } };
 })();

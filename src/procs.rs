@@ -248,7 +248,9 @@ impl Reader {
             }
         }
         // A recorder that was ended by force said nothing of what ended after it.
-        if !self.by.is_some_and(|(pid, start)| program::process_start(pid) == Some(start)) {
+        if self.all.values().any(|p| p.state == "running")
+            && !self.by.is_some_and(|(pid, start)| program::process_start(pid) == Some(start))
+        {
             for p in self.all.values_mut().filter(|p| p.state == "running") {
                 let start = p.id.split_once('-').and_then(|(_, s)| s.parse().ok());
                 if start.is_none() || program::process_start(p.pid) != start { p.state = "unknown"; self.changed.insert(p.id.clone()); }

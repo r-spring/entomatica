@@ -2,6 +2,67 @@
 // Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
 // GNU GPL version 3): media/board/shell.js & media/board/accounts.js.
 const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table", "starter", "operator"], LONG_WAIT_MS = 3_600_000, LOOK_IMPLS = {};
+const WS_TIME_IDS = new Set(["tracks", "rundown", "rails", "timesheet"]);
+const WS_IDS = new Set(["orbit", "edition", "deck", ...WS_TIME_IDS]);
+const LOOK_GROUPS = { lanes: "look-lanes", inbox: "look-inbox", focus: "look-focus", table: "look-table", starter: "look-roles", operator: "look-roles" };
+const isKnownLayout = (name) => LOOK_NAMES.includes(name) || WS_IDS.has(name);
+const Entomatica = (() => {
+  const stored = savedDrafts.boardUi?.edition?.workspaces || {};
+  const themes = new Map(), profiles = new Map(Object.entries(stored.profiles || {})), views = new Map(Object.entries(stored.views || {})), listsSeen = new Map();
+  let rawProfiles = {}, rawLists = {}, inspected = stored.inspected || "";
+  const logo = () => svgEl("svg", { class: "ws-emblem", viewBox: "0 0 36 36", "aria-hidden": "true" },
+    ["#55e0df", "#a887ff", "#ff856c", "#ffd36e"].map((fill, i) => svgEl("path", { d: "M16.5 16.5C6 16.5 2 13 2 2c10.4 0 14.5 4.3 14.5 14.5Z", fill, transform: `rotate(${i * 90} 18 18)` })));
+  const loadProfiles = (recs) => {
+    rawProfiles = recs && typeof recs === "object" ? recs : {};
+    if (typeof WorkspaceEditor === "object" && themes.size) {
+      profiles.clear();
+      for (const [id, r] of Object.entries(rawProfiles)) if (themes.has(id)) try { profiles.set(id, WorkspaceEditor.validate(themes.get(id), structuredClone(r))); } catch { /* ignore */ }
+    }
+  };
+  const seeList = (id, k, ids) => { const key = `${id}.${k}`, was = listsSeen.get(key), now = JSON.stringify(ids); listsSeen.set(key, now); return was !== undefined && was !== now; };
+  const loadLists = (saved) => {
+    rawLists = saved && typeof saved === "object" ? saved : {};
+    for (const [id, lists] of Object.entries(rawLists)) if (lists && typeof lists === "object") {
+      const v = views.get(id) || {}; views.set(id, v);
+      for (const [k, ids] of Object.entries(lists)) if (Array.isArray(ids) && ids.every((x) => typeof x === "string") && (seeList(id, k, ids) || !Object.hasOwn(v, k))) v[k] = [...new Set(ids)];
+    }
+  };
+  const preferences = () => ({ profiles: Object.fromEntries(profiles), views: Object.fromEntries(views), inspected });
+  return {
+    themes, logo, loadProfiles, loadLists, seeList, preferences, nameOf: (id) => (themes.has(id) ? profiles.get(id)?.name || themes.get(id).name : ""),
+    capture: () => undefined, restore: () => {}, updateProfile: () => {}, register: () => {},
+    _state: { themes, profiles, views, listsSeen, get rawProfiles() { return rawProfiles; }, get rawLists() { return rawLists; }, get inspected() { return inspected; }, set inspected(v) { inspected = v; } },
+  };
+})();
+window.Entomatica = Entomatica;
+let pendingEditorSettings = null, pendingPlanPresets = null;
+const lookLoading = new Map();
+function ensureLook(id) {
+  if (!id || LOOK_IMPLS[id]) return Promise.resolve(true);
+  if (lookLoading.has(id)) return lookLoading.get(id);
+  const ready = () => !!LOOK_IMPLS[id];
+  const p = (LOOK_GROUPS[id] ? loadAssets(LOOK_GROUPS[id], { ready })
+    : WS_IDS.has(id) ? loadAssets("ws-kit", { ready: () => typeof Entomatica._wsKitReady === "boolean" }).then(() => (WS_TIME_IDS.has(id) ? loadAssets("ws-time", { ready: () => typeof BoardTime === "object" }) : true)).then(() => loadAssets(`ws-${id}`, { ready }))
+    : Promise.resolve(false)).catch(() => false).finally(() => { lookLoading.delete(id); });
+  lookLoading.set(id, p);
+  return p;
+}
+const lazyRun = (group, ready, run) => (ready() ? (run?.(), Promise.resolve(true))
+  : loadAssets(group, run ? undefined : { ready }).then((ok) => { if (ok && ready()) run?.(); return ok; }));
+const ensureSettings = (at = "") => lazyRun("settings", () => typeof openSettings === "function", () => {
+  if (pendingEditorSettings && typeof takeEditorSettings === "function") { takeEditorSettings(pendingEditorSettings); pendingEditorSettings = null; }
+  openSettings(at);
+});
+const ensureProfileEditor = (opts) => lazyRun("profile-editor", () => typeof openProfileEditor === "function", () => openProfileEditor(opts));
+const ensurePlanSetup = (msg) => lazyRun("plan-setup", () => typeof BoardPlanSetup === "object" && !!BoardPlanSetup.open, () => {
+  if (pendingPlanPresets && BoardPlanSetup.setPresets) { BoardPlanSetup.setPresets(pendingPlanPresets); pendingPlanPresets = null; }
+  BoardPlanSetup.open?.(msg);
+});
+const ensurePr = (fn) => lazyRun("pr", () => typeof BoardPr === "object" && !!BoardPr.openList, () => { if (typeof replayPendingPr === "function") replayPendingPr(); fn(BoardPr); });
+const ensureThemes = () => lazyRun("theme-menu", () => typeof openThemes === "function", () => openThemes());
+const ensureRefine = () => lazyRun("refine", () => typeof syncRefine === "function");
+const ensureHorizon = () => lazyRun("horizon", () => typeof paintHorizon === "function");
+const ensureSpeechSetup = (m) => lazyRun("speech-setup", () => typeof BoardSpeechSetup === "object", () => BoardSpeechSetup.receive(m));
 const narrowBelow = () => partValue("layout.narrowBelow") || 720;
 const boardUi = { sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "", folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, notifOpen: false, chatOpen: false, chatSeenId: "", order: {}, subtasks: {} };
 const BOARD_KEPT = new Set(["order", "subtasks"]), STATE_FILTERS = [["", "All states"], ["waiting", "Needs you"], ["waited", "Waiting over an hour"], ["quiet", "Quiet"]];
@@ -70,6 +131,7 @@ function openComposer() {
   const active = document.activeElement;
   if (active && active !== document.body && !composerBox.contains(active)) composerOpener = active;
   setUi({ ...overlayResetPatch(), compose: true, ...(currentMode() === "wide" && currentLook() !== "lanes" ? {} : { sel: null }) });
+  if (commandAtLeast("0.12.0") && typeof syncRefine !== "function") ensureRefine().then(() => { if (typeof syncRefine === "function" && boardUi.compose) syncRefine(); });
   promptBox.focus();
 }
 function closeComposer({ away = false } = {}) {
@@ -88,7 +150,12 @@ const sharedLook = () => knownLook(state.look?.layout) || "control";
 const inTab = document.body.dataset.view === "editor";
 const tabLook = () => knownLook(state.look?.parts?.["layout.tab"]);
 let boardPreview = null;
-const currentLook = () => boardPreview?.layout || (inTab && tabLook()) || sharedLook();
+const wantedLook = () => {
+  const tab = inTab ? state.look?.parts?.["layout.tab"] : "";
+  const raw = boardPreview?.layout || (isKnownLayout(tab) ? tab : "") || state.look?.layout || "control";
+  return isKnownLayout(raw) ? raw : "control";
+};
+const currentLook = () => boardPreview?.layout && LOOK_IMPLS[boardPreview.layout] ? boardPreview.layout : (inTab && tabLook()) || sharedLook();
 const currentMode = () => { if (!lastWidth && boardRoot.clientWidth) { lastWidth = boardRoot.clientWidth; lastMode = lastWidth < narrowBelow() ? "narrow" : "wide"; } return lastMode; };
 const registerLook = (name, impl) => { LOOK_IMPLS[name] = impl; };
 
@@ -187,11 +254,11 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   ].filter((x) => x !== false && x !== undefined && x !== "").join("|");
 }
 const openPrompts = new Set(), showAll = new Set(), detailOpen = new Set(), briefOpen = new Set(), turnsAll = new Set();
-function openCardSig(t, { brief = false, nohead = false, pagerSig = "" } = {}) {
+function openCardSig(t, { brief = false, nohead = false, pagerSig = "", sSig = undefined } = {}) {
   const id = t.id, tree = taskTreeInfo(t), agent = BoardAgents.sig(id);
   if (agent) return agent;
   const actEv = partValue("open.activity") === "hidden" ? "" : (t._evSig || "");
-  return `${summarySig(t)}|ev${actEv}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|r${state.readsItself ? 1 : 0}|g${rawHash(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}|pl${state.codexPanel || ""}:${state.grokPanel || ""}|ct${rawHash(cardTermSettings())}`;
+  return `${sSig ?? summarySig(t)}|ev${actEv}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|r${state.readsItself ? 1 : 0}|g${rawHash(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}|pl${state.codexPanel || ""}:${state.grokPanel || ""}|ct${rawHash(cardTermSettings())}`;
 }
 
 function reconcileChildren(c, nodes, after = null, end = null) {
@@ -213,12 +280,12 @@ function memoCard(c, t, opts = {}, fallbackFn = null, fallbackKey = "") {
     if (c._mFallback !== fallbackKey || (c._mFallbackLen > 0 && !c.childNodes.length)) { const ns = fallbackFn ? fallbackFn() : []; c.replaceChildren(...ns); c._mFallback = fallbackKey; c._mFallbackLen = ns.length; scrollDirty = true; }
     return;
   }
-  const agent = !!BoardAgents.sig(t.id), sig = openCardSig(t, opts), prev = c._mc;
+  const agent = !!BoardAgents.sig(t.id), sSig = agent ? "" : summarySig(t), sig = openCardSig(t, { ...opts, sSig }), prev = c._mc;
   if (prev && prev.id === t.id && prev.sig === sig && prev.node.parentNode === c) { noteVisibleCard(t); return; }
-  if (prev && prev.id === t.id && !prev.agent && !agent && !opts.wrap && prev.node.parentNode === c && typeof patchOpenCard === "function" && patchOpenCard(prev.node, t, opts)) {
+  if (prev && prev.id === t.id && !prev.agent && !agent && !opts.wrap && prev.node.parentNode === c && typeof patchOpenCard === "function" && patchOpenCard(prev.node, t, { ...opts, sSig })) {
     prev.sig = sig; c._mFallback = null; c._mFallbackLen = 0; return;
   }
-  const node = opts.wrap ? opts.wrap(card(t, opts)) : card(t, opts);
+  const node = opts.wrap ? opts.wrap(card(t, { ...opts, sSig })) : card(t, { ...opts, sSig });
   c.replaceChildren(node); c._mc = { id: t.id, sig, node, agent }; c._mFallback = null; c._mFallbackLen = 0; scrollDirty = true;
 }
 const syncChildren = (p, d) => { if (p.childNodes.length === d.length && d.every((n, i) => p.childNodes[i] === n)) return; scrollDirty = true; reconcileChildren(p, d); };
@@ -258,9 +325,29 @@ function layerDrawer(ariaLabel, scroll, narrow, onClose) {
   return { el: el("aside", { cls: "drawer", role: "dialog", ariaLabel, hidden: true }, el("div", { cls: "dr-bar" }, close), body), body };
 }
 const pageBar = (onBack) => { const b = button("Board", onBack, "Return to the board list (Escape).", "b-ghost", "left"); b.dataset.focusKey = "back"; return el("div", { cls: "page-bar" }, b); };
-const edgeGrip = () => document.createComment(""), sizeDrawer = () => {}, sizeComposer = () => {};
+function mountLookLayers(mode, { composer = "popover", label = "Card", onClose = () => closeCard() } = {}) {
+  const drawer = layerDrawer(label, "drawer", mode !== "wide", onClose);
+  const body = el("div", { cls: "pop-body", data: { scroll: "cmp" } }, composerBox);
+  if (composer === "modal") {
+    const modal = layerModal("New task", "cmp");
+    modal.box.removeAttribute("data-scroll"); modal.box.append(body);
+    return { drawer, modal, layers: [modal.shade, modal.box] };
+  }
+  const pop = layerPopover("New task", "cmp");
+  pop.classList.add("cmp-pop"); pop.removeAttribute("data-scroll"); pop.append(body);
+  return { drawer, composer: pop };
+}
+function syncLookLayers(slots, model) {
+  const openId = model.open?.id ?? null, cardChanged = openId !== slots.lastOpenId, composeOpened = !!boardUi.compose && !slots.wasComposeOpen;
+  slots.lastOpenId = openId; slots.wasComposeOpen = !!boardUi.compose;
+  memoCard(slots.drawer.body, model.open, {}, null, "closed");
+  showLayer(slots.drawer.el, !!model.open);
+  if (cardChanged) resetScroll(slots.drawer.body);
+  showLayer(slots.composer, boardUi.compose);
+  if (composeOpened) resetScroll(slots.composer.querySelector(".pop-body"));
+}
 
-const boardRoot = el("div", { cls: "vs", id: "board" }); document.body.append(boardRoot);
+const boardRoot = el("div", { cls: "vs", id: "board" }); document.body.classList.add("has-vs"); document.body.append(boardRoot);
 const newerText = el("span", {}); let newerDismissed = "";
 const newerBar = el("div", { cls: "vs newer-bar", role: "status", hidden: true }, el("div", { cls: "note info" }, icon("refresh"), el("div", { cls: "note-body" }, newerText),
   button("Restart extensions…", () => send("restartExtensions"), "Restart every extension in this window, so it runs the newer sidebar. The editor says what that does and asks first. Terminals keep running.", "b-sec"),

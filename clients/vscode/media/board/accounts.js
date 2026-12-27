@@ -83,32 +83,25 @@ const stripMeters = (e) => (!e?.count ? null : e.capped ? el("span", { cls: "up-
 
 const signInMark = (r, now) => { if (!r) return ""; const lim = signInLimit(r, now); return lim ? ` · ${limitWords(lim, now)}` : r.signed_in === false ? " · nobody signed in" : ""; };
 const signInLeft = (r, now) => { const read = r ? shownReadings(r, now).filter((x) => x.pct !== undefined) : []; return read.length ? ` · ${Math.max(0, 100 - read.reduce((a, b) => (b.pct > a.pct ? b : a)).pct)}% left` : ""; };
-function signInChoices(provider, now = Date.now()) {
-  const free = [], limited = [], add = (n, lbl, r) => (signInLimit(r, now) ? limited : free).push([n, `${lbl}${signInMark(r, now) || signInLeft(r, now)}`]);
-  const own = signInRow(provider, "");
-  add("", `This computer’s sign-in${own?.email ? ` · ${own.email}` : ""}`, own);
-  for (const a of state.accounts || []) if (a.provider === provider) { const r = signInRow(provider, a.name); add(a.name, `${a.name}${r?.email && r.email !== a.name ? ` · ${r.email}` : ""}`, r); }
-  return [...free, ...limited];
-}
-function agentSignInChoices(provider, label = PROVIDER_NAMES[provider] || provider, now = Date.now(), keepAccount = "") {
-  const reading = usageOn(), free = [], limited = [];
+function buildSignInChoices(provider, { now = Date.now(), label = "", keepAccount = "", alwaysUsage = false } = {}) {
+  const reading = alwaysUsage || usageOn(), free = [], limited = [], seen = new Set([""]);
   const add = (n, who, r) => {
     const suffix = reading ? (signInMark(r, now) || signInLeft(r, now)) : "";
-    const item = [signInValue(provider, n), `${label} · ${who}${suffix}`];
-    (reading && signInLimit(r, now) ? limited : free).push(item);
+    (reading && signInLimit(r, now) ? limited : free).push([label ? signInValue(provider, n) : n, `${label ? `${label} · ` : ""}${who}${suffix}`]);
   };
   const own = reading ? signInRow(provider, "") : null;
-  add("", own?.email || "This computer’s sign-in", own);
-  const seen = new Set([""]);
+  add("", label ? (own?.email || "This computer’s sign-in") : `This computer’s sign-in${own?.email ? ` · ${own.email}` : ""}`, own);
   for (const a of state.accounts || []) {
     if (a.provider !== provider || seen.has(a.name)) continue;
     seen.add(a.name);
     const r = reading ? signInRow(provider, a.name) : null;
     add(a.name, `${a.name}${r?.email && r.email !== a.name ? ` · ${r.email}` : ""}`, r);
   }
-  if (keepAccount && !seen.has(keepAccount)) free.push([signInValue(provider, keepAccount), `${label} · ${keepAccount}`]);
+  if (keepAccount && !seen.has(keepAccount)) free.push([label ? signInValue(provider, keepAccount) : keepAccount, label ? `${label} · ${keepAccount}` : keepAccount]);
   return [...free, ...limited];
 }
+const signInChoices = (provider, now = Date.now()) => buildSignInChoices(provider, { now, alwaysUsage: true });
+const agentSignInChoices = (provider, label = PROVIDER_NAMES[provider] || provider, now = Date.now(), keepAccount = "") => buildSignInChoices(provider, { now, label, keepAccount });
 function fillAgentSignInSelect(box, providers, { keepProvider = "", keepAccount = "", now = Date.now() } = {}) {
   const nodes = [];
   for (const [p, label] of providers) {

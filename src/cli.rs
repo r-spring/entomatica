@@ -2,7 +2,7 @@ use crate::board::{delegation, Asked, Board, Fields, Taken, Task, PLACES, TURN_T
 use crate::provider::{Shown, PERMISSIONS, PROVIDERS};
 use crate::session::Program;
 use crate::util::cli::emit;
-use crate::util::fsx::read_capped;
+use crate::util::fsx::{read_capped, read_regular_utf8_capped};
 use crate::util::path::{forward, is_symlink_or_reparse, is_unc_path, norm_key, path_inside};
 use crate::util::redact::zeroize_string;
 use crate::util::text::{json_str, strip_bom};
@@ -17,7 +17,7 @@ use crate::{
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -60,7 +60,7 @@ Board
   measure tag ID TAG | measure verdict ID pass|partial|rejected|withdrawn
   deliver --every N | show ID [--json] | agents ID [AGENT] [--json] | processes ID [--all] [--json] | reference ID [STAMP]
   search WORDS [--n N] [--done] [--files A,B] [--no-deleted] [--json [--docs]]
-  errors [--n N] [--json|--clear] | events [ID] [--from N] | wait [--ids A,B] [--after N] [--timeout S]
+  errors [--n N] [--json|--clear] | events [ID] [--from N] | events --ids A,B,C [--limit N] [--json] | wait [--ids A,B] [--after N] [--timeout S]
   prompts [--json] | prompts save --name N (--prompt T|--prompt-file F) [--description D] [--context none|tasks|workspace] [--id ID] [--on|--off]
   prompts build ID [--subject T|--subject-file F] [--json] | prompts delete ID
   handoffs [--json] | handoffs --show NAME [--json] | handoffs archive NAME
@@ -139,10 +139,7 @@ fn check_session_file_read(raw: &str, flag: &str) -> Result<()> {
         ensure!(!fence::is_secret_path(raw), "Sessions cannot read sensitive files via {flag}");
         if let Ok(canon) = fs::canonicalize(path) {
             ensure!(!fence::is_secret_path(&canon.to_string_lossy()), "Sessions cannot read sensitive files via {flag}");
-            if let Ok(hd) = home::dir() {
-                let hroot = fs::canonicalize(&hd).unwrap_or(hd);
-                ensure!(!path_inside(&canon, &hroot), "Sessions cannot read files from the Entomatica home folder via {flag}");
-            }
+            if let Ok(hd) = home::dir() { ensure!(!path_inside(&canon, &fs::canonicalize(&hd).unwrap_or(hd)), "Sessions cannot read files from the Entomatica home folder via {flag}"); }
         }
     }
     Ok(())
@@ -168,12 +165,10 @@ fn parse_ask(o: &Opts) -> helper::Ask { helper::Ask { provider: o.get("provider"
 fn tombstones_pref(db: &Board) -> Result<discover::Tombstones> { Ok(db.pref("dismissed")?.map(|r| discover::Tombstones::parse_json_str(&r)).transpose()?.unwrap_or_default()) }
 
 fn task_entries(db: &Board, tasks: Vec<Task>) -> Result<Vec<setup::TaskEntry>> {
-    let mut stmt = db.conn().prepare(
-        "SELECT DISTINCT k.task FROM tickets k JOIN tasks t ON t.id = k.task AND t.attempt = k.attempt WHERE k.claimed IS NOT NULL",
-    )?;
-    let adopted: HashSet<u32> = stmt.query_map([], |r| r.get::<_, u32>(0))?.collect::<rusqlite::Result<_>>()?;
+    let adopted: HashSet<u32> = db.conn().prepare_cached("SELECT DISTINCT k.task FROM tickets k JOIN tasks t ON t.id = k.task AND t.attempt = k.attempt WHERE k.claimed IS NOT NULL")?
+        .query_map([], |r| r.get::<_, u32>(0))?.collect::<rusqlite::Result<_>>()?;
     let (mut completing, mut cancelled) = (HashSet::new(), HashSet::new());
-    let mut stmt = db.conn().prepare("SELECT task, key, value FROM facts WHERE key IN ('completing', 'vault', 'cancelled')")?;
+    let mut stmt = db.conn().prepare_cached("SELECT task, key, value FROM facts WHERE key IN ('completing', 'vault', 'cancelled')")?;
     for row in stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
         let (task_id, key, val) = row?;
         let trimmed = val.trim();
@@ -249,11 +244,17 @@ impl Opts {
         }
         Ok(out)
     }
+    fn parse_empty(args: &[OsString], valued: &[&str], switches: &[&str], usage: &str) -> Result<Self> {
+        let o = Self::parse(args, valued, switches)?;
+        ensure!(o.rest.is_empty(), "Use {usage}");
+        Ok(o)
+    }
     fn parse_id(args: &[OsString], valued: &[&str], switches: &[&str], usage: &str) -> Result<(Self, u32)> {
         let o = Self::parse(args, valued, switches)?;
         let id = target(o.one(usage)?)?;
         Ok((o, id))
     }
+    fn rest_strs(&self) -> Vec<&str> { self.rest.iter().map(String::as_str).collect() }
     fn get(&self, name: &str) -> Option<String> { self.values.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.clone()) }
     fn req(&self, name: &str, msg: &str) -> Result<String> { self.get(name).with_context(|| msg.to_owned()) }
     fn all(&self, name: &str) -> Vec<String> { self.values.iter().filter(|(n, _)| n == name).map(|(_, v)| v.clone()).collect() }
@@ -408,19 +409,13 @@ fn begin_task(db: &mut Board, task: &Task, detach: bool, tail: Option<Vec<OsStri
     }
 }
 
+fn clear_task_env() -> ClearTaskEnv {
+    let prev = env::var_os("ENTOMATICA_TASK");
+    if prev.is_some() { env::remove_var("ENTOMATICA_TASK"); }
+    ClearTaskEnv(prev)
+}
 struct ClearTaskEnv(Option<OsString>);
-impl ClearTaskEnv {
-    fn clear() -> Self {
-        let prev = env::var_os("ENTOMATICA_TASK");
-        if prev.is_some() { env::remove_var("ENTOMATICA_TASK"); }
-        Self(prev)
-    }
-}
-impl Drop for ClearTaskEnv {
-    fn drop(&mut self) {
-        if let Some(v) = self.0.take() { env::set_var("ENTOMATICA_TASK", v); }
-    }
-}
+impl Drop for ClearTaskEnv { fn drop(&mut self) { if let Some(v) = self.0.take() { env::set_var("ENTOMATICA_TASK", v); } } }
 
 fn check_launch_guards(db: &mut Board, task: &Task, anyway: bool) -> Result<()> {
     let strict = limits::rules::switched_on(db.pref(limits::rules::STRICT_PREF)?.as_deref());
@@ -437,26 +432,13 @@ fn delegated_start_task(db: &mut Board, me: u32, task: &Task) -> Result<u8> {
     let holder = db.under_grant(me)?.unwrap_or(me);
     db.may_run(holder)?;
     horizon::observe_started_warn(db, id);
-    let res = if task.place == "panel" {
-        home::require(db).and_then(|()| session::ticket(db, id))
-    } else {
+    let res = if task.place == "panel" { home::require(db).and_then(|()| session::ticket(db, id)) } else {
         (|| -> Result<u8> {
             // Plan with ENTOMATICA_TASK intact so home::require enforces RC-01 trust checks.
             let (p, a) = planned_task(db, task.clone(), Shown::Held)?;
-            let spec = hold::Spec {
-                id: Some(id),
-                attempt: Some(a),
-                delegation_holder: Some(holder),
-                program: p.program.to_str().context("The program's path must be text")?.to_owned(),
-                args: p.args,
-                env: p.env,
-                unset: p.unset,
-                session: p.session,
-                ..hold::Spec::default()
-            };
-            // Clear ENTOMATICA_TASK only while spawning the trusted __hold subprocess so
-            // direct __hold invocations from agent sessions stay blocked by user_only().
-            let _clear = ClearTaskEnv::clear();
+            let spec = hold::Spec { id: Some(id), attempt: Some(a), delegation_holder: Some(holder), program: p.program.to_str().context("The program's path must be text")?.to_owned(), args: p.args, env: p.env, unset: p.unset, session: p.session, ..hold::Spec::default() };
+            // Clear ENTOMATICA_TASK only while spawning the trusted __hold subprocess so direct __hold invocations stay blocked.
+            let _clear = clear_task_env();
             session::start(db, spec, true)
         })()
     };
@@ -613,10 +595,14 @@ fn sign(provider: &str, account: &str, out: bool) -> Result<u8> {
 fn cmd_account(args: &[OsString]) -> Result<u8> {
     let o = Opts::parse(args, &["provider", "dir", "account", "fresh"], &["json", "own", "up", "down", "pause"])?;
     let req_p = || o.opt_enum("provider", &PROVIDERS, "provider", false)?.context("Name the provider with --provider");
-    match o.rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+    match o.rest_strs()[..] {
         ["list"] | [] | ["usage"] => {
-            if o.has("json") { println!("{}", if o.rest.first().is_some_and(|w| w == "usage") { usage::rows() } else { limits::accounts() }); return Ok(0); }
-            let (accounts, rows) = (home::accounts()?, usage::rows().as_array().cloned().unwrap_or_default());
+            let accounts = home::accounts()?;
+            if o.has("json") {
+                println!("{}", if o.rest.first().is_some_and(|w| w == "usage") { usage::rows_for(&accounts) } else { limits::accounts_for(&accounts) });
+                return Ok(0);
+            }
+            let rows = usage::rows_for(&accounts).as_array().cloned().unwrap_or_default();
             for row in &rows { print_sign_in(row, &accounts); }
             if rows.iter().any(|r| r["asked"].as_u64().unwrap_or(0) == 0) { println!("Ask who is signed in and how much is used with  entomatica account sync"); }
         }
@@ -624,9 +610,10 @@ fn cmd_account(args: &[OsString]) -> Result<u8> {
             user_only("asks the providers' programs who is signed in and how much is used")?;
             let (only, fresh) = (o.opt_enum("provider", &PROVIDERS, "provider", false)?, o.opt_num::<u64>("fresh", "--fresh takes a number of seconds")?.unwrap_or(0));
             let went = usage::sync(only.as_deref(), o.get("account").as_deref(), fresh)?;
-            if o.has("json") { println!("{}", usage::rows()); } else {
-                let accounts = home::accounts()?;
-                for row in usage::rows().as_array().into_iter().flatten() {
+            let accounts = home::accounts()?;
+            let rows = usage::rows_for(&accounts);
+            if o.has("json") { println!("{rows}"); } else {
+                for row in rows.as_array().into_iter().flatten() {
                     if went.iter().any(|(s, _, asked)| *asked && row["provider"] == s.provider.as_str() && row["dir"] == s.dir.as_str()) { print_sign_in(row, &accounts); }
                 }
                 let left = went.iter().filter(|(_, _, asked)| !*asked).count();
@@ -655,16 +642,8 @@ fn cmd_account(args: &[OsString]) -> Result<u8> {
             let who = if acc.is_empty() { format!("{p}'s own sign-in here") } else { format!("{acc} ({p})") };
             println!("{}", if limits::forget(&p, &acc)? { format!("Forgot the stop noted for {who}.") } else { format!("No stop was noted for {who}.") });
         }
-        ["new", name] => {
-            user_only("makes a folder for a new sign-in")?;
-            let p = req_p()?;
-            println!("Made {} for a new {p} sign-in, listed as {name}. Nobody is signed in there yet: sign in with  entomatica account login --provider {p} --account {name}", home::sign_in_new(name, &p)?.display());
-        }
-        ["login" | "logout"] => {
-            let out = o.rest[0] == "logout";
-            user_only(if out { "signs a provider out" } else { "signs in to a provider" })?;
-            return paused(o.has("pause"), req_p().and_then(|p| sign(&p, &o.get("account").unwrap_or_default(), out)));
-        }
+        ["new", name] => { user_only("makes a folder for a new sign-in")?; let p = req_p()?; println!("Made {} for a new {p} sign-in, listed as {name}. Nobody is signed in there yet: sign in with  entomatica account login --provider {p} --account {name}", home::sign_in_new(name, &p)?.display()); }
+        ["login" | "logout"] => { let out = o.rest[0] == "logout"; user_only(if out { "signs a provider out" } else { "signs in to a provider" })?; return paused(o.has("pause"), req_p().and_then(|p| sign(&p, &o.get("account").unwrap_or_default(), out))); }
         ["move"] => {
             user_only("puts the sign-ins in order")?;
             let (p, acc) = (req_p()?, o.get("account"));
@@ -682,11 +661,7 @@ fn cmd_account(args: &[OsString]) -> Result<u8> {
                 .map(|r| r["accounts"].as_array().and_then(|a| a.iter().find_map(Value::as_str)).unwrap_or("its own sign-in").to_owned()).collect();
             println!("{p}'s sign-ins, in order: {}", names.join(", "));
         }
-        ["add", name] => {
-            user_only("names a sign-in")?;
-            home::account_add(home::Account { name: name.to_owned(), provider: req_p()?, dir: o.get("dir").unwrap_or_default(), found: false })?;
-            println!("Named {name}. Sign in with the provider's own program if this folder is new.");
-        }
+        ["add", name] => { user_only("names a sign-in")?; home::account_add(home::Account { name: name.to_owned(), provider: req_p()?, dir: o.get("dir").unwrap_or_default(), found: false })?; println!("Named {name}. Sign in with the provider's own program if this folder is new."); }
         ["remove", name] => {
             user_only("removes a sign-in")?;
             let p = req_p()?;
@@ -705,7 +680,7 @@ fn cmd_account(args: &[OsString]) -> Result<u8> {
 fn cmd_models(args: &[OsString]) -> Result<u8> {
     let o = Opts::parse(args, &["provider", "account"], &["json"])?;
     let only = o.opt_enum("provider", &PROVIDERS, "provider", false)?;
-    match o.rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+    match o.rest_strs()[..] {
         [] => {
             ensure!(o.get("account").is_none(), "--account goes with  models sync");
             let report = models::report(only.as_deref())?;
@@ -848,31 +823,21 @@ fn cmd_fence(args: &[OsString], named: Option<PathBuf>) -> Result<u8> {
 
 fn fast_git_head_facts(dir: &Path) -> Option<Vec<(String, String)>> {
     let dot = dir.join(".git");
-    let git_dir = if dot.is_dir() {
-        dot
-    } else {
+    let git_dir = if dot.is_dir() { dot } else {
         let raw = fs::read_to_string(&dot).ok()?;
-        let ptr = raw.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
-        let p = PathBuf::from(ptr);
+        let p = PathBuf::from(raw.lines().next()?.trim().strip_prefix("gitdir:")?.trim());
         if p.is_absolute() { p } else { dir.join(p) }
     };
     let head_raw = fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head = head_raw.trim();
     if let Some(ref_path) = head.strip_prefix("ref:").map(str::trim) {
         let branch = ref_path.strip_prefix("refs/heads/").unwrap_or(ref_path);
-        let common = fs::read_to_string(git_dir.join("commondir")).ok()
-            .map(|c| { let p = PathBuf::from(c.trim()); if p.is_absolute() { p } else { git_dir.join(p) } })
-            .unwrap_or_else(|| git_dir.clone());
+        let common = fs::read_to_string(git_dir.join("commondir")).ok().map(|c| { let p = PathBuf::from(c.trim()); if p.is_absolute() { p } else { git_dir.join(p) } }).unwrap_or_else(|| git_dir.clone());
         let sha_raw = fs::read_to_string(git_dir.join(ref_path)).or_else(|_| fs::read_to_string(common.join(ref_path))).ok()?;
         let sha = sha_raw.trim();
-        if sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Some(vec![("branch".to_owned(), branch.to_owned()), ("head".to_owned(), sha[..7].to_owned())]);
-        }
-        None
-    } else if head.len() >= 7 && head.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(vec![("head".to_owned(), head[..7].to_owned())])
+        (sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then(|| vec![("branch".to_owned(), branch.to_owned()), ("head".to_owned(), sha[..7].to_owned())])
     } else {
-        None
+        (head.len() >= 7 && head.bytes().all(|b| b.is_ascii_hexdigit())).then(|| vec![("head".to_owned(), head[..7].to_owned())])
     }
 }
 
@@ -904,24 +869,12 @@ fn cmd_hook(args: &[OsString], named: Option<PathBuf>) -> Result<()> {
 
 fn cmd_import(proj: &Path, args: &[OsString]) -> Result<()> {
     ensure!(own_checked()?.is_none(), "Only the user can import tasks from Entomatical");
-    let o = Opts::parse(args, &["limit"], &["dry-run", "open-only", "no-worktrees", "allow-bypass", "json"])?;
-    ensure!(o.rest.is_empty(), "Use import-entomatical [--dry-run] [--open-only] [--no-worktrees] [--allow-bypass] [--limit N] [--json]");
-    let r = import_entomatical::run(proj, import_entomatical::Options {
-        dry_run: o.has("dry-run"),
-        open_only: o.has("open-only"),
-        adopt_worktrees: !o.has("no-worktrees"),
-        allow_bypass: o.has("allow-bypass"),
-        limit: o.opt_u32("limit")?.unwrap_or(4),
-    })?;
+    let o = Opts::parse_empty(args, &["limit"], &["dry-run", "open-only", "no-worktrees", "allow-bypass", "json"], "import-entomatical [--dry-run] [--open-only] [--no-worktrees] [--allow-bypass] [--limit N] [--json]")?;
+    let r = import_entomatical::run(proj, import_entomatical::Options { dry_run: o.has("dry-run"), open_only: o.has("open-only"), adopt_worktrees: !o.has("no-worktrees"), allow_bypass: o.has("allow-bypass"), limit: o.opt_u32("limit")?.unwrap_or(4) })?;
     emit(o.has("json"), &r, || {
-        let mut lines = vec![format!("{} {} of {} Entomatical cards ({} open, {} done; {} already imported, {} running skipped).",
-            if r.dry_run { "Would import" } else { "Imported" }, r.imported, r.total, r.imported_open, r.imported_done, r.skipped_existing, r.skipped_running)];
-        if !r.dry_run && (r.turns_imported > 0 || r.worktrees_adopted > 0) {
-            lines.push(format!("Preserved {} turn(s), adopted {} branch(es), copied {} uncommitted file(s).", r.turns_imported, r.worktrees_adopted, r.dirty_files_copied));
-        }
-        if !r.dry_run && r.imported > 0 {
-            lines.push("Imported boards are not trusted automatically. Inspect imported tasks, then run  entomatica trust".to_owned());
-        }
+        let mut lines = vec![format!("{} {} of {} Entomatical cards ({} open, {} done; {} already imported, {} running skipped).", if r.dry_run { "Would import" } else { "Imported" }, r.imported, r.total, r.imported_open, r.imported_done, r.skipped_existing, r.skipped_running)];
+        if !r.dry_run && (r.turns_imported > 0 || r.worktrees_adopted > 0) { lines.push(format!("Preserved {} turn(s), adopted {} branch(es), copied {} uncommitted file(s).", r.turns_imported, r.worktrees_adopted, r.dirty_files_copied)); }
+        if !r.dry_run && r.imported > 0 { lines.push("Imported boards are not trusted automatically. Inspect imported tasks, then run  entomatica trust".to_owned()); }
         for w in &r.warnings { eprintln!("Warning: {w}"); }
         lines.join("\n")
     })
@@ -1063,7 +1016,7 @@ fn cmd_show(db: &mut Board, args: &[OsString]) -> Result<()> {
     let (o, id) = Opts::parse_id(args, &[], &["json"], "show ID [--json]")?;
     let mut task = db.task(id)?;
     history::fill(db, std::slice::from_mut(&mut task))?;
-    let (recent, mut more) = (db.recent_events(id, 15)?, db.detail(id, true)?);
+    let (recent, (mut more, facts)) = (db.recent_events(id, 15)?, db.detail_with_facts(id, true)?);
     more["delegation_log"] = db.delegation_log(id)?;
     if task.place == "panel" {
         match task.provider.as_str() {
@@ -1073,7 +1026,7 @@ fn cmd_show(db: &mut Board, args: &[OsString]) -> Result<()> {
             _ => {}
         }
     }
-    if let Ok(Some(v)) = json_fact(db, id, "codex.goal") { more["goal"] = v; }
+    if let Some(v) = facts.get("codex.goal").and_then(|t| serde_json::from_str::<Value>(t).ok()) { more["goal"] = v; }
     let (window, older) = db.activity_window(id, STRIP_WIDTH, STRIP_BUCKETS as i64)?;
     let pts: Vec<_> = window.iter().map(|&(at, error)| activity::EventPoint { at, error }).collect();
     let mut strip = activity::activity_strip(&pts, STRIP_WIDTH, STRIP_BUCKETS);
@@ -1083,24 +1036,18 @@ fn cmd_show(db: &mut Board, args: &[OsString]) -> Result<()> {
     }
     if !strip.is_empty() { more["activity_strip"] = serde_json::to_value(&strip)?; }
     let children = db.children(id)?;
-    let kids: Vec<_> = children.iter().map(|t| activity::ChildTask { id: t.id, parent: t.parent, title: &t.title, state: &t.state, group: t.group, line: &t.line }).collect();
-    let lanes = activity::child_lanes(&kids, id);
+    let lanes = activity::child_lanes(&children.iter().map(|t| activity::ChildTask { id: t.id, parent: t.parent, title: &t.title, state: &t.state, group: t.group, line: &t.line }).collect::<Vec<_>>(), id);
     if !lanes.is_empty() { more["child_lanes"] = serde_json::to_value(&lanes)?; }
     if home::trusted(db).unwrap_or(false) {
         if let Some((kind, path)) = session::transcript(db, id).and_then(|(k, p)| Some((k, safe_transcript_path(&p)?))) {
-            if let Ok((cursor, moved)) = transcripts::TranscriptCursor::resume(db.fact(id, session::TRANSCRIPT_READER)?.as_deref(), &path, kind) {
+            if let Ok((cursor, moved)) = transcripts::TranscriptCursor::resume(facts.get(session::TRANSCRIPT_READER).map(String::as_str), &path, kind) {
                 if moved { let _ = db.set_fact(id, session::TRANSCRIPT_READER, &serde_json::to_string(&cursor)?); }
                 cursor.fill_card(&mut more);
                 more["subagents"] = Value::Array(agents::list(db, id, matches!(task.state.as_str(), "starting" | "running" | "interrupted")));
             }
         }
         if task.state == "running" {
-            if let Some(p) = db.fact(id, "transcript.path").ok().flatten()
-                .and_then(|tp| safe_transcript_path(Path::new(tp.trim())))
-                .and_then(|safe| activity::partial_reply(&safe, 400))
-            {
-                more["partial_reply"] = json!(p);
-            }
+            if let Some(p) = facts.get("transcript.path").and_then(|tp| safe_transcript_path(Path::new(tp.trim()))).and_then(|safe| activity::partial_reply(&safe, 400)) { more["partial_reply"] = json!(p); }
         }
     }
     if !matches!(task.state.as_str(), "starting" | "running" | "done") {
@@ -1132,8 +1079,7 @@ fn cmd_search(db: &Board, args: &[OsString]) -> Result<()> {
 }
 
 fn cmd_errors(db: &Board, args: &[OsString]) -> Result<()> {
-    let o = Opts::parse(args, &["n"], &["json", "clear"])?;
-    ensure!(o.rest.is_empty(), "Use errors [--n N] [--json | --clear]");
+    let o = Opts::parse_empty(args, &["n"], &["json", "clear"], "errors [--n N] [--json | --clear]")?;
     if o.has("clear") { user_only("clears the record of errors")?; println!("{}", if faults::clear(db)? { "Cleared the record of errors." } else { "There was no record of errors." }); return Ok(()); }
     let all = faults::read(db, o.opt_u32("n")?.unwrap_or(50) as usize)?;
     if o.has("json") { println!("{}", serde_json::to_string(&all)?); return Ok(()); }
@@ -1147,48 +1093,39 @@ fn cmd_errors(db: &Board, args: &[OsString]) -> Result<()> {
     })
 }
 
+fn launch_task(db: &mut Board, word: &str, anyway: bool, detach: bool, tail: Option<Vec<OsString>>, force_terminal: bool) -> Result<u8> {
+    let (id, caller) = (chosen(db, word)?, own_checked()?);
+    let task = db.task(id)?;
+    check_launch_guards(db, &task, anyway)?;
+    if let Some(me) = caller { db.delegator(me, id)?; return delegated_start_task(db, me, &task); }
+    let res = if force_terminal {
+        planned_task(db, task, Shown::Terminal).and_then(|(p, a)| session::run(db, Some(id), Program::Planned(p, a)))
+    } else {
+        begin_task(db, &task, detach, tail)
+    };
+    started(db, Some(id), res)
+}
+
 fn cmd_run(db: &mut Board, args: &[OsString]) -> Result<u8> {
     let o = Opts::parse_with_tail(args, &[], &["anyway"])?;
-    let (word, anyway, caller) = (o.one("run ID|next [--anyway] [-- PROGRAM ...]")?, o.has("anyway"), own_checked()?);
-    match &o.tail {
-        Some(tail) => {
-            user_only("runs an arbitrary program with -- PROGRAM")?;
-            home::require(db)?;
-            let id = (word != "next").then(|| number(word)).transpose()?;
-            if let Some(tid) = id { let t = db.task(tid)?; check_launch_guards(db, &t, anyway)?; }
-            let (prog, rest) = tail.split_first().context("Name the program after --")?;
-            let res = session::run(db, id, Program::Given(prog, rest));
-            started(db, id, res)
-        }
-        None => {
-            let id = chosen(db, word)?;
-            let task = db.task(id)?;
-            check_launch_guards(db, &task, anyway)?;
-            if let Some(me) = caller {
-                db.delegator(me, id)?;
-                return delegated_start_task(db, me, &task);
-            }
-            let res = match planned_task(db, task, Shown::Terminal) { Ok((p, a)) => session::run(db, Some(id), Program::Planned(p, a)), Err(e) => Err(e) };
-            started(db, Some(id), res)
-        }
+    let (word, anyway) = (o.one("run ID|next [--anyway] [-- PROGRAM ...]")?, o.has("anyway"));
+    if let Some(tail) = &o.tail {
+        user_only("runs an arbitrary program with -- PROGRAM")?;
+        home::require(db)?;
+        let id = (word != "next").then(|| number(word)).transpose()?;
+        if let Some(tid) = id { let t = db.task(tid)?; check_launch_guards(db, &t, anyway)?; }
+        let (prog, rest) = tail.split_first().context("Name the program after --")?;
+        let run = session::run(db, id, Program::Given(prog, rest));
+        return started(db, id, run);
     }
+    launch_task(db, word, anyway, false, None, true)
 }
 
 fn cmd_start(db: &mut Board, args: &[OsString]) -> Result<u8> {
     let o = Opts::parse_with_tail(args, &[], &["detach", "anyway"])?;
-    let caller = own_checked()?;
-    if caller.is_some() {
-        ensure!(o.tail.is_none(), "Only the user can run an arbitrary program with -- PROGRAM. Leave out the program");
-    }
-    let id = chosen(db, o.one("start ID|next [--detach] [--anyway] [-- PROGRAM ...]")?)?;
-    let task = db.task(id)?;
-    check_launch_guards(db, &task, o.has("anyway"))?;
-    if let Some(me) = caller {
-        db.delegator(me, id)?;
-        return delegated_start_task(db, me, &task);
-    }
-    let res = begin_task(db, &task, o.has("detach"), o.tail);
-    started(db, Some(id), res)
+    ensure!(own_checked()?.is_none() || o.tail.is_none(), "Only the user can run an arbitrary program with -- PROGRAM. Leave out the program");
+    let word = o.one("start ID|next [--detach] [--anyway] [-- PROGRAM ...]")?.to_owned();
+    launch_task(db, &word, o.has("anyway"), o.has("detach"), o.tail, false)
 }
 
 /// A task that a session opens goes on with the sign-in the session has, and its card says so. Its
@@ -1233,24 +1170,35 @@ fn cmd_consult(db: &mut Board, args: &[OsString]) -> Result<u8> {
         id
     };
     let deadline = Instant::now() + Duration::from_secs(timeout.min(86_400));
-    let (mut idle, mut looked) = (None::<Instant>, None::<Instant>);
+    let (mut idle, mut looked, mut seen, mut checked_at) = (None::<Instant>, None::<Instant>, None::<i64>, Instant::now());
+    let mut cached_task: Option<Task> = None;
     let (task, own) = loop {
-        let task = db.task(id)?;
+        let ver = db.data_version().ok();
+        let need_read = cached_task.is_none() || ver.is_none() || ver != seen || checked_at.elapsed() >= Duration::from_secs(2);
+        if need_read {
+            (seen, checked_at) = (ver, Instant::now());
+            cached_task = Some(db.task(id)?);
+        }
+        let task = cached_task.as_ref().expect("task loaded");
         ensure!(task.state != "queued", "#{id} has not started. Start it with  start {id}");
         if task.attention == "asked" {
             println!("#{id} waits for an answer that only the user can give, on its card. Then go on with  consult --again {id}");
             return Ok(3);
         }
-        if matches!(task.state.as_str(), "review" | "failed" | "done") { break (task, None); }
+        if matches!(task.state.as_str(), "review" | "failed" | "done") { break (cached_task.take().unwrap(), None); }
         if task.attention == "idle" {
             // The word that a turn ended can come a moment before its answer.
             let since = *idle.get_or_insert_with(Instant::now);
-            if db.turns(id, 1)?.last().is_some_and(|t| t.replied.is_some()) || since.elapsed() > Duration::from_secs(10) { break (task, None); }
+            if (need_read && db.turns(id, 1)?.last().is_some_and(|t| t.replied.is_some())) || since.elapsed() > Duration::from_secs(10) {
+                break (cached_task.take().unwrap(), None);
+            }
         } else { idle = None; }
         // Grok tells the board nothing in a terminal, so the end of its turn is read from its record.
         if task.provider == "grok" && looked.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
             looked = Some(Instant::now());
-            if let Some((state, said)) = agents::answer(db, id).filter(|(s, said)| *s != agents::State::Running && !said.is_empty()) { break (task, Some((state, said))); }
+            if let Some((state, said)) = agents::answer(db, id).filter(|(s, said)| *s != agents::State::Running && !said.is_empty()) {
+                break (cached_task.take().unwrap(), Some((state, said)));
+            }
         }
         if Instant::now() >= deadline {
             println!("#{id} is still at work. Go on waiting with  consult --again {id}");
@@ -1282,10 +1230,7 @@ fn cmd_delegate(db: &mut Board, args: &[OsString]) -> Result<()> {
     if o.has("off") {
         ensure!(!asked, "Use {usage}");
         db.undelegate(id)?;
-        if delegation::auto_delegate_enabled(db) {
-            println!("#{id}'s own limits are gone. Its session may still run subtasks, as every task's may by default. To turn that off for this board:  entomatica pref ui.auto_delegate --value 0");
-            return Ok(());
-        }
+        if delegation::auto_delegate_enabled(db) { println!("#{id}'s own limits are gone. Its session may still run subtasks, as every task's may by default. To turn that off for this board:  entomatica pref ui.auto_delegate --value 0"); return Ok(()); }
         let note = db.note(id, None, &format!("The user took back task #{id}'s delegation. Stopping and closing other tasks are the user's again, and the tasks you add no longer count against a grant."))?;
         db.record(id, "note", &note.to_string())?;
         println!("#{id} may no longer delegate. The tasks opened under it stay as they are. Its session is refused its next stop or close, and starts and edits as any session without a grant does");
@@ -1317,36 +1262,14 @@ fn cmd_panel(db: &mut Board, args: &[OsString]) -> Result<u8> {
 }
 
 fn cmd_report(db: &mut Board, args: &[OsString]) -> Result<()> {
-    let o = Opts::parse(args, &[], &["json"])?;
-    ensure!(o.rest.is_empty(), "Use report [--json]");
-    let mut report = recall::report(db)?;
-    let tombstones = activity::load_tombstones(db.state_dir()).unwrap_or_default();
-    let (mut reviewed_ids, mut rows) = (Vec::new(), Vec::new());
-    {
-        let mut stmt = db.conn().prepare(
-            "SELECT t.id, t.state, t.attempt, \
-             coalesce((SELECT f.value FROM facts f WHERE f.task=t.id AND f.key='checks.state'),''), \
-             coalesce((SELECT f.value FROM facts f WHERE f.task=t.id AND f.key='source'),'unknown'), \
-             EXISTS(SELECT 1 FROM events e WHERE e.task=t.id AND e.kind='discard'), \
-             coalesce((SELECT f.value FROM facts f WHERE f.task=t.id AND f.key=?1),'') \
-             FROM tasks t ORDER BY t.id",
-        )?;
-        for row in stmt.query_map([review::FACT], |r| Ok((
-            r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, u32>(2)?,
-            r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, bool>(5)?, r.get::<_, String>(6)?,
-        )))? {
-            let (id, state, attempt, checks, source, discarded, rev) = row?;
-            if review::ReviewState::is_marked(&rev) { reviewed_ids.push(id); }
-            rows.push(activity::ReportTask { id, source, state, checks, discarded, follow_ups: attempt.saturating_sub(1) });
-        }
-    }
-    report["enhanced"] = activity::enhanced_report(&rows, &tombstones, &reviewed_ids);
+    let o = Opts::parse_empty(args, &[], &["json"], "report [--json]")?;
+    let report = recall::report(db)?;
     emit(o.has("json"), &report, || recall::table(&report))
 }
 
 fn cmd_prompts(db: &mut Board, args: &[OsString]) -> Result<()> {
     let o = Opts::parse(args, &["id", "name", "description", "prompt", "prompt-file", "context", "subject", "subject-file"], &["json", "on", "off"])?;
-    match &o.rest.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+    match o.rest_strs()[..] {
         [] => {
             let all = prompts::list()?;
             if o.has("json") { println!("{}", serde_json::to_string(&all)?); return Ok(()); }
@@ -1373,7 +1296,7 @@ fn cmd_prompts(db: &mut Board, args: &[OsString]) -> Result<()> {
 
 fn cmd_handoffs(db: &mut Board, args: &[OsString]) -> Result<()> {
     let o = Opts::parse(args, &["show"], &["json"])?;
-    match (&o.rest.iter().map(String::as_str).collect::<Vec<_>>()[..], o.get("show")) {
+    match (o.rest_strs().as_slice(), o.get("show")) {
         ([], None) => {
             let rows = handoff::rows(db)?;
             emit(o.has("json"), &rows, || {
@@ -1636,51 +1559,36 @@ impl vault::VaultBoard for DryVaultBoard<'_> {
 
 fn cmd_vault(db: &Board, args: &[OsString]) -> Result<()> {
     user_only("configures or runs the encrypted vault destination")?;
-    let (sub, rest) = (args.first().and_then(|s| s.to_str()).unwrap_or("show"), if args.is_empty() { args } else { &args[1..] });
-    match sub {
+    let (verb, mut raw) = (args.first().and_then(|s| s.to_str()).unwrap_or("show"), &args[..]);
+    if !raw.is_empty() { raw = &raw[1..]; }
+    match verb {
         "show" => match vault::load_config(db)? { Some(d) => print_pretty(&d), None => { println!("No vault configured. Use  entomatica vault set --command CMD --target TARGET"); Ok(()) } },
         "set" => {
-            let o = Opts::parse(rest, &["command", "target", "name", "args", "verify-args", "timeout"], &[])?;
-            let mut overrides: Vec<(&'static str, String)> = vec![
-                (vault::PREF_COMMAND, o.req("command", "Give --command CMD")?),
-                (vault::PREF_TARGET, o.req("target", "Give --target TARGET")?),
-            ];
-            for (f, k) in [("name", vault::PREF_NAME), ("args", vault::PREF_ARGS), ("verify-args", vault::PREF_VERIFY_ARGS), ("timeout", vault::PREF_TIMEOUT_SECONDS)] {
-                if let Some(v) = o.get(f) { overrides.push((k, v)); }
-            }
-            // Validate full configuration before committing any preference atomically.
-            let dry = DryVaultBoard { db, overrides: overrides.clone() };
-            let _ = vault::load_config(&dry)?;
-            let pairs: Vec<(&str, &str)> = overrides.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            db.set_prefs_atomic(&pairs)?;
+            let o = Opts::parse(raw, &["command", "target", "name", "args", "verify-args", "timeout"], &[])?;
+            let mut overrides = vec![(vault::PREF_COMMAND, o.req("command", "Give --command CMD")?), (vault::PREF_TARGET, o.req("target", "Give --target TARGET")?)];
+            for (f, k) in [("name", vault::PREF_NAME), ("args", vault::PREF_ARGS), ("verify-args", vault::PREF_VERIFY_ARGS), ("timeout", vault::PREF_TIMEOUT_SECONDS)] { if let Some(v) = o.get(f) { overrides.push((k, v)); } }
+            let _ = vault::load_config(&DryVaultBoard { db, overrides: overrides.clone() })?;
+            db.set_prefs_atomic(&overrides.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>())?;
             println!("Vault configured for {}.", db.project.display());
             Ok(())
         }
-        "clear" => {
-            db.clear_prefs_atomic(&[vault::PREF_COMMAND, vault::PREF_TARGET, vault::PREF_NAME, vault::PREF_ARGS, vault::PREF_VERIFY_ARGS, vault::PREF_TIMEOUT_SECONDS])?;
-            println!("Vault configuration cleared.");
-            Ok(())
-        }
+        "clear" => { db.clear_prefs_atomic(&[vault::PREF_COMMAND, vault::PREF_TARGET, vault::PREF_NAME, vault::PREF_ARGS, vault::PREF_VERIFY_ARGS, vault::PREF_TIMEOUT_SECONDS])?; println!("Vault configuration cleared."); Ok(()) }
         "upload" | "verify" => {
-            let (o, id) = Opts::parse_id(rest, &[], if sub == "upload" { &["json", "again"] } else { &["json"] }, &format!("vault {sub} ID{}", if sub == "upload" { " [--again]" } else { "" }))?;
+            let is_up = verb == "upload";
+            let (o, id) = Opts::parse_id(raw, &[], if is_up { &["json", "again"] } else { &["json"] }, &format!("vault {verb} ID{}", if is_up { " [--again]" } else { "" }))?;
             db.known(id)?;
             let dest = vault::load_config(db)?.context("No vault configured")?;
-            // With --json, stdout is the record alone: what the helper prints stays out of it.
             let mode = if o.has("json") { vault::RunMode::Captured } else { vault::RunMode::Visible };
-            let rec = if sub == "upload" {
+            let rec = if is_up {
                 let branch = session::read_git(&db.project, &["symbolic-ref", "--short", "HEAD"]).map(|s| s.trim().to_owned()).unwrap_or_default();
                 let head = session::read_git(&db.project, &["rev-parse", "HEAD"]).map(|s| s.trim().to_owned()).context("Reading git HEAD for vault upload")?;
                 ensure!(!head.is_empty(), "Cannot determine git HEAD commit for vault upload");
-                // --again is the user's yes to what would be asked about an earlier upload.
                 let prior = if o.has("again") { None } else { db.fact(id, "vault")?.and_then(|s| serde_json::from_str::<vault::VaultRecord>(&s).ok()) };
                 if let Some(prev) = prior.as_ref() {
                     let merged = !prev.sha.is_empty() && session::git(&db.project).args(["merge-base", "--is-ancestor", &prev.sha, &head]).status().is_ok_and(|s| s.success());
                     if let Some(q) = vault::check_before_retry(prev, &dest, &head, merged) {
-                        bail!("Refusing blind retry: {}. To upload the project's branch as it is now all the same:  entomatica vault upload {id} --again", match q {
-                            vault::VaultQuestion::DestinationChanged { .. } => "vault destination changed since the last run",
-                            vault::VaultQuestion::BranchMoved { .. } => "branch moved since the last recorded upload",
-                            vault::VaultQuestion::UncertainLastRun { .. } => "last vault upload outcome is uncertain; run vault verify first",
-                        });
+                        let why = match q { vault::VaultQuestion::DestinationChanged { .. } => "vault destination changed since the last run", vault::VaultQuestion::BranchMoved { .. } => "branch moved since the last recorded upload", vault::VaultQuestion::UncertainLastRun { .. } => "last vault upload outcome is uncertain; run vault verify first" };
+                        bail!("Refusing blind retry: {why}. To upload the project's branch as it is now all the same:  entomatica vault upload {id} --again");
                     }
                 }
                 let mut rec = prior.unwrap_or_else(|| vault::VaultRecord::pending(&dest, &branch, &head, &context_store::utc_now_iso()));
@@ -1802,15 +1710,8 @@ fn cmd_review(db: &mut Board, args: &[OsString]) -> Result<()> {
             let choice = ReviewChoice { provider: o.get("provider"), model: o.get("model"), account: o.get("account"), effort: o.get("effort") };
             let (spec, caller) = (review::review_task_spec(id, &task.title, &format!("entomatica/{id}"), &diff(&state)?, &choice)?, own_checked()?);
             let mut parent = None;
-            if let Some(me) = caller {
-                let _ = db.maybe_auto_delegate(me)?;
-                ensure!(db.under_grant(me)?.is_some(), "Only the user or a session with delegation can add a review task");
-                parent = Some(me);
-            }
-            let added = db.add(Some(&spec.title), true, spec.isolated, &Fields {
-                prompt: Some(spec.prompt), provider: spec.provider, model: spec.model, account: spec.account, effort: spec.effort,
-                permission: Some(spec.permission), parent, source: Some(caller_source(caller)), opener: caller, ..Fields::default()
-            })?;
+            if let Some(me) = caller { let _ = db.maybe_auto_delegate(me)?; ensure!(db.under_grant(me)?.is_some(), "Only the user or a session with delegation can add a review task"); parent = Some(me); }
+            let added = db.add(Some(&spec.title), true, spec.isolated, &Fields { prompt: Some(spec.prompt), provider: spec.provider, model: spec.model, account: spec.account, effort: spec.effort, permission: Some(spec.permission), parent, source: Some(caller_source(caller)), opener: caller, ..Fields::default() })?;
             emit(o.has("json"), &json!({ "id": added, "reviews": id, "started": false }), || format!("Added #{added}, a read-only review of #{id}. It has not started: entomatica start {added}"))
         }
         "evidence" => {
@@ -1827,23 +1728,20 @@ fn cmd_park_sweep(db: &mut Board, is_park: bool, args: &[OsString]) -> Result<()
     user_only(if is_park { "stops running sessions" } else { "removes orphan worktrees and branches" })?;
     let o = Opts::parse(args, &["confirm"], if is_park { &["json"] } else { &["json", "allow-unmerged"] })?;
     let tasks = db.snapshot()?.tasks;
-    let (entries, as_json) = (task_entries(db, tasks)?, o.has("json"));
+    let (entries, as_json, confirm) = (task_entries(db, tasks)?, o.has("json"), o.get("confirm"));
     if is_park {
         let plan = setup::park_plan(&entries, &setup::ParkOptions::default());
-        match o.get("confirm") {
-            Some(tok) => {
-                home::require(db)?;
-                let out = setup::execute_park_plan(&plan, &setup::ConfirmAction::yes(tok), |e| if db.task(e.id)?.held { attach::stop(db, e.id) } else { db.ask_stop(e.id).map(|_| ()) })?;
-                emit(as_json, &out, || out.summary_text())
-            }
-            None => emit(as_json, &plan, || plan.summary_text()),
-        }
+        let Some(tok) = confirm else { return emit(as_json, &plan, || plan.summary_text()); };
+        home::require(db)?;
+        let out = setup::execute_park_plan(&plan, &setup::ConfirmAction::yes(tok), |e| if db.task(e.id)?.held { attach::stop(db, e.id) } else { db.ask_stop(e.id).map(|_| ()) })?;
+        emit(as_json, &out, || out.summary_text())
     } else {
         let plan = setup::sweep_plan(&db.project, &entries, &setup::SweepOptions { now_secs: now_i64(), ..setup::SweepOptions::default() })?;
-        match o.get("confirm") {
-            Some(tok) => { let mut c = setup::ConfirmAction::yes(tok); c.allow_unmerged_branches = o.has("allow-unmerged"); let out = setup::execute_sweep_plan(&db.project, &plan, &c)?; emit(as_json, &out, || out.summary_text()) }
-            None => emit(as_json, &plan, || plan.summary_text()),
-        }
+        let Some(tok) = confirm else { return emit(as_json, &plan, || plan.summary_text()); };
+        let mut c = setup::ConfirmAction::yes(tok);
+        c.allow_unmerged_branches = o.has("allow-unmerged");
+        let out = setup::execute_sweep_plan(&db.project, &plan, &c)?;
+        emit(as_json, &out, || out.summary_text())
     }
 }
 
@@ -1859,7 +1757,7 @@ fn cmd_alias(db: &mut Board, cmd: &str, args: &[OsString]) -> Result<u8> {
             println!("Renamed #{id} to {title}.");
         }
         Some(setup::CliAlias::StatusLine { id, json }) => {
-            let (now_ts, tasks) = (now_i64(), match id { Some(one) => vec![db.task(one)?], None => db.snapshot()?.tasks });
+            let (now_ts, tasks) = (now_i64(), match id { Some(one) => vec![db.task_readonly(one)?], None => db.snapshot_readonly()?.tasks });
             let lines: Vec<String> = tasks.into_iter().map(|t| setup::format_status_line(&setup::StatusLineInput {
                 id: t.id, title: t.title, state: t.state, group: t.group.to_owned(), since: t.turned.unwrap_or(t.updated),
                 checks: (!t.checks.is_empty()).then_some(t.checks), asks: (t.attention == "asked").then_some(true),
@@ -1877,17 +1775,13 @@ fn cmd_alias(db: &mut Board, cmd: &str, args: &[OsString]) -> Result<u8> {
 fn cmd_chat(db: &mut Board, args: &[OsString]) -> Result<()> {
     let (raw, caller) = (raw_args(args), own_checked()?);
     if raw.first().map(String::as_str) == Some("read") && !db.state_dir().join(chat::CHAT_FILE).exists() {
-        let (mut json, mut it) = (false, raw[1..].iter());
-        while let Some(a) = it.next() {
-            match a.as_str() {
-                "--since" => { it.next().context("--since needs a number")?.parse::<i64>()?; }
-                "--limit" => { it.next().context("--limit needs a number")?.parse::<u32>()?; }
-                "--priority" | "--mine" => {}
-                "--json" => json = true,
-                other => bail!("chat read: unknown option {other}"),
-            }
+        let parsed = crate::util::cli::CliArgs::parse(&raw[1..], &["--since", "--limit"])?;
+        if let Err(e) = parsed.reject_unknown(&["--since", "--limit", "--priority", "--mine", "--json"]) {
+            bail!("chat read: {}", e.to_string().replacen("Unknown option", "unknown option", 1));
         }
-        println!("{}", if json { "[]" } else { "No chat messages." });
+        if let Some(s) = parsed.opt("--since") { s.parse::<i64>()?; }
+        let _ = parsed.opt_u32("--limit")?;
+        println!("{}", if parsed.has("--json") { "[]" } else { "No chat messages." });
         return Ok(());
     }
     let conn = chat::open(db.state_dir())?;
@@ -1913,11 +1807,7 @@ fn cmd_claim(db: &mut Board, cmd: &str, args: &[OsString]) -> Result<()> {
     let cards: Vec<_> = db.claim_cards()?.into_iter().map(|(id, title, parent, state, held)| claim::Card { id, title, parent, done: state == "done", active: matches!(state.as_str(), "running" | "starting") || held }).collect();
     let home_dir = home::dir()?;
     let tok_path = home_dir.join("operator-token");
-    let mut op_token = (!is_symlink_or_reparse(&tok_path))
-        .then(|| fs::read_to_string(&tok_path).ok())
-        .flatten()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let mut op_token = read_regular_utf8_capped(&tok_path, 4096, "operator-token").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let outcome = claim::cli(&conn, &cards, caller, op_token.as_deref(), &raw);
     if let Some(ref mut tok) = op_token { zeroize_string(tok); }
     let outcome = outcome?;
@@ -1929,19 +1819,17 @@ fn cmd_claim(db: &mut Board, cmd: &str, args: &[OsString]) -> Result<()> {
 fn cmd_profiles(db: &mut Board, args: &[OsString]) -> Result<()> {
     let (caller, mut raw) = (own_checked()?, raw_args(args));
     if raw.first().map(String::as_str) == Some("apply") {
-        let mut filtered = vec!["apply".to_owned()];
-        let (mut req_parent, mut resolved_id, mut saw_pos, mut after_dd, mut i) = (None, None, false, false, 1);
-        while i < raw.len() {
-            let arg = &raw[i];
-            if !after_dd && arg == "--" { after_dd = true; i += 1; continue; }
+        let (mut filtered, mut req_parent, mut resolved_id, mut saw_pos, mut after_dd) = (vec!["apply".to_owned()], None, None, false, false);
+        let mut it = raw[1..].iter();
+        while let Some(arg) = it.next() {
+            if !after_dd && arg == "--" { after_dd = true; continue; }
             ensure!(!after_dd || !arg.starts_with('-'), "Put {arg} before --: after it only the task and the profile are named");
-            if !after_dd && arg == "--parent" { req_parent = Some(raw.get(i + 1).context("--parent needs a task id")?.clone()); i += 2; continue; }
             if !after_dd {
-                if let Some(val) = arg.strip_prefix("--parent=") { req_parent = Some(val.to_owned()); i += 1; continue; }
-                if arg.starts_with('-') { filtered.push(arg.clone()); i += 1; continue; }
+                if arg == "--parent" { req_parent = Some(it.next().context("--parent needs a task id")?.clone()); continue; }
+                if let Some(val) = arg.strip_prefix("--parent=") { req_parent = Some(val.to_owned()); continue; }
+                if arg.starts_with('-') { filtered.push(arg.clone()); continue; }
             }
             if !saw_pos { saw_pos = true; let id = target(arg)?; resolved_id = Some(id); filtered.push(id.to_string()); } else { filtered.push(arg.clone()); }
-            i += 1;
         }
         if let Some(tid) = resolved_id {
             let t = db.task(tid)?;
@@ -2007,15 +1895,19 @@ fn cmd_plans(db: &mut Board, args: &[OsString]) -> Result<()> {
                     "Step \"{}\" has no agent, so nothing was queued. Choose one in Run a plan in the sidebar, or give the plan or the step a \"provider\": {}",
                     spec.step, PROVIDERS.join(", ")
                 ))?;
-                let mut given: Vec<OsString> = vec!["--prompt".into(), spec.prompt.clone().into(), "--provider".into(), provider.into()];
-                for (name, value) in [("--account", &spec.account), ("--model", &spec.model), ("--effort", &spec.effort), ("--permission", &spec.permission)] {
-                    if let Some(value) = value { given.push(name.into()); given.push(value.into()); }
-                }
-                for check in &spec.checks { given.push("--check".into()); given.push(check.run.clone().into()); }
                 let refused = || format!("Step \"{}\" cannot be queued, so nothing was", spec.step);
-                let mut fields = Opts::parse(&given, &FIELDS, &[]).and_then(|o| o.fields_checked(db, None)).with_context(refused)?;
+                let fields = (|| -> Result<Fields> {
+                    if !provider.is_empty() { check_enum("provider", provider, &PROVIDERS)?; }
+                    if let Some(p) = spec.permission.as_deref().filter(|p| !p.is_empty()) { check_enum("permission", p, &PERMISSIONS)?; }
+                    Ok(Fields {
+                        prompt: Some(spec.prompt.clone()), provider: Some(provider.to_owned()),
+                        account: spec.account.clone(), model: spec.model.clone(), effort: spec.effort.clone(),
+                        permission: spec.permission.clone(),
+                        checks: (!spec.checks.is_empty()).then(|| spec.checks.iter().map(|c| c.run.clone()).collect()),
+                        source: Some(format!("plan {}", prun.name)), ..Fields::default()
+                    })
+                })().with_context(refused)?;
                 if let Some(account) = &spec.account { home::account(account, provider).with_context(refused)?; }
-                fields.source = Some(format!("plan {}", prun.name));
                 tasks.push((spec, fields));
             }
             let mut created = BTreeMap::<String, u32>::new();
@@ -2157,30 +2049,20 @@ fn cmd_measure(args: &[OsString], named: Option<PathBuf>) -> Result<u8> {
     }
     user_only("measures sessions")?;
     match sub {
-        "status" | "pause" | "resume" | "stop" | "delete" if rest.is_empty() => {
-            print_pretty(&measurement::manage(&project(named, false)?, sub)?)?;
-        }
+        "status" | "pause" | "resume" | "stop" | "delete" if rest.is_empty() => print_pretty(&measurement::manage(&project(named, false)?, sub)?)?,
         "export" => {
-            let opts = Opts::parse(rest, &[], &["events"])?;
-            ensure!(opts.rest.is_empty(), "{usage}");
-            let project = project(named, false)?;
-            if opts.has("events") { measurement::export_events(&project, &mut io::stdout().lock())?; } else { print_pretty(&measurement::export(&project)?)?; }
+            let opts = Opts::parse_empty(rest, &[], &["events"], usage)?;
+            let proj = project(named, false)?;
+            if opts.has("events") { measurement::export_events(&proj, &mut io::stdout().lock())?; } else { print_pretty(&measurement::export(&proj)?)?; }
         }
         "start" => {
-            let opts = Opts::parse(rest, &["provider", "keep"], &["read-transcripts", "count-starts", "allow-unreviewed"])?;
-            ensure!(opts.rest.is_empty(), "{usage}");
+            let opts = Opts::parse_empty(rest, &["provider", "keep"], &["read-transcripts", "count-starts", "allow-unreviewed"], usage)?;
             let mut providers = Vec::new();
             for name in opts.all("provider") {
-                let provider = Provider::of(&name).with_context(|| format!("Unknown provider {name}"))?;
-                if !providers.contains(&provider) { providers.push(provider); }
+                let p = Provider::of(&name).with_context(|| format!("Unknown provider {name}"))?;
+                if !providers.contains(&p) { providers.push(p); }
             }
-            measurement::start(&project(named, false)?, Grant {
-                providers,
-                transcripts: opts.has("read-transcripts"),
-                starts_counted: opts.has("count-starts"),
-                unreviewed: opts.has("allow-unreviewed"),
-                keep_days: opts.opt_num("keep", "Use --keep 7, 30 or 90")?.unwrap_or(0),
-            })?;
+            measurement::start(&project(named, false)?, Grant { providers, transcripts: opts.has("read-transcripts"), starts_counted: opts.has("count-starts"), unreviewed: opts.has("allow-unreviewed"), keep_days: opts.opt_num("keep", "Use --keep 7, 30 or 90")?.unwrap_or(0) })?;
         }
         "tag" | "verdict" => {
             let opts = Opts::parse(rest, &[], &[])?;
@@ -2231,16 +2113,10 @@ fn command() -> Result<u8> {
     match cmd {
         "import-entomatical" => { cmd_import(&proj, args)?; return Ok(0); }
         "doctor" => {
-            let o = Opts::parse(args, &[], &["json"])?;
-            ensure!(o.rest.is_empty(), "Use doctor [--json]");
+            let o = Opts::parse_empty(args, &[], &["json"], "doctor [--json]")?;
             let r = if proj.join(".entomatica").join("board.sqlite3").symlink_metadata().is_ok() {
-                match Board::open_readonly(&proj) {
-                    Ok(mut db) => doctor::report(Some(&mut db), &proj)?,
-                    Err(err) => doctor::report_with_error(&proj, &format!("{err:#}"))?,
-                }
-            } else {
-                doctor::report(None, &proj)?
-            };
+                match Board::open_readonly(&proj) { Ok(mut db) => doctor::report(Some(&mut db), &proj)?, Err(err) => doctor::report_with_error(&proj, &format!("{err:#}"))? }
+            } else { doctor::report(None, &proj)? };
             if o.has("json") { println!("{r}"); } else { doctor::print(&r); }
             return Ok(0);
         }
@@ -2257,7 +2133,18 @@ fn command() -> Result<u8> {
         _ => {}
     }
 
-    let mut db = Board::open(&proj)?;
+    let has_flag_before_dd = |flags: &[&str]| {
+        args.iter().take_while(|a| *a != "--").any(|a| {
+            a.to_str().is_some_and(|s| flags.iter().any(|f| s == *f || s.strip_prefix(f).is_some_and(|r| r.starts_with('='))))
+        })
+    };
+    let read_only = match cmd {
+        "events" | "usage" | "status-line" | "processes" | "reference" => true,
+        "errors" => !has_flag_before_dd(&["--clear"]),
+        "pref" => !has_flag_before_dd(&["--value", "--value-file", "--clear"]),
+        _ => false,
+    };
+    let mut db = if read_only { Board::open_readonly(&proj)? } else { Board::open(&proj)? };
     match cmd {
         "trust" => { ensure!(own_checked()?.is_none(), "Only the user can say a board is theirs"); home::trust(&db)?; println!("This board's tasks can now start their providers from this computer."); }
         "add" => return cmd_add(&mut db, args),
@@ -2273,26 +2160,35 @@ fn command() -> Result<u8> {
         "deliver" => return cmd_deliver(&mut db, args),
         "limit" => { user_only("changes the concurrency limit")?; let n = number(Opts::parse(args, &[], &[])?.one("limit N")?)?; db.set_limit(n)?; println!("Concurrency limit set to {n}. Existing sessions keep running."); }
         "list" => {
-            let o = Opts::parse(args, &[], &["json"])?;
-            ensure!(o.rest.is_empty(), "Use list [--json]");
+            let o = Opts::parse_empty(args, &[], &["json"], "list [--json]")?;
             let mut snap = if home::trusted(&db).unwrap_or(false) { db.snapshot()? } else { db.snapshot_readonly()? };
             if o.has("json") { history::fill(&db, &mut snap.tasks)?; println!("{}", serde_json::to_string(&snap)?); } else { view::show(&snap)?; }
         }
         "watch" => view::watch(&mut db)?,
-        "follow" => { let o = Opts::parse(args, &["events"], &[])?; ensure!(o.rest.is_empty(), "Use follow [--events N]"); return follow::follow(&mut db, o.opt_num::<u32>("events", "Use follow [--events N]")?.unwrap_or(400)); }
+        "follow" => { let o = Opts::parse_empty(args, &["events"], &[], "follow [--events N]")?; return follow::follow(&mut db, o.opt_num::<u32>("events", "Use follow [--events N]")?.unwrap_or(400)); }
         "pref" => cmd_pref(&db, args)?,
         "show" => cmd_show(&mut db, args)?,
         "search" => cmd_search(&db, args)?,
         "errors" => cmd_errors(&db, args)?,
         "events" => {
-            let o = Opts::parse(args, &["from"], &[])?;
-            ensure!(o.rest.len() <= 1, "Use events [ID] [--from N]");
-            let (id, from, mut out) = (o.rest.first().map(|s| target(s)).transpose()?, o.opt_parse::<i64>("from")?.unwrap_or(0), io::stdout().lock());
-            for e in db.events(id, from, 100_000)? { writeln!(out, "{}", serde_json::to_string(&e)?)?; }
+            let (o, mut out) = (Opts::parse(args, &["from", "ids", "limit"], &["json"])?, io::stdout().lock());
+            if o.given("ids") {
+                ensure!(o.rest.is_empty() && !o.given("from"), "Use events --ids A,B,C [--limit N] [--json]");
+                let ids = o.opt_csv("ids").unwrap_or_default().iter().map(|s| target(s)).collect::<Result<Vec<_>>>()?;
+                let mut grouped = db.events_for_tasks(&ids, o.opt_parse::<u32>("limit")?.unwrap_or(50))?;
+                if o.has("json") {
+                    let map: serde_json::Map<String, Value> = ids.into_iter().map(|id| Ok((id.to_string(), serde_json::to_value(grouped.remove(&id).unwrap_or_default())?))).collect::<Result<_>>()?;
+                    writeln!(out, "{}", Value::Object(map))?;
+                } else {
+                    for id in ids { for e in grouped.remove(&id).unwrap_or_default() { writeln!(out, "{}", serde_json::to_string(&e)?)?; } }
+                }
+            } else {
+                ensure!(o.rest.len() <= 1 && !o.given("limit") && !o.has("json"), "Use events [ID] [--from N]");
+                for e in db.events(o.rest.first().map(|s| target(s)).transpose()?, o.opt_parse::<i64>("from")?.unwrap_or(0), 100_000)? { writeln!(out, "{}", serde_json::to_string(&e)?)?; }
+            }
         }
         "wait" => {
-            let o = Opts::parse(args, &["ids", "after", "timeout"], &[])?;
-            ensure!(o.rest.is_empty(), "Use wait [--ids A,B] [--after N] [--timeout S]");
+            let o = Opts::parse_empty(args, &["ids", "after", "timeout"], &[], "wait [--ids A,B] [--after N] [--timeout S]")?;
             let ids = o.get("ids").map(|l| l.split(',').map(|s| target(s.trim())).collect::<Result<Vec<_>>>()).transpose()?.unwrap_or_default();
             return wait(&mut db, &ids, o.opt_parse::<i64>("after")?, o.opt_parse::<u64>("timeout")?.unwrap_or(600));
         }
@@ -2300,32 +2196,26 @@ fn command() -> Result<u8> {
         "start" => return cmd_start(&mut db, args),
         "consult" => return cmd_consult(&mut db, args),
         "__hold" => {
-            user_only("starts a session holder directly")?;
-            home::require(&db)?;
+            user_only("starts a session holder directly")?; home::require(&db)?;
             let mut raw = Vec::new();
             io::stdin().lock().take((1 << 20) + 1).read_to_end(&mut raw)?;
             ensure!(raw.len() <= (1 << 20), "Start request exceeded 1 MiB limit");
-            let text = String::from_utf8(raw).context("Start request must be UTF-8")?;
-            let line = text.lines().next().unwrap_or("");
+            let line = String::from_utf8(raw).context("Start request must be UTF-8")?;
             let mut told = false;
-            return hold::hold(&mut db, serde_json::from_str(line).context("Invalid start request")?, &mut |r| {
+            return hold::hold(&mut db, serde_json::from_str(line.lines().next().unwrap_or("")).context("Invalid start request")?, &mut |r| {
                 if !std::mem::replace(&mut told, true) { if let Ok(t) = serde_json::to_string(&r) { println!("{t}"); let _ = io::stdout().flush(); } }
             });
         }
         "__plan" => {
-            user_only("inspects a provider launch plan")?;
-            home::require(&db)?;
+            user_only("inspects a provider launch plan")?; home::require(&db)?;
             let task = db.task(Opts::parse_id(args, &[], &[], "__plan ID")?.1)?;
-            println!("{}", if task.provider == "claude" {
-                json!({ "settings": serde_json::from_str::<Value>(&fs::read_to_string(provider::claude_settings(&db, &task, false)?)?)? })
-            } else {
+            println!("{}", if task.provider == "claude" { json!({ "settings": serde_json::from_str::<Value>(&fs::read_to_string(provider::claude_settings(&db, &task, false)?)?)? }) } else {
                 let p = provider::plan(&db, &task, Shown::Held)?;
                 json!({ "program": p.program, "args": p.args, "env": p.env.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>() })
             });
         }
         "__start-failed" => {
-            user_only("records a failed session start")?;
-            home::require(&db)?;
+            user_only("records a failed session start")?; home::require(&db)?;
             let (o, id) = Opts::parse_id(args, &["exit"], &[], "__start-failed ID [--exit N]")?;
             let (exit, mut out) = (o.opt_num::<i32>("exit", "Use --exit N")?, Vec::new());
             io::stdin().lock().take(1 << 20).read_to_end(&mut out)?;
@@ -2345,16 +2235,11 @@ fn command() -> Result<u8> {
             let (text, keys, enter) = (o.text("text")?.unwrap_or_default(), o.all("key"), o.has("enter"));
             let task = db.task(id)?;
             if db.in_claude_panel(&task)? {
-                ensure!(!text.trim().is_empty() && keys.is_empty() && enter,
-                    "Task #{id} runs in Claude's panel, which takes a whole line and no keys. Use  entomatica type {id} --text T --enter");
+                ensure!(!text.trim().is_empty() && keys.is_empty() && enter, "Task #{id} runs in Claude's panel, which takes a whole line and no keys. Use  entomatica type {id} --text T --enter");
                 attach::type_in_panel(&mut db, id, &text)?;
             } else { attach::type_in(&db, id, &text, &keys, enter)?; }
         }
-        "processes" => {
-            home::require(&db)?;
-            let (o, id) = Opts::parse_id(args, &[], &["all", "json"], "processes ID [--all] [--json]")?;
-            print!("{}", crate::procs::told(&db, id, o.has("all"), o.has("json"))?);
-        }
+        "processes" => { home::require(&db)?; let (o, id) = Opts::parse_id(args, &[], &["all", "json"], "processes ID [--all] [--json]")?; print!("{}", crate::procs::told(&db, id, o.has("all"), o.has("json"))?); }
         "agents" => {
             home::require(&db)?;
             let o = Opts::parse(args, &[], &["json"])?;
@@ -2380,10 +2265,7 @@ fn command() -> Result<u8> {
                 Ok(())
             })?;
         }
-        "close" => {
-            let (_, id) = Opts::parse_id(args, &[], &[], "close ID")?;
-            delegated_op(&mut db, id, "closes a task", "Closed", ": its work was in already", |db| { println!("{}", finish::close(db, id)?); Ok(()) })?;
-        }
+        "close" => { let (_, id) = Opts::parse_id(args, &[], &[], "close ID")?; delegated_op(&mut db, id, "closes a task", "Closed", ": its work was in already", |db| { println!("{}", finish::close(db, id)?); Ok(()) })?; }
         "delegate" => cmd_delegate(&mut db, args)?,
         "panel" => return cmd_panel(&mut db, args),
         "send" => { let (o, id) = Opts::parse_id(args, &["text", "text-file"], &[], "send ID --text T")?; leave(&mut db, id, &o.text("text")?.context("Use --text or --text-file")?)?; }
@@ -2405,24 +2287,18 @@ fn command() -> Result<u8> {
         "merge" | "discard" => cmd_merge_discard(&mut db, cmd == "merge", args)?,
         "finish" => return cmd_finish(&mut db, args),
         "conflicts" => {
-            let o = Opts::parse(args, &[], &["json"])?;
-            ensure!(o.rest.is_empty(), "Use conflicts [--json]");
+            let o = Opts::parse_empty(args, &[], &["json"], "conflicts [--json]")?;
             let radar = conflicts::radar(&mut db)?;
-            if o.has("json") { println!("{}", serde_json::to_string(&radar)?); }
-            else if radar.tasks.is_empty() { println!("No open worktree branches to check against {}.", radar.onto); }
-            else {
-                println!("Conflict radar against {}:", radar.onto);
-                for t in &radar.tasks {
+            emit(o.has("json"), &radar, || if radar.tasks.is_empty() { format!("No open worktree branches to check against {}.", radar.onto) } else {
+                let mut lines = vec![format!("Conflict radar against {}:", radar.onto)];
+                lines.extend(radar.tasks.iter().map(|t| {
                     let main_note = if t.conflicts_with_main.is_empty() { "clean vs main".to_owned() } else { format!("CONFLICTS with {}: {}", radar.onto, t.conflicts_with_main.join(", ")) };
-                    let pair_note = if t.conflicts_with.is_empty() { String::new() } else {
-                        format!(" | may conflict with {}", t.conflicts_with.iter().map(|p| format!("#{} ({})", p.id, p.files.join(", "))).collect::<Vec<_>>().join("; "))
-                    };
-                    println!("  #{}{}  {}{}", t.id, if t.dirty { " (dirty)" } else { "" }, main_note, pair_note);
-                }
-                if !radar.clean_review.is_empty() {
-                    println!("Clean in Review (finish order): {}", radar.clean_review.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", "));
-                }
-            }
+                    let pair_note = if t.conflicts_with.is_empty() { String::new() } else { format!(" | may conflict with {}", t.conflicts_with.iter().map(|p| format!("#{} ({})", p.id, p.files.join(", "))).collect::<Vec<_>>().join("; ")) };
+                    format!("  #{}{}  {}{}", t.id, if t.dirty { " (dirty)" } else { "" }, main_note, pair_note)
+                }));
+                if !radar.clean_review.is_empty() { lines.push(format!("Clean in Review (finish order): {}", radar.clean_review.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", "))); }
+                lines.join("\n")
+            })?;
         }
         "prepare-resolve" => {
             user_only("prepares a task's worktree to resolve merge conflicts")?;
@@ -2445,15 +2321,13 @@ fn command() -> Result<u8> {
         "finish-check" => {
             let (o, id) = Opts::parse_id(args, &["expect-ancestor"], &["push", "json"], "finish-check ID [--push] [--expect-ancestor SHA]... [--json]")?;
             let res = conflicts::finish_check(&mut db, id, o.has("push"), &o.all("expect-ancestor"))?;
-            if o.has("json") { println!("{}", serde_json::to_string(&res)?); }
-            else { println!("Task #{id}: {}", if res["ready_to_finish"].as_bool().unwrap_or(false) { "ready to finish" } else { "needs attention before finish" }); }
+            if o.has("json") { println!("{}", serde_json::to_string(&res)?); } else { println!("Task #{id}: {}", if res["ready_to_finish"].as_bool().unwrap_or(false) { "ready to finish" } else { "needs attention before finish" }); }
         }
         "sync-main" => {
             user_only("merges the project's branch into a clean task worktree")?;
             let (o, id) = Opts::parse_id(args, &[], &["json"], "sync-main ID [--json]")?;
             let res = conflicts::sync_main(&mut db, id)?;
-            if o.has("json") { println!("{}", serde_json::to_string(&res)?); }
-            else { println!("Task #{id}: {}", jstr(&res, "status")); }
+            if o.has("json") { println!("{}", serde_json::to_string(&res)?); } else { println!("Task #{id}: {}", jstr(&res, "status")); }
         }
         "check" => return cmd_check(&mut db, args),
         "changes" => { let (o, id) = Opts::parse_id(args, &[], &["json"], "changes ID [--json]")?; let f = finish::changes(&mut db, id)?; if o.has("json") { println!("{f}"); } else { view::changes(&f)?; } }
@@ -2472,19 +2346,9 @@ fn command() -> Result<u8> {
             let o = Opts::parse(args, &[], &["json"])?;
             let r = discover::discover_sessions(&db.project, &discover::DiscoverConfig::for_machine(), &db.sessions()?, &tombstones_pref(&db)?);
             if !o.has("json") { for w in &r.warnings { eprintln!("Warning: {w}"); } }
-            emit(o.has("json"), &r, || if r.sessions.is_empty() { "No untracked provider sessions found in this folder.".to_owned() } else {
-                r.sessions.iter().map(|s| format!("{:?}  {}  {}", s.provider, s.session_id, s.title.as_deref().unwrap_or(""))).collect::<Vec<_>>().join("\n")
-            })?;
+            emit(o.has("json"), &r, || if r.sessions.is_empty() { "No untracked provider sessions found in this folder.".to_owned() } else { r.sessions.iter().map(|s| format!("{:?}  {}  {}", s.provider, s.session_id, s.title.as_deref().unwrap_or(""))).collect::<Vec<_>>().join("\n") })?;
         }
-        "dismiss" => {
-            user_only("dismisses discovered sessions")?;
-            let o = Opts::parse(args, &[], &[])?;
-            let sid = o.one("dismiss SESSION_ID")?;
-            let mut t = tombstones_pref(&db)?;
-            t.dismiss(sid);
-            db.set_pref("dismissed", &t.to_json_string()?)?;
-            println!("Dismissed session {sid}.");
-        }
+        "dismiss" => { user_only("dismisses discovered sessions")?; let o = Opts::parse(args, &[], &[])?; let sid = o.one("dismiss SESSION_ID")?; let mut t = tombstones_pref(&db)?; t.dismiss(sid); db.set_pref("dismissed", &t.to_json_string()?)?; println!("Dismissed session {sid}."); }
         "pr" => { if args.first().and_then(|s| s.to_str()) == Some("create") { user_only("opens a pull request on the remote in the user's name")?; } return pr::run_pr(&db.project, args); }
         "issues" => match args.first().and_then(|s| s.to_str()) {
             Some(sub @ ("link" | "unlink")) => {
@@ -2504,9 +2368,10 @@ fn command() -> Result<u8> {
         "focus" | "rename" | "status-line" => return cmd_alias(&mut db, cmd, args),
         "usage" => {
             let o = Opts::parse(args, &["days"], &["json"])?;
-            ensure!(o.rest.iter().map(String::as_str).eq(["daily"]), "Use usage daily [--days N] [--json]");
-            let tasks = db.snapshot_readonly()?.tasks;
-            let daily = history::daily(&db, &tasks, o.opt_u32("days")?.unwrap_or(14).min(366), now_u64())?;
+            ensure!(o.rest_strs() == ["daily"], "Use usage daily [--days N] [--json]");
+            let titles: Vec<(u32, String)> = db.conn().prepare_cached("SELECT id, title FROM tasks")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            let title_map: HashMap<u32, &str> = titles.iter().map(|(id, t)| (*id, t.as_str())).collect();
+            let daily = history::daily_with_titles(&db, &title_map, o.opt_u32("days")?.unwrap_or(14).min(366), now_u64())?;
             emit(o.has("json"), &daily, || history::table(&daily))?;
         }
         "chat" => cmd_chat(&mut db, args)?,
@@ -2522,21 +2387,12 @@ fn command() -> Result<u8> {
         "helpers" => return cmd_helpers(&db, args),
         "horizon" => {
             let strings: Vec<String> = args.iter().map(|a| a.to_str().context("Arguments must be text").map(str::to_owned)).collect::<Result<_>>()?;
-            if !strings.first().is_some_and(|s| HORIZON_READONLY.contains(&s.as_str())) {
-                user_only("changes LongHoriZen settings or records")?;
-            }
+            if !strings.first().is_some_and(|s| HORIZON_READONLY.contains(&s.as_str())) { user_only("changes LongHoriZen settings or records")?; }
             if own_checked()?.is_some() {
-                let mut i = 1;
-                while i < strings.len() {
-                    if strings[i] == "--prompt-file" {
-                        if let Some(p) = strings.get(i + 1) { check_session_file_read(p, "--prompt-file")?; }
-                        i += 2;
-                        continue;
-                    }
-                    if let Some(p) = strings[i].strip_prefix("--prompt-file=") {
-                        check_session_file_read(p, "--prompt-file")?;
-                    }
-                    i += 1;
+                let mut it = strings[1..].iter();
+                while let Some(arg) = it.next() {
+                    if arg == "--prompt-file" { if let Some(p) = it.next() { check_session_file_read(p, "--prompt-file")?; } }
+                    else if let Some(p) = arg.strip_prefix("--prompt-file=") { check_session_file_read(p, "--prompt-file")?; }
                 }
             }
             return Ok(horizon::cli_horizon(&mut db, &strings)?.clamp(0, 255) as u8);

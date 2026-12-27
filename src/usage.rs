@@ -275,6 +275,7 @@ fn ask(provider: &str, account: &str) -> Answer {
 }
 
 fn sign_ins_from(accounts: &[home::Account]) -> Vec<SignIn> {
+    let orders = home::read_orders();
     let mut all = Vec::new();
     for provider in PROVIDERS {
         let mut theirs = vec![SignIn { provider: provider.to_owned(), account: String::new(), dir: limits::here(provider) }];
@@ -282,7 +283,7 @@ fn sign_ins_from(accounts: &[home::Account]) -> Vec<SignIn> {
             let dir = home::spelled(&a.dir);
             if !theirs.iter().any(|s| s.dir == dir) { theirs.push(SignIn { provider: provider.to_owned(), account: a.name.clone(), dir }); }
         }
-        let order = home::order(provider);
+        let order = home::order_from(&orders, provider);
         theirs.sort_by_key(|s| home::place(&order, &s.dir));
         all.extend(theirs);
     }
@@ -412,8 +413,12 @@ pub fn label(w: &Window) -> String {
 }
 
 pub fn rows() -> Value {
-    let (accounts, at) = (home::accounts().unwrap_or_default(), time::now_u64());
-    Value::Array(sign_ins_from(&accounts).iter().map(|s| {
+    rows_for(&home::accounts().unwrap_or_default())
+}
+
+pub fn rows_for(accounts: &[home::Account]) -> Value {
+    let at = time::now_u64();
+    Value::Array(sign_ins_from(accounts).iter().map(|s| {
         let names: Vec<&str> = accounts.iter().filter(|a| a.provider == s.provider && home::spelled(&a.dir) == s.dir).map(|a| a.name.as_str()).collect();
         let reading = kept(&s.provider, &s.dir).unwrap_or_default();
         let mut row = serde_json::to_value(&reading).unwrap_or_default();

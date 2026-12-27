@@ -133,20 +133,13 @@ function updateLanesBody(model, mode, slots) {
 registerLook("lanes", {
   mount(root, mode) {
     clearAllLaneAnchors();
-    const body = el("div", { cls: "l-body" }), drawer = layerDrawer("Card", "drawer", mode !== "wide", () => closeCard()), composer = layerPopover("New task", "cmp");
-    composer.classList.add("cmp-pop"); composer.removeAttribute("data-scroll"); composer.append(el("div", { cls: "pop-body", data: { scroll: "cmp" } }, composerBox));
+    const body = el("div", { cls: "l-body" }), { drawer, composer } = mountLookLayers(mode);
     root.append(el("div", { cls: "scroll l-main", data: { scroll: "main" } }, el("div", { cls: "ea-lanes-head" }, usageStrip), noticeBox, body), drawer.el, composer);
     return { body, drawer, composer };
   },
   update(model, mode, slots) {
     updateLanesBody(model, mode, slots);
-    const openId = model.open?.id ?? null, cardChanged = openId !== slots.lastOpenId, composeOpened = !!boardUi.compose && !slots.wasComposeOpen;
-    slots.lastOpenId = openId; slots.wasComposeOpen = !!boardUi.compose;
-    memoCard(slots.drawer.body, model.open, {}, null, "closed");
-    if (mode === "wide") sizeDrawer(slots.drawer.el);
-    showLayer(slots.drawer.el, !!model.open); if (cardChanged) resetScroll(slots.drawer.body);
-    showLayer(slots.composer, boardUi.compose); if (composeOpened) resetScroll(slots.composer.querySelector(".pop-body"));
-    sizeComposer(slots.composer);
+    syncLookLayers(slots, model);
   },
   search: () => true, searchOnRequest: true, cardOverlay: () => true, toggleOpen: false,
 });

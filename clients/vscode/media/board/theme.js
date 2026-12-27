@@ -210,10 +210,19 @@ const BoardTheme = (() => {
     return cachedChoices;
   };
   const isPalette = (v) => typeof v === "string" && v !== "editor" && PALETTES.some(([id]) => id === v);
-  let lastDesignRaw, lastDesign = null;
+  let lastDesignRaw, lastDesign = null, designLoading = false;
+  function ensureDesign() {
+    if (designLoading || typeof BoardDesign === "object" || typeof hasLazyGroup !== "function" || !hasLazyGroup("design") || typeof loadAssets !== "function") return;
+    designLoading = true;
+    loadAssets("design").then(() => {
+      designLoading = false; lastDesignRaw = undefined; lastLookRef = undefined; lastIn = ""; pageKeyStamp = ""; pageKeyCache.clear();
+      if (typeof queueRender === "function") queueRender();
+    }).catch(() => { designLoading = false; });
+  }
   // The design of a saved theme, checked, or null for one that has none.
   function designOf(look, id) {
     const raw = record(look?.designs) && Object.hasOwn(look.designs, id) ? look.designs[id] : undefined;
+    if (record(raw) && typeof BoardDesign !== "object") { ensureDesign(); return null; }
     if (raw === undefined || raw !== lastDesignRaw) {
       lastDesignRaw = raw; lastDesign = null;
       if (record(raw)) { lastDesign = BoardDesign.clean(raw).design; if (!isPalette(lastDesign.base)) delete lastDesign.base; }
@@ -267,31 +276,42 @@ const BoardTheme = (() => {
   // ---- What a design moves --------------------------------------------------------------------------
   // The style sheet orders what flows in one row. Parts that go to another row of a card, a table's columns and
   // the blocks around the board's columns are moved here, once each time they are built.
-  let design = null, designSheet = null, designCss = "", cards = "";
+  let design = null, designSheet = null, designCss = "", cards = "", pageKeyStamp = "";
+  const pageKeyCache = new Map();
   function applyDesign(next, hc) {
-    design = next;
+    const hasDesign = typeof BoardDesign === "object";
+    design = hasDesign ? next : null;
+    if (next && !hasDesign) ensureDesign();
     cards = design?.place ? JSON.stringify(["card", "tile", "starter", "row", "table"].map((id) => placed(id) || 0)) : "";
-    const css = design ? BoardDesign.css(design, { hc, partOn, hide: partsHidden() }) : "";
+    pageKeyStamp = ""; pageKeyCache.clear();
+    const css = design && hasDesign ? BoardDesign.css(design, { hc, partOn, hide: partsHidden() }) : "";
     if (css === designCss || typeof CSSStyleSheet !== "function") return false;
     if (!designSheet) { designSheet = new CSSStyleSheet(); document.adoptedStyleSheets = [...document.adoptedStyleSheets, designSheet]; }
     designSheet.replaceSync(css); designCss = css;
     return true;
   }
   const placed = (id) => design?.place?.[id];
-  const isOff = (id) => { const e = BoardDesign.get(id); return e?.part ? !partOn(e.part) : !!design?.elements?.[id]?.off; };
+  const isOff = (id) => { if (typeof BoardDesign !== "object") return false; const e = BoardDesign.get(id); return e?.part ? !partOn(e.part) : !!design?.elements?.[id]?.off; };
   // Part of what a drawn card is remembered by (shell.js, summarySig): a design that moves its parts draws it again.
   const cardsKey = () => cards;
-  const zonesFor = (look) => Object.values(BoardDesign.PLACES).find((p) => p.kind === "zones" && p.look === look);
+  const zonesFor = (look) => (typeof BoardDesign === "object" ? Object.values(BoardDesign.PLACES).find((p) => p.kind === "zones" && p.look === look) : undefined);
   // Part of what a mounted layout is remembered by (board.js, mountLook).
   function pageKey(look) {
+    if (typeof BoardDesign !== "object") return "|";
+    const stamp = `${themeRev}|${cards}|${typeof partsSig === "function" ? partsSig() : ""}|${design ? 1 : 0}`;
+    if (stamp !== pageKeyStamp) { pageKeyStamp = stamp; pageKeyCache.clear(); }
+    if (pageKeyCache.has(look)) return pageKeyCache.get(look);
     const def = zonesFor(look), value = def && placed(def.id);
-    return `${value ? JSON.stringify([value, def.ids.map(isOff)]) : ""}|${look === "table" && placed("table") ? JSON.stringify(placed("table")) : ""}`;
+    const out = `${value ? JSON.stringify([value, def.ids.map(isOff)]) : ""}|${look === "table" && placed("table") ? JSON.stringify(placed("table")) : ""}`;
+    pageKeyCache.set(look, out);
+    return out;
   }
 
   // The parts of one card in rows of their own. A row that is one of the board's own keeps its container as it is.
   // In any other, the container that brings the most to it holds the rest too, each piece from elsewhere inside a
   // wrapper that draws nothing and carries the name of where it came from, so its own style still reaches it.
   function rows(id, node) {
+    if (typeof BoardDesign !== "object") return node;
     const value = placed(id);
     if (!value || !node) return node;
     const def = BoardDesign.PLACES[id], box = def.at ? node.querySelector(":scope > " + def.at) : node;
@@ -357,6 +377,7 @@ const BoardTheme = (() => {
   }
   // A table's row, its columns in the design's order.
   function cells(tr) {
+    if (typeof BoardDesign !== "object") return tr;
     const value = placed("table");
     if (value) for (const [, sel] of value.map((id) => BoardDesign.PLACES.table.items.find(([item]) => item === id))) { const cell = tr.querySelector(":scope > " + sel); if (cell) tr.append(cell); }
     return tr;
@@ -364,6 +385,7 @@ const BoardTheme = (() => {
 
   // The blocks above, beside and below the columns, on a layout that has just been mounted.
   function page(root) {
+    if (typeof BoardDesign !== "object") return;
     const def = zonesFor(root.dataset.look), value = def && placed(def.id), box = value && root.querySelector(def.box), main = box?.querySelector(":scope > " + def.body);
     if (!main) return;
     const zones = BoardDesign.fullPlace(def, value), block = new Map(def.items.map(([id, sel]) => [id, box.querySelector(sel)]));
@@ -434,7 +456,7 @@ const BoardTheme = (() => {
     for (const [n, v] of Object.entries(a.data)) putData(n, v);
     for (const [key, v] of Object.entries(a.agentColors)) if (okColor(v.trim())) putVar(`--${key}-color`, v.trim());
     themeRev += 1;
-    if (dialog.open) contrast.hidden = !isHighContrast();
+    if (dialog?.open) contrast.hidden = !isHighContrast();
     return true;
   }
 
@@ -463,6 +485,7 @@ const BoardTheme = (() => {
       const spec = Object.hasOwn(CONTROLS, key) ? CONTROLS[key] : styleSpec(key);
       if (spec && !propertyError(value, spec)) properties[key] = value; else dropped++;
     }
+    if (typeof BoardDesign !== "object") throw new Error("Theme design module is still loading. Try again in a moment.");
     const read = BoardDesign.clean({ base, elements, place });
     if (read.design.base !== undefined && !isPalette(read.design.base)) { delete read.design.base; dropped++; }
     return { name: named, properties, design: read.design, dropped: dropped + read.dropped, hidden: [...offIn(properties), ...BoardDesign.hidden(read.design)] };
@@ -478,8 +501,8 @@ const BoardTheme = (() => {
   function withTheme(look, id, { name, properties, design: of }) {
     const row = { id, theme: validate({ version: VERSION, name, properties }) }, rows = Array.isArray(look?.themes) ? look.themes : [];
     const themes = rows.some((r) => r?.id === id) ? rows.map((r) => (r?.id === id ? row : r)) : [...rows, row];
-    const designs = { ...(record(look?.designs) ? look.designs : {}) }, kept = of ? BoardDesign.clean(of).design : null;
-    if (kept && (kept.base || !BoardDesign.isEmpty(kept))) designs[id] = kept; else delete designs[id];
+    const designs = { ...(record(look?.designs) ? look.designs : {}) }, kept = of && typeof BoardDesign === "object" ? BoardDesign.clean(of).design : null;
+    if (kept && (kept.base || !BoardDesign.isEmpty(kept))) designs[id] = kept; else if (of && typeof BoardDesign !== "object") designs[id] = of; else delete designs[id];
     return { themes, designs };
   }
   function withoutTheme(look, id) {
@@ -488,15 +511,32 @@ const BoardTheme = (() => {
     return { themes: (Array.isArray(look?.themes) ? look.themes : []).filter((r) => r?.id !== id), designs };
   }
 
-  const picker = el("select", { id: "board-theme-choice", title: "Preview a built-in or saved board theme live before saving.", onchange: () => loadDraft(picker.value) });
-  const nameInput = el("input", { id: "board-theme-name", type: "text", placeholder: "Name this theme", title: "Name used when saving or exporting this custom theme.", required: true, maxLength: NAME_LIMIT, oninput: () => { nameInput.setCustomValidity(""); showError(); syncSaveLabel(); } });
-  const groupsBox = el("div", { cls: "theme-groups" }), status = el("p", { cls: "theme-status", attr: { role: "status" } });
-  const error = el("p", { cls: "theme-error", hidden: true, attr: { role: "alert" } }), contrast = el("p", { cls: "theme-contrast", hidden: true, text: "High contrast uses VS Code’s colors and outlines." });
-  const importBtn = button("Import theme", () => { showError(); send("importTheme"); }, "Load a saved Entomatica theme JSON file from disk.");
-  const exportBtn = button("Export theme", () => submit("export"), "Save the current theme settings to a JSON file on disk.");
-  const saveBtn = el("button", { cls: "b b-pri", type: "submit", text: "Save theme", title: "Save this theme and apply it across all Entomatica views." });
+  let picker, nameInput, groupsBox, status, error, contrast, importBtn, exportBtn, saveBtn, target, styleGrid, partInspector, dialog;
   const fieldFor = (l, c, id = c.id) => { const f = field(l, c), lb = f.querySelector("label"); if (lb) lb.htmlFor = id; return f; };
-  const target = el("select", { id: "theme-target" });
+  function ensureEditor() {
+    if (dialog) return dialog;
+    picker = el("select", { id: "board-theme-choice", title: "Preview a built-in or saved board theme live before saving.", onchange: () => loadDraft(picker.value) });
+    nameInput = el("input", { id: "board-theme-name", type: "text", placeholder: "Name this theme", title: "Name used when saving or exporting this custom theme.", required: true, maxLength: NAME_LIMIT, oninput: () => { nameInput.setCustomValidity(""); showError(); syncSaveLabel(); } });
+    groupsBox = el("div", { cls: "theme-groups" }); status = el("p", { cls: "theme-status", attr: { role: "status" } });
+    error = el("p", { cls: "theme-error", hidden: true, attr: { role: "alert" } }); contrast = el("p", { cls: "theme-contrast", hidden: true, text: "High contrast uses VS Code’s colors and outlines." });
+    importBtn = button("Import theme", () => { showError(); send("importTheme"); }, "Load a saved Entomatica theme JSON file from disk.");
+    exportBtn = button("Export theme", () => submit("export"), "Save the current theme settings to a JSON file on disk.");
+    saveBtn = el("button", { cls: "b b-pri", type: "submit", text: "Save theme", title: "Save this theme and apply it across all Entomatica views." });
+    target = el("select", { id: "theme-target", onchange: showTarget });
+    styleGrid = el("div", { cls: "theme-grid" });
+    partInspector = el("details", { cls: "theme-group" }, el("summary", { text: "Style an individual part" }), button("Pick on board", pickOnBoard, "Click a board element to style similar parts. Escape cancels.", "b-sec"), fieldFor("Part", target), styleGrid);
+    dialog = el("dialog", { cls: "vs theme-editor", ariaLabel: "Appearance",
+      on: { keydown: (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); dialog.close(); } }, cancel: (e) => { e.preventDefault(); dialog.close(); }, close: () => { clearTimeout(timer); preview = undefined; render(); } } },
+      el("header", { cls: "row" }, el("h3", { text: "Appearance" }), el("span", { cls: "sp" }), button("Cancel preview", () => dialog.close(), "Discard unsaved preview changes and close Appearance.", "b-ghost")),
+      el("form", { cls: "theme-form cmp", noValidate: true, onsubmit: (e) => { e.preventDefault(); submit("save"); } },
+        el("div", { cls: "theme-scroll" }, el("fieldset", { cls: "theme-fields" },
+          el("div", { cls: "theme-picker" }, fieldFor("Theme", picker), button("Duplicate theme", duplicate, "Make an editable copy of the currently selected theme."), importBtn, exportBtn),
+          fieldFor("Theme name", nameInput),
+          button("Restore default theme", () => { showError(); saveLook({ palette: "editor" }); loadDraft("editor"); status.textContent = "Default theme restored."; picker.focus(); }, "Reset board colors and typography back to the default VS Code theme.", "b-ghost"),
+          contrast, partInspector, groupsBox)),
+        el("footer", { cls: "theme-footer" }, status, error, saveBtn)));
+    return dialog;
+  }
   function selectPart(id) {
     const ids = new Set([...surfaces.keys(), ...pickedIds(draft.properties)]);
     if (surface(id)) ids.add(id);
@@ -549,44 +589,38 @@ const BoardTheme = (() => {
     overlay.oncontextmenu = (e) => { e.preventDefault(); cancel(); };
     dialog.style.visibility = "hidden"; document.body.append(overlay); overlay.focus();
   }
-  const styleGrid = el("div", { cls: "theme-grid" });
-  const partInspector = el("details", { cls: "theme-group" }, el("summary", { text: "Style an individual part" }), button("Pick on board", pickOnBoard, "Click a board element to style similar parts. Escape cancels.", "b-sec"), fieldFor("Part", target), styleGrid);
-  function showTarget() {
-    styleGrid.replaceChildren();
-    for (const [property, spec] of Object.entries(styles)) {
-      const key = styleKey(target.value, property);
-      const input = el("input", { id: "theme-" + property, type: spec.pattern ? "text" : "number", placeholder: "Default", value: draft.properties[key] ?? "" });
-      if (spec.pattern) input.maxLength = 9;
-      else { input.min = spec.minimum; input.max = spec.maximum; }
-      const swatch = spec.pattern && el("input", { type: "color", ariaLabel: spec.title, value: draft.properties[key]?.slice(0, 7) || "#000000" });
-      const entry = { input, swatch, spec };
+  function makeThemeControl(id, spec, key, value) {
+    let entry;
+    if (spec["x-control"] === "color") {
+      const pair = colorPairInput({ id, label: spec.title, value, onInput: () => updateField(key, entry) });
+      entry = { input: pair.input, swatch: pair.swatch, spec, ctrl: pair.el };
+    } else {
+      const input = spec.enum ? fillSelect(el("select", { id }), [["", "Default"], ...(spec.options || spec.enum.map((v) => [v, v[0].toUpperCase() + v.slice(1)]))])
+        : el("input", spec.type === "integer" ? { id, type: "number", min: spec.minimum, max: spec.maximum, step: 1, placeholder: "Default", value } : { id, type: "text", maxLength: spec.maxLength ?? 9, placeholder: "Default", spellcheck: false, value });
       input.oninput = () => updateField(key, entry);
-      if (swatch) swatch.oninput = () => { input.value = swatch.value; input.oninput(); };
-      styleGrid.append(fieldFor(spec.title, swatch ? el("span", { cls: "theme-color" }, swatch, input) : input, input.id));
+      entry = { input, swatch: undefined, spec, ctrl: input };
     }
+    return entry;
   }
-  target.onchange = showTarget;
-  const dialog = el("dialog", { cls: "vs theme-editor", ariaLabel: "Appearance",
-    on: { keydown: (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); dialog.close(); } }, cancel: (e) => { e.preventDefault(); dialog.close(); }, close: () => { clearTimeout(timer); preview = undefined; render(); } } },
-    el("header", { cls: "row" }, el("h3", { text: "Appearance" }), el("span", { cls: "sp" }), button("Cancel preview", () => dialog.close(), "Discard unsaved preview changes and close Appearance.", "b-ghost")),
-    el("form", { cls: "theme-form cmp", noValidate: true, onsubmit: (e) => { e.preventDefault(); submit("save"); } },
-      el("div", { cls: "theme-scroll" }, el("fieldset", { cls: "theme-fields" },
-        el("div", { cls: "theme-picker" }, fieldFor("Theme", picker), button("Duplicate theme", duplicate, "Make an editable copy of the currently selected theme."), importBtn, exportBtn),
-        fieldFor("Theme name", nameInput),
-        button("Restore default theme", () => { showError(); saveLook({ palette: "editor" }); loadDraft("editor"); status.textContent = "Default theme restored."; picker.focus(); }, "Reset board colors and typography back to the default VS Code theme.", "b-ghost"),
-        contrast, partInspector, groupsBox)),
-      el("footer", { cls: "theme-footer" }, status, error, saveBtn)));
+  function showTarget() {
+    styleGrid.replaceChildren(...Object.entries(styles).map(([property, spec]) => {
+      const key = styleKey(target.value, property), id = "theme-" + property;
+      return fieldFor(spec.title, makeThemeControl(id, spec, key, draft.properties[key] ?? "").ctrl, id);
+    }));
+  }
 
   let draft, library = [], timer;
-  const inputs = new Map(), showError = (m = "") => { error.textContent = m; error.hidden = !m; };
+  const inputs = new Map(), showError = (m = "") => { if (error) { error.textContent = m; error.hidden = !m; } };
   const label = (c) => PALETTES.find(([v]) => v === c)?.[1] || "Default theme";
   const same = () => !draft.unsaved && nameInput.value === draft.baseName && JSON.stringify(draft.properties) === draft.baseJson;
   const syncSaveLabel = () => { saveBtn.textContent = same() ? "Use theme" : "Save theme"; };
   function openEditor() {
-    if (dialog.open) { picker.focus(); return; }
+    ensureDesign();
+    const dlg = ensureEditor();
+    if (dlg.open) { picker.focus(); return; }
     if (!inputs.size) buildInputs();
-    if (!dialog.isConnected) document.body.append(dialog);
-    dialog.show();
+    if (!dlg.isConnected) document.body.append(dlg);
+    dlg.show();
     const find = groupsBox.querySelector("input[type=search]"); find.value = ""; find.oninput();
     const look = record(state.look) ? state.look : {};
     contrast.hidden = !isHighContrast(); showError(); loadDraft(typeof look.palette === "string" ? look.palette : "editor"); picker.focus();
@@ -622,16 +656,11 @@ const BoardTheme = (() => {
   function buildInputs() {
     const groups = new Map();
     for (const [key, spec] of Object.entries(CONTROLS)) {
-      const id = `board-theme-${key}`;
-      const input = spec.enum ? fillSelect(el("select", { id }), [["", "Default"], ...(spec.options || spec.enum.map((v) => [v, v[0].toUpperCase() + v.slice(1)]))])
-        : el("input", spec.type === "integer" ? { id, type: "number", min: spec.minimum, max: spec.maximum, step: 1, placeholder: "Default" } : { id, type: "text", maxLength: spec.maxLength ?? 9, placeholder: "Default", spellcheck: false });
-      const swatch = spec["x-control"] === "color" ? el("input", { type: "color", ariaLabel: spec.title, title: spec.title }) : undefined;
-      const entry = { input, swatch, spec }; inputs.set(key, entry);
-      input.oninput = () => updateField(key, entry);
-      if (swatch) swatch.oninput = () => { input.value = swatch.value + (draft.properties[key]?.slice(7) ?? ""); updateField(key, entry); };
+      const id = `board-theme-${key}`, { input, swatch, ctrl } = makeThemeControl(id, spec, key, "");
+      inputs.set(key, { input, swatch, spec });
       const g = spec["x-group"];
       if (!groups.has(g)) groups.set(g, el("details", { cls: "theme-group", open: g === G_C }, el("summary", { text: g }), el("div", { cls: "theme-grid" })));
-      groups.get(g).lastElementChild.append(fieldFor(spec.title, swatch ? el("span", { cls: "theme-color" }, swatch, input) : input, id));
+      groups.get(g).lastElementChild.append(fieldFor(spec.title, ctrl, id));
     }
     const find = el("input", { type: "search", ariaLabel: "Find theme controls", placeholder: "Find a color, button or board part…" });
     const rows = [...groups].map(([name, group]) => ({ name, group, fields: [...group.querySelectorAll(".fld")] }));
@@ -658,7 +687,7 @@ const BoardTheme = (() => {
     clearTimeout(timer); timer = setTimeout(() => { if (dialog.open) { render(); requestAnimationFrame(sampleColors); } }, 40);
   }
   function sampleColors() {
-    if (!dialog.open || !draft) return;
+    if (!dialog?.open || !draft) return;
     const drawn = drawnColors([...inputs].filter(([k, { swatch }]) => swatch && !draft.properties[k]).map(([k]) => TOKENS[k]));
     for (const [k, { swatch }] of inputs) if (swatch) swatch.value = (draft.properties[k] || drawn[TOKENS[k]] || "#000000").slice(0, 7);
   }
@@ -721,7 +750,7 @@ const BoardTheme = (() => {
   }
   function receive(m) {
     if (m?.type !== "importedTheme") return false;
-    if (!dialog.open || !draft) return true;
+    if (!dialog?.open || !draft) return true;
     if (m.error) { showError(String(m.error)); importBtn.focus(); return true; }
     if (typeof m.text !== "string") return true;
     try {
@@ -732,7 +761,7 @@ const BoardTheme = (() => {
     } catch (e) { showError(e.message); importBtn.focus(); }
     return true;
   }
-  const layer = () => (dialog.open && !dialog.style.visibility && same() && draft.choice === (state.look?.palette || "editor") ? { el: dialog, close: () => dialog.close() } : null);
+  const layer = () => (dialog?.open && !dialog.style.visibility && same() && draft.choice === (state.look?.palette || "editor") ? { el: dialog, close: () => dialog.close() } : null);
   const rev = () => themeRev;
   return { PALETTES, CONTROLS, TOKENS, NAME_LIMIT, choices, kind, isPalette, readThemes, designOf, source, resolve, apply, openEditor, receive, validate, propertyError, fileOf, readFile, freeName, newId, withTheme, withoutTheme,
     rows, cells, page, cardsKey, pageKey, layer, drawnColors, rev };

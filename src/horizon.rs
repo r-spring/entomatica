@@ -144,6 +144,17 @@ static LINE_COUNT_CACHE: OnceLock<Mutex<HashMap<PathBuf, (SystemTime, u64, u64)>
 static TELEMETRY_EPS_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTelemetryEps>>> = OnceLock::new();
 static ALERTS_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, usize)>>> = OnceLock::new();
 
+fn u64_at(v: &Value, k: &str) -> u64 { v.get(k).and_then(Value::as_u64).unwrap_or(0) }
+fn parse_tid(raw: &str, ctx: &str) -> Result<u32> { raw.trim_start_matches('#').parse().with_context(|| ctx.to_owned()) }
+fn disabled_status(auto_explicit: bool) -> Value {
+    json!({
+        "enabled": false, "auto": false, "auto_explicit": auto_explicit,
+        "algo_policy": horizon_algo::ALGO_POLICY, "through": Value::Null,
+        "buckets_with_advice": 0, "pending": 0, "pending_live": 0, "pending_live_metered": 0,
+        "catalog_fresh": false, "telemetry_this_board": 0, "telemetry_episodes": 0, "active_alerts": 0,
+    })
+}
+
 fn cached_catalog(dir: &Path) -> Option<(CachedCatalog, bool)> {
     let path = dir.join("catalog-v1.json");
     let meta = fs::metadata(&path).ok().filter(|m| m.is_file())?;
@@ -154,62 +165,38 @@ fn cached_catalog(dir: &Path) -> Option<(CachedCatalog, bool)> {
             && c.ts_secs.and_then(|t| now_i.checked_sub(t)).is_some_and(|age| (0..CATALOG_MAX_AGE_SECS).contains(&age))
     };
     let cache = CATALOG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(g) = cache.lock() {
-        if let Some(hit) = g.get(&path).filter(|c| c.stamp == stamp) {
-            return Some((hit.clone(), is_fresh(hit)));
-        }
+    if let Some(hit) = cache.lock().ok().and_then(|g| g.get(&path).filter(|c| c.stamp == stamp).cloned()) {
+        return Some((hit.clone(), is_fresh(&hit)));
     }
     let val: Value = serde_json::from_str(strip_bom(&fs::read_to_string(&path).ok()?)).ok()?;
     let modified_secs = stamp.0.duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok());
-    let generated_secs = val.get("generated").and_then(Value::as_str).and_then(longhorizen_embed::parse_rfc3339_epoch);
-    let ts_secs = generated_secs.or(modified_secs);
-    let through = val.get("through").and_then(Value::as_i64);
-    let pending = val.get("pending").and_then(Value::as_u64).unwrap_or(0);
-    let pending_live = val.get("pending_live").and_then(Value::as_u64).unwrap_or(0);
-    let pending_live_metered = val.get("pending_live_metered").and_then(Value::as_u64).unwrap_or(0);
+    let ts_secs = val.get("generated").and_then(Value::as_str).and_then(longhorizen_embed::parse_rfc3339_epoch).or(modified_secs);
+    let has_sugg = |x: &Value| x.get("suggestion").is_some_and(Value::is_object);
     let buckets_with_advice = val.get("buckets").and_then(Value::as_object).map_or(0, |bs| {
-        bs.values().filter(|b| {
-            b.get("suggestion").is_some_and(Value::is_object)
-                || b.get("scopes").and_then(Value::as_object).is_some_and(|sc| sc.values().any(|s| s.get("suggestion").is_some_and(Value::is_object)))
-        }).count()
+        bs.values().filter(|b| has_sugg(b) || b.get("scopes").and_then(Value::as_object).is_some_and(|sc| sc.values().any(has_sugg))).count()
     });
-    let entry = CachedCatalog { stamp, ts_secs, val: Arc::new(val), through, pending, pending_live, pending_live_metered, buckets_with_advice };
+    let entry = CachedCatalog {
+        stamp, ts_secs, through: val.get("through").and_then(Value::as_i64),
+        pending: u64_at(&val, "pending"), pending_live: u64_at(&val, "pending_live"),
+        pending_live_metered: u64_at(&val, "pending_live_metered"), buckets_with_advice, val: Arc::new(val),
+    };
     let fresh = is_fresh(&entry);
-    if let Ok(mut g) = cache.lock() {
-        if g.len() > 16 { g.clear(); }
-        g.insert(path, entry.clone());
-    }
+    if let Ok(mut g) = cache.lock() { if g.len() > 16 { g.clear(); } g.insert(path, entry.clone()); }
     Some((entry, fresh))
 }
 
 pub fn status_value(db: &Board) -> Value {
     let auto_pref = db.pref(PREF_AUTO).ok().flatten();
-    let auto = auto_pref.as_deref().is_some_and(is_truthy);
-    if !auto {
-        return json!({
-            "enabled": false, "auto": false, "auto_explicit": auto_pref.is_some(),
-            "algo_policy": horizon_algo::ALGO_POLICY, "through": Value::Null,
-            "buckets_with_advice": 0, "pending": 0,
-            "pending_live": 0, "pending_live_metered": 0,
-            "catalog_fresh": false, "telemetry_this_board": 0, "telemetry_episodes": 0, "active_alerts": 0,
-        });
-    }
+    if !auto_pref.as_deref().is_some_and(is_truthy) { return disabled_status(auto_pref.is_some()); }
     let dir = horizon_dir();
     status_value_cached(db, &dir, cached_catalog(&dir).as_ref(), None, None)
 }
 
 fn cached_active_alerts(db: &Board) -> usize {
     let cache = ALERTS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(g) = cache.lock() {
-        if let Some(&(at, cnt)) = g.get(&db.project) {
-            if at.elapsed() < ALERTS_CACHE_TTL { return cnt; }
-        }
-    }
+    if let Some(cnt) = cache.lock().ok().and_then(|g| g.get(&db.project).filter(|(at, _)| at.elapsed() < ALERTS_CACHE_TTL).map(|&(_, c)| c)) { return cnt; }
     let cnt = evaluate_board_controls(db).iter().filter(|d| d.signal != ControlSignal::Nominal).count();
-    if let Ok(mut g) = cache.lock() {
-        if g.len() > 64 { g.clear(); }
-        g.insert(db.project.clone(), (Instant::now(), cnt));
-    }
+    if let Ok(mut g) = cache.lock() { if g.len() > 64 { g.clear(); } g.insert(db.project.clone(), (Instant::now(), cnt)); }
     cnt
 }
 
@@ -218,17 +205,8 @@ fn status_value_cached(
     precomputed_counts: Option<(u64, u64)>, precomputed_controls: Option<&[ControlDirective]>,
 ) -> Value {
     let auto_pref = db.pref(PREF_AUTO).ok().flatten();
-    let auto = auto_pref.as_deref().is_some_and(is_truthy);
-    if !auto {
-        return json!({
-            "enabled": false, "auto": false, "auto_explicit": auto_pref.is_some(),
-            "algo_policy": horizon_algo::ALGO_POLICY, "through": Value::Null,
-            "buckets_with_advice": 0, "pending": 0,
-            "pending_live": 0, "pending_live_metered": 0,
-            "catalog_fresh": false, "telemetry_this_board": 0, "telemetry_episodes": 0, "active_alerts": 0,
-        });
-    }
-    let (catalog_fresh, pending) = catalog.map(|(c, f)| (*f, c.pending)).unwrap_or((false, 0));
+    if !auto_pref.as_deref().is_some_and(is_truthy) { return disabled_status(auto_pref.is_some()); }
+    let (catalog_fresh, pending) = catalog.map_or((false, 0), |(c, f)| (*f, c.pending));
     let (through, buckets_with_advice, pending_live, pending_live_metered) = match catalog {
         Some((c, true)) => (c.through, c.buckets_with_advice, c.pending_live, c.pending_live_metered),
         _ => (None, 0, 0, 0),
@@ -238,10 +216,7 @@ fn status_value_cached(
         let this = count_jsonl_lines(&this_path);
         (this, this.saturating_add(count_other_telemetry_lines(dir, &this_path)))
     });
-    let active_alerts = match precomputed_controls {
-        Some(list) => list.iter().filter(|d| d.signal != ControlSignal::Nominal).count(),
-        None => cached_active_alerts(db),
-    };
+    let active_alerts = precomputed_controls.map_or_else(|| cached_active_alerts(db), |list| list.iter().filter(|d| d.signal != ControlSignal::Nominal).count());
     json!({
         "enabled": true, "auto": true, "auto_explicit": auto_pref.is_some(), "grading": true,
         "algo_policy": horizon_algo::ALGO_POLICY, "through": through,
@@ -256,12 +231,15 @@ fn read_catalog_json(dir: &Path) -> Option<Arc<Value>> { cached_catalog(dir).map
 pub fn capture_outcome(
     db: &Board, id: u32, resolution: &str, verdict: Option<&str>, evidence: Option<&str>, pre_worktree: Option<&Path>,
 ) -> Result<Option<EmitSummary>> {
-    capture_outcome_inner(db, id, resolution, verdict, evidence, pre_worktree, true)
+    capture_outcome_inner(db, id, resolution, verdict, evidence, pre_worktree, true, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_outcome_inner(
     db: &Board, id: u32, resolution: &str, verdict: Option<&str>, evidence: Option<&str>,
     pre_worktree: Option<&Path>, refresh_cat: bool,
+    hub_db: Option<&mut longhorizen_embed::HubDb>,
+    history_cache: Option<&mut HashMap<(String, String), std::sync::Arc<Vec<history::Line>>>>,
 ) -> Result<Option<EmitSummary>> {
     let auto_pref = db.pref(PREF_AUTO).ok().flatten();
     if auto_pref.as_deref().is_some_and(|r| !is_truthy(r)) { return Ok(None); }
@@ -270,7 +248,7 @@ fn capture_outcome_inner(
     let task = read_task_row(db, id)?;
     let runs = db.runs_for(id).unwrap_or_default();
     let (active_seconds, task_runs) = task_run_stats(&runs, id);
-    let quota_delta_bps = compute_quota_delta_bps(&task_runs);
+    let quota_delta_bps = compute_quota_delta_bps_cached(&task_runs, history_cache);
     let turns_count = db.turns_count(id).ok().filter(|&n| n > 0);
     let worktree_path = pre_worktree.map(Path::to_path_buf).or_else(|| task.isolated.then(|| session::folder(&db.project, id)).filter(|w| w.is_dir()));
     // Grok's hooks name the session's updates.jsonl; its token totals are in usage.json beside it.
@@ -308,7 +286,7 @@ fn capture_outcome_inner(
         profile: None, source: None, db_path: None,
     };
     let dir = horizon_dir();
-    let summary = longhorizen_embed::emit_and_ingest_opts(input, &dir, refresh_cat)?;
+    let summary = longhorizen_embed::emit_and_ingest_with_db(input, &dir, refresh_cat, hub_db)?;
     if let Err(err) = record_settled_telemetry(db, &task, res_norm, verdict.map(normalize_verdict), Some(&summary), diff_stats, &runs, Some(quota_delta_bps), &dir) {
         eprintln!("LongHoriZen telemetry warning for #{id}: {err:#}");
     }
@@ -410,14 +388,30 @@ fn landed_at(record: &str) -> Option<(&str, &str)> {
 /// Asks GitHub how its checks went for finished tasks that changed something, and keeps each answer once.
 /// Asks nothing when no task is waiting for one.
 pub fn read_remote_checks(db: &Board) -> Result<Value> {
+    read_remote_checks_with(db, 0)
+}
+
+/// Same as [`read_remote_checks`], deferring tasks finished less than 60 seconds ago so `finish`
+/// does not block on synchronous `gh run list` calls for brand-new commits.
+pub(crate) fn read_remote_checks_for_finish(db: &Board) -> Result<Value> {
+    read_remote_checks_with(db, 60)
+}
+
+fn read_remote_checks_with(db: &Board, min_age_secs: u64) -> Result<Value> {
     let (mut recorded, mut waiting) = (0u32, 0u32);
     if !auto_enabled(db) { return Ok(json!({ "recorded": recorded, "waiting": waiting })); }
-    let since = i64::try_from(now_u64().saturating_sub(REMOTE_CHECKS_SECS)).unwrap_or(0);
+    let now = now_u64();
+    let since = i64::try_from(now.saturating_sub(REMOTE_CHECKS_SECS)).unwrap_or(0);
+    let until = if min_age_secs == 0 {
+        i64::MAX
+    } else {
+        i64::try_from(now.saturating_sub(min_age_secs)).unwrap_or(0)
+    };
     let rows: Vec<(u32, String)> = db.conn().prepare(
         "SELECT e.task, e.data FROM events e JOIN tasks t ON t.id=e.task JOIN facts d ON d.task=e.task AND d.key=?1 \
-         WHERE t.state='done' AND e.kind='finish' AND e.at>=?2 AND e.data LIKE '% into % at %' \
+         WHERE t.state='done' AND e.kind='finish' AND e.at>=?2 AND e.at<=?4 AND e.data LIKE '% into % at %' \
          AND NOT EXISTS(SELECT 1 FROM facts f WHERE f.task=e.task AND f.key=?3) ORDER BY e.id",
-    )?.query_map(rusqlite::params![FACT_DIFF, since, FACT_REMOTE_CHECKS], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    )?.query_map(rusqlite::params![FACT_DIFF, since, FACT_REMOTE_CHECKS, until], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
     let mut by_branch: BTreeMap<String, BTreeMap<u32, String>> = BTreeMap::new();
     for (id, record) in &rows {
         if let Some((onto, sha)) = landed_at(record) { by_branch.entry(onto.to_owned()).or_default().insert(*id, sha.to_owned()); }
@@ -429,10 +423,13 @@ pub fn read_remote_checks(db: &Board) -> Result<Value> {
         let client = crate::pr::Client::detect(&db.project, &remote, None, crate::pr::Tools::default())?.with_timeout(Duration::from_secs(10));
         let Some(runs) = client.push_runs(&onto)? else { continue };
         let commits = checked_commits(&runs);
-        let settled = read_telemetry_file_counted(&telemetry_path(&dir, &db.project)).0;
+        let mut settled_cache: Option<Vec<TelemetryEpisode>> = None;
         for (id, sha) in tasks {
             let Some(result) = result_at(&commits, &sha) else { waiting += 1; continue };
             if result != "unclear" {
+                let settled = settled_cache.get_or_insert_with(|| {
+                    read_telemetry_file_counted(&telemetry_path(&dir, &db.project)).0
+                });
                 let Some(ep) = settled.iter().rev().find(|e| e.event_kind == EV_SETTLED && e.task_id == id) else { continue };
                 let (ok, bad) = if result == "passed" { (1, 0) } else { (0, 1) };
                 append_telemetry_episode(&dir, &db.project, &TelemetryEpisode {
@@ -462,10 +459,17 @@ fn task_run_stats<'a>(runs: &'a [Run], id: u32) -> (Option<u64>, Vec<(&'a str, &
     (has_active.then_some(active_total), out)
 }
 
-fn compute_quota_delta_bps(runs: &[(&str, &str, u64, u64)]) -> Option<i32> {
+fn compute_quota_delta_bps_cached(
+    runs: &[(&str, &str, u64, u64)],
+    mut cache: Option<&mut HashMap<(String, String), std::sync::Arc<Vec<history::Line>>>>,
+) -> Option<i32> {
     let (mut total_pts, mut measured) = (0.0_f64, false);
     for &(provider, dir, started, ended) in runs {
-        let lines = history::read(provider, dir);
+        let lines_owned;
+        let lines: &[history::Line] = match cache.as_deref_mut() {
+            Some(map) => map.entry((provider.to_owned(), dir.to_owned())).or_insert_with(|| history::read(provider, dir)).as_slice(),
+            None => { lines_owned = history::read(provider, dir); lines_owned.as_slice() }
+        };
         let start = lines.iter().rev().find(|l| l.at <= started && started - l.at <= history::NEAR)
             .or_else(|| lines.iter().find(|l| l.at >= started && l.at - started <= 120));
         let end = lines.iter().find(|l| l.at >= ended && l.at - ended <= history::NEAR);
@@ -541,7 +545,7 @@ pub fn cli_horizon(db: &mut Board, args: &[String]) -> Result<i32> {
         "attach" => {
             let p = parse_args(rest, &["--prompt-file", "--raw-json"], &["--json"])?;
             ensure!(p.positional.len() == 1, "Use horizon attach ID --prompt-file PATH --raw-json JSON [--json]");
-            let id: u32 = p.positional[0].trim_start_matches('#').parse().context("Expected numeric task ID")?;
+            let id = parse_tid(&p.positional[0], "Expected numeric task ID")?;
             let _ = db.task(id)?;
             let prompt = read_prompt_flag(&p, "--prompt-file PATH required")?;
             let raw: Value = serde_json::from_str(req(&p, "--raw-json", "--raw-json JSON required")?).context("Invalid --raw-json")?;
@@ -569,7 +573,7 @@ pub fn cli_horizon(db: &mut Board, args: &[String]) -> Result<i32> {
         }
         "pending" => {
             let p = parse_args(rest, &[], &["--live", "--json"])?;
-            let items = read_pending(&dir, p.has("--live"))?;
+            let items = longhorizen_embed::list_pending(&dir, p.has("--live"))?;
             emit(p.has("--json"), &items, || if items.is_empty() { "No pending submissions awaiting review.".into() } else {
                 items.iter().map(|it| format!("seq {}  {}  {}  model={}  tokens={}", it["seq"], it["project"].as_str().unwrap_or(""), it["task"].as_str().unwrap_or(""),
                     it["served_model"].as_str().unwrap_or("unknown"), it["tokens_measured"].as_u64().map_or_else(|| "-".into(), |t| t.to_string()))).collect::<Vec<_>>().join("\n")
@@ -583,7 +587,7 @@ pub fn cli_horizon(db: &mut Board, args: &[String]) -> Result<i32> {
             ensure!(matches!(verdict.as_str(), "pass" | "fail" | "environment"), "Invalid verdict {verdict:?}. Use pass, fail, or environment");
             let ev = req(&p, "--evidence", "horizon review SEQ pass|fail|environment --evidence TEXT")?.trim();
             ensure!(!ev.is_empty() && ev.chars().count() <= MAX_EVIDENCE_CHARS, "--evidence must be 1..={MAX_EVIDENCE_CHARS} characters");
-            let new_seq = write_review_event(&dir, seq, &verdict, ev)?;
+            let new_seq = longhorizen_embed::record_review(&dir, seq, &verdict, ev)?;
             emit(p.has("--json"), &json!({ "seq": new_seq, "ref": seq, "verdict": verdict }), || format!("Recorded review seq {new_seq} for submission {seq} ({verdict})"))?;
         }
         "suggest" => {
@@ -600,7 +604,7 @@ pub fn cli_horizon(db: &mut Board, args: &[String]) -> Result<i32> {
         "advise" => {
             let p = parse_args(rest, &["--prompt-file", "--task", "--selection-json"], &["--json"])?;
             let (prompt, has_parent, deps) = if let Some(tid) = p.opt("--task") {
-                let t = db.task(tid.trim_start_matches('#').parse().context("Invalid --task ID")?)?;
+                let t = db.task(parse_tid(tid, "Invalid --task ID")?)?;
                 (t.prompt, t.parent.is_some(), u16::try_from(t.needs.len()).unwrap_or(u16::MAX))
             } else { (read_prompt_flag(&p, "horizon advise (--prompt-file PATH | --task ID) [--selection-json JSON] [--json]")?, false, 0) };
             let d = advise_prompt(&prompt, parse_selection_opt(p.opt("--selection-json"))?, has_parent, deps, &dir)?;
@@ -649,7 +653,7 @@ pub fn cli_horizon(db: &mut Board, args: &[String]) -> Result<i32> {
             const USAGE: &str = "Use horizon grade ID pass|miss [--evidence TEXT] [--json]";
             let p = parse_args(rest, &["--evidence"], &["--json"])?;
             ensure!(p.positional.len() == 2, USAGE);
-            let id: u32 = p.positional[0].trim_start_matches('#').parse().context("Expected numeric task ID")?;
+            let id = parse_tid(&p.positional[0], "Expected numeric task ID")?;
             let word = p.positional[1].trim().to_ascii_lowercase();
             let verdict = match word.as_str() { "pass" => "pass", "miss" | "fail" => "fail", _ => bail!(USAGE) };
             grade_task(db, id, verdict, p.opt("--evidence"))?;
@@ -666,6 +670,14 @@ pub fn cli_horizon(db: &mut Board, args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+fn bucket_row(key: &str, b: &Value) -> Value {
+    json!({
+        "bucket": key, "starts": u64_at(b, "starts"), "passes": u64_at(b, "passes"),
+        "measured": u64_at(b, "measured"), "comparisons": u64_at(b, "comparisons"),
+        "suggestion": b.get("suggestion").cloned().unwrap_or(Value::Null),
+    })
+}
+
 fn brief_from_catalog(cat: Option<&Value>, family_filter: Option<&str>) -> Value {
     let mut rows = Vec::new();
     if let Some(buckets) = cat.and_then(|c| c.get("buckets")).and_then(Value::as_object) {
@@ -673,14 +685,7 @@ fn brief_from_catalog(cat: Option<&Value>, family_filter: Option<&str>) -> Value
         keys.sort();
         for key in keys {
             if family_filter.is_some_and(|f| !key.split('/').next().unwrap_or("").eq_ignore_ascii_case(f)) { continue; }
-            let b = &buckets[key];
-            rows.push(json!({
-                "bucket": key, "starts": b.get("starts").and_then(Value::as_u64).unwrap_or(0),
-                "passes": b.get("passes").and_then(Value::as_u64).unwrap_or(0),
-                "measured": b.get("measured").and_then(Value::as_u64).unwrap_or(0),
-                "comparisons": b.get("comparisons").and_then(Value::as_u64).unwrap_or(0),
-                "suggestion": b.get("suggestion").cloned().unwrap_or(Value::Null),
-            }));
+            rows.push(bucket_row(key, &buckets[key]));
         }
     }
     json!({ "through": cat.and_then(|c| c.get("through")).cloned().unwrap_or(Value::Null), "buckets": rows })
@@ -696,18 +701,10 @@ fn read_suggest(dir: &Path, family: &str, complexity: u8, difficulty: u8) -> Val
     let suggestion = b.get("suggestion").cloned().unwrap_or(Value::Null);
     let reason = if suggestion.is_object() { Value::Null } else { b.get("reason").cloned().unwrap_or_else(|| json!("sparse evidence")) };
     json!({
-        "bucket": key, "through": through, "starts": b.get("starts").and_then(Value::as_u64).unwrap_or(0),
-        "passes": b.get("passes").and_then(Value::as_u64).unwrap_or(0), "measured": b.get("measured").and_then(Value::as_u64).unwrap_or(0),
+        "bucket": key, "through": through, "starts": u64_at(b, "starts"),
+        "passes": u64_at(b, "passes"), "measured": u64_at(b, "measured"),
         "suggestion": suggestion, "reason": reason,
     })
-}
-
-fn read_pending(dir: &Path, live_only: bool) -> Result<Vec<Value>> {
-    longhorizen_embed::list_pending(dir, live_only)
-}
-
-fn write_review_event(dir: &Path, ref_seq: i64, verdict: &str, evidence: &str) -> Result<i64> {
-    longhorizen_embed::record_review(dir, ref_seq, verdict, evidence)
 }
 
 fn parse_selection_opt(raw: Option<&str>) -> Result<Option<SelectionOverride>> {
@@ -765,15 +762,27 @@ fn count_other_telemetry_lines(dir: &Path, skip: &Path) -> u64 { telemetry_jsonl
 /// away stands in for it, being a full copy.
 fn fold_grades(episodes: Vec<TelemetryEpisode>) -> Vec<TelemetryEpisode> {
     let mut out: Vec<TelemetryEpisode> = Vec::with_capacity(episodes.len());
+    let mut settled_idx: HashMap<(String, u32), usize> = HashMap::new();
     for mut ep in episodes {
         // Records from before 0.32.3 call work interrupted when Finish itself had stopped the session.
         if ep.event_kind == EV_SETTLED && matches!(ep.resolution.as_str(), "finished" | "merged") { ep.interrupted = false; }
         let checked = ep.event_kind == EV_CHECKED;
-        if !checked && ep.event_kind != EV_GRADED { out.push(ep); continue; }
-        match out.iter_mut().rev().find(|e| e.event_kind == EV_SETTLED && e.task_id == ep.task_id && e.project_hash == ep.project_hash) {
+        if !checked && ep.event_kind != EV_GRADED {
+            if ep.event_kind == EV_SETTLED {
+                settled_idx.insert((ep.project_hash.clone(), ep.task_id), out.len());
+            }
+            out.push(ep);
+            continue;
+        }
+        let key = (ep.project_hash.clone(), ep.task_id);
+        match settled_idx.get(&key).copied().and_then(|idx| out.get_mut(idx)) {
             Some(settled) if checked => { settled.checks_passed = ep.checks_passed; settled.checks_failed = ep.checks_failed; }
             Some(settled) => { settled.verdict = ep.verdict; settled.interrupted = false; }
-            None => { ep.event_kind = EV_SETTLED.into(); out.push(ep); }
+            None => {
+                ep.event_kind = EV_SETTLED.into();
+                settled_idx.insert(key, out.len());
+                out.push(ep);
+            }
         }
     }
     out
@@ -917,11 +926,8 @@ fn merge_catalog_candidate(list: &mut Vec<CandidateEvidence>, cat: CandidateEvid
     };
     if let Some(existing) = list.iter_mut().find(|e| same_key(e, &cat)) {
         if cat.starts > existing.starts && (cat.tokens_per_accept.is_some() || existing.tokens_per_accept.is_none()) {
-            existing.starts = cat.starts;
-            existing.passed = cat.passed;
-            existing.first_call_tokens = cat.first_call_tokens;
-            existing.mean_followup_tokens = cat.mean_followup_tokens;
-            existing.tokens_per_accept = cat.tokens_per_accept;
+            (existing.starts, existing.passed, existing.first_call_tokens, existing.mean_followup_tokens, existing.tokens_per_accept) =
+                (cat.starts, cat.passed, cat.first_call_tokens, cat.mean_followup_tokens, cat.tokens_per_accept);
             existing.retry_rate_bps = existing.retry_rate_bps.max(cat.retry_rate_bps);
             if cat.hold.is_some() { existing.hold = cat.hold; }
         } else if existing.tokens_per_accept.is_none() && cat.tokens_per_accept.is_some() {
@@ -1110,19 +1116,25 @@ fn build_episode(
     }
 }
 
-fn observe_lifecycle_event(db: &Board, id: u32, event_kind: &str) -> Result<()> {
-    let (task, dir) = (read_task_row(db, id)?, horizon_dir());
+fn task_horizon_context(
+    db: &Board, task: &TaskRow, dir: &Path, all_runs: &[Run], compute_pred: bool,
+) -> Result<(BucketSpec, PromptShape, HorizonProfile, Option<RouteDecision>, TrajectoryStats)> {
     let has_parent = task.parent.is_some();
-    let bucket = classify_bucket_for_prompt(&task.prompt, None, has_parent, &dir)?;
+    let bucket = classify_bucket_for_prompt(&task.prompt, None, has_parent, dir)?;
     let shape = horizon_algo::classify_prompt_shape(&task.prompt, has_parent, task.depends_on_count);
     let profile = horizon_algo::classify_horizon(&bucket, &shape);
-    let pred = if matches!(event_kind, "task_queued" | "task_started") {
-        read_or_compute_prediction(db, id, &task.prompt, has_parent, task.depends_on_count, &dir)
+    let pred = if compute_pred {
+        read_or_compute_prediction(db, task.id, &task.prompt, has_parent, task.depends_on_count, dir)
     } else {
-        db.fact(id, FACT_PREDICTION).ok().flatten().and_then(|r| serde_json::from_str::<RouteDecision>(&r).ok())
+        db.fact(task.id, FACT_PREDICTION).ok().flatten().and_then(|r| serde_json::from_str::<RouteDecision>(&r).ok())
     };
-    let runs = db.runs_for(id).unwrap_or_default();
-    let traj = read_trajectory_stats(db, &task, &runs);
+    let traj = read_trajectory_stats(db, task, all_runs);
+    Ok((bucket, shape, profile, pred, traj))
+}
+
+fn observe_lifecycle_event(db: &Board, id: u32, event_kind: &str) -> Result<()> {
+    let (task, dir, runs) = (read_task_row(db, id)?, horizon_dir(), db.runs_for(id).unwrap_or_default());
+    let (bucket, shape, profile, pred, traj) = task_horizon_context(db, &task, &dir, &runs, matches!(event_kind, "task_queued" | "task_started"))?;
     let ep = build_episode(&db.project, event_kind, &task, bucket, &shape, &profile, &traj, pred.as_ref(), SettledExtras {
         served_model: None, tokens_total: None, tokens_fresh: None, quota_delta_bps: None,
         diff_stats: None, resolution: &task.state, verdict: None, matched_recommendation: None,
@@ -1135,13 +1147,8 @@ fn record_settled_telemetry(
     db: &Board, task: &TaskRow, resolution: &str, verdict: Option<&str>, summary: Option<&EmitSummary>,
     diff_stats: Option<(u32, u64, u64)>, all_runs: &[Run], precomputed_quota: Option<Option<i32>>, dir: &Path,
 ) -> Result<()> {
-    let has_parent = task.parent.is_some();
-    let bucket = classify_bucket_for_prompt(&task.prompt, None, has_parent, dir)?;
-    let shape = horizon_algo::classify_prompt_shape(&task.prompt, has_parent, task.depends_on_count);
-    let profile = horizon_algo::classify_horizon(&bucket, &shape);
-    let pred = db.fact(task.id, FACT_PREDICTION).ok().flatten().and_then(|r| serde_json::from_str::<RouteDecision>(&r).ok());
-    let traj = read_trajectory_stats(db, task, all_runs);
-    let quota_delta_bps = precomputed_quota.unwrap_or_else(|| compute_quota_delta_bps(&task_run_stats(all_runs, task.id).1));
+    let (bucket, shape, profile, pred, traj) = task_horizon_context(db, task, dir, all_runs, false)?;
+    let quota_delta_bps = precomputed_quota.unwrap_or_else(|| compute_quota_delta_bps_cached(&task_run_stats(all_runs, task.id).1, None));
     let served_model = summary.and_then(|s| s.served_model.clone()).or_else(|| db.fact(task.id, "served_model").ok().flatten().and_then(|s| opt_non_empty(&s)));
     let (req_model, actual_effort) = (opt_non_empty(&task.model), opt_non_empty(&task.effort));
     let actual_model = served_model.as_deref().or(req_model.as_deref());
@@ -1223,17 +1230,20 @@ fn backfill_settled_tasks(db: &Board, dir: &Path) -> Result<Value> {
     let (mut captured, mut skipped, mut errors) = (0u64, 0u64, 0u64);
     let (was_auto, all_runs) = (auto_enabled(db), db.runs().unwrap_or_default());
     let mut captured_outcomes = false;
+    let mut history_cache: HashMap<(String, String), std::sync::Arc<Vec<history::Line>>> = HashMap::new();
+    let mut hub_db = longhorizen_embed::HubDb::open(&dir.join("research.sqlite3")).ok();
     for (id, state) in rows {
         if already.contains(&id) { skipped = skipped.saturating_add(1); continue; }
         let res = settled_as(db, id, &state);
         if was_auto || task_meta(db, id).is_some() {
-            match capture_outcome_inner(db, id, res, None, None, None, false) {
+            match capture_outcome_inner(db, id, res, None, None, None, false, hub_db.as_mut(), Some(&mut history_cache)) {
                 Ok(Some(_)) => { captured += 1; captured_outcomes = true; }
                 Ok(None) => skipped += 1,
                 Err(_) => errors += 1,
             }
         } else {
-            match read_task_row(db, id).and_then(|t| record_settled_telemetry(db, &t, res, None, None, None, &all_runs, None, dir)) { Ok(()) => captured += 1, Err(_) => errors += 1 }
+            let quota = compute_quota_delta_bps_cached(&task_run_stats(&all_runs, id).1, Some(&mut history_cache));
+            match read_task_row(db, id).and_then(|t| record_settled_telemetry(db, &t, res, None, None, None, &all_runs, Some(quota), dir)) { Ok(()) => captured += 1, Err(_) => errors += 1 }
         }
     }
     if captured_outcomes {

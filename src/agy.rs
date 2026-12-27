@@ -95,27 +95,14 @@ pub fn begun_cached(
         if !meta.is_file() { continue; }
         let stamp = (meta.modified().ok(), meta.len());
         if skip.get(&id) == Some(&stamp) { continue; }
-        if stamp.0.and_then(seconds).is_some_and(|at| at < from) {
-            if skip.len() < MAX_SKIP_CACHE { skip.insert(id, stamp); }
-            continue;
-        }
+        let mut miss = |id, st| if skip.len() < MAX_SKIP_CACHE { skip.insert(id, st); };
+        if stamp.0.and_then(seconds).is_some_and(|at| at < from) { miss(id, stamp); continue; }
         let Some(step) = first_line(&path).and_then(|l| serde_json::from_slice::<Value>(&l).ok()) else { continue };
-        if step.get("type").and_then(Value::as_str) != Some("USER_INPUT") {
-            if skip.len() < MAX_SKIP_CACHE { skip.insert(id, stamp); }
-            continue;
-        }
+        if step.get("type").and_then(Value::as_str) != Some("USER_INPUT") { miss(id, stamp); continue; }
         let raw = text(step.get("content"));
-        if !same_prompt(&flat(&unwrap_user_request(&raw)), &wanted) && flat(&raw) != wanted {
-            if skip.len() < MAX_SKIP_CACHE { skip.insert(id, stamp); }
-            continue;
-        }
-        let at = step.get("created_at").and_then(Value::as_str).and_then(parse_iso8601_secs)
-            .or_else(|| meta.created().ok().and_then(seconds));
-        if at.is_some_and(|at| (from..=to).contains(&at)) {
-            found.push(id);
-        } else if skip.len() < MAX_SKIP_CACHE {
-            skip.insert(id, stamp);
-        }
+        if !same_prompt(&flat(&unwrap_user_request(&raw)), &wanted) && flat(&raw) != wanted { miss(id, stamp); continue; }
+        let at = step.get("created_at").and_then(Value::as_str).and_then(parse_iso8601_secs).or_else(|| meta.created().ok().and_then(seconds));
+        if at.is_some_and(|at| (from..=to).contains(&at)) { found.push(id); } else { miss(id, stamp); }
     }
     found.sort();
     found

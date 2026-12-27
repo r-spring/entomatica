@@ -89,9 +89,10 @@
     for (const g of groups) {
       let any = false;
       for (const id of g.ids) {
-        const { row, eye, name, e } = rows.get(id), hit = !q || e.title.toLowerCase().includes(q) || e.group.toLowerCase().includes(q), keep = model.kept(id), on = model.shown(id), here = !!canvas && seen(id).length > 0;
+        const entry = rows.get(id), { row, eye, name, e } = entry, hit = !q || e.title.toLowerCase().includes(q) || e.group.toLowerCase().includes(q), keep = model.kept(id), on = model.shown(id), here = !!canvas && seen(id).length > 0;
         row.hidden = !hit; any ||= hit;
-        eye.replaceChildren(icon(keep ? "lock" : on ? "eye" : "off"));
+        const nextIcon = keep ? "lock" : on ? "eye" : "off";
+        if (entry.lastIcon !== nextIcon) { entry.lastIcon = nextIcon; eye.replaceChildren(icon(nextIcon)); }
         eye.title = keep ? `Always shown. ${keep}` : on ? `Hide ${e.title}` : `Show ${e.title}`; eye.setAttribute("aria-label", eye.title); eye.disabled = !!keep; eye.setAttribute("aria-pressed", String(on));
         row.classList.toggle("te-hid", !on); row.classList.toggle("te-away", on && !here); row.classList.toggle("te-on", chosen?.id === id); row.classList.toggle("te-changed", model.touched(id));
         name.title = !on ? "Hidden by this theme or by Settings" : here ? "Show it on the board" : "Not on the board as it is drawn now";
@@ -112,7 +113,7 @@
       if (group === "Open card" || group === "New task form") { show.view = group === "Open card" ? "card" : "form"; drawNow(); }
       else {
         // Its own layout, else the first that has it. One that no layout shows now leaves the board as it was.
-        const was = [show.layout, show.view], here = (l) => { [show.layout, show.view] = [l, "board"]; canvas.draw(model.preview(l), { view: "board" }); return seen(id).length > 0; };
+        const was = [show.layout, show.view], here = (l) => { [show.layout, show.view] = [l, "board"]; canvas.draw(model.preview(l), { view: "board" }); invalidateSeen(); return seen(id).length > 0; };
         if (![...new Set([layout, show.layout, "control", "lanes", ...[...layoutPick.options].map((o) => o.value)])].filter(Boolean).some(here)) [show.layout, show.view] = was;
         drawNow();
       }
@@ -125,11 +126,22 @@
   // ---- The board, in the middle ---------------------------------------------------------------------
   const frame = h("iframe", { cls: "te-frame", title: "The board with sample tasks" }), over = h("div", { cls: "te-over" }), marks = h("div", { cls: "te-marks" });
   const sizer = h("div", { cls: "te-sizer" }, frame, over, marks), stage = h("div", { cls: "te-stage", tabIndex: 0, "aria-label": "The board. Click a part to change it." }, sizer);
-  let scale = 1;
+  let scale = 1, seenRev = 0, seenCacheKey = "";
+  const seenCache = new Map();
+  const invalidateSeen = () => { seenRev++; seenCache.clear(); };
   const visible = (n) => { const r = n.getBoundingClientRect(); return r.width > 0 && r.height > 0 && frame.contentWindow.getComputedStyle(n).visibility !== "hidden"; };
   const all = (sel, home = frameDoc) => [...home.querySelectorAll(sel)];
-  const seen = (id) => (frameDoc ? all(Design.get(id).sel).filter(visible) : []);
+  function seen(id) {
+    if (!frameDoc) return [];
+    const key = `${seenRev}|${show.layout}|${show.view}|${show.width}`;
+    if (key !== seenCacheKey) { seenCacheKey = key; seenCache.clear(); }
+    if (seenCache.has(id)) return seenCache.get(id);
+    const list = all(Design.get(id).sel).filter(visible);
+    seenCache.set(id, list);
+    return list;
+  }
   function fit() {
+    invalidateSeen();
     const room = stage.clientWidth - 24;
     if (show.fill) show.width = Math.max(240, room);
     scale = show.zoom ? show.zoom / 100 : Math.min(1, room / show.width);
@@ -163,6 +175,7 @@
   function drawNow() {
     cancelAnimationFrame(drawing); drawing = 0;
     if (!canvas) return;
+    invalidateSeen();
     try { canvas.draw(model.preview(show.layout), { view: show.view }); } catch (e) { say("The board could not be drawn with this. Undo brings the last one back. " + e.message, true); }
     // A form or a card takes the caret as it opens, which here would take the keys away from the editor.
     if (!show.trying && document.activeElement === frame) stage.focus({ preventScroll: true });
@@ -484,11 +497,11 @@
   // A color of the board as the board has it now, read from a node of its own that is never seen.
   let probe = null;
   function resolved(css) {
-    if (!probe?.isConnected) { probe = frameDoc.createElement("i"); probe.hidden = true; ((chosen?.node?.isConnected && !chosen.node.matches("svg, input, select, textarea, table, tr") && chosen.node) || frameDoc.querySelector(".vs") || frameDoc.body).append(probe); }
+    const host = frameDoc?.querySelector(".vs") || frameDoc?.body;
+    if (!host) return null;
+    if (!probe?.isConnected || probe.ownerDocument !== frameDoc) { probe = frameDoc.createElement("i"); probe.hidden = true; host.append(probe); }
     probe.style.color = css;
-    const c = rgba(frame.contentWindow.getComputedStyle(probe).color);
-    probe.remove(); probe = null;
-    return c;
+    return rgba(frame.contentWindow.getComputedStyle(probe).color);
   }
   const SHADOWS = [["none", "None"], ["soft", "Soft"], ["raised", "Raised"], ["deep", "Deep"], ["glow", "Glow"], ["inner", "Inner"], ["own", "Your own"]];
   const PRESET = { soft: { x: 0, y: 1, blur: 4, spread: 0, color: "#00000040" }, raised: { x: 0, y: 4, blur: 12, spread: 0, color: "#00000059" }, deep: { x: 0, y: 12, blur: 32, spread: 0, color: "#00000080" }, glow: { x: 0, y: 0, blur: 14, spread: 1, color: "@accent/60" }, inner: { x: 0, y: 1, blur: 4, spread: 0, color: "#00000059", inset: true } };
@@ -606,7 +619,7 @@
     else model.start(look.palette || "editor");
     drawNow();
     frameDoc.addEventListener("scroll", later, true);
-    new frame.contentWindow.MutationObserver(later).observe(frameDoc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "hidden", "open"] });
+    new frame.contentWindow.MutationObserver(() => { invalidateSeen(); later(); }).observe(frameDoc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "hidden", "open"] });
     new MutationObserver(() => { dress(); draw(); }).observe(document.documentElement, { attributes: true, attributeFilter: ["style"] });
     new MutationObserver(() => { dress(); draw(); }).observe(document.body, { attributes: true, attributeFilter: ["class"] });
     new ResizeObserver(fit).observe(stage);

@@ -1,22 +1,4 @@
 /* Control Desk theme (looks/control.css): agent control desk using semantic VS Code tokens. */
-.vs {
-  .cmp-recipes > summary { cursor: pointer; width: fit-content; font-size: 12px; font-weight: 600; }
-  .cmp-recipe-list { margin-block: 5px; }
-  .cmp-recipe-list, .cd-recipes { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
-  .cd-recipes-label { font-size: 11px; font-weight: 600; color: var(--muted); margin-right: 2px; }
-  .cd-recipe { display: inline-flex; align-items: center; gap: 5px; min-height: 24px; padding: 2px 7px; border: 1px solid var(--hair2); border-radius: 999px;
-    background: var(--card); color: var(--fg); font: inherit; font-size: 11.5px; cursor: pointer; transition: border-color 140ms ease, background-color 140ms ease;
-    &:hover { border-color: var(--p, var(--hair2)); background: color-mix(in srgb, var(--p, var(--fg)) 10%, var(--card)); }
-    &[data-perm="plan"] { border-style: dashed; } &[data-perm="bypass"] { border-color: color-mix(in srgb, var(--bypass) 60%, var(--hair2)); } }
-  .cd-recipe-name { white-space: nowrap; font-weight: 600; color: var(--strong); } .cd-recipe-meta { font-size: 11px; color: var(--muted); }
-  .cd-recipe-del { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; min-height: 16px; padding: 0; border: 0; border-radius: 50%;
-    background: none; color: var(--muted); cursor: pointer; &:hover { background: var(--sec); color: var(--err); } .ic { width: 11px; height: 11px; } }
-  .cmp-recipe-save { display: inline-flex; align-items: center; gap: 4px; input { width: 128px; height: 24px; min-height: 24px; padding: 0 6px; font-size: 12px; } }
-  .cd-effort { display: inline-flex; align-items: flex-end; gap: 1.5px; height: 12px; padding: 0 1px; flex: none;
-    > i { display: block; width: 2.5px; border-radius: 1px; background: var(--track);
-      &:nth-child(1) { height: 4px; } &:nth-child(2) { height: 6px; } &:nth-child(3) { height: 8px; } &:nth-child(4) { height: 10px; } &:nth-child(5) { height: 12px; }
-      &.on { background: var(--p, var(--accent)); } } }
-}
 .vs[data-look="control"] {
   .cd-main { gap: 12px; font-variant-numeric: tabular-nums; }
   .cd-top { display: flex; flex-direction: column; gap: 8px; }
@@ -104,15 +86,4 @@
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="control"] {
   :is(.cd-dock, .cd-card, .cd-pod, .cd-recipe, .cd-decisions, .cd-dec-row) { background: transparent; border-color: var(--vscode-contrastBorder); }
   :is(.cd-card, .cd-pod)[data-perm="bypass"]::after { background: var(--vscode-contrastActiveBorder, currentColor); }
-}
-
-@media (max-width: 650px) {
-  .vs .cd-recipes .cd-recipe-meta { display: none; }
-  .vs .cd-recipe { max-width: 100%; box-sizing: border-box; }
-  .vs .cd-recipe-name { overflow: hidden; text-overflow: ellipsis; }
-  .vs .cmp-recipe-list .cd-recipe > button:first-child { min-width: 0; }
-  .vs .cmp-recipe-list .cd-recipe-meta { min-width: 0; overflow-wrap: anywhere; }
-  .vs .cmp-recipe-list .cd-recipe-name { flex: none; max-width: 40%; }
-  .vs .cmp-h .agent-key { order: 1; margin-left: 0; }
-  .vs .cmp-h > .b-ico { margin-left: auto; }
 }

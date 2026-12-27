@@ -7,7 +7,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { parseVersion, atLeast, isFile, readJson, writeJsonAtomic, writeJsonAtomicAsync } = require('./host-util');
+const { parseVersion, atLeast, isFileAsync, parseJson, readJson, tmpFile, writeJsonAtomic, writeJsonAtomicAsync } = require('./host-util');
 
 const WINDOWS = process.platform === 'win32';
 const EXE = WINDOWS ? '.exe' : '';
@@ -24,10 +24,10 @@ function keepCopy(name, from, home, version) {
   const file = path.join(home, name + EXE);
   const note = path.join(home, name + '.json');
   const source = fs.statSync(from);
-  const kept = isFile(file) ? readJson(note) : null;
+  const kept = fs.existsSync(file) ? readJson(note) : null;
   if (kept && ((kept.size === source.size && kept.time === source.mtimeMs) || (parseVersion(kept.version) && !atLeast(version, kept.version)))) return file;
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-  const fresh = path.join(home, `${name}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+  const fresh = tmpFile(path.join(home, name), 4);
   try {
     fs.copyFileSync(from, fresh);
     if (!WINDOWS) fs.chmodSync(fresh, 0o755);
@@ -52,11 +52,10 @@ async function keepCopyAsync(name, from, home, version) {
   const file = path.join(home, name + EXE);
   const note = path.join(home, name + '.json');
   const source = await fs.promises.stat(from);
-  const hasFile = await fs.promises.stat(file).then((s) => s.isFile(), () => false);
-  const kept = hasFile ? await fs.promises.readFile(note, 'utf8').then((t) => { try { return JSON.parse(t); } catch { return null; } }, () => null) : null;
+  const kept = (await isFileAsync(file)) ? parseJson(await fs.promises.readFile(note, 'utf8').catch(() => null), null) : null;
   if (kept && ((kept.size === source.size && kept.time === source.mtimeMs) || (parseVersion(kept.version) && !atLeast(version, kept.version)))) return file;
   await fs.promises.mkdir(home, { recursive: true, mode: 0o700 });
-  const fresh = path.join(home, `${name}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+  const fresh = tmpFile(path.join(home, name), 4);
   try {
     await fs.promises.copyFile(from, fresh);
     if (!WINDOWS) await fs.promises.chmod(fresh, 0o755);
@@ -80,12 +79,6 @@ const keepRelay = (from, home, version) => keepCopy('entomatica-codex', from, ho
 const keepRelayAsync = (from, home, version) => keepCopyAsync('entomatica-codex', from, home, version);
 
 // Keep both Claude panel binaries from `cli`'s folder (`entomatica` first so a new wrapper never meets an older one).
-function keepWrapper(cli, home, version) {
-  const [from, to] = [path.dirname(cli), path.dirname(wrapperIn(home))];
-  keepCopy('entomatica', cli, to, version);
-  return keepCopy('entomatica-claude', path.join(from, 'entomatica-claude' + EXE), to, version);
-}
-
 async function keepWrapperAsync(cli, home, version) {
   const [from, to] = [path.dirname(cli), path.dirname(wrapperIn(home))];
   await keepCopyAsync('entomatica', cli, to, version);
@@ -93,19 +86,13 @@ async function keepWrapperAsync(cli, home, version) {
 }
 
 // Keep Grok relay binary (+ sibling entomatica if present) under ENTOMATICA_HOME/bin.
-function keepGrokRelay(from, home, version, cli) {
-  const to = path.dirname(grokRelayIn(home));
-  if (cli && isFile(cli)) keepCopy('entomatica', cli, to, version);
-  return keepCopy('entomatica-grok', from, to, version);
-}
-
 async function keepGrokRelayAsync(from, home, version, cli) {
   const to = path.dirname(grokRelayIn(home));
-  if (cli && await fs.promises.stat(cli).then((s) => s.isFile(), () => false)) await keepCopyAsync('entomatica', cli, to, version);
+  if (cli && await isFileAsync(cli)) await keepCopyAsync('entomatica', cli, to, version);
   return keepCopyAsync('entomatica-grok', from, to, version);
 }
 
 module.exports = {
-  keepRelay, keepRelayAsync, keepWrapper, keepWrapperAsync, keepGrokRelay, keepGrokRelayAsync,
+  keepRelay, keepRelayAsync, keepWrapperAsync, keepGrokRelayAsync,
   relayIn, wrapperIn, grokRelayIn,
 };

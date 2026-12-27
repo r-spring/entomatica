@@ -2,10 +2,12 @@
 function openThemes() {
   const layouts = partChoices(PARTS.get("layout.board"));
   const palettes = BoardTheme.choices(state.look);
-  const dialog = el("dialog", { cls: "vs theme-menu", ariaLabel: "Themes" });
   const picks = { layout: currentLook(), palette: eaPalette.dataset.palette };
   const original = { ...picks };
-  const dismiss = (apply = false) => {
+  let closed = false;
+  const finish = (apply = false) => {
+    if (closed) return;
+    closed = true;
     const patch = {};
     if (apply && picks.layout !== original.layout) {
       if (inTab && tabLook()) patch.parts = { ...state.look?.parts, "layout.tab": picks.layout };
@@ -14,18 +16,18 @@ function openThemes() {
     if (apply && picks.palette !== original.palette) patch.palette = picks.palette;
     const restore = !!boardPreview;
     boardPreview = null;
-    dialog.close();
+    if (dialog.open) dialog.close();
     dialog.remove();
     if (Object.keys(patch).length) saveLook(patch);
     else if (restore) render();
     eaPalette.focus();
   };
-  dialog.oncancel = (e) => { e.preventDefault(); dismiss(); };
-  dialog.onclick = (e) => {
-    const r = dialog.getBoundingClientRect();
-    if (e.target === dialog && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) dismiss();
-  };
-  const cancel = button("Cancel", () => dismiss(), "Keep the current theme", "b-ghost");
+  const body = el("div", { cls: "theme-menu-body" });
+  const box = dialogBox("theme-menu", "Themes", [body], { live: true, onClose: () => finish(false) });
+  const dialog = box.dlg;
+  box.closeBtn.onclick = () => finish(false);
+  dialog.oncancel = (e) => { e.preventDefault(); finish(false); };
+  const cancel = button("Cancel", () => finish(false), "Keep the current theme", "b-ghost");
   const row = (...children) => el("div", { cls: "row" }, children);
   const fill = () => el("span", { cls: "sp" });
   function preview() {
@@ -46,16 +48,17 @@ function openThemes() {
       };
       return row(move(-1, "Previous"), name, move(1, "Next"));
     };
+    box.header.hidden = true;
     dialog.classList.add("preview-dock");
-    dialog.replaceChildren(row(el("strong", { text: "Preview" }), fill(), cancel,
-      button("Apply", () => dismiss(true), "Save this interface and palette", "b-pri")),
+    body.replaceChildren(row(el("strong", { text: "Preview" }), fill(), cancel,
+      button("Apply", () => finish(true), "Save this interface and palette", "b-pri")),
       cycle("layout", "interface", layouts), cycle("palette", "palette", palettes));
     paint();
     cancel.focus();
   }
   function grid(key, items) {
     return el("div", { cls: "theme-grid" }, items.map(([id, name]) => {
-      const b = button(name, () => { picks[key] = id; dismiss(true); }, name, "b-sec");
+      const b = button(name, () => { picks[key] = id; finish(true); }, name, "b-sec");
       b.dataset[key] = id;
       b.setAttribute("aria-pressed", String(id === picks[key]));
       if (key === "palette") {
@@ -71,12 +74,13 @@ function openThemes() {
       return b;
     }));
   }
-  dialog.append(row(el("h3", { text: "Themes" }), fill(), cancel, button("Preview", preview, "Try combinations on this board", "b-pri")),
-    el("h4", { text: "Interface" }), grid("layout", layouts),
+  box.header.append(cancel, button("Preview", preview, "Try combinations on this board", "b-pri"));
+  box.header.insertBefore(cancel, box.closeBtn);
+  box.header.insertBefore(box.header.lastElementChild, box.closeBtn);
+  body.append(el("h4", { text: "Interface" }), grid("layout", layouts),
     el("h4", { text: isHighContrast() ? "Palette · High contrast keeps editor colours" : "Palette" }), grid("palette", palettes),
-    row(button("Theme editor…", () => { dismiss(); send("themeEditor"); }, "Drag, resize, restyle and hide the parts of the board, on a sample of it in a tab of its own", "b-sec"),
-      button("Edit theme…", () => { dismiss(); BoardTheme.openEditor(); }, "Change this theme’s colors, fonts and sizes from a list", "b-sec")));
-  document.body.append(dialog);
-  dialog.showModal();
+    row(button("Theme editor…", () => { finish(false); send("themeEditor"); }, "Drag, resize, restyle and hide the parts of the board, on a sample of it in a tab of its own", "b-sec"),
+      button("Edit theme…", () => { finish(false); BoardTheme.openEditor(); }, "Change this theme’s colors, fonts and sizes from a list", "b-sec")));
+  box.open();
   dialog.querySelector('[aria-pressed="true"]')?.focus();
 }

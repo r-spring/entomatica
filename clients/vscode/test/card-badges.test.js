@@ -336,7 +336,7 @@ test('Wave 3 regressions: card.js, board.js, core.js, and attribution headers', 
   assert.match(boardSrc, /chat:\s*\[\]/);
   assert.match(boardSrc, /if \(e\.defaultPrevented\) return;/);
   assert.match(boardSrc, /BoardPlanSetup\.setPreview\(m\.preview \|\| null, m\.error \|\| null, m\.file\)/);
-  assert.match(boardSrc, /BoardPlanSetup\.setPresets\(Array\.isArray\(m\.presets\) \? m\.presets : \[\]\)/);
+  assert.match(boardSrc, /planPresets: \(m\) => \{ const list = Array\.isArray\(m\.presets\) \? m\.presets : \[\]; if \(typeof BoardPlanSetup === "object" && BoardPlanSetup\.setPresets\) BoardPlanSetup\.setPresets\(list\); else pendingPlanPresets = list; \}/);
 
   assert.match(termSrc, /link\.onload\s*=/);
   assert.match(termSrc, /card\.term\.options\.theme\s*=\s*next\.theme/);

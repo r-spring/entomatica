@@ -211,10 +211,7 @@ impl TranscriptState {
         self.context = Some(ContextUsage { tokens, limit, percent, cue, handoff_suggested: cue.handoff_suggested(), updated_at: ts });
     }
     fn record_interrupt(&mut self, ts: Option<u64>, text: String) {
-        self.interrupted = true;
-        self.interrupt_count = self.interrupt_count.saturating_add(1);
-        self.last_interrupt_at = ts;
-        self.last_interrupt_text = Some(text);
+        (self.interrupted, self.interrupt_count, self.last_interrupt_at, self.last_interrupt_text) = (true, self.interrupt_count.saturating_add(1), ts, Some(text));
     }
     fn only_child_mut(&mut self) -> Option<&mut SubagentInfo> {
         (self.subagents.len() == 1).then(|| self.subagents.values_mut().next().filter(|a| a.parent_id.is_some())).flatten()
@@ -289,12 +286,8 @@ impl TranscriptCursor {
             && self.head_fingerprint.as_ref().is_some_and(|fp| !fingerprint_matches(&mut file, len, &meta, fp).unwrap_or(false));
         if len < self.offset || mismatch {
             let standalone = self.state.standalone_subagent_id.is_some();
-            self.offset = 0;
-            self.skipping_oversized_line = false;
-            self.head_fingerprint = None;
-            self.state = TranscriptState::default();
+            (self.offset, self.skipping_oversized_line, self.head_fingerprint, self.state, reset) = (0, false, None, TranscriptState::default(), true);
             if standalone { self.init_claude_subagent_meta(); }
-            reset = true;
         }
         if len == self.offset {
             if self.offset > 0 { self.refresh_fingerprint(&mut file, &meta, self.offset, Some(len)); }
@@ -425,38 +418,15 @@ impl TranscriptCursor {
             let has_tool_result = content.and_then(Value::as_array).is_some_and(|p| p.iter().any(|x| x.get("type").and_then(Value::as_str) == Some("tool_result")));
             if is_claude_interrupt_text(&text) { self.state.record_interrupt(ts, first_line_clipped(&text, 160)); }
             else if !has_tool_result && !text.trim().is_empty() && !text.contains("<task-notification>") { self.state.interrupted = false; }
-        } else if rtype == "assistant" {
-            let has_tool_use = content.and_then(Value::as_array).is_some_and(|p| p.iter().any(|x| x.get("type").and_then(Value::as_str) == Some("tool_use")));
-            if !text.trim().is_empty() || has_tool_use { self.state.interrupted = false; }
-        }
-
-        if rtype == "assistant" {
-            for part in content.and_then(Value::as_array).into_iter().flatten() {
-                if part.get("type").and_then(Value::as_str) != Some("tool_use")
-                    || !matches!(part.get("name").and_then(Value::as_str), Some("Agent" | "Task"))
-                { continue; }
-                let Some(id) = json_str(part, "id") else { continue };
-                let inp = part.get("input");
-                let role = inp.and_then(|i| json_str(i, "subagent_type")).unwrap_or("agent");
-                let desc = inp.and_then(|i| json_str_any(i, &["description", "prompt"])).map(|s| first_line_clipped(s, 120)).unwrap_or_default();
-                let entry = upsert_subagent(&mut self.state.subagents, id, role, SubagentState::Running, ts, if desc.is_empty() { "starting" } else { &desc });
-                if entry.description.is_empty() { entry.description = desc; }
-                if entry.model.is_none() { entry.model = inp.and_then(|i| json_str(i, "model")).map(str::to_owned); }
-                if entry.effort.is_none() { entry.effort = inp.and_then(|i| json_str(i, "effort")).map(str::to_owned); }
-            }
-        } else if rtype == "user" {
-            for part in content.and_then(Value::as_array).into_iter().flatten() {
-                if part.get("type").and_then(Value::as_str) != Some("tool_result") { continue; }
+            for part in content.and_then(Value::as_array).into_iter().flatten().filter(|p| p.get("type").and_then(Value::as_str) == Some("tool_result")) {
                 let Some(tid) = part.get("tool_use_id").and_then(Value::as_str) else { continue };
                 let Some(agent) = self.state.subagents.get_mut(tid) else { continue };
                 let res_text = extract_claude_text(part.get("content"));
                 let mut alias = None;
                 let st = if json_bool(part, "is_error").unwrap_or(false) { SubagentState::Failed }
                     else if is_claude_interrupt_text(&res_text) { SubagentState::Interrupted }
-                    else if is_async_claude_agent_launch(&res_text, obj) {
-                        alias = extract_launched_agent_id(&res_text, obj).filter(|id| id != tid);
-                        SubagentState::Running
-                    } else { SubagentState::Completed };
+                    else if is_async_claude_agent_launch(&res_text, obj) { alias = extract_launched_agent_id(&res_text, obj).filter(|id| id != tid); SubagentState::Running }
+                    else { SubagentState::Completed };
                 set_state(agent, st, ts);
                 if !res_text.trim().is_empty() { agent.doing = first_line_clipped(&res_text, 120); }
                 if let Some(lid) = alias {
@@ -472,6 +442,18 @@ impl TranscriptCursor {
                     set_state(entry, st, ts);
                     if let Some(sum) = extract_xml_tag(&text, "summary") { entry.doing = first_line_clipped(&sum, 120); }
                 }
+            }
+        } else if rtype == "assistant" {
+            let parts = content.and_then(Value::as_array);
+            if !text.trim().is_empty() || parts.is_some_and(|p| p.iter().any(|x| x.get("type").and_then(Value::as_str) == Some("tool_use"))) { self.state.interrupted = false; }
+            for part in parts.into_iter().flatten().filter(|p| p.get("type").and_then(Value::as_str) == Some("tool_use") && matches!(p.get("name").and_then(Value::as_str), Some("Agent" | "Task"))) {
+                let Some(id) = json_str(part, "id") else { continue };
+                let inp = part.get("input");
+                let desc = inp.and_then(|i| json_str_any(i, &["description", "prompt"])).map(|s| first_line_clipped(s, 120)).unwrap_or_default();
+                let entry = upsert_subagent(&mut self.state.subagents, id, inp.and_then(|i| json_str(i, "subagent_type")).unwrap_or("agent"), SubagentState::Running, ts, if desc.is_empty() { "starting" } else { &desc });
+                if entry.description.is_empty() { entry.description = desc; }
+                if entry.model.is_none() { entry.model = inp.and_then(|i| json_str(i, "model")).map(str::to_owned); }
+                if entry.effort.is_none() { entry.effort = inp.and_then(|i| json_str(i, "effort")).map(str::to_owned); }
             }
         }
     }

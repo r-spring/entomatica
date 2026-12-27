@@ -2,36 +2,59 @@
 //! pilot opt-in ledger, forecasts, and outcomes reporting matching `governance.py`
 //! and `analytics.py`.
 
-use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "standalone-hub")]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+#[cfg(feature = "standalone-hub")]
 use std::fs::File;
+#[cfg(feature = "standalone-hub")]
 use std::io::Read;
+#[cfg(feature = "standalone-hub")]
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
+#[cfg(feature = "standalone-hub")]
+use anyhow::bail;
+#[cfg(feature = "standalone-hub")]
 use longhorizen_core::analytics::{RecommendQuery, laplace_fixed3, recommend_with_units};
-use longhorizen_core::canonical_json::{canonical_py_json, digest_value};
+use longhorizen_core::canonical_json::canonical_py_json;
+#[cfg(feature = "standalone-hub")]
+use longhorizen_core::canonical_json::digest_value;
 use longhorizen_core::governance::{
-    self as core_gov, CompareSpec, GovernanceAttempt, PilotBudget, PilotCheckDecision, PilotPolicy,
-    ReviewAttemptRef,
+    self as core_gov, GovernanceAttempt, PilotCheckDecision, PilotPolicy, ReviewAttemptRef,
 };
-use longhorizen_core::ledger::{
-    Attempt, EventRecord, accepted, first_scored, parse_rfc3339_epoch_secs, project_attempts,
-};
+#[cfg(feature = "standalone-hub")]
+use longhorizen_core::governance::{CompareSpec, PilotBudget};
+use longhorizen_core::ledger::parse_rfc3339_epoch_secs;
+#[cfg(feature = "standalone-hub")]
+use longhorizen_core::ledger::{Attempt, EventRecord, accepted, first_scored, project_attempts};
+#[cfg(feature = "standalone-hub")]
 use longhorizen_core::normalize::normalize_family_lossy;
+use longhorizen_core::types::{MilliSeconds, POLICY, Sha256Hex};
+#[cfg(feature = "standalone-hub")]
 use longhorizen_core::types::{
-    AttemptState, Cohort, EventSeq, MAX_AGE_SECS, MilliSeconds, POLICY, Risk, Role, Sha256Hex,
-    Sources, Stage, Tokens, Verdict,
+    AttemptState, Cohort, EventSeq, MAX_AGE_SECS, Risk, Role, Sources, Stage, Tokens, Verdict,
 };
 use longhorizen_core::util::JsonExt;
 use rusqlite::{Connection, OptionalExtension, params};
+#[cfg(feature = "standalone-hub")]
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+#[cfg(feature = "standalone-hub")]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "standalone-hub")]
 use time::format_description::well_known::Rfc3339;
+#[cfg(feature = "standalone-hub")]
 use time::{Duration, OffsetDateTime};
 
-use crate::db::{HubDb, RawAttemptMeta, RawProjector, now_rfc3339, project_raw_attempts, query_events};
-use crate::util::{now_unix_secs, read_json_bom, scaled_json_num};
+#[cfg(feature = "standalone-hub")]
+use crate::db::HubDb;
+use crate::db::{RawAttemptMeta, now_rfc3339, project_raw_attempts, query_events};
+#[cfg(feature = "standalone-hub")]
+use crate::db::RawProjector;
+use crate::util::now_unix_secs;
+#[cfg(feature = "standalone-hub")]
+use crate::util::{read_json_bom, scaled_json_num};
 
 /// Sides of a paired experiment.
 pub const SIDES: [&str; 2] = core_gov::SIDES;
@@ -40,6 +63,7 @@ pub const MIN_PAIRS: usize = 30;
 /// Quality noninferiority margin in basis points (`200` = `0.02`).
 pub const QUALITY_MARGIN_BPS: i64 = 200;
 
+#[cfg(feature = "standalone-hub")]
 const SCOPE_FIELDS: &[&str] = &["family", "complexity", "difficulty", "operation", "role", "sources", "profile"];
 const CONTEXT_FIELDS: &[&str] = &["source_count", "contract_version", "harness_version", "tools", "method", "rubric", "reversible"];
 
@@ -53,6 +77,7 @@ CREATE INDEX IF NOT EXISTS queue_runs_project_seq ON queue_runs(project, seq);
 ";
 
 /// Parameters for [`claim`].
+#[cfg(feature = "standalone-hub")]
 #[derive(Debug, Clone)]
 pub struct ClaimRequest<'a> {
     #[doc = "Project name."] pub project: &'a str,
@@ -65,6 +90,7 @@ pub struct ClaimRequest<'a> {
 }
 
 /// Parameters for [`register_pair`].
+#[cfg(feature = "standalone-hub")]
 #[derive(Debug, Clone)]
 pub struct RegisterPairRequest<'a> {
     #[doc = "Project name."] pub project: &'a str,
@@ -79,6 +105,7 @@ pub struct RegisterPairRequest<'a> {
 }
 
 /// Parameters for [`pilot_enable`].
+#[cfg(feature = "standalone-hub")]
 #[derive(Debug, Clone)]
 pub struct PilotEnableRequest<'a> {
     #[doc = "Project name."] pub project: &'a str,
@@ -92,6 +119,7 @@ pub struct PilotEnableRequest<'a> {
 }
 
 /// Parameters for [`pilot_allocate`].
+#[cfg(feature = "standalone-hub")]
 #[derive(Debug, Clone)]
 pub struct PilotAllocateRequest<'a> {
     #[doc = "Project name."] pub project: &'a str,
@@ -102,6 +130,7 @@ pub struct PilotAllocateRequest<'a> {
 }
 
 /// Parameters for [`pilot_retry`].
+#[cfg(feature = "standalone-hub")]
 #[derive(Debug, Clone)]
 pub struct PilotRetryRequest<'a> {
     #[doc = "Project name."] pub project: &'a str,
@@ -113,6 +142,7 @@ pub struct PilotRetryRequest<'a> {
 }
 
 /// Forecast ledger row joined with observed production outcome when available.
+#[cfg(feature = "standalone-hub")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForecastRow {
     #[doc = "Forecast sequence ID."] pub forecast: i64,
@@ -168,6 +198,7 @@ fn raw_to_gov(a: &RawAttemptMeta) -> GovernanceAttempt {
     }
 }
 
+#[cfg(feature = "standalone-hub")]
 fn raw_to_core_attempt(a: &RawAttemptMeta) -> Option<Attempt> {
     Some(Attempt {
         attempt: EventSeq::new(a.attempt).ok()?, task: a.task.clone(), cohort: a.cohort,
@@ -200,14 +231,17 @@ pub(crate) fn review_hold_raw(attempts: &[RawAttemptMeta], target: &RawAttemptMe
     core_gov::review_hold_raw(&refs, &target.task, Some(actor))
 }
 
+#[cfg(feature = "standalone-hub")]
 fn micro_to_bps(micro: i64) -> i64 { if micro >= 0 { (micro + 50) / 100 } else { (micro - 50) / 100 } }
 
 /// Exact integer Wilson-based paired quality interval in basis points (`[-10_000, 10_000]`).
+#[cfg(feature = "standalone-hub")]
 pub fn quality_bounds_bps(n: u64, wins: u64, losses: u64) -> [i64; 2] {
     core_gov::quality_bounds_bps(n, wins, losses)
 }
 
 /// Returns the minimum sample plan matching `governance.py:sample_plan`.
+#[cfg(feature = "standalone-hub")]
 pub fn sample_plan() -> Value {
     let sp = core_gov::sample_plan();
     let lower_bps = micro_to_bps(sp.all_ties_lower_micro);
@@ -219,6 +253,7 @@ pub fn sample_plan() -> Value {
     })
 }
 
+#[cfg(feature = "standalone-hub")]
 fn file_sha256_hex(path: &Path) -> Result<String> {
     if !path.is_file() { bail!("select the frozen input file"); }
     let (mut file, mut hasher, mut buf) = (File::open(path).with_context(|| format!("failed to open {}", path.display()))?, Sha256::new(), [0u8; 64 * 1024]);
@@ -230,11 +265,13 @@ fn file_sha256_hex(path: &Path) -> Result<String> {
     Ok(Sha256Hex::from_bytes(hasher.finalize().into()).to_hex())
 }
 
+#[cfg(feature = "standalone-hub")]
 fn is_known_label(val: Option<&Value>) -> bool {
     match val { None | Some(Value::Null) => false, Some(Value::String(s)) => !s.is_empty() && s != "unknown", Some(_) => true }
 }
 
 /// Claims a registered separate-worker paired assignment after verifying input SHA-256.
+#[cfg(feature = "standalone-hub")]
 pub fn claim(db: &mut HubDb, req: &ClaimRequest<'_>) -> Result<Value> {
     let actual = file_sha256_hex(req.input_file)?;
     let tx = db.transaction()?;
@@ -286,6 +323,7 @@ pub fn claim(db: &mut HubDb, req: &ClaimRequest<'_>) -> Result<Value> {
 }
 
 /// Releases an unused separate-worker claim when no checkpoint or notes were recorded.
+#[cfg(feature = "standalone-hub")]
 pub fn release_unused(db: &mut HubDb, project: &str, actor: &str, ref_seq: i64, reason: &str) -> Result<Value> {
     let tx = db.transaction()?;
     let ev = db.receipt(project, ref_seq, &["claim"])?;
@@ -299,6 +337,7 @@ pub fn release_unused(db: &mut HubDb, project: &str, actor: &str, ref_seq: i64, 
     Ok(json!({ "receipt": rec, "assignment": cur.attempt, "released": true, "launched": false }))
 }
 
+#[cfg(feature = "standalone-hub")]
 fn context_info(db: &HubDb, project: &str, factor: &str, source_receipt: i64, side: &str, rows: &[RawAttemptMeta], summary: bool) -> Result<Value> {
     let payload: Value = match factor {
         "procedure" => {
@@ -345,6 +384,7 @@ fn context_info(db: &HubDb, project: &str, factor: &str, source_receipt: i64, si
 }
 
 /// Inspects the context payload or byte-size delta for a context-comparison assignment or checkpoint.
+#[cfg(feature = "standalone-hub")]
 pub fn context(db: &HubDb, project: &str, ref_seq: i64, summary: bool) -> Result<Value> {
     let src = db.receipt(project, ref_seq, &["start", "checkpoint"])?;
     if src.kind == "checkpoint" {
@@ -365,6 +405,7 @@ pub fn context(db: &HubDb, project: &str, ref_seq: i64, summary: bool) -> Result
 }
 
 /// Registers a paired evaluation series (`baseline` + `candidate`) matching `governance.py:register`.
+#[cfg(feature = "standalone-hub")]
 pub fn register_pair(db: &mut HubDb, req: &RegisterPairRequest<'_>) -> Result<Value> {
     let modes = usize::from(req.compare.is_some()) + usize::from(req.procedure.is_some()) + usize::from(req.checkpoint.is_some()) + usize::from(req.repair.is_some());
     if req.series.trim().is_empty() || modes != 1 { bail!("use --series with exactly one comparison"); }
@@ -488,6 +529,7 @@ pub fn register_pair(db: &mut HubDb, req: &RegisterPairRequest<'_>) -> Result<Va
     }))
 }
 
+#[cfg(feature = "standalone-hub")]
 fn group_series_tasks<'a>(raw: &'a [RawAttemptMeta], name: &str) -> BTreeMap<String, BTreeMap<String, Vec<&'a RawAttemptMeta>>> {
     let mut by_task: BTreeMap<&str, Vec<&RawAttemptMeta>> = BTreeMap::new();
     for a in raw.iter().filter(|a| matches!(a.cohort, Cohort::Live | Cohort::Production)) { by_task.entry(a.task.as_str()).or_default().push(a); }
@@ -500,12 +542,14 @@ fn group_series_tasks<'a>(raw: &'a [RawAttemptMeta], name: &str) -> BTreeMap<Str
     groups
 }
 
+#[cfg(feature = "standalone-hub")]
 fn exact_sum<I: Iterator<Item = Option<u64>>>(mut it: I) -> Option<u64> {
     let first = it.next()??;
     it.try_fold(first, |acc, v| acc.checked_add(v?))
 }
 
 /// Summarizes a paired evaluation series using exact integer totals.
+#[cfg(feature = "standalone-hub")]
 pub fn series_summary(events: &[EventRecord], name: &str) -> Result<Value> {
     let raw = project_raw_attempts(events)?;
     let groups = group_series_tasks(&raw, name);
@@ -565,6 +609,7 @@ pub fn series_summary(events: &[EventRecord], name: &str) -> Result<Value> {
 }
 
 /// Builds or loads the pairs specification JSON for [`compare_gate_db`] and [`pilot_enable`].
+#[cfg(feature = "standalone-hub")]
 pub fn spec_for(events: &[EventRecord], series: Option<&str>, path: Option<&Path>) -> Result<Value> {
     if path.is_some() == series.is_some() { bail!("choose a pairs file or --series NAME"); }
     if let Some(p) = path { return read_json_bom(p); }
@@ -590,10 +635,12 @@ pub fn spec_for(events: &[EventRecord], series: Option<&str>, path: Option<&Path
 }
 
 /// Evaluates the promotion gate against SQLite events and a pairs specification.
+#[cfg(feature = "standalone-hub")]
 pub fn compare_gate_db(db: &HubDb, project: &str, spec: &Value) -> Result<Value> {
     compare_gate_events(&db.history(project, None, None)?, spec)
 }
 
+#[cfg(feature = "standalone-hub")]
 fn compare_gate_events(events: &[EventRecord], spec: &Value) -> Result<Value> {
     let compare_spec: CompareSpec = serde_json::from_value(spec.clone()).context("expected valid pairs specification object")?;
     let raw = project_raw_attempts(events)?;
@@ -625,6 +672,7 @@ fn compare_gate_events(events: &[EventRecord], spec: &Value) -> Result<Value> {
     Ok(out)
 }
 
+#[cfg(feature = "standalone-hub")]
 fn sync_pop_entry(
     raw: &RawAttemptMeta,
     pop: &mut Vec<Vec<Attempt>>,
@@ -660,6 +708,7 @@ fn sync_pop_entry(
     Some((pop_idx, is_new))
 }
 
+#[cfg(feature = "standalone-hub")]
 fn update_incremental_units(
     pop: &[Vec<Attempt>],
     pop_idx: usize,
@@ -714,6 +763,7 @@ fn update_incremental_units(
 }
 
 /// Runs a chronological zero-float backtest over `project` events using incremental union-find units.
+#[cfg(feature = "standalone-hub")]
 pub fn backtest_db(db: &HubDb, project: &str) -> Result<Value> {
     let events = db.history(project, None, None)?;
     let attempts = project_attempts(&events).map_err(|e| anyhow!("{e}"))?;
@@ -864,6 +914,7 @@ pub(crate) fn pilot_check_conn(conn: &Connection, project: &str, actor: &str) ->
 }
 
 /// Checks active pilot invariants and automatically rolls back if violated.
+#[cfg(feature = "standalone-hub")]
 pub fn pilot_check(db: &mut HubDb, project: &str, actor: &str) -> Result<Value> {
     let tx = db.transaction()?;
     let res = pilot_check_conn(tx.conn(), project, actor)?;
@@ -872,11 +923,13 @@ pub fn pilot_check(db: &mut HubDb, project: &str, actor: &str) -> Result<Value> 
 }
 
 /// Returns the current pilot status after running invariant checks.
+#[cfg(feature = "standalone-hub")]
 pub fn pilot_status(db: &mut HubDb, project: &str, actor: Option<&str>) -> Result<Value> {
     pilot_check(db, project, actor.unwrap_or("local"))
 }
 
 /// Stops an active pilot with an explicit reason.
+#[cfg(feature = "standalone-hub")]
 pub fn pilot_stop(db: &mut HubDb, project: &str, actor: &str, reason: &str) -> Result<Value> {
     if actor.trim().is_empty() { bail!("identify the approving session"); }
     let tx = db.transaction()?;
@@ -887,6 +940,7 @@ pub fn pilot_stop(db: &mut HubDb, project: &str, actor: &str, reason: &str) -> R
 }
 
 /// Enables a new pilot policy after verifying the promotion gate manifest.
+#[cfg(feature = "standalone-hub")]
 pub fn pilot_enable(db: &mut HubDb, req: &PilotEnableRequest<'_>) -> Result<Value> {
     if req.actor.trim().is_empty() { bail!("identify the approving session"); }
     if !(1..=10).contains(&req.percent) { bail!("pilot percent must be within 1..=10"); }
@@ -916,12 +970,14 @@ pub fn pilot_enable(db: &mut HubDb, req: &PilotEnableRequest<'_>) -> Result<Valu
     Ok(out)
 }
 
+#[cfg(feature = "standalone-hub")]
 fn check_pilot_budget(policy: &Value, cap: Option<u8>) -> Result<u8> {
     let budget = PilotBudget { allowance: policy.u64("allowance").unwrap_or(0), spent: policy.u64("spent").unwrap_or(0), reserved: 0 };
     let _ = core_gov::pilot_budget_reserve(budget, policy.u64("peak").unwrap_or(0), policy.u64("outstanding").unwrap_or(0), cap).map_err(|e| anyhow!("{e}"))?;
     cap.ok_or_else(|| anyhow!("refresh capacity or wait for more allowance"))
 }
 
+#[cfg(feature = "standalone-hub")]
 fn check_pilot_replay(db: &HubDb, project: &str, key: &str, kind: &str, actor: &str, digest: &str, msg: &str) -> Result<Option<Value>> {
     let Some(prev) = db.find_by_request(project, key)? else { return Ok(None); };
     if prev.kind == kind && prev.actor == actor && prev.data.opt_str("pilot_request") == Some(digest) {
@@ -930,6 +986,7 @@ fn check_pilot_replay(db: &HubDb, project: &str, key: &str, kind: &str, actor: &
     bail!("request key used for a different assignment")
 }
 
+#[cfg(feature = "standalone-hub")]
 fn stamp_pilot_fields(map: &mut Map<String, Value>, policy: &Value, digest: String, pct: u8) {
     for (k, v) in [
         ("pilot_version", jget(policy, "version")), ("pilot_request", Value::String(digest)),
@@ -940,6 +997,7 @@ fn stamp_pilot_fields(map: &mut Map<String, Value>, policy: &Value, digest: Stri
 }
 
 /// Allocates a new pilot start assignment with deterministic sampling and capacity checks.
+#[cfg(feature = "standalone-hub")]
 pub fn pilot_allocate(db: &mut HubDb, req: &PilotAllocateRequest<'_>) -> Result<Value> {
     let tx = db.transaction()?;
     let orig_dig = digest_value(req.data).map_err(|e| anyhow!("{e}"))?.to_hex();
@@ -996,6 +1054,7 @@ pub fn pilot_allocate(db: &mut HubDb, req: &PilotAllocateRequest<'_>) -> Result<
 }
 
 /// Allocates a pilot retry assignment matching `governance.py:pilot_retry`.
+#[cfg(feature = "standalone-hub")]
 pub fn pilot_retry(db: &mut HubDb, req: &PilotRetryRequest<'_>) -> Result<Value> {
     let tx = db.transaction()?;
     let policy = pilot_check_conn(tx.conn(), req.project, req.actor)?;
@@ -1024,6 +1083,7 @@ pub fn pilot_retry(db: &mut HubDb, req: &PilotRetryRequest<'_>) -> Result<Value>
     }))
 }
 
+#[cfg(feature = "standalone-hub")]
 fn forecasts_from_attempts(db: &HubDb, project: &str, raw: &[RawAttemptMeta]) -> Result<Vec<ForecastRow>> {
     if !db.has_table("forecasts")? { return Ok(Vec::new()); }
     let linked: BTreeMap<(&str, Option<i64>), &RawAttemptMeta> = raw
@@ -1059,12 +1119,14 @@ fn forecasts_from_attempts(db: &HubDb, project: &str, raw: &[RawAttemptMeta]) ->
 }
 
 /// Lists stored forecasts enriched with matched production outcomes (`analytics.py:forecasts`).
+#[cfg(feature = "standalone-hub")]
 pub fn forecasts_list(db: &HubDb, project: &str) -> Result<Vec<ForecastRow>> {
     if !db.has_table("forecasts")? { return Ok(Vec::new()); }
     forecasts_from_attempts(db, project, &project_raw_attempts(&db.history(project, None, None)?)?)
 }
 
 /// Computes the DB-backed outcomes summary matching `analytics.py:outcomes_report`.
+#[cfg(feature = "standalone-hub")]
 pub fn outcomes_report_db(db: &HubDb, project: &str) -> Result<Value> {
     let events = db.history(project, None, None)?;
     let attempts = project_raw_attempts(&events)?;

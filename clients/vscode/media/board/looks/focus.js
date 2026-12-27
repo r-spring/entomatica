@@ -31,9 +31,16 @@ function updateFocusBody(model, mode, slots) {
   const q = model.queue.length, cur = model.open || (q ? model.queue[((boardUi.idx % q) + q) % q] : null);
   let lead = f.idle;
   if (cur) {
-    const at = model.queue.indexOf(cur), sig = openCardSig(cur, { brief: true, pagerSig: `${at}/${q}` }), prev = f.heroCache;
+    const at = model.queue.indexOf(cur), pSig = `${at}/${q}`, agent = !!BoardAgents.sig(cur.id), sSig = agent ? "" : summarySig(cur);
+    const sig = openCardSig(cur, { brief: true, pagerSig: pSig, sSig }), prev = f.heroCache;
     if (prev && prev.id === cur.id && prev.sig === sig) { lead = prev.node; noteVisibleCard(cur); }
-    else { lead = el("article", { cls: "hero" }, card(cur, { brief: true, pager: focusPager(model, at) })); f.heroCache = { id: cur.id, sig, node: lead }; }
+    else if (prev && prev.id === cur.id && !prev.agent && !agent && prev.inner && typeof patchOpenCard === "function"
+      && patchOpenCard(prev.inner, cur, { brief: true, pager: focusPager(model, at), pagerSig: pSig, sSig })) {
+      prev.sig = sig; lead = prev.node;
+    } else {
+      const inner = card(cur, { brief: true, pager: focusPager(model, at), pagerSig: pSig, sSig });
+      lead = el("article", { cls: "hero" }, inner); f.heroCache = { id: cur.id, sig, node: lead, inner, agent };
+    }
   } else f.heroCache = null;
   const first = [lead], restQueue = model.queue.filter((t) => t !== cur), second = [];
   if (restQueue.length) { setText(f.upNextBadge, String(restQueue.length)); syncSummaryList(f.upNextUl, model, restQueue, { narrow: true }); first.push(f.upNextHead, f.upNextUl); }

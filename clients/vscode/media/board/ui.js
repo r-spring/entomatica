@@ -651,6 +651,16 @@ function createAgentFields(opts = {}) {
   };
 }
 
+function colorPairInput({ id, label, value = "", placeholder = "Default", maxLength = 9, title = label, onInput, onChange } = {}) {
+  const input = el("input", { id, type: "text", maxLength, spellcheck: false, placeholder, value, title });
+  const swatch = el("input", { type: "color", ariaLabel: label, title, value: (value || "").slice(0, 7) || "#000000" });
+  if (onInput) input.oninput = onInput;
+  if (onChange) input.onchange = onChange;
+  swatch.oninput = () => { input.value = swatch.value + (input.value.slice(7) || ""); onInput?.(); };
+  if (onChange) swatch.onchange = () => { input.value = swatch.value + (input.value.slice(7) || ""); onChange(); };
+  return { input, swatch, el: el("span", { cls: "theme-color" }, swatch, input) };
+}
+
 globalThis.EntomaticaUi = {
   ICON_MARKUP, ICONS, ICON_NS, icon, STATUS_ORDER, STATUS_INFO, STATUS_TIPS, statusIcon, statusPill, columnOf, turnEnded,
   AGENT_PROVIDERS, PROVIDER_NAMES, signInValue, parseSignInValue, providerLabel, providerKey, sessionShort, EFFORT_NAMES, modelName, agentModel, agentLegend, agentTag,
@@ -659,8 +669,8 @@ globalThis.EntomaticaUi = {
   summaryRoot, summaryTitle, liveAgo, paintLive, statusLineEl, saidRepeats, saidEl, summaryLine,
   TREE_TONE_COUNT, TREE_MAX_DEPTH, treeGutter, treeOrigin, applyTreeAttrs,
   summaryTile, summaryRow, summaryCells, withToggle, syncEmptyArchive, syncDoneToggle,
-  dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields,
+  dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields, colorPairInput,
 };
 if (typeof EntomaticaCore === "object" && EntomaticaCore) {
-  Object.assign(EntomaticaCore, { icon, iconButton, dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields, signInValue, parseSignInValue });
+  Object.assign(EntomaticaCore, { icon, iconButton, dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields, colorPairInput, signInValue, parseSignInValue });
 }

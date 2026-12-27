@@ -6,8 +6,10 @@
 //! standalone abstract ghost models (not currently wired to `vstd` or `exec` refinement).
 
 pub mod analytics;
+#[cfg(feature = "standalone-hub")]
 pub mod analytics_reports;
 pub mod canonical_json;
+#[cfg(any(feature = "standalone-hub", kani))]
 pub mod checks;
 pub mod classify;
 pub mod error;
@@ -17,6 +19,7 @@ pub mod ledger;
 pub mod normalize;
 pub mod outcome;
 pub mod proofs;
+#[cfg(feature = "standalone-hub")]
 pub mod session_meter;
 pub mod tokens;
 pub mod types;

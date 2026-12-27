@@ -5,20 +5,25 @@ const BoardSpeechSetup = (() => {
   const ask = (what, more = {}) => send("speechSetup", { do: what, ...more });
   const size = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(b / 1e6))} MB`);
   const p = (text, cls = "") => el("p", { text, cls }), sec = (ms) => `${(ms / 1000).toFixed(1)} seconds`;
-  const body = el("div", { cls: "ss-body" });
-  const box = dialogBox("speech-setup", "Set up dictation", [body], { onClose: () => { dropDictation("setup"); if (first) { first = false; ask("no"); } } });
-  box.titleEl.tabIndex = -1; box.titleEl.autofocus = true;
-  const dlg = box.dlg, tryBox = el("textarea", { rows: 3, ariaLabel: "Try dictation here", placeholder: "Press Dictate and say a sentence." });
-  const folderBox = el("input", { type: "text", ariaLabel: "Folder", spellcheck: false, on: { change: () => ask("folder", { folder: folderBox.value }) } });
-  const own = Object.fromEntries([["model", "Model file", "Optional: C:\\models\\my-model.bin"], ["program", "Program", "Not needed for a Whisper or Parakeet model"], ["args", "Arguments", "None"]]
-    .map(([k, ariaLabel, placeholder]) => [k, el("input", { type: "text", ariaLabel, placeholder, spellcheck: false, data: { own: k } })]));
+  let body, box, dlg, tryBox, folderBox, own, bar, barText;
+  function ensureDialog() {
+    if (dlg) return dlg;
+    body = el("div", { cls: "ss-body" });
+    box = dialogBox("speech-setup", "Set up dictation", [body], { onClose: () => { dropDictation("setup"); if (first) { first = false; ask("no"); } } });
+    box.titleEl.tabIndex = -1; box.titleEl.autofocus = true;
+    dlg = box.dlg; tryBox = el("textarea", { rows: 3, ariaLabel: "Try dictation here", placeholder: "Press Dictate and say a sentence." });
+    folderBox = el("input", { type: "text", ariaLabel: "Folder", spellcheck: false, on: { change: () => ask("folder", { folder: folderBox.value }) } });
+    own = Object.fromEntries([["model", "Model file", "Optional: C:\\models\\my-model.bin"], ["program", "Program", "Not needed for a Whisper or Parakeet model"], ["args", "Arguments", "None"]]
+      .map(([k, ariaLabel, placeholder]) => [k, el("input", { type: "text", ariaLabel, placeholder, spellcheck: false, data: { own: k } })]));
+    bar = el("progress", { max: 1, ariaLabel: "Download" }); barText = p("", "muted");
+    return dlg;
+  }
   const ownNow = () => ({ model: own.model.value, program: own.program.value, args: own.args.value });
   const withBrowse = (inp, what) => el("div", { cls: "ss-pick" }, inp, button("Browse\u2026", () => ask("browse", { what, own: ownNow() }), "", "b-sec"));
   const choice = (value, name, about, side, badge) => el("label", { cls: "ss-choice" },
     el("input", { type: "radio", name: "speech-setup", value, checked: picked === value, onchange: () => { picked = value; draw(true); } }),
     el("span", { cls: "ss-what" }, el("span", {}, el("strong", { text: name }), badge ? el("span", { cls: "ss-badge", text: badge }) : null), el("span", { cls: "muted", text: about })),
     el("span", { cls: "ss-size muted", text: side }));
-  const bar = el("progress", { max: 1, ariaLabel: "Download" }), barText = p("", "muted");
 
   function drawChoose() {
     if (!view.ready) return [p("Looking at this computer\u2026", "muted")];
@@ -77,12 +82,13 @@ const BoardSpeechSetup = (() => {
   function receive(m) {
     const { type, open, first: isFirst, why: reason, ...rest } = m, before = view;
     view = open || rest.stage !== undefined ? rest : { ...before, ...rest };
-    if (open) { all = false; first = isFirst === true; why = typeof reason === "string" ? reason : ""; }
+    if (open) { all = false; first = isFirst === true; why = typeof reason === "string" ? reason : ""; ensureDialog(); }
+    if (!dlg) return;
     if (view.folder && view.folder !== before.folder) folderBox.value = view.folder;
     for (const k of Object.keys(own)) if (view.own && view.own[k] !== before.own?.[k]) own[k].value = view.own[k];
     if (view.stage !== "choose" || view.error) why = "";
     if (open) { box.open(); if (first) holdDialog(dlg); ask("look"); }
     if (dlg.open) draw();
   }
-  return { receive, box: () => (dlg.open && tryBox.isConnected ? tryBox : null) };
+  return { receive, box: () => (dlg?.open && tryBox?.isConnected ? tryBox : null) };
 })();

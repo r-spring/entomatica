@@ -870,21 +870,37 @@ fn run_entries(run: &Run) -> Vec<Entry> {
 }
 
 /// Whether the last turn of a task's session has ended, by its own record, and what it said last.
-pub(crate) fn answer(db: &Board, id: u32) -> Option<(State, String)> {
-    let (kind, path) = record(db, id)?;
-    let (mut state, mut said) = (State::Running, String::new());
-    let mut file = File::open(&path).ok()?;
+pub(crate) fn answer_of(kind: ProviderKind, path: &Path) -> Option<(State, String)> {
+    let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let begins = own_start(kind, &mut file, len);
-    lines(&mut file, begins, len, |_, bytes| {
-        let line = read_line(kind, bytes);
-        for e in line.entries {
-            match e.kind { "prompt" => { said.clear(); state = State::Running; } "text" if !e.text.trim().is_empty() => { said = e.text; state = State::Running; } "tool" => state = State::Running, _ => {} }
-        }
-        if let Some(end) = line.end { state = end; }
-        true
-    }).ok()?;
-    Some((state, said))
+    let mut size = 512 << 10;
+    loop {
+        let from = len.saturating_sub(size).max(begins);
+        let mut part = from > begins;
+        let (mut state, mut said, mut determined) = (State::Running, String::new(), false);
+        lines(&mut file, from, len, |_, bytes| {
+            if std::mem::take(&mut part) { return true; }
+            let line = read_line(kind, bytes);
+            for e in line.entries {
+                match e.kind {
+                    "prompt" => { said.clear(); state = State::Running; determined = true; }
+                    "text" if !e.text.trim().is_empty() => { said = e.text; state = State::Running; determined = true; }
+                    "tool" => state = State::Running,
+                    _ => {}
+                }
+            }
+            if let Some(end) = line.end { state = end; }
+            true
+        }).ok()?;
+        if determined || from == begins || size > MOST_TAIL { return Some((state, said)); }
+        size *= 4;
+    }
+}
+
+pub(crate) fn answer(db: &Board, id: u32) -> Option<(State, String)> {
+    let (kind, path) = record(db, id)?;
+    answer_of(kind, &path)
 }
 
 struct Open { task: u32, agent: String, kind: ProviderKind, path: PathBuf, begins: u64, offset: u64 }
@@ -1069,4 +1085,29 @@ pub fn log(db: &Board, id: u32, live: bool, agent: &str) -> Result<Vec<Entry>> {
     let (begins, mut out) = (own_start(kind, &mut file, len), Vec::new());
     lines(&mut file, begins, len, |_, bytes| { out.extend(read_line(kind, bytes).entries); true })?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn answer_of_reads_large_transcript_from_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("large.jsonl");
+        let mut f = File::create(&path).unwrap();
+        // Write > 4 MiB of earlier turns before the final prompt + reply.
+        let filler = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"old reply filler padding 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}}"#;
+        let mut written = 0usize;
+        while written < 4 * 1024 * 1024 {
+            writeln!(f, "{filler}").unwrap();
+            written += filler.len() + 1;
+        }
+        writeln!(f, r#"{{"type":"user","message":{{"role":"user","content":"final prompt"}}}}"#).unwrap();
+        writeln!(f, r#"{{"type":"assistant","message":{{"role":"assistant","stop_reason":"end_turn","content":[{{"type":"text","text":"final answer"}}]}}}}"#).unwrap();
+        f.flush().unwrap();
+
+        assert_eq!(answer_of(ProviderKind::Claude, &path), Some((State::Completed, "final answer".to_owned())));
+    }
 }

@@ -250,20 +250,37 @@ pub(crate) fn process_start(pid: u32) -> Option<u64> {
 
 /// Every process now and the one that started it.
 #[cfg(windows)]
-pub(crate) fn everyone() -> Vec<(u32, u32)> {
+fn for_each_process(mut f: impl FnMut(u32, u32, &[u16]) -> bool) {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
-    let mut out = Vec::with_capacity(512);
     // SAFETY: `dwSize` is the entry's own size, and the snapshot is closed once.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE { return out; }
+        if snap == INVALID_HANDLE_VALUE { return; }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
         let mut more = Process32FirstW(snap, &mut entry) != 0;
-        while more { out.push((entry.th32ProcessID, entry.th32ParentProcessID)); more = Process32NextW(snap, &mut entry) != 0; }
+        while more {
+            if !f(entry.th32ProcessID, entry.th32ParentProcessID, &entry.szExeFile) { break; }
+            more = Process32NextW(snap, &mut entry) != 0;
+        }
         CloseHandle(snap);
     }
+}
+
+/// Every process now and the one that started it.
+#[cfg(windows)]
+pub(crate) fn everyone() -> Vec<(u32, u32)> {
+    let mut out = Vec::with_capacity(512);
+    for_each_process(|pid, ppid, _| { out.push((pid, ppid)); true });
+    out
+}
+
+/// Every process now, its parent pid, and its executable name.
+#[cfg(windows)]
+pub(crate) fn everyone_named() -> Vec<(u32, u32, String)> {
+    let mut out = Vec::with_capacity(512);
+    for_each_process(|pid, ppid, exe| { out.push((pid, ppid, String::from_utf16_lossy(&exe[..exe.iter().position(|&c| c == 0).unwrap_or(exe.len())]))); true });
     out
 }
 
@@ -282,35 +299,12 @@ pub(crate) fn above(most: usize) -> Vec<(u32, String)> {
     }
     #[cfg(windows)]
     {
-        use std::ffi::c_void;
-        #[repr(C)]
-        struct Entry { size: u32, usage: u32, process: u32, heap: usize, module: u32, threads: u32, parent: u32, priority: i32, flags: u32, exe: [u16; 260] }
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> *mut c_void;
-            fn Process32FirstW(snapshot: *mut c_void, entry: *mut Entry) -> i32;
-            fn Process32NextW(snapshot: *mut c_void, entry: *mut Entry) -> i32;
-            fn CloseHandle(handle: *mut c_void) -> i32;
-        }
         let (me, mut all, mut direct_parent) = (std::process::id(), std::collections::HashMap::new(), None);
-        // SAFETY: `entry.size` matches `Entry`, and `snap` is closed once before returning.
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(0x2, 0);
-            if snap.is_null() || snap as isize == -1 { return Vec::new(); }
-            let mut entry: Entry = std::mem::zeroed();
-            entry.size = size_of::<Entry>() as u32;
-            let mut more = Process32FirstW(snap, &mut entry) != 0;
-            while more {
-                if most == 1 {
-                    if entry.process == me { direct_parent = Some(entry.parent); break; }
-                } else {
-                    let end = entry.exe.iter().position(|&c| c == 0).unwrap_or(entry.exe.len());
-                    all.insert(entry.process, (entry.parent, String::from_utf16_lossy(&entry.exe[..end])));
-                }
-                more = Process32NextW(snap, &mut entry) != 0;
-            }
-            CloseHandle(snap);
-        }
+        for_each_process(|pid, ppid, exe| {
+            if most == 1 { if pid == me { direct_parent = Some(ppid); return false; } }
+            else { all.insert(pid, (ppid, String::from_utf16_lossy(&exe[..exe.iter().position(|&c| c == 0).unwrap_or(exe.len())]))); }
+            true
+        });
         if most == 1 { return direct_parent.filter(|&p| p > 0).map_or_else(Vec::new, |p| vec![(p, String::new())]); }
         let (mut found, mut next): (Vec<(u32, String)>, _) = (Vec::new(), all.get(&me).map(|&(p, _)| p));
         while let Some(pid) = next.filter(|&p| p > 0 && found.len() < most && !found.iter().any(|&(s, _)| s == p)) {
@@ -324,7 +318,7 @@ pub(crate) fn above(most: usize) -> Vec<(u32, String)> {
 }
 
 #[cfg(windows)]
-fn taskkill(pid: u32, force: bool) {
+pub(crate) fn taskkill(pid: u32, force: bool) {
     let sys = env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("taskkill.exe"));
     if let Some(tk) = sys.filter(|p| p.is_absolute() && is_program(p)).or_else(|| find(OsStr::new("taskkill")).ok()) {
         let pid_s = pid.to_string();
@@ -387,31 +381,27 @@ pub(crate) fn end_patiently(child: &mut std::process::Child, patience: std::time
 
 #[cfg(unix)]
 fn family(root: u32) -> Vec<(libc::pid_t, Option<u64>)> {
-    let mut found = Vec::new();
-    #[cfg(target_os = "linux")]
-    if let Ok(entries) = std::fs::read_dir("/proc") {
-        let all: Vec<_> = entries.flatten().filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
-            .filter_map(|pid| stat(pid).map(|(_, ppid, start)| (pid, ppid, start))).collect();
-        let mut stack = vec![root as libc::pid_t];
-        while let Some(parent) = stack.pop() {
-            for &(pid, of, start) in &all {
-                if of == parent && !found.iter().any(|&(k, _)| k == pid) { found.push((pid, Some(start))); stack.push(pid); }
-            }
+    let all: Vec<(libc::pid_t, libc::pid_t, Option<u64>)> = {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_dir("/proc").into_iter().flatten().flatten()
+                .filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
+                .filter_map(|pid| stat(pid).map(|(_, ppid, start)| (pid, ppid, Some(start)))).collect()
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    if let Ok(out) = Command::new("ps").args(["-eo", "pid=,ppid="]).output() {
-        if out.status.success() {
-            let all: Vec<(libc::pid_t, libc::pid_t)> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| {
-                let mut parts = line.split_whitespace();
-                Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
-            }).collect();
-            let mut stack = vec![root as libc::pid_t];
-            while let Some(parent) = stack.pop() {
-                for &(pid, of) in &all {
-                    if of == parent && !found.iter().any(|&(k, _)| k == pid) { found.push((pid, None)); stack.push(pid); }
-                }
-            }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Command::new("ps").args(["-eo", "pid=,ppid="]).output().ok().filter(|o| o.status.success()).map(|out| {
+                String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| {
+                    let mut parts = line.split_whitespace();
+                    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, None))
+                }).collect()
+            }).unwrap_or_default()
+        }
+    };
+    let (mut found, mut stack) = (Vec::new(), vec![root as libc::pid_t]);
+    while let Some(parent) = stack.pop() {
+        for &(pid, of, start) in &all {
+            if of == parent && !found.iter().any(|&(k, _)| k == pid) { found.push((pid, start)); stack.push(pid); }
         }
     }
     found
@@ -432,6 +422,7 @@ fn started_at(pid: libc::pid_t) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::*;
 
     #[cfg(windows)]

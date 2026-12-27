@@ -161,11 +161,12 @@
   }
 
   function createProfileEditorController(deps) {
-    const { el, button, iconButton, field, fillSelect, openDialog, send, dialogBox: mkDialog,
+    const { el, button, iconButton, field, fillSelect, openDialog, send, dialogBox: mkDialog, rpcGate: mkRpcGate,
       makeRequestId = () => `pe-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}` } = deps;
     let editorState = { profiles: [], templates: BUILTIN_TEMPLATES, scopes: { personal: true, board: true }, errors: [] };
     let selectedKey = '', activeProvider = 'claude', draft = createEmptyDraft('personal'), untouched = draft;
     let targetTaskId = null, busy = false, pendingReq = null, pendingDiscardKey = '';
+    const rpc = typeof mkRpcGate === 'function' ? mkRpcGate(send) : null;
 
     const sidebarEl = el('nav', { className: 'pe-sidebar', ariaLabel: 'Capability profiles and templates' });
     const nameInput = el('input', { id: 'pe-name', type: 'text', placeholder: 'e.g. research-strict', required: true });
@@ -248,7 +249,7 @@
     else dialog = el('dialog', { className: 'vs ea-dialog profile-editor', ariaLabel: 'Capability profiles' },
       el('header', { className: 'row' }, el('h3', { textContent: 'Capability profiles' }), el('span', { className: 'sp' }), headerClose = typeof iconButton === 'function' ? iconButton('Close', 'x', () => close()) : btn('Close', () => close(), '', 'b-ghost')), formEl);
     // Escape and a click outside close it without the buttons.
-    dialog.onclose = () => { if (!dialog.open) { pendingReq = null; busy = false; } };
+    dialog.onclose = () => { if (!dialog.open) { rpc?.reset(); pendingReq = null; busy = false; } };
 
     const findSavedRecord = (name, scope) => (editorState.profiles || []).find((p) => p && p.name === name && (!scope || p.scope === scope)) || null;
     const setError = (m = '') => { errorEl.textContent = m; errorEl.hidden = !m; };
@@ -319,10 +320,11 @@
     strictBox.onchange = () => { pendingDiscardKey = ''; draft = setStrictMode(draft, strictBox.checked); syncAllChipCols(false); syncActionButtons(); };
 
     function startRpc(action, type, msg, payload, meta = {}) {
-      const requestId = makeRequestId();
+      let requestId;
+      if (rpc) { rpc.reset(); requestId = rpc.start(action, type, payload); }
+      else { requestId = makeRequestId(); send(type, { requestId, ...payload }); }
       pendingReq = { action, requestId, ...meta }; busy = true; statusEl.textContent = msg;
       if (action === 'load') renderAll(false); else syncActionButtons();
-      send(type, { requestId, ...payload });
     }
     function requestSave() {
       if (busy) return;
@@ -337,7 +339,7 @@
     const requestVerify = () => { if (!busy && draft.strict && !draft.isNew && !draft.dirty) { setError(''); startRpc('verify', 'profileVerify', `Recording verification for ${activeProvider}\u2026`, { name: draft.originalName || draft.name.trim(), provider: activeProvider }); } };
     const requestDelete = () => { if (!busy && !draft.isNew) { setError(''); startRpc('delete', 'profileDelete', 'Deleting capability profile\u2026', { name: draft.originalName || draft.name.trim(), scope: draft.scope }); } };
     const requestApply = () => { if (!busy && targetTaskId && !draft.isNew && !draft.dirty) { setError(''); startRpc('apply', 'profileApply', `Applying profile to task #${targetTaskId}\u2026`, { taskId: targetTaskId, name: draft.originalName || draft.name.trim() }); } };
-    function close() { if (!closeBtn.disabled) { if (dialog.open && typeof dialog.close === 'function') dialog.close(); pendingReq = null; busy = false; } }
+    function close() { if (!closeBtn.disabled) { if (dialog.open && typeof dialog.close === 'function') dialog.close(); rpc?.reset(); pendingReq = null; busy = false; } }
     function open(opts = {}) {
       const initialName = typeof opts === 'string' ? opts : (opts?.name || '');
       targetTaskId = typeof opts === 'object' && opts?.taskId ? opts.taskId : null;
@@ -349,6 +351,7 @@
     }
     function onResult(result) {
       if (!result || typeof result !== 'object' || !pendingReq || !result.requestId || result.requestId !== pendingReq.requestId) return;
+      if (rpc && !rpc.match(result)) return;
       const action = result.action || pendingReq?.action || '', initialName = pendingReq?.initialName || '';
       pendingReq = null; busy = false;
       if (result.cancelled) { statusEl.textContent = action === 'delete' ? 'Delete cancelled.' : ''; syncActionButtons(); return; }
@@ -393,8 +396,16 @@
   if (typeof module === 'object' && module.exports) { module.exports = api; return; }
   root.BoardProfileEditor = api;
   if (typeof document !== 'undefined' && typeof el === 'function' && typeof button === 'function' && typeof field === 'function' && typeof fillSelect === 'function' && typeof openDialog === 'function' && typeof send === 'function') {
-    const ctrl = createProfileEditorController({ el, button, iconButton: typeof iconButton === 'function' ? iconButton : undefined, field, fillSelect, openDialog, send, dialogBox: typeof dialogBox === 'function' ? dialogBox : undefined });
-    Object.assign(root.BoardProfileEditor, { controller: ctrl, open: ctrl.open, receive: ctrl.receive });
-    root.openProfileEditor = (opts) => ctrl.open(opts);
+    let ctrl = null;
+    const ensureCtrl = () => {
+      if (!ctrl) ctrl = createProfileEditorController({ el, button, iconButton: typeof iconButton === 'function' ? iconButton : undefined, field, fillSelect, openDialog, send, dialogBox: typeof dialogBox === 'function' ? dialogBox : undefined, rpcGate: typeof rpcGate === 'function' ? rpcGate : undefined });
+      return ctrl;
+    };
+    Object.defineProperty(root.BoardProfileEditor, 'controller', { enumerable: true, get: () => ctrl });
+    Object.assign(root.BoardProfileEditor, {
+      open: (opts) => ensureCtrl().open(opts),
+      receive: (m) => (ctrl ? ctrl.receive(m) : m?.type === 'profileEditorResult'),
+    });
+    root.openProfileEditor = (opts) => root.BoardProfileEditor.open(opts);
   }
 })(typeof globalThis !== 'undefined' ? globalThis : this);

@@ -22,7 +22,8 @@
     for (const a of list) { const p = a.parent && ids.has(a.parent) && a.parent !== a.id ? a.parent : ""; (kids.get(p) || kids.set(p, []).get(p)).push(a); }
     const node = (a) => { const own = (kids.get(a.id) || []).map(node); return { key: `${taskId}:${a.id}`, task: taskId, agent: a, kids: own, work: (!a.group && a.state === "running") || own.some((k) => k.work) }; };
     const out = (kids.get("") || []).map(node);
-    for (const t of tasks || []) if (t.parentId === taskId && !seen.has(t.id)) { const own = forest(agentsOf, t.id, tasks, seen); out.push({ key: `#${t.id}`, task: t.id, sub: t, kids: own, work: t.status === "running" || own.some((k) => k.work) }); }
+    const children = tasks instanceof Map ? (tasks.get(taskId) || []) : (tasks || []).filter((t) => t.parentId === taskId);
+    for (const t of children) if (!seen.has(t.id)) { const own = forest(agentsOf, t.id, tasks, seen); out.push({ key: `#${t.id}`, task: t.id, sub: t, kids: own, work: t.status === "running" || own.some((k) => k.work) }); }
     return out;
   }
   const size = (nodes) => nodes.reduce((n, k) => n + 1 + size(k.kids), 0);
@@ -204,11 +205,20 @@
     head._key = key; head.replaceChildren(icon(open ? "down" : "right"), icon("branch"), el("span", { text: label }));
     head.title = open ? "Collapse its subtasks" : "Expand its subtasks"; setAttr(head, "aria-expanded", String(open));
   }
+  function subtreeSig(id, seen = new Set()) {
+    if (!id || seen.has(id)) return "";
+    seen.add(id);
+    const t = renderTasksById.get(id), kids = renderKidsByParent.get(id);
+    let out = `${agentRevs.get(id) || 0}:${t ? taskSig(t) : ""}`;
+    if (kids) for (const k of kids) out += `,${subtreeSig(k.id, seen)}`;
+    return out;
+  }
   function paintStrip(node) {
-    const id = node.dataset.agents, rev = `${clearRev}|${agentRevs.get(id) || 0}|${modelsRev}|${boardTasksRev}|${chosen(id)}|${state.command || ""}`;
+    const id = node.dataset.agents, subSig = has(id) || renderKidsByParent.has(id) ? subtreeSig(id) : "";
+    const rev = `${clearRev}|${modelsRev}|${chosen(id)}|${state.command || ""}|${subSig}`;
     if (node._agRev === rev && (node.hidden || (node._ag && node.contains(node._ag.head)))) return;
     node._agRev = rev;
-    const nodes = has(id) || renderKidsByParent.has(id) ? forest(agentsOf, id, state.tasks || []) : [];
+    const nodes = subSig ? forest(agentsOf, id, renderKidsByParent) : [];
     if (!nodes.length) { if (!node.hidden) { node.hidden = true; node.replaceChildren(); node._ag = null; } return; }
     node.hidden = false;
     if (!node._ag || !node.contains(node._ag.head)) {
@@ -231,10 +241,10 @@
   const findNode = (nodes, key) => { for (const n of nodes) { const hit = n.key === key ? n : findNode(n.kids, key); if (hit) return hit; } return null; };
   function paintTree(list) {
     const id = list.dataset.agentsTree, under = list.dataset.under || "";
-    const rev = `${clearRev}|${agentRevs.get(id) || 0}|${modelsRev}|${under ? "" : `${chosen(id)}|${state.command || ""}`}`;
-    if (list._agRev === rev && (under || list._agTasksRev === boardTasksRev)) return;
-    list._agRev = rev; if (!under) list._agTasksRev = boardTasksRev;
-    let nodes = forest(agentsOf, id, under ? null : state.tasks || []); if (under) nodes = findNode(nodes, `${id}:${under}`)?.kids || [];
+    const rev = `${clearRev}|${agentRevs.get(id) || 0}|${modelsRev}|${under ? "" : `${chosen(id)}|${state.command || ""}|${subtreeSig(id)}`}`;
+    if (list._agRev === rev) return;
+    list._agRev = rev;
+    let nodes = forest(agentsOf, id, under ? null : renderKidsByParent); if (under) nodes = findNode(nodes, `${id}:${under}`)?.kids || [];
     drawRows(list, flatten(nodes, { open: opener(size(nodes)) }).map((r) => ({ ...r, root: false })), true);
     const head = under ? null : list.parentNode?.querySelector(":scope > .ag-head");
     if (head) { const open = chosen(id) !== 0; drawHead(head, tallyWords(tally(nodes, columnOf)), open); list.hidden = !open; }

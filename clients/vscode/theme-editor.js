@@ -1,10 +1,9 @@
 'use strict';
 // The theme editor's tab (media/theme-editor/): its page, the board's files it draws the sample board from, and the
 // theme half made, which is kept for the next time it is opened. It starts nothing and reads no task. GPLv3.
-const crypto = require('crypto');
+const { safeNonce, reason } = require('./host-util');
 const fs = require('fs');
 const path = require('path');
-const { reason } = require('./host-util');
 const BOARD = require('./media/board/manifest.js');
 const { files } = require('./media/theme-editor/canvas.js');
 
@@ -46,9 +45,9 @@ function createThemeEditor({ vscode, client }) {
     if (panel) return panel.reveal();
     const mine = panel = vscode.window.createWebviewPanel('entomatica.themeEditor', 'Entomatica Theme Editor', vscode.ViewColumn.Active, { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [media] });
     const { webview } = mine;
-    webview.onDidReceiveMessage((m) => Promise.resolve(take(m)).catch((e) => client.err(reason(e))));
-    mine.onDidDispose(() => { if (panel === mine) panel = undefined; });
-    webview.html = pageHtml({ file: (n) => webview.asWebviewUri(vscode.Uri.joinPath(media, ...n.split('/'))), csp: webview.cspSource, nonce: crypto.randomBytes(16).toString('base64') });
+    const msgSub = webview.onDidReceiveMessage((m) => Promise.resolve(take(m)).catch((e) => client.err(reason(e))));
+    mine.onDidDispose(() => { msgSub?.dispose?.(); if (panel === mine) panel = undefined; });
+    webview.html = pageHtml({ file: (n) => webview.asWebviewUri(vscode.Uri.joinPath(media, ...n.split('/'))), csp: webview.cspSource, nonce: safeNonce() });
     return undefined;
   }
   return { open, look: (look) => post({ type: 'look', look }), dispose() { const p = panel; panel = undefined; if (p) try { p.dispose(); } catch { /* closed */ } } };

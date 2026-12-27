@@ -121,10 +121,7 @@ body.ws-active #board { top: 0; }
 }
 @media (max-width: 510px) { .ws-edit-grid:has(.ws-order) { grid-template-columns: 1fr; } .ws-editor .ws-btn { padding: 4px 7px; font-size: 12px; }
   :is(.ws-edit-tabs, .ws-edit-actions) { gap: 4px; } .ws-edit-actions [role=status] { &:empty { display: none; } &:not(:empty) { order: 1; flex-basis: 100%; } } }
-@media (max-width: 455px) {
-  #board[data-workspace] .ws-header .find { order: 1; flex: 1 0 100%; }
-}
-@media (max-width: 455px) { .ws-counts .ws-btn.ws-filter { flex: 1 0 30%; min-height: 26px; } }
+@media (max-width: 455px) { #board[data-workspace] .ws-header .find { order: 1; flex: 1 0 100%; } .ws-counts .ws-btn.ws-filter { flex: 1 0 30%; min-height: 26px; } }
 @media (max-width: 360px) { .ws-header .ws-custom, .ws-utilities .up-pill .up-dot { display: none; } }
 @media (prefers-reduced-motion: no-preference) { .ws-btn { transition: color .13s, background-color .13s, border-color .13s; } }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) {

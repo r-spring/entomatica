@@ -4,24 +4,29 @@ use crate::{board::Board, util::{fsx, path}, wire};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{env, fs::{self, File, OpenOptions}, io::ErrorKind, path::{Path, PathBuf}, time::{Duration, SystemTime}};
+use std::{env, ffi::OsString, fs::{self, File, OpenOptions}, io::ErrorKind, path::{Path, PathBuf}, sync::Mutex, time::{Duration, SystemTime}};
 
 pub const LOOK_LIMIT: u64 = 512 << 10;
 const KEY_SWEEP_AGE: Duration = Duration::from_secs(600);
 const KEY_SWEEP_CAP: usize = 256;
 
 pub fn dir() -> Result<PathBuf> {
-    let dir = match env::var_os("ENTOMATICA_HOME").filter(|v| !v.is_empty()) {
-        Some(g) => {
-            let chosen = PathBuf::from(g);
-            ensure!(chosen.is_absolute(), "ENTOMATICA_HOME must be a full path");
-            ensure!(!path::is_unc_path(&chosen), "ENTOMATICA_HOME must be a local path");
-            chosen
-        }
+    type CacheKey = (Option<OsString>, Option<OsString>, Option<OsString>);
+    static DIR_CACHE: Mutex<Option<(CacheKey, PathBuf)>> = Mutex::new(None);
+    let key: CacheKey = (
+        env::var_os("ENTOMATICA_HOME").filter(|v| !v.is_empty()),
+        env::var_os("USERPROFILE").filter(|v| !v.is_empty()),
+        env::var_os("HOME").filter(|v| !v.is_empty()),
+    );
+    let mut guard = DIR_CACHE.lock().ok();
+    if let Some((ck, cd)) = guard.as_deref().and_then(Option::as_ref) { if *ck == key { return Ok(cd.clone()); } }
+    let dir = match key.0.as_ref() {
+        Some(g) => { let c = PathBuf::from(g); ensure!(c.is_absolute(), "ENTOMATICA_HOME must be a full path"); ensure!(!path::is_unc_path(&c), "ENTOMATICA_HOME must be a local path"); c }
         None => user()?.join(".entomatica"),
     };
     ensure!(dir.is_absolute(), "ENTOMATICA_HOME must be a full path");
     path::ensure_private_dir(&dir)?;
+    if let Some(slot) = guard.as_deref_mut() { *slot = Some((key, dir.clone())); }
     Ok(dir)
 }
 pub fn user() -> Result<PathBuf> {
@@ -144,22 +149,28 @@ pub(crate) fn token_put(board_id: &str, task: u32, attempt: u32, token: &str) ->
 }
 
 pub(crate) fn token_get(board_id: &str, task: u32, attempt: u32) -> Result<Option<String>> {
-    let file = token_file(board_id, task, attempt)?;
-    if path::is_symlink_or_reparse(&file) { return Ok(None); }
-    match fs::read_to_string(&file) {
+    ensure!(is_hex32(board_id), "Invalid board identity");
+    let tokens = dir()?.join("tokens");
+    if path::is_symlink_or_reparse(&tokens) || !tokens.is_dir() { return Ok(None); }
+    let file = tokens.join(format!("{board_id}-{task}-{attempt}"));
+    match fsx::read_regular_utf8_capped(&file, 4096, "session token") {
         Ok(s) => Ok(Some(s.trim().to_owned()).filter(|v| !v.is_empty())),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+        Err(e) if e.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|ioe| ioe.kind() == ErrorKind::NotFound)) => Ok(None),
+        Err(_) if path::is_symlink_or_reparse(&file) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
 pub(crate) fn token_remove(board_id: &str, task: u32, attempt: Option<u32>) {
-    let Ok(dir) = folder("tokens") else { return };
+    if !is_hex32(board_id) { return; }
+    let Ok(root) = dir() else { return };
+    let tokens = root.join("tokens");
+    if path::is_symlink_or_reparse(&tokens) || !tokens.is_dir() { return; }
     if let Some(att) = attempt {
-        if is_hex32(board_id) { let _ = fsx::remove_if_exists(&dir.join(format!("{board_id}-{task}-{att}"))); }
-    } else if is_hex32(board_id) {
+        let _ = fsx::remove_if_exists(&tokens.join(format!("{board_id}-{task}-{att}")));
+    } else {
         let prefix = format!("{board_id}-{task}-");
-        if let Ok(rd) = fs::read_dir(&dir) {
+        if let Ok(rd) = fs::read_dir(&tokens) {
             for e in rd.flatten().take(128) {
                 if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
                     let _ = fs::remove_file(e.path());
@@ -228,10 +239,16 @@ fn found() -> Vec<Account> {
     all
 }
 
-pub fn order(provider: &str) -> Vec<String> {
-    order_file().ok().and_then(|f| fs::read(f).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v[provider].as_array().map(|a| a.iter().filter_map(|d| d.as_str().map(str::to_owned)).collect()))
+pub(crate) fn read_orders() -> Value {
+    order_file().ok().and_then(|f| fs::read(f).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null)
+}
+pub(crate) fn order_from(all: &Value, provider: &str) -> Vec<String> {
+    all.get(provider).and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|d| d.as_str().map(str::to_owned)).collect())
         .unwrap_or_default()
+}
+pub fn order(provider: &str) -> Vec<String> {
+    order_from(&read_orders(), provider)
 }
 pub fn place(order: &[String], dir: &str) -> usize { order.iter().position(|p| p == dir).unwrap_or(usize::MAX) }
 
@@ -258,8 +275,9 @@ pub fn accounts() -> Result<Vec<Account>> {
     }
     let mut providers = Vec::new();
     for a in &all { if !providers.contains(&a.provider) { providers.push(a.provider.clone()); } }
+    let orders = read_orders();
     for p in providers {
-        let ord = order(&p);
+        let ord = order_from(&orders, &p);
         if ord.is_empty() { continue; }
         let slots: Vec<usize> = (0..all.len()).filter(|&i| all[i].provider == p).collect();
         let mut theirs: Vec<Account> = slots.iter().map(|&i| all[i].clone()).collect();
@@ -370,8 +388,7 @@ pub fn look_change(change: impl FnOnce(&mut Value) -> Result<()>) -> Result<()> 
 }
 
 pub fn look_set(from: &Path, allow: impl FnOnce(&[&str]) -> Result<()>) -> Result<()> {
-    ensure!(fs::metadata(from).with_context(|| format!("Cannot read {}", from.display()))?.len() <= LOOK_LIMIT, "A look can be at most 512 KiB");
-    let bytes = fs::read(from).with_context(|| format!("Cannot read {}", from.display()))?;
+    let bytes = fsx::read_capped(from, LOOK_LIMIT as usize + 1).with_context(|| format!("Cannot read {}", from.display()))?;
     ensure!(bytes.len() as u64 <= LOOK_LIMIT, "A look can be at most 512 KiB");
     let mut new: Value = serde_json::from_slice(&bytes).context("A look must be a JSON object")?;
     ensure!(new.is_object(), "A look must be a JSON object");

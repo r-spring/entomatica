@@ -89,6 +89,9 @@ pub(super) struct Collector<'a> {
     since: u64,
     events: i64,
     seen: Option<i64>,
+    last_prune_day: Option<i64>,
+    transcripts_version: Option<i64>,
+    transcript_cache: HashMap<u32, (u32, PathBuf)>,
 }
 
 fn now_ms() -> u64 {
@@ -169,6 +172,9 @@ impl<'a> Collector<'a> {
             since: 0,
             events: 0,
             seen: None,
+            last_prune_day: None,
+            transcripts_version: None,
+            transcript_cache: HashMap::new(),
         };
         collector.baseline()?;
         Ok(collector)
@@ -181,6 +187,8 @@ impl<'a> Collector<'a> {
         self.attempts = self.rows()?.into_iter().map(|row| (row.id, row.attempt)).collect();
         self.awaited.clear();
         self.seen = None;
+        self.transcripts_version = None;
+        self.transcript_cache.clear();
         Ok(())
     }
 
@@ -217,7 +225,7 @@ impl<'a> Collector<'a> {
                 (Some(Want::Run), Phase::Active) if looked.is_none_or(|at| at.elapsed() >= LOOK) => {
                     looked = Some(Instant::now());
                     let before = self.progress();
-                    self.look()?;
+                    self.look_checked(true)?;
                     self.flush()?;
                     if self.progress() != before {
                         self.control.report(self.generation, phase, self.progress())?;
@@ -268,8 +276,13 @@ impl<'a> Collector<'a> {
         }
         if self.grant.keep_days > 0 {
             let store = self.control.store();
-            store.prune(now_i64())?;
-            store.append(&format!("{:x}", self.generation), self.grant.keep_days, &records, now_i64())?;
+            let now = now_i64();
+            let day = now.div_euclid(86_400);
+            if self.last_prune_day != Some(day) {
+                store.prune(now)?;
+                self.last_prune_day = Some(day);
+            }
+            store.append(&format!("{:x}", self.generation), self.grant.keep_days, &records, now)?;
         }
         for record in records {
             match self.places.get(&record.event_id) {
@@ -284,11 +297,24 @@ impl<'a> Collector<'a> {
     }
 
     pub(super) fn look(&mut self) -> Result<()> {
+        let is_allowed = home::trusted_mark(&self.mark.0, &self.mark.1)
+            && self.control.heard(self.generation)? == Some(Want::Run);
+        self.look_checked(is_allowed)
+    }
+
+    fn look_checked(&mut self, is_allowed: bool) -> Result<()> {
         // The number moves with each write of another process.
         let version = self.board.data_version()?;
         if self.seen != Some(version) {
             self.board()?;
             self.seen = Some(version);
+        }
+        if self.transcripts_version != Some(version) {
+            self.transcript_cache.clear();
+            self.transcripts_version = Some(version);
+        }
+        if !is_allowed {
+            return Ok(());
         }
         let mut tasks = std::mem::take(&mut self.watched);
         let result = tasks.iter_mut().try_for_each(|(id, task)| self.task(*id, task));
@@ -483,8 +509,8 @@ impl<'a> Collector<'a> {
         let provider = task.provider;
         let is_allowed = may_read(Asking {
             is_running: true,
-            is_trusted: home::trusted_mark(&self.mark.0, &self.mark.1),
-            is_current: self.control.heard(self.generation)? == Some(Want::Run),
+            is_trusted: true,
+            is_current: true,
             is_chosen: self.grant.allows(provider),
             needs_transcript: provider.needs_transcript(),
             may_read_transcripts: self.grant.transcripts,
@@ -492,8 +518,14 @@ impl<'a> Collector<'a> {
         if !is_allowed || self.drifted.contains(&provider) {
             return Ok(());
         }
-        let Some(main) = session::transcript(self.board, id).and_then(|(_, path)| crate::cli::safe_transcript_path(&path)) else {
-            return Ok(());
+        let main = match self.transcript_cache.get(&id) {
+            Some((att, cached)) if *att == task.attempt => cached.clone(),
+            _ => {
+                let Some((_, path)) = session::transcript(self.board, id) else { return Ok(()) };
+                let Some(safe) = crate::cli::safe_transcript_path(&path) else { return Ok(()) };
+                self.transcript_cache.insert(id, (task.attempt, safe.clone()));
+                safe
+            }
         };
         if provider == Provider::Grok {
             let Some(folder) = main.parent() else { return Ok(()) };
