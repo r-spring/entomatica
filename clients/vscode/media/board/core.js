@@ -242,6 +242,7 @@ function eventWord(e) {
     case "note": return data;
     case "checks": return data === "passed" ? "Checks passed" : data || "A check failed";
     case "finish": return data.startsWith("stopped while") ? "Finish " + data : data ? "Finished: " + data : "Finished";
+    case "grade": return data === "pass" ? "You graded it Pass" : data === "fail" ? "You graded it Miss" : "";
     case "delivery": return data || "Synced worktree to main folder";
     case "fence": { const f = fenceOf(data); return f ? "Refused: " + (f.refused.length > 80 ? f.refused.slice(0, 80) + "…" : f.refused) : ""; }
     case "delegation": return delegationEventOf(e.data)?.text || "";
@@ -366,7 +367,7 @@ function adaptTask(raw) {
     schedule: scheduleOf(raw.schedule), usage: taskUsageOf(raw.usage),
     delegation: delegationOf(raw.delegation), openedBy: posInt(raw.opened_by) ? String(raw.opened_by) : "", delegatedUnder: posInt(raw.delegated_under) ? String(raw.delegated_under) : "",
     background: running && raw.attention === "background" ? backgroundOf(raw.background) : null,
-    said, goalMode: raw.goal_mode === true, swarmMode: raw.swarm_mode === true,
+    said, grade: raw.grade === "pass" || raw.grade === "fail" ? raw.grade : "", goalMode: raw.goal_mode === true, swarmMode: raw.swarm_mode === true,
     agyOrchestrator: raw.agy_orchestrator && typeof raw.agy_orchestrator === "object" && !Array.isArray(raw.agy_orchestrator) ? raw.agy_orchestrator : null,
     reply: (running ? raw.attention === "idle" : status === "review" || status === "done") ? said || line : "",
     doing: running && raw.attention !== "idle" && line ? { text: line, at: updated } : null,

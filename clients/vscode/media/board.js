@@ -200,7 +200,7 @@ const DIRECT_MSG = {
   },
   openCarryOn: (m) => openCarryOn(renderTasksById.get(String(m.id)), m.from === "finish" ? "finish" : ""), carryOnNext: (m) => takeCarryOnNext(m),
   do: (m) => hostAsked(m.what, m.value), workspaceSources: (m) => WorkspaceEditor.receive(m), longHorizonSaved: (m) => finishHorizonSave(m),
-  horizon: (m) => { state = { ...state, horizon: m.horizon && typeof m.horizon === "object" ? m.horizon : null }; paintHorizon(); },
+  horizon: (m) => { const could = grading(); state = { ...state, horizon: m.horizon && typeof m.horizon === "object" ? m.horizon : null }; paintHorizon(); if (grading() !== could) queueRender(); },
   longHorizonInsights: (m) => typeof takeHorizonInsights === "function" && takeHorizonInsights(m),
   longHorizonBackfilled: (m) => typeof takeHorizonBackfill === "function" && takeHorizonBackfill(m),
   chat: (m) => { state = { ...state, chat: Array.isArray(m.messages) ? m.messages : [] }; if (copyOnSelect.holding()) { directDirty.chat = true; return; } if (typeof syncChatBoard === "function") syncChatBoard(); },
