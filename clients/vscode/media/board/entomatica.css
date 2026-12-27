@@ -19,7 +19,9 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
 .ea-dialog input[type=search] { height: 28px; padding: 2px 6px; width: 100%; min-width: 0; }
 
 .entomatica {
-  #board { top: var(--header-height, var(--ea-height)); } &:has(.ea-bar[hidden]) #board { top: 0; }
+  /* From the top: the bar, the newer sidebar banner, the board. */
+  --head: var(--header-height, var(--ea-height)); &:has(.ea-bar[hidden]) { --head: 0px; }
+  #board { top: calc(var(--head) + var(--newer-height, 0px)); }
   &[data-theme-selection] .vs .fc.on { color: var(--strong); border-color: var(--focus); }
   .ea-lanes-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
   .ea-bar { display: flex; align-items: center; gap: 7px; padding: 0 10px; inset: 0 0 auto; min-height: var(--ea-height); flex-wrap: wrap; row-gap: 2px; padding-block: 3px; background: var(--editor);
