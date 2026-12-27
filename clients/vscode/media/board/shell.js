@@ -1,7 +1,7 @@
 // Entomatica board page, shell: UI state, board model, tree layout, reconcilers, layers, filters & strip.
 // Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
 // GNU GPL version 3): media/board/shell.js & media/board/accounts.js.
-const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table"], LONG_WAIT_MS = 3_600_000, LOOK_IMPLS = {};
+const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table", "starter", "operator"], LONG_WAIT_MS = 3_600_000, LOOK_IMPLS = {};
 const narrowBelow = () => partValue("layout.narrowBelow") || 720;
 const boardUi = { sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "", folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, notifOpen: false, order: {} };
 const BOARD_KEPT = new Set(["order"]), STATE_FILTERS = [["", "All states"], ["waiting", "Needs you"], ["waited", "Waiting over an hour"], ["quiet", "Quiet"]];
@@ -59,7 +59,8 @@ const knownLook = (name) => (LOOK_NAMES.includes(name) && LOOK_IMPLS[name] ? nam
 const sharedLook = () => knownLook(state.look?.layout) || "control";
 const inTab = document.body.dataset.view === "editor";
 const tabLook = () => knownLook(state.look?.parts?.["layout.tab"]);
-const currentLook = () => (inTab && tabLook()) || sharedLook();
+let boardPreview = null;
+const currentLook = () => boardPreview?.layout || (inTab && tabLook()) || sharedLook();
 const currentMode = () => { if (!lastWidth && boardRoot.clientWidth) { lastWidth = boardRoot.clientWidth; lastMode = lastWidth < narrowBelow() ? "narrow" : "wide"; } return lastMode; };
 const registerLook = (name, impl) => { LOOK_IMPLS[name] = impl; };
 

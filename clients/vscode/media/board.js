@@ -17,8 +17,10 @@ const unmountLook = () => { if (mounted) { LOOK_IMPLS[mounted.look]?.unmount?.(m
 function mountLook() {
   const look = currentLook(), mode = currentMode(), impl = LOOK_IMPLS[look];
   if (!impl) return null;
-  if (lastLook && lastLook !== look) eaNewLook();
-  lastLook = look;
+  if (!boardPreview) {
+    if (lastLook && lastLook !== look) eaNewLook();
+    lastLook = look;
+  }
   if (mounted?.look !== look || mounted.mode !== mode) {
     keepFocus(() => {
       unmountLook(); document.body.classList.toggle("ws-active", !!impl.workspace);
@@ -54,7 +56,7 @@ function drawBlank() {
 
 function render() {
   if (hostFrame !== undefined) { cancelAnimationFrame(hostFrame); hostFrame = undefined; }
-  BoardTheme.apply(state.look); applyParts();
+  BoardTheme.apply(boardPreview ? { ...state.look, palette: boardPreview.palette } : state.look); applyParts();
   if (lastWidth) lastMode = lastWidth < narrowBelow() ? "narrow" : "wide";
   syncRenderIndexes(); syncNewer(); paintHorizon();
   if (state.mode !== "board") {

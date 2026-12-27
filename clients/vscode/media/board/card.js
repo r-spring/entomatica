@@ -404,9 +404,10 @@ function cardChips(t, notes = noticeChips(t)) {
       : t.permission && asPart("card.permission", chipEl(permissionName(t.provider, t.permission), "", permissionAbout(t.provider, t.permission) || "Its permission mode")),
   ].filter(Boolean);
 }
-function summaryOf(t) {
+function summaryOf(t, { allChips = false } = {}) {
   const { main, stop } = cardActions(t, false), notes = noticeChips(t);
-  return { t, id: t.id, status: columnOf(t), title: t.title, age: t.statusAt || t.updatedAt, live: renderLiveSet.has(t.id), line: statusLine(t), chips: capChips(cardChips(t, notes).filter((c) => partOn(c.dataset.part)), partValue("card.chipsMost") ?? 4), notes, kids: [], main, stop, more: moreButton(t) };
+  const chips = cardChips(t, notes).filter((c) => partOn(c.dataset.part));
+  return { t, id: t.id, status: columnOf(t), title: t.title, age: t.statusAt || t.updatedAt, live: renderLiveSet.has(t.id), line: statusLine(t), chips: allChips ? chips : capChips(chips, partValue("card.chipsMost") ?? 4), notes, kids: [], main, stop, more: moreButton(t) };
 }
 
 const cardSection = (key, h3, ...blocks) => { const kids = blocks.flat().filter(Boolean); return kids.length ? el("section", { cls: "d-sec", data: { sec: key } }, h3, kids) : null; };
