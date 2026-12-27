@@ -1587,6 +1587,13 @@ class Client {
   async takeScheduled(task) {
     const id = task.id;
     if (this.scheduleTaking.has(id) || this.scheduleHeld.has(id)) return;
+    // A window whose editor is gone (a dropped remote connection, a closed browser) runs on for a while and can
+    // open nothing. It gets no answer here until its editor is back, so it leaves the schedule to another window.
+    this.scheduleTaking.add(id);
+    try { await vscode.commands.executeCommand('setContext', 'entomatica.answers', true); } catch { /* an answer too */ }
+    this.scheduleTaking.delete(id);
+    task = this.task(id);
+    if (this.gone || !this.on() || !task || task.state !== 'queued' || !task.schedule) return;
     const name = `#${id} ${short(task.title)}`, blocked = this.startBlocked(task);
     if (blocked) { this.scheduleHeld.set(id, blocked); this.setState(); return this.askOpen('warn', `${name} was scheduled to start now, but ${blocked} It waits for your Start, and its schedule is kept.`, id); }
     this.scheduleTaking.add(id);

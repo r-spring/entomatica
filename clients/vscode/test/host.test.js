@@ -778,6 +778,39 @@ test('a scheduled task for Grok\u2019s panel starts by itself once Grok runs thr
   assert.equal(s.client.startBlocked(task), '');
 });
 
+test('a window whose editor is gone leaves a scheduled task to another window, and takes it once its editor is back', async (t) => {
+  const s = await open(t, true, { command: '0.16.0' });
+  await s.say({ type: 'add', title: 'Bank import', provider: 'claude', place: 'terminal', prompt: 'Import it' });
+  const run = s.fake.run;
+  const takes = [];
+  s.fake.run = (argv, done) => {
+    const [verb, ...rest] = argv[0] === '--project' ? argv.slice(2) : argv;
+    if (verb !== 'schedule') return run(argv, done);
+    takes.push(rest);
+    delete s.fake.board.tasks[0].schedule;
+    setImmediate(() => done(null, 'yours to start', ''));
+  };
+  const boardNow = () => { for (const child of s.fake.feeds) child.say({ type: 'board', trusted: true, board: JSON.parse(JSON.stringify(s.fake.board)) }); };
+  const until = async (test) => { for (let i = 0; i < 400 && !test(); i++) await new Promise((done) => setTimeout(done, 5)); };
+  // The editor of an abandoned window answers nothing until it is connected again.
+  const { commands } = s.vscode, answer = commands.executeCommand;
+  const waiting = [];
+  commands.executeCommand = (...args) => new Promise((done) => waiting.push(() => done(answer(...args))));
+  s.fake.board.tasks[0].schedule = { at: Math.floor(Date.now() / 1000) - 60, how: 'at', due: true };
+  boardNow();
+  boardNow();
+  await new Promise((done) => setTimeout(done, 60));
+  assert.deepEqual(takes, [], 'the schedule is left for a window that can start it');
+  assert.equal(s.terminals.length, 0);
+  commands.executeCommand = answer;
+  for (const go of waiting) go();
+  await until(() => s.terminals.length === 1);
+  assert.deepEqual(takes, [['1', '--take']]);
+  assert.equal(s.terminals.length, 1);
+  Object.assign(s.fake.board.tasks[0], { state: 'running', group: 'running', attempt: 1 });
+  boardNow();
+  await until(() => s.shown.asked.length);
+});
 test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its conversation is recorded before its prompt goes, the hub is followed and a stop is answered', async (t) => {
   const agyModule = require('../antigravity.js');
   // The Antigravity extension's server, faked: canned answers by method name, and no network. Every
