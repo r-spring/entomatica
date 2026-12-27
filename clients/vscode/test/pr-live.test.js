@@ -263,6 +263,8 @@ test('prTackle fetches PR context, creates/starts or queues a task with chosen p
   assert.ok(capturedAddArgs.includes('--place') && capturedAddArgs.includes('panel'));
   assert.match(capturedPrompt, /Prioritize the Windows unit tests\./);
   assert.match(capturedPrompt, /Target branch: feat\/sched/);
+  assert.match(capturedPrompt, /git switch -c pr-42 FETCH_HEAD/);
+  assert.match(capturedPrompt, /never on this task\u2019s own entomatica\/ branch/);
   assert.match(capturedPrompt, /Work on this Pull Request: fix failing CI\./);
   assert.equal(startedId, 77);
   assert.equal(page.last('prTackled').taskId, 77);
