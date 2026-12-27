@@ -137,7 +137,7 @@ const signInHintEls = () => [el("p", { cls: "cmp-headroom", hidden: true, attr: 
 const signInOpen = new Set(), dailySignIns = new Set();
 const signInRefresh = asPart("acct.refresh", iconButton("Refresh", "refresh", () => send("accountSync")));
 signInRefresh.title = "Ask each sign-in’s own program who is signed in and how much is used. No prompt is sent and no model is called."; signInRefresh.dataset.focusKey = "ac-refresh";
-let signInAge = el("span", { cls: "age", hidden: true }), dailyAsked = false, dailyBusy = false, dailyKey = "", metersOpen = false, signInsKey = "", signInsDeps = null;
+let signInAge = el("span", { cls: "age", hidden: true }), signInAgeKey = "", dailyAsked = false, dailyBusy = false, dailyKey = "", metersOpen = false, signInsKey = "", signInsDeps = null;
 const signInTabs = el("div", { cls: "ac-tabs", ariaLabel: "Show one provider’s sign-ins", attr: { role: "tablist" }, hidden: true }), signInList = el("div", { cls: "ac-list" });
 const signInAdd = asPart("acct.add", el("select", { ariaLabel: "Add account", title: "Add an account. Its own program’s sign-in opens in a terminal.", data: { focusKey: "ac-add" }, onchange() { const p = signInAdd.value; signInAdd.value = ""; if (PROVIDER_NAMES[p]) send("accountAdd", { provider: p }); } },
   el("option", { value: "", text: "Add account" }), AGENT_PROVIDERS.map(([value, text]) => el("option", { value, text, title: value === "antigravity" ? "Antigravity keeps one Google sign-in for this computer, so this signs it in." : "" }))));
@@ -241,11 +241,20 @@ function signInEl(r, now, mine = [], peers) {
 function paintSignIns() {
   if (!usageOn() || !boardUi.accounts) return;
   const now = Date.now(), busy = state.usageBusy === true;
-  signInRefresh.disabled = busy; signInRefresh.ariaLabel = busy ? "Asking each program" : "Refresh"; signInRefresh.querySelector?.(".ic")?.classList.toggle("spin", busy);
-  const newest = Math.max(0, ...state.usage.map((r) => usageMs(r.at)));
-  if (String(newest || "") !== (signInAge.dataset.age || "")) { const age = newest ? ageSpan(newest, "full") : el("span", { cls: "age", hidden: true }); signInAge.replaceWith(age); signInAge = age; }
+  signInRefresh.disabled = busy; signInRefresh.ariaLabel = busy ? "Asking each program" : "Refresh";
+  signInRefresh.title = busy ? "Asking each sign-in\u2019s own program\u2026" : "Ask each sign-in\u2019s own program who is signed in and how much is used. No prompt is sent and no model is called.";
+  signInRefresh.querySelector?.(".ic")?.classList.toggle("spin", busy);
+  const filter = boardUi.accountsProvider || "", rows = shownSignIns(), visible = filter ? rows.filter((r) => r.provider === filter) : rows;
+  const ageRows = filter && filter !== "none" ? visible : state.usage;
+  const newest = Math.max(0, ...ageRows.map((r) => usageMs(r.at)));
+  const ageKey = busy ? "busy" : String(newest || "");
+  if (ageKey !== signInAgeKey) {
+    signInAgeKey = ageKey;
+    const age = busy ? el("span", { cls: "age", text: "Refreshing\u2026" }) : newest ? ageSpan(newest, "full") : el("span", { cls: "age", hidden: true });
+    signInAge.replaceWith(age); signInAge = age;
+  }
   paintDaily();
-  const filter = boardUi.accountsProvider || "", rows = shownSignIns(), live = runningNow(), minBucket = Math.floor(now / 60_000);
+  const live = runningNow(), minBucket = Math.floor(now / 60_000);
   const deps = [state.usage, state.limits, state.accounts, state.live, busy, filter, signInOpen.size, minBucket, rows.length, modelsRev, metersOpen, state.look?.meters, partsSig()];
   if (signInsDeps && sameRefs(deps, signInsDeps)) return;
   const key = rawHash([state.usage, state.limits, state.accounts, busy, filter, [...signInOpen], minBucket, rows.length, live.map(runSig), modelsRev, metersOpen, state.look?.meters, partsSig()]);
@@ -262,7 +271,7 @@ function paintSignIns() {
   paintMeters(rows, filter);
   const peersByProv = new Map(), tasksByRow = new Map(), looseByProv = new Map(), countByProv = new Map();
   for (const r of state.usage) acPush(peersByProv, r.provider, r);
-  const visible = filter ? rows.filter((r) => r.provider === filter) : rows, visSet = new Set(visible);
+  const visSet = new Set(visible);
   for (const t of live) {
     const pk = providerKey(t); countByProv.set(pk, (countByProv.get(pk) || 0) + 1);
     const row = t.provider ? signInRow(t.provider, t.account) : null;

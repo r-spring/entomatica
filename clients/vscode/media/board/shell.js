@@ -444,6 +444,7 @@ function paintUsage() {
   const reading = usageOn(), now = Date.now(), minBucket = reading ? Math.floor(now / 60_000) : 0;
   if (reading) { if (accountsPop.firstElementChild !== signInsBox) accountsPop.replaceChildren(signInsBox); paintSignIns(); }
   else if (accountsPop.firstElementChild !== accountsHead) accountsPop.replaceChildren(accountsHead, accountsList);
+  if (mounted) LOOK_IMPLS[mounted.look]?.paintUsage?.(mounted.slots);
   const deps = [reading, state.usage, state.limits, boardTasksRev, state.live, state.accounts, state.limit, state.occupied, boardUi.provider, boardUi.accounts, boardUi.accountsProvider, currentLook(), state.look?.meters, partsSig(), minBucket];
   if (sameRefs(deps, lastUsageDeps)) return;
   lastUsageDeps = deps;

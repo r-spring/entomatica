@@ -9,6 +9,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
@@ -212,12 +213,27 @@ fn listen() -> Receiver<Vec<u8>> {
 
 fn stamp(file: Option<&PathBuf>) -> Option<(SystemTime, u64)> { let m = fs::metadata(file?).ok()?; Some((m.modified().ok()?, m.len())) }
 
+type DirStamp = Option<Vec<(OsString, Option<SystemTime>, u64)>>;
+
+fn dir_stamp(dir: Option<&PathBuf>) -> DirStamp {
+    let rd = fs::read_dir(dir?).ok()?;
+    let mut entries = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let lossy = name.to_string_lossy();
+        if lossy.starts_with('.') || lossy.ends_with(".lock") || lossy.ends_with(".tmp") { continue; }
+        if let Ok(m) = e.metadata() { entries.push((name, m.modified().ok(), m.len())); }
+    }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Some(entries)
+}
+
 /// Caches `history::fill` results across snapshots so unchanged runs/usage files avoid full-table
 /// run scans and JSONL history reads on every poll.
 #[derive(Default)]
 struct HistoryCache {
     sig: Option<(i64, i64, i64, i64, i64, i64)>,
-    usage_stamp: Option<(SystemTime, u64)>,
+    usage_stamp: DirStamp,
     by_task: HashMap<u32, Value>,
 }
 
@@ -232,16 +248,17 @@ impl HistoryCache {
         (cnt, max_start, max_end, open_cnt, lost_cnt, lost_len)
     }
 
-    fn fill(&mut self, db: &Board, tasks: &mut [crate::board::Task], usage_stamp: Option<(SystemTime, u64)>, force: bool) -> Result<()> {
+    fn fill(&mut self, db: &Board, tasks: &mut [crate::board::Task], usage_stamp: &DirStamp, force: bool) -> Result<()> {
         let sig = Self::runs_sig(db);
-        if !force && self.sig == Some(sig) && self.usage_stamp == usage_stamp {
+        if !force && self.sig == Some(sig) && &self.usage_stamp == usage_stamp {
             for t in tasks { t.usage = self.by_task.get(&t.id).cloned(); }
             return Ok(());
         }
         crate::history::fill(db, tasks)?;
         self.by_task.clear();
         for t in tasks { if let Some(u) = &t.usage { self.by_task.insert(t.id, u.clone()); } }
-        (self.sig, self.usage_stamp) = (Some(sig), usage_stamp);
+        self.sig = Some(sig);
+        self.usage_stamp.clone_from(usage_stamp);
         Ok(())
     }
 }
@@ -290,7 +307,7 @@ impl TrustCache {
 fn send_board(
     db: &mut Board, feed: &mut Feed, tracked: &mut Tracked<(Snapshot, bool)>,
     history_cache: &mut HistoryCache, trust_cache: &mut TrustCache,
-    usage_stamp: Option<(SystemTime, u64)>, force: bool,
+    usage_stamp: &DirStamp, force: bool,
 ) -> io::Result<bool> {
     let trusted = trust_cache.check(db);
     let mut snap = match if trusted { db.snapshot_with_trust(true) } else { db.snapshot_readonly_with_trust(false) } {
@@ -504,10 +521,11 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
     feed.send("hello", &json!({ "protocol": 1, "command": env!("CARGO_PKG_VERSION"), "project": session::plain(&db.project).to_string_lossy() }))?;
     let (mut seen, mut looked, mut sent_board) = (db.data_version().ok(), Instant::now(), Tracked::<(Snapshot, bool)>::new("board"));
     let usage_dir = usage::folder().ok();
+    let limits_dir = limits::folder().ok();
     let mut history_cache = HistoryCache::default();
     let mut trust_cache = TrustCache::default();
-    let mut usage_stamp = stamp(usage_dir.as_ref());
-    send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, usage_stamp, true)?;
+    let mut usage_stamp = dir_stamp(usage_dir.as_ref());
+    send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, &usage_stamp, true)?;
     let mut cursor = match if backlog > 0 { db.latest(backlog) } else { Ok(Vec::new()) } {
         Ok(r) if !r.is_empty() => { let last = r[r.len() - 1].id; feed.send_keyed("events", "events", &r, None)?; last }
         // From the start, everything that ever happened would be told as new.
@@ -531,10 +549,11 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
     };
 
     let look_file = home::look_file().ok();
-    let mut sign_in_files: Vec<PathBuf> = [home::accounts_file().ok(), home::order_file().ok(), limits::folder().ok(), usage_dir.clone()].into_iter().flatten().collect();
+    let mut sign_in_files: Vec<PathBuf> = [home::accounts_file().ok(), home::order_file().ok()].into_iter().flatten().collect();
     for p in crate::provider::PROVIDERS { sign_in_files.extend(home::sign_in_folders(p)); }
     let (mut checked, mut look_stamp) = (Instant::now(), stamp(look_file.as_ref()));
     let mut sign_in_stamp: Vec<_> = sign_in_files.iter().map(|f| stamp(Some(f))).collect();
+    let mut limits_stamp = dir_stamp(limits_dir.as_ref());
     look_t.update_res(feed, home::look(), "")?;
     let initial_accounts = home::accounts().unwrap_or_default();
     accounts_t.update(feed, limits::accounts_for(&initial_accounts))?;
@@ -576,7 +595,8 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
         let wake_trust_changed = wake && trust_cache.check_changed(db);
         if refresh || version != seen || wake_trust_changed {
             (seen, looked) = (version, Instant::now());
-            let board_changed = send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, usage_stamp, refresh)?;
+            if refresh { usage_stamp = dir_stamp(usage_dir.as_ref()); }
+            let board_changed = send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, &usage_stamp, refresh)?;
             if board_changed || refresh { note_board_change(&mut screens, &mut attempts_by_task, &sent_board); }
             send_events(db, feed, &mut cursor)?;
             prefs_t.update_res(feed, prefs_val(db), "Cannot read the board's preferences")?;
@@ -599,7 +619,7 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
             let active = sent_board.sent.as_ref().is_none_or(|(s, _)| is_active_board(s));
             if active {
                 reopened = true;
-                if send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, usage_stamp, false)? {
+                if send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, &usage_stamp, false)? {
                     note_board_change(&mut screens, &mut attempts_by_task, &sent_board);
                     seen = db.data_version().ok();
                     send_events(db, feed, &mut cursor)?;
@@ -607,17 +627,19 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
                 }
             }
         }
-        if checked.elapsed() >= FILES {
+        if refresh || wake || checked.elapsed() >= FILES {
             checked = Instant::now();
             let now = stamp(look_file.as_ref());
-            if now != look_stamp { look_stamp = now; look_t.update_res(feed, home::look(), "")?; }
-            let now: Vec<_> = sign_in_files.iter().map(|f| stamp(Some(f))).collect();
-            if now != sign_in_stamp {
-                sign_in_stamp = now;
-                let new_usage_stamp = stamp(usage_dir.as_ref());
-                if new_usage_stamp != usage_stamp {
-                    usage_stamp = new_usage_stamp;
-                    if send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, usage_stamp, false)? {
+            if refresh || now != look_stamp { look_stamp = now; look_t.update_res(feed, home::look(), "")?; }
+            let now_sign: Vec<_> = sign_in_files.iter().map(|f| stamp(Some(f))).collect();
+            let now_limits = dir_stamp(limits_dir.as_ref());
+            let now_usage = dir_stamp(usage_dir.as_ref());
+            if refresh || now_sign != sign_in_stamp || now_limits != limits_stamp || now_usage != usage_stamp {
+                sign_in_stamp = now_sign;
+                limits_stamp = now_limits;
+                if now_usage != usage_stamp {
+                    usage_stamp = now_usage;
+                    if !refresh && send_board(db, feed, &mut sent_board, &mut history_cache, &mut trust_cache, &usage_stamp, false)? {
                         note_board_change(&mut screens, &mut attempts_by_task, &sent_board);
                         (reopened, detail_version_changed, sourced) = (true, true, false);
                     }
@@ -681,5 +703,32 @@ mod tests {
         let s2 = HistoryCache::runs_sig(&db);
         assert_ne!(s1, s2, "runs_sig must detect newly ended run");
         assert_eq!((s2.0, s2.1, s2.2, s2.3), (1, 1000, 1050, 0));
+    }
+
+    #[test]
+    fn dir_stamp_detects_writes_and_appends_and_ignores_locks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let log = dir.join("claude-default.history.jsonl");
+        fs::write(&log, "{\"at\":1}\n").unwrap();
+        let s0 = dir_stamp(Some(&dir));
+        fs::write(dir.join("claude-default.sync.lock"), "").unwrap();
+        fs::write(dir.join(".claude-default.json.1.tmp"), "temp").unwrap();
+        fs::write(dir.join("claude-default.json.tmp"), "temp").unwrap();
+        assert_eq!(dir_stamp(Some(&dir)), s0, "lock and tmp files must be ignored");
+        {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().append(true).open(&log).unwrap();
+            f.write_all(b"{\"at\":2}\n").unwrap();
+        }
+        let s1 = dir_stamp(Some(&dir));
+        assert_ne!(s1, s0, "appending to history jsonl must change dir_stamp");
+        let json_file = dir.join("claude-default.json");
+        fs::write(&json_file, "{}").unwrap();
+        let s2 = dir_stamp(Some(&dir));
+        assert_ne!(s2, s1, "writing usage json must change dir_stamp");
+        fs::write(&json_file, "{\"a\":1}").unwrap();
+        let s3 = dir_stamp(Some(&dir));
+        assert_ne!(s3, s2, "in-place rewrite of usage json must change dir_stamp");
     }
 }

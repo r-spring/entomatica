@@ -2469,6 +2469,43 @@ test('with 0.6.0 the sign-ins and their limits reach every page, and Refresh ask
   await page.tell({ type: 'accountSync', provider: 'claude --help' });
   assert.equal(s.fake.sent('account').length, 1);
   assert.equal(s.shown.info.length + s.shown.asked.length, 0, 'nothing was said or asked');
+
+  // A manual full Refresh started during a narrower or --fresh sync is queued, not dropped,
+  // and wakes the running feed once account sync finishes.
+  const wakes = [];
+  const origAsk = s.client.ask.bind(s.client);
+  s.client.ask = (req) => { if (req?.type === 'wake') wakes.push(req); return origAsk(req); };
+  const release = [];
+  const prevRun = s.fake.run;
+  s.fake.run = (argv, done) => {
+    if (argv.includes('account') && argv.includes('sync')) { release.push(() => prevRun(argv, done)); return; }
+    return prevRun(argv, done);
+  };
+  const first = s.client.syncSignIns({ provider: 'claude', account: 'work', fresh: 60, quiet: true });
+  const manual = page.tell({ type: 'accountSync' });
+  const dup = page.tell({ type: 'accountSync' });
+  while (release.length < 1) await new Promise((done) => setTimeout(done, 5));
+  release.shift()();
+  while (release.length < 1) await new Promise((done) => setTimeout(done, 5));
+  release.shift()();
+  await Promise.all([first, manual, dup]);
+  s.fake.run = prevRun;
+  s.client.ask = origAsk;
+  assert.deepEqual(s.fake.sent('account').slice(1), [
+    ['account', 'sync', '--provider', 'claude', '--account', 'work', '--fresh', '60'],
+    ['account', 'sync'],
+  ]);
+  assert.ok(wakes.length >= 2, 'each finished sync wakes the feed');
+
+  // Becoming visible with stale readings triggers a quiet --fresh sync once allowed.
+  s.config.entomatica['usage.refreshMinutes'] = 15;
+  await s.context.globalState.update('usageReadingTold', true);
+  s.client.feed.paced = true;
+  const stale = Math.floor(Date.now() / 1000) - 1000;
+  s.client.usage = [{ provider: 'claude', dir: '', asked: stale, at: stale, signed_in: true, windows: [] }];
+  s.client.seen();
+  await s.settle();
+  assert.deepEqual(s.fake.sent('account').slice(3), [['account', 'sync', '--fresh', '840']]);
 });
 
 test('with 0.6.0 a live stop at a usage limit asks once, and Move ends the session, carries the task on and starts it', async (t) => {
