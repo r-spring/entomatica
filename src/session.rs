@@ -140,13 +140,22 @@ fn ignored_in_the_way(project: &Path, branch: &str) -> Vec<String> {
     found
 }
 
-/// Merge a task's branch in the project folder itself.
-pub(crate) fn merge_in_project(project: &Path, branch: &str) -> Result<Output> {
+/// Merge a task's branch in the project folder itself, or leave that folder as it was.
+pub(crate) fn merge_in_project(project: &Path, branch: &str, onto: &str) -> Result<()> {
     let (g, lost) = (Git::new(project), ignored_in_the_way(project, branch));
     ensure!(lost.is_empty(), "{branch} adds files that are in the project folder already, where Git ignores them, so merging would replace them: {}. Move them away first. The project folder was not touched", lost.join(", "));
     // A user's `merge.ff=only` is about pulls, and would refuse every task once the project has moved on.
     let only = g.ask(&["config", "--get", "merge.ff"]).is_some_and(|v| v == "only");
-    g.out(&[&["merge", "--no-edit"][..], if only { &["--ff"] } else { &[] }, &[branch]].concat())
+    // The tree a merge of two sides should end with, to know what git wrote if it stops half way.
+    let tree = if g.ok(&["merge-base", "--is-ancestor", "HEAD", branch]) { None } else {
+        let out = g.out(&["merge-tree", "--write-tree", "--no-messages", "HEAD", branch])?;
+        String::from_utf8_lossy(&out.stdout).lines().next().map(str::to_owned).filter(|t| !t.is_empty())
+    };
+    let undo = crate::finish::Undo::note(project, tree.as_deref().unwrap_or(branch))?;
+    let merged = g.out(&[&["merge", "--no-edit"][..], if only { &["--ff"] } else { &[] }, &[branch]].concat())?;
+    if merged.status.success() { return Ok(()); }
+    if midway(project) { let _ = g.out(&["merge", "--abort"]); }
+    bail!("Git could not merge {branch} into {onto}. The project folder {}\n{}", undo.back(project), said(&merged))
 }
 
 pub(crate) fn remove_worktree(project: &Path, id: u32, force: bool) -> Result<Output> {
@@ -352,11 +361,7 @@ pub fn merge_with_review(db: &mut Board, id: u32, verdict: Option<&str>, evidenc
     let g = Git::new(&db.project);
     let onto = g.read(&["symbolic-ref", "--short", "HEAD"]).context("The project folder is not on a branch")?;
     ensure!(!midway(&db.project), "A merge is already under way in the project folder. Finish or abort it first");
-    let merged = merge_in_project(&db.project, &branch)?;
-    if !merged.status.success() {
-        if midway(&db.project) { let _ = g.out(&["merge", "--abort"]); }
-        bail!("Git could not merge {branch} into {onto}. The project folder is as it was.\n{}", said(&merged));
-    }
+    merge_in_project(&db.project, &branch, &onto)?;
     let head = g.read(&["rev-parse", "--short", "HEAD"])?;
     db.record(id, "merge", &format!("{branch} into {onto} at {head}"))?;
     crate::horizon::capture_outcome_warn(db, id, "merged", verdict, evidence, Some(&worktree));
