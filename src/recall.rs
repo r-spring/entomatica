@@ -16,9 +16,13 @@ const FILES: usize = 80;
 fn clip(s: &str, most: usize) -> String { truncate_chars(s, most, "…") }
 fn stamp(record: &Value) -> String { fnv1a_hex(record.to_string().as_bytes()) }
 
+/// Whether a finish or merge event says that the work landed: "BRANCH into BRANCH at COMMIT". One that
+/// says where a Finish stopped can have the same word in it.
+pub(crate) fn landed(data: &str) -> bool { data.contains(" into ") && !data.starts_with("stopped while ") }
+
 fn ending(db: &Board, id: u32) -> Result<(&'static str, Option<String>)> {
     if let Some(ev) = [db.newest(id, "finish")?, db.newest(id, "merge")?].into_iter().flatten()
-        .filter(|e| e.data.contains(" into ")).max_by_key(|e| e.id)
+        .filter(|e| landed(&e.data)).max_by_key(|e| e.id)
     {
         let commit = ev.data.rsplit_once(" at ").map(|(_, r)| r)
             .map(|r| r.chars().take_while(char::is_ascii_hexdigit).collect::<String>()).filter(|c| !c.is_empty());
@@ -83,7 +87,7 @@ pub fn report(db: &mut Board) -> Result<Value> {
         let mut s = db.conn().prepare("SELECT task, kind, data FROM events WHERE kind IN ('finish','merge','discard')")?;
         for row in s.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
             let (tid, kind, data) = row?;
-            if (kind == "finish" || kind == "merge") && data.contains(" into ") {
+            if (kind == "finish" || kind == "merge") && landed(&data) {
                 merged_ids.insert(tid, true);
             } else if kind == "discard" {
                 discarded_ids.insert(tid, true);

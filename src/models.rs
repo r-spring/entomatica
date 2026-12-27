@@ -171,7 +171,15 @@ fn resolve_checked(provider: &str, name: &str, listed: Option<&Listed>) -> (Stri
     }
     if every.contains(&low) && exact(provider, &low) { return (low, None, false); }
     let found = match (provider, parse(provider, &low)) {
-        ("claude", Some((f, v))) if v.is_empty() => newest(provider, &f, &offered.iter().map(|id| undated(id).into_owned()).collect::<Vec<_>>()),
+        ("claude", Some((f, v))) if v.is_empty() => {
+            // One listed both with and without a mark such as [1m] is taken as it was asked for.
+            let mark = split_bracket(&low).1;
+            let ids: Vec<String> = offered.iter().map(|id| undated(id).into_owned()).collect();
+            newest(provider, &f, &ids).map(|top| {
+                let asked = format!("{}{}", split_bracket(&top).0, mark.unwrap_or_default());
+                if ids.contains(&asked) { asked } else { top }
+            })
+        }
         ("claude", Some(_)) => {
             let full = if low.starts_with("claude-") { low.clone() } else { format!("claude-{low}") };
             let want = undated(&full);
@@ -750,6 +758,16 @@ mod tests {
         let all = kept().unwrap();
         assert_eq!((all["claude"].models.len(), all["codex"].models.len(), all.contains_key("grok")), (2, 2, false));
     }
+    #[test]
+    fn a_family_name_picks_the_long_context_only_when_it_is_asked_for() {
+        let models = ["claude-opus-5-6", "claude-opus-5-6[1m]", "claude-opus-5-5"].map(|id| Model { id: id.into(), ..Model::default() }).to_vec();
+        let listed = Listed { models, ..Listed::default() };
+        assert_eq!(["opus", "opus[1m]"].map(|name| resolve("claude", name, Some(&listed)).0), ["claude-opus-5-6", "claude-opus-5-6[1m]"]);
+        // Listed only with it, that is the one there is.
+        let only = Listed { models: vec![Model { id: "claude-opus-5-6[1m]".into(), ..Model::default() }], ..Listed::default() };
+        assert_eq!(resolve("claude", "opus", Some(&only)).0, "claude-opus-5-6[1m]");
+    }
+
     #[test]
     fn antigravity_orchestrator_catalog_and_settings_use_listed_models_and_efforts() {
         let listed = Listed {

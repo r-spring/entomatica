@@ -497,6 +497,13 @@ fn four_provider_receipts_discard_miss_cli_and_follow() {
 #[test]
 fn passive_telemetry_off_by_default_then_advise_control_insights_and_backfill() {
     let env = Env::new();
+    // A repository of its own: without one, Finish below would act on the one these tests are in.
+    env.git_ok(&["init", "-b", "main"]);
+    env.git_ok(&["config", "user.name", "Test User"]);
+    env.git_ok(&["config", "user.email", "test@users.noreply.github.com"]);
+    fs::write(env.project.join("README.md"), "hello\n").unwrap();
+    env.git_ok(&["add", "README.md"]);
+    env.git_ok(&["commit", "-m", "init"]);
     env.run_ok(&["init"]);
 
     // 1. Default OFF: adding and completing a task writes zero telemetry or outcomes.

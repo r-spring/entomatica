@@ -89,6 +89,18 @@ pub fn line(program: &Path, args: &[String]) -> Result<(String, Vec<String>)> {
     Ok((text(&shell)?, all))
 }
 
+/// From here on this process loads libraries only from Windows and its own folder. The terminal library
+/// asks for `conpty.dll` by its bare name, and a session's holder runs in the project folder: one that
+/// came with a checkout would run as the holder.
+#[cfg(windows)]
+pub(crate) fn no_planted_libraries() {
+    #[link(name = "kernel32")] extern "system" { fn SetDefaultDllDirectories(flags: u32) -> i32; }
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x1000;
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS); } // SAFETY: sets a flag of this process only.
+}
+#[cfg(not(windows))]
+pub(crate) fn no_planted_libraries() {}
+
 pub(crate) fn windowless(command: &mut Command) -> &mut Command {
     #[cfg(windows)] { use std::os::windows::process::CommandExt; command.creation_flags(0x0800_0000); }
     command
@@ -351,4 +363,41 @@ fn stat(pid: libc::pid_t) -> Option<(bool, libc::pid_t, u64)> {
 fn started_at(pid: libc::pid_t) -> Option<u64> {
     #[cfg(target_os = "linux")] { stat(pid).filter(|&(z, _, _)| !z).map(|(_, _, s)| s) }
     #[cfg(not(target_os = "linux"))] { let _ = pid; None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "run by the test below, in a folder of its own"]
+    fn loads_what_lies_in_its_folder() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+            fn FreeLibrary(module: *mut std::ffi::c_void) -> i32;
+        }
+        let name: Vec<u16> = "ento-planted.dll\0".encode_utf16().collect();
+        // SAFETY: a copy of Windows' own version.dll, loaded and let go.
+        unsafe {
+            let before = LoadLibraryW(name.as_ptr());
+            assert!(!before.is_null(), "Windows no longer looks in the folder a program runs in");
+            FreeLibrary(before);
+            no_planted_libraries();
+            assert!(LoadLibraryW(name.as_ptr()).is_null(), "it was loaded from the project folder");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_library_in_the_project_folder_is_not_loaded() {
+        let folder = tempfile::tempdir().unwrap();
+        let system = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32");
+        std::fs::copy(system.join("version.dll"), folder.path().join("ento-planted.dll")).unwrap();
+        let mut command = Command::new(env::current_exe().unwrap());
+        command.args(["program::tests::loads_what_lies_in_its_folder", "--exact", "--ignored"]).current_dir(folder.path());
+        let out = windowless(&mut command).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    }
 }

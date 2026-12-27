@@ -59,6 +59,19 @@ pub fn read_settled(
     Some(Read { events, position: position + used as u64, seen })
 }
 
+/// Whether a prompt the record holds is the one that was sent. The record cuts a long text in the
+/// middle, where a line says how many bytes are gone. They were counted with the record's own line
+/// ends, and a letter the cut went through is lost with them, so the count may be a little off.
+fn same_prompt(recorded: &str, sent: &str) -> bool {
+    if recorded == sent { return true; }
+    let Some((head, (gone, tail))) = recorded.split_once("\n<truncated ")
+        .and_then(|(head, rest)| Some((head, rest.split_once(" bytes>\n")?))) else { return false };
+    let (head, tail) = (head.trim_end_matches('\u{fffd}'), tail.trim_start_matches('\u{fffd}'));
+    let Some(middle) = sent.strip_prefix(head).and_then(|rest| rest.strip_suffix(tail)) else { return false };
+    let near = |length: usize| gone.parse::<usize>().is_ok_and(|gone| gone.abs_diff(length) <= 8);
+    near(middle.len()) || near(middle.len() + middle.matches('\n').count())
+}
+
 pub fn begun(root: &Path, prompt: &str, from: i64, to: i64) -> Vec<String> {
     let mut skip = HashMap::new();
     begun_cached(root, prompt, from, to, &mut skip)
@@ -88,7 +101,7 @@ pub fn begun_cached(
             continue;
         }
         let raw = text(step.get("content"));
-        if flat(&unwrap_user_request(&raw)) != wanted && flat(&raw) != wanted {
+        if !same_prompt(&flat(&unwrap_user_request(&raw)), &wanted) && flat(&raw) != wanted {
             if skip.len() < MAX_SKIP_CACHE { skip.insert(id, stamp); }
             continue;
         }
@@ -279,6 +292,35 @@ mod tests {
             })
             .collect();
         assert_eq!(said, ["Checking git status", "Running echo \"hi\"", "Reading a.md", "Checking git log", "Checking git status --short"]);
+    }
+
+    // The record keeps the first and the last 2048 bytes of a long text, and between them a line
+    // that says how many are gone. A quarter of real first prompts are that long.
+    #[test]
+    fn a_conversation_begun_with_a_long_prompt_is_found() {
+        let root = tempfile::tempdir().unwrap();
+        let at = parse_iso8601_secs("2026-12-21T18:50:00Z").unwrap();
+        let long = |middle: &str| format!("Fix the shed.\n{}{middle}{}\nThen paint it.", "One more plank.\n".repeat(200), "And a nail.\n".repeat(200));
+        let recorded = |prompt: &str| {
+            let whole = format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T18:50:00Z.\n</ADDITIONAL_METADATA>");
+            let (head, tail) = (&whole.as_bytes()[..2048], &whole.as_bytes()[whole.len() - 2048..]);
+            format!("{}\n<truncated {} bytes>\n{}", String::from_utf8_lossy(head), whole.len() - 4096, String::from_utf8_lossy(tail))
+        };
+        for (id, kept) in [
+            ("plain", recorded(&long("Mind the cat."))),
+            // One whose lines end the Windows way, and one cut inside a letter.
+            ("windows", recorded(&long("Mind the cat.").replace('\n', "\r\n"))),
+            ("letters", recorded(&"é木".repeat(1500))),
+        ] {
+            write_step(root.path(), id, json!({ "type": "USER_INPUT", "created_at": "2026-12-21T18:50:00Z", "content": kept }));
+        }
+        let find = |prompt: &str| { let mut ids = begun(root.path(), prompt, at - 60, at + 60); ids.sort(); ids };
+        assert_eq!(find(&long("Mind the cat.")), ["plain", "windows"]);
+        assert_eq!(find(&"é木".repeat(1500)), ["letters"]);
+        // What is gone was longer than this one has there, or the text around it is another.
+        assert!(find(&long("Mind the cat, the dog and all of the hens.")).is_empty());
+        assert!(find(&long("Mind the cat.").replace("shed", "gate")).is_empty());
+        assert!(find("Fix the shed.").is_empty());
     }
 
     #[test]

@@ -408,6 +408,9 @@ pub(crate) fn ask(db: &Board, call: &Call, asking: &str, tag: &str, extra: Value
     Ok(Asked { answer, label: format!("{calling} {}", call.model), sign_in, file, receipt })
 }
 
+/// The title in an answer: its words, or its `title`. An answer such as {"error": "..."} has none.
+fn titled(ans: &Value) -> Option<String> { hooks::fitting(ans.as_str().or(ans["title"].as_str())?) }
+
 pub fn title(db: &mut Board, id: u32, ask: &Ask) -> Result<u8> {
     let task = db.task(id)?;
     let own = if HELPERS.contains(&task.provider.as_str()) { task.provider.as_str() } else { "claude" };
@@ -425,8 +428,7 @@ pub fn title(db: &mut Board, id: u32, ask: &Ask) -> Result<u8> {
     let asked = self::ask(db, &call, &format!("for a title for task #{id}"), &format!("title-{id}"), json!({ "task": id, "title": null }))?;
     let (found, failure) = match &asked.answer {
         Ok(ans) => {
-            let raw = match ans { Value::String(s) => s.clone(), _ => ans["title"].as_str().map_or_else(|| ans.to_string(), str::to_owned) };
-            match hooks::fitting(&raw) { Some(t) => (Some(t), None), None => (None, Some(("unusable", "the answer is not one line of 1 to 80 characters".to_owned()))) }
+            match titled(ans) { Some(t) => (Some(t), None), None => (None, Some(("unusable", "the answer is not one line of 1 to 80 characters".to_owned()))) }
         }
         Err((o, w)) => (None, Some((*o, w.clone()))),
     };
@@ -452,4 +454,15 @@ pub fn title(db: &mut Board, id: u32, ask: &Ask) -> Result<u8> {
     println!("\n{said}\nReceipt: {}", file.display());
     kept?;
     Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_title_is_never_the_answer_around_it() {
+        assert_eq!([json!("Fix the shed"), json!({ "title": "Fix the shed" })].map(|a| titled(&a)), [Some("Fix the shed".to_owned()), Some("Fix the shed".to_owned())]);
+        assert_eq!([json!({ "error": "no" }), json!({}), json!({ "title": 7 })].map(|a| titled(&a)), [None, None, None]);
+    }
 }

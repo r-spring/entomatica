@@ -326,6 +326,29 @@ impl Drop for Sessions<'_> {
     }
 }
 
+// Typing one message into a session says nothing of the others: they are still unread.
+#[test]
+fn a_message_typed_in_leaves_the_others_unread() {
+    let temp = scratch("typed-");
+    let dir = &project(&temp);
+    std::fs::write(dir.join("session-test-root"), "fixture").unwrap();
+    ok(dir, &["init", "1"]);
+    ok(dir, &["add", "--place", "held", "One"]);
+    let _guard = Sessions(dir, &["1"]);
+    let program = fixture();
+    let mut args = vec!["start", "1", "--detach", "--"];
+    args.extend(program.iter().map(String::as_str));
+    ok(dir, &args);
+    until("the program's first line", || {
+        ok(dir, &["screen", "1"]).contains("fixture-ready")
+    });
+    let db = rusqlite::Connection::open(dir.join(".entomatica").join("board.sqlite3")).unwrap();
+    db.execute("INSERT INTO notes(task,body) VALUES (1,'Left before')", []).unwrap();
+    assert!(ok(dir, &["send", "1", "--text", "east"]).contains("Typed into #1"));
+    let unread = ok(dir, &["receive", "1"]);
+    assert!(unread.contains("Left before") && !unread.contains("east"), "{unread}");
+}
+
 // A session the command holds: started detached, read, typed into and stopped from other
 // processes, and shown in a second terminal that attaches after the program began.
 #[test]

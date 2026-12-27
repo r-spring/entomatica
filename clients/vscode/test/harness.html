@@ -361,6 +361,7 @@ window.acquireVsCodeApi = () => {
   let kept;
   if (query.get('open') || query.get('compose') || query.get('state')) kept = { boardUi: { sel: query.get('open') || null, compose: !!query.get('compose'), stateFilter: query.get('state') || '' } };
   if (query.get('title') && kept) kept.draft = { title: query.get('title') };
+  if (query.get('draft') && kept) kept.draft = JSON.parse(query.get('draft'));
   return {
     postMessage(message) {
       sent.push(message);
