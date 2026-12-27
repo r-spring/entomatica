@@ -253,13 +253,21 @@ fn repeat_stop_trips_only_when_the_preference_is_above_zero() {
     assert_eq!(count(&board(&dir), 1, "paused_repeating"), 0);
     same_call(&dir, 1);
     let db = board(&dir);
-    // With no live owner/PID, stop fails honestly and logs `repeat_stop_failed` instead of `paused_repeating`.
-    assert_eq!(count(&db, 1, "paused_repeating"), 0);
-    assert_eq!(count(&db, 1, "repeat_stop_failed"), 1);
+    // Unowned session is auto-settled to Review by `ask_stop()` (18b6dfa), logging `paused_repeating`.
+    assert_eq!(count(&db, 1, "paused_repeating"), 1);
+    assert_eq!(count(&db, 1, "repeat_stop_failed"), 0);
     let line: String = db
-        .query_row("SELECT data FROM events WHERE task=1 AND kind='repeat_stop_failed'", [], |r| r.get(0))
+        .query_row("SELECT data FROM events WHERE task=1 AND kind='paused_repeating'", [], |r| r.get(0))
         .unwrap();
     assert!(line.contains("Bash"), "{line}");
+    let win: String = db
+        .query_row("SELECT value FROM facts WHERE task=1 AND key='repeat.window'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(win, "[]");
+    let state: String = db
+        .query_row("SELECT state FROM tasks WHERE id=1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(state, "review");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -532,7 +540,7 @@ fn status_line_shows_asked_and_chat_read_does_not_create_db() {
     ok(&dir, &["init", "2"]);
     ok(&dir, &["add", "NeedsUser"]);
     board(&dir)
-        .execute("UPDATE tasks SET state='running', attention='asked', attempt=1, began=unixepoch() WHERE id=1", [])
+        .execute("UPDATE tasks SET state='running', attention='asked', attempt=1, pid=?1, began=unixepoch() WHERE id=1", [std::process::id()])
         .unwrap();
 
     let line = ok(&dir, &["status-line", "1"]);

@@ -16,13 +16,6 @@ pub fn dir() -> Result<PathBuf> {
             let chosen = PathBuf::from(g);
             ensure!(chosen.is_absolute(), "ENTOMATICA_HOME must be a full path");
             ensure!(!path::is_unc_path(&chosen), "ENTOMATICA_HOME must be a local path");
-            if env::var_os("ENTOMATICA_TASK").is_some() {
-                let default = user()?.join(".entomatica");
-                ensure!(
-                    path::norm_key(&chosen) == path::norm_key(&default),
-                    "ENTOMATICA_HOME cannot be overridden inside a task session"
-                );
-            }
             chosen
         }
         None => user()?.join(".entomatica"),

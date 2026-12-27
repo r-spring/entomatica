@@ -626,7 +626,7 @@ fn f225_sweep_plan_enumerates_orphans_and_requires_confirmation() {
     assert!(refused.is_err());
     assert!(wt_orphan.exists());
 
-    // Unforced confirmed execution refuses dirty unregistered folder (WP-09).
+    // Unforced confirmed execution refuses dirty unregistered folder (WP-09) while deleting merged branch.
     let refused_dirty = execute_sweep_plan(
         dir.path(),
         &plan,
@@ -634,22 +634,24 @@ fn f225_sweep_plan_enumerates_orphans_and_requires_confirmation() {
     )
     .expect("confirmed sweep keeps dirty orphan");
     assert!(refused_dirty.removed_worktrees.is_empty());
+    assert_eq!(refused_dirty.deleted_branches, vec!["entomatica/2".to_owned()]);
+    assert_eq!(
+        refused_dirty.skipped_unmerged_branches,
+        vec!["entomatica/3".to_owned()]
+    );
     assert!(wt_orphan.exists());
 
-    // Forced confirmed execution removes orphan worktree + merged branch, preserves active + unmerged branch!
+    // Forced confirmed execution removes orphan worktree, preserves active + unmerged branch!
+    let plan2 = sweep_plan(dir.path(), &tasks, &SweepOptions::default())
+        .expect("sweep_plan after unforced");
     let exec = execute_sweep_plan_forced(
         dir.path(),
-        &plan,
-        &ConfirmAction::yes(&plan.confirmation_token),
+        &plan2,
+        &ConfirmAction::yes(&plan2.confirmation_token),
         true,
     )
     .expect("confirmed forced sweep");
     assert_eq!(exec.removed_worktrees, vec![wt_orphan.clone()]);
-    assert_eq!(exec.deleted_branches, vec!["entomatica/2".to_owned()]);
-    assert_eq!(
-        exec.skipped_unmerged_branches,
-        vec!["entomatica/3".to_owned()]
-    );
     assert!(!wt_orphan.exists());
     assert!(wt_active.exists());
     let remaining = run_git(dir.path(), &["branch", "--format=%(refname:short)"]);
