@@ -401,6 +401,15 @@ fn four_provider_receipts_discard_miss_cli_and_follow() {
         r#"{"session":{"inputTokens":400,"cachedReadTokens":100,"outputTokens":100,"totalTokens":500,"primaryModelId":"grok-4"}}"#,
     )
     .unwrap();
+    // Grok's hooks name updates.jsonl, which has no totals. Capture must read usage.json beside it.
+    let updates = grok_dir.join("updates.jsonl");
+    fs::write(&updates, "{}\n").unwrap();
+    env.board_db()
+        .execute(
+            "INSERT INTO facts(task,key,value) VALUES(?1,'transcript.path',?2)",
+            params![grok_id, updates.to_str().unwrap()],
+        )
+        .unwrap();
     env.run_ok(&[
         "discard",
         &grok_id.to_string(),
@@ -618,10 +627,22 @@ fn passive_telemetry_off_by_default_then_advise_control_insights_and_backfill() 
     env.git_ok(&["worktree", "add", "-b", &format!("entomatica/{fin_id}"), wt.to_str().unwrap()]);
     seed_task_session(&env, fin_id, "sess-fin", 1, "review");
     env.board_db().execute("UPDATE tasks SET stopped=1 WHERE id=?1", [fin_id]).unwrap();
+    // Its work is in main before Finish, which removes the folder. The size of the change is kept all the same.
+    fs::write(wt.join("field.txt"), "one\ntwo\n").unwrap();
+    env.git_ok(&["-C", wt.to_str().unwrap(), "add", "field.txt"]);
+    env.git_ok(&["-C", wt.to_str().unwrap(), "commit", "-m", "Rename a field"]);
+    env.git_ok(&["merge", "--ff-only", &format!("entomatica/{fin_id}")]);
     env.run_ok(&["finish", &fin_id.to_string(), "--pass"]);
+    let settled = fs::read_dir(&tel_dir).unwrap().flatten()
+        .flat_map(|e| fs::read_to_string(e.path()).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>())
+        .find(|v| v["event_kind"] == "task_settled" && v["task_id"] == fin_id).unwrap();
+    assert_eq!((&settled["files_changed"], &settled["insertions"], &settled["deletions"]), (&Value::from(1), &Value::from(2), &Value::from(0)));
     let rec = find_receipt_for_task(&env.horizon, fin_id).1;
     assert_eq!((&rec["interrupted"], &rec["human_review"]["verdict"]), (&Value::Bool(false), &Value::from("pass")));
     assert_eq!(counts(), (4, 3, 1));
+
+    // That task waits for GitHub's checks. This project has no remote, so asking says so and starts nothing.
+    assert!(env.run_err(&["horizon", "checks"]).contains("no Git remote named origin"));
 
     // Confirm no raw prompt text leaked into telemetry JSONL.
     let mut all_text = String::new();

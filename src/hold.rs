@@ -345,7 +345,7 @@ struct Session {
     master: Option<Box<dyn MasterPty + Send>>, writer: Option<Box<dyn Write + Send>>,
     killer: Box<dyn ChildKiller + Send + Sync>, child_pid: u32,
     parser: vt100::Parser, questions: Questions, clients: Vec<(u64, SyncSender<Vec<u8>>)>,
-    endpoint: Endpoint,
+    endpoint: Endpoint, _watching: Option<crate::procs::Watching>,
 }
 
 impl Drop for Session {
@@ -525,6 +525,7 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Resul
             Err(_) => thread::sleep(Duration::from_millis(50 * (retry + 1))),
         }
     }
+    let watching = crate::procs::watch(db, claim.id, claim.attempt, pid, false);
     let to = main.clone();
     thread::spawn(move || {
         let mut buf = [0u8; 16384];
@@ -538,5 +539,5 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Resul
     });
     let (to, token) = (main.clone(), SecretToken(endpoint.token.clone()));
     thread::spawn(move || serve(listener, token, to));
-    Ok((Session { master: Some(pair.master), writer: Some(writer), killer, child_pid: pid, parser: vt100::Parser::new(cells(size.rows), cells(size.cols), 5000), questions: Questions::default(), clients: Vec::new(), endpoint }, plan))
+    Ok((Session { master: Some(pair.master), writer: Some(writer), killer, child_pid: pid, _watching: watching, parser: vt100::Parser::new(cells(size.rows), cells(size.cols), 5000), questions: Questions::default(), clients: Vec::new(), endpoint }, plan))
 }

@@ -1122,7 +1122,7 @@ fn steps(db: &mut Board, id: u32, o: &Options, stage: &mut &'static str, done: &
     let cleanup = !o.keep_worktree && prune_worktree_on_finish(db);
     if cleanup {
         *stage = "removing the task's folder and branch";
-        if has_folder { remove_worktree_resilient(&project, id, &branch, &onto, o.kill_helpers, done)?; }
+        if has_folder { crate::horizon::keep_diff_stats(db, id, &folder(&project, id)); remove_worktree_resilient(&project, id, &branch, &onto, o.kill_helpers, done)?; }
         let deleted = git_out(&project, &["branch", drop_flag(&project, &branch), "--", &branch])?;
         ensure!(deleted.status.success(), "The work is in {onto} and the folder is removed. Git kept the branch {branch}\n{}", said(&deleted));
         done.push("removed its folder and branch, and pruned worktrees".into());
@@ -1164,6 +1164,8 @@ pub fn finish(db: &mut Board, id: u32, o: &Options) -> Result<()> {
     let _ = db.set_fact(id, "finish", &json!({"ok": true, "at": utime::now_u64(), "text": text}).to_string());
     println!("{text}");
     crate::horizon::capture_outcome_warn(db, id, "finished", o.verdict.as_deref(), o.evidence.as_deref(), pre_worktree.as_deref());
+    // The checks of tasks finished earlier have ended by now. Without gh or a network they wait for the next time.
+    let _ = crate::horizon::read_remote_checks(db);
     context_write_back(db, id);
     if let Some(dest) = vault_dest {
         let g = Git::new(&db.project);
@@ -1235,6 +1237,7 @@ pub fn close(db: &mut Board, id: u32) -> Result<String> {
     let _finish_lock = acquire_finish_lock(db.state_dir()).map_err(|e| refuse(format!("{e:#}")))?;
     let (onto, worktree) = match closable(db, id)? { Ok(f) => f, Err(why) => return Err(refuse(why)) };
     let (project, branch) = (db.project.clone(), format!("entomatica/{id}"));
+    crate::horizon::keep_diff_stats(db, id, &worktree);
     let removed = crate::session::remove_worktree(&project, id, false)?;
     if !removed.status.success() && !clear_leftover(&project, id, &branch)? {
         return Err(refuse(format!("git kept its folder, {}\n{}", plain(&folder(&project, id)).display(), said(&removed))));

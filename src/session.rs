@@ -523,10 +523,12 @@ pub fn run(db: &mut Board, chosen: Option<u32>, program: Program) -> Result<u8> 
     };
     if let Err(e) = db.running(&claim, child.id(), planned) { tell(&format!("Could not display the PID. Keeping this terminal attached until exit. {e}")); }
     record_pid_start(db, claim.id, claim.attempt, child.id());
+    let watching = crate::procs::watch(db, claim.id, claim.attempt, child.id(), false);
     let follower = heard.map(|p| p.follow(&db.project, claim.id, claim.attempt));
     let (code, end) = ending::wait(db, &claim, &mut child, true, |_| ())
         .map_err(|e| anyhow::anyhow!("Cannot confirm that the program stopped. Inspect task #{} before resolving it. {e}", claim.id))?;
     drop(follower);
+    drop(watching);
     match end {
         ending::End::Exited => db.finished(&claim, code)?,
         ending::End::Asked => {

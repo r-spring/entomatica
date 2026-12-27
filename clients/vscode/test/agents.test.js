@@ -2,7 +2,7 @@
 // The tree of a task's agents and an agent's log, as agents.js works them out before it draws them.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { forest, flatten, tally, tallyWords, pair, merge, inOrder, duration } = require('../media/board/agents.js');
+const { forest, flatten, tally, tallyWords, pair, merge, inOrder, duration, mergeProcs, procRows, procWords } = require('../media/board/agents.js');
 
 const agent = (id, parent, state = 'completed', started = 0) => ({ id, parent, state, started, title: id });
 const boardOf = (lists) => new Map(Object.entries(lists).map(([task, list]) => [task, new Map(list.map((a) => [a.id, a]))]));
@@ -37,4 +37,16 @@ test('a log puts each answer with its call, and pages read in any order fall int
   assert.deepEqual(parts.map((p) => [p.key, p.results?.map((r) => r.o)]), [['10:0', undefined], ['20:0', [40]], ['30:0', [50]], ['60:0', undefined]]);
   // An answer whose call is on a page not read yet stands alone.
   assert.equal(pair([entry(40, 'result', { call: 'c1' })])[0].one.kind, 'result');
+});
+
+test('processes merge by id, and a running one hangs under the nearest shown one above it', () => {
+  const proc = (id, parent, state = 'running', started = 0) => ({ id, parent, state, started });
+  const names = (kept, all) => procRows(kept.rows, all).map((r) => [r.node.agent.id, r.lines.length]);
+  let kept = mergeProcs(undefined, { reset: true, hidden: 2, processes: [proc('sh', null, 'running', 1), proc('npm', 'sh', 'ended', 2), proc('node', 'npm', 'running', 3), proc('lone', 'lost', 'running', 4)] });
+  assert.deepEqual(names(kept, false), [['sh', 0], ['node', 1], ['lone', 0]]);
+  assert.deepEqual(names(kept, true), [['sh', 0], ['npm', 1], ['node', 2], ['lone', 0]]);
+  assert.equal(procWords(kept), '3 running · 3 ended');
+  kept = mergeProcs(kept, { reset: false, hidden: 2, processes: [proc('sh', null, 'ended', 1)], gone: ['lone'] });
+  assert.deepEqual(names(kept, false), [['node', 0]]);
+  assert.deepEqual(names(mergeProcs(kept, { reset: true, processes: [] }), true), []);
 });

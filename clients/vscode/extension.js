@@ -786,7 +786,7 @@ const getAgyAgent = () => agyAgent || (agyAgent = new http.Agent({ keepAlive: tr
 const destroyAgyAgent = () => { if (agyAgent) { agyAgent.destroy(); agyAgent = undefined; } };
 const sinkVisible = (s) => !s || typeof s.visible !== 'function' || s.visible() !== false;
 const DEFER_WHEN_HIDDEN = new Set([
-  'state', 'board', 'events', 'screen', 'agents', 'detail', 'changes', 'conflicts',
+  'state', 'board', 'events', 'screen', 'agents', 'processes', 'detail', 'changes', 'conflicts',
   'usage', 'limits', 'finishLog', 'finishing', 'pendingFinishes',
   'prefs', 'look', 'accounts', 'prompts', 'models', 'chat', 'prList', 'prStatus', 'horizon', 'agent_log',
 ]);
@@ -837,14 +837,14 @@ class Client {
     Object.assign(this, {
       context, sinks: new Set(), terminals: new Map(), terminalStarts: new Map(), views: new Set(), channels: new Map(), panelCache: new Map(),
       state: undefined, sent: '', feed: undefined, starting: false, pushed: undefined, noFeed: '', command: '',
-      retries: 0, refused: 0, reading: false, again: false, ticks: 0, watching: '', detailing: '', listing: 0, lastPollJson: '',
+      retries: 0, refused: 0, reading: false, again: false, ticks: 0, watching: '', detailing: '', processing: '', listing: 0, lastPollJson: '',
       jobs: new Map(), refines: new Map(), refineHeld: [], signIns: new Map(), sides: new Map(), transcripts: new Map(),
       syncing: false, syncQueue: [], telling: undefined, lookWork: [], partsTold: '', settingsShown: false, lookBusy: false, prefs_: Promise.resolve(),
       asked: undefined, panel: undefined, dueAsked: new Set(), dueRunning: new Set(),
       ending: new AbortController(), fileRuns: new Set(), dictation: undefined, dictationItem: undefined, dictatingShown: false, speechRecorder: undefined,
       agyHost: undefined, agyPanel: undefined, owners: new Map(), panelStarting: new Set(), agyTabs: new Map(), claudeTabs: new WeakMap(), agyFollow: undefined, followingPanels: false, followPanelsAgain: false,
       reconcilingPanels: false, reconcileTimer: undefined, agyReconcileWoke: false,
-      finishLogs: new Map(), finishingIds: new Set(), finishing: new Map(), pendingFinishes: new Map(), finishQueue: Promise.resolve(), goingOn: new Set(),
+      finishLogs: new Map(), finishingIds: new Set(), gradeSkipped: new Set(), finishing: new Map(), pendingFinishes: new Map(), finishQueue: Promise.resolve(), goingOn: new Set(),
       conflicts: null, conflictsBusy: false, conflictsPending: false, conflictsTimer: undefined, conflictsSig: '',
       codexSeen: relaySetting(vscode, CODEX_SEC, CODEX_KEY), codexWriting: false, codexShown: '', grokShown: '', codexDone: '', codexLastWhy: '', codexAttemptedAt: 0, grokKept: '',
       horizonStatus: undefined, horizonAutoAttempted: new Set(), scheduleTimer: undefined, scheduleTaking: new Set(), runReads: new Map(),
@@ -1107,7 +1107,7 @@ class Client {
     if (this.goingOn) this.goingOn.clear();
     Object.assign(this, {
       board: undefined, command: '', dueAsked: new Set(), dueRunning: new Set(), taskById: new Map(), taskByIdBoard: undefined, trusted: false, events: [], prefs: {}, policySynced: new Map(), look: undefined, accounts: [],
-      screens: new Map(), details: new Map(), conflicts: null, conflictsPending: false, conflictsTimer: undefined, conflictsSig: '', agents: new Map(), prompts: undefined, models: undefined,
+      screens: new Map(), details: new Map(), conflicts: null, conflictsPending: false, conflictsTimer: undefined, conflictsSig: '', agents: new Map(), processes: new Map(), prompts: undefined, models: undefined,
       modelAsks: new Map(), modelFails: new Map(), limits: undefined, usage: undefined, moved: new Set(),
       pendingMoves: new Map(), pendingFinishes: new Map(), horizonStatus: undefined, closing: new Map(), scheduleTimer: undefined,
       reconcileTimer: undefined, agyFollow: undefined, followingPanels: false, followPanelsAgain: false,
@@ -1249,6 +1249,7 @@ class Client {
     for (const s of this.screens.values()) send(s);
     for (const d of this.details.values()) send(d);
     for (const [id, agents] of this.agents) send({ type: 'agents', id, reset: true, agents: [...agents.values()], gone: [] });
+    for (const s of this.sinks) if (s.webview === webview) this.sendProcesses(s, s.procs);
     if (flush || this.finishing.size) send({ type: 'finishing', active: Object.fromEntries(this.finishing) });
     if (flush || this.pendingFinishes.size) send({ type: 'pendingFinishes', active: this.pendingFinishesSnapshot() });
     for (const [id, log] of this.finishLogs.entries()) send({ type: 'finishLog', id, log });
@@ -1283,7 +1284,7 @@ class Client {
     try { child = cp.spawn(at.cli, ['--project', at.root, 'follow', '--events', String(LIM.backlog)], { cwd: at.root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch (e) { return this.feedRefused('The entomatica command could not be started: ' + reason(e)); }
     const feed = { child, root: at.root, cli: at.cli, installed: installed(at.cli), greeted: false, live: false, said: '', lastBoardLine: '' };
-    this.feed = feed; this.starting = true; this.watching = ''; this.detailing = '';
+    this.feed = feed; this.starting = true; this.watching = ''; this.detailing = ''; this.processing = '';
     pipeFeedLines(child.stdout, (raw) => {
       if (feed !== this.feed) return;
       if (raw === feed.lastBoardLine && this.state?.mode === 'board') return;
@@ -1305,7 +1306,7 @@ class Client {
         if (m.protocol !== 1) { this.stopFeed(); this.forget(); return this.setState({ mode: 'error', error: 'The entomatica command is newer than this extension. Update this extension.' }); }
         feed.greeted = true; this.pushed = true; this.command = typeof m.command === 'string' ? m.command : ''; this.codexAttemptedAt = 0;
         if (this.swapped) { this.swapped = false; if (vscode.window.setStatusBarMessage) vscode.window.setStatusBarMessage(`Entomatica: now using command ${this.command || 'from before version numbers'}`, 10000); }
-        this.askDetails(); this.agents.clear(); this.post({ type: 'agentsClear' }); this.askAgents();
+        this.processes.clear(); this.askDetails(); this.askProcs(); this.agents.clear(); this.post({ type: 'agentsClear' }); this.askAgents();
         this.readPrompts(); this.readModels(); this.readChat(true); this.claudeByItself(); this.grokByItself();
         return;
       case 'board': {
@@ -1353,6 +1354,16 @@ class Client {
         if (kept.size) this.agents.set(m.id, kept); else this.agents.delete(m.id);
         break;
       }
+      // Only for the pages that show this task's processes, and kept only as long.
+      case 'processes': {
+        if (!positive(m.id) || !Array.isArray(m.processes) || !this.processing.split(',').includes(String(m.id))) return;
+        const rows = (!m.reset && this.processes.get(m.id)?.rows) || new Map();
+        for (const p of m.processes) if (p && typeof p.id === 'string') rows.set(p.id, p);
+        for (const id of Array.isArray(m.gone) ? m.gone : []) rows.delete(id);
+        this.processes.set(m.id, { watched: m.watched, shared: m.shared, hidden: m.hidden, rows });
+        for (const s of this.sinks) if (s.procs.includes(m.id)) { if (sinkVisible(s)) s.webview.postMessage(m); else s.dirty = true; }
+        return;
+      }
       case 'horizon':
         this.horizonStatus = isObj(m.horizon) ? m.horizon : undefined;
         this.horizonEnsureAuto();
@@ -1391,7 +1402,7 @@ class Client {
   syncFeedIds(field, cache, send) {
     const ids = [];
     for (const s of this.sinks) if (sinkVisible(s)) for (const id of s[field]) if (!ids.includes(id) && ids.length < LIM.watched) ids.push(id);
-    const key = ids.join(','), tracked = field === 'watch' ? 'watching' : 'detailing';
+    const key = ids.join(','), tracked = { watch: 'watching', detail: 'detailing', procs: 'processing' }[field];
     if (key === this[tracked]) return;
     this[tracked] = key;
     for (const id of [...cache.keys()]) if (!ids.includes(id)) cache.delete(id);
@@ -1411,8 +1422,12 @@ class Client {
     };
     await Promise.all([next(), next(), next()]);
   }
-  watch() { this.askDetails(); this.syncFeedIds('watch', this.screens, (ids) => this.ask({ type: 'watch', ids, lines: LIM.screenLines })); }
+  sendProcesses(sink, ids) {
+    for (const id of ids) { const p = this.processes.get(id); if (p) sink.webview.postMessage({ type: 'processes', id, reset: true, watched: p.watched, shared: p.shared, hidden: p.hidden, processes: [...p.rows.values()], gone: [] }); }
+  }
+  watch() { this.askDetails(); this.askProcs(); this.syncFeedIds('watch', this.screens, (ids) => this.ask({ type: 'watch', ids, lines: LIM.screenLines })); }
   askDetails() { if (this.feed && this.feed.greeted && this.has('finishing')) this.syncFeedIds('detail', this.details, (ids) => this.ask({ type: 'detail', ids })); }
+  askProcs() { if (this.feed && this.feed.greeted) this.syncFeedIds('procs', this.processes, (ids) => this.ask({ type: 'processes', ids })); }
   askAgents() {
     const open = [];
     for (const { agent } of this.sinks) if (agent && open.length < LIM.watched && !open.some((a) => a.id === agent.id && a.agent === agent.agent)) open.push(agent);
@@ -2290,7 +2305,10 @@ class Client {
     if (!task || !this.guard(VER.finishing, 'Finish')) return;
     if (this.finishingIds.has(id)) return this.finishOutput().show(true);
     const review = ['review', 'needs'].includes(laneOf(task)), wanted = this.finishPush();
-    if (review && (wanted !== 'ask' || !task.isolated)) return this.finishReview(id, { push: wanted === 'push', verdict: opts.verdict });
+    if (review && (wanted !== 'ask' || !task.isolated)) {
+      const verdict = await this.askGrade(task, opts.verdict);
+      return verdict === undefined ? undefined : this.finishReview(id, { push: wanted === 'push', verdict });
+    }
     if (!task.isolated) return void this.info(`task #${id} works in the project folder. Only a task with its own worktree can be finished.`);
     if (!review && IN_SESSION.includes(task.state)) return void this.info(`task #${id} is in a session. Finish it once the session has ended.`);
     const streams = review || this.has('finishVerbose'), checks = Array.isArray(this.details.get(id)?.checks) ? this.details.get(id).checks.length : 0;
@@ -4767,9 +4785,20 @@ class Client {
   }
   canGrade() { return this.horizonOn() && this.horizonStatus?.auto === true && this.horizonStatus.grading === true; }
   gradeTask(id, m = {}) { return this.canGrade() && ['pass', 'miss'].includes(m.verdict) ? this.run(['horizon', 'grade', String(id), m.verdict]) : undefined; }
+  // Asked as Finish is pressed, before anything is done. Closing it leaves the task as it was.
+  // Answers the grade, '' for none, or undefined for no Finish.
+  async askGrade(task, given) {
+    if (['pass', 'miss'].includes(given)) return given;
+    this.gradeSkipped.delete(task.id);
+    if (!this.canGrade() || task.grade || !this.part('msg.grade')) return '';
+    const a = await vscode.window.showInformationMessage(`Finish #${task.id} ${short(task.title)}: was the work good enough?`,
+      { modal: true, detail: 'Long Horizon keeps your answer beside the model and effort it ran with. Skip finishes it without one. Settings can turn this question off.' }, 'Pass', 'Miss', 'Skip');
+    if (a === 'Skip') this.gradeSkipped.add(task.id);
+    return a === 'Skip' ? '' : a ? a.toLowerCase() : undefined;
+  }
   // Says a task is finished. The grade is an offer: nothing waits for it, and closing the notice is an answer.
   finishedNote(id, text, verdict) {
-    if (verdict || !this.canGrade()) return void this.info(text);
+    if (this.gradeSkipped.delete(id) || verdict || !this.canGrade()) return void this.info(text);
     Promise.resolve(this.info(text, 'Pass', 'Miss')).then((a) => (a ? this.gradeTask(id, { verdict: a.toLowerCase() }) : undefined)).catch(() => {});
   }
   // Only once the board has said that nobody chose: until its status is here, a pause someone set is not known.
@@ -4790,6 +4819,7 @@ class Client {
   }
   async horizonInsights(m = {}, w) {
     if (!this.horizonOn() || !this.awake()) return;
+    if (this.canGrade()) await this.runQuiet(['horizon', 'checks', '--json'], 20000).catch(() => {});
     const data = await this.postCli(w, 'longHorizonInsights', ['horizon', 'insights', ...(m.allProjects === true ? ['--all-projects'] : []), '--json'], (d, o) => (d ? { ok: true, data: d } : { ok: false, error: o.ok ? 'Invalid Long Horizon insights response.' : o.error || 'Could not load Long Horizon insights.' }), { timeout: 20000 });
     if (data?.status) this.horizonSet(data.status);
   }
@@ -4923,7 +4953,7 @@ class Client {
   }
   attach(webview, visible, kind = 'sidebar') {
     webview.options = { enableScripts: true, localResourceRoots: [this.media()] };
-    const sink = { webview, visible: typeof visible === 'function' ? visible : () => true, watch: [], detail: [], kind: kind === 'editor' ? 'editor' : 'sidebar', offer: false, dirty: false, ready: false, held: [] };
+    const sink = { webview, visible: typeof visible === 'function' ? visible : () => true, watch: [], detail: [], procs: [], kind: kind === 'editor' ? 'editor' : 'sidebar', offer: false, dirty: false, ready: false, held: [] };
     this.sinks.add(sink);
     const l = webview.onDidReceiveMessage((m) => this.handle(m, webview).catch((e) => this.err(reason(e))));
     webview.html = this.html(webview, sink.kind);
@@ -5077,7 +5107,10 @@ const MESSAGE_HANDLERS = {
   showFinishOutput() { this.finishOutput().show(true); },
   edit(m, w, id) { return id ? this.edit(id, m.changes, w) : undefined; },
   finish(m, _, id) { return id ? this.finishTask(id, { verdict: m.verdict }) : undefined; },
-  finishLocal(m, _, id) { return id ? this.finishReview(id, { push: false, verdict: m.verdict }) : undefined; },
+  async finishLocal(m, _, id) {
+    const task = id && this.task(id), verdict = task && !this.finishingIds.has(id) ? await this.askGrade(task, m.verdict) : '';
+    return task && verdict !== undefined ? this.finishReview(id, { push: false, verdict }) : undefined;
+  },
   resolveConflicts(_, __, id) { return id ? this.resumeFixFinish(id, { prepareConflict: true }) : undefined; },
   reviewOpen(m, _, id) { return id ? vscode.commands.executeCommand(REVIEW_COMMANDS.open, { id, title: m.title }) : undefined; },
   reviewDiffWith(m, _, id) { return id ? vscode.commands.executeCommand(REVIEW_COMMANDS.diffWith, { id, title: m.title }) : undefined; },
@@ -5094,6 +5127,12 @@ const MESSAGE_HANDLERS = {
   speechSetup(m) { return this.speechSetup.handle(m); },
   history(m, w) { return this.readHistory(m.ids, w); },
   detail(m, w) { return setSinkIds(this, w, 'detail', m.ids, 'askDetails'); },
+  // A list unfolded here that another page already shows gets the processes known so far.
+  procs(m, w) {
+    const sink = [...this.sinks].find((s) => s.webview === w), had = sink?.procs || [];
+    setSinkIds(this, w, 'procs', m.ids, 'askProcs');
+    if (sink) this.sendProcesses(sink, sink.procs.filter((id) => !had.includes(id)));
+  },
   watch(m, w) { return setSinkIds(this, w, 'watch', m.ids, 'watch'); },
   agentOpen(m, w) { const s = [...this.sinks].find((x) => x.webview === w); if (s) { s.agent = positive(m.id) && typeof m.agent === 'string' ? { id: m.id, agent: m.agent } : undefined; return this.askAgents(); } },
   agentBefore(m) { return askAgentMsg(this, 'agent_before', m); },

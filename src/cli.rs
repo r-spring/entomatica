@@ -58,7 +58,7 @@ Board
   measure describe | fields | status | pause | resume | stop | delete | export [--events]
   measure start --provider P ... [--read-transcripts] [--count-starts] [--allow-unreviewed] [--keep 7|30|90]
   measure tag ID TAG | measure verdict ID pass|partial|rejected|withdrawn
-  deliver --every N | show ID [--json] | agents ID [AGENT] [--json] | reference ID [STAMP]
+  deliver --every N | show ID [--json] | agents ID [AGENT] [--json] | processes ID [--all] [--json] | reference ID [STAMP]
   search WORDS [--n N] [--done] [--files A,B] [--no-deleted] [--json [--docs]]
   errors [--n N] [--json|--clear] | events [ID] [--from N] | wait [--ids A,B] [--after N] [--timeout S]
   prompts [--json] | prompts save --name N (--prompt T|--prompt-file F) [--description D] [--context none|tasks|workspace] [--id ID] [--on|--off]
@@ -2309,6 +2309,11 @@ fn command() -> Result<u8> {
                     "Task #{id} runs in Claude's panel, which takes a whole line and no keys. Use  entomatica type {id} --text T --enter");
                 attach::type_in_panel(&mut db, id, &text)?;
             } else { attach::type_in(&db, id, &text, &keys, enter)?; }
+        }
+        "processes" => {
+            home::require(&db)?;
+            let (o, id) = Opts::parse_id(args, &[], &["all", "json"], "processes ID [--all] [--json]")?;
+            print!("{}", crate::procs::told(&db, id, o.has("all"), o.has("json"))?);
         }
         "agents" => {
             home::require(&db)?;

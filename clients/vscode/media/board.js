@@ -229,7 +229,7 @@ const DIRECT_MSG = {
 };
 for (const [types, fn] of [
   [["refining", "refined", "refineFailed"], (m) => takeRefine(m)],
-  [["agents", "agent_log", "agentsClear"], (m) => BoardAgents.receive(m)],
+  [["agents", "agent_log", "agentsClear", "processes"], (m) => BoardAgents.receive(m)],
   [["prList", "prConfig", "prSeen", "prTackled", "prTackleError", "prPreview", "prCreated", "prCreateError", "prStatus"], (m) => BoardPr.receive(m)],
   [["profileEditorResult", "profileEditorState"], (m) => typeof BoardProfileEditor === "object" && BoardProfileEditor.receive?.(m)],
 ]) for (const t of types) DIRECT_MSG[t] = fn;

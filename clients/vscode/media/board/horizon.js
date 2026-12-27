@@ -202,7 +202,7 @@ function renderHorizonInspector() {
       ? dataTable(["Bucket", "Episodes", "Unreviewed", "Retries", "Next Methodology Step"], gaps.map((g) => [g.bucket_key, g.episodes, g.unreviewed, g.retried, g.next_step]), "lh-tbl")
       : el("p", { cls: "lh-msg", text: "No settled telemetry episodes yet. Click Backfill completed tasks or finish tasks with Long Horizon on." })),
     sec("Observed Model Scorecard (Passive Telemetry)", rows.length
-      ? dataTable(["Model / Effort", "Tasks", "Pass / Miss", "Avg Turns", "Avg Tokens"], rows.map((r) => [`${r.provider} · ${r.model} (${r.effort})`, r.episodes, `${r.passes} / ${r.misses}`, Number.isFinite(r.mean_turns_tenths) ? (r.mean_turns_tenths / 10).toFixed(1) : "—", r.mean_tokens != null ? r.mean_tokens.toLocaleString() : "—"]), "lh-tbl")
+      ? dataTable(["Model / Effort", "Tasks", "Pass / Miss", "Signs of Trouble", "Checks Passed / Failed", "Avg Turns", "Avg Tokens"], rows.map((r) => [`${r.provider} · ${r.model} (${r.effort})`, r.episodes, `${r.passes} / ${r.misses}`, r.trouble ?? "—", r.checks_passed == null ? "—" : `${r.checks_passed} / ${r.checks_failed}`, Number.isFinite(r.mean_turns_tenths) ? (r.mean_turns_tenths / 10).toFixed(1) : "—", r.mean_tokens != null ? r.mean_tokens.toLocaleString() : "—"]), "lh-tbl")
       : el("p", { cls: "lh-msg", text: "Model scorecard fills automatically as tasks settle." })));
 }
 function openHorizonInspector() {

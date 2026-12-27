@@ -650,11 +650,11 @@ fn grok_found(record: &Path, small: &mut Small) -> Vec<Found> {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-pub struct Source { pub task: u32, pub kind: ProviderKind, pub path: PathBuf, pub live: bool }
-struct Tree { source: Source, records: HashMap<String, Record>, runs: HashMap<String, Runs>, small: Small, sent: BTreeMap<String, AgentView>, read: bool }
+pub struct Source { pub task: u32, pub kind: ProviderKind, pub path: PathBuf, pub live: bool, pub procs: PathBuf }
+struct Tree { source: Source, records: HashMap<String, Record>, runs: HashMap<String, Runs>, procs: crate::procs::Reader, unnamed: Vec<Run>, back: u64, small: Small, sent: BTreeMap<String, AgentView>, read: bool }
 
 impl Tree {
-    fn new(source: Source) -> Self { Self { source, records: HashMap::new(), runs: HashMap::new(), small: Small::default(), sent: BTreeMap::new(), read: false } }
+    fn new(source: Source) -> Self { Self { source, records: HashMap::new(), runs: HashMap::new(), procs: Default::default(), unnamed: Vec::new(), back: crate::cli_runs::MOST_READ, small: Small::default(), sent: BTreeMap::new(), read: false } }
     fn agy_found(&mut self, whole: u64) -> Vec<Found> {
         let Some(brain) = self.source.path.ancestors().nth(4).map(Path::to_owned) else { return Vec::new() };
         let (mut out, mut seen, mut open) = (Vec::new(), HashSet::new(), VecDeque::from([(String::new(), self.source.path.clone(), 0usize)]));
@@ -699,9 +699,15 @@ impl Tree {
         let owners: Vec<(String, PathBuf)> = std::iter::once((String::new(), self.source.path.clone()))
             .chain(found.iter().filter_map(|f| Some((f.id.clone(), f.path.clone()?)))).collect();
         self.runs.retain(|id, _| id.is_empty() || known.contains(id.as_str()));
-        for (id, path) in &owners { self.runs.entry(id.clone()).or_default().advance(kind, path, if id.is_empty() { crate::cli_runs::MOST_READ } else { whole }); }
+        for (id, path) in &owners { self.runs.entry(id.clone()).or_default().advance(kind, path, if id.is_empty() { self.back } else { whole }); }
         let now = now_u64();
-        let mut ran = Vec::new();
+        // A provider's program that a script started is named in no record, but it was seen to run.
+        if self.procs.advance(&self.source.procs) {
+            self.procs.news();
+            let named: Vec<&Run> = self.runs.values().flat_map(|r| &r.list).collect();
+            self.unnamed = self.procs.asking().filter(|p| !named.iter().any(|r| crate::procs::same_run(p, r.asked.provider, r.started, r.ended))).filter_map(Run::seen).collect();
+        }
+        let mut ran: Vec<(&str, &Run, State)> = self.unnamed.iter().map(|r| ("", r, r.state)).collect();
         for (owner, _) in &owners {
             let going = live && states.get(owner).is_none_or(|s| matches!(s, State::Running | State::Quiet));
             for run in &self.runs[owner].list { ran.push((owner.as_str(), run, run.now(live, going, now))); }
@@ -743,7 +749,7 @@ impl Tree {
         self.sent = all;
         line
     }
-    fn run(&self, id: &str) -> Option<&Run> { self.runs.values().flat_map(|r| &r.list).find(|r| r.id == id) }
+    fn run(&self, id: &str) -> Option<&Run> { self.runs.values().flat_map(|r| &r.list).chain(&self.unnamed).find(|r| r.id == id) }
     fn record_of(&self, agent: &str) -> Option<PathBuf> {
         let path = &self.records.get(agent)?.path;
         let full = path.with_file_name("transcript_full.jsonl");
@@ -814,7 +820,7 @@ impl Sources {
             if !self.kept.get(&t.id).is_some_and(|(s, a, u, f)| *s == t.session && *a == t.attempt && (f.is_some() || (!live && *u == t.updated))) {
                 self.kept.insert(t.id, (t.session.clone(), t.attempt, t.updated, record(db, t.id)));
             }
-            if let Some((kind, path)) = &self.kept[&t.id].3 { all.push((!live, std::cmp::Reverse(t.updated), Source { task: t.id, kind: *kind, path: path.clone(), live })); }
+            if let Some((kind, path)) = &self.kept[&t.id].3 { all.push((!live, std::cmp::Reverse(t.updated), Source { task: t.id, kind: *kind, path: path.clone(), live, procs: crate::procs::record(db.state_dir(), t.id, t.attempt) })); }
         }
         all.sort_by_key(|(rest, newest, _)| (*rest, *newest));
         let mut all: Vec<Source> = all.into_iter().map(|(.., s)| s).collect();
@@ -927,7 +933,7 @@ fn read(asked: &Receiver<Ask>, tell: &Sender<(&'static str, Value)>) {
                     let mut kept: HashMap<u32, Tree> = trees.drain(..).map(|t| (t.source.task, t)).collect();
                     trees = sources.into_iter().map(|source| match kept.remove(&source.task) {
                         Some(mut t) if t.source.path == source.path => { t.read &= t.source.live == source.live; t.source = source; t }
-                        old => { let mut t = Tree::new(source); t.sent = old.map(|o| o.sent).unwrap_or_default(); t }
+                        old => { let mut t = Tree::new(source); t.back = crate::cli_runs::FEED_READ; t.sent = old.map(|o| o.sent).unwrap_or_default(); t }
                     }).collect();
                     for (id, t) in kept { if !t.sent.is_empty() && tell.send(("agents", json!({ "id": id, "reset": true, "agents": [], "gone": [] }))).is_err() { return; } }
                 }
@@ -978,7 +984,7 @@ fn read(asked: &Receiver<Ask>, tell: &Sender<(&'static str, Value)>) {
 
 fn list_views(db: &Board, id: u32, live: bool, rollouts: &mut Rollouts) -> Vec<AgentView> {
     let Some((kind, path)) = record(db, id) else { return Vec::new() };
-    let mut all: Vec<AgentView> = Tree::new(Source { task: id, kind, path, live }).look(rollouts).into_values().collect();
+    let mut all: Vec<AgentView> = Tree::new(Source { task: id, kind, path, live, procs: db.processes(id) }).look(rollouts).into_values().collect();
     all.sort_by(|a, b| a.started.unwrap_or(u64::MAX).cmp(&b.started.unwrap_or(u64::MAX)).then_with(|| a.id.cmp(&b.id)));
     let mut children: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
     for (idx, a) in all.iter().enumerate() { children.entry(a.parent.as_deref()).or_default().push(idx); }
@@ -1047,7 +1053,7 @@ fn plain(text: &str) -> String { text.chars().filter(|c| matches!(c, '\n' | '\t'
 
 pub fn log(db: &Board, id: u32, live: bool, agent: &str) -> Result<Vec<Entry>> {
     let (kind, path) = record(db, id).with_context(|| format!("#{id} has no session record to read"))?;
-    let mut tree = Tree::new(Source { task: id, kind, path, live });
+    let mut tree = Tree::new(Source { task: id, kind, path, live, procs: db.processes(id) });
     let all = with_rollouts_cache(|rollouts| tree.look(rollouts));
     let mut hits = all.keys().filter(|k| k.starts_with(agent));
     let found = match (hits.next(), hits.next()) {

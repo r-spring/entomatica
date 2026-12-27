@@ -4,7 +4,7 @@
 use crate::agents::{self, Ask};
 use crate::board::{Board, Endpoint, Snapshot};
 use crate::transcripts::TranscriptCursor;
-use crate::{attach, home, limits, session, usage};
+use crate::{attach, home, limits, procs, session, usage};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -508,6 +508,8 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
     let (mut screens, mut screened) = (Screens::new(), Instant::now());
     let (mut sent_details, mut readers) = (HashMap::new(), HashMap::new());
     let (ask, told) = agents::watch();
+    let (mut unfolded, mut processed) = (Vec::new(), None::<Instant>);
+    let mut processes: HashMap<u32, procs::Shown> = HashMap::new();
     let (mut sources, mut sourced) = (agents::Sources::default(), false);
     loop {
         let first = match requests.recv_timeout(TICK) {
@@ -521,10 +523,11 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
             match serde_json::from_slice::<Request>(&line) {
                 Ok(r) if r.kind == "watch" => { push_uniq(&mut watched, r.ids); lines = r.lines.unwrap_or(0).min(MAX_WATCH_LINES); screens.retain_watched(&watched); rescreen = true; }
                 Ok(r) if r.kind == "detail" => { push_uniq(&mut opened, r.ids); sent_details.clear(); reopened = true; }
+                Ok(r) if r.kind == "processes" => { push_uniq(&mut unfolded, r.ids); processes.retain(|id, _| unfolded.contains(id)); processed = None; }
                 Ok(r) if r.kind == "agent_open" => { let _ = ask.send(Ask::Open(r.open.into_iter().map(|a| (a.id, a.agent)).collect())); }
                 Ok(r) if r.kind == "agent_before" => { let _ = ask.send(Ask::Before(r.id, r.agent, r.o)); }
                 Ok(r) if r.kind == "agent_entry" => { let _ = ask.send(Ask::Entry(r.id, r.agent, r.o, r.i)); }
-                Ok(r) if r.kind == "refresh" => { let _ = ask.send(Ask::Again); sent_details.clear(); refresh = true; }
+                Ok(r) if r.kind == "refresh" => { let _ = ask.send(Ask::Again); sent_details.clear(); processes.clear(); refresh = true; }
                 Ok(_) => {}
                 Err(e) => feed.error(format!("Unreadable request: {e}"))?,
             }
@@ -591,6 +594,17 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
             if let Some(all) = sent_board.sent.as_ref().and_then(|(b, _)| sources.changed(db, b)) { let _ = ask.send(Ask::Sources(all)); }
         }
         while let Ok((k, l)) = told.try_recv() { feed.send(k, &l)?; }
+        // Processes are read only where a client shows them, and only once a second.
+        if !unfolded.is_empty() && processed.is_none_or(|at| at.elapsed() >= FILES) {
+            processed = Some(Instant::now());
+            for t in sent_board.sent.iter().flat_map(|(b, _)| &b.tasks).filter(|t| t.attempt > 0 && unfolded.contains(&t.id)) {
+                let path = procs::record(db.state_dir(), t.id, t.attempt);
+                let whole = !processes.get(&t.id).is_some_and(|s| s.is(&path));
+                let shown = processes.entry(t.id).or_insert_with(|| procs::Shown::new(path.clone()));
+                if whole { *shown = procs::Shown::new(path); }
+                if let Some(line) = shown.line(t.id, whole) { feed.send("processes", &line)?; }
+            }
+        }
         if reopened && !opened.is_empty() {
             details(db, feed, &opened, &mut sent_details, &mut readers)?;
         }

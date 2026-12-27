@@ -224,6 +224,8 @@ fn stamp_panel_note(note: &str) -> String {
 // Shared RelayOwner<D: PanelDriver> (Codex and Grok panel owners)
 // ---------------------------------------------------------------------------
 
+use crate::procs;
+
 pub(crate) trait PanelDriver: Sized {
     const PROVIDER: &'static str;
     const DISPLAY_NAME: &'static str;
@@ -250,6 +252,7 @@ pub(crate) struct RelayOwner<'a, D: PanelDriver> {
     pub next: u64, pub asked: HashMap<String, &'static str>, pub answers: HashMap<String, std::result::Result<Value, String>>,
     pub ready: bool, pub seen: bool, pub busy: bool, pub questions: HashSet<String>, pub reply: String,
     pub announced: bool, pub interrupting: Option<Instant>, pub looked: Option<Instant>, pub server_pid: u32, pub driver: D,
+    watching: Option<procs::Watching>, conversation: String,
 }
 
 impl<'a, D: PanelDriver> RelayOwner<'a, D> {
@@ -258,6 +261,7 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
             db, claim, to, out, heard, next: 0, asked: HashMap::new(), answers: HashMap::new(),
             ready: false, seen: false, busy: false, questions: HashSet::new(), reply: String::new(),
             announced: false, interrupting: None, looked: None, server_pid: std::process::id(), driver,
+            watching: None, conversation: String::new(),
         }
     }
     pub(crate) fn with_server_pid(mut self, pid: u32) -> Self { self.server_pid = pid; self }
@@ -338,9 +342,11 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
         let owner_pid = std::process::id();
         if let Err(e) = self.db.running(self.claim, owner_pid, false) { eprintln!("Task #{id}: could not record the session as running. {e:#}"); }
         crate::session::record_pid_start(self.db, id, attempt, owner_pid);
+        conv.clone_into(&mut self.conversation);
         if self.server_pid != owner_pid {
             let server_info = json!({ "pid": self.server_pid, "start": crate::program::process_start(self.server_pid) }).to_string();
             let _ = self.db.set_fact(id, "panel.server", &server_info);
+            if self.watching.is_none() { self.watching = procs::watch(self.db, id, attempt, self.server_pid, true); }
         }
         Ok(())
     }
@@ -400,6 +406,14 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
                 return D::on_response(self, &id, ans, &message);
             }
             let method = server["method"].as_str().unwrap_or_default();
+            let params = &server["params"];
+            // Only what this conversation asked for is its own: the server runs others too.
+            let asks = method == "item/started" || method.ends_with("requestApproval") || params["update"]["sessionUpdate"].as_str().is_some_and(|u| u.starts_with("tool_call"));
+            if let Some(w) = self.watching.as_ref().filter(|_| asks && !self.conversation.is_empty() && ["threadId", "sessionId"].iter().any(|k| params[*k] == self.conversation.as_str())) {
+                let mut asked = Vec::new();
+                procs::commands_in(params, &mut asked);
+                for command in asked { w.asked(&command); }
+            }
             return D::on_server_event(self, method, &server["params"], server.get("id").filter(|v| !v.is_null()), server);
         }
         D::on_other_relay(self, &message)
