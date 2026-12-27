@@ -561,6 +561,11 @@ mod fixture {
 
     pub(super) fn run() -> Result<()> {
         let socket = TcpListener::bind(("127.0.0.1", 0))?;
+        // Confirm the disposable endpoint is reachable outside the sandbox.
+        let client = TcpStream::connect(socket.local_addr()?)?;
+        let (connected, _) = socket.accept()?;
+        drop((client, connected));
+        socket.set_nonblocking(true)?;
         let pid = process::id();
         // SAFETY: local disposable pipe, first instance only, default DACL.
         let unrelated = unsafe {
@@ -605,7 +610,14 @@ mod fixture {
                         let Some(line) = lines.next() else {
                             return Ok(());
                         };
-                        if line? == marker {
+                        let line = line?;
+                        if let Some(code) = line
+                            .strip_prefix("probe-winsock-")
+                            .and_then(|n| n.parse::<i32>().ok())
+                        {
+                            writeln!(io::stdout(), "Windows probe Winsock result {code}")?;
+                        }
+                        if line == marker {
                             break;
                         }
                     }
@@ -615,7 +627,12 @@ mod fixture {
             }
             Ok(())
         });
-        if let Err(wait) = rx.recv_timeout(Duration::from_secs(10)) {
+        let result = rx.recv_timeout(Duration::from_secs(10));
+        ensure!(
+            matches!(socket.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+            "Windows listener received a sandbox connection"
+        );
+        if let Err(wait) = result {
             let mut exit_code = 0;
             // SAFETY: the process is still owned. Only report its numeric status.
             checked(unsafe { GetExitCodeProcess(child.process.as_raw_handle(), &mut exit_code) })?;
@@ -632,6 +649,52 @@ mod fixture {
         let path = child._staging.path().to_owned();
         drop(child);
         ensure!(!path.try_exists()?, "temporary image cleanup failed");
+        Ok(())
+    }
+
+    // Record native denial separately from a test-runtime or socket startup
+    // failure. A refused or unreachable listener cannot prove isolation.
+    fn confirm_denial(port: u16) -> Result<()> {
+        use windows_sys::Win32::Networking::WinSock as ws;
+        let mut data = ws::WSADATA::default();
+        let target = ws::SOCKADDR_IN {
+            sin_family: ws::AF_INET,
+            sin_port: port.to_be(),
+            sin_addr: ws::IN_ADDR {
+                S_un: ws::IN_ADDR_0 {
+                    S_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+                },
+            },
+            sin_zero: [0; 8],
+        };
+        // SAFETY: all buffers live through the calls. The sole destination is
+        // the disposable test listener. The parent enforces a hard deadline.
+        let code = unsafe {
+            let startup = ws::WSAStartup(0x202, &mut data);
+            if startup != 0 {
+                startup
+            } else {
+                let s = ws::socket(i32::from(ws::AF_INET), ws::SOCK_STREAM, ws::IPPROTO_TCP);
+                let code = if s == ws::INVALID_SOCKET {
+                    ws::WSAGetLastError()
+                } else {
+                    let outcome =
+                        ws::connect(s, (&raw const target).cast(), size_of_val(&target) as i32);
+                    let error = if outcome == 0 {
+                        0
+                    } else {
+                        ws::WSAGetLastError()
+                    };
+                    ws::closesocket(s);
+                    error
+                };
+                ws::WSACleanup();
+                code
+            }
+        };
+        writeln!(io::stdout(), "probe-winsock-{code}")?;
+        io::stdout().flush()?;
+        ensure!(code == ws::WSAEACCES || code == ERROR_ACCESS_DENIED as i32);
         Ok(())
     }
 
@@ -678,10 +741,7 @@ mod fixture {
         step("pipe-denied")?;
         ensure!(File::open(pipe_name(pid)).is_err());
         step("socket-denied")?;
-        ensure!(
-            TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1))
-                .is_err()
-        );
+        confirm_denial(port)?;
         step("process-denied")?;
         // SAFETY: the only target is the disposable parent, no process data
         // is read. Never request write access or run any external program.
