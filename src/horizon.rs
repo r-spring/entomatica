@@ -33,6 +33,8 @@ pub const PREF_AUTO: &str = "horizon.auto";
 pub const FACT_META: &str = "horizon_meta";
 pub const FACT_PREDICTION: &str = "horizon_prediction";
 const FACT_SETTLED: &str = "horizon_settled";
+/// The size of the task's change, `[files, insertions, deletions]`, kept from before its folder is removed.
+const FACT_DIFF: &str = "horizon_diff";
 /// The user's grade of the task as it last settled: `pass`, `fail`, or empty for none.
 pub const FACT_GRADE: &str = "horizon_grade";
 const EV_SETTLED: &str = "task_settled";
@@ -266,7 +268,9 @@ fn capture_outcome_inner(
     let quota_delta_bps = compute_quota_delta_bps(&task_runs);
     let turns_count = db.turns_count(id).ok().filter(|&n| n > 0);
     let worktree_path = pre_worktree.map(Path::to_path_buf).or_else(|| task.isolated.then(|| session::folder(&db.project, id)).filter(|w| w.is_dir()));
-    let usage_source_path = db.fact(id, "transcript.path").ok().flatten().and_then(|s| opt_non_empty(&s)).map(PathBuf::from).filter(|p| p.is_file());
+    // Grok's hooks name the session's updates.jsonl; its token totals are in usage.json beside it.
+    let usage_source_path = db.fact(id, "transcript.path").ok().flatten().and_then(|s| opt_non_empty(&s)).map(PathBuf::from)
+        .map(|p| if task.provider == "grok" { p.with_file_name("usage.json") } else { p }).filter(|p| p.is_file());
     let config_dir = (!task.account.trim().is_empty() && !task.provider.trim().is_empty())
         .then(|| home::account(&task.account, &task.provider).ok().and_then(|a| opt_non_empty(&a.dir)).map(PathBuf::from)).flatten();
     let res_norm = normalize_resolution_name(resolution)?;
@@ -285,6 +289,7 @@ fn capture_outcome_inner(
         None
     } else {
         worktree_path.as_deref().and_then(read_anonymized_diff_stats)
+            .or_else(|| db.fact(id, FACT_DIFF).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()))
     };
 
     let input = TaskOutcomeInput {
@@ -1154,16 +1159,22 @@ fn backfill_settled_tasks(db: &Board, dir: &Path) -> Result<Value> {
     Ok(json!({ "captured": captured, "skipped": skipped, "errors": errors, "telemetry_this_board": this, "telemetry_episodes": this.saturating_add(count_other_telemetry_lines(dir, &path)) }))
 }
 
+/// Keeps the size of a task's change for its outcome. Call it before the task's folder is removed.
+pub fn keep_diff_stats(db: &Board, id: u32, worktree: &Path) {
+    if !auto_enabled(db) && task_meta(db, id).is_none() { return; }
+    if let Some(stats) = read_anonymized_diff_stats(worktree) { let _ = db.set_fact(id, FACT_DIFF, &json!(stats).to_string()); }
+}
+
 fn parse_numstat(bytes: &[u8]) -> Option<(u32, u64, u64)> {
-    let (mut files, mut ins, mut del) = (0u32, 0u64, 0u64);
+    let (mut seen, mut ins, mut del) = (HashSet::new(), 0u64, 0u64);
     for line in String::from_utf8_lossy(bytes).lines() {
         let mut p = line.split('\t');
-        let (Some(a), Some(b), Some(_)) = (p.next(), p.next(), p.next()) else { continue };
-        files = files.saturating_add(1);
+        let (Some(a), Some(b), Some(path)) = (p.next(), p.next(), p.next()) else { continue };
+        seen.insert(path.to_owned());
         if let Ok(n) = a.trim().parse::<u64>() { ins = ins.saturating_add(n); }
         if let Ok(n) = b.trim().parse::<u64>() { del = del.saturating_add(n); }
     }
-    (files > 0).then_some((files, ins, del))
+    (!seen.is_empty()).then(|| (u32::try_from(seen.len()).unwrap_or(u32::MAX), ins, del))
 }
 
 fn read_anonymized_diff_stats(worktree: &Path) -> Option<(u32, u64, u64)> {
@@ -1175,6 +1186,24 @@ fn read_anonymized_diff_stats(worktree: &Path) -> Option<(u32, u64, u64)> {
             }
         }
     }
-    let out = git_cmd(worktree).args(["show", "--numstat", "--format=", "HEAD"]).output().ok().filter(|o| o.status.success())?;
+    // The work is in the main branch already, so count the commits that were made on this branch.
+    let branch = git_cmd(worktree).args(["symbolic-ref", "HEAD"]).output().ok().filter(|o| o.status.success())?;
+    let log = git_cmd(worktree).args(["reflog", "show", "--format=%H %gs", String::from_utf8_lossy(&branch.stdout).trim()]).output().ok().filter(|o| o.status.success())?;
+    let log = String::from_utf8_lossy(&log.stdout);
+    let commits = commits_made(&log);
+    if commits.is_empty() { return None; }
+    let out = git_cmd(worktree).args(["show", "--numstat", "--format="]).args(&commits).output().ok().filter(|o| o.status.success())?;
     parse_numstat(&out.stdout)
+}
+
+/// The commits a branch's reflog (newest first) says were made on it: no merges or pulls, and an amended commit once.
+fn commits_made(reflog: &str) -> Vec<&str> {
+    let mut made = Vec::new();
+    for line in reflog.lines().rev() {
+        let Some((sha, what)) = line.split_once(' ') else { continue };
+        if what.starts_with("commit (amend)") { made.pop(); }
+        if what.starts_with("commit:") || what.starts_with("commit (amend)") { made.push(sha); }
+    }
+    made.truncate(200);
+    made
 }
