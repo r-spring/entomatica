@@ -931,7 +931,7 @@ fn cmd_add(db: &mut Board, args: &[OsString]) -> Result<u8> {
     if o.has("allow-unlisted") { user_only("allows an unlisted model on a task")?; }
     let (mut fields, caller) = (o.fields_checked(db, None)?, own_checked()?);
     (fields.source, fields.opener) = (Some(caller_source(caller)), caller);
-    if let Some(me) = caller { let _ = db.maybe_auto_delegate(me)?; if fields.parent.is_none() && db.under_grant(me)?.is_some() { fields.parent = Some(me); } }
+    if let Some(me) = caller { inherit_sign_in(db, me, &mut fields)?; let _ = db.maybe_auto_delegate(me)?; if fields.parent.is_none() && db.under_grant(me)?.is_some() { fields.parent = Some(me); } }
     let from = match o.get("handoff") {
         Some(name) => {
             ensure!(fields.prompt.is_none(), "Use --prompt or --handoff, not both");
@@ -1188,6 +1188,17 @@ fn cmd_start(db: &mut Board, args: &[OsString]) -> Result<u8> {
     started(db, Some(id), res)
 }
 
+/// A task that a session opens goes on with the sign-in the session has, and its card says so. Its
+/// program would get that sign-in from the environment anyway, but only when the session starts it:
+/// resumed from the board it would look for its conversation in another sign-in's folder.
+fn inherit_sign_in(db: &mut Board, me: u32, fields: &mut Fields) -> Result<()> {
+    let Some(provider) = fields.provider.as_deref().map(str::trim).filter(|p| !p.is_empty() && fields.account.is_none()) else { return Ok(()) };
+    let own = db.task(me)?;
+    let account = Some(own.account).filter(|a| own.provider == provider && !a.is_empty()).or_else(|| home::account_here(provider));
+    fields.account = account.filter(|a| crate::provider::one_sign_in(provider, fields.place.as_deref().unwrap_or_default(), a).is_ok());
+    Ok(())
+}
+
 /// Asks a model of any provider, as a subtask the user sees, can open and can stop.
 fn cmd_consult(db: &mut Board, args: &[OsString]) -> Result<u8> {
     let usage = "consult --provider P [--model M] [--effort E] [--account A] [--permission PERM] (--prompt-file F|--prompt T) [--timeout S] [--keep] [TITLE] | consult --again ID [--timeout S] [--keep]";
@@ -1206,10 +1217,8 @@ fn cmd_consult(db: &mut Board, args: &[OsString]) -> Result<u8> {
         let provider = fields.provider.clone().filter(|p| !p.is_empty()).with_context(|| format!("Name the provider to ask with --provider. Use one of: {}", PROVIDERS.join(", ")))?;
         let _ = db.maybe_auto_delegate(me)?;
         ensure!(db.under_grant(me)?.is_some(), "The user's settings do not let this board's sessions open subtasks. Nothing was added");
-        let own = db.task(me)?;
-        // The same provider goes on with the sign-in this task has, and its card says so.
-        if fields.account.is_none() && provider == own.provider && !own.account.is_empty() { fields.account = Some(own.account); }
         (fields.source, fields.opener, fields.parent, fields.place) = (Some(caller_source(Some(me))), Some(me), Some(me), Some("held".to_owned()));
+        inherit_sign_in(db, me, &mut fields)?;
         let title = o.rest.first().cloned();
         let id = db.add(title.as_deref(), title.is_some(), false, &fields)?;
         horizon::observe_queued_warn(db, id);

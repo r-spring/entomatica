@@ -465,7 +465,13 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
     drop(follower);
     if code.unwrap_or(1) != 0 && started_at.elapsed() <= STARTUP_BILLING_WINDOW {
         let began: Option<i64> = db.conn().query_row("SELECT began FROM tasks WHERE id=?1 AND attempt=?2", rusqlite::params![claim.id, claim.attempt], |r| r.get(0)).ok().flatten();
-        if began.is_none() { let _ = crate::session::start_failed(db, claim.id, text(&mut session.parser, 200).as_bytes(), code); }
+        if began.is_none() {
+            let shown = text(&mut session.parser, 200);
+            let billing = crate::session::start_failed(db, claim.id, shown.as_bytes(), code);
+            if let (Ok(None), Some(last)) = (billing, shown.lines().map(str::trim).rfind(|l| !l.is_empty())) {
+                let _ = db.stepped(claim.id, claim.attempt, &crate::board::Step { text: format!("Did not start. Its program said: {}", last.chars().take(300).collect::<String>()), fold: None });
+            }
+        }
     }
     db.finished(&claim, code)?;
     if let Some(name) = &spec.session { db.forget_failed(claim.id, name)?; }

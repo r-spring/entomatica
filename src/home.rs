@@ -273,6 +273,12 @@ pub fn account(name: &str, provider: &str) -> Result<Account> {
         .with_context(|| format!("No {provider} account is named {name}. See  entomatica account list"))
 }
 
+/// The named sign-in this process itself runs on, when its environment points a provider at one.
+pub(crate) fn account_here(provider: &str) -> Option<String> {
+    let dir = env::var(crate::provider::sign_in(provider).0).ok().filter(|d| !d.trim().is_empty())?;
+    accounts().ok()?.into_iter().find(|a| a.provider == provider && !a.dir.is_empty() && spelled(&a.dir) == spelled(&dir)).map(|a| a.name)
+}
+
 pub(crate) fn claude_dir(name: &str) -> Option<PathBuf> {
     let dir = if name.is_empty() { env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from) } else { Some(PathBuf::from(account(name, "claude").ok()?.dir)) };
     dir.filter(|d| !d.as_os_str().is_empty()).or_else(|| user().ok().map(|u| u.join(".claude")))
