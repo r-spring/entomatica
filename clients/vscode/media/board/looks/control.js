@@ -299,6 +299,7 @@
       renderDecisions(slots, model); renderBody(slots, model); renderComposerRecipes();
       syncLookLayers(slots, model);
     },
+    paintUsage(slots) { renderFleetStrip(slots); },
     unmount() { if (typeof recipeBarSlot !== "undefined" && recipeBarSlot) recipeBarSlot.hidden = true; },
     search: () => true, searchOnRequest: true, cardOverlay: () => true, toggleOpen: false,
   });

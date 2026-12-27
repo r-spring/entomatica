@@ -652,6 +652,13 @@ async function newerInstalledAsync(running, folder, id) {
 let agyAgent;
 const getAgyAgent = () => agyAgent || (agyAgent = new http.Agent({ keepAlive: true, maxSockets: 4 }));
 const destroyAgyAgent = () => { if (agyAgent) { agyAgent.destroy(); agyAgent = undefined; } };
+function syncCoveredBy(active, req) {
+  if (!active || !req) return false;
+  const scopeCovered = !active.provider || (active.provider === req.provider && (!active.account || active.account === req.account));
+  const freshCovered = active.fresh === undefined || (req.fresh !== undefined && active.fresh <= req.fresh);
+  return scopeCovered && freshCovered;
+}
+
 const sinkVisible = (s) => !s || typeof s.visible !== 'function' || s.visible() !== false;
 const ALL_SINK_TYPES = new Set([
   'state', 'board', 'events', 'prStatus', 'prList', 'prefs', 'look', 'accounts', 'limits', 'usage',
@@ -708,7 +715,7 @@ class Client {
       state: undefined, sent: '', feed: undefined, starting: false, pushed: undefined, noFeed: '',
       retries: 0, refused: 0, reading: false, again: false, ticks: 0, watching: '', detailing: '', processing: '', listing: 0,
       jobs: new Map(), refines: new Map(), refineHeld: [], signIns: new Map(), sides: new Map(), transcripts: new Map(),
-      syncing: false, syncQueue: [], telling: undefined, lookWork: [], partsTold: '', lookBusy: false, prefs_: Promise.resolve(),
+      syncing: false, syncActive: null, syncQueue: [], telling: undefined, lookWork: [], partsTold: '', lookBusy: false, prefs_: Promise.resolve(),
       asked: undefined, panel: undefined, ending: new AbortController(), fileRuns: new Set(),
       dictation: undefined, dictationItem: undefined, dictatingShown: false, speechRecorder: undefined,
       agyHost: undefined, agyPanel: undefined, owners: new Map(), panelStarting: new Set(), agyTabs: new Map(), claudeTabs: new WeakMap(),
@@ -735,7 +742,7 @@ class Client {
     this.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 0);
     this.status.command = VIEW + '.focus';
     this.timer = setInterval(() => this.tick(), 2000);
-    if (vscode.window.onDidChangeWindowState) context.subscriptions.push(vscode.window.onDidChangeWindowState((n) => (n && n.focused ? this.lookInstalled() : undefined)));
+    if (vscode.window.onDidChangeWindowState) context.subscriptions.push(vscode.window.onDidChangeWindowState((n) => { if (n && n.focused) { this.lookInstalled(); if ([...this.sinks].some(sinkVisible)) this.seen(); } }));
     this.lookInstalled();
     context.subscriptions.push(
       this.status, { dispose: () => this.dispose() },
@@ -1134,7 +1141,7 @@ class Client {
     if (want('accounts')) send({ type: 'accounts', accounts: this.accounts });
     for (const [k, v] of [['limits', this.limits], ['usage', this.usage], ['prompts', this.prompts], ['horizon', this.horizonStatus]]) if (want(k) && v) send({ type: k, [k]: v });
     if (want('chat') && this.chatMessages) send({ type: 'chat', messages: this.chatMessages });
-    if (greet && this.syncing) send({ type: 'usageBusy', busy: true });
+    if (greet ? this.syncing : flush) send({ type: 'usageBusy', busy: this.syncing });
     if (want('models') && this.models) send(this.modelsMessage());
     if (want('screen')) for (const s of this.screens.values()) send(s);
     if (want('detail')) for (const d of this.details.values()) send(d);
@@ -2960,8 +2967,21 @@ class Client {
 
   readMinutes() { const v = Number(vscode.workspace.getConfiguration('entomatica').get('usage.refreshMinutes', 15)); return Number.isFinite(v) && v > 0 ? v : 0; }
   readingAllowed() { return this.readMinutes() > 0 && this.context.globalState.get('usageReadingTold') === true; }
+  usageStale(minutes = this.readMinutes()) {
+    if (!minutes || !Array.isArray(this.usage) || !this.usage.length) return false;
+    const nowSec = Math.floor(Date.now() / 1000), maxAge = Math.max(60, Math.round(minutes * 60));
+    return this.usage.some((r) => r && !r.missing && (Boolean(r.error) ? nowSec - (Number(r.asked) || 0) >= 60 : nowSec - (Number(r.asked) || 0) >= maxAge));
+  }
   stopReading(f) { if (!f) return; f.pace = (f.pace || 0) + 1; clearTimeout(f.readSoon); clearInterval(f.readTimer); f.readSoon = f.readTimer = f.readLater = undefined; }
-  seen() { const f = this.feed; if (!f || !f.readLater) return; const b = f.readLater; f.readLater = undefined; clearTimeout(f.readSoon); f.readSoon = setTimeout(b, MS.readSoon); }
+  seen() {
+    const f = this.feed;
+    if (!f) return;
+    if (f.readLater) { const b = f.readLater; f.readLater = undefined; clearTimeout(f.readSoon); f.readSoon = setTimeout(b, MS.readSoon); return; }
+    if (f.paced && this.readingAllowed() && this.has('signing') && this.usageStale()) {
+      const minutes = this.readMinutes();
+      this.syncSignIns({ fresh: Math.max(0, Math.round(minutes * 60) - 60), quiet: true });
+    }
+  }
   paceReading(feed) {
     this.stopReading(feed); feed.paced = true;
     const minutes = this.readMinutes();
@@ -3002,20 +3022,39 @@ class Client {
   }
   async syncSignIns({ provider, account = '', fresh, quiet = false, wait = false } = {}) {
     if (this.syncing) {
-      const same = wait ? this.syncQueue.find((q) => q.provider === provider && q.account === account) : undefined;
-      // After a sign-in what was read a minute ago is out of date, so the one that waits asks anew as well.
-      if (same) { if (fresh === undefined) delete same.fresh; if (!quiet) delete same.quiet; }
-      else if (wait) this.syncQueue.push({ provider, account, ...(fresh !== undefined ? { fresh } : {}), ...(quiet ? { quiet } : {}) });
+      const req = { provider, account, ...(fresh !== undefined ? { fresh } : {}), ...(quiet ? { quiet } : {}) };
+      if (!wait && syncCoveredBy(this.syncActive, req)) {
+        if (!quiet && this.syncActive) this.syncActive.quiet = false;
+        return;
+      }
+      const cover = this.syncQueue.find((q) => syncCoveredBy(q, req));
+      if (cover) {
+        if (!quiet) delete cover.quiet;
+        return;
+      }
+      let anyLoud = !quiet;
+      this.syncQueue = this.syncQueue.filter((q) => {
+        if (!syncCoveredBy(req, q)) return true;
+        if (!q.quiet) anyLoud = true;
+        return false;
+      });
+      if (anyLoud) delete req.quiet;
+      this.syncQueue.push(req);
       return;
     }
     const root = this.root(), cli = cliPath();
     if (!root || !cli || !this.on()) return;
     const args = ['--project', root, 'account', 'sync', ...(provider ? ['--provider', provider] : []), ...(provider && account ? ['--account', account] : []), ...(fresh !== undefined ? ['--fresh', String(fresh)] : [])];
-    this.syncing = true; this.post({ type: 'usageBusy', busy: true });
+    this.syncing = true; this.syncActive = { provider, account, ...(fresh !== undefined ? { fresh } : {}), quiet }; this.post({ type: 'usageBusy', busy: true });
     try {
       const out = await exec(cli, args, MS.usage);
-      if (!out.ok && !quiet) this.warn((/^Command failed/.test(out.error) ? '' : out.error) || 'none of the accounts asked could be read. The Accounts list says why for each one.');
-    } finally { this.syncing = false; this.post({ type: 'usageBusy', busy: false }); }
+      if (!out.ok && !(this.syncActive ? this.syncActive.quiet : quiet)) this.warn((/^Command failed/.test(out.error) ? '' : out.error) || 'none of the accounts asked could be read. The Accounts list says why for each one.');
+      if (this.feed) this.ask({ type: 'wake' });
+      else if (this.has('signing')) {
+        const res = await this.cliJson(['account', 'usage', '--json'], { kind: 'array', quiet: true });
+        if (res.ok) { this.usage = res.data; this.post({ type: 'usage', usage: res.data }); }
+      }
+    } finally { this.syncing = false; this.syncActive = null; this.post({ type: 'usageBusy', busy: false }); }
     if (!quiet || !this.models || Date.now() - (this.modelsReadAt || 0) >= MS.modelsAgain) this.readModels();
     const next = this.syncQueue.shift();
     if (next) await this.syncSignIns({ ...next, wait: true });

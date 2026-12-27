@@ -200,6 +200,7 @@ fn read_agy_usage(printed: &str) -> Result<Vec<Window>> {
     let mut windows = Vec::new();
     for group in answer["command"]["data"]["groups"].as_array().into_iter().flatten() {
         let mut inside: Vec<Window> = group["buckets"].as_array().into_iter().flatten().filter_map(|b| {
+            if b["disabled"] == true { return None; }
             let minutes = agy_minutes(&b["window"], &b["name"])?;
             let left = b["remaining_fraction"].as_f64().filter(|l| (0.0..=1.0).contains(l))?;
             let used = if left <= 0.0 { 100.0 } else { (((1.0 - left) * 1000.0).round() / 10.0).min(99.9) };
@@ -227,7 +228,13 @@ fn ask(provider: &str, account: &str) -> Answer {
                         let mut talk = Talk::claude_control(account, CLAUDE_WAIT)?;
                         let parsed = models::read_claude(&talk.control("initialize", "initialize", refused)?["models"]);
                         if !parsed.is_empty() { models = Some(parsed); }
-                        read_claude_usage(&talk.control("usage", "get_usage", refused)?)
+                        let fast = talk.control_raw("usage", json!({ "subtype": "get_usage", "skip_behaviors": true }))?;
+                        let payload = if fast["response"]["subtype"] == "success" {
+                            fast["response"]["response"].clone()
+                        } else {
+                            talk.control("usage-fallback", "get_usage", refused)?
+                        };
+                        read_claude_usage(&payload)
                     })();
                     (windows, models)
                 });
@@ -336,12 +343,29 @@ pub fn next(provider: &str, from: &str, model: &str, limited: &[(String, u64)]) 
     (None, passed)
 }
 
+fn is_fresh(r: &Reading, now: u64, fresh: u64) -> bool {
+    fresh > 0 && r.error.is_empty() && now.saturating_sub(r.asked) < fresh
+}
+
+fn sync_lock(p: &str, dir: &str) -> Result<fs::File> {
+    let dir_path = folder()?;
+    fs::create_dir_all(&dir_path)?;
+    let name = limits::file_name(p, dir);
+    let stem = name.strip_suffix(".json").unwrap_or(&name);
+    let lock_path = dir_path.join(format!("{stem}.sync.lock"));
+    ensure!(!crate::util::path::is_symlink_or_reparse(&lock_path), "Refusing to use symlinked sync lock file {}", lock_path.display());
+    let f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path)?;
+    f.lock()?;
+    Ok(f)
+}
+
 fn read(s: &SignIn) -> (Reading, Option<Vec<models::Model>>) {
     let mut r = kept(&s.provider, &s.dir).unwrap_or_default();
     r.provider.clone_from(&s.provider); r.dir.clone_from(&s.dir);
-    r.asked = time::now_u64(); r.error.clear(); r.missing = provider::located(&s.provider).is_err();
-    if r.missing { r.signed_in = None; r.windows.clear(); r.error = "its program is not on this computer".into(); return (r, None); }
+    r.error.clear(); r.missing = provider::located(&s.provider).is_err();
+    if r.missing { r.asked = time::now_u64(); r.signed_in = None; r.windows.clear(); r.error = "its program is not on this computer".into(); return (r, None); }
     let answer = ask(&s.provider, &s.account);
+    r.asked = time::now_u64();
     let mut problems = Vec::new();
     match answer.who {
         Ok(who) => {
@@ -369,11 +393,10 @@ pub fn sync(only: Option<&str>, account: Option<&str>, fresh: u64) -> Result<Vec
         for s in &mut wanted { name.clone_into(&mut s.account); }
         ensure!(!wanted.is_empty(), "No {provider} sign-in goes by {name}");
     }
-    let asked_at = time::now_u64();
     let total = wanted.len();
     let workers = total.min(MAX_SYNC_WORKERS);
     let queue = Mutex::new(wanted.into_iter().enumerate().collect::<VecDeque<_>>());
-    let results: Mutex<Vec<Option<(SignIn, Reading, bool, Option<Vec<models::Model>>)>>> =
+    let results: Mutex<Vec<Option<(SignIn, Reading, bool, Option<Vec<models::Model>>, Result<()>)>>> =
         Mutex::new((0..total).map(|_| None).collect());
     thread::scope(|scope| {
         for _ in 0..workers {
@@ -382,15 +405,18 @@ pub fn sync(only: Option<&str>, account: Option<&str>, fresh: u64) -> Result<Vec
                 let Some((idx, s)) = next else { break };
                 let (p, d, a) = (s.provider.clone(), s.dir.clone(), s.account.clone());
                 let item = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    match kept(&s.provider, &s.dir).filter(|r| fresh > 0 && asked_at.saturating_sub(r.asked) < fresh) {
-                        Some(r) => (s, r, false, None),
-                        None => { let (r, m) = read(&s); (s, r, true, m) }
+                    let _lock = sync_lock(&s.provider, &s.dir).ok();
+                    let check_at = time::now_u64();
+                    match kept(&s.provider, &s.dir).filter(|r| is_fresh(r, check_at, fresh)) {
+                        Some(r) => (s, r, false, None, Ok(())),
+                        None => { let (r, m) = read(&s); let saved = keep(&r); (s, r, true, m, saved) }
                     }
                 })).unwrap_or_else(|_| {
                     eprintln!("entomatica: usage sync worker panicked for {p} ({d})");
                     let mut r = kept(&p, &d).unwrap_or_default();
-                    r.provider.clone_from(&p); r.dir.clone_from(&d); r.asked = asked_at; r.error = "sync worker panicked".into();
-                    (SignIn { provider: p, account: a, dir: d }, r, true, None)
+                    r.provider.clone_from(&p); r.dir.clone_from(&d); r.asked = time::now_u64(); r.error = "sync worker panicked".into();
+                    let saved = keep(&r);
+                    (SignIn { provider: p, account: a, dir: d }, r, true, None, saved)
                 });
                 if let Ok(mut out) = results.lock() { out[idx] = Some(item); }
             });
@@ -398,12 +424,12 @@ pub fn sync(only: Option<&str>, account: Option<&str>, fresh: u64) -> Result<Vec
     });
     let done: Vec<_> = results.into_inner().unwrap_or_default().into_iter().flatten().collect();
     let (mut discovered, mut out) = (Vec::new(), Vec::with_capacity(done.len()));
-    for (s, reading, asked, models) in done {
-        if asked { keep(&reading)?; }
+    for (s, reading, asked, models, saved) in done {
+        saved?;
         if let Some(m) = models { if !discovered.iter().any(|(p, _, _)| p == &s.provider) { discovered.push((s.provider.clone(), s.account.clone(), m)); } }
         out.push((s, reading, asked));
     }
-    let _ = models::record_many(discovered, asked_at as i64);
+    let _ = models::record_many(discovered, time::now_u64() as i64);
     Ok(out)
 }
 
@@ -468,5 +494,40 @@ mod tests {
             ("Claude and GPT models", "gemini-4-neon-high", false), ("Gemini Models", "", false),
         ] { assert_eq!(counts("antigravity", group, model), does, "{group}: {model}"); }
         assert!(counts("claude", "Opus", "claude-opus-5-6") && !counts("claude", "Fable", "claude-opus-5-6") && counts("claude", "", ""));
+    }
+
+    #[test]
+    fn agy_disabled_buckets_are_skipped() {
+        let printed = json!({
+            "status": "SUCCESS",
+            "command": { "data": { "groups": [
+                { "name": "Gemini Models", "buckets": [
+                    { "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.9, "reset_time": "2099-01-03T01:09:37Z" },
+                    { "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.5, "reset_time": "2099-01-01T01:09:37Z" },
+                ] },
+                { "name": "Claude and GPT models", "buckets": [
+                    { "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.0, "reset_time": "2099-01-02T01:09:37Z" },
+                    { "name": "Five Hour Limit Remaining", "window": "5h", "disabled": true, "remaining_fraction": 1.0 },
+                ] },
+            ] } }
+        }).to_string();
+        let ws = read_agy_usage(&printed).unwrap();
+        assert_eq!(ws.len(), 3);
+        assert!(ws.iter().any(|w| w.of == "Gemini Models" && w.minutes == 300));
+        assert!(ws.iter().any(|w| w.of == "Gemini Models" && w.minutes == WEEK));
+        assert!(ws.iter().any(|w| w.of == "Claude and GPT models" && w.minutes == WEEK && w.used == 100.0));
+        assert!(!ws.iter().any(|w| w.of == "Claude and GPT models" && w.minutes == 300));
+    }
+
+    #[test]
+    fn fresh_skips_only_error_free_recent_readings() {
+        let ok_in = Reading { asked: 1000, signed_in: Some(true), ..Reading::default() };
+        let ok_out = Reading { asked: 1000, signed_in: Some(false), ..Reading::default() };
+        let errored = Reading { asked: 1000, signed_in: Some(true), error: "timed out".into(), ..Reading::default() };
+        assert!(is_fresh(&ok_in, 1059, 60));
+        assert!(is_fresh(&ok_out, 1059, 60));
+        assert!(!is_fresh(&ok_in, 1060, 60));
+        assert!(!is_fresh(&ok_in, 1010, 0));
+        assert!(!is_fresh(&errored, 1010, 60));
     }
 }

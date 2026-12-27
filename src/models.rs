@@ -21,9 +21,9 @@ const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const EVERY_EFFORT: [&str; 9] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 const WAIT: Duration = Duration::from_secs(30);
 const TALK_MAX_BYTES: usize = 8 << 20;
-const CLAUDE_CONTROL_ARGS: [&str; 8] = [
+const CLAUDE_CONTROL_ARGS: [&str; 9] = [
     "--print", "--input-format", "stream-json", "--output-format", "stream-json",
-    "--verbose", "--safe-mode", "--no-session-persistence",
+    "--verbose", "--safe-mode", "--no-session-persistence", "--strict-mcp-config",
 ];
 pub const STRICT_MODELS_PREF: &str = "ui.strict_models";
 
@@ -340,9 +340,12 @@ impl Talk {
         });
         Ok(Self { to: child.stdin.take(), child, from, until: Instant::now() + wait })
     }
+    pub(crate) fn control_raw(&mut self, id: &str, request: Value) -> Result<Value> {
+        self.say(&json!({ "type": "control_request", "request_id": id, "request": request }))?;
+        self.hear(|m| m["type"] == "control_response" && m["response"]["request_id"] == id)
+    }
     pub(crate) fn control(&mut self, id: &str, subtype: &str, refused: &str) -> Result<Value> {
-        self.say(&json!({ "type": "control_request", "request_id": id, "request": { "subtype": subtype } }))?;
-        let ans = self.hear(|m| m["type"] == "control_response" && m["response"]["request_id"] == id)?;
+        let ans = self.control_raw(id, json!({ "subtype": subtype }))?;
         ensure!(ans["response"]["subtype"] == "success", "{refused}");
         Ok(ans["response"]["response"].clone())
     }
