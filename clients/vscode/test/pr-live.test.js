@@ -138,7 +138,7 @@ function openWindow(t, { command = '0.30.1', refreshSeconds = 60 } = {}) {
   w.page = (visible = true) => {
     const posted = [];
     const webview = { postMessage: (msg) => void posted.push(msg) };
-    w.client.sinks.add({ webview, visible: () => visible, kind: 'sidebar' });
+    w.client.sinks.add({ webview, visible: () => visible, watch: [], detail: [], procs: [], kind: 'sidebar' });
     return {
       posted,
       webview,
