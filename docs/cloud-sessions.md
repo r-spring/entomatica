@@ -5,9 +5,10 @@ builds and tests take nothing from your computer. It takes from the same Claude 
 
 ## Set up once
 
-1. Connect GitHub: go to [claude.ai/code](https://claude.ai/code) and follow its steps, or run `/web-setup` in `claude`
-   in a terminal. That command sends your `gh` sign-in to your Claude account.
-2. Make an environment named `Entomatica` there. Leave network access on **Limited**, with **Allow package managers** checked.
+1. Connect GitHub at [claude.ai/code](https://claude.ai/code), through the Claude GitHub app. `/web-setup` in a terminal
+   also works, but it sends your `gh` sign-in to your Claude account, with every permission that sign-in has.
+2. Make an environment named `Entomatica` there and add this repository to it. Leave network access on **Limited**, with
+   package managers allowed.
 3. Put this in its setup script. It runs the setup in the copy of the repository that the machine already has:
 
    ```sh
