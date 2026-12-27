@@ -394,6 +394,7 @@ fn started_at(pid: libc::pid_t) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::*;
 
     #[cfg(windows)]

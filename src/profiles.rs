@@ -564,7 +564,7 @@ pub fn delete_profile(home: &Path, project: Option<&Path>, scope: ProfileScope, 
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProfileFull {
     #[serde(flatten)]
     pub summary: ProfileSummary,

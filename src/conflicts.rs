@@ -903,7 +903,8 @@ pub fn finish_check(
                 .zip(scratch.as_ref())
                 .and_then(|(c, sc)| {
                     let parent_oid = ask_ro(&project, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])?;
-                    snapshot_dirty_commit_in(&project, c, sc, &wt, &parent_oid)
+                    let parent_tree = ask_ro(&project, &["rev-parse", "--verify", &format!("{parent_oid}^{{tree}}")])?;
+                    snapshot_dirty_commit_in(&project, c, sc, &wt, &parent_oid, &parent_tree)
                 })
                 .unwrap_or_else(|| format!("refs/heads/{branch}"))
         } else {

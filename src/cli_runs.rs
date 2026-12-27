@@ -310,7 +310,7 @@ fn argv(parts: &[Value]) -> String {
 
 fn calls(kind: ProviderKind, v: &Value) -> Vec<Call> {
     let call = |id: &str, input: &Value| Call { id: id.to_owned(), command: command_of(input), about: ["description", "toolSummary", "justification"].iter().map(|k| word(input, k)).find(|t| !t.is_empty()).unwrap_or_default().to_owned(), invoked: None };
-    let list = |v: &'_ Value| v.as_array().map_or(&[][..], Vec::as_slice);
+    fn list(v: &Value) -> &[Value] { v.as_array().map_or(&[], Vec::as_slice) }
     match kind {
         ProviderKind::Claude => list(&v["message"]["content"]).iter().filter(|p| word(p, "type") == "tool_use").map(|p| call(word(p, "id"), &p["input"])).collect(),
         ProviderKind::Grok => list(&v["tool_calls"]).iter().map(|c| call(word(c, "id"), &arguments(c.get("arguments")))).collect(),

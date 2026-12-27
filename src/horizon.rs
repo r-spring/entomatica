@@ -264,7 +264,7 @@ fn capture_outcome_inner(
     db: &Board, id: u32, resolution: &str, verdict: Option<&str>, evidence: Option<&str>,
     pre_worktree: Option<&Path>, refresh_cat: bool,
     hub_db: Option<&mut longhorizen_embed::HubDb>,
-    history_cache: Option<&mut HashMap<(String, String), Vec<history::Line>>>,
+    history_cache: Option<&mut HashMap<(String, String), std::sync::Arc<Vec<history::Line>>>>,
 ) -> Result<Option<EmitSummary>> {
     let auto_pref = db.pref(PREF_AUTO).ok().flatten();
     if auto_pref.as_deref().is_some_and(|r| !is_truthy(r)) { return Ok(None); }
@@ -490,7 +490,7 @@ fn compute_quota_delta_bps(runs: &[(&str, &str, u64, u64)]) -> Option<i32> {
 
 fn compute_quota_delta_bps_cached(
     runs: &[(&str, &str, u64, u64)],
-    mut cache: Option<&mut HashMap<(String, String), Vec<history::Line>>>,
+    mut cache: Option<&mut HashMap<(String, String), std::sync::Arc<Vec<history::Line>>>>,
 ) -> Option<i32> {
     let (mut total_pts, mut measured) = (0.0_f64, false);
     for &(provider, dir, started, ended) in runs {
@@ -498,10 +498,11 @@ fn compute_quota_delta_bps_cached(
         let lines: &[history::Line] = match cache.as_deref_mut() {
             Some(map) => map
                 .entry((provider.to_owned(), dir.to_owned()))
-                .or_insert_with(|| history::read(provider, dir)),
+                .or_insert_with(|| history::read(provider, dir))
+                .as_slice(),
             None => {
                 lines_owned = history::read(provider, dir);
-                &lines_owned
+                lines_owned.as_slice()
             }
         };
         let start = lines.iter().rev().find(|l| l.at <= started && started - l.at <= history::NEAR)
@@ -1273,7 +1274,7 @@ fn backfill_settled_tasks(db: &Board, dir: &Path) -> Result<Value> {
     let (mut captured, mut skipped, mut errors) = (0u64, 0u64, 0u64);
     let (was_auto, all_runs) = (auto_enabled(db), db.runs().unwrap_or_default());
     let mut captured_outcomes = false;
-    let mut history_cache: HashMap<(String, String), Vec<history::Line>> = HashMap::new();
+    let mut history_cache: HashMap<(String, String), std::sync::Arc<Vec<history::Line>>> = HashMap::new();
     let mut hub_db = longhorizen_embed::HubDb::open(&dir.join("research.sqlite3")).ok();
     for (id, state) in rows {
         if already.contains(&id) { skipped = skipped.saturating_add(1); continue; }

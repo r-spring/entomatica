@@ -381,7 +381,7 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    fsx::atomic_write_private(path, bytes)
+    crate::util::fsx::atomic_write_private(path, bytes)
 }
 
 pub(crate) fn is_other_exe(path: &Path, me: Option<&Path>) -> bool {
