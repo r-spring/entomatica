@@ -11,8 +11,9 @@
 //! `?immutable=1` or a mtime/size-cached private temp WAL replay copy (cleaned up on drop) so zero
 //! `-shm`/`-wal` sidecars are created in provider folders.
 
-use crate::util::fsx::{atomic_write, read_tail_lines};
-use crate::util::path::{forward, strip_verbatim};
+use crate::util::fsx::{atomic_write, read_capped, read_tail_lines};
+use crate::util::hash::random_hex;
+use crate::util::path::{forward, is_symlink_or_reparse, strip_verbatim};
 use crate::util::text::{json_str, json_str_any, json_u64, percent_decode, percent_encode};
 use crate::util::time::now_u64;
 use anyhow::{Context, Result};
@@ -24,18 +25,19 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub const MAX_TOMBSTONES: usize = 1000;
 pub const MAX_SCAN_ENTRIES: usize = 2000;
+const MAX_PROC_PIDS: usize = 65_536;
+const PROC_SCAN_BUDGET: Duration = Duration::from_millis(750);
 const GROK_TAIL_BYTES: usize = 256 * 1024;
 const CODEX_META_CAP: u64 = 256 * 1024;
+const MAX_JSON_BYTES: usize = 4 << 20;
+const MAX_WAL_COPY_BYTES: u64 = 128 << 20;
 const AGY_WAIT_RECENT_SECS: u64 = 72 * 3600;
-const MAX_WAL_CACHE_ENTRIES: usize = 16;
+const MAX_SUMMARY_CACHE_ENTRIES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -281,18 +283,24 @@ fn scan_proc(repo: &RepoMatcher, cfg: &DiscoverConfig, grok_seen: &mut HashSet<S
     let Ok(entries) = fs::read_dir(proc_dir) else { return Vec::new() };
     let roots: Vec<PathBuf> = cfg.codex_homes.iter().map(|h| h.join("sessions")).collect();
     let fallback = proc_dir != Path::new("/proc");
-    let (mut codex_procs, mut out, mut scanned) = (Vec::new(), Vec::new(), 0usize);
+    let started = Instant::now();
+    let (mut codex_procs, mut out, mut pids_seen) = (Vec::new(), Vec::new(), 0usize);
 
     for entry in entries.flatten() {
         let Some(pid_name) = entry.file_name().to_str().map(str::to_owned) else { continue };
         let Ok(pid) = pid_name.parse::<u32>() else { continue };
         if pid == 0 { continue; }
-        if scanned >= MAX_SCAN_ENTRIES {
+        if out.len() + codex_procs.len() >= MAX_SCAN_ENTRIES {
             report.truncated = true;
-            report.warnings.push(format!("/proc scan truncated at {MAX_SCAN_ENTRIES} PID entries in {}", proc_dir.display()));
+            report.warnings.push(format!("/proc scan truncated at {MAX_SCAN_ENTRIES} matched sessions in {}", proc_dir.display()));
             break;
         }
-        scanned += 1;
+        if pids_seen >= MAX_PROC_PIDS || (!fallback && pids_seen > 0 && pids_seen % 512 == 0 && started.elapsed() >= PROC_SCAN_BUDGET) {
+            report.truncated = true;
+            report.warnings.push(format!("/proc scan reached budget after {pids_seen} PIDs in {}", proc_dir.display()));
+            break;
+        }
+        pids_seen += 1;
         if cfg.own_pids.contains(&pid) { continue; }
         let pdir = entry.path();
         let Some(comm) = read_trimmed(&pdir.join("comm")) else { continue };
@@ -415,13 +423,14 @@ fn scan_grok_active_sessions<F: Fn(u32) -> bool>(repo: &RepoMatcher, cfg: &Disco
             report.truncated = true;
             report.warnings.push(format!("Grok active_sessions scan truncated at {MAX_SCAN_ENTRIES} entries in {}", active.display()));
         }
+        let mut decoded_dirs: Option<HashMap<String, Vec<PathBuf>>> = None;
         for item in items.into_iter().take(MAX_SCAN_ENTRIES) {
             let Some(id) = item.get("session_id").and_then(Value::as_str).filter(|s| valid_session_id(s)) else { continue };
             let Some(pid) = live_pid(&item, &cfg.own_pids, is_alive) else { continue };
             let Some(cwd_str) = item.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
             let cwd = PathBuf::from(cwd_str);
             if !repo.matches(&cwd) || !seen.insert(id.to_owned()) { continue; }
-            let sdir = find_grok_session_dir(home, cwd_str, id);
+            let sdir = find_grok_session_dir(home, cwd_str, id, &mut decoded_dirs);
             let (ev, hist) = (sdir.as_ref().map(|d| d.join("events.jsonl")), sdir.as_ref().map(|d| d.join("chat_history.jsonl")));
             let mut s = FoundSession::new(FoundProvider::Grok, id.to_owned(), pid, cwd, grok_status(ev.as_deref(), hist.as_deref()));
             s.account = account.clone(); s.config_dir = Some(home.clone());
@@ -433,16 +442,23 @@ fn scan_grok_active_sessions<F: Fn(u32) -> bool>(repo: &RepoMatcher, cfg: &Disco
     out
 }
 
-fn find_grok_session_dir(home: &Path, cwd: &str, id: &str) -> Option<PathBuf> {
+fn find_grok_session_dir(
+    home: &Path, cwd: &str, id: &str, cache: &mut Option<HashMap<String, Vec<PathBuf>>>,
+) -> Option<PathBuf> {
     let root = home.join("sessions");
     let exact = root.join(percent_encode(cwd)).join(id);
     if exact.is_dir() { return Some(exact); }
+    let map = cache.get_or_insert_with(|| {
+        let mut m: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for e in fs::read_dir(&root).into_iter().flatten().flatten() {
+            if !e.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+            let Some(name) = e.file_name().to_str().map(str::to_owned) else { continue };
+            m.entry(norm_path(Path::new(&percent_decode(&name)))).or_default().push(e.path());
+        }
+        m
+    });
     let want = norm_path(Path::new(cwd));
-    fs::read_dir(&root).ok()?.flatten().find_map(|e| {
-        if !e.file_type().is_ok_and(|t| t.is_dir()) { return None; }
-        let name = e.file_name().to_str()?.to_owned();
-        (norm_path(Path::new(&percent_decode(&name))) == want).then(|| e.path().join(id)).filter(|p| p.is_dir())
-    })
+    map.get(&want)?.iter().map(|d| d.join(id)).find(|p| p.is_dir())
 }
 
 fn parse_grok_events_path(path: &Path) -> Option<(String, PathBuf, PathBuf)> {
@@ -514,18 +530,34 @@ fn agy_daemon_pid<F: Fn(u32) -> bool>(store: &Path, own: &HashSet<u32>, is_alive
 struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
-struct ImmutableSqlite { conn: Connection, _temp_dir: Option<Arc<TempDirGuard>> }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct WalStamp { db_mtime: Option<u128>, db_len: u64, wal_mtime: Option<u128>, wal_len: u64 }
-struct CachedWalCopy { stamp: WalStamp, db_copy: PathBuf, dir: Arc<TempDirGuard> }
-static WAL_COPY_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedWalCopy>>> = OnceLock::new();
+struct ImmutableSqlite { conn: Connection, _temp_dir: Option<TempDirGuard> }
 
 fn wal_sidecar_path(db: &Path) -> PathBuf { let mut os = db.as_os_str().to_os_string(); os.push("-wal"); PathBuf::from(os) }
 fn meta_stamp(m: &fs::Metadata) -> (Option<u128>, u64) { (m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()), m.len()) }
 
+fn sweep_stale_wal_temp_dirs() {
+    static SWEPT: OnceLock<()> = OnceLock::new();
+    SWEPT.get_or_init(|| {
+        let Ok(entries) = fs::read_dir(env::temp_dir()) else { return };
+        let me = std::process::id();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            let Some(rest) = s.strip_prefix("entomatica-sqlite-") else { continue };
+            let Some((pid_s, _)) = rest.split_once('-') else { continue };
+            let Ok(pid) = pid_s.parse::<u32>() else { continue };
+            if pid == me || is_process_alive(pid) { continue; }
+            let path = entry.path();
+            if !is_symlink_or_reparse(&path) && fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    });
+}
+
 fn create_private_temp_dir(prefix: &str) -> Option<PathBuf> {
-    let path = env::temp_dir().join(format!("{prefix}-{}-{}", std::process::id(), TEMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+    let suffix = random_hex(8).ok()?;
+    let path = env::temp_dir().join(format!("{prefix}-{}-{suffix}", std::process::id()));
     #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; fs::DirBuilder::new().mode(0o700).create(&path).ok()?; }
     #[cfg(not(unix))] { fs::create_dir(&path).ok()?; }
     Some(path)
@@ -535,50 +567,68 @@ fn open_immutable_conn(path: &Path) -> Option<Connection> {
     Connection::open_with_flags(sqlite_immutable_uri(path), OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()
 }
 
+/// Opens an Antigravity SQLite DB read-only. When a non-empty `-wal` exists, copies `.db` + `-wal`
+/// into an ephemeral private temp dir (reclaimed immediately on drop rather than cached in a static)
+/// with a size cap and torn-read retry so zero `-shm`/`-wal` sidecars are created in provider dirs
+/// and zero temp copies leak at process exit.
 fn open_sqlite_immutable(path: &Path, report: &mut DiscoverReport) -> Option<ImmutableSqlite> {
+    sweep_stale_wal_temp_dirs();
     let wal_path = wal_sidecar_path(path);
     if let Some(wm) = fs::metadata(&wal_path).ok().filter(|m| m.is_file() && m.len() > 0) {
-        let (db_mtime, db_len) = fs::metadata(path).ok().map(|m| meta_stamp(&m)).unwrap_or((None, 0));
-        let (wal_mtime, wal_len) = meta_stamp(&wm);
-        let stamp = WalStamp { db_mtime, db_len, wal_mtime, wal_len };
-        let cache = WAL_COPY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some((copy, dir)) = cache.lock().ok().and_then(|g| g.get(path).filter(|e| e.stamp == stamp && e.db_copy.is_file()).map(|e| (e.db_copy.clone(), Arc::clone(&e.dir)))) {
-            if let Some(conn) = open_immutable_conn(&copy) { return Some(ImmutableSqlite { conn, _temp_dir: Some(dir) }); }
-        }
-        let Some(dir_path) = create_private_temp_dir("entomatica-sqlite") else {
-            report.warnings.push(format!("Antigravity SQLite WAL copy skipped: failed to create temp dir for {}", path.display()));
-            return None;
-        };
-        let dir = Arc::new(TempDirGuard(dir_path.clone()));
-        let copy_db = dir_path.join(path.file_name()?);
-        if let Err(err) = fs::copy(path, &copy_db).and_then(|_| fs::copy(&wal_path, wal_sidecar_path(&copy_db))) {
-            report.warnings.push(format!("Antigravity SQLite WAL copy failed for {}: {err}", path.display()));
+        let db_len = fs::metadata(path).ok().map_or(0, |m| m.len());
+        if db_len.saturating_add(wm.len()) > MAX_WAL_COPY_BYTES {
+            report.warnings.push(format!("Antigravity SQLite WAL copy skipped: {} + -wal exceeds {} MiB", path.display(), MAX_WAL_COPY_BYTES >> 20));
             return None;
         }
-        let rw = match Connection::open_with_flags(&copy_db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
-            Ok(c) => c,
-            Err(err) => { report.warnings.push(format!("Antigravity SQLite WAL copy open failed for {}: {err}", path.display())); return None; }
-        };
-        if rw.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").is_ok() {
-            drop(rw);
-            let conn = open_immutable_conn(&copy_db)?;
-            if let Ok(mut g) = cache.lock() {
-                if g.len() >= MAX_WAL_CACHE_ENTRIES { g.clear(); }
-                g.insert(path.to_path_buf(), CachedWalCopy { stamp, db_copy: copy_db, dir: Arc::clone(&dir) });
+        for attempt in 0..2 {
+            let before_db = fs::metadata(path).ok().map(|m| meta_stamp(&m));
+            let before_wal = fs::metadata(&wal_path).ok().map(|m| meta_stamp(&m));
+            let Some(dir_path) = create_private_temp_dir("entomatica-sqlite") else {
+                report.warnings.push(format!("Antigravity SQLite WAL copy skipped: failed to create temp dir for {}", path.display()));
+                return None;
+            };
+            let guard = TempDirGuard(dir_path.clone());
+            let copy_db = dir_path.join(path.file_name()?);
+            if let Err(err) = fs::copy(path, &copy_db).and_then(|_| fs::copy(&wal_path, wal_sidecar_path(&copy_db))) {
+                if attempt == 0 { continue; }
+                report.warnings.push(format!("Antigravity SQLite WAL copy failed for {}: {err}", path.display()));
+                return None;
             }
-            return Some(ImmutableSqlite { conn, _temp_dir: Some(dir) });
+            let after_db = fs::metadata(path).ok().map(|m| meta_stamp(&m));
+            let after_wal = fs::metadata(&wal_path).ok().map(|m| meta_stamp(&m));
+            if attempt == 0 && (before_db != after_db || before_wal != after_wal) {
+                continue;
+            }
+            let rw = match Connection::open_with_flags(&copy_db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
+                Ok(c) => c,
+                Err(err) => {
+                    if attempt == 0 { continue; }
+                    report.warnings.push(format!("Antigravity SQLite WAL copy open failed for {}: {err}", path.display()));
+                    return None;
+                }
+            };
+            if rw.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").is_ok() {
+                drop(rw);
+                if let Some(conn) = open_immutable_conn(&copy_db) {
+                    return Some(ImmutableSqlite { conn, _temp_dir: Some(guard) });
+                }
+            } else {
+                return Some(ImmutableSqlite { conn: rw, _temp_dir: Some(guard) });
+            }
         }
-        return Some(ImmutableSqlite { conn: rw, _temp_dir: Some(dir) });
+        return None;
     }
     Some(ImmutableSqlite { conn: open_immutable_conn(path)?, _temp_dir: None })
 }
 
 fn sqlite_immutable_uri(path: &Path) -> String {
     let fwd = forward(&strip_verbatim(path));
-    let mut enc = String::with_capacity(fwd.len() + 24);
-    for ch in fwd.chars() {
-        match ch { '%' => enc.push_str("%25"), '?' => enc.push_str("%3F"), '#' => enc.push_str("%23"), ' ' => enc.push_str("%20"), c => enc.push(c) }
+    let mut parts = Vec::new();
+    for (idx, seg) in fwd.split('/').enumerate() {
+        let is_win_drive = idx == 0 && seg.len() == 2 && seg.as_bytes()[0].is_ascii_alphabetic() && seg.as_bytes()[1] == b':';
+        if is_win_drive { parts.push(seg.to_owned()); } else { parts.push(percent_encode(seg)); }
     }
+    let enc = parts.join("/");
     if enc.starts_with('/') { format!("file://{enc}?immutable=1") } else { format!("file:///{enc}?immutable=1") }
 }
 
@@ -651,7 +701,7 @@ fn load_agy_summaries(db: &Path, report: &mut DiscoverReport) -> Option<(Arc<Vec
     }
     let rows = Arc::new(parsed);
     if let Ok(mut g) = cache.lock() {
-        if g.len() >= MAX_WAL_CACHE_ENTRIES { g.clear(); }
+        if g.len() >= MAX_SUMMARY_CACHE_ENTRIES { g.clear(); }
         g.insert(db.to_path_buf(), CachedAgySummaries { stamp, rows: Arc::clone(&rows), truncated });
     }
     Some((rows, truncated))
@@ -765,7 +815,12 @@ pub fn is_process_alive(pid: u32) -> bool {
 
 pub(crate) fn user_home() -> Option<PathBuf> { crate::util::path::user_home() }
 
-fn read_json(path: &Path) -> Option<Value> { serde_json::from_slice(&fs::read(path).ok()?).ok() }
+fn read_json(path: &Path) -> Option<Value> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if is_symlink_or_reparse(path) || !meta.is_file() || meta.len() > MAX_JSON_BYTES as u64 { return None; }
+    let buf = read_capped(path, MAX_JSON_BYTES + 1).ok()?;
+    (buf.len() <= MAX_JSON_BYTES).then(|| serde_json::from_slice(&buf).ok()).flatten()
+}
 
 fn collect_subdirs(root: &Path, into: &mut Vec<PathBuf>) {
     let mut dirs: Vec<_> = fs::read_dir(root).into_iter().flatten().flatten()

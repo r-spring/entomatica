@@ -10,7 +10,7 @@
 //! `ELECTRON_*` / `VSCODE_*` from the helper environment.
 
 use crate::program;
-use crate::util::path::{normalize_lexical, path_inside, strip_verbatim};
+use crate::util::path::{is_symlink_or_reparse, is_unc_path, norm_key, normalize_lexical, path_inside, strip_verbatim};
 use crate::util::proc::run_with_timeout;
 use crate::util::redact::redact_text;
 use crate::util::text::quote_arg;
@@ -49,8 +49,10 @@ pub trait VaultBoard {
 pub fn verify_trust_file(entomatica_home: &Path, project: &Path, board_id: Option<&str>) -> Result<bool> {
     let Some(id) = board_id else { return Ok(false) };
     ensure!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()), "This board's identity is damaged");
-    let expected = project.to_string_lossy();
-    Ok(fs::read_to_string(entomatica_home.join("boards").join(id)).is_ok_and(|saved| saved == expected.as_ref()))
+    let file = entomatica_home.join("boards").join(id);
+    if is_symlink_or_reparse(&file) { return Ok(false); }
+    let expected = norm_key(project);
+    Ok(fs::read_to_string(file).is_ok_and(|saved| norm_key(Path::new(&saved)) == expected))
 }
 
 pub fn require_trusted(board: &dyn VaultBoard) -> Result<()> {
@@ -161,17 +163,17 @@ pub fn load_config(board: &dyn VaultBoard) -> Result<Option<VaultDestination>> {
 
     if cmd_str.bytes().any(|b| b < 0x20 || b == 0x7f) { return Err(bad("vault.command contains control characters")); }
     let cmd_path = PathBuf::from(cmd_str.trim());
-    if !cmd_path.is_absolute() { return Err(bad("vault.command must be the full absolute path of an installed helper")); }
+    if !cmd_path.is_absolute() || is_unc_path(&cmd_path) { return Err(bad("vault.command must be the full local absolute path of an installed helper")); }
     let cmd_real = resolve_outside_repo(board.project(), &cmd_path, false).map_err(|e| bad(&e.to_string()))?;
 
     let target = board.pref(PREF_TARGET)?.map(|s| s.trim().to_owned()).unwrap_or_default();
-    if target.contains('\0') { return Err(bad("vault.target contains NUL bytes")); }
+    if target.bytes().any(|b| b < 0x20 || b == 0x7f) { return Err(bad("vault.target contains control characters")); }
 
     let parse_args = |key: &str, non_empty: bool| -> Result<Option<Vec<String>>> {
         let Some(raw) = board.pref(key)?.filter(|s| !s.trim().is_empty()) else { return Ok(None) };
         let list: Vec<String> = serde_json::from_str(&raw).map_err(|_| bad(&format!("{key} must be a JSON array of strings")))?;
-        if (non_empty && list.is_empty()) || list.iter().any(|a| a.contains('\0')) {
-            return Err(bad(&format!("{key} must be a {}JSON array of strings without NUL bytes", if non_empty { "non-empty " } else { "" })));
+        if (non_empty && list.is_empty()) || list.iter().any(|a| a.bytes().any(|b| b < 0x20 || b == 0x7f)) {
+            return Err(bad(&format!("{key} must be a {}JSON array of strings without control characters", if non_empty { "non-empty " } else { "" })));
         }
         Ok(Some(list))
     };
@@ -201,8 +203,8 @@ pub fn load_config(board: &dyn VaultBoard) -> Result<Option<VaultDestination>> {
     let digest_input = serde_json::to_vec(&serde_json::json!([cmd_real.to_string_lossy(), target, args, verify_args]))?;
     let id = sha256_hex(&digest_input)[..16].to_owned();
 
-    let mut parts = vec![quote_arg(&cmd_real.to_string_lossy())];
-    parts.extend(redact_display_args(&args).into_iter().map(|a| quote_arg(&a)));
+    let mut parts = vec![quote_arg(&strip_controls(&cmd_real.to_string_lossy()))];
+    parts.extend(redact_display_args(&args).into_iter().map(|a| quote_arg(&strip_controls(&a))));
     Ok(Some(VaultDestination { id, name, target, command: cmd_real, args, verify_args, timeout_secs, display: parts.join(" ") }))
 }
 
@@ -274,10 +276,34 @@ fn interpreter_missing(file: &Path) -> Option<String> {
 }
 
 pub fn helper_env() -> Vec<(OsString, OsString)> {
-    env::vars_os().filter(|(k, _)| {
+    const BLOCKED: &[&str] = &[
+        "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+        "NODE_OPTIONS", "PYTHONSTARTUP", "PERL5OPT", "RUBYOPT",
+        "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+    ];
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut vars: Vec<(OsString, OsString)> = env::vars_os().filter(|(k, _)| {
         let up = k.to_string_lossy().to_ascii_uppercase();
-        !up.starts_with("ELECTRON_") && !up.starts_with("VSCODE_")
-    }).collect()
+        !up.starts_with("ELECTRON_")
+            && !up.starts_with("VSCODE_")
+            && !up.starts_with("ENTOMATICA_")
+            && !BLOCKED.contains(&up.as_str())
+    }).collect();
+    #[cfg(windows)]
+    {
+        if !vars.iter().any(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("NoDefaultCurrentDirectoryInExePath")) {
+            vars.push((OsString::from("NoDefaultCurrentDirectoryInExePath"), OsString::from("1")));
+        }
+    }
+    vars
+}
+
+fn safe_helper_cwd(project: &Path) -> PathBuf {
+    let candidates = [crate::home::dir().ok(), crate::home::user().ok(), Some(env::temp_dir())];
+    for cand in candidates.into_iter().flatten() {
+        if cand.is_dir() && !path_inside(&cand, project) { return cand; }
+    }
+    env::temp_dir()
 }
 
 pub fn run_command(board: &dyn VaultBoard, dest: &VaultDestination, kind: VaultRunKind, mode: RunMode) -> Result<VaultRun> {
@@ -295,7 +321,8 @@ fn run_command_trusted(board: &dyn VaultBoard, dest: &VaultDestination, kind: Va
 
     let (exe, full_args) = program::line(&cmd_exec, raw_args)?;
     let mut cmd = Command::new(&exe);
-    cmd.args(&full_args).current_dir(board.project()).env_clear().envs(helper_env());
+    // Never spawn external helpers with cwd = board.project() (agent-writable DLL/cmd hijack vector).
+    cmd.args(&full_args).current_dir(safe_helper_cwd(board.project())).env_clear().envs(helper_env());
     let timeout = Duration::from_secs(dest.timeout_secs);
     let started = Instant::now();
 
@@ -466,8 +493,12 @@ pub fn question_text(q: &VaultQuestion) -> (String, String, String) {
 
 fn short_oid(sha: &str) -> &str { sha.char_indices().nth(7).map_or(sha, |(i, _)| &sha[..i]) }
 
+fn strip_controls(s: &str) -> String {
+    s.chars().map(|c| if (c as u32) < 0x20 || (c as u32) == 0x7f { ' ' } else { c }).collect()
+}
+
 fn sanitize_label(s: &str) -> String {
-    s.chars().map(|c| if (c as u32) < 0x20 || (c as u32) == 0x7f { ' ' } else { c }).collect::<String>().trim().chars().take(60).collect()
+    strip_controls(s).trim().chars().take(60).collect()
 }
 
 fn is_secret_key(key: &str) -> bool {
@@ -514,7 +545,28 @@ pub fn redact_display_args(args: &[String]) -> Vec<String> {
     out
 }
 
+fn split_display_tokens(line: &str) -> Vec<String> {
+    let (mut tokens, mut cur, mut quote, mut chars) = (Vec::new(), String::new(), None::<char>, line.chars().peekable());
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                cur.push(ch);
+                if q == '"' && ch == '\\' {
+                    if let Some(next) = chars.next() { cur.push(next); }
+                } else if ch == q {
+                    quote = None;
+                }
+            }
+            None if ch == '"' || ch == '\'' => { quote = Some(ch); cur.push(ch); }
+            None if ch.is_whitespace() => if !cur.is_empty() { tokens.push(std::mem::take(&mut cur)); }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() { tokens.push(cur); }
+    tokens
+}
+
 pub fn redact_display(line: &str) -> String {
-    let tokens: Vec<String> = line.split(' ').map(str::to_owned).collect();
+    let tokens = split_display_tokens(line);
     redact_display_args(&tokens).join(" ")
 }

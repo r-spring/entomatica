@@ -1,7 +1,8 @@
 //! Session holder: one process per task owning the lock, PTY, and local control pipe so any
 //! terminal can attach, type, read screen text, or stop it across terminal restarts.
-use crate::board::{Board, Claim};
+use crate::board::{Board, Claim, Endpoint};
 use crate::session::{checkout, plain};
+use crate::util::redact::zeroize_string;
 use crate::wire::{self, Link, Reply, Request};
 use crate::{heard, provider};
 use anyhow::{Context, Result};
@@ -17,15 +18,26 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const MAX_REQUEST_THREADS: usize = 32;
+const MAX_CONTROL_THREADS: usize = 16;
+const MAX_ATTACH_CLIENTS: usize = 8;
+const MAX_TYPE_QUEUE: usize = 32;
+const MAX_INBOX: usize = 1024;
+const MAX_TYPE_TEXT: usize = 512 << 10;
+const MAX_TYPE_KEYS: usize = 256;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_REQUEST_LINE: u64 = 8 << 20;
+const REQUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const PRE_AUTH_LIMIT: u64 = 4096;
+const MAX_AUTH_REQUEST_LINE: u64 = 1 << 20;
+const MAX_HISTORY_BYTES: usize = 4 << 20;
 const STARTUP_BILLING_WINDOW: Duration = Duration::from_secs(120);
 const QUESTION: &[u8] = b"\x1b[6n";
 
 struct TypeJob { bytes: Vec<u8>, enter: bool, delay: Duration }
-struct RequestSlot(Arc<AtomicUsize>);
-impl Drop for RequestSlot { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); } }
+struct SlotGuard(Arc<AtomicUsize>);
+impl Drop for SlotGuard { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); } }
+
+struct SecretToken(String);
+impl Drop for SecretToken { fn drop(&mut self) { zeroize_string(&mut self.0); } }
 
 /// JSON line handed from the starter to the holder over stdin.
 #[derive(Serialize, Deserialize, Default)]
@@ -33,7 +45,9 @@ pub struct Spec {
     pub id: Option<u32>, pub program: String, pub args: Vec<String>,
     #[serde(default)] pub env: Vec<(String, String)>, #[serde(default)] pub unset: Vec<String>,
     #[serde(default)] pub attempt: Option<u32>, #[serde(default)] pub session: Option<String>,
-    #[serde(default)] pub memory_limit_mb: Option<u64>, pub cols: u16, pub rows: u16,
+    #[serde(default)] pub memory_limit_mb: Option<u64>,
+    #[serde(default)] pub delegation_holder: Option<u32>,
+    pub cols: u16, pub rows: u16,
 }
 
 /// JSON line sent back once the holder knows whether startup succeeded.
@@ -67,7 +81,18 @@ impl Questions {
 
 fn pty_size(cols: u16, rows: u16) -> PtySize { PtySize { rows: rows.clamp(4, 500), cols: cols.clamp(20, 1000), pixel_width: 0, pixel_height: 0 } }
 fn cells(n: u16) -> NonZeroU16 { NonZeroU16::new(n.max(1)).unwrap_or(NonZeroU16::MIN) }
-fn framed(tag: u8, payload: &[u8]) -> Vec<u8> { let mut out = Vec::with_capacity(payload.len() + 5); let _ = wire::frame(&mut out, tag, payload); out }
+fn framed(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len().min(wire::LARGEST) + 5);
+    let _ = wire::frame(&mut out, tag, &payload[..payload.len().min(wire::LARGEST)]);
+    out
+}
+
+fn send_chunked(to: &SyncSender<Vec<u8>>, tag: u8, data: &[u8]) {
+    if data.is_empty() { return; }
+    for chunk in data.chunks(wire::CHUNK) {
+        if to.try_send(framed(tag, chunk)).is_err() { break; }
+    }
+}
 
 fn text(parser: &mut vt100::Parser, lines: usize) -> String {
     let (r, c) = parser.screen().size();
@@ -139,7 +164,18 @@ fn history(parser: &mut vt100::Parser, wanted: usize) -> Vec<u8> {
     while offset > 0 {
         parser.screen_mut().set_scrollback(offset);
         let take = offset.min(rows);
-        for row in 0..take { line(parser.screen(), row as u16, cols, &mut out, &mut sgr, &mut last); }
+        for row in 0..take {
+            line(parser.screen(), row as u16, cols, &mut out, &mut sgr, &mut last);
+            if out.len() > MAX_HISTORY_BYTES {
+                // Keep the most recent lines by trimming from the front at a newline boundary.
+                let drop_at = out.len() - MAX_HISTORY_BYTES;
+                if let Some(nl) = out[drop_at..].iter().position(|&b| b == b'\n') {
+                    out.drain(..drop_at + nl + 1);
+                } else {
+                    out.drain(..drop_at);
+                }
+            }
+        }
         offset -= take;
     }
     parser.screen_mut().set_scrollback(0);
@@ -151,46 +187,106 @@ fn send_reply(link: &mut Link, res: Result<String, String>) -> bool {
     let r = match res { Ok(text) => Reply { ok: true, text, ..Reply::default() }, Err(error) => Reply { ok: false, error, ..Reply::default() } };
     link.say(&r).is_ok()
 }
-fn ask_main<T>(main: &Sender<Msg>, msg: impl FnOnce(Sender<T>) -> Msg) -> Option<T> {
+fn ask_main<T>(main: &SyncSender<Msg>, msg: impl FnOnce(Sender<T>) -> Msg) -> Option<T> {
     let (to, from) = mpsc::channel();
     main.send(msg(to)).ok()?;
     from.recv_timeout(Duration::from_secs(10)).ok()
 }
 
-fn handle_client(mut stream: Stream, id: u64, token: &str, main: &Sender<Msg>, type_tx: &Sender<TypeJob>) {
+/// Checks whether a JSON request prefix (<= 4 KiB) already carries the valid `"token"` field
+/// so unauthenticated connections can never allocate beyond [`PRE_AUTH_LIMIT`].
+fn prefix_has_valid_token(prefix: &str, expected: &str) -> bool {
+    let Some(pos) = prefix.find("\"token\"") else { return false };
+    let rest = prefix[pos + 7..].trim_start();
+    let Some(rest) = rest.strip_prefix(':') else { return false };
+    let rest = rest.trim_start();
+    let Some(rest) = rest.strip_prefix('"') else { return false };
+    let Some(end) = rest.find('"') else { return false };
+    let candidate = &rest[..end];
+    !candidate.contains('\\') && wire::ct_eq(candidate.as_bytes(), expected.as_bytes())
+}
+
+fn handle_client(
+    mut stream: Stream,
+    id: u64,
+    token: &str,
+    main: &SyncSender<Msg>,
+    type_tx: &SyncSender<TypeJob>,
+    control_slot: SlotGuard,
+    attach_active: &Arc<AtomicUsize>,
+) {
+    if wire::verify_peer(&stream).is_err() { return; }
     let _ = stream.set_recv_timeout(Some(REQUEST_READ_TIMEOUT));
+    let _ = stream.set_send_timeout(Some(REQUEST_WRITE_TIMEOUT));
     let (req, leftover) = {
         let mut rdr = BufReader::new(&mut stream);
         let mut buf = String::new();
-        if (&mut rdr).take(MAX_REQUEST_LINE).read_line(&mut buf).unwrap_or(0) == 0 || !buf.ends_with('\n') { return; }
+        let n = (&mut rdr).take(PRE_AUTH_LIMIT).read_line(&mut buf).unwrap_or(0);
+        if n == 0 { return; }
+        if !buf.ends_with('\n') {
+            if !prefix_has_valid_token(&buf, token) {
+                thread::sleep(Duration::from_millis(50));
+                return;
+            }
+            let extra = MAX_AUTH_REQUEST_LINE.saturating_sub(buf.len() as u64);
+            let more = (&mut rdr).take(extra).read_line(&mut buf).unwrap_or(0);
+            if more == 0 || !buf.ends_with('\n') { return; }
+        }
         let Ok(req) = serde_json::from_str::<Request>(&buf) else { return };
         (req, rdr.buffer().to_vec())
     };
     let _ = stream.set_recv_timeout(None);
     let mut link = Link::new(stream);
-    if req.token != token { send_reply(&mut link, Err("Wrong session key".into())); return; }
+    if !wire::ct_eq(req.token.as_bytes(), token.as_bytes()) {
+        thread::sleep(Duration::from_millis(50));
+        send_reply(&mut link, Err("Wrong session key".into()));
+        return;
+    }
     let ended = || "The session has ended".to_owned();
     match req.op.as_str() {
         "type" => {
-            let res = req.keys.iter().try_fold(Vec::new(), |mut b, k| {
-                b.extend_from_slice(wire::key(k).map_err(|e| e.to_string())?);
-                Ok(b)
-            }).and_then(|mut bytes| {
-                bytes.extend_from_slice(req.text.as_bytes());
-                let job = TypeJob { bytes, enter: req.enter, delay: Duration::from_millis(req.delay.min(30_000)) };
-                type_tx.send(job).map(|()| String::new()).map_err(|_| ended())
-            });
+            let res = if req.text.len() > MAX_TYPE_TEXT || req.keys.len() > MAX_TYPE_KEYS {
+                Err("Type payload exceeds size limit".into())
+            } else {
+                req.keys.iter().try_fold(Vec::new(), |mut b, k| {
+                    b.extend_from_slice(wire::key(k).map_err(|e| e.to_string())?);
+                    Ok(b)
+                }).and_then(|mut bytes| {
+                    bytes.extend_from_slice(req.text.as_bytes());
+                    let job = TypeJob { bytes, enter: req.enter, delay: Duration::from_millis(req.delay.min(30_000)) };
+                    match type_tx.try_send(job) {
+                        Ok(()) => Ok(String::new()),
+                        Err(TrySendError::Full(_)) => Err("Too many queued type requests. Wait a moment and try again".into()),
+                        Err(TrySendError::Disconnected(_)) => Err(ended()),
+                    }
+                })
+            };
             send_reply(&mut link, res);
         }
         "screen" => { send_reply(&mut link, ask_main(main, |to| Msg::Screen(usize::from(req.rows.max(1)), to)).ok_or_else(ended)); }
         "stop" => { send_reply(&mut link, ask_main(main, Msg::Stop).unwrap_or_else(|| Err(ended())).map(|()| String::new())); }
         "attach" => {
+            if attach_active.fetch_add(1, Ordering::AcqRel) >= MAX_ATTACH_CLIENTS {
+                attach_active.fetch_sub(1, Ordering::AcqRel);
+                send_reply(&mut link, Err("Too many attached terminals on this session".into()));
+                return;
+            }
+            let _attach_slot = SlotGuard(Arc::clone(attach_active));
+            // Free the short-lived control RPC slot once authenticated as an attach client so
+            // long-lived terminals can never starve stop/screen/type requests.
+            drop(control_slot);
             let (to, from) = mpsc::sync_channel::<Vec<u8>>(1024);
             if !send_reply(&mut link, Ok(String::new())) { return; }
             let Link { recv, mut send } = link;
             let mut recv = Cursor::new(leftover).chain(recv);
             if main.send(Msg::Join { id, to, cols: req.cols, rows: req.rows, frames: req.frames, history: req.history as usize }).is_err() { return; }
-            let writer = thread::spawn(move || { for m in from { if send.write_all(&m).is_err() || send.flush().is_err() { break; } } });
+            let writer = thread::spawn(move || {
+                for m in from {
+                    if send.write_all(&m).is_err() || send.flush().is_err() { break; }
+                }
+                // Wake the blocked reader immediately when kicked (lagging) or on write error.
+                wire::shutdown_pipe(&send);
+            });
             while let Ok(Some((tag, p))) = wire::next(&mut recv) {
                 let sent = match tag {
                     wire::INPUT => main.send(Msg::Input(p)),
@@ -206,8 +302,8 @@ fn handle_client(mut stream: Stream, id: u64, token: &str, main: &Sender<Msg>, t
     }
 }
 
-fn serve(listener: Listener, token: String, main: Sender<Msg>) {
-    let (type_tx, type_rx) = mpsc::channel::<TypeJob>();
+fn serve(listener: Listener, token: SecretToken, main: SyncSender<Msg>) {
+    let (type_tx, type_rx) = mpsc::sync_channel::<TypeJob>(MAX_TYPE_QUEUE);
     let main_t = main.clone();
     thread::spawn(move || {
         for job in type_rx {
@@ -219,23 +315,53 @@ fn serve(listener: Listener, token: String, main: Sender<Msg>) {
             }
         }
     });
-    let (active, mut next_id) = (Arc::new(AtomicUsize::new(0)), 0u64);
+    let control_active = Arc::new(AtomicUsize::new(0));
+    let attach_active = Arc::new(AtomicUsize::new(0));
+    let token = Arc::new(token);
+    let mut next_id = 0u64;
     for stream in listener.incoming().flatten() {
-        if active.fetch_add(1, Ordering::AcqRel) >= MAX_REQUEST_THREADS { active.fetch_sub(1, Ordering::AcqRel); continue; }
+        if control_active.fetch_add(1, Ordering::AcqRel) >= MAX_CONTROL_THREADS {
+            control_active.fetch_sub(1, Ordering::AcqRel);
+            continue;
+        }
         next_id += 1;
-        let (slot, id, token, main, type_tx) = (RequestSlot(Arc::clone(&active)), next_id, token.clone(), main.clone(), type_tx.clone());
-        thread::spawn(move || { let _slot = slot; handle_client(stream, id, &token, &main, &type_tx); });
+        let slot = SlotGuard(Arc::clone(&control_active));
+        let (id, token, main, type_tx, attach_active) = (
+            next_id, Arc::clone(&token), main.clone(), type_tx.clone(), Arc::clone(&attach_active),
+        );
+        thread::spawn(move || {
+            handle_client(stream, id, &token.0, &main, &type_tx, slot, &attach_active);
+        });
     }
 }
 
 struct Session {
     master: Option<Box<dyn MasterPty + Send>>, writer: Option<Box<dyn Write + Send>>,
-    killer: Box<dyn ChildKiller + Send + Sync>, parser: vt100::Parser,
-    questions: Questions, clients: Vec<(u64, SyncSender<Vec<u8>>)>,
+    killer: Box<dyn ChildKiller + Send + Sync>, child_pid: u32,
+    parser: vt100::Parser, questions: Questions, clients: Vec<(u64, SyncSender<Vec<u8>>)>,
+    endpoint: Endpoint,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) { wire::cleanup_endpoint(&self.endpoint); }
 }
 
 impl Session {
     fn close_pty(&mut self) { self.writer = None; #[cfg(windows)] { self.master = None; } }
+    fn kill_tree(&mut self) {
+        if self.child_pid > 0 {
+            #[cfg(unix)]
+            if let Ok(pgid) = libc::pid_t::try_from(self.child_pid) {
+                // SAFETY: PTY child runs in its own session/process group; negative PID targets it.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+            crate::finish::kill_pid_tree(self.child_pid);
+        }
+        let _ = self.killer.kill();
+    }
     fn tell(&mut self, msg: Vec<u8>) { self.clients.retain(|(_, to)| !matches!(to.try_send(msg.clone()), Err(TrySendError::Full(_) | TrySendError::Disconnected(_)))); }
     fn input(&mut self, bytes: &[u8]) { if let Some(w) = self.writer.as_mut() { let _ = w.write_all(bytes); let _ = w.flush(); } }
     fn size_frame(&self) -> Vec<u8> { let (r, c) = self.parser.screen().size(); framed(wire::SIZE, &wire::size_bytes(c.get(), r.get())) }
@@ -253,15 +379,22 @@ impl Session {
             let (row, col) = self.parser.screen().cursor_position();
             self.input(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
         }
-        if !shown.is_empty() { self.tell(framed(wire::OUTPUT, &shown)); }
+        if !shown.is_empty() {
+            for chunk in shown.chunks(wire::CHUNK) {
+                self.tell(framed(wire::OUTPUT, chunk));
+            }
+        }
     }
 }
 
 /// Take a task, run its program in an owned PTY, and serve it until exit.
 pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<u8> {
     let fail = |r: &mut dyn FnMut(Ready), e: &anyhow::Error| r(Ready { error: format!("{e:#}"), ..Ready::default() });
-    let claim = match db.claim(spec.id) { Ok(c) => c, Err(e) => { fail(ready, &e); return Err(e); } };
-    let (main, inbox) = mpsc::channel::<Msg>();
+    let claim = match db.claim_with_delegation(spec.id, spec.delegation_holder) {
+        Ok(c) => c,
+        Err(e) => { fail(ready, &e); return Err(e); }
+    };
+    let (main, inbox) = mpsc::sync_channel::<Msg>(MAX_INBOX);
     let opened = (|| -> Result<_> {
         anyhow::ensure!(spec.attempt.is_none_or(|a| a == claim.attempt), "Task #{} changed while it was starting. Nothing was started. Try again", claim.id);
         if let Some(name) = &spec.session { db.set_session(claim.id, name)?; }
@@ -279,7 +412,7 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
     ready(Ready { ok: true, id: claim.id, ..Ready::default() });
     let follower = plan.map(|p| p.follow(&db.project, claim.id, claim.attempt));
 
-    let (started_at, mut code, mut exited) = (Instant::now(), None, None::<Instant>);
+    let (started_at, mut code, mut exited, mut closed) = (Instant::now(), None, None::<Instant>, false);
     loop {
         let msg = match exited {
             None => inbox.recv().ok(),
@@ -291,16 +424,21 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
         match msg {
             None => break,
             Some(Msg::Closed) if exited.is_some() => break,
-            Some(Msg::Closed) => {}
+            Some(Msg::Closed) => { closed = true; }
             Some(Msg::Output(b)) => session.output(&b),
-            Some(Msg::Exited(st)) => { code = st; exited = Some(Instant::now()); session.close_pty(); }
+            Some(Msg::Exited(st)) => {
+                code = st;
+                exited = Some(Instant::now());
+                session.close_pty();
+                if closed { break; }
+            }
             Some(Msg::Join { id, to, cols, rows, frames, history: wanted }) => {
                 if frames {
                     let _ = to.try_send(session.size_frame());
                     let lines = history(&mut session.parser, wanted);
-                    if !lines.is_empty() { let _ = to.try_send(framed(wire::HISTORY, &lines)); }
+                    send_chunked(&to, wire::HISTORY, &lines);
                 } else { session.resize(cols, rows); }
-                let _ = to.try_send(framed(wire::OUTPUT, &picture(&session.parser)));
+                send_chunked(&to, wire::OUTPUT, &picture(&session.parser));
                 session.clients.push((id, to));
             }
             Some(Msg::Leave(id)) => session.clients.retain(|(k, _)| *k != id),
@@ -309,7 +447,7 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
             Some(Msg::Screen(n, to)) => { let _ = to.send(text(&mut session.parser, n)); }
             Some(Msg::Stop(to)) => {
                 let res = db.stopping(&claim).map_err(|e| format!("{e:#}"));
-                if res.is_ok() { let _ = session.killer.kill(); session.close_pty(); }
+                if res.is_ok() { session.kill_tree(); session.close_pty(); }
                 let _ = to.send(res);
             }
         }
@@ -330,29 +468,35 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
     Ok(u8::try_from(exit).unwrap_or(1))
 }
 
-fn open(db: &Board, claim: &Claim, spec: &Spec, main: &Sender<Msg>) -> Result<(Session, Option<heard::Plan>)> {
+fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Result<(Session, Option<heard::Plan>)> {
     let cwd = plain(&checkout(&db.project, claim)?);
     let size = pty_size(spec.cols, spec.rows);
     let pair = native_pty_system().openpty(size).context("Could not open a terminal for the session")?;
-    #[cfg(target_os = "linux")]
-    let mut cmd = if let Some(mb) = spec.memory_limit_mb.filter(|&mb| mb > 0) {
-        let mut c = CommandBuilder::new("/bin/sh");
-        c.args(["-c", "ulimit -v \"$1\" && shift && exec \"$@\"", "sh", &mb.saturating_mul(1024).to_string(), &spec.program]);
-        c
-    } else { CommandBuilder::new(&spec.program) };
-    #[cfg(not(target_os = "linux"))]
+    // Memory limits are enforced via cgroup-v2 in session::start (never RLIMIT_AS / `ulimit -v`,
+    // which crashes V8/Node/JVM runtimes); `spec.memory_limit_mb` is retained for schema compat.
+    let _ = spec.memory_limit_mb;
     let mut cmd = CommandBuilder::new(&spec.program);
     cmd.args(&spec.args);
     cmd.cwd(&cwd);
     for name in &spec.unset { cmd.env_remove(name); }
-    for (k, v) in provider::identity(db, claim.id, claim.attempt) { cmd.env(k, v); }
     for (k, v) in &spec.env { cmd.env(k, v); }
+    // Apply provider identity AFTER spec.env/spec.unset so spec.env can never spoof ENTOMATICA_TASK.
+    for (k, v) in provider::identity(db, claim.id, claim.attempt) { cmd.env(k, v); }
 
     let endpoint = wire::endpoint()?;
     let listener = wire::listen(&endpoint)?;
-    db.publish(claim, &endpoint)?;
+    if let Err(err) = db.publish(claim, &endpoint) {
+        wire::cleanup_endpoint(&endpoint);
+        return Err(err);
+    }
     let plan = spec.attempt.and_then(|_| heard::Plan::new(db, claim.id, &spec.args, &cwd));
-    let mut child = pair.slave.spawn_command(cmd).with_context(|| format!("Unable to start {}", spec.program))?;
+    let mut child = match pair.slave.spawn_command(cmd) {
+        Ok(c) => c,
+        Err(err) => {
+            wire::cleanup_endpoint(&endpoint);
+            return Err(err).with_context(|| format!("Unable to start {}", spec.program));
+        }
+    };
     drop(pair.slave);
     let (killer, pid) = (child.clone_killer(), child.process_id().unwrap_or(0));
     let (mut reader, writer) = (pair.master.try_clone_reader()?, pair.master.take_writer()?);
@@ -375,7 +519,7 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &Sender<Msg>) -> Result<(S
         let st = loop { match child.wait() { Ok(s) => break Some(s.exit_code() as i32), Err(e) if e.kind() == io::ErrorKind::Interrupted => continue, Err(_) => break None } };
         let _ = to.send(Msg::Exited(st));
     });
-    let (to, token) = (main.clone(), endpoint.token.clone());
+    let (to, token) = (main.clone(), SecretToken(endpoint.token.clone()));
     thread::spawn(move || serve(listener, token, to));
-    Ok((Session { master: Some(pair.master), writer: Some(writer), killer, parser: vt100::Parser::new(cells(size.rows), cells(size.cols), 5000), questions: Questions::default(), clients: Vec::new() }, plan))
+    Ok((Session { master: Some(pair.master), writer: Some(writer), killer, child_pid: pid, parser: vt100::Parser::new(cells(size.rows), cells(size.cols), 5000), questions: Questions::default(), clients: Vec::new(), endpoint }, plan))
 }

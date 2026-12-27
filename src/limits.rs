@@ -44,21 +44,36 @@ pub fn of(provider: &str, account: &str) -> Result<String> {
     if account.is_empty() { Ok(here(provider)) } else { Ok(spelled(&home::account(account, provider)?.dir)) }
 }
 
-pub fn note(provider: &str, text: &str, task: u32, project: &Path) {
+fn note_dir(provider: &str, dir: &str, text: &str, task: u32, project: &Path) {
     if !known(provider) { return; }
-    let dir = here(provider);
     let _ = (|| -> Result<()> {
         let stop = Stop {
-            provider: provider.to_owned(), dir: dir.clone(),
+            provider: provider.to_owned(), dir: dir.to_owned(),
             text: text.chars().filter(|c| !c.is_control()).collect(),
             at: time::now_u64(), task, project: path::forward(project),
         };
-        fsx::write_json_atomic(&file(provider, &dir)?, &stop, false)
+        fsx::write_json_atomic(&file(provider, dir)?, &stop, false)
     })();
 }
 
-pub fn ended(provider: &str) {
-    if known(provider) { if let Ok(p) = file(provider, &here(provider)) { let _ = fs::remove_file(p); } }
+pub fn note(provider: &str, text: &str, task: u32, project: &Path) {
+    note_dir(provider, &here(provider), text, task, project);
+}
+
+pub(crate) fn note_for(provider: &str, account: &str, text: &str, task: u32, project: &Path) {
+    let dir = of(provider, account).unwrap_or_else(|_| here(provider));
+    note_dir(provider, &dir, text, task, project);
+}
+
+fn ended_dir(provider: &str, dir: &str) {
+    if known(provider) { if let Ok(p) = file(provider, dir) { let _ = fs::remove_file(p); } }
+}
+
+pub fn ended(provider: &str) { ended_dir(provider, &here(provider)); }
+
+pub(crate) fn ended_for(provider: &str, account: &str) {
+    let dir = of(provider, account).unwrap_or_else(|_| here(provider));
+    ended_dir(provider, &dir);
 }
 fn read(file: &Path) -> Option<Stop> {
     let stop: Stop = serde_json::from_slice(&fs::read(file).ok()?).ok()?;

@@ -4,7 +4,8 @@
 // branch development/entomatica at 1a7e7f0, GPL-3.0). Changed: notes & reviewed commit live in
 // engine board fact `review`; unified walkDiff scanner; review.busy guarded across all async CLI ops.
 
-const SCHEME = 'entomatica-review', NOTE_CAP = 4000, PATCH_CAP = 4 * 1024 * 1024;
+const SCHEME = 'entomatica-review', NOTE_CAP = 4000, PATCH_CAP = 4 * 1024 * 1024, MAX_REVIEWS = 10;
+const NOTE_ID_RE = /^[A-Za-z0-9._-]+$/;
 const HUNK_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 const C_ESC = { 0x74: 9, 0x6e: 10, 0x72: 13, 0x22: 34, 0x5c: 92, 0x61: 7, 0x62: 8, 0x66: 12, 0x76: 11 };
 const MSG_OPEN = 'Open Since my last review on the task first.';
@@ -140,12 +141,23 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
     changed, controller,
     vscode.workspace.registerTextDocumentContentProvider(SCHEME, { onDidChange: changed.event, provideTextDocumentContent: (uri) => reviewFor(uri)?.text ?? '' }),
   ];
+  const evictReview = (key) => {
+    const review = reviews.get(key);
+    if (review) { dropThreads(review); reviews.delete(key); }
+  };
   if (typeof vscode.workspace.onDidCloseTextDocument === 'function') {
     disposables.push(vscode.workspace.onDidCloseTextDocument((doc) => {
       const key = doc?.uri?.toString();
       if (!key || !key.startsWith(`${SCHEME}:`) || doc.isClosed === false) return;
-      const review = reviews.get(key);
-      if (review) { dropThreads(review); reviews.delete(key); }
+      evictReview(key);
+    }));
+  }
+  if (typeof vscode.window?.tabGroups?.onDidChangeTabs === 'function') {
+    disposables.push(vscode.window.tabGroups.onDidChangeTabs((ev) => {
+      for (const tab of Array.isArray(ev?.closed) ? ev.closed : []) {
+        const key = tab?.input?.uri?.toString?.();
+        if (key && key.startsWith(`${SCHEME}:`)) evictReview(key);
+      }
     }));
   }
 
@@ -192,7 +204,13 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
     const old = reviewFor(uri);
     if (old) dropThreads(old);
     const review = { id: String(id), title: title || `#${id}`, summary, text, rows, rowIndex, ranges, uri, threads: [], notes: [], busy: false };
+    reviews.delete(uri.toString());
     reviews.set(uri.toString(), review);
+    while (reviews.size > MAX_REVIEWS) {
+      const oldestKey = reviews.keys().next().value;
+      if (oldestKey === uri.toString()) break;
+      evictReview(oldestKey);
+    }
     if (old) changed.fire(uri);
     await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(uri), { preview: false });
     if (reviewFor(uri) === review) showNotes(review, summary.notes);
@@ -224,7 +242,12 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
     if (!body) { reply.thread.dispose(); return undefined; }
     const problem = validateInput(body);
     if (problem) throw new Error(problem);
-    const state = await save(review, locate(review.rows, reply.thread.range.start.line, reply.thread.range.end.line), body);
+    let anchor;
+    try { anchor = locate(review.rows, reply.thread.range.start.line, reply.thread.range.end.line); }
+    catch (err) { reply.thread.dispose(); throw err; }
+    let state;
+    try { state = await save(review, anchor, body); }
+    catch (err) { if (!reviewFor(reply.thread.uri)) reply.thread.dispose(); throw err; }
     reply.thread.dispose();
     return state;
   }
@@ -238,8 +261,9 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
       if (!review) ({ review } = active());
     }
     if (review.busy) throw new Error(MSG_BUSY);
-    if (noteId === undefined || noteId === null || String(noteId).trim() === '') throw new Error('Select a review note to remove.');
-    return withBusy(review, async () => applyNotes(review, await json(['review', 'note', review.id, '--remove', String(noteId), '--json'])));
+    const nid = noteId === undefined || noteId === null ? '' : String(noteId).trim();
+    if (!nid || nid.startsWith('-') || !NOTE_ID_RE.test(nid)) throw new Error('Select a review note to remove.');
+    return withBusy(review, async () => applyNotes(review, await json(['review', 'note', review.id, '--remove', nid, '--json'])));
   }
 
   async function preview() {
@@ -281,7 +305,13 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
     }, 'Add review task');
     if (ok !== 'Add review task') return undefined;
     const args = ['review', 'task', String(id)];
-    for (const k of ['provider', 'model', 'account', 'effort']) if (pick[k]) args.push('--' + k, String(pick[k]));
+    for (const k of ['provider', 'model', 'account', 'effort']) {
+      if (pick[k]) {
+        const val = String(pick[k]).trim();
+        if (!val || val.startsWith('-') || /[\0\r\n]/.test(val)) throw new Error(`Invalid ${k} selection.`);
+        args.push('--' + k, val);
+      }
+    }
     const added = await json([...args, '--json']);
     if (await vscode.window.showInformationMessage(`Added #${added.id}, a read-only review task. It has not started.`, ...(start ? ['Start'] : [])) === 'Start') await start(added.id);
     return added;

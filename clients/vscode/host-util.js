@@ -9,13 +9,23 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { StringDecoder } = require('string_decoder');
 
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)/;
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const endingChildren = new WeakSet();
 const isObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 const isPosInt = (n) => Number.isInteger(n) && n > 0;
+const isUncPath = (p) => typeof p === 'string' && /^(?:\\\\|\/\/)/.test(p.trim());
+const sleepSync = (ms) => {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* fallback no-op */ }
+};
+const defaultRelayMaxAgeMs = () => {
+  const up = typeof os.uptime === 'function' ? os.uptime() : 0;
+  return Number.isFinite(up) && up > 0 ? Math.min(30 * 24 * 3600 * 1000, Math.floor(up * 1000) + 5000) : 24 * 3600 * 1000;
+};
 
 // ---- Semver -------------------------------------------------------------------------------------
 
@@ -80,15 +90,55 @@ function writeJsonAtomic(p, val, indent = 2, opts = {}) {
     fsImpl.writeFileSync(p, data, { encoding: 'utf8', mode });
     return;
   }
+  const maxRetries = opts && Number.isInteger(opts.retries) && opts.retries >= 0 ? opts.retries : (process.platform === 'win32' ? 5 : 2);
   const tmp = `${p}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {
     fsImpl.writeFileSync(tmp, data, { encoding: 'utf8', mode });
-    fsImpl.renameSync(tmp, p);
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        fsImpl.renameSync(tmp, p);
+        break;
+      } catch (err) {
+        if (attempt < maxRetries && err && RENAME_RETRY_CODES.has(err.code)) {
+          sleepSync(20 * (attempt + 1));
+          continue;
+        }
+        throw err;
+      }
+    }
   } catch (err) {
     try {
       if (typeof fsImpl.rmSync === 'function') fsImpl.rmSync(tmp, { force: true });
       else if (typeof fsImpl.unlinkSync === 'function') fsImpl.unlinkSync(tmp);
     } catch { /* best-effort temp cleanup */ }
+    throw err;
+  }
+}
+
+async function writeJsonAtomicAsync(p, val, indent = 2, opts = {}) {
+  const fsp = (opts && opts.fsPromises) || fs.promises;
+  const mode = opts && opts.mode !== undefined ? opts.mode : 0o600;
+  const dirOpts = opts && opts.dirMode !== undefined ? { recursive: true, mode: opts.dirMode } : { recursive: true };
+  const data = JSON.stringify(val, null, indent) + '\n';
+  await fsp.mkdir(path.dirname(p), dirOpts);
+  const maxRetries = opts && Number.isInteger(opts.retries) && opts.retries >= 0 ? opts.retries : (process.platform === 'win32' ? 5 : 2);
+  const tmp = `${p}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await fsp.writeFile(tmp, data, { encoding: 'utf8', mode });
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await fsp.rename(tmp, p);
+        break;
+      } catch (err) {
+        if (attempt < maxRetries && err && RENAME_RETRY_CODES.has(err.code)) {
+          await new Promise((r) => setTimeout(r, 20 * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    await fsp.rm(tmp, { force: true }).catch(() => {});
     throw err;
   }
 }
@@ -108,6 +158,7 @@ function pipeJsonLines(stream, onMsg, onErr, maxBuf = 4 * 1024 * 1024) {
   const decoder = new StringDecoder('utf8');
   let buf = '';
   let stopped = false;
+  let discarding = false;
   const dispatch = (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -118,25 +169,53 @@ function pipeJsonLines(stream, onMsg, onErr, maxBuf = 4 * 1024 * 1024) {
     }
     if (isObj(msg) && typeof onMsg === 'function') onMsg(msg);
   };
+  const overflow = () => {
+    if (typeof onErr === 'function') onErr(Object.assign(new Error(`JSON line buffer exceeded ${maxBuf} bytes`), { code: 'EOVERFLOW' }));
+  };
   const onData = (chunk) => {
     if (stopped) return;
-    buf += typeof chunk === 'string' ? chunk : decoder.write(chunk);
-    if (buf.length > maxBuf) {
-      stopped = true;
-      buf = '';
-      if (typeof onErr === 'function') onErr(Object.assign(new Error(`JSON line buffer exceeded ${maxBuf} bytes`), { code: 'EOVERFLOW' }));
-      return;
+    let text = typeof chunk === 'string' ? chunk : decoder.write(chunk);
+    if (discarding) {
+      const nl = text.indexOf('\n');
+      if (nl === -1) return;
+      discarding = false;
+      text = text.slice(nl + 1);
+      if (!text) return;
     }
-    const lines = buf.split('\n');
-    buf = lines.pop();
-    for (const line of lines) {
-      if (stopped) return;
+    let start = 0;
+    while (!stopped) {
+      const nl = text.indexOf('\n', start);
+      if (nl === -1) {
+        const rem = text.slice(start);
+        if (buf.length + rem.length > maxBuf) {
+          buf = '';
+          discarding = true;
+          overflow();
+          return;
+        }
+        buf += rem;
+        return;
+      }
+      const part = text.slice(start, nl);
+      start = nl + 1;
+      if (buf.length + part.length > maxBuf) {
+        buf = '';
+        overflow();
+        continue;
+      }
+      const line = buf ? buf + part : part;
+      buf = '';
       dispatch(line);
     }
   };
   const onEnd = () => {
     if (stopped) return;
-    buf += decoder.end();
+    const tail = decoder.end();
+    if (discarding) { discarding = false; buf = ''; return; }
+    if (tail) {
+      if (buf.length + tail.length > maxBuf) { buf = ''; overflow(); return; }
+      buf += tail;
+    }
     if (buf) dispatch(buf);
     buf = '';
   };
@@ -145,6 +224,7 @@ function pipeJsonLines(stream, onMsg, onErr, maxBuf = 4 * 1024 * 1024) {
   return () => {
     stopped = true;
     buf = '';
+    discarding = false;
     const off = stream.off || stream.removeListener;
     if (typeof off === 'function') { off.call(stream, 'data', onData); off.call(stream, 'end', onEnd); }
   };
@@ -206,7 +286,7 @@ function readRelayAnnouncement(dir, pid, opts = {}) {
   if (!dir || !isPosInt(pid)) return null;
   const fsImpl = (opts && opts.fs) || fs;
   const file = path.join(dir, `${pid}.json`);
-  if (opts && typeof opts.maxAgeMs === 'number' && opts.maxAgeMs > 0) {
+  if (opts && typeof opts.maxAgeMs === 'number' && opts.maxAgeMs > 0 && typeof fsImpl.statSync === 'function') {
     try { if (Date.now() - fsImpl.statSync(file).mtimeMs > opts.maxAgeMs) return null; } catch { return null; }
   }
   const said = readJson(file, null, fsImpl);
@@ -295,8 +375,8 @@ function relayDisconnectPlan({
 
 module.exports = {
   parseVersion, compareVersions, atLeast,
-  isFile, samePath, parseJson, readJson, writeJsonAtomic, reason, clampInt,
-  pipeJsonLines, endChild,
+  isFile, isUncPath, samePath, parseJson, readJson, writeJsonAtomic, writeJsonAtomicAsync, reason, clampInt,
+  pipeJsonLines, endChild, defaultRelayMaxAgeMs,
   relayBeside, readJsonc, readSettingFromJsonc, relaySetting,
   readRelayAnnouncement, relayAnnounced, relayBefore, saveRelayBefore,
   relayConnectPlan, relayDisconnectPlan,

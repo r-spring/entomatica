@@ -7,9 +7,10 @@
 
 const path = require('path');
 const {
-  samePath, reason, relayBeside: utilRelayBeside, relaySetting,
+  samePath, reason, relayBeside: utilRelayBeside, relaySetting, defaultRelayMaxAgeMs,
   readRelayAnnouncement, relayAnnounced, relayBefore, relayConnectPlan, relayDisconnectPlan,
 } = require('./host-util');
+const { keepGrokRelayAsync, grokRelayIn } = require('./codex-relay');
 
 const GROK_EXTENSION = 'pawelhuryn.grok-vscode-phuryn', GROK_SECTION = 'grok', GROK_KEY = 'cliPath';
 const GROK_SETTING = `${GROK_SECTION}.${GROK_KEY}`, GROK_RELAYS = 'grok-relay', GROK_BEFORE = 'grok-panel-before.json';
@@ -22,8 +23,8 @@ const isOurGrokRelay = (v) => typeof v === 'string' && /^entomatica-grok(\.exe)?
 const isEntomaticalGrokRelay = (v) => typeof v === 'string' && /^entomatical-grok(\.exe|\.cmd|\.js)?$/i.test(baseOf(v));
 const relayBeside = (cli, windows) => utilRelayBeside(cli, 'entomatica-grok', Boolean(windows));
 const grokSetting = (vscode) => relaySetting(vscode, GROK_SECTION, GROK_KEY);
-const readAnnouncement = (home, pid, fsImpl) => readRelayAnnouncement(home ? path.join(home, GROK_RELAYS) : '', pid, { fs: fsImpl, requireEndpoint: true });
-const grokAnnounced = (home, pid, kill, fsImpl) => relayAnnounced(home ? path.join(home, GROK_RELAYS) : '', pid, { kill, fs: fsImpl, requireEndpoint: true });
+const readAnnouncement = (home, pid, fsImpl, maxAgeMs = 0) => readRelayAnnouncement(home ? path.join(home, GROK_RELAYS) : '', pid, { fs: fsImpl, requireEndpoint: true, maxAgeMs });
+const grokAnnounced = (home, pid, kill, fsImpl, maxAgeMs = defaultRelayMaxAgeMs()) => relayAnnounced(home ? path.join(home, GROK_RELAYS) : '', pid, { kill, fs: fsImpl, requireEndpoint: true, maxAgeMs });
 const grokPanelState = ({ extensionInstalled, setting, announced }) => (!extensionInstalled ? 'missing' : !isOurGrokRelay(setting) ? 'off' : announced ? 'connected' : 'restart');
 const readBefore = (fsImpl, file) => relayBefore(file, '', fsImpl);
 
@@ -47,27 +48,42 @@ async function applyWrites({ vscode, fs, home }, writes) {
 
 const log = (host, text) => { try { host.log?.(text); } catch {} };
 
-async function confirmAndApply(host, plan, yes, verb) {
+async function confirmAndApply(host, plan, yes, verb, beforeApply) {
   if (await host.vscode.window.showWarningMessage(plan.question, { modal: true, detail: plan.detail.join('\n\n') }, yes) !== yes) return false;
-  try { await applyWrites(host, plan.writes); return true; } catch (err) {
+  try {
+    if (typeof beforeApply === 'function') await beforeApply();
+    await applyWrites(host, plan.writes);
+    return true;
+  } catch (err) {
     host.vscode.window.showErrorMessage(`Entomatica: Grok\u2019s panel could not be ${verb}. ${reason(err)}`);
     return false;
   }
 }
 
 async function connectGrokPanel(host) {
-  const { vscode, fs, home, cli, windows } = host;
+  const { vscode, fs, home, cli, windows, version } = host;
   const err = (m) => { vscode.window.showErrorMessage(`Entomatica: ${m}`); return false; };
   if (!vscode.extensions.getExtension(GROK_EXTENSION)) return err(`the Grok extension (${GROK_EXTENSION}) is not installed in this VS Code profile.`);
   if (!cli) return err('the entomatica command was not found. Install it first.');
   if (!home || !path.isAbsolute(home)) return err('ENTOMATICA_HOME must be a full path.');
-  const relay = relayBeside(cli, windows);
-  if (!fs.existsSync(relay)) return err(`entomatica-grok was not found beside the entomatica command, at ${relay}.`);
+  const beside = relayBeside(cli, windows);
+  if (!fs.existsSync(beside)) return err(`entomatica-grok was not found beside the entomatica command, at ${beside}.`);
+  const relay = grokRelayIn(home, Boolean(windows));
   const current = grokSetting(vscode);
-  if (samePath(current, relay, Boolean(windows))) { vscode.window.showInformationMessage(`Entomatica: ${GROK_SETTING} names entomatica-grok already.`); return true; }
+  const needsStage = !samePath(beside, relay, Boolean(windows));
+  if (samePath(current, relay, Boolean(windows)) && fs.existsSync(relay)) {
+    if (needsStage && typeof fs.statSync === 'function') {
+      try { await keepGrokRelayAsync(beside, home, version || '', cli); } catch { /* best-effort refresh */ }
+    }
+    vscode.window.showInformationMessage(`Entomatica: ${GROK_SETTING} names entomatica-grok already.`);
+    return true;
+  }
   const beforeFile = path.join(home, GROK_BEFORE);
   const plan = connectPlan({ current, relay, beforeFile, kept: isOurGrokRelay(current) ? readBefore(fs, beforeFile) : { value: current } });
-  if (!await confirmAndApply(host, plan, 'Connect', 'connected')) return false;
+  const stage = async () => {
+    if (needsStage && typeof fs.statSync === 'function') await keepGrokRelayAsync(beside, home, version || '', cli);
+  };
+  if (!await confirmAndApply(host, plan, 'Connect', 'connected', stage)) return false;
   log(host, `connected: ${GROK_SETTING} names ${relay} (it named ${current || 'nothing'})`);
   return true;
 }
@@ -107,6 +123,14 @@ function relayCommand(net, announcement, msg, { timeoutMs = RELAY_TIMEOUT_MS, pl
       if (error) reject(error); else resolve(value);
     };
     const timer = setTimeout(() => end(new Error(`The Grok relay did not answer in ${Math.round(timeoutMs / 1000)} s.`)), timeoutMs);
+    timer?.unref?.();
+    const handleLine = (line) => {
+      if (done || !line.trim()) return;
+      let a; try { a = JSON.parse(line); } catch { return; }
+      if (!a || typeof a !== 'object') return;
+      if ((a.sent && typeof a.sent === 'object') || (a.armed && typeof a.armed === 'object')) return end(null, a);
+      if (a.refused && typeof a.refused === 'object') return end(new Error(nonEmpty(a.refused.why) ? a.refused.why : 'The Grok relay refused the command.'));
+    };
     try { socket = net.connect(relayAddress(announcement.name, platform)); } catch (err) { return end(err); }
     socket.on('connect', () => socket.write(`${announcement.token}\n${JSON.stringify(msg)}\n`));
     socket.setEncoding?.('utf8');
@@ -115,16 +139,14 @@ function relayCommand(net, announcement, msg, { timeoutMs = RELAY_TIMEOUT_MS, pl
       const combined = rest + chunk;
       if (combined.length > MAX_RELAY_REST) return end(new Error('The Grok relay response exceeded the 16 MiB limit.'));
       const lines = combined.split('\n'); rest = lines.pop();
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        let a; try { a = JSON.parse(line); } catch { continue; }
-        if (!a || typeof a !== 'object') continue;
-        if ((a.sent && typeof a.sent === 'object') || (a.armed && typeof a.armed === 'object')) return end(null, a);
-        if (a.refused && typeof a.refused === 'object') return end(new Error(nonEmpty(a.refused.why) ? a.refused.why : 'The Grok relay refused the command.'));
-      }
+      for (const line of lines) handleLine(line);
     });
+    socket.on('end', () => { if (!done && rest) { const tail = rest; rest = ''; handleLine(tail); } });
     socket.on('error', (e) => end(e && (e.code === 'ENOENT' || e.code === 'ECONNREFUSED') ? new Error('This window\u2019s Grok relay is not running; start Grok again.') : e));
-    socket.on('close', () => end(new Error('The Grok relay closed the connection without an answer.')));
+    socket.on('close', () => {
+      if (!done && rest) { const tail = rest; rest = ''; handleLine(tail); }
+      end(new Error('The Grok relay closed the connection without an answer.'));
+    });
   });
 }
 

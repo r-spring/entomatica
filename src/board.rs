@@ -39,6 +39,7 @@ pub(crate) const BOARD_SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS runs_open_by_task ON runs(task) WHERE ended IS NULL;
     CREATE INDEX IF NOT EXISTS facts_by_key ON facts(key, task);
     CREATE INDEX IF NOT EXISTS events_by_task_kind ON events(task, kind, id);
+    CREATE INDEX IF NOT EXISTS tasks_by_updated ON tasks(updated DESC, id DESC);
 ";
 
 const UPGRADES: [&str; 3] = [
@@ -47,7 +48,7 @@ const UPGRADES: [&str; 3] = [
     "CREATE TABLE runs (task INTEGER NOT NULL, attempt INTEGER NOT NULL, provider TEXT NOT NULL, dir TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER, PRIMARY KEY (task, attempt)) STRICT;",
 ];
 
-const HOT_INDEXES: &str = "CREATE INDEX IF NOT EXISTS tasks_by_parent ON tasks(parent, id); CREATE INDEX IF NOT EXISTS notes_by_task_seen ON notes(task, seen); CREATE INDEX IF NOT EXISTS tasks_by_session ON tasks(session) WHERE session<>''; CREATE INDEX IF NOT EXISTS runs_open_by_task ON runs(task) WHERE ended IS NULL; CREATE INDEX IF NOT EXISTS facts_by_key ON facts(key, task); CREATE INDEX IF NOT EXISTS events_by_task_kind ON events(task, kind, id);";
+const HOT_INDEXES: &str = "CREATE INDEX IF NOT EXISTS tasks_by_parent ON tasks(parent, id); CREATE INDEX IF NOT EXISTS notes_by_task_seen ON notes(task, seen); CREATE INDEX IF NOT EXISTS tasks_by_session ON tasks(session) WHERE session<>''; CREATE INDEX IF NOT EXISTS runs_open_by_task ON runs(task) WHERE ended IS NULL; CREATE INDEX IF NOT EXISTS facts_by_key ON facts(key, task); CREATE INDEX IF NOT EXISTS events_by_task_kind ON events(task, kind, id); CREATE INDEX IF NOT EXISTS tasks_by_updated ON tasks(updated DESC, id DESC);";
 
 const TICKET_LIFE: i64 = 120;
 const UNSTARTED: i64 = 60;
@@ -59,7 +60,7 @@ const BRIEF_TURNS: u32 = 20;
 const BRIEF_TEXT: usize = 600;
 const RECEIPT: &str = "Receipt: ";
 const FRESH: &str = "began=NULL,turned=NULL,flag='',reports=0";
-const READY: &str = "NOT EXISTS(SELECT 1 FROM tasks d WHERE d.state<>'done' AND instr(','||replace(tasks.needs,' ','')||',', ','||d.id||',')>0)";
+const READY: &str = "(tasks.needs='' OR NOT EXISTS(SELECT 1 FROM tasks d WHERE d.state<>'done' AND instr(','||replace(tasks.needs,' ','')||',', ','||d.id||',')>0))";
 const NOT_WAITING: &str = "NOT EXISTS(SELECT 1 FROM facts f WHERE f.task=tasks.id AND f.key='schedule' AND json_valid(f.value) AND coalesce(json_extract(f.value,'$.at'),0) > unixepoch())";
 const COLUMNS: &str = "id,attempt,state,attention,(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='background' AND json_valid(f.value) AND json_extract(f.value,'$.attempt')=tasks.attempt),(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='agents.open' AND json_valid(f.value) AND json_extract(f.value,'$.attempt')=tasks.attempt)";
 const TASK_BASE: &str = "id,title,isolated,state,attempt,pid,exit_code,updated,prompt,provider,model,effort,account,permission,place,parent,session,attention,line,stopped,created,began,turned,flag,needs,reports";
@@ -129,6 +130,9 @@ pub struct Fields {
 }
 pub struct Claim { pub id: u32, pub isolated: bool, pub attempt: u32, pub parent: Option<u32>, _owner: File }
 pub struct Endpoint { pub name: String, pub token: String }
+impl Drop for Endpoint {
+    fn drop(&mut self) { crate::util::redact::zeroize_string(&mut self.token); }
+}
 pub struct Run { pub task: u32, pub provider: String, pub dir: String, pub started: u64, pub ended: Option<u64>, pub lost: bool }
 pub enum Taken { Yes, Early(u64), NoSlot, Waits(String), Nothing }
 
@@ -351,9 +355,9 @@ fn due(t: &Task, has_folder: bool) -> Due {
     }
 }
 
-fn fill_hold(t: &mut Task, now: i64) {
+fn fill_hold(t: &mut Task, now: i64, probe_fs: bool) {
     t.agents_open = background::live(&t.agents, now);
-    if let Some(background::Now::Held(hold)) = background::now_of(t, now) {
+    if let Some(background::Now::Held(hold)) = background::now_of(t, now, probe_fs) {
         let shown = hold.shown();
         t.line = shown["waits"].as_str().unwrap_or_default().to_owned();
         t.held_by = Some(hold.writing());
@@ -371,7 +375,18 @@ fn group(state: &str, attention: &str) -> &'static str {
     }
 }
 
-fn finalize_task(project: &Path, state: &Path, t: &mut Task, now: i64, readonly: bool) -> Result<(bool, bool)> {
+fn trusted_conn(project: &Path, conn: &Connection) -> bool {
+    let Ok(Some(id)) = query_opt(conn, "SELECT value FROM prefs WHERE key='board'", [], |r| r.get::<_, String>(0)) else {
+        return false;
+    };
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) { return false; }
+    let Ok(dir) = crate::home::dir() else { return false };
+    let file = dir.join("boards").join(id);
+    if crate::util::path::is_symlink_or_reparse(&file) { return false; }
+    fs::read_to_string(file).is_ok_and(|s| crate::util::path::norm_key(Path::new(&s)) == crate::util::path::norm_key(project))
+}
+
+fn finalize_task(project: &Path, state: &Path, t: &mut Task, now: i64, readonly: bool, probe_fs: bool, pid_start: Option<u64>) -> Result<(bool, bool)> {
     let stored = std::mem::take(&mut t.flag);
     let (mut occ, mut dead) = (false, false);
     if matches!(t.state.as_str(), "running" | "starting") {
@@ -386,7 +401,7 @@ fn finalize_task(project: &Path, state: &Path, t: &mut Task, now: i64, readonly:
             };
         }
         if !t.ticket && if readonly { is_unowned_readonly(state, t.id)? } else { try_owner(state, t.id)?.is_some() } {
-            if over(&t.provider, &t.place, t.pid) {
+            if over_verified(&t.provider, &t.place, t.pid, pid_start) {
                 (occ, dead, t.state, t.pid) = (false, true, "review".to_owned(), None);
                 t.attention.clear();
             } else { t.state = "interrupted".to_owned(); }
@@ -394,7 +409,7 @@ fn finalize_task(project: &Path, state: &Path, t: &mut Task, now: i64, readonly:
             t.flag.clear();
         }
     } else { t.held = false; }
-    fill_hold(t, now);
+    fill_hold(t, now, probe_fs);
     t.group = group(&t.state, &t.attention);
     if !matches!(t.group, "needs-input" | "review") { t.said = None; }
     if t.state != "queued" { t.schedule = None; }
@@ -425,9 +440,11 @@ fn connect_with_flags(state: &Path, flags: OpenFlags) -> Result<Connection> {
 }
 
 fn ensure_journal(db: &Connection, switch: bool) -> Result<String> {
-    let mut mode = db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap_or_default().to_ascii_lowercase();
+    let mut mode = db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+        .context("Reading SQLite journal mode")?.to_ascii_lowercase();
     if mode != "wal" && switch {
-        mode = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)).unwrap_or_default().to_ascii_lowercase();
+        mode = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))
+            .context("Switching SQLite database to WAL mode")?.to_ascii_lowercase();
     }
     db.execute_batch(if mode == "wal" { "PRAGMA synchronous=NORMAL;" } else { "PRAGMA synchronous=FULL;" })?;
     Ok(mode)
@@ -437,8 +454,16 @@ fn upgrade(db: &mut Connection, state: &Path) -> Result<()> {
     let found = format_ver(db)?;
     if found == FORMAT { return Ok(()); }
     if (1..FORMAT).contains(&found) {
-        let (folder, copy) = (state.join("backup"), state.join("backup").join(format!("board-format-{found}.sqlite3")));
-        if fs::create_dir_all(&folder).is_ok() && !copy.exists() { let _ = db.execute("VACUUM INTO ?1", [crate::session::plain(&copy).to_string_lossy()]); }
+        let folder = state.join("backup");
+        let copy = folder.join(format!("board-format-{found}.sqlite3"));
+        if !crate::util::path::is_symlink_or_reparse(&folder)
+            && fs::create_dir_all(&folder).is_ok()
+            && local_dir(&folder).is_ok()
+            && !crate::util::path::is_symlink_or_reparse(&copy)
+            && !copy.exists()
+        {
+            let _ = db.execute("VACUUM INTO ?1", [crate::session::plain(&copy).to_string_lossy()]);
+        }
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut at = format_ver(&tx)?;
@@ -448,7 +473,14 @@ fn upgrade(db: &mut Connection, state: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn local_dir(dir: &Path) -> Result<()> { ensure!(dir.is_dir() && dir.canonicalize()? == dir, "Expected a local directory at {}", dir.display()); Ok(()) }
+pub fn local_dir(dir: &Path) -> Result<()> {
+    ensure!(
+        dir.is_dir() && !crate::util::path::is_symlink_or_reparse(dir) && dir.canonicalize()? == dir,
+        "Expected a local directory at {}",
+        dir.display()
+    );
+    Ok(())
+}
 
 #[cfg(unix)]
 fn alive(pid: Option<u32>) -> bool {
@@ -477,7 +509,70 @@ fn alive(pid: Option<u32>) -> bool {
     }
 }
 
-fn over(provider: &str, place: &str, pid: Option<u32>) -> bool { !(place == "panel" && provider == "antigravity") && !alive(pid) }
+#[cfg(windows)]
+fn proc_start_time(pid: u32) -> Option<u64> {
+    use std::ffi::c_void;
+    #[repr(C)] #[derive(Default)] struct FileTime { low: u32, high: u32 }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetProcessTimes(h: *mut c_void, creation: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+    }
+    if pid == 0 { return None; }
+    // SAFETY: handle opened for query only and closed before returning.
+    unsafe {
+        let h = OpenProcess(0x1000, 0, pid);
+        if h.is_null() { return None; }
+        let (mut cr, mut ex, mut ke, mut us) = (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+        let ok = GetProcessTimes(h, &mut cr, &mut ex, &mut ke, &mut us) != 0;
+        CloseHandle(h);
+        ok.then_some(((cr.high as u64) << 32) | (cr.low as u64))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn proc_start_time(pid: u32) -> Option<u64> {
+    if pid == 0 { return None; }
+    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut f = text[text.rfind(')')? + 1..].split_whitespace();
+    if f.next()? == "Z" { return None; }
+    f.nth(18)?.parse().ok()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn proc_start_time(_pid: u32) -> Option<u64> { None }
+
+fn parse_pid_start(raw: Option<&str>, attempt: u32, pid: Option<u32>) -> Option<u64> {
+    let p = pid?;
+    let s = raw?.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(s) {
+        let att = u32::try_from(v.get("attempt")?.as_u64()?).ok()?;
+        let rec_pid = u32::try_from(v.get("pid")?.as_u64()?).ok()?;
+        let start = v.get("start")?.as_u64()?;
+        return (att == attempt && rec_pid == p).then_some(start);
+    }
+    let mut parts = s.split_whitespace();
+    let att: u32 = parts.next()?.parse().ok()?;
+    let rec_pid: u32 = parts.next()?.parse().ok()?;
+    let start: u64 = parts.next()?.parse().ok()?;
+    (att == attempt && rec_pid == p).then_some(start)
+}
+
+fn pid_alive_verified(pid: Option<u32>, recorded_start: Option<u64>) -> bool {
+    let Some(p) = pid.filter(|&p| p > 0) else { return false };
+    if !alive(Some(p)) { return false; }
+    if let (Some(expected), Some(actual)) = (recorded_start, proc_start_time(p)) {
+        return actual == expected;
+    }
+    true
+}
+
+fn over_verified(provider: &str, place: &str, pid: Option<u32>, recorded_start: Option<u64>) -> bool {
+    !(place == "panel" && provider == "antigravity") && !pid_alive_verified(pid, recorded_start)
+}
+
+fn over(provider: &str, place: &str, pid: Option<u32>) -> bool { over_verified(provider, place, pid, None) }
 
 fn lose_runs(tx: &Connection, id: u32) -> Result<()> {
     let open = query_vec(tx, "SELECT attempt FROM runs WHERE task=?1 AND ended IS NULL", [id], |r| r.get::<_, u32>(0))?;
@@ -503,6 +598,9 @@ fn reset_for_attempt(tx: &Connection, id: u32, attempt: u32, event: &str, ticket
 }
 
 fn cleanup_ended(tx: &Connection, id: u32, attempt: Option<u32>, clear_tickets: bool, clear_schedule: bool) -> Result<()> {
+    if let Ok(Some(board_id)) = query_opt(tx, "SELECT value FROM prefs WHERE key='board'", [], |r| r.get::<_, String>(0)) {
+        crate::home::token_remove(&board_id, id, attempt);
+    }
     if let Some(att) = attempt {
         tx.execute("DELETE FROM endpoints WHERE task=?1 AND attempt=?2", params![id, att])?;
         tx.execute("UPDATE runs SET ended=unixepoch() WHERE task=?1 AND attempt=?2 AND ended IS NULL", params![id, att])?;
@@ -510,7 +608,7 @@ fn cleanup_ended(tx: &Connection, id: u32, attempt: Option<u32>, clear_tickets: 
         tx.execute("DELETE FROM endpoints WHERE task=?1", [id])?;
         tx.execute("UPDATE runs SET ended=unixepoch() WHERE task=?1 AND ended IS NULL", [id])?;
     }
-    tx.execute("DELETE FROM facts WHERE task=?1 AND key='background'", [id])?;
+    tx.execute("DELETE FROM facts WHERE task=?1 AND key IN ('background','pid.start')", [id])?;
     if clear_tickets { tx.execute("DELETE FROM tickets WHERE task=?1", [id])?; }
     if clear_schedule { tx.execute("DELETE FROM facts WHERE task=?1 AND key='schedule'", [id])?; }
     Ok(())
@@ -519,13 +617,15 @@ fn cleanup_ended(tx: &Connection, id: u32, attempt: Option<u32>, clear_tickets: 
 fn settle(tx: &Connection, state: &Path, id: u32) -> Result<bool> {
     let found = query_opt(
         tx,
-        "SELECT provider,place,pid,EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL),\
-         EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NOT NULL) FROM tasks WHERE id=?1 AND state IN ('starting','running')",
+        "SELECT attempt,provider,place,pid,EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL),\
+         EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NOT NULL),\
+         (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='pid.start') FROM tasks WHERE id=?1 AND state IN ('starting','running')",
         [id],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<u32>>(2)?, r.get::<_, bool>(3)?, r.get::<_, bool>(4)?)),
+        |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<u32>>(3)?, r.get::<_, bool>(4)?, r.get::<_, bool>(5)?, r.get::<_, Option<String>>(6)?)),
     )?;
-    let Some((provider, place, pid, unopened, adopted)) = found else { return Ok(false) };
-    if unopened || !over(&provider, &place, pid) || try_owner(state, id)?.is_none() { return Ok(false); }
+    let Some((attempt, provider, place, pid, unopened, adopted, pid_start_raw)) = found else { return Ok(false) };
+    let pid_start = parse_pid_start(pid_start_raw.as_deref(), attempt, pid);
+    if unopened || !over_verified(&provider, &place, pid, pid_start) || try_owner(state, id)?.is_none() { return Ok(false); }
     let (event, how) = if adopted {
         ("the editor closed the conversation", "ended: the editor closed its conversation (Review)")
     } else {
@@ -630,9 +730,12 @@ impl crate::vault::VaultBoard for Board {
 
 impl crate::prune::Store for Board {
     fn rows(&mut self) -> Result<Vec<crate::prune::Row>> {
-        Ok(self.snapshot()?.tasks.into_iter().map(|t| crate::prune::Row { id: t.id, title: t.title, state: t.state, updated: t.updated, parent: t.parent }).collect())
+        query_vec(&self.db, "SELECT id, title, state, updated, parent FROM tasks ORDER BY id", [], |r| {
+            Ok(crate::prune::Row { id: r.get(0)?, title: r.get(1)?, state: r.get(2)?, updated: r.get(3)?, parent: r.get(4)? })
+        })
     }
-    fn remove(&mut self, id: u32) -> Result<()> { self.delete(id) }
+    fn remove(&mut self, id: u32) -> Result<()> { self.delete_if_done_leaf(id, None) }
+    fn remove_due(&mut self, id: u32, before: i64) -> Result<()> { self.delete_if_done_leaf(id, Some(before)) }
 }
 
 impl Board {
@@ -664,10 +767,27 @@ impl Board {
         let mut db = connect(&state, false)?;
         ensure!(db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? == APP_ID, "Unrecognized board format. Existing data left in place");
         ensure_journal(&db, true)?;
-        if format_ver(&db)? != FORMAT { upgrade(&mut db, &state)?; db.execute_batch(HOT_INDEXES)?; }
-        else if db.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('tasks_by_parent','notes_by_task_seen','tasks_by_session','runs_open_by_task','facts_by_key','events_by_task_kind')", [], |r| r.get::<_, i64>(0))? < 6 {
-            db.execute_batch(HOT_INDEXES)?;
+        if format_ver(&db)? != FORMAT {
+            upgrade(&mut db, &state)?;
+            with_tx(&db, |tx| { tx.execute_batch(HOT_INDEXES)?; Ok(()) })?;
+        } else if db.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('tasks_by_parent','notes_by_task_seen','tasks_by_session','runs_open_by_task','facts_by_key','events_by_task_kind','tasks_by_updated')", [], |r| r.get::<_, i64>(0))? < 7 {
+            with_tx(&db, |tx| { tx.execute_batch(HOT_INDEXES)?; Ok(()) })?;
         }
+        Ok(Self { project: project.into(), state, db })
+    }
+
+    /// Strictly read-only open (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NOFOLLOW`, `PRAGMA query_only=ON`).
+    /// Never switches WAL mode, upgrades schema, writes backups, or creates indexes.
+    pub fn open_readonly(project: &Path) -> Result<Self> {
+        let state = project.join(".entomatica");
+        local_dir(&state).context("Open the project root or run entomatica init first")?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let db = Connection::open_with_flags(state.join("board.sqlite3"), flags)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;")?;
+        ensure!(db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? == APP_ID, "Unrecognized board format. Existing data left in place");
+        let ver = format_ver(&db)?;
+        ensure!(ver == FORMAT, "Board format {ver} requires opening normally (expected {FORMAT})");
         Ok(Self { project: project.into(), state, db })
     }
 
@@ -725,6 +845,20 @@ impl Board {
     pub fn clock(&self, format: &str) -> Result<String> { Ok(self.db.query_row("SELECT strftime(?1,'now','localtime')", [format], |r| r.get(0))?) }
     pub fn pref(&self, key: &str) -> Result<Option<String>> { query_opt(&self.db, "SELECT value FROM prefs WHERE key=?1", [key], |r| r.get(0)) }
     pub fn set_pref(&self, key: &str, value: &str) -> Result<()> { self.db.execute("INSERT INTO prefs(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2", params![key, value])?; Ok(()) }
+    pub fn set_prefs_atomic(&self, pairs: &[(&str, &str)]) -> Result<()> {
+        with_tx(&self.db, |tx| {
+            for &(k, v) in pairs {
+                tx.execute("INSERT INTO prefs(key,value) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2", params![k, v])?;
+            }
+            Ok(())
+        })
+    }
+    pub fn clear_prefs_atomic(&self, keys: &[&str]) -> Result<()> {
+        with_tx(&self.db, |tx| {
+            for &k in keys { tx.execute("DELETE FROM prefs WHERE key=?1", [k])?; }
+            Ok(())
+        })
+    }
     pub fn prefs(&self, prefix: &str) -> Result<Vec<(String, String)>> { query_vec(&self.db, "SELECT key,value FROM prefs WHERE substr(key,1,length(?1))=?1 ORDER BY key", [prefix], |r| Ok((r.get(0)?, r.get(1)?))) }
     pub fn clear_pref(&self, key: &str) -> Result<bool> { Ok(self.db.execute("DELETE FROM prefs WHERE key=?1", [key])? == 1) }
     pub fn set_session(&self, id: u32, session: &str) -> Result<()> { self.db.execute("UPDATE tasks SET session=?1 WHERE id=?2", params![session, id])?; Ok(()) }
@@ -792,7 +926,11 @@ impl Board {
         self.record(lease.id, "stop", why)
     }
     pub fn publish(&self, lease: &Claim, endpoint: &Endpoint) -> Result<()> {
-        self.db.execute("INSERT OR REPLACE INTO endpoints(task,attempt,name,token) VALUES (?1,?2,?3,?4)", params![lease.id, lease.attempt, endpoint.name, endpoint.token])?;
+        let stored_token = match self.pref("board")? {
+            Some(board_id) if crate::home::token_put(&board_id, lease.id, lease.attempt, &endpoint.token).is_ok() => "",
+            _ => endpoint.token.as_str(),
+        };
+        self.db.execute("INSERT OR REPLACE INTO endpoints(task,attempt,name,token) VALUES (?1,?2,?3,?4)", params![lease.id, lease.attempt, endpoint.name, stored_token])?;
         Ok(())
     }
     pub fn unread(&self, id: u32, receipts: bool) -> Result<u32> {
@@ -824,12 +962,12 @@ impl Board {
     }
 
     pub(crate) fn claim_delivery(&mut self, id: u32, asked: Asked) -> Result<Claimed> {
-        let (has_folder, state_dir) = (crate::session::folder(&self.project, id).is_dir(), self.state.clone());
+        let (has_folder, state_dir, probe_fs) = (crate::session::folder(&self.project, id).is_dir(), self.state.clone(), trusted_conn(&self.project, &self.db));
         self.tx(|tx| {
             let now = now_epoch(tx)?;
-            background::release(tx, Some(id), now)?;
+            background::release(tx, Some(id), now, probe_fs)?;
             let mut t = load_tasks_bulk(tx, Some(id))?.into_iter().next().context("Unknown task")?;
-            fill_hold(&mut t, now);
+            fill_hold(&mut t, now, probe_fs);
             if matches!(t.state.as_str(), "starting" | "running") && !t.ticket && try_owner(&state_dir, id)?.is_some() {
                 t.state = if over(&t.provider, &t.place, t.pid) { "review" } else { "interrupted" }.to_owned();
             }
@@ -881,7 +1019,11 @@ impl Board {
             crate::codex_panel::one_sign_in(&provider_str, &place_str, &text(&f.account))?;
             claude_alone(&ultracode, &provider_str)?;
             let admitted = match (f.opener, f.parent) { (Some(o), Some(p)) => delegation::admit(tx, p, o, f.permission.as_deref())?, _ => None };
-            let perm = admitted.as_ref().map_or_else(|| text(&f.permission), |(_, p)| p.clone());
+            let perm = match (&admitted, f.opener) {
+                (Some((_, p)), _) => p.clone(),
+                (None, Some(opener)) => delegation::check_permission_ceiling(tx, opener, f.parent, f.permission.as_deref())?,
+                (None, None) => text(&f.permission),
+            };
             let mut id = tx.query_row("SELECT coalesce(max(id),0) FROM tasks", [], |r| r.get::<_, u32>(0))?.max(mark(tx)?) + 1;
             while state_dir.join("worktrees").join(id.to_string()).symlink_metadata().is_ok() || existing_branches.contains(&id) { id += 1; }
             tx.execute(
@@ -1036,16 +1178,58 @@ impl Board {
     }
     pub fn release_holds(&mut self) -> Result<()> {
         let now = now_epoch(&self.db)?;
-        if !exists(&self.db, "SELECT EXISTS(SELECT 1 FROM tickets WHERE claimed IS NULL AND issued < ?1-?2)", [now, TICKET_LIFE])? && !background::any_over(&self.db, now)? { return Ok(()); }
-        self.tx(|tx| { let now = now_epoch(tx)?; background::release(tx, None, now)?; return_unopened(tx) })
+        let probe_fs = trusted_conn(&self.project, &self.db);
+        if !exists(&self.db, "SELECT EXISTS(SELECT 1 FROM tickets WHERE claimed IS NULL AND issued < ?1-?2)", [now, TICKET_LIFE])? && !background::any_over(&self.db, now, probe_fs)? { return Ok(()); }
+        self.tx(|tx| { let now = now_epoch(tx)?; background::release(tx, None, now, probe_fs)?; return_unopened(tx) })
+    }
+
+    /// Lightweight open-task projection for duplicate/overlap detection (no facts, turns, locks, or stats).
+    pub fn open_tasks_for_overlap(&self) -> Result<Vec<Task>> {
+        query_vec(&self.db, "SELECT id, title, state, prompt FROM tasks WHERE state<>'done' ORDER BY id", [], |r| {
+            Ok(Task { id: r.get(0)?, title: r.get(1)?, state: r.get(2)?, prompt: r.get(3)?, ..Task::default() })
+        })
+    }
+
+    /// O(1) indexed query for the next ready, unscheduled queued task ID.
+    pub fn next_ready(&mut self) -> Result<Option<u32>> {
+        self.release_holds()?;
+        query_opt(
+            &self.db,
+            &format!("SELECT id FROM tasks WHERE state='queued' AND {READY} AND {NOT_WAITING} ORDER BY id LIMIT 1"),
+            [],
+            |r| r.get(0),
+        )
+    }
+
+    /// Lightweight `(id, title, parent, state)` projection for `chat`.
+    pub fn task_summaries(&self) -> Result<Vec<(u32, String, Option<u32>, String)>> {
+        query_vec(&self.db, "SELECT id, title, parent, state FROM tasks ORDER BY id", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+    }
+
+    /// Lightweight `(id, title, parent, state, held)` projection for `claim`.
+    pub fn claim_cards(&self) -> Result<Vec<(u32, String, Option<u32>, String, bool)>> {
+        query_vec(
+            &self.db,
+            "SELECT t.id, t.title, t.parent, t.state, EXISTS(SELECT 1 FROM endpoints e WHERE e.task=t.id AND e.attempt=t.attempt) FROM tasks t ORDER BY t.id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
     }
 
     fn snapshot_inner(project: &Path, state: &Path, conn: &Connection, readonly: bool) -> Result<(Snapshot, Vec<u32>)> {
         let (limit, deliver, deliver_target, now) = (capacity(conn)?, every(conn)?, deliver_target_pref(conn)?, now_epoch(conn)?);
+        let probe_fs = trusted_conn(project, conn);
         let mut tasks = load_tasks_bulk(conn, None)?;
+        let pid_starts: HashMap<u32, String> = if tasks.iter().any(|t| matches!(t.state.as_str(), "starting" | "running")) {
+            query_vec(conn, "SELECT task, value FROM facts WHERE key='pid.start'", [], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?
+                .into_iter().collect()
+        } else { HashMap::new() };
         let (mut occupied, mut closed) = (0usize, Vec::new());
         for t in &mut tasks {
-            let (occ, dead) = finalize_task(project, state, t, now, readonly)?;
+            let ps = parse_pid_start(pid_starts.get(&t.id).map(String::as_str), t.attempt, t.pid);
+            let (occ, dead) = finalize_task(project, state, t, now, readonly, probe_fs, ps)?;
             if occ { occupied += 1; }
             if dead { closed.push(t.id); }
         }
@@ -1070,41 +1254,65 @@ impl Board {
 
     pub fn snapshot(&mut self) -> Result<Snapshot> {
         self.release_holds()?;
+        // Probe locks read-only first so we never create task-*.lock files for live/queued tasks.
         let tx = self.db.transaction()?;
-        let (snap, closed) = Self::snapshot_inner(&self.project, &self.state, &tx, false)?;
+        let (mut snap, closed) = Self::snapshot_inner(&self.project, &self.state, &tx, true)?;
         tx.commit()?;
         if closed.is_empty() { return Ok(snap); }
-        let (project, state) = (self.project.clone(), self.state.clone());
-        self.tx(|tx| { for id in closed { settle(tx, &state, id)?; } Ok(Self::snapshot_inner(&project, &state, tx, false)?.0) })
+        let state = self.state.clone();
+        let settled_ids: Vec<u32> = self.tx(|tx| {
+            let mut done = Vec::new();
+            for id in closed {
+                if settle(tx, &state, id)? { done.push(id); }
+            }
+            Ok(done)
+        })?;
+        // Update openers' unread counts in memory for any settled delegated tasks instead of re-hydrating the full board.
+        if !settled_ids.is_empty() {
+            let settled_set: HashSet<u32> = settled_ids.into_iter().collect();
+            let mut bump_unread: Vec<u32> = Vec::new();
+            for t in &snap.tasks {
+                if settled_set.contains(&t.id) {
+                    if let Some(opener) = t.opened_by { bump_unread.push(opener); }
+                }
+            }
+            for opener in bump_unread {
+                if let Some(t) = snap.tasks.iter_mut().find(|x| x.id == opener) { t.unread = t.unread.saturating_add(1); }
+            }
+        }
+        Ok(snap)
     }
 
     /// O(1) single-task load without snapshotting the board.
     pub fn task(&mut self, id: u32) -> Result<Task> {
         let now = now_epoch(&self.db)?;
+        let probe_fs = trusted_conn(&self.project, &self.db);
         if exists(&self.db, "SELECT EXISTS(SELECT 1 FROM tickets WHERE task=?1 AND claimed IS NULL AND issued < ?2-?3) OR EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND attention='background' AND state IN ('starting','running'))", params![id, now, TICKET_LIFE])? {
-            self.tx(|tx| { let now = now_epoch(tx)?; background::release(tx, Some(id), now)?; return_unopened(tx) })?;
+            self.tx(|tx| { let now = now_epoch(tx)?; background::release(tx, Some(id), now, probe_fs)?; return_unopened(tx) })?;
         }
-        let load_one = |conn: &Connection, project: &Path, state: &Path| -> Result<(Task, bool)> {
-            let now = now_epoch(conn)?;
-            let mut t = load_tasks_bulk(conn, Some(id))?.into_iter().next().context("Unknown task")?;
-            let (_, dead) = finalize_task(project, state, &mut t, now, false)?;
+        let load_consistent = |db: &mut Connection, project: &Path, state: &Path| -> Result<(Task, bool)> {
+            let tx = db.transaction()?;
+            let now = now_epoch(&tx)?;
+            let mut t = load_tasks_bulk(&tx, Some(id))?.into_iter().next().context("Unknown task")?;
+            let ps_raw = fact(&tx, id, "pid.start")?;
+            let ps = parse_pid_start(ps_raw.as_deref(), t.attempt, t.pid);
+            let (_, dead) = finalize_task(project, state, &mut t, now, true, probe_fs, ps)?;
+            if !t.needs.is_empty() {
+                t.ready = !exists(&tx, &format!("SELECT EXISTS(SELECT 1 FROM tasks WHERE state<>'done' AND id IN ({}))", placeholders(t.needs.len())), params_from_iter(t.needs.iter()))?;
+            }
+            if let Some(kept) = t.delegation.take().filter(|k| delegation::counts(&tx, k)) {
+                let limit = capacity(&tx)?;
+                let under = delegation::opened_under(&tx, t.id)?;
+                t.delegation = Some(delegation::shown(&kept, &under, limit));
+            }
+            tx.commit()?;
             Ok((t, dead))
         };
-        let (mut t, dead) = load_one(&self.db, &self.project, &self.state)?;
+        let (mut t, dead) = load_consistent(&mut self.db, &self.project, &self.state)?;
         if dead {
             let state = self.state.clone();
-            self.tx(|tx| { settle(tx, &state, id)?; Ok(()) })?;
-            t = load_one(&self.db, &self.project, &self.state)?.0;
-        }
-        if !t.needs.is_empty() {
-            t.ready = !exists(&self.db, &format!("SELECT EXISTS(SELECT 1 FROM tasks WHERE state<>'done' AND id IN ({}))", placeholders(t.needs.len())), params_from_iter(t.needs.iter()))?;
-        }
-        if let Some(kept) = t.delegation.take().filter(|k| delegation::counts(&self.db, k)) {
-            let limit = capacity(&self.db)?;
-            let all = query_vec(&self.db, "SELECT id,parent,state FROM tasks", [], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Option<u32>>(1)?, r.get::<_, String>(2)?)))?;
-            let marked: HashSet<u32> = query_vec(&self.db, "SELECT task FROM facts WHERE key='delegation.holder' AND value=?1", [t.id.to_string()], |r| r.get(0))?.into_iter().collect();
-            let under: Vec<_> = delegation::descendants(&all, t.id).into_iter().filter(|(cid, _, _)| marked.contains(cid)).collect();
-            t.delegation = Some(delegation::shown(&kept, &under, limit));
+            let settled = self.tx(|tx| settle(tx, &state, id))?;
+            if settled { t = load_consistent(&mut self.db, &self.project, &self.state)?.0; }
         }
         Ok(t)
     }
@@ -1132,19 +1340,53 @@ impl Board {
         })
     }
 
+    fn delete_in_tx(tx: &Connection, id: u32) -> Result<()> {
+        if let Ok(Some(board_id)) = query_opt(tx, "SELECT value FROM prefs WHERE key='board'", [], |r| r.get::<_, String>(0)) {
+            crate::home::token_remove(&board_id, id, None);
+        }
+        if crate::util::sql::table_exists(tx, "done_index")? { let _ = crate::search_index::mark_deleted(tx, id, crate::util::time::now_i64()); }
+        insert_event(tx, id, "deleted", "")?;
+        let kept = tx.last_insert_rowid();
+        tx.execute("DELETE FROM events WHERE (task=?1 OR kind='deleted') AND id<?2", params![id, kept])?;
+        for table in ["notes", "endpoints", "tickets", "turns", "facts", "runs"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE task=?1"), [id])?;
+        }
+        tx.execute("UPDATE notes SET sender=NULL WHERE sender=?1", [id])?;
+        tx.execute("UPDATE tasks SET parent=NULL WHERE parent=?1", [id])?;
+        let deps: Vec<(u32, String)> = query_vec(
+            tx,
+            "SELECT id, needs FROM tasks WHERE needs<>'' AND instr(','||replace(needs,' ','')||',', ?1)>0",
+            [format!(",{id},")],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        for (other_id, raw_needs) in deps {
+            let kept_needs: Vec<u32> = numbers(&raw_needs).into_iter().filter(|&n| n != id).collect();
+            tx.execute("UPDATE tasks SET needs=?1 WHERE id=?2", params![listed(&kept_needs), other_id])?;
+        }
+        set_mark(tx, id)?;
+        tx.execute("DELETE FROM tasks WHERE id=?1", [id])?;
+        Ok(())
+    }
+
     pub fn delete(&mut self, id: u32) -> Result<()> {
         self.tx(|tx| {
             let state: String = query_opt(tx, "SELECT state FROM tasks WHERE id=?1", [id], |r| r.get(0))?.context("Unknown task")?;
             ensure!(!matches!(state.as_str(), "starting" | "running"), "Task #{id} is in a session. Stop it first");
-            if crate::util::sql::table_exists(tx, "done_index")? { let _ = crate::search_index::mark_deleted(tx, id, crate::util::time::now_i64()); }
-            insert_event(tx, id, "deleted", "")?;
-            let kept = tx.last_insert_rowid();
-            tx.execute("DELETE FROM events WHERE (task=?1 OR kind='deleted') AND id<?2", params![id, kept])?;
-            for table in ["notes", "endpoints", "tickets", "turns", "facts"] { tx.execute(&format!("DELETE FROM {table} WHERE task=?1"), [id])?; }
-            tx.execute("UPDATE tasks SET parent=NULL WHERE parent=?1", [id])?;
-            set_mark(tx, id)?;
-            tx.execute("DELETE FROM tasks WHERE id=?1", [id])?;
-            Ok(())
+            Self::delete_in_tx(tx, id)
+        })
+    }
+
+    /// Atomically deletes `id` only if it is still `done`, has no remaining child tasks, and
+    /// (when `before` is provided) its `updated` timestamp is still `> 0 && <= before`.
+    pub fn delete_if_done_leaf(&mut self, id: u32, before: Option<i64>) -> Result<()> {
+        self.tx(|tx| {
+            let (state, updated): (String, i64) = query_opt(tx, "SELECT state, updated FROM tasks WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?.context("Unknown task")?;
+            ensure!(state == "done", "Task #{id} is no longer done (it is {state}). Nothing was removed");
+            if let Some(cutoff) = before {
+                ensure!(updated > 0 && updated <= cutoff, "Task #{id} was updated recently. Nothing was removed");
+            }
+            ensure!(!exists(tx, "SELECT EXISTS(SELECT 1 FROM tasks WHERE parent=?1)", [id])?, "Task #{id} has a child task. Nothing was removed");
+            Self::delete_in_tx(tx, id)
         })
     }
 
@@ -1156,8 +1398,9 @@ impl Board {
         Ok((!open.is_empty()).then(|| format!("Task #{id} waits for {}, which {} not done. Nothing was started", open.join(", "), if open.len() == 1 { "is" } else { "are" })))
     }
 
-    fn claim_slot(&mut self, chosen: Option<u32>, panel_key: Option<&str>) -> Result<Claim> {
+    fn claim_slot(&mut self, chosen: Option<u32>, panel_key: Option<&str>, delegation_holder: Option<u32>) -> Result<Claim> {
         let state_dir = self.state.clone();
+        let from_session = std::env::var_os("ENTOMATICA_TASK").is_some();
         let (place_sql, miss_msg) = match panel_key {
             Some(_) => ("AND place='panel'", "No matching queued panel task. Nothing was started"),
             None => ("", "No matching queued task. Nothing was started"),
@@ -1173,6 +1416,13 @@ impl Board {
                     &format!("SELECT id,isolated,attempt+1,CASE WHEN EXISTS(SELECT 1 FROM tasks p WHERE p.id=tasks.parent AND p.isolated=1) THEN parent END FROM tasks WHERE state='queued' {place_sql} AND (?1 IS NULL OR id=?1) AND {READY} AND (?1 IS NOT NULL OR {NOT_WAITING}) ORDER BY id LIMIT 1"),
                     [chosen], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )?.context(miss_msg)?;
+                // Atomically enforce delegation `running` cap inside the same IMMEDIATE transaction.
+                let holder_to_check = delegation_holder.or_else(|| {
+                    from_session.then(|| fact(tx, id, "delegation.holder").ok().flatten().and_then(|s| s.trim().parse::<u32>().ok())).flatten()
+                });
+                if let Some(h) = holder_to_check {
+                    delegation::may_run_tx(tx, h)?;
+                }
                 let Some(owner) = try_owner(&state_dir, id)? else { return Ok(None) };
                 match panel_key {
                     Some(key) => reset_for_attempt(tx, id, attempt, "waiting for an editor", TicketReset::Issue(key))?,
@@ -1187,12 +1437,17 @@ impl Board {
         unreachable!()
     }
 
-    pub fn claim(&mut self, chosen: Option<u32>) -> Result<Claim> { self.claim_slot(chosen, None) }
-    pub fn issue(&mut self, chosen: Option<u32>, key: &str) -> Result<(u32, u32)> { let c = self.claim_slot(chosen, Some(key))?; Ok((c.id, c.attempt)) }
+    pub fn claim(&mut self, chosen: Option<u32>) -> Result<Claim> { self.claim_slot(chosen, None, None) }
+    pub fn claim_with_delegation(&mut self, chosen: Option<u32>, holder: Option<u32>) -> Result<Claim> { self.claim_slot(chosen, None, holder) }
+    pub fn issue(&mut self, chosen: Option<u32>, key: &str) -> Result<(u32, u32)> { let c = self.claim_slot(chosen, Some(key), None)?; Ok((c.id, c.attempt)) }
 
     pub fn running(&self, lease: &Claim, pid: u32, planned: bool) -> Result<()> {
+        let start_time = proc_start_time(pid);
         with_tx(&self.db, |tx| {
             ensure!(tx.execute("UPDATE tasks SET state='running',pid=?1,reports=(?4 AND provider IN ('claude','codex')),updated=unixepoch() WHERE id=?2 AND attempt=?3 AND state='starting'", params![pid, lease.id, lease.attempt, planned])? == 1, "Session ownership changed during startup");
+            if let Some(st) = start_time {
+                set_fact(tx, lease.id, "pid.start", &json!({ "pid": pid, "attempt": lease.attempt, "start": st }).to_string())?;
+            }
             insert_event(tx, lease.id, "state", "running")?;
             let (provider, account, place): (String, String, String) = tx.query_row("SELECT provider,account,place FROM tasks WHERE id=?1", [lease.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             if !provider.is_empty() && (planned || place == "panel") { if let Ok(dir) = crate::limits::of(&provider, &account) { tx.execute("INSERT OR REPLACE INTO runs(task,attempt,provider,dir,started) VALUES (?1,?2,?3,?4,unixepoch())", params![lease.id, lease.attempt, provider, dir])?; } }
@@ -1215,12 +1470,14 @@ impl Board {
     }
 
     pub fn ask_stop(&mut self, id: u32) -> Result<&'static str> {
+        crate::home::require(self)?;
         let state_dir = self.state.clone();
+        let my_pid = std::process::id();
         self.tx(|tx| {
-            let (state, attempt, unopened, opened, held, provider, place, pid, listens): (String, u32, bool, bool, bool, String, String, Option<u32>, Option<String>) = query_opt(
+            let (state, attempt, unopened, opened, held, provider, place, pid, listens, pid_start_raw): (String, u32, bool, bool, bool, String, String, Option<u32>, Option<String>, Option<String>) = query_opt(
                 tx,
-                "SELECT state,attempt,EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL),EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NOT NULL),EXISTS(SELECT 1 FROM endpoints e WHERE e.task=tasks.id AND e.attempt=tasks.attempt),provider,place,pid,(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='stop.listens') FROM tasks WHERE id=?1",
-                [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+                "SELECT state,attempt,EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL),EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NOT NULL),EXISTS(SELECT 1 FROM endpoints e WHERE e.task=tasks.id AND e.attempt=tasks.attempt),provider,place,pid,(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='stop.listens'),(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='pid.start') FROM tasks WHERE id=?1",
+                [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
             )?.context("Unknown task")?;
             ensure!(matches!(state.as_str(), "starting" | "running"), "Task #{id} has no session. It is {state}");
             ensure!(!unopened, "Task #{id} is waiting for an editor to open it. It returns to Queued by itself after two minutes, or now with  entomatica requeue {id}");
@@ -1234,7 +1491,8 @@ impl Board {
             };
             if try_owner(&state_dir, id)?.is_some() {
                 if place != "panel" {
-                    if let Some(p) = pid.filter(|&p| alive(Some(p))) {
+                    let rec_start = parse_pid_start(pid_start_raw.as_deref(), attempt, pid);
+                    if let Some(p) = pid.filter(|&p| p > 0 && p != my_pid && pid_alive_verified(Some(p), rec_start)) {
                         crate::finish::kill_pid_tree(p);
                     }
                 }
@@ -1271,8 +1529,21 @@ impl Board {
     pub fn endpoint(&self, id: u32) -> Result<Endpoint> {
         let state: String = query_opt(&self.db, "SELECT state FROM tasks WHERE id=?1", [id], |r| r.get(0))?.context("Unknown task")?;
         ensure!(matches!(state.as_str(), "starting" | "running"), "Task #{id} has no session. It is {state}");
-        query_opt(&self.db, "SELECT e.name,e.token FROM endpoints e JOIN tasks t ON t.id=e.task AND t.attempt=e.attempt WHERE e.task=?1", [id], |r| Ok(Endpoint { name: r.get(0)?, token: r.get(1)? }))?
-            .with_context(|| format!("Task #{id} runs in its own terminal. Type and stop it there"))
+        let (name, stored_token, attempt): (String, String, u32) = query_opt(
+            &self.db,
+            "SELECT e.name,e.token,e.attempt FROM endpoints e JOIN tasks t ON t.id=e.task AND t.attempt=e.attempt WHERE e.task=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?
+        .with_context(|| format!("Task #{id} runs in its own terminal. Type and stop it there"))?;
+        let token = if stored_token.is_empty() {
+            let board_id = self.pref("board")?.context("This board has no identity for session key lookup")?;
+            crate::home::token_get(&board_id, id, attempt)?
+                .with_context(|| format!("Session key for task #{id} is missing from this user's Entomatica folder"))?
+        } else {
+            stored_token
+        };
+        Ok(Endpoint { name, token })
     }
     pub fn activity_window(&self, id: u32, width: i64, buckets: i64) -> Result<(Vec<(i64, bool)>, bool)> {
         let mut q = self.db.prepare("SELECT at,(kind='error' OR (kind='state' AND data='failed')) FROM events WHERE task=?1 ORDER BY id DESC")?;
@@ -1366,18 +1637,41 @@ impl Board {
 
     pub fn search(&self, words: &[String], most: u32) -> Result<Vec<Value>> {
         ensure!(!words.is_empty(), "Name something to search for");
-        let mut sql = String::from("SELECT t.id,t.title,t.state,t.updated,t.title||char(10)||t.prompt||char(10)||t.line||char(10)||coalesce((SELECT group_concat(u.prompt||char(10)||u.reply,char(10)) FROM turns u WHERE u.task=t.id),'') FROM tasks t WHERE 1=1");
+        let capped = most.clamp(1, 500);
+        let mut sql = String::from("SELECT t.id,t.title,t.state,t.updated,t.prompt,t.line FROM tasks t WHERE 1=1");
         for i in 1..=words.len() {
             sql.push_str(&format!(" AND (t.title LIKE ?{i} ESCAPE '\\' OR t.prompt LIKE ?{i} ESCAPE '\\' OR t.line LIKE ?{i} ESCAPE '\\' OR EXISTS(SELECT 1 FROM turns u WHERE u.task=t.id AND (u.prompt LIKE ?{i} ESCAPE '\\' OR u.reply LIKE ?{i} ESCAPE '\\')))"));
         }
-        sql.push_str(&format!(" ORDER BY t.updated DESC, t.id DESC LIMIT {most}"));
+        sql.push_str(&format!(" ORDER BY t.updated DESC, t.id DESC LIMIT ?{}", words.len() + 1));
         let pats: Vec<String> = words.iter().map(|w| format!("%{}%", w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))).collect();
+        let mut params_vec: Vec<rusqlite::types::Value> = pats.iter().cloned().map(rusqlite::types::Value::Text).collect();
+        params_vec.push(rusqlite::types::Value::Integer(i64::from(capped)));
+        let rows: Vec<(u32, String, String, i64, String, String)> = query_vec(
+            &self.db,
+            &sql,
+            params_from_iter(params_vec.iter()),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )?;
         let first = words[0].to_lowercase();
-        query_vec(&self.db, &sql, params_from_iter(pats.iter()), |r| {
-            let text: String = r.get(4)?;
-            let found = text.lines().find(|l| l.to_lowercase().contains(&first)).unwrap_or_default().trim();
-            Ok(json!({"id": r.get::<_, u32>(0)?, "title": r.get::<_, String>(1)?, "state": r.get::<_, String>(2)?, "updated": r.get::<_, i64>(3)?, "match": cut(found, 200)}))
-        })
+        let first_pat = &pats[0];
+        let mut turn_stmt = self.db.prepare(
+            "SELECT prompt, reply FROM turns WHERE task=?1 AND (prompt LIKE ?2 ESCAPE '\\' OR reply LIKE ?2 ESCAPE '\\') ORDER BY id DESC LIMIT 1",
+        )?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, title, state, updated, prompt, line) in rows {
+            let find_line = |s: &str| s.lines().find(|l| l.to_lowercase().contains(&first)).map(|l| l.trim().to_owned());
+            let mut found = find_line(&title).or_else(|| find_line(&prompt)).or_else(|| find_line(&line));
+            if found.is_none() {
+                if let Some((tp, tr)) = turn_stmt
+                    .query_row(params![id, first_pat], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .optional()?
+                {
+                    found = find_line(&tp).or_else(|| find_line(&tr));
+                }
+            }
+            out.push(json!({"id": id, "title": title, "state": state, "updated": updated, "match": cut(found.as_deref().unwrap_or_default(), 200)}));
+        }
+        Ok(out)
     }
 
     pub fn prompt_once(&mut self, id: u32, attempt: u32) -> Result<Option<String>> {
@@ -1391,7 +1685,17 @@ impl Board {
     }
 
     pub fn unspoken(&self, id: u32) -> Result<bool> {
-        exists(&self.db, "WITH said AS (SELECT id,json_extract(data,'$.event') AS event,json_extract(data,'$.source') AS source FROM events WHERE task=?1 AND kind='hook' AND json_valid(data)),began AS (SELECT max(id) AS id FROM said WHERE event='SessionStart' AND source IN ('startup','clear')) SELECT (SELECT id FROM began) IS NOT NULL AND NOT EXISTS(SELECT 1 FROM said WHERE id>(SELECT id FROM began) AND event<>'SessionStart')", [id])
+        let mut stmt = self.db.prepare_cached(
+            "SELECT json_extract(data,'$.event'), json_extract(data,'$.source') FROM events WHERE task=?1 AND kind='hook' AND json_valid(data) ORDER BY id DESC",
+        )?;
+        let mut rows = stmt.query([id])?;
+        while let Some(r) = rows.next()? {
+            let ev: Option<String> = r.get(0)?;
+            if ev.as_deref() != Some("SessionStart") { return Ok(false); }
+            let src: Option<String> = r.get(1)?;
+            if matches!(src.as_deref(), Some("startup" | "clear")) { return Ok(true); }
+        }
+        Ok(false)
     }
 
     pub fn forget_unbegun(&mut self, id: u32, session: &str) -> Result<bool> {
@@ -1431,7 +1735,7 @@ impl Board {
             for id in query_vec(tx, "SELECT id FROM tasks WHERE provider=?1 AND session=?2 AND state IN ('starting','running')", params![provider, session], |r| r.get::<_, u32>(0))? {
                 settle(tx, &state_dir, id)?;
             }
-            let Some((id, isolated, attempt, parent)) = query_opt(tx, "SELECT id,isolated,attempt+1,CASE WHEN EXISTS(SELECT 1 FROM tasks p WHERE p.id=tasks.parent AND p.isolated=1) THEN parent END FROM tasks WHERE provider=?1 AND session=?2 AND state IN ('queued','review','failed','done') ORDER BY updated DESC, id DESC LIMIT 1", params![provider, session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))? else { return Ok(None) };
+            let Some((id, isolated, attempt, parent)) = query_opt(tx, "SELECT id,isolated,attempt+1,CASE WHEN EXISTS(SELECT 1 FROM tasks p WHERE p.id=tasks.parent AND p.isolated=1) THEN parent END FROM tasks WHERE provider=?1 AND session=?2 AND state IN ('queued','review','failed') ORDER BY updated DESC, id DESC LIMIT 1", params![provider, session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))? else { return Ok(None) };
             let Some(owner) = try_owner(&state_dir, id)? else { return Ok(None) };
             reset_for_attempt(tx, id, attempt, "resumed in panel", TicketReset::ClaimedEmpty)?;
             Ok(Some(Claim { id, isolated, attempt, parent, _owner: owner }))
@@ -1583,7 +1887,7 @@ fn take(tx: &Connection, id: u32, attempt: u32, h: &Hooked) -> Result<bool> {
         if let Some(a) = h.agent.as_deref().filter(|_| h.agents > 0) { if ids.len() < 50 && !ids.iter().any(|k| k.as_str() == Some(a)) { ids.push(a.into()); } }
         let now = now_epoch(tx)?;
         set_fact(tx, id, "agents.open", &json!({"attempt": attempt, "open": open, "started": started, "stopped": stopped, "ids": ids, "heard": now}).to_string())?;
-        if h.agents < 0 && (before == "background" || attention == Some("background")) { background::release(tx, Some(id), now)?; }
+        if h.agents < 0 && (before == "background" || attention == Some("background")) { background::release(tx, Some(id), now, true)?; }
     }
     if h.stop && fact(tx, id, "deliver")?.is_some() {
         let mut c: Count = fact_json(tx, id, "delivery.count")?.unwrap_or_default();

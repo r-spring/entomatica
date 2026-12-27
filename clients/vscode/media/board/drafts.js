@@ -6,7 +6,7 @@
 // agyOrchestrator); explicit on-request peer copy only.
 (function (root) {
   'use strict';
-  const PEER_COPY_TIMEOUT_MS = 8000, ATTACH_MAX_BYTES = 20 * 1024 * 1024, IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
+  const PEER_COPY_TIMEOUT_MS = 8000, ATTACH_MAX_BYTES = 20 * 1024 * 1024, ATTACH_MAX_BATCH_BYTES = 50 * 1024 * 1024, ATTACH_MAX_FILES = 10, IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
   const TEXT_KEYS = ['title', 'prompt', 'provider', 'model', 'effort', 'permission', 'ultracode', 'place', 'account', 'after', 'checks', 'parentId'];
   const BOOL_KEYS = ['worktree', 'start', 'own', 'goalMode', 'swarmMode'];
   const COPY_MESSAGES = {
@@ -62,17 +62,33 @@
   }
 
   const shouldHandlePasteFiles = (cd) => { const files = cd ? Array.from(cd.files || []).filter(Boolean) : []; return files.length && !(typeof cd.getData === 'function' && cd.getData('text/plain')) ? files : []; };
-  const defaultReadBase64 = (file) => new Promise((resolve) => {
-    if (typeof FileReader !== 'function') return resolve('');
+  const defaultReadBase64 = (file) => new Promise((resolve, reject) => {
+    if (typeof FileReader !== 'function') return reject(new Error('FileReader unavailable'));
     const r = new FileReader();
     r.onload = () => { const u = String(r.result || ''), i = u.indexOf(','); resolve(i >= 0 ? u.slice(i + 1) : ''); };
-    r.onerror = () => resolve(''); r.readAsDataURL(file);
+    r.onerror = () => reject(r.error || new Error('Could not read file')); r.readAsDataURL(file);
   });
   async function preparePastedFiles(files, readBase64 = defaultReadBase64) {
-    const list = Array.from(files || []).filter(Boolean);
-    const small = list.filter((f) => typeof f.size === 'number' && f.size <= ATTACH_MAX_BYTES);
-    const tooLarge = list.filter((f) => typeof f.size === 'number' && f.size > ATTACH_MAX_BYTES).map((f) => String(f.name || 'image.png'));
-    return { files: await Promise.all(small.map(async (f, i) => ({ name: String(f.name || `pasted-${i + 1}.png`), data: await readBase64(f) }))), tooLarge };
+    const list = Array.from(files || []).filter(Boolean), chosen = [], tooLarge = [], refused = [];
+    let batchBytes = 0;
+    for (let i = 0; i < list.length; i++) {
+      const f = list[i], name = String(f.name || `pasted-${i + 1}.png`);
+      if (typeof f.size !== 'number' || !Number.isFinite(f.size)) { refused.push(name); continue; }
+      if (f.size > ATTACH_MAX_BYTES) { tooLarge.push(name); continue; }
+      if (chosen.length >= ATTACH_MAX_FILES || batchBytes + f.size > ATTACH_MAX_BATCH_BYTES) { tooLarge.push(name); continue; }
+      batchBytes += f.size;
+      chosen.push({ f, name });
+    }
+    const read = await Promise.all(chosen.map(async ({ f, name }) => {
+      try {
+        const data = await readBase64(f);
+        if (!data) { refused.push(name); return null; }
+        return { name, data };
+      } catch { refused.push(name); return null; }
+    }));
+    const out = { files: read.filter(Boolean), tooLarge };
+    if (refused.length) out.refused = refused;
+    return out;
   }
   const formatAttachmentLines = (paths) => (Array.isArray(paths) ? paths : []).filter((p) => typeof p === 'string' && p.trim() && !/[\r\n]/.test(p))
     .map((p) => { const t = p.trim(); return `[attached ${IMAGE_EXT_RE.test(t) ? 'image' : 'file'}: ${t}]`; }).join('\n');
@@ -93,7 +109,7 @@
     return () => box.removeEventListener?.('paste', onPaste);
   }
 
-  const api = { PEER_COPY_TIMEOUT_MS, ATTACH_MAX_BYTES, COPY_MESSAGES, normalizeDraft, isDraftEmpty, createPeerDraftSync, shouldHandlePasteFiles, preparePastedFiles, formatAttachmentLines, insertAttachedAtCaret, wirePasteAttachment };
+  const api = { PEER_COPY_TIMEOUT_MS, ATTACH_MAX_BYTES, ATTACH_MAX_BATCH_BYTES, ATTACH_MAX_FILES, COPY_MESSAGES, normalizeDraft, isDraftEmpty, createPeerDraftSync, shouldHandlePasteFiles, preparePastedFiles, formatAttachmentLines, insertAttachedAtCaret, wirePasteAttachment };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.BoardDrafts = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

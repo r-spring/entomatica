@@ -394,8 +394,8 @@ fn cli_full_flow_and_session_mutation_refusal() {
     .unwrap();
     assert!(apply_out.contains("orchestrator-delegable"));
     assert!(apply_to_task(&home, &project, 10, "standard-dev", None, Some(10), sha256_hex).is_err());
-    assert!(cli(&home, Some(&project), Some(10), &s(&["apply", "11", "standard-dev"]), sha256_hex).is_err());
-    cli(&home, Some(&project), Some(10), &s(&["apply", "11", "strict-readonly"]), sha256_hex).unwrap();
+    assert!(cli(&home, Some(&project), Some(10), &s(&["apply", "11", "standard-dev", "--parent", "10"]), sha256_hex).is_err());
+    cli(&home, Some(&project), Some(10), &s(&["apply", "11", "strict-readonly", "--parent", "10"]), sha256_hex).unwrap();
 
     let board_file = load_board_profiles(&project).unwrap();
     assert_eq!(board_file.task_profiles[&10].profile, "orchestrator-delegable");

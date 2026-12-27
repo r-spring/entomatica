@@ -54,10 +54,8 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
 @container review-row (max-width: 403px) { .entomatica .vs .b:not(.b-ico) > .ic { display: none; } }
 @container review-row (max-width: 335px) { .entomatica .vs .b:not(.b-ico) { padding-inline: 3px !important; font-size: 12px; } }
 @container review-row (max-width: 288px) {
-  .entomatica .vs .b:not(.b-ico) { padding-inline: clamp(1px, (100cqi - 228px) / 8, 4px) !important; font-size: 11px; }
-  .entomatica .vs .b.ea-peek { padding-inline: 0 !important; border-inline-width: 0; }
-  .entomatica .vs .ea-peek + .b ~ .b { margin-left: -2px; }
-  .entomatica .vs .b.b-ico { width: 16px; }
+  .entomatica .vs :is(.s-review, .card[data-status="review"]) > :is(.acts, .cd-acts) { flex-wrap: wrap; }
+  .entomatica .vs .b:not(.b-ico) { padding-inline: 4px !important; font-size: 11px; }
 }
 @media (min-width: 1150px) { .entomatica .vs[data-look=table] .tb th.c-act { width: 234px; } }
 @media (max-width: 870px) { .ea-bar .ea-counts { display: none; } }

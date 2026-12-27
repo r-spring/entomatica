@@ -8,6 +8,7 @@
 //! (only for ids asked by this relay), Goal mode F195 extraction, and late title lookups. Changes:
 //! new Rust under `ENTOMATICA_HOME`, strict request-only allowlist (no approvals or budget
 //! overrides), and shared `RelayHost` + `RelayCore` + `RelayDriver`.
+#[cfg(not(unix))]
 use crate::util::fsx;
 use crate::{home, program, wire, wrap};
 use anyhow::{ensure, Context, Result};
@@ -20,9 +21,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -40,6 +42,9 @@ const THEIRS: &str = "entomatical-codex";
 const HOST_MARK: &str = "extension-request:";
 const UNLISTED_CAP: usize = 64;
 const LOOKUPS_CAP: usize = 16;
+const ASKED_CAP: usize = 512;
+const MAX_OWNER_THREADS: usize = 32;
+const AUTH_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BUDGET_KEYS: [&str; 7] = ["tokenBudget", "token_budget", "budget", "maxTokens", "max_tokens", "timeBudget", "time_budget"];
 const ASKS: [&str; 6] = ["thread/start", "thread/name/set", "turn/start", "turn/interrupt", "thread/goal/get", "thread/goal/set"];
 /// Server notices forwarded to owners; first 3 are critical and bypass `LOOKED`.
@@ -297,7 +302,7 @@ impl Clients {
 }
 
 #[derive(Default)]
-pub(crate) struct RelayCore { pub init: Option<Value>, pub ready: bool, pub clients: Clients, pub asked: HashSet<String> }
+pub(crate) struct RelayCore { pub init: Option<Value>, pub ready: bool, pub clients: Clients, pub asked: HashSet<String>, asked_order: VecDeque<String> }
 impl RelayCore {
     pub(crate) fn note_init(&mut self, msg: &Value) {
         if !self.ready && msg["method"] == "initialize" && msg.get("id").is_some_and(|v| !v.is_null()) { self.init = Some(msg["id"].clone()); }
@@ -308,7 +313,86 @@ impl RelayCore {
             self.clients.broadcast(&json!({ "relay": { "ready": true } }));
         }
     }
-    pub(crate) fn take_asked(&mut self, msg: &Value) -> bool { msg["id"].as_str().is_some_and(|id| self.asked.remove(id)) }
+    pub(crate) fn insert_asked(&mut self, id: String) {
+        if self.asked.insert(id.clone()) {
+            self.asked_order.push_back(id);
+            while self.asked_order.len() > ASKED_CAP {
+                if let Some(old) = self.asked_order.pop_front() { self.asked.remove(&old); }
+            }
+        }
+    }
+    pub(crate) fn remove_asked(&mut self, id: &str) {
+        if self.asked.remove(id) {
+            if let Some(i) = self.asked_order.iter().position(|k| k == id) { self.asked_order.remove(i); }
+        }
+    }
+    pub(crate) fn take_asked(&mut self, msg: &Value) -> bool {
+        let Some(id) = msg["id"].as_str() else { return false };
+        if self.asked.remove(id) {
+            if let Some(i) = self.asked_order.iter().position(|k| k == id) { self.asked_order.remove(i); }
+            true
+        } else { false }
+    }
+}
+
+pub(crate) fn unwrap_window_pid(wrapper_hints: &[&str]) -> Option<u32> {
+    if let Ok(raw) = env::var("ENTOMATICA_WINDOW_PID") {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            if pid > 0 { return Some(pid); }
+        }
+    }
+    let above = program::above(4);
+    let is_shim = |cmd: &str| {
+        let low = cmd.to_ascii_lowercase();
+        wrapper_hints.iter().any(|h| contains_ascii_ci(&low, h))
+            || (cfg!(windows) && (low.ends_with("cmd.exe") || low.contains("cmd.exe ") || low.contains("\\cmd.exe")))
+    };
+    let mut idx = 0;
+    while idx < above.len().saturating_sub(1) && idx < 3 && is_shim(&above[idx].1) {
+        idx += 1;
+    }
+    if idx == 0 && above.len() > 2 && wrapper_hints.iter().any(|h| contains_ascii_ci(&above[1].1, h)) {
+        idx = 2;
+    }
+    above.get(idx).map(|(pid, _)| *pid)
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) { diff |= x ^ y; }
+    diff == 0
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let parent = path.parent().context("relay announcement has no parent directory")?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("relay");
+        let suffix = wire::secret()?;
+        let tmp = parent.join(format!(".{name}.{}.{}.tmp", std::process::id(), &suffix[..12]));
+        let write_res = (|| -> Result<()> {
+            let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fsx::atomic_write(path, bytes)
+    }
 }
 
 pub(crate) fn is_other_exe(path: &Path, me: Option<&Path>) -> bool {
@@ -402,8 +486,11 @@ pub(crate) trait RelayDriver: Send + Sync + 'static {
     fn disconnect_client(&self, id: u64);
     fn on_extension_line(&self, line: &[u8], to: &ToServer, ext: &ToExtension) -> bool;
     fn on_server_line(&self, line: &[u8], to: &ToServer, ext: &ToExtension) -> bool;
-    fn on_owner_message(&self, msg: Value, reply: &SyncSender<String>, to: &ToServer, ext: &ToExtension);
+    fn on_owner_message(&self, client: u64, msg: Value, reply: &SyncSender<String>, to: &ToServer, ext: &ToExtension);
 }
+
+struct OwnerSlot(Arc<AtomicUsize>);
+impl Drop for OwnerSlot { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); } }
 
 struct Served { file: PathBuf, token: String, #[cfg(unix)] socket: PathBuf }
 impl Served {
@@ -415,15 +502,23 @@ impl Served {
     }
 }
 
-fn handle_owner<D: RelayDriver>(stream: Stream, token: &str, driver: Arc<D>, to: ToServer, ext: ToExtension) {
-    let mut link = wire::Link::new(stream);
-    if !matches!(read_line_bounded(&mut link.recv, 256), LineRead::Line(first) if first.trim_end() == token) { return; }
+fn handle_owner<D: RelayDriver>(mut stream: Stream, token: &str, driver: Arc<D>, to: ToServer, ext: ToExtension) {
+    let _ = stream.set_recv_timeout(Some(AUTH_READ_TIMEOUT));
+    let (authed, leftover) = {
+        let mut rdr = BufReader::new(&mut stream);
+        let ok = matches!(read_line_bounded(&mut rdr, 256), LineRead::Line(first) if ct_eq(first.trim_end().as_bytes(), token.as_bytes()));
+        (ok, rdr.buffer().to_vec())
+    };
+    if !authed { return; }
+    let _ = stream.set_recv_timeout(None);
+    let link = wire::Link::new(stream);
+    let mut recv = BufReader::new(io::Cursor::new(leftover).chain(link.recv));
     let (send, queue) = mpsc::sync_channel::<String>(BEHIND);
     let Some(me) = driver.connect_client(send.clone()) else { return };
     let mut out = link.send.clone();
     thread::spawn(move || { for l in queue { if out.write_all(l.as_bytes()).and_then(|()| out.flush()).is_err() { break; } } });
     loop {
-        let line = match read_line_bounded(&mut link.recv, OWNER_LINE) {
+        let line = match read_line_bounded(&mut recv, OWNER_LINE) {
             LineRead::Eof => break,
             LineRead::TooLong => { refuse(&send, &Value::Null, "A line is longer than the relay accepts"); continue; }
             LineRead::BadUtf8 => { refuse(&send, &Value::Null, "A line is not valid UTF-8"); continue; }
@@ -431,7 +526,7 @@ fn handle_owner<D: RelayDriver>(stream: Stream, token: &str, driver: Arc<D>, to:
         };
         if line.trim().is_empty() { continue; }
         let Some(msg) = parsed(line.as_bytes()) else { refuse(&send, &Value::Null, "A line that is not a JSON object"); continue; };
-        driver.on_owner_message(msg, &send, &to, &ext);
+        driver.on_owner_message(me, msg, &send, &to, &ext);
     }
     driver.disconnect_client(me);
 }
@@ -445,15 +540,18 @@ fn serve_endpoint<D: RelayDriver>(driver: &Arc<D>, to: &ToServer, ext: &ToExtens
         (name, l)
     };
     #[cfg(unix)] let (name, listener, socket) = {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(dir) = file.parent() { let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)); }
         let socket = file.with_file_name(format!("{}.sock", &tag[..16]));
         let l = ListenerOptions::new().name(socket.as_path().to_fs_name::<GenericFilePath>()?).create_sync().context("could not open the board's socket")?;
+        let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(0o600));
         (socket.to_string_lossy().into_owned(), l, socket)
     };
     let bytes = serde_json::to_vec(&RelayAnnouncement { relay: std::process::id(), server: Some(server_pid), window, name, token: token.clone() })?;
-    if let Err(err) = fsx::atomic_write(&file, &bytes) { #[cfg(unix)] let _ = fs::remove_file(&socket); return Err(err); }
-    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600)); }
+    if let Err(err) = write_private_atomic(&file, &bytes) { #[cfg(unix)] let _ = fs::remove_file(&socket); return Err(err); }
     let (drv, to, ext, kept) = (Arc::clone(driver), Arc::clone(to), Arc::clone(ext), token.clone());
     thread::spawn(move || {
+        let active = Arc::new(AtomicUsize::new(0));
         let mut errors = 0u32;
         for stream in listener.incoming() {
             let stream = match stream {
@@ -463,8 +561,12 @@ fn serve_endpoint<D: RelayDriver>(driver: &Arc<D>, to: &ToServer, ext: &ToExtens
                 }
                 Err(e) => { drv.log(&format!("stopped accepting owner connections: {e}")); break; }
             };
-            let (drv, to, ext, tok) = (Arc::clone(&drv), Arc::clone(&to), Arc::clone(&ext), kept.clone());
-            thread::spawn(move || handle_owner(stream, &tok, drv, to, ext));
+            if active.fetch_add(1, Ordering::AcqRel) >= MAX_OWNER_THREADS {
+                active.fetch_sub(1, Ordering::AcqRel);
+                continue;
+            }
+            let (slot, drv, to, ext, tok) = (OwnerSlot(Arc::clone(&active)), Arc::clone(&drv), Arc::clone(&to), Arc::clone(&ext), kept.clone());
+            thread::spawn(move || { let _slot = slot; handle_owner(stream, &tok, drv, to, ext); });
         }
     });
     Ok(Served { file, token, #[cfg(unix)] socket })
@@ -565,11 +667,7 @@ impl RelayDriver for CodexDriver {
     const PIPE_PREFIX: &'static str = "entomatica-codex";
     const PANEL_NAME: &'static str = "Codex's panel";
     fn log(&self, msg: &str) { say(msg); }
-    fn window_pid(&self) -> Option<u32> {
-        let above = program::above(3);
-        let theirs = above.iter().take(2).position(|(_, r)| r.contains(THEIRS));
-        above.get(theirs.map_or(0, |at| at + 1)).map(|(pid, _)| *pid)
-    }
+    fn window_pid(&self) -> Option<u32> { unwrap_window_pid(&[THEIRS]) }
     fn connect_client(&self, tx: SyncSender<String>) -> Option<u64> {
         let mut s = self.state.lock().ok()?;
         let greeting = json!({ "relay": { "ready": s.core.ready } });
@@ -632,7 +730,7 @@ impl RelayDriver for CodexDriver {
         went
     }
 
-    fn on_owner_message(&self, mut msg: Value, reply: &SyncSender<String>, to: &ToServer, _ext: &ToExtension) {
+    fn on_owner_message(&self, _client: u64, mut msg: Value, reply: &SyncSender<String>, to: &ToServer, _ext: &ToExtension) {
         let (id, method) = (msg.get("id").cloned().unwrap_or(Value::Null), msg["method"].as_str());
         let ok = method.is_some_and(|m| ASKS.contains(&m)) && id.as_str().is_some_and(|i| i.starts_with(MARK) && i.len() <= 100);
         if !ok || msg.get("result").is_some() || msg.get("error").is_some() {
@@ -644,11 +742,11 @@ impl RelayDriver for CodexDriver {
         {
             let Ok(mut s) = self.state.lock() else { return };
             if !s.core.ready { return refuse(reply, &id, "The extension's own initialize has not been answered yet"); }
-            if let Some(id_str) = id.as_str() { s.core.asked.insert(id_str.to_owned()); }
+            if let Some(id_str) = id.as_str() { s.core.insert_asked(id_str.to_owned()); }
         }
         msg["jsonrpc"] = json!("2.0");
         if !write_to_server(to, format!("{msg}\n").as_bytes()) {
-            if let (Some(id_str), Ok(mut s)) = (id.as_str(), self.state.lock()) { s.core.asked.remove(id_str); }
+            if let (Some(id_str), Ok(mut s)) = (id.as_str(), self.state.lock()) { s.core.remove_asked(id_str); }
             refuse(reply, &id, "The server has gone");
         }
     }

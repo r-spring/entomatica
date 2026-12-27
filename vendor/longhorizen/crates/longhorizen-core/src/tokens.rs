@@ -87,6 +87,7 @@ struct CodexLine<'a> {
 #[derive(Deserialize, Default)] #[serde(default)]
 struct CodexPayload<'a> {
     #[serde(rename = "type", borrow)] kind: Option<Cow<'a, str>>,
+    #[serde(borrow)] model: Option<Cow<'a, str>>,
     info: Option<CodexInfo>,
 }
 #[derive(Deserialize, Default)] #[serde(default)]
@@ -97,23 +98,39 @@ struct CodexUsage {
     output_tokens: Option<u64>, total_tokens: Option<u64>,
 }
 
-/// Parses a Codex rollout JSONL file (`event_msg` / `token_count` / `total_token_usage`, last wins).
+/// Parses a Codex rollout JSONL file (`event_msg`/`token_count`/`total_token_usage` and latest `turn_context`/`model`).
 pub fn parse_codex_jsonl(content: &str) -> ParsedUsage {
-    for line in content.lines().rev().filter(|l| l.contains("token_count")) {
+    let (mut usage, mut model) = (None, None);
+    for line in content.lines().rev() {
+        let is_tok = usage.is_none() && line.contains("token_count");
+        let is_ctx = model.is_none() && line.contains("\"turn_context\"");
+        if !is_tok && !is_ctx { continue; }
         let Ok(row) = serde_json::from_str::<CodexLine<'_>>(line) else { continue };
-        if row.kind.as_deref() != Some("event_msg") { continue; }
-        let Some(p) = row.payload.filter(|p| p.kind.as_deref() == Some("token_count")) else { continue };
-        let Some(u) = p.info.and_then(|i| i.total_token_usage) else { continue };
-        let (inp, cached, out, tot_raw) = (
-            u.input_tokens.unwrap_or(0), u.cached_input_tokens.unwrap_or(0),
-            u.output_tokens.unwrap_or(0), u.total_tokens.unwrap_or(0),
-        );
-        let total = if tot_raw > 0 { tot_raw } else { inp.saturating_add(out) };
-        if total > 0 {
-            return build_parsed(total, inp.saturating_sub(cached).saturating_add(out), None);
+        let kind = row.kind.as_deref();
+        if is_tok && kind == Some("event_msg") {
+            if let Some(p) = row.payload.filter(|p| p.kind.as_deref() == Some("token_count"))
+                && let Some(u) = p.info.and_then(|i| i.total_token_usage)
+            {
+                let (inp, cached, out, tot_raw) = (
+                    u.input_tokens.unwrap_or(0), u.cached_input_tokens.unwrap_or(0),
+                    u.output_tokens.unwrap_or(0), u.total_tokens.unwrap_or(0),
+                );
+                let total = if tot_raw > 0 { tot_raw } else { inp.saturating_add(out) };
+                if total > 0 {
+                    usage = TokenUsage::new(
+                        Tokens::new(total),
+                        Some(Tokens::new(inp.saturating_sub(cached).saturating_add(out).min(total))),
+                    ).ok();
+                }
+            }
+        } else if is_ctx && kind == Some("turn_context")
+            && let Some(m) = row.payload.and_then(|p| p.model).filter(|s| !s.is_empty() && !s.starts_with('<'))
+        {
+            model = Some(m.into_owned());
         }
+        if usage.is_some() && model.is_some() { break; }
     }
-    ParsedUsage::default()
+    ParsedUsage { usage, model }
 }
 
 #[derive(Deserialize, Default)] #[serde(default)]

@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::analytics::{
-    RecommendQuery, RecommendResult, RecoveryStats, collect_histories, is_known, laplace_fixed3,
-    recommend, recommend_with_units, recovery_costs, unit_rollup, whole_units, within_age,
+    RecommendQuery, RecommendResult, RecoveryStats, build_task_to_unit, collect_histories, is_known,
+    laplace_fixed3, recommend, recommend_with_units, recovery_costs, unit_rollup,
+    whole_units_indexed, within_age,
 };
 use crate::error::CoreError;
 use crate::governance::changed_retry;
@@ -523,6 +524,7 @@ pub fn compare_rankers(attempts: &[Attempt]) -> CompareRankersResult {
     let train_idx = whole_groups(&eligible_sel, &sep_units);
     let train = take_indices(sep, &train_idx);
     let train_units = linked_units(&train);
+    let train_t2u = build_task_to_unit(&train_units, train.len());
 
     let mut paired: BTreeMap<&str, Vec<&Vec<Attempt>>> = BTreeMap::new();
     for h in &holdouts {
@@ -546,8 +548,9 @@ pub fn compare_rankers(attempts: &[Attempt]) -> CompareRankersResult {
         let earlier_sel: BTreeSet<usize> = train.iter().enumerate().filter_map(|(i, h)| {
             h.iter().all(|a| a.state == AttemptState::Reviewed && a.review.unwrap_or(a.attempt).get() < cutoff).then_some(i)
         }).collect();
-        let earlier_units = whole_units(&earlier_sel, &train_units);
+        let earlier_units = whole_units_indexed(&earlier_sel, &train_units, &train_t2u);
         let earlier_unf = unfinished_siblings(&train, &earlier_units);
+        let earlier_t2u = build_task_to_unit(&earlier_units, train.len());
         let comp_idx: Vec<usize> = earlier_units.iter().flatten().copied().filter(|&i| {
             train.get(i).and_then(|h| h.first()).is_some_and(|f| f.family == row.family && f.complexity == row.complexity && f.difficulty == row.difficulty)
         }).collect();
@@ -556,10 +559,10 @@ pub fn compare_rankers(attempts: &[Attempt]) -> CompareRankersResult {
         let r_pick = recommend_with_units(&train, &comp_idx, &RecommendQuery {
             operation: row.operation.as_deref(), role: known(row.role.as_str()), sources: known(row.sources.as_str()),
             risk: known(row.risk.as_str()), profile: known(row.profile.as_str()), ..Default::default()
-        }, now_secs, &earlier_units, &earlier_unf).recommendation.map(|c| {
+        }, now_secs, &earlier_units, &earlier_unf, &earlier_t2u).recommendation.map(|c| {
             (c.model, c.effort, parse_scaled_decimal(&c.estimated_pass, 3).ok().and_then(|v| u32::try_from(v).ok()).unwrap_or(0))
         });
-        let n_pick = neighbor_rank(&train, &earlier_units, &earlier_unf, row, now_secs);
+        let n_pick = neighbor_rank(&train, &earlier_units, &earlier_unf, &earlier_t2u, row, now_secs);
         let r_hit = r_pick.as_ref().is_some_and(|(m, e, _)| actual.contains_key(&(m.as_str(), e.as_str())));
         let n_hit = n_pick.as_ref().is_some_and(|(m, e, _)| actual.contains_key(&(m.as_str(), e.as_str())));
         if r_hit { bump(&mut avail, "rules"); }
@@ -766,6 +769,7 @@ pub fn weekly_report(events: &[EventRecord], until_epoch: i64, details: bool, re
 fn build_scorecard(events: &[EventRecord], attempts: &[Attempt]) -> ScorecardReport {
     let tasks = collect_histories(attempts, false);
     let tu = linked_units(&tasks);
+    let tu_map = build_task_to_unit(&tu, tasks.len());
     let mut classes: BTreeMap<(&str, u8, u8, &str, &str, &str), Vec<usize>> = BTreeMap::new();
     for (idx, h) in tasks.iter().enumerate() {
         if let Some(f) = h.first() {
@@ -773,7 +777,7 @@ fn build_scorecard(events: &[EventRecord], attempts: &[Attempt]) -> ScorecardRep
         }
     }
     let mut priority: Vec<ClassPriorityRow> = classes.into_iter().map(|((family, complexity, difficulty, operation, role, sources), idxs)| {
-        let sc_units = whole_units(&idxs.iter().copied().collect(), &tu);
+        let sc_units = whole_units_indexed(&idxs.iter().copied().collect(), &tu, &tu_map);
         let sc_idxs: Vec<usize> = sc_units.iter().flatten().copied().collect();
         ClassPriorityRow {
             family: family.to_owned(), complexity, difficulty, operation: operation.to_owned(),
@@ -860,7 +864,7 @@ fn neighbor_weight_milli(q: &Attempt, c: &Attempt) -> u64 {
     w.saturating_mul(common) / q_fields
 }
 
-fn neighbor_rank(train: &[Vec<Attempt>], tu: &[Vec<usize>], unf: &BTreeSet<EventSeq>, sample: &Attempt, now_secs: i64) -> Option<(String, String, u32)> {
+fn neighbor_rank(train: &[Vec<Attempt>], tu: &[Vec<usize>], unf: &BTreeSet<EventSeq>, task_to_unit: &[usize], sample: &Attempt, now_secs: i64) -> Option<(String, String, u32)> {
     if sample.risk == Risk::High { return None; }
     let mut groups: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
     for &idx in tu.iter().flatten() {
@@ -874,7 +878,7 @@ fn neighbor_rank(train: &[Vec<Attempt>], tu: &[Vec<usize>], unf: &BTreeSet<Event
     }
     let mut best: Option<(u64, &str, &str, u32)> = None;
     for ((model, effort), idxs) in groups {
-        let units = whole_units(&idxs.into_iter().collect(), tu);
+        let units = whole_units_indexed(&idxs.into_iter().collect(), tu, task_to_unit);
         if units.is_empty() { continue; }
         let (mut mass, mut rate_sum, mut w_rate, mut spend, mut wins) = (0u64, 0u64, 0u128, 0u128, 0u128);
         for u in &units {

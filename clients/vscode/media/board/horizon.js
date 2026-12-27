@@ -194,14 +194,14 @@ function renderHorizonInspector() {
     ].map(([k, v]) => el("div", { cls: "lh-kpi" }, el("div", { cls: "k", text: k }), el("div", { cls: "v", text: String(v) })))),
     sec(`Active Task Control (${alerts.length} alert${alerts.length === 1 ? "" : "s"})`, alerts.length
       ? el("div", { cls: "lh-alerts" }, alerts.map((a) => el("div", { cls: `lh-alert-row ${a.signal === "circuit_break" ? "hot" : "warn"}` },
-        el("div", {}, el("strong", { text: `${a.signal.replace(/_/g, " ")} · #${a.task_id}` }), el("div", { text: a.reason }), el("div", { cls: "lh-msg", text: a.action })),
+        el("div", {}, el("strong", { text: `${String(a.signal).replace(/_/g, " ")} · #${a.task_id}` }), el("div", { text: a.reason }), el("div", { cls: "lh-msg", text: a.action })),
         button(`#${a.task_id}`, () => { lhInspectorDialog?.close(); openCard(String(a.task_id)); }, `Open task #${a.task_id}`, "b-sec"))))
       : el("p", { cls: "lh-msg", text: controls.length ? `All ${controls.length} active/review task(s) are nominal within turn and retry budgets.` : "No active or review tasks to evaluate." })),
     sec("Top Evidence Gaps (Research Priority)", gaps.length
       ? dataTable(["Bucket", "Episodes", "Unreviewed", "Retries", "Next Methodology Step"], gaps.map((g) => [g.bucket_key, g.episodes, g.unreviewed, g.retried, g.next_step]), "lh-tbl")
       : el("p", { cls: "lh-msg", text: "No settled telemetry episodes yet. Click Backfill completed tasks or finish tasks with Long Horizon on." })),
     sec("Observed Model Scorecard (Passive Telemetry)", rows.length
-      ? dataTable(["Model / Effort", "Tasks", "Pass / Miss", "Avg Turns", "Avg Tokens"], rows.map((r) => [`${r.provider} · ${r.model} (${r.effort})`, r.episodes, `${r.passes} / ${r.misses}`, (r.mean_turns_tenths / 10).toFixed(1), r.mean_tokens != null ? r.mean_tokens.toLocaleString() : "—"]), "lh-tbl")
+      ? dataTable(["Model / Effort", "Tasks", "Pass / Miss", "Avg Turns", "Avg Tokens"], rows.map((r) => [`${r.provider} · ${r.model} (${r.effort})`, r.episodes, `${r.passes} / ${r.misses}`, Number.isFinite(r.mean_turns_tenths) ? (r.mean_turns_tenths / 10).toFixed(1) : "—", r.mean_tokens != null ? r.mean_tokens.toLocaleString() : "—"]), "lh-tbl")
       : el("p", { cls: "lh-msg", text: "Model scorecard fills automatically as tasks settle." })));
 }
 function openHorizonInspector() {

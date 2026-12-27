@@ -139,7 +139,7 @@
         if (nameIn.hidden) { nameIn.hidden = false; nameIn.value = ""; nameIn.focus(); setText(saveBtn, "Save"); return; }
         const name = nameIn.value.trim();
         if (name && typeof currentComposerRecipe === "function") {
-          const made = sanitizeRecipe({ ...currentComposerRecipe(), name, id: `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${Date.now().toString(36).slice(-4)}` });
+          const made = sanitizeRecipe({ ...currentComposerRecipe(), name, id: `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}` });
           if (made) saveLook({ recipes: [...resolveRecipes(state.look), made] });
         }
         closeSave();
@@ -299,9 +299,13 @@
         if (slots.recipesSig !== rSig) { slots.recipesSig = rSig; slots.recipes.replaceChildren(sp("cd-recipes-label", "Run recipes"), ...recs.map((r) => recipePillEl(r))); }
       }
       renderDecisions(slots, model); renderBody(slots, model); renderComposerRecipes();
+      const openId = model.open?.id ?? null, cardChanged = openId !== slots.lastOpenId;
+      slots.lastOpenId = openId;
       memoCard(slots.drawer.body, model.open, {}, null, "closed");
       if (mode === "wide") sizeDrawer(slots.drawer.el);
-      showLayer(slots.drawer.el, !!model.open); showLayer(slots.composer, boardUi.compose); sizeComposer(slots.composer);
+      showLayer(slots.drawer.el, !!model.open);
+      if (cardChanged && slots.drawer.body) queueMicrotask(() => { slots.drawer.body.scrollTop = slots.drawer.body._scrollTop = 0; });
+      showLayer(slots.composer, boardUi.compose); sizeComposer(slots.composer);
     },
     unmount() { if (typeof recipeBarSlot !== "undefined" && recipeBarSlot) recipeBarSlot.hidden = true; },
     search: () => true, searchOnRequest: true, cardOverlay: () => true, toggleOpen: false,

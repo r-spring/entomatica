@@ -8,6 +8,7 @@
 //! separate from Entomatical, and enforces enumerate-then-act confirmation tokens.
 
 use crate::board::Board;
+use crate::util::fsx::{read_capped, write_json_atomic};
 use crate::util::hash::fnv1a_hex;
 use crate::util::path::{is_symlink_or_reparse, norm_key};
 use crate::util::proc::{git_ok, git_stdout};
@@ -16,13 +17,16 @@ use crate::util::text::{first_line, strip_bom};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::Write;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 const DEFAULT_BOARD_LIMIT: u32 = 4;
 const DEFAULT_DEAD_STALE_SECS: i64 = 7 * 24 * 60 * 60;
+const MAX_SETTINGS_BYTES: usize = 1 << 20;
+const MAX_DIR_WALK_ENTRIES: usize = 50_000;
 
 fn canonical_key(path: &Path) -> String {
     let k = norm_key(path);
@@ -35,13 +39,78 @@ fn fnv1a_token(items: &[String]) -> String {
     fnv1a_hex(&buf)
 }
 
-fn dir_size_bytes(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
-    if is_symlink_or_reparse(path) { return 0; }
-    if meta.is_file() { return meta.len(); }
-    if !meta.is_dir() { return 0; }
-    fs::read_dir(path).into_iter().flatten().flatten()
-        .fold(0u64, |acc, e| acc.saturating_add(dir_size_bytes(&e.path())))
+/// Walks a directory once (bounded by `MAX_DIR_WALK_ENTRIES`) returning `(bytes, entries, max_mtime_secs)`
+/// without following symlinks/reparse points.
+fn dir_stats(root: &Path) -> (u64, u64, u64) {
+    let (mut bytes, mut count, mut max_mtime, mut visited) = (0u64, 0u64, 0u64, 0usize);
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        if visited >= MAX_DIR_WALK_ENTRIES { break; }
+        visited += 1;
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if is_symlink_or_reparse(&path) { continue; }
+        if let Ok(m) = meta.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(|_| std::io::Error::other("pre-epoch"))) {
+            max_mtime = max_mtime.max(m.as_secs());
+        }
+        if meta.is_file() {
+            bytes = bytes.saturating_add(meta.len());
+            count = count.saturating_add(1);
+        } else if meta.is_dir() {
+            // Skip descending into known huge generated build/dependency dirs to avoid redundant multi-second walks.
+            let skip_descend = path != root && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                matches!(n, "target" | "node_modules" | ".venv" | "venv" | "__pycache__" | ".next" | "dist")
+            });
+            if skip_descend {
+                count = count.saturating_add(1);
+                continue;
+            }
+            if let Ok(entries) = fs::read_dir(&path) {
+                for e in entries.flatten() {
+                    if visited + stack.len() >= MAX_DIR_WALK_ENTRIES { break; }
+                    stack.push(e.path());
+                }
+            }
+        }
+    }
+    (bytes, count, max_mtime)
+}
+
+fn is_managed_task_branch(name: &str) -> bool {
+    name.strip_prefix("entomatica/")
+        .or_else(|| name.strip_prefix("task/"))
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn parse_worktree_task_id(name: &str) -> Option<u32> {
+    let raw = name.strip_prefix("task-").unwrap_or(name);
+    (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit())).then(|| raw.parse::<u32>().ok()).flatten()
+}
+
+/// Collects up to `cap` regular files (relative paths) inside an unregistered directory, ignoring `.git`.
+fn sample_regular_files(root: &Path, cap: usize) -> (Vec<String>, bool) {
+    let mut found = Vec::new();
+    let mut more = false;
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let mut items: Vec<_> = entries.flatten().collect();
+        items.sort_by_key(|e| e.file_name());
+        for entry in items {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if prefix.is_empty() && name == ".git" { continue; }
+            if is_symlink_or_reparse(&path) { continue; }
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            if meta.is_file() {
+                if found.len() >= cap { more = true; return (found, more); }
+                found.push(rel);
+            } else if meta.is_dir() {
+                stack.push((path, rel));
+            }
+        }
+    }
+    (found, more)
 }
 
 // ---- F126: One-click workspace setup ------------------------------------------------------------
@@ -71,20 +140,45 @@ pub fn sanitize_remote_url(raw: &str) -> Result<Option<String>> {
     if t.is_empty() { return Ok(None); }
     ensure!(!t.starts_with('-'), "Remote URL must not start with '-'");
     ensure!(!t.bytes().any(|b| b < 0x20 || b == 0x7f), "Remote URL contains invalid control characters");
+    ensure!(!t.contains("::"), "Remote URL must not use git remote helper syntax ('::')");
+    if let Some((scheme, _)) = t.split_once("://") {
+        let low = scheme.to_ascii_lowercase();
+        ensure!(
+            matches!(low.as_str(), "https" | "http" | "ssh" | "git" | "file"),
+            "Unsupported git remote URL scheme {scheme:?}; use https, http, ssh, git, or file"
+        );
+        return Ok(Some(t.to_owned()));
+    }
+    if let Some((left, right)) = t.split_once(':') {
+        let win_drive = left.len() == 1 && left.as_bytes()[0].is_ascii_alphabetic()
+            && (right.starts_with('\\') || right.starts_with('/'));
+        let scp_style = !left.is_empty() && !left.contains('/') && !left.contains('\\')
+            && !left.contains(char::is_whitespace) && !right.is_empty();
+        ensure!(win_drive || scp_style, "Unsupported git remote URL {t:?}");
+    }
     Ok(Some(t.to_owned()))
 }
 
 fn ensure_search_exclude(dir: &Path) -> Result<(bool, Option<String>)> {
     let vscode_dir = dir.join(".vscode");
+    ensure!(!is_symlink_or_reparse(&vscode_dir), "Refusing symlink or reparse point at {}", vscode_dir.display());
     let file = vscode_dir.join("settings.json");
     let mut data = Map::new();
-    if file.exists() {
-        let raw = fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
-        match serde_json::from_str::<Value>(strip_bom(&raw)) {
-            Ok(Value::Object(map)) => data = map,
-            Ok(_) => return Ok((false, Some("kept existing .vscode/settings.json unchanged (root is not an object)".to_owned()))),
-            Err(_) => return Ok((false, Some("kept existing .vscode/settings.json unchanged (not strict JSON)".to_owned()))),
+    match fs::symlink_metadata(&file) {
+        Ok(meta) => {
+            ensure!(!is_symlink_or_reparse(&file) && meta.is_file(), "Refusing non-regular file or symlink at {}", file.display());
+            ensure!(meta.len() <= MAX_SETTINGS_BYTES as u64, "{} exceeds {} bytes", file.display(), MAX_SETTINGS_BYTES);
+            let bytes = read_capped(&file, MAX_SETTINGS_BYTES + 1).with_context(|| format!("reading {}", file.display()))?;
+            ensure!(bytes.len() <= MAX_SETTINGS_BYTES, "{} exceeds {} bytes", file.display(), MAX_SETTINGS_BYTES);
+            let raw = String::from_utf8(bytes).with_context(|| format!("{} is not valid UTF-8", file.display()))?;
+            match serde_json::from_str::<Value>(strip_bom(&raw)) {
+                Ok(Value::Object(map)) => data = map,
+                Ok(_) => return Ok((false, Some("kept existing .vscode/settings.json unchanged (root is not an object)".to_owned()))),
+                Err(_) => return Ok((false, Some("kept existing .vscode/settings.json unchanged (not strict JSON)".to_owned()))),
+            }
         }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", file.display())),
     }
     let mut exclude = match data.get("search.exclude") {
         None => Map::new(),
@@ -95,7 +189,8 @@ fn ensure_search_exclude(dir: &Path) -> Result<(bool, Option<String>)> {
     exclude.insert("**/.entomatica".to_owned(), Value::Bool(true));
     data.insert("search.exclude".to_owned(), Value::Object(exclude));
     fs::create_dir_all(&vscode_dir)?;
-    fs::write(&file, format!("{}\n", serde_json::to_string_pretty(&Value::Object(data))?))?;
+    ensure!(!is_symlink_or_reparse(&vscode_dir) && !is_symlink_or_reparse(&file), "Refusing symlink at {}", file.display());
+    write_json_atomic(&file, &Value::Object(data), true)?;
     Ok((true, None))
 }
 
@@ -115,8 +210,14 @@ fn init_board_dir(dir: &Path, limit: u32) -> Result<bool> {
     let (state, db_path) = (dir.join(".entomatica"), dir.join(".entomatica").join("board.sqlite3"));
     if db_path.exists() { return Ok(false); }
     if !state.exists() { Board::init(dir, limit.max(1))?; return Ok(true); }
+    ensure!(!is_symlink_or_reparse(&state), "Refusing symlink or reparse point at {}", state.display());
     let ignore = state.join(".gitignore");
-    if !ignore.exists() { File::create(&ignore)?.write_all(b"*\n")?; }
+    ensure!(!is_symlink_or_reparse(&ignore), "Refusing symlink or reparse point at {}", ignore.display());
+    match OpenOptions::new().write(true).create_new(true).open(&ignore) {
+        Ok(mut f) => f.write_all(b"*\n")?,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).with_context(|| format!("creating {}", ignore.display())),
+    }
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let tmp = state.join(format!("board.sqlite3.tmp-{}-{nanos}", std::process::id()));
     let cleanup = |p: &Path| {
@@ -157,9 +258,16 @@ pub fn setup_workspace_with_options(dir: &Path, opts: &SetupOptions) -> Result<S
     if opts.create_workspace_file {
         let (ws, exists) = find_or_plan_workspace_file(dir)?;
         if !exists {
-            fs::write(&ws, "{\n\t\"folders\": [\n\t\t{\n\t\t\t\"path\": \".\"\n\t\t}\n\t],\n\t\"settings\": {}\n}\n")?;
-            created_workspace_file = true;
-            if let Some(name) = ws.file_name().and_then(|n| n.to_str()) { notes.push(format!("created {name}")); }
+            ensure!(!is_symlink_or_reparse(&ws), "Refusing symlink or reparse point at {}", ws.display());
+            match OpenOptions::new().write(true).create_new(true).open(&ws) {
+                Ok(mut f) => {
+                    f.write_all(b"{\n\t\"folders\": [\n\t\t{\n\t\t\t\"path\": \".\"\n\t\t}\n\t],\n\t\"settings\": {}\n}\n")?;
+                    created_workspace_file = true;
+                    if let Some(name) = ws.file_name().and_then(|n| n.to_str()) { notes.push(format!("created {name}")); }
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e).with_context(|| format!("creating {}", ws.display())),
+            }
         }
         workspace_file = Some(ws);
     }
@@ -412,6 +520,7 @@ pub fn sweep_plan(repo_dir: &Path, tasks: &[TaskEntry], opts: &SweepOptions) -> 
     }
 
     let mut orphan_worktrees = Vec::new();
+    let mut wt_token_meta: HashMap<String, (u64, u64)> = HashMap::new();
     if fs::symlink_metadata(&wt_root).is_ok_and(|m| m.is_dir()) && !is_symlink_or_reparse(&wt_root) {
         let mut entries: Vec<_> = fs::read_dir(&wt_root)?.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
@@ -419,24 +528,27 @@ pub fn sweep_plan(repo_dir: &Path, tasks: &[TaskEntry], opts: &SweepOptions) -> 
             let path = entry.path();
             if is_symlink_or_reparse(&path) || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) { continue; }
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name != "_spare" && !known_wt.contains(&canonical_key(&path)) {
-                let bytes = dir_size_bytes(&path);
+            let key = canonical_key(&path);
+            if name != "_spare" && !known_wt.contains(&key) {
+                let (bytes, count, max_mtime) = dir_stats(&path);
+                wt_token_meta.insert(key, (count, max_mtime));
                 orphan_worktrees.push(OrphanWorktree { name, path, bytes, reason: "worktree directory has no active task on the board".to_owned() });
             }
         }
     }
 
     let mut orphan_branches = Vec::new();
+    let mut branch_oids: HashMap<String, String> = HashMap::new();
     if git_ok(repo_dir, &["rev-parse", "--git-dir"]) {
         let current = git_stdout(repo_dir, &["symbolic-ref", "--short", "HEAD"]).ok().map(|s| s.trim().to_owned());
         let merged: HashSet<String> = git_stdout(repo_dir, &["branch", "--merged", "HEAD", "--format=%(refname:short)"])
             .map(|out| out.lines().map(|l| l.trim().to_owned()).filter(|s| !s.is_empty()).collect())
             .unwrap_or_default();
-        if let Ok(branches) = git_stdout(repo_dir, &["branch", "--format=%(refname:short)"]) {
-            for name in branches.lines().map(str::trim).filter(|s| !s.is_empty()) {
-                if !(name.starts_with("entomatica/") || name.starts_with("task/"))
-                    || current.as_deref() == Some(name) || known_br.contains(name)
-                { continue; }
+        if let Ok(branches) = git_stdout(repo_dir, &["branch", "--format=%(refname:short)\t%(objectname)"]) {
+            for line in branches.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                let (name, oid) = line.split_once('\t').unwrap_or((line, ""));
+                if !is_managed_task_branch(name) || current.as_deref() == Some(name) || known_br.contains(name) { continue; }
+                branch_oids.insert(name.to_owned(), oid.trim().to_owned());
                 orphan_branches.push(OrphanBranch {
                     name: name.to_owned(), merged_into_head: merged.contains(name),
                     reason: "branch has no active task on the board".to_owned(),
@@ -465,12 +577,23 @@ pub fn sweep_plan(repo_dir: &Path, tasks: &[TaskEntry], opts: &SweepOptions) -> 
     }
 
     let total_worktree_bytes = orphan_worktrees.iter().fold(0u64, |acc, w| acc.saturating_add(w.bytes));
-    let mut tok_parts: Vec<String> = orphan_worktrees.iter().map(|w| format!("wt:{}:{}", canonical_key(&w.path), w.bytes)).collect();
-    tok_parts.extend(orphan_branches.iter().map(|b| format!("br:{}:{}", b.name, b.merged_into_head)));
+    let mut tok_parts: Vec<String> = orphan_worktrees.iter().map(|w| {
+        let key = canonical_key(&w.path);
+        let (cnt, mtime) = wt_token_meta.get(&key).copied().unwrap_or((0, 0));
+        format!("wt:{key}:{}:{cnt}:{mtime}", w.bytes)
+    }).collect();
+    tok_parts.extend(orphan_branches.iter().map(|b| {
+        let oid = branch_oids.get(&b.name).map(String::as_str).unwrap_or("");
+        format!("br:{}:{}:{oid}", b.name, b.merged_into_head)
+    }));
     Ok(SweepPlan { orphan_worktrees, orphan_branches, dead_tasks, total_worktree_bytes, confirmation_token: fnv1a_token(&tok_parts) })
 }
 
 pub fn execute_sweep_plan(repo_dir: &Path, plan: &SweepPlan, confirmation: &ConfirmAction) -> Result<SweepExecutionReport> {
+    execute_sweep_plan_forced(repo_dir, plan, confirmation, false)
+}
+
+pub fn execute_sweep_plan_forced(repo_dir: &Path, plan: &SweepPlan, confirmation: &ConfirmAction, force_dirty: bool) -> Result<SweepExecutionReport> {
     ensure!(confirmation.confirmed, "Refused to sweep orphan worktrees or branches without explicit user confirmation (pass --confirm {})", plan.confirmation_token);
     ensure!(confirmation.token == plan.confirmation_token, "Confirmation token mismatch: re-enumerate the sweep plan before confirming");
 
@@ -488,7 +611,7 @@ pub fn execute_sweep_plan(repo_dir: &Path, plan: &SweepPlan, confirmation: &Conf
     for wt in &plan.orphan_worktrees {
         match fs::symlink_metadata(&wt.path) {
             Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => { report.errors.push(format!("Could not inspect {}: {e}", wt.path.display())); continue; }
         }
         if !wt_root_safe { report.errors.push(format!("Refused to remove {}: {} is missing or a symlink", wt.path.display(), wt_root.display())); continue; }
@@ -506,6 +629,44 @@ pub fn execute_sweep_plan(repo_dir: &Path, plan: &SweepPlan, confirmation: &Conf
                 Err(e) => report.errors.push(format!("Kept {}, which git would not remove: {e:#}", wt.path.display())),
             }
             continue;
+        }
+        if !force_dirty {
+            // If this matches a numeric task worktree with an existing branch, verify via clear_leftover first.
+            if in_git {
+                if let Some(id) = parse_worktree_task_id(&wt.name) {
+                    if canonical_key(&crate::session::folder(repo_dir, id)) == key {
+                        let matching_branch = [format!("entomatica/{id}"), format!("task/{id}")].into_iter()
+                            .find(|b| crate::session::branched(repo_dir, b));
+                        if let Some(br) = matching_branch {
+                            match crate::session::clear_leftover(repo_dir, id, &br) {
+                                Ok(true) => { report.removed_worktrees.push(wt.path.clone()); continue; }
+                                Ok(false) => {}
+                                Err(e) => { report.errors.push(format!("Kept {}: {e:#}", wt.path.display())); continue; }
+                            }
+                        }
+                    }
+                }
+            }
+            // Otherwise verify unregistered directory has no uncommitted/untracked/unsaved files.
+            let mut clean_git_wt = false;
+            if wt.path.join(".git").symlink_metadata().is_ok() {
+                if let Ok(st) = git_stdout(&wt.path, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]) {
+                    if st.is_empty() {
+                        clean_git_wt = true;
+                    } else {
+                        let dirty: Vec<String> = st.split('\0').filter(|e| e.len() > 3 && e.is_char_boundary(3)).take(5).map(|e| e[3..].to_owned()).collect();
+                        report.errors.push(format!("Kept {}: unregistered worktree has uncommitted/untracked files ({})", wt.path.display(), dirty.join(", ")));
+                        continue;
+                    }
+                }
+            }
+            if !clean_git_wt {
+                let (files, more) = sample_regular_files(&wt.path, 5);
+                if !files.is_empty() {
+                    report.errors.push(format!("Kept {}: unregistered folder has unsaved files ({}{}); move them or remove it manually", wt.path.display(), files.join(", "), if more { ", ..." } else { "" }));
+                    continue;
+                }
+            }
         }
         match fs::remove_dir_all(&wt.path) {
             Ok(()) => {

@@ -107,6 +107,13 @@ const partGroup = (p) => p.id.slice(0, p.id.indexOf("."));
 const partsIn = (group) => PART_LIST.parts.filter((p) => partGroup(p) === group);
 const changedParts = (parts = PART_LIST.parts) => parts.filter((p) => partChanged(p.id));
 const SETTINGS_OWN = { start: "What new tasks start on", finish: "Finish and sync", panels: "Agents’ own panels", addons: "Add-ons", folder: "This folder", editor: "This extension in VS Code" };
+const SETTINGS_OWN_TEXT = {
+  start: "default agent provider model effort permission place opens in worktree account ultracode goal swarm new task",
+  finish: "finish sync merge push pull delivery branch rebase conflict check review clean",
+  panels: "claude codex grok panel extension relay restart connect disconnect",
+  addons: "addons add-ons packages publisher verify start stop access grants revoke delete stored measurements purge isolation lifecycle status",
+  folder: "this folder slots limit capability profiles import entomatical turn off board command",
+};
 const settingsHeading = (name, parts) => {
   const back = button("Put these back", () => saveParts(Object.fromEntries(parts.map((p) => [p.id, undefined]))), "Set everything under this heading back to its default", "b-ghost");
   const sync = () => { back.hidden = !changedParts(parts).length; };
@@ -216,9 +223,7 @@ function settingsFound(words) {
   const out = groupsWith(PART_LIST.parts.filter((p) => !p.always && has(`${names[partGroup(p)]} ${p.name} ${p.tip || ""} ${p.id}`)));
   for (const id of Object.keys(SETTINGS_OWN)) {
     if (id === "editor") { const list = (editorSettings || []).filter((s) => has(`${SETTINGS_OWN.editor} ${s.name} ${s.about || ""} ${s.key}`)); if (list.length) out.push(...editorBlocks(list, false)); continue; }
-    const block = el("div", {}, ownBlocks(id));
-    if (has(`${SETTINGS_OWN[id]} ${block.textContent}`)) out.push(block);
-    else if (id === "start" && typeof defaultsFields !== "undefined") defaultsFields?.dispose();
+    if (has(`${SETTINGS_OWN[id]} ${SETTINGS_OWN_TEXT[id] || ""}`)) out.push(el("div", {}, ownBlocks(id)));
   }
   return out.length ? out : [el("p", { cls: "muted", text: "No setting matches." })];
 }

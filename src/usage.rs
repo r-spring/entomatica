@@ -10,9 +10,10 @@ use crate::{history, home, limits, models::{self, Talk}, provider::{self, PROVID
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fs, path::PathBuf, thread, time::Duration};
+use std::{collections::VecDeque, env, ffi::OsString, fs, path::PathBuf, sync::{Mutex, OnceLock}, thread, time::{Duration, SystemTime}};
 
 const CLAUDE_WAIT: Duration = Duration::from_secs(60);
+const MAX_SYNC_WORKERS: usize = 6;
 const WEEK: u32 = 7 * 24 * 60;
 const NEARLY_FULL: f64 = 95.0;
 pub const PASSED_OVER: u64 = 5 * 60 * 60;
@@ -38,6 +39,7 @@ pub struct Reading {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub missing: bool,
 }
 
+#[derive(Clone)]
 pub struct SignIn { pub provider: String, pub account: String, pub dir: String }
 #[derive(Default)]
 struct Who { signed_in: Option<bool>, email: String, plan: String }
@@ -49,7 +51,48 @@ fn text(v: &Value) -> String { v.as_str().unwrap_or_default().trim().to_owned() 
 fn percent(v: &Value) -> Option<f64> { v.as_f64().filter(|p| p.is_finite() && (0.0..=100.0).contains(p)) }
 fn signed_out() -> anyhow::Error { anyhow::anyhow!("nobody is signed in") }
 pub fn seconds(s: &str) -> Option<u64> { time::parse_iso8601_secs(s).and_then(|n| u64::try_from(n).ok()).filter(|&n| n > 0) }
-pub fn sign_ins() -> Vec<SignIn> { sign_ins_from(&home::accounts().unwrap_or_default()) }
+type Stamp = Option<(Option<SystemTime>, u64)>;
+
+#[derive(PartialEq, Eq)]
+struct SignInKey {
+    home: Option<OsString>,
+    env_dirs: [String; 4],
+    accounts: Stamp,
+    order: Stamp,
+    folders: Vec<Stamp>,
+}
+
+fn path_stamp(path: &std::path::Path) -> Stamp {
+    fs::metadata(path).ok().map(|m| (m.modified().ok(), m.len()))
+}
+
+fn sign_in_key() -> SignInKey {
+    let accounts = home::accounts_file().ok().and_then(|p| path_stamp(&p));
+    let order = home::order_file().ok().and_then(|p| path_stamp(&p));
+    let mut folders = Vec::with_capacity(6);
+    for p in ["claude", "codex", "grok"] {
+        for f in home::sign_in_folders(p) { folders.push(path_stamp(&f)); }
+    }
+    SignInKey {
+        home: env::var_os("ENTOMATICA_HOME"),
+        env_dirs: [limits::here("claude"), limits::here("codex"), limits::here("grok"), limits::here("antigravity")],
+        accounts, order, folders,
+    }
+}
+
+pub fn sign_ins() -> Vec<SignIn> {
+    static CACHE: OnceLock<Mutex<Option<(SignInKey, Vec<SignIn>)>>> = OnceLock::new();
+    let key = sign_in_key();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ref k, ref list)) = *guard {
+            if *k == key { return list.clone(); }
+        }
+    }
+    let fresh = sign_ins_from(&home::accounts().unwrap_or_default());
+    if let Ok(mut guard) = cache.lock() { *guard = Some((key, fresh.clone())); }
+    fresh
+}
 pub fn signed_in(p: &str, dir: &str) -> Option<bool> { kept(p, dir).and_then(|r| r.signed_in) }
 pub fn called(s: &SignIn) -> String { if s.account.is_empty() { format!("{}'s own sign-in", s.provider) } else { s.account.clone() } }
 fn counts_for(w: &Window, model_low: &str) -> bool { w.of.is_empty() || (!model_low.is_empty() && model_low.contains(&w.of.to_lowercase())) }
@@ -163,15 +206,27 @@ fn read_agy_usage(printed: &str) -> Result<Vec<Window>> {
 fn ask(provider: &str, account: &str) -> Answer {
     match provider {
         "claude" => {
-            let who = Talk::start(provider, &["auth", "status"], account).and_then(Talk::all).and_then(|p| read_claude_who(&p));
+            let (who, (windows, models)) = thread::scope(|scope| {
+                let who_h = scope.spawn(|| {
+                    Talk::start(provider, &["auth", "status"], account)
+                        .and_then(Talk::all)
+                        .and_then(|p| read_claude_who(&p))
+                });
+                let ctl_h = scope.spawn(|| {
+                    let (mut models, refused) = (None, "it refused to say how much is used. Its version may not answer that");
+                    let windows = (|| {
+                        let mut talk = Talk::claude_control(account, CLAUDE_WAIT)?;
+                        let parsed = models::read_claude(&talk.control("initialize", "initialize", refused)?["models"]);
+                        if !parsed.is_empty() { models = Some(parsed); }
+                        read_claude_usage(&talk.control("usage", "get_usage", refused)?)
+                    })();
+                    (windows, models)
+                });
+                let who = who_h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("auth status worker panicked")));
+                let ctl = ctl_h.join().unwrap_or_else(|_| (Err(anyhow::anyhow!("usage worker panicked")), None));
+                (who, ctl)
+            });
             if matches!(&who, Ok(w) if w.signed_in == Some(false)) { return Answer { who, windows: Err(signed_out()), models: None }; }
-            let (mut models, refused) = (None, "it refused to say how much is used. Its version may not answer that");
-            let windows = (|| {
-                let mut talk = Talk::claude_control(account, CLAUDE_WAIT)?;
-                let parsed = models::read_claude(&talk.control("initialize", "initialize", refused)?["models"]);
-                if !parsed.is_empty() { models = Some(parsed); }
-                read_claude_usage(&talk.control("usage", "get_usage", refused)?)
-            })();
             Answer { who, windows, models }
         }
         "codex" => {
@@ -226,7 +281,11 @@ fn sign_ins_from(accounts: &[home::Account]) -> Vec<SignIn> {
 }
 
 pub fn called_at(provider: &str, dir: &str) -> String {
-    match sign_ins().iter().find(|s| s.provider == provider && s.dir == dir) {
+    called_at_in(&sign_ins(), provider, dir)
+}
+
+pub fn called_at_in(list: &[SignIn], provider: &str, dir: &str) -> String {
+    match list.iter().find(|s| s.provider == provider && s.dir == dir) {
         Some(s) => called(s), None if dir.is_empty() => format!("{provider}'s own sign-in"), None => dir.to_owned(),
     }
 }
@@ -301,21 +360,33 @@ pub fn sync(only: Option<&str>, account: Option<&str>, fresh: u64) -> Result<Vec
         ensure!(!wanted.is_empty(), "No {provider} sign-in goes by {name}");
     }
     let asked_at = time::now_u64();
-    let done: Vec<_> = thread::scope(|scope| {
-        let running: Vec<_> = wanted.into_iter().map(|s| {
-            let (p, d, a) = (s.provider.clone(), s.dir.clone(), s.account.clone());
-            let h = scope.spawn(move || match kept(&s.provider, &s.dir).filter(|r| fresh > 0 && asked_at.saturating_sub(r.asked) < fresh) {
-                Some(r) => (s, r, false, None), None => { let (r, m) = read(&s); (s, r, true, m) }
+    let total = wanted.len();
+    let workers = total.min(MAX_SYNC_WORKERS);
+    let queue = Mutex::new(wanted.into_iter().enumerate().collect::<VecDeque<_>>());
+    let results: Mutex<Vec<Option<(SignIn, Reading, bool, Option<Vec<models::Model>>)>>> =
+        Mutex::new((0..total).map(|_| None).collect());
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+                let Some((idx, s)) = next else { break };
+                let (p, d, a) = (s.provider.clone(), s.dir.clone(), s.account.clone());
+                let item = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    match kept(&s.provider, &s.dir).filter(|r| fresh > 0 && asked_at.saturating_sub(r.asked) < fresh) {
+                        Some(r) => (s, r, false, None),
+                        None => { let (r, m) = read(&s); (s, r, true, m) }
+                    }
+                })).unwrap_or_else(|_| {
+                    eprintln!("entomatica: usage sync worker panicked for {p} ({d})");
+                    let mut r = kept(&p, &d).unwrap_or_default();
+                    r.provider.clone_from(&p); r.dir.clone_from(&d); r.asked = asked_at; r.error = "sync worker panicked".into();
+                    (SignIn { provider: p, account: a, dir: d }, r, true, None)
+                });
+                if let Ok(mut out) = results.lock() { out[idx] = Some(item); }
             });
-            (p, d, a, h)
-        }).collect();
-        running.into_iter().map(|(provider, dir, account, h)| h.join().unwrap_or_else(|_| {
-            eprintln!("entomatica: usage sync worker panicked for {provider} ({dir})");
-            let mut r = kept(&provider, &dir).unwrap_or_default();
-            r.provider.clone_from(&provider); r.dir.clone_from(&dir); r.asked = asked_at; r.error = "sync worker panicked".into();
-            (SignIn { provider, account, dir }, r, true, None)
-        })).collect()
+        }
     });
+    let done: Vec<_> = results.into_inner().unwrap_or_default().into_iter().flatten().collect();
     let (mut discovered, mut out) = (Vec::new(), Vec::with_capacity(done.len()));
     for (s, reading, asked, models) in done {
         if asked { keep(&reading)?; }

@@ -35,18 +35,20 @@ function makeHarness({ awake = true, respond = () => '', confirmResult = VAULT_C
 }
 
 test('obsidianScan: builds argv and parses VaultScan JSON', async () => {
-  const scan = { root: 'C:\\vault', notes: [{ rel_path: 'a.md', size_bytes: 12 }], truncated: false, dirs_visited: 1, skipped_symlinks: 0, skipped_oversized: 0 };
+  const vault = process.platform === 'win32' ? 'C:\\vault' : '/tmp/vault';
+  const scan = { root: vault, notes: [{ rel_path: 'a.md', size_bytes: 12 }], truncated: false, dirs_visited: 1, skipped_symlinks: 0, skipped_oversized: 0 };
   const h = makeHarness({ respond: () => JSON.stringify(scan) });
-  const out = await h.api.obsidianScan({ folder: 'C:\\vault' });
+  const out = await h.api.obsidianScan({ folder: vault });
   assert.deepEqual(out, scan);
-  assert.deepEqual(h.calls[0].args, ['context', 'obsidian', 'scan', '--folder', 'C:\\vault', '--json']);
+  assert.deepEqual(h.calls[0].args, ['context', 'obsidian', 'scan', '--folder', vault, '--json']);
 });
 
 test('obsidianContext: link, create, unlink argv mappings and validation', async () => {
+  const vault = process.platform === 'win32' ? 'C:\\vault' : '/tmp/vault';
   const h = makeHarness({ respond: () => 'Linked Obsidian note to task #7.\n' });
-  const linked = await h.api.obsidianContext({ action: 'link', id: 7, folder: 'C:\\vault', note: 'notes/a.md', writeBack: true });
+  const linked = await h.api.obsidianContext({ action: 'link', id: 7, folder: vault, note: 'notes/a.md', writeBack: true });
   assert.deepEqual(linked, { ok: true, action: 'link', id: 7, message: 'Linked Obsidian note to task #7.' });
-  assert.deepEqual(h.calls[0].args, ['context', 'obsidian', 'link', '7', '--folder', 'C:\\vault', '--note', 'notes/a.md', '--write-back']);
+  assert.deepEqual(h.calls[0].args, ['context', 'obsidian', 'link', '7', '--folder', vault, '--note', 'notes/a.md', '--write-back']);
 
   await h.api.obsidianContext({ action: 'create', id: '8', folder: '/tmp/vault', title: 'Sprint plan', prompt: 'Line 1\nLine 2' });
   assert.deepEqual(h.calls[1].args, ['context', 'obsidian', 'create', '8', '--folder', '/tmp/vault', '--title', 'Sprint plan', '--prompt', 'Line 1\nLine 2']);
@@ -120,7 +122,7 @@ test('issuesList: valid options, defaults, and invalid input rejection', async (
 
   await assert.rejects(() => h.api.issuesList({ state: 'merged' }), /must be one of/);
   await assert.rejects(() => h.api.issuesList({ limit: 0 }), /between 1 and 1000/);
-  await assert.rejects(() => h.api.issuesList({ search: 'foo; rm -rf' }), /shell metacharacters/);
+  await assert.rejects(() => h.api.issuesList({ search: 'foo\nbar' }), /control characters/);
   await assert.rejects(() => h.api.issuesList('bad'), /arguments object/);
 });
 
@@ -130,7 +132,7 @@ test('strict input validation rejects non-object args, relative paths, control c
   await assert.rejects(() => h.api.obsidianScan([]), /arguments object/);
   await assert.rejects(() => h.api.obsidianScan({ folder: 'relative/path' }), /absolute path/);
   await assert.rejects(() => h.api.obsidianScan({ folder: '/vault\n--bad' }), /control characters/);
-  await assert.rejects(() => h.api.obsidianScan({ folder: '/vault$(whoami)' }), /shell metacharacters/);
+  await assert.rejects(() => h.api.obsidianScan({ folder: '\\\\server\\share\\vault' }), /UNC|network/i);
   await assert.rejects(() => h.api.obsidianScan({ folder: '--help' }), /must not start with/);
   await assert.rejects(() => h.api.obsidianScan({ folder: '/vault/../other' }), /traversal/);
   await assert.rejects(() => h.api.vaultUpload({ id: -1 }), /positive integer/);

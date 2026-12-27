@@ -75,7 +75,7 @@ This page is the short version. **[entomati.ca/wiki](https://entomati.ca/wiki/)*
 - **You set the permissions.** Each task shows its agent's own permission modes. New tasks start on the most permissive one, then on whatever you last used for that agent. You can set a fixed default for each agent in Settings.
 - **Work stays separate.** Give a task its own git worktree, and its changes stay on their own branch until you bring them in.
 - **Boards from elsewhere start nothing** until you trust them.
-- **No passwords, tokens or keys are stored.** Each agent keeps its own sign-in.
+- **No provider passwords, API keys or sign-in tokens are stored.** Each agent keeps its own sign-in; Entomatica keeps only random local IPC and panel adoption keys in `.entomatica/` and `~/.entomatica/`.
 
 ## No telemetry
 

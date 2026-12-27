@@ -9,6 +9,7 @@
 //! next prompt or unchanged file state, and matches conversations by first prompt.
 use crate::util::time::parse_iso8601_secs;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read as _, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -37,20 +38,36 @@ pub fn transcript(root: &Path, conversation: &str) -> Option<PathBuf> {
 }
 
 pub fn read(root: &Path, conversation: &str, position: u64, before: Option<Seen>) -> Option<Read> {
+    read_settled(root, conversation, position, before, true, false)
+}
+
+pub fn read_settled(
+    root: &Path, conversation: &str, position: u64, before: Option<Seen>, quiet_ready: bool, force_settle: bool,
+) -> Option<Read> {
     let mut file = File::open(transcript(root, conversation)?).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() { return None; }
     let seen = Seen { length: meta.len(), modified: meta.modified().ok() };
-    if seen.length < position { return Some(Read { events: Vec::new(), position: seen.length, seen }); }
+    let position = if seen.length < position { 0 } else { position };
     file.seek(SeekFrom::Start(position)).ok()?;
     let mut bytes = Vec::new();
     file.take((seen.length - position).min(CHUNK)).read_to_end(&mut bytes).ok()?;
-    let (events, mut used) = steps(&bytes, position + bytes.len() as u64 == seen.length && before == Some(seen));
+    let at_eof = position + bytes.len() as u64 == seen.length;
+    let settled = at_eof && (force_settle || (quiet_ready && before == Some(seen)));
+    let (events, mut used) = steps(&bytes, settled);
     if used == 0 && bytes.len() as u64 == CHUNK && !bytes.contains(&b'\n') { used = bytes.len(); }
     Some(Read { events, position: position + used as u64, seen })
 }
 
 pub fn begun(root: &Path, prompt: &str, from: i64, to: i64) -> Vec<String> {
+    let mut skip = HashMap::new();
+    begun_cached(root, prompt, from, to, &mut skip)
+}
+
+pub fn begun_cached(
+    root: &Path, prompt: &str, from: i64, to: i64, skip: &mut HashMap<String, (Option<SystemTime>, u64)>,
+) -> Vec<String> {
+    const MAX_SKIP_CACHE: usize = 4096;
     let Ok(entries) = fs::read_dir(root.join("brain")) else { return Vec::new() };
     let wanted = flat(prompt);
     let mut found = Vec::new();
@@ -58,14 +75,30 @@ pub fn begun(root: &Path, prompt: &str, from: i64, to: i64) -> Vec<String> {
         let Some(id) = entry.file_name().to_str().map(str::to_owned) else { continue };
         let Some(path) = transcript(root, &id) else { continue };
         let Ok(meta) = fs::metadata(&path) else { continue };
-        if !meta.is_file() || meta.modified().ok().and_then(seconds).is_some_and(|at| at < from) { continue; }
+        if !meta.is_file() { continue; }
+        let stamp = (meta.modified().ok(), meta.len());
+        if skip.get(&id) == Some(&stamp) { continue; }
+        if stamp.0.and_then(seconds).is_some_and(|at| at < from) {
+            if skip.len() < MAX_SKIP_CACHE { skip.insert(id, stamp); }
+            continue;
+        }
         let Some(step) = first_line(&path).and_then(|l| serde_json::from_slice::<Value>(&l).ok()) else { continue };
-        if step.get("type").and_then(Value::as_str) != Some("USER_INPUT") { continue; }
+        if step.get("type").and_then(Value::as_str) != Some("USER_INPUT") {
+            if skip.len() < MAX_SKIP_CACHE { skip.insert(id, stamp); }
+            continue;
+        }
         let raw = text(step.get("content"));
-        if flat(&unwrap_user_request(&raw)) != wanted && flat(&raw) != wanted { continue; }
+        if flat(&unwrap_user_request(&raw)) != wanted && flat(&raw) != wanted {
+            if skip.len() < MAX_SKIP_CACHE { skip.insert(id, stamp); }
+            continue;
+        }
         let at = step.get("created_at").and_then(Value::as_str).and_then(parse_iso8601_secs)
             .or_else(|| meta.created().ok().and_then(seconds));
-        if at.is_some_and(|at| (from..=to).contains(&at)) { found.push(id); }
+        if at.is_some_and(|at| (from..=to).contains(&at)) {
+            found.push(id);
+        } else if skip.len() < MAX_SKIP_CACHE {
+            skip.insert(id, stamp);
+        }
     }
     found.sort();
     found

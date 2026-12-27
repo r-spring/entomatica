@@ -22,11 +22,15 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const WHOLE_LIVE: u64 = 8 << 20; const WHOLE: u64 = 1 << 20;
 const HEAD: u64 = 256 << 10; const TAIL: u64 = 256 << 10; const MOST_TAIL: u64 = 32 << 20;
+const AGY_SPAWN_SCAN_CAP: u64 = 16 << 20;
+const ROLLOUT_LIST_TTL: Duration = Duration::from_secs(5);
+const ROLLOUT_HEADS_CAP: usize = 8192;
 const MOST_LINE: usize = 64 << 20; const READ_BUF_SIZE: usize = 64 << 10;
 const QUIET: u64 = 15 * 60; const MOST_AGENTS: usize = 4000; const MOST_DEPTH: usize = 6;
 const CLIP: usize = 4000; const PAGE: usize = 80; const MOST_OPEN: usize = 8;
@@ -374,16 +378,39 @@ impl Record {
         }
     }
 
-    fn advance(&mut self, whole: u64) {
+    fn take_agy_spawns(&mut self, bytes: &[u8]) {
+        if !crate::relay::contains(bytes, "invoke_subagent") && !crate::relay::contains(bytes, "Created the following subagent") {
+            return;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(bytes) else { return };
+        let line = agy_line(&v);
+        self.asked.extend(line.asked);
+        if let Some(id) = line.made {
+            let (role, title) = self.asked.pop_front().unwrap_or_default();
+            if !self.made.iter().any(|(known, ..)| *known == id) { self.made.push((id, role, title)); }
+        }
+    }
+
+    fn advance(&mut self, whole: u64, scan_agy_spawns: bool) {
         if self.offset > 0 && fs::metadata(&self.path).is_ok_and(|m| m.len() == self.offset) { return; }
         let Ok(mut file) = File::open(&self.path) else { return };
         let Ok(meta) = file.metadata() else { return };
         let len = meta.len();
         if len < self.offset { *self = Self::new(self.kind, &self.path); }
         if len == self.offset { return; }
-        if self.offset == 0 && len > whole && self.kind != ProviderKind::Antigravity {
-            let _ = lines(&mut file, 0, HEAD, |_, b| { self.take(b); self.prompt.is_empty() || (self.kind == ProviderKind::Codex && self.model.is_none()) });
+        if self.offset == 0 && len > whole {
+            let head_end = lines(&mut file, 0, HEAD, |_, b| {
+                self.take(b);
+                self.kind == ProviderKind::Antigravity
+                    || self.prompt.is_empty()
+                    || (self.kind == ProviderKind::Codex && self.model.is_none())
+            }).unwrap_or(0);
             (self.skip, self.steps) = (0, None);
+            let tail_target = len.saturating_sub(TAIL);
+            if self.kind == ProviderKind::Antigravity && scan_agy_spawns && tail_target > head_end {
+                let scan_to = tail_target.min(head_end.saturating_add(AGY_SPAWN_SCAN_CAP));
+                let _ = lines(&mut file, head_end, scan_to, |_, b| { self.take_agy_spawns(b); true });
+            }
             let (mut size, mut reached_start) = (TAIL, false);
             while size <= MOST_TAIL * 2 {
                 let from = len.saturating_sub(size);
@@ -500,36 +527,57 @@ fn workflow(root: &Path, run: &str, small: &mut Small) -> Found {
 #[derive(Clone, Debug)]
 struct Head { id: String, parent: String, role: String, title: String, path: PathBuf }
 #[derive(Default)]
-struct Rollouts { heads: HashMap<String, Option<Head>>, by_parent: HashMap<String, Vec<Head>>, listed: HashMap<PathBuf, (Instant, Vec<PathBuf>)> }
+struct Rollouts { heads: HashMap<PathBuf, Option<Head>>, by_parent: HashMap<String, Vec<Head>>, listed: HashMap<PathBuf, (Instant, Option<SystemTime>, Vec<PathBuf>)> }
+
+fn with_rollouts_cache<T>(f: impl FnOnce(&mut Rollouts) -> T) -> T {
+    static CACHE: OnceLock<Mutex<Rollouts>> = OnceLock::new();
+    let mut guard = CACHE.get_or_init(|| Mutex::new(Rollouts::default())).lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut guard)
+}
 
 fn rollout_id(path: &Path) -> Option<String> {
     let stem = name_of(path).strip_prefix("rollout-")?.strip_suffix(".jsonl")?;
-    let id = stem.get(stem.len().checked_sub(36)?..)?;
-    (id.bytes().filter(|b| *b == b'-').count() == 4).then(|| id.to_owned())
+    if let Some(id) = stem.len().checked_sub(36).and_then(|i| stem.get(i..)) {
+        if id.bytes().filter(|b| *b == b'-').count() == 4 { return Some(id.to_owned()); }
+    }
+    let b = stem.as_bytes();
+    if b.len() > 20 && b[4] == b'-' && b[7] == b'-' && b[10] == b'T' && b[19] == b'-' {
+        let rest = &stem[20..];
+        if !rest.is_empty() { return Some(rest.to_owned()); }
+    }
+    None
 }
 fn rollout_day(path: &Path) -> Option<&str> { name_of(path).strip_prefix("rollout-")?.get(..10) }
 fn rollout_home(path: &Path) -> Option<PathBuf> { path.ancestors().find(|a| matches!(name_of(a), "sessions" | "archived_sessions"))?.parent().map(Path::to_owned) }
 
 impl Rollouts {
     fn index_dir(&mut self, dir: PathBuf, day_range: Option<(&str, &str)>) {
-        if !self.listed.get(&dir).is_some_and(|(at, _)| at.elapsed() < Duration::from_millis(900)) {
-            self.listed.insert(dir.clone(), (Instant::now(), folder(&dir).into_iter().filter(|p| rollout_id(p).is_some()).collect()));
+        let mtime = fs::metadata(&dir).ok().and_then(|m| m.modified().ok());
+        let fresh = self.listed.get(&dir).is_some_and(|(at, cached_mtime, _)| {
+            at.elapsed() < ROLLOUT_LIST_TTL && (*cached_mtime == mtime || mtime.is_none())
+        });
+        if !fresh {
+            if self.listed.len() >= 1024 { self.listed.clear(); }
+            self.listed.insert(dir.clone(), (Instant::now(), mtime, folder(&dir).into_iter().filter(|p| rollout_id(p).is_some()).collect()));
         }
-        let need: Vec<PathBuf> = self.listed.get(&dir).map_or_else(Vec::new, |(_, files)| {
-            files.iter().filter(|p| day_range.is_none_or(|(f, t)| rollout_day(p).is_some_and(|d| d >= f && d <= t))
-                && match self.heads.get(name_of(p)) { None => true, Some(Some(h)) => h.path != **p, Some(None) => false }).cloned().collect()
+        let need: Vec<PathBuf> = self.listed.get(&dir).map_or_else(Vec::new, |(_, _, files)| {
+            files.iter().filter(|p| {
+                day_range.is_none_or(|(f, t)| rollout_day(p).is_some_and(|d| d >= f && d <= t))
+                    && !self.heads.contains_key(p.as_path())
+            }).cloned().collect()
         });
         for path in need { self.index_path(&path); }
     }
     fn index_path(&mut self, path: &Path) {
-        let name = name_of(path).to_owned();
-        if let Some(Some(known)) = self.heads.get_mut(&name) {
-            known.path = path.to_owned();
-            if let Some(h) = self.by_parent.get_mut(&known.parent).and_then(|v| v.iter_mut().find(|h| h.id == known.id)) { h.path = path.to_owned(); }
-            return;
-        }
-        let (mut line, Ok(mut file)) = (Value::Null, File::open(path)) else { return };
-        if lines(&mut file, 0, 4 << 20, |_, b| { line = serde_json::from_slice(b).unwrap_or(Value::Bool(false)); false }).is_err() || line.is_null() { return; }
+        if self.heads.contains_key(path) { return; }
+        let (mut saw_line, mut line, Ok(mut file)) = (false, Value::Null, File::open(path)) else { return };
+        if lines(&mut file, 0, 4 << 20, |_, b| {
+            saw_line = true;
+            if crate::relay::contains(b, "parent_thread_id") {
+                line = serde_json::from_slice(b).unwrap_or(Value::Bool(false));
+            }
+            false
+        }).is_err() || !saw_line { return; }
         let (p, spawn) = (&line["payload"], &line["payload"]["source"]["subagent"]["thread_spawn"]);
         let head = [word(p, "parent_thread_id"), word(spawn, "parent_thread_id")].into_iter().find(|t| !t.is_empty()).map(|parent| {
             let either = |k: &str| [word(p, k), word(spawn, k)].into_iter().find(|t| !t.is_empty()).unwrap_or_default().to_owned();
@@ -538,11 +586,12 @@ impl Rollouts {
             let other = p["source"]["subagent"].as_str().or_else(|| p["source"]["subagent"]["other"].as_str());
             Head { id: word(p, "id").to_owned(), parent: parent.to_owned(), role: if role.is_empty() { other.unwrap_or("agent").to_owned() } else { role }, title, path: path.to_owned() }
         });
+        if self.heads.len() >= ROLLOUT_HEADS_CAP { self.heads.clear(); self.by_parent.clear(); }
         if let Some(h) = &head {
             let kids = self.by_parent.entry(h.parent.clone()).or_default();
             if let Some(slot) = kids.iter_mut().find(|k| k.id == h.id) { *slot = h.clone(); } else { kids.push(h.clone()); }
         }
-        self.heads.insert(name, head);
+        self.heads.insert(path.to_owned(), head);
     }
     fn found(&mut self, record: &Path, live: bool) -> Vec<Found> {
         let (Some(root), Some(home), Some(from)) = (rollout_id(record), rollout_home(record), rollout_day(record)) else { return Vec::new() };
@@ -571,6 +620,7 @@ impl Rollouts {
 fn grok_found(record: &Path, small: &mut Small) -> Vec<Found> {
     let Some(session) = (if record.is_dir() { Some(record) } else { record.parent() }) else { return Vec::new() };
     let Some(sessions) = session.parent().and_then(Path::parent) else { return Vec::new() };
+    let mut session_buckets: Option<Vec<PathBuf>> = None;
     let (mut out, mut seen, mut open) = (Vec::new(), HashSet::new(), VecDeque::from([(session.to_owned(), None::<String>)]));
     while let Some((dir, parent)) = open.pop_front() {
         for own in folder(&dir.join("subagents")) {
@@ -584,7 +634,9 @@ fn grok_found(record: &Path, small: &mut Small) -> Vec<Found> {
                 steps: meta["tool_calls"].as_u64().and_then(|n| u32::try_from(n).ok()), ..Found::default()
             };
             let beside = dir.parent().map(|d| d.join(&id)).filter(|d| d.is_dir());
-            if let Some(child) = beside.or_else(|| folder(sessions).into_iter().map(|d| d.join(&id)).find(|d| d.is_dir())) {
+            if let Some(child) = beside.or_else(|| {
+                session_buckets.get_or_insert_with(|| folder(sessions)).iter().map(|d| d.join(&id)).find(|d| d.is_dir())
+            }) {
                 found.path = Some(child.join("chat_history.jsonl"));
                 open.push_back((child, Some(id)));
             }
@@ -602,14 +654,16 @@ impl Tree {
     fn new(source: Source) -> Self { Self { source, records: HashMap::new(), small: Small::default(), sent: BTreeMap::new(), read: false } }
     fn agy_found(&mut self, whole: u64) -> Vec<Found> {
         let Some(brain) = self.source.path.ancestors().nth(4).map(Path::to_owned) else { return Vec::new() };
-        let (mut out, mut seen, mut open) = (Vec::new(), HashSet::new(), VecDeque::from([(String::new(), self.source.path.clone())]));
-        while let Some((id, path)) = open.pop_front() {
+        let (mut out, mut seen, mut open) = (Vec::new(), HashSet::new(), VecDeque::from([(String::new(), self.source.path.clone(), 0usize)]));
+        while let Some((id, path, depth)) = open.pop_front() {
+            let can_spawn = depth < MOST_DEPTH;
             let rec = self.records.entry(id.clone()).or_insert_with(|| Record::new(ProviderKind::Antigravity, &path));
-            rec.advance(whole);
+            rec.advance(whole, can_spawn);
+            if !can_spawn { continue; }
             for (child, role, title) in &rec.made {
                 let Some(path) = brain.parent().and_then(|r| agy::transcript(r, child)) else { continue };
                 if out.len() >= MOST_AGENTS || !seen.insert(child.clone()) { continue; }
-                open.push_back((child.clone(), path.clone()));
+                open.push_back((child.clone(), path.clone(), depth + 1));
                 out.push(Found { id: child.clone(), parent: some(&id), role: role.clone(), title: title.clone(), path: Some(path), ..Found::default() });
             }
         }
@@ -631,7 +685,7 @@ impl Tree {
             if let Some(path) = &f.path {
                 let rec = self.records.entry(f.id.clone()).or_insert_with(|| Record::new(kind, path));
                 rec.path.clone_from(path);
-                rec.advance(whole);
+                rec.advance(whole, false);
                 state = state.or_else(|| f.state.filter(|_| rec.state == State::Running)).or(Some(rec.state));
             }
             states.insert(f.id.clone(), state.unwrap_or_default());
@@ -691,10 +745,34 @@ fn record(db: &Board, id: u32) -> Option<(ProviderKind, PathBuf)> {
         ProviderKind::Grok => folder(&sign_in_dir(&account, "grok", ".grok", "GROK_HOME")?.join("sessions")).into_iter().map(|c| c.join(&conv)).find(|d| d.is_dir()).map(|d| d.join("chat_history.jsonl")),
         ProviderKind::Codex => {
             let home = sign_in_dir(&account, "codex", ".codex", "CODEX_HOME")?;
-            let made = u64::from_str_radix(conv.replace('-', "").get(..12)?, 16).ok()? / 1000;
             let own = |p: &PathBuf| rollout_id(p).as_deref() == Some(conv.as_str());
-            let days = [made.checked_sub(86_400)?, made, made + 86_400].map(|at| home.join("sessions").join(history::day(at).replace('-', "/")));
-            days.iter().flat_map(|day| folder(day)).find(own).or_else(|| folder(&home.join("archived_sessions")).into_iter().find(own))
+            let hex = conv.replace('-', "");
+            let uuid_v7_secs = (hex.len() == 32 && hex.as_bytes().get(12) == Some(&b'7') && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| u64::from_str_radix(&hex[..12], 16).ok().map(|ms| ms / 1000))
+                .flatten()
+                .filter(|&s| s >= 86_400 && s <= now_u64().saturating_add(86_400 * 365));
+            let mut day_dirs: Vec<PathBuf> = Vec::new();
+            let mut push_around = |ts: u64| {
+                for at in [ts.saturating_sub(86_400), ts, ts.saturating_add(86_400)] {
+                    if at == 0 { continue; }
+                    let dir = home.join("sessions").join(history::day(at).replace('-', "/"));
+                    if !day_dirs.contains(&dir) && day_dirs.len() < 14 { day_dirs.push(dir); }
+                }
+            };
+            if let Some(made) = uuid_v7_secs {
+                push_around(made);
+            } else {
+                let stamps: Option<(i64, i64)> = db.conn().query_row(
+                    "SELECT created, updated FROM tasks WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)),
+                ).ok();
+                if let Some((created, updated)) = stamps {
+                    if let Ok(u) = u64::try_from(updated) { push_around(u); }
+                    if let Ok(c) = u64::try_from(created) { push_around(c); }
+                }
+                push_around(now_u64());
+            }
+            day_dirs.iter().flat_map(|day| folder(day)).find(own)
+                .or_else(|| folder(&home.join("archived_sessions")).into_iter().find(own))
         }
     }?;
     Some((kind, path))
@@ -856,7 +934,8 @@ fn list_views(db: &Board, id: u32, live: bool, rollouts: &mut Rollouts) -> Vec<A
     out
 }
 pub fn list(db: &Board, id: u32, live: bool) -> Vec<Value> {
-    list_views(db, id, live, &mut Rollouts::default()).into_iter().filter_map(|a| serde_json::to_value(a).ok()).collect()
+    with_rollouts_cache(|rollouts| list_views(db, id, live, rollouts))
+        .into_iter().filter_map(|a| serde_json::to_value(a).ok()).collect()
 }
 
 #[derive(Serialize)]
@@ -910,7 +989,7 @@ fn plain(text: &str) -> String { text.chars().filter(|c| matches!(c, '\n' | '\t'
 pub fn log(db: &Board, id: u32, live: bool, agent: &str) -> Result<Vec<Entry>> {
     let (kind, path) = record(db, id).with_context(|| format!("#{id} has no session record to read"))?;
     let mut tree = Tree::new(Source { task: id, kind, path, live });
-    let all = tree.look(&mut Rollouts::default());
+    let all = with_rollouts_cache(|rollouts| tree.look(rollouts));
     let mut hits = all.keys().filter(|k| k.starts_with(agent));
     let found = match (hits.next(), hits.next()) {
         (Some(one), None) => one.clone(),

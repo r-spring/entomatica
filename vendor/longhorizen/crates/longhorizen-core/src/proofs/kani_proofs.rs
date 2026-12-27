@@ -4,7 +4,7 @@
 
 use crate::analytics::{RecommendQuery, laplace_meets_floor, recommend};
 use crate::checks::{check_hours, check_remaining};
-use crate::classify::classify_prompt;
+use crate::classify::{HORIZON_PREFIX, HORIZON_SUFFIX, classify_prompt};
 use crate::governance::{GovernanceAttempt, PilotBudget, pilot_budget_reserve, review_hold};
 use crate::grouping::linked_units;
 use crate::ledger::Attempt;
@@ -18,19 +18,26 @@ use crate::types::{
 
 #[kani::proof]
 fn proof_normalize_setting_idempotent() {
-    let model: &str = if kani::any() {
-        "gemini-helium-xhigh"
-    } else if kani::any() {
-        "gemini neon"
-    } else {
-        "gpt-6.3-astra"
+    let model_idx: u8 = kani::any();
+    kani::assume(model_idx < 8);
+    let model: &str = match model_idx {
+        0 => "gemini-helium-xhigh",
+        1 => "gemini neon",
+        2 => "gemini-4-neon-xhigh",
+        3 => "GPT-6.3-ASTRA-HIGH",
+        4 => "claude-opus-5-6",
+        5 => "unknown",
+        6 => "",
+        _ => "   ",
     };
-    let effort: &str = if kani::any() {
-        "unknown"
-    } else if kani::any() {
-        "low"
-    } else {
-        "xhigh"
+    let effort_idx: u8 = kani::any();
+    kani::assume(effort_idx < 5);
+    let effort: &str = match effort_idx {
+        0 => "unknown",
+        1 => "low",
+        2 => "HIGH",
+        3 => "xhigh",
+        _ => "",
     };
     let (m1, e1) = normalize_setting(model, effort);
     let (m2, e2) = normalize_setting(&m1, &e1);
@@ -39,20 +46,33 @@ fn proof_normalize_setting_idempotent() {
 
 #[kani::proof]
 fn proof_classify_bounds_and_determinism() {
-    let prompt: &str = if kani::any() {
-        "Validate a single schema record"
-    } else if kani::any() {
-        "Bring up our approach materials for the project"
-    } else {
-        "Boil the ocean full 1.0 hardening using subagents"
+    let idx: u8 = kani::any();
+    kani::assume(idx < 7);
+    let base: &str = match idx {
+        0 => "Validate a single schema record",
+        1 => "Bring up our approach materials for the municipal review",
+        2 => "Boil the ocean full 1.0 hardening using subagents",
+        3 => "check my emails, all of them for action items",
+        4 => "Of 54 records, 4 are missing. How many are present?",
+        5 => "1. Audit repo\n2. Migrate files\n3. Run test suite",
+        _ => "",
     };
-    let r1 = classify_prompt(prompt);
-    let r2 = classify_prompt(prompt);
+    let wrap: bool = kani::any();
+    let prompt = if wrap {
+        format!("{base}{HORIZON_PREFIX}Provisional plan{HORIZON_SUFFIX}")
+    } else {
+        base.to_string()
+    };
+    let r1 = classify_prompt(&prompt);
+    let r2 = classify_prompt(&prompt);
     assert!(r1 == r2);
     assert!((1..=5).contains(&r1.bucket.complexity.get()));
     assert!((1..=5).contains(&r1.bucket.difficulty.get()));
     assert!(r1.bucket.role != Role::Unknown);
     assert!(r1.bucket.sources != Sources::Unknown);
+    if wrap && !base.is_empty() {
+        assert!(r1.input_digest == classify_prompt(base).input_digest);
+    }
 }
 
 #[kani::proof]
@@ -66,30 +86,13 @@ fn proof_token_usage_fresh_le_total() {
         assert!(u.fresh.map_or(0, Tokens::get) <= u.total.get());
     }
     let parsed = parse_codex_jsonl("");
-    assert!(parsed.usage.is_none());
+    assert!(parsed.usage.is_none() && parsed.model.is_none());
 }
 
-#[kani::proof]
-fn proof_recommend_quality_and_sample_floors() {
-    let passed: u64 = kani::any();
-    let starts: u64 = kani::any();
-    kani::assume(passed <= starts && starts <= 100);
-    let meets = laplace_meets_floor(passed, starts);
-    if meets {
-        assert!((passed + 1) * 100 >= 70 * (starts + 2));
-    } else {
-        assert!((passed + 1) * 100 < 70 * (starts + 2));
-    }
-    let q = RecommendQuery {
-        risk: Some("high"),
-        ..Default::default()
-    };
-    let sample = vec![vec![Attempt {
-        attempt: EventSeq::new(1).ok().unwrap_or(match EventSeq::new(1) {
-            Ok(v) => v,
-            Err(_) => return,
-        }),
-        task: "t1".to_string(),
+fn make_attempt(seq: i64, task: &str, objective: Option<&str>, input_digest: Option<&str>) -> Option<Attempt> {
+    Some(Attempt {
+        attempt: EventSeq::new(seq).ok()?,
+        task: task.to_string(),
         cohort: Cohort::Live,
         stage: Stage::Start,
         state: AttemptState::Reviewed,
@@ -103,8 +106,8 @@ fn proof_recommend_quality_and_sample_floors() {
         profile: "provider-defaults".to_string(),
         model: "gpt-6.3-astra".to_string(),
         effort: "medium".to_string(),
-        objective: None,
-        input_digest: None,
+        objective: objective.map(str::to_owned),
+        input_digest: input_digest.map(str::to_owned),
         source_group: None,
         tags: Vec::new(),
         worker: Some("w".to_string()),
@@ -121,24 +124,110 @@ fn proof_recommend_quality_and_sample_floors() {
         reviewed_epoch: Some(1_700_000_000),
         submission: None,
         review: None,
-    }]];
-    let rec = recommend(&sample, &[0], &q, 1_700_000_010);
-    assert!(rec.recommendation.is_none());
+    })
+}
+
+#[kani::proof]
+fn proof_recommend_quality_and_sample_floors() {
+    let passed: u64 = kani::any();
+    let starts: u64 = kani::any();
+    kani::assume(passed <= starts && starts <= 100);
+    let meets = laplace_meets_floor(passed, starts);
+    if meets {
+        assert!((u128::from(passed) + 1) * 100 >= 70 * (u128::from(starts) + 2));
+    } else {
+        assert!((u128::from(passed) + 1) * 100 < 70 * (u128::from(starts) + 2));
+    }
+    let Some(a1) = make_attempt(1, "t1", None, None) else { return; };
+    let Some(a2) = make_attempt(2, "t2", None, None) else { return; };
+    let Some(a3) = make_attempt(3, "t3", None, None) else { return; };
+    let Some(a4) = make_attempt(4, "t4", None, None) else { return; };
+    let Some(a5) = make_attempt(5, "t5", None, None) else { return; };
+    let sample = vec![vec![a1], vec![a2], vec![a3], vec![a4], vec![a5]];
+    let high_risk: bool = kani::any();
+    let q = RecommendQuery {
+        risk: high_risk.then_some("high"),
+        ..Default::default()
+    };
+    let rec = recommend(&sample, &[0, 1, 2, 3, 4], &q, 1_700_000_010);
+    if high_risk {
+        assert!(rec.recommendation.is_none());
+        assert!(rec.reason == "manual decision");
+    } else {
+        assert!(rec.recommendation.is_some());
+    }
 }
 
 #[kani::proof]
 fn proof_linked_units_partition() {
-    let groups: Vec<Vec<Attempt>> = Vec::new();
+    let obj_sel = || -> Option<&'static str> {
+        let v: u8 = kani::any();
+        kani::assume(v < 4);
+        match v {
+            0 => None,
+            1 => Some("o0"),
+            2 => Some("o1"),
+            _ => Some("o2"),
+        }
+    };
+    let dig_sel = || -> Option<&'static str> {
+        let v: u8 = kani::any();
+        kani::assume(v < 3);
+        match v {
+            0 => None,
+            1 => Some("d0"),
+            _ => Some("d1"),
+        }
+    };
+    let objs = [obj_sel(), obj_sel(), obj_sel(), obj_sel()];
+    let digs = [dig_sel(), dig_sel(), dig_sel(), dig_sel()];
+    let Some(a0) = make_attempt(1, "t0", objs[0], digs[0]) else { return; };
+    let Some(a1) = make_attempt(2, "t1", objs[1], digs[1]) else { return; };
+    let Some(a2) = make_attempt(3, "t2", objs[2], digs[2]) else { return; };
+    let Some(a3) = make_attempt(4, "t3", objs[3], digs[3]) else { return; };
+    let groups = vec![vec![a0], vec![a1], vec![a2], vec![a3]];
     let units = linked_units(&groups);
-    assert!(units.is_empty());
+    let mut seen = [0u8; 4];
+    let mut unit_of = [usize::MAX; 4];
+    for (uid, u) in units.iter().enumerate() {
+        assert!(!u.is_empty());
+        for &idx in u {
+            assert!(idx < 4);
+            seen[idx] = seen[idx].saturating_add(1);
+            unit_of[idx] = uid;
+        }
+    }
+    let mut i = 0usize;
+    while i < 4 {
+        assert!(seen[i] == 1);
+        let mut j = i + 1;
+        while j < 4 {
+            let same_obj = objs[i].is_some() && objs[i] == objs[j];
+            let same_dig = digs[i].is_some() && digs[i] == digs[j];
+            if same_obj || same_dig {
+                assert!(unit_of[i] == unit_of[j]);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
 }
 
 #[kani::proof]
 fn proof_outcome_privacy_and_validation() {
+    let bad_card_id: bool = kani::any();
+    let fresh_gt_total: bool = kani::any();
+    let is_strict_profile: bool = kani::any();
+    let is_unfinished: bool = kani::any();
+    let tokens: u64 = kani::any();
+    kani::assume(tokens < u64::MAX);
+    let fresh = if fresh_gt_total { tokens + 1 } else { tokens / 2 };
+    let card_id = if bad_card_id { "../escape" } else { "card01" };
+    let profile = if is_strict_profile { "strict:/private/path" } else { "provider-defaults" };
     let raw = RawOutcomeReceipt {
         version: 1,
         source: OutcomeSource::Entomatica,
-        card_id: "../escape".to_string(),
+        card_id: card_id.to_string(),
         objective: "obj1".to_string(),
         input_digest: "a".repeat(64),
         project_hash: "b".repeat(16),
@@ -163,21 +252,35 @@ fn proof_outcome_privacy_and_validation() {
         requested_model: Some("gpt-6.3-astra".to_string()),
         served_model: None,
         requested_effort: Some("medium".to_string()),
-        profile: "provider-defaults".to_string(),
-        resolution: Resolution::Finished,
+        profile: profile.to_string(),
+        resolution: if is_unfinished { Resolution::Cancelled } else { Resolution::Finished },
         independent_review_required: true,
         human_review: None,
         interrupted: false,
-        tokens_measured: Some(100),
-        fresh_tokens_measured: Some(200),
+        tokens_measured: Some(tokens),
+        fresh_tokens_measured: Some(fresh),
         quota_delta_bps: None,
         resolved_at: "2026-12-23T00:00:00Z".to_string(),
         active_ms: Some(1000),
         elapsed_ms: Some(1000),
     };
-    let res = prepare_card_outcome(&raw, "../escape");
-    assert!(res.is_err());
-    let _ = OutcomeDisposition::Unfinished;
+    let res = prepare_card_outcome(&raw, card_id);
+    if bad_card_id {
+        assert!(res.is_err());
+    } else if is_unfinished {
+        assert!(matches!(res, Ok(OutcomeDisposition::Unfinished)));
+    } else if fresh_gt_total {
+        assert!(res.is_err());
+    } else {
+        assert!(matches!(res, Ok(OutcomeDisposition::Ingest(_))));
+        if let Ok(OutcomeDisposition::Ingest(prep)) = res {
+            if is_strict_profile {
+                assert!(prep.profile.starts_with("strict-"));
+                assert!(!prep.profile.contains("/private"));
+            }
+            assert!(prep.usage.is_none_or(|u| u.fresh.map_or(0, Tokens::get) <= u.total.get()));
+        }
+    }
 }
 
 #[kani::proof]
@@ -194,7 +297,22 @@ fn proof_local_calculators_exact() {
     let offset: i32 = kani::any();
     let start: i32 = kani::any();
     let end: i32 = kani::any();
-    let _ = check_hours(minute, offset, start, end);
+    let valid = (0..1440).contains(&minute)
+        && (-1439..1440).contains(&offset)
+        && (0..1440).contains(&start)
+        && (0..=1440).contains(&end)
+        && start != end;
+    let res = check_hours(minute, offset, start, end);
+    if !valid {
+        assert!(res.is_err());
+    } else if let Ok(inside) = res {
+        let loc = (minute + offset).rem_euclid(1440);
+        let expected = if start < end { loc >= start && loc < end } else { loc >= start || loc < end };
+        assert!(inside == expected);
+        if start == 0 && end == 1440 {
+            assert!(inside);
+        }
+    }
 }
 
 #[kani::proof]

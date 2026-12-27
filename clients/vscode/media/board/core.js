@@ -15,7 +15,8 @@ let state = {
   daily: null, dailyError: "", scheduleHeld: {}, readsItself: false,
   delegationLogs: {}, finishLogs: {}, finishing: {}, pendingFinishes: {}, conflicts: null,
 };
-let snapshotReady = false;
+let snapshotReady = false, boardTasksRev = 0;
+const bumpBoardTasksRev = () => { boardTasksRev += 1; };
 
 let cmdVerStr = null, cmdVerCache = new Map();
 function commandAtLeast(least) {
@@ -59,7 +60,10 @@ function el(tag, props, ...kids) {
   const e = doc.createElement(tag);
   if (cls != null) rest.className = cls;
   if (text != null) rest.textContent = text;
-  Object.assign(e, rest);
+  for (const [k, v] of Object.entries(rest)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    e[k] = v;
+  }
   if (rest.ariaLabel != null && typeof e.setAttribute === "function") e.setAttribute("aria-label", String(rest.ariaLabel));
   if (data) for (const [k, v] of Object.entries(data)) if (v != null) {
     if (e.dataset) e.dataset[k] = v;
@@ -163,6 +167,7 @@ const FMT_STAMP = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "
 const FMT_CLOCK = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 const FMT_TIME = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" });
 const FMT_DATE = new Intl.DateTimeFormat(undefined);
+const FMT_KEY_CAP = 64;
 const fmtByRef = new WeakMap(), fmtByKey = new Map();
 function formatHostDate(at, _clock, method = "toLocaleString", options) {
   const ms = parseTs(at);
@@ -175,7 +180,11 @@ function formatHostDate(at, _clock, method = "toLocaleString", options) {
   if (!f) {
     const key = method + "|" + JSON.stringify(options);
     f = fmtByKey.get(key);
-    if (!f) { f = new Intl.DateTimeFormat(undefined, options); fmtByKey.set(key, f); }
+    if (!f) {
+      f = new Intl.DateTimeFormat(undefined, options);
+      if (fmtByKey.size >= FMT_KEY_CAP) fmtByKey.delete(fmtByKey.keys().next().value);
+      fmtByKey.set(key, f);
+    }
     if (typeof options === "object") fmtByRef.set(options, f);
   }
   return f.format(ms);
@@ -369,8 +378,10 @@ function adaptTask(raw) {
 function takeBoard(board) {
   const rawTasks = Array.isArray(board?.tasks) ? board.tasks.map(adaptTask) : [];
   const tasks = sameRefs(rawTasks, state.tasks) ? state.tasks : rawTasks;
+  if (tasks !== state.tasks) boardTasksRev += 1;
   const ids = new Set(tasks.map((t) => t.id));
   for (const id of [...adapted.keys()]) if (!ids.has(id)) { adapted.delete(id); timelines.delete(id); }
+  if (typeof pruneDeletedTasks === "function") pruneDeletedTasks(ids);
   const rawLive = tasks.filter((t) => t.state === "running" || t.state === "starting").map((t) => t.id);
   const live = sameRefs(rawLive, state.live) ? state.live : rawLive;
   state = {
@@ -387,7 +398,7 @@ function refreshTasks(touched) {
   const tasks = state.tasks.map((t) => {
     if (touched && !touched.has(t.id)) return t;
     const u = t._raw ? adaptTask(t._raw) : t;
-    if (u !== t) changed = true;
+    if (u !== t) { changed = true; if (typeof renderTasksById !== "undefined") renderTasksById.set(u.id, u); }
     return u;
   });
   if (changed) state = { ...state, tasks };
@@ -415,9 +426,11 @@ function saveBoardPref(key, value) {
 globalThis.EntomaticaCore = {
   get state() { return state; },
   get snapshotReady() { return snapshotReady; },
+  get boardTasksRev() { return boardTasksRev; },
+  bumpBoardTasksRev,
   SVG_NS, attrs, appendKids, replaceKids, el, svgEl, setText, setAttr, setCls, optList, fillSelect, choose, field,
   isHighContrast, cssEsc, openDialog, holdDialog, send, button, rpcGate, clampPopup,
-  parseTs, sameRefs, stateHash, taskSig, taskRawSig, formatHostDate, clock, stamp, pad2, commandTime,
+  parseTs, sameRefs, stateHash, rawHash, taskSig, taskRawSig, formatHostDate, clock, stamp, pad2, commandTime,
   commandAtLeast, finishing, handing, delivering, scheduling, delegating, detailOf, changesOf,
   withFeatureSettings, heldForWork,
   takeEvents, adaptTask, takeBoard, refreshTasks, rawOf, saveLook, boardPref, saveBoardPref,

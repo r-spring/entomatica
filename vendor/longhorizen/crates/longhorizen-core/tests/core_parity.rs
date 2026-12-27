@@ -73,13 +73,13 @@ fn normalize_family_aliases_and_settings() -> TestRes {
 #[test]
 fn classifier_regressions_and_zero_leakage() {
     let approach = classify_prompt(
-        "Okay, bring up our materials that we ended up deciding on as our approach for the District of North Vancouver.",
+        "Okay, bring up our materials that we ended up deciding on as our approach for the municipal review.",
     );
     assert_ne!(approach.bucket.family, Family::Texture);
     assert_eq!(approach.bucket.family, Family::Research);
 
     let emails = classify_prompt(
-        "check my emails, all of them for action items i need to take care of with regards to the sauna business",
+        "check my emails, all of them for action items i need to take care of with regards to the retail shop",
     );
     assert_eq!(emails.bucket.family, Family::Research);
     assert_eq!(emails.bucket.operation, Operation::Synthesize);

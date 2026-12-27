@@ -2,15 +2,20 @@
 // Dictate's setup (editor half): feeds media/board/speech-setup.js and runs its actions. Offered
 // once per profile where Dictate is unconfigured; downloads on click; saves only after check(). GPLv3.
 const path = require('path');
-const { reason } = require('./host-util');
+const { isUncPath, reason } = require('./host-util');
 const installer = require('./speech-install.js');
 const speech = require('./speech.js');
 const { hasWhisperHeader, hasParakeetHeader } = require('./speech-wizard.js');
 
 const ANSWERED = 'speechSetupAnswered';
 const text = (v) => (typeof v === 'string' && v.length <= 4000 ? v.trim() : '');
-const joined = (args) => args.map((a) => (a && !/[\s"']/.test(a) ? a : a.includes('"') ? `'${a}'` : `"${a}"`)).join(' ');
-const folderProblem = (f) => (!f ? 'Choose a folder.' : path.isAbsolute(f) ? '' : 'The folder must be a full path.');
+const joined = (args) => args.map((a) => {
+  if (a && !/[\s"']/.test(a)) return a;
+  if (!a) return '""';
+  if (a.includes('"') && !a.includes("'")) return `'${a}'`;
+  return `"${a.replace(/\\(?="|$)/g, '\\\\').replace(/"/g, '\\"')}"`;
+}).join(' ');
+const folderProblem = (f) => (!f ? 'Choose a folder.' : isUncPath(f) ? 'The folder cannot be a network (UNC) path.' : path.isAbsolute(f) ? '' : 'The folder must be a full path.');
 const cleanOwn = (g) => ({ program: text(g.program), model: text(g.model), args: text(g.args) });
 
 function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
@@ -65,19 +70,48 @@ function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
     });
   }
 
+  async function confirmCustomProgram(program, args, model) {
+    if (vscode.workspace && vscode.workspace.isTrusted === false) {
+      show({ error: 'Trust this workspace before running a custom dictation program.' });
+      return false;
+    }
+    const warn = vscode.window && typeof vscode.window.showWarningMessage === 'function' ? vscode.window.showWarningMessage : null;
+    if (!warn) {
+      show({ error: 'Running a custom dictation program requires confirmation in VS Code.' });
+      return false;
+    }
+    const detail = [
+      `Program: ${program}`,
+      `Arguments: ${args.length ? joined(args) : '(none)'}`,
+      ...(model ? [`Model: ${model}`] : []),
+      '',
+      'Entomatica will run this program once now with 10 seconds of silence to verify it, then save it for Dictate.',
+    ].join('\n');
+    const yes = 'Run and verify';
+    return (await warn.call(vscode.window, 'Run this dictation program?', { modal: true, detail }, yes)) === yes;
+  }
+
   function useOwn(given, folder) {
     const own = cleanOwn(given); show({ own, error: '' });
+    if (isUncPath(own.program) || isUncPath(own.model)) {
+      return show({ error: 'Network (UNC) paths cannot be used for Dictate programs or models.' });
+    }
     const provider = own.model && hasParakeetHeader(own.model) ? 'parakeet' : own.model && hasWhisperHeader(own.model) ? 'local' : '';
     if (!own.program && !provider) return show({ error: own.model ? 'That is not a Whisper or Parakeet model file (ggml-*.bin), so name the program that runs it too.' : 'Choose a model file, a program, or both.' });
     return work(async (signal) => {
       if (own.program && provider && /^(whisper|parakeet)-cli(\.exe)?$/i.test(path.basename(own.program))) {
-        return finish(provider === 'parakeet'
+        const values = provider === 'parakeet'
           ? { provider, parakeetPath: own.program, parakeetModelPath: own.model, parakeetUseGpu: true, parakeetThreads: 4 }
-          : { provider, whisperPath: own.program, modelPath: own.model }, signal);
+          : { provider, whisperPath: own.program, modelPath: own.model };
+        const previewArgs = provider === 'parakeet' ? ['-m', own.model, '-t', '4', '-dev', '0', '-otxt', '-of', '<temp>', '-f', '-'] : ['-m', own.model, '-l', client.speechOptions().language || 'en', '-nt', '-otxt', '-of', '<temp>', '-f', '-'];
+        if (!(await confirmCustomProgram(own.program, previewArgs, own.model))) return;
+        return finish(values, signal);
       }
       if (own.program) {
         const now = client.speechOptions(), same = now.provider === 'custom' && own.args === joined(now.args);
-        return finish({ provider: 'custom', customPath: own.program, customModelPath: own.model, customArgs: same ? now.args : splitCommand(own.args) }, signal);
+        const resolvedArgs = same ? now.args : splitCommand(own.args);
+        if (!(await confirmCustomProgram(own.program, resolvedArgs, own.model))) return;
+        return finish({ provider: 'custom', customPath: own.program, customModelPath: own.model, customArgs: resolvedArgs }, signal);
       }
       const wrong = folderProblem(folder);
       if (wrong) throw new Error(wrong);
@@ -111,7 +145,7 @@ function createSpeechSetup({ vscode, client, splitCommand, parts = {} }) {
   };
 
   return {
-    handle: async (m) => actions[m.do]?.(m),
+    handle: async (m) => (m && typeof m.do === 'string' && Object.hasOwn(actions, m.do) ? actions[m.do](m) : undefined),
     offer(webview) { if (!offered && !memo.get(ANSWERED) && problem()) { offered = true; webview.postMessage({ type: 'speechSetup', open: true, first: true, ...view }); } },
     message: (why = '') => ({ type: 'speechSetup', open: true, first: false, why, ...view }),
     dispose() { running?.abort(); },

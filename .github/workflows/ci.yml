@@ -48,17 +48,23 @@ jobs:
           rustc --version
           cargo --version
           node --version
+      - name: Run Rust unit tests
+        run: cargo test --locked --lib
       - name: Test standalone terminals
         run: cargo test --locked --test standalone -- --exact independent_terminals --nocapture
       - name: Check Rust test targets
         run: cargo check --locked --tests
+      - name: Lint with Clippy
+        run: cargo clippy --locked --all-targets
       - name: Check the data-only add-on counter
         run: cargo test --locked --lib addons::tests::counter_contract -- --exact
       # Every engine test, with stand-ins for the providers' programs. Started by hand before a release:
       # gh workflow run CI --ref BRANCH
       - name: Test the whole engine
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
         run: cargo test --locked --no-fail-fast
+      - name: Test npm launcher
+        run: node --test packages/npm/test.js
       - name: Test VS Code client
         working-directory: clients/vscode
         run: npm test

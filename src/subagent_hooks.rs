@@ -20,6 +20,8 @@ pub const COMMON_RULES: [&str; 4] = [
     "Reply in the format your role names, within its line cap.",
 ];
 pub const GLOBAL_PROVIDER_DIRS: [&str; 6] = [".claude", ".codex", ".gemini", ".grok", ".config/claude", ".config/gemini"];
+const EXTRA_GLOBAL_PROVIDER_DIRS: [&str; 2] = [".config/codex", ".config/grok"];
+const PROVIDER_CONFIG_ENVS: [&str; 3] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME"];
 
 pub fn builtin_roles() -> Vec<Role> {
     let rules: Vec<String> = COMMON_RULES.iter().map(|&s| s.into()).collect();
@@ -63,9 +65,15 @@ pub fn subagent_brief(event: &Value, roles: &[Role], facts: &[(String, String)])
 pub fn receipt_gate(event: &Value, roles: &[Role]) -> Option<Value> {
     let role = find_role(roles, event)?;
     if event.get("stop_hook_active").and_then(Value::as_bool) == Some(true) { return None; }
-    let all: Vec<&str> = event.get("last_assistant_message")?.as_str()?.split('\n').collect();
-    let (first, last) = (all.iter().position(|l| !l.trim().is_empty())?, all.iter().rposition(|l| !l.trim().is_empty())?);
-    if all[first].trim_end_matches('\r').starts_with(&role.prefix) && last - first + 1 <= role.max_lines { return None; }
+    let msg = event.get("last_assistant_message")?.as_str()?;
+    if msg.is_empty() { return None; }
+    let all: Vec<&str> = msg.split('\n').collect();
+    let valid = all.iter().position(|l| !l.trim().is_empty())
+        .zip(all.iter().rposition(|l| !l.trim().is_empty()))
+        .is_some_and(|(first, last)| {
+            all[first].trim_end_matches('\r').starts_with(&role.prefix) && last - first + 1 <= role.max_lines
+        });
+    if valid { return None; }
     Some(json!({
         "decision": "block",
         "reason": format!(
@@ -94,13 +102,24 @@ fn normal(path: &Path) -> PathBuf {
     out
 }
 
-fn resolved(path: &Path) -> PathBuf {
+fn resolved_hops(path: &Path, depth: usize) -> PathBuf {
+    if depth >= 16 { return normal(path); }
     if let Ok(canon) = std::fs::canonicalize(path) { return canon; }
     let norm = normal(path);
     let (mut missing, mut anc) = (Vec::new(), norm.as_path());
-    while !anc.exists() {
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(anc) {
+            if meta.file_type().is_symlink() || crate::util::path::is_symlink_or_reparse(anc) {
+                if let Ok(target) = std::fs::read_link(anc) {
+                    let mut redirected = if target.is_absolute() { target } else { anc.parent().map_or(target.clone(), |p| p.join(&target)) };
+                    for name in missing.into_iter().rev() { redirected.push(name); }
+                    return resolved_hops(&redirected, depth + 1);
+                }
+            }
+            if anc.exists() { break; }
+        }
         let (Some(name), Some(parent)) = (anc.file_name(), anc.parent()) else { return norm };
-        missing.push(name);
+        missing.push(name.to_os_string());
         anc = parent;
     }
     let Ok(mut base) = std::fs::canonicalize(anc) else { return norm };
@@ -108,22 +127,38 @@ fn resolved(path: &Path) -> PathBuf {
     base
 }
 
+fn resolved(path: &Path) -> PathBuf { resolved_hops(path, 0) }
+
 fn lower(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/").to_lowercase();
     s.strip_prefix("//?/unc/").map(|r| format!("//{r}")).or_else(|| s.strip_prefix("//?/").map(str::to_owned)).unwrap_or(s)
 }
+fn inside_dir(p: &str, dir: &str) -> bool {
+    let d = dir.trim_end_matches('/');
+    !d.is_empty() && (p == d || p.starts_with(&format!("{d}/")) || p == format!("{d}.json"))
+}
 fn matches_global(path: &Path, home: &Path) -> bool {
     let (p, h_raw) = (lower(path), lower(home));
     let h = h_raw.trim_end_matches('/');
-    GLOBAL_PROVIDER_DIRS.iter().any(|d| { let dir = format!("{h}/{d}"); p == dir || p.starts_with(&format!("{dir}/")) || p == format!("{dir}.json") })
+    if GLOBAL_PROVIDER_DIRS.iter().chain(EXTRA_GLOBAL_PROVIDER_DIRS.iter()).any(|d| inside_dir(&p, &format!("{h}/{d}"))) {
+        return true;
+    }
+    PROVIDER_CONFIG_ENVS.iter().filter_map(std::env::var_os).filter(|v| !v.is_empty()).any(|env_dir| {
+        let env_path = PathBuf::from(env_dir);
+        env_path.is_absolute() && (inside_dir(&p, &lower(&normal(&env_path))) || inside_dir(&p, &lower(&resolved(&env_path))))
+    })
 }
 pub fn is_global_provider_config(path: &Path, home: &Path) -> bool {
     matches_global(&normal(path), &normal(home)) || matches_global(&resolved(path), &resolved(home))
 }
 pub fn write_scoped_settings(path: &Path, home: &Path, settings: &Value) -> Result<()> {
     if !path.is_absolute() { bail!("scoped settings need an absolute path, not {}", path.display()); }
+    if crate::util::path::is_symlink_or_reparse(path) {
+        bail!("refusing to write {}: target is a symlink or reparse point", path.display());
+    }
     if is_global_provider_config(path, home) { bail!("refusing to write {}: that is a provider's global configuration", path.display()); }
     if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
-    std::fs::write(path, serde_json::to_string_pretty(settings)?)?;
+    if is_global_provider_config(path, home) { bail!("refusing to write {}: that is a provider's global configuration", path.display()); }
+    crate::util::fsx::atomic_write(path, serde_json::to_string_pretty(settings)?.as_bytes())?;
     Ok(())
 }

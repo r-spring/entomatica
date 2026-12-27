@@ -28,7 +28,7 @@ function buildHook(mode) {
     '  echo "privacy-check: node not found on PATH" >&2',
     '  exit 1',
     'fi',
-    `exec node "$script" ${mode}`,
+    `exec node "$script" ${mode} "$@"`,
     '',
   ].join('\n');
 }
@@ -76,13 +76,26 @@ function main() {
     console.log(`installed ${hookPath}`);
   }
 
+  let hooksPath = '';
   try {
-    const hooksPath = git(['config', '--get', 'core.hooksPath']);
-    if (hooksPath) {
-      console.log(`note: core.hooksPath is unchanged (${hooksPath}); ensure it chains to ${hooksDir}`);
-    }
+    hooksPath = git(['config', '--get', 'core.hooksPath']);
   } catch {
     // No core.hooksPath configured; Git runs hooksDir directly.
+  }
+  if (hooksPath) {
+    const resolvedHooksPath = path.resolve(process.cwd(), hooksPath);
+    const sameDir = process.platform === 'win32'
+      ? resolvedHooksPath.toLowerCase() === hooksDir.toLowerCase()
+      : resolvedHooksPath === hooksDir;
+    if (!sameDir) {
+      process.stderr.write(
+        `install-hooks: ERROR: git core.hooksPath is set to "${hooksPath}", which overrides ${hooksDir}.\n` +
+        `Git will NOT run the installed privacy hooks until you either:\n` +
+        `  1. Unset it for this repo: git config --unset-all core.hooksPath (or --global if set globally), or\n` +
+        `  2. Chain ${hooksPath}/pre-commit and ${hooksPath}/pre-push to invoke ${hooksDir}/pre-commit and ${hooksDir}/pre-push.\n`,
+      );
+      process.exit(1);
+    }
   }
 }
 

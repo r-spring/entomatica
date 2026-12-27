@@ -120,6 +120,9 @@
           if (String(id).trim() !== '*' && allowSet.has(String(id).trim())) errors.push(`${provider}.${kind}: "${String(id).trim()}" cannot be in both allow and deny.`);
         }
       }
+      if (Array.isArray(caps?.credentials)) {
+        for (const id of caps.credentials) { const e = validateCapabilityId(id, { strict: draft.strict, mode: 'allow' }); if (e) errors.push(`${provider}.credentials (${id}): ${e}`); }
+      }
     }
     return { ok: !errors.length, errors, fieldErrors };
   }
@@ -154,7 +157,7 @@
       makeRequestId = () => `pe-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}` } = deps;
     let editorState = { profiles: [], templates: BUILTIN_TEMPLATES, scopes: { personal: true, board: true }, errors: [] };
     let selectedKey = '', activeProvider = 'claude', draft = createEmptyDraft('personal'), untouched = draft;
-    let targetTaskId = null, busy = false, pendingReq = null;
+    let targetTaskId = null, busy = false, pendingReq = null, pendingDiscardKey = '';
 
     const sidebarEl = el('nav', { className: 'pe-sidebar', ariaLabel: 'Capability profiles and templates' });
     const nameInput = el('input', { id: 'pe-name', type: 'text', placeholder: 'e.g. research-strict', required: true });
@@ -162,7 +165,7 @@
     nameInput.setAttribute('aria-describedby', nameError.id);
     const scopeSelect = el('select', { id: 'pe-scope', ariaLabel: 'Profile scope' });
     const descInput = el('input', { id: 'pe-desc', type: 'text', placeholder: 'Short description' });
-    const notesInput = el('input', { id: 'pe-notes', type: 'text', placeholder: 'Notes (never secrets)' });
+    const notesInput = el('textarea', { id: 'pe-notes', rows: 2, placeholder: 'Notes (never secrets)' });
     const strictBox = el('input', { id: 'pe-strict', type: 'checkbox' }), strictBadge = el('span', { className: 'pe-badge is-muted', role: 'status' });
     const strictDetail = el('span', { className: 'pe-strict-detail' }), digestEl = el('code', { className: 'pe-digest', hidden: true });
     const btn = (l, fn, tip, kind, hidden = false) => Object.assign(button(l, fn, tip, kind), { type: 'button', hidden });
@@ -232,7 +235,7 @@
     else dialog = el('dialog', { className: 'vs ea-dialog profile-editor', ariaLabel: 'Capability profiles' },
       el('header', { className: 'row' }, el('h3', { textContent: 'Capability profiles' }), el('span', { className: 'sp' }), typeof iconButton === 'function' ? iconButton('Close', 'x', () => close()) : btn('Close', () => close(), '', 'b-ghost')), formEl);
 
-    const findSavedRecord = (name, scope) => (editorState.profiles || []).find((p) => p && p.name === name && (!scope || p.scope === scope)) || (editorState.profiles || []).find((p) => p && p.name === name) || null;
+    const findSavedRecord = (name, scope) => (editorState.profiles || []).find((p) => p && p.name === name && (!scope || p.scope === scope)) || null;
     const setError = (m = '') => { errorEl.textContent = m; errorEl.hidden = !m; };
     const setNameError = (m = '') => { nameError.textContent = m; nameError.hidden = !m; nameInput.setAttribute('aria-invalid', String(!!m)); };
     const syncTabs = () => { for (const [id] of PROVIDERS) { const t = tabMap.get(id), on = activeProvider === id; t.btn.setAttribute('aria-selected', String(on)); t.btn.tabIndex = on ? 0 : -1; t.countEl.textContent = String(countProviderChips(draft, id)); } };
@@ -269,26 +272,36 @@
         group('Personal profiles', profBtns(profiles.filter((p) => p && p.scope !== 'board'))));
     }
     const renderAll = (clear = false) => { syncScopeSelect(); renderSidebar(); syncTabs(); syncAllChipCols(clear); syncActionButtons(); };
-    const loadForm = (key, next, statusMsg) => { selectedKey = key; draft = next; syncInputsFromDraft(); setNameError(''); setError(''); if (statusMsg !== undefined) statusEl.textContent = statusMsg; renderAll(true); };
+    const loadForm = (key, next, statusMsg) => { pendingDiscardKey = ''; selectedKey = key; draft = next; syncInputsFromDraft(); setNameError(''); setError(''); if (statusMsg !== undefined) statusEl.textContent = statusMsg; renderAll(true); };
+    const allowDiscard = (key) => {
+      if (busy || !draft.dirty || draft === untouched || pendingDiscardKey === key) return true;
+      pendingDiscardKey = key;
+      statusEl.textContent = 'Unsaved changes. Click again to discard them, or Save profile.';
+      return false;
+    };
     function selectSavedProfile(name, scope) {
       const rec = findSavedRecord(name, scope);
       if (!rec) return;
+      const key = `${rec.scope}:${rec.name}`;
+      if (!allowDiscard(key)) return;
       if (!rec.profile || typeof rec.profile !== 'object') { selectNewProfile(); setError(`The profile "${rec.name}" could not be read, so it is not opened here.`); return; }
       const d = draftFromProfile(rec.profile, rec.scope); if (rec.digest) d.digest = rec.digest;
-      loadForm(`${rec.scope}:${rec.name}`, d);
+      loadForm(key, d);
     }
-    const selectNewProfile = () => { const s = editorState.scopes || { personal: true, board: true }; untouched = createEmptyDraft(s.personal ? 'personal' : 'board'); loadForm('__new__', untouched, ''); };
+    const selectNewProfile = () => { if (!allowDiscard('__new__')) return; const s = editorState.scopes || { personal: true, board: true }; untouched = createEmptyDraft(s.personal ? 'personal' : 'board'); loadForm('__new__', untouched, ''); };
     function applyTemplatePreset(templateName) {
+      const key = `tpl:${templateName}`;
+      if (!allowDiscard(key)) return;
       const templates = Array.isArray(editorState.templates) && editorState.templates.length ? editorState.templates : BUILTIN_TEMPLATES;
       const s = editorState.scopes || { personal: true, board: true }, next = draftFromTemplate(templateName, `${templateName}-custom`, s.personal ? 'personal' : 'board', templates);
-      if (next) loadForm(`tpl:${templateName}`, next, `Loaded preset "${templateName}". Save before using or verifying.`);
+      if (next) loadForm(key, next, `Loaded preset "${templateName}". Save before using or verifying.`);
     }
 
-    nameInput.oninput = () => { draft = { ...draft, name: nameInput.value, dirty: true }; if (!validateProfileName(draft.name)) setNameError(''); syncActionButtons(); };
-    descInput.oninput = () => { draft = { ...draft, description: descInput.value, dirty: true }; syncActionButtons(); };
-    notesInput.oninput = () => { draft = { ...draft, notes: notesInput.value, dirty: true }; syncActionButtons(); };
-    scopeSelect.onchange = () => { if (draft.isNew) { draft = { ...draft, scope: normScope(scopeSelect.value), dirty: true }; syncActionButtons(); } };
-    strictBox.onchange = () => { draft = setStrictMode(draft, strictBox.checked); syncAllChipCols(false); syncActionButtons(); };
+    nameInput.oninput = () => { pendingDiscardKey = ''; draft = { ...draft, name: nameInput.value, dirty: true }; if (!validateProfileName(draft.name)) setNameError(''); syncActionButtons(); };
+    descInput.oninput = () => { pendingDiscardKey = ''; draft = { ...draft, description: descInput.value, dirty: true }; syncActionButtons(); };
+    notesInput.oninput = () => { pendingDiscardKey = ''; draft = { ...draft, notes: notesInput.value, dirty: true }; syncActionButtons(); };
+    scopeSelect.onchange = () => { if (draft.isNew) { pendingDiscardKey = ''; draft = { ...draft, scope: normScope(scopeSelect.value), dirty: true }; syncActionButtons(); } };
+    strictBox.onchange = () => { pendingDiscardKey = ''; draft = setStrictMode(draft, strictBox.checked); syncAllChipCols(false); syncActionButtons(); };
 
     function startRpc(action, type, msg, payload, meta = {}) {
       const requestId = makeRequestId();
@@ -319,7 +332,7 @@
       startRpc('load', 'profileLoad', 'Loading capability profiles\u2026', {}, { initialName });
     }
     function onResult(result) {
-      if (!result || typeof result !== 'object' || (pendingReq && result.requestId && result.requestId !== pendingReq.requestId)) return;
+      if (!result || typeof result !== 'object' || !pendingReq || !result.requestId || result.requestId !== pendingReq.requestId) return;
       const action = result.action || pendingReq?.action || '', initialName = pendingReq?.initialName || '';
       pendingReq = null; busy = false;
       if (result.cancelled) { statusEl.textContent = action === 'delete' ? 'Delete cancelled.' : ''; syncActionButtons(); return; }
@@ -328,11 +341,16 @@
         editorState = { profiles: Array.isArray(result.state.profiles) ? result.state.profiles : [], templates: Array.isArray(result.state.templates) && result.state.templates.length ? result.state.templates : BUILTIN_TEMPLATES,
           scopes: result.state.scopes || { personal: true, board: true }, errors: Array.isArray(result.state.errors) ? result.state.errors : [] };
       }
-      const selectFirst = () => (editorState.profiles.length ? selectSavedProfile(editorState.profiles[0].name, editorState.profiles[0].scope) : selectNewProfile());
-      if (action === 'load') { statusEl.textContent = ''; if (initialName && findSavedRecord(initialName)) selectSavedProfile(initialName); else selectFirst(); if (editorState.errors.length) setError(editorState.errors.join(' ')); }
+      const selectFirst = () => {
+        pendingDiscardKey = '';
+        draft = untouched;
+        return editorState.profiles.length ? selectSavedProfile(editorState.profiles[0].name, editorState.profiles[0].scope) : selectNewProfile();
+      };
+      if (action === 'load') { statusEl.textContent = ''; if (initialName && findSavedRecord(initialName)) { draft = untouched; selectSavedProfile(initialName); } else selectFirst(); if (editorState.errors.length) setError(editorState.errors.join(' ')); }
       else if (action === 'save') {
         statusEl.textContent = draft.strict ? 'Profile saved. Click Verify explicitly before starting a strict session.' : 'Profile saved.';
         const n = result.saved?.name || draft.name.trim(), sc = result.saved?.scope || draft.scope;
+        draft = { ...draft, dirty: false };
         if (findSavedRecord(n, sc)) selectSavedProfile(n, sc);
         else { draft = { ...draft, isNew: false, dirty: false, originalName: n, digest: result.saved?.digest || draft.digest }; renderAll(false); }
       } else if (action === 'verify') {

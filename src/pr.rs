@@ -4,10 +4,14 @@
 //! Adapted from `src/pr-provider.ts`, `src/github.ts`, `src/pr-board.ts` (r-spring/entomatical at
 //! 1a7e7f0, GNU GPL v3). Windowless subprocesses, non-interactive env, Bitbucket creds on stdin.
 use crate::program;
+use crate::util::{fsx, path as upath};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{ffi::{OsStr, OsString}, fmt, io::{Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::OnceLock, thread, time::{Duration, Instant}};
+use std::{ffi::{OsStr, OsString}, fmt, io::{Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{mpsc, OnceLock}, thread, time::{Duration, Instant}};
+
+const MAX_CAPTURE_BYTES: usize = 16 << 20;
+const MAX_BODY_FILE_BYTES: usize = 256 << 10;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(25);
 pub const DEFAULT_LIMIT: u32 = 30;
@@ -243,28 +247,62 @@ fn resolve_command(program: &Path, args: &[String]) -> Result<(PathBuf, Vec<Stri
 pub fn run_captured(program: &Path, args: &[String], cwd: &Path, input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
     let (file, all) = resolve_command(program, args)?;
     let mut cmd = Command::new(&file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     program::windowless(&mut cmd).args(&all).current_dir(cwd)
         .envs([("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1"), ("GLAB_NO_PROMPT", "1"), ("NO_PROMPT", "1"), ("GIT_TERMINAL_PROMPT", "0"), ("GCM_INTERACTIVE", "never"), ("NO_COLOR", "1"), ("AZURE_CORE_ONLY_SHOW_ERRORS", "true"), ("AZURE_CORE_NO_COLOR", "true")])
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().with_context(|| format!("Could not start {}", file.display()))?;
-    let writer = match (child.stdin.take(), input) {
-        (Some(mut s), Some(b)) => { let b = b.to_vec(); Some(thread::spawn(move || { let _ = s.write_all(&b); let _ = s.flush(); })) }
-        _ => None,
-    };
-    fn drain<R: Read + Send + 'static>(r: Option<R>) -> thread::JoinHandle<Vec<u8>> {
-        thread::spawn(move || { let mut buf = Vec::new(); if let Some(mut r) = r { let _ = r.read_to_end(&mut buf); } buf })
+    // Scrub inherited GIT_* overrides and Bitbucket credential env vars from child CLIs.
+    for k in [
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "BITBUCKET_TOKEN", "BITBUCKET_APP_PASSWORD", "BITBUCKET_USERNAME",
+    ] {
+        cmd.env_remove(k);
     }
-    let (out, err, deadline, mut timed_out) = (drain(child.stdout.take()), drain(child.stderr.take()), Instant::now() + timeout, false);
+    let mut child = cmd.spawn().with_context(|| format!("Could not start {}", file.display()))?;
+    let (in_tx, in_rx) = mpsc::channel::<()>();
+    let has_writer = match (child.stdin.take(), input) {
+        (Some(mut s), Some(b)) => {
+            let b = b.to_vec();
+            thread::spawn(move || { let _ = s.write_all(&b); let _ = s.flush(); let _ = in_tx.send(()); });
+            true
+        }
+        _ => { drop(in_tx); false }
+    };
+    fn drain<R: Read + Send + 'static>(r: Option<R>) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = r {
+                let _ = (&mut r).take((MAX_CAPTURE_BYTES as u64).saturating_add(1)).read_to_end(&mut buf);
+                if buf.len() > MAX_CAPTURE_BYTES {
+                    buf.truncate(MAX_CAPTURE_BYTES);
+                    let mut sink = [0u8; 4096];
+                    while matches!(r.read(&mut sink), Ok(n) if n > 0) {}
+                }
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    }
+    let (out_rx, err_rx, deadline, mut timed_out) = (drain(child.stdout.take()), drain(child.stderr.take()), Instant::now() + timeout, false);
     let status = loop {
         if let Some(st) = child.try_wait()? { break st; }
-        if Instant::now() >= deadline { timed_out = true; program::end_tree(&mut child, false); break child.wait()?; }
+        if Instant::now() >= deadline { timed_out = true; program::end_tree(&mut child, true); break child.wait()?; }
         thread::sleep(Duration::from_millis(15));
     };
-    if let Some(w) = writer { let _ = w.join(); }
+    let drain_wait = Duration::from_secs(5);
+    if has_writer { let _ = in_rx.recv_timeout(drain_wait); }
+    let stdout_bytes = out_rx.recv_timeout(drain_wait).unwrap_or_default();
+    let stderr_bytes = err_rx.recv_timeout(drain_wait).unwrap_or_default();
     Ok(Ran {
         ok: status.success() && !timed_out, code: status.code(), timed_out,
-        stdout: String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned(),
-        stderr: String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned(),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
     })
 }
 
@@ -573,6 +611,11 @@ impl Client {
 
     fn bitbucket(&self, method: &str, api_path: &str, body: Option<&Value>) -> Result<Value> {
         self.require_bitbucket_cloud()?;
+        let bad_seg = |s: &str| s.is_empty() || s == "." || s == ".." || s.contains(['/', '\\']);
+        ensure!(
+            !bad_seg(&self.repo.org) && !bad_seg(&self.repo.repo_name),
+            "Invalid Bitbucket repository path {}/{}", self.repo.org, self.repo.repo_name
+        );
         let (curl, auth) = (self.tools.for_host(Host::Bitbucket)?, self.bitbucket_auth());
         let url = format!("{BITBUCKET_API}/{}/{}{api_path}", percent_encode(&self.repo.org), percent_encode(&self.repo.repo_name));
         let mut config = format!("url = {}\nrequest = {}\nheader = \"Accept: application/json\"\n", curl_quote(&url), curl_quote(method));
@@ -929,6 +972,12 @@ impl Args {
         let (mut out, mut it) = (Args { positional: Vec::new(), values: Vec::new(), switches: Vec::new() }, args.iter());
         while let Some(raw) = it.next() {
             let a = raw.to_str().context("An argument is not valid Unicode")?;
+            if a == "--" {
+                for rest in it {
+                    out.positional.push(rest.to_str().context("An argument is not valid Unicode")?.to_owned());
+                }
+                break;
+            }
             if let Some(rest) = a.strip_prefix("--") {
                 let (name, inline) = rest.split_once('=').map_or((rest, None), |(n, v)| (n, Some(v.to_owned())));
                 if matches!(name, "remote" | "host") || valued.contains(&name) {
@@ -1029,9 +1078,24 @@ pub fn run_pr(project: &Path, args: &[OsString]) -> Result<u8> {
             let client = a.client(project)?;
             let (head, title) = (head_of(&a, &client)?, a.get("title").context("Give --title T")?);
             let body = match (a.get("body"), a.get("body-file")) {
-                (Some(_), Some(_)) => bail!("Give --body or --body-file, not both"), (Some(b), None) => b,
-                (None, Some(f)) if f == "-" => { let mut s = String::new(); std::io::stdin().read_to_string(&mut s)?; s }
-                (None, Some(f)) => std::fs::read_to_string(&f).with_context(|| format!("Could not read {f}"))?, (None, None) => String::new(),
+                (Some(_), Some(_)) => bail!("Give --body or --body-file, not both"),
+                (Some(b), None) => b,
+                (None, Some(f)) if f == "-" => {
+                    let mut buf = Vec::new();
+                    std::io::stdin().take((MAX_BODY_FILE_BYTES + 1) as u64).read_to_end(&mut buf)?;
+                    ensure!(buf.len() <= MAX_BODY_FILE_BYTES, "PR body from stdin exceeds {} KiB limit", MAX_BODY_FILE_BYTES >> 10);
+                    String::from_utf8(buf).context("PR body from stdin is not valid UTF-8")?
+                }
+                (None, Some(f)) => {
+                    let p = Path::new(&f);
+                    let meta = std::fs::symlink_metadata(p).with_context(|| format!("Could not read {f}"))?;
+                    ensure!(!upath::is_symlink_or_reparse(p) && meta.is_file(), "{f} must be a regular file (not a symlink)");
+                    ensure!(meta.len() <= MAX_BODY_FILE_BYTES as u64, "{f} exceeds {} KiB limit", MAX_BODY_FILE_BYTES >> 10);
+                    let buf = fsx::read_capped(p, MAX_BODY_FILE_BYTES + 1).with_context(|| format!("Could not read {f}"))?;
+                    ensure!(buf.len() <= MAX_BODY_FILE_BYTES, "{f} exceeds {} KiB limit", MAX_BODY_FILE_BYTES >> 10);
+                    String::from_utf8(buf).with_context(|| format!("{f} is not valid UTF-8"))?
+                }
+                (None, None) => String::new(),
             };
             let made = client.create(&CreateOptions { head, base: a.get("base"), title, body, draft: a.has("draft"), push: a.has("push") })?;
             emit(a.has("json"), &made, || if made.existing {
@@ -1046,7 +1110,7 @@ pub fn run_pr(project: &Path, args: &[OsString]) -> Result<u8> {
 
 pub fn run_issues(project: &Path, args: &[OsString]) -> Result<u8> {
     let first = args.first().and_then(|s| s.to_str()).unwrap_or("");
-    let (sub, rest) = match first { "list" | "show" | "help" => (first, &args[1..]), _ => ("list", args) };
+    let (sub, rest) = match first { "list" | "show" | "help" | "--help" | "-h" => (first, &args[1..]), _ => ("list", args) };
     match sub {
         "list" => {
             let a = Args::parse(rest, &["state", "limit", "search"], &[])?;

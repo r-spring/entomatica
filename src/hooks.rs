@@ -64,7 +64,11 @@ fn same(tool: &str, input: Option<&Value>) -> String {
 }
 
 fn changed(tool: &str, input: Option<&Value>) -> Option<String> {
-    if !matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") { return None; }
+    if !matches!(
+        tool,
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
+            | "edit_file" | "write_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content"
+    ) { return None; }
     let p = ["file_path", "notebook_path", "path"].iter().find_map(|k| input?.get(k)?.as_str())?;
     Some(text::clip_chars(&p.replace('\\', "/"), 400))
 }
@@ -236,8 +240,10 @@ fn claude_title(db: &Board, task: u32, p: &str, session: &str) -> Option<String>
         (given, made) = (None, None);
         fsx::read_tail_bytes(path, TITLE_TAIL).ok()?
     };
-    offset = len;
-    for line in bytes.split(|&b| b == b'\n').skip(usize::from(!on_boundary)) {
+    let complete_len = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let base_offset = len.saturating_sub(bytes.len() as u64);
+    offset = base_offset + complete_len as u64;
+    for line in bytes[..complete_len].split(|&b| b == b'\n').skip(usize::from(!on_boundary)) {
         if !line.windows(7).any(|w| w == b"-title\"") { continue; }
         let Ok(entry) = serde_json::from_slice::<Value>(line) else { continue };
         let (slot, key) = match entry.get("type").and_then(Value::as_str) { Some("custom-title") => (&mut given, "customTitle"), Some("ai-title") => (&mut made, "aiTitle"), _ => continue };
@@ -307,22 +313,48 @@ pub fn run(db: &mut Board, provider: &str, task: Option<u32>, attempt: Option<u3
         told.title = claude_title(db, task, word("transcript_path"), word("session_id"));
     }
     if !inner && told.attention == Some("asked") && !(name == "Notification" && db.attention(task)? == "asked") {
-        let before = crate::activity::partial_reply(Path::new(word("transcript_path").trim()), crate::board::TURN_TEXT).unwrap_or_default();
+        let tp = word("transcript_path").trim();
+        let before = if tp.is_empty() {
+            String::new()
+        } else {
+            crate::activity::partial_reply_bounded(Path::new(tp), crate::board::TURN_TEXT, 64 * 1024).unwrap_or_default()
+        };
         let text = [before, tool_asks(&event)].into_iter().filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join("\n\n");
         db.set_fact(task, "said", &json!({ "attempt": attempt, "text": text }).to_string())?;
     }
     let taken = db.hooked(task, attempt, &told.hooked())?;
-    let transcript = word("transcript_path").trim();
-    if taken && !inner && !transcript.is_empty() && db.fact(task, "transcript.path")?.as_deref() != Some(transcript) {
-        db.set_fact(task, "transcript.path", transcript)?;
+    let transcript_raw = word("transcript_path").trim();
+    let transcript_norm = if cfg!(windows) && provider == "codex" && transcript_raw.starts_with('/') && !transcript_raw.starts_with("//") {
+        match provider::codex_wsl(db.pref(provider::CODEX_WSL_PREF)?.as_deref()) {
+            Some(Some(distro)) => crate::wsl::from_wsl(transcript_raw, &distro),
+            _ => transcript_raw.to_owned(),
+        }
+    } else {
+        transcript_raw.to_owned()
+    };
+    if taken && !inner && !transcript_norm.is_empty() && db.fact(task, "transcript.path")?.as_deref() != Some(transcript_norm.as_str()) {
+        db.set_fact(task, "transcript.path", &transcript_norm)?;
     }
-    if taken && !inner { repeating(db, task, name, &told)?; }
+    if taken && !inner { after_ingested(db, provider, task, name, &told)?; }
     let attention = if taken && name == "Stop" && !inner && db.attention(task)? == "background" { Some("background") } else { told.attention };
-    if taken && !inner {
-        match (name, &told.limit) { (_, Some(t)) => limits::note(provider, t, task, &db.project), ("Stop", None) => limits::ended(provider), _ => {} }
-    }
-    if let (true, Some(doc)) = (taken, told.file.as_deref().and_then(|f| handoff::written(&db.project, f))) { db.set_fact(task, "handoff", &doc)?; }
     after(db, provider, task, attempt, &event, attention)
+}
+
+pub(crate) fn after_ingested(db: &mut Board, provider: &str, task: u32, name: &str, told: &Told) -> Result<()> {
+    if told.inner { return Ok(()); }
+    repeating(db, task, name, told)?;
+    if told.limit.is_some() || name == "Stop" {
+        let account: String = db.conn().query_row("SELECT account FROM tasks WHERE id=?1", [task], |r| r.get(0)).unwrap_or_default();
+        match (name, &told.limit) {
+            (_, Some(t)) => limits::note_for(provider, &account, t, task, &db.project),
+            ("Stop", None) => limits::ended_for(provider, &account),
+            _ => {}
+        }
+    }
+    if let Some(doc) = told.file.as_deref().and_then(|f| handoff::written(&db.project, f)) {
+        db.set_fact(task, "handoff", &doc)?;
+    }
+    Ok(())
 }
 
 fn tool_asks(event: &Value) -> String {
@@ -496,12 +528,30 @@ fn after(db: &mut Board, provider: &str, task: u32, attempt: u32, event: &Value,
     let hint = format!("Messages were left for this task. Read them with  {command} receive{ps_hint}");
     match (name, provider) {
         ("PostToolUse", "claude") if db.unread(task, true)? > 0 => println!("{}", json!({ "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": hint } })),
-        ("Stop", _) if attention == Some("idle") && !asks(word("last_assistant_message")) && db.unread(task, false)? > 0 => { let _ = attach::type_later(db, task, &hint, 300); }
+        ("Stop", _) if attention == Some("idle") && !asks(word("last_assistant_message")) && db.unread(task, false)? > 0 => {
+            if db.is_held(task).unwrap_or(false) {
+                let _ = attach::type_later(db, task, &hint, 300);
+            } else if provider == "claude" {
+                let task_row = db.task(task).ok();
+                if task_row.as_ref().is_some_and(|t| db.in_claude_panel(t).unwrap_or(false)) {
+                    let _ = db.leave_line(task, &hint);
+                }
+            }
+        }
         _ => {}
     }
     if name == "SessionStart" && provider == "claude" {
-        if word("source") == "startup" {
-            if let Some(prompt) = db.prompt_once(task, attempt)? { let _ = attach::type_later(db, task, &format!("\x1b[200~{}\x1b[201~", sanitize_paste(&prompt)), 1200); }
+        if word("source") == "startup" && db.is_held(task).unwrap_or(false) {
+            if let Some(prompt) = db.prompt_once(task, attempt)? {
+                let paste = format!("\x1b[200~{}\x1b[201~", sanitize_paste(&prompt));
+                if let Err(err) = attach::type_later(db, task, &paste, 1200) {
+                    let _ = db.conn().execute(
+                        "DELETE FROM events WHERE task=?1 AND kind='prompt' AND data=?2",
+                        rusqlite::params![task, attempt.to_string()],
+                    );
+                    eprintln!("entomatica: could not deliver opening prompt to held task #{task}: {err:#}");
+                }
+            }
         }
         let project = db.is_isolated(task).ok().filter(|&iso| iso).map(|_| path::forward(&crate::session::plain(&db.project)));
         println!("{}", json!({ "hookSpecificOutput": { "hookEventName": "SessionStart", "additionalContext": brief(db, task, project.as_deref()) } }));

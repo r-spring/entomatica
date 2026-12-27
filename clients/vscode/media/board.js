@@ -3,11 +3,12 @@
 // GNU GPL version 3): media/board.js.
 // Changed: pushed CLI lines; single visibility-aware tick scheduler with cached [data-bg] parse;
 // clears per-task UI state on mode/folder switch; click-away unified via openLayers().
-let indexedTasks, indexedHere, indexedClosing, hostFrame, blankFor = "", workspaceSig = "", lastLook = "", renderHeld = false, tickCount = 0;
+let indexedBoardRev = -1, indexedHere, indexedClosing, hostFrame, blankFor = "", workspaceSig = "", lastLook = "", renderHeld = false, tickCount = 0;
+const directDirty = { screens: false, chat: false, notif: false };
 
 function syncRenderIndexes() {
-  if (indexedTasks !== state.tasks) {
-    indexedTasks = state.tasks; renderTasksById = new Map(); renderKidsByParent = new Map(); renderLiveSet = new Set(state.live || []);
+  if (indexedBoardRev !== boardTasksRev) {
+    indexedBoardRev = boardTasksRev; renderTasksById = new Map(); renderKidsByParent = new Map(); renderLiveSet = new Set(state.live || []);
     for (const t of state.tasks || []) { renderTasksById.set(t.id, t); if (t.parentId) pushMap(renderKidsByParent, t.parentId, t); }
   }
   if (indexedHere !== state.here) { indexedHere = state.here; renderOwnSet = new Set((state.here || []).map(String)); drawnKey = ""; }
@@ -80,7 +81,13 @@ function render() {
   paintScreens(); syncWatch(); syncDetail(); BoardAgents.paint();
 }
 function queueRender() { if (copyOnSelect.holding()) { renderHeld = true; return; } if (hostFrame === undefined) hostFrame = requestAnimationFrame(() => { hostFrame = undefined; render(); }); }
-copyOnSelect.onRelease(() => { if (renderHeld) { renderHeld = false; queueRender(); } });
+function flushDirectDirty() {
+  if (directDirty.screens) { directDirty.screens = false; paintScreens(); }
+  if (directDirty.chat) { directDirty.chat = false; if (typeof syncChatBoard === "function") syncChatBoard(); }
+  if (directDirty.notif) { directDirty.notif = false; if (typeof syncNotifications === "function") syncNotifications(); }
+  BoardAgents.flushDeferred?.();
+}
+copyOnSelect.onRelease(() => { if (renderHeld) { renderHeld = false; queueRender(); } flushDirectDirty(); });
 
 function takePrefs(prefs) {
   state = { ...state, prefs: prefs && typeof prefs === "object" ? prefs : {} };
@@ -108,10 +115,30 @@ function hostAsked(what, value) {
   if (what === "prs" && typeof BoardPr === "object" && BoardPr.openList) BoardPr.openList();
   else HOST_ACTIONS[what]?.(value);
 }
+function pruneObj(obj, ids) {
+  if (!obj || typeof obj !== "object") return;
+  for (const k of Object.keys(obj)) if (!ids.has(k)) delete obj[k];
+}
+function pruneDeletedTasks(ids) {
+  for (const key of ["details", "changes", "delegationLogs", "finishLogs", "screens", "goals"]) pruneObj(state[key], ids);
+  for (const m of [delegationSeen, delegationAsked, changesAsked, detailRevs, changesRevs,
+    typeof delegationRevs !== "undefined" ? delegationRevs : null,
+    typeof cardTermFellBack !== "undefined" ? cardTermFellBack : null,
+    typeof typeDrafts !== "undefined" ? typeDrafts : null]) {
+    if (m) for (const k of [...m.keys()]) if (!ids.has(k)) m.delete(k);
+  }
+  if (typeof typeSent !== "undefined") for (const [ask, sent] of [...typeSent.entries()]) if (!sent || !ids.has(sent.id)) typeSent.delete(ask);
+  for (const s of [openPrompts, showAll, detailOpen, briefOpen, turnsAll, openTimelines, openDelegationLogs,
+    typeof openLoose !== "undefined" ? openLoose : null]) {
+    if (s) for (const k of [...s.values()]) if (!ids.has(k)) s.delete(k);
+  }
+  if (typeof partsOpen !== "undefined") for (const k of [...partsOpen.values()]) { const i = k.lastIndexOf(":"); if (i >= 0 && !ids.has(k.slice(i + 1))) partsOpen.delete(k); }
+  BoardAgents.prune?.(ids);
+}
 function clearBoardRuntime() {
   state.addon = null;
-  snapshotReady = false;
-  for (const c of [timelines, adapted, changesAsked, delegationSeen, delegationAsked, detailRevs, changesRevs, openPrompts, showAll, detailOpen, briefOpen, turnsAll, openTimelines, openDelegationLogs, partsOpen, cardTermFellBack, typeDrafts, typeSent, signInOpen, dailySignIns]) c?.clear?.();
+  snapshotReady = false; bumpBoardTasksRev(); indexedBoardRev = -1;
+  for (const c of [timelines, adapted, changesAsked, delegationSeen, delegationAsked, detailRevs, changesRevs, openPrompts, showAll, detailOpen, briefOpen, turnsAll, openTimelines, openDelegationLogs, typeof openLoose !== "undefined" ? openLoose : null, partsOpen, cardTermFellBack, typeDrafts, typeSent, signInOpen, dailySignIns]) c?.clear?.();
   if (typeof delegationRevs !== "undefined") delegationRevs.clear();
   if (typeof disposeCardTerminals === "function") disposeCardTerminals();
   BoardAgents.reset();
@@ -137,8 +164,8 @@ const RENDER_MSG = {
   models: (m) => { state = { ...state, models: m.providers && typeof m.providers === "object" && !Array.isArray(m.providers) ? m.providers : {}, modelAsks: Array.isArray(m.asking) ? m.asking : [], modelFails: m.failed && typeof m.failed === "object" ? m.failed : {} }; modelsRev += 1; },
   usage: (m) => { state = { ...state, usage: filterProv(m.usage) }; }, limits: (m) => { state = { ...state, limits: filterProv(m.limits) }; },
   usageBusy: (m) => { state = { ...state, usageBusy: m.busy === true }; },
-  detail: byId((m, id) => { const text = JSON.stringify(m); if (state.details[id]?.text === text) return false; state = { ...state, details: { ...state.details, [id]: { data: m, text } } }; detailRevs.set(id, (detailRevs.get(id) || 0) + 1); }),
-  changes: byId((m, id) => { state = { ...state, changes: { ...state.changes, [id]: { data: m.changes && typeof m.changes === "object" ? m.changes : null, error: typeof m.error === "string" ? m.error : "" } } }; changesRevs.set(id, (changesRevs.get(id) || 0) + 1); }),
+  detail: byId((m, id) => { const hash = rawHash(m); if (state.details[id]?.hash === hash) return false; state = { ...state, details: { ...state.details, [id]: { data: m, hash } } }; detailRevs.set(id, (detailRevs.get(id) || 0) + 1); if (typeof editorDetailArrived === "function") editorDetailArrived(id, m); }),
+  changes: byId((m, id) => { const data = m.changes && typeof m.changes === "object" ? m.changes : null, error = typeof m.error === "string" ? m.error : "", hash = rawHash([data, error]); if (state.changes[id]?.hash === hash) return false; state = { ...state, changes: { ...state.changes, [id]: { data, error, hash } } }; changesRevs.set(id, (changesRevs.get(id) || 0) + 1); }),
   delegationLog: byId((m) => takeDelegationLog(m)),
   ended: byId((_, id) => { changesAsked.delete(id); changesRevs.set(id, (changesRevs.get(id) || 0) + 1); }),
   finishLog: byId((m, id) => { state = { ...state, finishLogs: { ...(state.finishLogs || {}), [id]: m.log || null } }; }),
@@ -146,23 +173,37 @@ const RENDER_MSG = {
   pendingFinishes: (m) => { state = { ...state, pendingFinishes: m.active && typeof m.active === "object" && !Array.isArray(m.active) ? m.active : {} }; },
   conflicts: (m) => { state = { ...state, conflicts: m.conflicts && typeof m.conflicts === "object" ? m.conflicts : null }; },
   error: (m) => { state = { ...state, error: typeof m.error === "string" ? m.error : "" }; },
-  codexGoal: (m) => { state = { ...state, goals: { ...(state.goals || {}), [String(m.id)]: m.goal || null } }; },
+  codexGoal: byId((m, id) => {
+    const prev = state.goals || Object.create(null);
+    if (m.goal == null && !Object.hasOwn(prev, id)) return false;
+    const next = Object.assign(Object.create(null), prev);
+    if (m.goal == null) delete next[id]; else next[id] = m.goal;
+    state = { ...state, goals: next };
+  }),
 };
 const DIRECT_MSG = {
   addonStatus: ifBoard((m) => { state = { ...state, addon: m }; syncSettings(); }),
   vscodeSettings: (m) => takeEditorSettings(m.settings), promptBuilt: ifBoard((m) => promptBuilt(m)),
   attached: ifBoard((m) => (m.target && typeof attachPasted === "function" ? attachPasted(m.target, m.paths) : attachPaths(m.paths))),
   insertPrompt: ifBoard((m) => insertPrompt(m.prompt, m.title)), previousTask: ifBoard((m) => previousTaskAnswer(m.requestId, m.text)),
+  addFailed: ifBoard((m) => typeof restoreFailedAdd === "function" && restoreFailedAdd(m)),
+  editFailed: ifBoard((m) => typeof restoreFailedEdit === "function" && restoreFailedEdit(m)),
   longHorizonPreview: ifBoard((m) => previewHorizonCase(m)),
   dictating: (m) => dictationState(m), dictated: (m) => dictationWords(m), speechSetup: (m) => BoardSpeechSetup.receive(m),
   typed: (m) => { if (Number.isInteger(m.ask)) typedAnswer(m.ask, m.ok === true); },
-  screen: (m) => { state = { ...state, screens: { ...state.screens, [String(m.id)]: { text: typeof m.text === "string" ? m.text : "", gone: !!m.gone } } }; paintScreens(); },
+  screen: (m) => {
+    if (!state.screens || typeof state.screens !== "object") state.screens = Object.create(null);
+    const id = String(m.id);
+    if (id !== "__proto__" && id !== "constructor" && id !== "prototype") state.screens[id] = { text: typeof m.text === "string" ? m.text : "", gone: !!m.gone };
+    if (copyOnSelect.holding()) { directDirty.screens = true; return; }
+    paintScreens();
+  },
   openCarryOn: (m) => openCarryOn(renderTasksById.get(String(m.id)), m.from === "finish" ? "finish" : ""), carryOnNext: (m) => takeCarryOnNext(m),
   do: (m) => hostAsked(m.what, m.value), workspaceSources: (m) => WorkspaceEditor.receive(m), longHorizonSaved: (m) => finishHorizonSave(m),
   horizon: (m) => { state = { ...state, horizon: m.horizon && typeof m.horizon === "object" ? m.horizon : null }; paintHorizon(); },
   longHorizonInsights: (m) => typeof takeHorizonInsights === "function" && takeHorizonInsights(m),
   longHorizonBackfilled: (m) => typeof takeHorizonBackfill === "function" && takeHorizonBackfill(m),
-  chat: (m) => { state = { ...state, chat: Array.isArray(m.messages) ? m.messages : [] }; if (typeof syncChatBoard === "function") syncChatBoard(); },
+  chat: (m) => { state = { ...state, chat: Array.isArray(m.messages) ? m.messages : [] }; if (copyOnSelect.holding()) { directDirty.chat = true; return; } if (typeof syncChatBoard === "function") syncChatBoard(); },
   chatFailed: (m) => typeof cbRestoreFailed === "function" && cbRestoreFailed(m),
   planSetupOpen: (m) => typeof BoardPlanSetup === "object" && BoardPlanSetup.open?.(m),
   planPreviewResult: (m) => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPreview) BoardPlanSetup.setPreview(m.preview || null, m.error || null); },
@@ -182,12 +223,13 @@ window.addEventListener("message", (event) => {
   switch (m.type) {
     case "notifications":
       state = { ...state, notifications: Array.isArray(m.items) ? m.items : [], notificationsUnread: Number.isInteger(m.unread) && m.unread >= 0 ? m.unread : 0 };
+      if (copyOnSelect.holding()) { directDirty.notif = true; return; }
       if (typeof syncNotifications === "function") syncNotifications();
       return;
     case "peerDraft": if (typeof peerDraftReceive === "function") peerDraftReceive(m); return;
     default:
-      if (m.type in DIRECT_MSG) DIRECT_MSG[m.type](m);
-      else if (m.type in RENDER_MSG) { if (RENDER_MSG[m.type](m) !== false) queueRender(); }
+      if (Object.hasOwn(DIRECT_MSG, m.type)) DIRECT_MSG[m.type](m);
+      else if (Object.hasOwn(RENDER_MSG, m.type)) { if (RENDER_MSG[m.type](m) !== false) queueRender(); }
       else BoardTheme.receive(m);
   }
 });
@@ -205,7 +247,7 @@ if (typeof ResizeObserver === "function") {
     });
   }).observe(boardRoot);
 }
-if (typeof MutationObserver === "function") { let drawnKind = BoardTheme.kind(); new MutationObserver(() => { const k = BoardTheme.kind(); if (k !== drawnKind) { drawnKind = k; render(); } }).observe(document.body, { attributes: true, attributeFilter: ["class"] }); }
+if (typeof MutationObserver === "function") { let drawnKind = BoardTheme.kind(); new MutationObserver(() => { const k = BoardTheme.kind(); if (k !== drawnKind) { drawnKind = k; queueRender(); } }).observe(document.body, { attributes: true, attributeFilter: ["class"] }); }
 // accountsPop & notifPop click-away and Escape (guarded by if (e.defaultPrevented) return; in bar.js)
 // are unified through openLayers() + click-away.js; duplicate document listeners removed.
 const clickAway = BoardClickAway.create({ layers: () => (partOn("keys.clickAway") ? openLayers() : []), menuOpen: () => !!openMenuEl || !refineWith.hidden, focused: () => document.activeElement });

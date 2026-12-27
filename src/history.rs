@@ -7,14 +7,15 @@
 use crate::board::{Board, Run, Task};
 use crate::limits;
 use crate::usage::{self, Reading, Window};
-use crate::util::{fsx::{atomic_write, read_tail_lines}, text::clip_chars, time::format_utc_day};
-use anyhow::Result;
+use crate::util::{fsx::{atomic_write, read_capped, read_tail_bytes, read_tail_lines}, path::is_symlink_or_reparse, text::clip_chars, time::format_utc_day};
+use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::{BTreeMap, HashMap, HashSet}, fs::{self, OpenOptions}, io::Write, path::PathBuf, sync::{Arc, Mutex}, time::SystemTime};
+use std::{collections::{BTreeMap, HashMap, HashSet}, fs::{self, OpenOptions}, io::Write, path::PathBuf, sync::{Arc, Mutex}, time::SystemTime};
 
 const REPEAT_AFTER: u64 = 15 * 60;
 const COMPACT_BYTES: u64 = 1 << 20;
+const MAX_HISTORY_READ: usize = (4 * COMPACT_BYTES) as usize;
 const KEEP_LINES: usize = 2000;
 const COMPACT_TARGET_BYTES: usize = 512 * 1024;
 pub const NEAR: u64 = 15 * 60;
@@ -36,6 +37,7 @@ pub fn file(provider: &str, dir: &str) -> Result<PathBuf> {
 pub fn record(reading: &Reading) -> Result<()> {
     if reading.at == 0 || reading.at != reading.asked || reading.windows.is_empty() { return Ok(()); }
     let path = file(&reading.provider, &reading.dir)?;
+    ensure!(!is_symlink_or_reparse(&path), "Refusing to write symlinked history file {}", path.display());
     fs::create_dir_all(usage::folder()?)?;
     let lock = OpenOptions::new().create(true).write(true).truncate(false).open(path.with_extension("lock"))?;
     lock.lock()?;
@@ -44,10 +46,12 @@ pub fn record(reading: &Reading) -> Result<()> {
         if line.at < last.at || (last.email == line.email && last.windows == line.windows && line.at - last.at < REPEAT_AFTER) { return Ok(()); }
     }
     OpenOptions::new().create(true).append(true).open(&path)?.write_all(format!("{}\n", serde_json::to_string(&line)?).as_bytes())?;
-    if fs::metadata(&path)?.len() > COMPACT_BYTES {
-        let bytes = fs::read(&path)?;
+    if fs::symlink_metadata(&path)?.len() > COMPACT_BYTES {
+        let (bytes, on_boundary) = read_tail_bytes(&path, MAX_HISTORY_READ)?;
         let text = String::from_utf8_lossy(&bytes);
-        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let mut iter = text.lines();
+        if !on_boundary { let _ = iter.next(); }
+        let lines: Vec<&str> = iter.filter(|l| !l.trim().is_empty()).collect();
         let mut kept = &lines[lines.len().saturating_sub(KEEP_LINES)..];
         let mut size: usize = kept.iter().map(|l| l.len() + 1).sum();
         if size as u64 >= COMPACT_BYTES - 8 * 1024 {
@@ -63,11 +67,12 @@ static READ: Mutex<Option<Kept>> = Mutex::new(None);
 
 pub fn read(provider: &str, dir: &str) -> Arc<Vec<Line>> {
     let Ok(path) = file(provider, dir) else { return Arc::default() };
-    let Some(stamp) = fs::metadata(&path).ok().and_then(|m| Some((m.modified().ok()?, m.len()))) else { return Arc::default() };
+    if is_symlink_or_reparse(&path) { return Arc::default(); }
+    let Some(stamp) = fs::symlink_metadata(&path).ok().filter(|m| m.is_file()).and_then(|m| Some((m.modified().ok()?, m.len()))) else { return Arc::default() };
     if let Ok(k) = READ.lock() {
         if let Some((a, l, ls)) = k.as_ref().and_then(|m| m.get(&path)) { if (*a, *l) == stamp { return ls.clone(); } }
     }
-    let bytes = fs::read(&path).unwrap_or_default();
+    let bytes = read_capped(&path, MAX_HISTORY_READ).unwrap_or_default();
     let mut lines: Vec<Line> = String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str::<Line>(l).ok())
         .filter(|l| l.provider == provider && l.dir == dir && l.at > 0).collect();
     lines.sort_by_key(|l| l.at);
@@ -80,21 +85,19 @@ pub fn read(provider: &str, dir: &str) -> Arc<Vec<Line>> {
     lines
 }
 
-// ---- Local clock (lazy thread-local SQLite) + cached day boundaries
+// ---- Local clock (shared lazy in-memory SQLite) + sorted binary-searched day boundaries
 
-thread_local! { static CLOCK: RefCell<Option<rusqlite::Connection>> = const { RefCell::new(None) }; }
+static CLOCK: Mutex<Option<rusqlite::Connection>> = Mutex::new(None);
 
 fn with_clock<T>(f: impl FnOnce(&rusqlite::Connection) -> Option<T>) -> Option<T> {
-    CLOCK.with(|slot| {
-        let mut g = slot.borrow_mut();
-        if g.is_none() { *g = rusqlite::Connection::open_in_memory().ok(); }
-        f(g.as_ref()?)
-    })
+    let mut g = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() { *g = rusqlite::Connection::open_in_memory().ok(); }
+    f(g.as_ref()?)
 }
 
 pub fn local(at: u64, format: &str) -> String {
-    let sql = format!("SELECT strftime('{}',?1,'unixepoch','localtime')", format.replace('\'', "''"));
-    with_clock(|c| c.query_row(&sql, [at as i64], |r| r.get::<_, Option<String>>(0)).ok().flatten()).unwrap_or_default()
+    let Ok(ts) = i64::try_from(at) else { return String::new() };
+    with_clock(|c| c.query_row("SELECT strftime(?2,?1,'unixepoch','localtime')", rusqlite::params![ts, format], |r| r.get::<_, Option<String>>(0)).ok().flatten()).unwrap_or_default()
 }
 pub fn from_local(written: &str) -> Option<u64> {
     with_clock(|c| c.query_row("SELECT CAST(strftime('%s',?1,'utc') AS INTEGER)", [written], |r| r.get::<_, Option<i64>>(0)).ok().flatten())
@@ -107,13 +110,20 @@ pub fn when(at: u64, now: u64) -> String { if day(at) == day(now) { local(at, "%
 struct DayCache(Vec<(i64, i64, String)>);
 impl DayCache {
     fn bounds(&mut self, at: u64) -> (i64, i64, String) {
-        let t = at as i64;
-        if let Some((s, e, d)) = self.0.iter().find(|&&(s, e, _)| t >= s && t < e) { return (*s, *e, d.clone()); }
+        let t = i64::try_from(at).unwrap_or(i64::MAX);
+        let pos = self.0.partition_point(|&(s, _, _)| s <= t);
+        if pos > 0 {
+            let (s, e, ref d) = self.0[pos - 1];
+            if t >= s && t < e { return (s, e, d.clone()); }
+        }
         let hit = with_clock(|c| c.query_row(
             "SELECT d, CAST(strftime('%s',d,'utc') AS INTEGER), CAST(strftime('%s',d,'+1 day','utc') AS INTEGER) FROM (SELECT date(?1,'unixepoch','localtime') AS d)",
             [t], |r| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(0)?)),
         ).ok()).unwrap_or_else(|| { let s = t.div_euclid(86_400) * 86_400; (s, s + 86_400, format_utc_day(t)) });
-        self.0.push(hit.clone());
+        let ins = self.0.partition_point(|&(s, _, _)| s < hit.0);
+        if self.0.get(ins).is_none_or(|&(s, _, _)| s != hit.0) {
+            self.0.insert(ins, hit.clone());
+        }
         hit
     }
 }

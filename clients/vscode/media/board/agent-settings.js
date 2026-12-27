@@ -112,8 +112,9 @@ function agyOrchestratorMenu(providerOf, modelOf, initial = null, onChange = () 
     lastSig = sig;
     const syncRole = (mBox, eBox, list, defItem, mKey, eKey, emptyMsg) => {
       const mItems = [["", defItem ? `Default (${defItem.label})` : "Default"], ...list.map((p) => [p.id, p.label])];
-      setSelect(mBox, want[mKey]);
-      refillSelect(mBox, mItems, { drop, name: (v) => agyOrchModelShort(v) });
+      const wantM = want[mKey], hasM = !wantM || mItems.some(([v]) => v === wantM);
+      refillSelect(mBox, mItems, { drop, keep: hasM ? "" : wantM, name: (v) => agyOrchModelShort(v) });
+      if (wantM && [...mBox.options].some((o) => o.value === wantM)) mBox.value = wantM;
       want[mKey] = mBox.value;
       const picked = list.find((p) => p.id === mBox.value) || defItem;
       const efforts = picked?.efforts?.length ? picked.efforts : [];
@@ -121,8 +122,9 @@ function agyOrchestratorMenu(providerOf, modelOf, initial = null, onChange = () 
       const eItems = efforts.length
         ? [["", `Default (${effortName("antigravity", efforts.includes("high") ? "high" : efforts[0])})`], ...efforts.map((e) => [e, effortName("antigravity", e)])]
         : [["", emptyMsg]];
-      setSelect(eBox, want[eKey]);
-      refillSelect(eBox, eItems, { drop: true, name: (e) => effortName("antigravity", e) });
+      const wantE = want[eKey], hasE = !wantE || eItems.some(([v]) => v === wantE);
+      refillSelect(eBox, eItems, { drop: true, keep: hasE ? "" : wantE, name: (e) => effortName("antigravity", e) });
+      if (!eBox.disabled && wantE && [...eBox.options].some((o) => o.value === wantE)) eBox.value = wantE;
       want[eKey] = eBox.disabled ? "" : eBox.value;
     };
     syncRole(plannerBox, plannerEffortBox, planners, defPlanner, "planner", "plannerEffort", "Pick a Planner first");

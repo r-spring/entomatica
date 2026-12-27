@@ -61,7 +61,8 @@ impl Place {
     // A task whose session, of `provider`, keeps its record at `path`.
     fn session(&self, id: u32, provider: &str, state: &str, path: &Path) {
         let db = rusqlite::Connection::open(self.root.join("project/.entomatica/board.sqlite3")).unwrap();
-        db.execute("UPDATE tasks SET provider=?1,state=?2,attempt=1,session='s' WHERE id=?3", rusqlite::params![provider, state, id]).unwrap();
+        let pid: Option<u32> = (state == "running").then(std::process::id);
+        db.execute("UPDATE tasks SET provider=?1,state=?2,attempt=1,session='s',pid=?3 WHERE id=?4", rusqlite::params![provider, state, pid, id]).unwrap();
         db.execute("INSERT INTO facts(task,key,value) VALUES (?1,'transcript.path',?2)", rusqlite::params![id, path.to_str().unwrap()]).unwrap();
     }
 

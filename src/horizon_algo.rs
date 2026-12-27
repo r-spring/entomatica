@@ -568,7 +568,10 @@ fn score_candidates(candidates: &[CandidateEvidence], headroom: &[ProviderHeadro
         let ecta = if let Some(tpa) = c.tokens_per_accept {
             Some(expected_cost_through_acceptance(tpa, 0, 0, c.intervention_rate_bps))
         } else {
-            c.first_call_tokens.map(|first| expected_cost_through_acceptance(first, miss_bps, c.mean_followup_tokens.unwrap_or(0), c.intervention_rate_bps))
+            match (c.first_call_tokens, c.mean_followup_tokens) {
+                (Some(first), Some(followup)) => Some(expected_cost_through_acceptance(first, miss_bps, followup, c.intervention_rate_bps)),
+                _ => None,
+            }
         };
         let hold_reason = if let Some(ref h) = c.hold { Some(h.clone()) }
             else if let Some(ch) = provider_capacity_hold(&c.provider, headroom) { Some(ch.into()) }

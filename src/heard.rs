@@ -2,13 +2,33 @@
 //! the shared hook pipeline without holding a board transaction while reading files.
 use crate::{agy::{self, Event, Seen}, board::{Board, Step}, hooks::{self, Told}, util::time::now_i64};
 use serde_json::{json, Value};
-use std::{path::{Path, PathBuf}, sync::{mpsc::{self, Receiver, RecvTimeoutError, Sender}, Arc, Mutex}, thread::{self, JoinHandle}, time::{Duration, Instant}};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::{mpsc::{self, Receiver, RecvTimeoutError, Sender}, Arc, Mutex}, thread::{self, JoinHandle}, time::{Duration, Instant, SystemTime}};
 
 const EVERY: Duration = Duration::from_millis(500);
 const SETTLE: Duration = Duration::from_secs(5);
+const REPLY_SETTLE: Duration = Duration::from_secs(2);
+const OWN_AFTER: Duration = Duration::from_secs(20);
+const MATCH_BACKOFF: Duration = Duration::from_secs(2);
 const LATEST: i64 = 120;
 const EARLIEST: i64 = 2;
 const READ: &str = "agy.read";
+
+fn strip_mode_prefix(prompt: &str) -> &str {
+    let mut rest = prompt.trim_start();
+    while rest.starts_with('/') {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let cmd = &rest[..end];
+        if !cmd.eq_ignore_ascii_case("/goal") && !cmd.eq_ignore_ascii_case("/swarm") { break; }
+        rest = rest[end..].trim_start();
+    }
+    rest
+}
+
+fn has_twins(db: &Board, id: u32, prompt: &str, since: i64) -> bool {
+    let stripped = strip_mode_prefix(prompt);
+    db.twins(id, prompt, since).unwrap_or(true)
+        || (stripped != prompt && db.twins(id, stripped, since).unwrap_or(true))
+}
 
 pub const MISSED: &str = "Antigravity's record of this session was not found, so the board cannot say what it is doing";
 pub const DOUBLED: &str = "Two Antigravity records began with this task's prompt, so the board cannot tell which is its own";
@@ -70,15 +90,21 @@ impl Drop for Follower {
 }
 
 enum State {
-    Matching { prompt: String, first: Option<Instant> },
-    Following { conversation: String, position: u64, seen: Option<Seen>, attach: bool, found: bool, unowned: Option<String> },
+    Matching { prompt: String, first: Option<Instant>, last_scan: Option<Instant>, skip: HashMap<String, (Option<SystemTime>, u64)> },
+    Following {
+        conversation: String, position: u64, seen: Option<Seen>, quiet_since: Option<Instant>,
+        followed_at: Instant, attach: bool, found: bool, unowned: Option<String>,
+    },
     Missing, Doubled, Done,
 }
 
 fn follow(mut db: Board, plan: &Plan, id: u32, attempt: u32, stopped: &Receiver<()>) {
     let mut state = match &plan.way {
-        Way::Resume { conversation, position } => State::Following { conversation: conversation.clone(), position: *position, seen: None, attach: false, found: false, unowned: None },
-        Way::Match { prompt } => State::Matching { prompt: prompt.clone(), first: None },
+        Way::Resume { conversation, position } => State::Following {
+            conversation: conversation.clone(), position: *position, seen: None, quiet_since: None,
+            followed_at: Instant::now(), attach: false, found: false, unowned: None,
+        },
+        Way::Match { prompt } => State::Matching { prompt: prompt.clone(), first: None, last_scan: None, skip: HashMap::new() },
         Way::Blind => State::Missing,
     };
     loop {
@@ -90,31 +116,43 @@ fn follow(mut db: Board, plan: &Plan, id: u32, attempt: u32, stopped: &Receiver<
 
 fn look(db: &mut Board, plan: &Plan, id: u32, attempt: u32, state: &mut State, last: bool) {
     let late = last || now_i64() > plan.began + LATEST;
-    if let State::Matching { prompt, first } = state {
-        let found = candidates(db, plan, prompt);
+    if let State::Matching { prompt, first, last_scan, skip } = state {
+        let past_initial = now_i64() > plan.began + 5;
+        let scan_due = late || first.is_some() || !past_initial || last_scan.is_none_or(|at| at.elapsed() >= MATCH_BACKOFF);
+        if !scan_due { return; }
+        *last_scan = Some(Instant::now());
+        let found = candidates(db, plan, prompt, skip);
         if !found.is_empty() { first.get_or_insert_with(Instant::now); }
         if !late && !first.is_some_and(|at| at.elapsed() >= SETTLE) { return; }
-        let twins = db.twins(id, prompt, plan.began - LATEST).unwrap_or(true);
+        let twins = has_twins(db, id, prompt, plan.began - LATEST);
         *state = match (found.as_slice(), twins) {
-            ([only], false) => State::Following { conversation: only.clone(), position: 0, seen: None, attach: late, found: true, unowned: (!late).then(|| prompt.clone()) },
+            ([only], false) => State::Following {
+                conversation: only.clone(), position: 0, seen: None, quiet_since: None,
+                followed_at: Instant::now(), attach: late, found: true, unowned: (!late).then(|| prompt.clone()),
+            },
+            ([_, _, ..], false) => State::Doubled,
             _ => State::Missing,
         };
     }
-    if let State::Following { conversation, attach, unowned, .. } = state {
-        if let Some(prompt) = unowned.take_if(|_| late) {
-            let found = candidates(db, plan, &prompt);
-            let twins = db.twins(id, &prompt, plan.began - LATEST).unwrap_or(true);
+    if let State::Following { conversation, followed_at, attach, unowned, .. } = state {
+        let own_due = late || followed_at.elapsed() >= OWN_AFTER;
+        if let Some(prompt) = unowned.take_if(|_| own_due) {
+            let mut skip = HashMap::new();
+            let found = candidates(db, plan, &prompt, &mut skip);
+            let twins = has_twins(db, id, &prompt, plan.began - LATEST);
             if found.len() == 1 && found[0] == *conversation && !twins { *attach = true; } else { *state = State::Doubled; }
         }
     }
-    if let State::Following { conversation, position, seen, attach, found, .. } = state {
-        let Some(read) = agy::read(&plan.root, conversation, *position, *seen) else {
+    if let State::Following { conversation, position, seen, quiet_since, attach, found, .. } = state {
+        let quiet_ready = quiet_since.is_some_and(|at| at.elapsed() >= REPLY_SETTLE);
+        let Some(read) = agy::read_settled(&plan.root, conversation, *position, *seen, quiet_ready, last) else {
             if !*found && late && (!plan.patient || last) { *state = State::Missing; missing(db, id, attempt, state); }
             return;
         };
+        if *seen != Some(read.seen) { *quiet_since = Some(Instant::now()); }
         (*found, *seen) = (true, Some(read.seen));
         if read.events.is_empty() && read.position == *position && !*attach { return; }
-        let mut told: Vec<Told> = read.events.iter().map(|ev| match (ev, plan.lead.as_deref()) {
+        let mut told_items: Vec<(&'static str, Told)> = read.events.iter().map(|ev| match (ev, plan.lead.as_deref()) {
             (Event::Prompt(p), Some(lead)) => {
                 let (pn, ln) = (p.replace("\r\n", "\n"), lead.replace("\r\n", "\n"));
                 match pn.trim_start().strip_prefix(ln.trim()) {
@@ -126,14 +164,19 @@ fn look(db: &mut Board, plan: &Plan, id: u32, attempt: u32, state: &mut State, l
         }).collect();
         let guard = plan.hub.as_ref().map(|h| h.lock().unwrap_or_else(|e| e.into_inner()));
         if guard.as_deref().is_some_and(|s| matches!(s, HubState::Running | HubState::Waiting)) {
-            for item in &mut told { item.attention = None; }
+            for (_, item) in &mut told_items { item.attention = None; }
         }
-        let reports: Vec<_> = told.iter().map(Told::hooked).collect();
+        let reports: Vec<_> = told_items.iter().map(|(_, item)| item.hooked()).collect();
         let at = json!({ "conversation": conversation, "position": read.position }).to_string();
         let polled = db.polled(id, attempt, &reports, (READ, &at), attach.then_some(conversation.as_str()));
         drop(guard);
         match polled {
-            Ok(true) => (*position, *attach) = (read.position, false),
+            Ok(true) => {
+                (*position, *attach) = (read.position, false);
+                for (name, item) in &told_items {
+                    let _ = hooks::after_ingested(db, "antigravity", id, name, item);
+                }
+            }
             Ok(false) if *attach => *state = State::Missing,
             _ => {}
         }
@@ -141,9 +184,10 @@ fn look(db: &mut Board, plan: &Plan, id: u32, attempt: u32, state: &mut State, l
     missing(db, id, attempt, state);
 }
 
-fn candidates(db: &Board, plan: &Plan, prompt: &str) -> Vec<String> {
+fn candidates(db: &Board, plan: &Plan, prompt: &str, skip: &mut HashMap<String, (Option<SystemTime>, u64)>) -> Vec<String> {
     let claimed = db.sessions().unwrap_or_default();
-    agy::begun(&plan.root, prompt, plan.began - EARLIEST, plan.began + LATEST).into_iter().filter(|c| !claimed.contains(c)).collect()
+    agy::begun_cached(&plan.root, prompt, plan.began - EARLIEST, plan.began + LATEST, skip)
+        .into_iter().filter(|c| !claimed.contains(c)).collect()
 }
 
 fn missing(db: &mut Board, id: u32, attempt: u32, state: &mut State) {
@@ -151,18 +195,18 @@ fn missing(db: &mut Board, id: u32, attempt: u32, state: &mut State) {
     if db.stepped(id, attempt, &Step { text: text.into(), fold: None }).is_ok() { *state = State::Done; }
 }
 
-fn report(event: &Event, folder: &str) -> Told {
-    let said = match event {
-        Event::Prompt(prompt) => json!({ "hook_event_name": "UserPromptSubmit", "prompt": prompt }),
-        Event::Tool { name, input } => json!({ "hook_event_name": "PostToolUse", "tool_name": name, "tool_input": input, "cwd": folder }),
-        Event::Waiting(tool) => json!({ "hook_event_name": "PermissionRequest", "tool_name": tool }),
-        Event::Error(error) => json!({ "hook_event_name": "StopFailure", "error": error }),
-        Event::Ended(reply) => json!({ "hook_event_name": "Stop", "last_assistant_message": reply }),
+fn report(event: &Event, folder: &str) -> (&'static str, Told) {
+    let (name, said) = match event {
+        Event::Prompt(prompt) => ("UserPromptSubmit", json!({ "hook_event_name": "UserPromptSubmit", "prompt": prompt })),
+        Event::Tool { name, input } => ("PostToolUse", json!({ "hook_event_name": "PostToolUse", "tool_name": name, "tool_input": input, "cwd": folder })),
+        Event::Waiting(tool) => ("PermissionRequest", json!({ "hook_event_name": "PermissionRequest", "tool_name": tool })),
+        Event::Error(error) => ("StopFailure", json!({ "hook_event_name": "StopFailure", "error": error })),
+        Event::Ended(reply) => ("Stop", json!({ "hook_event_name": "Stop", "last_assistant_message": reply })),
     };
     let mut told = hooks::told("antigravity", &said);
     (told.turn, told.stop, told.session) = (None, false, None);
     let mut note: Value = serde_json::from_str(&told.note).unwrap_or_else(|_| json!({}));
     note["read"] = json!(true);
     told.note = note.to_string();
-    told
+    (name, told)
 }

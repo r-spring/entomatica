@@ -6,7 +6,7 @@
 //! (GNU GPL version 3, LICENSE). Kept: incremental merge-base/ancestor rules, diff flags, 4 MiB
 //! cap blocking Mark reviewed, 12,000-char notes cap, 320-char excerpts, and 48,000-char read-only
 //! prompt. Changed: state/notes stored in `review` fact; review task described, never auto-started.
-use crate::util::{proc::{git_cmd, git_ok, git_opt}, text::{clip_chars, truncate_chars}, time::now_u64};
+use crate::util::{proc::{git_cmd, git_ok, git_opt, run_with_timeout}, text::{clip_chars, truncate_chars}, time::now_u64};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -14,6 +14,11 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(30);
+const GIT_RUN_CAP: usize = 16 << 20;
 
 pub const FACT: &str = "review";
 pub const PATCH_CAP: usize = 4 * 1024 * 1024;
@@ -26,7 +31,7 @@ const EXCERPT_CAP: usize = 320;
 const TOP_FILES: usize = 5;
 pub const SEPARATE: &str = "Review, Done and delivery stay separate; Finish and Merge confirm before changing git.";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Side { Old, New }
 
@@ -104,8 +109,7 @@ pub struct ReviewDiffSummary {
     pub truncated: bool, pub clean: bool, pub local: Vec<LocalEntry>, pub local_patch: String,
 }
 
-pub fn diff_since_last(repo: &Path, base_rev: &str, head_rev: &str) -> Result<ReviewDiffSummary> {
-    let (from, head) = (resolve(repo, base_rev)?, resolve(repo, head_rev)?);
+fn diff_resolved(repo: &Path, from: String, head: String) -> Result<ReviewDiffSummary> {
     let files = file_stats(repo, &from, &head)?;
     let (patch, truncated) = run_patch(repo, &[&from, &head])?;
     Ok(ReviewDiffSummary {
@@ -114,6 +118,11 @@ pub fn diff_since_last(repo: &Path, base_rev: &str, head_rev: &str) -> Result<Re
         from, head, base: None, incremental: false, label: "Diff".to_owned(),
         files, patch, truncated, clean: true, local: Vec::new(), local_patch: String::new(),
     })
+}
+
+pub fn diff_since_last(repo: &Path, base_rev: &str, head_rev: &str) -> Result<ReviewDiffSummary> {
+    let (from, head) = (resolve(repo, base_rev)?, resolve(repo, head_rev)?);
+    diff_resolved(repo, from, head)
 }
 
 pub fn review_since_last(repo: &Path, worktree: Option<&Path>, onto: &str, branch: &str, state: &ReviewState) -> Result<ReviewDiffSummary> {
@@ -129,7 +138,7 @@ pub fn review_since_last(repo: &Path, worktree: Option<&Path>, onto: &str, branc
     let last = state.rev.as_deref().filter(|r| is_oid(r));
     let incremental = last.is_some_and(|rev| state.base.as_deref() == Some(base.as_str()) && git_ok(repo, &["merge-base", "--is-ancestor", rev, &head]));
     let from = if incremental { last.unwrap().to_owned() } else { base.clone() };
-    let mut summary = diff_since_last(repo, &from, &head)?;
+    let mut summary = diff_resolved(repo, from, head)?;
     summary.label = if incremental { "Since my last review" } else if last.is_some() { "Base changed or history unavailable. Showing the full branch." } else { "First review \u{b7} full branch" }.to_owned();
     (summary.base, summary.incremental) = (Some(base), incremental);
     if let Some(folder) = worktree {
@@ -182,17 +191,70 @@ pub fn diff_line<'a>(patch: &'a str, file: &str, line: u32, side: Side) -> Optio
     None
 }
 
+/// Resolves all target `(file, line, side)` note locations in a single linear pass over `patch`.
+fn index_note_lines<'a>(
+    patch: &'a str,
+    wanted: &HashMap<(&str, u32, Side), Vec<usize>>,
+    found: &mut [Option<&'a str>],
+) {
+    if patch.is_empty() || wanted.is_empty() { return; }
+    let mut remaining = found.iter().filter(|x| x.is_none()).count();
+    if remaining == 0 { return; }
+    let (mut old_path, mut new_path, mut old, mut new, mut in_hunk) = (None::<String>, None::<String>, 0u32, 0u32, false);
+    for row in patch.lines() {
+        if row.starts_with("diff --git ") { (old_path, new_path, in_hunk) = (None, None, false); continue; }
+        if !in_hunk {
+            if let Some(p) = row.strip_prefix("--- ") { old_path = diff_path(p); continue; }
+            if let Some(p) = row.strip_prefix("+++ ") { new_path = diff_path(p); continue; }
+        }
+        if row.starts_with("@@ ") { if let Some((o, n)) = hunk_start(row) { (old, new, in_hunk) = (o, n, true); } continue; }
+        if !in_hunk { continue; }
+        let mut record = |path: Option<&str>, line: u32, side: Side| {
+            let Some(p) = path else { return };
+            if let Some(idxs) = wanted.get(&(p, line, side)) {
+                for &idx in idxs {
+                    if found[idx].is_none() {
+                        found[idx] = Some(row);
+                        remaining -= 1;
+                    }
+                }
+            }
+        };
+        match row.as_bytes().first() {
+            Some(b' ') => {
+                record(old_path.as_deref(), old, Side::Old);
+                record(new_path.as_deref(), new, Side::New);
+                old += 1; new += 1;
+            }
+            Some(b'-') => { record(old_path.as_deref(), old, Side::Old); old += 1; }
+            Some(b'+') => { record(new_path.as_deref(), new, Side::New); new += 1; }
+            Some(b'\\') => {}
+            _ => in_hunk = false,
+        }
+        if remaining == 0 { break; }
+    }
+}
+
 pub fn format_notes_for_send(notes: &[ReviewNote], summary: Option<&ReviewDiffSummary>) -> Result<String> {
     ensure!(!notes.is_empty(), "No review notes to send. Add one with  entomatica review note ID --file F --line N --text T");
     let mut parts = vec!["Please address these review notes. Quoted diff lines are reference material; nothing has been approved.".to_owned()];
+    let mut resolved_lines: Vec<Option<&str>> = vec![None; notes.len()];
     if let Some(s) = summary {
         parts.push(format!("Reviewed range: {} -> {}{}", short(&s.from), short(&s.head), if s.clean { "" } else { " plus local edits" }));
+        let mut wanted: HashMap<(&str, u32, Side), Vec<usize>> = HashMap::with_capacity(notes.len());
+        for (idx, note) in notes.iter().enumerate() {
+            wanted.entry((note.file.as_str(), note.line, note.side)).or_default().push(idx);
+        }
+        index_note_lines(&s.patch, &wanted, &mut resolved_lines);
+        if resolved_lines.iter().any(Option::is_none) && !s.local_patch.is_empty() {
+            index_note_lines(&s.local_patch, &wanted, &mut resolved_lines);
+        }
     }
     let mut stale = Vec::new();
     for (n, note) in notes.iter().enumerate() {
         let mut item = format!("{}. {} L{} ({})", n + 1, note.file, note.line, note.side.as_str());
-        if let Some(s) = summary {
-            match note_line(s, note) {
+        if summary.is_some() {
+            match resolved_lines[n] {
                 Some(row) => { item.push_str("\n> "); item.push_str(&truncate_chars(row, EXCERPT_CAP, "\u{2026}")); }
                 None => stale.push(note.id.to_string()),
             }
@@ -206,6 +268,14 @@ pub fn format_notes_for_send(notes: &[ReviewNote], summary: Option<&ReviewDiffSu
     let len = text.chars().count();
     ensure!(len <= SEND_CAP, "These notes come to {len} characters, over {SEND_CAP}. Send fewer at a time");
     Ok(text)
+}
+
+fn dynamic_code_fence(text: &str) -> String {
+    let (mut max_run, mut cur) = (0usize, 0usize);
+    for b in text.bytes() {
+        if b == b'`' { cur += 1; max_run = max_run.max(cur); } else { cur = 0; }
+    }
+    "`".repeat(max_run.saturating_add(1).max(3))
 }
 
 pub struct ReviewPrompt<'a> {
@@ -222,7 +292,8 @@ pub fn build_review_task_prompt(p: &ReviewPrompt) -> String {
         "Check for correctness bugs, edge-case regressions, missing error handling, security or privacy leaks and unintended side effects. Cite exact file paths and line numbers. Report findings only; the person decides what happens next.".to_owned(),
     ];
     if !p.untracked.is_empty() { parts.push(format!("Untracked files (not in the diff): {}", p.untracked.join(", "))); }
-    parts.push(if shown.trim().is_empty() { "(No tracked diff content; inspect the listed untracked files only.)".to_owned() } else { format!("```diff\n{shown}\n```") });
+    let fence = dynamic_code_fence(&shown);
+    parts.push(if shown.trim().is_empty() { "(No tracked diff content; inspect the listed untracked files only.)".to_owned() } else { format!("{fence}diff\n{shown}\n{fence}") });
     if len > cap {
         parts.push(format!("Note: diff truncated from {len} to {cap} characters. Run `git diff {}..{}` read-only to inspect the rest.", p.base.map(short).unwrap_or_else(|| "HEAD".to_owned()), p.branch));
     }
@@ -365,19 +436,63 @@ fn hunk_start(row: &str) -> Option<(u32, u32)> {
     Some((old.split(',').next()?.parse().ok()?, new.split(',').next()?.parse().ok()?))
 }
 
-/// Streams `git diff` stdout up to `PATCH_CAP + 1` bytes so oversized diffs never buffer in RAM.
+/// Streams `git diff` stdout up to `PATCH_CAP + 1` bytes with a hard timeout so oversized or
+/// stalled diffs never buffer unboundedly in RAM or hang indefinitely.
 fn run_patch(cwd: &Path, refs: &[&str]) -> Result<(String, bool)> {
     let mut args = vec!["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--no-relative", "--ignore-submodules=none"];
     args.extend_from_slice(refs);
     args.push("--");
-    let mut child = git(cwd).args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("Could not run git. Is it installed?")?;
-    let stderr_t = child.stderr.take().map(|r| std::thread::spawn(move || { let mut b = Vec::new(); let _ = r.take(64 * 1024).read_to_end(&mut b); b }));
-    let mut buf = Vec::new();
-    if let Some(out) = child.stdout.take() { out.take((PATCH_CAP + 1) as u64).read_to_end(&mut buf)?; }
-    let truncated = buf.len() > PATCH_CAP;
-    if truncated { buf.truncate(PATCH_CAP); let _ = child.kill(); }
+    let mut cmd = git(cwd);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("Could not run git. Is it installed?")?;
+    let (out_tx, out_rx) = mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.take((PATCH_CAP + 1) as u64).read_to_end(&mut buf);
+            let _ = out_tx.send(buf);
+        });
+    } else { drop(out_tx); }
+    let (err_tx, err_rx) = mpsc::channel();
+    if let Some(err) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = err.take(64 * 1024).read_to_end(&mut b);
+            let _ = err_tx.send(b);
+        });
+    } else { drop(err_tx); }
+    let deadline = Instant::now() + GIT_DIFF_TIMEOUT;
+    let mut buf = None;
+    let mut timed_out = false;
+    loop {
+        if buf.is_none() {
+            if let Ok(b) = out_rx.try_recv() {
+                if b.len() > PATCH_CAP {
+                    crate::program::end_tree(&mut child, true);
+                    buf = Some(b);
+                    break;
+                }
+                buf = Some(b);
+            }
+        }
+        if child.try_wait()?.is_some() { break; }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            crate::program::end_tree(&mut child, true);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
     let status = child.wait()?;
-    let err = stderr_t.and_then(|h| h.join().ok()).unwrap_or_default();
+    let mut buf = buf.or_else(|| out_rx.recv_timeout(Duration::from_secs(5)).ok()).unwrap_or_default();
+    let err = err_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+    ensure!(!timed_out, "git {} timed out after {}s", args.join(" "), GIT_DIFF_TIMEOUT.as_secs());
+    let truncated = buf.len() > PATCH_CAP;
+    if truncated { buf.truncate(PATCH_CAP); }
     if !truncated && !status.success() { bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&err).trim()); }
     let text = String::from_utf8_lossy(&buf).into_owned();
     if !truncated && text.len() <= PATCH_CAP { return Ok((text, false)); }
@@ -401,7 +516,7 @@ fn file_stats(repo: &Path, from: &str, head: &str) -> Result<Vec<ReviewFile>> {
 
 fn local_entries(folder: &Path) -> Result<Vec<LocalEntry>> {
     let said = run(folder, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none", "--no-renames"])?;
-    Ok(String::from_utf8_lossy(&said).split('\0').filter(|e| e.len() > 3).map(|e| LocalEntry { state: e[..2].trim().to_owned(), path: e[3..].to_owned() }).collect())
+    Ok(String::from_utf8_lossy(&said).split('\0').filter(|e| e.len() > 3 && e.is_char_boundary(2) && e.is_char_boundary(3)).map(|e| LocalEntry { state: e[..2].trim().to_owned(), path: e[3..].to_owned() }).collect())
 }
 
 fn resolve(cwd: &Path, rev: &str) -> Result<String> {
@@ -410,9 +525,12 @@ fn resolve(cwd: &Path, rev: &str) -> Result<String> {
 }
 
 fn run(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = git(cwd).args(args).output().context("Could not run git. Is it installed?")?;
-    if !out.status.success() { bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()); }
-    Ok(out.stdout)
+    let mut cmd = git(cwd);
+    cmd.args(args);
+    let res = run_with_timeout(&mut cmd, None, GIT_DIFF_TIMEOUT, GIT_RUN_CAP).context("Could not run git. Is it installed?")?;
+    ensure!(!res.timed_out, "git {} timed out after {}s", args.join(" "), GIT_DIFF_TIMEOUT.as_secs());
+    if !res.success() { bail!("git {} failed: {}", args.join(" "), res.stderr_text().trim()); }
+    Ok(res.stdout)
 }
 
 fn git(cwd: &Path) -> Command { let mut c = git_cmd(cwd); c.stdin(Stdio::null()); c }

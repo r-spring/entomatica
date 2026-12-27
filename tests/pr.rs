@@ -6,6 +6,8 @@
 //! input. No network, no real credential, no real account. Only `git` is real, on a throwaway
 //! repository with a made-up remote.
 
+use entomatica::util;
+
 #[path = "../src/program.rs"]
 #[allow(dead_code)]
 mod program;

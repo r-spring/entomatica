@@ -281,6 +281,8 @@ test('peerDraft: Copy sidebar draft works end to end through the host with draft
 
 const attachDir = path.join(root, '.entomatica', 'attachments');
 test('attachData: a pasted file is written atomically inside .entomatica/attachments and sent back', async () => {
+  const prevTrusted = client.trusted;
+  client.trusted = true;
   const a = fakeWebview('sidebar');
   const detach = client.attach(a, () => false, 'sidebar');
   try {
@@ -299,6 +301,7 @@ test('attachData: a pasted file is written atomically inside .entomatica/attachm
     const line = BoardDrafts.formatAttachmentLines(msg.paths);
     assert.equal(line, `[attached image: ${written}]`);
   } finally {
+    client.trusted = prevTrusted;
     detach();
   }
 });
@@ -308,6 +311,8 @@ test('attachData: over 20 MB is refused and nothing is written', async () => {
   assert.equal(ATTACH_MAX_BYTES, 20 * 1024 * 1024);
   assert.deepEqual(decodeAttachment(Buffer.alloc(ATTACH_MAX_BYTES + 1).toString('base64')), { tooLarge: true });
   assert.equal(decodeAttachment('not base64!'), undefined);
+  const prevTrusted = client.trusted;
+  client.trusted = true;
   const a = fakeWebview('sidebar');
   const detach = client.attach(a, () => false, 'sidebar');
   const had = fs.readdirSync(attachDir).length;
@@ -319,6 +324,7 @@ test('attachData: over 20 MB is refused and nothing is written', async () => {
     assert.equal(fs.readdirSync(attachDir).length, had);
     assert.match(editor.shown.warnings.join('\n'), /Over 20 MB, not attached: big\.png/);
   } finally {
+    client.trusted = prevTrusted;
     detach();
   }
 });
@@ -329,6 +335,8 @@ test('attachData: names that try to be paths are refused, and nothing lands outs
     assert.equal(safeAttachName(bad), undefined, JSON.stringify(bad));
   }
   assert.equal(safeAttachName('shot.png'), 'shot.png');
+  const prevTrusted = client.trusted;
+  client.trusted = true;
   const a = fakeWebview('sidebar');
   const detach = client.attach(a, () => false, 'sidebar');
   const had = fs.readdirSync(attachDir).length;
@@ -342,6 +350,7 @@ test('attachData: names that try to be paths are refused, and nothing lands outs
     for (const p of [path.join(root, 'evil.png'), path.join(root, '.entomatica', 'evil.png'), path.join(scratch, 'evil.png')]) assert.equal(fs.existsSync(p), false, p);
     assert.match(editor.shown.warnings.join('\n'), /not a plain file name/);
   } finally {
+    client.trusted = prevTrusted;
     detach();
   }
 });
@@ -493,22 +502,22 @@ test('handlePlanMessage enforces modal confirm, validates vars/JSON, and stores 
     // Reject bad file and invalid var key.
     await client.handle({ type: 'planPreview', file: '--bad', values: {} }, w);
     assert.match(ofType(w, 'planPreviewResult').at(-1).error, /Invalid plan file path/);
-    await client.handle({ type: 'planPreview', file: 'p.json', values: { 'a=b': '1' } }, w);
+    await client.handle({ type: 'planPreview', file: 'shared/p.json', values: { 'a=b': '1' } }, w);
     assert.match(ofType(w, 'planPreviewResult').at(-1).error, /Invalid plan variable name/);
-    await client.handle({ type: 'planPreview', file: 'p.json', values: { topic: 'ok' } }, w);
+    await client.handle({ type: 'planPreview', file: 'shared/p.json', values: { topic: 'ok' } }, w);
     assert.equal(ofType(w, 'planPreviewResult').at(-1).preview.digest, 'abc123');
     assert.equal(ofType(w, 'planPreviewResult').at(-1).error, null);
 
     // planRun cancelled modal makes no CLI call.
     const beforeRun = calls.length;
     editor.hooks.onWarning = () => undefined;
-    await client.handle({ type: 'planRun', file: 'p.json', values: { topic: 'ok' }, digest: 'abc123' }, w);
+    await client.handle({ type: 'planRun', file: 'shared/p.json', values: { topic: 'ok' }, digest: 'abc123' }, w);
     assert.equal(editor.shown.warningOpts.at(-1).opts.modal, true);
     assert.equal(calls.length, beforeRun);
 
     // planRun confirmed modal handles bad JSON from approve cleanly.
     editor.hooks.onWarning = () => 'Run plan';
-    await client.handle({ type: 'planRun', file: 'p.json', values: { topic: 'ok' }, digest: 'abc123' }, w);
+    await client.handle({ type: 'planRun', file: 'shared/p.json', values: { topic: 'ok' }, digest: 'abc123' }, w);
     assert.match(editor.shown.errors.at(-1), /invalid JSON/i);
 
     // Legacy object migration + prototype key rejection + array planPresets emitted in greet().

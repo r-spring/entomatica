@@ -18,26 +18,38 @@ Entomatica.register({
     return { lead, index, date, stats };
   },
   render(ui, v) {
-    const { box, btn, h, text, title, item, provider, status, view, paint } = ui, saved = new Set(view.saved || []);
-    const reading = ui.tasks.filter((t) => saved.has(t.id)).sort((a, b) => view.saved.indexOf(a.id) - view.saved.indexOf(b.id));
+    const { box, btn, h, text, title, item, provider, status, view, paint } = ui, savedList = view.saved || [], saved = new Set(savedList);
+    const count = ui.model.counts, now = new Date();
+    const savedKey = savedList.join(",");
+    const baseSig = `${view.reading ? 1 : 0}|${savedKey}|${ui.selected?.id || ""}|${ui.board?.sel || ""}|${count["needs-input"]}|${count.review}|${now.toDateString()}|${ui.tasks.map((s) => s._sig || `${s.id}:${s.status}:${s.title}:${s.updatedAt}`).join(";")}`;
+    const orderPos = new Map(savedList.map((id, i) => [id, i]));
+    const reading = view.reading || !v._reading || v._readingSig !== `${savedKey}|${ui.tasks.map((s) => s.id).join(",")}`
+      ? ui.tasks.filter((t) => saved.has(t.id)).sort((a, b) => (orderPos.get(a.id) ?? 0) - (orderPos.get(b.id) ?? 0))
+      : v._reading;
+    v._reading = reading; v._readingSig = `${savedKey}|${ui.tasks.map((s) => s.id).join(",")}`;
     const stories = view.reading ? reading : ui.tasks, lead = stories.includes(ui.selected) ? ui.selected : stories[0], current = stories.indexOf(lead);
     const go = (t, focus = false) => { ui.select(t, focus); ui.scroll(ui.main); };
     ui.scope(stories, lead, go);
-    const count = ui.model.counts, now = new Date();
-    const sig = `${view.reading ? 1 : 0}|${[...saved].join(",")}|${lead?.id || ""}|${ui.board?.sel || ""}|${count["needs-input"]}|${count.review}|${now.toDateString()}|${stories.map((s) => s._sig || `${s.id}:${s.status}:${s.title}:${s.updatedAt}`).join(";")}`;
-    if (v._sig === sig) return;
-    v._sig = sig;
+    if (v._sig === baseSig) return;
+    v._sig = baseSig;
 
     const bookmark = ui.shape("M6 4h12v17l-6-5-6 5Z");
     paint(v.date, text("", now.toLocaleDateString(undefined, { weekday: "long" }), "strong"), text("", now.toLocaleDateString(undefined, { month: "long", day: "numeric", year: "numeric" })));
     paint(v.stats, text("", `${count["needs-input"]} awaiting input`, "strong"), text("", `${count.review} for review`));
+    if (!v.sections) { v.sections = box("ed-sections"); v.index.append(v.sections); }
     const all = btn("All stories", () => ui.set({ reading: false }), "", null, "ed-all"), savedTab = btn(`Reading list (${reading.length})`, () => ui.set({ reading: true }), "", bookmark, "ed-saved");
     all.setAttribute("aria-pressed", String(!view.reading)); savedTab.setAttribute("aria-pressed", String(!!view.reading));
-    paint(v.index, box("ed-sections", all, savedTab), ...stories.map((t, i) => {
-      const entry = title(t, () => go(t), "ed-link", box("ed-headline", text("ed-ordinal", String(i + 1).padStart(2, "0")),
-        box("ed-storyline", box("ed-strap", status(t), saved.has(t.id) ? bookmark.cloneNode(true) : null, ui.age(t.updatedAt, "short")), text("ed-title", t.title, "strong"), text("ed-deck", ui.brief(t).slice(0, 144)))));
-      entry.setAttribute("aria-pressed", String(t === lead)); return item(t, "ed-story", entry);
-    }));
+    paint(v.sections, all, savedTab);
+    if (v.sections.parentNode !== v.index) v.index.prepend(v.sections);
+    const posById = new Map(stories.map((t, i) => [t.id, i]));
+    reconcileKeyed(v.index, stories, (t) => t.id,
+      (t) => `${posById.get(t.id)}|${t === lead ? 1 : 0}|${saved.has(t.id) ? 1 : 0}|${t._sig || `${t.status}:${t.title}:${t.updatedAt}`}`,
+      (t) => {
+        const i = posById.get(t.id);
+        const entry = title(t, () => go(t), "ed-link", box("ed-headline", text("ed-ordinal", String(i + 1).padStart(2, "0")),
+          box("ed-storyline", box("ed-strap", status(t), saved.has(t.id) ? bookmark.cloneNode(true) : null, ui.age(t.updatedAt, "short")), text("ed-title", t.title, "strong"), text("ed-deck", ui.brief(t).slice(0, 144)))));
+        entry.setAttribute("aria-pressed", String(t === lead)); return item(t, "ed-story", entry);
+      }, v.sections);
     if (!lead) { paint(v.lead, box("ed-none", text("", "No saved tasks", "h2"), btn("Show all stories", () => ui.set({ reading: false })))); return; }
     const t = lead, has = saved.has(t.id), step = (n) => go(stories[(current + n + stories.length) % stories.length]);
     const save = btn(has ? "Saved" : "Save for later", () => { has ? saved.delete(t.id) : saved.add(t.id); ui.set({ saved: [...saved] }); ui.remember({ saved: view.saved }); }, "ed-save", bookmark.cloneNode(true), "ed-save");

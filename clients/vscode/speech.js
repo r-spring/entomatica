@@ -9,7 +9,7 @@ const cp = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { isFile, readJson, writeJsonAtomic, readJsonc, reason } = require('./host-util');
+const { isFile, isUncPath, readJson, writeJsonAtomic, readJsonc, reason } = require('./host-util');
 
 const ENGINES = { local: 'Local Whisper', parakeet: 'Local Parakeet', custom: 'Your own program' };
 const SILENCE_MIN = 0.5, SILENCE_MAX = 60, SPEECH_LEVEL = 40;
@@ -77,6 +77,7 @@ function setupProblem(options) {
   const checks = [[`${engine}'s program`, options.executable], ...(options.provider === 'custom' && !options.modelPath ? [] : [[`${engine}'s model`, options.modelPath]])];
   for (const [label, value] of checks) {
     if (!value) missing.push(`${label} is not chosen`);
+    else if (isUncPath(value)) missing.push(`${label} cannot be a network (UNC) path`);
     else if (!path.isAbsolute(value) || !isFile(value)) missing.push(`${label} was not found at ${value}`);
   }
   if (missing.length) return missing.join(', and ');
@@ -245,19 +246,49 @@ function silenceTracker(seconds) {
 function record(options, on, { recorder, tempRoot }) {
   const problem = setupProblem(options);
   if (problem) throw new Error(problem);
-  const rec = cp.spawn(recorder.file, recorder.args, { env: speechEnv(recorder.file), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  const winRec = process.platform === 'win32';
+  const rec = cp.spawn(recorder.file, recorder.args, { env: speechEnv(recorder.file), stdio: [winRec ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true });
+  rec.stdin?.on('error', () => {});
   const capture = trackChild(rec), silence = silenceTracker(options.silenceSeconds);
-  let stopping = false, cancelled = false, bytes = 0, timer, endedAt = 0, wavBuffer = Buffer.allocUnsafe(INITIAL_WAV_CAPACITY), engine;
-  const cancel = () => { cancelled = true; wavBuffer = undefined; clearTimeout(timer); capture.terminate(); engine?.stop(); };
+  let stopping = false, cancelled = false, bytes = 0, timer, pipeTimer, killTimer, endedAt = 0, wavBuffer = Buffer.allocUnsafe(INITIAL_WAV_CAPACITY), engine, recStderr = '';
+  const clearStopTimers = () => { clearTimeout(pipeTimer); clearTimeout(killTimer); pipeTimer = killTimer = undefined; };
+  rec.once('exit', clearStopTimers);
+  rec.once('close', clearStopTimers);
+  const cancel = () => {
+    cancelled = true; wavBuffer = undefined; clearTimeout(timer); clearStopTimers();
+    try { rec.stdin?.end?.(); } catch {}
+    capture.terminate();
+    engine?.stop();
+  };
   const fail = (m) => { if (!cancelled) { cancel(); on.error(m); } };
-  const stop = () => { if (!stopping && !cancelled) { stopping = true; endedAt = Date.now(); clearTimeout(timer); on.transcribing(); capture.terminate(); } return closed; };
+  const stop = () => {
+    if (!stopping && !cancelled) {
+      stopping = true; endedAt = Date.now(); clearTimeout(timer); on.transcribing();
+      if (winRec) {
+        try { rec.stdin?.end?.(); } catch {}
+        pipeTimer = setTimeout(() => {
+          pipeTimer = undefined;
+          try { rec.stdout?.destroy?.(); } catch {}
+          killTimer = setTimeout(() => { killTimer = undefined; capture.terminate(); }, 450);
+          killTimer.unref?.();
+        }, 350);
+        pipeTimer.unref?.();
+      } else {
+        capture.terminate();
+      }
+    }
+    return closed;
+  };
   try { engine = startEngine(options, tempRoot, fail); } catch (err) { cancel(); throw err; }
   rec.once('error', (err) => fail(err?.code === 'ENOENT'
     ? process.platform === 'win32'
       ? `The recorder is not in this sidebar's install (${recorder.file}). It is built from recorder/recorder.cs when the sidebar is packaged on Windows.`
       : 'arecord was not found. Install alsa-utils, then press Dictate again.'
     : 'The microphone recorder could not start. Check that a microphone is connected and allowed.'));
-  rec.stderr?.resume?.();
+  if (rec.stderr) {
+    rec.stderr.setEncoding?.('utf8');
+    rec.stderr.on('data', (t) => { recStderr = (recStderr + String(t)).slice(-4096); });
+  }
   rec.stdout?.on('data', (chunk) => {
     if (cancelled || !wavBuffer) return;
     if (!bytes && !stopping) { silence.reset(); timer = setTimeout(() => void stop(), RECORD_LIMIT_MS); timer.unref?.(); on.recording(); }
@@ -272,7 +303,14 @@ function record(options, on, { recorder, tempRoot }) {
     }
     if ((!stopping && silence.push(chunk)) || bytes >= MAX_AUDIO_BYTES) void stop();
   });
-  rec.once('close', () => { if (!stopping) fail('The microphone recorder stopped by itself. Check the input device and that the microphone is allowed.'); });
+  rec.once('close', () => {
+    if (!stopping) {
+      const detail = recStderr.trim().split(/\r?\n/).pop();
+      fail(detail
+        ? `The microphone recorder stopped by itself: ${detail.slice(0, 240)}`
+        : 'The microphone recorder stopped by itself. Check the input device and that the microphone is allowed.');
+    }
+  });
   const closed = capture.closed.then(async () => {
     try {
       if (cancelled) return;

@@ -20,5 +20,6 @@ pub use db::{
 };
 pub use exchange::{CoverageResult, ExchangeReceipt, PeersView, coverage, peers, receive, share};
 pub use outcomes_io::{
-    CollectSummary, atomic_write, collect_card_outcomes, parse_outcome_json_value, write_once,
+    CollectSummary, atomic_write, collect_card_outcomes, ingest_single_outcome,
+    parse_outcome_json_value, write_once,
 };

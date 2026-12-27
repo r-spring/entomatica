@@ -30,7 +30,11 @@ fn tag(name: &str, color: bool) -> String {
     format!("\x1b[{code}m{padded}\x1b[0m")
 }
 
-pub(crate) fn clean(s: &str) -> String { s.chars().filter(|c| !c.is_control()).collect() }
+fn is_bidi(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+pub(crate) fn clean(s: &str) -> String { s.chars().filter(|&c| !c.is_control() && !is_bidi(c)).collect() }
 
 pub fn show(board: &Snapshot) -> Result<()> {
     let color = interactive() && env::var_os("NO_COLOR").is_none();
@@ -253,7 +257,9 @@ pub fn watch(db: &mut Board) -> Result<()> {
     let (mut last, mut seen, mut looked) = (None, None, std::time::Instant::now());
     loop {
         let version = db.data_version().ok();
-        if last.is_none() || version != seen || looked.elapsed() >= Duration::from_secs(2) {
+        let live_due = looked.elapsed() >= Duration::from_secs(2)
+            && (version.is_none() || last.as_ref().is_some_and(desk::needs_live_poll));
+        if last.is_none() || version != seen || live_due {
             (seen, looked) = (version, std::time::Instant::now());
             let board = db.snapshot()?;
             if last.as_ref() != Some(&board) {

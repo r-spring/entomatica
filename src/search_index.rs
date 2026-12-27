@@ -20,6 +20,8 @@ const CAP_REPLIES: usize = 1_500;
 const CAP_FILES: usize = 80;
 const CAP_IDS: usize = 40;
 const SQL_CHUNK: usize = 500;
+const SYNC_BATCH: usize = 50;
+const MAX_TOMBSTONES_KEEP: usize = 5_000;
 const FIELD_WEIGHTS: [(&str, f64, bool); 5] = [
     ("title", 3.0, true), ("files", 2.0, false), ("prompt", 1.0, true), ("turns", 1.0, true), ("replies", 1.0, true),
 ];
@@ -107,15 +109,46 @@ pub fn ensure_schema_with_backend(conn: &Connection, backend: Backend) -> Result
             commit_sha TEXT NOT NULL DEFAULT '', done_at INTEGER NOT NULL DEFAULT 0,
             deleted INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER, stamp TEXT NOT NULL DEFAULT ''
         );
-        CREATE INDEX IF NOT EXISTS done_index_done_at ON done_index(done_at DESC, task_id DESC);",
+        CREATE INDEX IF NOT EXISTS done_index_done_at ON done_index(done_at DESC, task_id DESC);
+        CREATE TABLE IF NOT EXISTS done_index_stats (task_id INTEGER PRIMARY KEY, doc_len REAL NOT NULL DEFAULT 0.0);
+        CREATE TABLE IF NOT EXISTS done_index_files (file TEXT NOT NULL, task_id INTEGER NOT NULL, PRIMARY KEY (file, task_id)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS done_index_files_task ON done_index_files(task_id);
+        CREATE TABLE IF NOT EXISTS done_index_refs (ref_id TEXT NOT NULL, task_id INTEGER NOT NULL, PRIMARY KEY (ref_id, task_id)) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS done_index_refs_task ON done_index_refs(task_id);",
     ).context("creating done_index table")?;
     let ddl = match backend {
         Backend::Fts5 => "CREATE VIRTUAL TABLE IF NOT EXISTS done_index_fts USING fts5(title, files, prompt, turns, replies, ids, tokenize = 'unicode61 remove_diacritics 2');",
         Backend::InvertedBm25 => "CREATE TABLE IF NOT EXISTS done_index_postings (term TEXT NOT NULL, task_id INTEGER NOT NULL, field TEXT NOT NULL, tf REAL NOT NULL, PRIMARY KEY (term, task_id, field)) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS done_index_postings_task ON done_index_postings(task_id);
-            CREATE TABLE IF NOT EXISTS done_index_stats (task_id INTEGER PRIMARY KEY, doc_len REAL NOT NULL DEFAULT 0.0);",
+            CREATE INDEX IF NOT EXISTS done_index_postings_task ON done_index_postings(task_id);",
     };
     conn.execute_batch(ddl).context("creating done_index backend tables")?;
+    // Backfill lookup tables once when upgrading an existing index.
+    let need_files: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM done_index WHERE files_json <> '[]' AND files_json <> '' AND NOT EXISTS (SELECT 1 FROM done_index_files WHERE task_id = done_index.task_id))",
+        [], |r| r.get(0),
+    ).unwrap_or(false);
+    if need_files {
+        let rows: Vec<(u32, String)> = {
+            let mut s = conn.prepare("SELECT task_id, files_json FROM done_index WHERE files_json <> '[]' AND files_json <> ''")?;
+            let x = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            x
+        };
+        let mut ins = conn.prepare("INSERT OR IGNORE INTO done_index_files (file, task_id) VALUES (?1, ?2)")?;
+        for (tid, raw) in rows { for f in parse_str_list(&raw) { ins.execute(params![f, tid])?; } }
+    }
+    let need_refs: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM done_index WHERE ids_json <> '[]' AND ids_json <> '' AND NOT EXISTS (SELECT 1 FROM done_index_refs WHERE task_id = done_index.task_id))",
+        [], |r| r.get(0),
+    ).unwrap_or(false);
+    if need_refs {
+        let rows: Vec<(u32, String)> = {
+            let mut s = conn.prepare("SELECT task_id, ids_json FROM done_index WHERE ids_json <> '[]' AND ids_json <> ''")?;
+            let x = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            x
+        };
+        let mut ins = conn.prepare("INSERT OR IGNORE INTO done_index_refs (ref_id, task_id) VALUES (?1, ?2)")?;
+        for (tid, raw) in rows { for r in parse_str_list(&raw) { ins.execute(params![r, tid])?; } }
+    }
     Ok(backend)
 }
 
@@ -127,7 +160,7 @@ fn term_args(terms: &[String], include_del: i64) -> Vec<SqlVal> {
 }
 
 pub fn stem(word: &str) -> String {
-    if word.bytes().all(|b| b.is_ascii_digit()) { return word.to_owned(); }
+    if !word.is_ascii() || word.bytes().all(|b| b.is_ascii_digit()) { return word.to_owned(); }
     let mut w = word.to_owned();
     if w.len() > 5 && w.ends_with("ing") { w.truncate(w.len() - 3); }
     else if w.len() > 4 && w.ends_with("ed") { w.truncate(w.len() - 2); }
@@ -143,20 +176,21 @@ pub fn tokenize(text: &str) -> Vec<(String, String)> {
         if raw.is_empty() { return; }
         let (mut parts, mut cur, mut prev_low) = (Vec::new(), String::new(), false);
         for ch in raw.chars() {
-            if prev_low && ch.is_ascii_uppercase() && !cur.is_empty() { parts.push(std::mem::take(&mut cur)); }
+            if prev_low && ch.is_uppercase() && !cur.is_empty() { parts.push(std::mem::take(&mut cur)); }
             cur.push(ch);
-            prev_low = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+            prev_low = ch.is_lowercase() || ch.is_numeric();
         }
         if !cur.is_empty() { parts.push(cur); }
         let mut emit = |piece: &str| {
-            let low = piece.to_ascii_lowercase();
-            if low.len() > 1 && STOP_WORDS.binary_search(&low.as_str()).is_err() { out.push((stem(&low), low)); }
+            let low = piece.to_lowercase();
+            let keep = low.chars().count() > 1 && (!low.is_ascii() || STOP_WORDS.binary_search(&low.as_str()).is_err());
+            if keep { out.push((stem(&low), low)); }
         };
         if parts.len() > 1 { emit(raw); }
         for part in parts { emit(&part); }
         raw.clear();
     };
-    for ch in text.chars() { if ch.is_ascii_alphanumeric() { raw.push(ch); } else { flush(&mut raw, &mut out); } }
+    for ch in text.chars() { if ch.is_alphanumeric() { raw.push(ch); } else { flush(&mut raw, &mut out); } }
     flush(&mut raw, &mut out);
     out
 }
@@ -243,14 +277,31 @@ fn index_prepared_card(conn: &Connection, doc: &DoneCardDoc, p: &PreparedDoc, ba
     .context("upserting done_index row")?;
 
     let files_text = p.files.join(" ");
+    conn.prepare_cached("DELETE FROM done_index_files WHERE task_id = ?1")?.execute(params![doc.task_id])?;
+    if !p.files.is_empty() {
+        let mut ins_f = conn.prepare_cached("INSERT OR IGNORE INTO done_index_files (file, task_id) VALUES (?1, ?2)")?;
+        for f in &p.files { ins_f.execute(params![f, doc.task_id])?; }
+    }
+    conn.prepare_cached("DELETE FROM done_index_refs WHERE task_id = ?1")?.execute(params![doc.task_id])?;
+    if !ids.is_empty() {
+        let mut ins_r = conn.prepare_cached("INSERT OR IGNORE INTO done_index_refs (ref_id, task_id) VALUES (?1, ?2)")?;
+        for r in &ids { ins_r.execute(params![r, doc.task_id])?; }
+    }
     match backend {
         Backend::Fts5 => {
+            let (t_stems, f_stems, p_stems, u_stems, r_stems) = (
+                join_stems(&p.title), join_stems(&files_text), join_stems(&p.prompt), join_stems(&p.turns), join_stems(&p.replies),
+            );
+            let mut doc_len = 0.0;
+            for (stems, &(_, w, lengthy)) in [t_stems.as_str(), f_stems.as_str(), p_stems.as_str(), u_stems.as_str(), r_stems.as_str()].into_iter().zip(&FIELD_WEIGHTS) {
+                if lengthy { doc_len += w * (stems.split_ascii_whitespace().count() as f64); }
+            }
             conn.prepare_cached("DELETE FROM done_index_fts WHERE rowid = ?1")?.execute(params![doc.task_id])?;
             conn.prepare_cached(
                 "INSERT INTO done_index_fts (rowid, title, files, prompt, turns, replies, ids) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?.execute(params![doc.task_id, join_stems(&p.title), join_stems(&files_text), join_stems(&p.prompt),
-                join_stems(&p.turns), join_stems(&p.replies), ids.join(" ").to_ascii_lowercase()])
+            )?.execute(params![doc.task_id, t_stems, f_stems, p_stems, u_stems, r_stems, ids.join(" ").to_ascii_lowercase()])
             .context("updating done_index_fts row")?;
+            conn.prepare_cached("INSERT OR REPLACE INTO done_index_stats (task_id, doc_len) VALUES (?1, ?2)")?.execute(params![doc.task_id, doc_len])?;
         }
         Backend::InvertedBm25 => {
             conn.prepare_cached("DELETE FROM done_index_postings WHERE task_id = ?1")?.execute(params![doc.task_id])?;
@@ -271,14 +322,63 @@ pub fn mark_deleted(conn: &Connection, task_id: u32, deleted_at: i64) -> Result<
     Ok(conn.prepare_cached("UPDATE done_index SET deleted = 1, deleted_at = COALESCE(deleted_at, ?2) WHERE task_id = ?1")?.execute(params![task_id, deleted_at])? > 0)
 }
 
+/// Removes tombstoned rows (and their FTS5/postings/lookup rows) deleted before `before_secs`.
+pub fn prune_tombstones(conn: &Connection, before_secs: i64, backend: Backend) -> Result<usize> {
+    let ids: Vec<u32> = {
+        let mut s = conn.prepare_cached("SELECT task_id FROM done_index WHERE deleted = 1 AND deleted_at IS NOT NULL AND deleted_at < ?1")?;
+        let x = s.query_map(params![before_secs], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        x
+    };
+    purge_ids(conn, &ids, backend)?;
+    Ok(ids.len())
+}
+
+fn purge_ids(conn: &Connection, ids: &[u32], backend: Backend) -> Result<()> {
+    for &id in ids {
+        conn.prepare_cached("DELETE FROM done_index WHERE task_id = ?1")?.execute(params![id])?;
+        conn.prepare_cached("DELETE FROM done_index_stats WHERE task_id = ?1")?.execute(params![id])?;
+        conn.prepare_cached("DELETE FROM done_index_files WHERE task_id = ?1")?.execute(params![id])?;
+        conn.prepare_cached("DELETE FROM done_index_refs WHERE task_id = ?1")?.execute(params![id])?;
+        match backend {
+            Backend::Fts5 => { conn.prepare_cached("DELETE FROM done_index_fts WHERE rowid = ?1")?.execute(params![id])?; }
+            Backend::InvertedBm25 => { conn.prepare_cached("DELETE FROM done_index_postings WHERE task_id = ?1")?.execute(params![id])?; }
+        }
+    }
+    Ok(())
+}
+
 pub fn record_tombstone(conn: &Connection, doc: &DoneCardDoc, deleted_at: i64, backend: Backend) -> Result<String> {
     let mut tomb = doc.clone();
     tomb.deleted = true; tomb.deleted_at = Some(deleted_at);
     index_card(conn, &tomb, backend)
 }
 
+fn sync_needed_readonly(conn: &Connection) -> Result<Option<usize>> {
+    if !table_exists(conn, "tasks").unwrap_or(false) { return Ok(Some(0)); }
+    let need_index: bool = conn.prepare_cached(
+        "SELECT EXISTS(
+            SELECT 1 FROM tasks t LEFT JOIN done_index d ON d.task_id = t.id
+            WHERE t.state = 'done' AND (d.task_id IS NULL OR d.deleted != 0 OR t.updated <= 0 OR d.done_at != t.updated)
+        )",
+    )?.query_row([], |r| r.get(0))?;
+    if need_index { return Ok(None); }
+    let need_tombstone: bool = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM done_index d WHERE d.deleted = 0 AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = d.task_id))",
+    )?.query_row([], |r| r.get(0))?;
+    if need_tombstone { return Ok(None); }
+    let tomb_cnt: usize = conn.prepare_cached("SELECT COUNT(*) FROM done_index WHERE deleted = 1")?.query_row([], |r| r.get(0))?;
+    if tomb_cnt > MAX_TOMBSTONES_KEEP { return Ok(None); }
+    let total: usize = conn.prepare_cached("SELECT COUNT(*) FROM done_index")?.query_row([], |r| r.get(0))?;
+    Ok(Some(total))
+}
+
 pub fn sync_from_board_tables(conn: &Connection, now_secs: i64, backend: Backend) -> Result<SyncCounts> {
     let in_tx = !conn.is_autocommit();
+    if !in_tx {
+        if let Some(total) = sync_needed_readonly(conn)? {
+            return Ok(SyncCounts { indexed: 0, tombstoned: 0, total });
+        }
+    }
     conn.execute_batch(if in_tx { "SAVEPOINT done_index_sync" } else { "BEGIN IMMEDIATE" })?;
     match sync_from_board_tables_inner(conn, now_secs, backend) {
         Ok(c) => { conn.execute_batch(if in_tx { "RELEASE SAVEPOINT done_index_sync" } else { "COMMIT" })?; Ok(c) }
@@ -313,8 +413,8 @@ fn sync_from_board_tables_inner(conn: &Connection, now_secs: i64, backend: Backe
     };
 
     let need_rows: Vec<_> = done_rows.into_iter().filter(|(id, _, _, _, upd)| !matches!(existing.get(id), Some((_, 0, d)) if *upd > 0 && *d == *upd)).collect();
-    if !need_rows.is_empty() {
-        let ids: Vec<u32> = need_rows.iter().map(|r| r.0).collect();
+    for chunk in need_rows.chunks(SYNC_BATCH) {
+        let ids: Vec<u32> = chunk.iter().map(|r| r.0).collect();
         let mut turns_map = load_pair_map(conn, "turns", &ids, "SELECT task, prompt, reply FROM turns WHERE task IN ({ph}) ORDER BY task, id ASC")?;
         let mut events_map = load_pair_map(conn, "events", &ids, "SELECT task, kind, data FROM events WHERE kind IN ('finish','merge','discard') AND task IN ({ph}) ORDER BY task, id DESC")?;
         let mut files_map: HashMap<u32, Vec<String>> = HashMap::new();
@@ -325,7 +425,8 @@ fn sync_from_board_tables_inner(conn: &Connection, now_secs: i64, backend: Backe
                 }
             }
         }
-        for (id, title, prompt, provider, updated) in need_rows {
+        for (id, title, prompt, provider, updated) in chunk {
+            let (id, updated) = (*id, *updated);
             let (mut turns, mut replies) = (Vec::new(), Vec::new());
             for (tp, tr) in turns_map.remove(&id).unwrap_or_default() {
                 if !tp.trim().is_empty() && tp.trim() != prompt.trim() { turns.push(tp); }
@@ -335,7 +436,11 @@ fn sync_from_board_tables_inner(conn: &Connection, now_secs: i64, backend: Backe
             let (outcome, commit_sha) = if let Some((_, data)) = erows.iter().find(|(k, d)| (k == "finish" || k == "merge") && d.contains(" into ")) {
                 ("merged".to_owned(), data.rsplit_once(" at ").map(|(_, r)| r.chars().take_while(char::is_ascii_hexdigit).collect::<String>()).filter(|s| !s.is_empty()))
             } else if erows.iter().any(|(k, _)| k == "discard") { ("discarded".to_owned(), None) } else { ("done".to_owned(), None) };
-            let doc = DoneCardDoc { task_id: id, title, prompt, turns, replies, files: files_map.remove(&id).unwrap_or_default(), outcome, provider, commit_sha, done_at: updated, deleted: false, deleted_at: None };
+            let doc = DoneCardDoc {
+                task_id: id, title: title.clone(), prompt: prompt.clone(), turns, replies,
+                files: files_map.remove(&id).unwrap_or_default(), outcome, provider: provider.clone(),
+                commit_sha, done_at: updated, deleted: false, deleted_at: None,
+            };
             let prepared = prepare_doc(&doc);
             if let Some((s, 0, old_done)) = existing.get(&id) {
                 if s == &prepared.stamp {
@@ -354,6 +459,13 @@ fn sync_from_board_tables_inner(conn: &Connection, now_secs: i64, backend: Backe
             if deleted == 0 && !live_ids.contains(&id) && mark_deleted(conn, id, now_secs)? { counts.tombstoned += 1; }
         }
     }
+    // Bound tombstones so FTS5/postings cannot grow unbounded on long-lived boards.
+    let excess_tombs: Vec<u32> = {
+        let mut s = conn.prepare_cached("SELECT task_id FROM done_index WHERE deleted = 1 ORDER BY COALESCE(deleted_at, 0) DESC, task_id DESC LIMIT -1 OFFSET ?1")?;
+        let x = s.query_map(params![MAX_TOMBSTONES_KEEP as i64], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        x
+    };
+    if !excess_tombs.is_empty() { purge_ids(conn, &excess_tombs, backend)?; }
     counts.total = conn.prepare_cached("SELECT COUNT(*) FROM done_index")?.query_row([], |r| r.get(0))?;
     Ok(counts)
 }
@@ -462,6 +574,7 @@ fn load_features(
             }
         }
         Backend::Fts5 if !written.is_empty() => {
+            let adj_set: HashSet<(&str, &str)> = adj_pairs.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
             for ch in cids.chunks(SQL_CHUNK) {
                 let mut s = conn.prepare(&format!("SELECT rowid, title, files, prompt, turns, replies FROM done_index_fts WHERE rowid IN ({})", placeholders(1, ch.len())))?;
                 let rows = s.query_map(params_from_iter(ch), |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))?;
@@ -477,9 +590,9 @@ fn load_features(
                             if written.contains_key(tok) {
                                 if let Some(slot) = d.tf.get_mut(tok) { *slot += w; } else { d.tf.insert(tok.to_owned(), w); }
                                 if is_t && !d.title_stems.contains(tok) { d.title_stems.insert(tok.to_owned()); }
-                                if rec_p && !adj_pairs.is_empty() {
-                                    if let Some(p) = prev.filter(|p: &&str| written.contains_key(*p)) {
-                                        if adj_pairs.iter().any(|(a, b)| a.as_str() == p && b.as_str() == tok) {
+                                if rec_p && !adj_set.is_empty() {
+                                    if let Some(p) = prev {
+                                        if adj_set.contains(&(p, tok)) {
                                             d.pairs.insert((p.to_owned(), tok.to_owned()));
                                         }
                                     }
@@ -558,15 +671,31 @@ pub fn search(conn: &Connection, query: &str, opts: &SearchOptions, backend: Bac
     }
     cand_ids.extend(&named_ids);
 
-    if !query_refs.is_empty() || !query_files.is_empty() {
-        let mut checks: Vec<(&'static str, String)> = Vec::new();
-        for f in &query_files { checks.push(("files_json", serde_json::to_string(f)?)); }
-        for r in &query_refs { checks.push(("ids_json", serde_json::to_string(r)?)); }
-        let del = if opts.include_deleted { "" } else { "deleted = 0 AND " };
-        for ch in checks.chunks(SQL_CHUNK) {
-            let cond = ch.iter().enumerate().map(|(i, (col, _))| format!("instr({col}, ?{}) > 0", i + 1)).collect::<Vec<_>>().join(" OR ");
-            let mut s = conn.prepare(&format!("SELECT task_id FROM done_index WHERE {del}({cond})"))?;
-            for id in s.query_map(params_from_iter(ch.iter().map(|(_, s)| s.as_str())), |r| r.get::<_, u32>(0))? { cand_ids.insert(id?); }
+    let lookup_cap = opts.limit.saturating_mul(20).clamp(100, 1000) as i64;
+    if !query_files.is_empty() {
+        for ch in query_files.chunks(SQL_CHUNK - 2) {
+            let sql = format!(
+                "SELECT DISTINCT f.task_id FROM done_index_files f JOIN done_index d ON d.task_id = f.task_id \
+                 WHERE f.file IN ({}) AND (?{} = 1 OR d.deleted = 0) ORDER BY d.done_at DESC, d.task_id DESC LIMIT ?{}",
+                placeholders(1, ch.len()), ch.len() + 1, ch.len() + 2
+            );
+            let args: Vec<SqlVal> = ch.iter().map(|s| SqlVal::Text(s.clone()))
+                .chain([SqlVal::Integer(include_del), SqlVal::Integer(lookup_cap)]).collect();
+            let mut s = conn.prepare(&sql)?;
+            for id in s.query_map(params_from_iter(args), |r| r.get::<_, u32>(0))? { cand_ids.insert(id?); }
+        }
+    }
+    if !query_refs.is_empty() {
+        for ch in query_refs.chunks(SQL_CHUNK - 2) {
+            let sql = format!(
+                "SELECT DISTINCT r.task_id FROM done_index_refs r JOIN done_index d ON d.task_id = r.task_id \
+                 WHERE r.ref_id IN ({}) AND (?{} = 1 OR d.deleted = 0) ORDER BY d.done_at DESC, d.task_id DESC LIMIT ?{}",
+                placeholders(1, ch.len()), ch.len() + 1, ch.len() + 2
+            );
+            let args: Vec<SqlVal> = ch.iter().map(|s| SqlVal::Text(s.clone()))
+                .chain([SqlVal::Integer(include_del), SqlVal::Integer(lookup_cap)]).collect();
+            let mut s = conn.prepare(&sql)?;
+            for id in s.query_map(params_from_iter(args), |r| r.get::<_, u32>(0))? { cand_ids.insert(id?); }
         }
     }
     if let Some(ex) = opts.exclude { cand_ids.remove(&ex); }
@@ -575,14 +704,13 @@ pub fn search(conn: &Connection, query: &str, opts: &SearchOptions, backend: Bac
     if candidates.is_empty() { return Ok(Vec::new()); }
     let docs = load_features(conn, backend, candidates, &written, &terms, &adj_pairs)?;
 
-    let avg_len: f64 = if backend == Backend::InvertedBm25 {
-        let sql = if opts.include_deleted { "SELECT AVG(doc_len) FROM done_index_stats" }
-            else { "SELECT AVG(s.doc_len) FROM done_index_stats s JOIN done_index d ON d.task_id = s.task_id WHERE d.deleted = 0" };
-        conn.prepare_cached(sql)?.query_row([], |r| r.get::<_, Option<f64>>(0)).ok().flatten().filter(|v| *v > 0.0).unwrap_or(1.0)
-    } else {
-        let avg = docs.iter().map(|d| d.doc_len).sum::<f64>() / (docs.len() as f64);
-        if avg > 0.0 { avg } else { 1.0 }
-    };
+    let corpus_avg_sql = if opts.include_deleted { "SELECT AVG(doc_len) FROM done_index_stats" }
+        else { "SELECT AVG(s.doc_len) FROM done_index_stats s JOIN done_index d ON d.task_id = s.task_id WHERE d.deleted = 0" };
+    let avg_len: f64 = conn.prepare_cached(corpus_avg_sql)?.query_row([], |r| r.get::<_, Option<f64>>(0)).ok().flatten().filter(|v| *v > 0.0)
+        .unwrap_or_else(|| {
+            let avg = docs.iter().map(|d| d.doc_len).sum::<f64>() / (docs.len() as f64);
+            if avg > 0.0 { avg } else { 1.0 }
+        });
 
     let term_df = corpus_term_df(conn, backend, &terms, include_del)?;
     let pair_idf: HashMap<_, _> = adj_pairs.iter().map(|p| (p.clone(), idf(total_docs, docs.iter().filter(|d| d.pairs.contains(p)).count()))).collect();

@@ -87,6 +87,15 @@ pub fn panel_takes_permission(p: &str) -> bool { spec(p).is_some_and(|s| s.panel
 pub fn takes_ultracode(provider: &str, efforts: &[String]) -> bool {
     provider == "claude" && efforts.iter().any(|e| e == "xhigh")
 }
+pub fn one_sign_in(provider: &str, place: &str, account: &str) -> Result<()> {
+    let acct = account.trim();
+    if place != "panel" || acct.is_empty() || !matches!(provider, "codex" | "grok") { return Ok(()); }
+    let (display, panel) = if provider == "codex" { ("Codex", "Codex's panel") } else { ("Grok", "Grok's panel") };
+    bail!(
+        "{panel} runs on the one {display} sign-in its editor window has, so a task in it cannot use the account {acct}. \
+         Clear the account with  --account \"\"  or open the task in a terminal with  --place held"
+    );
+}
 pub(crate) fn sign_in(p: &str) -> (&'static str, &'static [&'static str]) { spec(p).map_or(("", &[]), |s| (s.env_dir, s.env_keys)) }
 pub fn claude_settings(db: &Board, task: &Task, panel: bool) -> Result<PathBuf> { Ok(claude_settings_with_model(db, task, panel)?.0) }
 pub(crate) fn claude_panel_settings(db: &Board, task: &Task) -> Result<(PathBuf, Option<String>)> { claude_settings_with_model(db, task, true) }
@@ -146,7 +155,9 @@ fn claude_settings_with_model(db: &Board, task: &Task, panel: bool) -> Result<(P
             "Stop": each, "StopFailure": each, "SubagentStart": each, "SubagentStop": each,
         },
     });
-    let guard = crate::fence::guard_for(&task.permission, db.pref(crate::fence::GUARD_PREF)?.as_deref());
+    let user_settings = task.permission.is_empty().then(|| claude_settings_json(&task.account)).flatten();
+    let eff_perm = claude_effective_permission(task, user_settings.as_ref());
+    let guard = crate::fence::guard_for(eff_perm, db.pref(crate::fence::GUARD_PREF)?.as_deref());
     if guard { settings["env"][crate::fence::GUARD_ENV] = json!("1"); }
     if task.isolated || guard {
         if let Some(before) = settings["hooks"]["PreToolUse"].as_array_mut() {
@@ -184,8 +195,11 @@ pub(crate) fn codex_wsl(pref: Option<&str>) -> Option<Option<String>> {
     let v = if cfg!(windows) { pref.map(str::trim).filter(|s| !s.is_empty())? } else { return None };
     match text::parse_bool_pref(v) { Some(false) => None, Some(true) => Some(None), None => Some(Some(v.to_owned())) }
 }
-fn in_wsl(distro: Option<&str>, args: &[String]) -> Result<crate::wsl::WslCommandSpec> {
-    let mut spec = crate::wsl::wsl_codex_command(distro.unwrap_or("default"), args, None, program::find(OsStr::new("wsl")).ok().as_deref())?;
+fn in_wsl(distro: Option<&str>, args: &[String], unset: &[String]) -> Result<crate::wsl::WslCommandSpec> {
+    let unset_refs: Vec<&str> = unset.iter().map(String::as_str).collect();
+    let mut spec = crate::wsl::wsl_codex_command_unsetting(
+        distro.unwrap_or("default"), args, None, program::find(OsStr::new("wsl")).ok().as_deref(), &unset_refs,
+    )?;
     if distro.is_none() { spec.args.drain(..2); }
     Ok(spec)
 }
@@ -195,13 +209,26 @@ pub fn claude_permission(word: &str) -> Result<Option<&'static str>> {
         other => bail!("Unknown permission {other}. Use one of: {}", PERMISSIONS.join(", ")),
     }))
 }
+fn claude_settings_json(account: &str) -> Option<Value> {
+    home::claude_dir(account)
+        .and_then(|d| fs::read_to_string(d.join("settings.json")).ok())
+        .and_then(|t| serde_json::from_str::<Value>(text::strip_bom(&t)).ok())
+}
+fn claude_effective_permission<'a>(task: &'a Task, settings: Option<&'a Value>) -> &'a str {
+    if !task.permission.is_empty() { return &task.permission; }
+    match settings.and_then(|s| s["permissions"]["defaultMode"].as_str()).unwrap_or_default() {
+        "bypassPermissions" => "bypass",
+        "acceptEdits" => "edits",
+        "manual" | "default" => "ask",
+        other => other,
+    }
+}
 fn offers_bypass(task: &Task) -> bool {
-    let Some(s) = home::claude_dir(&task.account).and_then(|d| fs::read_to_string(d.join("settings.json")).ok())
-        .and_then(|t| serde_json::from_str::<Value>(text::strip_bom(&t)).ok()) else { return false };
-    let mode = if task.permission.is_empty() { s["permissions"]["defaultMode"].as_str().unwrap_or_default() } else { &task.permission };
+    let Some(s) = claude_settings_json(&task.account) else { return false };
+    let mode = claude_effective_permission(task, Some(&s));
     #[cfg(unix)] let is_root = unsafe { libc::geteuid() == 0 }; // SAFETY: read-only syscall.
     #[cfg(not(unix))] let is_root = false;
-    s["skipDangerousModePermissionPrompt"] == true && !matches!(mode, "plan" | "bypass") && !is_root
+    s["skipDangerousModePermissionPrompt"] == true && !matches!(mode, "plan" | "bypass" | "bypassPermissions") && !is_root
 }
 pub fn codex_limits(word: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match word {
@@ -258,8 +285,11 @@ pub fn identity(db: &Board, task: u32, attempt: u32) -> Vec<(String, String)> {
 pub fn environment(db: &Board, task: &Task) -> Result<(Vec<(String, String)>, Vec<String>)> {
     let mut set = identity(db, task.id, task.attempt);
     ensure!(task.account.is_empty() || !sign_in(&task.provider).0.is_empty(), "{} has one sign-in for the whole computer. Clear this task's account", task.provider);
-    let (signed, unset) = sign_in_env(&task.provider, &task.account)?;
+    let (signed, mut unset) = sign_in_env(&task.provider, &task.account)?;
     set.extend(signed);
+    if task.provider == "claude" && !unset.iter().any(|k| k == "CLAUDECODE") {
+        unset.push("CLAUDECODE".to_owned());
+    }
     Ok((set, unset))
 }
 
@@ -281,9 +311,23 @@ pub fn agy_mode_prefix_for(goal: bool, swarm: bool, prompt: &str) -> String {
 pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
     ensure!(!task.provider.is_empty(), "Task #{} has no provider. Set one with  entomatica edit {} --provider claude,  or name a program after --", task.id, task.id);
     ensure!(task.permission.is_empty() || PERMISSIONS.contains(&task.permission.as_str()), "Unknown permission {}. Use one of: {}", task.permission, PERMISSIONS.join(", "));
+    let supported = permissions(&task.provider);
+    if !task.permission.is_empty() && !supported.is_empty() {
+        ensure!(
+            supported.iter().any(|(w, ..)| *w == task.permission),
+            "Permission {} is not supported for {}. Use one of: {}",
+            task.permission,
+            task.provider,
+            supported.iter().map(|(w, ..)| *w).collect::<Vec<_>>().join(", ")
+        );
+    }
     let (mut env, unset) = environment(db, task)?;
-    if task.provider == "claude" && crate::fence::guard_for(&task.permission, db.pref(crate::fence::GUARD_PREF)?.as_deref()) {
-        env.push((crate::fence::GUARD_ENV.to_owned(), "1".to_owned()));
+    if task.provider == "claude" {
+        let user_settings = task.permission.is_empty().then(|| claude_settings_json(&task.account)).flatten();
+        let eff_perm = claude_effective_permission(task, user_settings.as_ref());
+        if crate::fence::guard_for(eff_perm, db.pref(crate::fence::GUARD_PREF)?.as_deref()) {
+            env.push((crate::fence::GUARD_ENV.to_owned(), "1".to_owned()));
+        }
     }
     let (prompt, resume) = (task.prompt.trim(), !task.session.is_empty());
     let (mut args, mut session): (Vec<String>, Option<String>) = (Vec::new(), None);
@@ -309,13 +353,23 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
             if let Some((a, s, r)) = codex_limits(&task.permission) {
                 args.extend(["-a".into(), a.into(), "-s".into(), s.into(), "-c".into(), format!("approvals_reviewer=\"{r}\"")]);
             }
-            let mut eng = forward(&engine()?);
-            if wsl.is_some() { eng = crate::wsl::to_wsl(&eng, distro)?; }
-            let cmd = if wsl.is_some() { format!("{} hook codex", text::posix_single_quote(&eng)) }
-                else if eng.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '\'' | '$' | '`' | ';')) { format!("\"{}\" hook codex", eng.replace('\\', "\\\\").replace('"', "\\\"")) }
-                else { format!("{eng} hook codex") };
+            let raw_eng = plain(&engine()?);
+            let eng = if wsl.is_some() {
+                crate::wsl::to_wsl(&raw_eng.to_string_lossy(), distro)?
+            } else {
+                forward(&raw_eng)
+            };
+            let cmd = if wsl.is_some() || !cfg!(windows) {
+                format!("{} hook codex", text::posix_single_quote(&eng))
+            } else {
+                ensure!(
+                    !eng.chars().any(|c| c.is_control() || matches!(c, '"' | '%' | '!')),
+                    "Engine path cannot be safely quoted for Codex hooks on Windows: {eng}"
+                );
+                format!("\"{eng}\" hook codex")
+            };
             let line = toml_escaped(&cmd);
-            for ev in ["SessionStart", "UserPromptSubmit", "PostToolUse", "PermissionRequest", "Stop", "Interrupt"] {
+            for ev in ["SessionStart", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "Stop", "StopFailure", "Interrupt"] {
                 args.extend(["-c".into(), format!("hooks.{ev}=[{{matcher=\"*\",hooks=[{{type=\"command\",command=\"{line}\"}}]}}]")]);
             }
             if resume { args.extend(["-c".into(), "tui.resume_cwd=\"current\"".into(), task.session.clone()]); }
@@ -325,7 +379,7 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
             }
             match &wsl {
                 Some(d) => {
-                    let s = in_wsl(d.as_deref(), &args)?;
+                    let s = in_wsl(d.as_deref(), &args, &unset)?;
                     args = s.args;
                     let present: std::collections::HashSet<String> = env.iter().map(|(k, _)| k.clone()).collect();
                     env.push(("WSLENV".into(), crate::wsl::wsl_env(env::var("WSLENV").ok().as_deref(), &present, &["ENTOMATICA_PROJECT", "CODEX_HOME"], &["ENTOMATICA_TASK", "ENTOMATICA_ATTEMPT"])));
@@ -357,8 +411,13 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
                     }
                 }
             }
-            if let Some(f) = match task.permission.as_str() { "edits" => Some("--mode=accept-edits"), "auto" => Some("--mode=auto"), "plan" => Some("--mode=plan"), "bypass" => Some("--dangerously-skip-permissions"), _ => None } {
-                args.push(f.into());
+            match task.permission.as_str() {
+                "" => {}
+                "edits" => args.push("--mode=accept-edits".into()),
+                "auto" => args.push("--mode=auto".into()),
+                "plan" => args.push("--mode=plan".into()),
+                "bypass" => args.push("--dangerously-skip-permissions".into()),
+                other => bail!("Permission {other} is not supported for antigravity. Use one of: edits, plan, auto, bypass"),
             }
             if !prompt.is_empty() && !resume {
                 let prefix = agy_mode_prefix_for(task.goal_mode, task.swarm_mode, prompt);

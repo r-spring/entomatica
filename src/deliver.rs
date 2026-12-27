@@ -106,8 +106,21 @@ fn bring(project: &Path, id: u32, title: &str, turns: u32, target: Target, progr
 }
 
 pub fn deliver(db: &mut Board, id: u32, asked: Asked) -> Result<u8> {
+    crate::home::require(db)?;
     let title = db.task(id)?.title;
-    let target = Target::parse(&db.deliver_target()?);
+    let blocks_push = crate::vault::blocks_remote_push(db)? || crate::vault::load_config(db)?.is_some();
+    let mut target = Target::parse(&db.deliver_target()?);
+    if blocks_push {
+        match target {
+            Target::Remote => bail!("Refusing remote delivery for task #{id}: a vault destination is configured for this board (remote git pushes are suppressed)."),
+            Target::Both => {
+                println!("Skipping remote push for task #{id} because a vault destination is configured for this board; delivering locally only.");
+                target = Target::Local;
+            }
+            Target::Local => {}
+        }
+    }
+    let _finish_lock = finish::acquire_finish_lock(db.state_dir())?;
     let turns = match db.claim_delivery(id, asked)? {
         Claimed::NotDue(why) => { println!("Task #{id} is not due for delivery: {why}."); return Ok(0); }
         Claimed::Go { turns } => turns,
@@ -200,6 +213,7 @@ mod tests {
         let res = (|| -> Result<()> {
             Board::init(&project, 4)?;
             let mut db = Board::open(&project)?;
+            crate::home::trust(&db)?;
             let id = db.add(Some("Auto sync task"), true, true, &Fields::default())?;
             db.set_every_all(1)?;
             assert_eq!(db.task(id)?.deliver, Some(1));

@@ -387,6 +387,7 @@ test('browser branch mounts BoardPlanSetup.open/setPreview/setPresets inside a d
   // Moving a step is an edit made by a button: a click outside the dialog no longer closes it.
   api.controller.element.closest = (tag) => (tag === 'dialog' ? api.dialog : null);
   assert.equal(api.dialog.getAttribute('closedby'), null, 'left as openDialog set it until then');
+  api.dialog.find((n) => n.getAttribute('role') === 'tab' && n.textContent === 'Order').dispatch('click');
   api.dialog.find((n) => n.tagName === 'BUTTON' && n.textContent === 'Down' && !n.disabled).dispatch('click');
   assert.equal(api.dialog.getAttribute('closedby'), 'closerequest');
 
@@ -418,6 +419,7 @@ test('Run plan waits until every step has an agent, and says which have none', (
   const status = setup.element.find((n) => n.getAttribute('role') === 'status' && n.textContent.startsWith('Choose'));
   assert.equal(status.textContent, 'Choose an agent for a.');
   assert.equal(run.disabled, true);
+  setup.element.find((n) => n.getAttribute('role') === 'tab' && n.textContent === 'Steps').dispatch('click');
   const agent = setup.element.find((n) => n.tagName === 'SELECT' && n.getAttribute('aria-label') === 'Agent (a)');
   agent.value = 'claude';
   agent.dispatch('change');

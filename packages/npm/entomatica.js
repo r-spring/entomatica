@@ -8,7 +8,22 @@ const os = require('os');
 const path = require('path');
 
 const WINDOWS = process.platform === 'win32';
-const folder = path.join(process.env.ENTOMATICA_NPM_BIN || path.join(__dirname, 'bin'), `${process.platform}-${process.arch}`);
+// ENTOMATICA_NPM_BIN is a test-only override used by packages/npm/test.js.
+let binBase = path.join(__dirname, 'bin');
+if (process.env.ENTOMATICA_NPM_BIN) {
+  const rawOverride = process.env.ENTOMATICA_NPM_BIN.trim();
+  if (/^(?:\\\\|\/\/)/.test(rawOverride)) {
+    console.error('Entomatica: refusing UNC path in ENTOMATICA_NPM_BIN.');
+    process.exit(1);
+  }
+  const resolved = path.resolve(rawOverride);
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+    console.error(`Entomatica: ENTOMATICA_NPM_BIN does not name an existing directory: ${resolved}`);
+    process.exit(1);
+  }
+  binBase = resolved;
+}
+const folder = path.resolve(binBase, `${process.platform}-${process.arch}`);
 const programs = ['entomatica', 'entomatica-claude', 'entomatica-codex', 'entomatica-grok'].map((name) => path.join(folder, WINDOWS ? name + '.exe' : name));
 
 if (!fs.existsSync(programs[0])) {

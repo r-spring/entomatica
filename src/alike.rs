@@ -2,6 +2,7 @@
 //! Adapted from `duplicateSignals` and `findDuplicateCards` in `tools/board.js`, r-spring/entomatical
 //! `development/entomatica` @ 1a7e7f0 (GNU GPL version 3). Regex-free Rust with binary-searched stopwords.
 use crate::board::Task;
+use crate::util::text::clip_chars;
 use std::collections::BTreeSet;
 
 const COMMON: &[&str] = &[
@@ -18,7 +19,7 @@ const PREFIXES: [&str; 5] = ["fr", "bug", "gap", "m", "issue"];
 const STANDARDS: [&str; 14] = ["utf", "sha", "md", "iso", "rfc", "gpt", "tls", "ssl", "aes", "rsa", "http", "ipv", "cp", "es"];
 
 #[derive(Default)]
-struct Signals { ids: BTreeSet<String>, paths: BTreeSet<String>, words: BTreeSet<String> }
+struct Signals { ids: BTreeSet<String>, paths: BTreeSet<String>, words: BTreeSet<String>, body_words: BTreeSet<String> }
 
 pub struct Hit { pub id: u32, pub title: String, pub state: String, pub reasons: Vec<String>, score: usize }
 
@@ -61,7 +62,11 @@ fn signals(text: &str) -> Signals {
         if let Some(p) = path_like(token) { found.paths.insert(p); }
         after_id = raw.eq_ignore_ascii_case("id:");
     }
-    found.words = words(text.lines().next().unwrap_or_default());
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    found.words = words(first);
+    if !rest.is_empty() {
+        found.body_words = words(&clip_chars(rest, 500));
+    }
     found
 }
 
@@ -81,10 +86,10 @@ pub fn holds_word(low: &str, phrase: &str) -> bool {
 }
 
 pub fn overlap(title: &str, prompt: &str, tasks: &[Task], parent: Option<u32>) -> Vec<Hit> {
-    let draft = signals(&format!("{title}\n{prompt}"));
-    if draft.ids.is_empty() && draft.paths.is_empty() && draft.words.len() < 3 { return Vec::new(); }
+    let draft = signals(&format!("{title}\n{}", clip_chars(prompt, 4096)));
+    if draft.ids.is_empty() && draft.paths.is_empty() && draft.words.len() < 3 && draft.body_words.len() < 4 { return Vec::new(); }
     let mut hits: Vec<Hit> = tasks.iter().filter(|t| t.state != "done" && Some(t.id) != parent).filter_map(|task| {
-        let other = signals(&format!("{}\n{}", task.title, task.prompt.lines().next().unwrap_or_default()));
+        let other = signals(&format!("{}\n{}", task.title, clip_chars(&task.prompt, 4096)));
         let (mut reasons, mut score) = (Vec::new(), 0);
         fn shared<'a>(a: &'a BTreeSet<String>, b: &'a BTreeSet<String>) -> Vec<&'a str> { a.intersection(b).map(String::as_str).collect() }
         let (ids, paths, wds) = (shared(&draft.ids, &other.ids), shared(&draft.paths, &other.paths), shared(&draft.words, &other.words));
@@ -93,6 +98,12 @@ pub fn overlap(title: &str, prompt: &str, tasks: &[Task], parent: Option<u32>) -
         if wds.len() >= 3 && wds.len() * 2 >= draft.words.len().min(other.words.len()) {
             reasons.push(format!("the words {}", wds.iter().take(4).copied().collect::<Vec<_>>().join(", ")));
             score += wds.len();
+        } else {
+            let body = shared(&draft.body_words, &other.body_words);
+            if body.len() >= 4 && body.len() * 3 >= draft.body_words.len().min(other.body_words.len()) * 2 {
+                reasons.push(format!("the words {}", body.iter().take(4).copied().collect::<Vec<_>>().join(", ")));
+                score += body.len();
+            }
         }
         (score > 0).then(|| Hit { id: task.id, title: task.title.clone(), state: task.state.clone(), reasons, score })
     }).collect();

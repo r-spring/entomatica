@@ -3,12 +3,12 @@
   .ag-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; min-width: 0; }
   .ag-tree { border: 1px solid var(--hair); border-radius: 4px; padding: 3px 0; max-height: 46vh; overflow-y: auto; }
   .ag-row { display: flex; align-items: stretch; min-width: 0; font-size: 12px; line-height: 18px; contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 24px;
-    > .ag-fold { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 24px; min-height: 0 !important; padding: 0 !important; border: 0; background: none; color: var(--muted); .ic { width: 11px; height: 11px; } }
+    > .ag-fold { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 24px; min-height: 0; padding: 0; border: 0; background: none; color: var(--muted); .ic { width: 11px; height: 11px; } }
     > button.ag-fold:hover { color: var(--fg); background: none; }
     &.s-done .ag-t { color: var(--muted); } &.s-needs .ag-word { color: var(--needs); } > .b-danger { align-self: center; flex: none; margin-right: 4px; } }
-  .card .ag-row > button.ag-fold { border-color: transparent !important; background: none !important; }
-  .ag-row > .ag-open, .card .ag-row > button.ag-open { flex: 1; display: flex; align-items: flex-start; gap: 6px; min-width: 0; min-height: 24px !important; padding: 3px 7px 3px 2px !important;
-    border: 0 !important; border-radius: 3px; background: none; color: var(--fg); font: inherit; text-align: left; cursor: pointer;
+  .card .ag-row > button.ag-fold { border-color: transparent; background: none; }
+  .ag-row > .ag-open, .card .ag-row > button.ag-open { flex: 1; display: flex; align-items: flex-start; gap: 6px; min-width: 0; min-height: 24px; padding: 3px 7px 3px 2px;
+    border: 0; border-radius: 3px; background: none; color: var(--fg); font: inherit; text-align: left; cursor: pointer;
     &:hover { background: var(--sec); } > .sti { flex: none; height: 18px; display: inline-flex; align-items: center; .ic { width: 13px; height: 13px; } } }
   .ag-g { display: flex; flex: none; > i { position: relative; width: 13px; flex: none; }
     > :is(.v, .b)::before { content: ""; position: absolute; left: 6px; top: 0; bottom: 0; border-left: 1px solid var(--hair2); }
@@ -28,7 +28,7 @@
   .ag-log { max-height: 68vh; min-height: 120px; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--hair); border-radius: 4px; padding: 8px 10px; font-size: 13px; line-height: 1.45; &:focus-visible { outline: 1px solid var(--focus); } }
   .ag-top { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; &:not(:empty) { margin-bottom: 8px; } }
   .ag-list { display: flex; flex-direction: column; gap: 7px; }
-  .ag-e { min-width: 0; contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 32px;
+  .ag-e { min-width: 0; contain: layout style;
     time { margin-left: auto; flex: none; color: var(--muted); font-size: 11px; font-weight: 400; font-variant-numeric: tabular-nums; }
     > summary { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 1px 4px; border-radius: 3px; cursor: pointer; color: var(--muted); font-size: 12px; list-style: none;
       &:hover { background: var(--sec); color: var(--fg); } > .ic { width: 12px; height: 12px; flex: none; } > b { flex: none; color: var(--fg); font-weight: 600; } }

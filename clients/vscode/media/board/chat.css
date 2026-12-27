@@ -26,7 +26,7 @@
   .cb-pri-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--strong); cursor: pointer; white-space: nowrap; }
   .cb-extra { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
   .cb-target-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--hair2); background: var(--sec); font-size: 11px; color: var(--strong); }
-  .cb-chip-x { all: unset; cursor: pointer; font-weight: 700; color: var(--muted); padding: 0 2px; &:hover { color: var(--strong); } }
+  .cb-chip-x { all: unset; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; min-width: 20px; min-height: 20px; font-weight: 700; color: var(--muted); padding: 0 2px; border-radius: 999px; &:hover { color: var(--strong); } &:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; } }
   .cb-hint { font-size: 11px; color: var(--needs); } .cb-compose-row { display: flex; align-items: flex-end; gap: 6px; }
   .cb-input { flex: 1; min-width: 0; resize: vertical; min-height: 44px; max-height: 120px; padding: 6px 8px; font-size: 12px; }
   :is(.cb-input, .cb-select):focus { border-color: var(--focus); outline: none; }

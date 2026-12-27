@@ -162,12 +162,12 @@ test('Run plan queues only the plan that was previewed: one that changed since i
   w.reply = (argv) => (argv[0] === 'plans' && argv[1] === 'approve' ? { out: JSON.stringify({ snapshot: 'C:/work/site/.entomatica/plans/runs/1', digest }) } : {});
   // The plan's file was edited, by a session say, between the preview and the click.
   digest = 'bbb222';
-  await w.client.handle({ type: 'planRun', file: 'ship.md', values: {}, digest: 'aaa111' }, page);
+  await w.client.handle({ type: 'planRun', file: 'shared/ship.plan.json', values: {}, digest: 'aaa111' }, page);
   assert.deepEqual(w.sent('plans', 'run'), [], 'a plan nobody has seen is not queued');
   assert.match(w.shown.errors.map((said) => said.text).join('\n'), /changed since its preview/);
   // As it was previewed, it runs; so does one run without a preview, whose question names no digest.
-  await w.client.handle({ type: 'planRun', file: 'ship.md', values: {}, digest: 'bbb222' }, page);
-  await w.client.handle({ type: 'planRun', file: 'ship.md', values: {}, digest: null }, page);
+  await w.client.handle({ type: 'planRun', file: 'shared/ship.plan.json', values: {}, digest: 'bbb222' }, page);
+  await w.client.handle({ type: 'planRun', file: 'shared/ship.plan.json', values: {}, digest: null }, page);
   assert.equal(w.sent('plans', 'run').length, 2);
 });
 
@@ -222,11 +222,12 @@ test('Run a plan\u2026 lists the project\u2019s plans, opens the one picked, and
 
 test('A pull request read once stays on its task\u2019s card, and nothing asks the remote by itself', async (t) => {
   const w = open(t);
-  const page = w.page();
+  const page = w.page(() => true);
   const pr = (number, branch, more) => ({ number, title: 'PR ' + number, state: 'OPEN', headRefName: branch, host: 'github', url: 'https://github.com/x/y/pull/' + number, ...more });
   const task = (id, more) => ({ id, title: 'Task ' + id, state: 'review', isolated: true, attempt: 1, ...more });
   w.client.state = { mode: 'board' };
   w.client.board = { tasks: [task(3), task(4, { isolated: false }), task(5)] };
+  w.client.indexBoard(w.client.board);
   // The list the person opened: the newest from a task's own branch is its own.
   w.reply = (argv) => (argv[1] === 'list'
     ? { out: JSON.stringify({ repo: null, prs: [pr(12, 'entomatica/3'), pr(9, 'entomatica/3', { state: 'CLOSED' }), pr(10, 'entomatica/4'), pr(11, 'entomatica/99'), pr(8, 'fix-nav')] }) } : {});

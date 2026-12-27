@@ -469,20 +469,34 @@ const BoardTheme = (() => {
     const drawn = drawnColors([...inputs].filter(([k, { swatch }]) => swatch && !draft.properties[k]).map(([k]) => TOKENS[k]));
     for (const [k, { swatch }] of inputs) if (swatch) swatch.value = (draft.properties[k] || drawn[TOKENS[k]] || "#000000").slice(0, 7);
   }
-  let sampleCtx = null;
+  let sampleCtx = null, drawnCacheKey = "", drawnCache = new Map();
   function drawnColors(names) {
     const out = {};
     if (!sampleCtx) sampleCtx = el("canvas", { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
     const ctx = sampleCtx;
     if (!ctx) return out;
-    const probe = el("span", { hidden: true });
-    boardRoot.append(probe);
-    const paint = (n) => { probe.style.color = `var(${n})`; ctx.fillStyle = getComputedStyle(probe).color; ctx.fillRect(0, 0, 1, 1); };
-    for (const n of new Set(names)) {
-      ctx.clearRect(0, 0, 1, 1); paint("--bg"); paint(n);
-      out[n] = "#" + [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3).map((x) => x.toString(16).padStart(2, "0")).join("");
+    const key = `${themeRev}|${kind()}|${typeof partsSig === "function" ? partsSig() : ""}`;
+    if (key !== drawnCacheKey) { drawnCacheKey = key; drawnCache.clear(); }
+    const unique = [...new Set(names.filter(Boolean))];
+    const missing = unique.filter((n) => !drawnCache.has(n));
+    if (missing.length) {
+      const needBg = !drawnCache.has("--bg") && !missing.includes("--bg");
+      const toRead = needBg ? ["--bg", ...missing] : missing;
+      const frag = document.createDocumentFragment();
+      const probes = toRead.map((n) => { const probe = el("span", { hidden: true }); probe.style.color = `var(${n})`; frag.append(probe); return [n, probe]; });
+      boardRoot.append(frag);
+      const computed = probes.map(([n, probe]) => [n, getComputedStyle(probe).color]);
+      for (const [, probe] of probes) probe.remove();
+      const bgColor = computed.find(([n]) => n === "--bg")?.[1] || drawnCache.get("--bg:raw") || "";
+      if (bgColor) drawnCache.set("--bg:raw", bgColor);
+      for (const [n, color] of computed) {
+        ctx.clearRect(0, 0, 1, 1);
+        if (bgColor) { ctx.fillStyle = bgColor; ctx.fillRect(0, 0, 1, 1); }
+        ctx.fillStyle = color; ctx.fillRect(0, 0, 1, 1);
+        drawnCache.set(n, "#" + [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3).map((x) => x.toString(16).padStart(2, "0")).join(""));
+      }
     }
-    probe.remove();
+    for (const n of unique) out[n] = drawnCache.get(n);
     return out;
   }
   const fail = (m, t) => { showError(m); (m.startsWith("name:") ? nameInput : t).focus(); };
@@ -490,7 +504,10 @@ const BoardTheme = (() => {
   function submit(action) {
     if (!draft) return;
     showError();
-    if (action === "save" && same() && !draft.id) { saveLook({ palette: draft.choice }); status.textContent = "Theme saved."; picker.focus(); return; }
+    if (action === "save" && same() && !draft.id) {
+      saveLook({ palette: draft.choice, parts: partsBeside(source({ palette: draft.choice }, kind())[0]) });
+      status.textContent = "Theme saved."; picker.focus(); return;
+    }
     const name = nameInput.value.trim() || (action === "export" ? label(draft.choice) : "");
     nameInput.required = action === "save"; nameInput.setCustomValidity(name ? "" : "Enter a theme name.");
     const invalid = [nameInput, ...styleGrid.querySelectorAll("input"), ...[...inputs.values()].map(({ input }) => input)].find((i) => !i.checkValidity());

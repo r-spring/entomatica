@@ -277,6 +277,15 @@ Off by default unless you turn on `entomatica.experimental.longHorizon` (globall
 - **New task test-case preview**, **Queue question**, and **Save local check** route through `entomatica horizon preview|queue|local|attach`. See `docs/long-horizon-methodology.md` for the full 5-stage algorithm and research basis.
 - **Never written**: raw prompts, titles, file paths, emails, code snippets, or secrets. Nothing leaves this computer and no session or model call is started automatically.
 
+## Context stores, issues and encrypted vault
+
+These commands are in the Command Palette under **Entomatica** and call the corresponding CLI subcommands (never automatically and never without your click):
+
+- **Obsidian Context…** (`entomatica.context.obsidian`) and **Scan Obsidian Vault…** (`entomatica.context.obsidianScan`): scan a local Obsidian Markdown vault and link or create a note as context for a task.
+- **Asana Context…** (`entomatica.context.asana`) and **Refresh Asana…** (`entomatica.context.asanaRefresh`): browse Asana workspaces/projects/tasks and link an Asana task as context.
+- **List Repository Issues…** (`entomatica.issues.list`): list open repository issues and attach an issue to a task.
+- **Upload Task to Encrypted Vault…** (`entomatica.vault.upload`): upload a completed task to the board's configured encrypted vault destination (requires a trusted board).
+
 ## What it does not do
 
 - It stops a session only after you confirm, or when you turned on moving on from a usage limit. With a command older than 0.14.0, only one the command keeps running, one in Antigravity's panel or a terminal of this window: stop any other in its own terminal.
@@ -322,8 +331,14 @@ This extension's settings in VS Code, on that page under **This extension in VS 
 - `entomatica.programs`: the programs offered when you start a task.
 - `entomatica.notifications`: a message when a task needs you, is ready for review or failed, unless its session is in front of you. On by default.
 - `entomatica.card.click`: what a click on a card does: `session` shows its terminal or panel (the default), `card` opens the card.
-- `entomatica.cardTerminal.enabled`: a real terminal in the open card of a task whose terminal keeps running. On by default. `fontSize`, `fontFamily`, `scrollback`, `height` and `cursorBlink`, beside it, say how it looks.
+- `entomatica.cardTerminal.enabled`: a real terminal in the open card of a task whose terminal keeps running. On by default.
+- `entomatica.cardTerminal.fontSize`: font size of the terminal in a card, in pixels (`12` by default, `6`–`48`).
+- `entomatica.cardTerminal.fontFamily`: font family of the terminal in a card. Empty uses the editor's font.
+- `entomatica.cardTerminal.scrollback`: lines the terminal in a card keeps above the screen (`2000` by default, `0`–`100000`; initial attach history is capped at `10000`).
+- `entomatica.cardTerminal.height`: height of the terminal in a card, in pixels (`320` by default, `120`–`2000`).
+- `entomatica.cardTerminal.cursorBlink`: blink the cursor of the terminal in a card. Off by default.
 - `entomatica.usage.refreshMinutes`: how often each sign-in's own program is asked how much is used, 15 by default. `0` asks only when you choose Refresh.
+- `entomatica.prs.refreshSeconds`: how often, in seconds, Entomatica checks your Git remote for open pull requests while a board is on screen (`60` by default, `0`–`3600`). Reads only; `0` checks only when you open Pull Requests or press Refresh.
 - `entomatica.models.strict`: refuse a model name that is not on the agent's list, unless the task was added with `--allow-unlisted`. Off by default.
 - `entomatica.delegation.autoOnSubcard`: every task's session can open, start and stop subtasks of its own. On by default.
 - `entomatica.checks.timeoutSeconds`: how long each check may run. `0`, the default, sets no limit.

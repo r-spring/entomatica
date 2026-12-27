@@ -11,7 +11,7 @@ use std::{env, fs::{self, File}, io::{Read, Seek, SeekFrom}, path::{Path, PathBu
 const MAX_AUTH_JSON_BYTES: u64 = 1 << 20;
 const MAX_AGY_LOG_FILES: usize = 40;
 const LOG_SCAN_CHUNK: usize = 64 * 1024;
-const LOG_SCAN_OVERLAP: usize = 256;
+const LOG_SCAN_OVERLAP: usize = 512;
 const LOG_MAX_SCAN_BYTES: u64 = 4 << 20;
 const AUTH_NEEDLE: &str = "applyAuthResult: email=";
 

@@ -3,7 +3,7 @@
 //! `background`/`BG_ID_RE` (`hook/hook.js`), `commandsLeft`/`activeCommands`/`busyCommands`
 //! (`src/board.ts`), and `formatLiveHeartbeat` (`src/status-line.ts`).
 use super::{add_step, delegation, task, Step, Task, COLUMNS};
-use crate::util::text;
+use crate::util::{path as upath, text};
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -18,13 +18,28 @@ const MOST_FOLDERS: usize = 4096;
 #[derive(Clone, Default)]
 pub struct Left { pub commands: Vec<(String, String)>, pub dir: Option<String>, pub outputs: Option<String>, pub no_agents: bool }
 
+fn is_scratch_root(dir: &Path) -> bool {
+    if upath::is_unc_path(dir) || upath::is_symlink_or_reparse(dir) { return false; }
+    let tmp = std::env::temp_dir();
+    if upath::path_inside(dir, &tmp) { return true; }
+    let key = upath::norm_key(dir);
+    let low = key.to_ascii_lowercase();
+    low.starts_with("/tmp/") || low == "/tmp" || low.starts_with("/private/tmp/") || low.starts_with("/var/folders/")
+        || low.contains("/claude")
+}
+
 pub fn outputs(scratchpad: Option<&str>, session: &str) -> Option<String> {
-    let home = Path::new(scratchpad?).parent()?;
-    let is_dir = |d: &Path| d.symlink_metadata().is_ok_and(|m| m.is_dir());
+    let raw = scratchpad.filter(|d| d.len() < 1024 && !d.chars().any(char::is_control))?;
+    let sp = Path::new(raw);
+    if !sp.is_absolute() || upath::is_unc_path(sp) || upath::is_symlink_or_reparse(sp) { return None; }
+    let home = sp.parent()?;
+    let is_dir = |d: &Path| !upath::is_symlink_or_reparse(d) && d.symlink_metadata().is_ok_and(|m| m.is_dir());
     let beside = home.join("tasks");
     if is_dir(&beside) { return beside.to_str().map(str::to_owned); }
     if !plain_id(session) { return None; }
-    home.parent()?.parent()?.read_dir().ok()?.flatten().take(MOST_FOLDERS)
+    let grand = home.parent()?.parent()?;
+    if !is_scratch_root(grand) { return None; }
+    grand.read_dir().ok()?.flatten().take(MOST_FOLDERS)
         .map(|e| e.path().join(session).join("tasks")).find(|p| is_dir(p)).and_then(|p| p.to_str().map(str::to_owned))
 }
 
@@ -39,7 +54,10 @@ pub fn left(event: &Value) -> Left {
         Some((id.to_owned(), text::clip_chars(b.get("type").and_then(Value::as_str).unwrap_or_default(), 32)))
     }).take(MOST_LISTED).collect();
     let dir = event["scratchpad_dir"].as_str()
-        .filter(|d| d.len() < 1024 && !d.chars().any(char::is_control) && Path::new(d).is_absolute() && !d.starts_with("\\\\") && !d.starts_with("//"))
+        .filter(|d| {
+            let p = Path::new(d);
+            d.len() < 1024 && !d.chars().any(char::is_control) && p.is_absolute() && !upath::is_unc_path(p)
+        })
         .map(str::to_owned);
     let no_agents = arr.is_some_and(|l| l.iter().all(|b| matches!(b["type"].as_str(), Some("shell" | "monitor"))));
     Left { commands, dir, outputs: None, no_agents }
@@ -55,8 +73,12 @@ pub(super) fn holding(left: &Left, agents: &[&str]) -> Vec<Value> {
 }
 
 fn written(dir: Option<&str>, id: &str) -> Option<i64> {
-    let dir = dir.filter(|_| plain_id(id)).map(Path::new).filter(|d| d.is_absolute())?;
-    let meta = dir.join(format!("{id}.output")).symlink_metadata().ok().filter(|m| m.is_file())?;
+    let raw = dir.filter(|d| plain_id(id) && d.len() < 1024 && !d.chars().any(char::is_control))?;
+    let p = Path::new(raw);
+    if !p.is_absolute() || upath::is_unc_path(p) || upath::is_symlink_or_reparse(p) { return None; }
+    let file = p.join(format!("{id}.output"));
+    if upath::is_symlink_or_reparse(&file) { return None; }
+    let meta = file.symlink_metadata().ok().filter(|m| m.is_file())?;
     i64::try_from(meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()
 }
 
@@ -92,16 +114,16 @@ impl Hold {
     }
 }
 
-pub(super) fn now_of(t: &Task, now: i64) -> Option<Now> {
+pub(super) fn now_of(t: &Task, now: i64, probe_fs: bool) -> Option<Now> {
     (t.attention == "background" && matches!(t.state.as_str(), "starting" | "running"))
-        .then(|| eval_now(t.hold.as_ref(), &t.agents, now)).flatten()
+        .then(|| eval_now(t.hold.as_ref(), &t.agents, now, probe_fs)).flatten()
 }
 
-fn eval_now(hold: Option<&Value>, agents: &Value, now: i64) -> Option<Now> {
+fn eval_now(hold: Option<&Value>, agents: &Value, now: i64, probe_fs: bool) -> Option<Now> {
     let kept = hold?;
     let (since, dir) = (kept["since"].as_i64()?, kept["dir"].as_str());
     let list: Vec<&str> = kept["commands"].as_array().into_iter().flatten().filter_map(|c| c["id"].as_str()).collect();
-    let output = list.iter().filter_map(|id| written(dir, id)).max();
+    let output = if probe_fs { list.iter().filter_map(|id| written(dir, id)).max() } else { None };
     let heard = output.map_or(since, |at| at.max(since));
     let num = |k: &str| agents[k].as_i64().unwrap_or(0).max(0);
     let (open, started, stopped, young) = (live(agents, now), num("started"), num("stopped"), now - since < MOST);
@@ -123,7 +145,7 @@ fn eval_now(hold: Option<&Value>, agents: &Value, now: i64) -> Option<Now> {
     Some(Now::Over(if why.is_empty() { "its background work ended".into() } else { why.join(" and ") }))
 }
 
-pub(super) fn release(tx: &Connection, only: Option<u32>, now: i64) -> Result<u32> {
+pub(super) fn release(tx: &Connection, only: Option<u32>, now: i64, probe_fs: bool) -> Result<u32> {
     let held: Vec<Task> = {
         let mut q = tx.prepare_cached(&format!("SELECT {COLUMNS} FROM tasks WHERE attention='background' AND state IN ('starting','running') AND (?1 IS NULL OR id=?1) ORDER BY id"))?;
         let rows = q.query_map([only], task)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -131,7 +153,7 @@ pub(super) fn release(tx: &Connection, only: Option<u32>, now: i64) -> Result<u3
     };
     let mut ended = 0;
     for t in held {
-        let Some(Now::Over(why)) = now_of(&t, now) else { continue; };
+        let Some(Now::Over(why)) = now_of(&t, now, probe_fs) else { continue; };
         let line = t.hold.as_ref().and_then(|k| k["line"].as_str()).unwrap_or_default();
         if tx.execute("UPDATE tasks SET attention='idle',line=?1,turned=unixepoch() WHERE id=?2 AND attempt=?3 AND attention='background'", params![line, t.id, t.attempt])? != 1 { continue; }
         tx.execute("DELETE FROM facts WHERE task=?1 AND key='background'", [t.id])?;
@@ -144,7 +166,7 @@ pub(super) fn release(tx: &Connection, only: Option<u32>, now: i64) -> Result<u3
     Ok(ended)
 }
 
-pub(super) fn any_over(db: &Connection, now: i64) -> Result<bool> {
+pub(super) fn any_over(db: &Connection, now: i64, probe_fs: bool) -> Result<bool> {
     let mut q = db.prepare_cached(
         "SELECT (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='background' AND json_valid(f.value) AND json_extract(f.value,'$.attempt')=tasks.attempt), \
          (SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='agents.open' AND json_valid(f.value) AND json_extract(f.value,'$.attempt')=tasks.attempt) \
@@ -153,7 +175,7 @@ pub(super) fn any_over(db: &Connection, now: i64) -> Result<bool> {
     let parse = |s: Option<String>| s.and_then(|t| serde_json::from_str::<Value>(&t).ok()).filter(Value::is_object);
     for row in q.query_map([], |r| Ok((parse(r.get(0)?), parse(r.get(1)?).unwrap_or_else(|| json!({})))))? {
         let (hold, agents) = row?;
-        if matches!(eval_now(hold.as_ref(), &agents, now), Some(Now::Over(_))) { return Ok(true); }
+        if matches!(eval_now(hold.as_ref(), &agents, now, probe_fs), Some(Now::Over(_))) { return Ok(true); }
     }
     Ok(false)
 }

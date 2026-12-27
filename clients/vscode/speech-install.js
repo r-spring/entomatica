@@ -8,7 +8,8 @@ const fs = require('fs');
 const https = require('https');
 const os = require('os');
 const path = require('path');
-const { readJson, writeJsonAtomic } = require('./host-util');
+const { isUncPath, readJson, writeJsonAtomic } = require('./host-util');
+const { speechEnv } = require('./speech.js');
 
 const MB = 1024 * 1024, GB = 1024 * MB, TAG = 'b5907', RECORD = 'entomatica-speech.json', STALLED_MS = 60000, BLOCK = 4 * MB;
 const RELEASE = `https://github.com/ggml-org/whisper.cpp/releases/download/${TAG}/`;
@@ -33,8 +34,8 @@ const gigabytes = (b) => `${Math.round(b / GB)} GB`;
 const cardRuns = (gpu) => Boolean(gpu && gpu.driver >= 551 && gpu.memory >= 4 * GB * 0.95);
 const readObj = (file) => { const v = readJson(file, {}); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; };
 const sizeOf = (file) => { try { const s = fs.statSync(file); return s.isFile() ? s.size : -1; } catch { return -1; } };
-const runProgram = (file, args, { signal, timeout = 0 } = {}) => new Promise((res, rej) => {
-  cp.execFile(file, args, { windowsHide: true, encoding: 'utf8', signal, timeout, maxBuffer: MB }, (e, out) => (e ? rej(e) : res(String(out || ''))));
+const runProgram = (file, args, { signal, timeout = 0, env } = {}) => new Promise((res, rej) => {
+  cp.execFile(file, args, { windowsHide: true, encoding: 'utf8', signal, timeout, maxBuffer: MB, ...(env ? { env } : {}) }, (e, out) => (e ? rej(e) : res(String(out || ''))));
 });
 
 async function readSystem({ platform = process.platform, arch = process.arch, env = process.env, memory = os.totalmem(), threads = os.cpus().length, run = runProgram, exists = fs.existsSync } = {}) {
@@ -55,6 +56,7 @@ async function readSystem({ platform = process.platform, arch = process.arch, en
 const describeSystem = (s) => [s.gpu ? `${s.gpu.name} (${gigabytes(s.gpu.memory)})` : s.platform === 'win32' ? 'no NVIDIA card found' : '', `${s.threads} processor threads`, `${gigabytes(s.memory)} memory`].filter(Boolean).join(', ');
 
 async function freeSpace(folder) {
+  if (typeof folder !== 'string' || !folder || isUncPath(folder)) return undefined;
   for (let at = folder; ; at = path.dirname(at)) {
     try { const s = await fs.promises.statfs(at); return s.bavail * s.bsize; }
     catch (err) { if (err.code !== 'ENOENT' || path.dirname(at) === at) return undefined; }
@@ -90,7 +92,7 @@ function defaultFolder({ platform = process.platform, env = process.env, home = 
 const pointerFile = (where) => path.join(path.dirname(defaultFolder(where)), 'speech-folder.json');
 async function knownFolder(where) {
   const { folder } = readObj(pointerFile(where));
-  return typeof folder === 'string' && path.isAbsolute(folder) && fs.existsSync(path.join(folder, RECORD)) ? folder : defaultFolder(where);
+  return typeof folder === 'string' && !isUncPath(folder) && path.isAbsolute(folder) && fs.existsSync(path.join(folder, RECORD)) ? folder : defaultFolder(where);
 }
 const folderIn = (picked) => (/^(entomatica speech|speech)$/i.test(path.basename(picked)) || fs.existsSync(path.join(picked, RECORD)) ? picked : path.join(picked, 'Entomatica Speech'));
 const programFolder = (folder, id) => path.join(folder, 'programs', `${id}-${TAG}`);
@@ -114,12 +116,16 @@ function needs(setup, have) {
 
 function openUrl(url, signal, hops = 5) {
   return new Promise((resolve, reject) => {
-    const { protocol, hostname } = new URL(url);
+    let parsed;
+    try { parsed = new URL(url); } catch { return reject(new Error('The download address is not a valid URL')); }
+    const { protocol, hostname } = parsed;
     if (protocol !== 'https:' || !hops) return reject(new Error(`${hostname} sent the download somewhere it should not go`));
     https.get(url, { signal, highWaterMark: BLOCK, headers: { 'user-agent': 'entomatica' } }, (res) => {
       if (res.statusCode < 300 || res.statusCode >= 400 || !res.headers.location) return resolve({ status: res.statusCode, body: res });
       res.resume();
-      return resolve(openUrl(new URL(res.headers.location, url).href, signal, hops - 1));
+      let next;
+      try { next = new URL(res.headers.location, url).href; } catch { return reject(new Error(`${hostname} sent an invalid redirect address`)); }
+      return resolve(openUrl(next, signal, hops - 1));
     }).on('error', (err) => reject(new Error(`${hostname} could not be reached (${err.message})`)));
   });
 }
@@ -177,12 +183,19 @@ async function moveFolder(from, to) {
   }
 }
 
+function resolveTar(platform, env) {
+  if (platform === 'win32') return path.join(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows', 'System32', 'tar.exe');
+  for (const cand of ['/usr/bin/tar', '/bin/tar']) if (fs.existsSync(cand)) return cand;
+  return 'tar';
+}
+
 async function unpack(id, archive, folder, { signal, run, env = process.env }) {
   const to = programFolder(folder, id), next = `${to}.${process.pid}.new`;
-  const tar = PROGRAMS[id].platform === 'win32' ? path.join(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
+  const platform = PROGRAMS[id].platform;
+  const tar = resolveTar(platform, env);
   try {
     await fs.promises.mkdir(next, { recursive: true });
-    await run(tar, ['-xf', archive, '-C', next], { signal });
+    await run(tar, ['-xf', archive, '-C', next], { signal, env: speechEnv(tar, env, platform) });
     for (const provider of ['parakeet', 'local']) {
       const inside = path.join(next, path.relative(to, programFile(folder, id, provider)));
       if (sizeOf(inside) <= 0) throw new Error(`${path.basename(inside)} is not in ${path.basename(archive)}`);
@@ -193,7 +206,7 @@ async function unpack(id, archive, folder, { signal, run, env = process.env }) {
 }
 
 async function install(setup, { folder, signal, onProgress = () => {}, open, run = runProgram, where, ownModel, system }) {
-  if (typeof folder !== 'string' || !path.isAbsolute(folder)) throw new Error('The folder must be a full path');
+  if (typeof folder !== 'string' || isUncPath(folder) || !path.isAbsolute(folder)) throw new Error('The folder must be a local full path');
   await clearHalfDone(folder);
   const have = await installedIn(folder), need = needs(setup, have), free = await freeSpace(folder);
   if (free !== undefined && free < need.room + 200 * MB) throw new Error(`There is not enough room in ${folder}: it needs ${(need.room / GB).toFixed(1)} GB and ${(free / GB).toFixed(1)} GB is free`);

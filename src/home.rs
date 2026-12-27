@@ -4,12 +4,22 @@ use crate::{board::Board, util::{fsx, path}, wire};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{env, fs::{self, File, OpenOptions}, io::ErrorKind, path::{Path, PathBuf}};
+use std::{env, fs::{self, File, OpenOptions}, io::ErrorKind, path::{Path, PathBuf}, time::{Duration, SystemTime}};
 
 pub const LOOK_LIMIT: u64 = 512 << 10;
+const KEY_SWEEP_AGE: Duration = Duration::from_secs(600);
+const KEY_SWEEP_CAP: usize = 256;
 
 pub fn dir() -> Result<PathBuf> {
-    let dir = match env::var_os("ENTOMATICA_HOME").filter(|v| !v.is_empty()) { Some(g) => PathBuf::from(g), None => user()?.join(".entomatica") };
+    let dir = match env::var_os("ENTOMATICA_HOME").filter(|v| !v.is_empty()) {
+        Some(g) => {
+            let chosen = PathBuf::from(g);
+            ensure!(chosen.is_absolute(), "ENTOMATICA_HOME must be a full path");
+            ensure!(!path::is_unc_path(&chosen), "ENTOMATICA_HOME must be a local path");
+            chosen
+        }
+        None => user()?.join(".entomatica"),
+    };
     ensure!(dir.is_absolute(), "ENTOMATICA_HOME must be a full path");
     path::ensure_private_dir(&dir)?;
     Ok(dir)
@@ -25,11 +35,18 @@ pub(crate) fn mark(db: &Board) -> Result<Option<(PathBuf, String)>> {
     ensure!(is_hex32(&id), "This board's identity is damaged");
     Ok(Some((folder("boards")?.join(id), db.project.to_string_lossy().into_owned())))
 }
-pub fn trusted(db: &Board) -> Result<bool> { Ok(mark(db)?.is_some_and(|(f, p)| fs::read_to_string(f).is_ok_and(|s| s == p))) }
+pub fn trusted(db: &Board) -> Result<bool> {
+    Ok(mark(db)?.is_some_and(|(f, p)| {
+        !path::is_symlink_or_reparse(&f)
+            && fs::read_to_string(&f).is_ok_and(|s| path::norm_key(Path::new(&s)) == path::norm_key(Path::new(&p)))
+    }))
+}
 pub fn trust(db: &Board) -> Result<()> {
+    ensure!(env::var_os("ENTOMATICA_TASK").is_none(), "Only the user can say a board is theirs");
     if db.pref("board")?.is_none() { db.set_pref("board", &wire::secret()?)?; }
     let (file, project) = mark(db)?.context("This board has no identity")?;
-    fs::write(file, project)?;
+    ensure!(!path::is_symlink_or_reparse(&file), "Refusing to write symlinked board trust file");
+    fsx::atomic_write_private(&file, project.as_bytes())?;
     Ok(())
 }
 
@@ -42,16 +59,78 @@ pub fn require(db: &Board) -> Result<()> {
     )
 }
 
+fn sweep_expired_keys(keys_dir: &Path) {
+    let now = SystemTime::now();
+    let Ok(rd) = fs::read_dir(keys_dir) else { return };
+    for entry in rd.flatten().take(KEY_SWEEP_CAP) {
+        let p = entry.path();
+        if path::is_symlink_or_reparse(&p) { continue; }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() { continue; }
+        if meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age > KEY_SWEEP_AGE) {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 pub fn key_put(key: &str, db: &Board, task: u32) -> Result<()> {
-    fs::write(folder("keys")?.join(key), format!("{}\n{task}", db.project.to_string_lossy()))?;
+    ensure!(is_hex32(key), "Invalid start key");
+    let keys_dir = folder("keys")?;
+    sweep_expired_keys(&keys_dir);
+    let file = keys_dir.join(key);
+    ensure!(!path::is_symlink_or_reparse(&file), "Refusing to write symlinked start key");
+    fsx::atomic_write_private(&file, format!("{}\n{task}", db.project.to_string_lossy()).as_bytes())?;
     Ok(())
 }
 pub fn key_take(key: &str, db: &Board, task: u32) -> Result<bool> {
     ensure!(is_hex32(key), "Invalid start key");
-    let (file, wanted) = (folder("keys")?.join(key), format!("{}\n{task}", db.project.to_string_lossy()));
-    let ok = fs::read_to_string(&file).is_ok_and(|s| s == wanted);
+    let file = folder("keys")?.join(key);
+    if path::is_symlink_or_reparse(&file) { return Ok(false); }
+    let wanted_proj = path::norm_key(&db.project);
+    let wanted_task = task.to_string();
+    let ok = fs::read_to_string(&file).is_ok_and(|s| {
+        s.split_once('\n')
+            .is_some_and(|(p, t)| path::norm_key(Path::new(p)) == wanted_proj && t.trim() == wanted_task)
+    });
     if ok { fs::remove_file(&file)?; }
     Ok(ok)
+}
+
+fn token_file(board_id: &str, task: u32, attempt: u32) -> Result<PathBuf> {
+    ensure!(is_hex32(board_id), "Invalid board identity");
+    Ok(folder("tokens")?.join(format!("{board_id}-{task}-{attempt}")))
+}
+
+pub(crate) fn token_put(board_id: &str, task: u32, attempt: u32, token: &str) -> Result<()> {
+    let file = token_file(board_id, task, attempt)?;
+    ensure!(!path::is_symlink_or_reparse(&file), "Refusing to write symlinked session token");
+    fsx::atomic_write_private(&file, token.as_bytes())
+}
+
+pub(crate) fn token_get(board_id: &str, task: u32, attempt: u32) -> Result<Option<String>> {
+    let file = token_file(board_id, task, attempt)?;
+    if path::is_symlink_or_reparse(&file) { return Ok(None); }
+    match fs::read_to_string(&file) {
+        Ok(s) => Ok(Some(s.trim().to_owned()).filter(|v| !v.is_empty())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn token_remove(board_id: &str, task: u32, attempt: Option<u32>) {
+    let Ok(dir) = folder("tokens") else { return };
+    if let Some(att) = attempt {
+        if is_hex32(board_id) { let _ = fsx::remove_if_exists(&dir.join(format!("{board_id}-{task}-{att}"))); }
+    } else if is_hex32(board_id) {
+        let prefix = format!("{board_id}-{task}-");
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for e in rd.flatten().take(128) {
+                if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+    }
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Account {
@@ -77,7 +156,14 @@ pub fn spelled(dir: &str) -> String {
     if cfg!(windows) { p.to_lowercase() } else { p }
 }
 
-fn nameable(name: &str) -> bool { !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@".contains(c)) }
+fn nameable(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.ends_with('.')
+        && !path::is_windows_reserved_name(name)
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.@".contains(c))
+}
 pub fn sign_in_name(name: &str) -> bool { nameable(name) && !name.starts_with('.') && !name.to_ascii_lowercase().ends_with(".lock") }
 
 pub fn sign_in_folders(provider: &str) -> Vec<PathBuf> {
@@ -113,11 +199,20 @@ pub fn order(provider: &str) -> Vec<String> {
 }
 pub fn place(order: &[String], dir: &str) -> usize { order.iter().position(|p| p == dir).unwrap_or(usize::MAX) }
 
+fn file_lock(path: &Path) -> Result<File> {
+    let lock_path = path.with_extension("lock");
+    ensure!(!path::is_symlink_or_reparse(&lock_path), "Refusing to use symlinked lock file {}", lock_path.display());
+    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path)?;
+    f.lock()?;
+    Ok(f)
+}
+
 pub fn set_order(provider: &str, dirs: &[String]) -> Result<()> {
     let f = order_file()?;
+    let _one = file_lock(&f)?;
     let mut all = fs::read(&f).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}));
     all[provider] = json!(dirs);
-    fsx::write_json_atomic(&f, &all, true)
+    fsx::write_json_atomic_private(&f, &all, true)
 }
 
 pub fn accounts() -> Result<Vec<Account>> {
@@ -183,23 +278,28 @@ pub(crate) fn claude_dir(name: &str) -> Option<PathBuf> {
 }
 
 pub fn account_add(account: Account) -> Result<()> {
-    ensure!(nameable(&account.name), "Name the account with letters, digits and - _ . @");
+    ensure!(sign_in_name(&account.name), "Name the account with letters, digits and - _ . @ (not starting or ending with a dot, not a reserved name)");
+    ensure!(crate::provider::PROVIDERS.contains(&account.provider.as_str()), "Unknown provider {}", account.provider);
     if !account.dir.is_empty() {
         let d = Path::new(&account.dir);
-        ensure!(d.is_absolute() && d.is_dir(), "Give the full path of the folder the provider keeps this sign-in in");
+        ensure!(d.is_absolute() && !path::is_unc_path(d) && d.is_dir(), "Give the full local path of the folder the provider keeps this sign-in in");
     }
+    let f = accounts_file()?;
+    let _one = file_lock(&f)?;
     let mut all = named()?;
     ensure!(!all.iter().any(|a| a.name == account.name && a.provider == account.provider), "That account is already listed");
     all.push(Account { found: false, ..account });
-    fsx::write_json_atomic(&accounts_file()?, &all, true)
+    fsx::write_json_atomic_private(&f, &all, true)
 }
 
 pub fn account_forget(name: &str, provider: &str) -> Result<bool> {
+    let f = accounts_file()?;
+    let _one = file_lock(&f)?;
     let mut all = named()?;
     let before = all.len();
     all.retain(|a| !(a.name == name && a.provider == provider));
     if all.len() == before { return Ok(false); }
-    fsx::write_json_atomic(&accounts_file()?, &all, true)?;
+    fsx::write_json_atomic_private(&f, &all, true)?;
     Ok(true)
 }
 
@@ -212,16 +312,12 @@ pub fn look() -> Result<Value> {
     Ok(val)
 }
 
-fn look_lock() -> Result<File> {
-    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(look_file()?.with_extension("lock"))?;
-    f.lock()?;
-    Ok(f)
-}
+fn look_lock() -> Result<File> { file_lock(&look_file()?) }
 
 fn look_write(look: &Value) -> Result<()> {
     let text = serde_json::to_string(look)?;
     ensure!(text.len() as u64 <= LOOK_LIMIT, "A look can be at most 512 KiB");
-    fsx::atomic_write(&look_file()?, text.as_bytes())
+    fsx::atomic_write_private(&look_file()?, text.as_bytes())
 }
 
 pub fn look_change(change: impl FnOnce(&mut Value) -> Result<()>) -> Result<()> {

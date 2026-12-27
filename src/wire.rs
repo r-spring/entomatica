@@ -1,9 +1,11 @@
 //! Local-pipe IPC between clients and session holders: JSON handshake line then binary frames.
-use crate::{board::Endpoint, util::hash::random_hex};
+use crate::{board::Endpoint, util::{hash::random_hex, redact::zeroize_string}};
 use anyhow::{bail, ensure, Context, Result};
+#[cfg(unix)]
+use interprocess::local_socket::GenericFilePath;
 use interprocess::local_socket::{prelude::*, GenericNamespaced, Listener, ListenerOptions, Stream};
 use serde::{Deserialize, Serialize};
-use std::{io::{self, BufRead, BufReader, Read, Write}, sync::Arc};
+use std::{io::{self, BufRead, BufReader, Read, Write}, sync::Arc, time::Duration};
 
 pub const INPUT: u8 = b'I';
 pub const RESIZE: u8 = b'R';
@@ -11,7 +13,8 @@ pub const OUTPUT: u8 = b'O';
 pub const EXIT: u8 = b'X';
 pub const SIZE: u8 = b'S';
 pub const HISTORY: u8 = b'H';
-const LARGEST: usize = 8 << 20;
+pub const LARGEST: usize = 8 << 20;
+pub const CHUNK: usize = 1 << 20;
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct Request {
@@ -20,6 +23,10 @@ pub struct Request {
     #[serde(default)] pub enter: bool, #[serde(default)] pub delay: u64,
     #[serde(default)] pub cols: u16, #[serde(default)] pub rows: u16,
     #[serde(default)] pub frames: bool, #[serde(default)] pub history: u32,
+}
+
+impl Drop for Request {
+    fn drop(&mut self) { zeroize_string(&mut self.token); }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -34,11 +41,156 @@ pub fn size_bytes(cols: u16, rows: u16) -> [u8; 4] {
     [c0, c1, r0, r1]
 }
 pub fn secret() -> Result<String> { random_hex(16) }
-pub fn endpoint() -> Result<Endpoint> { Ok(Endpoint { name: format!("entomatica-{}.sock", secret()?), token: secret()? }) }
+
+/// Constant-time byte-slice comparison for session IPC tokens.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u8;
+    if a.len() != b.len() { diff |= 1; }
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+#[cfg(all(unix, not(test)))]
+pub fn endpoint() -> Result<Endpoint> {
+    let tag = secret()?;
+    let file_name = format!("h-{}.sock", &tag[..24]);
+    let base = crate::home::folder("s").ok().filter(|d| d.join(&file_name).as_os_str().len() < 100);
+    let dir = match base {
+        Some(d) => d,
+        None => {
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            let fallback = std::env::temp_dir().join(format!("entomatica-{uid}"));
+            crate::util::path::ensure_private_dir(&fallback)?;
+            fallback
+        }
+    };
+    Ok(Endpoint { name: dir.join(file_name).to_string_lossy().into_owned(), token: secret()? })
+}
+
+#[cfg(any(windows, all(unix, test)))]
+pub fn endpoint() -> Result<Endpoint> {
+    Ok(Endpoint { name: format!("entomatica-{}.sock", secret()?), token: secret()? })
+}
+
+#[cfg(windows)]
+fn owner_security_descriptor() -> Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
+    use interprocess::os::windows::security_descriptor::{AsSecurityDescriptorExt, BorrowedSecurityDescriptor};
+    use std::ffi::c_void;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+    #[repr(C)]
+    struct SidAndAttributes { sid: *mut c_void, attributes: u32 }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h: *mut c_void) -> i32;
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(proc_h: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(token: *mut c_void, class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16, rev: u32, sd: *mut *mut c_void, sd_size: *mut u32,
+        ) -> i32;
+    }
+    // SAFETY: Win32 handles and LocalAlloc pointers are checked and freed before returning.
+    unsafe {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        ensure!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0, "OpenProcessToken failed");
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TOKEN_USER, std::ptr::null_mut(), 0, &mut needed);
+        if (needed as usize) < std::mem::size_of::<SidAndAttributes>() {
+            CloseHandle(token);
+            bail!("GetTokenInformation returned invalid buffer length");
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(token, TOKEN_USER, buf.as_mut_ptr().cast(), needed, &mut needed);
+        CloseHandle(token);
+        ensure!(ok != 0, "GetTokenInformation failed");
+        let sid_attr = std::ptr::read_unaligned(buf.as_ptr().cast::<SidAndAttributes>());
+        ensure!(!sid_attr.sid.is_null(), "Current user SID is null");
+        let mut sid_wide: *mut u16 = std::ptr::null_mut();
+        ensure!(ConvertSidToStringSidW(sid_attr.sid, &mut sid_wide) != 0 && !sid_wide.is_null(), "ConvertSidToStringSidW failed");
+        let mut len = 0usize;
+        while *sid_wide.add(len) != 0 { len += 1; }
+        let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_wide, len));
+        LocalFree(sid_wide.cast());
+        let sddl = format!("D:P(A;;GA;;;{sid_str})");
+        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut raw_sd: *mut c_void = std::ptr::null_mut();
+        ensure!(
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(), SDDL_REVISION_1, &mut raw_sd, std::ptr::null_mut()) != 0
+                && !raw_sd.is_null(),
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW failed"
+        );
+        let owned = BorrowedSecurityDescriptor::from_ptr(raw_sd).to_owned_sd();
+        LocalFree(raw_sd);
+        owned.context("Cloning named-pipe security descriptor")
+    }
+}
 
 pub fn listen(endpoint: &Endpoint) -> Result<Listener> {
-    let name = endpoint.name.as_str().to_ns_name::<GenericNamespaced>().context("Invalid session pipe name")?;
-    ListenerOptions::new().name(name).create_sync().context("Could not open the session pipe")
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        if endpoint.name.starts_with('/') {
+            let p = Path::new(&endpoint.name);
+            if let Some(parent) = p.parent() { crate::util::path::ensure_private_dir(parent)?; }
+            ensure!(!crate::util::path::is_symlink_or_reparse(p), "Refusing to bind symlinked session socket");
+            let _ = std::fs::remove_file(p);
+            let name = p.to_fs_name::<GenericFilePath>().context("Invalid session socket path")?;
+            let opts = ListenerOptions::new().name(name);
+            #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+            let opts = {
+                use interprocess::os::unix::local_socket::ListenerOptionsExt;
+                opts.mode(0o600)
+            };
+            let listener = opts.create_sync().context("Could not open the session socket")?;
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+            return Ok(listener);
+        }
+        let name = endpoint.name.as_str().to_ns_name::<GenericNamespaced>().context("Invalid session pipe name")?;
+        return ListenerOptions::new().name(name).create_sync().context("Could not open the session pipe");
+    }
+    #[cfg(windows)]
+    {
+        use interprocess::os::windows::local_socket::ListenerOptionsExt;
+        let name = endpoint.name.as_str().to_ns_name::<GenericNamespaced>().context("Invalid session pipe name")?;
+        let sd = owner_security_descriptor().context("Could not build owner-only session pipe ACL")?;
+        ListenerOptions::new().name(name).security_descriptor(sd).create_sync().context("Could not open the session pipe")
+    }
+}
+
+/// Verifies on Unix that the connecting peer runs under the same effective UID (`SO_PEERCRED`/`getpeereid`).
+pub fn verify_peer(stream: &Stream) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let creds = stream.peer_creds().context("Could not verify session peer credentials")?;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        ensure!(creds.euid() == Some(me), "Refused session pipe connection from another user");
+    }
+    #[cfg(not(unix))]
+    let _ = stream;
+    Ok(())
+}
+
+/// Removes a Unix filesystem socket file created by [`endpoint`]. No-op on Windows or namespaced sockets.
+pub fn cleanup_endpoint(endpoint: &Endpoint) {
+    #[cfg(unix)]
+    if endpoint.name.starts_with('/') {
+        let p = std::path::Path::new(&endpoint.name);
+        if !crate::util::path::is_symlink_or_reparse(p) { let _ = std::fs::remove_file(p); }
+    }
+    #[cfg(not(unix))]
+    let _ = endpoint;
 }
 
 #[derive(Clone)]
@@ -47,6 +199,33 @@ impl Read for Pipe { fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { (
 impl Write for Pipe {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> { (&*self.0).write(buf) }
     fn flush(&mut self) -> io::Result<()> { (&*self.0).flush() }
+}
+
+/// Aborts pending reads/writes on a [`Pipe`] so a kicked/lagging client exits immediately.
+pub fn shutdown_pipe(pipe: &Pipe) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsFd, AsRawFd};
+        match &*pipe.0 {
+            Stream::UdSocket(s) => {
+                // SAFETY: valid open Unix socket fd; SHUT_RDWR wakes any blocked reader/writer.
+                unsafe { libc::shutdown(s.as_fd().as_raw_fd(), libc::SHUT_RDWR); }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        #[link(name = "kernel32")]
+        extern "system" { fn CancelIoEx(file: *mut c_void, overlapped: *const c_void) -> i32; }
+        match &*pipe.0 {
+            Stream::NamedPipe(s) => {
+                // SAFETY: valid open named pipe handle; cancels blocked synchronous reads/writes.
+                unsafe { CancelIoEx(s.as_handle().as_raw_handle().cast(), std::ptr::null()); }
+            }
+        }
+    }
 }
 
 pub struct Link { pub recv: BufReader<Pipe>, pub send: Pipe }
@@ -67,18 +246,34 @@ impl Link {
     }
 }
 
-pub fn ask(endpoint: &Endpoint, mut request: Request) -> Result<(Link, Reply)> {
+pub(crate) fn connect(endpoint: &Endpoint) -> Result<Stream> {
+    #[cfg(unix)]
+    if endpoint.name.starts_with('/') {
+        let name = std::path::Path::new(&endpoint.name).to_fs_name::<GenericFilePath>().context("Invalid session socket path")?;
+        return Stream::connect(name).context("The session is not answering. If its owner has gone, entomatica list shows it as interrupted");
+    }
     let name = endpoint.name.as_str().to_ns_name::<GenericNamespaced>().context("Invalid session pipe name")?;
-    let stream = Stream::connect(name).context("The session is not answering. If its owner has gone, entomatica list shows it as interrupted")?;
+    Stream::connect(name).context("The session is not answering. If its owner has gone, entomatica list shows it as interrupted")
+}
+
+pub fn ask(endpoint: &Endpoint, mut request: Request) -> Result<(Link, Reply)> {
+    let stream = connect(endpoint)?;
+    let _ = stream.set_recv_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_send_timeout(Some(Duration::from_secs(5)));
     let mut link = Link::new(stream);
     request.token = endpoint.token.clone();
     link.say(&request)?;
     let reply: Reply = link.line()?;
+    let _ = link.send.0.set_recv_timeout(None);
+    let _ = link.send.0.set_send_timeout(None);
     if !reply.ok { bail!("{}", reply.error); }
     Ok((link, reply))
 }
 
 pub fn frame(to: &mut impl Write, tag: u8, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > LARGEST {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Oversized session message"));
+    }
     let mut head = [0u8; 5];
     head[0] = tag;
     head[1..].copy_from_slice(&(payload.len() as u32).to_le_bytes());

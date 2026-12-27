@@ -38,16 +38,53 @@ pub fn find(name: &OsStr) -> Result<PathBuf> {
     bail!("{} was not found on PATH. Install it or give its full path", given.display())
 }
 
+#[cfg(windows)]
+fn resolve_npm_cmd_shim(program: &Path, args: &[String]) -> Option<(String, Vec<String>)> {
+    let parent = program.parent()?;
+    let content = std::fs::read_to_string(program).ok()?;
+    let rel = content.lines().find_map(|line| {
+        let lower = line.to_ascii_lowercase();
+        if !lower.contains("%dp0%") || !lower.contains("node_modules") { return None; }
+        for part in line.split('"') {
+            let trimmed = part.trim();
+            let after = trimmed.strip_prefix("%dp0%\\").or_else(|| trimmed.strip_prefix("%dp0%/"))?;
+            let ext = Path::new(after).extension().and_then(OsStr::to_str)?;
+            if matches!(ext.to_ascii_lowercase().as_str(), "js" | "cjs" | "mjs") && !after.contains("..") {
+                return Some(after.replace('\\', "/"));
+            }
+        }
+        None
+    })?;
+    let script = parent.join(&rel);
+    if crate::util::path::is_symlink_or_reparse(&script) || !script.is_file() { return None; }
+    let canon_parent = parent.canonicalize().ok()?;
+    let canon_script = script.canonicalize().ok()?;
+    if !canon_script.starts_with(&canon_parent) { return None; }
+    let node_beside = parent.join("node.exe");
+    let node = if is_program(&node_beside) { node_beside } else { find(OsStr::new("node")).ok()? };
+    let (node_s, script_s) = (node.to_str()?.to_owned(), crate::util::path::plain_path(&canon_script).to_str()?.to_owned());
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push(script_s);
+    full.extend(args.iter().cloned());
+    Some((node_s, full))
+}
+
 pub fn line(program: &Path, args: &[String]) -> Result<(String, Vec<String>)> {
     let text = |p: &Path| p.to_str().map(str::to_owned).with_context(|| format!("{} is not a name this command can pass on", p.display()));
     let batch = cfg!(windows) && program.extension().and_then(OsStr::to_str)
         .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
     if !batch { return Ok((text(program)?, args.to_vec())); }
-    let plain = |s: &str| !s.is_empty() && !s.contains(|c: char| c.is_whitespace() || "\"%^&|<>!()".contains(c));
+    #[cfg(windows)]
+    if let Some(resolved) = resolve_npm_cmd_shim(program, args) { return Ok(resolved); }
+    let prog_s = text(program)?;
+    let safe_prog = !prog_s.is_empty() && !prog_s.starts_with(['/', '-'])
+        && !prog_s.contains(|c: char| c.is_control() || "\"%^&|<>!(),;=".contains(c));
+    ensure!(safe_prog, "{} is a batch file whose path contains characters cmd.exe cannot pass safely. Name the program it starts, or use run", program.display());
+    let plain = |s: &str| !s.is_empty() && !s.contains(|c: char| c.is_whitespace() || c.is_control() || "\"%^&|<>!(),;=".contains(c));
     ensure!(args.iter().all(|a| plain(a)), "{} is a batch file, which cannot take these arguments safely. Name the program it starts, or use run", program.display());
     let shell = PathBuf::from(env::var_os("SystemRoot").context("SystemRoot is not set")?).join("System32").join("cmd.exe");
     ensure!(shell.is_absolute() && is_program(&shell), "cmd.exe was not found");
-    let mut all = vec!["/d".into(), "/c".into(), text(program)?];
+    let mut all = vec!["/d".into(), "/c".into(), prog_s];
     all.extend(args.iter().cloned());
     Ok((text(&shell)?, all))
 }
@@ -70,6 +107,87 @@ pub(crate) fn has_console() -> bool {
 pub(crate) fn parent_id() -> Option<u32> {
     #[cfg(unix)] { Some(std::os::unix::process::parent_id()).filter(|&p| p > 0) }
     #[cfg(not(unix))] { above(1).first().map(|(p, _)| *p) }
+}
+
+#[cfg(windows)]
+fn windows_cmdline(pid: u32) -> Option<String> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct UnicodeString { length: u16, max_length: u16, buffer: *const u16 }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process: *mut c_void, class: u32, info: *mut c_void, len: u32, ret_len: *mut u32,
+        ) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = -1_073_741_820;
+    const STATUS_BUFFER_TOO_SMALL: i32 = -1_073_741_789;
+    const STATUS_BUFFER_OVERFLOW: i32 = -2_147_483_643;
+    const MAX_CMDLINE_BYTES: usize = 65_536;
+    if pid == 0 { return None; }
+    // SAFETY: handle opened for limited query only and closed before returning; buffer is 8-byte aligned and bounds-checked.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return None; }
+        let mut buf = vec![0u64; 512];
+        let mut ret = 0u32;
+        let mut byte_cap = buf.len() * size_of::<u64>();
+        let mut status = NtQueryInformationProcess(h, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr().cast(), byte_cap as u32, &mut ret);
+        if matches!(status, STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL | STATUS_BUFFER_OVERFLOW)
+            && (ret as usize) > byte_cap && (ret as usize) <= MAX_CMDLINE_BYTES
+        {
+            buf.resize((ret as usize).div_ceil(size_of::<u64>()), 0);
+            byte_cap = buf.len() * size_of::<u64>();
+            status = NtQueryInformationProcess(h, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr().cast(), byte_cap as u32, &mut ret);
+        }
+        CloseHandle(h);
+        if status != 0 || byte_cap < size_of::<UnicodeString>() { return None; }
+        let us = &*(buf.as_ptr().cast::<UnicodeString>());
+        if us.length == 0 || us.buffer.is_null() || us.length % 2 != 0 { return None; }
+        let base = buf.as_ptr() as usize;
+        let ptr = us.buffer as usize;
+        let byte_len = usize::from(us.length);
+        if ptr < base || ptr % align_of::<u16>() != 0 || ptr.checked_sub(base)?.checked_add(byte_len)? > byte_cap { return None; }
+        let words = std::slice::from_raw_parts(us.buffer, byte_len / 2);
+        Some(String::from_utf16_lossy(words))
+    }
+}
+
+pub(crate) fn process_start(pid: u32) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[repr(C)] #[derive(Default)] struct FileTime { low: u32, high: u32 }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn GetExitCodeProcess(process: *mut c_void, code: *mut u32) -> i32;
+            fn GetProcessTimes(process: *mut c_void, create: *mut FileTime, exit: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        if pid == 0 { return None; }
+        // SAFETY: limited query handle opened and closed before returning.
+        unsafe {
+            let h = OpenProcess(0x1000, 0, pid);
+            if h.is_null() { return None; }
+            let (mut code, mut create, mut exit, mut kernel, mut user) = (0u32, FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+            let alive = GetExitCodeProcess(h, &mut code) != 0 && code == 259;
+            let got = alive && GetProcessTimes(h, &mut create, &mut exit, &mut kernel, &mut user) != 0;
+            CloseHandle(h);
+            got.then(|| (u64::from(create.high) << 32) | u64::from(create.low))
+        }
+    }
+    #[cfg(unix)]
+    {
+        libc::pid_t::try_from(pid).ok().filter(|&p| p > 0).and_then(started_at)
+    }
 }
 
 pub(crate) fn above(most: usize) -> Vec<(u32, String)> {
@@ -119,27 +237,37 @@ pub(crate) fn above(most: usize) -> Vec<(u32, String)> {
         if most == 1 { return direct_parent.filter(|&p| p > 0).map_or_else(Vec::new, |p| vec![(p, String::new())]); }
         let (mut found, mut next): (Vec<(u32, String)>, _) = (Vec::new(), all.get(&me).map(|&(p, _)| p));
         while let Some(pid) = next.filter(|&p| p > 0 && found.len() < most && !found.iter().any(|&(s, _)| s == p)) {
-            let (parent, runs) = all.get(&pid).cloned().unzip();
-            found.push((pid, runs.unwrap_or_default()));
+            let (parent, exe) = all.get(&pid).cloned().unzip();
+            let runs = windows_cmdline(pid).unwrap_or_else(|| exe.unwrap_or_default());
+            found.push((pid, runs));
             next = parent;
         }
         found
     }
 }
 
+#[cfg(windows)]
+fn taskkill(pid: u32, force: bool) {
+    let sys = env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("taskkill.exe"));
+    if let Some(tk) = sys.filter(|p| p.is_absolute() && is_program(p)).or_else(|| find(OsStr::new("taskkill")).ok()) {
+        let pid_s = pid.to_string();
+        let mut cmd = Command::new(tk);
+        windowless(&mut cmd).args(["/PID", &pid_s, "/T"]);
+        if force { cmd.arg("/F"); }
+        let _ = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
+}
+
 pub(crate) fn end_tree(child: &mut std::process::Child, group: bool) {
+    if matches!(child.try_wait(), Ok(Some(_))) { return; }
     #[cfg(windows)]
     {
         let _ = group;
-        let sys = env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("taskkill.exe"));
-        if let Some(tk) = sys.filter(|p| p.is_absolute() && is_program(p)).or_else(|| find(OsStr::new("taskkill")).ok()) {
-            let _ = windowless(&mut Command::new(tk)).args(["/PID", &child.id().to_string(), "/T", "/F"])
-                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-        }
+        taskkill(child.id(), true);
     }
     #[cfg(unix)]
     if group {
-        if let Ok(pid) = libc::pid_t::try_from(child.id()) { unsafe { libc::kill(-pid, libc::SIGKILL); } } // SAFETY: negative PID targets process group.
+        if let Ok(pid) = libc::pid_t::try_from(child.id()) { unsafe { libc::kill(-pid, libc::SIGKILL); } } // SAFETY: negative PID targets live child process group.
     }
     let _ = child.kill();
 }
@@ -150,13 +278,17 @@ pub(crate) fn end_patiently(child: &mut std::process::Child, patience: std::time
     let deadline = Instant::now() + patience;
     #[cfg(unix)]
     {
-        let sig = |list: &[(libc::pid_t, u64)], s: libc::c_int| {
-            for &(pid, start) in list { if started_at(pid) == Some(start) { unsafe { libc::kill(pid, s); } } } // SAFETY: verified live PID + start time.
+        let alive = |&(p, s): &(libc::pid_t, Option<u64>)| match s {
+            Some(st) => started_at(p) == Some(st),
+            None => unsafe { libc::kill(p, 0) == 0 }, // SAFETY: probe only.
+        };
+        let sig = |list: &[(libc::pid_t, Option<u64>)], s: libc::c_int| {
+            for &item in list { if alive(&item) { unsafe { libc::kill(item.0, s); } } } // SAFETY: verified live PID (+ start time on Linux).
         };
         let mut fam = family(child.id());
         if !gone(child) { unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP); } } // SAFETY: live child PID.
         sig(&fam, libc::SIGHUP);
-        while Instant::now() < deadline && !(gone(child) && fam.iter().all(|&(p, s)| started_at(p) != Some(s))) {
+        while Instant::now() < deadline && !(gone(child) && fam.iter().all(|item| !alive(item))) {
             std::thread::sleep(Duration::from_millis(50));
         }
         if !gone(child) { fam.extend(family(child.id())); }
@@ -164,15 +296,20 @@ pub(crate) fn end_patiently(child: &mut std::process::Child, patience: std::time
     }
     #[cfg(windows)]
     {
+        let pid = child.id();
+        let start = process_start(pid);
+        if !patience.is_zero() && !gone(child) && (start.is_none() || process_start(pid) == start) {
+            taskkill(pid, false);
+        }
         while Instant::now() < deadline && !gone(child) { std::thread::sleep(Duration::from_millis(50)); }
-        if !gone(child) { end_tree(child, false); }
+        if !gone(child) && (start.is_none() || process_start(pid) == start) { end_tree(child, false); }
     }
     if !gone(child) { let _ = child.kill(); }
     child.wait().ok().and_then(|s| s.code())
 }
 
 #[cfg(unix)]
-fn family(root: u32) -> Vec<(libc::pid_t, u64)> {
+fn family(root: u32) -> Vec<(libc::pid_t, Option<u64>)> {
     let mut found = Vec::new();
     #[cfg(target_os = "linux")]
     if let Ok(entries) = std::fs::read_dir("/proc") {
@@ -181,11 +318,25 @@ fn family(root: u32) -> Vec<(libc::pid_t, u64)> {
         let mut stack = vec![root as libc::pid_t];
         while let Some(parent) = stack.pop() {
             for &(pid, of, start) in &all {
-                if of == parent && !found.iter().any(|&(k, _)| k == pid) { found.push((pid, start)); stack.push(pid); }
+                if of == parent && !found.iter().any(|&(k, _)| k == pid) { found.push((pid, Some(start))); stack.push(pid); }
             }
         }
     }
-    #[cfg(not(target_os = "linux"))] let _ = root;
+    #[cfg(not(target_os = "linux"))]
+    if let Ok(out) = Command::new("ps").args(["-eo", "pid=,ppid="]).output() {
+        if out.status.success() {
+            let all: Vec<(libc::pid_t, libc::pid_t)> = String::from_utf8_lossy(&out.stdout).lines().filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+            }).collect();
+            let mut stack = vec![root as libc::pid_t];
+            while let Some(parent) = stack.pop() {
+                for &(pid, of) in &all {
+                    if of == parent && !found.iter().any(|&(k, _)| k == pid) { found.push((pid, None)); stack.push(pid); }
+                }
+            }
+        }
+    }
     found
 }
 

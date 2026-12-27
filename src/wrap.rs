@@ -22,6 +22,8 @@ use std::thread;
 
 struct Adopted { db: Board, claim: Claim, task: Task, cwd: PathBuf, prompt: Option<String> }
 
+enum AdoptOutcome { PassThrough, Adopted(Adopted), AdoptedFailed(anyhow::Error) }
+
 #[derive(Debug)]
 struct BypassOff;
 impl fmt::Display for BypassOff {
@@ -31,6 +33,30 @@ impl fmt::Display for BypassOff {
 }
 impl std::error::Error for BypassOff {}
 
+pub(crate) fn key_matches(key: &str, db: &Board, task: u32) -> Result<bool> {
+    if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) { return Ok(false); }
+    let file = home::folder("keys")?.join(key);
+    let wanted = format!("{}\n{task}", db.project.to_string_lossy());
+    Ok(std::fs::read_to_string(&file).is_ok_and(|s| s == wanted))
+}
+
+fn check_resume_guards(db: &Board, id: u32, account: &str) -> Result<()> {
+    let used: u32 = db.conn().query_row(
+        "SELECT count(*) FROM tasks WHERE state IN ('starting','running') AND id<>?1",
+        [id], |r| r.get(0),
+    )?;
+    let cap: u32 = db.conn().query_row("SELECT capacity FROM settings WHERE id=1", [], |r| r.get(0))?;
+    anyhow::ensure!(used < cap, "No free slot. Check running and interrupted tasks with entomatica list");
+    let strict = crate::limits::rules::switched_on(db.pref(crate::limits::rules::STRICT_PREF)?.as_deref());
+    if let Some(why) = crate::limits::refusal(id, "claude", account, strict, false) {
+        anyhow::bail!("{why}");
+    }
+    if let Some(a) = crate::profiles::load_board_profiles(&db.project)?.task_profiles.get(&id) {
+        crate::profiles::check_start(&home::dir()?, &a.snapshot, "claude", crate::vault::sha256_hex)?;
+    }
+    Ok(())
+}
+
 fn option<'a>(args: &'a [OsString], name: &str) -> Option<&'a str> {
     args.iter().enumerate().find_map(|(i, a)| {
         let s = a.to_str()?;
@@ -38,22 +64,61 @@ fn option<'a>(args: &'a [OsString], name: &str) -> Option<&'a str> {
     })
 }
 
-fn adopt(args: &[OsString]) -> Result<Option<Adopted>> {
+fn adopt(args: &[OsString]) -> Result<AdoptOutcome> {
     if option(args, "--output-format") != Some("stream-json") || option(args, "--input-format") != Some("stream-json") || env::var_os("CLAUDE_CODE_CONFIG_PROBE").is_some() {
-        return Ok(None);
+        return Ok(AdoptOutcome::PassThrough);
     }
     let cwd = env::current_dir()?.canonicalize()?;
-    let Some(project) = cwd.ancestors().find(|d| d.join(".entomatica").join("board.sqlite3").is_file()).map(Path::to_path_buf) else { return Ok(None) };
-    let Some(mut db) = Board::current(&project)? else { return Ok(None) };
-    if !home::trusted(&db)? { return Ok(None); }
+    let Some(project) = cwd.ancestors().find(|d| d.join(".entomatica").join("board.sqlite3").is_file()).map(Path::to_path_buf) else { return Ok(AdoptOutcome::PassThrough) };
+    let Some(mut db) = Board::current(&project)? else { return Ok(AdoptOutcome::PassThrough) };
+    if !home::trusted(&db)? { return Ok(AdoptOutcome::PassThrough); }
     let resumed = option(args, "--resume");
     let claim = if let Some((id, key)) = db.waiting("claude", resumed)? {
-        if !home::key_take(&key, &db, id)? { return Ok(None); }
-        db.take(id, &key)?
+        if !key_matches(&key, &db, id)? { return Ok(AdoptOutcome::PassThrough); }
+        let Ok(c) = db.take(id, &key) else { return Ok(AdoptOutcome::PassThrough); };
+        match home::key_take(&key, &db, id) {
+            Ok(true) => c,
+            Ok(false) => {
+                let err = anyhow::anyhow!("Task #{id}'s start key was not found on this computer");
+                let _ = db.stepped(id, c.attempt, &Step { text: format!("Not started: {err:#}"), fold: None });
+                let _ = db.finished(&c, None);
+                return Ok(AdoptOutcome::AdoptedFailed(err.context(format!("task #{id} could not start"))));
+            }
+            Err(err) => {
+                let _ = db.stepped(id, c.attempt, &Step { text: format!("Not started: {err:#}"), fold: None });
+                let _ = db.finished(&c, None);
+                return Ok(AdoptOutcome::AdoptedFailed(err.context(format!("task #{id} could not start"))));
+            }
+        }
     } else if let Some(sid) = resumed {
-        let Some(c) = db.adopt_resumed("claude", sid)? else { return Ok(None) };
+        let sid_t = sid.trim();
+        if sid_t.is_empty() { return Ok(AdoptOutcome::PassThrough); }
+        let active_exists: bool = db.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE provider='claude' AND session=?1 AND state IN ('starting','running'))",
+            [sid_t], |r| r.get(0),
+        ).unwrap_or(false);
+        if !active_exists {
+            let cand: Option<(u32, String, String)> = db.conn().query_row(
+                "SELECT id, state, account FROM tasks WHERE provider='claude' AND session=?1 AND state IN ('queued','review','failed','done') ORDER BY updated DESC, id DESC LIMIT 1",
+                [sid_t], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).ok();
+            let Some((cid, state, account)) = cand else { return Ok(AdoptOutcome::PassThrough); };
+            if state == "done" { return Ok(AdoptOutcome::PassThrough); }
+            if let Err(err) = check_resume_guards(&db, cid, &account) {
+                return Ok(AdoptOutcome::AdoptedFailed(err.context(format!("task #{cid} could not start"))));
+            }
+        }
+        let Some(c) = db.adopt_resumed("claude", sid_t)? else { return Ok(AdoptOutcome::PassThrough) };
+        if active_exists {
+            let acct = db.task(c.id).map(|t| t.account).unwrap_or_default();
+            if let Err(err) = check_resume_guards(&db, c.id, &acct) {
+                let _ = db.stepped(c.id, c.attempt, &Step { text: format!("Not started: {err:#}"), fold: None });
+                let _ = db.finished(&c, None);
+                return Ok(AdoptOutcome::AdoptedFailed(err.context(format!("task #{} could not start", c.id))));
+            }
+        }
         c
-    } else { return Ok(None) };
+    } else { return Ok(AdoptOutcome::PassThrough) };
     let id = claim.id;
     let ready = (|| -> Result<(Task, PathBuf, Option<String>)> {
         let task = db.task(id)?;
@@ -63,22 +128,36 @@ fn adopt(args: &[OsString]) -> Result<Option<Adopted>> {
         Ok((task, cwd, prompt))
     })();
     match ready {
-        Ok((task, cwd, prompt)) => Ok(Some(Adopted { db, claim, task, cwd, prompt })),
+        Ok((task, cwd, prompt)) => Ok(AdoptOutcome::Adopted(Adopted { db, claim, task, cwd, prompt })),
         Err(error) => {
             let _ = db.stepped(id, claim.attempt, &Step { text: format!("Not started: {error:#}"), fold: None });
             let _ = db.finished(&claim, None);
-            Err(error.context(format!("task #{id} could not start")))
+            Ok(AdoptOutcome::AdoptedFailed(error.context(format!("task #{id} could not start"))))
         }
     }
 }
 
 fn command(real: &OsStr, args: &[OsString]) -> Command {
+    let me = env::current_exe().ok().and_then(|p| p.canonicalize().ok());
     let inner = (env::var_os("ENTOMATICA_WRAPPED").is_none()).then(|| -> Option<PathBuf> {
-        let path = PathBuf::from(std::fs::read_to_string(home::dir().ok()?.join("claude-inner-wrapper")).ok()?.trim());
-        (path.is_absolute() && path.is_file() && path != env::current_exe().ok()?).then_some(path)
+        let raw = std::fs::read_to_string(home::dir().ok()?.join("claude-inner-wrapper")).ok()?;
+        let line = raw.lines().next().unwrap_or_default().trim();
+        let path = PathBuf::from(line);
+        (path.is_absolute() && crate::relay::is_other_exe(&path, me.as_deref())).then_some(path)
     }).flatten();
-    let mut cmd = match inner { Some(w) => { let mut c = Command::new(w); c.arg(real); c } None => Command::new(real) };
-    cmd.args(args).env("ENTOMATICA_WRAPPED", "1");
+    let mut cmd = match inner {
+        Some(w) => {
+            let mut c = Command::new(w);
+            c.arg(real).env("ENTOMATICA_WRAPPED", "1");
+            c
+        }
+        None => {
+            let mut c = Command::new(real);
+            c.env_remove("ENTOMATICA_WRAPPED");
+            c
+        }
+    };
+    cmd.args(args);
     cmd
 }
 
@@ -197,16 +276,23 @@ impl<W: Write> Input<W> {
         if let Some(&last) = chunk.last() { self.to.write_all(chunk)?; self.whole = last == b'\n'; }
         self.to.flush()
     }
-    fn give(&mut self, left: impl FnOnce() -> Option<String>) -> io::Result<()> {
-        if let Some(text) = self.whole.then(left).flatten() {
+    fn give_peeked(&mut self, peek: impl FnOnce() -> Option<String>, ack: impl FnOnce()) -> io::Result<()> {
+        if let Some(text) = self.whole.then(peek).flatten() {
             self.to.write_all(&prompt_line(&text))?;
             self.to.flush()?;
+            ack();
         }
         Ok(())
     }
 }
 
-fn adopted_run(real: &OsStr, args: &[OsString], adopted: Adopted) -> Result<ExitCode> {
+fn peek_line_left(db: &Board, id: u32, attempt: u32) -> Option<String> {
+    let raw = db.fact(id, "line.left").ok()??;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    (val["attempt"].as_u64() == Some(u64::from(attempt))).then(|| val["text"].as_str().map(str::to_owned))?
+}
+
+fn adopted_run(real: &OsStr, args: &[OsString], mut adopted: Adopted) -> Result<ExitCode> {
     let started = (|| -> Result<Child> {
         let (set, unset) = provider::environment(&adopted.db, &adopted.task)?;
         let (settings, model) = provider::claude_panel_settings(&adopted.db, &adopted.task)?;
@@ -218,10 +304,15 @@ fn adopted_run(real: &OsStr, args: &[OsString], adopted: Adopted) -> Result<Exit
     })();
     let mut child = match started {
         Ok(c) => c,
-        Err(e) => { let _ = adopted.db.finished(&adopted.claim, None); return Err(e); }
+        Err(e) => {
+            let _ = adopted.db.stepped(adopted.claim.id, adopted.claim.attempt, &Step { text: format!("Not started: {e:#}"), fold: None });
+            let _ = adopted.db.finished(&adopted.claim, None);
+            return Err(e);
+        }
     };
     end_together(&child);
     if let Err(e) = adopted.db.running(&adopted.claim, child.id(), true) { eprintln!("entomatica-claude: could not record the process. {e:#}"); }
+    crate::session::record_pid_start(&adopted.db, adopted.claim.id, adopted.claim.attempt, child.id());
     if let Err(e) = adopted.db.listens(&adopted.claim, "claude") { eprintln!("entomatica-claude: the board cannot be told that this conversation takes a stop. {e:#}"); }
     if let Err(e) = adopted.db.takes_lines(&adopted.claim) { eprintln!("entomatica-claude: the board cannot be told that this conversation takes a line. {e:#}"); }
     let Some(to) = child.stdin.take() else {
@@ -242,7 +333,12 @@ fn adopted_run(real: &OsStr, args: &[OsString], adopted: Adopted) -> Result<Exit
     let Adopted { mut db, claim, .. } = adopted;
     let give = |db: &Board| {
         if let Ok(mut guard) = input.try_lock() {
-            if let Some(i) = guard.as_mut() { let _ = i.give(|| db.line_left(claim.id, claim.attempt).ok().flatten()); }
+            if let Some(i) = guard.as_mut() {
+                let _ = i.give_peeked(
+                    || peek_line_left(db, claim.id, claim.attempt),
+                    || { let _ = db.line_left(claim.id, claim.attempt); },
+                );
+            }
         }
     };
     let (status, end) = ending::wait(&db, &claim, &mut child, false, give).unwrap_or_else(|_| (wait(child), ending::End::Exited));
@@ -261,12 +357,22 @@ pub fn claude() -> ExitCode {
         return ExitCode::from(2);
     };
     match adopt(args) {
-        Ok(Some(adopted)) => {
+        Ok(AdoptOutcome::Adopted(adopted)) => {
             let (id, att) = (adopted.task.id, adopted.claim.attempt);
-            adopted_run(real, args, adopted).unwrap_or_else(|e| { eprintln!("entomatica-claude: task #{id} (attempt {att}): {e:#}"); pass_through(real, args) })
+            adopted_run(real, args, adopted).unwrap_or_else(|e| {
+                eprintln!("entomatica-claude: task #{id} (attempt {att}): {e:#}");
+                ExitCode::FAILURE
+            })
         }
-        Ok(None) => pass_through(real, args),
-        Err(e) => { eprintln!("entomatica-claude: {e:#}"); if e.is::<BypassOff>() { ExitCode::FAILURE } else { pass_through(real, args) } }
+        Ok(AdoptOutcome::AdoptedFailed(e)) => {
+            eprintln!("entomatica-claude: {e:#}");
+            ExitCode::FAILURE
+        }
+        Ok(AdoptOutcome::PassThrough) => pass_through(real, args),
+        Err(e) => {
+            eprintln!("entomatica-claude: {e:#}");
+            if e.is::<BypassOff>() { ExitCode::FAILURE } else { pass_through(real, args) }
+        }
     }
 }
 

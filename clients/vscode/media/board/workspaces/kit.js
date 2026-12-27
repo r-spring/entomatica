@@ -158,7 +158,7 @@ const Entomatica = (() => {
     if (active === ui) active = null;
   }
   function key(e) {
-    if (!active || e.defaultPrevented || e.shiftKey || e.isComposing || e.target.closest?.(".card,dialog,.xterm,[role=menu]")) return false;
+    if (!active || e.defaultPrevented || e.shiftKey || e.isComposing || e.target.closest?.(".card,dialog,[role=dialog],.xterm,[role=menu],input,textarea,select,[contenteditable]")) return false;
     if (active.def.key?.(active, e)) return true;
     const cmd = Object.keys(active.profile.keys).find((k) => active.profile.keys[k] === e.key);
     if (!cmd || (e.repeat && cmd !== "next" && cmd !== "previous")) return false;

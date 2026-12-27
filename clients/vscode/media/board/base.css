@@ -62,7 +62,7 @@ h3 { font-size: var(--fs-small); text-transform: uppercase; letter-spacing: 0.04
 }
 .card-terminal { margin: var(--s2) 0; min-width: 0; border: 1px solid var(--vscode-panel-border); background: var(--vscode-terminal-background, var(--vscode-editor-background)); &:focus-within { outline: 1px solid var(--vscode-focusBorder); } }
 .card-terminal-header { display: flex; justify-content: space-between; gap: var(--s1); padding: 3px 6px; font-size: 0.9em; }
-.card-terminal-screen { height: 400px; min-height: 120px; max-height: 70vh; resize: vertical; padding: 4px; box-sizing: border-box; overflow: hidden; .xterm { height: 100%; } }
+.card-terminal-screen { min-height: 120px; max-height: 70vh; resize: vertical; padding: 4px; box-sizing: border-box; .xterm { height: 100%; } }
 .error, summary.error { color: var(--vscode-errorForeground); }
 .chip { font-size: var(--fs-small); color: var(--text-muted); border: 1px solid var(--line); border-radius: 9px; padding: 0 7px; line-height: 16px; max-width: 100%; box-sizing: border-box; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) {

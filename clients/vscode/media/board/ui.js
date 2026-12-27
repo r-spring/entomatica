@@ -214,7 +214,7 @@ function statusLineEl(line, _progress, { inRow = false, status = "" } = {}) {
   const ago = kind === "live" && at > 0 ? el("span", { cls: "ln-ago", text: liveAgo(at), title: "Since it said this", data: { liveAt: String(at) } }) : null;
   const figures = bg?.background ? backgroundFigures(bg.background) : "";
   const hb = bg?.background ? el("span", { cls: "ln-bg", text: figures ? `· ${figures}` : "", data: backgroundData(bg, "figures") }) : null;
-  return el("p", { cls: `ln ${kind}${hb ? " held-bg" : ""}`, ...(title ? { title } : {}) }, mark, ago, el("span", { text }), hb);
+  return el("p", { cls: `ln ${kind}${hb ? " held-bg" : ""}`, ...(title ? { title } : {}) }, mark, ago, el("span", { cls: "ln-text", text }), hb);
 }
 const saidRepeats = (t, line) => !!t.said && (line.kind === "plain" || line.kind === "warn") && t.said.startsWith(line.text);
 const saidEl = (t, cls = "said") => (t.said ? el("p", { cls, text: t.said }) : null);
@@ -304,8 +304,6 @@ function syncDoneToggle(rec, open, btnProp, openProp, chevProp) {
   const next = icon(open ? "down" : "right");
   rec[chevProp].replaceWith(next); rec[chevProp] = next;
 }
-// Compatibility aliases for looks/workspaces until Wave 4 removes their call sites.
-const renderArchivedSig = "", cachedArchivedRuns = () => null, archivedRuns = () => null, foldedKids = () => [];
 
 // ---- Shared UI foundation helpers --------------------------------------------------------------
 
@@ -560,8 +558,17 @@ function createAgentFields(opts = {}) {
 
   const inCodexPanel = () => !!place && providerOf() === "codex" && place.value === "panel" && typeof codexPanels === "function" && codexPanels();
   const hideInCodex = opts.hideAccountInCodexPanel !== false;
+  let codexClearedNote = "";
   const syncPlaceVis = () => {
-    if (inc.account && hideInCodex && inCodexPanel() && accountOf()) setChoice("codex", "");
+    if (inc.account && hideInCodex && inCodexPanel()) {
+      const prev = accountOf();
+      if (prev) {
+        codexClearedNote = `Codex’s panel uses this window’s sign-in; cleared account “${prev}”.`;
+        setChoice("codex", "");
+      }
+    } else if (!inCodexPanel()) {
+      codexClearedNote = "";
+    }
   };
   const fillPlaces = () => {
     if (!place) return;
@@ -577,7 +584,7 @@ function createAgentFields(opts = {}) {
     }
     const curP = providerOf(), curA = accountOf();
     if (curP) agentField.dataset.provider = curP; else delete agentField.dataset.provider;
-    if (inc.account && accountRoom && accountNote && typeof paintSignInHints === "function") paintSignInHints(curP, curA, accountRoom, accountNote);
+    if (inc.account && accountRoom && accountNote && typeof paintSignInHints === "function") paintSignInHints(curP, curA, accountRoom, accountNote, codexClearedNote);
   };
   const sync = () => { menu?.sync(); allowed?.sync(); fillPlaces(); syncPlaceVis(); fillAccounts(true); };
   const agentPicked = (own = {}) => {
@@ -615,15 +622,13 @@ function createAgentFields(opts = {}) {
   }
   const dispose = () => { if (disposed) return; disposed = true; if (menu) liveSet?.delete(menu); if (allowed) liveSet?.delete(allowed); };
   opts.dialog?.addEventListener("close", dispose, { once: true });
-  const fields = [
-    agentField,
-    model ? field("Model", menu?.pick, model, modelList) : null,
-    effort ? field("Effort", effort) : null,
-    permission ? field("Permissions", permission, allowed?.note) : null,
-    place ? field("Opens in", place) : null,
-  ].filter(Boolean);
+  const modelField = model ? field("Model", menu?.pick, model, modelList) : null;
+  const effortField = effort ? field("Effort", effort) : null;
+  const permissionField = permission ? field("Permissions", permission, allowed?.note) : null;
+  const placeField = place ? field("Opens in", place) : null;
+  const fields = [agentField, modelField, effortField, permissionField, placeField].filter(Boolean);
   return {
-    provider, providerOf, accountOf, setChoice, agentField,
+    provider, providerOf, accountOf, setChoice, agentField, modelField, effortField, permissionField, placeField,
     model, modelPick: menu?.pick || null, modelLine: menu?.line || null, modelList,
     effort, permission, permissionNote: allowed?.note || null, place, account: null, accountRoom, accountNote, accountField: agentField,
     menu, allowed, fields, sync, agentPicked, fillPlaces, fillAccounts, inCodexPanel, dispose,

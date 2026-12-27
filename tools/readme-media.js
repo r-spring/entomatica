@@ -9,6 +9,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_CORE || 'playwright-core');
 const { execFileSync } = require('child_process');
 const fs = require('fs'), http = require('http'), os = require('os'), path = require('path');
 const root = path.join(__dirname, '..', 'clients', 'vscode'), out = path.join(__dirname, '..', 'docs', 'media');
+const cargoToml = fs.readFileSync(path.join(__dirname, '..', 'Cargo.toml'), 'utf8');
+const commandVersion = (/^name = "entomatica"\r?\nversion = "([^"]+)"/m.exec(cargoToml) || [])[1] || '0.31.2';
 const TYPES = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml' };
 
 // Runs in the page: `tasks`, `task`, `board`, `prefs`, `look` and `post` are the harness's own.
@@ -44,7 +46,7 @@ async function record(browser, base, name, height, query, play) {
   const page = await browser.newPage({ viewport: { width: 1200, height } });
   page.setDefaultTimeout(5000);
   page.on('pageerror', (e) => console.error(name + ': ' + e.message));
-  await page.goto(base + '/test/harness.html?command=0.28.0&' + query);
+  await page.goto(base + '/test/harness.html?command=' + encodeURIComponent(commandVersion) + '&' + query);
   await page.waitForTimeout(700);
   await page.evaluate(sample);
   await page.waitForTimeout(400);
@@ -53,7 +55,8 @@ async function record(browser, base, name, height, query, play) {
     await page.waitForTimeout(settle);
     const file = path.join(dir, String(frames.length).padStart(3, '0') + '.png');
     await page.screenshot({ path: file });
-    frames.push("file '" + file.replace(/\\/g, '/') + "'\nduration " + seconds);
+    const safeFile = file.replace(/\\/g, '/').replace(/'/g, "'\\''");
+    frames.push("file '" + safeFile + "'\nduration " + seconds);
   };
   await play(page, shot);
   frames.push(frames[frames.length - 1].split('\n')[0]);
@@ -113,8 +116,22 @@ const GIFS = {
   }],
 };
 
+const rootResolved = path.resolve(root);
 const server = http.createServer((request, response) => {
-  const file = path.join(root, decodeURIComponent(request.url.split('?')[0]));
+  let reqPath;
+  try {
+    reqPath = decodeURIComponent((request.url || '/').split('?')[0]);
+  } catch {
+    response.writeHead(400);
+    response.end('Bad Request');
+    return;
+  }
+  const file = path.resolve(rootResolved, '.' + reqPath);
+  if (file !== rootResolved && !file.startsWith(rootResolved + path.sep)) {
+    response.writeHead(403);
+    response.end('Forbidden');
+    return;
+  }
   fs.readFile(file, (error, body) => {
     response.writeHead(error ? 404 : 200, { 'content-type': TYPES[path.extname(file)] || 'application/octet-stream' });
     response.end(body);

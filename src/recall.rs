@@ -5,7 +5,7 @@
 use crate::{board::{Board, Task}, handoff, util::{hash::fnv1a_hex, text::truncate_chars}};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 const NOTE: &str = "The board's own record only. The prompt and the last reply may be cut short, and the files may be incomplete.";
 const TITLE: usize = 200;
@@ -20,7 +20,7 @@ fn ending(db: &Board, id: u32) -> Result<(&'static str, Option<String>)> {
     if let Some(ev) = [db.newest(id, "finish")?, db.newest(id, "merge")?].into_iter().flatten()
         .filter(|e| e.data.contains(" into ")).max_by_key(|e| e.id)
     {
-        let commit = ev.data.split(" at ").nth(1)
+        let commit = ev.data.rsplit_once(" at ").map(|(_, r)| r)
             .map(|r| r.chars().take_while(char::is_ascii_hexdigit).collect::<String>()).filter(|c| !c.is_empty());
         return Ok(("merged", commit));
     }
@@ -32,9 +32,11 @@ fn record(db: &mut Board, id: u32) -> Result<Value> {
     ensure!(task.state == "done", "Task #{id} is {}. Only a task that is done can be pointed to", task.state);
     let (more, (outcome, commit)) = (db.detail(id, true)?, ending(db, id)?);
     let done = db.newest(id, "state")?.filter(|e| e.data == "done").map(|e| e.at);
-    let last = more["turns"].as_array().and_then(|ts| ts.iter().rev().find_map(|t| t["reply"].as_str().filter(|r| !r.trim().is_empty()))).unwrap_or_default();
+    let turns = more["turns"].as_array().map_or(&[][..], Vec::as_slice);
+    let last = turns.iter().rev().find_map(|t| t["reply"].as_str().filter(|r| !r.trim().is_empty())).unwrap_or_default();
     let files: Vec<&str> = more["activity"]["files"].as_array().map(|fs| fs.iter().filter_map(Value::as_str).take(FILES).collect()).unwrap_or_default();
-    let asked: Vec<String> = handoff::follow_ups(db, id, &task.prompt)?.iter().rev().take(3).rev().map(|t| clip(&handoff::redact(t.trim()), 300)).collect();
+    let follow: Vec<&str> = turns.iter().filter_map(|t| t["prompt"].as_str()).filter(|p| handoff::is_follow_up(&task.prompt, p)).collect();
+    let asked: Vec<String> = follow.iter().rev().take(3).rev().map(|t| clip(&handoff::redact(t.trim()), 300)).collect();
     let mut row = Map::from_iter([
         ("id".into(), json!(id)), ("title".into(), json!(clip(&task.title, TITLE))),
         ("prompt".into(), json!(clip(&handoff::redact(task.prompt.trim()), PROMPT))),
@@ -74,13 +76,43 @@ fn source(task: &Task, recorded: Option<&String>) -> &'static str {
 pub fn report(db: &mut Board) -> Result<Value> {
     let tasks = db.snapshot()?.tasks;
     let recorded: BTreeMap<u32, String> = db.facts("source")?.into_iter().collect();
+    // Bulk-load outcomes and turn prompts in two queries instead of N+1 per-task queries.
+    let mut merged_ids: HashMap<u32, bool> = HashMap::new();
+    let mut discarded_ids: HashMap<u32, bool> = HashMap::new();
+    {
+        let mut s = db.conn().prepare("SELECT task, kind, data FROM events WHERE kind IN ('finish','merge','discard')")?;
+        for row in s.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
+            let (tid, kind, data) = row?;
+            if (kind == "finish" || kind == "merge") && data.contains(" into ") {
+                merged_ids.insert(tid, true);
+            } else if kind == "discard" {
+                discarded_ids.insert(tid, true);
+            }
+        }
+    }
+    let prompt_by_task: HashMap<u32, &str> = tasks.iter().map(|t| (t.id, t.prompt.as_str())).collect();
+    let mut follow_counts: HashMap<u32, usize> = HashMap::new();
+    {
+        let mut s = db.conn().prepare("SELECT task, prompt FROM turns WHERE prompt <> '' ORDER BY task, id ASC")?;
+        for row in s.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))? {
+            let (tid, prompt) = row?;
+            if let Some(&orig) = prompt_by_task.get(&tid) {
+                if handoff::is_follow_up(orig, &prompt) {
+                    *follow_counts.entry(tid).or_insert(0) += 1;
+                }
+            }
+        }
+    }
     let (mut rows, mut groups) = (Vec::with_capacity(tasks.len()), BTreeMap::<&str, Value>::new());
     for task in &tasks {
         let from = source(task, recorded.get(&task.id));
         let ended = if task.state != "done" { "" } else {
-            match (ending(db, task.id)?.0, task.checks.as_str()) { ("discarded", _) | (_, "failed") => "failed", (_, "passed") => "passed", _ => "unverified" }
+            let outcome = if merged_ids.contains_key(&task.id) { "merged" }
+                else if discarded_ids.contains_key(&task.id) { "discarded" }
+                else { "done" };
+            match (outcome, task.checks.as_str()) { ("discarded", _) | (_, "failed") => "failed", (_, "passed") => "passed", _ => "unverified" }
         };
-        let later = handoff::follow_ups(db, task.id, &task.prompt)?.len();
+        let later = follow_counts.get(&task.id).copied().unwrap_or(0);
         let checks = match (task.checks.as_str(), task.has_checks) { ("", true) => "not run", ("", false) => "none", (s, _) => s };
         let group = groups.entry(from).or_insert_with(|| json!({ "source": from, "tasks": 0, "states": {}, "checks": {}, "follow_ups": 0, "passed": 0, "failed": 0, "unverified": 0 }));
         let mut inc = |path: &[&str], by: u64| { let at = path.iter().fold(&mut *group, |v, k| &mut v[*k]); *at = json!(at.as_u64().unwrap_or(0) + by); };

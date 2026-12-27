@@ -141,9 +141,17 @@ pub fn set(look: &mut Value, id: &str, value: Option<Value>) -> Result<()> {
 }
 
 pub fn check(look: &Value, was: &Value) -> Result<Vec<&'static str>> {
+    ensure!(look.is_object(), "The look must be a JSON object");
     if let Some(parts) = look.get("parts") {
         for (id, value) in parts.as_object().context("The look's parts must be a JSON object")? {
             if let Ok(p) = part(id) { p.check(value)?; }
+        }
+    }
+    for p in &list().parts {
+        if let Some(name) = &p.at {
+            if let Some(value) = look.get(name) {
+                p.check(value)?;
+            }
         }
     }
     Ok(list().parts.iter().filter(|p| p.person && p.value(look).0 != p.value(was).0).map(|p| p.id.as_str()).collect())
@@ -249,6 +257,10 @@ mod tests {
         let was = json!({});
         assert!(check(&json!({ "parts": { "card.age": 3 } }), &was).is_err());
         assert!(check(&json!({ "parts": { "bar.settings": false } }), &was).is_err());
+        assert!(check(&json!({ "layout": 12345 }), &was).is_err());
+        assert!(check(&json!({ "palette": "x\n<y>" }), &was).is_err());
+        assert!(check(&json!({ "motion": "yes" }), &was).is_err());
+        assert_eq!(check(&json!({ "layout": "lanes", "palette": "soft", "motion": false }), &was).unwrap(), [""; 0]);
         assert_eq!(check(&json!({ "parts": { "card.age": false, "of.a.newer.client": 7 } }), &was).unwrap(), [""; 0]);
         let hides = json!({ "parts": { "open.subtasks": "hidden" } });
         assert_eq!(check(&hides, &was).unwrap(), ["open.subtasks"]);

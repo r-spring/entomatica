@@ -38,7 +38,9 @@ Entomatica.register({
     const toggle = (lbl, val, g) => { const b = btn(lbl, () => ui.set({ list: val }), "orb-toggle", icon(g), `orbit:${lbl}`); b.setAttribute("aria-pressed", String(val === list)); return b; };
     paint(v.toolbar, box("orb-caption", text("", "Task map", "h1"), inFamily ? btn("Show all", () => ui.set({ family: null }), "", icon("left")) : null), box("orb-switch", toggle("Map", false, "goal"), toggle("List", true, "sort")));
     v.list.hidden = !list; v.field.hidden = list; v.pages.hidden = list;
-    if (list) paint(v.list, ...tasks.map((a) => item(a, `orb-row${a === t ? " selected" : ""}`, status(a), title(a, () => ui.select(a)), provider(a), ui.age(a.updatedAt, "short"))));
+    if (list) reconcileKeyed(v.list, tasks, (a) => a.id,
+      (a) => `${a === t ? 1 : 0}|${a._sig || `${a.status}:${a.title}:${a.updatedAt}`}`,
+      (a) => item(a, `orb-row${a === t ? " selected" : ""}`, status(a), title(a, () => ui.select(a)), provider(a), ui.age(a.updatedAt, "short")));
     else {
       const pos = new Map(), curves = [];
       paint(v.nodes, ...shown.map((a, i) => {

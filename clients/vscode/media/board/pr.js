@@ -8,7 +8,7 @@
 // one-click Tackle, and per-PR Assign/Tackle dialog.
 const PR_HOSTS = { gitlab: "GitLab", azure: "Azure DevOps", bitbucket: "Bitbucket", github: "GitHub" };
 const prHostName = (h) => PR_HOSTS[h] || "Git", prPrefixOf = (h) => (h === "gitlab" ? "!" : "#"), prShortOf = (h) => (h === "gitlab" ? "MR" : "PR");
-const prHttp = (u) => typeof u === "string" && /^https?:\/\//i.test(u);
+const prHttp = (u) => typeof u === "string" && /^https:\/\//i.test(u);
 const PR_TACKLE_MODES = [["work", "Work on PR (fix feedback & checks)"], ["review", "Review PR (read-only)"]];
 const PR_TACKLE_SHORT = { work: "Work on PR", review: "Review PR" };
 const prState = {
@@ -92,14 +92,16 @@ function cleanPrTackleConfig(raw) {
   const fallbackProvider = (typeof BoardStart === "object" && typeof boardPref === "function" ? BoardStart.take(boardPref("new-task", null))?.provider : "") || providers[0];
   const base = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
   const provider = base && providers.includes(base.provider) ? base.provider : fallbackProvider;
-  const start = typeof providerStart === "function" ? providerStart(provider) : { account: "", model: "", effort: "", permission: "bypass", place: "panel" };
+  const start = typeof providerStart === "function" ? providerStart(provider) : { account: "", model: "", effort: "", permission: "", place: "panel" };
   const taken = typeof BoardStart === "object" ? BoardStart.take({ ...start, ...(base || {}), provider }) : null;
+  const takenBase = base && typeof BoardStart === "object" ? BoardStart.take({ ...base, provider }) : null;
   const mode = base?.mode === "review" ? "review" : "work";
+  const safePermission = mode === "review" ? "plan" : "ask";
   return {
     mode, provider,
     model: taken?.model ?? (typeof base?.model === "string" ? base.model.trim() : start.model || ""),
     effort: taken?.effort ?? (typeof base?.effort === "string" ? base.effort : start.effort || ""),
-    permission: taken?.permission || start.permission || "bypass",
+    permission: takenBase?.permission || safePermission,
     place: taken?.place || start.place || "panel",
     account: taken?.account ?? (typeof base?.account === "string" ? base.account : start.account || ""),
     worktree: base && typeof base.worktree === "boolean" ? base.worktree : true,
@@ -221,8 +223,9 @@ function buildPrAssignControls(initial, { onChange } = {}) {
     if (p !== lastProvider) {
       lastProvider = p;
       const s = typeof providerStart === "function" ? providerStart(p) : {};
+      const safePerm = mode.value === "review" ? "plan" : "ask";
       menu.agentPicked(s);
-      if (typeof setSelect === "function") setSelect(permission, s.permission || "bypass");
+      if (typeof setSelect === "function") setSelect(permission, s.permission && s.permission !== "bypass" ? s.permission : safePerm);
       orch.set(p === "antigravity" ? s.agyOrchestrator : null);
       placeChoices();
       if (p === "codex" && a && place.value === "panel") place.value = "terminal";
@@ -319,9 +322,15 @@ function openPrListDialog() {
 function quickTacklePr(pr) {
   if (!pr || !Number.isInteger(pr.number) || prTackling.has(pr.number)) return;
   const cfg = readPrTacklePref();
+  if (cfg.permission === "bypass") {
+    openPrTackleDialog(pr);
+    prTackleError.textContent = "Bypass permissions skips approval prompts on external PR content. Confirm below or choose a safer permission.";
+    prTackleError.hidden = false;
+    return;
+  }
   prTackling.add(pr.number); prTackleErrors.delete(pr.number);
   syncPrListDialog();
-  send("prTackle", { number: pr.number, pr, remote: prState.remote || prState.repo?.remote || "", ...cfg, start: true });
+  send("prTackle", { number: pr.number, pr, remote: prState.remote || prState.repo?.remote || "", ...cfg, start: false });
 }
 function filteredPrs() {
   const q = prListSearchInput.value.trim().toLowerCase(), numQ = q.replace(/^[#!]+/, ""), all = prState.prs || [];
@@ -358,17 +367,23 @@ function syncPrListDialog() {
     const prev = cardByPr.get(n);
     if (!prev || (prev.state === "done" && t.state !== "done")) cardByPr.set(n, t);
   }
-  if (!filtered.length) { prListItems.replaceChildren(el("div", { cls: "muted", text: p.loading ? "" : "No pull requests match." })); return; }
+  if (!filtered.length) { prListItems._rk = undefined; prListItems.replaceChildren(el("div", { cls: "muted", text: p.loading ? "" : "No pull requests match." })); return; }
   const defaultSummary = formatPrTackleSummary(readPrTacklePref());
-  prListItems.replaceChildren(...filtered.map((pr) => {
+  const prRowSig = (pr) => {
+    const linked = cardByPr.get(pr.number), activeLinked = linked && linked.state !== "done" ? linked : null;
+    const isNew = p.newNumbers.has(pr.number), busy = prTackling.has(pr.number), rowErr = prTackleErrors.get(pr.number) || "";
+    const linkedState = linked && typeof STATUS_INFO === "object" && typeof columnOf === "function" ? STATUS_INFO[columnOf(linked)]?.word || linked.state : linked?.state || "";
+    return `${pr.host}|${pr.title}|${pr.state}|${pr.isDraft ? 1 : 0}|${pr.reviewDecision}|${pr.checksState}|${pr.checksSummary}|${pr.mergeable}|${pr.headRefName}|${pr.baseRefName}|${pr.author}|${pr.updatedAt}|${pr.commentCount}|${pr.url}|${isNew ? 1 : 0}|${busy ? 1 : 0}|${rowErr}|${linked?.id || ""}|${activeLinked ? 1 : 0}|${linkedState}|${defaultSummary}`;
+  };
+  const renderPrRow = (pr) => {
     const prefix = prPrefixOf(pr.host), short = prShortOf(pr.host), linked = cardByPr.get(pr.number);
     const activeLinked = linked && linked.state !== "done" ? linked : null;
     const isNew = p.newNumbers.has(pr.number), busy = prTackling.has(pr.number), rowErr = prTackleErrors.get(pr.number);
     const linkedState = linked && typeof STATUS_INFO === "object" && typeof columnOf === "function" ? STATUS_INFO[columnOf(linked)]?.word || linked.state : linked?.state;
     const meta = [`${pr.headRefName || "?"} → ${pr.baseRefName || "?"}`, pr.author && `by ${pr.author}`, pr.updatedAt && `${shortAge(pr.updatedAt)} ago`, typeof pr.commentCount === "number" && `${pr.commentCount} comment${pr.commentCount === 1 ? "" : "s"}`].filter(Boolean).join(" · ");
     const tackleBtn = busy
-      ? Object.assign(button("Starting…", () => {}, "Fetching PR context and starting task…", "b-pri"), { disabled: true })
-      : !activeLinked ? button("Tackle", () => quickTacklePr(pr), `Start a task for ${short} ${prefix}${pr.number} with repo default: ${defaultSummary}`, "b-pri") : null;
+      ? Object.assign(button("Queueing…", () => {}, "Fetching PR context and queueing task…", "b-pri"), { disabled: true })
+      : !activeLinked ? button("Tackle", () => quickTacklePr(pr), `Queue a task for ${short} ${prefix}${pr.number} with repo default: ${defaultSummary}. Nothing starts until you review and start it.`, "b-pri") : null;
     const assignBtn = Object.assign(button("Assign…", () => openPrTackleDialog(pr), `Choose provider, model, effort, permissions, action, and instructions to tackle ${short} ${prefix}${pr.number}.`, "b-sec"), { disabled: busy });
     return el("div", { cls: `pr-item${isNew ? " is-new" : ""}` },
       el("div", { cls: "pr-item-head" }, el("span", { cls: "pr-item-num", text: `${prefix}${pr.number}` }), el("span", { cls: "pr-item-title", text: pr.title || "(untitled)" }),
@@ -381,7 +396,9 @@ function syncPrListDialog() {
         tackleBtn, assignBtn,
         !activeLinked && linked && typeof openCard === "function" ? button(`Open card #${linked.id}`, () => { prListBox.close(); openCard(linked.id, { focus: true }); }, `Open linked card: ${linked.title}`, "b-sec") : null,
         prHttp(pr.url) ? button("Open in browser", () => send("openExternalUrl", { url: pr.url }), "Open this pull request in your browser", "b-sec") : null));
-  }));
+  };
+  if (typeof reconcileKeyed === "function") reconcileKeyed(prListItems, filtered, (pr) => pr.number, prRowSig, renderPrRow);
+  else prListItems.replaceChildren(...filtered.map(renderPrRow));
 }
 
 // ---- Assign / Tackle a specific Pull Request ----------------------------------------------------
@@ -535,12 +552,16 @@ const BoardPr = {
         prState.live = m.live !== false && prState.refreshSeconds > 0;
         prState.available = m.available !== false;
         if (Array.isArray(m.newNumbers)) prState.newNumbers = new Set(m.newNumbers.filter((n) => Number.isInteger(n)));
-        syncPrListDialog(); return true;
+        if (keepVisibleList) syncPrTopButton();
+        else syncPrListDialog();
+        return true;
       }
       case "prConfig":
         if (typeof m.refreshSeconds === "number") prState.refreshSeconds = m.refreshSeconds;
         prState.live = prState.refreshSeconds > 0;
-        syncPrListDialog(); return true;
+        if (keepVisibleList) syncPrTopButton();
+        else syncPrListDialog();
+        return true;
       case "prSeen": prState.newNumbers.clear(); syncPrListDialog(); return true;
       case "prTackled": applyPrTackled(m); return true;
       case "prTackleError": applyPrTackleError(m); return true;

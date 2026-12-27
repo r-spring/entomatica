@@ -3,10 +3,17 @@
 //!
 //! Never modifies or deletes anything under `.entomatical/`. Idempotent via the
 //! `imported.entomatical` fact on each imported task.
-use crate::board::Board;
-use crate::util::{proc::{git_cmd, git_ok}, text::{clip_chars, first_line as util_first_line, json_str, json_str_any}, time::now_i64};
-use crate::{agy, home, search_index, session};
-use anyhow::{bail, Context, Result};
+use crate::board::{background::plain_id, Board, PLACES};
+use crate::provider::{PERMISSIONS, PROVIDERS};
+use crate::util::{
+    fsx,
+    path::{is_symlink_or_reparse, is_unc_path, norm_key, path_inside},
+    proc::{git_cmd, git_ok},
+    text::{clip_chars, first_line as util_first_line, json_str, json_str_any},
+    time::now_i64,
+};
+use crate::{agy, search_index, session};
+use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, TransactionBehavior};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -20,10 +27,11 @@ const FACT_IMPORTED_META: &str = "imported.source";
 const MAX_TIMELINE_STEPS: usize = 120;
 const MAX_TURN_TEXT: usize = 16_000;
 const MAX_FILES: usize = 50;
+const MAX_LEGACY_JSON_BYTES: usize = 64 << 20;
 
 #[derive(Debug, Clone)]
-pub struct Options { pub dry_run: bool, pub open_only: bool, pub adopt_worktrees: bool, pub limit: u32 }
-impl Default for Options { fn default() -> Self { Self { dry_run: false, open_only: false, adopt_worktrees: true, limit: 4 } } }
+pub struct Options { pub dry_run: bool, pub open_only: bool, pub adopt_worktrees: bool, pub limit: u32, pub allow_bypass: bool }
+impl Default for Options { fn default() -> Self { Self { dry_run: false, open_only: false, adopt_worktrees: true, limit: 4, allow_bypass: false } } }
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Report {
@@ -81,11 +89,18 @@ fn count_imported(report: &mut Report, state: &str) {
     if state == "done" { report.imported_done += 1; } else { report.imported_open += 1; }
 }
 
+fn clean_inline(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_owned()
+}
+
 pub fn run(project: &Path, opts: Options) -> Result<Report> {
     let legacy_dir = project.join(".entomatical");
+    ensure!(!is_symlink_or_reparse(&legacy_dir), "Refusing to read symlinked .entomatical directory");
     let tasks_path = legacy_dir.join("tasks.json");
+    ensure!(!is_symlink_or_reparse(&tasks_path), "Refusing to read symlinked {}", tasks_path.display());
     if !tasks_path.is_file() { bail!("No Entomatical board found at {}", tasks_path.display()); }
-    let parsed: Value = serde_json::from_str(&fs::read_to_string(&tasks_path).with_context(|| format!("Could not read {}", tasks_path.display()))?)
+    let raw_bytes = fsx::read_capped(&tasks_path, MAX_LEGACY_JSON_BYTES).with_context(|| format!("Could not read {}", tasks_path.display()))?;
+    let parsed: Value = serde_json::from_slice(&raw_bytes)
         .with_context(|| format!("Could not parse {}", tasks_path.display()))?;
     let mut items: Vec<(usize, Value)> = match parsed {
         Value::Array(list) => list.into_iter().enumerate().collect(),
@@ -101,6 +116,10 @@ pub fn run(project: &Path, opts: Options) -> Result<Report> {
         report.initialized = !board_exists;
         for (_, item) in &items {
             let hex = json_str(item, "id").unwrap_or("");
+            if !hex.is_empty() && !plain_id(hex) {
+                report.warnings.push(format!("Skipped invalid legacy task id {hex:?}"));
+                continue;
+            }
             if let Some(st) = classify_item(item, hex, existing.contains(hex), opts.open_only, &mut report) { count_imported(&mut report, st); }
         }
         return Ok(report);
@@ -108,7 +127,7 @@ pub fn run(project: &Path, opts: Options) -> Result<Report> {
 
     if !board_exists {
         Board::init(project, legacy_slot_limit(&legacy_dir).unwrap_or(opts.limit).max(1))?;
-        home::trust(&Board::open(project)?)?;
+        // Never auto-trust an imported board: the user must inspect it and run `entomatica trust`.
         report.initialized = true;
     }
 
@@ -119,18 +138,51 @@ pub fn run(project: &Path, opts: Options) -> Result<Report> {
     {
         let tx = db.conn_mut().transaction_with_behavior(TransactionBehavior::Immediate)?;
         for (_, item) in &items {
-            let hex = json_str(item, "id").unwrap_or("");
+            let raw_hex = json_str(item, "id").unwrap_or("");
+            if !raw_hex.is_empty() && !plain_id(raw_hex) {
+                report.warnings.push(format!("Skipped task with invalid legacy id {raw_hex:?}"));
+                continue;
+            }
+            let hex = raw_hex;
             let Some(state) = classify_item(item, hex, id_map.contains_key(hex), opts.open_only, &mut report) else { continue };
-            let (title, prompt, provider) = (task_title(item, hex), json_str(item, "prompt").unwrap_or(""), map_provider(item));
-            let (model, effort, account, permission) = (json_str_any(item, &["model", "sentModel"]).unwrap_or(""), json_str(item, "effort").unwrap_or(""), map_account(item, &provider), json_str(item, "permission").unwrap_or(""));
-            let (place, session, branch, worktree) = (map_place(item), map_session(item), json_str(item, "branch").unwrap_or(""), json_str(item, "worktree"));
+            let title = clean_inline(&task_title(item, hex));
+            let title = if title.is_empty() { format!("Imported task {hex}") } else { title };
+            let prompt = json_str(item, "prompt").unwrap_or("");
+            let raw_provider = map_provider(item);
+            let provider = if PROVIDERS.contains(&raw_provider.as_str()) {
+                raw_provider
+            } else {
+                report.warnings.push(format!("Imported task {hex}: unknown provider {raw_provider:?} mapped to claude"));
+                "claude".to_owned()
+            };
+            let model = clean_inline(json_str_any(item, &["model", "sentModel"]).unwrap_or(""));
+            let effort = clean_inline(json_str(item, "effort").unwrap_or(""));
+            let account = clean_inline(map_account(item, &provider));
+            let raw_perm = clean_inline(json_str(item, "permission").unwrap_or(""));
+            let mut downgraded_bypass = false;
+            let permission = if raw_perm.is_empty() {
+                String::new()
+            } else if raw_perm == "bypass" && !opts.allow_bypass {
+                downgraded_bypass = true;
+                "ask".to_owned()
+            } else if PERMISSIONS.contains(&raw_perm.as_str()) {
+                raw_perm
+            } else {
+                report.warnings.push(format!("Imported task {hex}: unknown permission {raw_perm:?} cleared"));
+                String::new()
+            };
+            let raw_place = map_place(item);
+            let place = if PLACES.contains(&raw_place.as_str()) { raw_place } else { "terminal".to_owned() };
+            let session = clean_inline(map_session(item));
+            let branch = clean_inline(json_str(item, "branch").unwrap_or(""));
+            let worktree = json_str(item, "worktree");
             let merged = item.get("merged").and_then(Value::as_bool).unwrap_or(false);
             let isolated = !branch.is_empty() || worktree.is_some() || json_str(item, "ranIn").is_some();
             let created = parse_ts(item.get("createdAt")).unwrap_or(now_ts);
             let updated = parse_ts(item.get("updatedAt")).or_else(|| parse_ts(item.get("statusAt"))).unwrap_or(created);
             let (began, turned) = (first_run_start(item).or((state != "queued").then_some(created)), parse_ts(item.get("statusAt")).or(Some(updated)));
 
-            let mut history = extract_history(&legacy_dir, hex, &provider, session, item, index_fallback.get(hex));
+            let mut history = extract_history(&legacy_dir, hex, &provider, &session, item, index_fallback.get(hex));
             if history.turns.is_empty() && !prompt.is_empty() {
                 history.turns.push(TurnRecord { at: created, prompt: prompt.to_owned(), reply: history.last_line.clone(), replied: (!history.last_line.is_empty()).then_some(updated) });
             }
@@ -146,8 +198,11 @@ pub fn run(project: &Path, opts: Options) -> Result<Report> {
                 params![title, i32::from(isolated), state, attempt, exit_code, updated, prompt, provider, model, effort, account, permission, place, session, line, created, began, turned],
             )?;
             let new_id = u32::try_from(tx.last_insert_rowid())?;
+            if downgraded_bypass {
+                report.warnings.push(format!("Task #{new_id} ({hex}): downgraded imported permission 'bypass' to 'ask' (pass --allow-bypass to keep bypass)"));
+            }
             if !hex.is_empty() { id_map.insert(hex.to_owned(), new_id); set_fact_tx(&tx, new_id, FACT_IMPORTED_ID, hex)?; }
-            set_fact_tx(&tx, new_id, FACT_IMPORTED_META, &json!({ "from": "entomatical", "id": hex, "branch": branch, "baseBranch": json_str(item, "baseBranch").unwrap_or(""), "merged": merged }).to_string())?;
+            set_fact_tx(&tx, new_id, FACT_IMPORTED_META, &json!({ "from": "entomatical", "id": hex, "branch": &branch, "baseBranch": json_str(item, "baseBranch").unwrap_or(""), "merged": merged }).to_string())?;
             if provider == "claude" && item.get("ultracode").and_then(Value::as_bool) == Some(true) { set_fact_tx(&tx, new_id, "ultracode", "on")?; }
             if let Some(d) = item.get("delivery").filter(|v| v.is_object()) { set_fact_tx(&tx, new_id, "delivery", &d.to_string())?; }
             if !history.tools.is_empty() || !history.files.is_empty() || !history.turns.is_empty() {
@@ -165,7 +220,7 @@ pub fn run(project: &Path, opts: Options) -> Result<Report> {
             let parent_hex = json_str(item, "parentId").map(str::to_owned);
             let deps_hex: Vec<String> = string_array_field(item, "dependsOn").into_iter().chain(string_array_field(item, "needs")).collect();
             if parent_hex.is_some() || !deps_hex.is_empty() { pending_links.push((new_id, parent_hex, deps_hex)); }
-            if opts.adopt_worktrees && state != "done" && !branch.is_empty() { pending_worktrees.push((new_id, hex.to_owned(), branch.to_owned(), worktree.map(str::to_owned))); }
+            if opts.adopt_worktrees && state != "done" && !branch.is_empty() { pending_worktrees.push((new_id, hex.to_owned(), branch, worktree.map(str::to_owned))); }
             count_imported(&mut report, state);
         }
         for (new_id, parent_hex, deps_hex) in pending_links {
@@ -200,14 +255,20 @@ fn set_fact_tx(tx: &rusqlite::Transaction, task: u32, key: &str, value: &str) ->
 }
 
 fn legacy_slot_limit(legacy_dir: &Path) -> Option<u32> {
-    let v: Value = serde_json::from_str(&fs::read_to_string(legacy_dir.join("settings.json")).ok()?).ok()?;
+    let p = legacy_dir.join("settings.json");
+    if is_symlink_or_reparse(&p) { return None; }
+    let v: Value = serde_json::from_slice(&fsx::read_capped(&p, 1 << 20).ok()?).ok()?;
     v.get("maxConcurrent").or_else(|| v.get("limit")).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|&n| (1..=100).contains(&n))
 }
 
 fn load_index_fallback(legacy_dir: &Path) -> HashMap<String, Value> {
     let mut out = HashMap::new();
+    let idx_dir = legacy_dir.join("index");
+    if is_symlink_or_reparse(&idx_dir) { return out; }
     for name in ["backfill.jsonl", "cards.jsonl"] {
-        let Ok(file) = File::open(legacy_dir.join("index").join(name)) else { continue };
+        let p = idx_dir.join(name);
+        if is_symlink_or_reparse(&p) { continue; }
+        let Ok(file) = File::open(&p) else { continue };
         for line in BufReader::new(file).lines().map_while(Result::ok) {
             if let Ok(v) = serde_json::from_str::<Value>(&line) { if let Some(id) = v.get("id").and_then(Value::as_str) { out.insert(id.to_owned(), v); } }
         }
@@ -217,27 +278,31 @@ fn load_index_fallback(legacy_dir: &Path) -> HashMap<String, Value> {
 
 fn extract_history(legacy_dir: &Path, hex: &str, provider: &str, session: &str, item: &Value, indexed: Option<&Value>) -> History {
     let mut history = History::default();
-    if !hex.is_empty() {
-        if let Ok(file) = File::open(legacy_dir.join("events").join(format!("{hex}.jsonl"))) {
-            for line in BufReader::new(file).lines().map_while(Result::ok) {
-                let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
-                let at = ev.get("t").and_then(Value::as_i64).map(|ms| if ms > 10_000_000_000 { ms / 1000 } else { ms }).unwrap_or_else(now_i64);
-                match ev.get("hook_event_name").and_then(Value::as_str).unwrap_or_default() {
-                    "UserPromptSubmit" => if let Some(p) = json_str(&ev, "prompt") {
-                        history.turns.push(TurnRecord { at, prompt: p.to_owned(), reply: String::new(), replied: None });
-                        history.record_step(at, format!("Prompt: {}", clip_chars(util_first_line(p), 80)));
-                    },
-                    "PostToolUse" | "PostToolUseFailure" => if let Some(tool) = ev.get("tool_name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                        *history.tools.entry(tool.to_owned()).or_insert(0) += 1;
-                        if let Some(fp) = ev.get("tool_input").and_then(|i| json_str_any(i, &["file_path", "path"])) { history.record_file(fp); }
-                        history.record_step(at, tool.to_owned());
-                    },
-                    "Stop" => if let Some(reply) = json_str(&ev, "last_assistant_message") {
-                        history.record_reply(at, at, reply);
-                        history.record_step(at, format!("Reply: {}", clip_chars(util_first_line(reply), 80)));
-                    },
-                    "StopFailure" => if let Some(err) = json_str(&ev, "error") { history.record_step(at, format!("Error: {}", clip_chars(util_first_line(err), 80))); },
-                    _ => {}
+    let events_dir = legacy_dir.join("events");
+    if plain_id(hex) && !is_symlink_or_reparse(&events_dir) {
+        let ev_path = events_dir.join(format!("{hex}.jsonl"));
+        if !is_symlink_or_reparse(&ev_path) {
+            if let Ok(file) = File::open(&ev_path) {
+                for line in BufReader::new(file).lines().map_while(Result::ok) {
+                    let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
+                    let at = ev.get("t").and_then(Value::as_i64).map(|ms| if ms > 10_000_000_000 { ms / 1000 } else { ms }).unwrap_or_else(now_i64);
+                    match ev.get("hook_event_name").and_then(Value::as_str).unwrap_or_default() {
+                        "UserPromptSubmit" => if let Some(p) = json_str(&ev, "prompt") {
+                            history.turns.push(TurnRecord { at, prompt: p.to_owned(), reply: String::new(), replied: None });
+                            history.record_step(at, format!("Prompt: {}", clip_chars(util_first_line(p), 80)));
+                        },
+                        "PostToolUse" | "PostToolUseFailure" => if let Some(tool) = ev.get("tool_name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            *history.tools.entry(tool.to_owned()).or_insert(0) += 1;
+                            if let Some(fp) = ev.get("tool_input").and_then(|i| json_str_any(i, &["file_path", "path"])) { history.record_file(fp); }
+                            history.record_step(at, tool.to_owned());
+                        },
+                        "Stop" => if let Some(reply) = json_str(&ev, "last_assistant_message") {
+                            history.record_reply(at, at, reply);
+                            history.record_step(at, format!("Reply: {}", clip_chars(util_first_line(reply), 80)));
+                        },
+                        "StopFailure" => if let Some(err) = json_str(&ev, "error") { history.record_step(at, format!("Error: {}", clip_chars(util_first_line(err), 80))); },
+                        _ => {}
+                    }
                 }
             }
         }
@@ -276,15 +341,66 @@ fn extract_history(legacy_dir: &Path, hex: &str, provider: &str, session: &str, 
     history
 }
 
+fn safe_branch_name(branch: &str) -> bool {
+    !branch.is_empty()
+        && !branch.starts_with('-')
+        && !branch.contains("..")
+        && !branch.contains("@{")
+        && !branch.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn no_symlink_components(root: &Path, rel: &Path) -> bool {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                cur.push(part);
+                if is_symlink_or_reparse(&cur) { return false; }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn resolve_contained_wt(project: &Path, hex: &str, old_wt: Option<&str>) -> Result<Option<PathBuf>> {
+    let wt_root = project.join(".entomatical").join("wt");
+    if !wt_root.is_dir() || is_symlink_or_reparse(&wt_root) { return Ok(None); }
+    let wt_root_canon = fs::canonicalize(&wt_root).context("Canonicalizing legacy .entomatical/wt")?;
+    let candidate = match old_wt {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            ensure!(!is_unc_path(&p), "Refusing UNC legacy worktree path {raw:?}");
+            if p.is_absolute() { p } else { project.join(p) }
+        }
+        None => {
+            if !plain_id(hex) { return Ok(None); }
+            wt_root.join(hex)
+        }
+    };
+    if !candidate.exists() { return Ok(None); }
+    ensure!(!is_symlink_or_reparse(&candidate), "Refusing symlinked legacy worktree {}", candidate.display());
+    let wt_canon = fs::canonicalize(&candidate).with_context(|| format!("Canonicalizing legacy worktree {}", candidate.display()))?;
+    ensure!(
+        path_inside(&wt_canon, &wt_root_canon) && norm_key(&wt_canon) != norm_key(&wt_root_canon),
+        "Refusing legacy worktree {} outside {}",
+        candidate.display(),
+        wt_root.display()
+    );
+    Ok(wt_canon.is_dir().then_some(wt_canon))
+}
+
 fn adopt_worktree(project: &Path, new_id: u32, hex: &str, old_branch: &str, old_wt: Option<&str>) -> Result<(bool, usize)> {
-    if !git_ok(project, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{old_branch}")]) { return Ok((false, 0)); }
+    ensure!(safe_branch_name(old_branch), "Refusing unsafe legacy branch name {old_branch:?}");
+    let old_ref = format!("refs/heads/{old_branch}");
+    if !git_ok(project, &["rev-parse", "--verify", "--quiet", "--", &old_ref]) { return Ok((false, 0)); }
     let new_branch = format!("entomatica/{new_id}");
-    if !git_ok(project, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{new_branch}")]) {
-        let out = git_cmd(project).args(["branch", &new_branch, old_branch]).output()?;
+    if !git_ok(project, &["rev-parse", "--verify", "--quiet", "--", &format!("refs/heads/{new_branch}")]) {
+        let out = git_cmd(project).args(["branch", "--", &new_branch, &old_ref]).output()?;
         if !out.status.success() { bail!("git branch {new_branch} {old_branch} failed: {}", String::from_utf8_lossy(&out.stderr).trim()); }
     }
-    let (mut copied, wt_path) = (0usize, old_wt.map(PathBuf::from).unwrap_or_else(|| project.join(".entomatical").join("wt").join(hex)));
-    if wt_path.is_dir() {
+    let mut copied = 0usize;
+    if let Some(wt_path) = resolve_contained_wt(project, hex, old_wt)? {
         let status = git_cmd(&wt_path).args(["status", "--porcelain", "-z"]).output()?;
         if status.status.success() && !status.stdout.is_empty() {
             let new_wt = session::folder(project, new_id);
@@ -294,6 +410,7 @@ fn adopt_worktree(project: &Path, new_id: u32, hex: &str, old_branch: &str, old_
                 let out = git_cmd(project).args(["worktree", "add", "--", &rel, &new_branch]).output()?;
                 if !out.status.success() { bail!("git worktree add {rel} failed: {}", String::from_utf8_lossy(&out.stderr).trim()); }
             }
+            let new_wt_canon = fs::canonicalize(&new_wt).context("Canonicalizing new worktree")?;
             let mut entries = status.stdout.split(|&b| b == 0);
             while let Some(entry) = entries.next() {
                 if entry.len() < 4 { continue; }
@@ -303,14 +420,20 @@ fn adopt_worktree(project: &Path, new_id: u32, hex: &str, old_branch: &str, old_
                 if xy[1] == b'D' { continue; }
                 let rel_str = String::from_utf8_lossy(&entry[3..]);
                 let rel_path = Path::new(rel_str.as_ref());
-                if rel_path.is_absolute() || rel_path.components().any(|c| matches!(c, Component::ParentDir)) { continue; }
+                if rel_path.is_absolute() || !no_symlink_components(&wt_path, rel_path) { continue; }
                 let src = wt_path.join(rel_path);
-                if src.is_file() {
-                    let dst = new_wt.join(rel_path);
-                    if let Some(p) = dst.parent() { fs::create_dir_all(p)?; }
-                    fs::copy(&src, &dst)?;
-                    copied += 1;
+                let Ok(meta) = fs::symlink_metadata(&src) else { continue };
+                if !meta.file_type().is_file() || is_symlink_or_reparse(&src) { continue; }
+                let Ok(src_canon) = fs::canonicalize(&src) else { continue };
+                if !path_inside(&src_canon, &wt_path) { continue; }
+                let dst = new_wt_canon.join(rel_path);
+                if let Some(p) = dst.parent() {
+                    if is_symlink_or_reparse(p) { continue; }
+                    fs::create_dir_all(p)?;
                 }
+                if is_symlink_or_reparse(&dst) { continue; }
+                fs::copy(&src_canon, &dst)?;
+                copied += 1;
             }
         }
     }

@@ -36,6 +36,13 @@ pub(crate) fn git(cwd: &Path) -> Command { uproc::git_cmd(cwd) }
 pub(crate) fn read_git(cwd: &Path, args: &[&str]) -> Result<String> { Git::new(cwd).read(args) }
 pub(crate) fn branched(project: &Path, branch: &str) -> bool { Git::new(project).ok(&["rev-parse", "-q", "--verify", &format!("refs/heads/{branch}")]) }
 pub(crate) fn folder(project: &Path, id: u32) -> PathBuf { project.join(".entomatica").join("worktrees").join(id.to_string()) }
+pub(crate) fn record_pid_start(db: &Board, task: u32, attempt: u32, pid: u32) {
+    if let Some(start) = program::process_start(pid) {
+        let val = serde_json::json!({ "pid": pid, "attempt": attempt, "start": start }).to_string();
+        let _ = db.set_fact(task, "pid.start", &val);
+    }
+}
+
 pub(crate) const TRANSCRIPT_READER: &str = "transcript.reader";
 
 pub(crate) fn said(output: &Output) -> String {
@@ -272,12 +279,21 @@ pub fn discard(db: &mut Board, id: u32, force: bool) -> Result<()> { discard_wit
 
 pub fn discard_with_review(db: &mut Board, id: u32, force: bool, verdict: Option<&str>, evidence: Option<&str>) -> Result<()> {
     let (branch, wt) = (settled(db, id)?, folder(&db.project, id));
+    let mut captured = false;
     if !clear_leftover(&db.project, id, &branch)? && wt.try_exists()? {
         let checked = if force {
             local_dir(&wt)?;
             ensure!(belongs_to_repo(&db.project, &wt)?, "Task #{id}'s folder ({}) is not a Git worktree of this repository. Inspect or remove it yourself", plain(&wt).display());
             wt.clone()
         } else { attached(&db.project, id, &branch)? };
+        let can_capture_before = force || (
+            Git::new(&checked).ask(&["status", "--porcelain"]).is_some_and(|s| s.is_empty())
+                && (!branched(&db.project, &branch) || Git::new(&db.project).ok(&["merge-base", "--is-ancestor", &format!("refs/heads/{branch}"), "HEAD"]))
+        );
+        if can_capture_before {
+            crate::horizon::capture_outcome_warn(db, id, "discarded", verdict, evidence, Some(checked.as_path()));
+            captured = true;
+        }
         let removed = remove_worktree(&db.project, id, force)?;
         ensure!(removed.status.success(), "Git kept the folder of task #{id}. Look at {}, or repeat with --force to lose what is not committed there.\n{}", plain(&checked).display(), said(&removed));
     }
@@ -289,12 +305,30 @@ pub fn discard_with_review(db: &mut Board, id: u32, force: bool, verdict: Option
         }
     }
     db.record(id, "discard", &branch)?;
-    crate::horizon::capture_outcome_warn(db, id, "discarded", verdict, evidence, Some(wt.as_path()));
+    if !captured {
+        crate::horizon::capture_outcome_warn(db, id, "discarded", verdict, evidence, None);
+    }
     println!("Removed the folder and branch of task #{id}.");
     Ok(())
 }
 
 pub enum Program<'a> { Given(&'a OsStr, &'a [OsString]), Planned(provider::Plan, u32) }
+
+fn maybe_apply_linux_cgroup_limit(db: &Board, task_id: Option<u32>, prog: PathBuf, args: Vec<String>) -> (PathBuf, Vec<String>) {
+    #[cfg(target_os = "linux")]
+    {
+        let prov = task_id.and_then(|id| db.provider(id).ok()).unwrap_or_default();
+        let pref = db.pref(crate::wsl::MEMORY_LIMITS_PREF).ok().flatten();
+        if let Some(mb) = crate::wsl::resolve_board_memory_limit_mb(pref.as_deref(), &prov) {
+            if let Some(wrapped) = crate::wsl::systemd_memory_wrap(&prog, &args, mb) {
+                return wrapped;
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (db, task_id);
+    (prog, args)
+}
 
 fn launch(db: &Board, claim: &Claim, program: Program) -> Result<(Child, Option<String>, Option<crate::heard::Plan>)> {
     let cwd = plain(&checkout(&db.project, claim)?);
@@ -307,8 +341,9 @@ fn launch(db: &Board, claim: &Claim, program: Program) -> Result<(Child, Option<
             if let Some(s) = &plan.session { db.set_session(claim.id, s)?; }
             chosen = plan.session;
             heard = crate::heard::Plan::new(db, claim.id, &plan.args, &cwd);
-            let mut c = Command::new(&plan.program);
-            c.args(&plan.args).envs(plan.env);
+            let (prog, args) = maybe_apply_linux_cgroup_limit(db, Some(claim.id), plan.program, plan.args);
+            let mut c = Command::new(&prog);
+            c.args(&args).envs(plan.env);
             for name in plan.unset { c.env_remove(name); }
             c
         }
@@ -324,23 +359,50 @@ pub(crate) fn forget_unbegun(db: &mut Board, task: &Task) -> Result<bool> {
 }
 
 fn saved(session: &str) -> bool {
-    let (Ok(user), Ok(_)) = (home::user(), home::accounts()) else { return true };
+    let (Ok(user), Ok(accounts)) = (home::user(), home::accounts()) else { return true };
     let mut folders = vec![user.join(".claude")];
-    folders.extend(crate::usage::sign_ins().into_iter().filter(|s| s.provider == "claude" && !s.dir.is_empty()).map(|s| PathBuf::from(s.dir)));
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        folders.push(PathBuf::from(dir));
+    }
+    for a in accounts.into_iter().filter(|a| a.provider == "claude" && !a.dir.is_empty()) {
+        let p = PathBuf::from(a.dir);
+        if !folders.contains(&p) { folders.push(p); }
+    }
     folders.iter().any(|folder| match fs::read_dir(folder.join("projects")) {
         Ok(projects) => projects.into_iter().any(|p| p.map_or(true, |p| crate::discover::claude_transcript_in(&p.path(), session).is_none_or(|f| f.try_exists().unwrap_or(true)))),
         Err(e) => e.kind() != io::ErrorKind::NotFound,
     })
 }
 
+fn sweep_orphan_keys() {
+    const ORPHAN_AGE: Duration = Duration::from_secs(300);
+    let Ok(dir) = home::folder("keys") else { return };
+    let Ok(entries) = fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if name.len() != 32 || !name.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
+        let Ok(meta) = entry.path().symlink_metadata() else { continue };
+        if meta.is_file() && meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > ORPHAN_AGE) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub fn ticket(db: &mut Board, id: u32) -> Result<u8> {
     let task = db.task(id)?;
     ensure!(matches!(task.provider.as_str(), "claude" | "codex" | "grok" | "antigravity"), "Only Claude's, Codex's, Grok's and Antigravity's panels are connected so far. Open task #{id} in a terminal the command holds with  entomatica edit {id} --place held");
-    crate::codex_panel::one_sign_in(&task.provider, &task.place, &task.account)?;
+    provider::one_sign_in(&task.provider, &task.place, &task.account)?;
+    sweep_orphan_keys();
     let key = crate::wire::secret()?;
     home::key_put(&key, db, id)?;
+    let (id, _) = match db.issue(Some(id), &key) {
+        Ok(v) => v,
+        Err(e) => {
+            if let Ok(dir) = home::folder("keys") { let _ = fs::remove_file(dir.join(&key)); }
+            return Err(e);
+        }
+    };
     forget_unbegun(db, &task)?;
-    let (id, _) = db.issue(Some(id), &key)?;
     let panel = match task.provider.as_str() { "claude" => "Claude Code's", "codex" => "Codex's", "grok" => "Grok's", _ => "Antigravity's" };
     println!("Task #{id} is waiting for an editor to open it in {panel} panel. If none does within two minutes it returns to Queued. To return it now:  entomatica requeue {id}");
     Ok(0)
@@ -365,6 +427,7 @@ pub fn run(db: &mut Board, chosen: Option<u32>, program: Program) -> Result<u8> 
         }
     };
     if let Err(e) = db.running(&claim, child.id(), planned) { tell(&format!("Could not display the PID. Keeping this terminal attached until exit. {e}")); }
+    record_pid_start(db, claim.id, claim.attempt, child.id());
     let follower = heard.map(|p| p.follow(&db.project, claim.id, claim.attempt));
     let (code, end) = ending::wait(db, &claim, &mut child, true, |_| ())
         .map_err(|e| anyhow::anyhow!("Cannot confirm that the program stopped. Inspect task #{} before resolving it. {e}", claim.id))?;
@@ -400,11 +463,19 @@ pub fn run(db: &mut Board, chosen: Option<u32>, program: Program) -> Result<u8> 
 }
 
 pub fn start(db: &mut Board, mut spec: Spec, detach: bool) -> Result<u8> {
+    const MAX_HOLDERS_LOG_BYTES: u64 = 2 * 1024 * 1024;
     let here = io::stdin().is_terminal() && io::stdout().is_terminal();
     (spec.cols, spec.rows) = tty::size().filter(|_| here).unwrap_or((120, 40));
     (spec.program, spec.args) = program::line(Path::new(&spec.program), &spec.args)?;
+    let (wrapped_prog, wrapped_args) = maybe_apply_linux_cgroup_limit(db, spec.id, PathBuf::from(&spec.program), spec.args);
+    spec.program = wrapped_prog.to_string_lossy().into_owned();
+    spec.args = wrapped_args;
     let (asked, proj) = (spec.id, plain(&db.project));
-    let log = fs::OpenOptions::new().create(true).append(true).open(db.state_dir().join("holders.log"))?;
+    let log_path = db.state_dir().join("holders.log");
+    if log_path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > MAX_HOLDERS_LOG_BYTES) {
+        let _ = fs::rename(&log_path, log_path.with_extension("log.1"));
+    }
+    let log = fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
     let mut holder = Command::new(std::env::current_exe()?);
     holder.arg("--project").arg(&proj).arg("__hold").current_dir(&proj).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log);
     #[cfg(windows)]

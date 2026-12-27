@@ -34,6 +34,7 @@ pub const CARD_SUBAGENTS: usize = 64;
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_SEEN_TOOL_IDS: usize = 4096;
+const MAX_TRACKED_SUBAGENTS: usize = 256;
 const HEAD_FINGERPRINT_BYTES: usize = 256;
 const MAX_PENDING_AGY_SUBAGENTS: usize = 64;
 
@@ -188,6 +189,12 @@ pub struct TranscriptState {
 fn upsert_subagent<'a>(
     map: &'a mut BTreeMap<String, SubagentInfo>, id: &str, role: &str, state: SubagentState, ts: Option<u64>, doing: &str,
 ) -> &'a mut SubagentInfo {
+    if !map.contains_key(id) && map.len() >= MAX_TRACKED_SUBAGENTS {
+        let victim = map.iter()
+            .min_by_key(|(_, a)| (!a.state.is_terminal(), a.updated_at.or(a.ended_at).or(a.started_at).unwrap_or(0)))
+            .map(|(k, _)| k.clone());
+        if let Some(k) = victim { map.remove(&k); }
+    }
     let entry = map.entry(id.to_owned()).or_insert_with(|| SubagentInfo {
         id: id.to_owned(), role: role.to_owned(), state, steps: 0,
         started_at: ts, ended_at: state.is_terminal().then_some(ts).flatten(), updated_at: ts,
@@ -219,6 +226,7 @@ pub struct TranscriptCursor {
     pub path: PathBuf,
     #[serde(default)] pub provider: ProviderKind,
     #[serde(default)] pub offset: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] skipping_oversized_line: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")] head_fingerprint: Option<HeadFingerprint>,
     #[serde(default)] pub state: TranscriptState,
 }
@@ -228,7 +236,7 @@ pub struct AdvanceReport { pub bytes_read: u64, pub lines_parsed: usize, pub res
 
 impl TranscriptCursor {
     pub fn new(path: impl Into<PathBuf>, provider: ProviderKind) -> Self {
-        Self { path: path.into(), provider, offset: 0, head_fingerprint: None, state: TranscriptState::default() }
+        Self { path: path.into(), provider, offset: 0, skipping_oversized_line: false, head_fingerprint: None, state: TranscriptState::default() }
     }
 
     pub fn for_claude_subagent(path: impl Into<PathBuf>) -> Self {
@@ -282,6 +290,7 @@ impl TranscriptCursor {
         if len < self.offset || mismatch {
             let standalone = self.state.standalone_subagent_id.is_some();
             self.offset = 0;
+            self.skipping_oversized_line = false;
             self.head_fingerprint = None;
             self.state = TranscriptState::default();
             if standalone { self.init_claude_subagent_meta(); }
@@ -294,7 +303,7 @@ impl TranscriptCursor {
 
         file.seek(SeekFrom::Start(self.offset)).with_context(|| format!("seek transcript {}", self.path.display()))?;
         let (mut buf, mut bytes_read, mut lines_parsed) = ([0u8; READ_CHUNK_BYTES], 0u64, 0usize);
-        let (mut committed, mut pending, mut skipping, mut pos) = (self.offset, Vec::new(), false, self.offset);
+        let (mut committed, mut pending, mut skipping, mut pos) = (self.offset, Vec::new(), self.skipping_oversized_line, self.offset);
 
         while pos < len {
             let to_read = ((len - pos) as usize).min(buf.len());
@@ -318,14 +327,19 @@ impl TranscriptCursor {
                 pending.clear();
                 committed = line_end;
             }
-            if idx < n && !skipping {
-                let rem = &slice[idx..];
-                if pending.len() + rem.len() > MAX_LINE_BYTES { pending.clear(); skipping = true; }
-                else { pending.extend_from_slice(rem); }
+            if idx < n {
+                if skipping {
+                    committed = pos;
+                } else {
+                    let rem = &slice[idx..];
+                    if pending.len() + rem.len() > MAX_LINE_BYTES { pending.clear(); skipping = true; committed = pos; }
+                    else { pending.extend_from_slice(rem); }
+                }
             }
         }
 
         self.offset = committed;
+        self.skipping_oversized_line = skipping;
         if committed > 0 { self.refresh_fingerprint(&mut file, &meta, committed, (committed == len).then_some(len)); }
         Ok(AdvanceReport { bytes_read, lines_parsed, reset, offset: self.offset })
     }

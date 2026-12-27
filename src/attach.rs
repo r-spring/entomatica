@@ -1,9 +1,9 @@
 //! Watch and type into a held session, send keys, read its screen as text, or stop it.
 use crate::board::{Board, Endpoint};
-use crate::tty;
+use crate::{home, tty};
 use crate::wire::{self, Request};
 use anyhow::{ensure, Result};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ pub const NO_SIZE: u8 = 3;
 
 enum Ending { Left, Exited(i32), Gone }
 
-fn req(op: &str) -> Request { Request { op: op.into(), ..Request::default() } }
+fn req(op: &str) -> Request { let mut r = Request::default(); r.op = op.into(); r }
 fn ask(db: &Board, id: u32, r: Request) -> Result<(wire::Link, wire::Reply)> { wire::ask(&db.endpoint(id)?, r) }
 fn leaves(k: &[u8]) -> bool { k.contains(&LEAVE) || k.windows(LEAVE_WIN32.len()).any(|w| w == LEAVE_WIN32) }
 fn parse_exit(b: &[u8]) -> Option<i32> { <[u8; 4]>::try_from(b).ok().map(i32::from_le_bytes) }
@@ -61,30 +61,29 @@ fn pump_recv(
 
 /// Show a held session in this terminal and pass every key to it. Ctrl+] leaves it running.
 pub fn attach(db: &Board, id: u32) -> Result<u8> {
+    ensure!(std::env::var_os("ENTOMATICA_TASK").is_none(), "Only the user watches and types into a session");
+    home::require(db)?;
     let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
     let (cols, rows) = if terminal { tty::size().unwrap_or((0, 0)) } else { (0, 0) };
-    let (wire::Link { recv, send }, _) = ask(db, id, Request { cols, rows, ..req("attach") })?;
+    let mut r = req("attach"); r.cols = cols; r.rows = rows;
+    let (wire::Link { recv, send }, _) = ask(db, id, r)?;
     let send = Arc::new(Mutex::new(send));
     let raw = terminal.then(tty::Raw::enter).transpose()?;
     let (done, ended) = mpsc::channel::<Ending>();
 
-    let (to, left) = (Arc::clone(&send), terminal.then(|| done.clone()));
-    thread::spawn(move || {
-        if terminal {
+    // Only forward raw keystrokes from an interactive TTY; non-TTY attach is read-only.
+    if terminal {
+        let (to, left) = (Arc::clone(&send), done.clone());
+        thread::spawn(move || {
             let (mut keys, mut typed) = (tty::Keys::new(), Vec::new());
             loop {
                 typed.clear();
                 if keys.read(&mut typed).is_err() { break; }
-                if leaves(&typed) { if let Some(tx) = left { let _ = tx.send(Ending::Left); } break; }
+                if leaves(&typed) { let _ = left.send(Ending::Left); break; }
                 if !send_frame(&to, wire::INPUT, &typed) { break; }
             }
-        } else {
-            let (mut buf, mut input) = ([0u8; 4096], io::stdin().lock());
-            while let Ok(n @ 1..) = input.read(&mut buf) {
-                if !send_frame(&to, wire::INPUT, &buf[..n]) { break; }
-            }
-        }
-    });
+        });
+    }
 
     if terminal {
         let to = Arc::clone(&send);
@@ -107,17 +106,21 @@ pub fn attach(db: &Board, id: u32) -> Result<u8> {
     });
 
     let outcome = ended.recv().unwrap_or(Ending::Gone);
-    drop(raw);
+    // Emit RESET_TTY BEFORE dropping `raw` so VT_OUT is still active on Windows conhost.
     if terminal {
         print!("{RESET_TTY}");
         let _ = io::stdout().flush();
     }
+    drop(raw);
     Ok(finish_ending(id, outcome, false))
 }
 
 /// Framed binary stream for a program that renders the held session itself.
 pub fn frames(db: &Board, id: u32, history: u32) -> Result<u8> {
-    let (wire::Link { mut recv, mut send }, _) = ask(db, id, Request { frames: true, history, ..req("attach") })?;
+    ensure!(std::env::var_os("ENTOMATICA_TASK").is_none(), "Only the user watches and types into a session");
+    home::require(db)?;
+    let mut r = req("attach"); r.frames = true; r.history = history;
+    let (wire::Link { mut recv, mut send }, _) = ask(db, id, r)?;
     match wire::next(&mut recv) {
         Ok(Some((wire::SIZE, size))) if size.len() == 4 => {
             if wire::frame(&mut io::stdout().lock(), wire::SIZE, &size).is_err() { return Ok(0); }
@@ -157,7 +160,8 @@ pub fn frames(db: &Board, id: u32, history: u32) -> Result<u8> {
 pub fn type_in(db: &Board, id: u32, text: &str, keys: &[String], enter: bool) -> Result<()> {
     ensure!(!text.is_empty() || !keys.is_empty() || enter, "Nothing to type. Use --text, --key or --enter");
     for name in keys { wire::key(name)?; }
-    ask(db, id, Request { text: text.to_owned(), keys: keys.to_vec(), enter, ..req("type") })?;
+    let mut r = req("type"); r.text = text.to_owned(); r.keys = keys.to_vec(); r.enter = enter;
+    ask(db, id, r)?;
     Ok(())
 }
 
@@ -179,7 +183,8 @@ pub fn type_in_panel(db: &mut Board, id: u32, text: &str) -> Result<()> {
 
 /// Type text and Enter into a held session after a pause, without waiting for it to happen.
 pub fn type_later(db: &Board, id: u32, text: &str, delay: u64) -> Result<()> {
-    ask(db, id, Request { text: text.to_owned(), enter: true, delay, ..req("type") })?;
+    let mut r = req("type"); r.text = text.to_owned(); r.enter = true; r.delay = delay;
+    ask(db, id, r)?;
     Ok(())
 }
 
@@ -188,8 +193,13 @@ pub fn screen(db: &Board, id: u32, lines: u16) -> Result<String> { screen_at(&db
 
 /// Same as [`screen`], using an already-resolved endpoint.
 pub fn screen_at(endpoint: &Endpoint, lines: u16) -> Result<String> {
-    Ok(wire::ask(endpoint, Request { rows: lines, ..req("screen") })?.1.text)
+    let mut r = req("screen"); r.rows = lines;
+    Ok(wire::ask(endpoint, r)?.1.text)
 }
 
 /// End a held session and anything it left in its terminal.
-pub fn stop(db: &Board, id: u32) -> Result<()> { ask(db, id, req("stop"))?; Ok(()) }
+pub fn stop(db: &Board, id: u32) -> Result<()> {
+    home::require(db)?;
+    ask(db, id, req("stop"))?;
+    Ok(())
+}

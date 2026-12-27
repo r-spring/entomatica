@@ -73,9 +73,41 @@ pub(crate) fn validate_ticket(db: &mut Board, id: u32, provider: &str, check: im
     Ok((task, key))
 }
 
+pub(crate) fn prepend_brief_preserving_slash(prefix: &str, lead: &str, body: &str) -> (String, String) {
+    let mut rest = body.trim_start();
+    let mut user_cmds: Vec<&str> = Vec::new();
+    while rest.starts_with('/') {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        user_cmds.push(&rest[..end]);
+        let after = &rest[end..];
+        if after.starts_with(['\r', '\n']) {
+            rest = after.trim_start();
+            break;
+        }
+        rest = after.trim_start_matches([' ', '\t']);
+    }
+    let mut cmd_prefix = prefix.to_owned();
+    for cmd in user_cmds {
+        if !cmd_prefix.is_empty() && !cmd_prefix.ends_with(' ') { cmd_prefix.push(' '); }
+        cmd_prefix.push_str(cmd);
+        cmd_prefix.push(' ');
+    }
+    if rest.is_empty() && !cmd_prefix.is_empty() {
+        let trimmed_cmd = cmd_prefix.trim_end();
+        (format!("{trimmed_cmd}\n\n{lead}"), trimmed_cmd.to_owned())
+    } else {
+        let full_lead = format!("{cmd_prefix}{lead}");
+        (format!("{full_lead}\n\n{rest}"), full_lead)
+    }
+}
+
 pub(crate) fn adopt_task<T>(db: &mut Board, id: u32, key: &str, provider: &str, prep: impl FnOnce(&mut Board, &Claim) -> Result<T>) -> Result<(Claim, T)> {
-    ensure!(home::key_take(key, db, id)?, "Task #{id}'s start was not set aside by this user on this computer. Nothing was opened");
+    ensure!(crate::wrap::key_matches(key, db, id)?, "Task #{id}'s start was not set aside by this user on this computer. Nothing was opened");
     let claim = db.take(id, key)?;
+    if !home::key_take(key, db, id).unwrap_or(false) {
+        let _ = db.finished(&claim, None);
+        bail!("Task #{id}'s start was not set aside by this user on this computer. Nothing was opened");
+    }
     let _ = db.listens(&claim, provider);
     match prep(db, &claim) {
         Ok(data) => Ok((claim, data)),
@@ -255,10 +287,13 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
         self.record(&told);
     }
     pub(crate) fn event(&mut self, event: Value) {
+        let name = event.get("hook_event_name").and_then(Value::as_str).unwrap_or_default().to_owned();
         let mut told = hooks::told(D::PROVIDER, &event);
         told.session = None;
         told.note = stamp_panel_note(&told.note);
-        self.record(&told);
+        if self.db.hooked(self.claim.id, self.claim.attempt, &told.hooked()).unwrap_or(false) {
+            let _ = hooks::after_ingested(self.db, D::PROVIDER, self.claim.id, &name, &told);
+        }
     }
     pub(crate) fn next_id(&mut self) -> String { self.next += 1; format!("{}{}-{}", relay::MARK, std::process::id(), self.next) }
     pub(crate) fn send_line(&mut self, value: &Value) -> bool {
@@ -300,7 +335,13 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
             Ok(false) => return Err(self.fail(format!("{}'s {noun} {conv} is another task's own, or this attempt is over", D::DISPLAY_NAME), "refused")),
             Err(e) => return Err(self.fail(format!("the board could not record the {noun}: {e:#}"), "refused")),
         }
-        if let Err(e) = self.db.running(self.claim, self.server_pid, false) { eprintln!("Task #{id}: could not record the session as running. {e:#}"); }
+        let owner_pid = std::process::id();
+        if let Err(e) = self.db.running(self.claim, owner_pid, false) { eprintln!("Task #{id}: could not record the session as running. {e:#}"); }
+        crate::session::record_pid_start(self.db, id, attempt, owner_pid);
+        if self.server_pid != owner_pid {
+            let server_info = json!({ "pid": self.server_pid, "start": crate::program::process_start(self.server_pid) }).to_string();
+            let _ = self.db.set_fact(id, "panel.server", &server_info);
+        }
         Ok(())
     }
     pub(crate) fn gone(&mut self, window: bool) -> PanelEnd {
@@ -441,8 +482,8 @@ pub fn run(db: &mut Board, id: u32) -> Result<u8> {
                 Some(p) => {
                     let body = p.trim();
                     let prefix = crate::provider::agy_mode_prefix_for(task.goal_mode, task.swarm_mode, body);
-                    let full_lead = format!("{prefix}{lead}");
-                    (format!("{full_lead}\n\n{body}"), Some(full_lead))
+                    let (composed, full_lead) = prepend_brief_preserving_slash(&prefix, &lead, body);
+                    (composed, Some(full_lead))
                 }
                 None => (String::new(), None),
             }
@@ -491,6 +532,7 @@ fn converse(db: &mut Board, claim: &Claim, task: &Task, cwd: &Path, mut lead: Op
             follower = heard::Plan::panel(db, id, conv, carried, cwd, (!carried).then(|| lead.take()).flatten(), Arc::clone(&hub))
                 .map(|plan| plan.follow(&db.project, id, claim.attempt));
             if let Err(e) = db.running(claim, std::process::id(), false) { eprintln!("Task #{id}: could not record the session as running. {e:#}"); }
+            crate::session::record_pid_start(db, id, claim.attempt, std::process::id());
             if let Some(m) = said.get("model").and_then(Value::as_str).map(str::trim).filter(|m| !m.is_empty()) { step(db, &format!("Antigravity's panel runs {m}")); }
             recorded = Some(conv.to_owned());
             emit(out, &json!({ "recorded": conv }));
