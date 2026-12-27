@@ -1,4 +1,21 @@
-//! Data-only add-on previews. Never launch a process or pass through board JSON.
+//! Add-on host. Preview never launches code. Hosted activation requires a
+//! separately accepted isolation backend and fresh interactive consent.
+mod codec;
+mod control;
+#[cfg(test)]
+mod counter_test;
+mod grants;
+mod journal;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_pointer_width = "64"))]
+mod linux;
+mod package;
+mod projection;
+mod session;
+mod transport;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod windows;
+
+pub(crate) use control::{manage, select};
 use crate::{board::Board, home};
 use anyhow::{ensure, Result};
 use rusqlite::Connection;
@@ -28,11 +45,16 @@ pub(crate) struct Manifest {
 }
 
 pub(crate) fn describe() -> Value {
+    let mut operations = vec!["describe", "inspect", "preview", "verify", "grants", "status", "stop", "revoke", "purge"];
+    if control::AVAILABLE {
+        operations.push("start");
+    }
     json!({
-        "protocol": PROTOCOL, "stage": "local-preview", "executes_code": false,
+        "protocol": PROTOCOL, "stage": if control::AVAILABLE {"lifecycle-host"} else {"local-preview"}, "executes_code": control::AVAILABLE,
         "manifest_max_bytes": MAX_BYTES, "known_topics": TOPICS,
         "preview_topics": [LIFECYCLE], "persistent_grants": false,
-        "operations": ["describe", "inspect", "preview"]
+        "operations": operations,
+        "start_available": control::AVAILABLE, "isolation": control::isolation()
     })
 }
 

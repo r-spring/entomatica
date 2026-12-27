@@ -792,9 +792,22 @@ impl Board {
     }
 
     pub(crate) fn open_preview(project: &Path) -> Result<Self> {
+        Self::open_addon(project, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    }
+
+    // Only the engine can open an explicitly approved lifecycle journal.
+    // Never create, upgrade or repair a project as an effect of starting an add-on.
+    pub(crate) fn open_journal(project: &Path) -> Result<Self> {
+        let board = Self::open_addon(project, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        board.db.busy_timeout(Duration::from_millis(50))?;
+        crate::home::require(&board)?;
+        Ok(board)
+    }
+
+    fn open_addon(project: &Path, access: OpenFlags) -> Result<Self> {
         let state = project.join(".entomatica");
         local_dir(&state)?;
-        let db = connect_with_flags(&state, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        let db = connect_with_flags(&state, access | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
         ensure!(db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? == APP_ID
             && format_ver(&db)? == FORMAT, "Preview requires a current board");
         Ok(Self { project: project.into(), state, db })

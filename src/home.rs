@@ -30,16 +30,17 @@ pub fn user() -> Result<PathBuf> {
 }
 pub(crate) fn folder(name: &str) -> Result<PathBuf> { let d = dir()?.join(name); path::ensure_private_dir(&d)?; Ok(d) }
 fn is_hex32(s: &str) -> bool { s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) }
-fn mark(db: &Board) -> Result<Option<(PathBuf, String)>> {
+pub(crate) fn mark(db: &Board) -> Result<Option<(PathBuf, String)>> {
     let Some(id) = db.pref("board")? else { return Ok(None); };
     ensure!(is_hex32(&id), "This board's identity is damaged");
     Ok(Some((folder("boards")?.join(id), db.project.to_string_lossy().into_owned())))
 }
+pub(crate) fn trusted_mark(file: &Path, project: &str) -> bool {
+    !path::is_symlink_or_reparse(file)
+        && fs::read_to_string(file).is_ok_and(|s| path::norm_key(Path::new(&s)) == path::norm_key(Path::new(project)))
+}
 pub fn trusted(db: &Board) -> Result<bool> {
-    Ok(mark(db)?.is_some_and(|(f, p)| {
-        !path::is_symlink_or_reparse(&f)
-            && fs::read_to_string(&f).is_ok_and(|s| path::norm_key(Path::new(&s)) == path::norm_key(Path::new(&p)))
-    }))
+    Ok(mark(db)?.is_some_and(|(f, p)| trusted_mark(&f, &p)))
 }
 pub fn trust(db: &Board) -> Result<()> {
     ensure!(env::var_os("ENTOMATICA_TASK").is_none(), "Only the user can say a board is theirs");
