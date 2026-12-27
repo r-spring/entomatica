@@ -315,7 +315,11 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - name: Take the package
-        run: gh run download "$RUN_ID" --repo "$REPO" --name entomatica-npm --dir pack
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh run download "$env:RUN_ID" --repo "$env:REPO" --name entomatica-npm --dir pack
+          if ($LASTEXITCODE) { throw 'gh run download entomatica-npm failed' }
       - name: Verify checksum, install, and make a board with it
         shell: pwsh
         run: |
