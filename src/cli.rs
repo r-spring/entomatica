@@ -1482,7 +1482,7 @@ fn cmd_check(db: &mut Board, args: &[OsString]) -> Result<u8> {
     let outcome = (if timeout.is_some() {
         let folder = if db.task(id)?.isolated {
             ensure!(session::folder(&db.project, id).try_exists()?, "Task #{id} has no folder. It has not been started, or its folder was removed");
-            session::attached(&db.project, id, &format!("entomatica/{id}"))?
+            session::own_folder(&db.project, id)?
         } else { db.project.clone() };
         finish::run_checks_with_timeout(db, id, &folder, timeout)
     } else { finish::check(db, id) }).map(|p| u8::from(!p));

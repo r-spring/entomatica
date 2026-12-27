@@ -7,7 +7,7 @@
 //! Changed: starts no model to resolve conflicts, never stops a session unless asked, runs nothing
 //! out of sight, opens no PR unless `--pr-on-reject`, and pushes only when `--push` is passed.
 use crate::board::Board;
-use crate::session::{attached, branched, clear_leftover, drop_flag, folder, git_dir_fast, merge_in_project, plain, release_links, said, settled, Git};
+use crate::session::{attached, attached_or_away, branched, clear_leftover, come_home, drop_flag, folder, git_dir_fast, merge_in_project, own_folder, plain, release_links, said, settled, Git};
 pub(crate) use crate::session::midway;
 use crate::util::{fsx, path as upath, text as utext, time as utime};
 use crate::{faults, home, program};
@@ -456,7 +456,7 @@ pub fn check(db: &mut Board, id: u32) -> Result<bool> {
     ensure!(!checks.is_empty(), "Task #{id} has no checks. Give it one with  entomatica edit {id} --check \"COMMAND\"");
     let cwd = if !task.isolated { db.project.clone() } else {
         ensure!(folder(&db.project, id).try_exists()?, "Task #{id} has no folder. It has not been started, or its folder was removed");
-        attached(&db.project, id, &format!("entomatica/{id}"))?
+        own_folder(&db.project, id)?
     };
     run_checks_on(db, id, &cwd, &checks, check_timeout_secs(db))
 }
@@ -1073,8 +1073,13 @@ fn steps(db: &mut Board, id: u32, o: &Options, stage: &mut &'static str, done: &
         Vec::new()
     } else { checks };
     ensure!(has_folder || checks.is_empty(), "Task #{id} has checks and no folder to run them in. Start it once more, or finish it with --skip-checks");
+    // A session that works on a pull request leaves its folder on that branch, with all of it committed.
+    // That branch stays, and only the task's own is brought in.
+    let mut away = None;
     let worktree_opt = if has_folder {
-        let wt = attached(&project, id, &branch)?;
+        let (wt, other) = attached_or_away(&project, id, &branch)?;
+        away = other;
+        if let Some(other) = &away { vlog(&other.note()); }
         *stage = "committing the work";
         let given = o.message.clone().filter(|m| !m.trim().is_empty());
         let had_merge = git_dir_fast(&wt).is_some_and(|d| d.join("MERGE_HEAD").exists());
@@ -1086,6 +1091,7 @@ fn steps(db: &mut Board, id: u32, o: &Options, stage: &mut &'static str, done: &
         Some(wt)
     } else { None };
     let (g_proj, mut need_merge) = (Git::new(&project), true);
+    let mut seat = away.as_ref().and_then(|a| a.on.clone()).unwrap_or_else(|| branch.clone());
     if already_in_onto {
         if let Some(wt) = worktree_opt.as_ref().filter(|_| !checks.is_empty()) {
             *stage = "running the checks";
@@ -1114,6 +1120,11 @@ fn steps(db: &mut Board, id: u32, o: &Options, stage: &mut &'static str, done: &
     };
     if need_merge {
         if let Some(worktree) = worktree_opt {
+            if let Some(other) = &away {
+                *stage = "switching the task's folder to its own branch";
+                come_home(&worktree, &branch, other)?;
+                seat.clone_from(&branch);
+            }
             let (mut refused, mut pushes) = (None::<String>, 0u32);
             loop {
                 *stage = "merging the project's branch into the task's";
@@ -1161,7 +1172,7 @@ fn steps(db: &mut Board, id: u32, o: &Options, stage: &mut &'static str, done: &
     let cleanup = !o.keep_worktree && prune_worktree_on_finish(db);
     if cleanup {
         *stage = "removing the task's folder and branch";
-        if has_folder { crate::horizon::keep_diff_stats(db, id, &folder(&project, id)); remove_worktree_resilient(&project, id, &branch, &onto, o.kill_helpers, done)?; }
+        if has_folder { crate::horizon::keep_diff_stats(db, id, &folder(&project, id)); remove_worktree_resilient(&project, id, &seat, &onto, o.kill_helpers, done)?; }
         let deleted = git_out(&project, &["branch", drop_flag(&project, &branch), "--", &branch])?;
         ensure!(deleted.status.success(), "The work is in {onto} and the folder is removed. Git kept the branch {branch}\n{}", said(&deleted));
         done.push("removed its folder and branch, and pruned worktrees".into());
@@ -1170,7 +1181,8 @@ fn steps(db: &mut Board, id: u32, o: &Options, stage: &mut &'static str, done: &
     cleanup_recovery_refs(&project, id);
     db.change(id, "finish")?;
     db.record(id, "finish", &format!("{branch} into {onto} at {head}{to}"))?;
-    let note = if cleanup { "Its folder and branch are removed and worktrees pruned." } else { "Its folder and branch were kept." };
+    let mut note = if cleanup { "Its folder and branch are removed and worktrees pruned." } else { "Its folder and branch were kept." }.to_owned();
+    if let Some(other) = &away { note = format!("{note} {}.", other.note()); }
     Ok((format!("Finished #{id}. {branch} is in {onto} at {head}{to}. {note}{}", if o.push && vault_dest.is_none() { "" } else { " Nothing was pushed." }), vault_dest))
 }
 
@@ -1712,6 +1724,96 @@ mod opt_tests {
         finish(&mut db, id, &Options::default()).expect("the leftover folder should not stop Finish");
         assert!(!wt.exists());
         assert_eq!(db.task(id).unwrap().state, "done");
+    }
+
+    // A task made from a pull request: its session works on that branch in the task's folder.
+    fn task_on_a_pull_request(project: &Path, db: &mut Board) -> (u32, std::path::PathBuf) {
+        let id = db.add(Some("Tackle PR #18"), true, true, &Fields::default()).unwrap();
+        let claim = db.claim(Some(id)).unwrap();
+        let wt = crate::session::checkout(project, &claim).unwrap();
+        db.finished(&claim, Some(0)).unwrap();
+        git_ok(&wt, &["checkout", "-q", "-b", "pr18-work"]);
+        fs::write(wt.join(".gitignore"), "/index.jsonl\n").unwrap();
+        fs::write(wt.join("fix.txt"), "fix\n").unwrap();
+        git_ok(&wt, &["add", "."]);
+        git_ok(&wt, &["commit", "-qm", "Fix the pull request"]);
+        fs::write(wt.join("index.jsonl"), "made\n").unwrap();
+        (id, wt)
+    }
+
+    #[test]
+    fn finish_and_resume_accept_a_folder_left_on_a_pull_requests_branch() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let (id, wt) = task_on_a_pull_request(&project, &mut db);
+        let (work, main) = (git_ok(&project, &["rev-parse", "pr18-work"]), git_ok(&project, &["rev-parse", "HEAD"]));
+
+        // Resume goes on where the session was.
+        db.change(id, "requeue").unwrap();
+        let claim = db.claim(Some(id)).unwrap();
+        assert_eq!(crate::session::checkout(&project, &claim).unwrap(), wt);
+        db.finished(&claim, Some(0)).unwrap();
+        assert_eq!(git_ok(&wt, &["symbolic-ref", "--short", "HEAD"]).trim(), "pr18-work");
+
+        // What is not committed there still stops Finish, and stays.
+        fs::write(wt.join("loose.txt"), "loose\n").unwrap();
+        let error = format!("{:#}", finish(&mut db, id, &Options::default()).unwrap_err());
+        assert!(error.contains("'pr18-work'") && error.contains("1 uncommitted change") && error.contains("Commit what is loose"), "{error}");
+        assert!(wt.join("loose.txt").exists());
+        fs::remove_file(wt.join("loose.txt")).unwrap();
+
+        finish(&mut db, id, &Options::default()).expect("a clean folder on another branch should not stop Finish");
+        assert_eq!(db.task(id).unwrap().state, "done");
+        assert!(!wt.exists() && !project.join("fix.txt").exists());
+        assert_eq!(git_ok(&project, &["rev-parse", "pr18-work"]), work);
+        assert_eq!(git_ok(&project, &["rev-parse", "HEAD"]), main);
+        let said = db.fact(id, "finish").unwrap().unwrap();
+        assert!(said.contains("pr18-work, which is kept and was not merged") && said.contains("on no remote"), "{said}");
+    }
+
+    #[test]
+    fn finish_brings_in_the_tasks_own_commits_from_a_folder_on_another_branch() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let (id, wt) = task_on_a_pull_request(&project, &mut db);
+        fs::remove_file(wt.join("index.jsonl")).unwrap();
+        git_ok(&wt, &["checkout", "-q", &format!("entomatica/{id}")]);
+        fs::write(wt.join("own.txt"), "own\n").unwrap();
+        git_ok(&wt, &["add", "."]);
+        git_ok(&wt, &["commit", "-qm", "Own work"]);
+        git_ok(&wt, &["checkout", "-q", "pr18-work"]);
+        fs::write(wt.join("index.jsonl"), "made\n").unwrap();
+
+        // Only the other branch ignores this file. It is not taken for the task's work.
+        let error = format!("{:#}", finish(&mut db, id, &Options::default()).unwrap_err());
+        assert!(error.contains("index.jsonl"), "{error}");
+        assert_eq!(git_ok(&wt, &["symbolic-ref", "--short", "HEAD"]).trim(), "pr18-work");
+        fs::remove_file(wt.join("index.jsonl")).unwrap();
+
+        finish(&mut db, id, &Options::default()).unwrap();
+        assert!(!wt.exists() && project.join("own.txt").exists() && !project.join("fix.txt").exists());
+        assert!(!git_ok(&project, &["rev-parse", "pr18-work"]).trim().is_empty());
+    }
+
+    #[test]
+    fn finish_never_drops_commits_that_no_branch_holds() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let (id, wt) = task_on_a_pull_request(&project, &mut db);
+        git_ok(&wt, &["checkout", "-q", "--detach"]);
+        fs::write(wt.join("fix.txt"), "more\n").unwrap();
+        git_ok(&wt, &["commit", "-qam", "On no branch"]);
+        let error = format!("{:#}", finish(&mut db, id, &Options::default()).unwrap_err());
+        assert!(error.contains("detached HEAD") && error.contains("switch -c"), "{error}");
+        assert!(wt.exists());
+
+        // At a commit that a branch holds there is nothing to lose.
+        git_ok(&wt, &["checkout", "-q", "--detach", "pr18-work"]);
+        finish(&mut db, id, &Options::default()).unwrap();
+        assert!(!wt.exists());
     }
 
     #[test]
