@@ -104,3 +104,16 @@ dialog.vs.theme-menu {
   &.preview-dock .row + .row button { font-size: 19px; width: 36px; }
   &.preview-dock strong { overflow-wrap: anywhere; }
 }
+
+.ea-addon-pills { display: inline-flex; align-items: center; gap: 4px; }
+.addon-pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 2px 7px; border-radius: 999px;
+  &.tone-ok { border-color: var(--review); } &.tone-warn { border-color: var(--needs); } &.tone-error { border-color: var(--err); } }
+.addon-pill-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--selbg); color: var(--strong); }
+.chip.addon-badge { font-weight: 500; }
+.addon-advisor-wrap { display: flex; flex-direction: column; gap: 6px; }
+.addon-advisor { display: flex; flex-direction: column; gap: 5px; padding: 7px 9px; border-radius: 5px; background: var(--sec); border: 1px solid var(--hair); border-left: 3px solid var(--accent, var(--running)); font-size: 12px;
+  &.tone-ok { border-left-color: var(--review); } &.tone-warn { border-left-color: var(--needs); } &.tone-error { border-left-color: var(--err); } }
+.addon-advisor-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.addon-advisor-rows { display: flex; flex-direction: column; gap: 2px; }
+.addon-advisor-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.addon-advisor-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }

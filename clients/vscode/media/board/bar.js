@@ -56,10 +56,11 @@ function replayPendingPr() {
   if (BoardPr.attachTopButton) { lazyPrBadge?.remove(); lazyPrBadge = null; BoardPr.attachTopButton(eaPrs); }
   for (const msg of pendingPrMsgs.splice(0)) BoardPr.receive(msg);
 }
-for (const [id, node] of [["bar.theme", eaPalette], ["bar.settings", eaSettings], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.finishClean", eaFinishClean], ["bar.search", eaSearch], ["bar.prs", eaPrs], ["bar.horizon", eaHorizonBtn], ["bar.bell", eaNotifBtn], ["bar.chat", eaChatBtn]]) asPart(id, node);
+const eaAddonPills = el("span", { cls: "ea-addon-pills", hidden: true });
+for (const [id, node] of [["bar.theme", eaPalette], ["bar.settings", eaSettings], ["bar.back", eaBack], ["bar.undo", eaUndo], ["bar.finishClean", eaFinishClean], ["bar.search", eaSearch], ["bar.prs", eaPrs], ["bar.horizon", eaHorizonBtn], ["bar.addonPills", eaAddonPills], ["bar.bell", eaNotifBtn], ["bar.chat", eaChatBtn]]) asPart(id, node);
 const eaBar = el("div", { cls: "vs ea-bar", role: "region", ariaLabel: "Entomatica" },
   Entomatica.logo(), el("strong", { text: "Entomatica" }), eaPalette, eaBack, eaCounts, eaUndo, eaFinishClean, el("span", { cls: "sp" }),
-  eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaSettings);
+  eaAddonPills, eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaSettings);
 boardRoot.before(eaBar);
 // Extra actions and large fonts may wrap. Reserve only the height actually drawn, for the bar and the banner under it.
 if (typeof ResizeObserver === "function") {
@@ -70,7 +71,37 @@ if (typeof ResizeObserver === "function") {
   for (const bar of [eaBar, newerBar]) heights.observe(bar, { box: "border-box" });
 }
 
-const eaTools = [eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs].filter(Boolean);
+const eaTools = [eaAddonPills, eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs].filter(Boolean);
+let lastAddonPillsSig = "";
+function syncAddonSlots() {
+  const pills = partOn("bar.addonPills")
+    ? (state.addonSlots || []).filter((s) => s && s.mount === "bar.pill" && s.descriptor?.kind === "pill")
+    : [];
+  const sig = rawHash(pills);
+  if (sig !== lastAddonPillsSig) {
+    lastAddonPillsSig = sig;
+    eaAddonPills.hidden = !pills.length;
+    replaceKids(eaAddonPills, pills.map((s) => {
+      const d = s.descriptor;
+      const tone = d.tone && d.tone !== "neutral" ? ` tone-${d.tone}` : "";
+      return el("button", {
+        type: "button",
+        cls: `b b-sec addon-pill${tone}`,
+        title: d.tooltip || d.text,
+        ariaLabel: d.badge != null ? `${d.text} (${d.badge})` : d.text,
+        onclick: () => {
+          if (d.action?.type === "open_panel" && d.action.panel_id) {
+            send("addon", { action: "open-panel", id: s.addonId, panelId: d.action.panel_id });
+          } else if (d.action?.type === "emit_event" && d.action.event) {
+            send("addon", { action: "slot-event", id: s.addonId, slotId: s.slotId, event: d.action.event, payload: {} });
+          }
+        },
+      }, el("span", { cls: "addon-pill-text", text: d.text }),
+        d.badge != null ? el("span", { cls: "addon-pill-badge", text: String(d.badge) }) : null);
+    }));
+  }
+  if (typeof syncComposerAddonSlots === "function") syncComposerAddonSlots();
+}
 function placeTools() {
   const header = eaBar.hidden && boardRoot.querySelector(".ws-header");
   if (header && eaPalette.parentNode !== header) header.querySelector(".ws-brand").after(eaPalette);
@@ -81,6 +112,7 @@ function placeTools() {
 }
 function eaSyncHeader() {
   if (typeof syncSettings === "function") syncSettings();
+  syncAddonSlots();
   eaBar.hidden = state.mode !== "board" || !!LOOK_IMPLS[currentLook()]?.workspace;
   document.body.classList.toggle("ea-bar-hidden", eaBar.hidden);
   placeTools();
