@@ -132,6 +132,7 @@ mod tests {
     use crate::board::{Board, Endpoint};
     use crate::home;
     use crate::wire::{self, Link};
+    use interprocess::local_socket::prelude::*;
     use std::io::Write;
     use std::time::Duration;
 
@@ -212,7 +213,10 @@ mod tests {
                 name: format!("entomatica-bus-test-{}.sock", wire::secret()?),
                 token: crate::util::hash::random_hex(32)?,
             };
-            let mut server = bus::BusServer::start(ep.clone())?;
+            let mut server = bus::BusServer::start(Endpoint {
+                name: ep.name.clone(),
+                token: ep.token.clone(),
+            })?;
             assert_eq!(server.endpoint().name, ep.name);
             assert!(!server.has_subscribers());
 

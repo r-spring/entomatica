@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - run: cargo test --locked --lib addons::
+      - run: 'cargo test --locked --lib addons::'
       - run: cargo clippy --locked --all-targets
   proofs:
     runs-on: ubuntu-latest
@@ -37,4 +37,4 @@ jobs:
           if git grep -nE 'admit\(|assume\(false|verifier::external_body|kani::should_panic' -- src/addons; then exit 1; else test "$?" = 1; fi
       - run: cargo install --locked kani-verifier
       - run: cargo kani setup
-      - run: cargo kani --lib --harness addons::
+      - run: 'cargo kani --lib --harness addons::'

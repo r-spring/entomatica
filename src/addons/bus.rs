@@ -20,6 +20,7 @@ use crate::util::{fsx, hash, path};
 use crate::vault::redact_display;
 use crate::wire::{self, Link, Pipe};
 use anyhow::{anyhow, ensure, Context, Result};
+use interprocess::local_socket::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -34,7 +35,7 @@ const CONTROL_ID: &str = "entomatica.control";
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const HEALTH_TICK: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct BusInfo {
     pub(crate) v: u8,
     pub(crate) endpoint: String,
