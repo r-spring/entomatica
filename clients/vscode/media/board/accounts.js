@@ -67,7 +67,7 @@ function stripEntry(provider, now = Date.now()) {
   const name = PROVIDER_NAMES[provider], able = state.usage.filter((r) => r.provider === provider && signInAble(r));
   if (!able.length) return { count: 0, bars: [], capped: false, tip: `No ${name} sign-in is known to be signed in.` };
   const most = (xs) => (xs.length ? Math.max(...xs) : -1);
-  const scored = able.map((r, idx) => { const read = signInReadings(r, now); return { r, idx, lim: signInLimit(r, now), read, wide: most(read.filter((x) => !x.scoped && x.pct !== undefined).map((x) => x.pct)), scoped: most(read.filter((x) => x.scoped && x.shown && x.pct !== undefined).map((x) => x.pct)) }; })
+  const scored = able.map((r, idx) => { const read = signInReadings(r, now), models = read.filter((x) => x.scoped && x.shown); return { r, idx, lim: signInLimit(r, now), read, wide: most(read.filter((x) => !x.scoped && x.pct !== undefined).map((x) => x.pct)), scoped: models.length && models.every((x) => x.pct === undefined) ? 101 : most(models.filter((x) => x.pct !== undefined).map((x) => x.pct)) }; })
     .sort((a, b) => (!!a.lim - !!b.lim) || (a.wide < 0 ? 101 : a.wide) - (b.wide < 0 ? 101 : b.wide) || a.scoped - b.scoped || a.idx - b.idx);
   const best = scored[0], capped = scored.every((s) => s.lim), shown = best.read.filter((x) => x.shown), known = shown.filter((x) => x.pct !== undefined);
   const keep = new Set([...known].sort((a, b) => b.pct - a.pct).slice(0, partValue("strip.barsMost") || 4)), bars = known.filter((x) => keep.has(x)).map((x) => ({ word: x.word, label: x.label, pct: x.pct }));
@@ -153,6 +153,7 @@ const dailyRefresh = button("Refresh", () => askDaily(), "Read the days again fr
 const dailyBody = el("div", { cls: "ac-daily-b" });
 const dailyBox = el("details", { cls: "ac-daily", hidden: true }, el("summary", { text: "Daily usage", title: "What each sign-in’s windows moved while tasks ran, day by day, for the last 14 days", data: { focusKey: "ac-daily" } }), el("div", { cls: "ac-daily-h" }, dailyRefresh), dailyBody);
 dailyBox.ontoggle = () => { if (!dailyBox.open) return; if (!dailyAsked) askDaily(); else paintDaily(); };
+const resetDaily = () => { dailyAsked = dailyBusy = dailyBox.open = false; };
 function askDaily() { dailyAsked = true; dailyBusy = true; send("usageDaily"); paintDaily(); }
 const dailyMoved = (ws) => { const m = (Array.isArray(ws) ? ws : []).filter((w) => w && typeof w.window === "string" && typeof w.points === "number" && Number.isFinite(w.points)); return m.length ? m.map((w) => `${pointsWord(w.points)} ${w.window}`).join(" · ") : "unknown"; };
 function dailyMarks(x) {

@@ -102,7 +102,9 @@ fn since_my_last_review_follows_marks_local_edits_and_rewritten_bases() {
     assert_eq!(diff_line(&first.patch, "a.txt", 2, Side::Old), Some("-two"));
     assert_eq!(diff_line(&first.patch, "a.txt", 3, Side::New), Some(" three"));
     assert_eq!(diff_line(&first.patch, "b.txt", 2, Side::New), None);
+    assert!(!ReviewState::is_marked(r#"{"notes":[{"id":1,"file":"a","line":1,"side":"new","body":"the \"head\" line","created_at":1}]}"#));
     mark_reviewed(&mut state, &first, 100).unwrap();
+    assert!(ReviewState::is_marked(&state.to_fact().unwrap()));
     assert_eq!(state.rev.as_deref(), Some(first.head.as_str()));
 
     // A follow-up commit shows only itself.

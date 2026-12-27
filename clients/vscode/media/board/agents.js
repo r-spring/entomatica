@@ -173,7 +173,7 @@
     const { head, list } = node._ag, whole = strips.has(id), nodes = forest(agentsOf, id), n = tally(own.values());
     const compact = node.closest(".op-row, .st-task");
     let rows = whole ? flatten(nodes, { open: opener(size(nodes)) }) : compact ? [] : flatten(nodes, { pick: (k) => k.work });
-    const left = whole ? 0 : rows.filter((r) => !r.node.kids.length).length - rows.slice(0, STRIP).filter((r) => !r.node.kids.length).length;
+    const left = whole ? 0 : rows.slice(STRIP).filter((r) => !r.node.agent.group && r.node.agent.state === "running").length;
     if (!whole) rows = rows.slice(0, STRIP);
     const label = `${tallyWords(n)}${left > 0 ? ` · ${left} more at work` : ""}`, key = `${label}|${whole}`;
     if (node._ag.text !== key) { node._ag.text = key; head.replaceChildren(icon(whole ? "down" : "right"), icon("branch"), el("span", { text: label })); head.title = whole ? (compact ? "Collapse agents" : "Show only the agents at work") : "Show every agent this session started"; setAttr(head, "aria-expanded", String(whole)); }

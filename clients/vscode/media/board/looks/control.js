@@ -192,7 +192,7 @@
   }
 
   function renderDecisions(slots, model) {
-    const urgent = decisionCards(model.tasks), shown = urgent.slice(0, partValue("control.decisionsMost") || 3), sig = urgent.length ? `${urgent.length}|${shown.map((t) => summarySig(t)).join(";")}` : "";
+    const urgent = decisionCards(inOrder(model)), shown = urgent.slice(0, partValue("control.decisionsMost") || 3), sig = urgent.length ? `${urgent.length}|${shown.map((t) => summarySig(t)).join(";")}` : "";
     slots.decisions.hidden = !urgent.length;
     if (slots.decSig === sig) return;
     slots.decSig = sig;
@@ -205,7 +205,7 @@
         const q = t.said || (isRunning(t) && t.attention === "asked" ? (t.line || "Waiting for your answer") : t.flag === "limited" && t.line ? t.line : line.text) || "Needs your attention";
         return dv("cd-dec-row", { data: { id: t.id, provider: key } },
           dv("cd-dec-main", null,
-            dv("cd-dec-top", null, statusIcon(columnOf(t)), sp("cd-id", `#${t.n}`), bt("tt", { text: t.title, title: `#${t.n}: ${t.title}`, data: { open: "1", id: t.id } }), sp("cd-dot"), effortMeterEl(t.effort, key), permBadgeEl(t.permission, t.provider)),
+            dv("cd-dec-top", null, statusIcon(columnOf(t)), sp("cd-id", `#${t.n}`), bt("tt", { text: t.title, title: `#${t.n}: ${t.title}`, data: { open: "1", id: t.id, focusKey: `dec:${t.id}` } }), sp("cd-dot"), effortMeterEl(t.effort, key), permBadgeEl(t.permission, t.provider)),
             el("p", { cls: "cd-dec-q", text: q, title: q })),
           dv("cd-dec-acts", null, cardActions(t, false).main, button("Inspect", (e) => { e.stopPropagation(); openCard(t.id); }, "Open this card to read its prompt, reply, git changes, and actions.", "b-ghost"), moreButton(t)));
       }));
@@ -226,7 +226,7 @@
     const kidsBox = isPod && !col ? dv("cd-pod-kids", null, kids.map((k) => {
       const kst = columnOf(k), kkey = providerKey(k), kperm = permPosture(k.permission), kacts = cardActions(k, false);
       return [dv(`cd-kid ${stCls(kst)}${boardUi.sel === k.id ? " on" : ""}`, { data: { id: k.id, provider: kkey, perm: kperm } },
-        bt("cd-kid-btn", { title: `Subtask #${k.n}: ${k.title}`, data: { open: "1", id: k.id, focusKey: `tt:${k.id}` } },
+        bt("tt cd-kid-btn", { title: `Subtask #${k.n}: ${k.title}`, data: { open: "1", id: k.id, focusKey: `tt:${k.id}` } },
           statusIcon(kst), sp("cd-dot"), effortMeterEl(k.effort, kkey), sp("cd-id", `#${k.n}`), sp("cd-kid-title", k.title), sp("cd-kid-meta", modelName(k) || providerLabel(k))),
         noticeChips(k), kperm === "bypass" ? el("span", { cls: "cd-perm bypass", title: "Bypass permissions: skips all approval prompts." }, icon("shield")) : null,
         eaPeekButton(peekOf(k, kacts.main), true), leadButton(kacts.main), moreButton(k)), BoardAgents.strip(k)];
@@ -299,13 +299,13 @@
         if (slots.recipesSig !== rSig) { slots.recipesSig = rSig; slots.recipes.replaceChildren(sp("cd-recipes-label", "Run recipes"), ...recs.map((r) => recipePillEl(r))); }
       }
       renderDecisions(slots, model); renderBody(slots, model); renderComposerRecipes();
-      const openId = model.open?.id ?? null, cardChanged = openId !== slots.lastOpenId;
-      slots.lastOpenId = openId;
+      const openId = model.open?.id ?? null, cardChanged = openId !== slots.lastOpenId, composeOpened = !!boardUi.compose && !slots.wasComposeOpen;
+      slots.lastOpenId = openId; slots.wasComposeOpen = !!boardUi.compose;
       memoCard(slots.drawer.body, model.open, {}, null, "closed");
       if (mode === "wide") sizeDrawer(slots.drawer.el);
       showLayer(slots.drawer.el, !!model.open);
-      if (cardChanged && slots.drawer.body) queueMicrotask(() => { slots.drawer.body.scrollTop = slots.drawer.body._scrollTop = 0; });
-      showLayer(slots.composer, boardUi.compose); sizeComposer(slots.composer);
+      if (cardChanged) resetScroll(slots.drawer.body);
+      showLayer(slots.composer, boardUi.compose); if (composeOpened) resetScroll(slots.composer.querySelector(".pop-body")); sizeComposer(slots.composer);
     },
     unmount() { if (typeof recipeBarSlot !== "undefined" && recipeBarSlot) recipeBarSlot.hidden = true; },
     search: () => true, searchOnRequest: true, cardOverlay: () => true, toggleOpen: false,

@@ -243,3 +243,17 @@ pageTest('a card shows its pull request once it was read, and offers both review
   await page.getByRole('menuitem', { name: 'Since my last review' }).click();
   assert.deepEqual((await sent('reviewOpen'))[0], { type: 'reviewOpen', id: 7, title: 'Rename the settings page' });
 });
+
+pageTest('dictating into a card stops with it, as its Stop button goes', 'command=0.29.1&view=editor', async (page, { sent }) => {
+  const id = await page.evaluate(() => {
+    for (const key of renderTasksById.keys()) { openCard(key); if (document.querySelector('.type-in button[data-dictate]')) return key; }
+    return '';
+  });
+  assert.ok(id, 'a card with a live session');
+  await page.evaluate(() => document.querySelector('.type-in button[data-dictate]').click());
+  await say(page, { type: 'dictating', state: 'recording', target: 'type:' + id, elsewhere: false });
+  assert.equal((await sent('dictate')).length, 1);
+  assert.equal((await sent('dictateCancel')).length, 0, 'a redraw is not the card closing');
+  await page.evaluate(() => closeCard());
+  assert.equal((await sent('dictateCancel')).length, 1);
+});

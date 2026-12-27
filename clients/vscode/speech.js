@@ -125,10 +125,10 @@ function trackChild(child) {
   };
 }
 
-const transcriptOf = (stdout) => String(stdout || '').split(/\r?\n/)
-  .filter((l) => !REPORT_LINE.test(l))
+const wordsOf = (lines) => lines
   .map((l) => l.replace(/\[\d{2}:\d{2}[:.\d]*\s*-->\s*\d{2}:\d{2}[:.\d]*\]/g, '').replace(/\[[A-Z_ ]{3,}\]/g, ''))
   .join(' ').replace(/\s+/g, ' ').trim();
+const transcriptOf = (stdout) => wordsOf(String(stdout || '').split(/\r?\n/).filter((l) => !REPORT_LINE.test(l)));
 
 function writeWavHeader(buf, pcmLen) {
   buf.write('RIFF', 0); buf.writeUInt32LE(36 + pcmLen, 4); buf.write('WAVEfmt ', 8);
@@ -176,7 +176,7 @@ function startEngine(options, tempRoot, onEarlyEnd) {
   const launch = () => {
     child = cp.spawn(options.executable, engineArgs(options, output, audio), { env: speechEnv(options.executable), stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     try { if (child.pid) os.setPriority(child.pid, os.constants.priority.PRIORITY_ABOVE_NORMAL); } catch {}
-    child.once('error', (e) => (problem = e)); child.once('close', (c) => (code = c));
+    child.once('error', (e) => (problem = e)); for (const end of ['exit', 'close']) child.once(end, (c) => (code = c));
     child.stdin.on('error', () => {}); child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', (t) => stdoutBuf.push(t));
     child.stderr.on('data', (t) => { stderr = (stderr + t).slice(-65536); if (sent && options.provider !== 'custom' && REPORT_DONE.test(stderr)) reported(); });
@@ -194,14 +194,14 @@ function startEngine(options, tempRoot, onEarlyEnd) {
     },
     async transcribe(wav, limitMs = TRANSCRIBE_LIMIT_MS) {
       sent = true; let late = false;
-      const timer = setTimeout(() => { late = true; terminate(); }, limitMs);
+      const timer = setTimeout(() => { late = true; terminate(); }, limitMs), tooLong = 'Transcription took too long. Try a shorter recording or a smaller model.';
       try {
-        if (audio) { await fs.promises.writeFile(audio, wav, { mode: 0o600 }); if (stopped) return ''; launch(); }
+        if (audio) { await fs.promises.writeFile(audio, wav, { mode: 0o600 }); if (stopped) return ''; if (late) throw new Error(tooLong); launch(); }
         child.stdin.end(audio ? undefined : wav);
         await finished;
-        if (late) throw new Error('Transcription took too long. Try a shorter recording or a smaller model.');
+        if (late) throw new Error(tooLong);
         if (options.provider !== 'custom' && /^error:/m.test(stderr)) throw new Error(engineFailure(options, stderr));
-        const written = await fs.promises.readFile(output + '.txt', 'utf8').then((t) => t.replace(/\s+/g, ' ').trim(), () => '');
+        const written = await fs.promises.readFile(output + '.txt', 'utf8').then((t) => wordsOf(t.split(/\r?\n/)), () => '');
         if (written) return written;
         await ended;
         if (problem || code !== 0) throw new Error(engineFailure(options, problem ? problem.message : stderr));
@@ -213,6 +213,7 @@ function startEngine(options, tempRoot, onEarlyEnd) {
 }
 
 async function check(options, tempRoot, signal) {
+  if (signal.aborted) throw new Error('Cancelled');
   const problem = setupProblem(options);
   if (problem) throw new Error(problem);
   const wav = Buffer.alloc(44 + CHECK_SECONDS * 32000), started = Date.now();

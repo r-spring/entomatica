@@ -243,7 +243,8 @@ class CardTerminalHost {
     this.stop(webview, id);
     const tell = (type, extra = {}) => { try { this.post(webview, { type, id, gen, ...extra }); } catch {} };
     const settings = this.settings() || {};
-    if (settings.enabled === false || !supportsFrames(this.command())) {
+    if (settings.enabled === false) return tell('cardTermFallback', { reason: 'The terminal in a card is turned off in Settings.', old: false, code: null });
+    if (!supportsFrames(this.command())) {
       return tell('cardTermFallback', { reason: 'The terminal in a card needs the entomatica command 0.19.0 or later.', old: true, code: null });
     }
     const session = new CardTerminalSession({ cli: this.cliPath(), root: this.root(), id, history: Math.min(settings.scrollback || 0, MAX_HISTORY), spawn: this.spawn });

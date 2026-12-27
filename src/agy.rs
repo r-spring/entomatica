@@ -54,8 +54,12 @@ pub fn read_settled(
     file.take((seen.length - position).min(CHUNK)).read_to_end(&mut bytes).ok()?;
     let at_eof = position + bytes.len() as u64 == seen.length;
     let settled = at_eof && (force_settle || (quiet_ready && before == Some(seen)));
-    let (events, mut used) = steps(&bytes, settled);
-    if used == 0 && bytes.len() as u64 == CHUNK && !bytes.contains(&b'\n') { used = bytes.len(); }
+    let (mut events, mut used) = steps(&bytes, settled);
+    if used == 0 && bytes.len() as u64 == CHUNK {
+        // A line longer than a chunk is passed over. A reply held in front of one is told as ended,
+        // so that the reader never waits at the same place for good.
+        if bytes.contains(&b'\n') { (events, used) = steps(&bytes, true); } else { used = bytes.len(); }
+    }
     Some(Read { events, position: position + used as u64, seen })
 }
 
@@ -279,6 +283,28 @@ mod tests {
             })
             .collect();
         assert_eq!(said, ["Checking git status", "Running echo \"hi\"", "Reading a.md", "Checking git log", "Checking git status --short"]);
+    }
+
+    #[test]
+    fn a_line_longer_than_a_chunk_after_a_reply_does_not_stop_the_reader() {
+        let root = tempfile::tempdir().unwrap();
+        let path = transcript(root.path(), "conv").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let long = "x".repeat(CHUNK as usize + 10);
+        fs::write(&path, format!(
+            "{}\n{}\n{}\n",
+            json!({ "type": "PLANNER_RESPONSE", "content": "All done." }),
+            json!({ "type": "SYSTEM_MESSAGE", "content": long }),
+            json!({ "type": "USER_INPUT", "content": "Next." }),
+        )).unwrap();
+        let (mut at, mut events) = (0, Vec::new());
+        for _ in 0..4 {
+            let read = read(root.path(), "conv", at, None).unwrap();
+            at = read.position;
+            events.extend(read.events);
+        }
+        assert_eq!(events, [Event::Ended("All done.".into()), Event::Prompt("Next.".into())]);
+        assert_eq!(at, fs::metadata(&path).unwrap().len());
     }
 
     #[test]

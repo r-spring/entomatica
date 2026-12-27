@@ -5,13 +5,20 @@
 const Entomatica = (() => {
   const themes = new Map(), stored = savedDrafts.boardUi?.edition?.workspaces || {};
   const profiles = new Map(Object.entries(stored.profiles || {})), views = new Map(Object.entries(stored.views || {}));
-  const requested = new WeakSet(), order = ["needs-input", "review", "running", "queued", "done"];
+  const listsSeen = new Map(), order = ["needs-input", "review", "running", "queued", "done"];
   const names = { all: "All tasks", ...Object.fromEntries(order.map((k) => [k, STATUS_INFO[k].word])) };
   let active, inspected = stored.inspected || "";
 
-  const loadProfiles = (recs) => { for (const [id, r] of Object.entries(recs)) if (themes.has(id)) try { profiles.set(id, WorkspaceEditor.validate(themes.get(id), structuredClone(r))); } catch { /* ignore */ } };
-  const loadLists = (saved) => { for (const [id, lists] of Object.entries(saved)) if (themes.has(id) && lists) { const v = views.get(id) || {}; for (const [k, ids] of Object.entries(lists)) if (!Object.hasOwn(v, k) && Array.isArray(ids) && ids.every((x) => typeof x === "string")) v[k] = [...new Set(ids)]; views.set(id, v); } };
-  const ensureDetails = (t) => { if (t?.summaryOnly && !requested.has(t)) { requested.add(t); send("hydrateCard", { id: t.id }); } };
+  // What the shared look holds, and no more: one that was reset is back at its defaults.
+  const loadProfiles = (recs) => { profiles.clear(); for (const [id, r] of Object.entries(recs)) if (themes.has(id)) try { profiles.set(id, WorkspaceEditor.validate(themes.get(id), structuredClone(r))); } catch { /* ignore */ } };
+  // A kept list is taken when this page has none, and again whenever another board changed it.
+  const seeList = (id, k, ids) => { const key = `${id}.${k}`, was = listsSeen.get(key), now = JSON.stringify(ids); listsSeen.set(key, now); return was !== undefined && was !== now; };
+  const loadLists = (saved) => {
+    for (const [id, lists] of Object.entries(saved)) if (themes.has(id) && lists) {
+      const v = views.get(id) || {}; views.set(id, v);
+      for (const [k, ids] of Object.entries(lists)) if (Array.isArray(ids) && ids.every((x) => typeof x === "string") && (seeList(id, k, ids) || !Object.hasOwn(v, k))) v[k] = [...new Set(ids)];
+    }
+  };
   const nameOf = (id) => (themes.has(id) ? profiles.get(id)?.name || themes.get(id).name : "");
   const preferences = () => ({ profiles: Object.fromEntries(profiles), views: Object.fromEntries(views), inspected });
 
@@ -32,7 +39,7 @@ const Entomatica = (() => {
 
   const brief = (t) => { const l = statusLine(t); return l.kind === "err" || t.waiting || t.interrupted || t.profileBlocked ? l.title || l.text : eaQuestion(t) || ((turnEnded(t) || t.status === "done") && t.reply) || t.doing?.text || t.queueWait || l.text || t.prompt || ""; };
   function actions(ui, t, { primary = true, open = true, stop = true, more = false } = {}) {
-    const a = ui.controls(t, false), bs = primary ? a.main.filter((b) => b.dataset.cardAction !== "answerPlanner" || !ui.question(t)) : [];
+    const a = ui.controls(t, false), bs = primary ? [...a.main] : [];
     if (open) bs.push(btn("Open task", () => ui.open(t), "ws-open", icon("right"), `inspect:${t.id}`));
     if (stop && a.stop) bs.push(a.stop); if (more) bs.push(moreButton(t));
     return item(t, "ws-actions", bs);
@@ -46,7 +53,7 @@ const Entomatica = (() => {
       facts && ev && columnOf(t) === "review" ? text("ws-fact", ev, "p") : null, actions(ui, t, { primary: !ans, more: true })), t);
   }
 
-  const capture = () => (active ? { id: active.def.id, inspected, filter: active.filter } : undefined);
+  const capture = () => (active ? { id: active.def.id, inspected, filter: order.includes(active.view.filter) ? active.view.filter : "all" } : undefined);
   const restore = (p) => { if (p && active?.def.id === p.id) { inspected = p.inspected; active.view.filter = p.filter; } };
   function updateProfile(id, p) {
     const def = themes.get(id), recipe = structuredClone(p ? WorkspaceEditor.validate(def, p) : WorkspaceEditor.base(def));
@@ -76,8 +83,8 @@ const Entomatica = (() => {
       tools: () => tools(ui), filters: () => activeExtraFilterCount(), model: null, tasks: [], selected: null, rows: [], filter: "all",
       get host() { return state; }, get board() { return boardUi; }, get inspected() { return inspected; }, get narrow() { return mode === "narrow"; },
       redraw: () => render(), save: saveBoardUi, announce, place: syncChildren, isLive: (t) => renderLiveSet.has(t.id),
-      set(patch) { Object.assign(view, patch); saveBoardUi(); render(); }, remember(lists) { saveBoardPref(`ws.${def.id}`, lists); },
-      select(t, focus = false) { if (!t) return; inspected = t.id; ensureDetails(t); saveBoardUi(); render(); if (focus) firstShown(`[data-focus-key="tt:${cssEsc(t.id)}"]`)?.focus(); },
+      set(patch) { Object.assign(view, patch); saveBoardUi(); render(); }, remember(lists) { for (const [k, ids] of Object.entries(lists)) seeList(def.id, k, ids); saveBoardPref(`ws.${def.id}`, lists); },
+      select(t, focus = false) { if (!t) return; inspected = t.id; saveBoardUi(); render(); if (focus) firstShown(`[data-focus-key="tt:${cssEsc(t.id)}"]`)?.focus(); },
       scope(list, selected, choose = ui.select) { ui.sequence = list; ui.selected = selected; ui.choose = choose; },
       step(delta, list = ui.sequence) { if (list.length) ui.choose(list[(list.findIndex((t) => t.id === ui.selected?.id) + delta + list.length) % list.length], true); },
       filterBy(k) { ui.set({ filter: view.filter === k ? "all" : k }); }, clear: eaClear, open: (t) => eaPeek(t), session: (t) => openCard(t.id, { focus: true }), create: openComposer, close: closeCard,
@@ -87,7 +94,7 @@ const Entomatica = (() => {
       dialog: openDialog, customize: () => WorkspaceEditor.open(ui),
       paint(node, ...kids) { scrollDirty = true; node.replaceChildren(...kids.flat(Infinity).filter((x) => x != null && x !== false)); },
       scroll(node, top = 0) { queueMicrotask(() => { if (node.isConnected) node.scrollTop = node._scrollTop = top; }); },
-      mountCard(node, t, opts = {}) { ensureDetails(t); memoCard(node, t, opts, null, "empty"); },
+      mountCard(node, t, opts = {}) { memoCard(node, t, opts, null, "empty"); },
     };
     return Object.assign(ui, def.components?.(ui));
   }
@@ -143,7 +150,7 @@ const Entomatica = (() => {
       const empty = model.empty && !model.setup, msg = !snapshotReady ? state.error || "Loading board…" : model.setup ? "" : empty ? "Your first task" : "No matching tasks";
       const els = [text("", msg, "h2"), empty ? emptyState() : snapshotReady && !model.setup ? btn("Clear filters", ui.clear, "", icon("filter")) : null].filter(Boolean);
       s.blank.replaceChildren(...(d.empty?.(ui, els) || els));
-    } else { d.render(ui, ui.parts); ensureDetails(ui.selected); }
+    } else d.render(ui, ui.parts);
     if (s.open !== model.open?.id) { s.open = model.open?.id; ui.scroll(s.drawer.body); }
     if (d.detail) d.detail(s.drawer.body, model.open, ui); else ui.mountCard(s.drawer.body, model.open);
     showLayer(s.drawer.el, !!model.open && !boardUi.compose); showLayer(s.composer.box, boardUi.compose); showLayer(s.composer.shade, boardUi.compose);

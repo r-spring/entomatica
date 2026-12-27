@@ -152,7 +152,7 @@ async function download(entry, to, { signal, onBytes = () => {}, open = openUrl 
     }
     await flush(); await file.close(); file = undefined;
     if (got !== entry.size || hash.digest('hex') !== entry.sha256) throw new Error(`${fileOf(entry)} from ${from} is not the file expected, so it was thrown away`);
-    await fs.promises.rename(part, to);
+    await moveFolder(part, to);
   } catch (err) {
     if (signal.aborted) throw Object.assign(new Error('Cancelled'), { name: 'AbortError' });
     if (stalled.signal.aborted) throw new Error(`${from} stopped sending. Check the connection and try again`);
@@ -172,8 +172,12 @@ async function clearHalfDone(folder) {
       if (pid && !running(Number(pid))) await fs.promises.rm(path.join(folder, inner, name), { recursive: true, force: true }).catch(() => {});
     }
   }
+  // A whole archive is there only while it is unpacked. One nobody is unpacking was left by a closed window.
+  if ((await fs.promises.readdir(path.join(folder, 'programs')).catch(() => [])).some((name) => name.endsWith('.new'))) return;
+  for (const entry of Object.values(PROGRAMS)) await fs.promises.rm(path.join(folder, 'downloads', fileOf(entry)), { force: true }).catch(() => {});
 }
 
+// Tried again for a while: a virus scanner may hold what was just written.
 async function moveFolder(from, to) {
   for (let i = 0; ; i++) {
     try { return await fs.promises.rename(from, to); } catch (err) {
@@ -207,9 +211,10 @@ async function unpack(id, archive, folder, { signal, run, env = process.env }) {
 
 async function install(setup, { folder, signal, onProgress = () => {}, open, run = runProgram, where, ownModel, system }) {
   if (typeof folder !== 'string' || isUncPath(folder) || !path.isAbsolute(folder)) throw new Error('The folder must be a local full path');
+  if (signal?.aborted) throw Object.assign(new Error('Cancelled'), { name: 'AbortError' });
   await clearHalfDone(folder);
   const have = await installedIn(folder), need = needs(setup, have), free = await freeSpace(folder);
-  if (free !== undefined && free < need.room + 200 * MB) throw new Error(`There is not enough room in ${folder}: it needs ${(need.room / GB).toFixed(1)} GB and ${(free / GB).toFixed(1)} GB is free`);
+  if (need.room && free !== undefined && free < need.room + 200 * MB) throw new Error(`There is not enough room in ${folder}: it needs ${(need.room / GB).toFixed(1)} GB and ${(free / GB).toFixed(1)} GB is free`);
   await fs.promises.mkdir(folder, { recursive: true });
   let before = 0;
   const bytes = (what) => (got) => onProgress({ what, got: before + got, total: need.download });

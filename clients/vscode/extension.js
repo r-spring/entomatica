@@ -45,7 +45,7 @@ const WINDOWS = process.platform === 'win32';
 const VIEW = 'entomatica.board';
 const DICTATE_TERMINAL = 'entomatica.dictateTerminal';
 const SKIP_SHELL_ASKED = 'dictateTerminalSkipShellAsked';
-const RUNNABLE = ['.com', '.exe', '.bat', '.cmd'];
+const RUNNABLE = ['.com', '.exe', '.bat', '.cmd'], SHELL_FREE = ['.com', '.exe'];
 const BUNDLED_BINS = ['entomatica', 'entomatica-claude', 'entomatica-codex', 'entomatica-grok'];
 const PROVIDERS = { claude: 'Claude', codex: 'Codex', grok: 'Grok', antigravity: 'Antigravity' };
 const PLACES = ['terminal', 'held', 'panel'];
@@ -91,7 +91,7 @@ const CODEX_EXT = 'openai.chatgpt', CODEX_SEC = 'chatgpt', CODEX_KEY = 'cliExecu
 const TRANSCRIPT_SCHEME = 'entomatica-transcript', BASE_SCHEME = 'entomatica-base';
 const HORIZON_SETTING = 'experimental.longHorizon';
 const PR_REFRESH_SETTING = 'prs.refreshSeconds', PR_REFRESH_DEFAULT = 60;
-const HORIZON_RESUME_CMD = 'longhorizen --project longhorizen pending --live --all-projects';
+const horizonResumeCmd = (live) => 'longhorizen --project longhorizen pending' + (live ? ' --live --all-projects' : '');
 const HORIZON_CHOICES = {
   family: ['texture', 'mesh', 'motion', 'browser', 'import', 'build', 'validation', 'research', 'reporting', 'design', 'launcher', 'general'],
   operation: ['diagnose', 'validate', 'critique', 'test', 'synthesize', 'transform', 'generate'],
@@ -109,7 +109,7 @@ const VER = {
   refining: '0.12.0', paneling: '0.13.0', stopping: '0.14.0', codex: '0.15.0', scheduling: '0.16.0',
   delegating: '0.17.0', pr: '0.21.0', wave5: '0.22.0', grok: '0.22.0', policy: '0.24.0',
   finishVerbose: '0.26.0', codexSharing: '0.28.1', lookParts: '0.30.0', conflictRadar: '0.30.1',
-  finishAutoResolve: '0.30.2',
+  finishAutoResolve: '0.30.2', dashTitles: '0.32.0',
 };
 const LIM = {
   longPrompt: 1000, look: 512 << 10, pref: 64 << 10, theme: 64 << 10, prompt: 64 << 10,
@@ -229,9 +229,9 @@ function policyPrefArgs(config) {
   });
 }
 
-function which(name, env = process.env) {
+function which(name, env = process.env, kinds = RUNNABLE) {
   if (!name || isUncPath(name)) return undefined;
-  const hasFolder = /[\\/]/.test(name), exts = !WINDOWS || RUNNABLE.includes(path.extname(name).toLowerCase()) ? [''] : RUNNABLE;
+  const hasFolder = /[\\/]/.test(name), exts = !WINDOWS || kinds.includes(path.extname(name).toLowerCase()) ? [''] : kinds;
   for (const folder of hasFolder ? [''] : String(env.PATH || env.Path || '').split(path.delimiter).filter(Boolean)) {
     for (const ext of exts) { const cand = hasFolder ? path.resolve(name + ext) : path.join(folder, name + ext); if (isExec(cand)) return cand; }
   }
@@ -274,7 +274,9 @@ function cliPath() {
   const chosen = String(globalSetting('entomatica', 'path', '') || '').trim();
   if (chosen && isUncPath(chosen)) return undefined;
   if (cliCache && cliCache.chosen === chosen && (cliCache.path || Date.now() - cliCache.at < CLI_NEG_CACHE_MS)) return cliCache.path;
-  const resolved = chosen ? which(chosen) : bundledCliPath() || which('entomatica') || which(path.join(os.homedir(), '.cargo', 'bin', 'entomatica'));
+  // It is started without a shell, and Windows starts no .cmd or .bat that way: one of those is passed over.
+  const find = (name) => which(name, process.env, SHELL_FREE);
+  const resolved = chosen ? find(chosen) : bundledCliPath() || find('entomatica') || find(path.join(os.homedir(), '.cargo', 'bin', 'entomatica'));
   cliCache = { chosen, path: resolved, at: Date.now() };
   return resolved;
 }
@@ -384,9 +386,12 @@ function dropCodexLeftover(storage) {
     return 'removed';
   } catch { return 'stuck'; }
 }
-function bundledCodex(extPath) {
+// One extension can carry Codex for several computers: the folder named for this one comes first.
+function bundledCodex(extPath, platform = process.platform, arch = process.arch) {
   if (!extPath) return undefined;
-  try { for (const d of fs.readdirSync(path.join(extPath, 'bin')).sort()) { const f = path.join(extPath, 'bin', d, WINDOWS ? 'codex.exe' : 'codex'); if (isExec(f)) return f; } } catch { /* no bin */ }
+  const system = { win32: /^win/i, darwin: /mac|darwin|apple/i }[platform] || /linux/i, cpu = arch === 'arm64' ? /arm64|aarch64/i : /x64|x86_64|amd64/i;
+  const misses = (d) => (system.test(d) ? 0 : 2) + (cpu.test(d) ? 0 : 1);
+  try { for (const d of fs.readdirSync(path.join(extPath, 'bin')).sort((a, b) => misses(a) - misses(b) || (a < b ? -1 : 1))) { const f = path.join(extPath, 'bin', d, WINDOWS ? 'codex.exe' : 'codex'); if (isExec(f)) return f; } } catch { /* no bin */ }
   return undefined;
 }
 
@@ -826,13 +831,13 @@ function agyHost() {
 class Client {
   constructor(context) {
     Object.assign(this, {
-      context, sinks: new Set(), terminals: new Map(), views: new Set(), channels: new Map(), panelCache: new Map(),
+      context, sinks: new Set(), terminals: new Map(), terminalStarts: new Map(), views: new Set(), channels: new Map(), panelCache: new Map(),
       state: undefined, sent: '', feed: undefined, starting: false, pushed: undefined, noFeed: '', command: '',
       retries: 0, refused: 0, reading: false, again: false, ticks: 0, watching: '', detailing: '', listing: 0, lastPollJson: '',
       jobs: new Map(), refines: new Map(), refineHeld: [], signIns: new Map(), sides: new Map(), transcripts: new Map(),
       syncing: false, syncQueue: [], telling: undefined, lookWork: [], partsTold: '', settingsShown: false, lookBusy: false, prefs_: Promise.resolve(),
       asked: undefined, panel: undefined, dueAsked: new Set(), dueRunning: new Set(),
-      dictation: undefined, dictationItem: undefined, dictatingShown: false, speechRecorder: undefined,
+      ending: new AbortController(), fileRuns: new Set(), dictation: undefined, dictationItem: undefined, dictatingShown: false, speechRecorder: undefined,
       agyHost: undefined, agyPanel: undefined, owners: new Map(), panelStarting: new Set(), agyTabs: new Map(), agyFollow: undefined, followingPanels: false, followPanelsAgain: false,
       reconcilingPanels: false, reconcileTimer: undefined, agyReconcileWoke: false,
       finishLogs: new Map(), finishingIds: new Set(), finishing: new Map(), pendingFinishes: new Map(), finishQueue: Promise.resolve(), goingOn: new Set(),
@@ -883,7 +888,7 @@ class Client {
     this.closing.clear(); this.pendingMoves.clear(); this.pendingFinishes.clear();
     for (const w of [...this.waiters]) w(true);
     this.waiters.clear();
-    this.stopFeed(); this.cancelDictation();
+    this.stopFeed(); this.cancelDictation(); this.ending.abort();
     if (this.cardTerminals) this.cardTerminals.dispose();
     if (this.speechSetup) this.speechSetup.dispose();
     if (this.panel) { const p = this.panel; this.panel = undefined; try { p.dispose(); } catch { /* closed */ } }
@@ -905,6 +910,7 @@ class Client {
       const hit = map.get(closed);
       if (hit) { ours = true; map.delete(closed); fn(hit); }
     }
+    if (this.dictation?.terminal === closed) this.cancelDictation();
     if (this.desk === closed) { ours = true; this.desk = undefined; }
     if (ours) this.refresh();
   }
@@ -915,7 +921,7 @@ class Client {
     if (e.affectsConfiguration('entomatica.usage.refreshMinutes')) { if (this.feed && this.feed.paced) this.paceReading(this.feed); needState = true; }
     if (e.affectsConfiguration('entomatica.' + PR_REFRESH_SETTING)) { this.prNextPollAt = 0; this.post({ type: 'prConfig', refreshSeconds: this.prRefreshSeconds() }); }
     if (e.affectsConfiguration('entomatica.cardTerminal') || e.affectsConfiguration('entomatica.card.click')) needState = true;
-    if (e.affectsConfiguration('entomatica.' + HORIZON_SETTING)) { needState = true; if (this.horizonOn()) this.horizonEnsureAuto(); }
+    if (e.affectsConfiguration('entomatica.' + HORIZON_SETTING)) { needState = true; this.horizonEnsureAuto(); }
     if (POLICY_PREF_MAP.some(({ setting }) => e.affectsConfiguration('entomatica.' + setting))) this.syncPolicyPrefs();
     if (e.affectsConfiguration('entomatica') && (this.settingsShown || [...this.sinks].some((s) => s.settingsShown))) {
       const msg = this.settingsMessage();
@@ -934,7 +940,13 @@ class Client {
   warn(text, ...btns) { return vscode.window.showWarningMessage('Entomatica: ' + text, ...btns); }
   err(text, ...btns) { return vscode.window.showErrorMessage('Entomatica: ' + text, ...btns); }
   askOpen(kind, text, id) { Promise.resolve(this[kind](text, 'Open')).then((a) => (a === 'Open' ? this.pageDo('open', id) : undefined), () => {}); }
-  root() { const f = (vscode.workspace.workspaceFolders || []).find((x) => x.uri.scheme === 'file'); return f ? f.uri.fsPath : undefined; }
+  // With several folders open: the first that has a board, and then that one for as long as it is open.
+  root() {
+    const folders = (vscode.workspace.workspaceFolders || []).filter((x) => x.uri.scheme === 'file').map((x) => x.uri.fsPath);
+    if (folders.length < 2) return folders[0];
+    if (!folders.includes(this.boardFolder)) this.boardFolder = folders.find((f) => fs.existsSync(path.join(f, '.entomatica', 'board.sqlite3')));
+    return this.boardFolder || folders[0];
+  }
   on() { return this.context.workspaceState.get('on', true) !== false; }
   awake() { if (this.on()) return true; vscode.window.showInformationMessage('Entomatica is off in this folder. Turn it on first.'); return false; }
   indexBoard(board) {
@@ -1017,11 +1029,19 @@ class Client {
     if (showPreserve !== undefined) t.show(showPreserve); else t.show();
     return t;
   }
+  // A title that starts with -- would be read as an option. Only a command that knows `--` can be told it is not one.
+  titleArgs(title) {
+    if (!title.startsWith('--')) return [title];
+    if (this.has('dashTitles')) return ['--', title];
+    this.tooOld('A title that starts with --', VER.dashTitles);
+    return undefined;
+  }
   guard(minVer, what, checkAwake = true) {
     if (checkAwake && !this.awake()) return false;
     if (minVer && !atLeast(this.command, minVer)) { this.tooOld(what, minVer); return false; }
     return true;
   }
+  refusal(minVer) { return this.on() ? `This needs the entomatica command ${minVer} or later.` : 'Entomatica is off in this folder. Turn it on first.'; }
   async cliJson(args, { timeout, quiet = false, kind = 'object', fallback } = {}) {
     const root = this.root(), cli = cliPath();
     if (!root || !cli) { if (!quiet) await this.refresh(); return { ok: false, data: undefined, out: { ok: false, code: 1, stdout: '', error: 'the entomatica command was not found' } }; }
@@ -1081,7 +1101,7 @@ class Client {
     if (this.finishingIds) this.finishingIds.clear();
     if (this.goingOn) this.goingOn.clear();
     Object.assign(this, {
-      board: undefined, taskById: new Map(), taskByIdBoard: undefined, trusted: false, events: [], prefs: {}, policySynced: new Map(), look: undefined, accounts: [],
+      board: undefined, command: '', dueAsked: new Set(), dueRunning: new Set(), taskById: new Map(), taskByIdBoard: undefined, trusted: false, events: [], prefs: {}, policySynced: new Map(), look: undefined, accounts: [],
       screens: new Map(), details: new Map(), conflicts: null, conflictsPending: false, conflictsTimer: undefined, conflictsSig: '', agents: new Map(), prompts: undefined, models: undefined,
       modelAsks: new Map(), modelFails: new Map(), limits: undefined, usage: undefined, moved: new Set(),
       pendingMoves: new Map(), pendingFinishes: new Map(), horizonStatus: undefined, closing: new Map(), scheduleTimer: undefined,
@@ -1244,7 +1264,8 @@ class Client {
     if (this.gone) return;
     const at = this.where();
     if (at.mode !== 'board') { this.stopFeed(); this.forget(); return this.setState({ mode: at.mode, folder: at.folder, error: '' }); }
-    if (this.feed && (this.feed.root !== at.root || this.feed.cli !== at.cli)) { this.stopFeed(); this.forget(); }
+    if ((this.feed && this.feed.cli !== at.cli) || (this.shownRoot && this.shownRoot !== at.root)) { this.stopFeed(); this.forget(); }
+    this.shownRoot = at.root;
     if (this.feed) { this.ask({ type: 'refresh' }); this.readChat(); return; }
     if (this.pushed === false && this.noFeed === installed(at.cli)) return this.poll();
     this.startFeed(at);
@@ -1329,7 +1350,7 @@ class Client {
       }
       case 'horizon':
         this.horizonStatus = isObj(m.horizon) ? m.horizon : undefined;
-        if (this.horizonOn() && this.horizonStatus && this.horizonStatus.auto === false && this.horizonStatus.auto_explicit === false) this.horizonEnsureAuto();
+        this.horizonEnsureAuto();
         break;
       case 'agent_log': case 'error': break;
       default: return;
@@ -1381,6 +1402,7 @@ class Client {
   inFront(task) {
     const tab = vscode.window.tabGroups?.activeTabGroup?.activeTab;
     if (!task || !tab || vscode.window.state?.focused !== true) return false;
+    if (this.agyTabs.get(this.owners.get(task.id)?.conversation || task.session)?.active) return true; // its tab has the conversation's title, not the task's
     const label = String(tab.label || ''), title = String(task.title || '').trim();
     if (isTaskTab(tab)) return label.startsWith(`#${task.id} `);
     return RE.convTab.test(viewTypeOf(tab)) && !!title && (label === title || (label.endsWith('\u2026') && label.length > 1 && title.startsWith(label.slice(0, -1))));
@@ -1484,6 +1506,8 @@ class Client {
         const at = this.where();
         if (at.mode !== 'board' || this.feed) break;
         const out = await exec(at.cli, ['--project', at.root, 'list', '--json']);
+        // Turned off, closed, followed by a feed or gone to another folder meanwhile: this answer is not its board.
+        if (this.gone || this.feed || this.root() !== at.root || !this.on()) continue;
         if (!out.ok) { this.setState({ mode: 'error', folder: at.folder, error: out.error || 'The entomatica command failed.' }); continue; }
         const raw = out.stdout.trim(), unchanged = raw === this.lastPollJson && !!this.board;
         const board = unchanged ? this.board : parseJson(raw, undefined);
@@ -1521,9 +1545,10 @@ class Client {
   async deliverQuietly(id) {
     const root = this.root(), cli = cliPath();
     if (!root || !cli) return;
-    this.listing += 1; this.dueRunning.add(id);
+    const running = this.dueRunning; // another folder's board starts a set of its own
+    this.listing += 1; running.add(id);
     try { await exec(cli, ['--project', root, 'deliver', String(id), '--due'], MS.deliver); await this.changed(); }
-    finally { this.dueRunning.delete(id); this.listing -= 1; }
+    finally { running.delete(id); this.listing -= 1; }
   }
   async deliverEvery(v) {
     if (!this.guard(VER.delivering, 'Auto-syncing worktrees')) return;
@@ -1595,6 +1620,7 @@ class Client {
     if (!vscode.extensions.getExtension(spec.extId)) return `it opens in ${spec.label}\u2019s panel, and the ${spec.label} extension is not installed in this VS Code profile.`;
     if (spec.agreeKey && this.context.globalState.get(spec.agreeKey) !== true) return `it opens in ${spec.label}\u2019s panel, which you have not agreed to use from Entomatica yet.`;
     if (task.provider === 'codex' && this.codexPanelState(true) !== 'connected') return 'it opens in Codex\u2019s panel, and Codex in this window does not run through entomatica-codex yet.';
+    if (task.provider === 'grok' && !task.session) return 'it opens in Grok\u2019s panel, which cannot show a conversation that the board starts.';
     if (task.provider === 'grok' && this.grokPanelState(true) !== 'connected') return 'it opens in Grok\u2019s panel, and Grok in this window does not run through entomatica-grok yet.';
     return '';
   }
@@ -1652,7 +1678,7 @@ class Client {
     const at = typeof typed === 'string' ? typed.trim() : '';
     if (at && at.length <= 64 && !at.startsWith('-')) return this.run(['schedule', String(id), '--at', at], true);
   }
-  prArgs(t) { return typeof t === 'string' && t.length <= 200 && !t.startsWith('-') && !/[\0\r\n]/.test(t) ? t : ''; }
+  prArgs(t) { const s = typeof t === 'string' ? t.trim() : ''; return s.length <= 200 && !s.startsWith('-') && !/[\0\r\n]/.test(s) ? s : ''; }
   prRefreshSeconds() {
     const n = Number(cfg().get(PR_REFRESH_SETTING, PR_REFRESH_DEFAULT));
     return !Number.isFinite(n) || n < 0 ? PR_REFRESH_DEFAULT : Math.min(3600, Math.floor(n));
@@ -1720,16 +1746,16 @@ class Client {
     }
   }
   async prList(w, m = {}, opts = {}) {
-    if (!this.awake()) return undefined;
-    if (!this.has('pr')) return opts.background ? undefined : this.tooOld('Pull requests', VER.pr);
-    if (opts.background && this.prReading) return undefined;
+    if (opts.background ? !this.on() || !this.has('pr') || this.prReading : !this.guard(VER.pr, 'Pull requests')) return opts.background ? undefined : void w?.postMessage(this.prListMessage({ error: this.refusal(VER.pr) }));
     const state = ['open', 'closed', 'merged', 'all'].includes(m.state) ? m.state : 'open', search = this.prArgs(m.search);
     const remote = this.prArgs(m.remote) || (opts.background ? this.prWatchRemote : '');
     if (!opts.background && typeof m.remote === 'string') this.prWatchRemote = remote;
     this.prReading = true;
+    const root = this.root();
     try {
       const args = ['pr', 'list', '--state', state, ...(remote ? ['--remote', remote] : []), ...(search ? ['--search', search] : []), '--json'];
       const [{ data, out }, remotes] = await Promise.all([this.cliJson(args, { timeout: 60000, quiet: true }), this.listGitRemotes(!opts.background)]);
+      if (this.gone || !this.on() || this.root() !== root) return;
       const prs = Array.isArray(data?.prs) ? data.prs.filter((p) => p && Number.isInteger(p.number)) : [];
       const available = !!data || !/not on GitHub, GitLab|no Git remote|not a Git repository/i.test(out.error);
       const at = Date.now(), delay = this.prPollDelayMs();
@@ -1806,8 +1832,8 @@ class Client {
     } finally { this.prReading = false; }
   }
   async prTackle(w, m) {
-    if (!this.guard(VER.pr, 'Pull requests')) return undefined;
     const number = positive(m?.number), fail = (error) => { if (w) w.postMessage({ type: 'prTackleError', number: number || 0, error }); };
+    if (!this.guard(VER.pr, 'Pull requests')) return fail(this.refusal(VER.pr));
     if (!number) return fail('Give a pull request number.');
     const review = m.mode === 'review', remote = this.prArgs(m.remote);
     const { data, out } = await this.cliJson(['pr', 'show', String(number), '--context', ...(review ? ['--review'] : []), ...(remote ? ['--remote', remote] : []), '--json'], { timeout: 60000, quiet: true });
@@ -1853,15 +1879,15 @@ class Client {
     this.post(done);
   }
   async prPreview(id, w, m) {
-    if (!this.guard(VER.pr, 'Pull requests')) return;
+    if (!this.guard(VER.pr, 'Pull requests')) return void w.postMessage({ type: 'prPreview', taskId: id, request: m.request, error: this.refusal(VER.pr) });
     const base = this.prArgs(m.base);
     const { data: preview, out } = await this.cliJson(['pr', 'preview', '--task', String(id), ...(base ? ['--base', base] : []), '--json'], { timeout: 60000, quiet: true });
     if (preview?.existingPr) await this.keepPrs({ [id]: preview.existingPr });
     w.postMessage({ type: 'prPreview', taskId: id, request: m.request, preview, error: preview ? '' : out.error || 'Could not read the PR preview.' });
   }
   async prCreate(id, w, m) {
-    if (!this.guard(VER.pr, 'Pull requests')) return;
-    const fail = (error) => w.postMessage({ type: 'prCreateError', taskId: id, error });
+    const fail = (error) => void w.postMessage({ type: 'prCreateError', taskId: id, error });
+    if (!this.guard(VER.pr, 'Pull requests')) return fail(this.refusal(VER.pr));
     let head = `entomatica/${id}`, base = '';
     if (m.head !== undefined && m.head !== null && m.head !== '' && !(head = this.prArgs(m.head))) return fail('Invalid pull request head branch.');
     if (m.base !== undefined && m.base !== null && m.base !== '' && !(base = this.prArgs(m.base))) return fail('Invalid pull request base branch.');
@@ -1873,7 +1899,7 @@ class Client {
     w.postMessage(made ? { type: 'prCreated', taskId: id, created: made } : { type: 'prCreateError', taskId: id, error: out.error || 'Could not create pull request.' });
   }
   async prStatus(id, w) {
-    if (!this.guard(VER.pr, 'Pull requests')) return;
+    if (!this.guard(VER.pr, 'Pull requests')) return void w.postMessage({ type: 'prStatus', taskId: id, pr: null, error: this.refusal(VER.pr) });
     const existing = this.keptPrs()[id];
     const external = existing?.pr && positive(existing.pr.number) && existing.pr.headRefName && existing.pr.headRefName !== `entomatica/${id}`;
     if (external) {
@@ -1912,7 +1938,8 @@ class Client {
     for (const id of ids) this.post({ type: 'prStatus', taskId: Number(id), pr: found[id], at, error: '' });
   }
   async readDaily(w) {
-    if (this.guard(VER.scheduling, 'Daily usage')) await this.postCli(w, 'daily', ['usage', 'daily', '--days', '14', '--json'], (d, o) => ({ daily: d && Array.isArray(d.days) ? d : null, error: d && Array.isArray(d.days) ? '' : o.error || 'The command answered with something this board cannot read.' }));
+    if (!this.guard(VER.scheduling, 'Daily usage')) return void w.postMessage({ type: 'daily', daily: null, error: this.refusal(VER.scheduling) });
+    await this.postCli(w, 'daily', ['usage', 'daily', '--days', '14', '--json'], (d, o) => ({ daily: d && Array.isArray(d.days) ? d : null, error: d && Array.isArray(d.days) ? '' : o.error || 'The command answered with something this board cannot read.' }));
   }
   async readDelegationLog(id, w) {
     if (!this.task(id) || !this.on() || !this.has('delegating')) return;
@@ -2003,6 +2030,7 @@ class Client {
     return this.legacyCache?.file === file ? this.legacyCache.count : 0;
   }
   async importEntomatical() {
+    if (!this.awake()) return;
     const root = this.root();
     if (!root) return void this.warn('open a project folder first.');
     const cli = cliPath();
@@ -2011,7 +2039,11 @@ class Client {
     if (!prev.ok) return void this.err(`could not read Entomatical board. ${prev.error || ''}`.trim());
     const p = parseJson(prev.stdout);
     if (!p) return void this.err('unexpected preview output from import-entomatical.');
-    if (!p.imported) return void this.info(`all ${p.total} Entomatical cards are already imported${p.skipped_running ? ` (${p.skipped_running} still running in Entomatical — stop them first)` : ''}.`);
+    if (!p.imported) {
+      const here = p.skipped_existing || 0, busy = p.skipped_running || 0, left = p.total - here - busy;
+      const why = [here ? `${here} already imported` : '', busy ? `${busy} still running in Entomatical: stop ${busy === 1 ? 'it' : 'them'} there first` : '', left > 0 ? `${left} not taken over` : ''].filter(Boolean);
+      return void this.info(p.total ? `there is nothing to import from Entomatical. Of its ${p.total} card${p.total === 1 ? '' : 's'}, ${why.join(', ')}.` : 'Entomatical has no cards to import here.');
+    }
     const ok = await this.confirmModal(`Import ${p.imported} card${p.imported === 1 ? '' : 's'} from Entomatical?`, [
       `${p.imported_open} open and ${p.imported_done} done cards will be imported into Entomatica with their turn history, timeline, and search index.`,
       p.skipped_existing ? `${p.skipped_existing} already imported card(s) will be skipped.` : '',
@@ -2042,7 +2074,7 @@ class Client {
   setLimit(count) { return this.awake() ? this.askCount(count, 'limit', 'Slots', 'How many tasks may run at once? Lowering it never stops a task that is running.', String(this.board ? this.board.limit : 4)) : undefined; }
   async addTask() {
     if (!this.awake()) return;
-    if (this.state?.mode === 'board' && [...this.sinks].some(sinkVisible)) return void this.post({ type: 'do', what: 'compose' });
+    if (this.state?.mode === 'board' && [...this.sinks].some(sinkVisible)) return void this.hand({ type: 'do', what: 'compose' });
     const pDesc = {
       claude: ['Claude\u2019s panel', 'A conversation in the Claude Code panel', ''],
       antigravity: ['Antigravity\u2019s panel', 'A conversation in Antigravity\u2019s own panel, in a tab of its own', VER.paneling],
@@ -2107,9 +2139,11 @@ class Client {
     if (positive(form.parent)) args.push('--parent', String(form.parent));
     if (form.untitled === true && this.has('titling')) args.push('--untitled');
     if (!this.order(args, form.after, form.checks, false)) return fail();
+    const named = this.titleArgs(title);
+    if (!named) return fail(this.refusal(VER.dashTitles));
     const out = prompt && (prompt.length > LIM.longPrompt || /[\r\n]/.test(prompt))
-      ? await this.withFile('prompt', prompt, (f) => this.call([...args, '--prompt-file', f, '--', title]))
-      : await this.call([...args, ...(prompt ? ['--prompt', prompt] : []), '--', title]);
+      ? await this.withFile('prompt', prompt, (f) => this.call([...args, '--prompt-file', f, ...named]))
+      : await this.call([...args, ...(prompt ? ['--prompt', prompt] : []), ...named]);
     if (out && out.ok && /^Note: /.test(out.error)) this.warn(out.error.replace(/^Note: /, '').replace(/\s*\n\s*Note: /g, ' '));
     if (!out || !out.ok) return fail(out && out.error ? out.error : 'Could not add task.');
     const m = /Queued #(\d+)/.exec(out.stdout), id = m ? Number(m[1]) : undefined;
@@ -2448,7 +2482,7 @@ class Client {
   }
   async closeTaskPanel(task, log) {
     const id = task.id, owner = this.owners.get(id);
-    const sessions = new Set([task.session, owner && owner.conversation].filter((s) => typeof s === 'string' && s.trim().length >= 6));
+    const sessions = new Set([task.session, owner?.conversation, owner?.thread, owner?.session].filter((s) => typeof s === 'string' && s.trim().length >= 6));
     const unheld = task.provider === 'antigravity' ? [...sessions].find((c) => !this.agyTabs.has(c)) : undefined;
     const agyTitle = unheld ? await this.agyTabTitle(unheld) : '';
     for (const conv of sessions) { const tab = this.agyTabs.get(conv); if (tab) { log(`closing Antigravity tab for conversation ${conv}`); try { tab.dispose(); } catch (e) { log(`failed to close Antigravity tab ${conv}: ${reason(e)}`); } } }
@@ -2486,7 +2520,7 @@ class Client {
       else if (a === localBtn) await this.finishReview(id, { push: false });
       else if (a === resumeFixBtn) await this.resumeFixFinish(id);
       else if (a === showBtn) out.show(true);
-      else if (a === fixBtn) { await this.pageDo('open', id); this.post({ type: 'openCarryOn', id, from: 'finish' }); }
+      else if (a === fixBtn) await this.pageDo('carryOn', { id, from: 'finish' });
     }, () => {});
   }
   async finishReview(id, opts = {}) {
@@ -2634,8 +2668,10 @@ class Client {
     if (!this.has('conflictRadar')) return null;
     this.conflictsBusy = true;
     this.conflictsPending = false;
+    const root = this.root();
     try {
       const got = await this.readObj(['conflicts', '--json'], true);
+      if (!this.on() || this.root() !== root) return this.conflicts;
       if (got && Array.isArray(got.tasks)) { this.conflicts = got; this.post({ type: 'conflicts', conflicts: got }); return got; }
       return this.conflicts;
     } finally {
@@ -2858,8 +2894,12 @@ class Client {
       const commit = ((await gitRead(root, ['merge-base', changes.onto, branch])) || '').toString('utf8').trim();
       base = RE.commit.test(commit) ? commit : changes.onto; baseName = changes.onto;
     }
+    // By commit and not by name: a name moves with the next commit, and VS Code keeps showing what it read under it before.
+    const pinned = async (at, ref) => { const c = ((await gitRead(at, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])) || '').toString('utf8').trim(); return RE.commit.test(c) ? c : ref; };
+    if (!RE.commit.test(base)) base = await pinned(here ? folder : root, base);
+    const tip = !here && hasBranch ? await pinned(root, branch) : '';
     const cwd = here ? folder : root, file = (p) => path.resolve(folder, p), left = (p) => this.side({ cwd, ref: base, path: p }, p);
-    const right = (p) => (here && isFile(file(p)) ? vscode.Uri.file(file(p)) : this.side(!here && hasBranch ? { cwd: root, ref: branch, path: p } : { empty: true, path: p }, p));
+    const right = (p) => (here && isFile(file(p)) ? vscode.Uri.file(file(p)) : this.side(tip ? { cwd: root, ref: tip, path: p } : { empty: true, path: p }, p));
     const pick = asked !== undefined ? [asked] : paths;
     if (pick.length > 1) try { return void (await vscode.commands.executeCommand('vscode.changes', `${name} (task \u2194 ${baseName})`, pick.map((p) => [vscode.Uri.file(file(p)), left(p), right(p)]))); } catch { /* fallback */ }
     await vscode.commands.executeCommand('vscode.diff', left(pick[0]), right(pick[0]), `#${id} ${pick[0]} (task \u2194 ${baseName})`, { preview: true });
@@ -2876,8 +2916,9 @@ class Client {
   copyTaskFolder(id) { return this.withTaskFolder(id, true); }
   refineFolder() { return path.join((this.context.storageUri || this.context.globalStorageUri).fsPath, 'refine'); }
   async refine(m, w) {
-    if (!m || !RE.refineId.test(String(m.id || '')) || !this.guard(VER.refining, 'Refine draft')) return;
+    if (!m || !RE.refineId.test(String(m.id || ''))) return;
     const id = String(m.id), say = (why) => w.postMessage({ type: 'refineFailed', id, why }), draft = typeof m.draft === 'string' ? m.draft : '';
+    if (!this.guard(VER.refining, 'Refine draft')) return say(this.refusal(VER.refining));
     if (!draft.trim()) return say('Write a draft first.');
     if (draft.length > LIM.refineDraft) return say('The draft is too long to refine: at most 60,000 characters.');
     if ([...this.refines.values()].some((r) => r.webview === w)) return say('Another refinement from this view is still running in its terminal. Let it end, or press Ctrl+C there, then try again.');
@@ -2885,7 +2926,7 @@ class Client {
     if (m.answers !== undefined && !(answers = refineAnswersOf(m.answers))) return say('The answers could not be sent: at most three, and at most 8,000 characters in all.');
     const ok = (v, re) => (typeof v === 'string' && v && re.test(v) ? v : '');
     const pick = isObj(m.pick) && ['claude', 'codex'].includes(m.pick.provider) ? { provider: m.pick.provider, account: ok(m.pick.account, RE.account), model: ok(m.pick.model, /^(?!-)[^\s]{1,200}$/), effort: ok(m.pick.effort, /^[a-z0-9_-]{1,20}$/i) } : undefined;
-    if (!this.root() || !cliPath()) return;
+    if (!this.root() || !cliPath()) return say('The entomatica command was not found.');
     const folder = path.join(this.refineFolder(), crypto.randomBytes(8).toString('hex'));
     await fs.promises.mkdir(folder, { recursive: true });
     const files = { folder, draft: path.join(folder, 'draft.txt'), answers: answers ? path.join(folder, 'answers.json') : undefined, result: path.join(folder, 'result.json') };
@@ -2999,7 +3040,7 @@ class Client {
     for (const k of ['model', 'effort', 'permission', 'place']) if (k === 'place' ? wanted.place !== (task.place || 'terminal') : other || wanted[k] !== (task[k] || '')) args.push('--' + k, wanted[k]);
     if ((prompt !== undefined || args.includes('--permission') || args.includes('--place')) && !this.has('finishVerbose')) return this.tooOld('Carrying on that way', VER.finishVerbose);
     const called = next ? next.next.called : other ? PROVIDERS[provider] + (wanted.account ? ` (${wanted.account})` : '') : args.includes('--account') ? wanted.account || `${PROVIDERS[provider]}\u2019s own sign-in` : '';
-    const plan = { attempt: task.attempt, provider, place, next: { account: next ? next.next.account : wanted.account, called }, chosen: !next, args, prompt };
+    const plan = { attempt: task.attempt, provider, place, next: { account: next ? next.next.account : wanted.account, called }, chosen: !next, sure: true, args, prompt };
     if (!live) { if (task.state === 'done' && !(await this.run(['requeue', String(id)]))) return; return this.finishMove(id, plan); }
     const desc = { handoff: 'its handoff doc, or its last answer when it has none', answer: 'its last answer', prompt: 'its prompt, as if it had never run', finish: 'the error its last Finish gave' }[start];
     if (await this.confirmModal(`Carry ${name} on in a new conversation${called ? ` on ${called}` : ''}?`, `Its session is ended first. The new conversation starts from ${desc}.`, 'End it and carry on')) await this.moveOn(id, plan);
@@ -3031,6 +3072,7 @@ class Client {
         const fewer = 'Only when I ask', every = minutes === 1 ? 'every minute' : `every ${minutes} minutes`;
         this.telling = (async () => {
           const ans = await vscode.window.showInformationMessage(`Entomatica asks each sign-in's own program how much is used, ${every} while a board is open. No prompt is sent and no model is called.`, fewer, 'OK');
+          if (ans === undefined) return; // closed without an answer: it is asked again in the next window
           await this.context.globalState.update('usageReadingTold', true);
           if (ans === fewer) await vscode.workspace.getConfiguration('entomatica').update('usage.refreshMinutes', 0, vscode.ConfigurationTarget.Global);
           if (this.state) this.setState();
@@ -3055,7 +3097,13 @@ class Client {
     }
   }
   async syncSignIns({ provider, account = '', fresh, quiet = false, wait = false } = {}) {
-    if (this.syncing) { if (wait && !this.syncQueue.some((q) => q.provider === provider && q.account === account)) this.syncQueue.push({ provider, account, ...(fresh !== undefined ? { fresh } : {}), ...(quiet ? { quiet } : {}) }); return; }
+    if (this.syncing) {
+      const same = wait ? this.syncQueue.find((q) => q.provider === provider && q.account === account) : undefined;
+      // After a sign-in what was read a minute ago is out of date, so the one that waits asks anew as well.
+      if (same) { if (fresh === undefined) delete same.fresh; if (!quiet) delete same.quiet; }
+      else if (wait) this.syncQueue.push({ provider, account, ...(fresh !== undefined ? { fresh } : {}), ...(quiet ? { quiet } : {}) });
+      return;
+    }
     const root = this.root(), cli = cliPath();
     if (!root || !cli || !this.on()) return;
     const args = ['--project', root, 'account', 'sync', ...(provider ? ['--provider', provider] : []), ...(provider && account ? ['--account', account] : []), ...(fresh !== undefined ? ['--fresh', String(fresh)] : [])];
@@ -3150,7 +3198,7 @@ class Client {
     if (vscode.workspace.getConfiguration('entomatica').get('notifications', true) === false || !this.part('msg.limit')) return;
     if (!plan.next) {
       const a = await this.warn(`${name} stopped at a usage limit, and no other ${PROVIDERS[plan.provider]} sign-in can take it now.`, 'Carry on\u2026', 'Accounts', 'Open');
-      if (a === 'Carry on\u2026') { await this.pageDo('open', id); this.post({ type: 'openCarryOn', id }); }
+      if (a === 'Carry on\u2026') return this.pageDo('carryOn', { id });
       else if (a === 'Accounts') return this.pageDo('accounts');
       else if (a === 'Open') return this.pageDo('open', id);
       return;
@@ -3162,8 +3210,8 @@ class Client {
   dropPending(id, wait) { if (!wait || this.pendingMoves.get(id) === wait) this.pendingMoves.delete(id); if (wait) clearTimeout(wait.timer); }
   async moveOn(id, plan) {
     const task = this.task(id), name = task ? `#${id} ${short(task.title)}` : `Task #${id}`;
-    if (!task || task.attempt !== plan.attempt) return void this.warn(`${name} was not carried on: it changed since ${plan.chosen ? 'you chose' : 'it stopped at the limit'}.`);
-    if (!plan.chosen && ['running', 'starting'].includes(task.state) && task.flag !== 'limited') return void this.warn(`${name} was not carried on: its session is no longer stopped at a usage limit.`);
+    if (!task || task.attempt !== plan.attempt) return void this.warn(`${name} was not carried on: it changed since ${plan.sure ? 'you chose' : 'it stopped at the limit'}.`);
+    if (!plan.sure && ['running', 'starting'].includes(task.state) && task.flag !== 'limited') return void this.warn(`${name} was not carried on: its session is no longer stopped at a usage limit.`);
     if (['review', 'failed', 'queued'].includes(task.state)) return this.finishMove(id, plan);
     const goes = plan.next.called ? `carries on with ${plan.next.called}` : 'carries on', wait = { ...plan, timer: undefined };
     this.pendingMoves.set(id, wait);
@@ -3175,11 +3223,12 @@ class Client {
     if (stops) {
       const out = await this.runQuiet(['stop', String(id)]);
       if (!out.ok && (task.held || !(RE.stopCannot.test(out.error) || RE.stopNoOwner.test(out.error)))) { this.dropPending(id, wait); return void this.warn(`${name} was not carried on: its session could not be stopped. ${out.error}`); }
-      if (!out.ok) why = ` The board could not stop it: ${out.error}`;
+      // Its session is ending because of this, so what its flag says from here on no longer decides.
+      if (out.ok) wait.sure = true; else why = ` The board could not stop it: ${out.error}`;
     }
     if (stops && !why) { /* waiting */ }
     else if ((why && RE.stopNoOwner.test(why)) || task.state === 'interrupted') { await this.autoResolveTask(task, true); }
-    else if (live && own) { this.terminals.delete(id); this.closedHere(id); own.dispose(); this.setState(); if (why) this.info(`${name} ${goes} once its session has ended: its terminal in this window was closed instead.${why}`); }
+    else if (live && own) { wait.sure = true; this.terminals.delete(id); this.closedHere(id); own.dispose(); this.setState(); if (why) this.info(`${name} ${goes} once its session has ended: its terminal in this window was closed instead.${why}`); }
     else this.info(`${name} ${goes} once you close ${task.place === 'panel' ? 'its conversation in Claude\u2019s panel' : 'its session in the terminal it runs in'}. ${why ? why.trim() : 'It cannot be ended from this window.'}`);
     await this.changed(); this.movePending();
   }
@@ -3187,7 +3236,7 @@ class Client {
     for (const [id, wait] of [...this.pendingMoves]) {
       const t = this.task(id);
       if (!t || t.attempt !== wait.attempt || ['done', 'queued'].includes(t.state)) this.dropPending(id, wait);
-      else if (!wait.chosen && ['running', 'starting'].includes(t.state) && t.flag !== 'limited') { this.dropPending(id, wait); this.warn(`#${id} ${short(t.title)} was not carried on: its session went on working.`); }
+      else if (!wait.sure && ['running', 'starting'].includes(t.state) && t.flag !== 'limited') { this.dropPending(id, wait); this.warn(`#${id} ${short(t.title)} was not carried on: its session went on working.`); }
       else if (t.state === 'interrupted') { if (!this.closing.has(id)) this.reconcileInterruptedPanels(); }
       else if (['review', 'failed'].includes(t.state)) { this.dropPending(id, wait); this.finishMove(id, wait); }
     }
@@ -3196,6 +3245,7 @@ class Client {
     const before = this.task(id), name = before ? `#${id} ${short(before.title)}` : `Task #${id}`, args = ['continue', String(id), ...(plan.args || ['--next'])];
     const out = plan.prompt === undefined ? await this.runQuiet(args) : await this.withFile('carry-on', plan.prompt, (f) => this.runQuiet([...args, '--prompt-file', f]));
     if (!out.ok) { this.warn(`${name} was not carried on${plan.next.called ? ` on ${plan.next.called}` : ''}. ${out.error}`); return this.changed(); }
+    this.terminalStarts.delete(id);
     await this.changed();
     const shown = () => { const t = this.task(id); return !!t && t.state === 'queued' && !t.session && t.provider === plan.provider && (!plan.place || (t.place || 'terminal') === plan.place); };
     await this.until(shown, 5000);
@@ -3371,10 +3421,14 @@ class Client {
     return tabColumn(groups, TAB_PLACES.includes(place) ? place : 'otherTabs', automatic);
   }
   openTerminal(task, args, automatic = false) {
+    // A second click before the board has said that the first one started it: the same terminal, not another.
+    const last = this.terminalStarts.get(task.id), open = this.terminals.get(task.id);
+    if (open && last && last.terminal === open && last.attempt === task.attempt && Date.now() - last.at < MS.startSeen) return void open.show(automatic);
     const inEditor = vscode.workspace.getConfiguration('entomatica').get('terminal.location', 'editor') !== 'panel';
     const col = inEditor && vscode.TerminalLocation ? this.tabColumn(automatic) : undefined;
-    const terminal = this.openCliTerminal({ name: `#${task.id} ${short(task.title)}`, args, location: inEditor && vscode.TerminalLocation ? (col !== undefined ? { viewColumn: col } : vscode.TerminalLocation.Editor) : undefined });
+    const terminal = this.openCliTerminal({ name: `#${task.id} ${short(task.title)}`, args, showPreserve: automatic, location: inEditor && vscode.TerminalLocation ? (col !== undefined ? { viewColumn: col, ...(automatic ? { preserveFocus: true } : {}) } : vscode.TerminalLocation.Editor) : undefined });
     if (!terminal) return;
+    this.terminalStarts.set(task.id, { terminal, attempt: task.attempt, at: Date.now() });
     this.terminals.set(task.id, terminal); this.setState();
     for (const wait of [400, 1500]) {
       const timer = setTimeout(() => { this.openTimers.delete(timer); if (!this.gone) this.changed(); }, wait);
@@ -3546,7 +3600,7 @@ class Client {
         const calls = look ? [() => this.withFile('look', JSON.stringify(look), (f) => exec(cli, ['look', '--set-file', f]))]
           : [set.length ? () => exec(cli, ['look', 'set', ...set.flatMap(([id, v]) => [id, String(v)])]) : null, unset.length ? () => exec(cli, ['look', 'unset', ...unset]) : null].filter(Boolean);
         let refused = false;
-        for (const call of calls) { const out = await call(); if (!out.ok) { refused = true; this.err('the look was not saved. ' + out.error); } }
+        for (const call of calls) { const out = await call().catch((e) => ({ ok: false, error: reason(e) })); if (!out.ok) { refused = true; this.err('the look was not saved. ' + out.error); } }
         if (this.lookWork.length || (look && !refused)) continue;
         const kept = await exec(cli, ['look']), now = kept.ok ? parseJson(kept.stdout, undefined) : undefined;
         if (now && !this.lookWork.length && this.takeLook(now)) this.post({ type: 'look', look: this.look });
@@ -3614,7 +3668,8 @@ class Client {
     return this.prefs_;
   }
   syncPolicyPrefs() {
-    if (!this.root() || !this.has('policy')) return Promise.resolve();
+    const at = this.root();
+    if (!at || !this.on() || !this.has('policy')) return Promise.resolve();
     if (!this.policySynced) this.policySynced = new Map();
     const pending = [];
     for (const item of policyPrefArgs(vscode.workspace.getConfiguration('entomatica'))) {
@@ -3622,14 +3677,25 @@ class Client {
       if (prev !== item.value) { this.policySynced.set(item.pref, item.value); pending.push(item); }
     }
     if (!pending.length) return Promise.resolve();
-    this.prefs_ = this.prefs_.then(async () => { const root = this.root(), cli = cliPath(); if (root && cli) for (const item of pending) await exec(cli, ['--project', root, ...item.args]); }).catch(() => {});
+    const synced = this.policySynced;
+    this.prefs_ = this.prefs_.then(async () => {
+      for (const item of pending) {
+        const cli = cliPath(), kept = !!cli && this.root() === at && this.on() && (await exec(cli, ['--project', at, ...item.args])).ok;
+        // Not kept, as while the board is busy: it is sent again with the next change of settings or of what the board keeps.
+        if (!kept && synced.get(item.pref) === item.value) synced.delete(item.pref);
+      }
+    }).catch(() => {});
     return this.prefs_;
   }
   async pageDo(what, value, needAwake = true) {
     if (needAwake && !this.awake()) return;
     await vscode.commands.executeCommand(VIEW + '.focus');
-    const msg = { type: 'do', what, value };
-    if (this.sinks.size) this.post(msg); else this.asked = msg;
+    this.hand({ type: 'do', what, value });
+  }
+  // Says something to the page once: one that is still loading hears it when it says it is ready.
+  hand(message, sinks = [...this.sinks]) {
+    if (!sinks.length) this.asked = message;
+    for (const s of sinks) if (s.ready === false) s.held.push(message); else s.webview.postMessage(message);
   }
   focusBoard() { return this.pageDo('focus', undefined, false); }
   async exportTheme(name, text) {
@@ -3714,16 +3780,20 @@ class Client {
     const cfg = vscode.workspace.getConfiguration(WRAPPER_SEC), cur = relaySetting(vscode, WRAPPER_SEC, WRAPPER_KEY);
     if (isOurWrapper(cur) && isExec(cur)) { if (!lead) this.info('Claude\u2019s panel is already connected.'); return true; }
     const wrapper = wrapperIn(home), inner = path.join(home, 'claude-inner-wrapper'), other = cur && !isOurWrapper(cur) ? cur : '', keep = other ? (path.isAbsolute(other) && isExec(other) ? other : which(other)) : undefined;
+    // Left by an earlier Connect: entomatica-claude would still run what the setting no longer names.
+    const stale = !keep && !isOurWrapper(cur) ? firstLine(inner) : '';
     const detail = [
       'Every Claude panel conversation in this VS Code profile will start through entomatica-claude:', wrapper,
       'It is a copy of the one this board uses, brought up to date with it. It passes straight through unless a board task is waiting to open in the panel.',
       ...(keep ? ['', `The program this setting names now keeps running after it. Its path is saved in ${inner}:`, keep] : other ? ['', `The setting now names ${other}, which was not found as a program, so it would stop running.`] : []),
+      ...(stale ? ['', `${inner} still names a program from an earlier Connect, ${stale}. It is deleted, so that program no longer runs.`] : []),
       '', 'Entomatica: Disconnect Claude\u2019s Panel puts the setting back.',
     ].join('\n');
     if (!(await this.confirmModal((lead ? lead + ' ' : '') + 'Connect Claude\u2019s panel to Entomatica?', detail, 'Connect', 'info'))) return false;
     try {
       await keepWrapperAsync(cli, home, this.command);
       if (keep) { await fs.promises.mkdir(home, { recursive: true, mode: 0o700 }); await fs.promises.writeFile(inner, keep, { encoding: 'utf8', mode: 0o600 }); }
+      else if (stale) await fs.promises.rm(inner, { force: true });
       const earlier = this.context.globalState.get('claudePanelBefore');
       await this.context.globalState.update('claudePanelBefore', isOurWrapper(cur) && earlier ? earlier : { value: other, inner: keep || '' });
       await cfg.update(WRAPPER_KEY, wrapper, vscode.ConfigurationTarget.Global);
@@ -3811,25 +3881,38 @@ class Client {
   async startInPanel(task, automatic = false, opts = {}) {
     if (task.provider === 'antigravity') return this.startInAntigravity(task, automatic, opts);
     if (task.provider === 'codex' && this.has('codex')) return this.startRelayPanel('codex', task, automatic, opts);
+    // Grok's extension draws only the sessions it opened itself, and opens none by id: a new one would run unseen.
+    if (task.provider === 'grok' && this.has('grok') && !task.session) return this.offerPlace(task, `Task #${task.id} was not started: Grok\u2019s panel cannot show a conversation that the board starts. Open it in a terminal instead.`);
     if (task.provider === 'grok' && this.has('grok')) return this.startRelayPanel('grok', task, automatic, opts);
     if (task.provider !== 'claude') return this.offerPlace(task, `Task #${task.id} opens in ${providerName(task)}\u2019s panel, and only Claude\u2019s panel is connected so far.`);
     if (!vscode.extensions.getExtension(CLAUDE_EXT)) return this.offerPlace(task, `Task #${task.id} opens in Claude\u2019s panel, but the Claude Code extension is not installed in this VS Code profile.`);
-    if (!this.panelConnected() && !(await this.connectClaudePanel(`Task #${task.id} opens in Claude\u2019s panel, which is not connected to Entomatica yet.`))) return;
-    if (!(await this.allowBypass(task))) return;
-    if (task.session) { await this.closeClaudeTab(task); await this.prepareClaudePanelResume(task); }
-    if ((!task.ticket || opts.freshTicket) && !(await this.run(['start', String(task.id)]))) return;
-    const col = this.tabColumn(automatic);
-    let session = task.session;
-    if (session) { const now = await this.readObj(['show', String(task.id), '--json'], true); if (now?.task?.id === task.id) session = now.task.session; }
-    try { await vscode.commands.executeCommand(OPEN_PANEL, ...(col !== undefined ? [session || undefined, undefined, col] : session ? [session] : [])); }
-    catch (e) { if ((await this.err(`Claude\u2019s panel did not open (${reason(e)}). Task #${task.id} returns to Queued within two minutes.`, 'Retry')) === 'Retry') return this.startInPanel(task, automatic, { freshTicket: false }); }
+    const id = task.id, key = `claude:${id}`;
+    if (this.panelStarting.has(key)) return;
+    this.panelStarting.add(key);
+    let failed;
+    try {
+      if (!this.panelConnected() && !(await this.connectClaudePanel(`Task #${id} opens in Claude\u2019s panel, which is not connected to Entomatica yet.`))) return;
+      if (!(await this.allowBypass(task))) return;
+      if (task.session) { await this.closeClaudeTab(task); await this.prepareClaudePanelResume(task); }
+      if ((!task.ticket || opts.freshTicket) && !(await this.run(['start', String(id)]))) return;
+      const col = this.tabColumn(automatic);
+      let session = task.session;
+      if (session) { const now = await this.readObj(['show', String(id), '--json'], true); if (now?.task?.id === id) session = now.task.session; }
+      try { await vscode.commands.executeCommand(OPEN_PANEL, ...(col !== undefined ? [session || undefined, undefined, col] : session ? [session] : [])); }
+      catch (e) { failed = reason(e); }
+    } finally { this.panelStarting.delete(key); }
+    if (failed === undefined || (await this.err(`Claude\u2019s panel did not open (${failed}). Task #${id} returns to Queued within two minutes.`, 'Retry')) !== 'Retry') return;
+    // The start above holds for two minutes. Only a task that is back in Queued is started again.
+    await this.until(() => this.task(id)?.ticket);
+    return this.startInPanel(this.task(id) || task, automatic);
   }
   async showInClaude(task) {
     const groups = vscode.window.tabGroups, front = () => groups?.activeTabGroup?.activeTab, before = front();
     await this.prepareClaudePanelResume(task);
     try { await vscode.commands.executeCommand(OPEN_PANEL, task.session); } catch (e) { return void this.err(`Claude\u2019s panel did not open (${reason(e)}).`); }
     if (task.state !== 'running') return;
-    if (groups && (await this.until(() => front() !== before, 500))) { await new Promise((r) => setTimeout(r, 200)); if (!/(^|-)claudeVSCodePanel$/.test(viewTypeOf(front()))) return; }
+    // Its tab was in front already, or is still opening after half a second: these keys go to a Claude tab only.
+    if (groups) { if (await this.until(() => front() !== before, 500)) await new Promise((r) => setTimeout(r, 200)); if (!/(^|-)claudeVSCodePanel$/.test(viewTypeOf(front()))) return; }
     await this.tryCommands(['claude-vscode.focusLastMessage'], ...Array(task.attention === 'asked' ? 20 : 2).fill(['claude-vscode.nextPrompt']));
     const ed = vscode.window.activeTextEditor;
     if (!ed || ed.selection.isEmpty) await this.tryCommands(['claude-vscode.focus', 'keyboardOnly']);
@@ -3852,7 +3935,7 @@ class Client {
       child = kind === 'grok' ? grokPanel.spawnGrokOwner(cp, cli, root, id, process.pid)
         : cp.spawn(cli, ['--project', root, 'panel', String(id), ...(kind === 'codex' ? ['--window', String(process.pid)] : [])], { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (e) { return { error: reason(e) }; }
-    const owner = { id, kind, child, said: '', waiters: [], conversation: '', thread: '', session: '', told: '', running: false, settle: 0, missing: 0, closing: false, gone: false, quiet: false, title: '', folder: '', model: '', effort: '', orchestrator: undefined };
+    const owner = { id, kind, child, said: '', waiters: [], conversation: '', thread: '', session: '', told: '', running: false, settle: 0, missing: 0, closing: false, gone: false, quiet: false, title: '', folder: '', model: '', effort: '', orchestrator: undefined, sending: 0 };
     owner.first = this.ownerAnswer(owner, (m) => isObj(m.ready), MS.ready);
     pipeJsonLines(child.stdout, (m) => (kind === 'codex' ? this.relaySaid('codex', owner, m) : kind === 'grok' ? this.grokSaid(owner, m) : this.ownerSaid(owner, m)), (err) => {
       const msg = `#${owner.id}: owner stream error: ${reason(err)}`;
@@ -3965,15 +4048,22 @@ class Client {
         if (createdNew && conv) { await panel.stop(conv).catch(() => undefined); await panel.archive(conv).catch(() => undefined); }
         return end('failed', `The board could not record its conversation (${ans && typeof ans.error === 'string' ? ans.error : 'it gave no answer'}), so nothing was sent to it.`);
       }
-      owner.conversation = conv; this.setState();
-      try { await this.openAgyTab(conv, { folder: owner.folder, automatic }); } catch (e) { return end('failed', `Its tab did not open: ${reason(e)}`); }
+      // Until its first prompt is in, a rest or an ending the list still shows is not this turn's.
+      owner.conversation = conv; owner.sending += 1; this.setState();
+      const unsent = async (why) => {
+        owner.closing = true;
+        await panel.stop(conv).catch(() => undefined);
+        if (createdNew) { await panel.archive(conv).catch(() => undefined); this.agyTabs.get(conv)?.dispose(); }
+        return end('failed', why);
+      };
+      try { await this.openAgyTab(conv, { folder: owner.folder, automatic }); } catch (e) { return createdNew ? unsent(`Its tab did not open: ${reason(e)}`) : end('failed', `Its tab did not open: ${reason(e)}`); }
       const prompt = typeof r.prompt === 'string' ? r.prompt : '';
       if (prompt && !owner.closing && !owner.gone) {
-        owner.settle = Date.now() + MS.settle;
         try { await panel.send(conv, prompt, { model: owner.model || undefined, effort: owner.effort || undefined, orchestrator: owner.orchestrator }); }
-        catch (e) { await panel.stop(conv).catch(() => undefined); return end('failed', `Its first prompt was not sent: ${reason(e)}`); }
-        owner.running = true; this.tellState(owner, 'running');
+        catch (e) { return unsent(`Its first prompt was not sent: ${reason(e)}`); }
+        owner.settle = Date.now() + MS.settle; owner.running = true; this.tellState(owner, 'running');
       }
+      owner.sending -= 1;
       this.followSoon(MS.followBusy);
     });
   }
@@ -4003,7 +4093,7 @@ class Client {
           if (!c) { if (++o.missing >= 2) this.tellOwner(o, { end: 'gone', why: 'Antigravity\u2019s panel no longer lists its conversation' }); continue; }
           o.missing = 0;
           if (c.waiting || c.running) { o.running = true; this.tellState(o, c.waiting ? 'waiting' : 'running'); }
-          else if (Date.now() >= o.settle) {
+          else if (!o.sending && Date.now() >= o.settle) {
             if (o.running && (c.cancelled || c.failed)) this.tellOwner(o, c.cancelled ? { end: 'stopped', why: 'It was cancelled in Antigravity\u2019s panel' } : { end: 'failed', why: 'Antigravity\u2019s panel says its turn failed' });
             else { o.running = false; this.tellState(o, 'idle'); }
           }
@@ -4088,17 +4178,20 @@ class Client {
     if (!v) return false;
     const owner = this.owners.get(task.id);
     if (!owner || !owner.conversation || owner.closing || owner.gone) { this.warn(`${v.name} is not open in Antigravity\u2019s panel in this window. A line from its card goes only through the window that opened it: type it in its tab there.`); return false; }
-    try { owner.settle = Date.now() + MS.settle; await this.antigravity().send(owner.conversation, v.text, { model: owner.model || undefined, effort: owner.effort || undefined, orchestrator: owner.orchestrator }); }
+    owner.sending += 1;
+    try { await this.antigravity().send(owner.conversation, v.text, { model: owner.model || undefined, effort: owner.effort || undefined, orchestrator: owner.orchestrator }); owner.settle = Date.now() + MS.settle; }
     catch (e) { this.err(`nothing was sent to ${v.name}. ${reason(e)}`); return false; }
+    finally { owner.sending -= 1; }
     owner.running = true; this.tellState(owner, 'running'); this.followSoon(MS.followBusy);
     return true;
   }
   async openAgyTab(conv, { folder = '', automatic = false } = {}) {
-    if (this.agyTabs.has(conv)) { this.agyTabs.get(conv).reveal(); return this.agyTabs.get(conv); }
+    const show = () => { const open = this.agyTabs.get(conv); if (open) open.reveal(undefined, automatic); return open; };
+    if (show()) return this.agyTabs.get(conv);
     const made = await this.antigravity().tab(conv, { folder: folder || undefined, dark: this.darkTheme() });
-    if (this.agyTabs.has(conv)) { this.agyTabs.get(conv).reveal(); return this.agyTabs.get(conv); }
+    if (show()) return this.agyTabs.get(conv);
     const col = this.tabColumn(automatic);
-    const tab = vscode.window.createWebviewPanel(made.viewType, made.title, { viewColumn: col !== undefined ? col : vscode.ViewColumn.Active, preserveFocus: false }, made.options);
+    const tab = vscode.window.createWebviewPanel(made.viewType, made.title, { viewColumn: col !== undefined ? col : vscode.ViewColumn.Active, preserveFocus: automatic }, made.options);
     this.attachAgyTab(conv, tab); tab.webview.html = made.html;
     return tab;
   }
@@ -4182,6 +4275,7 @@ class Client {
     return this.cachedPanel('codex', `${this.command}|${s}|${this.codexAuto() ? 1 : 0}`, fresh, () => (!this.codexThrough(s) ? 'off' : this.codexAnnounced() ? 'connected' : 'restart'));
   }
   grokPanelState(fresh = false) {
+    if (!this.has('grok')) return '';
     const inst = Boolean(vscode.extensions.getExtension(grokPanel.GROK_EXTENSION));
     if (!inst) return 'missing';
     const s = grokPanel.grokSetting(vscode);
@@ -4331,10 +4425,10 @@ class Client {
     return true;
   }
   async toggleGrokPanel(connect) {
-    const ok = await grokPanel[connect ? 'connectGrokPanel' : 'disconnectGrokPanel']({ vscode, fs, home: homeDir(), cli: cliPath(), windows: WINDOWS, version: this.command, log: (t) => this.codexLog('[grok] ' + t) });
+    const was = this.grokPanelState(true), ok = await grokPanel[connect ? 'connectGrokPanel' : 'disconnectGrokPanel']({ vscode, fs, home: homeDir(), cli: cliPath(), windows: WINDOWS, version: this.command, log: (t) => this.codexLog('[grok] ' + t) });
     if (ok) {
       this.panelCache.delete('grok'); this.setState();
-      this.offerCodexRestart(`Entomatica: Grok\u2019s panel is ${connect ? 'connected. Grok in this window starts' : 'disconnected. Grok in this window stops running'} through entomatica-grok once it starts again: Restart extensions\u2026 does that.`);
+      if (!connect || was !== 'connected') this.offerCodexRestart(`Entomatica: Grok\u2019s panel is ${connect ? 'connected. Grok in this window starts' : 'disconnected. Grok in this window stops running'} through entomatica-grok once it starts again: Restart extensions\u2026 does that.`);
     }
     return ok;
   }
@@ -4375,8 +4469,10 @@ class Client {
         Promise.resolve(vscode.commands.executeCommand('grok.open')).then(() => (m.open.resume === true ? vscode.commands.executeCommand('grok.newSession') : undefined)).catch((e) => this.err(`Grok\u2019s panel did not open the conversation of #${owner.id} (${reason(e)}). Open the Grok panel manually to view it.`));
       }
     } else if (isObj(m.sent)) this.codexLog(`${spec.logPrefix}#${owner.id}: a line was sent${kind === 'codex' ? (typeof m.sent.turn === 'string' ? ', turn ' + m.sent.turn : '') : (typeof m.sent.id === 'string' ? ', id ' + m.sent.id : '')}`);
-    else if (typeof m.error === 'string') this.codexLog(`${spec.logPrefix}#${owner.id}: ${m.error}`);
-    else if (kind === 'codex' && isObj(m.goal)) this.post({ type: 'codexGoal', id: owner.id, goal: m.goal });
+    else if (typeof m.error === 'string') {
+      this.codexLog(`${spec.logPrefix}#${owner.id}: ${m.error}`);
+      if (m.about === 'goal_set') this.warn(`the goal of #${owner.id} ${short(owner.title || '')} was not changed. ${m.error}`);
+    } else if (kind === 'codex' && (m.goal === null || isObj(m.goal))) this.post({ type: 'codexGoal', id: owner.id, goal: m.goal });
     else if (isObj(m.ended)) {
       owner.closing = true; owner.ended = m.ended;
       const st = m.ended.state === 'failed' ? 'failed' : 'review', why = typeof m.ended.why === 'string' ? m.ended.why.trim() : '';
@@ -4389,7 +4485,7 @@ class Client {
     const uri = vscode.Uri.from({ scheme: 'openai-codex', authority: 'route', path: '/local/' + thread });
     const home = ((!automatic && vscode.window.tabGroups?.all) || []).find((g) => g.tabs.some(({ input }) => input?.uri?.scheme === uri.scheme && input.uri.path === uri.path));
     const col = home ? home.viewColumn : this.tabColumn(automatic);
-    return vscode.commands.executeCommand('vscode.openWith', uri, editor, { preview: false, ...(col !== undefined ? { viewColumn: col } : {}) });
+    return vscode.commands.executeCommand('vscode.openWith', uri, editor, { preview: false, ...(automatic ? { preserveFocus: true } : {}), ...(col !== undefined ? { viewColumn: col } : {}) });
   }
   async showInRelayPanel(kind, task) {
     const spec = PANEL_SPECS[kind], owner = this.owners.get(task.id);
@@ -4404,7 +4500,7 @@ class Client {
     if (!v) return false;
     const owner = this.owners.get(task.id);
     if (!owner || owner.kind !== kind || owner.closing || owner.gone) { this.warn(`${v.name} is not open in ${spec.label}\u2019s panel in this window. A line from its card goes only through the window that opened it: type it in ${spec.label}\u2019s panel there.`); return false; }
-    const answered = this.ownerAnswer(owner, (x) => isObj(x.sent) || typeof x.error === 'string', MS.codexSend);
+    const answered = this.ownerAnswer(owner, (x) => isObj(x.sent) || (typeof x.error === 'string' && !x.about), MS.codexSend);
     this.tellOwner(owner, { send: v.text });
     const ans = await answered;
     if (ans && ans.sent) { if (vscode.window.setStatusBarMessage) vscode.window.setStatusBarMessage(`Entomatica: sent to ${v.name} in ${spec.label}\u2019s panel`, 4000); return true; }
@@ -4455,14 +4551,15 @@ class Client {
     const whole = async (row) => {
       if (!row || !validProfileName(row.name)) return row;
       const got = parse(await this.runQuiet(['profiles', 'show', row.name, '--json'], 15000), `The profile "${row.name}"`, (d) => isObj(d?.profile), '{}');
-      return got ? { ...row, profile: got.profile } : row;
+      return got ? { ...row, profile: got.profile, ...(isObj(got.attestations) ? { attestations: got.attestations } : {}) } : row;
     };
     for (let i = 0; i < profiles.length; i += 6) full.push(...(await Promise.all(profiles.slice(i, i + 6).map(whole))));
     return { profiles: full, templates, scopes: { personal: true, board: Boolean(this.root()) }, errors };
   }
   async handleProfileMessage(m, w) {
-    if (!this.guard(VER.wave5, 'Capability profiles')) return;
     const action = m.type.replace(/^profile/, '').toLowerCase(), requestId = m.requestId, scope = m.scope === 'board' ? 'board' : 'personal';
+    // The page waits for an answer to each of these, so a refusal is one too.
+    if (!this.guard(VER.wave5, 'Capability profiles')) return void w.postMessage({ type: 'profileEditorResult', action, requestId, error: this.refusal(VER.wave5) });
     try {
       let saved;
       if (action === 'save') {
@@ -4541,7 +4638,7 @@ class Client {
     const { setup, error } = planSetup(m);
     if (error) return no(error);
     if (m.digest !== undefined && m.digest !== null && m.digest !== '' && (typeof m.digest !== 'string' || !RE.planDigest.test(m.digest))) return no('Invalid plan approval digest.');
-    if (!(await this.confirmModal(`Add the tasks of plan "${file}" to Queued?`, 'A copy of the plan as it is now is kept with them. Nothing is started.', 'Run plan'))) return false;
+    if (!(await this.confirmModal(`Add the tasks of plan "${file}" to Queued?`, 'A copy of the plan as it is now is kept with them. Nothing is started.', 'Run plan'))) return undefined;
     const app = await this.planCommand('approve', file, setup);
     if (!app.ok) return no(`Entomatica: plan "${file}" was not run, and nothing was queued. ${app.error}`);
     let made;
@@ -4557,21 +4654,28 @@ class Client {
     return true;
   }
   async handlePlanMessage(m, w) {
-    if (!this.guard(VER.wave5, 'Run a plan')) return;
+    const said = (preview, error) => void w.postMessage({ type: 'planPreviewResult', preview, error, file: m.file });
+    if (!this.guard(VER.wave5, 'Run a plan')) {
+      if (m.type === 'planPreview') said(null, this.refusal(VER.wave5));
+      if (m.type === 'planRun') w.postMessage({ type: 'planRunResult', ok: false, error: this.refusal(VER.wave5), file: m.file });
+      return;
+    }
     if (m.type === 'planPreview') {
-      const said = (preview, error) => void w.postMessage({ type: 'planPreviewResult', preview, error });
       const file = this.validPlanFile(m.file);
       if (!file) return said(null, 'Invalid plan file path.');
       const { setup, error } = planSetup(m);
       if (error) return said(null, error);
-      const res = await this.planCommand('preview', file, setup);
+      const res = await this.planCommand('preview', file, setup).catch((e) => ({ ok: false, error: reason(e) }));
       if (!res.ok) return said(null, res.error || 'Plan preview failed.');
       let preview;
       try { preview = JSON.parse(res.stdout || '{}'); } catch (e) { return said(null, reason(e)); }
       if (m.hash && preview.plan_hash !== m.hash) return said(null, 'The plan\u2019s file was changed while this window was open. Open it again from Run a plan\u2026');
       return said(preview, null);
     }
-    if (m.type === 'planRun') return void w.postMessage({ type: 'planRunResult', ok: await this.runPlan(m), file: m.file });
+    if (m.type === 'planRun') {
+      const ran = await this.runPlan(m).catch((e) => { this.err(reason(e)); return false; });
+      return void w.postMessage({ type: 'planRunResult', ok: ran === true, ...(ran === undefined ? { cancelled: true } : {}), file: m.file });
+    }
     const presets = normalizePlanPresets(this.context.globalState.get('planPresets', [])), rawName = typeof m.name === 'string' ? m.name.trim() : '', rawId = typeof m.id === 'string' ? m.id.trim() : '';
     if ((rawName && PRESET_BAD_KEYS.has(rawName)) || (rawId && PRESET_BAD_KEYS.has(rawId))) return void w.postMessage({ type: 'planPresets', presets });
     if (m.type === 'planPresetSave') {
@@ -4584,7 +4688,7 @@ class Client {
       presets.splice(0, presets.length, ...candidate);
     } else if (rawId || rawName) presets.splice(0, presets.length, ...presets.filter((p) => (rawId ? p.id !== rawId : p.name !== rawName)));
     await this.context.globalState.update('planPresets', presets);
-    w.postMessage({ type: 'planPresets', presets });
+    for (const to of new Set([w, ...[...this.sinks].map((s) => s.webview)])) to.postMessage({ type: 'planPresets', presets });
   }
   horizonOn() { return vscode.workspace.getConfiguration('entomatica').get(HORIZON_SETTING, false) === true; }
   horizonSel(s) {
@@ -4626,9 +4730,10 @@ class Client {
     if (verdict || !this.canGrade()) return void this.info(text);
     Promise.resolve(this.info(text, 'Pass', 'Miss')).then((a) => (a ? this.gradeTask(id, { verdict: a.toLowerCase() }) : undefined)).catch(() => {});
   }
+  // Only once the board has said that nobody chose: until its status is here, a pause someone set is not known.
   async horizonEnsureAuto() {
-    const root = this.root();
-    if (!root || !this.awake() || !this.horizonOn() || this.horizonAutoAttempted.has(root) || this.horizonStatus?.auto === true || this.horizonStatus?.auto_explicit === true) return;
+    const root = this.root(), now = this.horizonStatus;
+    if (!root || !this.on() || !this.horizonOn() || this.horizonAutoAttempted.has(root) || now?.auto !== false || now.auto_explicit !== false) return;
     this.horizonAutoAttempted.add(root);
     const { ok, data } = await this.cliJson(['horizon', 'toggle', '--on', '--json'], { timeout: 15000, quiet: true });
     if (ok) this.horizonSet(data);
@@ -4646,20 +4751,10 @@ class Client {
     const data = await this.postCli(w, 'longHorizonInsights', ['horizon', 'insights', ...(m.allProjects === true ? ['--all-projects'] : []), '--json'], (d, o) => (d ? { ok: true, data: d } : { ok: false, error: o.ok ? 'Invalid Long Horizon insights response.' : o.error || 'Could not load Long Horizon insights.' }), { timeout: 20000 });
     if (data?.status) this.horizonSet(data.status);
   }
-  async horizonBackfill(w) {
+  async horizonBackfill(m = {}, w) {
     if (!this.horizonOn() || !this.awake()) return;
     const r = await this.postCli(w, 'longHorizonBackfilled', ['horizon', 'backfill', '--json'], (d, o) => (d ? { ok: true, report: d } : { ok: false, error: o.ok ? 'Invalid backfill response.' : o.error || 'Backfill failed.' }), { timeout: 30000 });
-    if (r) await this.horizonInsights({ allProjects: false }, w);
-  }
-  async horizonAdvise(m = {}, w) {
-    const rid = this.horizonId(m), prompt = typeof m.prompt === 'string' && m.prompt.length <= LIM.prompt ? m.prompt : '', tid = positive(m.taskId);
-    if (!this.horizonOn() || !this.awake() || !rid || (!prompt.trim() && !tid)) return;
-    try {
-      const sel = this.horizonSel(m.selection);
-      const out = tid ? await this.runQuiet(['horizon', 'advise', '--task', String(tid), ...sel, '--json'], 15000) : await this.withFile('horizon-prompt', prompt, (f) => this.runQuiet(['horizon', 'advise', '--prompt-file', f, ...sel, '--json'], 15000));
-      if (!out.ok) throw new Error(out.error || 'horizon advise failed');
-      w.postMessage({ type: 'longHorizonAdvice', requestId: rid, ok: true, advice: JSON.parse(out.stdout || '{}') });
-    } catch (e) { w.postMessage({ type: 'longHorizonAdvice', requestId: rid, ok: false, error: reason(e) }); }
+    if (r) await this.horizonInsights({ allProjects: m.allProjects === true }, w);
   }
   async horizonRecord(id, raw, prompt) {
     if (!this.horizonOn() || !id || !isObj(raw) || !prompt) return;
@@ -4692,7 +4787,7 @@ class Client {
     const opts = this.speechOptions(), problem = speech.setupProblem(opts);
     if (problem) { this.paintDictation(); return this.setUpDictation(opts.provider === 'off' ? '' : problem, who.owner); }
     const tempRoot = this.speechFolder();
-    if (!tempRoot) return this.err('Dictate has no private folder for its audio in this editor.');
+    if (!tempRoot) { this.paintDictation(); return this.err('Dictate has no private folder for its audio in this editor.'); }
     const run = { ...who, state: 'starting', ended: '' };
     this.dictation = run; this.paintDictation();
     const setSt = (st) => { if (this.dictation === run && run.state !== 'cancelling') { run.state = st; this.paintDictation(); } };
@@ -4737,8 +4832,8 @@ class Client {
     const m = this.speechSetup.message(problem ? `Dictate cannot record yet: ${problem}.` : '');
     if (page) return void page.postMessage(m);
     await vscode.commands.executeCommand(VIEW + '.focus');
-    const [open] = this.sinks;
-    if (open) open.webview.postMessage(m); else this.asked = m;
+    const open = [...this.sinks].find((s) => s.kind === 'sidebar') || [...this.sinks][0];
+    this.hand(m, open ? [open] : []);
   }
   async hasEntomaticalSpeech() {
     try { return !!speech.entomaticalSpeech(speech.readJsonc(await fs.promises.readFile(speech.defaultSettingsFile(this.context.globalStorageUri?.fsPath), 'utf8'))).values.provider; }
@@ -4786,7 +4881,7 @@ class Client {
   }
   attach(webview, visible, kind = 'sidebar') {
     webview.options = { enableScripts: true, localResourceRoots: [this.media()] };
-    const sink = { webview, visible: typeof visible === 'function' ? visible : () => true, watch: [], detail: [], kind: kind === 'editor' ? 'editor' : 'sidebar', offer: false, dirty: false };
+    const sink = { webview, visible: typeof visible === 'function' ? visible : () => true, watch: [], detail: [], kind: kind === 'editor' ? 'editor' : 'sidebar', offer: false, dirty: false, ready: false, held: [] };
     this.sinks.add(sink);
     const l = webview.onDidReceiveMessage((m) => this.handle(m, webview).catch((e) => this.err(reason(e))));
     webview.html = this.html(webview, sink.kind);
@@ -4796,7 +4891,7 @@ class Client {
       if (sink.offer) this.post({ type: 'peerDraft', available: false, from: sink.kind });
       this.cardTerminals.detach(webview);
       if (this.dictation && this.dictation.owner === webview) this.cancelDictation();
-      l.dispose(); this.watch();
+      l.dispose(); this.watch(); if (sink.agent) this.askAgents();
     };
   }
   showIn(view) {
@@ -4893,7 +4988,11 @@ const INTEGRATIONS = {
   vaultUpload: {
     label: 'Vault upload', fn: 'vaultUpload',
     steps: [{ key: 'id', opts: { prompt: 'Task ID to upload to encrypted vault', validateInput: idValidator } }],
-    done: (_, res, a) => { if (!res.cancelled) vscode.window.showInformationMessage(`Uploaded task #${a.id} to encrypted vault.`); },
+    done: (_, res, a) => {
+      if (res.cancelled) return;
+      if (res.state === 'uploaded') vscode.window.showInformationMessage(`Uploaded task #${a.id} to encrypted vault.`);
+      else vscode.window.showWarningMessage(`Entomatica: task #${a.id} was not uploaded to the encrypted vault. ${typeof res.why === 'string' && res.why ? res.why : 'The command did not say why.'}`);
+    },
   },
 };
 
@@ -4910,12 +5009,13 @@ const SIMPLE_HANDLERS = {
 };
 const setSinkIds = (c, w, f, ids, run) => { const s = [...c.sinks].find((x) => x.webview === w); if (s) { s[f] = (Array.isArray(ids) ? ids : []).filter(positive).slice(0, LIM.watched); return c[run](); } };
 const askAgentMsg = (c, type, m) => (positive(m.id) && typeof m.agent === 'string' && Number.isSafeInteger(m.o) ? c.ask({ type, id: m.id, agent: m.agent, o: m.o, i: Number.isSafeInteger(m.i) && m.i >= 0 ? m.i : 0 }) : undefined);
-const forwardGoal = (c, m, op) => { const o = c.owners.get(Number(m.id)); if ((o?.kind === 'codex' || o?.kind === 'antigravity') && o.child?.stdin && !o.child.stdin.destroyed) try { o.child.stdin.write(JSON.stringify({ goal: op, ...(typeof m.objective === 'string' ? { objective: m.objective.slice(0, LIM.goalObj) } : {}) }) + '\n'); } catch { /* closed */ } };
+const forwardGoal = (c, m, op) => { const o = c.owners.get(Number(m.id)); if (!o) return void c.warn(`#${Number(m.id)} is not open in Codex\u2019s panel in this window, so its goal was not changed. Use the window that opened it.`); if ((o?.kind === 'codex' || o?.kind === 'antigravity') && o.child?.stdin && !o.child.stdin.destroyed) try { o.child.stdin.write(JSON.stringify({ goal: op, ...(typeof m.objective === 'string' ? { objective: m.objective.slice(0, LIM.goalObj) } : {}) }) + '\n'); } catch { /* closed */ } };
 const MESSAGE_HANDLERS = {
   async ready(_, w) {
     if (!this.state) await this.refresh();
     this.greet(w);
     if (this.asked) { w.postMessage(this.asked); this.asked = undefined; }
+    for (const s of this.sinks) if (s.webview === w) { s.ready = true; for (const held of s.held?.splice(0) || []) w.postMessage(held); }
     if (this.dictation) this.paintDictation(w);
     if (['board', 'empty'].includes(this.state?.mode)) this.speechSetup.offer(w);
     for (const ended of this.refineHeld.splice(0)) w.postMessage(ended);
@@ -4969,11 +5069,11 @@ const MESSAGE_HANDLERS = {
   settings() { return this.openSettings('all'); },
   pauseGoal(m) { return forwardGoal(this, m, 'pause'); },
   resumeGoal(m) { return forwardGoal(this, m, 'resume'); },
-  longHorizonResume() { return this.horizonOn() ? vscode.env.clipboard.writeText(HORIZON_RESUME_CMD) : undefined; },
+  longHorizonResume(m) { return this.horizonOn() ? vscode.env.clipboard.writeText(horizonResumeCmd(m.live === true)) : undefined; },
   async chatPost(m, w) {
-    if (!this.guard(VER.wave5, 'Agent chat')) return undefined;
     const text = typeof m.text === 'string' ? m.text.trim() : '';
     if (!text) return undefined;
+    if (!this.guard(VER.wave5, 'Agent chat')) return void w.postMessage({ type: 'chatFailed', text, targets: Array.isArray(m.targets) ? m.targets : [], priority: m.priority === true, error: this.refusal(VER.wave5) });
     if (text.length > LIM.prompt) return void w.postMessage({ type: 'chatFailed', text: text.slice(0, 200), targets: [], priority: m.priority === true, error: 'Message exceeds the 64 KiB maximum length.' });
     const targets = Array.isArray(m.targets) ? m.targets.filter((n) => Number.isInteger(n) && n > 0) : [];
     const args = ['chat', 'post', ...(targets.length ? ['--to', targets.join(',')] : []), ...(m.priority === true ? ['--priority'] : [])];
@@ -4997,7 +5097,7 @@ for (const [k, fn, mode] of [
   ['accountMove', 'moveSignIn', 'm'], ['deliverEvery', 'deliverEvery', 'turns'], ['deliverTarget', 'deliverTarget', 'target'], ['accountAdd', 'addSignIn', 'provider'], ['modelsSync', 'syncModels', 'provider'],
   ['modelsWanted', 'wantModels', 'provider'], ['promptSave', 'savePrompt', 'text'], ['copyText', 'copyText', 'text'], ['openSettings', 'openSettings', 'about'],
   ['longHorizon', 'horizonPreview', 'mw'], ['longHorizonQueue', 'horizonQueue', 'mw'], ['longHorizonLocal', 'horizonLocal', 'mw'],
-  ['grade', 'gradeTask', 'idm'], ['longHorizonToggle', 'horizonToggle', 'm'], ['longHorizonInsights', 'horizonInsights', 'mw'], ['longHorizonBackfill', 'horizonBackfill', 'w'], ['longHorizonAdvise', 'horizonAdvise', 'mw'],
+  ['grade', 'gradeTask', 'idm'], ['longHorizonToggle', 'horizonToggle', 'm'], ['longHorizonInsights', 'horizonInsights', 'mw'], ['longHorizonBackfill', 'horizonBackfill', 'mw'],
 ]) {
   MESSAGE_HANDLERS[k] = mode === 'idmw' ? function (m, w, id) { return id ? this[fn](id, m, w) : undefined; }
     : mode === 'idwm' ? function (m, w, id) { return id ? this[fn](id, w, m) : undefined; }
@@ -5030,8 +5130,9 @@ function activate(context) {
       if (!client.awake()) return undefined;
       const raw = await vscode.window.showInputBox({ prompt: 'Plan name for Plan First task' });
       const name = typeof raw === 'string' ? raw.trim() : '';
-      if (!name || /[\0\r\n]/.test(name)) return undefined;
-      const r = await client.runQuiet(['add', '--plan-first', '--', name], 15000);
+      const named = name && !/[\0\r\n]/.test(name) ? client.titleArgs(name) : undefined;
+      if (!named) return undefined;
+      const r = await client.runQuiet(['add', '--plan-first', ...named], 15000);
       if (r.ok) await client.changed();
       vscode.window[r.ok ? 'showInformationMessage' : 'showErrorMessage'](r.ok ? `Queued plan-first task: ${name}` : `Plan First failed: ${r.error}`);
     }],
@@ -5052,17 +5153,19 @@ function activate(context) {
       if (token !== '' && (typeof token !== 'string' || !RE.confirmToken.test(token) || token.startsWith('-'))) return vscode.window.showErrorMessage('Park scan returned an invalid confirmation token.');
       const count = Array.isArray(plan?.to_park) ? plan.to_park.length : 0;
       if (!(await client.confirmModal(`Park ${count} active ${count === 1 ? 'session' : 'sessions'} and look for leftover worktrees?`, '', 'Confirm'))) return undefined;
-      const parked = token ? await client.runQuiet(['park', '--confirm', token], 30000) : { ok: true };
+      const parked = token ? await client.runQuiet(['park', '--confirm', token, '--json'], 30000) : { ok: !count, stdout: '', error: 'The scan gave no confirmation token, so nothing was stopped.' };
       if (!parked.ok) return client.bell.push({ kind: 'error', title: 'Park and sweep failed', detail: String(parked.error || '') });
+      const report = parseJson(parked.stdout, undefined), done = Array.isArray(report?.parked_ids) ? report.parked_ids.length : count;
+      const missed = (Array.isArray(report?.errors) ? report.errors : []).filter(Array.isArray).map(([id, why]) => `#${id} could not be stopped: ${why}.`);
       const swept = await client.runQuiet(['sweep', '--json'], 30000);
       const sweptData = swept.ok ? parseJson(swept.stdout) : undefined;
       const left = Array.isArray(sweptData?.orphan_worktrees) ? sweptData.orphan_worktrees.length : undefined;
       const folders = left === undefined ? 'The leftover worktrees could not be read.' : left ? `${left} leftover ${left === 1 ? 'worktree' : 'worktrees'}: run  entomatica sweep  to see and remove.` : 'No leftover worktrees.';
       await client.changed();
-      return client.bell.push({ kind: 'info', title: 'Sessions parked', detail: `${count} ${count === 1 ? 'session' : 'sessions'} parked. ${folders}` });
+      return client.bell.push({ kind: missed.length ? 'error' : 'info', title: missed.length ? 'Not every session was parked' : 'Sessions parked', detail: [`${done} ${done === 1 ? 'session' : 'sessions'} parked.`, ...missed, folders].join(' ') });
     }],
     ['setupLocalSpeech', () => speechWizard.runLocalSpeechWizard({ vscode, config: { update: (k, v) => client.saveSpeech({ [k]: v }), updateMany: (vals) => client.saveSpeech(vals) } })],
-    ['parakeetFiles', async () => { const read = client.speechReader(), options = speech.speechSettings((k, fb) => (k === 'provider' ? 'parakeet' : read(k, fb))); try { return await speechWizard.runParakeetFileCommand({ vscode, options }); } catch (e) { return client.err(reason(e)); } }],
+    ['parakeetFiles', async () => { const read = client.speechReader(), options = speech.speechSettings((k, fb) => (k === 'provider' ? 'parakeet' : read(k, fb))); const run = speechWizard.runParakeetFileCommand({ vscode, options, signal: client.ending.signal }); client.fileRuns.add(run); try { return await run; } catch (e) { return client.err(reason(e)); } finally { client.fileRuns.delete(run); } }],
   ];
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(VIEW, { resolveWebviewView: (v) => client.showIn(v) }, { webviewOptions: { retainContextWhenHidden: true } }),
@@ -5104,6 +5207,8 @@ function deactivate() {
   });
   const dict = c.cancelDictation();
   c.dispose();
+  // A transcription of files is ended by that; its temporary folder is given a moment to go.
+  if (c.fileRuns.size) waits.push(Promise.race([Promise.allSettled([...c.fileRuns]), new Promise((done) => setTimeout(done, 1500))]));
   if (!waits.length) return dict;
   return Promise.allSettled([dict, ...waits]).then(() => undefined);
 }

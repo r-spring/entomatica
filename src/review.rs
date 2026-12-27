@@ -65,6 +65,8 @@ impl ReviewState {
             Some(t) => serde_json::from_str(t).context("The task's review record is not valid JSON"),
         }
     }
+    /// Whether a task's review record says that somebody marked it reviewed.
+    pub fn is_marked(fact: &str) -> bool { Self::from_fact(Some(fact)).is_ok_and(|s| s.marked_at.is_some()) }
     pub fn to_fact(&self) -> Result<String> { Ok(serde_json::to_string(self)?) }
 
     pub fn mark(&mut self, rev: &str, base: Option<&str>, now: u64) -> Result<()> {

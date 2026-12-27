@@ -1240,7 +1240,7 @@ fn cmd_report(db: &mut Board, args: &[OsString]) -> Result<()> {
             r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, bool>(5)?, r.get::<_, String>(6)?,
         )))? {
             let (id, state, attempt, checks, source, discarded, rev) = row?;
-            if rev.contains("\"reviewed_at\"") || rev.contains("\"head\"") { reviewed_ids.push(id); }
+            if review::ReviewState::is_marked(&rev) { reviewed_ids.push(id); }
             rows.push(activity::ReportTask { id, source, state, checks, discarded, follow_ups: attempt.saturating_sub(1) });
         }
     }
@@ -1482,7 +1482,7 @@ fn cmd_delete(db: &mut Board, args: &[OsString]) -> Result<()> {
         [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     ).ok().map(|(state, checks)| {
         let source = db.fact(id, "source").ok().flatten().unwrap_or_else(|| "unknown".to_owned());
-        let reviewed = db.fact(id, review::FACT).ok().flatten().is_some_and(|s| s.contains("\"head\""));
+        let reviewed = db.fact(id, review::FACT).ok().flatten().is_some_and(|s| review::ReviewState::is_marked(&s));
         let discarded = db.conn().query_row("SELECT EXISTS(SELECT 1 FROM events WHERE task=?1 AND kind='discard')", [id], |r| r.get::<_, bool>(0)).unwrap_or(false);
         let outcome = if discarded { "discarded" } else if checks == "passed" || (state == "done" && reviewed) { "passed" } else if checks == "failed" { "failed" } else { "unverified" };
         activity::OutcomeTombstone { id, source, outcome: outcome.to_owned(), checks, reviewed, at: now_i64() }
@@ -1565,6 +1565,8 @@ fn cmd_vault(db: &Board, args: &[OsString]) -> Result<()> {
         "upload" | "verify" => {
             let (o, id) = Opts::parse_id(rest, &[], &["json"], &format!("vault {sub} ID"))?;
             let dest = vault::load_config(db)?.context("No vault configured")?;
+            // With --json, stdout is the record alone: what the helper prints stays out of it.
+            let mode = if o.has("json") { vault::RunMode::Captured } else { vault::RunMode::Visible };
             let rec = if sub == "upload" {
                 let branch = session::read_git(&db.project, &["symbolic-ref", "--short", "HEAD"]).map(|s| s.trim().to_owned()).unwrap_or_default();
                 let head = session::read_git(&db.project, &["rev-parse", "HEAD"]).map(|s| s.trim().to_owned()).context("Reading git HEAD for vault upload")?;
@@ -1581,11 +1583,13 @@ fn cmd_vault(db: &Board, args: &[OsString]) -> Result<()> {
                     }
                 }
                 let mut rec = prior.unwrap_or_else(|| vault::VaultRecord::pending(&dest, &branch, &head, &context_store::utc_now_iso()));
-                vault::execute_upload_with(db, &dest, &mut rec, vault::RunMode::Visible, &context_store::utc_now_iso(), |f| db.set_fact(id, "vault", &serde_json::to_string(f)?))?;
+                let run = vault::execute_upload_with(db, &dest, &mut rec, mode, &context_store::utc_now_iso(), |f| db.set_fact(id, "vault", &serde_json::to_string(f)?));
+                if run.is_err() { db.set_fact(id, "vault", &serde_json::to_string(&rec)?)?; }
+                run?;
                 rec
             } else {
                 let mut rec: vault::VaultRecord = db.fact(id, "vault")?.context("No vault upload recorded for this task").and_then(|s| serde_json::from_str(&s).context("Invalid vault record"))?;
-                vault::execute_verify(db, &dest, &mut rec, vault::RunMode::Visible, &context_store::utc_now_iso())?;
+                vault::execute_verify(db, &dest, &mut rec, mode, &context_store::utc_now_iso())?;
                 rec
             };
             db.set_fact(id, "vault", &serde_json::to_string(&rec)?)?;
@@ -1644,9 +1648,8 @@ fn cmd_review(db: &mut Board, args: &[OsString]) -> Result<()> {
     let mut state = ReviewState::from_fact(db.fact(id, review::FACT)?.as_deref())?;
     let diff = |state: &ReviewState| -> Result<review::ReviewDiffSummary> {
         ensure!(task.isolated, "Task #{id} works in the project folder; it has no branch diff to review");
-        let onto = session::read_git(&proj, &["symbolic-ref", "--short", "HEAD"])?;
         let f = session::folder(&proj, id);
-        review::review_since_last(&proj, f.try_exists()?.then_some(f).as_deref(), onto.trim(), &format!("entomatica/{id}"), state)
+        review::review_since_last(&proj, f.try_exists()?.then_some(f).as_deref(), "HEAD", &format!("entomatica/{id}"), state)
     };
     let save = |db: &Board, s: &ReviewState| db.set_fact(id, review::FACT, &s.to_fact()?);
     match verb.as_str() {
@@ -1712,7 +1715,7 @@ fn cmd_park_sweep(db: &mut Board, is_park: bool, args: &[OsString]) -> Result<()
         match o.get("confirm") {
             Some(tok) => {
                 home::require(db)?;
-                let out = setup::execute_park_plan(&plan, &setup::ConfirmAction::yes(tok), |e| if e.place == "held" { attach::stop(db, e.id) } else { db.ask_stop(e.id).map(|_| ()) })?;
+                let out = setup::execute_park_plan(&plan, &setup::ConfirmAction::yes(tok), |e| if db.task(e.id)?.held { attach::stop(db, e.id) } else { db.ask_stop(e.id).map(|_| ()) })?;
                 emit(as_json, &out, || out.summary_text())
             }
             None => emit(as_json, &plan, || plan.summary_text()),
@@ -2140,6 +2143,7 @@ fn command() -> Result<u8> {
                         "settled" => "its session has stopped and moved to Review",
                         "antigravity" => "the editor window that has its conversation was asked to cancel it",
                         "codex" => "the process that runs its conversation in Codex's panel interrupts its turn, and the task moves to Review",
+                        "grok" => "the process that runs its conversation in Grok's panel cancels its turn, and the task moves to Review",
                         "claude" => "the process that runs its conversation in Claude Code's panel ends it within a few seconds, and the panel shows the conversation as ended",
                         _ => "the command that runs it in its terminal ends its program within a few seconds",
                     });

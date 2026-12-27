@@ -99,7 +99,7 @@ Claude Code's extension can start its panel conversations through a program you 
 
 A panel start needs a one-time key that the command keeps in your own folder, outside the project. A board file that arrives with a repository cannot make a panel conversation run anything.
 
-In the VS Code client, Codex's panel (since 0.15.0, through `entomatica-codex`), Antigravity's panel (since 0.13.0, through the editor window) and Grok's panel (since 0.22.0, gated behind the command version) are also wired up; see below for how each behaves. None has been run against the real provider panels yet. Codex's extension keeps one setting for its program (`chatgpt.cliExecutable`), shared by every VS Code profile. The original Entomatical app and this one can share it since the command after 0.28.0: whichever wrote the setting last, both relays run.
+In the VS Code client, Codex's panel (since 0.15.0, through `entomatica-codex`), Antigravity's panel (since 0.13.0, through the editor window) and Grok's panel (since 0.22.0, gated behind the command version) are also wired up; see below for how each behaves. None has been run against the real provider panels yet. The Grok extension shows only the conversations it opened itself, so a Grok task that has no conversation yet is not started in its panel: open it in a terminal instead. Codex's extension keeps one setting for its program (`chatgpt.cliExecutable`), shared by every VS Code profile. The original Entomatical app and this one can share it since the command after 0.28.0: whichever wrote the setting last, both relays run.
 
 ### What the board hears from a session
 

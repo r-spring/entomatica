@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -464,6 +464,27 @@ fn write_json<T: Serialize>(path: &Path, value: &T, private: bool) -> Result<()>
     Ok(())
 }
 
+/// Held from reading a file that several commands change until it is written back, so none of them
+/// drops what another one added.
+fn lock_beside(path: &Path, private: bool) -> Result<File> {
+    let parent = path.parent().context("profile path has no parent directory")?;
+    if parent.exists() { ensure_not_symlink(parent)?; }
+    if private { ensure_private_dir(parent)?; } else { fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?; }
+    ensure_not_symlink(parent)?;
+    let lock = path.with_extension("lock");
+    ensure_not_symlink(&lock)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    }
+    let file = opts.open(&lock).with_context(|| format!("opening {}", lock.display()))?;
+    file.lock().with_context(|| format!("locking {}", lock.display()))?;
+    Ok(file)
+}
+
 fn read_opt_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -529,6 +550,7 @@ pub fn save_profile(home: &Path, project: Option<&Path>, scope: ProfileScope, pr
         ProfileScope::Personal => write_json(&personal_profile_path(home, &cleaned.name)?, &cleaned, true)?,
         ProfileScope::Board => {
             let proj = project.context("Saving a board override requires --project.")?;
+            let _lock = lock_beside(&board_profiles_path(proj), false)?;
             let mut board = load_board_profiles_inner(proj, false)?;
             board.overrides.insert(cleaned.name.clone(), cleaned.clone());
             write_json(&board_profiles_path(proj), &board, false)?;
@@ -554,6 +576,7 @@ pub fn delete_profile(home: &Path, project: Option<&Path>, scope: ProfileScope, 
         }
         ProfileScope::Board => {
             let proj = project.context("Deleting a board override requires --project.")?;
+            let _lock = lock_beside(&board_profiles_path(proj), false)?;
             let mut board = load_board_profiles_inner(proj, false)?;
             ensure!(board.overrides.remove(name).is_some(), "No board override capability profile named {name:?}.");
             write_json(&board_profiles_path(proj), &board, false)?;
@@ -621,6 +644,8 @@ fn build_attestations(home: &Path, profile: &CapabilityProfile, providers: &[&st
     }
     let (digest, now, trimmed_note) = (digest_validated(profile, hash_fn)?, utc_now_iso(), note.trim().to_owned());
     let (ver, platform) = (cli_version.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned), Some(std::env::consts::OS.to_owned()));
+    let path = attestation_file_path(home, &profile.name)?;
+    let _lock = lock_beside(&path, true)?;
     let mut store = load_attestation_file(home, &profile.name)?;
     let mut recorded = Vec::with_capacity(providers.len());
     for &p in providers {
@@ -628,7 +653,7 @@ fn build_attestations(home: &Path, profile: &CapabilityProfile, providers: &[&st
         store.providers.insert(p.to_owned(), att.clone());
         recorded.push(att);
     }
-    write_json(&attestation_file_path(home, &profile.name)?, &store, true)?;
+    write_json(&path, &store, true)?;
     Ok(recorded)
 }
 
@@ -669,6 +694,7 @@ pub fn apply_to_task(home: &Path, project: &Path, task_id: u32, profile_name: &s
     ensure!(task_id > 0, "Task id must be a positive integer.");
     if let Some(from) = caller { ensure!(from != task_id, "Refusing profile apply: session #{from} cannot change its own capability profile."); }
     validate_name(profile_name)?;
+    let _lock = lock_beside(&board_profiles_path(project), false)?;
     let mut board = load_board_profiles_inner(project, false)?;
     let resolved = resolve_from_board(home, Some(&board), profile_name)?.with_context(|| format!("No capability profile or template named {profile_name:?}."))?;
     let check_parent = |board: &BoardProfilesFile, id: u32, role: &str| -> Result<()> {

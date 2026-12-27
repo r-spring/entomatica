@@ -9,7 +9,7 @@ const cp = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { isFile, isUncPath, reason } = require('./host-util');
+const { isFile, isUncPath } = require('./host-util');
 const { speechEnv, trackChild, parakeetProblem, parakeetBaseArgs } = require('./speech.js');
 
 const LOCAL_ENGINES = {
@@ -22,8 +22,6 @@ const GGML_MAGIC = 0x67676d6c;
 const PARAKEET_HEADER = [[4, 8192], [12, 1024], [16, 8], [20, 24], [24, 128], [32, 512], [36, 8]];
 const DEFAULT_DISCOVER_MAX_ENTRIES = 5000, DEFAULT_DISCOVER_MAX_DEPTH = 4, DEFAULT_FILE_TIMEOUT_MS = 5 * 60 * 1000;
 
-let lastDetails = 'No Parakeet file transcription has run in this window yet.';
-const lastParakeetDetails = () => lastDetails;
 const isLocalEngine = (e) => e === 'local' || e === 'parakeet';
 const expectedBinaryName = (engine, platform = process.platform) => `${engine === 'parakeet' ? 'parakeet-cli' : 'whisper-cli'}${platform === 'win32' ? '.exe' : ''}`;
 const modelLabel = (p) => path.basename(p).replace(/^ggml-/i, '').replace(/\.bin$/i, '');
@@ -250,40 +248,34 @@ const requireParakeet = (options, platform) => {
 async function transcribeParakeetFiles(options, audioFiles, opts = {}) {
   requireParakeet(options, opts.platform || process.platform);
   const args = buildParakeetFileArgs(options, audioFiles, opts.outputPrefix), started = Date.now();
-  lastDetails = 'Parakeet is transcribing\u2026';
-  try {
-    const res = await runCommandDirect(options.executable, args, {
-      env: speechEnv(options.executable, opts.sourceEnv, opts.platform), signal: opts.signal, timeoutMs: opts.timeoutMs, execFile: opts.execFile,
-    });
-    const durationMs = Date.now() - started, errTxt = res.stderr.trim();
-    lastDetails = `Parakeet completed in ${durationMs} ms.\nstderr: ${errTxt ? errTxt.slice(0, 1000) + (errTxt.length > 1000 ? '\u2026' : '') : '(empty)'}\nTranscript length: ${res.stdout.length} characters.`;
-    if (/^error:/mi.test(res.stderr)) throw new Error('Parakeet reported an error while transcribing. Check Parakeet details.');
-    return { ...res, durationMs, files: audioFiles.slice(), outputPrefix: opts.outputPrefix };
-  } catch (err) {
-    const durationMs = Date.now() - started;
-    lastDetails = opts.signal?.aborted ? `Parakeet was cancelled after ${durationMs} ms.` : `Parakeet failed after ${durationMs} ms.\n\n${reason(err)}`;
-    throw err;
-  }
+  const res = await runCommandDirect(options.executable, args, {
+    env: speechEnv(options.executable, opts.sourceEnv, opts.platform), signal: opts.signal, timeoutMs: opts.timeoutMs, execFile: opts.execFile,
+  });
+  const said = /^error:\s*(.*)$/mi.exec(res.stderr);
+  if (said) throw new Error(`Parakeet could not transcribe${said[1].trim() ? `: ${said[1].trim().slice(0, 200)}` : ''}.`);
+  return { ...res, durationMs: Date.now() - started, files: audioFiles.slice(), outputPrefix: opts.outputPrefix };
 }
 
-async function runParakeetFileCommand({ vscode, options, transcribe = transcribeParakeetFiles, platform = process.platform }) {
+async function runParakeetFileCommand({ vscode, options, transcribe = transcribeParakeetFiles, platform = process.platform, signal: ending }) {
   requireParakeet(options, platform);
   const picked = await vscode.window.showOpenDialog({ title: 'Transcribe local audio files with Parakeet', canSelectMany: true, canSelectFiles: true, canSelectFolders: false, filters: { Audio: AUDIO_EXTENSIONS } });
   if (!picked?.length) return { transcribed: 0, cancelled: true };
   const mode = await vscode.window.showQuickPick(['Open transcripts in the editor', 'Save text files to a folder'], { title: 'Parakeet output' });
   if (!mode) return { transcribed: 0, cancelled: true };
 
+  // Cancel on the notification stops it, and so does the window closing (`signal`).
   const runWithProgress = (title, fn) => {
+    const ctrl = new AbortController(), stop = () => ctrl.abort();
+    if (ending?.aborted) stop(); else ending?.addEventListener('abort', stop, { once: true });
     if (typeof vscode.window?.withProgress === 'function') {
       const location = vscode.ProgressLocation?.Notification ?? 15;
       return vscode.window.withProgress({ location, title, cancellable: true }, (progress, token) => {
-        const ctrl = new AbortController();
-        const sub = token?.onCancellationRequested?.(() => ctrl.abort());
-        if (token?.isCancellationRequested) ctrl.abort();
-        return Promise.resolve(fn(progress, ctrl.signal)).finally(() => sub?.dispose?.());
+        const sub = token?.onCancellationRequested?.(stop);
+        if (token?.isCancellationRequested) stop();
+        return Promise.resolve(fn(progress, ctrl.signal)).finally(() => { sub?.dispose?.(); ending?.removeEventListener('abort', stop); });
       });
     }
-    return fn({ report() {} }, new AbortController().signal);
+    return fn({ report() {} }, ctrl.signal);
   };
 
   const filePaths = picked.map((u) => u.fsPath);
@@ -331,5 +323,5 @@ async function runParakeetFileCommand({ vscode, options, transcribe = transcribe
 module.exports = {
   LOCAL_ENGINES, AUDIO_EXTENSIONS, GGML_MAGIC, hasWhisperHeader, hasParakeetHeader, verifyModelFile,
   discoverLocalSpeech, discoverLocalSpeechAsync, verifyLocalSpeechSetup, runLocalSpeechWizard, validateParakeetOptions,
-  buildParakeetFileArgs, transcribeParakeetFiles, runParakeetFileCommand, lastParakeetDetails,
+  buildParakeetFileArgs, transcribeParakeetFiles, runParakeetFileCommand,
 };

@@ -220,6 +220,7 @@ test('send carries the planner settings, and an Orchestrator with settings gets 
   await panel.begin({ folder: WORKTREE, repository: REPO, model: 'gemini-pro-orchestrator' });
   assert.ok(!f.posts.some((p) => p.op === 'UpdateConversationAnnotations' || p.op === 'SendUserCascadeMessage'));
   await assert.rejects(panel.send('c1', 'x', { model: 'gemini-pro-orchestrator', orchestrator: { executor: 'nope' } }), /Unknown Orchestrator executor nope\./);
+  await assert.rejects(panel.send('c1', 'x', { model: 'gemini-4-neon', orchestrator }), /apply only to Antigravity Orchestrator models/);
 });
 
 test('a message still waiting for the model list when its conversation is stopped is never sent', async () => {

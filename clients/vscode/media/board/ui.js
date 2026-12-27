@@ -112,7 +112,7 @@ function chipEl(textOrProps, kind, title) {
   const props = typeof textOrProps === "string" ? { textContent: textOrProps } : { ...textOrProps };
   const chip = el("span", { ...props, className: kind ? `chip ${kind}` : "chip" });
   chip.title = title || props.title || chip.textContent;
-  if (chip.textContent === "Bypass") { chip.classList.add("bypass"); chip.prepend(icon("shield")); }
+  if (chip.classList.contains("bypass")) chip.prepend(icon("shield"));
   return chip;
 }
 const keepChip = (chip) => { if (chip) chip.dataset.keep = "1"; return chip; };
@@ -586,7 +586,10 @@ function createAgentFields(opts = {}) {
     if (curP) agentField.dataset.provider = curP; else delete agentField.dataset.provider;
     if (inc.account && accountRoom && accountNote && typeof paintSignInHints === "function") paintSignInHints(curP, curA, accountRoom, accountNote, codexClearedNote);
   };
-  const sync = () => { menu?.sync(); allowed?.sync(); fillPlaces(); syncPlaceVis(); fillAccounts(true); };
+  // A task with no agent has no model, effort or permission to set.
+  let agentOnly = [];
+  const showAgentOnly = () => { for (const f of agentOnly) f.hidden = !providerOf(); };
+  const sync = () => { menu?.sync(); allowed?.sync(); fillPlaces(); syncPlaceVis(); fillAccounts(true); showAgentOnly(); };
   const agentPicked = (own = {}) => {
     const p = providerOf(), chosenAccount = own.account != null ? own.account : accountOf();
     menu?.agentPicked(own);
@@ -596,7 +599,7 @@ function createAgentFields(opts = {}) {
     fillPlaces();
     if (place && own.place && [...place.options].some((o) => o.value === own.place)) place.value = own.place;
     if (hideInCodex && p === "codex" && accountOf() && place?.value === "panel") place.value = "terminal";
-    syncPlaceVis(); fillAccounts(false); allowed?.agentPicked();
+    syncPlaceVis(); fillAccounts(false); allowed?.agentPicked(); showAgentOnly();
   };
   if (init.place && place) { fillPlaces(); if ([...place.options].some((o) => o.value === init.place)) place.value = init.place; }
   sync();
@@ -626,6 +629,7 @@ function createAgentFields(opts = {}) {
   const effortField = effort ? field("Effort", effort) : null;
   const permissionField = permission ? field("Permissions", permission, allowed?.note) : null;
   const placeField = place ? field("Opens in", place) : null;
+  agentOnly = [modelField, effortField, permissionField].filter(Boolean); showAgentOnly();
   const fields = [agentField, modelField, effortField, permissionField, placeField].filter(Boolean);
   return {
     provider, providerOf, accountOf, setChoice, agentField, modelField, effortField, permissionField, placeField,
@@ -635,8 +639,8 @@ function createAgentFields(opts = {}) {
     values: () => {
       const p = providerOf(), a = accountOf();
       return {
-        provider: p, model: model ? model.value.trim() : "", effort: effort && !effort.disabled ? effort.value : "",
-        permission: permission ? permission.value : "", place: place ? place.value : "",
+        provider: p, model: p && model ? model.value.trim() : "", effort: p && effort && !effort.disabled ? effort.value : "",
+        permission: p && permission ? permission.value : "", place: place ? place.value : "",
         account: inc.account && p && !(hideInCodex && inCodexPanel()) ? a : "",
       };
     },

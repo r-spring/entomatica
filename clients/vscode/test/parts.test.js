@@ -15,6 +15,11 @@ const read = (...name) => fs.readFileSync(path.join(...name), 'utf8');
 const sources = [...manifest.scripts.filter((name) => name !== 'board/settings.js').map((name) => read(media, name)), read(__dirname, '..', 'extension.js')].join('\n');
 const known = new Map(list.parts.map((part) => [part.id, part]));
 
+test('npm test runs every test file there is', () => {
+  const named = require('../package.json').scripts.test.split(' ');
+  assert.deepEqual(fs.readdirSync(__dirname).filter((name) => name.endsWith('.test.js') && !named.includes('test/' + name)), []);
+});
+
 test('every part of the board is in a group once, and does something', () => {
   const groups = new Set(list.groups.map(([id]) => id));
   assert.equal(known.size, list.parts.length, 'an id is there twice');

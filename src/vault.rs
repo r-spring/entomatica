@@ -390,9 +390,13 @@ pub fn execute_upload_with<F: FnMut(&mut VaultRecord) -> Result<()>>(
     record.uncertain = true;
     record.attempts = record.attempts.saturating_add(1);
     record.why = Some("upload started and has not reported a result yet".to_owned());
-    before_spawn(record)?;
-
-    let run = run_command_trusted(board, dest, VaultRunKind::Upload, mode)?;
+    let run = match before_spawn(record).and_then(|()| run_command_trusted(board, dest, VaultRunKind::Upload, mode)) {
+        Ok(run) => run,
+        Err(e) => {
+            (record.state, record.uncertain, record.why) = (VaultState::Pending, false, Some(format!("{e:#}")));
+            return Err(e);
+        }
+    };
     let (outcome, uncertain, why) = classify_run(&run, dest);
     record.last = Some(VaultAttempt { at: now_utc.to_owned(), outcome, exit_code: run.exit_code, duration_ms: run.duration_ms });
     record.uncertain = uncertain;

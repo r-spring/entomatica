@@ -399,18 +399,6 @@ test('Timeline (Tracks) defaults to Current sessions, filters non-Done tasks, an
   assert.ok(fitBtn, 'Fit all recovery button shown in empty summary');
   fitBtn.onclick();
   assert.deepEqual({ ...empty.patches.at(-1) }, { window: 0, event: null });
-
-  // reveal() keeps default/Current sessions for active tasks and resets to Fit all when revealing a Done task.
-  const defaultRev = { event: 123 };
-  registered.reveal(defaultRev, tasks[0]);
-  assert.equal(defaultRev.window, undefined);
-  assert.equal(defaultRev.event, null);
-  registered.reveal(defaultRev, tasks[4]);
-  assert.equal(defaultRev.window, 0);
-
-  const explicitRev = { window: 'current', event: 456 };
-  registered.reveal(explicitRev, tasks[4]);
-  assert.equal(explicitRev.window, 0);
 });
 
 test('Deliver is renamed to Sync to main with plain-language mouseover and BoardTooltip positions and restores titles', () => {

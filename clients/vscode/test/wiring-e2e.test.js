@@ -365,6 +365,8 @@ test('entomatica.openPrs is contributed, registered and opens the Pull Requests 
   assert.equal(typeof editor.commands.get('entomatica.openPrs'), 'function');
   const a = fakeWebview('sidebar');
   const detach = client.attach(a, () => false, 'sidebar');
+  // What the page is asked waits until it has loaded.
+  for (const s of client.sinks) if (s.webview === a) s.ready = true;
   try {
     await editor.commands.get('entomatica.openPrs')();
     assert.deepEqual(ofType(a, 'do').at(-1), { type: 'do', what: 'prs', value: undefined });
@@ -602,6 +604,11 @@ test('chatPost uses --text-file, editFields enforces allowlists, and park valida
     await client.handle({ type: 'chatPost', text: 'hello world', targets: [2], priority: true }, w);
     assert.equal(seenChat, 'hello world');
     assert.equal(ofType(w, 'chat').at(-1).messages[0].text, 'hello world');
+    // An older command cannot send it: the page gets its text back.
+    client.command = '0.10.0';
+    await client.handle({ type: 'chatPost', text: 'kept words', targets: [2], priority: false }, w);
+    assert.deepEqual([ofType(w, 'chatFailed').at(-1).text, ofType(w, 'chatFailed').at(-1).targets], ['kept words', [2]]);
+    client.command = '0.24.0'; editor.shown.errors.length = 0;
 
     assert.equal(await client.editFields(7, { title: '--delete' }), false);
     assert.equal(await client.editFields(7, { provider: 'bogus' }), false);
@@ -614,6 +621,14 @@ test('chatPost uses --text-file, editFields enforces allowlists, and park valida
     customReply = (argv) => (argv[0] === 'park' && argv[1] === '--json' ? { out: JSON.stringify({ to_park: [], confirmation_token: '--bad' }) } : null);
     await editor.commands.get('entomatica.parkAllAndSweepOrphans')();
     assert.match(editor.shown.errors.at(-1), /invalid confirmation token/);
+
+    // What it says is what was stopped, not what was asked for.
+    const confirm = client.confirmModal;
+    client.confirmModal = async () => true;
+    customReply = (argv) => (argv[0] === 'park' ? { out: JSON.stringify(argv.includes('--confirm') ? { parked_ids: [1], errors: [[2, 'it has no owner']] } : { to_park: [{ id: 1 }, { id: 2 }], confirmation_token: 'abcdef0123456789' }) } : null);
+    await editor.commands.get('entomatica.parkAllAndSweepOrphans')();
+    client.confirmModal = confirm;
+    assert.match(JSON.stringify(client.bell.list()), /1 session parked\. #2 could not be stopped: it has no owner\./);
 
     // A task the command holds goes on without its tab: closing the tab says nothing of an end.
     const was = client.board;
@@ -719,6 +734,7 @@ test('all 6 integration commands are contributed, registered, and wired to integ
   calls.length = 0;
   editor.shown.info.length = 0;
   editor.shown.warningOpts.length = 0;
+  let vault = { state: 'uploaded', attempts: 1 };
   customReply = (argv) => {
     if (argv[0] === 'context' && argv[1] === 'obsidian' && argv[2] === 'scan') {
       return { out: JSON.stringify({ notes: ['a.md', 'b.md'] }) };
@@ -730,7 +746,7 @@ test('all 6 integration commands are contributed, registered, and wired to integ
       return { out: JSON.stringify({ items: [{ gid: 'ws1', name: 'Main' }] }) };
     }
     if (argv[0] === 'vault' && argv[1] === 'upload') {
-      return { out: JSON.stringify({ ok: true, id: 7 }) };
+      return { out: JSON.stringify(vault) };
     }
     return null;
   };
@@ -765,8 +781,15 @@ test('all 6 integration commands are contributed, registered, and wired to integ
 
     editor.hooks.onWarning = () => 'Upload';
     const uploaded = await editor.commands.get('entomatica.vault.upload')();
-    assert.deepEqual(uploaded, { ok: true, id: 7 });
+    assert.deepEqual(uploaded, vault);
     assert.deepEqual(calls.at(-1), ['vault', 'upload', '7', '--json']);
+    assert.match(editor.shown.info.at(-1), /^Uploaded task #7/);
+    // The command ends well for an upload its helper refused, and says so in the record.
+    vault = { state: 'pending', why: 'its helper refused it (exit 1)' };
+    const told = editor.shown.info.length;
+    await editor.commands.get('entomatica.vault.upload')();
+    assert.equal(editor.shown.info.length, told);
+    assert.match(String(editor.shown.warnings.at(-1)), /was not uploaded.*its helper refused it/);
   } finally {
     customReply = null;
     editor.hooks.onInput = null;

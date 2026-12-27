@@ -215,7 +215,8 @@ test('horizonPreview, horizonQueue, horizonLocal, horizonToggle and horizonResum
   assert.ok(s.posted.some((m) => m.type === 'horizon' && m.horizon && m.horizon.auto === true));
 
   await s.client.handle({ type: 'longHorizonResume', live: true }, s.webview);
-  assert.deepEqual(s.copied, ['longhorizen --project longhorizen pending --live --all-projects']);
+  await s.client.handle({ type: 'longHorizonResume' }, s.webview);
+  assert.deepEqual(s.copied, ['longhorizen --project longhorizen pending --live --all-projects', 'longhorizen --project longhorizen pending']);
   assert.deepEqual(s.errors, []);
 });
 
@@ -301,9 +302,6 @@ test('auto-enable on opt-in, insights, backfill, and greet horizon status', asyn
       if (args[0] === 'horizon' && args[1] === 'backfill') {
         return setImmediate(() => done(null, JSON.stringify({ captured: 2, skipped: 0, errors: 0 }), ''));
       }
-      if (args[0] === 'horizon' && args[1] === 'advise') {
-        return setImmediate(() => done(null, JSON.stringify({ policy: 'horizon-control-v1', horizon_class: 'long_horizon' }), ''));
-      }
       return setImmediate(() => done(null, '{}', ''));
     },
   });
@@ -319,16 +317,13 @@ test('auto-enable on opt-in, insights, backfill, and greet horizon status', asyn
   s.client.greet({ postMessage: (m) => greeted.push(m) });
   assert.ok(greeted.some((m) => m.type === 'horizon' && m.horizon && m.horizon.auto === true));
 
-  // Insights, backfill, and advise route cleanly to CLI.
+  // Insights and backfill route cleanly to CLI, and what is read after a backfill covers what the page shows.
   await s.client.handle({ type: 'longHorizonInsights', allProjects: true }, s.webview);
   assert.ok(s.calls.some((c) => c[0] === 'horizon' && c[1] === 'insights' && c.includes('--all-projects')));
   assert.ok(s.posted.some((m) => m.type === 'longHorizonInsights' && m.ok === true));
 
-  await s.client.handle({ type: 'longHorizonBackfill' }, s.webview);
+  await s.client.handle({ type: 'longHorizonBackfill', allProjects: true }, s.webview);
   assert.ok(s.calls.some((c) => c[0] === 'horizon' && c[1] === 'backfill'));
   assert.ok(s.posted.some((m) => m.type === 'longHorizonBackfilled' && m.ok === true));
-
-  await s.client.handle({ type: 'longHorizonAdvise', requestId: 'adv-1', taskId: 9 }, s.webview);
-  assert.ok(s.calls.some((c) => c[0] === 'horizon' && c[1] === 'advise' && c.includes('--task')));
-  assert.ok(s.posted.some((m) => m.type === 'longHorizonAdvice' && m.requestId === 'adv-1' && m.ok === true));
+  assert.deepEqual(s.calls.at(-1), ['horizon', 'insights', '--all-projects', '--json']);
 });
