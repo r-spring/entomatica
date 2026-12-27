@@ -15,7 +15,7 @@ function syncInboxList(slots, model, narrow) {
       map.set(g.key, rec = { ul: el("ul", { cls: narrow ? "srows rows" : "srows" }), plainHead, plainBadge: plainHead.querySelector(".count"),
         toggleHead, toggleBtn, toggleBadge: toggleHead?.querySelector(".count") || null, toggleIcon: toggleBtn?.lastElementChild || null, toggleOpen: false });
     }
-    const c = String(g.cards.length);
+    const c = String(g.all.length);
     if (g.key !== "done" || boardUi.filter === "done") { setText(rec.plainBadge, c); syncSummaryList(rec.ul, model, g.cards, { narrow }); nodes.push(rec.plainHead, rec.ul); continue; }
     setText(rec.toggleBadge, c); syncDoneToggle(rec, !!boardUi.doneOpen, "toggleBtn", "toggleOpen", "toggleIcon"); nodes.push(rec.toggleHead);
     if (boardUi.doneOpen) { syncSummaryList(rec.ul, model, g.cards, { narrow }); nodes.push(rec.ul); }

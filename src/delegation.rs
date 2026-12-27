@@ -77,6 +77,15 @@ pub fn widens(asked: &str, ceiling: &str) -> bool {
     width(a) > width(c)
 }
 
+/// The permission a subtask starts with when none was named: its parent's, or, where its own
+/// provider has no such permission, the widest that provider has which is no wider.
+pub(super) fn fit(inherited: String, provider: &str) -> Result<String> {
+    let has = crate::provider::permissions(provider);
+    if inherited.is_empty() || has.is_empty() || has.iter().any(|(p, ..)| *p == inherited) { return Ok(inherited); }
+    has.iter().map(|(p, ..)| *p).filter(|p| !widens(p, &inherited)).max_by_key(|p| width(p)).map(str::to_owned)
+        .with_context(|| format!("{provider} has no permission as narrow as its parent's, which is {inherited}. Nothing was added"))
+}
+
 /// What a task opened from a session gets if no permission is named for it: its parent's, but never one wider than
 /// that of the task whose session opens it.
 fn inherited(own: String, theirs: String) -> String { if widens(&theirs, &own) { own } else { theirs } }

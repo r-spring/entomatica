@@ -72,8 +72,11 @@ function partsSig() {
 }
 
 // One rule for each part that is off, so that a selector an editor does not know loses only its own.
-const partRules = () => PART_LIST.parts.filter((p) => !p.always && !p.at && (!p.kind || p.kind === "section") && !partOn(p.id))
-  .map((p) => `${p.css || `[data-part~="${p.id}"]`} { ${p.rule || "display: none !important"} }`);
+const partsOff = () => PART_LIST.parts.filter((p) => !p.always && !p.at && (!p.kind || p.kind === "section") && !partOn(p.id));
+const partWhere = (p) => p.css || `[data-part~="${p.id}"]`;
+const partRules = () => partsOff().map((p) => `${partWhere(p)} { ${p.rule || "display: none !important"} }`);
+// What the parts that are off hide, for a theme's design to hide it too (design.js).
+const partsHidden = () => partsOff().filter((p) => !p.rule).map(partWhere);
 let partSheet = null, partsDrawn;
 function applyParts() {
   const now = partsSig() + (state.look?.motion === false ? "|still" : "");

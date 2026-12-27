@@ -1067,6 +1067,7 @@ impl Board {
                 (None, Some(opener)) => delegation::check_permission_ceiling(tx, opener, f.parent, f.permission.as_deref())?,
                 (None, None) => text(&f.permission),
             };
+            let perm = if f.opener.is_some() && f.permission.is_none() { delegation::fit(perm, &provider_str)? } else { perm };
             let mut id = tx.query_row("SELECT coalesce(max(id),0) FROM tasks", [], |r| r.get::<_, u32>(0))?.max(mark(tx)?) + 1;
             while state_dir.join("worktrees").join(id.to_string()).symlink_metadata().is_ok() || existing_branches.contains(&id) { id += 1; }
             tx.execute(

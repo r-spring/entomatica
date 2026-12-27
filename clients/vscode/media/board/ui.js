@@ -242,11 +242,6 @@ function treeOrigin(tree, always = false) {
   return el("button", { type: "button", cls: "tree-of", title: `Open parent: ${fullPath}`, ariaLabel: `Open parent: ${fullPath}`, onclick: (e) => { e.stopPropagation(); openCard(tree.parentId); } },
     icon("branch"), el("span", { cls: "tree-of-name", text: label }));
 }
-function treeRootBadge(tree) {
-  if (!tree || !tree.totalKids) return null;
-  const n = tree.totalKids, text = n === 1 ? "1 subtask" : `${n} subtasks`;
-  return el("span", { cls: "tree-tag", title: tree.kidSummary ? `Subtasks in this tree: ${tree.kidSummary}` : text }, icon("branch"), el("span", { text }));
-}
 function applyTreeAttrs(node, tree) {
   if (!tree) return node;
   if (tree.rootId) { node.dataset.treeRoot = tree.rootId; if (tree.tone >= 0) node.dataset.treeTone = String(tree.tone); }
@@ -263,33 +258,33 @@ function applyTreeAttrs(node, tree) {
 }
 
 function summaryTile(m, { tree = null } = {}) {
-  return applyTreeAttrs(summaryRoot("article", "tile", m,
+  return applyTreeAttrs(BoardTheme.rows("tile", summaryRoot("article", "tile", m,
     treeGutter(tree),
-    el("div", { cls: "t-m" }, treeRootBadge(tree), agentTag(m.t, "short"), titledChips(m.chips)),
+    el("div", { cls: "t-m" }, agentTag(m.t, "short"), titledChips(m.chips)),
     treeOrigin(tree),
     el("div", { cls: "t-h" }, el("h3", {}, summaryTitle(m)), ageSpan(m.age, "short")),
     summaryLine(m, false), saidEl(m.t), BoardAgents.strip(m.t),
-    actionRow(eaCardButtons(m), [], stopInRow(m.t) ? null : m.stop, m.more)), tree);
+    actionRow(eaCardButtons(m), [], stopInRow(m.t) ? null : m.stop, m.more))), tree);
 }
 function summaryRow(m, { narrow = false, kid = false, tree = null } = {}) {
   const isKid = kid || (tree?.depth > 0);
-  return applyTreeAttrs(summaryRoot("li", isKid ? "srow kid" : "srow", m,
+  return applyTreeAttrs(BoardTheme.rows("row", summaryRoot("li", isKid ? "srow kid" : "srow", m,
     treeGutter(tree), statusIcon(m.status), el("span", { cls: "vh", text: STATUS_INFO[m.status].word }),
     el("div", { cls: "row-m" }, treeOrigin(tree),
       el("div", { cls: "row-t" }, summaryTitle(m), ageSpan(m.age, "short"), eaPeekButton(m, true)),
-      el("div", { cls: "row-s" }, summaryLine(m, true), m.notes || [], treeRootBadge(tree), isKid ? null : agentTag(m.t, narrow ? "mini" : "short")),
+      el("div", { cls: "row-s" }, summaryLine(m, true), m.notes || [], isKid ? null : agentTag(m.t, narrow ? "mini" : "short")),
       saidEl(m.t), BoardAgents.strip(m.t)),
-    m.stop), tree);
+    m.stop)), tree);
 }
 function summaryCells(m, { kid = false, tree = null } = {}) {
   const isKid = kid || (tree?.depth > 0);
-  return applyTreeAttrs(summaryRoot("tr", isKid ? "r kid" : "r", m,
+  return applyTreeAttrs(BoardTheme.cells(summaryRoot("tr", isKid ? "r kid" : "r", m,
     el("td", { cls: "c-st" }, statusPill(m.status)),
-    el("td", { cls: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, summaryTitle(m), eaPeekButton(m, true), treeRootBadge(tree), isKid ? null : titledChips(capChips(m.chips, 2))), BoardAgents.strip(m.t)),
+    el("td", { cls: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, summaryTitle(m), eaPeekButton(m, true), isKid ? null : titledChips(capChips(m.chips, 2))), BoardAgents.strip(m.t)),
     el("td", { cls: "c-agent" }, isKid ? null : agentTag(m.t, "short")),
     el("td", { cls: "c-now" }, summaryLine(m, true)),
     el("td", { cls: "c-age" }, ageSpan(m.age, "short")),
-    el("td", { cls: "c-act" }, isKid ? m.stop : actionRow([leadButton(m.main)], [], m.stop, m.more))), tree);
+    el("td", { cls: "c-act" }, isKid ? m.stop : actionRow([leadButton(m.main)], [], m.stop, m.more)))), tree);
 }
 
 function withToggle(node, set, id) { node.open = set.has(id); node.ontoggle = () => set[node.open ? "add" : "delete"](id); return node; }
@@ -662,7 +657,7 @@ globalThis.EntomaticaUi = {
   chipEl, keepChip, capChips, titledChips, countBadge, uiScale, shortAge, ageText, ageSpan, paintAges,
   dress, iconButton, actionRow, stopInRow, leadButton, newTaskBtn, emptyState, groupHead, filterChips, syncFilterChips,
   summaryRoot, summaryTitle, liveAgo, paintLive, statusLineEl, saidRepeats, saidEl, summaryLine,
-  TREE_TONE_COUNT, TREE_MAX_DEPTH, treeGutter, treeOrigin, treeRootBadge, applyTreeAttrs,
+  TREE_TONE_COUNT, TREE_MAX_DEPTH, treeGutter, treeOrigin, applyTreeAttrs,
   summaryTile, summaryRow, summaryCells, withToggle, syncEmptyArchive, syncDoneToggle,
   dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields,
 };

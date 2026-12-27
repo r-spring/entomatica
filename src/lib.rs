@@ -8,6 +8,7 @@ mod attach;
 mod board;
 pub mod chat;
 pub mod claim;
+mod cli_runs;
 mod cli;
 mod codex_panel;
 pub mod conflicts;

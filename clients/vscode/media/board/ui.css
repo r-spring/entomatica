@@ -144,7 +144,7 @@ body {
     &:hover { background: var(--sec); } &.on { background: var(--selbg); border-left-color: var(--c); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--focus) 55%, transparent); }
     &.s-needs { background: color-mix(in srgb, var(--needs) 8%, transparent); &:hover { background: color-mix(in srgb, var(--needs) 14%, transparent); } &.on { background: color-mix(in srgb, var(--needs) 12%, var(--selbg)); } }
     > .sti { margin-top: 1px; } > .b-danger { align-self: center; flex: none; padding-inline: 5px; } .tt { font-size: 13px; -webkit-line-clamp: 1; }
-    .tree-tag { min-height: 16px; padding: 0 5px 0 3px; font-size: 10.5px; line-height: 14px; } .tree-of { margin-bottom: 1px; }
+    .tree-of { margin-bottom: 1px; }
     &.tree-has-kids::after { content: ""; position: absolute; left: calc(var(--row-pad-l) + var(--tree-depth, 0) * var(--tree-step) + var(--tree-x)); top: var(--tree-stem-top); bottom: 0; width: var(--tree-w); background: var(--tree-line); pointer-events: none; transition: background-color .14s ease; } }
   .row-m { flex: 1; display: flex; flex-direction: column; gap: 2px; }
   .row-t { display: flex; gap: 6px; align-items: baseline; justify-content: space-between; }
@@ -154,12 +154,11 @@ body {
     > .tg-v { position: absolute; left: calc(var(--lvl, 0) * var(--tree-step) + var(--tree-x)); top: 0; bottom: 0; width: var(--tree-w); background: var(--tree-line); transition: background-color .14s ease; }
     > .tg-b { position: absolute; left: calc(var(--lvl, 0) * var(--tree-step) + var(--tree-x)); right: 0; top: 0; box-sizing: border-box;
       border-left: var(--tree-w) solid var(--tree-line); border-bottom: var(--tree-w) solid var(--tree-line); border-bottom-left-radius: 7px; transition: border-color .14s ease; } }
-  :is(.tree-of, .tree-tag) { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; box-sizing: border-box; border-radius: 4px; color: var(--tree-c, var(--muted)); font-size: 11px; > .ic { width: 12px; height: 12px; stroke-width: 1.6; flex: none; } }
+  .tree-of { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; box-sizing: border-box; border-radius: 4px; color: var(--tree-c, var(--muted)); font-size: 11px; > .ic { width: 12px; height: 12px; stroke-width: 1.6; flex: none; } }
   .tree-of { align-self: flex-start; min-height: 24px; margin: 0; padding: 2px 6px 2px 4px; border: 1px solid color-mix(in srgb, var(--tree-c, var(--hair2)) 38%, transparent);
     background: color-mix(in srgb, var(--tree-c, var(--fg)) 10%, transparent); cursor: pointer; font: inherit; font-size: 11px; font-weight: 500; line-height: 15px; text-align: left;
     &:hover { background: color-mix(in srgb, var(--tree-c, var(--fg)) 18%, transparent); border-color: color-mix(in srgb, var(--tree-c, var(--hair2)) 68%, transparent); .tree-of-name { color: var(--strong); text-decoration: underline; text-underline-offset: 2px; } } }
   .tree-of-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
-  .tree-tag { min-height: 20px; padding: 0 6px 0 4px; border: 1px solid color-mix(in srgb, var(--tree-c, var(--hair2)) 45%, transparent); background: color-mix(in srgb, var(--tree-c, var(--fg)) 12%, transparent); font-weight: 600; line-height: 16px; white-space: nowrap; flex: none; > span { color: var(--fg); } }
   .rows { --row-pad-l: 8px; background: var(--card); border: 1px solid var(--hair); border-radius: 6px; overflow: hidden; > .srow { padding: var(--rows-srow-pad); + .srow { border-top: 1px solid var(--hair); } } }
   .srow.kid, .rows > .srow.kid { padding-left: calc(var(--row-pad-l) + var(--tree-depth, 1) * var(--tree-step)); .tt { font-weight: 500; }
     > .tree-g { left: var(--row-pad-l); top: -1px; bottom: 0; width: calc(var(--tree-depth, 1) * var(--tree-step)); > .tg-b { right: 4px; height: var(--tree-row-y); } } }
@@ -186,6 +185,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
     .ak-dot { background: currentColor; }
     :is(.b, .fc, .grp-btn, .newbar, .agent-key, .usage-btn, .rail, .dock-set):enabled:hover, :is(.tile, .srow):hover { outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }
     :is(.tile, .srow).on { outline: 1px solid var(--vscode-contrastActiveBorder); outline-offset: -1px; }
-    :is(.tree-of, .tree-tag) { background: transparent; border-color: var(--vscode-contrastBorder); color: var(--fg); }
+    .tree-of { background: transparent; border-color: var(--vscode-contrastBorder); color: var(--fg); }
   }
 }

@@ -89,6 +89,8 @@ Tasks
 
 Sessions, Models, Helpers, Accounts & Parity
   start ID|next [--detach] [--anyway] [-- PROG ...] | run ID|next [--anyway] [-- PROG ...]
+  consult --provider P [--model M] [--effort E] [--account A] [--permission PERM] (--prompt-file F|--prompt T) [--timeout S] [--keep] [TITLE]
+      (from a session: opens a subtask, waits for its answer and prints it) | consult --again ID [--timeout S] [--keep]
   attach ID [--frames [--history N]] | type ID [--text T|--text-file F] [--key K]... [--enter] (held, or Claude panel --text T --enter)
   screen ID [--lines N] | stop ID | panel ID [--window PID] | send ID --text T|--text-file F | receive [ID]
   models [--provider P] [--json] | models sync [--provider P] [--account A]
@@ -1189,6 +1191,79 @@ fn cmd_start(db: &mut Board, args: &[OsString]) -> Result<u8> {
     started(db, Some(id), res)
 }
 
+/// Asks a model of any provider, as a subtask the user sees, can open and can stop.
+fn cmd_consult(db: &mut Board, args: &[OsString]) -> Result<u8> {
+    let usage = "consult --provider P [--model M] [--effort E] [--account A] [--permission PERM] (--prompt-file F|--prompt T) [--timeout S] [--keep] [TITLE] | consult --again ID [--timeout S] [--keep]";
+    let o = Opts::parse(args, &["provider", "model", "effort", "account", "permission", "prompt", "prompt-file", "timeout", "again"], &["keep"])?;
+    let me = own_checked()?.context("consult is for a task's session. Add a task of your own with  entomatica add --start")?;
+    let timeout = o.opt_parse::<u64>("timeout")?.unwrap_or(540);
+    let id = if let Some(again) = o.get("again") {
+        ensure!(o.rest.is_empty() && !o.given("provider"), "Use {usage}");
+        let id = target(&again)?;
+        db.delegator(me, id)?;
+        id
+    } else {
+        ensure!(o.rest.len() <= 1, "Use {usage}");
+        let mut fields = o.fields_checked(db, None)?;
+        ensure!(fields.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()), "Say what to ask with --prompt-file F or --prompt T");
+        let provider = fields.provider.clone().filter(|p| !p.is_empty()).with_context(|| format!("Name the provider to ask with --provider. Use one of: {}", PROVIDERS.join(", ")))?;
+        let _ = db.maybe_auto_delegate(me)?;
+        ensure!(db.under_grant(me)?.is_some(), "The user's settings do not let this board's sessions open subtasks. Nothing was added");
+        let own = db.task(me)?;
+        // The same provider goes on with the sign-in this task has, and its card says so.
+        if fields.account.is_none() && provider == own.provider && !own.account.is_empty() { fields.account = Some(own.account); }
+        (fields.source, fields.opener, fields.parent, fields.place) = (Some(caller_source(Some(me))), Some(me), Some(me), Some("held".to_owned()));
+        let title = o.rest.first().cloned();
+        let id = db.add(title.as_deref(), title.is_some(), false, &fields)?;
+        horizon::observe_queued_warn(db, id);
+        eprintln!("Asking {provider} as subtask #{id}. If this command is cut off, go on with  consult --again {id}");
+        let task = db.task(id)?;
+        check_launch_guards(db, &task, false)?;
+        db.delegator(me, id)?;
+        delegated_start_task(db, me, &task)?;
+        id
+    };
+    let deadline = Instant::now() + Duration::from_secs(timeout.min(86_400));
+    let (mut idle, mut looked) = (None::<Instant>, None::<Instant>);
+    let (task, own) = loop {
+        let task = db.task(id)?;
+        ensure!(task.state != "queued", "#{id} has not started. Start it with  start {id}");
+        if task.attention == "asked" {
+            println!("#{id} waits for an answer that only the user can give, on its card. Then go on with  consult --again {id}");
+            return Ok(3);
+        }
+        if matches!(task.state.as_str(), "review" | "failed" | "done") { break (task, None); }
+        if task.attention == "idle" {
+            // The word that a turn ended can come a moment before its answer.
+            let since = *idle.get_or_insert_with(Instant::now);
+            if db.turns(id, 1)?.last().is_some_and(|t| t.replied.is_some()) || since.elapsed() > Duration::from_secs(10) { break (task, None); }
+        } else { idle = None; }
+        // Grok tells the board nothing in a terminal, so the end of its turn is read from its record.
+        if task.provider == "grok" && looked.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
+            looked = Some(Instant::now());
+            if let Some((state, said)) = agents::answer(db, id).filter(|(s, said)| *s != agents::State::Running && !said.is_empty()) { break (task, Some((state, said))); }
+        }
+        if Instant::now() >= deadline {
+            println!("#{id} is still at work. Go on waiting with  consult --again {id}");
+            return Ok(2);
+        }
+        thread::sleep(Duration::from_millis(500));
+    };
+    // The whole answer is in the session's own record; the board keeps the beginning of it.
+    let kept = db.turns(id, 1)?.pop().map(|t| t.reply).unwrap_or_default();
+    let said = own.or_else(|| agents::answer(db, id)).map(|(_, said)| said).filter(|s| s.len() >= kept.len()).unwrap_or(kept);
+    if said.trim().is_empty() { println!("#{id} ended with no answer the board could read. See  show {id}"); return Ok(1); }
+    println!("{}", said.trim_end());
+    if o.has("keep") { return Ok(0); }
+    if matches!(task.state.as_str(), "starting" | "running") {
+        delegated_op(db, id, "stops a session", "Stopped", ": it had answered", |db| attach::stop(db, id))?;
+        let until = Instant::now() + Duration::from_secs(15);
+        while matches!(db.task(id)?.state.as_str(), "starting" | "running") && Instant::now() < until { thread::sleep(Duration::from_millis(200)); }
+    }
+    if matches!(db.task(id)?.state.as_str(), "review" | "failed") { db.change(id, "done")?; } else if db.task(id)?.state != "done" { eprintln!("#{id} has not stopped yet, so it is not marked done"); }
+    Ok(0)
+}
+
 fn cmd_delegate(db: &mut Board, args: &[OsString]) -> Result<()> {
     user_only("lets a task delegate")?;
     let usage = "delegate ID [--open N] [--total N] [--depth N] [--running N] | delegate ID --off";
@@ -2174,6 +2249,7 @@ fn command() -> Result<u8> {
         }
         "run" => return cmd_run(&mut db, args),
         "start" => return cmd_start(&mut db, args),
+        "consult" => return cmd_consult(&mut db, args),
         "__hold" => {
             user_only("starts a session holder directly")?;
             home::require(&db)?;

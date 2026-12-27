@@ -51,21 +51,21 @@ function syncLanesContent(container, afterNode, model, group) {
 function makeLanesColumn(key, foldBtn) {
   const { word, cls } = STATUS_INFO[key], badge = countBadge(0);
   const head = el("h2", { cls: "col-h" }, statusIcon(key), el("span", { text: word }), badge, el("span", { cls: "sp" }), foldBtn);
-  const sec = el("section", { cls: `col ${cls}`, ariaLabel: word, data: { lane: key } }, head);
+  const sec = el("section", { cls: `col ${cls}`, ariaLabel: word, data: { lane: key, col: key } }, head);
   holdLane(sec, () => key); return { sec, head, badge };
 }
-const syncLanesColumn = (col, model, g) => { setText(col.badge, String(g.cards.length)); syncLanesContent(col.sec, col.head, model, heldLane(g.key, col.sec, g)); };
+const syncLanesColumn = (col, model, g) => { setText(col.badge, String(g.all.length)); syncLanesContent(col.sec, col.head, model, heldLane(g.key, col.sec, g)); };
 
 function ensureLanesWide(slots) {
   if (slots.wideState) return slots.wideState;
   const cols = el("div", { cls: "cols" }), lanes = new Map(), railBadge = countBadge(0);
   const foldBtn = (lbl, title, key, fn) => Object.assign(attrs(iconButton(lbl, "right", fn), { "aria-expanded": "true", "data-focus-key": `grp:${key}` }), { title });
-  const railBtn = (cls, key, word, title, badge, onclick) => el("button", { cls, ariaLabel: `Show ${word}`, title, data: { focusKey: `grp:${key}` }, attr: { "aria-expanded": "false" }, onclick }, statusIcon(key), el("span", { text: word }), badge);
+  const railBtn = (cls, key, word, title, badge, onclick) => el("button", { cls, ariaLabel: `Show ${word}`, title, data: { focusKey: `grp:${key}`, col: key }, attr: { "aria-expanded": "false" }, onclick }, statusIcon(key), el("span", { text: word }), badge);
   for (const key of STATUS_ORDER) if (key !== "done") {
     const { word, cls } = STATUS_INFO[key], fb = countBadge(0);
     lanes.set(key, {
       ...makeLanesColumn(key, foldBtn(`Fold ${word}`, `Collapse the ${word} column into a narrow strip to make more room.`, key, () => setUi({ folded: [...new Set([...boardUi.folded, key])] }))),
-      emptyRail: el("div", { cls: `rail ${cls}`, ariaLabel: `${word}, 0`, data: { lane: key }, attr: { role: "group" } }, statusIcon(key), el("span", { text: word }), countBadge(0)),
+      emptyRail: el("div", { cls: `rail ${cls}`, ariaLabel: `${word}, 0`, data: { lane: key, col: key }, attr: { role: "group" } }, statusIcon(key), el("span", { text: word }), countBadge(0)),
       foldedRail: railBtn(`rail ${cls}`, key, word, `Expand the ${word} column back into view.`, fb, () => setUi({ folded: boardUi.folded.filter((k) => k !== key) })),
       foldedBadge: fb, filled: false,
     });
@@ -103,12 +103,12 @@ function updateLanesBody(model, mode, slots) {
     for (const key of openKeys) {
       const g = model.byKey[key], col = w.lanes.get(key);
       if (!g.cards.length) { clearLaneAnchor(key); if (col.filled) { syncLanesContent(col.sec, col.head, model, g); col.filled = false; } colEls.push(col.emptyRail); }
-      else if (boardUi.folded.includes(key)) { clearLaneAnchor(key); setText(col.foldedBadge, String(g.cards.length)); colEls.push(col.foldedRail); }
+      else if (boardUi.folded.includes(key)) { clearLaneAnchor(key); setText(col.foldedBadge, String(g.all.length)); colEls.push(col.foldedRail); }
       else { col.filled = true; syncLanesColumn(col, model, g); colEls.push(col.sec); }
     }
     const done = model.byKey.done;
     if (boardUi.doneOpen) { syncLanesColumn(w.doneCol, model, done); colEls.push(w.doneCol.sec); }
-    else { clearLaneAnchor("done"); setText(w.railBadge, String(done.cards.length)); colEls.push(w.rail); }
+    else { clearLaneAnchor("done"); setText(w.railBadge, String(done.all.length)); colEls.push(w.rail); }
     const hasActiveCol = colEls.some((l) => l.matches(".col:is(.s-running, .s-review)"));
     w.cols.classList.toggle("has-active-col", hasActiveCol);
     const ordered = hasActiveCol
@@ -118,7 +118,7 @@ function updateLanesBody(model, mode, slots) {
   }
   const n = ensureLanesNarrow(slots), tab = STATUS_ORDER.includes(boardUi.tab) ? boardUi.tab : "";
   for (const g of model.groups) {
-    const t = n.tabs.get(g.key), c = String(g.cards.length);
+    const t = n.tabs.get(g.key), c = String(g.all.length);
     setText(t.countEl, c); if (t.btn.ariaLabel !== `${t.word}, ${c}`) t.btn.ariaLabel = `${t.word}, ${c}`; setAttr(t.btn, "aria-pressed", String(g.key === tab));
   }
   if (tab) { clearAllLaneAnchors("tab:" + tab); syncLanesContent(n.single, null, model, heldLane("tab:" + tab, n.single, model.byKey[tab])); syncChildren(n.panel, [n.single]); }

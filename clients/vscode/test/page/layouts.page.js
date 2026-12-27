@@ -79,3 +79,25 @@ pageTest('compact density and narrow sidebar keep card metadata above the title 
   });
   assert.deepEqual(control, { above: true, overflowX: false, pad: '5px 8px' });
 }, { width: 280, height: 800 });
+
+for (const layout of ['control', 'lanes', 'inbox', 'table', 'starter', 'operator', 'focus']) {
+  pageTest(`a card in the ${layout} layout counts its subtasks, and collapses and expands them`, `command=0.30.2&view=editor&layout=${layout}`, async (page, { sent }) => {
+    const head = page.locator('.ag-strip[data-agents="1"] > .ag-head').first();
+    await head.waitFor();
+    assert.match(await head.textContent(), /^\d+ subtasks/);
+    const count = await head.textContent();
+    // Told apart by the title: how a subtask is drawn is each layout's own.
+    const shown = () => page.evaluate(() => [...document.querySelectorAll('.tt, .ag-t')].filter(isShown).filter((n) => n.textContent.includes('Read the two nav tests')).length);
+    if (await head.getAttribute('aria-expanded') !== 'true') await head.click();
+    await page.waitForTimeout(150);
+    assert.ok(await shown() >= 1, 'expanded');
+    await head.click();
+    await page.waitForTimeout(150);
+    assert.equal(await shown(), 0, 'collapsed');
+    assert.deepEqual([await head.getAttribute('aria-expanded'), await head.textContent()], ['false', count]);
+    assert.equal((await sent('pref')).at(-1).key, 'ui.subtasks');
+    await head.click();
+    await page.waitForTimeout(150);
+    assert.ok(await shown() >= 1, 'expanded again');
+  });
+}

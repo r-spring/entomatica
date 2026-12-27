@@ -21,10 +21,11 @@ test('an agent whose parent is gone, or that names itself, still shows', () => {
   assert.deepEqual(flatten(forest(boardOf({ 1: [agent('a', 'lost'), agent('b', 'b')] }), '1')).map((r) => r.node.key), ['1:a', '1:b']);
 });
 
-test('the count leaves out workflow runs, which only hold agents', () => {
-  const n = tally([{ ...agent('w', null, 'running'), group: true }, agent('a', 'w', 'running'), agent('b', 'w', 'failed'), agent('c', 'w', 'quiet')]);
-  assert.equal(tallyWords(n), '1 of 3 agents running · 1 quiet · 1 failed');
-  assert.equal(tallyWords(tally([agent('a')])), '1 agent');
+test('the count holds tasks, agents and commands alike, and leaves out workflow runs, which only hold agents', () => {
+  const agents = boardOf({ 1: [{ ...agent('w', null, 'running'), group: true }, agent('a', 'w', 'running'), agent('b', 'w', 'failed'), { ...agent('c', 'w', 'quiet'), cli: true }] });
+  const tasks = [{ id: '1', status: 'running' }, { id: '2', parentId: '1', status: 'needs-input' }, { id: '3', parentId: '2', status: 'done' }];
+  assert.equal(tallyWords(tally(forest(agents, '1', tasks))), '5 subtasks · 1 running · 1 needs you · 1 quiet · 1 failed');
+  assert.equal(tallyWords(tally(forest(boardOf({ 1: [agent('a')] }), '1'))), '1 subtask');
   assert.equal(duration(3700), '1 h 1 min');
 });
 
