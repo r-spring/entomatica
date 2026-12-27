@@ -52,6 +52,8 @@ jobs:
         run: cargo test --locked --test standalone -- --exact independent_terminals --nocapture
       - name: Check Rust test targets
         run: cargo check --locked --tests
+      - name: Check the data-only add-on counter
+        run: cargo test --locked --lib addons::tests::counter_contract -- --exact
       # Every engine test, with stand-ins for the providers' programs. Started by hand before a release:
       # gh workflow run CI --ref BRANCH
       - name: Test the whole engine
