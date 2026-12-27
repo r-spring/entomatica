@@ -250,6 +250,7 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
     state.finishing?.[id] && `fin:${state.finishing[id]}`,
     !!pf && `pfin:${pf.onto || ""}:${(pf.files || []).join(",")}:${pf.attempt || 0}`,
     stopped && `finerr:${stopped.at || 1}`,
+    state.addonSlotsRev && `as${state.addonSlotsRev}`,
     cf && `cf:${(cf.conflicts_with_main || []).join(",")}|cp:${(cf.conflicts_with || []).map((p) => `${p.id}:${(p.files || []).join(",")}`).join(";")}`,
   ].filter((x) => x !== false && x !== undefined && x !== "").join("|");
 }

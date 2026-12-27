@@ -149,7 +149,7 @@ function pruneDeletedTasks(ids) {
   if (typeof BoardTime === "object") BoardTime.prune(ids);
 }
 function clearBoardRuntime() {
-  state.addon = null; state.measure = null;
+  state.addon = null; state.addonSlots = []; state.addonSlotsSig = ""; state.addonSlotsRev = (state.addonSlotsRev || 0) + 1; state.measure = null;
   snapshotReady = false; bumpBoardTasksRev(); indexedBoardRev = -1;
   for (const c of [timelines, adapted, changesAsked, delegationSeen, delegationAsked, detailRevs, changesRevs, openPrompts, showAll, detailOpen, briefOpen, turnsAll, openTimelines, openDelegationLogs, typeof openLoose !== "undefined" ? openLoose : null, partsOpen, cardTermFellBack, typeDrafts, typeSent, signInOpen, dailySignIns]) c?.clear?.();
   if (typeof delegationRevs !== "undefined") delegationRevs.clear();
@@ -194,6 +194,13 @@ const RENDER_MSG = {
   finishing: (m) => { state = { ...state, finishing: m.active && typeof m.active === "object" && !Array.isArray(m.active) ? m.active : {} }; },
   pendingFinishes: (m) => { state = { ...state, pendingFinishes: m.active && typeof m.active === "object" && !Array.isArray(m.active) ? m.active : {} }; },
   conflicts: (m) => { state = { ...state, conflicts: m.conflicts && typeof m.conflicts === "object" ? m.conflicts : null }; },
+  addonSlots: (m) => {
+    const next = Array.isArray(m.slots) ? m.slots : [];
+    const sig = rawHash(next);
+    if (state.addonSlotsSig === sig) return false;
+    state = { ...state, addonSlots: next, addonSlotsSig: sig, addonSlotsRev: (state.addonSlotsRev || 0) + 1 };
+    if (typeof syncAddonSlots === "function") syncAddonSlots();
+  },
   error: (m) => { state = { ...state, error: typeof m.error === "string" ? m.error : "" }; },
   codexGoal: byId((m, id) => {
     const prev = state.goals || Object.create(null);
@@ -205,6 +212,7 @@ const RENDER_MSG = {
 };
 const DIRECT_MSG = {
   addonStatus: ifBoard((m) => { state = { ...state, addon: m }; if (typeof syncSettings === "function") syncSettings(); }),
+  addonList: ifBoard((m) => { state = { ...state, addon: { ...(state.addon || {}), list: Array.isArray(m.addons) ? m.addons : [] } }; if (typeof syncSettings === "function") syncSettings(); }),
   measureStatus: ifBoard((m) => { state = { ...state, measure: m }; if (typeof syncSettings === "function") syncSettings(); }),
   vscodeSettings: (m) => { if (typeof takeEditorSettings === "function") takeEditorSettings(m.settings); else pendingEditorSettings = m.settings; }, promptBuilt: ifBoard((m) => promptBuilt(m)),
   attached: ifBoard((m) => (m.target && typeof attachPasted === "function" ? attachPasted(m.target, m.paths) : attachPaths(m.paths))),

@@ -398,10 +398,21 @@ const modeMarks = (t, draw) => [
   t.goalMode && asPart("card.goal", draw("Goal", t.provider === "codex" ? "Starts with Codex’s native Goal mode active in Codex’s panel" : "Starts with /goal so Antigravity keeps working until the objective is complete")),
   t.swarmMode && asPart("card.swarm", draw("Swarm", "Starts with /swarm so Antigravity coordinates named workers and a verifier")),
 ].filter(Boolean);
+function addonCardBadges(t) {
+  if (!partOn("card.addonBadges") || !Array.isArray(state.addonSlots) || !state.addonSlots.length) return [];
+  const out = [];
+  for (const s of state.addonSlots) {
+    if (!s || s.mount !== "card.badge" || String(s.taskId) !== t.id || s.descriptor?.kind !== "badge") continue;
+    const d = s.descriptor;
+    const tone = d.tone === "ok" || d.tone === "warn" ? d.tone : (d.tone === "error" ? "err" : "");
+    out.push(asPart("card.addonBadges", chipEl(d.text, `addon-badge${tone ? " " + tone : ""}`, d.tooltip || d.text)));
+  }
+  return out;
+}
 function cardChips(t, notes = noticeChips(t)) {
   const next = continuedNext(t), doc = next && docName(next.handoff), was = typeof next?.from?.account === "string" ? next.from.account : "";
   return [
-    asPart("card.number", chipEl(`#${t.id}`, "", `Task ${t.id}`)), ...notes, keepChip(asPart("card.openedBy", openedUnderChip(t))),
+    asPart("card.number", chipEl(`#${t.id}`, "", `Task ${t.id}`)), ...notes, ...addonCardBadges(t), keepChip(asPart("card.openedBy", openedUnderChip(t))),
     waiting(t) && asPart("card.waitsFor", chipEl(`Waits for ${numbered(waitsFor(t))}`, "", "It can start once each of these is done")),
     next && asPart("card.newConversation", chipEl("Continues in a new conversation", "", [`Its next start is a new conversation${next.mode === "switch" ? ` on another sign-in${was ? `, not ${was}` : ""}` : ""},`, doc ? `given the handoff doc ${doc}.` : "given its last answer.", "Nothing starts until you press Start."].join(" "))),
     t.isolated && asPart("card.worktree", chipEl("Worktree", "", `Its own branch ${t.branch}, in ${t.worktree}`)),
@@ -1072,12 +1083,57 @@ function scheduleAlike() {
 }
 
 const recipeBarSlot = el("details", { cls: "cmp-recipes", hidden: true });
+const composerAddonSlot = asPart("new.addonAdvisor", el("div", { cls: "addon-advisor-wrap", hidden: true }));
+let lastComposerAddonSig = "";
+function syncComposerAddonSlots() {
+  const items = partOn("new.addonAdvisor")
+    ? (state.addonSlots || []).filter((s) => s && (s.mount === "composer.advisor" || s.mount === "composer.action") && s.descriptor)
+    : [];
+  const sig = rawHash(items);
+  if (sig === lastComposerAddonSig) return;
+  lastComposerAddonSig = sig;
+  composerAddonSlot.hidden = !items.length;
+  replaceKids(composerAddonSlot, items.map((s) => {
+    const d = s.descriptor;
+    if (d.kind === "advisor") {
+      const tone = d.tone && d.tone !== "neutral" ? ` tone-${d.tone}` : "";
+      const head = el("div", { cls: "addon-advisor-head" },
+        el("strong", { text: d.headline }),
+        el("span", { cls: "chip", text: d.status }));
+      const rows = Array.isArray(d.rows) && d.rows.length
+        ? el("div", { cls: "addon-advisor-rows" }, d.rows.map((r) => el("div", { cls: "addon-advisor-row" },
+          el("span", { cls: "muted", text: r.label }), el("span", { text: String(r.value ?? "") }))))
+        : null;
+      const acts = Array.isArray(d.actions) && d.actions.length
+        ? el("div", { cls: "addon-advisor-acts" }, d.actions.map((a) => button(
+          a.label || a.type.replace(/_/g, " "),
+          () => {
+            if (a.type === "open_panel" && a.panel_id) send("addon", { action: "open-panel", id: s.addonId, panelId: a.panel_id });
+            else send("addon", { action: "slot-event", id: s.addonId, slotId: s.slotId, event: a.type, payload: {} });
+          },
+          a.label || a.type,
+          "b-sec",
+        )))
+        : null;
+      return el("div", { cls: `addon-advisor${tone}` }, head, rows, acts);
+    }
+    if (d.kind === "button") {
+      return el("div", { cls: "addon-advisor addon-composer-action" }, button(
+        d.label,
+        () => send("addon", { action: "slot-event", id: s.addonId, slotId: s.slotId, event: d.event, payload: {} }),
+        d.tooltip || d.label,
+        "b-sec",
+      ));
+    }
+    return null;
+  }));
+}
 const taskForm = el("section", { cls: "form cmp" }, subtaskOf, recipeBarSlot,
   el("div", { cls: "cmp-box" }, titleLabel, titleBox, alikeLine, el("label", { cls: "vh", htmlFor: "task-prompt", text: "Task prompt" }), promptBox,
     el("div", { cls: "cmp-tools" }, el("span", { cls: "muted", id: "ea-prompt-hint", text: "Ctrl+Enter adds and starts the task" }), el("div", { cls: "row prompt-row" }, promptDictate, attachButton)), startFrom, promptRow, promptNote, peerRow),
   noAgentNote,
   el("div", { cls: "cmp-grid" }, agentField, field("", modelPicker.pick, modelBox, modelList), field("", effortBox), field("", permissionBox, permissionPicker.note), field("", placeBox, composerPanelNotes.el)),
-  agyOrchPicker.el, modelPicker.line, orderRow, el("div", { cls: "cmp-opts" }, worktreeBox, goalBox, swarmBox, ultracodeBox), eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
+  agyOrchPicker.el, modelPicker.line, orderRow, el("div", { cls: "cmp-opts" }, worktreeBox, goalBox, swarmBox, ultracodeBox), composerAddonSlot, eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
 asPart("new.goal", goalBox); asPart("new.swarm", swarmBox); asPart("new.runPlan", planButton);
 asPart("new.loadHandoff", loadButton); asPart("new.previousTask", previousButton);
 asPart("new.permission", permissionBox); asPart("new.place", placeBox); asPart("new.agent", providerBox);
@@ -1211,6 +1267,7 @@ function syncComposer({ force = false } = {}) {
   planButton.hidden = !plansShown() || !partOn("new.runPlan");
   startFrom.hidden = loadButton.hidden && previousButton.hidden && planButton.hidden;
   syncPromptRow();
+  syncComposerAddonSlots();
   syncComposerText();
 }
 let lastSubmittedDraft = null, lastEditSnapshot = null, pendingEditorDetail = null;
