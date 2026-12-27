@@ -763,7 +763,7 @@ fn refuse_from_session(caller: Option<u32>, verb: &str) -> Result<()> {
     Ok(())
 }
 fn parse_scope(a: &CliArgs) -> Result<ProfileScope> {
-    a.opt("--scope").map(ProfileScope::parse_writable).transpose()?.unwrap_or(ProfileScope::Personal)
+    Ok(a.opt("--scope").map(ProfileScope::parse_writable).transpose()?.unwrap_or(ProfileScope::Personal))
 }
 fn one_pos<'a>(a: &'a CliArgs, usage: &str) -> Result<&'a str> {
     ensure!(a.positional.len() == 1, "{usage}");
@@ -787,13 +787,13 @@ pub fn cli(home: &Path, project: Option<&Path>, caller: Option<u32>, args: &[Str
             ensure!(a.positional.is_empty(), "Usage: profiles list [--full] [--json]");
             const EMPTY: &str = "No saved capability profiles. Run `entomatica profiles templates` to inspect built-in presets.";
             let full = collect_profiles(home, project, hash_fn)?;
-            let text = || if full.is_empty() { EMPTY.to_owned() } else { full.iter().map(|(s, _)| fmt_item(s)).collect::<Vec<_>>().join("\n") };
+            let text = if full.is_empty() { EMPTY.to_owned() } else { full.iter().map(|(s, _)| fmt_item(s)).collect::<Vec<_>>().join("\n") };
             if a.has("--full") {
                 let items: Vec<ProfileFull> = full.into_iter().map(|(summary, profile)| ProfileFull { summary, profile }).collect();
-                fmt_out(a.has("--json"), &items, text)
+                fmt_out(a.has("--json"), &items, || text)
             } else {
                 let items: Vec<ProfileSummary> = full.into_iter().map(|(s, _)| s).collect();
-                fmt_out(a.has("--json"), &items, text)
+                fmt_out(a.has("--json"), &items, || text)
             }
         }
         "templates" => {

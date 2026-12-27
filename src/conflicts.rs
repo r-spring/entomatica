@@ -648,8 +648,11 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
         apply_main(&mut items, &active_indices, all_results);
         (pairs, pair_res)
     } else {
-        let main_batch: Vec<(&str, &str)> = active_indices.iter().map(|&idx| (onto_oid.as_str(), items[idx].sim_ref.as_str())).collect();
-        apply_main(&mut items, &active_indices, simulate_merges_batch_in(&project, scratch.as_ref(), &main_batch));
+        let main_res = {
+            let main_batch: Vec<(&str, &str)> = active_indices.iter().map(|&idx| (onto_oid.as_str(), items[idx].sim_ref.as_str())).collect();
+            simulate_merges_batch_in(&project, scratch.as_ref(), &main_batch)
+        };
+        apply_main(&mut items, &active_indices, main_res);
         let pairs = build_pairs(&items);
         let pair_batch: Vec<(&str, &str)> = pairs.iter().map(|&(i, j)| (items[i].sim_ref.as_str(), items[j].sim_ref.as_str())).collect();
         (pairs, simulate_merges_batch_in(&project, scratch.as_ref(), &pair_batch))

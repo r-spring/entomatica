@@ -1115,7 +1115,8 @@ fn cmd_run(db: &mut Board, args: &[OsString]) -> Result<u8> {
         let id = (word != "next").then(|| number(word)).transpose()?;
         if let Some(tid) = id { let t = db.task(tid)?; check_launch_guards(db, &t, anyway)?; }
         let (prog, rest) = tail.split_first().context("Name the program after --")?;
-        return started(db, id, session::run(db, id, Program::Given(prog, rest)));
+        let run = session::run(db, id, Program::Given(prog, rest));
+        return started(db, id, run);
     }
     launch_task(db, word, anyway, false, None, true)
 }
@@ -1123,7 +1124,8 @@ fn cmd_run(db: &mut Board, args: &[OsString]) -> Result<u8> {
 fn cmd_start(db: &mut Board, args: &[OsString]) -> Result<u8> {
     let o = Opts::parse_with_tail(args, &[], &["detach", "anyway"])?;
     ensure!(own_checked()?.is_none() || o.tail.is_none(), "Only the user can run an arbitrary program with -- PROGRAM. Leave out the program");
-    launch_task(db, o.one("start ID|next [--detach] [--anyway] [-- PROGRAM ...]")?, o.has("anyway"), o.has("detach"), o.tail, false)
+    let word = o.one("start ID|next [--detach] [--anyway] [-- PROGRAM ...]")?.to_owned();
+    launch_task(db, &word, o.has("anyway"), o.has("detach"), o.tail, false)
 }
 
 /// A task that a session opens goes on with the sign-in the session has, and its card says so. Its
@@ -1294,7 +1296,7 @@ fn cmd_prompts(db: &mut Board, args: &[OsString]) -> Result<()> {
 
 fn cmd_handoffs(db: &mut Board, args: &[OsString]) -> Result<()> {
     let o = Opts::parse(args, &["show"], &["json"])?;
-    match (o.rest_strs()[..], o.get("show")) {
+    match (o.rest_strs().as_slice(), o.get("show")) {
         ([], None) => {
             let rows = handoff::rows(db)?;
             emit(o.has("json"), &rows, || {
@@ -1725,7 +1727,8 @@ fn cmd_review(db: &mut Board, args: &[OsString]) -> Result<()> {
 fn cmd_park_sweep(db: &mut Board, is_park: bool, args: &[OsString]) -> Result<()> {
     user_only(if is_park { "stops running sessions" } else { "removes orphan worktrees and branches" })?;
     let o = Opts::parse(args, &["confirm"], if is_park { &["json"] } else { &["json", "allow-unmerged"] })?;
-    let (entries, as_json, confirm) = (task_entries(db, db.snapshot()?.tasks)?, o.has("json"), o.get("confirm"));
+    let tasks = db.snapshot()?.tasks;
+    let (entries, as_json, confirm) = (task_entries(db, tasks)?, o.has("json"), o.get("confirm"));
     if is_park {
         let plan = setup::park_plan(&entries, &setup::ParkOptions::default());
         let Some(tok) = confirm else { return emit(as_json, &plan, || plan.summary_text()); };
@@ -2177,7 +2180,8 @@ fn command() -> Result<u8> {
             user_only("types into a session")?;
             let (o, id) = Opts::parse_id(args, &["text", "text-file", "key"], &["enter"], "type ID [--text T] [--key K] [--enter]")?;
             let (text, keys, enter) = (o.text("text")?.unwrap_or_default(), o.all("key"), o.has("enter"));
-            if db.in_claude_panel(&db.task(id)?)? {
+            let task = db.task(id)?;
+            if db.in_claude_panel(&task)? {
                 ensure!(!text.trim().is_empty() && keys.is_empty() && enter, "Task #{id} runs in Claude's panel, which takes a whole line and no keys. Use  entomatica type {id} --text T --enter");
                 attach::type_in_panel(&mut db, id, &text)?;
             } else { attach::type_in(&db, id, &text, &keys, enter)?; }
@@ -2291,7 +2295,7 @@ fn command() -> Result<u8> {
             if !o.has("json") { for w in &r.warnings { eprintln!("Warning: {w}"); } }
             emit(o.has("json"), &r, || if r.sessions.is_empty() { "No untracked provider sessions found in this folder.".to_owned() } else { r.sessions.iter().map(|s| format!("{:?}  {}  {}", s.provider, s.session_id, s.title.as_deref().unwrap_or(""))).collect::<Vec<_>>().join("\n") })?;
         }
-        "dismiss" => { user_only("dismisses discovered sessions")?; let sid = Opts::parse(args, &[], &[])?.one("dismiss SESSION_ID")?; let mut t = tombstones_pref(&db)?; t.dismiss(sid); db.set_pref("dismissed", &t.to_json_string()?)?; println!("Dismissed session {sid}."); }
+        "dismiss" => { user_only("dismisses discovered sessions")?; let o = Opts::parse(args, &[], &[])?; let sid = o.one("dismiss SESSION_ID")?; let mut t = tombstones_pref(&db)?; t.dismiss(sid); db.set_pref("dismissed", &t.to_json_string()?)?; println!("Dismissed session {sid}."); }
         "pr" => { if args.first().and_then(|s| s.to_str()) == Some("create") { user_only("opens a pull request on the remote in the user's name")?; } return pr::run_pr(&db.project, args); }
         "issues" => match args.first().and_then(|s| s.to_str()) {
             Some(sub @ ("link" | "unlink")) => {

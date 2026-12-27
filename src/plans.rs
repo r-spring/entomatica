@@ -204,27 +204,30 @@ pub fn plan_slug(name: &str) -> String {
     out
 }
 
-fn scan_vars<'a>(mut rest: &'a str, mut on_literal: impl FnMut(&'a str), mut on_var: impl FnMut(&'a str, &'a str)) {
+fn scan_vars<'a>(mut rest: &'a str, mut on_part: impl FnMut(Option<&'a str>, &'a str)) {
     while let Some(open) = rest.find("{{") {
         let inner = &rest[open + 2..];
         match inner.find("}}") {
             Some(close) if is_var(inner[..close].trim()) => {
-                on_literal(&rest[..open]);
-                on_var(inner[..close].trim(), &rest[open..open + close + 4]);
+                on_part(None, &rest[..open]);
+                on_part(Some(inner[..close].trim()), &rest[open..open + close + 4]);
                 rest = &inner[close + 2..];
             }
-            _ => { on_literal(&rest[..open + 2]); rest = inner; }
+            _ => { on_part(None, &rest[..open + 2]); rest = inner; }
         }
     }
-    on_literal(rest);
+    on_part(None, rest);
 }
 fn fill(text: &str, mut put: impl FnMut(&str, &mut String) -> bool) -> String {
     let mut out = String::with_capacity(text.len());
-    scan_vars(text, |lit| out.push_str(lit), |name, raw| if !put(name, &mut out) { out.push_str(raw); });
+    scan_vars(text, |name, raw| match name {
+        Some(n) if put(n, &mut out) => {}
+        _ => out.push_str(raw),
+    });
     out
 }
 fn placeholders(text: &str, names: &mut Vec<String>) {
-    scan_vars(text, |_| {}, |n, _| if !names.iter().any(|x| x == n) { names.push(n.to_owned()); });
+    scan_vars(text, |name, _| if let Some(n) = name { if !names.iter().any(|x| x == n) { names.push(n.to_owned()); } });
 }
 pub fn items(text: &str) -> Vec<&str> {
     let split: Vec<&str> = if text.contains([';', '\n']) { text.split([';', '\r', '\n']).collect() } else { text.split(|c: char| c.is_whitespace() || c == ',').collect() };
