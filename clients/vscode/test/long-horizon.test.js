@@ -287,6 +287,34 @@ test('a finished task offers Pass and Miss without waiting for an answer, and a 
   assert.deepEqual(s.told.at(-1).buttons, []);
 });
 
+test('Finish asks Pass or Miss first, and closing the question finishes nothing', async (t) => {
+  const task = { id: 9, title: 'Sample task', state: 'review', isolated: false, place: 'terminal', provider: 'claude' };
+  const s = setup(t, { tasks: [task] });
+  s.client.horizonStatus = { auto: true, grading: true };
+  const done = () => s.calls.filter(([verb]) => verb === 'done');
+
+  await s.client.handle({ type: 'finish', id: 9 }, s.webview);
+  assert.deepEqual(s.told.at(-1).buttons.slice(-3), ['Pass', 'Miss', 'Skip']);
+  assert.deepEqual(done(), []);
+
+  s.answers.push('Miss');
+  await s.client.handle({ type: 'finish', id: 9 }, s.webview);
+  assert.deepEqual(done(), [['done', '9', '--miss']]);
+
+  // Skip finishes without a grade, and the notice does not ask again.
+  s.answers.push('Skip');
+  await s.client.handle({ type: 'finishLocal', id: 9 }, s.webview);
+  assert.deepEqual(done().at(-1), ['done', '9']);
+  assert.deepEqual(s.told.at(-1).buttons, []);
+
+  // Turned off in Settings, Finish goes straight on.
+  s.client.look = { parts: { 'msg.grade': false } };
+  const before = s.told.length;
+  await s.client.handle({ type: 'finish', id: 9 }, s.webview);
+  assert.equal(s.told.length, before + 1);
+  assert.deepEqual(s.told.at(-1).buttons, ['Pass', 'Miss']);
+});
+
 test('auto-enable on opt-in, insights, backfill, and greet horizon status', async (t) => {
   const task = { id: 9, title: 'Horizon task', state: 'review', isolated: true, place: 'panel', provider: 'antigravity' };
   const s = setup(t, {

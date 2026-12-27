@@ -844,7 +844,7 @@ class Client {
       ending: new AbortController(), fileRuns: new Set(), dictation: undefined, dictationItem: undefined, dictatingShown: false, speechRecorder: undefined,
       agyHost: undefined, agyPanel: undefined, owners: new Map(), panelStarting: new Set(), agyTabs: new Map(), claudeTabs: new WeakMap(), agyFollow: undefined, followingPanels: false, followPanelsAgain: false,
       reconcilingPanels: false, reconcileTimer: undefined, agyReconcileWoke: false,
-      finishLogs: new Map(), finishingIds: new Set(), finishing: new Map(), pendingFinishes: new Map(), finishQueue: Promise.resolve(), goingOn: new Set(),
+      finishLogs: new Map(), finishingIds: new Set(), gradeSkipped: new Set(), finishing: new Map(), pendingFinishes: new Map(), finishQueue: Promise.resolve(), goingOn: new Set(),
       conflicts: null, conflictsBusy: false, conflictsPending: false, conflictsTimer: undefined, conflictsSig: '',
       codexSeen: relaySetting(vscode, CODEX_SEC, CODEX_KEY), codexWriting: false, codexShown: '', grokShown: '', codexDone: '', codexLastWhy: '', codexAttemptedAt: 0, grokKept: '',
       horizonStatus: undefined, horizonAutoAttempted: new Set(), scheduleTimer: undefined, scheduleTaking: new Set(), runReads: new Map(),
@@ -2290,7 +2290,10 @@ class Client {
     if (!task || !this.guard(VER.finishing, 'Finish')) return;
     if (this.finishingIds.has(id)) return this.finishOutput().show(true);
     const review = ['review', 'needs'].includes(laneOf(task)), wanted = this.finishPush();
-    if (review && (wanted !== 'ask' || !task.isolated)) return this.finishReview(id, { push: wanted === 'push', verdict: opts.verdict });
+    if (review && (wanted !== 'ask' || !task.isolated)) {
+      const verdict = await this.askGrade(task, opts.verdict);
+      return verdict === undefined ? undefined : this.finishReview(id, { push: wanted === 'push', verdict });
+    }
     if (!task.isolated) return void this.info(`task #${id} works in the project folder. Only a task with its own worktree can be finished.`);
     if (!review && IN_SESSION.includes(task.state)) return void this.info(`task #${id} is in a session. Finish it once the session has ended.`);
     const streams = review || this.has('finishVerbose'), checks = Array.isArray(this.details.get(id)?.checks) ? this.details.get(id).checks.length : 0;
@@ -4767,9 +4770,20 @@ class Client {
   }
   canGrade() { return this.horizonOn() && this.horizonStatus?.auto === true && this.horizonStatus.grading === true; }
   gradeTask(id, m = {}) { return this.canGrade() && ['pass', 'miss'].includes(m.verdict) ? this.run(['horizon', 'grade', String(id), m.verdict]) : undefined; }
+  // Asked as Finish is pressed, before anything is done. Closing it leaves the task as it was.
+  // Answers the grade, '' for none, or undefined for no Finish.
+  async askGrade(task, given) {
+    if (['pass', 'miss'].includes(given)) return given;
+    this.gradeSkipped.delete(task.id);
+    if (!this.canGrade() || task.grade || !this.part('msg.grade')) return '';
+    const a = await vscode.window.showInformationMessage(`Finish #${task.id} ${short(task.title)}: was the work good enough?`,
+      { modal: true, detail: 'Long Horizon keeps your answer beside the model and effort it ran with. Skip finishes it without one. Settings can turn this question off.' }, 'Pass', 'Miss', 'Skip');
+    if (a === 'Skip') this.gradeSkipped.add(task.id);
+    return a === 'Skip' ? '' : a ? a.toLowerCase() : undefined;
+  }
   // Says a task is finished. The grade is an offer: nothing waits for it, and closing the notice is an answer.
   finishedNote(id, text, verdict) {
-    if (verdict || !this.canGrade()) return void this.info(text);
+    if (this.gradeSkipped.delete(id) || verdict || !this.canGrade()) return void this.info(text);
     Promise.resolve(this.info(text, 'Pass', 'Miss')).then((a) => (a ? this.gradeTask(id, { verdict: a.toLowerCase() }) : undefined)).catch(() => {});
   }
   // Only once the board has said that nobody chose: until its status is here, a pause someone set is not known.
@@ -4790,6 +4804,7 @@ class Client {
   }
   async horizonInsights(m = {}, w) {
     if (!this.horizonOn() || !this.awake()) return;
+    if (this.canGrade()) await this.runQuiet(['horizon', 'checks', '--json'], 20000).catch(() => {});
     const data = await this.postCli(w, 'longHorizonInsights', ['horizon', 'insights', ...(m.allProjects === true ? ['--all-projects'] : []), '--json'], (d, o) => (d ? { ok: true, data: d } : { ok: false, error: o.ok ? 'Invalid Long Horizon insights response.' : o.error || 'Could not load Long Horizon insights.' }), { timeout: 20000 });
     if (data?.status) this.horizonSet(data.status);
   }
@@ -5077,7 +5092,10 @@ const MESSAGE_HANDLERS = {
   showFinishOutput() { this.finishOutput().show(true); },
   edit(m, w, id) { return id ? this.edit(id, m.changes, w) : undefined; },
   finish(m, _, id) { return id ? this.finishTask(id, { verdict: m.verdict }) : undefined; },
-  finishLocal(m, _, id) { return id ? this.finishReview(id, { push: false, verdict: m.verdict }) : undefined; },
+  async finishLocal(m, _, id) {
+    const task = id && this.task(id), verdict = task && !this.finishingIds.has(id) ? await this.askGrade(task, m.verdict) : '';
+    return task && verdict !== undefined ? this.finishReview(id, { push: false, verdict }) : undefined;
+  },
   resolveConflicts(_, __, id) { return id ? this.resumeFixFinish(id, { prepareConflict: true }) : undefined; },
   reviewOpen(m, _, id) { return id ? vscode.commands.executeCommand(REVIEW_COMMANDS.open, { id, title: m.title }) : undefined; },
   reviewDiffWith(m, _, id) { return id ? vscode.commands.executeCommand(REVIEW_COMMANDS.diffWith, { id, title: m.title }) : undefined; },

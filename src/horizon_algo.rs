@@ -7,7 +7,7 @@
 //! capacity headroom (`remaining_pct > 5`). Advisory/shadow-logged only; never calls models.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketSpec {
@@ -188,6 +188,7 @@ pub struct ModelScoreRow {
     pub episodes: u64, pub passes: u64, pub misses: u64, pub unreviewed: u64, pub metered: u64,
     pub mean_turns_tenths: u64, pub mean_interventions_tenths: u64,
     pub mean_active_secs: Option<u64>, pub mean_tokens: Option<u64>, pub retry_rate_bps: u32,
+    pub trouble: u64, pub checks_passed: u64, pub checks_failed: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +201,7 @@ pub struct EvidenceGap {
 pub struct MethodologyInsights {
     pub policy: String, pub total_episodes: u64, pub settled_episodes: u64, pub metered_episodes: u64,
     pub verdict_episodes: u64, pub passes: u64, pub misses: u64,
+    pub ungraded_trouble: u64, pub ungraded_clean: u64, pub checks_passed: u64, pub checks_failed: u64,
     pub turn_1_count: u64, pub turn_2_3_count: u64, pub turn_4_plus_count: u64, pub tail_turn_share_bps: u32,
     pub delegated_1turn_bps: Option<u32>, pub monolithic_1turn_bps: Option<u32>,
     pub retry_rate_bps: u32, pub escalation_rate_bps: u32, pub limit_hit_rate_bps: u32, pub intervention_rate_bps: u32,
@@ -397,8 +399,33 @@ pub fn evaluate_active_control(m: &ActiveTaskMetrics) -> ControlDirective {
         format!("{} turn(s), {} attempt(s), {} intervention(s).", m.turns, m.attempts, m.human_interventions))
 }
 
+/// Whether the board's own record says that a settled task did not go well: thrown away, failed a check,
+/// given a stronger setting, started over in a new conversation, or taken up again after it was done.
+/// Restarts, turns and a change of account are left out, since a usage limit causes those too.
+/// Weaker than the user's grade, so it is shown beside grades and never counted as one or used for routing.
+fn went_badly(ep: &TelemetryEpisode, redone: bool) -> bool {
+    redone || ep.resolution == "discarded" || ep.checks_failed > 0
+        || (ep.limit_hits == 0 && (ep.model_switches > 0 || ep.effort_escalations > 0))
+}
+
+/// Tasks started over in a new conversation, or put back to work after they had settled.
+fn redone_tasks(episodes: &[TelemetryEpisode]) -> BTreeSet<(&str, u32)> {
+    let (mut settled, mut redone) = (BTreeSet::new(), BTreeSet::new());
+    for ep in episodes {
+        let key = (ep.project_hash.as_str(), ep.task_id);
+        match ep.event_kind.as_str() {
+            "task_settled" => { settled.insert(key); }
+            "task_continued" => { redone.insert(key); }
+            "task_requeued" if settled.contains(&key) => { redone.insert(key); }
+            _ => {}
+        }
+    }
+    redone
+}
+
 #[derive(Default)]
 struct ModelAgg {
+    trouble: u64, checks_passed: u64, checks_failed: u64,
     episodes: u64, passes: u64, misses: u64, unreviewed: u64, metered: u64,
     turns_sum: u64, interventions_sum: u64, active_sum: u64, active_count: u64, tokens_sum: u64, retried: u64,
 }
@@ -421,6 +448,7 @@ impl ModelAgg {
             mean_active_secs: (self.active_count > 0).then(|| div_round_u64(self.active_sum, self.active_count)),
             mean_tokens: (self.metered > 0).then(|| div_round_u64(self.tokens_sum, self.metered)),
             retry_rate_bps: ratio_bps(self.retried, self.episodes),
+            trouble: self.trouble, checks_passed: self.checks_passed, checks_failed: self.checks_failed,
         }
     }
 }
@@ -458,6 +486,8 @@ impl GapAgg {
 /// Aggregates accumulated passive telemetry episodes into closed-loop calibration & methodology insights.
 #[must_use]
 pub fn compute_insights(episodes: &[TelemetryEpisode]) -> MethodologyInsights {
+    let redone = redone_tasks(episodes);
+    let (mut bad_n, mut clean_n, mut chk_ok, mut chk_bad) = (0u64, 0u64, 0u64, 0u64);
     let settled: Vec<&TelemetryEpisode> = episodes.iter().filter(|e| e.event_kind == "task_settled").collect();
     let (mut metered, mut verdict, mut passes, mut misses) = (0u64, 0u64, 0u64, 0u64);
     let (mut t1, mut t23, mut t4p, mut total_turns, mut tail_turns) = (0u64, 0u64, 0u64, 0u64, 0u64);
@@ -508,7 +538,13 @@ pub fn compute_insights(episodes: &[TelemetryEpisode]) -> MethodologyInsights {
         }
         let model = ep.served_model.clone().or_else(|| ep.requested_model.clone()).unwrap_or_else(|| "default".into());
         let effort = ep.effort.clone().unwrap_or_else(|| "default".into());
-        by_model.entry((ep.provider.clone(), model, effort)).or_default().add(ep, is_pass, is_miss, retried);
+        let agg = by_model.entry((ep.provider.clone(), model, effort)).or_default();
+        agg.add(ep, is_pass, is_miss, retried);
+        let bad = went_badly(ep, redone.contains(&(ep.project_hash.as_str(), ep.task_id)));
+        if bad { agg.trouble = agg.trouble.saturating_add(1); }
+        if !reviewed { let n = if bad { &mut bad_n } else { &mut clean_n }; *n = n.saturating_add(1); }
+        if ep.checks_failed > 0 { agg.checks_failed = agg.checks_failed.saturating_add(1); chk_bad = chk_bad.saturating_add(1); }
+        else if ep.checks_passed > 0 { agg.checks_passed = agg.checks_passed.saturating_add(1); chk_ok = chk_ok.saturating_add(1); }
         by_bucket.entry(format!("{}/{}/{}", ep.family, ep.complexity, ep.difficulty)).or_default().add(ep, reviewed, retried);
     }
 
@@ -522,6 +558,7 @@ pub fn compute_insights(episodes: &[TelemetryEpisode]) -> MethodologyInsights {
     MethodologyInsights {
         policy: ALGO_POLICY.into(), total_episodes: episodes.len() as u64, settled_episodes: settled_len,
         metered_episodes: metered, verdict_episodes: verdict, passes, misses,
+        ungraded_trouble: bad_n, ungraded_clean: clean_n, checks_passed: chk_ok, checks_failed: chk_bad,
         turn_1_count: t1, turn_2_3_count: t23, turn_4_plus_count: t4p, tail_turn_share_bps: ratio_bps(tail_turns, total_turns),
         delegated_1turn_bps: (del_t > 0).then(|| ratio_bps(del_1, del_t)),
         monolithic_1turn_bps: (mono_t > 0).then(|| ratio_bps(mono_1, mono_t)),
@@ -759,6 +796,13 @@ mod tests {
         assert_eq!((ins.delegated_1turn_bps, ins.monolithic_1turn_bps, ins.retry_token_share_bps, ins.brier_score_micro), (Some(10_000), Some(0), Some(8_000), Some(145_000)));
         // 1 of 3 unreviewed (33%) must not falsely trigger >=50% grading prompt.
         let mut ep3 = ep1.clone(); ep3.task_id = 3; ep3.verdict = None;
+        // Ungraded work is told apart by the board's own record, and that never becomes a grade.
+        let mut ep4 = ep3.clone(); ep4.task_id = 4; ep4.checks_failed = 1;
+        let mut ep5 = ep3.clone(); ep5.task_id = 5;
+        let mut again = ep5.clone(); again.event_kind = "task_requeued".into();
+        let ins = compute_insights(&[ep3.clone(), ep4, ep5, again]);
+        assert_eq!((ins.ungraded_clean, ins.ungraded_trouble, ins.verdict_episodes), (1, 2, 0));
+        assert_eq!((ins.checks_passed, ins.checks_failed, ins.model_scorecard[0].trouble), (2, 1, 2));
         assert!(!compute_insights(&[ep1, ep2, ep3]).top_evidence_gaps[0].next_step.starts_with("Grade pending"));
     }
 }

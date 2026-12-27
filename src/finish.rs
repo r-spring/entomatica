@@ -1164,6 +1164,8 @@ pub fn finish(db: &mut Board, id: u32, o: &Options) -> Result<()> {
     let _ = db.set_fact(id, "finish", &json!({"ok": true, "at": utime::now_u64(), "text": text}).to_string());
     println!("{text}");
     crate::horizon::capture_outcome_warn(db, id, "finished", o.verdict.as_deref(), o.evidence.as_deref(), pre_worktree.as_deref());
+    // The checks of tasks finished earlier have ended by now. Without gh or a network they wait for the next time.
+    let _ = crate::horizon::read_remote_checks(db);
     context_write_back(db, id);
     if let Some(dest) = vault_dest {
         let g = Git::new(&db.project);

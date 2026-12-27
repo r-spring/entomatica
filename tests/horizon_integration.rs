@@ -641,6 +641,9 @@ fn passive_telemetry_off_by_default_then_advise_control_insights_and_backfill() 
     assert_eq!((&rec["interrupted"], &rec["human_review"]["verdict"]), (&Value::Bool(false), &Value::from("pass")));
     assert_eq!(counts(), (4, 3, 1));
 
+    // That task waits for GitHub's checks. This project has no remote, so asking says so and starts nothing.
+    assert!(env.run_err(&["horizon", "checks"]).contains("no Git remote named origin"));
+
     // Confirm no raw prompt text leaked into telemetry JSONL.
     let mut all_text = String::new();
     for entry in fs::read_dir(&tel_dir).unwrap().flatten() {

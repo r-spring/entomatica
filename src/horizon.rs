@@ -39,6 +39,11 @@ const FACT_DIFF: &str = "horizon_diff";
 pub const FACT_GRADE: &str = "horizon_grade";
 const EV_SETTLED: &str = "task_settled";
 const EV_GRADED: &str = "task_graded";
+const EV_CHECKED: &str = "task_checked";
+/// What the project's own checks on GitHub said of the commit a task was finished at: `passed`, `failed` or `unclear`.
+const FACT_REMOTE_CHECKS: &str = "horizon_remote_checks";
+/// How long after its Finish a task's result is still looked for.
+const REMOTE_CHECKS_SECS: u64 = 14 * 86_400;
 pub const LEGACY_PREF_META: &str = "ui.horizon";
 const TELEMETRY_SCHEMA_VERSION: u32 = 1;
 const TELEMETRY_MAX_BYTES: u64 = 10 * 1024 * 1024;
@@ -372,6 +377,76 @@ fn normalize_resolution_name(raw: &str) -> Result<&'static str> {
         other => bail!("Unknown horizon resolution {other:?}"),
     }
 }
+/// Each commit GitHub has finished checking, newest first, and whether every run on it passed.
+fn checked_commits(runs: &Value) -> Vec<(String, bool)> {
+    let mut by_sha: Vec<(String, Option<bool>, bool)> = Vec::new();
+    for run in runs.as_array().into_iter().flatten() {
+        let Some(sha) = run["headSha"].as_str().filter(|s| !s.is_empty()) else { continue };
+        let at = by_sha.iter().position(|c| c.0 == sha).unwrap_or_else(|| { by_sha.push((sha.to_owned(), None, false)); by_sha.len() - 1 });
+        if run["status"] != "completed" { by_sha[at].2 = true; continue; }
+        match run["conclusion"].as_str() {
+            Some("success") => by_sha[at].1 = Some(by_sha[at].1.unwrap_or(true)),
+            Some("failure" | "timed_out" | "startup_failure") => by_sha[at].1 = Some(false),
+            _ => {}
+        }
+    }
+    by_sha.into_iter().filter(|c| !c.2).filter_map(|(sha, passed, _)| Some((sha, passed?))).collect()
+}
+
+/// A failure counts against a task only when the commit checked before it had passed: otherwise it may be another task's.
+fn result_at(commits: &[(String, bool)], sha: &str) -> Option<&'static str> {
+    let at = commits.iter().position(|c| c.0.starts_with(sha))?;
+    if commits[at].1 { return Some("passed"); }
+    Some(if commits.get(at + 1).is_some_and(|before| before.1) { "failed" } else { "unclear" })
+}
+
+/// The branch and commit in a finish record, `entomatica/7 into main at 1a2b3c4, and pushed to origin/main`.
+fn landed_at(record: &str) -> Option<(&str, &str)> {
+    let (onto, rest) = record.split_once(" into ")?.1.split_once(" at ")?;
+    let sha = &rest[..rest.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(rest.len())];
+    (sha.len() >= 7).then_some((onto, sha))
+}
+
+/// Asks GitHub how its checks went for finished tasks that changed something, and keeps each answer once.
+/// Asks nothing when no task is waiting for one.
+pub fn read_remote_checks(db: &Board) -> Result<Value> {
+    let (mut recorded, mut waiting) = (0u32, 0u32);
+    if !auto_enabled(db) { return Ok(json!({ "recorded": recorded, "waiting": waiting })); }
+    let since = i64::try_from(now_u64().saturating_sub(REMOTE_CHECKS_SECS)).unwrap_or(0);
+    let rows: Vec<(u32, String)> = db.conn().prepare(
+        "SELECT e.task, e.data FROM events e JOIN tasks t ON t.id=e.task JOIN facts d ON d.task=e.task AND d.key=?1 \
+         WHERE t.state='done' AND e.kind='finish' AND e.at>=?2 AND e.data LIKE '% into % at %' \
+         AND NOT EXISTS(SELECT 1 FROM facts f WHERE f.task=e.task AND f.key=?3) ORDER BY e.id",
+    )?.query_map(rusqlite::params![FACT_DIFF, since, FACT_REMOTE_CHECKS], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut by_branch: BTreeMap<String, BTreeMap<u32, String>> = BTreeMap::new();
+    for (id, record) in &rows {
+        if let Some((onto, sha)) = landed_at(record) { by_branch.entry(onto.to_owned()).or_default().insert(*id, sha.to_owned()); }
+    }
+    let dir = horizon_dir();
+    for (onto, tasks) in by_branch {
+        let remote = git_cmd(&db.project).args(["config", "--get", &format!("branch.{onto}.remote")]).output().ok().filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).filter(|r| !r.is_empty()).unwrap_or_else(|| "origin".into());
+        let client = crate::pr::Client::detect(&db.project, &remote, None, crate::pr::Tools::default())?.with_timeout(Duration::from_secs(10));
+        let Some(runs) = client.push_runs(&onto)? else { continue };
+        let commits = checked_commits(&runs);
+        let settled = read_telemetry_file_counted(&telemetry_path(&dir, &db.project)).0;
+        for (id, sha) in tasks {
+            let Some(result) = result_at(&commits, &sha) else { waiting += 1; continue };
+            if result != "unclear" {
+                let Some(ep) = settled.iter().rev().find(|e| e.event_kind == EV_SETTLED && e.task_id == id) else { continue };
+                let (ok, bad) = if result == "passed" { (1, 0) } else { (0, 1) };
+                append_telemetry_episode(&dir, &db.project, &TelemetryEpisode {
+                    event_kind: EV_CHECKED.into(), recorded_at_secs: now_u64(),
+                    checks_passed: ep.checks_passed.saturating_add(ok), checks_failed: ep.checks_failed.saturating_add(bad), ..ep.clone()
+                })?;
+                recorded += 1;
+            }
+            db.set_fact(id, FACT_REMOTE_CHECKS, result)?;
+        }
+    }
+    Ok(json!({ "recorded": recorded, "waiting": waiting }))
+}
+
 fn normalize_verdict(raw: &str) -> &'static str { if matches!(raw.trim().to_ascii_lowercase().as_str(), "pass" | "passed") { "pass" } else { "fail" } }
 fn opt_non_empty(s: &str) -> Option<String> { let t = s.trim(); (!t.is_empty()).then(|| t.to_string()) }
 
@@ -423,7 +498,7 @@ fn read_prompt_flag(p: &CliArgs, usage: &str) -> Result<String> {
 /// CLI handler for `entomatica horizon <subcommand> ...`.
 pub fn cli_horizon(db: &mut Board, args: &[String]) -> Result<i32> {
     let Some((sub, rest)) = args.split_first() else {
-        bail!("Use horizon status|toggle|preview|advise|control|insights|backfill|grade|queue|local|attach|brief|pending|review|suggest ...");
+        bail!("Use horizon status|toggle|preview|advise|control|insights|backfill|checks|grade|queue|local|attach|brief|pending|review|suggest ...");
     };
     let dir = horizon_dir();
     match sub.as_str() {
@@ -559,9 +634,16 @@ pub fn cli_horizon(db: &mut Board, args: &[String]) -> Result<i32> {
                     format!("  Turns: 1-turn={}, 2-3={}, 4+={} (tail share {}.{:02}%)", insights.turn_1_count, insights.turn_2_3_count, insights.turn_4_plus_count, insights.tail_turn_share_bps / 100, insights.tail_turn_share_bps % 100),
                     format!("  Retries: {}.{:02}% · Interventions: {}.{:02}% · Limit hits: {}.{:02}%", insights.retry_rate_bps / 100, insights.retry_rate_bps % 100, insights.intervention_rate_bps / 100, insights.intervention_rate_bps % 100, insights.limit_hit_rate_bps / 100, insights.limit_hit_rate_bps % 100),
                 ];
+                out.push(format!("  Without a grade: {} with a sign of trouble, {} without. GitHub or local checks: {} passed, {} failed", insights.ungraded_trouble, insights.ungraded_clean, insights.checks_passed, insights.checks_failed));
                 for g in &insights.top_evidence_gaps { out.push(format!("  Gap {}: {} ep, {} unreviewed, {} retried — {}", g.bucket_key, g.episodes, g.unreviewed, g.retried, g.next_step)); }
                 out.join("\n")
             })?;
+        }
+        "checks" => {
+            let p = parse_args(rest, &[], &["--json"])?;
+            ensure!(p.positional.is_empty(), "Use horizon checks [--json]");
+            let got = read_remote_checks(db)?;
+            emit(p.has("--json"), &got, || format!("Kept GitHub's check result for {} finished task(s). {} still waiting.", got["recorded"], got["waiting"]))?;
         }
         "grade" => {
             const USAGE: &str = "Use horizon grade ID pass|miss [--evidence TEXT] [--json]";
@@ -679,13 +761,17 @@ fn telemetry_jsonl_files(dir: &Path) -> Vec<PathBuf> {
     paths.sort(); paths
 }
 fn count_other_telemetry_lines(dir: &Path, skip: &Path) -> u64 { telemetry_jsonl_files(dir).into_iter().filter(|p| p != skip).map(|p| count_jsonl_lines(&p)).fold(0u64, u64::saturating_add) }
-/// Puts each later grade on the settled record it is about. One whose settled record was rotated
+/// Puts each later grade or check result on the settled record it is about. One whose settled record was rotated
 /// away stands in for it, being a full copy.
 fn fold_grades(episodes: Vec<TelemetryEpisode>) -> Vec<TelemetryEpisode> {
     let mut out: Vec<TelemetryEpisode> = Vec::with_capacity(episodes.len());
     for mut ep in episodes {
-        if ep.event_kind != EV_GRADED { out.push(ep); continue; }
+        // Records from before 0.32.3 call work interrupted when Finish itself had stopped the session.
+        if ep.event_kind == EV_SETTLED && matches!(ep.resolution.as_str(), "finished" | "merged") { ep.interrupted = false; }
+        let checked = ep.event_kind == EV_CHECKED;
+        if !checked && ep.event_kind != EV_GRADED { out.push(ep); continue; }
         match out.iter_mut().rev().find(|e| e.event_kind == EV_SETTLED && e.task_id == ep.task_id && e.project_hash == ep.project_hash) {
+            Some(settled) if checked => { settled.checks_passed = ep.checks_passed; settled.checks_failed = ep.checks_failed; }
             Some(settled) => { settled.verdict = ep.verdict; settled.interrupted = false; }
             None => { ep.event_kind = EV_SETTLED.into(); out.push(ep); }
         }
@@ -1206,4 +1292,34 @@ fn commits_made(reflog: &str) -> Vec<&str> {
     }
     made.truncate(200);
     made
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_red_commit_counts_only_after_a_green_one() {
+        let run = |sha: &str, status: &str, conclusion: &str| json!({ "headSha": sha, "status": status, "conclusion": conclusion });
+        let commits = checked_commits(&json!([
+            run("ffff0000", "in_progress", ""), run("eeee0000", "completed", "failure"), run("dddd0000", "completed", "failure"),
+            run("dddd0000", "completed", "success"), run("cccc0000", "completed", "cancelled"), run("bbbb0000", "completed", "success"),
+        ]));
+        let said = ["ffff000", "eeee000", "dddd000", "cccc000", "bbbb000", "aaaa000"].map(|sha| result_at(&commits, sha));
+        assert_eq!(said, [None, Some("unclear"), Some("failed"), None, Some("passed"), None]);
+        assert_eq!(landed_at("entomatica/7 into main at 1a2b3c4, and pushed to origin/main"), Some(("main", "1a2b3c4")));
+        assert_eq!(landed_at("stopped while running the checks"), None);
+    }
+
+    #[test]
+    fn a_check_result_joins_the_settled_record_and_keeps_its_grade() {
+        let ep = |kind: &str| TelemetryEpisode { event_kind: kind.into(), task_id: 7, resolution: "finished".into(), ..Default::default() };
+        let folded = fold_grades(vec![
+            TelemetryEpisode { interrupted: true, ..ep(EV_SETTLED) },
+            TelemetryEpisode { verdict: Some("pass".into()), ..ep(EV_GRADED) },
+            TelemetryEpisode { checks_failed: 1, ..ep(EV_CHECKED) },
+        ]);
+        assert_eq!(folded.len(), 1);
+        assert_eq!((folded[0].verdict.as_deref(), folded[0].checks_failed, folded[0].interrupted), (Some("pass"), 1, false));
+    }
 }

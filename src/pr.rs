@@ -581,6 +581,12 @@ impl Client {
     pub fn with_timeout(mut self, timeout: Duration) -> Client { self.timeout = timeout; self }
     pub fn with_bitbucket_auth(mut self, auth: BitbucketAuth) -> Client { self.auth = Some(auth); self.resolved_auth = OnceLock::new(); self }
     fn host(&self) -> Host { self.repo.host }
+    /// GitHub's runs for pushes to `branch`, newest first. Reads only. None where the remote is not GitHub.
+    pub fn push_runs(&self, branch: &str) -> Result<Option<Value>> {
+        if self.host() != Host::Github { return Ok(None); }
+        let said = self.cli(&argv!["run", "list", format!("--branch={branch}"), "--event=push", "--limit=200", "--json=headSha,status,conclusion"], None)?;
+        Ok(Some(parse_json(&said, "gh run list", Host::Github)?))
+    }
     fn cli(&self, args: &[String], input: Option<&[u8]>) -> Result<String> {
         let host = self.host();
         // Where there are several remotes these choose one by themselves: the one that was named is it.

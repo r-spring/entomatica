@@ -226,6 +226,7 @@
 
     { "id": "msg.needsYou", "name": "A task needs your answer", "tip": "VS Code’s setting Entomatica › Notifications turns all of these off" },
     { "id": "msg.finished", "name": "A task is ready for review" },
+    { "id": "msg.grade", "name": "Finish asks Pass or Miss first", "tip": "Asked while Long Horizon capture is on. Without it, the notice after Finish still offers both" },
     { "id": "msg.failed", "name": "A task failed or stopped" },
     { "id": "msg.limit", "name": "A task stopped at a usage limit" },
 
