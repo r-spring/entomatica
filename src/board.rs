@@ -64,7 +64,7 @@ const READY: &str = "(tasks.needs='' OR NOT EXISTS(SELECT 1 FROM tasks d WHERE d
 const NOT_WAITING: &str = "NOT EXISTS(SELECT 1 FROM facts f WHERE f.task=tasks.id AND f.key='schedule' AND json_valid(f.value) AND coalesce(json_extract(f.value,'$.at'),0) > unixepoch())";
 const COLUMNS: &str = "id,attempt,state,attention,(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='background' AND json_valid(f.value) AND json_extract(f.value,'$.attempt')=tasks.attempt),(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='agents.open' AND json_valid(f.value) AND json_extract(f.value,'$.attempt')=tasks.attempt)";
 const TASK_BASE: &str = "id,title,isolated,state,attempt,pid,exit_code,updated,prompt,provider,model,effort,account,permission,place,parent,session,attention,line,stopped,created,began,turned,flag,needs,reports";
-const SNAPSHOT_FACT_KEYS: &str = "'checks.state','checks','todos','untitled','deliver','delivery','delivery.count','turn.over','agents.open','schedule','delegation','delegation.opener','delegation.holder','background','said','goal_mode','swarm_mode','agy.orchestrator','ultracode'";
+const SNAPSHOT_FACT_KEYS: &str = "'checks.state','checks','todos','untitled','deliver','delivery','delivery.count','turn.over','agents.open','schedule','delegation','delegation.opener','delegation.holder','background','said','goal_mode','swarm_mode','agy.orchestrator','ultracode','horizon_grade'";
 
 pub struct Board { pub project: PathBuf, state: PathBuf, db: Connection }
 
@@ -93,6 +93,7 @@ pub struct Task {
     #[serde(skip_serializing_if = "std::ops::Not::not")] pub goal_mode: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")] pub swarm_mode: bool,
     #[serde(skip_serializing_if = "Option::is_none")] pub agy_orchestrator: Option<Value>,
+    #[serde(skip_serializing_if = "String::is_empty")] pub grade: String,
     #[serde(skip)] hold: Option<Value>, #[serde(skip)] agents: Value, #[serde(skip)] held_by: Option<String>,
     #[serde(skip)] reports: bool, #[serde(skip)] counted: Count, #[serde(skip)] turn_over: bool, #[serde(skip)] agents_open: i64,
 }
@@ -295,6 +296,7 @@ fn apply_fact(t: &mut Task, key: &str, val: String) {
         "swarm_mode" => t.swarm_mode = val == "1",
         "agy.orchestrator" => t.agy_orchestrator = parse_obj(Some(val)),
         "ultracode" => t.ultracode = val,
+        "horizon_grade" => t.grade = val,
         _ => {}
     }
 }

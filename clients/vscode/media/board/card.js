@@ -223,6 +223,7 @@ function resumeHint(t) {
     : t.state !== "done" && (t.provider === "claude" || t.place === "panel") ? `Go on with the same conversation in ${placeWords(t)}: it is opened again and sent “Resume.” as your message`
     : `Open the same conversation again in ${placeWords(t)}. Nothing is sent.`;
 }
+const grading = () => state.longHorizon === true && state.horizon?.auto === true && state.horizon?.grading === true;
 function cardActions(t, full) {
   const main = [], card = [], rest = [], asks = isRunning(t) && t.attention === "asked", lead = asks ? "b-pri" : "b-sec";
   const inReview = columnOf(t) === "review", needsYou = columnOf(t) === "needs-input", stage = finishing() && state.finishing?.[t.id];
@@ -254,6 +255,11 @@ function cardActions(t, full) {
       ? "Open Grok’s panel, at the conversation it has in front. Resume opens this one again."
       : `Open this conversation in ${panelName(t)}, to read it or to write to it. Nothing is sent.`));
     main.push(resume());
+  }
+  if (t.state === "done" && grading()) {
+    const grade = (word, label = word) => act(label, "grade", `${word === "Pass" ? "The work was good" : "The work was not good enough"}. Long Horizon keeps your answer beside the model and effort it ran with. Optional, and you can change it later.`, "b-sec", word === "Pass" ? "done" : "x", { verdict: word.toLowerCase() });
+    if (!t.grade) main.push(grade("Pass"), grade("Miss"));
+    else rest.push(t.grade === "pass" ? grade("Miss", "Change grade to Miss") : grade("Pass", "Change grade to Pass"));
   }
   if (inReview && isRunning(t)) main.push(resume());
   const carryOn = mayCarryOn(t) ? carryOnButton(t) : null, limited = t.flag === "limited";
@@ -372,6 +378,7 @@ function noticeChips(t) {
     if (t.checks === "passed") chips.push(asPart("card.checks", chipEl("Checks passed", "ok", "Its checks passed the last time they ran")));
     else if (t.checks === "failed") chips.push(asPart("card.checks", chipEl("Checks failed", "err", "A check failed the last time they ran. Its card shows what it said.")));
   }
+  if (t.state === "done" && t.grade && grading() && partOn("card.grade")) chips.push(asPart("card.grade", t.grade === "pass" ? chipEl("Pass", "ok", "You graded this task Pass") : chipEl("Miss", "err", "You graded this task Miss")));
   if (partOn("card.pr") && typeof BoardPr === "object") chips.push(...BoardPr.chips(t).slice(0, 1).map((chip) => asPart("card.pr", chip)));
   if (t.state !== "done" && !state.finishing?.[t.id]) {
     const finLog = state.finishLogs?.[t.id], finFact = detailOf(t)?.finish;
