@@ -494,7 +494,7 @@ jobs:
             printf '%s\n' "$view_out" >&2
             exit 1
           fi
-          npm publish "${tgz_files[0]}"
+          npm publish "./${tgz_files[0]}"
 
   # crates.io trusts this workflow by name (its "trusted publishing"), so no secret is kept here. It
   # takes that only for a crate that exists, so the first version is published by hand, and then the
