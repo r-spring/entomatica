@@ -4646,7 +4646,9 @@ class Client {
     if (m.digest && made.digest !== m.digest) return no(`Entomatica: plan "${file}" has changed since its preview, or its values have, so nothing was queued. Preview it again, then Run plan.`);
     if (m.hash && made.plan_hash !== m.hash) return no(`Entomatica: plan "${file}" has changed since you opened it, so nothing was queued. Open it again from Run a plan\u2026`);
     if (!validNonFlag(made.snapshot)) return no(`Entomatica: approving plan "${file}" did not say where its copy is, so nothing was queued.`);
-    const launched = await this.runQuiet(['plans', 'run', made.snapshot.trim(), '--json'], 30000);
+    const ran = Array.isArray(made.ran) ? made.ran.filter(Number.isInteger) : [];
+    if (ran.length && !(await this.confirmModal(`Plan "${file}" was run before. Add its tasks a second time?`, `Its last run is ${ran.map((n) => `#${n}`).join(', ')} on the board.`, 'Run again'))) return undefined;
+    const launched = await this.runQuiet(['plans', 'run', made.snapshot.trim(), ...(ran.length ? ['--again'] : []), '--json'], 30000);
     if (!launched.ok) return no(`Entomatica: plan "${file}" was not run. ${launched.error}`);
     let count = 0;
     try { count = Object.keys(JSON.parse(launched.stdout).created).length; } catch { /* said without a number */ }

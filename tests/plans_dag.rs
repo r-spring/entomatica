@@ -5,7 +5,7 @@
 
 use entomatica::{dag, plans};
 
-use dag::{Dag, Error as DagError, Task, Wait};
+use dag::{Dag, Error as DagError, Task};
 use entomatica::vault::sha256_hex;
 use plans::{
     approve, archive_plan, archive_plan_with_snapshot, find_plans, load_checks, parse,
@@ -14,7 +14,6 @@ use plans::{
     InputValue, Values, DEFAULT_DELEGATION, MOST_DEPTH,
 };
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
@@ -48,16 +47,13 @@ fn v1_plan_validation_serialization_interpolation_and_refusals() {
         "review": "checks",
         "account": "alice",
         "model": "opus",
-        "max_running": 2,
-        "resources": { "build": 2 },
         "vars": { "mods": "alpha, beta", "note": "strict" },
         "steps": [
             {
                 "id": "prep",
                 "title": "Prepare {{note}}",
                 "goal": "Prepare workspace with {{note}} rules.",
-                "checks": ["lint"],
-                "resources": ["build"]
+                "checks": ["lint"]
             },
             {
                 "id": "fix",
@@ -67,8 +63,7 @@ fn v1_plan_validation_serialization_interpolation_and_refusals() {
                 "checks": ["unit"],
                 "after": ["prep"],
                 "each": "mods",
-                "as": "mod",
-                "resources": ["build"]
+                "as": "mod"
             }
         ]
     });
@@ -198,8 +193,7 @@ fn v2_input_snapshot_untracked_bytes_and_tamper_detection() {
     let run = run_plan(project, &snap, &checks, sha256_hex).expect("run uses snapshotted bytes");
     assert_eq!(run.specs.len(), 2);
     assert!(run.specs[0].prompt.contains("inputs"));
-    let sched = run.schedule().expect("run schedule");
-    assert_eq!(sched.ready(&[], &[], &BTreeMap::new(), 2).launch, vec!["impl[1]", "impl[2]"]);
+    assert_eq!(run.waves[0], vec!["impl[1]", "impl[2]"]);
 
     // Check definition altered after approval -> run_plan refuses!
     let mut mutated_checks = checks.clone();
@@ -420,15 +414,15 @@ fn may_open_coordinator_steps_and_delegation_ceilings() {
 }
 
 #[test]
-fn dag_cycle_detection_topo_order_resource_gates_and_waves() {
+fn dag_cycle_detection_topo_order_and_waves() {
     // 1. Cycle detection (with non-cycle tail node to verify cycle extraction strips stem).
     let cyclic = vec![
-        Task { id: "tail".into(), after: vec!["a".into()], needs: vec![] },
-        Task { id: "a".into(), after: vec!["c".into()], needs: vec![] },
-        Task { id: "b".into(), after: vec!["a".into()], needs: vec![] },
-        Task { id: "c".into(), after: vec!["b".into()], needs: vec![] },
+        Task { id: "tail".into(), after: vec!["a".into()] },
+        Task { id: "a".into(), after: vec!["c".into()] },
+        Task { id: "b".into(), after: vec!["a".into()] },
+        Task { id: "c".into(), after: vec!["b".into()] },
     ];
-    match Dag::new(&cyclic, &BTreeMap::new()).unwrap_err() {
+    match Dag::new(&cyclic).unwrap_err() {
         DagError::Cycle(path) => {
             assert_eq!(path.first(), path.last());
             assert_eq!(path.len(), 4); // a -> b -> c -> a (no tail!)
@@ -439,73 +433,25 @@ fn dag_cycle_detection_topo_order_resource_gates_and_waves() {
 
     // Self-wait refused.
     assert_eq!(
-        Dag::new(&[Task { id: "x".into(), after: vec!["x".into()], needs: vec![] }], &BTreeMap::new()).unwrap_err(),
+        Dag::new(&[Task { id: "x".into(), after: vec!["x".into()] }]).unwrap_err(),
         DagError::SelfWait("x".into())
     );
 
     // 2. Deterministic topological order (ties broken by declaration index, NOT alphabetical).
-    let mut caps = BTreeMap::new();
-    caps.insert("gpu".into(), 1);
-    caps.insert("db".into(), 1);
-    caps.insert("build".into(), 2);
-
     let tasks = vec![
-        Task { id: "zebra".into(), after: vec![], needs: vec!["gpu".into()] },
-        Task { id: "alpha".into(), after: vec![], needs: vec!["gpu".into()] },
-        Task { id: "mid-1".into(), after: vec![], needs: vec!["build".into()] },
-        Task { id: "mid-2".into(), after: vec![], needs: vec!["build".into()] },
-        Task { id: "mid-3".into(), after: vec![], needs: vec!["build".into()] },
-        Task { id: "finish".into(), after: vec!["zebra".into(), "alpha".into()], needs: vec!["db".into()] },
+        Task { id: "zebra".into(), after: vec![] },
+        Task { id: "alpha".into(), after: vec![] },
+        Task { id: "mid-1".into(), after: vec![] },
+        Task { id: "finish".into(), after: vec!["zebra".into(), "alpha".into()] },
     ];
-    let g = Dag::new(&tasks, &caps).unwrap();
-    assert_eq!(g.len(), 6);
+    let g = Dag::new(&tasks).unwrap();
+    assert_eq!(g.len(), 4);
     assert!(!g.is_empty());
-    assert_eq!(g.order(), vec!["zebra", "alpha", "mid-1", "mid-2", "mid-3", "finish"]);
+    assert_eq!(g.order(), vec!["zebra", "alpha", "mid-1", "finish"]);
 
-    // 3. Ready set with resource gates + slot limit + external held locks.
-    let mut held = BTreeMap::new();
-    held.insert("build".into(), 1); // 1 of 2 build slots already held externally
-    let r = g.ready(&[], &["zebra"], &held, 3);
-    // zebra runs (holds gpu:1, uses 1 of 3 slots).
-    // alpha blocked by gpu; mid-1 launches (takes 2nd build slot, 2nd running slot);
-    // mid-2 & mid-3 blocked by build; finish blocked by deps.
-    assert_eq!(r.launch, vec!["mid-1"]);
-    assert_eq!(
-        r.waiting,
-        vec![
-            ("alpha", Wait::Resource("gpu")),
-            ("mid-2", Wait::Resource("build")),
-            ("mid-3", Wait::Resource("build")),
-        ]
-    );
-
-    // Slot limit enforcement when resources are free.
-    let r2 = g.ready(&["zebra", "alpha"], &[], &BTreeMap::new(), 2);
-    assert_eq!(r2.launch, vec!["mid-1", "mid-2"]);
-    assert_eq!(
-        r2.waiting,
-        vec![("mid-3", Wait::Resource("build")), ("finish", Wait::Slots)]
-    );
-
-    // 4. Dry-run wave schedule preview (slots = 3, all resources free).
-    // Wave 1: zebra (gpu), mid-1 (build 1/2), mid-2 (build 2/2). (alpha waits gpu, mid-3 waits build)
-    // Wave 2: alpha (gpu), mid-3 (build 1/2). (finish waits alpha)
-    // Wave 3: finish (db).
-    assert_eq!(
-        g.waves(3),
-        vec![
-            vec!["zebra", "mid-1", "mid-2"],
-            vec!["alpha", "mid-3"],
-            vec!["finish"],
-        ]
-    );
-
-    // Over-capacity single task refused cleanly.
-    let impossible = vec![Task { id: "huge".into(), after: vec![], needs: vec!["gpu".into(), "gpu".into()] }];
-    assert_eq!(
-        Dag::new(&impossible, &caps).unwrap_err(),
-        DagError::OverCapacity { task: "huge".into(), resource: "gpu".into(), need: 2, capacity: 1 }
-    );
+    // 3. What could run side by side, with room for all and with two slots.
+    assert_eq!(g.waves(4), vec![vec!["zebra", "alpha", "mid-1"], vec!["finish"]]);
+    assert_eq!(g.waves(2), vec![vec!["zebra", "alpha"], vec!["mid-1", "finish"]]);
 }
 
 #[test]
@@ -590,22 +536,6 @@ fn review_regressions_plans_and_dag() {
         assert_ne!(slug, reserved.to_ascii_lowercase(), "reserved slug not escaped: {reserved}");
         assert!(safe_rel(&format!("{slug}.plan.json")), "slug not safe_rel: {slug}");
     }
-
-    // 5. dag::ready does not double-count duplicate names in running; unknown names still take a slot.
-    let mut caps = BTreeMap::new();
-    caps.insert("build".into(), 2);
-    let tasks = vec![
-        Task { id: "a".into(), after: vec![], needs: vec!["build".into()] },
-        Task { id: "b".into(), after: vec![], needs: vec!["build".into()] },
-        Task { id: "c".into(), after: vec![], needs: vec![] },
-    ];
-    let g = Dag::new(&tasks, &caps).unwrap();
-    let r = g.ready(&[], &["a", "a"], &BTreeMap::new(), 2);
-    assert_eq!(r.launch, vec!["b"]);
-    assert_eq!(r.waiting, vec![("c", Wait::Slots)]);
-    let r_unknown = g.ready(&[], &["external"], &BTreeMap::new(), 2);
-    assert_eq!(r_unknown.launch, vec!["a"]);
-    assert_eq!(r_unknown.waiting, vec![("b", Wait::Slots), ("c", Wait::Slots)]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -812,4 +742,39 @@ fn a_run_that_cannot_be_right_queues_nothing() {
     write_file(&project.join(".entomatica/plans/shared/ship.plan.json"), format!("{plan} ").as_bytes());
     assert!(refused(&project, &["plans", "run", &snapshot]).contains("changed after approval"));
     assert!(queued(&project).is_empty());
+}
+
+// They never held a task back, so they are gone. A plan that still has them runs, and says so.
+#[test]
+fn a_plan_with_the_old_limits_still_runs_and_is_told_they_do_nothing() {
+    let (_temp, project) = board_with(&json!({
+        "v": 1, "name": "Ship it", "review": "model", "provider": "claude", "max_running": 1, "resources": { "gpu": 1 },
+        "steps": [
+            { "id": "one", "title": "One", "goal": "Begin", "resources": ["gpu"] },
+            { "id": "two", "title": "Two", "goal": "Go on", "resources": ["gpu"] }
+        ]
+    }));
+    let shown = said(&project, &["plans", "preview", "ship.plan.json"]);
+    assert!(shown.contains("\"max_running\" and \"resources\" do nothing"), "{shown}");
+    let plan: serde_json::Value = serde_json::from_str(&said(&project, &["plans", "preview", "ship.plan.json", "--json"])).unwrap();
+    assert_eq!(plan["waves"], json!([["one", "two"]]));
+    said(&project, &["plans", "run", &approved(&project, &[])]);
+    assert_eq!(queued(&project).len(), 2);
+}
+
+#[test]
+fn a_plan_is_run_a_second_time_only_when_that_is_asked_for() {
+    let (_temp, project) = board_with(&json!({
+        "v": 1, "name": "Ship it", "review": "model", "provider": "claude",
+        "steps": [{ "id": "one", "title": "One", "goal": "Begin" }]
+    }));
+    let snapshot = approved(&project, &[]);
+    said(&project, &["plans", "run", &snapshot]);
+    let why = refused(&project, &["plans", "run", &snapshot]);
+    assert!(why.contains("#1") && why.contains("--again"), "{why}");
+    let approval: serde_json::Value = serde_json::from_str(&said(&project, &["plans", "approve", "ship.plan.json", "--json"])).unwrap();
+    assert_eq!(approval["ran"], json!([1]));
+    assert_eq!(queued(&project).len(), 1);
+    said(&project, &["plans", "run", &snapshot, "--again"]);
+    assert_eq!(queued(&project).len(), 2);
 }

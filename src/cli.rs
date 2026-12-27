@@ -1870,6 +1870,9 @@ fn cmd_profiles(db: &mut Board, args: &[OsString]) -> Result<()> {
     Ok(())
 }
 
+/// The tasks that earlier runs of what was approved have added, those deleted since left out.
+fn ran_as(db: &Board, digest: &str) -> Result<Vec<u32>> { Ok(db.facts("plan.run")?.into_iter().filter(|(_, of)| of == digest).map(|(id, _)| id).collect()) }
+
 fn cmd_plans(db: &mut Board, args: &[OsString]) -> Result<()> {
     let (sub, rest) = parse_sub(args, "plans list|preview|approve|run|archive|resolve-path|plan-first|dag ...")?;
     let parse_vars = |pairs: Vec<String>| -> Result<plans::Values> {
@@ -1900,13 +1903,17 @@ fn cmd_plans(db: &mut Board, args: &[OsString]) -> Result<()> {
             let prev = plans::preview_with(&db.project, file, &read_setup(&o)?, &plans::load_checks(&db.project)?, vault::sha256_hex)?;
             if sub == "preview" { emit(o.has("json"), &prev, || prev.render()) } else {
                 let snap = plans::approve(&db.project, &prev, vault::sha256_hex)?;
-                emit(o.has("json"), &json!({ "snapshot": snap, "digest": prev.digest, "plan_hash": prev.plan_hash }), || format!("Approved plan {file} -> {}", snap.display()))
+                emit(o.has("json"), &json!({ "snapshot": snap, "digest": prev.digest, "plan_hash": prev.plan_hash, "ran": ran_as(db, &prev.digest)? }), || format!("Approved plan {file} -> {}", snap.display()))
             }
         }
         "run" => {
             user_only("runs a plan")?;
-            let o = Opts::parse(rest, &[], &["json"])?;
-            let prun = plans::run_plan(&db.project, &PathBuf::from(o.one("plans run SNAPSHOT_DIR [--json]")?), &plans::load_checks(&db.project)?, vault::sha256_hex)?;
+            let o = Opts::parse(rest, &[], &["json", "again"])?;
+            let snapshot = o.one("plans run SNAPSHOT_DIR [--again] [--json]")?;
+            let prun = plans::run_plan(&db.project, &PathBuf::from(snapshot), &plans::load_checks(&db.project)?, vault::sha256_hex)?;
+            let ran = ran_as(db, &prun.digest)?;
+            ensure!(ran.is_empty() || o.has("again"), "Plan {} was run already, as {}. To queue its tasks a second time:  entomatica plans run \"{snapshot}\" --again",
+                prun.name, ran.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", "));
             let mut tasks = Vec::with_capacity(prun.order.len());
             for spec in prun.order.iter().filter_map(|key| prun.specs.iter().find(|s| s.key == *key)) {
                 let provider = spec.provider.as_deref().with_context(|| format!(
@@ -1929,6 +1936,7 @@ fn cmd_plans(db: &mut Board, args: &[OsString]) -> Result<()> {
                 let after: Vec<u32> = spec.after.iter().filter_map(|k| created.get(k).copied()).collect();
                 if !after.is_empty() { fields.after = Some(after); }
                 let id = db.add(Some(&spec.title), true, true, &fields)?;
+                db.set_fact(id, "plan.run", &prun.digest)?;
                 if prun.once { db.set_fact(id, "plan.file", &prun.plan)?; }
                 if let (true, Some(d)) = (spec.may_open, spec.delegation) {
                     let room: u32 = db.conn().query_row("SELECT capacity FROM settings WHERE id=1", [], |r| r.get(0))?;
@@ -1947,7 +1955,7 @@ fn cmd_plans(db: &mut Board, args: &[OsString]) -> Result<()> {
             let o = Opts::parse(rest, &["slots", "var"], &["json"])?;
             let (file, slots) = (o.one("plans dag FILE [--slots N] [--json]")?, o.opt_u32("slots")?.unwrap_or(4));
             let prev = plans::preview(&db.project, file, &parse_vars(o.all("var"))?, &plans::load_checks(&db.project)?, vault::sha256_hex)?;
-            let d = plans::schedule(&prev.specs, &prev.plan.capacities()).map_err(|e| anyhow!("{e}"))?;
+            let d = plans::schedule(&prev.specs).map_err(|e| anyhow!("{e}"))?;
             let waves = d.waves(slots as usize);
             emit(o.has("json"), &json!({ "order": d.order(), "waves": waves }), || waves.iter().enumerate().map(|(i, w)| format!("Wave {}: {}", i + 1, w.join(", "))).collect::<Vec<_>>().join("\n"))
         }
