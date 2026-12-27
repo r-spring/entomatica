@@ -471,6 +471,7 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
 fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Result<(Session, Option<heard::Plan>)> {
     let cwd = plain(&checkout(&db.project, claim)?);
     let size = pty_size(spec.cols, spec.rows);
+    crate::program::no_planted_libraries();
     let pair = native_pty_system().openpty(size).context("Could not open a terminal for the session")?;
     // Memory limits are enforced via cgroup-v2 in session::start (never RLIMIT_AS / `ulimit -v`,
     // which crashes V8/Node/JVM runtimes); `spec.memory_limit_mb` is retained for schema compat.

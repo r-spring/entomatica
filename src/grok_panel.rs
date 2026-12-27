@@ -69,7 +69,7 @@ const USER_WAIT_HINTS: [&str; 7] = [
     "request_permission", "elicitation", "ask_user", "ask_question", "exit_plan", "user_input", "request_approval",
 ];
 
-fn say(text: &str) { eprintln!("entomatica-grok: {text}"); }
+fn say(text: &str) { crate::wrap::say("entomatica-grok", text); }
 
 pub fn is_user_wait_method(method: &str) -> bool {
     const EXACT: [&str; 6] = ["session/request_permission", "elicitation/create", "x.ai/ask_user_question", "_x.ai/ask_user_question", "x.ai/exit_plan_mode", "_x.ai/exit_plan_mode"];

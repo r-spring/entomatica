@@ -707,6 +707,45 @@ fn a_run_queues_its_tasks_as_the_person_set_it_up() {
     );
 }
 
+// What the board would refuse when a step's task is queued is refused before the plan can be
+// approved, so that no run stops halfway with part of its tasks queued.
+#[test]
+fn what_the_board_would_refuse_is_refused_before_approval() {
+    let step = |field: &str, value: &str| {
+        let mut step = json!({ "id": "one", "title": "One", "goal": "Do it" });
+        step[field] = json!(value);
+        plans::validate(&json!({ "v": 1, "name": "Sample", "review": "model", "vars": { "gap": "a\tb", "none": " " }, "steps": [step] }))
+    };
+    for (field, value) in [("title", "Fix\tit"), ("account", "work\tcopy"), ("model", "opus\u{85}")] {
+        assert!(step(field, value).is_err(), "{field}");
+    }
+    let dir = tempdir().unwrap();
+    for (name, field, value) in [("tab.plan.json", "title", "Fix {{gap}}"), ("goal.plan.json", "goal", "{{none}}")] {
+        save_plan(dir.path(), None, name, &step(field, value).unwrap()).unwrap();
+        assert!(preview(dir.path(), name, &Values::new(), &Checks::new(), sha256_hex).is_err(), "{name}");
+    }
+    for run in ["make\ttest".to_owned(), "x".repeat(2001)] {
+        write_file(&dir.path().join(".entomatica/checks.json"), json!({ "unit": { "run": run } }).to_string().as_bytes());
+        assert!(load_checks(dir.path()).is_err(), "{run}");
+    }
+}
+
+// The limits a plan sets for a step's subtasks hold on a board that runs fewer at once than they
+// say. Refused, they left the step the board's own, which are wider.
+#[test]
+fn a_steps_limits_hold_on_a_small_board() {
+    let (_temp, project) = board_with(&json!({
+        "v": 1, "name": "Ship it", "review": "model", "provider": "claude",
+        "steps": [{ "id": "one", "title": "One", "goal": "Begin", "may_open": true, "delegation": { "open": 5, "total": 6, "depth": 1, "running": 4 } }]
+    }));
+    let snapshot = approved(&project, &[]);
+    said(&project, &["plans", "run", &snapshot]);
+    let db = rusqlite::Connection::open(project.join(".entomatica/board.sqlite3")).unwrap();
+    let grant: String = db.query_row("SELECT value FROM facts WHERE task=1 AND key='delegation'", [], |r| r.get(0)).unwrap();
+    let grant: serde_json::Value = serde_json::from_str(&grant).unwrap();
+    assert_eq!([&grant["open"], &grant["total"], &grant["depth"], &grant["running"]], [5, 6, 1, 2]);
+}
+
 #[test]
 fn a_plan_that_runs_once_is_archived_with_its_last_task() {
     for once in [true, false] {

@@ -20,6 +20,10 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
+/// A line for the editor's log. Never a failure, as `eprintln!` would be: whatever becomes of the line,
+/// a conversation whose editor stopped reading the error output goes on.
+pub(crate) fn say(who: &str, text: &str) { let _ = writeln!(io::stderr(), "{who}: {text}"); }
+
 struct Adopted { db: Board, claim: Claim, task: Task, cwd: PathBuf, prompt: Option<String> }
 
 enum AdoptOutcome { PassThrough, Adopted(Adopted), AdoptedFailed(anyhow::Error) }
@@ -210,13 +214,13 @@ fn pass_through(real: &OsStr, args: &[OsString]) -> ExitCode {
     {
         use std::os::unix::process::CommandExt;
         let e = command(real, args).exec();
-        eprintln!("entomatica-claude: could not start {}: {e}", real.display());
+        say("entomatica-claude", &format!("could not start {}: {e}", real.display()));
         ExitCode::from(127)
     }
     #[cfg(not(unix))]
     match command(real, args).spawn() {
         Ok(child) => { end_together(&child); code(wait(child)) }
-        Err(e) => { eprintln!("entomatica-claude: could not start {}: {e}", real.display()); ExitCode::from(127) }
+        Err(e) => { say("entomatica-claude", &format!("could not start {}: {e}", real.display())); ExitCode::from(127) }
     }
 }
 
@@ -311,10 +315,10 @@ fn adopted_run(real: &OsStr, args: &[OsString], mut adopted: Adopted) -> Result<
         }
     };
     end_together(&child);
-    if let Err(e) = adopted.db.running(&adopted.claim, child.id(), true) { eprintln!("entomatica-claude: could not record the process. {e:#}"); }
+    if let Err(e) = adopted.db.running(&adopted.claim, child.id(), true) { say("entomatica-claude", &format!("could not record the process. {e:#}")); }
     crate::session::record_pid_start(&adopted.db, adopted.claim.id, adopted.claim.attempt, child.id());
-    if let Err(e) = adopted.db.listens(&adopted.claim, "claude") { eprintln!("entomatica-claude: the board cannot be told that this conversation takes a stop. {e:#}"); }
-    if let Err(e) = adopted.db.takes_lines(&adopted.claim) { eprintln!("entomatica-claude: the board cannot be told that this conversation takes a line. {e:#}"); }
+    if let Err(e) = adopted.db.listens(&adopted.claim, "claude") { say("entomatica-claude", &format!("the board cannot be told that this conversation takes a stop. {e:#}")); }
+    if let Err(e) = adopted.db.takes_lines(&adopted.claim) { say("entomatica-claude", &format!("the board cannot be told that this conversation takes a line. {e:#}")); }
     let Some(to) = child.stdin.take() else {
         let st = wait(child);
         let _ = adopted.db.finished(&adopted.claim, st);
@@ -346,7 +350,7 @@ fn adopted_run(real: &OsStr, args: &[OsString], mut adopted: Adopted) -> Result<
         let _ = db.stepped(claim.id, claim.attempt, &Step { text: ending::STOPPED.to_owned(), fold: None });
         db.ended(&claim, status, Some("stopped: you asked with entomatica stop"))
     } else { db.finished(&claim, status) };
-    if let Err(e) = recorded { eprintln!("entomatica-claude: could not record the end of the session. {e:#}"); }
+    if let Err(e) = recorded { say("entomatica-claude", &format!("could not record the end of the session. {e:#}")); }
     Ok(code(status))
 }
 
@@ -360,17 +364,17 @@ pub fn claude() -> ExitCode {
         Ok(AdoptOutcome::Adopted(adopted)) => {
             let (id, att) = (adopted.task.id, adopted.claim.attempt);
             adopted_run(real, args, adopted).unwrap_or_else(|e| {
-                eprintln!("entomatica-claude: task #{id} (attempt {att}): {e:#}");
+                say("entomatica-claude", &format!("task #{id} (attempt {att}): {e:#}"));
                 ExitCode::FAILURE
             })
         }
         Ok(AdoptOutcome::AdoptedFailed(e)) => {
-            eprintln!("entomatica-claude: {e:#}");
+            say("entomatica-claude", &format!("{e:#}"));
             ExitCode::FAILURE
         }
         Ok(AdoptOutcome::PassThrough) => pass_through(real, args),
         Err(e) => {
-            eprintln!("entomatica-claude: {e:#}");
+            say("entomatica-claude", &format!("{e:#}"));
             if e.is::<BypassOff>() { ExitCode::FAILURE } else { pass_through(real, args) }
         }
     }

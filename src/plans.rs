@@ -180,8 +180,10 @@ fn settle(plan: &Plan, step: &Step, setup: Option<&Setup>) -> Settings {
     Settings { account: its_own(|s| &s.account), model: its_own(|s| &s.model), effort: its_own(|s| &s.effort), permission: first(|s| &s.permission), provider }
 }
 // --- small checks & placeholders ---
+/// What a text of a plan may not hold. On one line that is every control character, a tab too, as the
+/// board has it for a title, a setting or a check: what it refuses there stops a run halfway.
 fn control(s: &str, one_line: bool) -> bool {
-    s.chars().any(|c| matches!(c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}') || (one_line && matches!(c, '\r' | '\n')))
+    s.chars().any(|c| matches!(c, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}') || (one_line && c.is_control()))
 }
 fn is_id(s: &str, most: usize) -> bool {
     let b = s.as_bytes();
@@ -512,6 +514,7 @@ fn expand(plan: &Plan, values: &Values) -> Result<Vec<Card>, Vec<String>> {
             let (files, avoid): (Vec<_>, Vec<_>) = (s.files.iter().map(|x| sub(x)).collect(), s.avoid.iter().map(|x| sub(x)).collect());
             if let Some(n) = misuse { e.push(format!("Step \"{}\": list input {{{{{n}}}}} can only be used through each.", s.id)); }
             if title.is_empty() || title.chars().count() > 120 || control(&title, true) { e.push(format!("Step \"{}\": the title must be one line of up to 120 characters once its variables are filled in.", s.id)); }
+            if goal.trim().is_empty() { e.push(format!("Step \"{}\": the goal is empty once its variables are filled in.", s.id)); }
             if goal.chars().count() > 4000 || control(&goal, false) { e.push(format!("Step \"{}\": the goal is longer than 4000 characters once its variables are filled in.", s.id)); }
             if let Some(src) = &source { if !safe_rel(src) { e.push(format!("Step \"{}\": source \"{src}\" must be a safe repository-relative path.", s.id)); } }
             if files.iter().chain(&avoid).any(|x| x.len() > 200 || control(x, true)) { e.push(format!("Step \"{}\": files and avoid must stay one line of up to 200 characters once filled in.", s.id)); }
@@ -834,7 +837,7 @@ pub fn load_checks(project: &Path) -> Result<Checks> {
     for p in presets {
         let name = p.name;
         ensure!(!name.is_empty() && name.len() <= 60 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)), "Check name {name} must be letters, digits, -, _ and ., up to 60.");
-        ensure!(!p.command.trim().is_empty() && !control(&p.command, true), "Check {name} needs a one-line \"run\" command.");
+        ensure!(!p.command.trim().is_empty() && !control(&p.command, true) && p.command.len() <= 2000, "Check {name} needs a one-line \"run\" command of at most 2,000 characters.");
         ensure!(!checks.contains_key(&name), "Duplicate check name {name} in checks.json.");
         let what = (!p.description.trim().is_empty()).then_some(p.description);
         checks.insert(name, Check { run: p.command, what });

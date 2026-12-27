@@ -477,7 +477,7 @@ fn leave(db: &mut Board, id: u32, text: &str) -> Result<()> {
         None => task.attention != "asked",
         Some(_) => task.attention == "idle" && !db.turns(id, 1)?.last().is_some_and(|t| hooks::asks(&t.reply) || t.reply.chars().count() > TURN_TEXT),
     };
-    if task.held && at_prompt && attach::type_in(db, id, text.trim_end(), &[], true).is_ok() { db.receive(id, false)?; println!("Typed into #{id}"); }
+    if task.held && at_prompt && attach::type_in(db, id, text.trim_end(), &[], true).is_ok() { db.note_delivered(note)?; println!("Typed into #{id}"); }
     else if task.attention == "asked" { println!("Left for #{id}, which is waiting for an answer from you. It reads the message with  entomatica receive"); }
     else { println!("Left for #{id}. Its session reads it with  entomatica receive"); }
     Ok(())
@@ -1892,7 +1892,8 @@ fn cmd_plans(db: &mut Board, args: &[OsString]) -> Result<()> {
                 let id = db.add(Some(&spec.title), true, true, &fields)?;
                 if prun.once { db.set_fact(id, "plan.file", &prun.plan)?; }
                 if let (true, Some(d)) = (spec.may_open, spec.delegation) {
-                    let limits = delegation::Limits { open: Some(d.open), total: Some(d.total), depth: Some(d.depth), running: Some(d.running) };
+                    let room: u32 = db.conn().query_row("SELECT capacity FROM settings WHERE id=1", [], |r| r.get(0))?;
+                    let limits = delegation::Limits { open: Some(d.open), total: Some(d.total), depth: Some(d.depth), running: Some(d.running.min(room)) };
                     if let Err(err) = db.delegate(id, &limits) { eprintln!("Note: the plan's limits for the tasks #{id} may open were not set: {err:#}"); }
                 }
                 point_out_task(&db.task(id)?);
@@ -1994,8 +1995,10 @@ fn command() -> Result<u8> {
         "setup" => {
             user_only("initializes a repository and board")?;
             let o = Opts::parse(args, &["remote"], &["no-board", "json"])?;
-            let dir = o.rest.first().map(PathBuf::from).unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let dir = o.rest.first().map(PathBuf::from).or(named).unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             let r = setup::setup_workspace(&dir, o.get("remote").as_deref(), !o.has("no-board"))?;
+            // As with init: the user made this board here, just now.
+            if r.board_initialized { home::trust(&Board::open(&project(Some(dir), true)?)?)?; }
             emit(o.has("json"), &r, || format!("Workspace ready at {}", r.dir.display()))?;
             return Ok(0);
         }
@@ -2166,6 +2169,7 @@ fn command() -> Result<u8> {
             ensure!(o.rest.len() <= 1, "Use receive [ID]");
             let caller = own_checked()?;
             let id = match o.rest.first() { Some(s) => target(s)?, None => caller.context("Name a task, or run this inside a session")? };
+            ensure!(caller.is_none_or(|c| c == id), "Reading marks messages as read, so a session reads only its own:  entomatica receive");
             println!("{}", Value::Array(db.receive(id, caller == Some(id))?.into_iter().map(|(id, from, at, text)| json!({ "id": id, "from": from, "at": at, "text": text })).collect()));
         }
         "done" | "requeue" | "resolve" => cmd_state_change(&mut db, cmd, args)?,

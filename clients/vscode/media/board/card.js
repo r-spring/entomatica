@@ -888,7 +888,7 @@ function modelMenu(providerOf, input, effort, keepEffort = "", { keepFor = "", s
 
 // ---- New task composer --------------------------------------------------------------------------
 const draft = savedDrafts.draft || {}, MODEL_HINTS = { claude: ["fable", "opus", "sonnet", "haiku"], codex: [], grok: [], antigravity: [] };
-let formOwn = BoardStart.own(savedDrafts.draft), startPick = null, startSig = "", parentId = "", filledTitle = "";
+let formOwn = BoardStart.own(savedDrafts.draft), startPick = null, startSig = "", parentId = formOwn && typeof draft.parentId === "string" ? draft.parentId : "", filledTitle = "";
 const showTitleBox = () => partOn("new.title");
 const titleLabel = el("label", { cls: "vh", htmlFor: "task-title", text: "Task title", hidden: !showTitleBox() });
 const titleBox = el("input", { type: "text", id: "task-title", cls: "cmp-title", placeholder: "Title (optional: the prompt’s first line is used)", maxLength: 200, value: draft.title || "", ariaLabel: "Task title", hidden: !showTitleBox() });
@@ -929,7 +929,7 @@ const ultracodeSet = () => (ultracodeBox.hidden ? "" : ultracodeBox.checked ? "o
 const agyOrchPicker = agyOrchestratorMenu(composerProvider, () => modelBox.value, draft.agyOrchestrator, () => { rememberDraft(); syncComposer(); });
 liveModelMenus.add(agyOrchPicker);
 
-const subtaskName = el("span", {}), subtaskOf = el("div", { cls: "cmp-sub", hidden: true }, icon("branch"), subtaskName, Object.assign(iconButton("Not a subtask", "x", () => { parentId = ""; syncComposer(); }), { title: "Detach from the parent task and create this as a standalone top-level task instead." }));
+const subtaskName = el("span", {}), subtaskOf = el("div", { cls: "cmp-sub", hidden: true }, icon("branch"), subtaskName, Object.assign(iconButton("Not a subtask", "x", () => { parentId = ""; syncComposer(); rememberDraft(); }), { title: "Detach from the parent task and create this as a standalone top-level task instead." }));
 const eaRun = el("div", { cls: "ea-run", id: "ea-run" }), eaReason = el("p", { cls: "ea-reason", id: "ea-reason", role: "status" });
 const taskButton = button("Add task", () => submitTask(true), "Adds this task and starts it right away in the chosen place (Ctrl+Enter). If all slots are full or it waits on another task, it stays in Queued.", "b-pri");
 taskButton.classList.add("task-btn"); taskButton.setAttribute("aria-describedby", "ea-run ea-reason");
@@ -1092,7 +1092,7 @@ function rememberDraft() {
   if (draftTimer !== null) { clearTimeout(draftTimer); draftTimer = null; }
   vscode.setState({ ...(vscode.getState?.() || {}), draft: { title: titleBox.value, prompt: promptBox.value, provider: composerProvider(), model: modelBox.value, effort: effortBox.value, permission: permissionBox.value,
     ultracode: ultracodeBox.checked ? "on" : "off", place: placeBox.value, account: composerAccount(), worktree: worktreeBox.checked,
-    goalMode: goalBox.checked, swarmMode: swarmBox.checked, agyOrchestrator: agyOrchPicker.value() || null, after: afterBox.value, checks: checksBox.value, own: formOwn } });
+    goalMode: goalBox.checked, swarmMode: swarmBox.checked, agyOrchestrator: agyOrchPicker.value() || null, after: afterBox.value, checks: checksBox.value, parentId, own: formOwn } });
   peerSync?.syncOffer();
 }
 function flushDraft() { if (draftTimer !== null) { clearTimeout(draftTimer); draftTimer = null; rememberDraft(); } }
