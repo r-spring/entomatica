@@ -2,6 +2,11 @@
 const assert = require('node:assert/strict');
 const { pageTest } = require('./browser');
 
+// The first one drawn, found and measured in one step: a card is drawn again when more about it arrives,
+// and one found a moment before is then no longer on the page.
+const measured = (page, selector, read, arg) => page.locator(selector).first().waitFor({ state: 'attached' })
+  .then(() => page.evaluate(([at, code, given]) => (0, eval)('(' + code + ')')(document.querySelector(at), given), [selector, String(read), arg]));
+
 for (const layout of ['control', 'lanes', 'inbox', 'focus', 'table', 'orbit', 'tracks', 'edition', 'deck']) {
   pageTest(`the ${layout} layout draws the board's tasks and opens one without an error`, `command=0.28.0&view=editor&layout=${layout}`, async (page) => {
     const card = page.getByText('Review the navigation changes').first();
@@ -28,16 +33,15 @@ for (const [layout, cardSel, metaSel, headSel] of [
   pageTest(`a card in the ${layout} layout puts its metadata line above the title`, `command=0.30.2&view=editor&layout=${layout}`, async (page) => {
     const card = page.locator(cardSel).first();
     await card.waitFor();
-    const order = await card.evaluate((el, [mSel, hSel]) => {
+    const order = await measured(page, cardSel, (el, [mSel, hSel]) => {
       const meta = el.querySelector(mSel), head = el.querySelector(hSel);
       return !!(meta && head && (meta.compareDocumentPosition(head) & Node.DOCUMENT_POSITION_FOLLOWING) && meta.getBoundingClientRect().top < head.getBoundingClientRect().top);
     }, [metaSel, headSel]);
     assert.equal(order, true);
     if (layout === 'lanes') {
       await card.locator('button.tt').click();
-      const openHead = page.locator('.card.d .d-head').first();
-      await openHead.waitFor();
-      const openOrder = await openHead.evaluate((head) => {
+      await page.locator('.card.d .d-head').first().waitFor();
+      const openOrder = await measured(page, '.card.d .d-head', (head) => {
         const meta = head.querySelector('.d-meta'), title = head.querySelector('.d-title');
         return !!(meta && title && (meta.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING) && meta.getBoundingClientRect().top < title.getBoundingClientRect().top);
       });
@@ -48,7 +52,7 @@ for (const [layout, cardSel, metaSel, headSel] of [
 
 pageTest('compact density and narrow sidebar keep card metadata above the title without overflow', 'command=0.30.2&layout=lanes', async (page) => {
   await page.evaluate(() => saveParts({ 'size.density': 'compact' }));
-  const lanes = await page.locator('.tile').first().evaluate((el) => {
+  const lanes = await measured(page, '.tile', (el) => {
     const meta = el.querySelector('.t-m'), head = el.querySelector('.t-h');
     return {
       above: !!(meta && head && meta.getBoundingClientRect().bottom <= head.getBoundingClientRect().top + 1),
@@ -60,12 +64,12 @@ pageTest('compact density and narrow sidebar keep card metadata above the title 
   assert.deepEqual(lanes, { above: true, overflowX: false, metaFont: '12px', pad: '5px 8px' });
 
   await page.evaluate(() => saveParts({ 'card.size': 'compact' }));
-  const hidden = await page.locator('.tile .t-m').first().evaluate((m) => getComputedStyle(m).display);
+  const hidden = await measured(page, '.tile .t-m', (m) => getComputedStyle(m).display);
   assert.equal(hidden, 'none');
 
   await page.evaluate(() => saveParts({ 'card.size': 'normal', 'layout.board': 'control' }));
   await page.locator('.cd-card, .cd-pod').first().waitFor();
-  const control = await page.locator('.cd-card, .cd-pod').first().evaluate((el) => {
+  const control = await measured(page, '.cd-card, .cd-pod', (el) => {
     const meta = el.querySelector('.cd-meta'), head = el.querySelector('.cd-head');
     return {
       above: !!(meta && head && meta.getBoundingClientRect().bottom <= head.getBoundingClientRect().top + 1),
