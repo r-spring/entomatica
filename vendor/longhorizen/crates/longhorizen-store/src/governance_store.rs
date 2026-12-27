@@ -12,9 +12,9 @@ use std::io::Read;
 #[cfg(feature = "standalone-hub")]
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 #[cfg(feature = "standalone-hub")]
-use anyhow::{anyhow, bail};
+use anyhow::bail;
 #[cfg(feature = "standalone-hub")]
 use longhorizen_core::analytics::{RecommendQuery, laplace_fixed3, recommend_with_units};
 use longhorizen_core::canonical_json::canonical_py_json;
