@@ -99,7 +99,7 @@ const SUBTASKS_KEPT = 500;
 const takeSubtasks = (v) => Object.fromEntries(Object.entries(v && typeof v === "object" && !Array.isArray(v) ? v : {}).filter(([id, on]) => /^\d+$/.test(id) && (on === 0 || on === 1)));
 function setSubtasksOpen(id, open) {
   const kept = Object.entries(boardUi.subtasks).filter(([k]) => k !== id && (!snapshotReady || renderTasksById.has(k))).slice(1 - SUBTASKS_KEPT);
-  boardUi.subtasks = { ...Object.fromEntries(kept), [id]: open ? 1 : 0 };
+  boardUi.subtasks = open == null ? Object.fromEntries(kept) : { ...Object.fromEntries(kept), [id]: open ? 1 : 0 };
   if (typeof clearAllLaneAnchors === "function") clearAllLaneAnchors();
   saveBoardPref("subtasks", boardUi.subtasks); render();
 }

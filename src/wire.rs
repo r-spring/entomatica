@@ -218,6 +218,46 @@ impl Write for Pipe {
     fn flush(&mut self) -> io::Result<()> { (&*self.0).flush() }
 }
 
+/// Queries how many bytes are waiting to be read from a Windows named pipe without blocking.
+/// Calling `PeekNamedPipe` avoids holding the synchronous pipe I/O lock while multiplexing reads and writes.
+#[cfg(windows)]
+pub fn pipe_peek_available(pipe: &Pipe) -> io::Result<usize> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn PeekNamedPipe(
+            pipe: *mut c_void,
+            buffer: *mut c_void,
+            buffer_size: u32,
+            bytes_read: *mut u32,
+            total_bytes_avail: *mut u32,
+            bytes_left: *mut u32,
+        ) -> i32;
+    }
+    match &*pipe.0 {
+        Stream::NamedPipe(s) => {
+            let mut avail: u32 = 0;
+            // SAFETY: valid open named pipe handle; null buffer queries available byte count only.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    s.as_handle().as_raw_handle().cast(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut avail,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                Ok(avail as usize)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+    }
+}
+
 /// Aborts pending reads/writes on a [`Pipe`] so a kicked/lagging client exits immediately.
 pub fn shutdown_pipe(pipe: &Pipe) {
     #[cfg(unix)]
