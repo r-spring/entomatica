@@ -1,10 +1,11 @@
 // Adapted from r-spring/entomatical (development/entomatica at 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee,
 // GNU GPL version 3): src/appearance.ts, src/board-theme.ts, media/board/theme.schema.json, theme-editor.js, ui.js.
 // Changed: resolution, validation & library run in the page over the look store; compact palette tables;
-// per-part Settings colors/sizes override theme defaults via partTheme/partsBeside.
+// per-part Settings colors/sizes override theme defaults via partTheme/partsBeside; a saved theme may also hold a
+// design (design.js): how each part looks and where it sits, kept beside the themes in look.designs, by the same id.
 const BoardTheme = (() => {
   const HEX = "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$", FN = `(?:[-A-Za-z0-9][ A-Za-z0-9_-]*|"[-A-Za-z0-9][ A-Za-z0-9_-]*"|'[-A-Za-z0-9][ A-Za-z0-9_-]*')`;
-  const FONT = `^${FN}(?: *, *${FN})*$`, NAME_PATTERN = "^(?!\\s*$)[^\\u0000-\\u001F\\u007F]+$", NAME_LIMIT = 80, VERSION = 1, FILE_LIMIT = 64 * 1024;
+  const FONT = `^${FN}(?: *, *${FN})*$`, NAME_PATTERN = "^(?!\\s*$)[^\\u0000-\\u001F\\u007F]+$", NAME_LIMIT = 80, VERSION = 1, DESIGN_VERSION = 2, FILE_LIMIT = 64 * 1024;
   const [G_C, G_B, G_S, G_P, G_T] = ["Colors", "Borders and corners", "Interactive states", "Status and provider colors", "Typography and spacing"];
   const CONTROLS = Object.fromEntries([
     ["boardBackground", "Board background", G_C, "c"], ["columnBackground", "Column background", G_C, "c"], ["cardBackground", "Card background", G_C, "c"],
@@ -207,6 +208,17 @@ const BoardTheme = (() => {
     if (!cachedChoices) cachedChoices = [...PALETTES, ...lib.map((r) => ["theme:" + r.id, r.theme.name])];
     return cachedChoices;
   };
+  const isPalette = (v) => typeof v === "string" && v !== "editor" && PALETTES.some(([id]) => id === v);
+  let lastDesignRaw, lastDesign = null;
+  // The design of a saved theme, checked, or null for one that has none.
+  function designOf(look, id) {
+    const raw = record(look?.designs) && Object.hasOwn(look.designs, id) ? look.designs[id] : undefined;
+    if (raw === undefined || raw !== lastDesignRaw) {
+      lastDesignRaw = raw; lastDesign = null;
+      if (record(raw)) { lastDesign = BoardDesign.clean(raw).design; if (!isPalette(lastDesign.base)) delete lastDesign.base; }
+    }
+    return lastDesign;
+  }
   const kind = () => (isHighContrast() ? "hc" : document.body.classList.contains("vscode-light") ? "light" : "dark");
   function source(look, k) {
     const p = typeof look?.palette === "string" ? look.palette : "editor";
@@ -214,7 +226,8 @@ const BoardTheme = (() => {
     if (Object.hasOwn(LOOKS, p)) return [LOOKS[p], true];
     if (Object.hasOwn(PRESETS, p)) return [k === "hc" ? {} : PRESETS[p][k === "light" ? "light" : "dark"], false];
     const saved = p.startsWith("theme:") && readThemes(look).find((r) => r.id === p.slice(6));
-    if (saved) return [saved.theme.properties, true];
+    // One that starts from a built-in keeps following it, dark and light, in all it does not say itself.
+    if (saved) { const base = designOf(look, saved.id)?.base; return [base ? { ...source({ palette: base }, k)[0], ...saved.theme.properties } : saved.theme.properties, true]; }
     return PALETTES.some(([v]) => v === p) ? [HARBOUR[p === "harbour-light" || (p !== "harbour-dark" && k === "light") ? "light" : "dark"], true] : [{}, false];
   }
   function resolveWith(props, k, theme, look) {
@@ -250,6 +263,131 @@ const BoardTheme = (() => {
   }
   const resolve = (look, k, own) => { const [props, theme] = source(look, k); return resolveWith({ ...props, ...own }, k, theme, look); };
 
+  // ---- What a design moves --------------------------------------------------------------------------
+  // The style sheet orders what flows in one row. Parts that go to another row of a card, a table's columns and
+  // the blocks around the board's columns are moved here, once each time they are built.
+  let design = null, designSheet = null, designCss = "", cards = "";
+  function applyDesign(next, hc) {
+    design = next;
+    cards = design?.place ? JSON.stringify(["card", "tile", "starter", "row", "table"].map((id) => placed(id) || 0)) : "";
+    const css = design ? BoardDesign.css(design, { hc, partOn, hide: partsHidden() }) : "";
+    if (css === designCss || typeof CSSStyleSheet !== "function") return false;
+    if (!designSheet) { designSheet = new CSSStyleSheet(); document.adoptedStyleSheets = [...document.adoptedStyleSheets, designSheet]; }
+    designSheet.replaceSync(css); designCss = css;
+    return true;
+  }
+  const placed = (id) => design?.place?.[id];
+  const isOff = (id) => { const e = BoardDesign.get(id); return e?.part ? !partOn(e.part) : !!design?.elements?.[id]?.off; };
+  // Part of what a drawn card is remembered by (shell.js, summarySig): a design that moves its parts draws it again.
+  const cardsKey = () => cards;
+  const zonesFor = (look) => Object.values(BoardDesign.PLACES).find((p) => p.kind === "zones" && p.look === look);
+  // Part of what a mounted layout is remembered by (board.js, mountLook).
+  function pageKey(look) {
+    const def = zonesFor(look), value = def && placed(def.id);
+    return `${value ? JSON.stringify([value, def.ids.map(isOff)]) : ""}|${look === "table" && placed("table") ? JSON.stringify(placed("table")) : ""}`;
+  }
+
+  // The parts of one card in rows of their own. A row that is one of the board's own keeps its container as it is.
+  // In any other, the container that brings the most to it holds the rest too, each piece from elsewhere inside a
+  // wrapper that draws nothing and carries the name of where it came from, so its own style still reaches it.
+  function rows(id, node) {
+    const value = placed(id);
+    if (!value || !node) return node;
+    const def = BoardDesign.PLACES[id], box = def.at ? node.querySelector(":scope > " + def.at) : node;
+    if (!box) return node;
+    const homes = new Map(), found = new Map(), homeOf = new Map(def.items.map(([part, home]) => [part, home]));
+    const named = new Map(), homeEl = (home) => {
+      if (!homes.has(home)) { homes.set(home, home ? box.querySelector(":scope > " + home) : box); named.set(home, homes.get(home)?.className || ""); }
+      return homes.get(home);
+    };
+    const taken = new Set();
+    for (const [part, home, sel] of def.items) {
+      if (sel === "*" || !homeEl(home)) continue;
+      const nodes = [...homeEl(home).children].filter((n) => !taken.has(n) && n.matches(sel));
+      nodes.forEach((n) => taken.add(n));
+      found.set(part, nodes);
+    }
+    for (const [part, home, sel] of def.items) if (sel === "*" && homeEl(home)) found.set(part, [...homeEl(home).children].filter((n) => !taken.has(n) && !n.matches(".sp")));
+    // What the design does not know of (a subtask's guide lines, a warning) stays behind the part it followed.
+    const lead = [], after = new Map(), partOf = new Map([...found].flatMap(([part, nodes]) => nodes.map((n) => [n, part])));
+    let anchor = "";
+    for (const child of [...box.children]) {
+      const home = [...homes].find(([name, n]) => name && n === child)?.[0];
+      if (home !== undefined) { anchor = def.items.filter(([part, h]) => h === home && found.get(part)?.length).at(-1)?.[0] || anchor; continue; }
+      if (partOf.has(child)) { anchor = partOf.get(child); continue; }
+      if (anchor) after.set(anchor, [...(after.get(anchor) || []), child]); else lead.push(child);
+    }
+    const list = BoardDesign.fullPlace(def, value).map((row) => row.filter((part) => part === "|" || found.get(part)?.length)).filter((row) => row.some((part) => part !== "|"));
+    const share = (row, home) => row.filter((part) => part !== "|" && homeOf.get(part) === home).length;
+    const holder = (row) => {
+      let best = "";
+      for (const home of homes.keys()) if (home && share(row, home) > (best ? share(row, best) : 0) && !list.some((other) => other !== row && share(other, home) > share(row, home))) best = home;
+      return best;
+    };
+    const used = new Set(), out = [...lead];
+    for (const row of list) {
+      const own = def.rows.find((r) => BoardDesign.same(r.filter((part) => part === "|" || found.get(part)?.length), row)), first = row.find((part) => part !== "|");
+      let line;
+      if (own && homeOf.get(first) && !used.has(homeOf.get(first))) { used.add(homeOf.get(first)); line = [homes.get(homeOf.get(first))]; }
+      else if (row.length === 1 && !homeOf.get(first)) line = found.get(first);
+      else {
+        const home = used.has(holder(row)) ? "" : holder(row), kids = [];
+        used.add(home);
+        let push = false, ghost = null;
+        for (const part of row) {
+          if (part === "|") { push = true; continue; }
+          const from = homeOf.get(part), nodes = found.get(part);
+          if (!from || from === home) { kids.push(...nodes); ghost = null; }
+          else {
+            if (!ghost || ghost.home !== from || push) { ghost = { home: from, el: el("span", { className: `d-ghost ${named.get(from)}` }) }; kids.push(ghost.el); }
+            ghost.el.append(...nodes);
+          }
+          if (push) { nodes[0].classList.add("d-push"); push = false; }
+        }
+        const holds = home ? homes.get(home) : el("div");
+        holds.classList.add("d-row");
+        holds.replaceChildren(...kids);
+        line = [holds];
+      }
+      out.push(...line, ...row.flatMap((part) => after.get(part) || []));
+    }
+    box.replaceChildren(...out);
+    return node;
+  }
+  // A table's row, its columns in the design's order.
+  function cells(tr) {
+    const value = placed("table");
+    if (value) for (const [, sel] of value.map((id) => BoardDesign.PLACES.table.items.find(([item]) => item === id))) { const cell = tr.querySelector(":scope > " + sel); if (cell) tr.append(cell); }
+    return tr;
+  }
+
+  // The blocks above, beside and below the columns, on a layout that has just been mounted.
+  function page(root) {
+    const def = zonesFor(root.dataset.look), value = def && placed(def.id), box = value && root.querySelector(def.box), main = box?.querySelector(":scope > " + def.body);
+    if (!main) return;
+    const zones = BoardDesign.fullPlace(def, value), block = new Map(def.items.map(([id, sel]) => [id, box.querySelector(sel)]));
+    const inside = (zone) => zones[zone].filter((id) => block.get(id) && (zone === "top" || !isOff(id))).map((id) => block.get(id));
+    const own = block.get("agents")?.parentElement;
+    const top = inside("top"), side = (name) => { const kids = inside(name); return kids.length ? el("div", { className: "d-side", data: { side: name } }, ...kids) : null; };
+    // Off in a side or below: out of sight either way, so it goes with the ones above.
+    for (const zone of ["left", "right", "bottom"]) top.push(...zones[zone].filter((id) => block.get(id) && isOff(id)).map((id) => block.get(id)));
+    const [left, right] = [side("left"), side("right")], bottom = inside("bottom");
+    // They start where the first of them was, after what the layout itself draws above them all.
+    const start = document.createComment(""), first = [...box.children].find((n) => [...block.values()].some((b) => b && n.contains(b)));
+    if (first) first.before(start); else box.prepend(start);
+    const mid = left || right ? el("div", { className: "d-mid" }) : null;
+    if (mid) { main.before(mid); mid.append(...[left, main, right].filter(Boolean)); }
+    start.replaceWith(...top);
+    (mid || main).after(...bottom);
+    // The agents and the recipes sit a little closer together, as long as one follows the other.
+    const [a, b] = [block.get("agents"), block.get("recipes")];
+    if (own?.matches(".cd-top")) {
+      if (a.parentElement === box && a.nextElementSibling === b) { a.before(own); own.append(a, b); }
+      else if (b.parentElement === box && b.nextElementSibling === a) { b.before(own); own.append(b, a); }
+      else own.remove();
+    }
+  }
+
   let lastProps, wasPreview, preview, lastIn = "", lastOut = "", setVars = [], setData = [], themeRev = 0, lastLookRef, lastKind, lastPreview, lastPartsSig;
   function apply(look) {
     look = record(look) ? look : {};
@@ -267,14 +405,15 @@ const BoardTheme = (() => {
     if (look === lastLookRef && k === lastKind && preview === lastPreview && pSig === lastPartsSig) return false;
     lastLookRef = look; lastKind = k; lastPreview = preview; lastPartsSig = pSig;
     const p = typeof look.palette === "string" ? look.palette : "editor";
+    const styled = applyDesign(preview ? preview.design || null : p.startsWith("theme:") && readThemes(look).some((r) => r.id === p.slice(6)) ? designOf(look, p.slice(6)) : null, k === "hc");
     const rows = p.startsWith("theme:") && Array.isArray(look.themes) ? look.themes.filter((r) => record(r) && r.id === p.slice(6)) : null;
     const own = preview ? {} : partTheme();
-    const inSig = JSON.stringify([k, p, look.motion, own, rows, preview]);
-    if (inSig === lastIn) return false;
+    const inSig = JSON.stringify([k, p, look.motion, own, rows, preview?.properties || preview?.palette, !preview && design?.base]);
+    if (inSig === lastIn) return styled;
     lastIn = inSig;
     const a = preview?.properties ? resolveWith(preview.properties, k, true, look) : resolve(preview ? { ...look, palette: preview.palette } : look, k, own);
     const outSig = JSON.stringify(a);
-    if (outSig === lastOut) return false;
+    if (outSig === lastOut) return styled;
     lastOut = outSig;
     const body = document.body, style = body.style;
     for (const n of setVars) style.removeProperty(n);
@@ -296,6 +435,56 @@ const BoardTheme = (() => {
     themeRev += 1;
     if (dialog.open) contrast.hidden = !isHighContrast();
     return true;
+  }
+
+  // ---- Theme files and the library ------------------------------------------------------------------
+  // Version 1 is a name and its properties. Version 2 adds what design.js reads: base, elements and place.
+  function fileOf({ name, properties, design: of }) {
+    const { base, elements, place } = of || {}, some = (v) => !!v && Object.keys(v).length > 0;
+    if (!base && !some(elements) && !some(place)) return { version: VERSION, name, properties };
+    return { version: DESIGN_VERSION, name, ...(base ? { base } : {}), properties, ...(some(elements) ? { elements } : {}), ...(some(place) ? { place } : {}) };
+  }
+  // { name, properties, design, dropped, hidden }: what the file says that this version can draw, how much of it was
+  // left out, and which parts it turns off. A file of version 1 must be right in every value, as it always had to be.
+  function readFile(text) {
+    if (new TextEncoder().encode(text).length > FILE_LIMIT) throw new Error("Theme files must be 64 KiB or smaller.");
+    let json; try { json = JSON.parse(text.replace(/^\uFEFF/, "")); } catch (e) { throw new Error(`Invalid theme JSON: ${e.message}`); }
+    const offIn = (props) => PART_LIST.parts.filter((p) => ["off", "hidden"].includes(props["part." + p.id])).map((p) => p.name);
+    if (!record(json) || json.version !== DESIGN_VERSION) {
+      if (record(json) && Number.isInteger(json.version) && json.version > DESIGN_VERSION) throw new Error(`This theme was made by a later version of Entomatica (theme version ${json.version}). Update the extension to import it.`);
+      const { name, properties } = validate(json);
+      return { name, properties, design: null, dropped: 0, hidden: offIn(properties) };
+    }
+    const { version: _version, name, properties: given, base, elements, place, ...other } = json;
+    const { name: named } = validate({ version: VERSION, name, properties: {} }), properties = {};
+    let dropped = Object.keys(other).length;
+    for (const [key, value] of Object.entries(record(given) ? given : {})) {
+      const spec = Object.hasOwn(CONTROLS, key) ? CONTROLS[key] : styleSpec(key);
+      if (spec && !propertyError(value, spec)) properties[key] = value; else dropped++;
+    }
+    const read = BoardDesign.clean({ base, elements, place });
+    if (read.design.base !== undefined && !isPalette(read.design.base)) { delete read.design.base; dropped++; }
+    return { name: named, properties, design: read.design, dropped: dropped + read.dropped, hidden: [...offIn(properties), ...BoardDesign.hidden(read.design)] };
+  }
+  // A name no saved theme has yet: "Midnight", "Midnight 2", …
+  function freeName(look, base) {
+    const names = new Set(readThemes(look).map((r) => r.theme.name.toLowerCase()));
+    let name = [...base].slice(0, NAME_LIMIT).join("");
+    for (let n = 2; names.has(name.toLowerCase()); n++) name = [...base].slice(0, NAME_LIMIT - ` ${n}`.length).join("") + ` ${n}`;
+    return name;
+  }
+  // What the look becomes when a theme is saved, or taken out. The rest of the look is left to the caller.
+  function withTheme(look, id, { name, properties, design: of }) {
+    const row = { id, theme: validate({ version: VERSION, name, properties }) }, rows = Array.isArray(look?.themes) ? look.themes : [];
+    const themes = rows.some((r) => r?.id === id) ? rows.map((r) => (r?.id === id ? row : r)) : [...rows, row];
+    const designs = { ...(record(look?.designs) ? look.designs : {}) }, kept = of ? BoardDesign.clean(of).design : null;
+    if (kept && (kept.base || !BoardDesign.isEmpty(kept))) designs[id] = kept; else delete designs[id];
+    return { themes, designs };
+  }
+  function withoutTheme(look, id) {
+    const designs = { ...(record(look?.designs) ? look.designs : {}) };
+    delete designs[id];
+    return { themes: (Array.isArray(look?.themes) ? look.themes : []).filter((r) => r?.id !== id), designs };
   }
 
   const picker = el("select", { id: "board-theme-choice", title: "Preview a built-in or saved board theme live before saving.", onchange: () => loadDraft(picker.value) });
@@ -405,19 +594,22 @@ const BoardTheme = (() => {
     if (choice === "draft") return;
     library = lib;
     const saved = lib.find((r) => "theme:" + r.id === choice);
-    if (saved) { setDraft({ choice, id: saved.id, name: saved.theme.name, properties: saved.theme.properties }); return; }
+    if (saved) { setDraft({ choice, id: saved.id, name: saved.theme.name, properties: saved.theme.properties, design: designOf(state.look, saved.id) }); return; }
     const builtin = PALETTES.some(([v]) => v === choice) ? choice : "editor";
     setDraft({ choice: builtin, properties: source({ palette: builtin }, kind())[0] });
   }
-  function setDraft({ choice = "draft", id = "", name = "", properties, unsaved = false }) {
-    draft = { choice: unsaved ? "draft" : choice, id, unsaved, properties: { ...properties }, baseName: name, baseJson: JSON.stringify(properties) };
+  // A theme's design is made in the theme editor. Here it is drawn, and kept as it is.
+  const previewOf = () => (!draft.id && !draft.unsaved && JSON.stringify(draft.properties) === draft.baseJson ? { palette: draft.choice }
+    : { properties: { ...(draft.design?.base ? source({ palette: draft.design.base }, kind())[0] : {}), ...draft.properties }, design: draft.design });
+  function setDraft({ choice = "draft", id = "", name = "", properties, design: of = null, unsaved = false }) {
+    draft = { choice: unsaved ? "draft" : choice, id, unsaved, design: of, properties: { ...properties }, baseName: name, baseJson: JSON.stringify(properties) };
     nameInput.value = name; selectPart(target.value);
     fillSelect(picker, [...PALETTES, ...library.map((r) => ["theme:" + r.id, r.theme.name]), ...(unsaved ? [["draft", "Unsaved theme"]] : [])]);
     picker.value = draft.choice;
     for (const [, { input }] of inputs) { input.setCustomValidity(""); input.removeAttribute("aria-invalid"); }
     for (const [k, { input }] of inputs) input.value = draft.properties[k] ?? "";
     nameInput.setCustomValidity(""); syncSaveLabel(); showError(); status.textContent = "Previewing on this board";
-    preview = !draft.id && !draft.unsaved && JSON.stringify(draft.properties) === draft.baseJson ? { palette: draft.choice } : { properties: { ...draft.properties } };
+    preview = previewOf();
     clearTimeout(timer); timer = setTimeout(() => { if (dialog.open) { render(); requestAnimationFrame(sampleColors); } }, 40);
   }
   function duplicate() {
@@ -461,7 +653,7 @@ const BoardTheme = (() => {
     if (!v) delete draft.properties[key]; else draft.properties[key] = spec.type === "integer" ? input.valueAsNumber : v;
     if (swatch && v) swatch.value = v.slice(0, 7);
     syncSaveLabel();
-    preview = !draft.id && !draft.unsaved && JSON.stringify(draft.properties) === draft.baseJson ? { palette: draft.choice } : { properties: { ...draft.properties } };
+    preview = previewOf();
     clearTimeout(timer); timer = setTimeout(() => { if (dialog.open) { render(); requestAnimationFrame(sampleColors); } }, 40);
   }
   function sampleColors() {
@@ -514,12 +706,12 @@ const BoardTheme = (() => {
     if (invalid) { const find = groupsBox.querySelector("input[type=search]"); find.value = ""; find.oninput(); const g = invalid.closest("details"); if (g) g.open = true; invalid.reportValidity(); invalid.focus(); return; }
     let theme;
     try { theme = validate({ version: VERSION, name, properties: draft.properties }); } catch (e) { fail(e.message, action === "export" ? exportBtn : saveBtn); return; }
-    if (action === "export") { send("exportTheme", { name: theme.name, text: `${JSON.stringify(theme, null, 2)}\n` }); return; }
+    if (action === "export") { send("exportTheme", { name: theme.name, text: `${JSON.stringify(fileOf({ ...theme, design: draft.design }), null, 2)}\n` }); return; }
     const lib = readThemes(state.look), prev = draft.id ? lib.find((r) => r.id === draft.id) : undefined;
     if (draft.id && !prev) { fail("This theme is no longer in the library.", saveBtn); return; }
     if (lib.some((r) => r !== prev && r.theme.name.toLowerCase() === theme.name.toLowerCase())) { fail("name: a saved theme already uses this name.", nameInput); return; }
-    const id = prev ? prev.id : newId(lib), entry = { id, theme }, themes = prev ? lib.map((r) => (r === prev ? entry : r)) : [...lib, entry];
-    saveLook({ themes, palette: "theme:" + id, parts: partsBeside(theme.properties) }); loadDraft("theme:" + id, themes); status.textContent = "Theme saved."; picker.focus();
+    const id = prev ? prev.id : newId(lib), saved = withTheme({ ...state.look, themes: lib }, id, { ...theme, design: draft.design }), base = draft.design?.base;
+    saveLook({ ...saved, palette: "theme:" + id, parts: partsBeside({ ...(base ? source({ palette: base }, kind())[0] : {}), ...theme.properties }) }); loadDraft("theme:" + id, saved.themes); status.textContent = "Theme saved."; picker.focus();
   }
   function receive(m) {
     if (m?.type !== "importedTheme") return false;
@@ -527,13 +719,15 @@ const BoardTheme = (() => {
     if (m.error) { showError(String(m.error)); importBtn.focus(); return true; }
     if (typeof m.text !== "string") return true;
     try {
-      if (new TextEncoder().encode(m.text).length > FILE_LIMIT) throw new Error("Theme files must be 64 KiB or smaller.");
-      let json; try { json = JSON.parse(m.text.replace(/^\uFEFF/, "")); } catch (e) { throw new Error(`Invalid theme JSON: ${e.message}`); }
-      const theme = validate(json); setDraft({ name: theme.name, properties: theme.properties, unsaved: true }); nameInput.focus();
+      const { name, properties, design: of, dropped } = readFile(m.text);
+      setDraft({ name, properties, design: of, unsaved: true });
+      if (dropped) status.textContent = `Imported. Left out, as this version cannot draw it: ${dropped} ${dropped === 1 ? "setting" : "settings"}.`;
+      nameInput.focus();
     } catch (e) { showError(e.message); importBtn.focus(); }
     return true;
   }
   const layer = () => (dialog.open && !dialog.style.visibility && same() && draft.choice === (state.look?.palette || "editor") ? { el: dialog, close: () => dialog.close() } : null);
   const rev = () => themeRev;
-  return { PALETTES, TOKENS, choices, kind, resolve, apply, openEditor, receive, validate, layer, drawnColors, rev };
+  return { PALETTES, CONTROLS, TOKENS, NAME_LIMIT, choices, kind, isPalette, readThemes, designOf, source, resolve, apply, openEditor, receive, validate, propertyError, fileOf, readFile, freeName, newId, withTheme, withoutTheme,
+    rows, cells, page, cardsKey, pageKey, layer, drawnColors, rev };
 })();

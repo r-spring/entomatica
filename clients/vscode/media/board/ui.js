@@ -263,33 +263,33 @@ function applyTreeAttrs(node, tree) {
 }
 
 function summaryTile(m, { tree = null } = {}) {
-  return applyTreeAttrs(summaryRoot("article", "tile", m,
+  return applyTreeAttrs(BoardTheme.rows("tile", summaryRoot("article", "tile", m,
     treeGutter(tree),
     el("div", { cls: "t-m" }, treeRootBadge(tree), agentTag(m.t, "short"), titledChips(m.chips)),
     treeOrigin(tree),
     el("div", { cls: "t-h" }, el("h3", {}, summaryTitle(m)), ageSpan(m.age, "short")),
     summaryLine(m, false), saidEl(m.t), BoardAgents.strip(m.t),
-    actionRow(eaCardButtons(m), [], stopInRow(m.t) ? null : m.stop, m.more)), tree);
+    actionRow(eaCardButtons(m), [], stopInRow(m.t) ? null : m.stop, m.more))), tree);
 }
 function summaryRow(m, { narrow = false, kid = false, tree = null } = {}) {
   const isKid = kid || (tree?.depth > 0);
-  return applyTreeAttrs(summaryRoot("li", isKid ? "srow kid" : "srow", m,
+  return applyTreeAttrs(BoardTheme.rows("row", summaryRoot("li", isKid ? "srow kid" : "srow", m,
     treeGutter(tree), statusIcon(m.status), el("span", { cls: "vh", text: STATUS_INFO[m.status].word }),
     el("div", { cls: "row-m" }, treeOrigin(tree),
       el("div", { cls: "row-t" }, summaryTitle(m), ageSpan(m.age, "short"), eaPeekButton(m, true)),
       el("div", { cls: "row-s" }, summaryLine(m, true), m.notes || [], treeRootBadge(tree), isKid ? null : agentTag(m.t, narrow ? "mini" : "short")),
       saidEl(m.t), BoardAgents.strip(m.t)),
-    m.stop), tree);
+    m.stop)), tree);
 }
 function summaryCells(m, { kid = false, tree = null } = {}) {
   const isKid = kid || (tree?.depth > 0);
-  return applyTreeAttrs(summaryRoot("tr", isKid ? "r kid" : "r", m,
+  return applyTreeAttrs(BoardTheme.cells(summaryRoot("tr", isKid ? "r kid" : "r", m,
     el("td", { cls: "c-st" }, statusPill(m.status)),
     el("td", { cls: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, summaryTitle(m), eaPeekButton(m, true), treeRootBadge(tree), isKid ? null : titledChips(capChips(m.chips, 2))), BoardAgents.strip(m.t)),
     el("td", { cls: "c-agent" }, isKid ? null : agentTag(m.t, "short")),
     el("td", { cls: "c-now" }, summaryLine(m, true)),
     el("td", { cls: "c-age" }, ageSpan(m.age, "short")),
-    el("td", { cls: "c-act" }, isKid ? m.stop : actionRow([leadButton(m.main)], [], m.stop, m.more))), tree);
+    el("td", { cls: "c-act" }, isKid ? m.stop : actionRow([leadButton(m.main)], [], m.stop, m.more)))), tree);
 }
 
 function withToggle(node, set, id) { node.open = set.has(id); node.ontoggle = () => set[node.open ? "add" : "delete"](id); return node; }
