@@ -83,7 +83,7 @@ impl Recorder {
         if pid == 0 || pid == std::process::id() { return false; }
         let Some(kept) = os::Kept::open(pid) else { return false };
         let start = kept.start();
-        if self.live.get(&pid).is_some_and(|r| r.kept.start() == start) { return true; }
+        if self.live.get(&pid).is_some_and(|r| r.kept.start() == start) { if !shared { self.claim(pid); } return true; }
         if self.live.contains_key(&pid) { self.end(pid); }
         let parent = parent.or_else(|| kept.parent());
         // Below another task's session everything is that task's own.
@@ -105,6 +105,15 @@ impl Recorder {
         self.ids.insert(pid, (id.clone(), start));
         self.live.insert(pid, Row { id, kept, line });
         true
+    }
+    fn is_shared(&self, pid: u32) -> bool { self.live.get(&pid).is_some_and(|r| r.line["shared"] == true) }
+    /// One that ran before it could be told whose it is turns out to be this task's: its line is written again.
+    fn claim(&mut self, pid: u32) {
+        if !self.is_shared(pid) { return; }
+        let Some(row) = self.live.get_mut(&pid) else { return };
+        if let Some(line) = row.line.as_object_mut() { line.remove("shared"); }
+        let line = row.line.clone();
+        self.say(&line);
     }
     fn end(&mut self, pid: u32) {
         let Some(row) = self.live.remove(&pid) else { return };
@@ -456,7 +465,7 @@ mod tests {
         let (shell, inner) = if cfg!(windows) { ("cmd", "ping") } else { ("sh", "sleep") };
         for name in [shell, inner] {
             assert!(read(1).contains(&(name.to_owned(), false)), "{:?}", read(1));
-            assert!(!read(2).iter().any(|(n, _)| n == name), "{:?}", read(2));
+            assert!(!read(2).contains(&(name.to_owned(), false)), "{:?}", read(2));
         }
     }
 

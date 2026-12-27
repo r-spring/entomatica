@@ -150,17 +150,20 @@ pub(super) fn run(mut r: Recorder, ear: Ear) {
         }
         let now = Instant::now();
         if wanted.iter().any(|(_, at, n)| LOOKS.get(*n).is_some_and(|ms| now >= *at + Duration::from_millis(*ms))) {
-            let mut taken: HashSet<u32> = HashSet::new();
+            let (mut taken, mut found): (HashSet<u32>, Vec<u32>) = (HashSet::new(), Vec::new());
             for (pid, parent) in below(&[root]) {
                 if taken.contains(&parent) { r.begin(pid, Some(parent), false); taken.insert(pid); continue; }
-                if r.live.contains_key(&pid) { continue; }
+                if r.live.contains_key(&pid) && !r.is_shared(pid) { continue; }
                 let Some(line) = program::windows_cmdline(pid).map(|l| norm(&l)) else { continue };
                 let Some(at) = wanted.iter().position(|(w, ..)| line.contains(w.as_str())) else { continue };
                 wanted.swap_remove(at);
                 jobs.extend(follow(&ear.port, pid));
                 r.begin(pid, Some(parent), false);
                 taken.insert(pid);
+                found.push(pid);
             }
+            // What it started between that look and its job.
+            if !found.is_empty() { for (pid, parent) in below(&found) { r.begin(pid, Some(parent), false); } }
             for w in &mut wanted { while LOOKS.get(w.2).is_some_and(|ms| now >= w.1 + Duration::from_millis(*ms)) { w.2 += 1; } }
             wanted.retain(|w| w.2 < LOOKS.len());
         }

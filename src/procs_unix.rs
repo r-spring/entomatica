@@ -55,7 +55,7 @@ fn look(r: &mut Recorder, from: Vec<u32>, shared: bool) -> bool {
     let (mut open, mut any) = (from, false);
     while let Some(at) = open.pop() {
         for pid in children(at) {
-            if r.live.contains_key(&pid) || r.apart.contains_key(&pid) { continue; }
+            if (r.live.contains_key(&pid) && (shared || !r.is_shared(pid))) || r.apart.contains_key(&pid) { continue; }
             if r.begin(pid, Some(at), shared) { any = true; open.push(pid); }
         }
     }
@@ -85,9 +85,8 @@ pub(super) fn run(mut r: Recorder, ear: Ear) {
             let mut open = vec![root];
             while let Some(at) = open.pop() {
                 for pid in children(at) {
-                    if r.live.get(&pid).is_some_and(|row| row.line["shared"] != true) { continue; }
+                    if r.live.contains_key(&pid) && !r.is_shared(pid) { continue; }
                     open.push(pid);
-                    if r.live.contains_key(&pid) { continue; }
                     let line = Kept::open(pid).map(|k| norm(&k.facts().1)).unwrap_or_default();
                     if let Some(n) = wanted.iter().position(|(w, ..)| line.contains(w.as_str())) { wanted.swap_remove(n); r.begin(pid, Some(at), false); open.pop(); changed = true; }
                 }
