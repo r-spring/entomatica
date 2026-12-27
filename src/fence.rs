@@ -26,6 +26,13 @@ const SEARCHERS: [&str; 4] = ["grep", "rg", "sed", "awk"];
 const READ_VALUE_FLAGS: [&str; 8] = ["--bytes", "--lines", "-tail", "-totalcount", "-head", "-encoding", "-delimiter", "-readcount"];
 const SEARCH_VALUE_FLAGS: [&str; 16] = ["-e", "--regexp", "-f", "--file", "-m", "--max-count", "-A", "-B", "-C", "--after-context", "--before-context", "--context", "-g", "--glob", "-t", "--type"];
 const WITH_VALUE: [&str; 5] = ["-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix"];
+/// Whether a ref to be deleted on a remote is its main branch. Any other branch may be deleted there: that is how
+/// a finished one is tidied away, and it overwrites nothing on the branches that stay.
+fn is_main_branch(r: &str) -> bool {
+    let name = r.strip_prefix("refs/heads/").or_else(|| r.strip_prefix("heads/")).unwrap_or(r);
+    ["main", "master"].iter().any(|m| name.eq_ignore_ascii_case(m))
+}
+
 const PUSH_VALUE_FLAGS: [&str; 5] = ["-o", "--push-option", "--receive-pack", "--exec", "--repo"];
 
 struct Segment { words: Vec<String>, raw: String, piped: bool }
@@ -513,7 +520,7 @@ fn bypass_hazard_depth(command: &str, depth: u8) -> Option<String> {
                 }
                 let mut all_args: Vec<&str> = alias_extra.split_whitespace().skip(1).collect();
                 all_args.extend(g.args.iter().map(String::as_str));
-                let (mut i, mut after_opts) = (0, false);
+                let (mut i, mut after_opts, mut deletes, mut names) = (0, false, false, Vec::new());
                 while i < all_args.len() {
                     let w = all_args[i];
                     i += 1;
@@ -526,16 +533,21 @@ fn bypass_hazard_depth(command: &str, depth: u8) -> Option<String> {
                             || w.starts_with("--force-with-lease=")
                             || w == "--force-if-includes"
                             || w == "--mirror"
-                            || w == "--delete"
-                            || (short && (w[1..].contains('f') || w[1..].contains('d')))
+                            || (short && w[1..].contains('f'))
                         {
                             return Some(format!("[bypass guardrail] Blocked force-push ({w}); push without force or ask the user."));
                         }
+                        if w == "--delete" || (short && w[1..].contains('d')) { deletes = true; }
                         if w.starts_with('-') { continue; }
                     }
-                    if (w.starts_with('+') || w.starts_with(':')) && w.len() > 1 {
+                    if w.starts_with('+') && w.len() > 1 {
                         return Some(format!("[bypass guardrail] Blocked force-push ({w}); push without force or ask the user."));
                     }
+                    names.push(w);
+                }
+                let main = names.iter().find(|n| n.strip_prefix(':').map_or(deletes && is_main_branch(n), is_main_branch));
+                if let Some(n) = main {
+                    return Some(format!("[bypass guardrail] Blocked deleting the main branch on the remote ({n}); ask the user."));
                 }
             }
         }
