@@ -208,7 +208,16 @@ fn stand_in(name: &str) -> i32 {
         "pid": std::process::id(),
         "program": env::current_exe().unwrap(),
     });
-    fs::write(record.join(format!("{name}.json")), about.to_string()).unwrap();
+    // Two may start at once, as when a sign-in is asked who it is and what it has used. Each record
+    // is put in place whole: written over each other, the longer one would leave its end behind.
+    let whole = record.join(format!("{name}.{}.new", std::process::id()));
+    fs::write(&whole, about.to_string()).unwrap();
+    let mut tries = 0;
+    while let Err(error) = fs::rename(&whole, record.join(format!("{name}.json"))) {
+        tries += 1;
+        assert!(tries < 100, "{name} could not leave its record: {error}");
+        thread::sleep(Duration::from_millis(20));
+    }
     let value = |flag: &str| {
         args.iter()
             .position(|a| a == flag)
