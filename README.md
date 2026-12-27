@@ -59,7 +59,7 @@ This page is the short version. **[entomati.ca/wiki](https://entomati.ca/wiki/)*
 
 ## Make it yours
 
-**Eleven layouts.** Starter, Operator, Control Desk, Lanes, Inbox, Focus, Table, Orbit, Tracks, Edition and Deck.
+**Fourteen layouts.** Starter, Operator, Control Desk, Lanes, Inbox, Focus, Table, Orbit, Tracks, Rundown, Rails, Timesheet, Edition and Deck.
 
 ![The same tasks in nine of the layouts](docs/media/layouts.gif)
 

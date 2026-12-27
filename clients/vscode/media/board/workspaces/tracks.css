@@ -37,3 +37,4 @@
   .vs .ws-btn.tr-entry { grid-template-columns: 40px 12px minmax(0, 1fr) 46px; .tr-who { display: none; } }
   .tr-studio { min-height: 480px; }
 }
+.tr-step { display: flex; align-items: center; gap: 8px; }

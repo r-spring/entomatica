@@ -19,7 +19,8 @@ const BoardTime = (() => {
   const KINDS = {
     look: { name: "Reading and searching", short: "Reading", group: "work", level: .5, tip: "Files read, code searched, web pages looked up" },
     edit: { name: "Editing files", short: "Editing", group: "work", level: 1, tip: "Files written or changed" },
-    run: { name: "Running commands", short: "Running", group: "work", level: .75, tip: "Shell commands, tests, browser and other tools" },
+    run: { name: "Running commands", short: "Running", group: "work", level: .75, tip: "Shell commands, git, browser and other tools" },
+    test: { name: "Running tests and checks", short: "Testing", group: "work", level: 1, tip: "Test runs, linters and type checks" },
     agents: { name: "Working through sub-agents", short: "Sub-agents", group: "work", level: .62, tip: "Starting sub-agents, waiting for them and reading what they send" },
     think: { name: "Thinking and writing", short: "Thinking", group: "work", level: .3, tip: "Planning, the answer that ends a turn, and work whose session reports no steps" },
     ask: { name: "Needs your answer", short: "Asks you", group: "you", level: 1, tip: "It asked you something and cannot go on" },
@@ -46,6 +47,7 @@ const BoardTime = (() => {
     ["agents", /^(agent|task|dispatch|workflow|sendmessage|taskstop|taskoutput|tasklist|taskcreate|taskupdate|taskget|listagents|swarm\w*|manage_task|.*subagent.*|wait_agent|close_agent|spawn_agent)$/],
     ["think", /^(todowrite|update_\w+|(enter|exit)_?planmode|(enter|exit)_plan_mode|structuredoutput|askuserquestion|ask_user\w*|schedule|schedulewakeup)$/],
   ];
+  const DID = { read: "look", edit: "edit", test: "test", git: "run", run: "run" };
   const toolKinds = new Map();
   function kindOfTool(name) {
     let k = toolKinds.get(name);
@@ -82,8 +84,10 @@ const BoardTime = (() => {
         switch (h.event) {
           case "PostToolUse": case "PostToolUseFailure":
             if (!h.tool) return null;
-            out.tool = String(h.tool); out.k = kindOfTool(out.tool);
-            if (h.event === "PostToolUseFailure") { out.fail = true; if (!inner) mark("fail", `${toolName(out.tool)} failed`); }
+            // An older command keeps only the tool's name: then every shell command is "Running commands".
+            out.tool = String(h.tool); out.k = DID[h.did] || kindOfTool(out.tool);
+            out.name = typeof h.about === "string" && h.about ? (h.did || out.k !== "run" ? h.about : `${toolName(out.tool)}: ${h.about}`) : toolName(out.tool);
+            if (h.event === "PostToolUseFailure") { out.fail = true; if (!inner) mark("fail", `Failed: ${out.name}`); }
             break;
           case "UserPromptSubmit": if (inner) return null; out.mode = "work"; mark("prompt"); break;
           case "StopFailure": if (inner) return null; out.mode = "idle"; mark("error"); break;
@@ -151,7 +155,7 @@ const BoardTime = (() => {
       const p = segs[segs.length - 1];
       if (p && p.k === k && p.b === a) { p.b = b; } else if (b > a) segs.push({ k, a, b, n: 0, fails: 0, names: null });
       const s = segs[segs.length - 1];
-      if (r?.tool && s && s.k === k) { s.n++; if (r.fail) s.fails++; s.names ||= {}; s.names[r.tool] = (s.names[r.tool] || 0) + 1; }
+      if (r?.tool && s && s.k === k) { s.n++; if (r.fail) s.fails++; s.names ||= new Map(); const n = s.names.get(r.name) || 0; s.names.delete(r.name); s.names.set(r.name, n + 1); }
     };
     for (const r of list) {
       if (r.mark) marks.push({ t: r.t, kind: r.mark, text: r.text });
@@ -221,7 +225,8 @@ const BoardTime = (() => {
   const CLOCK = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }, SECS = { ...CLOCK, second: "2-digit" }, DAY = { month: "short", day: "numeric", ...CLOCK };
   // A time of day, with seconds on a short scale and the date on a long one.
   const at = (ms, span = 3600000) => formatHostDate(ms, state, "toLocaleString", span > 86400000 ? DAY : span <= 300000 ? SECS : CLOCK);
-  const namesOf = (s, most = 3) => { const all = Object.entries(s.names || {}).sort((a, b) => b[1] - a[1]); return all.slice(0, most).map(([n, c]) => toolName(n) + (c > 1 ? ` ×${c}` : "")).join(", ") + (all.length > most ? `, ${all.length - most} more` : ""); };
+  // What a stretch was about, the last of it first.
+  const namesOf = (s, most = 3) => { const all = [...(s.names || [])].reverse(); return all.slice(0, most).map(([n, c]) => n + (c > 1 ? ` ×${c}` : "")).join(", ") + (all.length > most ? `, ${all.length - most} more` : ""); };
   const what = (s) => (s.open && s.mode === "work" ? (s.quiet ? "Working, nothing reported" : "Working, next report not in yet") : KINDS[s.k].name);
   const say = (s) => { const names = namesOf(s); return `${what(s)} · ${dur(s.b - s.a)}${names ? ` · ${names}` : ""}${s.fails ? ` · ${s.fails} failed` : ""}`; };
 
@@ -279,7 +284,11 @@ const BoardTime = (() => {
         g.globalAlpha *= .22; g.fillStyle = ink[k]; g.fillRect(x0, y, wide, hgt); g.globalAlpha /= .22;
         g.fillStyle = hatch(g, s?.quiet ? ink.ask : ink[k], dpr); g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.fillRect(x0 * dpr, y * dpr, wide * dpr, hgt * dpr); g.restore();
       } else if (k === "off" || k === "queued") { g.globalAlpha *= k === "off" ? .4 : .75; g.fillStyle = ink[k]; g.fillRect(x0, base - (k === "off" ? 1 : 2), wide, k === "off" ? 1 : 2); }
-      else { g.fillStyle = ink[k]; g.fillRect(x0, y, wide, hgt); }
+      else {
+        g.fillStyle = ink[k]; g.fillRect(x0, y, wide, hgt);
+        // Tests are commands too: the same color, striped.
+        if (k === "test" && wide > 3) { g.fillStyle = hatch(g, ink.bg, dpr); g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.fillRect(x0 * dpr, y * dpr, wide * dpr, hgt * dpr); g.restore(); }
+      }
     };
     // Stretches thinner than a dot share one, which goes to whichever took the most of it.
     let slot = -1, share = {};

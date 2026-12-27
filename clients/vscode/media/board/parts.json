@@ -303,6 +303,7 @@
     { "id": "color.timeRead", "name": "Timelines: reading and searching", "kind": "color", "var": "--act-look" },
     { "id": "color.timeEdit", "name": "Timelines: editing files", "kind": "color", "var": "--act-edit" },
     { "id": "color.timeRun", "name": "Timelines: running commands", "kind": "color", "var": "--act-run" },
+    { "id": "color.timeTest", "name": "Timelines: running tests and checks", "kind": "color", "var": "--act-test" },
     { "id": "color.timeAgents", "name": "Timelines: working through sub-agents", "kind": "color", "var": "--act-agents" },
     { "id": "color.timeThink", "name": "Timelines: thinking and writing", "kind": "color", "var": "--act-think" },
     { "id": "color.timeIdle", "name": "Timelines: waiting for you", "kind": "color", "var": "--act-idle" },

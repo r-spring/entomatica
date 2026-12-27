@@ -3,7 +3,7 @@
 #board[data-workspace] {
   /* Reading, editing, commands and sub-agents were checked against each other for color blindness, dark and light.
      Waiting is hatched and pale: only work is solid. Settings > Colors changes them (--act-*). */
-  --a-look: var(--act-look, #4a90ee); --a-edit: var(--act-edit, #0a8a55); --a-run: var(--act-run, #c29700); --a-agents: var(--act-agents, #dd4f9e); --a-think: var(--act-think, #8d95a1);
+  --a-look: var(--act-look, #4a90ee); --a-edit: var(--act-edit, #0a8a55); --a-run: var(--act-run, #c29700); --a-test: var(--act-test, var(--a-run)); --a-agents: var(--act-agents, #dd4f9e); --a-think: var(--act-think, #8d95a1);
   --a-idle: var(--act-idle, var(--w-muted)); --a-back: var(--w-running); --a-ask: var(--w-needs-input); --a-queued: var(--w-queued); --a-off: var(--w-muted); --a-bad: #ff6b6b;
   &[data-tone=light] { --a-look: var(--act-look, #257de0); --a-edit: var(--act-edit, #00805f); --a-run: var(--act-run, #b87a00); --a-agents: var(--act-agents, #d9489a); --a-think: var(--act-think, #7d8490); --a-bad: #c62828; }
 }
@@ -11,6 +11,7 @@
   --k: var(--a-think); background: var(--k);
   &[data-k=look] { --k: var(--a-look); } &[data-k=edit] { --k: var(--a-edit); } &[data-k=run] { --k: var(--a-run); } &[data-k=agents] { --k: var(--a-agents); }
   &[data-k=ask] { --k: var(--a-ask); } &[data-k=idle] { --k: var(--a-idle); } &[data-k=back] { --k: var(--a-back); } &[data-k=queued] { --k: var(--a-queued); } &[data-k=off] { --k: var(--a-off); }
+  &[data-k=test] { --k: var(--a-test); background: repeating-linear-gradient(135deg, var(--w-background) 0 1.5px, transparent 1.5px 4.5px), var(--k); }
   &:is([data-k=idle], [data-k=back]) { background: repeating-linear-gradient(135deg, var(--k) 0 1.5px, transparent 1.5px 5px), color-mix(in srgb, var(--k) 18%, transparent); }
   &:is([data-k=queued], [data-k=off]) { background: linear-gradient(var(--k), var(--k)) 0 100% / 100% 2px no-repeat, color-mix(in srgb, var(--k) 10%, transparent); }
 }
@@ -56,7 +57,7 @@ body.tk-pulling { user-select: none; cursor: grabbing; &:has(.tk-edge-x:active) 
 .tk-check { display: flex; align-items: center; gap: 8px; padding: 3px 0; cursor: pointer; .ws-dialog & input { width: 16px; height: 16px; flex: none; } }
 .tk-lane { display: block; width: 100%; height: 100%; }
 
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) #board[data-workspace] { --a-look: var(--w-ink); --a-edit: var(--w-ink); --a-run: var(--w-ink); --a-agents: var(--w-ink); --a-think: var(--w-ink); --a-idle: var(--w-ink); --a-bad: var(--w-ink);
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) #board[data-workspace] { --a-look: var(--w-ink); --a-edit: var(--w-ink); --a-run: var(--w-ink); --a-test: var(--w-ink); --a-agents: var(--w-ink); --a-think: var(--w-ink); --a-idle: var(--w-ink); --a-bad: var(--w-ink);
   .tk-edge::after { background: var(--w-ink); } .tk-jump { border-color: var(--w-ink) !important; } }
 
 /* The selected task. */

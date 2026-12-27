@@ -222,6 +222,13 @@ const events = tasks.flatMap((t) => {
 }).concat(delegationEvents, holdEvents).sort((a, b) => a.at - b.at).map((e, i) => ({ ...e, id: i + 1 }));
 // What `entomatica events ID` answers for the timelines: every task's whole record, made of the same
 // lines real sessions leave. The same on every load, so pictures of it can be compared.
+// What a call was about, as the engine's hook notes say it.
+const sampleCall = (tool, pick) => {
+  const file = () => pick(['src/view.rs', 'src/board.rs', 'media/board.js', 'docs/reference.md', 'test/host.test.js', 'src/hooks.rs']);
+  if (/^(Bash|PowerShell|run_command)$/.test(tool)) { const [did, about] = pick([['test', 'cargo test --locked'], ['test', 'Run the page tests'], ['read', 'rg "fn told" src'], ['read', 'Show what changed'], ['git', 'Commit the timeline'], ['edit', "sed -i 's/a/b/' src/view.rs"], ['run', 'npm run package'], ['run', 'node tools/readme-media.js']]); return { did, about }; }
+  if (/^(Read|Edit|Write|read_file|edit_file)$/.test(tool)) return { about: file() };
+  return tool === 'Grep' ? { about: 'fn told' } : tool === 'WebFetch' ? { about: 'https://code.visualstudio.com/api' } : {};
+};
 const sampleHistory = (t) => {
   let seed = t.id * 7919, at = t.created, id = 0;
   const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff), pick = (list) => list[Math.floor(rnd() * list.length)];
@@ -238,8 +245,8 @@ const sampleHistory = (t) => {
       if (rnd() < .45) tool = pick(TOOLS);
       at += rnd() < .06 ? 120 + Math.floor(rnd() * 420) : 2 + Math.floor(rnd() * 34);
       if (at >= end) break;
-      if (rnd() < .05 && t.provider === 'claude') { hook('SubagentStart', { agent: 'general-purpose' }); for (let i = 0; i < 9 && at < end; i++) { at += 6 + Math.floor(rnd() * 25); hook('PostToolUse', { agent: 'general-purpose', tool: pick(TOOLS) }); } hook('PostToolUse', { tool: 'Agent' }); continue; }
-      hook(rnd() < .05 ? 'PostToolUseFailure' : 'PostToolUse', { tool });
+      if (rnd() < .05 && t.provider === 'claude') { hook('SubagentStart', { agent: 'general-purpose' }); for (let i = 0; i < 9 && at < end; i++) { at += 6 + Math.floor(rnd() * 25); hook('PostToolUse', { agent: 'general-purpose', ...((x) => ({ tool: x, ...sampleCall(x, pick) }))(pick(TOOLS)) }); } hook('PostToolUse', { tool: 'Agent' }); continue; }
+      hook(rnd() < .05 ? 'PostToolUseFailure' : 'PostToolUse', { tool, ...sampleCall(tool, pick) });
     }
     at += 5 + Math.floor(rnd() * 40); if (at >= end) break;
     if (rnd() < .2) { add('attention', 'asked'); hook('PermissionRequest', { tool: 'Bash' }); at += 60 + Math.floor(rnd() * 900); }
@@ -255,7 +262,7 @@ if (query.get('live')) {
   let live = 1e6;
   setInterval(() => {
     const busy = tasks.filter((t) => t.provider && t.state === 'running' && t.attention === 'working'), t = busy[live % busy.length], tool = ['Read', 'Edit', 'PowerShell', 'Grep', 'Agent'][Math.floor(live / 9) % 5];
-    if (t && mode === 'board') post({ type: 'events', events: [{ id: ++live, task: t.id, at: Math.floor(Date.now() / 1000), kind: 'hook', data: JSON.stringify({ event: live % 23 ? 'PostToolUse' : 'PostToolUseFailure', tool }) }] });
+    if (t && mode === 'board') post({ type: 'events', events: [{ id: ++live, task: t.id, at: Math.floor(Date.now() / 1000), kind: 'hook', data: JSON.stringify({ event: live % 23 ? 'PostToolUse' : 'PostToolUseFailure', tool, ...sampleCall(tool, (list) => list[live % list.length]) }) }] });
   }, 700);
 }
 let sampleSettings = [

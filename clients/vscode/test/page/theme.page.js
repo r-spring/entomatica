@@ -40,7 +40,7 @@ pageTest('header themes across layouts, launch choices and saved board parts', '
   });
   assert.deepEqual(summary.options, [['panel', 'Panel'], ['held', 'Terminal'], ['terminal', 'VS Code terminal']]);
   assert.deepEqual(summary.plain, summary.options.slice(1));
-  assert.deepEqual(summary.layouts, ['starter', 'operator', 'control', 'lanes', 'inbox', 'focus', 'table', 'orbit', 'tracks', 'edition', 'deck']
+  assert.deepEqual(summary.layouts, ['starter', 'operator', 'control', 'lanes', 'inbox', 'focus', 'table', 'orbit', 'tracks', 'rundown', 'rails', 'timesheet', 'edition', 'deck']
     .map((layout) => [layout, true, false, '#F2EDE2']));
   await chooseTheme(page, 'edit');
   await page.fill('#board-theme-name', 'Quiet');

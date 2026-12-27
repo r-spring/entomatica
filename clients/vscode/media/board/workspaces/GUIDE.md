@@ -1,6 +1,6 @@
 # Workspaces in Entomatica
 
-Orbit, Tracks, Edition and Deck are workspaces: whole-page layouts over the same board. Control Desk is the default layout, alongside Lanes, Inbox, Focus and Table. Every one of them shows the same tasks and offers the same actions.
+Orbit, Tracks, Rundown, Rails, Timesheet, Edition and Deck are workspaces: whole-page layouts over the same board. Control Desk is the default layout, alongside Lanes, Inbox, Focus and Table. Every one of them shows the same tasks and offers the same actions.
 
 Choose a layout in **Settings**: one box for every board, and one for the board opened in a tab. The layout is kept by the `entomatica` command, so every board and every client on this computer opens with it.
 
@@ -25,7 +25,7 @@ A recipe is data. Nothing pasted into the editor runs as JavaScript, HTML or CSS
 
 Recipes are stored in the shared look under `workspaces`, one for each workspace. `entomatica look` prints the whole look, and `entomatica look --reset` removes it. The lists a workspace keeps for one board, such as Edition's reading list and Deck's slots, are stored in that board under `ui.ws.<workspace>`.
 
-## Make a fifth workspace in code
+## Make a workspace in code
 
 1. In `clients/vscode/media/board/workspaces/`, copy one pair, for example `orbit.js` and `orbit.css`, under a new lowercase name. Both files take the same name.
 2. In the script, change the `id` passed to `Entomatica.register` to that name, and give it a `name` of its own. The id is what the shared look and the saved lists are stored under.
@@ -34,4 +34,6 @@ Recipes are stored in the shared look under `workspaces`, one for each workspace
 
 A workspace is trusted code that ships with the client. It is never loaded from a project folder, a recipe or an address on the network.
 
-`kit.js` holds what the four share: search, the task list, the inspector, the new-task form and the Customize dialog. A workspace's `render(ui, parts)` draws its own centre from the tasks in `ui.tasks` and reports clicks through the helpers in `ui`. It does not read files, run anything or answer a session.
+`kit.js` holds what they all share: search, the task list, the inspector, the new-task form and the Customize dialog. A workspace's `render(ui, parts)` draws its own centre from the tasks in `ui.tasks` and reports clicks through the helpers in `ui`. It does not read files, run anything or answer a session.
+
+`time.js` and `time.css` hold what the four timelines share: the record of each session as stretches of time by kind, the colors, Follow, the legend, and columns and panes that can be sized, moved and hidden. The list at the top of `time.js` names its functions.

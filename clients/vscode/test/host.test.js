@@ -429,6 +429,8 @@ function fakeBoard(root, options = {}) {
         }
         return reply(JSON.stringify(answers.prompts));
       }
+      case 'events':
+        return reply([1, 2].map((i) => JSON.stringify({ id: i, task: Number(rest[0]), at: i, kind: 'hook', data: '{}' })).join('\n') + '\nnot json\n');
       case 'models':
         return reply(rest[0] === 'sync' ? answers.synced : JSON.stringify(answers.models));
       default:
@@ -4227,4 +4229,11 @@ test('with several folders open the board is the one of the first folder that ha
   assert.equal(s.client.root(), s.root);
   s.vscode.workspace.workspaceFolders = [plain];
   assert.equal(s.client.root(), plain.uri.fsPath);
+});
+
+test('a timeline gets the whole record of the tasks it asks for, and of nothing else', async (t) => {
+  const s = await open(t), page = s.page();
+  await page.tell({ type: 'history', ids: [1, 1, -2, '3; x'] });
+  assert.deepEqual(s.fake.sent('events'), [['events', '1']]);
+  assert.deepEqual(page.posted.filter((m) => m.type === 'history').map((m) => [m.id, m.events.map((e) => e.id)]), [[1, [1, 2]]]);
 });

@@ -32,9 +32,9 @@ Entomatica.register({
     v.read = h("output", { className: "tr-read tk-num" });
     v.dock = T.dock(ui, [{ id: "log", name: "Event log", node: v.log, flex: true, min: 220, h: 170 }, { id: "selected", name: "Selected session", node: v.selected, w: 430, min: 240, h: 240 }]);
     v.solo = ui.btn("", () => ui.set({ solo: !view.solo }), "tr-solo", null, "tr-solo"); v.soloWords = v.solo.appendChild(h("span")); v.dock.top("log").append(v.solo);
-    v.lanes.append(v.cols.head, v.body, v.note, v.hair); v.lanesBox.append(v.lanes, v.follow.jump);
+    v.lanes.append(v.cols.head, v.body, v.note, v.hair); v.lanesBox.append(v.lanes, v.follow.jump); v.follow.jump.addEventListener("wheel", (e) => { v.lanes.scrollTop += e.deltaY; }, { passive: true });
     v.split = T.split(ui, { host: v.studio, id: "console", name: "the panes below", prop: "--tr-dock", w: 280, min: 90, max: 1100, node: v.dock.root, onsize: () => v.draw?.() });
-    v.studio.append(box("tk-bar", h("h1", {}, ui.shape(ui.def.mark), "Timeline"), v.follow.button, v.span, v.prev, v.clock, v.next, v.seek, T.scopeChoice(ui), v.cols.menu), box("tr-key", v.legend.node, v.read), v.lanesBox, v.split.bar, v.dock.root);
+    v.studio.append(box("tk-bar", h("h1", {}, ui.shape(ui.def.mark), "Timeline"), v.follow.button, v.span, box("tr-step", v.prev, v.clock, v.next), v.seek, T.scopeChoice(ui), v.cols.menu), box("tr-key", v.legend.node, v.read), v.lanesBox, v.split.bar, v.dock.root);
     main.append(v.studio);
 
     // The part of the clock that is shown. Following, it ends at now; held, at v.end.

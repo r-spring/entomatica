@@ -1,1 +1,41 @@
-
+/* Timesheet. New to this project. This file is GPLv3, as the rest of the page. */
+[data-workspace=timesheet] .ws-frame :is(button, .find, .b) { border-radius: 4px; }
+.ts-sheet { height: 100%; min-height: 460px; display: grid; grid-template-rows: auto auto minmax(72px, var(--ts-sum, 92px)) auto minmax(110px, 1fr) auto minmax(90px, var(--ts-dock, 34%));
+  &.ts-brief { grid-template-rows: auto auto auto 0 minmax(110px, 1fr) auto minmax(90px, var(--ts-dock, 34%)); > .ts-sum + .tk-edge { visibility: hidden; height: 0; } } }
+.ts-key { display: flex; align-items: center; gap: 12px; padding: 3px 10px; border-bottom: 1px solid var(--w-rule); }
+.ts-read { flex: 1 1 200px; min-width: 0; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font: 12px var(--w-mono); color: var(--w-muted); }
+.ts-sum { display: grid; grid-template-columns: 24px auto minmax(0, 1fr); gap: 0 12px; min-height: 0; padding: 7px 14px 3px 5px; overflow: hidden; > .tk-fold { margin: 0; } }
+.ts-figs { display: grid; grid-template-columns: repeat(3, auto); align-content: start; gap: 5px 20px; }
+.ts-fig { display: grid; gap: 1px; padding: 0; border: 0; background: none; color: var(--w-muted); font: 500 12px/1.25 var(--w-ui); text-align: left; white-space: nowrap; b { color: var(--w-ink); font: 650 16px/1.2 var(--w-ui); } }
+button.ts-fig { cursor: pointer; &:hover b { text-decoration: underline; text-underline-offset: 3px; } }
+.ts-graph { display: grid; grid-template-rows: minmax(0, 1fr) 10px; gap: 4px; min-width: 0; min-height: 0; } .ts-chart { display: block; width: 100%; height: 100%; min-height: 0; cursor: crosshair; }
+.ts-brief { .ts-graph { display: none; } .ts-sum { grid-template-columns: 24px minmax(0, 1fr); padding-block: 3px; align-items: center; border-bottom: 1px solid var(--w-rule); } .ts-figs { display: flex; flex-wrap: wrap; gap: 2px 18px; } .ts-fig { display: flex; align-items: baseline; gap: 6px; b { font-size: 12px; } } }
+.ts-bar { height: 14px; gap: 1px; width: 100%; .tk-fill { min-width: 1px; border-radius: 0; &[hidden] { display: none; } } } .ts-all { height: 10px; }
+.ts-hollow { background: repeating-linear-gradient(135deg, var(--k) 0 1.5px, transparent 1.5px 5px), color-mix(in srgb, var(--k) 20%, transparent); }
+.ts-tablebox { position: relative; min-height: 0; } .ts-table { position: relative; height: 100%; isolation: isolate; overflow-anchor: none; border-top: 1px solid var(--w-rule); .tk-h:is(.ts-by) { color: var(--w-ink); } .tk-h:is(.tk-c-worked, .tk-c-waited, .tk-c-other, .tk-c-prompts, .tk-c-tools, .tk-c-fails, .tk-c-longest) .tk-grip { text-align: right; } }
+.ts-row { height: calc(48px * max(.8, var(--w-space))); min-height: 34px; border-bottom: 1px solid var(--w-rule); &:hover { background: var(--w-soft); } &.ts-on { background: var(--w-spot); }
+  > .tk-cell { display: flex; align-items: center; border-right: 1px solid var(--w-rule); &:last-child { border-right: 0; } } > .tk-c-session > .ts-task { width: 100%; } }
+.vs .ts-row .ws-title.ts-task { display: flex; width: 100%; height: 100%; align-items: center; padding: 3px 9px; border-left: 3px solid var(--tone); border-radius: 0; }
+.ts-label { min-width: 0; display: grid; gap: 1px; :is(strong, span) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; } strong { font: 550 .92em/1.3 var(--w-font); } }
+.ts-under { color: var(--w-muted); font: 12px/1.3 var(--w-ui); &.ts-now { display: flex; align-items: center; gap: 5px; } }
+.ts-row > .ts-now { gap: 7px; padding: 0 9px; font-size: 12px; } .ts-words { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; &.ts-calls { color: var(--w-needs-input); font-weight: 650; } }
+.ts-row > .ts-share { padding: 0 8px; } .ts-row > .ts-n { justify-content: flex-end; padding: 0 9px; font-size: 12px; white-space: nowrap; }
+.vs .ts-strip, .ts-strip { display: block; width: 100%; height: 100%; padding: 3px 6px 2px; border: 0; background: none; cursor: pointer; touch-action: pan-y; &:focus-visible { outline: 2px solid var(--w-accent); outline-offset: -2px; } } .ts-canvas { display: block; width: 100%; height: 100%; }
+.ts-turns { position: relative; } .ts-list { height: 100%; }
+.ts-turn { width: 100%; display: grid; grid-template-columns: 42px 56px minmax(60px, 1.2fr) 118px minmax(150px, 1fr); align-items: center; gap: 10px; min-height: 26px; padding: 2px 12px; border: 0; border-bottom: 1px solid color-mix(in srgb, var(--w-rule) 55%, transparent); background: none; color: var(--w-ink); font: 12px/1.3 var(--w-ui); text-align: left; cursor: pointer; contain: layout style;
+  > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .ts-time, .ts-tools { color: var(--w-muted); } .ts-took { text-align: right; font-weight: 600; } .ts-bar { height: 12px; }
+  &:hover { background: var(--w-soft); } &[aria-pressed=true] { background: var(--w-spot); } &:focus-visible { outline: 2px solid var(--w-accent); outline-offset: -2px; } }
+[data-workspace=timesheet] .ws-frame .ts-turn { border-radius: 0; }
+.ts-wait { display: flex; align-items: center; gap: 7px; min-width: 0; } .ts-waits { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ts-long .ts-turn { grid-template-columns: 98px 56px minmax(60px, 1.2fr) 118px minmax(150px, 1fr); }
+.vs .ws-btn.ts-more { width: 100%; min-height: 26px; border: 0; font: 600 12px var(--w-ui); }
+@container (max-width: 720px) {
+  .tk-legend .tk-share { display: none; }
+  .ts-sheet { min-height: 560px; grid-template-rows: auto auto minmax(76px, var(--ts-sum, 108px)) auto minmax(110px, 1fr) auto minmax(90px, var(--ts-dock, 32%)); }
+  .ts-key { flex-wrap: wrap; gap: 2px; padding-inline: 6px; } .ts-key > .tk-legend { display: contents; } .ts-read { flex: 1 1 110px; padding-right: 6px; }
+  .ts-sheet:not(.ts-brief) .ts-sum { grid-template-columns: 24px minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); gap: 4px 6px; padding: 5px 10px 2px 3px; }
+  .ts-sheet:not(.ts-brief) .ts-figs { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px 8px; .ts-fig { display: flex; justify-content: space-between; align-items: baseline; gap: 4px; font-size: 11px; b { font-size: 12px; } } }
+  .ts-graph { grid-column: 1 / -1; padding-left: 8px; } .ts-under { font-size: 11px; } .ts-row > .ts-n { padding: 0 6px; }
+  .ts-table .tk-grip { padding-inline: 6px; }
+  .ts-turn, .ts-long .ts-turn { grid-template-columns: auto 50px minmax(40px, 1fr) auto; gap: 1px 8px; padding: 3px 10px; .ts-wait { grid-column: 1 / -1; } .ts-wait:has(.ts-waits:empty) { display: none; } }
+}
