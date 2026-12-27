@@ -61,11 +61,11 @@ This page is the short version. **[entomati.ca/wiki](https://entomati.ca/wiki/)*
 
 **Fourteen layouts.** Starter, Operator, Control Desk, Lanes, Inbox, Focus, Table, Orbit, Tracks, Rundown, Rails, Timesheet, Edition and Deck.
 
-![The same tasks in nine of the layouts](docs/media/layouts.gif)
+![The same tasks in all fourteen layouts](docs/media/layouts.gif)
 
 **Eleven themes, and your own.** Pick a theme in the board header. Try Paper for warm light, Spruce for soft edges or Graphite for compact rows. Choose **Edit theme…** to find a board part, preview changes and save or export your design.
 
-![The board in six of its themes](docs/media/themes.gif)
+![The board in nine of its themes](docs/media/themes.gif)
 
 **Don't like my interface? Build your own.** The whole engine is a command you can script. `entomatica follow` streams the live board as JSON, and it is the same feed this extension is drawn from. See [Clients](docs/reference.md#clients).
 
