@@ -3,7 +3,7 @@ name: Real editor
 # By hand on a branch: gh workflow run editor.yml --ref BRANCH
 on:
   push:
-    branches: [main, entomatica/107]
+    branches: [main]
     paths: ['clients/vscode/**', 'tools/cloud/**', '.github/workflows/editor.yml']
   workflow_dispatch:
 
