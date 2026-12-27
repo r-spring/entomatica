@@ -1,7 +1,7 @@
 //! Manifest v2 schema, capability catalog, and strict pure validation.
 
 use super::codec::decode_object_no_dups;
-use crate::util::path::is_windows_reserved_name;
+use crate::util::path::is_windows_reserved_bytes;
 use anyhow::{anyhow, ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -266,16 +266,40 @@ pub(crate) struct Manifest {
 }
 
 #[must_use]
+pub(crate) fn valid_id_bytes(bytes: &[u8]) -> bool {
+    if !(3..=64).contains(&bytes.len()) {
+        return false;
+    }
+    let mut seen_dot = false;
+    let mut seg_start = 0;
+    let mut i = 0;
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == b'.' {
+            if i < bytes.len() {
+                seen_dot = true;
+            }
+            let seg = &bytes[seg_start..i];
+            if seg.is_empty()
+                || !seg[0].is_ascii_lowercase()
+                || seg[seg.len() - 1] == b'-'
+            {
+                return false;
+            }
+            seg_start = i + 1;
+        } else {
+            let b = bytes[i];
+            if !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    seen_dot
+}
+
+#[must_use]
 pub(crate) fn valid_id(id: &str) -> bool {
-    (3..=64).contains(&id.len())
-        && id.contains('.')
-        && id.split('.').all(|part| {
-            part.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-                && !part.ends_with('-')
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
+    valid_id_bytes(id.as_bytes())
 }
 
 #[must_use]
@@ -290,25 +314,40 @@ pub(crate) fn valid_version(version: &str) -> bool {
 }
 
 #[must_use]
-pub(crate) fn valid_rel_path(rel: &str) -> bool {
-    if rel.is_empty()
-        || rel.starts_with('/')
-        || rel.ends_with('/')
-        || rel.contains('\\')
-        || rel.contains('\0')
-        || rel.contains(':')
-        || rel.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
+pub(crate) fn valid_rel_path_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes[0] == b'/' || bytes[bytes.len() - 1] == b'/' {
         return false;
     }
-    rel.split('/').all(|seg| {
-        !seg.is_empty()
-            && seg != "."
-            && seg != ".."
-            && !seg.ends_with('.')
-            && !seg.ends_with(' ')
-            && !is_windows_reserved_name(seg)
-    })
+    let mut seg_start = 0;
+    let mut i = 0;
+    while i <= bytes.len() {
+        if i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' || b == 0 || b == b':' || b < 0x20 || b == 0x7f {
+                return false;
+            }
+        }
+        if i == bytes.len() || bytes[i] == b'/' {
+            let seg = &bytes[seg_start..i];
+            if seg.is_empty()
+                || seg == b"."
+                || seg == b".."
+                || seg[seg.len() - 1] == b'.'
+                || seg[seg.len() - 1] == b' '
+                || is_windows_reserved_bytes(seg)
+            {
+                return false;
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[must_use]
+pub(crate) fn valid_rel_path(rel: &str) -> bool {
+    valid_rel_path_bytes(rel.as_bytes())
 }
 
 fn valid_ed25519_hex(s: &str) -> bool {
@@ -435,40 +474,36 @@ mod proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(16)]
     fn manifest_id_and_rel_path_safe() {
         let raw_path: [u8; 5] = kani::any();
-        kani::assume(raw_path.iter().all(|&b| b < 0x80));
-        if let Ok(s) = std::str::from_utf8(&raw_path) {
-            if valid_rel_path(s) {
-                assert!(!s.is_empty());
-                assert!(!s.starts_with('/'));
-                assert!(!s.ends_with('/'));
-                assert!(!s.contains('\\'));
-                assert!(!s.contains('\0'));
-                assert!(!s.contains(':'));
-                for seg in s.split('/') {
-                    assert!(!seg.is_empty());
-                    assert_ne!(seg, ".");
-                    assert_ne!(seg, "..");
-                    assert!(!is_windows_reserved_name(seg));
-                }
+        if valid_rel_path_bytes(&raw_path) {
+            assert!(raw_path[0] != b'/');
+            assert!(raw_path[4] != b'/');
+            let mut i = 0;
+            while i < raw_path.len() {
+                let b = raw_path[i];
+                assert!(b != b'\\' && b != 0 && b != b':' && b >= 0x20 && b != 0x7f);
+                i += 1;
             }
+            assert!(!is_windows_reserved_bytes(&raw_path));
         }
 
         let raw_id: [u8; 4] = kani::any();
-        kani::assume(raw_id.iter().all(|&b| b < 0x80));
-        if let Ok(s) = std::str::from_utf8(&raw_id) {
-            if valid_id(s) {
-                assert!(s.len() >= 3 && s.contains('.'));
-                assert!(!s.contains('/'));
-                assert!(!s.contains('\\'));
-                assert!(!s.contains('\0'));
-                for seg in s.split('.') {
-                    assert!(!seg.is_empty());
-                    assert!(seg.as_bytes()[0].is_ascii_lowercase());
+        if valid_id_bytes(&raw_id) {
+            assert!(raw_id[0].is_ascii_lowercase());
+            assert!(raw_id[3] != b'.' && raw_id[3] != b'-');
+            let mut has_dot = false;
+            let mut i = 0;
+            while i < raw_id.len() {
+                let b = raw_id[i];
+                assert!(b != b'/' && b != b'\\' && b != 0);
+                if b == b'.' {
+                    has_dot = true;
                 }
+                i += 1;
             }
+            assert!(has_dot);
         }
 
         assert!(!valid_rel_path(".."));

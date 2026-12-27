@@ -585,29 +585,12 @@ fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::S
     let eff = effective_grants(&manifest, &grant);
     let boards = board_summaries(&manifest, &grant, epoch).unwrap_or_default();
 
-    write_stream_json(
-        &stream,
-        &reply_ok(
-            &req_id,
-            json!({
-                "protocol": PROTOCOL,
-                "nonce": nonce,
-                "host_version": env!("CARGO_PKG_VERSION"),
-                "grant_epoch": epoch,
-                "effective_grants": eff,
-                "board_scope": grant.board_scope,
-                "data_dir": data_dir.to_string_lossy(),
-                "retention": grant.retention,
-                "boards": boards,
-                "ui_host": "vscode"
-            }),
-        ),
-    )?;
-
     let _ = stream.set_recv_timeout(None);
     let _ = stream.set_send_timeout(None);
     let mut link = Link::new(stream);
     let pipe = link.send.clone();
+    let board_scope = grant.board_scope.clone();
+    let retention = grant.retention.clone();
     let client = Arc::new(ClientSession {
         addon_id: addon_id.to_owned(),
         manifest,
@@ -622,6 +605,25 @@ fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::S
     });
     if let Ok(mut list) = state.clients.lock() {
         list.push(Arc::clone(&client));
+    }
+
+    if let Err(e) = client.send_json(&reply_ok(
+        &req_id,
+        json!({
+            "protocol": PROTOCOL,
+            "nonce": nonce,
+            "host_version": env!("CARGO_PKG_VERSION"),
+            "grant_epoch": epoch,
+            "effective_grants": eff,
+            "board_scope": board_scope,
+            "data_dir": data_dir.to_string_lossy(),
+            "retention": retention,
+            "boards": boards,
+            "ui_host": "vscode"
+        }),
+    )) {
+        state.remove_client(&client);
+        return Err(e);
     }
 
     // Main request loop: reads frames until EOF, shutdown, or revoke.

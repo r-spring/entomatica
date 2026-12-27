@@ -286,14 +286,40 @@ pub mod path {
         c == p || c.strip_prefix(&p).is_some_and(|rest| rest.starts_with('/'))
     }
 
+    fn eq_ascii3(a: &[u8], b: &[u8; 3]) -> bool {
+        a.len() == 3
+            && a[0].to_ascii_uppercase() == b[0]
+            && a[1].to_ascii_uppercase() == b[1]
+            && a[2].to_ascii_uppercase() == b[2]
+    }
+
+    pub fn is_windows_reserved_bytes(bytes: &[u8]) -> bool {
+        let mut end = 0;
+        while end < bytes.len() && bytes[end] != b'.' {
+            end += 1;
+        }
+        while end > 0 && bytes[end - 1] == b' ' {
+            end -= 1;
+        }
+        let head = &bytes[..end];
+        match head.len() {
+            3 => {
+                eq_ascii3(head, b"CON")
+                    || eq_ascii3(head, b"PRN")
+                    || eq_ascii3(head, b"AUX")
+                    || eq_ascii3(head, b"NUL")
+            }
+            4 => {
+                let d = head[3];
+                (b'1'..=b'9').contains(&d)
+                    && (eq_ascii3(&head[..3], b"COM") || eq_ascii3(&head[..3], b"LPT"))
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_windows_reserved_name(name: &str) -> bool {
-        let head = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
-        matches!(
-            head.to_ascii_uppercase().as_str(),
-            "CON" | "PRN" | "AUX" | "NUL"
-                | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-                | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
-        )
+        is_windows_reserved_bytes(name.as_bytes())
     }
 
     pub fn is_symlink_or_reparse(p: &Path) -> bool {
