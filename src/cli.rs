@@ -46,6 +46,8 @@ Board
   init [LIMIT] | setup [DIR] [--remote URL] [--no-board] [--json] | trust | limit N
   list [--json] | watch | follow [--events N] | doctor [--json] | report [--json]
   addons describe | addons inspect < manifest.json | addons preview --grant task.lifecycle < manifest.json
+  addons verify --package DIR --publisher KEY | addons status | grants | stop | revoke | purge
+  addons start --package DIR --publisher KEY --digest SHA256 --grant task.lifecycle (requires isolation)
   deliver --every N | show ID [--json] | agents ID [AGENT] [--json] | reference ID [STAMP]
   search WORDS [--n N] [--done] [--files A,B] [--no-deleted] [--json [--docs]]
   errors [--n N] [--json|--clear] | events [ID] [--from N] | wait [--ids A,B] [--after N] [--timeout S]
@@ -1712,7 +1714,7 @@ fn cmd_helpers(db: &Board, args: &[OsString]) -> Result<u8> {
 }
 
 fn cmd_addons(args: &[OsString], named: Option<PathBuf>) -> Result<u8> {
-    let usage = "Use addons describe | inspect | preview --grant task.lifecycle (inspect and preview read a manifest from stdin)";
+    let usage = "Use addons describe | inspect | preview --grant task.lifecycle | verify --package DIR --publisher KEY | start --package DIR --publisher KEY --digest SHA256 --grant task.lifecycle | status | grants | stop | revoke | purge";
     let (sub, rest) = parse_sub(args, usage)?;
     match sub {
         "describe" if rest.is_empty() => print_pretty(&crate::addons::describe())?,
@@ -1722,6 +1724,23 @@ fn cmd_addons(args: &[OsString], named: Option<PathBuf>) -> Result<u8> {
             let manifest = crate::addons::inspect(io::stdin().lock())?;
             let db = Board::open_preview(&project(named, false)?)?;
             print_pretty(&crate::addons::preview(&db, &manifest)?)?;
+        }
+        "status" | "grants" | "stop" | "revoke" | "purge" if rest.is_empty() => {
+            user_only("manages add-ons")?;
+            print_pretty(&crate::addons::manage(&project(named, false)?, sub)?)?;
+        }
+        "verify" | "start" => {
+            user_only("selects an add-on package")?;
+            let start = sub == "start";
+            let keys = ["package", "publisher", "digest", "grant"];
+            let allowed = &keys[..if start { 4 } else { 2 }];
+            let opts = Opts::parse(rest, allowed, &[])?;
+            ensure!(opts.rest.is_empty() && opts.tail.is_none()
+                && allowed.iter().all(|key| opts.all(key).len() == 1), "{usage}");
+            if start { ensure!(opts.req("grant", usage)? == crate::addons::LIFECYCLE, "denied"); }
+            let dir = PathBuf::from(opts.req("package", usage)?);
+            print_pretty(&crate::addons::select(&project(named, false)?, &dir,
+                &opts.req("publisher", usage)?, opts.get("digest").as_deref())?)?;
         }
         _ => bail!("{usage}"),
     }

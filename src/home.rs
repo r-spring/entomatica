@@ -20,7 +20,7 @@ pub fn user() -> Result<PathBuf> {
 }
 pub(crate) fn folder(name: &str) -> Result<PathBuf> { let d = dir()?.join(name); path::ensure_private_dir(&d)?; Ok(d) }
 fn is_hex32(s: &str) -> bool { s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) }
-fn mark(db: &Board) -> Result<Option<(PathBuf, String)>> {
+pub(crate) fn mark(db: &Board) -> Result<Option<(PathBuf, String)>> {
     let Some(id) = db.pref("board")? else { return Ok(None); };
     ensure!(is_hex32(&id), "This board's identity is damaged");
     Ok(Some((folder("boards")?.join(id), db.project.to_string_lossy().into_owned())))

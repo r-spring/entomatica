@@ -1846,6 +1846,44 @@ test('a part set in Settings is written by itself, so what a terminal set meanwh
   assert.deepEqual(old.fake.kept.look, { layout: 'table', parts: { 'card.age': false } });
 });
 
+test('Add-ons settings keep selection and consent in the editor and start only a verified foreground command', async (t) => {
+  const s = await open(t), page = s.page(), key = 'a'.repeat(64), digest = 'b'.repeat(64);
+  const picked = { scheme: 'file', fsPath: path.join(scratch, 'counter & example') };
+  const send = (action) => page.tell({ type: 'addon', action, package: 'forged', publisher: 'forged', digest: 'forged', grant: 'turn.usage' });
+  const calls = [], status = { state: 'stopped', topics: [], available: false, private: 'not forwarded' };
+  const pkg = { id: 'example.counter', protocol: 1, version: '1.0.0', publisher: key, digest, requires: ['task.lifecycle'], optional: [], compatible: true };
+  s.client.cliJson = async (args) => {
+    calls.push(args);
+    return { data: args[1] === 'verify' ? { ...pkg, available: status.available } : status };
+  };
+  s.vscode.workspace.isTrusted = false;
+  await send('verify');
+  assert.equal(calls.length, 0);
+  s.vscode.workspace.isTrusted = true;
+  await send('status');
+  assert.equal(page.last('addonStatus').status.private, undefined);
+  await send('start');
+  assert.equal(s.shown.dialogs.length, 0);
+  s.answers.push([picked], key);
+  await send('verify');
+  assert.deepEqual(calls.at(-1), ['addons', 'verify', '--package', picked.fsPath, '--publisher', key]);
+  await send('purge');
+  assert.equal(calls.at(-1)[1], 'verify');
+  s.answers.push('Revoke');
+  await send('revoke');
+  assert.deepEqual(calls.at(-1), ['addons', 'revoke']);
+  status.available = true;
+  s.answers.push([picked], key, undefined);
+  await send('start');
+  assert.equal(s.terminals.length, 0);
+  s.answers.push([picked], key, 'Continue in terminal');
+  await send('start');
+  const terminal = s.vscode.window.activeTerminal;
+  assert.equal(terminal.options.shellPath, cliFile);
+  assert.equal(terminal.options.isTransient, true);
+  assert.deepEqual(terminal.options.shellArgs, ['--project', s.root, 'addons', 'start', '--package', picked.fsPath, '--publisher', key, '--grant', 'task.lifecycle', '--digest', digest]);
+});
+
 test('Settings lists this extension\u2019s settings and writes one where it already has a value', async (t) => {
   const s = await open(t);
   const page = s.page();

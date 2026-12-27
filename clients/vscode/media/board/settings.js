@@ -106,7 +106,7 @@ function partGrid(parts) {
 const partGroup = (p) => p.id.slice(0, p.id.indexOf("."));
 const partsIn = (group) => PART_LIST.parts.filter((p) => partGroup(p) === group);
 const changedParts = (parts = PART_LIST.parts) => parts.filter((p) => partChanged(p.id));
-const SETTINGS_OWN = { start: "What new tasks start on", finish: "Finish and sync", panels: "Agents’ own panels", folder: "This folder", editor: "This extension in VS Code" };
+const SETTINGS_OWN = { start: "What new tasks start on", finish: "Finish and sync", panels: "Agents’ own panels", addons: "Add-ons", folder: "This folder", editor: "This extension in VS Code" };
 const settingsHeading = (name, parts) => {
   const back = button("Put these back", () => saveParts(Object.fromEntries(parts.map((p) => [p.id, undefined]))), "Set everything under this heading back to its default", "b-ghost");
   const sync = () => { back.hidden = !changedParts(parts).length; };
@@ -140,6 +140,31 @@ function folderControls() {
       typeof openProfileEditor === "function" && button("Capability profiles…", thenClose(() => openProfileEditor()), "Create, check and apply the capability profiles tasks use. Nothing is applied until you choose to.", "b-sec"),
       state.entomaticalTasks > 0 && button(`Import from Entomatical (${state.entomaticalTasks})…`, thenClose(() => send("importEntomatical")), "Convert open and done Entomatical cards with their history into this board. Leaves .entomatical/ untouched.", "b-sec"),
       button("Turn off in this folder", thenClose(() => send("off")), "Stop showing and reading this folder’s board. Tasks and running sessions are left alone.", "b-ghost"))];
+}
+
+// ---- Add-ons ------------------------------------------------------------------------------------
+const addonRequest = (action) => send("addon", { action });
+function addonControls() {
+  const act = (name, action, tip) => button(name, () => addonRequest(action), tip, "b-sec");
+  const status = el("p", { role: "status" }), detail = el("p", { cls: "muted" }), note = el("p", { cls: "muted" });
+  const verify = act("Verify package…", "verify", "Choose a local folder and supply the publisher’s public key. Grants no access.");
+  const start = act("Start…", "start", "Verify a package, review the proposed access and confirm in a visible terminal.");
+  const sync = () => {
+    const s = state.addon?.status, active = ["starting", "active", "stale", "stopping"].includes(s?.state);
+    verify.disabled = !state.trusted;
+    start.disabled = !state.trusted || s?.available !== true || active;
+    setText(status, s ? [s.id, s.version, s.state].filter(Boolean).join(" · ") : state.addon?.error || "Refresh to check add-on status.");
+    setText(detail, s ? `Grants · ${s.topics} · Retention · ${s.retention}\nIsolation · ${s.isolation} · Lag · ${s.lag ?? "unknown"} · Gaps · ${s.gaps ?? "unknown"}\nLast stop · ${s.last_stop || "none"}` : "");
+    setText(note, !state.trusted ? "Trust this board before selecting a package." : s?.available === false ?
+      "Hosted execution is unavailable on this platform. You can still verify a package." :
+      "Only task lifecycle can be shared. Starting always requires your approval.");
+  };
+  detail.style.whiteSpace = "pre-line";
+  sync(); settingsLive.push(sync);
+  return [el("h3", { text: "Add-ons" }), status, detail,
+    el("div", { cls: "row" }, act("Refresh", "status", "Read this board’s latest add-on status."), act("Grants", "grants", "Read the effective grants for this board.")),
+    note, el("div", { cls: "row" }, verify, start, act("Stop", "stop", "End delivery to this add-on.")),
+    el("div", { cls: "row" }, act("Revoke…", "revoke", "Stop delivery and withdraw access."), act("Delete stored measurements…", "purge", "Remove locally retained measurements. Exported copies are unaffected."))];
 }
 
 // ---- Extension settings in VS Code --------------------------------------------------------------
@@ -184,7 +209,7 @@ settingsPick.classList.add("set-pick"); settingsPick.onchange = () => goSettings
 const settingsBody = el("div", { cls: "set-body", attr: { tabindex: "-1" } });
 const settingsWords = () => settingsFind.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
 const settingsGroups = () => [["changed", "What you changed"], PART_LIST.groups.find(([id]) => id === "layout"), ...Object.entries(SETTINGS_OWN), ...PART_LIST.groups.filter(([id]) => id !== "layout")].filter(Boolean);
-const ownBlocks = (id) => (id === "start" ? agentDefaultControls() : id === "finish" ? [...deliveryControls(), ...finishControls()] : id === "panels" ? panelControls() : id === "folder" ? folderControls() : editorBlocks());
+const ownBlocks = (id) => (id === "start" ? agentDefaultControls() : id === "finish" ? [...deliveryControls(), ...finishControls()] : id === "panels" ? panelControls() : id === "addons" ? addonControls() : id === "folder" ? folderControls() : editorBlocks());
 const groupsWith = (parts) => PART_LIST.groups.flatMap(([id, name]) => { const mine = parts.filter((p) => partGroup(p) === id); return mine.length ? groupBlocks(id, name, mine, false) : []; });
 function settingsFound(words) {
   const has = (text) => { const low = text.toLowerCase(); return words.every((w) => low.includes(w)); }, names = Object.fromEntries(PART_LIST.groups);
@@ -197,7 +222,7 @@ function settingsFound(words) {
   }
   return out.length ? out : [el("p", { cls: "muted", text: "No setting matches." })];
 }
-function goSettings(id) { settingsAt = id; settingsFind.value = ""; paintSettings(); settingsBody.scrollTop = 0; }
+function goSettings(id) { settingsAt = id; settingsFind.value = ""; paintSettings(); settingsBody.scrollTop = 0; if (id === "addons") addonRequest("status"); }
 function paintSettings() {
   settingsLive = [];
   if (typeof defaultsFields !== "undefined") defaultsFields?.dispose();
@@ -230,5 +255,6 @@ function openSettings(at = "") {
       el("div", { cls: "set-page" }, settingsNav, settingsBody));
   }
   send("vscodeSettings"); paintSettings(); openDialog(eaDialog, { live: true });
+  if (settingsAt === "addons") addonRequest("status");
   settingsNav.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
 }

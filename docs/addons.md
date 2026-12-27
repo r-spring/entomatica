@@ -1,111 +1,179 @@
-# Entomatica add-on protocol
+# Entomatica add-ons
 
-**Draft for review.** The endpoint names below are proposed. No add-on host ships with this document.
+Use a local counter to preview exactly how much task data you would share.
+**Hosted execution is disabled on every platform in this revision.**
+Package verification, preview and the synthetic counter work independently
+of activation. No add-on starts automatically.
 
-## What works today
+This page defines protocol 1. The wire reference and examples are in
+`docs/addons/v1/README.md`. Publisher instructions are in
+`docs/addons/v1/packages.md`. Run `entomatica addons describe` to check the
+installed engine before following these instructions. Older releases may
+have fewer commands.
 
-Trusted local clients can run `entomatica list --json` for a snapshot, `entomatica show ID --json` for task details and `entomatica follow` for a live JSON lines stream. The feed starts with a project path and can include accounts, terminal output and prompts. Read access can disclose private data. Never pipe that feed to an add-on. The host must build a separate projection from typed fields.
+## Try the counter without running code from a package
 
-## Local preview in development
-
-This source revision adds three JSON commands. The installed release may predate them. Run `entomatica addons describe` to check support and see the protocol version, accepted topics, preview topics and byte limit.
-
-1. Save the following UTF-8 manifest as counter.json without a byte order mark. Use a lowercase dotted ID up to 64 ASCII characters. Each segment begins with a letter and can contain digits and internal hyphens. Versions use three unsigned 32-bit decimal components without leading zeros. All five fields are required. Unknown or duplicate fields and repeated or unknown topics are rejected. Input is limited to 65,536 bytes including whitespace.
-2. Pipe it to `addons inspect` to check syntax and print the normalized declaration. This opens no board and verifies neither publisher nor code. No permission is granted.
-3. In a trusted, initialized project, the user can preview a single grant. This reads the stored task states once and prints aggregate counts on the user's terminal. No add-on runs. No access survives the command. Keep redirected output private.
+1. Save the following declaration as `counter.json`, UTF-8 without a byte
+   order mark. This is the declaration in `docs/addons/v1/examples/manifest.json`.
+2. Inspect it to see the normalized declaration. This grants no access
+   and opens no board.
+3. In a trusted, initialized project, preview its lifecycle grant. This reads
+   stored states once and prints six counts on your terminal. No IDs, times,
+   prompts or titles appear. The counts reveal workload volume, so keep any
+   redirected output private.
 
 ```json
 {"id":"example.counter","version":"1.0.0","protocol":1,"requires":["task.lifecycle"],"optional":[]}
 ```
+
+PowerShell
 
 ```powershell
 Get-Content -Raw counter.json | entomatica addons inspect
 Get-Content -Raw counter.json | entomatica addons preview --grant task.lifecycle
 ```
 
-On Linux use `entomatica addons preview --grant task.lifecycle < counter.json`. Input ends at EOF. Successful commands return exit code zero and one JSON document. On failure discard output and read the diagnostic on standard error.
+Linux shell
+
+```sh
+entomatica addons inspect < counter.json
+entomatica addons preview --grant task.lifecycle < counter.json
+```
+
+The reader stops at EOF. On success the preview returns one JSON document.
+For example, a synthetic board with seven tasks could produce the following
+result. On failure discard any partial output and read the diagnostic.
 
 ```json
 {"protocol":1,"stage":"local-preview","granted":["task.lifecycle"],"persisted":false,"executed":false,"counts":{"queued":2,"starting":0,"running":1,"review":1,"failed":0,"done":3}}
 ```
 
-The preview accepts only task.lifecycle. A missing request or any other required topic blocks it. Other known optional topics are omitted. The six counts are stored states, including starting. They reveal workload volume. No task IDs, titles, timestamps or prompts are included. This preview has no subscription, executable package, automatic startup or background collection. The pipe endpoints below remain proposals.
+All five declaration fields are mandatory. The entire file including
+whitespace is limited to 65,536 bytes. Use a dotted ID of up to 64 ASCII
+characters. Each segment starts with a lowercase letter, contains only
+lowercase letters, digits and internal hyphens, and cannot end in a hyphen.
+Use three unsigned 32-bit decimal version components without leading zeros.
+Reject duplicate or unknown fields and unknown or repeated topics, including
+repeats across lists. A request for lifecycle in either list is necessary
+for preview. Any other required topic blocks it. Other optional topics
+remain off.
 
-## Rules for every integration
+## Control an add-on
 
-User security and privacy come first. Flexibility and transparency are also mandatory. A release must satisfy all four. An add-on can be removed without breaking core workflows. Every grant, data flow, failure, version and revocation must be visible. No marketplace, model calls, network access, task mutations, executable UI, approval changes or background discovery in v1.
+Open **Settings → Add-ons** in the editor or run the following commands
+with the `entomatica addons` prefix from the intended project. Replace angle
+brackets and their contents with the indicated values.
 
-The engine owns the protocol. Terminal and editor clients display the same host state. An add-on may use any implementation language. Ento-zon exercises the interface without receiving special privileges. A second example, a local task counter, needs only lifecycle events.
-
-## Registration and isolation
-
-1. The user selects a package explicitly outside the workspace. Ignore repository manifests, shell commands, hooks and automatic downloads. Inspect a size-limited manifest as data before loading code. Reject duplicate fields, invalid identifiers, unrecognized capabilities and unsupported versions.
-2. Bind the grant to a trusted workspace, add-on ID, verified publisher, immutable package digest, protocol version, selected fields and retention choice. Show a sample payload and the reason for each permission. Default off. Changes require fresh approval. Keep grants outside repository control.
-3. A process under the same user can read files independently of its protocol permissions. Require an enforced sandbox for hosted execution, with no network, inherited secrets, workspace, account stores, extra handles, shell or subprocesses. Provide only private pipes and bounded scratch space. Verify the loaded bytes against the approved digest. Deny activation if isolation is unavailable. WSL alone does not meet this requirement.
-4. Start only on visible user activation. Show running status and a stop control. Recheck trust and grants before every delivery. On revocation, stop delivery, terminate the isolated process tree, invalidate cursors and purge queued data. Offer deletion of stored measurements separately. Explain that previously exported files remain under user control.
-
-Example manifest for a counter, with package identity verified separately by the host:
-
-```json
-{"id":"example.counter","version":"1.0.0","protocol":1,"requires":["task.lifecycle"],"optional":[]}
-```
-
-## Wire format
-
-Use two private pipes and UTF-8 JSON lines. One object per line, maximum 64 KiB including newline. No listening port. The host initiates the handshake. Requests carry a unique string id per sender, method and params object. A response echoes the id and contains exactly one of result or error. Notifications omit id. Unknown methods fail closed. Ignore optional response fields only when explicitly documented. Never forward unknown input fields. All examples are synthetic.
-
-| Endpoint | Caller | Request and reply | Grant |
-|---|---|---|---|
-| `hello` | Host | Send protocol, session nonce and grants. Reply with matching protocol, nonce and manifest ID within five seconds. | Approved package |
-| `subscribe` | Add-on | Send topics and optional cursor. Reply with accepted topics and stream ID. Reject the whole request if any topic is denied. | Each requested topic |
-| `snapshot` | Add-on | Send topic and optional page token. Reply with up to 50 current records, next page token or null and a consistent cursor. | Requested topic |
-| `event` | Host | Notify with stream, sequence, topic and record. No direct reply. | Topic still granted |
-| `ack` | Add-on | Send stream and highest contiguous sequence persisted or processed. Reply with resume cursor. | Active stream |
-| `health` | Host | Send empty object. Reply with state, accepted and dropped counts. | Active session |
-| `shutdown` | Host | Send reason code. Reply with empty object and exit. Force termination after two seconds. Immediate termination on revoked trust. | Host only |
-
-### Data dictionary
-
-Every record carries an opaque task ID scoped to the add-on and workspace, a stable event ID and a revision. All identifiers are strings. Times are relative milliseconds. Counters are nonnegative integers. Missing observations use null plus a reason code. No titles, raw text, paths, command arguments, account IDs, provider session IDs, reasoning content or free-form errors.
-
-| Topic and grant | Additional fields allowed |
+| Command | User action |
 |---|---|
-| `task.lifecycle` | state (queued, running, review, done, failed, cancelled), elapsed_ms |
-| `task.shape` | family, operation, complexity and difficulty (1–5), ambiguity, classifier_version, role, parent_id |
-| `run.model` | run_id, requested_model, served_model, requested_effort, served_effort, provider, permission_class |
-| `turn.usage` | run_id, prompt_id, turn_id, call_id, input, cache_read, cache_write, output, reasoning, reasoning_ms, elapsed_ms, tool_wait_ms, source and missing reason per metric |
-| `task.outcome` | verdict, check_pass_count, check_fail_count, correction_count, interruption_class, evidence_kind |
+| `describe` | Check operations, known topics, protocol and limits in this engine. |
+| `inspect` | Read a manifest on standard input. No publisher verification or approval. |
+| `preview --grant task.lifecycle` | Read a manifest on standard input and see one aggregate result. |
+| `verify --package <dir> --publisher <key>` | Select an external package directory and independently trusted Ed25519 public key. Review the publisher, ID, target, version, digest, sample and requested topics. |
+| `grants` | Inspect effective permissions. Verification alone grants nothing. |
+| `status` | Refresh session state, package ID and version, effective topics, isolation backend, lag, gaps and last stop reason. |
+| `start --package <dir> --publisher <key> --grant task.lifecycle --digest <digest>` | Request an interactive foreground session for the verified digest. Start is unavailable until the native platform passes its isolation checks. |
+| `stop` | End the current session. Starting again requires a new user action. |
+| `revoke` | Cancel permission and stop delivery. A prior approval cannot restart the program. |
+| `purge` | Clear retained local add-on status after stopping. This version stores no measurements on disk. |
 
-Validate model identifiers against a versioned registry. Map custom labels to unknown. Before implementation freeze the enum registry, required fields and nullability in machine-readable schemas. The host may calculate prompt features locally only with task.shape enabled. Subscribe independently to each topic. Do not expose joined fields across grants.
+**Verify package** prompts for the folder and trusted public key. Compare
+`compatible` with `available`. The first describes whether the host can
+satisfy the declaration. The second tells you whether execution is enabled.
+**Start** stays disabled when unavailable. On a supported platform start
+would also require explicit confirmation in the foreground terminal.
+Never grant access from a task, webview message, saved preference or
+unattended command.
 
-### Minimal exchange
+**Status** and **Grants** show the same session. While active, `lag` counts
+pending deliveries and `gaps` indicates lost coverage. If the owner exits
+unexpectedly, refresh status to record the interruption. A zero gap count
+cannot certify that every board transition was observed. This revision
+samples current state and can miss transitions between samples.
 
-```json
-{"id":"h1","method":"hello","params":{"protocol":1,"nonce":"demo","grants":["task.lifecycle"]}}
-{"id":"h1","result":{"protocol":1,"nonce":"demo","id":"example.counter"}}
-{"id":"a1","method":"subscribe","params":{"topics":["task.lifecycle"]}}
-{"id":"a1","result":{"topics":["task.lifecycle"],"stream":"s1"}}
-{"method":"event","params":{"stream":"s1","seq":1,"topic":"task.lifecycle","record":{"task_id":"t1","event_id":"e1","revision":1,"state":"review","elapsed_ms":4200}}}
-{"id":"a2","method":"ack","params":{"stream":"s1","seq":1}}
-{"id":"a2","result":{"cursor":"c1"}}
-{"id":"a3","method":"subscribe","params":{"topics":["turn.usage"]}}
-{"id":"a3","error":{"code":"denied","retryable":false}}
-```
+**To uninstall**, stop, revoke, then use **Delete stored measurements**
+to purge local status. Remove the external package directory through its
+installer or file manager. Previously exported data remains under your
+control. The board and its tasks do not depend on the package.
 
-### Recovery and resource limits
+## Grant matrix
 
-Sequences start at one per stream. Delivery is at least once within the retained window. Deduplicate by event ID and revision. Bind opaque cursors to workspace, package and grant. A snapshot cursor starts replay after its consistent cut. Expired cursors require a fresh snapshot and a visible gap in historical coverage. Snapshots cannot recreate lost turns. Keep at most 256 unacknowledged records per stream in memory. Disconnect slow consumers on overflow without blocking the board. No silent retries or automatic permission expansion.
+Only lifecycle has a record schema. The remaining names are reserved so
+publishers can declare optional future needs. No combination of grants
+allows arbitrary queries or access to a joined board record.
 
-| Error code | Client action |
+| Topic | Protocol 1 behavior | Always excluded |
+|---|---|---|
+| `task.lifecycle` | Preview counts only. The wire profile carries scoped task and event IDs, revision, state and elapsed milliseconds. | Title, schedule, path, owner and raw timestamps |
+| `task.shape` | Reserved for categories and relationships. No delivery. | Prompt, excerpts, filenames and content hashes |
+| `run.model` | Reserved for recognized configurations. No delivery. | Credentials, account labels and custom model strings |
+| `turn.usage` | Reserved for counters, durations and provenance. No delivery. | Tool arguments, output and reasoning text |
+| `task.outcome` | Reserved for grading and check counts. No delivery. | Test output, private feedback and reviewer identity |
+
+A request containing one unapproved topic fails as a whole. Unknown values
+do not become zero, an empty record or a successful run. Future extensions
+must define exact fields, registries and missing-value semantics before any
+new topic can go live. Ento-zon gets the same checks as any other package.
+
+## Trust and retention
+
+Treat the workspace, task, package, webview and wire replies as untrusted.
+The installed host, operating system, independent publisher key selection
+and user consent surface form the trust boundary. A compromised host or OS
+is outside this model. Never connect `follow`, task details or terminal output
+to an add-on. Those interfaces can contain private text and account data.
+
+1. Bind approval to a trusted workspace, publisher, package ID and digest,
+   protocol, fields, grant generation and retention. Show the exact data
+   sample, recipient and stop action before consent. Require a fresh decision
+   when any of these change. Optional permissions default off.
+2. Allow one owning session per workspace. Other clients inspect status.
+   Keep grants session-only. Local categorical status can survive the
+   session until purge. Keep raw replies, stderr and measurements out of
+   status. After an interruption show a gap rather than inferring completion.
+3. Require verified immutable bytes and operating-system isolation. Use
+   only private pipes. Deny network, workspace, credential stores, inherited
+   secrets, unrelated handles, shell and subprocess access. V1 provides no
+   model calls, executable UI, board writes, approval changes, permission
+   dialogs from add-ons, automatic discovery or downloads.
+4. Recheck authorization before queueing and writing a record. Revocation
+   must stop delivery, clear buffers, expire cursors and terminate children.
+   Loss of trust calls for immediate termination. Already delivered data
+   cannot be recalled.
+
+## Compatibility and migration
+
+| Installed engine and declaration | Result |
 |---|---|
-| `invalid_request`, `unknown_method`, `unsupported_version` | Correct the client before reconnecting. |
-| `denied`, `revoked`, `isolation_unavailable` | Stop. Show the reason locally. |
-| `cursor_expired`, `overflow` | Mark the gap and resynchronize after activation. |
-| `unavailable` | Report missing coverage. Allow manual retry. |
+| Engine advertises preview only, protocol 1 manifest | Use inspect and preview. Verify the engine version before expecting more verbs. |
+| This source revision, protocol 1 manifest | Existing preview is unchanged. Signed inventory verification and session controls are separate. |
+| Any protocol major other than 1 | Reject as unsupported. Install a compatible version deliberately. Never try a weaker protocol. |
 
-## Delivery order and release criteria
+This revision aligns the former wire draft with the six board states.
+Replace assumptions about `cancelled` with explicit handling of
+`starting`. Never convert one into the other. Use one stable lifecycle
+identity per task within a grant and advance its revision when the observed
+state changes. Discard draft cursors. Existing preview manifests require
+no rewrite. Breaking changes after release require a new protocol major,
+fresh approval and a new handshake.
 
-1. Review the threat model, grant matrix, schemas and sample transcripts. Start with an inert counter and synthetic records. Ship the reference examples and schema version together in the wiki.
-2. Implement host-side projection, grant controls and isolation before enabling any add-on. Confirm denied fields are absent on the wire, revocation stops delivery, and missing isolation blocks launch on each target.
-3. Demonstrate the same contract in terminal and editor clients with the counter. Cover replay, duplicates, unsupported versions, oversized messages, slow readers and crashes using disposable fixtures. Keep an add-on failure separate from task execution.
-4. Connect Ento-zon only after those gates pass. Keep measurement opt-in. Publish compatibility, limitations, changelog and migration steps for each protocol version. Breaking changes require a new major handshake and renewed consent.
+## Platform support and release conditions
+
+| Target | Hosted support | Evidence needed before activation |
+|---|---|---|
+| Linux x86-64 | Disabled | Demonstrate filesystem, network, process, syscall and resource controls together, including inherited descriptors and parent death. |
+| Native Windows x64 | Disabled | Prove AppContainer restrictions, explicit handle inheritance and one-process Job Object cleanup, including access available to packaged applications. |
+| Windows with a Linux payload | No hosted WSL bridge | A separately reviewed broker must enforce equivalent isolation on both sides. |
+| Other targets | No executable package support | A separate native backend and acceptance results are required. |
+
+Before enabling any target, preserve board commit order through a dispatcher
+that captures changes while a snapshot is paged. For each target, use
+disposable probes for workspace files, profile,
+credentials, network, unrelated IPC, private scratch, child processes,
+resource exhaustion and interrupted hosts. Require evidence of one allowed
+record with no withheld fields, rejection of a stale grant, loss disclosure,
+replay without double counting, clean stop and continued board use after
+failure. Test both terminal and editor controls. Record the target, engine
+revision, schema and sanitized transcript alongside the results. Publish
+examples only for the tested release. To roll back, disable activation
+while retaining the preview and revocation controls.

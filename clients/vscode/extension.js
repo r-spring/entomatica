@@ -4475,6 +4475,7 @@ const MESSAGE_HANDLERS = {
   look(m, w) { return this.saveLook(m.look, w); },
   lookParts(m, w) { return this.saveLookParts(m, w); },
   vscodeSettings(_, w) { this.settingsShown = true; return w.postMessage(this.settingsMessage()); },
+  addon(m, w) { return require('./addons').manage(this, vscode, cliPath, m.action, w); },
   vscodeSetting(m) { return this.setSetting(m.key, m.value); },
   planPick(_, w) { return this.pickPlan(w); },
   pref(m) { return this.savePref(m.key, m.value); },

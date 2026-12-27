@@ -10,7 +10,7 @@ repository = "https://github.com/r-spring/entomatica"
 readme = "README.md"
 keywords = ["agents", "claude", "codex", "kanban", "tui"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["/src/**/*.rs", "/clients/vscode/media/board/parts.json", "/docs/handoff-guide.md", "/docs/counter.json", "/README.md", "/LICENSE"]
+include = ["/src/**/*.rs", "/clients/vscode/media/board/parts.json", "/docs/handoff-guide.md", "/docs/counter.json", "/tests/addons/counter_example/*.rs", "/README.md", "/LICENSE"]
 
 [workspace]
 members = [
@@ -22,6 +22,8 @@ members = [
 [dependencies]
 anyhow = "1"
 ctrlc = "3.4"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
+sha2 = "0.10"
 getrandom = "0.3"
 interprocess = "2.4"
 longhorizen-embed = { version = "0.1.0", path = "vendor/longhorizen/crates/longhorizen-embed" }
@@ -34,6 +36,17 @@ vt100 = "0.18"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Threading",
+    "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Memory",
+] }
+
+[[example]]
+name = "addon-counter"
+path = "tests/addons/counter_example/main.rs"
 
 [dev-dependencies]
 tempfile = "3.20"

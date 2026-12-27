@@ -1,0 +1,363 @@
+//! One foreground owner per board. A control file conveys stop/revoke, never
+//! authority to launch. No task data, package location or keys are persisted.
+use super::{grants, package, projection::Projector, session, Board, LIFECYCLE, PROTOCOL};
+use crate::{
+    home,
+    util::{fsx, path},
+};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, TryLockError},
+    io::{self, IsTerminal},
+    path::{Path, PathBuf},
+    process::Child,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+// Release decision, never a workspace option, environment variable or CLI flag.
+// Requires platform acceptance and transaction-ordered change delivery.
+pub(super) const AVAILABLE: bool = false;
+pub(super) fn isolation() -> &'static str {
+    if AVAILABLE {
+        std::env::consts::OS
+    } else {
+        "unavailable"
+    }
+}
+
+fn launch(image: &[u8]) -> Result<Child> {
+    ensure!(AVAILABLE, "isolation_unavailable");
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ))]
+    {
+        super::linux::launch(image)
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        super::windows::launch(image)
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        any(target_os = "linux", windows)
+    )))]
+    {
+        let _ = image;
+        bail!("isolation_unavailable")
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Status {
+    state: String,
+    id: String,
+    version: String,
+    generation: u64,
+    lag: usize,
+    gaps: u64,
+    last_stop: String,
+}
+
+impl Status {
+    fn empty() -> Self {
+        Self {
+            state: "stopped".into(),
+            id: String::new(),
+            version: String::new(),
+            generation: 0,
+            lag: 0,
+            gaps: 0,
+            last_stop: String::new(),
+        }
+    }
+
+    fn live(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "starting" | "active" | "stale" | "stopping"
+        )
+    }
+
+    fn finish(&mut self, reason: &str) {
+        self.state = match reason {
+            "stop" => "stopped",
+            "revoked" => "revoked",
+            _ => "faulted",
+        }
+        .into();
+        self.last_stop = reason.into();
+        self.id.clear();
+        self.version.clear();
+        self.lag = 0;
+        self.generation = 0;
+    }
+
+    fn public(&self) -> Value {
+        let topics = if self.live() && self.state != "stopping" {
+            vec![LIFECYCLE]
+        } else {
+            vec![]
+        };
+        json!({"state":self.state,"id":self.id,"version":self.version,"topics":topics,
+            "lag":self.lag,"gaps":self.gaps,"last_stop":self.last_stop,"isolation":isolation(),
+            "available":AVAILABLE,"retention":"session"})
+    }
+}
+
+struct Control(PathBuf);
+impl Control {
+    fn open(project: &Path) -> Result<Self> {
+        let folder = home::folder("addons")?.canonicalize()?;
+        ensure!(
+            !path::path_inside(&folder, project),
+            "Add-on state must be outside the project"
+        );
+        let key = Sha256::digest(path::norm_key(project).as_bytes());
+        Ok(Self(folder.join(format!("{key:x}"))))
+    }
+
+    fn file(&self, suffix: &str) -> Result<File> {
+        Ok(File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.0.with_extension(suffix))?)
+    }
+
+    fn owner(&self) -> Result<Option<File>> {
+        let file = self.file("owner")?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    fn read(&self) -> Result<Status> {
+        match fs::read(&self.0) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Status::empty()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn update<T>(&self, f: impl FnOnce(&mut Status) -> Result<T>) -> Result<T> {
+        let lock = self.file("control")?;
+        lock.try_lock()
+            .map_err(|_| anyhow::anyhow!("unavailable"))?;
+        let mut current = self.read()?;
+        let before = serde_json::to_vec(&current)?;
+        let result = f(&mut current)?;
+        let after = serde_json::to_vec(&current)?;
+        if before != after {
+            fsx::atomic_write(&self.0, &after)?;
+        }
+        Ok(result)
+    }
+
+    fn command(&self, command: &str) -> Result<Value> {
+        self.update(|s| {
+            let idle = self.owner()?.is_some();
+            if idle && s.live() {
+                s.gaps = s.gaps.saturating_add(1);
+                s.finish("interrupted");
+            }
+            match command {
+                "status" | "grants" => (),
+                "stop" if s.live() => s.state = "stopping".into(),
+                "stop" => (),
+                "revoke" => s.finish("revoked"),
+                "purge" => {
+                    ensure!(idle, "Stop the add-on before deleting its status");
+                    *s = Status::empty();
+                }
+                _ => bail!("invalid_request"),
+            }
+            Ok(s.public())
+        })
+    }
+}
+
+pub(crate) fn manage(project: &Path, command: &str) -> Result<Value> {
+    Control::open(project)?.command(command)
+}
+
+pub(crate) fn select(project: &Path, dir: &Path, key: &str, digest: Option<&str>) -> Result<Value> {
+    let verified = package::verify(dir, project, key)?;
+    let m = &verified.manifest;
+    let compatible = m.requires.iter().all(|t| t == LIFECYCLE)
+        && m.requires.iter().chain(&m.optional).any(|t| t == LIFECYCLE)
+        && matches!(
+            (
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                verified.platform.as_str()
+            ),
+            ("windows", "x86_64", "windows-x64") | ("linux", "x86_64", "linux-x64")
+        );
+    let mut info = serde_json::to_value(m)?;
+    info["digest"] = json!(verified.digest);
+    info["publisher"] = json!(verified.publisher);
+    info["platform"] = json!(verified.platform);
+    info["compatible"] = json!(compatible);
+    info["available"] = json!(AVAILABLE);
+    info["sample"] =
+        json!({"task_id":"t1","event_id":"e1","revision":1,"state":"running","elapsed_ms":0});
+    let Some(expected) = digest else {
+        return Ok(info);
+    };
+    ensure!(compatible && expected == verified.digest, "denied");
+    ensure!(AVAILABLE, "isolation_unavailable");
+    let board = Board::open_preview(project)?;
+    board.conn().busy_timeout(Duration::from_millis(50))?;
+    home::require(&board)?;
+    ensure!(
+        io::stdin().is_terminal() && io::stderr().is_terminal(),
+        "Interactive approval required"
+    );
+    eprintln!(
+        "Board {project:?}\n{}",
+        serde_json::to_string_pretty(&info)?
+    );
+    eprintln!("Allow only task.lifecycle for this local process to count tasks by state. No network. Session only. Last stop reason and gap count remain until purge. Ctrl+C stops delivery. Type START to approve.");
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    ensure!(answer.trim_end() == "START", "denied");
+    let checked = package::verify(dir, project, key)?;
+    ensure!(checked.digest == expected, "denied");
+    supervise(&board, &checked)
+}
+
+fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
+    let control = Control::open(&board.project)?;
+    let (marker, trusted_path) = home::mark(board)?.context("denied")?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let interrupt = stop.clone();
+    ctrlc::set_handler(move || interrupt.store(true, Ordering::Release))?;
+    let mut bytes = [0; 8];
+    getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("unavailable"))?;
+    let epoch = u64::from_ne_bytes(bytes).max(1);
+    let m = &checked.manifest;
+    let _owner = control.update(|s| {
+        let owner = control.owner()?.context("An add-on is already running")?;
+        ensure!(
+            !s.live(),
+            "Read status to acknowledge interrupted coverage first"
+        );
+        *s = Status {
+            state: "starting".into(),
+            id: m.id.clone(),
+            version: m.version.clone(),
+            generation: epoch,
+            ..Status::empty()
+        };
+        Ok(owner)
+    })?;
+    let authorized = || {
+        let Ok(s) = control.read() else { return false };
+        grants::allow_delivery(
+            &grants::Grant {
+                user_activated: s.live(),
+                trusted: fs::read_to_string(&marker).is_ok_and(|v| v == trusted_path),
+                package_approved: s.id == m.id && s.version == m.version,
+                approved_generation: epoch,
+                current_generation: s.generation,
+                protocol: PROTOCOL,
+                isolated: AVAILABLE,
+                lifecycle_approved: true,
+            },
+            m,
+            LIFECYCLE,
+        )
+    };
+    let mut projector = Projector::new();
+    let result = (|| -> Result<()> {
+        ensure!(authorized() && home::trusted(board)?, "revoked");
+        let child = launch(&checked.image)?;
+        session::run(
+            child,
+            &m.id,
+            |status| {
+                let stopping = control.update(|s| {
+                    ensure!(s.generation == epoch, "revoked");
+                    if s.state == "stopping" || stop.load(Ordering::Acquire) {
+                        return Ok(true);
+                    }
+                    s.state = if status.stale {
+                        "stale"
+                    } else if status.active {
+                        "active"
+                    } else {
+                        "starting"
+                    }
+                    .into();
+                    s.lag = status.lag;
+                    s.gaps = status.gaps;
+                    Ok(false)
+                })?;
+                if stopping {
+                    return Ok(None);
+                }
+                ensure!(authorized(), "revoked");
+                Ok(Some(projector.snapshot(board)?))
+            },
+            authorized,
+        )
+    })();
+    let final_status = control.update(|s| {
+        if s.generation == epoch {
+            let reason = if !authorized() {
+                "revoked"
+            } else if result.is_err() {
+                "fault"
+            } else {
+                "stop"
+            };
+            s.finish(reason);
+        }
+        Ok(s.public())
+    })?;
+    result?;
+    Ok(final_status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn revoke_invalidates_pending_owner_and_crash_discloses_gap() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ctl = Control(tmp.path().join("board"));
+        let owner = ctl.owner()?.context("test owner")?;
+        ctl.update(|s| {
+            s.state = "active".into();
+            s.generation = 3;
+            Ok(())
+        })?;
+        assert!(ctl.owner()?.is_none());
+        assert_eq!(ctl.command("stop")?["state"], "stopping");
+        assert_eq!(ctl.command("revoke")?["topics"], json!([]));
+        assert_eq!(ctl.read()?.generation, 0);
+        assert!(ctl.command("purge").is_err());
+        drop(owner);
+        ctl.update(|s| {
+            s.state = "starting".into();
+            Ok(())
+        })?;
+        assert_eq!(ctl.command("status")?["gaps"], 1);
+        assert_eq!(ctl.command("purge")?["last_stop"], "");
+        Ok(())
+    }
+}
