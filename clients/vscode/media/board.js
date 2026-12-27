@@ -110,7 +110,10 @@ const HOST_ACTIONS = {
   focus: () => { const open = boardUi.sel && firstShown('.card[data-task="' + cssEsc(boardUi.sel) + '"]'); if (open) { open.tabIndex = -1; open.focus(); } else openComposer(); },
   open: (v) => { if (v != null) { syncRenderIndexes(); eaPeek({ id: String(v) }); } },
 };
+// Asked for while the board was still being read: done once it is here, since the editor asks once.
+let askedEarly = null;
 function hostAsked(what, value) {
+  if (state.mode === "loading") { askedEarly = [what, value]; return; }
   if (state.mode !== "board") return;
   if (what === "prs" && typeof BoardPr === "object" && BoardPr.openList) BoardPr.openList();
   else HOST_ACTIONS[what]?.(value);
@@ -151,12 +154,16 @@ const RENDER_MSG = {
   state(m) {
     const prevFolder = state.folder; state = { ...state, ...(m.state || {}) };
     const switched = !!(prevFolder && state.folder && prevFolder !== state.folder);
+    if (!isBoard() && state.mode !== "loading") askedEarly = null;
     if (!isBoard() || switched) {
       clearBoardRuntime(); if (switched) boardUi.sel = null;
       state = { ...state, tasks: [], live: [], screens: {}, details: {}, changes: {}, usage: null, limits: null, usageBusy: false, daily: null, dailyError: "", delegationLogs: {}, finishLogs: {}, finishing: {}, pendingFinishes: {}, conflicts: null, chat: [] };
     }
   },
-  board: (m) => { takeBoard(m.board); state = { ...state, trusted: m.trusted !== false, error: "" }; },
+  board: (m) => {
+    takeBoard(m.board); state = { ...state, trusted: m.trusted !== false, error: "" };
+    if (askedEarly && isBoard()) { const asked = askedEarly; askedEarly = null; hostAsked(...asked); }
+  },
   events: (m) => refreshTasks(takeEvents(m.events)),
   prefs: (m) => takePrefs(m.prefs), look: (m) => takeLook(m.look), daily: (m) => takeDaily(m),
   accounts: (m) => { state = { ...state, accounts: Array.isArray(m.accounts) ? m.accounts.filter((a) => a && typeof a.name === "string") : [] }; },
@@ -243,7 +250,7 @@ if (typeof ResizeObserver === "function") {
       const w = boardRoot.clientWidth; if (!w) return;
       lastWidth = w; lastMode = w < narrowBelow() ? "narrow" : "wide";
       if (boardRoot.dataset.mode && currentMode() !== boardRoot.dataset.mode) queueRender();
-      else { placeFilters(true); placeAccounts(true); }
+      else { placeFilters(true); placeAccounts(true); if (typeof syncNotifications === "function") syncNotifications(); }
     });
   }).observe(boardRoot);
 }
