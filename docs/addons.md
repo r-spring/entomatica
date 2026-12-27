@@ -17,8 +17,9 @@ have fewer commands.
    order mark. This is the declaration in `docs/addons/v1/examples/manifest.json`.
 2. Inspect it to see the normalized declaration. This grants no access
    and opens no board.
-3. In a trusted, initialized project, preview its lifecycle grant. This reads
-   stored states once and prints six counts on your terminal. No IDs, times,
+3. In a trusted, initialized project, preview its lifecycle grant. Preview
+   opens the board read-only and creates no journal. It reads stored states
+   once and prints six counts on your terminal. No IDs, times,
    prompts or titles appear. The counts reveal workload volume, so keep any
    redirected output private.
 
@@ -75,21 +76,37 @@ brackets and their contents with the indicated values.
 | `start --package <dir> --publisher <key> --grant task.lifecycle --digest <digest>` | Request an interactive foreground session for the verified digest. Start is unavailable until the native platform passes its isolation checks. |
 | `stop` | End the current session. Starting again requires a new user action. |
 | `revoke` | Cancel permission and stop delivery. A prior approval cannot restart the program. |
-| `purge` | Clear retained local add-on status after stopping. This version stores no measurements on disk. |
+| `purge` | Clear local add-on status after stopping. Cleaning up a leftover board journal requires a trusted board. |
 
 **Verify package** prompts for the folder and trusted public key. Compare
 `compatible` with `available`. The first describes whether the host can
 satisfy the declaration. The second tells you whether execution is enabled.
-**Start** stays disabled when unavailable. On a supported platform start
-would also require explicit confirmation in the foreground terminal.
-Never grant access from a task, webview message, saved preference or
-unattended command.
+**Start** stays disabled when unavailable. Never grant access from a task,
+webview message, saved preference or unattended command.
+
+### What a live session would write
+
+On an enabled platform, starting a live session requires a trusted board
+and explicit approval for a temporary change log. Type `START WITH LOG`
+in the foreground terminal only if you approve both the session and this
+write to the board database. Verification and preview grant neither.
+
+The host installs session-specific SQLite triggers to capture changes in
+commit order. The journal holds at most 256 ordered records with local task
+IDs, states and a deletion flag. The add-on receives only the approved
+projection. The host removes the triggers and journal on stop, revocation
+or a handled failure.
+
+**After a crash**, the trigger lease expires within 15 seconds of its last
+renewal. Expiry stops new entries. Existing data can remain on disk. Run
+`entomatica addons status` in the affected project. If `cleanup_required`
+is true, make sure the host is stopped and the board is trusted, then run
+`entomatica addons purge`. SQLite files and backups may still contain
+deleted pages. Purging cannot guarantee secure erasure.
 
 **Status** and **Grants** show the same session. While active, `lag` counts
-pending deliveries and `gaps` indicates lost coverage. If the owner exits
-unexpectedly, refresh status to record the interruption. A zero gap count
-cannot certify that every board transition was observed. This revision
-samples current state and can miss transitions between samples.
+pending deliveries and `gaps` indicates lost coverage. After an interruption
+or overflow, a new snapshot can recover current state only.
 
 The foreground host keeps the most recent 64 categorical audit entries in
 memory and counts older entries it omitted. The final response includes
@@ -172,9 +189,9 @@ fresh approval and a new handshake.
 | Windows with a Linux payload | No hosted WSL bridge | A separately reviewed broker must enforce equivalent isolation on both sides. |
 | Other targets | No executable package support | A separate native backend and acceptance results are required. |
 
-Before enabling any target, preserve board commit order through a dispatcher
-that captures changes while a snapshot is paged. For each target, use
-disposable probes for workspace files, profile,
+Before enabling any target, demonstrate commit-ordered delivery during
+snapshot paging, journal overflow reporting, lease expiry and cleanup
+after interruption. For each target, use disposable probes for workspace files, profile,
 credentials, network, unrelated IPC, private scratch, child processes,
 resource exhaustion and interrupted hosts. Require evidence of one allowed
 record with no withheld fields, rejection of a stale grant, loss disclosure,

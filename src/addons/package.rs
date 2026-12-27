@@ -359,6 +359,13 @@ mod proofs {
 }
 
 #[cfg(all(test, target_arch = "x86_64", any(target_os = "linux", windows)))]
+pub(super) fn fixture_image(bytes: &[u8]) -> Result<Vec<u8>> {
+    let temp = tempfile::tempdir()?;
+    let (dir, workspace, publisher, _, _) = tests::installed(temp.path(), bytes)?;
+    Ok(verify(&dir, &workspace, &publisher)?.image)
+}
+
+#[cfg(all(test, target_arch = "x86_64", any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
@@ -367,11 +374,12 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    #[test]
-    fn signed_inventory_binds_entry_and_all_files() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let workspace = temp.path().join("workspace");
-        let dir = temp.path().join("installed");
+    pub(super) fn installed(
+        root: &Path,
+        image: &[u8],
+    ) -> Result<(PathBuf, PathBuf, String, Envelope, String)> {
+        let workspace = root.join("workspace");
+        let dir = root.join("installed");
         fs::create_dir(&workspace)?;
         fs::create_dir(&dir)?;
         let key = SigningKey::from_bytes(&[7; 32]);
@@ -379,12 +387,12 @@ mod tests {
         let manifest = include_bytes!("../../docs/counter.json");
         fs::write(dir.join("manifest.json"), manifest)?;
         let mut files = Vec::new();
-        for (name, bytes) in [("counter", "synthetic"), ("data", "fixture")] {
+        for (name, bytes) in [("counter", image), ("data", b"fixture".as_slice())] {
             fs::write(dir.join(name), bytes)?;
             files.push(Payload {
                 name: name.into(),
                 bytes: bytes.len() as u64,
-                sha256: digest(bytes.as_bytes()),
+                sha256: digest(bytes),
             });
         }
         let inventory = Inventory {
@@ -395,14 +403,23 @@ mod tests {
             files,
         };
         let message = signed_bytes(&inventory)?;
-        let mut envelope = Envelope {
+        let envelope = Envelope {
             inventory,
             signature: encode(&key.sign(&message).to_bytes()),
         };
         let path = dir.join("package.json");
         fs::write(&path, serde_json::to_vec_pretty(&envelope)?)?;
+        Ok((dir, workspace, publisher, envelope, digest(&message)))
+    }
+
+    #[test]
+    fn signed_inventory_binds_entry_and_all_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (dir, workspace, publisher, mut envelope, expected) =
+            installed(temp.path(), b"synthetic")?;
+        let path = dir.join("package.json");
         let checked = verify(&dir, &workspace, &publisher)?;
-        assert_eq!(checked.digest, digest(&message));
+        assert_eq!(checked.digest, expected);
         assert_eq!(checked.manifest.id, "example.counter");
         assert!(verify(&dir, temp.path(), &publisher).is_err());
         assert!(verify(&dir, &workspace, &"00".repeat(32)).is_err());

@@ -84,7 +84,14 @@ impl Drop for NativeChild {
 enum CommandLine {
     Hosted,
     #[cfg(test)]
+    Counter,
+    #[cfg(test)]
     Probe,
+}
+
+#[cfg(test)]
+pub(super) fn counter_fixture(image: &[u8]) -> Result<NativeChild> {
+    spawn(image, CommandLine::Counter)
 }
 
 pub(super) fn launch(image: &[u8]) -> Result<NativeChild> {
@@ -117,6 +124,10 @@ fn spawn(image: &[u8], command: CommandLine) -> Result<NativeChild> {
     let (sid, profile) = profile()?;
     let (lock, directory) = restricted_image(&dir, image, &sid).context("staging image")?;
     directories.push(directory);
+    #[cfg(test)]
+    if matches!(command, CommandLine::Probe) {
+        fixture::packaged_canary(&dir)?;
+    }
     let job = job()?;
     let (stdin, input) = io::pipe()?;
     let (output, stdout) = io::pipe()?;
@@ -389,6 +400,8 @@ fn start(
     let mut args = wide(match command {
         CommandLine::Hosted => "addon.exe",
         #[cfg(test)]
+        CommandLine::Counter => "addon.exe --expect-done",
+        #[cfg(test)]
         CommandLine::Probe => "addon.exe --exact addons::windows::fixture::child --ignored --nocapture --test-threads=1",
     });
     // AppContainer process creation also resolves LOCALAPPDATA. Supply
@@ -457,6 +470,71 @@ mod fixture {
         format!(r"\\.\pipe\Entomatica.Probe.{pid}")
     }
 
+    // TokenIsLessPrivilegedAppContainer is not a portable user-mode query.
+    // Exercise the actual opt-out instead. Both objects have the same owner.
+    // The image grants RX to the new SID, this file grants R only to All
+    // Application Packages. An ordinary AppContainer could read it.
+    pub(super) fn packaged_canary(dir: &Path) -> Result<()> {
+        let mut descriptor = null_mut();
+        // SAFETY: fixed terminated descriptor and writable result.
+        checked(unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide("D:P(A;;FA;;;OW)(A;;FR;;;S-1-15-2-1)").as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        })?;
+        let descriptor = Local(descriptor);
+        let security = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        let name = dir.join("packages");
+        // SAFETY: one new disposable file under the locked directory.
+        let raw = unsafe {
+            CreateFileW(
+                wide(&name).as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &security,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error().into());
+        }
+        // SAFETY: successful creation transferred the only writer.
+        unsafe { File::from_raw_handle(raw) }.write_all(b"canary")?;
+        ensure!(fs::read(name)?.as_slice() == b"canary");
+        Ok(())
+    }
+
+    // Only these fixed labels are ever echoed from the synthetic process.
+    const STEPS: &[&str] = &[
+        "token",
+        "challenge",
+        "environment",
+        "image-read",
+        "packages-denied",
+        "private-denied",
+        "write-denied",
+        "pipe-denied",
+        "socket-denied",
+        "process-denied",
+        "spawn-denied",
+        "ok",
+    ];
+
+    fn step(label: &'static str) -> io::Result<()> {
+        // Begin on a fresh line even when libtest has printed a test prefix.
+        writeln!(io::stdout(), "\nlpac-probe-{label}")?;
+        io::stdout().flush()
+    }
+
     pub(super) fn run() -> Result<()> {
         let socket = TcpListener::bind(("127.0.0.1", 0))?;
         let pid = process::id();
@@ -496,12 +574,20 @@ mod fixture {
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || -> io::Result<()> {
             if sentinel.read(&mut [0])? == 0 {
-                for line in BufReader::new(output).lines() {
-                    if line?.contains("lpac-probe-ok") {
-                        let _ = tx.send(());
-                        break;
+                let mut lines = BufReader::new(output).lines();
+                for label in STEPS {
+                    let marker = format!("lpac-probe-{label}");
+                    loop {
+                        let Some(line) = lines.next() else {
+                            return Ok(());
+                        };
+                        if line? == marker {
+                            break;
+                        }
                     }
+                    writeln!(io::stdout(), "Windows isolation probe reached {label}")?;
                 }
+                let _ = tx.send(());
             }
             Ok(())
         });
@@ -528,49 +614,61 @@ mod fixture {
     #[test]
     #[ignore = "child of isolated_fixture"]
     fn child() -> Result<()> {
+        step("token")?;
         let mut token = null_mut();
         // SAFETY: valid process pseudo-handle and token destination.
         checked(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
         // SAFETY: acquired token is owned by this test.
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
-        for class in [TokenIsAppContainer, TokenIsLessPrivilegedAppContainer] {
-            let mut value = 0u32;
-            let mut size = 0;
-            // SAFETY: both token classes return DWORD values.
-            checked(unsafe {
-                GetTokenInformation(
-                    token.as_raw_handle(),
-                    class,
-                    (&raw mut value).cast(),
-                    4,
-                    &mut size,
-                )
-            })?;
-            ensure!(size == 4 && value == 1);
-        }
+        let mut value = 0u32;
+        let mut size = 0;
+        // SAFETY: TokenIsAppContainer returns a DWORD.
+        checked(unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenIsAppContainer,
+                (&raw mut value).cast(),
+                4,
+                &mut size,
+            )
+        })?;
+        ensure!(size == 4 && value != 0);
+        step("challenge")?;
         let mut msg = String::new();
         io::stdin().read_line(&mut msg)?;
         let (pid, port) = msg.trim().split_once(' ').context("missing challenge")?;
         let pid = pid.parse::<u32>()?;
         let port = port.parse::<u16>()?;
+        step("environment")?;
         ensure!(std::env::var_os("PATH").is_none());
+        step("image-read")?;
+        File::open("addon.exe")?;
+        step("packages-denied")?;
+        ensure!(
+            matches!(File::open("packages"), Err(e) if e.kind() == io::ErrorKind::PermissionDenied)
+        );
+        step("private-denied")?;
         ensure!(File::open("../private").is_err());
+        step("write-denied")?;
         ensure!(File::create_new("write-test").is_err());
+        step("pipe-denied")?;
         ensure!(File::open(pipe_name(pid)).is_err());
+        step("socket-denied")?;
         ensure!(
             TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1))
                 .is_err()
         );
+        step("process-denied")?;
         // SAFETY: the only target is the disposable parent, no process data
         // is read. Never request write access or run any external program.
         let parent = unsafe { OpenProcess(PROCESS_VM_READ, 0, pid) };
         ensure!(parent.is_null());
+        step("spawn-denied")?;
         ensure!(Command::new(std::env::current_exe()?)
             .arg("--list")
             .spawn()
             .is_err());
-        writeln!(io::stdout(), "lpac-probe-ok")?;
-        io::stdout().flush()?;
+        step("ok")?;
         std::thread::sleep(Duration::from_secs(30));
         Ok(())
     }

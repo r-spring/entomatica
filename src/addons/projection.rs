@@ -98,6 +98,11 @@ pub(super) struct Projector {
     observations: HashMap<u32, Observation>,
 }
 
+pub(super) enum Change {
+    Upsert(Value),
+    Removed(String),
+}
+
 impl Projector {
     pub(super) fn new() -> Self {
         Self {
@@ -110,6 +115,41 @@ impl Projector {
         let records = self.read(board.conn(), Instant::now())?;
         ensure!(home::trusted(board)?, "revoked");
         Ok(records)
+    }
+
+    pub(super) fn project_changes(
+        &mut self,
+        rows: Vec<(u32, Option<String>)>,
+    ) -> Result<Vec<Change>> {
+        let mut changes = Vec::with_capacity(rows.len());
+        for (id, state) in rows {
+            let Some(state) = state else {
+                let removed = self
+                    .observations
+                    .remove(&id)
+                    .ok_or_else(|| anyhow!("cursor_expired"))?;
+                changes.push(Change::Removed(removed.record.task_id));
+                continue;
+            };
+            let state = State::parse(&state)?;
+            let now = Instant::now();
+            match self.observations.get_mut(&id) {
+                Some(obs) => {
+                    ensure!(obs.record.state != state, "cursor_expired");
+                    obs.observe(state, now)?;
+                }
+                None => {
+                    ensure!(self.observations.len() < MAX_TASKS, "overflow");
+                    self.observations.insert(id, Observation::new(state, now)?);
+                }
+            }
+            let obs = self
+                .observations
+                .get(&id)
+                .ok_or_else(|| anyhow!("cursor_expired"))?;
+            changes.push(Change::Upsert(serde_json::to_value(&obs.record)?));
+        }
+        Ok(changes)
     }
 
     #[cfg(test)]

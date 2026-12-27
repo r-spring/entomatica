@@ -90,13 +90,18 @@ struct Output {
     shutdown: bool,
 }
 
-/// `poll` supplies a complete, scoped projection, None to stop, or an error
+pub(super) enum Batch {
+    Snapshot(Vec<Value>),
+    Ordered(Vec<super::projection::Change>),
+}
+
+/// `poll` supplies a scoped snapshot or ordered changes, None to stop, or an error
 /// to revoke. `authorized` must check the current trust and generation, even
 /// between polls. Both callbacks must be bounded and independent of child I/O.
 pub(super) fn run(
     child: impl Process,
     addon_id: &str,
-    mut poll: impl FnMut(Status) -> Result<Option<Vec<Value>>>,
+    mut poll: impl FnMut(Status) -> Result<Option<Batch>>,
     authorized: impl Fn() -> bool + Sync,
 ) -> Result<()> {
     let mut running = Running(child);
@@ -182,7 +187,7 @@ pub(super) fn run(
 fn supervise(
     child: &mut impl Process,
     host: &mut Host,
-    poll: &mut impl FnMut(Status) -> Result<Option<Vec<Value>>>,
+    poll: &mut impl FnMut(Status) -> Result<Option<Batch>>,
     authorized: &impl Fn() -> bool,
     stopping: &AtomicBool,
     output: SyncSender<Output>,
@@ -206,10 +211,13 @@ fn supervise(
             }
         } else if now >= sample_at {
             sample_at = now + SAMPLE;
-            match poll(Status::from(&*host)).map_err(|_| anyhow!("revoked"))? {
+            match poll(Status::from(&*host))? {
                 Some(records) => {
                     ensure!(authorized(), "revoked");
-                    host.update(records)?;
+                    match records {
+                        Batch::Snapshot(rows) => host.update(rows)?,
+                        Batch::Ordered(changes) => host.apply(changes)?,
+                    }
                 }
                 None => {
                     stopping.store(true, Ordering::Release);

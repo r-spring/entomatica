@@ -41,10 +41,15 @@ jobs:
         run: |
           cc -nostdlib -static -Wl,--build-id=none tests/addons/linux/probe.S -o "$RUNNER_TEMP/ento-probe"
           ENTOMATICA_LINUX_PROBE="$RUNNER_TEMP/ento-probe" cargo test --locked --lib addons::linux::tests::isolated_probe -- --exact --ignored
+          cc -nostdlib -static -fno-stack-protector -fno-builtin -Wl,--build-id=none tests/addons/linux/counter.c -o "$RUNNER_TEMP/ento-counter"
+          echo "ENTOMATICA_LINUX_COUNTER=$RUNNER_TEMP/ento-counter" >> "$GITHUB_ENV"
       - name: Windows AppContainer containment
         if: runner.os == 'Windows'
         timeout-minutes: 2
         run: cargo test --locked --lib addons::windows::isolated_fixture -- --exact --ignored --nocapture
+      - name: Signed counter inside the native sandbox
+        timeout-minutes: 2
+        run: cargo test --locked --lib addons::counter_test::isolated_counter -- --exact --ignored
   proofs:
     runs-on: ubuntu-latest
     timeout-minutes: 25

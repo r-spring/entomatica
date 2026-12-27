@@ -6,7 +6,7 @@ const actions = new Set(['status', 'grants', 'verify', 'start', 'stop', 'revoke'
 const changes = {
   stop: ['Stop the add-on?', 'Delivery stops. Already delivered data cannot be recalled.', 'Stop'],
   revoke: ['Revoke add-on access?', 'Stop delivery and invalidate the grant and its cursors. Data already delivered cannot be recalled.', 'Revoke'],
-  purge: ['Delete stored measurements?', 'Remove measurements kept by this host. Copies already exported remain outside its control.', 'Delete stored measurements'],
+  purge: ['Delete stored measurements?', 'Remove this host’s retained status and any interrupted temporary board log. Deleted pages, backups and exported copies may remain.', 'Delete stored measurements'],
 };
 const hex = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 const topics = (values) => Array.isArray(values) ? values.join(', ') || 'None' : 'Unknown';
@@ -56,6 +56,7 @@ async function manage(client, vscode, cliPath, action, webview) {
       `Publisher  ${key}\nDigest  ${pkg.digest}\nBoard  ${root}`,
       `Required  ${topics(pkg.requires)}\nOptional  ${topics(pkg.optional)}`,
       'Only task lifecycle is supported. The local add-on receives scoped task and event IDs, revision, state and elapsed milliseconds for this session. No titles, prompts or network access.',
+      'Starting requires separate terminal consent for a temporary board log of up to 256 task IDs and state changes. It clears on stop. After a crash recording expires within 15 seconds. Delete stored measurements to clean up.',
       `Example  ${JSON.stringify(pkg.sample)}`,
       allowed ? 'Stop ends delivery. Revoke also invalidates access. Neither recalls data already sent.' : 'Isolation or protocol support is unavailable. This package cannot start.',
     ];
@@ -81,8 +82,8 @@ async function manage(client, vscode, cliPath, action, webview) {
     return report('The command could not complete this action. Check add-on support and refresh the status.');
   }
   // Forward only the status projection, never package paths or diagnostics.
-  const { state, id, version, lag, gaps, last_stop, isolation, available, retention } = data;
-  client.post({ type: 'addonStatus', status: { state, id, version, lag, gaps, last_stop, isolation, available, retention, topics: topics(data.topics) } });
+  const { state, id, version, lag, gaps, last_stop, isolation, available, retention, cleanup_required } = data;
+  client.post({ type: 'addonStatus', status: { state, id, version, lag, gaps, last_stop, isolation, available, retention, cleanup_required, topics: topics(data.topics) } });
 }
 
 module.exports = { manage };

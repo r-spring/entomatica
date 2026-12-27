@@ -159,10 +159,11 @@ function addonControls() {
   const sync = () => {
     const s = state.addon?.status, active = ["starting", "active", "stale", "stopping"].includes(s?.state);
     verify.disabled = !state.trusted;
-    start.disabled = !state.trusted || s?.available !== true || active;
+    start.disabled = !state.trusted || s?.available !== true || active || !!s?.cleanup_required;
     setText(status, s ? [s.id, s.version, s.state].filter(Boolean).join(" · ") : state.addon?.error || "Refresh to check add-on status.");
     setText(detail, s ? `Grants · ${s.topics} · Retention · ${s.retention}\nIsolation · ${s.isolation} · Lag · ${s.lag ?? "unknown"} · Gaps · ${s.gaps ?? "unknown"}\nLast stop · ${s.last_stop || "none"}` : "");
-    setText(note, !state.trusted ? "Trust this board before selecting a package." : s?.available === false ?
+    setText(note, s?.cleanup_required ? "Temporary log remains. On a trusted board, choose Delete stored measurements after stopping." :
+      !state.trusted ? "Trust this board before selecting a package." : s?.available === false ?
       "Hosted execution is unavailable on this platform. You can still verify a package." :
       "Only task lifecycle can be shared. Starting always requires your approval.");
   };

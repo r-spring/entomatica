@@ -36,10 +36,23 @@ for remote CI. It exercises the host session over pipes. Do not install it
 as a package. Neither a simulation nor a pipe exchange establishes sandbox
 isolation.
 
-**Coverage limit.** The current session samples board state. A task can
-change more than once between samples. The wire stream can replay observed
-revisions only. It cannot establish a complete history of board commits.
-Live activation requires transaction-ordered delivery as well as isolation.
+## Temporary host journal
+
+Live activation requires a trusted board and explicit terminal approval
+with `START WITH LOG` on an enabled platform. The preview remains read-only.
+The host uses session-specific triggers in the board database to retain
+up to 256 changes in commit order, including local task IDs, states and a
+deletion flag. These are host records. Only scoped lifecycle projections
+enter the stream. The journal limit is separate from each stream's
+unacknowledged delivery limit. A snapshot cannot recover lost transitions.
+
+Stop, revoke and handled failures remove the triggers and journal. If the
+host crashes, the trigger lease expires 15 seconds after the last renewal.
+Expiry stops recording but leaves cleanup to the user. Check
+`entomatica addons status` for `cleanup_required`. When true, run
+`entomatica addons purge` on the trusted board after the host has stopped.
+SQLite files and backups may retain deleted pages. Never resume a prior
+session's cursors from a leftover journal.
 
 ## Decode a frame
 

@@ -1,6 +1,6 @@
 //! One foreground owner per board. A control file conveys stop/revoke, never
 //! authority to launch. No task data, package location or keys are persisted.
-use super::{grants, package, projection::Projector, session, Board, LIFECYCLE, PROTOCOL};
+use super::{grants, journal, package, projection::Projector, session, Board, LIFECYCLE, PROTOCOL};
 use crate::{
     home,
     util::{fsx, path},
@@ -87,6 +87,8 @@ struct Status {
     id: String,
     version: String,
     generation: u64,
+    #[serde(default)]
+    journal_epoch: u64,
     lag: usize,
     gaps: u64,
     last_stop: String,
@@ -99,6 +101,7 @@ impl Status {
             id: String::new(),
             version: String::new(),
             generation: 0,
+            journal_epoch: 0,
             lag: 0,
             gaps: 0,
             last_stop: String::new(),
@@ -134,7 +137,8 @@ impl Status {
         };
         json!({"state":self.state,"id":self.id,"version":self.version,"topics":topics,
             "lag":self.lag,"gaps":self.gaps,"last_stop":self.last_stop,"isolation":isolation(),
-            "available":AVAILABLE,"retention":"session"})
+            "available":AVAILABLE,"retention":"session",
+            "cleanup_required":self.journal_epoch != 0 && !self.live()})
     }
 }
 
@@ -200,7 +204,7 @@ impl Control {
         Ok(result)
     }
 
-    fn command(&self, command: &str) -> Result<Value> {
+    fn command(&self, project: &Path, command: &str) -> Result<Value> {
         self.update(|s| {
             let idle = self.owner()?.is_some();
             if idle && s.live() {
@@ -214,6 +218,10 @@ impl Control {
                 "revoke" => s.finish("revoked"),
                 "purge" => {
                     ensure!(idle, "Stop the add-on before deleting its status");
+                    if s.journal_epoch != 0 {
+                        let board = Board::open_journal(project)?;
+                        journal::cleanup(&board, s.journal_epoch)?;
+                    }
                     *s = Status::empty();
                 }
                 _ => bail!("invalid_request"),
@@ -228,7 +236,7 @@ impl Control {
 }
 
 pub(crate) fn manage(project: &Path, command: &str) -> Result<Value> {
-    Control::open(project)?.command(command)
+    Control::open(project)?.command(project, command)
 }
 
 pub(crate) fn select(project: &Path, dir: &Path, key: &str, digest: Option<&str>) -> Result<Value> {
@@ -268,13 +276,16 @@ pub(crate) fn select(project: &Path, dir: &Path, key: &str, digest: Option<&str>
         "Board {project:?}\n{}",
         serde_json::to_string_pretty(&info)?
     );
-    eprintln!("Allow only task.lifecycle for this local process to count tasks by state. No network. Session only. Last stop reason and gap count remain until purge. Ctrl+C stops delivery. Type START to approve.");
+    eprintln!("Allow only task.lifecycle for this local process to count tasks by state. No network. Session only. Ctrl+C stops delivery. Last stop reason and gap count remain until purge.");
+    eprintln!("Allow a temporary board log of up to 256 task IDs and state changes, including deletions. It clears on stop. After a crash recording expires within 15 seconds. Use addons purge to clean up. SQLite pages or backups may retain copies. Type START WITH LOG to approve.");
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;
-    ensure!(answer.trim_end() == "START", "denied");
+    ensure!(answer.trim_end() == "START WITH LOG", "denied");
     let checked = package::verify(dir, project, key)?;
     ensure!(checked.digest == expected, "denied");
-    supervise(&board, &checked)
+    let writer = Board::open_journal(project)?;
+    ensure!(home::mark(&board)? == home::mark(&writer)?, "revoked");
+    supervise(&writer, &checked)
 }
 
 fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
@@ -285,19 +296,20 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
     ctrlc::set_handler(move || interrupt.store(true, Ordering::Release))?;
     let mut bytes = [0; 8];
     getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("unavailable"))?;
-    let epoch = u64::from_ne_bytes(bytes).max(1);
+    let epoch = (u64::from_ne_bytes(bytes) >> 1).max(1);
     let m = &checked.manifest;
     let _owner = control.update(|s| {
         let owner = control.owner()?.context("An add-on is already running")?;
         ensure!(
-            !s.live(),
-            "Read status to acknowledge interrupted coverage first"
+            !s.live() && s.journal_epoch == 0,
+            "Check add-on status and purge interrupted sessions first"
         );
         *s = Status {
             state: "starting".into(),
             id: m.id.clone(),
             version: m.version.clone(),
             generation: epoch,
+            journal_epoch: epoch,
             ..Status::empty()
         };
         Ok(owner)
@@ -322,48 +334,66 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
     let mut audit = Audit::default();
     audit.record(json!({"action":"approved","topics":[LIFECYCLE]}));
     let mut projector = Projector::new();
+    let mut cleaned = false;
     let result = (|| -> Result<()> {
         ensure!(authorized() && home::trusted(board)?, "revoked");
-        let child = launch(&checked.image)?;
-        audit.record(json!({"action":"launched"}));
-        session::run(
-            child,
-            &m.id,
-            |status| {
-                let stopping = control.update(|s| {
-                    ensure!(s.generation == epoch, "revoked");
-                    if s.state == "stopping" || stop.load(Ordering::Acquire) {
-                        return Ok(true);
+        let mut log = journal::Journal::begin(board, epoch)?;
+        let run = (|| -> Result<()> {
+            let mut initial = Some(log.initial(&mut projector)?);
+            ensure!(authorized() && home::trusted(board)?, "revoked");
+            let child = launch(&checked.image)?;
+            audit.record(json!({"action":"launched"}));
+            session::run(
+                child,
+                &m.id,
+                |status| {
+                    let stopping = control.update(|s| {
+                        ensure!(s.generation == epoch, "revoked");
+                        if s.state == "stopping" || stop.load(Ordering::Acquire) {
+                            return Ok(true);
+                        }
+                        s.state = if status.stale {
+                            "stale"
+                        } else if status.active {
+                            "active"
+                        } else {
+                            "starting"
+                        }
+                        .into();
+                        if status.gaps != s.gaps {
+                            audit.record(json!({"action":"loss","gaps":status.gaps}));
+                        }
+                        s.lag = status.lag;
+                        s.gaps = status.gaps;
+                        Ok(false)
+                    })?;
+                    if stopping {
+                        return Ok(None);
                     }
-                    s.state = if status.stale {
-                        "stale"
-                    } else if status.active {
-                        "active"
-                    } else {
-                        "starting"
+                    ensure!(authorized() && home::trusted(board)?, "revoked");
+                    if let Some(snapshot) = initial.take() {
+                        return Ok(Some(session::Batch::Snapshot(snapshot)));
                     }
-                    .into();
-                    if status.gaps != s.gaps {
-                        audit.record(json!({"action":"loss","gaps":status.gaps}));
-                    }
-                    s.lag = status.lag;
-                    s.gaps = status.gaps;
-                    Ok(false)
-                })?;
-                if stopping {
-                    return Ok(None);
-                }
-                ensure!(authorized(), "revoked");
-                Ok(Some(projector.snapshot(board)?))
-            },
-            authorized,
-        )
+                    let rows = log.drain()?;
+                    let changes = projector.project_changes(rows)?;
+                    Ok(Some(session::Batch::Ordered(changes)))
+                },
+                authorized,
+            )
+        })();
+        log.close()?;
+        cleaned = true;
+        run
     })();
     let mut final_status = control.update(|s| {
+        if cleaned && s.journal_epoch == epoch {
+            s.journal_epoch = 0;
+        }
         if s.generation == epoch {
             let reason = if !authorized() {
                 "revoked"
             } else if result.is_err() {
+                s.gaps = s.gaps.saturating_add(1);
                 "fault"
             } else {
                 "stop"
@@ -395,17 +425,17 @@ mod tests {
             Ok(())
         })?;
         assert!(ctl.owner()?.is_none());
-        assert_eq!(ctl.command("stop")?["state"], "stopping");
-        assert_eq!(ctl.command("revoke")?["topics"], json!([]));
+        assert_eq!(ctl.command(tmp.path(), "stop")?["state"], "stopping");
+        assert_eq!(ctl.command(tmp.path(), "revoke")?["topics"], json!([]));
         assert_eq!(ctl.read()?.generation, 0);
-        assert!(ctl.command("purge").is_err());
+        assert!(ctl.command(tmp.path(), "purge").is_err());
         drop(owner);
         ctl.update(|s| {
             s.state = "starting".into();
             Ok(())
         })?;
-        assert_eq!(ctl.command("status")?["gaps"], 1);
-        assert_eq!(ctl.command("purge")?["last_stop"], "");
+        assert_eq!(ctl.command(tmp.path(), "status")?["gaps"], 1);
+        assert_eq!(ctl.command(tmp.path(), "purge")?["last_stop"], "");
         Ok(())
     }
 }

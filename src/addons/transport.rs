@@ -451,7 +451,7 @@ impl Host {
                 );
             }
             if self.current.get(&row.task_id) != Some(&row) {
-                changes.push(row.task_id.clone());
+                changes.push(row.clone());
             }
             ensure!(next.insert(row.task_id.clone(), row).is_none(), INVALID);
         }
@@ -460,6 +460,43 @@ impl Host {
             .keys()
             .filter(|id| !next.contains_key(*id))
             .count();
+        self.current = next;
+        self.distribute(&changes, removed)
+    }
+
+    /// Preserve every committed revision, even when a single task changes
+    /// more than once between supervisor ticks.
+    pub(super) fn apply(&mut self, changes: Vec<super::projection::Change>) -> Result<()> {
+        use super::projection::Change;
+        ensure!(self.active() || self.phase == Phase::Hello, "revoked");
+        let mut records = Vec::with_capacity(changes.len());
+        let mut removed = 0;
+        for change in changes {
+            match change {
+                Change::Upsert(value) => {
+                    let row = Record::parse(value)?;
+                    if let Some(previous) = self.current.get(&row.task_id) {
+                        ensure!(
+                            previous.event_id == row.event_id
+                                && previous.revision + 1 == row.revision,
+                            INVALID
+                        );
+                    } else {
+                        ensure!(row.revision == 1 && self.current.len() < MAX_TASKS, INVALID);
+                    }
+                    self.current.insert(row.task_id.clone(), row.clone());
+                    records.push(row);
+                }
+                Change::Removed(id) => {
+                    ensure!(self.current.remove(&id).is_some(), INVALID);
+                    removed += 1;
+                }
+            }
+        }
+        self.distribute(&records, removed)
+    }
+
+    fn distribute(&mut self, changes: &[Record], removed: usize) -> Result<()> {
         for _ in 0..self.streams.len() {
             let Some(mut stream) = self.streams.pop_front() else {
                 break;
@@ -483,12 +520,11 @@ impl Host {
                 self.expired.push_back(stream.id);
                 continue;
             }
-            for id in &changes {
-                stream.push(next.get(id).ok_or_else(|| anyhow!(INVALID))?)?;
+            for row in changes {
+                stream.push(row)?;
             }
             self.streams.push_back(stream);
         }
-        self.current = next;
         Ok(())
     }
 
@@ -560,6 +596,28 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn ordered_changes_preserve_transient_states_and_invalidate_on_delete() -> Result<()> {
+        let now = Instant::now();
+        let mut host = active(now)?;
+        let mut projector = super::super::projection::Projector::new();
+        let _ = call(&mut host, now, "subscribe", json!({"topics":[LIFECYCLE]}))?;
+        host.apply(projector.project_changes(vec![
+            (3, Some("queued".into())),
+            (3, Some("starting".into())),
+            (3, Some("queued".into())),
+        ])?)?;
+        for (index, state) in ["queued", "starting", "queued"].into_iter().enumerate() {
+            let event = next(&mut host)?;
+            assert_eq!(event["params"]["record"]["state"], state);
+            assert_eq!(event["params"]["record"]["revision"], index + 1);
+        }
+        host.apply(projector.project_changes(vec![(3, None)])?)?;
+        assert_eq!(host.subscriptions(), 0);
+        assert!(host.gaps() > 0);
+        Ok(())
     }
 
     #[test]

@@ -115,8 +115,10 @@ fn host_contract() -> Result<()> {
 fn session_with_counter() -> Result<()> {
     let fixture = std::env::var_os("ENTOMATICA_TEST_COUNTER")
         .context("CI must supply Cargo's addon-counter artifact path")?;
-    ensure!(std::path::Path::new(&fixture).is_absolute() && std::path::Path::new(&fixture).is_file(),
-            "missing counter fixture");
+    ensure!(
+        std::path::Path::new(&fixture).is_absolute() && std::path::Path::new(&fixture).is_file(),
+        "missing counter fixture"
+    );
     let dir = tempfile::tempdir()?;
     let mut command = Command::new(fixture);
     command
@@ -131,10 +133,42 @@ fn session_with_counter() -> Result<()> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
+    exercise_counter(command.spawn()?)
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ),
+    all(windows, target_arch = "x86_64")
+))]
+#[test]
+#[ignore = "requires the platform isolation job and a disposable counter image"]
+fn isolated_counter() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let path = std::env::var_os("ENTOMATICA_LINUX_COUNTER");
+    #[cfg(windows)]
+    let path = std::env::var_os("ENTOMATICA_TEST_COUNTER");
+    let path = std::path::PathBuf::from(path.context("missing isolated counter path")?);
+    ensure!(
+        path.is_absolute() && path.is_file(),
+        "missing counter image"
+    );
+    let image = super::package::fixture_image(&std::fs::read(path)?)?;
+    #[cfg(target_os = "linux")]
+    let child = super::linux::launch(&image)?;
+    #[cfg(windows)]
+    let child = super::windows::counter_fixture(&image)?;
+    exercise_counter(child)
+}
+
+fn exercise_counter(child: impl session::Process) -> Result<()> {
     let mut updated = false;
     let start = Instant::now();
     session::run(
-        command.spawn()?,
+        child,
         "example.counter",
         |status| {
             ensure!(
@@ -147,9 +181,9 @@ fn session_with_counter() -> Result<()> {
             }
             if status.subscriptions == 1 {
                 updated = true;
-                Ok(Some(vec![task(2, "done")]))
+                Ok(Some(session::Batch::Snapshot(vec![task(2, "done")])))
             } else {
-                Ok(Some(vec![task(1, "running")]))
+                Ok(Some(session::Batch::Snapshot(vec![task(1, "running")])))
             }
         },
         || true,
