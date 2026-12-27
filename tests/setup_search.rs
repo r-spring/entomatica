@@ -284,6 +284,14 @@ fn f181_sync_from_board_tables_backfills_and_preserves_tombstones() {
     assert_eq!(noop_sync.tombstoned, 0);
     assert_eq!(noop_sync.total, 1);
 
+    // A task that is open again is not among the done ones, and is again once it is done.
+    for (state, found) in [("queued", 0), ("done", 1)] {
+        conn.execute("UPDATE tasks SET state = ?1 WHERE id = 1", [state]).expect("change state");
+        sync_from_board_tables(&conn, 1_766_000_800, backend).expect("sync");
+        let hits = search(&conn, "cache warmth tooltip", &SearchOptions::default(), backend).expect("search");
+        assert_eq!(hits.iter().filter(|h| !h.deleted).count(), found, "{state}");
+    }
+
     // Delete task 1 from `tasks` table, then re-sync: index entry must survive as a tombstone!
     conn.execute("DELETE FROM tasks WHERE id = 1", [])
         .expect("delete task 1");

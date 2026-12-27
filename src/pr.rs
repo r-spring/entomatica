@@ -510,6 +510,11 @@ fn clamp_limit(limit: u32) -> u32 { if limit == 0 { DEFAULT_LIMIT } else { limit
 fn cap_chars(text: &str, max: usize) -> String { match text.char_indices().nth(max) { Some((at, _)) => text[..at].to_owned(), None => text.to_owned() } }
 fn is_bitbucket_cloud(h: &str) -> bool { let h = h.trim().to_ascii_lowercase(); h == "bitbucket.org" || h.ends_with(".bitbucket.org") }
 
+/// Whether a GitHub pull request comes from this owner's copy of the repository. GitHub finds them by the
+/// branch's name alone, and everybody's task branches are called entomatica/N.
+fn from_owner(raw: &Value, owner: &str) -> bool {
+    raw["headRepositoryOwner"]["login"].as_str().is_none_or(|l| l.is_empty() || l.eq_ignore_ascii_case(owner))
+}
 fn pick_branch_pr(prs: Vec<PrSummary>, branch: &str) -> Option<PrSummary> {
     let mine: Vec<PrSummary> = prs.into_iter().filter(|p| p.number > 0 && (p.head_ref_name.is_empty() || p.head_ref_name == branch)).collect();
     mine.iter().find(|p| p.state == "OPEN").cloned().or_else(|| mine.into_iter().next())
@@ -744,7 +749,11 @@ impl Client {
         let branch = branch.trim();
         ensure!(!branch.is_empty() && !branch.starts_with('-'), "Name a branch");
         let prs = match self.host() {
-            Host::Github => self.cli_prs(&argv!["pr", "list", format!("--head={branch}"), "--state", "all", "--limit", "5", "--json", Self::GH_LIST_FIELDS], "pr list")?,
+            Host::Github => {
+                let fields = format!("{},headRepositoryOwner", Self::GH_LIST_FIELDS);
+                let found = self.cli_json(&argv!["pr", "list", format!("--head={branch}"), "--state", "all", "--limit", "30", "--json", fields], "pr list", "[]")?;
+                found.as_array().into_iter().flatten().filter(|p| from_owner(p, &self.repo.org)).map(normalize_github).collect()
+            }
             Host::Gitlab => self.cli_prs(&argv!["mr", "list", format!("--source-branch={branch}"), "--all", "-F", "json", "--per-page", "5"], "mr list")?,
             Host::Azure => self.cli_prs(&self.az_args(argv!["repos", "pr", "list", format!("--repository={}", self.repo.repo_name), format!("--source-branch={branch}"), "--status", "all", "--top", "5"], true), "pr list")?,
             Host::Bitbucket => {
@@ -1136,4 +1145,16 @@ pub fn run_issues(project: &Path, args: &[OsString]) -> Result<u8> {
         _ => println!("{ISSUES_USAGE}"),
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_strangers_pull_request_from_a_branch_of_the_same_name_is_not_this_tasks() {
+        let from = |login: Value| json!({ "number": 7, "headRefName": "entomatica/3", "headRepositoryOwner": login });
+        assert!(from_owner(&from(json!({ "login": "Mine" })), "mine") && from_owner(&json!({ "number": 7 }), "mine"));
+        assert!(!from_owner(&from(json!({ "login": "stranger" })), "mine"));
+    }
 }

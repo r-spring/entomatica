@@ -399,7 +399,10 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 pub(crate) fn is_other_exe(path: &Path, me: Option<&Path>) -> bool {
     #[cfg(unix)] let ok = { use std::os::unix::fs::PermissionsExt; path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) };
     #[cfg(not(unix))] let ok = path.is_file();
-    ok && path.canonicalize().ok().as_deref() != me
+    // Nor a copy of one of Entomatica's own, which would start itself again without end: the sidebar
+    // keeps them in Entomatica's own folder.
+    let ours = path.file_stem().and_then(|n| n.to_str()).is_some_and(|n| ["entomatica-codex", "entomatica-grok", "entomatica-claude"].iter().any(|o| n.to_ascii_lowercase().starts_with(o)));
+    ok && !ours && path.canonicalize().ok().as_deref() != me
 }
 
 pub(crate) fn path_dirs() -> Vec<PathBuf> {
@@ -625,7 +628,7 @@ pub(crate) fn relay_main<D: RelayDriver>(
 // Codex relay driver (`entomatica-codex`)
 // ---------------------------------------------------------------------------
 
-fn say(text: &str) { eprintln!("entomatica-codex: {text}"); }
+fn say(text: &str) { wrap::say("entomatica-codex", text); }
 fn in_extension(path: &Path) -> bool { path.components().any(|c| c.as_os_str().to_string_lossy().starts_with("openai.chatgpt-")) }
 fn real_codex() -> std::result::Result<PathBuf, String> {
     let me = env::current_exe().ok().and_then(|p| p.canonicalize().ok());
@@ -787,6 +790,34 @@ mod tests {
             json!({ "threadId": "t", "goals": [{ "time_budget": 10 }] }),
         ] { assert!(has_budget_override(&payload), "{payload}"); }
         assert!(contains(b"abc", "") && contains_ascii_ci("abc", ""));
+    }
+
+    // The sidebar runs a copy of this program from Entomatica's home, so the file or the PATH can
+    // name another copy. It would start itself again without end.
+    #[test]
+    fn the_real_program_is_never_another_copy_of_this_one() {
+        let temp = tempfile::tempdir().unwrap();
+        for (name, real) in [("codex", true), ("entomatica-codex", false), ("entomatica-codex-1766680000000-in-use", false)] {
+            let file = temp.path().join(format!("{name}{}", env::consts::EXE_SUFFIX));
+            fs::write(&file, "").unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            assert_eq!(is_other_exe(&file, None), real, "{name}");
+        }
+    }
+
+    #[test]
+    #[ignore = "run by the test below, with nobody reading its error output"]
+    fn says_something() { say("said to nobody"); }
+
+    #[test]
+    fn an_error_output_nobody_reads_does_not_end_the_program() {
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        let mut command = Command::new(env::current_exe().unwrap());
+        command.args(["relay::tests::says_something", "--exact", "--ignored", "--nocapture"]);
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(writer);
+        assert!(program::windowless(&mut command).status().unwrap().success());
     }
 
     #[test]

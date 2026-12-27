@@ -15,6 +15,19 @@ pageTest('a sign-in whose usage has not been read yet leaves the board drawn', '
   assert.equal(await page.evaluate(() => accountRoom.textContent), 'Usage unknown');
 });
 
+pageTest('a half-written subtask is still a subtask after the page is loaded again', 'command=0.28.0&view=editor&compose=1', async (page) => {
+  const parent = await page.evaluate(() => { const t = state.tasks[0]; composeSubtask(t); promptBox.value = 'Fix the nav'; rememberDraft(); return t.id; });
+  const draft = await page.evaluate(() => vscode.getState().draft);
+  const again = (d) => page.goto(page.url().replace(/&draft=.*$/, '') + '&draft=' + encodeURIComponent(JSON.stringify(d)))
+    .then(() => page.waitForFunction(() => window.harnessSent?.some((m) => m.type === 'ready') && state.tasks?.length, null, { polling: 100 })).then(() => say(page));
+  await again(draft);
+  assert.deepEqual(await page.evaluate(() => [promptBox.value, parentId, subtaskOf.hidden]), ['Fix the nav', parent, false]);
+  // Taken off its parent, it stays off.
+  await page.evaluate(() => subtaskOf.querySelector('button').click());
+  await again(await page.evaluate(() => vscode.getState().draft));
+  assert.deepEqual(await page.evaluate(() => [promptBox.value, parentId, subtaskOf.hidden]), ['Fix the nav', '', true]);
+});
+
 pageTest('a draft copied from the other view keeps the account it was written for', 'command=0.28.0&view=editor&compose=1', async (page) => {
   await say(page, { type: 'prefs', prefs: { 'ui.new-task': JSON.stringify({ provider: 'claude', account: '' }), 'ui.last.claude': JSON.stringify({ account: '', model: 'opus' }) } },
     { type: 'peerDraft', available: true, from: 'sidebar' });

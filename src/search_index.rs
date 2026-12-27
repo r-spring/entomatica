@@ -363,7 +363,7 @@ fn sync_needed_readonly(conn: &Connection) -> Result<Option<usize>> {
     )?.query_row([], |r| r.get(0))?;
     if need_index { return Ok(None); }
     let need_tombstone: bool = conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM done_index d WHERE d.deleted = 0 AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = d.task_id))",
+        "SELECT EXISTS(SELECT 1 FROM done_index d WHERE d.deleted = 0 AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = d.task_id AND t.state = 'done'))",
     )?.query_row([], |r| r.get(0))?;
     if need_tombstone { return Ok(None); }
     let tomb_cnt: usize = conn.prepare_cached("SELECT COUNT(*) FROM done_index WHERE deleted = 1")?.query_row([], |r| r.get(0))?;
@@ -406,8 +406,9 @@ fn sync_from_board_tables_inner(conn: &Connection, now_secs: i64, backend: Backe
     let done_rows: Vec<(u32, String, String, String, i64)> = conn.prepare_cached("SELECT id, title, prompt, provider, updated FROM tasks WHERE state = 'done' ORDER BY id")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<rusqlite::Result<_>>()?;
     let has_live_existing = existing.values().any(|(_, deleted, _)| *deleted == 0);
-    let live_ids: HashSet<u32> = if has_live_existing {
-        conn.prepare_cached("SELECT id FROM tasks")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    // Only a task that is done is among the done ones: one opened again leaves until it is done again.
+    let done_ids: HashSet<u32> = if has_live_existing {
+        conn.prepare_cached("SELECT id FROM tasks WHERE state = 'done'")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     } else {
         HashSet::new()
     };
@@ -433,7 +434,7 @@ fn sync_from_board_tables_inner(conn: &Connection, now_secs: i64, backend: Backe
                 if !tr.trim().is_empty() { replies.push(tr); }
             }
             let erows = events_map.remove(&id).unwrap_or_default();
-            let (outcome, commit_sha) = if let Some((_, data)) = erows.iter().find(|(k, d)| (k == "finish" || k == "merge") && d.contains(" into ")) {
+            let (outcome, commit_sha) = if let Some((_, data)) = erows.iter().find(|(k, d)| (k == "finish" || k == "merge") && crate::recall::landed(d)) {
                 ("merged".to_owned(), data.rsplit_once(" at ").map(|(_, r)| r.chars().take_while(char::is_ascii_hexdigit).collect::<String>()).filter(|s| !s.is_empty()))
             } else if erows.iter().any(|(k, _)| k == "discard") { ("discarded".to_owned(), None) } else { ("done".to_owned(), None) };
             let doc = DoneCardDoc {
@@ -456,7 +457,7 @@ fn sync_from_board_tables_inner(conn: &Connection, now_secs: i64, backend: Backe
     }
     if has_live_existing {
         for (id, (_, deleted, _)) in existing {
-            if deleted == 0 && !live_ids.contains(&id) && mark_deleted(conn, id, now_secs)? { counts.tombstoned += 1; }
+            if deleted == 0 && !done_ids.contains(&id) && mark_deleted(conn, id, now_secs)? { counts.tombstoned += 1; }
         }
     }
     // Bound tombstones so FTS5/postings cannot grow unbounded on long-lived boards.

@@ -186,7 +186,18 @@ fn deliver_target_pref(db: &Connection) -> Result<String> {
 }
 fn format_ver(db: &Connection) -> Result<i64> { Ok(db.query_row("PRAGMA user_version", [], |r| r.get(0))?) }
 fn unschedule(db: &Connection, task: u32, why: &str) -> Result<bool> { let g = db.execute("DELETE FROM facts WHERE task=?1 AND key='schedule'", [task])? == 1; if g { insert_event(db, task, "schedule", why)?; } Ok(g) }
+/// What a task carries on with was meant for a start that never spoke: it is the next start's.
+fn carry_over(tx: &Connection, id: u32, attempt: u32) -> Result<()> {
+    if let Some(mut c) = fact_json::<Value>(tx, id, "continue")?.filter(|c| c["attempt"].as_u64() == Some(u64::from(attempt))) {
+        c["attempt"] = (attempt + 1).into();
+        set_fact(tx, id, "continue", &c.to_string())?;
+    }
+    Ok(())
+}
 fn return_unopened(tx: &Connection) -> Result<()> {
+    for (id, attempt) in query_vec(tx, "SELECT t.id,t.attempt FROM tasks t JOIN tickets k ON k.task=t.id WHERE t.state='starting' AND k.claimed IS NULL AND k.issued < unixepoch()-?1", [TICKET_LIFE], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)))? {
+        carry_over(tx, id, attempt)?;
+    }
     tx.execute("UPDATE tasks SET state='queued',updated=unixepoch() WHERE state='starting' AND id IN (SELECT task FROM tickets WHERE claimed IS NULL AND issued < unixepoch()-?1)", [TICKET_LIFE])?;
     tx.execute("DELETE FROM tickets WHERE claimed IS NULL AND issued < unixepoch()-?1", [TICKET_LIFE])?;
     Ok(())
@@ -1335,7 +1346,7 @@ impl Board {
     pub fn change(&mut self, id: u32, command: &str) -> Result<&'static str> {
         let state_dir = self.state.clone();
         self.tx(|tx| {
-            let old: String = query_opt(tx, "SELECT state FROM tasks WHERE id=?1", [id], |r| r.get(0))?.context("Unknown task")?;
+            let (old, attempt): (String, u32) = query_opt(tx, "SELECT state,attempt FROM tasks WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?.context("Unknown task")?;
             let unopened = exists(tx, "SELECT EXISTS(SELECT 1 FROM tickets WHERE task=?1 AND claimed IS NULL)", [id])?;
             let next = match (command, old.as_str()) {
                 ("done", "review" | "queued" | "failed") => "done",
@@ -1348,6 +1359,7 @@ impl Board {
             };
             tx.execute("UPDATE tasks SET state=?1,updated=unixepoch(),pid=NULL,attention='',exit_code=CASE WHEN ?1='queued' THEN NULL ELSE exit_code END,stopped=CASE WHEN ?1='queued' THEN 0 ELSE stopped END WHERE id=?2", params![next, id])?;
             if command == "resolve" { lose_runs(tx, id)?; }
+            if command == "requeue" && old == "starting" { carry_over(tx, id, attempt)?; }
             cleanup_ended(tx, id, None, true, next == "done")?;
             insert_event(tx, id, "state", next)?;
             if command == "resolve" { delegation::settled(tx, id, "lost its session, which the user confirmed has stopped (Review)")?; }
@@ -1733,10 +1745,7 @@ impl Board {
     pub fn forget_unbegun(&mut self, id: u32, session: &str) -> Result<bool> {
         self.tx(|tx| {
             let Some(att) = query_opt(tx, "UPDATE tasks SET session='' WHERE id=?1 AND session=?2 AND (state='queued' OR (state='starting' AND EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.claimed IS NULL))) RETURNING attempt", params![id, session], |r| r.get::<_, u32>(0))? else { return Ok(false) };
-            if let Some(mut c) = fact_json::<Value>(tx, id, "continue")?.filter(|c| c["attempt"].as_u64() == Some(u64::from(att))) {
-                c["attempt"] = (att + 1).into();
-                set_fact(tx, id, "continue", &c.to_string())?;
-            }
+            carry_over(tx, id, att)?;
             insert_event(tx, id, "conversation", &format!("{session} closed before its first prompt and was never saved. The next start opens a new one"))?;
             Ok(true)
         })
@@ -1773,6 +1782,9 @@ impl Board {
             Ok(Some(Claim { id, isolated, attempt, parent, _owner: owner }))
         })
     }
+
+    /// One message reached its task some other way than by being read.
+    pub fn note_delivered(&self, note: i64) -> Result<()> { self.db.execute("UPDATE notes SET seen=1 WHERE id=?1", [note])?; Ok(()) }
 
     pub fn receive(&mut self, id: u32, receipts: bool) -> Result<Vec<(i64, Option<u32>, i64, String)>> {
         self.tx(|tx| {

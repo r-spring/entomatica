@@ -48,7 +48,8 @@ struct Answer { who: Result<Who>, windows: Result<Vec<Window>>, models: Option<V
 pub fn folder() -> Result<PathBuf> { Ok(home::dir()?.join("usage")) }
 fn file(p: &str, dir: &str) -> Result<PathBuf> { Ok(folder()?.join(limits::file_name(p, dir))) }
 fn text(v: &Value) -> String { v.as_str().unwrap_or_default().trim().to_owned() }
-fn percent(v: &Value) -> Option<f64> { v.as_f64().filter(|p| p.is_finite() && (0.0..=100.0).contains(p)) }
+/// A sign-in past its limit can be said to have used more than all of it. It is full.
+fn percent(v: &Value) -> Option<f64> { v.as_f64().filter(|p| p.is_finite() && *p >= 0.0).map(|p| p.min(100.0)) }
 fn signed_out() -> anyhow::Error { anyhow::anyhow!("nobody is signed in") }
 pub fn seconds(s: &str) -> Option<u64> { time::parse_iso8601_secs(s).and_then(|n| u64::try_from(n).ok()).filter(|&n| n > 0) }
 type Stamp = Option<(Option<SystemTime>, u64)>;
@@ -95,7 +96,15 @@ pub fn sign_ins() -> Vec<SignIn> {
 }
 pub fn signed_in(p: &str, dir: &str) -> Option<bool> { kept(p, dir).and_then(|r| r.signed_in) }
 pub fn called(s: &SignIn) -> String { if s.account.is_empty() { format!("{}'s own sign-in", s.provider) } else { s.account.clone() } }
-fn counts_for(w: &Window, model_low: &str) -> bool { w.of.is_empty() || (!model_low.is_empty() && model_low.contains(&w.of.to_lowercase())) }
+/// Whether an allowance counts for a task that runs this model. Antigravity's are each for a group of
+/// models, named by their families: "Claude and GPT models".
+fn counts_for(provider: &str, w: &Window, model_low: &str) -> bool {
+    if w.of.is_empty() { return true; }
+    if model_low.is_empty() { return false; }
+    let of = w.of.to_lowercase();
+    if provider != "antigravity" { return model_low.contains(&of); }
+    of.split(|c: char| !c.is_alphanumeric()).any(|word| !matches!(word, "" | "and" | "model" | "models") && model_low.contains(word))
+}
 
 fn kept(p: &str, dir: &str) -> Option<Reading> {
     let r: Reading = serde_json::from_slice(&fs::read(file(p, dir).ok()?).ok()?).ok()?;
@@ -293,10 +302,10 @@ pub fn called_at_in(list: &[SignIn], provider: &str, dir: &str) -> String {
 pub fn next_reset(provider: &str, dir: &str, model: &str, at: u64) -> Option<(u64, String, &'static str)> {
     let (reading, model) = (kept(provider, dir)?, model.to_lowercase());
     let ahead = |w: &&Window| w.resets.is_some_and(|r| r > at);
-    if let Some(w) = reading.windows.iter().filter(|w| counts_for(w, &model)).max_by(|a, b| a.used.total_cmp(&b.used)).filter(ahead) {
+    if let Some(w) = reading.windows.iter().filter(|w| counts_for(provider, w, &model)).max_by(|a, b| a.used.total_cmp(&b.used)).filter(ahead) {
         return Some((w.resets?, history::name(w), "most-used"));
     }
-    let soonest = reading.windows.iter().filter(|w| counts_for(w, &model)).filter(ahead).min_by_key(|w| w.resets)?;
+    let soonest = reading.windows.iter().filter(|w| counts_for(provider, w, &model)).filter(ahead).min_by_key(|w| w.resets)?;
     Some((soonest.resets?, history::name(soonest), "next"))
 }
 
@@ -309,7 +318,7 @@ fn passed_over(s: &SignIn, reading: Option<&Reading>, model_low: &str, at: u64) 
     if reading.signed_in == Some(false) { return Some("nobody is signed in there".into()); }
     reading.windows.iter().find_map(|w| {
         let still = w.resets.map_or(at.saturating_sub(reading.at) < PASSED_OVER, |r| r > at);
-        (counts_for(w, model_low) && still && w.used >= NEARLY_FULL).then(|| format!("its {} allowance is {}% used", label(w), w.used.round()))
+        (counts_for(&s.provider, w, model_low) && still && w.used >= NEARLY_FULL).then(|| format!("its {} allowance is {}% used", label(w), w.used.round()))
     })
 }
 
@@ -431,4 +440,28 @@ pub fn fallback_at(provider: &str, dir: &str, model: &str, task_limit: Option<&s
     let allowances: Vec<_> = reading.iter().flat_map(|r| r.windows.iter())
         .map(|w| limits::rules::Allowance { of: &w.of, used: w.used, resets: w.resets }).collect();
     limits::rules::fallback(provider, model, stop.as_ref().map(|s| s.text.as_str()).or(task_limit), &allowances, reading.as_ref().map_or(0, |r| r.at), time::now_u64())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sign_in_past_its_limit_is_full() {
+        assert_eq!([json!(104.5), json!(100), json!(12.5)].map(|v| percent(&v)), [Some(100.0), Some(100.0), Some(12.5)]);
+        assert_eq!([json!(-1), json!(null), json!("7")].map(|v| percent(&v)), [None, None, None]);
+    }
+
+    // Antigravity counts models in groups, named by their families.
+    #[test]
+    fn an_antigravity_group_counts_for_the_models_of_its_families() {
+        let of = |of: &str| Window { minutes: 300, used: 100.0, resets: None, of: of.into() };
+        let counts = |p: &str, group: &str, model: &str| counts_for(p, &of(group), model);
+        for (group, model, does) in [
+            ("Gemini Models", "gemini-4-neon-high", true), ("Gemini Models", "claude-opus-5-5-low", false),
+            ("Claude and GPT models", "claude-opus-5-5-low", true), ("Claude and GPT models", "gpt-oss-120b", true),
+            ("Claude and GPT models", "gemini-4-neon-high", false), ("Gemini Models", "", false),
+        ] { assert_eq!(counts("antigravity", group, model), does, "{group}: {model}"); }
+        assert!(counts("claude", "Opus", "claude-opus-5-6") && !counts("claude", "Fable", "claude-opus-5-6") && counts("claude", "", ""));
+    }
 }
