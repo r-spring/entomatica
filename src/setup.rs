@@ -520,6 +520,9 @@ pub fn sweep_plan(repo_dir: &Path, tasks: &[TaskEntry], opts: &SweepOptions) -> 
         }
     }
 
+    // An empty folder of a finished task holds nothing: a program was still in it when Finish deleted the rest.
+    let finished: HashSet<String> = tasks.iter().filter(|t| t.isolated && t.state == "done" && !t.completing)
+        .map(|t| canonical_key(&wt_root.join(t.id.to_string()))).collect();
     let mut orphan_worktrees = Vec::new();
     let mut wt_token_meta: HashMap<String, (u64, u64)> = HashMap::new();
     if fs::symlink_metadata(&wt_root).is_ok_and(|m| m.is_dir()) && !is_symlink_or_reparse(&wt_root) {
@@ -530,10 +533,12 @@ pub fn sweep_plan(repo_dir: &Path, tasks: &[TaskEntry], opts: &SweepOptions) -> 
             if is_symlink_or_reparse(&path) || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) { continue; }
             let name = entry.file_name().to_string_lossy().into_owned();
             let key = canonical_key(&path);
-            if name != "_spare" && !known_wt.contains(&key) {
+            let emptied = finished.contains(&key) && fs::read_dir(&path).is_ok_and(|mut d| d.next().is_none());
+            if name != "_spare" && (emptied || !known_wt.contains(&key)) {
                 let (bytes, count, max_mtime) = dir_stats(&path);
                 wt_token_meta.insert(key, (count, max_mtime));
-                orphan_worktrees.push(OrphanWorktree { name, path, bytes, reason: "worktree directory has no active task on the board".to_owned() });
+                let reason = if emptied { "empty folder left by a finished task" } else { "worktree directory has no active task on the board" };
+                orphan_worktrees.push(OrphanWorktree { name, path, bytes, reason: reason.to_owned() });
             }
         }
     }
@@ -645,6 +650,7 @@ pub fn execute_sweep_plan_forced(repo_dir: &Path, plan: &SweepPlan, confirmation
                             .find(|b| crate::session::branched(repo_dir, b));
                         if let Some(br) = matching_branch {
                             match crate::session::clear_leftover(repo_dir, id, &br) {
+                                Ok(true) if wt.path.exists() => { report.errors.push(format!("Kept {}, which is empty: a program is still in it. End that program, then sweep again", wt.path.display())); continue; }
                                 Ok(true) => { report.removed_worktrees.push(wt.path.clone()); continue; }
                                 Ok(false) => {}
                                 Err(e) => { report.errors.push(format!("Kept {}: {e:#}", wt.path.display())); continue; }

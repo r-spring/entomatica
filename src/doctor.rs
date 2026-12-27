@@ -78,6 +78,16 @@ fn board(db: &mut Board, checks: &mut Vec<Value>) -> Result<()> {
             checks.push(item("no-folder", "A task whose folder is gone", "warn", format!("#{} \"{}\" has its branch and no folder. Starting it again makes the folder; entomatica finish {} brings the branch in", t.id, t.title, t.id)));
         }
     }
+    for t in snap.tasks.iter().filter(|t| t.isolated && t.state == "done") {
+        let left = folder(&project, t.id);
+        if path::is_symlink_or_reparse(&left) || left.join(".git").symlink_metadata().is_ok() { continue; }
+        let Ok(mut inside) = std::fs::read_dir(&left) else { continue };
+        checks.push(item("finished-folder", "A finished task's folder is still there", "warn", if inside.next().is_none() {
+            format!("{} is empty. A program may still be in it. To remove it: entomatica sweep", shown(&left))
+        } else {
+            format!("{} is no longer a Git worktree and holds files. Keep what you want from it, then delete it", shown(&left))
+        }));
+    }
     let known = |id: u32| snap.tasks.iter().any(|t| t.id == id);
     let wt_dir = project.join(".entomatica").join("worktrees");
     if !path::is_symlink_or_reparse(&wt_dir) {
