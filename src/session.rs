@@ -69,8 +69,90 @@ pub(crate) fn midway(cwd: &Path) -> bool {
 fn top(cwd: &Path) -> Result<PathBuf> { Ok(PathBuf::from(read_git(cwd, &["rev-parse", "--show-toplevel"])?).canonicalize()?) }
 fn common(cwd: &Path) -> Result<PathBuf> { Ok(PathBuf::from(read_git(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?).canonicalize()?) }
 
+/// The junctions and folder links below `dir`, none of them entered.
+#[cfg(windows)]
+fn folder_links(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
+    use std::os::windows::fs::FileTypeExt;
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        read => read.with_context(|| format!("Could not look for links in {}", plain(dir).display()))?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink_dir() { found.push(entry.path()); } else if kind.is_dir() { folder_links(&entry.path(), found)?; }
+    }
+    Ok(())
+}
+
+/// Take down the junctions in a task's folder before git removes it: Git for Windows goes through one
+/// and deletes what it leads to, such as the main folder's `node_modules`. Files the task committed
+/// through a junction are put in its place, so git still finds the folder clean. Without `force`, a
+/// folder with uncommitted changes keeps its junctions, and what has changed is returned: git must
+/// then not be asked to remove it.
+pub(crate) fn release_links(worktree: &Path, force: bool) -> Result<Vec<String>> {
+    #[cfg(windows)]
+    {
+        let mut links = Vec::new();
+        folder_links(worktree, &mut links)?;
+        if links.is_empty() { return Ok(Vec::new()); }
+        if !force {
+            let changed = crate::finish::loose(worktree)?;
+            if !changed.is_empty() { return Ok(changed.into_iter().map(|(_, p)| p).collect()); }
+        }
+        let g = Git::new(worktree);
+        for link in links {
+            fs::remove_dir(&link).with_context(|| format!("Could not take down the link {}, so the folder was not removed", plain(&link).display()))?;
+            if force { continue; }
+            let rel = link.strip_prefix(worktree)?.to_string_lossy().replace('\\', "/");
+            let run = |args: &[&str]| -> Result<Output> { Ok(g.cmd().env("GIT_LITERAL_PATHSPECS", "1").args(args).args(["--", &rel]).output()?) };
+            if !run(&["ls-files", "-z"])?.stdout.is_empty() {
+                let put = run(&["checkout", "-q"])?;
+                ensure!(put.status.success(), "Git could not put back the files of {rel} in {}\n{}", plain(worktree).display(), said(&put));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (worktree, force);
+    Ok(Vec::new())
+}
+
+/// How to delete a task's branch. `-d` compares it with its copy on the remote when it has one, and so
+/// keeps a branch whose work is all in the project's branch: that is asked here instead.
+pub(crate) fn drop_flag(project: &Path, branch: &str) -> &'static str {
+    if Git::new(project).ok(&["merge-base", "--is-ancestor", &format!("refs/heads/{branch}"), "HEAD"]) { "-D" } else { "-d" }
+}
+
+/// Files in the project folder that git ignores and that merging `branch` would replace without a word.
+fn ignored_in_the_way(project: &Path, branch: &str) -> Vec<String> {
+    let g = Git::new(project);
+    let list = |filter: &str, of: &[&str]| -> Vec<String> {
+        let args = [&["diff", "--name-only", "--no-renames", "-z", filter][..], of].concat();
+        g.ask(&args).unwrap_or_default().split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect()
+    };
+    let absent: std::collections::HashSet<String> = list("--diff-filter=A", &["HEAD", branch]).into_iter().collect();
+    let mut found: Vec<String> = list("--diff-filter=d", &[&format!("HEAD...{branch}")]).into_iter().filter(|p| absent.contains(p)).filter_map(|path| {
+        // What is there now may be a file where the branch has a folder.
+        let ends = path.match_indices('/').map(|(at, _)| at).chain([path.len()]);
+        ends.map(|end| &path[..end]).find(|p| project.join(p).symlink_metadata().is_ok_and(|m| p.len() == path.len() || !m.is_dir())).map(str::to_owned)
+    }).filter(|p| g.ok(&["check-ignore", "-q", "--", p])).collect();
+    found.dedup();
+    found
+}
+
+/// Merge a task's branch in the project folder itself.
+pub(crate) fn merge_in_project(project: &Path, branch: &str) -> Result<Output> {
+    let (g, lost) = (Git::new(project), ignored_in_the_way(project, branch));
+    ensure!(lost.is_empty(), "{branch} adds files that are in the project folder already, where Git ignores them, so merging would replace them: {}. Move them away first. The project folder was not touched", lost.join(", "));
+    // A user's `merge.ff=only` is about pulls, and would refuse every task once the project has moved on.
+    let only = g.ask(&["config", "--get", "merge.ff"]).is_some_and(|v| v == "only");
+    g.out(&[&["merge", "--no-edit"][..], if only { &["--ff"] } else { &[] }, &[branch]].concat())
+}
+
 pub(crate) fn remove_worktree(project: &Path, id: u32, force: bool) -> Result<Output> {
-    let (g, rel) = (Git::new(project), format!(".entomatica/worktrees/{id}"));
+    let (g, rel, worktree) = (Git::new(project), format!(".entomatica/worktrees/{id}"), folder(project, id));
+    let changed = release_links(&worktree, force)?;
+    ensure!(changed.is_empty(), "These files in {} are not committed: {}", plain(&worktree).display(), changed.join(", "));
     let out = if force { g.out(&["worktree", "remove", "--force", "--", &rel])? } else { g.out(&["worktree", "remove", "--", &rel])? };
     if out.status.success() { let _ = g.out(&["worktree", "prune"]); }
     Ok(out)
@@ -81,7 +163,7 @@ pub(crate) fn remove_worktree_and_branch(project: &Path, id: u32, branch: Option
     let _ = remove_worktree(project, id, force);
     if force && wt.symlink_metadata().is_ok() { let _ = fs::remove_dir_all(&wt); }
     let _ = g.out(&["worktree", "prune"]);
-    if let Some(b) = branch.filter(|b| branched(project, b)) { let _ = g.out(&["branch", if force { "-D" } else { "-d" }, "--", b]); }
+    if let Some(b) = branch.filter(|b| branched(project, b)) { let _ = g.out(&["branch", if force { "-D" } else { drop_flag(project, b) }, "--", b]); }
 }
 
 pub fn checkout(project: &Path, claim: &Claim) -> Result<PathBuf> {
@@ -211,12 +293,20 @@ pub(crate) fn clear_leftover(project: &Path, id: u32, branch: &str) -> Result<bo
     local_dir(&worktree)?;
     if !let_go(project, &worktree)? || !branched(project, branch) { return Ok(false); }
     let (shown, kept) = (plain(&worktree), unsaved(project, &worktree, branch)?);
-    ensure!(kept.is_empty(),
-        "Task #{id}'s folder is no longer a Git worktree, and it holds files that {branch} does not have: {}{}. They were left where they are. Move what you want to keep out of {}, delete that folder, then try again",
-        kept.iter().take(5).cloned().collect::<Vec<_>>().join(", "), if kept.len() > 5 { ", ..." } else { "" }, shown.display());
+    let nothing_unsaved = |kept: Vec<String>| -> Result<()> {
+        ensure!(kept.is_empty(),
+            "Task #{id}'s folder is no longer a Git worktree, and it holds files that {branch} does not have: {}{}. They were left where they are. Move what you want to keep out of {}, delete that folder, then try again",
+            kept.iter().take(5).cloned().collect::<Vec<_>>().join(", "), if kept.len() > 5 { ", ..." } else { "" }, shown.display());
+        Ok(())
+    };
+    nothing_unsaved(kept)?;
     let mut last = None;
     for wait in [0u64, 350, 800] {
-        if wait > 0 { std::thread::sleep(Duration::from_millis(wait)); }
+        if wait > 0 {
+            std::thread::sleep(Duration::from_millis(wait));
+            // Something may have been saved there meanwhile.
+            nothing_unsaved(unsaved(project, &worktree, branch)?)?;
+        }
         match fs::remove_dir_all(&worktree) {
             Ok(()) => { last = None; break; }
             Err(e) if e.kind() == io::ErrorKind::NotFound => { last = None; break; }
@@ -262,7 +352,7 @@ pub fn merge_with_review(db: &mut Board, id: u32, verdict: Option<&str>, evidenc
     let g = Git::new(&db.project);
     let onto = g.read(&["symbolic-ref", "--short", "HEAD"]).context("The project folder is not on a branch")?;
     ensure!(!midway(&db.project), "A merge is already under way in the project folder. Finish or abort it first");
-    let merged = g.out(&["merge", "--no-edit", &branch])?;
+    let merged = merge_in_project(&db.project, &branch)?;
     if !merged.status.success() {
         if midway(&db.project) { let _ = g.out(&["merge", "--abort"]); }
         bail!("Git could not merge {branch} into {onto}. The project folder is as it was.\n{}", said(&merged));
@@ -298,7 +388,7 @@ pub fn discard_with_review(db: &mut Board, id: u32, force: bool, verdict: Option
         ensure!(removed.status.success(), "Git kept the folder of task #{id}. Look at {}, or repeat with --force to lose what is not committed there.\n{}", plain(&checked).display(), said(&removed));
     }
     if branched(&db.project, &branch) {
-        let deleted = Git::new(&db.project).out(&["branch", if force { "-D" } else { "-d" }, &branch])?;
+        let deleted = Git::new(&db.project).out(&["branch", if force { "-D" } else { drop_flag(&db.project, &branch) }, "--", &branch])?;
         if !deleted.status.success() {
             db.record(id, "discard", "folder removed, branch kept")?;
             bail!("The folder is removed. Git kept branch {branch}, which is not merged. Merge it, or repeat with --force to lose it.\n{}", said(&deleted));

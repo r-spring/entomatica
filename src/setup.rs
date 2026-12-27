@@ -623,6 +623,11 @@ pub fn execute_sweep_plan_forced(repo_dir: &Path, plan: &SweepPlan, confirmation
         }
         let reg = match &registered { Ok(s) => s, Err(e) => { report.errors.push(format!("Refused to remove {}: {e}", wt.path.display())); continue; } };
         if reg.contains(&key) {
+            match crate::session::release_links(&wt.path, false) {
+                Ok(changed) if changed.is_empty() => {}
+                Ok(changed) => { report.errors.push(format!("Kept {}, which holds changes that are not committed: {}", wt.path.display(), changed.join(", "))); continue; }
+                Err(e) => { report.errors.push(format!("Kept {}: {e:#}", wt.path.display())); continue; }
+            }
             match git_stdout(repo_dir, &["worktree", "remove", "--", &wt.path.to_string_lossy()]) {
                 Ok(_) if !wt.path.exists() => report.removed_worktrees.push(wt.path.clone()),
                 Ok(_) => report.errors.push(format!("git worktree remove finished but {} still exists", wt.path.display())),
