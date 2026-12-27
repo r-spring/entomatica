@@ -186,7 +186,7 @@ fn exercise_counter(child: impl session::Process) -> Result<()> {
                 Ok(Some(session::Batch::Snapshot(vec![task(1, "running")])))
             }
         },
-        || true,
+        || session::Access::Active,
     )?;
     assert!(updated);
     Ok(())

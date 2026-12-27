@@ -1,5 +1,7 @@
 //! Windows x64 candidate. Only control may offer signed bytes to this backend.
 //! The release hold stays in force until platform evidence is accepted.
+mod network;
+
 use super::session::Process;
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -39,6 +41,8 @@ pub(super) struct NativeChild {
     _image: File,
     _directories: Vec<File>,
     _staging: tempfile::TempDir,
+    // Drop after job shutdown, before deleting the unique profile.
+    _network: network::Block,
     _profile: Profile,
 }
 
@@ -128,6 +132,7 @@ fn spawn(image: &[u8], command: CommandLine) -> Result<NativeChild> {
     if matches!(command, CommandLine::Probe) {
         fixture::packaged_canary(&dir)?;
     }
+    let network = network::Block::install(&sid).context("isolating package network")?;
     let job = job()?;
     let (stdin, input) = io::pipe()?;
     let (output, stdout) = io::pipe()?;
@@ -141,7 +146,8 @@ fn spawn(image: &[u8], command: CommandLine) -> Result<NativeChild> {
         // SAFETY: all three child handles are owned through the call to start.
         checked(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
     }
-    let process = start(&dir, &sid, &job, handles, command).context("LPAC creation failed")?;
+    let process =
+        start(&dir, &sid, &network, &job, handles, command).context("LPAC creation failed")?;
     Ok(NativeChild {
         process,
         job: Some(job),
@@ -149,6 +155,7 @@ fn spawn(image: &[u8], command: CommandLine) -> Result<NativeChild> {
         _image: lock,
         _directories: directories,
         _staging: staging,
+        _network: network,
         _profile: profile,
     })
 }
@@ -337,6 +344,7 @@ impl Drop for Attributes {
 fn start(
     dir: &Path,
     sid: &Sid,
+    network: &network::Block,
     job: &OwnedHandle,
     handles: [HANDLE; 3],
     command: CommandLine,
@@ -430,7 +438,10 @@ fn start(
             null(),
             null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_UNICODE_ENVIRONMENT
+                | CREATE_NO_WINDOW
+                | CREATE_SUSPENDED,
             env.as_ptr().cast(),
             wide(dir).as_ptr(),
             &si.StartupInfo,
@@ -439,10 +450,22 @@ fn start(
     })
     .context("CreateProcessW")?;
     // SAFETY: CreateProcessW transferred both live handles.
-    unsafe {
-        drop(OwnedHandle::from_raw_handle(pi.hThread));
-        Ok(OwnedHandle::from_raw_handle(pi.hProcess))
-    }
+    let (process, thread) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(pi.hProcess),
+            OwnedHandle::from_raw_handle(pi.hThread),
+        )
+    };
+    // No user code runs until the primary token matches the disposable
+    // package and all four committed filters are still present. An error
+    // drops the outer job, terminating even a suspended process.
+    network.confirm(&process, sid)?;
+    // SAFETY: the primary thread handle is live and initially suspended.
+    ensure!(
+        unsafe { ResumeThread(thread.as_raw_handle()) } == 1,
+        "resuming isolated process"
+    );
+    Ok(process)
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@
 The host owns authorization. A client cannot request a new grant over the
 wire. The topic matrix, user controls and platform status are in
 `docs/addons.md`. See `packages.md` for signing. **These exchanges use
-synthetic data. No production platform is enabled for hosted execution.**
+synthetic data. Only Linux x86-64 has an opt-in start path, subject to
+kernel isolation checks.**
 
 ## Try the no-network counter
 

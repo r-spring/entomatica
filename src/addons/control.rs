@@ -1,5 +1,6 @@
 //! One foreground owner per board. A control file conveys stop/revoke, never
 //! authority to launch. No task data, package location or keys are persisted.
+use super::session::Access;
 use super::{grants, journal, package, projection::Projector, session, Board, LIFECYCLE, PROTOCOL};
 use crate::{
     home,
@@ -39,12 +40,16 @@ impl Audit {
     }
 }
 
-// Release decision, never a workspace option, environment variable or CLI flag.
-// Requires platform acceptance and transaction-ordered change delivery.
-pub(super) const AVAILABLE: bool = false;
+// A host candidate may attempt launch only on an accepted target. The native
+// launcher must still enforce every control on each start, with no fallback.
+pub(super) const AVAILABLE: bool = cfg!(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+));
 pub(super) fn isolation() -> &'static str {
     if AVAILABLE {
-        std::env::consts::OS
+        "linux-namespaces-landlock-seccomp"
     } else {
         "unavailable"
     }
@@ -242,7 +247,20 @@ pub(crate) fn manage(project: &Path, command: &str) -> Result<Value> {
 pub(crate) fn select(project: &Path, dir: &Path, key: &str, digest: Option<&str>) -> Result<Value> {
     let verified = package::verify(dir, project, key)?;
     let m = &verified.manifest;
-    let compatible = m.requires.iter().all(|t| t == LIFECYCLE)
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ))]
+    let supported_image = super::linux::static_image(&verified.image);
+    #[cfg(not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    )))]
+    let supported_image = true;
+    let compatible = supported_image
+        && m.requires.iter().all(|t| t == LIFECYCLE)
         && m.requires.iter().chain(&m.optional).any(|t| t == LIFECYCLE)
         && matches!(
             (
@@ -315,8 +333,10 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
         Ok(owner)
     })?;
     let authorized = || {
-        let Ok(s) = control.read() else { return false };
-        grants::allow_delivery(
+        let Ok(s) = control.read() else {
+            return Access::Revoked;
+        };
+        let granted = grants::allow_delivery(
             &grants::Grant {
                 user_activated: s.live(),
                 trusted: home::trusted_mark(&marker, &trusted_path),
@@ -329,18 +349,31 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
             },
             m,
             LIFECYCLE,
-        )
+        );
+        if !granted {
+            Access::Revoked
+        } else if s.state == "stopping" || stop.load(Ordering::Acquire) {
+            Access::Stopping
+        } else {
+            Access::Active
+        }
     };
     let mut audit = Audit::default();
     audit.record(json!({"action":"approved","topics":[LIFECYCLE]}));
     let mut projector = Projector::new();
     let mut cleaned = false;
     let result = (|| -> Result<()> {
-        ensure!(authorized() && home::trusted(board)?, "revoked");
+        ensure!(
+            authorized() == Access::Active && home::trusted(board)?,
+            "revoked"
+        );
         let mut log = journal::Journal::begin(board, epoch)?;
         let run = (|| -> Result<()> {
             let mut initial = Some(log.initial(&mut projector)?);
-            ensure!(authorized() && home::trusted(board)?, "revoked");
+            ensure!(
+                authorized() == Access::Active && home::trusted(board)?,
+                "revoked"
+            );
             let child = launch(&checked.image)?;
             audit.record(json!({"action":"launched"}));
             session::run(
@@ -361,6 +394,10 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
                         }
                         .into();
                         if status.gaps != s.gaps {
+                            eprintln!(
+                                "Add-on coverage incomplete. Lost deliveries: {}",
+                                status.gaps
+                            );
                             audit.record(json!({"action":"loss","gaps":status.gaps}));
                         }
                         s.lag = status.lag;
@@ -370,7 +407,10 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
                     if stopping {
                         return Ok(None);
                     }
-                    ensure!(authorized() && home::trusted(board)?, "revoked");
+                    ensure!(
+                        authorized() != Access::Revoked && home::trusted(board)?,
+                        "revoked"
+                    );
                     if let Some(snapshot) = initial.take() {
                         return Ok(Some(session::Batch::Snapshot(snapshot)));
                     }
@@ -390,7 +430,7 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
             s.journal_epoch = 0;
         }
         if s.generation == epoch {
-            let reason = if !authorized() {
+            let reason = if authorized() == Access::Revoked {
                 "revoked"
             } else if result.is_err() {
                 s.gaps = s.gaps.saturating_add(1);

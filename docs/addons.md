@@ -1,7 +1,7 @@
 # Entomatica add-ons
 
 Use a local counter to preview exactly how much task data you would share.
-**Hosted execution is disabled on every platform in this revision.**
+**Only Linux x86-64 can request a hosted lifecycle session in this source revision.**
 Package verification, preview and the synthetic counter work independently
 of activation. No add-on starts automatically.
 
@@ -84,7 +84,7 @@ satisfy the declaration. The second tells you whether execution is enabled.
 **Start** stays disabled when unavailable. Never grant access from a task,
 webview message, saved preference or unattended command.
 
-### What a live session would write
+### What a live session writes
 
 On an enabled platform, starting a live session requires a trusted board
 and explicit approval for a temporary change log. Type `START WITH LOG`
@@ -184,12 +184,21 @@ fresh approval and a new handshake.
 
 | Target | Hosted support | Evidence needed before activation |
 |---|---|---|
-| Linux x86-64 | Disabled | Demonstrate filesystem, network, process, syscall and resource controls together, including inherited descriptors and parent death. |
-| Native Windows x64 | Disabled | Prove AppContainer restrictions, explicit handle inheritance and one-process Job Object cleanup, including access available to packaged applications. |
+| Linux x86-64 | Opt-in, static executables only | Every start requires user, mount, process and network namespaces, Landlock ABI 3 or later, an empty read-only root, sealed image, syscall filter and resource limits. |
+| Native Windows x64 | Disabled | Disposable tests exercise AppContainer restrictions, package-scoped Windows Filtering Platform rules, explicit handles and one-process Job Object cleanup. Service loss and credential isolation require separate acceptance. |
 | Windows with a Linux payload | No hosted WSL bridge | A separately reviewed broker must enforce equivalent isolation on both sides. |
 | Other targets | No executable package support | A separate native backend and acceptance results are required. |
 
-Before enabling any target, demonstrate commit-ordered delivery during
+On Linux, `available` indicates that this engine includes the backend.
+The kernel still has to allow isolation at launch. If setup fails, keep
+using preview. Never relax kernel policy to start an add-on. The process
+has no dynamic loader, filesystem scratch or network. Use private memory
+within 128 MiB and 30 CPU seconds. Only read, write, exit, exit_group,
+brk, mmap, munmap and clock_gettime are available after startup.
+The synthetic protocol exercise in tests/addons/linux/counter.c is a
+single-case fixture, unsuitable as a general board counter.
+
+For release, demonstrate commit-ordered delivery during
 snapshot paging, journal overflow reporting, lease expiry and cleanup
 after interruption. For each target, use disposable probes for workspace files, profile,
 credentials, network, unrelated IPC, private scratch, child processes,

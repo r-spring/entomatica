@@ -13,7 +13,7 @@ use std::ptr;
 
 // Never let the kernel select a script interpreter, a dynamic linker, or
 // another architecture's loader. The kernel still validates the actual ELF.
-fn static_image(image: &[u8]) -> bool {
+pub(super) fn static_image(image: &[u8]) -> bool {
     let Some(header) = image.get(..64) else {
         return false;
     };

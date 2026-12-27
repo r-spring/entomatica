@@ -95,6 +95,13 @@ pub(super) enum Batch {
     Ordered(Vec<super::projection::Change>),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Access {
+    Active,
+    Stopping,
+    Revoked,
+}
+
 /// `poll` supplies a scoped snapshot or ordered changes, None to stop, or an error
 /// to revoke. `authorized` must check the current trust and generation, even
 /// between polls. Both callbacks must be bounded and independent of child I/O.
@@ -102,7 +109,7 @@ pub(super) fn run(
     child: impl Process,
     addon_id: &str,
     mut poll: impl FnMut(Status) -> Result<Option<Batch>>,
-    authorized: impl Fn() -> bool + Sync,
+    authorized: impl Fn() -> Access + Sync,
 ) -> Result<()> {
     let mut running = Running(child);
     let (stdout, mut stdin) = running.0.pipes()?;
@@ -143,11 +150,14 @@ pub(super) fn run(
                 while let Ok(frame) = pending.recv() {
                     let mut bytes = frame.bytes.as_slice();
                     while !bytes.is_empty() {
-                        if !authorized() {
+                        let access = authorized();
+                        if access == Access::Revoked {
                             let _ = tx.send(Notice::Revoked);
                             return;
                         }
-                        if !frame.shutdown && stopping.load(Ordering::Acquire) {
+                        if !frame.shutdown
+                            && (access == Access::Stopping || stopping.load(Ordering::Acquire))
+                        {
                             if bytes.len() == frame.bytes.len() {
                                 break;
                             }
@@ -188,7 +198,7 @@ fn supervise(
     child: &mut impl Process,
     host: &mut Host,
     poll: &mut impl FnMut(Status) -> Result<Option<Batch>>,
-    authorized: &impl Fn() -> bool,
+    authorized: &impl Fn() -> Access,
     stopping: &AtomicBool,
     output: SyncSender<Output>,
     notices: mpsc::Receiver<Notice>,
@@ -197,7 +207,8 @@ fn supervise(
     let mut exit_by = None;
     let mut write_by = None;
     loop {
-        ensure!(authorized(), "revoked");
+        let access = authorized();
+        ensure!(access != Access::Revoked, "revoked");
         let now = Instant::now();
         if let Some(deadline) = exit_by {
             ensure!(now < deadline, "unavailable");
@@ -209,11 +220,13 @@ fn supervise(
                 thread::sleep(CHECK);
                 continue;
             }
-        } else if now >= sample_at {
+        } else if access == Access::Stopping || now >= sample_at {
             sample_at = now + SAMPLE;
             match poll(Status::from(&*host))? {
                 Some(records) => {
-                    ensure!(authorized(), "revoked");
+                    if authorized() != Access::Active {
+                        continue;
+                    }
                     match records {
                         Batch::Snapshot(rows) => host.update(rows)?,
                         Batch::Ordered(changes) => host.apply(changes)?,
@@ -232,7 +245,7 @@ fn supervise(
         }
         let now = Instant::now();
         if let Err(error) = host.tick(now) {
-            if host.stale() && exit_by.is_none() && authorized() {
+            if host.stale() && exit_by.is_none() && authorized() == Access::Active {
                 let _ = poll(Status::from(&*host));
             }
             return Err(error);
@@ -240,7 +253,11 @@ fn supervise(
         if let Some(deadline) = write_by {
             ensure!(now < deadline, "unavailable");
         } else {
-            ensure!(authorized(), "revoked");
+            let access = authorized();
+            ensure!(access != Access::Revoked, "revoked");
+            if access == Access::Stopping && exit_by.is_none() {
+                continue;
+            }
             if let Some(bytes) = host.poll() {
                 output
                     .try_send(Output {
@@ -253,7 +270,7 @@ fn supervise(
         }
         match notices.recv_timeout(CHECK) {
             Ok(Notice::Incoming(bytes)) => {
-                ensure!(authorized(), "revoked");
+                ensure!(authorized() != Access::Revoked, "revoked");
                 host.receive(&bytes, Instant::now())?;
             }
             Ok(Notice::Written) => write_by = None,

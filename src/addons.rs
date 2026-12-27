@@ -45,11 +45,15 @@ pub(crate) struct Manifest {
 }
 
 pub(crate) fn describe() -> Value {
+    let mut operations = vec!["describe", "inspect", "preview", "verify", "grants", "status", "stop", "revoke", "purge"];
+    if control::AVAILABLE {
+        operations.push("start");
+    }
     json!({
-        "protocol": PROTOCOL, "stage": "local-preview", "executes_code": control::AVAILABLE,
+        "protocol": PROTOCOL, "stage": if control::AVAILABLE {"lifecycle-host"} else {"local-preview"}, "executes_code": control::AVAILABLE,
         "manifest_max_bytes": MAX_BYTES, "known_topics": TOPICS,
         "preview_topics": [LIFECYCLE], "persistent_grants": false,
-        "operations": ["describe", "inspect", "preview", "verify", "grants", "status", "stop", "revoke", "purge"],
+        "operations": operations,
         "start_available": control::AVAILABLE, "isolation": control::isolation()
     })
 }
