@@ -178,6 +178,19 @@ fn codex_hook(args: &[String], event: Value) -> String {
     run_hook(program, &rest, event)
 }
 
+// Puts a record in place whole. Two stand-ins may start at once, as when a sign-in is asked who it
+// is and what it has used, and a check may read a record the moment it is there.
+fn leave(record: &Path, file: &str, text: &str) {
+    let whole = record.join(format!("{file}.{}.new", std::process::id()));
+    fs::write(&whole, text).unwrap();
+    let mut tries = 0;
+    while let Err(error) = fs::rename(&whole, record.join(file)) {
+        tries += 1;
+        assert!(tries < 100, "{file} could not be put in place: {error}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn stand_in(name: &str) -> i32 {
     // A program the stand-in started, which only waits: what a stop has to end as well.
     if let Some(seconds) = env::var("STAND_IN_SLEEP").ok().and_then(|s| s.parse().ok()) {
@@ -208,16 +221,7 @@ fn stand_in(name: &str) -> i32 {
         "pid": std::process::id(),
         "program": env::current_exe().unwrap(),
     });
-    // Two may start at once, as when a sign-in is asked who it is and what it has used. Each record
-    // is put in place whole: written over each other, the longer one would leave its end behind.
-    let whole = record.join(format!("{name}.{}.new", std::process::id()));
-    fs::write(&whole, about.to_string()).unwrap();
-    let mut tries = 0;
-    while let Err(error) = fs::rename(&whole, record.join(format!("{name}.json"))) {
-        tries += 1;
-        assert!(tries < 100, "{name} could not leave its record: {error}");
-        thread::sleep(Duration::from_millis(20));
-    }
+    leave(&record, &format!("{name}.json"), &about.to_string());
     let value = |flag: &str| {
         args.iter()
             .position(|a| a == flag)
@@ -330,7 +334,7 @@ fn stand_in(name: &str) -> i32 {
             }
         } else if first && name == "claude" {
             first = false;
-            fs::write(record.join("claude.typed"), &line).unwrap();
+            leave(&record, "claude.typed", &line);
             note(json!({ "type": "user", "sessionId": session, "message": { "role": "user", "content": line } }));
             note(json!({ "type": "ai-title", "sessionId": session, "aiTitle": "Stand-in AI title" }));
             claude_hook(
