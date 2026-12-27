@@ -1,6 +1,6 @@
-# Entomatica v0.34.2 — Native Add-on System v2
+# Entomatica v0.34 — Native Add-on System v2
 
-Entomatica v0.34.2 replaces the experimental v1 add-on pipeline with **Native Add-on System v2**: a capability-gated, local-IPC companion architecture built directly into the Rust engine and VS Code board.
+Entomatica v0.34 replaces the experimental v1 add-on pipeline with **Native Add-on System v2**: a capability-gated, local-IPC companion architecture built directly into the Rust engine and VS Code board.
 
 ---
 
