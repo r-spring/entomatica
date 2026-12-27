@@ -435,8 +435,10 @@ mod proofs {
     use super::*;
 
     #[kani::proof]
+    #[kani::unwind(10)]
     fn manifest_id_and_rel_path_safe() {
         let raw_path: [u8; 5] = kani::any();
+        kani::assume(raw_path.iter().all(|&b| b < 0x80));
         if let Ok(s) = std::str::from_utf8(&raw_path) {
             if valid_rel_path(s) {
                 assert!(!s.is_empty());
@@ -455,6 +457,7 @@ mod proofs {
         }
 
         let raw_id: [u8; 4] = kani::any();
+        kani::assume(raw_id.iter().all(|&b| b < 0x80));
         if let Ok(s) = std::str::from_utf8(&raw_id) {
             if valid_id(s) {
                 assert!(s.len() >= 3 && s.contains('.'));

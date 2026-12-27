@@ -157,15 +157,17 @@ mod tests {
         let prev_home = std::env::var_os("ENTOMATICA_HOME");
         let tmp_home = tempfile::tempdir()?;
         let tmp_proj = tempfile::tempdir()?;
-        std::env::set_var("ENTOMATICA_HOME", tmp_home.path());
+        let home_dir = tmp_home.path().canonicalize()?;
+        let proj_dir = tmp_proj.path().canonicalize()?;
+        std::env::set_var("ENTOMATICA_HOME", &home_dir);
 
         let result = (|| -> Result<()> {
             // No bus.json present -> stop_via_control returns Ok(false).
             assert!(!bus::stop_via_control()?);
 
             // Create and trust a disposable board with one task.
-            Board::init(tmp_proj.path(), 2)?;
-            let board = Board::open(tmp_proj.path())?;
+            Board::init(&proj_dir, 2)?;
+            let board = Board::open(&proj_dir)?;
             home::trust(&board)?;
             let board_id = board.pref("board")?.expect("board id");
             board.conn().execute(
