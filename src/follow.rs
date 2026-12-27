@@ -1,5 +1,6 @@
 //! Streaming JSON-lines board feed: board, events, prefs, look, accounts, limits, usage, horizon,
-//! held session screens, open task details, and sub-agent records. Strictly read-only.
+//! held session screens, open task details, and sub-agent records. Read-only on untrusted boards;
+//! settles expired holds on trusted boards.
 use crate::agents::{self, Ask};
 use crate::board::{Board, Endpoint, Snapshot};
 use crate::transcripts::TranscriptCursor;
@@ -287,12 +288,15 @@ impl HistoryCache {
 }
 
 fn send_board(
-    db: &Board, feed: &mut Feed, tracked: &mut Tracked<(Snapshot, bool)>,
+    db: &mut Board, feed: &mut Feed, tracked: &mut Tracked<(Snapshot, bool)>,
     history_cache: &mut HistoryCache, usage_stamp: Option<(SystemTime, u64)>, force: bool,
 ) -> io::Result<bool> {
-    let mut snap = match db.snapshot_readonly() { Ok(s) => s, Err(e) => { feed.error(format!("Cannot read the board: {e:#}"))?; return Ok(false); } };
-    if let Err(e) = history_cache.fill(db, &mut snap.tasks, usage_stamp, force) { feed.error(format!("Cannot read the board's runs: {e:#}"))?; return Ok(false); }
     let trusted = home::trusted(db).unwrap_or(false);
+    let mut snap = match if trusted { db.snapshot() } else { db.snapshot_readonly() } {
+        Ok(s) => s,
+        Err(e) => { feed.error(format!("Cannot read the board: {e:#}"))?; return Ok(false); }
+    };
+    if let Err(e) = history_cache.fill(db, &mut snap.tasks, usage_stamp, force) { feed.error(format!("Cannot read the board's runs: {e:#}"))?; return Ok(false); }
     tracked.emit_if((snap, trusted), force, |(s, t)| {
         #[derive(Serialize)]
         struct BoardLine<'a> { #[serde(rename = "type")] kind: &'static str, trusted: bool, board: &'a Snapshot }
@@ -467,7 +471,7 @@ fn is_active_board(snap: &Snapshot) -> bool {
         })
 }
 
-fn run(db: &Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Feed) -> io::Result<()> {
+fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Feed) -> io::Result<()> {
     feed.send("hello", &json!({ "protocol": 1, "command": env!("CARGO_PKG_VERSION"), "project": session::plain(&db.project).to_string_lossy() }))?;
     let (mut seen, mut looked, mut sent_board) = (db.data_version().ok(), Instant::now(), Tracked::<(Snapshot, bool)>::new("board"));
     let usage_dir = usage::folder().ok();
