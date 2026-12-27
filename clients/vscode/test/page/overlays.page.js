@@ -90,3 +90,60 @@ pageTest('selecting text copies nothing, and what is selected stays so until Ctr
   // Right-click on it leaves the editor's own menu, with Copy, to come.
   assert.equal(await page.evaluate(() => { const n = getSelection().anchorNode?.parentElement || document.querySelector('.card[data-task="7"] .reply'); if (getSelection().isCollapsed) getSelection().selectAllChildren(n); return n.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); }), true);
 });
+
+pageTest('the Peek card auto-fits the tab, moves by its bar, resizes by its edges, re-clamps on shrink, and resets', 'command=0.28.0&view=editor&layout=lanes', async (page) => {
+  await page.locator('#board [data-id="7"] button.tt').click();
+  await page.waitForSelector('.drawer:not([hidden]) .card[data-task="7"]');
+  const fit = async (label) => {
+    const [b, d] = [await box(page, '#board'), await box(page, '.drawer')];
+    assert.ok(d.left >= b.left - 1 && d.top >= b.top - 1 && d.right <= b.right + 1 && d.bottom <= b.bottom + 1, `${label}: ${JSON.stringify({ b, d })}`);
+    assert.ok(d.width <= b.width + 1 && d.height <= b.height + 1, `${label} overflow: ${JSON.stringify({ b, d })}`);
+    return { b, d };
+  };
+  const start = await fit('open');
+  assert.equal(await page.locator('.drawer .dr-reset').isHidden(), true);
+
+  // Drag the top bar left (full height clamps vertical drag to host bounds).
+  const barBox = await box(page, '.drawer .dr-bar');
+  await page.mouse.move(barBox.left + barBox.width / 2, barBox.top + barBox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(barBox.left + barBox.width / 2 - 180, barBox.top + barBox.height / 2, { steps: 5 });
+  await page.mouse.up();
+  assert.equal(await page.locator('.drawer').isVisible(), true);
+  const moved = await fit('moved');
+  assert.ok(moved.d.left < start.d.left - 100, JSON.stringify({ start: start.d, moved: moved.d }));
+  assert.equal(await page.locator('.drawer .dr-reset').isVisible(), true);
+
+  // Resize from the bottom-right corner (wider + shorter) and confirm it clamps inside the host tab.
+  const se = await box(page, '.drawer .dr-edge[data-edge="se"]');
+  await page.mouse.move(se.left + se.width / 2, se.top + se.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(se.left + 120, se.top - 200, { steps: 5 });
+  await page.mouse.up();
+  const resized = await fit('resized');
+  assert.ok(resized.d.width > moved.d.width + 60 && resized.d.height < moved.d.height - 140, JSON.stringify({ moved: moved.d, resized: resized.d }));
+
+  // Now shorter than the host tab, dragging the top bar down moves it vertically.
+  const bar2 = await box(page, '.drawer .dr-bar');
+  await page.mouse.move(bar2.left + bar2.width / 2, bar2.top + bar2.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(bar2.left + bar2.width / 2, bar2.top + bar2.height / 2 + 90, { steps: 5 });
+  await page.mouse.up();
+  const dropped = await fit('dropped');
+  assert.ok(dropped.d.top > resized.d.top + 60, JSON.stringify({ resized: resized.d, dropped: dropped.d }));
+
+  // Shrinking the host tab must re-clamp the card inside the smaller viewport.
+  await page.setViewportSize({ width: 360, height: 340 });
+  await page.waitForFunction(() => {
+    const b = document.querySelector('#board').getBoundingClientRect();
+    const d = document.querySelector('.drawer').getBoundingClientRect();
+    return d.width <= b.width + 1 && d.height <= b.height + 1 && d.right <= b.right + 1 && d.bottom <= b.bottom + 1;
+  });
+  await fit('shrunk');
+
+  // Reset restores auto-fit to the tab.
+  await page.locator('.drawer .dr-reset').click();
+  assert.equal(await page.locator('.drawer .dr-reset').isHidden(), true);
+  const reset = await fit('reset');
+  assert.ok(Math.abs(reset.d.width - reset.b.width) <= 1 && Math.abs(reset.d.height - reset.b.height) <= 1, JSON.stringify(reset));
+});

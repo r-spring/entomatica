@@ -61,13 +61,23 @@ This page is the short version. **[entomati.ca/wiki](https://entomati.ca/wiki/)*
 
 **Fourteen layouts.** Starter, Operator, Control Desk, Lanes, Inbox, Focus, Table, Orbit, Tracks, Rundown, Rails, Timesheet, Edition and Deck.
 
-![The same tasks in nine of the layouts](https://raw.githubusercontent.com/r-spring/entomatica/main/docs/media/layouts.gif)
+![The same tasks in all fourteen layouts](https://raw.githubusercontent.com/r-spring/entomatica/main/docs/media/layouts.gif)
 
 **Eleven themes, and your own.** Pick a theme in the board header. Try Paper for warm light, Spruce for soft edges or Graphite for compact rows. Choose **Theme editor…** to make your own on a sample board: drag parts where you want them, pull their edges to resize them, restyle or hide them, then save it or export it as a file. **Edit theme…** has colors, fonts and sizes in a list.
 
-![The board in six of its themes](https://raw.githubusercontent.com/r-spring/entomatica/main/docs/media/themes.gif)
+![The board in nine of its themes](https://raw.githubusercontent.com/r-spring/entomatica/main/docs/media/themes.gif)
 
 **Don't like my interface? Build your own.** The whole engine is a command you can script. `entomatica follow` streams the live board as JSON, and it is the same feed this extension is drawn from. See [Clients](https://github.com/r-spring/entomatica/blob/main/docs/reference.md#clients).
+
+## Native Add-on System v2
+
+Want analytics, model-selection advice, workflow helpers, or 3D spatial monitor companions plugged straight into your board—without fragile provider hooks, polling hacks, or hidden LLM calls? Entomatica ships **Native Add-on System v2**:
+
+- **4 tiers, 16 opt-in capabilities.** Every permission is explicit and grouped by risk: **Tier 1** sanitized telemetry (`telemetry.*`, salted opaque IDs with zero prompts, paths, or titles) → **Tier 2** local workspace, process, activity, multi-board, and pull-only inspection streams (`board.*`, `inspect.ondemand`) → **Tier 3** confirmation-gated host actions (`action.*`) → **Tier 4** declarative UI slots and CSP-sandboxed panels (`ui.slots`, `ui.panel`).
+- **Local Bus v2 protocol.** Managed bundles and standalone companions talk to the Rust engine over a per-user Windows named pipe (current-user-SID DACL) or Linux Unix socket (`0600`) with constant-time 256-bit token auth, atomic `grant_epoch` revocation, single-use snapshot cursors, and zero silent network or prompt leakage.
+- **Verified Rust core, full CLI & native VS Code UI.** Built with a pure zero-I/O Rust core backed by Kani bounded proofs, 14 `entomatica addons ...` CLI commands, and a native **Settings → Add-ons** manager hosting declarative slots and live `--ea-*` theme-synced panels.
+
+Read the [Add-on System v2 architecture](https://github.com/r-spring/entomatica/blob/main/docs/addons/v2/README.md) or the [Add-on System v2 release writeup](https://github.com/r-spring/entomatica/blob/main/docs/addons/v2/release-writeup.md).
 
 ## You stay in control
 

@@ -141,6 +141,7 @@
     if (s.open !== model.open?.id) { s.open = model.open?.id; ui.scroll(s.drawer.body); }
     if (d.detail) d.detail(s.drawer.body, model.open, ui); else ui.mountCard(s.drawer.body, model.open);
     showLayer(s.drawer.el, !!model.open && !boardUi.compose); showLayer(s.composer.box, boardUi.compose); showLayer(s.composer.shade, boardUi.compose);
+    if (model.open && !boardUi.compose) placeDrawer(s.drawer.el);
     d.afterRender?.(ui);
   }
 

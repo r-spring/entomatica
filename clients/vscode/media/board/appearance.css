@@ -49,7 +49,7 @@ body {
     .srow.s-needs.on, &[data-look="table"] .tb tr.r.s-needs.on > td { background: var(--selbg); }
   }
   &[data-tile-lines] .vs .tile .tt { -webkit-line-clamp: var(--tile-lines); }
-  &[data-drawer] .vs[data-mode="wide"] .drawer { max-width: min(var(--drawer-w), 100%); &:has(.card-terminal) { width: min(var(--drawer-w), 100%); } }
+  &[data-drawer] .vs[data-mode="wide"] .drawer:not(.dr-sized) { max-width: min(var(--drawer-w), 100%); &:has(.card-terminal) { width: min(var(--drawer-w), 100%); } }
   &[data-composer] .vs { .cmp-pop { width: min(var(--composer-w), calc(100% - 2 * var(--cmp-gap, 12px))); } .modal { width: min(var(--composer-w), calc(100% - 2 * var(--modal-gap, 12px))); } .dock-panel { max-width: var(--composer-w); } }
   &[data-inbox-list] .vs[data-look="inbox"] .ib { grid-template-columns: 208px min(var(--inbox-list-w), 50%) minmax(0, 1fr); }
   &[data-focus-side] .vs[data-look="focus"] .f-grid { grid-template-columns: minmax(0, 1fr) min(var(--focus-side-w), 50%); }

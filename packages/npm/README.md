@@ -19,6 +19,8 @@ entomatica watch
 
 `init` makes a board in this folder. `watch` opens it in the terminal: add a task, start it, and see it work.
 
+Includes **Native Add-on System v2**: manage local companions and the capability-gated Add-on Bus with `entomatica addons ...` ([architecture](https://github.com/r-spring/entomatica/blob/main/docs/addons/v2/README.md)).
+
 **Using VS Code or VSCodium?** Install the extension instead, from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=r-spring.entomatica) or [Open VSX](https://open-vsx.org/extension/r-spring/entomatica). It brings this command with it.
 
 - [Wiki](https://entomati.ca/wiki/): tutorials, every feature, and how it all works

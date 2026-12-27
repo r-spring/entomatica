@@ -19,7 +19,7 @@
   .role-list .warn { color: var(--needs); }
   .role-list .chip { overflow-wrap: anywhere; }
   .role-list article:focus-within { outline: 1px solid var(--focus); outline-offset: -1px; }
-  .drawer { width: min(490px, 100%); }
+  .drawer:not(.dr-sized) { width: min(490px, 100%); }
 }
 .vs[data-look=starter] {
   .role-main { gap: 16px; padding: clamp(10px, 3vw, 32px); }
