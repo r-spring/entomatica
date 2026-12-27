@@ -11,7 +11,7 @@
 use crate::board::{Board, Claim, Step, Task};
 use crate::hooks::{self, Told};
 use crate::panel::{
-    adopt_task, emit, emit_ready, finalize_end, forward, opened_timeout, relay_prompt,
+    adopt_task, emit, emit_ready, existing_cwd, finalize_end, forward, opened_timeout, relay_prompt,
     request_id_key, spawn_panel_readers, stdout_out, validate_ticket, Heard, Out, PanelDriver,
     PanelEnd, RelayOwner, ANSWERED, EVERY,
 };
@@ -531,6 +531,26 @@ pub fn run(db: &mut Board, id: u32, window: Option<u32>) -> Result<u8> {
     })?;
     let out = stdout_out();
     emit_ready(&out, &claim, &opening.task, &opening.folder, &forward(&db.project), opening.prompt.as_deref().unwrap_or(""), &opening.model, &mode(&opening.task.permission), Some(window));
+    let (send, heard) = spawn_panel_readers(link, io::stdin(), out.clone());
+    emit(&out, &own(db, claim, &opening, send, out.clone(), heard, server_pid)?);
+    Ok(0)
+}
+
+pub fn run_attach(db: &mut Board, id: u32, window: Option<u32>) -> Result<u8> {
+    crate::home::require(db)?;
+    let window = window.with_context(|| format!("Name the editor window with  entomatica panel {id} --attach --window PID,  where PID is the process id of its extension host"))?;
+    let (link, server_pid) = relay::connect_pid(window).map_err(|why| anyhow::anyhow!(
+        "{NO_RELAY} ({why:#}). Connect Codex's panel to Entomatica and restart extensions so Codex runs through entomatica-codex"
+    ))?;
+    let (claim, _same_attempt) = db.attach_panel(id, "codex")?;
+    let _ = db.listens(&claim, "codex");
+    let mut task = db.task(id)?;
+    task.attempt = claim.attempt;
+    let folder = forward(&existing_cwd(db, &task));
+    let model = task.model.clone();
+    let opening = Opening { prompt: None, task, folder, model };
+    let out = stdout_out();
+    emit_ready(&out, &claim, &opening.task, &opening.folder, &forward(&db.project), "", &opening.model, &mode(&opening.task.permission), Some(window));
     let (send, heard) = spawn_panel_readers(link, io::stdin(), out.clone());
     emit(&out, &own(db, claim, &opening, send, out.clone(), heard, server_pid)?);
     Ok(0)

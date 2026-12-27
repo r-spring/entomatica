@@ -14,17 +14,17 @@ const agy = require('../antigravity.js');
 const grokPanel = require('../grok-panel.js');
 const { keepRelayAsync, keepWrapperAsync, keepGrokRelayAsync, relayIn, wrapperIn } = require('../codex-relay.js');
 const {
-  defaultRelayMaxAgeMs, endChild, inside, isFileAsync, isObj, isUncPath, pipeJsonLines,
+  defaultRelayMaxAgeMs, endChild, inside, isFileAsync, isObj, isUncPath, parseJson, pipeJsonLines,
   reason, relayAnnounced, relayBefore, relayBeside, relayConnectPlan, relayDisconnectPlan,
   relaySetting, samePath, setTimer, stripErr, tmpFile, writeJsonAtomicAsync,
 } = require('../host-util.js');
 const {
   BYPASS_KEY, CLAUDE_EXT, CODEX_BEFORE, CODEX_COOLDOWN_MS, CODEX_EDITOR, CODEX_EXT,
-  CODEX_KEY, CODEX_SEC, IN_SESSION, LIM, MS, OPEN_PANEL, PANEL_SPECS, RE, VER, WINDOWS,
+  CODEX_KEY, CODEX_SEC, IN_SESSION, LIM, MS, OPEN_PANEL, PANEL_SPECS, RE, RELOAD_STATE_KEY, VER, WINDOWS,
   WRAPPER_KEY, WRAPPER_SEC,
   bundledCodex, cleanAgyOrchestrator, dropCodexLeftover, exec, firstLine, homeDir,
   isClaudeTab, isEntomaticalRelay, isExec, isOurRelay, isOurWrapper, labelFits,
-  positive, providerName, short, which,
+  positive, providerName, selectActiveAgyConversations, short, which,
 } = require('./helpers.js');
 
 function createProvidersMethods(rt) {
@@ -250,11 +250,50 @@ function createProvidersMethods(rt) {
       return true;
     },
 
-    spawnOwner(id, root, cli, kind = 'antigravity') {
+    saveReloadState(syncNow = false) {
+      if (this.gone && !syncNow) return undefined;
+      const root = this.root();
+      if (!root || !this.context?.workspaceState?.update) return undefined;
+      const byId = new Map();
+      const put = (entry) => { if (entry && positive(entry.id) && !byId.has(entry.id)) byId.set(entry.id, entry); };
+      for (const o of (this.owners || new Map()).values()) {
+        if (!o || o.gone || !positive(o.id)) continue;
+        const t = this.task(o.id);
+        const session = o.conversation || o.thread || o.session || t?.session || '';
+        if (!session) continue;
+        put({
+          id: o.id, provider: o.kind, place: 'panel', session,
+          wasBusy: Boolean(o.running), title: o.title || t?.title || '', folder: o.folder || '',
+        });
+      }
+      for (const t of Array.isArray(this.board?.tasks) ? this.board.tasks : []) {
+        if (!t || !positive(t.id) || !t.session) continue;
+        if (t.provider === 'claude' && t.place === 'panel' && ['starting', 'running'].includes(t.state)) {
+          put({ id: t.id, provider: 'claude', place: 'panel', session: t.session, wasBusy: t.attention !== 'idle', title: t.title || '' });
+        }
+      }
+      for (const id of (this.terminals || new Map()).keys()) {
+        const t = this.task(id);
+        if (!t || !['starting', 'running'].includes(t.state)) continue;
+        put({
+          id: t.id, provider: t.provider || '', place: t.place || 'terminal', session: t.session || '',
+          held: Boolean(t.held), hadTerminal: true, title: t.title || '',
+        });
+      }
+      const tasks = [...byId.values()];
+      if (!tasks.length) {
+        const prev = this.context.workspaceState.get(RELOAD_STATE_KEY);
+        if (prev && samePath(prev.root, root)) return this.context.workspaceState.update(RELOAD_STATE_KEY, undefined);
+        return undefined;
+      }
+      return this.context.workspaceState.update(RELOAD_STATE_KEY, { root, at: Date.now(), tasks });
+    },
+
+    spawnOwner(id, root, cli, kind = 'antigravity', attach = false) {
       let child;
       try {
-        child = kind === 'grok' ? grokPanel.spawnGrokOwner(cp, cli, root, id, process.pid)
-          : cp.spawn(cli, ['--project', root, 'panel', String(id), ...(kind === 'codex' ? ['--window', String(process.pid)] : [])], { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+        child = kind === 'grok' ? grokPanel.spawnGrokOwner(cp, cli, root, id, process.pid, attach)
+          : cp.spawn(cli, ['--project', root, 'panel', String(id), ...(attach ? ['--attach'] : []), ...(kind === 'codex' ? ['--window', String(process.pid)] : [])], { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
       } catch (e) { return { error: reason(e) }; }
       const owner = { id, kind, child, said: '', waiters: [], conversation: '', thread: '', session: '', told: '', running: false, settle: 0, missing: 0, closing: false, gone: false, quiet: false, title: '', folder: '', model: '', effort: '', orchestrator: undefined, sending: 0 };
       owner.first = this.ownerAnswer(owner, (m) => isObj(m.ready), MS.ready);
@@ -317,7 +356,7 @@ function createProvidersMethods(rt) {
           if (!owner.quiet) this.warn(`the board stopped following #${owner.id} ${short(owner.title || '')} in Antigravity\u2019s panel${said ? ': ' + said : '.'} Its conversation may still run there.`);
         }
       }
-      if (!this.gone) { this.setState(); this.changed(); }
+      if (!this.gone) { this.saveReloadState(); this.setState(); this.changed(); }
     },
 
     async runPanelStart(kind, task, opts, body) {
@@ -390,7 +429,7 @@ function createProvidersMethods(rt) {
           return end('failed', `The board could not record its conversation (${ans && typeof ans.error === 'string' ? ans.error : 'it gave no answer'}), so nothing was sent to it.`);
         }
         // Until its first prompt is in, a rest or an ending the list still shows is not this turn's.
-        owner.conversation = conv; owner.sending += 1; this.setState();
+        owner.conversation = conv; owner.sending += 1; this.saveReloadState(); this.setState();
         const unsent = async (why) => { owner.closing = true; await dropNew(true); return end('failed', why); };
         try { await this.openAgyTab(conv, { folder: owner.folder, automatic }); } catch (e) { return createdNew ? unsent(`Its tab did not open: ${reason(e)}`) : end('failed', `Its tab did not open: ${reason(e)}`); }
         const prompt = typeof r.prompt === 'string' ? r.prompt : '';
@@ -447,20 +486,135 @@ function createProvidersMethods(rt) {
       }
     },
 
+    async attachAntigravityOwner(task, conv, { openTab = false, initialState = '' } = {}) {
+      const id = task?.id, root = this.root(), cli = cliPath();
+      if (this.gone || !this.trusted || !this.on() || !positive(id) || !conv || !root || !cli) return false;
+      if (!this.has('panelAttach') || this.panelAttachUnsupported) return false;
+      const key = `antigravity:${id}`;
+      if (this.panelStarting.has(key) || (this.owners.get(id) && !this.owners.get(id).gone)) return false;
+      this.panelStarting.add(key);
+      try {
+        const owner = this.spawnOwner(id, root, cli, 'antigravity', true);
+        if (owner.error) return false;
+        owner.automatic = true; owner.quiet = true;
+        this.owners.set(id, owner);
+        const first = await owner.first;
+        if (!first || !isObj(first.ready)) {
+          if (/unknown|unrecognized|usage:/i.test(owner.said || '')) this.panelAttachUnsupported = true;
+          this.closeOwner(owner);
+          return false;
+        }
+        const r = first.ready;
+        Object.assign(owner, {
+          ready: r, quiet: false,
+          title: typeof r.title === 'string' && r.title ? r.title : (task.title || ''),
+          folder: typeof r.folder === 'string' ? r.folder : '',
+          model: typeof r.model === 'string' ? r.model : '',
+          effort: typeof r.effort === 'string' ? r.effort : '',
+          orchestrator: cleanAgyOrchestrator(r.orchestrator),
+        });
+        const rec = this.ownerAnswer(owner, (m) => typeof m.recorded === 'string' || typeof m.error === 'string', MS.record);
+        this.tellOwner(owner, { conversation: conv });
+        const ans = await rec;
+        if (!ans || ans.recorded !== conv) {
+          owner.quiet = true;
+          this.tellOwner(owner, { end: 'gone', why: 'Could not re-attach conversation' });
+          this.closeOwner(owner);
+          return false;
+        }
+        owner.conversation = conv;
+        if (openTab && !this.agyTabs.has(conv) && this.context.globalState.get('antigravityPanelAgreed') === true && vscode.extensions.getExtension(agy.EXTENSION)) {
+          await this.openAgyTab(conv, { folder: owner.folder, automatic: true }).catch(() => undefined);
+        }
+        if (initialState === 'running' || initialState === 'waiting' || initialState === 'idle') {
+          owner.running = initialState !== 'idle';
+          this.tellState(owner, initialState);
+        }
+        this.saveReloadState();
+        this.setState();
+        this.followSoon(MS.followBusy);
+        return true;
+      } finally {
+        this.panelStarting.delete(key);
+      }
+    },
+
+    async attachRelayPanel(kind, task) {
+      const id = task?.id, root = this.root(), cli = cliPath();
+      if (this.gone || !this.trusted || !this.on() || !positive(id) || !root || !cli) return false;
+      if (!this.has(kind) || !this.has('panelAttach') || this.panelAttachUnsupported) return false;
+      const ready = kind === 'codex' ? this.codexAnnounced() : this.grokAnnounced();
+      if (!ready) return false;
+      const key = `${kind}:${id}`;
+      if (this.panelStarting.has(key) || (this.owners.get(id) && !this.owners.get(id).gone)) return false;
+      this.panelStarting.add(key);
+      try {
+        const owner = this.spawnOwner(id, root, cli, kind, true);
+        if (owner.error) return false;
+        owner.automatic = true; owner.quiet = true;
+        this.owners.set(id, owner);
+        const first = await owner.first;
+        if (!first || !isObj(first.ready)) {
+          if (/unknown|unrecognized|usage:/i.test(owner.said || '')) this.panelAttachUnsupported = true;
+          this.closeOwner(owner);
+          return false;
+        }
+        const r = first.ready;
+        Object.assign(owner, {
+          ready: r, quiet: false,
+          title: typeof r.title === 'string' && r.title ? r.title : (task.title || ''),
+          folder: typeof r.folder === 'string' ? r.folder : '',
+          model: typeof r.model === 'string' ? r.model : '',
+          ...(kind === 'grok' ? { session: typeof r.conversation === 'string' ? r.conversation : (task.session || '') } : {}),
+        });
+        this.saveReloadState();
+        this.setState();
+        return true;
+      } finally {
+        this.panelStarting.delete(key);
+      }
+    },
+
+    resumeReloadedTasks() {
+      if (this.gone || this.reloadResumeChecked || !this.trusted || !this.on() || !this.board) return;
+      this.reloadResumeChecked = true;
+      const root = this.root();
+      const saved = this.context?.workspaceState?.get?.(RELOAD_STATE_KEY);
+      if (!isObj(saved) || !root || !samePath(saved.root, root) || !Array.isArray(saved.tasks)) return;
+      if (Date.now() - Number(saved.at || 0) > MS.reloadResumeTtl) {
+        this.context.workspaceState.update(RELOAD_STATE_KEY, undefined);
+        return;
+      }
+      const q = new Map();
+      for (const item of saved.tasks) if (isObj(item) && positive(item.id)) q.set(item.id, item);
+      if (q.size) {
+        this.reloadResumeQueue = q;
+        this.reloadResumeStartedAt = Date.now();
+      }
+      this.context.workspaceState.update(RELOAD_STATE_KEY, undefined);
+    },
+
     async reconcileInterruptedPanels() {
       if (this.gone || this.reconcilingPanels || !this.trusted || !this.on()) return;
       const tasks = Array.isArray(this.board?.tasks) ? this.board.tasks : [];
-      const lost = tasks.filter((t) => t && t.state === 'interrupted' && positive(t.id) && !this.owners.has(t.id));
-      if (!lost.length) { clearTimeout(this.reconcileTimer); this.reconcileTimer = undefined; return; }
+      const queue = this.reloadResumeQueue instanceof Map ? this.reloadResumeQueue : null;
+      const lost = tasks.filter((t) => t && positive(t.id) && !this.owners.has(t.id)
+        && (t.state === 'interrupted' || t.reattaching === true || (queue && queue.has(t.id) && t.state !== 'done')));
+      if (!lost.length) {
+        if (queue && !queue.size) this.reloadResumeQueue = null;
+        clearTimeout(this.reconcileTimer); this.reconcileTimer = undefined;
+        return;
+      }
       const root = this.root(), cli = cliPath();
       if (!root || !cli) return;
       this.reconcilingPanels = true;
       clearTimeout(this.reconcileTimer); this.reconcileTimer = undefined;
       let resolved = false, stillRunning = false;
+      const canAttach = this.has('panelAttach') && !this.panelAttachUnsupported;
       try {
         const agyLost = lost.filter((t) => t.provider === 'antigravity' && t.place === 'panel');
         const agyExt = vscode.extensions.getExtension(agy.EXTENSION);
-        const noCheck = agyLost.filter((t) => !t.session || !agyExt);
+        const noCheck = agyLost.filter((t) => (!t.session || !agyExt) && t.state === 'interrupted');
         const withConv = agyLost.filter((t) => !!t.session && !!agyExt);
         const resolveTasks = async (list) => {
           if (!list.length) return false;
@@ -469,8 +623,9 @@ function createProvidersMethods(rt) {
         };
         if (await resolveTasks(noCheck)) resolved = true;
         if (withConv.length) {
+          const wantWake = withConv.some((t) => t.reattaching || queue?.has(t.id)) || this.context.globalState.get('antigravityPanelAgreed') === true;
           let all = await this.antigravity().conversations(true).catch(() => undefined);
-          if (!all && !this.agyReconcileWoke && this.context.globalState.get('antigravityPanelAgreed') === true) {
+          if (!all && !this.agyReconcileWoke && wantWake) {
             this.agyReconcileWoke = true;
             all = await this.antigravity().conversations(false).catch(() => undefined);
           }
@@ -478,13 +633,89 @@ function createProvidersMethods(rt) {
             const stopped = [];
             for (const t of withConv) {
               const c = all.get(t.session);
-              if (!c || (!c.running && !c.waiting)) stopped.push(t);
-              else stillRunning = true;
+              const fromReload = Boolean(t.reattaching || queue?.has(t.id));
+              if (canAttach) {
+                if (c && (c.running || c.waiting || fromReload || this.agyTabs.has(t.session))) {
+                  const attached = await this.attachAntigravityOwner(t, t.session, {
+                    openTab: fromReload && !this.agyTabs.has(t.session),
+                    initialState: c.waiting ? 'waiting' : c.running ? 'running' : 'idle',
+                  });
+                  if (attached) { queue?.delete(t.id); resolved = true; }
+                  else if (c.running || c.waiting || fromReload) stillRunning = true;
+                } else if (!c && fromReload && Date.now() - (this.reloadResumeStartedAt || 0) < 15000) {
+                  stillRunning = true;
+                } else {
+                  queue?.delete(t.id);
+                  if (t.state === 'interrupted') stopped.push(t);
+                }
+              } else {
+                if (!c || (!c.running && !c.waiting)) stopped.push(t);
+                else stillRunning = true;
+              }
             }
             if (await resolveTasks(stopped)) resolved = true;
           } else {
             stillRunning = true;
           }
+        }
+        // Codex & Grok panel re-attachment after reload
+        for (const kind of ['codex', 'grok']) {
+          const relayLost = lost.filter((t) => t.provider === kind && t.place === 'panel' && t.session && (t.reattaching || queue?.has(t.id)));
+          if (!relayLost.length) continue;
+          if (!canAttach || !this.has(kind)) { for (const t of relayLost) queue?.delete(t.id); continue; }
+          const announced = kind === 'codex' ? this.codexAnnounced() : this.grokAnnounced();
+          if (!announced) {
+            if (Date.now() - (this.reloadResumeStartedAt || 0) < 60000) stillRunning = true;
+            else for (const t of relayLost) queue?.delete(t.id);
+            continue;
+          }
+          for (const t of relayLost) {
+            const ok = await this.attachRelayPanel(kind, t);
+            if (ok) { queue?.delete(t.id); resolved = true; }
+            else if (Date.now() - (this.reloadResumeStartedAt || 0) < 60000) stillRunning = true;
+            else queue?.delete(t.id);
+          }
+        }
+        // Claude panel & terminals from reloadResumeQueue
+        if (queue && queue.size) {
+          for (const [id, saved] of [...queue.entries()]) {
+            const t = this.task(id);
+            if (!t || t.state === 'done') { queue.delete(id); continue; }
+            if (saved.provider === 'claude' && saved.place === 'panel' && t.session) {
+              if (['starting', 'running'].includes(t.state)) { queue.delete(id); continue; }
+              if (!vscode.extensions.getExtension(CLAUDE_EXT) || !this.panelConnected()) { queue.delete(id); continue; }
+              if (!this.reloadClaudeTimers.has(id)) {
+                const timer = setTimer(async () => {
+                  this.reloadClaudeTimers.delete(id);
+                  if (this.gone) return;
+                  const cur = this.task(id);
+                  if (!cur || ['starting', 'running', 'done'].includes(cur.state) || !cur.session) return;
+                  await this.prepareClaudePanelResume(cur).catch(() => undefined);
+                  const col = this.tabColumn(true);
+                  await vscode.commands.executeCommand(OPEN_PANEL, ...(col !== undefined ? [cur.session, undefined, col] : [cur.session])).catch(() => undefined);
+                }, MS.reloadClaudeGrace);
+                this.reloadClaudeTimers.set(id, timer);
+              }
+              queue.delete(id);
+            } else if (saved.hadTerminal) {
+              if (this.terminals.has(id)) { queue.delete(id); continue; }
+              if (t.held && ['starting', 'running'].includes(t.state)) {
+                this.openTerminal(t, ['attach', String(id)], true);
+                queue.delete(id);
+              } else if (!t.held && t.session && ['review', 'failed', 'interrupted'].includes(t.state)) {
+                if (t.state === 'interrupted') await exec(cli, ['--project', root, 'resolve', String(id)]);
+                const rq = await exec(cli, ['--project', root, 'requeue', String(id)]);
+                if (rq.ok) {
+                  this.openTerminal(t, ['start', String(id)], true);
+                  resolved = true;
+                }
+                queue.delete(id);
+              } else if (!['starting', 'running'].includes(t.state)) {
+                queue.delete(id);
+              }
+            }
+          }
+          if (!queue.size) this.reloadResumeQueue = null;
         }
         if (resolved && !this.gone) await this.changed();
       } finally {
@@ -492,6 +723,122 @@ function createProvidersMethods(rt) {
         if (stillRunning && !this.gone) {
           this.reconcileTimer = setTimer(() => { this.reconcileTimer = undefined; if (!this.gone) this.reconcileInterruptedPanels(); }, MS.followWaiting);
         }
+      }
+    },
+
+    async syncActiveTabs(force = false) {
+      if (this.gone || this.syncingTabs || !this.trusted || !this.on() || this.state?.mode !== 'board') return;
+      if (!this.has('panelAttach') || this.panelAttachUnsupported) return;
+      const root = this.root(), cli = cliPath();
+      if (!root || !cli) return;
+      const now = Date.now();
+      const doAgy = force || now - (this.lastAgySyncAt || 0) >= MS.discoverPoll;
+      const doCli = force || now - (this.lastDiscoverCliAt || 0) >= MS.discoverCliPoll;
+      if (!doAgy && !doCli) return;
+      this.syncingTabs = true;
+      let boardChanged = false;
+      try {
+        const tasks = Array.isArray(this.board?.tasks) ? this.board.tasks : [];
+        const bySession = new Map();
+        for (const t of tasks) if (t && t.session) bySession.set(t.session, t);
+        const ownedSessions = new Set();
+        for (const o of this.owners.values()) {
+          if (o && !o.gone && !o.closing) {
+            if (o.conversation) ownedSessions.add(o.conversation);
+            if (o.thread) ownedSessions.add(o.thread);
+            if (o.session) ownedSessions.add(o.session);
+          }
+        }
+        let agyMap;
+        if (doAgy) {
+          this.lastAgySyncAt = Date.now();
+          if (vscode.extensions.getExtension(agy.EXTENSION)) {
+            agyMap = await this.antigravity().conversations(true).catch(() => undefined);
+            if (agyMap instanceof Map && !this.gone) {
+              const items = selectActiveAgyConversations(agyMap, root, process.platform, this.agyTabs);
+              for (const { id: convId, conv, active, open } of items) {
+                if (this.gone || ownedSessions.has(convId)) continue;
+                const existing = bySession.get(convId);
+                const initState = conv.waiting ? 'waiting' : conv.running ? 'running' : 'idle';
+                if (existing) {
+                  if (existing.provider === 'antigravity' && existing.place === 'panel' && !this.owners.has(existing.id)) {
+                    const shouldAttach = active || (open && (existing.reattaching || existing.state === 'interrupted' || existing.state === 'running'));
+                    if (shouldAttach) {
+                      const ok = await this.attachAntigravityOwner(existing, convId, { initialState: initState });
+                      if (ok) { ownedSessions.add(convId); boardChanged = true; }
+                    }
+                  }
+                } else if (active) {
+                  const args = [
+                    '--project', root, 'adopt', '--provider', 'antigravity', '--place', 'panel',
+                    '--session', convId, '--state', conv.waiting ? 'needs-input' : 'running',
+                    ...(conv.title ? ['--title', conv.title] : []), '--json',
+                  ];
+                  const out = await exec(cli, args, 10000);
+                  if (!out.ok) {
+                    if (/unknown|unrecognized|usage:/i.test(out.error || '')) { this.panelAttachUnsupported = true; break; }
+                    continue;
+                  }
+                  const res = parseJson(out.stdout, undefined);
+                  if (res?.action === 'needs_attach' && positive(res.id)) {
+                    boardChanged = true;
+                    const fakeTask = { id: res.id, title: conv.title || 'Active Antigravity session', provider: 'antigravity', place: 'panel', session: convId };
+                    const ok = await this.attachAntigravityOwner(fakeTask, convId, { initialState: initState });
+                    if (ok) ownedSessions.add(convId);
+                  } else if (res && ['adopted', 'reactivated', 'updated'].includes(res.action)) {
+                    boardChanged = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (doCli && !this.gone && !this.panelAttachUnsupported) {
+          this.lastDiscoverCliAt = Date.now();
+          const disc = await exec(cli, ['--project', root, 'discover', '--json', '--include-inactive'], 10000);
+          if (disc.ok && !this.gone) {
+            const parsed = parseJson(disc.stdout, undefined);
+            const list = Array.isArray(parsed?.sessions) ? parsed.sessions : [];
+            for (const s of list) {
+              if (this.gone || !s || !s.session_id || !s.provider) continue;
+              if (ownedSessions.has(s.session_id)) continue;
+              if (s.provider === 'antigravity' && agyMap instanceof Map && agyMap.has(s.session_id)) continue;
+              const place = s.provider === 'antigravity' ? 'panel'
+                : (s.kind === 'ide' || s.kind === 'vscode' || s.kind === 'panel') ? 'panel' : 'terminal';
+              const args = [
+                '--project', root, 'adopt', '--provider', s.provider, '--place', place,
+                '--session', s.session_id, '--state', s.status || 'running',
+                ...(positive(s.pid) ? ['--pid', String(s.pid)] : []),
+                ...(typeof s.title === 'string' && s.title ? ['--title', s.title] : []),
+                ...(typeof s.cwd === 'string' && s.cwd ? ['--cwd', s.cwd] : []),
+                ...(typeof s.account === 'string' && s.account ? ['--account', s.account] : []),
+                ...(typeof s.transcript === 'string' && s.transcript ? ['--transcript', s.transcript] : []),
+                '--json',
+              ];
+              const out = await exec(cli, args, 10000);
+              if (!out.ok) {
+                if (/unknown|unrecognized|usage:/i.test(out.error || '')) { this.panelAttachUnsupported = true; break; }
+                continue;
+              }
+              const res = parseJson(out.stdout, undefined);
+              if (res?.action === 'needs_attach' && positive(res.id)) {
+                boardChanged = true;
+                if (s.provider === 'antigravity') {
+                  await this.attachAntigravityOwner({ id: res.id, title: s.title || '', provider: 'antigravity', place: 'panel', session: s.session_id }, s.session_id, {
+                    initialState: s.status === 'needs-input' ? 'waiting' : s.status === 'review' ? 'idle' : 'running',
+                  });
+                } else if ((s.provider === 'codex' && this.codexAnnounced()) || (s.provider === 'grok' && this.grokAnnounced())) {
+                  await this.attachRelayPanel(s.provider, { id: res.id, title: s.title || '', provider: s.provider, place: 'panel', session: s.session_id });
+                }
+              } else if (res && ['adopted', 'reactivated', 'updated'].includes(res.action)) {
+                boardChanged = true;
+              }
+            }
+          }
+        }
+        if (boardChanged && !this.gone) await this.changed();
+      } finally {
+        this.syncingTabs = false;
       }
     },
 
@@ -584,6 +931,8 @@ function createProvidersMethods(rt) {
       const cur = this.agyTabs.get(saved.conversation);
       if (!made || (cur && cur !== tab)) return tab.dispose();
       tab.webview.options = made.options; this.attachAgyTab(saved.conversation, tab); tab.webview.html = made.html;
+      this.reconcileInterruptedPanels();
+      this.syncActiveTabs(true);
     },
 
     doneInPanel(before, after) {
@@ -593,7 +942,12 @@ function createProvidersMethods(rt) {
         if (t && t.state === 'done' && was.has(t.id) && was.get(t.id) !== 'done' && t.provider === 'antigravity' && t.place === 'panel' && t.session) {
           if (vscode.workspace.getConfiguration('entomatica').get('antigravity.archiveWhenDone', true) !== false && this.context.globalState.get('antigravityPanelAgreed') === true && vscode.extensions.getExtension(agy.EXTENSION)) {
             (async () => {
-              try { const p = this.antigravity(); if (!(await p.conversations()).has(t.session)) return; await p.archive(t.session); }
+              try {
+                const p = this.antigravity();
+                const c = (await p.conversations()).get(t.session);
+                if (!c || c.running || c.waiting) return;
+                await p.archive(t.session);
+              }
               catch (e) { return this.agyLog(`#${t.id}: its conversation was not archived: ${reason(e)}`); }
               this.agyLog(`#${t.id}: its conversation ${t.session} was archived in Antigravity\u2019s list`);
               if (this.agyTabs.has(t.session)) this.agyTabs.get(t.session).dispose();
@@ -607,6 +961,7 @@ function createProvidersMethods(rt) {
 
     codexSetting() { return relaySetting(vscode, CODEX_SEC, CODEX_KEY); },
     codexAnnounced() { const h = homeDir(); return !!h && relayAnnounced(path.join(h, 'codex-relay'), process.pid, defaultRelayMaxAgeMs()); },
+    grokAnnounced() { return grokPanel.grokAnnounced(homeDir(), process.pid); },
     codexAuto() { return this.has('codexSharing') && !vscode.env.remoteName && globalSetting('entomatica', 'codex.connect', true) !== false && vscode.workspace.getConfiguration(CODEX_SEC).get('runCodexInWindowsSubsystemForLinux', false) !== true; },
     codexThrough(s) { if (isOurRelay(s)) return true; if (!isEntomaticalRelay(s) || !this.codexAuto()) return false; const r = firstLine(path.join(path.dirname(s), 'codex-inner')); return isOurRelay(r) && isExec(r); },
     offerCodexRestart(text) { Promise.resolve(vscode.window.showInformationMessage(text, 'Restart extensions\u2026')).then((a) => (a === 'Restart extensions\u2026' ? this.restartExtensions() : undefined)); },
@@ -797,6 +1152,7 @@ function createProvidersMethods(rt) {
         }
         const r = first.ready;
         Object.assign(owner, { ready: r, title: typeof r.title === 'string' && r.title ? r.title : task.title, folder: typeof r.folder === 'string' ? r.folder : '', model: typeof r.model === 'string' ? r.model : '', ...(kind === 'grok' ? { session: typeof r.conversation === 'string' ? r.conversation : '' } : {}) });
+        this.saveReloadState();
         this.codexLog(`${spec.logPrefix}#${id}: ready, attempt ${r.attempt}${r.conversation ? ', carrying on ' + r.conversation : ''}; ${typeof r.permission_note === 'string' ? r.permission_note : ''}`);
       });
     },

@@ -740,9 +740,11 @@ impl Tree {
         let Some(store) = brain.parent().map(Path::to_owned) else { return Vec::new() };
         let root_conv = self.source.path.ancestors().nth(3).map(name_of).unwrap_or_default().to_owned();
         let swarm = self.source.path.ancestors().nth(2).map(|sys| agy_swarm_members(&mut self.small, sys)).unwrap_or_default();
+        let db_children = crate::discover::agy_children_for(&store);
         let (mut out, mut seen, mut open) = (Vec::new(), HashSet::new(), VecDeque::from([(String::new(), self.source.path.clone(), 0usize)]));
-        if !root_conv.is_empty() { seen.insert(root_conv); }
+        if !root_conv.is_empty() { seen.insert(root_conv.clone()); }
         let mut meta_of: HashMap<String, (bool, Option<u64>)> = HashMap::new();
+        let mut db_info: HashMap<String, (bool, bool, bool)> = HashMap::new();
         while let Some((id, path, depth)) = open.pop_front() {
             let can_spawn = depth < MOST_DEPTH;
             let made = {
@@ -789,6 +791,26 @@ impl Tree {
                     path: Some(child_path), ..Found::default()
                 });
             }
+            let parent_key = if id.is_empty() { root_conv.as_str() } else { id.as_str() };
+            if let Some(kids) = db_children.get(parent_key) {
+                for kid in kids {
+                    db_info.insert(kid.id.clone(), (kid.busy, kid.waiting, kid.killed));
+                    if out.len() >= MOST_AGENTS || !seen.insert(kid.id.clone()) { continue; }
+                    let child_path = agy::transcript(&store, &kid.id);
+                    let member = swarm.get(&kid.id);
+                    let (fb_role, fb_title) = made_map.get(kid.id.as_str()).copied().unwrap_or(("", ""));
+                    let db_title = kid.title.as_deref().unwrap_or("");
+                    let (role, title) = agy_title_role(member, "", db_title, fb_role, fb_title);
+                    if let Some(cp) = &child_path {
+                        if cp.is_file() { open.push_back((kid.id.clone(), cp.clone(), depth + 1)); }
+                    }
+                    out.push(Found {
+                        id: kid.id.clone(), parent: some(&id), role: if role.is_empty() { "subagent".to_owned() } else { role },
+                        title, model: member.and_then(|m| m.model.clone()),
+                        path: child_path.filter(|p| p.is_file()), ..Found::default()
+                    });
+                }
+            }
         }
         let mut extra_swarm: Vec<(&String, &SwarmMember)> = swarm.iter().filter(|(cid, _)| !seen.contains(cid.as_str())).collect();
         extra_swarm.sort_by(|a, b| a.1.name.cmp(&b.1.name).then_with(|| a.0.cmp(b.0)));
@@ -805,7 +827,12 @@ impl Tree {
         for f in &mut out {
             let rec = self.records.get(&f.id);
             let (sub_killed, sub_created) = meta_of.get(&f.id).copied().unwrap_or((false, None));
-            let (state, firm) = agy_state(rec, swarm.get(&f.id), sub_killed);
+            let (db_busy, db_waiting, db_killed) = db_info.get(&f.id).copied().unwrap_or((false, false, false));
+            let (mut state, mut firm) = agy_state(rec, swarm.get(&f.id), sub_killed || db_killed);
+            if !db_killed && (db_busy || db_waiting) && self.source.live && matches!(state, None | Some(State::Running)) {
+                state = Some(State::Running);
+                firm = true;
+            }
             f.state = state;
             f.firm = firm;
             if rec.and_then(|r| r.started).is_none() { f.started = sub_created; }
@@ -852,7 +879,8 @@ impl Tree {
             let going = live && states.get(owner).is_none_or(|s| matches!(s, State::Running | State::Quiet));
             for run in &self.runs[owner].list { ran.push((owner.as_str(), run, run.now(live, going, now))); }
         }
-        let fresh: Vec<&str> = states.iter().filter(|(id, s)| **s == State::Running && self.records.get(id.as_str()).and_then(|r| r.updated).is_none_or(|at| now.saturating_sub(at) < QUIET)).map(|(id, _)| id.as_str())
+        let firm_running: HashSet<&str> = found.iter().filter(|f| f.firm && f.state == Some(State::Running)).map(|f| f.id.as_str()).collect();
+        let fresh: Vec<&str> = states.iter().filter(|(id, s)| **s == State::Running && (firm_running.contains(id.as_str()) || self.records.get(id.as_str()).and_then(|r| r.updated).is_none_or(|at| now.saturating_sub(at) < QUIET))).map(|(id, _)| id.as_str())
             .chain(ran.iter().filter(|(o, _, s)| !o.is_empty() && *s == State::Running).map(|(o, ..)| *o)).collect();
         let mut working: HashSet<&str> = fresh.iter().copied().collect();
         for mut at in fresh { while let Some(&p) = parents.get(at) { if !working.insert(p) { break; } at = p; } }

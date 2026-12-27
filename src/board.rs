@@ -52,6 +52,7 @@ const HOT_INDEXES: &str = "CREATE INDEX IF NOT EXISTS tasks_by_parent ON tasks(p
 
 const TICKET_LIFE: i64 = 120;
 const UNSTARTED: i64 = 60;
+pub(crate) const RELOAD_GRACE_SECS: i64 = 60;
 const MOST_FILES: usize = 40;
 const MOST_TOOLS: usize = 60;
 const MOST_STEPS: usize = 80;
@@ -64,7 +65,7 @@ const READY: &str = "(tasks.needs='' OR NOT EXISTS(SELECT 1 FROM tasks d WHERE d
 const NOT_WAITING: &str = "NOT EXISTS(SELECT 1 FROM facts f WHERE f.task=tasks.id AND f.key='schedule' AND json_valid(f.value) AND coalesce(json_extract(f.value,'$.at'),0) > unixepoch())";
 const COLUMNS: &str = "id,attempt,state,attention,(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='background' AND json_valid(f.value) AND json_extract(f.value,'$.attempt')=tasks.attempt),(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='agents.open' AND json_valid(f.value) AND json_extract(f.value,'$.attempt')=tasks.attempt)";
 const TASK_BASE: &str = "id,title,isolated,state,attempt,pid,exit_code,updated,prompt,provider,model,effort,account,permission,place,parent,session,attention,line,stopped,created,began,turned,flag,needs,reports";
-const SNAPSHOT_FACT_KEYS: &str = "'checks.state','checks','todos','untitled','deliver','delivery','delivery.count','turn.over','agents.open','schedule','delegation','delegation.opener','delegation.holder','background','said','goal_mode','swarm_mode','agy.orchestrator','ultracode','horizon_grade'";
+const SNAPSHOT_FACT_KEYS: &str = "'checks.state','checks','todos','untitled','deliver','delivery','delivery.count','turn.over','agents.open','schedule','delegation','delegation.opener','delegation.holder','background','said','goal_mode','swarm_mode','agy.orchestrator','ultracode','horizon_grade','panel.detached','external.session'";
 
 pub struct Board { pub project: PathBuf, state: PathBuf, db: Connection }
 
@@ -94,8 +95,10 @@ pub struct Task {
     #[serde(skip_serializing_if = "std::ops::Not::not")] pub swarm_mode: bool,
     #[serde(skip_serializing_if = "Option::is_none")] pub agy_orchestrator: Option<Value>,
     #[serde(skip_serializing_if = "String::is_empty")] pub grade: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")] pub reattaching: bool,
     #[serde(skip)] hold: Option<Value>, #[serde(skip)] agents: Value, #[serde(skip)] held_by: Option<String>,
     #[serde(skip)] reports: bool, #[serde(skip)] counted: Count, #[serde(skip)] turn_over: bool, #[serde(skip)] agents_open: i64,
+    #[serde(skip)] detached_at: Option<i64>, #[serde(skip)] external_session: bool,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
@@ -139,6 +142,35 @@ impl Drop for Endpoint {
 }
 pub struct Run { pub task: u32, pub provider: String, pub dir: String, pub started: u64, pub ended: Option<u64>, pub lost: bool }
 pub enum Taken { Yes, Early(u64), NoSlot, Waits(String), Nothing }
+
+#[derive(Debug, Clone)]
+pub struct AdoptRequest {
+    pub provider: String,
+    pub session: String,
+    pub place: String,
+    pub status: String,
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub account: Option<String>,
+    pub transcript: Option<String>,
+    pub pid: Option<u32>,
+}
+
+impl AdoptRequest {
+    pub fn is_active(&self) -> bool { matches!(self.status.as_str(), "running" | "needs-input") }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AdoptResult {
+    AlreadyLive { id: u32 },
+    NeedsAttach { id: u32, created: bool },
+    Adopted { id: u32 },
+    Updated { id: u32 },
+    Reactivated { id: u32 },
+    Unchanged { id: u32 },
+    Dismissed,
+}
 
 // --- Shared SQLite & JSON helpers ---
 
@@ -262,6 +294,10 @@ fn apply_fact(t: &mut Task, key: &str, val: String) {
         "agy.orchestrator" => t.agy_orchestrator = parse_obj(Some(val)),
         "ultracode" => t.ultracode = val,
         "horizon_grade" => t.grade = val,
+        "panel.detached" => if let Some(v) = parse_obj(Some(val)).filter(|v| v["attempt"].as_u64() == Some(att)) {
+            t.detached_at = v["at"].as_i64();
+        },
+        "external.session" => t.external_session = val == "1",
         _ => {}
     }
 }
@@ -368,12 +404,21 @@ fn finalize_task(project: &Path, state: &Path, t: &mut Task, now: i64, readonly:
             };
         }
         if !t.ticket && if readonly { is_unowned_readonly(state, t.id)? } else { try_owner(state, t.id)?.is_some() } {
-            if over_verified(&t.provider, &t.place, t.pid, pid_start) {
+            if detached_within_grace(t.detached_at, now) {
+                t.reattaching = true;
+                t.held = false;
+            } else if t.external_session && pid_alive_verified(t.pid, pid_start) {
+                t.held = false;
+            } else if over_verified(&t.provider, &t.place, t.pid, pid_start) {
                 (occ, dead, t.state, t.pid) = (false, true, "review".to_owned(), None);
                 t.attention.clear();
-            } else { t.state = "interrupted".to_owned(); }
-            t.held = false;
-            t.flag.clear();
+                t.held = false;
+                t.flag.clear();
+            } else {
+                t.state = "interrupted".to_owned();
+                t.held = false;
+                t.flag.clear();
+            }
         }
     } else { t.held = false; }
     fill_hold(t, now, probe_fs);
@@ -507,6 +552,15 @@ fn over_verified(provider: &str, place: &str, pid: Option<u32>, recorded_start: 
 
 fn over(provider: &str, place: &str, pid: Option<u32>) -> bool { over_verified(provider, place, pid, None) }
 
+fn detached_within_grace(detached_at: Option<i64>, now: i64) -> bool {
+    detached_at.is_some_and(|at| now >= at && now.saturating_sub(at) <= RELOAD_GRACE_SECS)
+}
+
+fn parse_detached_at(raw: Option<&str>, attempt: u32) -> Option<i64> {
+    let v: Value = serde_json::from_str(raw?.trim()).ok()?;
+    (v.get("attempt")?.as_u64() == Some(u64::from(attempt))).then(|| v.get("at")?.as_i64()).flatten()
+}
+
 fn lose_runs(tx: &Connection, id: u32) -> Result<()> {
     let open = query_vec(tx, "SELECT attempt FROM runs WHERE task=?1 AND ended IS NULL", [id], |r| r.get::<_, u32>(0))?;
     if open.is_empty() { return Ok(()); }
@@ -525,7 +579,7 @@ fn reset_for_attempt(tx: &Connection, id: u32, attempt: u32, event: &str, ticket
         TicketReset::Issue(key) => { tx.execute("INSERT OR REPLACE INTO tickets(task,attempt,key) VALUES (?1,?2,?3)", params![id, attempt, key])?; }
         TicketReset::ClaimedEmpty => { tx.execute("INSERT OR REPLACE INTO tickets(task,attempt,key,claimed) VALUES (?1,?2,'',unixepoch())", params![id, attempt])?; }
     }
-    tx.execute("DELETE FROM facts WHERE task=?1 AND key IN ('limit','background')", [id])?;
+    tx.execute("DELETE FROM facts WHERE task=?1 AND key IN ('limit','background','panel.detached','external.session')", [id])?;
     unschedule(tx, id, "started")?;
     insert_event(tx, id, "state", event)
 }
@@ -536,16 +590,19 @@ fn cleanup_ended(tx: &Connection, id: u32, attempt: Option<u32>, clear_tickets: 
         Some(att) => { exec_c(tx, "DELETE FROM endpoints WHERE task=?1 AND attempt=?2", params![id, att])?; exec_c(tx, "UPDATE runs SET ended=unixepoch() WHERE task=?1 AND attempt=?2 AND ended IS NULL", params![id, att])?; }
         None => { exec_c(tx, "DELETE FROM endpoints WHERE task=?1", [id])?; exec_c(tx, "UPDATE runs SET ended=unixepoch() WHERE task=?1 AND ended IS NULL", [id])?; }
     }
-    exec_c(tx, "DELETE FROM facts WHERE task=?1 AND key IN ('background','pid.start')", [id])?;
+    exec_c(tx, "DELETE FROM facts WHERE task=?1 AND key IN ('background','pid.start','panel.detached','external.session')", [id])?;
     if clear_tickets { exec_c(tx, "DELETE FROM tickets WHERE task=?1", [id])?; }
     if clear_schedule { exec_c(tx, "DELETE FROM facts WHERE task=?1 AND key='schedule'", [id])?; }
     Ok(())
 }
 
 fn settle(tx: &Connection, state: &Path, id: u32) -> Result<bool> {
-    let Some((attempt, provider, place, pid, unopened, adopted, pid_start_raw)) = query_opt(tx, "SELECT attempt,provider,place,pid,EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL),EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NOT NULL),(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='pid.start') FROM tasks WHERE id=?1 AND state IN ('starting','running')", [id],
-        |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<u32>>(3)?, r.get::<_, bool>(4)?, r.get::<_, bool>(5)?, r.get::<_, Option<String>>(6)?)))? else { return Ok(false) };
-    if unopened || !over_verified(&provider, &place, pid, parse_pid_start(pid_start_raw.as_deref(), attempt, pid)) || try_owner(state, id)?.is_none() { return Ok(false); }
+    let Some((attempt, provider, place, pid, unopened, adopted, pid_start_raw, detached_raw, ext_raw)) = query_opt(tx, "SELECT attempt,provider,place,pid,EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NULL),EXISTS(SELECT 1 FROM tickets k WHERE k.task=tasks.id AND k.attempt=tasks.attempt AND k.claimed IS NOT NULL),(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='pid.start'),(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='panel.detached'),(SELECT f.value FROM facts f WHERE f.task=tasks.id AND f.key='external.session') FROM tasks WHERE id=?1 AND state IN ('starting','running')", [id],
+        |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<u32>>(3)?, r.get::<_, bool>(4)?, r.get::<_, bool>(5)?, r.get::<_, Option<String>>(6)?, r.get::<_, Option<String>>(7)?, r.get::<_, Option<String>>(8)?)))? else { return Ok(false) };
+    let pid_start = parse_pid_start(pid_start_raw.as_deref(), attempt, pid);
+    if detached_within_grace(parse_detached_at(detached_raw.as_deref(), attempt), crate::util::time::now_i64()) { return Ok(false); }
+    if ext_raw.as_deref() == Some("1") && pid_alive_verified(pid, pid_start) { return Ok(false); }
+    if unopened || !over_verified(&provider, &place, pid, pid_start) || try_owner(state, id)?.is_none() { return Ok(false); }
     let (event, how) = if adopted { ("the editor closed the conversation", "ended: the editor closed its conversation (Review)") } else { lose_runs(tx, id)?; ("its program had ended, and nothing was left to record it", "ended: its program had gone (Review)") };
     exec_c(tx, "UPDATE tasks SET state='review',pid=NULL,attention='',updated=unixepoch() WHERE id=?1", [id])?;
     cleanup_ended(tx, id, None, false, false)?;
@@ -789,6 +846,14 @@ impl Board {
     pub fn forget_failed(&self, id: u32, session: &str) -> Result<()> { self.db.execute("UPDATE tasks SET session='' WHERE id=?1 AND session=?2 AND state='failed'", params![id, session])?; Ok(()) }
     pub fn provider(&self, id: u32) -> Result<String> { Ok(self.db.query_row("SELECT provider FROM tasks WHERE id=?1", [id], |r| r.get(0))?) }
     pub fn sessions(&self) -> Result<HashSet<String>> { Ok(query_vec(&self.db, "SELECT session FROM tasks WHERE session<>''", [], |r| r.get(0))?.into_iter().collect()) }
+    pub fn active_owned_sessions(&self) -> Result<HashSet<String>> {
+        let rows: Vec<(u32, String)> = query_vec(&self.db, "SELECT id, session FROM tasks WHERE session<>'' AND state IN ('starting','running')", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut out = HashSet::new();
+        for (id, sid) in rows {
+            if !is_unowned_readonly(&self.state, id)? { out.insert(sid); }
+        }
+        Ok(out)
+    }
     pub fn listens(&self, lease: &Claim, owner: &str) -> Result<()> { set_fact(&self.db, lease.id, "stop.listens", &format!("{} {owner}", lease.attempt)) }
     pub fn in_claude_panel(&self, task: &Task) -> Result<bool> {
         Ok(task.state == "running" && fact(&self.db, task.id, "stop.listens")?.is_some_and(|s| s == format!("{} claude", task.attempt)))
@@ -1371,14 +1436,214 @@ impl Board {
     pub fn running(&self, lease: &Claim, pid: u32, planned: bool) -> Result<()> {
         let start_time = crate::program::process_start(pid);
         with_tx(&self.db, |tx| {
-            ensure!(tx.execute("UPDATE tasks SET state='running',pid=?1,reports=(?4 AND provider IN ('claude','codex')),updated=unixepoch() WHERE id=?2 AND attempt=?3 AND state='starting'", params![pid, lease.id, lease.attempt, planned])? == 1, "Session ownership changed during startup");
+            let prev: Option<String> = query_opt(tx, "SELECT state FROM tasks WHERE id=?1 AND attempt=?2 AND state IN ('starting','running')", params![lease.id, lease.attempt], |r| r.get(0))?;
+            let Some(prev) = prev else { bail!("Session ownership changed during startup"); };
+            ensure!(tx.execute("UPDATE tasks SET state='running',pid=?1,reports=(?4 AND provider IN ('claude','codex')),updated=unixepoch() WHERE id=?2 AND attempt=?3 AND state IN ('starting','running')", params![pid, lease.id, lease.attempt, planned])? == 1, "Session ownership changed during startup");
+            exec_c(tx, "DELETE FROM facts WHERE task=?1 AND key='panel.detached'", [lease.id])?;
             if let Some(st) = start_time {
                 set_fact(tx, lease.id, "pid.start", &json!({ "pid": pid, "attempt": lease.attempt, "start": st }).to_string())?;
             }
-            insert_event(tx, lease.id, "state", "running")?;
+            if prev == "starting" { insert_event(tx, lease.id, "state", "running")?; }
             let (provider, account, place): (String, String, String) = tx.query_row("SELECT provider,account,place FROM tasks WHERE id=?1", [lease.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            if !provider.is_empty() && (planned || place == "panel") { if let Ok(dir) = crate::limits::of(&provider, &account) { tx.execute("INSERT OR REPLACE INTO runs(task,attempt,provider,dir,started) VALUES (?1,?2,?3,?4,unixepoch())", params![lease.id, lease.attempt, provider, dir])?; } }
+            if !provider.is_empty() && (planned || place == "panel") {
+                if let Ok(dir) = crate::limits::of(&provider, &account) {
+                    let sql = if prev == "running" {
+                        "INSERT OR IGNORE INTO runs(task,attempt,provider,dir,started) VALUES (?1,?2,?3,?4,unixepoch())"
+                    } else {
+                        "INSERT OR REPLACE INTO runs(task,attempt,provider,dir,started) VALUES (?1,?2,?3,?4,unixepoch())"
+                    };
+                    tx.execute(sql, params![lease.id, lease.attempt, provider, dir])?;
+                }
+            }
             Ok(())
+        })
+    }
+
+    /// Cleanly detaches a panel owner during editor window reload without marking the task failed.
+    /// The board holds the task in its current active state for `RELOAD_GRACE_SECS` while waiting
+    /// for the reloaded window to re-attach via `attach_panel`.
+    pub fn detached(&self, lease: &Claim, busy: bool, why: &str) -> Result<()> {
+        with_tx(&self.db, |tx| {
+            ensure!(
+                exec_c(tx, "UPDATE tasks SET pid=NULL,updated=unixepoch() WHERE id=?1 AND attempt=?2 AND state IN ('starting','running')", params![lease.id, lease.attempt])? == 1,
+                "Session ownership changed during detach"
+            );
+            let at = crate::util::time::now_i64();
+            set_fact(tx, lease.id, "panel.detached", &json!({ "attempt": lease.attempt, "at": at, "busy": busy }).to_string())?;
+            exec_c(tx, "DELETE FROM facts WHERE task=?1 AND key='pid.start'", [lease.id])?;
+            let msg = if why.trim().is_empty() { "Editor window reloading; waiting to re-attach" } else { why.trim() };
+            insert_event(tx, lease.id, "detach", msg)?;
+            Ok(())
+        })
+    }
+
+    /// Re-attaches a panel owner to an existing task with a recorded session (after window reload
+    /// or reactivation of an active tab) without issuing a new prompt or creating a worktree.
+    pub fn attach_panel(&mut self, id: u32, provider: &str) -> Result<(Claim, bool)> {
+        let state_dir = self.state.clone();
+        self.tx(|tx| {
+            let (isolated, state, cur_provider, place, attempt, session, parent): (bool, String, String, String, u32, String, Option<u32>) = query_opt(
+                tx,
+                "SELECT isolated,state,provider,place,attempt,session,CASE WHEN EXISTS(SELECT 1 FROM tasks p WHERE p.id=tasks.parent AND p.isolated=1) THEN parent END FROM tasks WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )?.context("Unknown task")?;
+            ensure!(cur_provider == provider, "Task #{id} runs on {}, not {provider}", if cur_provider.is_empty() { "no provider" } else { cur_provider.as_str() });
+            ensure!(place == "panel", "Task #{id} opens in {place}, not in a panel");
+            ensure!(!session.trim().is_empty(), "Task #{id} has no conversation to re-attach to");
+            let owner = try_owner(&state_dir, id)?.context("Another process already owns this task")?;
+            if matches!(state.as_str(), "starting" | "running") && attempt > 0 {
+                exec_c(tx, "DELETE FROM facts WHERE task=?1 AND key IN ('panel.detached','external.session')", [id])?;
+                exec_c(tx, "INSERT OR REPLACE INTO tickets(task,attempt,key,claimed) VALUES (?1,?2,'',unixepoch())", params![id, attempt])?;
+                exec_c(tx, "UPDATE tasks SET state='running',stopped=0,updated=unixepoch() WHERE id=?1", [id])?;
+                insert_event(tx, id, "attach", "re-attached in panel")?;
+                Ok((Claim { id, isolated, attempt, parent, _owner: owner }, true))
+            } else {
+                let next_attempt = attempt + 1;
+                exec_c(
+                    tx,
+                    "UPDATE tasks SET state='running',attempt=?1,updated=unixepoch(),pid=NULL,exit_code=NULL,attention='working',line='',stopped=0,began=coalesce(began,unixepoch()),flag='',reports=0 WHERE id=?2",
+                    params![next_attempt, id],
+                )?;
+                exec_c(tx, "DELETE FROM endpoints WHERE task=?1", [id])?;
+                exec_c(tx, "INSERT OR REPLACE INTO tickets(task,attempt,key,claimed) VALUES (?1,?2,'',unixepoch())", params![id, next_attempt])?;
+                exec_c(tx, "DELETE FROM facts WHERE task=?1 AND key IN ('limit','background','panel.detached','external.session')", [id])?;
+                unschedule(tx, id, "started")?;
+                insert_event(tx, id, "state", "re-attached in panel")?;
+                Ok((Claim { id, isolated, attempt: next_attempt, parent, _owner: owner }, false))
+            }
+        })
+    }
+
+    /// Atomically adopts or reactivates a running/discovered workspace session onto the board.
+    pub fn adopt_session(&mut self, req: &AdoptRequest) -> Result<AdoptResult> {
+        let provider = req.provider.trim();
+        ensure!(matches!(provider, "claude" | "codex" | "grok" | "antigravity"), "Unknown provider {provider}");
+        let session = req.session.trim();
+        ensure!(
+            !session.is_empty() && session.len() <= 128 && session.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')),
+            "Invalid session id"
+        );
+        let place = req.place.trim();
+        ensure!(PLACES.contains(&place), "Invalid place {place}");
+        let status = req.status.trim();
+        ensure!(matches!(status, "running" | "needs-input" | "review"), "Invalid status {status}");
+        let (attention, default_line) = match status {
+            "needs-input" => ("asked", match provider {
+                "antigravity" => "Waiting for you in Antigravity's panel",
+                "codex" => "Waiting for you in Codex",
+                "grok" => "Waiting for you in Grok",
+                _ => "Waiting for you in Claude",
+            }),
+            "review" => ("idle", ""),
+            _ => ("working", match provider {
+                "antigravity" => "Working in Antigravity's panel",
+                "codex" => "Working in Codex",
+                "grok" => "Working in Grok",
+                _ => "Working in Claude",
+            }),
+        };
+        let clean_title = req.title.as_deref()
+            .map(|t| t.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|t| !t.is_empty())
+            .map(|t| cut(&t, 120));
+        let account = req.account.as_deref().map(str::trim).unwrap_or_default().to_owned();
+        let transcript = req.transcript.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let cwd = req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let is_panel_owned = place == "panel" && matches!(provider, "antigravity" | "codex" | "grok");
+        let pid_start = req.pid.and_then(crate::program::process_start);
+        let state_dir = self.state.clone();
+        self.tx(|tx| {
+            let existing: Option<(u32, String, String, String, u32, String)> = query_opt(
+                tx,
+                "SELECT id,state,provider,place,attempt,attention FROM tasks WHERE session=?1 ORDER BY updated DESC, id DESC LIMIT 1",
+                [session],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )?;
+            if let Some((id, state, cur_provider, cur_place, attempt, cur_attention)) = existing {
+                if let Some(t) = &clean_title {
+                    if fact(tx, id, "untitled")?.is_some() {
+                        exec_c(tx, "UPDATE tasks SET title=?1 WHERE id=?2", params![t, id])?;
+                        exec_c(tx, "DELETE FROM facts WHERE task=?1 AND key='untitled'", [id])?;
+                        insert_event(tx, id, "title", t)?;
+                    }
+                }
+                if let Some(tp) = &transcript { set_fact(tx, id, "transcript.path", tp)?; }
+                let owned_by_lock = try_owner(&state_dir, id)?.is_none();
+                if matches!(state.as_str(), "starting" | "running") && owned_by_lock {
+                    return Ok(AdoptResult::AlreadyLive { id });
+                }
+                let panel_target = cur_place == "panel" && matches!(cur_provider.as_str(), "antigravity" | "codex" | "grok");
+                if panel_target {
+                    if matches!(state.as_str(), "starting" | "running") || req.is_active() {
+                        return Ok(AdoptResult::NeedsAttach { id, created: false });
+                    }
+                    return Ok(AdoptResult::Unchanged { id });
+                }
+                if matches!(state.as_str(), "starting" | "running") {
+                    let next_line = if cur_attention != attention && !default_line.is_empty() { Some(default_line) } else { None };
+                    exec_c(
+                        tx,
+                        "UPDATE tasks SET attention=?1,line=coalesce(?2,line),pid=coalesce(?3,pid),updated=unixepoch() WHERE id=?4",
+                        params![attention, next_line, req.pid, id],
+                    )?;
+                    set_fact(tx, id, "external.session", "1")?;
+                    if let (Some(pid), Some(st)) = (req.pid, pid_start) {
+                        set_fact(tx, id, "pid.start", &json!({ "pid": pid, "attempt": attempt, "start": st }).to_string())?;
+                    }
+                    return Ok(AdoptResult::Updated { id });
+                }
+                if req.is_active() {
+                    let next_attempt = attempt + 1;
+                    exec_c(
+                        tx,
+                        "UPDATE tasks SET state='running',attempt=?1,pid=?2,exit_code=NULL,attention=?3,line=?4,stopped=0,began=coalesce(began,unixepoch()),flag='',updated=unixepoch() WHERE id=?5",
+                        params![next_attempt, req.pid, attention, default_line, id],
+                    )?;
+                    set_fact(tx, id, "external.session", "1")?;
+                    if let (Some(pid), Some(st)) = (req.pid, pid_start) {
+                        set_fact(tx, id, "pid.start", &json!({ "pid": pid, "attempt": next_attempt, "start": st }).to_string())?;
+                    }
+                    insert_event(tx, id, "state", "reactivated active session")?;
+                    return Ok(AdoptResult::Reactivated { id });
+                }
+                return Ok(AdoptResult::Unchanged { id });
+            }
+            let dismissed = query_opt(tx, "SELECT value FROM prefs WHERE key='dismissed'", [], |r| r.get::<_, String>(0))?
+                .map(|raw| crate::discover::Tombstones::from_json_str(&raw))
+                .unwrap_or_default();
+            if dismissed.contains(session) { return Ok(AdoptResult::Dismissed); }
+            let mut id = tx.query_row("SELECT coalesce(max(id),0) FROM tasks", [], |r| r.get::<_, u32>(0))?.max(mark(tx)?) + 1;
+            while state_dir.join("worktrees").join(id.to_string()).symlink_metadata().is_ok() { id += 1; }
+            let fallback_title = match provider {
+                "antigravity" => "Active Antigravity session",
+                "codex" => "Active Codex session",
+                "grok" => "Active Grok session",
+                _ => "Active Claude session",
+            };
+            let title = clean_title.as_deref().unwrap_or(fallback_title);
+            exec_c(
+                tx,
+                "INSERT INTO tasks(id,title,isolated,state,attempt,pid,updated,prompt,provider,model,effort,account,permission,place,parent,session,attention,line,stopped,created,began,reports,flag,needs) VALUES (?1,?2,0,'running',1,?3,unixepoch(),'',?4,'','',?5,'',?6,NULL,?7,?8,?9,0,unixepoch(),unixepoch(),0,'','')",
+                params![id, title, if is_panel_owned { None } else { req.pid }, provider, account, place, session, attention, default_line],
+            )?;
+            set_mark(tx, id)?;
+            if clean_title.is_none() { set_fact(tx, id, "untitled", "1")?; }
+            set_fact(tx, id, "discovered", "1")?;
+            if let Some(tp) = &transcript { set_fact(tx, id, "transcript.path", tp)?; }
+            if let Some(dir) = &cwd { set_fact(tx, id, "discovered.cwd", dir)?; }
+            insert_event(tx, id, "added", title)?;
+            if is_panel_owned {
+                let at = crate::util::time::now_i64();
+                set_fact(tx, id, "panel.detached", &json!({ "attempt": 1u32, "at": at, "busy": req.is_active() }).to_string())?;
+                Ok(AdoptResult::NeedsAttach { id, created: true })
+            } else {
+                set_fact(tx, id, "external.session", "1")?;
+                if let (Some(pid), Some(st)) = (req.pid, pid_start) {
+                    set_fact(tx, id, "pid.start", &json!({ "pid": pid, "attempt": 1u32, "start": st }).to_string())?;
+                }
+                Ok(AdoptResult::Adopted { id })
+            }
         })
     }
 
@@ -1639,7 +1904,7 @@ impl Board {
             for id in query_vec(tx, "SELECT id FROM tasks WHERE provider=?1 AND session=?2 AND state IN ('starting','running')", params![provider, session], |r| r.get::<_, u32>(0))? {
                 settle(tx, &state_dir, id)?;
             }
-            let Some((id, isolated, attempt, parent)) = query_opt(tx, "SELECT id,isolated,attempt+1,CASE WHEN EXISTS(SELECT 1 FROM tasks p WHERE p.id=tasks.parent AND p.isolated=1) THEN parent END FROM tasks WHERE provider=?1 AND session=?2 AND state IN ('queued','review','failed') ORDER BY updated DESC, id DESC LIMIT 1", params![provider, session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))? else { return Ok(None) };
+            let Some((id, isolated, attempt, parent)) = query_opt(tx, "SELECT id,isolated,attempt+1,CASE WHEN EXISTS(SELECT 1 FROM tasks p WHERE p.id=tasks.parent AND p.isolated=1) THEN parent END FROM tasks WHERE provider=?1 AND session=?2 AND state IN ('queued','review','failed','done') ORDER BY updated DESC, id DESC LIMIT 1", params![provider, session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))? else { return Ok(None) };
             let Some(owner) = try_owner(&state_dir, id)? else { return Ok(None) };
             reset_for_attempt(tx, id, attempt, "resumed in panel", TicketReset::ClaimedEmpty)?;
             Ok(Some(Claim { id, isolated, attempt, parent, _owner: owner }))

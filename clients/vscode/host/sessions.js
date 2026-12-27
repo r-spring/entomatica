@@ -583,7 +583,7 @@ function createSessionsMethods(rt) {
       const terminal = this.openCliTerminal({ name: `#${task.id} ${short(task.title)}`, args, showPreserve: automatic, location: inEditor && vscode.TerminalLocation ? (col !== undefined ? { viewColumn: col, ...(automatic ? { preserveFocus: true } : {}) } : vscode.TerminalLocation.Editor) : undefined });
       if (!terminal) return;
       this.terminalStarts.set(task.id, { terminal, attempt: task.attempt, at: Date.now() });
-      this.terminals.set(task.id, terminal); this.setState();
+      this.terminals.set(task.id, terminal); this.setState(); this.saveReloadState?.();
     },
 
     adoptTerminals() {
@@ -600,6 +600,7 @@ function createSessionsMethods(rt) {
         if (!task || !['running', 'starting'].includes(task.state) || this.terminals.has(id) || [...this.terminals.values()].includes(t)) continue;
         this.terminals.set(id, t); taken += 1;
       }
+      if (taken > 0) this.saveReloadState?.();
       return taken;
     },
 

@@ -98,8 +98,8 @@ async function disconnectGrokPanel(host) {
   return true;
 }
 
-const ownerArgs = (root, id, pid) => ['--project', root, 'panel', String(id), '--window', String(pid)];
-const spawnGrokOwner = (cp, cli, root, id, pid) => cp.spawn(cli, ownerArgs(root, id, pid), { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+const ownerArgs = (root, id, pid, attach = false) => ['--project', root, 'panel', String(id), ...(attach ? ['--attach'] : []), '--window', String(pid)];
+const spawnGrokOwner = (cp, cli, root, id, pid, attach = false) => cp.spawn(cli, ownerArgs(root, id, pid, attach), { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
 function checkSession(id) {
   if (typeof id !== 'string' || !SESSION_RE.test(id) || RESERVED_SESSION_RE.test(id)) throw new Error('This Grok session is not open in this window; open it in the Grok panel first.');
   return id;

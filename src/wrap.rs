@@ -111,8 +111,7 @@ fn adopt(args: &[OsString]) -> Result<AdoptOutcome> {
                 "SELECT id, state, account FROM tasks WHERE provider='claude' AND session=?1 AND state IN ('queued','review','failed','done') ORDER BY updated DESC, id DESC LIMIT 1",
                 [sid_t], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             ).ok();
-            let Some((cid, state, account)) = cand else { return Ok(AdoptOutcome::PassThrough); };
-            if state == "done" { return Ok(AdoptOutcome::PassThrough); }
+            let Some((cid, _state, account)) = cand else { return Ok(AdoptOutcome::PassThrough); };
             if let Err(err) = check_resume_guards(&db, cid, &account) {
                 return Ok(AdoptOutcome::AdoptedFailed(err.context(format!("task #{cid} could not start"))));
             }

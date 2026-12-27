@@ -12,7 +12,7 @@
 use crate::board::{Board, Task};
 use crate::hooks::{self, Told};
 use crate::panel::{
-    adopt_task, brief_note, emit, emit_ready, finalize_end, forward, opened_timeout,
+    adopt_task, brief_note, emit, emit_ready, existing_cwd, finalize_end, forward, opened_timeout,
     prepend_brief_preserving_slash, relay_prompt, request_id_key, spawn_panel_readers, stdout_out,
     validate_ticket, Out, PanelDriver, PanelEnd, RelayOwner, EVERY,
 };
@@ -868,6 +868,29 @@ pub(crate) fn run(db: &mut Board, id: u32, window: u32) -> Result<u8> {
         "{NO_RELAY} ({why:#}). Connect Grok's panel to Entomatica, restart Grok so that it starts again through entomatica-grok, then open task #{id} again. If no editor opens it within two minutes, it returns to Queued"
     ))?;
     run_with_link_pid(db, id, window, &key, link, server_pid, io::stdin(), stdout_out())
+}
+
+pub fn run_attach(db: &mut Board, id: u32, window: u32) -> Result<u8> {
+    home::require(db)?;
+    let (link, server_pid) = connect_pid(window).map_err(|why| anyhow::anyhow!(
+        "{NO_RELAY} ({why:#}). Connect Grok's panel to Entomatica and restart Grok so it runs through entomatica-grok"
+    ))?;
+    let (claim, _same_attempt) = db.attach_panel(id, "grok")?;
+    let _ = db.listens(&claim, "grok");
+    let mut task = db.task(id)?;
+    task.attempt = claim.attempt;
+    let folder = forward(&existing_cwd(db, &task));
+    let opening = Opening { prompt: None, task, folder };
+    let out = stdout_out();
+    emit_ready(&out, &claim, &opening.task, &opening.folder, &forward(&db.project), "", &opening.task.model, MODE, Some(window));
+    let (send, heard) = spawn_panel_readers(link, io::stdin(), out.clone());
+    let end = {
+        let driver = GrokDriver { folder: opening.folder.clone(), ..GrokDriver::default() };
+        let mut owner = RelayOwner::new(db, &claim, send, out.clone(), heard, driver).with_server_pid(server_pid);
+        begin(&mut owner, &opening, &mut false).unwrap_or_else(|e| e)
+    };
+    emit(&out, &finalize_end(db, claim, end, "Grok's panel", false)?);
+    Ok(0)
 }
 
 #[cfg(test)]

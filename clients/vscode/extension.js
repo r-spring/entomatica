@@ -59,7 +59,8 @@ class Client {
       asked: undefined, panel: undefined, ending: new AbortController(), fileRuns: new Set(),
       dictation: undefined, dictationItem: undefined, dictatingShown: false, speechRecorder: undefined,
       agyHost: undefined, agyPanel: undefined, owners: new Map(), panelStarting: new Set(), agyTabs: new Map(), claudeTabs: new WeakMap(),
-      reconcilingPanels: false, agyReconcileWoke: false,
+      reconcilingPanels: false, agyReconcileWoke: false, syncingTabs: false, lastAgySyncAt: 0, lastDiscoverCliAt: 0,
+      panelAttachUnsupported: false, reloadResumeChecked: false, reloadResumeQueue: null, reloadClaudeTimers: new Map(), reloadResumeStartedAt: Date.now(),
       finishLogs: new Map(), finishingIds: new Set(), gradeSkipped: new Set(), finishing: new Map(), finishQueue: Promise.resolve(), goingOn: new Set(),
       conflictsBusy: false, codexSeen: relaySetting(vscode, CODEX_SEC, CODEX_KEY), codexWriting: false, codexShown: '', grokShown: '', codexDone: '', codexLastWhy: '', codexAttemptedAt: 0, grokKept: '',
       horizonAutoAttempted: new Set(), scheduleTaking: new Set(), runReads: new Map(),
@@ -90,6 +91,7 @@ class Client {
       vscode.window.onDidCloseTerminal((c) => this.onTerminalClosed(c)),
       vscode.workspace.onDidChangeWorkspaceFolders(() => { for (const v of this.views) v.title = this.boardName(); this.refresh(); }),
       vscode.workspace.onDidChangeConfiguration((e) => this.onConfigChanged(e)),
+      ...(vscode.window.tabGroups?.onDidChangeTabs ? [vscode.window.tabGroups.onDidChangeTabs(() => { if (!this.gone) this.syncActiveTabs(); })] : []),
     );
   }
   get speechSetup() {
@@ -106,10 +108,12 @@ class Client {
     }
     return this._integrations;
   }
-  resetBoardState() {
+  resetBoardState({ detaching = false } = {}) {
     for (const w of (this.pendingMoves || new Map()).values()) clearTimeout(w.timer);
     for (const w of (this.pendingFinishes || new Map()).values()) clearTimeout(w.timer);
     for (const t of (this.closing || new Map()).values()) clearTimeout(t);
+    for (const t of (this.reloadClaudeTimers || new Map()).values()) clearTimeout(t);
+    if (this.reloadClaudeTimers) this.reloadClaudeTimers.clear();
     for (const entry of (this.postThrottle || new Map()).values()) clearTimeout(entry.timer);
     if (this.postThrottle) this.postThrottle.clear();
     clearTimeout(this.scheduleTimer); clearTimeout(this.conflictsTimer); clearTimeout(this.reconcileTimer); clearTimeout(this.agyFollow);
@@ -118,10 +122,13 @@ class Client {
     for (const o of [...(this.owners || new Map()).values()]) {
       o.quiet = true;
       for (const w of o.waiters.splice(0)) w.done(undefined);
+      if (detaching && !o.gone && !o.closing) this.tellOwner(o, { detach: true, why: 'Editor window reloading' });
       this.closeOwner(o);
     }
     if (this.owners) this.owners.clear();
-    for (const tab of [...(this.agyTabs || new Map()).values()]) { try { tab.dispose(); } catch { /* closed */ } }
+    if (!detaching) {
+      for (const tab of [...(this.agyTabs || new Map()).values()]) { try { tab.dispose(); } catch { /* closed */ } }
+    }
     if (this.agyTabs) this.agyTabs.clear();
     if (this.finishLogs) this.finishLogs.clear();
     if (this.finishing) this.finishing.clear();
@@ -142,7 +149,7 @@ class Client {
     for (const w of [...this.waiters]) w(true);
     this.waiters.clear();
     this.stopFeed(); this.cancelDictation(); this.ending.abort();
-    this.resetBoardState();
+    this.resetBoardState({ detaching: true });
     if (this._speechSetup) this._speechSetup.dispose();
     if (this.themes) this.themes.dispose();
     if (this.panel) { const p = this.panel; this.panel = undefined; try { p.dispose(); } catch { /* closed */ } }
@@ -338,6 +345,7 @@ class Client {
       modelAsks: new Map(), modelFails: new Map(), limits: undefined, usage: undefined, moved: new Set(),
       pendingMoves: new Map(), pendingFinishes: new Map(), horizonStatus: undefined, closing: new Map(), scheduleTimer: undefined,
       reconcileTimer: undefined, agyFollow: undefined, followingPanels: false, followPanelsAgain: false,
+      syncingTabs: false, lastAgySyncAt: 0, lastDiscoverCliAt: 0, reloadResumeChecked: false, reloadResumeQueue: null,
       scheduleWait: new Map(), scheduleHeld: new Map(), scheduleErred: new Set(),
       prCache: null, prSeenByRemote: new Map(), prNewByRemote: new Map(), prRemotes: null, prRemotesAt: 0,
       prReading: false, prWatchOpen: false, prWatchRemote: '', prWatchState: 'open', prNextPollAt: 0,
@@ -809,10 +817,12 @@ function deactivate() {
       const t = setTimer(() => { try { if (!child.killed && child.exitCode === null) child.kill(); } catch { /* gone */ } finish(); }, 800);
     });
   });
+  const saved = c.saveReloadState ? c.saveReloadState(true) : undefined;
   const dict = c.cancelDictation();
   c.dispose();
   // A transcription of files is ended by that; its temporary folder is given a moment to go.
   if (c.fileRuns.size) waits.push(Promise.race([Promise.allSettled([...c.fileRuns]), new Promise((done) => setTimeout(done, 1500))]));
+  if (saved) waits.push(Promise.race([Promise.resolve(saved), new Promise((done) => setTimeout(done, 500))]));
   if (!waits.length) return dict;
   return Promise.allSettled([dict, ...waits]).then(() => undefined);
 }

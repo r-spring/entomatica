@@ -95,7 +95,7 @@ const VER = {
   refining: '0.12.0', paneling: '0.13.0', stopping: '0.14.0', codex: '0.15.0', scheduling: '0.16.0',
   delegating: '0.17.0', pr: '0.21.0', wave5: '0.22.0', grok: '0.22.0', policy: '0.24.0',
   finishVerbose: '0.26.0', codexSharing: '0.28.1', lookParts: '0.30.0', conflictRadar: '0.30.1',
-  finishAutoResolve: '0.30.2', dashTitles: '0.32.0',
+  finishAutoResolve: '0.30.2', dashTitles: '0.32.0', panelAttach: '0.34.2',
 };
 const LIM = {
   longPrompt: 1000, look: 512 << 10, pref: 64 << 10, theme: 64 << 10, prompt: 64 << 10,
@@ -111,7 +111,9 @@ const MS = {
   takeEarly: 5000, timerMost: 3600000, startSeen: 15000, finishStop: 30000, panelTtl: 6000,
   goOnOpen: 60000, goOnSettle: 1500, goOnSeen: 5000, pendingFinishTtl: 20 * 60 * 1000,
   prInitialDelay: 4000, prOpenInterval: 30000, prMinPoll: 10000, prRemotesTtl: 60000,
+  discoverPoll: 5000, discoverCliPoll: 10000, reloadResumeTtl: 5 * 60 * 1000, reloadClaudeGrace: 1500,
 };
+const RELOAD_STATE_KEY = 'entomatica.reloadResume';
 const RE = {
   pref: /^ui\.[a-z0-9._-]{1,61}$/, refineId: /^[A-Za-z0-9-]{1,40}$/,
   stopCannot: /cannot take a stop from the board/, stopNoOwner: /has no owner/,
@@ -709,6 +711,44 @@ function createRuntime({ vscode, defaultRoot, gradePart = 'msg.grade' }) {
   };
 }
 
+function matchesWorkspaceFolder(folder, root, platform = process.platform) {
+  if (!folder || !root) return false;
+  const base = agy.normalFolder(root, platform), cand = agy.normalFolder(folder, platform);
+  if (!base || !cand) return false;
+  if (cand === base) return true;
+  if (!cand.startsWith(base + '/')) return false;
+  const rel = cand.slice(base.length + 1);
+  if (rel === '.entomatica' || rel.startsWith('.entomatica/')) return rel.startsWith('.entomatica/worktrees/') || rel.startsWith('.entomatica/wt/');
+  if (rel === '.entomatical' || rel.startsWith('.entomatical/')) return rel.startsWith('.entomatical/worktrees/') || rel.startsWith('.entomatical/wt/');
+  return true;
+}
+
+function selectActiveAgyConversations(all, root, platform = process.platform, openTabs = new Set()) {
+  if (!(all instanceof Map) || !root) return [];
+  const hasOpen = (id) => (openTabs instanceof Map || openTabs instanceof Set ? openTabs.has(id) : false);
+  const inRepo = (c) => Boolean(c && Array.isArray(c.folders) && c.folders.some((f) => matchesWorkspaceFolder(f, root, platform)));
+  const hasWorkspaceAncestor = (id, c) => {
+    const seen = new Set([id]);
+    if (c.root && !seen.has(c.root) && inRepo(all.get(c.root))) return true;
+    for (let cur = c.parent; cur && !seen.has(cur); cur = all.get(cur)?.parent) {
+      seen.add(cur);
+      if (inRepo(all.get(cur))) return true;
+    }
+    return false;
+  };
+  const out = [];
+  for (const [id, conv] of all.entries()) {
+    if (!conv || conv.killed) continue;
+    const open = hasOpen(id);
+    const active = Boolean(conv.running || conv.waiting);
+    if (!active && !open) continue;
+    if (!open && !inRepo(conv)) continue;
+    if (!open && (conv.parent || conv.root) && hasWorkspaceAncestor(id, conv)) continue;
+    out.push({ id, conv, active, open });
+  }
+  return out;
+}
+
 module.exports = {
   PAGE, PART_LIST, PARTS, safeInlineJson, PART_LIST_JSON, LAZY_JSON, SETTINGS_HERE,
   WINDOWS, VIEW, DICTATE_TERMINAL, SKIP_SHELL_ASKED, RUNNABLE, SHELL_FREE, BUNDLED_BINS,
@@ -720,7 +760,7 @@ module.exports = {
   MAX_PR_SEEN, MAX_MOVED, MAX_RUN_READS, CLAUDE_EXT, OPEN_PANEL, WRAPPER_SEC, WRAPPER_KEY,
   BYPASS_KEY, CODEX_EXT, CODEX_SEC, CODEX_KEY, CODEX_EDITOR, CODEX_BEFORE,
   TRANSCRIPT_SCHEME, BASE_SCHEME, HORIZON_SETTING, PR_REFRESH_SETTING, PR_REFRESH_DEFAULT,
-  HORIZON_CHOICES, POLICY_PREF_MAP, PRESET_BAD_KEYS, VER, LIM, MS, RE, PANEL_SPECS, LANE_MAP,
+  HORIZON_CHOICES, POLICY_PREF_MAP, PRESET_BAD_KEYS, VER, LIM, MS, RE, RELOAD_STATE_KEY, PANEL_SPECS, LANE_MAP,
   AGY_ORCH_EFFORTS, BESIDE, ALL_SINK_TYPES, DEFER_WHEN_HIDDEN,
   saysOpen, laneOf, isExec, positive, checkCount, idValidator, short, providerName, word, stable,
   numbered, deliveryTurns, turnsWords, validProfileName, validNonFlag, baseMatches, isOurCommand,
@@ -731,5 +771,5 @@ module.exports = {
   safeAttachName, decodeAttachment, attachmentsFolderAsync, writeAttachmentAsync, taskList,
   checkList, noticeOf, promptOf, refineResultOf, refineAnswersOf, modelsOf, signInOf,
   transcriptOf, viewTypeOf, isClaudeTab, labelFits, versionInAsync, newerInstalledAsync,
-  syncCoveredBy, sinkVisible, horizonResumeCmd, atLeast, createRuntime,
+  syncCoveredBy, sinkVisible, horizonResumeCmd, atLeast, matchesWorkspaceFolder, selectActiveAgyConversations, createRuntime,
 };

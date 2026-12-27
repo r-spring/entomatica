@@ -1252,13 +1252,42 @@ fn cmd_delegate(db: &mut Board, args: &[OsString]) -> Result<()> {
 
 fn cmd_panel(db: &mut Board, args: &[OsString]) -> Result<u8> {
     user_only("opens a task in a provider's panel")?;
-    let (o, id) = Opts::parse_id(args, &["window"], &[], "panel ID [--window PID]")?;
+    let (o, id) = Opts::parse_id(args, &["window"], &["attach"], "panel ID [--window PID] [--attach]")?;
     let win = || o.opt_num::<u32>("window", "Use panel ID --window PID, the process id of the editor window's extension host");
+    let attach = o.has("attach");
     match db.provider(id).context("Unknown task")?.as_str() {
-        "codex" => codex_panel::run(db, id, win()?),
-        "grok" => grok_panel::run(db, id, win()?.context("Use panel ID --window PID for a Grok panel task")?),
-        _ => panel::run(db, id),
+        "codex" => if attach { codex_panel::run_attach(db, id, win()?) } else { codex_panel::run(db, id, win()?) },
+        "grok" => {
+            let pid = win()?.context("Use panel ID --window PID for a Grok panel task")?;
+            if attach { grok_panel::run_attach(db, id, pid) } else { grok_panel::run(db, id, pid) }
+        }
+        _ => if attach { panel::run_attach(db, id) } else { panel::run(db, id) },
     }
+}
+
+fn cmd_adopt(db: &mut Board, args: &[OsString]) -> Result<()> {
+    user_only("adopts a running session onto the board")?;
+    home::require(db)?;
+    let usage = "adopt --provider P --session S [--place PL] [--state running|needs-input|review] [--title T] [--cwd DIR] [--account A] [--transcript PATH] [--pid N] [--json]";
+    let o = Opts::parse_empty(args, &["provider", "session", "place", "state", "title", "cwd", "account", "transcript", "pid"], &["json"], usage)?;
+    let provider = o.get("provider").context("Use --provider claude|codex|grok|antigravity")?;
+    let session = o.get("session").context("Use --session SESSION_ID")?;
+    let place = o.get("place").unwrap_or_else(|| if provider == "antigravity" { "panel".to_owned() } else { "terminal".to_owned() });
+    let status = o.get("state").unwrap_or_else(|| "running".to_owned());
+    let pid = o.opt_num::<u32>("pid", "Use --pid N")?;
+    let res = db.adopt_session(&crate::board::AdoptRequest {
+        provider, session, place, status,
+        title: o.get("title"), cwd: o.get("cwd"), account: o.get("account"), transcript: o.get("transcript"), pid,
+    })?;
+    emit(o.has("json"), &res, || match &res {
+        crate::board::AdoptResult::AlreadyLive { id } => format!("#{id} is already live"),
+        crate::board::AdoptResult::NeedsAttach { id, created } => format!("#{id} ready to attach{}", if *created { " (added)" } else { "" }),
+        crate::board::AdoptResult::Adopted { id } => format!("#{id} adopted"),
+        crate::board::AdoptResult::Updated { id } => format!("#{id} updated"),
+        crate::board::AdoptResult::Reactivated { id } => format!("#{id} reactivated"),
+        crate::board::AdoptResult::Unchanged { id } => format!("#{id} unchanged"),
+        crate::board::AdoptResult::Dismissed => "Session was dismissed".to_owned(),
+    })
 }
 
 fn cmd_report(db: &mut Board, args: &[OsString]) -> Result<()> {
@@ -1509,8 +1538,17 @@ fn cmd_delete(db: &mut Board, args: &[OsString]) -> Result<()> {
         let outcome = if discarded { "discarded" } else if checks == "passed" || (state == "done" && reviewed) { "passed" } else if checks == "failed" { "failed" } else { "unverified" };
         activity::OutcomeTombstone { id, source, outcome: outcome.to_owned(), checks, reviewed, at: now_i64() }
     });
+    let deleted_session: Option<String> = db.conn().query_row(
+        "SELECT session FROM tasks WHERE id=?1 AND session<>''", [id], |r| r.get(0),
+    ).ok();
     horizon::observe_deleted_warn(db, id);
     db.delete(id)?;
+    if let Some(sid) = deleted_session {
+        if let Ok(mut t) = tombstones_pref(db) {
+            t.dismiss(&sid);
+            if let Ok(raw) = t.to_json_string() { let _ = db.set_pref("dismissed", &raw); }
+        }
+    }
     if let Some(tomb) = tombstone { let _ = activity::append_tombstone(db.state_dir(), &tomb); }
     println!("#{id} deleted. Its branch and folder, if any, were left alone.");
     Ok(())
@@ -2268,6 +2306,7 @@ fn command() -> Result<u8> {
         "close" => { let (_, id) = Opts::parse_id(args, &[], &[], "close ID")?; delegated_op(&mut db, id, "closes a task", "Closed", ": its work was in already", |db| { println!("{}", finish::close(db, id)?); Ok(()) })?; }
         "delegate" => cmd_delegate(&mut db, args)?,
         "panel" => return cmd_panel(&mut db, args),
+        "adopt" => cmd_adopt(&mut db, args)?,
         "send" => { let (o, id) = Opts::parse_id(args, &["text", "text-file"], &[], "send ID --text T")?; leave(&mut db, id, &o.text("text")?.context("Use --text or --text-file")?)?; }
         "reference" => { let o = Opts::parse(args, &[], &[])?; ensure!(matches!(o.rest.len(), 1 | 2), "Use reference ID [STAMP]"); print_pretty(&recall::reference(&mut db, target(&o.rest[0])?, o.rest.get(1).map(String::as_str))?)?; }
         "report" => cmd_report(&mut db, args)?,
@@ -2343,8 +2382,9 @@ fn command() -> Result<u8> {
         "vault" => cmd_vault(&db, args)?,
         "context" => cmd_context(&db, args)?,
         "discover" => {
-            let o = Opts::parse(args, &[], &["json"])?;
-            let r = discover::discover_sessions(&db.project, &discover::DiscoverConfig::for_machine(), &db.sessions()?, &tombstones_pref(&db)?);
+            let o = Opts::parse(args, &[], &["json", "include-inactive"])?;
+            let tracked = if o.has("include-inactive") { db.active_owned_sessions()? } else { db.sessions()? };
+            let r = discover::discover_sessions(&db.project, &discover::DiscoverConfig::for_machine(), &tracked, &tombstones_pref(&db)?);
             if !o.has("json") { for w in &r.warnings { eprintln!("Warning: {w}"); } }
             emit(o.has("json"), &r, || if r.sessions.is_empty() { "No untracked provider sessions found in this folder.".to_owned() } else { r.sessions.iter().map(|s| format!("{:?}  {}  {}", s.provider, s.session_id, s.title.as_deref().unwrap_or(""))).collect::<Vec<_>>().join("\n") })?;
         }

@@ -65,16 +65,19 @@ function createFeedMethods(rt) {
         'Every extension in this window restarts.', 'Terminals and the tasks running in them keep running.',
         this.stopping() ? 'Reloading the window instead would close those terminals, and that ends the task in each.' : '',
         'A conversation in Claude\u2019s panel that is in the middle of a turn is interrupted.',
-        has('antigravity') ? 'A task this window opened in Antigravity\u2019s panel is no longer followed: the board shows that the window went away, its conversation may go on in the panel, and Resume on its card carries it on.' : '',
+        has('antigravity') ? 'Tasks open in Antigravity\u2019s panel keep running and re-attach automatically after extensions restart.' : '',
         this.has('codex') ? 'Codex\u2019s panel starts again, through the program chatgpt.cliExecutable names now.' : '',
-        has('codex') ? 'A task this window opened in Codex\u2019s panel ends its attempt: Review if no turn was running, Failed if one was cut off. Resume on its card carries the conversation on.' : '',
+        has('codex') ? 'Tasks open in Codex\u2019s panel detach cleanly and re-attach automatically once Codex starts again.' : '',
         this.has('grok') ? 'Grok\u2019s panel starts again, through the program grok.cliPath names now.' : '',
-        has('grok') ? 'A task this window opened in Grok\u2019s panel ends its attempt: Review if no turn was running, Failed if one was cut off. Resume on its card carries the conversation on.' : '',
+        has('grok') ? 'Tasks open in Grok\u2019s panel detach cleanly and re-attach automatically once Grok starts again.' : '',
         waiting ? `${waiting === 1 ? 'A task waiting' : `${waiting} tasks waiting`} to move on from a usage limit ${waiting === 1 ? 'is' : 'are'} not moved: use Carry on\u2026 on ${waiting === 1 ? 'its card' : 'their cards'} after.` : '',
         this.jobs.size ? 'A Finish or a run of checks keeps running in its terminal, but this window does not say how it ended.' : '',
         this.signIns.size ? 'A sign-in or sign-out still open in a terminal is not read again when it closes: choose Refresh in Accounts after.' : '',
       ].filter(Boolean).join('\n');
-      if (await this.confirmModal('Restart every extension in this window?', detail, 'Restart extensions')) await vscode.commands.executeCommand('workbench.action.restartExtensionHost');
+      if (await this.confirmModal('Restart every extension in this window?', detail, 'Restart extensions')) {
+        if (this.saveReloadState) await Promise.resolve(this.saveReloadState(true)).catch(() => undefined);
+        await vscode.commands.executeCommand('workbench.action.restartExtensionHost');
+      }
     },
 
     where() {
@@ -120,7 +123,13 @@ function createFeedMethods(rt) {
       if (at.mode !== 'board') { this.stopFeed(); this.forget(); return this.setState({ mode: at.mode, folder: at.folder, error: '' }); }
       if ((this.feed && this.feed.cli !== at.cli) || (this.shownRoot && this.shownRoot !== at.root)) { this.stopFeed(); this.forget(); }
       this.shownRoot = at.root;
-      if (this.feed) { this.ask({ type: 'refresh' }); this.readChat(); return; }
+      if (this.feed) {
+        this.ask({ type: 'refresh' });
+        this.readChat();
+        this.reconcileInterruptedPanels();
+        this.syncActiveTabs(true);
+        return;
+      }
       if (this.pushed === false && this.noFeed === installed(at.cli)) return this.poll();
       this.startFeed(at);
     },
@@ -176,7 +185,9 @@ function createFeedMethods(rt) {
           if (first) for (const known of this.prMessages()) this.post(known);
           if (this.sent === prevSent) this.showStatus();
           this.deliverDue();
+          this.resumeReloadedTasks();
           this.reconcileInterruptedPanels();
+          this.syncActiveTabs();
           this.scheduleConflicts();
           if (this.pendingMoves.size) this.movePending();
           if (this.pendingFinishes.size) this.checkPendingFinishes();
@@ -401,7 +412,9 @@ function createFeedMethods(rt) {
             this.setState({ mode: 'board', folder: at.folder, error: '' });
             if (!unchanged) { this.post({ type: 'board', trusted: this.trusted, board }); this.showStatus(); }
             this.deliverDue();
+            this.resumeReloadedTasks();
             this.reconcileInterruptedPanels();
+            this.syncActiveTabs();
           }
         } while (this.again);
       } finally { this.reading = false; }
@@ -413,6 +426,7 @@ function createFeedMethods(rt) {
       if (this.state && ((this.has('codex') && this.codexPanelState() !== this.codexShown) || (this.has('grok') && this.grokPanelState() !== this.grokShown))) this.setState();
       if (this.trusted && this.codexDone !== this.command && (!this.codexAttemptedAt || Date.now() - this.codexAttemptedAt >= CODEX_COOLDOWN_MS)) this.codexByItself();
       this.maybePollPrs();
+      this.syncActiveTabs();
       if (!this.feed && !this.retry && ([...this.sinks].some(sinkVisible) || this.ticks % 5 === 0)) this.refresh();
     },
   };
