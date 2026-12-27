@@ -1,202 +1,392 @@
-//! Add-on host. Preview never launches code. Hosted activation requires a
-//! separately accepted isolation backend and fresh interactive consent.
-mod codec;
-mod control;
-#[cfg(test)]
-mod counter_test;
-mod grants;
-mod journal;
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_pointer_width = "64"))]
-mod linux;
-mod package;
-mod projection;
-mod session;
-mod transport;
-#[cfg(all(windows, target_arch = "x86_64"))]
-mod windows;
+//! Entomatica native Add-on System v2 facade.
+//!
+//! Protocol 2 replaces the sandboxed v1 counter host with a per-user local Add-on Bus,
+//! explicit persistent per-capability grants, typed per-tier projections, and managed
+//! native companion processes.
 
-pub(crate) use control::{manage, select};
-use crate::{board::Board, home};
-use anyhow::{ensure, Result};
-use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+mod actions;
+mod bus;
+mod codec;
+mod grants;
+mod inspect;
+mod manifest;
+mod projection;
+mod registry;
+mod router;
+mod supervisor;
+
+use anyhow::Result;
 use serde_json::{json, Value};
 use std::io::Read;
+use std::path::Path;
 
-pub(crate) const LIFECYCLE: &str = "task.lifecycle";
-const MAX_BYTES: usize = 65_536;
-const PROTOCOL: u8 = 1;
-const TOPICS: [&str; 5] = [
-    LIFECYCLE,
-    "task.shape",
-    "run.model",
-    "turn.usage",
-    "task.outcome",
-];
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Manifest {
-    id: String,
-    version: String,
-    protocol: u8,
-    requires: Vec<String>,
-    optional: Vec<String>,
-}
+pub(crate) const PROTOCOL: u8 = manifest::PROTOCOL;
 
 pub(crate) fn describe() -> Value {
-    let mut operations = vec!["describe", "inspect", "preview", "verify", "grants", "status", "stop", "revoke", "purge"];
-    if control::AVAILABLE {
-        operations.push("start");
-    }
+    let caps: Vec<Value> = manifest::Capability::ALL
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.as_str(),
+                "tier": c.tier(),
+                "stream": c.is_stream_topic(),
+                "summary": c.summary()
+            })
+        })
+        .collect();
     json!({
-        "protocol": PROTOCOL, "stage": if control::AVAILABLE {"lifecycle-host"} else {"local-preview"}, "executes_code": control::AVAILABLE,
-        "manifest_max_bytes": MAX_BYTES, "known_topics": TOPICS,
-        "preview_topics": [LIFECYCLE], "persistent_grants": false,
-        "operations": operations,
-        "start_available": control::AVAILABLE, "isolation": control::isolation()
+        "protocol": PROTOCOL,
+        "stage": "native-v2",
+        "manifest_max_bytes": manifest::MANIFEST_MAX_BYTES,
+        "max_frame_bytes": codec::MAX_FRAME_BYTES,
+        "platform_target": supervisor::platform_target(),
+        "capabilities": caps,
+        "operations": [
+            "describe", "inspect", "list", "install", "enable", "disable",
+            "start", "stop", "grants", "status", "revoke", "purge-data",
+            "uninstall", "bus"
+        ]
     })
 }
 
-fn valid_id(id: &str) -> bool {
-    id.len() <= 64
-        && id.contains('.')
-        && id.split('.').all(|part| {
-            part.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-                && !part.ends_with('-')
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-}
-
-fn valid_version(version: &str) -> bool {
-    version.split('.').count() == 3
-        && version.split('.').all(|n| {
-            (n == "0" || !n.starts_with('0'))
-                && n.bytes().all(|b| b.is_ascii_digit())
-                && n.parse::<u32>().is_ok()
-        })
-}
-
-pub(crate) fn inspect(reader: impl Read) -> Result<Manifest> {
+pub(crate) fn inspect_manifest(reader: impl Read) -> Result<Value> {
     let mut bytes = Vec::new();
     reader
-        .take((MAX_BYTES + 1) as u64)
+        .take((manifest::MANIFEST_MAX_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= MAX_BYTES, "Manifest exceeds 64 KiB");
-    ensure!(
-        bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{'),
-        "Expected a manifest object"
-    );
-    let m: Manifest = serde_json::from_slice(&bytes).map_err(|_| {
-        anyhow::anyhow!("Invalid manifest JSON or unexpected, missing or duplicate field")
-    })?;
-    ensure!(m.protocol == PROTOCOL, "Unsupported add-on protocol");
-    ensure!(
-        valid_id(&m.id) && valid_version(&m.version),
-        "Invalid add-on ID or version"
-    );
-    let mut seen = std::collections::HashSet::new();
-    for topic in m.requires.iter().chain(&m.optional) {
-        ensure!(
-            TOPICS.contains(&topic.as_str()) && seen.insert(topic),
-            "Unknown or duplicate topic"
-        );
-    }
-    Ok(m)
+    let m = manifest::parse_manifest(&bytes)?;
+    Ok(serde_json::to_value(m)?)
 }
 
-#[must_use]
-const fn allow_preview(trusted: bool, requested: bool, unsupported_required: bool) -> bool {
-    trusted && requested && !unsupported_required
+pub(crate) fn list() -> Result<Value> {
+    registry::list()
 }
 
-pub(crate) fn preview(db: &Board, manifest: &Manifest) -> Result<Value> {
-    let requested = manifest
-        .requires
-        .iter()
-        .chain(&manifest.optional)
-        .any(|t| t == LIFECYCLE);
-    let unsupported = manifest.requires.iter().any(|t| t != LIFECYCLE);
-    ensure!(
-        allow_preview(home::trusted(db)?, requested, unsupported),
-        "Preview requires board trust, a task.lifecycle request and no other required topic"
-    );
-    let counts = lifecycle_counts(db.conn())?;
-    ensure!(home::trusted(db)?, "Board trust revoked");
-    Ok(json!({
-        "protocol": PROTOCOL, "stage": "local-preview", "granted": [LIFECYCLE],
-        "persisted": false, "executed": false, "counts": counts
-    }))
+pub(crate) fn install(dir: &Path) -> Result<Value> {
+    registry::install(dir)
 }
 
-// Only fixed output keys and integer counts cross the boundary. Unknown states
-// fail closed rather than disappearing from totals or becoming output keys.
-fn lifecycle_counts(conn: &Connection) -> Result<std::collections::BTreeMap<&'static str, u64>> {
-    let mut counts = ["queued", "starting", "running", "review", "failed", "done"]
-        .map(|s| (s, 0u64))
-        .into_iter()
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let mut stmt = conn.prepare("SELECT state, count(*) FROM tasks GROUP BY state")?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let state: String = row.get(0)?;
-        let count = counts
-            .get_mut(state.as_str())
-            .ok_or_else(|| anyhow::anyhow!("Unsupported task state"))?;
-        *count = row.get(1)?;
-    }
-    Ok(counts)
+pub(crate) fn enable(
+    id: &str,
+    caps: &[String],
+    all_boards: bool,
+    board_id: Option<&str>,
+    auto_start: bool,
+    retention: Option<&str>,
+) -> Result<Value> {
+    let out = registry::enable(id, caps, all_boards, board_id, auto_start, retention)?;
+    let _ = bus::notify_reload_via_control(id, "updated");
+    Ok(out)
 }
 
-#[cfg(kani)]
-#[kani::proof]
-fn preview_requires_all_conditions() {
-    let (trusted, requested, unsupported) = (kani::any(), kani::any(), kani::any());
-    let allowed = allow_preview(trusted, requested, unsupported);
-    if !trusted || !requested || unsupported {
-        assert!(!allowed);
-    } else {
-        assert!(allowed);
-    }
+pub(crate) fn disable(id: &str) -> Result<Value> {
+    let out = registry::disable(id)?;
+    let _ = bus::notify_reload_via_control(id, "disabled");
+    let _ = supervisor::stop(id);
+    Ok(out)
+}
+
+pub(crate) fn start(id: &str) -> Result<Value> {
+    supervisor::start(id)
+}
+
+pub(crate) fn stop(id: &str) -> Result<Value> {
+    let _ = bus::notify_reload_via_control(id, "stop");
+    supervisor::stop(id)
+}
+
+pub(crate) fn grants(id: Option<&str>) -> Result<Value> {
+    registry::grants(id)
+}
+
+pub(crate) fn status(id: Option<&str>) -> Result<Value> {
+    supervisor::status(id)
+}
+
+pub(crate) fn revoke(id: &str) -> Result<Value> {
+    let out = registry::revoke(id)?;
+    let _ = bus::notify_reload_via_control(id, "revoked");
+    let _ = supervisor::stop(id);
+    Ok(out)
+}
+
+pub(crate) fn purge_data(id: &str) -> Result<Value> {
+    registry::purge_data(id)
+}
+
+pub(crate) fn uninstall(id: &str, delete_data: bool) -> Result<Value> {
+    let _ = bus::notify_reload_via_control(id, "revoked");
+    let _ = supervisor::stop(id);
+    registry::uninstall(id, delete_data)
+}
+
+pub(crate) fn serve_bus() -> Result<Value> {
+    bus::serve_bus()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::addons::projection::Op;
+    use crate::addons::router::StreamEvent;
+    use crate::board::{Board, Endpoint};
+    use crate::home;
+    use crate::wire::{self, Link};
+    use std::io::Write;
+    use std::time::Duration;
+
+    fn send_rpc(link: &mut Link, req: &Value) -> Result<Value> {
+        let frame = codec::encode(req)?;
+        link.send.write_all(&frame)?;
+        link.send.flush()?;
+        let raw = codec::read_frame(&mut link.recv)?;
+        codec::decode(&raw)
+    }
+
+    fn read_next(link: &mut Link) -> Result<Value> {
+        let raw = codec::read_frame(&mut link.recv)?;
+        codec::decode(&raw)
+    }
 
     #[test]
-    fn counter_contract() -> Result<()> {
-        let sample = include_str!("../docs/counter.json");
-        let manifest = inspect(sample.as_bytes())?;
-        assert_eq!(manifest.requires, vec![LIFECYCLE.to_owned()]);
-        assert!(allow_preview(true, true, false));
-        assert!(!allow_preview(false, true, false));
-        assert!(!allow_preview(true, false, false));
-        assert!(!allow_preview(true, true, true));
-        for invalid in [
-            r#"["example.counter","1.0.0",1,["task.lifecycle"],[]]"#.to_owned(),
-            sample.replace("task.lifecycle", "account.read"),
-            sample.replace("task.lifecycle", "task.lifecycle\",\"task.lifecycle"),
-            sample.replacen('{', "{\"protocol\":1,", 1),
-            sample.replacen('{', "{\"command\":\"ignored\",", 1),
-            sample.replace("example.counter", "../counter"),
-            " ".repeat(MAX_BYTES + 1),
-        ] {
-            assert!(inspect(invalid.as_bytes()).is_err());
+    fn bus_v2_end_to_end_auth_stream_tier1_isolation_and_revoke() -> Result<()> {
+        let _guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_home = std::env::var_os("ENTOMATICA_HOME");
+        let tmp_home = tempfile::tempdir()?;
+        let tmp_proj = tempfile::tempdir()?;
+        std::env::set_var("ENTOMATICA_HOME", tmp_home.path());
+
+        let result = (|| -> Result<()> {
+            // No bus.json present -> stop_via_control returns Ok(false).
+            assert!(!bus::stop_via_control()?);
+
+            // Create and trust a disposable board with one task.
+            Board::init(tmp_proj.path(), 2)?;
+            let board = Board::open(tmp_proj.path())?;
+            home::trust(&board)?;
+            let board_id = board.pref("board")?.expect("board id");
+            board.conn().execute(
+                "INSERT INTO tasks(title, prompt, state, provider, model, attempt, isolated, place, attention, line, created, updated, needs, reports) \
+                 VALUES ('Secret title', 'Secret prompt', 'running', 'claude', 'opus', 1, 0, 'panel', 'working', 'private', unixepoch(), unixepoch(), '', 0)",
+                [],
+            )?;
+
+            // Install a Tier-1-only test add-on bundle.
+            let bundle = tempfile::tempdir()?;
+            let manifest_json = json!({
+                "schema": 2,
+                "id": "example.telemetry-probe",
+                "name": "Telemetry Probe",
+                "version": "0.1.0",
+                "description": "End-to-end bus test add-on",
+                "publisher": { "name": "Test Publisher", "ed25519": null },
+                "mode": "companion",
+                "requires": ["telemetry.lifecycle"],
+                "optional": ["board.tasks"],
+                "storage": { "requested": false, "retention_options": ["volatile"], "default_retention": "volatile" }
+            });
+            std::fs::write(
+                bundle.path().join("manifest.json"),
+                serde_json::to_vec_pretty(&manifest_json)?,
+            )?;
+
+            let installed = install(bundle.path())?;
+            assert_eq!(installed["enabled"], false);
+            assert_eq!(installed["unsigned"], true);
+
+            // Grant ONLY Tier-1 telemetry.lifecycle on this single trusted board (NOT board.tasks).
+            let enabled = enable(
+                "example.telemetry-probe",
+                &["telemetry.lifecycle".to_owned()],
+                false,
+                Some(&board_id),
+                false,
+                Some("volatile"),
+            )?;
+            assert_eq!(enabled["enabled"], true);
+            let epoch = enabled["grant_epoch"].as_u64().expect("epoch");
+
+            let ep = Endpoint {
+                name: format!("entomatica-bus-test-{}.sock", wire::secret()?),
+                token: crate::util::hash::random_hex(32)?,
+            };
+            let mut server = bus::BusServer::start(ep.clone())?;
+            assert_eq!(server.endpoint().name, ep.name);
+            assert!(!server.has_subscribers());
+
+            // 1. Reject protocol 1 with unsupported_version.
+            {
+                let s = wire::connect(&ep)?;
+                let _ = s.set_recv_timeout(Some(Duration::from_secs(5)));
+                let mut l = Link::new(s);
+                let resp = send_rpc(
+                    &mut l,
+                    &json!({
+                        "id": "h1",
+                        "method": "hello",
+                        "params": { "protocol": 1, "token": ep.token, "addon_id": "example.telemetry-probe", "version": "0.1.0", "mode": "companion", "nonce": "n1" }
+                    }),
+                )?;
+                assert_eq!(resp["error"]["code"], "unsupported_version");
+            }
+
+            // 2. Reject bad token with unauthorized.
+            {
+                let s = wire::connect(&ep)?;
+                let _ = s.set_recv_timeout(Some(Duration::from_secs(5)));
+                let mut l = Link::new(s);
+                let resp = send_rpc(
+                    &mut l,
+                    &json!({
+                        "id": "h2",
+                        "method": "hello",
+                        "params": { "protocol": 2, "token": "wrong", "addon_id": "example.telemetry-probe", "version": "0.1.0", "mode": "companion", "nonce": "n2" }
+                    }),
+                )?;
+                assert_eq!(resp["error"]["code"], "unauthorized");
+            }
+
+            // 3. Valid hello handshake.
+            let stream = wire::connect(&ep)?;
+            let _ = stream.set_recv_timeout(Some(Duration::from_secs(5)));
+            let mut link = Link::new(stream);
+            let hello_ok = send_rpc(
+                &mut link,
+                &json!({
+                    "id": "h3",
+                    "method": "hello",
+                    "params": { "protocol": 2, "token": ep.token, "addon_id": "example.telemetry-probe", "version": "0.1.0", "mode": "companion", "nonce": "n3" }
+                }),
+            )?;
+            assert_eq!(hello_ok["result"]["protocol"], 2);
+            assert_eq!(hello_ok["result"]["nonce"], "n3");
+            assert_eq!(hello_ok["result"]["grant_epoch"], epoch);
+            assert_eq!(server.active_clients(), 1);
+
+            // 4. boards.list returns only the scoped trusted board.
+            let boards = send_rpc(&mut link, &json!({ "id": "b1", "method": "boards.list", "params": {} }))?;
+            assert_eq!(boards["result"]["boards"].as_array().map(Vec::len), Some(1));
+            assert_eq!(boards["result"]["boards"][0]["board_id"], board_id);
+
+            // 5. Subscribe rejects ungranted Tier-2 topic, accepts Tier-1 topic.
+            let denied = send_rpc(
+                &mut link,
+                &json!({
+                    "id": "s0",
+                    "method": "subscribe",
+                    "params": { "board_id": board_id, "topics": ["board.tasks"] }
+                }),
+            )?;
+            assert_eq!(denied["error"]["code"], "denied");
+
+            let sub = send_rpc(
+                &mut link,
+                &json!({
+                    "id": "s1",
+                    "method": "subscribe",
+                    "params": { "board_id": board_id, "topics": ["telemetry.lifecycle"] }
+                }),
+            )?;
+            let stream_id = sub["result"]["stream"].as_str().expect("stream id").to_owned();
+            assert!(server.has_subscribers());
+
+            // 6. Snapshot returns safe Tier-1 record with zero secret text.
+            let snap = send_rpc(
+                &mut link,
+                &json!({
+                    "id": "sn1",
+                    "method": "snapshot",
+                    "params": { "board_id": board_id, "topic": "telemetry.lifecycle", "limit": 50 }
+                }),
+            )?;
+            let snap_text = snap.to_string();
+            assert!(!snap_text.contains("Secret title"));
+            assert!(!snap_text.contains("Secret prompt"));
+            assert_eq!(snap["result"]["records"].as_array().map(Vec::len), Some(1));
+
+            // 7. Poisoned Tier-2 event pushed to Tier-1 topic MUST be blocked.
+            server.publish_event(&StreamEvent {
+                board_id: board_id.clone(),
+                topic: manifest::Capability::TelemetryLifecycle,
+                op: Op::Upsert,
+                revision: 2,
+                coalesce_key: None,
+                record: json!({
+                    "task_id": "t_bad",
+                    "title": "MUST NOT LEAK",
+                    "prompt": "TOP SECRET"
+                }),
+            });
+
+            // 8. Valid upsert + delete events are delivered in order.
+            server.publish_event(&StreamEvent {
+                board_id: board_id.clone(),
+                topic: manifest::Capability::TelemetryLifecycle,
+                op: Op::Upsert,
+                revision: 2,
+                coalesce_key: None,
+                record: json!({
+                    "task_id": "t_ok",
+                    "event_id": "e_1",
+                    "revision": 2,
+                    "state": "done",
+                    "elapsed_ms": 120
+                }),
+            });
+            server.publish_event(&StreamEvent {
+                board_id: board_id.clone(),
+                topic: manifest::Capability::TelemetryLifecycle,
+                op: Op::Delete,
+                revision: 3,
+                coalesce_key: None,
+                record: json!({
+                    "task_id": "t_ok",
+                    "event_id": "e_1",
+                    "revision": 3
+                }),
+            });
+
+            let ev1 = read_next(&mut link)?;
+            assert_eq!(ev1["method"], "event");
+            assert_eq!(ev1["params"]["op"], "upsert");
+            assert_eq!(ev1["params"]["seq"], 1);
+            assert!(!ev1.to_string().contains("MUST NOT LEAK"));
+
+            let ev2 = read_next(&mut link)?;
+            assert_eq!(ev2["method"], "event");
+            assert_eq!(ev2["params"]["op"], "delete");
+            assert_eq!(ev2["params"]["seq"], 2);
+
+            // 9. ack advances contiguous cursor.
+            let ack = send_rpc(
+                &mut link,
+                &json!({ "id": "a1", "method": "ack", "params": { "stream": stream_id, "seq": 2 } }),
+            )?;
+            assert!(ack["result"]["cursor"].is_string());
+
+            // 10. Revoke bumps epoch and sends grants.changed notification.
+            let revoked = registry::revoke("example.telemetry-probe")?;
+            let new_epoch = revoked["grant_epoch"].as_u64().expect("new epoch");
+            assert!(new_epoch > epoch);
+            server.notify_grants_changed("example.telemetry-probe", new_epoch, "revoked");
+            let changed = read_next(&mut link)?;
+            assert_eq!(changed["method"], "grants.changed");
+            assert_eq!(changed["params"]["reason"], "revoked");
+            assert_eq!(changed["params"]["grant_epoch"], new_epoch);
+
+            // 11. Control shutdown stops bus cleanly.
+            assert!(server.is_running());
+            server.shutdown();
+            assert!(!server.is_running());
+            Ok(())
+        })();
+
+        match prev_home {
+            Some(v) => std::env::set_var("ENTOMATICA_HOME", v),
+            None => std::env::remove_var("ENTOMATICA_HOME"),
         }
-        let conn = Connection::open_in_memory()?;
-        conn.execute_batch(
-            "CREATE TABLE tasks(state TEXT, prompt TEXT);
-            INSERT INTO tasks VALUES ('done','private'), ('done','secret'), ('review','hidden');",
-        )?;
-        assert_eq!(
-            json!(lifecycle_counts(&conn)?),
-            json!({
-                "queued":0,"starting":0,"running":0,"review":1,"failed":0,"done":2
-            })
-        );
-        Ok(())
+        result
     }
 }

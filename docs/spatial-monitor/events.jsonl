@@ -1,4 +1,0 @@
-{"method":"event","params":{"stream":"s1","seq":1,"topic":"task.lifecycle","record":{"task_id":"t1","event_id":"e1","revision":1,"state":"running","elapsed_ms":0}}}
-{"method":"event","params":{"stream":"s1","seq":2,"topic":"task.lifecycle","record":{"task_id":"t2","event_id":"e2","revision":1,"state":"queued","elapsed_ms":0}}}
-{"method":"event","params":{"stream":"s1","seq":3,"topic":"task.lifecycle","record":{"task_id":"t1","event_id":"e1","revision":2,"state":"review","elapsed_ms":8500}}}
-{"method":"event","params":{"stream":"s1","seq":4,"topic":"task.lifecycle","record":{"task_id":"t1","event_id":"e1","revision":2,"state":"review","elapsed_ms":8500}}}

@@ -26,6 +26,7 @@
     { "id": "bar.undo", "name": "Undo clear" },
     { "id": "bar.finishClean", "name": "Finish all clean" },
     { "id": "bar.horizon", "name": "Long Horizon", "css": ".lh-pill" },
+    { "id": "bar.addonPills", "name": "Add-on pills in top bar", "css": "[data-part~=\"bar.addonPills\"], .addon-pill" },
     { "id": "bar.bell", "name": "Bell", "css": "#notif-btn" },
     { "id": "bar.bellBadge", "name": "Unread number on the bell", "css": "#notif-btn .nf-badge" },
     { "id": "bar.chat", "name": "Chat", "css": ".cb-btn" },
@@ -100,6 +101,7 @@
     { "id": "card.peek", "name": "Peek button", "css": ".ea-peek[data-focus-key^=\"peek:\"]:not(.b-pri)" },
     { "id": "card.buttons", "name": "Other buttons (Focus, Start and Stop stay)", "css": ":is(.tile .acts, .cd-acts, .cd-kid, tr.r .acts) > [data-card-action]:not([data-card-action=\"show\"], [data-card-action=\"start\"], [data-card-action=\"stop\"], [data-card-action=\"resolve\"])" },
     { "id": "card.drag", "name": "Drag to change the order" },
+    { "id": "card.addonBadges", "name": "Add-on badges on cards", "css": "[data-part~=\"card.addonBadges\"], .addon-badge" },
 
     { "id": "open.title", "name": "Title", "always": true },
     { "id": "open.now", "name": "Now, with its question", "always": true },
@@ -201,6 +203,7 @@
     { "id": "new.swarm", "name": "Swarm, for Antigravity", "tip": "Left out, a new task starts without it" },
     { "id": "new.summary", "name": "What will run", "css": ".ea-run" },
     { "id": "new.queue", "name": "Queue task", "css": ".queue-task-btn" },
+    { "id": "new.addonAdvisor", "name": "Add-on advisor in New task", "css": "[data-part~=\"new.addonAdvisor\"], .addon-advisor" },
 
     { "id": "acct.manage", "name": "Manage login", "always": true },
     { "id": "acct.tabs", "name": "Tabs, one for each agent", "css": ".ac-tabs" },

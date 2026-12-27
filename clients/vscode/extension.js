@@ -5139,7 +5139,7 @@ const MESSAGE_HANDLERS = {
   agentEntry(m) { return askAgentMsg(this, 'agent_entry', m); },
   look(m, w) { return this.saveLook(m.look, w); },
   lookParts(m, w) { return this.saveLookParts(m, w); },
-  addon(m, w) { return require('./addons').manage(this, vscode, cliPath, m.action, w); },
+  addon(m, w) { return require('./addons').manage(this, vscode, cliPath, m, w); },
   measure(m, w) { return require('./measurement').manage(this, vscode, cliPath, m.action, w); },
   vscodeSettings(_, w) {
     for (const s of this.sinks) if (s.webview === w) s.settingsShown = true;

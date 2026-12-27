@@ -60,6 +60,41 @@ pub fn require(db: &Board) -> Result<()> {
     )
 }
 
+pub(crate) fn list_trusted_boards() -> Result<Vec<(String, PathBuf)>> {
+    let mut boards = Vec::new();
+    for entry in fs::read_dir(folder("boards")?)? {
+        let Ok(entry) = entry else { continue };
+        let file = entry.path();
+        if path::is_symlink_or_reparse(&file) || !file.is_file() { continue; }
+        let Some(board_id) = entry.file_name().into_string().ok().filter(|n| is_hex32(n)) else { continue };
+        let Ok(raw) = fs::read_to_string(&file) else { continue };
+        if raw.is_empty() || !trusted_mark(&file, &raw) { continue; }
+        let project = PathBuf::from(&raw);
+        if !project.is_dir() { continue; }
+        boards.push((board_id, project));
+    }
+    boards.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(boards)
+}
+
+pub(crate) fn addons_data_dir(id: &str) -> Result<PathBuf> {
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 64
+            && !id.contains("..")
+            && !id.starts_with('.')
+            && !id.ends_with('.')
+            && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-'),
+        "Invalid add-on ID"
+    );
+    let data_root = folder("addons")?.join("data");
+    path::ensure_private_dir(&data_root)?;
+    let dir = data_root.join(id);
+    ensure!(!path::is_symlink_or_reparse(&dir), "Refusing to use symlinked add-on data folder");
+    path::ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
 fn sweep_expired_keys(keys_dir: &Path) {
     let now = SystemTime::now();
     let Ok(rd) = fs::read_dir(keys_dir) else { return };

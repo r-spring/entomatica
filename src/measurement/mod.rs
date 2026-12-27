@@ -117,7 +117,7 @@ pub(crate) fn describe() -> Value {
     json!({
         "schema": SCHEMA, "adapter_version": ADAPTER_VERSION, "registry_version": REGISTRY_VERSION,
         "starts": "off", "keeps": "nothing, or 7, 30 or 90 days by choice", "sends": "nothing", "calls_models": false,
-        "delivers_to_addons": false,
+        "delivers_to_addons": "grant-gated",
         "adapters": [
             row(Provider::Codex, "call", json!({
                 "input": "reported, includes cache", "cache_read": "reported", "cache_write": "reported by newer versions",
@@ -160,4 +160,11 @@ pub(crate) fn fields() -> anyhow::Result<Value> {
         "records": examples,
         "not_collected": NOT_COLLECTED,
     }))
+}
+
+/// Export sound kept measurement records for a trusted board as JSON values.
+pub(crate) fn export_board_records(board: &crate::board::Board) -> anyhow::Result<Vec<Value>> {
+    crate::home::require(board)?;
+    let (records, _) = control::Control::of(board)?.store().read()?;
+    records.into_iter().map(|record| serde_json::to_value(record).map_err(Into::into)).collect()
 }

@@ -2051,42 +2051,121 @@ test('a part set in Settings is written by itself, so what a terminal set meanwh
   assert.deepEqual(old.fake.kept.look, { layout: 'table', parts: { 'card.age': false } });
 });
 
-test('Add-ons settings keep selection and consent in the editor and start only a verified foreground command', async (t) => {
-  const s = await open(t), page = s.page(), key = 'a'.repeat(64), digest = 'b'.repeat(64);
-  const picked = { scheme: 'file', fsPath: path.join(scratch, 'counter & example') };
-  const send = (action) => page.tell({ type: 'addon', action, package: 'forged', publisher: 'forged', digest: 'forged', grant: 'turn.usage' });
-  const calls = [], status = { state: 'stopped', topics: [], available: false, private: 'not forwarded' };
-  const pkg = { id: 'example.counter', protocol: 1, version: '1.0.0', publisher: key, digest, requires: ['task.lifecycle'], optional: [], compatible: true };
+test('Add-ons v2 manage list, install, enable, start, stop, revoke, purge-data, uninstall and validate slots and panels', async (t) => {
+  const addonsMod = require('../addons');
+  const s = await open(t), page = s.page();
+  const picked = { scheme: 'file', fsPath: path.join(scratch, 'spatial-monitor-bundle') };
+  const id = 'example.spatial-monitor';
+  const send = (msg) => page.tell({ type: 'addon', ...msg });
+  const calls = [];
+  const sampleAddon = {
+    id, name: 'Spatial Monitor', version: '0.2.0', mode: 'hybrid', state: 'installed',
+    enabled: false, unsigned: true, requires: ['telemetry.lifecycle'], optional: ['ui.panel'],
+    granted: [], panels: [{ id: 'monitor', title: 'Spatial Monitor', entry: 'ui/index.html', placement: 'tab' }],
+    private: 'not forwarded', stderr: 'not forwarded', install_dir: '/hidden/install',
+  };
   s.client.cliJson = async (args) => {
     calls.push(args);
-    return { data: args[1] === 'verify' ? { ...pkg, available: status.available } : status };
+    if (args[1] === 'list') return { data: { addons: [sampleAddon] } };
+    if (args[1] === 'install') return { data: sampleAddon };
+    if (args[1] === 'status') return { data: sampleAddon };
+    return { data: { ...sampleAddon, state: args[1] === 'start' ? 'active' : args[1] === 'revoke' ? 'revoked' : 'stopped', enabled: args[1] === 'enable' || args[1] === 'start' } };
   };
+
   s.vscode.workspace.isTrusted = false;
-  await send('verify');
+  await send({ action: 'list' });
   assert.equal(calls.length, 0);
   s.vscode.workspace.isTrusted = true;
-  await send('status');
-  assert.equal(page.last('addonStatus').status.private, undefined);
-  await send('start');
-  assert.equal(s.shown.dialogs.length, 0);
-  s.answers.push([picked], key);
-  await send('verify');
-  assert.deepEqual(calls.at(-1), ['addons', 'verify', '--package', picked.fsPath, '--publisher', key]);
-  await send('purge');
-  assert.equal(calls.at(-1)[1], 'verify');
-  s.answers.push('Revoke');
-  await send('revoke');
-  assert.deepEqual(calls.at(-1), ['addons', 'revoke']);
-  status.available = true;
-  s.answers.push([picked], key, undefined);
-  await send('start');
+
+  // Invalid id rejected without calling CLI.
+  await send({ action: 'start', id: '../bad' });
+  assert.equal(calls.length, 0);
+
+  // List sanitizes out private/host fields.
+  await send({ action: 'list' });
+  assert.deepEqual(calls.at(-1), ['addons', 'list']);
+  const listed = page.last('addonList').addons[0];
+  assert.equal(listed.id, id);
+  assert.equal(listed.private, undefined);
+  assert.equal(listed.stderr, undefined);
+  assert.equal(listed.install_dir, undefined);
+
+  // Install picks folder via dialog, shows modal, passes only folder path to CLI.
+  s.answers.push([picked]);
+  await send({ action: 'install' });
+  assert.deepEqual(calls.at(-1), ['addons', 'install', picked.fsPath]);
+  assert.equal(s.shown.info.at(-1), 'Add-on installed.');
+
+  // Enable rejects forged capabilities and requires confirmation modal.
+  const beforeEnable = calls.length;
+  await send({ action: 'enable', id, caps: ['forged.cap'] });
+  assert.equal(calls.length, beforeEnable);
+  s.answers.push(undefined);
+  await send({ action: 'enable', id, caps: ['telemetry.lifecycle'] });
+  assert.equal(calls.length, beforeEnable);
+  s.answers.push('Enable');
+  await send({ action: 'enable', id, caps: ['telemetry.lifecycle', 'ui.panel'], allBoards: true, autoStart: true, retention: '30d' });
+  assert.deepEqual(calls.at(-1), ['addons', 'enable', id, '--grant', 'telemetry.lifecycle', '--grant', 'ui.panel', '--all-boards', '--auto-start', '--keep', '30d']);
+
+  // Start calls v2 CLI directly without spawning a foreground terminal.
+  await send({ action: 'start', id });
+  assert.deepEqual(calls.at(-1), ['addons', 'start', id]);
   assert.equal(s.terminals.length, 0);
-  s.answers.push([picked], key, 'Continue in terminal');
-  await send('start');
-  const terminal = s.vscode.window.activeTerminal;
-  assert.equal(terminal.options.shellPath, cliFile);
-  assert.equal(terminal.options.isTransient, true);
-  assert.deepEqual(terminal.options.shellArgs, ['--project', s.root, 'addons', 'start', '--package', picked.fsPath, '--publisher', key, '--grant', 'task.lifecycle', '--digest', digest]);
+
+  // Stop, revoke, purge-data, uninstall require confirmation modals.
+  for (const [action, label] of [['stop', 'Stop'], ['revoke', 'Revoke'], ['purge-data', 'Delete data'], ['uninstall', 'Uninstall']]) {
+    const n = calls.length;
+    s.answers.push(undefined);
+    await send({ action, id });
+    assert.equal(calls.length, n, `${action} cancelled`);
+    s.answers.push(label);
+    await send({ action, id, ...(action === 'uninstall' ? { deleteData: true } : {}) });
+    assert.deepEqual(calls.at(-1), ['addons', action, id, ...(action === 'uninstall' ? ['--delete-data'] : [])]);
+  }
+
+  // validateSlotDescriptor: accepts valid pill & advisor, rejects HTML / javascript: / unknown kind / oversize.
+  assert.deepEqual(addonsMod.validateSlotDescriptor({
+    kind: 'pill', text: '3D · 2 idle', badge: 2, tone: 'neutral', tooltip: '2 idle tasks',
+    action: { type: 'open_panel', panel_id: 'monitor' },
+  }), {
+    kind: 'pill', text: '3D · 2 idle', badge: 2, tone: 'neutral', tooltip: '2 idle tasks',
+    action: { type: 'open_panel', panel_id: 'monitor' },
+  });
+  assert.ok(addonsMod.validateSlotDescriptor({
+    kind: 'advisor', status: 'recommend', headline: 'Use sonnet/medium',
+    rows: [{ label: 'Confidence', value: 'high' }],
+    actions: [{ type: 'accept_suggestion', label: 'Apply' }],
+  }));
+  assert.equal(addonsMod.validateSlotDescriptor({ kind: 'pill', text: '<script>alert(1)</script>' }), null);
+  assert.equal(addonsMod.validateSlotDescriptor({ kind: 'pill', text: 'ok', html: '<b>bad</b>' }), null);
+  assert.equal(addonsMod.validateSlotDescriptor({ kind: 'pill', text: 'javascript:alert(1)' }), null);
+  assert.equal(addonsMod.validateSlotDescriptor({ kind: 'unknown', text: 'nope' }), null);
+  assert.equal(addonsMod.validateSlotDescriptor({ kind: 'badge', text: 'x'.repeat(25) }), null);
+
+  // renderPanelHtml: strict CSP, nonce, theme vars, and path-traversal rejection.
+  const webview = { cspSource: 'vscode-webview://test', asWebviewUri: (u) => `webview:${u.fsPath}` };
+  const nonce = 'testNonceValue123456';
+  const html = addonsMod.renderPanelHtml(
+    { id, name: 'Spatial Monitor', install_dir: path.join(scratch, 'bundle') },
+    { id: 'monitor', title: 'Spatial Monitor', entry: 'ui/index.html' },
+    { '--ea-bg': '#111111', '--ea-bad': 'red; }</style><script>' },
+    webview,
+    nonce,
+  );
+  assert.match(html, /default-src 'none'/);
+  assert.match(html, /connect-src 'none'/);
+  assert.match(html, new RegExp(`script-src 'nonce-${nonce}' vscode-webview://test`));
+  assert.match(html, new RegExp(`<style nonce="${nonce}">`));
+  assert.match(html, new RegExp(`<script nonce="${nonce}">`));
+  assert.match(html, /--ea-bg: #111111;/);
+  assert.doesNotMatch(html, /--ea-bad/);
+  for (const bad of ['../secret.html', 'ui/../secret.html', 'ui\\index.html', '/etc/passwd', 'other/index.html']) {
+    assert.throws(() => addonsMod.renderPanelHtml(
+      { id, install_dir: path.join(scratch, 'bundle') },
+      { id: 'monitor', title: 'Bad', entry: bad },
+      {}, webview, nonce,
+    ));
+  }
 });
 
 test('Measurement settings take only an action from the page and start in a visible terminal once confirmed', async (t) => {

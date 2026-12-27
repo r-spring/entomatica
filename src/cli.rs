@@ -52,9 +52,9 @@ Entomatica   |   a board of interactive agent sessions that needs no editor
 Board
   init [LIMIT] | setup [DIR] [--remote URL] [--no-board] [--json] | trust | limit N
   list [--json] | watch | follow [--events N] | doctor [--json] | report [--json]
-  addons describe | addons inspect < manifest.json | addons preview --grant task.lifecycle < manifest.json
-  addons verify --package DIR --publisher KEY | addons status | grants | stop | revoke | purge
-  addons start --package DIR --publisher KEY --digest SHA256 --grant task.lifecycle (requires isolation)
+  addons describe | addons inspect < manifest.json | addons list | addons install DIR
+  addons enable ID [--grant CAP]... [--all-boards | --board BOARD_ID] [--auto-start] [--keep RETENTION]
+  addons disable ID | start ID | stop ID | grants [ID] | status [ID] | revoke ID | purge-data ID | uninstall ID [--delete-data] | bus
   measure describe | fields | status | pause | resume | stop | delete | export [--events]
   measure start --provider P ... [--read-transcripts] [--count-starts] [--allow-unreviewed] [--keep 7|30|90]
   measure tag ID TAG | measure verdict ID pass|partial|rejected|withdrawn
@@ -2072,34 +2072,74 @@ fn cmd_helpers(db: &Board, args: &[OsString]) -> Result<u8> {
     Ok(0)
 }
 
-fn cmd_addons(args: &[OsString], named: Option<PathBuf>) -> Result<u8> {
-    let usage = "Use addons describe | inspect | preview --grant task.lifecycle | verify --package DIR --publisher KEY | start --package DIR --publisher KEY --digest SHA256 --grant task.lifecycle | status | grants | stop | revoke | purge";
+fn cmd_addons(args: &[OsString]) -> Result<u8> {
+    let usage = "Use addons describe | inspect | list | install DIR | enable ID [--grant CAP]... [--all-boards | --board BOARD_ID] [--auto-start] [--keep RETENTION] | disable ID | start ID | stop ID | grants [ID] | status [ID] | revoke ID | purge-data ID | uninstall ID [--delete-data] | bus";
     let (sub, rest) = parse_sub(args, usage)?;
     match sub {
         "describe" if rest.is_empty() => print_pretty(&crate::addons::describe())?,
-        "inspect" if rest.is_empty() => print_pretty(&crate::addons::inspect(io::stdin().lock())?)?,
-        "preview" if rest.len() == 2 && rest[0] == "--grant" && rest[1] == crate::addons::LIFECYCLE => {
-            user_only("previews an add-on grant")?;
-            let manifest = crate::addons::inspect(io::stdin().lock())?;
-            let db = Board::open_preview(&project(named, false)?)?;
-            print_pretty(&crate::addons::preview(&db, &manifest)?)?;
+        "inspect" if rest.is_empty() => print_pretty(&crate::addons::inspect_manifest(io::stdin().lock())?)?,
+        "list" if rest.is_empty() => print_pretty(&crate::addons::list()?)?,
+        "install" => {
+            user_only("installs add-ons")?;
+            let opts = Opts::parse(rest, &[], &[])?;
+            let dir = opts.one(usage)?;
+            print_pretty(&crate::addons::install(Path::new(dir))?)?;
         }
-        "status" | "grants" | "stop" | "revoke" | "purge" if rest.is_empty() => {
+        "enable" => {
+            user_only("enables add-ons")?;
+            let opts = Opts::parse(rest, &["grant", "board", "keep"], &["all-boards", "auto-start"])?;
+            let id = opts.one(usage)?;
+            ensure!(
+                !(opts.has("all-boards") && opts.given("board")),
+                "Use --all-boards or --board BOARD_ID, not both"
+            );
+            let caps = opts.all("grant");
+            let board_id = opts.get("board");
+            let retention = opts.get("keep");
+            print_pretty(&crate::addons::enable(
+                id,
+                &caps,
+                opts.has("all-boards"),
+                board_id.as_deref(),
+                opts.has("auto-start"),
+                retention.as_deref(),
+            )?)?;
+        }
+        "disable" | "start" | "stop" | "revoke" | "purge-data" => {
             user_only("manages add-ons")?;
-            print_pretty(&crate::addons::manage(&project(named, false)?, sub)?)?;
+            let opts = Opts::parse(rest, &[], &[])?;
+            let id = opts.one(usage)?;
+            let out = match sub {
+                "disable" => crate::addons::disable(id)?,
+                "start" => crate::addons::start(id)?,
+                "stop" => crate::addons::stop(id)?,
+                "revoke" => crate::addons::revoke(id)?,
+                "purge-data" => crate::addons::purge_data(id)?,
+                _ => unreachable!(),
+            };
+            print_pretty(&out)?;
         }
-        "verify" | "start" => {
-            user_only("selects an add-on package")?;
-            let start = sub == "start";
-            let keys = ["package", "publisher", "digest", "grant"];
-            let allowed = &keys[..if start { 4 } else { 2 }];
-            let opts = Opts::parse(rest, allowed, &[])?;
-            ensure!(opts.rest.is_empty() && opts.tail.is_none()
-                && allowed.iter().all(|key| opts.all(key).len() == 1), "{usage}");
-            if start { ensure!(opts.req("grant", usage)? == crate::addons::LIFECYCLE, "denied"); }
-            let dir = PathBuf::from(opts.req("package", usage)?);
-            print_pretty(&crate::addons::select(&project(named, false)?, &dir,
-                &opts.req("publisher", usage)?, opts.get("digest").as_deref())?)?;
+        "grants" | "status" => {
+            user_only("manages add-ons")?;
+            let opts = Opts::parse(rest, &[], &[])?;
+            ensure!(opts.rest.len() <= 1, "{usage}");
+            let id = opts.rest.first().map(String::as_str);
+            let out = if sub == "grants" {
+                crate::addons::grants(id)?
+            } else {
+                crate::addons::status(id)?
+            };
+            print_pretty(&out)?;
+        }
+        "uninstall" => {
+            user_only("uninstalls add-ons")?;
+            let opts = Opts::parse(rest, &[], &["delete-data"])?;
+            let id = opts.one(usage)?;
+            print_pretty(&crate::addons::uninstall(id, opts.has("delete-data"))?)?;
+        }
+        "bus" if rest.is_empty() => {
+            user_only("runs the add-on bus")?;
+            print_pretty(&crate::addons::serve_bus()?)?;
         }
         _ => bail!("{usage}"),
     }
@@ -2170,7 +2210,7 @@ fn command() -> Result<u8> {
     let _ = own_checked()?;
     match cmd {
         "account" => return cmd_account(args),
-        "addons" => return cmd_addons(args, named),
+        "addons" => return cmd_addons(args),
         "measure" => return cmd_measure(args, named),
         "models" => return cmd_models(args),
         "look" => { cmd_look(args)?; return Ok(0); }

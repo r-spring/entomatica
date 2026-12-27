@@ -825,15 +825,6 @@ impl Board {
         Self::open_addon(project, OpenFlags::SQLITE_OPEN_READ_ONLY)
     }
 
-    // Only the engine can open an explicitly approved lifecycle journal.
-    // Never create, upgrade or repair a project as an effect of starting an add-on.
-    pub(crate) fn open_journal(project: &Path) -> Result<Self> {
-        let board = Self::open_addon(project, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        board.db.busy_timeout(Duration::from_millis(50))?;
-        crate::home::require(&board)?;
-        Ok(board)
-    }
-
     fn open_addon(project: &Path, access: OpenFlags) -> Result<Self> {
         let state = project.join(".entomatica");
         local_dir(&state)?;

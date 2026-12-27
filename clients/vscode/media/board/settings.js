@@ -111,7 +111,7 @@ const SETTINGS_OWN_TEXT = {
   start: "default agent provider model effort permission place opens in worktree account ultracode goal swarm new task",
   finish: "finish sync merge push pull delivery branch rebase conflict check review clean",
   panels: "claude codex grok panel extension relay restart connect disconnect",
-  addons: "addons add-ons packages publisher verify start stop access grants revoke delete stored measurements purge isolation lifecycle status",
+  addons: "addons add-ons packages publisher install enable disable start stop panel access grants revoke delete data purge-data uninstall lifecycle status",
   measure: "measurement measure usage tokens calls readings gaps coverage providers transcripts start pause resume stop inspect fields export summary delete kept measurements retention private status",
   folder: "this folder slots limit capability profiles import entomatical turn off board command",
 };
@@ -151,29 +151,61 @@ function folderControls() {
 }
 
 // ---- Add-ons ------------------------------------------------------------------------------------
-const addonRequest = (action) => send("addon", { action });
+const addonRequest = (action, extra) => send("addon", { action, ...extra });
 function addonControls() {
-  const act = (name, action, tip) => button(name, () => addonRequest(action), tip, "b-sec");
-  const status = el("p", { role: "status" }), detail = el("p", { cls: "muted" }), note = el("p", { cls: "muted" });
-  const verify = act("Verify package…", "verify", "Choose a local folder and supply the publisher’s public key. Grants no access.");
-  const start = act("Start…", "start", "Verify a package, review the proposed access and confirm in a visible terminal.");
+  const listEl = el("div", { cls: "col" }), note = el("p", { cls: "muted" }), errEl = el("p", { role: "status", cls: "muted" });
+  const install = button("Install…", () => addonRequest("install"), "Choose a local add-on folder outside your projects. Installs disabled by default.", "b-sec");
+  const refresh = button("Refresh", () => addonRequest("list"), "Read installed add-ons and their status.", "b-sec");
   const sync = () => {
-    const s = state.addon?.status, active = ["starting", "active", "stale", "stopping"].includes(s?.state);
-    verify.disabled = !state.trusted;
-    start.disabled = !state.trusted || s?.available !== true || active || !!s?.cleanup_required;
-    setText(status, s ? [s.id, s.version, s.state].filter(Boolean).join(" · ") : state.addon?.error || "Refresh to check add-on status.");
-    setText(detail, s ? `Grants · ${s.topics} · Retention · ${s.retention}\nIsolation · ${s.isolation} · Lag · ${s.lag ?? "unknown"} · Gaps · ${s.gaps ?? "unknown"}\nLast stop · ${s.last_stop || "none"}` : "");
-    setText(note, s?.cleanup_required ? "Temporary log remains. On a trusted board, choose Delete stored measurements after stopping." :
-      !state.trusted ? "Trust this board before selecting a package." : s?.available === false ?
-      "Hosted execution is unavailable on this platform. You can still verify a package." :
-      "Only task lifecycle can be shared. Starting always requires your approval.");
+    const items = Array.isArray(state.addon?.list) ? state.addon.list
+      : (state.addon?.status?.id ? [state.addon.status] : []);
+    install.disabled = !state.trusted;
+    setText(errEl, state.addon?.error || "");
+    setText(note, !state.trusted
+      ? "Trust this board before installing or enabling add-ons."
+      : "Add-ons stay disabled until you review and grant their capabilities.");
+    if (!items.length) {
+      replaceKids(listEl, el("p", { cls: "muted", text: "No add-ons installed yet. Choose Install… to add a local package." }));
+      return;
+    }
+    const cards = items.map((a) => {
+      const running = ["connecting", "active", "paused", "stale", "starting", "stopping"].includes(a.state);
+      const heading = [a.name || a.id, a.version, a.mode, a.state].filter(Boolean).join(" · ");
+      const tiers = Array.isArray(a.tiers) && a.tiers.length ? `Tiers ${a.tiers.join(",")}` : "No grants";
+      const topics = Array.isArray(a.granted) ? (a.granted.join(", ") || "None") : (a.topics || "None");
+      const meta = [
+        `${tiers} · ${topics}`,
+        `Lag · ${a.lag ?? "unknown"} · Gaps · ${a.gaps ?? "unknown"}`,
+        a.last_stop ? `Last stop · ${a.last_stop}` : "",
+      ].filter(Boolean).join("\n");
+      const headRow = el("div", { cls: "row" },
+        el("strong", { text: heading }),
+        a.unsigned && el("span", { cls: "chip warn", text: "unsigned" }));
+      const detail = el("p", { cls: "muted", text: meta });
+      detail.style.whiteSpace = "pre-line";
+      const panelBtn = Array.isArray(a.panels) && a.panels.length > 0
+        ? button("Open panel", () => addonRequest("open-panel", { id: a.id, panelId: a.panels[0].id }), "Open this add-on’s view inside Entomatica.", "b-sec")
+        : null;
+      const enableBtn = a.enabled
+        ? button("Disable", () => addonRequest("disable", { id: a.id }), "Temporarily suspend this add-on without deleting data.", "b-sec")
+        : button("Enable", () => addonRequest("enable", { id: a.id }), "Review and grant capabilities for this add-on.", "b-sec");
+      enableBtn.disabled = !a.enabled && !state.trusted;
+      const runBtn = running
+        ? button("Stop", () => addonRequest("stop", { id: a.id }), "Stop this running add-on.", "b-sec")
+        : button("Start", () => addonRequest("start", { id: a.id }), "Start this enabled add-on.", "b-sec");
+      runBtn.disabled = !running && (!state.trusted || !a.enabled);
+      return el("div", { cls: "col" }, headRow, detail,
+        el("div", { cls: "row" }, enableBtn, runBtn, panelBtn,
+          button("Revoke…", () => addonRequest("revoke", { id: a.id }), "Withdraw access, bump grant epoch, and stop delivery.", "b-sec"),
+          button("Delete data…", () => addonRequest("purge-data", { id: a.id }), "Remove this add-on’s private data folder.", "b-sec"),
+          button("Uninstall…", () => addonRequest("uninstall", { id: a.id }), "Remove the installed bundle and registry entry.", "b-sec")));
+    });
+    replaceKids(listEl, ...cards);
   };
-  detail.style.whiteSpace = "pre-line";
   sync(); settingsLive.push(sync);
-  return [el("h3", { text: "Add-ons" }), status, detail,
-    el("div", { cls: "row" }, act("Refresh", "status", "Read this board’s latest add-on status."), act("Grants", "grants", "Read the effective grants for this board.")),
-    note, el("div", { cls: "row" }, verify, start, act("Stop", "stop", "End delivery to this add-on.")),
-    el("div", { cls: "row" }, act("Revoke…", "revoke", "Stop delivery and withdraw access."), act("Delete stored measurements…", "purge", "Remove locally retained measurements. Exported copies are unaffected."))];
+  return [el("h3", { text: "Add-ons" }),
+    el("div", { cls: "row" }, refresh, install),
+    errEl, note, listEl];
 }
 
 // ---- Measurement --------------------------------------------------------------------------------
@@ -263,7 +295,7 @@ function settingsFound(words) {
   }
   return out.length ? out : [el("p", { cls: "muted", text: "No setting matches." })];
 }
-function goSettings(id) { settingsAt = id; settingsFind.value = ""; paintSettings(); settingsBody.scrollTop = 0; if (id === "addons") addonRequest("status"); if (id === "measure") measureRequest("status"); }
+function goSettings(id) { settingsAt = id; settingsFind.value = ""; paintSettings(); settingsBody.scrollTop = 0; if (id === "addons") addonRequest("list"); if (id === "measure") measureRequest("status"); }
 function paintSettings() {
   settingsLive = [];
   if (typeof defaultsFields !== "undefined") defaultsFields?.dispose();
@@ -296,7 +328,7 @@ function openSettings(at = "") {
       el("div", { cls: "set-page" }, settingsNav, settingsBody));
   }
   send("vscodeSettings"); paintSettings(); openDialog(eaDialog, { live: true });
-  if (settingsAt === "addons") addonRequest("status");
+  if (settingsAt === "addons") addonRequest("list");
   if (settingsAt === "measure") measureRequest("status");
   settingsNav.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
 }
