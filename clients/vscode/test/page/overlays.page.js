@@ -18,8 +18,9 @@ pageTest('selecting text in a card shows a small button by the text, and leaves 
   const bar = await box(page, '.sel-action');
   assert.ok(bar.width < 260 && bar.height < 60, 'it is ' + bar.width + ' x ' + bar.height);
   assert.equal(await onTop(page, '.sel-action button'), true);
-  const text = await page.evaluate(() => { const r = getSelection().getRangeAt(0).getBoundingClientRect(); return { left: r.left, bottom: r.bottom }; });
-  assert.ok(Math.abs(bar.top - text.bottom) < 12 && Math.abs(bar.left - text.left) < 12, JSON.stringify({ bar, text }));
+  const text = await page.evaluate(() => { const r = getSelection().getRangeAt(0).getBoundingClientRect(); return { left: r.left, top: r.top, bottom: r.bottom }; });
+  // Below the text, or above it where the window ends.
+  assert.ok(Math.min(Math.abs(bar.top - text.bottom), Math.abs(text.top - bar.bottom)) < 12 && Math.abs(bar.left - text.left) < 12, JSON.stringify({ bar, text }));
 });
 
 for (const width of [1200, 360]) {
@@ -67,4 +68,25 @@ pageTest('the list of more targets stays open while the board is drawn again', '
     return !!was && add.options[1] === was;
   });
   assert.equal(stays, true);
+});
+
+pageTest('selecting text copies nothing, and what is selected stays so until Ctrl+C has copied it', 'command=0.28.0&view=editor&layout=lanes', async (page, { sent }) => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.evaluate(() => navigator.clipboard.writeText('what was there'));
+  await page.locator('#board [data-id="7"] button.tt').click();
+  await page.waitForFunction(() => { const y = document.querySelector('.card[data-task="7"] .reply')?.getBoundingClientRect().y, still = y !== undefined && y === window.replyAt; window.replyAt = y; return still; }, null, { polling: 500 });
+  // Three presses take a whole paragraph, as a person does it.
+  await page.locator('.card[data-task="7"] .reply').first().click({ clickCount: 3, position: { x: 40, y: 10 } });
+  const text = await page.evaluate(() => getSelection().toString().trim());
+  assert.ok(text.length > 3);
+  // Longer than the two seconds that a selection used to be kept for, with the board asked to draw meanwhile.
+  await page.waitForTimeout(2300);
+  assert.equal(await page.evaluate(() => { queueRender(); return renderHeld; }), true, 'the board waits');
+  assert.equal(await page.evaluate(() => getSelection().toString().trim()), text);
+  assert.deepEqual([(await sent('copyText')).length, await page.evaluate(() => navigator.clipboard.readText())], [0, 'what was there']);
+  await page.keyboard.press('Control+C');
+  await page.waitForFunction(() => !selectHold.holding() && !renderHeld, null, { polling: 50 });
+  assert.equal((await page.evaluate(() => navigator.clipboard.readText())).trim(), text);
+  // Right-click on it leaves the editor's own menu, with Copy, to come.
+  assert.equal(await page.evaluate(() => { const n = getSelection().anchorNode?.parentElement || document.querySelector('.card[data-task="7"] .reply'); if (getSelection().isCollapsed) getSelection().selectAllChildren(n); return n.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); }), true);
 });

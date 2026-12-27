@@ -51,7 +51,7 @@ function syncLanesContent(container, afterNode, model, group) {
 function makeLanesColumn(key, foldBtn) {
   const { word, cls } = STATUS_INFO[key], badge = countBadge(0);
   const head = el("h2", { cls: "col-h" }, statusIcon(key), el("span", { text: word }), badge, el("span", { cls: "sp" }), foldBtn);
-  const sec = el("section", { cls: `col ${cls}`, ariaLabel: word, data: { lane: key } }, head);
+  const sec = el("section", { cls: `col ${cls}`, ariaLabel: word, data: { lane: key, col: key } }, head);
   holdLane(sec, () => key); return { sec, head, badge };
 }
 const syncLanesColumn = (col, model, g) => { setText(col.badge, String(g.all.length)); syncLanesContent(col.sec, col.head, model, heldLane(g.key, col.sec, g)); };
@@ -60,12 +60,12 @@ function ensureLanesWide(slots) {
   if (slots.wideState) return slots.wideState;
   const cols = el("div", { cls: "cols" }), lanes = new Map(), railBadge = countBadge(0);
   const foldBtn = (lbl, title, key, fn) => Object.assign(attrs(iconButton(lbl, "right", fn), { "aria-expanded": "true", "data-focus-key": `grp:${key}` }), { title });
-  const railBtn = (cls, key, word, title, badge, onclick) => el("button", { cls, ariaLabel: `Show ${word}`, title, data: { focusKey: `grp:${key}` }, attr: { "aria-expanded": "false" }, onclick }, statusIcon(key), el("span", { text: word }), badge);
+  const railBtn = (cls, key, word, title, badge, onclick) => el("button", { cls, ariaLabel: `Show ${word}`, title, data: { focusKey: `grp:${key}`, col: key }, attr: { "aria-expanded": "false" }, onclick }, statusIcon(key), el("span", { text: word }), badge);
   for (const key of STATUS_ORDER) if (key !== "done") {
     const { word, cls } = STATUS_INFO[key], fb = countBadge(0);
     lanes.set(key, {
       ...makeLanesColumn(key, foldBtn(`Fold ${word}`, `Collapse the ${word} column into a narrow strip to make more room.`, key, () => setUi({ folded: [...new Set([...boardUi.folded, key])] }))),
-      emptyRail: el("div", { cls: `rail ${cls}`, ariaLabel: `${word}, 0`, data: { lane: key }, attr: { role: "group" } }, statusIcon(key), el("span", { text: word }), countBadge(0)),
+      emptyRail: el("div", { cls: `rail ${cls}`, ariaLabel: `${word}, 0`, data: { lane: key, col: key }, attr: { role: "group" } }, statusIcon(key), el("span", { text: word }), countBadge(0)),
       foldedRail: railBtn(`rail ${cls}`, key, word, `Expand the ${word} column back into view.`, fb, () => setUi({ folded: boardUi.folded.filter((k) => k !== key) })),
       foldedBadge: fb, filled: false,
     });

@@ -16,18 +16,19 @@ function syncRenderIndexes() {
 }
 const unmountLook = () => { if (mounted) { LOOK_IMPLS[mounted.look]?.unmount?.(mounted.slots); mounted = null; } };
 function mountLook() {
-  const look = currentLook(), mode = currentMode(), impl = LOOK_IMPLS[look];
+  const look = currentLook(), mode = currentMode(), impl = LOOK_IMPLS[look], place = BoardTheme.pageKey(look);
   if (!impl) return null;
   if (!boardPreview) {
     if (lastLook && lastLook !== look) eaNewLook();
     lastLook = look;
   }
-  if (mounted?.look !== look || mounted.mode !== mode) {
+  if (mounted?.look !== look || mounted.mode !== mode || mounted.place !== place) {
     keepFocus(() => {
       unmountLook(); document.body.classList.toggle("ws-active", !!impl.workspace);
       boardRoot.replaceChildren(); boardRoot.dataset.look = look; boardRoot.dataset.mode = mode;
-      const slots = impl.mount(boardRoot, mode), scrollRegions = [...boardRoot.querySelectorAll("[data-scroll]")];
-      trackScrollRegions(scrollRegions); mounted = { look, mode, slots, scrollRegions };
+      const slots = impl.mount(boardRoot, mode); BoardTheme.page(boardRoot);
+      const scrollRegions = [...boardRoot.querySelectorAll("[data-scroll]")];
+      trackScrollRegions(scrollRegions); mounted = { look, mode, place, slots, scrollRegions };
       boardRoot.append(accountsPop, filterPop);
       if (typeof mountChatBoardOverlays === "function") mountChatBoardOverlays(boardRoot);
       if (typeof mountNotifOverlays === "function") mountNotifOverlays(boardRoot);
@@ -81,14 +82,14 @@ function render() {
   if (typeof BoardPr === "object" && BoardPr.sync) BoardPr.sync();
   paintScreens(); syncWatch(); syncDetail(); BoardAgents.paint(); dropLostDictation();
 }
-function queueRender() { if (copyOnSelect.holding()) { renderHeld = true; return; } if (hostFrame === undefined) hostFrame = requestAnimationFrame(() => { hostFrame = undefined; render(); }); }
+function queueRender() { if (selectHold.holding()) { renderHeld = true; return; } if (hostFrame === undefined) hostFrame = requestAnimationFrame(() => { hostFrame = undefined; render(); }); }
 function flushDirectDirty() {
   if (directDirty.screens) { directDirty.screens = false; paintScreens(); }
   if (directDirty.chat) { directDirty.chat = false; if (typeof syncChatBoard === "function") syncChatBoard(); }
   if (directDirty.notif) { directDirty.notif = false; if (typeof syncNotifications === "function") syncNotifications(); }
   BoardAgents.flushDeferred?.();
 }
-copyOnSelect.onRelease(() => { if (renderHeld) { renderHeld = false; queueRender(); } flushDirectDirty(); });
+selectHold.onRelease(() => { if (renderHeld) { renderHeld = false; queueRender(); } flushDirectDirty(); });
 
 function takePrefs(prefs) {
   state = { ...state, prefs: prefs && typeof prefs === "object" ? prefs : {} };
@@ -210,7 +211,7 @@ const DIRECT_MSG = {
     if (!state.screens || typeof state.screens !== "object") state.screens = Object.create(null);
     const id = String(m.id);
     if (id !== "__proto__" && id !== "constructor" && id !== "prototype") state.screens[id] = { text: typeof m.text === "string" ? m.text : "", gone: !!m.gone };
-    if (copyOnSelect.holding()) { directDirty.screens = true; return; }
+    if (selectHold.holding()) { directDirty.screens = true; return; }
     paintScreens();
   },
   carryOnNext: (m) => takeCarryOnNext(m),
@@ -218,7 +219,7 @@ const DIRECT_MSG = {
   horizon: (m) => { const could = grading(); state = { ...state, horizon: m.horizon && typeof m.horizon === "object" ? m.horizon : null }; paintHorizon(); if (grading() !== could) queueRender(); },
   longHorizonInsights: (m) => typeof takeHorizonInsights === "function" && takeHorizonInsights(m),
   longHorizonBackfilled: (m) => typeof takeHorizonBackfill === "function" && takeHorizonBackfill(m),
-  chat: (m) => { state = { ...state, chat: Array.isArray(m.messages) ? m.messages : [] }; if (copyOnSelect.holding()) { directDirty.chat = true; return; } if (typeof syncChatBoard === "function") syncChatBoard(); },
+  chat: (m) => { state = { ...state, chat: Array.isArray(m.messages) ? m.messages : [] }; if (selectHold.holding()) { directDirty.chat = true; return; } if (typeof syncChatBoard === "function") syncChatBoard(); },
   chatFailed: (m) => typeof cbRestoreFailed === "function" && cbRestoreFailed(m),
   planSetupOpen: (m) => typeof BoardPlanSetup === "object" && BoardPlanSetup.open?.(m),
   planPreviewResult: (m) => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPreview) BoardPlanSetup.setPreview(m.preview || null, m.error || null, m.file); },
@@ -238,7 +239,7 @@ window.addEventListener("message", (event) => {
   switch (m.type) {
     case "notifications":
       state = { ...state, notifications: Array.isArray(m.items) ? m.items : [], notificationsUnread: Number.isInteger(m.unread) && m.unread >= 0 ? m.unread : 0 };
-      if (copyOnSelect.holding()) { directDirty.notif = true; return; }
+      if (selectHold.holding()) { directDirty.notif = true; return; }
       if (typeof syncNotifications === "function") syncNotifications();
       return;
     case "peerDraft": if (typeof peerDraftReceive === "function") peerDraftReceive(m); return;

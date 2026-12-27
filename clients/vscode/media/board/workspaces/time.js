@@ -523,7 +523,7 @@ const BoardTime = (() => {
   }
   // Once a second while this workspace is on the page and in sight.
   function every(ui, fn, ms = 1000) {
-    const timer = setInterval(() => { if (ui.signal.aborted) return clearInterval(timer); if (!document.hidden && ui.root.isConnected && !(typeof copyOnSelect !== "undefined" && copyOnSelect.holding())) fn(); }, ms);
+    const timer = setInterval(() => { if (ui.signal.aborted) return clearInterval(timer); if (!document.hidden && ui.root.isConnected && !(typeof selectHold !== "undefined" && selectHold.holding())) fn(); }, ms);
     ui.signal.addEventListener("abort", () => clearInterval(timer));
   }
   const choice = (ui, label, name, items, value, onpick, tip) => el("select", { cls: "tk-choice", ariaLabel: label, title: tip || label, data: { focusKey: `tk-${name}` }, onchange: (e) => onpick(e.target.value) }, items.map(([v, words]) => el("option", { value: String(v), text: words, selected: String(v) === String(value) })));
