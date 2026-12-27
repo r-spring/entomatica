@@ -64,6 +64,7 @@ function createBoardHtmlMethods(rt) {
       if (want('pendingFinishes') && (!greet || flush || this.pendingFinishes.size)) send({ type: 'pendingFinishes', active: this.pendingFinishesSnapshot() });
       if (want('finishLog')) for (const [id, log] of this.finishLogs.entries()) send({ type: 'finishLog', id, log });
       if (want('conflicts') && this.conflicts) send({ type: 'conflicts', conflicts: this.conflicts });
+      if (want('addonSlots') && Array.isArray(this.addonSlots) && this.addonSlots.length) send({ type: 'addonSlots', slots: this.addonSlots });
     },
 
     greet(webview, flush = false) {

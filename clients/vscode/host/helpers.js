@@ -608,7 +608,7 @@ const sinkVisible = (s) => !s || typeof s.visible !== 'function' || s.visible() 
 const ALL_SINK_TYPES = new Set([
   'state', 'board', 'events', 'prStatus', 'prList', 'prefs', 'look', 'accounts', 'limits', 'usage',
   'prompts', 'horizon', 'chat', 'models', 'screen', 'detail', 'agents', 'processes', 'finishing',
-  'pendingFinishes', 'finishLog', 'conflicts',
+  'pendingFinishes', 'finishLog', 'conflicts', 'addonSlots',
 ]);
 const DEFER_WHEN_HIDDEN = new Set([...ALL_SINK_TYPES, 'changes', 'agent_log']);
 

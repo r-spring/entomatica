@@ -67,6 +67,7 @@ class Client {
       contextShown: new Map(), postThrottle: new Map(), legacyChecking: false, historyCache: new Map(), speechKeepCache: undefined,
       folder: context.extension?.extensionUri?.fsPath || context.extensionUri?.fsPath || '',
       extensionId: context.extension?.id || 'r-spring.entomatica', newerSidebar: '', swapped: false,
+      addonPanels: new Map(), addonSlots: [], addonEventLog: [],
     });
     this.running = String(context.extension?.packageJSON?.version || '') || versionIn(this.folder);
     this.bell = new NotificationRingBuffer({ onChange: () => this.post({ type: 'notifications', items: this.bell.list(), unread: this.bell.unreadCount() }) });
@@ -130,6 +131,7 @@ class Client {
     if (this.gradeSkipped) this.gradeSkipped.clear();
     if (this.horizonAutoAttempted) this.horizonAutoAttempted.clear();
     if (this.historyCache) this.historyCache.clear();
+    this.addonSlots = [];
   }
   dispose() {
     this.gone = true;
@@ -144,6 +146,8 @@ class Client {
     if (this._speechSetup) this._speechSetup.dispose();
     if (this.themes) this.themes.dispose();
     if (this.panel) { const p = this.panel; this.panel = undefined; try { p.dispose(); } catch { /* closed */ } }
+    for (const p of [...(this.addonPanels || new Map()).values()]) { try { p.dispose?.(); } catch { /* closed */ } }
+    if (this.addonPanels) this.addonPanels.clear();
     if (this.dictationItem) { this.dictationItem.dispose(); this.dictationItem = undefined; }
     for (const ch of this.channels.values()) { try { ch.dispose?.(); } catch { /* closed */ } }
     this.channels.clear();
@@ -362,6 +366,86 @@ class Client {
       if (!t || !['running', 'starting'].includes(t.state)) { clearTimeout(timer); this.closing.delete(id); }
     }
   }
+  addonThemeVars() {
+    const palette = typeof this.look?.palette === 'string' ? this.look.palette : '';
+    const kind = vscode.window?.activeColorTheme?.kind;
+    const isLight = palette === 'paper' || palette === 'harbour-light'
+      || (!['spruce', 'graphite', 'harbour-dark'].includes(palette) && (kind === 1 || kind === 4));
+    const presets = {
+      paper: { '--ea-bg': '#f2ede2', '--ea-surface': '#fffcf5', '--ea-fg': '#34312b', '--ea-muted': '#665f53', '--ea-border': '#beb29f', '--ea-accent': '#963f26', '--ea-ok': '#076a56', '--ea-warn': '#9d4500', '--ea-err': '#ad242e', '--ea-kind': 'light' },
+      spruce: { '--ea-bg': '#0e1c19', '--ea-surface': '#172d27', '--ea-fg': '#dfede5', '--ea-muted': '#acc6ba', '--ea-border': '#426358', '--ea-accent': '#bce77d', '--ea-ok': '#bce77d', '--ea-warn': '#ffc476', '--ea-err': '#ffa7a3', '--ea-kind': 'dark' },
+      graphite: { '--ea-bg': '#151519', '--ea-surface': '#222229', '--ea-fg': '#e3e3ea', '--ea-muted': '#b5b5c5', '--ea-border': '#484857', '--ea-accent': '#bdaaff', '--ea-ok': '#8adbc3', '--ea-warn': '#ffbc69', '--ea-err': '#ff989f', '--ea-kind': 'dark' },
+    };
+    const base = presets[palette] || (isLight
+      ? { '--ea-bg': '#edf2f6', '--ea-surface': '#ffffff', '--ea-fg': '#243844', '--ea-muted': '#495c6d', '--ea-border': '#8799a7', '--ea-accent': '#075779', '--ea-ok': '#006250', '--ea-warn': '#814400', '--ea-err': '#a62328', '--ea-kind': 'light' }
+      : { '--ea-bg': '#10171f', '--ea-surface': '#1b2632', '--ea-fg': '#e0e8f0', '--ea-muted': '#b4c4d4', '--ea-border': '#566b7d', '--ea-accent': '#9ddcf8', '--ea-ok': '#73ddc5', '--ea-warn': '#ffcf74', '--ea-err': '#ffa69c', '--ea-kind': 'dark' });
+    const vars = { ...base };
+    const parts = isObj(this.look?.parts) ? this.look.parts : null;
+    if (parts) {
+      const hex = /^#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?$/;
+      for (const [partKey, cssKey] of [['color.boardBackground', '--ea-bg'], ['color.cardBackground', '--ea-surface'], ['color.text', '--ea-fg'], ['color.mutedText', '--ea-muted'], ['color.border', '--ea-border'], ['color.accent', '--ea-accent'], ['color.error', '--ea-err']]) {
+        if (typeof parts[partKey] === 'string' && hex.test(parts[partKey])) vars[cssKey] = parts[partKey];
+      }
+    }
+    return vars;
+  }
+  postAddonSlots(slots) {
+    const safe = require('./addons').sanitizeSlotUpdates(slots);
+    this.addonSlots = safe;
+    this.post({ type: 'addonSlots', slots: safe });
+    return safe;
+  }
+  postToAddonPanel(id, panelId, message) {
+    if (!(this.addonPanels instanceof Map) || typeof id !== 'string') return 0;
+    let sent = 0;
+    const frame = { type: 'addonPanelMessage', message };
+    for (const [key, panel] of this.addonPanels.entries()) {
+      if (panelId ? key === `${id}:${panelId}` : key.startsWith(`${id}:`)) {
+        try {
+          if (panel?.webview?.postMessage) {
+            panel.webview.postMessage(frame);
+            sent += 1;
+          }
+        } catch { /* panel disposed */ }
+      }
+    }
+    return sent;
+  }
+  handleAddonEvent(source, ev) {
+    try {
+      if (!isObj(ev) || typeof ev.id !== 'string' || typeof ev.event !== 'string') return undefined;
+      const record = {
+        source,
+        id: ev.id,
+        ...(ev.panelId ? { panelId: ev.panelId } : {}),
+        ...(ev.slotId ? { slotId: ev.slotId } : {}),
+        event: ev.event,
+        payload: isObj(ev.payload) ? ev.payload : {},
+        at: Date.now(),
+      };
+      if (!Array.isArray(this.addonEventLog)) this.addonEventLog = [];
+      this.addonEventLog.push(record);
+      if (this.addonEventLog.length > 100) this.addonEventLog.shift();
+      if (typeof this.onAddonEvent === 'function') {
+        try { this.onAddonEvent(record); } catch { /* listener isolated */ }
+      }
+      if (ev.event === 'open_panel') {
+        const panelId = typeof record.payload.panel_id === 'string'
+          ? record.payload.panel_id
+          : (typeof record.payload.panelId === 'string' ? record.payload.panelId : undefined);
+        return require('./addons').manage(this, vscode, cliPath, { action: 'open-panel', id: ev.id, panelId });
+      }
+      if (ev.event === 'refresh') return this.refresh();
+      const taskId = positive(Number(record.payload.task_id ?? record.payload.taskId));
+      if (ev.event === 'verdict' && taskId && (record.payload.verdict === 'pass' || record.payload.verdict === 'miss')) {
+        return this.gradeTask(taskId, { verdict: record.payload.verdict });
+      }
+      this.panelLog('addons', 'Entomatica: Add-ons', `[${source}] ${ev.id}: ${ev.event}`);
+    } catch { /* never throw from add-on event handling */ }
+    return undefined;
+  }
+  onAddonPanelEvent(ev) { return this.handleAddonEvent('panel', ev); }
+  onAddonSlotEvent(ev) { return this.handleAddonEvent('slot', ev); }
   showStatus() {
     const board = this.state?.mode === 'board' ? this.board : undefined;
     if (!board || !this.part('vscode.statusBar')) return void this.status.hide();

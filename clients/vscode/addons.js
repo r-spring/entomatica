@@ -30,6 +30,9 @@ const CSS_VAR_RE = /^--ea-[a-z0-9-]+$/i;
 const BAD_CSS_VALUE = /[;<>{}]|<\/style|url\s*\(|expression\s*\(/i;
 const HTML_TAG_RE = /<\/?[a-zA-Z!][^>]*>/;
 const BAD_URL_RE = /(?:javascript|vbscript)\s*:|data\s*:\s*text\/html/i;
+const SLOT_MOUNTS = new Set(['bar.pill', 'card.badge', 'composer.advisor', 'composer.action', 'settings.section']);
+const SLOT_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const PANEL_HTML_MAX_BYTES = 256 * 1024;
 
 const CAPABILITIES = Object.freeze({
   'telemetry.lifecycle': [1, 'Observe anonymous task state changes and durations.'],
@@ -287,6 +290,30 @@ function validateSlotDescriptor(desc) {
   }
 }
 
+function sanitizeSlotUpdates(rawSlots) {
+  if (!Array.isArray(rawSlots)) return [];
+  const out = [];
+  for (const item of rawSlots) {
+    if (out.length >= 64) break;
+    if (!isPlainObject(item)) continue;
+    const addonId = item.addonId ?? item.addon_id;
+    const slotId = item.slotId ?? item.slot_id;
+    const mount = item.mount;
+    if (!validId(addonId) || typeof slotId !== 'string' || !SLOT_ID_RE.test(slotId) || !SLOT_MOUNTS.has(mount)) continue;
+    const descriptor = validateSlotDescriptor(item.descriptor);
+    if (!descriptor) continue;
+    const entry = { addonId, slotId, mount, descriptor };
+    const taskId = item.taskId ?? item.task_id;
+    if (taskId !== undefined && taskId !== null && taskId !== '') {
+      const tid = String(taskId).trim();
+      if (/^[1-9]\d{0,8}$/.test(tid)) entry.taskId = tid;
+      else continue;
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
 function resolvePanelEntry(addon, panelDecl) {
   const installDir = addon?.install_dir || addon?.dir;
   const entry = panelDecl?.entry;
@@ -318,18 +345,124 @@ function formatThemeVars(themeCssVars) {
   return lines.join(' ');
 }
 
-function renderPanelHtml(addon, panelDecl, themeCssVars, webview, nonce) {
-  const { target } = resolvePanelEntry(addon, panelDecl);
+function buildBootstrapScript(safeNonce) {
+  return [
+    `<script nonce="${safeNonce}">`,
+    '(() => {',
+    '  const api = typeof acquireVsCodeApi === "function" ? acquireVsCodeApi() : null;',
+    '  const listeners = new Set();',
+    '  window.addEventListener("message", (e) => {',
+    '    const m = e && e.data;',
+    '    if (m && m.type === "addonPanelMessage") listeners.forEach((fn) => fn(m.message));',
+    '  });',
+    '  const post = (event, payload) => {',
+    '    if (!api || typeof event !== "string" || !/^[a-zA-Z0-9._:-]{1,64}$/.test(event)) return;',
+    '    api.postMessage({ type: "addonEvent", event, payload: payload && typeof payload === "object" ? payload : {} });',
+    '  };',
+    '  const emit = (a, b) => {',
+    '    if (typeof a === "string") { post(a, b); return; }',
+    '    if (a && typeof a === "object" && typeof a.type === "string") post(a.type, a);',
+    '  };',
+    '  window.entomaticaAddon = Object.freeze({',
+    '    post,',
+    '    emit,',
+    '    onMessage(fn) { if (typeof fn === "function") listeners.add(fn); return () => listeners.delete(fn); },',
+    '  });',
+    '})();',
+    '</script>',
+  ].join('\n');
+}
+
+function resolveBundleAsset(rawRef, baseDir, realInstall, webview, mkUri) {
+  const ref = String(rawRef || '').trim();
+  if (!ref || ref.includes('\0') || ref.startsWith('/') || ref.startsWith('\\') || ref.startsWith('//')
+    || /^[a-zA-Z]:/.test(ref) || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ref)) {
+    throw new Error(`Disallowed panel asset reference: ${ref.slice(0, 80)}`);
+  }
+  const clean = ref.split(/[?#]/)[0];
+  if (!clean || clean.includes('\\')) {
+    throw new Error(`Invalid panel asset path: ${ref.slice(0, 80)}`);
+  }
+  const resolved = path.resolve(baseDir, clean);
+  const rel = path.relative(realInstall, resolved);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('Panel asset escapes the add-on directory.');
+  }
+  let finalPath = resolved;
+  if (fs.existsSync(resolved)) {
+    finalPath = fs.realpathSync(resolved);
+    const realRel = path.relative(realInstall, finalPath);
+    if (!realRel || realRel.startsWith('..') || path.isAbsolute(realRel)) {
+      throw new Error('Panel asset resolves outside the add-on directory.');
+    }
+  }
+  return webview?.asWebviewUri ? String(webview.asWebviewUri(mkUri(finalPath))) : '';
+}
+
+function renderPanelHtml(addon, panelDecl, themeCssVars, webview, nonce, toUri) {
+  const { uiRoot, target } = resolvePanelEntry(addon, panelDecl);
   const safeNonce = typeof nonce === 'string' && /^[A-Za-z0-9+/=_-]{16,128}$/.test(nonce)
     ? nonce
     : crypto.randomBytes(16).toString('base64');
   const cspSource = String(webview?.cspSource || '');
   const csp = `default-src 'none'; img-src ${cspSource} data: blob:; style-src ${cspSource} 'unsafe-inline'; script-src 'nonce-${safeNonce}' ${cspSource}; font-src ${cspSource}; connect-src 'none';`;
+  const vars = formatThemeVars(themeCssVars);
+  const mkUri = typeof toUri === 'function' ? toUri : (fsPath) => ({ scheme: 'file', fsPath });
+  const bootstrap = buildBootstrapScript(safeNonce);
+
+  if (fs.existsSync(target) && fs.existsSync(uiRoot)) {
+    const installDir = path.resolve(addon.install_dir || addon.dir);
+    const realInstall = fs.realpathSync(installDir);
+    const realUi = fs.realpathSync(uiRoot);
+    const realTarget = fs.realpathSync(target);
+    const relUi = path.relative(realUi, realTarget);
+    if (!relUi || relUi.startsWith('..') || path.isAbsolute(relUi)) {
+      throw new Error('Panel entry resolves outside the add-on ui/ directory.');
+    }
+    const stat = fs.statSync(realTarget);
+    if (stat.isFile()) {
+      if (stat.size > PANEL_HTML_MAX_BYTES) {
+        throw new Error('Panel entry exceeds 256 KiB limit.');
+      }
+      const baseDir = path.dirname(realTarget);
+      let raw = fs.readFileSync(realTarget, 'utf8');
+      raw = raw.replace(/<meta\b[^>]*http-equiv\s*=\s*(?:"Content-Security-Policy"|'Content-Security-Policy'|Content-Security-Policy)[^>]*>/gi, '');
+      raw = raw.replace(/<link\b([^>]*)>/gi, (full, attrs) => {
+        if (!/\brel\s*=\s*(?:"stylesheet"|'stylesheet'|stylesheet(?:\s|$))/i.test(attrs)) return full;
+        const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+        if (!hrefMatch) return full;
+        const ref = hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? '';
+        const uri = resolveBundleAsset(ref, baseDir, realInstall, webview, mkUri);
+        const nextAttrs = attrs.replace(/\bhref\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i, `href="${escapeAttr(uri)}"`);
+        return `<link${nextAttrs}>`;
+      });
+      raw = raw.replace(/<script\b([^>]*)>/gi, (full, attrs) => {
+        const srcMatch = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs);
+        if (!srcMatch) return full;
+        const ref = srcMatch[1] ?? srcMatch[2] ?? srcMatch[3] ?? '';
+        const uri = resolveBundleAsset(ref, baseDir, realInstall, webview, mkUri);
+        const cleaned = attrs
+          .replace(/\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i, `src="${escapeAttr(uri)}"`)
+          .replace(/\s*\bnonce\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+        const sep = cleaned && !/^\s/.test(cleaned) ? ' ' : '';
+        return `<script nonce="${safeNonce}"${sep}${cleaned}>`;
+      });
+      const hostHeadInject = [
+        `<meta http-equiv="Content-Security-Policy" content="${escapeAttr(csp)}">`,
+        `<style nonce="${safeNonce}">:root { ${vars} }</style>`,
+        bootstrap,
+      ].join('\n');
+      if (/<head\b[^>]*>/i.test(raw)) {
+        return raw.replace(/<head\b[^>]*>/i, (m) => `${m}\n${hostHeadInject}`);
+      }
+      return `${hostHeadInject}\n${raw}`;
+    }
+  }
+
   const title = escapeHtml(panelDecl?.title || addon?.name || addon?.id || 'Add-on');
   const addonId = escapeHtml(addon?.id || '');
   const panelId = escapeHtml(panelDecl?.id || '');
-  const vars = formatThemeVars(themeCssVars);
-  const entryUri = webview?.asWebviewUri ? String(webview.asWebviewUri({ scheme: 'file', fsPath: target })) : '';
+  const entryUri = webview?.asWebviewUri ? String(webview.asWebviewUri(mkUri(target))) : '';
 
   return [
     '<!DOCTYPE html>',
@@ -342,23 +475,7 @@ function renderPanelHtml(addon, panelDecl, themeCssVars, webview, nonce) {
     '</head>',
     `<body data-addon-id="${addonId}" data-panel-id="${panelId}" data-entry="${escapeHtml(entryUri)}">`,
     '<div id="entomatica-addon-root"></div>',
-    `<script nonce="${safeNonce}">`,
-    '(() => {',
-    '  const api = typeof acquireVsCodeApi === "function" ? acquireVsCodeApi() : null;',
-    '  const listeners = new Set();',
-    '  window.addEventListener("message", (e) => {',
-    '    const m = e && e.data;',
-    '    if (m && m.type === "addonPanelMessage") listeners.forEach((fn) => fn(m.message));',
-    '  });',
-    '  window.entomaticaAddon = Object.freeze({',
-    '    post(event, payload) {',
-    '      if (!api || typeof event !== "string" || !/^[a-zA-Z0-9._:-]{1,64}$/.test(event)) return;',
-    '      api.postMessage({ type: "addonEvent", event, payload: payload && typeof payload === "object" ? payload : {} });',
-    '    },',
-    '    onMessage(fn) { if (typeof fn === "function") listeners.add(fn); return () => listeners.delete(fn); },',
-    '  });',
-    '})();',
-    '</script>',
+    bootstrap,
     '</body>',
     '</html>',
   ].join('\n');
@@ -368,6 +485,7 @@ function openPanel(client, vscode, addon, panelDecl, themeCssVars = {}) {
   if (!validId(addon?.id)) throw new Error('Invalid add-on id.');
   if (!PANEL_ID_RE.test(panelDecl?.id || '')) throw new Error('Invalid panel id.');
   const { uiRoot, target } = resolvePanelEntry(addon, panelDecl);
+  const installDir = path.resolve(addon.install_dir || addon.dir);
   // Reject symlinks/reparse escapes when opening real files on disk.
   if (fs.existsSync(uiRoot) && fs.existsSync(target)) {
     const realRoot = fs.realpathSync(uiRoot);
@@ -377,6 +495,19 @@ function openPanel(client, vscode, addon, panelDecl, themeCssVars = {}) {
       throw new Error('Panel entry resolves outside the add-on ui/ directory.');
     }
   }
+  const realInstall = fs.existsSync(installDir) ? fs.realpathSync(installDir) : installDir;
+  const extraRoots = ['media', 'lib']
+    .map((sub) => path.join(installDir, sub))
+    .filter((dir) => {
+      try {
+        if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return false;
+        const realDir = fs.realpathSync(dir);
+        const rel = path.relative(realInstall, realDir);
+        return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+      } catch {
+        return false;
+      }
+    });
   const nonce = crypto.randomBytes(16).toString('base64');
   const title = safeStr(panelDecl.title, 64) || addon.name || addon.id;
   const panel = vscode.window.createWebviewPanel(
@@ -386,10 +517,20 @@ function openPanel(client, vscode, addon, panelDecl, themeCssVars = {}) {
     {
       enableScripts: true,
       retainContextWhenHidden: true,
-      localResourceRoots: [vscode.Uri.file(uiRoot)],
+      localResourceRoots: [uiRoot, ...extraRoots].map((dir) => vscode.Uri.file(dir)),
     },
   );
-  panel.webview.html = renderPanelHtml(addon, panelDecl, themeCssVars, panel.webview, nonce);
+  const key = `${addon.id}:${panelDecl.id}`;
+  if (client) {
+    if (!(client.addonPanels instanceof Map)) client.addonPanels = new Map();
+    client.addonPanels.set(key, panel);
+    if (typeof panel.onDidDispose === 'function') {
+      panel.onDidDispose(() => {
+        if (client.addonPanels?.get(key) === panel) client.addonPanels.delete(key);
+      });
+    }
+  }
+  panel.webview.html = renderPanelHtml(addon, panelDecl, themeCssVars, panel.webview, nonce, (fsPath) => vscode.Uri.file(fsPath));
   panel.webview.onDidReceiveMessage((msg) => {
     if (!isPlainObject(msg) || msg.type !== 'addonEvent') return;
     if (!EVENT_RE.test(msg.event || '')) return;
@@ -595,4 +736,4 @@ async function manage(client, vscode, cliPath, message, webview) {
   }
 }
 
-module.exports = { manage, openPanel, validateSlotDescriptor, renderPanelHtml };
+module.exports = { manage, openPanel, validateSlotDescriptor, sanitizeSlotUpdates, renderPanelHtml };

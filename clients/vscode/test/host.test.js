@@ -2177,6 +2177,98 @@ test('Add-ons v2 manage list, install, enable, start, stop, revoke, purge-data, 
   }
 });
 
+test('Add-ons v2 real panel HTML rewriting, localResourceRoots, theme vars, slot sanitization, and event hooks', async (t) => {
+  const addonsMod = require('../addons');
+  const s = await open(t), page = s.page();
+  const id = 'example.spatial-monitor';
+  const bundleDir = fs.mkdtempSync(path.join(scratch, 'addon-real-'));
+  fs.mkdirSync(path.join(bundleDir, 'ui'), { recursive: true });
+  fs.mkdirSync(path.join(bundleDir, 'media'), { recursive: true });
+  fs.mkdirSync(path.join(bundleDir, 'lib'), { recursive: true });
+  fs.writeFileSync(path.join(bundleDir, 'ui', 'style.css'), 'body { color: var(--ea-fg); }');
+  fs.writeFileSync(path.join(bundleDir, 'media', 'app.js'), 'window.entomaticaAddon.emit({ type: "ready" });');
+  fs.writeFileSync(path.join(bundleDir, 'ui', 'index.html'), [
+    '<!DOCTYPE html><html><head>',
+    '<meta http-equiv="Content-Security-Policy" content="default-src *">',
+    '<link rel="stylesheet" href="style.css">',
+    '<script src="../media/app.js"></script>',
+    '</head><body><main>ok</main></body></html>',
+  ].join('\n'));
+  fs.writeFileSync(path.join(bundleDir, 'ui', 'escape.html'), '<html><head><script src="../../escape.js"></script></head><body></body></html>');
+  fs.writeFileSync(path.join(bundleDir, 'ui', 'remote.html'), '<html><head><script src="https://evil.example/a.js"></script></head><body></body></html>');
+
+  const webview = { cspSource: 'vscode-webview://test', asWebviewUri: (u) => `webview:${u.fsPath}` };
+  const nonce = 'realBundleNonce123456';
+  const rendered = addonsMod.renderPanelHtml(
+    { id, name: 'Spatial Monitor', install_dir: bundleDir },
+    { id: 'monitor', title: 'Spatial Monitor', entry: 'ui/index.html' },
+    { '--ea-bg': '#10171f', '--ea-fg': '#e0e8f0', '--ea-bad': 'red; }</style>' },
+    webview,
+    nonce,
+  );
+  assert.doesNotMatch(rendered, /default-src \*/);
+  assert.match(rendered, /default-src 'none'/);
+  assert.match(rendered, /connect-src 'none'/);
+  assert.match(rendered, /--ea-bg: #10171f;/);
+  assert.match(rendered, /--ea-fg: #e0e8f0;/);
+  assert.doesNotMatch(rendered, /--ea-bad/);
+  assert.match(rendered, /href="webview:[^"]*style\.css"/);
+  assert.match(rendered, new RegExp(`<script nonce="${nonce}" src="webview:[^"]*app\\.js">`));
+  assert.match(rendered, /window\.entomaticaAddon = Object\.freeze\(\{\s*post,\s*emit,/);
+  assert.throws(() => addonsMod.renderPanelHtml({ id, install_dir: bundleDir }, { id: 'monitor', entry: 'ui/escape.html' }, {}, webview, nonce));
+  assert.throws(() => addonsMod.renderPanelHtml({ id, install_dir: bundleDir }, { id: 'monitor', entry: 'ui/remote.html' }, {}, webview, nonce));
+
+  // openPanel wires ui/media/lib resource roots, registers in client.addonPanels, forwards messages, and cleans up on dispose.
+  const panels = [];
+  s.vscode.window.createWebviewPanel = (viewType, title, col, options) => {
+    const gone = [], told = [];
+    const p = {
+      viewType, title, col, options, told,
+      webview: { cspSource: 'vscode-webview://test', asWebviewUri: (u) => `webview:${u.fsPath}`, html: '', postMessage: (m) => told.push(m), onDidReceiveMessage: (fn) => ((p.heard = fn), { dispose() {} }) },
+      onDidDispose: (fn) => gone.push(fn),
+      dispose: () => gone.forEach((fn) => fn()),
+    };
+    panels.push(p);
+    return p;
+  };
+  const opened = addonsMod.openPanel(s.client, s.vscode, { id, name: 'Spatial Monitor', install_dir: bundleDir }, { id: 'monitor', title: 'Spatial Monitor', entry: 'ui/index.html' }, s.client.addonThemeVars());
+  const rootNames = opened.options.localResourceRoots.map((u) => path.basename(u.fsPath));
+  assert.deepEqual(rootNames, ['ui', 'media', 'lib']);
+  assert.equal(s.client.postToAddonPanel(id, 'monitor', { hello: 1 }), 1);
+  assert.deepEqual(opened.told.at(-1), { type: 'addonPanelMessage', message: { hello: 1 } });
+  opened.dispose();
+  assert.equal(s.client.postToAddonPanel(id, 'monitor', { hello: 2 }), 0);
+
+  // client.addonThemeVars reflects look palette/color overrides safely.
+  s.client.look = { palette: 'paper', parts: { 'color.accent': '#123456', 'color.text': 'not-a-hex' } };
+  const themeVars = s.client.addonThemeVars();
+  assert.equal(themeVars['--ea-kind'], 'light');
+  assert.equal(themeVars['--ea-bg'], '#f2ede2');
+  assert.equal(themeVars['--ea-accent'], '#123456');
+  assert.equal(themeVars['--ea-fg'], '#34312b');
+
+  // client.postAddonSlots validates descriptors and drops invalid/HTML entries.
+  const safeSlots = s.client.postAddonSlots([
+    { addonId: id, slotId: 'top-pill', mount: 'bar.pill', descriptor: { kind: 'pill', text: '3D · 1 idle', badge: 1, action: { type: 'open_panel', panel_id: 'monitor' } } },
+    { addonId: id, slotId: 'bad-html', mount: 'bar.pill', descriptor: { kind: 'pill', text: '<img src=x onerror=1>' } },
+    { addonId: '../bad', slotId: 'bad-id', mount: 'bar.pill', descriptor: { kind: 'pill', text: 'Nope' } },
+    { addonId: id, slotId: 'card-tag', mount: 'card.badge', taskId: '7', descriptor: { kind: 'badge', text: 'Live', tone: 'ok' } },
+  ]);
+  assert.equal(safeSlots.length, 2);
+  assert.equal(page.last('addonSlots').slots.length, 2);
+  assert.equal(page.last('addonSlots').slots[0].slotId, 'top-pill');
+  assert.equal(page.last('addonSlots').slots[1].taskId, '7');
+
+  // onAddonPanelEvent & onAddonSlotEvent invoke in-memory hook cleanly without throwing.
+  const seenEvents = [];
+  s.client.onAddonEvent = (rec) => seenEvents.push(rec);
+  s.client.onAddonPanelEvent({ id, panelId: 'monitor', event: 'custom.ping', payload: { ok: true } });
+  s.client.onAddonSlotEvent({ id, slotId: 'top-pill', event: 'custom.click', payload: { n: 2 } });
+  assert.equal(seenEvents.length, 2);
+  assert.equal(seenEvents[0].source, 'panel');
+  assert.equal(seenEvents[1].source, 'slot');
+});
+
 test('Measurement settings take only an action from the page and start in a visible terminal once confirmed', async (t) => {
   const s = await open(t), page = s.page();
   const send = (action) => page.tell({ type: 'measure', action, provider: 'forged', providers: ['forged'], keep: 90, args: ['--allow-unreviewed'] });
