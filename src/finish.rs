@@ -7,7 +7,7 @@
 //! Changed: starts no model to resolve conflicts, never stops a session unless asked, runs nothing
 //! out of sight, opens no PR unless `--pr-on-reject`, and pushes only when `--push` is passed.
 use crate::board::Board;
-use crate::session::{attached, branched, clear_leftover, folder, git_dir_fast, plain, said, settled, Git};
+use crate::session::{attached, branched, clear_leftover, drop_flag, folder, git_dir_fast, merge_in_project, plain, release_links, said, settled, Git};
 pub(crate) use crate::session::midway;
 use crate::util::{fsx, path as upath, text as utext, time as utime};
 use crate::{faults, home, program};
@@ -492,7 +492,7 @@ pub(crate) fn merge(worktree: &Path, what: &str, name: &str, branch: &str) -> Re
     let g = Git::new(worktree);
     if g.ok(&["merge-base", "--is-ancestor", what, "HEAD"]) { return Ok(Merged::Already); }
     if !g.ok(&["merge-base", what, "HEAD"]) { return Ok(Merged::UnrelatedHistories(format!("fatal: refusing to merge unrelated histories ({name} and {branch} share no common base commit)"))); }
-    let merged = git_out(worktree, &["merge", "--no-edit", "-m", &format!("Merge {name} into {branch}"), what])?;
+    let merged = git_out(worktree, &["merge", "--ff", "--no-edit", "-m", &format!("Merge {name} into {branch}"), what])?;
     if merged.status.success() { return Ok(Merged::Merged); }
     let (clash, out) = (git_nul(&g, &["diff", "--name-only", "--diff-filter=U", "-z"]).join(", "), said(&merged));
     if midway(worktree) { let _ = git_out(worktree, &["merge", "--abort"]); }
@@ -591,6 +591,15 @@ fn midway_state(worktree: &Path, g: &Git) -> (bool, bool) {
     (non_merge, merging)
 }
 
+/// A new folder that is a Git project of its own, of which git commits a pointer and none of the files.
+/// A submodule that `.gitmodules` names is meant that way.
+fn nested_project(worktree: &Path, state: &str, path: &str) -> bool {
+    if state == "??" { return path.ends_with('/'); }
+    if !state.contains('A') || worktree.join(path).join(".git").symlink_metadata().is_err() { return false; }
+    let known = Git::new(worktree).ask(&["config", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$"]).unwrap_or_default();
+    !known.lines().any(|l| l.split_once(' ').is_some_and(|(_, p)| p == path))
+}
+
 pub(crate) fn commit_loose(worktree: &Path, how: Bringing, message: impl FnOnce(&[String]) -> String) -> Result<Committed> {
     let (shown, g) = (plain(worktree), Git::new(worktree));
     let (non_merge_midway, merging) = midway_state(worktree, &g);
@@ -601,6 +610,8 @@ pub(crate) fn commit_loose(worktree: &Path, how: Bringing, message: impl FnOnce(
     ensure!(unmerged.is_empty(), "These files in {} still hold a conflict: {}", shown.display(), unmerged.join(", "));
     let marked: Vec<&str> = changed.iter().filter(|(s, p)| !s.contains('D') && has_conflict_markers(worktree, p)).map(|(_, p)| p.as_str()).collect();
     ensure!(marked.is_empty(), "These files in {} still contain conflict markers: {}", shown.display(), marked.join(", "));
+    let nested: Vec<&str> = changed.iter().filter(|(s, p)| nested_project(worktree, s, p)).map(|(_, p)| p.trim_end_matches('/')).collect();
+    ensure!(nested.is_empty(), "These new folders in {} are Git projects of their own, and Git would commit only a pointer to each and none of its files: {}. Move them out, add them to .gitignore, or delete the .git inside to commit their files", shown.display(), nested.join(", "));
     if how == Bringing::Finish {
         let secrets: Vec<&str> = changed.iter()
             .filter(|(s, p)| (s == "??" || s.contains(['A', 'R', 'C'])) && secret_like(p))
@@ -628,7 +639,8 @@ pub(crate) fn commit_loose(worktree: &Path, how: Bringing, message: impl FnOnce(
         }
         let files = git_nul(&g, &["diff", "--cached", "--name-only", "-z"]);
         if files.is_empty() && !merging {
-            ensure!(how == Bringing::Delivery, "Nothing could be committed: what changed in {} is inside a folder git treats as a project of its own", shown.display());
+            // Nothing is left either when a new file was staged and then deleted.
+            ensure!(how == Bringing::Delivery || loose(worktree)?.is_empty(), "Nothing could be committed: what changed in {} is inside a folder git treats as a project of its own", shown.display());
             return Ok(Committed { files, skipped });
         }
         let committed = if merging {
@@ -858,7 +870,6 @@ fn is_transient_remove_error(msg: &str) -> bool {
 
 fn remove_worktree_resilient(project: &Path, id: u32, branch: &str, onto: &str, kill_helpers: bool, done: &mut Vec<String>) -> Result<()> {
     let (wt_path, wt_rel) = (folder(project, id), format!(".entomatica/worktrees/{id}"));
-    let clean = wt_path.join(".git").symlink_metadata().is_ok() && loose(&wt_path).is_ok_and(|l| l.is_empty());
     if kill_helpers && cleanup_worktree_helpers(project, id, done) > 0 { thread::sleep(Duration::from_millis(350)); }
     let mut last_err = String::new();
     let delays_ms = [0u64, 350, 800];
@@ -870,15 +881,19 @@ fn remove_worktree_resilient(project: &Path, id: u32, branch: &str, onto: &str, 
         }
         let has_git_link = wt_path.join(".git").symlink_metadata().is_ok();
         if has_git_link {
-            let mut removed = git_out(project, &["worktree", "remove", "--", &wt_rel])?;
-            if removed.status.success() { last_err.clear(); break; }
-            let msg = said(&removed);
-            if clean && msg.to_ascii_lowercase().contains("use --force to delete it") {
-                vlog("worktree has no uncommitted non-ignored work; retrying git worktree remove --force");
-                removed = git_out(project, &["worktree", "remove", "--force", "--", &wt_rel])?;
+            #[cfg(test)]
+            opt_tests::before_removal();
+            // Never with --force: git asks for it only when the folder holds something not committed,
+            // which is then something saved since Finish committed the work.
+            let mut late = release_links(&wt_path, false)?;
+            if late.is_empty() {
+                let removed = git_out(project, &["worktree", "remove", "--", &wt_rel])?;
                 if removed.status.success() { last_err.clear(); break; }
                 last_err = said(&removed);
-            } else { last_err = msg; }
+                late = loose(&wt_path).unwrap_or_default().into_iter().map(|(_, p)| p).collect();
+            }
+            ensure!(late.is_empty(), "The work is in {onto}. These files in {} were saved after Finish committed the work, so the folder was kept: {}{}", plain(&wt_path).display(),
+                late.iter().take(5).cloned().collect::<Vec<_>>().join(", "), if late.len() > 5 { ", ..." } else { "" });
         }
         match clear_leftover(project, id, branch) {
             Ok(true) => { last_err.clear(); break; }
@@ -1005,7 +1020,7 @@ fn steps(db: &mut Board, id: u32, o: &Options, stage: &mut &'static str, done: &
             }
         } else {
             *stage = "bringing the work into the project";
-            let landed = g_proj.out(&["merge", "--no-edit", &branch])?;
+            let landed = merge_in_project(&project, &branch)?;
             if !landed.status.success() {
                 if midway(&project) { let _ = g_proj.out(&["merge", "--abort"]); }
                 bail!("Git could not merge {branch} into {onto}. The project folder is as it was\n{}", said(&landed));
@@ -1026,7 +1041,7 @@ fn steps(db: &mut Board, id: u32, o: &Options, stage: &mut &'static str, done: &
     if cleanup {
         *stage = "removing the task's folder and branch";
         if has_folder { remove_worktree_resilient(&project, id, &branch, &onto, o.kill_helpers, done)?; }
-        let deleted = git_out(&project, &["branch", "-d", "--", &branch])?;
+        let deleted = git_out(&project, &["branch", drop_flag(&project, &branch), "--", &branch])?;
         ensure!(deleted.status.success(), "The work is in {onto} and the folder is removed. Git kept the branch {branch}\n{}", said(&deleted));
         done.push("removed its folder and branch, and pruned worktrees".into());
     } else { done.push("kept its folder and branch".into()); }
@@ -1142,7 +1157,7 @@ pub fn close(db: &mut Board, id: u32) -> Result<String> {
     if !removed.status.success() && !clear_leftover(&project, id, &branch)? {
         return Err(refuse(format!("git kept its folder, {}\n{}", plain(&folder(&project, id)).display(), said(&removed))));
     }
-    let deleted = Git::new(&project).out(&["branch", "-d", "--", &branch])?;
+    let deleted = Git::new(&project).out(&["branch", drop_flag(&project, &branch), "--", &branch])?;
     ensure!(deleted.status.success(), "close: its folder was removed, and git kept the branch {branch}. Nothing was committed or merged\n{}", said(&deleted));
     db.change(id, "finish")?;
     db.record(id, "close", &format!("{branch} was in {onto} already; its folder and branch were removed"))?;
@@ -1156,6 +1171,12 @@ mod opt_tests {
     use crate::board::Fields;
     use crate::session::git;
     use std::env;
+
+    std::thread_local! { static BEFORE_REMOVAL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) }; }
+    // Runs what a test does at the last moment before git is asked to remove a task's folder.
+    pub(super) fn before_removal() {
+        if let Some(act) = BEFORE_REMOVAL.with(|b| b.borrow_mut().take()) { act(); }
+    }
 
     struct EnvGuard {
         key: &'static str,
@@ -1711,5 +1732,216 @@ mod opt_tests {
         releaser.join().unwrap();
         assert!(!wt.exists());
         assert_eq!(db.task(id).unwrap().state, "done");
+    }
+
+    // A task whose session has ended, in Review, with a folder of its own.
+    fn ended_task(project: &Path, db: &mut Board, title: &str) -> (u32, PathBuf) {
+        let id = db.add(Some(title), true, true, &Fields::default()).unwrap();
+        let claim = db.claim(Some(id)).unwrap();
+        let wt = crate::session::checkout(project, &claim).unwrap();
+        db.finished(&claim, Some(0)).unwrap();
+        (id, wt)
+    }
+
+    fn save(dir: &Path, name: &str, text: &str) {
+        let file = dir.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+
+    fn commit(dir: &Path, name: &str, text: &str) {
+        save(dir, name, text);
+        git_ok(dir, &["add", "-f", "--", name]);
+        git_ok(dir, &["commit", "-qm", &format!("Save {name}")]);
+    }
+
+    #[test]
+    fn a_file_saved_while_finish_removes_the_folder_is_kept() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let (id, wt) = ended_task(&project, &mut db, "Saved late");
+        commit(&wt, "work.txt", "work\n");
+        let late = wt.join("late.txt");
+        BEFORE_REMOVAL.with(|b| *b.borrow_mut() = Some(Box::new({ let late = late.clone(); move || fs::write(late, "late\n").unwrap() })));
+
+        let error = finish(&mut db, id, &Options::default()).expect_err("a file saved meanwhile must stop the removal");
+        assert_eq!(fs::read_to_string(&late).unwrap(), "late\n");
+        assert!(format!("{error:#}").contains("late.txt"), "{error:#}");
+
+        finish(&mut db, id, &Options::default()).expect("Finish again should bring the late file in");
+        assert!(!wt.exists());
+        assert_eq!(git_ok(&project, &["show", "main:late.txt"]), "late");
+    }
+
+    #[test]
+    fn a_secret_marked_with_intent_to_add_is_not_committed() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let (id, wt) = ended_task(&project, &mut db, "Intent to add");
+        save(&wt, "work.txt", "work\n");
+        save(&wt, ".env", "KEY=1\n");
+        git_ok(&wt, &["add", "-N", ".env"]);
+
+        let error = finish(&mut db, id, &Options::default()).expect_err("Finish must not commit .env");
+        assert!(format!("{error:#}").contains(".env"), "{error:#}");
+        let delivered = commit_loose(&wt, Bringing::Delivery, |_| "Deliver".into()).unwrap();
+        assert_eq!((delivered.files, delivered.skipped), (vec!["work.txt".to_owned()], vec![".env".to_owned()]));
+        assert_eq!(git_ok(&project, &["log", "--all", "--format=%h", "--", ".env"]), "");
+        assert_eq!(fs::read_to_string(wt.join(".env")).unwrap(), "KEY=1\n");
+    }
+
+    // Git for Windows takes a junction for an ordinary folder and deletes what it leads to.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_in_the_folder_goes_and_what_it_leads_to_stays() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        commit(&project, ".gitignore", "node_modules/\n");
+        save(&project, "node_modules/dep/index.js", "theirs");
+        let outside = project.parent().unwrap().join("assets");
+        save(&outside, "logo.txt", "logo\n");
+        let link = |wt: &Path, name: &str, to: &Path| {
+            let made = Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(plain(&wt.join(name))).arg(plain(to)).output().unwrap();
+            assert!(made.status.success(), "{}", said(&made));
+        };
+        let kept = || (fs::read_to_string(project.join("node_modules/dep/index.js")).ok(), fs::read_to_string(outside.join("logo.txt")).ok());
+        let whole = (Some("theirs".to_owned()), Some("logo\n".to_owned()));
+
+        let (id, wt) = ended_task(&project, &mut db, "Linked");
+        commit(&wt, "work.txt", "work\n");
+        link(&wt, "node_modules", &project.join("node_modules"));
+        // One git does not ignore: its files are committed as the task's own.
+        link(&wt, "assets", &outside);
+        finish(&mut db, id, &Options::default()).expect("a junction should not stop Finish");
+        assert!(!wt.exists());
+        assert_eq!(kept(), whole, "after finish");
+        assert_eq!(git_ok(&project, &["show", "main:assets/logo.txt"]), "logo");
+
+        let (id, wt) = ended_task(&project, &mut db, "Closed");
+        link(&wt, "node_modules", &project.join("node_modules"));
+        close(&mut db, id).unwrap();
+        assert!(!wt.exists());
+        assert_eq!(kept(), whole, "after close");
+
+        let (id, wt) = ended_task(&project, &mut db, "Discarded");
+        link(&wt, "node_modules", &project.join("node_modules"));
+        save(&wt, "loose.txt", "loose\n");
+        crate::session::discard(&mut db, id, true).unwrap();
+        assert!(!wt.exists());
+        assert_eq!(kept(), whole, "after discard --force");
+    }
+
+    #[test]
+    fn a_pushed_branch_behind_its_remote_copy_is_still_removed() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let bare = tmp.path().join("origin.git");
+        git_ok(tmp.path(), &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
+        git_ok(&project, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        let pushed_then_more = |db: &mut Board, title: &str| {
+            let (id, wt) = ended_task(&project, db, title);
+            commit(&wt, &format!("{title}-a.txt"), "a\n");
+            git_ok(&wt, &["push", "-q", "-u", "origin", &format!("entomatica/{id}")]);
+            commit(&wt, &format!("{title}-b.txt"), "b\n");
+            id
+        };
+
+        let id = pushed_then_more(&mut db, "finished");
+        finish(&mut db, id, &Options::default()).expect("the work is in main, so the branch can go");
+        assert!(!branched(&project, &format!("entomatica/{id}")));
+        assert_eq!(db.task(id).unwrap().state, "done");
+
+        let id = pushed_then_more(&mut db, "closed");
+        git_ok(&project, &["merge", "-q", "--ff-only", &format!("entomatica/{id}")]);
+        close(&mut db, id).expect("the work is in main, so the branch can go");
+        assert!(!branched(&project, &format!("entomatica/{id}")));
+    }
+
+    #[test]
+    fn a_git_project_inside_the_folder_is_not_committed_as_a_bare_pointer() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let (id, wt) = ended_task(&project, &mut db, "Nested project");
+        fs::create_dir_all(wt.join("app")).unwrap();
+        init_git_repo(&wt.join("app"));
+        let main = git_ok(&project, &["rev-parse", "main"]);
+
+        // Loose, and then staged by the session itself.
+        for staged in [false, true] {
+            if staged { git_ok(&wt, &["add", "app"]); }
+            let status = git_ok(&wt, &["status", "--porcelain"]);
+            let error = finish(&mut db, id, &Options::default()).expect_err("only a pointer to app would be committed");
+            assert!(format!("{error:#}").contains("app"), "{error:#}");
+            assert_eq!(git_ok(&project, &["rev-parse", "main"]), main, "main must not claim the work");
+            assert_eq!(git_ok(&wt, &["status", "--porcelain"]), status);
+        }
+        assert_eq!(fs::read_to_string(wt.join("app/base.txt")).unwrap(), "base\n");
+    }
+
+    #[test]
+    fn a_file_staged_and_then_deleted_does_not_stop_finish() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let (id, wt) = ended_task(&project, &mut db, "Staged then deleted");
+        commit(&wt, "work.txt", "work\n");
+        save(&wt, "tmp.txt", "x\n");
+        git_ok(&wt, &["add", "tmp.txt"]);
+        fs::remove_file(wt.join("tmp.txt")).unwrap();
+        finish(&mut db, id, &Options::default()).expect("nothing is left to commit");
+        assert_eq!(db.task(id).unwrap().state, "done");
+    }
+
+    #[test]
+    fn a_fast_forward_only_git_setting_does_not_stop_finish() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        git_ok(&project, &["config", "merge.ff", "only"]);
+        let (id, wt) = ended_task(&project, &mut db, "Main moved on");
+        commit(&wt, "work.txt", "work\n");
+        commit(&project, "later.txt", "later\n");
+        finish(&mut db, id, &Options::default()).expect("Finish merges main into the task's branch itself");
+        assert!(project.join("work.txt").exists() && project.join("later.txt").exists());
+
+        // The same with only the branch left, which is merged in the project folder.
+        let (id, wt) = ended_task(&project, &mut db, "Only the branch");
+        commit(&wt, "more.txt", "more\n");
+        git_ok(&project, &["worktree", "remove", "--", wt.to_str().unwrap().trim_start_matches(r"\\?\")]);
+        commit(&project, "latest.txt", "latest\n");
+        finish(&mut db, id, &Options::default()).expect("the branch alone should merge too");
+        assert!(project.join("more.txt").exists());
+    }
+
+    #[test]
+    fn an_ignored_file_in_the_project_folder_is_never_replaced() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        commit(&project, ".gitignore", "local.cfg\n");
+        // With the project's branch where it was, and moved on.
+        for moved in [false, true] {
+            let (id, wt) = ended_task(&project, &mut db, "Adds an ignored file");
+            commit(&wt, "local.cfg", "the task's\n");
+            fs::write(project.join("local.cfg"), "mine\n").unwrap();
+            if moved { commit(&project, "later.txt", "later\n"); }
+            for folder_there in [true, false] {
+                if !folder_there { git_ok(&project, &["worktree", "remove", "--", wt.to_str().unwrap().trim_start_matches(r"\\?\")]); }
+                else {
+                    let merged = crate::session::merge_with_review(&mut db, id, None, None);
+                    assert_eq!(fs::read_to_string(project.join("local.cfg")).unwrap(), "mine\n", "merge, moved {moved}");
+                    assert!(format!("{:#}", merged.unwrap_err()).contains("local.cfg"));
+                }
+                let finished = finish(&mut db, id, &Options::default());
+                assert_eq!(fs::read_to_string(project.join("local.cfg")).unwrap(), "mine\n", "finish, moved {moved}, folder {folder_there}");
+                assert!(format!("{:#}", finished.unwrap_err()).contains("local.cfg"));
+            }
+            assert!(!midway(&project));
+        }
     }
 }
