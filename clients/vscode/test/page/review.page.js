@@ -20,8 +20,12 @@ const rows = (page) => page.evaluate(() => {
   }));
 });
 
-for (const [view, layout, width] of [['sidebar', 'lanes', 300], ['sidebar', 'lanes', 680], ['editor', 'lanes', 1200], ['editor', 'control', 1000], ['editor', 'control', 1600]]) {
-  pageTest(`a card in Review has Peek, Open panel, Resume, Finish and Stop on one line: ${layout} in the ${view} at ${width} px`, `command=0.28.0&view=${view}&layout=${layout}`, async (page) => {
+// Linux's own fonts are wider than Segoe UI, about as wide as Verdana.
+const WIDE = 'Verdana, "DejaVu Sans", sans-serif';
+for (const [view, layout, width, font] of [['sidebar', 'lanes', 300], ['sidebar', 'lanes', 680], ['editor', 'lanes', 1200], ['editor', 'control', 1000], ['editor', 'control', 1600],
+  ['sidebar', 'lanes', 300, WIDE], ['sidebar', 'lanes', 680, WIDE], ['editor', 'lanes', 1200, WIDE], ['editor', 'control', 1000, WIDE]]) {
+  pageTest(`a card in Review has Peek, Open panel, Resume, Finish and Stop on one line: ${layout} in the ${view} at ${width} px${font ? ' in a wide font' : ''}`, `command=0.28.0&view=${view}&layout=${layout}`, async (page) => {
+    if (font) await page.evaluate((name) => document.documentElement.style.setProperty('--vscode-font-family', name), font);
     const drawn = await rows(page);
     assert.deepEqual(drawn[13], { words: 'Peek, Open panel, Resume, Finish, Stop, Everything', lines: 1 }, 'its session waits');
     assert.deepEqual(drawn[7], { words: 'Peek, Open panel, Resume, Finish, Everything', lines: 1 }, 'its session ended');
