@@ -46,7 +46,17 @@ jobs:
       - name: Windows AppContainer containment
         if: runner.os == 'Windows'
         timeout-minutes: 2
-        run: cargo test --locked --lib addons::windows::isolated_fixture -- --exact --ignored --nocapture
+        run: |
+          $probe = cargo test --locked --lib addons::windows::isolated_fixture -- --exact --ignored --nocapture 2>&1
+          $result = $LASTEXITCODE
+          $probe | ForEach-Object { Write-Output "$_" }
+          if ($result -ne 0) {
+            # Allow only fixed check labels and numeric OS results into public annotations.
+            $signals = @($probe | Where-Object { "$_" -match '^Windows (isolation probe reached [a-z-]+|probe Winsock result -?[0-9]+)$|^Error: Windows listener received a sandbox connection$' })
+            $other = $probe.Count - $signals.Count
+            Write-Output "::error::Windows containment failed. $($signals.Count) signals, $other non-signal lines. $($signals -join ', ')"
+            exit $result
+          }
       - name: Signed counter inside the native sandbox
         timeout-minutes: 2
         run: cargo test --locked --lib addons::counter_test::isolated_counter -- --exact --ignored
