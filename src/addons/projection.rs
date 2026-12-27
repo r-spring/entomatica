@@ -560,14 +560,13 @@ mod tests {
         assert!(project_lifecycle(&mapper, 12, "cancelled", 0, 1).is_err());
         assert!(project_lifecycle(&mapper, 12, "done", 0, 0).is_err());
 
-        let task = crate::board::Task {
-            id: 12,
-            title: "Build router".into(),
-            state: "running".into(),
-            prompt: "NEVER EXPOSE".into(),
-            account: "user-acct".into(),
-            ..Default::default()
-        };
+        #[allow(clippy::field_reassign_with_default)]
+        let mut task = crate::board::Task::default();
+        task.id = 12;
+        task.title = "Build router".into();
+        task.state = "running".into();
+        task.prompt = "NEVER EXPOSE".into();
+        task.account = "user-acct".into();
         let tv = project_task_view(&task, ".entomatica/worktrees/12", "entomatica/12");
         assert_eq!(tv["id"], 12);
         assert_eq!(tv["worktree"], ".entomatica/worktrees/12");
