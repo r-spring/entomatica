@@ -144,7 +144,7 @@ function pruneDeletedTasks(ids) {
   BoardTime.prune(ids);
 }
 function clearBoardRuntime() {
-  state.addon = null;
+  state.addon = null; state.measure = null;
   snapshotReady = false; bumpBoardTasksRev(); indexedBoardRev = -1;
   for (const c of [timelines, adapted, changesAsked, delegationSeen, delegationAsked, detailRevs, changesRevs, openPrompts, showAll, detailOpen, briefOpen, turnsAll, openTimelines, openDelegationLogs, typeof openLoose !== "undefined" ? openLoose : null, partsOpen, cardTermFellBack, typeDrafts, typeSent, signInOpen, dailySignIns]) c?.clear?.();
   if (typeof delegationRevs !== "undefined") delegationRevs.clear();
@@ -199,6 +199,7 @@ const RENDER_MSG = {
 };
 const DIRECT_MSG = {
   addonStatus: ifBoard((m) => { state = { ...state, addon: m }; syncSettings(); }),
+  measureStatus: ifBoard((m) => { state = { ...state, measure: m }; syncSettings(); }),
   vscodeSettings: (m) => takeEditorSettings(m.settings), promptBuilt: ifBoard((m) => promptBuilt(m)),
   attached: ifBoard((m) => (m.target && typeof attachPasted === "function" ? attachPasted(m.target, m.paths) : attachPaths(m.paths))),
   insertPrompt: ifBoard((m) => insertPrompt(m.prompt, m.title)), previousTask: ifBoard((m) => previousTaskAnswer(m.requestId, m.text)),

@@ -106,12 +106,13 @@ function partGrid(parts) {
 const partGroup = (p) => p.id.slice(0, p.id.indexOf("."));
 const partsIn = (group) => PART_LIST.parts.filter((p) => partGroup(p) === group);
 const changedParts = (parts = PART_LIST.parts) => parts.filter((p) => partChanged(p.id));
-const SETTINGS_OWN = { start: "What new tasks start on", finish: "Finish and sync", panels: "Agents’ own panels", addons: "Add-ons", folder: "This folder", editor: "This extension in VS Code" };
+const SETTINGS_OWN = { start: "What new tasks start on", finish: "Finish and sync", panels: "Agents’ own panels", addons: "Add-ons", measure: "Measurement", folder: "This folder", editor: "This extension in VS Code" };
 const SETTINGS_OWN_TEXT = {
   start: "default agent provider model effort permission place opens in worktree account ultracode goal swarm new task",
   finish: "finish sync merge push pull delivery branch rebase conflict check review clean",
   panels: "claude codex grok panel extension relay restart connect disconnect",
   addons: "addons add-ons packages publisher verify start stop access grants revoke delete stored measurements purge isolation lifecycle status",
+  measure: "measurement measure usage tokens calls readings gaps coverage providers transcripts start pause resume stop inspect fields export summary delete kept measurements retention private status",
   folder: "this folder slots limit capability profiles import entomatical turn off board command",
 };
 const settingsHeading = (name, parts) => {
@@ -175,6 +176,40 @@ function addonControls() {
     el("div", { cls: "row" }, act("Revoke…", "revoke", "Stop delivery and withdraw access."), act("Delete stored measurements…", "purge", "Remove locally retained measurements. Exported copies are unaffected."))];
 }
 
+// ---- Measurement --------------------------------------------------------------------------------
+const measureRequest = (action) => send("measure", { action });
+const measureSize = (n) => (n == null ? "unknown size" : n < 1024 ? `${n} bytes` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+function measureControls() {
+  const act = (name, action, tip) => button(name, () => measureRequest(action), tip, "b-sec");
+  const status = el("p", { role: "status" }), detail = el("p", { cls: "muted" }), note = el("p", { cls: "muted" });
+  const start = act("Start…", "start", "Choose providers, permissions and how long to keep measurements, then confirm in a visible terminal.");
+  const pause = act("Pause", "pause", "Stop taking readings until you resume.");
+  const resume = act("Resume", "resume", "Take readings again with the same providers and permissions.");
+  const stop = act("Stop", "stop", "End measurement on this board. Kept measurements stay until they expire or you delete them.");
+  const save = act("Export summary…", "export", "Save a private summary of this board’s kept measurements to a file you choose.");
+  const remove = act("Delete kept measurements…", "delete", "Remove every kept measurement of this board. Copies you already exported stay.");
+  const sync = () => {
+    const s = state.measure?.status, known = (n) => n ?? "unknown";
+    start.disabled = !state.trusted || !["off", "interrupted"].includes(s?.state);
+    pause.disabled = s?.state !== "active"; resume.disabled = s?.state !== "paused";
+    stop.disabled = !["active", "paused"].includes(s?.state);
+    save.disabled = remove.disabled = !s || s.stored.days === 0;
+    setText(status, s ? [s.state, ...s.providers.map((p) => PROVIDER_NAMES[p] || p)].join(" · ") : state.measure?.error || "Refresh to check measurement status.");
+    setText(detail, s ? [
+      s.state !== "off" && `Transcripts · ${s.transcripts ? "read" : "not read"} · Task starts · ${s.starts_counted ? "counted" : "not counted"} · Unreviewed versions · ${s.unreviewed ? "included" : "set aside"} · Keep for · ${s.keep_days === 0 ? "not kept" : s.keep_days == null ? "unknown" : `${s.keep_days} days`}`,
+      `Tasks · ${known(s.tasks)} · Calls · ${known(s.calls)} · Readings · ${known(s.readings)} · Set aside · ${known(s.set_aside)} · Gaps · ${known(s.gaps)}`,
+      s.stored.days === 0 ? "Kept · none" : `Kept · days ${known(s.stored.days)} · ${measureSize(s.stored.bytes)} · Oldest · ${s.stored.oldest || "unknown"}`,
+      `Last stop · ${s.last_stop || "none"}`,
+    ].filter(Boolean).join("\n") : "");
+    setText(note, `${state.trusted ? "" : "Trust this board before starting measurement. "}Measurement is off by default and private to this computer. It calls no model, and no add-on receives it yet.`);
+  };
+  detail.style.whiteSpace = "pre-line";
+  sync(); settingsLive.push(sync);
+  return [el("h3", { text: "Measurement" }), status, detail,
+    el("div", { cls: "row" }, act("Refresh", "status", "Read this board’s latest measurement status."), act("Inspect fields", "fields", "Open a description of every measured field, with a made-up sample.")),
+    note, el("div", { cls: "row" }, start, pause, resume, stop), el("div", { cls: "row" }, save, remove)];
+}
+
 // ---- Extension settings in VS Code --------------------------------------------------------------
 let editorSettings = null, editorShape = "";
 function takeEditorSettings(list) {
@@ -217,7 +252,7 @@ settingsPick.classList.add("set-pick"); settingsPick.onchange = () => goSettings
 const settingsBody = el("div", { cls: "set-body", attr: { tabindex: "-1" } });
 const settingsWords = () => settingsFind.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
 const settingsGroups = () => [["changed", "What you changed"], PART_LIST.groups.find(([id]) => id === "layout"), ...Object.entries(SETTINGS_OWN), ...PART_LIST.groups.filter(([id]) => id !== "layout")].filter(Boolean);
-const ownBlocks = (id) => (id === "start" ? agentDefaultControls() : id === "finish" ? [...deliveryControls(), ...finishControls()] : id === "panels" ? panelControls() : id === "addons" ? addonControls() : id === "folder" ? folderControls() : editorBlocks());
+const ownBlocks = (id) => (id === "start" ? agentDefaultControls() : id === "finish" ? [...deliveryControls(), ...finishControls()] : id === "panels" ? panelControls() : id === "addons" ? addonControls() : id === "measure" ? measureControls() : id === "folder" ? folderControls() : editorBlocks());
 const groupsWith = (parts) => PART_LIST.groups.flatMap(([id, name]) => { const mine = parts.filter((p) => partGroup(p) === id); return mine.length ? groupBlocks(id, name, mine, false) : []; });
 function settingsFound(words) {
   const has = (text) => { const low = text.toLowerCase(); return words.every((w) => low.includes(w)); }, names = Object.fromEntries(PART_LIST.groups);
@@ -228,7 +263,7 @@ function settingsFound(words) {
   }
   return out.length ? out : [el("p", { cls: "muted", text: "No setting matches." })];
 }
-function goSettings(id) { settingsAt = id; settingsFind.value = ""; paintSettings(); settingsBody.scrollTop = 0; if (id === "addons") addonRequest("status"); }
+function goSettings(id) { settingsAt = id; settingsFind.value = ""; paintSettings(); settingsBody.scrollTop = 0; if (id === "addons") addonRequest("status"); if (id === "measure") measureRequest("status"); }
 function paintSettings() {
   settingsLive = [];
   if (typeof defaultsFields !== "undefined") defaultsFields?.dispose();
@@ -262,5 +297,6 @@ function openSettings(at = "") {
   }
   send("vscodeSettings"); paintSettings(); openDialog(eaDialog, { live: true });
   if (settingsAt === "addons") addonRequest("status");
+  if (settingsAt === "measure") measureRequest("status");
   settingsNav.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
 }

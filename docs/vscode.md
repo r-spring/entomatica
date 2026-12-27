@@ -336,7 +336,7 @@ The gear at the top of the board opens **Settings**, one page for everything tha
 - **Search** finds a row by any word. **What you changed** lists what is not as it came. A row you changed has a button that puts it back, and **Put these back** does it for a whole group.
 - A change shows at once and is kept by the command (`entomatica look`), so every board on this computer has it. The same parts can be set from a terminal: `entomatica look parts` lists them, `entomatica look set card.age off` sets one and `entomatica look unset card.age` puts it back.
 - Some parts are always shown, and their group says which: Settings itself, a task's title and question, that it bypasses permissions, the agents it started, and what starts and stops it.
-- It also has what new tasks start on, Finish and sync, the agents' own panels, this folder's board, and this extension's settings in VS Code, listed below.
+- It also has what new tasks start on, Finish and sync, the agents' own panels, Add-ons, Measurement, this folder's board, and this extension's settings in VS Code, listed below.
 
 This extension's settings in VS Code, on that page under **This extension in VS Code** and in VS Code's own settings:
 

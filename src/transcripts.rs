@@ -765,7 +765,7 @@ pub fn scan_claude_subagent_files(main_transcript: &Path, cursors: &mut BTreeMap
     out
 }
 
-fn collect_claude_subagent_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+pub(crate) fn collect_claude_subagent_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > 4 || out.len() >= 512 { return; }
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let Ok(ft) = entry.file_type() else { continue };

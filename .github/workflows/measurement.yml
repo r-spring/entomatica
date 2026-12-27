@@ -1,0 +1,40 @@
+name: Measurement
+on:
+  push:
+    branches: ['entomatica/**']
+    paths: ['src/measurement/**', 'tests/measurement/**', '.github/workflows/measurement.yml']
+  pull_request:
+    paths: ['src/measurement/**', 'tests/measurement/**', '.github/workflows/measurement.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: 'cargo test --locked --lib measurement::'
+      - run: cargo test --locked --test standalone -- --exact measuring_needs_a_typed_yes_and_ends_when_told
+  proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Reject proof shortcuts
+        run: |
+          if git grep -nE 'admit\(|assume\(false|verifier::external_body|kani::should_panic' -- src/measurement; then exit 1; else test "$?" = 1; fi
+      - run: cargo install --locked kani-verifier
+      - run: cargo kani setup
+      - run: 'cargo kani --lib --harness measurement::'

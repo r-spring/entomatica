@@ -59,3 +59,27 @@ pageTest('a menu of a card leaves out what Settings leaves out, and opens Settin
   assert.equal(await page.locator('dialog.settings .set-body h3').first().innerText(), 'Card buttons and menu');
   assert.equal(await row(page, 'act.delete').locator('input').isChecked(), false);
 });
+
+pageTest('Measurement shows what is measured and offers only what fits its state, also on a narrow board', 'command=0.30.0&settings=1', async (page, { sent }) => {
+  await page.evaluate(() => { state.trusted = true; goSettings('measure'); });
+  assert.deepEqual((await sent('measure')).map((m) => m.action), ['status']);
+  const body = page.locator('dialog.settings .set-body');
+  const offered = (names) => Promise.all(names.map((name) => body.getByRole('button', { name, exact: true }).isEnabled()));
+  const names = ['Start…', 'Pause', 'Resume', 'Stop', 'Export summary…', 'Delete kept measurements…'];
+  assert.deepEqual(await offered(names), [false, false, false, false, false, false]);
+  const tell = (state, days) => page.evaluate(([state, days]) => window.postMessage({ type: 'measureStatus', status: {
+    state, providers: ['codex', 'claude'], transcripts: true, starts_counted: true, unreviewed: false, keep_days: 30,
+    tasks: 3, calls: 41, readings: 44, set_aside: 2, gaps: null, last_stop: '', stored: { days, bytes: 48213, oldest: days ? '2026-12-20' : null },
+  } }, '*'), [state, days]);
+  await tell('active', 4);
+  await body.getByText('active · Codex · Claude').waitFor();
+  assert.match(await body.innerText(), /Calls · 41 .*Gaps · unknown\nKept · days 4 · 47\.1 KB/);
+  assert.deepEqual(await offered(names), [false, true, false, true, true, true]);
+  await body.getByRole('button', { name: 'Pause', exact: true }).click();
+  assert.equal((await sent('measure')).at(-1).action, 'pause');
+  await page.setViewportSize({ width: 380, height: 700 });
+  assert.ok(await body.evaluate((it) => it.scrollWidth <= it.clientWidth), 'nothing is cut off at the side');
+  await tell('off', 0);
+  await body.getByText('Kept · none').waitFor();
+  assert.deepEqual(await offered(names), [true, false, false, false, false, false]);
+});
