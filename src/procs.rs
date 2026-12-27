@@ -67,6 +67,9 @@ struct Row { id: String, kept: os::Kept, line: Value }
 
 struct Recorder { book: Book, live: BTreeMap<u32, Row>, ids: HashMap<u32, (String, u64)>, apart: HashMap<u32, u64>, root: u32, shared: bool }
 
+/// Secrets are hidden before it is cut, so that a cut never leaves half of one that no longer looks like one.
+fn kept_command(command: &str) -> String { vault::redact_display(command).chars().take(COMMAND).collect() }
+
 /// Whether a process is the board's own help or the system's, which would only be noise.
 fn own_help(name: &str, command: &str) -> bool {
     matches!(name, "conhost" | "openconsole" | "crashpad_handler" | "crashpad-handler" | "werfault")
@@ -96,15 +99,39 @@ impl Recorder {
         if name.starts_with("entomatica") && command.trim_end().ends_with("__hold") { self.apart.insert(pid, start); }
         let of = parent.and_then(|p| self.ids.get(&p)).filter(|(_, s)| *s <= start).map(|(id, _)| id.clone());
         let id = format!("{pid}-{start}");
-        // Hidden before it is cut, so that a cut never leaves half a secret that no longer looks like one.
-        let command: String = vault::redact_display(&command).chars().take(COMMAND).collect();
-        let mut line = json!({ "e": "start", "id": id, "pid": pid, "name": name, "cmd": command, "at": kept.started_ms() });
+        let mut line = json!({ "e": "start", "id": id, "pid": pid, "name": name, "cmd": kept_command(&command), "at": kept.started_ms() });
         if let Some(of) = of { line["of"] = json!(of); }
         if shared { line["shared"] = json!(true); }
         self.say(&line);
         self.ids.insert(pid, (id.clone(), start));
         self.live.insert(pid, Row { id, kept, line });
         true
+    }
+    /// On Linux a new process is a copy of its parent until it becomes the program it was started for,
+    /// under the same number. One just started is read again, and its line written again if it changed.
+    #[cfg(not(windows))]
+    fn renew(&mut self) {
+        let now = now_ms();
+        let young: Vec<u32> = self.live.iter().filter(|(_, r)| r.kept.started_ms() + 5000 > now).map(|(p, _)| *p).collect();
+        for pid in young {
+            let Some(row) = self.live.get_mut(&pid) else { continue };
+            let (path, command) = row.kept.facts();
+            // It is ending, or is between the two.
+            if command.is_empty() { continue; }
+            let (name, kept) = (base(&path), kept_command(&command));
+            if row.line["name"] == name.as_str() && row.line["cmd"] == kept.as_str() { continue; }
+            if own_help(&name, &command) {
+                let line = json!({ "e": "drop", "id": row.id });
+                self.live.remove(&pid);
+                self.say(&line);
+                continue;
+            }
+            if name.starts_with("entomatica") && command.trim_end().ends_with("__hold") { self.apart.insert(pid, row.kept.start()); }
+            row.line["name"] = json!(name);
+            row.line["cmd"] = json!(kept);
+            let line = row.line.clone();
+            self.say(&line);
+        }
     }
     fn is_shared(&self, pid: u32) -> bool { self.live.get(&pid).is_some_and(|r| r.line["shared"] == true) }
     /// One that ran before it could be told whose it is turns out to be this task's: its line is written again.
@@ -246,6 +273,7 @@ impl Reader {
                 self.changed.insert(id.clone());
                 self.all.insert(id.clone(), Proc { id, parent: v["of"].as_str().map(str::to_owned), pid, program: name, kind, doing, command, state: "running", started: v["at"].as_u64().unwrap_or_default(), ended: None, exit: None, shared: v["shared"] == true });
             }
+            Some("drop") => { let id = text("id"); self.all.remove(&id); self.changed.insert(id); }
             Some("end") => if let Some(p) = self.all.get_mut(v["id"].as_str().unwrap_or_default()) {
                 (p.state, p.ended, p.exit) = ("ended", v["at"].as_u64(), v["exit"].as_i64().map(|n| n as i32));
                 self.changed.insert(p.id.clone());

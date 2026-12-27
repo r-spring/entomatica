@@ -33,6 +33,9 @@ impl Kept {
         let words: Vec<String> = raw.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect();
         let path = std::fs::read_link(format!("/proc/{}/exe", self.pid)).map(|p| p.to_string_lossy().trim_end_matches(" (deleted)").to_owned()).ok()
             .or_else(|| words.first().cloned()).unwrap_or_default();
+        // One program can stand for many: `sh` is dash, and `ls` may be coreutils. The name it was run by says which.
+        let many = ["dash", "busybox", "toybox", "coreutils"].iter().any(|n| path.rsplit('/').next() == Some(*n));
+        let path = words.first().filter(|_| many).map(|w| w.trim_start_matches('-').to_owned()).filter(|w| !w.is_empty()).unwrap_or(path);
         // Quoted as a shell would, so that the words can be told apart again.
         let line = words.iter().map(|w| if w.contains(char::is_whitespace) || w.is_empty() { format!("'{}'", w.replace('\'', "\u{2019}")) } else { w.clone() }).collect::<Vec<_>>().join(" ");
         (path, line)
@@ -80,6 +83,7 @@ pub(super) fn run(mut r: Recorder, ear: Ear) {
         let (before, now) = (r.live.len(), Instant::now());
         r.sweep();
         r.apart.retain(|pid, start| program::process_start(*pid) == Some(*start));
+        r.renew();
         let mut changed = r.live.len() != before;
         if wanted.iter().any(|(_, at, n)| LOOKS.get(*n).is_some_and(|ms| now >= *at + Duration::from_millis(*ms))) {
             let mut open = vec![root];
