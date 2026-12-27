@@ -2087,6 +2087,49 @@ test('Add-ons settings keep selection and consent in the editor and start only a
   assert.deepEqual(terminal.options.shellArgs, ['--project', s.root, 'addons', 'start', '--package', picked.fsPath, '--publisher', key, '--grant', 'task.lifecycle', '--digest', digest]);
 });
 
+test('Measurement settings take only an action from the page and start in a visible terminal once confirmed', async (t) => {
+  const s = await open(t), page = s.page();
+  const send = (action) => page.tell({ type: 'measure', action, provider: 'forged', providers: ['forged'], keep: 90, args: ['--allow-unreviewed'] });
+  const calls = [], status = { state: 'off', providers: ['codex', 'forged'], tasks: 0, can_keep: true, stored: { days: 2, bytes: 10, oldest: null }, private: 'not forwarded' };
+  s.client.cliJson = async (args) => {
+    calls.push(args);
+    return { ok: true, data: status, out: {} };
+  };
+  s.vscode.workspace.isTrusted = false;
+  await send('status');
+  await send('start');
+  assert.equal(calls.length, 0);
+  s.vscode.workspace.isTrusted = true;
+  await send('forged');
+  assert.equal(calls.length, 0);
+  await send('status');
+  assert.deepEqual(calls, [['measure', 'status']]);
+  const told = page.last('measureStatus').status;
+  assert.equal(told.private, undefined);
+  assert.deepEqual(told.providers, ['codex']);
+  assert.deepEqual([told.tasks, told.calls], [0, null], 'a number that was not given stays unknown');
+  await send('delete');
+  assert.equal(calls.length, 1);
+  s.answers.push('Delete kept measurements');
+  await send('delete');
+  assert.deepEqual(calls.at(-1), ['measure', 'delete']);
+
+  // Codex without its transcript cannot be measured, and a dismissed question starts nothing.
+  const pick = (...labels) => (items) => items.filter((item) => labels.some((label) => item.label.startsWith(label)));
+  s.answers.push(pick('Codex'), pick('Count'));
+  await send('start');
+  assert.match(s.shown.warnings.at(-1), /Codex.*transcript/);
+  s.answers.push(pick('Codex', 'Grok'), pick('Read', 'Count'), (items) => items[2], undefined);
+  await send('start');
+  assert.equal(s.terminals.length, 0);
+  s.answers.push(pick('Codex', 'Grok'), pick('Read', 'Count'), (items) => items[2], 'Continue in terminal');
+  await send('start');
+  const { options } = s.vscode.window.activeTerminal;
+  assert.equal(options.shellPath, cliFile);
+  assert.equal(options.isTransient, true);
+  assert.deepEqual(options.shellArgs, ['--project', s.root, 'measure', 'start', '--provider', 'codex', '--provider', 'grok', '--read-transcripts', '--count-starts', '--keep', '30']);
+});
+
 test('Settings lists this extension\u2019s settings and writes one where it already has a value', async (t) => {
   const s = await open(t);
   const page = s.page();

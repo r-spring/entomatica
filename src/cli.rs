@@ -55,6 +55,9 @@ Board
   addons describe | addons inspect < manifest.json | addons preview --grant task.lifecycle < manifest.json
   addons verify --package DIR --publisher KEY | addons status | grants | stop | revoke | purge
   addons start --package DIR --publisher KEY --digest SHA256 --grant task.lifecycle (requires isolation)
+  measure describe | fields | status | pause | resume | stop | delete | export [--events]
+  measure start --provider P ... [--read-transcripts] [--count-starts] [--allow-unreviewed] [--keep 7|30|90]
+  measure tag ID TAG | measure verdict ID pass|partial|rejected|withdrawn
   deliver --every N | show ID [--json] | agents ID [AGENT] [--json] | reference ID [STAMP]
   search WORDS [--n N] [--done] [--files A,B] [--no-deleted] [--json [--docs]]
   errors [--n N] [--json|--clear] | events [ID] [--from N] | wait [--ids A,B] [--after N] [--timeout S]
@@ -148,7 +151,7 @@ fn read_text_file_safe(raw: &str, flag: &str) -> Result<String> {
     ensure!(bytes.len() <= MAX_TEXT_FILE_BYTES, "{raw} exceeds the 4 MiB safety limit");
     String::from_utf8(bytes).with_context(|| format!("{raw} is not valid UTF-8"))
 }
-fn safe_transcript_path(raw: &Path) -> Option<PathBuf> {
+pub(crate) fn safe_transcript_path(raw: &Path) -> Option<PathBuf> {
     if !raw.is_absolute() || is_unc_path(raw) || is_symlink_or_reparse(raw) { return None; }
     let canon = fs::canonicalize(raw).ok()?;
     if !canon.is_file() || fence::is_secret_path(&canon.to_string_lossy()) { return None; }
@@ -2019,6 +2022,53 @@ fn cmd_addons(args: &[OsString], named: Option<PathBuf>) -> Result<u8> {
     Ok(0)
 }
 
+fn cmd_measure(args: &[OsString], named: Option<PathBuf>) -> Result<u8> {
+    use crate::measurement::{self, Grant, Provider};
+    let usage = "Use measure describe | fields | status | start | pause | resume | stop | delete | export [--events] | tag ID TAG | verdict ID VERDICT";
+    let (sub, rest) = parse_sub(args, usage)?;
+    match sub {
+        "describe" if rest.is_empty() => return print_pretty(&measurement::describe()).map(|()| 0),
+        "fields" if rest.is_empty() => return print_pretty(&measurement::fields()?).map(|()| 0),
+        _ => {}
+    }
+    user_only("measures sessions")?;
+    match sub {
+        "status" | "pause" | "resume" | "stop" | "delete" if rest.is_empty() => {
+            print_pretty(&measurement::manage(&project(named, false)?, sub)?)?;
+        }
+        "export" => {
+            let opts = Opts::parse(rest, &[], &["events"])?;
+            ensure!(opts.rest.is_empty(), "{usage}");
+            let project = project(named, false)?;
+            if opts.has("events") { measurement::export_events(&project, &mut io::stdout().lock())?; } else { print_pretty(&measurement::export(&project)?)?; }
+        }
+        "start" => {
+            let opts = Opts::parse(rest, &["provider", "keep"], &["read-transcripts", "count-starts", "allow-unreviewed"])?;
+            ensure!(opts.rest.is_empty(), "{usage}");
+            let mut providers = Vec::new();
+            for name in opts.all("provider") {
+                let provider = Provider::of(&name).with_context(|| format!("Unknown provider {name}"))?;
+                if !providers.contains(&provider) { providers.push(provider); }
+            }
+            measurement::start(&project(named, false)?, Grant {
+                providers,
+                transcripts: opts.has("read-transcripts"),
+                starts_counted: opts.has("count-starts"),
+                unreviewed: opts.has("allow-unreviewed"),
+                keep_days: opts.opt_num("keep", "Use --keep 7, 30 or 90")?.unwrap_or(0),
+            })?;
+        }
+        "tag" | "verdict" => {
+            let opts = Opts::parse(rest, &[], &[])?;
+            let [id, word] = opts.rest.as_slice() else { bail!("{usage}") };
+            measurement::note(&project(named, false)?, number(id)?, sub, word)?;
+            println!("Recorded for #{id}");
+        }
+        _ => bail!("{usage}"),
+    }
+    Ok(0)
+}
+
 fn command() -> Result<u8> {
     let mut args: Vec<OsString> = env::args_os().skip(1).collect();
     let mut named = None;
@@ -2037,6 +2087,7 @@ fn command() -> Result<u8> {
     match cmd {
         "account" => return cmd_account(args),
         "addons" => return cmd_addons(args, named),
+        "measure" => return cmd_measure(args, named),
         "models" => return cmd_models(args),
         "look" => { cmd_look(args)?; return Ok(0); }
         "setup" => {

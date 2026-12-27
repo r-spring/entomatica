@@ -121,7 +121,9 @@ control. The board and its tasks do not depend on the package.
 
 ## Grant matrix
 
-Only lifecycle has a record schema. The remaining names are reserved so
+Only lifecycle has a record schema that an add-on can receive. The board's own
+[measurement](measurement.md) keeps records for the other four, and delivers none of
+them to an add-on. The remaining names are reserved so
 publishers can declare optional future needs. No combination of grants
 allows arbitrary queries or access to a joined board record.
 

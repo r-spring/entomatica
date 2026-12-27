@@ -75,13 +75,12 @@ pub fn endpoint() -> Result<Endpoint> {
     Ok(Endpoint { name: format!("entomatica-{}.sock", secret()?), token: secret()? })
 }
 
+/// The security identifier of the user that this process runs as, in its written form.
 #[cfg(windows)]
-fn owner_security_descriptor() -> Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
-    use interprocess::os::windows::security_descriptor::{AsSecurityDescriptorExt, BorrowedSecurityDescriptor};
+pub(crate) fn current_user_sid() -> Result<String> {
     use std::ffi::c_void;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER: u32 = 1;
-    const SDDL_REVISION_1: u32 = 1;
     #[repr(C)]
     struct SidAndAttributes { sid: *mut c_void, attributes: u32 }
     #[link(name = "kernel32")]
@@ -95,9 +94,6 @@ fn owner_security_descriptor() -> Result<interprocess::os::windows::security_des
         fn OpenProcessToken(proc_h: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
         fn GetTokenInformation(token: *mut c_void, class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
         fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl: *const u16, rev: u32, sd: *mut *mut c_void, sd_size: *mut u32,
-        ) -> i32;
     }
     // SAFETY: Win32 handles and LocalAlloc pointers are checked and freed before returning.
     unsafe {
@@ -121,8 +117,29 @@ fn owner_security_descriptor() -> Result<interprocess::os::windows::security_des
         while *sid_wide.add(len) != 0 { len += 1; }
         let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_wide, len));
         LocalFree(sid_wide.cast());
-        let sddl = format!("D:P(A;;GA;;;{sid_str})");
-        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        Ok(sid_str)
+    }
+}
+
+#[cfg(windows)]
+fn owner_security_descriptor() -> Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
+    use interprocess::os::windows::security_descriptor::{AsSecurityDescriptorExt, BorrowedSecurityDescriptor};
+    use std::ffi::c_void;
+    const SDDL_REVISION_1: u32 = 1;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16, rev: u32, sd: *mut *mut c_void, sd_size: *mut u32,
+        ) -> i32;
+    }
+    let sddl = format!("D:P(A;;GA;;;{})", current_user_sid()?);
+    let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: the text ends in zero, and the LocalAlloc pointer is checked, copied and freed.
+    unsafe {
         let mut raw_sd: *mut c_void = std::ptr::null_mut();
         ensure!(
             ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(), SDDL_REVISION_1, &mut raw_sd, std::ptr::null_mut()) != 0

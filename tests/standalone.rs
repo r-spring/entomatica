@@ -319,6 +319,65 @@ fn independent_terminals() {
     assert!(git(&["status", "--porcelain"]).trim().is_empty());
 }
 
+// Consent, pause and stop, on a session file that is invented and grows as Codex's does.
+#[test]
+fn measuring_needs_a_typed_yes_and_ends_when_told() {
+    let temp = scratch("measure-");
+    let dir = &project(&temp);
+    ok(dir, &["init", "2"]);
+    let measure = |args: &[&str]| -> Value {
+        serde_json::from_str(&ok(dir, &[&["measure"], args].concat())).unwrap()
+    };
+    let start = ["measure", "start", "--provider", "codex", "--read-transcripts", "--count-starts", "--keep", "7"];
+    let piped = invoke(dir, &start);
+    assert!(!piped.status.success());
+    assert!(String::from_utf8_lossy(&piped.stderr).contains("only in a terminal"));
+    let start = start.map(str::to_owned);
+
+    let mut refused = Terminal::command(dir, &start);
+    refused.until("to agree.");
+    refused.writer.write_all(b"yes\r").unwrap();
+    refused.until("Nothing was started");
+    assert_ne!(refused.exit(), 0);
+    assert_eq!(measure(&["status"])["state"], "off");
+
+    let mut terminal = Terminal::command(dir, &start);
+    terminal.until("to agree.");
+    terminal.writer.write_all(b"START MEASURING\r").unwrap();
+    terminal.until("Ctrl+C stops it");
+    assert_eq!(measure(&["status"])["state"], "active");
+    assert!(!invoke(dir, &["measure", "delete"]).status.success());
+
+    let session = temp.path().join("session.jsonl");
+    std::fs::write(&session, include_str!("measurement/codex.jsonl")).unwrap();
+    let db = rusqlite::Connection::open(dir.join(".entomatica/board.sqlite3")).unwrap();
+    db.busy_timeout(WAIT).unwrap();
+    db.execute("INSERT INTO facts(task,key,value) VALUES (1,'transcript.path',?1)", [session.to_str().unwrap()]).unwrap();
+    db.execute("INSERT INTO tasks(id,title,isolated,state,attempt,provider,model) VALUES (1,'Invented',0,'running',1,'codex','gpt-5')", []).unwrap();
+    until("both calls", || measure(&["status"])["calls"] == 2);
+    ok(dir, &["measure", "verdict", "1", "pass"]);
+
+    assert_eq!(measure(&["pause"])["state"], "paused");
+    assert!(!invoke(dir, &["measure", "tag", "1", "correction"]).status.success());
+    assert_eq!(measure(&["resume"])["state"], "active");
+    let ended = measure(&["stop"]);
+    assert_eq!(ended["state"], "off");
+    assert_eq!(ended["last_stop"], "stopped");
+    terminal.until("Press Enter to close");
+    terminal.writer.write_all(b"\r").unwrap();
+    assert_eq!(terminal.exit(), 0, "{:?}", terminal.text);
+
+    let summary = measure(&["export"]);
+    assert_eq!(summary["usage"][0]["total"]["value"], 190);
+    assert_eq!(summary["outcomes"]["first_pass"], 1);
+    assert_eq!(summary["coverage"]["pauses"], 1);
+    assert_eq!(summary["coverage"]["cut_off"], 0);
+    assert!(ok(dir, &["measure", "export", "--events"])
+        .lines()
+        .all(|line| serde_json::from_str::<Value>(line).is_ok()));
+    assert_eq!(measure(&["delete"])["stored"]["days"], 0);
+}
+
 // Ends any session a failed check left behind, so no holder outlives the test.
 struct Sessions<'a>(&'a Path, &'a [&'a str]);
 

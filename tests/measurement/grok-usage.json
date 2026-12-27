@@ -1,0 +1,36 @@
+{
+ "session": {
+  "inputTokens": 360,
+  "cachedReadTokens": 100,
+  "cacheCreationTokens": 0,
+  "outputTokens": 90,
+  "reasoningTokens": 7
+ },
+ "turns": [
+  {
+   "turnNumber": 1,
+   "inputTokens": 250,
+   "cachedReadTokens": 70,
+   "cacheCreationTokens": 0,
+   "outputTokens": 50,
+   "reasoningTokens": 5,
+   "modelCalls": 3,
+   "modelUsage": {
+    "grok-4.7": {}
+   }
+  },
+  {
+   "turnNumber": 2,
+   "inputTokens": 110,
+   "cachedReadTokens": 30,
+   "cacheCreationTokens": 0,
+   "outputTokens": 40,
+   "reasoningTokens": 2,
+   "modelCalls": 2,
+   "modelUsage": {
+    "grok-4.7": {},
+    "grok-code-fast": {}
+   }
+  }
+ ]
+}

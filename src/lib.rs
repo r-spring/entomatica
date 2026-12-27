@@ -35,6 +35,7 @@ pub mod identity;
 mod import_entomatical;
 mod limits;
 mod look;
+mod measurement;
 mod models;
 mod panel;
 pub mod plans;
