@@ -16,18 +16,19 @@ function syncRenderIndexes() {
 }
 const unmountLook = () => { if (mounted) { LOOK_IMPLS[mounted.look]?.unmount?.(mounted.slots); mounted = null; } };
 function mountLook() {
-  const look = currentLook(), mode = currentMode(), impl = LOOK_IMPLS[look];
+  const look = currentLook(), mode = currentMode(), impl = LOOK_IMPLS[look], place = BoardTheme.pageKey(look);
   if (!impl) return null;
   if (!boardPreview) {
     if (lastLook && lastLook !== look) eaNewLook();
     lastLook = look;
   }
-  if (mounted?.look !== look || mounted.mode !== mode) {
+  if (mounted?.look !== look || mounted.mode !== mode || mounted.place !== place) {
     keepFocus(() => {
       unmountLook(); document.body.classList.toggle("ws-active", !!impl.workspace);
       boardRoot.replaceChildren(); boardRoot.dataset.look = look; boardRoot.dataset.mode = mode;
-      const slots = impl.mount(boardRoot, mode), scrollRegions = [...boardRoot.querySelectorAll("[data-scroll]")];
-      trackScrollRegions(scrollRegions); mounted = { look, mode, slots, scrollRegions };
+      const slots = impl.mount(boardRoot, mode); BoardTheme.page(boardRoot);
+      const scrollRegions = [...boardRoot.querySelectorAll("[data-scroll]")];
+      trackScrollRegions(scrollRegions); mounted = { look, mode, place, slots, scrollRegions };
       boardRoot.append(accountsPop, filterPop);
       if (typeof mountChatBoardOverlays === "function") mountChatBoardOverlays(boardRoot);
       if (typeof mountNotifOverlays === "function") mountNotifOverlays(boardRoot);

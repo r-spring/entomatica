@@ -18,8 +18,9 @@ pageTest('selecting text in a card shows a small button by the text, and leaves 
   const bar = await box(page, '.sel-action');
   assert.ok(bar.width < 260 && bar.height < 60, 'it is ' + bar.width + ' x ' + bar.height);
   assert.equal(await onTop(page, '.sel-action button'), true);
-  const text = await page.evaluate(() => { const r = getSelection().getRangeAt(0).getBoundingClientRect(); return { left: r.left, bottom: r.bottom }; });
-  assert.ok(Math.abs(bar.top - text.bottom) < 12 && Math.abs(bar.left - text.left) < 12, JSON.stringify({ bar, text }));
+  const text = await page.evaluate(() => { const r = getSelection().getRangeAt(0).getBoundingClientRect(); return { left: r.left, top: r.top, bottom: r.bottom }; });
+  // Below the text, or above it where the window ends.
+  assert.ok(Math.min(Math.abs(bar.top - text.bottom), Math.abs(text.top - bar.bottom)) < 12 && Math.abs(bar.left - text.left) < 12, JSON.stringify({ bar, text }));
 });
 
 for (const width of [1200, 360]) {

@@ -74,7 +74,8 @@ function openThemes() {
   dialog.append(row(el("h3", { text: "Themes" }), fill(), cancel, button("Preview", preview, "Try combinations on this board", "b-pri")),
     el("h4", { text: "Interface" }), grid("layout", layouts),
     el("h4", { text: isHighContrast() ? "Palette · High contrast keeps editor colours" : "Palette" }), grid("palette", palettes),
-    button("Edit theme…", () => { dismiss(); BoardTheme.openEditor(); }, "Customize this theme", "b-sec"));
+    row(button("Theme editor…", () => { dismiss(); send("themeEditor"); }, "Drag, resize, restyle and hide the parts of the board, on a sample of it in a tab of its own", "b-sec"),
+      button("Edit theme…", () => { dismiss(); BoardTheme.openEditor(); }, "Change this theme’s colors, fonts and sizes from a list", "b-sec")));
   document.body.append(dialog);
   dialog.showModal();
   dialog.querySelector('[aria-pressed="true"]')?.focus();

@@ -168,11 +168,11 @@ function boardModel(look, mode) {
 const groupsFor = (m, f) => (f === "all" ? m.groups : [m.byKey[f]].filter(Boolean));
 
 function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
-  const id = t.id, cf = typeof conflictOf === "function" ? conflictOf(t) : null, pf = state.pendingFinishes?.[id];
+  const id = t.id, cf = typeof conflictOf === "function" ? conflictOf(t) : null, pf = state.pendingFinishes?.[id], stopped = typeof finishStopped === "function" ? finishStopped(t) : null;
   return [
     taskRawSig(t), `${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${state.occupied < state.limit ? 1 : `f${state.limit}`}${state.trusted ? 1 : 0}`, state.command || "",
     detailRevs.has(id) && `dt${detailRevs.get(id)}`,
-    state.cardClick === "card" && "click", `p${partsSig()}`, (t.model || t.effort || t.permission) && `m${modelsRev}`, quietSince(t) && "quiet", tree && `tr${treeSig(tree)}`,
+    state.cardClick === "card" && "click", `p${partsSig()}`, BoardTheme.cardsKey() && `d${BoardTheme.cardsKey()}`, (t.model || t.effort || t.permission) && `m${modelsRev}`, quietSince(t) && "quiet", tree && `tr${treeSig(tree)}`,
     t.state === "queued" && !t.ready && `w${waitsFor(t).join(",")}`, t.schedule && `sch${scheduleDue(t) ? 1 : 0}${commandTime(t.schedule.at)}|${scheduleHeldWhy(t)}`,
     (t.openedBy || t.delegatedUnder) && `dg${renderTasksById.has(t.openedBy) ? 1 : 0}${renderTasksById.has(t.delegatedUnder) ? 1 : 0}`,
     delegating() && `dl${delegationRevs.get(id) || 0}:${delegationSeen.get(id) || 0}`,
@@ -182,9 +182,9 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
     renderClosingSet.has(id) && "closing",
     state.finishing?.[id] && `fin:${state.finishing[id]}`,
     !!pf && `pfin:${pf.onto || ""}:${(pf.files || []).join(",")}:${pf.attempt || 0}`,
-    state.finishLogs?.[id]?.ok === false && `finerr:${state.finishLogs[id].at || 1}`,
+    stopped && `finerr:${stopped.at || 1}`,
     cf && `cf:${(cf.conflicts_with_main || []).join(",")}|cp:${(cf.conflicts_with || []).map((p) => `${p.id}:${(p.files || []).join(",")}`).join(";")}`,
-  ].filter((x) => x !== false && x !== undefined).join("|");
+  ].filter((x) => x !== false && x !== undefined && x !== "").join("|");
 }
 const openPrompts = new Set(), showAll = new Set(), detailOpen = new Set(), briefOpen = new Set(), turnsAll = new Set();
 function openCardSig(t, { brief = false, nohead = false, pagerSig = "" } = {}) {
