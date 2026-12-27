@@ -1,7 +1,8 @@
 name: Add-on host
 on:
   push:
-    branches: ['entomatica/67']
+    branches: ['entomatica/**']
+    paths: ['src/addons/**', 'src/addons.rs', 'tests/addons/**', '.github/workflows/addons.yml']
   pull_request:
     paths: ['src/addons/**', 'src/addons.rs', 'tests/addons/**', '.github/workflows/addons.yml']
   workflow_dispatch:
@@ -23,7 +24,7 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo build --locked --example addon-counter
-      - run: cargo test --locked --lib addons::
+      - run: 'cargo test --locked --lib addons::'
       - run: cargo test --locked --lib addons::counter_test::session_with_counter -- --ignored --exact
       - name: Linux static counter containment
         if: runner.os == 'Linux'
@@ -47,4 +48,4 @@ jobs:
           if git grep -nE 'admit\(|assume\(false|verifier::external_body|kani::should_panic' -- src/addons; then exit 1; else test "$?" = 1; fi
       - run: cargo install --locked kani-verifier
       - run: cargo kani setup
-      - run: cargo kani --lib --harness addons::
+      - run: 'cargo kani --lib --harness addons::'
