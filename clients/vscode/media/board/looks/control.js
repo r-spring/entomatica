@@ -68,8 +68,14 @@
   if (typeof registerLook !== "function" || typeof document === "undefined") return;
 
   // ---- Browser UI -------------------------------------------------------------------------------
-  // Closed subtasks leave the card, but not one that needs the user.
-  const podShut = (id) => boardUi.subtasks[id] === 0, podKids = (id, kids) => (podShut(id) ? kids.filter((k) => columnOf(k) === "needs-input") : kids);
+  // Closed subtasks leave the card, but not one that needs the user; default hides done subtasks until expanded.
+  const podPick = (id) => boardUi.subtasks[id];
+  const podKids = (id, kids) => {
+    const pick = podPick(id);
+    if (pick === 0) return kids.filter((k) => columnOf(k) === "needs-input");
+    if (pick === 1) return kids;
+    return kids.filter((k) => columnOf(k) !== "done");
+  };
   const sp = (cls, text, ...kids) => el("span", { cls, text }, kids);
   const bt = (cls, props, ...kids) => el("button", { type: "button", cls, ...props }, kids);
   const dv = (cls, props, ...kids) => el("div", { cls, ...props }, kids);
@@ -245,7 +251,7 @@
     ["queued", "Queued", "queued", "Queue empty. Drag any queued card onto a provider dock above to route it."],
   ];
   const podColumn = (pod) => { const c = [pod.root, ...pod.kids].map(columnOf); return c.includes("needs-input") || c.includes("running") ? "active" : c.includes("review") ? "review" : c.includes("queued") ? "queued" : "done"; };
-  const podSig = (p) => `${summarySig(p.root)}|${p.kids.length ? (podShut(p.root.id) ? "c" : "o") : "s"}|${renderLiveSet.has(p.root.id) ? 1 : 0}|${BoardAgents.has(p.root.id) ? 1 : 0}|${p.kids.map((k) => `${k.id}:${summarySig(k)}:${renderLiveSet.has(k.id) ? 1 : 0}:${BoardAgents.has(k.id) ? 1 : 0}`).join(",")}`;
+  const podSig = (p) => `${summarySig(p.root)}|${p.kids.length ? (podPick(p.root.id) ?? "a") : "s"}|${renderLiveSet.has(p.root.id) ? 1 : 0}|${BoardAgents.has(p.root.id) ? 1 : 0}|${p.kids.map((k) => `${k.id}:${summarySig(k)}:${renderLiveSet.has(k.id) ? 1 : 0}:${BoardAgents.has(k.id) ? 1 : 0}`).join(",")}`;
 
   function renderBody(slots, model) {
     let b = slots.bodyState;

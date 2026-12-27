@@ -2,7 +2,7 @@
 // The tree of a task's agents and an agent's log, as agents.js works them out before it draws them.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { forest, flatten, tally, tallyWords, pair, merge, inOrder, duration, mergeProcs, procRows, procWords } = require('../media/board/agents.js');
+const { forest, flatten, stripRows, tally, tallyWords, pair, merge, inOrder, duration, mergeProcs, procRows, procWords } = require('../media/board/agents.js');
 
 const agent = (id, parent, state = 'completed', started = 0) => ({ id, parent, state, started, title: id });
 const boardOf = (lists) => new Map(Object.entries(lists).map(([task, list]) => [task, new Map(list.map((a) => [a.id, a]))]));
@@ -12,9 +12,37 @@ test('one tree holds agents at every depth, subtasks, and the agents of subtasks
   // A task that names itself as its own ancestor ends the tree and does not hang it.
   const tasks = [{ id: '1', parentId: '2', status: 'running' }, { id: '2', parentId: '1', status: 'review' }];
   const rows = flatten(forest(agents, '1', tasks));
-  assert.deepEqual(rows.map((r) => [r.node.key, r.lines.length, r.last]), [['1:a', 0, false], ['1:a1', 1, true], ['1:a2', 2, true], ['1:b', 0, false], ['#2', 0, true], ['2:x', 1, true]]);
+  assert.deepEqual(rows.map((r) => [r.node.key, r.lines.length, r.last]), [['1:a', 0, false], ['1:a1', 1, true], ['1:a2', 2, true], ['#2', 0, false], ['2:x', 1, true], ['1:b', 0, true]]);
   // Only what is at work, with those above it, which is what a card on the board shows.
   assert.deepEqual(flatten(forest(agents, '1'), { pick: (n) => n.work }).map((r) => r.node.key), ['1:a', '1:a1', '1:a2']);
+});
+
+test('running and needs-input subtasks sort ahead of ended ones, and default strip never drops running rows', () => {
+  const ended = Array.from({ length: 10 }, (_, i) => ({ ...agent(`done${i}`, null, 'completed', 100 + i), ended: 200 + i }));
+  const running = Array.from({ length: 8 }, (_, i) => agent(`run${i}`, null, 'running', 500 + i));
+  const agents = boardOf({ 1: [...ended, ...running] });
+  const tasks = [
+    { id: '2', parentId: '1', status: 'done', updatedAt: 400_000 },
+    { id: '3', parentId: '1', status: 'needs-input', updatedAt: 300_000 },
+    { id: '4', parentId: '1', status: 'queued', updatedAt: 350_000 },
+  ];
+  const nodes = forest(agents, '1', tasks);
+  const allKeys = flatten(nodes).map((r) => r.node.key);
+  assert.equal(allKeys[0], '#3', 'needs-input comes first');
+  assert.deepEqual(allKeys.slice(1, 9), running.map((a) => `1:${a.id}`), 'all running agents follow in start order');
+  assert.equal(allKeys[9], '#4', 'queued/non-done sits between running and ended');
+  assert.equal(allKeys[10], '#2', 'most recently ended comes first among ended items');
+  assert.equal(allKeys[11], '1:done9', 'ended agents sort newest-ended first');
+
+  // Default card strip keeps every needs-input and running row (even past STRIP=6) and hides done.
+  const defKeys = stripRows(nodes, { pick: undefined }).map((r) => r.node.key);
+  assert.deepEqual(defKeys, ['#3', ...running.map((a) => `1:${a.id}`)]);
+
+  // When fewer than STRIP (6) are running, trailing queued subtasks are capped at STRIP total.
+  const manyQueued = Array.from({ length: 8 }, (_, i) => ({ id: String(10 + i), parentId: '1', status: 'queued' }));
+  const mixed = forest(boardOf({ 1: [agent('r1', null, 'running', 10), agent('r2', null, 'running', 20)] }), '1', manyQueued);
+  const capped = stripRows(mixed, { pick: undefined }).map((r) => r.node.key);
+  assert.deepEqual(capped, ['1:r1', '1:r2', '#10', '#11', '#12', '#13']);
 });
 
 test('an agent whose parent is gone, or that names itself, still shows', () => {

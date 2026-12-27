@@ -5,7 +5,8 @@
 //! - Claude: `<session>/subagents/**/agent-<id>.jsonl` + `agent-<id>.meta.json` + `workflows/<run>/journal.jsonl`.
 //! - Codex: rollout files under `sessions/<day>/` or `archived_sessions/`, first line naming parent thread.
 //! - Grok: `<session>/subagents/<id>/meta.json` and child session folders.
-//! - Antigravity: conversation records naming spawned child conversations.
+//! - Antigravity: `.system_generated/subagents/*.json`, `.system_generated/swarm/members.json`,
+//!   and conversation records naming spawned child conversations.
 //! - Provider programs run as a plain command, by a session or an agent: see `cli_runs.rs`.
 //!
 //! Runs on a dedicated thread (`watch`), reading incrementally and sampling head+tail on large records.
@@ -77,7 +78,7 @@ struct ShownEntry {
 #[derive(Default)]
 struct Line {
     entries: Vec<Entry>, end: Option<State>, model: Option<String>, effort: Option<String>,
-    asked: Vec<(String, String)>, made: Option<String>, inherited: Option<u64>,
+    asked: Vec<(String, String)>, made: Option<String>, inherited: Option<u64>, parked: Option<bool>,
 }
 
 pub(crate) fn word<'a>(value: &'a Value, key: &str) -> &'a str { value.get(key).and_then(Value::as_str).unwrap_or_default().trim() }
@@ -283,6 +284,8 @@ fn agy_line(v: &Value) -> Line {
                 if name == "invoke_subagent" {
                     let title = Some(word(&input, "Role")).filter(|r| !r.is_empty()).unwrap_or_else(|| word(&input, "Prompt"));
                     line.asked.push((word(&input, "TypeName").to_owned(), first_line(title, 120)));
+                } else if name == "swarm_wait" {
+                    line.parked = Some(true);
                 }
                 line.entries.push(tool_entry(at, name, "", &input));
             }
@@ -300,6 +303,8 @@ fn agy_line(v: &Value) -> Line {
             while let Some((_, rest)) = body.split_once('\n').filter(|(h, _)| h.starts_with("Created At:") || h.starts_with("Completed At:")) { body = rest; }
             if let Some(rest) = body.strip_prefix("Created the following subagent") {
                 line.made = rest.split_once("\"conversationId\"").and_then(|(_, a)| a.split('"').nth(1)).map(str::to_owned);
+            } else if body.starts_with("Waiting for a message") {
+                line.parked = Some(true);
             }
             line.entries.push(Entry { error: word(v, "status") == "ERROR", ..entry(at, "result", body) });
         }
@@ -340,13 +345,13 @@ fn changed(meta: &fs::Metadata) -> Option<u64> { meta.modified().ok()?.duration_
 
 struct Record {
     kind: ProviderKind, path: PathBuf, offset: u64, skip: u64, seen: u64, steps: Option<u32>, state: State,
-    prompt: String, doing: String, model: Option<String>, effort: Option<String>, started: Option<u64>,
+    parked: bool, prompt: String, doing: String, model: Option<String>, effort: Option<String>, started: Option<u64>,
     updated: Option<u64>, asked: VecDeque<(String, String)>, made: Vec<(String, String, String)>,
 }
 
 impl Record {
     fn new(kind: ProviderKind, path: &Path) -> Self {
-        Self { kind, path: path.to_owned(), offset: 0, skip: 0, seen: 0, steps: Some(0), state: State::Running, prompt: String::new(), doing: String::new(), model: None, effort: None, started: None, updated: None, asked: VecDeque::new(), made: Vec::new() }
+        Self { kind, path: path.to_owned(), offset: 0, skip: 0, seen: 0, steps: Some(0), state: State::Running, parked: false, prompt: String::new(), doing: String::new(), model: None, effort: None, started: None, updated: None, asked: VecDeque::new(), made: Vec::new() }
     }
 
     fn take(&mut self, bytes: &[u8]) {
@@ -360,19 +365,21 @@ impl Record {
             self.started = self.started.or(e.at);
             self.updated = self.updated.max(e.at);
             match e.kind {
-                "prompt" => { if self.prompt.is_empty() { self.prompt = first_line(&e.text, 160); } self.state = State::Running; }
-                "text" | "thinking" => { let s = first_line(&e.text, 160); if !s.is_empty() { self.doing = s; } self.state = State::Running; }
+                "prompt" => { if self.prompt.is_empty() { self.prompt = first_line(&e.text, 160); } self.state = State::Running; self.parked = false; }
+                "text" | "thinking" => { let s = first_line(&e.text, 160); if !s.is_empty() { self.doing = s; } self.state = State::Running; self.parked = false; }
                 "tool" => {
                     self.steps = self.steps.map(|n| n.saturating_add(1));
                     let on = first_line(&e.text, 160);
                     let on = on.split_once(": ").filter(|(k, _)| LEAD.contains(k)).map_or(on.as_str(), |(_, r)| r);
                     self.doing = format!("{} {on}", e.name).trim().to_owned();
                     self.state = State::Running;
+                    self.parked = e.name == "swarm_wait";
                 }
                 "note" if e.error => self.doing = first_line(&e.text, 160),
                 _ => {}
             }
         }
+        if let Some(p) = line.parked { self.parked = p; }
         if let Some(end) = line.end { self.state = end; }
         self.asked.extend(line.asked);
         if let Some(id) = line.made {
@@ -467,23 +474,39 @@ fn claude_found(record: &Path, small: &mut Small) -> Vec<Found> {
         let run = (dir.parent().map(name_of) == Some("workflows")).then(|| name_of(&dir).to_owned());
         let journal = if run.is_some() { small.get(&dir.join("journal.jsonl"), workflow_journal).clone() } else { Value::Null };
         if let Some(run) = &run { out.push(workflow(&root, run, small)); }
-        for path in folder(&dir) {
-            let name = name_of(&path);
+        let entries = folder(&dir);
+        let mut seen_dir = HashSet::new();
+        for path in &entries {
+            let name = name_of(path);
             if let Some(id) = name.strip_prefix("agent-").and_then(|n| n.strip_suffix(".meta.json")) {
                 if out.len() >= MOST_AGENTS { return out; }
-                let (rec, meta, noted) = (dir.join(format!("agent-{id}.jsonl")), small.json(&path), &journal[id]);
+                seen_dir.insert(id.to_owned());
+                let (rec, meta, noted) = (dir.join(format!("agent-{id}.jsonl")), small.json(path), &journal[id]);
                 let phase = word(meta, "workflowPhase");
                 let title = [word(meta, "description"), word(noted, "label")].into_iter().find(|t| !t.is_empty()).unwrap_or_default();
                 let j_state = match word(noted, "state") { "result" => Some(State::Completed), "failed" => Some(State::Failed), _ => None };
                 let at = |p: &Path| fs::metadata(p).ok().as_ref().and_then(changed).unwrap_or_default();
-                let finished = meta["finished"] == true && at(&rec) <= at(&path) + 5;
+                let finished = meta["finished"] == true && at(&rec) <= at(path) + 5;
                 out.push(Found {
                     id: id.to_owned(), parent: some(word(meta, "parentAgentId")).or_else(|| run.clone()),
                     role: if phase.is_empty() { word(meta, "agentType").to_owned() } else { phase.to_owned() },
                     title: title.to_owned(), model: some(word(meta, "model")), effort: some(word(meta, "effort")),
                     path: Some(rec), state: j_state.or(finished.then_some(State::Completed)), firm: j_state.is_some(), ..Found::default()
                 });
-            } else if depth < MOST_DEPTH && !name.contains('.') && path.is_dir() { open.push_back((path, depth + 1)); }
+            } else if depth < MOST_DEPTH && !name.contains('.') && path.is_dir() { open.push_back((path.clone(), depth + 1)); }
+        }
+        for path in &entries {
+            let name = name_of(path);
+            if let Some(id) = name.strip_prefix("agent-").and_then(|n| n.strip_suffix(".jsonl")) {
+                if seen_dir.contains(id) { continue; }
+                if out.len() >= MOST_AGENTS { return out; }
+                let noted = &journal[id];
+                let j_state = match word(noted, "state") { "result" => Some(State::Completed), "failed" => Some(State::Failed), _ => None };
+                out.push(Found {
+                    id: id.to_owned(), parent: run.clone(), title: word(noted, "label").to_owned(),
+                    path: Some(path.clone()), state: j_state, firm: j_state.is_some(), ..Found::default()
+                });
+            }
         }
     }
     out
@@ -653,22 +676,139 @@ fn grok_found(record: &Path, small: &mut Small) -> Vec<Found> {
 pub struct Source { pub task: u32, pub kind: ProviderKind, pub path: PathBuf, pub live: bool, pub procs: PathBuf }
 struct Tree { source: Source, records: HashMap<String, Record>, runs: HashMap<String, Runs>, procs: crate::procs::Reader, unnamed: Vec<Run>, back: u64, small: Small, sent: BTreeMap<String, AgentView>, read: bool }
 
+#[derive(Clone, Debug)]
+struct SwarmMember { name: String, model: Option<String>, phase: String, wake_mode: String, killed: bool }
+
+fn agy_swarm_members(small: &mut Small, sys_dir: &Path) -> HashMap<String, SwarmMember> {
+    let mut out = HashMap::new();
+    let Some(members) = small.json(&sys_dir.join("swarm").join("members.json")).get("members").and_then(Value::as_object) else { return out };
+    for (name, v) in members {
+        if word(v, "role").eq_ignore_ascii_case("coordinator") { continue; }
+        let cid = word(v, "conversation_id");
+        if cid.is_empty() { continue; }
+        let phase = word(v, "phase").to_owned();
+        let killed = v["killed"] == true || phase.eq_ignore_ascii_case("KILLED") || word(v, "desired_state").eq_ignore_ascii_case("KILLED");
+        let model = some(word(v, "applied_model")).or_else(|| some(word(v, "model"))).or_else(|| some(word(v, "desired_model")));
+        out.insert(cid.to_owned(), SwarmMember { name: name.clone(), model, phase, wake_mode: word(v, "wake_mode").to_owned(), killed });
+    }
+    out
+}
+
+fn agy_title_role(member: Option<&SwarmMember>, type_name: &str, desc_role: &str, fb_role: &str, fb_title: &str) -> (String, String) {
+    if let Some(m) = member {
+        let role = if !type_name.is_empty() && type_name != "worker" { type_name } else { "swarm" };
+        return (role.to_owned(), m.name.clone());
+    }
+    if let Some(inner) = desc_role.strip_prefix("Swarm Worker (").and_then(|s| s.strip_suffix(')')).filter(|s| !s.is_empty()) {
+        return ("swarm".to_owned(), inner.to_owned());
+    }
+    let role = [type_name, fb_role].into_iter().find(|s| !s.is_empty()).unwrap_or_default().to_owned();
+    let title = [desc_role, fb_title].into_iter().find(|s| !s.is_empty()).unwrap_or_default().to_owned();
+    (role, title)
+}
+
+fn agy_state(rec: Option<&Record>, member: Option<&SwarmMember>, sub_killed: bool) -> (Option<State>, bool) {
+    let rec_state = rec.map_or(State::Running, |r| r.state);
+    let parked = rec.is_some_and(|r| r.parked);
+    let killed = member.is_some_and(|m| m.killed) || sub_killed;
+    if killed || member.is_some_and(|m| m.phase.eq_ignore_ascii_case("STOPPED")) {
+        let s = if matches!(rec_state, State::Completed | State::Failed) { rec_state } else if parked { State::Completed } else { State::Interrupted };
+        return (Some(s), true);
+    }
+    if let Some(m) = member {
+        if m.phase.eq_ignore_ascii_case("WAITING")
+            || (m.phase.eq_ignore_ascii_case("RUNNING") && matches!(m.wake_mode.as_str(), "mentions" | "anything"))
+        {
+            return (Some(if rec_state == State::Failed { State::Failed } else { State::Completed }), true);
+        }
+        if m.phase.eq_ignore_ascii_case("RUNNING") && (m.wake_mode.is_empty() || m.wake_mode == "working") {
+            return (Some(if matches!(rec_state, State::Failed | State::Interrupted) { rec_state } else { State::Running }), true);
+        }
+    }
+    (None, false)
+}
+
+fn created_secs(path: &Path) -> Option<u64> {
+    let meta = fs::metadata(path).ok()?;
+    meta.created().ok().or_else(|| meta.modified().ok())?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
 impl Tree {
     fn new(source: Source) -> Self { Self { source, records: HashMap::new(), runs: HashMap::new(), procs: Default::default(), unnamed: Vec::new(), back: crate::cli_runs::MOST_READ, small: Small::default(), sent: BTreeMap::new(), read: false } }
     fn agy_found(&mut self, whole: u64) -> Vec<Found> {
         let Some(brain) = self.source.path.ancestors().nth(4).map(Path::to_owned) else { return Vec::new() };
+        let Some(store) = brain.parent().map(Path::to_owned) else { return Vec::new() };
+        let root_conv = self.source.path.ancestors().nth(3).map(name_of).unwrap_or_default().to_owned();
+        let swarm = self.source.path.ancestors().nth(2).map(|sys| agy_swarm_members(&mut self.small, sys)).unwrap_or_default();
         let (mut out, mut seen, mut open) = (Vec::new(), HashSet::new(), VecDeque::from([(String::new(), self.source.path.clone(), 0usize)]));
+        if !root_conv.is_empty() { seen.insert(root_conv); }
+        let mut meta_of: HashMap<String, (bool, Option<u64>)> = HashMap::new();
         while let Some((id, path, depth)) = open.pop_front() {
             let can_spawn = depth < MOST_DEPTH;
-            let rec = self.records.entry(id.clone()).or_insert_with(|| Record::new(ProviderKind::Antigravity, &path));
-            rec.advance(whole, can_spawn);
+            let made = {
+                let rec = self.records.entry(id.clone()).or_insert_with(|| Record::new(ProviderKind::Antigravity, &path));
+                rec.advance(whole, can_spawn);
+                if can_spawn { rec.made.clone() } else { Vec::new() }
+            };
             if !can_spawn { continue; }
-            for (child, role, title) in &rec.made {
-                let Some(path) = brain.parent().and_then(|r| agy::transcript(r, child)) else { continue };
-                if out.len() >= MOST_AGENTS || !seen.insert(child.clone()) { continue; }
-                open.push_back((child.clone(), path.clone(), depth + 1));
-                out.push(Found { id: child.clone(), parent: some(&id), role: role.clone(), title: title.clone(), path: Some(path), ..Found::default() });
+            let made_map: HashMap<&str, (&str, &str)> = made.iter().map(|(c, r, t)| (c.as_str(), (r.as_str(), t.as_str()))).collect();
+            if let Some(sys_dir) = path.ancestors().nth(2) {
+                let mut sub_files = folder(&sys_dir.join("subagents"));
+                sub_files.sort();
+                for sub_path in sub_files {
+                    if sub_path.extension().and_then(|e| e.to_str()) != Some("json") { continue; }
+                    let (cid, type_name, desc_role, sub_killed) = {
+                        let j = self.small.json(&sub_path);
+                        let cid = some(word(j, "conversationId"))
+                            .or_else(|| sub_path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).map(str::to_owned))
+                            .unwrap_or_default();
+                        let desc = &j["subagentDescriptor"];
+                        (cid, word(desc, "typeName").to_owned(), word(desc, "role").to_owned(), word(j, "state") == "SUBAGENT_STATE_KILLED")
+                    };
+                    if cid.is_empty() || out.len() >= MOST_AGENTS || !seen.insert(cid.clone()) { continue; }
+                    let Some(child_path) = agy::transcript(&store, &cid) else { continue };
+                    let member = swarm.get(&cid);
+                    let (fb_role, fb_title) = made_map.get(cid.as_str()).copied().unwrap_or(("", ""));
+                    let (role, title) = agy_title_role(member, &type_name, &desc_role, fb_role, fb_title);
+                    meta_of.insert(cid.clone(), (sub_killed, created_secs(&sub_path)));
+                    open.push_back((cid.clone(), child_path.clone(), depth + 1));
+                    out.push(Found {
+                        id: cid, parent: some(&id), role, title, model: member.and_then(|m| m.model.clone()),
+                        path: Some(child_path), ..Found::default()
+                    });
+                }
             }
+            for (child, fb_role, fb_title) in &made {
+                if out.len() >= MOST_AGENTS || !seen.insert(child.clone()) { continue; }
+                let Some(child_path) = agy::transcript(&store, child) else { continue };
+                let member = swarm.get(child);
+                let (role, title) = agy_title_role(member, "", "", fb_role, fb_title);
+                open.push_back((child.clone(), child_path.clone(), depth + 1));
+                out.push(Found {
+                    id: child.clone(), parent: some(&id), role, title, model: member.and_then(|m| m.model.clone()),
+                    path: Some(child_path), ..Found::default()
+                });
+            }
+        }
+        let mut extra_swarm: Vec<(&String, &SwarmMember)> = swarm.iter().filter(|(cid, _)| !seen.contains(cid.as_str())).collect();
+        extra_swarm.sort_by(|a, b| a.1.name.cmp(&b.1.name).then_with(|| a.0.cmp(b.0)));
+        for (cid, m) in extra_swarm {
+            if out.len() >= MOST_AGENTS || !seen.insert(cid.clone()) { continue; }
+            let Some(child_path) = agy::transcript(&store, cid) else { continue };
+            let rec = self.records.entry(cid.clone()).or_insert_with(|| Record::new(ProviderKind::Antigravity, &child_path));
+            rec.advance(whole, false);
+            out.push(Found {
+                id: cid.clone(), parent: None, role: "swarm".to_owned(), title: m.name.clone(),
+                model: m.model.clone(), path: Some(child_path), ..Found::default()
+            });
+        }
+        for f in &mut out {
+            let rec = self.records.get(&f.id);
+            let (sub_killed, sub_created) = meta_of.get(&f.id).copied().unwrap_or((false, None));
+            let (state, firm) = agy_state(rec, swarm.get(&f.id), sub_killed);
+            f.state = state;
+            f.firm = firm;
+            if rec.and_then(|r| r.started).is_none() { f.started = sub_created; }
         }
         out
     }
