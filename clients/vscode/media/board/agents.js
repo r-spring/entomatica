@@ -103,7 +103,7 @@
     for (const m of agentsOf.values()) for (const a of m.values()) if (a.state === "running" && a.started) { hasRunning = true; return; }
   };
   const later = () => {
-    if (typeof copyOnSelect === "object" && copyOnSelect.holding?.()) { deferred = true; return; }
+    if (typeof selectHold === "object" && selectHold.holding?.()) { deferred = true; return; }
     if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; paint(); }); }
   };
   const flushDeferred = () => { if (deferred) { deferred = false; later(); } };

@@ -230,13 +230,13 @@
         noticeChips(k), kperm === "bypass" ? el("span", { cls: "cd-perm bypass", title: "Bypass permissions: skips all approval prompts." }, icon("shield")) : null,
         eaPeekButton(peekOf(k, kacts.main), true), leadButton(kacts.main), moreButton(k)), BoardAgents.strip(k, "card")];
     })) : null;
-    return el("article", { cls: `${isPod ? "cd-pod" : "cd-card"} ${stCls(st, isPod ? "running" : "queued")}${boardUi.sel === t.id ? " on" : ""}`, data: { id: t.id, status: st, provider: key, perm, ...(!isPod ? { queued: t.state === "queued" ? "1" : "" } : {}) } },
+    return BoardTheme.rows("card", el("article", { cls: `${isPod ? "cd-pod" : "cd-card"} ${stCls(st, isPod ? "running" : "queued")}${boardUi.sel === t.id ? " on" : ""}`, data: { id: t.id, status: st, provider: key, perm, ...(!isPod ? { queued: t.state === "queued" ? "1" : "" } : {}) } },
       dv("cd-meta", null, sp("cd-agent", null, sp("cd-dot"), providerLabel(t), modelName(t) ? ` · ${modelName(t)}` : ""),
         effortMeterEl(t.effort, key), ultracodeEl(t), modeMarks(t, (text, title) => el("span", { text, title })), permBadgeEl(t.permission, t.provider),
         accountMark(t), !isPod && t.isolated ? asPart("card.worktree", el("span", { text: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." })) : null, noticeChips(t)),
       dv("cd-head", null, statusIcon(st), sp("cd-id", `#${t.n}`), bt("tt", { text: t.title, title: t.title, data: { open: "1", id: t.id, focusKey: `tt:${t.id}` } }), ageSpan(t.updatedAt, "short")),
       line.text && !saidRepeats(t, line) ? el("p", { cls: `cd-line ${line.kind || ""}`, text: line.text, title: line.title || line.text }) : null,
-      saidEl(t), podBar, BoardAgents.strip(t, partOn("control.pods") ? "card" : "lane"), actsRow(t, main, stop), kidsBox);
+      saidEl(t), podBar, BoardAgents.strip(t, partOn("control.pods") ? "card" : "lane"), actsRow(t, main, stop), kidsBox));
   }
 
   const COL_DEFS = [
@@ -253,7 +253,7 @@
       const cols = {}, grid = dv("cd-grid", null, COL_DEFS.map(([key, title, iconKey, emptyText]) => {
         const badge = countBadge(0), list = dv("cd-col-list"), emptyEl = el("p", { cls: "cd-empty", text: emptyText });
         cols[key] = { badge, list, emptyEl };
-        return el("section", { cls: "cd-col", ariaLabel: title }, el("h2", { cls: "cd-col-h" }, statusIcon(iconKey), sp("", title), badge), list);
+        return el("section", { cls: "cd-col", ariaLabel: title, data: { col: key } }, el("h2", { cls: "cd-col-h" }, statusIcon(iconKey), sp("", title), badge), list);
       }));
       const doneChev = icon("right"), doneBadge = countBadge(0);
       const doneBtn = bt("cd-done-head", { ariaExpanded: "false", title: "Expand to view completed tasks.", onclick: () => setUi({ doneOpen: !boardUi.doneOpen }) }, doneChev, statusIcon("done"), sp("", "Done"), doneBadge);

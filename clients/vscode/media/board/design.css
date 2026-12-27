@@ -1,0 +1,41 @@
+/*
+ * What the design of a theme (design.js) moves to a place of its own: the parts of a card in other rows, and the
+ * blocks beside the columns. theme.js makes these boxes, only for a theme that moves something.
+ */
+/* A piece from another row of the card. It draws nothing, and carries the name of that row for the style it has there. */
+.vs .d-ghost { display: contents !important; }
+.vs .d-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.vs .d-row > :not(.b), .vs .d-row > .d-ghost > :not(.b) { min-width: 0; }
+.vs .d-row :is(.age, .acts-end, .cd-acts-end) { margin-left: 0; }
+.vs .d-row > :is(.cd-line, .ln, .said) { flex: 1 1 10em; }
+.vs .d-row > :is(.cd-pod-bar, .ag-strip) { flex: 1 1 160px; }
+.vs .d-row :is(.tt, h3) { flex: 1 1 9em !important; }
+.vs .d-row > .cd-pod-kids { flex: 1 1 100%; }
+.vs .d-row .d-push { margin-left: auto !important; }
+
+/* The columns with blocks to the left and right of them. In a narrow view both sides go above, so what waits for you is never under a long list. */
+.vs .d-mid { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
+.vs .l-main > .d-mid { flex: 1 0 auto; }
+.vs .d-mid > :not(.d-side) { flex: 1 1 0; min-width: 0; }
+.vs .d-side { display: flex; flex-direction: column; flex: none; gap: 10px; width: 240px; max-width: 45%; min-width: 0; box-sizing: border-box; }
+.vs .d-side:not(:has(> :not([hidden]))) { display: none; }
+.vs[data-mode="narrow"] .d-mid { flex-direction: column; align-items: stretch; }
+.vs[data-mode="narrow"] .d-mid > :not(.d-side) { flex: none; order: 1; }
+.vs[data-mode="narrow"] .d-side { width: auto; max-width: none; }
+
+/* What runs across the top of the board stands upright beside it. */
+.vs[data-mode="wide"] .d-side > :is(.cd-fleet, .usage-strip, .f-sum, .tb-bar),
+.vs[data-mode="wide"] .d-side > .ea-lanes-head,
+.vs[data-mode="wide"] .d-side > .ea-lanes-head > .usage-strip,
+.vs[data-mode="wide"] .d-side .f-counts { flex-direction: column; flex-wrap: nowrap; align-items: stretch; justify-content: flex-start; }
+.vs[data-mode="wide"] .d-side .cd-dock { flex: none; min-width: 0; max-width: none; }
+.vs[data-mode="wide"] .d-side .cd-fleet-ctl { align-self: stretch; margin-left: 0; }
+.vs[data-mode="wide"] .d-side .up-providers { display: flex; flex-direction: column; gap: 5px; }
+.vs[data-mode="wide"] .d-side .up-pill { justify-content: flex-start; }
+.vs[data-mode="wide"] .d-side .cd-dec-acts { margin-left: 0; }
+.vs[data-mode="wide"] .d-side .cd-dec-main { flex-basis: 100%; }
+.vs[data-mode="wide"] .d-side .tb-bar > .find { width: auto; }
+.vs[data-mode="wide"] .d-side .tb-bar > .tb-chips { order: 0; flex: none; }
+
+/* Starter's cards keep their buttons at the side. Every other row stays in the first column. */
+.vs[data-look="starter"] .st-task > .d-row:not(.role-actions) { grid-column: 1; }

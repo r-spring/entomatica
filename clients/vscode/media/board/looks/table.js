@@ -28,7 +28,7 @@ function updateTableBody(model, mode, slots) {
   if (items.length) {
     let ts = slots.tState;
     if (!ts) {
-      if (wide) { const table = dataTable(TABLE_HEADERS.map((h) => (h.kids ? { ...h, kids: h.kids() } : h)), [], "tb"); ts = slots.tState = { table, list: table.lastChild }; }
+      if (wide) { const table = dataTable(TABLE_HEADERS.map((h) => (h.kids ? { ...h, kids: h.kids() } : h)), [], "tb"); BoardTheme.cells(table.tHead.rows[0]); ts = slots.tState = { table, list: table.lastChild }; }
       else ts = slots.tState = { sortline: el("p", { cls: "sortline" }, icon("sort"), el("span", { text: "Sorted by status, Queued first" })), list: el("ul", { cls: "dense" }) };
     }
     const wrap = (cls, node) => (wide ? el("tr", { cls }, el("td", { colSpan: 6 }, node)) : el("li", { cls }, node));

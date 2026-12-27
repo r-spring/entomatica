@@ -27,6 +27,7 @@ const PARTS = new Map(PART_LIST.parts.map((part) => [part.id, part]));
 const SETTINGS_HERE = require('./package.json').contributes.configuration.properties;
 const speech = require('./speech.js');
 const { createSpeechSetup } = require('./speech-setup.js');
+const { createThemeEditor } = require('./theme-editor.js');
 const agy = require('./antigravity.js');
 const { CardTerminalHost, readSettings: cardTerminalSettings } = require('./card-terminal.js');
 const { createReviewEditor, COMMANDS: REVIEW_COMMANDS } = require('./review-editor.js');
@@ -894,6 +895,7 @@ class Client {
     this.stopFeed(); this.cancelDictation(); this.ending.abort();
     if (this.cardTerminals) this.cardTerminals.dispose();
     if (this.speechSetup) this.speechSetup.dispose();
+    if (this.themes) this.themes.dispose();
     if (this.panel) { const p = this.panel; this.panel = undefined; try { p.dispose(); } catch { /* closed */ } }
     for (const tab of [...this.agyTabs.values()]) { try { tab.dispose(); } catch { /* closed */ } }
     this.agyTabs.clear();
@@ -2685,11 +2687,12 @@ class Client {
     if (!this.has('conflictRadar')) return null;
     this.conflictsBusy = true;
     this.conflictsPending = false;
-    const root = this.root();
+    // When it was asked, by which a card tells whether a Finish stopped before or after it.
+    const root = this.root(), at = Date.now() / 1000;
     try {
       const got = await this.readObj(['conflicts', '--json'], true);
       if (!this.on() || this.root() !== root) return this.conflicts;
-      if (got && Array.isArray(got.tasks)) { this.conflicts = got; this.post({ type: 'conflicts', conflicts: got }); return got; }
+      if (got && Array.isArray(got.tasks)) { this.conflicts = { ...got, at }; this.post({ type: 'conflicts', conflicts: this.conflicts }); return this.conflicts; }
       return this.conflicts;
     } finally {
       this.conflictsBusy = false;
@@ -3606,7 +3609,19 @@ class Client {
     if (this.look && stable(look) === stable(this.look)) return false;
     this.look = look;
     this.showParts();
+    if (this.themes) this.themes.look(look);
     return true;
+  }
+  // The look as it is, read from the command when no board is open to have it.
+  async readLook() {
+    const cli = cliPath();
+    if (!this.look && cli) { const out = await exec(cli, ['look']), read = out.ok ? parseJson(out.stdout, undefined) : undefined; if (read && !this.look) this.takeLook(read); }
+    return this.look || {};
+  }
+  openThemeEditor() {
+    if (!cliPath() || vscode.workspace.isTrusted === false) return vscode.window.showWarningMessage('The theme editor needs a trusted folder and the Entomatica command installed.');
+    this.themes = this.themes || createThemeEditor({ vscode, client: this });
+    return this.themes.open();
   }
   async writeLook() {
     const cli = cliPath();
@@ -5034,6 +5049,7 @@ const ID_ACTIONS = {
 const SIMPLE_HANDLERS = {
   refresh: 'refresh', on: 'turnOn', off: 'turnOff', importEntomatical: 'importEntomatical', limit: 'setLimit',
   promptManage: 'managePrompts', openTab: 'openPanel', restartExtensions: 'restartExtensions', finishClean: 'finishClean',
+  themeEditor: 'openThemeEditor',
 };
 const setSinkIds = (c, w, f, ids, run) => { const s = [...c.sinks].find((x) => x.webview === w); if (s) { s[f] = (Array.isArray(ids) ? ids : []).filter(positive).slice(0, LIM.watched); return c[run](); } };
 const askAgentMsg = (c, type, m) => (positive(m.id) && typeof m.agent === 'string' && Number.isSafeInteger(m.o) ? c.ask({ type, id: m.id, agent: m.agent, o: m.o, i: Number.isSafeInteger(m.i) && m.i >= 0 ? m.i : 0 }) : undefined);
@@ -5156,7 +5172,7 @@ function activate(context) {
   const commands = [
     ...direct.map((n) => [n, () => client[n]()]),
     ['connectGrokPanel', () => client.toggleGrokPanel(true)], ['disconnectGrokPanel', () => client.toggleGrokPanel(false)],
-    ...[['startNext', 'start'], ['openBoard', 'openPanel'], ['openDesk', 'openDesk'], ['search', 'searchTasks'], ['openSettings', 'showSettings']].map(([c, m]) => [c, () => client[m]()]),
+    ...[['startNext', 'start'], ['openBoard', 'openPanel'], ['openDesk', 'openDesk'], ['search', 'searchTasks'], ['openSettings', 'showSettings'], ['themeEditor', 'openThemeEditor']].map(([c, m]) => [c, () => client[m]()]),
     ...[['context.obsidian', 'obsidianContext'], ['context.obsidianScan', 'obsidianScan'], ['context.asana', 'asanaContext'], ['context.asanaRefresh', 'asanaRefresh'], ['issues.list', 'issuesList'], ['vault.upload', 'vaultUpload']].map(([c, k]) => [c, () => client.runIntegration(k)]),
     ...[['appearance', 'appearance'], ['manageProfileTemplates', 'profiles'], ['openPrs', 'prs']].map(([c, p]) => [c, () => client.pageDo(p)]),
     ['runPlan', () => client.pickPlan()],

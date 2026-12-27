@@ -26,9 +26,11 @@ Use the theme menu in the board header. The board remembers the layout separatel
 | Focus | Opening a task with a live terminal could interrupt rendering when the key buttons were created. Each button now keeps its own keyboard focus identifier. |
 | Orbit, Tracks, Edition and Deck | The theme name and search field competed for space. In narrow sidebars search gets its own row. Tools offers Customize when its toolbar button is absent. Workspace colours explicitly changed in Customize keep priority. |
 | New task and editing | The destination menu uses Panel, Terminal and VS Code terminal, in that order when supported. Terminal survives closing the editor. Closing the VS Code terminal ends that session. Existing task and provider choices are preserved. |
-| Theme editor | Search finds settings by group or label. Style an individual part includes card actions, form fields, menus, accounts, notifications, chat and layout-specific regions. |
+| Edit theme | Search finds settings by group or label. Style an individual part includes card actions, form fields, menus, accounts, notifications, chat and layout-specific regions. |
 
 ## Editing without losing control
+
+**Theme editor…** moves, resizes, restyles and hides parts on a sample board in a tab of its own ([how it works](vscode.md#layouts-and-themes)). The steps below are for **Edit theme…**, the list of settings on the board itself.
 
 1. Choose **Edit theme…** in the header. Duplicate a saved theme to keep the original.
 2. Open **Style an individual part**. Choose a part from the list or use **Pick on board**. Click a visible element to select similar elements. The action underneath stays idle. Escape cancels the picker.
