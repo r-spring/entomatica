@@ -121,6 +121,87 @@ fn looking(low: &str) -> bool {
     GIT.iter().any(|s| words_at(low, 0, &["git", s], true)) || LOOKS.iter().any(|w| words_at(low, 0, &[w], true))
 }
 
+/// A command as its parts, in lower case, each with whether it sends what it prints to a file. Quoted text is left out,
+/// and so is all from a here-document on, so nothing in them is taken for a command.
+fn parts(command: &str) -> Vec<(String, bool)> {
+    let (mut out, mut part, mut wrote, mut quote) = (Vec::new(), String::new(), false, None);
+    let mut left = command.chars().take(4000).peekable();
+    while let Some(c) = left.next() {
+        if let Some(q) = quote {
+            if c == '\\' && q == '"' { left.next(); } else if c == q { quote = None; part.push(c); }
+            continue;
+        }
+        match c {
+            '"' | '\'' => { quote = Some(c); part.push(c); }
+            '#' if part.is_empty() || part.ends_with(' ') => while left.next_if(|&n| n != '\n').is_some() {},
+            '<' if left.peek() == Some(&'<') => {
+                // `cat <<EOF > file` names its file after the mark.
+                let rest: String = left.by_ref().take_while(|&n| n != '\n').collect();
+                wrote |= rest.contains('>');
+                break;
+            }
+            '>' if !part.ends_with(['-', '=']) => {
+                while left.next_if(|n| matches!(n, '>' | ' ')).is_some() {}
+                let mut to = String::new();
+                while let Some(n) = left.next_if(|n| !n.is_whitespace() && !matches!(n, ';' | '|' | ')')) {
+                    if n == '"' || n == '\'' { quote = Some(n); break; }
+                    to.push(n.to_ascii_lowercase());
+                }
+                wrote |= !(to.starts_with('&') || matches!(to.as_str(), "/dev/null" | "$null" | "nul"));
+            }
+            ';' | '|' | '&' | '\n' => out.push((std::mem::take(&mut part), std::mem::take(&mut wrote))),
+            c => part.push(c.to_ascii_lowercase()),
+        }
+    }
+    out.push((part, wrote));
+    out
+}
+
+/// What a shell command was for, for the board's timelines: `test`, `git`, `edit`, `run` or `read`, the first of these
+/// that any part of it did.
+fn did(command: &str) -> &'static str {
+    const PASSED: &[&str] = &["cd", "pushd", "popd", "set-location", "echo", "printf", "write-output", "write-host", "true", "sleep", "start-sleep", "mkdir", "export", "set", "for", "foreach", "done", "fi", "}", ")"];
+    const READS: &[&str] = &["cat", "type", "head", "tail", "ls", "dir", "rg", "grep", "find", "fd", "pwd", "sed", "awk", "sort", "uniq", "wc", "cut", "tr", "jq", "diff", "stat", "file", "which", "where", "tree", "nl", "xargs", "less", "more",
+        "get-content", "gc", "get-childitem", "gci", "get-item", "get-command", "select-string", "sls", "test-path", "resolve-path", "measure-object", "select-object", "select", "where-object", "foreach-object", "%", "sort-object", "group-object", "format-table", "format-list", "out-string", "convertfrom-json"];
+    const EDITS: &[&str] = &["set-content", "add-content", "out-file", "tee", "tee-object", "new-item", "remove-item", "move-item", "copy-item", "rename-item", "rm", "mv", "cp", "touch", "patch", "apply_patch", "truncate"];
+    const GIT_READS: &[&str] = &["status", "diff", "log", "show", "branch", "rev-parse", "rev-list", "blame", "ls-files", "grep", "merge-base", "remote", "config", "reflog", "describe", "cat-file"];
+    const CHECKS: &[&[&str]] = &[&["cargo", "nextest"], &["cargo", "check"], &["cargo", "clippy"], &["playwright", "test"]];
+    const ORDER: [&str; 5] = ["test", "git", "edit", "run", "read"];
+    let one = |(part, wrote): (String, bool)| {
+        let mut words = part.split_whitespace().map(|w| w.trim_start_matches(['(', '{'])).peekable();
+        while words.next_if(|w| w.is_empty() || matches!(*w, "do" | "then" | "else" | "if" | "while" | "sudo" | "time" | "=" | "!") || w.starts_with('$') || (w.contains('=') && !w.starts_with('-'))).is_some() {}
+        let Some(first) = words.next() else { return wrote.then_some("edit") };
+        let first = first.rsplit(['/', '\\']).next().unwrap_or(first);
+        let first = first.strip_suffix(".exe").unwrap_or(first);
+        if first == "git" {
+            while let Some(w) = words.next_if(|w| w.starts_with('-')) { if w == "-c" { words.next(); } }
+            return Some(if words.next().is_some_and(|w| !GIT_READS.contains(&w)) { "git" } else if wrote { "edit" } else { "read" });
+        }
+        if PASSED.contains(&first) { return wrote.then_some("edit"); }
+        if EDITS.contains(&first) || (first == "sed" && words.any(|w| w.starts_with("-i") || w == "--in-place")) { return Some("edit"); }
+        if READS.contains(&first) { return Some(if wrote { "edit" } else { "read" }); }
+        Some(if testing(&part) || CHECKS.iter().any(|w| holds(&part, w, true)) { "test" } else { "run" })
+    };
+    let found: Vec<&str> = parts(command).into_iter().filter_map(one).collect();
+    ORDER.into_iter().find(|k| found.contains(k)).unwrap_or("run")
+}
+
+/// What a call was about, in a few words: what the session itself says a command is for, else the command after any `cd`,
+/// else the file, the search or the address.
+fn subject(command: Option<&str>, input: Option<&Value>, folder: &str) -> String {
+    let Some(command) = command else { return about(input, folder) };
+    if let Some(said) = input.and_then(|i| i.get("description")?.as_str()).map(first_line).filter(|s| !s.is_empty()) { return said; }
+    let line = |s: &str| s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_owned();
+    let low = command.trim_start().to_ascii_lowercase();
+    if ["cd ", "set-location "].iter().any(|w| low.starts_with(w)) {
+        if let Some(at) = command.find(['&', ';', '\n']) {
+            let rest = line(command[at..].trim_start_matches(['&', ';', '\n', '\r', ' ']));
+            if !rest.is_empty() { return rest; }
+        }
+    }
+    line(command)
+}
+
 const TOOL_KINDS: &[(&[&str], &str, &str, &str, &str)] = &[
     (&["read", "read_file", "view"], "Reading", "Reading file", "tool:Read", "Read"),
     (&["grep", "glob", "find"], "Searching", "Searching files", "tool:Search", "Search"),
@@ -447,7 +528,13 @@ pub(crate) fn told(provider: &str, event: &Value) -> Told {
             let failed = name == "PostToolUseFailure";
             if !inner { told.attention = Some("working"); line = Some(tool.to_owned()); }
             if !tool.is_empty() {
-                if !inner { told.step = Some(tool_step(tool, input, word("cwd"), failed)); }
+                let step = tool_step(tool, input, word("cwd"), failed);
+                // The record keeps what the call was about, and what a command was for, so the board can say what the time went on.
+                let command = input.and_then(|i| i.get("command")?.as_str());
+                if let Some(c) = command { note["did"] = json!(did(c)); }
+                let subject = subject(command, input, word("cwd"));
+                if !subject.is_empty() { note["about"] = json!(clip(&handoff::redact(&subject), 80)); }
+                if !inner { told.step = Some(step); }
                 told.tool = Some((tool.to_owned(), same(tool, input)));
                 told.failed = failed; told.file = changed(tool, input);
                 if tool == "TodoWrite" && !inner { told.todos = todos(input); }
@@ -562,4 +649,41 @@ fn after(db: &mut Board, provider: &str, task: u32, attempt: u32, event: &Value,
         println!("{}", json!({ "hookSpecificOutput": { "hookEventName": "SessionStart", "additionalContext": brief(db, task, project.as_deref()) } }));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{did, subject};
+    use serde_json::json;
+
+    #[test]
+    fn a_command_is_named_by_what_it_was_for() {
+        for (command, kind) in [
+            ("cd C:/work && git status --short; sed -n 1,20p src/a.rs 2>/dev/null | head", "read"),
+            ("rg pytest > $null", "read"),
+            ("git -C \"C:/a b\" log --oneline 2>&1", "read"),
+            ("Get-Content a.md | Select-Object -First 3", "read"),
+            ("cat > src/a.rs <<'EOF'\ncargo test\nEOF", "edit"),
+            ("sed -i 's/a/b/' src/a.rs", "edit"),
+            ("Set-Content out.txt 'git push'", "edit"),
+            ("git add -A && git commit -m \"cargo test; it's fine\"", "git"),
+            ("cargo test --locked > out.txt 2>&1; tail out.txt", "test"),
+            ("$env:CI = '1'; npm test", "test"),
+            ("& \"C:/x/tool.exe\" list", "run"),
+            ("python - <<'EOF'\nopen('a')\nEOF", "run"),
+            ("X=1 node build.js", "run"),
+            ("echo hi", "run"),
+        ] {
+            assert_eq!(did(command), kind, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_call_says_what_it_was_about() {
+        let of = |input: serde_json::Value| subject(input["command"].as_str(), Some(&input), "C:\\work");
+        assert_eq!(of(json!({ "command": "cargo test", "description": "Run the tests" })), "Run the tests");
+        assert_eq!(of(json!({ "command": "cd C:/work && cargo test\ngit status" })), "cargo test");
+        assert_eq!(of(json!({ "file_path": "C:\\work\\src\\a.rs" })), "src/a.rs");
+        assert_eq!(of(json!({ "todos": [] })), "");
+    }
 }

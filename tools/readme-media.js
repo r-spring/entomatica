@@ -103,7 +103,7 @@ const GIFS = {
     await shot(1.8);
   }],
   layouts: [675, 'layout=control', async (page, shot) => {
-    for (const layout of ['control', 'lanes', 'inbox', 'focus', 'table', 'orbit', 'tracks', 'edition', 'deck']) {
+    for (const layout of ['control', 'lanes', 'inbox', 'focus', 'table', 'orbit', 'tracks', 'rundown', 'rails', 'timesheet', 'edition', 'deck']) {
       await setLook(page, { layout });
       await shot(1.5, 600);
     }

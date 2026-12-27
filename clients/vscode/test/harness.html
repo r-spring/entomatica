@@ -9,7 +9,8 @@
 // Stands in for the editor so the board page can be looked at in a browser. It answers the page's
 // "ready" with the lines the command would send for a sample board, and runs nothing. In the address:
 //   ?mode=board|empty|off|nocli|nofolder|error   ?theme=dark|light|hc
-//   ?view=editor (the board in a tab)   ?layout=control|lanes|inbox|focus|table|orbit|tracks|edition|deck   ?palette=harbour|vivid|soft|colorblind|mono|editor|...
+//   ?view=editor (the board in a tab)   ?layout=control|lanes|inbox|focus|table|orbit|tracks|rundown|rails|timesheet|edition|deck   ?palette=harbour|vivid|soft|colorblind|mono|editor|...
+//   ?live=1 (the sample sessions go on reporting steps, one or two a second)
 //   ?open=ID (a card)   ?compose=1   ?untrusted=1   ?tasks=0   ?off=card.age,open.timeline (parts left out)
 //   ?quiet=1 (#2 a working session that has reported nothing for 25 minutes)
 //   ?state=quiet (the board filtered to Quiet, as Filters > state would; with ?quiet=1 only #2 is left)
@@ -219,6 +220,51 @@ const events = tasks.flatMap((t) => {
     why: 'A session in a task\u2019s own worktree may change the project\u2019s own folder only by a fast-forward merge.' }) });
   return made.map((e) => ({ id: ++eventId, task: t.id, at: t.updated - e.back, kind: e.kind, data: e.data }));
 }).concat(delegationEvents, holdEvents).sort((a, b) => a.at - b.at).map((e, i) => ({ ...e, id: i + 1 }));
+// What `entomatica events ID` answers for the timelines: every task's whole record, made of the same
+// lines real sessions leave. The same on every load, so pictures of it can be compared.
+// What a call was about, as the engine's hook notes say it.
+const sampleCall = (tool, pick) => {
+  const file = () => pick(['src/view.rs', 'src/board.rs', 'media/board.js', 'docs/reference.md', 'test/host.test.js', 'src/hooks.rs']);
+  if (/^(Bash|PowerShell|run_command)$/.test(tool)) { const [did, about] = pick([['test', 'cargo test --locked'], ['test', 'Run the page tests'], ['read', 'rg "fn told" src'], ['read', 'Show what changed'], ['git', 'Commit the timeline'], ['edit', "sed -i 's/a/b/' src/view.rs"], ['run', 'npm run package'], ['run', 'node tools/readme-media.js']]); return { did, about }; }
+  if (/^(Read|Edit|Write|read_file|edit_file)$/.test(tool)) return { about: file() };
+  return tool === 'Grep' ? { about: 'fn told' } : tool === 'WebFetch' ? { about: 'https://code.visualstudio.com/api' } : {};
+};
+const sampleHistory = (t) => {
+  let seed = t.id * 7919, at = t.created, id = 0;
+  const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff), pick = (list) => list[Math.floor(rnd() * list.length)];
+  const lines = [], add = (kind, data) => lines.push({ id: ++id, task: t.id, at, kind, data: typeof data === 'string' ? data : JSON.stringify(data) }), hook = (event, more) => add('hook', { event, ...more });
+  add('added', t.title);
+  if (t.state === 'queued') return lines;
+  at += 30 + Math.floor(rnd() * 900); add('state', 'starting'); at += 4; add('state', 'running');
+  if (t.provider) hook('SessionStart', { source: 'startup' });
+  const end = ['review', 'done', 'failed', 'interrupted'].includes(t.state) ? Math.min(now - 60, t.updated) : now - 20, TOOLS = t.provider === 'antigravity' ? ['read_file', 'run_command', 'edit_file', 'update_focus'] : ['Read', 'Read', 'Grep', 'PowerShell', 'Bash', 'Edit', 'Edit', 'Write', 'WebFetch', 'mcp__playwright__browser_click'];
+  while (at < end && t.provider) {
+    add('attention', 'working'); hook('UserPromptSubmit');
+    let tool = pick(TOOLS);
+    for (let steps = 6 + Math.floor(rnd() * 34); steps > 0 && at < end; steps--) {
+      if (rnd() < .45) tool = pick(TOOLS);
+      at += rnd() < .06 ? 120 + Math.floor(rnd() * 420) : 2 + Math.floor(rnd() * 34);
+      if (at >= end) break;
+      if (rnd() < .05 && t.provider === 'claude') { hook('SubagentStart', { agent: 'general-purpose' }); for (let i = 0; i < 9 && at < end; i++) { at += 6 + Math.floor(rnd() * 25); hook('PostToolUse', { agent: 'general-purpose', ...((x) => ({ tool: x, ...sampleCall(x, pick) }))(pick(TOOLS)) }); } hook('PostToolUse', { tool: 'Agent' }); continue; }
+      hook(rnd() < .05 ? 'PostToolUseFailure' : 'PostToolUse', { tool, ...sampleCall(tool, pick) });
+    }
+    at += 5 + Math.floor(rnd() * 40); if (at >= end) break;
+    if (rnd() < .2) { add('attention', 'asked'); hook('PermissionRequest', { tool: 'Bash' }); at += 60 + Math.floor(rnd() * 900); }
+    else { add('attention', 'idle'); hook('Stop'); at += 60 + Math.floor(rnd() * 2400); }
+  }
+  at = Math.max(lines[lines.length - 1].at, end);
+  if (t.attention && t.attention !== 'working') { at = Math.max(at - 200, lines[lines.length - 1].at); add('attention', t.attention); }
+  if (['review', 'done', 'failed'].includes(t.state)) { add('exit', t.exit_code ? 'exit ' + t.exit_code : 'exit 0'); add('state', t.state === 'failed' ? 'failed' : 'review'); }
+  if (t.state === 'done') { at += 30; add('finish', 'entomatica/' + t.id + ' into main at 14e4bb1'); add('state', 'done'); }
+  return lines;
+};
+if (query.get('live')) {
+  let live = 1e6;
+  setInterval(() => {
+    const busy = tasks.filter((t) => t.provider && t.state === 'running' && t.attention === 'working'), t = busy[live % busy.length], tool = ['Read', 'Edit', 'PowerShell', 'Grep', 'Agent'][Math.floor(live / 9) % 5];
+    if (t && mode === 'board') post({ type: 'events', events: [{ id: ++live, task: t.id, at: Math.floor(Date.now() / 1000), kind: 'hook', data: JSON.stringify({ event: live % 23 ? 'PostToolUse' : 'PostToolUseFailure', tool, ...sampleCall(tool, (list) => list[live % list.length]) }) }] });
+  }, 700);
+}
 let sampleSettings = [
   { key: 'entomatica.notifications', name: 'Notifications', type: 'boolean', about: 'Show a message when a task needs your answer.', value: true, standard: true },
   { key: 'entomatica.card.click', name: 'Card: Click', type: 'string', choices: [['session', 'session'], ['card', 'card']], about: 'What a click on a card does.', value: 'session', standard: 'session' },
@@ -383,6 +429,7 @@ window.acquireVsCodeApi = () => {
         if (sampleHanding) { post({ type: 'prompts', prompts: samplePrompts }); post({ type: 'models', providers: ownModels() }); }
         if (sampleSignIns) { post({ type: 'limits', limits: sampleLimits }); post({ type: 'usage', usage: sampleUsage }); }
       }
+      if (message.type === 'history') for (const id of message.ids) { const t = tasks.find((x) => x.id === id); if (t) setTimeout(() => post({ type: 'history', id, events: sampleHistory(t).map((e) => ({ ...e, id: e.id - 1e5 })) }), 40); }
       // As if every sign-in's own program was asked again, which takes a moment.
       if (message.type === 'accountSync' && sampleSignIns) {
         post({ type: 'usageBusy', busy: true });

@@ -52,7 +52,7 @@ const PROVIDERS = { claude: 'Claude', codex: 'Codex', grok: 'Grok', antigravity:
 const PLACES = ['terminal', 'held', 'panel'];
 const PERMISSIONS = ['ask', 'edits', 'auto', 'bypass', 'plan'];
 const ULTRACODE = ['on', 'off'];
-const WORKSPACES = ['orbit', 'tracks', 'edition', 'deck'];
+const WORKSPACES = ['orbit', 'tracks', 'rundown', 'rails', 'timesheet', 'edition', 'deck'];
 const IN_SESSION = ['starting', 'running', 'interrupted'];
 const TYPE_KEYS = ['enter', 'esc', 'up', 'down', 'tab', 'ctrl-c'];
 const FINISH_PUSH = ['push', 'local', 'ask'];
@@ -114,7 +114,7 @@ const VER = {
 };
 const LIM = {
   longPrompt: 1000, look: 512 << 10, pref: 64 << 10, theme: 64 << 10, prompt: 64 << 10,
-  backlog: 400, watched: 8, screenLines: 40, refineDraft: 60000, refineAnswer: 8000,
+  backlog: 400, history: 40, historyLines: 6000, watched: 8, screenLines: 40, refineDraft: 60000, refineAnswer: 8000,
   checks: 20, checkLen: 2000, typeMost: 4000, loose: 500, finishTail: 6000, finishAutoResolveMax: 2,
   horizonQ: 600, horizonJson: 16 << 10, planVars: 64000, planPresets: 50, planPresetsBytes: 64 << 10,
   goalObj: 2000, agyPost: 16 << 20, streamCap: 64 << 10, finishLogs: 20,
@@ -1396,6 +1396,20 @@ class Client {
     this[tracked] = key;
     for (const id of [...cache.keys()]) if (!ids.includes(id)) cache.delete(id);
     send(ids);
+  }
+  // The whole record of some tasks, for the page that draws time. The feed brings only the board's newest lines.
+  // Three are read at once: a board can name forty tasks when it opens.
+  async readHistory(ids, w) {
+    const todo = [...new Set((Array.isArray(ids) ? ids : []).filter(positive))].slice(0, LIM.history), root = this.root();
+    const next = async () => {
+      for (let id = todo.shift(); id !== undefined; id = todo.shift()) {
+        const out = await this.runQuiet(['events', String(id)], 30000);
+        if (this.gone || this.root() !== root || ![...this.sinks].some((s) => s.webview === w)) return;
+        const events = out.ok ? out.stdout.split('\n').slice(-LIM.historyLines - 1).map((l) => parseJson(l, undefined)).filter((e) => isObj(e) && e.task === id && Number.isFinite(e.id)) : [];
+        w.postMessage({ type: 'history', id, events, ...(out.ok ? {} : { error: out.error }) });
+      }
+    };
+    await Promise.all([next(), next(), next()]);
   }
   watch() { this.askDetails(); this.syncFeedIds('watch', this.screens, (ids) => this.ask({ type: 'watch', ids, lines: LIM.screenLines })); }
   askDetails() { if (this.feed && this.feed.greeted && this.has('finishing')) this.syncFeedIds('detail', this.details, (ids) => this.ask({ type: 'detail', ids })); }
@@ -3732,7 +3746,7 @@ class Client {
   async workspaceSources(ws, w) {
     if (!WORKSPACES.includes(ws)) return;
     const folder = path.join(this.media().fsPath, 'board'), files = {};
-    const pairs = [[ws + '.js', 'workspaces/' + ws + '.js'], [ws + '.css', 'workspaces/' + ws + '.css'], ['kit.js', 'workspaces/kit.js'], ['kit.css', 'workspaces/kit.css'], ['customize.js', 'workspaces/customize.js'], ['manifest.js', 'manifest.js'], ['Author guide', 'workspaces/GUIDE.md']];
+    const pairs = [[ws + '.js', 'workspaces/' + ws + '.js'], [ws + '.css', 'workspaces/' + ws + '.css'], ['time.js', 'workspaces/time.js'], ['time.css', 'workspaces/time.css'], ['kit.js', 'workspaces/kit.js'], ['kit.css', 'workspaces/kit.css'], ['customize.js', 'workspaces/customize.js'], ['manifest.js', 'manifest.js'], ['Author guide', 'workspaces/GUIDE.md']];
     await Promise.all(pairs.map(async ([label, f]) => {
       try { files[label] = await fs.promises.readFile(path.join(folder, f), 'utf8'); } catch { /* absent */ }
     }));
@@ -5078,6 +5092,7 @@ const MESSAGE_HANDLERS = {
   dictate(m, w) { return this.dictate(w, m.target); },
   dictateCancel(_, w) { if (this.dictation?.owner === w) this.cancelDictation(); },
   speechSetup(m) { return this.speechSetup.handle(m); },
+  history(m, w) { return this.readHistory(m.ids, w); },
   detail(m, w) { return setSinkIds(this, w, 'detail', m.ids, 'askDetails'); },
   watch(m, w) { return setSinkIds(this, w, 'watch', m.ids, 'watch'); },
   agentOpen(m, w) { const s = [...this.sinks].find((x) => x.webview === w); if (s) { s.agent = positive(m.id) && typeof m.agent === 'string' ? { id: m.id, agent: m.agent } : undefined; return this.askAgents(); } },
