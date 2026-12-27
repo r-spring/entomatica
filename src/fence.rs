@@ -1,12 +1,14 @@
-//! Worktree fast-forward fence, F185 Safe Bypass guardrail (`ENTOMATICA_BYPASS_GUARD=1`), and
-//! F185 repeating-call circuit breaker.
+//! What a session's shell command is answered: the worktree fast-forward fence (`main_folder`),
+//! F185 Safe Bypass guardrail (`ENTOMATICA_BYPASS_GUARD=1`), and F185 repeating-call circuit breaker.
 //!
-//! Adapted from `mainCheckoutViolation`, `parseGitInvocation`, `splitBypassSegments`,
-//! `unwrapPrefix`, `moved`, `resolvePath`, `isMainCheckoutPath`, `bypassHazard`,
+//! Adapted from `parseGitInvocation`, `splitBypassSegments`, `unwrapPrefix`, `bypassHazard`,
 //! `isCatastrophicDeleteTarget`, `isSecretReadPath`, and `gitVerb` in `hook/agent-fence.js`, plus
 //! `repeatStopCheck` in `src/loop-breaker.ts` in r-spring/entomatical `development/entomatica` at
 //! 1a7e7f0 (GNU GPL version 3, LICENSE).
-use crate::util::{path::{forward, plain_path, user_home}, text::parse_bool_pref};
+mod main_folder;
+
+use crate::util::{path::plain_path, text::parse_bool_pref};
+use main_folder::{violation, Shell};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -15,10 +17,7 @@ pub const GUARD_PREF: &str = "ui.bypass_guard";
 pub const REPEAT_PREF: &str = "ui.repeat_stop_after";
 
 const MAX_RECURSION: u8 = 8;
-const REFUSED: [&str; 17] = ["commit", "stash", "reset", "checkout", "switch", "restore", "clean", "rebase", "cherry-pick", "revert", "add", "rm", "mv", "pull", "apply", "am", "update-ref"];
-const WITH_VALUE: [&str; 7] = ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"];
 const WRAPPERS: [&str; 8] = ["env", "command", "sudo", "nohup", "time", "nice", "builtin", "&"];
-const MOVES: [&str; 6] = ["cd", "pushd", "sl", "chdir", "set-location", "push-location"];
 const FETCHERS: [&str; 8] = ["curl", "curl.exe", "wget", "wget.exe", "irm", "invoke-restmethod", "iwr", "invoke-webrequest"];
 const SHELLS: [&str; 16] = ["sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "pwsh", "pwsh.exe", "powershell", "powershell.exe", "cmd", "cmd.exe", "iex", "invoke-expression", "eval"];
 const PS_REMOVE: [&str; 6] = ["remove-item", "ri", "del", "erase", "rd", "rmdir"];
@@ -26,6 +25,7 @@ const READERS: [&str; 15] = ["cat", "head", "tail", "less", "more", "bat", "tac"
 const SEARCHERS: [&str; 4] = ["grep", "rg", "sed", "awk"];
 const READ_VALUE_FLAGS: [&str; 8] = ["--bytes", "--lines", "-tail", "-totalcount", "-head", "-encoding", "-delimiter", "-readcount"];
 const SEARCH_VALUE_FLAGS: [&str; 16] = ["-e", "--regexp", "-f", "--file", "-m", "--max-count", "-A", "-B", "-C", "--after-context", "--before-context", "--context", "-g", "--glob", "-t", "--type"];
+const WITH_VALUE: [&str; 5] = ["-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix"];
 const PUSH_VALUE_FLAGS: [&str; 5] = ["-o", "--push-option", "--receive-pack", "--exec", "--repo"];
 
 struct Segment { words: Vec<String>, raw: String, piped: bool }
@@ -160,62 +160,15 @@ fn extract_substitutions(command: &str) -> Vec<String> {
     out
 }
 
-fn assignment(w: &str) -> Option<(&str, &str)> {
-    let (name, val) = w.split_once('=')?;
-    let mut b = name.bytes();
-    let first = b.next()?;
-    ((first.is_ascii_alphabetic() || first == b'_') && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')).then_some((name, val))
+fn assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    })
 }
 
 fn strip_verbatim_prefix(p: &str) -> &str {
     p.strip_prefix(r"\\?\").or_else(|| p.strip_prefix("//?/")).unwrap_or(p)
 }
-
-fn resolve(base: &str, to: &str, git_bash: bool) -> String {
-    let to_clean = strip_verbatim_prefix(to);
-    let tb = to_clean.as_bytes();
-    let to = if git_bash && tb.len() >= 2 && tb[0] == b'/' && tb[1].is_ascii_alphabetic() && (tb.len() == 2 || tb[2] == b'/') {
-        format!("{}:/{}", tb[1] as char, &to_clean[3.min(to_clean.len())..])
-    } else {
-        to_clean.to_owned()
-    }.replace('\\', "/");
-    let has_drive = |p: &str| p.len() >= 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1] == b':';
-    let base_clean = strip_verbatim_prefix(base).replace('\\', "/");
-    let joined = if to.starts_with('/') || has_drive(&to) { to } else { format!("{base_clean}/{to}") };
-    let (root, rest) = if has_drive(&joined) { joined.split_at(2) } else { ("", joined.as_str()) };
-    let mut parts = Vec::new();
-    for p in rest.split('/') {
-        match p { "" | "." => {} ".." => { parts.pop(); } x => parts.push(x) }
-    }
-    format!("{root}/{}", parts.join("/"))
-}
-
-fn in_main(dir: &str, main: &str) -> bool {
-    let key = |p: &str| { let p = strip_verbatim_prefix(p).trim_end_matches('/'); if cfg!(any(windows, target_os = "macos")) { p.to_lowercase() } else { p.to_owned() } };
-    let (d, m) = (key(dir), key(main));
-    d == m || d.strip_prefix(&format!("{m}/")).is_some_and(|r| r.split('/').next() != Some(".entomatica"))
-}
-
-fn moved(dir: &str, raw: &str, previous: Option<&str>, git_bash: bool) -> Option<String> {
-    let (name, mut rest) = raw.trim_start_matches(['(', '{']).trim_start().split_once(char::is_whitespace)?;
-    if !MOVES.contains(&name.to_ascii_lowercase().as_str()) { return None; }
-    rest = rest.trim();
-    while let Some((flag, after)) = rest.split_once(char::is_whitespace) {
-        if !["-p", "-l", "/d", "--", "-path", "-literalpath"].contains(&flag.to_ascii_lowercase().as_str()) || after.trim().is_empty() { break; }
-        rest = after.trim();
-    }
-    let to_trimmed = rest.trim_end_matches([')', '}']).trim();
-    let to = unquote(to_trimmed);
-    if to.is_empty() { return Some(dir.to_owned()); }
-    if to == "-" { return Some(previous.unwrap_or(dir).to_owned()); }
-    if to == "~" || to.starts_with("~/") || to.starts_with("~\\") {
-        let home = user_home().map(|p| forward(&p)).unwrap_or_default();
-        return Some(resolve(&home, to[1..].trim_start_matches(['/', '\\']), false));
-    }
-    Some(resolve(dir, &to, git_bash))
-}
-
-struct Git { verb: String, args: Vec<String>, target: String, git_dir: Option<String>, configs: Vec<String> }
 
 /// Strips leading subshell/group delimiters (`(`, `{`) and trailing `)`/`}` from a segment's words.
 fn unwrap_group_words(raw_words: &[String]) -> Vec<String> {
@@ -236,67 +189,40 @@ fn unwrap_group_words(raw_words: &[String]) -> Vec<String> {
     out
 }
 
-fn skip_prefix<'a, S: AsRef<str>>(words: &'a [S]) -> (Vec<(&'a str, String)>, usize) {
-    let (mut envs, mut at) = (Vec::new(), 0);
+/// Where a command starts, behind assignments and the programs that run it.
+fn skip_prefix(words: &[String]) -> usize {
+    let mut at = 0;
     while at < words.len() {
-        let raw = words[at].as_ref();
-        let clean = bare(raw);
-        if clean.is_empty() || matches!(clean, "(" | "{" | "!" | "exec") { at += 1; }
-        else if let Some((k, v)) = assignment(clean) { envs.push((k, unquote(v))); at += 1; }
+        let clean = bare(&words[at]);
+        if clean.is_empty() || matches!(clean, "(" | "{" | "!" | "exec") || assignment(clean) { at += 1; }
         else if WRAPPERS.contains(&base_name(clean).as_str()) {
             at += 1;
-            while at < words.len() && words[at].as_ref().starts_with('-') {
-                let f = words[at].as_ref();
+            while at < words.len() && words[at].starts_with('-') {
+                let f = words[at].as_str();
                 at += 1;
                 if matches!(f, "-u" | "-g" | "-C") && at < words.len() { at += 1; }
             }
         } else { break; }
     }
-    (envs, at)
+    at
 }
 
-/// Unified git global-flag, verb, args, configs, and target-directory parser (shared by worktree fence & push guard).
-fn parse_git(raw_words: &[String], cwd: Option<&str>, git_bash: bool) -> Option<Git> {
-    let words = unwrap_group_words(raw_words);
-    let (envs, at) = skip_prefix(&words);
-    let words = &words[at..];
+struct Git { verb: String, args: Vec<String>, configs: Vec<String> }
+
+/// A git command's verb, its arguments and the settings given with `-c`.
+fn parse_git(words: &[String]) -> Option<Git> {
     if !matches!(base_name(words.first()?).as_str(), "git" | "git.exe") { return None; }
-    let holder = |base: &str, named: &str| {
-        let full = resolve(base, named, git_bash);
-        match full.rsplit_once('/') { Some((up, last)) if last.eq_ignore_ascii_case(".git") && !up.is_empty() => up.to_owned(), _ => full }
-    };
-    let (mut target, mut tree, mut git_dir, mut configs) = (cwd.unwrap_or_default().to_owned(), None, None, Vec::new());
-    if let Some(b) = cwd {
-        for (k, v) in envs {
-            match k { "GIT_WORK_TREE" => tree = Some(resolve(b, &v, git_bash)), "GIT_DIR" => git_dir = Some(holder(b, &v)), _ => {} }
-        }
-    }
-    let mut i = 1;
+    let (mut configs, mut i) = (Vec::new(), 1);
     while i < words.len() {
         let (tok, next) = (unquote(&words[i]), words.get(i + 1).map(|w| unquote(w)));
         i += 1;
-        match (tok.as_str(), next.as_deref()) {
-            ("", _) => {}
-            ("-C", Some(d)) => { if cwd.is_some() { target = resolve(&target, d, git_bash); } i += 1; }
-            ("-c", Some(cfg)) => { configs.push(cfg.to_owned()); i += 1; }
-            ("--config-env", Some(cfg)) => { configs.push(cfg.to_owned()); i += 1; }
-            ("--work-tree", Some(d)) => { if let Some(b) = cwd { tree = Some(resolve(b, d, git_bash)); } i += 1; }
-            ("--git-dir", Some(d)) => { if let Some(b) = cwd { git_dir = Some(holder(b, d)); } i += 1; }
-            (t, _) if t.starts_with("--work-tree=") => if let Some(b) = cwd { tree = Some(resolve(b, &unquote(&t[12..]), git_bash)); },
-            (t, _) if t.starts_with("--git-dir=") => if let Some(b) = cwd { git_dir = Some(holder(b, &unquote(&t[10..]))); },
-            (t, _) if t.len() > 2 && t.starts_with("-C") => if cwd.is_some() { target = resolve(&target, &unquote(&t[2..]), git_bash); },
-            (t, _) if t.len() > 2 && t.starts_with("-c") => { configs.push(unquote(&t[2..])); }
-            (t, _) if t.starts_with("--config-env=") => { configs.push(unquote(&t[13..])); }
+        match (tok.as_str(), next) {
+            ("-c" | "--config-env", Some(cfg)) => { configs.push(cfg); i += 1; }
             (t, Some(_)) if WITH_VALUE.contains(&t) => i += 1,
-            (t, _) if !t.starts_with('-') => {
-                let effective_target = tree.or_else(|| git_dir.clone()).unwrap_or(target);
-                return Some(Git {
-                    verb: t.to_owned(),
-                    args: words[i..].iter().map(|w| unquote(w)).collect(),
-                    target: effective_target,
-                    git_dir,
-                    configs,
-                });
+            (t, _) if t.len() > 2 && t.starts_with("-c") => configs.push(unquote(&t[2..])),
+            (t, _) if t.starts_with("--config-env=") => configs.push(unquote(&t[13..])),
+            (t, _) if !t.is_empty() && !t.starts_with('-') => {
+                return Some(Git { verb: t.to_owned(), args: words[i..].iter().map(|w| unquote(w)).collect(), configs });
             }
             _ => {}
         }
@@ -312,64 +238,19 @@ fn git_alias_expansion<'a>(configs: &'a [String], verb: &str) -> Option<&'a str>
     })
 }
 
-fn violation_depth(command: &str, cwd: &str, main: &str, git_bash: bool, depth: u8) -> Option<String> {
-    if depth >= MAX_RECURSION { return None; }
-    let (main, mut dir, mut previous, mut stack) = (resolve("", main, git_bash), resolve("", cwd, git_bash), None, Vec::new());
-    for sub in extract_substitutions(command) {
-        if let Some(why) = violation_depth(&sub, &dir, &main, git_bash, depth + 1) { return Some(why); }
-    }
-    for seg in segments(command) {
-        if seg.raw.is_empty() { continue; }
-        let name = seg.raw.trim_start_matches(['(', '{']).split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
-        if matches!(name.as_str(), "popd" | "pop-location") {
-            if let Some(back) = stack.pop() { previous = Some(std::mem::replace(&mut dir, back)); }
-            continue;
-        }
-        if matches!(name.as_str(), "pushd" | "push-location") { stack.push(dir.clone()); }
-        if let Some(to) = moved(&dir, &seg.raw, previous.as_deref(), git_bash) { previous = Some(std::mem::replace(&mut dir, to)); continue; }
-        let Some(g) = parse_git(&seg.words, Some(&dir), git_bash).filter(|g| {
-            in_main(&g.target, &main) || g.git_dir.as_deref().is_some_and(|gd| in_main(gd, &main))
-        }) else {
-            // Check inline `sh -c ...` / `eval ...` targeting main.
-            let unwrapped = unwrap_group_words(&seg.words);
-            let words = &unwrapped[skip_prefix(&unwrapped).1..];
-            if let Some(inner) = shell_inline_command(words) {
-                if let Some(why) = violation_depth(&inner, &dir, &main, git_bash, depth + 1) { return Some(why); }
-            }
-            continue;
-        };
-        let mut effective_verb = g.verb.clone();
-        if let Some(expanded) = git_alias_expansion(&g.configs, &g.verb) {
-            if expanded.starts_with('!') {
-                return Some(format!("The project's own folder ({main}) moves forward only by a fast-forward, so shell aliases via git -c alias.{} are refused there.", g.verb));
-            }
-            if let Some(first) = expanded.split_whitespace().next() { effective_verb = first.to_owned(); }
-        }
-        let has = |f: &str| g.args.iter().any(|a| a == f);
-        if effective_verb == "merge" {
-            if !has("--ff-only") || has("--no-ff") || has("--ff") || has("--squash") {
-                return Some(format!("The project's own folder ({main}) moves forward only by a fast-forward. Run  git merge --ff-only  there, or merge in this task's worktree first."));
-            }
-        } else if REFUSED.contains(&effective_verb.as_str()) {
-            return Some(format!("The project's own folder ({main}) moves forward only by a fast-forward, so  git {effective_verb}  is not run there from a task's worktree. Work and commit in this task's worktree, then run  git merge --ff-only  in the project's folder."));
-        }
-    }
-    None
-}
-
-pub fn violation(command: &str, cwd: &str, main: &str, git_bash: bool) -> Option<String> {
-    violation_depth(command, cwd, main, git_bash, 0)
-}
-
 pub fn answer_with(event: &Value, main: Option<&Path>, guard: bool) -> Option<Value> {
     if event["hook_event_name"] != "PreToolUse" { return None; }
-    let tool = event["tool_name"].as_str()?;
-    if tool != "Bash" && tool != "PowerShell" { return None; }
+    let shell = match event["tool_name"].as_str()? {
+        // Claude's Monitor runs its command in the same shell as Bash.
+        "Bash" | "Monitor" => Shell::Bash,
+        "PowerShell" => Shell::PowerShell,
+        _ => return None,
+    };
     let command = event["tool_input"]["command"].as_str()?;
     let why = (if guard { bypass_hazard(command) } else { None }).or_else(|| {
         let main = plain_path(main?);
         let cwd = event["cwd"].as_str().filter(|c| !c.is_empty())?;
-        violation(command, cwd, &main.to_string_lossy(), tool == "Bash" && cfg!(windows))
+        violation(command, cwd, &main.to_string_lossy(), shell)
     })?;
     Some(json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": format!("[entomatica] {why}") } }))
 }
@@ -564,7 +445,7 @@ fn bypass_hazard_depth(command: &str, depth: u8) -> Option<String> {
     for seg in segments(command) {
         if !seg.piped { fetched = false; fetch_src.clear(); }
         let unwrapped = unwrap_group_words(&seg.words);
-        let words = &unwrapped[skip_prefix(&unwrapped).1..];
+        let words = &unwrapped[skip_prefix(&unwrapped)..];
         let Some(first) = words.first() else { fetched = false; fetch_src.clear(); continue };
         let raw_base = base_name(first);
         let base = raw_base.split('(').next().unwrap_or(&raw_base);
@@ -610,7 +491,7 @@ fn bypass_hazard_depth(command: &str, depth: u8) -> Option<String> {
             }
         }
 
-        if let Some(g) = parse_git(words, None, false) {
+        if let Some(g) = parse_git(words) {
             let mut verb = g.verb.as_str();
             let mut alias_extra = String::new();
             if let Some(exp) = git_alias_expansion(&g.configs, verb) {

@@ -163,7 +163,7 @@ fn claude_settings_with_model(db: &Board, task: &Task, panel: bool) -> Result<(P
         if let Some(before) = settings["hooks"]["PreToolUse"].as_array_mut() {
             let mut cmd_args = vec!["fence", "--task", &id];
             if !task.isolated { cmd_args.push("--no-worktree"); }
-            before.push(json!({ "matcher": "Bash|PowerShell", "hooks": [asks(&cmd_args)] }));
+            before.push(json!({ "matcher": "Bash|PowerShell|Monitor", "hooks": [asks(&cmd_args)] }));
         }
     }
     if crate::hooks::subagent_roles(&db.project)? {
