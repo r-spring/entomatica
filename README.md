@@ -71,13 +71,13 @@ This page is the short version. **[entomati.ca/wiki](https://entomati.ca/wiki/)*
 
 ## Native Add-on System v2
 
-Want analytics, model-selection advice, workflow helpers, or 3D spatial monitor companions plugged straight into your board—without fragile provider hooks, polling hacks, or hidden LLM calls? Entomatica v0.34.0 ships **Native Add-on System v2**:
+Want analytics, model-selection advice, workflow helpers, or 3D spatial monitor companions plugged straight into your board—without fragile provider hooks, polling hacks, or hidden LLM calls? Entomatica v0.34.1 ships **Native Add-on System v2**:
 
 - **4 tiers, 16 opt-in capabilities.** Every permission is explicit and grouped by risk: **Tier 1** sanitized telemetry (`telemetry.*`, salted opaque IDs with zero prompts, paths, or titles) → **Tier 2** local workspace, process, activity, multi-board, and pull-only inspection streams (`board.*`, `inspect.ondemand`) → **Tier 3** confirmation-gated host actions (`action.*`) → **Tier 4** declarative UI slots and CSP-sandboxed panels (`ui.slots`, `ui.panel`).
 - **Local Bus v2 protocol.** Managed bundles and standalone companions talk to the Rust engine over a per-user Windows named pipe (current-user-SID DACL) or Linux Unix socket (`0600`) with constant-time 256-bit token auth, atomic `grant_epoch` revocation, single-use snapshot cursors, and zero silent network or prompt leakage.
 - **Verified Rust core, full CLI & native VS Code UI.** Built with a pure zero-I/O Rust core backed by Kani bounded proofs, 14 `entomatica addons ...` CLI commands, and a native **Settings → Add-ons** manager hosting declarative slots and live `--ea-*` theme-synced panels.
 
-Read the [Add-on System v2 architecture](docs/addons/v2/README.md) or the [v0.34.0 release writeup](docs/addons/v2/release-writeup.md).
+Read the [Add-on System v2 architecture](docs/addons/v2/README.md) or the [v0.34.1 release writeup](docs/addons/v2/release-writeup.md).
 
 ## You stay in control
 

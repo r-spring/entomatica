@@ -24,9 +24,13 @@ use interprocess::local_socket::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+#[cfg(windows)]
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -119,6 +123,8 @@ struct ClientSession {
     router: Mutex<Router>,
     send: Mutex<Pipe>,
     pipe: Pipe,
+    #[cfg(windows)]
+    outbox: (Mutex<VecDeque<Vec<u8>>>, Condvar),
     salts: Mutex<HashMap<String, [u8; 16]>>,
     accepted: AtomicU64,
     last_error: Mutex<Option<String>>,
@@ -126,16 +132,46 @@ struct ClientSession {
 }
 
 impl ClientSession {
-    fn write_frame(&self, bytes: &[u8]) -> Result<()> {
+    fn write_frame_direct(&self, bytes: &[u8]) -> Result<()> {
         let mut guard = self.send.lock().map_err(|_| anyhow!("unavailable"))?;
         guard.write_all(bytes).map_err(|_| anyhow!("unavailable"))?;
         guard.flush().map_err(|_| anyhow!("unavailable"))?;
         Ok(())
     }
 
+    fn send_frame(&self, frame: Vec<u8>) -> Result<()> {
+        #[cfg(unix)]
+        {
+            self.write_frame_direct(&frame)
+        }
+        #[cfg(windows)]
+        {
+            let mut q = self.outbox.0.lock().map_err(|_| anyhow!("unavailable"))?;
+            q.push_back(frame);
+            drop(q);
+            self.outbox.1.notify_one();
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    fn drain_outbox(&self) -> Result<()> {
+        let pending = {
+            let mut q = self.outbox.0.lock().map_err(|_| anyhow!("unavailable"))?;
+            if q.is_empty() {
+                return Ok(());
+            }
+            std::mem::take(&mut *q)
+        };
+        for frame in pending {
+            self.write_frame_direct(&frame)?;
+        }
+        Ok(())
+    }
+
     fn send_json(&self, val: &Value) -> Result<()> {
         let frame = codec::encode(val)?;
-        self.write_frame(&frame)
+        self.send_frame(frame)
     }
 
     fn flush_outbound(&self) -> Result<()> {
@@ -146,7 +182,7 @@ impl ClientSession {
                 .map_err(|_| anyhow!("unavailable"))?
                 .poll_outbound();
             match next {
-                Some(frame) => self.write_frame(&frame)?,
+                Some(frame) => self.send_frame(frame)?,
                 None => break,
             }
         }
@@ -191,7 +227,10 @@ impl ClientSession {
 
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        #[cfg(unix)]
         wire::shutdown_pipe(&self.pipe);
+        #[cfg(windows)]
+        self.outbox.1.notify_all();
     }
 }
 
@@ -587,7 +626,10 @@ fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::S
 
     let _ = stream.set_recv_timeout(None);
     let _ = stream.set_send_timeout(None);
+    #[cfg(unix)]
     let mut link = Link::new(stream);
+    #[cfg(windows)]
+    let link = Link::new(stream);
     let pipe = link.send.clone();
     let board_scope = grant.board_scope.clone();
     let retention = grant.retention.clone();
@@ -598,6 +640,8 @@ fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::S
         router: Mutex::new(Router::new(epoch)),
         send: Mutex::new(link.send),
         pipe,
+        #[cfg(windows)]
+        outbox: (Mutex::new(VecDeque::new()), Condvar::new()),
         salts: Mutex::new(HashMap::new()),
         accepted: AtomicU64::new(0),
         last_error: Mutex::new(None),
@@ -607,7 +651,7 @@ fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::S
         list.push(Arc::clone(&client));
     }
 
-    if let Err(e) = client.send_json(&reply_ok(
+    let hello_reply = reply_ok(
         &req_id,
         json!({
             "protocol": PROTOCOL,
@@ -621,47 +665,113 @@ fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::S
             "boards": boards,
             "ui_host": "vscode"
         }),
-    )) {
+    );
+    if let Err(e) = client.send_json(&hello_reply) {
+        state.remove_client(&client);
+        return Err(e);
+    }
+    #[cfg(windows)]
+    if let Err(e) = client.drain_outbox() {
         state.remove_client(&client);
         return Err(e);
     }
 
     // Main request loop: reads frames until EOF, shutdown, or revoke.
+    #[cfg(unix)]
     while state.running.load(Ordering::Acquire) && !client.closed.load(Ordering::Acquire) {
         let raw = match codec::read_frame(&mut link.recv) {
             Ok(b) => b,
             Err(_) => break,
         };
-        let msg = match codec::decode(&raw) {
-            Ok(v) => v,
-            Err(e) => {
-                let code = if e.to_string().contains("overflow") {
-                    "overflow"
-                } else {
-                    "invalid_request"
-                };
-                let _ = client.send_json(&reply_err(&Value::Null, code, false, "Invalid request frame"));
-                continue;
-            }
-        };
-        let id = msg.get("id").cloned().unwrap_or(Value::Null);
-        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = msg.get("params").unwrap_or(&Value::Null);
-
-        let reply = dispatch_rpc(&state, &client, &id, method, params);
-        if let Some(r) = reply {
-            if client.send_json(&r).is_err() {
-                break;
-            }
-        }
-        if client.flush_outbound().is_err() {
+        if !handle_client_frame(&state, &client, &raw) {
             break;
         }
+    }
+
+    // Windows synchronous named pipes serialize concurrent ReadFile + WriteFile in the kernel.
+    // Multiplex peeks and outbound writes on this single thread so pushes never deadlock readers.
+    #[cfg(windows)]
+    {
+        let mut read_buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut recv_pipe = link.recv.into_inner();
+        loop {
+            if client.drain_outbox().is_err() {
+                break;
+            }
+            if !state.running.load(Ordering::Acquire) || client.closed.load(Ordering::Acquire) {
+                break;
+            }
+            if let Some(nl) = read_buf.iter().position(|&b| b == b'\n') {
+                let raw: Vec<u8> = read_buf.drain(..=nl).collect();
+                if !handle_client_frame(&state, &client, &raw) {
+                    break;
+                }
+                continue;
+            }
+            if read_buf.len() >= codec::MAX_FRAME_BYTES {
+                let _ = client.send_json(&reply_err(&Value::Null, "overflow", false, "Frame exceeds 256 KiB"));
+                let _ = client.drain_outbox();
+                break;
+            }
+            match wire::pipe_peek_available(&client.pipe) {
+                Ok(avail) if avail > 0 => {
+                    let cap = (codec::MAX_FRAME_BYTES + 1).saturating_sub(read_buf.len());
+                    let want = avail.min(cap).max(1);
+                    let mut tmp = vec![0u8; want];
+                    match recv_pipe.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => read_buf.extend_from_slice(&tmp[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                Ok(_) => {
+                    let Ok(guard) = client.outbox.0.lock() else {
+                        break;
+                    };
+                    if guard.is_empty()
+                        && state.running.load(Ordering::Acquire)
+                        && !client.closed.load(Ordering::Acquire)
+                    {
+                        let _ = client.outbox.1.wait_timeout(guard, Duration::from_millis(5));
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = client.drain_outbox();
     }
 
     client.close();
     state.remove_client(&client);
     Ok(())
+}
+
+fn handle_client_frame(state: &Arc<BusState>, client: &Arc<ClientSession>, raw: &[u8]) -> bool {
+    let msg = match codec::decode(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            let code = if e.to_string().contains("overflow") {
+                "overflow"
+            } else {
+                "invalid_request"
+            };
+            return client
+                .send_json(&reply_err(&Value::Null, code, false, "Invalid request frame"))
+                .is_ok();
+        }
+    };
+    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = msg.get("params").unwrap_or(&Value::Null);
+
+    let reply = dispatch_rpc(state, client, &id, method, params);
+    if let Some(r) = reply {
+        if client.send_json(&r).is_err() {
+            return false;
+        }
+    }
+    client.flush_outbound().is_ok()
 }
 
 fn handle_control_loop(state: &Arc<BusState>, link: &mut Link) {
