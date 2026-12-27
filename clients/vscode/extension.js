@@ -396,10 +396,14 @@ function gitRead(cwd, args, timeout = 15000) {
 }
 
 function exec(file, args, timeout = 15000) {
-  return new Promise((r) => cp.execFile(file, args, { windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024 }, (err, out, serr) => {
-    const said = String(serr || '').trim().replace(/^Entomatica:\s*/, '');
-    r({ ok: !err, code: !err ? 0 : Number.isInteger(err.code) ? err.code : 1, stdout: String(out || ''), error: said || (err ? err.message : '') });
-  }));
+  return new Promise((r) => {
+    const answer = (err, out, serr) => {
+      const said = String(serr || '').trim().replace(/^Entomatica:\s*/, '');
+      r({ ok: !err, code: !err ? 0 : Number.isInteger(err.code) ? err.code : 1, stdout: String(out || ''), error: said || (err ? err.message : '') });
+    };
+    // Windows refuses a half-written program, or one its installer holds, by throwing here and not in the answer.
+    try { cp.execFile(file, args, { windowsHide: true, timeout, maxBuffer: 16 * 1024 * 1024 }, answer); } catch (err) { answer(err); }
+  });
 }
 
 function streamCommand(file, args, cwd, onLine) {
@@ -824,7 +828,7 @@ class Client {
     Object.assign(this, {
       context, sinks: new Set(), terminals: new Map(), views: new Set(), channels: new Map(), panelCache: new Map(),
       state: undefined, sent: '', feed: undefined, starting: false, pushed: undefined, noFeed: '', command: '',
-      retries: 0, reading: false, again: false, ticks: 0, watching: '', detailing: '', listing: 0, lastPollJson: '',
+      retries: 0, refused: 0, reading: false, again: false, ticks: 0, watching: '', detailing: '', listing: 0, lastPollJson: '',
       jobs: new Map(), refines: new Map(), refineHeld: [], signIns: new Map(), sides: new Map(), transcripts: new Map(),
       syncing: false, syncQueue: [], telling: undefined, lookWork: [], partsTold: '', settingsShown: false, lookBusy: false, prefs_: Promise.resolve(),
       asked: undefined, panel: undefined, dueAsked: new Set(), dueRunning: new Set(),
@@ -1247,12 +1251,13 @@ class Client {
   }
   startFeed(at) {
     clearTimeout(this.retry); this.retry = undefined; this.pushed = undefined;
+    // Why the last feeds could not open the board stays on the page until one can.
+    this.setState(this.refused > 1 ? { folder: at.folder } : { mode: this.board ? 'board' : 'loading', folder: at.folder, error: '' });
     let child;
     try { child = cp.spawn(at.cli, ['--project', at.root, 'follow', '--events', String(LIM.backlog)], { cwd: at.root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }); }
-    catch (e) { return this.setState({ mode: 'error', folder: at.folder, error: 'The entomatica command could not be started: ' + reason(e) }); }
+    catch (e) { return this.feedRefused('The entomatica command could not be started: ' + reason(e)); }
     const feed = { child, root: at.root, cli: at.cli, installed: installed(at.cli), greeted: false, live: false, said: '', lastBoardLine: '' };
     this.feed = feed; this.starting = true; this.watching = ''; this.detailing = '';
-    this.setState({ mode: this.board ? 'board' : 'loading', folder: at.folder, error: '' });
     pipeFeedLines(child.stdout, (raw) => {
       if (feed !== this.feed) return;
       if (raw === feed.lastBoardLine && this.state?.mode === 'board') return;
@@ -1280,7 +1285,7 @@ class Client {
       case 'board': {
         this.starting = false;
         if (!m.board || m.board.version !== 1 || !Array.isArray(m.board.tasks)) return this.setState({ mode: 'error', error: 'This board was written by a different version of the entomatica command. Update this extension.' });
-        this.retries = 0; this.doneInPanel(this.board, m.board); this.readAtRuns(this.board, m.board);
+        this.retries = 0; this.refused = 0; this.doneInPanel(this.board, m.board); this.readAtRuns(this.board, m.board);
         const first = !this.board;
         this.board = m.board; this.indexBoard(m.board); this.trusted = m.trusted === true; this.adoptTerminals(); this.pruneClosing();
         for (const aid of [...this.agents.keys()]) if (!this.taskById.has(aid)) this.agents.delete(aid);
@@ -1336,11 +1341,20 @@ class Client {
     this.feed = undefined; this.starting = false; this.stopReading(feed);
     const isUnsupportedFollow = !why && (!feed.said.trim() || /unknown|unrecognized|not a command|usage:/i.test(feed.said));
     if (!feed.greeted && isUnsupportedFollow) { this.pushed = false; this.command = ''; this.swapped = false; this.noFeed = installed(feed.cli); return void this.refresh(); }
-    this.retries += 1;
     const said = (why || feed.said || '').trim().replace(/^Entomatica:\s*/, '');
+    if (!feed.greeted) return this.feedRefused(said);
+    this.retries += 1;
     this.setState({ error: 'The entomatica command stopped following this board' + (said ? ': ' + said : '.') + ' Trying again.' });
     clearTimeout(this.retry);
     this.retry = setTimeout(() => { this.retry = undefined; this.refresh(); }, Math.min(30000, 500 * 2 ** this.retries));
+  }
+  // The command could not start or could not open the board: the board is busy or being made, or the command's
+  // file is being replaced. It is tried again, and its words are shown from the second time in a row.
+  feedRefused(words) {
+    this.refused += 1;
+    if (this.refused > 1) this.setState({ mode: 'error', error: words });
+    clearTimeout(this.retry);
+    this.retry = setTimeout(() => { this.retry = undefined; this.refresh(); }, Math.min(30000, 500 * 2 ** this.refused));
   }
   stopFeed() {
     const feed = this.feed;
