@@ -359,7 +359,9 @@ function openTargetMenu(target, at, back, guard = false) {
   openMenu(title || found.hit, cardMenuItems(found.t), { at, back: back || (active && active !== document.body && found.hit.contains(active) ? active : title || found.hit), label: `Actions for ${found.t.title}` });
   if (openMenuEl) openMenuEl.dataset.task = found.t.id; return true;
 }
-document.addEventListener("contextmenu", (e) => { if (openMenuEl?.contains(e.target)) return e.preventDefault(); if (partOn("keys.menu") && !typingInBox(e.target) && !selectionOn(e.target) && openTargetMenu(e.target, e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : null, null, true)) e.preventDefault(); });
+// On selected text, a card's terminal included, the editor's own menu comes, which has Copy.
+const terminalSelection = (node) => !!node?.closest?.(".xterm")?.querySelector(".xterm-selection > *");
+document.addEventListener("contextmenu", (e) => { if (openMenuEl?.contains(e.target)) return e.preventDefault(); if (!terminalSelection(e.target) && partOn("keys.menu") && !typingInBox(e.target) && !selectionOn(e.target) && openTargetMenu(e.target, e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : null, null, true)) e.preventDefault(); });
 document.addEventListener("keydown", (e) => { if (!e.defaultPrevented && !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && document.activeElement && !typingInBox(document.activeElement) && openTargetMenu(document.activeElement, null, document.activeElement)) e.preventDefault(); });
 
 // ---- Chips, summaries, watches, delivery & nowBlocks --------------------------------------------

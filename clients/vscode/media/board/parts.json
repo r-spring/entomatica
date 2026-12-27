@@ -330,7 +330,6 @@
     { "id": "keys.reorder", "name": "Alt+Up and Alt+Down move a card" },
     { "id": "keys.menu", "name": "Right-click opens a card’s menu" },
     { "id": "keys.clickAway", "name": "A click elsewhere closes what is open" },
-    { "id": "keys.copyOnSelect", "name": "Selecting text copies it" },
 
     { "id": "notice.error", "name": "Errors, and a board that is not trusted", "always": true },
     { "id": "notice.newer", "name": "A newer version is installed", "css": ".newer-bar" },
