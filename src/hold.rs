@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -57,7 +57,7 @@ pub struct Ready { pub ok: bool, #[serde(default)] pub id: u32, #[serde(default)
 enum Msg {
     Output(Vec<u8>), Closed, Exited(Option<i32>), Leave(u64), Input(Vec<u8>), Resize(u16, u16),
     Join { id: u64, to: SyncSender<Vec<u8>>, cols: u16, rows: u16, frames: bool, history: usize },
-    Screen(usize, Sender<String>), Stop(Sender<Result<(), String>>),
+    Screen(usize, Sender<String>), Stop(Sender<Result<(), String>>, Receiver<()>),
 }
 
 #[derive(Default)]
@@ -264,7 +264,13 @@ fn handle_client(
             send_reply(&mut link, res);
         }
         "screen" => { send_reply(&mut link, ask_main(main, |to| Msg::Screen(usize::from(req.rows.max(1)), to)).ok_or_else(ended)); }
-        "stop" => { send_reply(&mut link, ask_main(main, Msg::Stop).unwrap_or_else(|| Err(ended())).map(|()| String::new())); }
+        "stop" => {
+            // The session's process ends soon after it agrees to stop. It waits for this to be dropped, so that
+            // whoever asked reads the answer and not a closed pipe.
+            let (answering, answered) = mpsc::channel();
+            send_reply(&mut link, ask_main(main, |to| Msg::Stop(to, answered)).unwrap_or_else(|| Err(ended())).map(|()| String::new()));
+            drop(answering);
+        }
         "attach" => {
             if attach_active.fetch_add(1, Ordering::AcqRel) >= MAX_ATTACH_CLIENTS {
                 attach_active.fetch_sub(1, Ordering::AcqRel);
@@ -413,6 +419,7 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
     let follower = plan.map(|p| p.follow(&db.project, claim.id, claim.attempt));
 
     let (started_at, mut code, mut exited, mut closed) = (Instant::now(), None, None::<Instant>, false);
+    let mut answers: Vec<Receiver<()>> = Vec::new();
     loop {
         let msg = match exited {
             None => inbox.recv().ok(),
@@ -445,13 +452,16 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
             Some(Msg::Input(b)) => session.input(&b),
             Some(Msg::Resize(c, r)) => session.resize(c, r),
             Some(Msg::Screen(n, to)) => { let _ = to.send(text(&mut session.parser, n)); }
-            Some(Msg::Stop(to)) => {
+            Some(Msg::Stop(to, answered)) => {
                 let res = db.stopping(&claim).map_err(|e| format!("{e:#}"));
                 if res.is_ok() { session.kill_tree(); session.close_pty(); }
                 let _ = to.send(res);
+                answers.push(answered);
             }
         }
     }
+    let until = Instant::now() + Duration::from_secs(2);
+    for answered in answers { let _ = answered.recv_timeout(until.saturating_duration_since(Instant::now())); }
     drop(follower);
     if code.unwrap_or(1) != 0 && started_at.elapsed() <= STARTUP_BILLING_WINDOW {
         let began: Option<i64> = db.conn().query_row("SELECT began FROM tasks WHERE id=?1 AND attempt=?2", rusqlite::params![claim.id, claim.attempt], |r| r.get(0)).ok().flatten();
