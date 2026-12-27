@@ -9,3 +9,4 @@ This is the single scrubbed public repository for Entomatica (`r-spring/entomati
 - Carry forward GPL-3.0-only attribution and license text when adapting code: record the source path relative to `r-spring/entomatical`, repository, revision, license and changes.
 - Build and install locally with `cargo install --path . --locked` from the repository root for the command, and `npm run package` in `clients/vscode` for the sidebar (installed with `code --install-extension entomatica.vsix --force --profile "Entomatica"`). Tagged releases are built by `.github/workflows/release.yml`.
 - Follow focused checks: run the least check that covers what changed, use disposable data, and state what remained untested.
+- In a Claude Code cloud session (`CLAUDE_CODE_REMOTE` is `true`), follow `docs/cloud-sessions.md`: where each check runs, how to try the sidebar in VSCodium, and pushing your own branch often.

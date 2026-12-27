@@ -76,6 +76,8 @@ async function main() {
       }
       return null;
     });
+    // A first run offers to set up dictation, in a box over the board.
+    await board.getByRole('button', { name: /want dictation/ }).click({ timeout: 10000 }).catch(() => { /* it was not offered */ });
     await shot('board');
     const scene = process.argv[2];
     if (scene) await require(path.resolve(scene))({ window, board, shot, project, cli });
