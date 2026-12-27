@@ -69,7 +69,7 @@ fn single_segment_requires_loadable_elf() {
 }
 
 pub(super) fn launch(image: &[u8]) -> Result<Child> {
-    ensure!(static_image(image), "isolation_unavailable");
+    ensure!(static_image(image), diagnostic("static ELF", libc::ENOEXEC));
     // SAFETY: the name is a constant C string. The new descriptor has a
     // single owner until it is closed automatically on exec.
     let fd = unsafe {
@@ -78,16 +78,17 @@ pub(super) fn launch(image: &[u8]) -> Result<Child> {
             libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
         )
     };
-    ensure!(fd >= 0, "isolation_unavailable");
+    ensure!(fd >= 0, diagnostic("memfd_create", errno()));
     // SAFETY: memfd_create succeeded and transferred ownership.
     let mut file = unsafe { File::from_raw_fd(fd) };
-    ensure!(file.as_raw_fd() >= 3, "isolation_unavailable");
-    file.write_all(image)?;
+    ensure!(file.as_raw_fd() >= 3, diagnostic("image fd", libc::EBADF));
+    file.write_all(image)
+        .map_err(|e| diagnostic("image write", e.raw_os_error().unwrap_or(0)))?;
     let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
     // SAFETY: file owns fd and there are no writable mappings.
     ensure!(
         unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } == 0,
-        "isolation_unavailable"
+        diagnostic("image sealing", errno())
     );
     let owner = std::process::id();
     let mut command = Command::new("/"); // no executable fallback
@@ -102,9 +103,68 @@ pub(super) fn launch(image: &[u8]) -> Result<Child> {
     unsafe {
         command.pre_exec(move || setup(owner, fd));
     }
-    command
-        .spawn()
-        .map_err(|_| anyhow::anyhow!("isolation_unavailable"))
+    command.spawn().map_err(|e| {
+        let code = e.raw_os_error().unwrap_or(0);
+        #[cfg(test)]
+        if let Some(stage) = STAGES.get((code >> 16) as usize) {
+            return diagnostic(stage, code & 0xffff);
+        }
+        diagnostic("spawn", code)
+    })
+}
+
+fn diagnostic(_stage: &str, _errno: i32) -> anyhow::Error {
+    #[cfg(test)]
+    return anyhow::anyhow!("isolation_unavailable: stage={} errno={}", _stage, _errno);
+    #[cfg(not(test))]
+    anyhow::anyhow!("isolation_unavailable")
+}
+
+fn errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+// Rust conveys a pre_exec failure back to the owning thread as a raw OS
+// error. In tests only, use the high bits to identify the failed control.
+// Never format messages, allocate or touch a log in the post-fork child.
+macro_rules! stages {
+    ($($stage:ident),+) => {
+        #[repr(i32)]
+        enum Stage { $($stage),+ }
+        #[cfg(test)]
+        const STAGES: &[&str] = &["spawn", $(stringify!($stage)),+];
+    };
+}
+stages!(
+    OwnerDeathSignal,
+    OwnerChanged,
+    NoNewPrivileges,
+    Dumpable,
+    Session,
+    ParentFd,
+    Namespaces,
+    WaiterDeathSignal,
+    WaiterGone,
+    Descriptors,
+    PrivatePropagation,
+    EmptyRoot,
+    Chroot,
+    Chdir,
+    Capabilities,
+    Limits,
+    LandlockQuery,
+    LandlockAbi,
+    LandlockCreate,
+    LandlockRestrict,
+    Seccomp,
+    ExecImage
+);
+
+fn failed(_stage: Stage, _errno: i32) -> io::Error {
+    #[cfg(test)]
+    return io::Error::from_raw_os_error(((_stage as i32 + 1) << 16) | (_errno & 0xffff));
+    #[cfg(not(test))]
+    denied()
 }
 
 fn denied() -> io::Error {
@@ -115,19 +175,26 @@ fn setup(owner: u32, fd: RawFd) -> io::Result<()> {
     // SAFETY: this is the single-threaded, post-fork copy. clone without
     // CLONE_VM uses the normal fork-style stack and copies the descriptors.
     unsafe {
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
-            || libc::getppid() as u32 != owner
-            || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-            || libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0
-            || libc::setsid() < 0
-        {
-            return Err(denied());
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+            return Err(failed(Stage::OwnerDeathSignal, errno()));
+        }
+        if libc::getppid() as u32 != owner {
+            return Err(failed(Stage::OwnerChanged, libc::ESRCH));
+        }
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return Err(failed(Stage::NoNewPrivileges, errno()));
+        }
+        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            return Err(failed(Stage::Dumpable, errno()));
+        }
+        if libc::setsid() < 0 {
+            return Err(failed(Stage::Session, errno()));
         }
         // getppid() is always zero inside the nested PID namespace. Use a
         // pidfd instead to catch parent death during the clone-to-prctl gap.
         let waiter = libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0);
         if waiter < 0 {
-            return Err(denied());
+            return Err(failed(Stage::ParentFd, errno()));
         }
         let flags = libc::CLONE_NEWUSER
             | libc::CLONE_NEWNS
@@ -138,7 +205,7 @@ fn setup(owner: u32, fd: RawFd) -> io::Result<()> {
             | libc::SIGCHLD;
         let pid = libc::syscall(libc::SYS_clone, flags, 0, 0, 0, 0);
         if pid < 0 {
-            return Err(denied());
+            return Err(failed(Stage::Namespaces, errno()));
         }
         if pid > 0 {
             // Do not hold either end of a data pipe or Rust's exec-status channel.
@@ -162,16 +229,24 @@ fn setup(owner: u32, fd: RawFd) -> io::Result<()> {
             events: libc::POLLIN,
             revents: 0,
         };
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
-            || libc::poll(&mut check, 1, 0) != 0
-            || libc::syscall(
-                libc::SYS_close_range,
-                3u32,
-                u32::MAX,
-                libc::CLOSE_RANGE_CLOEXEC,
-            ) != 0
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+            return Err(failed(Stage::WaiterDeathSignal, errno()));
+        }
+        let alive = libc::poll(&mut check, 1, 0);
+        if alive != 0 {
+            return Err(failed(
+                Stage::WaiterGone,
+                if alive < 0 { errno() } else { libc::ESRCH },
+            ));
+        }
+        if libc::syscall(
+            libc::SYS_close_range,
+            3u32,
+            u32::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        ) != 0
         {
-            return Err(denied());
+            return Err(failed(Stage::Descriptors, errno()));
         }
         // An empty read-only root. Scratch is anonymous memory only. Make
         // propagation private before mounting so nothing reaches the host.
@@ -182,24 +257,31 @@ fn setup(owner: u32, fd: RawFd) -> io::Result<()> {
             libc::MS_REC | libc::MS_PRIVATE,
             ptr::null(),
         ) != 0
-            || libc::mount(
-                c"tmpfs".as_ptr(),
-                c"/tmp".as_ptr(),
-                c"tmpfs".as_ptr(),
-                libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                c"size=8m,mode=0555".as_ptr().cast(),
-            ) != 0
-            || libc::chroot(c"/tmp".as_ptr()) != 0
-            || libc::chdir(c"/".as_ptr()) != 0
         {
-            return Err(denied());
+            return Err(failed(Stage::PrivatePropagation, errno()));
+        }
+        if libc::mount(
+            c"tmpfs".as_ptr(),
+            c"/tmp".as_ptr(),
+            c"tmpfs".as_ptr(),
+            libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            c"size=8m,mode=0555".as_ptr().cast(),
+        ) != 0
+        {
+            return Err(failed(Stage::EmptyRoot, errno()));
+        }
+        if libc::chroot(c"/tmp".as_ptr()) != 0 {
+            return Err(failed(Stage::Chroot, errno()));
+        }
+        if libc::chdir(c"/".as_ptr()) != 0 {
+            return Err(failed(Stage::Chdir, errno()));
         }
         // Linux capability ABI v3, two all-zero data records. No uid/gid
         // mappings, no capabilities, no set-ID transitions.
         let header = [0x20080522u32, 0];
         let empty = [0u32; 6];
         if libc::syscall(libc::SYS_capset, header.as_ptr(), empty.as_ptr()) != 0 {
-            return Err(denied());
+            return Err(failed(Stage::Capabilities, errno()));
         }
         for (resource, bound) in [
             (libc::RLIMIT_AS, 128 * 1024 * 1024),
@@ -213,7 +295,7 @@ fn setup(owner: u32, fd: RawFd) -> io::Result<()> {
                 rlim_max: bound,
             };
             if libc::setrlimit(resource, &limit) != 0 {
-                return Err(denied());
+                return Err(failed(Stage::Limits, errno()));
             }
         }
         restrict_files()?;
@@ -228,7 +310,7 @@ fn setup(owner: u32, fd: RawFd) -> io::Result<()> {
             env.as_ptr(),
             libc::AT_EMPTY_PATH,
         );
-        Err(denied())
+        Err(failed(Stage::ExecImage, errno()))
     }
 }
 
@@ -236,13 +318,20 @@ fn restrict_files() -> io::Result<()> {
     // SAFETY: ABI query has no attr. ABI v3 supports all 15 filesystem
     // rights through TRUNCATE. No path rules means no grants.
     unsafe {
-        if libc::syscall(libc::SYS_landlock_create_ruleset, 0, 0, 1) < 3 {
-            return Err(denied());
+        let abi = libc::syscall(libc::SYS_landlock_create_ruleset, 0, 0, 1);
+        if abi < 0 {
+            return Err(failed(Stage::LandlockQuery, errno()));
+        }
+        if abi < 3 {
+            return Err(failed(Stage::LandlockAbi, libc::EOPNOTSUPP));
         }
         let handled = (1u64 << 15) - 1;
         let rules = libc::syscall(libc::SYS_landlock_create_ruleset, &handled, 8, 0);
-        if rules < 0 || libc::syscall(libc::SYS_landlock_restrict_self, rules, 0) != 0 {
-            return Err(denied());
+        if rules < 0 {
+            return Err(failed(Stage::LandlockCreate, errno()));
+        }
+        if libc::syscall(libc::SYS_landlock_restrict_self, rules, 0) != 0 {
+            return Err(failed(Stage::LandlockRestrict, errno()));
         }
         libc::close(rules as RawFd);
     }
@@ -292,7 +381,7 @@ fn restrict_syscalls(fd: RawFd) -> io::Result<()> {
     };
     // SAFETY: kernel copies the live filter slice and verifies its jumps.
     if unsafe { libc::syscall(libc::SYS_seccomp, 1, 0, &program) } != 0 {
-        return Err(denied());
+        return Err(failed(Stage::Seccomp, errno()));
     }
     Ok(())
 }
@@ -306,7 +395,9 @@ mod tests {
         let mut child = launch(image)?;
         let output = child.stdout.as_mut().ok_or_else(denied)?;
         let mut marker = [0];
-        output.read_exact(&mut marker)?;
+        if output.read_exact(&mut marker).is_err() {
+            anyhow::bail!("Linux probe failed before readiness: {}", child.wait()?);
+        }
         ensure!(marker == [b'1']);
         Ok(child)
     }

@@ -1,267 +1,456 @@
-//! Native Windows release hold. The containment exercise accepts only the
-//! current test executable, never bytes or a path from a package.
-use anyhow::{bail, Result};
-use std::process::Child;
+//! Windows x64 candidate. Only control may offer signed bytes to this backend.
+//! The release hold stays in force until platform evidence is accepted.
+use super::session::Process;
+use anyhow::{ensure, Context, Result};
+use std::{
+    ffi::{c_void, OsStr},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    mem::{size_of, size_of_val},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::{Component, Path, Prefix},
+    ptr::{null, null_mut},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Security::{
+        Authorization::*,
+        Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile},
+        *,
+    },
+    Storage::FileSystem::{
+        CreateDirectoryW, CreateFileW, GetDriveTypeW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    },
+    System::{JobObjects::*, SystemInformation::GetSystemWindowsDirectoryW, Threading::*},
+};
 
-pub(super) fn launch(_image: &[u8]) -> Result<Child> {
-    // LPAC still has access to some OS resources. Neither the test below
-    // nor the presence of these APIs certifies the host's ACLs or stores.
-    bail!("isolation_unavailable")
+#[must_use]
+pub(super) struct NativeChild {
+    process: OwnedHandle,
+    job: Option<OwnedHandle>,
+    pipes: Option<(io::PipeReader, io::PipeWriter)>,
+    // Keep locks until the job has been reaped, then release them before cleanup.
+    _image: File,
+    _directories: Vec<File>,
+    _staging: tempfile::TempDir,
+    _profile: Profile,
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+impl Process for NativeChild {
+    type Reader = io::PipeReader;
+    type Writer = io::PipeWriter;
+
+    fn pipes(&mut self) -> Result<(Self::Reader, Self::Writer)> {
+        self.pipes.take().context("unavailable")
+    }
+
+    fn terminate(&mut self) {
+        if let Some(job) = self.job.take() {
+            // Atomic job membership means no child runs outside this lifetime.
+            drop(job);
+            // SAFETY: process is owned and survives closure of the job.
+            unsafe { WaitForSingleObject(self.process.as_raw_handle(), 2_000) };
+        }
+    }
+
+    fn exited(&mut self) -> Result<Option<bool>> {
+        let mut code = 0;
+        // SAFETY: wait is nonblocking, and status is read only on signal.
+        unsafe {
+            match WaitForSingleObject(self.process.as_raw_handle(), 0) {
+                WAIT_TIMEOUT => return Ok(None),
+                WAIT_OBJECT_0 => {
+                    checked(GetExitCodeProcess(self.process.as_raw_handle(), &mut code))?
+                }
+                _ => anyhow::bail!("unavailable"),
+            }
+        }
+        Ok(Some(code == 0))
+    }
+}
+
+impl Drop for NativeChild {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+enum CommandLine {
+    Hosted,
+    #[cfg(test)]
+    Probe,
+}
+
+pub(super) fn launch(image: &[u8]) -> Result<NativeChild> {
+    ensure!(super::control::AVAILABLE, "isolation_unavailable");
+    spawn(image, CommandLine::Hosted).map_err(|_| anyhow::anyhow!("isolation_unavailable"))
+}
+
+fn spawn(image: &[u8], command: CommandLine) -> Result<NativeChild> {
+    let staging = tempfile::tempdir()?;
+    let root = fs::canonicalize(staging.path())?;
+    // Do not stage on UNC shares or redirect launch through a junction.
+    let Some(Component::Prefix(prefix)) = root.components().next() else {
+        anyhow::bail!("isolation_unavailable")
+    };
+    let (Prefix::VerbatimDisk(drive) | Prefix::Disk(drive)) = prefix.kind() else {
+        anyhow::bail!("isolation_unavailable")
+    };
+    let drive_root = wide(format!("{}:\\", char::from(drive)));
+    // SAFETY: terminated absolute drive root. DRIVE_FIXED is 3.
+    ensure!(unsafe { GetDriveTypeW(drive_root.as_ptr()) } == 3);
+    let mut directories = Vec::new();
+    for ancestor in root.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        directories.push(lock_directory(ancestor).context("locking a staging ancestor")?);
+    }
+    #[cfg(test)]
+    if matches!(command, CommandLine::Probe) {
+        File::create_new(root.join("private"))?.write_all(b"disposable")?;
+    }
+    let dir = root.join("image");
+    let (sid, profile) = profile()?;
+    let (lock, directory) = restricted_image(&dir, image, &sid).context("staging image")?;
+    directories.push(directory);
+    let job = job()?;
+    let (stdin, input) = io::pipe()?;
+    let (output, stdout) = io::pipe()?;
+    let stderr = OpenOptions::new().write(true).open("NUL")?;
+    let handles = [
+        stdin.as_raw_handle(),
+        stdout.as_raw_handle(),
+        stderr.as_raw_handle(),
+    ];
+    for handle in handles {
+        // SAFETY: all three child handles are owned through the call to start.
+        checked(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
+    }
+    let process = start(&dir, &sid, &job, handles, command).context("LPAC creation failed")?;
+    Ok(NativeChild {
+        process,
+        job: Some(job),
+        pipes: Some((output, input)),
+        _image: lock,
+        _directories: directories,
+        _staging: staging,
+        _profile: profile,
+    })
+}
+
+fn lock_directory(dir: &Path) -> Result<File> {
+    let lock = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)?;
+    let info = lock.metadata()?;
+    ensure!(info.is_dir() && info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0);
+    Ok(lock)
+}
+
+fn checked(ok: i32) -> io::Result<()> {
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
+    value.as_ref().encode_wide().chain(Some(0)).collect()
+}
+
+struct Sid(PSID);
+impl Drop for Sid {
+    fn drop(&mut self) {
+        // SAFETY: only a successfully derived SID is wrapped.
+        unsafe { FreeSid(self.0) };
+    }
+}
+
+struct Local(*mut c_void);
+impl Drop for Local {
+    fn drop(&mut self) {
+        // SAFETY: both conversion functions return LocalAlloc buffers.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+struct Profile(Vec<u16>);
+impl Drop for Profile {
+    fn drop(&mut self) {
+        // SAFETY: only profiles successfully created by this session are removed.
+        unsafe { DeleteAppContainerProfile(self.0.as_ptr()) };
+    }
+}
+
+fn profile() -> Result<(Sid, Profile)> {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("no random SID seed"))?;
+    let name = wide(format!(
+        "Entomatica.Addon.{:032x}",
+        u128::from_le_bytes(random)
+    ));
+    let mut raw = null_mut();
+    // SAFETY: fresh terminated name, no requested capabilities, writable output.
+    let result = unsafe {
+        CreateAppContainerProfile(
+            name.as_ptr(),
+            name.as_ptr(),
+            name.as_ptr(),
+            null(),
+            0,
+            &mut raw,
+        )
+    };
+    ensure!(
+        result == 0,
+        "CreateAppContainerProfile failed ({result:#x})"
+    );
+    Ok((Sid(raw), Profile(name)))
+}
+
+fn restricted_image(dir: &Path, bytes: &[u8], sid: &Sid) -> Result<(File, File)> {
+    let mut text = null_mut();
+    // SAFETY: SID is live and the returned wide string is terminated.
+    checked(unsafe { ConvertSidToStringSidW(sid.0, &mut text) })?;
+    let _text = Local(text.cast());
+    let mut len = 0;
+    // SAFETY: stay inside the string up to its documented terminator.
+    while unsafe { *text.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: length was counted above and _text remains alive.
+    let value = String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) })?;
+    let acl = wide(format!("D:P(A;;FA;;;OW)(A;;FRFX;;;{value})"));
+    let mut descriptor = null_mut();
+    // SAFETY: terminated SDDL from the OS SID and valid output pointer.
+    checked(unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            acl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    })?;
+    let descriptor = Local(descriptor);
+    let security = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    // SAFETY: both directory and image are new. The restrictive descriptor
+    // is applied on creation, never to an existing object found by name.
+    checked(unsafe { CreateDirectoryW(wide(dir).as_ptr(), &security) })
+        .context("creating private image directory")?;
+    let directory = lock_directory(dir)?;
+    let image = dir.join("addon.exe");
+    // SAFETY: live descriptor and terminated path, no sharing or template.
+    let raw = unsafe {
+        CreateFileW(
+            wide(&image).as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &security,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error()).context("creating image");
+    }
+    // SAFETY: successful creation transferred the only writer.
+    let mut writer = unsafe { File::from_raw_handle(raw) };
+    writer.write_all(bytes)?;
+    drop(writer);
+    let mut lock = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&image)
+        .context("locking image")?;
+    let info = lock.metadata()?;
+    ensure!(
+        info.is_file()
+            && info.len() == bytes.len() as u64
+            && info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    );
+    let mut staged = Vec::new();
+    lock.read_to_end(&mut staged)?;
+    ensure!(staged == bytes, "staged image mismatch");
+    Ok((lock, directory))
+}
+
+fn job() -> Result<OwnedHandle> {
+    // SAFETY: unnamed job with no inherited handle.
+    let raw = unsafe { CreateJobObjectW(null(), null()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: successful creation handed us the single owned handle.
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_PROCESS_TIME
+        | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    limits.BasicLimitInformation.ActiveProcessLimit = 1;
+    limits.BasicLimitInformation.PerProcessUserTimeLimit = 5 * 10_000_000;
+    limits.ProcessMemoryLimit = 128 * 1024 * 1024;
+    // SAFETY: type and byte count match the job information class.
+    checked(unsafe {
+        SetInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of_val(&limits) as u32,
+        )
+    })?;
+    Ok(job)
+}
+
+struct Attributes(Vec<usize>);
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        // SAFETY: construction requires initialized, aligned storage.
+        unsafe { DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast()) };
+    }
+}
+
+fn start(
+    dir: &Path,
+    sid: &Sid,
+    job: &OwnedHandle,
+    handles: [HANDLE; 3],
+    command: CommandLine,
+) -> Result<OwnedHandle> {
+    let caps = SECURITY_CAPABILITIES {
+        AppContainerSid: sid.0,
+        ..Default::default()
+    };
+    // PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT.
+    let lpac: u32 = 1;
+    let jobs = [job.as_raw_handle()];
+    let fields: [(u32, *const c_void, usize); 4] = [
+        (
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            (&raw const caps).cast(),
+            size_of_val(&caps),
+        ),
+        (
+            PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+            (&raw const lpac).cast(),
+            size_of_val(&lpac),
+        ),
+        (
+            PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            jobs.as_ptr().cast(),
+            size_of_val(&jobs),
+        ),
+        (
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            handles.as_ptr().cast(),
+            size_of_val(&handles),
+        ),
+    ];
+    let count = fields.len() as u32;
+    let mut size = 0;
+    // SAFETY: documented size query with no input allocation.
+    unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
+    ensure!(size > 0);
+    let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+    let list = storage.as_mut_ptr().cast();
+    // SAFETY: rounded up to the requested size and pointer aligned.
+    checked(unsafe { InitializeProcThreadAttributeList(list, count, 0, &mut size) })?;
+    let _attributes = Attributes(storage);
+    for (kind, data, len) in fields {
+        // SAFETY: each field points to its typed storage through launch.
+        checked(unsafe {
+            UpdateProcThreadAttribute(list, 0, kind as usize, data, len, null_mut(), null())
+        })
+        .with_context(|| format!("setting process attribute {kind:#x}"))?;
+    }
+    let mut si = STARTUPINFOEXW::default();
+    si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    [
+        si.StartupInfo.hStdInput,
+        si.StartupInfo.hStdOutput,
+        si.StartupInfo.hStdError,
+    ] = handles;
+    si.lpAttributeList = list;
+    let mut pi = PROCESS_INFORMATION::default();
+    let mut args = wide(match command {
+        CommandLine::Hosted => "addon.exe",
+        #[cfg(test)]
+        CommandLine::Probe => "addon.exe --exact addons::windows::fixture::child --ignored --nocapture --test-threads=1",
+    });
+    // Give the loader its system root without inheriting PATH, accounts
+    // or user-controlled variables. A Windows environment ends with two NULs.
+    let mut root = [0u16; 261];
+    // SAFETY: length matches writable storage.
+    let count =
+        unsafe { GetSystemWindowsDirectoryW(root.as_mut_ptr(), root.len() as u32) } as usize;
+    ensure!(count > 0 && count < root.len(), "invalid Windows root");
+    let mut env: Vec<u16> = "SystemRoot=".encode_utf16().collect();
+    env.extend_from_slice(&root[..count]);
+    env.extend([0, 0]);
+    // SAFETY: all pointers stay valid through the call. Job membership and
+    // LPAC policy are applied at creation. Never fall back to a normal launch.
+    checked(unsafe {
+        CreateProcessW(
+            wide(dir.join("addon.exe")).as_ptr(),
+            args.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+            env.as_ptr().cast(),
+            wide(dir).as_ptr(),
+            &si.StartupInfo,
+            &mut pi,
+        )
+    })
+    .context("CreateProcessW")?;
+    // SAFETY: CreateProcessW transferred both live handles.
+    unsafe {
+        drop(OwnedHandle::from_raw_handle(pi.hThread));
+        Ok(OwnedHandle::from_raw_handle(pi.hProcess))
+    }
+}
+
+#[cfg(test)]
 #[test]
 #[ignore = "disposable Windows x64 acceptance runner only"]
 fn isolated_fixture() -> Result<()> {
     fixture::run()
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(test)]
 mod fixture {
-    use anyhow::{ensure, Context, Result};
+    use super::*;
     use std::{
-        ffi::{c_void, OsStr},
-        fs::{self, File, OpenOptions},
-        io::{self, BufRead, BufReader, Read, Write},
-        mem::{size_of, size_of_val},
+        io::{BufRead, BufReader},
         net::{TcpListener, TcpStream},
-        os::windows::{
-            ffi::OsStrExt,
-            fs::OpenOptionsExt,
-            io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        },
-        path::Path,
         process::{self, Command},
-        ptr::{null, null_mut},
         time::Duration,
     };
     use windows_sys::Win32::{
-        Foundation::*,
-        Security::{Authorization::*, Isolation::DeriveAppContainerSidFromAppContainerName, *},
-        Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_READ, PIPE_ACCESS_DUPLEX},
-        System::{JobObjects::*, Pipes::*, Threading::*},
+        Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX},
+        System::Pipes::*,
     };
-
-    fn checked(ok: i32) -> io::Result<()> {
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
-        value.as_ref().encode_wide().chain(Some(0)).collect()
-    }
-
-    struct Sid(PSID);
-    impl Drop for Sid {
-        fn drop(&mut self) {
-            // SAFETY: only a successfully derived SID is wrapped.
-            unsafe { FreeSid(self.0) };
-        }
-    }
-
-    struct Local(*mut c_void);
-    impl Drop for Local {
-        fn drop(&mut self) {
-            // SAFETY: both conversion functions return LocalAlloc buffers.
-            unsafe { LocalFree(self.0) };
-        }
-    }
-
-    fn restricted_image(dir: &Path) -> Result<(Sid, File)> {
-        let mut random = [0u8; 16];
-        getrandom::fill(&mut random).map_err(|_| anyhow::anyhow!("no random SID seed"))?;
-        let name = wide(format!(
-            "Entomatica.Probe.{:032x}",
-            u128::from_le_bytes(random)
-        ));
-        let mut raw = null_mut();
-        // SAFETY: terminated input and writable output. Derivation creates
-        // no persistent profile or loopback exemption.
-        ensure!(unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut raw) } == 0);
-        let sid = Sid(raw);
-        let mut text = null_mut();
-        // SAFETY: SID is live and the returned wide string is terminated.
-        checked(unsafe { ConvertSidToStringSidW(sid.0, &mut text) })?;
-        let _text = Local(text.cast());
-        let mut len = 0;
-        // SAFETY: stay inside the string up to its documented terminator.
-        while unsafe { *text.add(len) } != 0 {
-            len += 1;
-        }
-        // SAFETY: length was counted above and _text remains alive.
-        let value = String::from_utf16(unsafe { std::slice::from_raw_parts(text, len) })?;
-        let acl = wide(format!("D:P(A;;FA;;;OW)(A;;FRFX;;;{value})"));
-        let mut descriptor = null_mut();
-        // SAFETY: terminated SDDL from the OS SID and valid output pointer.
-        checked(unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                acl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                null_mut(),
-            )
-        })?;
-        let descriptor = Local(descriptor);
-        let image = dir.join("probe.exe");
-        let bytes = fs::read(std::env::current_exe()?)?;
-        File::create_new(&image)?.write_all(&bytes)?;
-        for path in [dir, &image] {
-            // SAFETY: both paths are disposable and the descriptor remains live.
-            checked(unsafe {
-                SetFileSecurityW(
-                    wide(path).as_ptr(),
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    descriptor.0,
-                )
-            })?;
-        }
-        // No writers or replacement while starting. Compare the locked
-        // contents, not an earlier path lookup.
-        let mut lock = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(image)?;
-        let mut staged = Vec::new();
-        lock.read_to_end(&mut staged)?;
-        ensure!(staged == bytes);
-        Ok((sid, lock))
-    }
-
-    fn job() -> Result<OwnedHandle> {
-        // SAFETY: unnamed job with no inherited handle.
-        let raw = unsafe { CreateJobObjectW(null(), null()) };
-        if raw.is_null() {
-            return Err(io::Error::last_os_error().into());
-        }
-        // SAFETY: successful creation handed us the single owned handle.
-        let job = unsafe { OwnedHandle::from_raw_handle(raw) };
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-            | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            | JOB_OBJECT_LIMIT_PROCESS_TIME
-            | JOB_OBJECT_LIMIT_PROCESS_MEMORY
-            | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-        limits.BasicLimitInformation.ActiveProcessLimit = 1;
-        limits.BasicLimitInformation.PerProcessUserTimeLimit = 5 * 10_000_000;
-        limits.ProcessMemoryLimit = 128 * 1024 * 1024;
-        // SAFETY: type and byte count match the job information class.
-        checked(unsafe {
-            SetInformationJobObject(
-                raw,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of_val(&limits) as u32,
-            )
-        })?;
-        Ok(job)
-    }
-
-    struct Attributes(Vec<usize>);
-    impl Drop for Attributes {
-        fn drop(&mut self) {
-            // SAFETY: construction requires initialized, aligned storage.
-            unsafe { DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast()) };
-        }
-    }
-
-    fn start(
-        dir: &Path,
-        sid: &Sid,
-        job: &OwnedHandle,
-        handles: [HANDLE; 3],
-    ) -> Result<OwnedHandle> {
-        let caps = SECURITY_CAPABILITIES {
-            AppContainerSid: sid.0,
-            ..Default::default()
-        };
-        // PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT.
-        let lpac: u32 = 1;
-        let jobs = [job.as_raw_handle()];
-        let fields: [(u32, *const c_void, usize); 4] = [
-            (
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                (&raw const caps).cast(),
-                size_of_val(&caps),
-            ),
-            (
-                PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
-                (&raw const lpac).cast(),
-                size_of_val(&lpac),
-            ),
-            (
-                PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                jobs.as_ptr().cast(),
-                size_of_val(&jobs),
-            ),
-            (
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                handles.as_ptr().cast(),
-                size_of_val(&handles),
-            ),
-        ];
-        let count = fields.len() as u32;
-        let mut size = 0;
-        // SAFETY: documented size query with no input allocation.
-        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
-        ensure!(size > 0);
-        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
-        let list = storage.as_mut_ptr().cast();
-        // SAFETY: rounded up to the requested size and pointer aligned.
-        checked(unsafe { InitializeProcThreadAttributeList(list, count, 0, &mut size) })?;
-        let _attributes = Attributes(storage);
-        for (kind, data, len) in fields {
-            // SAFETY: each field points to its typed storage through launch.
-            checked(unsafe {
-                UpdateProcThreadAttribute(list, 0, kind as usize, data, len, null_mut(), null())
-            })?;
-        }
-        let mut si = STARTUPINFOEXW::default();
-        si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        [
-            si.StartupInfo.hStdInput,
-            si.StartupInfo.hStdOutput,
-            si.StartupInfo.hStdError,
-        ] = handles;
-        si.lpAttributeList = list;
-        let mut pi = PROCESS_INFORMATION::default();
-        let mut args = wide("probe.exe --exact addons::windows::fixture::child --ignored --nocapture --test-threads=1");
-        let env = [0u16; 2];
-        // SAFETY: all pointers stay valid through the call. Only the fixed
-        // probe can start, atomically assigned to the job. No shell or PATH.
-        checked(unsafe {
-            CreateProcessW(
-                wide(dir.join("probe.exe")).as_ptr(),
-                args.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
-                env.as_ptr().cast(),
-                wide(dir).as_ptr(),
-                &si.StartupInfo,
-                &mut pi,
-            )
-        })?;
-        // SAFETY: CreateProcessW transferred both live handles.
-        unsafe {
-            drop(OwnedHandle::from_raw_handle(pi.hThread));
-            Ok(OwnedHandle::from_raw_handle(pi.hProcess))
-        }
-    }
 
     fn pipe_name(pid: u32) -> String {
         format!(r"\\.\pipe\Entomatica.Probe.{pid}")
     }
 
     pub(super) fn run() -> Result<()> {
-        let base = tempfile::tempdir()?;
-        let dir = base.path().join("image");
-        fs::create_dir(&dir)?;
-        fs::write(base.path().join("private"), b"disposable")?;
-        let (sid, _lock) = restricted_image(&dir)?;
         let socket = TcpListener::bind(("127.0.0.1", 0))?;
         let pid = process::id();
         // SAFETY: local disposable pipe, first instance only, default DACL.
@@ -280,26 +469,21 @@ mod fixture {
         ensure!(unrelated != INVALID_HANDLE_VALUE);
         // SAFETY: unique newly created server handle.
         let _unrelated = unsafe { OwnedHandle::from_raw_handle(unrelated) };
-        let job = job()?;
-        let (stdin, mut input) = io::pipe()?;
-        let (output, stdout) = io::pipe()?;
         let (mut sentinel, excluded) = io::pipe()?;
-        let stderr = OpenOptions::new().write(true).open("NUL")?;
-        let handles = [
-            stdin.as_raw_handle(),
-            stdout.as_raw_handle(),
-            stderr.as_raw_handle(),
-        ];
-        for handle in handles.into_iter().chain([excluded.as_raw_handle()]) {
-            // SAFETY: all four handles are owned until launch returns.
-            checked(unsafe {
-                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
-            })?;
-        }
+        // SAFETY: our sentinel writer is inheritable but excluded by the launch list.
+        checked(unsafe {
+            SetHandleInformation(
+                excluded.as_raw_handle(),
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        })?;
+        let image = fs::read(std::env::current_exe()?)?;
+        let mut child = spawn(&image, CommandLine::Probe)?;
+        drop(excluded);
+        let (output, mut input) = child.pipes()?;
         writeln!(input, "{pid} {}", socket.local_addr()?.port())?;
         drop(input);
-        let process = start(&dir, &sid, &job, handles).context("LPAC creation failed")?;
-        drop((stdin, stdout, stderr, excluded));
         // An inherited fourth writer would prevent EOF while the child
         // is alive. Keep both pipe waits under a single wall deadline.
         let (tx, rx) = std::sync::mpsc::channel();
@@ -319,11 +503,14 @@ mod fixture {
         reader
             .join()
             .map_err(|_| anyhow::anyhow!("reader failed"))??;
-        // SAFETY: the process handle remains open across job closure. The
-        // child deliberately waits longer than both deadlines combined.
-        ensure!(unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_TIMEOUT);
-        drop(job);
-        ensure!(unsafe { WaitForSingleObject(process.as_raw_handle(), 2_000) } == WAIT_OBJECT_0);
+        // The probe waits longer than these deadlines. Closing our last
+        // job handle must end it before the sleep completes.
+        ensure!(child.exited()?.is_none());
+        child.terminate();
+        ensure!(child.exited()?.is_some());
+        let path = child._staging.path().to_owned();
+        drop(child);
+        ensure!(!path.try_exists()?, "temporary image cleanup failed");
         Ok(())
     }
 

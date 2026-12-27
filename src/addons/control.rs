@@ -13,7 +13,6 @@ use std::{
     fs::{self, File, TryLockError},
     io::{self, IsTerminal},
     path::{Path, PathBuf},
-    process::Child,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -31,6 +30,11 @@ pub(super) fn isolation() -> &'static str {
         "unavailable"
     }
 }
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+type Child = super::windows::NativeChild;
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+type Child = std::process::Child;
 
 fn launch(image: &[u8]) -> Result<Child> {
     ensure!(AVAILABLE, "isolation_unavailable");

@@ -4,7 +4,7 @@ use super::{codec, transport::Host};
 use anyhow::{anyhow, bail, ensure, Result};
 use serde_json::Value;
 use std::{
-    io::{BufReader, Write},
+    io::{BufReader, Read, Write},
     process::Child,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -42,13 +42,38 @@ impl From<&Host> for Status {
 
 // The platform launcher must already have forbidden descendants and additional
 // inherited handles. Killing this owner then releases both blocking pipe calls.
-#[must_use]
-struct Running(Child);
+pub(super) trait Process {
+    type Reader: Read + Send;
+    type Writer: Write + Send;
+    fn pipes(&mut self) -> Result<(Self::Reader, Self::Writer)>;
+    fn terminate(&mut self);
+    fn exited(&mut self) -> Result<Option<bool>>;
+}
 
-impl Drop for Running {
+impl Process for Child {
+    type Reader = std::process::ChildStdout;
+    type Writer = std::process::ChildStdin;
+    fn pipes(&mut self) -> Result<(Self::Reader, Self::Writer)> {
+        Ok((
+            self.stdout.take().ok_or_else(|| anyhow!("unavailable"))?,
+            self.stdin.take().ok_or_else(|| anyhow!("unavailable"))?,
+        ))
+    }
+    fn terminate(&mut self) {
+        let _ = self.kill();
+        let _ = self.wait();
+    }
+    fn exited(&mut self) -> Result<Option<bool>> {
+        Ok(self.try_wait()?.map(|s| s.success()))
+    }
+}
+
+#[must_use]
+struct Running<P: Process>(P);
+
+impl<P: Process> Drop for Running<P> {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        self.0.terminate();
     }
 }
 
@@ -69,22 +94,13 @@ struct Output {
 /// to revoke. `authorized` must check the current trust and generation, even
 /// between polls. Both callbacks must be bounded and independent of child I/O.
 pub(super) fn run(
-    child: Child,
+    child: impl Process,
     addon_id: &str,
     mut poll: impl FnMut(Status) -> Result<Option<Vec<Value>>>,
     authorized: impl Fn() -> bool + Sync,
 ) -> Result<()> {
     let mut running = Running(child);
-    let stdout = running
-        .0
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("unavailable"))?;
-    let mut stdin = running
-        .0
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow!("unavailable"))?;
+    let (stdout, mut stdin) = running.0.pipes()?;
     let mut host = Host::new(addon_id, Instant::now())?;
     let stopping = AtomicBool::new(false);
     let stopping = &stopping;
@@ -164,7 +180,7 @@ pub(super) fn run(
 }
 
 fn supervise(
-    child: &mut Child,
+    child: &mut impl Process,
     host: &mut Host,
     poll: &mut impl FnMut(Status) -> Result<Option<Vec<Value>>>,
     authorized: &impl Fn() -> bool,
@@ -181,8 +197,8 @@ fn supervise(
         if let Some(deadline) = exit_by {
             ensure!(now < deadline, "unavailable");
             if host.stopped() {
-                if let Some(status) = child.try_wait().map_err(|_| anyhow!("unavailable"))? {
-                    ensure!(status.success(), "unavailable");
+                if let Some(success) = child.exited().map_err(|_| anyhow!("unavailable"))? {
+                    ensure!(success, "unavailable");
                     return Ok(());
                 }
                 thread::sleep(CHECK);
