@@ -391,16 +391,23 @@ fn start(
         #[cfg(test)]
         CommandLine::Probe => "addon.exe --exact addons::windows::fixture::child --ignored --nocapture --test-threads=1",
     });
-    // Give the loader its system root without inheriting PATH, accounts
-    // or user-controlled variables. A Windows environment ends with two NULs.
+    // AppContainer process creation also resolves LOCALAPPDATA. Supply
+    // disposable locations, never the user's profile or inherited PATH.
     let mut root = [0u16; 261];
     // SAFETY: length matches writable storage.
     let count =
         unsafe { GetSystemWindowsDirectoryW(root.as_mut_ptr(), root.len() as u32) } as usize;
     ensure!(count > 0 && count < root.len(), "invalid Windows root");
-    let mut env: Vec<u16> = "SystemRoot=".encode_utf16().collect();
+    let mut env: Vec<u16> = "LOCALAPPDATA=".encode_utf16().collect();
+    env.extend(wide(dir));
+    env.extend("SystemRoot=".encode_utf16());
     env.extend_from_slice(&root[..count]);
-    env.extend([0, 0]);
+    env.push(0);
+    for name in ["TEMP=", "TMP="] {
+        env.extend(name.encode_utf16());
+        env.extend(wide(dir));
+    }
+    env.push(0);
     // SAFETY: all pointers stay valid through the call. Job membership and
     // LPAC policy are applied at creation. Never fall back to a normal launch.
     checked(unsafe {
@@ -498,8 +505,12 @@ mod fixture {
             }
             Ok(())
         });
-        rx.recv_timeout(Duration::from_secs(10))
-            .context("isolation probe failed")?;
+        if let Err(wait) = rx.recv_timeout(Duration::from_secs(10)) {
+            let mut exit_code = 0;
+            // SAFETY: the process is still owned. Only report its numeric status.
+            checked(unsafe { GetExitCodeProcess(child.process.as_raw_handle(), &mut exit_code) })?;
+            anyhow::bail!("isolation probe failed ({wait}, exit code {exit_code:#x})");
+        }
         reader
             .join()
             .map_err(|_| anyhow::anyhow!("reader failed"))??;

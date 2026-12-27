@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     fs::{self, File, TryLockError},
     io::{self, IsTerminal},
     path::{Path, PathBuf},
@@ -17,8 +18,26 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+// Only categorical events in the foreground process. The last 64 entries
+// accompany its final response. Earlier entries are counted as omitted.
+#[derive(Default, Serialize)]
+struct Audit {
+    entries: VecDeque<Value>,
+    omitted: u64,
+}
+
+impl Audit {
+    fn record(&mut self, entry: Value) {
+        if self.entries.len() == 64 {
+            self.entries.pop_front();
+            self.omitted = self.omitted.saturating_add(1);
+        }
+        self.entries.push_back(entry);
+    }
+}
 
 // Release decision, never a workspace option, environment variable or CLI flag.
 // Requires platform acceptance and transaction-ordered change delivery.
@@ -159,8 +178,18 @@ impl Control {
 
     fn update<T>(&self, f: impl FnOnce(&mut Status) -> Result<T>) -> Result<T> {
         let lock = self.file("control")?;
-        lock.try_lock()
-            .map_err(|_| anyhow::anyhow!("unavailable"))?;
+        // A concurrent status read must not normally revoke a running session.
+        // Give a short control-file write time to finish without hanging on a lost owner.
+        let deadline = Instant::now() + Duration::from_millis(50);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                _ => bail!("unavailable"),
+            }
+        }
         let mut current = self.read()?;
         let before = serde_json::to_vec(&current)?;
         let result = f(&mut current)?;
@@ -189,7 +218,11 @@ impl Control {
                 }
                 _ => bail!("invalid_request"),
             }
-            Ok(s.public())
+            let mut response = s.public();
+            if matches!(command, "stop" | "revoke" | "purge") {
+                response["audit"] = json!([{"action":command}]);
+            }
+            Ok(response)
         })
     }
 }
@@ -286,10 +319,13 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
             LIFECYCLE,
         )
     };
+    let mut audit = Audit::default();
+    audit.record(json!({"action":"approved","topics":[LIFECYCLE]}));
     let mut projector = Projector::new();
     let result = (|| -> Result<()> {
         ensure!(authorized() && home::trusted(board)?, "revoked");
         let child = launch(&checked.image)?;
+        audit.record(json!({"action":"launched"}));
         session::run(
             child,
             &m.id,
@@ -307,6 +343,9 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
                         "starting"
                     }
                     .into();
+                    if status.gaps != s.gaps {
+                        audit.record(json!({"action":"loss","gaps":status.gaps}));
+                    }
                     s.lag = status.lag;
                     s.gaps = status.gaps;
                     Ok(false)
@@ -320,7 +359,7 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
             authorized,
         )
     })();
-    let final_status = control.update(|s| {
+    let mut final_status = control.update(|s| {
         if s.generation == epoch {
             let reason = if !authorized() {
                 "revoked"
@@ -333,6 +372,11 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
         }
         Ok(s.public())
     })?;
+    audit.record(json!({"action":"ended","reason":final_status["last_stop"]}));
+    final_status["audit"] = serde_json::to_value(audit)?;
+    if result.is_err() {
+        eprintln!("{}", final_status["audit"]);
+    }
     result?;
     Ok(final_status)
 }

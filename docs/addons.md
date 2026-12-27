@@ -91,6 +91,12 @@ unexpectedly, refresh status to record the interruption. A zero gap count
 cannot certify that every board transition was observed. This revision
 samples current state and can miss transitions between samples.
 
+The foreground host keeps the most recent 64 categorical audit entries in
+memory and counts older entries it omitted. The final response includes
+approval, launch, lost coverage and stop information. Stop, revoke and purge
+also report their own action to the caller. No task content appears in this
+audit. Grant changes require revocation and a new approval.
+
 **To uninstall**, stop, revoke, then use **Delete stored measurements**
 to purge local status. Remove the external package directory through its
 installer or file manager. Previously exported data remains under your
