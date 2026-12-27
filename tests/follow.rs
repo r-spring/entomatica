@@ -314,3 +314,27 @@ fn a_silent_holder_does_not_stall_the_feed() {
         Duration::from_secs(8),
     );
 }
+
+// Not everything a card shows moves the task's own time of change: the results of its checks and
+// the reason a hold ended are kept beside it. An open card is told of those as well.
+#[test]
+fn an_open_card_is_told_of_what_leaves_the_tasks_time_alone() {
+    use std::io::Write;
+    let temp = scratch("detail-");
+    let place = Place {
+        project: temp.path().join("project"),
+        home: temp.path().join("home"),
+    };
+    std::fs::create_dir(&place.project).unwrap();
+    ok(&place, &["init", "2"]);
+    ok(&place, &["add", "One"]);
+    let db = rusqlite::Connection::open(place.project.join(".entomatica").join("board.sqlite3")).unwrap();
+    db.execute("UPDATE tasks SET updated=unixepoch()-60 WHERE id=1", []).unwrap();
+
+    let mut feed = Feed::start(&place);
+    let input = feed.input.as_mut().unwrap();
+    writeln!(input, "{}", json!({ "type": "detail", "ids": [1] })).unwrap();
+    feed.find("detail", |v| v["id"] == 1 && v["results"].is_null());
+    db.execute("INSERT INTO facts(task,key,value) VALUES (1,'checks.results','{\"passed\":true}')", []).unwrap();
+    feed.find("detail", |v| v["id"] == 1 && v["results"]["passed"] == true);
+}

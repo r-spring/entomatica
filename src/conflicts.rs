@@ -914,7 +914,7 @@ pub fn prepare_resolve(db: &mut Board, id: u32, include_remote: bool) -> Result<
         }
         let msg = format!("Merge {target_name} into {branch}");
         let merged = git(&worktree)
-            .args(["merge", "--no-edit", "-m", &msg, target_rev])
+            .args(["merge", "--ff", "--no-edit", "-m", &msg, target_rev])
             .output()?;
         if merged.status.success() {
             db.record(id, "sync", &format!("merged {target_name} cleanly into {branch}"))?;
@@ -1054,7 +1054,7 @@ pub(crate) fn try_sync_clean_worktree(project: &Path, worktree: &Path, branch: &
     }
     let msg = format!("Merge {onto} into {branch}");
     let merged = git(worktree)
-        .args(["merge", "--no-edit", "-m", &msg, &onto])
+        .args(["merge", "--ff", "--no-edit", "-m", &msg, &onto])
         .output()?;
     if !merged.status.success() {
         if finish::midway(worktree) {

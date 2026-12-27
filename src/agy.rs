@@ -187,6 +187,10 @@ fn call(item: &Value) -> Option<(String, Value)> {
     let given = ["input", "args", "arguments"].iter().find_map(|k| item.get(k)).or_else(|| func?.get("arguments"));
     let parsed = match given { Some(Value::String(raw)) => serde_json::from_str(raw).unwrap_or(Value::Null), Some(v) => v.clone(), None => Value::Null };
     let mut input = match parsed { Value::Object(m) => m, _ => Map::new() };
+    // Each argument is JSON of its own, written out in a string. A long one is cut in the middle, where a line says so.
+    for value in input.values_mut() {
+        if let Some(plain) = value.as_str().and_then(|s| serde_json::from_str::<String>(&s.replace('\n', "\\n")).ok()) { *value = Value::String(plain); }
+    }
     for (board, theirs) in FIELDS {
         if !input.contains_key(board) {
             if let Some(v) = theirs.iter().find_map(|k| input.get(*k)?.as_str()) { input.insert(board.to_owned(), json!(v)); }
@@ -247,6 +251,34 @@ mod tests {
             write_step(root.path(), "conv", json!({ "type": "USER_INPUT", "status": "DONE", "content": content }));
             assert_eq!(read(root.path(), "conv", 0, None).unwrap().events, [Event::Prompt(prompt.into())]);
         }
+    }
+
+    // A real record writes each argument of a tool call out as JSON of its own.
+    #[test]
+    fn a_tool_is_told_by_what_it_was_given_without_the_quotes_around_it() {
+        let root = tempfile::tempdir().unwrap();
+        write_step(
+            root.path(),
+            "conv",
+            json!({ "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [
+                { "name": "run_command", "args": { "CommandLine": "\"git status\"", "Cwd": "\"C:\\\\work\\\\site\"", "WaitMsBeforeAsync": "500" } },
+                { "name": "run_command", "args": { "CommandLine": "\"echo \\\"hi\\\"\"" } },
+                { "name": "view", "args": { "AbsolutePath": "\"C:\\\\work\\\\site\\\\a.md\"" } },
+                { "name": "run_command", "args": { "CommandLine": "git log" } },
+                { "name": "run_command", "args": { "CommandLine": "\"git status --short\n<truncated 900 bytes>\n -- src\"" } },
+            ] }),
+        );
+        let said: Vec<String> = read(root.path(), "conv", 0, None)
+            .unwrap()
+            .events
+            .into_iter()
+            .map(|event| {
+                let Event::Tool { name, input } = event else { panic!("{event:?}") };
+                let event = json!({ "hook_event_name": "PostToolUse", "tool_name": name, "tool_input": input, "cwd": "C:/work/site" });
+                crate::hooks::told("antigravity", &event).step.unwrap().text
+            })
+            .collect();
+        assert_eq!(said, ["Checking git status", "Running echo \"hi\"", "Reading a.md", "Checking git log", "Checking git status --short"]);
     }
 
     #[test]

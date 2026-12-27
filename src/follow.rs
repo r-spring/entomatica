@@ -4,7 +4,6 @@
 use crate::agents::{self, Ask};
 use crate::board::{Board, Endpoint, Snapshot};
 use crate::transcripts::TranscriptCursor;
-use crate::util::time::now_i64;
 use crate::{attach, home, limits, session, usage};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -423,18 +422,14 @@ impl Screens {
     }
 }
 
+// What a client shows for a task it has open, sent when it changes. Each is read again at every look,
+// whatever the task's `updated` says: the results of its checks, why a hold ended and what its
+// session's record says all change without it.
 fn details(
-    db: &Board, feed: &mut Feed, opened: &[u32], snapshot: Option<&Snapshot>, force: bool,
-    sent: &mut HashMap<u32, Value>, updated_seen: &mut HashMap<u32, (i64, String)>, readers: &mut HashMap<u32, TranscriptCursor>,
+    db: &Board, feed: &mut Feed, opened: &[u32], sent: &mut HashMap<u32, Value>, readers: &mut HashMap<u32, TranscriptCursor>,
 ) -> io::Result<()> {
     readers.retain(|id, _| opened.contains(id));
-    updated_seen.retain(|id, _| opened.contains(id));
-    let now = now_i64();
     for &id in opened {
-        let cur = snapshot.and_then(|s| s.tasks.iter().find(|t| t.id == id)).map(|t| (t.updated, t.state.as_str()));
-        if !force && cur.is_some_and(|(u, st)| updated_seen.get(&id).is_some_and(|(su, sst)| *su == u && sst == st) && now - u > 2) {
-            continue;
-        }
         match db.detail(id, false) {
             Ok(mut detail) => {
                 if let Some((kind, path)) = session::transcript(db, id) {
@@ -449,7 +444,6 @@ fn details(
                         readers.insert(id, reader);
                     }
                 }
-                if let Some((u, st)) = cur { updated_seen.insert(id, (u, st.to_owned())); }
                 if sent.get(&id) != Some(&detail) {
                     feed.send_coalesced("detail", format!("detail:{id}"), &detail)?;
                     sent.insert(id, detail);
@@ -511,7 +505,7 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
 
     let (mut watched, mut opened, mut lines) = (Vec::new(), Vec::new(), 0u16);
     let (mut screens, mut screened) = (Screens::new(), Instant::now());
-    let (mut sent_details, mut detail_updated, mut readers) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let (mut sent_details, mut readers) = (HashMap::new(), HashMap::new());
     let (ask, told) = agents::watch();
     let (mut sources, mut sourced) = (agents::Sources::default(), false);
     loop {
@@ -520,16 +514,16 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         };
-        let (mut refresh, mut rescreen, mut reopened, mut force_details) = (false, false, false, false);
+        let (mut refresh, mut rescreen, mut reopened) = (false, false, false);
         for line in first.into_iter().chain(requests.try_iter()) {
             if line.iter().all(u8::is_ascii_whitespace) { continue; }
             match serde_json::from_slice::<Request>(&line) {
                 Ok(r) if r.kind == "watch" => { push_uniq(&mut watched, r.ids); lines = r.lines.unwrap_or(0).min(MAX_WATCH_LINES); screens.retain_watched(&watched); rescreen = true; }
-                Ok(r) if r.kind == "detail" => { push_uniq(&mut opened, r.ids); sent_details.clear(); detail_updated.clear(); (reopened, force_details) = (true, true); }
+                Ok(r) if r.kind == "detail" => { push_uniq(&mut opened, r.ids); sent_details.clear(); reopened = true; }
                 Ok(r) if r.kind == "agent_open" => { let _ = ask.send(Ask::Open(r.open.into_iter().map(|a| (a.id, a.agent)).collect())); }
                 Ok(r) if r.kind == "agent_before" => { let _ = ask.send(Ask::Before(r.id, r.agent, r.o)); }
                 Ok(r) if r.kind == "agent_entry" => { let _ = ask.send(Ask::Entry(r.id, r.agent, r.o, r.i)); }
-                Ok(r) if r.kind == "refresh" => { let _ = ask.send(Ask::Again); sent_details.clear(); detail_updated.clear(); (refresh, force_details) = (true, true); }
+                Ok(r) if r.kind == "refresh" => { let _ = ask.send(Ask::Again); sent_details.clear(); refresh = true; }
                 Ok(_) => {}
                 Err(e) => feed.error(format!("Unreadable request: {e}"))?,
             }
@@ -551,17 +545,18 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
                 horizon_stamp = None;
                 horizon_t.update(feed, json!({ "enabled": false, "auto": false, "auto_explicit": true }))?;
             }
-            if refresh || board_changed {
-                reopened = true;
-                sourced = false;
-            }
+            reopened = true;
+            if refresh || board_changed { sourced = false; }
         } else if looked.elapsed() >= LOOK_AGAIN {
             looked = Instant::now();
             let active = sent_board.sent.as_ref().is_none_or(|(s, _)| is_active_board(s));
-            if active && send_board(db, feed, &mut sent_board, &mut history_cache, usage_stamp, false)? {
-                seen = db.data_version().ok();
-                send_events(db, feed, &mut cursor)?;
-                (reopened, sourced) = (true, false);
+            if active {
+                reopened = true;
+                if send_board(db, feed, &mut sent_board, &mut history_cache, usage_stamp, false)? {
+                    seen = db.data_version().ok();
+                    send_events(db, feed, &mut cursor)?;
+                    sourced = false;
+                }
             }
         }
         if checked.elapsed() >= FILES {
@@ -596,7 +591,7 @@ fn run(db: &mut Board, backlog: u32, requests: &Receiver<Vec<u8>>, feed: &mut Fe
         }
         while let Ok((k, l)) = told.try_recv() { feed.send(k, &l)?; }
         if reopened && !opened.is_empty() {
-            details(db, feed, &opened, sent_board.sent.as_ref().map(|(s, _)| s), force_details, &mut sent_details, &mut detail_updated, &mut readers)?;
+            details(db, feed, &opened, &mut sent_details, &mut readers)?;
         }
         screens.collect(feed, &watched)?;
         if !watched.is_empty() && (rescreen || screened.elapsed() >= SCREENS) {

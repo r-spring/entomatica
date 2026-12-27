@@ -152,6 +152,7 @@ function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
     delegating() && `dl${delegationRevs.get(id) || 0}:${delegationSeen.get(id) || 0}`,
     t.isolated && (columnOf(t) === "review" || columnOf(t) === "needs-input") && `fp${finishPush()}${pruneWorktreeOnFinish() ? 1 : 0}`,
     typeof BoardPr === "object" && BoardPr.rev(id) && `pr${BoardPr.rev(id)}`,
+    t.state === "done" && grading() && "grade",
     state.finishing?.[id] && `fin:${state.finishing[id]}`,
     !!pf && `pfin:${pf.onto || ""}:${(pf.files || []).join(",")}:${pf.attempt || 0}`,
     state.finishLogs?.[id]?.ok === false && `finerr:${state.finishLogs[id].at || 1}`,

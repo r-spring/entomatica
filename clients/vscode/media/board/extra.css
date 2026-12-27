@@ -99,7 +99,7 @@ body { margin: 0; padding: 0; display: flex; flex-direction: column; min-height:
     details > summary { width: fit-content; cursor: pointer; color: var(--muted); } > .b { align-self: flex-start; } }
 }
 
-.vs.newer-bar { flex: none; padding: 6px 8px 0; .note { align-items: center; > .ic { margin-top: 0; } } }
+.vs.newer-bar { inset: var(--head) 0 auto; padding: 6px 8px 0; .note { align-items: center; > .ic { margin-top: 0; } } }
 .vs.menu { position: fixed; inset: auto; z-index: 60; display: flex; flex-direction: column; min-width: 180px; max-width: min(320px, calc(100vw - 12px)); padding: 4px;
   color: var(--vscode-menu-foreground, var(--fg)); background: var(--vscode-menu-background, var(--raise)); border: 1px solid var(--vscode-menu-border, var(--hair2)); border-radius: var(--r-pop, 8px); box-shadow: 0 6px 22px var(--shadow);
   .menu-item { display: flex; align-items: center; gap: 8px; min-height: 26px; padding: 3px 8px; border: 0; border-radius: 4px; background: none; color: inherit; font: inherit; font-size: 13px; text-align: left; cursor: pointer;

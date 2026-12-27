@@ -1401,6 +1401,7 @@ fn cmd_state_change(db: &mut Board, cmd: &str, args: &[OsString]) -> Result<()> 
         }
     }
     let (verdict, evidence) = if cmd == "done" { verdict_opts(&o)? } else { (None, None) };
+    if verdict.is_some() { user_only("grades a task")?; }
     let pre_wt = (cmd == "done" && db.conn().query_row("SELECT isolated FROM tasks WHERE id=?1", [id], |r| r.get::<_, bool>(0)).unwrap_or(false)).then(|| session::folder(&db.project, id));
     let status = db.change(id, cmd)?;
     if o.has("fresh") { db.set_session(id, "")?; println!("#{id} moved to {status}. Its next start is a new conversation"); } else { println!("#{id} moved to {status}"); }

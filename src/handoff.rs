@@ -8,7 +8,7 @@
 //! continuations sourced from the board DB.
 use crate::board::{Board, Task};
 use crate::home;
-use crate::util::{fsx::read_capped, path::{forward, is_symlink_or_reparse, plain_path}, redact::redact_text, text::{clip_chars, strip_bom}, time::format_utc_day};
+use crate::util::{fsx::read_capped, path::{forward, is_symlink_or_reparse, plain_path}, redact::redact_text, text::{clip_chars, strip_bom}};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -80,21 +80,10 @@ fn same_path(a: &str, b: &str) -> bool {
     if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
 }
 
+// Whether one code block is around the whole of it: the block the first line opens is closed by the last.
 fn outer_fence_wrapped(lines: &[&str]) -> bool {
-    if lines.len() < 2 { return false; }
-    let open = lines[0].trim_start();
-    let (ch, len) = if open.starts_with("```") {
-        (b'`', open.bytes().take_while(|&b| b == b'`').count())
-    } else if open.starts_with("~~~") {
-        (b'~', open.bytes().take_while(|&b| b == b'~').count())
-    } else {
-        return false;
-    };
-    let is_close = |l: &str| {
-        let t = l.trim();
-        t.len() >= len && t.bytes().all(|b| b == ch)
-    };
-    is_close(lines[lines.len() - 1]) && !lines[1..lines.len() - 1].iter().any(|l| is_close(l))
+    let mut around = Blocks::default();
+    lines.len() >= 2 && lines.iter().position(|l| { around.code(l); around.0.is_empty() }) == Some(lines.len() - 1)
 }
 
 fn looks_like_path(span: &str) -> bool {
@@ -137,13 +126,40 @@ fn heading(line: &str) -> Option<(usize, &str)> {
     ((1..=6).contains(&level) && rest.starts_with(char::is_whitespace) && !text.is_empty()).then_some((level, text))
 }
 
-fn is_fence(line: &str) -> bool { let l = line.trim_start(); l.starts_with("```") || l.starts_with("~~~") }
+// The code blocks that are open, each by its fence's character and length. A bare fence closes the
+// block it is long enough for. One with a word after it opens a block, inside another as well: that
+// is how a prompt that has blocks of its own is put in a block.
+#[derive(Default)]
+struct Blocks(Vec<(u8, usize)>);
+
+impl Blocks {
+    // Read the next line. Whether it is a fence or in a block, and so no heading.
+    fn code(&mut self, line: &str) -> bool {
+        let line = line.trim_start();
+        let mark = line.bytes().next().unwrap_or_default();
+        let length = line.bytes().take_while(|b| *b == mark).count();
+        let word = line.get(length..).unwrap_or_default().trim();
+        // ```cargo test``` is code within a line, not a fence.
+        let fence = length >= 3 && (mark == b'~' || (mark == b'`' && !word.contains('`')));
+        if !fence {
+            return !self.0.is_empty();
+        }
+        match self.0.last() {
+            Some(&(open, least)) if open != mark || length < least => {}
+            Some(_) if word.is_empty() => {
+                self.0.pop();
+            }
+            _ => self.0.push((mark, length)),
+        }
+        true
+    }
+}
 
 fn title_of(text: &str, name: &str) -> String {
     let (_, body) = strip_frontmatter(text);
-    let mut code = false;
+    let mut blocks = Blocks::default();
     for line in body.lines().take(200) {
-        if is_fence(line) { code = !code; } else if !code { if let Some((1, t)) = heading(line) { return clip_chars(t, 200); } }
+        if !blocks.code(line) { if let Some((1, t)) = heading(line) { return clip_chars(t, 200); } }
     }
     name.strip_suffix(".md").unwrap_or(name).to_owned()
 }
@@ -151,10 +167,9 @@ fn title_of(text: &str, name: &str) -> String {
 fn section(text: &str) -> Option<String> {
     let (_, body) = strip_frontmatter(text);
     let lines: Vec<&str> = body.lines().collect();
-    let (mut code, mut level, mut start, mut end) = (false, 0, None, lines.len());
+    let (mut blocks, mut level, mut start, mut end) = (Blocks::default(), 0, None, lines.len());
     for (at, line) in lines.iter().enumerate() {
-        if is_fence(line) { code = !code; continue; }
-        if code { continue; }
+        if blocks.code(line) { continue; }
         let Some((depth, words)) = heading(line) else { continue };
         match start {
             None if (depth == 2 || depth == 3) && words.split_whitespace().collect::<Vec<_>>().join(" ").eq_ignore_ascii_case("handoff prompt") => (level, start) = (depth, Some(at + 1)),
@@ -198,7 +213,7 @@ fn links(text: &str) -> Vec<String> {
 }
 
 pub fn prompt_of(file: &Path, text: &str) -> (String, bool) {
-    let shown = forward(file);
+    let (shown, text) = (forward(file), strip_bom(text));
     let Some(body) = section(text) else { return (format!("<!-- handoff: {shown} -->\n{text}"), false) };
     let extra: Vec<String> = links(text).into_iter().filter(|l| {
         let base = strip_line_suffix(l);
@@ -234,7 +249,7 @@ pub(crate) fn list_with_text(project: &Path) -> Vec<(Doc, String)> {
         let fm = strip_frontmatter(&text).0;
         let status = fm.and_then(|y| frontmatter_field(y, "status"));
         let schema = fm.and_then(|y| frontmatter_field(y, "schema"));
-        let doc = Doc { day: dated(&name).map_or_else(|| format_utc_day(modified as i64), str::to_owned), title: title_of(&text, &name), section: section(&text).is_some(), status, schema, file: path, name, modified };
+        let doc = Doc { day: dated(&name).map_or_else(|| crate::history::day(modified), str::to_owned), title: title_of(&text, &name), section: section(&text).is_some(), status, schema, file: path, name, modified };
         Some((doc, text))
     }).collect();
     docs.sort_by(|(a, _), (b, _)| b.day.cmp(&a.day).then(b.modified.cmp(&a.modified)).then(a.name.cmp(&b.name)));
@@ -247,7 +262,7 @@ pub fn list(project: &Path) -> Vec<Doc> {
 
 pub fn named(project: &Path, said: &str) -> Result<Doc> {
     let said = said.trim().replace('\\', "/");
-    let name = said.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+    let name = said.rsplit('/').next().unwrap_or_default();
     ensure!(!name.is_empty(), "Name a handoff doc");
     let folder = dir(project);
     if let Some((parent, _)) = said.rsplit_once('/') {
@@ -255,7 +270,14 @@ pub fn named(project: &Path, said: &str) -> Result<Doc> {
         let p = if p.is_absolute() { p.to_path_buf() } else { plain_path(project).join(p) };
         ensure!(matches!((p.canonicalize(), folder.canonicalize()), (Ok(a), Ok(b)) if a == b), "Only a doc directly in {} can be used", forward(&folder));
     }
-    list(project).into_iter().find(|d| { let k = d.name.to_ascii_lowercase(); k == name || k.strip_suffix(".md") == Some(name.as_str()) })
+    // Every name ends with `.md`. The name as it was given comes before one that only resembles it.
+    let stem = |d: &Doc| d.name[..d.name.len() - 3].to_owned();
+    let docs = list(project);
+    let place = docs.iter().position(|d| d.name == name)
+        .or_else(|| docs.iter().position(|d| stem(d) == name))
+        .or_else(|| docs.iter().position(|d| d.name.eq_ignore_ascii_case(name)))
+        .or_else(|| docs.iter().position(|d| stem(d).eq_ignore_ascii_case(name)));
+    place.and_then(|at| docs.into_iter().nth(at))
         .with_context(|| format!("No handoff doc named {name} in {}. List them with  entomatica handoffs", forward(&folder)))
 }
 
@@ -371,13 +393,21 @@ pub fn archive(db: &mut Board, said: &str) -> Result<(String, String)> {
     for n in 0..1000 {
         let cand = folder.join(match n { 0 => doc.name.clone(), 1 => format!("{stem}-{stamp}.md"), n => format!("{stem}-{stamp}-{n}.md") });
         match fs::OpenOptions::new().write(true).create_new(true).open(&cand) {
-            Ok(mut f) => { f.write_all(content.as_bytes())?; target = Some(cand); break; }
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(content.as_bytes()) { drop(f); let _ = fs::remove_file(&cand); return Err(e).with_context(|| format!("Cannot write {}", cand.display())); }
+                target = Some(cand);
+                break;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e).with_context(|| format!("Cannot write {}", cand.display())),
         }
     }
     let target = target.context("Could not find an unused name in the archive")?;
-    fs::remove_file(&doc.file).with_context(|| format!("Cannot remove {}", doc.file.display()))?;
+    if let Err(e) = fs::remove_file(&doc.file) {
+        // Still listed where it was, so it is not archived, and no copy stays to be taken for it.
+        let _ = fs::remove_file(&target);
+        return Err(e).with_context(|| format!("Cannot remove {}", doc.file.display()));
+    }
     let root = format!("{}/", forward(&plain_path(&project)));
     let within = |p: &Path| { let s = forward(&plain_path(p)); s.strip_prefix(&root).map(str::to_owned).unwrap_or(s) };
     Ok((within(&doc.file), within(&target)))
@@ -420,11 +450,35 @@ fn boards_own(prompt: &str) -> bool {
     p.starts_with("<!-- handoff:") || crate::hooks::not_typed(prompt) || p.starts_with("Messages were left for this task.") || [REQUEST, CARRY_ON, ENVELOPE].iter().any(|s| prompt.contains(s))
 }
 
+/// Whether a turn's reply is what the board wrote for one that stopped on an error or at a limit
+/// (`told` and `limited` in `hooks.rs`), and no answer of the session's.
+fn stopped(reply: &str) -> bool {
+    let reply = reply.trim();
+    let limit = ["Claude", "Codex", "Grok", "Antigravity"].iter().any(|who| {
+        let which = reply.strip_prefix(who).and_then(|rest| rest.strip_prefix(" stopped at "));
+        which.is_some_and(|which| {
+            let which = which.split(": ").next().unwrap_or_default();
+            which == "a usage limit" || (which.starts_with("the ") && which.ends_with(" limit"))
+        })
+    });
+    !reply.contains('\n')
+        && (limit
+            || reply.starts_with("Stopped on an error:")
+            || reply.starts_with("Stopped on a billing or subscription problem:"))
+}
+
+// A program reports a prompt with its own line ends, and may have spaces for tabs, so two texts are
+// compared without their blanks.
+fn solid(text: &str) -> impl Iterator<Item = char> + '_ { text.chars().filter(|c| !c.is_whitespace() && !c.is_control()) }
+
 pub(crate) fn is_follow_up(original: &str, prompt: &str) -> bool {
-    let orig = original.trim();
     let g = prompt.trim();
     if g.is_empty() || boards_own(prompt) { return false; }
-    let first = g == orig || g.strip_suffix('…').is_some_and(|s| s.chars().count() >= crate::board::TURN_TEXT && orig.starts_with(s));
+    // The board keeps the start of a long prompt, with a mark where it was cut.
+    let first = solid(g).eq(solid(original)) || g.strip_suffix('…').is_some_and(|s| {
+        let mut whole = solid(original);
+        s.chars().count() >= crate::board::TURN_TEXT && solid(s).all(|c| whole.next() == Some(c))
+    });
     !first
 }
 
@@ -433,7 +487,7 @@ pub fn follow_ups(db: &Board, id: u32, original: &str) -> Result<Vec<String>> {
 }
 
 fn one_line(text: &str, budget: usize) -> String {
-    excerpt(&portable(text).lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" "), budget)
+    excerpt(&portable(text).lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" "), budget).replace('\n', " ")
 }
 
 fn progress_summary(db: &Board, task: &Task, more: &Value) -> Result<Option<String>> {
@@ -473,7 +527,7 @@ pub fn continuation(db: &mut Board, id: u32, doc: Option<&Doc>, switched: bool) 
     let original = task.prompt.trim();
     let stripped = match original.lines().next().and_then(marker) { Some(_) => original.split_once('\n').map_or("", |(_, r)| r), None => original };
     let (recent, more) = (follow_ups(db, id, original)?, db.detail(id, true)?);
-    let reply = more["turns"].as_array().and_then(|ts| ts.iter().rev().find_map(|t| t["reply"].as_str().filter(|r| !r.trim().is_empty()))).unwrap_or_default().to_owned();
+    let reply = more["turns"].as_array().and_then(|ts| ts.iter().rev().find_map(|t| t["reply"].as_str().filter(|r| !r.trim().is_empty() && !stopped(r)))).unwrap_or_default().to_owned();
     let edits: Vec<&str> = more["activity"]["files"].as_array().map(|fs| fs.iter().filter_map(Value::as_str).take(5).collect()).unwrap_or_default();
     let checks = match (task.checks.as_str(), task.has_checks) {
         ("passed", _) => "passed".to_owned(),
@@ -504,7 +558,7 @@ pub fn continuation(db: &mut Board, id: u32, doc: Option<&Doc>, switched: bool) 
     ensure!(CAP >= used + 100, "There is too little room left for the handoff itself. Shorten the task's prompt");
     let room = CAP - used;
     let body = if !written.trim().is_empty() {
-        let full = format!("Written handoff:\n{}", portable(&written));
+        let full = format!("Written handoff:\n{}", portable(strip_bom(&written)));
         if full.chars().count() <= room {
             full
         } else if let (Some(d), Some(distilled)) = (doc, section(&written)) {
@@ -697,6 +751,146 @@ mod tests {
         assert!(!section.contains("sk-start1234567890abcdef"));
         assert!(!section.contains("ghp_end1234567890abcdefghij"));
         assert!(section.contains("[redacted]"));
+    }
+
+    // A task started from a doc is given the section's own text, whole, and nothing after it.
+    #[test]
+    fn a_prompt_section_keeps_its_code_blocks_and_ends_at_the_next_heading() {
+        let ends = "```\ncargo test\n```\n\nThen fix it.\n\n```\ncargo run\n```";
+        let inner = "Run this:\n\n```sh\n# all of it\ncargo test\n```\n\nThen stop.";
+        let spoken = "```cargo test``` must pass.\n\nThen stop.";
+        for (body, wanted) in [
+            (ends.to_owned(), ends),
+            (inner.to_owned(), inner),
+            (spoken.to_owned(), spoken),
+            (format!("```\n{spoken}\n```"), spoken),
+            (format!("````md\n{inner}\n````"), inner),
+            (format!("```text\n{inner}\n```"), inner),
+            (format!("~~~\n{inner}\n~~~"), inner),
+        ] {
+            let doc = format!("# Doc\n\n```npm test``` passes.\n\n## Handoff prompt\n\n{body}\n\n## History\nOld.\n");
+            assert_eq!(section(&doc).as_deref(), Some(wanted), "{body}");
+            assert_eq!(section(&doc.replace('\n', "\r\n")).as_deref(), Some(wanted), "with CRLF: {body}");
+        }
+        for empty in ["", "```\n```", "\n \n"] {
+            assert_eq!(section(&format!("## Handoff prompt\n{empty}\n## Next\nText\n")), None, "{empty:?}");
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_hides_no_heading() {
+        assert_eq!(title_of("\u{feff}# Drawers\n", "2026-12-01-x.md"), "Drawers");
+        assert_eq!(section("\u{feff}## Handoff prompt\nSort them.\n").as_deref(), Some("Sort them."));
+        let (whole, section) = prompt_of(Path::new("C:/work/site/docs/handoffs/x.md"), "\u{feff}# Drawers\n");
+        assert_eq!((whole.as_str(), section), ("<!-- handoff: C:/work/site/docs/handoffs/x.md -->\n# Drawers\n", false));
+    }
+
+    #[test]
+    fn a_doc_is_found_by_its_own_name_before_any_other() {
+        let (_tmp, db) = board();
+        let folder = dir(&db.project);
+        fs::create_dir_all(&folder).unwrap();
+        let mut names = vec!["2026-12-01-plan.md", "2026-12-01-plan.md.md"];
+        if cfg!(not(windows)) {
+            names.push("2026-12-01-Plan.md");
+        }
+        // The one written last is listed first.
+        for (at, name) in names.iter().enumerate() {
+            fs::write(folder.join(name), "# Plan\n").unwrap();
+            let file = fs::File::options().write(true).open(folder.join(name)).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_790_000_000 + at as u64)).unwrap();
+        }
+        for (said, wanted) in [
+            ("2026-12-01-plan.md", "2026-12-01-plan.md"),
+            ("2026-12-01-plan", "2026-12-01-plan.md"),
+            ("docs/handoffs/2026-12-01-plan.md.md", "2026-12-01-plan.md.md"),
+        ] {
+            assert_eq!(named(&db.project, said).unwrap().name, wanted, "{said}");
+        }
+        assert!(named(&db.project, "2026-12-01-PLAN.MD").unwrap().name.eq_ignore_ascii_case("2026-12-01-plan.md"));
+        for said in ["", "..", "../2026-12-01-plan.md", "/2026-12-01-plan.md", "docs/handoffs/"] {
+            assert!(named(&db.project, said).is_err(), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_doc_with_no_date_has_the_day_it_was_written_by_this_computers_clock() {
+        let (_tmp, db) = board();
+        let file = dir(&db.project).join("undated.md");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "Notes\n").unwrap();
+        for hour in 0..24 {
+            let at = 1_790_000_000 + hour * 3600;
+            let open = fs::File::options().write(true).open(&file).unwrap();
+            open.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at)).unwrap();
+            drop(open);
+            assert_eq!(list(&db.project)[0].day, db.day(at as i64).unwrap(), "written at {at}");
+        }
+    }
+
+    // One turn of a task that runs: what its session was given and how the turn ended.
+    fn turn(db: &mut Board, id: u32, attempt: u32, prompt: &str, reply: &str) {
+        for (prompt, reply) in [(Some(prompt), None), (None, Some(reply))] {
+            assert!(db.hooked(id, attempt, &Hooked { prompt, reply, ..Hooked::default() }).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_first_prompt_reported_with_other_blanks_is_no_follow_up() {
+        let (_tmp, mut db) = board();
+        let long = "Sort the drawers:\r\n\tbiggest first\r\n".repeat(400);
+        for prompt in ["Sort the drawers:\r\n\tbiggest first\r\n", long.as_str()] {
+            let id = seed_task(&mut db, prompt);
+            let attempt = db.claim(Some(id)).unwrap().attempt;
+            turn(&mut db, id, attempt, &prompt.replace("\r\n", "\n").replace('\t', "    "), "Sorted.");
+            turn(&mut db, id, attempt, "Label them too", "Labelled.");
+            assert_eq!(follow_ups(&db, id, prompt).unwrap(), ["Label them too"]);
+        }
+    }
+
+    // What the board writes for a turn that stopped on an error is not the session's answer.
+    #[test]
+    fn a_stop_at_a_limit_does_not_replace_the_last_answer() {
+        for stop in [
+            "Claude stopped at the weekly limit: resets Dec 28, 8pm",
+            "Codex stopped at a usage limit",
+            "Stopped on an error: server_error",
+            "Stopped on an error:",
+            "Stopped on a billing or subscription problem: payment required",
+        ] {
+            let (_tmp, mut db) = board();
+            let id = seed_task(&mut db, "Build the parser");
+            let attempt = db.claim(Some(id)).unwrap().attempt;
+            turn(&mut db, id, attempt, "Build the parser", "Codex stopped at the third test.\nThe parser is half done.");
+            turn(&mut db, id, attempt, "Go on", stop);
+            let out = continuation(&mut db, id, None, true).unwrap();
+            assert!(out.contains("Latest assistant reply:\nCodex stopped at the third test.\nThe parser is half done."), "{stop}: {out}");
+        }
+    }
+
+    #[test]
+    fn a_snippet_of_the_summary_stays_on_one_line() {
+        let cut = one_line(&"word ".repeat(100), 120);
+        assert!(!cut.contains('\n') && cut.contains("omitted") && cut.chars().count() <= 120, "{cut:?}");
+    }
+
+    // A doc that could not leave the list is not in the archive either.
+    #[cfg(windows)]
+    #[test]
+    fn a_doc_held_open_elsewhere_is_not_left_in_both_places() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_tmp, mut db) = board();
+        let file = dir(&db.project).join("2026-12-01-plan.md");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "# Plan\n").unwrap();
+        // Open for reading, and shared for reading only.
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        archive(&mut db, "2026-12-01-plan.md").unwrap_err();
+        let left = fs::read_dir(dir(&db.project).join("archive")).unwrap().count();
+        assert_eq!((file.exists(), left), (true, 0));
+        drop(held);
+        let (_, to) = archive(&mut db, "2026-12-01-plan.md").unwrap();
+        assert_eq!((to.as_str(), file.exists()), ("docs/handoffs/archive/2026-12-01-plan.md", false));
     }
 
     #[test]

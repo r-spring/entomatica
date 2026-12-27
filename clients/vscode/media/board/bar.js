@@ -33,11 +33,13 @@ const eaBar = el("div", { cls: "vs ea-bar", role: "region", ariaLabel: "Entomati
   Entomatica.logo(), el("strong", { text: "Entomatica" }), eaPalette, eaBack, eaCounts, eaUndo, eaFinishClean, el("span", { cls: "sp" }),
   eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs, eaSearch, eaSettings);
 boardRoot.before(eaBar);
-// Extra actions and large fonts may wrap. Reserve only the height actually drawn.
+// Extra actions and large fonts may wrap. Reserve only the height actually drawn, for the bar and the banner under it.
 if (typeof ResizeObserver === "function") {
-  new ResizeObserver(() => {
-    if (!eaBar.hidden) boardRoot.style.setProperty("--header-height", eaBar.offsetHeight + "px");
-  }).observe(eaBar, { box: "border-box" });
+  const heights = new ResizeObserver(() => {
+    if (!eaBar.hidden) document.body.style.setProperty("--header-height", eaBar.offsetHeight + "px");
+    document.body.style.setProperty("--newer-height", newerBar.offsetHeight + "px");
+  });
+  for (const bar of [eaBar, newerBar]) heights.observe(bar, { box: "border-box" });
 }
 
 const eaTools = [eaHorizonBtn, eaNotifBtn, eaChatBtn, eaPrs].filter(Boolean);
