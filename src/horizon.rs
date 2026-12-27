@@ -1,8 +1,9 @@
-//! Native in-process integration with LongHoriZen (`longhorizen-embed`).
+//! Deprecated legacy in-process integration with LongHoriZen (`longhorizen-embed`).
 //!
-//! Captures anonymized task outcome receipts on finish, discard, merge, and done when a task has
-//! attached `horizon_meta` or board preference `horizon.auto` is enabled. Never spawns Python,
-//! never calls any model/provider automatically, and warns without blocking on capture errors.
+//! Superseded by the Verified-Rust **Ento-zon** v2 native add-on (`entomatica addons`) and opt-in
+//! `entomatica measure`. Kept compatible so Finish Pass/Miss grading, `horizon checks`, existing
+//! `horizon` / `ento-zon` CLI subcommands, and the shared `~/.longhorizen` store keep working.
+//! Never spawns Python, never calls any model/provider automatically, and warns without blocking.
 
 use crate::board::{Board, Run};
 use crate::horizon_algo::{
@@ -30,6 +31,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const PREF_AUTO: &str = "horizon.auto";
+pub const DEPRECATION_NOTICE: &str = "Note: legacy built-in `entomatica horizon` (alias `ento-zon`) is deprecated in favor of the Ento-zon v2 add-on (`entomatica addons`) and `entomatica measure`. Finish Pass/Miss grading, `horizon checks`, and `~/.longhorizen` remain supported.";
 pub const FACT_META: &str = "horizon_meta";
 pub const FACT_PREDICTION: &str = "horizon_prediction";
 const FACT_SETTLED: &str = "horizon_settled";
@@ -149,6 +151,7 @@ fn parse_tid(raw: &str, ctx: &str) -> Result<u32> { raw.trim_start_matches('#').
 fn disabled_status(auto_explicit: bool) -> Value {
     json!({
         "enabled": false, "auto": false, "auto_explicit": auto_explicit,
+        "deprecated": true, "replacement": "ento.zon add-on + entomatica measure",
         "algo_policy": horizon_algo::ALGO_POLICY, "through": Value::Null,
         "buckets_with_advice": 0, "pending": 0, "pending_live": 0, "pending_live_metered": 0,
         "catalog_fresh": false, "telemetry_this_board": 0, "telemetry_episodes": 0, "active_alerts": 0,
@@ -219,6 +222,7 @@ fn status_value_cached(
     let active_alerts = precomputed_controls.map_or_else(|| cached_active_alerts(db), |list| list.iter().filter(|d| d.signal != ControlSignal::Nominal).count());
     json!({
         "enabled": true, "auto": true, "auto_explicit": auto_pref.is_some(), "grading": true,
+        "deprecated": true, "replacement": "ento.zon add-on + entomatica measure",
         "algo_policy": horizon_algo::ALGO_POLICY, "through": through,
         "buckets_with_advice": buckets_with_advice, "pending": pending,
         "pending_live": pending_live, "pending_live_metered": pending_live_metered,
@@ -499,18 +503,21 @@ fn read_prompt_flag(p: &CliArgs, usage: &str) -> Result<String> {
     fs::read_to_string(pf).with_context(|| format!("Could not read prompt file {pf}"))
 }
 
-/// CLI handler for `entomatica horizon <subcommand> ...`.
+/// CLI handler for legacy `entomatica horizon <subcommand> ...` (also aliased as `entomatica ento-zon`).
 pub fn cli_horizon(db: &mut Board, args: &[String]) -> Result<i32> {
     let Some((sub, rest)) = args.split_first() else {
-        bail!("Use horizon status|toggle|preview|advise|control|insights|backfill|checks|grade|queue|local|attach|brief|pending|review|suggest ...");
+        bail!("{DEPRECATION_NOTICE}\nLegacy subcommands: horizon status|toggle|preview|advise|control|insights|backfill|checks|grade|queue|local|attach|brief|pending|review|suggest ...");
     };
+    if !rest.iter().any(|a| a == "--json") {
+        eprintln!("{DEPRECATION_NOTICE}");
+    }
     let dir = horizon_dir();
     match sub.as_str() {
         "status" => {
             let p = parse_args(rest, &[], &["--json"])?;
             ensure!(p.positional.is_empty(), "Use horizon status [--json]");
             let v = status_value(db);
-            emit(p.has("--json"), &v, || format!("LongHoriZen: {} (auto={}, fresh={}, through={}, advice_buckets={}, pending={}, pending_live={}, pending_live_metered={})",
+            emit(p.has("--json"), &v, || format!("Long Horizon (legacy, deprecated; use Ento-zon v2 add-on + `entomatica measure`): {} (auto={}, fresh={}, through={}, advice_buckets={}, pending={}, pending_live={}, pending_live_metered={})",
                 if v["enabled"] == true { "enabled" } else { "off" }, v["auto"], v["catalog_fresh"],
                 v["through"].as_i64().map_or_else(|| "none".into(), |n| n.to_string()),
                 v["buckets_with_advice"], v["pending"], v["pending_live"], v["pending_live_metered"]))?;
@@ -665,7 +672,7 @@ pub fn cli_horizon(db: &mut Board, args: &[String]) -> Result<i32> {
             let report = backfill_settled_tasks(db, &dir)?;
             emit(p.has("--json"), &report, || format!("LongHoriZen backfill: captured {} new settled task(s), skipped {} already recorded ({} errors).", report["captured"], report["skipped"], report["errors"]))?;
         }
-        other => bail!("Unknown horizon subcommand {other:?}. Use status, toggle, preview, advise, control, insights, backfill, grade, queue, local, attach, brief, pending, review, or suggest"),
+        other => bail!("Unknown horizon subcommand {other:?}. Use status, toggle, preview, advise, control, insights, backfill, checks, grade, queue, local, attach, brief, pending, review, or suggest\n{DEPRECATION_NOTICE}"),
     }
     Ok(0)
 }
@@ -1331,5 +1338,15 @@ mod tests {
         ]);
         assert_eq!(folded.len(), 1);
         assert_eq!((folded[0].verdict.as_deref(), folded[0].checks_failed, folded[0].interrupted), (Some("pass"), 1, false));
+    }
+
+    #[test]
+    fn disabled_status_and_notice_point_to_ento_zon_and_measure() {
+        let st = disabled_status(false);
+        assert_eq!(st["deprecated"], true);
+        assert_eq!(st["replacement"], "ento.zon add-on + entomatica measure");
+        assert!(DEPRECATION_NOTICE.contains("Ento-zon v2"));
+        assert!(DEPRECATION_NOTICE.contains("entomatica measure"));
+        assert!(DEPRECATION_NOTICE.contains("horizon checks"));
     }
 }

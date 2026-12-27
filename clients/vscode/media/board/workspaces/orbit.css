@@ -5,7 +5,7 @@
  * Changed: native CSS nesting, containment on map/inspector/rows.
  */
 .orb-work { height: 100%; display: grid; grid-template-columns: minmax(0, 1fr) clamp(318px, 28%, 440px); min-height: 512px; }
-.orb-map { position: relative; isolation: isolate; min-width: 0; overflow: clip; display: grid; grid-template-rows: auto minmax(0, 1fr) 44px; padding: var(--w-gutter); contain: layout style paint;
+.orb-map { position: relative; isolation: isolate; min-width: 0; overflow: clip; display: grid; grid-template-rows: auto minmax(0, 1fr) auto 40px; padding: var(--w-gutter); contain: layout style paint;
   background: radial-gradient(ellipse 55% 65% at 50% 49%, color-mix(in srgb, var(--w-accent) 11%, transparent), transparent),
     radial-gradient(ellipse 70% 80% at 0% 105%, color-mix(in srgb, var(--w-running) 11%, transparent), transparent),
     radial-gradient(ellipse 75% 85% at 102% 0%, color-mix(in srgb, var(--w-queued) 11%, transparent), transparent); }
@@ -19,11 +19,17 @@
 .orb-grid { overflow: visible; fill: none; stroke: var(--w-accent); opacity: .88; }
 .orb-ring { stroke-opacity: .12; } .orb-guide { stroke-opacity: .36; stroke-dasharray: 1 5; } .orb-path { stroke-opacity: .4; stroke-dasharray: 6 4; }
 .orb-links { overflow: visible; } .orb-link { stroke: var(--w-running); stroke-opacity: .6; fill: none; stroke-width: 1.55; &.on { stroke: var(--w-needs-input); stroke-opacity: .94; stroke-width: 2; } }
-.orb-center { pointer-events: none; position: absolute; width: clamp(104px, 18%, 158px); aspect-ratio: 1; top: 50%; left: 50%; transform: translate(-50%, -50%);
-  display: grid; place-items: center; border-radius: 100%; background: radial-gradient(ellipse at 35% 28%, var(--w-panel), var(--w-background) 74%);
-  box-shadow: 0 0 45px var(--w-spot), inset 0 0 0 1px var(--w-spot); svg { position: absolute; width: 100%; height: 100%; inset: 0; } }
-.orb-total { display: flex; flex-direction: column; justify-content: center; align-items: center; font-size: .93em; line-height: 1.3; color: var(--w-muted);
-  strong { color: var(--w-ink); font-weight: 550; letter-spacing: -.055em; font-size: 2.7em; line-height: 1.04; font-variant-numeric: tabular-nums; } }
+.orb-center { pointer-events: auto; position: absolute; width: clamp(148px, 28%, 240px); top: 50%; left: 50%; transform: translate(-50%, -50%);
+  display: grid; place-items: center; z-index: 2; }
+.orb-hub { width: 100%; .orb-planet { width: 54px; height: 54px; box-shadow: 0 0 0 8px color-mix(in srgb, var(--tone) 12%, transparent), 0 0 36px color-mix(in srgb, var(--tone) 34%, transparent); }
+  &.selected { .orb-planet { background: var(--tone); color: var(--w-background); outline: 1px solid var(--tone); outline-offset: 6px; } .orb-title { color: var(--tone); } } }
+.orb-roots { display: flex; align-items: center; gap: 6px; overflow-x: auto; padding: 6px 2px 2px; border-top: 1px solid var(--w-rule); z-index: 1; }
+.vs .ws-btn.orb-root { flex: none; max-width: 230px; min-height: 28px; padding: 3px 8px; gap: 6px; font-size: 12px; border: 1px solid var(--w-rule); border-radius: 999px;
+  background: color-mix(in srgb, var(--w-surface) 82%, transparent); color: var(--w-ink);
+  .ic { width: 13px; height: 13px; color: var(--tone); }
+  &.on { border-color: var(--tone); background: color-mix(in srgb, var(--tone) 16%, var(--w-surface)); } }
+.orb-root-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.orb-root-kids { flex: none; padding: 0 5px; border-radius: 999px; font: 600 11px var(--w-mono); color: var(--w-accent); background: color-mix(in srgb, var(--w-accent) 16%, transparent); }
 .orb-node { position: absolute; transform: translate(-50%, -50%); height: 46px; width: clamp(104px, 23%, 213px); pointer-events: auto;
   &:is(.selected, :focus-within, :hover) { z-index: 1; }
   &.selected { .orb-planet { box-shadow: 0 0 0 11px color-mix(in srgb, var(--tone) 13%, transparent), 0 0 45px color-mix(in srgb, var(--tone) 48%, transparent); } .orb-title { color: var(--tone); } } }
@@ -56,13 +62,13 @@
 @container (max-width: 810px) {
   .orb-work { display: block; height: auto; min-height: 100%; } .orb-map { height: clamp(450px, 68vh, 640px); padding: 10px; overflow: hidden; }
   .orb-inspector { padding: 16px 20px; border-left: 0; border-top: 1px solid var(--w-rule); .ws-info { border: 0; padding-top: 0; gap: 10px; } .ws-heading { font-size: 1.35em; } }
-  .orb-switch .ws-btn { padding: 4px 7px; } .orb-center { width: 88px; } .orb-total strong { font-size: 2em; }
+  .orb-switch .ws-btn { padding: 4px 7px; } .orb-center { width: 36%; } .orb-hub .orb-planet { width: 40px; height: 40px; }
   .orb-node { height: 34px; width: 28%; } .orb-planet { width: 34px; height: 34px; } .vs .orb-planet .ic { width: 18px; height: 18px; } .orb-pages { font-size: 12px; }
 }
 @container (max-width: 575px) {
   .orb-toolbar { padding-inline: 0; h1 { font-size: 1.1em; } } .orb-switch .ic, .orb-key, .orb-sub { display: none; }
   .orb-map { height: 430px; padding: 7px; } .orb-node { width: 33%; } .orb-label { padding: 2px; }
-  .orb-title { font-size: 13px; } .orb-center { width: 70px; } .orb-total { font-size: 12px; } .orb-pages { justify-content: space-between; }
+  .orb-title { font-size: 13px; } .orb-center { width: 46%; } .orb-pages { justify-content: space-between; }
 }
 @media (max-height: 735px) and (min-width: 811px) {
   .orb-map { padding-block: 10px; } .orb-planet { width: 36px; height: 36px; } .orb-node { height: 36px; } .orb-target { gap: 5px; } .orb-title { font-size: .9em; } .orb-sub { display: none; }

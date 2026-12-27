@@ -31,6 +31,51 @@ that terminal, where you can watch it. Closing the terminal ends it.
 
 Only you can run these. A session on the board cannot, except for `describe` and `fields`.
 
+## Opt-in pilot quickstart (one provider at a time)
+
+Nothing runs or records until you explicitly start it and type `START MEASURING`. To pilot measurement cleanly without mixing unreviewed formats right away, start with one provider at a time:
+
+1. **Inspect what will be read first** (starts nothing and reads no session):
+
+   ```sh
+   entomatica measure describe
+   entomatica measure fields
+   ```
+
+2. **Start a focused single-provider pilot** in your project folder (keep the terminal open while piloting; closing it or pressing Ctrl+C stops measurement):
+
+   ```sh
+   # Codex (compared versions; reads session rollout transcripts)
+   entomatica measure start --provider codex --read-transcripts --count-starts --keep 30
+
+   # Claude (compared versions; reads transcripts and subagent transcripts)
+   entomatica measure start --provider claude --read-transcripts --count-starts --keep 30
+
+   # Antigravity (does not state a version; requires --read-transcripts and --allow-unreviewed)
+   entomatica measure start --provider antigravity --read-transcripts --count-starts --allow-unreviewed --keep 30
+
+   # Grok (reads usage.json and events.jsonl, not transcripts; requires --allow-unreviewed)
+   entomatica measure start --provider grok --count-starts --allow-unreviewed --keep 30
+   ```
+
+   Review the printed permission summary and type `START MEASURING` to confirm.
+
+3. **Pair cost with outcomes as tasks finish** so the pilot records accepted results, not tokens alone:
+
+   ```sh
+   entomatica measure verdict <ID> pass
+   entomatica measure tag <ID> correction
+   ```
+
+4. **Check completeness before adding another provider**:
+
+   ```sh
+   entomatica measure status
+   entomatica measure export
+   ```
+
+   Confirm `is_complete`, check for gaps or unmeasured subagents, and optionally export NDJSON (`entomatica measure export --events`) to validate with the standalone `ento-zon` CLI (`ento-zon validate --stdin`, `ento-zon summarize --stdin`) or migrate to the **Ento-zon** v2 native add-on ([docs/addons.md](addons.md)). Repeat `--provider` once the first provider's readings look clean, or clear kept data at any time with `entomatica measure delete`.
+
 ## What you allow
 
 Each permission is separate, and nothing is on unless you choose it.

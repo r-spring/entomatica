@@ -1,10 +1,13 @@
-//! Pure, zero-I/O, zero-float Long-Horizon control and model-routing algorithm (`horizon-control-v1`).
+//! Legacy pure, zero-I/O, zero-float Long Horizon control and model-routing algorithm (`horizon-control-v1`).
 //!
-//! Grounded in the empirical LongHoriZen studies (`Card-Study.md`, `DELIVERY-STUDY.md`,
-//! `Research-Hub.md`, `ROADMAP.md`): deterministic local checks before paid model calls,
-//! pre-execution-only classification, turn-4 long-tail checkpoints, single-retry circuit breaking,
-//! and integer ECTA selection subject to Laplace quality floor >= 70% (`starts >= 5`) and live
-//! capacity headroom (`remaining_pct > 5`). Advisory/shadow-logged only; never calls models.
+//! Deprecated built-in surface kept for compatibility during migration to the Verified-Rust
+//! Ento-zon v2 native add-on (`ento-zon-validate`, `ento-zon-select`, `ento-zon-plan`) and
+//! `entomatica measure`. Grounded in the empirical LongHoriZen studies (`Card-Study.md`,
+//! `DELIVERY-STUDY.md`, `Research-Hub.md`, `ROADMAP.md`): deterministic local checks before paid
+//! model calls, pre-execution-only classification, turn-4 long-tail checkpoints, single-retry
+//! circuit breaking, and integer ECTA selection subject to Laplace quality floor >= 70%
+//! (`starts >= 5`) and live capacity headroom (`remaining_pct > 5`). Advisory/shadow-logged only;
+//! never calls models.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

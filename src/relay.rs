@@ -47,9 +47,9 @@ const AUTH_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BUDGET_KEYS: [&str; 7] = ["tokenBudget", "token_budget", "budget", "maxTokens", "max_tokens", "timeBudget", "time_budget"];
 const ASKS: [&str; 6] = ["thread/start", "thread/name/set", "turn/start", "turn/interrupt", "thread/goal/get", "thread/goal/set"];
 /// Server notices forwarded to owners; first 3 are critical and bypass `LOOKED`.
-const NOTICES: [&str; 16] = [
+const NOTICES: [&str; 17] = [
     "\"turn/completed\"", "\"serverRequest/resolved\"", "\"thread/closed\"", "\"turn/started\"",
-    "\"thread/status/changed\"", "\"thread/goal/updated\"", "\"thread/goal/cleared\"", "/requestApproval\"",
+    "\"thread/status/changed\"", "\"thread/goal/updated\"", "\"thread/goal/cleared\"", "\"thread/name/updated\"", "/requestApproval\"",
     "\"item/tool/requestUserInput\"", "\"item/tool/requestOptionPicker\"", "\"item/tool/requestSetupCodexContextPicker\"",
     "\"item/plan/requestImplementation\"", "\"mcpServer/elicitation/request\"", "\"execCommandApproval\"",
     "\"applyPatchApproval\"", "\"agentMessage\"",

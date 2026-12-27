@@ -104,7 +104,7 @@ Sessions, Models, Helpers, Accounts & Parity
   pref [KEY [--value V|--value-file F|--clear]]
   chat post|read ... | claim|claim-tree|transfer|request-takeover|approve|deny ...
   subagent brief|gate|hooks|roles | profiles list|show|save|delete|verify|templates|apply|check ...
-  plans list|preview|approve|run|archive|resolve-path|plan-first|dag ... | horizon ...
+  plans list|preview|approve|run|archive|resolve-path|plan-first|dag ... | horizon (legacy; alias: ento-zon) ...
 
 Example: entomatica init 3; entomatica add --worktree --provider claude --place held --prompt \"Review\" \"Nav\"; entomatica start next
 Only run a program you trust. A worktree separates changes, it is not a sandbox.";
@@ -2385,7 +2385,7 @@ fn command() -> Result<u8> {
         "profiles" => cmd_profiles(&mut db, args)?,
         "plans" | "plan" => cmd_plans(&mut db, args)?,
         "helpers" => return cmd_helpers(&db, args),
-        "horizon" => {
+        "horizon" | "ento-zon" => {
             let strings: Vec<String> = args.iter().map(|a| a.to_str().context("Arguments must be text").map(str::to_owned)).collect::<Result<_>>()?;
             if !strings.first().is_some_and(|s| HORIZON_READONLY.contains(&s.as_str())) { user_only("changes LongHoriZen settings or records")?; }
             if own_checked()?.is_some() {

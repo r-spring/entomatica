@@ -15,10 +15,10 @@ function updateTableBody(model, mode, slots) {
     const done = g.key === "done";
     if (done && all && g.cards.length) items.push({ kind: "fold", key: "fold:done", sig: `f:${g.all.length}:${boardUi.doneOpen ? 1 : 0}`, count: g.all.length, open: !!boardUi.doneOpen });
     if (done && all && !boardUi.doneOpen) continue;
-    const trees = localTreeLayout(g.cards, model.treeIndex);
+    const trees = localTreeLayout(g.cards, model.treeIndex), nowOn = partOn("table.now");
     for (const t of g.cards) {
-      const tree = trees.get(t.id) || null, kid = (tree?.depth || 0) > 0;
-      items.push({ kind: "row", key: `r:${t.id}`, sig: summarySig(t, { kid, narrow: !wide, tree }), t, kid, tree });
+      const tree = trees.get(t.id) || null, kid = (tree?.depth || 0) > 0, subOpen = boardUi.subtasks[t.id] === 1;
+      items.push({ kind: "row", key: `r:${t.id}`, sig: `${summarySig(t, { kid, narrow: !wide, tree })}|so${subOpen ? 1 : 0}|tn${nowOn ? 1 : 0}`, t, kid, tree, subOpen, nowOn });
       if (t.id === boardUi.sel) { items.push({ kind: "card", key: `x:${t.id}`, sig: openCardSig(t, cardOpts), t }); noteVisibleCard(t); }
     }
   }
@@ -34,7 +34,15 @@ function updateTableBody(model, mode, slots) {
     const wrap = (cls, node) => (wide ? el("tr", { cls }, el("td", { colSpan: 6 }, node)) : el("li", { cls }, node));
     reconcileKeyed(ts.list, items, (it) => it.key, (it) => it.sig, (it) => {
       if (it.kind === "fold") return wrap("tb-fold", groupHead("done", it.count, () => setUi({ doneOpen: !boardUi.doneOpen }), it.open));
-      if (it.kind === "row") return wide ? summaryCells(summaryOf(it.t), { kid: it.kid, tree: it.tree }) : summaryRow(summaryOf(it.t), { narrow: true, kid: it.kid, tree: it.tree });
+      if (it.kind === "row") {
+        if (!wide) return summaryRow(summaryOf(it.t), { narrow: true, kid: it.kid, tree: it.tree });
+        const m = summaryOf(it.t);
+        // Keep blockers in one place (Now column) instead of duplicating Waits for in Task too.
+        if (it.nowOn && waiting(it.t)) m.chips = m.chips.filter((c) => c.dataset.part !== "card.waitsFor");
+        const tr = summaryCells(m, { kid: it.kid, tree: it.tree });
+        tr.dataset.subOpen = it.subOpen ? "1" : "0";
+        return tr;
+      }
       const agent = !!BoardAgents.sig(it.t.id), prev = ts.cardCache;
       if (prev && prev.id === it.t.id && prev.wide === wide && !prev.agent && !agent && prev.node.parentNode === ts.list
         && typeof patchOpenCard === "function" && patchOpenCard(prev.inner, it.t, cardOpts)) return prev.node;

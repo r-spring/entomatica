@@ -1,7 +1,9 @@
-// Long Horizon, on the New task form and board top bar, while `entomatica.experimental.longHorizon`
+// Legacy Long Horizon (deprecated in favor of the Ento-zon v2 native add-on and `entomatica measure`),
+// on the New task form and board top bar, while `entomatica.experimental.longHorizon`
 // is on (`state.longHorizon`). Adapted from r-spring/entomatical (development/entomatica at
 // 1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee, GNU GPL version 3): media/board/compose.js,
 // accounts.js, form.js, board.js. Changed: shared dialogBox/dataTable/rpcGate; persisted labels.
+const lhDeprecationCopy = "Legacy Long Horizon is deprecated. Migrate to the Ento-zon v2 add-on (Settings → Add-ons or entomatica addons) and opt-in entomatica measure. Finish Pass/Miss grading, horizon checks, and ~/.longhorizen remain supported.";
 let horizonRequest, horizonAttachment = savedDrafts.horizon && typeof savedDrafts.horizon === "object" ? savedDrafts.horizon : undefined;
 const horizonSaves = new Map(), lhPreviewGate = rpcGate(), lhBackfillGate = rpcGate();
 const horizonPrefix = "\n\n[Long Horizon v1]\n", horizonSuffix = "\n[/Long Horizon]";
@@ -136,7 +138,8 @@ function previewHorizonCase(reply) {
     horizonSaves.set(`local:${data.requestId}`, { requestId: data.requestId, kind: "local", owner: box.dlg, settle(ok) { done(ok); if (ok && box.dlg.open) box.close(); } });
     send("longHorizonLocal", data);
   });
-  const box = dialogBox("horizon-case", "Long Horizon", [
+  const box = dialogBox("horizon-case", "Long Horizon (Legacy)", [
+    el("div", { cls: "lh-dep", text: lhDeprecationCopy }),
     el("details", {}, el("summary", { text: "Original prompt" }), el("pre", { text: original })), local,
     el("details", {}, el("summary", { text: "Case and question settings" }), el("div", { cls: "row" }, controls),
       el("div", { cls: "row" }, el("label", {}, count, "Short count"), el("span", { text: countHint })),
@@ -165,14 +168,14 @@ function previewHorizonCase(reply) {
   box.open(); (local.open ? local.querySelector("select") : plan).focus();
 }
 
-const horizonComposer = asPart("horizon.composer", button("Long Horizon", requestHorizonCase, "", "b-sec"));
+const horizonComposer = asPart("horizon.composer", button("Long Horizon (Legacy)", requestHorizonCase, "Legacy Long Horizon case helper (deprecated — use the Ento-zon v2 add-on and entomatica measure).", "b-sec"));
 horizonComposer.hidden = true; horizonComposer.classList.add("horizon-btn");
 composerBox.querySelector(".cmp-h h3").after(horizonComposer);
 promptBox.addEventListener("input", () => { horizonComposer.disabled = !promptBox.value.trim(); });
 const lhPillDot = el("span", { cls: "lh-dot" }), lhPillSwText = el("span", { text: "Off" }), lhPillBadge = el("span", { cls: "lh-badge", hidden: true });
-const lhPillSw = el("button", { type: "button", cls: "lh-sw", title: "Turn Long Horizon passive data accumulation On or Off for this workspace.", attr: { "aria-pressed": "false" }, onclick: () => send("longHorizonToggle", { on: !horizonAutoOn() }) }, lhPillDot, lhPillSwText);
-const lhPillOpen = el("button", { type: "button", cls: "lh-open", ariaLabel: "Long Horizon", title: "Open Long Horizon status, active control signals, accumulated telemetry, and routing insights.", onclick: () => openHorizonInspector() }, el("span", { text: "Long Horizon" }), lhPillBadge);
-const horizonPill = el("div", { cls: "lh-pill", hidden: true, role: "group", ariaLabel: "Long Horizon" }, lhPillSw, lhPillOpen);
+const lhPillSw = el("button", { type: "button", cls: "lh-sw", title: "Turn legacy Long Horizon passive data accumulation On or Off for this workspace (deprecated — migrate to Ento-zon v2 add-on & entomatica measure).", attr: { "aria-pressed": "false" }, onclick: () => send("longHorizonToggle", { on: !horizonAutoOn() }) }, lhPillDot, lhPillSwText);
+const lhPillOpen = el("button", { type: "button", cls: "lh-open", ariaLabel: "Long Horizon (Legacy)", title: "Open legacy Long Horizon inspector (deprecated — migrate to Ento-zon v2 add-on & entomatica measure).", onclick: () => openHorizonInspector() }, el("span", { text: "Long Horizon (Legacy)" }), lhPillBadge);
+const horizonPill = el("div", { cls: "lh-pill", hidden: true, role: "group", ariaLabel: "Long Horizon (Legacy)" }, lhPillSw, lhPillOpen);
 const horizonButton = horizonPill, horizonTopControl = () => horizonPill;
 
 let lhInspectorDialog = null, lhInspectorBody = null, lhInspectorMsg = null, lhInspectorAllProjects = false, lhLastInsights = null, lhDrawnStatus, lhBackfillNote = "";
@@ -186,6 +189,7 @@ function renderHorizonInspector() {
   const gaps = Array.isArray(ins?.top_evidence_gaps) ? ins.top_evidence_gaps : [], rows = Array.isArray(ins?.model_scorecard) ? ins.model_scorecard.slice(0, 8) : [];
   const sec = (t, b) => el("div", { cls: "lh-sec" }, el("h3", { text: t }), b);
   lhInspectorBody.replaceChildren(
+    el("div", { cls: "lh-dep", text: lhDeprecationCopy }),
     el("div", { cls: "lh-kpis" }, [
       ["Passive Capture", st.auto ? "On" : "Off"], ["Settled Episodes", ins ? ins.settled_episodes : (st.telemetry_this_board ?? 0)],
       ["Metered / Graded", ins ? `${ins.metered_episodes} / ${ins.verdict_episodes}` : `${st.pending_live_metered ?? 0} live`],
@@ -218,11 +222,11 @@ function openHorizonInspector() {
     if (!lhBackfillGate.start("backfill", "longHorizonBackfill", { allProjects: lhInspectorAllProjects })) return;
     backfillBtn.disabled = true; lhInspectorMsg.textContent = "Backfilling settled tasks idempotently…";
   }, "Capture already-completed tasks on this board into passive telemetry without duplicates.", "b-sec");
-  const box = dialogBox("lh-inspector", "Long Horizon", [lhInspectorBody, el("div", { cls: "lh-foot" }, backfillBtn, scopeBtn,
+  const box = dialogBox("lh-inspector", "Long Horizon (Legacy)", [lhInspectorBody, el("div", { cls: "lh-foot" }, backfillBtn, scopeBtn,
     button("Refresh", () => { lhInspectorMsg.textContent = "Refreshing…"; send("longHorizonInsights", { allProjects: lhInspectorAllProjects }); }, "Reload passive telemetry and live control signals.", "b-sec"),
     button("Copy Live Review Cmd", () => send("longHorizonResume", { live: true }), "Copy the LongHoriZen review command to run in the separate LongHoriZen repository.", "b-sec"),
     el("span", { cls: "sp" }), lhInspectorMsg)], {
-    headerExtra: [el("span", { cls: "lh-tag", text: state.horizon?.algo_policy || "horizon-control-v1" }), el("span", { cls: "lh-tag", text: "Experimental · Zero-LLM Passive" }), toggleBtn],
+    headerExtra: [el("span", { cls: "lh-tag", text: state.horizon?.algo_policy || "horizon-control-v1" }), el("span", { cls: "lh-tag dep", text: "Legacy · Deprecated" }), toggleBtn],
     onClose: () => { lhBackfillGate.reset(); lhInspectorDialog = lhInspectorBody = lhInspectorMsg = null; box.dlg.remove(); },
   });
   box.header.classList.add("lh-head"); box.dlg.setAttribute("aria-label", "Long Horizon Inspector");

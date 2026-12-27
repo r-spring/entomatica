@@ -1742,11 +1742,13 @@ fn take(tx: &Connection, id: u32, attempt: u32, h: &Hooked) -> Result<bool> {
     if let Some(todos) = &h.todos { set_fact(tx, id, "todos", &todos.to_string())?; }
     if let Some(step) = &h.step { add_step(tx, id, step)?; }
     if let Some(title) = h.title.as_deref() {
-        let (cur, unnamed): (String, bool) = tx.prepare_cached("SELECT title,EXISTS(SELECT 1 FROM facts f WHERE f.task=tasks.id AND f.key='untitled') FROM tasks WHERE id=?1")?.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (cur, provider, unnamed): (String, String, bool) = tx.prepare_cached("SELECT title,provider,EXISTS(SELECT 1 FROM facts f WHERE f.task=tasks.id AND f.key='untitled') FROM tasks WHERE id=?1")?.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         if unnamed && cur != title {
             exec_c(tx, "UPDATE tasks SET title=?1 WHERE id=?2", params![title, id])?;
             insert_event(tx, id, "title", title)?;
-            add_step(tx, id, &Step { text: format!("Titled by Claude Code: {title}"), fold: None })?;
+            let who = match provider.as_str() { "claude" => "Claude Code", "codex" => "Codex", "grok" => "Grok", "antigravity" => "Antigravity", _ => "" };
+            let text = if who.is_empty() { format!("Titled: {title}") } else { format!("Titled by {who}: {title}") };
+            add_step(tx, id, &Step { text, fold: None })?;
         }
     }
     if h.tool.is_some() || h.agents != 0 || h.prompt.is_some() || h.reply.is_some() {

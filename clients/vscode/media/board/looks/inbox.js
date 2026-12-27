@@ -4,6 +4,16 @@
 // Changed: uses shared syncSummaryList() and drops dead archive/feature shims.
 const inboxRegion = (cls, key, ...kids) => el("div", { cls, data: { scroll: key } }, kids);
 const inboxNone = (text) => el("p", { cls: "none", text });
+function inboxSelectHint(model) {
+  const nextWait = model.byKey["needs-input"].cards[0], nextReview = model.byKey.review.cards[0];
+  const lead = nextWait || nextReview;
+  const cta = lead ? button(nextWait ? "Open next waiting" : "Open next review", () => openCard(lead.id), `Open #${lead.n}: ${lead.title}`, "b-pri") : null;
+  return el("div", { cls: "ib-empty" },
+    el("h3", { text: "Select a task to inspect" }),
+    el("p", { text: "Choose any task in the list to view its prompt, latest reply, changed files, and actions here. Opening details never starts or runs anything." }),
+    cta ? el("div", { cls: "acts" }, cta) : null,
+    el("p", { cls: "muted", text: "Shortcuts: J / K move between tasks, Enter opens details." }));
+}
 
 function syncInboxList(slots, model, narrow) {
   const map = slots.groupMap || (slots.groupMap = new Map()), nodes = [];
@@ -71,8 +81,9 @@ registerLook("inbox", {
       syncFilterChips(slots.chips, model, boardUi.filter, (k) => setUi({ filter: k }));
     }
     syncInboxList(slots, model, !wide);
-    const fk = wide ? (model.empty && !model.setup ? "empty" : model.tasks.length ? "select" : "blank") : "blank";
-    memoCard(slots.pane, model.open, {}, wide ? () => (model.empty && !model.setup ? [emptyState()] : model.tasks.length ? [inboxNone("Select a card.")] : []) : null, fk);
+    const nextId = model.byKey["needs-input"].cards[0]?.id || model.byKey.review.cards[0]?.id || "";
+    const fk = wide ? (model.empty && !model.setup ? "empty" : model.tasks.length ? `select:${model.counts["needs-input"]}:${nextId}` : "blank") : "blank";
+    memoCard(slots.pane, model.open, {}, wide ? () => (model.empty && !model.setup ? [emptyState()] : model.tasks.length ? [inboxSelectHint(model)] : []) : null, fk);
   },
   search: () => true, cardOverlay: (mode) => mode === "narrow", toggleOpen: false,
 });

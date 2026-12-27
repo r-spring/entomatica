@@ -1,7 +1,14 @@
-# Long Horizon: Experimental Integration, Algorithm & Methodology
+# Long Horizon: Legacy Integration, Algorithm & Methodology (Deprecated)
 
-**Policy:** `horizon-control-v1` (shadow & advisory mode; zero automatic model calls)  
-**Repository boundary:** LongHoriZen remains a separate repository for controlled studies, paired comparisons, research queues, and offline probes. Entomatica integrates only the lightweight, strictly opt-in experimental adapter (`src/horizon.rs`, `src/horizon_algo.rs`, and the synced `vendor/longhorizen/` embedding library).
+> **Deprecated:** The built-in Long Horizon surface (`entomatica.experimental.longHorizon`, `entomatica horizon` / alias `entomatica ento-zon`, `src/horizon.rs`, `src/horizon_algo.rs`, and `vendor/longhorizen/`) is deprecated in favor of:
+> - **Ento-zon v2** — the standalone Verified-Rust native add-on (`ento.zon`) built for Entomatica Add-on System v2 (`entomatica addons install` / `enable ento.zon` / `start ento.zon`; see [docs/addons.md](addons.md)), and
+> - **`entomatica measure`** — strictly opt-in, zero-PII session measurement (see [docs/measurement.md](measurement.md)).
+>
+> **Kept compatible during migration:** Finish **Pass / Miss** grading (`finish --pass`/`--miss`, done-card grading, `horizon grade`), **`entomatica horizon checks`** (GitHub check results for finished commits), all existing `entomatica horizon` (and `entomatica ento-zon`) CLI subcommands, and the shared `~/.longhorizen/` data folder remain intact.
+
+**Policy:** `horizon-control-v1` (legacy shadow & advisory mode; zero automatic model calls)
+
+**Repository boundary:** LongHoriZen remains a separate legacy repository for controlled studies, paired comparisons, research queues, and offline probes. New measurement validation, cohort selection, and Optimize Plan features live in the separate **Ento-zon** v2 add-on. Entomatica retains only this deprecated, strictly opt-in compatibility adapter (`src/horizon.rs`, `src/horizon_algo.rs`, and the synced `vendor/longhorizen/` embedding library).
 
 ---
 
@@ -94,10 +101,12 @@ Whenever `horizon.auto` is ON for a workspace, Entomatica appends anonymized `Te
 
 ---
 
-## 4. CLI & UI Reference
+## 4. Legacy CLI & UI Reference
+
+All commands below also accept the transitional alias `entomatica ento-zon <subcommand>`. For new setups, prefer `entomatica measure` ([docs/measurement.md](measurement.md)) and the **Ento-zon** v2 add-on ([docs/addons.md](addons.md)).
 
 ```bash
-# Workspace toggle & status
+# Workspace toggle & status (legacy)
 entomatica horizon status --json
 entomatica horizon toggle --on --json
 entomatica horizon toggle --off --json

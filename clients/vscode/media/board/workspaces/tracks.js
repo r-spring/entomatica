@@ -17,11 +17,11 @@ Entomatica.register({
     v.lanes = ui.region("tr-scroll", "tracks"); v.log = ui.region("tr-log", "events"); v.selected = ui.region("tr-selected", "selected");
     v.body = box("tr-rows"); v.note = text("tk-note", "", "p"); v.lanesBox = box("tr-lanes"); v.studio = box("tr-studio");
     v.cols = T.columns(ui, { host: v.studio, onsize: () => v.draw?.(), onmove: () => { v.rows.clear(); v.body.replaceChildren(); ui.redraw(); }, defs: [
-      { id: "session", name: "Session", w: ui.narrow ? 130 : 250, min: 70, fixed: true },
-      { id: "now", name: "Now", w: 170, min: 60, narrow: false, tip: "What it is at, and for how long" },
-      { id: "worked", name: "Worked", w: 74, min: 46, narrow: false, tip: "Time at work in the part of the clock that is shown" },
-      { id: "waited", name: "Waited", w: 74, min: 46, narrow: false, tip: "Time it waited for you in the part that is shown" },
-      { id: "time", name: "Timeline", min: 120, fixed: true, flex: true, head: () => v.axis },
+      { id: "session", name: "Session", w: ui.narrow ? 120 : 190, min: 70, fixed: true },
+      { id: "now", name: "Now", w: 132, min: 60, narrow: false, tip: "What it is at, and for how long" },
+      { id: "worked", name: "Worked", w: 62, min: 46, narrow: false, tip: "Time at work in the part of the clock that is shown" },
+      { id: "waited", name: "Waited", w: 62, min: 46, narrow: false, tip: "Time it waited for you in the part that is shown" },
+      { id: "time", name: "Timeline", min: 220, fixed: true, flex: true, head: () => v.axis },
     ] });
     v.follow = T.follow(ui, { go: () => { v.end = 0; ui.redraw(); }, onchange: (on) => { if (!on && !v.end) v.end = Date.now(); ui.redraw(); } });
     v.legend = T.legend(ui, { onpick: () => v.draw?.() });
@@ -33,7 +33,7 @@ Entomatica.register({
     v.dock = T.dock(ui, [{ id: "log", name: "Event log", node: v.log, flex: true, min: 220, h: 170 }, { id: "selected", name: "Selected session", node: v.selected, w: 430, min: 240, h: 240 }]);
     v.solo = ui.btn("", () => ui.set({ solo: !view.solo }), "tr-solo", null, "tr-solo"); v.soloWords = v.solo.appendChild(h("span")); v.dock.top("log").append(v.solo);
     v.lanes.append(v.cols.head, v.body, v.note, v.hair); v.lanesBox.append(v.lanes, v.follow.jump); v.follow.jump.addEventListener("wheel", (e) => { v.lanes.scrollTop += e.deltaY; }, { passive: true });
-    v.split = T.split(ui, { host: v.studio, id: "console", name: "the panes below", prop: "--tr-dock", w: 280, min: 90, max: 1100, node: v.dock.root, onsize: () => v.draw?.() });
+    v.split = T.split(ui, { host: v.studio, id: "console", name: "the panes below", prop: "--tr-dock", w: 200, min: 84, max: 1100, node: v.dock.root, onsize: () => v.draw?.() });
     v.studio.append(box("tk-bar", h("h1", {}, ui.shape(ui.def.mark), "Timeline"), v.follow.button, v.span, box("tr-step", v.prev, v.clock, v.next), v.seek, T.scopeChoice(ui), v.cols.menu), box("tr-key", v.legend.node, v.read), v.lanesBox, v.split.bar, v.dock.root);
     main.append(v.studio);
 
@@ -84,10 +84,12 @@ Entomatica.register({
       const all = T.steps(t), at = view.event ?? Date.now(), one = by < 0 ? all.findLast((s) => s.t < at) : all.find((s) => s.t > at);
       if (!one) return; const r = v.range(); view.event = one.t; if (one.t < r.a || one.t > r.b) v.hold(Math.min(r.now, one.t + r.span / 2)); ui.redraw();
     };
+    const showStatusInLabel = !v.cols.ids().includes("now");
     reconcileKeyed(v.body, tasks, (x) => x.id, (x) => `${x._sig}|${x === t ? 1 : 0}|${profile.options.color}|${v.cols.sig()}`, (x) => {
       const canvas = h("canvas", { className: "tk-lane", ariaLabel: `Timeline of ${x.title}`, attr: { role: "img" } }), lane = h("div", { className: "tr-lane", data: { lane: x.id } }, canvas);
       const swatch = T.swatch("off"), words = text("tr-now-words", ""), worked = text("tr-sum tk-num", ""), waited = text("tr-sum tk-num", "");
-      const name = ui.title(x, () => { view.event = null; ui.select(x); }, "tr-task", box("tr-label", text("", x.title, "strong"), text("tr-provider", `#${x.id} · ${ui.providerName(x)} · ${ui.names[ui.phase(x)]}`)));
+      const meta = showStatusInLabel ? `#${x.id} · ${ui.providerName(x)} · ${ui.names[ui.phase(x)]}` : `#${x.id} · ${ui.providerName(x)}`;
+      const name = ui.title(x, () => { view.event = null; ui.select(x); }, "tr-task", box("tr-label", text("", x.title, "strong"), text("tr-provider", meta)));
       const row = ui.item(x, `tr-row tk-cols${x === t ? " tr-on" : ""}`, v.cols.cells({ session: box("", name), now: box("tr-now", swatch, words), worked, waited, time: lane }));
       row.dataset.color = profile.options.color; row._time = { canvas, lane, swatch, words, worked, waited };
       return row;
@@ -98,8 +100,10 @@ Entomatica.register({
     v.now = () => {
       for (const row of v.body.children) {
         const x = v.byId.get(row.dataset.id), p = row._time; if (!x || !p) continue;
-        const st = T.nowStatus(x); if (p.swatch.dataset.k !== st.n.k) p.swatch.dataset.k = st.n.k;
-        setText(p.words, st.text); p.words.classList.toggle("tr-quiet", st.quiet);
+        const st = T.nowStatus(x), failed = x.state === "failed" || x.checks === "failed" || x.flag === "limited" || x.flag === "billing";
+        if (p.swatch.dataset.k !== st.n.k) p.swatch.dataset.k = st.n.k;
+        const label = failed && st.n.k === "off" ? (x.checks === "failed" ? "Checks failed" : x.flag === "limited" ? "Usage limit" : "Failed") : st.text;
+        setText(p.words, label); p.words.classList.toggle("tr-quiet", st.quiet && !failed); p.words.classList.toggle("tr-fail", failed);
       }
     };
     v.draw = () => {

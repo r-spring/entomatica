@@ -17,8 +17,9 @@
   div.rail { color: var(--muted); .spin { animation: none; } }
   button.rail { cursor: pointer; &.s-needs { color: var(--needs); } }
 
-  .tile { overflow: hidden; .t-h > h3 { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
-    .acts { .split { max-width: 100%; } .b { max-width: 100%; height: auto; min-height: var(--btn-h, 24px); white-space: normal; } }
+  .tile { overflow: hidden; .t-h { align-items: baseline; > h3 { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; } > .age { flex: none; margin-left: auto; text-align: right; font-variant-numeric: tabular-nums; } }
+    .acts { margin-top: auto; padding-top: 2px; align-items: center; .split { max-width: 100%; } .b { max-width: 100%; height: auto; min-height: var(--btn-h, 24px); white-space: normal; } }
+    > .ag-strip > .ag-rows { max-height: 84px; overflow-y: auto; }
     &.kid { margin-left: calc(var(--tree-depth, 1) * var(--tree-step)); overflow: visible; contain: style; content-visibility: visible;
       &::before { border-top-right-radius: max(0px, calc(var(--r-card, 6px) - 1px)); } .tt { font-size: 13px; font-weight: 500; }
       > .tree-g { right: calc(100% + var(--stripe-w, 3px)); top: calc(-1 * var(--col-gap, 6px) - var(--theme-border-width, 1px) - 1px); bottom: calc(-1 * var(--theme-border-width, 1px));
@@ -40,6 +41,9 @@
   .narrow-lanes { display: flex; flex-direction: column; gap: var(--sec-gap, 10px); }
 }
 @media (max-width: 259px) { .vs[data-look="lanes"] .ctr span { display: none; } }
+body:not([data-edge]) .vs[data-look="lanes"] .tile::before { display: none; }
+:where(.vs[data-look="lanes"]:not([data-card-size="roomy"])) .tile > .said { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+:where(.vs[data-look="lanes"]:not([data-card-size="roomy"])) .tile.s-needs > .said { -webkit-line-clamp: 3; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="lanes"] .ctr {
   &:hover { background: transparent; outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }
   &[aria-pressed="true"] { background: transparent; border-color: var(--vscode-contrastActiveBorder); }

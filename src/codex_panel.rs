@@ -16,7 +16,8 @@ use crate::panel::{
     PanelEnd, RelayOwner, ANSWERED, EVERY,
 };
 use crate::session::checkout;
-use crate::{models, provider, relay, wire};
+use crate::util::text::{json_str, json_str_any, quote_arg, truncate_chars};
+use crate::{handoff, models, provider, relay, wire};
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 use std::io;
@@ -42,13 +43,184 @@ pub fn mode(permission: &str) -> String {
     }
 }
 
+const WAIT_PROMPT_MAX: usize = 360;
+
+fn inline_clean(s: &str) -> String { s.split_whitespace().collect::<Vec<_>>().join(" ") }
+
+fn clip_wait_prompt(raw: &str) -> Option<String> {
+    let clean = inline_clean(&handoff::redact(raw));
+    if clean.is_empty() { return None; }
+    Some(if clean.chars().count() <= WAIT_PROMPT_MAX { clean } else { truncate_chars(&clean, WAIT_PROMPT_MAX - 1, "…") })
+}
+
+fn format_command(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let clean = inline_clean(s);
+            (!clean.is_empty()).then_some(clean)
+        }
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().filter_map(Value::as_str).map(|a| {
+                let t = a.trim();
+                if t.is_empty() || t.chars().any(char::is_whitespace) { quote_arg(t) } else { t.to_owned() }
+            }).collect();
+            (!parts.is_empty()).then(|| parts.join(" "))
+        }
+        _ => None,
+    }
+}
+
+fn option_labels(v: Option<&Value>) -> Vec<String> {
+    let Some(items) = v.and_then(Value::as_array) else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in items {
+        let label = item.as_str().map(inline_clean)
+            .or_else(|| json_str_any(item, &["label", "name", "title", "value"]).map(inline_clean))
+            .filter(|s| !s.is_empty());
+        if let Some(l) = label { out.push(l); }
+    }
+    if out.len() > 6 {
+        let extra = out.len() - 5;
+        out.truncate(5);
+        out.push(format!("+{extra} more"));
+    }
+    out
+}
+
+fn append_options(base: String, opts: &[String]) -> String {
+    if opts.is_empty() { base } else { format!("{base} (Options: {})", opts.join(", ")) }
+}
+
+fn format_questions(params: &Value) -> Option<String> {
+    let qs = params.get("questions").and_then(Value::as_array)?;
+    let mut parts = Vec::new();
+    for q in qs {
+        let text = json_str_any(q, &["question", "prompt", "message", "header", "title"]).map(inline_clean).unwrap_or_default();
+        let opts = option_labels(q.get("options").or_else(|| q.get("choices")));
+        if !text.is_empty() { parts.push(append_options(text, &opts)); }
+        else if !opts.is_empty() { parts.push(format!("Options: {}", opts.join(", "))); }
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+fn format_file_changes(params: &Value) -> Option<String> {
+    let map = params.get("fileChanges").or_else(|| params.get("file_changes")).and_then(Value::as_object)?;
+    let mut keys: Vec<&str> = map.keys().map(String::as_str).filter(|k| !k.trim().is_empty()).collect();
+    if keys.is_empty() { return None; }
+    keys.sort_unstable();
+    let total = keys.len();
+    let shown: Vec<String> = keys.into_iter().take(4).map(inline_clean).collect();
+    Some(if total > 4 { format!("{}, +{} more", shown.join(", "), total - 4) } else { shown.join(", ") })
+}
+
+fn format_permissions(perms: &Value) -> Option<String> {
+    let obj = perms.as_object()?;
+    let mut parts = Vec::new();
+    if let Some(fs) = obj.get("fileSystem").and_then(Value::as_object) {
+        let mut paths: Vec<String> = ["write", "read"].into_iter()
+            .filter_map(|k| fs.get(k).and_then(Value::as_array))
+            .flatten().filter_map(Value::as_str).map(inline_clean).filter(|s| !s.is_empty()).collect();
+        if let Some(entries) = fs.get("entries").and_then(Value::as_array) {
+            for e in entries {
+                if let Some(p) = json_str_any(e, &["path", "root"]).map(inline_clean) { paths.push(p); }
+            }
+        }
+        paths.dedup();
+        if !paths.is_empty() {
+            let shown: Vec<String> = paths.iter().take(3).cloned().collect();
+            parts.push(format!("filesystem ({}{})", shown.join(", "), if paths.len() > 3 { ", …" } else { "" }));
+        }
+    }
+    if perms.pointer("/network/enabled").and_then(Value::as_bool) == Some(true) { parts.push("network".to_owned()); }
+    (!parts.is_empty()).then(|| parts.join(" + "))
+}
+
+fn codex_wait_prompt(method: &str, params: &Value) -> Option<String> {
+    if let Some(qs) = format_questions(params) { return clip_wait_prompt(&qs); }
+    if method == "mcpServer/elicitation/request" {
+        let server = json_str_any(params, &["serverName", "server_name", "server"]).map(inline_clean);
+        let msg = json_str_any(params, &["message", "prompt", "description", "question"]).map(inline_clean);
+        let url = json_str(params, "url").map(inline_clean);
+        let mut body = match (server, msg) {
+            (Some(s), Some(m)) => if relay::contains_ascii_ci(&m, &s) { m } else { format!("{s}: {m}") },
+            (None, Some(m)) => m,
+            (Some(s), None) => if let Some(u) = &url { format!("{s}: {u}") } else { format!("MCP request from {s}") },
+            (None, None) => url.clone()?,
+        };
+        if let Some(u) = url.filter(|u| !body.contains(u.as_str())) { body.push_str(&format!(" ({u})")); }
+        return clip_wait_prompt(&body);
+    }
+    if matches!(method, "item/commandExecution/requestApproval" | "execCommandApproval") {
+        let cmd = params.get("command").and_then(format_command)
+            .or_else(|| params["commandActions"].as_array()?.iter().find_map(|a| a.get("command").and_then(format_command)))
+            .or_else(|| params["parsedCmd"].as_array()?.iter().find_map(|a| a.get("cmd").or_else(|| a.get("command")).and_then(format_command)));
+        let reason = json_str_any(params, &["reason", "description", "message"]).map(inline_clean);
+        let host = params.pointer("/networkApprovalContext/host").and_then(Value::as_str).map(inline_clean).filter(|s| !s.is_empty());
+        let text = match (cmd, host, reason) {
+            (Some(c), _, Some(r)) if relay::contains_ascii_ci(&r, &c) => format!("Approve: {r}"),
+            (Some(c), _, Some(r)) => format!("Approve command: {c} — {r}"),
+            (Some(c), _, None) => format!("Approve command: {c}"),
+            (None, Some(h), Some(r)) => format!("Approve network ({h}): {r}"),
+            (None, Some(h), None) => format!("Approve network access to {h}"),
+            (None, None, Some(r)) => format!("Approve: {r}"),
+            (None, None, None) => return None,
+        };
+        return clip_wait_prompt(&text);
+    }
+    if matches!(method, "item/fileChange/requestApproval" | "applyPatchApproval") {
+        let reason = json_str_any(params, &["reason", "description", "message"]).map(inline_clean);
+        let files = format_file_changes(params);
+        let root = json_str_any(params, &["grantRoot", "grant_root"]).map(inline_clean);
+        let text = match (files, root, reason) {
+            (Some(f), _, Some(r)) => format!("Approve edits ({f}): {r}"),
+            (Some(f), _, None) => format!("Approve edits: {f}"),
+            (None, Some(g), Some(r)) => format!("Approve write access ({g}): {r}"),
+            (None, Some(g), None) => format!("Approve write access to {g}"),
+            (None, None, Some(r)) => format!("Approve file change: {r}"),
+            (None, None, None) => return None,
+        };
+        return clip_wait_prompt(&text);
+    }
+    if method == "item/permissions/requestApproval" {
+        let reason = json_str_any(params, &["reason", "description", "message"]).map(inline_clean);
+        let summary = params.get("permissions").and_then(format_permissions);
+        let text = match (reason, summary) {
+            (Some(r), _) => format!("Approve permissions: {r}"),
+            (None, Some(s)) => format!("Approve permissions: {s}"),
+            (None, None) => return None,
+        };
+        return clip_wait_prompt(&text);
+    }
+    let tool = json_str_any(params, &["toolName", "tool_name", "tool", "serverName", "server_name", "name"]).map(inline_clean);
+    let cmd = params.get("command").and_then(format_command);
+    let text = json_str_any(params, &["question", "prompt", "message", "description", "reason", "plan", "planContent", "title"]).map(inline_clean);
+    let opts = option_labels(params.get("options").or_else(|| params.get("choices")).or_else(|| params.get("items")));
+    let core = match (cmd, text) {
+        (Some(c), Some(t)) if !relay::contains_ascii_ci(&t, &c) => format!("{c} — {t}"),
+        (_, Some(t)) => t,
+        (Some(c), None) => c,
+        (None, None) => match tool.as_deref() {
+            Some(t) if !opts.is_empty() => t.to_owned(),
+            Some(t) if method.contains("Approval") => format!("Approve {t}"),
+            _ if !opts.is_empty() => String::new(),
+            _ => return None,
+        },
+    };
+    let with_tool = match (tool.as_deref(), core.is_empty()) {
+        (Some(t), false) if !relay::contains_ascii_ci(&core, t) => format!("{t}: {core}"),
+        _ => core,
+    };
+    let final_text = if with_tool.is_empty() { format!("Options: {}", opts.join(", ")) } else { append_options(with_tool, &opts) };
+    clip_wait_prompt(&final_text)
+}
+
 #[derive(Default)]
 struct CodexDriver {
     thread: String, turn: Option<String>, spoken: bool,
     model: String, effort: String, permission: String,
     sending: Option<(String, String)>, starting: Option<(String, Instant)>,
     done: Option<String>, goal: Option<relay::GoalState>,
-    open: Vec<String>,
+    open: Vec<String>, last_title: Option<String>,
 }
 type Owner<'a> = RelayOwner<'a, CodexDriver>;
 
@@ -109,6 +281,22 @@ impl CodexDriver {
         if let Some(turn) = result["turn"]["id"].as_str().filter(|t| owner.driver.done.as_deref() != Some(*t)) {
             owner.driver.turn = Some(turn.to_owned());
             owner.busy = true;
+        }
+    }
+
+    fn apply_title(owner: &mut Owner<'_>, raw: &str) {
+        let Some(title) = hooks::fitting(raw) else { return };
+        if owner.driver.last_title.as_deref() == Some(title.as_str()) { return; }
+        if owner.db.named(owner.claim.id).unwrap_or(true) { return; }
+        owner.driver.last_title = Some(title.clone());
+        owner.record(&Told { title: Some(title), ..Told::default() });
+    }
+
+    fn sync_index_title(owner: &mut Owner<'_>) {
+        if owner.driver.thread.is_empty() || owner.db.named(owner.claim.id).unwrap_or(true) { return; }
+        let thread = owner.driver.thread.clone();
+        if let Some(title) = hooks::codex_title(owner.db, owner.claim.id, "", &thread) {
+            Self::apply_title(owner, &title);
         }
     }
 
@@ -242,9 +430,18 @@ impl PanelDriver for CodexDriver {
 
     fn on_server_event(owner: &mut Owner<'_>, method: &str, params: &Value, ask_id: Option<&Value>, server: &Value) -> Option<PanelEnd> {
         let tid = params["threadId"].as_str().or_else(|| params["thread_id"].as_str())
+            .or_else(|| params["conversationId"].as_str()).or_else(|| params["conversation_id"].as_str())
             .or_else(|| params["goal"]["threadId"].as_str()).or_else(|| params["goal"]["thread_id"].as_str());
         if owner.driver.thread.is_empty() || tid != Some(owner.driver.thread.as_str()) { return None; }
         match (method, ask_id) {
+            ("thread/name/updated", None) => {
+                if let Some(name) = params["threadName"].as_str()
+                    .or_else(|| params["thread_name"].as_str())
+                    .or_else(|| params["name"].as_str())
+                {
+                    Self::apply_title(owner, name);
+                }
+            }
             ("thread/goal/updated" | "thread/goal/cleared", None) => match relay::extract_goal_event(server) {
                 Some(relay::GoalEvent::Updated(g)) => Self::apply_goal(owner, g),
                 Some(relay::GoalEvent::Cleared { thread_id }) if thread_id == owner.driver.thread => Self::clear_goal(owner),
@@ -290,6 +487,7 @@ impl PanelDriver for CodexDriver {
                     }
                     _ => owner.event(json!({ "hook_event_name": "Interrupt" })),
                 }
+                Self::sync_index_title(owner);
                 if owner.interrupting.is_some() { return Some(owner.stop_immediate("you asked with entomatica stop, and Codex interrupted the turn")); }
             }
             ("thread/closed", None) => {
@@ -302,7 +500,12 @@ impl PanelDriver for CodexDriver {
                     | "item/plan/requestImplementation" | "mcpServer/elicitation/request" | "execCommandApproval" | "applyPatchApproval"
             ) => {
                 if request_id_key(id).is_some_and(|k| owner.questions.insert(k)) {
-                    owner.waiting(method, if method.contains("Approval") { "Waiting for your approval in Codex's panel" } else { "Asked you something in Codex's panel" });
+                    let fallback = if method.contains("Approval") { "Waiting for your approval in Codex's panel" } else { "Asked you something in Codex's panel" };
+                    let extracted = codex_wait_prompt(method, params);
+                    let line = extracted.as_deref().unwrap_or(fallback);
+                    let said = extracted.as_deref().unwrap_or("");
+                    let _ = owner.db.set_fact(owner.claim.id, "said", &json!({ "attempt": owner.claim.attempt, "text": said }).to_string());
+                    owner.waiting(method, line);
                 }
             }
             _ => {}
@@ -353,6 +556,7 @@ fn own(db: &mut Board, claim: Claim, opening: &Opening, to: wire::Pipe, out: Out
 fn begin(owner: &mut Owner<'_>, opening: &Opening, sent: &mut bool) -> std::result::Result<PanelEnd, PanelEnd> {
     let (task, id, attempt) = (&opening.task, owner.claim.id, owner.claim.attempt);
     owner.wait_ready()?;
+    let mut started_name = None::<String>;
     if task.session.is_empty() {
         let mut params = Map::from_iter([("cwd".into(), json!(opening.folder))]);
         if !opening.model.is_empty() { params.insert("model".into(), json!(opening.model)); }
@@ -369,10 +573,13 @@ fn begin(owner: &mut Owner<'_>, opening: &Opening, sent: &mut bool) -> std::resu
         let Some(thread) = started["thread"]["id"].as_str().filter(|t| !t.is_empty()) else {
             return Err(owner.fail("Codex did not name the thread it started".into(), "refused"));
         };
+        started_name = started["thread"]["name"].as_str().map(str::to_owned);
         owner.driver.thread = thread.to_owned();
     } else { owner.driver.thread = task.session.clone(); }
     let thread = owner.driver.thread.clone();
     owner.bind_conversation(&thread, "thread")?;
+    if let Some(name) = started_name.as_deref() { CodexDriver::apply_title(owner, name); }
+    else if !task.session.is_empty() { CodexDriver::sync_index_title(owner); }
     // Its tab may be open from before, and then Codex's extension names it no more.
     owner.seen |= owner.driver.open.contains(&thread);
     if task.named && task.session.is_empty() { owner.ask("thread/name/set", json!({ "threadId": thread, "name": task.title }), "name"); }
@@ -549,6 +756,109 @@ mod tests {
             let end = owner.relayed(json!({ "server": { "method": "turn/completed", "params": {
                 "threadId": "thread-1", "turn": { "id": "turn-1", "status": "interrupted", "items": [] } } } }));
             assert!(matches!(end, Some(PanelEnd::Stopped(_, "stopped"))));
+        });
+    }
+
+    #[test]
+    fn approval_and_question_prompts_extract_real_text_and_fall_back_when_empty() {
+        assert_eq!(
+            codex_wait_prompt("item/commandExecution/requestApproval", &json!({
+                "threadId": "t1", "command": "cargo test --locked", "reason": "Run unit tests"
+            })).as_deref(),
+            Some("Approve command: cargo test --locked — Run unit tests")
+        );
+        assert_eq!(
+            codex_wait_prompt("execCommandApproval", &json!({
+                "conversationId": "t1", "command": ["git", "commit", "-m", "fix bug"], "reason": "Commit changes"
+            })).as_deref(),
+            Some("Approve command: git commit -m \"fix bug\" — Commit changes")
+        );
+        assert_eq!(
+            codex_wait_prompt("applyPatchApproval", &json!({
+                "conversationId": "t1", "fileChanges": { "src/a.rs": { "type": "update" }, "src/b.rs": { "type": "add" } },
+                "reason": "Write outside workspace"
+            })).as_deref(),
+            Some("Approve edits (src/a.rs, src/b.rs): Write outside workspace")
+        );
+        assert_eq!(
+            codex_wait_prompt("item/tool/requestUserInput", &json!({
+                "threadId": "t1",
+                "questions": [{
+                    "id": "q1", "header": "Storage", "question": "Which backend should we target?",
+                    "options": [{ "label": "SQLite", "description": "Local" }, { "label": "Postgres", "description": "Remote" }]
+                }]
+            })).as_deref(),
+            Some("Which backend should we target? (Options: SQLite, Postgres)")
+        );
+        assert_eq!(
+            codex_wait_prompt("mcpServer/elicitation/request", &json!({
+                "threadId": "t1", "serverName": "github", "message": "Authorize repo access", "url": "https://example.test/auth"
+            })).as_deref(),
+            Some("github: Authorize repo access (https://example.test/auth)")
+        );
+        let long = "x".repeat(500);
+        let clipped = codex_wait_prompt("item/commandExecution/requestApproval", &json!({ "command": long })).unwrap();
+        assert!(clipped.chars().count() <= WAIT_PROMPT_MAX && clipped.ends_with('…'), "{clipped}");
+        let fake_key = ["sk-", "1234567890abcdef1234"].concat();
+        let redacted = codex_wait_prompt("item/commandExecution/requestApproval", &json!({
+            "command": format!("curl -H 'Authorization: Bearer {fake_key}' https://example.test")
+        })).unwrap();
+        assert!(!redacted.contains(&fake_key), "{redacted}");
+        assert_eq!(codex_wait_prompt("item/commandExecution/requestApproval", &json!({ "threadId": "t1", "itemId": "i1" })), None);
+    }
+
+    #[test]
+    fn server_requests_record_real_prompt_and_thread_name_updates_untitled_tasks() {
+        attempt("", |db, claim, _, to, _far, heard| {
+            let id = claim.id;
+            let tmp_codex = tempfile::tempdir().unwrap();
+            let prev_codex = std::env::var_os("CODEX_HOME");
+            std::env::set_var("CODEX_HOME", tmp_codex.path());
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut owner = RelayOwner::new(db, &claim, to, stdout_out(), heard, CodexDriver { thread: "thread-1".into(), ..CodexDriver::default() });
+                assert!(owner.bind_conversation("thread-1", "thread").is_ok());
+                // Real command approval sets both line and said; legacy conversationId is accepted too.
+                owner.relayed(json!({ "server": { "id": "req-1", "method": "execCommandApproval", "params": {
+                    "conversationId": "thread-1", "command": ["npm", "run", "build"], "reason": "Compile bundle"
+                } } }));
+                let task = owner.db.task(id).unwrap();
+                assert_eq!(task.attention, "asked");
+                assert_eq!(task.line, "Approve command: npm run build — Compile bundle");
+                assert_eq!(task.said.as_deref(), Some("Approve command: npm run build — Compile bundle"));
+
+                // Empty params falls back to generic line and clears stale said.
+                owner.relayed(json!({ "server": { "method": "serverRequest/resolved", "params": { "threadId": "thread-1", "requestId": "req-1" } } }));
+                owner.relayed(json!({ "server": { "id": "req-2", "method": "item/fileChange/requestApproval", "params": { "threadId": "thread-1" } } }));
+                let task = owner.db.task(id).unwrap();
+                assert_eq!(task.line, "Waiting for your approval in Codex's panel");
+                assert_eq!(task.said, None);
+
+                // Untitled task picks up provider-emitted thread/name/updated title.
+                assert!(!owner.db.named(id).unwrap());
+                owner.relayed(json!({ "server": { "method": "thread/name/updated", "params": {
+                    "threadId": "thread-1", "threadName": "Refactor panel approval prompts"
+                } } }));
+                assert_eq!(owner.db.task(id).unwrap().title, "Refactor panel approval prompts");
+
+                // On turn/completed, local session_index.jsonl title updates untitled tasks too.
+                std::fs::write(tmp_codex.path().join("session_index.jsonl"), format!(
+                    "{}\n", json!({ "id": "thread-1", "thread_name": "Codex index title", "updated_at": "2026-12-27T01:00:00Z" })
+                )).unwrap();
+                owner.relayed(json!({ "server": { "method": "turn/completed", "params": {
+                    "threadId": "thread-1", "turn": { "id": "turn-1", "status": "completed", "items": [] }
+                } } }));
+                assert_eq!(owner.db.task(id).unwrap().title, "Codex index title");
+
+                // Once explicitly named by the user, thread/name/updated does not overwrite it.
+                owner.db.edit(id, Some("User chosen title"), &Fields::default()).unwrap();
+                assert!(owner.db.named(id).unwrap());
+                owner.relayed(json!({ "server": { "method": "thread/name/updated", "params": {
+                    "threadId": "thread-1", "threadName": "Provider tries again"
+                } } }));
+                assert_eq!(owner.db.task(id).unwrap().title, "User chosen title");
+            }));
+            match prev_codex { Some(v) => std::env::set_var("CODEX_HOME", v), None => std::env::remove_var("CODEX_HOME") }
+            if let Err(p) = outcome { std::panic::resume_unwind(p); }
         });
     }
 }

@@ -41,6 +41,7 @@ body.ws-active #board { top: 0; }
   .ws-actions { flex-wrap: wrap; gap: 7px; .b { border-radius: 6px; min-height: 31px; font: 600 13px var(--w-ui); padding: 6px 9px; } .b-ico { width: 31px; padding: 4px; } }
   .ws-open { background: var(--w-soft); border-color: var(--w-rule); gap: 8px; }
   .plan-first { display: grid; gap: 12px; font: inherit; text-align: left; label { display: grid; gap: 6px; color: var(--w-ink); font-weight: 600; }
+    .quote { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
     .muted { font: 400 max(13px, .88em)/1.45 var(--w-ui); color: var(--w-muted); }
     textarea { min-height: 68px; padding: 10px; border: 1px solid var(--w-rule); border-radius: 7px; background: var(--w-background); color: var(--w-ink); caret-color: currentColor; font: inherit; }
     .b-pri { background: var(--w-accent); color: var(--w-button); min-height: 34px; font: 650 13px var(--w-ui); padding-inline: 12px; } }

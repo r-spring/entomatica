@@ -27,7 +27,7 @@
   const brief = (t) => { const l = statusLine(t); return l.kind === "err" || t.waiting || t.interrupted || t.profileBlocked ? l.title || l.text : eaQuestion(t) || ((turnEnded(t) || t.status === "done") && t.reply) || t.doing?.text || t.queueWait || l.text || t.prompt || ""; };
   function actions(ui, t, { primary = true, open = true, stop = true, more = false } = {}) {
     const a = ui.controls(t, false), bs = primary ? [...a.main] : [];
-    if (open) bs.push(btn("Open task", () => ui.open(t), "ws-open", icon("right"), `inspect:${t.id}`));
+    if (open) bs.push(btn("Open details", () => ui.open(t), "ws-open", icon("right"), `inspect:${t.id}`));
     if (stop && a.stop) bs.push(a.stop); if (more) bs.push(moreButton(t));
     return item(t, "ws-actions", bs);
   }

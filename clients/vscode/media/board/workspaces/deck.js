@@ -53,7 +53,7 @@ Entomatica.register({
       }
       flip("locked", locked, t.id);
     };
-    const solo = view.solo && max > 1, num = (i) => String(i + 1).padStart(2, "0");
+    const solo = view.solo && max > 1, num = (i) => String(i + 1);
     if (v._barSig !== String(max)) {
       v._barSig = String(max); v.notice = h("span", { role: "status", className: "dk-message", textContent: "Click a session to put it in the selected slot." });
       paint(v.bar, text("", "Session deck", "h1"), v.notice, text("dk-keys", `1 – ${max}   /   Select slot`));
@@ -89,8 +89,10 @@ Entomatica.register({
       if (rec.headSig !== hSig) {
         rec.headSig = hSig;
         const lock = tool(locked.has(t.id) ? "Unpin" : "Pin to deck", icon("pin"), () => pin(t, i), `lock:${t.id}`); lock.setAttribute("aria-pressed", String(locked.has(t.id)));
-        const choose = btn(`${num(i)}  /  ${ui.providerName(t)}`, () => pick(t), "dk-address", null, `slot:${t.id}`); choose.setAttribute("aria-pressed", String(index === i));
-        paint(head, choose, lock, btn(full ? "Summary" : "Full card", () => flip("toggled", toggled, t.id), "dk-mode", icon("term"), `content:${t.id}`),
+        const choose = btn(`Slot ${num(i)} · ${ui.providerName(t)}`, () => pick(t), "dk-address", null, `slot:${t.id}`); choose.setAttribute("aria-pressed", String(index === i));
+        const modeBtn = btn(full ? "Summary" : "Expand here", () => flip("toggled", toggled, t.id), "dk-mode", icon("term"), `content:${t.id}`);
+        modeBtn.title = full ? "Return this slot to a compact summary." : "Expand the full card inside this slot.";
+        paint(head, choose, lock, modeBtn,
           max > 1 ? btn(solo ? "All sessions" : "Solo", () => { view.solo = !solo; view.active = i; v.last = null; ui.select(t); }, "dk-solo", null, `solo:${t.id}`) : null);
       }
       if (full && ui.model.open?.id !== t.id) { rec.bodySig = ""; ui.mountCard(body, t); foot.hidden = true; }

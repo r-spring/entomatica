@@ -22,7 +22,19 @@
   .f-col { display: flex; flex-direction: column; gap: 6px; contain: layout style; }
   :is(.f-col, .f-body) > .grp { padding: 2px 0 0; }
   .grp.zero .spin { animation: none; }
-  .hero { container-type: inline-size; > .card { padding: 12px 14px; border-radius: 8px; border-color: var(--hair2); border-left-color: var(--c); } }
+  .hero { container-type: inline-size; > .card { padding: 12px 14px; border-radius: 8px; border-color: var(--hair2); border-left-color: var(--c); }
+    &.f-asking {
+      .f-lead { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border: 1px solid var(--hair2); border-left: var(--stripe-w, 3px) solid var(--needs);
+        border-radius: 8px 8px 0 0; background: color-mix(in srgb, var(--needs) var(--needs-tint, 8%), var(--card)); }
+      .f-lead-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; .age { color: var(--needs); font-weight: 600; } }
+      .f-lead-title { font-size: 13px; font-weight: 600; color: var(--strong); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .f-question { margin: 0; font-size: 14.5px; line-height: 1.5; color: var(--strong); white-space: pre-wrap; overflow-wrap: anywhere; }
+      .f-lead-acts { gap: 6px; > :last-child { margin-left: auto; } }
+      > .card { border-top: 0; border-top-left-radius: 0; border-top-right-radius: 0; background: var(--card);
+        &::before { display: none; }
+        > :is(.ln.warn, .ea-strip, .acts) { display: none; }
+        .d-sec[data-sec="now"] > :is(h3, .asks) { display: none; }
+        .d-sec[data-sec="now"]:not(:has(> :not(h3, .asks))) { display: none; } } } }
   .pager { margin-left: auto; display: inline-flex; align-items: center; gap: 2px; max-width: 100%; font-size: 12px; color: var(--muted); }
   .f-idle { display: flex; flex-direction: column; gap: 4px; padding: 14px; border: 1px dashed var(--hair2); border-radius: 8px;
     h3 { font-size: 14px; font-weight: 600; color: var(--strong); } p { margin: 0; color: var(--muted); } }

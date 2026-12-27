@@ -337,16 +337,13 @@ A saved prompt is one you use often, kept in `~/.entomatica/prompts.json` for ev
 
 ## Not checked
 
-- Real provider programs, with one exception. Every start, hook and panel check in the tests uses a stand-in program. On 2026-12-19 this project's own board started Claude Code in a terminal, and its hooks, its prompt, its model and effort and its start-up note all arrived. Codex, Grok and Antigravity have never been started by it, nor Claude in a held terminal or a panel. Claude's own first-run questions (trusting a folder) may sit in front of a pasted prompt.
-- Any real editor panel: Claude's through `entomatica-claude` has only met a stand-in.
-- `finish --push` against a real remote. It was checked against a bare repository on the same disk, which another clone pushed to before and during the finish. A remote that asks for a sign-in was not tried.
-- Handoffs and `continue` with a real provider. A stand-in was asked for a handoff, wrote none itself, and was started again with the continuation as its first prompt. Whether a real session follows the request, and how well a continuation carries a real task on, is not known.
-- `models sync` against the real `claude`, `codex` and `grok`. On 2026-12-24 each was asked its question by hand and answered in the form this command reads, but the command's own asking has only met stand-ins. It has listed the real `agy`. On Windows a real program started through a batch file is ended with its children, which a stand-in cannot show.
-- `account sync` against a real program. Each of the four was asked as a stand-in that answers in the form the original's parsers read, and the original asks today's programs that way every fifteen minutes on the computer this was built on. This command's own asking has not met a real program until you run it once.
-- The guard on the project's own folder with a real Claude session. The question was asked the way Claude Code asks it and the refusal printed in the form it reads. That a real session is stopped by it and shown the reason was not seen.
+- Grok's editor panel and held Codex/Antigravity terminals. Automated tests use stand-in programs; daily Windows use covers Claude (terminal, held, panel), Codex (terminal, panel), Antigravity (terminal, panel), and Grok (terminal, held). Resuming a conversation in Grok's real editor panel, and reliable session adoption for Codex or Antigravity in held terminals, have not been verified in live runs. First-run prompts in a new folder (such as trusting a workspace or hook) may still sit in front of a pasted prompt.
+- `finish --push` against a remote that prompts interactively for a sign-in. Pushing to a real GitHub remote with cached credentials is in daily use, and push-retry races were tested against a local bare repository.
+- `handoff ID` asking a live session to write a handoff doc on demand. Starting tasks from handoff docs and `continue` (including `--next` account switches) have been used with real sessions, while the `handoff ID` request path itself has only been checked against stand-ins.
+- The fast-forward-only main-folder guard on a real Claude session. The PreToolUse `fence` hook itself has stopped real Claude sessions and returned its refusal reason (for bypass guardrails), while the main-folder git-write refusal rules themselves have only been triggered by tests.
 - Saved prompts in a client, and how good the parts found by matching words are on a real project.
-- The note for a sign-in seen at a usage limit, with a real limit. It was checked with the message Claude Code prints at a weekly limit, fed to the hook by a test. No real session was at a limit, the sidebar shows the note only when a task is added and that was not looked at, and the feed's `limits` line was only seen empty.
-- A Linux desktop. The integration test suite (17 files under `tests/`) runs on Linux with the same stand-in programs. No real terminal emulator or editor was used there.
+- Usage-limit notes for non-Claude sign-ins. Real Claude usage limits have been recorded and handled with `continue --next`; limit detection for Codex, Grok and Antigravity has only been tested against synthetic hook/stop messages.
+- An interactive Linux desktop with real provider sessions. The integration test suite (19 files under `tests/`) and headless VSCodium smoke checks (`tools/cloud/editor.js`) run on Linux with stand-in programs, not a live desktop terminal emulator or real provider accounts.
 
 ## What to carry forward
 

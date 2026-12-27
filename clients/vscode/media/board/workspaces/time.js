@@ -33,7 +33,7 @@ const BoardTime = (() => {
   const MARKS = {
     ask: { name: "Asked you something", glyph: "?", rank: 6 }, fail: { name: "A tool failed", glyph: "×", rank: 3 }, error: { name: "Stopped on an error", glyph: "!", rank: 7 },
     limit: { name: "Usage limit or billing", glyph: "!", rank: 8 }, refused: { name: "Refused by the board", glyph: "!", rank: 5 }, stop: { name: "Stopped", glyph: "■", rank: 5 },
-    merge: { name: "Finished or merged", glyph: "◆", rank: 6 }, checks: { name: "Checks", glyph: "✓", rank: 4 }, prompt: { name: "Prompt sent", glyph: "›", rank: 2 }, note: { name: "Other", glyph: "·", rank: 1 },
+    merge: { name: "Finished or merged", glyph: "◆", rank: 6 }, handoff: { name: "Handoff or delegation", glyph: "↳", rank: 5 }, checks: { name: "Checks", glyph: "✓", rank: 4 }, prompt: { name: "Prompt sent", glyph: "›", rank: 2 }, note: { name: "Other", glyph: "·", rank: 1 },
   };
   const MOST = 8000, ASK_MOST = 40, QUIET_MS = 5 * 60000, HELPER_GAP = 120000;
 
@@ -82,7 +82,7 @@ const BoardTime = (() => {
       case "checks": mark(data === "passed" ? "checks" : "fail", data === "passed" ? "Checks passed" : data || "A check failed"); break;
       case "limit": case "billing": mark("limit", data); break;
       case "fence": mark("refused", `Refused: ${parsed(e).refused || ""}`); break;
-      case "delegation": { const text = parsed(e).text; if (typeof text === "string") mark("note", text); break; }
+      case "delegation": { const text = parsed(e).text; if (typeof text === "string") mark("handoff", text); break; }
       case "error": mark("error", data); break;
       case "hook": {
         const h = parsed(e), inner = typeof h.agent === "string" && !!h.agent;
@@ -339,7 +339,7 @@ const BoardTime = (() => {
       const seen = new Map();
       for (const m of r.marks) if (m.t >= a && m.t <= b && m.kind !== "note") { const c = Math.floor(x(m.t) / 10), was = seen.get(c); if (!was || MARKS[m.kind].rank >= MARKS[was.kind].rank) seen.set(c, m); }
       g.font = "700 11px system-ui, sans-serif"; g.textAlign = "center"; g.textBaseline = "middle";
-      for (const m of seen.values()) { g.fillStyle = m.kind === "ask" ? ink.ask : ["fail", "error", "limit", "refused"].includes(m.kind) ? ink.bad : m.kind === "prompt" ? ink.muted : ink.ink; g.fillText(MARKS[m.kind].glyph, Math.min(w - 4, Math.max(4, x(m.t))), 6); }
+      for (const m of seen.values()) { g.fillStyle = m.kind === "ask" ? ink.ask : m.kind === "handoff" ? ink.accent : ["fail", "error", "limit", "refused"].includes(m.kind) ? ink.bad : m.kind === "prompt" ? ink.muted : ink.ink; g.fillText(MARKS[m.kind].glyph, Math.min(w - 4, Math.max(4, x(m.t))), 6); }
     }
     if (cursor !== null && cursor >= a && cursor <= b) { g.fillStyle = ink.accent; g.fillRect(Math.round(x(cursor)) - 1, 0, 2, h); }
   }

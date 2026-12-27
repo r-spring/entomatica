@@ -194,10 +194,11 @@
 
   function renderDecisions(slots, model) {
     const urgent = decisionCards(inOrder(model)), shown = urgent.slice(0, partValue("control.decisionsMost") || 3), sig = urgent.length ? `${urgent.length}|${shown.map((t) => summarySig(t)).join(";")}` : "";
+    const decidedIds = partOn("control.decisions") ? new Set(shown.map((t) => t.id)) : new Set();
     slots.decisions.hidden = !urgent.length;
-    if (slots.decSig === sig) return;
+    if (slots.decSig === sig) return decidedIds;
     slots.decSig = sig;
-    if (!urgent.length) { slots.decisions.replaceChildren(); return; }
+    if (!urgent.length) { slots.decisions.replaceChildren(); return decidedIds; }
     const extra = urgent.length - shown.length;
     slots.decisions.replaceChildren(
       dv("cd-decisions-head", null, icon("alert"), sp("", `${urgent.length} ${urgent.length === 1 ? "card needs" : "cards need"} your decision`), extra > 0 ? sp("muted", `(+${extra} more below)`) : null),
@@ -206,10 +207,11 @@
         const q = t.said || (isRunning(t) && t.attention === "asked" ? (t.line || "Waiting for your answer") : t.flag === "limited" && t.line ? t.line : line.text) || "Needs your attention";
         return dv("cd-dec-row", { data: { id: t.id, provider: key } },
           dv("cd-dec-main", null,
-            dv("cd-dec-top", null, statusIcon(columnOf(t)), sp("cd-id", `#${t.n}`), bt("tt", { text: t.title, title: `#${t.n}: ${t.title}`, data: { open: "1", id: t.id, focusKey: `dec:${t.id}` } }), sp("cd-dot"), effortMeterEl(t.effort, key), permBadgeEl(t.permission, t.provider)),
+            dv("cd-dec-top", null, statusIcon(columnOf(t)), sp("cd-id", `#${t.n}`), bt("tt", { text: t.title, title: `#${t.n}: ${t.title}`, data: { open: "1", id: t.id, focusKey: `dec:${t.id}` } }), sp("cd-dot"), effortMeterEl(t.effort, key), permBadgeEl(t.permission, t.provider), ageSpan(t.statusAt || t.updatedAt, "short")),
             el("p", { cls: "cd-dec-q", text: q, title: q })),
-          dv("cd-dec-acts", null, cardActions(t, false).main, button("Inspect", (e) => { e.stopPropagation(); openCard(t.id); }, "Open this card to read its prompt, reply, git changes, and actions.", "b-ghost"), moreButton(t)));
+          dv("cd-dec-acts", null, cardActions(t, false).main, button("Details", (e) => { e.stopPropagation(); openCard(t.id); }, "Open this card to read its prompt, reply, git changes, and actions.", "b-ghost"), moreButton(t)));
       }));
+    return decidedIds;
   }
 
   const peekOf = (t, main, stop = null) => ({ t, id: t.id, status: columnOf(t), title: t.title, main, stop });
@@ -247,7 +249,7 @@
   const podColumn = (pod) => { const c = [pod.root, ...pod.kids].map(columnOf); return c.includes("needs-input") || c.includes("running") ? "active" : c.includes("review") ? "review" : c.includes("queued") ? "queued" : "done"; };
   const podSig = (p) => `${summarySig(p.root)}|${p.kids.length ? (podShut(p.root.id) ? "c" : "o") : "s"}|${renderLiveSet.has(p.root.id) ? 1 : 0}|${BoardAgents.has(p.root.id) ? 1 : 0}|${p.kids.map((k) => `${k.id}:${summarySig(k)}:${renderLiveSet.has(k.id) ? 1 : 0}:${BoardAgents.has(k.id) ? 1 : 0}`).join(",")}`;
 
-  function renderBody(slots, model) {
+  function renderBody(slots, model, decidedIds = null) {
     let b = slots.bodyState;
     if (!b) {
       const cols = {}, grid = dv("cd-grid", null, COL_DEFS.map(([key, title, iconKey, emptyText]) => {
@@ -263,7 +265,11 @@
     if (model.none) { syncChildren(slots.body, [b.noneEl || (b.noneEl = el("p", { cls: "none", text: "No cards match." }))]); return; }
     const pods = partOn("control.pods") ? buildPods(inOrder(model)) : inOrder(model).map((root) => ({ root, kids: [] }));
     const buckets = { active: [], review: [], queued: [], done: [] };
-    for (const p of pods) buckets[podColumn(p)].push(p);
+    for (const p of pods) {
+      // Blocked tasks already surfaced in Decisions stay once at top instead of repeating below.
+      if (decidedIds?.size && decidedIds.has(p.root.id) && p.kids.every((k) => decidedIds.has(k.id))) continue;
+      buckets[podColumn(p)].push(p);
+    }
     setText(b.cols.queued.emptyEl, partOn("control.docks") && partOn("control.dockDrop") ? "Queue empty. Drag any queued card onto a provider dock above to route it." : "Queue empty.");
     for (const [key] of COL_DEFS) {
       const col = b.cols[key], items = buckets[key];
@@ -296,7 +302,7 @@
         const recs = resolveRecipes(state.look), rSig = JSON.stringify([recs, modelsRev]);
         if (slots.recipesSig !== rSig) { slots.recipesSig = rSig; slots.recipes.replaceChildren(sp("cd-recipes-label", "Run recipes"), ...recs.map((r) => recipePillEl(r))); }
       }
-      renderDecisions(slots, model); renderBody(slots, model); renderComposerRecipes();
+      const decidedIds = renderDecisions(slots, model); renderBody(slots, model, decidedIds); renderComposerRecipes();
       syncLookLayers(slots, model);
     },
     paintUsage(slots) { renderFleetStrip(slots); },

@@ -4,6 +4,8 @@
 // per-part Settings colors/sizes override theme defaults via partTheme/partsBeside; a saved theme may also hold a
 // design (design.js): how each part looks and where it sits, kept beside the themes in look.designs, by the same id.
 const BoardTheme = (() => {
+  // Shared visual language: use document icon ("file") for Review instead of "eye" (which means Peek).
+  if (typeof STATUS_INFO === "object" && STATUS_INFO?.review?.icon === "eye") STATUS_INFO.review.icon = "file";
   const HEX = "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$", FN = `(?:[-A-Za-z0-9][ A-Za-z0-9_-]*|"[-A-Za-z0-9][ A-Za-z0-9_-]*"|'[-A-Za-z0-9][ A-Za-z0-9_-]*')`;
   const FONT = `^${FN}(?: *, *${FN})*$`, NAME_PATTERN = "^(?!\\s*$)[^\\u0000-\\u001F\\u007F]+$", NAME_LIMIT = 80, VERSION = 1, DESIGN_VERSION = 2, FILE_LIMIT = 64 * 1024;
   const [G_C, G_B, G_S, G_P, G_T] = ["Colors", "Borders and corners", "Interactive states", "Status and provider colors", "Typography and spacing"];
@@ -17,11 +19,11 @@ const BoardTheme = (() => {
     ["needsYou", "Needs you color", G_P, "c"], ["review", "Review color", G_P, "c"], ["running", "Running color", G_P, "c"], ["queued", "Queued color", G_P, "c"], ["done", "Done color", G_P, "c"],
     ["claude", "Claude color", G_P, "c"], ["codex", "Codex color", G_P, "c"], ["grok", "Grok color", G_P, "c"], ["antigravity", "Antigravity color", G_P, "c"],
     ["fontFamily", "Board font stack", G_T, "f"], ["monoFontFamily", "Monospace font stack", G_T, "f"], ["scale", "Board scale (%)", G_T, "i", 50, 250],
-    ["density", "Density", G_T, "e", ["compact", "comfortable", "spacious"]], ["composerWidth", "Composer width (px)", G_T, "i", 360, 2000],
+    ["density", "Density", G_T, "e", ["compact", "comfortable", "spacious"], "comfortable"], ["composerWidth", "Composer width (px)", G_T, "i", 360, 2000],
     ["statusStripeWidth", "Status stripe width (px)", G_B, "i", 0, 12], ["providerEdgeWidth", "Provider stripe width (px)", G_B, "i", 0, 8], ["needsYouTint", "Needs you tint (%)", G_P, "i", 0, 60],
   ].map(([k, title, g, t, a, b]) => [k, t === "c" ? { title, "x-group": g, type: "string", pattern: HEX, "x-control": "color" }
     : t === "i" ? { title, "x-group": g, type: "integer", minimum: a, maximum: b }
-    : t === "f" ? { title, "x-group": g, type: "string", pattern: FONT, maxLength: 160, "x-control": "font" } : { title, "x-group": g, type: "string", enum: a }]));
+    : t === "f" ? { title, "x-group": g, type: "string", pattern: FONT, maxLength: 160, "x-control": "font" } : { title, "x-group": g, type: "string", enum: a, defaultValue: b ?? a[0] }]));
 
   const zip = (ks, vs, base = {}) => Object.assign({ ...base }, ...ks.map((k, i) => ({ [k]: vs[i] })));
   const H_KEYS = ["boardBackground", "columnBackground", "cardBackground", "popupBackground", "inputBackground", "text", "mutedText", "titleText", "link", "border", "accent", "accentText", "accentHover", "hoverBackground", "selectionBackground", "focus", "error", "needsYou", "review", "running", "queued", "done", "claude", "codex", "grok", "antigravity"];
@@ -74,9 +76,10 @@ const BoardTheme = (() => {
     if (behavior.has(p.id) || launchFields.has(p.id) || p.always || p.person || p.theme || p.at || /^(keys|msg|vscode|layout)\./.test(p.id) || /^bell\.(finished|error|other|keep)$/.test(p.id)) continue;
     const key = "part." + p.id, group = PART_LIST.groups.find(([id]) => p.id.startsWith(id + "."))[1];
     const options = p.kind ? partChoices(p) : [["on", "Show"], ["off", "Hide"]];
+    const defVal = p.kind === "section" ? (p.default || "shown") : p.kind ? (p.default ?? options[0]?.[0] ?? "") : (p.default === false ? "off" : "on");
     const spec = p.kind === "number" ? { type: "integer", minimum: p.min, maximum: p.max }
       : p.kind === "color" ? { type: "string", pattern: HEX, "x-control": "color" }
-      : { type: "string", enum: options.map(([v]) => v), options };
+      : { type: "string", enum: options.map(([v]) => v), options, defaultValue: defVal };
     CONTROLS[key] = { ...spec, title: p.name, "x-group": group };
     if (p.var) TOKENS[key] = p.var;
     visualParts.set(key, p);
@@ -589,13 +592,18 @@ const BoardTheme = (() => {
     overlay.oncontextmenu = (e) => { e.preventDefault(); cancel(); };
     dialog.style.visibility = "hidden"; document.body.append(overlay); overlay.focus();
   }
+  function enumDefault(key, spec) {
+    const baseProps = draft?.design?.base ? source({ palette: draft.design.base }, kind())[0] : null;
+    if (baseProps && Object.hasOwn(baseProps, key) && spec.enum.includes(baseProps[key])) return baseProps[key];
+    return spec.defaultValue && spec.enum.includes(spec.defaultValue) ? spec.defaultValue : spec.enum[0];
+  }
   function makeThemeControl(id, spec, key, value) {
     let entry;
     if (spec["x-control"] === "color") {
       const pair = colorPairInput({ id, label: spec.title, value, onInput: () => updateField(key, entry) });
       entry = { input: pair.input, swatch: pair.swatch, spec, ctrl: pair.el };
     } else {
-      const input = spec.enum ? fillSelect(el("select", { id }), [["", "Default"], ...(spec.options || spec.enum.map((v) => [v, v[0].toUpperCase() + v.slice(1)]))])
+      const input = spec.enum ? fillSelect(el("select", { id }), spec.options || spec.enum.map((v) => [v, v[0].toUpperCase() + v.slice(1)]))
         : el("input", spec.type === "integer" ? { id, type: "number", min: spec.minimum, max: spec.maximum, step: 1, placeholder: "Default", value } : { id, type: "text", maxLength: spec.maxLength ?? 9, placeholder: "Default", spellcheck: false, value });
       input.oninput = () => updateField(key, entry);
       entry = { input, swatch: undefined, spec, ctrl: input };
@@ -637,12 +645,12 @@ const BoardTheme = (() => {
   const previewOf = () => (!draft.id && !draft.unsaved && JSON.stringify(draft.properties) === draft.baseJson ? { palette: draft.choice }
     : { properties: { ...(draft.design?.base ? source({ palette: draft.design.base }, kind())[0] : {}), ...draft.properties }, design: draft.design });
   function setDraft({ choice = "draft", id = "", name = "", properties, design: of = null, unsaved = false }) {
-    draft = { choice: unsaved ? "draft" : choice, id, unsaved, design: of, properties: { ...properties }, baseName: name, baseJson: JSON.stringify(properties) };
+    draft = { choice: unsaved ? "draft" : choice, id, unsaved, design: of, properties: { ...properties }, baseProps: { ...properties }, baseName: name, baseJson: JSON.stringify(properties) };
     nameInput.value = name; selectPart(target.value);
     fillSelect(picker, [...PALETTES, ...library.map((r) => ["theme:" + r.id, r.theme.name]), ...(unsaved ? [["draft", "Unsaved theme"]] : [])]);
     picker.value = draft.choice;
     for (const [, { input }] of inputs) { input.setCustomValidity(""); input.removeAttribute("aria-invalid"); }
-    for (const [k, { input }] of inputs) input.value = draft.properties[k] ?? "";
+    for (const [k, { input, spec }] of inputs) input.value = draft.properties[k] ?? (spec.enum ? enumDefault(k, spec) : "");
     nameInput.setCustomValidity(""); syncSaveLabel(); showError(); status.textContent = "Previewing on this board";
     preview = previewOf();
     clearTimeout(timer); timer = setTimeout(() => { if (dialog.open) { render(); requestAnimationFrame(sampleColors); } }, 40);
@@ -680,7 +688,8 @@ const BoardTheme = (() => {
     input.setCustomValidity(ok ? "" : swatch ? "Use #RRGGBB or #RRGGBBAA." : "Enter a comma-separated font stack.");
     input.setAttribute("aria-invalid", String(!input.validity.valid));
     if (!input.validity.valid) return;
-    if (!v) delete draft.properties[key]; else draft.properties[key] = spec.type === "integer" ? input.valueAsNumber : v;
+    if (!v || (spec.enum && v === enumDefault(key, spec) && draft.baseProps?.[key] !== v)) delete draft.properties[key];
+    else draft.properties[key] = spec.type === "integer" ? input.valueAsNumber : v;
     if (swatch && v) swatch.value = v.slice(0, 7);
     syncSaveLabel();
     preview = previewOf();

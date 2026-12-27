@@ -9,11 +9,14 @@ use crate::board::{background, Board, Hooked, Step};
 use crate::{attach, handoff, limits, provider, util::{fsx, hash, path, text}};
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::{env, ffi::OsStr, fs::File, io::{self, Read, Seek, SeekFrom}, path::Path};
+use std::{env, ffi::OsStr, fs::{self, File}, io::{self, Read, Seek, SeekFrom}, path::{Path, PathBuf}};
 
 const LARGEST: u64 = 4 << 20;
 const TRANSCRIPT: u64 = 64 << 20;
 const TITLE_TAIL: usize = 512 << 10;
+const CODEX_INDEX_TAIL: usize = 2 << 20;
+const GROK_SUMMARY_CAP: usize = 256 << 10;
+const MAX_GROK_SESSION_DIRS: usize = 512;
 const TITLE: usize = 80;
 const REPEAT_WINDOW: &str = "repeat.window";
 
@@ -334,6 +337,127 @@ fn claude_title(db: &Board, task: u32, p: &str, session: &str) -> Option<String>
     given.or(made)
 }
 
+fn codex_index_path(transcript_path: &str) -> Option<PathBuf> {
+    let tp = transcript_path.trim();
+    if !tp.is_empty() {
+        for ancestor in Path::new(tp).ancestors() {
+            if ancestor.file_name() == Some(OsStr::new("sessions")) {
+                return ancestor.parent().map(|home| home.join("session_index.jsonl"));
+            }
+        }
+    }
+    env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::home::user().ok().map(|u| u.join(".codex")))
+        .map(|home| home.join("session_index.jsonl"))
+}
+
+pub(crate) fn codex_title(db: &Board, task: u32, transcript_path: &str, session: &str) -> Option<String> {
+    let index = codex_index_path(transcript_path)?;
+    codex_title_in(db, task, &index, session)
+}
+
+fn codex_title_in(db: &Board, task: u32, index: &Path, session: &str) -> Option<String> {
+    let session = session.trim();
+    if session.is_empty() || path::is_symlink_or_reparse(index) { return None; }
+    let meta = index.symlink_metadata().ok()?;
+    let len = meta.len();
+    if !meta.is_file() || len > TRANSCRIPT { return None; }
+    const CURSOR_KEY: &str = "title.cursor";
+    let key_path = path::forward(index);
+    let prev = db.fact(task, CURSOR_KEY).ok().flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let matched_prev = prev.as_ref().filter(|v| {
+        v["path"].as_str() == Some(key_path.as_str()) && v["session"].as_str() == Some(session)
+    });
+    let (mut offset, mut found) = match matched_prev {
+        Some(v) => (v["offset"].as_u64().unwrap_or(0), v["title"].as_str().map(str::to_owned)),
+        None => (0, None),
+    };
+    if offset == len && matched_prev.is_some() { return found; }
+    let (bytes, on_boundary) = if offset > 0 && offset < len {
+        let delta = (len - offset).min(CODEX_INDEX_TAIL as u64);
+        let start = len - delta;
+        let Ok(mut f) = File::open(index) else { return found };
+        if f.seek(SeekFrom::Start(start)).is_err() { return found; }
+        let mut buf = Vec::with_capacity(delta as usize);
+        if f.take(delta).read_to_end(&mut buf).is_err() { return found; }
+        (buf, start == offset)
+    } else {
+        found = None;
+        fsx::read_tail_bytes(index, CODEX_INDEX_TAIL).ok()?
+    };
+    let complete_len = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let base_offset = len.saturating_sub(bytes.len() as u64);
+    offset = base_offset + complete_len as u64;
+    let needle = session.as_bytes();
+    for line in bytes[..complete_len].split(|&b| b == b'\n').skip(usize::from(!on_boundary)) {
+        if !line.windows(needle.len()).any(|w| w == needle) { continue; }
+        let Ok(entry) = serde_json::from_slice::<Value>(line) else { continue };
+        if entry.get("id").and_then(Value::as_str) != Some(session) { continue; }
+        if let Some(t) = entry.get("thread_name").and_then(Value::as_str).and_then(fitting) { found = Some(t); }
+    }
+    let _ = db.set_fact(task, CURSOR_KEY, &json!({ "path": key_path, "session": session, "offset": offset, "title": found }).to_string());
+    found
+}
+
+fn safe_grok_session(session: &str) -> bool {
+    let b = session.as_bytes();
+    !b.is_empty() && b.len() <= 100 && b[0].is_ascii_alphanumeric()
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'.' | b'_' | b'-'))
+}
+
+fn read_grok_summary_title(summary: &Path) -> Option<String> {
+    let raw = fsx::read_regular_utf8_capped(summary, GROK_SUMMARY_CAP, "grok summary.json").ok()?;
+    let val: Value = serde_json::from_str(text::strip_bom(&raw)).ok()?;
+    val.get("generated_title").and_then(Value::as_str).and_then(fitting)
+        .or_else(|| val.get("session_summary").and_then(Value::as_str).and_then(fitting))
+}
+
+pub(crate) fn grok_title(session: &str, cwd: &str, transcript_path: &str) -> Option<String> {
+    let session = session.trim();
+    if !safe_grok_session(session) { return None; }
+    let tp = transcript_path.trim();
+    if !tp.is_empty() {
+        let parent = Path::new(tp).parent()?;
+        if parent.file_name() == Some(OsStr::new(session)) {
+            return read_grok_summary_title(&parent.join("summary.json"));
+        }
+    }
+    let home = env::var_os("GROK_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::home::user().ok().map(|u| u.join(".grok")))?;
+    grok_title_in(&home, session, cwd)
+}
+
+fn grok_title_in(home: &Path, session: &str, cwd: &str) -> Option<String> {
+    if !safe_grok_session(session) { return None; }
+    let root = home.join("sessions");
+    let cwd = cwd.trim();
+    if !cwd.is_empty() {
+        let direct = root.join(text::percent_encode(cwd)).join(session).join("summary.json");
+        if let Some(t) = read_grok_summary_title(&direct) { return Some(t); }
+        if cfg!(windows) && cwd.contains('/') {
+            let win_direct = root.join(text::percent_encode(&cwd.replace('/', "\\"))).join(session).join("summary.json");
+            if let Some(t) = read_grok_summary_title(&win_direct) { return Some(t); }
+        }
+        let want = path::norm_key(Path::new(cwd));
+        for entry in fs::read_dir(&root).ok()?.flatten().take(MAX_GROK_SESSION_DIRS) {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if path::norm_key(Path::new(&text::percent_decode(&name))) != want { continue; }
+            if let Some(t) = read_grok_summary_title(&entry.path().join(session).join("summary.json")) { return Some(t); }
+        }
+        return None;
+    }
+    for entry in fs::read_dir(&root).ok()?.flatten().take(MAX_GROK_SESSION_DIRS) {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+        if let Some(t) = read_grok_summary_title(&entry.path().join(session).join("summary.json")) { return Some(t); }
+    }
+    None
+}
+
 pub(crate) fn delegation_brief(db: &Board, task: u32) -> Option<String> {
     use crate::board::delegation::{auto_delegate_enabled, default_limits, TOTAL};
     let own = db.grant(task).ok().flatten();
@@ -395,8 +519,22 @@ pub fn run(db: &mut Board, provider: &str, task: Option<u32>, attempt: Option<u3
     if let Some(left) = told.background.as_mut().filter(|l| !l.commands.is_empty()) {
         left.outputs = background::outputs(left.dir.as_deref(), word("session_id"));
     }
-    if provider == "claude" && !inner && matches!(name, "UserPromptSubmit" | "Stop" | "StopFailure") && !db.named(task).unwrap_or(true) {
-        told.title = claude_title(db, task, word("transcript_path"), word("session_id"));
+    let transcript_raw = word("transcript_path").trim();
+    let transcript_norm = if cfg!(windows) && provider == "codex" && transcript_raw.starts_with('/') && !transcript_raw.starts_with("//") {
+        match provider::codex_wsl(db.pref(provider::CODEX_WSL_PREF)?.as_deref()) {
+            Some(Some(distro)) => crate::wsl::from_wsl(transcript_raw, &distro),
+            _ => transcript_raw.to_owned(),
+        }
+    } else {
+        transcript_raw.to_owned()
+    };
+    if !inner && matches!(name, "UserPromptSubmit" | "Stop" | "StopFailure") && !db.named(task).unwrap_or(true) {
+        told.title = match provider {
+            "claude" => claude_title(db, task, transcript_raw, word("session_id")),
+            "codex" => codex_title(db, task, &transcript_norm, word("session_id")),
+            "grok" => grok_title(word("session_id"), word("cwd"), transcript_raw),
+            _ => None,
+        };
     }
     if !inner && told.attention == Some("asked") && !(name == "Notification" && db.attention(task)? == "asked") {
         let tp = word("transcript_path").trim();
@@ -409,15 +547,6 @@ pub fn run(db: &mut Board, provider: &str, task: Option<u32>, attempt: Option<u3
         db.set_fact(task, "said", &json!({ "attempt": attempt, "text": text }).to_string())?;
     }
     let taken = db.hooked(task, attempt, &told.hooked())?;
-    let transcript_raw = word("transcript_path").trim();
-    let transcript_norm = if cfg!(windows) && provider == "codex" && transcript_raw.starts_with('/') && !transcript_raw.starts_with("//") {
-        match provider::codex_wsl(db.pref(provider::CODEX_WSL_PREF)?.as_deref()) {
-            Some(Some(distro)) => crate::wsl::from_wsl(transcript_raw, &distro),
-            _ => transcript_raw.to_owned(),
-        }
-    } else {
-        transcript_raw.to_owned()
-    };
     if taken && !inner && !transcript_norm.is_empty() && db.fact(task, "transcript.path")?.as_deref() != Some(transcript_norm.as_str()) {
         db.set_fact(task, "transcript.path", &transcript_norm)?;
     }
@@ -685,5 +814,65 @@ mod tests {
         assert_eq!(of(json!({ "command": "cd C:/work && cargo test\ngit status" })), "cargo test");
         assert_eq!(of(json!({ "file_path": "C:\\work\\src\\a.rs" })), "src/a.rs");
         assert_eq!(of(json!({ "todos": [] })), "");
+    }
+
+    #[test]
+    fn codex_title_reads_session_index_incrementally_from_transcript_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (project, codex_home) = (root.join("repo"), root.join("codex-home"));
+        let sess_dir = codex_home.join("sessions").join("2026").join("12").join("27");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        super::Board::init(&project, 2).unwrap();
+        let mut db = super::Board::open(&project).unwrap();
+        let id = db.add(None, false, false, &crate::board::Fields {
+            provider: Some("codex".into()), prompt: Some("Fix parser".into()), ..crate::board::Fields::default()
+        }).unwrap();
+        let rollout = sess_dir.join("rollout-2026-12-27-thread-abc.jsonl");
+        std::fs::write(&rollout, "").unwrap();
+        let index = codex_home.join("session_index.jsonl");
+        std::fs::write(&index, format!(
+            "{}\n{}\n",
+            json!({ "id": "other-thread", "thread_name": "Ignore other", "updated_at": "2026-12-27T01:00:00Z" }),
+            json!({ "id": "thread-abc", "thread_name": "First Codex Title", "updated_at": "2026-12-27T01:01:00Z" }),
+        )).unwrap();
+        let tp = rollout.to_string_lossy().into_owned();
+        assert_eq!(super::codex_title(&db, id, &tp, "thread-abc").as_deref(), Some("First Codex Title"));
+        assert_eq!(super::codex_title(&db, id, &tp, "thread-abc").as_deref(), Some("First Codex Title"));
+        // Appended rename line is picked up incrementally.
+        let mut content = std::fs::read_to_string(&index).unwrap();
+        content.push_str(&format!("{}\n", json!({ "id": "thread-abc", "thread_name": "Updated Codex Title", "updated_at": "2026-12-27T01:02:00Z" })));
+        std::fs::write(&index, content).unwrap();
+        assert_eq!(super::codex_title(&db, id, &tp, "thread-abc").as_deref(), Some("Updated Codex Title"));
+        assert_eq!(super::codex_title(&db, id, &tp, "missing-thread"), None);
+    }
+
+    #[test]
+    fn grok_title_reads_generated_title_and_summary_fallback_across_slash_encodings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (grok_home, work) = (root.join("grok-home"), root.join("repo"));
+        std::fs::create_dir_all(&work).unwrap();
+        let encoded = crate::util::text::percent_encode(&work.to_string_lossy());
+        let s1 = grok_home.join("sessions").join(&encoded).join("grok-s1");
+        let s2 = grok_home.join("sessions").join(&encoded).join("grok-s2");
+        std::fs::create_dir_all(&s1).unwrap();
+        std::fs::create_dir_all(&s2).unwrap();
+        std::fs::write(s1.join("summary.json"), json!({
+            "generated_title": "Extract approval prompts",
+            "session_summary": "Older summary"
+        }).to_string()).unwrap();
+        std::fs::write(s2.join("summary.json"), json!({
+            "generated_title": "",
+            "session_summary": "Fallback Grok summary"
+        }).to_string()).unwrap();
+        let work_fwd = crate::util::path::forward(&work);
+        assert_eq!(super::grok_title_in(&grok_home, "grok-s1", &work_fwd).as_deref(), Some("Extract approval prompts"));
+        assert_eq!(super::grok_title_in(&grok_home, "grok-s2", &work_fwd).as_deref(), Some("Fallback Grok summary"));
+        assert_eq!(super::grok_title_in(&grok_home, "../escape", &work_fwd), None);
+        let events = s1.join("events.jsonl");
+        std::fs::write(&events, "").unwrap();
+        assert_eq!(super::grok_title("grok-s1", "", &events.to_string_lossy()).as_deref(), Some("Extract approval prompts"));
     }
 }
