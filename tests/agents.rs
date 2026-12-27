@@ -327,3 +327,68 @@ fn a_provider_program_run_as_a_command_is_in_the_tree() {
     assert_eq!(place.tree("3")["From Grok"], row("", 1, "failed", 0));
     assert_eq!(place.tree("4")["From Antigravity"], row("", 1, "completed", 0));
 }
+
+#[test]
+fn antigravity_swarm_workers_and_subagent_metadata_and_claude_jsonl_without_meta_are_found() {
+    let place = Place::new();
+    place.ok(&["add", "Antigravity Swarm"]);
+    place.ok(&["add", "Claude No Meta"]);
+
+    let agy_log = |id: &str| format!("agy/brain/{id}/.system_generated/logs/transcript.jsonl");
+    let agy_sub = |parent: &str, id: &str| format!("agy/brain/{parent}/.system_generated/subagents/{id}.json");
+    let agy_tool = |name: &str| json!({ "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{ "name": name, "args": {} }] });
+    let agy_msg = |text: &str| json!({ "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": format!("Created At: x\nCompleted At: y\n{text}") });
+    let agy_over = json!({ "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": "Finished" });
+
+    // Coordinator transcript has no invoke_subagent lines: swarm workers live in subagents/*.json + swarm/members.json.
+    let main = place.write(&agy_log("coord1"), &[agy_tool("swarm_wait")]);
+    place.write("agy/brain/coord1/.system_generated/swarm/members.json", &[json!({
+        "title": "Parallel Swarm",
+        "members": {
+            "coordinator": { "conversation_id": "coord1", "role": "coordinator", "phase": "RUNNING", "wake_mode": "mentions", "killed": false },
+            "w-running": { "conversation_id": "sw1", "role": "worker", "phase": "RUNNING", "wake_mode": "working", "killed": false, "applied_model": "gemini-4-neon-xhigh" },
+            "w-waiting": { "conversation_id": "sw2", "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": false, "model": "gemini-4-neon-high" },
+            "w-done": { "conversation_id": "sw3", "role": "worker", "phase": "KILLED", "wake_mode": "working", "killed": true, "model": "gemini-4-neon-high" },
+            "w-killed-mid": { "conversation_id": "sw4", "role": "worker", "phase": "KILLED", "wake_mode": "working", "killed": true, "model": "gemini-4-neon-high" },
+            "w-helper": { "conversation_id": "sw5", "role": "worker", "phase": "RUNNING", "wake_mode": "working", "killed": false, "model": "gemini-4-neon-high" }
+        }
+    })]);
+    for (id, role, state) in [
+        ("sw1", "Swarm Worker (w-running)", "SUBAGENT_STATE_ALIVE"),
+        ("sw2", "Swarm Worker (w-waiting)", "SUBAGENT_STATE_ALIVE"),
+        ("sw3", "Swarm Worker (w-done)", "SUBAGENT_STATE_KILLED"),
+        ("sw4", "Swarm Worker (w-killed-mid)", "SUBAGENT_STATE_KILLED"),
+        ("inv1", "Audit Specialist", "SUBAGENT_STATE_KILLED"),
+    ] {
+        let kind = if id == "inv1" { "research" } else { "worker" };
+        place.write(&agy_sub("coord1", id), &[json!({ "conversationId": id, "subagentDescriptor": { "typeName": kind, "role": role }, "state": state })]);
+    }
+    // Helper worker nested under w-running.
+    place.write(&agy_sub("sw1", "sw5"), &[json!({ "conversationId": "sw5", "subagentDescriptor": { "typeName": "worker", "role": "Swarm Worker (w-helper)" }, "state": "SUBAGENT_STATE_ALIVE" })]);
+
+    place.write(&agy_log("sw1"), &[agy_tool("read_file")]);
+    place.write(&agy_log("sw2"), &[agy_tool("swarm_wait"), agy_msg("Waiting for a message that calls on you by name.")]);
+    place.write(&agy_log("sw3"), &[agy_tool("post_message"), agy_tool("swarm_wait"), agy_msg("Waiting for a message that calls on you by name.")]);
+    place.write(&agy_log("sw4"), &[agy_tool("run_command"), agy_msg("Command exited with code 1.")]);
+    place.write(&agy_log("sw5"), &[agy_tool("edit_file")]);
+    place.write(&agy_log("inv1"), &[agy_tool("read_file"), agy_over]);
+    place.session(1, "antigravity", "running", &main);
+
+    let tree = place.tree("1");
+    assert_eq!(tree["w-running"], row("", 1, "running", 1), "{tree:?}");
+    assert_eq!(tree["w-helper"], row("sw1", 2, "running", 1), "{tree:?}");
+    assert_eq!(tree["w-waiting"], row("", 1, "completed", 1), "{tree:?}");
+    assert_eq!(tree["w-done"], row("", 1, "completed", 2), "{tree:?}");
+    assert_eq!(tree["w-killed-mid"], row("", 1, "interrupted", 1), "{tree:?}");
+    assert_eq!(tree["Audit Specialist"], row("", 1, "completed", 1), "{tree:?}");
+    let rows: Vec<Value> = serde_json::from_str(&place.ok(&["agents", "1", "--json"])).unwrap();
+    let w1 = rows.iter().find(|r| r["title"] == "w-running").unwrap();
+    assert_eq!((w1["role"].as_str(), w1["model"].as_str()), (Some("swarm"), Some("gemini-4-neon-xhigh")));
+
+    // Claude subagent whose .jsonl exists before/without a matching .meta.json is still found.
+    let claude_main = place.write("claude/p/s2.jsonl", &[asked("Lead")]);
+    place.write("claude/p/s2/subagents/agent-nometa1.jsonl", &[asked("Run live check"), did("Bash", "t1", json!({ "command": "cargo check" }))]);
+    place.session(2, "claude", "running", &claude_main);
+    let tree = place.tree("2");
+    assert_eq!(tree["Run live check"], row("", 1, "running", 1), "{tree:?}");
+}

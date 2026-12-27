@@ -177,3 +177,17 @@ test('a quiet session has one mark with its time, whichever word the command use
   for (const flag of ['', 'repeating', 'limited']) assert.equal(since({ flag }), 0, flag);
   for (const more of [{ attention: 'asked' }, { ticket: true }, { bg: true }, { state: 'review' }]) assert.equal(since({ flag: 'quiet', ...more }), 0);
 });
+
+test('Control Desk: podKids shows active subtasks by default, all when expanded, and only needs-input when collapsed', () => {
+  const src = fs.readFileSync(here('media/board/looks/control.js'), 'utf8');
+  const code = src.match(/^\s*const podPick =[\s\S]*?^\s*\};$/m);
+  assert.ok(code, 'podPick/podKids present');
+  const ctx = vm.createContext({ boardUi: { subtasks: {} }, columnOf: (k) => k.status });
+  vm.runInContext(code[0] + '\nglobalThis.podKids = podKids;', ctx);
+  const kids = [{ id: '2', status: 'needs-input' }, { id: '3', status: 'running' }, { id: '4', status: 'done' }];
+  assert.deepEqual(ctx.podKids('1', kids).map((k) => k.id), ['2', '3'], 'default hides done subtasks');
+  ctx.boardUi.subtasks['1'] = 1;
+  assert.deepEqual(ctx.podKids('1', kids).map((k) => k.id), ['2', '3', '4'], 'expanded shows all subtasks');
+  ctx.boardUi.subtasks['1'] = 0;
+  assert.deepEqual(ctx.podKids('1', kids).map((k) => k.id), ['2'], 'collapsed keeps only needs-input');
+});

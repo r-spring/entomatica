@@ -14,23 +14,47 @@
   const LABEL = { prompt: "Told", text: "Said", thinking: "Thought", note: "", result: "Got back", ran: "Ran" };
   const SHORT = 40, STRIP = 6, stateOf = (a) => STATE[a.state] || STATE.interrupted;
   const byStart = (a, b) => (a.started || Infinity) - (b.started || Infinity) || (a.id < b.id ? -1 : 1);
+  // Priority: needs-input (0) > running (1) > quiet / failed / review / queued (2) > ended (3).
+  const TASK_RANK = { "needs-input": 0, running: 1, review: 2, queued: 2, done: 3 };
+  const AGENT_RANK = { running: 1, quiet: 2, failed: 2, completed: 3, interrupted: 3 };
+  const selfRank = (n) => (n.sub ? (TASK_RANK[n.sub.status] ?? 2) : n.agent.group ? 3 : (AGENT_RANK[n.agent.state] ?? 3));
+  const endedAt = (n) => (n.agent ? (n.agent.ended || n.agent.updated || n.agent.started || 0) : (Number(n.sub?.updatedAt || n.sub?.createdAt) || 0) / 1000);
+  const byPriority = (a, b) => a.rank - b.rank || (a.rank === 3 ? endedAt(b) - endedAt(a) : 0) || (a.order - b.order);
 
   function forest(agentsOf, taskId, tasks = null, seen = new Set()) {
     if (seen.has(taskId)) return [];
     seen.add(taskId);
     const list = [...(agentsOf.get(taskId)?.values() || [])].sort(byStart), kids = new Map(), ids = new Set(list.map((a) => a.id));
     for (const a of list) { const p = a.parent && ids.has(a.parent) && a.parent !== a.id ? a.parent : ""; (kids.get(p) || kids.set(p, []).get(p)).push(a); }
-    const node = (a) => { const own = (kids.get(a.id) || []).map(node); return { key: `${taskId}:${a.id}`, task: taskId, agent: a, kids: own, work: (!a.group && a.state === "running") || own.some((k) => k.work) }; };
+    const node = (a, order) => {
+      const own = (kids.get(a.id) || []).map(node).sort(byPriority);
+      const n = { key: `${taskId}:${a.id}`, task: taskId, agent: a, kids: own, order, work: (!a.group && a.state === "running") || own.some((k) => k.work), rank: 3 };
+      n.rank = Math.min(selfRank(n), ...own.map((k) => k.rank));
+      return n;
+    };
     const out = (kids.get("") || []).map(node);
     const children = tasks instanceof Map ? (tasks.get(taskId) || []) : (tasks || []).filter((t) => t.parentId === taskId);
-    for (const t of children) if (!seen.has(t.id)) { const own = forest(agentsOf, t.id, tasks, seen); out.push({ key: `#${t.id}`, task: t.id, sub: t, kids: own, work: t.status === "running" || own.some((k) => k.work) }); }
-    return out;
+    for (const t of children) if (!seen.has(t.id)) {
+      const own = forest(agentsOf, t.id, tasks, seen);
+      const n = { key: `#${t.id}`, task: t.id, sub: t, kids: own, order: out.length, work: t.status === "running" || t.status === "needs-input" || own.some((k) => k.work), rank: 3 };
+      n.rank = Math.min(selfRank(n), ...own.map((k) => k.rank));
+      out.push(n);
+    }
+    return out.sort(byPriority);
   }
   const size = (nodes) => nodes.reduce((n, k) => n + 1 + size(k.kids), 0);
   function flatten(nodes, { open = () => true, pick = () => true } = {}, lines = [], out = []) {
     const shown = nodes.filter(pick);
     shown.forEach((n, i) => { const last = i === shown.length - 1, isOpen = n.kids.length > 0 && open(n); out.push({ node: n, lines, last, open: isOpen }); if (isOpen) flatten(n.kids, { open, pick }, [...lines, !last], out); });
     return out;
+  }
+  function stripRows(listed, { pick, compact = false, total = size(listed), open = () => true, statusOf = (t) => t.status } = {}) {
+    if (pick === 1) return flatten(listed, { open });
+    if (pick === 0 || compact) return [];
+    const active = flatten(listed, { pick: (k) => k.work || (k.sub && statusOf(k.sub) !== "done") });
+    let urgent = 0;
+    while (urgent < active.length && active[urgent].node.rank <= 1) urgent += 1;
+    return active.slice(0, Math.max(STRIP, urgent));
   }
   // Every subtask in a tree but the groups, which only hold others. `column` gives a task's status.
   function tally(nodes, column = (t) => t.status, n = { all: 0, running: 0, needs: 0, quiet: 0, failed: 0, done: 0 }) {
@@ -83,7 +107,7 @@
     return [`${n.running} running`, `${n.ended} ended`, n.unknown && `${n.unknown} not known`].filter(Boolean).join(" · ");
   }
 
-  const pure = { mergeProcs, procRows, procWords, forest, flatten, tally, tallyWords, tookOf, duration, pair, merge, inOrder, size };
+  const pure = { mergeProcs, procRows, procWords, forest, flatten, stripRows, tally, tallyWords, tookOf, duration, pair, merge, inOrder, size };
   if (typeof module === "object" && module.exports) { module.exports = pure; return; }
 
   const LOG_CAP = 500;
@@ -222,17 +246,27 @@
     if (!nodes.length) { if (!node.hidden) { node.hidden = true; node.replaceChildren(); node._ag = null; } return; }
     node.hidden = false;
     if (!node._ag || !node.contains(node._ag.head)) {
-      const head = headOf(id), list = el("ul", { cls: "ag-rows", ariaLabel: "Subtasks" }), all = el("button", { type: "button", cls: "link ag-all", title: "Show every subtask, finished ones too", data: { focusKey: `aga:${id}` }, onclick: (e) => { e.stopPropagation(); setSubtasksOpen(id, true); } });
+      const head = headOf(id), list = el("ul", { cls: "ag-rows", ariaLabel: "Subtasks" }), all = el("button", { type: "button", cls: "link ag-all", title: "Show every subtask, finished ones too", data: { focusKey: `aga:${id}` }, onclick: (e) => { e.stopPropagation(); setSubtasksOpen(id, chosen(id) === 1 ? null : true); } });
       node.replaceChildren(head, list, all); node._ag = { head, list, all };
     }
     const { head, list, all } = node._ag, own = renderTasksById.get(id), here = own && columnOf(own), n = tally(nodes, columnOf);
     const nested = (k) => !!k.sub && (node.dataset.nest === "card" || columnOf(k.sub) === here), listed = nodes.filter((k) => !nested(k)), total = size(listed);
-    const compact = node.closest(".op-row, .st-task"), pick = chosen(id);
-    let rows = pick === 1 ? flatten(listed, { open: opener(total) }) : pick === 0 || compact ? [] : flatten(listed, { pick: (k) => k.work || (k.sub && columnOf(k.sub) !== "done") }).slice(0, STRIP);
-    const open = pick === 1 || (pick !== 0 && (rows.length > 0 || listed.length < nodes.length));
+    const nestedDone = nodes.filter((k) => nested(k) && columnOf(k.sub) === "done").length;
+    const nestedActive = nodes.length - listed.length - nestedDone;
+    const nestedShown = node.dataset.nest === "card" ? nestedActive : (nodes.length - listed.length);
+    const compact = !!node.closest(".op-row, .st-task"), pick = chosen(id);
+    const rows = stripRows(listed, { pick, compact, total, open: opener(total), statusOf: columnOf });
+    const open = pick === 1 || (pick !== 0 && (rows.length > 0 || nestedShown > 0));
     drawHead(head, tallyWords(n), open);
     drawRows(list, rows, false);
-    all.hidden = pick !== undefined || !open || rows.length >= total; setText(all, `Show all ${total}`);
+    const activeCount = stripRows(listed, { pick: undefined, compact: false, total, statusOf: columnOf }).length;
+    const hasEnded = total > activeCount || (node.dataset.nest === "card" && nestedDone > 0);
+    if (pick === 1 && !compact && hasEnded && (activeCount > 0 || nestedActive > 0)) {
+      all.hidden = false; setText(all, "Hide ended"); all.title = "Show only active subtasks";
+    } else {
+      all.hidden = pick !== undefined || !open || (!hasEnded && rows.length >= total);
+      setText(all, `Show all ${n.all}`); all.title = "Show every subtask, finished ones too";
+    }
   }
   const section = (t) => {
     if (!has(t.id) && !renderKidsByParent.has(t.id)) return null;
