@@ -230,8 +230,11 @@ fn relay_passes_lines_and_adds_only_the_board_prompt_resume_and_cancel() {
     let shown = from_relay.until(&mut seen, "board prompt", |v| v["method"] == "session/update");
     assert_eq!(shown["params"]["sessionId"], "old-9");
     assert_eq!(shown["params"]["update"]["content"]["text"], "\n\n> From the Entomatica board:\n> hello\n> there\n\n");
-    owner_lines.until(&mut told, "sent", |v| v["sent"]["id"] == "ento-2");
+    // The relay's word that it sent the line and the answer to it come in either order.
     let answer = owner_lines.until(&mut told, "prompt answer", |v| v["server"]["id"] == "ento-2");
+    if !told.iter().any(|v| v["sent"]["id"] == "ento-2") {
+        owner_lines.until(&mut told, "sent", |v| v["sent"]["id"] == "ento-2");
+    }
     assert_eq!(answer["server"]["result"]["_got"], "brief\n\nhello\nthere");
     assert_eq!(answer["server"]["result"]["_quote"], false);
 
@@ -303,8 +306,10 @@ fn grok_relay_forwards_user_wait_resolution_and_disconnects_cleanly() {
 
     // Owner session/new binds a new session id.
     ask(json!({ "id": "ento-10", "method": "session/new", "params": { "cwd": "/w", "mcpServers": [] } }));
-    owner_lines.until(&mut told, "session/new sent", |v| v["sent"]["id"] == "ento-10");
     let created = owner_lines.until(&mut told, "session/new reply", |v| v["server"]["id"] == "ento-10");
+    if !told.iter().any(|v| v["sent"]["id"] == "ento-10") {
+        owner_lines.until(&mut told, "session/new sent", |v| v["sent"]["id"] == "ento-10");
+    }
     assert_eq!(created["server"]["result"]["sessionId"], "new-1");
 
     // Server user-wait request reaches BOTH extension and owner; relay never answers it.

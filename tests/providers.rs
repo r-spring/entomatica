@@ -3555,7 +3555,8 @@ fn stopping() {
     let said = bench.ok(&["stop", "1"]);
     assert!(said.contains("#1 is stopping: the command that runs it in its terminal"), "{said}");
     terminal.ended();
-    assert!(terminal.text.contains("Task #1 was stopped: you asked"), "{:?}", terminal.text);
+    // The command has ended, and its last words can still be on their way.
+    terminal.wait_for("Task #1 was stopped: you asked");
     let task = bench.task(1);
     assert_eq!(task["state"], "review", "{task}");
     until("the stopped program and the one it started to end", || !alive(program) && !alive(child));

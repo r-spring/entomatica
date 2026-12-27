@@ -86,6 +86,10 @@ pub(super) fn fit(inherited: String, provider: &str) -> Result<String> {
         .with_context(|| format!("{provider} has no permission as narrow as its parent's, which is {inherited}. Nothing was added"))
 }
 
+/// What a task opened from a session gets if no permission is named for it: its parent's, but never one wider than
+/// that of the task whose session opens it.
+fn inherited(own: String, theirs: String) -> String { if widens(&theirs, &own) { own } else { theirs } }
+
 fn said(p: &str) -> String { let t = p.trim(); if t.is_empty() { "the provider's own default".to_owned() } else { t.to_owned() } }
 fn grant(db: &Connection, id: u32) -> Result<Option<Grant>> {
     Ok(fact(db, id, "delegation")?.and_then(|t| serde_json::from_str::<Grant>(&t).ok()).filter(|g| !g.auto || on_by_default(db)))
@@ -186,8 +190,7 @@ pub(super) fn admit(db: &Connection, parent_id: u32, opener: u32, permission: Op
         Some(a) if widens(a, &theirs) => bail!("A task opened under delegation starts with a permission no wider than its parent's, and #{parent_id} has {}. Nothing was added", said(&theirs)),
         Some(a) if widens(a, &own) => bail!("A task opened under delegation starts with a permission no wider than that of the task whose session opens it, and #{opener} has {}. Nothing was added", said(&own)),
         Some(a) => a.to_owned(),
-        None if widens(&theirs, &own) => own,
-        None => theirs,
+        None => inherited(own, theirs),
     };
     Ok(Some((holder_id, perm)))
 }
@@ -213,8 +216,8 @@ pub(super) fn check_permission_ceiling(db: &Connection, opener: u32, parent_id: 
         ),
         Some(a) => a.to_owned(),
         None => match theirs {
-            Some(t) if widens(&own, &t) => t,
-            _ => own,
+            Some(t) => inherited(own, t),
+            None => own,
         },
     };
     Ok(perm)
@@ -494,6 +497,88 @@ mod auto_delegate_tests {
         assert!(!db.maybe_auto_delegate(child_id).unwrap());
         assert!(db.grant(child_id).unwrap().is_none());
         assert_eq!(db.events(Some(child_id), 0, 50).unwrap().into_iter().filter(|e| e.kind == "auto_delegated").count(), 0);
+    }
+
+    const PERMISSIONS: [&str; 5] = ["plan", "", "edits", "auto", "bypass"];
+
+    #[test]
+    fn a_providers_default_counts_as_wider_than_any_permission_but_bypass() {
+        let wider: Vec<_> = PERMISSIONS.iter().flat_map(|a| PERMISSIONS.iter().map(move |c| (*a, *c))).filter(|(a, c)| widens(a, c)).collect();
+        assert_eq!(wider, [
+            ("", "plan"), ("", "edits"), ("", "auto"),
+            ("edits", "plan"), ("edits", ""),
+            ("auto", "plan"), ("auto", ""), ("auto", "edits"),
+            ("bypass", "plan"), ("bypass", ""), ("bypass", "edits"), ("bypass", "auto"),
+        ]);
+        assert!(!widens(" edits ", "edits"));
+    }
+
+    // With a grant of delegation and without one, for every permission of the two tasks and every one asked for.
+    #[test]
+    fn a_session_never_opens_a_task_with_more_than_its_own_permission() {
+        let (_tmp, mut db, opener) = board_with_task(4);
+        let parent = db.add(Some("Other"), true, false, &Fields::default()).unwrap();
+        db.delegate(parent, &Limits::default()).unwrap();
+        let named = |p: &str| if p.is_empty() { "the provider's own default".to_owned() } else { p.to_owned() };
+        for own in PERMISSIONS {
+            db.db.execute("UPDATE tasks SET permission=?2 WHERE id=?1", params![opener, own]).unwrap();
+            assert_eq!(check_permission_ceiling(&db.db, opener, None, None).unwrap(), own);
+            for theirs in PERMISSIONS {
+                db.db.execute("UPDATE tasks SET permission=?2 WHERE id=?1", params![parent, theirs]).unwrap();
+                let ask = |asked: Option<&str>| [
+                    check_permission_ceiling(&db.db, opener, Some(parent), asked),
+                    admit(&db.db, parent, opener, asked).map(|a| { let (holder, given) = a.unwrap(); assert_eq!(holder, parent); given }),
+                ];
+                for given in ask(None) {
+                    let given = given.unwrap();
+                    assert!(!widens(&given, own), "{own:?} opened {given:?} under {theirs:?}");
+                    assert_eq!(given, if widens(theirs, own) { own } else { theirs });
+                }
+                for asked in PERMISSIONS {
+                    for given in ask(Some(asked)) {
+                        match given {
+                            Ok(given) => assert!(given == asked && !widens(asked, own) && !widens(asked, theirs), "{own:?} opened {asked:?} under {theirs:?}"),
+                            Err(why) => {
+                                let why = why.to_string();
+                                assert!(why.ends_with("Nothing was added"), "{why}");
+                                assert!((widens(asked, own) && why.contains(&named(own))) || (widens(asked, theirs) && why.contains(&named(theirs))), "{own:?}, {theirs:?}, {asked:?}: {why}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn limits_hold_and_the_ones_not_named_stay() {
+        let (_tmp, mut db, lead) = board_with_task(4);
+        db.delegate(lead, &Limits { open: Some(3), total: Some(5), depth: Some(1), running: Some(2) }).unwrap();
+        let log = db.delegation_log(lead).unwrap();
+        assert_eq!(log[0]["text"], "Delegation allowed by you: 3 open at once, 5 in all, 1 level deep, 2 running at once");
+        db.delegate(lead, &Limits { open: Some(4), ..Limits::default() }).unwrap();
+        let kept = db.grant(lead).unwrap().unwrap();
+        assert_eq!((&kept["open"], &kept["total"], &kept["depth"], &kept["running"]), (&json!(4), &json!(5), &json!(1), &json!(2)));
+        let mut under = |p: u32| db.add(Some("Sub"), true, false, &Fields { parent: Some(p), opener: Some(p), ..Fields::default() });
+        let child = under(lead).unwrap();
+        assert!(under(child).unwrap_err().to_string().contains("this one would be 2 levels below"));
+        // A task that the user put below it is not one that it opened.
+        let users = db.add(Some("The user's"), true, false, &Fields { parent: Some(lead), ..Fields::default() }).unwrap();
+        assert!(db.acting(lead, users, "stops a session").is_err());
+        db.acting(lead, child, "stops a session").unwrap();
+    }
+
+    #[test]
+    fn a_grant_below_another_is_taken_back_first() {
+        let (_tmp, mut db, lead) = board_with_task(4);
+        let child = db.add(Some("Sub"), true, false, &Fields { parent: Some(lead), ..Fields::default() }).unwrap();
+        db.delegate(child, &Limits::default()).unwrap();
+        assert!(db.delegate(lead, &Limits::default()).unwrap_err().to_string().contains(&format!("entomatica delegate {child} --off")));
+        db.undelegate(child).unwrap();
+        db.delegate(lead, &Limits::default()).unwrap();
+        assert!(db.delegate(child, &Limits::default()).unwrap_err().to_string().contains(&format!("is below #{lead}")));
+        db.db.execute("UPDATE tasks SET state='done' WHERE id=?1", [lead]).unwrap();
+        assert!(db.delegate(lead, &Limits::default()).unwrap_err().to_string().contains("is done"));
     }
 
     #[test]

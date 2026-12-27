@@ -639,7 +639,8 @@ mod kani_proofs {
     fn laplace_pass_bps_bounded() {
         let (passed, starts): (u64, u64) = (kani::any(), kani::any());
         let bps = laplace_pass_bps(passed, starts);
-        assert!(bps <= BPS_SCALE && (bps > 0 || starts == u64::MAX));
+        // With nothing accepted, 1 / (starts + 2) rounds to 0 from 19,999 starts on.
+        assert!(bps <= BPS_SCALE && (bps > 0 || starts >= 19_999));
     }
 
     #[kani::proof]
