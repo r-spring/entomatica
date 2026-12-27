@@ -283,11 +283,11 @@ impl RelayDriver for GrokRelay {
     const PANEL_NAME: &'static str = "Grok's panel";
     fn log(&self, msg: &str) { say(msg); }
     fn window_pid(&self) -> Option<u32> { relay::unwrap_window_pid(&["entomatical-grok"]) }
-    fn connect_client(&self, tx: SyncSender<String>) -> Option<u64> {
+    fn connect_client(&self, tx: SyncSender<String>) -> Option<(u64, crate::relay::Behind)> {
         let mut s = self.state.lock().ok()?;
         let sessions: Vec<&str> = s.sessions.iter().map(String::as_str).collect();
         let greeting = json!({ "relay": { "ready": s.core.ready, "sessions": sessions } });
-        Some(s.core.clients.add(&greeting, tx))
+        Some((s.core.clients.add(&greeting, tx), s.core.clients.behind.clone()))
     }
     fn disconnect_client(&self, id: u64) {
         if let Ok(mut s) = self.state.lock() {

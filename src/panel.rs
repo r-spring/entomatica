@@ -380,6 +380,7 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
     }
     pub(crate) fn relayed(&mut self, message: Value) -> Option<PanelEnd> {
         if let Some(r) = message.get("relay") {
+            if r["behind"] == true { return Some(self.gone(false)); }
             if let Some(ready) = r["ready"].as_bool() { self.ready = ready; }
             D::on_relay_hello(self, r);
             return None;

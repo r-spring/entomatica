@@ -256,7 +256,7 @@ pub fn replay_receipt(state_dir: &Path, name: &str) -> Result<ReplayResult> {
     match outcome.as_str() {
         "" => problems.push("no outcome".to_owned()),
         "running" => problems.push("the call never finished: its outcome is still running".to_owned()),
-        "answered" | "done" | "ok" => {
+        "answered" | "kept" | "done" | "ok" => {
             output_checked = true;
             match receipt_output(&kind, &r) {
                 Some(out) => problems.extend(validate_output(&kind, &out)),
@@ -412,4 +412,20 @@ pub fn enhanced_report(tasks: &[ReportTask], tombstones: &[OutcomeTombstone], re
     let mut totals = Tally::default();
     for row in sources.values() { totals.add(row); }
     json!({ "sources": sources, "totals": totals })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_that_came_too_late_is_a_whole_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(RECEIPTS_SUBDIR);
+        fs::create_dir_all(&folder).unwrap();
+        let receipt = json!({ "kind": "title", "outcome": "kept", "sent": "Name it", "title": "Fix the shed" });
+        fs::write(folder.join("one.json"), receipt.to_string()).unwrap();
+        let replayed = replay_receipt(dir.path(), "one.json").unwrap();
+        assert!(replayed.valid, "{:?}", replayed.problems);
+    }
 }

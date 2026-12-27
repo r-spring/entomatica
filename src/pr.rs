@@ -336,6 +336,7 @@ impl BitbucketAuth {
         }
     }
 }
+fn bitbucket_said(text: &str, secret: Option<&str>) -> String { cap_chars(&redact(text.trim(), secret), 200) }
 fn redact(text: &str, secret: Option<&str>) -> String { match secret { Some(s) if s.len() >= 4 => text.replace(s, "[redacted]"), _ => text.to_owned() } }
 
 // --- Data models & normalizers ---
@@ -582,7 +583,17 @@ impl Client {
     fn host(&self) -> Host { self.repo.host }
     fn cli(&self, args: &[String], input: Option<&[u8]>) -> Result<String> {
         let host = self.host();
-        let ran = run_captured(&self.tools.for_host(host)?, args, &self.project, input, self.timeout)?;
+        // Where there are several remotes these choose one by themselves: the one that was named is it.
+        // Not for origin: from a fork, they go to the repository it came from, as they should.
+        let mut args = args.to_vec();
+        if self.repo.remote != "origin" {
+            match host {
+                Host::Github => args.push(format!("--repo={}/{}", if self.repo.hostname.is_empty() { "github.com" } else { &self.repo.hostname }, self.repo.name_with_owner)),
+                Host::Gitlab => args.push(format!("--repo={}", self.repo.url)),
+                Host::Azure | Host::Bitbucket => {}
+            }
+        }
+        let ran = run_captured(&self.tools.for_host(host)?, &args, &self.project, input, self.timeout)?;
         if ran.timed_out { return Err(pr_error(ErrorKind::Timeout, format!("{} timed out after {}s.", host.cli_label(), self.timeout.as_secs()))); }
         if !ran.ok { return Err(anyhow::Error::new(classify(host, if ran.stderr.trim().is_empty() { &ran.stdout } else { &ran.stderr }))); }
         Ok(ran.stdout)
@@ -636,7 +647,7 @@ impl Client {
         let status: u16 = code.trim().parse().map_err(|_| pr_error(ErrorKind::Unknown, "curl gave no HTTP status for Bitbucket."))?;
         if matches!(status, 401 | 403) { return Err(pr_error(ErrorKind::NotAuthenticated, format!("Bitbucket is not signed in. {}", Host::Bitbucket.auth_hint()))); }
         if (300..400).contains(&status) { return Err(pr_error(ErrorKind::Unknown, format!("Bitbucket answered with a redirect ({status}), which is not followed so the credential stays here."))); }
-        if !(200..300).contains(&status) { return Err(pr_error(ErrorKind::Unknown, format!("Bitbucket API error (HTTP {status}): {}", redact(&cap_chars(text.trim(), 200), secret)))); }
+        if !(200..300).contains(&status) { return Err(pr_error(ErrorKind::Unknown, format!("Bitbucket API error (HTTP {status}): {}", bitbucket_said(text, secret)))); }
         if text.trim().is_empty() { Ok(json!({})) } else { parse_json(text, if api_path.is_empty() { "repository" } else { api_path }, Host::Bitbucket) }
     }
 
@@ -1156,5 +1167,11 @@ mod tests {
         let from = |login: Value| json!({ "number": 7, "headRefName": "entomatica/3", "headRepositoryOwner": login });
         assert!(from_owner(&from(json!({ "login": "Mine" })), "mine") && from_owner(&json!({ "number": 7 }), "mine"));
         assert!(!from_owner(&from(json!({ "login": "stranger" })), "mine"));
+    }
+
+    #[test]
+    fn a_secret_at_the_end_of_a_long_error_is_not_shown_in_part() {
+        let said = bitbucket_said(&format!("{}app-password-1234567890", "x".repeat(190)), Some("app-password-1234567890"));
+        assert!(!said.contains("app-pass"), "{said}");
     }
 }

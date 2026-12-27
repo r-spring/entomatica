@@ -81,7 +81,7 @@ Tasks
   merge ID [--pass|--miss] [--evidence T] | discard ID [--force] [--pass|--miss] [--evidence T]
   delegate ID [--open N] [--total N] [--depth N] [--running N] | delegate ID --off
   schedule ID --after-reset|--at TIME|--cancel|--take | review diff|mark|note|notes|clear|task|evidence ID [OPTIONS]
-  pr ... | issues [link ID N|unlink ID|...] | vault show|set|clear|upload ID|verify ID [--json]
+  pr ... | issues [link ID N|unlink ID|...] | vault show|set|clear|upload ID [--again]|verify ID [--json]
   context obsidian scan|link|create|unlink ... | context asana workspaces|projects|tasks|link|unlink ...
 
 Sessions, Models, Helpers, Accounts & Parity
@@ -269,7 +269,7 @@ impl Opts {
         match (self.get(name), self.get(&file)) {
             (Some(_), Some(_)) => bail!("Use --{name} or --{file}, not both"),
             (Some(t), None) => Ok(Some(t)),
-            (None, Some(p)) => Ok(Some(read_text_file_safe(&p, &format!("--{file}"))?)),
+            (None, Some(p)) => Ok(Some(strip_bom(&read_text_file_safe(&p, &format!("--{file}"))?).to_owned())),
             (None, None) => Ok(None),
         }
     }
@@ -357,7 +357,7 @@ fn planned_task(db: &mut Board, mut task: Task, shown: Shown) -> Result<(provide
     if session::forget_unbegun(db, &task)? { task.session.clear(); }
     task.attempt += 1;
     task.prompt = db.opening(id, task.attempt, &task.prompt)?;
-    if task.attempt == 1 {
+    if task.attempt == 1 || task.session.is_empty() {
         if let Some(link) = db.fact(id, "context")?.and_then(|r| serde_json::from_str::<context_store::ContextLink>(&r).ok()) {
             let (lbl, res) = match link {
                 context_store::ContextLink::Obsidian { folder, note, .. } => ("Obsidian", context_store::obsidian_prompt_context(&context_store::ObsidianLink { folder, note }, None).map(|c| c.block)),
@@ -468,7 +468,9 @@ fn limits_said(g: &Value) -> String {
         n("open"), u("open"), n("total"), u("total"), n("depth"), if n("depth") == 1 { "" } else { "s" }, n("running"), u("running"))
 }
 fn started(db: &mut Board, id: Option<u32>, outcome: Result<u8>) -> Result<u8> { if let Err(e) = &outcome { faults::note(db, "start", id, "", &format!("{e:#}")); } outcome }
-fn leave(db: &mut Board, id: u32, text: &str) -> Result<()> {
+fn leave(db: &mut Board, id: u32, text: &str) -> Result<()> { println!("{}", left_for(db, id, text)?); Ok(()) }
+/// Leaves a message, and gives what became of it in words.
+fn left_for(db: &mut Board, id: u32, text: &str) -> Result<String> {
     let caller = own_checked()?;
     let note = db.note(id, caller, text)?;
     db.record(id, "note", &note.to_string())?;
@@ -477,10 +479,9 @@ fn leave(db: &mut Board, id: u32, text: &str) -> Result<()> {
         None => task.attention != "asked",
         Some(_) => task.attention == "idle" && !db.turns(id, 1)?.last().is_some_and(|t| hooks::asks(&t.reply) || t.reply.chars().count() > TURN_TEXT),
     };
-    if task.held && at_prompt && attach::type_in(db, id, text.trim_end(), &[], true).is_ok() { db.note_delivered(note)?; println!("Typed into #{id}"); }
-    else if task.attention == "asked" { println!("Left for #{id}, which is waiting for an answer from you. It reads the message with  entomatica receive"); }
-    else { println!("Left for #{id}. Its session reads it with  entomatica receive"); }
-    Ok(())
+    if task.held && at_prompt && attach::type_in(db, id, text.trim_end(), &[], true).is_ok() { db.note_delivered(note)?; return Ok(format!("Typed into #{id}")); }
+    Ok(if task.attention == "asked" { format!("Left for #{id}, which is waiting for an answer from you. It reads the message with  entomatica receive") }
+    else { format!("Left for #{id}. Its session reads it with  entomatica receive") })
 }
 fn handoff_left(db: &Board, id: u32) {
     let Ok(p) = db.conn().query_row("SELECT prompt FROM tasks WHERE id=?1", [id], |r| r.get::<_, String>(0)) else { return };
@@ -512,8 +513,11 @@ fn chosen(db: &mut Board, word: &str) -> Result<u32> {
     db.next_ready()?.context("No queued task is ready to start. Nothing was started")
 }
 fn wait(db: &mut Board, ids: &[u32], after: Option<i64>, timeout: u64) -> Result<u8> {
+    let mut over = !ids.is_empty();
+    for &id in ids { over &= db.task(id)?.state == "done"; }
     let mut cursor = match after { Some(n) => n, None => db.last_event()? };
-    let (deadline, mut out, mut seen, mut hold_check) = (Instant::now() + Duration::from_secs(timeout), io::stdout().lock(), None, Instant::now());
+    // A year is as good as for ever, and is a time every system can count to.
+    let (deadline, mut out, mut seen, mut hold_check) = (Instant::now() + Duration::from_secs(timeout.min(366 * 86_400)), io::stdout().lock(), None, Instant::now());
     loop {
         let ver = Some(db.data_version()?);
         if seen.is_none() || ver != seen || hold_check.elapsed() >= Duration::from_secs(2) {
@@ -527,6 +531,8 @@ fn wait(db: &mut Board, ids: &[u32], after: Option<i64>, timeout: u64) -> Result
             }
             if found { writeln!(out, "{{\"through\":{cursor}}}")?; return Ok(0); }
         }
+        // Nothing more comes of tasks that are all done.
+        if over { writeln!(out, "{{\"through\":{cursor}}}")?; return Ok(0); }
         if Instant::now() >= deadline { writeln!(out, "{{\"through\":{cursor}}}")?; return Ok(2); }
         thread::sleep(Duration::from_millis(500));
     }
@@ -1002,9 +1008,12 @@ fn cmd_edit(db: &mut Board, args: &[OsString]) -> Result<()> {
     let changed = f.prompt.is_some() || f.provider.is_some() || f.model.is_some() || f.effort.is_some() || f.account.is_some()
         || f.permission.is_some() || f.ultracode.is_some() || f.place.is_some() || f.parent.is_some() || f.after.is_some()
         || f.checks.is_some() || f.goal_mode.is_some() || f.swarm_mode.is_some() || f.agy_orchestrator.is_some();
-    let cancelled = if o.given("title") || changed || (deliver.is_none() && !o.has("allow-unlisted")) { db.edit(id, o.get("title").as_deref(), &f)? } else { false };
-    if let Some(turns) = deliver { db.set_deliver(id, turns)?; }
-    if o.has("allow-unlisted") { db.set_fact(id, "allow_unlisted", "1")?; }
+    let cancelled = db.at_once(|db| {
+        let cancelled = if o.given("title") || changed || (deliver.is_none() && !o.has("allow-unlisted")) { db.edit(id, o.get("title").as_deref(), &f)? } else { false };
+        if let Some(turns) = deliver { db.set_deliver(id, turns)?; }
+        if o.has("allow-unlisted") { db.set_fact(id, "allow_unlisted", "1")?; }
+        Ok(cancelled)
+    })?;
     println!("#{id} changed");
     if cancelled { println!("Its start scheduled after a reset was cancelled: that reset was its old sign-in's. Schedule it again with  entomatica schedule {id} --after-reset"); }
     if f.account.is_some() || f.provider.is_some() { point_out_task(&db.task(id)?); }
@@ -1355,7 +1364,6 @@ fn cmd_continue(db: &mut Board, args: &[OsString]) -> Result<()> {
     }.filter(|a| *a != task.account);
     if let Some((_, from)) = &moved {
         if limit_fact.is_some() && !limited.iter().any(|(d, _)| d == from) { limited.push((from.clone(), now)); }
-        db.set_fact(id, "limited_on", &Value::Object(limited.iter().map(|(d, at)| (d.clone(), json!(at))).collect()).to_string())?;
     }
     let next = (provider.clone().unwrap_or_else(|| task.provider.clone()), account.clone().unwrap_or_else(|| task.account.clone()));
     let switched = next != before;
@@ -1367,12 +1375,16 @@ fn cmd_continue(db: &mut Board, args: &[OsString]) -> Result<()> {
         println!("{}", fb.why);
         Some(fb.model.to_owned())
     } else { o.get("model") };
-    db.edit(id, None, &Fields { provider, account, model, effort: o.get("effort"), permission, place, ..Fields::default() })?;
-    if task.state != "queued" { db.change(id, "requeue")?; }
-    db.set_session(id, "")?;
     let mode = if switched { "switch" } else { "fresh" };
-    db.set_fact(id, "continue", &json!({ "attempt": task.attempt + 1, "prompt": prompt, "mode": mode, "handoff": doc.as_ref().map(|d| forward(&d.file)), "at": now, "from": { "provider": before.0, "account": before.1 } }).to_string())?;
-    db.record(id, "continue", &json!({ "mode": mode, "handoff": doc.as_ref().map(|d| d.name.clone()), "from": before.1, "to": next.1, "next": moved.is_some() }).to_string())?;
+    let fields = Fields { provider, account, model, effort: o.get("effort"), permission, place, ..Fields::default() };
+    db.at_once(|db| {
+        if moved.is_some() { db.set_fact(id, "limited_on", &Value::Object(limited.iter().map(|(d, at)| (d.clone(), json!(at))).collect()).to_string())?; }
+        db.edit(id, None, &fields)?;
+        if task.state != "queued" { db.change(id, "requeue")?; }
+        db.set_session(id, "")?;
+        db.set_fact(id, "continue", &json!({ "attempt": task.attempt + 1, "prompt": prompt, "mode": mode, "handoff": doc.as_ref().map(|d| forward(&d.file)), "at": now, "from": { "provider": before.0, "account": before.1 } }).to_string())?;
+        db.record(id, "continue", &json!({ "mode": mode, "handoff": doc.as_ref().map(|d| d.name.clone()), "from": before.1, "to": next.1, "next": moved.is_some() }).to_string())
+    })?;
     horizon::observe_control_warn(db, id, if switched { "task_switched" } else { "task_continued" });
     println!("#{id} is queued to carry on in a new conversation{}, from {}. Start it with  entomatica start {id}",
         match (switched, next.1.as_str()) { (false, _) => String::new(), (true, "") => format!(" on {}'s own sign-in", next.0), (true, n) => format!(" on {n}") },
@@ -1563,7 +1575,8 @@ fn cmd_vault(db: &Board, args: &[OsString]) -> Result<()> {
             Ok(())
         }
         "upload" | "verify" => {
-            let (o, id) = Opts::parse_id(rest, &[], &["json"], &format!("vault {sub} ID"))?;
+            let (o, id) = Opts::parse_id(rest, &[], if sub == "upload" { &["json", "again"] } else { &["json"] }, &format!("vault {sub} ID{}", if sub == "upload" { " [--again]" } else { "" }))?;
+            db.known(id)?;
             let dest = vault::load_config(db)?.context("No vault configured")?;
             // With --json, stdout is the record alone: what the helper prints stays out of it.
             let mode = if o.has("json") { vault::RunMode::Captured } else { vault::RunMode::Visible };
@@ -1571,11 +1584,12 @@ fn cmd_vault(db: &Board, args: &[OsString]) -> Result<()> {
                 let branch = session::read_git(&db.project, &["symbolic-ref", "--short", "HEAD"]).map(|s| s.trim().to_owned()).unwrap_or_default();
                 let head = session::read_git(&db.project, &["rev-parse", "HEAD"]).map(|s| s.trim().to_owned()).context("Reading git HEAD for vault upload")?;
                 ensure!(!head.is_empty(), "Cannot determine git HEAD commit for vault upload");
-                let prior = db.fact(id, "vault")?.and_then(|s| serde_json::from_str::<vault::VaultRecord>(&s).ok());
+                // --again is the user's yes to what would be asked about an earlier upload.
+                let prior = if o.has("again") { None } else { db.fact(id, "vault")?.and_then(|s| serde_json::from_str::<vault::VaultRecord>(&s).ok()) };
                 if let Some(prev) = prior.as_ref() {
                     let merged = !prev.sha.is_empty() && session::git(&db.project).args(["merge-base", "--is-ancestor", &prev.sha, &head]).status().is_ok_and(|s| s.success());
                     if let Some(q) = vault::check_before_retry(prev, &dest, &head, merged) {
-                        bail!("Refusing blind retry: {}", match q {
+                        bail!("Refusing blind retry: {}. To upload the project's branch as it is now all the same:  entomatica vault upload {id} --again", match q {
                             vault::VaultQuestion::DestinationChanged { .. } => "vault destination changed since the last run",
                             vault::VaultQuestion::BranchMoved { .. } => "branch moved since the last recorded upload",
                             vault::VaultQuestion::UncertainLastRun { .. } => "last vault upload outcome is uncertain; run vault verify first",
@@ -1602,6 +1616,8 @@ fn cmd_vault(db: &Board, args: &[OsString]) -> Result<()> {
 fn cmd_context(db: &Board, args: &[OsString]) -> Result<()> {
     user_only("reads or links external context stores")?;
     let (group, sub, rest) = (args.first().and_then(|s| s.to_str()).unwrap_or(""), args.get(1).and_then(|s| s.to_str()).unwrap_or(""), if args.len() > 2 { &args[2..] } else { &[] });
+    // The number of a task that is not there may be the next one's, which would then have the link.
+    if sub == "link" || (group, sub) == ("obsidian", "create") { if let Some(id) = rest.first().and_then(|s| s.to_str()).and_then(|s| target(s).ok()) { db.known(id)?; } }
     let set_link = |id: u32, link: &context_store::ContextLink, msg: String| -> Result<()> { db.set_fact(id, "context", &serde_json::to_string(link)?)?; println!("{msg}"); Ok(()) };
     match (group, sub) {
         ("obsidian", "scan") => {
@@ -1645,41 +1661,56 @@ fn cmd_review(db: &mut Board, args: &[OsString]) -> Result<()> {
     let verb = args[0].to_string_lossy().into_owned();
     let (o, id) = Opts::parse_id(&args[1..], &["file", "line", "side", "text", "text-file", "remove", "rev", "provider", "model", "account", "effort", "pr-file"], &["json", "message", "send"], "review VERB ID")?;
     let (task, proj) = (db.task(id)?, db.project.clone());
-    let mut state = ReviewState::from_fact(db.fact(id, review::FACT)?.as_deref())?;
+    let state = ReviewState::from_fact(db.fact(id, review::FACT)?.as_deref())?;
     let diff = |state: &ReviewState| -> Result<review::ReviewDiffSummary> {
         ensure!(task.isolated, "Task #{id} works in the project folder; it has no branch diff to review");
         let f = session::folder(&proj, id);
         review::review_since_last(&proj, f.try_exists()?.then_some(f).as_deref(), "HEAD", &format!("entomatica/{id}"), state)
     };
-    let save = |db: &Board, s: &ReviewState| db.set_fact(id, review::FACT, &s.to_fact()?);
+    // The page and a terminal can both be at it: what is changed is what is there now.
+    fn update(db: &mut Board, id: u32, f: impl FnOnce(&mut ReviewState) -> Result<()>) -> Result<ReviewState> {
+        db.at_once(|db| {
+            let mut now = ReviewState::from_fact(db.fact(id, review::FACT)?.as_deref())?;
+            f(&mut now)?;
+            db.set_fact(id, review::FACT, &now.to_fact()?)?;
+            Ok(now)
+        })
+    }
     match verb.as_str() {
         "diff" => { let s = diff(&state)?; let mut v = serde_json::to_value(&s)?; v["notes"] = serde_json::to_value(&state.notes)?; emit(o.has("json"), &v, || format!("{}\n{}\n{}", s.label, s.patch, s.local_patch)) }
         "mark" => {
             user_only("marks a review")?;
             let s = diff(&state)?;
             if let Some(rev) = o.get("rev") { ensure!(rev == s.head, "The task moved on since this review was opened. Reopen it"); }
-            review::mark_reviewed(&mut state, &s, review::now())?;
-            save(db, &state)?;
+            update(db, id, |state| review::mark_reviewed(state, &s, review::now()))?;
             println!("Marked {} reviewed for #{id}.", &s.head[..10.min(s.head.len())]);
             Ok(())
         }
         "note" => {
             user_only("adds or removes review notes")?;
-            if let Some(n) = o.get("remove") { ensure!(state.remove_note(n.parse()?), "No note {n}"); } else {
+            let state = if let Some(n) = o.get("remove") {
+                let gone = n.parse()?;
+                update(db, id, |state| { ensure!(state.remove_note(gone), "No note {n}"); Ok(()) })?
+            } else {
                 let (line, side, text) = (o.req("line", "Use --line N")?.parse::<u32>()?, Side::parse(&o.get("side").unwrap_or_else(|| "new".into()))?, o.text("text")?.context("Use --text or --text-file")?);
-                state.add_note(&o.req("file", "Use --file F")?, line, side, &text, review::now())?;
-            }
-            save(db, &state)?;
+                let file = o.req("file", "Use --file F")?;
+                update(db, id, |state| state.add_note(&file, line, side, &text, review::now()).map(|_| ()))?
+            };
             if o.has("json") { println!("{}", state.to_fact()?); }
             Ok(())
         }
         "notes" => if o.has("message") || o.has("send") {
             if o.has("send") { user_only("sends review notes to a task")?; }
             let text = review::format_notes_for_send(&state.notes, Some(&diff(&state)?))?;
-            if o.has("send") { leave(db, id, &text)?; state.clear_notes(); save(db, &state)?; println!("Sent review notes to #{id}."); } else { println!("{text}"); }
+            if o.has("send") { 
+                leave(db, id, &text)?;
+                // One added meanwhile was not sent, so it stays.
+                update(db, id, |now| { for n in &state.notes { now.remove_note(n.id); } Ok(()) })?;
+                println!("Sent review notes to #{id}.");
+            } else { println!("{text}"); }
             Ok(())
         } else { print_pretty(&state.notes) },
-        "clear" => { user_only("clears a review")?; state.clear(); save(db, &state) }
+        "clear" => { user_only("clears a review")?; update(db, id, |state| { state.clear(); Ok(()) }).map(|_| ()) }
         "task" => {
             let choice = ReviewChoice { provider: o.get("provider"), model: o.get("model"), account: o.get("account"), effort: o.get("effort") };
             let (spec, caller) = (review::review_task_spec(id, &task.title, &format!("entomatica/{id}"), &diff(&state)?, &choice)?, own_checked()?);
@@ -1776,7 +1807,11 @@ fn cmd_chat(db: &mut Board, args: &[OsString]) -> Result<()> {
     let cards: Vec<_> = db.task_summaries()?.into_iter().map(|(id, title, parent, state)| chat::ChatCard { id, title, parent, closed: state == "done" }).collect();
     let (out, notices) = chat::cli(&conn, &cards, caller, &raw)?;
     println!("{out}");
-    for (to, text) in notices { let _ = leave(db, to, &text); }
+    // What became of the notices is no part of an answer in JSON.
+    let json = raw.iter().take_while(|a| *a != "--").any(|a| a == "--json");
+    for (to, text) in notices {
+        match left_for(db, to, &text) { Ok(said) if json => eprintln!("{said}"), Ok(said) => println!("{said}"), Err(_) => {} }
+    }
     Ok(())
 }
 
@@ -1812,6 +1847,7 @@ fn cmd_profiles(db: &mut Board, args: &[OsString]) -> Result<()> {
         while i < raw.len() {
             let arg = &raw[i];
             if !after_dd && arg == "--" { after_dd = true; i += 1; continue; }
+            ensure!(!after_dd || !arg.starts_with('-'), "Put {arg} before --: after it only the task and the profile are named");
             if !after_dd && arg == "--parent" { req_parent = Some(raw.get(i + 1).context("--parent needs a task id")?.clone()); i += 2; continue; }
             if !after_dd {
                 if let Some(val) = arg.strip_prefix("--parent=") { req_parent = Some(val.to_owned()); i += 1; continue; }
@@ -1833,6 +1869,9 @@ fn cmd_profiles(db: &mut Board, args: &[OsString]) -> Result<()> {
     println!("{}", profiles::cli(&home::dir()?, Some(&db.project), caller, &raw, vault::sha256_hex)?);
     Ok(())
 }
+
+/// The tasks that earlier runs of what was approved have added, those deleted since left out.
+fn ran_as(db: &Board, digest: &str) -> Result<Vec<u32>> { Ok(db.facts("plan.run")?.into_iter().filter(|(_, of)| of == digest).map(|(id, _)| id).collect()) }
 
 fn cmd_plans(db: &mut Board, args: &[OsString]) -> Result<()> {
     let (sub, rest) = parse_sub(args, "plans list|preview|approve|run|archive|resolve-path|plan-first|dag ...")?;
@@ -1864,13 +1903,17 @@ fn cmd_plans(db: &mut Board, args: &[OsString]) -> Result<()> {
             let prev = plans::preview_with(&db.project, file, &read_setup(&o)?, &plans::load_checks(&db.project)?, vault::sha256_hex)?;
             if sub == "preview" { emit(o.has("json"), &prev, || prev.render()) } else {
                 let snap = plans::approve(&db.project, &prev, vault::sha256_hex)?;
-                emit(o.has("json"), &json!({ "snapshot": snap, "digest": prev.digest, "plan_hash": prev.plan_hash }), || format!("Approved plan {file} -> {}", snap.display()))
+                emit(o.has("json"), &json!({ "snapshot": snap, "digest": prev.digest, "plan_hash": prev.plan_hash, "ran": ran_as(db, &prev.digest)? }), || format!("Approved plan {file} -> {}", snap.display()))
             }
         }
         "run" => {
             user_only("runs a plan")?;
-            let o = Opts::parse(rest, &[], &["json"])?;
-            let prun = plans::run_plan(&db.project, &PathBuf::from(o.one("plans run SNAPSHOT_DIR [--json]")?), &plans::load_checks(&db.project)?, vault::sha256_hex)?;
+            let o = Opts::parse(rest, &[], &["json", "again"])?;
+            let snapshot = o.one("plans run SNAPSHOT_DIR [--again] [--json]")?;
+            let prun = plans::run_plan(&db.project, &PathBuf::from(snapshot), &plans::load_checks(&db.project)?, vault::sha256_hex)?;
+            let ran = ran_as(db, &prun.digest)?;
+            ensure!(ran.is_empty() || o.has("again"), "Plan {} was run already, as {}. To queue its tasks a second time:  entomatica plans run \"{snapshot}\" --again",
+                prun.name, ran.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", "));
             let mut tasks = Vec::with_capacity(prun.order.len());
             for spec in prun.order.iter().filter_map(|key| prun.specs.iter().find(|s| s.key == *key)) {
                 let provider = spec.provider.as_deref().with_context(|| format!(
@@ -1893,6 +1936,7 @@ fn cmd_plans(db: &mut Board, args: &[OsString]) -> Result<()> {
                 let after: Vec<u32> = spec.after.iter().filter_map(|k| created.get(k).copied()).collect();
                 if !after.is_empty() { fields.after = Some(after); }
                 let id = db.add(Some(&spec.title), true, true, &fields)?;
+                db.set_fact(id, "plan.run", &prun.digest)?;
                 if prun.once { db.set_fact(id, "plan.file", &prun.plan)?; }
                 if let (true, Some(d)) = (spec.may_open, spec.delegation) {
                     let room: u32 = db.conn().query_row("SELECT capacity FROM settings WHERE id=1", [], |r| r.get(0))?;
@@ -1911,7 +1955,7 @@ fn cmd_plans(db: &mut Board, args: &[OsString]) -> Result<()> {
             let o = Opts::parse(rest, &["slots", "var"], &["json"])?;
             let (file, slots) = (o.one("plans dag FILE [--slots N] [--json]")?, o.opt_u32("slots")?.unwrap_or(4));
             let prev = plans::preview(&db.project, file, &parse_vars(o.all("var"))?, &plans::load_checks(&db.project)?, vault::sha256_hex)?;
-            let d = plans::schedule(&prev.specs, &prev.plan.capacities()).map_err(|e| anyhow!("{e}"))?;
+            let d = plans::schedule(&prev.specs).map_err(|e| anyhow!("{e}"))?;
             let waves = d.waves(slots as usize);
             emit(o.has("json"), &json!({ "order": d.order(), "waves": waves }), || waves.iter().enumerate().map(|(i, w)| format!("Wave {}: {}", i + 1, w.join(", "))).collect::<Vec<_>>().join("\n"))
         }
@@ -2246,6 +2290,7 @@ fn command() -> Result<u8> {
         "discover" => {
             let o = Opts::parse(args, &[], &["json"])?;
             let r = discover::discover_sessions(&db.project, &discover::DiscoverConfig::for_machine(), &db.sessions()?, &tombstones_pref(&db)?);
+            if !o.has("json") { for w in &r.warnings { eprintln!("Warning: {w}"); } }
             emit(o.has("json"), &r, || if r.sessions.is_empty() { "No untracked provider sessions found in this folder.".to_owned() } else {
                 r.sessions.iter().map(|s| format!("{:?}  {}  {}", s.provider, s.session_id, s.title.as_deref().unwrap_or(""))).collect::<Vec<_>>().join("\n")
             })?;
@@ -2264,6 +2309,7 @@ fn command() -> Result<u8> {
             Some(sub @ ("link" | "unlink")) => {
                 user_only("links or unlinks GitHub issues")?;
                 let id = target(args.get(1).and_then(|s| s.to_str()).with_context(|| format!("Usage: entomatica issues {sub} ID{}", if sub == "link" { " N" } else { "" }))?)?;
+                db.task(id)?;
                 if sub == "link" {
                     let n: u64 = args.get(2).and_then(|s| s.to_str()).map(|s| s.trim_start_matches('#')).and_then(|s| s.parse().ok()).filter(|&n| n > 0).context("Usage: entomatica issues link ID N")?;
                     db.set_fact(id, "issue", &n.to_string())?;

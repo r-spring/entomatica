@@ -64,6 +64,7 @@
       el('div', { cls: 'cb-controls' }, cbTargetSelect, el('label', { cls: 'cb-pri-toggle', title: 'Inject immediately into the chosen parent cards’ running sessions instead of leaving a passive note.' }, cbPriorityBox, el('span', { text: 'Priority (inject)' }))),
       cbExtraWrap, cbHint, el('div', { cls: 'cb-compose-row' }, cbInput, cbSendBtn)));
 
+  let cbExtraDrawn = '';
   function cbSyncFormState() {
     const parents = cbParents(), parentIds = new Set(parents.map((t) => String(t.id)));
     cbExtraTargets = cbExtraTargets.filter((id) => parentIds.has(id));
@@ -81,9 +82,14 @@
     if (showExtra) {
       const byId = new Map(parents.map((t) => [String(t.id), cbTitle(t)]));
       cbAddSelect.hidden = !remaining.length || !canAdd;
-      if (remaining.length && canAdd) { fillSelect(cbAddSelect, [['', '+ Add target'], ...remaining.map((t) => [String(t.id), cbTitle(t)])]); cbAddSelect.value = ''; }
-      cbExtraWrap.replaceChildren(...cbExtraTargets.map((id) => el('span', { cls: 'cb-target-chip' }, el('span', { text: byId.get(id) || id }),
-        el('button', { type: 'button', cls: 'cb-chip-x', ariaLabel: `Remove ${byId.get(id) || id}`, text: '\u00d7', onclick: () => { cbExtraTargets = cbExtraTargets.filter((x) => x !== id); cbSyncFormState(); } }))), cbAddSelect);
+      // Put back only when it changed: a list a person has open closes, and loses the focus, otherwise.
+      const drawn = JSON.stringify([cbExtraTargets, canAdd, remaining.map((t) => [t.id, cbTitle(t)]), cbExtraTargets.map((id) => byId.get(id))]);
+      if (drawn !== cbExtraDrawn) {
+        cbExtraDrawn = drawn;
+        if (remaining.length && canAdd) { fillSelect(cbAddSelect, [['', '+ Add target'], ...remaining.map((t) => [String(t.id), cbTitle(t)])]); cbAddSelect.value = ''; }
+        cbExtraWrap.replaceChildren(...cbExtraTargets.map((id) => el('span', { cls: 'cb-target-chip' }, el('span', { text: byId.get(id) || id }),
+          el('button', { type: 'button', cls: 'cb-chip-x', ariaLabel: `Remove ${byId.get(id) || id}`, text: '\u00d7', onclick: () => { cbExtraTargets = cbExtraTargets.filter((x) => x !== id); cbSyncFormState(); } }))), cbAddSelect);
+      }
     }
     const text = cbInput.value, problem = text.trim() ? checkPost(state.tasks, text, cbSelected(), cbPriorityBox.checked) : '';
     const priMissing = cbPriorityBox.checked && !cbSelected().length;

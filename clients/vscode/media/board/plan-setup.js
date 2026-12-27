@@ -16,7 +16,7 @@
   const NOTHING = { provider: 'Choose an agent', account: 'This computer’s sign-in', model: 'Its own default', effort: 'Its own default', permission: 'Its own default' };
   const OWN = '\u0001own';
   const STEP_ID_RE = /^[a-z0-9][a-z0-9-]{0,29}$/, CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/, NEWLINE_RE = /[\r\n]/;
-  const VAR_CAP = 2000, MAX_EACH = 20, DEFAULT_RUNNING_STEPS = 4;
+  const VAR_CAP = 2000, MAX_EACH = 20;
   const DELEGATION_MAX = { open: 32, total: 1000, depth: 8, running: 32 };
   const DEFAULT_DELEGATION = Object.freeze({ open: 4, total: 100, depth: 4, running: 4 });
   const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -58,7 +58,7 @@
     const src = isObj(plan) ? plan : {}, v = src.v === 2 ? 2 : 1;
     const steps = (Array.isArray(src.steps) ? src.steps : []).map((s) => ({
       id: str(s?.id), title: str(s?.title), goal: str(s?.goal), source: str(s?.source),
-      checks: strArr(s?.checks), resources: strArr(s?.resources), after: strArr(s?.after),
+      checks: strArr(s?.checks), after: strArr(s?.after),
       each: str(s?.each), as: str(s?.as), may_open: Boolean(s?.may_open),
       delegation: s?.may_open ? Object.fromEntries(Object.keys(DEFAULT_DELEGATION).map((k) => [k, Number.isInteger(s?.delegation?.[k]) ? s.delegation[k] : DEFAULT_DELEGATION[k]])) : null,
     }));
@@ -77,14 +77,7 @@
     };
   }
 
-  function effectiveCapacities(steps, baseResources) {
-    const caps = Object.create(null);
-    if (isObj(baseResources)) for (const [k, n] of Object.entries(baseResources)) if (Number.isInteger(n) && n >= 1) caps[k] = n;
-    for (const s of steps) for (const r of s.resources || []) if (!(r in caps)) caps[r] = 1;
-    return caps;
-  }
-
-  function detectCyclesAndOrder(steps, dependencies, capacities, maxRunning) {
+  function detectCyclesAndOrder(steps, dependencies) {
     const list = Array.isArray(steps) ? steps : [], n = list.length;
     const ids = list.map((s) => s.id), indexOf = new Map(ids.map((id, i) => [id, i])), after = [];
     for (let i = 0; i < n; i++) {
@@ -134,34 +127,15 @@
       };
       return { ok: false, cycle, cycleSet: ids.filter((_, i) => indeg[i] > 0 && inCircle(i)), order: orderIdx.map((i) => ids[i]), waves: [], levels };
     }
-    const caps = effectiveCapacities(list, capacities), slots = Math.max(1, Number.isInteger(maxRunning) ? maxRunning : DEFAULT_RUNNING_STEPS);
-    const finished = new Array(n).fill(false), waves = [];
-    for (let left = n; left > 0;) {
-      const used = Object.create(null), wave = [];
-      let free = slots;
-      for (const idx of orderIdx) {
-        if (finished[idx] || !free || !after[idx].every((d) => finished[d])) continue;
-        const need = Object.create(null);
-        for (const r of list[idx].resources || []) need[r] = (need[r] || 0) + 1;
-        if (Object.entries(need).some(([r, c]) => (used[r] || 0) + c > (caps[r] || 1))) continue;
-        for (const [r, c] of Object.entries(need)) used[r] = (used[r] || 0) + c;
-        free--; wave.push(idx);
-      }
-      if (!wave.length) {
-        const stuck = orderIdx.filter((idx) => !finished[idx]).map((idx) => ids[idx]);
-        return { ok: false, cycle: [], cycleSet: [], order: orderIdx.map((i) => ids[i]), waves, levels, error: `Resource demand exceeds capacity for step${stuck.length === 1 ? '' : 's'}: ${stuck.join(', ')}.` };
-      }
-      for (const idx of wave) finished[idx] = true;
-      left -= wave.length;
-      waves.push(wave.map((i) => ids[i]));
-    }
+    const waves = [];
+    for (const i of orderIdx) (waves[levelIdx[i]] ||= []).push(ids[i]);
     return { ok: true, cycle: [], cycleSet: [], order: orderIdx.map((i) => ids[i]), waves, levels };
   }
 
   function layoutDagSvg(steps, dependencies, options) {
     const o = isObj(options) ? options : {}, dim = (k, d) => (Number.isInteger(o[k]) ? o[k] : d);
     const nodeW = dim('nodeWidth', 158), nodeH = dim('nodeHeight', 54), colGap = dim('colGap', 56), rowGap = dim('rowGap', 18), padX = dim('padX', 18), padY = dim('padY', 18);
-    const list = Array.isArray(steps) ? steps : [], analysis = detectCyclesAndOrder(list, dependencies, o.resources, o.maxRunning);
+    const list = Array.isArray(steps) ? steps : [], analysis = detectCyclesAndOrder(list, dependencies);
     const cycleSet = new Set(analysis.cycleSet || []), byId = new Map(list.map((s) => [s.id, s])), cols = new Map();
     let maxCol = -1;
     const put = (col, id) => { if (!cols.has(col)) cols.set(col, []); cols.get(col).push(id); };
@@ -178,7 +152,7 @@
       idsInCol.forEach((id, rowIndex) => {
         const s = byId.get(id) || { id, title: id };
         const node = { id, title: s.title || id, col: colIndex, row: rowIndex, x: padX + colIndex * (nodeW + colGap), y: offsetY + rowIndex * (nodeH + rowGap),
-          width: nodeW, height: nodeH, resources: Array.isArray(s.resources) ? [...s.resources] : [], mayOpen: Boolean(s.may_open), inCycle: cycleSet.has(id) };
+          width: nodeW, height: nodeH, mayOpen: Boolean(s.may_open), inCycle: cycleSet.has(id) };
         nodes.push(node); pos.set(id, node);
       });
     });
@@ -272,8 +246,8 @@
         else if (!idSet.has(dep)) errors.push(`Step "${id}" waits for unknown step "${dep}".`);
       }
     }
-    const analysis = detectCyclesAndOrder(orderedSteps(plan, draft), deps, plan.resources, plan.max_running);
-    if (!analysis.ok) errors.push(analysis.error || `Steps wait for each other in a circle: ${analysis.cycle.join(' -> ')}.`);
+    const analysis = detectCyclesAndOrder(orderedSteps(plan, draft), deps);
+    if (!analysis.ok) errors.push(`Steps wait for each other in a circle: ${analysis.cycle.join(' -> ')}.`);
     return {
       ok: !errors.length, errors,
       noAgent: steps.filter((s) => isObj(s) && !settle(plan, draft, s).provider).map((s) => s.id),
@@ -497,8 +471,8 @@
     }
     function renderDagIntoSlot() {
       if (!dagSlot || !currentPlan || !draft) return;
-      const steps = orderedSteps(currentPlan, draft).map(({ resources, ...s }) => s);
-      const layout = layoutDagSvg(steps, draft.dependencies, { maxRunning: Math.max(1, steps.length) });
+      const steps = orderedSteps(currentPlan, draft);
+      const layout = layoutDagSvg(steps, draft.dependencies);
       dagSlot.replaceChildren(h('div', { cls: 'plan-setup-dag-wrap' }, renderDagSvg(doc, layout)));
       dagRendered = true;
     }

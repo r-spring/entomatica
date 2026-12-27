@@ -43,7 +43,7 @@ pub fn record(reading: &Reading) -> Result<()> {
     lock.lock()?;
     let line = Line { provider: reading.provider.clone(), dir: reading.dir.clone(), email: reading.email.clone(), at: reading.at, windows: reading.windows.clone() };
     if let Some(last) = read_tail_lines(&path, 8192).ok().and_then(|ls| ls.into_iter().rev().find_map(|l| serde_json::from_str::<Line>(&l).ok())) {
-        if line.at < last.at || (last.email == line.email && last.windows == line.windows && line.at - last.at < REPEAT_AFTER) { return Ok(()); }
+        if (line.at < last.at && last.at <= crate::review::now()) || (last.email == line.email && last.windows == line.windows && line.at - last.at < REPEAT_AFTER) { return Ok(()); }
     }
     OpenOptions::new().create(true).append(true).open(&path)?.write_all(format!("{}\n", serde_json::to_string(&line)?).as_bytes())?;
     if fs::symlink_metadata(&path)?.len() > COMPACT_BYTES {

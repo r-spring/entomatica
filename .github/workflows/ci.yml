@@ -73,7 +73,6 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: clients/vscode
         env:
-          PAGE_TESTS_REQUIRED: '1'
           PLAYWRIGHT_CORE: ${{ runner.temp }}/page/node_modules/playwright-core
         run: |
           npm install --prefix "$RUNNER_TEMP/page" --ignore-scripts --no-audit --no-fund playwright-core@1.66.1

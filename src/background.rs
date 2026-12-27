@@ -63,12 +63,18 @@ pub fn left(event: &Value) -> Left {
     Left { commands, dir, outputs: None, no_agents }
 }
 
+/// Whether less than `within` has gone by since a time. One further ahead than that comes from a clock
+/// that was wrong and was set back: it counts for no more than one gone by.
+fn recent(now: i64, at: i64, within: i64) -> bool { (now - at).abs() < within }
+
 pub(super) fn live(agents: &Value, now: i64) -> i64 {
-    match agents["heard"].as_i64() { Some(h) if now - h < SILENT => agents["open"].as_i64().unwrap_or(0).max(0), _ => 0 }
+    match agents["heard"].as_i64() { Some(h) if recent(now, h, SILENT) => agents["open"].as_i64().unwrap_or(0).max(0), _ => 0 }
 }
 
 pub(super) fn holding(left: &Left, agents: &[&str]) -> Vec<Value> {
-    left.commands.iter().filter(|(id, kind)| kind != "monitor" && !agents.contains(&id.as_str()))
+    // Only so many ids are kept. Past them a sub-agent is still told by its kind.
+    let full = agents.len() >= MOST_LISTED;
+    left.commands.iter().filter(|(id, kind)| kind != "monitor" && !agents.contains(&id.as_str()) && !(full && kind == "subagent"))
         .map(|(id, kind)| json!({ "id": id, "type": kind })).collect()
 }
 
@@ -126,8 +132,8 @@ fn eval_now(hold: Option<&Value>, agents: &Value, now: i64, probe_fs: bool) -> O
     let output = if probe_fs { list.iter().filter_map(|id| written(dir, id)).max() } else { None };
     let heard = output.map_or(since, |at| at.max(since));
     let num = |k: &str| agents[k].as_i64().unwrap_or(0).max(0);
-    let (open, started, stopped, young) = (live(agents, now), num("started"), num("stopped"), now - since < MOST);
-    let cmds_on = !list.is_empty() && young && now - heard < QUIET;
+    let (open, started, stopped, young) = (live(agents, now), num("started"), num("stopped"), recent(now, since, MOST));
+    let cmds_on = !list.is_empty() && young && recent(now, heard, QUIET);
     if cmds_on || open > 0 {
         return Some(Now::Held(Hold { since, commands: if cmds_on { list.len() } else { 0 }, output, open, started, stopped, spoke: agents["heard"].as_i64() }));
     }
@@ -178,4 +184,37 @@ pub(super) fn any_over(db: &Connection, now: i64, probe_fs: bool) -> Result<bool
         if matches!(eval_now(hold.as_ref(), &agents, now, probe_fs), Some(Now::Over(_))) { return Ok(true); }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The board keeps the ids of an attempt's first 50 sub-agents. A later one that a Stop lists is
+    // counted by its own start and stop, as those are, and is no background command.
+    #[test]
+    fn a_sub_agent_past_those_kept_by_id_is_no_command() {
+        let stop = |id: &str, kind: &str| left(&json!({ "background_tasks": [{ "id": id, "type": kind }] }));
+        let ids: Vec<String> = (0..MOST_LISTED).map(|n| format!("a{n}")).collect();
+        let full: Vec<&str> = ids.iter().map(String::as_str).collect();
+        assert_eq!(holding(&stop("b1", "shell"), &full).len(), 1);
+        assert_eq!(holding(&stop("a1", "subagent"), &full).len(), 0);
+        // One the board never saw start is still something at work.
+        assert_eq!(holding(&stop("a9", "subagent"), &["a1"]).len(), 1);
+        assert_eq!(holding(&stop("a50", "subagent"), &full).len(), 0, "The 51st is no command");
+    }
+
+    // A clock that was wrong and was set back leaves times to come behind it. They hold a task no
+    // longer than the same time gone by would, and never for the days until they come.
+    #[test]
+    fn a_time_to_come_holds_nothing_for_good() {
+        let now = 1_800_000_000;
+        for (heard, open) in [(now - 60, 1), (now + 60, 1), (now - SILENT, 0), (now + 86_400, 0)] {
+            assert_eq!(live(&json!({ "open": 1, "heard": heard }), now), open, "heard {} s ago", now - heard);
+        }
+        for (since, on) in [(now - 60, true), (now + 60, true), (now - MOST, false), (now + 86_400, false)] {
+            let kept = json!({ "since": since, "commands": [{ "id": "b1", "type": "shell" }], "agents": 0 });
+            assert_eq!(matches!(eval_now(Some(&kept), &json!({}), now, false), Some(Now::Held(_))), on, "since {} s ago", now - since);
+        }
+    }
 }

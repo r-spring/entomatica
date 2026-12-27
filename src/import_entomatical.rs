@@ -261,6 +261,11 @@ fn legacy_slot_limit(legacy_dir: &Path) -> Option<u32> {
     v.get("maxConcurrent").or_else(|| v.get("limit")).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).filter(|&n| (1..=100).contains(&n))
 }
 
+/// A file's lines. One that is damaged is not the end of them.
+fn lines_of(file: File) -> impl Iterator<Item = String> {
+    BufReader::new(file).split(b'\n').map_while(Result::ok).map(|l| String::from_utf8_lossy(&l).into_owned())
+}
+
 fn load_index_fallback(legacy_dir: &Path) -> HashMap<String, Value> {
     let mut out = HashMap::new();
     let idx_dir = legacy_dir.join("index");
@@ -269,7 +274,7 @@ fn load_index_fallback(legacy_dir: &Path) -> HashMap<String, Value> {
         let p = idx_dir.join(name);
         if is_symlink_or_reparse(&p) { continue; }
         let Ok(file) = File::open(&p) else { continue };
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
+        for line in lines_of(file) {
             if let Ok(v) = serde_json::from_str::<Value>(&line) { if let Some(id) = v.get("id").and_then(Value::as_str) { out.insert(id.to_owned(), v); } }
         }
     }
@@ -283,7 +288,7 @@ fn extract_history(legacy_dir: &Path, hex: &str, provider: &str, session: &str, 
         let ev_path = events_dir.join(format!("{hex}.jsonl"));
         if !is_symlink_or_reparse(&ev_path) {
             if let Ok(file) = File::open(&ev_path) {
-                for line in BufReader::new(file).lines().map_while(Result::ok) {
+                for line in lines_of(file) {
                     let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
                     let at = ev.get("t").and_then(Value::as_i64).map(|ms| if ms > 10_000_000_000 { ms / 1000 } else { ms }).unwrap_or_else(now_i64);
                     match ev.get("hook_event_name").and_then(Value::as_str).unwrap_or_default() {
@@ -330,7 +335,7 @@ fn extract_history(legacy_dir: &Path, hex: &str, provider: &str, session: &str, 
     }
     if history.turns.is_empty() {
         if let Some(doc) = indexed {
-            let (prompt, reply) = (json_str(doc, "prompt").unwrap_or("").to_owned(), json_str_any(doc, &["reply", "lastReply", "summary", "outcome"]).unwrap_or("").to_owned());
+            let (prompt, reply) = (json_str(doc, "prompt").unwrap_or("").to_owned(), json_str_any(doc, &["reply", "lastReply", "last", "summary"]).unwrap_or("").to_owned());
             if !reply.is_empty() { history.last_line = reply.clone(); }
             if !prompt.is_empty() || !reply.is_empty() {
                 let at = parse_ts(item.get("createdAt")).unwrap_or_else(now_i64);
@@ -393,16 +398,18 @@ fn resolve_contained_wt(project: &Path, hex: &str, old_wt: Option<&str>) -> Resu
 fn adopt_worktree(project: &Path, new_id: u32, hex: &str, old_branch: &str, old_wt: Option<&str>) -> Result<(bool, usize)> {
     ensure!(safe_branch_name(old_branch), "Refusing unsafe legacy branch name {old_branch:?}");
     let old_ref = format!("refs/heads/{old_branch}");
-    if !git_ok(project, &["rev-parse", "--verify", "--quiet", "--", &old_ref]) { return Ok((false, 0)); }
+    // No "--" here: with it git takes the name for a file's, and answers that there is no such branch.
+    if !git_ok(project, &["rev-parse", "--verify", "--quiet", &old_ref]) { return Ok((false, 0)); }
     let new_branch = format!("entomatica/{new_id}");
-    if !git_ok(project, &["rev-parse", "--verify", "--quiet", "--", &format!("refs/heads/{new_branch}")]) {
+    if !git_ok(project, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{new_branch}")]) {
         let out = git_cmd(project).args(["branch", "--", &new_branch, &old_ref]).output()?;
         if !out.status.success() { bail!("git branch {new_branch} {old_branch} failed: {}", String::from_utf8_lossy(&out.stderr).trim()); }
     }
     let mut copied = 0usize;
     if let Some(wt_path) = resolve_contained_wt(project, hex, old_wt)? {
-        let status = git_cmd(&wt_path).args(["status", "--porcelain", "-z"]).output()?;
-        if status.status.success() && !status.stdout.is_empty() {
+        let status = git_cmd(&wt_path).args(["status", "--porcelain", "-z", "--untracked-files=all"]).output()?;
+        ensure!(status.status.success(), "Its branch was brought along, but not its unsaved files: git status failed in {}: {}", wt_path.display(), String::from_utf8_lossy(&status.stderr).trim());
+        if !status.stdout.is_empty() {
             let new_wt = session::folder(project, new_id);
             if !new_wt.exists() {
                 if let Some(p) = new_wt.parent() { fs::create_dir_all(p)?; }
@@ -448,7 +455,7 @@ fn map_place(item: &Value) -> String {
         _ => "terminal".to_owned(),
     }
 }
-fn map_session(item: &Value) -> &str { item.get("providerPanel").and_then(|p| json_str(p, "conversation")).or_else(|| json_str(item, "sessionId")).unwrap_or("") }
+fn map_session(item: &Value) -> &str { ["providerPanel", "agyTerminal"].iter().find_map(|k| json_str(item.get(*k)?, "conversation")).or_else(|| json_str(item, "sessionId")).unwrap_or("") }
 fn map_account<'a>(item: &'a Value, provider: &str) -> &'a str { if provider == "antigravity" { "" } else { json_str(item, "account").filter(|s| !s.contains('·')).unwrap_or("") } }
 fn task_title(item: &Value, hex: &str) -> String {
     if let Some(t) = json_str(item, "title") { return t.to_owned(); }
@@ -615,5 +622,37 @@ mod tests {
             Some(v) => std::env::set_var("ENTOMATICA_HOME", v),
             None => std::env::remove_var("ENTOMATICA_HOME"),
         }
+    }
+
+    // Git names an untracked folder, not the files in it. They came across as nothing.
+    #[test]
+    fn files_in_a_new_folder_are_brought_along() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..], &["commit", "-q", "--allow-empty", "-m", "One"],
+            &["worktree", "add", "-q", "-b", "entomatical/aa1111", ".entomatical/wt/aa1111"],
+        ] {
+            let git = git_cmd(&root).args(["-c", "user.name=T", "-c", "user.email=t@example.com"]).args(args).output().unwrap();
+            assert!(git.status.success(), "{args:?}: {}", String::from_utf8_lossy(&git.stderr));
+        }
+        let old = root.join(".entomatical/wt/aa1111");
+        fs::create_dir_all(old.join("new/deep")).unwrap();
+        fs::write(old.join("new/deep/file.txt"), "kept").unwrap();
+        let (_, copied) = adopt_worktree(&root, 1, "aa1111", "entomatical/aa1111", old.to_str()).unwrap();
+        assert_eq!((copied, fs::read_to_string(session::folder(&root, 1).join("new/deep/file.txt")).ok().as_deref()), (1, Some("kept")));
+    }
+
+    #[test]
+    fn the_word_for_how_a_card_ended_is_not_its_reply() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("events")).unwrap();
+        let history = |doc: Value| extract_history(dir.path(), "aa1111", "claude", "", &json!({}), Some(&doc)).last_line;
+        assert_eq!(history(json!({ "prompt": "Fix it", "outcome": "merged", "last": "It is fixed" })), "It is fixed");
+        assert_eq!(history(json!({ "prompt": "Fix it", "outcome": "merged" })), "");
+        assert_eq!(map_session(&json!({ "agyTerminal": { "conversation": "c1" } })), "c1");
+        // One damaged line does not end the record.
+        fs::write(dir.path().join("events/aa1111.jsonl"), b"\xff\xfe\n{\"t\":1,\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Fix it\"}\n").unwrap();
+        assert_eq!(extract_history(dir.path(), "aa1111", "claude", "", &json!({}), None).turns.len(), 1);
     }
 }

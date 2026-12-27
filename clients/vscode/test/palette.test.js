@@ -171,6 +171,21 @@ test('Run plan queues only the plan that was previewed: one that changed since i
   assert.equal(w.sent('plans', 'run').length, 2);
 });
 
+test('Run plan asks again about a plan that was run already, and queues nothing without a yes', async (t) => {
+  const w = open(t);
+  const page = w.page();
+  const asked = [];
+  let again;
+  w.answers.warning = (text) => { asked.push(text); return /run before/.test(text) ? again : 'Run plan'; };
+  w.reply = (argv) => (argv[0] === 'plans' && argv[1] === 'approve' ? { out: JSON.stringify({ snapshot: 'C:/work/site/.entomatica/plans/runs/1', digest: 'aaa111', ran: [4, 5] }) } : {});
+  await w.client.handle({ type: 'planRun', file: 'shared/ship.plan.json', values: {}, digest: 'aaa111' }, page);
+  assert.equal(asked.length, 2);
+  assert.deepEqual(w.sent('plans', 'run'), []);
+  again = 'Run again';
+  await w.client.handle({ type: 'planRun', file: 'shared/ship.plan.json', values: {}, digest: 'aaa111' }, page);
+  assert.ok(w.sent('plans', 'run')[0].includes('--again'));
+});
+
 test('Run a plan\u2026 lists the project\u2019s plans, opens the one picked, and runs it as it was set up', async (t) => {
   const w = open(t);
   const page = w.page();

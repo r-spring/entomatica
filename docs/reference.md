@@ -166,7 +166,7 @@ A sign-in where nobody is signed in stays on the list and says so. Nothing is re
 
 When a turn stops at a usage limit, the stop is also kept for the sign-in it happened on, in `~/.entomatica/limits/`, so that every board on this computer sees it. It is pointed out where that sign-in is picked: `add`, `edit --account`, `continue` and `show ID` of a task that could be started say `the sign-in #3 uses was seen at a limit 2 h ago: Claude stopped at the weekly limit: resets Dec 3, 8pm`, and `account list` says it under the account. The task is added, changed or started all the same. Nothing is refused, unless strict limits are on, and nothing moves to another sign-in.
 
-`account limits` lists the notes, and `account limits --json` gives a client each one's `provider`, `accounts` (the names that sign-in goes by), `default` (whether a task with no account would run on it from here), `text`, `at`, `task` and `project`. `account list --json` gives each account its `limit` when it has one. A note goes when a turn on that sign-in next ends as usual, after a week, or when you run `account limits forget --provider P [--account NAME]`.
+`account limits` lists the notes, and `account limits --json` gives a client each one's `provider`, `accounts` (the names that sign-in goes by), `default` (whether a task with no account would run on it from here), `text`, `at`, `task` and `project`. `account list --json` gives each account its `limit` when it has one. A note goes when a turn on that sign-in next ends as usual, at the reset it names (after a day when it names none), or when you run `account limits forget --provider P [--account NAME]`.
 
 **Moving a task on.** `entomatica continue ID --next` queues a task whose session has ended to carry on in a new conversation on the next sign-in that can take it: the first of its provider's, in your order (`account move`), that is not the one it ran on, not the same login in another folder, has no noted stop, is not signed out, has no allowance 95% used or more that has still to start again, and is not one this task itself stopped at a limit on in the last five hours. An allowance for one model counts only when the task names that model. A sign-in nobody has asked about yet is tried. `continue ID --next --check` says as JSON where it would go (`next`) and why each other was passed over (`passed`), and changes nothing, so a session may ask it. Sending the task is yours alone, and nothing is started: that is still `start ID`. The command never moves a task by itself. The conversation is not copied: the new one starts from the handoff doc or the last answer, as any `continue` does.
 
@@ -272,7 +272,7 @@ A plan is one JSON file that lists steps, each a task of its own. Plans are kept
 
 - `provider` (`claude`, `codex`, `grok` or `antigravity`), `account`, `model`, `effort` and `permission` can be given for the whole plan and for one step. `after` names the steps a step waits for. `checks` names commands from `.entomatica/checks.json`; with `"review": "checks"` every step needs one. `each` makes one task for each item of a variable.
 - `plans list` shows them, and says what is wrong with one that cannot be read. `plans preview FILE [--var NAME=VALUE]` prints every task it would add, with its prompt. Neither changes anything.
-- `plans approve FILE` keeps what you approved in `.entomatica/plans/snapshots/` and prints that folder. `plans run FOLDER` adds the tasks, those that others wait for first, each in a worktree of its own. It starts none of them. A plan or a check that changed since you approved it is refused. Both are yours alone: a session that asks is refused.
+- `plans approve FILE` keeps what you approved in `.entomatica/plans/snapshots/` and prints that folder. `plans run FOLDER` adds the tasks, those that others wait for first, each in a worktree of its own. It starts none of them. What was run already is run again only with `--again`. A plan or a check that changed since you approved it is refused. Both are yours alone: a session that asks is refused.
 - `--setup-file FILE`, for `preview` and `approve`, is what you choose for one run. The plan's file stays as it is:
 
 ```json
@@ -287,7 +287,7 @@ A plan is one JSON file that lists steps, each a task of its own. Plans are kept
 
 - Each task is checked as `add` checks one, and its account must be on `account list`. When one cannot be added, or has no agent, none is.
 - A version 2 plan with `"reusable": false` moves to `.entomatica/plans/archive/` when the last of its tasks is done. Every other plan stays on the list for another run.
-- `max_running` and `resources` shape the order `plans preview` and `plans dag` show. The board does not hold tasks to them: how many run at once is its own number of slots.
+- A `max_running` or `resources` that an older plan has does nothing: how many tasks run at once is the board's own number of slots, and `after` keeps one step from running beside another.
 
 ## Saved prompts
 

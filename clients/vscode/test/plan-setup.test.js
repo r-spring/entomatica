@@ -97,25 +97,22 @@ const sampleV2Plan = {
   reusable: true,
   provider: 'claude',
   permission: 'edits',
-  max_running: 2,
-  resources: { gpu: 1, build: 2 },
   inputs: {
     target: { type: 'text', required: true, default: 'engine' },
     modules: { type: 'list', required: true, default: ['plans', 'dag'] },
   },
   steps: [
-    { id: 'prep', title: 'Prepare', goal: 'Prep repo', checks: ['lint'], resources: ['build'] },
+    { id: 'prep', title: 'Prepare', goal: 'Prep repo', checks: ['lint'] },
     {
       id: 'coord',
       title: 'Coordinate',
       goal: 'Fan out sub-tasks',
       after: ['prep'],
       checks: ['unit'],
-      resources: ['gpu'],
       may_open: true,
       delegation: { open: 4, total: 20, depth: 3, running: 2 },
     },
-    { id: 'verify', title: 'Verify', goal: 'Run full check', after: ['coord'], checks: ['unit'], resources: ['build'] },
+    { id: 'verify', title: 'Verify', goal: 'Run full check', after: ['coord'], checks: ['unit'] },
   ],
 };
 
@@ -173,19 +170,18 @@ test('a step runs on what was chosen for it, then the plan’s own word, then th
   assert.deepEqual(at(2), { provider: 'claude', account: 'work', model: 'opus', effort: 'high', permission: '' });
 });
 
-test('layoutDagSvg computes layered coordinates, resource waves, and graceful cycle layout', () => {
+test('layoutDagSvg computes layered coordinates, waves, and graceful cycle layout', () => {
   const steps = [
-    { id: 'a', title: 'Step A', resources: ['gpu'] },
-    { id: 'b', title: 'Step B', resources: ['gpu'] },
+    { id: 'a', title: 'Step A' },
+    { id: 'b', title: 'Step B' },
     { id: 'c', title: 'Step C', after: ['a', 'b'], may_open: true },
   ];
   const deps = { a: [], b: [], c: ['a', 'b'] };
-  const layout = planSetup.layoutDagSvg(steps, deps, { resources: { gpu: 1 }, maxRunning: 3 });
+  const layout = planSetup.layoutDagSvg(steps, deps);
 
   assert.equal(layout.hasCycle, false);
   assert.deepEqual(layout.order, ['a', 'b', 'c']);
-  // Exclusive gpu lock splits a and b into separate waves even though they share DAG column 0.
-  assert.deepEqual(layout.waves, [['a'], ['b'], ['c']]);
+  assert.deepEqual(layout.waves, [['a', 'b'], ['c']]);
   assert.equal(layout.nodes.length, 3);
   assert.equal(layout.edges.length, 2);
   const nodeA = layout.nodes.find((n) => n.id === 'a');
@@ -428,14 +424,10 @@ test('Run plan waits until every step has an agent, and says which have none', (
   assert.deepEqual(sent[0].steps, { a: { provider: 'claude' } });
 });
 
-test('a circle names only its own steps, a resource may have any name, and delegation may be given in part', () => {
-  const step = (id, after = [], resources = []) => ({ id, title: id, after, resources });
+test('a circle names only its own steps, and delegation may be given in part', () => {
+  const step = (id, after = []) => ({ id, title: id, after });
   const circle = planSetup.detectCyclesAndOrder([step('a', ['b']), step('b', ['a']), step('c', ['b'])]);
   assert.deepEqual([circle.ok, circle.cycleSet], [false, ['a', 'b']]);
-  const shared = planSetup.detectCyclesAndOrder([step('a', [], ['constructor']), step('b', [], ['constructor'])]);
-  assert.deepEqual(shared.waves, [['a'], ['b']], 'one at a time, as one of it is all there is');
-  const over = planSetup.detectCyclesAndOrder([step('a', [], ['gpu', 'gpu'])], {}, { gpu: 1 });
-  assert.equal(over.ok, false);
 
   const plan = { v: 1, name: 'P', provider: 'claude', steps: [{ id: 'a', title: 'A', may_open: true, delegation: { depth: 2 } }] };
   assert.deepEqual(planSetup.validateDraft(plan, planSetup.createDraft(plan)).errors, []);

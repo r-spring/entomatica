@@ -1,5 +1,5 @@
 use anyhow::{bail, ensure, Context, Result};
-use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, TransactionBehavior};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension, Params, Row, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -146,6 +146,7 @@ impl Drop for ImmediateGuard<'_> {
 
 /// Safe atomic `BEGIN IMMEDIATE` transaction for `&Connection` methods without `Transaction::new_unchecked`.
 fn with_tx<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    if !conn.is_autocommit() { return f(conn); } // Part of what `Board::at_once` does.
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let mut guard = ImmediateGuard(conn, false);
     let out = f(conn)?;
@@ -475,7 +476,9 @@ fn upgrade(db: &mut Connection, state: &Path) -> Result<()> {
             && !crate::util::path::is_symlink_or_reparse(&copy)
             && !copy.exists()
         {
-            let _ = db.execute("VACUUM INTO ?1", [crate::session::plain(&copy).to_string_lossy()]);
+            // Under its own name only once it is whole: a copy cut short would never be made again.
+            let part = folder.join(format!("board-format-{found}.{}.part", std::process::id()));
+            if db.execute("VACUUM INTO ?1", [crate::session::plain(&part).to_string_lossy()]).is_err() || fs::rename(&part, &copy).is_err() { let _ = fs::remove_file(&part); }
         }
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -752,10 +755,15 @@ impl crate::prune::Store for Board {
 }
 
 impl Board {
-    fn tx<T>(&mut self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
-        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let out = f(&tx)?;
-        tx.commit()?;
+    fn tx<T>(&mut self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> { with_tx(&self.db, f) }
+
+    /// Several changes that are made together, or not at all.
+    pub fn at_once<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.db.execute_batch("BEGIN IMMEDIATE")?;
+        let out = f(self);
+        let ended = self.db.execute_batch(if out.is_ok() { "COMMIT" } else { "ROLLBACK" });
+        let out = out?;
+        if let Err(e) = ended { let _ = self.db.execute_batch("ROLLBACK"); return Err(e.into()); }
         Ok(out)
     }
 
@@ -765,13 +773,22 @@ impl Board {
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
         builder.create(&state).context("Cannot initialize .entomatica. An existing board is never replaced")?;
-        File::create_new(state.join(".gitignore"))?.write_all(b"*\n")?;
-        let db = connect(&state, true)?;
-        ensure_journal(&db, true)?;
-        db.execute_batch(&format!("BEGIN IMMEDIATE; PRAGMA application_id = {APP_ID}; {BOARD_SCHEMA} PRAGMA user_version = {FORMAT};"))?;
-        db.execute("INSERT INTO settings(id,capacity) VALUES (1,?1)", [limit])?;
-        db.execute_batch("COMMIT")?;
-        Ok(())
+        let made = (|| -> Result<()> {
+            File::create_new(state.join(".gitignore"))?.write_all(b"*\n")?;
+            let db = connect(&state, true)?;
+            ensure_journal(&db, true)?;
+            db.execute_batch(&format!("BEGIN IMMEDIATE; PRAGMA application_id = {APP_ID}; {BOARD_SCHEMA} PRAGMA user_version = {FORMAT};"))?;
+            db.execute("INSERT INTO settings(id,capacity) VALUES (1,?1)", [limit])?;
+            db.execute_batch("COMMIT")?;
+            Ok(())
+        })();
+        // What is left of a board that was not made would be taken for one. Only what is made above
+        // is removed, so the folder stays if anything else is in it.
+        if made.is_err() {
+            for name in [".gitignore", "board.sqlite3-wal", "board.sqlite3-shm", "board.sqlite3-journal", "board.sqlite3"] { let _ = fs::remove_file(state.join(name)); }
+            let _ = fs::remove_dir(&state);
+        }
+        made
     }
 
     pub fn open(project: &Path) -> Result<Self> {
@@ -1079,6 +1096,10 @@ impl Board {
         self.tx(|tx| {
             validate_fields(tx, f)?;
             let (state, was_provider, was_account): (String, String, String) = query_opt(tx, "SELECT state,provider,account FROM tasks WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.context("Unknown task")?;
+            fn how(tx: &Connection, id: u32) -> Result<(String, String, u32)> {
+                Ok(tx.query_row("SELECT model,effort,attempt FROM tasks WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)
+            }
+            let was = how(tx, id)?;
             ensure!(!(starts && matches!(state.as_str(), "starting" | "running")), "Task #{id} is in a session. Only its title can change until the session ends: stop it before changing how it starts");
             if let Some(parent) = f.parent {
                 let (mut cur, mut seen) = (Some(parent), HashSet::new());
@@ -1126,6 +1147,13 @@ impl Board {
             if next_goal { set_fact(tx, id, "goal_mode", "1")?; } else { tx.execute("DELETE FROM facts WHERE task=?1 AND key='goal_mode'", [id])?; }
             if next_swarm { set_fact(tx, id, "swarm_mode", "1")?; } else { tx.execute("DELETE FROM facts WHERE task=?1 AND key='swarm_mode'", [id])?; }
             if let Some(orch) = &next_orch { set_fact(tx, id, "agy.orchestrator", &orch.to_string())?; } else { tx.execute("DELETE FROM facts WHERE task=?1 AND key='agy.orchestrator'", [id])?; }
+            // LongHoriZen counts these. Another provider it counts from the runs and from `continue`.
+            let is = how(tx, id)?;
+            if is.2 > 0 {
+                let changed: serde_json::Map<String, Value> = [("model", &was.0, &is.0), ("effort", &was.1, &is.1)].into_iter()
+                    .filter(|(_, from, to)| from != to).map(|(k, from, to)| (k.to_owned(), json!({ "from": from, "to": to }))).collect();
+                if !changed.is_empty() { insert_event(tx, id, "edit", &Value::Object(changed).to_string())?; }
+            }
             let cancelled = if (provider != was_provider || account != was_account) && fact_json::<Value>(tx, id, "schedule")?.is_some_and(|s| s["how"] == "after-reset") {
                 unschedule(tx, id, "cancelled: the task's sign-in changed")?
             } else { false };
@@ -1783,6 +1811,7 @@ impl Board {
         })
     }
 
+    pub fn known(&self, id: u32) -> Result<()> { ensure!(exists(&self.db, "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1)", [id])?, "Unknown task"); Ok(()) }
     /// One message reached its task some other way than by being read.
     pub fn note_delivered(&self, note: i64) -> Result<()> { self.db.execute("UPDATE notes SET seen=1 WHERE id=?1", [note])?; Ok(()) }
 
@@ -1918,7 +1947,8 @@ fn take(tx: &Connection, id: u32, attempt: u32, h: &Hooked) -> Result<bool> {
             let sql = if billing { "INSERT INTO facts(task,key,value) VALUES (?1,'limit',json_object('text',?2,'at',unixepoch(),'kind','billing')) ON CONFLICT(task,key) DO UPDATE SET value=excluded.value" }
             else { "INSERT INTO facts(task,key,value) VALUES (?1,'limit',json_object('text',?2,'at',unixepoch())) ON CONFLICT(task,key) DO UPDATE SET value=excluded.value" };
             tx.execute(sql, params![id, text])?;
-            tx.execute("UPDATE tasks SET flag=?1 WHERE id=?2", params![flag, id])?;
+            // Said once, however often its session repeats it.
+            if tx.execute("UPDATE tasks SET flag=?1 WHERE id=?2 AND flag<>?1", params![flag, id])? == 1 && !billing { insert_event(tx, id, "limit", text)?; }
         }
     }
     match h.turn { Some(true) => set_fact(tx, id, "turn.over", &attempt.to_string())?, Some(false) => { tx.execute("DELETE FROM facts WHERE task=?1 AND key='turn.over'", [id])?; } None => {} }

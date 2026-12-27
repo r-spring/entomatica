@@ -1482,6 +1482,9 @@ fn reports() {
     );
     let task = bench.task(1);
     assert_eq!(task["flag"], "limited", "{task}");
+    let limits = rusqlite::Connection::open(bench.dir.join(".entomatica").join("board.sqlite3")).unwrap()
+        .query_row("SELECT count(*) FROM events WHERE kind='limit'", [], |r| r.get::<_, u32>(0)).unwrap();
+    assert_eq!(limits, 1);
     assert_eq!(
         task["line"],
         "Claude stopped at the weekly limit: resets Dec 3, 8pm (America/Vancouver)"
