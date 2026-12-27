@@ -172,6 +172,52 @@ pub(crate) fn windows_cmdline(pid: u32) -> Option<String> {
     }
 }
 
+/// The folder a process is in now. Windows keeps that folder from being deleted while the process runs.
+/// `None` for a process this user may not read.
+#[cfg(all(windows, target_pointer_width = "64"))]
+pub(crate) fn windows_cwd(pid: u32) -> Option<String> {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn ReadProcessMemory(process: *mut c_void, from: *const c_void, to: *mut c_void, len: usize, read: *mut usize) -> i32;
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(process: *mut c_void, class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
+    }
+    const QUERY_LIMITED_AND_READ: u32 = 0x1000 | 0x0010;
+    // Offsets of 64-bit Windows: PEB.ProcessParameters, and CurrentDirectory.DosPath in what it points at.
+    const PARAMETERS: usize = 0x20;
+    const CURRENT_DIRECTORY: usize = 0x38;
+    if pid == 0 { return None; }
+    struct Open(*mut c_void);
+    impl Drop for Open { fn drop(&mut self) { unsafe { CloseHandle(self.0); } } } // SAFETY: opened below and closed once.
+    // SAFETY: opens a handle that may only read; `Open` closes it.
+    let process = Open(unsafe { OpenProcess(QUERY_LIMITED_AND_READ, 0, pid) });
+    if process.0.is_null() { return None; }
+    let read = |from: usize, to: *mut c_void, len: usize| {
+        let mut got = 0usize;
+        // SAFETY: `to` has room for `len` bytes at every call; an address that is not there makes the call fail.
+        unsafe { ReadProcessMemory(process.0, from as *const c_void, to, len, &mut got) != 0 && got == len }
+    };
+    let mut basic = [0usize; 6];
+    // SAFETY: PROCESS_BASIC_INFORMATION is six words, the second of them the address of the PEB.
+    if unsafe { NtQueryInformationProcess(process.0, 0, basic.as_mut_ptr().cast(), size_of_val(&basic) as u32, std::ptr::null_mut()) } != 0 || basic[1] == 0 { return None; }
+    let mut parameters = 0usize;
+    if !read(basic[1].checked_add(PARAMETERS)?, (&raw mut parameters).cast(), size_of::<usize>()) || parameters == 0 { return None; }
+    // A UNICODE_STRING: its length in bytes in the low 16 bits of the first word, then where its text is.
+    let mut text = [0usize; 2];
+    if !read(parameters.checked_add(CURRENT_DIRECTORY)?, text.as_mut_ptr().cast(), size_of_val(&text)) { return None; }
+    let len = text[0] & 0xffff;
+    if len == 0 || len % 2 != 0 || text[1] == 0 { return None; }
+    let mut words = vec![0u16; len / 2];
+    read(text[1], words.as_mut_ptr().cast(), len).then(|| String::from_utf16_lossy(&words))
+}
+#[cfg(all(windows, not(target_pointer_width = "64")))]
+pub(crate) fn windows_cwd(_pid: u32) -> Option<String> { None }
+
 pub(crate) fn process_start(pid: u32) -> Option<u64> {
     #[cfg(windows)]
     {

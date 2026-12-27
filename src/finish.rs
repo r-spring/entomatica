@@ -137,10 +137,20 @@ fn linux_proc_stat(pid: u32) -> Option<(u32, u64)> {
     Some((ppid, start))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 fn is_interactive_shell_name(name: &str) -> bool {
-    let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
-    matches!(base.as_str(), "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "csh" | "tcsh" | "nu" | "pwsh")
+    let base = name.replace('\\', "/").rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    matches!(base.strip_suffix(".exe").unwrap_or(&base), "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "csh" | "tcsh" | "nu" | "pwsh" | "powershell" | "cmd")
+}
+
+/// Is this a provider's own program? Its session is the user's to end, and so is what it runs.
+#[cfg(windows)]
+fn is_provider_program(name: &str, cmd: &str) -> bool {
+    let base = name.to_ascii_lowercase();
+    let base = base.strip_suffix(".exe").unwrap_or(&base);
+    let cmd = cmd.replace('\\', "/").to_ascii_lowercase();
+    ["claude", "codex", "grok", "agy", "antigravity"].contains(&base) || base.starts_with("entomatica")
+        || (matches!(base, "node" | "bun") && ["/@anthropic-ai/claude-code/", "/@openai/codex/"].iter().any(|p| cmd.contains(p)))
 }
 
 #[cfg(target_os = "linux")]
@@ -173,10 +183,38 @@ fn cleanup_worktree_helpers(project: &Path, id: u32, done: &mut Vec<String>) -> 
             if p <= 4 || !skip_set.insert(p) { break; }
             cur = parents.get(&p).copied().or_else(|| if p == me { program::parent_id() } else { None });
         }
+        // Other than the session Finish was run from, if any.
+        let mut cmdlines: HashMap<u32, String> = HashMap::new();
+        let mut providers = std::collections::HashSet::new();
+        for (pid, _, name) in &rows {
+            let pid = *pid;
+            if pid <= 4 || skip_set.contains(&pid) { continue; }
+            let base = name.to_ascii_lowercase();
+            let is_provider = if matches!(base.strip_suffix(".exe").unwrap_or(&base), "node" | "bun") {
+                let c = program::windows_cmdline(pid).unwrap_or_default();
+                let hit = is_provider_program(name, &c);
+                cmdlines.insert(pid, c);
+                hit
+            } else {
+                is_provider_program(name, "")
+            };
+            if is_provider { providers.insert(pid); }
+        }
+        let in_live_session = |pid: u32| {
+            let (mut seen, mut cur) = (std::collections::HashSet::new(), Some(pid));
+            while let Some(p) = cur.filter(|p| seen.insert(*p)) {
+                if providers.contains(&p) { return true; }
+                cur = parents.get(&p).copied();
+            }
+            false
+        };
         for (pid, _parent, name) in rows {
             if pid <= 4 || skip_set.contains(&pid) || is_excluded_helper_name(&name) { continue; }
-            let Some(cmd) = program::windows_cmdline(pid) else { continue };
-            if matches_worktree_target(&cmd, &wt_norm) {
+            let cmd = cmdlines.remove(&pid).or_else(|| program::windows_cmdline(pid)).unwrap_or_default();
+            // A server started in the folder need not name it, and Windows keeps the folder while it runs.
+            let hit = matches_worktree_target(&cmd, &wt_norm) || (!is_interactive_shell_name(&name) && !in_live_session(pid)
+                && program::windows_cwd(pid).is_some_and(|cwd| matches_worktree_target(&cwd, &wt_norm)));
+            if hit {
                 vlog(&format!("ending orphan helper pid {pid} ({name}): {cmd}"));
                 kill_pid_tree(pid);
                 killed.push(format!("{name}#{pid}"));
@@ -989,7 +1027,13 @@ fn remove_worktree_resilient(project: &Path, id: u32, branch: &str, onto: &str, 
         bail!("The work is in {onto}. Git kept the task's folder, {}: close what has it open, then finish again\n{last_err}", plain(&wt_path).display());
     }
     let _ = git_out(project, &["worktree", "prune"]);
+    if let Some(note) = kept_empty(&wt_path) { done.push(note); }
     Ok(())
+}
+
+/// Windows keeps a folder that a program is in, even when all in it is deleted. Say so.
+fn kept_empty(worktree: &Path) -> Option<String> {
+    worktree.try_exists().unwrap_or(false).then(|| format!("left the empty folder {}, because a program is still in it. After that program ends,  entomatica sweep  removes it", plain(worktree).display()))
 }
 
 /// Did these very checks pass on the commit the branch is at now?
@@ -1242,7 +1286,8 @@ pub fn close(db: &mut Board, id: u32) -> Result<String> {
     db.change(id, "finish")?;
     db.record(id, "close", &format!("{branch} was in {onto} already; its folder and branch were removed"))?;
     crate::horizon::capture_outcome_warn(db, id, "finished", None, None, Some(worktree.as_path()));
-    Ok(format!("Closed #{id}: its work was in {onto} already, so only its folder and branch were removed. Nothing was committed, merged or pushed."))
+    let left = kept_empty(&folder(&project, id)).map_or_else(String::new, |n| format!(" It {n}."));
+    Ok(format!("Closed #{id}: its work was in {onto} already, so only its folder and branch were removed. Nothing was committed, merged or pushed.{left}"))
 }
 
 #[cfg(test)]
@@ -2133,6 +2178,30 @@ mod opt_tests {
             assert!(Instant::now() < deadline, "the check's child is still running");
             thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn finish_ends_a_server_that_only_runs_in_the_folder() {
+        let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, _env) = temp_board();
+        init_git_repo(&project);
+        let (id, wt) = ended_task(&project, &mut db, "Left a server running");
+        commit(&wt, "work.txt", "work\n");
+        // Its command line does not name the folder.
+        let start = |dir: &Path| {
+            let mut c = if cfg!(windows) { Command::new("ping") } else { Command::new("sleep") };
+            c.args(if cfg!(windows) { &["-n", "120", "127.0.0.1"][..] } else { &["120"][..] });
+            program::windowless(&mut c).current_dir(plain(dir)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+        };
+        let (mut inside, mut outside) = (start(&wt), start(&project));
+        let ended = finish(&mut db, id, &Options { kill_helpers: true, ..Options::default() });
+        let (inside_ended, outside_ended) = (inside.try_wait().unwrap().is_some(), outside.try_wait().unwrap().is_some());
+        for c in [&mut inside, &mut outside] { let _ = c.kill(); let _ = c.wait(); }
+        ended.expect("Finish should end the server and remove the folder");
+        assert!(inside_ended, "the server in the task's folder was left running");
+        assert!(!outside_ended, "a program outside the task's folder was ended");
+        assert!(!wt.exists());
     }
 
     // Linux gives only the first 15 letters of a program's name.
