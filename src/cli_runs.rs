@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 /// The most of a session's own record read back when it is first seen, and the most runs kept of one
 /// record. An agent's record is read back less far: a session can have hundreds of long ones.
 pub(crate) const MOST_READ: u64 = 256 << 20;
+/// The same for the live feed, which reads every task on the board when it starts.
+pub(crate) const FEED_READ: u64 = 32 << 20;
 const MOST_RUNS: usize = 500;
 /// The most characters of a command and of its output that are kept to show.
 const COMMAND: usize = 4000;
@@ -489,6 +491,14 @@ impl Runs {
 }
 
 impl Run {
+    /// A run known only by its process. What it said went to whatever started it.
+    pub fn seen(p: &crate::procs::Proc) -> Option<Self> {
+        let asked = crate::procs::asked(&p.program, &p.command)?;
+        let title = Some(first_line(&asked.prompt, 160)).filter(|t| !t.is_empty()).unwrap_or_else(|| format!("Asked {}", if asked.model.is_empty() { asked.provider } else { &asked.model }));
+        let state = match (p.state, p.exit) { ("running", _) => State::Running, ("ended", None | Some(0)) => State::Completed, ("ended", _) => State::Failed, _ => State::Interrupted };
+        let output = if p.state == "running" { String::new() } else { format!("Started by a script or another program, which got its answer.{}", p.exit.map_or_else(String::new, |n| format!(" It ended with exit code {n}."))) };
+        Some(Self { id: format!("proc-{}", p.id), asked, title, command: p.command.clone(), output, state, started: Some(p.started / 1000), ended: p.ended.map(|e| e / 1000), file: None, call: String::new(), waits: None, item: false })
+    }
     fn settle(&mut self, g: &Got, at: Option<u64>) {
         if g.file.is_some() { self.file.clone_from(&g.file); }
         if let Some(state) = g.state { (self.state, self.ended, self.waits) = (state, at, None); } else { self.waits.clone_from(&g.waits); }

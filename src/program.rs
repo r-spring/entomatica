@@ -122,7 +122,7 @@ pub(crate) fn parent_id() -> Option<u32> {
 }
 
 #[cfg(windows)]
-fn windows_cmdline(pid: u32) -> Option<String> {
+pub(crate) fn windows_cmdline(pid: u32) -> Option<String> {
     use std::ffi::c_void;
     #[repr(C)]
     struct UnicodeString { length: u16, max_length: u16, buffer: *const u16 }
@@ -200,6 +200,25 @@ pub(crate) fn process_start(pid: u32) -> Option<u64> {
     {
         libc::pid_t::try_from(pid).ok().filter(|&p| p > 0).and_then(started_at)
     }
+}
+
+/// Every process now and the one that started it.
+#[cfg(windows)]
+pub(crate) fn everyone() -> Vec<(u32, u32)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    let mut out = Vec::with_capacity(512);
+    // SAFETY: `dwSize` is the entry's own size, and the snapshot is closed once.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE { return out; }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut entry) != 0;
+        while more { out.push((entry.th32ProcessID, entry.th32ParentProcessID)); more = Process32NextW(snap, &mut entry) != 0; }
+        CloseHandle(snap);
+    }
+    out
 }
 
 pub(crate) fn above(most: usize) -> Vec<(u32, String)> {

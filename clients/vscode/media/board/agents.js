@@ -1,6 +1,7 @@
 // Entomatica board page: a task's subtasks, whatever started them: other tasks, agents of its own
 // provider, and provider programs run as a command. One tree on every card and in the open card, and
-// read-only log cards. Painted into [data-agents] / [data-agents-tree] slots.
+// read-only log cards. Painted into [data-agents] / [data-agents-tree] slots. Also the processes an open
+// card's session started ([data-procs]), drawn only while that section is open.
 (function (root) {
   "use strict";
   const STATE = {
@@ -58,7 +59,30 @@
   const merge = (kept, more) => { for (const e of more) if (e && Number.isFinite(e.o)) kept.set(`${e.o}:${e.i}`, e); return kept; };
   const inOrder = (kept) => [...kept.values()].sort((a, b) => a.o - b.o || a.i - b.i);
 
-  const pure = { forest, flatten, tally, tallyWords, tookOf, duration, pair, merge, inOrder, size };
+  // Processes: one message merged into what a task has, and the rows its tree shows. A shown row whose
+  // parent is not shown hangs under the nearest one above it that is.
+  function mergeProcs(was, m) {
+    const rows = (!m.reset && was?.rows) || new Map();
+    for (const p of Array.isArray(m.processes) ? m.processes : []) if (p && typeof p.id === "string") rows.set(p.id, p);
+    for (const id of Array.isArray(m.gone) ? m.gone : []) rows.delete(id);
+    return { rows, watched: m.watched !== false, shared: m.shared === true, hidden: m.hidden > 0 ? m.hidden : 0, rev: (was?.rev || 0) + 1 };
+  }
+  function procRows(rows, all) {
+    const shown = new Map(), pick = (p) => all || p.state === "running";
+    for (const p of rows.values()) if (pick(p)) {
+      let up = rows.get(p.parent); const seen = new Set([p.id]);
+      while (up && !pick(up) && !seen.has(up.id)) { seen.add(up.id); up = rows.get(up.parent); }
+      shown.set(p.id, { ...p, parent: up && pick(up) ? up.id : null });
+    }
+    return flatten(forest(new Map([["", shown]]), ""));
+  }
+  function procWords({ rows, hidden }) {
+    const n = { running: 0, ended: hidden, unknown: 0 };
+    for (const p of rows.values()) n[p.state in n ? p.state : "unknown"] += 1;
+    return [`${n.running} running`, `${n.ended} ended`, n.unknown && `${n.unknown} not known`].filter(Boolean).join(" · ");
+  }
+
+  const pure = { mergeProcs, procRows, procWords, forest, flatten, tally, tallyWords, tookOf, duration, pair, merge, inOrder, size };
   if (typeof module === "object" && module.exports) { module.exports = pure; return; }
 
   const LOG_CAP = 500;
@@ -107,7 +131,8 @@
   }
 
   function receive(m) {
-    if (m.type === "agentsClear") { agentsOf.clear(); agentRevs.clear(); globalRev += 1; clearRev += 1; hasRunning = false; later(); return; }
+    if (m.type === "processes") { takeProcs(m); return; }
+    if (m.type === "agentsClear") { procsOf.clear(); agentsOf.clear(); agentRevs.clear(); globalRev += 1; clearRev += 1; hasRunning = false; later(); return; }
     const id = String(m.id);
     if (m.type === "agents") {
       const had = has(id), kept = m.reset ? new Map() : agentsOf.get(id) || new Map();
@@ -138,7 +163,7 @@
     }
     recomputeRunning();
   }
-  const reset = () => { agentsOf.clear(); agentRevs.clear(); folds.clear(); openCalls.clear(); view = null; log = null; asked = ""; globalRev += 1; clearRev += 1; deferred = false; anyShown = false; hasRunning = false; };
+  const reset = () => { procsOf.clear(); procsAsked = ""; procsAll.clear(); procTicks = false; agentsOf.clear(); agentRevs.clear(); folds.clear(); openCalls.clear(); view = null; log = null; asked = ""; globalRev += 1; clearRev += 1; deferred = false; anyShown = false; hasRunning = false; };
 
   const stateIcon = (s) => el("span", { cls: `sti ${s.cls}`, title: s.tip ? `${s.word}. ${s.tip}` : s.word }, icon(s.icon));
   const lineMarks = (r) => (r.lines.length || !r.root ? el("span", { cls: "ag-g", attr: { "aria-hidden": "true" } }, r.lines.map((on) => el("i", { cls: on ? "v" : "" })), el("i", { cls: r.last ? "b last" : "b" })) : null);
@@ -214,6 +239,63 @@
     const head = under ? null : list.parentNode?.querySelector(":scope > .ag-head");
     if (head) { const open = chosen(id) !== 0; drawHead(head, tallyWords(tally(nodes, columnOf)), open); list.hidden = !open; }
     const sec = list.closest(".ag-kids"); if (sec) sec.hidden = !nodes.length;
+  }
+
+  // Nothing is drawn, and nothing ticks, while the section is collapsed or no card is open.
+  const PROC_ICON = { asks: "sparkle", provider: "sparkle" };
+  const procsOf = new Map(), procsAll = new Set();
+  let procTicks = false, procsQueued = false;
+  function takeProcs(m) {
+    const id = String(m.id);
+    procsOf.set(id, mergeProcs(procsOf.get(id), m));
+    if (copyOnSelect.holding()) { deferred = true; return; }
+    if (!procsQueued && openProcs().length) { procsQueued = true; requestAnimationFrame(() => { procsQueued = false; paintProcs(); }); }
+  }
+  // Only the lists that are unfolded are read and sent.
+  let procsAsked = "";
+  function askProcs() {
+    const open = new Set(openProcs().map((n) => n.dataset.procs)), ids = [...open].map(Number).sort((a, b) => a - b), key = ids.join(",");
+    if (key === procsAsked) return;
+    procsAsked = key; send("procs", { ids });
+    for (const id of [...procsOf.keys()]) if (!open.has(id)) procsOf.delete(id);
+    for (const id of [...procsAll]) if (!open.has(id)) procsAll.delete(id);
+  }
+  const procSection = (id) => el("div", { cls: "ag-procs", data: { procs: id } });
+  // Opening the section draws it; closing it drops what was drawn.
+  const watchProcs = (sec) => { sec?.addEventListener("toggle", paintProcs, true); return sec; };
+  const isOpenProc = (n) => !n.closest("details:not([open])");
+  const openProcs = () => [...boardRoot.querySelectorAll("[data-procs]")].filter(isOpenProc);
+  function procEl(r) {
+    const p = r.node.agent, ended = p.state === "ended", failed = ended && p.exit != null && p.exit !== 0, s = p.state === "running" ? STATE.running : failed ? STATE.failed : ended ? STATE.completed : STATE.quiet;
+    const from = p.started / 1000, took = p.state === "running" ? duration(Date.now() / 1000 - from) : p.ended ? duration((p.ended - p.started) / 1000) : "";
+    return el("li", { cls: `ag-row ${s.cls}` }, lineMarks(r), el("div", { cls: "ag-open", title: [p.command || p.program, `Process ${p.pid}`, p.started ? `Started ${stamp(p.started)}` : ""].filter(Boolean).join("\n") },
+      el("span", { cls: `sti ${s.cls}` }, icon(failed ? "alert" : PROC_ICON[p.kind] || "term")), el("span", { cls: "ag-main" }, el("span", { cls: "ag-t", text: p.doing || p.program || "" })),
+      p.shared ? el("span", { cls: "ag-facts", text: "shared with the panel", title: "The panel's server runs several conversations, so this may belong to another one" }) : null,
+      failed ? el("span", { cls: "ag-word", text: `exit ${p.exit}` }) : p.state === "running" || ended ? null : el("span", { cls: "ag-word", text: "not known", title: "It is not known whether this still runs" }),
+      p.started && took ? el("span", { cls: "ag-took", text: took, data: p.state === "running" ? { agSince: String(from) } : {} }) : null));
+  }
+  const procSig = (r) => { const p = r.node.agent; return JSON.stringify([r.last, r.lines, p.doing, p.command, p.state, p.exit, p.ended, p.shared]); };
+  function paintProcs() {
+    procTicks = false;
+    askProcs();
+    for (const n of boardRoot.querySelectorAll("[data-procs]")) {
+      const id = n.dataset.procs, all = procsAll.has(id), kept = procsOf.get(id);
+      if (!kept || !isOpenProc(n)) { if (n._procs) { n._procs = null; n.replaceChildren(); } continue; }
+      if (n._procs?.kept !== kept || n._procs.all !== all) {
+        if (!n._procs) {
+          const words = el("span", {}), more = el("button", { type: "button", cls: "link", title: "Show or leave out the processes that have ended", data: { focusKey: `prs:${id}` }, onclick: () => { if (!procsAll.delete(id)) procsAll.add(id); paintProcs(); } });
+          n._procs = { words, more, list: el("ul", { cls: "ag-rows ag-tree", ariaLabel: "Processes" }), note: el("p", { cls: "muted" }) };
+          n.replaceChildren(el("div", { cls: "pr-head" }, words, more), n._procs.note, n._procs.list);
+        }
+        const d = n._procs, rows = procRows(kept.rows, all); d.kept = kept; d.all = all;
+        d.running = rows.some((r) => r.node.agent.state === "running");
+        setText(d.words, procWords(kept)); d.words.parentNode.hidden = !kept.watched && !kept.rows.size;
+        setText(d.more, all ? "Hide ended" : "Show ended"); d.more.hidden = !all && !kept.hidden && ![...kept.rows.values()].some((p) => p.state !== "running");
+        setText(d.note, !kept.watched ? "This session started before processes were recorded, or on a version without it." : all && kept.hidden ? `${kept.hidden} more that ended are left out.` : ""); d.note.hidden = !d.note.textContent;
+        d.list.hidden = !rows.length; reconcileKeyed(d.list, rows, (r) => r.node.key, procSig, procEl);
+      }
+      if (n._procs.running) procTicks = true;
+    }
   }
 
   const viewed = () => (view && boardUi.sel === view.id ? view : null);
@@ -297,8 +379,9 @@
       if (!agentsOf.size && !renderKidsByParent.size) anyShown = false;
     }
     if (boardUi.sel) for (const n of boardRoot.querySelectorAll("[data-agents-tree]")) paintTree(n);
+    paintProcs();
     if (view) for (const n of boardRoot.querySelectorAll(".ag-card")) paintCard(n);
   }
-  const tick = () => { if (document.hidden || !hasRunning) return; const now = Date.now() / 1000; for (const n of boardRoot.querySelectorAll("[data-ag-since]")) setText(n, duration(now - Number(n.dataset.agSince))); };
-  root.BoardAgents = { ...pure, receive, reset, prune, flushDeferred, paint, tick, strip, section, card, sig, leave, show, has };
+  const tick = () => { if (document.hidden || !(hasRunning || procTicks)) return; const now = Date.now() / 1000; for (const n of boardRoot.querySelectorAll("[data-ag-since]")) setText(n, duration(now - Number(n.dataset.agSince))); };
+  root.BoardAgents = { ...pure, receive, reset, prune, flushDeferred, paint, tick, strip, procSection, watchProcs, section, card, sig, leave, show, has };
 })(typeof globalThis !== "undefined" ? globalThis : this);

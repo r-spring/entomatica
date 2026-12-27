@@ -55,7 +55,7 @@ Board
   addons describe | addons inspect < manifest.json | addons preview --grant task.lifecycle < manifest.json
   addons verify --package DIR --publisher KEY | addons status | grants | stop | revoke | purge
   addons start --package DIR --publisher KEY --digest SHA256 --grant task.lifecycle (requires isolation)
-  deliver --every N | show ID [--json] | agents ID [AGENT] [--json] | reference ID [STAMP]
+  deliver --every N | show ID [--json] | agents ID [AGENT] [--json] | processes ID [--all] [--json] | reference ID [STAMP]
   search WORDS [--n N] [--done] [--files A,B] [--no-deleted] [--json [--docs]]
   errors [--n N] [--json|--clear] | events [ID] [--from N] | wait [--ids A,B] [--after N] [--timeout S]
   prompts [--json] | prompts save --name N (--prompt T|--prompt-file F) [--description D] [--context none|tasks|workspace] [--id ID] [--on|--off]
@@ -2249,6 +2249,11 @@ fn command() -> Result<u8> {
                     "Task #{id} runs in Claude's panel, which takes a whole line and no keys. Use  entomatica type {id} --text T --enter");
                 attach::type_in_panel(&mut db, id, &text)?;
             } else { attach::type_in(&db, id, &text, &keys, enter)?; }
+        }
+        "processes" => {
+            home::require(&db)?;
+            let (o, id) = Opts::parse_id(args, &[], &["all", "json"], "processes ID [--all] [--json]")?;
+            print!("{}", crate::procs::told(&db, id, o.has("all"), o.has("json"))?);
         }
         "agents" => {
             home::require(&db)?;
