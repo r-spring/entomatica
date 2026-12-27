@@ -8,12 +8,15 @@
 //! continuations sourced from the board DB.
 use crate::board::{Board, Task};
 use crate::home;
-use crate::util::{path::{forward, plain_path}, redact::redact_text, text::{clip_chars, strip_bom}, time::format_utc_day};
+use crate::util::{fsx::read_capped, path::{forward, is_symlink_or_reparse, plain_path}, redact::redact_text, text::{clip_chars, strip_bom}, time::format_utc_day};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+const MAX_DOC_BYTES: usize = 1 << 20;
 
 const GUIDE: &str = include_str!("../docs/handoff-guide.md");
 const CAP: usize = 20_000;
@@ -206,21 +209,40 @@ pub fn prompt_of(file: &Path, text: &str) -> (String, bool) {
     (format!("<!-- handoff: {shown} -->\n{}", parts.join("\n\n")), true)
 }
 
-pub fn list(project: &Path) -> Vec<Doc> {
-    let Ok(entries) = fs::read_dir(dir(project)) else { return Vec::new() };
-    let mut docs: Vec<Doc> = entries.flatten().filter_map(|e| {
+fn read_doc_capped(path: &Path) -> Result<String> {
+    let meta = fs::symlink_metadata(path).with_context(|| format!("Cannot inspect {}", path.display()))?;
+    ensure!(!is_symlink_or_reparse(path) && meta.is_file(), "{} must be a regular file (not a symlink)", path.display());
+    ensure!(meta.len() <= MAX_DOC_BYTES as u64, "{} exceeds {} bytes", path.display(), MAX_DOC_BYTES);
+    let bytes = read_capped(path, MAX_DOC_BYTES + 1).with_context(|| format!("Cannot read {}", path.display()))?;
+    ensure!(bytes.len() <= MAX_DOC_BYTES, "{} exceeds {} bytes", path.display(), MAX_DOC_BYTES);
+    String::from_utf8(bytes).with_context(|| format!("{} is not valid UTF-8", path.display()))
+}
+
+pub(crate) fn list_with_text(project: &Path) -> Vec<(Doc, String)> {
+    let folder = dir(project);
+    if is_symlink_or_reparse(&folder) { return Vec::new(); }
+    let Ok(entries) = fs::read_dir(&folder) else { return Vec::new() };
+    let mut docs: Vec<(Doc, String)> = entries.flatten().filter_map(|e| {
+        let path = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
-        let (low, meta) = (name.to_ascii_lowercase(), e.metadata().ok()?);
-        if !low.ends_with(".md") || low == "readme.md" || !meta.is_file() { return None; }
+        let low = name.to_ascii_lowercase();
+        if !low.ends_with(".md") || low == "readme.md" || is_symlink_or_reparse(&path) { return None; }
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() { return None; }
         let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-        let text = if meta.len() <= 1 << 20 { fs::read_to_string(e.path()).unwrap_or_default() } else { String::new() };
+        let text = if meta.len() <= MAX_DOC_BYTES as u64 { read_doc_capped(&path).unwrap_or_default() } else { String::new() };
         let fm = strip_frontmatter(&text).0;
         let status = fm.and_then(|y| frontmatter_field(y, "status"));
         let schema = fm.and_then(|y| frontmatter_field(y, "schema"));
-        Some(Doc { day: dated(&name).map_or_else(|| format_utc_day(modified as i64), str::to_owned), title: title_of(&text, &name), section: section(&text).is_some(), status, schema, file: e.path(), name, modified })
+        let doc = Doc { day: dated(&name).map_or_else(|| format_utc_day(modified as i64), str::to_owned), title: title_of(&text, &name), section: section(&text).is_some(), status, schema, file: path, name, modified };
+        Some((doc, text))
     }).collect();
-    docs.sort_by(|a, b| b.day.cmp(&a.day).then(b.modified.cmp(&a.modified)).then(a.name.cmp(&b.name)));
+    docs.sort_by(|(a, _), (b, _)| b.day.cmp(&a.day).then(b.modified.cmp(&a.modified)).then(a.name.cmp(&b.name)));
     docs
+}
+
+pub fn list(project: &Path) -> Vec<Doc> {
+    list_with_text(project).into_iter().map(|(d, _)| d).collect()
 }
 
 pub fn named(project: &Path, said: &str) -> Result<Doc> {
@@ -247,12 +269,16 @@ pub fn of_prompt(prompt: &str) -> Option<String> {
         .or_else(|| prompt.lines().rev().find_map(|l| l.trim().strip_prefix("Full handoff:")).map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()))
 }
 
-fn is_doc(project: &Path, said: &str, doc: &Path) -> bool {
+fn path_key(path: &Path) -> String {
+    let resolved = path.canonicalize().unwrap_or_else(|_| plain_path(path));
+    let s = forward(&plain_path(&resolved));
+    if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+}
+
+fn doc_ref_key(project: &Path, said: &str) -> String {
     let p = Path::new(said);
-    let p = if p.is_absolute() { p.to_path_buf() } else { plain_path(project).join(p) };
-    if let (Ok(a), Ok(b)) = (p.canonicalize(), doc.canonicalize()) { return a == b; }
-    let key = |path: &Path| { let s = forward(&plain_path(path)); if cfg!(windows) { s.to_ascii_lowercase() } else { s } };
-    key(&p) == key(doc)
+    let full = if p.is_absolute() { p.to_path_buf() } else { plain_path(project).join(p) };
+    path_key(&full)
 }
 
 pub fn written(project: &Path, file: &str) -> Option<String> {
@@ -265,18 +291,29 @@ pub fn written(project: &Path, file: &str) -> Option<String> {
 
 pub fn rows(db: &mut Board) -> Result<Vec<Value>> {
     let (project, tasks, writers) = (db.project.clone(), db.snapshot()?.tasks, db.facts("handoff")?);
+    let mut started_by_doc: HashMap<String, (u32, String)> = HashMap::new();
+    for t in &tasks {
+        if let Some(s) = of_prompt(&t.prompt) {
+            started_by_doc.insert(doc_ref_key(&project, &s), (t.id, t.state.clone()));
+        }
+    }
+    let mut writer_by_doc: HashMap<String, u32> = HashMap::new();
+    for (id, s) in &writers {
+        writer_by_doc.insert(doc_ref_key(&project, s), *id);
+    }
     Ok(list(&project).into_iter().map(|doc| {
-        let started = tasks.iter().rev().find(|t| of_prompt(&t.prompt).is_some_and(|s| is_doc(&project, &s, &doc.file)));
-        let by = writers.iter().rev().find(|(_, s)| is_doc(&project, s, &doc.file)).map(|(id, _)| *id);
-        json!({ "name": doc.name, "path": forward(&doc.file), "day": doc.day, "title": doc.title, "section": doc.section, "status": doc.status, "schema": doc.schema, "task": started.map(|t| t.id), "state": started.map(|t| t.state.clone()), "by": by })
+        let key = path_key(&doc.file);
+        let started = started_by_doc.get(&key);
+        let by = writer_by_doc.get(&key).copied();
+        json!({ "name": doc.name, "path": forward(&doc.file), "day": doc.day, "title": doc.title, "section": doc.section, "status": doc.status, "schema": doc.schema, "task": started.map(|(id, _)| *id), "state": started.map(|(_, st)| st.clone()), "by": by })
     }).collect())
 }
 
 pub fn search(project: &Path, words: &[String]) -> Vec<Value> {
     let wanted: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
     if wanted.is_empty() { return Vec::new(); }
-    list(project).into_iter().filter_map(|doc| {
-        let text = fs::read_to_string(&doc.file).ok()?;
+    list_with_text(project).into_iter().filter_map(|(doc, text)| {
+        if text.is_empty() { return None; }
         let low = text.to_lowercase();
         wanted.iter().all(|w| low.contains(w)).then(|| {
             let found = text.lines().find(|l| l.to_lowercase().contains(&wanted[0])).unwrap_or_default().trim();
@@ -307,13 +344,14 @@ pub fn archive(db: &mut Board, said: &str) -> Result<(String, String)> {
     const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     let project = db.project.clone();
     let doc = named(&project, said)?;
-    let started = db.snapshot()?.tasks.into_iter().rev().find(|t| of_prompt(&t.prompt).is_some_and(|p| is_doc(&project, &p, &doc.file)));
+    let target_key = path_key(&doc.file);
+    let started = db.snapshot()?.tasks.into_iter().rev().find(|t| of_prompt(&t.prompt).is_some_and(|p| doc_ref_key(&project, &p) == target_key));
     let day = format!("{} {} {}", db.clock("%d")?.trim_start_matches('0'), MONTHS[db.clock("%m")?.parse::<usize>().unwrap_or(1).clamp(1, 12) - 1], db.clock("%Y")?);
     let note = match &started {
         Some(t) if t.state == "done" => format!("**Archived {day} by Entomatica: task #{} ({}), started from this handoff, is done.**", t.id, t.title.split_whitespace().collect::<Vec<_>>().join(" ")),
         _ => format!("**Archived {day} by Entomatica.**"),
     };
-    let raw = fs::read_to_string(&doc.file).with_context(|| format!("Cannot read {}", doc.file.display()))?;
+    let raw = read_doc_capped(&doc.file)?;
     let text = strip_bom(&raw);
     let (bom, eol) = (if text.len() < raw.len() { "\u{feff}" } else { "" }, if text.contains("\r\n") { "\r\n" } else { "\n" });
     let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
@@ -326,8 +364,9 @@ pub fn archive(db: &mut Board, said: &str) -> Result<(String, String)> {
     out.extend(tail);
     let content = format!("{bom}{}", out.join(eol));
     let folder = dir(&project).join("archive");
+    ensure!(!is_symlink_or_reparse(&folder), "{} is a symlink", forward(&folder));
     fs::create_dir_all(&folder)?;
-    ensure!(folder.is_dir(), "{} is not a folder", forward(&folder));
+    ensure!(folder.is_dir() && !is_symlink_or_reparse(&folder), "{} is not a folder", forward(&folder));
     let (stem, stamp, mut target) = (doc.name.strip_suffix(".md").unwrap_or(&doc.name), db.clock("%Y%m%d-%H%M%S")?, None);
     for n in 0..1000 {
         let cand = folder.join(match n { 0 => doc.name.clone(), 1 => format!("{stem}-{stamp}.md"), n => format!("{stem}-{stamp}-{n}.md") });
@@ -381,10 +420,16 @@ fn boards_own(prompt: &str) -> bool {
     p.starts_with("<!-- handoff:") || crate::hooks::not_typed(prompt) || p.starts_with("Messages were left for this task.") || [REQUEST, CARRY_ON, ENVELOPE].iter().any(|s| prompt.contains(s))
 }
 
-pub fn follow_ups(db: &Board, id: u32, original: &str) -> Result<Vec<String>> {
+pub(crate) fn is_follow_up(original: &str, prompt: &str) -> bool {
     let orig = original.trim();
-    let first = |g: &str| g == orig || g.strip_suffix('…').is_some_and(|s| s.chars().count() >= crate::board::TURN_TEXT && orig.starts_with(s));
-    Ok(db.turns(id, 200)?.into_iter().map(|t| t.prompt).filter(|p| !p.trim().is_empty() && !first(p.trim()) && !boards_own(p)).collect())
+    let g = prompt.trim();
+    if g.is_empty() || boards_own(prompt) { return false; }
+    let first = g == orig || g.strip_suffix('…').is_some_and(|s| s.chars().count() >= crate::board::TURN_TEXT && orig.starts_with(s));
+    !first
+}
+
+pub fn follow_ups(db: &Board, id: u32, original: &str) -> Result<Vec<String>> {
+    Ok(db.turns(id, 200)?.into_iter().map(|t| t.prompt).filter(|p| is_follow_up(original, p)).collect())
 }
 
 fn one_line(text: &str, budget: usize) -> String {
@@ -453,7 +498,7 @@ pub fn continuation(db: &mut Board, id: u32, doc: Option<&Doc>, switched: bool) 
     blocks.push(format!("Latest recorded checks: {}", excerpt(&portable(&checks), 280)));
     if switched && doc.is_none() { if let Some(s) = progress_summary(db, &task, &more)? { blocks.push(s); } }
     let footer = format!("{} {CARRY_ON}", if switched { "This task switched to another account or provider and continues here in a fresh session." } else { "This task continues here in a fresh session." });
-    let written = match doc { Some(d) => fs::read_to_string(&d.file).with_context(|| format!("Cannot read {}", d.file.display()))?, None => String::new() };
+    let written = match doc { Some(d) => read_doc_capped(&d.file)?, None => String::new() };
     let before = blocks.join("\n\n");
     let used = before.chars().count() + footer.chars().count() + 4;
     ensure!(CAP >= used + 100, "There is too little room left for the handoff itself. Shorten the task's prompt");

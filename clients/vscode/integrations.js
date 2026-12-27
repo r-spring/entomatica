@@ -5,10 +5,10 @@
 // strict input validation, `awake()` guard, safe JSON parsing, and modal confirm before `vault upload`.
 
 const path = require('path');
-const { reason } = require('./host-util');
+const { isUncPath, reason } = require('./host-util');
 
 const DEFAULT_TIMEOUT_MS = 30_000, VAULT_TIMEOUT_MS = 600_000, VAULT_CONFIRM_LABEL = 'Upload';
-const CTRL_RE = /[\x00-\x1F\x7F]/, PROMPT_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/, SHELL_RE = /[`$;|&<>]|\$\(/;
+const CTRL_RE = /[\x00-\x1F\x7F]/, PROMPT_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/;
 const PATH_BAD_RE = /[*?]/, TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/, TASK_ID_RE = /^[1-9]\d{0,9}$/;
 const GID_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/, REMOTE_HOST_RE = /^[A-Za-z0-9._:/-]+$/;
 const ISSUE_STATES = Object.freeze(['open', 'closed', 'all']);
@@ -20,13 +20,12 @@ const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const reqObj = (v, l) => { if (!isObj(v)) throw new Error(`${l}: expected an arguments object.`); return v; };
 const optBool = (v, l) => { if (v === undefined) return false; if (typeof v !== 'boolean') throw new Error(`${l}: expected a boolean.`); return v; };
 
-function reqStr(v, l, { maxLen = 4096, allowNewlines = false, rejectShellChars = true, rejectLeadingDash = true } = {}) {
+function reqStr(v, l, { maxLen = 4096, allowNewlines = false, rejectLeadingDash = true } = {}) {
   if (typeof v !== 'string') throw new Error(`${l}: expected a string.`);
   if (!v.trim()) throw new Error(`${l}: must not be empty.`);
   if (v.length > maxLen) throw new Error(`${l}: exceeds maximum length of ${maxLen} characters.`);
   if ((allowNewlines ? PROMPT_CTRL_RE : CTRL_RE).test(v)) throw new Error(`${l}: contains disallowed control characters.`);
   if (rejectLeadingDash && v.startsWith('-')) throw new Error(`${l}: must not start with '-'.`);
-  if (rejectShellChars && SHELL_RE.test(v)) throw new Error(`${l}: contains disallowed shell metacharacters.`);
   return v;
 }
 
@@ -45,11 +44,15 @@ function reqTaskId(v, l = 'id') {
 
 function reqPath(v, l, rel = false) {
   const s = reqStr(v, l, { maxLen: rel ? 512 : 1024 });
+  if (isUncPath(s)) throw new Error(`${l}: network (UNC) paths are not allowed.`);
   if (PATH_BAD_RE.test(s)) throw new Error(`${l}: contains disallowed wildcard characters.`);
   if (TRAVERSAL_RE.test(s)) throw new Error(`${l}: must not contain '..' path traversal segments.`);
-  const abs = path.win32.isAbsolute(s) || path.posix.isAbsolute(s);
-  if (rel && (abs || /^[A-Za-z]:/.test(s) || /^[\\/]/.test(s))) throw new Error(`${l}: must be a relative path inside the vault.`);
-  if (!rel && !abs) throw new Error(`${l}: must be an absolute path.`);
+  if (rel) {
+    const anyAbs = path.win32.isAbsolute(s) || path.posix.isAbsolute(s);
+    if (anyAbs || /^[A-Za-z]:/.test(s) || /^[\\/]/.test(s)) throw new Error(`${l}: must be a relative path inside the vault.`);
+  } else if (!path.isAbsolute(s)) {
+    throw new Error(`${l}: must be an absolute path.`);
+  }
   return s;
 }
 
@@ -60,7 +63,7 @@ function reqGid(v, l) {
 }
 
 function reqUrl(v, l = 'url') {
-  const s = reqStr(v, l, { maxLen: 2048, rejectShellChars: false });
+  const s = reqStr(v, l, { maxLen: 2048 });
   if (/[\s`<>]/.test(s)) throw new Error(`${l}: contains disallowed URL characters.`);
   let u; try { u = new URL(s); } catch { throw new Error(`${l}: must be a valid http or https URL.`); }
   if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error(`${l}: must use http or https.`);
@@ -96,7 +99,7 @@ function addFlags(argv, input, prefix, specs) {
 const V = {
   absPath: (v, l) => reqPath(v, l, false), relNote: (v, l) => reqPath(v, l, true), gid: reqGid, url: reqUrl,
   title: (v, l) => reqStr(v, l, { maxLen: 300 }),
-  prompt: (v, l) => reqStr(v, l, { maxLen: 32_768, allowNewlines: true, rejectShellChars: false }),
+  prompt: (v, l) => reqStr(v, l, { maxLen: 32_768, allowNewlines: true, rejectLeadingDash: false }),
   search: (v, l) => reqStr(v, l, { maxLen: 256 }),
   state: (v, l) => reqOneOf(v, ISSUE_STATES, l, 16),
   limit: (v, l) => { if (!Number.isInteger(v) || v < 1 || v > 1000) throw new Error(`${l}: expected an integer between 1 and 1000.`); return String(v); },

@@ -26,7 +26,7 @@ body:has(> .vs) { overflow: hidden; }
   .flt-grid { display: flex; flex-direction: column; gap: 6px; select { height: 28px; padding: 0 6px; font-size: 12px; } }
   .flt-hint { margin: 0; font-size: 11px; color: var(--muted); }
 
-  .pop { position: absolute; z-index: 5; overflow: auto; box-sizing: border-box; background: var(--raise); border: 1px solid var(--hair2); border-radius: 8px; box-shadow: 0 12px 32px -6px var(--shadow); contain: layout style paint; }
+  .pop { position: absolute; z-index: 7; overflow: auto; box-sizing: border-box; background: var(--raise); border: 1px solid var(--hair2); border-radius: 8px; box-shadow: 0 12px 32px -6px var(--shadow); contain: layout style paint; }
   .pop-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 8px 10px; }
   .shade { position: absolute; inset: 0; z-index: 4; background: var(--shadow); }
   .modal { --modal-gap: 12px; top: 28px; left: 50%; transform: translateX(-50%); width: min(740px, calc(100% - 2 * var(--modal-gap)));

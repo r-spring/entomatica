@@ -58,12 +58,18 @@ Entomatica.register({
     const shelfSig = `${index}|${slots.map((t) => t.id).join(",")}|${tasks.map((t) => t._sig || `${t.id}:${t.status}:${t.title}`).join(";")}`;
     if (v._shelfSig !== shelfSig) {
       v._shelfSig = shelfSig;
-      paint(v.shelf, box("dk-shelf-head", text("", "Sessions", "h2"), text("", tasks.length)), ...tasks.map((t) => {
-        const i = slots.indexOf(t), chosen = i === index;
-        const b = title(t, () => pick(t), "dk-pick", box("dk-menu-row", text("dk-num", i >= 0 ? num(i) : "+"), box("dk-label", text("", t.title, "strong"), box("dk-line", ui.status(t), text("", ui.providerName(t))))));
-        b.setAttribute("aria-pressed", String(chosen));
-        const entry = item(t, `dk-entry${chosen ? " dk-chosen" : ""}`, b); if (i >= 0) entry.dataset.slot = i; return entry;
-      }));
+      if (!v._shelfHead) { v._shelfCount = text("", tasks.length); v._shelfHead = box("dk-shelf-head", text("", "Sessions", "h2"), v._shelfCount); v.shelf.append(v._shelfHead); }
+      setText(v._shelfCount, String(tasks.length));
+      if (v._shelfHead.parentNode !== v.shelf) v.shelf.prepend(v._shelfHead);
+      const slotById = new Map(slots.map((t, i) => [t.id, i]));
+      reconcileKeyed(v.shelf, tasks, (t) => t.id,
+        (t) => `${slotById.get(t.id) ?? -1}|${slotById.get(t.id) === index ? 1 : 0}|${t._sig || `${t.status}:${t.title}`}`,
+        (t) => {
+          const i = slotById.get(t.id) ?? -1, chosen = i === index;
+          const b = title(t, () => pick(t), "dk-pick", box("dk-menu-row", text("dk-num", i >= 0 ? num(i) : "+"), box("dk-label", text("", t.title, "strong"), box("dk-line", ui.status(t), text("", ui.providerName(t))))));
+          b.setAttribute("aria-pressed", String(chosen));
+          const entry = item(t, `dk-entry${chosen ? " dk-chosen" : ""}`, b); if (i >= 0) entry.dataset.slot = i; return entry;
+        }, v._shelfHead);
     }
     v.wall.dataset.count = solo ? 1 : max;
     const nodes = [];

@@ -12,7 +12,7 @@ use crate::{home, program, util::fsx};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::{borrow::Cow, collections::BTreeMap, fs, sync::mpsc::{self, Receiver}, thread, time::{Duration, Instant}};
 
@@ -20,6 +20,7 @@ const CLAUDE_FAMILIES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const EVERY_EFFORT: [&str; 9] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 const WAIT: Duration = Duration::from_secs(30);
+const TALK_MAX_BYTES: usize = 8 << 20;
 const CLAUDE_CONTROL_ARGS: [&str; 8] = [
     "--print", "--input-format", "stream-json", "--output-format", "stream-json",
     "--verbose", "--safe-mode", "--no-session-persistence",
@@ -42,11 +43,17 @@ pub struct Listed { pub at: i64, #[serde(default)] pub account: String, pub mode
 type Kept = BTreeMap<String, Listed>;
 
 fn file() -> Result<std::path::PathBuf> { Ok(home::dir()?.join("models.json")) }
+fn models_lock() -> Result<fs::File> {
+    let f = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(file()?.with_extension("lock"))?;
+    f.lock()?;
+    Ok(f)
+}
 fn keep(all: &Kept) -> Result<()> { fsx::write_json_atomic(&file()?, all, true) }
 pub fn kept() -> Result<Kept> { let p = file()?; Ok(if p.exists() { serde_json::from_slice(&fs::read(&p)?).unwrap_or_default() } else { Kept::new() }) }
 pub fn record_many(entries: Vec<(String, String, Vec<Model>)>, now: i64) -> Result<()> {
     let non_empty: Vec<_> = entries.into_iter().filter(|(_, _, m)| !m.is_empty()).collect();
     if non_empty.is_empty() { return Ok(()); }
+    let _guard = models_lock()?;
     let mut all = kept()?;
     for (p, account, models) in non_empty { all.insert(p, Listed { at: now, account, models }); }
     keep(&all)
@@ -170,11 +177,11 @@ fn resolve_checked(provider: &str, name: &str, listed: Option<&Listed>) -> (Stri
             let want = undated(&full);
             offered.iter().find(|id| undated(id).eq_ignore_ascii_case(&want)).cloned()
         }
-        (_, Some((f, _))) => {
+        (_, Some((f, v))) if v.is_empty() => {
             let among = match wanted { Some(e) => offered.into_iter().filter(|id| effort_in(id) == Some(e)).collect(), None => offered };
             newest(provider, &f, &among)
         }
-        (_, None) => None,
+        (_, Some(_)) | (_, None) => None,
     };
     match found {
         Some(id) => (id, None, false),
@@ -298,10 +305,31 @@ impl Talk {
         let mut cmd = Command::new(shown);
         program::windowless(&mut cmd).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).current_dir(home::user()?);
         provider::as_sign_in(&mut cmd, provider, account)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: setpgid(0, 0) is async-signal-safe and isolates child+grandchildren for clean teardown.
+            unsafe { cmd.pre_exec(|| { libc::setpgid(0, 0); Ok(()) }); }
+        }
         let mut child = cmd.spawn().with_context(|| format!("Could not start {}", found.display()))?;
         let out = child.stdout.take().context("No output from the program")?;
         let (send, from) = mpsc::channel();
-        thread::spawn(move || { for line in BufReader::new(out).lines().map_while(Result::ok) { if send.send(line).is_err() { break; } } });
+        thread::spawn(move || {
+            let mut reader = BufReader::new(out);
+            let mut total = 0usize;
+            loop {
+                match crate::relay::read_line_bounded(&mut reader, 1 << 20) {
+                    crate::relay::LineRead::Eof => break,
+                    crate::relay::LineRead::TooLong | crate::relay::LineRead::BadUtf8 => continue,
+                    crate::relay::LineRead::Line(mut line) => {
+                        if line.ends_with('\n') { line.pop(); if line.ends_with('\r') { line.pop(); } }
+                        total = total.saturating_add(line.len() + 1);
+                        if total > TALK_MAX_BYTES { break; }
+                        if send.send(line).is_err() { break; }
+                    }
+                }
+            }
+        });
         Ok(Self { to: child.stdin.take(), child, from, until: Instant::now() + wait })
     }
     pub(crate) fn control(&mut self, id: &str, subtype: &str, refused: &str) -> Result<Value> {
@@ -352,10 +380,26 @@ impl Talk {
         let mut text = String::new();
         loop {
             match self.from.recv_timeout(self.until.saturating_duration_since(Instant::now())) {
-                Ok(l) => { text.push_str(&l); text.push('\n'); } Err(mpsc::RecvTimeoutError::Timeout) => bail!("it did not answer in time"), Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(l) => {
+                    if text.len().saturating_add(l.len() + 1) <= TALK_MAX_BYTES {
+                        text.push_str(&l);
+                        text.push('\n');
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => bail!("it did not answer in time"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        let status = self.child.wait()?;
+        let status = loop {
+            match self.child.try_wait()? {
+                Some(s) => break s,
+                None if Instant::now() >= self.until => {
+                    program::end_tree(&mut self.child, true);
+                    bail!("it did not finish in time");
+                }
+                None => thread::sleep(Duration::from_millis(10)),
+            }
+        };
         ensure!(status.success() || !text.trim().is_empty(), "it ended with {status}");
         Ok(text)
     }
@@ -366,8 +410,9 @@ impl Drop for Talk {
         self.to = None;
         let deadline = Instant::now() + Duration::from_millis(60);
         while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline { thread::sleep(Duration::from_millis(5)); }
-        if matches!(self.child.try_wait(), Ok(None)) { program::end_tree(&mut self.child, false); }
-        let _ = self.child.wait();
+        if matches!(self.child.try_wait(), Ok(None)) { program::end_tree(&mut self.child, true); }
+        let wait_until = Instant::now() + Duration::from_millis(200);
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < wait_until { thread::sleep(Duration::from_millis(10)); }
     }
 }
 
@@ -388,7 +433,9 @@ pub fn sync(providers: &[&str], account: &str, now: i64) -> Result<Vec<(String, 
         let handles: Vec<_> = providers.iter().map(|&p| (p, scope.spawn(move || ask(p, account).map_err(|e| format!("{e:#}"))))).collect();
         handles.into_iter().map(|(p, h)| (p.to_owned(), h.join().unwrap_or_else(|_| Err("sync worker panicked".into())))).collect()
     });
-    let mut all = if results.iter().any(|(_, r)| r.is_ok()) { Some(kept()?) } else { None };
+    let has_ok = results.iter().any(|(_, r)| r.is_ok());
+    let _guard = if has_ok { Some(models_lock()?) } else { None };
+    let mut all = if has_ok { Some(kept()?) } else { None };
     let mut went = Vec::with_capacity(results.len());
     for (p, res) in results {
         match res {
@@ -741,5 +788,36 @@ mod tests {
             Some(&listed),
         ).unwrap_err().to_string();
         assert!(err.contains("Unknown planner effort xhigh"), "{err}");
+    }
+
+    #[test]
+    fn strict_models_refuses_unlisted_versioned_codex_grok_and_antigravity_models() {
+        let mut env = TestBoard::new();
+        write_models(env.home(), json!({
+            "codex": { "at": 1, "account": "", "models": [{ "id": "gpt-6.2-sol" }] },
+            "grok": { "at": 1, "account": "", "models": [{ "id": "grok-4" }] },
+            "antigravity": { "at": 1, "account": "", "models": [{ "id": "gemini-4-neon-high" }] }
+        }));
+        env.db.set_pref(STRICT_MODELS_PREF, "1").unwrap();
+        for (provider, model) in [
+            ("codex", "gpt-99.9-sol"),
+            ("grok", "grok-3"),
+            ("antigravity", "gemini-2.0-pro"),
+            ("antigravity", "gemini-4-neon-low"),
+        ] {
+            let t = env.add_task(provider, model);
+            assert!(started_checked(&env.db, &t, false).is_err(), "{provider} {model} should be refused under strict_models");
+        }
+        // Unversioned family aliases and listed models still resolve cleanly.
+        for (provider, model, expected) in [
+            ("codex", "sol", "gpt-6.2-sol"),
+            ("codex", "gpt-6.2-sol", "gpt-6.2-sol"),
+            ("grok", "grok-4", "grok-4"),
+            ("antigravity", "neon", "gemini-4-neon"),
+            ("antigravity", "gemini-4-neon", "gemini-4-neon"),
+        ] {
+            let t = env.add_task(provider, model);
+            assert_eq!(started_checked(&env.db, &t, false).unwrap(), (expected.into(), None), "{provider} {model}");
+        }
     }
 }

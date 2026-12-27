@@ -340,6 +340,7 @@ function fakeBoard(root, options = {}) {
       case 'add': {
         const given = { title: [] };
         for (let i = 0; i < rest.length; i += 1) {
+          if (rest[i] === '--') { given.title.push(...rest.slice(i + 1)); break; }
           if (rest[i] === '--worktree') given.worktree = true;
           else if (rest[i].startsWith('--')) given[rest[i].slice(2)] = rest[++i];
           else given.title.push(rest[i]);
@@ -643,16 +644,19 @@ test('a task keeps its agent, where it opens and its prompt, and starts where it
   await add({ title: 'Plain kept', place: 'held' });
   await add({ title: 'Kept running', provider: 'codex', place: 'held', prompt: 'Fix the build' });
   await add({ title: 'Grok here', provider: 'grok', place: 'panel' });
+  // On a pre-0.15.0 command (`test`), Grok panel is refused (VH-32) instead of silently downgrading.
+  assert.equal(s.shown.info.length, 1);
+  assert.match(s.shown.info.pop(), /Grok\u2019s panel needs the entomatica command/);
+  await add({ title: 'Grok here', provider: 'grok', place: 'terminal' });
   const long = 'Read the plan.\nThen do the first step.';
   await add({ title: 'Panel', worktree: true, provider: 'claude', place: 'panel', prompt: long });
   const added = s.fake.sent('add');
-  assert.deepEqual(added[0], ['add', 'Plain']);
-  assert.deepEqual(added[1], ['add', '--place', 'held', 'Plain kept']);
-  assert.deepEqual(added[2], ['add', '--provider', 'codex', '--place', 'held', '--prompt', 'Fix the build', 'Kept running']);
-  assert.deepEqual(added[3], ['add', '--provider', 'grok', 'Grok here'], 'only Claude opens in a panel');
-  // A prompt on several lines goes in a file under the extension's storage, gone once it is read.
+  assert.deepEqual(added[0], ['add', '--', 'Plain']);
+  assert.deepEqual(added[1], ['add', '--place', 'held', '--', 'Plain kept']);
+  assert.deepEqual(added[2], ['add', '--provider', 'codex', '--place', 'held', '--prompt', 'Fix the build', '--', 'Kept running']);
+  assert.deepEqual(added[3], ['add', '--provider', 'grok', '--', 'Grok here']);
   const promptFile = added[4][added[4].indexOf('--prompt-file') + 1];
-  assert.deepEqual(added[4], ['add', '--worktree', '--provider', 'claude', '--place', 'panel', '--prompt-file', promptFile, 'Panel']);
+  assert.deepEqual(added[4], ['add', '--worktree', '--provider', 'claude', '--place', 'panel', '--prompt-file', promptFile, '--', 'Panel']);
   assert.equal(path.dirname(promptFile), s.context.globalStorageUri.fsPath);
   assert.equal(s.fake.board.tasks[4].prompt, long);
   assert.equal(fs.existsSync(promptFile), false);
@@ -750,13 +754,14 @@ test('a task set to Bypass permissions never opens in Claude\u2019s panel with l
   await s.say({ type: 'start', id: 2 });
   assert.deepEqual([opened(), wrote()], [2, [allowed]]);
 
-  // Never set: turned on without a question, and said. Once it is on, nothing more is.
+  // Never set: now requires modal confirmation before flipping global Bypass (VH-04).
   s.config.claudeCode.allowDangerouslySkipPermissions = undefined;
-  assert.equal(s.client.startBlocked(s.client.task(3)), '');
+  assert.match(s.client.startBlocked(s.client.task(3)), /Bypass permissions, which your settings turn off/);
   const asked = s.shown.asked.filter(({ modal }) => modal).length;
+  s.answers.push('Allow and open');
   await s.say({ type: 'start', id: 3 });
   assert.deepEqual([opened(), wrote()], [3, [allowed, allowed]]);
-  assert.equal(s.shown.asked.filter(({ modal }) => modal).length, asked);
+  assert.equal(s.shown.asked.filter(({ modal }) => modal).length, asked + 1);
   const said = () => s.shown.asked.concat(s.shown.info).filter((m) => /now allows Bypass permissions/.test(m.text || m)).length;
   const before = said();
   await s.client.showInClaude({ ...s.client.task(3), session: 'session-3' });
@@ -872,7 +877,7 @@ test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its con
   };
 
   await s.say({ type: 'add', title: 'Panel', provider: 'antigravity', place: 'panel', prompt: 'Look around', model: 'neon', effort: 'high' });
-  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'antigravity', '--model', 'neon', '--effort', 'high', '--place', 'panel', '--prompt', 'Look around', 'Panel']]);
+  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'antigravity', '--model', 'neon', '--effort', 'high', '--place', 'panel', '--prompt', 'Look around', '--', 'Panel']]);
 
   // Without the Antigravity extension the person is told, and offered another place.
   await s.say({ type: 'start', id: 1 });
@@ -912,7 +917,8 @@ test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its con
   assert.equal(tabs[0].viewType, 'entomatica.antigravityTab');
   assert.equal(tabs[0].title, 'Antigravity', 'the board puts no title of its own on it');
   const url = agyModule.tabUrl(4100, 'conv-1', { bootstrapToken: 'boot', workspaceUri: hub.fileUri(s.root), theme: 'dark', platform: 'electron' });
-  assert.equal(tabs[0].webview.html, agyModule.tabHtml(url, 'http://127.0.0.1:4100', { conversation: 'conv-1', folder: s.root }));
+  const stripNonce = (h) => h.replace(/nonce[-=]["']?[A-Za-z0-9+/=]+/g, 'nonce-X');
+  assert.equal(stripNonce(tabs[0].webview.html), stripNonce(agyModule.tabHtml(url, 'http://127.0.0.1:4100', { conversation: 'conv-1', folder: s.root })));
 
   // A change in the hub's list reaches the owner, once.
   hub.summaries['conv-1'].waitingSteps = [{ step: 1 }];
@@ -1012,7 +1018,7 @@ test('with 0.15.0 a Codex task opens in Codex\u2019s panel: Connect writes nothi
   };
 
   await s.say({ type: 'add', title: 'Panel', provider: 'codex', place: 'panel', prompt: 'Look around', permission: 'edits' });
-  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'codex', '--permission', 'edits', '--place', 'panel', '--prompt', 'Look around', 'Panel']]);
+  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'codex', '--permission', 'edits', '--place', 'panel', '--prompt', 'Look around', '--', 'Panel']]);
 
   // Without the Codex extension the person is told, and offered another place.
   await s.say({ type: 'start', id: 1 });
@@ -1137,6 +1143,8 @@ test('with 0.28.1 a window with a board connects Codex\u2019s panel by itself, o
     s.installed.add('openai.chatgpt');
     s.extensionPaths['openai.chatgpt'] = folder;
     s.settle = async () => {
+      s.client.trusted = true;
+      s.client.codexAttemptedAt = 0;
       s.client.tick();
       await new Promise((done) => setTimeout(done, 50));
       return s.updates.map((u) => [u.section + '.' + u.key, u.value]);
@@ -1293,8 +1301,10 @@ test('a connected Claude\u2019s panel runs the board\u2019s own command after an
     s.config.claudeCode = { claudeProcessWrapper: named };
     if (remote) s.vscode.env.remoteName = remote;
     s.follow = async (command) => {
+      s.client.trusted = true;
       s.client.line(s.client.feed, { type: 'hello', protocol: 1, command });
       await s.settle();
+      await new Promise((done) => setTimeout(done, 50));
       return s.updates.map((u) => [u.section + '.' + u.key, u.value]);
     };
     s.wrote = await s.follow(version);
@@ -1496,7 +1506,7 @@ test('the board is pushed to the page, and the look and the pins go back through
 
   // Start it now: the command only queues it, and it starts in a terminal the person can see.
   await page.tell({ type: 'add', title: 'Now', provider: 'codex', model: 'gpt', effort: 'high', permission: 'plan', account: 'work', place: 'terminal', prompt: 'Go', parent: 0, start: true });
-  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'codex', '--model', 'gpt', '--effort', 'high', '--account', 'work', '--permission', 'plan', '--prompt', 'Go', 'Now']]);
+  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'codex', '--model', 'gpt', '--effort', 'high', '--account', 'work', '--permission', 'plan', '--prompt', 'Go', '--', 'Now']]);
   assert.deepEqual(s.terminals[0].options.shellArgs, ['--project', s.root, 'start', '1']);
   assert.deepEqual(page.last('state').state.here, [1]);
   assert.equal(page.last('board').board.tasks[0].title, 'Now');
@@ -1507,8 +1517,8 @@ test('the board is pushed to the page, and the look and the pins go back through
 
   // Ultracode goes to the command as it was set, on or off, and only for an agent.
   for (const [ultracode, provider] of [['on', 'claude'], ['off', 'claude'], ['', 'claude'], ['max', 'claude'], ['on', '']]) await page.tell({ type: 'add', title: 'Ultra', provider, ultracode, place: 'terminal' });
-  assert.deepEqual(s.fake.sent('add').slice(1), [['add', '--provider', 'claude', '--ultracode', 'on', 'Ultra'], ['add', '--provider', 'claude', '--ultracode', 'off', 'Ultra'],
-    ['add', '--provider', 'claude', 'Ultra'], ['add', '--provider', 'claude', 'Ultra'], ['add', 'Ultra']]);
+  assert.deepEqual(s.fake.sent('add').slice(1), [['add', '--provider', 'claude', '--ultracode', 'on', '--', 'Ultra'], ['add', '--provider', 'claude', '--ultracode', 'off', '--', 'Ultra'],
+    ['add', '--provider', 'claude', '--', 'Ultra'], ['add', '--provider', 'claude', '--', 'Ultra'], ['add', '--', 'Ultra']]);
   await page.tell({ type: 'edit', id: 1, changes: { ultracode: 'on' } });
   await page.tell({ type: 'edit', id: 1, changes: { ultracode: '' } });
   assert.deepEqual(s.fake.sent('edit').slice(1), [['edit', '1', '--ultracode', 'on'], ['edit', '1', '--ultracode', '']]);
@@ -1611,7 +1621,7 @@ test('with 0.4.0 a task can wait for others and carry checks, and Finish runs in
   await page.tell({ type: 'add', title: 'First', worktree: true });
   // It waits for #1, so starting it at once leaves it queued.
   await page.tell({ type: 'add', title: 'Second', after: '#1', checks: 'cargo test\n  npm test \n', start: true });
-  assert.deepEqual(s.fake.sent('add')[1], ['add', '--after', '1', '--check', 'cargo test', '--check', 'npm test', 'Second']);
+  assert.deepEqual(s.fake.sent('add')[1], ['add', '--after', '1', '--check', 'cargo test', '--check', 'npm test', '--', 'Second']);
   assert.equal(s.terminals.length, 0);
   await page.tell({ type: 'start', id: 2 });
   assert.match(s.shown.info.join('\n'), /task #2 waits for #1/);
@@ -2363,9 +2373,9 @@ test('with 0.7.0 a task added with an empty title box is sent as untitled, and a
   await page.tell({ type: 'add', title: 'Older', untitled: true, provider: 'claude', prompt: 'Older' });
   const added = s.fake.sent('add');
   // A prompt on two lines goes in a file; the title is the one the page made from its first line.
-  assert.deepEqual([...added[0].slice(0, 5), ...added[0].slice(6)], ['add', '--provider', 'claude', '--untitled', '--prompt-file', 'Fix the build']);
-  assert.deepEqual(added[1], ['add', '--provider', 'claude', '--prompt', 'Something small', 'Typed title']);
-  assert.deepEqual(added[2], ['add', '--provider', 'claude', '--prompt', 'Older', 'Older']);
+  assert.deepEqual([...added[0].slice(0, 5), ...added[0].slice(6)], ['add', '--provider', 'claude', '--untitled', '--prompt-file', '--', 'Fix the build']);
+  assert.deepEqual(added[1], ['add', '--provider', 'claude', '--prompt', 'Something small', '--', 'Typed title']);
+  assert.deepEqual(added[2], ['add', '--provider', 'claude', '--prompt', 'Older', '--', 'Older']);
 });
 
 test('a file the command listed for a task opens in a diff, as it was at its base beside its folder, and a path it did not list opens nothing', async (t) => {
@@ -2520,6 +2530,7 @@ test('a newer sidebar installed beside this one reaches every page and Restart a
   };
   const page = s.page();
   await page.tell({ type: 'ready' });
+  await new Promise((done) => setTimeout(done, 40));
   assert.equal(page.last('state').state.sidebar, '0.6.3');
   assert.equal(page.last('state').state.newer, '0.6.4');
 

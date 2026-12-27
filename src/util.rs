@@ -158,12 +158,33 @@ pub mod text {
         String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
     }
 
+    /// Display-only quoting of an argument string (not for shell execution).
     pub fn quote_arg(s: &str) -> String {
-        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"@%+=:,./\\-_".contains(&b)) {
-            s.to_owned()
-        } else {
-            format!("\"{}\"", s.replace('"', "\\\""))
+        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"@+=:,./\\-_".contains(&b)) {
+            return s.to_owned();
         }
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        let mut backslashes = 0usize;
+        for ch in s.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    for _ in 0..backslashes * 2 + 1 { out.push('\\'); }
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    for _ in 0..backslashes { out.push('\\'); }
+                    backslashes = 0;
+                    if matches!(ch, '$' | '`') { out.push('\\'); }
+                    out.push(ch);
+                }
+            }
+        }
+        for _ in 0..backslashes * 2 { out.push('\\'); }
+        out.push('"');
+        out
     }
 
     pub fn posix_single_quote(s: &str) -> String {
@@ -237,11 +258,25 @@ pub mod path {
         out
     }
 
+    /// Returns `true` if `p` is a UNC/remote network path (`\\server\...`, `//server/...`,
+    /// `\\?\UNC\...`, or non-drive verbatim device path). Allows verbatim local drive paths (`\\?\C:\...`).
+    pub fn is_unc_path(p: &Path) -> bool {
+        let raw = p.to_string_lossy();
+        if raw.get(..8).is_some_and(|s| s.eq_ignore_ascii_case(r"\\?\unc\") || s.eq_ignore_ascii_case("//?/unc/")) {
+            return true;
+        }
+        if raw.starts_with(r"\\?\") || raw.starts_with("//?/") {
+            let b = raw[4..].as_bytes();
+            return !(b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+        }
+        raw.starts_with(r"\\") || raw.starts_with("//")
+    }
+
     pub fn norm_key(p: &Path) -> String {
         let resolved = fs::canonicalize(p).unwrap_or_else(|_| normalize_lexical(p));
         let fwd = forward(&strip_verbatim(&resolved));
         let trimmed = if fwd.len() > 1 { fwd.trim_end_matches('/') } else { fwd.as_str() };
-        if cfg!(windows) { trimmed.to_ascii_lowercase() } else { trimmed.to_owned() }
+        if cfg!(any(windows, target_os = "macos")) { trimmed.to_ascii_lowercase() } else { trimmed.to_owned() }
     }
 
     pub fn path_inside(child: &Path, parent: &Path) -> bool {
@@ -273,7 +308,19 @@ pub mod path {
     }
 
     pub fn ensure_private_dir(dir: &Path) -> Result<()> {
-        if dir.is_dir() { return Ok(()); }
+        anyhow::ensure!(!is_symlink_or_reparse(dir), "Refusing to use symlinked private directory {}", dir.display());
+        if dir.is_dir() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let meta = fs::symlink_metadata(dir).with_context(|| format!("inspecting {}", dir.display()))?;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                        .with_context(|| format!("restricting permissions on {}", dir.display()))?;
+                }
+            }
+            return Ok(());
+        }
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -281,7 +328,13 @@ pub mod path {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder.create(dir).with_context(|| format!("creating {}", dir.display()))
+        builder.create(dir).with_context(|| format!("creating {}", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
     }
 }
 
@@ -297,16 +350,27 @@ pub mod fsx {
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    fn atomic_write_impl(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
         let parent = path.parent().context("atomic_write path has no parent directory")?;
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            if private {
+                super::path::ensure_private_dir(parent)?;
+            } else {
+                fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            }
         }
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
         let write_res = (|| -> Result<()> {
-            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            if private {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
             f.write_all(bytes)?;
             f.sync_all()?;
             Ok(())
@@ -315,17 +379,38 @@ pub mod fsx {
             let _ = fs::remove_file(&tmp);
             return Err(err).with_context(|| format!("writing temp file {}", tmp.display()));
         }
-        if let Err(err) = fs::rename(&tmp, path) {
+        let mut last_err = None;
+        for attempt in 0..5u32 {
+            match fs::rename(&tmp, path) {
+                Ok(()) => { last_err = None; break; }
+                Err(err) if cfg!(windows) && attempt < 4 && (err.kind() == ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32))) => {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(20 * u64::from(attempt + 1)));
+                }
+                Err(err) => { last_err = Some(err); break; }
+            }
+        }
+        if let Some(err) = last_err {
             let _ = fs::remove_file(&tmp);
             return Err(err).with_context(|| format!("replacing {}", path.display()));
         }
         Ok(())
     }
 
+    pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> { atomic_write_impl(path, bytes, false) }
+
+    pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> { atomic_write_impl(path, bytes, true) }
+
     pub fn write_json_atomic<T: Serialize>(path: &Path, val: &T, pretty: bool) -> Result<()> {
         let mut bytes = if pretty { serde_json::to_vec_pretty(val)? } else { serde_json::to_vec(val)? };
         bytes.push(b'\n');
         atomic_write(path, &bytes)
+    }
+
+    pub fn write_json_atomic_private<T: Serialize>(path: &Path, val: &T, pretty: bool) -> Result<()> {
+        let mut bytes = if pretty { serde_json::to_vec_pretty(val)? } else { serde_json::to_vec(val)? };
+        bytes.push(b'\n');
+        atomic_write_private(path, &bytes)
     }
 
     pub fn read_text_bom(path: &Path) -> Result<String> {
@@ -465,6 +550,24 @@ pub mod hash {
 /// Unified credential and secret redaction for free-form text and argv slices.
 pub mod redact {
     const MASK: &[u8] = b"[redacted]";
+
+    /// Best-effort volatile zeroization of a sensitive byte slice without external crates.
+    pub fn zeroize_bytes(buf: &mut [u8]) {
+        for b in buf.iter_mut() {
+            // SAFETY: `b` is a valid, aligned, mutable pointer to a `u8` inside `buf`.
+            unsafe { std::ptr::write_volatile(b, 0); }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Best-effort volatile zeroization of a sensitive `String` buffer.
+    pub fn zeroize_string(s: &mut String) {
+        // SAFETY: writing all-zero bytes to a `String`'s buffer produces valid UTF-8,
+        // and we immediately clear the string afterwards.
+        unsafe { zeroize_bytes(s.as_bytes_mut()); }
+        s.clear();
+    }
+
     fn run(s: &[u8], pred: impl Fn(u8) -> bool) -> usize { s.iter().take_while(|&&b| pred(b)).count() }
     fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> { hay.windows(needle.len()).position(|w| w == needle) }
 
@@ -575,23 +678,48 @@ pub mod redact {
                     at += te;
                     continue;
                 }
-                let nl = run(&s[at..], |b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
-                if nl > 0 && s[at].is_ascii_uppercase()
-                    && ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|suf| s[at..at + nl].ends_with(suf.as_bytes()))
-                {
-                    let mut next = at + nl + run(&s[at + nl..], |b| b == b' ' || b == b'\t');
-                    if s.get(next) == Some(&b'=') {
-                        next += 1 + run(&s[next + 1..], |b| b == b' ' || b == b'\t');
+                let nl = run(&s[at..], |b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                let is_upper_secret = nl > 0 && s[at].is_ascii_uppercase()
+                    && s[at..at + nl].iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    && ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|suf| s[at..at + nl].ends_with(suf.as_bytes()));
+                let is_lower_secret = !is_upper_secret && nl >= 3 && s[at].is_ascii_alphabetic() && {
+                    let low: Vec<u8> = s[at..at + nl].iter().map(u8::to_ascii_lowercase).collect();
+                    matches!(
+                        low.as_slice(),
+                        b"token" | b"secret" | b"password" | b"passwd" | b"pwd" | b"apikey" | b"api_key"
+                            | b"api-key" | b"access_key" | b"access_token" | b"auth_token" | b"refresh_token"
+                            | b"client_secret" | b"private_key"
+                    ) || ["_key", "_token", "_secret", "_password", "-key", "-token", "-secret", "-password"]
+                        .iter()
+                        .any(|suf| low.ends_with(suf.as_bytes()))
+                };
+                if is_upper_secret || is_lower_secret {
+                    let after_name = at + nl;
+                    // Support optional closing quote for JSON keys like `"password": "val"`.
+                    let (quoted_json, sep_start) = if at > 0 && s[at - 1] == b'"' && s.get(after_name) == Some(&b'"') {
+                        (true, after_name + 1 + run(&s[after_name + 1..], |b| b == b' ' || b == b'\t'))
+                    } else {
+                        (false, after_name + run(&s[after_name..], |b| b == b' ' || b == b'\t'))
+                    };
+                    let sep = s.get(sep_start).copied();
+                    if sep == Some(b'=') || (quoted_json && sep == Some(b':')) {
+                        let next = sep_start + 1 + run(&s[sep_start + 1..], |b| b == b' ' || b == b'\t');
                         if !s[next..].starts_with(MASK) {
                             let vl = match s.get(next) {
                                 Some(q @ (b'"' | b'\'')) => s[next + 1..].iter()
                                     .position(|b| b == q || *b == b'\n' || *b == b'\r')
                                     .filter(|&e| s[next + 1 + e] == *q).map(|e| e + 2),
-                                _ => Some(run(&s[next..], |b| !b.is_ascii_whitespace() && b != b'"' && b != b'\'')),
+                                _ => Some(run(&s[next..], |b| !b.is_ascii_whitespace() && !b"\"'&;#,)".contains(&b))),
                             };
                             if let Some(len) = vl.filter(|&n| n > 0) {
                                 out.extend_from_slice(&s[at..next]);
-                                out.extend_from_slice(MASK);
+                                if quoted_json && matches!(s.get(next), Some(b'"')) {
+                                    out.push(b'"');
+                                    out.extend_from_slice(MASK);
+                                    out.push(b'"');
+                                } else {
+                                    out.extend_from_slice(MASK);
+                                }
                                 at = next + len;
                                 continue;
                             }
@@ -609,6 +737,11 @@ pub mod redact {
                         at += 3 + u + p;
                         continue;
                     }
+                } else if u > 0 && at > 0 && s[at - 1] == b':' && s.get(at + 2 + u) == Some(&b'@') {
+                    out.extend_from_slice(b"//");
+                    out.extend_from_slice(MASK);
+                    at += 2 + u;
+                    continue;
                 }
             }
             out.push(s[at]);
@@ -677,10 +810,29 @@ pub mod proc {
         cmd
     }
 
+    fn resolved_git() -> std::path::PathBuf {
+        #[cfg(not(test))]
+        {
+            static GIT_BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+            GIT_BIN
+                .get_or_init(|| crate::program::find(std::ffi::OsStr::new("git")).unwrap_or_else(|_| std::path::PathBuf::from("git")))
+                .clone()
+        }
+        #[cfg(test)]
+        {
+            crate::program::find(std::ffi::OsStr::new("git")).unwrap_or_else(|_| std::path::PathBuf::from("git"))
+        }
+    }
+
     pub fn git_cmd(cwd: &Path) -> Command {
-        let mut cmd = Command::new("git");
+        let mut cmd = Command::new(resolved_git());
         windowless(&mut cmd).current_dir(plain_path(cwd));
-        for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"] {
+        for k in [
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_EXEC_PATH",
+            "GIT_TEMPLATE_DIR", "GIT_EXTERNAL_DIFF", "GIT_SSH_COMMAND",
+        ] {
             cmd.env_remove(k);
         }
         cmd
@@ -713,42 +865,76 @@ pub mod proc {
     }
 
     /// Runs `cmd` windowless with optional `stdin`, bounded stdout/stderr, and a hard `timeout`.
-    /// Always kills on timeout/error and joins every I/O thread so no orphan threads leak.
+    /// Places Unix children in their own process group so timeouts kill grandchildren, zeroizes
+    /// the stdin copy on drop, and bounds pipe-drain wait so inherited grandchild pipes never hang.
     pub fn run_with_timeout(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration, max_out: usize) -> Result<RunResult> {
         windowless(cmd)
             .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: setpgid(0, 0) is async-signal-safe and places the child in its own process group.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setpgid(0, 0);
+                    Ok(())
+                });
+            }
+        }
         let mut child = cmd.spawn().context("spawning child process")?;
-        let writer = match (child.stdin.take(), stdin) {
+        let writer_rx = match (child.stdin.take(), stdin) {
             (Some(mut pipe), Some(data)) => {
-                let owned = data.to_vec();
-                Some(thread::spawn(move || { let _ = pipe.write_all(&owned); let _ = pipe.flush(); }))
+                let mut owned = data.to_vec();
+                let (tx, rx) = std::sync::mpsc::channel::<()>();
+                thread::spawn(move || {
+                    let _ = pipe.write_all(&owned);
+                    let _ = pipe.flush();
+                    super::redact::zeroize_bytes(&mut owned);
+                    drop(pipe);
+                    let _ = tx.send(());
+                });
+                Some(rx)
             }
             _ => None,
         };
-        let out_t = child.stdout.take().map(|r| thread::spawn(move || drain_capped(r, max_out)));
-        let err_t = child.stderr.take().map(|r| thread::spawn(move || drain_capped(r, max_out)));
+        let out_rx = child.stdout.take().map(|r| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::spawn(move || { let _ = tx.send(drain_capped(r, max_out)); });
+            rx
+        });
+        let err_rx = child.stderr.take().map(|r| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::spawn(move || { let _ = tx.send(drain_capped(r, max_out)); });
+            rx
+        });
         let deadline = Instant::now() + timeout;
         let wait_res: Result<(Option<i32>, bool)> = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break Ok((st.code(), false)),
                 Ok(None) if Instant::now() >= deadline => {
-                    crate::program::end_tree(&mut child, false);
+                    crate::program::end_tree(&mut child, true);
                     let _ = child.wait();
                     break Ok((None, true));
                 }
                 Ok(None) => thread::sleep(Duration::from_millis(15)),
                 Err(err) => {
-                    crate::program::end_tree(&mut child, false);
+                    crate::program::end_tree(&mut child, true);
                     let _ = child.wait();
                     break Err(err.into());
                 }
             }
         };
-        if let Some(h) = writer { let _ = h.join(); }
-        let (stdout, stdout_truncated) = out_t.and_then(|h| h.join().ok()).unwrap_or_default();
-        let (stderr, stderr_truncated) = err_t.and_then(|h| h.join().ok()).unwrap_or_default();
+        let timed_out_now = matches!(&wait_res, Ok((_, true)) | Err(_));
+        let drain_grace = if timed_out_now { Duration::from_millis(250) } else { Duration::from_secs(2) };
+        if let Some(rx) = writer_rx { let _ = rx.recv_timeout(drain_grace); }
+        let (stdout, stdout_truncated) = out_rx
+            .and_then(|rx| rx.recv_timeout(drain_grace).ok())
+            .unwrap_or_else(|| (Vec::new(), timed_out_now));
+        let (stderr, stderr_truncated) = err_rx
+            .and_then(|rx| rx.recv_timeout(drain_grace).ok())
+            .unwrap_or_else(|| (Vec::new(), timed_out_now));
         let (exit_code, timed_out) = wait_res?;
         Ok(RunResult { exit_code, stdout, stderr, stdout_truncated, stderr_truncated, timed_out })
     }
@@ -762,10 +948,15 @@ pub mod sql {
     use std::time::Duration;
 
     pub fn open_wal_db(path: &Path, busy_ms: u64) -> Result<Connection> {
-        let conn = Connection::open(path).with_context(|| format!("opening SQLite database {}", path.display()))?;
+        anyhow::ensure!(!super::path::is_symlink_or_reparse(path), "Refusing to open symlinked SQLite database {}", path.display());
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let conn = Connection::open_with_flags(path, flags)
+            .with_context(|| format!("opening SQLite database {}", path.display()))?;
         conn.busy_timeout(Duration::from_millis(busy_ms))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;",
+            "PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;",
         )?;
         Ok(conn)
     }

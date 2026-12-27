@@ -1,17 +1,46 @@
 //! Failure log beside the board (`errors.jsonl`) with secret redaction and atomic compaction.
 //! Adapted from `src/error-log.ts` (r-spring/entomatical `development/entomatica` @ 1a7e7f0,
 //! GNU GPL version 3).
-use crate::{board::Board, util::{fsx, redact, text, time}};
-use anyhow::Result;
+use crate::{board::Board, util::{fsx, path as upath, redact, text, time}};
+use anyhow::{ensure, Result};
 use serde_json::{json, Value};
-use std::{fs::{self, OpenOptions}, io::{ErrorKind, Write}, path::PathBuf};
+use std::{fs::{self, File, OpenOptions}, io::{ErrorKind, Write}, path::{Path, PathBuf}};
 
 const LARGEST: u64 = 1 << 20;
 const LONGEST: usize = 2000;
 
 fn file(db: &Board) -> PathBuf { db.state_dir().join("errors.jsonl") }
 
+fn acquire_lock(state_dir: &Path) -> Result<File> {
+    let lock = state_dir.join("errors.lock");
+    ensure!(!upath::is_symlink_or_reparse(&lock), "Refusing to use symlinked errors.lock");
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.custom_flags(libc::O_NOFOLLOW); }
+    let f = opts.open(&lock)?;
+    f.lock()?;
+    Ok(f)
+}
+
+fn open_append_nofollow(path: &Path) -> Result<File> {
+    ensure!(!upath::is_symlink_or_reparse(path), "Refusing to write symlinked errors.jsonl");
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.custom_flags(libc::O_NOFOLLOW); }
+    #[cfg(windows)] { use std::os::windows::fs::OpenOptionsExt; opts.custom_flags(0x0020_0000); }
+    let f = opts.open(path)?;
+    let meta = f.metadata()?;
+    ensure!(meta.is_file(), "errors.jsonl is not a regular file");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(meta.file_attributes() & 0x0400 == 0, "Refusing to write reparse point errors.jsonl");
+    }
+    Ok(f)
+}
+
 fn write(db: &mut Board, action: &str, task: Option<u32>, stage: &str, message: &str) -> Result<()> {
+    crate::board::local_dir(db.state_dir())?;
     let mut line = json!({ "at": time::now_u64(), "action": action, "message": text::clip_chars(&redact::redact_text(message), LONGEST) });
     if !stage.is_empty() { line["stage"] = json!(stage); }
     if let Some(id) = task {
@@ -22,14 +51,16 @@ fn write(db: &mut Board, action: &str, task: Option<u32>, stage: &str, message: 
             }
         }
     }
+    let _lock = acquire_lock(db.state_dir())?;
     let path = file(db);
-    if fs::metadata(&path).is_ok_and(|m| m.len() > LARGEST) {
+    ensure!(!upath::is_symlink_or_reparse(&path), "Refusing to write symlinked errors.jsonl");
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() > LARGEST) {
         let all = fs::read(&path)?;
         let from = all.len() / 2;
         let start = all[from..].iter().position(|&b| b == b'\n').map_or(all.len(), |i| from + i + 1);
         fsx::atomic_write(&path, &all[start..])?;
     }
-    writeln!(OpenOptions::new().create(true).append(true).open(&path)?, "{line}")?;
+    writeln!(open_append_nofollow(&path)?, "{line}")?;
     Ok(())
 }
 
@@ -41,8 +72,10 @@ pub fn note(db: &mut Board, action: &str, task: Option<u32>, stage: &str, messag
 pub fn read(db: &Board, most: usize) -> Result<Vec<Value>> {
     if most == 0 { return Ok(Vec::new()); }
     let path = file(db);
-    let len = match fs::metadata(&path) {
-        Ok(m) => m.len(),
+    if upath::is_symlink_or_reparse(&path) { return Ok(Vec::new()); }
+    let len = match fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() => m.len(),
+        Ok(_) => return Ok(Vec::new()),
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
@@ -62,5 +95,7 @@ pub fn read(db: &Board, most: usize) -> Result<Vec<Value>> {
 }
 
 pub fn clear(db: &Board) -> Result<bool> {
-    match fs::remove_file(file(db)) { Ok(()) => Ok(true), Err(e) if e.kind() == ErrorKind::NotFound => Ok(false), Err(e) => Err(e.into()) }
+    let path = file(db);
+    ensure!(!upath::is_symlink_or_reparse(&path), "Refusing to remove symlinked errors.jsonl");
+    match fs::remove_file(path) { Ok(()) => Ok(true), Err(e) if e.kind() == ErrorKind::NotFound => Ok(false), Err(e) => Err(e.into()) }
 }

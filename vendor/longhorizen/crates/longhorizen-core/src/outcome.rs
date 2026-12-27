@@ -275,7 +275,8 @@ fn validate_human_review(hr: &RawHumanReview, card_id: &str) -> Result<Validated
     Ok(ValidatedReview { verdict: hr.verdict.clone(), reviewer: reviewer.to_owned(), evidence: evidence.to_owned() })
 }
 
-fn normalize_profile(profile: &str) -> Result<String, CoreError> {
+/// Validates and anonymizes an execution profile (`"provider-defaults"` or `"strict:..."` hashed to `"strict-<hash>"`).
+pub fn normalize_profile(profile: &str) -> Result<String, CoreError> {
     if profile == "provider-defaults" {
         Ok(profile.to_owned())
     } else if let Some(rest) = profile.strip_prefix("strict:") {

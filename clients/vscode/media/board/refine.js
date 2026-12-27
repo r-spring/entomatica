@@ -60,16 +60,27 @@ refineProvider.addEventListener("change", () => {
   keepRefineWith();
 });
 for (const box of [refinePick, refineModel, refineEffort]) box.addEventListener("change", keepRefineWith);
-const openRefineWith = (open) => { refineWith.hidden = !open; setAttr(refineArrow, "aria-expanded", String(open)); refineMenu.sync(); };
-document.addEventListener("pointerdown", (e) => { if (!refineWith.hidden && !refineWith.contains(e.target) && !refineArrow.contains(e.target)) openRefineWith(false); }, true);
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !refineWith.hidden) { e.preventDefault(); e.stopPropagation(); openRefineWith(false); refineArrow.focus(); } }, true);
+const onRefinePointerDown = (e) => { if (!refineWith.hidden && !refineWith.contains(e.target) && !refineArrow.contains(e.target)) openRefineWith(false); };
+const onRefineKeyDown = (e) => { if (e.key === "Escape" && !refineWith.hidden) { e.preventDefault(); e.stopPropagation(); openRefineWith(false); refineArrow.focus(); } };
+const openRefineWith = (open) => {
+  refineWith.hidden = !open; setAttr(refineArrow, "aria-expanded", String(open));
+  if (open) { document.addEventListener("pointerdown", onRefinePointerDown, true); document.addEventListener("keydown", onRefineKeyDown, true); }
+  else { document.removeEventListener("pointerdown", onRefinePointerDown, true); document.removeEventListener("keydown", onRefineKeyDown, true); }
+  refineMenu.sync();
+};
 promptNote.closest(".cmp-box").after(refineBox);
 
 const saveRefinement = () => vscode.setState({ ...(vscode.getState?.() || {}), refine: refinement });
 const setRefinement = (next) => { refinement = next; saveRefinement(); paintRefine(); };
 const syncRefine = () => { const shown = commandAtLeast(REFINE_SINCE); if (refineBox.hidden === shown) refineBox.hidden = !shown; if (shown) paintRefineWith(); };
 const dropRefinement = () => { refineGate.reset(); if (refinement) setRefinement(null); };
-const refineBusy = () => { if (refineGate.busy && Date.now() - refineGate.action.at >= 10_000) refineGate.reset(); return !!refinement?.pending || refineGate.busy; };
+const refineBusy = () => {
+  if (refineGate.busy && Date.now() - refineGate.action.at >= 30_000) {
+    refineGate.reset();
+    if (!refinement?.pending) setRefinement({ id: "", note: "Timed out waiting for the refinement terminal. You can try again." });
+  }
+  return !!refinement?.pending || refineGate.busy;
+};
 
 function askRefine() {
   if (refineBusy()) return;

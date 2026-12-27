@@ -376,7 +376,8 @@
         "entomatica.path": {
           "type": "string",
           "default": "",
-          "scope": "machine-overridable",
+          "scope": "machine",
+          "restricted": true,
           "markdownDescription": "Where the `entomatica` command is. Leave empty to use the bundled command inside this extension, then your PATH and `~/.cargo/bin`."
         },
         "entomatica.programs": {
@@ -391,7 +392,8 @@
             "agy",
             "gemini"
           ],
-          "scope": "machine-overridable",
+          "scope": "machine",
+          "restricted": true,
           "markdownDescription": "Programs offered when you start a task that has no agent, each with any arguments, for example `claude --model opus`. Only those found on your PATH are listed. You always choose one yourself. Nothing is started from a task's title."
         },
         "entomatica.notifications": {
@@ -464,16 +466,22 @@
         "entomatica.limits.moveOn": {
           "type": "boolean",
           "default": false,
+          "scope": "machine",
+          "restricted": true,
           "markdownDescription": "When a task stops at a usage limit, end its session and carry it on with the next sign-in that has room, in a new conversation, and say so. Off: Entomatica asks you each time."
         },
         "entomatica.models.strict": {
           "type": "boolean",
           "default": false,
+          "scope": "machine",
+          "restricted": true,
           "description": "Refuse unlisted model names unless a task sets --allow-unlisted (syncs board pref ui.strict_models)."
         },
         "entomatica.delegation.autoOnSubcard": {
           "type": "boolean",
           "default": true,
+          "scope": "machine",
+          "restricted": true,
           "description": "Every task's session can open, start and stop subtasks of its own. Turn this off to keep that to yourself."
         },
         "entomatica.checks.timeoutSeconds": {
@@ -481,6 +489,8 @@
           "default": 0,
           "minimum": 0,
           "maximum": 86400,
+          "scope": "machine",
+          "restricted": true,
           "description": "Per-check timeout in seconds, or 0 for no timeout (syncs board pref ui.check_timeout_secs)."
         },
         "entomatica.terminal.location": {
@@ -522,6 +532,7 @@
           "type": "boolean",
           "default": true,
           "scope": "application",
+          "restricted": true,
           "markdownDescription": "Connect Codex's panel by itself in a window with a board (command 0.28.1 or later), so that Codex tasks can open in it: `#chatgpt.cliExecutable#` then names `entomatica-codex`, for every VS Code profile on this PC. A program of your own named there is left alone. Turn this off if you also use Codex in a remote (SSH, WSL or container) window, which reads the same setting and cannot run a program on this PC. The switch **Codex's panel** in the board's Settings puts the setting back and turns this off."
         },
         "entomatica.experimental.longHorizon": {
@@ -545,6 +556,7 @@
           ],
           "default": "off",
           "scope": "machine",
+          "restricted": true,
           "markdownDescription": "The speech program Dictate uses, on this computer. **Entomatica: Set Up Dictate** recommends one, downloads it when you say so, and remembers where the program and its model are."
         },
         "entomatica.speech.language": {
@@ -565,9 +577,9 @@
   },
   "scripts": {
     "vscode:prepublish": "node recorder/build.js",
-    "test": "node --test test/host.test.js test/bundled-cli.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/integrations.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/palette.test.js test/card-badges.test.js test/card-actions.test.js test/agents.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js test/usage-meters.test.js test/parts.test.js test/pr-live.test.js",
+    "test": "node --test test/host.test.js test/bundled-cli.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/integrations.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/palette.test.js test/card-badges.test.js test/card-actions.test.js test/agents.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js test/usage-meters.test.js test/parts.test.js test/pr-live.test.js test/notifications.test.js",
     "test:page": "node --test \"test/page/*.page.js\"",
-    "package": "npx --yes @vscode/vsce package --no-dependencies -o entomatica.vsix",
+    "package": "npx --yes @vscode/vsce@3.4.2 package --no-dependencies -o entomatica.vsix",
     "install-local": "npm run package && code --install-extension entomatica.vsix --force"
   }
 }

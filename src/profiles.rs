@@ -3,9 +3,10 @@
 //! Adapted from `src/profiles.ts`, `src/strict-attest.ts`, `src/strict-claude.ts`, and
 //! `src/profile-editor.ts` (r-spring/entomatical `development/entomatica` at 1a7e7f0, GNU GPL v3).
 use crate::util::cli::CliArgs;
-use crate::util::fsx::{read_text_bom, remove_if_exists, write_json_atomic};
+use crate::util::fsx::{read_capped, remove_if_exists};
 use crate::util::hash::sha256_hex;
-use crate::util::path::{ensure_private_dir, is_windows_reserved_name};
+use crate::util::path::{ensure_private_dir, is_symlink_or_reparse, is_windows_reserved_name};
+use crate::util::redact::redact_text;
 use crate::util::text::strip_bom;
 use crate::util::time::{format_utc_iso, now_i64};
 use anyhow::{bail, ensure, Context, Result};
@@ -13,9 +14,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const MAX_PROFILE_BYTES: usize = 1 << 20;
+static PROFILE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const PROVIDERS: &[&str] = &["claude", "codex", "grok", "antigravity"];
@@ -162,8 +167,11 @@ pub fn validate_provider(provider: &str) -> Result<()> {
 }
 
 fn looks_like_secret(text: &str) -> bool {
-    if text.contains("-----BEGIN ") { return true; }
-    const PREFIXES: &[&str] = &["sk-", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "AKIA", "AIza", "eyJ"];
+    if text.contains("-----BEGIN ") || redact_text(text) != text { return true; }
+    const PREFIXES: &[&str] = &[
+        "sk-", "xai-", "glpat-", "gsk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+        "github_pat_", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "AKIA", "AIza", "eyJ",
+    ];
     let bytes = text.as_bytes();
     PREFIXES.iter().any(|p| {
         let mut off = 0;
@@ -401,20 +409,69 @@ fn profile_json_path(dir: PathBuf, kind: &str, name: &str) -> Result<PathBuf> {
 fn personal_profile_path(home: &Path, name: &str) -> Result<PathBuf> { profile_json_path(personal_dir(home), "profile", name) }
 fn attestation_file_path(home: &Path, name: &str) -> Result<PathBuf> { profile_json_path(personal_dir(home).join(ATTESTATIONS_DIR), "attestation", name) }
 
+fn ensure_not_symlink(path: &Path) -> Result<()> {
+    ensure!(!is_symlink_or_reparse(path), "Refusing symlink or reparse point at {}.", path.display());
+    Ok(())
+}
+
+fn read_profile_text_capped(path: &Path) -> Result<String> {
+    let meta = fs::symlink_metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    ensure_not_symlink(path)?;
+    ensure!(meta.is_file(), "Expected a regular file at {}.", path.display());
+    ensure!(meta.len() <= MAX_PROFILE_BYTES as u64, "{} exceeds {} bytes.", path.display(), MAX_PROFILE_BYTES);
+    let bytes = read_capped(path, MAX_PROFILE_BYTES + 1)?;
+    ensure!(bytes.len() <= MAX_PROFILE_BYTES, "{} exceeds {} bytes.", path.display(), MAX_PROFILE_BYTES);
+    let text = String::from_utf8(bytes).with_context(|| format!("{} is not valid UTF-8", path.display()))?;
+    Ok(strip_bom(&text).to_owned())
+}
+
 fn write_json<T: Serialize>(path: &Path, value: &T, private: bool) -> Result<()> {
-    if private { if let Some(parent) = path.parent() { ensure_private_dir(parent)?; } }
-    write_json_atomic(path, value, true)?;
-    #[cfg(unix)]
-    if private { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600)); }
+    let parent = path.parent().context("profile path has no parent directory")?;
+    ensure_not_symlink(path)?;
+    if parent.exists() { ensure_not_symlink(parent)?; }
+    if private {
+        ensure_private_dir(parent)?;
+    } else if !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    ensure_not_symlink(parent)?;
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("profile");
+    let seq = PROFILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing temp file {}", tmp.display()));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("replacing {}", path.display()));
+    }
     Ok(())
 }
 
 fn read_opt_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
-    match fs::read_to_string(path) {
-        Ok(raw) => Ok(Some(serde_json::from_str(strip_bom(&raw)).with_context(|| format!("parsing {}", path.display()))?)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        Ok(_) => {}
     }
+    let raw = read_profile_text_capped(path)?;
+    Ok(Some(serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?))
 }
 
 fn load_board_profiles_inner(project: &Path, verify_tasks: bool) -> Result<BoardProfilesFile> {
@@ -487,11 +544,13 @@ pub fn delete_profile(home: &Path, project: Option<&Path>, scope: ProfileScope, 
     match scope {
         ProfileScope::Personal => {
             let path = personal_profile_path(home, name)?;
+            ensure_not_symlink(&path)?;
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == ErrorKind::NotFound => bail!("No personal capability profile named {name:?}."),
                 Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
             }
+            remove_if_exists(&attestation_file_path(home, name)?)?;
         }
         ProfileScope::Board => {
             let proj = project.context("Deleting a board override requires --project.")?;
@@ -501,19 +560,25 @@ pub fn delete_profile(home: &Path, project: Option<&Path>, scope: ProfileScope, 
         }
         ProfileScope::Template => unreachable!(),
     }
-    remove_if_exists(&attestation_file_path(home, name)?)?;
     Ok(())
 }
 
 pub fn list_profiles(home: &Path, project: Option<&Path>, hash_fn: fn(&[u8]) -> String) -> Result<Vec<ProfileSummary>> {
     let (mut personal, dir) = (BTreeMap::<String, CapabilityProfile>::new(), personal_dir(home));
-    if dir.is_dir() {
+    if dir.is_dir() && !is_symlink_or_reparse(&dir) {
         for entry in fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
             let path = entry?.path();
-            if !path.is_file() { continue; }
+            if is_symlink_or_reparse(&path) || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) { continue; }
             let Some(stem) = path.file_name().and_then(|s| s.to_str()).filter(|n| !n.starts_with('.')).and_then(|n| n.strip_suffix(".json")) else { continue };
-            validate_name(stem).with_context(|| format!("invalid profile filename {}", path.display()))?;
-            if let Some(p) = load_personal_profile(home, stem)? { personal.insert(p.name.clone(), p); }
+            if validate_name(stem).is_err() {
+                eprintln!("Warning: skipping profile with invalid filename {}", path.display());
+                continue;
+            }
+            match load_personal_profile(home, stem) {
+                Ok(Some(p)) => { personal.insert(p.name.clone(), p); }
+                Ok(None) => {}
+                Err(err) => { eprintln!("Warning: skipping corrupt profile {}: {err:#}", path.display()); }
+            }
         }
     }
     let board_overrides = project.map(|p| load_board_profiles_inner(p, false)).transpose()?.map_or_else(BTreeMap::new, |b| b.overrides);
@@ -524,7 +589,11 @@ pub fn list_profiles(home: &Path, project: Option<&Path>, hash_fn: fn(&[u8]) -> 
             Some(p) => (ProfileScope::Board, p, personal.contains_key(&name)),
             None => (ProfileScope::Personal, &personal[&name], false),
         };
-        let (digest, att_file) = (digest_validated(profile, hash_fn)?, load_attestation_file(home, &name)?);
+        let digest = digest_validated(profile, hash_fn)?;
+        let att_file = load_attestation_file(home, &name).unwrap_or_else(|err| {
+            eprintln!("Warning: ignoring corrupt attestation for {name:?}: {err:#}");
+            AttestationFile::default()
+        });
         let (mut verified_providers, mut stale_providers) = (Vec::new(), Vec::new());
         for provider in profile.providers.keys() {
             if let Some(att) = att_file.providers.get(provider) {
@@ -613,9 +682,66 @@ pub fn apply_to_task(home: &Path, project: &Path, task_id: u32, profile_name: &s
     };
     if let Some(from) = caller { check_parent(&board, from, "caller")?; }
     if let Some(pid) = parent_task_id { if caller != Some(pid) { check_parent(&board, pid, "parent")?; } }
+    let board_db = match project.canonicalize() {
+        Ok(canon) if canon.join(".entomatica").join("board.sqlite3").is_file() => Some(
+            crate::board::Board::current(&canon)
+                .context("Could not open board database to verify task state and ownership.")?
+                .context("Board database is unreadable; refusing profile apply.")?,
+        ),
+        _ => None,
+    };
     if let Some(from) = caller {
-        if let Some(pid) = parent_task_id { ensure!(pid == from, "Refusing profile apply: session #{from} is not the parent of task #{task_id} (parent #{pid})."); }
         ensure!(board.task_profiles.contains_key(&from), "Refusing profile apply: session #{from} has no assigned capability profile to delegate to task #{task_id}.");
+        if let Some(existing) = board.task_profiles.get(&task_id) {
+            verify_assignment_digest(task_id, existing, hash_fn)?;
+            check_subset_validated(&existing.snapshot, &resolved.profile).with_context(|| {
+                format!("Task #{task_id} cannot widen existing profile {:?} to {:?}", existing.profile, resolved.profile.name)
+            })?;
+        }
+        let mut verified_descendant = false;
+        let mut effective_parent = parent_task_id;
+        if let Some(mut db) = board_db {
+            let task = db.task(task_id)
+                .with_context(|| format!("Refusing profile apply: task #{task_id} was not found on this board."))?;
+            ensure!(
+                task.state == "queued",
+                "Refusing profile apply: task #{task_id} is {} (agent sessions may only apply profiles to queued tasks).",
+                task.state
+            );
+            if let Some(pid) = parent_task_id {
+                ensure!(
+                    task.parent == Some(pid),
+                    "Refusing profile apply: --parent {pid} does not match board parent {:?} of task #{task_id}.",
+                    task.parent
+                );
+            }
+            effective_parent = task.parent;
+            let mut cur = task.parent;
+            let mut seen = BTreeSet::new();
+            while let Some(anc) = cur {
+                if anc == from {
+                    verified_descendant = true;
+                    break;
+                }
+                if !seen.insert(anc) || seen.len() > 64 { break; }
+                check_parent(&board, anc, "ancestor")?;
+                cur = db.task(anc).ok().and_then(|t| t.parent);
+            }
+        }
+        if !verified_descendant {
+            let Some(pid) = effective_parent else {
+                bail!("Refusing profile apply: session #{from} cannot modify root task #{task_id} (task has no parent).");
+            };
+            ensure!(pid == from, "Refusing profile apply: session #{from} is not the parent of task #{task_id} (parent #{pid}).");
+        }
+    } else if let Some(mut db) = board_db {
+        if let Ok(task) = db.task(task_id) {
+            ensure!(
+                !matches!(task.state.as_str(), "running" | "starting" | "done"),
+                "Refusing profile apply: task #{task_id} is {} and its capability profile cannot be modified.",
+                task.state
+            );
+        }
     }
     let digest = digest_validated(&resolved.profile, hash_fn)?;
     let assignment = TaskProfileAssignment { profile: resolved.profile.name.clone(), scope: resolved.scope, strict: resolved.profile.strict, digest, applied_at: utc_now_iso(), snapshot: resolved.profile };
@@ -704,7 +830,7 @@ pub fn cli(home: &Path, project: Option<&Path>, caller: Option<u32>, args: &[Str
             let scope = a.opt("--scope").map(ProfileScope::parse_writable).transpose()?.unwrap_or(ProfileScope::Personal);
             let sources = usize::from(a.opt("--file").is_some()) + usize::from(a.opt("--data-file").is_some()) + usize::from(a.opt("--data").is_some()) + usize::from(!a.positional.is_empty());
             ensure!(sources <= 1, "Pass only one of --file, --data-file, --data, or inline JSON.");
-            let raw_json = if let Some(file) = a.opt("--file").or_else(|| a.opt("--data-file")) { read_text_bom(Path::new(file)).with_context(|| format!("reading profile file {file}"))? }
+            let raw_json = if let Some(file) = a.opt("--file").or_else(|| a.opt("--data-file")) { read_profile_text_capped(Path::new(file)).with_context(|| format!("reading profile file {file}"))? }
             else if let Some(data) = a.opt("--data") { data.to_owned() }
             else if a.positional.len() == 1 { a.positional[0].clone() }
             else { bail!("Usage: profiles save (--file FILE | --data-file FILE | --data JSON | JSON) [--scope personal|board] [--json]"); };

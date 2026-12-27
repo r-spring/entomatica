@@ -283,7 +283,7 @@ test('prTackle in review mode passes --review and respects start: false (Queue)'
 
   w.reply = (argv) => {
     if (argv[0] === 'pr' && argv[1] === 'show') {
-      sawReviewFlag = argv.includes('--review');
+      if (argv.includes('--context')) sawReviewFlag = argv.includes('--review');
       return { out: JSON.stringify({ repo: { host: 'github', remote: 'origin' }, number: 5, context: 'Review this Pull Request read-only.' }) };
     }
     if (argv[0] === 'add') {

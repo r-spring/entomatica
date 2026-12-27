@@ -3,21 +3,23 @@
 pub mod providers;
 pub mod session_track;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use longhorizen_core::classify::{classify_prompt, has_any_word};
 use longhorizen_core::ledger::parse_rfc3339_epoch_secs;
 use longhorizen_core::normalize::{normalize_effort, normalize_model, valid_model};
+use longhorizen_core::outcome::normalize_profile;
 use longhorizen_core::types::{
-    Effort, Family, MAX_LOCAL_MAGNITUDE, MAX_QUESTION_CHARS, MIN_STARTS, Operation, Rational128,
-    Resolution, Role, Score, Sha256Hex, Sources, TaskBucket,
+    AttemptState, Cohort, Effort, Family, MAX_LOCAL_MAGNITUDE, MAX_QUESTION_CHARS, MIN_STARTS,
+    Operation, Rational128, Resolution, Role, Score, Sha256Hex, Sources, TaskBucket,
 };
 use longhorizen_core::util::{JsonExt, format_scaled_decimal};
 use longhorizen_store::HubDb;
 use longhorizen_store::catalog_io::{read_fresh_catalog, refresh_catalog};
-use longhorizen_store::outcomes_io::{atomic_write, collect_card_outcomes, write_once};
+use longhorizen_store::outcomes_io::{atomic_write, ingest_single_outcome, write_once};
 use longhorizen_store::util::{now_unix_secs, random_hex, read_json_bom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -144,7 +146,7 @@ pub struct EmitSummary {
     #[doc = "Resolved uncached fresh tokens measured from provider logs."] pub fresh_tokens_measured: Option<u64>,
     #[doc = "Resolved served model identifier."] pub served_model: Option<String>,
     #[doc = "Transcript or usage file path from which usage was read."] pub usage_source: Option<PathBuf>,
-    #[doc = "True when `collect_card_outcomes` succeeded against the database."] pub ingested: bool,
+    #[doc = "True when `ingest_single_outcome` succeeded against the database."] pub ingested: bool,
     #[doc = "Catalog sequence cutoff after refreshing `catalog-v1.json`."] pub catalog_through: Option<i64>,
     #[doc = "True when `catalog-v1.json` was refreshed."] pub catalog_refreshed: bool,
 }
@@ -297,9 +299,92 @@ pub fn parse_attachment(
     })
 }
 
+/// Parses an RFC 3339 timestamp with explicit timezone offset into Unix epoch seconds.
+pub fn parse_rfc3339_epoch(raw: &str) -> Option<i64> { parse_rfc3339_epoch_secs(raw) }
+
+/// Refreshes `catalog-v1.json` inside `horizon_dir` when the ledger contains live events.
+pub fn refresh_catalog_now(horizon_dir: &Path) -> Result<Option<i64>> {
+    let db_path = horizon_dir.join("research.sqlite3");
+    if !db_path.is_file() { return Ok(None); }
+    let mut db = HubDb::open(&db_path)?;
+    if !db.has_live_events()? { return Ok(None); }
+    Ok(Some(refresh_catalog(&mut db, horizon_dir, false)?.through))
+}
+
+/// Lists pending submissions awaiting review via projected `HubDb` attempts.
+pub fn list_pending(horizon_dir: &Path, live_only: bool) -> Result<Vec<Value>> {
+    let db_path = horizon_dir.join("research.sqlite3");
+    if !db_path.is_file() { return Ok(Vec::new()); }
+    let db = HubDb::open_read_only(&db_path)?;
+    let events = if live_only { db.all_live_history()? } else { db.all_history()? };
+    let mut submit_meta: HashMap<i64, (String, String, String, String, Option<String>)> = HashMap::new();
+    for ev in &events {
+        if matches!(ev.kind.as_str(), "submit" | "recover") {
+            let prefix = format!("{}/", ev.project);
+            let orig_task = if ev.project != "longhorizen" {
+                ev.task.strip_prefix(&prefix).unwrap_or(&ev.task).to_owned()
+            } else {
+                ev.task.clone()
+            };
+            let resolution = ev.data.opt_str("resolution").map(str::to_owned).or_else(|| {
+                ev.data.opt_str("result")
+                    .and_then(|r| r.split("Resolution ").nth(1))
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            });
+            submit_meta.insert(ev.seq.get(), (ev.project.clone(), orig_task, ev.kind.clone(), ev.received_iso.clone(), resolution));
+        }
+    }
+    let attempts = HubDb::project_core_attempts(&events)?;
+    let mut rows = Vec::new();
+    for a in attempts {
+        if a.state != AttemptState::Pending { continue; }
+        if live_only && (a.cohort != Cohort::Live || a.has_series || a.is_call) { continue; }
+        let Some(sub_seq) = a.submission.map(|s| s.get()) else { continue; };
+        let Some((project, task, kind, received, resolution)) = submit_meta.remove(&sub_seq) else { continue; };
+        let served_model = (!a.model.is_empty() && a.model != "unknown").then_some(a.model);
+        rows.push((sub_seq, json!({
+            "seq": sub_seq, "project": project, "task": task, "kind": kind, "received": received,
+            "served_model": served_model, "tokens_measured": a.tokens.map(|t| t.get()), "resolution": resolution,
+        })));
+    }
+    rows.sort_by_key(|(seq, _)| *seq);
+    Ok(rows.into_iter().map(|(_, v)| v).collect())
+}
+
+/// Records a human review event through `HubDb::record` (preserving transactions, blind-review,
+/// self-review, interrupted-verdict, and pilot checks) and refreshes `catalog-v1.json`.
+pub fn record_review(horizon_dir: &Path, ref_seq: i64, verdict: &str, evidence: &str) -> Result<i64> {
+    let db_path = horizon_dir.join("research.sqlite3");
+    if !db_path.is_file() { bail!("LongHoriZen database not found at {}", db_path.display()); }
+    let mut db = HubDb::open(&db_path)?;
+    let Some((project, task, kind)) = db.find_event_meta(ref_seq)? else {
+        bail!("Submission seq {ref_seq} not found");
+    };
+    if kind != "submit" && kind != "recover" {
+        bail!("Event seq {ref_seq} is '{kind}', not a submit/recover event");
+    }
+    let seq = db.record(
+        &project,
+        "human/operator",
+        &format!("{task}/review-{ref_seq}"),
+        "review",
+        &json!({ "ref": ref_seq, "verdict": verdict, "evidence": evidence }),
+    )?;
+    if db.has_live_events()? {
+        let _ = refresh_catalog(&mut db, horizon_dir, false)?;
+    }
+    Ok(seq)
+}
+
 /// Resolves 4-provider usage BEFORE cleanup, writes/patches the outcome receipt JSON in
 /// `<horizon_dir>/outcomes/`, ingests into SQLite, and refreshes `catalog-v1.json` in-process.
 pub fn emit_and_ingest(input: TaskOutcomeInput, horizon_dir: &Path) -> Result<EmitSummary> {
+    emit_and_ingest_opts(input, horizon_dir, true)
+}
+
+/// Same as [`emit_and_ingest`], allowing callers such as backfill to defer `catalog-v1.json` refresh.
+pub fn emit_and_ingest_opts(input: TaskOutcomeInput, horizon_dir: &Path, refresh_cat: bool) -> Result<EmitSummary> {
     let source = input.source.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(SOURCE);
     let p_hash = project_hash(&input.repo_path);
     let code = card_code_with_hash(source, &p_hash, &input.task_id);
@@ -330,6 +415,8 @@ pub fn emit_and_ingest(input: TaskOutcomeInput, horizon_dir: &Path) -> Result<Em
     let fresh_tokens_measured = measured.as_ref().and_then(|m| m.fresh.filter(|&f| f <= m.tokens));
     let adv_ref = adv_snap.unwrap_or_default();
 
+    let raw_profile = clean_word(input.profile.as_deref()).unwrap_or_else(|| "provider-defaults".into());
+    let profile = normalize_profile(&raw_profile).map_err(|e| anyhow!("{e}"))?;
     let mut payload_val = json!({
         "version": 1, "source": source, "card_id": code, "objective": objective,
         "input_digest": input_digest, "project_hash": p_hash,
@@ -339,7 +426,7 @@ pub fn emit_and_ingest(input: TaskOutcomeInput, horizon_dir: &Path) -> Result<Em
         "provider": normalize_provider_label(&input.provider),
         "requested_model": requested_model, "served_model": served_model,
         "requested_effort": clean_word(input.requested_effort.as_deref()),
-        "profile": clean_word(input.profile.as_deref()).unwrap_or_else(|| "provider-defaults".into()),
+        "profile": profile,
         "resolution": input.resolution.as_str(), "independent_review_required": true,
         "checks_status": input.checks_status.as_deref().filter(|s| matches!(*s, "passed" | "failed")),
         "judged": Value::Null, "interrupted": input.interrupted, "turns": input.turns_count,
@@ -367,12 +454,14 @@ pub fn emit_and_ingest(input: TaskOutcomeInput, horizon_dir: &Path) -> Result<Em
     }
 
     let mut db = HubDb::open(&input.db_path.unwrap_or_else(|| horizon_dir.join("research.sqlite3")))?;
-    let _ = collect_card_outcomes(&mut db, &outcomes_dir)?;
-    let catalog_refreshed = db.has_live_events()?;
-    let catalog_through = if catalog_refreshed {
-        Some(refresh_catalog(&mut db, horizon_dir, false)?.through)
+    let _ = ingest_single_outcome(&mut db, &receipt_path)?;
+    let latest_seq = db.latest_live_seq()?;
+    let cached_cat = read_fresh_catalog(horizon_dir, now_unix_secs());
+    let cached_through = cached_cat.as_ref().and_then(|c| c.i64("through"));
+    let (catalog_refreshed, catalog_through) = if refresh_cat && let Some(latest) = latest_seq && cached_through != Some(latest) {
+        (true, Some(refresh_catalog(&mut db, horizon_dir, false)?.through))
     } else {
-        read_fresh_catalog(horizon_dir, now_unix_secs()).and_then(|c| c.i64("through"))
+        (false, cached_through)
     };
     Ok(EmitSummary {
         receipt_path, card_id: code, tokens_measured, fresh_tokens_measured, served_model,
@@ -532,6 +621,11 @@ fn merge_existing_receipt(path: &Path, incoming: &Map<String, Value>) -> Result<
     let Ok(Value::Object(mut existing)) = serde_json::from_str::<Value>(raw.strip_prefix('\u{feff}').unwrap_or(&raw)) else {
         return Ok(incoming.clone());
     };
+    if let Some(p) = existing.opt_str("profile").filter(|s| s.starts_with("strict:")).map(str::to_owned)
+        && let Ok(scrubbed) = normalize_profile(&p)
+    {
+        existing.insert("profile".into(), json!(scrubbed));
+    }
     if is_unfinished(&existing) && !is_unfinished(incoming) {
         existing.remove("human_review");
         return Ok(merge_receipts(incoming.clone(), &existing));

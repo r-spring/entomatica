@@ -1,16 +1,17 @@
-//! Tier 2 Verus unbounded SMT specifications for core state machines and invariants.
+//! Abstract standalone ghost models drafted for future Verus SMT verification.
 //!
-//! Run in remote CI with: `cargo verus verify -p longhorizen-core`.
+//! NOTE: These specifications are NOT currently linked to production `exec` functions in
+//! `ledger.rs`, `governance.rs`, or `checks.rs`, and `vstd` is not declared in `Cargo.toml`.
+//! No automated Verus proof run backs production code in this crate today.
 
 use vstd::prelude::*;
 
 verus! {
 
-/// Unbounded state-machine invariant for an attempt lifecycle (`AttemptMachine`):
-/// - `seq` strictly increases on every transition.
-/// - A `review` cannot have `reviewer == worker`.
-/// - A `pass` closes the attempt; only a non-passing correction reopens retries.
-/// - Measurement patches preserve `0 <= fresh <= total` and never alter `verdict`.
+/// Abstract ghost state sketch for an attempt lifecycle (`AttemptGhost`).
+///
+/// Currently defines only the state representation and `inv()` predicate; no transition
+/// functions or proof lemmas are implemented or refined against `ledger.rs`.
 pub struct AttemptGhost {
     pub last_seq: int,
     pub closed_by_pass: bool,
@@ -25,9 +26,10 @@ impl AttemptGhost {
     }
 }
 
-/// Unbounded conservation invariant for a research allowance ledger (`AllowanceLedger`):
-/// - `spent + reserved <= allowance` holds across arbitrary sequences of allocations,
-///   retries, and reserve releases.
+/// Abstract ghost model for allowance conservation (`spent + reserved <= allowance`).
+///
+/// Standalone model only: not refined against `governance::pilot_budget_reserve`
+/// (and `governance_store.rs` currently passes `reserved: 0`).
 pub struct AllowanceGhost {
     pub allowance: nat,
     pub spent: nat,
@@ -73,8 +75,7 @@ impl AllowanceGhost {
     }
 }
 
-/// Unbounded `AllowanceLedger` spec proving conservation (`spent + reserved <= allowance`)
-/// across arbitrary reserve, release, and settlement transitions matching `pilot_budget_reserve`.
+/// Abstract `AllowanceEvent` transitions for `AllowanceGhost` (not linked to `pilot_budget_reserve`).
 pub enum AllowanceEvent {
     Reserve { cost: nat },
     Release { amount: nat },
@@ -150,7 +151,7 @@ pub open spec fn allowance_trace_state(init: AllowanceGhost, trace: Seq<Allowanc
     }
 }
 
-/// Unbounded prefix-sum non-negativity invariant for balance checking (`BalanceChecker`).
+/// Spec predicate only: all prefix sums from `opening` stay non-negative (no proof lemmas yet).
 pub open spec fn all_prefixes_non_negative(opening: int, deltas: Seq<int>) -> bool {
     forall|t: int| 0 <= t <= deltas.len() ==> prefix_sum(opening, deltas, t) >= 0
 }

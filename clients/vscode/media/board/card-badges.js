@@ -183,7 +183,7 @@
     if (!trimmed || !doc) return null;
     const maxLen = numOr(o.maxLength) > 0 ? Math.floor(o.maxLength) : 600;
     const preview = trimmed.length > maxLen ? `${trimmed.slice(0, Math.max(1, maxLen - 1))}\u2026` : trimmed;
-    return makeEl('div', { doc, cls: 'cb-partial-reply', attr: { role: 'status', 'aria-live': 'polite', title: o.title || PARTIAL_TITLE } },
+    return makeEl('div', { doc, cls: 'cb-partial-reply', attr: { 'aria-live': 'off', title: o.title || PARTIAL_TITLE } },
       makeEl('span', { doc, cls: 'cb-partial-dot', attr: { 'aria-hidden': 'true' } }),
       makeEl('span', { doc, cls: 'cb-partial-text', text: preview }));
   }

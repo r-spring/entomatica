@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   privacy:
-    name: Privacy guard
+    name: Privacy guard and version check
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -20,10 +20,51 @@ jobs:
         run: node tools/privacy-check.js --self-test
       - name: Scan tracked files
         run: node tools/privacy-check.js --all
+      - name: Verify release tag matches Cargo.toml and package.json
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          tag_ver="${GITHUB_REF_NAME#v}"
+          cargo_ver="$(node -e 'const fs=require("fs");const m=/^name = "entomatica"\r?\nversion = "([^"]+)"/m.exec(fs.readFileSync("Cargo.toml","utf8"));if(!m)process.exit(1);console.log(m[1]);')"
+          vscode_ver="$(node -e 'const p=require("./clients/vscode/package.json");if(!p.version)process.exit(1);console.log(p.version);')"
+          if [ "$cargo_ver" != "$tag_ver" ] || [ "$vscode_ver" != "$tag_ver" ]; then
+            echo "Version mismatch: tag=$tag_ver Cargo.toml=$cargo_ver clients/vscode/package.json=$vscode_ver" >&2
+            exit 1
+          fi
+          echo "Verified tag v$tag_ver matches Cargo.toml and clients/vscode/package.json"
+
+  test:
+    name: Pre-publish test gate on ${{ matrix.target }}
+    needs: [privacy]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: linux-x64
+          - runner: windows-latest
+            target: windows-x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test the whole engine
+        run: cargo test --locked --no-fail-fast
+      - name: Test npm launcher
+        run: node --test packages/npm/test.js
+      - name: Test VS Code client
+        working-directory: clients/vscode
+        run: npm test
 
   build-binaries:
     name: Build release binaries for ${{ matrix.target }}
-    needs: [privacy]
+    needs: [privacy, test]
     strategy:
       fail-fast: false
       matrix:
@@ -47,14 +88,18 @@ jobs:
           persist-credentials: false
       - name: Build release binaries
         run: cargo build --release --locked
-      - name: Package binaries
+      - name: Package binaries and emit SHA-256
         shell: pwsh
+        env:
+          MATRIX_EXT: ${{ matrix.ext }}
+          MATRIX_ARCHIVE: ${{ matrix.archive }}
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = 'Stop'
           $stage = Join-Path (Get-Location) '.scratch/stage'
           $dist = Join-Path (Get-Location) '.scratch/dist'
           New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
-          $ext = '${{ matrix.ext }}'
+          $ext = $env:MATRIX_EXT
           foreach ($name in @('entomatica', 'entomatica-claude', 'entomatica-codex', 'entomatica-grok')) {
             $bin = Join-Path 'target/release' ($name + $ext)
             if (-not (Test-Path -LiteralPath $bin)) { throw "Missing release binary: $bin" }
@@ -64,22 +109,27 @@ jobs:
             if (Test-Path -LiteralPath $doc) { Copy-Item -LiteralPath $doc -Destination $stage }
           }
           Set-Content -LiteralPath (Join-Path $stage 'REVISION.txt') -Value $env:GITHUB_SHA -Encoding ascii
-          $out = Join-Path $dist '${{ matrix.archive }}'
-          if ('${{ matrix.target }}' -eq 'windows-x64') {
+          $out = Join-Path $dist $env:MATRIX_ARCHIVE
+          if ($env:MATRIX_TARGET -eq 'windows-x64') {
             Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $out -Force
           } else {
             tar -czf $out -C $stage .
+            if ($LASTEXITCODE) { throw 'tar failed' }
           }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $out).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$out.sha256", "$hash  $($env:MATRIX_ARCHIVE)`n", [System.Text.UTF8Encoding]::new($false))
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: entomatica-${{ matrix.target }}
-          path: .scratch/dist/${{ matrix.archive }}
+          path: |
+            .scratch/dist/${{ matrix.archive }}
+            .scratch/dist/${{ matrix.archive }}.sha256
           if-no-files-found: error
           retention-days: 14
 
   build-vsix:
     name: Package entomatica.vsix on windows-latest
-    needs: [privacy, build-binaries]
+    needs: [privacy, test, build-binaries]
     # Packaged on Windows so recorder/build.js compiles bin/entomatica-rec.exe for Dictate,
     # with both windows-x64 and linux-x64 Rust binaries baked into clients/vscode/bin/<platform>-<arch>/.
     runs-on: windows-latest
@@ -89,11 +139,13 @@ jobs:
       actions: read
     env:
       GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.run_id }}
+      REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Stage bundled Windows and Linux Rust binaries
+      - name: Stage and verify bundled Windows and Linux Rust binaries
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -101,19 +153,39 @@ jobs:
           $winDir = 'clients/vscode/bin/win32-x64'
           $linDir = 'clients/vscode/bin/linux-x64'
           New-Item -ItemType Directory -Force -Path $dl, $winDir, $linDir | Out-Null
-          gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --name entomatica-windows-x64 --dir (Join-Path $dl 'win')
-          gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --name entomatica-linux-x64 --dir (Join-Path $dl 'lin')
+          gh run download "$env:RUN_ID" --repo "$env:REPO" --name entomatica-windows-x64 --dir (Join-Path $dl 'win')
+          if ($LASTEXITCODE) { throw 'gh run download windows-x64 failed' }
+          gh run download "$env:RUN_ID" --repo "$env:REPO" --name entomatica-linux-x64 --dir (Join-Path $dl 'lin')
+          if ($LASTEXITCODE) { throw 'gh run download linux-x64 failed' }
+          foreach ($pair in @(
+            @{ File = (Join-Path $dl 'win/entomatica-windows-x64.zip'); Sum = (Join-Path $dl 'win/entomatica-windows-x64.zip.sha256') },
+            @{ File = (Join-Path $dl 'lin/entomatica-linux-x64.tar.gz'); Sum = (Join-Path $dl 'lin/entomatica-linux-x64.tar.gz.sha256') }
+          )) {
+            $want = ((Get-Content -LiteralPath $pair.Sum -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+            $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $pair.File).Hash.ToLowerInvariant()
+            if ($got -ne $want) { throw "Checksum mismatch for $($pair.File): expected $want, got $got" }
+          }
           Expand-Archive -LiteralPath (Join-Path $dl 'win/entomatica-windows-x64.zip') -DestinationPath (Join-Path $dl 'win-x') -Force
           New-Item -ItemType Directory -Force -Path (Join-Path $dl 'lin-x') | Out-Null
           tar -xzf (Join-Path $dl 'lin/entomatica-linux-x64.tar.gz') -C (Join-Path $dl 'lin-x')
+          if ($LASTEXITCODE) { throw 'tar extract linux-x64 failed' }
           foreach ($name in @('entomatica', 'entomatica-claude', 'entomatica-codex', 'entomatica-grok')) {
             Copy-Item -LiteralPath (Join-Path $dl "win-x/$name.exe") -Destination $winDir -Force
             Copy-Item -LiteralPath (Join-Path $dl "lin-x/$name") -Destination $linDir -Force
           }
-      - name: Package VS Code extension
+      - name: Build recorder and package VS Code extension (pinned vsce)
         working-directory: clients/vscode
-        run: npm run package
-      - name: Verify VSIX contains recorder and all bundled binaries
+        shell: pwsh
+        env:
+          VSCE_VERSION: '3.4.2'
+          npm_config_ignore_scripts: 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node recorder/build.js
+          if ($LASTEXITCODE) { throw 'recorder/build.js failed' }
+          npx --yes "@vscode/vsce@$env:VSCE_VERSION" package --no-dependencies -o entomatica.vsix
+          if ($LASTEXITCODE) { throw 'vsce package failed' }
+      - name: Verify VSIX binaries, check for leaked entries, and emit SHA-256
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -124,7 +196,8 @@ jobs:
             throw 'Missing clients/vscode/entomatica.vsix after packaging'
           }
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path 'clients/vscode/entomatica.vsix').Path)
+          $vsixPath = (Resolve-Path 'clients/vscode/entomatica.vsix').Path
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($vsixPath)
           try {
             $names = $zip.Entries | ForEach-Object { $_.FullName }
             $expected = @('extension/bin/entomatica-rec.exe')
@@ -135,14 +208,36 @@ jobs:
             foreach ($want in $expected) {
               if ($names -notcontains $want) { throw "VSIX missing bundled entry: $want" }
             }
-            Write-Host "Verified $($expected.Count) bundled binaries inside entomatica.vsix"
+            $forbidden = @(
+              '(?i)(^|/)(\.entomatica|\.entomatical|\.scratch|\.git|private|test|node_modules)(/|$)',
+              '(?i)(^|/)\.env(\.|$)',
+              '(?i)\.(vsix|sqlite|sqlite3|sqlite-wal|sqlite-shm|sqlite3-wal|sqlite3-shm|db|key|pem|pfx|p12|jks|log|map|cs)$',
+              '(?i)(^|/)recorder/build\.js$'
+            )
+            $leaks = @()
+            foreach ($entry in $names) {
+              foreach ($pat in $forbidden) {
+                if ($entry -match $pat) {
+                  $leaks += $entry
+                  break
+                }
+              }
+            }
+            if ($leaks.Count -gt 0) {
+              throw "VSIX contains forbidden entries: $($leaks -join ', ')"
+            }
+            Write-Host "Verified $($expected.Count) bundled binaries and 0 forbidden entries across $($names.Count) VSIX files"
           } finally {
             $zip.Dispose()
           }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $vsixPath).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$vsixPath.sha256", "$hash  entomatica.vsix`n", [System.Text.UTF8Encoding]::new($false))
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: entomatica-vsix
-          path: clients/vscode/entomatica.vsix
+          path: |
+            clients/vscode/entomatica.vsix
+            clients/vscode/entomatica.vsix.sha256
           if-no-files-found: error
           retention-days: 14
 
@@ -150,7 +245,7 @@ jobs:
   # above. GitHub keeps it in npm's form. Nothing is published on npmjs.com.
   build-npm:
     name: Make the GitHub package
-    needs: [build-binaries]
+    needs: [privacy, test, build-binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -158,6 +253,8 @@ jobs:
       actions: read
     env:
       GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.run_id }}
+      REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -168,20 +265,31 @@ jobs:
           package-manager-cache: false
       - name: Test the launcher
         run: node --test packages/npm/test.js
-      - name: Pack the released programs
+      - name: Pack the released programs and emit SHA-256
         run: |
           set -euo pipefail
-          gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --name entomatica-windows-x64 --dir dl
-          gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --name entomatica-linux-x64 --dir dl
+          gh run download "$RUN_ID" --repo "$REPO" --name entomatica-windows-x64 --dir dl/win
+          gh run download "$RUN_ID" --repo "$REPO" --name entomatica-linux-x64 --dir dl/lin
+          (cd dl/win && sha256sum -c entomatica-windows-x64.zip.sha256)
+          (cd dl/lin && sha256sum -c entomatica-linux-x64.tar.gz.sha256)
           mkdir -p bins/win32-x64 bins/linux-x64 pack
-          unzip -q dl/entomatica-windows-x64.zip -d bins/win32-x64
-          tar -xzf dl/entomatica-linux-x64.tar.gz -C bins/linux-x64
+          unzip -q dl/win/entomatica-windows-x64.zip -d bins/win32-x64
+          tar -xzf dl/lin/entomatica-linux-x64.tar.gz -C bins/linux-x64
           node packages/npm/pack.js bins pack
+          tgz_files=(pack/r-spring-entomatica-*.tgz)
+          if [ "${#tgz_files[@]}" -ne 1 ] || [ ! -f "${tgz_files[0]}" ]; then
+            echo "Expected exactly one npm tarball in pack/" >&2
+            exit 1
+          fi
+          tgz_name="$(basename "${tgz_files[0]}")"
+          (cd pack && sha256sum "$tgz_name" > "${tgz_name}.sha256")
           ls -la pack
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: entomatica-npm
-          path: pack/*.tgz
+          path: |
+            pack/*.tgz
+            pack/*.tgz.sha256
           if-no-files-found: error
           retention-days: 14
 
@@ -199,22 +307,32 @@ jobs:
       actions: read
     env:
       GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.run_id }}
+      REPO: ${{ github.repository }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
       - name: Take the package
-        run: gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --name entomatica-npm --dir pack
-      - name: Install it and make a board with it
+        run: gh run download "$RUN_ID" --repo "$REPO" --name entomatica-npm --dir pack
+      - name: Verify checksum, install, and make a board with it
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $pack = (Get-ChildItem pack -Filter 'r-spring-entomatica-*.tgz').FullName
+          $packs = @(Get-ChildItem pack -Filter 'r-spring-entomatica-*.tgz')
+          if ($packs.Count -ne 1) { throw "Expected 1 npm tarball, found $($packs.Count)" }
+          $pack = $packs[0].FullName
+          $sumFile = "$pack.sha256"
+          if (-not (Test-Path -LiteralPath $sumFile)) { throw "Missing checksum file: $sumFile" }
+          $wantHash = ((Get-Content -LiteralPath $sumFile -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+          $gotHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $pack).Hash.ToLowerInvariant()
+          if ($gotHash -ne $wantHash) { throw "Checksum mismatch for ${pack}: expected $wantHash, got $gotHash" }
           npm install -g $pack
           if ($LASTEXITCODE) { throw 'npm install failed' }
           $want = [regex]::Match((Split-Path $pack -Leaf), '\d+\.\d+\.\d+').Value
           $said = entomatica --version
+          if ($LASTEXITCODE) { throw 'entomatica --version failed' }
           if ("$said" -notmatch [regex]::Escape($want)) { throw "Expected $want, got: $said" }
           $env:ENTOMATICA_HOME = Join-Path $env:RUNNER_TEMP 'home'
           New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'project') | Set-Location
@@ -222,14 +340,17 @@ jobs:
           entomatica init 2
           if ($LASTEXITCODE) { throw 'entomatica init failed' }
           entomatica add --provider claude --prompt 'Say hello' 'Greeting'
-          $board = entomatica list --json | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'entomatica add failed' }
+          $boardJson = entomatica list --json
+          if ($LASTEXITCODE) { throw 'entomatica list --json failed' }
+          $board = $boardJson | ConvertFrom-Json
           if ($board.tasks[0].title -ne 'Greeting') { throw 'The board does not hold the task' }
           Write-Host "Installed from the package: $said"
 
   # What crates.io would get, packed and compiled as a user's `cargo install` does.
   try-crate:
     name: Pack and compile the crates
-    needs: [privacy]
+    needs: [privacy, test]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -244,24 +365,45 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [privacy, build-binaries, build-vsix, try-npm, try-crate]
+    needs: [privacy, test, build-binaries, build-vsix, try-npm, try-crate]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: release
     permissions:
       contents: write
       actions: read
+      id-token: write
+      attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.run_id }}
+      REPO: ${{ github.repository }}
     steps:
-      - name: Download release artifacts
+      - name: Download and verify release artifacts
         run: |
           set -euo pipefail
-          mkdir -p release-assets
-          gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --dir downloaded
-          find downloaded -type f -exec mv {} release-assets/ \;
+          mkdir -p downloaded/lin downloaded/win downloaded/vsix downloaded/npm release-assets
+          gh run download "$RUN_ID" --repo "$REPO" --name entomatica-linux-x64 --dir downloaded/lin
+          gh run download "$RUN_ID" --repo "$REPO" --name entomatica-windows-x64 --dir downloaded/win
+          gh run download "$RUN_ID" --repo "$REPO" --name entomatica-vsix --dir downloaded/vsix
+          gh run download "$RUN_ID" --repo "$REPO" --name entomatica-npm --dir downloaded/npm
+          (cd downloaded/lin && sha256sum -c entomatica-linux-x64.tar.gz.sha256)
+          (cd downloaded/win && sha256sum -c entomatica-windows-x64.zip.sha256)
+          (cd downloaded/vsix && sha256sum -c entomatica.vsix.sha256)
+          tgz_files=(downloaded/npm/r-spring-entomatica-*.tgz)
+          if [ "${#tgz_files[@]}" -ne 1 ] || [ ! -f "${tgz_files[0]}" ]; then
+            echo "Expected exactly one npm tarball in downloaded/npm/" >&2
+            exit 1
+          fi
+          tgz_name="$(basename "${tgz_files[0]}")"
+          (cd downloaded/npm && sha256sum -c "${tgz_name}.sha256")
+          cp downloaded/lin/entomatica-linux-x64.tar.gz release-assets/
+          cp downloaded/win/entomatica-windows-x64.zip release-assets/
+          cp downloaded/vsix/entomatica.vsix release-assets/
+          cp "downloaded/npm/$tgz_name" release-assets/
           ls -la release-assets
-      - name: Verify single VSIX and build SHA256SUMS
+      - name: Verify release assets and build SHA256SUMS
         working-directory: release-assets
         run: |
           set -euo pipefail
@@ -270,19 +412,26 @@ jobs:
           done
           vsix_count="$(find . -maxdepth 1 -name '*.vsix' | wc -l)"
           test "$vsix_count" -eq 1
-          sha256sum entomatica-linux-x64.tar.gz entomatica-windows-x64.zip entomatica.vsix > SHA256SUMS
+          tgz_files=(r-spring-entomatica-*.tgz)
+          test "${#tgz_files[@]}" -eq 1
+          sha256sum entomatica-linux-x64.tar.gz entomatica-windows-x64.zip entomatica.vsix "${tgz_files[0]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
-      - name: Create or update GitHub Release
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: release-assets/SHA256SUMS
+      - name: Create GitHub Release (refuse overwrite)
         working-directory: release-assets
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          assets=(entomatica-linux-x64.tar.gz entomatica-windows-x64.zip entomatica.vsix SHA256SUMS)
-          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$tag" "${assets[@]}" --repo "${{ github.repository }}" --clobber
-          else
-            gh release create "$tag" "${assets[@]}" --repo "${{ github.repository }}" --verify-tag --generate-notes
+          tgz_files=(r-spring-entomatica-*.tgz)
+          assets=(entomatica-linux-x64.tar.gz entomatica-windows-x64.zip entomatica.vsix "${tgz_files[0]}" SHA256SUMS)
+          if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release $tag already exists; refusing to overwrite published assets" >&2
+            exit 1
           fi
+          gh release create "$tag" "${assets[@]}" --repo "$REPO" --verify-tag --generate-notes
 
   # The "Packages" box of this repository. It needs no secret: the run's own token may write there.
   github-package:
@@ -290,12 +439,15 @@ jobs:
     needs: [release]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment: release
     permissions:
       contents: read
       actions: read
       packages: write
     env:
       GH_TOKEN: ${{ github.token }}
+      RUN_ID: ${{ github.run_id }}
+      REPO: ${{ github.repository }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -303,16 +455,42 @@ jobs:
           package-manager-cache: false
           registry-url: https://npm.pkg.github.com
           scope: '@r-spring'
-      - name: Take the package
-        run: gh run download "${{ github.run_id }}" --repo "${{ github.repository }}" --name entomatica-npm --dir pack
+      - name: Take and verify the package
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" --repo "$REPO" --name entomatica-npm --dir pack
+          tgz_files=(pack/r-spring-entomatica-*.tgz)
+          if [ "${#tgz_files[@]}" -ne 1 ] || [ ! -f "${tgz_files[0]}" ]; then
+            echo "Expected exactly one npm tarball in pack/" >&2
+            exit 1
+          fi
+          tgz_name="$(basename "${tgz_files[0]}")"
+          (cd pack && sha256sum -c "${tgz_name}.sha256")
       - name: Publish it, unless this version is there
         env:
           NODE_AUTH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          if npm view "@r-spring/entomatica@$version" version 2>/dev/null | grep -qx "$version"; then echo "Already there"; exit 0; fi
-          npm publish ./pack/r-spring-entomatica-*.tgz
+          tgz_files=(pack/r-spring-entomatica-*.tgz)
+          if [ "${#tgz_files[@]}" -ne 1 ] || [ ! -f "${tgz_files[0]}" ]; then
+            echo "Expected exactly one npm tarball in pack/" >&2
+            exit 1
+          fi
+          set +e
+          view_out="$(npm view "@r-spring/entomatica@$version" version 2>&1)"
+          view_status=$?
+          set -e
+          if [ "$view_status" -eq 0 ] && printf '%s\n' "$view_out" | grep -qx "$version"; then
+            echo "Already there"
+            exit 0
+          fi
+          if [ "$view_status" -ne 0 ] && ! printf '%s\n' "$view_out" | grep -q 'E404'; then
+            echo "Unexpected npm view error for @r-spring/entomatica@$version:" >&2
+            printf '%s\n' "$view_out" >&2
+            exit 1
+          fi
+          npm publish "${tgz_files[0]}"
 
   # crates.io trusts this workflow by name (its "trusted publishing"), so no secret is kept here. It
   # takes that only for a crate that exists, so the first version is published by hand, and then the
@@ -323,6 +501,7 @@ jobs:
     if: vars.PUBLISH_CRATES == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    environment: release
     permissions:
       contents: read
       id-token: write

@@ -16,8 +16,8 @@ use crate::panel::{
     PanelEnd, RelayOwner, ANSWERED, EVERY,
 };
 use crate::session::checkout;
-use crate::{home, models, provider, relay, wire};
-use anyhow::{ensure, Context, Result};
+use crate::{models, provider, relay, wire};
+use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
 use std::io;
 use std::sync::mpsc::Receiver;
@@ -31,13 +31,7 @@ pub const UNANSWERED: &str = "Codex did not confirm within 15 seconds that the t
 pub const RUNS_IN: &str = "Codex's own panel, in the editor window whose Codex runs through entomatica-codex";
 
 pub fn one_sign_in(provider: &str, place: &str, account: &str) -> Result<()> {
-    if provider != "codex" || place != "panel" || account.trim().is_empty() { return Ok(()); }
-    ensure!(
-        home::account(account.trim(), "codex").is_ok_and(|a| a.dir.is_empty()),
-        "Codex's panel runs on the one Codex sign-in its editor window has, so a task in it cannot use the account {}. Clear the account with  --account \"\"  or open the task in a terminal with  --place held",
-        account.trim()
-    );
-    Ok(())
+    provider::one_sign_in(provider, place, account)
 }
 
 pub fn mode(permission: &str) -> String {
@@ -51,12 +45,27 @@ pub fn mode(permission: &str) -> String {
 #[derive(Default)]
 struct CodexDriver {
     thread: String, turn: Option<String>, spoken: bool,
+    model: String, effort: String, permission: String,
     sending: Option<(String, String)>, starting: Option<(String, Instant)>,
     done: Option<String>, goal: Option<relay::GoalState>,
 }
 type Owner<'a> = RelayOwner<'a, CodexDriver>;
 
 impl CodexDriver {
+    fn turn_start_params(&self, thread: &str, text: &str) -> Value {
+        let mut params = Map::from_iter([
+            ("threadId".into(), json!(thread)),
+            ("input".into(), json!([{ "type": "text", "text": text }])),
+        ]);
+        if !self.model.is_empty() { params.insert("model".into(), json!(self.model)); }
+        if !self.effort.is_empty() { params.insert("effort".into(), json!(self.effort)); }
+        if let Some((a, s, r)) = provider::codex_limits(&self.permission) {
+            params.insert("approvalPolicy".into(), json!(a));
+            params.insert("sandbox".into(), json!(s));
+            params.insert("approvalsReviewer".into(), json!(r));
+        }
+        Value::Object(params)
+    }
     fn apply_goal(owner: &mut Owner<'_>, goal: relay::GoalState) {
         if owner.driver.thread.is_empty() || goal.thread_id != owner.driver.thread || owner.driver.goal.as_ref() == Some(&goal) { return; }
         let changed = owner.driver.goal.as_ref().map(|g| g.status.as_str()) != Some(goal.status.as_str());
@@ -120,7 +129,12 @@ impl CodexDriver {
                     }
                 }
             }
-            "interrupt" => if let Err(why) = answer { owner.step_line(&format!("Codex did not interrupt the turn: {why}")); },
+            "interrupt" => if let Err(why) = answer {
+                owner.interrupting = None;
+                let msg = format!("Codex did not interrupt the turn: {why}");
+                owner.step_line(&msg);
+                return Some(PanelEnd::Stopped(msg, "stopped"));
+            },
             "goal_get" | "goal_set" => match answer {
                 Ok(res) => match relay::extract_goal_result(&owner.driver.thread, &res) {
                     Some(Some(g)) => Self::apply_goal(owner, g),
@@ -168,7 +182,8 @@ impl PanelDriver for CodexDriver {
     fn on_window_send(owner: &mut Owner<'_>, text: &str) -> Option<PanelEnd> {
         if !owner.check_can_send(!owner.driver.thread.is_empty(), owner.driver.sending.is_some()) { return None; }
         let thread = owner.driver.thread.clone();
-        let id = owner.ask("turn/start", json!({ "threadId": thread, "input": [{ "type": "text", "text": text }] }), "send");
+        let params = owner.driver.turn_start_params(&thread, text);
+        let id = owner.ask("turn/start", params, "send");
         if let Some(Err(why)) = owner.answers.remove(&id) { owner.emit(&json!({ "error": format!("Nothing was sent: {why}") })); return None; }
         owner.driver.sending = Some((id, text.to_owned()));
         owner.event(json!({ "hook_event_name": "UserPromptSubmit", "prompt": text }));
@@ -315,7 +330,13 @@ pub fn run(db: &mut Board, id: u32, window: Option<u32>) -> Result<u8> {
 fn own(db: &mut Board, claim: Claim, opening: &Opening, to: wire::Pipe, out: Out, heard: Receiver<Heard>, server_pid: u32) -> Result<Value> {
     let (fresh, mut sent) = (opening.task.session.is_empty(), false);
     let end = {
-        let mut owner = RelayOwner::new(db, &claim, to, out, heard, CodexDriver::default()).with_server_pid(server_pid);
+        let driver = CodexDriver {
+            model: opening.model.clone(),
+            effort: opening.task.effort.clone(),
+            permission: opening.task.permission.clone(),
+            ..CodexDriver::default()
+        };
+        let mut owner = RelayOwner::new(db, &claim, to, out, heard, driver).with_server_pid(server_pid);
         let end = begin(&mut owner, opening, &mut sent).unwrap_or_else(|e| e);
         sent |= owner.driver.spoken;
         end
@@ -353,8 +374,7 @@ fn begin(owner: &mut Owner<'_>, opening: &Opening, sent: &mut bool) -> std::resu
     owner.emit(&json!({ "open": { "uri": format!("openai-codex://route/local/{thread}"), "editor": EDITOR, "thread": thread } }));
     if let Some(prompt) = &opening.prompt {
         if !owner.until(opened_timeout("ENTOMATICA_CODEX_OPEN_MS"), |o| o.seen)? { return Err(owner.fail(UNOPENED.into(), "unopened")); }
-        let mut params = json!({ "threadId": thread, "input": [{ "type": "text", "text": prompt }] });
-        if !task.effort.is_empty() { params["effort"] = json!(task.effort); }
+        let params = owner.driver.turn_start_params(&thread, prompt);
         owner.event(json!({ "hook_event_name": "UserPromptSubmit", "prompt": prompt }));
         owner.announced = true;
         match owner.answer("turn/start", params) {

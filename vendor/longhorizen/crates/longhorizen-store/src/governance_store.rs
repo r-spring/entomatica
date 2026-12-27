@@ -8,14 +8,14 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use longhorizen_core::analytics::{RecommendQuery, laplace_fixed3, recommend};
+use longhorizen_core::analytics::{RecommendQuery, laplace_fixed3, recommend_with_units};
 use longhorizen_core::canonical_json::{canonical_py_json, digest_value};
 use longhorizen_core::governance::{
     self as core_gov, CompareSpec, GovernanceAttempt, PilotBudget, PilotCheckDecision, PilotPolicy,
     ReviewAttemptRef,
 };
 use longhorizen_core::ledger::{
-    Attempt, EventRecord, accepted, parse_rfc3339_epoch_secs, project_attempts,
+    Attempt, EventRecord, accepted, first_scored, parse_rfc3339_epoch_secs, project_attempts,
 };
 use longhorizen_core::normalize::normalize_family_lossy;
 use longhorizen_core::types::{
@@ -47,6 +47,9 @@ const GOVERNANCE_SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS policy_history(seq INTEGER PRIMARY KEY, project TEXT, received TEXT, actor TEXT, body TEXT);
 CREATE TABLE IF NOT EXISTS forecasts(seq INTEGER PRIMARY KEY, project TEXT, task TEXT, payload TEXT);
 CREATE TABLE IF NOT EXISTS queue_runs(seq INTEGER PRIMARY KEY, project TEXT, received TEXT, cutoff INTEGER, pin TEXT, body TEXT);
+CREATE INDEX IF NOT EXISTS policy_history_project_seq ON policy_history(project, seq);
+CREATE INDEX IF NOT EXISTS forecasts_project_seq ON forecasts(project, seq);
+CREATE INDEX IF NOT EXISTS queue_runs_project_seq ON queue_runs(project, seq);
 ";
 
 /// Parameters for [`claim`].
@@ -257,7 +260,9 @@ pub fn claim(db: &mut HubDb, req: &ClaimRequest<'_>) -> Result<Value> {
     let replay = orig.claim.is_some();
     if !replay {
         let st_s = parse_rfc3339_epoch_secs(&start.received_iso).ok_or_else(|| anyhow!("invalid start timestamp"))?;
-        if now_unix_secs().saturating_sub(st_s) >= MAX_AGE_SECS { bail!("this comparison has expired"); }
+        if !now_unix_secs().checked_sub(st_s).is_some_and(|age| (0..MAX_AGE_SECS).contains(&age)) {
+            bail!("this comparison has expired or has a future timestamp");
+        }
     }
     let mut packet = if plan.contains_key("factor") { context(db, req.project, req.ref_seq, false)? } else { json!({}) };
     let rec = match orig.claim {
@@ -424,7 +429,10 @@ pub fn register_pair(db: &mut HubDb, req: &RegisterPairRequest<'_>) -> Result<Va
                 bail!("use the latest reviewed failure and its original class and rubric");
             }
             if orig.iter().all(|a| a.tokens.is_some()) {
-                let ot: u64 = orig.iter().filter_map(|a| a.tokens).sum();
+                let ot = orig
+                    .iter()
+                    .try_fold(0u64, |acc, a| acc.checked_add(a.tokens.unwrap_or(0)))
+                    .ok_or_else(|| anyhow!("original token total overflow"))?;
                 baseline_plan.insert("original_tokens".into(), json!(ot));
                 candidate_plan.insert("original_tokens".into(), json!(ot));
             }
@@ -441,8 +449,11 @@ pub fn register_pair(db: &mut HubDb, req: &RegisterPairRequest<'_>) -> Result<Va
             {
                 bail!("a series fixes the task class, methods, profile and settings");
             }
-            if existing.is_empty() && parse_rfc3339_epoch_secs(&a.started).map_or(i64::MAX, |s| now_s.saturating_sub(s)) >= MAX_AGE_SECS {
-                bail!("this series has expired; start a fresh comparison");
+            let fresh = parse_rfc3339_epoch_secs(&a.started)
+                .and_then(|s| now_s.checked_sub(s))
+                .is_some_and(|age| (0..MAX_AGE_SECS).contains(&age));
+            if existing.is_empty() && !fresh {
+                bail!("this series has expired or has a future timestamp; start a fresh comparison");
             }
         }
         if existing.contains_key(a.task.as_str()) || source_task.as_deref() == Some(a.task.as_str()) { continue; }
@@ -619,17 +630,17 @@ fn sync_pop_entry(
     pop: &mut Vec<Vec<Attempt>>,
     task_to_pop: &mut BTreeMap<String, usize>,
     by_bucket: &mut BTreeMap<(String, u8, u8), Vec<usize>>,
-) {
-    if !matches!(raw.cohort, Cohort::Live | Cohort::Production) || raw.is_holdout() { return; }
-    let Some(att) = raw_to_core_attempt(raw) else { return; };
-    let pop_idx = match task_to_pop.get(&att.task).copied() {
-        Some(i) => i,
+) -> Option<(usize, bool)> {
+    if !matches!(raw.cohort, Cohort::Live | Cohort::Production) || raw.is_holdout() { return None; }
+    let att = raw_to_core_attempt(raw)?;
+    let (pop_idx, is_new) = match task_to_pop.get(&att.task).copied() {
+        Some(i) => (i, false),
         None => {
             let i = pop.len();
             by_bucket.entry((att.family.clone(), att.complexity, att.difficulty)).or_default().push(i);
             task_to_pop.insert(att.task.clone(), i);
             pop.push(Vec::new());
-            i
+            (i, true)
         }
     };
     let group = &mut pop[pop_idx];
@@ -646,15 +657,70 @@ fn sync_pop_entry(
             st
         };
     }
+    Some((pop_idx, is_new))
 }
 
-/// Runs a chronological zero-float backtest over `project` events using O(N) incremental projection.
+fn update_incremental_units(
+    pop: &[Vec<Attempt>],
+    pop_idx: usize,
+    is_new: bool,
+    pop_units: &mut Vec<Vec<usize>>,
+    task_to_unit: &mut Vec<usize>,
+    seen_links: &mut BTreeMap<(u8, String), usize>,
+    unfinished: &mut BTreeSet<EventSeq>,
+) {
+    if is_new {
+        let uid = pop_units.len();
+        pop_units.push(vec![pop_idx]);
+        task_to_unit.push(uid);
+    }
+    if let Some(first) = pop.get(pop_idx).and_then(|h| h.first()) {
+        for (tag, opt_val) in [(0u8, first.objective.as_deref()), (1u8, first.input_digest.as_deref())] {
+            if let Some(val) = opt_val.filter(|s| !s.is_empty() && *s != "unknown") {
+                let key = (tag, val.to_owned());
+                if let Some(&prev) = seen_links.get(&key) {
+                    let (mut ua, mut ub) = (task_to_unit[pop_idx], task_to_unit[prev]);
+                    if ua != ub {
+                        if pop_units[ua].len() < pop_units[ub].len() { std::mem::swap(&mut ua, &mut ub); }
+                        let moved = std::mem::take(&mut pop_units[ub]);
+                        for m in moved {
+                            task_to_unit[m] = ua;
+                            pop_units[ua].push(m);
+                        }
+                    }
+                } else {
+                    seen_links.insert(key, pop_idx);
+                }
+            }
+        }
+    }
+    let uid = task_to_unit[pop_idx];
+    let unit = &pop_units[uid];
+    for &m in unit {
+        if let Some(a) = pop.get(m).and_then(|h| h.first()) { unfinished.remove(&a.attempt); }
+    }
+    if unit.len() > 1 {
+        let is_unf = unit.iter().any(|&m| {
+            pop.get(m).is_none_or(|h| {
+                first_scored(h).is_none() || h.last().is_some_and(|l| l.state != AttemptState::Reviewed)
+            })
+        });
+        if is_unf {
+            for &m in unit {
+                if let Some(a) = pop.get(m).and_then(|h| h.first()) { unfinished.insert(a.attempt); }
+            }
+        }
+    }
+}
+
+/// Runs a chronological zero-float backtest over `project` events using incremental union-find units.
 pub fn backtest_db(db: &HubDb, project: &str) -> Result<Value> {
     let events = db.history(project, None, None)?;
     let attempts = project_attempts(&events).map_err(|e| anyhow!("{e}"))?;
     let att_by_seq: BTreeMap<i64, &Attempt> = attempts.iter().map(|a| (a.attempt.get(), a)).collect();
 
     let (mut proj, mut pop, mut task_to_pop, mut by_bucket) = (RawProjector::default(), Vec::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut pop_units, mut task_to_unit, mut seen_links, mut unfinished) = (Vec::new(), Vec::new(), BTreeMap::new(), BTreeSet::new());
     let (mut abstain, mut different, mut pending, mut starts) = (0usize, 0usize, 0usize, 0usize);
     let mut by_family: BTreeMap<String, Vec<(u32, u32)>> = BTreeMap::new();
 
@@ -676,7 +742,7 @@ pub fn backtest_db(db: &HubDb, project: &str) -> Result<Value> {
                 sources: ev.data.opt_str("sources"), risk: ev.data.opt_str("risk"),
                 profile: ev.data.opt_str("profile"), ..Default::default()
             };
-            match (recommend(&pop, cands, &q, now_s).recommendation, att_by_seq.get(&ev.seq.get())) {
+            match (recommend_with_units(&pop, cands, &q, now_s, &pop_units, &unfinished, &task_to_unit).recommendation, att_by_seq.get(&ev.seq.get())) {
                 (None, _) => abstain += 1,
                 (Some(pick), Some(actual)) if actual.model != pick.model || actual.effort != pick.effort => different += 1,
                 (Some(_), Some(actual)) if !actual.verdict.is_some_and(Verdict::is_scored) => pending += 1,
@@ -689,7 +755,11 @@ pub fn backtest_db(db: &HubDb, project: &str) -> Result<Value> {
         }
         if let Ok((a, b)) = proj.push(ev) {
             for idx in a.into_iter().chain(b) {
-                if let Some(raw) = proj.attempts.get(idx) { sync_pop_entry(raw, &mut pop, &mut task_to_pop, &mut by_bucket); }
+                if let Some(raw) = proj.attempts.get(idx)
+                    && let Some((pop_idx, is_new)) = sync_pop_entry(raw, &mut pop, &mut task_to_pop, &mut by_bucket)
+                {
+                    update_incremental_units(&pop, pop_idx, is_new, &mut pop_units, &mut task_to_unit, &mut seen_links, &mut unfinished);
+                }
             }
         }
     }
@@ -731,17 +801,41 @@ fn pilot_stop_conn(conn: &Connection, project: &str, actor: &str, policy: &Value
     pilot_append_conn(conn, project, actor, &json!({ "active": false, "previous": jget(policy, "version"), "restored": jget(policy, "baseline"), "reason": reason }))
 }
 
-fn pilot_check_with_attempts(conn: &Connection, project: &str, actor: &str) -> Result<(Value, Vec<RawAttemptMeta>)> {
+fn pilot_check_with_attempts(conn: &Connection, project: &str, actor: &str, need_all_attempts: bool) -> Result<(Value, Vec<RawAttemptMeta>)> {
     let policy = pilot_current_conn(conn, project)?;
     if !policy.bool("active") { return Ok((policy, Vec::new())); }
-    let events = query_events(conn, project, None, None)?;
-    let attempts = project_raw_attempts(&events)?;
     let pver = policy.i64("version");
-    let pilot_tasks: BTreeSet<&str> = attempts.iter().filter(|a| pver.is_some() && a.pilot_version() == pver).map(|a| a.task.as_str()).collect();
-    let pilot_gov: Vec<GovernanceAttempt> = attempts.iter().filter(|a| pilot_tasks.contains(a.task.as_str())).map(raw_to_gov).collect();
     let through = policy.i64("through").unwrap_or(0);
     let ev_tasks: BTreeSet<&str> = policy.get("evidence").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-    let ev_changed = events.iter().any(|e| e.seq.get() > through && ev_tasks.contains(e.task.as_str()) && e.kind != "note");
+    let (attempts, pilot_gov, ev_changed) = if need_all_attempts {
+        let events = query_events(conn, project, None, None)?;
+        let attempts = project_raw_attempts(&events)?;
+        let pilot_tasks: BTreeSet<&str> = attempts.iter().filter(|a| pver.is_some() && a.pilot_version() == pver).map(|a| a.task.as_str()).collect();
+        let pilot_gov: Vec<GovernanceAttempt> = attempts.iter().filter(|a| pilot_tasks.contains(a.task.as_str())).map(raw_to_gov).collect();
+        let ev_changed = events.iter().any(|e| e.seq.get() > through && ev_tasks.contains(e.task.as_str()) && e.kind != "note");
+        (attempts, pilot_gov, ev_changed)
+    } else {
+        let mut pilot_tasks = Vec::<String>::new();
+        if let Some(pv) = pver {
+            let mut st = conn.prepare_cached(
+                "SELECT DISTINCT task FROM events WHERE project=?1 AND kind IN ('start','retry') AND json_valid(payload) AND json_extract(payload,'$.pilot_version')=?2",
+            )?;
+            for r in st.query_map(params![project, pv], |r| r.get::<_, String>(0))? { pilot_tasks.push(r?); }
+        }
+        let mut pilot_gov = Vec::new();
+        for t in &pilot_tasks {
+            let evs = query_events(conn, project, Some(t), None)?;
+            pilot_gov.extend(project_raw_attempts(&evs)?.iter().map(raw_to_gov));
+        }
+        let mut ev_changed = false;
+        if !ev_tasks.is_empty() {
+            let mut st = conn.prepare_cached("SELECT task FROM events WHERE project=?1 AND seq>?2 AND kind!='note'")?;
+            for r in st.query_map(params![project, through], |r| r.get::<_, String>(0))? {
+                if ev_tasks.contains(r?.as_str()) { ev_changed = true; break; }
+            }
+        }
+        (Vec::new(), pilot_gov, ev_changed)
+    };
     let pol = PilotPolicy {
         version: pver.and_then(|v| u64::try_from(v).ok()).unwrap_or(0), active: true, reason: None,
         algorithm: policy.str("algorithm").into(), runtime: policy.str("runtime").into(), through,
@@ -766,7 +860,7 @@ fn pilot_check_with_attempts(conn: &Connection, project: &str, actor: &str) -> R
 
 /// Checks invariants for any active pilot policy using an existing connection and rolls back if violated.
 pub(crate) fn pilot_check_conn(conn: &Connection, project: &str, actor: &str) -> Result<Value> {
-    Ok(pilot_check_with_attempts(conn, project, actor)?.0)
+    Ok(pilot_check_with_attempts(conn, project, actor, false)?.0)
 }
 
 /// Checks active pilot invariants and automatically rolls back if violated.
@@ -849,7 +943,7 @@ fn stamp_pilot_fields(map: &mut Map<String, Value>, policy: &Value, digest: Stri
 pub fn pilot_allocate(db: &mut HubDb, req: &PilotAllocateRequest<'_>) -> Result<Value> {
     let tx = db.transaction()?;
     let orig_dig = digest_value(req.data).map_err(|e| anyhow!("{e}"))?.to_hex();
-    let (policy, existing) = pilot_check_with_attempts(tx.conn(), req.project, req.actor)?;
+    let (policy, existing) = pilot_check_with_attempts(tx.conn(), req.project, req.actor, true)?;
     if !policy.bool("active") {
         tx.commit()?;
         return Ok(json!({ "held": true, "active": false, "reason": policy.get("reason").cloned().unwrap_or(json!("inactive")) }));
@@ -872,8 +966,11 @@ pub fn pilot_allocate(db: &mut HubDb, req: &PilotAllocateRequest<'_>) -> Result<
         bail!("duplicate pilot input or objective; resume the original task");
     }
     let pct = check_pilot_budget(&policy, req.capacity_percent)?;
-    let sample_byte = u64::from(digest_value(&json!([policy.str("manifest"), obj_str])).map_err(|e| anyhow!("{e}"))?.as_bytes()[31]);
-    let sampled = (sample_byte % 100) < policy.u64("percent").unwrap_or(0);
+    let sample_hash = digest_value(&json!([policy.str("manifest"), obj_str])).map_err(|e| anyhow!("{e}"))?;
+    let sb = sample_hash.as_bytes();
+    let sample_u64 = u64::from_be_bytes([sb[24], sb[25], sb[26], sb[27], sb[28], sb[29], sb[30], sb[31]]);
+    let pct_limit = u128::from(policy.u64("percent").unwrap_or(0).min(100));
+    let sampled = ((u128::from(sample_u64) * 100) >> 64) < pct_limit;
     let pick_key = if sampled { "candidate" } else { "baseline" };
     let pick = policy.get(pick_key).and_then(Value::as_array).filter(|a| a.len() == 2).ok_or_else(|| anyhow!("pilot policy missing {pick_key} setting"))?;
     let baseline = policy.get("baseline").and_then(Value::as_array).filter(|a| a.len() == 2).ok_or_else(|| anyhow!("pilot policy missing baseline setting"))?;

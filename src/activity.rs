@@ -76,17 +76,57 @@ pub fn child_lanes(tasks: &[ChildTask<'_>], parent_id: u32) -> Vec<ChildLane> {
 // ---- F12: partial streaming reply
 
 pub const PARTIAL_TAIL_BYTES: u64 = 256 * 1024;
+const MAX_RECEIPT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LISTED_RECEIPTS: usize = 500;
 enum Found { Whole(String), Delta(String) }
 
+fn maybe_reply_or_turn_line(line: &str) -> bool {
+    const HINTS: [&str; 8] = ["assistant", "agent_message", "delta", "message", "user", "USER_INPUT", "turn_started", "task_started"];
+    HINTS.iter().any(|h| line.contains(h))
+}
+
+fn is_user_turn_boundary(rec: &Value) -> bool {
+    let kind = rec["type"].as_str().unwrap_or("");
+    if kind == "USER_INPUT" || kind == "turn_started" { return true; }
+    if kind == "event_msg" {
+        if matches!(rec["payload"]["type"].as_str(), Some("user_message" | "task_started")) { return true; }
+    }
+    if kind == "response_item" && rec["payload"]["type"] == "message" && rec["payload"]["role"] == "user" {
+        let text = joined_texts(&rec["payload"]["content"]).unwrap_or_default();
+        let trimmed = text.trim_start();
+        return !trimmed.starts_with("# AGENTS.md instructions") && !trimmed.starts_with("<environment_context>");
+    }
+    let (role, msg_role) = (rec["role"].as_str().unwrap_or(""), rec["message"]["role"].as_str().unwrap_or(""));
+    if kind == "user" || role == "user" || msg_role == "user" {
+        if rec["isMeta"] == true { return false; }
+        let content = if rec["message"].is_object() { &rec["message"]["content"] } else { &rec["content"] };
+        if content.as_array().is_some_and(|items| items.iter().any(|i| i["type"] == "tool_result")) {
+            return false;
+        }
+        if joined_texts(content).is_some_and(|t| t.trim_start().starts_with("<task-notification>")) {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
 pub fn partial_reply(transcript_path: &Path, max_chars: usize) -> Option<String> {
-    if max_chars == 0 { return None; }
-    let (bytes, on_boundary) = read_tail_bytes(transcript_path, PARTIAL_TAIL_BYTES as usize).ok()?;
+    partial_reply_bounded(transcript_path, max_chars, PARTIAL_TAIL_BYTES as usize)
+}
+
+pub(crate) fn partial_reply_bounded(transcript_path: &Path, max_chars: usize, tail_bytes: usize) -> Option<String> {
+    if max_chars == 0 || tail_bytes == 0 { return None; }
+    let (bytes, on_boundary) = read_tail_bytes(transcript_path, tail_bytes).ok()?;
     let text = String::from_utf8_lossy(&bytes);
     let mut lines: Vec<&str> = text.lines().collect();
     if !on_boundary && !lines.is_empty() { lines.remove(0); }
     let mut deltas = Vec::new();
     for line in lines.iter().rev() {
-        let Ok(rec) = serde_json::from_str::<Value>(line.trim()) else { continue };
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !maybe_reply_or_turn_line(trimmed) { continue; }
+        let Ok(rec) = serde_json::from_str::<Value>(trimmed) else { continue };
+        if is_user_turn_boundary(&rec) { break; }
         match assistant_text(&rec) {
             Some(Found::Delta(p)) => deltas.push(p),
             Some(Found::Whole(w)) if deltas.is_empty() => if !w.trim().is_empty() { return clip_tail(&w, max_chars); },
@@ -162,13 +202,27 @@ pub fn list_receipts(state_dir: &Path) -> Result<Vec<ReceiptSummary>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("Could not read {}", dir.display())),
     };
-    let mut found = Vec::new();
+    let mut candidates = Vec::new();
     for entry in entries {
         let entry = entry?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
         if !is_receipt_name(&name) || !entry.file_type()?.is_file() { continue; }
-        let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        let parsed = fs::read_to_string(entry.path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        let meta = entry.metadata().ok();
+        let bytes = meta.as_ref().map_or(0, |m| m.len());
+        let mtime = meta.and_then(|m| m.modified().ok());
+        candidates.push((mtime, name, entry.path(), bytes));
+    }
+    if candidates.len() > MAX_LISTED_RECEIPTS {
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        candidates.truncate(MAX_LISTED_RECEIPTS);
+    }
+    let mut found = Vec::with_capacity(candidates.len());
+    for (_, name, path, bytes) in candidates {
+        if bytes > MAX_RECEIPT_BYTES {
+            found.push(ReceiptSummary { name, kind: "too_large".to_owned(), outcome: String::new(), provider: String::new(), model: String::new(), started: 0, bytes });
+            continue;
+        }
+        let parsed = fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
         let s = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_owned();
         found.push(match parsed {
             Some(v) if v.is_object() => ReceiptSummary { kind: s(&v, "kind"), outcome: s(&v, "outcome"), provider: s(&v, "provider"), model: s(&v, "model"), started: v["started"].as_i64().unwrap_or(0), name, bytes },
@@ -186,6 +240,8 @@ pub fn read_receipt(state_dir: &Path, name: &str) -> Result<Value> {
     let real = dir.join(name).canonicalize().with_context(|| format!("No receipt {name}"))?;
     ensure!(real.starts_with(&real_dir) && real.parent() == Some(real_dir.as_path()), "The receipt {name} is outside {}", dir.display());
     ensure!(real.is_file(), "The receipt {name} is not a file");
+    let len = fs::metadata(&real).with_context(|| format!("Could not stat the receipt {name}"))?.len();
+    ensure!(len <= MAX_RECEIPT_BYTES, "The receipt {name} is too large ({len} bytes)");
     let value: Value = serde_json::from_str(&fs::read_to_string(&real).with_context(|| format!("Could not read the receipt {name}"))?).with_context(|| format!("The receipt {name} is not JSON"))?;
     ensure!(value.is_object(), "The receipt {name} is not a JSON object");
     Ok(value)
@@ -301,8 +357,16 @@ pub fn load_tombstones(state_dir: &Path) -> Result<Vec<OutcomeTombstone>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("Could not read {}", path.display())),
     };
-    text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty())
-        .map(|(i, l)| serde_json::from_str(l.trim()).with_context(|| format!("{} line {} is not a tombstone", path.display(), i + 1))).collect()
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() { continue; }
+        match serde_json::from_str::<OutcomeTombstone>(trimmed) {
+            Ok(stone) => out.push(stone),
+            Err(err) => eprintln!("entomatica: skipping corrupt tombstone in {} line {}: {err}", path.display(), i + 1),
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Default, Clone, Copy, Serialize)]

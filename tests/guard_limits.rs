@@ -2,7 +2,7 @@
 //! hold the rules are included by their paths, with no board, provider, network or process.
 #![allow(dead_code)]
 
-use entomatica::{fence, prune};
+use entomatica::{fence, prune, util};
 #[path = "../src/limits/rules.rs"]
 mod rules;
 #[path = "../src/subagent_hooks.rs"]

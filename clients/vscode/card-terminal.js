@@ -263,6 +263,11 @@ class CardTerminalHost {
 
   stop(webview, id) { const s = this.pages.get(webview), e = s?.get(id); if (e) { s.delete(id); e.session.close(); } }
   detach(webview) { const s = this.pages.get(webview); if (s) { this.pages.delete(webview); for (const { session } of s.values()) session.close(); } }
+  liveChildren() {
+    const out = [];
+    for (const s of this.pages.values()) for (const { session } of s.values()) if (session.child && !session.ended) out.push(session.child);
+    return out;
+  }
   dispose() { for (const w of [...this.pages.keys()]) this.detach(w); }
 }
 

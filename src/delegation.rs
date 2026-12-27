@@ -66,6 +66,17 @@ pub fn auto_delegate_limits(db: &Board) -> Limits {
     Limits { open: parse_limit(map.get("open"), None), total: parse_limit(map.get("total"), None), depth: parse_limit(map.get("depth"), Some(MOST_DEPTH)), running: parse_limit(map.get("running"), None) }
 }
 pub fn width(permission: &str) -> u32 { match permission.trim() { "plan" => 0, "edits" => 2, "auto" => 3, "bypass" => 4, _ => 1 } }
+
+/// Returns `true` if `asked` widens beyond `ceiling`. Switching from an explicit non-bypass
+/// permission to provider default (`""`) is treated as widening because provider defaults can be
+/// broader (e.g. Claude `defaultMode: "bypassPermissions"`).
+pub fn widens(asked: &str, ceiling: &str) -> bool {
+    let (a, c) = (asked.trim(), ceiling.trim());
+    if a == c { return false; }
+    if a.is_empty() && !c.is_empty() && c != "bypass" { return true; }
+    width(a) > width(c)
+}
+
 fn said(p: &str) -> String { let t = p.trim(); if t.is_empty() { "the provider's own default".to_owned() } else { t.to_owned() } }
 fn grant(db: &Connection, id: u32) -> Result<Option<Grant>> {
     Ok(fact(db, id, "delegation")?.and_then(|t| serde_json::from_str::<Grant>(&t).ok()).filter(|g| !g.auto || on_by_default(db)))
@@ -112,7 +123,7 @@ pub(crate) fn descendants(all: &[(u32, Option<u32>, String)], id: u32) -> Vec<(u
     descendants_from(&children_index(all), id)
 }
 
-fn opened_under(db: &Connection, holder: u32) -> Result<Vec<(u32, String, u32)>> {
+pub(super) fn opened_under(db: &Connection, holder: u32) -> Result<Vec<(u32, String, u32)>> {
     const SQL: &str = "WITH RECURSIVE tree(id,state,depth) AS (\
         SELECT id,state,1 FROM tasks WHERE parent=?1 AND id!=?1 \
         UNION SELECT t.id,t.state,tree.depth+1 FROM tasks t JOIN tree ON t.parent=tree.id WHERE tree.depth<64 AND t.id!=?1\
@@ -158,13 +169,50 @@ pub(super) fn admit(db: &Connection, parent_id: u32, opener: u32, permission: Op
         g.total, if g.total == 1 { "" } else { "s" }, g.total, g.opened);
     let theirs: String = db.query_row("SELECT permission FROM tasks WHERE id=?1", [parent_id], |r| r.get(0))?;
     let perm = match permission.map(str::trim) {
-        Some(a) if width(a) > width(&theirs) => bail!("A task opened under delegation starts with a permission no wider than its parent's, and #{parent_id} has {}. Nothing was added", said(&theirs)),
-        Some(a) if width(a) > width(&own) => bail!("A task opened under delegation starts with a permission no wider than that of the task whose session opens it, and #{opener} has {}. Nothing was added", said(&own)),
+        Some(a) if widens(a, &theirs) => bail!("A task opened under delegation starts with a permission no wider than its parent's, and #{parent_id} has {}. Nothing was added", said(&theirs)),
+        Some(a) if widens(a, &own) => bail!("A task opened under delegation starts with a permission no wider than that of the task whose session opens it, and #{opener} has {}. Nothing was added", said(&own)),
         Some(a) => a.to_owned(),
-        None if width(&own) < width(&theirs) => own,
+        None if widens(&theirs, &own) => own,
         None => theirs,
     };
     Ok(Some((holder_id, perm)))
+}
+
+/// Enforces non-widening permission inheritance whenever a task is added from a session (`opener`),
+/// even if the target parent has no active delegation grant (prevents narrowing escape).
+pub(super) fn check_permission_ceiling(db: &Connection, opener: u32, parent_id: Option<u32>, permission: Option<&str>) -> Result<String> {
+    let own: String = db.query_row("SELECT permission FROM tasks WHERE id=?1", [opener], |r| r.get(0))
+        .optional()?.with_context(|| format!("Task #{opener}, whose session asks, is not on this board. Nothing was added"))?;
+    let theirs: Option<String> = match parent_id {
+        Some(p) => db.query_row("SELECT permission FROM tasks WHERE id=?1", [p], |r| r.get(0)).optional()?,
+        None => None,
+    };
+    let perm = match permission.map(str::trim) {
+        Some(a) if widens(a, &own) => bail!(
+            "Only the user can give a task a wider permission than this session's own task has, which is {}. Nothing was added",
+            said(&own)
+        ),
+        Some(a) if theirs.as_deref().is_some_and(|t| widens(a, t)) => bail!(
+            "A task opened from a session starts with a permission no wider than its parent's, and #{} has {}. Nothing was added",
+            parent_id.unwrap_or(0),
+            said(theirs.as_deref().unwrap_or_default())
+        ),
+        Some(a) => a.to_owned(),
+        None => match theirs {
+            Some(t) if widens(&own, &t) => t,
+            _ => own,
+        },
+    };
+    Ok(perm)
+}
+
+pub(super) fn may_run_tx(db: &Connection, caller: u32) -> Result<()> {
+    let kept = grant(db, caller)?.context("The grant was taken back")?;
+    let limit = kept.at_once(capacity(db)?);
+    let running = opened_under(db, caller)?.iter().filter(|(_, s, _)| matches!(s.as_str(), "starting" | "running")).count();
+    ensure!(running < limit as usize, "#{caller}'s delegation lets {limit} task{} opened under it run at once (running limit {limit}), and {running} {}. Nothing was started",
+        if limit == 1 { "" } else { "s" }, if running == 1 { "does" } else { "do" });
+    Ok(())
 }
 
 pub(super) fn admitted(db: &Connection, opener: u32, holder_id: u32, id: u32, title: &str) -> Result<()> {
@@ -282,14 +330,14 @@ impl Board {
     }
 
     pub fn delegator(&mut self, caller: u32, target: u32) -> Result<bool> {
-        if grant(&self.db, caller)?.is_some() { return Ok(true); }
+        if holder(&self.db, caller)?.is_some() { return Ok(self.below(caller, target)?); }
         if !auto_delegate_enabled(self) || !self.below(caller, target)? { return Ok(false); }
         self.maybe_auto_delegate(caller)?;
         Ok(true)
     }
 
     pub fn acting(&self, caller: u32, target: u32, what: &str) -> Result<()> {
-        ensure!(grant(&self.db, caller)?.is_some() || auto_delegate_enabled(self),
+        ensure!(holder(&self.db, caller)?.is_some() || auto_delegate_enabled(self),
             "Only the user {what}, unless the user lets task #{caller} delegate with  entomatica delegate {caller}. From a session, leave a message with  entomatica send ID --text ...");
         ensure!(target != caller,
             "Task #{caller} is this session's own task, and delegation reaches only the tasks it opened. Only the user {what} on it. Nothing was changed");
@@ -300,14 +348,7 @@ impl Board {
         Ok(())
     }
 
-    pub fn may_run(&self, caller: u32) -> Result<()> {
-        let kept = grant(&self.db, caller)?.context("The grant was taken back")?;
-        let limit = kept.at_once(capacity(&self.db)?);
-        let running = opened_under(&self.db, caller)?.iter().filter(|(_, s, _)| matches!(s.as_str(), "starting" | "running")).count();
-        ensure!(running < limit as usize, "#{caller}'s delegation lets {limit} task{} opened under it run at once (running limit {limit}), and {running} {}. Nothing was started",
-            if limit == 1 { "" } else { "s" }, if running == 1 { "does" } else { "do" });
-        Ok(())
-    }
+    pub fn may_run(&self, caller: u32) -> Result<()> { may_run_tx(&self.db, caller) }
 
     pub fn acted(&self, actor: u32, target: u32, mine: &str, theirs: &str) -> Result<()> { both(&self.db, actor, target, mine, theirs) }
 

@@ -30,6 +30,8 @@ const LIMIT: Duration = Duration::from_secs(90);
 const MOST_OUTPUT: u64 = 1 << 20;
 const MOST_KEPT: u64 = 16 << 20;
 const MOST_ERRORS: u64 = 64 << 10;
+const MOST_DISPLAY_CHARS: usize = 8_000;
+const MOST_ERR_DISPLAY_CHARS: usize = 4_000;
 const QUIET: Duration = Duration::from_secs(15);
 const PROMPT_CUT: usize = 5000;
 const REPLY_CUT: usize = 800;
@@ -75,12 +77,12 @@ pub(crate) fn provider_of(named: Option<&str>, default: &str, what: &str) -> Res
 }
 
 pub(crate) fn model_of(provider: &str, name: &str) -> Result<(String, Option<String>)> {
-    ensure!(!name.is_empty() && !name.chars().any(|c| c.is_control() || c.is_whitespace()), "A model is one name, such as haiku");
+    ensure!(!name.is_empty() && !name.starts_with('-') && !name.chars().any(|c| c.is_control() || c.is_whitespace()), "A model is one name, such as haiku");
     Ok(models::resolve(provider, name, models::kept().unwrap_or_default().get(provider)))
 }
 
 pub(crate) fn effort_of(effort: &str) -> Result<String> {
-    ensure!(!effort.is_empty() && effort.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "An effort is one word, such as low or high");
+    ensure!(!effort.is_empty() && !effort.starts_with('-') && effort.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "An effort is one word, such as low or high");
     Ok(effort.to_owned())
 }
 
@@ -266,7 +268,16 @@ fn run(call: &Call, prog: &Path, args: &[String], folder: &Path, screen: &Shared
     } else {
         (collect(stdout, MOST_OUTPUT), collect(stderr, MOST_ERRORS))
     };
-    if let Some(mut inp) = child.stdin.take() { let sent = call.sent.clone(); thread::spawn(move || { let _ = inp.write_all(sent.as_bytes()); }); }
+    let writer_rx = child.stdin.take().map(|mut inp| {
+        let sent = call.sent.clone();
+        let (tx, rx) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let _ = inp.write_all(sent.as_bytes());
+            drop(inp);
+            let _ = tx.send(());
+        });
+        rx
+    });
     let (began, deadline) = (Instant::now(), Instant::now() + call.limit);
     let (code, timed_out, stopped) = loop {
         if let Some(st) = child.try_wait()? { break (st.code(), false, false); }
@@ -275,6 +286,7 @@ fn run(call: &Call, prog: &Path, args: &[String], folder: &Path, screen: &Shared
         if screen.lock().is_ok_and(|s| s.last.elapsed() >= QUIET) { put(screen, &format!("Still waiting for the answer: {} so far.", took(began.elapsed())), true); }
         thread::sleep(Duration::from_millis(50));
     };
+    if let Some(rx) = writer_rx { let _ = rx.recv_timeout(Duration::from_secs(2)); }
     let take = |rx: mpsc::Receiver<(Vec<u8>, bool)>| rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
     let ((out, too_long), (errors, _)) = (take(out), take(errors));
     Ok(Ran { code, out: String::from_utf8_lossy(&out).into_owned(), errors: String::from_utf8_lossy(&errors).into_owned(), timed_out, stopped, too_long })
@@ -331,7 +343,7 @@ pub(crate) fn ask(db: &Board, call: &Call, asking: &str, tag: &str, extra: Value
     let (calling, codex, helpers) = (who(&call.provider), call.provider == "codex", db.state_dir().join("helpers"));
     fs::create_dir_all(&helpers)?;
     let folder = new_folder(&db.project)?;
-    let schema = PathBuf::from(format!("{}-schema.json", folder.display()));
+    let schema = folder.join("schema.json");
     let (args, along) = command_line(call, &schema, &home);
     println!("Asking {calling} {} at {} effort on {sign_in} {asking}. No tools, no saved conversation.", call.model, call.effort);
     if let Some(note) = &call.note { println!("{note}"); }
@@ -358,7 +370,7 @@ pub(crate) fn ask(db: &Board, call: &Call, asking: &str, tag: &str, extra: Value
     println!("Waiting for the answer, for at most {}.{} Ctrl+C ends it.", span(call.limit), if call.stream { " What the model writes is shown as it comes." } else { "" });
     let screen: Shared = Arc::new(Mutex::new(Screen { mid_line: false, last: Instant::now() }));
     let ran = (if codex { fs::write(&schema, call.schema).map_err(anyhow::Error::from) } else { Ok(()) }).and_then(|()| run(call, &prog, &args, &folder, &screen));
-    let (_d, _s) = (fs::remove_dir_all(&folder), fs::remove_file(&schema));
+    let _ = fs::remove_dir_all(&folder);
     end_line(&screen);
 
     println!("\nAnswer:");
@@ -369,8 +381,14 @@ pub(crate) fn ask(db: &Board, call: &Call, asking: &str, tag: &str, extra: Value
             match &found {
                 Ok(v) if call.stream => println!("{}", serde_json::to_string_pretty(v).unwrap_or_default()),
                 _ => {
-                    println!("{}", if ran.out.trim().is_empty() { "(nothing)" } else { ran.out.trim_end() });
-                    if !call.stream && !ran.errors.trim().is_empty() { println!("\nIts error output:\n{}", ran.errors.trim_end()); }
+                    if ran.out.trim().is_empty() {
+                        println!("(nothing)");
+                    } else {
+                        println!("{}", truncate_chars(ran.out.trim_end(), MOST_DISPLAY_CHARS, "\n… (output truncated)"));
+                    }
+                    if !call.stream && !ran.errors.trim().is_empty() {
+                        println!("\nIts error output:\n{}", truncate_chars(ran.errors.trim_end(), MOST_ERR_DISPLAY_CHARS, "\n… (error output truncated)"));
+                    }
                 }
             }
             let last_err = ran.errors.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_owned();

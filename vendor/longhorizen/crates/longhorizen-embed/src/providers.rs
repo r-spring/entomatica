@@ -41,7 +41,7 @@ pub fn read_tail_utf8(path: &Path, max_bytes: usize) -> Option<String> {
     let start = if truncated { len - cap } else { 0 };
     if start > 0 { file.seek(SeekFrom::Start(start)).ok()?; }
     let mut buf = Vec::with_capacity(usize::try_from(len.saturating_sub(start)).unwrap_or(max_bytes).min(max_bytes));
-    file.read_to_end(&mut buf).ok()?;
+    file.take(cap).read_to_end(&mut buf).ok()?;
     let slice = if truncated {
         buf.iter().position(|&b| b == b'\n').map_or(&buf[..], |pos| &buf[pos.saturating_add(1)..])
     } else {
@@ -88,11 +88,13 @@ fn read_provider_file(provider: &str, path: &Path) -> Option<ProviderUsage> {
 }
 
 fn read_full_capped(path: &Path, max_bytes: usize) -> Option<String> {
-    let mut file = File::open(path).ok()?;
+    let file = File::open(path).ok()?;
+    let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     let len = file.metadata().ok()?.len();
-    if len > u64::try_from(max_bytes).unwrap_or(u64::MAX) { return None; }
+    if len > cap { return None; }
     let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-    file.read_to_end(&mut buf).ok()?;
+    file.take(cap.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes { return None; }
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 

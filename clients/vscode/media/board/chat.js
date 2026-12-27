@@ -35,7 +35,9 @@
   root.BoardChat = api;
   if (typeof document === 'undefined' || typeof el !== 'function' || typeof boardUi !== 'object') return;
 
-  let cbExtraTargets = [], cbLastListSig = '', cbLastOpen = false, cbLastParentSig = '', cbFailedError = '';
+  let cbExtraTargets = [], cbLastListSig = '', cbLastMsgsRef = null, cbLastOpen = false, cbLastParentSig = '', cbFailedError = '';
+  const CB_RENDER_CAP = 200;
+  const cbCapNote = el('div', { cls: 'cb-empty cb-cap', hidden: true });
   const cbParents = () => parentCards(state.tasks), cbMsgs = () => (Array.isArray(state.chat) ? state.chat : []);
   const cbTime = (at) => stamp(typeof at === 'number' ? at * 1000 : at), cbTitle = (t) => t.title || `Card ${t.id}`;
   const cbSelected = () => (cbTargetSelect.value ? [cbTargetSelect.value, ...cbExtraTargets.filter((id) => id && id !== cbTargetSelect.value)] : []);
@@ -105,27 +107,46 @@
     if (valid.length) { cbTargetSelect.value = valid[0]; cbExtraTargets = valid.slice(1); } else { cbExtraTargets = []; if (!m.priority) cbTargetSelect.value = ''; }
     cbSyncFormState(); if (boardUi.chatOpen && !cbDrawer.hidden) cbInput.focus();
   }
-  const cbOpenLink = (id) => { cbCloseDrawer(); openCard(String(id)); };
+  const cbOpenLink = (id) => { if (openCard(String(id))) cbCloseDrawer(); else announce('Card no longer exists.'); };
+  const cbMsgSig = (m) => `${m.id}|${m.at}|${m.from}|${m.fromTitle || ''}|${Array.isArray(m.to) ? m.to.join(',') : m.to}|${m.toTitles ? rawHash(m.toTitles) : ''}|${m.priority ? 1 : 0}|${m.text}`;
+  const cbRenderMsg = (m) => el('article', { cls: m.priority ? 'cb-msg pri' : 'cb-msg' },
+    el('div', { cls: 'cb-msg-head' },
+      m.from === 'user' ? el('span', { cls: 'cb-from', text: 'You' }) : el('button', { type: 'button', cls: 'cb-link', title: 'Open card', onclick: () => cbOpenLink(m.from) }, m.fromTitle || m.from),
+      el('span', { cls: 'cb-arrow', text: '\u2192' }),
+      m.to === 'all' || !Array.isArray(m.to) ? el('span', { cls: 'cb-to-all', text: 'All' })
+        : m.to.flatMap((id, i) => [i ? ', ' : null, el('button', { type: 'button', cls: 'cb-link', title: 'Open target card', onclick: () => cbOpenLink(id) }, m.toTitles?.[id] || id)]),
+      m.priority ? el('span', { cls: 'cb-pri-pill', text: 'Priority' }) : null,
+      el('span', { cls: 'cb-time', text: m.at ? cbTime(m.at) : '' })),
+    el('div', { cls: 'cb-text', text: m.text }));
   function cbRenderMessages(msgs, jump) {
-    const sig = JSON.stringify(msgs.map((m) => [m.id, m.at, m.from, m.fromTitle, m.to, m.toTitles, m.priority, m.text]));
-    if (sig === cbLastListSig) { if (jump) cbList.scrollTop = cbList.scrollHeight; return; }
-    const nearBottom = cbList.scrollHeight - cbList.clientHeight - cbList.scrollTop < 48;
-    cbLastListSig = sig; setText(cbCount, msgs.length ? `${msgs.length}` : '');
-    if (!msgs.length) { cbList.replaceChildren(cbEmpty); return; }
-    cbList.replaceChildren(...msgs.map((m) => el('article', { cls: m.priority ? 'cb-msg pri' : 'cb-msg' },
-      el('div', { cls: 'cb-msg-head' },
-        m.from === 'user' ? el('span', { cls: 'cb-from', text: 'You' }) : el('button', { type: 'button', cls: 'cb-link', title: 'Open card', onclick: () => cbOpenLink(m.from) }, m.fromTitle || m.from),
-        el('span', { cls: 'cb-arrow', text: '\u2192' }),
-        m.to === 'all' || !Array.isArray(m.to) ? el('span', { cls: 'cb-to-all', text: 'All' })
-          : m.to.flatMap((id, i) => [i ? ', ' : null, el('button', { type: 'button', cls: 'cb-link', title: 'Open target card', onclick: () => cbOpenLink(id) }, m.toTitles?.[id] || id)]),
-        m.priority ? el('span', { cls: 'cb-pri-pill', text: 'Priority' }) : null,
-        el('span', { cls: 'cb-time', text: m.at ? cbTime(m.at) : '' })),
-      el('div', { cls: 'cb-text', text: m.text }))));
-    if (jump || nearBottom) cbList.scrollTop = cbList.scrollHeight;
+    if (msgs === cbLastMsgsRef && !jump) return;
+    if (msgs !== cbLastMsgsRef) {
+      const sig = `${msgs.length}:${msgs[0]?.id || ''}:${msgs[msgs.length - 1]?.id || ''}:${msgs.map(cbMsgSig).join('\x1e')}`;
+      cbLastMsgsRef = msgs;
+      if (sig === cbLastListSig) { if (jump) cbList.scrollTop = cbList.scrollHeight; return; }
+      const nearBottom = cbList.scrollHeight - cbList.clientHeight - cbList.scrollTop < 48;
+      cbLastListSig = sig; setText(cbCount, msgs.length ? `${msgs.length}` : '');
+      if (!msgs.length) { cbList._rk = new Map(); cbList.replaceChildren(cbEmpty); return; }
+      const capped = msgs.length > CB_RENDER_CAP, shown = capped ? msgs.slice(-CB_RENDER_CAP) : msgs;
+      if (capped) {
+        setText(cbCapNote, `Showing latest ${CB_RENDER_CAP} of ${msgs.length} messages.`);
+        cbCapNote.hidden = false;
+        if (cbCapNote.parentNode !== cbList) cbList.prepend(cbCapNote);
+      } else {
+        cbCapNote.hidden = true;
+        if (cbCapNote.parentNode === cbList) cbCapNote.remove();
+      }
+      if (cbEmpty.parentNode === cbList) cbEmpty.remove();
+      if (typeof reconcileKeyed === 'function') reconcileKeyed(cbList, shown, (m, i) => String(m.id ?? i), cbMsgSig, cbRenderMsg, capped ? cbCapNote : null);
+      else cbList.replaceChildren(...(capped ? [cbCapNote] : []), ...shown.map(cbRenderMsg));
+      if (jump || nearBottom) cbList.scrollTop = cbList.scrollHeight;
+    } else if (jump) {
+      cbList.scrollTop = cbList.scrollHeight;
+    }
   }
   function cbOpenDrawer() {
     const msgs = cbMsgs(), lastId = msgs.length ? msgs[msgs.length - 1].id : boardUi.chatSeenId;
-    setUi({ chatOpen: true, ...(lastId ? { chatSeenId: lastId } : {}) });
+    setUi({ ...overlayResetPatch('chat'), chatOpen: true, ...(lastId ? { chatSeenId: lastId } : {}) });
     requestAnimationFrame(() => { if (!cbDrawer.hidden) cbInput.focus(); });
   }
   function cbCloseDrawer({ away = false } = {}) { if (boardUi.chatOpen) { setUi({ chatOpen: false }); if (isShown(cbTopBtn)) focusBack(cbTopBtn, away); } }

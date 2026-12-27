@@ -39,12 +39,23 @@ fn read_jsonl_file(path: &Path) -> Result<Vec<Value>> {
         .collect()
 }
 
+fn is_safe_task_segment(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && !name.contains(['/', '\\', ':', '\0'])
+}
+
 fn imported_rows(root: &Path) -> Result<Vec<(String, String, Value)>> {
     let rows = read_jsonl_file(&root.join("reviews.jsonl"))?;
     let (mut task_seq, mut out) = (BTreeMap::<String, usize>::new(), Vec::with_capacity(rows.len()));
     for (i, r) in rows.iter().enumerate() {
         let obj = r.as_object().ok_or_else(|| anyhow!("reviews.jsonl row {i} must be an object"))?;
         let task_name = obj.opt_str("task").ok_or_else(|| anyhow!("reviews.jsonl row {i} missing task"))?;
+        if !is_safe_task_segment(task_name) {
+            bail!("reviews.jsonl row {i} has unsafe task name");
+        }
         let count = task_seq.entry(task_name.into()).or_insert(0);
         *count = count.saturating_add(1);
         let worker_file = root.join(format!("{task_name}-{count}.json"));
@@ -146,6 +157,9 @@ pub fn reconcile_legacy(db: &mut HubDb, project: &str, source: Option<&Path>, pi
         if orig.task != *task || orig.data != *data { bail!("original review changed since sync; no attachment made"); }
         if data.opt_str("cohort") != Some("production") { continue; }
         let name = task.strip_prefix("legacy/production/").unwrap_or(task);
+        if !is_safe_task_segment(name) {
+            bail!("unsafe legacy task name in archive");
+        }
         let cnt = counts.entry(name.into()).or_insert(0);
         *cnt = cnt.saturating_add(1);
         let file_name = format!("{name}-{cnt}.json");

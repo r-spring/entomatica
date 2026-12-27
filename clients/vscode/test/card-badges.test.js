@@ -317,8 +317,8 @@ test('Wave 3 regressions: card.js, board.js, core.js, and attribution headers', 
 
   assert.match(cardSrc, /onCarryOn: mayCarryOn\(t\) \? \(\) => openCarryOn\(/);
   assert.match(cardSrc, /onOpenTask:\s*\(kidId\)\s*=>\s*openCard\(String\(kidId\)\)/);
-  assert.match(cardSrc, /const parsedGoal = goalData[\s\S]*BoardGoalBadge\.parseGoalFact\(goalData\)/);
-  assert.match(cardSrc, /objective:\s*parsedGoal\.objective/);
+  assert.match(cardSrc, /const pg = goalData[\s\S]*BoardGoalBadge\.parseGoalFact\(goalData\)/);
+  assert.match(cardSrc, /objective:\s*pg\.objective/);
   assert.match(cardSrc, /function disposeCardTerminals\(\)/);
 
   assert.match(boardSrc, /disposeCardTerminals\(\)/);

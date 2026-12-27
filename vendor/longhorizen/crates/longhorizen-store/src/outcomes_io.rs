@@ -1,8 +1,10 @@
 //! Atomic filesystem helpers and `outcomes/*.json` ingestion matching `hub_io.py`.
 
-use std::fs;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use longhorizen_core::canonical_json::digest_value;
@@ -91,7 +93,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
-/// Writes `bytes` to `path` only if `path` does not already exist (no-clobber via hard link).
+/// Writes `bytes` to `path` only if `path` does not already exist (no-clobber via hard link, falling back to `create_new`).
 pub fn write_once(path: &Path, bytes: &[u8]) -> Result<bool> {
     if path.exists() { return Ok(false); }
     let tmp = write_temp_synced(path, bytes)?;
@@ -100,6 +102,20 @@ pub fn write_once(path: &Path, bytes: &[u8]) -> Result<bool> {
     match link_res {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            match OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                        drop(f);
+                        let _ = fs::remove_file(path);
+                        return Err(e).with_context(|| format!("failed to write {}", path.display()));
+                    }
+                    Ok(true)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(e) => Err(e).with_context(|| format!("failed to create {}", path.display())),
+            }
+        }
         Err(err) => Err(err).with_context(|| format!("failed to hard-link {}", path.display())),
     }
 }
@@ -232,11 +248,52 @@ fn is_same_submission(prior: &[EventRecord], start: &Value, submit_no_ref: &Valu
     (same, same_card)
 }
 
-/// Scans `outcomes_dir` for `*.json` receipts and ingests them into `db` under project `"longhorizen"`.
+fn receipt_file_sig(meta: &fs::Metadata) -> (i64, i64) {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
+    let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+    (mtime_ns, size)
+}
+
+fn ensure_ingested_table(db: &HubDb) -> Result<()> {
+    db.conn().execute_batch(
+        "CREATE TABLE IF NOT EXISTS ingested_receipts (filename TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL);",
+    )?;
+    Ok(())
+}
+
+/// Ingests a single receipt JSON file into `db` under project `"longhorizen"`, bypassing the directory cursor.
+pub fn ingest_single_outcome(db: &mut HubDb, receipt_path: &Path) -> Result<CollectSummary> {
+    ensure_ingested_table(db)?;
+    let mut totals = CollectSummary::default();
+    let meta = match fs::symlink_metadata(receipt_path) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
+        _ => {
+            totals.files = 1;
+            totals.invalid = 1;
+            return Ok(totals);
+        }
+    };
+    let (mtime_ns, size) = receipt_file_sig(&meta);
+    let fname = receipt_path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+    ingest_outcome_entries(db, vec![(receipt_path.to_path_buf(), fname, mtime_ns, size)], &mut totals)?;
+    Ok(totals)
+}
+
+/// Scans `outcomes_dir` for new or modified `*.json` receipts and ingests them into `db` under project `"longhorizen"`.
 pub fn collect_card_outcomes(db: &mut HubDb, outcomes_dir: &Path) -> Result<CollectSummary> {
     if !outcomes_dir.is_dir() {
         return Ok(CollectSummary { status: Some("No local Entomatical outcome directory".into()), ..Default::default() });
     }
+    ensure_ingested_table(db)?;
+    let seen: HashMap<String, (i64, i64)> = {
+        let mut stmt = db.conn().prepare_cached("SELECT filename, mtime_ns, size FROM ingested_receipts")?;
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))))?
+            .collect::<rusqlite::Result<_>>()?
+    };
     let mut paths: Vec<PathBuf> = fs::read_dir(outcomes_dir)
         .with_context(|| format!("failed to read {}", outcomes_dir.display()))?
         .collect::<std::io::Result<Vec<_>>>()?
@@ -246,12 +303,42 @@ pub fn collect_card_outcomes(db: &mut HubDb, outcomes_dir: &Path) -> Result<Coll
         .collect();
     paths.sort();
 
-    let (mut totals, mut pending_writes) = (CollectSummary::default(), Vec::new());
+    let (mut totals, mut entries) = (CollectSummary::default(), Vec::new());
     for path in paths {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            totals.files = totals.files.saturating_add(1);
+            totals.invalid = totals.invalid.saturating_add(1);
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            totals.files = totals.files.saturating_add(1);
+            totals.invalid = totals.invalid.saturating_add(1);
+            continue;
+        }
+        let (mtime_ns, size) = receipt_file_sig(&meta);
+        let fname = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+        if mtime_ns > 0 && let Some(ref f) = fname && seen.get(f) == Some(&(mtime_ns, size)) {
+            totals.files = totals.files.saturating_add(1);
+            totals.unchanged = totals.unchanged.saturating_add(1);
+            continue;
+        }
+        entries.push((path, fname, mtime_ns, size));
+    }
+    if entries.is_empty() { return Ok(totals); }
+    ingest_outcome_entries(db, entries, &mut totals)?;
+    Ok(totals)
+}
+
+fn ingest_outcome_entries(
+    db: &mut HubDb,
+    entries: Vec<(PathBuf, Option<String>, i64, i64)>,
+    totals: &mut CollectSummary,
+) -> Result<()> {
+    let mut pending_writes = Vec::new();
+    let mut cursor_updates: Vec<(String, i64, i64)> = Vec::new();
+    for (path, fname, mtime_ns, size) in entries {
         totals.files = totals.files.saturating_add(1);
         let parsed = (|| -> Result<(OutcomeDisposition, RawOutcomeReceipt, Value)> {
-            let meta = fs::symlink_metadata(&path)?;
-            if meta.file_type().is_symlink() || !meta.is_file() { bail!("expected a local regular file"); }
             let value = read_json_bom(&path)?;
             let raw = parse_outcome_json_value(&value)?;
             let stem = path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| anyhow!("invalid stem"))?;
@@ -263,6 +350,7 @@ pub fn collect_card_outcomes(db: &mut HubDb, outcomes_dir: &Path) -> Result<Coll
         };
         let OutcomeDisposition::Ingest(prep) = disp else {
             totals.unfinished = totals.unfinished.saturating_add(1);
+            if let Some(f) = fname && mtime_ns > 0 { cursor_updates.push((f, mtime_ns, size)); }
             continue;
         };
         let (start, submit_no_ref) = (build_start_payload(&raw, &prep), build_submit_payload(&prep, &raw_value));
@@ -272,14 +360,18 @@ pub fn collect_card_outcomes(db: &mut HubDb, outcomes_dir: &Path) -> Result<Coll
             if !same && !same_card { totals.conflict = totals.conflict.saturating_add(1); continue; }
             let needs_patch = !same && build_late_patch(&prior, &prep, &submit_no_ref)?.is_some();
             let needs_review = prep.human_review.is_some() && !prior.iter().any(|e| e.kind == "review");
-            if !needs_patch && !needs_review { totals.unchanged = totals.unchanged.saturating_add(1); continue; }
+            if !needs_patch && !needs_review {
+                totals.unchanged = totals.unchanged.saturating_add(1);
+                if let Some(f) = fname && mtime_ns > 0 { cursor_updates.push((f, mtime_ns, size)); }
+                continue;
+            }
         }
-        pending_writes.push((*prep, start, submit_no_ref));
+        pending_writes.push((*prep, start, submit_no_ref, fname, mtime_ns, size));
     }
-    if pending_writes.is_empty() { return Ok(totals); }
+    if pending_writes.is_empty() && cursor_updates.is_empty() { return Ok(()); }
 
     let tx = db.transaction()?;
-    for (prep, start, mut submit_no_ref) in pending_writes {
+    for (prep, start, mut submit_no_ref, fname, mtime_ns, size) in pending_writes {
         let (task, actor) = (&prep.task_key, format!("card/{}", prep.card_id));
         let prior = db.history("longhorizen", Some(task), None)?;
         if !prior.is_empty() {
@@ -304,6 +396,7 @@ pub fn collect_card_outcomes(db: &mut HubDb, outcomes_dir: &Path) -> Result<Coll
             } else {
                 totals.unchanged = totals.unchanged.saturating_add(1);
             }
+            if let Some(f) = fname && mtime_ns > 0 { cursor_updates.push((f, mtime_ns, size)); }
             continue;
         }
         let start_seq = db.record("longhorizen", &actor, &format!("{task}/start"), "start", &start)?;
@@ -315,7 +408,17 @@ pub fn collect_card_outcomes(db: &mut HubDb, outcomes_dir: &Path) -> Result<Coll
         } else {
             totals.pending = totals.pending.saturating_add(1);
         }
+        if let Some(f) = fname && mtime_ns > 0 { cursor_updates.push((f, mtime_ns, size)); }
+    }
+    if !cursor_updates.is_empty() {
+        let mut stmt = tx.conn().prepare_cached(
+            "INSERT INTO ingested_receipts(filename, mtime_ns, size) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(filename) DO UPDATE SET mtime_ns=excluded.mtime_ns, size=excluded.size",
+        )?;
+        for (f, m, s) in cursor_updates {
+            stmt.execute(rusqlite::params![f, m, s])?;
+        }
     }
     tx.commit()?;
-    Ok(totals)
+    Ok(())
 }

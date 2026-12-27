@@ -118,7 +118,7 @@
     { "id": "open.reply", "name": "Latest reply", "kind": "section" },
     { "id": "open.partial", "name": "Reply as it is written", "css": ".cb-partial-reply" },
     { "id": "open.screen", "name": "Screen or terminal", "kind": "section", "tip": "The screen of a session the command keeps running. The box to type into it stays." },
-    { "id": "open.typeKeys", "name": "Key buttons beside the box to type in", "css": ".type-in .type-keys > .b:not(.mic-b, [data-dictate])" },
+    { "id": "open.typeKeys", "name": "Key buttons beside the box to type in", "css": ".type-in .type-keys > .b:not([data-dictate])" },
     { "id": "open.pr", "name": "Pull request", "kind": "section" },
     { "id": "open.work", "name": "What changed", "kind": "section", "tip": "The files a task in its own worktree changed" },
     { "id": "open.checks", "name": "Checks", "kind": "section", "tip": "Its checks, and how they went the last time" },
@@ -241,7 +241,7 @@
     { "id": "control.done", "name": "Done, at the bottom", "css": ".cd-done-head, .cd-done-list" },
 
     { "id": "lanes.fold", "name": "Fold a lane", "css": ".vs[data-look=\"lanes\"] .col-h > .b" },
-    { "id": "lanes.done", "name": "Done", "css": ".vs[data-look=\"lanes\"][data-mode=\"wide\"] [data-lane=\"done\"], .vs[data-look=\"lanes\"][data-mode=\"wide\"] .rail[data-focus-key=\"grp:done\"]" },
+    { "id": "lanes.done", "name": "Done", "css": ".vs[data-look=\"lanes\"][data-mode=\"wide\"] [data-lane=\"done\"], .vs[data-look=\"lanes\"][data-mode=\"wide\"] .rail[data-focus-key=\"grp:done\"], .vs[data-look=\"lanes\"][data-mode=\"narrow\"] .ctr[data-tab=\"done\"]" },
 
     { "id": "inbox.states", "name": "States at the side", "css": ".ib-nav" },
     { "id": "inbox.usage", "name": "Slots and agents at the side", "css": ".ib-usage" },

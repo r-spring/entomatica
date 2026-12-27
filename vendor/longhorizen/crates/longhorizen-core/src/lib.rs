@@ -1,8 +1,9 @@
 //! Verified zero-I/O functional core for LongHoriZen routing, metering, and analytics.
 //!
 //! All modules in this crate are deterministic, perform no filesystem or network I/O,
-//! forbid `unsafe`, deny floating-point arithmetic, and deny panicking helpers so that
-//! both Kani bounded proofs and Verus unbounded SMT specifications apply cleanly.
+//! forbid `unsafe`, deny floating-point arithmetic, and deny panicking helpers.
+//! Bounded Kani harnesses live in `proofs::kani_proofs`; `proofs::verus_specs` holds
+//! standalone abstract ghost models (not currently wired to `vstd` or `exec` refinement).
 
 pub mod analytics;
 pub mod analytics_reports;

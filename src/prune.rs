@@ -15,6 +15,12 @@ pub struct Row { pub id: u32, pub title: String, pub state: String, pub updated:
 pub trait Store {
     fn rows(&mut self) -> Result<Vec<Row>>;
     fn remove(&mut self, id: u32) -> Result<()>;
+    /// Atomically removes `id` only if it is still `done`, last updated at or before `before`,
+    /// and has no remaining children. Defaults to [`Self::remove`] for in-memory/test stores.
+    fn remove_due(&mut self, id: u32, before: i64) -> Result<()> {
+        let _ = before;
+        self.remove(id)
+    }
 }
 
 #[derive(Debug)]
@@ -58,6 +64,7 @@ fn depth(id: u32, parents: &HashMap<u32, Option<u32>>) -> usize {
 }
 
 pub fn run(store: &mut impl Store, days: u32, dry_run: bool, now: i64) -> Result<Report> {
+    let before = now.saturating_sub(i64::from(days).saturating_mul(DAY));
     let all = store.rows()?;
     let parents: HashMap<u32, Option<u32>> = all.iter().map(|r| (r.id, r.parent)).collect();
     let mut list = due(&all, days, now);
@@ -66,7 +73,7 @@ pub fn run(store: &mut impl Store, days: u32, dry_run: bool, now: i64) -> Result
     for row in list {
         if dry_run { report.removed.push(row); continue; }
         let fail = if blocked.contains(&row.id) { Some("a child task could not be removed".into()) }
-            else { store.remove(row.id).err().map(|e| format!("{e:#}")) };
+            else { store.remove_due(row.id, before).err().map(|e| format!("{e:#}")) };
         match fail {
             None => report.removed.push(row),
             Some(why) => { if let Some(p) = row.parent { blocked.insert(p); } report.failed.push((row.id, why)); }

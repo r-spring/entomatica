@@ -3,7 +3,7 @@
 // GNU GPL version 3): media/board/shell.js & media/board/accounts.js.
 const LOOK_NAMES = ["control", "lanes", "inbox", "focus", "table"], LONG_WAIT_MS = 3_600_000, LOOK_IMPLS = {};
 const narrowBelow = () => partValue("layout.narrowBelow") || 720;
-const boardUi = { sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "", folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, notifOpen: false, order: {} };
+const boardUi = { sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "", folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, notifOpen: false, chatOpen: false, chatSeenId: "", order: {} };
 const BOARD_KEPT = new Set(["order"]), STATE_FILTERS = [["", "All states"], ["waiting", "Needs you"], ["waited", "Waiting over an hour"], ["quiet", "Quiet"]];
 for (const [k, v] of Object.entries(savedDrafts.boardUi || {})) {
   if (!(k in boardUi) || BOARD_KEPT.has(k)) continue;
@@ -12,7 +12,14 @@ for (const [k, v] of Object.entries(savedDrafts.boardUi || {})) {
   else if (k === "folded") { if (Array.isArray(v)) boardUi.folded = v.filter((x) => typeof x === "string"); }
   else if (typeof v === typeof boardUi[k]) boardUi[k] = v;
 }
-boardUi.accounts = boardUi.filtersOpen = false;
+boardUi.accounts = boardUi.filtersOpen = boardUi.notifOpen = boardUi.chatOpen = false;
+const overlayResetPatch = (except = "") => ({
+  ...(except === "accounts" ? {} : { accounts: false, accountsProvider: "" }),
+  ...(except === "filters" ? {} : { filtersOpen: false }),
+  ...(except === "notif" ? {} : { notifOpen: false }),
+  ...(except === "chat" ? {} : { chatOpen: false }),
+});
+const closeAllOverlays = (except = "") => { Object.assign(boardUi, overlayResetPatch(except)); };
 let lastMode = "wide", lastWidth = 0, composerOpener = null, scrollDirty = false, mounted = null, drawnKey = "", boardUiSaveQueued = false;
 let renderTasksById = new Map(), renderKidsByParent = new Map(), renderLiveSet = new Set(), renderOwnSet = new Set(), renderClosingSet = new Set();
 const isShown = (n) => n.getClientRects().length > 0, firstShown = (sel) => [...document.querySelectorAll(sel)].find(isShown);
@@ -22,14 +29,14 @@ const announce = (text) => { if (text) { liveAnnouncer.textContent = ""; queueMi
 const sinceMs = (t) => parseTs(t.statusAt || t.updatedAt || t.createdAt) || 0;
 const waitedLong = (t) => !!t && t.status !== "done" && (columnOf(t) === "review" || columnOf(t) === "needs-input") && Date.now() - sinceMs(t) >= LONG_WAIT_MS;
 const activeExtraFilterCount = () => (boardUi.provider ? 1 : 0) + (boardUi.account ? 1 : 0) + (boardUi.stateFilter ? 1 : 0);
-const savedBoardUi = () => { const { sel, compose, tab, filter, query, idx, doneOpen, folded, provider, account, stateFilter } = boardUi; return { sel, compose, tab, filter, query, idx, doneOpen, folded, provider, account, stateFilter, edition: typeof eaPreferences === "function" ? eaPreferences() : savedDrafts.boardUi?.edition }; };
+const savedBoardUi = () => { const { sel, compose, tab, filter, query, idx, doneOpen, folded, provider, account, stateFilter, chatSeenId } = boardUi; return { sel, compose, tab, filter, query, idx, doneOpen, folded, provider, account, stateFilter, chatSeenId, edition: typeof eaPreferences === "function" ? eaPreferences() : savedDrafts.boardUi?.edition }; };
 const saveBoardUi = () => { if (!boardUiSaveQueued) { boardUiSaveQueued = true; queueMicrotask(() => { boardUiSaveQueued = false; vscode.setState({ ...(vscode.getState?.() || {}), boardUi: savedBoardUi() }); }); } };
 const setUi = (patch) => { Object.assign(boardUi, patch); saveBoardUi(); render(); };
 
 function openCard(id, { toggle } = {}) {
   const t = renderTasksById.get(id); if (!t) return false;
   if (toggle && boardUi.sel === id) { closeCard(); return true; }
-  BoardAgents.leave(); eaVisit(t); setUi({ sel: id, compose: false, accounts: false, filtersOpen: false }); announce(`Opened ${t.title}`); return true;
+  BoardAgents.leave(); eaVisit(t); setUi({ ...overlayResetPatch(), sel: id, compose: false }); announce(`Opened ${t.title}`); return true;
 }
 function focusBack(target, away) {
   if (!away) target?.focus();
@@ -42,7 +49,7 @@ function closeCard({ away = false } = {}) {
 function openComposer() {
   const active = document.activeElement;
   if (active && active !== document.body && !composerBox.contains(active)) composerOpener = active;
-  setUi({ compose: true, accounts: false, filtersOpen: false, ...(currentMode() === "wide" && currentLook() !== "lanes" ? {} : { sel: null }) });
+  setUi({ ...overlayResetPatch(), compose: true, ...(currentMode() === "wide" && currentLook() !== "lanes" ? {} : { sel: null }) });
   promptBox.focus();
 }
 function closeComposer({ away = false } = {}) {
@@ -52,7 +59,7 @@ function closeComposer({ away = false } = {}) {
 }
 function toggleAccounts(open = !boardUi.accounts, provider = undefined) {
   if (provider !== undefined) open = !(boardUi.accounts && boardUi.accountsProvider === provider && open !== true);
-  setUi({ accounts: !!open, accountsProvider: !open ? "" : provider !== undefined ? provider : boardUi.accounts ? boardUi.accountsProvider : "", ...(open ? { filtersOpen: false } : {}) });
+  setUi({ ...(open ? overlayResetPatch("accounts") : {}), accounts: !!open, accountsProvider: !open ? "" : provider !== undefined ? provider : boardUi.accounts ? boardUi.accountsProvider : "" });
 }
 
 const knownLook = (name) => (LOOK_NAMES.includes(name) && LOOK_IMPLS[name] ? name : null);
@@ -117,8 +124,8 @@ function orderedCards(key, cards) {
 
 let cachedBoardModel = null, cachedBoardModelDeps = null;
 function boardModel(look, mode) {
-  const tasks = state.tasks || [], deps = [look, mode, tasks, snapshotReady, boardUi.query, boardUi.provider, boardUi.account, boardUi.stateFilter, boardUi.order, Math.floor(Date.now() / 60_000), modelsRev];
-  if (cachedBoardModel && sameRefs(deps, cachedBoardModelDeps)) { const open = renderTasksById.get(boardUi.sel) || null; return cachedBoardModel.open === open ? cachedBoardModel : (cachedBoardModel = { ...cachedBoardModel, open }); }
+  const tasks = state.tasks || [], deps = [look, mode, boardTasksRev, snapshotReady, boardUi.query, boardUi.provider, boardUi.account, boardUi.stateFilter, boardUi.order, Math.floor(Date.now() / 60_000), modelsRev];
+  if (cachedBoardModel && sameRefs(deps, cachedBoardModelDeps)) { const open = renderTasksById.get(boardUi.sel) || null; return cachedBoardModel.open === open && cachedBoardModel.tasks === tasks ? cachedBoardModel : (cachedBoardModel = { ...cachedBoardModel, tasks, open }); }
   const words = boardUi.query ? String(boardUi.query).toLowerCase().split(/\s+/).filter(Boolean) : [], treeIndex = buildTreeIndex(tasks), buckets = Object.create(null);
   for (const k of STATUS_ORDER) buckets[k] = { cards: [], total: 0 };
   for (const t of tasks) {
@@ -154,8 +161,8 @@ const openPrompts = new Set(), showAll = new Set(), detailOpen = new Set(), brie
 function openCardSig(t, { brief = false, nohead = false, pagerSig = "" } = {}) {
   const id = t.id, tree = taskTreeInfo(t), agent = BoardAgents.sig(id);
   if (agent) return agent;
-  const kids = (renderKidsByParent.get(id) || []).map((k) => `${k.id}:${taskSig(k)}`).join(",");
-  return `${summarySig(t)}|ev${t._evSig || ""}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|k${kids}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|r${state.readsItself ? 1 : 0}|g${JSON.stringify(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}`;
+  const actEv = partValue("open.activity") === "hidden" ? "" : (t._evSig || "");
+  return `${summarySig(t)}|ev${actEv}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}${turnsAll.has(id) ? 1 : 0}|v${state.command || ""}|d${detailRevs.get(id) || 0}|c${changesRevs.get(id) || 0}|r${state.readsItself ? 1 : 0}|g${rawHash(state.goals?.[id] || null)}|ag${BoardAgents.has(id) ? 1 : 0}`;
 }
 
 function reconcileChildren(c, nodes, after = null, end = null) {
@@ -177,10 +184,13 @@ function memoCard(c, t, opts = {}, fallbackFn = null, fallbackKey = "") {
     if (c._mFallback !== fallbackKey || (c._mFallbackLen > 0 && !c.childNodes.length)) { const ns = fallbackFn ? fallbackFn() : []; c.replaceChildren(...ns); c._mFallback = fallbackKey; c._mFallbackLen = ns.length; scrollDirty = true; }
     return;
   }
-  const sig = openCardSig(t, opts), prev = c._mc;
+  const agent = !!BoardAgents.sig(t.id), sig = openCardSig(t, opts), prev = c._mc;
   if (prev && prev.id === t.id && prev.sig === sig && prev.node.parentNode === c) { noteVisibleCard(t); return; }
+  if (prev && prev.id === t.id && !prev.agent && !agent && !opts.wrap && prev.node.parentNode === c && typeof patchOpenCard === "function" && patchOpenCard(prev.node, t, opts)) {
+    prev.sig = sig; c._mFallback = null; c._mFallbackLen = 0; return;
+  }
   const node = opts.wrap ? opts.wrap(card(t, opts)) : card(t, opts);
-  c.replaceChildren(node); c._mc = { id: t.id, sig, node }; c._mFallback = null; c._mFallbackLen = 0; scrollDirty = true;
+  c.replaceChildren(node); c._mc = { id: t.id, sig, node, agent }; c._mFallback = null; c._mFallbackLen = 0; scrollDirty = true;
 }
 const syncChildren = (p, d) => { if (p.childNodes.length === d.length && d.every((n, i) => p.childNodes[i] === n)) return; scrollDirty = true; reconcileChildren(p, d); };
 const trackScrollRegions = (rs) => { for (const n of rs) if (!n._scrollTracked) { n._scrollTracked = true; n._scrollTop = 0; n.addEventListener("scroll", () => { n._scrollTop = n.scrollTop; }, { passive: true }); } };
@@ -237,7 +247,7 @@ const filterPop = el("div", { cls: "pop flt-pop", role: "dialog", ariaLabel: "Fi
   el("div", { cls: "flt-head" }, el("strong", { text: "Filters" }), clearFiltersBtn, iconButton("Close", "x", () => setUi({ filtersOpen: false }))),
   popSearchSlot, el("div", { cls: "flt-grid" }, filterProviderBox, filterAccountBox, filterStateBox),
   el("p", { cls: "muted flt-hint", text: "Shortcuts: J / K move between cards, Enter opens, P peeks, Esc closes" }));
-const filterToggle = el("button", { type: "button", cls: "flt-btn", ariaLabel: "Filters", title: "Show or hide extra filters for provider, account and state.", data: { focusKey: "filters-toggle" }, attr: { "aria-expanded": "false" }, onclick: (e) => { e.stopPropagation(); setUi({ filtersOpen: !boardUi.filtersOpen, accounts: false }); } }, icon("filter"), filterToggleCount);
+const filterToggle = el("button", { type: "button", cls: "flt-btn", ariaLabel: "Filters", title: "Show or hide extra filters for provider, account and state.", data: { focusKey: "filters-toggle" }, attr: { "aria-expanded": "false" }, onclick: (e) => { e.stopPropagation(); const open = !boardUi.filtersOpen; setUi({ ...(open ? overlayResetPatch("filters") : {}), filtersOpen: open }); } }, icon("filter"), filterToggleCount);
 const searchBox = el("div", { cls: "find" }, el("label", { cls: "vh", htmlFor: "board-search", text: "Search cards" }), icon("search"), searchInput, filterToggle);
 let lastFilterAccs, lastFilterTasks, lastFilterReady = false, lastFilterUi = "";
 function syncFiltersUi() {
@@ -265,7 +275,7 @@ function placeFilters(force = false) {
   if (isShown(searchBox)) { clampPopup(filterPop, searchBox, boardRoot, { gap: 4, align: "left", margin: 8 }); return; }
   filterPop.style.top = "8px"; filterPop.style.left = `${Math.max(8, Math.round((boardRoot.getBoundingClientRect().width / uiScale() - 280) / 2))}px`; filterPop.style.right = filterPop.style.bottom = "";
 }
-const openSearch = () => { if (!isShown(searchBox)) { popSearchSlot.append(searchBox); setUi({ filtersOpen: true, accounts: false, compose: false }); } searchInput.focus(); searchInput.select(); };
+const openSearch = () => { if (!isShown(searchBox)) { popSearchSlot.append(searchBox); setUi({ ...overlayResetPatch("filters"), filtersOpen: true, compose: false }); } searchInput.focus(); searchInput.select(); };
 
 const noticeText = el("span", {});
 const noticeBox = el("div", { cls: "note err", role: "status", hidden: true }, icon("alert"), el("div", { cls: "note-body" }, noticeText), iconButton("Dismiss", "x", () => setUi({ dismissed: noticeText.textContent })));
@@ -302,7 +312,7 @@ function paintUsage() {
   const reading = usageOn(), now = Date.now(), minBucket = reading ? Math.floor(now / 60_000) : 0;
   if (reading) { if (accountsPop.firstElementChild !== signInsBox) accountsPop.replaceChildren(signInsBox); paintSignIns(); }
   else if (accountsPop.firstElementChild !== accountsHead) accountsPop.replaceChildren(accountsHead, accountsList);
-  const deps = [reading, state.usage, state.limits, state.tasks, state.live, state.accounts, state.limit, state.occupied, boardUi.provider, boardUi.accounts, boardUi.accountsProvider, currentLook(), state.look?.meters, partsSig(), minBucket];
+  const deps = [reading, state.usage, state.limits, boardTasksRev, state.live, state.accounts, state.limit, state.occupied, boardUi.provider, boardUi.accounts, boardUi.accountsProvider, currentLook(), state.look?.meters, partsSig(), minBucket];
   if (sameRefs(deps, lastUsageDeps)) return;
   lastUsageDeps = deps;
   const entries = {}, counts = Object.create(null);

@@ -99,7 +99,7 @@ function takeDelegationLog(m) {
 }
 function delegationLogView(t) {
   if (!delegating()) return null;
-  const key = [JSON.stringify(t.delegation), t.delegatedUnder, delegationSeen.get(t.id) || 0].join(":");
+  const key = [t.delegation?.total || 0, t.delegatedUnder || "", delegationSeen.get(t.id) || 0].join(":");
   if (delegationAsked.get(t.id) !== key) { delegationAsked.set(t.id, key); send("delegationLog", { id: t.n }); }
   const rows = (state.delegationLogs?.[t.id]?.log || []).filter((x) => typeof x?.text === "string" && x.text.trim());
   if (!rows.length) return null;
@@ -320,7 +320,7 @@ function openMenu(anchor, items, { at = null, back = anchor, label = "" } = {}) 
   document.body.append(menu);
   for (const b of [...menu.children]) if (getComputedStyle(b).display === "none") b.remove();
   if (!menu.childElementCount) { menu.remove(); return; }
-  clampPopup(menu, at || anchor, null, { gap: at ? 0 : 4, align: at ? "left" : "right", scale: 1, margin: 6 });
+  clampPopup(menu, at || anchor, null, { gap: at ? 0 : 4, align: at ? "left" : "right", margin: 6 });
   openMenuEl = menu; menuOpenedAt = performance.now(); menu.querySelector("button:enabled")?.focus();
 }
 document.addEventListener("pointerdown", (e) => { menuDismissed = !!openMenuEl && !openMenuEl.contains(e.target); if (menuDismissed) closeMenu(); }, true);
@@ -497,7 +497,7 @@ function mountAgentDialog(cls, title, aria, headerExtra, afOpts, { onProvider, o
   dlgObj.dlg.ariaLabel = aria;
   const af = createAgentFields({ dialog: dlgObj.dlg, autoWire: false, ...afOpts });
   panelNote = panelPlaceNotes(() => af.providerOf(), () => af.place.value, () => af.permission.value);
-  af.fields[4].append(panelNote.el); liveModelMenus.add(panelNote); panelNote.sync();
+  (af.placeField || af.fields[af.fields.length - 1])?.append(panelNote.el); liveModelMenus.add(panelNote); panelNote.sync();
   let lastP = af.providerOf();
   af.provider.addEventListener("change", () => {
     const p = af.providerOf(), a = af.accountOf();
@@ -556,6 +556,7 @@ const fileList = (files, total, label, t) => el("ul", { cls: "ev-files", ariaLab
   const name = t && path ? el("button", { type: "button", cls: "link ev-path", text: path, title: `Open the diff of ${path}: as it was where the task started, beside the file in its folder`, onclick: (e) => { e.stopPropagation(); send("reviewDiff", { id: t.n, path }); } }) : el("span", { cls: "ev-path", text: path });
   return el("li", { title: path }, el("span", { cls: "ev-st", text: typeof f?.state === "string" ? f.state : "" }), cnt(f?.added, "+", "ev-add"), cnt(f?.removed, "−", "ev-del"), name);
 }), total > 20 && el("li", { cls: "muted ev-more", text: `and ${total - 20} more` }));
+const openLoose = new Set();
 function changesView(t) {
   if (!finishing() || !t.isolated || inSession(t)) return null;
   askChanges(t); const got = changesOf(t), c = got?.data, again = linkBtn("Look again", (e) => { e.stopPropagation(); askChanges(t, true); }, "Read what changed once more");
@@ -564,7 +565,7 @@ function changesView(t) {
   const branch = typeof c.branch === "string" && c.branch ? c.branch : t.branch, onto = typeof c.onto === "string" && c.onto ? c.onto : "the project’s branch";
   const files = Array.isArray(c.files) ? c.files : [], total = Number(c.total) || files.length, ahead = Number(c.ahead) || 0, behind = Number(c.behind) || 0, loose = Array.isArray(c.loose) ? c.loose : [];
   return [!c.has_branch ? mutedP(`There is no branch ${branch}: it has not been started, or its work was removed.`) : [el("p", { cls: "ev-head", text: [total ? `${plural(total, "file")} changed on ${branch}` : `Nothing changed on ${branch} yet`, ahead && `${plural(ahead, "commit")} not in ${onto}`, behind && `${onto} has ${plural(behind, "commit")} it lacks`].filter(Boolean).join(" · ") }), files.length && fileList(files, total, `Files changed on ${branch}`, t)],
-    loose.length ? el("details", { cls: "ev-loose" }, el("summary", { text: `${plural(loose.length, "file")} not committed in its folder`, title: "Show files in this task’s folder that have uncommitted changes." }), fileList(loose, loose.length, "Files not committed", t)) : c.has_folder && mutedP("Everything in its folder is committed."), again].flat().filter(Boolean);
+    loose.length ? withToggle(el("details", { cls: "ev-loose" }, el("summary", { text: `${plural(loose.length, "file")} not committed in its folder`, title: "Show files in this task’s folder that have uncommitted changes." }), fileList(loose, loose.length, "Files not committed", t)), openLoose, t.id) : c.has_folder && mutedP("Everything in its folder is committed."), again].flat().filter(Boolean);
 }
 function checksView(t) {
   const d = detailOf(t); if (!finishing() || !d) return null;
@@ -609,25 +610,32 @@ function terminalView(t) {
   if (agyLive(t) || codexLive(t) || grokLive(t)) return typeInView(t, true);
   if (!cardShowsTerminal(t)) return null;
   const how = partValue("open.screen");
-  if (how !== "hidden" && cardTermOn(t)) { const term = cardTermView(t); return how === "collapsed" ? foldSec("part-fold", "Terminal", "Expand or collapse the live interactive terminal for this running session.", term, partsOpen, `screen:${t.id}`) : term; }
-  const screen = how === "hidden" ? null : el("pre", { cls: "screen", data: { screen: t.id }, attr: { tabindex: "0", "aria-label": `Screen of ${t.title}, read-only` } }), why = cardTermFellBack.get(t.id);
+  if (how !== "hidden" && cardTermOn(t)) {
+    if (how !== "collapsed") return cardTermView(t);
+    const key = `screen:${t.id}`, det = el("details", { cls: "part-fold" }, el("summary", { title: "Expand or collapse the live interactive terminal for this running session." }, "Terminal"));
+    det.open = partsOpen.has(key);
+    if (det.open) det.append(cardTermView(t));
+    det.ontoggle = () => {
+      partsOpen[det.open ? "add" : "delete"](key);
+      if (det.open) { if (!det.querySelector(".card-terminal")) { const live = renderTasksById.get(t.id) || t; det.append(cardTermView(live)); } }
+      else det.querySelector(".card-terminal")?.remove();
+    };
+    return det;
+  }
+  const screen = how === "hidden" ? null : el("pre", { cls: "screen", data: { screen: t.id, scroll: `screen:${t.id}` }, attr: { tabindex: "0", "aria-label": `Screen of ${t.title}, read-only` } }), why = cardTermFellBack.get(t.id);
   return [how === "collapsed" ? foldSec("part-fold", "Screen", "Expand or collapse the read-only screen capture of this running session.", screen, partsOpen, `screen:${t.id}`) : screen, why && mutedP(why), typeInView(t)];
 }
 
-const typeDrafts = new Map(), typeSent = new Map(), TYPE_KEYS = [["Enter", "enter", "Press Enter in the session"], ["Esc", "esc", "Press Escape in the session"], ["Up", "up", "Press the up arrow in the session"], ["Down", "down", "Press the down arrow in the session"], ["Tab", "tab", "Press Tab in the session"], ["Ctrl+C", "ctrl-c", "Press Ctrl+C in the session. Most programs stop what they are doing."]];
+const TYPE_SENT_CAP = 64, typeDrafts = new Map(), typeSent = new Map(), TYPE_KEYS = [["Enter", "enter", "Press Enter in the session"], ["Esc", "esc", "Press Escape in the session"], ["Up", "up", "Press the up arrow in the session"], ["Down", "down", "Press the down arrow in the session"], ["Tab", "tab", "Press Tab in the session"], ["Ctrl+C", "ctrl-c", "Press Ctrl+C in the session. Most programs stop what they are doing."]];
 let typeAsk = 0;
 function typeInView(t, lineOnly = false) {
   const id = t.id, box = el("input", {
     type: "text", cls: "type-line", value: typeDrafts.get(id) || "", maxLength: 4000, placeholder: lineOnly ? "Write a message, then press Enter" : "Type a line, then press Enter",
     title: lineOnly ? "Type a follow-up message and press Enter to send it to this running panel conversation." : "Type a line and press Enter to send it directly into this running terminal session.",
     ariaLabel: lineOnly ? `Send a message to the conversation of ${t.title}` : `Type into the live session of ${t.title}`, data: { focusKey: `type:${id}` }, attr: { autocomplete: "off", spellcheck: "false" },
-    on: { input: () => { if (box.value) typeDrafts.set(id, box.value); else typeDrafts.delete(id); }, keydown: (e) => { if (e.key !== "Enter" || e.isComposing || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || !box.value.trim()) return; e.preventDefault(); const text = box.value; typeAsk += 1; typeSent.set(typeAsk, { id, text }); typeDrafts.delete(id); box.value = ""; send("typeIn", { id: t.n, text, ask: typeAsk }); } },
+    on: { input: () => { if (box.value) typeDrafts.set(id, box.value); else typeDrafts.delete(id); }, keydown: (e) => { if (e.key !== "Enter" || e.isComposing || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || !box.value.trim()) return; e.preventDefault(); const text = box.value; typeAsk += 1; if (typeSent.size >= TYPE_SENT_CAP) typeSent.delete(typeSent.keys().next().value); typeSent.set(typeAsk, { id, text }); typeDrafts.delete(id); box.value = ""; send("typeIn", { id: t.n, text, ask: typeAsk }); } },
   });
-  const keys = lineOnly ? [] : TYPE_KEYS.map(([l, key, title]) => {
-    const b = button(l, (e) => { e.stopPropagation(); send("typeIn", { id: t.n, key }); }, title, "b-sec");
-    b.dataset.focusKey = `typekey:${id}:${key}`;
-    return b;
-  });
+  const keys = lineOnly ? [] : TYPE_KEYS.map(([l, key, title]) => { const b = button(l, (e) => { e.stopPropagation(); send("typeIn", { id: t.n, key }); }, title, "b-sec"); b.dataset.focusKey = `typekey:${id}:${key}`; return b; });
   const note = !lineOnly ? "This types into the live session, as if you typed in its terminal. Enter sends the line, and each key is pressed at once. Show opens the terminal itself."
     : t.provider === "codex" || t.provider === "grok" ? `Enter sends the line to its conversation in ${panelName(t)} as your own message, through the window that opened it, once no turn is running. Open panel shows the conversation.` : "Enter sends the line to its conversation in Antigravity’s panel as your own message, from the window that opened it. Open panel shows the conversation.";
   return el("div", { cls: "type-in", role: "group", ariaLabel: `${lineOnly ? "Send to" : "Type into"} ${t.title}` }, box, el("div", { cls: "type-keys" }, dictateButton(`type:${t.n}`, "b-sec"), keys), mutedP(note));
@@ -654,33 +662,159 @@ function detailsView(t) {
     typeof ran?.note === "string" && ran.note.trim() && mutedP(ran.note.trim(), { cls: "muted ran-note" })];
 }
 
-function card(t, opts = {}) {
-  const agent = BoardAgents.card(t); if (agent) return agent;
-  const { brief = false, nohead = false, pager = null } = opts, live = renderLiveSet.has(t.id), column = columnOf(t), sid = sessionShort(t), tree = taskTreeInfo(t), chips = cardChips(t);
+const INNER_SCROLL_SEL = "pre.screen, .ev-tail, .prompt-list, .turn-r, .ag-tree";
+function saveInnerScrolls(root) {
+  const saved = [];
+  for (const el of root.querySelectorAll(INNER_SCROLL_SEL)) {
+    if (el.scrollTop > 0) saved.push({ cls: el.className, key: el.dataset.screen || el.dataset.agentsTree || "", top: el.scrollTop });
+  }
+  return saved;
+}
+function restoreInnerScrolls(root, saved) {
+  if (!saved.length) return;
+  const byCls = new Map();
+  for (const el of root.querySelectorAll(INNER_SCROLL_SEL)) {
+    const k = `${el.className}|${el.dataset.screen || el.dataset.agentsTree || ""}`;
+    (byCls.get(k) || byCls.set(k, []).get(k)).push(el);
+  }
+  for (const s of saved) {
+    const list = byCls.get(`${s.cls}|${s.key}`);
+    if (list?.length) { const el = list.shift(); if (el.scrollTop !== s.top) el.scrollTop = s.top; }
+  }
+}
+function cardHeadEl(t, { nohead = false, pager = null } = {}) {
+  const live = renderLiveSet.has(t.id), column = columnOf(t), sid = sessionShort(t), tree = taskTreeInfo(t), chips = cardChips(t);
   const ageForm = live && column === "running" ? "live" : column === "needs-input" && isRunning(t) && t.attention === "asked" && t.turnedAt ? "wait" : column === "review" ? "review" : "full";
   const fmt = sid && (typeof BoardCardBadges === "object" && BoardCardBadges.formatSessionLabel ? BoardCardBadges.formatSessionLabel(providerLabel(t), t.provider ? modelName(t) : "", t.sessionId || sid) : { text: `${[providerLabel(t), t.provider ? modelName(t) : ""].filter(Boolean).join(" ")} Session ID: ${sid}`, title: t.sessionId });
-  const head = el("header", { cls: "d-head" }, !nohead && el("div", { cls: "d-top" }, statusPill(column), ageSpan(ageForm === "wait" ? t.statusAt : t.updatedAt, ageForm), pager),
+  return el("header", { cls: "d-head" }, !nohead && el("div", { cls: "d-top" }, statusPill(column), ageSpan(ageForm === "wait" ? t.statusAt : t.updatedAt, ageForm), pager),
     el("div", { cls: "d-meta" }, agentTag(t, "full"), chips.length && el("div", { cls: "chips" }, chips)),
     !nohead && tree?.parentId && treeOrigin(tree, true), openedUnderLine(t), fmt?.text && el("div", { cls: "session-label", text: fmt.text, title: fmt.title }),
     !nohead && el("h2", { cls: "d-title", text: t.title, title: "Triple-click to show its session", on: { click: (e) => { if (e.detail === 3) send("show", { id: t.n }); } } }));
-  const node = el("div", { cls: "card d", data: { task: t.id, status: column, provider: providerKey(t), ...(tree?.rootId ? { treeRoot: tree.rootId, ...(tree.tone >= 0 ? { treeTone: String(tree.tone) } : {}) } : {}) } }, head, statusLineEl(statusLine(t), null));
-  const { main, card: cardBtns, stop } = cardActions(t, true), acts = el("div", { cls: "acts" }, main, stopInRow(t) ? stop : null, cardBtns, el("span", { cls: "sp" }), el("span", { cls: "acts-end" }, moreButton(t, true), stopInRow(t) ? null : stop));
-  noteVisibleCard(t);
-  const det = detailOf(t) || {}, goalData = state.goals?.[t.id] || det.goal || null, B = typeof BoardCardBadges === "object" ? BoardCardBadges : null;
+}
+function cardActsEl(t) {
+  const { main, card: cardBtns, stop } = cardActions(t, true);
+  return el("div", { cls: "acts" }, main, stopInRow(t) ? stop : null, cardBtns, el("span", { cls: "sp" }), el("span", { cls: "acts-end" }, moreButton(t, true), stopInRow(t) ? null : stop));
+}
+function cardSectionSpecs(t) {
+  const id = t.id, det = detailOf(t) || {}, dRev = detailRevs.get(id) || 0, cRev = changesRevs.get(id) || 0;
+  const prRev = typeof BoardPr === "object" ? BoardPr.rev(id) || 0 : 0, goalData = state.goals?.[id] || det.goal || null;
+  const B = typeof BoardCardBadges === "object" ? BoardCardBadges : null;
   const sec = (key, title, body, part) => { const s = cardSection(key, title ? (typeof title === "string" ? el("h3", { text: title }) : title) : null, body); return part ? cardPart(part, s, t) : s; };
-  const parsedGoal = goalData && typeof BoardGoalBadge === "object" && BoardGoalBadge.parseGoalFact ? BoardGoalBadge.parseGoalFact(goalData) : null;
-  const goalNode = parsedGoal && BoardGoalBadge.renderGoalBadge && sec("goal", "Goal", BoardGoalBadge.renderGoalBadge(parsedGoal, { controls: true, onAction: (action) => send(action, { id: t.id, objective: parsedGoal.objective }) }), "open.goal");
-  const contextNode = B?.renderContextWarmth ? B.renderContextWarmth(det.context_budget || (det.context && (typeof det.context.percent === "number" || det.context.tier) ? det.context : null), { warmAt: partValue("open.contextWarm"), hotAt: partValue("open.contextHot"), onCarryOn: mayCarryOn(t) ? () => openCarryOn(renderTasksById.get(t.id) || t) : undefined }) : null;
-  const strip = B?.renderActivityStrip?.(det.activity_strip, det.child_lanes, { onOpenTask: (kidId) => openCard(String(kidId)) });
-  const reply = t.reply && !(isRunning(t) && t.attention === "asked") && el("div", { cls: "reply quote", text: `↩ ${t.reply}`, title: "The last thing it said" });
-  const prSec = typeof BoardPr === "object" ? sec("pr", "Pull request", BoardPr.section(t), "open.pr") : null;
-  const extra = [sec("turns", "Prompts and answers", turnsView(t), "open.turns"), sec("prompts", "Prompt", promptView(t), "open.prompt"), sec("activity", "Activity", [sessionActivity(t), activityView(t)], "open.activity"), sec("timeline", null, timelineView(t), "open.timeline"), sec("delegation", null, delegationLogView(t)), sec("details", "Details", detailsView(t), "open.details")];
-  node.append(acts, el("div", { cls: "d-body" }, goalNode, contextNode, sec("now", "Now", nowBlocks(t)), sec("run", "Agents and subtasks", BoardAgents.section(t), "open.subtasks"),
-    strip && sec("activityStrip", "Activity strip", strip, "open.activityStrip"), sec("reply", "Latest reply", [isRunning(t) && B?.renderPartialReply?.(det.partial_reply), reply], "open.reply"),
-    sec("terminal", agyLive(t) || codexLive(t) || grokLive(t) ? panelName(t) : "Terminal", terminalView(t)), sec("work", "What changed", changesView(t), "open.work"), sec("checks", "Checks", checksView(t), "open.checks"), prSec,
-    sec("todos", el("h3", {}, el("span", { text: "Its own list" }), handing() && t.openTodos > 0 && el("span", { cls: "muted todo-open", text: `${t.openTodos} open`, title: "Left pending or in progress when its last turn ended" })), todoView(t), "open.todos"),
-    !brief && extra, brief && extra.some(Boolean) && withToggle(el("details", { cls: "more" }, el("summary", { title: "Expand or collapse this card’s full prompt, turn history, activity log, timeline, and technical details." }, icon("right"), el("span", { text: "Prompt and details" })), el("div", { cls: "d-body" }, extra)), briefOpen, t.id)));
-  eaCardTools(node, t, acts); return node;
+  const sSig = summarySig(t);
+  const mainSpecs = [
+    { key: "goal", sig: `${rawHash(goalData)}|d${dRev}|p${partValue("open.goal")}`, build: () => { const pg = goalData && typeof BoardGoalBadge === "object" && BoardGoalBadge.parseGoalFact ? BoardGoalBadge.parseGoalFact(goalData) : null; return pg && BoardGoalBadge.renderGoalBadge ? sec("goal", "Goal", BoardGoalBadge.renderGoalBadge(pg, { controls: true, onAction: (action) => send(action, { id, objective: pg.objective }) }), "open.goal") : null; } },
+    { key: "context", sig: `d${dRev}|${t.state}|${t.runs}|${t.provider}|${partValue("open.contextWarm")}|${partValue("open.contextHot")}`, build: () => (B?.renderContextWarmth ? B.renderContextWarmth(det.context_budget || (det.context && (typeof det.context.percent === "number" || det.context.tier) ? det.context : null), { warmAt: partValue("open.contextWarm"), hotAt: partValue("open.contextHot"), onCarryOn: mayCarryOn(t) ? () => openCarryOn(renderTasksById.get(id) || t) : undefined }) : null) },
+    { key: "now", sig: `${sSig}|d${dRev}|c${cRev}|${state.codexPanel || ""}|${state.grokPanel || ""}`, build: () => sec("now", "Now", nowBlocks(t)) },
+    { key: "run", sig: `ag${BoardAgents.has(id) ? 1 : 0}|p${partValue("open.subtasks")}`, build: () => sec("run", "Agents and subtasks", BoardAgents.section(t), "open.subtasks") },
+    { key: "activityStrip", sig: `d${dRev}|p${partValue("open.activityStrip")}`, build: () => { const st = B?.renderActivityStrip?.(det.activity_strip, det.child_lanes, { onOpenTask: (kidId) => openCard(String(kidId)) }); return st ? sec("activityStrip", "Activity strip", st, "open.activityStrip") : null; } },
+    { key: "reply", sig: `${t.reply || ""}|${t.state}|${t.attention}|d${dRev}|p${partValue("open.reply")}`, build: () => { const r = t.reply && !(isRunning(t) && t.attention === "asked") && el("div", { cls: "reply quote", text: `↩ ${t.reply}`, title: "The last thing it said" }); return sec("reply", "Latest reply", [isRunning(t) && B?.renderPartialReply?.(det.partial_reply), r], "open.reply"); } },
+    { key: "terminal", sig: `${cardShowsTerminal(t) ? 1 : 0}|${agyLive(t) ? 1 : 0}|${codexLive(t) ? 1 : 0}|${grokLive(t) ? 1 : 0}|${cardTermOn(t) ? 1 : 0}|${cardTermFellBack.get(id) || ""}|${t.attempt}|${partValue("open.screen")}|${rawHash(cardTermSettings())}`, build: () => sec("terminal", agyLive(t) || codexLive(t) || grokLive(t) ? panelName(t) : "Terminal", terminalView(t)) },
+    { key: "work", sig: `${t.isolated ? 1 : 0}|${t.state}|${t.updatedAt}|c${cRev}|d${dRev}|l${openLoose.has(id) ? 1 : 0}|p${partValue("open.work")}`, build: () => sec("work", "What changed", changesView(t), "open.work") },
+    { key: "checks", sig: `d${dRev}|${t.checks || ""}|p${partValue("open.checks")}`, build: () => sec("checks", "Checks", checksView(t), "open.checks") },
+    { key: "pr", sig: `pr${prRev}|p${partValue("open.pr")}`, build: () => (typeof BoardPr === "object" ? sec("pr", "Pull request", BoardPr.section(t), "open.pr") : null) },
+    { key: "todos", sig: `d${dRev}|${t.openTodos || 0}|p${partValue("open.todos")}`, build: () => sec("todos", el("h3", {}, el("span", { text: "Its own list" }), handing() && t.openTodos > 0 && el("span", { cls: "muted todo-open", text: `${t.openTodos} open`, title: "Left pending or in progress when its last turn ended" })), todoView(t), "open.todos") },
+  ];
+  const extraSpecs = [
+    { key: "turns", sig: `d${dRev}|${turnsAll.has(id) ? 1 : 0}|p${partValue("open.turns")}`, build: () => sec("turns", "Prompts and answers", turnsView(t), "open.turns") },
+    { key: "prompts", sig: `${t.prompt || ""}|${openPrompts.has(id) ? 1 : 0}|p${partValue("open.prompt")}`, build: () => sec("prompts", "Prompt", promptView(t), "open.prompt") },
+    { key: "activity", sig: partValue("open.activity") === "hidden" ? "hidden" : `${t._evSig || ""}|${showAll.has(id) ? 1 : 0}|d${dRev}|p${partValue("open.activity")}`, build: () => (partValue("open.activity") === "hidden" ? null : sec("activity", "Activity", [sessionActivity(t), activityView(t)], "open.activity")) },
+    { key: "timeline", sig: `d${dRev}|${openTimelines.has(id) ? 1 : 0}|p${partValue("open.timeline")}`, build: () => sec("timeline", null, timelineView(t), "open.timeline") },
+    { key: "delegation", sig: `dl${delegationRevs.get(id) || 0}|${delegationSeen.get(id) || 0}|${t.delegatedUnder || ""}|${t.delegation?.total || 0}|${openDelegationLogs.has(id) ? 1 : 0}`, build: () => sec("delegation", null, delegationLogView(t)) },
+    { key: "details", sig: `${sSig}|d${dRev}|r${state.readsItself ? 1 : 0}|${detailOpen.has(id) ? 1 : 0}|p${partValue("open.details")}`, build: () => sec("details", "Details", detailsView(t), "open.details") },
+  ];
+  return { mainSpecs, extraSpecs };
+}
+function reconcileCardSpecs(container, specs, cache, end = null) {
+  const desired = [], nextKeys = new Set();
+  let changed = false;
+  for (const sp of specs) {
+    nextKeys.add(sp.key);
+    const prev = cache.get(sp.key);
+    if (prev && prev.sig === sp.sig && (!prev.node || prev.node.parentNode === container)) {
+      if (prev.node) desired.push(prev.node);
+      continue;
+    }
+    changed = true;
+    const saved = prev?.node ? saveInnerScrolls(prev.node) : [];
+    const node = sp.build();
+    if (node) { node.dataset.slotKey = sp.key; restoreInnerScrolls(node, saved); desired.push(node); }
+    cache.set(sp.key, { sig: sp.sig, node });
+  }
+  for (const k of [...cache.keys()]) if (!nextKeys.has(k)) { cache.delete(k); changed = true; }
+  const kept = new Set(desired);
+  let cur = container.firstChild;
+  while (cur && cur !== end) { const nx = cur.nextSibling; if (!kept.has(cur)) cur.remove(); cur = nx; }
+  cur = container.firstChild;
+  for (const w of desired) { if (cur === w) cur = cur.nextSibling; else container.insertBefore(w, cur || end); }
+  return changed;
+}
+function card(t, opts = {}) {
+  const agent = BoardAgents.card(t); if (agent) return agent;
+  const { brief = false, nohead = false, pager = null, pagerSig = "" } = opts, column = columnOf(t), tree = taskTreeInfo(t);
+  const head = cardHeadEl(t, { nohead, pager }), lineNode = statusLineEl(statusLine(t), null), acts = cardActsEl(t);
+  const node = el("div", { cls: "card d", data: { task: t.id, status: column, provider: providerKey(t), ...(tree?.rootId ? { treeRoot: tree.rootId, ...(tree.tone >= 0 ? { treeTone: String(tree.tone) } : {}) } : {}) } }, head, lineNode, acts);
+  noteVisibleCard(t);
+  const { mainSpecs, extraSpecs } = cardSectionSpecs(t);
+  const mainCache = new Map(), extraCache = new Map();
+  const body = el("div", { cls: "d-body" });
+  reconcileCardSpecs(body, brief ? mainSpecs : [...mainSpecs, ...extraSpecs], mainCache);
+  let moreEl = null, extraBody = null;
+  if (brief) {
+    extraBody = el("div", { cls: "d-body" });
+    reconcileCardSpecs(extraBody, extraSpecs, extraCache);
+    if (extraBody.childNodes.length) {
+      moreEl = withToggle(el("details", { cls: "more" }, el("summary", { title: "Expand or collapse this card’s full prompt, turn history, activity log, timeline, and technical details." }, icon("right"), el("span", { text: "Prompt and details" })), extraBody), briefOpen, t.id);
+      body.append(moreEl);
+    }
+  }
+  node.append(body);
+  eaCardTools(node, t, acts);
+  const dRev = detailRevs.get(t.id) || 0, cRev = changesRevs.get(t.id) || 0, prRev = typeof BoardPr === "object" ? BoardPr.rev(t.id) || 0 : 0;
+  const sSig = summarySig(t);
+  node._cardState = {
+    brief, nohead, head, lineNode, acts, body, moreEl, extraBody, mainCache, extraCache,
+    headSig: `${sSig}|${nohead ? 1 : 0}|${pagerSig}|d${dRev}|c${cRev}|pr${prRev}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}`,
+    lineSig: `${rawHash(statusLine(t))}`,
+    actsSig: `${sSig}|d${dRev}|c${cRev}|pr${prRev}|${state.codexPanel || ""}|${state.grokPanel || ""}`,
+  };
+  return node;
+}
+function patchOpenCard(node, t, opts = {}) {
+  const st = node?._cardState;
+  const { brief = false, nohead = false, pager = null, pagerSig = "" } = opts;
+  if (!st || node.classList.contains("ag-card") || st.brief !== brief || st.nohead !== nohead) return false;
+  const tree = taskTreeInfo(t), column = columnOf(t);
+  node.dataset.status = column; node.dataset.provider = providerKey(t);
+  if (tree?.rootId) { node.dataset.treeRoot = tree.rootId; if (tree.tone >= 0) node.dataset.treeTone = String(tree.tone); else delete node.dataset.treeTone; }
+  else { delete node.dataset.treeRoot; delete node.dataset.treeTone; }
+  noteVisibleCard(t);
+  const dRev = detailRevs.get(t.id) || 0, cRev = changesRevs.get(t.id) || 0, prRev = typeof BoardPr === "object" ? BoardPr.rev(t.id) || 0 : 0;
+  const sSig = summarySig(t);
+  const headSig = `${sSig}|${nohead ? 1 : 0}|${pagerSig}|d${dRev}|c${cRev}|pr${prRev}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}`;
+  if (headSig !== st.headSig) { st.headSig = headSig; const next = cardHeadEl(t, { nohead, pager }); st.head.replaceWith(next); st.head = next; }
+  const line = statusLine(t), lineSig = rawHash(line);
+  if (lineSig !== st.lineSig) { st.lineSig = lineSig; const next = statusLineEl(line, null); st.lineNode.replaceWith(next); st.lineNode = next; }
+  const actsSig = `${sSig}|d${dRev}|c${cRev}|pr${prRev}|${state.codexPanel || ""}|${state.grokPanel || ""}`;
+  let actsChanged = false;
+  if (actsSig !== st.actsSig) { st.actsSig = actsSig; actsChanged = true; const next = cardActsEl(t); st.acts.replaceWith(next); st.acts = next; }
+  const { mainSpecs, extraSpecs } = cardSectionSpecs(t);
+  let secChanged = false;
+  if (brief) {
+    secChanged = reconcileCardSpecs(st.body, mainSpecs, st.mainCache, st.moreEl && st.moreEl.parentNode === st.body ? st.moreEl : null);
+    if (!st.extraBody) st.extraBody = el("div", { cls: "d-body" });
+    if (reconcileCardSpecs(st.extraBody, extraSpecs, st.extraCache)) secChanged = true;
+    if (st.extraBody.childNodes.length) {
+      if (!st.moreEl) {
+        st.moreEl = withToggle(el("details", { cls: "more" }, el("summary", { title: "Expand or collapse this card’s full prompt, turn history, activity log, timeline, and technical details." }, icon("right"), el("span", { text: "Prompt and details" })), st.extraBody), briefOpen, t.id);
+      } else { st.moreEl.open = briefOpen.has(t.id); }
+      if (st.moreEl.parentNode !== st.body || st.body.lastChild !== st.moreEl) st.body.append(st.moreEl);
+    } else if (st.moreEl) { st.moreEl.remove(); st.moreEl = null; }
+  } else {
+    secChanged = reconcileCardSpecs(st.body, [...mainSpecs, ...extraSpecs], st.mainCache);
+  }
+  if (actsChanged || secChanged) { node.querySelector(".ea-strip")?.remove(); eaCardTools(node, t, st.acts); }
+  scrollDirty = true;
+  return true;
 }
 
 // ---- Model menus --------------------------------------------------------------------------------
@@ -694,7 +828,7 @@ function modelMenu(providerOf, input, effort, keepEffort = "", { keepFor = "", s
   const note = el("span", {}), asks = el("span", {}, " ", ask, " · ", askAll), line = el("p", { className: "muted cmp-models", hidden: true }, note, asks);
   const firstModel = (choices, def) => (def ? choices.find(def.is) : choices.find((c) => c.default) || choices.find((c) => !c.hidden) || choices[0]);
   const effortTip = effort.title;
-  let other = false, sig = "", wanted = "", lastProvider = "", showing = "";
+  let other = false, sig = "", wanted = "", lastProvider = "", showing = "", lastListRef = null, lastListSig = "";
   function fillEfforts(provider, choices, value, drop, def) {
     if (provider === "antigravity" && isAgyOrchestrator(value)) {
       const was = effort.value;
@@ -712,13 +846,15 @@ function modelMenu(providerOf, input, effort, keepEffort = "", { keepFor = "", s
     if (was && effort.value !== was) effort.dispatchEvent(new Event("change"));
   }
   function sync(drop = false) {
+    if (!shown() && !drop) return;
     const provider = providerOf(), list = listedModels(provider), want = list && shown() ? provider : "";
     if (want !== wanted) { wanted = want; if (want) send("modelsWanted", { provider: want }); }
     if (provider !== lastProvider) { lastProvider = provider; other = false; }
     const name = PROVIDER_NAMES[provider], def = name && ownDefault ? ownDefault() : null, asked = state.modelAsks || [], asking = asked.includes(provider), failed = state.modelFails?.[provider] || "";
     const synced = list ? list.choices.filter((c) => c && typeof c.value === "string") : [], choices = synced.length ? synced : FALLBACK_MODEL_CHOICES[provider] || [], asItIs = !!unset.model && provider === keepFor;
     if (name && !def && !other && !asItIs && !input.value.trim() && choices.length) input.value = firstModel(choices).value;
-    const value = input.value.trim(), key = JSON.stringify([provider, list, value, other, effort.value, asked, failed, def ? [def.label, def.tip] : null]);
+    if (list !== lastListRef) { lastListRef = list; lastListSig = `${typeof modelsRev === "number" ? modelsRev : 0}:${list ? list.at || 0 : 0}:${synced.length}`; }
+    const value = input.value.trim(), key = `${provider}|${lastListSig}|${value}|${other ? 1 : 0}|${effort.value}|${asked.join(",")}|${failed}|${def ? `${def.label}:${def.tip}` : ""}`;
     if (key === sig && !drop) return; sig = key;
     if (!name) { line.hidden = true; pick.hidden = true; input.hidden = false; fillEfforts(provider, [], value, drop, null); return; }
     line.hidden = !list; asks.hidden = asking;
@@ -1025,7 +1161,13 @@ function syncComposer({ force = false } = {}) {
     if (provider) agentField.dataset.provider = provider; else delete agentField.dataset.provider;
   }
   const curProvider = composerProvider();
-  if (composerFields.inCodexPanel() && composerAccount()) { setComposerChoice("codex", ""); draft.account = ""; accountSwap = ""; }
+  if (composerFields.inCodexPanel() && composerAccount()) {
+    const cleared = composerAccount();
+    setComposerChoice("codex", ""); draft.account = "";
+    accountSwap = `Codex’s panel uses this window’s sign-in; cleared account “${cleared}”.`;
+  } else if (!composerFields.inCodexPanel() && accountSwap.startsWith("Codex’s panel uses this window’s sign-in;")) {
+    accountSwap = "";
+  }
   paintSignInHints(curProvider, composerAccount(), accountRoom, accountNote, accountSwap);
   for (const box of [modelBox, effortBox, permissionBox]) box.closest(".fld").hidden = !curProvider;
   const codexGoalOk = curProvider === "codex" && codexPanels(), agyOn = curProvider === "antigravity";
@@ -1033,7 +1175,12 @@ function syncComposer({ force = false } = {}) {
   if (goalBox.hidden && goalBox.checked) goalBox.checked = false;
   if (codexGoalOk && goalBox.checked && placeBox.value !== "panel") { placeBox.value = "panel"; draft.place = "panel"; }
   swarmBox.hidden = !agyOn || !partOn("new.swarm"); if (swarmBox.hidden && swarmBox.checked) swarmBox.checked = false;
-  if (composerFields.inCodexPanel() && composerAccount()) { setComposerChoice("codex", ""); draft.account = ""; accountSwap = ""; paintSignInHints(curProvider, "", accountRoom, accountNote, ""); }
+  if (composerFields.inCodexPanel() && composerAccount()) {
+    const cleared = composerAccount();
+    setComposerChoice("codex", ""); draft.account = "";
+    accountSwap = `Codex’s panel uses this window’s sign-in; cleared account “${cleared}”.`;
+    paintSignInHints(curProvider, "", accountRoom, accountNote, accountSwap);
+  }
   composerPanelNotes.sync(); if (typeof syncRefine === "function") syncRefine();
   for (const menu of liveModelMenus) menu.sync();
   ultracodeBox.hidden = !takesUltracode(curProvider, modelBox.value.trim());
@@ -1053,6 +1200,7 @@ function syncComposer({ force = false } = {}) {
   syncPromptRow();
   syncComposerText();
 }
+let lastSubmittedDraft = null, lastEditSnapshot = null, pendingEditorDetail = null;
 const orderText = (which) => (partOn("new." + which) ? (which === "after" ? afterBox : checksBox).value.trim() : "");
 function submitTask(startNow = true) {
   const start = startNow !== false, prompt = promptBox.value.trim(), { provider, account } = parseSignInValue(providerBox.value);
@@ -1065,6 +1213,9 @@ function submitTask(startNow = true) {
   const agyOrchestrator = agyOrchPicker.value(), ultracode = ultracodeSet();
   const goalMode = !goalBox.hidden && goalBox.checked, swarmMode = !swarmBox.hidden && swarmBox.checked;
   const effortVal = provider && !effortBox.disabled ? effortBox.value : "";
+  lastSubmittedDraft = { title: titleBox.value, prompt: promptBox.value, provider, account: provider ? account : "", model: provider ? modelBox.value.trim() : "",
+    effort: effortVal, permission: provider ? permissionBox.value : "", ultracode, place: placeBox.value, worktree: worktreeBox.checked,
+    goalMode, swarmMode, agyOrchestrator, after: afterBox.value, checks: checksBox.value, parentId, filledTitle };
   send("add", { title, untitled, prompt: provider ? prompt : "", provider, model: provider ? modelBox.value.trim() : "", effort: effortVal, permission: provider ? permissionBox.value : "",
     ultracode, place: placeBox.value, account: provider ? account : "", worktree: worktreeBox.checked, start, parent: parentId ? Number(parentId) : undefined, ...order,
     ...(goalMode ? { goalMode: true } : {}), ...(swarmMode ? { swarmMode: true } : {}), ...(agyOrchestrator ? { agyOrchestrator } : {}),
@@ -1076,6 +1227,18 @@ function submitTask(startNow = true) {
   goalBox.checked = false; swarmBox.checked = false;
   if (typeof dropRefinement === "function") dropRefinement(); if (typeof clearHorizonAttachment === "function") clearHorizonAttachment();
   startWhereLeft(); rememberDraft(); announce(`${start ? "Added" : "Queued"} ${title}`); closeComposer();
+}
+function restoreFailedAdd(m) {
+  const d = lastSubmittedDraft; lastSubmittedDraft = null;
+  if (!d) return;
+  const err = typeof m?.error === "string" && m.error.trim() ? m.error.trim() : "Could not add task. Your draft was restored.";
+  if (promptBox.value.trim() || titleBox.value.trim()) { announce(err); return; }
+  titleBox.value = d.title; promptBox.value = d.prompt; modelBox.value = d.model; afterBox.value = d.after; checksBox.value = d.checks;
+  parentId = d.parentId; filledTitle = d.filledTitle; worktreeBox.checked = d.worktree; goalBox.checked = d.goalMode; swarmBox.checked = d.swarmMode;
+  ultracodeBox.checked = d.ultracode === "on"; agyOrchPicker.set(d.agyOrchestrator || null); draft.place = d.place; draft.account = d.account;
+  setComposerChoice(d.provider, d.account); setSelect(effortBox, d.effort); setSelect(permissionBox, d.permission);
+  formOwn = true; startPick = null; composerSig = ""; composerFor = null;
+  openComposer(); syncComposer({ force: true }); setText(eaReason, err); eaReason.hidden = false; rememberDraft();
 }
 const composeSubtask = (t) => { parentId = t.id; openComposer(); };
 for (const box of [titleBox, promptBox, afterBox, checksBox]) box.addEventListener("input", () => { scheduleRememberDraft(); syncComposerText({ debounceAlike: true }); });
@@ -1135,7 +1298,7 @@ function placeSelBar() {
   const node = range?.commonAncestorContainer, at = node?.nodeType === 1 ? node : node?.parentElement, host = at?.closest?.(".reply, .turn-r, .turn-p, .prompt")?.closest(".card[data-task]");
   if (!host || at.closest("input, textarea, [contenteditable], .xterm") || !renderTasksById.get(host.dataset.task)) return hideSelBar();
   selFrom = { id: host.dataset.task, text }; if (!selBar.isConnected) document.body.append(selBar); selBar.hidden = false;
-  clampPopup(selBar, range.getBoundingClientRect(), null, { gap: 6, align: "left", scale: 1, margin: 6 });
+  clampPopup(selBar, range.getBoundingClientRect(), null, { gap: 6, align: "left", margin: 6 });
 }
 document.addEventListener("selectionchange", () => { if (!selPending) selPending = requestAnimationFrame(placeSelBar); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !selBar.hidden) hideSelBar(); });
@@ -1146,21 +1309,31 @@ function newTaskFromSelection(sourceId, excerpt) {
   parentId = t.id; withComposer(() => appendLines(`From task #${t.id} "${t.title}"${t.isolated ? ` (branch ${t.branch})` : ""}:\n\n${quoted}\n\n`)); window.getSelection()?.removeAllRanges();
 }
 
-function openTaskEditor(t) {
-  const title = el("input", { type: "text", value: t.title, maxLength: 200, title: "Title shown on this card across the board." });
-  const prompt = el("textarea", { rows: 6, value: t.prompt, title: "Instructions sent to the agent when this task starts." });
-  const ordering = finishing(), known = detailOf(t), had = Array.isArray(known?.checks) ? known.checks.filter((c) => typeof c === "string") : [];
-  const after = el("input", { type: "text", value: t.needs.join(", "), placeholder: "Task numbers, such as 3, 5. Empty: it waits for none", title: "Wait to start until these task numbers are Done (for example: 3, 5). Clear to remove dependencies.", maxLength: 200 });
-  let checksChanged = false, dlgObj = null, af = null, editOrch = null, ultracodeShown = null;
-  const checks = el("textarea", { rows: 3, value: had.join("\n"), disabled: !known, placeholder: known ? "One command a line, run in its folder. Empty: no checks" : "Open its card first to read and change its checks", title: "Shell commands (one per line) run in the task’s folder before Finish accepts the work.", on: { input: () => { checksChanged = true; } } });
-  const problem = el("p", { cls: "ln err", role: "alert", hidden: true });
-  const ultracode = choose("Ultracode", [["", "Claude’s own setting"], ["on", "On"], ["off", "Off"]], ULTRACODE_TIP); ultracode.value = t.ultracode;
+function editorDetailArrived(id, d) {
+  if (pendingEditorDetail && pendingEditorDetail.id === id) pendingEditorDetail.onDetail(d);
+}
+function restoreFailedEdit(m) {
+  const snap = lastEditSnapshot; lastEditSnapshot = null;
+  if (!snap || (m?.id != null && String(m.id) !== snap.t.id)) return;
+  openTaskEditor(snap.t, snap);
+}
+function openTaskEditor(t, restored = null) {
+  const title = el("input", { type: "text", value: restored ? restored.title : t.title, maxLength: 200, title: "Title shown on this card across the board." });
+  const prompt = el("textarea", { rows: 6, value: restored ? restored.prompt : t.prompt, title: "Instructions sent to the agent when this task starts." });
+  const ordering = finishing();
+  let known = detailOf(t), had = Array.isArray(known?.checks) ? known.checks.filter((c) => typeof c === "string") : [];
+  const after = el("input", { type: "text", value: restored ? restored.after : t.needs.join(", "), placeholder: "Task numbers, such as 3, 5. Empty: it waits for none", title: "Wait to start until these task numbers are Done (for example: 3, 5). Clear to remove dependencies.", maxLength: 200 });
+  let checksChanged = !!(restored && restored.checksChanged), dlgObj = null, af = null, editOrch = null, ultracodeShown = null;
+  const checks = el("textarea", { rows: 3, value: restored ? restored.checks : had.join("\n"), disabled: !known, placeholder: known ? "One command a line, run in its folder. Empty: no checks" : "Reading checks…", title: "Shell commands (one per line) run in the task’s folder before Finish accepts the work.", on: { input: () => { checksChanged = true; } } });
+  const problem = el("p", { cls: "ln err", role: "alert", hidden: !restored?.error, text: restored?.error || "" });
+  const ultracode = choose("Ultracode", [["", "Claude’s own setting"], ["on", "On"], ["off", "Off"]], ULTRACODE_TIP); ultracode.value = restored ? restored.ultracode : t.ultracode;
   const ultracodeField = field("Ultracode", ultracode);
-  const editGoal = toggleButton(!!t.goalMode, "Goal: On", "Goal: Off", GOAL_TIP_CODEX);
-  const editSwarm = toggleButton(!!t.swarmMode, "Swarm: On", "Swarm: Off", SWARM_TIP_AGY);
+  const editGoal = toggleButton(restored ? restored.goalMode : !!t.goalMode, "Goal: On", "Goal: Off", GOAL_TIP_CODEX);
+  const editSwarm = toggleButton(restored ? restored.swarmMode : !!t.swarmMode, "Swarm: On", "Swarm: Off", SWARM_TIP_AGY);
   const editModes = el("div", { cls: "cmp-opts" }, editGoal, editSwarm);
   const save = button("Save", () => {
-    const now = { title: title.value.trim(), prompt: prompt.value, ...af.values(), ultracode: ultracodeField.hidden ? "" : ultracode.value };
+    const vals = af.values();
+    const now = { title: title.value.trim(), prompt: prompt.value, ...vals, ultracode: ultracodeField.hidden ? "" : ultracode.value };
     const changes = Object.fromEntries(Object.entries(now).filter(([k, v]) => v !== t[k] && !(k === "title" && !v)));
     const nextGoal = !editGoal.hidden && editGoal.checked, nextSwarm = !editSwarm.hidden && editSwarm.checked, nextOrch = editOrch.value() || null;
     if (nextGoal !== !!t.goalMode) changes.goalMode = nextGoal;
@@ -1172,7 +1345,11 @@ function openTaskEditor(t) {
       if (waitFor.join(",") !== t.needs.join(",")) changes.after = waitFor.join(",");
       if (known && checksChanged && cmds.join("\n") !== had.join("\n")) changes.checks = cmds;
     }
-    dlgObj.close(); if (Object.keys(changes).length) send("edit", { id: t.n, changes });
+    if (Object.keys(changes).length) {
+      lastEditSnapshot = { t, title: title.value, prompt: prompt.value, ...vals, ultracode: ultracode.value, goalMode: nextGoal, swarmMode: nextSwarm, agyOrchestrator: nextOrch, after: after.value, checks: checks.value, checksChanged, error: "Could not save edits. Your changes were restored." };
+      send("edit", { id: t.n, changes });
+    }
+    dlgObj.close();
   }, "Save your edits to this task.", "b-pri");
   const syncEditModes = () => {
     const p = af.providerOf(), codexGoalOk = p === "codex" && codexPanels(), agyOn = p === "antigravity";
@@ -1183,18 +1360,31 @@ function openTaskEditor(t) {
     editModes.hidden = editGoal.hidden && editSwarm.hidden;
     editOrch.sync(); ultracodeShown.sync();
   };
+  const initVals = restored || t;
   ({ dlgObj, af } = mountAgentDialog("task-editor", `Edit #${t.id}`, `Edit ${t.title}`, [button("Cancel", () => dlgObj.close(), "Close without saving changes.", "b-sec"), save],
-    { allowEmpty: true, initial: { provider: t.provider, model: t.model, effort: t.effort, permission: t.permission, place: t.place, account: t.account },
-      keep: { provider: t.provider, account: t.account, effort: t.effort, permission: t.permission, place: t.place }, unset: { model: !t.model, effort: !t.effort, permission: !t.permission },
+    { allowEmpty: true, initial: { provider: initVals.provider, model: initVals.model, effort: initVals.effort, permission: initVals.permission, place: initVals.place, account: initVals.account },
+      keep: { provider: t.provider, account: t.account, effort: t.effort, permission: t.permission, place: t.place }, unset: { model: !initVals.model, effort: !initVals.effort, permission: !initVals.permission },
       providerTip: "Choose which AI agent and signed-in account run this task, or No agent to run a terminal program you pick.", modelTip: "Type a custom model ID.", effortTip: "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost." },
     { onProvider: () => {
         const p = af.providerOf(), s = p === t.provider ? t : providerStart(p);
         af.agentPicked({ ...s, account: af.accountOf() }); editOrch.set(p === "antigravity" ? s.agyOrchestrator : null);
         ultracode.value = s.ultracode || ""; syncEditModes();
       },
-      onClose: () => { liveModelMenus.delete(editOrch); liveModelMenus.delete(ultracodeShown); } }));
+      onClose: () => { if (pendingEditorDetail?.id === t.id) pendingEditorDetail = null; liveModelMenus.delete(editOrch); liveModelMenus.delete(ultracodeShown); } }));
+  if (ordering && !known) {
+    pendingEditorDetail = {
+      id: t.id,
+      onDetail: (d) => {
+        known = d; had = Array.isArray(d?.checks) ? d.checks.filter((c) => typeof c === "string") : [];
+        if (!checksChanged) checks.value = had.join("\n");
+        checks.disabled = false; checks.placeholder = "One command a line, run in its folder. Empty: no checks";
+        pendingEditorDetail = null;
+      },
+    };
+    send("detail", { ids: [t.n] });
+  }
   ultracodeShown = { sync: () => { const p = af.providerOf(), asItWas = p === t.provider && af.model.value.trim() === t.model; ultracodeField.hidden = !takesUltracode(p, af.model.value.trim()) && !(asItWas && t.ultracode); } };
-  editOrch = agyOrchestratorMenu(() => af.providerOf(), () => af.model.value, t.agyOrchestrator);
+  editOrch = agyOrchestratorMenu(() => af.providerOf(), () => af.model.value, initVals.agyOrchestrator);
   liveModelMenus.add(editOrch).add(ultracodeShown);
   af.model.addEventListener("input", () => { editOrch.sync(); ultracodeShown.sync(); });
   editGoal.addEventListener("change", () => { if (editGoal.checked && af.providerOf() === "codex" && codexPanels()) { af.place.value = "panel"; af.place.dispatchEvent(new Event("change")); } });

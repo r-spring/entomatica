@@ -6,10 +6,61 @@ use serde_json::{json, Value};
 use crate::{board::{Board, Task}, history, limits, usage};
 
 const AT_USAGE: &str = "Use --at with a time still to come: 08:00, 2026-12-21 08:00, 2026-12-21T08:00:00Z, or seconds since 1970";
+const MAX_UNIX_SECS: u64 = 253_402_300_799; // 9999-12-31T23:59:59Z (safe for i64 and date formatting)
 fn is_zoned_iso(s: &str) -> bool { s.ends_with(['Z', 'z']) || s.get(19..).is_some_and(|r| r.contains(['+', '-'])) }
 fn fact_json(db: &Board, id: u32, key: &str) -> Result<Option<Value>> { Ok(db.fact(id, key)?.and_then(|t| serde_json::from_str(&t).ok())) }
 fn schedule_json(t: &Task, at: u64, how: &str, dir: &str, called: &str, window: &str, why: &str, now: u64) -> Value {
     json!({ "at": at, "how": how, "provider": &t.provider, "account": &t.account, "dir": dir, "called": called, "window": window, "why": why, "made": now })
+}
+
+fn unit_secs(unit: &str) -> Option<u64> {
+    match unit.to_ascii_lowercase().as_str() {
+        "d" | "day" | "days" => Some(86_400),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Some(3_600),
+        "m" | "min" | "mins" | "minute" | "minutes" => Some(60),
+        "s" | "sec" | "secs" | "second" | "seconds" => Some(1),
+        _ => None,
+    }
+}
+
+enum Num { Int(u64), Dec(f64) }
+
+fn parse_num_prefix(s: &str) -> Option<(Num, usize)> {
+    let b = s.as_bytes();
+    let int_end = b.iter().take_while(|c| c.is_ascii_digit()).count();
+    if int_end == 0 { return None; }
+    if b.get(int_end) == Some(&b'.') {
+        let frac_end = int_end + 1 + b[int_end + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if frac_end > int_end + 1 {
+            let v: f64 = s[..frac_end].parse().ok()?;
+            return (v.is_finite() && (0.0..=1e9).contains(&v)).then_some((Num::Dec(v), frac_end));
+        }
+    }
+    s[..int_end].parse::<u64>().ok().map(|n| (Num::Int(n), int_end))
+}
+
+fn scale_secs(n: Num, each: u64) -> Option<u64> {
+    match n {
+        Num::Int(c) => c.checked_mul(each),
+        Num::Dec(v) => {
+            let secs = (v * each as f64).round();
+            (secs.is_finite() && secs >= 0.0 && secs <= (MAX_UNIX_SECS as f64)).then_some(secs as u64)
+        }
+    }
+}
+
+fn parse_compound_token(tok: &str) -> Option<u64> {
+    let (mut rem, mut sum) = (tok, 0u64);
+    while !rem.is_empty() {
+        let (num, num_end) = parse_num_prefix(rem)?;
+        let rest = &rem[num_end..];
+        let unit_end = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+        if unit_end == 0 { return None; }
+        let each = unit_secs(&rest[..unit_end])?;
+        sum = sum.checked_add(scale_secs(num, each)?)?;
+        rem = &rest[unit_end..];
+    }
+    Some(sum)
 }
 
 /// The reset a stop's words name (Unix seconds): a zoned timestamp or a span from `stopped`.
@@ -22,16 +73,18 @@ pub fn named_reset(text: &str, stopped: u64) -> Option<u64> {
         let (mut total, mut j) = (0u64, i + 1);
         while j < words.len() {
             let tok = words[j];
-            let end = tok.bytes().take_while(u8::is_ascii_digit).count();
-            let Ok(count) = tok[..end].parse::<u64>() else { break };
-            let unit = if end < tok.len() { &tok[end..] } else { j += 1; words.get(j).copied().unwrap_or("") };
-            let each = match unit.to_ascii_lowercase().as_str() {
-                "d" | "day" | "days" => 86_400u64, "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
-                "m" | "min" | "mins" | "minute" | "minutes" => 60, _ => break,
+            let Some((num, num_end)) = parse_num_prefix(tok) else { break };
+            let (part, step) = if num_end == tok.len() {
+                let Some(each) = words.get(j + 1).copied().and_then(unit_secs) else { break };
+                let Some(s) = scale_secs(num, each) else { break };
+                (s, 2)
+            } else {
+                let Some(s) = parse_compound_token(tok) else { break };
+                (s, 1)
             };
-            let Some(next) = count.checked_mul(each).and_then(|s| total.checked_add(s)) else { break };
+            let Some(next) = total.checked_add(part) else { break };
             total = next;
-            j += 1;
+            j += step;
             if words.get(j).is_some_and(|w| w.eq_ignore_ascii_case("and")) { j += 1; }
         }
         if total > 0 { return stopped.checked_add(total); }
@@ -42,7 +95,7 @@ pub fn named_reset(text: &str, stopped: u64) -> Option<u64> {
 /// The time `--at` names: Unix seconds, zoned ISO, local date-time, or next local `HH:MM`.
 pub fn at(written: &str, now: u64) -> Result<u64> {
     let s = written.trim();
-    let found = if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) { s.parse().ok() }
+    let found = if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) { s.parse::<u64>().ok().filter(|&n| n <= MAX_UNIX_SECS) }
     else if s.len() > 19 && is_zoned_iso(s) { usage::seconds(s) }
     else if let Some((h, m)) = s.split_once(':').filter(|_| s.len() <= 5) {
         let (hour, minute): (u32, u32) = (h.parse().ok().context(AT_USAGE)?, m.parse().ok().context(AT_USAGE)?);
@@ -54,7 +107,7 @@ pub fn at(written: &str, now: u64) -> Result<u64> {
             history::from_local(&format!("{tomorrow} {hour:02}:{minute:02}"))
         })
     } else { history::from_local(s) };
-    let at = found.context(AT_USAGE)?;
+    let at = found.filter(|&n| n <= MAX_UNIX_SECS).context(AT_USAGE)?;
     ensure!(at > now, "{} has passed. {AT_USAGE}", history::when(at, now));
     Ok(at)
 }

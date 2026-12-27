@@ -11,7 +11,7 @@ function eaTakeOwnLook() {
   const own = knownLook(eaOwnLook), was = sharedLook(); eaOwnLook = null;
   if (own && own !== was && !tabLook()) saveLook({ ...(inTab ? {} : { layout: own }), parts: { ...(state.look?.parts || {}), "layout.tab": inTab ? own : was } });
 }
-const eaNewLook = () => { ea.history.length = 0; ea.undo = null; Object.assign(boardUi, { filtersOpen: false, accounts: false, notifOpen: false }); };
+const eaNewLook = () => { ea.history.length = 0; ea.undo = null; closeAllOverlays(); };
 const eaLookName = (id) => (id === "control" ? "Control Desk" : Entomatica.nameOf(id) || id[0].toUpperCase() + id.slice(1));
 
 const eaPalette = el("select", { ariaLabel: "Appearance", title: "Appearance", on: { change: () => {
@@ -164,7 +164,7 @@ function eaReturn() {
   const prior = ea.history.pop(); if (!prior) return;
   const { focus, index, scroll, workspace, ...patch } = prior, missing = patch.sel && !renderTasksById.has(patch.sel);
   Entomatica.restore(workspace); if (missing) patch.sel = null;
-  searchInput.value = patch.query; setUi({ ...patch, compose: false, accounts: false, filtersOpen: false });
+  searchInput.value = patch.query; setUi({ ...patch, ...overlayResetPatch(), compose: false });
   queueMicrotask(() => { for (const [k, y, x] of scroll) firstShown('[data-scroll="' + cssEsc(k) + '"]')?.scrollTo(x, y); });
   const target = firstShown('[data-focus-key="' + cssEsc(focus) + '"]'), titles = [...boardRoot.querySelectorAll("button.tt")].filter(isShown);
   (target || titles[Math.min(index, titles.length - 1)] || firstShown("[data-focus-key=ws-tools]") || eaSettings).focus({ preventScroll: !!target });
@@ -201,7 +201,7 @@ boardRoot.addEventListener("click", (e) => {
 document.addEventListener("keydown", (e) => {
   if (e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey) return;
   if (e.key === "Escape") { if (openMenuEl) { closeMenu(); e.preventDefault(); } else if (!anyModalDialogOpen() && !document.querySelector("dialog.theme-editor[open]") && closeTopLayer()) e.preventDefault(); return; }
-  if (state.mode !== "board" || anyModalDialogOpen() || e.target?.closest?.("input, textarea, select, [contenteditable]")) return;
+  if (state.mode !== "board" || anyModalDialogOpen() || e.target?.closest?.("input, textarea, select, [contenteditable], .card-terminal")) return;
   const impl = LOOK_IMPLS[currentLook()]; if (impl?.key?.(e)) { e.preventDefault(); return; }
   const title = e.target.closest?.("button.tt"), id = title?.closest("[data-id]")?.dataset.id;
   if (e.key === "p" && id && partOn("keys.peek")) { const t = renderTasksById.get(id); if (t) { e.preventDefault(); eaPeek(t); } return; }

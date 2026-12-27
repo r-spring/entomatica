@@ -11,7 +11,7 @@ use search_index::{
     DoneCardDoc, SearchOptions,
 };
 use setup::{
-    execute_park_plan, execute_sweep_plan, format_compact_duration, format_live_heartbeat,
+    execute_park_plan, execute_sweep_plan, execute_sweep_plan_forced, format_compact_duration, format_live_heartbeat,
     format_status_line, park_plan, resolve_cli_alias, sanitize_remote_url, setup_workspace,
     sweep_plan, CliAlias, ConfirmAction, LiveHeartbeat, OrphanWorktree, ParkOptions, RemoteOutcome,
     StatusLineInput, SweepOptions, SweepPlan, TaskEntry,
@@ -626,13 +626,24 @@ fn f225_sweep_plan_enumerates_orphans_and_requires_confirmation() {
     assert!(refused.is_err());
     assert!(wt_orphan.exists());
 
-    // Confirmed execution removes orphan worktree + merged branch, preserves active + unmerged branch!
-    let exec = execute_sweep_plan(
+    // Unforced confirmed execution refuses dirty unregistered folder (WP-09).
+    let refused_dirty = execute_sweep_plan(
         dir.path(),
         &plan,
         &ConfirmAction::yes(&plan.confirmation_token),
     )
-    .expect("confirmed sweep");
+    .expect("confirmed sweep keeps dirty orphan");
+    assert!(refused_dirty.removed_worktrees.is_empty());
+    assert!(wt_orphan.exists());
+
+    // Forced confirmed execution removes orphan worktree + merged branch, preserves active + unmerged branch!
+    let exec = execute_sweep_plan_forced(
+        dir.path(),
+        &plan,
+        &ConfirmAction::yes(&plan.confirmation_token),
+        true,
+    )
+    .expect("confirmed forced sweep");
     assert_eq!(exec.removed_worktrees, vec![wt_orphan.clone()]);
     assert_eq!(exec.deleted_branches, vec!["entomatica/2".to_owned()]);
     assert_eq!(

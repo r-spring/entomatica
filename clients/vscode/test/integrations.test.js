@@ -120,7 +120,7 @@ test('issuesList: valid options, defaults, and invalid input rejection', async (
 
   await assert.rejects(() => h.api.issuesList({ state: 'merged' }), /must be one of/);
   await assert.rejects(() => h.api.issuesList({ limit: 0 }), /between 1 and 1000/);
-  await assert.rejects(() => h.api.issuesList({ search: 'foo; rm -rf' }), /shell metacharacters/);
+  await assert.rejects(() => h.api.issuesList({ search: 'foo\nbar' }), /control characters/);
   await assert.rejects(() => h.api.issuesList('bad'), /arguments object/);
 });
 
@@ -130,7 +130,7 @@ test('strict input validation rejects non-object args, relative paths, control c
   await assert.rejects(() => h.api.obsidianScan([]), /arguments object/);
   await assert.rejects(() => h.api.obsidianScan({ folder: 'relative/path' }), /absolute path/);
   await assert.rejects(() => h.api.obsidianScan({ folder: '/vault\n--bad' }), /control characters/);
-  await assert.rejects(() => h.api.obsidianScan({ folder: '/vault$(whoami)' }), /shell metacharacters/);
+  await assert.rejects(() => h.api.obsidianScan({ folder: '\\\\server\\share\\vault' }), /UNC|network/i);
   await assert.rejects(() => h.api.obsidianScan({ folder: '--help' }), /must not start with/);
   await assert.rejects(() => h.api.obsidianScan({ folder: '/vault/../other' }), /traversal/);
   await assert.rejects(() => h.api.vaultUpload({ id: -1 }), /positive integer/);

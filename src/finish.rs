@@ -18,10 +18,10 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -127,35 +127,66 @@ pub(crate) fn kill_pid_tree(pid: u32) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_proc_stat(pid: u32) -> Option<(u32, u64)> {
+    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut f = text[text.rfind(')')? + 1..].split_whitespace();
+    let _state = f.next()?;
+    let ppid: u32 = f.next()?.parse().ok()?;
+    let start: u64 = f.nth(17)?.parse().ok()?;
+    Some((ppid, start))
+}
+
+#[cfg(target_os = "linux")]
+fn is_interactive_shell_name(name: &str) -> bool {
+    let base = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    matches!(base.as_str(), "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "csh" | "tcsh" | "nu" | "pwsh")
+}
+
+#[cfg(target_os = "linux")]
+fn kill_pid_verified(pid: u32, start_time: u64) {
+    if let Ok(p) = libc::pid_t::try_from(pid) {
+        if linux_proc_stat(pid).is_some_and(|(_, s)| s == start_time) {
+            unsafe { libc::kill(p, libc::SIGTERM); }
+            thread::sleep(Duration::from_millis(150));
+            if linux_proc_stat(pid).is_some_and(|(_, s)| s == start_time) {
+                unsafe { libc::kill(p, libc::SIGKILL); }
+            }
+        }
+    }
+}
+
 fn cleanup_worktree_helpers(project: &Path, id: u32, done: &mut Vec<String>) -> usize {
     let wt = plain(&folder(project, id));
     let wt_norm = norm_win_path(&wt.canonicalize().map_or(wt, |p| plain(&p)).to_string_lossy());
     if wt_norm.is_empty() { return 0; }
     vlog(&format!("checking helper processes referencing {wt_norm}"));
     let mut killed = Vec::new();
-    let mut kill_match = |pid: u32, name: &str, cmdline: &str| {
-        vlog(&format!("ending orphan helper pid {pid} ({name}): {cmdline}"));
-        kill_pid_tree(pid);
-        killed.push(format!("{name}#{pid}"));
-    };
     #[cfg(windows)]
     if let Ok(shell_path) = program::find(OsStr::new("pwsh")).or_else(|_| program::find(OsStr::new("powershell"))) {
         #[derive(Deserialize)] struct ProcRow { pid: u32, parent: u32, #[serde(default)] name: String, #[serde(default)] cmd: String }
         #[derive(Deserialize)] #[serde(untagged)] enum Rows { Many(Vec<ProcRow>), One(ProcRow) }
-        let mut skip = vec![std::process::id()];
-        if let Some(p) = program::parent_id() { skip.push(p); }
-        let skip_arg = skip.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-        let script = "$ErrorActionPreference='SilentlyContinue';$skip=@();if($env:ENTOMATICA_SKIP_PIDS){$skip=$env:ENTOMATICA_SKIP_PIDS.Split(',')};Get-CimInstance Win32_Process|ForEach-Object{if($skip -contains [string]$_.ProcessId){return};[pscustomobject]@{pid=[int]$_.ProcessId;parent=[int]$_.ParentProcessId;name=[string]$_.Name;cmd=[string]$_.CommandLine}}|ConvertTo-Json -Compress";
+        // Emit all rows so Rust can walk the full ancestor chain without losing parent links.
+        let script = "$ErrorActionPreference='SilentlyContinue';Get-CimInstance Win32_Process|ForEach-Object{[pscustomobject]@{pid=[int]$_.ProcessId;parent=[int]$_.ParentProcessId;name=[string]$_.Name;cmd=[string]$_.CommandLine}}|ConvertTo-Json -Compress";
         let mut cmd = Command::new(shell_path);
-        if let Ok(out) = program::windowless(&mut cmd).env("ENTOMATICA_SKIP_PIDS", &skip_arg).args(["-NoProfile", "-NonInteractive", "-Command", script]).stdin(Stdio::null()).output() {
-            if out.status.success() {
-                let rows = match serde_json::from_slice::<Rows>(&out.stdout) { Ok(Rows::Many(v)) => v, Ok(Rows::One(r)) => vec![r], Err(_) => Vec::new() };
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        if let Ok(run) = crate::util::proc::run_with_timeout(&mut cmd, None, Duration::from_secs(10), 4 << 20) {
+            if run.success() {
+                let rows = match serde_json::from_slice::<Rows>(&run.stdout) { Ok(Rows::Many(v)) => v, Ok(Rows::One(r)) => vec![r], Err(_) => Vec::new() };
                 let parents: HashMap<u32, u32> = rows.iter().map(|r| (r.pid, r.parent)).collect();
-                let mut skip_set: std::collections::HashSet<u32> = skip.into_iter().collect();
-                let mut cur = program::parent_id();
-                while let Some(p) = cur { if p <= 4 || !skip_set.insert(p) { break; } cur = parents.get(&p).copied(); }
+                let mut skip_set = std::collections::HashSet::new();
+                let me = std::process::id();
+                let mut cur = Some(me);
+                while let Some(p) = cur {
+                    if p <= 4 || !skip_set.insert(p) { break; }
+                    cur = parents.get(&p).copied().or_else(|| if p == me { program::parent_id() } else { None });
+                }
                 for r in rows {
-                    if r.pid > 4 && !skip_set.contains(&r.pid) && !is_excluded_helper_name(&r.name) && matches_worktree_target(&r.cmd, &wt_norm) { kill_match(r.pid, &r.name, &r.cmd); }
+                    if r.pid > 4 && !skip_set.contains(&r.pid) && !is_excluded_helper_name(&r.name) && matches_worktree_target(&r.cmd, &wt_norm) {
+                        vlog(&format!("ending orphan helper pid {} ({}): {}", r.pid, r.name, r.cmd));
+                        kill_pid_tree(r.pid);
+                        killed.push(format!("{}#{}", r.name, r.pid));
+                    }
                 }
             }
         }
@@ -164,16 +195,23 @@ fn cleanup_worktree_helpers(project: &Path, id: u32, done: &mut Vec<String>) -> 
     {
         let (mut skip, mut pid) = (std::collections::HashSet::new(), std::process::id());
         while pid > 1 && skip.insert(pid) {
-            let Some(t) = fs::read_to_string(format!("/proc/{pid}/stat")).ok() else { break };
-            pid = t.rfind(')').and_then(|i| t[i + 1..].split_whitespace().nth(1)).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let Some((ppid, _)) = linux_proc_stat(pid) else { break };
+            pid = ppid;
         }
         for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
             let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()).filter(|p| !skip.contains(p)) else { continue };
+            let Some((_, start_time)) = linux_proc_stat(pid) else { continue };
             let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim().to_owned();
             if is_excluded_helper_name(&comm) { continue; }
             let cmdline = fs::read(format!("/proc/{pid}/cmdline")).map(|b| String::from_utf8_lossy(&b).replace('\0', " ")).unwrap_or_default();
             let cwd = fs::read_link(format!("/proc/{pid}/cwd")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            if matches_worktree_target(&cmdline, &wt_norm) || matches_worktree_target(&cwd, &wt_norm) { kill_match(pid, &comm, &cmdline); }
+            let cmd_hit = matches_worktree_target(&cmdline, &wt_norm);
+            let cwd_hit = !is_interactive_shell_name(&comm) && matches_worktree_target(&cwd, &wt_norm);
+            if cmd_hit || cwd_hit {
+                vlog(&format!("ending orphan helper pid {pid} ({comm}): {cmdline}"));
+                kill_pid_verified(pid, start_time);
+                killed.push(format!("{comm}#{pid}"));
+            }
         }
     }
     if !killed.is_empty() { done.push(format!("ended {} helper process(es): {}", killed.len(), killed.join(", "))); }
@@ -219,6 +257,42 @@ pub(crate) fn message(title: &str, files: &[String], turns: u32) -> String {
 pub fn commands(db: &Board, id: u32) -> Result<Vec<String>> { Ok(db.fact(id, "checks")?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()) }
 pub fn check_timeout_secs(db: &Board) -> Option<u64> { db.pref("ui.check_timeout_secs").ok().flatten().and_then(|v| v.trim().parse().ok()).filter(|s| (1..=MAX_CHECK_TIMEOUT_SECS).contains(s)) }
 
+/// Parses `.entomatica/checks.json` in either the canonical JSON object form
+/// `{"name": {"run": "...", "what": "..."}}` or the backward-compatible array form
+/// `[{"name": "...", "command": "...", "description": "..."}]`.
+pub(crate) fn parse_checks_json(bytes: &[u8]) -> Result<Vec<CheckPreset>> {
+    let text = std::str::from_utf8(bytes).context("Invalid UTF-8 in .entomatica/checks.json")?;
+    let val: Value = serde_json::from_str(utext::strip_bom(text)).context("Invalid JSON in .entomatica/checks.json")?;
+    let mut presets = Vec::new();
+    match val {
+        Value::Array(items) => {
+            for (idx, item) in items.into_iter().enumerate() {
+                let obj = item.as_object().with_context(|| format!("Check preset #{} in .entomatica/checks.json must be a JSON object", idx + 1))?;
+                let name = obj.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+                let command = obj.get("command").or_else(|| obj.get("run")).and_then(Value::as_str).unwrap_or("").to_owned();
+                let description = obj.get("description").or_else(|| obj.get("what")).and_then(Value::as_str).unwrap_or("").to_owned();
+                ensure!(!name.trim().is_empty(), "Check preset #{} has an empty name", idx + 1);
+                ensure!(!command.trim().is_empty(), "Check preset '{}' has an empty command", name.trim());
+                presets.push(CheckPreset { name, command, description });
+            }
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = map.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (idx, (name, item)) in entries.into_iter().enumerate() {
+                let obj = item.as_object().with_context(|| format!("Check preset '{name}' in .entomatica/checks.json must be a JSON object"))?;
+                let command = obj.get("run").or_else(|| obj.get("command")).and_then(Value::as_str).unwrap_or("").to_owned();
+                let description = obj.get("what").or_else(|| obj.get("description")).and_then(Value::as_str).unwrap_or("").to_owned();
+                ensure!(!name.trim().is_empty(), "Check preset #{} has an empty name", idx + 1);
+                ensure!(!command.trim().is_empty(), "Check preset '{}' has an empty command", name.trim());
+                presets.push(CheckPreset { name, command, description });
+            }
+        }
+        _ => bail!("Invalid JSON in .entomatica/checks.json: expected a JSON object or array of check presets"),
+    }
+    Ok(presets)
+}
+
 pub fn load_catalogue(project: &Path) -> Result<Vec<CheckPreset>> {
     let dir = project.join(".entomatica");
     let dm = match fs::symlink_metadata(&dir) {
@@ -238,12 +312,7 @@ pub fn load_catalogue(project: &Path) -> Result<Vec<CheckPreset>> {
     ensure!(meta.len() <= MAX_CATALOGUE_BYTES, ".entomatica/checks.json exceeds 64 KiB limit ({} bytes)", meta.len());
     let buf = fsx::read_capped(&path, MAX_CATALOGUE_BYTES as usize + 1)?;
     ensure!(buf.len() as u64 <= MAX_CATALOGUE_BYTES, ".entomatica/checks.json exceeds 64 KiB limit");
-    let presets: Vec<CheckPreset> = serde_json::from_slice(&buf).context("Invalid JSON in .entomatica/checks.json")?;
-    for (idx, p) in presets.iter().enumerate() {
-        ensure!(!p.name.trim().is_empty(), "Check preset #{} has an empty name", idx + 1);
-        ensure!(!p.command.trim().is_empty(), "Check preset '{}' has an empty command", p.name.trim());
-    }
-    Ok(presets)
+    parse_checks_json(&buf)
 }
 
 fn shell(command: &str) -> Result<Command> {
@@ -260,23 +329,39 @@ fn shell(command: &str) -> Result<Command> {
 }
 
 fn run_one(command: &str, cwd: &Path, timeout_secs: Option<u64>) -> Result<(Option<i32>, String, f64)> {
+    const MAX_CHECK_FORWARD_BYTES: usize = 64 << 20;
     if let Some(s) = timeout_secs { ensure!((1..=MAX_CHECK_TIMEOUT_SECS).contains(&s), "Check timeout must be between 1 and {MAX_CHECK_TIMEOUT_SECS} seconds (got {s})"); }
     let started = Instant::now();
     let mut cmd = shell(command)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = program::windowless(&mut cmd).current_dir(plain(cwd)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().with_context(|| format!("Could not start the check: {command}"))?;
     let kept = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let copy = |mut from: Box<dyn Read + Send>, is_err: bool| {
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let copy = |mut from: Box<dyn Read + Send>, is_err: bool, tx: mpsc::Sender<()>| {
         let kept = Arc::clone(&kept);
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
+            let mut total = 0usize;
             while let Ok(n @ 1..) = from.read(&mut buf) {
-                if is_err { let _ = io::stderr().write_all(&buf[..n]); } else { let mut o = io::stdout(); let _ = o.write_all(&buf[..n]); let _ = o.flush(); }
+                if total < MAX_CHECK_FORWARD_BYTES {
+                    let take = n.min(MAX_CHECK_FORWARD_BYTES - total);
+                    if is_err { let _ = io::stderr().write_all(&buf[..take]); } else { let mut o = io::stdout(); let _ = o.write_all(&buf[..take]); let _ = o.flush(); }
+                    total = total.saturating_add(take);
+                }
                 if let Ok(mut k) = kept.lock() { k.extend_from_slice(&buf[..n]); let over = k.len().saturating_sub(KEPT); k.drain(..over); }
             }
-        })
+            let _ = tx.send(());
+        });
     };
-    let readers: Vec<_> = [child.stdout.take().map(|o| copy(Box::new(o), false)), child.stderr.take().map(|e| copy(Box::new(e), true))].into_iter().flatten().collect();
+    let mut reader_count = 0usize;
+    if let Some(o) = child.stdout.take() { copy(Box::new(o), false, done_tx.clone()); reader_count += 1; }
+    if let Some(e) = child.stderr.take() { copy(Box::new(e), true, done_tx.clone()); reader_count += 1; }
+    drop(done_tx);
     let wait_res: Result<std::process::ExitStatus> = match timeout_secs {
         None => child.wait().map_err(Into::into),
         Some(secs) => {
@@ -284,14 +369,19 @@ fn run_one(command: &str, cwd: &Path, timeout_secs: Option<u64>) -> Result<(Opti
             loop {
                 match child.try_wait() {
                     Ok(Some(st)) => break Ok(st),
-                    Ok(None) if Instant::now() >= deadline => { program::end_tree(&mut child, false); let _ = child.wait(); break Err(anyhow::anyhow!("Check timed out after {secs}s: {command}")); }
+                    Ok(None) if Instant::now() >= deadline => { program::end_tree(&mut child, true); let _ = child.wait(); break Err(anyhow::anyhow!("Check timed out after {secs}s: {command}")); }
                     Ok(None) => thread::sleep(Duration::from_millis(25)),
-                    Err(e) => { program::end_tree(&mut child, false); let _ = child.wait(); break Err(e.into()); }
+                    Err(e) => { program::end_tree(&mut child, true); let _ = child.wait(); break Err(e.into()); }
                 }
             }
         }
     };
-    for r in readers { let _ = r.join(); }
+    // Bounded drain wait so an escaped grandchild keeping stdio open cannot defeat timeouts.
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    for _ in 0..reader_count {
+        let rem = drain_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() || done_rx.recv_timeout(rem).is_err() { break; }
+    }
     let status = wait_res?;
     Ok((status.code(), kept.lock().map(|k| String::from_utf8_lossy(&k).into_owned()).unwrap_or_default(), started.elapsed().as_secs_f64()))
 }
@@ -404,7 +494,7 @@ pub(crate) fn merge(worktree: &Path, what: &str, name: &str, branch: &str) -> Re
     if !g.ok(&["merge-base", what, "HEAD"]) { return Ok(Merged::UnrelatedHistories(format!("fatal: refusing to merge unrelated histories ({name} and {branch} share no common base commit)"))); }
     let merged = git_out(worktree, &["merge", "--no-edit", "-m", &format!("Merge {name} into {branch}"), what])?;
     if merged.status.success() { return Ok(Merged::Merged); }
-    let (clash, out) = (g.ask(&["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default().lines().collect::<Vec<_>>().join(", "), said(&merged));
+    let (clash, out) = (git_nul(&g, &["diff", "--name-only", "--diff-filter=U", "-z"]).join(", "), said(&merged));
     if midway(worktree) { let _ = git_out(worktree, &["merge", "--abort"]); }
     if out.to_ascii_lowercase().contains("unrelated histories") { return Ok(Merged::UnrelatedHistories(out)); }
     if !clash.is_empty() || out.contains("CONFLICT") { return Ok(Merged::Clash(clash, out)); }
@@ -462,8 +552,14 @@ fn unstage(worktree: &Path, paths: &[String]) -> Result<()> {
 
 /// True if `rel` in `worktree` is a regular text file containing raw Git conflict markers.
 pub(crate) fn has_conflict_markers(worktree: &Path, rel: &str) -> bool {
-    let Ok(bytes) = fs::read(worktree.join(rel)) else { return false };
-    if bytes.len() > 8 * 1024 * 1024 || bytes.contains(&0) { return false; }
+    const MAX_MARKER_BYTES: usize = 8 * 1024 * 1024;
+    let path = worktree.join(rel);
+    let Ok(meta) = fs::symlink_metadata(&path) else { return false };
+    if upath::is_symlink_or_reparse(&path) || !meta.is_file() || meta.len() > MAX_MARKER_BYTES as u64 {
+        return false;
+    }
+    let Ok(bytes) = fsx::read_capped(&path, MAX_MARKER_BYTES + 1) else { return false };
+    if bytes.len() > MAX_MARKER_BYTES || bytes.contains(&0) { return false; }
     let (mut saw_start, mut saw_sep) = (false, false);
     for line in String::from_utf8_lossy(&bytes).lines() {
         if line.starts_with("<<<<<<< ") || line == "<<<<<<<" { saw_start = true; }
@@ -482,34 +578,48 @@ pub(crate) fn cleanup_recovery_refs(project: &Path, id: u32) {
     }
 }
 
-pub(crate) fn commit_loose(worktree: &Path, how: Bringing, message: impl FnOnce(&[String]) -> String) -> Result<Committed> {
-    let (shown, g) = (plain(worktree), Git::new(worktree));
-    let non_merge_midway = ["REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
+fn midway_state(worktree: &Path, g: &Git) -> (bool, bool) {
+    if let Some(gdir) = git_dir_fast(worktree) {
+        let non_merge = ["REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"]
+            .iter().any(|name| gdir.join(name).exists());
+        let merging = gdir.join("MERGE_HEAD").exists();
+        return (non_merge, merging);
+    }
+    let non_merge = ["REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
         .iter().any(|name| g.ask(&["rev-parse", "-q", "--verify", name]).is_some());
     let merging = g.ask(&["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_some();
+    (non_merge, merging)
+}
+
+pub(crate) fn commit_loose(worktree: &Path, how: Bringing, message: impl FnOnce(&[String]) -> String) -> Result<Committed> {
+    let (shown, g) = (plain(worktree), Git::new(worktree));
+    let (non_merge_midway, merging) = midway_state(worktree, &g);
     ensure!(!non_merge_midway && (!merging || how == Bringing::Finish), "A merge is under way in the task's folder, {}. Finish or abort it there first", shown.display());
     let changed = loose(worktree)?;
     if changed.is_empty() && !merging { return Ok(Committed::default()); }
     let unmerged: Vec<&str> = changed.iter().filter(|(s, _)| matches!(s.as_str(), "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU")).map(|(_, p)| p.as_str()).collect();
     ensure!(unmerged.is_empty(), "These files in {} still hold a conflict: {}", shown.display(), unmerged.join(", "));
-    if merging {
-        let marked: Vec<&str> = changed.iter().filter(|(s, p)| !s.contains('D') && has_conflict_markers(worktree, p)).map(|(_, p)| p.as_str()).collect();
-        ensure!(marked.is_empty(), "These files in {} still contain conflict markers: {}", shown.display(), marked.join(", "));
-    }
+    let marked: Vec<&str> = changed.iter().filter(|(s, p)| !s.contains('D') && has_conflict_markers(worktree, p)).map(|(_, p)| p.as_str()).collect();
+    ensure!(marked.is_empty(), "These files in {} still contain conflict markers: {}", shown.display(), marked.join(", "));
     if how == Bringing::Finish {
-        let secrets: Vec<&str> = changed.iter().filter(|(s, p)| (s == "??" || s.starts_with('A')) && secret_like(p)).map(|(_, p)| p.as_str()).collect();
+        let secrets: Vec<&str> = changed.iter()
+            .filter(|(s, p)| (s == "??" || s.contains(['A', 'R', 'C'])) && secret_like(p))
+            .map(|(_, p)| p.as_str())
+            .collect();
         ensure!(secrets.is_empty(), "These new files in {} look like they hold secrets, and are not committed for you: {}. Remove them, add them to .gitignore, or commit them yourself", shown.display(), secrets.join(", "));
     }
-    let (kept, before) = if how == Bringing::Delivery {
-        let tree = g.out(&["write-tree"])?;
-        ensure!(tree.status.success(), "Git could not note what is staged in {}, so nothing was delivered\n{}", shown.display(), said(&tree));
-        (String::from_utf8_lossy(&tree.stdout).trim().to_owned(), staged_added(worktree)?)
-    } else { (String::new(), Vec::new()) };
+    let tree = g.out(&["write-tree"])?;
+    ensure!(tree.status.success(), "Git could not note what is staged in {}\n{}", shown.display(), said(&tree));
+    let kept = String::from_utf8_lossy(&tree.stdout).trim().to_owned();
+    let before = staged_added(worktree)?;
     let made = (|| -> Result<Committed> {
         let added = git_out(worktree, &["add", "-A"])?;
         ensure!(added.status.success(), "Git could not stage the changes\n{}", said(&added));
         let mut skipped = Vec::new();
-        if how == Bringing::Delivery {
+        if how == Bringing::Finish {
+            let staged_secrets: Vec<String> = staged_added(worktree)?.into_iter().filter(|p| secret_like(p)).collect();
+            ensure!(staged_secrets.is_empty(), "These new files in {} look like they hold secrets, and are not committed for you: {}. Remove them, add them to .gitignore, or commit them yourself", shown.display(), staged_secrets.join(", "));
+        } else {
             let find_s = || -> Result<Vec<String>> { Ok(staged_added(worktree)?.into_iter().filter(|p| secret_like(p) && !before.contains(p)).collect()) };
             skipped = find_s()?;
             unstage(worktree, &skipped)?;
@@ -533,9 +643,11 @@ pub(crate) fn commit_loose(worktree: &Path, how: Bringing, message: impl FnOnce(
         }, said(&committed));
         Ok(Committed { files, skipped })
     })();
-    if let (Err(error), Bringing::Delivery) = (&made, how) {
-        if !g.ok(&["read-tree", &kept]) {
-            return Err(anyhow::anyhow!("{error:#}\nGit could not put back what was staged in {} before the delivery. See what is staged there with  git status", shown.display()));
+    if let Err(error) = &made {
+        if how == Bringing::Delivery || format!("{error:#}").contains("look like they hold secrets") {
+            if !g.ok(&["read-tree", &kept]) {
+                return Err(anyhow::anyhow!("{error:#}\nGit could not put back what was staged in {}. See what is staged there with  git status", shown.display()));
+            }
         }
     }
     made
@@ -553,19 +665,69 @@ fn normalize_crlf(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// True when an untracked regular file matches the blob on `branch` (exact or CRLF-normalized).
+/// Checks a batch of untracked regular files against blobs on `branch` in a single `git cat-file --batch` call.
 /// Adapted from `matchesBlob` in `src/finish-untracked.ts` (r-spring/entomatical 1a7e7f0, GPL v3).
-fn untracked_matches_branch(project: &Path, branch: &str, rel_path: &str) -> bool {
-    let rel = rel_path.replace('\\', "/");
-    if rel.is_empty() || Path::new(&rel).is_absolute() || rel.split('/').any(|p| p.is_empty() || p == "." || p == ".." || p.eq_ignore_ascii_case(".git")) { return false; }
-    let full = project.join(&rel);
-    if !fs::symlink_metadata(&full).is_ok_and(|m| m.is_file()) || upath::is_symlink_or_reparse(&full) { return false; }
-    let (Ok(rc), Some(pc)) = (project.canonicalize(), full.parent().and_then(|p| p.canonicalize().ok())) else { return false };
-    if !pc.starts_with(&rc) { return false; }
-    let (g, spec) = (Git::new(project), format!("{branch}:{rel}"));
-    if g.ask(&["cat-file", "-t", &spec]).as_deref() != Some("blob") { return false; }
-    let (Ok(blob), Ok(disk)) = (g.out(&["cat-file", "blob", &spec]), fs::read(&full)) else { return false };
-    blob.status.success() && (disk == blob.stdout || (!disk.contains(&0) && !blob.stdout.contains(&0) && normalize_crlf(&disk) == normalize_crlf(&blob.stdout)))
+fn batch_untracked_matches_branch(project: &Path, branch: &str, candidates: &[String]) -> Vec<bool> {
+    const MAX_MATCH_BYTES: usize = 32 * 1024 * 1024;
+    let mut results = vec![false; candidates.len()];
+    if candidates.is_empty() { return results; }
+    let Ok(rc) = project.canonicalize() else { return results };
+    let mut valid: Vec<(usize, String, PathBuf)> = Vec::new();
+    for (idx, rel_path) in candidates.iter().enumerate() {
+        let rel = rel_path.replace('\\', "/");
+        if rel.is_empty() || rel.contains(['\n', '\r', '\0']) || Path::new(&rel).is_absolute()
+            || rel.split('/').any(|p| p.is_empty() || p == "." || p == ".." || p.eq_ignore_ascii_case(".git"))
+        { continue; }
+        let full = project.join(&rel);
+        let Ok(meta) = fs::symlink_metadata(&full) else { continue };
+        if !meta.is_file() || upath::is_symlink_or_reparse(&full) || meta.len() > MAX_MATCH_BYTES as u64 { continue; }
+        let Some(pc) = full.parent().and_then(|p| p.canonicalize().ok()) else { continue };
+        if !pc.starts_with(&rc) { continue; }
+        valid.push((idx, rel, full));
+    }
+    if valid.is_empty() { return results; }
+    let Ok(mut child) = Git::new(project).cmd().args(["cat-file", "--batch"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return results };
+    let mut stdin_buf = String::new();
+    for (_, rel, _) in &valid {
+        stdin_buf.push_str(branch);
+        stdin_buf.push(':');
+        stdin_buf.push_str(rel);
+        stdin_buf.push('\n');
+    }
+    let writer = child.stdin.take().map(|mut pipe| thread::spawn(move || { let _ = pipe.write_all(stdin_buf.as_bytes()); }));
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = BufReader::new(stdout);
+        let mut header = String::new();
+        for (idx, _, full) in &valid {
+            header.clear();
+            let Ok(n) = reader.read_line(&mut header) else { break };
+            if n == 0 { break; }
+            let trimmed = header.trim_end_matches(['\r', '\n']);
+            if trimmed.ends_with(" missing") { continue; }
+            let mut parts = trimmed.split_whitespace();
+            let (_oid, Some(kind), Some(size_s)) = (parts.next(), parts.next(), parts.next()) else { break };
+            let Ok(size) = size_s.parse::<usize>() else { break };
+            if kind != "blob" || size > MAX_MATCH_BYTES {
+                if io::copy(&mut (&mut reader).take((size as u64).saturating_add(1)), &mut io::sink()).is_err() { break; }
+                continue;
+            }
+            let mut blob = vec![0u8; size];
+            if reader.read_exact(&mut blob).is_err() { break; }
+            let mut nl = [0u8; 1];
+            if reader.read_exact(&mut nl).is_err() { break; }
+            if let Ok(disk) = fsx::read_capped(full, MAX_MATCH_BYTES + 1) {
+                if disk.len() <= MAX_MATCH_BYTES
+                    && (disk == blob || (!disk.contains(&0) && !blob.contains(&0) && normalize_crlf(&disk) == normalize_crlf(&blob)))
+                {
+                    results[*idx] = true;
+                }
+            }
+        }
+    }
+    if let Some(h) = writer { let _ = h.join(); }
+    let _ = child.wait();
+    results
 }
 
 pub(crate) fn forward(project: &Path, onto: &str, branch: &str, how: Bringing) -> Result<(String, usize)> {
@@ -574,10 +736,17 @@ pub(crate) fn forward(project: &Path, onto: &str, branch: &str, how: Bringing) -
     ensure!(g.ask(&["symbolic-ref", "--short", "HEAD"]).as_deref() == Some(onto), "The {lbl} is no longer on {onto}, so {nothing}");
     ensure!(!midway(project), "A merge is under way in the {lbl}, so {nothing}. Finish or abort it there first");
     let changing = git_nul(&g, &["diff", "--name-only", "--no-renames", "-z", "HEAD", branch]);
-    let (mut overlap, mut matching) = (Vec::new(), Vec::new());
+    let (mut overlap, mut untracked_overlap) = (Vec::new(), Vec::new());
     for (st, path) in loose(project)? {
         if !changing.iter().any(|c| same_repo_path(c, &path)) { continue; }
-        if how == Bringing::Finish && st == "??" && untracked_matches_branch(project, branch, &path) { matching.push(path); } else { overlap.push(path); }
+        if how == Bringing::Finish && st == "??" { untracked_overlap.push(path); } else { overlap.push(path); }
+    }
+    let mut matching = Vec::new();
+    if !untracked_overlap.is_empty() {
+        let matched = batch_untracked_matches_branch(project, branch, &untracked_overlap);
+        for (path, is_match) in untracked_overlap.into_iter().zip(matched) {
+            if is_match { matching.push(path); } else { overlap.push(path); }
+        }
     }
     ensure!(overlap.is_empty(), "The {lbl} has uncommitted changes to files this task changed, so {nothing}: {}", overlap.join(", "));
     let before = g.ask(&["rev-parse", "HEAD"]).context("The project folder has no commit")?;
@@ -611,11 +780,14 @@ fn stop_if_running(db: &mut Board, id: u32, stage: &mut &'static str, done: &mut
     db.ask_stop(id).with_context(|| format!("Could not ask task #{id} to stop cleanly"))?;
     let wait_ms = env_ms("ENTOMATICA_FINISH_STOP_MS", DEFAULT_STOP_WAIT_MS);
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let mut backoff_ms = 50u64;
     loop {
         let now_state = state_of(db)?;
         if !matches!(now_state.as_str(), "starting" | "running") { done.push(format!("stopped task #{id}")); return Ok(()); }
-        ensure!(Instant::now() < deadline, "Task #{id} is still {now_state} after asking it to stop cleanly and waiting {wait_ms}ms. Wait for it to stop or stop it in its own window, then finish again");
-        thread::sleep(Duration::from_millis(50));
+        let rem = deadline.saturating_duration_since(Instant::now());
+        ensure!(!rem.is_zero(), "Task #{id} is still {now_state} after asking it to stop cleanly and waiting {wait_ms}ms. Wait for it to stop or stop it in its own window, then finish again");
+        thread::sleep(Duration::from_millis(backoff_ms).min(rem));
+        backoff_ms = (backoff_ms.saturating_mul(3) / 2).min(250);
     }
 }
 
@@ -693,7 +865,7 @@ fn remove_worktree_resilient(project: &Path, id: u32, branch: &str, onto: &str, 
     for (i, &delay) in delays_ms.iter().enumerate() {
         if delay > 0 {
             vlog(&format!("retrying worktree removal for #{id} (attempt {}/{}) after {delay}ms", i + 1, delays_ms.len()));
-            let again = cleanup_worktree_helpers(project, id, done);
+            let again = if kill_helpers { cleanup_worktree_helpers(project, id, done) } else { 0 };
             thread::sleep(Duration::from_millis(if again > 0 { delay.max(350) } else { delay }));
         }
         let has_git_link = wt_path.join(".git").symlink_metadata().is_ok();
@@ -755,7 +927,8 @@ fn steps(db: &mut Board, id: u32, o: &Options, stage: &mut &'static str, done: &
         project: &project, id, title: &task.title, branch: &branch, onto: &onto, remote, theirs, name, pr_on_reject: o.pr_on_reject,
     });
     let (mut head, mut to, mut has_folder) = (String::new(), String::new(), folder(&project, id).try_exists()?);
-    if has_folder && contains(&project, &onto, &branch) && clear_leftover(&project, id, &branch)? {
+    let mut already_in_onto = contains(&project, &onto, &branch);
+    if has_folder && already_in_onto && clear_leftover(&project, id, &branch)? {
         has_folder = false;
         done.push("cleared the folder an earlier Finish left behind".into());
     }
@@ -764,12 +937,16 @@ fn steps(db: &mut Board, id: u32, o: &Options, stage: &mut &'static str, done: &
         let wt = attached(&project, id, &branch)?;
         *stage = "committing the work";
         let given = o.message.clone().filter(|m| !m.trim().is_empty());
+        let had_merge = git_dir_fast(&wt).is_some_and(|d| d.join("MERGE_HEAD").exists());
         let committed = commit_loose(&wt, Bringing::Finish, |f| given.unwrap_or_else(|| message(&task.title, f, 0)))?;
-        if !committed.files.is_empty() { done.push(format!("committed {} file{} on {branch}", committed.files.len(), if committed.files.len() == 1 { "" } else { "s" })); }
+        if !committed.files.is_empty() || had_merge {
+            if !committed.files.is_empty() { done.push(format!("committed {} file{} on {branch}", committed.files.len(), if committed.files.len() == 1 { "" } else { "s" })); }
+            already_in_onto = contains(&project, &onto, &branch);
+        }
         Some(wt)
     } else { None };
     let (g_proj, mut need_merge) = (Git::new(&project), true);
-    if contains(&project, &onto, &branch) {
+    if already_in_onto {
         if let Some(wt) = worktree_opt.as_ref().filter(|_| !checks.is_empty()) {
             *stage = "running the checks";
             ensure!(run_checks_on(db, id, wt, &checks, check_timeout)?, "A check failed. The project folder was not touched. Its output is above and in  entomatica show {id}");
@@ -863,6 +1040,7 @@ fn steps(db: &mut Board, id: u32, o: &Options, stage: &mut &'static str, done: &
 
 pub fn finish(db: &mut Board, id: u32, o: &Options) -> Result<()> {
     let _verbose = VerboseGuard::enter(o.verbose);
+    home::require(db)?;
     let task = db.task(id)?;
     let pre_worktree = task.isolated.then(|| folder(&db.project, id));
     if task.isolated && task.state == "done" && !branched(&db.project, &format!("entomatica/{id}")) && !folder(&db.project, id).try_exists()? {
@@ -902,6 +1080,7 @@ pub fn finish(db: &mut Board, id: u32, o: &Options) -> Result<()> {
 }
 
 pub(crate) fn context_write_back(db: &mut Board, id: u32) {
+    if let Err(e) = home::require(db) { eprintln!("Context write-back skipped for #{id}: {e:#}"); return; }
     let Ok(Some(raw)) = db.fact(id, "context") else { return };
     let Ok(link) = serde_json::from_str::<crate::context_store::ContextLink>(&raw).map_err(|e| eprintln!("Context write-back skipped for #{id}: invalid link ({e})")) else { return };
     let Ok(task) = db.task(id) else { return };
@@ -956,14 +1135,12 @@ fn closable(db: &mut Board, id: u32) -> Result<std::result::Result<(String, Path
 /// Adapted from `finishLanded`/`finish` in `src/board.ts` & `src/orchestrator.ts` (r-spring/entomatical 1a7e7f0, GPL v3).
 pub fn close(db: &mut Board, id: u32) -> Result<String> {
     let refuse = |why: String| anyhow::anyhow!("close: nothing was changed: {why}. Finish on task #{id} is the user's");
+    let _finish_lock = acquire_finish_lock(db.state_dir()).map_err(|e| refuse(format!("{e:#}")))?;
     let (onto, worktree) = match closable(db, id)? { Ok(f) => f, Err(why) => return Err(refuse(why)) };
     let (project, branch) = (db.project.clone(), format!("entomatica/{id}"));
-    let mut removed = crate::session::remove_worktree(&project, id, false)?;
-    if !removed.status.success() {
-        if cleanup_worktree_helpers(&project, id, &mut Vec::new()) > 0 { thread::sleep(Duration::from_millis(350)); removed = crate::session::remove_worktree(&project, id, false)?; }
-        if !removed.status.success() && !clear_leftover(&project, id, &branch)? {
-            return Err(refuse(format!("git kept its folder, {}\n{}", plain(&folder(&project, id)).display(), said(&removed))));
-        }
+    let removed = crate::session::remove_worktree(&project, id, false)?;
+    if !removed.status.success() && !clear_leftover(&project, id, &branch)? {
+        return Err(refuse(format!("git kept its folder, {}\n{}", plain(&folder(&project, id)).display(), said(&removed))));
     }
     let deleted = Git::new(&project).out(&["branch", "-d", "--", &branch])?;
     ensure!(deleted.status.success(), "close: its folder was removed, and git kept the branch {branch}. Nothing was committed or merged\n{}", said(&deleted));

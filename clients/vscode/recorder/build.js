@@ -20,16 +20,19 @@ if (process.platform !== 'win32') {
   console.log('Dictate\u2019s Windows recorder is built only on Windows. Linux records with arecord.');
   process.exit(0);
 }
+try { fs.rmSync(out, { force: true }); } catch {}
 const windows = process.env.WINDIR || process.env.SystemRoot || 'C:\\Windows';
 const csc = ['Framework64', 'Framework'].map((folder) => path.join(windows, 'Microsoft.NET', folder, 'v4.0.30319', 'csc.exe')).find((file) => fs.existsSync(file));
 if (!csc) {
-  console.warn(`Dictate\u2019s recorder was not built: the C# compiler of .NET Framework 4 was not found under ${windows}\\Microsoft.NET. Dictate will say that the recorder is missing.`);
-  process.exit(0);
+  console.error(`Dictate\u2019s recorder was not built: the C# compiler of .NET Framework 4 was not found under ${windows}\\Microsoft.NET.`);
+  process.exit(1);
 }
 fs.mkdirSync(path.dirname(out), { recursive: true });
 try {
   cp.execFileSync(csc, ['/nologo', '/optimize', '/target:exe', '/out:' + out, source], { stdio: 'inherit', windowsHide: true });
   console.log('Built ' + out);
 } catch (error) {
-  console.warn(`Dictate\u2019s recorder was not built (${error.message}). Dictate will say that the recorder is missing.`);
+  try { fs.rmSync(out, { force: true }); } catch {}
+  console.error(`Dictate\u2019s recorder failed to compile (${error.message}).`);
+  process.exit(1);
 }

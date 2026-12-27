@@ -16,10 +16,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_PAIRWISE_TASKS: usize = 24;
 const RADAR_THREADS: usize = 6;
+const STALE_RADAR_AGE: Duration = Duration::from_secs(300);
 static SNAP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -37,6 +38,8 @@ pub struct TaskRadar {
     pub behind: u64,
     pub conflicts_with_main: Vec<String>,
     pub conflicts_with: Vec<PairConflict>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -45,19 +48,77 @@ pub struct Radar {
     pub tasks: Vec<TaskRadar>,
     pub finish_order: Vec<u32>,
     pub clean_review: Vec<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
-struct TempDir(PathBuf);
+/// Ephemeral per-scan Git object + index scratch directory so dirty snapshots and `merge-tree`
+/// writes never leave permanent dangling blobs/trees/commits in the repo's `.git/objects`.
+struct RadarScratch {
+    dir: PathBuf,
+    objs: PathBuf,
+    alt_objs: String,
+}
 
-impl Drop for TempDir {
+impl RadarScratch {
+    fn new(common: &Path) -> Option<Self> {
+        sweep_stale_radar_dirs(common);
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let seq = SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = common.join(format!("entomatica-radar-{}-{seq}-{stamp}", std::process::id()));
+        let objs = dir.join("objects");
+        fs::create_dir_all(&objs).ok()?;
+        let alt_path = plain(&common.join("objects")).to_string_lossy().into_owned();
+        let delim = if cfg!(windows) { ';' } else { ':' };
+        let alt_objs = if alt_path.contains(delim) || alt_path.starts_with('"') {
+            format!("\"{}\"", alt_path.replace('\\', "\\\\").replace('"', "\\\""))
+        } else {
+            alt_path
+        };
+        Some(Self { dir, objs, alt_objs })
+    }
+
+    fn apply_env(&self, cmd: &mut Command) {
+        cmd.env("GIT_OBJECT_DIRECTORY", plain(&self.objs))
+            .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.alt_objs);
+    }
+}
+
+impl Drop for RadarScratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn sweep_stale_radar_dirs(common: &Path) {
+    let Ok(entries) = fs::read_dir(common) else { return };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !s.starts_with("entomatica-radar-") { continue; }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if !meta.is_dir() || crate::util::path::is_symlink_or_reparse(&path) { continue; }
+        if meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age >= STALE_RADAR_AGE) {
+            let _ = fs::remove_dir_all(&path);
+        }
     }
 }
 
 fn git_readonly(cwd: &Path) -> Command {
     let mut cmd = git(cwd);
     cmd.arg("--no-optional-locks");
+    cmd
+}
+
+fn git_readonly_scratch(cwd: &Path, scratch: Option<&RadarScratch>) -> Command {
+    let mut cmd = git_readonly(cwd);
+    if let Some(sc) = scratch {
+        sc.apply_env(&mut cmd);
+    }
     cmd
 }
 
@@ -86,49 +147,54 @@ fn worktree_dirty(wt: &Path) -> bool {
 }
 
 /// Build an ephemeral commit object capturing all tracked + untracked changes in `wt` without
-/// touching `wt`'s real index or working files. Returns `None` on any error so callers fall back
-/// to the committed branch tip.
-fn snapshot_dirty_commit_with(project: &Path, common: &Path, wt: &Path, parent_oid: &str) -> Option<String> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
+/// touching `wt`'s real index, working files, or the shared `.git/objects` store.
+/// Returns `parent_oid` directly when the resulting tree matches `parent_oid^{tree}` (stat-dirty
+/// only), and `None` on any error so callers fall back to the committed branch tip.
+fn snapshot_dirty_commit_in(
+    project: &Path,
+    common: &Path,
+    scratch: &RadarScratch,
+    wt: &Path,
+    parent_oid: &str,
+) -> Option<String> {
     let seq = SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = common.join(format!("entomatica-radar-{}-{seq}-{stamp}", std::process::id()));
-    fs::create_dir_all(&dir).ok()?;
-    let _guard = TempDir(dir.clone());
-    let index = plain(&dir).join("index");
+    let index = plain(&scratch.dir).join(format!("index-{seq}"));
     let git_dir = plain(common);
     let work_tree = plain(wt);
 
     let run = |args: &[&str]| -> Option<std::process::Output> {
-        let out = git_readonly(wt)
-            .args([
-                "-c",
-                "core.sparseCheckout=false",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.untrackedCache=false",
-                "-c",
-                "core.safecrlf=false",
-            ])
-            .args(args)
-            .env("GIT_DIR", &git_dir)
-            .env("GIT_WORK_TREE", &work_tree)
-            .env("GIT_INDEX_FILE", &index)
-            .output()
-            .ok()?;
+        let mut cmd = git_readonly(wt);
+        cmd.args([
+            "-c",
+            "core.sparseCheckout=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "core.safecrlf=false",
+        ])
+        .args(args)
+        .env("GIT_DIR", &git_dir)
+        .env("GIT_WORK_TREE", &work_tree)
+        .env("GIT_INDEX_FILE", &index);
+        scratch.apply_env(&mut cmd);
+        let out = cmd.output().ok()?;
         out.status.success().then_some(out)
     };
 
     run(&["read-tree", parent_oid])?;
     run(&["add", "-A"])?;
     let tree_out = run(&["write-tree"])?;
+    let _ = fs::remove_file(&index);
     let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
     if tree_oid.is_empty() {
         return None;
     }
-    let commit_out = git_readonly(project)
+    if ask_ro(project, &["rev-parse", "--verify", &format!("{parent_oid}^{{tree}}")]).as_deref() == Some(tree_oid.as_str()) {
+        return Some(parent_oid.to_owned());
+    }
+    let commit_out = git_readonly_scratch(project, Some(scratch))
         .args(["commit-tree", &tree_oid, "-p", parent_oid, "-m", "entomatica radar snapshot"])
         .output()
         .ok()?;
@@ -137,12 +203,6 @@ fn snapshot_dirty_commit_with(project: &Path, common: &Path, wt: &Path, parent_o
     }
     let oid = String::from_utf8_lossy(&commit_out.stdout).trim().to_owned();
     (!oid.is_empty()).then_some(oid)
-}
-
-fn snapshot_dirty_commit(project: &Path, wt: &Path, branch: &str) -> Option<String> {
-    let common = common_git_dir(project)?;
-    let parent_oid = ask_ro(project, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])?;
-    snapshot_dirty_commit_with(project, &common, wt, &parent_oid)
 }
 
 fn entomatica_branch_oids(project: &Path) -> HashMap<String, String> {
@@ -199,8 +259,8 @@ impl ChangedPaths {
     }
 }
 
-fn changed_paths_between(project: &Path, base: &str, tip: &str) -> Option<ChangedPaths> {
-    let out = git_readonly(project)
+fn changed_paths_between(project: &Path, scratch: Option<&RadarScratch>, base: &str, tip: &str) -> Option<ChangedPaths> {
+    let out = git_readonly_scratch(project, scratch)
         .args(["diff", "--name-status", "--no-renames", "-z", base, tip])
         .output()
         .ok()?;
@@ -272,8 +332,8 @@ pub(crate) enum MergeSim {
 
 /// Simulate merging `rev_a` and `rev_b` purely in Git's object database via
 /// `git merge-tree --write-tree --name-only --no-messages -z`. Never touches any worktree.
-pub(crate) fn simulate_merge(project: &Path, rev_a: &str, rev_b: &str) -> MergeSim {
-    let Ok(out) = git_readonly(project)
+fn simulate_merge_in(project: &Path, scratch: Option<&RadarScratch>, rev_a: &str, rev_b: &str) -> MergeSim {
+    let Ok(out) = git_readonly_scratch(project, scratch)
         .args([
             "merge-tree",
             "--write-tree",
@@ -316,6 +376,11 @@ pub(crate) fn simulate_merge(project: &Path, rev_a: &str, rev_b: &str) -> MergeS
     })
 }
 
+pub(crate) fn simulate_merge(project: &Path, rev_a: &str, rev_b: &str) -> MergeSim {
+    let scratch = common_git_dir(project).and_then(|c| RadarScratch::new(&c));
+    simulate_merge_in(project, scratch.as_ref(), rev_a, rev_b)
+}
+
 /// Compute the zero-touch Conflict Radar for all open isolated tasks on the board.
 pub fn radar(db: &mut Board) -> Result<Radar> {
     let project = db.project.clone();
@@ -346,6 +411,7 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
         changed: Option<ChangedPaths>,
         conflicts_with_main: Vec<String>,
         conflicts_with: Vec<PairConflict>,
+        unavailable: Option<String>,
     }
 
     let jobs: Vec<PrepJob<'_>> = snap
@@ -368,6 +434,7 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
         .collect();
 
     let common = (!jobs.is_empty()).then(|| common_git_dir(&project)).flatten();
+    let scratch = common.as_deref().and_then(RadarScratch::new);
 
     let mut items: Vec<Candidate> = parallel_map(&jobs, RADAR_THREADS, |job| {
         let wt = folder(&project, job.id);
@@ -391,18 +458,20 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
         let sim_ref = if dirty {
             common
                 .as_deref()
-                .and_then(|c| snapshot_dirty_commit_with(&project, c, &wt, &job.parent_oid))
+                .zip(scratch.as_ref())
+                .and_then(|(c, sc)| snapshot_dirty_commit_in(&project, c, sc, &wt, &job.parent_oid))
                 .unwrap_or_else(|| format!("refs/heads/{}", job.branch))
         } else {
             job.parent_oid.clone()
         };
 
-        let (conflicts_with_main, base_oid, changed) = if ahead == 0 && !dirty {
-            (Vec::new(), None, None)
+        let (conflicts_with_main, unavailable, base_oid, changed) = if ahead == 0 && !dirty {
+            (Vec::new(), None, None, None)
         } else {
-            let conflicts = match simulate_merge(&project, &onto_oid, &sim_ref) {
-                MergeSim::Conflicts(files) => files,
-                MergeSim::Clean | MergeSim::Unavailable(_) => Vec::new(),
+            let (conflicts, unavail) = match simulate_merge_in(&project, scratch.as_ref(), &onto_oid, &sim_ref) {
+                MergeSim::Conflicts(files) => (files, None),
+                MergeSim::Clean => (Vec::new(), None),
+                MergeSim::Unavailable(why) => (Vec::new(), Some(why)),
             };
             let base = if behind == 0 {
                 Some(onto_oid.clone())
@@ -411,8 +480,8 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
             };
             let ch = base
                 .as_deref()
-                .and_then(|b| changed_paths_between(&project, b, &sim_ref));
-            (conflicts, base, ch)
+                .and_then(|b| changed_paths_between(&project, scratch.as_ref(), b, &sim_ref));
+            (conflicts, unavail, base, ch)
         };
 
         Candidate {
@@ -427,10 +496,24 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
             changed,
             conflicts_with_main,
             conflicts_with: Vec::new(),
+            unavailable,
         }
     });
 
     // Pairwise simulation across open tasks that actually have changes against `onto`.
+    let truncated = items.len() > MAX_PAIRWISE_TASKS;
+    let mut warnings = Vec::new();
+    if truncated {
+        warnings.push(format!(
+            "Pairwise conflict checks capped at {MAX_PAIRWISE_TASKS} of {} open tasks; remaining tasks were not checked pairwise.",
+            items.len()
+        ));
+    }
+    for it in &items {
+        if let Some(why) = &it.unavailable {
+            warnings.push(format!("Task #{} merge check unavailable: {why}", it.id));
+        }
+    }
     let limit = items.len().min(MAX_PAIRWISE_TASKS);
     let distinct_bases: HashSet<&str> = items[..limit]
         .iter()
@@ -444,7 +527,7 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
             .map(str::to_owned)
             .collect();
         let diffs = parallel_map(&bases, RADAR_THREADS, |b| {
-            changed_paths_between(&project, b, &onto_oid)
+            changed_paths_between(&project, scratch.as_ref(), b, &onto_oid)
         });
         bases.into_iter().zip(diffs).collect()
     } else {
@@ -496,20 +579,23 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
     }
 
     let pair_results = parallel_map(&pairs_to_sim, RADAR_THREADS, |&(i, j)| {
-        simulate_merge(&project, &items[i].sim_ref, &items[j].sim_ref)
+        simulate_merge_in(&project, scratch.as_ref(), &items[i].sim_ref, &items[j].sim_ref)
     });
     for ((i, j), sim) in pairs_to_sim.into_iter().zip(pair_results) {
-        if let MergeSim::Conflicts(files) = sim {
-            let id_i = items[i].id;
-            let id_j = items[j].id;
-            items[i].conflicts_with.push(PairConflict {
-                id: id_j,
-                files: files.clone(),
-            });
-            items[j].conflicts_with.push(PairConflict {
-                id: id_i,
-                files,
-            });
+        match sim {
+            MergeSim::Conflicts(files) => {
+                let id_i = items[i].id;
+                let id_j = items[j].id;
+                items[i].conflicts_with.push(PairConflict { id: id_j, files: files.clone() });
+                items[j].conflicts_with.push(PairConflict { id: id_i, files });
+            }
+            MergeSim::Unavailable(why) => {
+                let (id_i, id_j) = (items[i].id, items[j].id);
+                warnings.push(format!("Pairwise check #{id_i} vs #{id_j} unavailable: {why}"));
+                if items[i].unavailable.is_none() { items[i].unavailable = Some(why.clone()); }
+                if items[j].unavailable.is_none() { items[j].unavailable = Some(why); }
+            }
+            MergeSim::Clean => {}
         }
     }
 
@@ -517,6 +603,7 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
     ordered_idx.sort_by_key(|&idx| {
         let it = &items[idx];
         (
+            it.unavailable.is_some(),
             !it.conflicts_with_main.is_empty(),
             it.conflicts_with.len(),
             it.conflicts_with_main.len(),
@@ -526,7 +613,7 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
     let finish_order: Vec<u32> = ordered_idx.iter().map(|&idx| items[idx].id).collect();
     let clean_review: Vec<u32> = ordered_idx
         .iter()
-        .filter(|&&idx| items[idx].reviewable && items[idx].conflicts_with_main.is_empty())
+        .filter(|&&idx| items[idx].reviewable && items[idx].conflicts_with_main.is_empty() && items[idx].unavailable.is_none())
         .map(|&idx| items[idx].id)
         .collect();
 
@@ -540,6 +627,7 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
             behind: it.behind,
             conflicts_with_main: it.conflicts_with_main,
             conflicts_with: it.conflicts_with,
+            unavailable: it.unavailable,
         })
         .collect();
 
@@ -548,6 +636,8 @@ pub fn radar(db: &mut Board) -> Result<Radar> {
         tasks,
         finish_order,
         clean_review,
+        truncated,
+        warnings,
     })
 }
 
@@ -647,7 +737,7 @@ pub fn finish_check(
     let dirty = !loose_entries.is_empty();
     let secret_files: Vec<String> = loose_entries
         .iter()
-        .filter(|(state, path)| (state == "??" || state.starts_with('A')) && finish::secret_like(path))
+        .filter(|(state, path)| (state == "??" || state.contains(['A', 'R', 'C'])) && finish::secret_like(path))
         .map(|(_, path)| path.clone())
         .collect();
     let marker_files: Vec<String> = if has_folder {
@@ -660,9 +750,17 @@ pub fn finish_check(
         Vec::new()
     };
 
+    let common = common_git_dir(&project);
+    let scratch = common.as_deref().and_then(RadarScratch::new);
     let sim_ref = if has_branch {
         if has_folder && dirty && !midway {
-            snapshot_dirty_commit(&project, &wt, &branch)
+            common
+                .as_deref()
+                .zip(scratch.as_ref())
+                .and_then(|(c, sc)| {
+                    let parent_oid = ask_ro(&project, &["rev-parse", "--verify", &format!("refs/heads/{branch}")])?;
+                    snapshot_dirty_commit_in(&project, c, sc, &wt, &parent_oid)
+                })
                 .unwrap_or_else(|| format!("refs/heads/{branch}"))
         } else {
             format!("refs/heads/{branch}")
@@ -671,46 +769,53 @@ pub fn finish_check(
         String::new()
     };
 
-    let conflicts_with_main = if !has_branch || midway {
-        Vec::new()
+    let (conflicts_with_main, main_unavailable) = if !has_branch || midway {
+        (Vec::new(), None)
     } else {
-        match simulate_merge(&project, &onto, &sim_ref) {
-            MergeSim::Conflicts(files) => files,
-            MergeSim::Clean | MergeSim::Unavailable(_) => Vec::new(),
+        match simulate_merge_in(&project, scratch.as_ref(), &onto, &sim_ref) {
+            MergeSim::Conflicts(files) => (files, None),
+            MergeSim::Clean => (Vec::new(), None),
+            MergeSim::Unavailable(why) => (Vec::new(), Some(why)),
         }
     };
 
     let mut remote_target: Option<String> = None;
     let mut conflicts_with_remote: Vec<String> = Vec::new();
-    let vault_on = crate::vault::load_config(db).ok().flatten().is_some();
+    let mut remote_unavailable: Option<String> = None;
+    let vault_on = crate::vault::blocks_remote_push(db).unwrap_or(false)
+        || crate::vault::load_config(db).ok().flatten().is_some();
     if include_remote && !vault_on && has_branch && !midway {
         if let Ok((remote, theirs)) = finish::follows(&project, &onto) {
             let short_theirs = theirs.strip_prefix("refs/heads/").unwrap_or(&theirs);
             let tracking = format!("refs/remotes/{remote}/{short_theirs}");
             if ask_ro(&project, &["rev-parse", "-q", "--verify", &tracking]).is_some() {
                 remote_target = Some(format!("{remote}/{short_theirs}"));
-                if let MergeSim::Conflicts(files) = simulate_merge(&project, &tracking, &sim_ref) {
-                    conflicts_with_remote = files;
+                match simulate_merge_in(&project, scratch.as_ref(), &tracking, &sim_ref) {
+                    MergeSim::Conflicts(files) => conflicts_with_remote = files,
+                    MergeSim::Clean => {}
+                    MergeSim::Unavailable(why) => remote_unavailable = Some(why),
                 }
             }
         }
     }
 
     let mut missing_ancestors = Vec::new();
-    if !head.is_empty() {
-        for sha in expect_ancestors {
-            let trimmed = sha.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if ask_ro(&project, &["merge-base", "--is-ancestor", trimmed, &head]).is_none() {
-                missing_ancestors.push(trimmed.to_owned());
-            }
+    for sha in expect_ancestors {
+        let trimmed = sha.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-    } else if !expect_ancestors.is_empty() {
-        missing_ancestors.extend(expect_ancestors.iter().cloned());
+        ensure!(!trimmed.starts_with('-'), "Expected ancestor revision must not start with '-': {trimmed:?}");
+        if head.is_empty()
+            || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || ask_ro(&project, &["rev-parse", "-q", "--verify", &format!("{trimmed}^{{commit}}")]).is_none()
+            || ask_ro(&project, &["merge-base", "--is-ancestor", trimmed, &head]).is_none()
+        {
+            missing_ancestors.push(trimmed.to_owned());
+        }
     }
     let ancestors_ok = missing_ancestors.is_empty();
+    let unavailable = main_unavailable.as_deref().or(remote_unavailable.as_deref()).map(str::to_owned);
     let ready_to_finish = has_branch
         && !midway
         && unmerged_files.is_empty()
@@ -718,6 +823,7 @@ pub fn finish_check(
         && secret_files.is_empty()
         && conflicts_with_main.is_empty()
         && conflicts_with_remote.is_empty()
+        && unavailable.is_none()
         && ancestors_ok;
 
     Ok(json!({
@@ -736,6 +842,7 @@ pub fn finish_check(
         "conflicts_with_main": conflicts_with_main,
         "remote_target": remote_target,
         "conflicts_with_remote": conflicts_with_remote,
+        "unavailable": unavailable,
         "ancestors_ok": ancestors_ok,
         "missing_ancestors": missing_ancestors,
         "ready_to_finish": ready_to_finish,
@@ -866,16 +973,16 @@ pub fn prepare_resolve(db: &mut Board, id: u32, include_remote: bool) -> Result<
     }
 
     let vault_dest = crate::vault::load_config(db)?;
-    if include_remote && vault_dest.is_none() {
+    let vault_blocks = crate::vault::blocks_remote_push(db)? || vault_dest.is_some();
+    if include_remote && !vault_blocks {
         if let Ok((remote, theirs)) = finish::follows(&project, &onto) {
             let remote_name = format!("{remote}/{}", theirs.trim_start_matches("refs/heads/"));
-            if let Ok(tip) = finish::fetch(&worktree, &remote, &theirs, &remote_name) {
-                if let Some(res) = try_target(&tip, &remote_name, db)? {
-                    if res.get("status").and_then(Value::as_str) == Some("conflicts") {
-                        return Ok(res);
-                    }
-                    did_merge = true;
+            let tip = finish::fetch(&worktree, &remote, &theirs, &remote_name)?;
+            if let Some(res) = try_target(&tip, &remote_name, db)? {
+                if res.get("status").and_then(Value::as_str) == Some("conflicts") {
+                    return Ok(res);
                 }
+                did_merge = true;
             }
         }
     }
@@ -894,12 +1001,19 @@ pub fn prepare_resolve(db: &mut Board, id: u32, include_remote: bool) -> Result<
 }
 
 fn unmerged_files(worktree: &Path) -> Vec<String> {
-    finish::ask(worktree, &["diff", "--name-only", "--diff-filter=U"])
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
+    let Ok(out) = git_readonly(worktree)
+        .args(["diff", "--name-only", "--diff-filter=U", "-z"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    out.stdout
+        .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect()
 }
 

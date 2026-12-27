@@ -144,7 +144,7 @@ const signInHintEls = () => [el("p", { cls: "cmp-headroom", hidden: true, attr: 
 const signInOpen = new Set(), dailySignIns = new Set();
 const signInRefresh = asPart("acct.refresh", iconButton("Refresh", "refresh", () => send("accountSync")));
 signInRefresh.title = "Ask each sign-in’s own program who is signed in and how much is used. No prompt is sent and no model is called."; signInRefresh.dataset.focusKey = "ac-refresh";
-let signInAge = el("span", { cls: "age", hidden: true }), dailyAsked = false, dailyBusy = false, dailyKey = "", metersOpen = false, signInsKey = "";
+let signInAge = el("span", { cls: "age", hidden: true }), dailyAsked = false, dailyBusy = false, dailyKey = "", metersOpen = false, signInsKey = "", signInsDeps = null;
 const signInTabs = el("div", { cls: "ac-tabs", ariaLabel: "Show one provider’s sign-ins", attr: { role: "tablist" }, hidden: true }), signInList = el("div", { cls: "ac-list" });
 const signInAdd = asPart("acct.add", el("select", { ariaLabel: "Add account", title: "Add an account. Its own program’s sign-in opens in a terminal.", data: { focusKey: "ac-add" }, onchange() { const p = signInAdd.value; signInAdd.value = ""; if (PROVIDER_NAMES[p]) send("accountAdd", { provider: p }); } },
   el("option", { value: "", text: "Add account" }), AGENT_PROVIDERS.map(([value, text]) => el("option", { value, text, title: value === "antigravity" ? "Antigravity keeps one Google sign-in for this computer, so this signs it in." : "" }))));
@@ -251,8 +251,11 @@ function paintSignIns() {
   const newest = Math.max(0, ...state.usage.map((r) => usageMs(r.at)));
   if (String(newest || "") !== (signInAge.dataset.age || "")) { const age = newest ? ageSpan(newest, "full") : el("span", { cls: "age", hidden: true }); signInAge.replaceWith(age); signInAge = age; }
   paintDaily();
-  const filter = boardUi.accountsProvider || "", rows = shownSignIns(), live = runningNow();
-  const key = stateHash([state.usage, state.limits, state.accounts, busy, filter, [...signInOpen], Math.floor(now / 60_000), rows.length, live.map(runSig), modelsRev, metersOpen, state.look?.meters, partsSig()]);
+  const filter = boardUi.accountsProvider || "", rows = shownSignIns(), live = runningNow(), minBucket = Math.floor(now / 60_000);
+  const deps = [state.usage, state.limits, state.accounts, state.live, busy, filter, signInOpen.size, minBucket, rows.length, modelsRev, metersOpen, state.look?.meters, partsSig()];
+  if (signInsDeps && sameRefs(deps, signInsDeps)) return;
+  const key = rawHash([state.usage, state.limits, state.accounts, busy, filter, [...signInOpen], minBucket, rows.length, live.map(runSig), modelsRev, metersOpen, state.look?.meters, partsSig()]);
+  signInsDeps = deps;
   if (key === signInsKey) return;
   signInsKey = key;
   const focusKey = signInsBox.contains(document.activeElement) ? document.activeElement.dataset.focusKey : undefined;
@@ -272,10 +275,24 @@ function paintSignIns() {
     if (row && visSet.has(row)) acPush(tasksByRow, row, t);
     else if (!filter || filter === pk) acPush(looseByProv, pk, t);
   }
-  const parts = visible.map((r) => signInEl(r, now, tasksByRow.get(r) || [], peersByProv.get(r.provider)));
-  for (const k of [...AGENT_PROVIDERS.map(([p]) => p), "none"]) if (looseByProv.get(k)?.length) parts.push(looseRunning(k, looseByProv.get(k)));
-  if (!parts.length) parts.push(acNote(filter === "none" ? "A task with no agent uses no sign-in." : filter ? `No ${PROVIDER_NAMES[filter]} sign-ins yet. Use Add account below.` : "No sign-ins yet. Use Add account below.", "ac-empty muted"));
   const n = countByProv.get(filter) || 0, nm = PROVIDER_NAMES[filter], cnt = n === 1 ? "1 task is" : `${n} tasks are`;
-  signInList.replaceChildren(...(filter ? [acNote(nm ? (n ? `${cnt} running on ${nm}.` : `Nothing is running on ${nm}.`) : n ? `${cnt} running with no agent.` : "Nothing is running with no agent.", "ac-sum")] : []), ...parts);
-  if (focusKey !== undefined) [...signInsBox.querySelectorAll("[data-focus-key]")].find((e) => e.dataset.focusKey === focusKey)?.focus({ preventScroll: true });
+  const entries = [];
+  if (filter) {
+    const sumText = nm ? (n ? `${cnt} running on ${nm}.` : `Nothing is running on ${nm}.`) : n ? `${cnt} running with no agent.` : "Nothing is running with no agent.";
+    entries.push({ key: "sum", sig: sumText, render: () => acNote(sumText, "ac-sum") });
+  }
+  for (const r of visible) {
+    const mine = tasksByRow.get(r) || [], peers = peersByProv.get(r.provider);
+    entries.push({ key: `r:${r.provider}:${r.dir}`, sig: rawHash([r, mine.map(runSig), signInLimit(r, now), peers?.length || 0, peers?.indexOf(r) ?? -1, signInOpen.has(`${r.provider}:${r.dir}`), minBucket, state.look?.meters, modelsRev]), render: () => signInEl(r, now, mine, peers) });
+  }
+  for (const k of [...AGENT_PROVIDERS.map(([p]) => p), "none"]) {
+    const mine = looseByProv.get(k);
+    if (mine?.length) entries.push({ key: `loose:${k}`, sig: rawHash([k, mine.map(runSig), modelsRev]), render: () => looseRunning(k, mine) });
+  }
+  if (!entries.some((e) => !e.key.startsWith("sum"))) {
+    const msg = filter === "none" ? "A task with no agent uses no sign-in." : filter ? `No ${PROVIDER_NAMES[filter]} sign-ins yet. Use Add account below.` : "No sign-ins yet. Use Add account below.";
+    entries.push({ key: "empty", sig: msg, render: () => acNote(msg, "ac-empty muted") });
+  }
+  reconcileKeyed(signInList, entries, (e) => e.key, (e) => e.sig, (e) => e.render());
+  if (focusKey !== undefined && !signInsBox.contains(document.activeElement)) [...signInsBox.querySelectorAll("[data-focus-key]")].find((e) => e.dataset.focusKey === focusKey)?.focus({ preventScroll: true });
 }

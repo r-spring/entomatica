@@ -7,12 +7,13 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { parseVersion, atLeast, isFile, readJson, writeJsonAtomic } = require('./host-util');
+const { parseVersion, atLeast, isFile, readJson, writeJsonAtomic, writeJsonAtomicAsync } = require('./host-util');
 
 const WINDOWS = process.platform === 'win32';
 const EXE = WINDOWS ? '.exe' : '';
-const relayIn = (home) => path.join(home, 'entomatica-codex' + EXE);
-const wrapperIn = (home) => path.join(home, 'bin', 'entomatica-claude' + EXE);
+const relayIn = (home, win = WINDOWS) => path.join(home, 'entomatica-codex' + (win ? '.exe' : ''));
+const wrapperIn = (home, win = WINDOWS) => path.join(home, 'bin', 'entomatica-claude' + (win ? '.exe' : ''));
+const grokRelayIn = (home, win = WINDOWS) => path.join(home, 'bin', 'entomatica-grok' + (win ? '.exe' : ''));
 
 // Make the copy of `name` in `home` match `from` (command `version`). A newer copy stays; a running
 // copy is moved aside (permitted on Windows) and pruned on a later start.
@@ -43,7 +44,36 @@ function keepCopy(name, from, home, version) {
   return file;
 }
 
+async function keepCopyAsync(name, from, home, version) {
+  const file = path.join(home, name + EXE);
+  const note = path.join(home, name + '.json');
+  const source = await fs.promises.stat(from);
+  const hasFile = await fs.promises.stat(file).then((s) => s.isFile(), () => false);
+  const kept = hasFile ? await fs.promises.readFile(note, 'utf8').then((t) => { try { return JSON.parse(t); } catch { return null; } }, () => null) : null;
+  if (kept && ((kept.size === source.size && kept.time === source.mtimeMs) || (parseVersion(kept.version) && !atLeast(version, kept.version)))) return file;
+  await fs.promises.mkdir(home, { recursive: true, mode: 0o700 });
+  const fresh = path.join(home, `${name}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
+  try {
+    await fs.promises.copyFile(from, fresh);
+    if (!WINDOWS) await fs.promises.chmod(fresh, 0o755);
+    try { await fs.promises.rename(fresh, file); } catch {
+      const aside = path.join(home, `${name}-${Date.now()}-in-use${EXE}`);
+      await fs.promises.rename(file, aside);
+      try { await fs.promises.rename(fresh, file); } catch (error) { await fs.promises.rename(aside, file).catch(() => {}); throw error; }
+    }
+  } finally {
+    await fs.promises.rm(fresh, { force: true }).catch(() => {});
+  }
+  await writeJsonAtomicAsync(note, { version, size: source.size, time: source.mtimeMs }, 0, { mode: 0o600, dirMode: 0o700 });
+  const stale = new RegExp(`^${name}-\\d+-in-use(\\.exe)?$`);
+  for (const old of await fs.promises.readdir(home).catch(() => [])) {
+    if (stale.test(old)) await fs.promises.rm(path.join(home, old), { force: true }).catch(() => {});
+  }
+  return file;
+}
+
 const keepRelay = (from, home, version) => keepCopy('entomatica-codex', from, home, version);
+const keepRelayAsync = (from, home, version) => keepCopyAsync('entomatica-codex', from, home, version);
 
 // Keep both Claude panel binaries from `cli`'s folder (`entomatica` first so a new wrapper never meets an older one).
 function keepWrapper(cli, home, version) {
@@ -52,4 +82,26 @@ function keepWrapper(cli, home, version) {
   return keepCopy('entomatica-claude', path.join(from, 'entomatica-claude' + EXE), to, version);
 }
 
-module.exports = { keepRelay, keepWrapper, relayIn, wrapperIn };
+async function keepWrapperAsync(cli, home, version) {
+  const [from, to] = [path.dirname(cli), path.dirname(wrapperIn(home))];
+  await keepCopyAsync('entomatica', cli, to, version);
+  return keepCopyAsync('entomatica-claude', path.join(from, 'entomatica-claude' + EXE), to, version);
+}
+
+// Keep Grok relay binary (+ sibling entomatica if present) under ENTOMATICA_HOME/bin.
+function keepGrokRelay(from, home, version, cli) {
+  const to = path.dirname(grokRelayIn(home));
+  if (cli && isFile(cli)) keepCopy('entomatica', cli, to, version);
+  return keepCopy('entomatica-grok', from, to, version);
+}
+
+async function keepGrokRelayAsync(from, home, version, cli) {
+  const to = path.dirname(grokRelayIn(home));
+  if (cli && await fs.promises.stat(cli).then((s) => s.isFile(), () => false)) await keepCopyAsync('entomatica', cli, to, version);
+  return keepCopyAsync('entomatica-grok', from, to, version);
+}
+
+module.exports = {
+  keepRelay, keepRelayAsync, keepWrapper, keepWrapperAsync, keepGrokRelay, keepGrokRelayAsync,
+  relayIn, wrapperIn, grokRelayIn,
+};

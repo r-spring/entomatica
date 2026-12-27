@@ -76,7 +76,7 @@ const BoardSpeechSetup = (() => {
   }
   function receive(m) {
     const { type, open, first: isFirst, why: reason, ...rest } = m, before = view;
-    view = rest;
+    view = open || rest.stage !== undefined ? rest : { ...before, ...rest };
     if (open) { all = false; first = isFirst === true; why = typeof reason === "string" ? reason : ""; }
     if (view.folder && view.folder !== before.folder) folderBox.value = view.folder;
     for (const k of Object.keys(own)) if (view.own && view.own[k] !== before.own?.[k]) own[k].value = view.own[k];

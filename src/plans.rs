@@ -3,11 +3,11 @@
 //! `src/plan.ts`, `src/plan-contract.ts`, `src/plan-helper.ts`, `hook/plan-folder.js`.
 use crate::dag;
 use crate::provider::{PERMISSIONS, PROVIDERS};
-use crate::util::{fsx::read_capped as util_read_capped, path::is_windows_reserved_name, text::strip_bom};
+use crate::util::{fsx::read_capped as util_read_capped, hash::encode_lower_hex, path::{is_symlink_or_reparse, is_windows_reserved_name}, text::strip_bom};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{collections::{BTreeMap, HashMap}, fmt::Write as _, fs, io::{ErrorKind, Write as _}, path::{Component, Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
+use std::{collections::{BTreeMap, HashMap}, fmt::Write as _, fs, io::{ErrorKind, Read, Write as _}, path::{Component, Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
 
 pub type HashFn = fn(&[u8]) -> String;
 pub type Values = BTreeMap<String, InputValue>;
@@ -230,9 +230,9 @@ fn fill(text: &str, mut put: impl FnMut(&str, &mut String) -> bool) -> String {
     while let Some(open) = rest.find("{{") {
         let inner = &rest[open + 2..];
         match inner.find("}}") {
-            Some(close) if is_var(&inner[..close]) => {
+            Some(close) if is_var(inner[..close].trim()) => {
                 out.push_str(&rest[..open]);
-                if !put(&inner[..close], &mut out) { out.push_str(&rest[open..open + close + 4]); }
+                if !put(inner[..close].trim(), &mut out) { out.push_str(&rest[open..open + close + 4]); }
                 rest = &inner[close + 2..];
             }
             _ => { out.push_str(&rest[..open + 2]); rest = inner; }
@@ -293,7 +293,20 @@ impl<'a> Obj<'a> {
         e.push(format!("{} must be one of: {}.", self.label("provider"), PROVIDERS.join(", ")));
         None
     }
-    fn settings(&self, e: &mut Errs) -> [Option<String>; 4] { ["account", "model", "effort", "permission"].map(|k| self.opt_text(e, k, 200, true, true)) }
+    fn settings(&self, e: &mut Errs) -> [Option<String>; 4] {
+        let account = self.opt_text(e, "account", 200, true, true);
+        let model = self.opt_text(e, "model", 200, true, true);
+        let effort = self.opt_text(e, "effort", 200, true, true);
+        let permission = self.opt_text(e, "permission", 200, true, true).and_then(|p| {
+            if PERMISSIONS.contains(&p.as_str()) {
+                Some(p)
+            } else {
+                e.push(format!("{} must be one of: {}.", self.label("permission"), PERMISSIONS.join(", ")));
+                None
+            }
+        });
+        [account, model, effort, permission]
+    }
     fn list(&self, e: &mut Errs, k: &str) -> Vec<String> {
         let Some(v) = self.map.get(k) else { return Vec::new() };
         match v.as_array().filter(|a| a.len() <= 20 && a.iter().all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= 200 && !control(s, true)))) {
@@ -587,11 +600,11 @@ fn real_dirs(root: &Path, parts: &[&str], create: bool) -> Result<PathBuf> {
     for part in parts {
         at.push(part);
         match fs::symlink_metadata(&at) {
-            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            Ok(m) if m.is_dir() && !is_symlink_or_reparse(&at) => {}
             Ok(_) => bail!("{} is not an ordinary folder (a link or a file), so nothing is written through it.", at.display()),
             Err(e) if e.kind() == ErrorKind::NotFound && create => match fs::create_dir(&at) {
                 Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => { let m = fs::symlink_metadata(&at)?; ensure!(m.is_dir() && !m.file_type().is_symlink(), "{} is not an ordinary folder.", at.display()); }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => { let m = fs::symlink_metadata(&at)?; ensure!(m.is_dir() && !is_symlink_or_reparse(&at), "{} is not an ordinary folder.", at.display()); }
                 Err(e) => return Err(e).with_context(|| format!("Cannot create {}", at.display())),
             },
             Err(e) => return Err(e).with_context(|| format!("Cannot read {}", at.display())),
@@ -627,7 +640,7 @@ pub fn resolve_plan_write_path(project: &Path, worktree: Option<&Path>, rel_name
     }
     let (sub, file) = split_name(rel_name)?;
     let target = real_dirs(project, &[".entomatica", "plans", sub.unwrap_or("shared")], true)?.join(&file);
-    if let Ok(m) = fs::symlink_metadata(&target) { ensure!(m.is_file() && !m.file_type().is_symlink(), "{} exists and is not an ordinary file.", target.display()); }
+    if let Ok(m) = fs::symlink_metadata(&target) { ensure!(m.is_file() && !is_symlink_or_reparse(&target), "{} exists and is not an ordinary file.", target.display()); }
     Ok(target)
 }
 pub fn save_plan(project: &Path, worktree: Option<&Path>, rel_name: &str, plan: &Plan) -> Result<PathBuf> {
@@ -643,7 +656,7 @@ fn locate(project: &Path, name: &str) -> Result<(String, PathBuf)> {
         let Ok(dir) = real_dirs(project, &[".entomatica", "plans", s], false) else { continue };
         let path = dir.join(&file);
         if let Ok(m) = fs::symlink_metadata(&path) {
-            ensure!(m.is_file() && !m.file_type().is_symlink(), "{} is not an ordinary file.", path.display());
+            ensure!(m.is_file() && !is_symlink_or_reparse(&path), "{} is not an ordinary file.", path.display());
             return Ok((format!("{s}/{file}"), path));
         }
     }
@@ -656,6 +669,139 @@ fn read_bounded(path: &Path, cap: u64, what: &str) -> Result<Vec<u8>> {
     ensure!(buf.len() as u64 <= cap, "{what} {} is larger than {} MiB.", path.display(), cap >> 20);
     Ok(buf)
 }
+
+/// Streaming FIPS 180-4 SHA-256 hasher so large v2 input files (up to 50 MiB) never need whole-file
+/// RAM buffers during preview, approval copy, or snapshot verification.
+struct StreamSha256 { h: [u32; 8], buf: [u8; 64], used: usize, total: u64 }
+impl StreamSha256 {
+    #[rustfmt::skip]
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    fn new() -> Self {
+        Self {
+            h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+            buf: [0u8; 64], used: 0, total: 0,
+        }
+    }
+    fn compress(h: &mut [u32; 8], block: &[u8]) {
+        let mut w = [0u32; 64];
+        for (i, c) in block.chunks_exact(4).enumerate() { w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]); }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let t1 = hh.wrapping_add(s1).wrapping_add((e & f) ^ ((!e) & g)).wrapping_add(Self::K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
+            (hh, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) { *slot = slot.wrapping_add(delta); }
+    }
+    fn update(&mut self, mut data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        if self.used > 0 {
+            let take = (64 - self.used).min(data.len());
+            self.buf[self.used..self.used + take].copy_from_slice(&data[..take]);
+            self.used += take;
+            data = &data[take..];
+            if self.used == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.h, &block);
+                self.used = 0;
+            }
+        }
+        let mut chunks = data.chunks_exact(64);
+        for block in &mut chunks { Self::compress(&mut self.h, block); }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.used = rem.len();
+        }
+    }
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total.wrapping_mul(8);
+        let pad_len = if self.used < 56 { 64 } else { 128 };
+        let mut pad = [0u8; 128];
+        pad[..self.used].copy_from_slice(&self.buf[..self.used]);
+        pad[self.used] = 0x80;
+        pad[pad_len - 8..pad_len].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress(&mut self.h, &pad[..64]);
+        if pad_len == 128 { Self::compress(&mut self.h, &pad[64..128]); }
+        let mut out = [0u8; 32];
+        for (chunk, word) in out.chunks_exact_mut(4).zip(self.h) { chunk.copy_from_slice(&word.to_be_bytes()); }
+        encode_lower_hex(&out)
+    }
+}
+
+fn is_std_sha256(hash: HashFn) -> bool {
+    hash(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        && hash(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+fn hash_file_bounded(path: &Path, cap: u64, what: &str, hash: HashFn) -> Result<String> {
+    if !is_std_sha256(hash) {
+        return Ok(hash(&read_bounded(path, cap, what)?));
+    }
+    let meta = fs::metadata(path).with_context(|| format!("Cannot read {what} {}", path.display()))?;
+    ensure!(meta.len() <= cap, "{what} {} is larger than {} MiB.", path.display(), cap >> 20);
+    let mut f = fs::File::open(path).with_context(|| format!("Cannot read {what} {}", path.display()))?;
+    let mut hasher = StreamSha256::new();
+    let mut chunk = [0u8; 64 << 10];
+    let mut seen = 0u64;
+    loop {
+        let n = f.read(&mut chunk).with_context(|| format!("Cannot read {what} {}", path.display()))?;
+        if n == 0 { break; }
+        seen = seen.saturating_add(n as u64);
+        ensure!(seen <= cap, "{what} {} is larger than {} MiB.", path.display(), cap >> 20);
+        hasher.update(&chunk[..n]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+fn copy_and_hash_bounded(src: &Path, dst: &Path, cap: u64, what: &str, hash: HashFn) -> Result<String> {
+    if !is_std_sha256(hash) {
+        let bytes = read_bounded(src, cap, what)?;
+        write_new(dst, &bytes)?;
+        return Ok(hash(&bytes));
+    }
+    let meta = fs::metadata(src).with_context(|| format!("Cannot read {what} {}", src.display()))?;
+    ensure!(meta.len() <= cap, "{what} {} is larger than {} MiB.", src.display(), cap >> 20);
+    let mut reader = fs::File::open(src).with_context(|| format!("Cannot read {what} {}", src.display()))?;
+    let mut writer = fs::OpenOptions::new().write(true).create_new(true).open(dst).with_context(|| format!("Cannot write {}", dst.display()))?;
+    let mut hasher = StreamSha256::new();
+    let mut chunk = [0u8; 64 << 10];
+    let mut seen = 0u64;
+    let res = (|| -> Result<()> {
+        loop {
+            let n = reader.read(&mut chunk).with_context(|| format!("Cannot read {what} {}", src.display()))?;
+            if n == 0 { break; }
+            seen = seen.saturating_add(n as u64);
+            ensure!(seen <= cap, "{what} {} is larger than {} MiB.", src.display(), cap >> 20);
+            hasher.update(&chunk[..n]);
+            writer.write_all(&chunk[..n]).with_context(|| format!("Cannot write {}", dst.display()))?;
+        }
+        writer.sync_all().with_context(|| format!("Cannot sync {}", dst.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = res {
+        let _ = fs::remove_file(dst);
+        return Err(err);
+    }
+    Ok(hasher.finalize_hex())
+}
+
 fn real_file(project: &Path, rel: &str) -> Result<PathBuf> {
     ensure!(safe_rel(rel), "Input file {rel} is not a safe repository-relative path.");
     let (root, real) = (fs::canonicalize(project)?, fs::canonicalize(project.join(rel)).with_context(|| format!("Input file {rel} is missing"))?);
@@ -666,13 +812,32 @@ fn real_file(project: &Path, rel: &str) -> Result<PathBuf> {
 }
 
 pub fn load_checks(project: &Path) -> Result<Checks> {
-    let path = project.join(".entomatica").join("checks.json");
-    match fs::symlink_metadata(&path) { Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Checks::new()), Err(e) => return Err(e).with_context(|| format!("Cannot read Checks file {}", path.display())), Ok(_) => {} }
-    let text = String::from_utf8(read_bounded(&path, MAX_PLAN_BYTES, "Checks file")?).context("checks.json is not UTF-8")?;
-    let checks: Checks = serde_json::from_str(strip_bom(&text)).context("checks.json must be { \"name\": { \"run\": \"command\", \"what\": \"...\" } }")?;
-    for (name, c) in &checks {
+    let dir = project.join(".entomatica");
+    let dm = match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Checks::new()),
+        Err(e) => return Err(e).with_context(|| format!("Cannot inspect {}", dir.display())),
+        Ok(m) => m,
+    };
+    ensure!(dm.is_dir() && !is_symlink_or_reparse(&dir), "{} is not an ordinary folder (a link or a file).", dir.display());
+    let path = dir.join("checks.json");
+    let meta = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Checks::new()),
+        Err(e) => return Err(e).with_context(|| format!("Cannot read Checks file {}", path.display())),
+        Ok(m) => m,
+    };
+    ensure!(meta.is_file() && !is_symlink_or_reparse(&path), "Checks file {} must be a regular file (not a symlink).", path.display());
+    ensure!(path.canonicalize()?.parent() == Some(dir.canonicalize()?.as_path()), "Checks file {} must stay inside .entomatica.", path.display());
+    let buf = read_bounded(&path, MAX_PLAN_BYTES, "Checks file")?;
+    let presets = crate::finish::parse_checks_json(&buf)
+        .context("checks.json must be { \"name\": { \"run\": \"command\", \"what\": \"...\" } } or [{ \"name\", \"command\", \"description\" }]")?;
+    let mut checks = Checks::new();
+    for p in presets {
+        let name = p.name;
         ensure!(!name.is_empty() && name.len() <= 60 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)), "Check name {name} must be letters, digits, -, _ and ., up to 60.");
-        ensure!(!c.run.trim().is_empty() && !control(&c.run, true), "Check {name} needs a one-line \"run\" command.");
+        ensure!(!p.command.trim().is_empty() && !control(&p.command, true), "Check {name} needs a one-line \"run\" command.");
+        ensure!(!checks.contains_key(&name), "Duplicate check name {name} in checks.json.");
+        let what = (!p.description.trim().is_empty()).then_some(p.description);
+        checks.insert(name, Check { run: p.command, what });
     }
     Ok(checks)
 }
@@ -687,7 +852,8 @@ pub fn find_plans(project: &Path) -> Vec<FoundPlan> {
     let mut out = Vec::new();
     for sub in SUBDIRS {
         let Ok(entries) = real_dirs(project, &[".entomatica", "plans", sub], false).and_then(|d| Ok(fs::read_dir(d)?)) else { continue };
-        let mut files: Vec<(String, PathBuf)> = entries.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        let mut files: Vec<(String, PathBuf)> = entries.filter_map(Result::ok)
+            .filter(|e| !is_symlink_or_reparse(&e.path()) && e.file_type().is_ok_and(|t| t.is_file()))
             .filter_map(|e| { let n = e.file_name().into_string().ok()?; let l = n.to_ascii_lowercase(); (l.ends_with(".json") && l != "checks.json").then(|| (n, e.path())) }).collect();
         files.sort();
         for (file, path) in files {
@@ -770,8 +936,8 @@ pub fn preview_with(project: &Path, name: &str, setup: &Setup, catalogue: &Check
     let setup_choices = setup.choices();
     let (values, checks, specs, order, waves, _) = prepare_run(&rel, &mut plan, &setup.values, setup_choices.as_ref(), |p| pinned(p, catalogue), None)?;
     let mut inputs: Vec<InputFile> = plan.input_files().into_iter().map(|f| {
-        match real_file(project, f).and_then(|p| read_bounded(&p, MAX_INPUT_BYTES, "Input file")) {
-            Ok(bytes) => InputFile { rel: f.to_owned(), hash: Some(hash(&bytes)), snapshot: None, problem: None },
+        match real_file(project, f).and_then(|p| hash_file_bounded(&p, MAX_INPUT_BYTES, "Input file", hash)) {
+            Ok(h) => InputFile { rel: f.to_owned(), hash: Some(h), snapshot: None, problem: None },
             Err(err) => InputFile { rel: f.to_owned(), hash: None, snapshot: None, problem: Some(format!("{err:#}")) },
         }
     }).collect();
@@ -867,11 +1033,11 @@ pub fn approve(project: &Path, preview: &Preview, hash: HashFn) -> Result<PathBu
     let build = (|| -> Result<()> {
         let inputs: BTreeMap<String, String> = preview.inputs.iter().filter_map(|i| i.hash.clone().map(|h| (i.rel.clone(), h))).collect();
         for (rel, want) in &inputs {
-            let bytes = read_bounded(&real_file(project, rel)?, MAX_INPUT_BYTES, "Input file")?;
-            ensure!(hash(&bytes) == *want, "Input file {rel} changed after the preview; preview it again before approving.");
+            let src = real_file(project, rel)?;
             let target = stage.join("inputs").join(rel);
             if let Some(parent) = target.parent() { fs::create_dir_all(parent)?; }
-            write_new(&target, &bytes)?;
+            let actual = copy_and_hash_bounded(&src, &target, MAX_INPUT_BYTES, "Input file", hash)?;
+            ensure!(actual == *want, "Input file {rel} changed after the preview; preview it again before approving.");
         }
         let approval = Approval { version: 1, plan: preview.rel.clone(), plan_hash: preview.plan_hash.clone(), digest: preview.digest.clone(), values: preview.values.clone(), checks: preview.checks.clone(), inputs, setup: preview.setup.clone() };
         write_new(&stage.join("approval.json"), &serde_json::to_vec_pretty(&approval).expect("plain data serializes"))
@@ -914,13 +1080,13 @@ fn verify_snapshot_inner(project: &Path, dir: &Path, hash: HashFn, live_hashes: 
         ensure!(safe_rel(rel), "approval.json names an unsafe input path {rel}.");
         let copy = real.join("inputs").join(rel);
         let status = match fs::symlink_metadata(&copy) {
-            Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
-                if hash(&read_bounded(&copy, MAX_INPUT_BYTES, "Kept input")?) != *want { InputStatus::Tampered }
+            Ok(m) if m.is_file() && !is_symlink_or_reparse(&copy) => {
+                if hash_file_bounded(&copy, MAX_INPUT_BYTES, "Kept input", hash)? != *want { InputStatus::Tampered }
                 else if let Some(cached) = live_hashes.and_then(|m| m.get(rel.as_str())) {
                     match cached { Some(h) if *h == want.as_str() => InputStatus::Intact, Some(_) => InputStatus::Changed, None => InputStatus::LiveMissing }
                 } else {
-                    match real_file(project, rel).and_then(|p| read_bounded(&p, MAX_INPUT_BYTES, "Input file")) {
-                        Ok(live) if hash(&live) == *want => InputStatus::Intact, Ok(_) => InputStatus::Changed, Err(_) => InputStatus::LiveMissing,
+                    match real_file(project, rel).and_then(|p| hash_file_bounded(&p, MAX_INPUT_BYTES, "Input file", hash)) {
+                        Ok(live_h) if live_h == *want => InputStatus::Intact, Ok(_) => InputStatus::Changed, Err(_) => InputStatus::LiveMissing,
                     }
                 }
             }
@@ -967,8 +1133,13 @@ pub fn archive_plan_with_snapshot(project: &Path, name: &str, explicit_snapshot:
         ensure!(approval.plan == rel, "Snapshot {} belongs to plan {}, not {rel}.", s.display(), approval.plan);
         to_archive.push(real);
     } else if let Ok(entries) = real_dirs(project, &[".entomatica", "plans", "snapshots"], false).and_then(|d| Ok(fs::read_dir(d)?)) {
-        to_archive = entries.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path())
-            .filter(|p| read_bounded(&p.join("approval.json"), MAX_PLAN_BYTES, "Approval").ok().and_then(|b| serde_json::from_slice::<Approval>(&b).ok()).is_some_and(|a| a.plan == rel)).collect();
+        to_archive = entries.filter_map(Result::ok)
+            .filter(|e| !is_symlink_or_reparse(&e.path()) && e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .filter(|p| {
+                let ap = p.join("approval.json");
+                !is_symlink_or_reparse(&ap) && read_bounded(&ap, MAX_PLAN_BYTES, "Approval").ok().and_then(|b| serde_json::from_slice::<Approval>(&b).ok()).is_some_and(|a| a.plan == rel)
+            }).collect();
         to_archive.sort();
     }
     let archive = real_dirs(project, &[".entomatica", "plans", "archive"], true)?;

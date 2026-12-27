@@ -26,9 +26,11 @@ static class Recorder {
   [DllImport("winmm.dll")] static extern int waveInClose(IntPtr handle);
 
   [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateEvent(IntPtr attrs, bool manualReset, bool initialState, string name);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetEvent(IntPtr handle);
   [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, uint ms);
   [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr handle);
   [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr GetStdHandle(int nStdHandle);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern uint GetFileType(IntPtr handle);
   [DllImport("kernel32.dll", SetLastError = true)] static extern bool WriteFile(IntPtr handle, byte[] buffer, uint count, out uint written, IntPtr overlapped);
 
   const uint WAVE_MAPPER = 0xFFFFFFFF; // the default recording device
@@ -37,11 +39,14 @@ static class Recorder {
   const uint WAIT_OBJECT_0 = 0, WAIT_TIMEOUT = 0x00000102;
   const uint WAIT_MS = 500;
   const int STALL_MS = 5000;
+  const int STD_INPUT_HANDLE = -10;
   const int STD_OUTPUT_HANDLE = -11;
+  const uint FILE_TYPE_PIPE = 0x0003;
   const int ERROR_BROKEN_PIPE = 109, ERROR_NO_DATA = 232;
   const int CHUNK = 3200, BUFFERS = 8; // 100 ms each at 16 kHz mono 16-bit
 
   static readonly byte[] Empty = new byte[0];
+  static int stopRequested = 0;
 
   static bool StdoutClosed(IntPtr handle) {
     if (handle == IntPtr.Zero || handle == new IntPtr(-1)) return false;
@@ -58,11 +63,32 @@ static class Recorder {
     IntPtr evt = CreateEvent(IntPtr.Zero, false, false, null);
     if (evt == IntPtr.Zero) return Fail("CreateEvent", Marshal.GetLastWin32Error());
     IntPtr wave = IntPtr.Zero;
+    bool resetDone = false;
     int size = Marshal.SizeOf(typeof(WaveHeader));
     var headers = new IntPtr[BUFFERS];
     var dataPtrs = new IntPtr[BUFFERS];
     var prepared = new bool[BUFFERS];
     Stream output = null;
+    Console.CancelKeyPress += delegate(object sender, ConsoleCancelEventArgs e) {
+      e.Cancel = true;
+      Interlocked.Exchange(ref stopRequested, 1);
+      SetEvent(evt);
+    };
+    IntPtr stdinHandle = GetStdHandle(STD_INPUT_HANDLE);
+    if (stdinHandle != IntPtr.Zero && stdinHandle != new IntPtr(-1) && GetFileType(stdinHandle) == FILE_TYPE_PIPE) {
+      var stdinWatcher = new Thread(delegate() {
+        try {
+          using (Stream input = Console.OpenStandardInput()) {
+            var buf = new byte[64];
+            while (input.Read(buf, 0, buf.Length) > 0) { }
+          }
+        } catch { }
+        Interlocked.Exchange(ref stopRequested, 1);
+        SetEvent(evt);
+      });
+      stdinWatcher.IsBackground = true;
+      stdinWatcher.Start();
+    }
     try {
       int r = waveInOpen(out wave, WAVE_MAPPER, ref fmt, evt, IntPtr.Zero, CALLBACK_EVENT);
       if (r != 0) return Fail("waveInOpen", r);
@@ -82,9 +108,12 @@ static class Recorder {
         int flagsOffset = Marshal.OffsetOf(typeof(WaveHeader), "Flags").ToInt32();
         for (int i = 0; ; i = (i + 1) % BUFFERS) { // buffers come back in the order they were added
           int waited = 0;
+          bool stopping = false;
           while ((Marshal.ReadInt32(headers[i], flagsOffset) & (int)WHDR_DONE) == 0) {
+            if (Interlocked.CompareExchange(ref stopRequested, 0, 0) != 0) { stopping = true; break; }
             uint w = WaitForSingleObject(evt, WAIT_MS);
             if ((Marshal.ReadInt32(headers[i], flagsOffset) & (int)WHDR_DONE) != 0) break;
+            if (Interlocked.CompareExchange(ref stopRequested, 0, 0) != 0) { stopping = true; break; }
             if (w == WAIT_TIMEOUT) {
               if (StdoutClosed(stdoutHandle)) return 0;
               waited += (int)WAIT_MS;
@@ -95,6 +124,23 @@ static class Recorder {
             } else if (w != WAIT_OBJECT_0) {
               return Fail("WaitForSingleObject", Marshal.GetLastWin32Error());
             }
+          }
+          if (stopping || Interlocked.CompareExchange(ref stopRequested, 0, 0) != 0) {
+            waveInReset(wave);
+            resetDone = true;
+            Thread.MemoryBarrier();
+            for (int k = 0; k < BUFFERS; k++) {
+              int idx = (i + k) % BUFFERS;
+              if ((Marshal.ReadInt32(headers[idx], flagsOffset) & (int)WHDR_DONE) == 0) continue;
+              var doneHdr = (WaveHeader)Marshal.PtrToStructure(headers[idx], typeof(WaveHeader));
+              int recBytes = (int)Math.Min(doneHdr.Recorded, (uint)CHUNK);
+              if (recBytes > 0) {
+                Marshal.Copy(doneHdr.Data, chunk, 0, recBytes);
+                output.Write(chunk, 0, recBytes);
+              }
+            }
+            output.Flush();
+            return 0;
           }
           Thread.MemoryBarrier();
           var h = (WaveHeader)Marshal.PtrToStructure(headers[i], typeof(WaveHeader));
@@ -111,7 +157,7 @@ static class Recorder {
       } catch (IOException) { return 0; } // Entomatica closed the pipe: done
     } finally {
       if (wave != IntPtr.Zero) {
-        waveInReset(wave);
+        if (!resetDone) waveInReset(wave);
         for (int i = 0; i < BUFFERS; i++) {
           if (prepared[i] && headers[i] != IntPtr.Zero) waveInUnprepareHeader(wave, headers[i], size);
         }

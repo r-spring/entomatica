@@ -103,6 +103,9 @@ mod os {
             if unsafe { ReadConsoleW(stdin_h(), buf.as_mut_ptr().add(prefix), 1024, &mut count, std::ptr::null()) } == 0 {
                 return Err(io::Error::last_os_error());
             }
+            if count == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
             let mut len = prefix + count as usize;
             if len > 0 && (0xD800..0xDC00).contains(&buf[len - 1]) {
                 self.half = Some(buf[len - 1]);

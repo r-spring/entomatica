@@ -38,12 +38,12 @@ pub struct ActiveSessionEntry {
     #[serde(default)] pub session_id: String,
     /// Worktree card identifier (`""` when unbound).
     #[serde(default)] pub card_id: String,
-    /// Normalized working directory path.
-    #[serde(default)] pub cwd: String,
+    /// SHA-256 hex digest of the normalized working directory path (raw paths are never persisted).
+    #[serde(default, alias = "cwd")] pub cwd_hash: String,
     /// Provider identifier (`"claude"`, `"codex"`, `"grok"`, `"antigravity"`, or `"unknown"`).
     #[serde(default = "default_unknown")] pub provider: String,
-    /// Explicit SQLite DB path override stored with the entry (`""` for default).
-    #[serde(default)] pub db: String,
+    /// Optional in-memory SQLite DB path override (never persisted to `active-sessions.json`).
+    #[serde(default, skip_serializing)] pub db: String,
     /// Unix epoch seconds when the receipt was started.
     #[serde(default = "now_unix_secs", deserialize_with = "de_epoch")] pub started_at: i64,
     /// Unix epoch seconds of the latest checkpoint, if any.
@@ -70,6 +70,17 @@ fn de_opt_epoch<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<i
 /// Loads non-stale entries from `active-sessions.json`, tolerating float epoch timestamps from Python.
 pub fn load_active_sessions(path: &Path) -> Vec<ActiveSessionEntry> { load_active_sessions_at(path, now_unix_secs()) }
 
+fn hash_cwd(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() { return String::new(); }
+    if t.len() == 64 && t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return t.to_owned();
+    }
+    let norm = norm_path(t);
+    if norm.is_empty() { return String::new(); }
+    Sha256Hex::hash_bytes(norm.as_bytes()).to_hex()
+}
+
 fn load_active_sessions_at(path: &Path, now_secs: i64) -> Vec<ActiveSessionEntry> {
     let Some(root) = fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return Vec::new(); };
     let Some(entries) = root.get("entries").and_then(Value::as_array) else { return Vec::new(); };
@@ -77,13 +88,19 @@ fn load_active_sessions_at(path: &Path, now_secs: i64) -> Vec<ActiveSessionEntry
         let mut e: ActiveSessionEntry = serde_json::from_value(item.clone()).ok()?;
         if item.get("started_at").is_none_or(Value::is_null) { e.started_at = now_secs; }
         if e.provider.is_empty() { e.provider = default_unknown(); }
+        e.cwd_hash = hash_cwd(&e.cwd_hash);
         (now_secs.saturating_sub(e.started_at) <= STALE_SECONDS).then_some(e)
     }).collect()
 }
 
-/// Atomically saves active session entries to `active-sessions.json`.
+/// Atomically saves anonymized active session entries to `active-sessions.json` (no raw paths).
 pub fn save_active_sessions(path: &Path, entries: &[ActiveSessionEntry]) -> Result<()> {
-    let mut text = serde_json::to_string_pretty(&json!({ "version": 1, "entries": entries }))?;
+    let sanitized: Vec<ActiveSessionEntry> = entries.iter().cloned().map(|mut e| {
+        e.cwd_hash = hash_cwd(&e.cwd_hash);
+        e.db.clear();
+        e
+    }).collect();
+    let mut text = serde_json::to_string_pretty(&json!({ "version": 1, "entries": sanitized }))?;
     text.push('\n');
     atomic_write(path, text.as_bytes())
 }
@@ -122,8 +139,9 @@ pub fn find_matching_entry<'a>(entries: &'a [ActiveSessionEntry], receipt: Optio
     if let Some(t) = receipt { return entries.iter().rev().find(|e| e.receipt == t); }
     if !session_id.is_empty() && let Some(f) = entries.iter().rev().find(|e| e.session_id == session_id) { return Some(f); }
     if !card_id.is_empty() && let Some(f) = entries.iter().rev().find(|e| e.card_id == card_id) { return Some(f); }
-    entries.iter().rev().find(|e| e.session_id.is_empty() && e.card_id.is_empty() && e.cwd == cwd_norm)
-        .or_else(|| entries.iter().rev().find(|e| e.cwd == cwd_norm))
+    let cwd_h = hash_cwd(cwd_norm);
+    entries.iter().rev().find(|e| e.session_id.is_empty() && e.card_id.is_empty() && !cwd_h.is_empty() && hash_cwd(&e.cwd_hash) == cwd_h)
+        .or_else(|| entries.iter().rev().find(|e| !cwd_h.is_empty() && hash_cwd(&e.cwd_hash) == cwd_h))
 }
 
 /// Removes the matching active session entry from `path` and returns it if one matched.
@@ -246,13 +264,13 @@ fn resolve_guard_db(entry: &ActiveSessionEntry, db_override: Option<&Path>) -> P
 fn match_guard_entry_index(entries: &[ActiveSessionEntry], session_id: &str, card_id: &str, dirs: &[String], provider: &str, now_secs: i64) -> Option<usize> {
     if !session_id.is_empty() && let Some(i) = entries.iter().rposition(|e| e.session_id == session_id) { return Some(i); }
     if !card_id.is_empty() && let Some(i) = entries.iter().rposition(|e| e.card_id == card_id) { return Some(i); }
-    let norm_dirs: Vec<String> = dirs.iter().map(|d| norm_path(d)).filter(|s| !s.is_empty()).collect();
-    if norm_dirs.is_empty() { return None; }
+    let norm_hashes: Vec<String> = dirs.iter().map(|d| hash_cwd(d)).filter(|s| !s.is_empty()).collect();
+    if norm_hashes.is_empty() { return None; }
     entries.iter().rposition(|e| {
         e.session_id.is_empty() && e.card_id.is_empty()
             && now_secs.saturating_sub(e.started_at) <= FALLBACK_MAX_AGE_SECONDS
             && { let p = e.provider.to_ascii_lowercase(); p == "unknown" || provider == "unknown" || p == provider }
-            && norm_dirs.iter().any(|d| d == &e.cwd)
+            && norm_hashes.iter().any(|h| h == &e.cwd_hash)
     })
 }
 
@@ -304,14 +322,15 @@ fn split_worktree_path(raw: &str) -> Option<(&str, &str)> {
 }
 
 fn is_valid_card_id(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    !s.is_empty() && s.len() <= 64 && s != "." && s != ".." && !s.contains("..")
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn from_uri(raw: &str) -> String {
     let t = raw.trim();
-    if t.len() >= 7 && t[..7].eq_ignore_ascii_case("file://") {
+    if t.as_bytes().get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"file://")) {
         let mut s = &t[7..];
-        if s.len() >= 10 && s[..10].eq_ignore_ascii_case("localhost/") { s = &s[10..]; }
+        if s.as_bytes().get(..10).is_some_and(|b| b.eq_ignore_ascii_case(b"localhost/")) { s = &s[10..]; }
         if s.as_bytes().len() >= 3 && s.as_bytes()[0] == b'/' && s.as_bytes()[2] == b':' { s = &s[1..]; }
         return s.into();
     }
@@ -348,12 +367,16 @@ mod tests {
     fn guard_protocols_and_bound_isolation() {
         let entry = ActiveSessionEntry {
             receipt: 7, project: "proj".to_string(), task: "t".to_string(), actor: "lh/abc".to_string(),
-            session_id: "sess-1".to_string(), card_id: String::new(), cwd: norm_path("/work/repo"),
+            session_id: "sess-1".to_string(), card_id: String::new(), cwd_hash: hash_cwd("/work/repo"),
             provider: "claude".to_string(), db: String::new(), started_at: 1000,
             checkpoint_at: None, nudged_at: None, nudge_count: 0, seen_checkpoint_seq: 0,
         };
         assert_eq!(match_guard_entry_index(&[entry], "sess-2", "", &["/work/repo".to_string()], "claude", 1100), None);
         assert_eq!(allow_output("antigravity"), "{\"decision\":\"stop\"}");
         assert_eq!(allow_output("claude"), "{}");
+        assert!(!is_valid_card_id("."));
+        assert!(!is_valid_card_id(".."));
+        assert!(!is_valid_card_id("a..b"));
+        assert_eq!(from_uri("file://日本語"), "日本語");
     }
 }

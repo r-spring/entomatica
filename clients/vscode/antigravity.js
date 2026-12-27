@@ -8,18 +8,21 @@
 
 const crypto = require('crypto');
 const path = require('path');
-const { compareVersions, reason } = require('./host-util');
+const { compareVersions, isUncPath, reason } = require('./host-util');
 
 const EXTENSION = 'google.google-antigravity', VIEW_TYPE = 'entomatica.antigravityTab';
 const STORAGE_KEY = 'entomatica.antigravity.tabStorage', SERVICE = 'exa.language_server_pb.LanguageServerService';
 const TIMEOUT_MS = 5000, DEFAULT_EFFORT = 'high';
+const MAX_STORAGE_KEYS = 200, MAX_STORAGE_KEY_LEN = 256, MAX_STORAGE_VAL_LEN = 64 * 1024, MAX_STORAGE_BYTES = 1024 * 1024;
+const MAX_PROJECT_CACHE = 100, MAX_STOPS_CACHE = 200;
+const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const EFFORT_RE = /-(low|medium|high|xhigh|max)$/, EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const EFFORT_RANK = { low: 0, medium: 1, xhigh: 2, max: 3, high: 4 };
 const FAMILIES = ['neon', 'opus', 'argon', 'carbon'];
 const ALIASES = /^(default|auto|latest|best|recommended)$|(^|-)(latest|preview)$/i, BUSY_STATUS = /RUNNING|BUSY|CANCELING/;
 const ORCHESTRATOR_PLANNERS = ['gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5'];
 const ORCHESTRATOR_EXECUTORS = ['gemini-helium', 'gemini-4-hydrogen', 'gemini-4-neon', 'claude-sonnet-5-5'];
-const LINK_SCHEMES = new Set(['http:', 'https:', 'mailto:', 'vscode:', 'vscode-insiders:', 'vscodium:']);
+const LINK_SCHEMES = new Set(['http:', 'https:', 'mailto:']);
 const NOT_INSTALLED = 'The Antigravity panel is not available in this window: its extension is off or not installed.';
 const NO_SERVER = 'The Antigravity extension named no local server to ask (it may still be starting).';
 const NO_TOKEN = "Antigravity's server gave no sign-in token for this task's tab, so its conversation cannot be shown here.";
@@ -182,14 +185,15 @@ function tabUrl(port, conversation, opts = {}) {
 
 function tabHtml(iframeUrl, origin, state) {
   const safeOrigin = new URL(origin).origin;
+  const nonce = crypto.randomBytes(16).toString('base64');
   const escapedUrl = iframeUrl.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   const safeJson = (v) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
   return [
     '<!DOCTYPE html><html><head><meta charset="utf-8">',
-    `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src ${safeOrigin} ${safeOrigin}/; style-src 'unsafe-inline'; script-src 'unsafe-inline';">`,
-    '<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:var(--vscode-editor-background,#1e1e1e);}iframe{position:fixed;inset:0;width:100%;height:100%;border:0;}</style>',
+    `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src ${safeOrigin} ${safeOrigin}/; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';">`,
+    `<style nonce="${nonce}">html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:var(--vscode-editor-background,#1e1e1e);}iframe{position:fixed;inset:0;width:100%;height:100%;border:0;}</style>`,
     `</head><body><iframe id="agy-frame" src="${escapedUrl}" allow="clipboard-read; clipboard-write" sandbox="allow-scripts allow-same-origin allow-popups allow-forms allow-popups-to-escape-sandbox allow-downloads"></iframe>`,
-    `<script>(function(){var api=null,allowOrigin=${safeJson(safeOrigin)},ready=false,wanted=false;`,
+    `<script nonce="${nonce}">(function(){var api=null,allowOrigin=${safeJson(safeOrigin)},ready=false,wanted=false;`,
     `try{if(typeof acquireVsCodeApi==='function'){api=acquireVsCodeApi();api.setState(${safeJson(state)});}}catch(e){}`,
     `function toBox(el){el.focus();el.contentWindow.postMessage(${safeJson(FOCUS_BOX)},allowOrigin);}`,
     'function focusBox(el){toBox(el);setTimeout(function(){toBox(el);},50);}',
@@ -218,13 +222,14 @@ const savedState = (raw) => (isObj(raw) && typeof raw.conversation === 'string' 
 const storageStates = new WeakMap();
 function getStorageState(storage) {
   let st = storageStates.get(storage);
-  if (!st) { st = { loaded: false, map: new Map(), flushing: null, dirty: false, waiters: [] }; storageStates.set(storage, st); }
+  if (!st) { st = { loaded: false, map: new Map(), flushing: null, dirty: false, rev: 0, waiters: [] }; storageStates.set(storage, st); }
   return st;
 }
 function ensureStorageLoaded(storage, st) {
-  if (st.loaded) return;
+  if (st.loaded || st.dirty || st.flushing) return;
   const raw = storage.get(STORAGE_KEY, {});
-  st.map = new Map(Object.entries(isObj(raw) ? raw : {}));
+  const entries = isObj(raw) ? Object.entries(raw).filter(([k, v]) => typeof k === 'string' && !PROTO_KEYS.has(k) && typeof v === 'string') : [];
+  st.map = new Map(entries.slice(0, MAX_STORAGE_KEYS));
   st.loaded = true;
 }
 function flushStorage(storage, st) {
@@ -233,12 +238,14 @@ function flushStorage(storage, st) {
     try {
       while (st.dirty) {
         st.dirty = false;
+        const flushRev = st.rev;
         const batch = st.waiters.splice(0);
+        const snapshot = Object.fromEntries(st.map);
         try {
-          await storage.update(STORAGE_KEY, Object.fromEntries(st.map));
+          await storage.update(STORAGE_KEY, snapshot);
           for (const w of batch) w.resolve();
         } catch (err) {
-          st.loaded = false;
+          if (st.rev === flushRev && !st.dirty) st.loaded = false;
           for (const w of batch) w.reject(err);
         }
       }
@@ -257,13 +264,27 @@ async function handleStorage(msg, storage) {
   try {
     ensureStorageLoaded(storage, st);
     if (msg.rpcPath.endsWith('/StorageGetItems')) {
-      const keys = Array.isArray(p.keys) ? p.keys.filter((k) => typeof k === 'string') : [];
+      const keys = Array.isArray(p.keys) ? p.keys.filter((k) => typeof k === 'string' && !PROTO_KEYS.has(k)) : [];
       response.payload = { items: Object.fromEntries(keys.length ? keys.filter((k) => st.map.has(k)).map((k) => [k, st.map.get(k)]) : [...st.map.entries()]) };
     } else {
+      const next = new Map(st.map);
       let changed = false;
-      if (isObj(p.items)) for (const [k, v] of Object.entries(p.items)) if (typeof v === 'string' && st.map.get(k) !== v) { st.map.set(k, v); changed = true; }
-      if (Array.isArray(p.keysToDelete)) for (const k of p.keysToDelete) if (typeof k === 'string' && st.map.delete(k)) changed = true;
+      if (isObj(p.items)) {
+        for (const [k, v] of Object.entries(p.items)) {
+          if (typeof v !== 'string') continue;
+          if (!k || k.length > MAX_STORAGE_KEY_LEN || PROTO_KEYS.has(k) || v.length > MAX_STORAGE_VAL_LEN) throw new Error('Storage entry exceeds limits');
+          if (next.get(k) !== v) { next.set(k, v); changed = true; }
+        }
+      }
+      if (Array.isArray(p.keysToDelete)) {
+        for (const k of p.keysToDelete) if (typeof k === 'string' && !PROTO_KEYS.has(k) && next.delete(k)) changed = true;
+      }
       if (changed) {
+        if (next.size > MAX_STORAGE_KEYS || Buffer.byteLength(JSON.stringify(Object.fromEntries(next)), 'utf8') > MAX_STORAGE_BYTES) {
+          throw new Error('Storage quota exceeded');
+        }
+        st.map = next;
+        st.rev += 1;
         await new Promise((resolve, reject) => {
           st.dirty = true;
           st.waiters.push({ resolve, reject });
@@ -275,10 +296,22 @@ async function handleStorage(msg, storage) {
   return { type: 'agyStorageReply', response };
 }
 
+function isUncFileTarget(raw, parsed) {
+  if (isUncPath(raw)) return true;
+  if (parsed && parsed.protocol === 'file:') {
+    const host = (parsed.hostname || '').toLowerCase();
+    if (host && host !== 'localhost') return true;
+    const dec = tryOr(() => decodeURIComponent(parsed.pathname || ''), parsed.pathname || '');
+    if (dec.startsWith('//') || /^\/[\\/]{2}/.test(dec)) return true;
+  }
+  return false;
+}
+
 function bridge(msg, platform = process.platform) {
   if (!isObj(msg)) return undefined;
   const paths = platform === 'win32' ? path.win32 : path.posix;
   const fileRes = (raw, line, parsed) => {
+    if (isUncFileTarget(raw, parsed)) return undefined;
     let file = raw, ln = line;
     if (parsed?.hash) { if (!ln) ln = lineIn(parsed.hash); parsed.hash = ''; file = parsed.toString(); }
     return { open: 'file', file, ...(ln ? { line: ln } : {}) };
@@ -289,7 +322,9 @@ function bridge(msg, platform = process.platform) {
     return parsed.protocol === 'file:' ? fileRes(raw, undefined, parsed) : LINK_SCHEMES.has(parsed.protocol) ? { open: 'external', url: raw } : undefined;
   }
   if ((msg.type === 'openFile' || msg.type === 'openArtifact') && typeof msg.fileUri === 'string' && msg.fileUri.trim()) {
-    const raw = msg.fileUri.trim(), abs = paths.isAbsolute(raw), parsed = abs ? undefined : tryOr(() => new URL(raw), undefined);
+    const raw = msg.fileUri.trim();
+    if (isUncPath(raw)) return undefined;
+    const abs = paths.isAbsolute(raw), parsed = abs ? undefined : tryOr(() => new URL(raw), undefined);
     if (!abs && (!parsed || parsed.protocol !== 'file:')) return undefined;
     return fileRes(raw, typeof msg.line === 'number' && Number.isInteger(msg.line) && msg.line > 0 ? msg.line : undefined, parsed);
   }
@@ -326,7 +361,7 @@ function create(host) {
   };
 
   const list = async (passive = false) => conversationsFrom(await call('GetAllCascadeTrajectories', {}, false, passive), platform);
-  let pendingConfigs = null, configCache = null;
+  let pendingConfigs = null, configCache = null, projectCacheApi = '';
   const projectCache = new Map();
   const configs = async () => {
     const ttl = typeof host.configCacheMs === 'number' && host.configCacheMs > 0 ? host.configCacheMs : 0;
@@ -379,9 +414,19 @@ function create(host) {
   const projectFor = async (repository) => {
     const uri = host.fileUri(repository), folder = normalFolder(uri, platform);
     const api = await readApi(false);
-    const cacheKey = named(api) ? `${api.port}:${api.csrfToken}|${folder}` : '';
+    const apiKey = named(api) ? `${api.port}:${api.csrfToken}` : '';
+    if (apiKey && projectCacheApi && projectCacheApi !== apiKey) projectCache.clear();
+    if (apiKey) projectCacheApi = apiKey;
+    const cacheKey = apiKey ? `${apiKey}|${folder}` : '';
     if (cacheKey && projectCache.has(cacheKey)) return projectCache.get(cacheKey);
-    const remember = (id) => { if (cacheKey && id) projectCache.set(cacheKey, id); return id; };
+    const remember = (id) => {
+      if (cacheKey && id) {
+        projectCache.delete(cacheKey);
+        projectCache.set(cacheKey, id);
+        while (projectCache.size > MAX_PROJECT_CACHE) projectCache.delete(projectCache.keys().next().value);
+      }
+      return id;
+    };
     const find = async () => {
       const { projectIds } = await call('ListProjects', {}, true);
       if (!Array.isArray(projectIds) || !projectIds.length) return undefined;
@@ -435,7 +480,10 @@ function create(host) {
       await call('SendUserCascadeMessage', { cascadeId: conversation, items: [{ text }], cascadeConfig: { plannerConfig: { planModel: chosen.plan, ...(chosen.execution ? { planExecuteConfig: { executionModel: chosen.execution } } : {}) } } });
     },
     async stop(conversation) {
-      stops.set(conversation, (stops.get(conversation) || 0) + 1);
+      const nextStop = (stops.get(conversation) || 0) + 1;
+      stops.delete(conversation);
+      stops.set(conversation, nextStop);
+      while (stops.size > MAX_STOPS_CACHE) stops.delete(stops.keys().next().value);
       try {
         const summaries = (await call('GetAllCascadeTrajectories', {}))?.trajectorySummaries;
         if (isObj(summaries)) {
@@ -453,7 +501,7 @@ function create(host) {
       } catch {}
       await call('CancelCascadeInvocation', { cascadeId: conversation });
     },
-    conversations: () => list(true),
+    conversations: (passive = true) => list(passive),
     archive: async (conversation) => { if (isInstalled()) await call('UpdateConversationAnnotations', { cascadeId: conversation, annotations: { archived: true }, mergeAnnotations: true }); },
     async tab(conversation, { folder, dark = true } = {}) {
       if (!conversation) throw new Error('The Antigravity panel needs a conversation to show.');
@@ -469,7 +517,7 @@ function create(host) {
       if (!token) throw new Error(NO_TOKEN);
       const url = tabUrl(api.port, conversation, { bootstrapToken: token, workspaceUri: folder ? host.fileUri(folder) : undefined, theme: dark ? 'dark' : 'light', platform: typeof host.uiPlatform === 'function' && host.uiPlatform() === 'web' ? 'web' : 'electron' });
       const state = { conversation, ...(folder ? { folder } : {}) };
-      return { viewType: VIEW_TYPE, title: 'Antigravity', options: { enableScripts: true, retainContextWhenHidden: true }, url, origin, html: tabHtml(url, origin, state), state };
+      return { viewType: VIEW_TYPE, title: 'Antigravity', options: { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }, url, origin, html: tabHtml(url, origin, state), state };
     },
     bridge: (msg) => bridge(msg, platform),
   };

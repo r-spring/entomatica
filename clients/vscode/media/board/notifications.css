@@ -7,7 +7,7 @@
   .nf-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 999px;
     background: var(--sec); border: 1px solid var(--hair2); color: var(--strong); font-size: 10px; font-weight: 600; font-family: var(--font-mono);
     &.needs { --c: var(--needs); } &.err { --c: var(--err); } &:is(.needs, .err) { background: var(--c); border-color: var(--c); color: var(--btn-fg); } }
-  .nf-pop { z-index: 6; width: min(360px, calc(100% - 16px)); max-height: min(460px, calc(100% - 56px)); display: flex; flex-direction: column; overflow: hidden; padding: 0; contain: layout style paint; }
+  .nf-pop { z-index: 7; width: min(360px, calc(100% - 16px)); max-height: min(460px, calc(100% - 56px)); display: flex; flex-direction: column; overflow: hidden; padding: 0; contain: layout style paint; }
   &[data-mode="narrow"] .nf-pop { top: 40px; left: 8px; right: 8px; width: auto; }
   .nf-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--hair); }
   .nf-head-left { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--strong); }

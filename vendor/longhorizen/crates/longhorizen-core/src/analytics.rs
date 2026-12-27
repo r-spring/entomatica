@@ -138,17 +138,19 @@ pub fn recommend(
 ) -> RecommendResult {
     let pop_units = linked_units(population);
     let unfinished = unfinished_siblings(population, &pop_units);
-    recommend_with_units(population, candidate_indices, query, now_secs, &pop_units, &unfinished)
+    let task_to_unit = build_task_to_unit(&pop_units, population.len());
+    recommend_with_units(population, candidate_indices, query, now_secs, &pop_units, &unfinished, &task_to_unit)
 }
 
-/// Evaluates `shadow-3` routing recommendations using precomputed `pop_units` and `unfinished`.
-pub(crate) fn recommend_with_units(
+/// Evaluates `shadow-3` routing recommendations using precomputed `pop_units`, `unfinished`, and `task_to_unit`.
+pub fn recommend_with_units(
     population: &[Vec<Attempt>],
     candidate_indices: &[usize],
     query: &RecommendQuery<'_>,
     now_secs: i64,
     pop_units: &[Vec<usize>],
     unfinished: &BTreeSet<EventSeq>,
+    task_to_unit: &[usize],
 ) -> RecommendResult {
     let q_traits = [query.operation, query.role, query.sources, query.profile];
     let mut by_setting: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
@@ -167,7 +169,7 @@ pub(crate) fn recommend_with_units(
     let mut results = Vec::with_capacity(by_setting.len());
     for ((model, effort), cands) in by_setting {
         let cand_set: BTreeSet<usize> = cands.iter().copied().collect();
-        let matched_units = whole_units(&cand_set, pop_units);
+        let matched_units = whole_units_indexed(&cand_set, pop_units, task_to_unit);
         let matched_count: usize = matched_units.iter().map(Vec::len).sum();
         let excluded = to_u64(cands.len().saturating_sub(matched_count));
         let has_incomplete_sibling = cands.iter().any(|&idx| {
@@ -287,6 +289,7 @@ pub fn catalog_snapshot(events: &[EventRecord], now_secs: i64) -> Result<Catalog
     let pop = collect_histories(&attempts, false);
     let pop_units = linked_units(&pop);
     let unfinished = unfinished_siblings(&pop, &pop_units);
+    let task_to_unit = build_task_to_unit(&pop_units, pop.len());
 
     let mut bucket_indices: BTreeMap<(&str, u8, u8), Vec<usize>> = BTreeMap::new();
     for (idx, h) in pop.iter().enumerate() {
@@ -310,7 +313,7 @@ pub fn catalog_snapshot(events: &[EventRecord], now_secs: i64) -> Result<Catalog
         }
     }
 
-    let rec = |idxs: &[usize], q: &RecommendQuery<'_>| recommend_with_units(&pop, idxs, q, now_secs, &pop_units, &unfinished);
+    let rec = |idxs: &[usize], q: &RecommendQuery<'_>| recommend_with_units(&pop, idxs, q, now_secs, &pop_units, &unfinished, &task_to_unit);
     for ((family, c, d), indices) in bucket_indices {
         let Some(bucket) = buckets.get_mut(&format!("{family}/{c}/{d}")) else { continue; };
         let bp = recent_profiles(&pop, &indices, now_secs);
@@ -377,8 +380,31 @@ pub(crate) fn collect_histories(attempts: &[Attempt], include_holdout: bool) -> 
     map.into_values().collect()
 }
 
-pub(crate) fn whole_units(selected: &BTreeSet<usize>, units: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    units.iter().filter(|u| !u.is_empty() && u.iter().all(|i| selected.contains(i))).cloned().collect()
+pub(crate) fn build_task_to_unit(units: &[Vec<usize>], pop_len: usize) -> Vec<usize> {
+    let mut map = vec![usize::MAX; pop_len];
+    for (uid, unit) in units.iter().enumerate() {
+        for &idx in unit {
+            if let Some(slot) = map.get_mut(idx) { *slot = uid; }
+        }
+    }
+    map
+}
+
+pub(crate) fn whole_units_indexed(
+    selected: &BTreeSet<usize>,
+    units: &[Vec<usize>],
+    task_to_unit: &[usize],
+) -> Vec<Vec<usize>> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for &idx in selected {
+        let Some(&uid) = task_to_unit.get(idx) else { continue; };
+        if uid == usize::MAX || !seen.insert(uid) { continue; }
+        if let Some(u) = units.get(uid) && !u.is_empty() && u.iter().all(|i| selected.contains(i)) {
+            out.push(u.clone());
+        }
+    }
+    out
 }
 
 pub(crate) fn unit_rollup(groups: &[Vec<Attempt>], units: &[Vec<usize>]) -> (u64, u64, u64) {

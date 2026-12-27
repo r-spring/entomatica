@@ -35,11 +35,16 @@ CREATE TABLE IF NOT EXISTS events (
     UNIQUE(project, request)
 );
 CREATE INDEX IF NOT EXISTS task_events ON events(project,task,seq);
+CREATE INDEX IF NOT EXISTS events_project_seq ON events(project,seq);
+CREATE INDEX IF NOT EXISTS events_kind_seq ON events(kind,seq);
+CREATE TABLE IF NOT EXISTS ingested_receipts (
+    filename TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL
+);
 ";
 
 const CLASS_FIELDS: &[&str] = &[
     "family", "operation", "complexity", "difficulty", "tags", "acceptance",
-    "role", "sources", "risk", "objective", "split", "input_digest", "source_group",
+    "role", "sources", "risk", "objective", "split", "input_digest", "source_group", "call",
 ];
 
 fn allowed_ref_kinds(kind: &str) -> Option<&'static [&'static str]> {
@@ -170,6 +175,33 @@ impl HubDb {
             .query_row(params![STUDY_PROJECTS[0], STUDY_PROJECTS[1], STUDY_PROJECTS[2]], |r| r.get::<_, i64>(0))
             .optional()?
             .is_some())
+    }
+
+    /// Returns the maximum event `seq` across non-study projects, or `None` when empty.
+    pub fn latest_live_seq(&self) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT MAX(seq) FROM events WHERE project NOT IN (?1,?2,?3)")?
+            .query_row(params![STUDY_PROJECTS[0], STUDY_PROJECTS[1], STUDY_PROJECTS[2]], |r| r.get(0))?)
+    }
+
+    /// Returns `(project, task, kind)` for event `seq`, if present.
+    pub fn find_event_meta(&self, seq: i64) -> Result<Option<(String, String, String)>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT project, task, kind FROM events WHERE seq=?1")?
+            .query_row(params![seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?)
+    }
+
+    /// Fetches history across all projects (including study projects) ordered by `seq`.
+    pub fn all_history(&self) -> Result<Vec<EventRecord>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, project, task, kind, actor, received, request, payload FROM events ORDER BY seq",
+        )?;
+        let mut out = Vec::new();
+        for row in stmt.query_map([], row_to_event)? { out.push(row?); }
+        Ok(out)
     }
 
     /// Returns the maximum event `seq` for `project`, or `0` when empty.

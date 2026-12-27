@@ -50,18 +50,53 @@
   const pure = { forest, flatten, tally, tallyWords, tookOf, duration, pair, merge, inOrder, size };
   if (typeof module === "object" && module.exports) { module.exports = pure; return; }
 
+  const LOG_CAP = 500;
   const agentsOf = new Map(), agentRevs = new Map(), folds = new Map(), strips = new Set(), openCalls = new Set();
-  let view = null, asked = "", log = null, queued = false, globalRev = 0, anyShown = false, hasRunning = false;
+  let view = null, asked = "", log = null, queued = false, deferred = false, globalRev = 0, clearRev = 0, entrySeq = 0, anyShown = false, hasRunning = false;
   const has = (id) => !!agentsOf.get(String(id))?.size;
-  const bumpTask = (id) => { globalRev += 1; agentRevs.set(id, (agentRevs.get(id) || 0) + 1); };
+  const bumpTask = (id) => {
+    globalRev += 1;
+    let cur = id; const seen = new Set();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      agentRevs.set(cur, (agentRevs.get(cur) || 0) + 1);
+      cur = typeof renderTasksById !== "undefined" ? renderTasksById.get(cur)?.parentId : "";
+    }
+  };
   const recomputeRunning = () => {
     hasRunning = false;
     for (const m of agentsOf.values()) for (const a of m.values()) if (a.state === "running" && a.started) { hasRunning = true; return; }
   };
-  const later = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; paint(); }); } };
+  const later = () => {
+    if (typeof copyOnSelect === "object" && copyOnSelect.holding?.()) { deferred = true; return; }
+    if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; paint(); }); }
+  };
+  const flushDeferred = () => { if (deferred) { deferred = false; later(); } };
+  function appendEntries(lg, fresh) {
+    if (!lg.ordered) lg.ordered = [];
+    let needSort = false, lastO = -1, lastI = -1;
+    if (lg.ordered.length) { const tail = lg.ordered[lg.ordered.length - 1]; lastO = tail.o; lastI = tail.i; }
+    for (const e of fresh) {
+      if (!e || !Number.isFinite(e.o)) continue;
+      const k = `${e.o}:${e.i}`, prev = lg.entries.get(k);
+      e._r = ++entrySeq;
+      lg.entries.set(k, e);
+      if (prev) needSort = true;
+      else if (e.o > lastO || (e.o === lastO && e.i > lastI)) { lg.ordered.push(e); lastO = e.o; lastI = e.i; }
+      else needSort = true;
+    }
+    if (needSort) lg.ordered = inOrder(lg.entries);
+    if (lg.entries.size > LOG_CAP) {
+      const drop = lg.ordered.length - LOG_CAP;
+      for (let i = 0; i < drop; i++) { const d = lg.ordered[i]; lg.entries.delete(`${d.o}:${d.i}`); }
+      lg.ordered.splice(0, drop);
+      if (lg.ordered.length) lg.from = lg.ordered[0].o;
+      lg.whole = false;
+    }
+  }
 
   function receive(m) {
-    if (m.type === "agentsClear") { agentsOf.clear(); agentRevs.clear(); globalRev += 1; hasRunning = false; later(); return; }
+    if (m.type === "agentsClear") { agentsOf.clear(); agentRevs.clear(); globalRev += 1; clearRev += 1; hasRunning = false; later(); return; }
     const id = String(m.id);
     if (m.type === "agents") {
       const had = has(id), kept = m.reset ? new Map() : agentsOf.get(id) || new Map();
@@ -75,15 +110,25 @@
     if (!log || log.key !== `${id}:${m.agent}`) return;
     const fresh = Array.isArray(m.entries) ? m.entries.filter(Boolean) : [];
     if (m.how === "start") {
-      const newest = Math.max(-1, ...[...log.entries.values()].map((e) => e.o));
-      if (!(newest >= m.from) || (fresh.length && newest > fresh[fresh.length - 1].o)) { log.entries = new Map(); log.from = m.from; log.whole = m.whole === true; }
+      const newest = log.ordered?.length ? log.ordered[log.ordered.length - 1].o : -1;
+      if (!(newest >= m.from) || (fresh.length && newest > fresh[fresh.length - 1].o)) { log.entries = new Map(); log.ordered = []; log.from = m.from; log.whole = m.whole === true; }
       log.ready = true; log.path = typeof m.path === "string" ? m.path : "";
     }
     if (m.how === "before") { log.waiting = false; if (m.before === log.from) { log.from = m.from; log.whole = m.whole === true; } }
     log.error = typeof m.error === "string" ? m.error : "";
-    merge(log.entries, fresh); log.rev += 1; later();
+    appendEntries(log, fresh); log.rev += 1; later();
   }
-  const reset = () => { agentsOf.clear(); agentRevs.clear(); folds.clear(); strips.clear(); openCalls.clear(); view = null; log = null; asked = ""; globalRev += 1; anyShown = false; hasRunning = false; };
+  function prune(ids) {
+    for (const k of [...agentsOf.keys()]) if (!ids.has(k)) agentsOf.delete(k);
+    for (const k of [...agentRevs.keys()]) if (!ids.has(k)) agentRevs.delete(k);
+    for (const k of [...strips.values()]) if (!ids.has(k)) strips.delete(k);
+    for (const k of [...folds.keys()]) {
+      const tid = k.startsWith("#") ? k.slice(1) : k.split(":")[0];
+      if (!ids.has(tid)) folds.delete(k);
+    }
+    recomputeRunning();
+  }
+  const reset = () => { agentsOf.clear(); agentRevs.clear(); folds.clear(); strips.clear(); openCalls.clear(); view = null; log = null; asked = ""; globalRev += 1; clearRev += 1; deferred = false; anyShown = false; hasRunning = false; };
 
   const stateIcon = (s) => el("span", { cls: `sti ${s.cls}`, title: s.tip ? `${s.word}. ${s.tip}` : s.word }, icon(s.icon));
   const lineMarks = (r) => (r.lines.length || !r.root ? el("span", { cls: "ag-g", attr: { "aria-hidden": "true" } }, r.lines.map((on) => el("i", { cls: on ? "v" : "" })), el("i", { cls: r.last ? "b last" : "b" })) : null);
@@ -137,9 +182,9 @@
   const findNode = (nodes, key) => { for (const n of nodes) { const hit = n.key === key ? n : findNode(n.kids, key); if (hit) return hit; } return null; };
   function paintTree(list) {
     const id = list.dataset.agentsTree, under = list.dataset.under || "";
-    const rev = under ? `${agentRevs.get(id) || 0}|${modelsRev}` : `${globalRev}|${modelsRev}|${state.command || ""}`;
-    if (list._agRev === rev && (under || list._agTasks === state.tasks)) return;
-    list._agRev = rev; if (!under) list._agTasks = state.tasks;
+    const rev = `${clearRev}|${agentRevs.get(id) || 0}|${modelsRev}|${under ? "" : (state.command || "")}`;
+    if (list._agRev === rev && (under || list._agTasksRev === boardTasksRev)) return;
+    list._agRev = rev; if (!under) list._agTasksRev = boardTasksRev;
     let nodes = forest(agentsOf, id, under ? null : state.tasks || []); if (under) nodes = findNode(nodes, `${id}:${under}`)?.kids || [];
     drawRows(list, flatten(nodes, { open: opener(size(nodes)) }).map((r) => ({ ...r, root: false })), true);
     const sec = list.closest(".ag-kids"); if (sec) sec.hidden = !nodes.length;
@@ -148,7 +193,7 @@
   const viewed = () => (view && boardUi.sel === view.id ? view : null);
   function show(id, agent) {
     if (boardUi.sel !== id || viewed()) openCard(id);
-    view = { id, agent }; log = { key: `${id}:${agent}`, entries: new Map(), from: 0, whole: false, ready: false, waiting: false, error: "", path: "", rev: 0 };
+    view = { id, agent }; log = { key: `${id}:${agent}`, entries: new Map(), ordered: [], from: 0, whole: false, ready: false, waiting: false, error: "", path: "", rev: 0 };
     openCalls.clear(); render();
     const node = firstShown(".ag-card"); if (node) { node.tabIndex = -1; node.focus({ preventScroll: true }); node.scrollIntoView({ block: "nearest" }); }
     announce(`Opened agent ${agentsOf.get(id)?.get(agent)?.title || agent}`);
@@ -183,7 +228,7 @@
     }
     node.querySelector(".ag-work").hidden = !!a && !a.record; paintLog(node.querySelector(".ag-log"), id, agent);
   }
-  const more = (e) => (e.size ? el("button", { type: "button", cls: "link", text: `Show all ${e.size.toLocaleString()} characters`, title: "Read all of it", onclick: () => send("agentEntry", { id: Number(log.key.split(":")[0]), agent: log.key.slice(log.key.indexOf(":") + 1), o: e.o, i: e.i }) }) : null);
+  const more = (e) => (e.size ? el("button", { type: "button", cls: "link", text: `Show all ${e.size.toLocaleString()} characters`, title: "Read all of it", onclick: () => { if (!log) return; send("agentEntry", { id: Number(log.key.split(":")[0]), agent: log.key.slice(log.key.indexOf(":") + 1), o: e.o, i: e.i }); } }) : null);
   const said = (e, cls = "") => el("div", { cls: `ag-text${e.error ? " err" : ""}${cls}` }, el("span", { text: e.text }), e.size ? "… " : null, more(e));
   const timeEl = (e) => (e.at ? el("time", { text: clock(e.at * 1000), title: stamp(e.at * 1000) }) : null);
   const firstLine = (t) => (t || "").split("\n").find((l) => l.trim())?.trim().slice(0, 240) || "";
@@ -198,18 +243,22 @@
     const name = e.kind === "prompt" && e.name ? `Told by ${e.name}` : LABEL[e.kind] ?? "";
     return el("div", { cls: `ag-e ag-${e.kind}${e.error ? " err" : ""}` }, name || e.at ? el("div", { cls: "ag-who" }, el("b", { text: name }), timeEl(e)) : null, said(e));
   }
-  const partSig = (p) => (p.tool ? `${p.tool.size || 0}:${p.tool.text.length}|${p.ran.length}|${p.results.map((r) => `${r.size || 0}:${r.text.length}`).join()}` : `${p.one.size || 0}:${p.one.text.length}`);
+  const entrySig = (e) => `${e._r || 0}:${e.error ? 1 : 0}:${e.name || ""}:${e.size || 0}:${e.text ? e.text.length : 0}`;
+  const partSig = (p) => (p.tool ? `${entrySig(p.tool)}|${p.ran.map(entrySig).join(",")}|${p.results.map(entrySig).join(",")}` : entrySig(p.one));
   function paintLog(box, id, agent) {
     if (!log || log.key !== `${id}:${agent}`) return;
     if (!box._list) { box._top = el("div", { cls: "ag-top" }); box._list = el("div", { cls: "ag-list" }); box.replaceChildren(box._top, box._list); }
     const key = `${log.rev}:${log.waiting}:${log.ready}`; if (box._key === key) return;
     box._key = key;
-    const height = box.scrollHeight, top = box.scrollTop, first = box._first, parts = pair(inOrder(log.entries).filter((e) => e.text || e.kind === "tool" || e.kind === "result"));
+    const first = box._first, anchorNode = !box._stick && first ? box._list._rk?.get(first)?.node : null;
+    const anchorTop = anchorNode && anchorNode.isConnected ? anchorNode.getBoundingClientRect().top : null;
+    const parts = pair((log.ordered || inOrder(log.entries)).filter((e) => e.text || e.kind === "tool" || e.kind === "result"));
     const note = log.error || (!log.ready ? "Reading its record…" : !parts.length ? "It has written nothing yet." : "");
     box._top.replaceChildren(...[note ? el("p", { cls: log.error ? "ln err" : "muted", text: note }) : null, log.ready && !log.whole && parts.length ? button(log.waiting ? "Reading…" : "Show earlier", () => { if (!log.waiting && !log.whole) { log.waiting = true; send("agentBefore", { id: Number(id), agent, o: log.from }); later(); } }, "Read further back in its record", "b-sec", "up") : null].filter(Boolean));
     reconcileKeyed(box._list, parts, (p) => p.key, partSig, partEl);
     box._first = parts[0]?.key;
-    if (box._stick) box.scrollTop = box.scrollHeight; else if (first && box._first !== first) box.scrollTop = top + box.scrollHeight - height;
+    if (box._stick) box.scrollTop = box.scrollHeight;
+    else if (anchorNode && anchorTop !== null && anchorNode.isConnected) box.scrollTop += anchorNode.getBoundingClientRect().top - anchorTop;
   }
   function paint() {
     if (state.mode !== "board") return;
@@ -224,5 +273,5 @@
     if (view) for (const n of boardRoot.querySelectorAll(".ag-card")) paintCard(n);
   }
   const tick = () => { if (document.hidden || !hasRunning) return; const now = Date.now() / 1000; for (const n of boardRoot.querySelectorAll("[data-ag-since]")) setText(n, duration(now - Number(n.dataset.agSince))); };
-  root.BoardAgents = { ...pure, receive, reset, paint, tick, strip, section, card, sig, leave, show, has };
+  root.BoardAgents = { ...pure, receive, reset, prune, flushDeferred, paint, tick, strip, section, card, sig, leave, show, has };
 })(typeof globalThis !== "undefined" ? globalThis : this);

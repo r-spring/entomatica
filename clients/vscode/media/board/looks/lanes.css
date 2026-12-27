@@ -8,8 +8,8 @@
   .l-main { overflow-x: hidden; }
   .l-body { flex: 1 0 auto; display: flex; flex-direction: column; gap: var(--sec-gap, 8px); }
   .cols { display: flex; gap: var(--sec-gap, 10px); align-items: flex-start; > .col { flex: 1 1 0; min-width: 0; max-width: 480px; }
-    &:has(> .col:is(.s-running, .s-review)) > .col, &.shared > .col { max-width: none; } > .rail { flex: none; } }
-  .col { display: flex; flex-direction: column; gap: var(--col-gap, 6px); contain: layout style; &.s-needs:has(.tile) > .col-h { color: var(--c); } }
+    &.has-active-col > .col, &.shared > .col { max-width: none; } > .rail { flex: none; } }
+  .col { display: flex; flex-direction: column; gap: var(--col-gap, 6px); contain: layout style; &.s-needs.has-tiles > .col-h { color: var(--c); } }
   .col-h { display: flex; align-items: center; gap: 6px; height: 24px; font-size: 13px; font-weight: 600; color: var(--strong);
     > .sti + span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } > .sp { margin-left: -6px; } }
   .rail { display: flex; flex-direction: column; align-items: center; gap: 6px; box-sizing: border-box; width: 30px; padding: 6px 0;

@@ -79,12 +79,15 @@ fn board(db: &mut Board, checks: &mut Vec<Value>) -> Result<()> {
         }
     }
     let known = |id: u32| snap.tasks.iter().any(|t| t.id == id);
-    if let Ok(entries) = std::fs::read_dir(project.join(".entomatica").join("worktrees")) {
-        let mut left: Vec<u32> = entries.flatten().filter(|e| e.path().is_dir())
-            .filter_map(|e| e.file_name().to_str()?.parse().ok()).filter(|id| !known(*id)).collect();
-        left.sort_unstable();
-        for id in left {
-            checks.push(item("left-folder", "A folder no task owns", "warn", format!("{} belongs to no task. Nothing removes it for you. If it holds nothing you want: git worktree remove .entomatica/worktrees/{id}", shown(&folder(&project, id)))));
+    let wt_dir = project.join(".entomatica").join("worktrees");
+    if !path::is_symlink_or_reparse(&wt_dir) {
+        if let Ok(entries) = std::fs::read_dir(&wt_dir) {
+            let mut left: Vec<u32> = entries.flatten().filter(|e| !path::is_symlink_or_reparse(&e.path()) && e.path().is_dir())
+                .filter_map(|e| e.file_name().to_str()?.parse().ok()).filter(|id| !known(*id)).collect();
+            left.sort_unstable();
+            for id in left {
+                checks.push(item("left-folder", "A folder no task owns", "warn", format!("{} belongs to no task. Nothing removes it for you. If it holds nothing you want: git worktree remove .entomatica/worktrees/{id}", shown(&folder(&project, id)))));
+            }
         }
     }
     match proc::git_cmd(&project).args(["for-each-ref", "--format=%(refname:short)", "refs/heads/entomatica/"]).output() {
@@ -114,6 +117,13 @@ pub fn report(db: Option<&mut Board>, at: &Path) -> Result<Value> {
     machine(at, &mut checks);
     let project = match db { Some(db) => { board(db, &mut checks)?; Some(shown(&db.project)) } None => None };
     Ok(json!({ "version": env!("CARGO_PKG_VERSION"), "project": project, "checks": checks }))
+}
+
+pub fn report_with_error(at: &Path, err: &str) -> Result<Value> {
+    let mut checks = Vec::new();
+    machine(at, &mut checks);
+    checks.push(item("board", "Board database", "warn", format!("Could not open board read-only: {err}")));
+    Ok(json!({ "version": env!("CARGO_PKG_VERSION"), "project": Some(shown(at)), "checks": checks }))
 }
 pub fn print(report: &Value) {
     println!("entomatica {}", report["version"].as_str().unwrap_or_default());

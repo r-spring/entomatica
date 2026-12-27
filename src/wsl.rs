@@ -13,12 +13,23 @@ use serde_json::Value;
 use std::{collections::HashSet, path::{Path, PathBuf}, process::Command};
 
 pub const WSL_PREFIX: &str = "wsl:";
+pub const MEMORY_LIMITS_PREF: &str = "ui.memory_limits";
 const CODEX_SLICE: &str = "entomatica-codex.slice";
 const CODEX_SCOPE_ARGS: &str = "--user --scope --quiet --collect --slice=entomatica-codex.slice -p MemoryMax=33% -p MemorySwapMax=2G -p OOMPolicy=continue";
 
-pub fn wsl_codex_script() -> String {
+fn is_valid_env_var(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else { return false };
+    (first.is_ascii_alphabetic() || first == b'_') && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub fn wsl_codex_script() -> String { wsl_codex_script_with_unset(&[]) }
+
+pub fn wsl_codex_script_with_unset(unset_vars: &[&str]) -> String {
+    let valid: Vec<&str> = unset_vars.iter().copied().filter(|v| is_valid_env_var(v)).collect();
+    let scrub = if valid.is_empty() { String::new() } else { format!("unset {}; ", valid.join(" ")) };
     format!(
-        "if [ -S \"${{XDG_RUNTIME_DIR:-/nonexistent}}/systemd/private\" ] && command -v systemd-run >/dev/null 2>&1 \
+        "{scrub}if [ -S \"${{XDG_RUNTIME_DIR:-/nonexistent}}/systemd/private\" ] && command -v systemd-run >/dev/null 2>&1 \
          && systemd-run {CODEX_SCOPE_ARGS} -- true >/dev/null 2>&1; then \
          systemctl --user set-property --runtime {CODEX_SLICE} MemoryMax=85% >/dev/null 2>&1; \
          exec systemd-run {CODEX_SCOPE_ARGS} -- codex \"$@\"; fi; exec codex \"$@\""
@@ -37,8 +48,11 @@ pub fn to_wsl(path: &str, distro: Option<&str>) -> Result<String> {
         let tail = tail_raw.trim_matches('/');
         return Ok(if tail.is_empty() { format!("/mnt/{d}") } else { format!("/mnt/{d}/{tail}") });
     }
-    ensure!(!path.starts_with(r"\\.\") && !path.starts_with(r"\\?\"), "Windows device or extended path cannot be mapped into WSL: {path}");
-    ensure!(!path.starts_with(r"\\"), "Non-WSL UNC path cannot be mapped into WSL: {path}");
+    ensure!(
+        !path.starts_with(r"\\.\") && !path.starts_with(r"\\?\") && !path.starts_with("//./") && !path.starts_with("//?/"),
+        "Windows device or extended path cannot be mapped into WSL: {path}"
+    );
+    ensure!(!path.starts_with(r"\\") && !path.starts_with("//"), "Non-WSL UNC path cannot be mapped into WSL: {path}");
     Ok(path.to_owned())
 }
 
@@ -56,8 +70,13 @@ pub fn from_wsl(path: &str, distro: &str) -> String {
 
 pub fn check_wsl_resumable(transcript: Option<&str>, running_in_wsl: bool) -> Result<()> {
     if !running_in_wsl {
-        if let Some((distro, _)) = transcript.and_then(parse_wsl_unc) {
-            bail!("This Codex session was recorded in WSL ({distro}), but Codex now runs on Windows, which cannot open it.");
+        if let Some(raw) = transcript.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((distro, _)) = parse_wsl_unc(raw) {
+                bail!("This Codex session was recorded in WSL ({distro}), but Codex now runs on Windows, which cannot open it.");
+            }
+            if cfg!(windows) && raw.starts_with('/') && !raw.starts_with("//") {
+                bail!("This Codex session was recorded in WSL ({raw}), but Codex now runs on Windows, which cannot open it.");
+            }
         }
     }
     Ok(())
@@ -71,11 +90,17 @@ impl WslCommandSpec {
 }
 
 pub fn wsl_codex_command(distro: &str, codex_args: &[String], cwd: Option<&str>, wsl_exe: Option<&Path>) -> Result<WslCommandSpec> {
+    wsl_codex_command_unsetting(distro, codex_args, cwd, wsl_exe, &[])
+}
+
+pub fn wsl_codex_command_unsetting(
+    distro: &str, codex_args: &[String], cwd: Option<&str>, wsl_exe: Option<&Path>, unset_vars: &[&str],
+) -> Result<WslCommandSpec> {
     let distro = distro.trim();
     ensure!(!distro.is_empty() && !distro.starts_with('-') && !distro.chars().any(char::is_control), "Specify a valid WSL distribution name");
     let mut args = vec!["-d".into(), distro.to_owned()];
     if let Some(dir) = cwd { to_wsl(dir, Some(distro))?; args.extend(["--cd".into(), dir.to_owned()]); }
-    args.extend(["--exec", "/bin/bash", "-lc", &wsl_codex_script(), "codex"].into_iter().map(str::to_owned));
+    args.extend(["--exec", "/bin/bash", "-lc", &wsl_codex_script_with_unset(unset_vars), "codex"].into_iter().map(str::to_owned));
     args.extend(codex_args.iter().cloned());
     Ok(WslCommandSpec { program: wsl_exe.map_or_else(|| PathBuf::from("wsl.exe"), Path::to_path_buf), args })
 }
@@ -158,11 +183,62 @@ pub fn read_linux_meminfo() -> Option<String> {
     #[cfg(not(target_os = "linux"))] { None }
 }
 
+/// Resolve a board `ui.memory_limits` JSON preference for `provider` (in MiB), reading `/proc/meminfo`
+/// only when needed.
+pub fn resolve_board_memory_limit_mb(pref: Option<&str>, provider: &str) -> Option<u64> {
+    let raw = pref?.trim();
+    if raw.is_empty() || provider.is_empty() { return None; }
+    let setting: Value = serde_json::from_str(raw).ok()?;
+    let needs_meminfo = setting.as_object()?.get(provider)?.as_str()?.trim() == "auto";
+    let meminfo = if needs_meminfo { read_linux_meminfo() } else { None };
+    resolve_provider_memory_limit_mb(&setting, provider, meminfo.as_deref())
+}
+
+/// Wrap a Linux command in a user cgroup v2 memory scope (`systemd-run --user --scope -p MemoryMax=...`)
+/// so RSS is bounded without setting `RLIMIT_AS` (which crashes V8/Node/Electron virtual-memory cages).
+pub fn systemd_memory_wrap(prog: &Path, args: &[String], limit_mb: u64) -> Option<(PathBuf, Vec<String>)> {
+    #[cfg(target_os = "linux")]
+    {
+        if limit_mb == 0 { return None; }
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+        if !Path::new(&runtime_dir).join("systemd").join("private").exists() { return None; }
+        let sd = program::find(std::ffi::OsStr::new("systemd-run")).ok()?;
+        let ok = Command::new(&sd)
+            .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok { return None; }
+        let prog_str = prog.to_str()?.to_owned();
+        let mut wrapped = vec![
+            "--user".into(), "--scope".into(), "--quiet".into(), "--collect".into(),
+            "-p".into(), format!("MemoryMax={limit_mb}M"),
+            "-p".into(), "OOMPolicy=continue".into(),
+            "--".into(), prog_str,
+        ];
+        wrapped.extend(args.iter().cloned());
+        Some((sd, wrapped))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (prog, args, limit_mb);
+        None
+    }
+}
+
 fn strip_ci<'a>(s: &'a str, pfx: &str) -> Option<&'a str> { s.get(..pfx.len()).filter(|h| h.eq_ignore_ascii_case(pfx)).map(|_| &s[pfx.len()..]) }
 fn parse_wsl_unc(path: &str) -> Option<(&str, &str)> {
-    let rest = strip_ci(path, r"\\?\UNC\").or_else(|| path.strip_prefix(r"\\"))?;
-    let after = strip_ci(rest, r"wsl.localhost\").or_else(|| strip_ci(rest, r"wsl$\"))?;
-    let (distro, tail) = after.find('\\').map_or((after, ""), |i| (&after[..i], &after[i..]));
+    let rest = strip_ci(path, r"\\?\UNC\")
+        .or_else(|| strip_ci(path, "//?/UNC/"))
+        .or_else(|| path.strip_prefix(r"\\"))
+        .or_else(|| path.strip_prefix("//"))?;
+    let after = strip_ci(rest, r"wsl.localhost\")
+        .or_else(|| strip_ci(rest, "wsl.localhost/"))
+        .or_else(|| strip_ci(rest, r"wsl$\"))
+        .or_else(|| strip_ci(rest, "wsl$/"))?;
+    let (distro, tail) = after.find(['\\', '/']).map_or((after, ""), |i| (&after[..i], &after[i..]));
     (!distro.is_empty()).then_some((distro, tail))
 }
 fn parse_windows_drive(path: &str) -> Option<(char, &str)> {
@@ -208,5 +284,18 @@ mod tests {
         assert_eq!(apply_memory_limit_mb_io(u64::MAX).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
         #[cfg(not(target_os = "linux"))]
         assert_eq!(apply_memory_limit_mb_io(512).unwrap(), MemoryLimitOutcome::UnsupportedPlatform);
+    }
+
+    #[test]
+    fn wsl_codex_command_unsets_valid_vars_and_to_wsl_rejects_forward_unc() {
+        let spec = wsl_codex_command_unsetting("Ubuntu", &[], None, None, &["OPENAI_API_KEY", "CODEX_API_KEY", "BAD;rm"]).unwrap();
+        let script = &spec.args[5];
+        assert!(script.starts_with("unset OPENAI_API_KEY CODEX_API_KEY; "), "{script}");
+        assert!(!script.contains("BAD;rm"), "{script}");
+        assert_eq!(to_wsl("//wsl.localhost/Ubuntu/home/dev/app", Some("Ubuntu")).unwrap(), "/home/dev/app");
+        assert!(to_wsl("//server/share/entomatica.exe", Some("Ubuntu")).is_err());
+        assert!(to_wsl("//?/C:/work", Some("Ubuntu")).is_err());
+        #[cfg(windows)]
+        assert!(check_wsl_resumable(Some("/home/dev/.codex/sessions/rollout.jsonl"), false).is_err());
     }
 }

@@ -22,6 +22,8 @@
     const tip = doc.createElement('div');
     tip.className = 'vs ea-tip'; tip.setAttribute('role', 'tooltip'); tip.hidden = true;
     let active = null, hovered = null, shown = false, timer = null, gone = null, scrollRaf = null, lastRawTarget = null, lastRawHadActive = false;
+    let lastX = -1, lastY = -1, lastHitAt = 0, lastHitX = -1, lastHitY = -1;
+    const DISABLED_HOSTS = '.acts, .acts-end, .row, .add, .cmp-tools, .d-head, .cb-compose-row, .ac-a, .nf-head-acts, .ea-bar, .type-keys, .cmp-opts';
 
     const retitled = typeof MutationObserver === 'function' ? new MutationObserver(() => stashTitle(hovered)) : null;
     function hover(node) {
@@ -71,7 +73,14 @@
         return;
       }
       hide(); active = node;
-      timer = setTimeout(() => { timer = null; if (active.isConnected) showNow(active); else lose(); }, delay);
+      timer = setTimeout(() => {
+        timer = null;
+        if (active?.isConnected) showNow(active);
+        else {
+          const hit = lastX >= 0 ? hitPoint(lastX, lastY) : null;
+          if (hit) { active = hit; hover(hit); showNow(hit); } else lose();
+        }
+      }, delay);
     }
     const hitPoint = (x, y) => {
       if (typeof doc.elementsFromPoint !== 'function') return null;
@@ -79,11 +88,20 @@
       return null;
     };
     const onPointerMove = (e) => {
+      lastX = e.clientX; lastY = e.clientY;
       if (e.buttons) { lastRawTarget = null; lastRawHadActive = false; if (shown || active) hide(); return; }
       if (e.target === lastRawTarget && (!lastRawHadActive || active?.isConnected) && (e.type !== 'pointermove' || lastRawHadActive || !hovered)) return;
       const direct = findTipTarget(e.target);
-      const hasDisabled = !direct && e.target?.nodeType === 1 && !!e.target.querySelector?.(':disabled');
-      const target = direct || (hasDisabled ? hitPoint(e.clientX, e.clientY) : null);
+      let hasDisabled = false, target = direct;
+      if (!direct && e.target?.nodeType === 1 && e.target.matches?.(DISABLED_HOSTS)) {
+        const now = Date.now();
+        if (e.type !== 'pointermove' || now - lastHitAt >= 48 || Math.hypot(e.clientX - lastHitX, e.clientY - lastHitY) >= 4) {
+          hasDisabled = !!e.target.querySelector?.(':disabled[title], :disabled[data-tip-saved]');
+          if (hasDisabled) { lastHitAt = now; lastHitX = e.clientX; lastHitY = e.clientY; target = hitPoint(e.clientX, e.clientY); }
+        } else {
+          return;
+        }
+      }
       hover(target);
       if (!target) {
         if (active) lose();

@@ -3719,10 +3719,8 @@ fn delegation() {
     run(lead, &["add", "--provider", "grok", "--place", "held", "--prompt", "Part E", "Child E"]);
     run(lead, &["start", "5"]);
     until("#5 to be ready", || bench.ok(&["screen", "5"]).contains("grok-ready"));
-    for from in [lead, below] {
-        let said = refused(from, &["start", "6"]);
-        assert!(said.contains("(running limit 1), and 1 does. Nothing was started"), "{from:?}: {said}");
-    }
+    assert!(refused(lead, &["start", "6"]).contains("(running limit 1), and 1 does. Nothing was started"), "{lead:?}");
+    assert!(refused(below, &["start", "6"]).contains("not below #3"), "{below:?}");
     assert_eq!(bench.task(6)["state"], "queued");
     run(lead, &["stop", "5"]);
     until("#5 to be in Review", || bench.task(5)["state"] == "review");

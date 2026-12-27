@@ -131,7 +131,7 @@
       if (top + popH > fh - 8) top = Math.max(8, Math.round((r.top - fr.top) / s) - popH - 4);
       nfPop.style.top = `${Math.max(8, top)}px`; nfPop.style.left = `${Math.max(8, Math.min(Math.round((r.right - fr.left) / s) - maxW, fw - maxW - 8))}px`; nfPop.style.bottom = nfPop.style.right = '';
     }
-    const openPopover = () => { setUi({ notifOpen: true, accounts: false, filtersOpen: false }); send('markNotificationsRead'); raf(() => { placePopover(); if (!nfPop.hidden) nfCloseBtn.focus?.(); }); };
+    const openPopover = () => { setUi({ ...(typeof overlayResetPatch === 'function' ? overlayResetPatch('notif') : { accounts: false, filtersOpen: false }), notifOpen: true }); send('markNotificationsRead'); raf(() => { placePopover(); if (!nfPop.hidden) nfCloseBtn.focus?.(); }); };
     const closePopover = () => { if (!getUi().notifOpen) return; setUi({ notifOpen: false }); if (isShown(nfTopBtn)) nfTopBtn.focus?.(); };
     const togglePopover = () => (getUi().notifOpen ? closePopover() : openPopover());
     const mountOverlays = (c) => { if (c && nfPop.parentNode !== c) c.append(nfPop); };

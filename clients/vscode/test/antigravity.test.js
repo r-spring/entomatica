@@ -290,10 +290,10 @@ test("the task's tab: its address, policy, sandbox and state, the links the brid
   const panel = agy.create(f.host);
   const shown = await panel.tab('conv/1', { folder: 'c:\\</script>' });
   assert.deepEqual([shown.viewType, shown.title, shown.options, shown.origin, shown.state],
-    ['entomatica.antigravityTab', 'Antigravity', { enableScripts: true, retainContextWhenHidden: true }, 'http://127.0.0.1:4100', { conversation: 'conv/1', folder: 'c:\\</script>' }]);
+    ['entomatica.antigravityTab', 'Antigravity', { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] }, 'http://127.0.0.1:4100', { conversation: 'conv/1', folder: 'c:\\</script>' }]);
   assert.equal(shown.url, 'http://127.0.0.1:4100/c/conv%2F1?extensionView=true&extensionVariant=vs-code&useWebSocket=true&hostTheme=dark&enableMicrophone=false&platform=electron&workspaceUri=file%3A%2F%2F%2Fc%253A%2F%3C%2Fscript%3E#t=bt-1');
   assert.deepEqual([f.posts[0].url, f.posts[0].headers, mints[0]], ['http://127.0.0.1:4100/auth/mint', { 'Content-Type': 'application/json', 'x-codeium-csrf-token': 'tok' }, { allowedOrigin: 'http://127.0.0.1:4100' }]);
-  assert.match(shown.html, /content="default-src 'none'; frame-src http:\/\/127\.0\.0\.1:4100 http:\/\/127\.0\.0\.1:4100\/; style-src 'unsafe-inline'; script-src 'unsafe-inline';"/);
+  assert.match(shown.html, /content="default-src 'none'; frame-src http:\/\/127\.0\.0\.1:4100 http:\/\/127\.0\.0\.1:4100\/; style-src 'nonce-[^']+'; script-src 'nonce-[^']+';"/);
   assert.match(shown.html, /sandbox="allow-scripts allow-same-origin allow-popups allow-forms allow-popups-to-escape-sandbox allow-downloads"/);
   assert.match(shown.html, /src="http:\/\/127\.0\.0\.1:4100\/c\/conv%2F1\?extensionView=true&amp;extensionVariant=vs-code&amp;useWebSocket=true&amp;hostTheme=dark/);
   assert.equal((shown.html.match(/<iframe /g) || []).length, 1);
@@ -332,7 +332,7 @@ test("the task's tab: its address, policy, sandbox and state, the links the brid
   ], [
     { open: 'external', url: 'https://example.com/a' },
     { open: 'external', url: 'mailto:someone@example.com' },
-    { open: 'external', url: 'vscode://file/C:/repo/a.ts:12' },
+    undefined,
     { open: 'file', file: 'file:///C:/repo/a.ts', line: 42 },
     undefined, undefined,
     { open: 'file', file: 'file:///C:/repo/b.ts', line: 7 },
@@ -346,7 +346,7 @@ test("the task's tab: its address, policy, sandbox and state, the links the brid
 
 test('asked for the keyboard, the tab passes it on to Antigravity\u2019s message box, in a new tab once that is there and the person still is', () => {
   const origin = 'http://127.0.0.1:4100', page = 'vscode-webview://tab';
-  const script = agy.tabHtml(`${origin}/c/conv1`, origin, { conversation: 'conv1' }).match(/<script>([\s\S]*)<\/script>/)[1];
+  const script = agy.tabHtml(`${origin}/c/conv1`, origin, { conversation: 'conv1' }).match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)[1];
   const box = { type: 'postmessage-rpc', channel: 'agy-ext-antigravity-api', source: 'antigravity-extension', requestId: 'focus', rpcPath: '/gemini_coder.agent_ui_toolkit.iframe.AntigravityApi/SendCommand', payload: { commandId: 'focusInput' } };
   const open = (hasFocus = true) => {
     const did = [];

@@ -137,7 +137,10 @@
         for (const [r, c] of Object.entries(need)) used[r] = (used[r] || 0) + c;
         free--; wave.push(idx);
       }
-      if (!wave.length) break;
+      if (!wave.length) {
+        const stuck = orderIdx.filter((idx) => !finished[idx]).map((idx) => ids[idx]);
+        return { ok: false, cycle: [], cycleSet: [], order: orderIdx.map((i) => ids[i]), waves, levels, error: `Resource demand exceeds capacity for step${stuck.length === 1 ? '' : 's'}: ${stuck.join(', ')}.` };
+      }
       for (const idx of wave) finished[idx] = true;
       left -= wave.length;
       waves.push(wave.map((i) => ids[i]));
@@ -260,7 +263,7 @@
       }
     }
     const analysis = detectCyclesAndOrder(orderedSteps(plan, draft), deps, plan.resources, plan.max_running);
-    if (!analysis.ok) errors.push(`Steps wait for each other in a circle: ${analysis.cycle.join(' -> ')}.`);
+    if (!analysis.ok) errors.push(analysis.error || `Steps wait for each other in a circle: ${analysis.cycle.join(' -> ')}.`);
     return {
       ok: !errors.length, errors,
       noAgent: steps.filter((s) => isObj(s) && !settle(plan, draft, s).provider).map((s) => s.id),
@@ -376,7 +379,7 @@
 
     const element = h('section', { cls: 'plan-setup', hidden: true, tabIndex: -1, attr: { 'aria-label': 'Run a plan setup' } });
     let currentPlan = null, draft = null, originalDraft = null, source = { file: '', hash: '' }, hostState = {};
-    let previewData = null, previewError = '', previewing = '', running = false;
+    let previewData = null, previewError = '', runError = '', previewing = '', running = false;
     let presetList = [], history = [], activeTab = 'variables', presetNotice = '', presetNameDraft = '';
     let tabBtns = {}, panels = {}, previewBox = null, summaryBox = null, says = {}, dagSlot = null;
     let defaultRow = null, stepRows = [], offered = new Map(), rendered = {}, dagRendered = false;
@@ -441,8 +444,8 @@
       defaultRow?.sync();
       for (const r of stepRows) r.sync();
     }
-    const forgetPreview = () => { if (previewing) previewing = 'stale'; previewError = ''; previewData = null; };
-    const updateField = (fn) => { fn(); forgetPreview(); syncSettings(); renderPreview(); renderSummary(); };
+    const forgetPreview = () => { if (previewing) previewing = 'stale'; previewError = ''; runError = ''; previewData = null; };
+    const updateField = (fn, syncRuntime = true) => { fn(); forgetPreview(); if (syncRuntime) syncSettings(); renderPreview(); renderSummary(); };
 
     function fillVariablesTab() {
       offered = new Map();
@@ -457,7 +460,7 @@
             ...(list ? { placeholder: 'One item per line' } : { type: 'text' }),
             value: list ? (Array.isArray(kept[k]) ? kept[k].join('\n') : '') : str(kept[k]),
             attr: { 'aria-label': k, 'data-value': k },
-            on: { input: () => updateField(() => { kept[k] = list ? box.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : box.value; }) },
+            on: { input: () => updateField(() => { kept[k] = list ? box.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : box.value; }, false) },
           });
           return fld(k + (v2 && def?.required ? ' (needed)' : ''), box);
         })));
@@ -534,10 +537,10 @@
     function rebuildAfterDraft(dirtyTabs) {
       for (const t of dirtyTabs) rendered[t] = false;
       dagRendered = false;
-      if (!rendered.variables) fillVariablesTab();
-      if (!rendered.steps) fillStepsTab();
-      if (!rendered.dependencies) fillDependenciesTab(activeTab === 'dependencies');
-      if (activeTab === 'presets' && !rendered.presets) fillPresetsTab();
+      if (activeTab === 'variables' && !rendered.variables) fillVariablesTab();
+      else if (activeTab === 'steps' && !rendered.steps) fillStepsTab();
+      else if (activeTab === 'dependencies' && !rendered.dependencies) fillDependenciesTab(true);
+      else if (activeTab === 'presets' && !rendered.presets) fillPresetsTab();
       renderPreview(); renderSummary();
     }
     function mutateDraft(fn, recordHistory, dirtyTabs = ['steps', 'dependencies', 'presets']) {
@@ -598,7 +601,7 @@
       const runBtn = btn('Run plan', () => {
         const b = buildPlanMessage('planRun', currentPlan, draft, { hash: source.hash, digest: previewData?.digest });
         if (!b.ok || running) return;
-        running = true; sendMsg(b.message); renderSummary();
+        running = true; runError = ''; sendMsg(b.message); renderSummary();
       }, { cls: 'primary', title: 'Add its tasks to Queued, after you confirm. Nothing is started.' });
       const cancelBtn = btn('Cancel', () => { close(); onCancel(); });
       says = { previewBtn, runBtn, status: h('p', { attr: { role: 'status' } }), wrong: h('div') };
@@ -608,10 +611,11 @@
       if (!summaryBox || !currentPlan || !draft) return;
       const check = validateDraft(currentPlan, draft), unread = (previewData?.inputs || []).some((f) => f.problem), ready = check.ok && !check.noAgent.length;
       const { status, wrong, previewBtn, runBtn } = says;
-      status.className = `plan-setup-status ${check.ok ? (ready ? 'is-ready' : '') : 'is-error'}`;
-      status.textContent = running ? 'Adding its tasks…' : !check.ok ? `${plural(check.errors.length, 'thing')} to put right first` : !ready ? noAgentText(currentPlan, check.noAgent) : 'Ready. Its tasks go to Queued. Nothing is started.';
+      status.className = `plan-setup-status ${check.ok && !runError ? (ready ? 'is-ready' : '') : 'is-error'}`;
+      status.textContent = running ? 'Adding its tasks…' : !check.ok ? `${plural(check.errors.length, 'thing')} to put right first` : runError ? 'Could not run plan.' : !ready ? noAgentText(currentPlan, check.noAgent) : 'Ready. Its tasks go to Queued. Nothing is started.';
       wrong.replaceChildren(
         ...(check.ok ? [] : [h('ul', { cls: 'plan-setup-error-list', attr: { role: 'alert' } }, check.errors.map((m) => h('li', { text: m })))]),
+        ...(runError ? [h('p', { cls: 'plan-setup-error', attr: { role: 'alert' }, text: runError })] : []),
         ...(previewError ? [h('p', { cls: 'plan-setup-error', attr: { role: 'alert' }, text: previewError })] : []),
       );
       previewBtn.textContent = previewing ? 'Reading…' : 'Preview plan';
@@ -621,7 +625,7 @@
     function open(plan, state, from) {
       currentPlan = clone(plan); draft = createDraft(currentPlan); originalDraft = clone(draft);
       source = { file: from?.file || draft.rel, hash: from?.hash || '' };
-      hostState = isObj(state) ? state : {}; previewData = null; previewError = ''; previewing = ''; running = false;
+      hostState = isObj(state) ? state : {}; previewData = null; previewError = ''; runError = ''; previewing = ''; running = false;
       history = []; openSteps.clear(); presetNotice = ''; presetNameDraft = ''; activeTab = 'variables';
       element.hidden = false; tabBtns = {}; panels = {}; defaultRow = null; stepRows = []; rendered = {}; dagRendered = false; dagSlot = null;
       const header = h('header', { cls: 'plan-setup-header' },
@@ -641,7 +645,7 @@
       previewBox = h('section', { cls: 'plan-setup-section plan-setup-preview', hidden: true });
       summaryBox = makeSummary();
       element.replaceChildren(header, tabsEl, ...TABS.map(([id]) => panels[id]), previewBox, summaryBox);
-      fillVariablesTab(); fillStepsTab(); fillDependenciesTab(false);
+      fillVariablesTab();
       renderPreview(); renderSummary();
     }
     function setPreview(preview, error) {
@@ -654,7 +658,9 @@
     function setResult(result) {
       if (!currentPlan) return false;
       if (result?.ok) { if (result.file && result.file !== source.file) return false; close(); return true; }
-      running = false; renderSummary(); return false;
+      running = false;
+      runError = typeof result?.error === 'string' && result.error.trim() ? result.error.trim() : 'Could not run plan.';
+      renderSummary(); return false;
     }
     function setPresets(presets) {
       presetList = Array.isArray(presets) ? clone(presets.filter((p) => isObj(p) && p.id && p.name)) : [];
@@ -662,7 +668,7 @@
     }
     function close() {
       currentPlan = draft = originalDraft = previewData = previewBox = summaryBox = dagSlot = defaultRow = null;
-      previewError = previewing = presetNameDraft = ''; running = false; history = []; stepRows = []; rendered = {}; dagRendered = false;
+      previewError = runError = previewing = presetNameDraft = ''; running = false; history = []; stepRows = []; rendered = {}; dagRendered = false;
       element.hidden = true; element.replaceChildren();
     }
     return { element, open, setPreview, setResult, setPresets, selectTab, sync: syncSettings, getDraft: () => (draft ? clone(draft) : null), close };

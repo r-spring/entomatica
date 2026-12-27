@@ -3,10 +3,12 @@
 //! `src/orchestrator.ts` (r-spring/entomatical `development/entomatica` @ `1a7e7f0ddf4123ba2666c5cd457722b2ecf9cbee`,
 //! GNU GPL version 3). Rewritten in Rust over SQLite with `UserWord` enforcement.
 
-use crate::util::{cli::CliArgs, sql::open_wal_db, time::now_i64};
+use crate::util::{cli::CliArgs, fsx::read_capped, path::is_symlink_or_reparse, sql::open_wal_db, time::now_i64};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, io::Read, path::Path};
+
+const MAX_TOKEN_BYTES: usize = 4096;
 
 pub const CLAIM_FILE: &str = "claims.sqlite3";
 const SCHEMA: &str = "
@@ -211,8 +213,8 @@ pub fn waiting(conn: &Connection, card: u32) -> Result<Option<(String, Option<u3
 pub fn check_word(op: &str, caller: Option<u32>, word: Option<&UserWord>, expected: Option<&str>) -> Result<&'static str> {
     let eq = |a: &str, b: &str| a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0;
     match word {
-        None => bail!("{op}: needs the user's explicit word. Pass --user only when they told you to answer, or --token with their token; it is never assumed"),
-        Some(UserWord::Flag) if caller.is_some() => bail!("{op}: a card session cannot use --user; pass --token with the user's token"),
+        None => bail!("{op}: needs the user's explicit word. Pass --user only when they told you to answer, or pass the user's token via --token-stdin, --token-file, ENTOMATICA_OPERATOR_TOKEN (or deprecated --token); it is never assumed"),
+        Some(UserWord::Flag) if caller.is_some() => bail!("{op}: a card session cannot use --user; pass the user's token via --token-stdin, --token-file, or --token"),
         Some(UserWord::Flag) => Ok("user-flag"),
         Some(UserWord::Token(t)) if expected.is_some_and(|w| !w.is_empty() && !t.is_empty() && eq(t, w)) => Ok("user-token"),
         Some(UserWord::Token(_)) => bail!("{op}: that token is not the user's"),
@@ -222,7 +224,7 @@ pub fn check_word(op: &str, caller: Option<u32>, word: Option<&UserWord>, expect
 fn answer(conn: &Connection, cards: &[Card], caller: Option<u32>, target: u32, ok: bool, word: Option<&UserWord>, expected: Option<&str>) -> Result<Outcome> {
     let op = if ok { "approve" } else { "deny" };
     let via = check_word(op, caller, word, expected)?;
-    find(cards, target)?;
+    let target_card = find(cards, target)?;
     if let Some(c) = caller { find(cards, c)?; }
     let tx = Tx::begin(conn)?;
     let Some((kind, asker, _)) = waiting(tx.conn, target)? else { bail!("{op}: nothing waits for an answer on card {target}"); };
@@ -231,6 +233,14 @@ fn answer(conn: &Connection, cards: &[Card], caller: Option<u32>, target: u32, o
     if let Some(c) = caller {
         let own = if kind == "plan" { g.root(c) == g.root(target) } else { asker.is_some_and(|a| a == c || g.root(c) == g.root(a)) };
         ensure!(!own, "{op}: that is your own run's request; the user or a card outside the run answers it");
+    }
+    if kind == "takeover" && ok {
+        let Some(a) = asker else { bail!("approve: takeover request on card {target} has no requesting card"); };
+        let asker_card = find(cards, a)?;
+        ensure!(!target_card.done, "approve: card {target} is Done; cannot grant stale takeover");
+        ensure!(!asker_card.done, "approve: requesting card {a} is Done; cannot grant stale takeover");
+        ensure!(a != target, "approve: card {target} cannot take over itself");
+        ensure!(!g.holders(a).contains(&target), "approve: card {target} holds requesting card {a}; granting takeover would create a cycle");
     }
     let who = label(cards, caller);
     ensure!(tx.conn.execute("DELETE FROM claim_ask WHERE card = ?1 AND kind = ?2", params![target, kind])? == 1, "{op}: nothing waits for an answer on card {target}");
@@ -258,15 +268,47 @@ pub fn deny(conn: &Connection, cards: &[Card], caller: Option<u32>, target: u32,
     answer(conn, cards, caller, target, false, word, expected_token)
 }
 
+fn read_token_file(path: &str) -> Result<String> {
+    let p = Path::new(path);
+    let meta = std::fs::symlink_metadata(p).with_context(|| format!("reading --token-file {path}"))?;
+    ensure!(!is_symlink_or_reparse(p) && meta.is_file(), "--token-file {path} must be a regular file (not a symlink)");
+    ensure!(meta.len() <= MAX_TOKEN_BYTES as u64, "--token-file {path} exceeds {MAX_TOKEN_BYTES} bytes");
+    let buf = read_capped(p, MAX_TOKEN_BYTES + 1).with_context(|| format!("reading --token-file {path}"))?;
+    ensure!(buf.len() <= MAX_TOKEN_BYTES, "--token-file {path} exceeds {MAX_TOKEN_BYTES} bytes");
+    Ok(String::from_utf8(buf).context("--token-file is not valid UTF-8")?.trim().to_owned())
+}
+
+fn read_token_stdin() -> Result<String> {
+    let mut buf = Vec::new();
+    std::io::stdin().take((MAX_TOKEN_BYTES + 1) as u64).read_to_end(&mut buf).context("reading operator token from stdin")?;
+    ensure!(buf.len() <= MAX_TOKEN_BYTES, "operator token from stdin exceeds {MAX_TOKEN_BYTES} bytes");
+    Ok(String::from_utf8(buf).context("operator token from stdin is not valid UTF-8")?.trim().to_owned())
+}
+
 pub fn cli(conn: &Connection, cards: &[Card], caller: Option<u32>, expected_token: Option<&str>, args: &[String]) -> Result<Outcome> {
     let Some((verb, rest)) = args.split_first() else { bail!("usage: claim|claim-tree|transfer|request-takeover|approve|deny <id> ...") };
-    let p = CliArgs::parse(rest, &["--reason", "--to", "--token"])?;
-    p.reject_unknown(&["--reason", "--to", "--user", "--token"])?;
-    ensure!(!(p.has("--user") && p.has("--token")), "{verb}: pass either --user or --token, not both");
+    let p = CliArgs::parse(rest, &["--reason", "--to", "--token", "--token-file"])?;
+    p.reject_unknown(&["--reason", "--to", "--user", "--token", "--token-stdin", "--token-file"])?;
+    let token_opts = usize::from(p.has("--token")) + usize::from(p.has("--token-stdin")) + usize::from(p.has("--token-file"));
+    ensure!(token_opts <= 1, "{verb}: pass at most one of --token-stdin, --token-file, or --token");
+    ensure!(!(p.has("--user") && token_opts > 0), "{verb}: pass either --user or a token option, not both");
     if let Some(extra) = p.positional.get(1) { bail!("{verb}: unexpected {extra}"); }
     let raw = p.positional.first().with_context(|| format!("{verb}: name a card"))?;
     let id: u32 = raw.parse().with_context(|| format!("not a card id: {raw}"))?;
-    let (reason, word) = (p.opt("--reason").unwrap_or(""), if p.has("--user") { Some(UserWord::Flag) } else { p.opt("--token").map(|v| UserWord::Token(v.to_owned())) });
+    let reason = p.opt("--reason").unwrap_or("");
+    let word = if p.has("--user") {
+        Some(UserWord::Flag)
+    } else if p.has("--token-stdin") {
+        Some(UserWord::Token(read_token_stdin()?))
+    } else if let Some(path) = p.opt("--token-file") {
+        Some(UserWord::Token(read_token_file(path)?))
+    } else if let Some(tok) = p.opt("--token") {
+        Some(UserWord::Token(tok.to_owned()))
+    } else if matches!(verb.as_str(), "approve" | "deny") {
+        std::env::var("ENTOMATICA_OPERATOR_TOKEN").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).map(UserWord::Token)
+    } else {
+        None
+    };
     let me = || caller.with_context(|| format!("{verb}: run this from a card's session"));
     match verb.as_str() {
         "claim" => claim(conn, cards, me()?, id, reason),

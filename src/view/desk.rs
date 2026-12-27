@@ -1,13 +1,16 @@
 //! Interactive view of the same snapshot used by list and the editor feed.
 use super::{clean, flag, label, numbered, scheduled};
 use crate::board::{Board, Snapshot, Task};
+use crate::util::{fsx, hash};
 use anyhow::Result;
 use ratatui::{
     crossterm::event::{self, Event, KeyCode as Key, KeyEventKind, KeyModifiers},
-    layout::{Constraint::*, Layout}, style::{Color, Style, Stylize}, text::{Line, Span},
+    layout::{Constraint::*, Layout, Rect}, style::{Color, Style, Stylize}, text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Padding, Paragraph, Wrap}, Frame,
 };
-use std::{env, process::Command, time::{Duration, Instant}};
+use std::{env, fs, path::PathBuf, process::Command, time::{Duration, Instant}};
+
+const AGE_TICK: Duration = Duration::from_secs(30);
 
 const LANES: [(&str, &str, Color); 6] = [
     ("", "All", Color::White), ("needs-input", "Needs you", Color::LightYellow),
@@ -152,7 +155,7 @@ fn inspector(db: &Board, t: &Task, desk: &Desk) -> Result<Vec<Line<'static>>> {
 
 enum Action { Quit, New, Command(&'static str, u32) }
 
-fn needs_live_poll(board: &Snapshot) -> bool {
+pub(super) fn needs_live_poll(board: &Snapshot) -> bool {
     board.tasks.iter().any(|t| {
         matches!(t.state.as_str(), "starting" | "running" | "interrupted")
             || t.held
@@ -162,26 +165,37 @@ fn needs_live_poll(board: &Snapshot) -> bool {
     })
 }
 
+struct TempPromptFile(PathBuf);
+impl Drop for TempPromptFile {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+}
+
 fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) -> Result<Action> {
     let project = clean(&db.project.file_name().unwrap_or_default().to_string_lossy());
     let (mut board, mut data_ver, mut board_rev) = (db.snapshot()?, db.data_version().unwrap_or(0), 0u64);
     let mut cache: Option<((u32, i64, i64, u64), Vec<Line<'static>>)> = None;
     desk.lh_badge = crate::horizon::badge_text(db);
-    let mut refreshed = Instant::now();
+    let (mut refreshed, mut last_draw, mut dirty, mut size) = (Instant::now(), Instant::now(), true, Rect::default());
     loop {
-        let rows = desk.rows(&board);
-        desk.select(&rows, 0);
         if desk.composing {
-            term.draw(|f| desk.draw_compose(f))?;
+            if dirty {
+                term.draw(|f| desk.draw_compose(f))?;
+                dirty = false;
+                last_draw = Instant::now();
+            }
             match event::read()? {
-                Event::Paste(txt) => desk.draft.push_str(&txt.lines().map(clean).collect::<Vec<_>>().join("\n")),
+                Event::Resize(_, _) => { dirty = true; }
+                Event::Paste(txt) => {
+                    desk.draft.push_str(&txt.lines().map(clean).collect::<Vec<_>>().join("\n"));
+                    dirty = true;
+                }
                 Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
                     Key::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(Action::Quit),
-                    Key::Esc => desk.composing = false,
-                    Key::Tab => desk.provider = (desk.provider + 1) % AGENTS.len(),
-                    Key::F(2) => desk.isolated = !desk.isolated,
-                    Key::Backspace => { desk.draft.pop(); }
-                    Key::Char(c) if !c.is_control() => desk.draft.push(c),
+                    Key::Esc => { desk.composing = false; dirty = true; }
+                    Key::Tab => { desk.provider = (desk.provider + 1) % AGENTS.len(); dirty = true; }
+                    Key::F(2) => { desk.isolated = !desk.isolated; dirty = true; }
+                    Key::Backspace => { if desk.draft.pop().is_some() { dirty = true; } }
+                    Key::Char(c) if !c.is_control() => { desk.draft.push(c); dirty = true; }
                     Key::Enter if !desk.draft.trim().is_empty() => return Ok(Action::New),
                     _ => {}
                 },
@@ -189,53 +203,61 @@ fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) 
             }
             continue;
         }
-        let detail: &[Line<'static>] = match desk.list.selected() {
-            Some(i) => {
-                let key = (rows[i].id, rows[i].updated, data_ver, board_rev);
-                if cache.as_ref().is_none_or(|(k, _)| *k != key) {
-                    cache = Some((key, inspector(db, rows[i], desk).unwrap_or_else(|e| vec![clean(&e.to_string()).into()])));
+        if dirty || last_draw.elapsed() >= AGE_TICK {
+            let rows = desk.rows(&board);
+            desk.select(&rows, 0);
+            let detail: &[Line<'static>] = match desk.list.selected() {
+                Some(i) => {
+                    let key = (rows[i].id, rows[i].updated, data_ver, board_rev);
+                    if cache.as_ref().is_none_or(|(k, _)| *k != key) {
+                        cache = Some((key, inspector(db, rows[i], desk).unwrap_or_else(|e| vec![clean(&e.to_string()).into()])));
+                    }
+                    &cache.as_ref().unwrap().1
                 }
-                &cache.as_ref().unwrap().1
-            }
-            None => &[],
-        };
-        let size = term.draw(|f| desk.draw(f, &board, &project, &rows, detail))?.area;
+                None => &[],
+            };
+            size = term.draw(|f| desk.draw(f, &board, &project, &rows, detail))?.area;
+            dirty = false;
+            last_draw = Instant::now();
+        }
         if event::poll(Duration::from_millis(750))? {
             match event::read()? {
-                Event::Paste(txt) if desk.typing => desk.query.push_str(&clean(&txt)),
+                Event::Resize(_, _) => { dirty = true; }
+                Event::Paste(txt) if desk.typing => { desk.query.push_str(&clean(&txt)); dirty = true; }
                 Event::Key(k) if k.kind != KeyEventKind::Release => {
                     if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == Key::Char('c') { return Ok(Action::Quit); }
                     if desk.typing {
                         match k.code {
-                            Key::Esc => { desk.query.clear(); desk.typing = false; }
-                            Key::Enter => desk.typing = false,
-                            Key::Backspace => { desk.query.pop(); }
-                            Key::Char(c) if !c.is_control() => desk.query.push(c),
+                            Key::Esc => { desk.query.clear(); desk.typing = false; dirty = true; }
+                            Key::Enter => { desk.typing = false; dirty = true; }
+                            Key::Backspace => { if desk.query.pop().is_some() { dirty = true; } }
+                            Key::Char(c) if !c.is_control() => { desk.query.push(c); dirty = true; }
                             _ => {}
                         }
                     } else {
                         let page = size.height.saturating_sub(7).max(1);
                         match k.code {
                             Key::Char('q') => return Ok(Action::Quit),
-                            Key::Esc if desk.expanded => desk.expanded = false,
-                            Key::Esc => { desk.query.clear(); desk.lane = 0; }
-                            Key::Char('/') => { desk.typing = true; desk.expanded = false; }
-                            Key::Char('n') => desk.composing = true,
+                            Key::Esc if desk.expanded => { desk.expanded = false; dirty = true; }
+                            Key::Esc => { desk.query.clear(); desk.lane = 0; dirty = true; }
+                            Key::Char('/') => { desk.typing = true; desk.expanded = false; dirty = true; }
+                            Key::Char('n') => { desk.composing = true; dirty = true; }
                             Key::Char(c @ ('v' | 'd' | 'a' | 's')) if desk.id.is_some() => {
                                 let cmd = match c { 'v' => "show", 'd' => "changes", 'a' => "attach", _ => "start" };
                                 return Ok(Action::Command(cmd, desk.id.unwrap()));
                             }
-                            Key::Enter if desk.id.is_some() => desk.expanded = !desk.expanded,
+                            Key::Enter if desk.id.is_some() => { desk.expanded = !desk.expanded; dirty = true; }
                             Key::Left | Key::Right | Key::Tab | Key::BackTab => {
                                 desk.lane = (desk.lane + if matches!(k.code, Key::Left | Key::BackTab) { LANES.len() - 1 } else { 1 }) % LANES.len();
                                 desk.expanded = false;
+                                dirty = true;
                             }
-                            Key::Up | Key::Char('k') if desk.expanded => desk.scroll = desk.scroll.saturating_sub(1),
-                            Key::Down | Key::Char('j') if desk.expanded => desk.scroll = desk.scroll.saturating_add(1),
-                            Key::Up | Key::Char('k') => desk.select(&rows, -1),
-                            Key::Down | Key::Char('j') => desk.select(&rows, 1),
-                            Key::PageUp => desk.scroll = desk.scroll.saturating_sub(page),
-                            Key::PageDown => desk.scroll = desk.scroll.saturating_add(page),
+                            Key::Up | Key::Char('k') if desk.expanded => { desk.scroll = desk.scroll.saturating_sub(1); dirty = true; }
+                            Key::Down | Key::Char('j') if desk.expanded => { desk.scroll = desk.scroll.saturating_add(1); dirty = true; }
+                            Key::Up | Key::Char('k') => { let rows = desk.rows(&board); desk.select(&rows, -1); dirty = true; }
+                            Key::Down | Key::Char('j') => { let rows = desk.rows(&board); desk.select(&rows, 1); dirty = true; }
+                            Key::PageUp => { desk.scroll = desk.scroll.saturating_sub(page); dirty = true; }
+                            Key::PageDown => { desk.scroll = desk.scroll.saturating_add(page); dirty = true; }
                             _ => {}
                         }
                     }
@@ -247,8 +269,15 @@ fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) 
             let ver = db.data_version().unwrap_or(0);
             if ver != data_ver || needs_live_poll(&board) {
                 let next = db.snapshot()?;
-                if ver != data_ver || next != board { (data_ver, board, board_rev) = (ver, next, board_rev + 1); }
-                desk.lh_badge = crate::horizon::badge_text(db);
+                if ver != data_ver || next != board {
+                    (data_ver, board, board_rev) = (ver, next, board_rev + 1);
+                    dirty = true;
+                }
+                let next_badge = crate::horizon::badge_text(db);
+                if next_badge != desk.lh_badge {
+                    desk.lh_badge = next_badge;
+                    dirty = true;
+                }
             }
             refreshed = Instant::now();
         }
@@ -269,10 +298,14 @@ pub(super) fn open(db: &mut Board) -> Result<()> {
         let mut cmd = Command::new(env::current_exe()?);
         cmd.arg("--project").arg(&db.project);
         let mut input = String::new();
+        let mut prompt_guard: Option<TempPromptFile> = None;
         match action? {
             Action::Quit => return Ok(()),
             Action::New => {
-                cmd.args(["add", "--prompt", desk.draft.trim()]);
+                let prompt_file = db.state_dir().join("tmp").join(format!(".desk-prompt-{}-{}.txt", std::process::id(), hash::random_hex(8)?));
+                fsx::atomic_write_private(&prompt_file, desk.draft.trim().as_bytes())?;
+                cmd.arg("add").arg("--prompt-file").arg(&prompt_file);
+                prompt_guard = Some(TempPromptFile(prompt_file));
                 if desk.provider != 0 { cmd.args(["--provider", AGENTS[desk.provider]]); }
                 if desk.isolated { cmd.arg("--worktree"); }
                 (desk.query, desk.lane, desk.expanded) = (String::new(), 0, false);
@@ -287,7 +320,9 @@ pub(super) fn open(db: &mut Board) -> Result<()> {
                 cmd.arg(name).arg(id.to_string());
             }
         }
-        if cmd.status()?.success() && desk.composing { (desk.draft, desk.composing) = (String::new(), false); }
+        let status = cmd.status();
+        drop(prompt_guard);
+        if status?.success() && desk.composing { (desk.draft, desk.composing) = (String::new(), false); }
         print!("Enter to return to the board ");
         stdout().flush()?;
         input.clear();

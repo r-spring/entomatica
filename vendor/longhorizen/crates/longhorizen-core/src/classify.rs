@@ -42,10 +42,10 @@ const GENERAL_BOUNDARY: &str = "Consider missing inputs and a case where no chan
 
 const FAMILY_RULES: &[FamilyRule] = &[
     frule(Family::Texture, "Check imports, dimensions, seams and rounding on a fresh input.",
-     &["texture", "textures", "roughness", "albedo", "metallic", "pbr", "shader", "shaders", "dds", "bc7", "materialcraft", "texturecraft"],
+     &["texture", "textures", "roughness", "albedo", "metallic", "pbr", "shader", "shaders", "dds", "bc7", "material-editor", "texture-tool"],
      &["normal map", "normal maps", "uv map", "uv maps"], Some((MAT, TEX_CTX))),
     frule(Family::Mesh, "Check winding, open edges and valid shapes as well as rejected ones.",
-     &["mesh", "meshes", "vertices", "topology", "geometry", "godot", "3d", "solidcraft", "cadcraft", "gltf", "glb", "stl", "hull", "rigging"],
+     &["mesh", "meshes", "vertices", "topology", "geometry", "godot", "3d", "mesh-editor", "cad-tool", "gltf", "glb", "stl", "hull", "rigging"],
      &["character model", "flight controls"], None),
     frule(Family::Motion, "Check units, endpoint and wraparound against a reference.",
      &["animation", "motion", "clock", "movement", "timing", "physics", "storyboard", "storyboards", "screenplay", "video", "veo", "clip", "clips"],
@@ -57,9 +57,9 @@ const FAMILY_RULES: &[FamilyRule] = &[
      &["browser", "playwright", "webview", "website", "ui", "button", "layout", "double-click", "toolbar", "sidebar", "popover", "theme", "css", "html", "frontend"],
      &["landing page"], None),
     frule(Family::Import, "Compare before and after counts, duplicates, missing data and repeated input.",
-     &["import", "ingest", "migrate", "migration", "transfer", "dns", "hosting", "cloudflare", "cloudflair", "backfill", "sync"], &[], None),
+     &["import", "ingest", "migrate", "migration", "transfer", "dns", "hosting", "cloudflare", "backfill", "sync"], &[], None),
     frule(Family::Validation, "Distinguish a valid input from a boundary case, a missing field and an invalid input.",
-     &["validate", "validation", "parse", "parser", "schema", "verify", "verification", "audit", "lint", "ponytail"], &[], None),
+     &["validate", "validation", "parse", "parser", "schema", "verify", "verification", "audit", "lint", "style-preset"], &[], None),
     frule(Family::Research, "Map claims to sources and identify conflicting or missing evidence.",
      &["research", "investigate", "source", "sources", "citation", "citations", "compare", "pricing", "price", "quote", "quotes", "supplier", "suppliers", "email", "emails", "inbox", "briefing", "proposal"],
      &["action items"], Some((MAT, &["approach"]))),
@@ -72,7 +72,7 @@ const FAMILY_RULES: &[FamilyRule] = &[
 const OP_RULES: &[(Operation, &[&str], &[&str])] = &[
     (Operation::Diagnose, &["fix", "debug", "diagnose", "troubleshoot", "broken", "failing", "crash", "error", "bug"], &[]),
     (Operation::Transform, &["compact", "convert", "migrate", "transfer", "update", "edit", "refactor", "simplify", "overhaul", "harden", "hardening", "rebuild", "upgrade"], &[]),
-    (Operation::Critique, &["review", "critique", "ponytail"], &[]),
+    (Operation::Critique, &["review", "critique", "style-preset"], &[]),
     (Operation::Test, &["test", "tests"], &[]),
     (Operation::Validate, &["validate", "verify", "audit", "schema", "lint"], &[]),
     (Operation::Synthesize, &["compare", "research", "analyze", "analyse", "summarize", "summarise", "triage", "email", "emails", "inbox", "pricing", "price"], &["action items", "bring up"]),

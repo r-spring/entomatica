@@ -145,11 +145,17 @@ impl Dag {
 
     fn admit_indices(&self, finished: &[bool], busy: &[bool], used: &mut [u32], mut free: usize) -> (Vec<usize>, Vec<(usize, Wait<'_>)>) {
         let (mut launch, mut waiting) = (Vec::new(), Vec::new());
+        let mut reserved = vec![false; self.resources.len()];
         for &i in &self.order {
             if finished[i] || busy[i] || !self.after[i].iter().all(|&d| finished[d]) { continue; }
             let short = self.needs[i].iter().copied()
-                .find(|&(at, need)| used[at].checked_add(need).is_none_or(|sum| sum > self.capacity[at]));
+                .find(|&(at, need)| reserved[at] || used[at].checked_add(need).is_none_or(|sum| sum > self.capacity[at]));
             if let Some((at, _)) = short {
+                for &(r, need) in &self.needs[i] {
+                    if need > 1 && used[r].checked_add(need).is_none_or(|sum| sum > self.capacity[r]) {
+                        reserved[r] = true;
+                    }
+                }
                 waiting.push((i, Wait::Resource(self.resources[at].as_str())));
             } else if free == 0 {
                 waiting.push((i, Wait::Slots));

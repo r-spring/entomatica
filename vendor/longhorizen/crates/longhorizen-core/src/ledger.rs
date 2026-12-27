@@ -247,7 +247,10 @@ pub fn project_attempts(events: &[EventRecord]) -> Result<Vec<Attempt>, CoreErro
                     let &(idx, sh) = starts.get(&ev.task).ok_or_else(|| CoreError::InvalidState(format!("retry {} without prior start", ev.seq.get())))?;
                     Some((&attempts[idx], sh))
                 } else { None };
-                let is_call = d.opt_str("call").is_some_and(|s| !s.is_empty());
+                let is_call = d.opt_str("call").map_or_else(
+                    || base.is_some_and(|(b, _)| b.is_call),
+                    |s| !s.is_empty(),
+                );
                 let (mut att, split_holdout) = build_attempt(ev, d, if is_call { Cohort::Research } else { Cohort::Live }, base);
                 att.is_call = is_call;
                 if !(ev.kind == "start" && d.bool("separate_workers")) {

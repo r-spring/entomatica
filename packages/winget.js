@@ -10,10 +10,16 @@ const [version, sha, date, out] = process.argv.slice(2);
 if (!/^\d+\.\d+\.\d+$/.test(version || '') || !/^[0-9a-f]{64}$/i.test(sha || '') || !/^\d{4}-\d\d-\d\d$/.test(date || '') || !out) {
   throw new Error('Use: node packages/winget.js VERSION SHA256 YYYY-MM-DD OUT');
 }
+const [yr, mo, dy] = date.split('-').map((n) => Number.parseInt(n, 10));
+const parsedDate = new Date(Date.UTC(yr, mo - 1, dy));
+if (parsedDate.getUTCFullYear() !== yr || parsedDate.getUTCMonth() !== mo - 1 || parsedDate.getUTCDate() !== dy) {
+  throw new Error(`Invalid calendar date: ${date}`);
+}
+const outRoot = path.resolve(out);
 const id = 'r-spring.Entomatica';
 const schema = '1.28.0';
 const repo = 'https://github.com/r-spring/entomatica';
-const folder = path.join(out, 'manifests', 'r', ...id.split('.'), version);
+const folder = path.join(outRoot, 'manifests', 'r', ...id.split('.'), version);
 fs.mkdirSync(folder, { recursive: true });
 const write = (name, type, lines) =>
   fs.writeFileSync(

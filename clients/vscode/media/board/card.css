@@ -17,7 +17,7 @@
       :is(input:not([type="checkbox"]), select, textarea) { font-size: 13px; }
       :is(input:not([type="checkbox"]), select) { height: 24px; min-height: 24px; padding: 0 6px; }
       select { flex: 0 1 auto; padding: 0 4px; } textarea { display: block; padding: 6px 8px; line-height: 18px; }
-      button:not(.b, .tt, .grp-btn, .link, .lnk, .card-terminal *) { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: var(--btn-h, 24px); max-width: 100%;
+      button:not(.b, .tt, .grp-btn, .link, .lnk, .ag-fold, .ag-open, .card-terminal *) { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: var(--btn-h, 24px); max-width: 100%;
         box-sizing: border-box; padding: var(--btn-pad, 2px 6px); border: 1px solid var(--sec-b); border-radius: 4px; background: var(--sec); color: var(--strong); font: inherit; font-size: 13px; font-weight: 500; line-height: 18px;
         &:enabled:hover { background: color-mix(in srgb, var(--fg) 8%, var(--sec)); } }
       button.primary:not(.b, .card-terminal *) { border-color: transparent; background: var(--btn); color: var(--btn-fg); &:enabled:hover { background: var(--btn-hover); } }
@@ -53,5 +53,5 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
   .sel-action { border-color: var(--vscode-contrastActiveBorder); }
   .chip:is(.asks, .repeating, .quiet.late) { color: var(--fg); border-color: var(--vscode-contrastActiveBorder, currentColor); }
   .vs { .quote { border: 1px solid var(--hair); } .card { background: transparent; border-color: var(--vscode-contrastBorder); &::before { display: none; }
-    .d-body button:not(.b, .tt, .grp-btn, .link, .lnk, .card-terminal *) { border-color: var(--vscode-contrastBorder); } } }
+    .d-body button:not(.b, .tt, .grp-btn, .link, .lnk, .ag-fold, .ag-open, .card-terminal *) { border-color: var(--vscode-contrastBorder); } } }
 }

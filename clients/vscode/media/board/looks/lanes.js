@@ -42,6 +42,7 @@ function heldLane(key, sec, group) {
 
 function syncLanesContent(container, afterNode, model, group) {
   let noneEl = null;
+  container.classList.toggle("has-tiles", group.cards.length > 0);
   if (!group.cards.length) { noneEl = container._none || (container._none = el("p", { cls: "none", text: "No cards here." })); if (noneEl.parentNode !== container) container.append(noneEl); }
   else if (container._none?.parentNode === container) container._none.remove();
   syncSummaryList(container, model, group.cards, { after: afterNode, end: noneEl, render: (t, tr) => arrangeTile(summaryTile(summaryOf(t), { tree: tr }), t) });
@@ -108,7 +109,9 @@ function updateLanesBody(model, mode, slots) {
     const done = model.byKey.done;
     if (boardUi.doneOpen) { syncLanesColumn(w.doneCol, model, done); colEls.push(w.doneCol.sec); }
     else { clearLaneAnchor("done"); setText(w.railBadge, String(done.cards.length)); colEls.push(w.rail); }
-    const ordered = colEls.some((l) => l.matches(".col:is(.s-running, .s-review)"))
+    const hasActiveCol = colEls.some((l) => l.matches(".col:is(.s-running, .s-review)"));
+    w.cols.classList.toggle("has-active-col", hasActiveCol);
+    const ordered = hasActiveCol
       ? (() => { const i = colEls.findIndex((l) => l.classList.contains("col")), rest = colEls.slice(i); return [...colEls.slice(0, i), ...rest.filter((l) => l.classList.contains("col")), ...rest.filter((l) => l.classList.contains("rail"))]; })()
       : colEls;
     syncChildren(w.cols, ordered); syncChildren(slots.body, [w.cols]); return;

@@ -135,7 +135,7 @@ function setupScreen(parts) {
   };
   // As extension.js takes a line apart: both quotes, no escapes.
   const splitCommand = (line) => [...line.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]);
-  const setup = createSpeechSetup({ vscode: { window: {} }, client, splitCommand, parts: { readSystem: async () => pc(), ...parts } });
+  const setup = createSpeechSetup({ vscode: { window: { showWarningMessage: async () => 'Run and verify' } }, client, splitCommand, parts: { readSystem: async () => pc(), ...parts } });
   return { setup, saved, posted, kept, last: () => posted.at(-1) };
 }
 
