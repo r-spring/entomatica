@@ -3725,6 +3725,26 @@ fn delegation() {
     run(lead, &["stop", "5"]);
     until("#5 to be in Review", || bench.task(5)["state"] == "review");
 
+    // A session deletes a task it opened that has never run, and no other: not its own, not one it
+    // did not open, not one that has run, and not one another task waits for.
+    run(None, &["delegate", "1", "--open", "9"]);
+    let opened = |args: &[&str]| -> String {
+        let said = run(lead, args);
+        said.split("Queued #").nth(1).unwrap().chars().take_while(char::is_ascii_digit).collect()
+    };
+    let spare = opened(&["add", "--prompt", "Spare", "Spare"]);
+    let after = opened(&["add", "--prompt", "Later", "--after", &spare, "Later"]);
+    assert!(refused(lead, &["delete", "1"]).contains("this session's own task"));
+    assert!(refused(lead, &["delete", "2"]).contains("Task #2 is not below #1"));
+    assert!(refused(lead, &["delete", "5"]).contains("has run"));
+    assert!(refused(lead, &["delete", &spare]).contains(&format!("Task #{after} waits for #{spare}")));
+    for id in [&after, &spare] {
+        assert!(run(lead, &["delete", id]).contains(&format!("#{id} deleted")));
+        assert!(refused(None, &["show", id]).contains("Unknown task"));
+    }
+    assert!(run(None, &["show", "1"]).contains(&format!("Deleted #{spare} \"Spare\"")));
+    assert_eq!(bench.task(5)["state"], "review");
+
     // Taken back, the next request is refused.
     run(None, &["delegate", "1", "--off"]);
     let said = refused(lead, &["stop", "3"]);

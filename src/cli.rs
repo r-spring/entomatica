@@ -1199,7 +1199,7 @@ fn cmd_delegate(db: &mut Board, args: &[OsString]) -> Result<()> {
     let (new, _) = db.delegate(id, &given)?;
     let grant = db.grant(id)?.context("The grant was not kept")?;
     if new {
-        println!("#{id} may now start, stop, edit and close the tasks its session opens, and those they open: {}. Each thing it does is on both tasks' records. Take it back with  entomatica delegate {id} --off", limits_said(&grant));
+        println!("#{id} may now start, stop, edit and close the tasks its session opens, and those they open, and delete one that has never run: {}. Each thing it does is on both tasks' records. Take it back with  entomatica delegate {id} --off", limits_said(&grant));
         if let Some(text) = hooks::delegation_brief(db, id) {
             let note = db.note(id, None, &text)?;
             db.record(id, "note", &note.to_string())?;
@@ -1469,8 +1469,14 @@ fn cmd_check(db: &mut Board, args: &[OsString]) -> Result<u8> {
 }
 
 fn cmd_delete(db: &mut Board, args: &[OsString]) -> Result<()> {
-    user_only("deletes a task")?;
     let (_, id) = Opts::parse_id(args, &[], &[], "delete ID")?;
+    if let Some(me) = own_checked()? {
+        db.delegator(me, id)?;
+        db.acting(me, id, "deletes a task")?;
+        db.delete_opened(me, id)?;
+        println!("#{id} deleted. It had never run, so it had no work to lose.");
+        return Ok(());
+    }
     let tombstone = db.conn().query_row(
         "SELECT state, coalesce((SELECT value FROM facts WHERE task=tasks.id AND key='checks.state'),'') FROM tasks WHERE id=?1",
         [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),

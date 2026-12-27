@@ -1391,6 +1391,23 @@ impl Board {
         })
     }
 
+    /// Deletes `id` for the session of `caller`, which opened it under its delegation. Only a task
+    /// nobody has worked in goes this way: it is queued, never held a conversation or a run, and no
+    /// other task is below it or waits for it. What was removed stays on `caller`'s record.
+    pub fn delete_opened(&mut self, caller: u32, id: u32) -> Result<()> {
+        self.tx(|tx| {
+            let (state, session, title): (String, String, String) = query_opt(tx, "SELECT state, session, title FROM tasks WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.context("Unknown task")?;
+            let ran = !session.is_empty() || exists(tx, "SELECT EXISTS(SELECT 1 FROM runs WHERE task=?1)", [id])?;
+            ensure!(state == "queued" && !ran, "Task #{id} {}. Under delegation only a queued task that has never run is deleted. Nothing was deleted",
+                if ran { "has run".to_owned() } else { format!("is {state}") });
+            ensure!(!exists(tx, "SELECT EXISTS(SELECT 1 FROM tasks WHERE parent=?1)", [id])?, "Task #{id} has a task below it. Delete that one first. Nothing was deleted");
+            let waiting: Option<u32> = query_opt(tx, "SELECT id FROM tasks WHERE needs<>'' AND instr(','||replace(needs,' ','')||',', ?1)>0 LIMIT 1", [format!(",{id},")], |r| r.get(0))?;
+            if let Some(other) = waiting { bail!("Task #{other} waits for #{id}, and would no longer wait. Delete #{other} first, or leave this to the user. Nothing was deleted"); }
+            Self::delete_in_tx(tx, id)?;
+            delegation::note_deleted(tx, caller, id, &title)
+        })
+    }
+
     /// Atomically deletes `id` only if it is still `done`, has no remaining child tasks, and
     /// (when `before` is provided) its `updated` timestamp is still `> 0 && <= before`.
     pub fn delete_if_done_leaf(&mut self, id: u32, before: Option<i64>) -> Result<()> {
