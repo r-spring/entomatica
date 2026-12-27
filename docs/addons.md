@@ -196,7 +196,9 @@ The kernel still has to allow isolation at launch. If setup fails, keep
 using preview. Never relax kernel policy to start an add-on. The process
 has no dynamic loader, filesystem scratch or network. Use private memory
 within 128 MiB and 30 CPU seconds. Only read, write, exit, exit_group,
-brk, mmap, munmap and clock_gettime are available after startup.
+brk, mmap, munmap, clock_gettime and rt_sigprocmask are available after
+startup. Programs built with Rattle need the last one to start. It only
+changes which signals a thread holds back, and SIGKILL still ends the add-on.
 The synthetic protocol exercise in tests/addons/linux/counter.c is a
 single-case fixture, unsuitable as a general board counter.
 
