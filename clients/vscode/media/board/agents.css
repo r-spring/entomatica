@@ -10,6 +10,9 @@
   .ag-row > .ag-open, .card .ag-row > button.ag-open { flex: 1; display: flex; align-items: flex-start; gap: 6px; min-width: 0; min-height: 24px; padding: 3px 7px 3px 2px;
     border: 0; border-radius: 3px; background: none; color: var(--fg); font: inherit; text-align: left; cursor: pointer;
     &:hover { background: var(--sec); } > .sti { flex: none; height: 18px; display: inline-flex; align-items: center; .ic { width: 13px; height: 13px; } } }
+  .ag-row > div.ag-open { cursor: default; &:hover { background: none; } }
+  .ag-procs [hidden] { display: none; }
+  .pr-head { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; min-height: 22px; }
   .ag-g { display: flex; flex: none; > i { position: relative; width: 13px; flex: none; }
     > :is(.v, .b)::before { content: ""; position: absolute; left: 6px; top: 0; bottom: 0; border-left: 1px solid var(--hair2); }
     > .b { &.last::before { bottom: auto; height: 12px; } &::after { content: ""; position: absolute; left: 6px; right: 0; top: 12px; border-top: 1px solid var(--hair2); } } }
@@ -20,6 +23,8 @@
   .ag-strip { min-width: 0; display: flex; flex-direction: column; > .ag-rows { max-height: 300px; overflow-y: auto; } .ag-facts { max-width: 34%; }
     > .ag-head { align-self: flex-start; display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-height: 22px; padding: 1px 6px 1px 2px; border: 0; border-radius: 3px;
       background: none; color: var(--muted); font-size: 12px; &:hover { background: var(--sec); color: var(--fg); } .ic { width: 12px; height: 12px; flex: none; } } }
+  .ag-strip[hidden], .ag-rows[hidden], .ag-all[hidden] { display: none; }
+  .ag-all { align-self: flex-start; margin-left: 18px; font-size: 11px; } .ag-whole > .ag-rows { max-height: 46vh; }
   .ag-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; min-width: 0; color: var(--muted); > .ic { width: 12px; height: 12px; flex: none; } }
   .ag-crumb { max-width: 100%; min-height: 22px; padding: 1px 4px; border: 0; background: none; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     &:hover { color: var(--fg); background: var(--sec); text-decoration: underline; } }

@@ -339,13 +339,8 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
     ensure!(task.permission.is_empty() || PERMISSIONS.contains(&task.permission.as_str()), "Unknown permission {}. Use one of: {}", task.permission, PERMISSIONS.join(", "));
     let supported = permissions(&task.provider);
     if !task.permission.is_empty() && !supported.is_empty() {
-        ensure!(
-            supported.iter().any(|(w, ..)| *w == task.permission),
-            "Permission {} is not supported for {}. Use one of: {}",
-            task.permission,
-            task.provider,
-            supported.iter().map(|(w, ..)| *w).collect::<Vec<_>>().join(", ")
-        );
+        ensure!(supported.iter().any(|(w, ..)| *w == task.permission), "Permission {} is not supported for {}. Use one of: {}",
+            task.permission, task.provider, supported.iter().map(|(w, ..)| *w).collect::<Vec<_>>().join(", "));
     }
     let (mut env, unset) = environment(db, task)?;
     if task.provider == "claude" {
@@ -380,18 +375,11 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
                 args.extend(["-a".into(), a.into(), "-s".into(), s.into(), "-c".into(), format!("approvals_reviewer=\"{r}\"")]);
             }
             let raw_eng = plain(&engine()?);
-            let eng = if wsl.is_some() {
-                crate::wsl::to_wsl(&raw_eng.to_string_lossy(), distro)?
-            } else {
-                forward(&raw_eng)
-            };
+            let eng = if wsl.is_some() { crate::wsl::to_wsl(&raw_eng.to_string_lossy(), distro)? } else { forward(&raw_eng) };
             let cmd = if wsl.is_some() || !cfg!(windows) {
                 format!("{} hook codex", text::posix_single_quote(&eng))
             } else {
-                ensure!(
-                    !eng.chars().any(|c| c.is_control() || matches!(c, '"' | '%' | '!')),
-                    "Engine path cannot be safely quoted for Codex hooks on Windows: {eng}"
-                );
+                ensure!(!eng.chars().any(|c| c.is_control() || matches!(c, '"' | '%' | '!')), "Engine path cannot be safely quoted for Codex hooks on Windows: {eng}");
                 format!("\"{eng}\" hook codex")
             };
             let line = toml_escaped(&cmd);
@@ -429,14 +417,11 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
             let is_orch = models::is_antigravity_orchestrator(&task.model);
             push_eq(&mut args, "--model", &task.model);
             if !is_orch { push_eq(&mut args, "--effort", &task.effort); }
-            if is_orch {
-                if let Some(orch) = task.agy_orchestrator.as_ref() {
-                    let kept = models::kept().unwrap_or_default();
-                    if let Some(settings) = models::antigravity_orchestrator_settings(&task.model, orch, kept.get("antigravity"))? {
-                        args.push(format!("--settings={settings}"));
-                    }
-                }
-            }
+    if let Some(orch) = task.agy_orchestrator.as_ref().filter(|_| is_orch) {
+        if let Some(settings) = models::antigravity_orchestrator_settings(&task.model, orch, models::kept().unwrap_or_default().get("antigravity"))? {
+            args.push(format!("--settings={settings}"));
+        }
+    }
             match task.permission.as_str() {
                 "" => {}
                 "edits" => args.push("--mode=accept-edits".into()),
@@ -453,9 +438,22 @@ pub fn plan(db: &Board, task: &Task, shown: Shown) -> Result<Plan> {
         }
         other => bail!("Unknown provider {other}. Use one of: {}, or name a program after --", PROVIDERS.join(", ")),
     };
-    let length: usize = args.iter().map(|a| a.len() + 3).sum();
-    ensure!(length < 30_000, "This prompt is too long for {}'s command line. Start the task with  --place held  so that it is typed in", task.provider);
+    ensure!(fits_command_line(&program.to_string_lossy(), &args, cfg!(windows)), "This prompt is too long for {}'s command line. {}", task.provider,
+        if task.provider == "claude" { "Start the task with  --place held  so that it is typed in" } else { "Put the long part in a file in the project, and name that file in the prompt" });
     Ok(Plan { program, args, env, unset, session })
+}
+
+/// Whether the system starts a program with these arguments. Windows takes a line of 32,767 UTF-16
+/// units, with the quotes and backslashes that are added to it; some are left for what a wrapper adds.
+/// Linux takes 128 KiB an argument, and far more in all.
+fn fits_command_line(program: &str, args: &[String], windows: bool) -> bool {
+    if !windows { return args.iter().all(|a| a.len() < 128 * 1024) && args.iter().map(|a| a.len() + 9).sum::<usize>() < 1024 * 1024; }
+    let units = |a: &str| {
+        let (mut n, mut slashes) = (a.encode_utf16().count() + 3, 0);
+        for c in a.chars() { match c { '\\' => slashes += 1, '"' => { n += slashes + 1; slashes = 0; } _ => slashes = 0 } }
+        n + slashes
+    };
+    units(program) + args.iter().map(|a| units(a)).sum::<usize>() < 32_000
 }
 
 #[cfg(test)]
@@ -504,5 +502,14 @@ mod tests {
         db.edit(agy_id, None, &Fields { provider: Some("claude".into()), model: Some("opus".into()), ..Fields::default() }).unwrap();
         let edited = db.task(agy_id).unwrap();
         assert!(!edited.goal_mode && !edited.swarm_mode && edited.agy_orchestrator.is_none());
+    }
+
+    // Windows counts UTF-16 units and the quotes it adds. Linux counts bytes, 128 KiB an argument.
+    #[test]
+    fn a_prompt_is_too_long_only_where_the_system_says_so() {
+        let fits = |arg: String, windows: bool| fits_command_line("C:/bin/claude.exe", &[arg], windows);
+        assert!(fits("\u{6728}".repeat(12_000), true) && fits("a".repeat(100_000), false));
+        assert!(!fits("a".repeat(33_000), true) && !fits("a".repeat(140_000), false));
+        assert!(!fits("\" ".repeat(12_000), true), "every quote is written as two characters");
     }
 }

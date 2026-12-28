@@ -129,57 +129,89 @@ test('recorderFor follows Linux priority pw-record -> parecord -> arecord -> ffm
   }
 });
 
-test('addons.js trims publisher key and rejects C1 control chars', async () => {
-  const seen = [];
-  const warnings = [];
-  let createdTerminal = false;
-  const vscode = {
-    workspace: {
-      isTrusted: true,
-      getConfiguration: () => ({ inspect: () => ({}) }),
-    },
-    window: {
-      showOpenDialog: async () => [{ scheme: 'file', fsPath: '/tmp/pkg\u0085bad' }],
-      showInputBox: async ({ validateInput }) => {
-        assert.equal(validateInput(' ' + 'a'.repeat(64) + ' '), undefined);
-        return ' ' + 'a'.repeat(64) + ' ';
-      },
-      showInformationMessage: async () => undefined,
-      createTerminal: () => { createdTerminal = true; return { show() {} }; },
-    },
-  };
-  const client = {
-    root: () => '/work/proj',
-    on: () => true,
-    gone: false,
-    trusted: true,
-    warn: (m) => warnings.push(m),
-    confirmModal: async () => true,
-    post: () => {},
-    cliJson: async (args) => {
-      seen.push(args);
-      if (args[1] === 'status') return { data: { available: true } };
-      return {
-        data: {
-          id: 'example.test',
-          version: '1.0.0',
-          platform: 'linux-x64',
-          protocol: 1,
-          available: true,
-          compatible: true,
-          publisher: 'a'.repeat(64),
-          digest: 'b'.repeat(64),
-          requires: ['task.lifecycle'],
-          optional: [],
-          sample: {},
+test('addons.js v2 rejects C1 control chars, canonicalizes symlinks, and blocks workspaceRemoteValue', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ento-addon-v2-'));
+  try {
+    const proj = path.join(root, 'proj');
+    const insidePkg = path.join(proj, 'pkg');
+    const outsidePkg = path.join(root, 'outside-pkg');
+    const linkInside = path.join(root, 'link-to-inside');
+    const linkOutside = path.join(root, 'link-to-outside');
+    fs.mkdirSync(insidePkg, { recursive: true });
+    fs.mkdirSync(outsidePkg, { recursive: true });
+    if (process.platform !== 'win32') {
+      fs.symlinkSync(insidePkg, linkInside);
+      fs.symlinkSync(outsidePkg, linkOutside);
+    }
+
+    const mkHarness = (chosenPath, inspectOverride = {}) => {
+      const seen = [];
+      const warnings = [];
+      const errors = [];
+      const vscode = {
+        workspace: {
+          isTrusted: true,
+          getConfiguration: () => ({ inspect: () => inspectOverride }),
+        },
+        window: {
+          showOpenDialog: async () => [{ scheme: 'file', fsPath: chosenPath }],
+          showInformationMessage: async () => undefined,
         },
       };
-    },
-  };
-  await addons.manage(client, vscode, () => '/usr/bin/entomatica', 'start', { postMessage() {} });
-  assert.equal(createdTerminal, false);
-  assert.ok(seen.some((a) => a.includes('a'.repeat(64))));
-  assert.ok(warnings.some((w) => /control characters/i.test(w)));
+      const client = {
+        root: () => proj,
+        on: () => true,
+        gone: false,
+        trusted: true,
+        warn: (m) => warnings.push(m),
+        err: (m) => errors.push(m),
+        confirmModal: async () => true,
+        post: () => {},
+        cliJson: async (args) => {
+          seen.push(args);
+          return {
+            data: {
+              id: 'example.test',
+              name: 'Example',
+              version: '1.0.0',
+              unsigned: true,
+              requires: [],
+              optional: [],
+            },
+          };
+        },
+      };
+      const webview = { postMessage: (m) => { if (m?.error) errors.push(m.error); } };
+      return { vscode, client, webview, seen, warnings, errors };
+    };
+
+    // 1. C1 control character in path is rejected before invoking CLI.
+    const c1 = mkHarness(path.join(root, 'pkg\u0085bad'));
+    await addons.manage(c1.client, c1.vscode, () => '/usr/bin/entomatica', { action: 'install' }, c1.webview);
+    assert.equal(c1.seen.length, 0);
+    assert.ok(c1.warnings.some((w) => /control characters/i.test(w)));
+
+    // 2. workspaceRemoteValue on entomatica.path blocks add-on management.
+    const remote = mkHarness(outsidePkg, { workspaceRemoteValue: '/some/override' });
+    await addons.manage(remote.client, remote.vscode, () => '/usr/bin/entomatica', { action: 'install' }, remote.webview);
+    assert.equal(remote.seen.length, 0);
+    assert.ok(remote.errors.some((e) => /workspace override/i.test(e)));
+
+    // 3. Symlink pointing inside the project is rejected after realpath canonicalization.
+    if (process.platform !== 'win32') {
+      const inLink = mkHarness(linkInside);
+      await addons.manage(inLink.client, inLink.vscode, () => '/usr/bin/entomatica', { action: 'install' }, inLink.webview);
+      assert.equal(inLink.seen.length, 0);
+      assert.ok(inLink.warnings.some((w) => /outside this project/i.test(w)));
+
+      // 4. Symlink pointing outside the project passes the canonicalized real path to CLI.
+      const outLink = mkHarness(linkOutside);
+      await addons.manage(outLink.client, outLink.vscode, () => '/usr/bin/entomatica', { action: 'install' }, outLink.webview);
+      assert.deepEqual(outLink.seen, [['addons', 'install', fs.realpathSync(outsidePkg)]]);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('card-terminal lets plain Ctrl+V pass through and swallows Ctrl+Shift+C without selection', () => {

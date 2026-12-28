@@ -803,6 +803,27 @@ fn f225_park_plan_token_changes_on_place_and_session() {
 }
 
 #[test]
+fn f225_sweep_removes_only_the_empty_folder_of_a_finished_task() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    setup_workspace(dir.path(), None, true).expect("setup");
+    let root = dir.path().join(".entomatica").join("worktrees");
+    let task = |id: u32, state: &str| {
+        fs::create_dir_all(root.join(id.to_string())).expect("mkdir wt");
+        TaskEntry { id, title: format!("Task {id}"), state: state.into(), isolated: true, worktree: Some(root.join(id.to_string())), ..TaskEntry::default() }
+    };
+    let tasks = [task(20, "done"), task(21, "done"), task(22, "review")];
+    fs::write(root.join("21").join("notes.txt"), "keep").expect("write notes");
+
+    let plan = sweep_plan(dir.path(), &tasks, &SweepOptions::default()).expect("sweep_plan");
+    let names: Vec<&str> = plan.orphan_worktrees.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(names, ["20"]);
+
+    let out = execute_sweep_plan(dir.path(), &plan, &ConfirmAction::yes(&plan.confirmation_token)).expect("sweep");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert!(!root.join("20").exists() && root.join("21").join("notes.txt").exists() && root.join("22").exists());
+}
+
+#[test]
 fn f225_sweep_plan_keeps_done_task_and_refuses_symlinks() {
     let dir = tempfile::tempdir().expect("tempdir");
     setup_workspace(dir.path(), None, true).expect("setup");
@@ -817,6 +838,7 @@ fn f225_sweep_plan_keeps_done_task_and_refuses_symlinks() {
     let wt_target = dir.path().join("outside-active");
     let wt_link = dir.path().join(".entomatica").join("worktrees").join("link-to-active");
     fs::create_dir_all(&wt_done).expect("mkdir done wt");
+    fs::write(wt_done.join("kept.txt"), "kept with the task").expect("write done file");
     fs::create_dir_all(&wt_target).expect("mkdir target");
     fs::write(wt_target.join("keep.txt"), "do not delete").expect("write keep");
     run_git(dir.path(), &["branch", "entomatica/10"]);

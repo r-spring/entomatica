@@ -304,11 +304,12 @@ fn guard_reads_a_command_that_never_ends() {
         for (at, _) in command.char_indices() { ask(tool, &command[..at]); }
     }
     // As long as a session may write, and nothing in it closed. The hook has seconds, not minutes.
-    let started = std::time::Instant::now();
+    // Each command is timed alone, as each has a hook of its own: a slow machine adds up over all of them.
     for piece in ["(", "((", "((a) ", "$(", "$((", "`", "\"$(", "${", "<<a\n", "<<a $(\n", "@'\n", "<#", "'", "a() ", "cd a;", "a=$a$a;", "é\\"] {
         for tool in ["Bash", "PowerShell"] {
+            let started = std::time::Instant::now();
             ask(tool, &piece.repeat(100_000 / piece.len()));
-            assert!(started.elapsed().as_secs() < 30, "{piece:?} in {tool}: {:?}", started.elapsed());
+            assert!(started.elapsed().as_secs() < 15, "{piece:?} in {tool}: {:?}", started.elapsed());
         }
     }
 }

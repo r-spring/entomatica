@@ -20,6 +20,11 @@ if [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
   fi
 fi
 
+# Legacy Long Horizon crates (`longhorizen-core`, `longhorizen-store`, `longhorizen-embed`)
+# are deprecated in favor of the standalone Ento-zon v2 native add-on (`ento.zon`) and
+# `entomatica measure`. Crates.io names cannot be renamed in place; keep publishing
+# compatibility versions only while `vendor/longhorizen/` remains in this workspace, then
+# drop them from this loop once the legacy adapter is removed.
 for name in longhorizen-core longhorizen-store longhorizen-embed entomatica; do
   version="$(printf '%s' "$metadata" | node -e 'let s="";process.stdin.on("data",(d)=>s+=d).on("end",()=>{const p=JSON.parse(s).packages.find((x)=>x.name===process.argv[1]);if(!p||!p.version)process.exit(1);console.log(p.version);})' "$name")"
   if [ -z "$version" ]; then

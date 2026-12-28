@@ -97,25 +97,22 @@ const sampleV2Plan = {
   reusable: true,
   provider: 'claude',
   permission: 'edits',
-  max_running: 2,
-  resources: { gpu: 1, build: 2 },
   inputs: {
     target: { type: 'text', required: true, default: 'engine' },
     modules: { type: 'list', required: true, default: ['plans', 'dag'] },
   },
   steps: [
-    { id: 'prep', title: 'Prepare', goal: 'Prep repo', checks: ['lint'], resources: ['build'] },
+    { id: 'prep', title: 'Prepare', goal: 'Prep repo', checks: ['lint'] },
     {
       id: 'coord',
       title: 'Coordinate',
       goal: 'Fan out sub-tasks',
       after: ['prep'],
       checks: ['unit'],
-      resources: ['gpu'],
       may_open: true,
       delegation: { open: 4, total: 20, depth: 3, running: 2 },
     },
-    { id: 'verify', title: 'Verify', goal: 'Run full check', after: ['coord'], checks: ['unit'], resources: ['build'] },
+    { id: 'verify', title: 'Verify', goal: 'Run full check', after: ['coord'], checks: ['unit'] },
   ],
 };
 
@@ -173,19 +170,18 @@ test('a step runs on what was chosen for it, then the plan’s own word, then th
   assert.deepEqual(at(2), { provider: 'claude', account: 'work', model: 'opus', effort: 'high', permission: '' });
 });
 
-test('layoutDagSvg computes layered coordinates, resource waves, and graceful cycle layout', () => {
+test('layoutDagSvg computes layered coordinates, waves, and graceful cycle layout', () => {
   const steps = [
-    { id: 'a', title: 'Step A', resources: ['gpu'] },
-    { id: 'b', title: 'Step B', resources: ['gpu'] },
+    { id: 'a', title: 'Step A' },
+    { id: 'b', title: 'Step B' },
     { id: 'c', title: 'Step C', after: ['a', 'b'], may_open: true },
   ];
   const deps = { a: [], b: [], c: ['a', 'b'] };
-  const layout = planSetup.layoutDagSvg(steps, deps, { resources: { gpu: 1 }, maxRunning: 3 });
+  const layout = planSetup.layoutDagSvg(steps, deps);
 
   assert.equal(layout.hasCycle, false);
   assert.deepEqual(layout.order, ['a', 'b', 'c']);
-  // Exclusive gpu lock splits a and b into separate waves even though they share DAG column 0.
-  assert.deepEqual(layout.waves, [['a'], ['b'], ['c']]);
+  assert.deepEqual(layout.waves, [['a', 'b'], ['c']]);
   assert.equal(layout.nodes.length, 3);
   assert.equal(layout.edges.length, 2);
   const nodeA = layout.nodes.find((n) => n.id === 'a');
@@ -426,4 +422,49 @@ test('Run plan waits until every step has an agent, and says which have none', (
   assert.equal(run.disabled, false);
   run.dispatch('click');
   assert.deepEqual(sent[0].steps, { a: { provider: 'claude' } });
+});
+
+test('a circle names only its own steps, and delegation may be given in part', () => {
+  const step = (id, after = []) => ({ id, title: id, after });
+  const circle = planSetup.detectCyclesAndOrder([step('a', ['b']), step('b', ['a']), step('c', ['b'])]);
+  assert.deepEqual([circle.ok, circle.cycleSet], [false, ['a', 'b']]);
+
+  const plan = { v: 1, name: 'P', provider: 'claude', steps: [{ id: 'a', title: 'A', may_open: true, delegation: { depth: 2 } }] };
+  assert.deepEqual(planSetup.validateDraft(plan, planSetup.createDraft(plan)).errors, []);
+  const setup = planSetup.createPlanSetup({ doc: createMockDocument() });
+  setup.open(plan);
+  setup.selectTab('steps');
+  assert.equal(setup.element.find((n) => n.tagName === 'SPAN' && n.textContent === 'May open tasks').title, '4 open at once, 100 in all, 2 levels deep, 4 running at once');
+});
+
+test('Undo puts back only the order, a preset stays picked, and an answer for another plan is passed over', () => {
+  const sent = [], setup = planSetup.createPlanSetup({ doc: createMockDocument(), send: (msg) => sent.push(msg) });
+  setup.open(sampleV2Plan);
+  const button = (text) => setup.element.find((n) => n.tagName === 'BUTTON' && n.textContent === text && !n.disabled);
+  const labelled = (name) => setup.element.find((n) => n.getAttribute('aria-label') === name);
+  setup.selectTab('dependencies');
+  button('Down').dispatch('click');
+  assert.deepEqual(setup.getDraft().order, ['coord', 'prep', 'verify']);
+  setup.selectTab('variables');
+  labelled('target').value = 'board';
+  labelled('target').dispatch('input');
+  setup.selectTab('dependencies');
+  button('Undo').dispatch('click');
+  assert.deepEqual(setup.getDraft().order, ['prep', 'coord', 'verify']);
+  assert.equal(setup.getDraft().inputs.target, 'board');
+
+  setup.setPresets([{ id: 'one', name: 'One', settings: {} }, { id: 'two', name: 'Two', settings: { defaults: { effort: 'high' } } }]);
+  setup.selectTab('presets');
+  labelled('Saved preset').value = 'two';
+  button('Apply preset').dispatch('click');
+  assert.equal(setup.getDraft().defaults.effort, 'high');
+  button('Delete preset').dispatch('click');
+  assert.deepEqual(sent.pop(), { type: 'planPresetDelete', id: 'two', name: 'Two' });
+
+  setup.setPreview(null, 'not this plan', 'shared/other.plan.json');
+  assert.equal(setup.element.find((n) => n.textContent === 'not this plan'), null);
+  button('Run plan').dispatch('click');
+  setup.setResult({ ok: false, cancelled: true, file: sampleV2Plan.rel });
+  assert.equal(button('Run plan').disabled, false);
+  assert.equal(setup.element.find((n) => n.textContent === 'Could not run plan.'), null, 'No is not a failure');
 });

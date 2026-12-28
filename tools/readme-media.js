@@ -103,13 +103,13 @@ const GIFS = {
     await shot(1.8);
   }],
   layouts: [675, 'layout=control', async (page, shot) => {
-    for (const layout of ['control', 'lanes', 'inbox', 'focus', 'table', 'orbit', 'tracks', 'edition', 'deck']) {
+    for (const layout of ['starter', 'operator', 'control', 'lanes', 'inbox', 'focus', 'table', 'orbit', 'tracks', 'rundown', 'rails', 'timesheet', 'edition', 'deck']) {
       await setLook(page, { layout });
       await shot(1.5, 600);
     }
   }],
   themes: [400, 'layout=lanes', async (page, shot) => {
-    for (const palette of ['harbour-dark', 'harbour-light', 'vivid', 'soft', 'colorblind', 'mono']) {
+    for (const palette of ['paper', 'spruce', 'graphite', 'harbour-dark', 'harbour-light', 'vivid', 'soft', 'colorblind', 'mono']) {
       await setLook(page, { palette });
       await shot(1.3, 500);
     }

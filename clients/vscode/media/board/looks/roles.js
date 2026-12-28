@@ -43,11 +43,11 @@
     const meta = [t.provider && asPart("card.agent", text("muted", providerLabel(t))),
       !primary.some((b) => b.dataset.cardAction === "show") && asPart("card.place", text("muted", location(t))),
       t.isolated && asPart("card.worktree", text("muted", "Separate worktree"))].filter(Boolean);
-    return summaryRoot("article", "st-task", m,
+    return BoardTheme.rows("starter", summaryRoot("article", "st-task", m,
       box("st-heading", summaryTitle(m), asPart("card.age", ageSpan(m.age, "short"))),
       step && step !== t.title && el("p", { cls: "st-step " + m.line.kind, text: step, title: step }),
       box("st-meta", meta, alerts),
-      box("role-actions", view, primary, m.stop, menu), BoardAgents.strip(t));
+      box("role-actions", view, primary, m.stop, menu), BoardAgents.strip(t)));
   }
 
   function operatorTask(t, tree) {
@@ -67,7 +67,7 @@
       const symbol = { "card.worktree": "branch", "card.bypass": "shield", "card.waitsFor": "clock" }[chip.dataset.part];
       if (symbol) chip.prepend(icon(symbol));
     }
-    const family = [tree?.parentId && "↳ #" + tree.parentId, tree?.totalKids && plural(tree.totalKids, "subtask")].filter(Boolean).join(" · ");
+    const family = tree?.parentId ? "↳ #" + tree.parentId : "";
     const marks = partKept(PARTS.get("card.chipsMost")) != null ? capChips(notes, partValue("card.chipsMost")) : notes;
     const effort = t.effort && effortName(t.provider, t.effort);
     const showLine = line && ![t.title, "Not started", "Working", "Finished", "Turn ended"].includes(line);
@@ -78,7 +78,7 @@
       box("op-facts", asPart("card.place", text("op-place", location(t)))),
       asPart("card.age", ageSpan(m.age, "short")),
       box("role-actions", details, m.main, m.stop, m.more),
-      (showLine || marks.length || family) && box("op-context", family && text("op-family", family, tree.kidSummary || tree.parentTitle), marks, showLine && text("op-line " + m.line.kind, line, question || m.line.title)), BoardAgents.strip(t));
+      (showLine || marks.length || family) && box("op-context", family && text("op-family", family, tree.parentTitle), marks, showLine && text("op-line " + m.line.kind, line, question || m.line.title)), BoardAgents.strip(t));
   }
 
   function starterForm() {
@@ -98,10 +98,7 @@
   }
 
   function mount(root, mode, simple) {
-    const drawer = layerDrawer("Task details", "drawer", mode === "narrow", () => closeCard());
-    const modal = layerModal("New task", "cmp");
-    modal.box.removeAttribute("data-scroll");
-    modal.box.append(el("div", { cls: "pop-body", data: { scroll: "cmp" } }, composerBox));
+    const { drawer, modal } = mountLookLayers(mode, { composer: "modal", label: "Task details" });
     const chips = box("role-filters"), list = box("role-list");
     const guide = simple && box("st-guide", el("h2", { text: "Your tasks" }), el("p", { text: "Start with New task. Open Details to follow progress or Review result to check changes." }));
     const tools = box("role-tools", searchBox, simple ? button("Accounts", () => toggleAccounts(true), "Manage your agents and accounts.", "b-sec") : chips, newTaskBtn());
@@ -128,14 +125,19 @@
         sections.set(g.key, rec = { rows, section, count });
       }
       if (simple && g.key === "done" && (boardUi.query || g.cards.some((t) => t.id === boardUi.sel))) rec.section.open = true;
-      setText(rec.count, String(g.cards.length));
-      reconcileKeyed(rec.rows, g.cards, (t) => t.id, (t) => summarySig(t) + (simple ? "" : JSON.stringify(model.treeIndex.get(t.id))),
+      setText(rec.count, String(g.all.length));
+      reconcileKeyed(rec.rows, g.cards, (t) => t.id, (t) => {
+        if (simple) return summarySig(t);
+        const tr = model.treeIndex.get(t.id);
+        return summarySig(t) + (tr ? `|${treeSig({ depth: 0, guides: [], ...tr })}` : "");
+      },
         (t) => simple ? starterTask(t) : operatorTask(t, model.treeIndex.get(t.id)));
       nodes.push(rec.section);
     }
     syncChildren(list, nodes);
     memoCard(drawer.body, model.open, {}, null, "closed");
     showLayer(drawer.el, !!model.open);
+    if (model.open) placeDrawer(drawer.el);
     showLayer(modal.shade, boardUi.compose); showLayer(modal.box, boardUi.compose);
     if (slots.id !== model.open?.id) resetScroll(drawer.body);
     slots.id = model.open?.id;

@@ -1,5 +1,7 @@
-// Entomatica board page: per-task agent trees (strips on cards, combined subtask+agent tree in open
-// cards, and read-only agent log cards). Painted into [data-agents] / [data-agents-tree] slots.
+// Entomatica board page: a task's subtasks, whatever started them: other tasks, agents of its own
+// provider, and provider programs run as a command. One tree on every card and in the open card, and
+// read-only log cards. Painted into [data-agents] / [data-agents-tree] slots. Also the processes an open
+// card's session started ([data-procs]), drawn only while that section is open.
 (function (root) {
   "use strict";
   const STATE = {
@@ -12,16 +14,33 @@
   const LABEL = { prompt: "Told", text: "Said", thinking: "Thought", note: "", result: "Got back", ran: "Ran" };
   const SHORT = 40, STRIP = 6, stateOf = (a) => STATE[a.state] || STATE.interrupted;
   const byStart = (a, b) => (a.started || Infinity) - (b.started || Infinity) || (a.id < b.id ? -1 : 1);
+  // Priority: needs-input (0) > running (1) > quiet / failed / review / queued (2) > ended (3).
+  const TASK_RANK = { "needs-input": 0, running: 1, review: 2, queued: 2, done: 3 };
+  const AGENT_RANK = { running: 1, quiet: 2, failed: 2, completed: 3, interrupted: 3 };
+  const selfRank = (n) => (n.sub ? (TASK_RANK[n.sub.status] ?? 2) : n.agent.group ? 3 : (AGENT_RANK[n.agent.state] ?? 3));
+  const endedAt = (n) => (n.agent ? (n.agent.ended || n.agent.updated || n.agent.started || 0) : (Number(n.sub?.updatedAt || n.sub?.createdAt) || 0) / 1000);
+  const byPriority = (a, b) => a.rank - b.rank || (a.rank === 3 ? endedAt(b) - endedAt(a) : 0) || (a.order - b.order);
 
   function forest(agentsOf, taskId, tasks = null, seen = new Set()) {
     if (seen.has(taskId)) return [];
     seen.add(taskId);
     const list = [...(agentsOf.get(taskId)?.values() || [])].sort(byStart), kids = new Map(), ids = new Set(list.map((a) => a.id));
     for (const a of list) { const p = a.parent && ids.has(a.parent) && a.parent !== a.id ? a.parent : ""; (kids.get(p) || kids.set(p, []).get(p)).push(a); }
-    const node = (a) => { const own = (kids.get(a.id) || []).map(node); return { key: `${taskId}:${a.id}`, task: taskId, agent: a, kids: own, work: (!a.group && a.state === "running") || own.some((k) => k.work) }; };
+    const node = (a, order) => {
+      const own = (kids.get(a.id) || []).map(node).sort(byPriority);
+      const n = { key: `${taskId}:${a.id}`, task: taskId, agent: a, kids: own, order, work: (!a.group && a.state === "running") || own.some((k) => k.work), rank: 3 };
+      n.rank = Math.min(selfRank(n), ...own.map((k) => k.rank));
+      return n;
+    };
     const out = (kids.get("") || []).map(node);
-    for (const t of tasks || []) if (t.parentId === taskId && !seen.has(t.id)) { const own = forest(agentsOf, t.id, tasks, seen); out.push({ key: `#${t.id}`, task: t.id, sub: t, kids: own, work: t.status === "running" || own.some((k) => k.work) }); }
-    return out;
+    const children = tasks instanceof Map ? (tasks.get(taskId) || []) : (tasks || []).filter((t) => t.parentId === taskId);
+    for (const t of children) if (!seen.has(t.id)) {
+      const own = forest(agentsOf, t.id, tasks, seen);
+      const n = { key: `#${t.id}`, task: t.id, sub: t, kids: own, order: out.length, work: t.status === "running" || t.status === "needs-input" || own.some((k) => k.work), rank: 3 };
+      n.rank = Math.min(selfRank(n), ...own.map((k) => k.rank));
+      out.push(n);
+    }
+    return out.sort(byPriority);
   }
   const size = (nodes) => nodes.reduce((n, k) => n + 1 + size(k.kids), 0);
   function flatten(nodes, { open = () => true, pick = () => true } = {}, lines = [], out = []) {
@@ -29,8 +48,26 @@
     shown.forEach((n, i) => { const last = i === shown.length - 1, isOpen = n.kids.length > 0 && open(n); out.push({ node: n, lines, last, open: isOpen }); if (isOpen) flatten(n.kids, { open, pick }, [...lines, !last], out); });
     return out;
   }
-  function tally(agents) { const n = { all: 0, running: 0, quiet: 0, failed: 0, done: 0 }; for (const a of agents) if (!a.group) { n.all += 1; n[a.state === "running" || a.state === "quiet" || a.state === "failed" ? a.state : "done"] += 1; } return n; }
-  const tallyWords = (n) => { const w = n.all === 1 ? "agent" : "agents", head = n.running ? (n.running === n.all ? `${n.all} ${w} running` : `${n.running} of ${n.all} ${w} running`) : `${n.all} ${w}`; return [head, n.quiet && `${n.quiet} quiet`, n.failed && `${n.failed} failed`].filter(Boolean).join(" · "); };
+  function stripRows(listed, { pick, compact = false, total = size(listed), open = () => true, statusOf = (t) => t.status } = {}) {
+    if (pick === 1) return flatten(listed, { open });
+    if (pick === 0 || compact) return [];
+    const active = flatten(listed, { pick: (k) => k.work || (k.sub && statusOf(k.sub) !== "done") });
+    let urgent = 0;
+    while (urgent < active.length && active[urgent].node.rank <= 1) urgent += 1;
+    return active.slice(0, Math.max(STRIP, urgent));
+  }
+  // Every subtask in a tree but the groups, which only hold others. `column` gives a task's status.
+  function tally(nodes, column = (t) => t.status, n = { all: 0, running: 0, needs: 0, quiet: 0, failed: 0, done: 0 }) {
+    for (const k of nodes) {
+      if (!k.agent?.group) {
+        const s = k.sub ? column(k.sub) : k.agent.state;
+        n.all += 1; n[s === "needs-input" ? "needs" : s === "running" || s === "quiet" || s === "failed" ? s : "done"] += 1;
+      }
+      tally(k.kids, column, n);
+    }
+    return n;
+  }
+  const tallyWords = (n) => { return [`${n.all} ${n.all === 1 ? "subtask" : "subtasks"}`, n.running && `${n.running} running`, n.needs && `${n.needs} ${n.needs === 1 ? "needs" : "need"} you`, n.quiet && `${n.quiet} quiet`, n.failed && `${n.failed} failed`].filter(Boolean).join(" · "); };
   const duration = (s) => { s = Math.max(0, Math.floor(s)); return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min` : `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`; };
   const tookOf = (a, now = Date.now() / 1000) => (!a.started ? "" : duration((a.state === "running" ? now : a.ended || a.updated || now) - a.started));
   function pair(entries) {
@@ -47,11 +84,34 @@
   const merge = (kept, more) => { for (const e of more) if (e && Number.isFinite(e.o)) kept.set(`${e.o}:${e.i}`, e); return kept; };
   const inOrder = (kept) => [...kept.values()].sort((a, b) => a.o - b.o || a.i - b.i);
 
-  const pure = { forest, flatten, tally, tallyWords, tookOf, duration, pair, merge, inOrder, size };
+  // Processes: one message merged into what a task has, and the rows its tree shows. A shown row whose
+  // parent is not shown hangs under the nearest one above it that is.
+  function mergeProcs(was, m) {
+    const rows = (!m.reset && was?.rows) || new Map();
+    for (const p of Array.isArray(m.processes) ? m.processes : []) if (p && typeof p.id === "string") rows.set(p.id, p);
+    for (const id of Array.isArray(m.gone) ? m.gone : []) rows.delete(id);
+    return { rows, watched: m.watched !== false, shared: m.shared === true, hidden: m.hidden > 0 ? m.hidden : 0, rev: (was?.rev || 0) + 1 };
+  }
+  function procRows(rows, all) {
+    const shown = new Map(), pick = (p) => all || p.state === "running";
+    for (const p of rows.values()) if (pick(p)) {
+      let up = rows.get(p.parent); const seen = new Set([p.id]);
+      while (up && !pick(up) && !seen.has(up.id)) { seen.add(up.id); up = rows.get(up.parent); }
+      shown.set(p.id, { ...p, parent: up && pick(up) ? up.id : null });
+    }
+    return flatten(forest(new Map([["", shown]]), ""));
+  }
+  function procWords({ rows, hidden }) {
+    const n = { running: 0, ended: hidden, unknown: 0 };
+    for (const p of rows.values()) n[p.state in n ? p.state : "unknown"] += 1;
+    return [`${n.running} running`, `${n.ended} ended`, n.unknown && `${n.unknown} not known`].filter(Boolean).join(" · ");
+  }
+
+  const pure = { mergeProcs, procRows, procWords, forest, flatten, stripRows, tally, tallyWords, tookOf, duration, pair, merge, inOrder, size };
   if (typeof module === "object" && module.exports) { module.exports = pure; return; }
 
   const LOG_CAP = 500;
-  const agentsOf = new Map(), agentRevs = new Map(), folds = new Map(), strips = new Set(), openCalls = new Set();
+  const agentsOf = new Map(), agentRevs = new Map(), folds = new Map(), openCalls = new Set();
   let view = null, asked = "", log = null, queued = false, deferred = false, globalRev = 0, clearRev = 0, entrySeq = 0, anyShown = false, hasRunning = false;
   const has = (id) => !!agentsOf.get(String(id))?.size;
   const bumpTask = (id) => {
@@ -68,7 +128,7 @@
     for (const m of agentsOf.values()) for (const a of m.values()) if (a.state === "running" && a.started) { hasRunning = true; return; }
   };
   const later = () => {
-    if (typeof copyOnSelect === "object" && copyOnSelect.holding?.()) { deferred = true; return; }
+    if (typeof selectHold === "object" && selectHold.holding?.()) { deferred = true; return; }
     if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; paint(); }); }
   };
   const flushDeferred = () => { if (deferred) { deferred = false; later(); } };
@@ -96,7 +156,8 @@
   }
 
   function receive(m) {
-    if (m.type === "agentsClear") { agentsOf.clear(); agentRevs.clear(); globalRev += 1; clearRev += 1; hasRunning = false; later(); return; }
+    if (m.type === "processes") { takeProcs(m); return; }
+    if (m.type === "agentsClear") { procsOf.clear(); agentsOf.clear(); agentRevs.clear(); globalRev += 1; clearRev += 1; hasRunning = false; later(); return; }
     const id = String(m.id);
     if (m.type === "agents") {
       const had = has(id), kept = m.reset ? new Map() : agentsOf.get(id) || new Map();
@@ -121,20 +182,22 @@
   function prune(ids) {
     for (const k of [...agentsOf.keys()]) if (!ids.has(k)) agentsOf.delete(k);
     for (const k of [...agentRevs.keys()]) if (!ids.has(k)) agentRevs.delete(k);
-    for (const k of [...strips.values()]) if (!ids.has(k)) strips.delete(k);
     for (const k of [...folds.keys()]) {
       const tid = k.startsWith("#") ? k.slice(1) : k.split(":")[0];
       if (!ids.has(tid)) folds.delete(k);
     }
     recomputeRunning();
   }
-  const reset = () => { agentsOf.clear(); agentRevs.clear(); folds.clear(); strips.clear(); openCalls.clear(); view = null; log = null; asked = ""; globalRev += 1; clearRev += 1; deferred = false; anyShown = false; hasRunning = false; };
+  const reset = () => { procsOf.clear(); procsAsked = ""; procsAll.clear(); procTicks = false; agentsOf.clear(); agentRevs.clear(); folds.clear(); openCalls.clear(); view = null; log = null; asked = ""; globalRev += 1; clearRev += 1; deferred = false; anyShown = false; hasRunning = false; };
 
   const stateIcon = (s) => el("span", { cls: `sti ${s.cls}`, title: s.tip ? `${s.word}. ${s.tip}` : s.word }, icon(s.icon));
   const lineMarks = (r) => (r.lines.length || !r.root ? el("span", { cls: "ag-g", attr: { "aria-hidden": "true" } }, r.lines.map((on) => el("i", { cls: on ? "v" : "" })), el("i", { cls: r.last ? "b last" : "b" })) : null);
   const tookEl = (a) => el("span", { cls: "ag-took", text: tookOf(a), title: a.started ? `Started ${stamp(a.started * 1000)}${a.ended ? `, ended ${stamp(a.ended * 1000)}` : ""}` : "", data: a.state === "running" && a.started ? { agSince: String(a.started) } : {} });
   const plural = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
   const modelOf = (a) => [modelName({ provider: a.provider, model: a.model || "" }), a.effort ? effortName(a.provider, a.effort) : ""].filter(Boolean).join(" · ");
+
+  // Programs that are not providers of this board can still be asked by one of its sessions.
+  const cliName = (a) => ({ gemini: "Gemini", copilot: "Copilot", opencode: "OpenCode", cursor: "Cursor" })[a.provider] || providerLabel(a);
 
   function rowEl(row, full) {
     const n = row.node, a = n.agent, t = n.sub;
@@ -146,49 +209,137 @@
           statusIcon(columnOf(t)), el("span", { cls: "ag-main" }, el("span", { cls: "ag-t" }, el("b", { text: `#${t.id}` }), ` ${t.title}`), full && t.doing ? el("span", { cls: "ag-doing", text: t.doing.text }) : null),
           full ? el("span", { cls: "ag-facts", text: [providerLabel(t), agentModel(t)].filter(Boolean).join(" · ") }) : null, el("span", { cls: "ag-took", text: word })), full ? cardStopButton(t) : null);
     }
-    const s = stateOf(a), work = a.state === "running", facts = [PLAIN.has(a.role) ? "" : a.role, full ? modelOf(a) : "", full && a.steps != null && !a.group ? plural(a.steps, "step") : "", row.open || !n.kids.length ? "" : `${size(n.kids)} under it`].filter(Boolean).join(" · ");
+    const s = stateOf(a), work = a.state === "running", facts = [PLAIN.has(a.role) ? "" : a.role, a.cli && full ? "command" : "", full || a.cli ? modelOf(a) || cliName(a) : "", full && a.steps != null && !a.group ? plural(a.steps, "step") : "", row.open || !n.kids.length ? "" : `${size(n.kids)} under it`].filter(Boolean).join(" · ");
     return el("li", { cls: `ag-row ${s.cls}${a.group ? " ag-group" : ""}`, data: { provider: a.provider } }, lineMarks(row), fold,
-      el("button", { type: "button", cls: "ag-open", title: [a.title, s.word, a.role, modelOf(a), a.doing].filter(Boolean).join("\n"), data: { focusKey: `ag:${n.key}` }, onclick: (e) => { e.stopPropagation(); show(n.task, a.id); } },
-        stateIcon(s), el("span", { cls: "ag-main" }, el("span", { cls: "ag-t", text: a.title }), work && a.doing ? el("span", { cls: "ag-doing", text: a.doing }) : null),
+      el("button", { type: "button", cls: "ag-open", title: [a.title, s.word, a.cli ? "A provider’s program that the session ran as a command" : a.role, modelOf(a), a.doing].filter(Boolean).join("\n"), data: { focusKey: `ag:${n.key}` }, onclick: (e) => { e.stopPropagation(); show(n.task, a.id); } },
+        stateIcon(s), a.cli ? el("span", { cls: "sti", attr: { "aria-hidden": "true" } }, icon("term")) : null, el("span", { cls: "ag-main" }, el("span", { cls: "ag-t", text: a.title }), work && a.doing ? el("span", { cls: "ag-doing", text: a.doing }) : null),
         facts ? el("span", { cls: "ag-facts", text: facts }) : null, work ? null : el("span", { cls: "ag-word", text: s.word }), a.group && !a.started ? null : tookEl(a)));
   }
   const rowSig = (r, full) => { const n = r.node, a = n.agent; return `${full ? 1 : 0}${r.open ? 1 : 0}${r.last ? 1 : 0}${r.root ? 1 : 0}${r.lines.map((v) => (v ? 1 : 0)).join("")}|${size(n.kids)}|${modelsRev}|${a ? JSON.stringify([a.title, a.role, a.state, a.doing, a.steps, a.model, a.effort, a.ended]) : `${taskSig(n.sub)}|${state.command}`}`; };
   const drawRows = (list, rows, full) => reconcileKeyed(list, rows, (r) => r.node.key, (r) => rowSig(r, full), (r) => rowEl(r, full));
   const opener = (total) => (n) => folds.get(n.key) ?? (total <= SHORT || n.kids.some((k) => k.work));
 
-  const strip = (t) => el("div", { cls: "ag-strip", hidden: true, data: { agents: t.id } });
-  function paintStrip(node) {
-    const id = node.dataset.agents, own = agentsOf.get(id), rev = `${agentRevs.get(id) || 0}|${modelsRev}`;
-    if (!own?.size) {
-      if (!node.hidden) { node.hidden = true; node.replaceChildren(); node._ag = null; }
-      node._agRev = rev;
-      return;
-    }
-    if (node._agRev === rev && !node.hidden && node._ag && node.contains(node._ag.head)) return;
-    node.hidden = false; node._agRev = rev;
-    if (!node._ag || !node.contains(node._ag.head)) {
-      const head = el("button", { type: "button", cls: "ag-head", data: { focusKey: `ags:${id}` }, onclick: (e) => { e.stopPropagation(); strips[strips.has(id) ? "delete" : "add"](id); bumpTask(id); paint(); } }), list = el("ul", { cls: "ag-rows", ariaLabel: "Agents" });
-      node.replaceChildren(head, list); node._ag = { head, list, text: "" };
-    }
-    const { head, list } = node._ag, whole = strips.has(id), nodes = forest(agentsOf, id), n = tally(own.values());
-    const compact = node.closest(".op-row, .st-task");
-    let rows = whole ? flatten(nodes, { open: opener(size(nodes)) }) : compact ? [] : flatten(nodes, { pick: (k) => k.work });
-    const left = whole ? 0 : rows.filter((r) => !r.node.kids.length).length - rows.slice(0, STRIP).filter((r) => !r.node.kids.length).length;
-    if (!whole) rows = rows.slice(0, STRIP);
-    const label = `${tallyWords(n)}${left > 0 ? ` · ${left} more at work` : ""}`, key = `${label}|${whole}`;
-    if (node._ag.text !== key) { node._ag.text = key; head.replaceChildren(icon(whole ? "down" : "right"), icon("branch"), el("span", { text: label })); head.title = whole ? (compact ? "Collapse agents" : "Show only the agents at work") : "Show every agent this session started"; setAttr(head, "aria-expanded", String(whole)); }
-    drawRows(list, rows, false);
+  // `nest` says where a card's subtasks have cards of their own: "lane", when they have its status and
+  // follow it, or "card", when they are all drawn inside it. Those are counted here and not listed twice.
+  const strip = (t, nest = "lane") => el("div", { cls: "ag-strip", hidden: true, data: { agents: t.id, nest } });
+  const chosen = (id) => boardUi.subtasks[id];
+  const headOf = (id) => el("button", { type: "button", cls: "ag-head", data: { focusKey: `ags:${id}` }, onclick: (e) => { e.stopPropagation(); setSubtasksOpen(id, e.currentTarget.getAttribute("aria-expanded") !== "true"); } });
+  function drawHead(head, label, open) {
+    const key = `${label}|${open}`; if (head._key === key) return;
+    head._key = key; head.replaceChildren(icon(open ? "down" : "right"), icon("branch"), el("span", { text: label }));
+    head.title = open ? "Collapse its subtasks" : "Expand its subtasks"; setAttr(head, "aria-expanded", String(open));
   }
-  const section = (t) => (!has(t.id) && !(state.tasks || []).some((k) => k.parentId === t.id) ? null : el("ul", { cls: "ag-rows ag-tree", ariaLabel: "Agents and subtasks", data: { agentsTree: t.id } }));
+  function subtreeSig(id, seen = new Set()) {
+    if (!id || seen.has(id)) return "";
+    seen.add(id);
+    const t = renderTasksById.get(id), kids = renderKidsByParent.get(id);
+    let out = `${agentRevs.get(id) || 0}:${t ? taskSig(t) : ""}`;
+    if (kids) for (const k of kids) out += `,${subtreeSig(k.id, seen)}`;
+    return out;
+  }
+  function paintStrip(node) {
+    const id = node.dataset.agents, subSig = has(id) || renderKidsByParent.has(id) ? subtreeSig(id) : "";
+    const rev = `${clearRev}|${modelsRev}|${chosen(id)}|${state.command || ""}|${subSig}`;
+    if (node._agRev === rev && (node.hidden || (node._ag && node.contains(node._ag.head)))) return;
+    node._agRev = rev;
+    const nodes = subSig ? forest(agentsOf, id, renderKidsByParent) : [];
+    if (!nodes.length) { if (!node.hidden) { node.hidden = true; node.replaceChildren(); node._ag = null; } return; }
+    node.hidden = false;
+    if (!node._ag || !node.contains(node._ag.head)) {
+      const head = headOf(id), list = el("ul", { cls: "ag-rows", ariaLabel: "Subtasks" }), all = el("button", { type: "button", cls: "link ag-all", title: "Show every subtask, finished ones too", data: { focusKey: `aga:${id}` }, onclick: (e) => { e.stopPropagation(); setSubtasksOpen(id, chosen(id) === 1 ? null : true); } });
+      node.replaceChildren(head, list, all); node._ag = { head, list, all };
+    }
+    const { head, list, all } = node._ag, own = renderTasksById.get(id), here = own && columnOf(own), n = tally(nodes, columnOf);
+    const nested = (k) => !!k.sub && (node.dataset.nest === "card" || columnOf(k.sub) === here), listed = nodes.filter((k) => !nested(k)), total = size(listed);
+    const nestedDone = nodes.filter((k) => nested(k) && columnOf(k.sub) === "done").length;
+    const nestedActive = nodes.length - listed.length - nestedDone;
+    const nestedShown = node.dataset.nest === "card" ? nestedActive : (nodes.length - listed.length);
+    const compact = !!node.closest(".op-row, .st-task"), pick = chosen(id);
+    const rows = stripRows(listed, { pick, compact, total, open: opener(total), statusOf: columnOf });
+    const open = pick === 1 || (pick !== 0 && (rows.length > 0 || nestedShown > 0));
+    drawHead(head, tallyWords(n), open);
+    drawRows(list, rows, false);
+    const activeCount = stripRows(listed, { pick: undefined, compact: false, total, statusOf: columnOf }).length;
+    const hasEnded = total > activeCount || (node.dataset.nest === "card" && nestedDone > 0);
+    if (pick === 1 && !compact && hasEnded && (activeCount > 0 || nestedActive > 0)) {
+      all.hidden = false; setText(all, "Hide ended"); all.title = "Show only active subtasks";
+    } else {
+      all.hidden = pick !== undefined || !open || (!hasEnded && rows.length >= total);
+      setText(all, `Show all ${n.all}`); all.title = "Show every subtask, finished ones too";
+    }
+  }
+  const section = (t) => {
+    if (!has(t.id) && !renderKidsByParent.has(t.id)) return null;
+    return el("div", { cls: "ag-strip ag-whole" }, headOf(t.id), el("ul", { cls: "ag-rows ag-tree", ariaLabel: "Subtasks", data: { agentsTree: t.id } }));
+  };
   const findNode = (nodes, key) => { for (const n of nodes) { const hit = n.key === key ? n : findNode(n.kids, key); if (hit) return hit; } return null; };
   function paintTree(list) {
     const id = list.dataset.agentsTree, under = list.dataset.under || "";
-    const rev = `${clearRev}|${agentRevs.get(id) || 0}|${modelsRev}|${under ? "" : (state.command || "")}`;
-    if (list._agRev === rev && (under || list._agTasksRev === boardTasksRev)) return;
-    list._agRev = rev; if (!under) list._agTasksRev = boardTasksRev;
-    let nodes = forest(agentsOf, id, under ? null : state.tasks || []); if (under) nodes = findNode(nodes, `${id}:${under}`)?.kids || [];
+    const rev = `${clearRev}|${agentRevs.get(id) || 0}|${modelsRev}|${under ? "" : `${chosen(id)}|${state.command || ""}|${subtreeSig(id)}`}`;
+    if (list._agRev === rev) return;
+    list._agRev = rev;
+    let nodes = forest(agentsOf, id, under ? null : renderKidsByParent); if (under) nodes = findNode(nodes, `${id}:${under}`)?.kids || [];
     drawRows(list, flatten(nodes, { open: opener(size(nodes)) }).map((r) => ({ ...r, root: false })), true);
+    const head = under ? null : list.parentNode?.querySelector(":scope > .ag-head");
+    if (head) { const open = chosen(id) !== 0; drawHead(head, tallyWords(tally(nodes, columnOf)), open); list.hidden = !open; }
     const sec = list.closest(".ag-kids"); if (sec) sec.hidden = !nodes.length;
+  }
+
+  // Nothing is drawn, and nothing ticks, while the section is collapsed or no card is open.
+  const PROC_ICON = { asks: "sparkle", provider: "sparkle" };
+  const procsOf = new Map(), procsAll = new Set();
+  let procTicks = false, procsQueued = false;
+  function takeProcs(m) {
+    const id = String(m.id);
+    procsOf.set(id, mergeProcs(procsOf.get(id), m));
+    if (typeof selectHold === "object" && selectHold.holding?.()) { deferred = true; return; }
+    if (!procsQueued && openProcs().length) { procsQueued = true; requestAnimationFrame(() => { procsQueued = false; paintProcs(); }); }
+  }
+  // Only the lists that are unfolded are read and sent.
+  let procsAsked = "";
+  function askProcs() {
+    const open = new Set(openProcs().map((n) => n.dataset.procs)), ids = [...open].map(Number).sort((a, b) => a - b), key = ids.join(",");
+    if (key === procsAsked) return;
+    procsAsked = key; send("procs", { ids });
+    for (const id of [...procsOf.keys()]) if (!open.has(id)) procsOf.delete(id);
+    for (const id of [...procsAll]) if (!open.has(id)) procsAll.delete(id);
+  }
+  const procSection = (id) => el("div", { cls: "ag-procs", data: { procs: id } });
+  // Opening the section draws it; closing it drops what was drawn.
+  const watchProcs = (sec) => { sec?.addEventListener("toggle", paintProcs, true); return sec; };
+  const isOpenProc = (n) => !n.closest("details:not([open])");
+  const openProcs = () => [...boardRoot.querySelectorAll("[data-procs]")].filter(isOpenProc);
+  function procEl(r) {
+    const p = r.node.agent, ended = p.state === "ended", failed = ended && p.exit != null && p.exit !== 0, s = p.state === "running" ? STATE.running : failed ? STATE.failed : ended ? STATE.completed : STATE.quiet;
+    const from = p.started / 1000, took = p.state === "running" ? duration(Date.now() / 1000 - from) : p.ended ? duration((p.ended - p.started) / 1000) : "";
+    return el("li", { cls: `ag-row ${s.cls}` }, lineMarks(r), el("div", { cls: "ag-open", title: [p.command || p.program, `Process ${p.pid}`, p.started ? `Started ${stamp(p.started)}` : ""].filter(Boolean).join("\n") },
+      el("span", { cls: `sti ${s.cls}` }, icon(failed ? "alert" : PROC_ICON[p.kind] || "term")), el("span", { cls: "ag-main" }, el("span", { cls: "ag-t", text: p.doing || p.program || "" })),
+      p.shared ? el("span", { cls: "ag-facts", text: "shared with the panel", title: "The panel's server runs several conversations, so this may belong to another one" }) : null,
+      failed ? el("span", { cls: "ag-word", text: `exit ${p.exit}` }) : p.state === "running" || ended ? null : el("span", { cls: "ag-word", text: "not known", title: "It is not known whether this still runs" }),
+      p.started && took ? el("span", { cls: "ag-took", text: took, data: p.state === "running" ? { agSince: String(from) } : {} }) : null));
+  }
+  const procSig = (r) => { const p = r.node.agent; return JSON.stringify([r.last, r.lines, p.doing, p.command, p.state, p.exit, p.ended, p.shared]); };
+  function paintProcs() {
+    procTicks = false;
+    askProcs();
+    for (const n of boardRoot.querySelectorAll("[data-procs]")) {
+      const id = n.dataset.procs, all = procsAll.has(id), kept = procsOf.get(id);
+      if (!kept || !isOpenProc(n)) { if (n._procs) { n._procs = null; n.replaceChildren(); } continue; }
+      if (n._procs?.kept !== kept || n._procs.all !== all) {
+        if (!n._procs) {
+          const words = el("span", {}), more = el("button", { type: "button", cls: "link", title: "Show or leave out the processes that have ended", data: { focusKey: `prs:${id}` }, onclick: () => { if (!procsAll.delete(id)) procsAll.add(id); paintProcs(); } });
+          n._procs = { words, more, list: el("ul", { cls: "ag-rows ag-tree", ariaLabel: "Processes" }), note: el("p", { cls: "muted" }) };
+          n.replaceChildren(el("div", { cls: "pr-head" }, words, more), n._procs.note, n._procs.list);
+        }
+        const d = n._procs, rows = procRows(kept.rows, all); d.kept = kept; d.all = all;
+        d.running = rows.some((r) => r.node.agent.state === "running");
+        setText(d.words, procWords(kept)); d.words.parentNode.hidden = !kept.watched && !kept.rows.size;
+        setText(d.more, all ? "Hide ended" : "Show ended"); d.more.hidden = !all && !kept.hidden && ![...kept.rows.values()].some((p) => p.state !== "running");
+        setText(d.note, !kept.watched ? "This session started before processes were recorded, or on a version without it." : all && kept.hidden ? `${kept.hidden} more that ended are left out.` : ""); d.note.hidden = !d.note.textContent;
+        d.list.hidden = !rows.length; reconcileKeyed(d.list, rows, (r) => r.node.key, procSig, procEl);
+      }
+      if (n._procs.running) procTicks = true;
+    }
   }
 
   const viewed = () => (view && boardUi.sel === view.id ? view : null);
@@ -225,7 +376,7 @@
       keepFocus(() => head.replaceChildren(
         el("div", { cls: "ag-crumbs", attr: { role: "navigation" }, ariaLabel: "Who started it" }, crumbs(id, agent)),
         el("h2", { cls: "d-title", text: a?.title || "This agent is no longer there" }),
-        ...(a ? [el("div", { cls: "d-meta" }, el("span", { cls: `pill ${s.cls}`, title: s.tip || s.word }, icon(s.icon), s.word), a.group ? null : agentTag({ provider: a.provider, model: a.model || "", effort: a.effort || "" }, "short"), el("div", { cls: "chips" }, [a.role, a.steps != null && !a.group ? plural(a.steps, "step") : ""].filter(Boolean).map((c) => chipEl(c))), tookEl(a)), a.state === "running" && a.doing ? el("p", { cls: "ln live" }, el("span", { text: a.doing })) : null] : []).filter(Boolean)));
+        ...(a ? [el("div", { cls: "d-meta" }, el("span", { cls: `pill ${s.cls}`, title: s.tip || s.word }, icon(s.icon), s.word), a.group ? null : agentTag({ provider: a.provider, model: a.model || "", effort: a.effort || "" }, "short"), el("div", { cls: "chips" }, [a.cli ? "Command" : a.role, a.steps != null && !a.group ? plural(a.steps, "step") : ""].filter(Boolean).map((c) => chipEl(c))), tookEl(a)), a.state === "running" && a.doing ? el("p", { cls: "ln live" }, el("span", { text: a.doing })) : null] : []).filter(Boolean)));
     }
     node.querySelector(".ag-work").hidden = !!a && !a.record; paintLog(node.querySelector(".ag-log"), id, agent);
   }
@@ -266,13 +417,15 @@
     if (view && !viewed()) leave();
     const want = view ? `${view.id}:${view.agent}` : "";
     if (want !== asked) { asked = want; send("agentOpen", view ? { id: Number(view.id), agent: view.agent } : {}); }
-    if (agentsOf.size || anyShown) {
+    if (agentsOf.size || renderKidsByParent.size || anyShown) {
+      anyShown = true;
       for (const n of boardRoot.querySelectorAll("[data-agents]")) paintStrip(n);
-      if (!agentsOf.size) anyShown = false;
+      if (!agentsOf.size && !renderKidsByParent.size) anyShown = false;
     }
     if (boardUi.sel) for (const n of boardRoot.querySelectorAll("[data-agents-tree]")) paintTree(n);
+    paintProcs();
     if (view) for (const n of boardRoot.querySelectorAll(".ag-card")) paintCard(n);
   }
-  const tick = () => { if (document.hidden || !hasRunning) return; const now = Date.now() / 1000; for (const n of boardRoot.querySelectorAll("[data-ag-since]")) setText(n, duration(now - Number(n.dataset.agSince))); };
-  root.BoardAgents = { ...pure, receive, reset, prune, flushDeferred, paint, tick, strip, section, card, sig, leave, show, has };
+  const tick = () => { if (document.hidden || !(hasRunning || procTicks)) return; const now = Date.now() / 1000; for (const n of boardRoot.querySelectorAll("[data-ag-since]")) setText(n, duration(now - Number(n.dataset.agSince))); };
+  root.BoardAgents = { ...pure, receive, reset, prune, flushDeferred, paint, tick, strip, procSection, watchProcs, section, card, sig, leave, show, has };
 })(typeof globalThis !== "undefined" ? globalThis : this);

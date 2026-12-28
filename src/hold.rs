@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -57,7 +57,7 @@ pub struct Ready { pub ok: bool, #[serde(default)] pub id: u32, #[serde(default)
 enum Msg {
     Output(Vec<u8>), Closed, Exited(Option<i32>), Leave(u64), Input(Vec<u8>), Resize(u16, u16),
     Join { id: u64, to: SyncSender<Vec<u8>>, cols: u16, rows: u16, frames: bool, history: usize },
-    Screen(usize, Sender<String>), Stop(Sender<Result<(), String>>),
+    Screen(usize, Sender<String>), Stop(Sender<Result<(), String>>, Receiver<()>),
 }
 
 #[derive(Default)]
@@ -169,11 +169,8 @@ fn history(parser: &mut vt100::Parser, wanted: usize) -> Vec<u8> {
             if out.len() > MAX_HISTORY_BYTES {
                 // Keep the most recent lines by trimming from the front at a newline boundary.
                 let drop_at = out.len() - MAX_HISTORY_BYTES;
-                if let Some(nl) = out[drop_at..].iter().position(|&b| b == b'\n') {
-                    out.drain(..drop_at + nl + 1);
-                } else {
-                    out.drain(..drop_at);
-                }
+                let cut = out[drop_at..].iter().position(|&b| b == b'\n').map_or(drop_at, |nl| drop_at + nl + 1);
+                out.drain(..cut);
             }
         }
         offset -= take;
@@ -197,13 +194,9 @@ fn ask_main<T>(main: &SyncSender<Msg>, msg: impl FnOnce(Sender<T>) -> Msg) -> Op
 /// so unauthenticated connections can never allocate beyond [`PRE_AUTH_LIMIT`].
 fn prefix_has_valid_token(prefix: &str, expected: &str) -> bool {
     let Some(pos) = prefix.find("\"token\"") else { return false };
-    let rest = prefix[pos + 7..].trim_start();
-    let Some(rest) = rest.strip_prefix(':') else { return false };
-    let rest = rest.trim_start();
-    let Some(rest) = rest.strip_prefix('"') else { return false };
+    let Some(rest) = prefix[pos + 7..].trim_start().strip_prefix(':').map(str::trim_start).and_then(|s| s.strip_prefix('"')) else { return false };
     let Some(end) = rest.find('"') else { return false };
-    let candidate = &rest[..end];
-    !candidate.contains('\\') && wire::ct_eq(candidate.as_bytes(), expected.as_bytes())
+    !rest[..end].contains('\\') && wire::ct_eq(rest[..end].as_bytes(), expected.as_bytes())
 }
 
 fn handle_client(
@@ -264,7 +257,13 @@ fn handle_client(
             send_reply(&mut link, res);
         }
         "screen" => { send_reply(&mut link, ask_main(main, |to| Msg::Screen(usize::from(req.rows.max(1)), to)).ok_or_else(ended)); }
-        "stop" => { send_reply(&mut link, ask_main(main, Msg::Stop).unwrap_or_else(|| Err(ended())).map(|()| String::new())); }
+        "stop" => {
+            // The session's process ends soon after it agrees to stop. It waits for this to be dropped, so that
+            // whoever asked reads the answer and not a closed pipe.
+            let (answering, answered) = mpsc::channel();
+            send_reply(&mut link, ask_main(main, |to| Msg::Stop(to, answered)).unwrap_or_else(|| Err(ended())).map(|()| String::new()));
+            drop(answering);
+        }
         "attach" => {
             if attach_active.fetch_add(1, Ordering::AcqRel) >= MAX_ATTACH_CLIENTS {
                 attach_active.fetch_sub(1, Ordering::AcqRel);
@@ -338,12 +337,8 @@ fn serve(listener: Listener, token: SecretToken, main: SyncSender<Msg>) {
         }
         next_id += 1;
         let slot = SlotGuard(Arc::clone(&control_active));
-        let (id, token, main, type_tx, attach_active) = (
-            next_id, Arc::clone(&token), main.clone(), type_tx.clone(), Arc::clone(&attach_active),
-        );
-        thread::spawn(move || {
-            handle_client(stream, id, &token.0, &main, &type_tx, slot, &attach_active);
-        });
+        let (id, token, main, type_tx, attach_active) = (next_id, Arc::clone(&token), main.clone(), type_tx.clone(), Arc::clone(&attach_active));
+        thread::spawn(move || handle_client(stream, id, &token.0, &main, &type_tx, slot, &attach_active));
     }
 }
 
@@ -351,7 +346,7 @@ struct Session {
     master: Option<Box<dyn MasterPty + Send>>, writer: Option<Box<dyn Write + Send>>,
     killer: Box<dyn ChildKiller + Send + Sync>, child_pid: u32, child_start: Option<u64>,
     parser: vt100::Parser, questions: Questions, clients: Vec<(u64, SyncSender<Vec<u8>>)>,
-    endpoint: Endpoint,
+    endpoint: Endpoint, _watching: Option<crate::procs::Watching>,
 }
 
 impl Drop for Session {
@@ -421,11 +416,7 @@ impl Session {
             let (row, col) = self.parser.screen().cursor_position();
             self.input(format!("\x1b[{};{}R", row + 1, col + 1).as_bytes());
         }
-        if !shown.is_empty() {
-            for chunk in shown.chunks(wire::CHUNK) {
-                self.tell(framed(wire::OUTPUT, chunk));
-            }
-        }
+        if !shown.is_empty() { for chunk in shown.chunks(wire::CHUNK) { self.tell(framed(wire::OUTPUT, chunk)); } }
     }
 }
 
@@ -455,6 +446,7 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
     let follower = plan.map(|p| p.follow(&db.project, claim.id, claim.attempt));
 
     let (started_at, mut code, mut exited, mut closed) = (Instant::now(), None, None::<Instant>, false);
+    let mut answers: Vec<Receiver<()>> = Vec::new();
     loop {
         let msg = match exited {
             None => inbox.recv().ok(),
@@ -487,17 +479,26 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
             Some(Msg::Input(b)) => session.input(&b),
             Some(Msg::Resize(c, r)) => session.resize(c, r),
             Some(Msg::Screen(n, to)) => { let _ = to.send(text(&mut session.parser, n)); }
-            Some(Msg::Stop(to)) => {
+            Some(Msg::Stop(to, answered)) => {
                 let res = db.stopping(&claim).map_err(|e| format!("{e:#}"));
                 if res.is_ok() { session.kill_tree(exited.is_none()); session.close_pty(); }
                 let _ = to.send(res);
+                answers.push(answered);
             }
         }
     }
+    let until = Instant::now() + Duration::from_secs(2);
+    for answered in answers { let _ = answered.recv_timeout(until.saturating_duration_since(Instant::now())); }
     drop(follower);
     if code.unwrap_or(1) != 0 && started_at.elapsed() <= STARTUP_BILLING_WINDOW {
         let began: Option<i64> = db.conn().query_row("SELECT began FROM tasks WHERE id=?1 AND attempt=?2", rusqlite::params![claim.id, claim.attempt], |r| r.get(0)).ok().flatten();
-        if began.is_none() { let _ = crate::session::start_failed(db, claim.id, text(&mut session.parser, 200).as_bytes(), code); }
+        if began.is_none() {
+            let shown = text(&mut session.parser, 200);
+            let billing = crate::session::start_failed(db, claim.id, shown.as_bytes(), code);
+            if let (Ok(None), Some(last)) = (billing, shown.lines().map(str::trim).rfind(|l| !l.is_empty())) {
+                let _ = db.stepped(claim.id, claim.attempt, &crate::board::Step { text: format!("Did not start. Its program said: {}", last.chars().take(300).collect::<String>()), fold: None });
+            }
+        }
     }
     db.finished(&claim, code)?;
     if let Some(name) = &spec.session { db.forget_failed(claim.id, name)?; }
@@ -533,13 +534,7 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Resul
         return Err(err);
     }
     let plan = spec.attempt.and_then(|_| heard::Plan::new(db, claim.id, &spec.args, &cwd));
-    let mut child = match pair.slave.spawn_command(cmd) {
-        Ok(c) => c,
-        Err(err) => {
-            wire::cleanup_endpoint(&endpoint);
-            return Err(err).with_context(|| format!("Unable to start {}", spec.program));
-        }
-    };
+    let mut child = pair.slave.spawn_command(cmd).map_err(|err| { wire::cleanup_endpoint(&endpoint); err }).with_context(|| format!("Unable to start {}", spec.program))?;
     drop(pair.slave);
     let (killer, pid) = (child.clone_killer(), child.process_id().unwrap_or(0));
     let child_start = if pid > 0 { crate::program::process_start(pid) } else { None };
@@ -552,6 +547,7 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Resul
             Err(_) => thread::sleep(Duration::from_millis(50 * (retry + 1))),
         }
     }
+    let watching = crate::procs::watch(db, claim.id, claim.attempt, pid, false);
     let to = main.clone();
     thread::spawn(move || {
         let mut buf = [0u8; 16384];
@@ -572,5 +568,5 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Resul
     });
     let (to, token) = (main.clone(), SecretToken(endpoint.token.clone()));
     thread::spawn(move || serve(listener, token, to));
-    Ok((Session { master: Some(pair.master), writer: Some(writer), killer, child_pid: pid, child_start, parser: vt100::Parser::new(cells(size.rows), cells(size.cols), 5000), questions: Questions::default(), clients: Vec::new(), endpoint }, plan))
+    Ok((Session { master: Some(pair.master), writer: Some(writer), killer, child_pid: pid, child_start, _watching: watching, parser: vt100::Parser::new(cells(size.rows), cells(size.cols), 5000), questions: Questions::default(), clients: Vec::new(), endpoint }, plan))
 }

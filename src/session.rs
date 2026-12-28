@@ -131,13 +131,29 @@ fn ignored_in_the_way(project: &Path, branch: &str) -> Vec<String> {
         g.ask(&args).unwrap_or_default().split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect()
     };
     let absent: std::collections::HashSet<String> = list("--diff-filter=A", &["HEAD", branch]).into_iter().collect();
-    let mut found: Vec<String> = list("--diff-filter=d", &[&format!("HEAD...{branch}")]).into_iter().filter(|p| absent.contains(p)).filter_map(|path| {
+    let mut seen = std::collections::HashSet::new();
+    let candidates: Vec<String> = list("--diff-filter=d", &[&format!("HEAD...{branch}")]).into_iter().filter(|p| absent.contains(p)).filter_map(|path| {
         // What is there now may be a file where the branch has a folder.
         let ends = path.match_indices('/').map(|(at, _)| at).chain([path.len()]);
         ends.map(|end| &path[..end]).find(|p| project.join(p).symlink_metadata().is_ok_and(|m| p.len() == path.len() || !m.is_dir())).map(str::to_owned)
-    }).filter(|p| g.ok(&["check-ignore", "-q", "--", p])).collect();
-    found.dedup();
-    found
+    }).filter(|p| seen.insert(p.clone())).collect();
+    if candidates.is_empty() { return Vec::new(); }
+    let mut cmd = g.cmd();
+    cmd.args(["check-ignore", "--stdin", "-z"]);
+    let stdin_data = candidates.join("\0").into_bytes();
+    let Ok(run) = crate::util::proc::run_with_timeout(&mut cmd, Some(&stdin_data), std::time::Duration::from_secs(15), 4 << 20) else {
+        return candidates.into_iter().filter(|p| g.ok(&["check-ignore", "-q", "--", p])).collect();
+    };
+    if run.timed_out || !matches!(run.exit_code, Some(0) | Some(1)) {
+        return candidates.into_iter().filter(|p| g.ok(&["check-ignore", "-q", "--", p])).collect();
+    }
+    if run.exit_code == Some(1) { return Vec::new(); }
+    let ignored: std::collections::HashSet<String> = String::from_utf8_lossy(&run.stdout)
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    candidates.into_iter().filter(|p| ignored.contains(p)).collect()
 }
 
 /// Merge a task's branch in the project folder itself, or leave that folder as it was.
@@ -196,10 +212,13 @@ pub fn checkout(project: &Path, claim: &Claim) -> Result<PathBuf> {
                 if before { ", and the branch that was already there is untouched" } else { "" }, String::from_utf8_lossy(&added.stderr).trim());
         }
     }
-    let worktree = attached(project, claim.id, &branch)?;
+    // A session that works on a pull request leaves its folder on that branch, and goes on there.
+    let worktree = own_folder(project, claim.id)?;
+    let own = Git::new(&worktree).ask(&["symbolic-ref", "--short", "HEAD"]).as_deref() == Some(branch.as_str());
+    ensure!(own || claim.attempt > 1, "Task #{}'s folder is not on {branch}, and the task has not run before", claim.id);
     // Safe turn-boundary sync: when resuming an existing clean worktree, bring in newer commits
     // from the project's branch only if a zero-touch merge-tree precheck shows zero conflicts.
-    if claim.attempt > 1 {
+    if own && claim.attempt > 1 {
         let _ = crate::conflicts::try_sync_clean_worktree(project, &worktree, &branch);
     }
     Ok(worktree)
@@ -337,19 +356,71 @@ fn dirty_summary(worktree: &Path) -> String {
     }
 }
 
-pub(crate) fn attached(project: &Path, id: u32, branch: &str) -> Result<PathBuf> {
+/// The task's folder, once it is known to be a checkout of this repository, on whatever branch it is.
+pub(crate) fn own_folder(project: &Path, id: u32) -> Result<PathBuf> {
     let worktree = folder(project, id);
     local_dir(&worktree)?;
     let shown = plain(&worktree);
     ensure!(worktree.join(".git").symlink_metadata().is_ok(), "Task #{id}'s worktree folder ({}) is missing its .git link (not a valid Git worktree). Inspect any leftover files there, remove the folder, and run  git worktree prune", shown.display());
     ensure!(top(&worktree)? == worktree && common(&worktree)? == common(project)?, "Task #{id}'s folder ({}) does not belong to this Git repository. Inspect it before retrying", shown.display());
-    let g = Git::new(&worktree);
+    Ok(worktree)
+}
+
+pub(crate) fn attached(project: &Path, id: u32, branch: &str) -> Result<PathBuf> {
+    let worktree = own_folder(project, id)?;
+    let (shown, g) = (plain(&worktree), Git::new(&worktree));
     let Some(actual) = g.ask(&["symbolic-ref", "--short", "HEAD"]) else {
         let sha = g.ask(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into());
-        bail!("Task #{id}'s worktree is in detached HEAD at {sha} instead of branch '{branch}' ({}). Switch it back with: git -C \"{}\" checkout {branch}", dirty_summary(&worktree), shown.display());
+        bail!("Task #{id}'s worktree is in detached HEAD at {sha} instead of branch '{branch}' ({}). Keep any commits made there first, with: git -C \"{}\" switch -c NAME", dirty_summary(&worktree), shown.display());
     };
-    ensure!(actual == branch, "Task #{id}'s worktree is checked out on branch '{actual}' instead of '{branch}' ({}). Switch it back with: git -C \"{}\" checkout {branch}", dirty_summary(&worktree), shown.display());
+    ensure!(actual == branch, "Task #{id}'s worktree is checked out on branch '{actual}' instead of '{branch}' ({}). With all of it committed there, switch it back with: git -C \"{}\" checkout {branch}", dirty_summary(&worktree), shown.display());
     Ok(worktree)
+}
+
+/// Where a session left its folder when that is not the task's own branch, as with a pull request's.
+pub(crate) struct Away { pub on: Option<String>, sha: String, unpushed: u32 }
+
+impl Away {
+    fn name(&self) -> String { self.on.clone().unwrap_or_else(|| format!("commit {}", self.sha.get(..8).unwrap_or(&self.sha))) }
+    /// What the user has to know about it: Finish and Discard deal with the task's own branch alone.
+    pub(crate) fn note(&self) -> String {
+        let left = match self.unpushed { 0 => "all of it is on a remote".to_owned(), 1 => "1 commit there is on no remote".to_owned(), n => format!("{n} commits there are on no remote") };
+        match &self.on {
+            Some(on) => format!("Its folder was on {on}, which is kept and was not merged; {left}"),
+            None => format!("Its folder was at {}, which another branch holds and which was not merged; {left}", self.name()),
+        }
+    }
+}
+
+/// `attached`, and also a folder that its session left on another branch, when nothing there can be
+/// lost with the folder: all of it is committed, and a branch holds the commits.
+pub(crate) fn attached_or_away(project: &Path, id: u32, branch: &str) -> Result<(PathBuf, Option<Away>)> {
+    let worktree = own_folder(project, id)?;
+    let g = Git::new(&worktree);
+    let on = g.ask(&["symbolic-ref", "--short", "HEAD"]);
+    if on.as_deref() == Some(branch) { return Ok((worktree, None)); }
+    let rebasing = git_dir_fast(&worktree).is_some_and(|d| ["rebase-merge", "rebase-apply"].iter().any(|n| d.join(n).exists()));
+    let clean = !rebasing && !midway(&worktree) && g.ask(&["status", "--porcelain"]).is_some_and(|s| s.is_empty());
+    let held = on.is_some() || g.ask(&["for-each-ref", "--count=1", "--contains", "HEAD", "--format=%(refname)", "refs/heads", "refs/remotes"]).is_some_and(|s| !s.is_empty());
+    let unpushed = g.ask(&["rev-list", "--count", "HEAD", "--not", "--remotes"]).and_then(|n| n.parse().ok());
+    match (g.ask(&["rev-parse", "HEAD"]), unpushed) {
+        (Some(sha), Some(unpushed)) if clean && held => Ok((worktree, Some(Away { on, sha, unpushed }))),
+        // Its error says where the folder is, and what is loose there.
+        _ => attached(project, id, branch).map(|w| (w, None)),
+    }
+}
+
+/// Put such a folder back on the task's own branch. A file that only the other branch ignores would
+/// count as the task's work there, so the folder then goes back to where it was.
+pub(crate) fn come_home(worktree: &Path, branch: &str, away: &Away) -> Result<()> {
+    let g = Git::new(worktree);
+    let switched = g.out(&["checkout", "-q", branch, "--"])?;
+    ensure!(switched.status.success(), "Git could not switch the task's folder from {} to {branch}\n{}", away.name(), said(&switched));
+    let loose = g.read(&["status", "--porcelain"])?;
+    if loose.is_empty() { return Ok(()); }
+    let back = match &away.on { Some(on) => g.out(&["checkout", "-q", on, "--"])?, None => g.out(&["checkout", "-q", "--detach", &away.sha])? };
+    ensure!(back.status.success(), "Git could not switch the task's folder back to {}\n{}", away.name(), said(&back));
+    bail!("{} ignores files that {branch} does not, so they would be taken for the task's work. Move or delete them in {}:\n{loose}", away.name(), plain(worktree).display())
 }
 
 pub fn merge_with_review(db: &mut Board, id: u32, verdict: Option<&str>, evidence: Option<&str>) -> Result<()> {
@@ -374,13 +445,17 @@ pub fn discard(db: &mut Board, id: u32, force: bool) -> Result<()> { discard_wit
 
 pub fn discard_with_review(db: &mut Board, id: u32, force: bool, verdict: Option<&str>, evidence: Option<&str>) -> Result<()> {
     let (branch, wt) = (settled(db, id)?, folder(&db.project, id));
-    let mut captured = false;
+    let (mut captured, mut left) = (false, None);
     if !clear_leftover(&db.project, id, &branch)? && wt.try_exists()? {
         let checked = if force {
             local_dir(&wt)?;
             ensure!(belongs_to_repo(&db.project, &wt)?, "Task #{id}'s folder ({}) is not a Git worktree of this repository. Inspect or remove it yourself", plain(&wt).display());
             wt.clone()
-        } else { attached(&db.project, id, &branch)? };
+        } else {
+            let (at, away) = attached_or_away(&db.project, id, &branch)?;
+            left = away.map(|a| a.note());
+            at
+        };
         let can_capture_before = force || (
             Git::new(&checked).ask(&["status", "--porcelain"]).is_some_and(|s| s.is_empty())
                 && (!branched(&db.project, &branch) || Git::new(&db.project).ok(&["merge-base", "--is-ancestor", &format!("refs/heads/{branch}"), "HEAD"]))
@@ -403,7 +478,7 @@ pub fn discard_with_review(db: &mut Board, id: u32, force: bool, verdict: Option
     if !captured {
         crate::horizon::capture_outcome_warn(db, id, "discarded", verdict, evidence, None);
     }
-    println!("Removed the folder and branch of task #{id}.");
+    println!("Removed the folder and branch of task #{id}.{}", left.map_or_else(String::new, |n| format!(" {n}.")));
     Ok(())
 }
 
@@ -523,10 +598,12 @@ pub fn run(db: &mut Board, chosen: Option<u32>, program: Program) -> Result<u8> 
     };
     if let Err(e) = db.running(&claim, child.id(), planned) { tell(&format!("Could not display the PID. Keeping this terminal attached until exit. {e}")); }
     record_pid_start(db, claim.id, claim.attempt, child.id());
+    let watching = crate::procs::watch(db, claim.id, claim.attempt, child.id(), false);
     let follower = heard.map(|p| p.follow(&db.project, claim.id, claim.attempt));
     let (code, end) = ending::wait(db, &claim, &mut child, true, |_| ())
         .map_err(|e| anyhow::anyhow!("Cannot confirm that the program stopped. Inspect task #{} before resolving it. {e}", claim.id))?;
     drop(follower);
+    drop(watching);
     match end {
         ending::End::Exited => db.finished(&claim, code)?,
         ending::End::Asked => {
@@ -560,6 +637,10 @@ pub fn run(db: &mut Board, chosen: Option<u32>, program: Program) -> Result<u8> 
 
 pub fn start(db: &mut Board, mut spec: Spec, detach: bool) -> Result<u8> {
     const MAX_HOLDERS_LOG_BYTES: u64 = 2 * 1024 * 1024;
+    // No window, a process group of its own, and out of the job of the panel whose session starts
+    // it: that job ends all it holds with the panel, and this task goes on after it.
+    #[cfg(windows)] const HOLDER_FLAGS: u32 = 0x0800_0000 | 0x200;
+    #[cfg(windows)] const BREAKAWAY: u32 = 0x0100_0000;
     let here = io::stdin().is_terminal() && io::stdout().is_terminal();
     (spec.cols, spec.rows) = tty::size().filter(|_| here).unwrap_or((120, 40));
     (spec.program, spec.args) = program::line(Path::new(&spec.program), &spec.args)?;
@@ -577,7 +658,7 @@ pub fn start(db: &mut Board, mut spec: Spec, detach: bool) -> Result<u8> {
     #[cfg(windows)]
     {
         use std::os::windows::{io::AsRawHandle, process::CommandExt};
-        holder.creation_flags(0x0800_0000 | 0x200);
+        holder.creation_flags(HOLDER_FLAGS | BREAKAWAY);
         #[link(name = "kernel32")] extern "system" { fn SetHandleInformation(h: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32; }
         for h in [io::stdin().as_raw_handle(), io::stdout().as_raw_handle(), io::stderr().as_raw_handle()] {
             // SAFETY: this process's own standard handles; missing ones are ignored.
@@ -590,7 +671,15 @@ pub fn start(db: &mut Board, mut spec: Spec, detach: bool) -> Result<u8> {
         // SAFETY: setsid is async-signal-safe and touches nothing shared with the parent.
         unsafe { holder.pre_exec(|| { libc::setsid(); Ok(()) }); }
     }
-    let mut holder = holder.spawn().context("Could not start the session holder")?;
+    #[cfg(windows)]
+    let spawned = holder.spawn().or_else(|e| {
+        use std::os::windows::process::CommandExt;
+        // Access denied: a job around this command lets nothing leave it.
+        if e.raw_os_error() == Some(5) { holder.creation_flags(HOLDER_FLAGS).spawn() } else { Err(e) }
+    });
+    #[cfg(not(windows))]
+    let spawned = holder.spawn();
+    let mut holder = spawned.context("Could not start the session holder")?;
     {
         let mut to = holder.stdin.take().context("No pipe to the holder")?;
         to.write_all(serde_json::to_string(&spec)?.as_bytes())?;

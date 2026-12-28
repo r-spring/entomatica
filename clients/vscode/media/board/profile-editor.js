@@ -86,7 +86,7 @@
     if (!KIND_IDS.includes(kind) || (mode !== 'allow' && mode !== 'deny')) return { ok: false, error: 'Invalid capability list target.' };
     const id = typeof rawValue === 'string' ? rawValue.trim() : '', err = validateCapabilityId(id, { strict: draft.strict, mode });
     if (err) return { ok: false, error: err };
-    const caps = draft.providers[provider] || (draft.providers[provider] = emptyProviderCaps());
+    const caps = draft.providers[provider] || emptyProviderCaps();
     const key = bucketKey(kind, mode), otherMode = mode === 'allow' ? 'deny' : 'allow';
     if (caps[key].includes(id)) return { ok: false, error: `"${id}" is already in the ${mode} list.` };
     if (id !== '*' && caps[bucketKey(kind, otherMode)].includes(id)) return { ok: false, error: `"${id}" is already in the ${otherMode} list; remove it there first.` };
@@ -140,6 +140,7 @@
     if (!draft.strict) return { state: 'non-strict', label: 'Standard (non-strict)', tone: 'muted', canVerify: false, detail: 'Empty allowlists inherit provider defaults. Enable Strict mode to require explicit verification.' };
     if (draft.isNew || draft.dirty || !savedRecord) return { state: 'needs-save', label: 'Strict · Unverified (save first)', tone: 'warn', canVerify: false, detail: 'Save this profile before explicitly verifying it. Strict profiles never auto-verify.' };
     const provider = PROVIDER_IDS.includes(activeProvider) ? activeProvider : 'claude';
+    if (!draft.providers?.[provider]) return { state: 'missing', label: `Strict · Nothing for ${provider}`, tone: 'warn', canVerify: false, detail: 'This profile has nothing for this agent, so a start with it is refused. Add an entry below and save to include it.' };
     const digest = savedRecord.digest || draft.digest || '', att = savedRecord.attestations?.[provider];
     const verifiedList = Array.isArray(savedRecord.verified_providers) ? savedRecord.verified_providers : [];
     const staleList = Array.isArray(savedRecord.stale_providers) ? savedRecord.stale_providers : [];
@@ -152,12 +153,20 @@
     return { state: 'unverified', label: `Strict · Unverified (${provider})`, tone: 'warn', canVerify: true, detail: 'Start is refused until you explicitly click Verify for this provider.' };
   }
 
+  function savedBadge(p) {
+    if (!p.strict) return ['', ''];
+    const count = (list) => (Array.isArray(list) ? list.length : 0), ok = count(p.verified_providers), all = count(p.providers);
+    if (count(p.stale_providers)) return ['changed', 'is-warn'];
+    return !ok ? ['unverified', 'is-warn'] : ok < all ? [`${ok} of ${all} verified`, 'is-warn'] : ['verified', 'is-ok'];
+  }
+
   function createProfileEditorController(deps) {
-    const { el, button, iconButton, field, fillSelect, openDialog, send, dialogBox: mkDialog,
+    const { el, button, iconButton, field, fillSelect, openDialog, send, dialogBox: mkDialog, rpcGate: mkRpcGate,
       makeRequestId = () => `pe-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}` } = deps;
     let editorState = { profiles: [], templates: BUILTIN_TEMPLATES, scopes: { personal: true, board: true }, errors: [] };
     let selectedKey = '', activeProvider = 'claude', draft = createEmptyDraft('personal'), untouched = draft;
     let targetTaskId = null, busy = false, pendingReq = null, pendingDiscardKey = '';
+    const rpc = typeof mkRpcGate === 'function' ? mkRpcGate(send) : null;
 
     const sidebarEl = el('nav', { className: 'pe-sidebar', ariaLabel: 'Capability profiles and templates' });
     const nameInput = el('input', { id: 'pe-name', type: 'text', placeholder: 'e.g. research-strict', required: true });
@@ -201,7 +210,12 @@
       col.chipsEl.replaceChildren(...(items.length ? items.map((id) => el('span', { className: `pe-chip is-${mode}`, title: `${modeLabel}: ${id}` },
         el('span', { className: 'pe-chip-text', textContent: id }),
         el('button', { type: 'button', className: 'pe-chip-x', ariaLabel: `Remove ${id} from ${kind} ${mode}`, textContent: '\u00d7',
-          onclick: () => { if (!busy) { draft = removeCapabilityChip(draft, activeProvider, kind, mode, id); syncTabs(); syncChipCol(kind, mode); syncActionButtons(); } } })))
+          onclick: () => {
+            if (busy) return;
+            const at = items.indexOf(id), left = items.length - 1;
+            draft = removeCapabilityChip(draft, activeProvider, kind, mode, id); syncTabs(); syncChipCol(kind, mode); syncActionButtons();
+            (left ? col.chipsEl.children[Math.min(at, left - 1)]?.children[1] : col.input)?.focus?.();
+          } })))
         : [el('span', { className: 'pe-chip-empty', textContent: mode === 'allow' && draft.strict ? 'None allowed (strict)' : 'None' })]));
     }
     const syncAllChipCols = (clear = false) => { for (const k of KIND_IDS) for (const [m] of MODES) { if (clear) chipCols.get(`${k}:${m}`).input.value = ''; syncChipCol(k, m); } };
@@ -230,10 +244,12 @@
         tabsEl, listsEl)));
     const formEl = el('form', { className: 'pe-form', noValidate: true, onsubmit: (e) => { e?.preventDefault?.(); requestSave(); } }, fieldsetEl,
       el('footer', { className: 'pe-footer' }, el('div', { className: 'pe-messages' }, statusEl, errorEl), el('div', { className: 'pe-actions' }, deleteBtn, verifyBtn, applyBtn, closeBtn, saveBtn)));
-    let dialog;
-    if (typeof mkDialog === 'function') { const box = mkDialog('profile-editor', 'Capability profiles', [formEl]); box.closeBtn.onclick = () => close(); dialog = box.dlg; }
+    let dialog, headerClose;
+    if (typeof mkDialog === 'function') { const box = mkDialog('profile-editor', 'Capability profiles', [formEl]); headerClose = box.closeBtn; headerClose.onclick = () => close(); dialog = box.dlg; }
     else dialog = el('dialog', { className: 'vs ea-dialog profile-editor', ariaLabel: 'Capability profiles' },
-      el('header', { className: 'row' }, el('h3', { textContent: 'Capability profiles' }), el('span', { className: 'sp' }), typeof iconButton === 'function' ? iconButton('Close', 'x', () => close()) : btn('Close', () => close(), '', 'b-ghost')), formEl);
+      el('header', { className: 'row' }, el('h3', { textContent: 'Capability profiles' }), el('span', { className: 'sp' }), headerClose = typeof iconButton === 'function' ? iconButton('Close', 'x', () => close()) : btn('Close', () => close(), '', 'b-ghost')), formEl);
+    // Escape and a click outside close it without the buttons.
+    dialog.onclose = () => { if (!dialog.open) { rpc?.reset(); pendingReq = null; busy = false; } };
 
     const findSavedRecord = (name, scope) => (editorState.profiles || []).find((p) => p && p.name === name && (!scope || p.scope === scope)) || null;
     const setError = (m = '') => { errorEl.textContent = m; errorEl.hidden = !m; };
@@ -253,9 +269,9 @@
       digestEl.hidden = !digest || draft.dirty; digestEl.textContent = digest ? digest.slice(0, 12) : '';
       deleteBtn.hidden = draft.isNew; deleteBtn.disabled = busy || draft.isNew;
       verifyBtn.hidden = !draft.strict; verifyBtn.disabled = busy || !vs.canVerify;
-      applyBtn.hidden = !targetTaskId || draft.isNew; applyBtn.disabled = busy || draft.isNew || draft.dirty;
-      closeBtn.disabled = busy && !!pendingReq && pendingReq.action !== 'load';
-      dialog.setAttribute('closedby', closeBtn.disabled || (draft.dirty && draft !== untouched) ? 'closerequest' : 'any');
+      applyBtn.hidden = !targetTaskId || draft.isNew; applyBtn.disabled = busy || draft.dirty || !saved;
+      closeBtn.disabled = headerClose.disabled = busy && !!pendingReq && pendingReq.action !== 'load';
+      dialog.setAttribute('closedby', closeBtn.disabled ? 'none' : draft.dirty && draft !== untouched ? 'closerequest' : 'any');
     }
     const syncInputsFromDraft = () => { nameInput.value = draft.name; nameInput.readOnly = !draft.isNew; descInput.value = draft.description; notesInput.value = draft.notes; strictBox.checked = draft.strict; };
     function renderSidebar() {
@@ -264,7 +280,7 @@
       const itemBtn = (key, name, tip, badge, tone, onClick, cur) => el('button', { type: 'button', className: `pe-tpl-btn${selectedKey === key ? ' on' : ''}`, title: tip || name, attr: cur && selectedKey === key ? { 'aria-current': 'true' } : undefined, onclick: onClick },
         el('span', { className: 'pe-tpl-name', textContent: name }), badge ? el('span', { className: `pe-mini-badge ${tone}`, textContent: badge }) : null);
       const group = (label, nodes, empty = 'None saved') => el('div', { className: 'pe-group' }, el('div', { className: 'pe-group-label', textContent: label }), ...(nodes.length ? nodes : [el('p', { className: 'pe-group-empty', textContent: empty })]));
-      const profBtns = (list) => list.map((p) => { const vc = Array.isArray(p.verified_providers) ? p.verified_providers.length : 0; return itemBtn(`${p.scope}:${p.name}`, p.name, p.description, p.strict ? (vc > 0 ? 'verified' : 'unverified') : '', vc > 0 ? 'is-ok' : 'is-warn', () => selectSavedProfile(p.name, p.scope), true); });
+      const profBtns = (list) => list.map((p) => { const [badge, tone] = savedBadge(p); return itemBtn(`${p.scope}:${p.name}`, p.name, p.description, badge, tone, () => selectSavedProfile(p.name, p.scope), true); });
       sidebarEl.replaceChildren(
         Object.assign(button('+ New profile', () => selectNewProfile(), 'Create a blank capability profile', 'b-sec'), { type: 'button', className: `b b-sec pe-new-btn${selectedKey === '__new__' ? ' on' : ''}` }),
         group('Templates', templates.map((t) => itemBtn(`tpl:${t.name}`, t.name, t.description, t.strict ? 'strict' : '', 'is-muted', () => applyTemplatePreset(t.name), false)), 'None'),
@@ -294,7 +310,7 @@
       if (!allowDiscard(key)) return;
       const templates = Array.isArray(editorState.templates) && editorState.templates.length ? editorState.templates : BUILTIN_TEMPLATES;
       const s = editorState.scopes || { personal: true, board: true }, next = draftFromTemplate(templateName, `${templateName}-custom`, s.personal ? 'personal' : 'board', templates);
-      if (next) loadForm(key, next, `Loaded preset "${templateName}". Save before using or verifying.`);
+      if (next) loadForm(key, (untouched = next), `Loaded preset "${templateName}". Save before using or verifying.`);
     }
 
     nameInput.oninput = () => { pendingDiscardKey = ''; draft = { ...draft, name: nameInput.value, dirty: true }; if (!validateProfileName(draft.name)) setNameError(''); syncActionButtons(); };
@@ -304,10 +320,11 @@
     strictBox.onchange = () => { pendingDiscardKey = ''; draft = setStrictMode(draft, strictBox.checked); syncAllChipCols(false); syncActionButtons(); };
 
     function startRpc(action, type, msg, payload, meta = {}) {
-      const requestId = makeRequestId();
+      let requestId;
+      if (rpc) { rpc.reset(); requestId = rpc.start(action, type, payload); }
+      else { requestId = makeRequestId(); send(type, { requestId, ...payload }); }
       pendingReq = { action, requestId, ...meta }; busy = true; statusEl.textContent = msg;
       if (action === 'load') renderAll(false); else syncActionButtons();
-      send(type, { requestId, ...payload });
     }
     function requestSave() {
       if (busy) return;
@@ -322,17 +339,19 @@
     const requestVerify = () => { if (!busy && draft.strict && !draft.isNew && !draft.dirty) { setError(''); startRpc('verify', 'profileVerify', `Recording verification for ${activeProvider}\u2026`, { name: draft.originalName || draft.name.trim(), provider: activeProvider }); } };
     const requestDelete = () => { if (!busy && !draft.isNew) { setError(''); startRpc('delete', 'profileDelete', 'Deleting capability profile\u2026', { name: draft.originalName || draft.name.trim(), scope: draft.scope }); } };
     const requestApply = () => { if (!busy && targetTaskId && !draft.isNew && !draft.dirty) { setError(''); startRpc('apply', 'profileApply', `Applying profile to task #${targetTaskId}\u2026`, { taskId: targetTaskId, name: draft.originalName || draft.name.trim() }); } };
-    function close() { if (!closeBtn.disabled) { if (dialog.open && typeof dialog.close === 'function') dialog.close(); pendingReq = null; busy = false; } }
+    function close() { if (!closeBtn.disabled) { if (dialog.open && typeof dialog.close === 'function') dialog.close(); rpc?.reset(); pendingReq = null; busy = false; } }
     function open(opts = {}) {
       const initialName = typeof opts === 'string' ? opts : (opts?.name || '');
       targetTaskId = typeof opts === 'object' && opts?.taskId ? opts.taskId : null;
       if (typeof opts === 'object' && PROVIDER_IDS.includes(opts?.provider)) activeProvider = opts.provider;
-      setNameError(''); setError('');
+      if (dialog.open && (busy || (draft.dirty && draft !== untouched))) return syncActionButtons();
       if (typeof openDialog === 'function') openDialog(dialog);
+      loadForm('', (untouched = createEmptyDraft('personal')), '');
       startRpc('load', 'profileLoad', 'Loading capability profiles\u2026', {}, { initialName });
     }
     function onResult(result) {
       if (!result || typeof result !== 'object' || !pendingReq || !result.requestId || result.requestId !== pendingReq.requestId) return;
+      if (rpc && !rpc.match(result)) return;
       const action = result.action || pendingReq?.action || '', initialName = pendingReq?.initialName || '';
       pendingReq = null; busy = false;
       if (result.cancelled) { statusEl.textContent = action === 'delete' ? 'Delete cancelled.' : ''; syncActionButtons(); return; }
@@ -352,12 +371,16 @@
         const n = result.saved?.name || draft.name.trim(), sc = result.saved?.scope || draft.scope;
         draft = { ...draft, dirty: false };
         if (findSavedRecord(n, sc)) selectSavedProfile(n, sc);
-        else { draft = { ...draft, isNew: false, dirty: false, originalName: n, digest: result.saved?.digest || draft.digest }; renderAll(false); }
+        else {
+          selectedKey = `${sc}:${n}`; draft = { ...draft, isNew: false, dirty: false, originalName: n, digest: result.saved?.digest || draft.digest };
+          syncInputsFromDraft(); renderAll(false);
+          if (sc === 'personal' && findSavedRecord(n, 'board')) statusEl.textContent = `Profile saved. In this project the board override "${n}" is used in its place.`;
+        }
       } else if (action === 'verify') {
         statusEl.textContent = `Verification recorded for ${result.provider || activeProvider}.`;
         const n = result.profile || draft.originalName || draft.name.trim();
         if (findSavedRecord(n, draft.scope)) selectSavedProfile(n, draft.scope); else renderAll(false);
-      } else if (action === 'delete') { statusEl.textContent = 'Profile deleted.'; selectFirst(); }
+      } else if (action === 'delete') { selectFirst(); statusEl.textContent = 'Profile deleted.'; }
       else if (action === 'apply') { statusEl.textContent = `Applied profile to task #${result.taskId || targetTaskId}.`; renderAll(false); }
       else renderAll(false);
     }
@@ -373,8 +396,16 @@
   if (typeof module === 'object' && module.exports) { module.exports = api; return; }
   root.BoardProfileEditor = api;
   if (typeof document !== 'undefined' && typeof el === 'function' && typeof button === 'function' && typeof field === 'function' && typeof fillSelect === 'function' && typeof openDialog === 'function' && typeof send === 'function') {
-    const ctrl = createProfileEditorController({ el, button, iconButton: typeof iconButton === 'function' ? iconButton : undefined, field, fillSelect, openDialog, send, dialogBox: typeof dialogBox === 'function' ? dialogBox : undefined });
-    Object.assign(root.BoardProfileEditor, { controller: ctrl, open: ctrl.open, receive: ctrl.receive });
-    root.openProfileEditor = (opts) => ctrl.open(opts);
+    let ctrl = null;
+    const ensureCtrl = () => {
+      if (!ctrl) ctrl = createProfileEditorController({ el, button, iconButton: typeof iconButton === 'function' ? iconButton : undefined, field, fillSelect, openDialog, send, dialogBox: typeof dialogBox === 'function' ? dialogBox : undefined, rpcGate: typeof rpcGate === 'function' ? rpcGate : undefined });
+      return ctrl;
+    };
+    Object.defineProperty(root.BoardProfileEditor, 'controller', { enumerable: true, get: () => ctrl });
+    Object.assign(root.BoardProfileEditor, {
+      open: (opts) => ensureCtrl().open(opts),
+      receive: (m) => (ctrl ? ctrl.receive(m) : m?.type === 'profileEditorResult'),
+    });
+    root.openProfileEditor = (opts) => root.BoardProfileEditor.open(opts);
   }
 })(typeof globalThis !== 'undefined' ? globalThis : this);

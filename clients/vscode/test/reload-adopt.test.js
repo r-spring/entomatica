@@ -1,0 +1,380 @@
+'use strict';
+// Focused tests for automatic discovery/adoption of active workspace tabs (and subtask nesting)
+// plus graceful window reload detach, tab preservation, and automatic re-attach/resume.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const cp = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const Module = require('module');
+const { EventEmitter } = require('events');
+const helpers = require('../host/helpers.js');
+
+const WINDOWS = process.platform === 'win32';
+function execTmpRoot() {
+  if (WINDOWS) return os.tmpdir();
+  for (const base of [os.tmpdir(), '/var/tmp', __dirname]) {
+    const probe = path.join(base, `.ento-x-${process.pid}-${Date.now()}`);
+    try {
+      fs.writeFileSync(probe, '', { mode: 0o755 });
+      let ok = true;
+      try { fs.accessSync(probe, fs.constants.X_OK); } catch { ok = false; }
+      fs.rmSync(probe, { force: true });
+      if (ok) return base;
+    } catch { /* try next */ }
+  }
+  return os.tmpdir();
+}
+const scratch = fs.mkdtempSync(path.join(execTmpRoot(), 'entomatica-reload-adopt-'));
+process.env.ENTOMATICA_HOME = path.join(scratch, 'home');
+test.after(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+
+const binDir = path.join(scratch, 'bin');
+fs.mkdirSync(binDir, { recursive: true });
+const cliFile = path.join(binDir, WINDOWS ? 'entomatica.exe' : 'entomatica');
+fs.writeFileSync(cliFile, '', { mode: 0o755 });
+
+function fakeChild(onWrite = () => {}) {
+  const child = new EventEmitter();
+  child.asked = [];
+  child.killed = false;
+  child.exitCode = null;
+  child.say = (msg) => child.stdout.emit('data', JSON.stringify(msg) + '\n');
+  child.stdout = Object.assign(new EventEmitter(), { setEncoding() {} });
+  child.stderr = Object.assign(new EventEmitter(), { setEncoding() {} });
+  child.stdin = Object.assign(new EventEmitter(), {
+    write(chunk) {
+      for (const line of String(chunk).split('\n').filter(Boolean)) {
+        const parsed = JSON.parse(line);
+        child.asked.push(parsed);
+        onWrite(parsed, child);
+      }
+      return true;
+    },
+    end() {
+      if (child.exitCode === null) {
+        child.exitCode = 0;
+        setImmediate(() => child.emit('close', 0));
+      }
+    },
+  });
+  child.kill = () => {
+    child.killed = true;
+    if (child.exitCode === null) {
+      child.exitCode = 0;
+      setImmediate(() => child.emit('close', 0));
+    }
+  };
+  return child;
+}
+
+function makeHarness(t, { root, wsData = new Map(), gsData = new Map(), tasks = [], agyConversations = new Map(), discoverSessions = [] } = {}) {
+  const proj = root || fs.mkdtempSync(path.join(scratch, 'repo-'));
+  fs.mkdirSync(path.join(proj, '.entomatica'), { recursive: true });
+  fs.writeFileSync(path.join(proj, '.entomatica', 'board.sqlite3'), '');
+  const board = { version: 1, limit: 4, occupied: 0, tasks: tasks.map((x) => ({ ...x })) };
+  const calls = { adopted: [], attached: [], spawned: [], executed: [], terminals: [], archived: [], disposedTabs: [] };
+  let feed;
+
+  const execStub = (file, args, opts, cb) => {
+    const done = typeof opts === 'function' ? opts : cb;
+    const rest = args.slice(args[0] === '--project' ? 2 : 0);
+    const verb = rest[0];
+    if (verb === 'adopt') {
+      calls.adopted.push(rest);
+      const get = (k) => { const i = rest.indexOf(k); return i >= 0 ? rest[i + 1] : ''; };
+      const sid = get('--session'), prov = get('--provider'), place = get('--place') || 'panel', title = get('--title') || 'Adopted';
+      const existing = board.tasks.find((x) => x.session === sid);
+      let res;
+      if (existing) {
+        res = { action: 'needs_attach', id: existing.id, created: false };
+      } else {
+        const id = board.tasks.reduce((m, x) => Math.max(m, x.id), 0) + 1;
+        board.tasks.push({ id, title, provider: prov, place, session: sid, state: 'running', group: 'running', attempt: 1, reattaching: true });
+        res = place === 'panel' && ['antigravity', 'codex', 'grok'].includes(prov)
+          ? { action: 'needs_attach', id, created: true }
+          : { action: 'adopted', id };
+      }
+      return setImmediate(() => done(null, JSON.stringify(res), ''));
+    }
+    if (verb === 'discover') {
+      return setImmediate(() => done(null, JSON.stringify({ sessions: discoverSessions }), ''));
+    }
+    if (verb === 'requeue') {
+      const id = Number(rest[1]), task = board.tasks.find((x) => x.id === id);
+      if (task) { task.state = 'queued'; task.group = 'queued'; }
+      return setImmediate(() => done(null, '', ''));
+    }
+    if (verb === 'resolve') {
+      const id = Number(rest[1]), task = board.tasks.find((x) => x.id === id);
+      if (task) { task.state = 'review'; task.group = 'review'; }
+      return setImmediate(() => done(null, '', ''));
+    }
+    if (verb === 'list') return setImmediate(() => done(null, JSON.stringify({ ...board, trusted: true }), ''));
+    if (verb === 'prompts') return setImmediate(() => done(null, '[]', ''));
+    if (verb === 'models') return setImmediate(() => done(null, JSON.stringify({ providers: [] }), ''));
+    if (verb === 'chat') return setImmediate(() => done(null, '[]', ''));
+    if (verb === 'conflicts') return setImmediate(() => done(null, JSON.stringify({ onto: 'main', tasks: [], clean_review: [] }), ''));
+    return setImmediate(() => done(null, '', ''));
+  };
+
+  const spawnStub = (file, args) => {
+    const rest = args.slice(args[0] === '--project' ? 2 : 0);
+    calls.spawned.push(rest);
+    if (rest[0] === 'follow') {
+      feed = fakeChild((req, ch) => {
+        if (req.type === 'refresh' || req.type === 'wake') {
+          setImmediate(() => ch.say({ type: 'board', trusted: true, board }));
+        }
+      });
+      setImmediate(() => {
+        feed.say({ type: 'hello', protocol: 1, command: '0.34.3' });
+        feed.say({ type: 'board', trusted: true, board });
+      });
+      return feed;
+    }
+    if (rest[0] === 'panel') {
+      const id = Number(rest[1]), isAttach = rest.includes('--attach');
+      const task = board.tasks.find((x) => x.id === id) || { id, title: `Task ${id}`, provider: 'antigravity', place: 'panel', session: '' };
+      const ownerChild = fakeChild((msg, ch) => {
+        if (msg.conversation) {
+          task.session = msg.conversation;
+          task.state = 'running';
+          task.reattaching = false;
+          setImmediate(() => ch.say({ recorded: msg.conversation }));
+        } else if (msg.state) {
+          task.attention = msg.state === 'waiting' ? 'asked' : msg.state === 'idle' ? 'idle' : 'working';
+          task.group = msg.state === 'waiting' ? 'needs-input' : msg.state === 'idle' ? 'review' : 'running';
+        } else if (msg.detach === true) {
+          task.reattaching = true;
+          setImmediate(() => {
+            ch.say({ ended: { state: 'detached', how: 'detached', why: msg.why || '' } });
+            ch.stdin.end();
+          });
+        }
+      });
+      calls.attached.push({ id, isAttach, args: rest, child: ownerChild });
+      setImmediate(() => ownerChild.say({
+        ready: { task: id, attempt: task.attempt || 1, title: task.title, folder: proj, project: proj, prompt: '', conversation: task.session || null },
+      }));
+      return ownerChild;
+    }
+    return fakeChild();
+  };
+
+  const origExecFile = cp.execFile;
+  const origSpawn = cp.spawn;
+  cp.execFile = execStub;
+  cp.spawn = spawnStub;
+
+  const store = (map) => ({
+    get: (k, fb) => (map.has(k) ? map.get(k) : fb),
+    update: async (k, v) => { if (v === undefined) map.delete(k); else map.set(k, v); },
+  });
+  const installed = new Set(['google.google-antigravity', 'openai.chatgpt', 'anthropic.claude-code']);
+  const terminals = [];
+  const tabListeners = [];
+  const vscode = {
+    ViewColumn: { Active: 1, Beside: -2 },
+    StatusBarAlignment: { Left: 1 },
+    ConfigurationTarget: { Global: 1 },
+    TerminalLocation: { Editor: 2 },
+    ColorThemeKind: { Dark: 2 },
+    ThemeIcon: class ThemeIcon { constructor(id) { this.id = id; } },
+    Uri: { file: (p) => ({ scheme: 'file', fsPath: p, toString: () => 'file:///' + p.replace(/\\/g, '/') }), joinPath: (a, ...b) => ({ fsPath: path.join(a.fsPath || '', ...b) }) },
+    env: { remoteName: undefined },
+    extensions: { getExtension: (id) => (installed.has(id) ? { id, isActive: true, extensionUri: { fsPath: proj } } : undefined) },
+    workspace: {
+      name: path.basename(proj),
+      workspaceFolders: [{ uri: { scheme: 'file', fsPath: proj } }],
+      getConfiguration: (sec) => ({
+        get: (k, fb) => (sec === 'entomatica' && k === 'path' ? cliFile : fb),
+        inspect: (k) => (sec === 'entomatica' && k === 'path' ? { globalValue: cliFile } : {}),
+        update: async () => {},
+      }),
+      onDidChangeWorkspaceFolders: () => ({ dispose() {} }),
+      onDidChangeConfiguration: () => ({ dispose() {} }),
+      registerTextDocumentContentProvider: () => ({ dispose() {} }),
+    },
+    window: {
+      terminals,
+      activeColorTheme: { kind: 2 },
+      tabGroups: { all: [], onDidChangeTabs: (fn) => { tabListeners.push(fn); return { dispose() {} }; } },
+      createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
+      createOutputChannel: () => ({ appendLine() {}, show() {}, dispose() {} }),
+      registerWebviewViewProvider: () => ({ dispose() {} }),
+      registerWebviewPanelSerializer: (_vt, ser) => { vscode._serializer = ser; return { dispose() {} }; },
+      createWebviewPanel: (_vt, title) => {
+        const panel = {
+          title, active: true, webview: { html: '', onDidReceiveMessage: () => ({ dispose() {} }), postMessage: async () => true },
+          reveal() {}, onDidDispose: (fn) => { panel._onDispose = fn; return { dispose() {} }; },
+          dispose() { calls.disposedTabs.push(title); panel._onDispose?.(); },
+        };
+        return panel;
+      },
+      createTerminal: (opts) => {
+        const term = { name: opts.name, creationOptions: opts, show() {}, dispose() {} };
+        terminals.push(term);
+        calls.terminals.push(opts);
+        return term;
+      },
+      onDidCloseTerminal: () => ({ dispose() {} }),
+      onDidChangeWindowState: () => ({ dispose() {} }),
+      showInformationMessage: async () => undefined,
+      showWarningMessage: async () => undefined,
+      showErrorMessage: async () => undefined,
+    },
+    commands: {
+      registerCommand: () => ({ dispose() {} }),
+      executeCommand: async (name, ...a) => { calls.executed.push([name, ...a]); },
+    },
+  };
+
+  const extPath = path.resolve(__dirname, '..');
+  const origLoad = Module._load;
+  Module._load = function (req, parent, isMain) {
+    if (req === 'vscode') return vscode;
+    return origLoad.call(this, req, parent, isMain);
+  };
+  for (const k of Object.keys(require.cache)) if (k.startsWith(extPath) && !k.includes('node_modules')) delete require.cache[k];
+  const ext = require(path.join(extPath, 'extension.js'));
+  Module._load = origLoad;
+
+  const context = {
+    extensionPath: extPath,
+    extensionUri: { fsPath: extPath },
+    globalStorageUri: { fsPath: path.join(scratch, 'storage') },
+    extension: { id: 'r-spring.entomatica', packageJSON: { version: '0.34.3' } },
+    workspaceState: store(wsData),
+    globalState: store(gsData),
+    subscriptions: [],
+  };
+
+  const client = ext.activate(context);
+  client.agyPanel = {
+    conversations: async () => agyConversations,
+    archive: async (cid) => { calls.archived.push(cid); },
+    tab: async (cid) => ({ viewType: 'entomatica.antigravityTab', title: cid, options: {}, html: '<html></html>', state: { conversation: cid } }),
+  };
+
+  t.after(() => {
+    cp.execFile = origExecFile;
+    cp.spawn = origSpawn;
+    if (client && !client.gone) client.dispose();
+  });
+
+  const wait = (ms = 80) => new Promise((r) => setTimeout(r, ms));
+  return { proj, board, calls, ext, client, context, vscode, wsData, gsData, wait, feed: () => feed };
+}
+
+test('matchesWorkspaceFolder and selectActiveAgyConversations filter workspace and nest children under parent', () => {
+  const root = 'C:/Users/dev/Repo';
+  assert.equal(helpers.matchesWorkspaceFolder('C:/Users/dev/Repo', root, 'win32'), true);
+  assert.equal(helpers.matchesWorkspaceFolder('file:///c:/Users/dev/Repo/.entomatica/worktrees/112', root, 'win32'), true);
+  assert.equal(helpers.matchesWorkspaceFolder('C:/Users/dev/Repo/.entomatica/backup', root, 'win32'), false);
+  assert.equal(helpers.matchesWorkspaceFolder('C:/Users/dev/OtherRepo', root, 'win32'), false);
+
+  const all = new Map([
+    ['parent-1', { running: true, waiting: false, killed: false, folders: ['c:/users/dev/repo/.entomatica/worktrees/112'], title: 'Parent' }],
+    ['child-1', { running: true, waiting: false, killed: false, folders: ['c:/users/dev/repo/.entomatica/worktrees/112'], parent: 'parent-1', root: 'parent-1', title: 'Subtask' }],
+    ['idle-old', { running: false, waiting: false, killed: false, folders: ['c:/users/dev/repo'], title: 'Old idle' }],
+    ['other-repo', { running: true, waiting: false, killed: false, folders: ['c:/users/dev/other'], title: 'Other' }],
+    ['orphan-child', { running: true, waiting: false, killed: false, folders: ['c:/users/dev/repo'], parent: 'missing-outside', title: 'Orphan active' }],
+  ]);
+  const picked = helpers.selectActiveAgyConversations(all, root, 'win32', new Set());
+  assert.deepEqual(picked.map((x) => x.id).sort(), ['orphan-child', 'parent-1']);
+});
+
+test('syncActiveTabs adopts untracked running Antigravity tabs and reactivates done tasks without archiving running tabs', async (t) => {
+  const proj = fs.mkdtempSync(path.join(scratch, 'sync-'));
+  const normProj = WINDOWS ? proj.replace(/\\/g, '/').toLowerCase() : proj.replace(/\\/g, '/');
+  const normWt112 = `${normProj}/.entomatica/worktrees/112`;
+  const agyMap = new Map([
+    ['conv-112', { running: true, waiting: false, killed: false, folders: [normWt112], title: 'Fix sub agent cards' }],
+    ['conv-child', { running: true, waiting: false, killed: false, folders: [normWt112], parent: 'conv-112', root: 'conv-112', title: 'Workflow child' }],
+    ['conv-brand-new', { running: true, waiting: false, killed: false, folders: [normProj], title: 'Native Antigravity tab' }],
+  ]);
+  const h = makeHarness(t, {
+    root: proj,
+    gsData: new Map([['antigravityPanelAgreed', true]]),
+    tasks: [{ id: 112, title: 'Fix sub agent cards', provider: 'antigravity', place: 'panel', session: 'conv-112', state: 'done', group: 'done', attempt: 1 }],
+    agyConversations: agyMap,
+  });
+
+  await h.wait(120);
+
+  // 1. Existing done task #112 was automatically re-attached (not duplicated).
+  assert.ok(h.calls.attached.some((a) => a.id === 112 && a.isAttach), 'done task #112 should auto-attach when its tab runs again');
+  // 2. Brand-new untracked tab was adopted + attached; child conversation was NOT adopted as a top-level task.
+  assert.equal(h.calls.adopted.length, 1, 'only the untracked root tab should be adopted');
+  assert.ok(h.calls.adopted[0].includes('conv-brand-new'));
+  assert.ok(h.calls.attached.some((a) => a.id === 113 && a.isAttach), 'adopted tab #113 should auto-attach');
+  assert.equal(h.board.tasks.some((x) => x.session === 'conv-child'), false, 'child conversation stays as subtask, not duplicate root card');
+
+  // 3. doneInPanel refuses to archive a conversation that is still running.
+  h.client.doneInPanel(
+    { tasks: [{ id: 112, state: 'review', provider: 'antigravity', place: 'panel', session: 'conv-112' }] },
+    { tasks: [{ id: 112, state: 'done', provider: 'antigravity', place: 'panel', session: 'conv-112' }] },
+  );
+  await h.wait(40);
+  assert.deepEqual(h.calls.archived, [], 'must never archive a still-running conversation');
+});
+
+test('window reload detaches owners cleanly, keeps Antigravity tabs open, and auto-reattaches/resumes after reload', async (t) => {
+  const proj = fs.mkdtempSync(path.join(scratch, 'reload-'));
+  const normProj = WINDOWS ? proj.replace(/\\/g, '/').toLowerCase() : proj.replace(/\\/g, '/');
+  const wsData = new Map();
+  const gsData = new Map([['antigravityPanelAgreed', true]]);
+  const agyMap = new Map([
+    ['conv-live', { running: true, waiting: false, killed: false, folders: [normProj], title: 'Live Agy' }],
+  ]);
+
+  // First window: has a live Antigravity owner + open tab, plus a held terminal and a non-held terminal with a session.
+  const h1 = makeHarness(t, {
+    root: proj, wsData, gsData, agyConversations: agyMap,
+    tasks: [
+      { id: 1, title: 'Live Agy', provider: 'antigravity', place: 'panel', session: 'conv-live', state: 'running', group: 'running', attempt: 1 },
+      { id: 2, title: 'Held task', provider: 'claude', place: 'held', held: true, session: 'sess-held', state: 'running', group: 'running', attempt: 1 },
+      { id: 3, title: 'Term task', provider: 'claude', place: 'terminal', held: false, session: 'sess-term', state: 'running', group: 'running', attempt: 1 },
+    ],
+  });
+  await h1.wait(120);
+
+  // Attach an open Antigravity tab and open terminal records in window 1.
+  const openTab = {
+    title: 'Live Agy', active: true, webview: { html: '', onDidReceiveMessage: () => ({ dispose() {} }) },
+    onDidDispose: () => ({ dispose() {} }),
+    dispose() { h1.calls.disposedTabs.push('conv-live'); },
+  };
+  h1.client.attachAgyTab('conv-live', openTab);
+  h1.client.terminals.set(2, { name: '#2 Held task', show() {}, dispose() {} });
+  h1.client.terminals.set(3, { name: '#3 Term task', show() {}, dispose() {} });
+
+  const owner1 = h1.client.owners.get(1);
+  assert.ok(owner1, 'window 1 should own Antigravity task #1');
+
+  // Simulate clicking Reload Window (`deactivate()`).
+  await h1.ext.deactivate();
+
+  assert.ok(owner1.child.asked.some((m) => m.detach === true), 'deactivate must send {detach: true} instead of abruptly dropping owner');
+  assert.deepEqual(h1.calls.disposedTabs, [], 'deactivate must NOT dispose open Antigravity tabs so VS Code preserves them across reload');
+  const saved = wsData.get(helpers.RELOAD_STATE_KEY);
+  assert.ok(saved && Array.isArray(saved.tasks), 'reload manifest must be persisted in workspaceState');
+  assert.deepEqual(saved.tasks.map((x) => x.id).sort((a, b) => a - b), [1, 2, 3]);
+
+  // Second (reloaded) window: task #1 has reattaching=true, task #2 is still held running, task #3 was killed by reload -> review.
+  const h2 = makeHarness(t, {
+    root: proj, wsData, gsData, agyConversations: agyMap,
+    tasks: [
+      { id: 1, title: 'Live Agy', provider: 'antigravity', place: 'panel', session: 'conv-live', state: 'running', group: 'running', attempt: 1, reattaching: true },
+      { id: 2, title: 'Held task', provider: 'claude', place: 'held', held: true, session: 'sess-held', state: 'running', group: 'running', attempt: 1 },
+      { id: 3, title: 'Term task', provider: 'claude', place: 'terminal', held: false, session: 'sess-term', state: 'review', group: 'review', attempt: 1 },
+    ],
+  });
+  await h2.wait(150);
+
+  assert.ok(h2.calls.attached.some((a) => a.id === 1 && a.isAttach), 'reloaded window must automatically re-attach Antigravity panel task #1');
+  assert.ok(h2.calls.terminals.some((term) => Array.isArray(term.shellArgs) && term.shellArgs.includes('attach') && term.shellArgs.includes('2')), 'reloaded window must re-open held terminal #2');
+  assert.ok(h2.calls.terminals.some((term) => Array.isArray(term.shellArgs) && term.shellArgs.includes('start') && term.shellArgs.includes('3')), 'reloaded window must resume non-held terminal #3');
+});

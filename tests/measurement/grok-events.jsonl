@@ -1,0 +1,7 @@
+{"ts":"2030-01-01T00:00:00.000Z","type":"turn_started","session_id":"session-a","model_id":"grok-4.7"}
+{"ts":"2030-01-01T00:00:01.000Z","type":"first_token"}
+{"ts":"2030-01-01T00:00:01.000Z","type":"phase_changed","phase":"streaming_reasoning"}
+{"ts":"2030-01-01T00:00:03.000Z","type":"phase_changed","phase":"streaming_text"}
+{"ts":"2030-01-01T00:00:10.000Z","type":"tool_completed","tool_name":"PRIVATE-TEXT","duration_ms":7000}
+{"ts":"2030-01-01T00:00:14.000Z","type":"permission_resolved","wait_ms":6000}
+{"ts":"2030-01-01T00:00:20.000Z","type":"turn_ended","outcome":"completed"}

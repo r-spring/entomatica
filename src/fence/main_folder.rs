@@ -583,6 +583,11 @@ fn moved(words: &[String], place: &Place, shell: Shell) -> Option<String> {
         "" if name == "cd" => resolve(&place.dir, "~", shell),
         "" => place.dir.clone(),
         "-" => place.previous.clone().unwrap_or_else(|| place.dir.clone()),
+        // One folder down, by its plain name. A line of thousands of these is read in no time.
+        to if !to.contains(['/', '\\', ':', '~']) && !matches!(to, "." | "..") => {
+            if place.dir.len() + 1 + to.len() >= LONGEST { return None; }
+            format!("{}/{to}", place.dir.trim_end_matches('/'))
+        }
         to => {
             if !to.starts_with(['~', '/', '\\']) && !has_drive(to) && !to.contains("..") && place.dir.len() + 1 + to.len() >= LONGEST {
                 return None;

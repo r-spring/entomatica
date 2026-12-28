@@ -6,7 +6,7 @@
 
 const os = require('os');
 const path = require('path');
-const { isUncPath, reason } = require('./host-util');
+const { isObj, isUncPath, reason } = require('./host-util');
 
 const DEFAULT_TIMEOUT_MS = 30_000, VAULT_TIMEOUT_MS = 600_000, VAULT_CONFIRM_LABEL = 'Upload';
 const CTRL_RE = /[\x00-\x1F\x7F]/, PROMPT_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/;
@@ -17,30 +17,28 @@ const OBSIDIAN_ACTIONS = Object.freeze(['link', 'create', 'unlink']);
 const ASANA_CONTEXT_ACTIONS = Object.freeze(['link', 'unlink']);
 const ASANA_REFRESH_ACTIONS = Object.freeze(['workspaces', 'projects', 'tasks']);
 
-const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const reqObj = (v, l) => { if (!isObj(v)) throw new Error(`${l}: expected an arguments object.`); return v; };
-const optBool = (v, l) => { if (v === undefined) return false; if (typeof v !== 'boolean') throw new Error(`${l}: expected a boolean.`); return v; };
+const reqErr = (l, msg) => { throw new Error(`${l}: ${msg}`); };
+const reqObj = (v, l) => (isObj(v) ? v : reqErr(l, 'expected an arguments object.'));
+const optBool = (v, l) => (v === undefined ? false : typeof v === 'boolean' ? v : reqErr(l, 'expected a boolean.'));
 
 function reqStr(v, l, { maxLen = 4096, allowNewlines = false, rejectLeadingDash = true } = {}) {
-  if (typeof v !== 'string') throw new Error(`${l}: expected a string.`);
-  if (!v.trim()) throw new Error(`${l}: must not be empty.`);
-  if (v.length > maxLen) throw new Error(`${l}: exceeds maximum length of ${maxLen} characters.`);
-  if ((allowNewlines ? PROMPT_CTRL_RE : CTRL_RE).test(v)) throw new Error(`${l}: contains disallowed control characters.`);
-  if (rejectLeadingDash && v.startsWith('-')) throw new Error(`${l}: must not start with '-'.`);
+  if (typeof v !== 'string') reqErr(l, 'expected a string.');
+  if (!v.trim()) reqErr(l, 'must not be empty.');
+  if (v.length > maxLen) reqErr(l, `exceeds maximum length of ${maxLen} characters.`);
+  if ((allowNewlines ? PROMPT_CTRL_RE : CTRL_RE).test(v)) reqErr(l, 'contains disallowed control characters.');
+  if (rejectLeadingDash && v.startsWith('-')) reqErr(l, "must not start with '-'.");
   return v;
 }
 
 const reqOneOf = (v, list, l, maxLen = 32) => {
   const s = reqStr(v, l, { maxLen });
-  if (!list.includes(s)) throw new Error(`${l}: must be one of ${list.join(', ')}.`);
-  return s;
+  return list.includes(s) ? s : reqErr(l, `must be one of ${list.join(', ')}.`);
 };
 
 function reqTaskId(v, l = 'id') {
   const s = typeof v === 'number' ? (Number.isInteger(v) ? String(v) : '') : typeof v === 'string' && !CTRL_RE.test(v) ? v.trim() : '';
   const n = TASK_ID_RE.test(s) ? Number(s) : 0;
-  if (!Number.isInteger(n) || n <= 0 || n > 0xFFFFFFFF) throw new Error(`${l}: expected a positive integer task id.`);
-  return s;
+  return Number.isInteger(n) && n > 0 && n <= 0xFFFFFFFF ? s : reqErr(l, 'expected a positive integer task id.');
 }
 
 function reqPath(v, l, rel = false) {
@@ -48,30 +46,22 @@ function reqPath(v, l, rel = false) {
   if (!rel && (s === '~' || s.startsWith('~/') || (process.platform === 'win32' && s.startsWith('~\\')))) {
     s = s === '~' ? os.homedir() : path.join(os.homedir(), s.slice(2));
   }
-  if (isUncPath(s)) throw new Error(`${l}: network (UNC) paths are not allowed.`);
-  if (PATH_BAD_RE.test(s)) throw new Error(`${l}: contains disallowed wildcard characters.`);
-  if (TRAVERSAL_RE.test(s)) throw new Error(`${l}: must not contain '..' path traversal segments.`);
-  if (rel) {
-    const anyAbs = path.win32.isAbsolute(s) || path.posix.isAbsolute(s);
-    if (anyAbs || /^[A-Za-z]:/.test(s) || /^[\\/]/.test(s)) throw new Error(`${l}: must be a relative path inside the vault.`);
-  } else if (!path.isAbsolute(s)) {
-    throw new Error(`${l}: must be an absolute path.`);
+  if (isUncPath(s)) reqErr(l, 'network (UNC) paths are not allowed.');
+  if (PATH_BAD_RE.test(s)) reqErr(l, 'contains disallowed wildcard characters.');
+  if (TRAVERSAL_RE.test(s)) reqErr(l, "must not contain '..' path traversal segments.");
+  if (rel ? (path.win32.isAbsolute(s) || path.posix.isAbsolute(s) || /^[A-Za-z]:|^[\\/]/.test(s)) : !path.isAbsolute(s)) {
+    reqErr(l, rel ? 'must be a relative path inside the vault.' : 'must be an absolute path.');
   }
   return s;
 }
 
-function reqGid(v, l) {
-  if (typeof v !== 'string') throw new Error(`${l}: expected an Asana GID string.`);
-  if (CTRL_RE.test(v) || !GID_RE.test(v)) throw new Error(`${l}: invalid Asana GID.`);
-  return v;
-}
+const reqGid = (v, l) => (typeof v === 'string' && !CTRL_RE.test(v) && GID_RE.test(v) ? v : reqErr(l, 'invalid Asana GID.'));
 
 function reqUrl(v, l = 'url') {
   const s = reqStr(v, l, { maxLen: 2048 });
-  if (/[\s`<>]/.test(s)) throw new Error(`${l}: contains disallowed URL characters.`);
-  let u; try { u = new URL(s); } catch { throw new Error(`${l}: must be a valid http or https URL.`); }
-  if (u.protocol !== 'https:' && u.protocol !== 'http:') throw new Error(`${l}: must use http or https.`);
-  return s;
+  if (/[\s`<>]/.test(s)) reqErr(l, 'contains disallowed URL characters.');
+  let u; try { u = new URL(s); } catch { reqErr(l, 'must be a valid http or https URL.'); }
+  return u.protocol === 'https:' || u.protocol === 'http:' ? s : reqErr(l, 'must use http or https.');
 }
 
 function reqArgv(args) {

@@ -183,6 +183,9 @@ pageTest('Codex Goal toggle, Antigravity Goal+Swarm toggles, and Antigravity Orc
     effortDisabled: effortBox.disabled,
     effortText: effortBox.selectedOptions[0]?.textContent,
     orchHidden: agyOrchPicker.el.hidden,
+    orchValues: agyOrchPicker.boxes.map((b) => b.value),
+    hasDefaultOpt: agyOrchPicker.boxes.some((b) => [...b.options].some((o) => !o.value || /default/i.test(o.textContent))),
+    initialOrch: agyOrchPicker.value(),
     plannerEfforts: [...agyOrchPicker.boxes[1].options].map((o) => o.value),
     executorEfforts: [...agyOrchPicker.boxes[3].options].map((o) => o.value),
   }));
@@ -191,25 +194,29 @@ pageTest('Codex Goal toggle, Antigravity Goal+Swarm toggles, and Antigravity Orc
   assert.equal(agyState.effortDisabled, true);
   assert.equal(agyState.effortText, 'Configured below');
   assert.equal(agyState.orchHidden, false);
-  assert.deepEqual(agyState.plannerEfforts, ['', 'low', 'medium', 'high', 'xhigh']);
-  assert.deepEqual(agyState.executorEfforts, ['', 'low', 'medium', 'high', 'xhigh']);
+  assert.deepEqual(agyState.orchValues, ['gemini-4-neon', 'high', 'gemini-helium', 'high']);
+  assert.equal(agyState.hasDefaultOpt, false, 'no Default dropdown option in Orchestrator pickers');
+  assert.equal(agyState.initialOrch, undefined, 'pre-selected concrete defaults leave override empty');
+  assert.deepEqual(agyState.plannerEfforts, ['low', 'medium', 'high', 'xhigh']);
+  assert.deepEqual(agyState.executorEfforts, ['low', 'medium', 'high', 'xhigh']);
 
   // Picking Planner = Carbon restricts Planner effort to low/medium/high (no xhigh); Executor = Helium keeps xhigh.
+  // Picking the concrete default ('high') clears an effort override; picking non-default ('medium') saves it.
   await page.evaluate(() => {
     agyOrchPicker.boxes[0].value = 'gemini-4-carbon'; agyOrchPicker.boxes[0].dispatchEvent(new Event('change'));
-    agyOrchPicker.boxes[1].value = 'high'; agyOrchPicker.boxes[1].dispatchEvent(new Event('change'));
+    agyOrchPicker.boxes[1].value = 'medium'; agyOrchPicker.boxes[1].dispatchEvent(new Event('change'));
     agyOrchPicker.boxes[3].value = 'xhigh'; agyOrchPicker.boxes[3].dispatchEvent(new Event('change'));
     promptBox.value = 'Run Antigravity goal+swarm+orch'; promptBox.dispatchEvent(new Event('input'));
     taskButton.click();
   });
   const carbonEfforts = await page.evaluate(() => [...agyOrchPicker.boxes[1].options].map((o) => o.value));
-  assert.deepEqual(carbonEfforts, ['', 'low', 'medium', 'high']);
+  assert.deepEqual(carbonEfforts, ['low', 'medium', 'high']);
   const agyAdd = (await sent('add')).at(-1);
   assert.equal(agyAdd.provider, 'antigravity');
   assert.equal(agyAdd.effort, '');
   assert.equal(agyAdd.goalMode, true);
   assert.equal(agyAdd.swarmMode, true);
-  assert.deepEqual(agyAdd.agyOrchestrator, { planner: 'gemini-4-carbon', plannerEffort: 'high', executorEffort: 'xhigh' });
+  assert.deepEqual(agyAdd.agyOrchestrator, { planner: 'gemini-4-carbon', plannerEffort: 'medium', executorEffort: 'xhigh' });
 });
 
 pageTest('a copied draft and a recipe keep Goal, Swarm and the Orchestrator’s settings, and a toggle left out in Settings is not sent', 'command=0.30.2&view=editor&compose=1', async (page, { sent }) => {
@@ -255,4 +262,18 @@ pageTest('a card shows its pull request once it was read, and offers both review
   await page.locator('.card.d[data-task="7"] [aria-label^="More"]').first().click();
   await page.getByRole('menuitem', { name: 'Since my last review' }).click();
   assert.deepEqual((await sent('reviewOpen'))[0], { type: 'reviewOpen', id: 7, title: 'Rename the settings page' });
+});
+
+pageTest('dictating into a card stops with it, as its Stop button goes', 'command=0.29.1&view=editor', async (page, { sent }) => {
+  const id = await page.evaluate(() => {
+    for (const key of renderTasksById.keys()) { openCard(key); if (document.querySelector('.type-in button[data-dictate]')) return key; }
+    return '';
+  });
+  assert.ok(id, 'a card with a live session');
+  await page.evaluate(() => document.querySelector('.type-in button[data-dictate]').click());
+  await say(page, { type: 'dictating', state: 'recording', target: 'type:' + id, elsewhere: false });
+  assert.equal((await sent('dictate')).length, 1);
+  assert.equal((await sent('dictateCancel')).length, 0, 'a redraw is not the card closing');
+  await page.evaluate(() => closeCard());
+  assert.equal((await sent('dictateCancel')).length, 1);
 });

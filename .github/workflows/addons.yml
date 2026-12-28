@@ -1,4 +1,4 @@
-name: Add-on host
+name: Add-on system v2
 on:
   push:
     branches: ['entomatica/**']
@@ -12,7 +12,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_INCREMENTAL: '0'
 jobs:
-  counter:
+  addons:
     strategy:
       fail-fast: false
       matrix:
@@ -23,43 +23,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Locate the counter from Cargo's artifact record
-        shell: pwsh
-        run: |
-          $records = cargo build --locked --example addon-counter --message-format=json-render-diagnostics
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $fixture = @($records | ConvertFrom-Json | Where-Object {
-            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'addon-counter' -and $_.executable
-          })
-          if ($fixture.Count -ne 1 -or !(Test-Path -LiteralPath $fixture[0].executable -PathType Leaf)) { throw 'Missing counter artifact' }
-          "ENTOMATICA_TEST_COUNTER=$($fixture[0].executable)" | Add-Content -LiteralPath $env:GITHUB_ENV
       - run: 'cargo test --locked --lib addons::'
-      - run: cargo test --locked --lib addons::counter_test::session_with_counter -- --ignored --exact
-      - name: Linux static counter containment
-        if: runner.os == 'Linux'
-        timeout-minutes: 2
-        run: |
-          cc -nostdlib -static -Wl,--build-id=none tests/addons/linux/probe.S -o "$RUNNER_TEMP/ento-probe"
-          ENTOMATICA_LINUX_PROBE="$RUNNER_TEMP/ento-probe" cargo test --locked --lib addons::linux::tests::isolated_probe -- --exact --ignored
-          cc -nostdlib -static -fno-stack-protector -fno-builtin -Wl,--build-id=none tests/addons/linux/counter.c -o "$RUNNER_TEMP/ento-counter"
-          echo "ENTOMATICA_LINUX_COUNTER=$RUNNER_TEMP/ento-counter" >> "$GITHUB_ENV"
-      - name: Windows AppContainer containment
-        if: runner.os == 'Windows'
-        timeout-minutes: 2
-        run: |
-          $probe = cargo test --locked --lib addons::windows::isolated_fixture -- --exact --ignored --nocapture 2>&1
-          $result = $LASTEXITCODE
-          $probe | ForEach-Object { Write-Output "$_" }
-          if ($result -ne 0) {
-            # Allow only fixed check labels and numeric OS results into public annotations.
-            $signals = @($probe | Where-Object { "$_" -match '^Windows (isolation probe reached [a-z-]+|probe Winsock result -?[0-9]+)$|^Error: Windows listener received a sandbox connection$' })
-            $other = $probe.Count - $signals.Count
-            Write-Output "::error::Windows containment failed. $($signals.Count) signals, $other non-signal lines. $($signals -join ', ')"
-            exit $result
-          }
-      - name: Signed counter inside the native sandbox
-        timeout-minutes: 2
-        run: cargo test --locked --lib addons::counter_test::isolated_counter -- --exact --ignored
+      - run: cargo clippy --locked --all-targets
   proofs:
     runs-on: ubuntu-latest
     timeout-minutes: 25

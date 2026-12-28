@@ -18,8 +18,9 @@
     td.c-task { position: relative; > .tree-of { margin-bottom: 3px; } }
     .tt { font-size: 13px; -webkit-line-clamp: 1; }
     tr.r {
-      cursor: pointer; content-visibility: auto; contain-intrinsic-size: auto 44px;
-      > td { box-shadow: inset 0 var(--edge-h, 2px) 0 var(--p); &:first-child { box-shadow: inset var(--stripe-w, 3px) 0 0 var(--c), inset 0 var(--edge-h, 2px) 0 var(--p); } }
+      cursor: pointer; content-visibility: auto; contain-intrinsic-size: auto 40px;
+      > td { box-shadow: inset 0 var(--edge-h, 0px) 0 var(--p); &:first-child { box-shadow: inset var(--stripe-w, 3px) 0 0 var(--c), inset 0 var(--edge-h, 0px) 0 var(--p); } }
+      &:not([data-sub-open="1"]) td.c-task .ag-strip > :is(.ag-rows, .ag-all) { display: none; }
       &:hover > td { background: var(--sec); } &.on > td { background: var(--selbg); }
       &.s-needs { > td { background: color-mix(in srgb, var(--needs) var(--needs-tint, 8%), transparent); }
         &:hover > td { background: color-mix(in srgb, var(--needs) calc(var(--needs-tint, 8%) + 6%), transparent); }
@@ -32,8 +33,10 @@
       top: calc(50% + 9px); bottom: 0; width: var(--tree-w); background: var(--tree-line); pointer-events: none; transition: background-color .14s ease; }
   }
   .tb-x > td { box-shadow: inset 2px 0 0 var(--focus); padding: 8px 12px 10px; background: var(--bg); }
-  .c-task { > div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; } .tt { flex: 0 0 auto; max-width: 100%; }
+  .c-task { > div { display: flex; flex-wrap: nowrap; align-items: center; gap: 4px 6px; min-width: 0; } .tt { flex: 0 1 auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    > .ag-strip { margin-top: 2px; > .ag-head { padding: 0; font-size: 11px; } }
     .chip { display: inline-block; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 18px; > .ic { vertical-align: top; margin: 1px 4px 0 0; } } }
+  .c-now .ln { min-width: 0; > span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } }
   .c-agent { .agent-tag { display: flex; overflow: hidden; > :not(.pb) { min-width: 0; } } .pb { margin-right: 6px; vertical-align: middle; } }
   .c-act .acts { flex-wrap: wrap; justify-content: flex-end; }
   .tb-fold .grp { padding: 0; }

@@ -16,18 +16,24 @@ function syncRenderIndexes() {
 }
 const unmountLook = () => { if (mounted) { LOOK_IMPLS[mounted.look]?.unmount?.(mounted.slots); mounted = null; } };
 function mountLook() {
-  const look = currentLook(), mode = currentMode(), impl = LOOK_IMPLS[look];
+  const wanted = wantedLook();
+  if (wanted !== "control" && !LOOK_IMPLS[wanted] && hasLazyGroup(LOOK_GROUPS[wanted] || "ws-" + wanted)) {
+    ensureLook(wanted).then((ok) => { if (ok) queueRender(); });
+    return null;
+  }
+  const look = currentLook(), mode = currentMode(), impl = LOOK_IMPLS[look], place = BoardTheme.pageKey(look);
   if (!impl) return null;
   if (!boardPreview) {
     if (lastLook && lastLook !== look) eaNewLook();
     lastLook = look;
   }
-  if (mounted?.look !== look || mounted.mode !== mode) {
+  if (mounted?.look !== look || mounted.mode !== mode || mounted.place !== place) {
     keepFocus(() => {
       unmountLook(); document.body.classList.toggle("ws-active", !!impl.workspace);
       boardRoot.replaceChildren(); boardRoot.dataset.look = look; boardRoot.dataset.mode = mode;
-      const slots = impl.mount(boardRoot, mode), scrollRegions = [...boardRoot.querySelectorAll("[data-scroll]")];
-      trackScrollRegions(scrollRegions); mounted = { look, mode, slots, scrollRegions };
+      const slots = impl.mount(boardRoot, mode); BoardTheme.page(boardRoot);
+      const scrollRegions = [...boardRoot.querySelectorAll("[data-scroll]")];
+      trackScrollRegions(scrollRegions); mounted = { look, mode, place, slots, scrollRegions };
       boardRoot.append(accountsPop, filterPop);
       if (typeof mountChatBoardOverlays === "function") mountChatBoardOverlays(boardRoot);
       if (typeof mountNotifOverlays === "function") mountNotifOverlays(boardRoot);
@@ -59,39 +65,41 @@ function render() {
   if (hostFrame !== undefined) { cancelAnimationFrame(hostFrame); hostFrame = undefined; }
   BoardTheme.apply(boardPreview ? { ...state.look, palette: boardPreview.palette } : state.look); applyParts();
   if (lastWidth) lastMode = lastWidth < narrowBelow() ? "narrow" : "wide";
-  syncRenderIndexes(); syncNewer(); paintHorizon();
+  syncRenderIndexes(); syncNewer(); if (typeof paintHorizon === "function") paintHorizon();
   if (state.mode !== "board") {
     const notice = [state.mode, state.error, state.folder, state.entomaticalTasks || 0].join("\n");
     if (notice !== blankFor) { unmountLook(); document.body.classList.remove("ws-active"); boardRoot.dataset.look = "blank"; boardRoot.dataset.mode = currentMode(); drawBlank(); blankFor = notice; }
-    eaSyncHeader(); return;
+    eaSyncHeader(); dropLostDictation(); return;
   }
   const m = mountLook(); if (!m) return;
   const impl = LOOK_IMPLS[m.look];
   if (boardUi.sel && snapshotReady && !renderTasksById.has(boardUi.sel)) boardUi.sel = null;
   syncFiltersUi();
+  if (!boardUi.compose && typeof refineWith !== "undefined" && refineWith && !refineWith.hidden) openRefineWith(false);
   if (boardUi.compose) syncComposer();
   else if (typeof liveModelMenus !== "undefined" && liveModelMenus.size) for (const menu of liveModelMenus) menu.sync();
   syncNotice(); paintUsage(); activeVisibleCards = new Set(); detailCards = new Set();
   const model = boardModel(m.look, m.mode);
   keepFocus(() => keepScroll(() => { impl.update(model, m.mode, m.slots); impl.sync?.(m.mode, m.slots); }));
-  placeFilters(); placeAccounts(); eaSyncHeader(); eaSyncBody();
+  placeFilters(); placeAccounts(); placeDrawer(); eaSyncHeader(); eaSyncBody();
   if (typeof syncChatBoard === "function") syncChatBoard();
   if (typeof syncNotifications === "function") syncNotifications();
   if (typeof BoardPr === "object" && BoardPr.sync) BoardPr.sync();
-  paintScreens(); syncWatch(); syncDetail(); BoardAgents.paint();
+  paintScreens(); syncWatch(); syncDetail(); BoardAgents.paint(); dropLostDictation();
 }
-function queueRender() { if (copyOnSelect.holding()) { renderHeld = true; return; } if (hostFrame === undefined) hostFrame = requestAnimationFrame(() => { hostFrame = undefined; render(); }); }
+function queueRender() { if (selectHold.holding()) { renderHeld = true; return; } if (hostFrame === undefined) hostFrame = requestAnimationFrame(() => { hostFrame = undefined; render(); }); }
 function flushDirectDirty() {
   if (directDirty.screens) { directDirty.screens = false; paintScreens(); }
   if (directDirty.chat) { directDirty.chat = false; if (typeof syncChatBoard === "function") syncChatBoard(); }
   if (directDirty.notif) { directDirty.notif = false; if (typeof syncNotifications === "function") syncNotifications(); }
   BoardAgents.flushDeferred?.();
 }
-copyOnSelect.onRelease(() => { if (renderHeld) { renderHeld = false; queueRender(); } flushDirectDirty(); });
+selectHold.onRelease(() => { if (renderHeld) { renderHeld = false; queueRender(); } flushDirectDirty(); });
 
 function takePrefs(prefs) {
   state = { ...state, prefs: prefs && typeof prefs === "object" ? prefs : {} };
   const order = BoardOrder.take(boardPref("order", {})); if (JSON.stringify(order) !== JSON.stringify(boardUi.order)) boardUi.order = order;
+  const subtasks = takeSubtasks(boardPref("subtasks", {})); if (JSON.stringify(subtasks) !== JSON.stringify(boardUi.subtasks)) boardUi.subtasks = subtasks;
   takeBoardParts();
   const lists = {}; for (const k of Object.keys(state.prefs)) if (k.startsWith("ui.ws.")) { const v = boardPref(k.slice(3)); if (v && typeof v === "object") lists[k.slice(6)] = v; }
   Entomatica.loadLists(lists); startWhereLeft();
@@ -104,18 +112,19 @@ function takeLook(look) {
   workspaceSig = sig; Entomatica.loadProfiles(recipes); if (mounted && LOOK_IMPLS[mounted.look]?.workspace) unmountLook();
 }
 const HOST_ACTIONS = {
-  compose: () => openComposer(), search: () => openSearch(), appearance: () => BoardTheme.openEditor(), settings: (v) => openSettings(typeof v === "string" ? v : ""), accounts: () => toggleAccounts(true),
-  profiles: (v) => typeof openProfileEditor === "function" && openProfileEditor(v),
-  planSetup: (v) => typeof BoardPlanSetup === "object" && BoardPlanSetup.open?.(v),
+  compose: () => openComposer(), search: () => openSearch(), appearance: () => BoardTheme.openEditor(), settings: (v) => ensureSettings(typeof v === "string" ? v : ""), accounts: () => toggleAccounts(true),
+  profiles: (v) => ensureProfileEditor(v),
+  planSetup: (v) => ensurePlanSetup(v),
   focus: () => { const open = boardUi.sel && firstShown('.card[data-task="' + cssEsc(boardUi.sel) + '"]'); if (open) { open.tabIndex = -1; open.focus(); } else openComposer(); },
   open: (v) => { if (v != null) { syncRenderIndexes(); eaPeek({ id: String(v) }); } },
+  carryOn: (v) => { if (v?.id != null) { HOST_ACTIONS.open(v.id); openCarryOn(renderTasksById.get(String(v.id)), v.from === "finish" ? "finish" : ""); } },
 };
 // Asked for while the board was still being read: done once it is here, since the editor asks once.
 let askedEarly = null;
 function hostAsked(what, value) {
   if (state.mode === "loading") { askedEarly = [what, value]; return; }
   if (state.mode !== "board") return;
-  if (what === "prs" && typeof BoardPr === "object" && BoardPr.openList) BoardPr.openList();
+  if (what === "prs") ensurePr((pr) => pr.openList());
   else HOST_ACTIONS[what]?.(value);
 }
 function pruneObj(obj, ids) {
@@ -137,14 +146,17 @@ function pruneDeletedTasks(ids) {
   }
   if (typeof partsOpen !== "undefined") for (const k of [...partsOpen.values()]) { const i = k.lastIndexOf(":"); if (i >= 0 && !ids.has(k.slice(i + 1))) partsOpen.delete(k); }
   BoardAgents.prune?.(ids);
+  if (typeof BoardTime === "object") BoardTime.prune(ids);
 }
 function clearBoardRuntime() {
-  state.addon = null;
+  state.addon = null; state.addonSlots = []; state.addonSlotsSig = ""; state.addonSlotsRev = (state.addonSlotsRev || 0) + 1; state.measure = null;
   snapshotReady = false; bumpBoardTasksRev(); indexedBoardRev = -1;
   for (const c of [timelines, adapted, changesAsked, delegationSeen, delegationAsked, detailRevs, changesRevs, openPrompts, showAll, detailOpen, briefOpen, turnsAll, openTimelines, openDelegationLogs, typeof openLoose !== "undefined" ? openLoose : null, partsOpen, cardTermFellBack, typeDrafts, typeSent, signInOpen, dailySignIns]) c?.clear?.();
   if (typeof delegationRevs !== "undefined") delegationRevs.clear();
   if (typeof disposeCardTerminals === "function") disposeCardTerminals();
+  if (typeof resetDaily === "function") resetDaily(); if (typeof lhLastInsights !== "undefined") lhLastInsights = null;
   BoardAgents.reset();
+  if (typeof BoardTime === "object") BoardTime.clear();
   if (typeof BoardPr === "object") BoardPr?.reset?.();
 }
 
@@ -152,19 +164,22 @@ const isBoard = () => state.mode === "board", ifBoard = (fn) => (m) => { if (isB
 const filterProv = (a) => (Array.isArray(a) ? a.filter((r) => r && PROVIDER_NAMES[r.provider] && typeof r.dir === "string") : []);
 const RENDER_MSG = {
   state(m) {
-    const prevFolder = state.folder; state = { ...state, ...(m.state || {}) };
+    const prevFolder = state.folder, prevTerm = rawHash(state.cardTerminal); state = { ...state, ...(m.state || {}) };
+    if (state.longHorizon === true && typeof paintHorizon !== "function") ensureHorizon().then((ok) => { if (ok && typeof paintHorizon === "function") paintHorizon(); });
+    if (rawHash(state.cardTerminal) !== prevTerm) cardTermFellBack.clear();
     const switched = !!(prevFolder && state.folder && prevFolder !== state.folder);
     if (!isBoard() && state.mode !== "loading") askedEarly = null;
     if (!isBoard() || switched) {
       clearBoardRuntime(); if (switched) boardUi.sel = null;
-      state = { ...state, tasks: [], live: [], screens: {}, details: {}, changes: {}, usage: null, limits: null, usageBusy: false, daily: null, dailyError: "", delegationLogs: {}, finishLogs: {}, finishing: {}, pendingFinishes: {}, conflicts: null, chat: [] };
+      state = { ...state, tasks: [], live: [], screens: {}, details: {}, changes: {}, usage: null, limits: null, usageBusy: false, daily: null, dailyError: "", delegationLogs: {}, finishLogs: {}, finishing: {}, pendingFinishes: {}, conflicts: null, chat: [], ...(switched ? { goals: {} } : {}) };
     }
   },
   board: (m) => {
     takeBoard(m.board); state = { ...state, trusted: m.trusted !== false, error: "" };
     if (askedEarly && isBoard()) { const asked = askedEarly; askedEarly = null; hostAsked(...asked); }
   },
-  events: (m) => refreshTasks(takeEvents(m.events)),
+  events: (m) => { if (typeof BoardTime === "object") BoardTime.take(m.events); return refreshTasks(takeEvents(m.events)); },
+  history: byId((m) => { if (typeof BoardTime === "object") BoardTime.takeHistory(m); }),
   prefs: (m) => takePrefs(m.prefs), look: (m) => takeLook(m.look), daily: (m) => takeDaily(m),
   accounts: (m) => { state = { ...state, accounts: Array.isArray(m.accounts) ? m.accounts.filter((a) => a && typeof a.name === "string") : [] }; },
   prompts: (m) => { state = { ...state, prompts: Array.isArray(m.prompts) ? m.prompts.filter((p) => p && typeof p.id === "string" && typeof p.name === "string") : [] }; },
@@ -179,6 +194,13 @@ const RENDER_MSG = {
   finishing: (m) => { state = { ...state, finishing: m.active && typeof m.active === "object" && !Array.isArray(m.active) ? m.active : {} }; },
   pendingFinishes: (m) => { state = { ...state, pendingFinishes: m.active && typeof m.active === "object" && !Array.isArray(m.active) ? m.active : {} }; },
   conflicts: (m) => { state = { ...state, conflicts: m.conflicts && typeof m.conflicts === "object" ? m.conflicts : null }; },
+  addonSlots: (m) => {
+    const next = Array.isArray(m.slots) ? m.slots : [];
+    const sig = rawHash(next);
+    if (state.addonSlotsSig === sig) return false;
+    state = { ...state, addonSlots: next, addonSlotsSig: sig, addonSlotsRev: (state.addonSlotsRev || 0) + 1 };
+    if (typeof syncAddonSlots === "function") syncAddonSlots();
+  },
   error: (m) => { state = { ...state, error: typeof m.error === "string" ? m.error : "" }; },
   codexGoal: byId((m, id) => {
     const prev = state.goals || Object.create(null);
@@ -189,39 +211,45 @@ const RENDER_MSG = {
   }),
 };
 const DIRECT_MSG = {
-  addonStatus: ifBoard((m) => { state = { ...state, addon: m }; syncSettings(); }),
-  vscodeSettings: (m) => takeEditorSettings(m.settings), promptBuilt: ifBoard((m) => promptBuilt(m)),
+  addonStatus: ifBoard((m) => { state = { ...state, addon: m }; if (typeof syncSettings === "function") syncSettings(); }),
+  addonList: ifBoard((m) => { state = { ...state, addon: { ...(state.addon || {}), list: Array.isArray(m.addons) ? m.addons : [] } }; if (typeof syncSettings === "function") syncSettings(); }),
+  measureStatus: ifBoard((m) => { state = { ...state, measure: m }; if (typeof syncSettings === "function") syncSettings(); }),
+  vscodeSettings: (m) => { if (typeof takeEditorSettings === "function") takeEditorSettings(m.settings); else pendingEditorSettings = m.settings; }, promptBuilt: ifBoard((m) => promptBuilt(m)),
   attached: ifBoard((m) => (m.target && typeof attachPasted === "function" ? attachPasted(m.target, m.paths) : attachPaths(m.paths))),
   insertPrompt: ifBoard((m) => insertPrompt(m.prompt, m.title)), previousTask: ifBoard((m) => previousTaskAnswer(m.requestId, m.text)),
   addFailed: ifBoard((m) => typeof restoreFailedAdd === "function" && restoreFailedAdd(m)),
   editFailed: ifBoard((m) => typeof restoreFailedEdit === "function" && restoreFailedEdit(m)),
-  longHorizonPreview: ifBoard((m) => previewHorizonCase(m)),
-  dictating: (m) => dictationState(m), dictated: (m) => dictationWords(m), speechSetup: (m) => BoardSpeechSetup.receive(m),
+  longHorizonPreview: ifBoard((m) => (typeof previewHorizonCase === "function" ? previewHorizonCase(m) : ensureHorizon().then(() => typeof previewHorizonCase === "function" && previewHorizonCase(m)))),
+  dictating: (m) => dictationState(m), dictated: (m) => dictationWords(m), speechSetup: (m) => ensureSpeechSetup(m),
   typed: (m) => { if (Number.isInteger(m.ask)) typedAnswer(m.ask, m.ok === true); },
   screen: (m) => {
     if (!state.screens || typeof state.screens !== "object") state.screens = Object.create(null);
     const id = String(m.id);
     if (id !== "__proto__" && id !== "constructor" && id !== "prototype") state.screens[id] = { text: typeof m.text === "string" ? m.text : "", gone: !!m.gone };
-    if (copyOnSelect.holding()) { directDirty.screens = true; return; }
+    if (selectHold.holding()) { directDirty.screens = true; return; }
     paintScreens();
   },
-  openCarryOn: (m) => openCarryOn(renderTasksById.get(String(m.id)), m.from === "finish" ? "finish" : ""), carryOnNext: (m) => takeCarryOnNext(m),
-  do: (m) => hostAsked(m.what, m.value), workspaceSources: (m) => WorkspaceEditor.receive(m), longHorizonSaved: (m) => finishHorizonSave(m),
-  horizon: (m) => { const could = grading(); state = { ...state, horizon: m.horizon && typeof m.horizon === "object" ? m.horizon : null }; paintHorizon(); if (grading() !== could) queueRender(); },
+  carryOnNext: (m) => takeCarryOnNext(m),
+  do: (m) => hostAsked(m.what, m.value), workspaceSources: (m) => typeof WorkspaceEditor === "object" && WorkspaceEditor.receive(m), longHorizonSaved: (m) => typeof finishHorizonSave === "function" && finishHorizonSave(m),
+  horizon: (m) => { const could = grading(); state = { ...state, horizon: m.horizon && typeof m.horizon === "object" ? m.horizon : null }; if (typeof paintHorizon === "function") paintHorizon(); else if (state.longHorizon === true) ensureHorizon().then(() => typeof paintHorizon === "function" && paintHorizon()); if (grading() !== could) queueRender(); },
   longHorizonInsights: (m) => typeof takeHorizonInsights === "function" && takeHorizonInsights(m),
   longHorizonBackfilled: (m) => typeof takeHorizonBackfill === "function" && takeHorizonBackfill(m),
-  chat: (m) => { state = { ...state, chat: Array.isArray(m.messages) ? m.messages : [] }; if (copyOnSelect.holding()) { directDirty.chat = true; return; } if (typeof syncChatBoard === "function") syncChatBoard(); },
+  chat: (m) => { state = { ...state, chat: Array.isArray(m.messages) ? m.messages : [] }; if (selectHold.holding()) { directDirty.chat = true; return; } if (typeof syncChatBoard === "function") syncChatBoard(); },
   chatFailed: (m) => typeof cbRestoreFailed === "function" && cbRestoreFailed(m),
-  planSetupOpen: (m) => typeof BoardPlanSetup === "object" && BoardPlanSetup.open?.(m),
-  planPreviewResult: (m) => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPreview) BoardPlanSetup.setPreview(m.preview || null, m.error || null); },
+  planSetupOpen: (m) => ensurePlanSetup(m),
+  planPreviewResult: (m) => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPreview) BoardPlanSetup.setPreview(m.preview || null, m.error || null, m.file); },
   planRunResult: (m) => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setResult) BoardPlanSetup.setResult(m); },
-  planPresets: (m) => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPresets) BoardPlanSetup.setPresets(Array.isArray(m.presets) ? m.presets : []); },
+  planPresets: (m) => { const list = Array.isArray(m.presets) ? m.presets : []; if (typeof BoardPlanSetup === "object" && BoardPlanSetup.setPresets) BoardPlanSetup.setPresets(list); else pendingPlanPresets = list; },
 };
 for (const [types, fn] of [
-  [["refining", "refined", "refineFailed"], (m) => takeRefine(m)],
-  [["agents", "agent_log", "agentsClear"], (m) => BoardAgents.receive(m)],
-  [["prList", "prConfig", "prSeen", "prTackled", "prTackleError", "prPreview", "prCreated", "prCreateError", "prStatus"], (m) => BoardPr.receive(m)],
-  [["profileEditorResult", "profileEditorState"], (m) => typeof BoardProfileEditor === "object" && BoardProfileEditor.receive?.(m)],
+  [["refining", "refined", "refineFailed"], (m) => (typeof takeRefine === "function" ? takeRefine(m) : ensureRefine().then(() => typeof takeRefine === "function" && takeRefine(m)))],
+  [["agents", "agent_log", "agentsClear", "processes"], (m) => BoardAgents.receive(m)],
+  [["prList", "prConfig", "prSeen", "prTackled", "prTackleError", "prPreview", "prCreated", "prCreateError", "prStatus"], (m) => {
+    if (typeof BoardPr === "object" && BoardPr.receive) { BoardPr.receive(m); return; }
+    if (typeof takeLazyPrBadge === "function") takeLazyPrBadge(m);
+    if (m.type === "prPreview" || m.type === "prCreated" || m.type === "prCreateError" || m.type === "prTackled" || m.type === "prTackleError" || (m.type === "prStatus" && m.pr)) ensurePr((pr) => pr.receive(m));
+  }],
+  [["profileEditorResult", "profileEditorState"], (m) => (typeof BoardProfileEditor === "object" ? BoardProfileEditor.receive?.(m) : ensureProfileEditor().then(() => typeof BoardProfileEditor === "object" && BoardProfileEditor.receive?.(m)))],
 ]) for (const t of types) DIRECT_MSG[t] = fn;
 
 window.addEventListener("message", (event) => {
@@ -230,7 +258,7 @@ window.addEventListener("message", (event) => {
   switch (m.type) {
     case "notifications":
       state = { ...state, notifications: Array.isArray(m.items) ? m.items : [], notificationsUnread: Number.isInteger(m.unread) && m.unread >= 0 ? m.unread : 0 };
-      if (copyOnSelect.holding()) { directDirty.notif = true; return; }
+      if (selectHold.holding()) { directDirty.notif = true; return; }
       if (typeof syncNotifications === "function") syncNotifications();
       return;
     case "peerDraft": if (typeof peerDraftReceive === "function") peerDraftReceive(m); return;
@@ -250,14 +278,14 @@ if (typeof ResizeObserver === "function") {
       const w = boardRoot.clientWidth; if (!w) return;
       lastWidth = w; lastMode = w < narrowBelow() ? "narrow" : "wide";
       if (boardRoot.dataset.mode && currentMode() !== boardRoot.dataset.mode) queueRender();
-      else { placeFilters(true); placeAccounts(true); if (typeof syncNotifications === "function") syncNotifications(); }
+      else { placeFilters(true); placeAccounts(true); placeDrawer(); if (typeof syncNotifications === "function") syncNotifications(); }
     });
   }).observe(boardRoot);
 }
 if (typeof MutationObserver === "function") { let drawnKind = BoardTheme.kind(); new MutationObserver(() => { const k = BoardTheme.kind(); if (k !== drawnKind) { drawnKind = k; queueRender(); } }).observe(document.body, { attributes: true, attributeFilter: ["class"] }); }
 // accountsPop & notifPop click-away and Escape (guarded by if (e.defaultPrevented) return; in bar.js)
 // are unified through openLayers() + click-away.js; duplicate document listeners removed.
-const clickAway = BoardClickAway.create({ layers: () => (partOn("keys.clickAway") ? openLayers() : []), menuOpen: () => !!openMenuEl || !refineWith.hidden, focused: () => document.activeElement });
+const clickAway = BoardClickAway.create({ layers: () => (partOn("keys.clickAway") ? openLayers() : []), menuOpen: () => !!openMenuEl || (typeof refineWith !== "undefined" && !!refineWith && !refineWith.hidden), focused: () => document.activeElement });
 window.addEventListener("pointerdown", clickAway.down, true);
 window.addEventListener("click", clickAway.click, true);
 
@@ -272,7 +300,7 @@ function boardTick(forceAges = false) {
     BoardAgents.tick?.();
     if (forceAges || tickCount % 30 === 0) paintAges(document.body);
   }
-  if (tickCount % 60 === 0 && usageOn()) queueRender();
+  if (tickCount % 60 === 0 && usageOn()) paintUsage();
 }
 document.addEventListener("visibilitychange", () => { document.body.classList.toggle("page-hidden", document.hidden); if (!document.hidden) boardTick(true); });
 setInterval(boardTick, 1000); render(); send("ready");

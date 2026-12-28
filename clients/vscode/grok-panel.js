@@ -7,7 +7,7 @@
 
 const path = require('path');
 const {
-  samePath, reason, relayBeside: utilRelayBeside, relaySetting, defaultRelayMaxAgeMs,
+  inside, parseJson, samePath, setTimer, reason, relayBeside: utilRelayBeside, relaySetting, defaultRelayMaxAgeMs,
   readRelayAnnouncement, relayAnnounced, relayBefore, relayConnectPlan, relayDisconnectPlan,
 } = require('./host-util');
 const { keepGrokRelayAsync, grokRelayIn } = require('./codex-relay');
@@ -31,7 +31,6 @@ const readBefore = (fsImpl, file) => relayBefore(file, '', fsImpl);
 const PLAN_BASE = { label: 'Grok', section: GROK_SECTION, key: GROK_KEY, binName: 'entomatica-grok', isOurs: isOurGrokRelay, isTheirs: isEntomaticalGrokRelay };
 const connectPlan = (o) => relayConnectPlan({ ...PLAN_BASE, ...o, tailDetail: ['Nothing under ~/.grok or any other provider\u2019s folder is written.', 'Grok has to start again for this to take effect.'] });
 const disconnectPlan = (o) => { const { question, detail, writes } = relayDisconnectPlan({ ...PLAN_BASE, ...o }); return { question, detail, writes }; };
-const inside = (home, file) => { const rel = path.relative(path.resolve(home), path.resolve(file)); return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel); };
 
 async function applyWrites({ vscode, fs, home }, writes) {
   for (const w of writes) {
@@ -104,8 +103,8 @@ async function disconnectGrokPanel(host) {
   return true;
 }
 
-const ownerArgs = (root, id, pid) => ['--project', root, 'panel', String(id), '--window', String(pid)];
-const spawnGrokOwner = (cp, cli, root, id, pid) => cp.spawn(cli, ownerArgs(root, id, pid), { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+const ownerArgs = (root, id, pid, attach = false) => ['--project', root, 'panel', String(id), ...(attach ? ['--attach'] : []), '--window', String(pid)];
+const spawnGrokOwner = (cp, cli, root, id, pid, attach = false) => cp.spawn(cli, ownerArgs(root, id, pid, attach), { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
 function checkSession(id) {
   if (typeof id !== 'string' || !SESSION_RE.test(id) || RESERVED_SESSION_RE.test(id)) throw new Error('This Grok session is not open in this window; open it in the Grok panel first.');
   return id;
@@ -127,11 +126,9 @@ function relayCommand(net, announcement, msg, { timeoutMs = RELAY_TIMEOUT_MS, pl
       try { socket?.destroy(); } catch {}
       if (error) reject(error); else resolve(value);
     };
-    const timer = setTimeout(() => end(new Error(`The Grok relay did not answer in ${Math.round(timeoutMs / 1000)} s.`)), timeoutMs);
-    timer?.unref?.();
+    const timer = setTimer(() => end(new Error(`The Grok relay did not answer in ${Math.round(timeoutMs / 1000)} s.`)), timeoutMs);
     const handleLine = (line) => {
-      if (done || !line.trim()) return;
-      let a; try { a = JSON.parse(line); } catch { return; }
+      const a = !done && line.trim() ? parseJson(line, null) : null;
       if (!a || typeof a !== 'object') return;
       if ((a.sent && typeof a.sent === 'object') || (a.armed && typeof a.armed === 'object')) return end(null, a);
       if (a.refused && typeof a.refused === 'object') return end(new Error(nonEmpty(a.refused.why) ? a.refused.why : 'The Grok relay refused the command.'));

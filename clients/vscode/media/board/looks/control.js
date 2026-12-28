@@ -60,7 +60,7 @@
   }
   const decisionCards = (tasks) => (Array.isArray(tasks) ? tasks : []).filter((t) => t.status === "needs-input" || t.flag === "limited" || t.state === "interrupted");
   const COLUMN_LANES = ["needs-input", "running", "review", "queued", "done"];
-  const inOrder = (model) => COLUMN_LANES.flatMap((key) => model.byKey[key]?.cards || []);
+  const inOrder = (model) => COLUMN_LANES.flatMap((key) => model.byKey[key]?.all || model.byKey[key]?.cards || []);
 
   const ControlDesk = { EFFORT_LEVELS, DEFAULT_RECIPES, inOrder, effortLevel, permPosture, sanitizeRecipe, resolveRecipes, dispatchChanges, buildPods, decisionCards };
   if (typeof module === "object" && module.exports) module.exports = ControlDesk;
@@ -68,7 +68,14 @@
   if (typeof registerLook !== "function" || typeof document === "undefined") return;
 
   // ---- Browser UI -------------------------------------------------------------------------------
-  const collapsedPods = new Set();
+  // Closed subtasks leave the card, but not one that needs the user; default hides done subtasks until expanded.
+  const podPick = (id) => boardUi.subtasks[id];
+  const podKids = (id, kids) => {
+    const pick = podPick(id);
+    if (pick === 0) return kids.filter((k) => columnOf(k) === "needs-input");
+    if (pick === 1) return kids;
+    return kids.filter((k) => columnOf(k) !== "done");
+  };
   const sp = (cls, text, ...kids) => el("span", { cls, text }, kids);
   const bt = (cls, props, ...kids) => el("button", { type: "button", cls, ...props }, kids);
   const dv = (cls, props, ...kids) => el("div", { cls, ...props }, kids);
@@ -192,11 +199,12 @@
   }
 
   function renderDecisions(slots, model) {
-    const urgent = decisionCards(model.tasks), shown = urgent.slice(0, partValue("control.decisionsMost") || 3), sig = urgent.length ? `${urgent.length}|${shown.map((t) => summarySig(t)).join(";")}` : "";
+    const urgent = decisionCards(inOrder(model)), shown = urgent.slice(0, partValue("control.decisionsMost") || 3), sig = urgent.length ? `${urgent.length}|${shown.map((t) => summarySig(t)).join(";")}` : "";
+    const decidedIds = partOn("control.decisions") ? new Set(shown.map((t) => t.id)) : new Set();
     slots.decisions.hidden = !urgent.length;
-    if (slots.decSig === sig) return;
+    if (slots.decSig === sig) return decidedIds;
     slots.decSig = sig;
-    if (!urgent.length) { slots.decisions.replaceChildren(); return; }
+    if (!urgent.length) { slots.decisions.replaceChildren(); return decidedIds; }
     const extra = urgent.length - shown.length;
     slots.decisions.replaceChildren(
       dv("cd-decisions-head", null, icon("alert"), sp("", `${urgent.length} ${urgent.length === 1 ? "card needs" : "cards need"} your decision`), extra > 0 ? sp("muted", `(+${extra} more below)`) : null),
@@ -205,10 +213,11 @@
         const q = t.said || (isRunning(t) && t.attention === "asked" ? (t.line || "Waiting for your answer") : t.flag === "limited" && t.line ? t.line : line.text) || "Needs your attention";
         return dv("cd-dec-row", { data: { id: t.id, provider: key } },
           dv("cd-dec-main", null,
-            dv("cd-dec-top", null, statusIcon(columnOf(t)), sp("cd-id", `#${t.n}`), bt("tt", { text: t.title, title: `#${t.n}: ${t.title}`, data: { open: "1", id: t.id } }), sp("cd-dot"), effortMeterEl(t.effort, key), permBadgeEl(t.permission, t.provider)),
+            dv("cd-dec-top", null, statusIcon(columnOf(t)), sp("cd-id", `#${t.n}`), bt("tt", { text: t.title, title: `#${t.n}: ${t.title}`, data: { open: "1", id: t.id, focusKey: `dec:${t.id}` } }), sp("cd-dot"), effortMeterEl(t.effort, key), permBadgeEl(t.permission, t.provider), ageSpan(t.statusAt || t.updatedAt, "short")),
             el("p", { cls: "cd-dec-q", text: q, title: q })),
-          dv("cd-dec-acts", null, cardActions(t, false).main, button("Inspect", (e) => { e.stopPropagation(); openCard(t.id); }, "Open this card to read its prompt, reply, git changes, and actions.", "b-ghost"), moreButton(t)));
+          dv("cd-dec-acts", null, cardActions(t, false).main, button("Details", (e) => { e.stopPropagation(); openCard(t.id); }, "Open this card to read its prompt, reply, git changes, and actions.", "b-ghost"), moreButton(t)));
       }));
+    return decidedIds;
   }
 
   const peekOf = (t, main, stop = null) => ({ t, id: t.id, status: columnOf(t), title: t.title, main, stop });
@@ -216,28 +225,26 @@
   const accountMark = (t) => (t.account ? asPart("card.account", sp("", t.account)) : null);
   function cardOrPodEl(t, kids = []) {
     const isPod = kids.length > 0, st = columnOf(t), key = providerKey(t), perm = permPosture(t.permission);
-    const line = statusLine(t), { main, stop } = cardActions(t, false), col = isPod && collapsedPods.has(t.id);
+    const line = statusLine(t), { main, stop } = cardActions(t, false), drawn = podKids(t.id, kids);
     const all = isPod ? [t, ...kids] : null, doneN = all ? all.filter((x) => columnOf(x) === "done").length : 0;
     const podBar = isPod ? dv("cd-pod-bar", null,
       dv("cd-pod-track", { title: `${doneN} of ${all.length} done · ${all.filter((x) => renderLiveSet.has(x.id)).length} running` },
-        all.map((x) => el("span", { cls: `cd-pod-seg ${stCls(columnOf(x))}`, data: { provider: providerKey(x) }, style: { flex: "1 1 0" } }))),
-      bt("cd-pod-toggle", { ariaExpanded: String(!col), title: col ? "Expand the subtasks grouped inside this mission pod." : "Collapse the subtasks inside this mission pod.", onclick: () => { col ? collapsedPods.delete(t.id) : collapsedPods.add(t.id); render(); } },
-        icon(col ? "right" : "down"), `${kids.length} ${kids.length === 1 ? "subtask" : "subtasks"} · ${doneN}/${all.length}`)) : null;
-    const kidsBox = isPod && !col ? dv("cd-pod-kids", null, kids.map((k) => {
+        all.map((x) => el("span", { cls: `cd-pod-seg ${stCls(columnOf(x))}`, data: { provider: providerKey(x) }, style: { flex: "1 1 0" } })))) : null;
+    const kidsBox = drawn.length ? dv("cd-pod-kids", null, drawn.map((k) => {
       const kst = columnOf(k), kkey = providerKey(k), kperm = permPosture(k.permission), kacts = cardActions(k, false);
       return [dv(`cd-kid ${stCls(kst)}${boardUi.sel === k.id ? " on" : ""}`, { data: { id: k.id, provider: kkey, perm: kperm } },
-        bt("cd-kid-btn", { title: `Subtask #${k.n}: ${k.title}`, data: { open: "1", id: k.id, focusKey: `tt:${k.id}` } },
+        bt("tt cd-kid-btn", { title: `Subtask #${k.n}: ${k.title}`, data: { open: "1", id: k.id, focusKey: `tt:${k.id}` } },
           statusIcon(kst), sp("cd-dot"), effortMeterEl(k.effort, kkey), sp("cd-id", `#${k.n}`), sp("cd-kid-title", k.title), sp("cd-kid-meta", modelName(k) || providerLabel(k))),
         noticeChips(k), kperm === "bypass" ? el("span", { cls: "cd-perm bypass", title: "Bypass permissions: skips all approval prompts." }, icon("shield")) : null,
-        eaPeekButton(peekOf(k, kacts.main), true), leadButton(kacts.main), moreButton(k)), BoardAgents.strip(k)];
+        eaPeekButton(peekOf(k, kacts.main), true), leadButton(kacts.main), moreButton(k)), BoardAgents.strip(k, "card")];
     })) : null;
-    return el("article", { cls: `${isPod ? "cd-pod" : "cd-card"} ${stCls(st, isPod ? "running" : "queued")}${boardUi.sel === t.id ? " on" : ""}`, data: { id: t.id, status: st, provider: key, perm, ...(!isPod ? { queued: t.state === "queued" ? "1" : "" } : {}) } },
+    return BoardTheme.rows("card", el("article", { cls: `${isPod ? "cd-pod" : "cd-card"} ${stCls(st, isPod ? "running" : "queued")}${boardUi.sel === t.id ? " on" : ""}`, data: { id: t.id, status: st, provider: key, perm, ...(!isPod ? { queued: t.state === "queued" ? "1" : "" } : {}) } },
       dv("cd-meta", null, sp("cd-agent", null, sp("cd-dot"), providerLabel(t), modelName(t) ? ` · ${modelName(t)}` : ""),
         effortMeterEl(t.effort, key), ultracodeEl(t), modeMarks(t, (text, title) => el("span", { text, title })), permBadgeEl(t.permission, t.provider),
         accountMark(t), !isPod && t.isolated ? asPart("card.worktree", el("span", { text: "Worktree", title: "Works in its own isolated Git branch and worktree folder, separate from your main workspace." })) : null, noticeChips(t)),
       dv("cd-head", null, statusIcon(st), sp("cd-id", `#${t.n}`), bt("tt", { text: t.title, title: t.title, data: { open: "1", id: t.id, focusKey: `tt:${t.id}` } }), ageSpan(t.updatedAt, "short")),
       line.text && !saidRepeats(t, line) ? el("p", { cls: `cd-line ${line.kind || ""}`, text: line.text, title: line.title || line.text }) : null,
-      saidEl(t), BoardAgents.strip(t), podBar, actsRow(t, main, stop), kidsBox);
+      saidEl(t), podBar, BoardAgents.strip(t, partOn("control.pods") ? "card" : "lane"), actsRow(t, main, stop), kidsBox));
   }
 
   const COL_DEFS = [
@@ -246,15 +253,15 @@
     ["queued", "Queued", "queued", "Queue empty. Drag any queued card onto a provider dock above to route it."],
   ];
   const podColumn = (pod) => { const c = [pod.root, ...pod.kids].map(columnOf); return c.includes("needs-input") || c.includes("running") ? "active" : c.includes("review") ? "review" : c.includes("queued") ? "queued" : "done"; };
-  const podSig = (p) => `${summarySig(p.root)}|${p.kids.length ? (collapsedPods.has(p.root.id) ? "c" : "o") : "s"}|${renderLiveSet.has(p.root.id) ? 1 : 0}|${BoardAgents.has(p.root.id) ? 1 : 0}|${p.kids.map((k) => `${k.id}:${summarySig(k)}:${renderLiveSet.has(k.id) ? 1 : 0}:${BoardAgents.has(k.id) ? 1 : 0}`).join(",")}`;
+  const podSig = (p) => `${summarySig(p.root)}|${p.kids.length ? (podPick(p.root.id) ?? "a") : "s"}|${renderLiveSet.has(p.root.id) ? 1 : 0}|${BoardAgents.has(p.root.id) ? 1 : 0}|${p.kids.map((k) => `${k.id}:${summarySig(k)}:${renderLiveSet.has(k.id) ? 1 : 0}:${BoardAgents.has(k.id) ? 1 : 0}`).join(",")}`;
 
-  function renderBody(slots, model) {
+  function renderBody(slots, model, decidedIds = null) {
     let b = slots.bodyState;
     if (!b) {
       const cols = {}, grid = dv("cd-grid", null, COL_DEFS.map(([key, title, iconKey, emptyText]) => {
         const badge = countBadge(0), list = dv("cd-col-list"), emptyEl = el("p", { cls: "cd-empty", text: emptyText });
         cols[key] = { badge, list, emptyEl };
-        return el("section", { cls: "cd-col", ariaLabel: title }, el("h2", { cls: "cd-col-h" }, statusIcon(iconKey), sp("", title), badge), list);
+        return el("section", { cls: "cd-col", ariaLabel: title, data: { col: key } }, el("h2", { cls: "cd-col-h" }, statusIcon(iconKey), sp("", title), badge), list);
       }));
       const doneChev = icon("right"), doneBadge = countBadge(0);
       const doneBtn = bt("cd-done-head", { ariaExpanded: "false", title: "Expand to view completed tasks.", onclick: () => setUi({ doneOpen: !boardUi.doneOpen }) }, doneChev, statusIcon("done"), sp("", "Done"), doneBadge);
@@ -264,7 +271,11 @@
     if (model.none) { syncChildren(slots.body, [b.noneEl || (b.noneEl = el("p", { cls: "none", text: "No cards match." }))]); return; }
     const pods = partOn("control.pods") ? buildPods(inOrder(model)) : inOrder(model).map((root) => ({ root, kids: [] }));
     const buckets = { active: [], review: [], queued: [], done: [] };
-    for (const p of pods) buckets[podColumn(p)].push(p);
+    for (const p of pods) {
+      // Blocked tasks already surfaced in Decisions stay once at top instead of repeating below.
+      if (decidedIds?.size && decidedIds.has(p.root.id) && p.kids.every((k) => decidedIds.has(k.id))) continue;
+      buckets[podColumn(p)].push(p);
+    }
     setText(b.cols.queued.emptyEl, partOn("control.docks") && partOn("control.dockDrop") ? "Queue empty. Drag any queued card onto a provider dock above to route it." : "Queue empty.");
     for (const [key] of COL_DEFS) {
       const col = b.cols[key], items = buckets[key];
@@ -286,8 +297,7 @@
     mount(root, mode) {
       const fleet = dv("cd-fleet", { role: "region", ariaLabel: "Providers and dispatch" }), recipes = dv("cd-recipes", { role: "region", ariaLabel: "Run recipes" });
       const decisions = el("section", { cls: "cd-decisions", ariaLabel: "Decisions waiting on you", hidden: true }), body = dv("cd-body");
-      const drawer = layerDrawer("Card", "drawer", mode !== "wide", () => closeCard()), composer = layerPopover("New task", "cmp");
-      composer.classList.add("cmp-pop"); composer.removeAttribute("data-scroll"); composer.append(dv("pop-body", { data: { scroll: "cmp" } }, composerBox));
+      const { drawer, composer } = mountLookLayers(mode);
       root.append(dv("scroll cd-main", { data: { scroll: "main" } }, dv("cd-top", null, fleet, recipes), decisions, noticeBox, body), drawer.el, composer);
       return { fleet, recipes, decisions, body, drawer, composer };
     },
@@ -298,15 +308,10 @@
         const recs = resolveRecipes(state.look), rSig = JSON.stringify([recs, modelsRev]);
         if (slots.recipesSig !== rSig) { slots.recipesSig = rSig; slots.recipes.replaceChildren(sp("cd-recipes-label", "Run recipes"), ...recs.map((r) => recipePillEl(r))); }
       }
-      renderDecisions(slots, model); renderBody(slots, model); renderComposerRecipes();
-      const openId = model.open?.id ?? null, cardChanged = openId !== slots.lastOpenId;
-      slots.lastOpenId = openId;
-      memoCard(slots.drawer.body, model.open, {}, null, "closed");
-      if (mode === "wide") sizeDrawer(slots.drawer.el);
-      showLayer(slots.drawer.el, !!model.open);
-      if (cardChanged && slots.drawer.body) queueMicrotask(() => { slots.drawer.body.scrollTop = slots.drawer.body._scrollTop = 0; });
-      showLayer(slots.composer, boardUi.compose); sizeComposer(slots.composer);
+      const decidedIds = renderDecisions(slots, model); renderBody(slots, model, decidedIds); renderComposerRecipes();
+      syncLookLayers(slots, model);
     },
+    paintUsage(slots) { renderFleetStrip(slots); },
     unmount() { if (typeof recipeBarSlot !== "undefined" && recipeBarSlot) recipeBarSlot.hidden = true; },
     search: () => true, searchOnRequest: true, cardOverlay: () => true, toggleOpen: false,
   });

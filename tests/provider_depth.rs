@@ -1107,3 +1107,18 @@ fn discover_wal_db_tombstone_corruption_truncation_and_proc_resilience() {
     assert!(parsed.contains("s2"));
     assert!(Tombstones::from_json_str("{corrupt").is_empty());
 }
+
+// After it compacts, Codex says how full the context is only in the total.
+#[test]
+fn a_compacted_codex_context_is_not_empty() {
+    use transcripts::{ProviderKind, TranscriptCursor};
+    let tmp = tempdir().unwrap();
+    let log = tmp.path().join("rollout.jsonl");
+    let count = |last: serde_json::Value| json!({ "type": "event_msg", "timestamp": "2026-12-20T10:00:00Z", "payload": { "type": "token_count", "info": { "last_token_usage": last, "model_context_window": 200_000 } } });
+    for (last, tokens) in [(json!({ "input_tokens": 0, "total_tokens": 20_000 }), 20_000), (json!({ "input_tokens": 0, "total_tokens": 0 }), 90_000)] {
+        fs::write(&log, format!("{}\n{}\n", count(json!({ "input_tokens": 90_000, "total_tokens": 91_000 })), count(last))).unwrap();
+        let mut cursor = TranscriptCursor::new(&log, ProviderKind::Codex);
+        cursor.advance().unwrap();
+        assert_eq!(cursor.state.context.as_ref().unwrap().tokens, tokens);
+    }
+}

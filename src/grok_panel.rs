@@ -10,21 +10,21 @@
 //! per-window endpoints under `ENTOMATICA_HOME`, FIFO bounded tracking, chained-relay `asked`
 //! tracking, exact JSON id matching, and session-scoped response envelopes.
 use crate::board::{Board, Task};
-use crate::home;
-use crate::hooks::Told;
+use crate::hooks::{self, Told};
 use crate::panel::{
-    adopt_task, brief_note, emit, emit_ready, finalize_end, forward, opened_timeout,
+    adopt_task, brief_note, emit, emit_ready, existing_cwd, finalize_end, forward, opened_timeout,
     prepend_brief_preserving_slash, relay_prompt, request_id_key, spawn_panel_readers, stdout_out,
     validate_ticket, Out, PanelDriver, PanelEnd, RelayOwner, EVERY,
 };
-use crate::provider;
-pub use crate::relay::RelayAnnouncement;
 use crate::relay::{
     self, announced_in, connect_window, connect_window_pid, contains, contains_ascii_ci, find_program, match_notice,
     parsed, read_announcement_in, refuse, relay_main, write_to_ext, write_to_server, RelayCore,
     RelayDriver, ToExtension, ToServer, LOOKED,
 };
 use crate::session::checkout;
+use crate::util::text::{json_str, json_str_any, quote_arg, truncate_chars};
+use crate::{handoff, home, provider};
+pub use crate::relay::RelayAnnouncement;
 pub use crate::wire::{Link, Pipe};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
@@ -50,9 +50,9 @@ pub const MODE: &str = "Grok's panel runs with its own permissions and approvals
 pub const ASKS: [&str; 4] = ["session/new", "session/load", "session/prompt", "session/cancel"];
 pub const NO_RELAY: &str = "Grok's panel in this window does not run through entomatica-grok";
 pub const UNOPENED: &str = "Grok's panel did not open the conversation within 30 seconds, so its prompt was not sent";
+const UNOPENED_IDLE: &str = "Grok's panel did not open the conversation within 30 seconds";
 pub const UNANSWERED: &str = "Grok did not confirm within 15 seconds that the turn was cancelled, so it may still be running in Grok's panel";
 
-const RESUME_ID: &str = "ento-relay-load";
 const RESERVED: &str = "ento-relay-";
 const RESUME_WINDOW: Duration = Duration::from_secs(30);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -60,20 +60,23 @@ const TRACKED_CAP: usize = 256;
 const SESSIONS_CAP: usize = 64;
 const REPLY_CAP: usize = 64 << 10;
 /// Server notices forwarded to owners; first 3 are critical and bypass `LOOKED`.
-const NOTICES: [&str; 12] = [
+const NOTICES: [&str; 13] = [
     "\"session/request_permission\"", "\"elicitation/create\"", "\"stopReason\"", "\"session/update\"",
     "ask_user_question", "exit_plan_mode", "ask_user", "ask_question", "exit_plan",
-    "request_permission", "user_input", "request_approval",
+    "request_permission", "user_input", "request_approval", "mcp/elicit",
 ];
-const USER_WAIT_HINTS: [&str; 7] = [
-    "request_permission", "elicitation", "ask_user", "ask_question", "exit_plan", "user_input", "request_approval",
+const USER_WAIT_HINTS: [&str; 8] = [
+    "request_permission", "elicitation", "ask_user", "ask_question", "exit_plan", "user_input", "request_approval", "mcp/elicit",
 ];
 
 fn say(text: &str) { crate::wrap::say("entomatica-grok", text); }
 
 pub fn is_user_wait_method(method: &str) -> bool {
-    const EXACT: [&str; 6] = ["session/request_permission", "elicitation/create", "x.ai/ask_user_question", "_x.ai/ask_user_question", "x.ai/exit_plan_mode", "_x.ai/exit_plan_mode"];
-    const PARTS: [&str; 6] = ["ask_user", "ask_question", "exit_plan", "request_permission", "user_input", "request_approval"];
+    const EXACT: [&str; 8] = [
+        "session/request_permission", "elicitation/create", "x.ai/ask_user_question", "_x.ai/ask_user_question",
+        "x.ai/exit_plan_mode", "_x.ai/exit_plan_mode", "x.ai/mcp/elicit", "_x.ai/mcp/elicit",
+    ];
+    const PARTS: [&str; 7] = ["ask_user", "ask_question", "exit_plan", "request_permission", "user_input", "request_approval", "mcp/elicit"];
     EXACT.iter().any(|m| method.eq_ignore_ascii_case(m)) || PARTS.iter().any(|p| contains_ascii_ci(method, p))
 }
 
@@ -179,9 +182,13 @@ impl<V> FifoMap<V> {
 struct GrokState {
     core: RelayCore, new_ids: FifoMap<()>, ext_prompts: FifoMap<String>, pending_user: FifoMap<String>,
     sessions: VecDeque<String>, resume: Option<(u64, String, Option<String>, Instant)>, held: Option<(Value, String, Instant)>,
+    loads: u64,
 }
 
 impl GrokState {
+    /// The id of the latest load this relay asked for. Each load has its own, so the late answer to
+    /// one that timed out is never taken for the next one's.
+    fn load_id(&self) -> String { format!("{RESERVED}load-{}", self.loads) }
     fn remember_session(&mut self, sid: &str) {
         if !safe_session_id(sid) || self.sessions.iter().any(|s| s == sid) { return; }
         if self.sessions.len() >= SESSIONS_CAP { self.sessions.pop_front(); }
@@ -243,7 +250,8 @@ impl GrokRelay {
         if at.elapsed() > RESUME_WINDOW { return None; }
         let cwd = cwd.map_or_else(|| params["cwd"].clone(), Value::String);
         let servers = params.get("mcpServers").cloned().unwrap_or_else(|| json!([]));
-        let load = json!({ "jsonrpc": "2.0", "id": RESUME_ID, "method": "session/load", "params": { "sessionId": session, "cwd": cwd, "mcpServers": servers } });
+        s.loads += 1;
+        let load = json!({ "jsonrpc": "2.0", "id": s.load_id(), "method": "session/load", "params": { "sessionId": session, "cwd": cwd, "mcpServers": servers } });
         s.held = Some((id.clone(), session, Instant::now()));
         drop(s);
         let (shared, ext) = (Arc::clone(&self.state), Arc::clone(ext));
@@ -254,6 +262,7 @@ impl GrokRelay {
     fn finish_resumed(&self, ext: &ToExtension, msg: &Value) -> bool {
         let reply = {
             let Ok(mut s) = self.state.lock() else { return true };
+            if msg["id"] != s.load_id() { return true; }
             let Some((id, session, _)) = s.held.take() else { return true };
             let (reply, note) = match msg.get("error") {
                 Some(e) => (json!({ "jsonrpc": "2.0", "id": id, "error": e }), json!({ "resume": { "failed": session, "error": e } })),
@@ -277,11 +286,11 @@ impl RelayDriver for GrokRelay {
     const PANEL_NAME: &'static str = "Grok's panel";
     fn log(&self, msg: &str) { say(msg); }
     fn window_pid(&self) -> Option<u32> { relay::unwrap_window_pid(&["entomatical-grok"]) }
-    fn connect_client(&self, tx: SyncSender<String>) -> Option<u64> {
+    fn connect_client(&self, tx: SyncSender<String>) -> Option<(u64, crate::relay::Behind)> {
         let mut s = self.state.lock().ok()?;
         let sessions: Vec<&str> = s.sessions.iter().map(String::as_str).collect();
         let greeting = json!({ "relay": { "ready": s.core.ready, "sessions": sessions } });
-        Some(s.core.clients.add(&greeting, tx))
+        Some((s.core.clients.add(&greeting, tx), s.core.clients.behind.clone()))
     }
     fn disconnect_client(&self, id: u64) {
         if let Ok(mut s) = self.state.lock() {
@@ -328,17 +337,17 @@ impl RelayDriver for GrokRelay {
     }
 
     fn on_server_line(&self, line: &[u8], _to: &ToServer, ext: &ToExtension) -> bool {
-        let (ready, owners, init, tracked_replies, loading, has_asked, expired) = self.state.lock().map_or(
-            (true, false, false, false, None, false, false),
+        let (ready, owners, init, tracked_replies, loading, has_asked, expired, loads) = self.state.lock().map_or(
+            (true, false, false, false, None, false, false, false),
             |s| (
                 s.core.ready, !s.core.clients.is_empty(), s.core.init.is_some(),
                 !s.new_ids.is_empty() || !s.ext_prompts.is_empty(),
                 s.held.as_ref().map(|(_, sid, _)| sid.clone()), !s.core.asked.is_empty(),
-                s.held.as_ref().is_some_and(|(_, _, at)| at.elapsed() >= LOAD_TIMEOUT),
+                s.held.as_ref().is_some_and(|(_, _, at)| at.elapsed() >= LOAD_TIMEOUT), s.loads > 0,
             ),
         );
         if expired { expire_held(&self.state, ext); }
-        let ours = (has_asked || loading.is_some()) && contains(line, relay::MARK_QUOTED);
+        let ours = (has_asked || loads) && contains(line, relay::MARK_QUOTED);
         let answer = !ready && init && contains(line, "\"result\"");
         let tracked = tracked_replies && (contains(line, "\"result\"") || contains(line, "\"error\""))
             && (if line.len() <= LOOKED { contains(line, "\"id\"") } else { self.state.lock().is_ok_and(|s| matches_tracked_id(&s, line)) });
@@ -351,7 +360,7 @@ impl RelayDriver for GrokRelay {
         };
         let response = msg.get("method").is_none();
         if ours && response {
-            if loading.is_some() && msg["id"] == RESUME_ID { return self.finish_resumed(ext, &msg); }
+            if msg["id"].as_str().is_some_and(|i| i.starts_with(RESERVED)) { return self.finish_resumed(ext, &msg); }
             if let Ok(mut s) = self.state.lock() {
                 if s.core.take_asked(&msg) { s.core.clients.broadcast(&json!({ "server": msg })); return true; }
             }
@@ -450,11 +459,152 @@ pub fn connect_with_token(window: u32, token: &str) -> Result<Link> { connect_wi
 // Persistent Grok panel owner (`panel ID --window PID`) built on `panel::RelayOwner`
 // ---------------------------------------------------------------------------
 
+const WAIT_PROMPT_MAX: usize = 360;
+
 fn wait_line(method: &str) -> &'static str {
     if contains_ascii_ci(method, "exit_plan") { "Has a plan for you to approve in Grok's panel" }
     else if contains_ascii_ci(method, "ask_user") || contains_ascii_ci(method, "ask_question") || contains_ascii_ci(method, "user_input") {
         "Asked you something in Grok's panel"
     } else { "Waiting for your approval in Grok's panel" }
+}
+
+fn inline_clean(s: &str) -> String { s.split_whitespace().collect::<Vec<_>>().join(" ") }
+
+fn clip_wait_prompt(raw: &str) -> Option<String> {
+    let clean = inline_clean(&handoff::redact(raw));
+    if clean.is_empty() { return None; }
+    Some(if clean.chars().count() <= WAIT_PROMPT_MAX { clean } else { truncate_chars(&clean, WAIT_PROMPT_MAX - 1, "…") })
+}
+
+fn format_command(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let clean = inline_clean(s);
+            (!clean.is_empty()).then_some(clean)
+        }
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().filter_map(Value::as_str).map(|a| {
+                let t = a.trim();
+                if t.is_empty() || t.chars().any(char::is_whitespace) { quote_arg(t) } else { t.to_owned() }
+            }).collect();
+            (!parts.is_empty()).then(|| parts.join(" "))
+        }
+        _ => None,
+    }
+}
+
+fn option_labels(v: Option<&Value>) -> Vec<String> {
+    let Some(items) = v.and_then(Value::as_array) else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in items {
+        let label = item.as_str().map(inline_clean)
+            .or_else(|| json_str_any(item, &["label", "name", "title", "value"]).map(inline_clean))
+            .filter(|s| !s.is_empty());
+        if let Some(l) = label { out.push(l); }
+    }
+    if out.len() > 6 {
+        let extra = out.len() - 5;
+        out.truncate(5);
+        out.push(format!("+{extra} more"));
+    }
+    out
+}
+
+fn append_options(base: String, opts: &[String]) -> String {
+    if opts.is_empty() { base } else { format!("{base} (Options: {})", opts.join(", ")) }
+}
+
+fn format_questions(params: &Value) -> Option<String> {
+    let qs = params.get("questions").and_then(Value::as_array)?;
+    let mut parts = Vec::new();
+    for q in qs {
+        let text = json_str_any(q, &["question", "prompt", "message", "header", "title"]).map(inline_clean).unwrap_or_default();
+        let opts = option_labels(q.get("options").or_else(|| q.get("choices")));
+        if !text.is_empty() { parts.push(append_options(text, &opts)); }
+        else if !opts.is_empty() { parts.push(format!("Options: {}", opts.join(", "))); }
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+fn tool_input_detail(raw: &Value) -> Option<String> {
+    let parsed_owned = raw.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let obj = parsed_owned.as_ref().unwrap_or(raw);
+    if let Some(cmd) = obj.get("command").and_then(format_command) { return Some(cmd); }
+    if let Some(s) = json_str_any(obj, &["file_path", "path", "url", "query", "description", "reason", "prompt", "message"]) {
+        return Some(inline_clean(s));
+    }
+    raw.as_str().map(inline_clean).filter(|s| !s.is_empty())
+}
+
+fn tool_call_content_text(tc: &Value) -> Option<String> {
+    let items = tc.get("content").and_then(Value::as_array)?;
+    for item in items {
+        if let Some(t) = item.pointer("/content/text").and_then(Value::as_str).or_else(|| item.get("text").and_then(Value::as_str)) {
+            let clean = inline_clean(t);
+            if !clean.is_empty() { return Some(clean); }
+        }
+    }
+    None
+}
+
+fn grok_wait_prompt(method: &str, params: &Value) -> Option<String> {
+    if let Some(qs) = format_questions(params) { return clip_wait_prompt(&qs); }
+    if contains_ascii_ci(method, "exit_plan") {
+        let plan = json_str_any(params, &["planContent", "plan_content", "plan", "message", "description", "prompt", "title"])?;
+        let summary: Vec<String> = plan.lines()
+            .map(|l| inline_clean(l.trim().trim_start_matches('#')))
+            .filter(|l| !l.is_empty())
+            .take(4)
+            .collect();
+        if summary.is_empty() { return None; }
+        return clip_wait_prompt(&format!("Approve plan: {}", summary.join(" — ")));
+    }
+    if contains_ascii_ci(method, "elicit") {
+        let server = json_str_any(params, &["serverName", "server_name", "server"]).map(inline_clean);
+        let msg = json_str_any(params, &["message", "prompt", "description", "question"]).map(inline_clean);
+        let url = json_str(params, "url").map(inline_clean);
+        let mut body = match (server, msg) {
+            (Some(s), Some(m)) => if contains_ascii_ci(&m, &s) { m } else { format!("{s}: {m}") },
+            (None, Some(m)) => m,
+            (Some(s), None) => if let Some(u) = &url { format!("{s}: {u}") } else { format!("MCP request from {s}") },
+            (None, None) => url.clone()?,
+        };
+        if let Some(u) = url.filter(|u| !body.contains(u.as_str())) { body.push_str(&format!(" ({u})")); }
+        return clip_wait_prompt(&body);
+    }
+    let tc = params.get("toolCall").or_else(|| params.get("tool_call"));
+    let title = tc.and_then(|t| json_str_any(t, &["title", "description"])).map(inline_clean);
+    let tool = tc.and_then(|t| json_str_any(t, &["toolName", "tool_name", "name", "kind"]))
+        .or_else(|| json_str_any(params, &["toolName", "tool_name", "tool"]))
+        .map(inline_clean);
+    let detail = tc.and_then(|t| t.get("rawInput").or_else(|| t.get("raw_input")).or_else(|| t.get("input")).or_else(|| t.get("arguments")).and_then(tool_input_detail))
+        .or_else(|| params.get("command").and_then(format_command))
+        .or_else(|| tc.and_then(|t| t.get("locations").and_then(Value::as_array)?.iter().find_map(|l| json_str(l, "path").map(inline_clean))))
+        .or_else(|| tc.and_then(tool_call_content_text));
+    let reason = json_str_any(params, &["question", "message", "prompt", "reason", "description", "title"]).map(inline_clean);
+    let opts = option_labels(params.get("options").or_else(|| params.get("choices")));
+    let mut base = match (title, tool.as_deref(), detail) {
+        (Some(ti), _, Some(d)) if !contains_ascii_ci(&ti, &d) => format!("{ti}: {d}"),
+        (Some(ti), _, _) => ti,
+        (None, Some(tl), Some(d)) if !contains_ascii_ci(&d, tl) => format!("{tl}: {d}"),
+        (None, _, Some(d)) => d,
+        (None, Some(tl), None) => match reason.as_deref() {
+            Some(r) if !contains_ascii_ci(r, tl) => format!("{tl}: {r}"),
+            Some(r) => r.to_owned(),
+            None => tl.to_owned(),
+        },
+        (None, None, None) => reason.clone().unwrap_or_default(),
+    };
+    if let Some(r) = reason.as_deref() {
+        if !base.is_empty() && !contains_ascii_ci(&base, r) { base.push_str(&format!(" — {r}")); }
+    }
+    if base.is_empty() {
+        if opts.is_empty() { return None; }
+        return clip_wait_prompt(&format!("Options: {}", opts.join(", ")));
+    }
+    let is_approval = contains_ascii_ci(method, "permission") || contains_ascii_ci(method, "approval");
+    let prefixed = if is_approval && !base.to_ascii_lowercase().starts_with("approve") { format!("Approve: {base}") } else { base };
+    clip_wait_prompt(&append_options(prefixed, &opts))
 }
 
 fn append_reply(buf: &mut String, chunk: &str) {
@@ -468,8 +618,8 @@ fn append_reply(buf: &mut String, chunk: &str) {
 
 #[derive(Default)]
 struct GrokDriver {
-    relay_sessions: Vec<String>, session: String, spoken: bool, resume_failed: Option<String>,
-    prompt_id: Option<String>, pending_send: Option<String>,
+    relay_sessions: Vec<String>, session: String, folder: String, spoken: bool, resume_failed: Option<String>,
+    prompt_id: Option<String>, pending_send: Option<String>, last_title: Option<String>,
 }
 type Owner<'a> = RelayOwner<'a, GrokDriver>;
 
@@ -488,6 +638,22 @@ impl GrokDriver {
         owner.send_line(&msg)
     }
 
+    fn apply_title(owner: &mut Owner<'_>, raw: &str) {
+        let Some(title) = hooks::fitting(raw) else { return };
+        if owner.driver.last_title.as_deref() == Some(title.as_str()) { return; }
+        if owner.db.named(owner.claim.id).unwrap_or(true) { return; }
+        owner.driver.last_title = Some(title.clone());
+        owner.record(&Told { title: Some(title), ..Told::default() });
+    }
+
+    fn sync_summary_title(owner: &mut Owner<'_>) {
+        if owner.driver.session.is_empty() || owner.db.named(owner.claim.id).unwrap_or(true) { return; }
+        let (session, folder) = (owner.driver.session.clone(), owner.driver.folder.clone());
+        if let Some(title) = hooks::grok_title(&session, &folder, "") {
+            Self::apply_title(owner, &title);
+        }
+    }
+
     fn finish_turn(owner: &mut Owner<'_>, answer: std::result::Result<Value, String>) -> Option<PanelEnd> {
         owner.busy = false; owner.driver.prompt_id = None; owner.driver.pending_send = None;
         owner.questions.clear(); owner.announced = false;
@@ -501,15 +667,19 @@ impl GrokDriver {
             Err(error) if owner.interrupting.is_none() => owner.event(json!({ "hook_event_name": "StopFailure", "error": error, "last_assistant_message": reply })),
             Err(_) => {}
         }
+        Self::sync_summary_title(owner);
         owner.interrupting.is_some().then(|| owner.stop_immediate("you asked with entomatica stop, and Grok cancelled the turn"))
     }
 
     fn answered(owner: &mut Owner<'_>, id: &str, answer: std::result::Result<Value, String>) -> Option<PanelEnd> {
         match owner.asked.remove(id)? {
             "prompt" => {
-                if owner.driver.pending_send.as_deref() == Some(id) && answer.is_err() {
-                    owner.driver.pending_send = None;
-                    owner.emit(&json!({ "error": format!("Grok did not take the line: {}", answer.as_ref().err().map_or("", String::as_str)) }));
+                if owner.driver.pending_send.take_if(|sent| sent == id).is_some() {
+                    match &answer {
+                        // An answer can overtake the relay's word that it sent the line. It proves the same.
+                        Ok(_) => owner.emit(&json!({ "sent": { "session": owner.driver.session, "id": id } })),
+                        Err(why) => owner.emit(&json!({ "error": format!("Grok did not take the line: {why}") })),
+                    }
                 }
                 Self::finish_turn(owner, answer)
             }
@@ -632,12 +802,15 @@ impl PanelDriver for GrokDriver {
             owner.step_line(&msg);
             return Some(PanelEnd::Stopped(msg, "stopped"));
         }
+        if id.is_empty() && !owner.seen { owner.driver.resume_failed = Some(why); return None; }
         Self::answered(owner, id, Err(why))
     }
 
     fn on_response(owner: &mut Owner<'_>, id: &str, ans: std::result::Result<Value, String>, env: &Value) -> Option<PanelEnd> {
         if owner.asked.contains_key(id) { return Self::answered(owner, id, ans); }
-        let same = env["session"].as_str().is_none_or(|s| s == owner.driver.session);
+        // The relay names the session of each turn the panel started. An answer without one belongs
+        // to another task's own prompt, or to no turn at all.
+        let same = env["session"].as_str() == Some(owner.driver.session.as_str());
         let server = &env["server"];
         if owner.busy && !owner.driver.session.is_empty() && same
             && (server["result"]["stopReason"].is_string() || (server.get("error").is_some() && owner.driver.prompt_id.is_none()))
@@ -655,13 +828,26 @@ impl PanelDriver for GrokDriver {
                 && (event_session == Some(owner.driver.session.as_str())
                     || (event_session.is_none() && owner.driver.relay_sessions.len() <= 1 && owner.busy));
             if is_user_wait_method(method) && mine && request_id_key(id).is_some_and(|k| owner.questions.insert(k)) {
-                owner.waiting(method, wait_line(method));
+                let extracted = grok_wait_prompt(method, params);
+                let line = extracted.as_deref().unwrap_or_else(|| wait_line(method));
+                let said = extracted.as_deref().unwrap_or("");
+                let _ = owner.db.set_fact(owner.claim.id, "said", &json!({ "attempt": owner.claim.attempt, "text": said }).to_string());
+                owner.waiting(method, line);
             }
-        } else if method == "session/update" && !owner.driver.session.is_empty() && event_session == Some(owner.driver.session.as_str()) && owner.busy {
-            owner.driver.spoken = true;
+        } else if method == "session/update" && !owner.driver.session.is_empty() && event_session == Some(owner.driver.session.as_str()) {
             let u = &params["update"];
-            if u["sessionUpdate"] == "agent_message_chunk" && u["content"]["type"].as_str().unwrap_or("text") == "text" {
-                if let Some(t) = u["content"]["text"].as_str() { append_reply(&mut owner.reply, t); }
+            if u["sessionUpdate"] == "session_info_update" {
+                if let Some(t) = u["title"].as_str()
+                    .or_else(|| u["generated_title"].as_str())
+                    .or_else(|| u["session_summary"].as_str())
+                {
+                    Self::apply_title(owner, t);
+                }
+            } else if owner.busy {
+                owner.driver.spoken = true;
+                if u["sessionUpdate"] == "agent_message_chunk" && u["content"]["type"].as_str().unwrap_or("text") == "text" {
+                    if let Some(t) = u["content"]["text"].as_str() { append_reply(&mut owner.reply, t); }
+                }
             }
         }
         None
@@ -673,12 +859,38 @@ struct Opening { task: Task, folder: String, prompt: Option<String> }
 pub(crate) fn run(db: &mut Board, id: u32, window: u32) -> Result<u8> {
     let (_, key) = validate_ticket(db, id, "grok", |task| {
         ensure!(task.provider == "grok", "Task #{id} runs on {}, not on Grok", if task.provider.is_empty() { "no provider" } else { task.provider.as_str() });
+        // The extension draws only the sessions it opened itself, and has no command that opens one
+        // by id: a new conversation would run where nobody sees it or can answer its questions.
+        ensure!(!task.session.is_empty(), "Grok's panel cannot show a conversation that the board starts, so nothing was started. Open task #{id} in a terminal instead:  entomatica edit {id} --place held");
         provider::one_sign_in(&task.provider, &task.place, &task.account)
     })?;
     let (link, server_pid) = connect_pid(window).map_err(|why| anyhow::anyhow!(
         "{NO_RELAY} ({why:#}). Connect Grok's panel to Entomatica, restart Grok so that it starts again through entomatica-grok, then open task #{id} again. If no editor opens it within two minutes, it returns to Queued"
     ))?;
     run_with_link_pid(db, id, window, &key, link, server_pid, io::stdin(), stdout_out())
+}
+
+pub fn run_attach(db: &mut Board, id: u32, window: u32) -> Result<u8> {
+    home::require(db)?;
+    let (link, server_pid) = connect_pid(window).map_err(|why| anyhow::anyhow!(
+        "{NO_RELAY} ({why:#}). Connect Grok's panel to Entomatica and restart Grok so it runs through entomatica-grok"
+    ))?;
+    let (claim, _same_attempt) = db.attach_panel(id, "grok")?;
+    let _ = db.listens(&claim, "grok");
+    let mut task = db.task(id)?;
+    task.attempt = claim.attempt;
+    let folder = forward(&existing_cwd(db, &task));
+    let opening = Opening { prompt: None, task, folder };
+    let out = stdout_out();
+    emit_ready(&out, &claim, &opening.task, &opening.folder, &forward(&db.project), "", &opening.task.model, MODE, Some(window));
+    let (send, heard) = spawn_panel_readers(link, io::stdin(), out.clone());
+    let end = {
+        let driver = GrokDriver { folder: opening.folder.clone(), ..GrokDriver::default() };
+        let mut owner = RelayOwner::new(db, &claim, send, out.clone(), heard, driver).with_server_pid(server_pid);
+        begin(&mut owner, &opening, &mut false).unwrap_or_else(|e| e)
+    };
+    emit(&out, &finalize_end(db, claim, end, "Grok's panel", false)?);
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -696,7 +908,8 @@ fn run_with_link_pid(db: &mut Board, id: u32, window: u32, key: &str, link: Link
     let (send, heard) = spawn_panel_readers(link, input, out.clone());
     let (fresh, mut sent) = (opening.task.session.is_empty(), false);
     let end = {
-        let mut owner = RelayOwner::new(db, &claim, send, out.clone(), heard, GrokDriver::default()).with_server_pid(server_pid);
+        let driver = GrokDriver { folder: opening.folder.clone(), ..GrokDriver::default() };
+        let mut owner = RelayOwner::new(db, &claim, send, out.clone(), heard, driver).with_server_pid(server_pid);
         let end = begin(&mut owner, &opening, &mut sent).unwrap_or_else(|e| e);
         sent |= owner.driver.spoken;
         end
@@ -728,13 +941,14 @@ fn begin(owner: &mut Owner<'_>, opening: &Opening, sent: &mut bool) -> std::resu
     }
     let session = owner.driver.session.clone();
     owner.bind_conversation(&session, "session")?;
+    if !task.session.is_empty() { GrokDriver::sync_summary_title(owner); }
     owner.emit(&json!({ "open": { "session": session, "resume": !owner.seen } }));
+    if !owner.seen {
+        let _ = owner.until(opened_timeout("ENTOMATICA_GROK_OPEN_MS"), |o| o.seen || o.driver.resume_failed.is_some())?;
+        if let Some(why) = owner.driver.resume_failed.take() { return Err(owner.fail(why, "refused")); }
+        if !owner.seen { return Err(owner.fail(if opening.prompt.is_some() { UNOPENED } else { UNOPENED_IDLE }.into(), "unopened")); }
+    }
     if let Some(prompt) = &opening.prompt {
-        if !owner.seen {
-            let _ = owner.until(opened_timeout("ENTOMATICA_GROK_OPEN_MS"), |o| o.seen || o.driver.resume_failed.is_some())?;
-            if let Some(why) = owner.driver.resume_failed.take() { return Err(owner.fail(why, "refused")); }
-            if !owner.seen { return Err(owner.fail(UNOPENED.into(), "unopened")); }
-        }
         let body = if task.session.is_empty() {
             prepend_brief_preserving_slash("", &brief_note(owner.db, task, "Grok's panel"), prompt).0
         } else { prompt.clone() };
@@ -749,18 +963,7 @@ fn begin(owner: &mut Owner<'_>, opening: &Opening, sent: &mut bool) -> std::resu
             }
         }
     }
-    let mut waits = opening.prompt.is_none() && !task.session.is_empty();
-    loop {
-        if waits && owner.seen {
-            waits = false;
-            owner.record(&Told {
-                reopened: true,
-                note: json!({ "event": "PanelState", "state": "idle", "panel": true }).to_string(),
-                ..Told::default()
-            });
-        }
-        if let Some(end) = owner.step(EVERY) { return Ok(end); }
-    }
+    Ok(owner.run_reopen_loop(opening.prompt.is_none() && !task.session.is_empty(), EVERY))
 }
 
 #[cfg(test)]
@@ -831,6 +1034,35 @@ mod owner_tests {
     }
 
     #[test]
+    fn a_late_answer_to_a_load_that_timed_out_does_not_settle_the_next_one() {
+        let (relay, ext) = (GrokRelay::default(), Arc::new(Mutex::new(io::stdout())));
+        {
+            let mut s = relay.state.lock().unwrap();
+            (s.held, s.loads) = (Some((json!(5), "grok-b".into(), Instant::now())), 2);
+        }
+        assert!(relay.finish_resumed(&ext, &json!({ "id": "ento-relay-load-1", "error": { "message": "late" } })));
+        assert_eq!(relay.state.lock().unwrap().held.as_ref().map(|h| h.1.as_str()), Some("grok-b"));
+    }
+
+    #[test]
+    fn a_resume_without_a_prompt_ends_when_grok_cannot_load_the_conversation() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_tmp, project, mut db, id, key) = setup_board("", "grok-lost");
+        let ((owner_link, mut mock), (win_owner, win_far)) = (mock_pair(), mock_pair());
+        let (relay_rx, out_json) = (json_rx(mock.recv), json_rx(win_far.recv));
+        let out: Out = Arc::new(Mutex::new(Box::new(win_owner.send)));
+        let handle = thread::spawn(move || run_with_link(&mut db, id, 4242, &key, owner_link, win_owner.recv, out));
+        writeln!(mock.send, "{}", json!({ "relay": { "ready": true, "sessions": [] } })).unwrap();
+        recv_until(&relay_rx, "resume", |v| v["op"] == "resume");
+        writeln!(mock.send, "{}", json!({ "resume": { "failed": "grok-lost", "error": { "message": "no such session" } } })).unwrap();
+        let ended = recv_until(&out_json, "ended", |v| v.get("ended").is_some());
+        assert_eq!(ended["ended"], json!({ "state": "failed", "how": "refused", "why": "no such session" }));
+        assert_eq!(handle.join().unwrap().unwrap(), 0);
+        assert_eq!(Board::open(&project).unwrap().task(id).unwrap().session, "grok-lost");
+        drop(win_far.send);
+    }
+
+    #[test]
     fn owner_lifecycle_fresh_prompt_wait_stop_and_disconnect() {
         let _guard = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let send = |w: &mut Pipe, v: Value| { writeln!(w, "{v}").unwrap(); w.flush().unwrap(); };
@@ -856,6 +1088,8 @@ mod owner_tests {
             let prompt_id = prompt_req["id"].as_str().unwrap().to_owned();
             send(&mut mock.send, json!({ "sent": { "id": prompt_id, "method": "session/prompt" } }));
             send(&mut mock.send, json!({ "session": "grok-other", "server": { "id": 999, "result": { "stopReason": "end_turn" } } }));
+            // Another task's own prompt, answered through the same relay, names no session.
+            send(&mut mock.send, json!({ "server": { "id": "ento-1-2", "result": { "stopReason": "end_turn" } } }));
             send(&mut mock.send, json!({ "server": { "method": "session/update", "params": { "sessionId": "grok-s1", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Working on it." } } } } }));
             send(&mut mock.send, json!({ "server": { "id": 77, "method": "session/request_permission", "params": { "sessionId": "grok-s1" } } }));
 
@@ -873,6 +1107,21 @@ mod owner_tests {
             let send2_id = send2["id"].as_str().unwrap().to_owned();
             send(&mut mock.send, json!({ "sent": { "id": send2_id, "method": "session/prompt" } }));
             assert_eq!(recv_until(&out_json, "sent ack", |v| v.get("sent").is_some())["sent"]["session"], "grok-s1");
+            send(&mut mock.send, json!({ "server": { "id": send2_id, "result": { "stopReason": "end_turn" } } }));
+            wait_attention(&mut check, id, "idle", None);
+
+            // The answer comes before the relay's word that it sent the line, and the window hears of it once.
+            send(&mut win_far.send, json!({ "send": "Third turn" }));
+            let send3_id = recv_until(&relay_rx, "third prompt", |_| true)["id"].as_str().unwrap().to_owned();
+            send(&mut mock.send, json!({ "server": { "id": send3_id, "result": { "stopReason": "end_turn" } } }));
+            send(&mut mock.send, json!({ "sent": { "id": send3_id, "method": "session/prompt" } }));
+            assert_eq!(recv_until(&out_json, "sent before its word", |v| v.get("sent").is_some())["sent"]["id"], json!(send3_id));
+            wait_attention(&mut check, id, "idle", None);
+
+            send(&mut win_far.send, json!({ "send": "Fourth turn" }));
+            let send2_id = recv_until(&relay_rx, "fourth prompt", |_| true)["id"].as_str().unwrap().to_owned();
+            send(&mut mock.send, json!({ "sent": { "id": send2_id, "method": "session/prompt" } }));
+            assert_eq!(recv_until(&out_json, "fourth sent ack", |v| v.get("sent").is_some())["sent"]["id"], json!(send2_id));
 
             check.conn().execute("UPDATE tasks SET stopped=1 WHERE id=?1", [id]).unwrap();
             let cancel = recv_until(&relay_rx, "cancel", |_| true);
@@ -905,5 +1154,133 @@ mod owner_tests {
             assert_eq!((final_task.state.as_str(), final_task.session.as_str()), ("review", "grok-existing"));
             drop(win_far.send);
         }
+    }
+
+    #[test]
+    fn grok_wait_prompt_extracts_real_prompts_and_falls_back_when_empty() {
+        assert_eq!(
+            grok_wait_prompt("session/request_permission", &json!({
+                "sessionId": "grok-s1",
+                "toolCall": {
+                    "toolCallId": "tc-1",
+                    "title": "Run shell command",
+                    "kind": "execute",
+                    "rawInput": { "command": "cargo test --locked" }
+                },
+                "options": [
+                    { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                    { "optionId": "reject_once", "name": "Reject", "kind": "reject_once" }
+                ]
+            })).as_deref(),
+            Some("Approve: Run shell command: cargo test --locked (Options: Allow once, Reject)")
+        );
+        assert_eq!(
+            grok_wait_prompt("x.ai/ask_user_question", &json!({
+                "sessionId": "grok-s1",
+                "questions": [{
+                    "question": "Keep existing config format?",
+                    "options": [{ "label": "Yes" }, { "label": "Migrate" }]
+                }]
+            })).as_deref(),
+            Some("Keep existing config format? (Options: Yes, Migrate)")
+        );
+        assert_eq!(
+            grok_wait_prompt("x.ai/exit_plan_mode", &json!({
+                "sessionId": "grok-s1",
+                "planContent": "# Plan\n1. Add parser\n2. Run tests"
+            })).as_deref(),
+            Some("Approve plan: Plan — 1. Add parser — 2. Run tests")
+        );
+        assert_eq!(
+            grok_wait_prompt("x.ai/mcp/elicit", &json!({
+                "sessionId": "grok-s1", "serverName": "linear", "message": "Select project workspace"
+            })).as_deref(),
+            Some("linear: Select project workspace")
+        );
+        assert!(is_user_wait_method("x.ai/mcp/elicit"));
+        let long = "z".repeat(500);
+        let clipped = grok_wait_prompt("session/request_permission", &json!({ "command": long })).unwrap();
+        assert!(clipped.chars().count() <= WAIT_PROMPT_MAX && clipped.ends_with('…'), "{clipped}");
+        let fake_key = ["xai-", "1234567890abcdefghij"].concat();
+        let redacted = grok_wait_prompt("session/request_permission", &json!({
+            "command": format!("curl -H 'Authorization: Bearer {fake_key}' https://example.test")
+        })).unwrap();
+        assert!(!redacted.contains(&fake_key), "{redacted}");
+        assert_eq!(grok_wait_prompt("session/request_permission", &json!({ "sessionId": "grok-s1" })), None);
+    }
+
+    #[test]
+    fn grok_panel_records_real_wait_prompt_and_updates_untitled_task_title() {
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (home_dir, grok_home, project) = (root.join("home"), root.join("grok-home"), root.join("repo"));
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&grok_home).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        let prev_home = std::env::var_os("ENTOMATICA_HOME");
+        let prev_grok = std::env::var_os("GROK_HOME");
+        std::env::set_var("ENTOMATICA_HOME", &home_dir);
+        std::env::set_var("GROK_HOME", &grok_home);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Board::init(&project, 2).unwrap();
+            let mut db = Board::open(&project).unwrap();
+            let id = db.add(None, false, false, &Fields {
+                provider: Some("grok".into()), place: Some("panel".into()), prompt: Some("Investigate prompt".into()), ..Fields::default()
+            }).unwrap();
+            let claim = db.claim(Some(id)).unwrap();
+            let (near, _far) = mock_pair();
+            let (_tx, heard) = mpsc::channel();
+            let driver = GrokDriver { session: "grok-s1".into(), folder: forward(&project), ..GrokDriver::default() };
+            let mut owner = RelayOwner::new(&mut db, &claim, near.send, stdout_out(), heard, driver);
+            assert!(owner.bind_conversation("grok-s1", "session").is_ok());
+            owner.busy = true;
+
+            owner.relayed(json!({ "server": {
+                "id": 11, "method": "session/request_permission",
+                "params": {
+                    "sessionId": "grok-s1",
+                    "toolCall": { "title": "Edit src/grok_panel.rs", "rawInput": { "file_path": "src/grok_panel.rs" } },
+                    "options": [{ "name": "Allow once" }, { "name": "Reject" }]
+                }
+            } }));
+            let task = owner.db.task(id).unwrap();
+            assert_eq!(task.attention, "asked");
+            assert_eq!(task.line, "Approve: Edit src/grok_panel.rs (Options: Allow once, Reject)");
+            assert_eq!(task.said.as_deref(), Some("Approve: Edit src/grok_panel.rs (Options: Allow once, Reject)"));
+
+            // Live session_info_update titles the untitled task even when not busy.
+            owner.busy = false;
+            owner.relayed(json!({ "server": {
+                "method": "session/update",
+                "params": {
+                    "sessionId": "grok-s1",
+                    "update": { "sessionUpdate": "session_info_update", "title": "Fix Grok panel prompt extraction" }
+                }
+            } }));
+            assert_eq!(owner.db.task(id).unwrap().title, "Fix Grok panel prompt extraction");
+
+            // Local summary.json updates untitled title on finish_turn when title changes.
+            let enc = crate::util::text::percent_encode(&project.to_string_lossy());
+            let sdir = grok_home.join("sessions").join(&enc).join("grok-s1");
+            fs::create_dir_all(&sdir).unwrap();
+            fs::write(sdir.join("summary.json"), json!({ "generated_title": "Refined Grok summary title" }).to_string()).unwrap();
+            GrokDriver::finish_turn(&mut owner, Ok(json!({ "stopReason": "end_turn" })));
+            assert_eq!(owner.db.task(id).unwrap().title, "Refined Grok summary title");
+
+            // User-named task is never overwritten.
+            owner.db.edit(id, Some("Manual Grok title"), &Fields::default()).unwrap();
+            owner.relayed(json!({ "server": {
+                "method": "session/update",
+                "params": {
+                    "sessionId": "grok-s1",
+                    "update": { "sessionUpdate": "session_info_update", "title": "Should not overwrite" }
+                }
+            } }));
+            assert_eq!(owner.db.task(id).unwrap().title, "Manual Grok title");
+        }));
+        match prev_home { Some(v) => std::env::set_var("ENTOMATICA_HOME", v), None => std::env::remove_var("ENTOMATICA_HOME") }
+        match prev_grok { Some(v) => std::env::set_var("GROK_HOME", v), None => std::env::remove_var("GROK_HOME") }
+        if let Err(p) = outcome { std::panic::resume_unwind(p); }
     }
 }

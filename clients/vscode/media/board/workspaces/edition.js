@@ -7,7 +7,6 @@ Entomatica.register({
   mark: "M3 5h7l2 2 2-2h7v14h-7l-2 2-2-2H3zM12 7v13M6 9h3M6 12h3M15 9h3M15 12h3",
   colors: { background: "#f6f0df", surface: "#fffaf0", ink: "#20291f", muted: "#615e52", button: "#fffaf0", accent: "#b4321b", "needs-input": "#b4321b", running: "#176277", review: "#076347", queued: "#693a8f", done: "#525851", claude: "#9e421a", codex: "#136174", grok: "#07543c", antigravity: "#6a398f" },
   defaults: { font: "serif", textSize: 17, inspector: "left" },
-  reveal(view, task) { if (view.reading && !view.saved?.includes(task.id)) view.reading = false; },
   options: { columns: { label: "Column order", values: ["story first", "headlines first"] }, headlines: { label: "Headline style", values: ["classic", "italic"] } },
   mount(ui, main) {
     const lead = ui.region("ed-article", "story"), index = ui.region("ed-index", "headlines"), date = ui.h("time", { className: "ed-date" }), stats = ui.box("ed-stats");
@@ -57,14 +56,33 @@ Entomatica.register({
     const next = btn("Next story", () => step(1), "ed-next", ui.icon("right"), "ed-next"), prev = ui.tool("Previous story", ui.icon("left"), () => step(-1), "ed-prev");
     prev.disabled = next.disabled = stories.length < 2;
     const question = ui.question(t) && !ui.board.sel, ev = ui.evidence(t), par = ui.parent(t);
+    const formatBlocks = (raw) => {
+      const body = String(raw || "").trim();
+      if (!body) return [];
+      const nodes = [];
+      for (const chunk of body.split(/\n\s*\n+/)) {
+        const lines = chunk.split("\n"), para = [];
+        let list = [];
+        const flushPara = () => { if (para.length) { nodes.push(h("p", { text: para.join("\n") })); para.length = 0; } };
+        const flushList = () => { if (list.length) { nodes.push(h("ul", { cls: "ed-choices" }, list.map((c) => h("li", { text: c })))); list = []; } };
+        for (const ln of lines) {
+          const m = /^\s*[-*•]\s+(.+)$/.exec(ln);
+          if (m) { flushPara(); list.push(m[1]); }
+          else { flushList(); para.push(ln); }
+        }
+        flushPara(); flushList();
+      }
+      return nodes;
+    };
+    const renderAnswer = () => box("asks plan-first", box("quote", ...formatBlocks(ui.question(t))), box("acts", ui.controls(t, false).main));
     const notes = [t.branch && box("ed-note", ui.icon("branch"), t.branch), ev && box("ed-note", ui.icon("file"), ev),
       t.obsidian?.note && box("ed-note", ui.icon("clip"), t.obsidian.note), t.asana?.name && box("ed-note", ui.icon("clip"), t.asana.name),
       par && btn(par.title, () => ui.open(par), "", ui.icon("left"))].filter(Boolean);
     paint(v.lead, ui.tint(h("article", { className: "ed-lead" },
       box("ed-kicker", status(t), text("ed-position", `${current + 1} / ${stories.length}`), save),
       text("ed-head", t.title, "h2"), box("ed-byline", provider(t), text("", ui.modelName(t)), ui.age(t.updatedAt, "short")),
+      question ? renderAnswer() : box("ed-prose", ...formatBlocks(ui.brief(t))), BoardAgents.strip(t), ui.actions(t, { primary: !question, more: true }),
       t.prompt && t.prompt !== t.title && t.prompt !== ui.brief(t) ? text("ed-request", t.prompt, "blockquote") : null,
-      question ? ui.answer(t) : text("ed-prose", ui.brief(t), "p"), BoardAgents.strip(t), ui.actions(t, { primary: !question, more: true }),
       notes.length ? box("ed-notes", text("", "Source notes", "h3"), ...notes) : null, box("ed-footer", prev, next)), t));
     if (v.last !== t.id) { ui.scroll(v.lead); v.last = t.id; }
   },

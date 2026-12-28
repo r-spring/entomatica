@@ -185,9 +185,25 @@ test('Run plan queues only the plan that was previewed: one that changed since i
   assert.equal(w.sent('plans', 'run').length, 2);
 });
 
+test('Run plan asks again about a plan that was run already, and queues nothing without a yes', async (t) => {
+  const w = open(t);
+  const page = w.page();
+  const asked = [];
+  let again;
+  w.answers.warning = (text) => { asked.push(text); return /run before/.test(text) ? again : 'Run plan'; };
+  w.reply = (argv) => (argv[0] === 'plans' && argv[1] === 'approve' ? { out: JSON.stringify({ snapshot: 'C:/work/site/.entomatica/plans/runs/1', digest: 'aaa111', ran: [4, 5] }) } : {});
+  await w.client.handle({ type: 'planRun', file: 'shared/ship.plan.json', values: {}, digest: 'aaa111' }, page);
+  assert.equal(asked.length, 2);
+  assert.deepEqual(w.sent('plans', 'run'), []);
+  again = 'Run again';
+  await w.client.handle({ type: 'planRun', file: 'shared/ship.plan.json', values: {}, digest: 'aaa111' }, page);
+  assert.ok(w.sent('plans', 'run')[0].includes('--again'));
+});
+
 test('Run a plan\u2026 lists the project\u2019s plans, opens the one picked, and runs it as it was set up', async (t) => {
   const w = open(t);
   const page = w.page();
+  await w.client.handle({ type: 'ready' }, page);
   const plan = { v: 1, name: 'Ship it', review: 'model', steps: [{ id: 'one', title: 'One', goal: 'Begin' }] };
   const file = path.join(w.root, '.entomatica', 'plans', 'shared', 'ship.plan.json');
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -302,7 +318,7 @@ test('Capability profiles: a saved profile comes with everything it holds, and o
   const { state, requestId } = page.last('profileEditorResult');
   assert.equal(requestId, 'r1');
   // The row of the list names only its providers. Drawn from that alone, Save would empty the profile.
-  assert.deepEqual(state.profiles[0], { ...row('reviewer', 'personal'), profile: whole });
+  assert.deepEqual(state.profiles[0], { ...row('reviewer', 'personal'), profile: whole, attestations: { claude: { verified: true } } });
   assert.deepEqual(state.profiles[1], row('broken', 'board'), 'it is listed, with nothing made up for it');
   assert.equal(state.errors.length, 1);
   assert.match(state.errors[0], /broken.*not valid JSON/);
@@ -312,4 +328,17 @@ test('Capability profiles: a saved profile comes with everything it holds, and o
   const failed = page.last('profileEditorResult').state;
   assert.deepEqual(failed.profiles, []);
   assert.match(failed.errors.join('\n'), /two profiles have one name/, 'a list that failed is not an empty one');
+
+  // Off, or with a command too old, nothing is run, and the window that waits is told.
+  const calls = w.calls.length;
+  w.client.command = '0.21.0';
+  await w.client.handle({ type: 'profileVerify', requestId: 'r3', name: 'reviewer', provider: 'claude' }, page);
+  assert.match(page.last('profileEditorResult').error, /0\.22\.0 or later/);
+  await w.context.workspaceState.update('on', false);
+  await w.client.handle({ type: 'profileSave', requestId: 'r4', profile: whole }, page);
+  assert.deepEqual([page.last('profileEditorResult').requestId, page.last('profileEditorResult').action], ['r4', 'save']);
+  assert.match(page.last('profileEditorResult').error, /is off/);
+  await w.client.handle({ type: 'planRun', file: 'shared/ship.plan.json' }, page);
+  assert.equal(page.last('planRunResult').ok, false);
+  assert.equal(w.calls.length, calls);
 });

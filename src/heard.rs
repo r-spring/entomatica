@@ -107,14 +107,15 @@ fn follow(mut db: Board, plan: &Plan, id: u32, attempt: u32, stopped: &Receiver<
         Way::Match { prompt } => State::Matching { prompt: prompt.clone(), first: None, last_scan: None, skip: HashMap::new() },
         Way::Blind => State::Missing,
     };
+    let watching = plan.hub.as_ref().and_then(|_| crate::procs::watch(&db, id, attempt, crate::procs::panel_server()?, true));
     loop {
         let last = !matches!(stopped.recv_timeout(EVERY), Err(RecvTimeoutError::Timeout));
-        look(&mut db, plan, id, attempt, &mut state, last);
-        if last { look(&mut db, plan, id, attempt, &mut state, true); return; }
+        look(&mut db, plan, id, attempt, &mut state, last, watching.as_ref());
+        if last { look(&mut db, plan, id, attempt, &mut state, true, watching.as_ref()); return; }
     }
 }
 
-fn look(db: &mut Board, plan: &Plan, id: u32, attempt: u32, state: &mut State, last: bool) {
+fn look(db: &mut Board, plan: &Plan, id: u32, attempt: u32, state: &mut State, last: bool, watching: Option<&crate::procs::Watching>) {
     let late = last || now_i64() > plan.began + LATEST;
     if let State::Matching { prompt, first, last_scan, skip } = state {
         let past_initial = now_i64() > plan.began + 5;
@@ -173,6 +174,9 @@ fn look(db: &mut Board, plan: &Plan, id: u32, attempt: u32, state: &mut State, l
         match polled {
             Ok(true) => {
                 (*position, *attach) = (read.position, false);
+                if let Some(w) = watching {
+                    for ev in &read.events { if let Event::Tool { input, .. } = ev { if let Some(c) = input["command"].as_str() { w.asked(c); } } }
+                }
                 for (name, item) in &told_items {
                     let _ = hooks::after_ingested(db, "antigravity", id, name, item);
                 }
@@ -205,8 +209,12 @@ fn report(event: &Event, folder: &str) -> (&'static str, Told) {
     };
     let mut told = hooks::told("antigravity", &said);
     (told.turn, told.stop, told.session) = (None, false, None);
-    let mut note: Value = serde_json::from_str(&told.note).unwrap_or_else(|_| json!({}));
-    note["read"] = json!(true);
-    told.note = note.to_string();
+    told.note = if let Some(prefix) = told.note.strip_suffix('}').filter(|p| !p.contains("\"read\"")) {
+        if prefix.trim_end().ends_with('{') { "{\"read\":true}".to_owned() } else { format!("{prefix},\"read\":true}}") }
+    } else {
+        let mut note: Value = serde_json::from_str(&told.note).unwrap_or_else(|_| json!({}));
+        note["read"] = json!(true);
+        note.to_string()
+    };
     (name, told)
 }

@@ -84,8 +84,8 @@
     }
     const hitPoint = (x, y) => {
       if (typeof doc.elementsFromPoint !== 'function') return null;
-      for (const item of doc.elementsFromPoint(x, y)) if (item !== tip) { const f = findTipTarget(item); if (f) return f; }
-      return null;
+      // Only what is on top there: under a dialog or a pop-up lie the cards it covers.
+      return findTipTarget(doc.elementsFromPoint(x, y).find((item) => item !== tip));
     };
     const onPointerMove = (e) => {
       lastX = e.clientX; lastY = e.clientY;

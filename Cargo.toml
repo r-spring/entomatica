@@ -1,6 +1,6 @@
 [package]
 name = "entomatica"
-version = "0.32.3"
+version = "0.34.3"
 edition = "2021"
 rust-version = "1.89"
 description = "All your AI accounts in one workspace: Claude, Codex, Grok and Antigravity tasks on one board, from any terminal"
@@ -10,7 +10,7 @@ repository = "https://github.com/r-spring/entomatica"
 readme = "README.md"
 keywords = ["agents", "claude", "codex", "kanban", "tui"]
 categories = ["command-line-utilities", "development-tools"]
-include = ["/src/**/*.rs", "/clients/vscode/media/board/parts.json", "/docs/handoff-guide.md", "/docs/counter.json", "/tests/addons/counter_example/*.rs", "/README.md", "/LICENSE"]
+include = ["/src/**/*.rs", "/clients/vscode/media/board/parts.json", "/docs/handoff-guide.md", "/README.md", "/LICENSE"]
 
 [workspace]
 members = [
@@ -41,15 +41,9 @@ libc = "0.2"
 tempfile = "3.20"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
-    "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Threading",
-    "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Memory", "Win32_System_SystemInformation",
-    "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_System_Rpc",
-    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem", "Win32_System_Threading",
+    "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Pipes", "Win32_System_Memory", "Win32_System_SystemInformation",
 ] }
-
-[[example]]
-name = "addon-counter"
-path = "tests/addons/counter_example/main.rs"
 
 [dev-dependencies]
 tempfile = "3.20"

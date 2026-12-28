@@ -59,7 +59,15 @@ pub(crate) fn brief_note(db: &Board, task: &Task, panel_label: &str) -> String {
     )
 }
 
-pub(crate) enum PanelEnd { Stopped(String, &'static str), Interrupted(String, &'static str), Closed(String, &'static str) }
+pub(crate) enum PanelEnd { Stopped(String, &'static str), Interrupted(String, &'static str), Closed(String, &'static str), Detached(String, bool) }
+
+pub(crate) fn existing_cwd(db: &Board, task: &Task) -> std::path::PathBuf {
+    if task.isolated {
+        let wt = crate::session::folder(&db.project, task.id);
+        if wt.is_dir() { return plain(&wt); }
+    }
+    plain(&db.project)
+}
 pub(crate) enum Heard { Window(Option<String>), Relay(Option<Value>) }
 
 pub(crate) fn validate_ticket(db: &mut Board, id: u32, provider: &str, check: impl FnOnce(&Task) -> Result<()>) -> Result<(Task, String)> {
@@ -144,11 +152,17 @@ pub(crate) fn emit_ready(out: &Out, claim: &Claim, task: &Task, folder: &str, pr
 }
 
 pub(crate) fn finalize_end(db: &mut Board, claim: Claim, end: PanelEnd, panel_label: &str, clear_unused_fresh: bool) -> Result<Value> {
+    if let PanelEnd::Detached(why, busy) = end {
+        db.detached(&claim, busy, &why)?;
+        drop(claim);
+        return Ok(json!({ "ended": { "state": "detached", "how": "detached", "why": why } }));
+    }
     let id = claim.id;
     let (code, how, why, said) = match &end {
         PanelEnd::Stopped(w, h) => (None, *h, w.clone(), format!("stopped: {w}")),
         PanelEnd::Interrupted(w, h) => (None, *h, w.clone(), format!("interrupted: {w}")),
         PanelEnd::Closed(w, h) => (Some(0), *h, w.clone(), format!("closed in {panel_label}: {w}")),
+        PanelEnd::Detached(..) => unreachable!(),
     };
     let mut stopped = db.stop_asked(id, claim.attempt).unwrap_or(false);
     if matches!(end, PanelEnd::Stopped(..)) && !stopped { db.stopping(&claim)?; stopped = true; }
@@ -173,6 +187,7 @@ pub(crate) fn parse_window_end(said: &Value, panel_label: &str, gone_default: &s
         PanelEnd::Stopped(w, _) => format!("Stopped in {panel_label}: {w}"),
         PanelEnd::Interrupted(w, _) => format!("Interrupted: {w}"),
         PanelEnd::Closed(w, _) => format!("Closed in {panel_label}: {w}"),
+        PanelEnd::Detached(w, _) => format!("Detached in {panel_label}: {w}"),
     };
     Some((end, text))
 }
@@ -224,6 +239,8 @@ fn stamp_panel_note(note: &str) -> String {
 // Shared RelayOwner<D: PanelDriver> (Codex and Grok panel owners)
 // ---------------------------------------------------------------------------
 
+use crate::procs;
+
 pub(crate) trait PanelDriver: Sized {
     const PROVIDER: &'static str;
     const DISPLAY_NAME: &'static str;
@@ -250,6 +267,7 @@ pub(crate) struct RelayOwner<'a, D: PanelDriver> {
     pub next: u64, pub asked: HashMap<String, &'static str>, pub answers: HashMap<String, std::result::Result<Value, String>>,
     pub ready: bool, pub seen: bool, pub busy: bool, pub questions: HashSet<String>, pub reply: String,
     pub announced: bool, pub interrupting: Option<Instant>, pub looked: Option<Instant>, pub server_pid: u32, pub driver: D,
+    watching: Option<procs::Watching>, conversation: String,
 }
 
 impl<'a, D: PanelDriver> RelayOwner<'a, D> {
@@ -258,6 +276,7 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
             db, claim, to, out, heard, next: 0, asked: HashMap::new(), answers: HashMap::new(),
             ready: false, seen: false, busy: false, questions: HashSet::new(), reply: String::new(),
             announced: false, interrupting: None, looked: None, server_pid: std::process::id(), driver,
+            watching: None, conversation: String::new(),
         }
     }
     pub(crate) fn with_server_pid(mut self, pid: u32) -> Self { self.server_pid = pid; self }
@@ -338,11 +357,26 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
         let owner_pid = std::process::id();
         if let Err(e) = self.db.running(self.claim, owner_pid, false) { eprintln!("Task #{id}: could not record the session as running. {e:#}"); }
         crate::session::record_pid_start(self.db, id, attempt, owner_pid);
+        conv.clone_into(&mut self.conversation);
         if self.server_pid != owner_pid {
             let server_info = json!({ "pid": self.server_pid, "start": crate::program::process_start(self.server_pid) }).to_string();
             let _ = self.db.set_fact(id, "panel.server", &server_info);
+            if self.watching.is_none() { self.watching = procs::watch(self.db, id, attempt, self.server_pid, true); }
         }
         Ok(())
+    }
+    pub(crate) fn run_reopen_loop(&mut self, mut waits: bool, every: Duration) -> PanelEnd {
+        loop {
+            if waits && self.seen {
+                waits = false;
+                self.record(&Told {
+                    reopened: true,
+                    note: json!({ "event": "PanelState", "state": "idle", "panel": true }).to_string(),
+                    ..Told::default()
+                });
+            }
+            if let Some(end) = self.step(every) { return end; }
+        }
     }
     pub(crate) fn gone(&mut self, window: bool) -> PanelEnd {
         let (who, how) = if window { ("The editor window went away".into(), "went") }
@@ -364,6 +398,11 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
             self.emit(&json!({ "error": "A line that is not JSON was passed over" }));
             return None;
         };
+        if said.get("detach").and_then(Value::as_bool) == Some(true) {
+            let why = said.get("why").and_then(Value::as_str).map(str::trim).filter(|w| !w.is_empty()).unwrap_or("Editor window reloading").to_owned();
+            let busy = self.busy || !self.questions.is_empty() || D::has_inflight(self);
+            return Some(PanelEnd::Detached(why, busy));
+        }
         if let Some(val) = said.get("send") {
             let Some(text) = val.as_str().map(str::trim).filter(|t| !t.is_empty()) else {
                 self.emit(&json!({ "error": "A line to send is text" }));
@@ -380,6 +419,7 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
     }
     pub(crate) fn relayed(&mut self, message: Value) -> Option<PanelEnd> {
         if let Some(r) = message.get("relay") {
+            if r["behind"] == true { return Some(self.gone(false)); }
             if let Some(ready) = r["ready"].as_bool() { self.ready = ready; }
             D::on_relay_hello(self, r);
             return None;
@@ -399,6 +439,14 @@ impl<'a, D: PanelDriver> RelayOwner<'a, D> {
                 return D::on_response(self, &id, ans, &message);
             }
             let method = server["method"].as_str().unwrap_or_default();
+            let params = &server["params"];
+            // Only what this conversation asked for is its own: the server runs others too.
+            let asks = method == "item/started" || method.ends_with("requestApproval") || params["update"]["sessionUpdate"].as_str().is_some_and(|u| u.starts_with("tool_call"));
+            if let Some(w) = self.watching.as_ref().filter(|_| asks && !self.conversation.is_empty() && ["threadId", "sessionId"].iter().any(|k| params[*k] == self.conversation.as_str())) {
+                let mut asked = Vec::new();
+                procs::commands_in(params, &mut asked);
+                for command in asked { w.asked(&command); }
+            }
             return D::on_server_event(self, method, &server["params"], server.get("id").filter(|v| !v.is_null()), server);
         }
         D::on_other_relay(self, &message)
@@ -492,12 +540,38 @@ pub fn run(db: &mut Board, id: u32) -> Result<u8> {
     })?;
     let out = stdout_out();
     emit_ready(&out, &claim, &task, &cwd.to_string_lossy(), &plain(&db.project).to_string_lossy(), &prompt, &task.model, MODE, None);
-    let end = converse(db, &claim, &task, &cwd, lead, &out);
+    let mut worked = false;
+    let end = converse(db, &claim, &task, &cwd, lead, &out, &mut worked);
+    let unused = task.session.is_empty() && !worked && never_begun(&end, !prompt.is_empty());
+    emit(&out, &finalize_end(db, claim, end, "Antigravity's panel", unused)?);
+    Ok(0)
+}
+
+pub fn run_attach(db: &mut Board, id: u32) -> Result<u8> {
+    home::require(db)?;
+    let (claim, _same_attempt) = db.attach_panel(id, "antigravity")?;
+    let _ = db.listens(&claim, "antigravity");
+    let task = db.task(id)?;
+    let cwd = existing_cwd(db, &task);
+    let out = stdout_out();
+    emit_ready(&out, &claim, &task, &cwd.to_string_lossy(), &plain(&db.project).to_string_lossy(), "", &task.model, MODE, None);
+    let mut worked = false;
+    let end = converse(db, &claim, &task, &cwd, None, &out, &mut worked);
     emit(&out, &finalize_end(db, claim, end, "Antigravity's panel", false)?);
     Ok(0)
 }
 
-fn converse(db: &mut Board, claim: &Claim, task: &Task, cwd: &Path, mut lead: Option<String>, out: &Out) -> PanelEnd {
+/// Whether a new conversation that never worked was given nothing, so that the next start makes another and sends the
+/// prompt. One whose window went away without a word may have its prompt, and is kept.
+fn never_begun(end: &PanelEnd, prompted: bool) -> bool {
+    match end {
+        PanelEnd::Interrupted(_, "failed") => true,
+        PanelEnd::Stopped(_, "stopped") | PanelEnd::Interrupted(_, "gone") => prompted,
+        _ => false,
+    }
+}
+
+fn converse(db: &mut Board, claim: &Claim, task: &Task, cwd: &Path, mut lead: Option<String>, out: &Out, worked: &mut bool) -> PanelEnd {
     let id = claim.id;
     let (to, lines) = mpsc::channel::<Heard>();
     spawn_window_reader(io::stdin(), Arc::clone(out), to);
@@ -539,8 +613,14 @@ fn converse(db: &mut Board, claim: &Claim, task: &Task, cwd: &Path, mut lead: Op
         } else if let Some(state) = said.get("state").and_then(Value::as_str) {
             if last_state.as_deref() == Some(state) { continue; }
             let Some((told, next_hub)) = state_told(state) else { emit(out, &json!({ "error": "A state is running, waiting or idle" })); continue; };
+            *worked |= state != "idle";
             let mut guard = hub.lock().unwrap_or_else(|e| e.into_inner());
             if db.hooked(id, claim.attempt, &told.hooked()).unwrap_or(false) { *guard = next_hub; last_state = Some(state.to_owned()); }
+        } else if said.get("detach").and_then(Value::as_bool) == Some(true) {
+            let why = said.get("why").and_then(Value::as_str).map(str::trim).filter(|w| !w.is_empty()).unwrap_or("Editor window reloading").to_owned();
+            let busy = last_state.as_deref().is_some_and(|s| s != "idle");
+            drop(follower.take());
+            return PanelEnd::Detached(why, busy);
         } else if said.get("end").and_then(Value::as_str).is_some() {
             if let Some((end, text)) = parse_window_end(&said, "Antigravity's panel", "Antigravity's panel no longer lists the conversation", out) {
                 drop(follower.take()); step(db, &text); return end;

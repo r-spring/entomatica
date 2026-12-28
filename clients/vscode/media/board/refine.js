@@ -103,7 +103,7 @@ function takeRefine(m) {
   const { draft, previous } = open || asked;
   if (m.type === "refined") {
     const questions = Array.isArray(m.questions) ? m.questions.filter((q) => typeof q?.question === "string").slice(0, 3) : [];
-    return setRefinement({ id: m.id, kind: m.kind, revision: typeof m.revision === "string" ? m.revision : "", questions, answers: questions.map((q) => (typeof q.suggested === "string" ? q.suggested : "")),
+    return setRefinement({ id: m.id, kind: m.kind, revision: typeof m.revision === "string" ? m.revision.replace(/\r\n?/g, "\n") : "", questions, answers: questions.map((q) => (typeof q.suggested === "string" ? q.suggested : "")),
       assumptions: Array.isArray(m.assumptions) ? m.assumptions.filter((a) => typeof a === "string") : [], mode: m.mode === "handoff" ? "handoff" : "draft", pick: m.pick && typeof m.pick === "object" ? m.pick : null, draft, applied: false, notice: "" });
   }
   const why = typeof m.why === "string" ? m.why : "";

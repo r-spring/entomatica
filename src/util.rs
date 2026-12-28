@@ -32,23 +32,35 @@ pub mod time {
         format!("{y:04}-{m:02}-{d:02}")
     }
 
+    fn max_day_in_month(year: i64, month: u32) -> Option<u32> {
+        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        match month {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+            4 | 6 | 9 | 11 => Some(30),
+            2 => Some(if leap { 29 } else { 28 }),
+            _ => None,
+        }
+    }
+
+    fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+        let y = if month <= 2 { year - 1 } else { year };
+        let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+        let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+        era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + i64::from(doy) - 719_468
+    }
+
+    fn parse_digits<T: std::str::FromStr>(t: &str, a: usize, z: usize) -> Option<T> {
+        t.get(a..z).filter(|p| p.bytes().all(|c| c.is_ascii_digit()))?.parse().ok()
+    }
+
     /// Parses ISO-8601 into Unix seconds, validating real calendar days, leap years, time, and offset.
     pub fn parse_iso8601_secs(s: &str) -> Option<i64> {
         let t = s.trim();
         let b = t.as_bytes();
-        if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ')
-            || b[13] != b':' || b[16] != b':' { return None; }
-        let num = |a, z| t.get(a..z).filter(|p| p.bytes().all(|c| c.is_ascii_digit()))?.parse::<i64>().ok();
-        let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
-        let (hour, min, sec) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
-        let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-        let max_day = match month {
-            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-            4 | 6 | 9 | 11 => 30,
-            2 => if leap { 29 } else { 28 },
-            _ => return None,
-        };
-        if !(1..=max_day).contains(&day) || hour > 23 || min > 59 || sec > 59 { return None; }
+        if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' { return None; }
+        let (year, month_u, day_u): (i64, u32, u32) = (parse_digits(t, 0, 4)?, parse_digits(t, 5, 7)?, parse_digits(t, 8, 10)?);
+        let (hour, min, sec): (i64, i64, i64) = (parse_digits(t, 11, 13)?, parse_digits(t, 14, 16)?, parse_digits(t, 17, 19)?);
+        if !(1..=max_day_in_month(year, month_u)?).contains(&day_u) || hour > 23 || min > 59 || sec > 59 { return None; }
         let mut rest = &t[19..];
         if let Some(frac) = rest.strip_prefix('.') {
             let after = frac.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -70,11 +82,121 @@ pub mod time {
                 sign * (oh * 3600 + om * 60)
             }
         };
-        let y = if month <= 2 { year - 1 } else { year };
-        let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
-        let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-        let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
-        Some(days * 86_400 + hour * 3600 + min * 60 + sec - offset)
+        Some(days_from_civil(year, month_u, day_u) * 86_400 + hour * 3600 + min * 60 + sec - offset)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct LocalTime { pub year: i32, pub month: u32, pub day: u32, pub hour: u32, pub min: u32, pub sec: u32 }
+
+    #[cfg(windows)]
+    mod win_tz {
+        #[repr(C)] #[derive(Default)] pub struct FileTime { pub low: u32, pub high: u32 }
+        #[repr(C)] #[derive(Default)] pub struct SysTime { pub y: u16, pub mo: u16, pub dow: u16, pub d: u16, pub h: u16, pub mi: u16, pub s: u16, pub ms: u16 }
+        #[link(name = "kernel32")]
+        extern "system" {
+            pub fn FileTimeToSystemTime(ft: *const FileTime, st: *mut SysTime) -> i32;
+            pub fn SystemTimeToFileTime(st: *const SysTime, ft: *mut FileTime) -> i32;
+            pub fn SystemTimeToTzSpecificLocalTime(tz: *const std::ffi::c_void, utc: *const SysTime, loc: *mut SysTime) -> i32;
+            pub fn TzSpecificLocalTimeToSystemTime(tz: *const std::ffi::c_void, loc: *const SysTime, utc: *mut SysTime) -> i32;
+        }
+        pub const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+    }
+
+    pub fn local_parts(secs: i64) -> Option<LocalTime> {
+        #[cfg(unix)] {
+            let t = libc::time_t::try_from(secs).ok()?;
+            // SAFETY: localtime_r writes to a stack-allocated libc::tm and is thread-safe.
+            unsafe {
+                let mut tm: libc::tm = std::mem::zeroed();
+                if libc::localtime_r(&t, &mut tm).is_null() { return None; }
+                Some(LocalTime { year: tm.tm_year + 1900, month: (tm.tm_mon + 1) as u32, day: tm.tm_mday as u32, hour: tm.tm_hour as u32, min: tm.tm_min as u32, sec: tm.tm_sec as u32 })
+            }
+        }
+        #[cfg(windows)] {
+            let ticks = u64::try_from(secs.checked_add(win_tz::EPOCH_DIFF_SECS)?).ok()?.checked_mul(10_000_000)?;
+            let (ft, mut utc, mut loc) = (win_tz::FileTime { low: ticks as u32, high: (ticks >> 32) as u32 }, win_tz::SysTime::default(), win_tz::SysTime::default());
+            // SAFETY: plain stack structs matching FILETIME and SYSTEMTIME.
+            unsafe { if win_tz::FileTimeToSystemTime(&ft, &mut utc) == 0 || win_tz::SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut loc) == 0 { return None; } }
+            Some(LocalTime { year: i32::from(loc.y), month: u32::from(loc.mo), day: u32::from(loc.d), hour: u32::from(loc.h), min: u32::from(loc.mi), sec: u32::from(loc.s) })
+        }
+    }
+
+    pub fn local_to_unix(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Option<i64> {
+        if !(1..=max_day_in_month(i64::from(year), month)?).contains(&day) || hour > 23 || min > 59 || sec > 59 { return None; }
+        #[cfg(unix)] {
+            // SAFETY: mktime reads and normalizes a stack-allocated libc::tm.
+            unsafe {
+                let mut tm: libc::tm = std::mem::zeroed();
+                (tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, tm.tm_isdst) = (year.checked_sub(1900)?, (month - 1) as libc::c_int, day as libc::c_int, hour as libc::c_int, min as libc::c_int, sec as libc::c_int, -1);
+                let t = libc::mktime(&mut tm);
+                (t != -1).then_some(t as i64)
+            }
+        }
+        #[cfg(windows)] {
+            if !(1601..=9999).contains(&year) { return None; }
+            let loc = win_tz::SysTime { y: year as u16, mo: month as u16, dow: 0, d: day as u16, h: hour as u16, mi: min as u16, s: sec as u16, ms: 0 };
+            let (mut utc, mut ft) = (win_tz::SysTime::default(), win_tz::FileTime::default());
+            // SAFETY: plain stack structs matching SYSTEMTIME and FILETIME.
+            unsafe { if win_tz::TzSpecificLocalTimeToSystemTime(std::ptr::null(), &loc, &mut utc) == 0 || win_tz::SystemTimeToFileTime(&utc, &mut ft) == 0 { return None; } }
+            Some((((u64::from(ft.high) << 32) | u64::from(ft.low)) / 10_000_000) as i64 - win_tz::EPOCH_DIFF_SECS)
+        }
+    }
+
+    pub fn local_hhmm(secs: i64) -> String { local_parts(secs).map_or_else(|| "00:00".to_owned(), |p| format!("{:02}:{:02}", p.hour, p.min)) }
+    pub fn local_day(secs: i64) -> String { local_parts(secs).map_or_else(|| format_utc_day(secs), |p| format!("{:04}-{:02}-{:02}", p.year, p.month, p.day)) }
+
+    pub fn format_local(secs: i64, fmt: &str) -> String {
+        use std::fmt::Write as _;
+        let Some(p) = local_parts(secs) else { return String::new() };
+        let (mut out, mut chars) = (String::with_capacity(fmt.len() + 8), fmt.chars());
+        while let Some(c) = chars.next() {
+            if c != '%' { out.push(c); continue; }
+            match chars.next() {
+                Some('Y') => { let _ = write!(out, "{:04}", p.year); }
+                Some('m') => { let _ = write!(out, "{:02}", p.month); }
+                Some('d') => { let _ = write!(out, "{:02}", p.day); }
+                Some('H') => { let _ = write!(out, "{:02}", p.hour); }
+                Some('M') => { let _ = write!(out, "{:02}", p.min); }
+                Some('S') => { let _ = write!(out, "{:02}", p.sec); }
+                Some('%') | None => out.push('%'),
+                Some(other) => { out.push('%'); out.push(other); }
+            }
+        }
+        out
+    }
+
+    /// Parses a local date (`YYYY-MM-DD`) or date-time (`YYYY-MM-DD[ T]HH:MM[:SS[.frac]]`) to Unix seconds.
+    pub fn parse_local_secs(written: &str) -> Option<i64> {
+        let t = written.trim();
+        let b = t.as_bytes();
+        if b.len() < 10 || b[4] != b'-' || b[7] != b'-' { return None; }
+        let (year, month, day): (i32, u32, u32) = (parse_digits(t, 0, 4)?, parse_digits(t, 5, 7)?, parse_digits(t, 8, 10)?);
+        let (hour, min, sec) = if b.len() == 10 { (0, 0, 0) } else {
+            if !matches!(b[10], b' ' | b'T' | b't') || b.len() < 16 || b[13] != b':' { return None; }
+            let (h, m): (u32, u32) = (parse_digits(t, 11, 13)?, parse_digits(t, 14, 16)?);
+            let (s, mut rest) = if b.len() == 16 { (0, "") } else { if b.len() < 19 || b[16] != b':' { return None; } (parse_digits(t, 17, 19)?, &t[19..]) };
+            if let Some(frac) = rest.strip_prefix('.') {
+                let after = frac.trim_start_matches(|c: char| c.is_ascii_digit());
+                if after.len() == frac.len() { return None; }
+                rest = after;
+            }
+            if !rest.is_empty() { return None; }
+            (h, m, s)
+        };
+        local_to_unix(year, month, day, hour, min, sec)
+    }
+
+    /// Returns `(start_secs, next_day_start_secs, "YYYY-MM-DD")` in local time.
+    pub fn local_day_bounds(secs: i64) -> (i64, i64, String) {
+        if let Some(p) = local_parts(secs) {
+            if let Some(start) = local_to_unix(p.year, p.month, p.day, 0, 0, 0) {
+                let (ny, nm, nd) = civil_from_days(days_from_civil(i64::from(p.year), p.month, p.day) + 1);
+                let end = local_to_unix(ny as i32, nm, nd, 0, 0, 0).unwrap_or(start + 86_400);
+                return (start, end, format!("{:04}-{:02}-{:02}", p.year, p.month, p.day));
+            }
+        }
+        let s = secs.div_euclid(86_400) * 86_400;
+        (s, s + 86_400, format_utc_day(secs))
     }
 
     pub fn format_relative_age(delta_secs: i64) -> String {
@@ -123,7 +245,6 @@ pub mod text {
         keys.iter().find_map(|k| json_str(v, k))
     }
     pub fn json_u64(v: &Value, key: &str) -> Option<u64> { v.get(key).and_then(Value::as_u64) }
-    pub fn json_i64(v: &Value, key: &str) -> Option<i64> { v.get(key).and_then(Value::as_i64) }
     pub fn json_bool(v: &Value, key: &str) -> Option<bool> { v.get(key).and_then(Value::as_bool) }
 
     pub fn percent_encode(s: &str) -> String {
@@ -331,14 +452,40 @@ pub mod path {
         c == p || c.strip_prefix(&p).is_some_and(|rest| rest.starts_with('/'))
     }
 
+    fn eq_ascii3(a: &[u8], b: &[u8; 3]) -> bool {
+        a.len() == 3
+            && a[0].to_ascii_uppercase() == b[0]
+            && a[1].to_ascii_uppercase() == b[1]
+            && a[2].to_ascii_uppercase() == b[2]
+    }
+
+    pub fn is_windows_reserved_bytes(bytes: &[u8]) -> bool {
+        let mut end = 0;
+        while end < bytes.len() && bytes[end] != b'.' {
+            end += 1;
+        }
+        while end > 0 && bytes[end - 1] == b' ' {
+            end -= 1;
+        }
+        let head = &bytes[..end];
+        match head.len() {
+            3 => {
+                eq_ascii3(head, b"CON")
+                    || eq_ascii3(head, b"PRN")
+                    || eq_ascii3(head, b"AUX")
+                    || eq_ascii3(head, b"NUL")
+            }
+            4 => {
+                let d = head[3];
+                (b'1'..=b'9').contains(&d)
+                    && (eq_ascii3(&head[..3], b"COM") || eq_ascii3(&head[..3], b"LPT"))
+            }
+            _ => false,
+        }
+    }
+
     pub fn is_windows_reserved_name(name: &str) -> bool {
-        let head = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
-        matches!(
-            head.to_ascii_uppercase().as_str(),
-            "CON" | "PRN" | "AUX" | "NUL"
-                | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
-                | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
-        )
+        is_windows_reserved_bytes(name.as_bytes())
     }
 
     pub fn is_symlink_or_reparse(p: &Path) -> bool {
@@ -390,10 +537,9 @@ pub mod path {
     }
 }
 
-/// Atomic file writes, bounded reads, BOM-safe reads, and exact-boundary tail readers.
+/// Atomic file writes, bounded reads, regular-file checks, and exact-boundary tail readers.
 pub mod fsx {
-    use super::text::strip_bom;
-    use anyhow::{Context, Result};
+    use anyhow::{ensure, Context, Result};
     use serde::{de::DeserializeOwned, Serialize};
     use std::fs::{self, File, OpenOptions};
     use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
@@ -463,6 +609,14 @@ pub mod fsx {
 
     pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> { atomic_write_impl(path, bytes, true) }
 
+    pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+        match fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str(crate::util::text::strip_bom(&raw)).with_context(|| format!("parsing {}", path.display())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
     pub fn write_json_atomic<T: Serialize>(path: &Path, val: &T, pretty: bool) -> Result<()> {
         let mut bytes = if pretty { serde_json::to_vec_pretty(val)? } else { serde_json::to_vec(val)? };
         bytes.push(b'\n');
@@ -475,10 +629,6 @@ pub mod fsx {
         atomic_write_private(path, &bytes)
     }
 
-    pub fn read_text_bom(path: &Path) -> Result<String> {
-        Ok(strip_bom(&fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?).to_owned())
-    }
-
     pub fn read_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
         File::open(path).with_context(|| format!("opening {}", path.display()))?
@@ -486,12 +636,13 @@ pub mod fsx {
         Ok(buf)
     }
 
-    pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
-        match fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(strip_bom(&raw)).with_context(|| format!("parsing {}", path.display())),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
-        }
+    pub fn read_regular_utf8_capped(path: &Path, max_bytes: usize, label: &str) -> Result<String> {
+        let meta = fs::symlink_metadata(path).with_context(|| format!("reading {label} {}", path.display()))?;
+        ensure!(!super::path::is_symlink_or_reparse(path) && meta.is_file(), "{label} {} must be a regular file (not a symlink)", path.display());
+        ensure!(meta.len() <= max_bytes as u64, "{label} {} exceeds {max_bytes}-byte limit", path.display());
+        let buf = read_capped(path, max_bytes.saturating_add(1)).with_context(|| format!("reading {label} {}", path.display()))?;
+        ensure!(buf.len() <= max_bytes, "{label} {} exceeds {max_bytes}-byte limit", path.display());
+        String::from_utf8(buf).with_context(|| format!("{label} {} is not valid UTF-8", path.display()))
     }
 
     pub fn remove_if_exists(path: &Path) -> Result<()> {
@@ -515,8 +666,11 @@ pub mod fsx {
         let mut buf = Vec::with_capacity(want as usize);
         file.take(want).read_to_end(&mut buf)?;
         if check_prev {
-            let Some((&prev, rest)) = buf.split_first() else { return Ok((Vec::new(), true)) };
-            Ok((rest.to_vec(), prev == b'\n'))
+            let Some(&prev) = buf.first() else { return Ok((Vec::new(), true)) };
+            let n = buf.len();
+            buf.copy_within(1..n, 0);
+            buf.pop();
+            Ok((buf, prev == b'\n'))
         } else {
             Ok((buf, true))
         }
@@ -531,9 +685,10 @@ pub mod fsx {
     }
 }
 
-/// FNV-1a, pure-Rust zero-allocation FIPS 180-4 SHA-256, lowercase hex encoding, and CSPRNG hex.
+/// FNV-1a, SHA-256 (via `sha2`), lowercase hex encoding, and CSPRNG hex.
 pub mod hash {
     use anyhow::{anyhow, Result};
+    use sha2::{Digest, Sha256};
 
     pub fn fnv1a_64(bytes: &[u8]) -> u64 {
         bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
@@ -556,60 +711,17 @@ pub mod hash {
         Ok(encode_lower_hex(&buf))
     }
 
-    #[rustfmt::skip]
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-
-    fn compress(h: &mut [u32; 8], block: &[u8]) {
-        let mut w = [0u32; 64];
-        for (i, c) in block.chunks_exact(4).enumerate() { w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]); }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let t1 = hh.wrapping_add(s1).wrapping_add((e & f) ^ ((!e) & g)).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let t2 = s0.wrapping_add((a & b) ^ (a & c) ^ (b & c));
-            (hh, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
-        }
-        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) { *slot = slot.wrapping_add(delta); }
-    }
-
     pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-        let mut h = [
-            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-        ];
-        let mut chunks = data.chunks_exact(64);
-        for block in &mut chunks { compress(&mut h, block); }
-        let rem = chunks.remainder();
-        let (mut pad, pad_len) = ([0u8; 128], if rem.len() < 56 { 64 } else { 128 });
-        pad[..rem.len()].copy_from_slice(rem);
-        pad[rem.len()] = 0x80;
-        pad[pad_len - 8..pad_len].copy_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
-        compress(&mut h, &pad[..64]);
-        if pad_len == 128 { compress(&mut h, &pad[64..128]); }
+        let digest = Sha256::digest(data);
         let mut out = [0u8; 32];
-        for (chunk, word) in out.chunks_exact_mut(4).zip(h) { chunk.copy_from_slice(&word.to_be_bytes()); }
+        out.copy_from_slice(&digest);
         out
     }
 
     pub fn sha256_hex(data: &[u8]) -> String { encode_lower_hex(&sha256_bytes(data)) }
 }
 
-/// Unified credential and secret redaction for free-form text and argv slices.
+/// Unified credential and secret redaction for free-form text.
 pub mod redact {
     const MASK: &[u8] = b"[redacted]";
 
@@ -697,23 +809,52 @@ pub mod redact {
         None
     }
 
+    fn ends_with_ci(s: &[u8], suffix: &[u8]) -> bool {
+        s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    }
+
+    fn is_secret_var_name(name: &[u8]) -> bool {
+        if name.is_empty() { return false; }
+        let is_upper_secret = name[0].is_ascii_uppercase()
+            && name.iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && [b"KEY".as_slice(), b"TOKEN", b"SECRET", b"PASSWORD"].iter().any(|suf| name.ends_with(suf));
+        if is_upper_secret { return true; }
+        if name.len() < 3 || !name[0].is_ascii_alphabetic() { return false; }
+        const EXACT: &[&[u8]] = &[
+            b"token", b"secret", b"password", b"passwd", b"pwd", b"apikey", b"api_key",
+            b"api-key", b"access_key", b"access_token", b"auth_token", b"refresh_token",
+            b"client_secret", b"private_key",
+        ];
+        const SUFFIXES: &[&[u8]] = &[
+            b"_key", b"_token", b"_secret", b"_password",
+            b"-key", b"-token", b"-secret", b"-password",
+        ];
+        EXACT.iter().any(|k| name.eq_ignore_ascii_case(k))
+            || SUFFIXES.iter().any(|suf| ends_with_ci(name, suf))
+    }
+
     pub fn redact_text(input: &str) -> String {
         let s = input.as_bytes();
         let (mut out, mut at) = (Vec::with_capacity(s.len()), 0);
         while at < s.len() {
-            if let Some(len) = pem_block_len(&s[at..]) {
-                out.extend_from_slice(MASK);
-                at += len;
-                continue;
-            }
-            if at == 0 || !(s[at - 1].is_ascii_alphanumeric() || s[at - 1] == b'_') {
-                if let Some(len) = prefixed_secret_len(&s[at..]) {
+            let b = s[at];
+            if b == b'-' {
+                if let Some(len) = pem_block_len(&s[at..]) {
                     out.extend_from_slice(MASK);
                     at += len;
                     continue;
                 }
-                if s.len() > at + 14 && s[at..at + 14].eq_ignore_ascii_case(b"authorization:") {
-                    let vs = at + 14 + run(&s[at + 14..], |b| b == b' ' || b == b'\t');
+            }
+            if at == 0 || !(s[at - 1].is_ascii_alphanumeric() || s[at - 1] == b'_') {
+                if matches!(b, b's' | b'x' | b'A' | b'g' | b'e') {
+                    if let Some(len) = prefixed_secret_len(&s[at..]) {
+                        out.extend_from_slice(MASK);
+                        at += len;
+                        continue;
+                    }
+                }
+                if matches!(b, b'a' | b'A') && s.len() > at + 14 && s[at..at + 14].eq_ignore_ascii_case(b"authorization:") {
+                    let vs = at + 14 + run(&s[at + 14..], |c| c == b' ' || c == b'\t');
                     if let Some((pe, te, already)) = auth_scheme_match(&s[vs..]) {
                         out.extend_from_slice(&s[at..vs + if already { te } else { pe }]);
                         if !already { out.extend_from_slice(MASK); }
@@ -725,7 +866,7 @@ pub mod redact {
                         at = vs + MASK.len();
                         continue;
                     }
-                    let mut vl = run(&s[vs..], |b| !b"\r\n\"',;".contains(&b));
+                    let mut vl = run(&s[vs..], |c| !b"\r\n\"',;".contains(&c));
                     while vl > 0 && matches!(s[vs + vl - 1], b' ' | b'\t') { vl -= 1; }
                     if vl > 0 {
                         out.extend_from_slice(&s[at..vs]);
@@ -734,44 +875,32 @@ pub mod redact {
                         continue;
                     }
                 }
-                if let Some((pe, te, already)) = auth_scheme_match(&s[at..]) {
-                    out.extend_from_slice(&s[at..at + if already { te } else { pe }]);
-                    if !already { out.extend_from_slice(MASK); }
-                    at += te;
-                    continue;
+                if matches!(b, b'b' | b'B') {
+                    if let Some((pe, te, already)) = auth_scheme_match(&s[at..]) {
+                        out.extend_from_slice(&s[at..at + if already { te } else { pe }]);
+                        if !already { out.extend_from_slice(MASK); }
+                        at += te;
+                        continue;
+                    }
                 }
-                let nl = run(&s[at..], |b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-                let is_upper_secret = nl > 0 && s[at].is_ascii_uppercase()
-                    && s[at..at + nl].iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                    && ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|suf| s[at..at + nl].ends_with(suf.as_bytes()));
-                let is_lower_secret = !is_upper_secret && nl >= 3 && s[at].is_ascii_alphabetic() && {
-                    let low: Vec<u8> = s[at..at + nl].iter().map(u8::to_ascii_lowercase).collect();
-                    matches!(
-                        low.as_slice(),
-                        b"token" | b"secret" | b"password" | b"passwd" | b"pwd" | b"apikey" | b"api_key"
-                            | b"api-key" | b"access_key" | b"access_token" | b"auth_token" | b"refresh_token"
-                            | b"client_secret" | b"private_key"
-                    ) || ["_key", "_token", "_secret", "_password", "-key", "-token", "-secret", "-password"]
-                        .iter()
-                        .any(|suf| low.ends_with(suf.as_bytes()))
-                };
-                if is_upper_secret || is_lower_secret {
+                if b.is_ascii_alphabetic() {
+                    let nl = run(&s[at..], |c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
                     let after_name = at + nl;
-                    // Support optional closing quote for JSON keys like `"password": "val"`.
+                    // Check separator (`=` or JSON `":`) before matching the key name to avoid unnecessary work.
                     let (quoted_json, sep_start) = if at > 0 && s[at - 1] == b'"' && s.get(after_name) == Some(&b'"') {
-                        (true, after_name + 1 + run(&s[after_name + 1..], |b| b == b' ' || b == b'\t'))
+                        (true, after_name + 1 + run(&s[after_name + 1..], |c| c == b' ' || c == b'\t'))
                     } else {
-                        (false, after_name + run(&s[after_name..], |b| b == b' ' || b == b'\t'))
+                        (false, after_name + run(&s[after_name..], |c| c == b' ' || c == b'\t'))
                     };
                     let sep = s.get(sep_start).copied();
-                    if sep == Some(b'=') || (quoted_json && sep == Some(b':')) {
-                        let next = sep_start + 1 + run(&s[sep_start + 1..], |b| b == b' ' || b == b'\t');
+                    if (sep == Some(b'=') || (quoted_json && sep == Some(b':'))) && is_secret_var_name(&s[at..after_name]) {
+                        let next = sep_start + 1 + run(&s[sep_start + 1..], |c| c == b' ' || c == b'\t');
                         if !s[next..].starts_with(MASK) {
                             let vl = match s.get(next) {
                                 Some(q @ (b'"' | b'\'')) => s[next + 1..].iter()
-                                    .position(|b| b == q || *b == b'\n' || *b == b'\r')
+                                    .position(|c| c == q || *c == b'\n' || *c == b'\r')
                                     .filter(|&e| s[next + 1 + e] == *q).map(|e| e + 2),
-                                _ => Some(run(&s[next..], |b| !b.is_ascii_whitespace() && !b"\"'&;#,)".contains(&b))),
+                                _ => Some(run(&s[next..], |c| !c.is_ascii_whitespace() && !b"\"'&;#,)".contains(&c))),
                             };
                             if let Some(len) = vl.filter(|&n| n > 0) {
                                 out.extend_from_slice(&s[at..next]);
@@ -789,10 +918,10 @@ pub mod redact {
                     }
                 }
             }
-            if s[at..].starts_with(b"//") {
-                let u = run(&s[at + 2..], |b| !b.is_ascii_whitespace() && !b"/:@".contains(&b));
+            if b == b'/' && s.get(at + 1) == Some(&b'/') {
+                let u = run(&s[at + 2..], |c| !c.is_ascii_whitespace() && !b"/:@".contains(&c));
                 if u > 0 && s.get(at + 2 + u) == Some(&b':') {
-                    let p = run(&s[at + 3 + u..], |b| !b.is_ascii_whitespace() && !b"/@".contains(&b));
+                    let p = run(&s[at + 3 + u..], |c| !c.is_ascii_whitespace() && !b"/@".contains(&c));
                     if p > 0 && s.get(at + 3 + u + p) == Some(&b'@') {
                         out.extend_from_slice(b"//");
                         out.extend_from_slice(MASK);
@@ -806,34 +935,10 @@ pub mod redact {
                     continue;
                 }
             }
-            out.push(s[at]);
+            out.push(b);
             at += 1;
         }
         String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
-    }
-
-    fn is_secret_key(key: &str) -> bool {
-        let low = key.trim_start_matches('-').to_ascii_lowercase();
-        ["token", "secret", "pass", "key", "auth"].iter().any(|w| low.contains(w))
-    }
-
-    pub fn redact_args(args: &[String]) -> Vec<String> {
-        let (mut out, mut next) = (Vec::with_capacity(args.len()), false);
-        for arg in args {
-            if std::mem::take(&mut next) {
-                out.push("[redacted]".to_owned());
-            } else if let Some((k, v)) = arg.split_once('=') {
-                out.push(if is_secret_key(k) { format!("{k}=[redacted]") } else { format!("{k}={}", redact_text(v)) });
-            } else if (arg.starts_with('-') && is_secret_key(arg))
-                || arg.eq_ignore_ascii_case("bearer") || arg.eq_ignore_ascii_case("basic")
-            {
-                out.push(arg.clone());
-                next = true;
-            } else {
-                out.push(redact_text(arg));
-            }
-        }
-        out
     }
 }
 
@@ -991,12 +1096,8 @@ pub mod proc {
         let timed_out_now = matches!(&wait_res, Ok((_, true)) | Err(_));
         let drain_grace = if timed_out_now { Duration::from_millis(250) } else { Duration::from_secs(2) };
         if let Some(rx) = writer_rx { let _ = rx.recv_timeout(drain_grace); }
-        let (stdout, stdout_truncated) = out_rx
-            .and_then(|rx| rx.recv_timeout(drain_grace).ok())
-            .unwrap_or_else(|| (Vec::new(), timed_out_now));
-        let (stderr, stderr_truncated) = err_rx
-            .and_then(|rx| rx.recv_timeout(drain_grace).ok())
-            .unwrap_or_else(|| (Vec::new(), timed_out_now));
+        let (stdout, stdout_truncated) = out_rx.and_then(|rx| rx.recv_timeout(drain_grace).ok()).unwrap_or_else(|| (Vec::new(), timed_out_now));
+        let (stderr, stderr_truncated) = err_rx.and_then(|rx| rx.recv_timeout(drain_grace).ok()).unwrap_or_else(|| (Vec::new(), timed_out_now));
         let (exit_code, timed_out) = wait_res?;
         Ok(RunResult { exit_code, stdout, stderr, stdout_truncated, stderr_truncated, timed_out })
     }
@@ -1025,6 +1126,30 @@ pub mod sql {
 
     pub fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
         conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [name], |r| r.get(0))
+    }
+
+    struct TxGuard<'a>(&'a Connection, bool, bool);
+    impl Drop for TxGuard<'_> {
+        fn drop(&mut self) {
+            if !self.2 {
+                let _ = self.0.execute_batch(if self.1 {
+                    "ROLLBACK TO SAVEPOINT ento_tx; RELEASE SAVEPOINT ento_tx"
+                } else {
+                    "ROLLBACK"
+                });
+            }
+        }
+    }
+
+    /// Runs `f` inside a `BEGIN IMMEDIATE` transaction (or a nested `SAVEPOINT` if already in one).
+    pub fn with_immediate_tx<T>(conn: &Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let nested = !conn.is_autocommit();
+        conn.execute_batch(if nested { "SAVEPOINT ento_tx" } else { "BEGIN IMMEDIATE" })?;
+        let mut guard = TxGuard(conn, nested, false);
+        let out = f(conn)?;
+        conn.execute_batch(if nested { "RELEASE SAVEPOINT ento_tx" } else { "COMMIT" })?;
+        guard.2 = true;
+        Ok(out)
     }
 }
 
@@ -1074,41 +1199,61 @@ pub mod cli {
         pub fn opt(&self, flag: &str) -> Option<&str> { self.values.get(flag).and_then(|v| v.last()).map(String::as_str) }
         pub fn all(&self, flag: &str) -> &[String] { self.values.get(flag).map_or(&[], Vec::as_slice) }
 
-        fn opt_parse<T: FromStr>(&self, flag: &str) -> Result<Option<T>>
-        where
-            T::Err: std::error::Error + Send + Sync + 'static,
-        {
-            self.opt(flag)
-                .map(|s| s.trim().parse::<T>().with_context(|| format!("{flag} expects a whole number, not {s:?}")))
-                .transpose()
+        pub fn opt_parse<T: FromStr>(&self, flag: &str) -> Result<Option<T>> where T::Err: std::error::Error + Send + Sync + 'static {
+            self.opt(flag).map(|s| s.trim().parse::<T>().with_context(|| format!("{flag} expects a whole number, not {s:?}"))).transpose()
         }
-
         pub fn opt_u32(&self, flag: &str) -> Result<Option<u32>> { self.opt_parse(flag) }
         pub fn opt_u64(&self, flag: &str) -> Result<Option<u64>> { self.opt_parse(flag) }
         pub fn opt_usize(&self, flag: &str) -> Result<Option<usize>> { self.opt_parse(flag) }
-
         pub fn opt_enum<'a>(&self, flag: &str, allowed: &[&'a str]) -> Result<Option<&'a str>> {
             let Some(raw) = self.opt(flag) else { return Ok(None) };
-            let trimmed = raw.trim();
-            if let Some(&m) = allowed.iter().find(|a| a.eq_ignore_ascii_case(trimmed)) { return Ok(Some(m)); }
-            bail!("{flag} must be one of {}, not {raw:?}", allowed.join(", "))
+            allowed.iter().find(|a| a.eq_ignore_ascii_case(raw.trim())).copied().map(Some).with_context(|| format!("{flag} must be one of {}, not {raw:?}", allowed.join(", ")))
         }
-
         pub fn reject_unknown(&self, allowed: &[&str]) -> Result<()> {
-            for f in &self.flags {
-                if !allowed.contains(&f.as_str()) { bail!("Unknown option {f}"); }
-            }
+            if let Some(f) = self.flags.iter().find(|f| !allowed.contains(&f.as_str())) { bail!("Unknown option {f}"); }
             Ok(())
         }
     }
 
     pub fn emit<T: Serialize>(as_json: bool, val: &T, text: impl FnOnce() -> String) -> Result<()> {
-        if as_json {
-            println!("{}", serde_json::to_string_pretty(val)?);
-        } else {
-            let s = text();
-            if !s.is_empty() { println!("{s}"); }
-        }
+        if as_json { println!("{}", serde_json::to_string_pretty(val)?); }
+        else { let s = text(); if !s.is_empty() { println!("{s}"); } }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact::redact_text;
+
+    #[test]
+    fn redact_text_masks_secrets_and_preserves_plain_text() {
+        let fake_sk = format!("key sk-{}{}", "1234567890", "abcdef1234");
+        let fake_gh = format!("tok ghp_{}{}", "1234567890", "abcdefghij");
+        let fake_aws = format!("aws AKIA{}", "IOSFODNN7EXAMPLE");
+        let fake_pem = format!("-----BEGIN {}-----\nMIIE\n-----END {}-----", "RSA PRIVATE KEY", "RSA PRIVATE KEY");
+        let cases = [
+            ("plain line token_count=5 foo=bar", "plain line token_count=5 foo=bar"),
+            ("MY_PASSWORD_THING=keep api_key_id=42", "MY_PASSWORD_THING=keep api_key_id=42"),
+            ("OPENAI_API_KEY=abc123def", "OPENAI_API_KEY=[redacted]"),
+            ("Password=\"hunter2\"", "Password=[redacted]"),
+            ("api-key=secretvalue", "api-key=[redacted]"),
+            ("{\"client_secret\": \"topsecret\"}", "{\"client_secret\": \"[redacted]\"}"),
+            ("{\"client_secret\": \"[redacted]\"}", "{\"client_secret\": \"[redacted]\"}"),
+            ("Authorization: Bearer eyJhbGciOiJ.abcdefghi.jklmnopq", "Authorization: Bearer [redacted]"),
+            ("Authorization: Basic dXNlcjpwYXNz", "Authorization: Basic [redacted]"),
+            ("Authorization: [redacted]", "Authorization: [redacted]"),
+            ("Authorization: rawtokenvalue, next", "Authorization: [redacted], next"),
+            ("bearer abcd1234", "bearer [redacted]"),
+            (fake_sk.as_str(), "key [redacted]"),
+            (fake_gh.as_str(), "tok [redacted]"),
+            (fake_aws.as_str(), "aws [redacted]"),
+            ("https://alice:s3cr3t@example.com/repo", "https://[redacted]@example.com/repo"),
+            ("https://onlytok@example.com/repo", "https://[redacted]@example.com/repo"),
+            (fake_pem.as_str(), "[redacted]"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact_text(input), expected, "input: {input}");
+        }
     }
 }

@@ -300,7 +300,7 @@ function fakeBoard(root, options = {}) {
   };
   const follow = () => {
     const child = fakeChild((request) => {
-      if (request.type === 'refresh') child.say(snapshot());
+      if (request.type === 'refresh' || request.type === 'wake') child.say(snapshot());
     });
     child.on('close', () => feeds.splice(feeds.indexOf(child), 1));
     feeds.push(child);
@@ -443,6 +443,8 @@ function fakeBoard(root, options = {}) {
         }
         return reply(JSON.stringify(answers.prompts));
       }
+      case 'events':
+        return reply([1, 2].map((i) => JSON.stringify({ id: i, task: Number(rest[0]), at: i, kind: 'hook', data: '{}' })).join('\n') + '\nnot json\n');
       case 'models':
         return reply(rest[0] === 'sync' ? answers.synced : JSON.stringify(answers.models));
       default:
@@ -745,12 +747,12 @@ test('a task keeps its agent, where it opens and its prompt, and starts where it
   const long = 'Read the plan.\nThen do the first step.';
   await add({ title: 'Panel', worktree: true, provider: 'claude', place: 'panel', prompt: long });
   const added = s.fake.sent('add');
-  assert.deepEqual(added[0], ['add', '--', 'Plain']);
-  assert.deepEqual(added[1], ['add', '--place', 'held', '--', 'Plain kept']);
-  assert.deepEqual(added[2], ['add', '--provider', 'codex', '--place', 'held', '--prompt', 'Fix the build', '--', 'Kept running']);
-  assert.deepEqual(added[3], ['add', '--provider', 'grok', '--', 'Grok here']);
+  assert.deepEqual(added[0], ['add', 'Plain']);
+  assert.deepEqual(added[1], ['add', '--place', 'held', 'Plain kept']);
+  assert.deepEqual(added[2], ['add', '--provider', 'codex', '--place', 'held', '--prompt', 'Fix the build', 'Kept running']);
+  assert.deepEqual(added[3], ['add', '--provider', 'grok', 'Grok here']);
   const promptFile = added[4][added[4].indexOf('--prompt-file') + 1];
-  assert.deepEqual(added[4], ['add', '--worktree', '--provider', 'claude', '--place', 'panel', '--prompt-file', promptFile, '--', 'Panel']);
+  assert.deepEqual(added[4], ['add', '--worktree', '--provider', 'claude', '--place', 'panel', '--prompt-file', promptFile, 'Panel']);
   assert.equal(path.dirname(promptFile), s.context.globalStorageUri.fsPath);
   assert.equal(s.fake.board.tasks[4].prompt, long);
   assert.equal(fs.existsSync(promptFile), false);
@@ -862,14 +864,42 @@ test('a task set to Bypass permissions never opens in Claude\u2019s panel with l
   assert.deepEqual([wrote().length, said()], [2, before]);
 });
 
+test('Retry opens Claude\u2019s panel for the start already made, and a second click or a start nobody clicked never opens a second terminal or takes the keyboard', async (t) => {
+  const s = await open(t);
+  s.installed.add('anthropic.claude-code');
+  s.config.claudeCode = { claudeProcessWrapper: wrapperFile };
+  await s.say({ type: 'add', title: 'In the panel', provider: 'claude', place: 'panel', prompt: 'Go' });
+  await s.say({ type: 'add', title: 'Clicked twice', provider: 'claude', place: 'terminal', prompt: 'Go' });
+  await s.say({ type: 'add', title: 'By itself', provider: 'claude', place: 'terminal', prompt: 'Go' });
+  const run = s.vscode.commands.executeCommand;
+  let tries = 0;
+  s.vscode.commands.executeCommand = async (name, ...args) => {
+    if (name === OPEN_PANEL && (tries += 1) === 1) throw new Error('not ready');
+    return run(name, ...args);
+  };
+  s.answers.push('Retry');
+  await s.say({ type: 'start', id: 1 });
+  assert.equal(tries, 2);
+  assert.deepEqual(s.fake.sent('start'), [['start', '1']], 'its ticket is still good: it is not started again');
+
+  await Promise.all([s.say({ type: 'start', id: 2 }), s.say({ type: 'start', id: 2 })]);
+  assert.equal(s.terminals.length, 1);
+  assert.equal(s.client.terminals.get(2), s.terminals[0]);
+  const make = s.vscode.window.createTerminal, kept = [];
+  s.vscode.window.createTerminal = (options) => Object.assign(make(options), { show: (keep) => void kept.push(keep) });
+  await s.client.start(3, true);
+  assert.deepEqual(kept, [true], 'the keyboard stays where it was');
+});
+
 test('a scheduled task for Grok\u2019s panel starts by itself once Grok runs through Entomatica, and says what is missing until then', async (t) => {
   const s = await open(t);
-  const task = { id: 9, provider: 'grok', place: 'panel', permission: 'auto' };
+  const task = { id: 9, provider: 'grok', place: 'panel', permission: 'auto', session: 'grok-9' };
   assert.match(s.client.startBlocked(task), /the Grok extension is not installed/);
   s.installed.add('pawelhuryn.grok-vscode-phuryn');
   assert.match(s.client.startBlocked(task), /does not run through entomatica-grok yet/);
   s.client.grokPanelState = () => 'connected';
   assert.equal(s.client.startBlocked(task), '');
+  assert.match(s.client.startBlocked({ ...task, session: '' }), /cannot show a conversation that the board starts/);
 });
 
 test('a window whose editor is gone leaves a scheduled task to another window, and takes it once its editor is back', async (t) => {
@@ -1004,7 +1034,7 @@ test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its con
   };
 
   await s.say({ type: 'add', title: 'Panel', provider: 'antigravity', place: 'panel', prompt: 'Look around', model: 'neon', effort: 'high' });
-  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'antigravity', '--model', 'neon', '--effort', 'high', '--place', 'panel', '--prompt', 'Look around', '--', 'Panel']]);
+  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'antigravity', '--model', 'neon', '--effort', 'high', '--place', 'panel', '--prompt', 'Look around', 'Panel']]);
 
   // Without the Antigravity extension the person is told, and offered another place.
   await s.say({ type: 'start', id: 1 });
@@ -1071,6 +1101,20 @@ test('with 0.13.0 an Antigravity task opens in Antigravity\u2019s panel: its con
   assert.deepEqual(tabs[0].told, [{ type: 'agyFocus' }]);
   await s.say({ type: 'typeIn', id: 1, text: 'Also check the footer', ask: 1 });
   assert.deepEqual(hubCalls.filter((c) => c.method === 'SendUserCascadeMessage').pop().body.items, [{ text: 'Also check the footer' }]);
+
+  // A line that takes long to send: the rest the list still shows meanwhile is the turn before, not this one.
+  const panel = s.client.antigravity(), send = panel.send, heard = owners[0].asked.length;
+  let sentNow;
+  panel.send = () => new Promise((done) => (sentNow = done));
+  hub.summaries['conv-1'].status = 'CASCADE_RUN_STATUS_IDLE';
+  const typing = s.client.sendInAntigravity(s.client.task(1), { text: 'Slowly' });
+  s.client.owners.get(1).settle = 0;
+  await s.client.followPanels();
+  assert.deepEqual(owners[0].asked.slice(heard), []);
+  sentNow();
+  assert.equal(await typing, true);
+  panel.send = send;
+  hub.summaries['conv-1'].status = 'CASCADE_RUN_STATUS_RUNNING';
 
   // `stop ID` reaches the owner, which asks: the turn is cancelled and the owner is answered.
   owners[0].say({ ask: 'stop' });
@@ -1145,7 +1189,7 @@ test('with 0.15.0 a Codex task opens in Codex\u2019s panel: Connect writes nothi
   };
 
   await s.say({ type: 'add', title: 'Panel', provider: 'codex', place: 'panel', prompt: 'Look around', permission: 'edits' });
-  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'codex', '--permission', 'edits', '--place', 'panel', '--prompt', 'Look around', '--', 'Panel']]);
+  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'codex', '--permission', 'edits', '--place', 'panel', '--prompt', 'Look around', 'Panel']]);
 
   // Without the Codex extension the person is told, and offered another place.
   await s.say({ type: 'start', id: 1 });
@@ -1216,6 +1260,15 @@ test('with 0.15.0 a Codex task opens in Codex\u2019s panel: Connect writes nothi
   assert.deepEqual(opens()[2], ['vscode.openWith', opens()[0][1], 'chatgpt.conversationEditor', { preview: false, viewColumn: 3 }]);
   delete s.vscode.window.tabGroups;
 
+  // A goal that is cleared leaves the board. One that could not be changed says so, and is no answer to a line.
+  const goalPage = s.page();
+  owners[0].say({ goal: null });
+  assert.deepEqual(goalPage.last('codexGoal'), { type: 'codexGoal', id: 1, goal: null });
+  const line = s.client.sendInRelayPanel('codex', s.client.task(1), { text: 'While a goal is refused' });
+  owners[0].say({ error: 'No active Codex goal to pause on this task', about: 'goal_set' });
+  assert.equal(await line, true);
+  assert.match(s.shown.warnings.join('\n'), /the goal of #1 Panel was not changed\. No active Codex goal/);
+
   // Stop runs `stop ID` only after a yes, asked in the words for Codex's panel.
   await s.say({ type: 'stop', id: 1 });
   const stopQuestion = s.shown.asked[s.shown.asked.length - 1];
@@ -1229,7 +1282,7 @@ test('with 0.15.0 a Codex task opens in Codex\u2019s panel: Connect writes nothi
   owners[0].say({ ended: { state: 'review', how: 'stopped', why: 'You asked with entomatica stop, and Codex interrupted the turn' } });
   owners[0].emit('close', 0);
   await until('the owner is let go', () => !s.client.owners.size);
-  assert.equal(owners[0].asked.length, 2, 'the window sent nothing more');
+  assert.equal(owners[0].asked.length, 3, 'the window sent nothing more');
 
   // Disconnect: a no changes nothing; a yes puts back what Connect kept, and the file stays.
   await s.client.disconnectCodexPanel();
@@ -1387,10 +1440,12 @@ test('connecting Claude\u2019s panel keeps the wrapper set before, and disconnec
   assert.deepEqual(s.updates.pop(), { section: 'claudeCode', key: 'claudeProcessWrapper', value: otherWrapper, target: 1 });
   assert.equal(fs.existsSync(inner), false);
 
-  // With nothing set before, nothing is chained, and disconnecting removes the setting.
+  // With nothing set before, nothing is chained, not even what an earlier Connect left, and disconnecting removes the setting.
   s.config.claudeCode.claudeProcessWrapper = undefined;
+  fs.writeFileSync(inner, otherWrapper);
   s.answers.push('Connect');
   assert.equal(await s.client.connectClaudePanel(), true);
+  assert.match(s.shown.asked.at(-1).detail, /still names a program from an earlier Connect/);
   assert.equal(fs.existsSync(inner), false);
   s.answers.push('Disconnect');
   assert.equal(await s.client.disconnectClaudePanel(), true);
@@ -1433,6 +1488,8 @@ test('a connected Claude\u2019s panel runs the board\u2019s own command after an
       s.client.trusted = true;
       s.client.line(s.client.feed, { type: 'hello', protocol: 1, command });
       await s.settle();
+      const waitKept = !remote && typeof s.config.claudeCode.claudeProcessWrapper === 'string' && path.basename(s.config.claudeCode.claudeProcessWrapper) === 'entomatica-claude' + exe && s.config.claudeCode.claudeProcessWrapper !== otherWrapper;
+      for (let i = 0; waitKept && i < 40 && s.client.claudeKept !== command; i += 1) await new Promise((done) => setTimeout(done, 25));
       await new Promise((done) => setTimeout(done, 50));
       return s.updates.map((u) => [u.section + '.' + u.key, u.value]);
     };
@@ -1509,7 +1566,7 @@ test('however a session is shown, it comes to the front with the keyboard in it,
   let comes = 'claudeVSCodePanel';
   const run = s.vscode.commands.executeCommand;
   s.vscode.commands.executeCommand = async (name, ...args) => {
-    if (name === OPEN_PANEL) front.activeTab = tab(comes);
+    if (name === OPEN_PANEL && comes) front.activeTab = tab(comes);
     return run(name, ...args);
   };
   const shown = async (id) => {
@@ -1530,6 +1587,31 @@ test('however a session is shown, it comes to the front with the keyboard in it,
   // Claude Code would bring a chat of its choice to the front.
   comes = 'something.else';
   assert.deepEqual(await shown(1), [opened], 'the person went to another tab');
+  comes = '';
+  assert.deepEqual(await shown(1), [opened], 'its tab is still not there after three seconds');
+
+  // Another conversation is in front already, and this one's tab does not come.
+  const chat = (label) => ({ label, input: { viewType: 'mainThreadWebview-claudeVSCodePanel' } });
+  const from = async (tab, next) => {
+    s.executed.length = 0;
+    front.activeTab = tab;
+    comes = next || '';
+    s.vscode.commands.executeCommand = async (name, ...args) => {
+      if (name === OPEN_PANEL && next) front.activeTab = next;
+      return run(name, ...args);
+    };
+    await s.say({ type: 'show', id: 1 });
+    return s.executed.filter(([name]) => name.startsWith('claude-vscode.'));
+  };
+  const renamed = chat('A name of its own');
+  assert.deepEqual(await from(chat('Another conversation')), [opened], 'no key reaches a conversation that is not the task\u2019s');
+  assert.deepEqual(await from(chat('In the pan\u2026')), down(20), 'its own tab was in front already');
+  assert.deepEqual(await from(chat('Another conversation'), renamed), down(20), 'its tab came');
+  assert.deepEqual(await from(renamed), down(20), 'a tab it was shown in is known again, whatever its name');
+  s.vscode.commands.executeCommand = async (name, ...args) => {
+    if (name === OPEN_PANEL && comes) front.activeTab = tab(comes);
+    return run(name, ...args);
+  };
   comes = 'claudeVSCodePanel';
   await now(claude, { state: 'review', group: 'review', attention: null });
   assert.deepEqual(await shown(1), [opened], 'its conversation may not be loaded');
@@ -1623,8 +1705,15 @@ test('the board is pushed to the page, and the look and the pins go back through
   const page = s.page();
   await page.tell({ type: 'ready' });
 
-  // The page is every file the manifest lists, with no inline script or style allowed.
-  for (const name of [...manifest.styles, ...manifest.scripts]) assert.ok(page.webview.html.includes(path.join(...name.split('/'))), name);
+  // The page loads core files eagerly and exposes every remaining manifest file in #board-lazy, with no inline script or style allowed.
+  const eagerStyles = manifest.coreStyles || manifest.styles;
+  const eagerScripts = manifest.coreScripts || manifest.scripts;
+  for (const name of [...eagerStyles, ...eagerScripts]) assert.ok(page.webview.html.includes(path.join(...name.split('/'))), name);
+  const lazyMatch = page.webview.html.match(/<script type="application\/json" id="board-lazy" nonce="[^"]+">([\s\S]*?)<\/script>/);
+  assert.ok(lazyMatch, 'missing #board-lazy manifest');
+  const lazyGroups = JSON.parse(lazyMatch[1].replace(/\\u003c/g, '<'));
+  const lazySet = new Set(Object.values(lazyGroups).flatMap((g) => [...(g.styles || []), ...(g.scripts || [])]));
+  for (const name of [...manifest.styles, ...manifest.scripts]) assert.ok(eagerStyles.includes(name) || eagerScripts.includes(name) || lazySet.has(name), `missing from eager+lazy: ${name}`);
   assert.match(page.webview.html, /default-src 'none'; style-src test: 'nonce-[^']+'; script-src 'nonce-[^']+';/);
 
   // A page that opens is told everything at once, and nothing was ever read by asking for a list.
@@ -1635,7 +1724,7 @@ test('the board is pushed to the page, and the look and the pins go back through
 
   // Start it now: the command only queues it, and it starts in a terminal the person can see.
   await page.tell({ type: 'add', title: 'Now', provider: 'codex', model: 'gpt', effort: 'high', permission: 'plan', account: 'work', place: 'terminal', prompt: 'Go', parent: 0, start: true });
-  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'codex', '--model', 'gpt', '--effort', 'high', '--account', 'work', '--permission', 'plan', '--prompt', 'Go', '--', 'Now']]);
+  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'codex', '--model', 'gpt', '--effort', 'high', '--account', 'work', '--permission', 'plan', '--prompt', 'Go', 'Now']]);
   assert.deepEqual(s.terminals[0].options.shellArgs, ['--project', s.root, 'start', '1']);
   assert.deepEqual(page.last('state').state.here, [1]);
   assert.equal(page.last('board').board.tasks[0].title, 'Now');
@@ -1646,8 +1735,8 @@ test('the board is pushed to the page, and the look and the pins go back through
 
   // Ultracode goes to the command as it was set, on or off, and only for an agent.
   for (const [ultracode, provider] of [['on', 'claude'], ['off', 'claude'], ['', 'claude'], ['max', 'claude'], ['on', '']]) await page.tell({ type: 'add', title: 'Ultra', provider, ultracode, place: 'terminal' });
-  assert.deepEqual(s.fake.sent('add').slice(1), [['add', '--provider', 'claude', '--ultracode', 'on', '--', 'Ultra'], ['add', '--provider', 'claude', '--ultracode', 'off', '--', 'Ultra'],
-    ['add', '--provider', 'claude', '--', 'Ultra'], ['add', '--provider', 'claude', '--', 'Ultra'], ['add', '--', 'Ultra']]);
+  assert.deepEqual(s.fake.sent('add').slice(1), [['add', '--provider', 'claude', '--ultracode', 'on', 'Ultra'], ['add', '--provider', 'claude', '--ultracode', 'off', 'Ultra'],
+    ['add', '--provider', 'claude', 'Ultra'], ['add', '--provider', 'claude', 'Ultra'], ['add', 'Ultra']]);
   await page.tell({ type: 'edit', id: 1, changes: { ultracode: 'on' } });
   await page.tell({ type: 'edit', id: 1, changes: { ultracode: '' } });
   assert.deepEqual(s.fake.sent('edit').slice(1), [['edit', '1', '--ultracode', 'on'], ['edit', '1', '--ultracode', '']]);
@@ -1685,7 +1774,7 @@ test('the board is pushed to the page, and the look and the pins go back through
   await page.tell({ type: 'workspaceSources', workspace: '../../extension' });
   assert.equal(page.last('workspaceSources'), undefined);
   await page.tell({ type: 'workspaceSources', workspace: 'deck' });
-  assert.match(page.last('workspaceSources').files['Author guide'], /Make a fifth workspace/);
+  assert.match(page.last('workspaceSources').files['Author guide'], /Make a workspace in code/);
   assert.match(page.last('workspaceSources').files['deck.js'], /Entomatica\.register/);
 });
 
@@ -1750,7 +1839,7 @@ test('with 0.4.0 a task can wait for others and carry checks, and Finish runs in
   await page.tell({ type: 'add', title: 'First', worktree: true });
   // It waits for #1, so starting it at once leaves it queued.
   await page.tell({ type: 'add', title: 'Second', after: '#1', checks: 'cargo test\n  npm test \n', start: true });
-  assert.deepEqual(s.fake.sent('add')[1], ['add', '--after', '1', '--check', 'cargo test', '--check', 'npm test', '--', 'Second']);
+  assert.deepEqual(s.fake.sent('add')[1], ['add', '--after', '1', '--check', 'cargo test', '--check', 'npm test', 'Second']);
   assert.equal(s.terminals.length, 0);
   await page.tell({ type: 'start', id: 2 });
   assert.match(s.shown.info.join('\n'), /task #2 waits for #1/);
@@ -1985,42 +2074,256 @@ test('a part set in Settings is written by itself, so what a terminal set meanwh
   assert.deepEqual(old.fake.kept.look, { layout: 'table', parts: { 'card.age': false } });
 });
 
-test('Add-ons settings keep selection and consent in the editor and start only a verified foreground command', async (t) => {
-  const s = await open(t), page = s.page(), key = 'a'.repeat(64), digest = 'b'.repeat(64);
-  const picked = { scheme: 'file', fsPath: path.join(scratch, 'counter & example') };
-  const send = (action) => page.tell({ type: 'addon', action, package: 'forged', publisher: 'forged', digest: 'forged', grant: 'turn.usage' });
-  const calls = [], status = { state: 'stopped', topics: [], available: false, private: 'not forwarded' };
-  const pkg = { id: 'example.counter', protocol: 1, version: '1.0.0', publisher: key, digest, requires: ['task.lifecycle'], optional: [], compatible: true };
+test('Add-ons v2 manage list, install, enable, start, stop, revoke, purge-data, uninstall and validate slots and panels', async (t) => {
+  const addonsMod = require('../addons');
+  const s = await open(t), page = s.page();
+  const picked = { scheme: 'file', fsPath: path.join(scratch, 'spatial-monitor-bundle') };
+  const id = 'example.spatial-monitor';
+  const send = (msg) => page.tell({ type: 'addon', ...msg });
+  const calls = [];
+  const sampleAddon = {
+    id, name: 'Spatial Monitor', version: '0.2.0', mode: 'hybrid', state: 'installed',
+    enabled: false, unsigned: true, requires: ['telemetry.lifecycle'], optional: ['ui.panel'],
+    granted: [], panels: [{ id: 'monitor', title: 'Spatial Monitor', entry: 'ui/index.html', placement: 'tab' }],
+    private: 'not forwarded', stderr: 'not forwarded', install_dir: '/hidden/install',
+  };
   s.client.cliJson = async (args) => {
     calls.push(args);
-    return { data: args[1] === 'verify' ? { ...pkg, available: status.available } : status };
+    if (args[1] === 'list') return { data: { addons: [sampleAddon] } };
+    if (args[1] === 'install') return { data: sampleAddon };
+    if (args[1] === 'status') return { data: sampleAddon };
+    return { data: { ...sampleAddon, state: args[1] === 'start' ? 'active' : args[1] === 'revoke' ? 'revoked' : 'stopped', enabled: args[1] === 'enable' || args[1] === 'start' } };
   };
+
   s.vscode.workspace.isTrusted = false;
-  await send('verify');
+  await send({ action: 'list' });
   assert.equal(calls.length, 0);
   s.vscode.workspace.isTrusted = true;
+
+  // Invalid id rejected without calling CLI.
+  await send({ action: 'start', id: '../bad' });
+  assert.equal(calls.length, 0);
+
+  // List sanitizes out private/host fields.
+  await send({ action: 'list' });
+  assert.deepEqual(calls.at(-1), ['addons', 'list']);
+  const listed = page.last('addonList').addons[0];
+  assert.equal(listed.id, id);
+  assert.equal(listed.private, undefined);
+  assert.equal(listed.stderr, undefined);
+  assert.equal(listed.install_dir, undefined);
+
+  // Install picks folder via dialog, shows modal, passes only folder path to CLI.
+  s.answers.push([picked]);
+  await send({ action: 'install' });
+  assert.deepEqual(calls.at(-1), ['addons', 'install', picked.fsPath]);
+  assert.equal(s.shown.info.at(-1), 'Add-on installed.');
+
+  // Enable rejects forged capabilities and requires confirmation modal.
+  const beforeEnable = calls.length;
+  await send({ action: 'enable', id, caps: ['forged.cap'] });
+  assert.equal(calls.length, beforeEnable);
+  s.answers.push(undefined);
+  await send({ action: 'enable', id, caps: ['telemetry.lifecycle'] });
+  assert.equal(calls.length, beforeEnable);
+  s.answers.push('Enable');
+  await send({ action: 'enable', id, caps: ['telemetry.lifecycle', 'ui.panel'], allBoards: true, autoStart: true, retention: '30d' });
+  assert.deepEqual(calls.at(-1), ['addons', 'enable', id, '--grant', 'telemetry.lifecycle', '--grant', 'ui.panel', '--all-boards', '--auto-start', '--keep', '30d']);
+
+  // Start calls v2 CLI directly without spawning a foreground terminal.
+  await send({ action: 'start', id });
+  assert.deepEqual(calls.at(-1), ['addons', 'start', id]);
+  assert.equal(s.terminals.length, 0);
+
+  // Stop, revoke, purge-data, uninstall require confirmation modals.
+  for (const [action, label] of [['stop', 'Stop'], ['revoke', 'Revoke'], ['purge-data', 'Delete data'], ['uninstall', 'Uninstall']]) {
+    const n = calls.length;
+    s.answers.push(undefined);
+    await send({ action, id });
+    assert.equal(calls.length, n, `${action} cancelled`);
+    s.answers.push(label);
+    await send({ action, id, ...(action === 'uninstall' ? { deleteData: true } : {}) });
+    assert.deepEqual(calls.at(-1), ['addons', action, id, ...(action === 'uninstall' ? ['--delete-data'] : [])]);
+  }
+
+  // validateSlotDescriptor: accepts valid pill & advisor, rejects HTML / javascript: / unknown kind / oversize.
+  assert.deepEqual(addonsMod.validateSlotDescriptor({
+    kind: 'pill', text: '3D · 2 idle', badge: 2, tone: 'neutral', tooltip: '2 idle tasks',
+    action: { type: 'open_panel', panel_id: 'monitor' },
+  }), {
+    kind: 'pill', text: '3D · 2 idle', badge: 2, tone: 'neutral', tooltip: '2 idle tasks',
+    action: { type: 'open_panel', panel_id: 'monitor' },
+  });
+  assert.ok(addonsMod.validateSlotDescriptor({
+    kind: 'advisor', status: 'recommend', headline: 'Use sonnet/medium',
+    rows: [{ label: 'Confidence', value: 'high' }],
+    actions: [{ type: 'accept_suggestion', label: 'Apply' }],
+  }));
+  assert.equal(addonsMod.validateSlotDescriptor({ kind: 'pill', text: '<script>alert(1)</script>' }), null);
+  assert.equal(addonsMod.validateSlotDescriptor({ kind: 'pill', text: 'ok', html: '<b>bad</b>' }), null);
+  assert.equal(addonsMod.validateSlotDescriptor({ kind: 'pill', text: 'javascript:alert(1)' }), null);
+  assert.equal(addonsMod.validateSlotDescriptor({ kind: 'unknown', text: 'nope' }), null);
+  assert.equal(addonsMod.validateSlotDescriptor({ kind: 'badge', text: 'x'.repeat(25) }), null);
+
+  // renderPanelHtml: strict CSP, nonce, theme vars, and path-traversal rejection.
+  const webview = { cspSource: 'vscode-webview://test', asWebviewUri: (u) => `webview:${u.fsPath}` };
+  const nonce = 'testNonceValue123456';
+  const html = addonsMod.renderPanelHtml(
+    { id, name: 'Spatial Monitor', install_dir: path.join(scratch, 'bundle') },
+    { id: 'monitor', title: 'Spatial Monitor', entry: 'ui/index.html' },
+    { '--ea-bg': '#111111', '--ea-bad': 'red; }</style><script>' },
+    webview,
+    nonce,
+  );
+  assert.match(html, /default-src 'none'/);
+  assert.match(html, /connect-src 'none'/);
+  assert.match(html, new RegExp(`script-src 'nonce-${nonce}' vscode-webview://test`));
+  assert.match(html, new RegExp(`<style nonce="${nonce}">`));
+  assert.match(html, new RegExp(`<script nonce="${nonce}">`));
+  assert.match(html, /--ea-bg: #111111;/);
+  assert.doesNotMatch(html, /--ea-bad/);
+  for (const bad of ['../secret.html', 'ui/../secret.html', 'ui\\index.html', '/etc/passwd', 'other/index.html']) {
+    assert.throws(() => addonsMod.renderPanelHtml(
+      { id, install_dir: path.join(scratch, 'bundle') },
+      { id: 'monitor', title: 'Bad', entry: bad },
+      {}, webview, nonce,
+    ));
+  }
+});
+
+test('Add-ons v2 real panel HTML rewriting, localResourceRoots, theme vars, slot sanitization, and event hooks', async (t) => {
+  const addonsMod = require('../addons');
+  const s = await open(t), page = s.page();
+  const id = 'example.spatial-monitor';
+  const bundleDir = fs.mkdtempSync(path.join(scratch, 'addon-real-'));
+  fs.mkdirSync(path.join(bundleDir, 'ui'), { recursive: true });
+  fs.mkdirSync(path.join(bundleDir, 'media'), { recursive: true });
+  fs.mkdirSync(path.join(bundleDir, 'lib'), { recursive: true });
+  fs.writeFileSync(path.join(bundleDir, 'ui', 'style.css'), 'body { color: var(--ea-fg); }');
+  fs.writeFileSync(path.join(bundleDir, 'media', 'app.js'), 'window.entomaticaAddon.emit({ type: "ready" });');
+  fs.writeFileSync(path.join(bundleDir, 'ui', 'index.html'), [
+    '<!DOCTYPE html><html><head>',
+    '<meta http-equiv="Content-Security-Policy" content="default-src *">',
+    '<link rel="stylesheet" href="style.css">',
+    '<script src="../media/app.js"></script>',
+    '</head><body><main>ok</main></body></html>',
+  ].join('\n'));
+  fs.writeFileSync(path.join(bundleDir, 'ui', 'escape.html'), '<html><head><script src="../../escape.js"></script></head><body></body></html>');
+  fs.writeFileSync(path.join(bundleDir, 'ui', 'remote.html'), '<html><head><script src="https://evil.example/a.js"></script></head><body></body></html>');
+
+  const webview = { cspSource: 'vscode-webview://test', asWebviewUri: (u) => `webview:${u.fsPath}` };
+  const nonce = 'realBundleNonce123456';
+  const rendered = addonsMod.renderPanelHtml(
+    { id, name: 'Spatial Monitor', install_dir: bundleDir },
+    { id: 'monitor', title: 'Spatial Monitor', entry: 'ui/index.html' },
+    { '--ea-bg': '#10171f', '--ea-fg': '#e0e8f0', '--ea-bad': 'red; }</style>' },
+    webview,
+    nonce,
+  );
+  assert.doesNotMatch(rendered, /default-src \*/);
+  assert.match(rendered, /default-src 'none'/);
+  assert.match(rendered, /connect-src 'none'/);
+  assert.match(rendered, /--ea-bg: #10171f;/);
+  assert.match(rendered, /--ea-fg: #e0e8f0;/);
+  assert.doesNotMatch(rendered, /--ea-bad/);
+  assert.match(rendered, /href="webview:[^"]*style\.css"/);
+  assert.match(rendered, new RegExp(`<script nonce="${nonce}" src="webview:[^"]*app\\.js">`));
+  assert.match(rendered, /window\.entomaticaAddon = Object\.freeze\(\{\s*post,\s*emit,/);
+  assert.throws(() => addonsMod.renderPanelHtml({ id, install_dir: bundleDir }, { id: 'monitor', entry: 'ui/escape.html' }, {}, webview, nonce));
+  assert.throws(() => addonsMod.renderPanelHtml({ id, install_dir: bundleDir }, { id: 'monitor', entry: 'ui/remote.html' }, {}, webview, nonce));
+
+  // openPanel wires ui/media/lib resource roots, registers in client.addonPanels, forwards messages, and cleans up on dispose.
+  const panels = [];
+  s.vscode.window.createWebviewPanel = (viewType, title, col, options) => {
+    const gone = [], told = [];
+    const p = {
+      viewType, title, col, options, told,
+      webview: { cspSource: 'vscode-webview://test', asWebviewUri: (u) => `webview:${u.fsPath}`, html: '', postMessage: (m) => told.push(m), onDidReceiveMessage: (fn) => ((p.heard = fn), { dispose() {} }) },
+      onDidDispose: (fn) => gone.push(fn),
+      dispose: () => gone.forEach((fn) => fn()),
+    };
+    panels.push(p);
+    return p;
+  };
+  const opened = addonsMod.openPanel(s.client, s.vscode, { id, name: 'Spatial Monitor', install_dir: bundleDir }, { id: 'monitor', title: 'Spatial Monitor', entry: 'ui/index.html' }, s.client.addonThemeVars());
+  const rootNames = opened.options.localResourceRoots.map((u) => path.basename(u.fsPath));
+  assert.deepEqual(rootNames, ['ui', 'media', 'lib']);
+  assert.equal(s.client.postToAddonPanel(id, 'monitor', { hello: 1 }), 1);
+  assert.deepEqual(opened.told.at(-1), { type: 'addonPanelMessage', message: { hello: 1 } });
+  opened.dispose();
+  assert.equal(s.client.postToAddonPanel(id, 'monitor', { hello: 2 }), 0);
+
+  // client.addonThemeVars reflects look palette/color overrides safely.
+  s.client.look = { palette: 'paper', parts: { 'color.accent': '#123456', 'color.text': 'not-a-hex' } };
+  const themeVars = s.client.addonThemeVars();
+  assert.equal(themeVars['--ea-kind'], 'light');
+  assert.equal(themeVars['--ea-bg'], '#f2ede2');
+  assert.equal(themeVars['--ea-accent'], '#123456');
+  assert.equal(themeVars['--ea-fg'], '#34312b');
+
+  // client.postAddonSlots validates descriptors and drops invalid/HTML entries.
+  const safeSlots = s.client.postAddonSlots([
+    { addonId: id, slotId: 'top-pill', mount: 'bar.pill', descriptor: { kind: 'pill', text: '3D · 1 idle', badge: 1, action: { type: 'open_panel', panel_id: 'monitor' } } },
+    { addonId: id, slotId: 'bad-html', mount: 'bar.pill', descriptor: { kind: 'pill', text: '<img src=x onerror=1>' } },
+    { addonId: '../bad', slotId: 'bad-id', mount: 'bar.pill', descriptor: { kind: 'pill', text: 'Nope' } },
+    { addonId: id, slotId: 'card-tag', mount: 'card.badge', taskId: '7', descriptor: { kind: 'badge', text: 'Live', tone: 'ok' } },
+  ]);
+  assert.equal(safeSlots.length, 2);
+  assert.equal(page.last('addonSlots').slots.length, 2);
+  assert.equal(page.last('addonSlots').slots[0].slotId, 'top-pill');
+  assert.equal(page.last('addonSlots').slots[1].taskId, '7');
+
+  // onAddonPanelEvent & onAddonSlotEvent invoke in-memory hook cleanly without throwing.
+  const seenEvents = [];
+  s.client.onAddonEvent = (rec) => seenEvents.push(rec);
+  s.client.onAddonPanelEvent({ id, panelId: 'monitor', event: 'custom.ping', payload: { ok: true } });
+  s.client.onAddonSlotEvent({ id, slotId: 'top-pill', event: 'custom.click', payload: { n: 2 } });
+  assert.equal(seenEvents.length, 2);
+  assert.equal(seenEvents[0].source, 'panel');
+  assert.equal(seenEvents[1].source, 'slot');
+});
+
+test('Measurement settings take only an action from the page and start in a visible terminal once confirmed', async (t) => {
+  const s = await open(t), page = s.page();
+  const send = (action) => page.tell({ type: 'measure', action, provider: 'forged', providers: ['forged'], keep: 90, args: ['--allow-unreviewed'] });
+  const calls = [], status = { state: 'off', providers: ['codex', 'forged'], tasks: 0, can_keep: true, stored: { days: 2, bytes: 10, oldest: null }, private: 'not forwarded' };
+  s.client.cliJson = async (args) => {
+    calls.push(args);
+    return { ok: true, data: status, out: {} };
+  };
+  s.vscode.workspace.isTrusted = false;
   await send('status');
-  assert.equal(page.last('addonStatus').status.private, undefined);
   await send('start');
-  assert.equal(s.shown.dialogs.length, 0);
-  s.answers.push([picked], key);
-  await send('verify');
-  assert.deepEqual(calls.at(-1), ['addons', 'verify', '--package', picked.fsPath, '--publisher', key]);
-  await send('purge');
-  assert.equal(calls.at(-1)[1], 'verify');
-  s.answers.push('Revoke');
-  await send('revoke');
-  assert.deepEqual(calls.at(-1), ['addons', 'revoke']);
-  status.available = true;
-  s.answers.push([picked], key, undefined);
+  assert.equal(calls.length, 0);
+  s.vscode.workspace.isTrusted = true;
+  await send('forged');
+  assert.equal(calls.length, 0);
+  await send('status');
+  assert.deepEqual(calls, [['measure', 'status']]);
+  const told = page.last('measureStatus').status;
+  assert.equal(told.private, undefined);
+  assert.deepEqual(told.providers, ['codex']);
+  assert.deepEqual([told.tasks, told.calls], [0, null], 'a number that was not given stays unknown');
+  await send('delete');
+  assert.equal(calls.length, 1);
+  s.answers.push('Delete kept measurements');
+  await send('delete');
+  assert.deepEqual(calls.at(-1), ['measure', 'delete']);
+
+  // Codex without its transcript cannot be measured, and a dismissed question starts nothing.
+  const pick = (...labels) => (items) => items.filter((item) => labels.some((label) => item.label.startsWith(label)));
+  s.answers.push(pick('Codex'), pick('Count'));
+  await send('start');
+  assert.match(s.shown.warnings.at(-1), /Codex.*transcript/);
+  s.answers.push(pick('Codex', 'Grok'), pick('Read', 'Count'), (items) => items[2], undefined);
   await send('start');
   assert.equal(s.terminals.length, 0);
-  s.answers.push([picked], key, 'Continue in terminal');
+  s.answers.push(pick('Codex', 'Grok'), pick('Read', 'Count'), (items) => items[2], 'Continue in terminal');
   await send('start');
-  const terminal = s.vscode.window.activeTerminal;
-  assert.equal(terminal.options.shellPath, cliFile);
-  assert.equal(terminal.options.isTransient, true);
-  assert.deepEqual(terminal.options.shellArgs, ['--project', s.root, 'addons', 'start', '--package', picked.fsPath, '--publisher', key, '--grant', 'task.lifecycle', '--digest', digest]);
+  const { options } = s.vscode.window.activeTerminal;
+  assert.equal(options.shellPath, cliFile);
+  assert.equal(options.isTransient, true);
+  assert.deepEqual(options.shellArgs, ['--project', s.root, 'measure', 'start', '--provider', 'codex', '--provider', 'grok', '--read-transcripts', '--count-starts', '--keep', '30']);
 });
 
 test('Settings lists this extension\u2019s settings and writes one where it already has a value', async (t) => {
@@ -2351,6 +2654,43 @@ test('with 0.6.0 the sign-ins and their limits reach every page, and Refresh ask
   await page.tell({ type: 'accountSync', provider: 'claude --help' });
   assert.equal(s.fake.sent('account').length, 1);
   assert.equal(s.shown.info.length + s.shown.asked.length, 0, 'nothing was said or asked');
+
+  // A manual full Refresh started during a narrower or --fresh sync is queued, not dropped,
+  // and wakes the running feed once account sync finishes.
+  const wakes = [];
+  const origAsk = s.client.ask.bind(s.client);
+  s.client.ask = (req) => { if (req?.type === 'wake') wakes.push(req); return origAsk(req); };
+  const release = [];
+  const prevRun = s.fake.run;
+  s.fake.run = (argv, done) => {
+    if (argv.includes('account') && argv.includes('sync')) { release.push(() => prevRun(argv, done)); return; }
+    return prevRun(argv, done);
+  };
+  const first = s.client.syncSignIns({ provider: 'claude', account: 'work', fresh: 60, quiet: true });
+  const manual = page.tell({ type: 'accountSync' });
+  const dup = page.tell({ type: 'accountSync' });
+  while (release.length < 1) await new Promise((done) => setTimeout(done, 5));
+  release.shift()();
+  while (release.length < 1) await new Promise((done) => setTimeout(done, 5));
+  release.shift()();
+  await Promise.all([first, manual, dup]);
+  s.fake.run = prevRun;
+  s.client.ask = origAsk;
+  assert.deepEqual(s.fake.sent('account').slice(1), [
+    ['account', 'sync', '--provider', 'claude', '--account', 'work', '--fresh', '60'],
+    ['account', 'sync'],
+  ]);
+  assert.ok(wakes.length >= 2, 'each finished sync wakes the feed');
+
+  // Becoming visible with stale readings triggers a quiet --fresh sync once allowed.
+  s.config.entomatica['usage.refreshMinutes'] = 15;
+  await s.context.globalState.update('usageReadingTold', true);
+  s.client.feed.paced = true;
+  const stale = Math.floor(Date.now() / 1000) - 1000;
+  s.client.usage = [{ provider: 'claude', dir: '', asked: stale, at: stale, signed_in: true, windows: [] }];
+  s.client.seen();
+  await s.settle();
+  assert.deepEqual(s.fake.sent('account').slice(3), [['account', 'sync', '--fresh', '840']]);
 });
 
 test('with 0.6.0 a live stop at a usage limit asks once, and Move ends the session, carries the task on and starts it', async (t) => {
@@ -2441,6 +2781,20 @@ test('Carry on ends a running session only after a yes and goes on once it has e
   assert.ok(s.shown.info.some((text) => /#2 At its limit carries on with work \(work@example\.com\), in a new conversation\./.test(text)));
   await until(() => s.fake.kept.prefs['ui.account.claude']);
   assert.equal(s.fake.kept.prefs['ui.account.claude'], '"work"');
+  // One that still runs, with the suggestion taken: the stop clears its flag, and it is carried on all the same.
+  Object.assign(limited, { account: '', state: 'running', group: 'running', held: true, flag: 'limited' });
+  await page.tell({ type: 'refresh' });
+  const before = s.fake.sent('continue').filter((args) => !args.includes('--check')).length;
+  const moves = () => s.fake.sent('continue').filter((args) => !args.includes('--check')).length - before;
+  s.answers.push('End it and carry on');
+  await page.tell({ type: 'carryOn', id: 2, attempt: limited.attempt, state: 'running', choice: { ...form, from: 'handoff', account: 'work', next: true } });
+  limited.flag = '';
+  boardNow();
+  assert.equal(moves(), 0);
+  Object.assign(limited, { state: 'review', group: 'review', held: false });
+  boardNow();
+  await until(() => moves());
+  assert.equal(moves(), 1);
   // Nowhere to go any more: the person is told, and nothing goes out.
   Object.assign(limited, { state: 'review', group: 'review', flag: 'limited' });
   await page.tell({ type: 'refresh' });
@@ -2540,9 +2894,9 @@ test('with 0.7.0 a task added with an empty title box is sent as untitled, and a
   await page.tell({ type: 'add', title: 'Older', untitled: true, provider: 'claude', prompt: 'Older' });
   const added = s.fake.sent('add');
   // A prompt on two lines goes in a file; the title is the one the page made from its first line.
-  assert.deepEqual([...added[0].slice(0, 5), ...added[0].slice(6)], ['add', '--provider', 'claude', '--untitled', '--prompt-file', '--', 'Fix the build']);
-  assert.deepEqual(added[1], ['add', '--provider', 'claude', '--prompt', 'Something small', '--', 'Typed title']);
-  assert.deepEqual(added[2], ['add', '--provider', 'claude', '--prompt', 'Older', '--', 'Older']);
+  assert.deepEqual([...added[0].slice(0, 5), ...added[0].slice(6)], ['add', '--provider', 'claude', '--untitled', '--prompt-file', 'Fix the build']);
+  assert.deepEqual(added[1], ['add', '--provider', 'claude', '--prompt', 'Something small', 'Typed title']);
+  assert.deepEqual(added[2], ['add', '--provider', 'claude', '--prompt', 'Older', 'Older']);
 });
 
 test('a file the command listed for a task opens in a diff, as it was at its base beside its folder, and a path it did not list opens nothing', async (t) => {
@@ -3952,6 +4306,7 @@ test('Conflict radar drives Finish clean (skipping newly conflicted cards) and e
   await page.tell({ type: 'finishClean' });
   assert.deepEqual(finishedIds, [1], 'Finish clean must finish #1 and skip #2 once radar sees #2 conflicted');
   assert.equal(page.last('conflicts')?.conflicts?.tasks?.[0]?.id, 2);
+  assert.ok(Math.abs(page.last('conflicts').conflicts.at - Date.now() / 1000) < 60, 'when it was read, in seconds, by which a card knows a stop from before it');
 
   // Resolve conflicts calls prepare-resolve and resumes with the marked file list.
   const resumed = [];
@@ -4072,4 +4427,89 @@ test('reconcileInterruptedPanels auto-resolves stopped Antigravity panel tasks a
   assert.ok(s.client.reconcileTimer, 'reconcileTimer should stay armed while conv-active is running');
   clearTimeout(s.client.reconcileTimer);
   s.client.reconcileTimer = undefined;
+});
+
+test('a title that starts with -- is a title and never an option, and an older command that cannot tell refuses it', async (t) => {
+  const s = await open(t, true, { command: '0.32.0' });
+  await s.say({ type: 'add', title: '--start', provider: 'claude', place: 'terminal', prompt: 'hi' });
+  assert.deepEqual(s.fake.sent('add'), [['add', '--provider', 'claude', '--prompt', 'hi', '--', '--start']]);
+  const old = await open(t, true, { command: '0.31.2' });
+  const page = old.page();
+  await page.tell({ type: 'add', title: '--start', provider: 'claude', place: 'terminal', prompt: 'hi' });
+  await page.tell({ type: 'add', title: 'Plain', provider: 'claude', place: 'terminal', prompt: 'hi' });
+  assert.deepEqual(old.fake.sent('add'), [['add', '--provider', 'claude', '--prompt', 'hi', 'Plain']]);
+  assert.match(page.last('addFailed').error, /0\.32\.0 or later/);
+});
+
+test('what the editor asks of a page that is still loading is done once the page is ready', async (t) => {
+  const s = await open(t, true, { command: '0.32.0' });
+  await s.say({ type: 'add', title: 'Stopped', provider: 'claude', place: 'terminal' });
+  const page = s.page();
+  s.answers.push('Fix Error\u2026');
+  s.client.finishReviewFailed(1, s.client.task(1), 'a check failed', '');
+  await s.settle();
+  assert.equal(page.last('do'), undefined);
+  await page.tell({ type: 'ready' });
+  assert.deepEqual(page.posted.filter((m) => m.type === 'do'), [{ type: 'do', what: 'carryOn', value: { id: 1, from: 'finish' } }]);
+  assert.ok(page.posted.findIndex((m) => m.type === 'board') < page.posted.findIndex((m) => m.type === 'do'));
+  await s.client.pageDo('prs');
+  assert.deepEqual(page.last('do'), { type: 'do', what: 'prs', value: undefined });
+  assert.equal(page.posted.filter((m) => m.type === 'do').length, 2);
+});
+
+test('a page that waits for pull requests or daily usage is answered when they are refused', async (t) => {
+  const s = await open(t, true, { command: '0.15.0' });
+  const page = s.page();
+  const ask = async () => {
+    for (const message of [{ type: 'prList' }, { type: 'prPreview', id: 1, request: 3 }, { type: 'prCreate', id: 1, title: 'T' }, { type: 'prStatus', id: 1 }, { type: 'prTackle', number: 4 }, { type: 'usageDaily' }]) await page.tell(message);
+    return ['prList', 'prPreview', 'prCreateError', 'prStatus', 'prTackleError', 'daily'].map((type) => page.last(type)?.error);
+  };
+  for (const error of await ask()) assert.match(error, /needs the entomatica command 0\.(21|16)\.0 or later/);
+  assert.equal(page.last('prPreview').request, 3);
+  await page.tell({ type: 'off' });
+  for (const error of await ask()) assert.match(error, /is off in this folder/);
+});
+
+test('a folder that is turned off is left alone: no policy, no import, and no board from an answer that comes late', async (t) => {
+  const s = await open(t, false);
+  const run = s.fake.run;
+  let answer;
+  s.fake.run = (argv, done) => (argv.includes('list') ? void (answer = () => run(argv, done)) : run(argv, done));
+  const polling = s.client.poll();
+  await s.client.turnOff();
+  answer();
+  await polling;
+  assert.deepEqual([s.client.state.mode, s.client.board], ['off', undefined]);
+  s.fake.run = run;
+  s.client.command = '0.32.0';
+  s.config.entomatica['models.strict'] = true;
+  await s.client.syncPolicyPrefs();
+  await s.client.importEntomatical();
+  assert.deepEqual([s.fake.sent('pref'), s.fake.sent('import-entomatical')], [[], []]);
+});
+
+test('a policy the busy board did not take is sent again', async (t) => {
+  const s = await open(t, true, { command: '0.32.0' });
+  s.fake.refuse.set('pref', 'database is locked');
+  s.config.entomatica['models.strict'] = true;
+  await s.client.syncPolicyPrefs();
+  await s.client.syncPolicyPrefs();
+  assert.equal(s.fake.sent('pref').length, 2);
+});
+
+test('with several folders open the board is the one of the first folder that has one', async (t) => {
+  const s = await open(t);
+  const [here] = s.vscode.workspace.workspaceFolders;
+  const plain = { uri: { scheme: 'file', fsPath: fs.mkdtempSync(path.join(scratch, 'project-')) } };
+  s.vscode.workspace.workspaceFolders = [plain, here];
+  assert.equal(s.client.root(), s.root);
+  s.vscode.workspace.workspaceFolders = [plain];
+  assert.equal(s.client.root(), plain.uri.fsPath);
+});
+
+test('a timeline gets the whole record of the tasks it asks for, and of nothing else', async (t) => {
+  const s = await open(t), page = s.page();
+  await page.tell({ type: 'history', ids: [1, 1, -2, '3; x'] });
+  assert.deepEqual(s.fake.sent('events'), [['events', '1']]);
+  assert.deepEqual(page.posted.filter((m) => m.type === 'history').map((m) => [m.id, m.events.map((e) => e.id)]), [[1, [1, 2]]]);
 });

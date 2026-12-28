@@ -72,16 +72,7 @@ function walkDiff(rows, cb) {
   }
 }
 
-function commentRanges(rows) {
-  const ranges = []; let lastHunk = -1;
-  walkDiff(rows, (s) => {
-    if (s.sign === '\\') return false;
-    if (ranges.length && ranges[ranges.length - 1][1] === s.i - 1 && lastHunk === s.hunkRow) ranges[ranges.length - 1][1] = s.i;
-    else { ranges.push([s.i, s.i]); lastHunk = s.hunkRow; }
-    return false;
-  });
-  return ranges;
-}
+const commentRanges = (rows) => indexReviewRows(rows).ranges;
 
 function locate(rows, start, end) {
   const invalid = () => new Error('Select lines inside a single diff hunk.');
@@ -119,17 +110,7 @@ function indexReviewRows(rows) {
   return { ranges, rowIndex };
 }
 
-function rowOf(rows, note) {
-  let found = -1;
-  walkDiff(rows, (s) => {
-    if (s.sign === '\\') return false;
-    const onOld = note.side === 'old' && s.oldFile === note.file && s.oldLine === note.line;
-    const onNew = note.side === 'new' && s.newFile === note.file && s.newLine === note.line;
-    if ((s.sign === ' ' && (onOld || onNew)) || (s.sign === '-' && onOld) || (s.sign === '+' && onNew)) { found = s.i; return true; }
-    return false;
-  });
-  return found;
-}
+const rowOf = (rows, note) => indexReviewRows(rows).rowIndex.get(`${note.file}\0${note.side}\0${note.line}`) ?? -1;
 
 function createReviewEditor({ vscode, cli, models, tasks, start }) {
   const reviews = new Map(), commentMeta = new WeakMap(), changed = new vscode.EventEmitter();
@@ -163,7 +144,9 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
 
   const json = async (args) => JSON.parse(await cli(args));
   const validateInput = (v) => (String(v).trim().length > NOTE_CAP ? `A note is at most ${NOTE_CAP} characters.` : undefined);
-  const withBusy = async (review, fn) => { if (review.busy) throw new Error(MSG_BUSY); review.busy = true; try { return await fn(); } finally { review.busy = false; } };
+  // A task's review can be open at two commits. Its notes are the same ones, so one tab waits for the other and shows its changes.
+  const sameTask = (review) => [...reviews.values()].filter((r) => r.id === review.id);
+  const withBusy = async (review, fn) => { if (review.busy || sameTask(review).some((r) => r.busy)) throw new Error(MSG_BUSY); review.busy = true; try { return await fn(); } finally { review.busy = false; } };
 
   function showNotes(of, notes) {
     const review = reviewFor(of.uri);
@@ -183,7 +166,7 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
   }
 
   const applyNotes = (review, state) => {
-    showNotes(review, state.notes);
+    for (const r of sameTask(review)) showNotes(r, state.notes);
     void vscode.window.setStatusBarMessage?.(`Entomatica \u00b7 ${(state.notes || []).length} review notes`, 4500);
     return state;
   };
@@ -243,7 +226,7 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
     const problem = validateInput(body);
     if (problem) throw new Error(problem);
     let anchor;
-    try { anchor = locate(review.rows, reply.thread.range.start.line, reply.thread.range.end.line); }
+    try { anchor = locate(review.rows, reply.thread.range?.start.line ?? -1, reply.thread.range?.end.line ?? -1); }
     catch (err) { reply.thread.dispose(); throw err; }
     let state;
     try { state = await save(review, anchor, body); }
@@ -274,7 +257,7 @@ function createReviewEditor({ vscode, cli, models, tasks, start }) {
       if (action === 'Copy notes') { await vscode.env.clipboard.writeText(text); return 'copied'; }
       if (action !== 'Send to task') return undefined;
       await cli(['review', 'notes', review.id, '--send']);
-      showNotes(review, []);
+      for (const r of sameTask(review)) showNotes(r, []);
       void vscode.window.showInformationMessage(`Entomatica: sent review notes to \u201c${review.title}\u201d.`);
       return 'sent';
     });

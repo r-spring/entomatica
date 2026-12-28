@@ -166,21 +166,40 @@ impl DiscoverConfig {
 }
 
 pub fn discover_sessions(repo: &Path, config: &DiscoverConfig, board_sessions: &HashSet<String>, tombstones: &Tombstones) -> DiscoverReport {
-    discover_sessions_with_liveness(repo, config, board_sessions, tombstones, is_process_alive)
+    discover_sessions_inner(repo, config, board_sessions, tombstones, is_process_alive, true)
 }
 
-pub fn discover_sessions_with_liveness<F: Fn(u32) -> bool>(
+pub fn discover_sessions_with_liveness<F: Fn(u32) -> bool + Sync>(
     repo: &Path, config: &DiscoverConfig, board_sessions: &HashSet<String>, tombstones: &Tombstones, is_alive: F,
 ) -> DiscoverReport {
+    discover_sessions_inner(repo, config, board_sessions, tombstones, is_alive, false)
+}
+
+fn discover_sessions_inner<F: Fn(u32) -> bool + Sync>(
+    repo: &Path, config: &DiscoverConfig, board_sessions: &HashSet<String>, tombstones: &Tombstones, is_alive: F, verify_pid: bool,
+) -> DiscoverReport {
     let matcher = RepoMatcher::new(repo);
+    let (mut r_claude, mut r_grok, mut r_agy, mut r_proc, mut r_codex) = (
+        DiscoverReport::default(), DiscoverReport::default(), DiscoverReport::default(), DiscoverReport::default(), DiscoverReport::default(),
+    );
+    let (b_claude, b_grok, b_agy, b_proc, b_codex) = std::thread::scope(|s| {
+        let h_claude = s.spawn(|| scan_claude(&matcher, config, &is_alive, verify_pid, &mut r_claude));
+        let h_grok = s.spawn(|| scan_grok_active_sessions(&matcher, config, &is_alive, verify_pid, &mut HashSet::new(), &mut r_grok));
+        let h_agy = s.spawn(|| scan_antigravity_stores(&matcher, config, &is_alive, &mut HashSet::new(), &mut r_agy));
+        let h_proc = s.spawn(|| scan_proc(&matcher, config, &mut HashSet::new(), &mut HashSet::new(), &mut r_proc));
+        let h_codex = s.spawn(|| if config.proc_dir.is_none() { scan_codex_rollouts(&matcher, config, verify_pid, &mut r_codex) } else { Vec::new() });
+        (
+            h_claude.join().unwrap_or_default(), h_grok.join().unwrap_or_default(), h_agy.join().unwrap_or_default(),
+            h_proc.join().unwrap_or_default(), h_codex.join().unwrap_or_default(),
+        )
+    });
+
     let (mut report, mut seen) = (DiscoverReport::default(), HashSet::<(FoundProvider, String)>::new());
-    let (mut grok_seen, mut agy_seen) = (HashSet::new(), HashSet::new());
-    for batch in [
-        scan_claude(&matcher, config, &is_alive, &mut report),
-        scan_grok_active_sessions(&matcher, config, &is_alive, &mut grok_seen, &mut report),
-        scan_antigravity_stores(&matcher, config, &is_alive, &mut agy_seen, &mut report),
-        scan_proc(&matcher, config, &mut grok_seen, &mut agy_seen, &mut report),
-    ] {
+    for sub in [r_claude, r_grok, r_agy, r_proc, r_codex] {
+        report.truncated |= sub.truncated;
+        report.warnings.extend(sub.warnings);
+    }
+    for batch in [b_claude, b_grok, b_agy, b_proc, b_codex] {
         for item in batch { if seen.insert((item.provider, item.session_id.clone())) { report.sessions.push(item); } }
     }
 
@@ -232,9 +251,38 @@ fn live_pid<F: Fn(u32) -> bool>(v: &Value, own: &HashSet<u32>, is_alive: &F) -> 
     json_u64(v, "pid").and_then(|n| u32::try_from(n).ok()).filter(|&p| p > 0 && !own.contains(&p) && is_alive(p))
 }
 
+pub(crate) fn is_pid_recycled_windows(proc_filetime: u64, session_started_raw: u64) -> bool {
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    let proc_secs = (proc_filetime / 10_000_000).saturating_sub(EPOCH_DIFF_SECS);
+    let session_secs = if session_started_raw > 10_000_000_000 { session_started_raw / 1000 } else { session_started_raw };
+    proc_secs > session_secs.saturating_add(60)
+}
+
+fn pid_not_recycled(pid: u32, started_at: Option<u64>, proc_start: Option<&str>, verify_pid: bool) -> bool {
+    if !verify_pid { return true; }
+    #[cfg(windows)]
+    {
+        let _ = proc_start;
+        // User-owned agent processes always expose limited process times; SYSTEM/protected recycled PIDs return None.
+        let Some(ft) = crate::program::process_start(pid) else { return false };
+        if let Some(st) = started_at { if is_pid_recycled_windows(ft, st) { return false; } }
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = started_at;
+        if let Some(expected) = proc_start.and_then(|s| s.parse::<u64>().ok()) {
+            if let Some(actual) = crate::program::process_start(pid) { return actual == expected; }
+        }
+        true
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    { let _ = (pid, started_at, proc_start); true }
+}
+
 // ---- Claude discovery (F17) ---------------------------------------------------------------------
 
-fn scan_claude<F: Fn(u32) -> bool>(repo: &RepoMatcher, cfg: &DiscoverConfig, is_alive: &F, report: &mut DiscoverReport) -> Vec<FoundSession> {
+fn scan_claude<F: Fn(u32) -> bool>(repo: &RepoMatcher, cfg: &DiscoverConfig, is_alive: &F, verify_pid: bool, report: &mut DiscoverReport) -> Vec<FoundSession> {
     let mut out = Vec::new();
     for dir in &cfg.claude_dirs {
         let sdir = dir.join("sessions");
@@ -248,11 +296,20 @@ fn scan_claude<F: Fn(u32) -> bool>(repo: &RepoMatcher, cfg: &DiscoverConfig, is_
             }
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") { continue; }
+            let mut checked_pid = None;
             if let Some(file_pid) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok()) {
                 if file_pid == 0 || cfg.own_pids.contains(&file_pid) || !is_alive(file_pid) { continue; }
+                checked_pid = Some(file_pid);
             }
             let Some(v) = read_json(&path) else { continue };
-            let Some(pid) = live_pid(&v, &cfg.own_pids, is_alive) else { continue };
+            let Some(pid) = (match json_u64(&v, "pid").and_then(|n| u32::try_from(n).ok()) {
+                Some(p) if checked_pid == Some(p) => Some(p),
+                Some(p) if p > 0 && !cfg.own_pids.contains(&p) && is_alive(p) => Some(p),
+                _ => None,
+            }) else { continue };
+            let started_at = json_u64(&v, "startedAt");
+            let proc_start_raw = v.get("procStart").and_then(Value::as_str).filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+            if !pid_not_recycled(pid, started_at, proc_start_raw, verify_pid) { continue; }
             let Some(sid) = v.get("sessionId").and_then(Value::as_str).filter(|s| valid_session_id(s)) else { continue };
             let Some(cwd_str) = v.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
             let cwd = PathBuf::from(cwd_str);
@@ -262,7 +319,7 @@ fn scan_claude<F: Fn(u32) -> bool>(repo: &RepoMatcher, cfg: &DiscoverConfig, is_
             s.account = account.clone(); s.config_dir = Some(dir.clone());
             s.title = v.get("name").and_then(Value::as_str).filter(|n| !n.is_empty() && v.get("nameSource").and_then(Value::as_str) != Some("derived")).map(str::to_owned);
             s.kind = v.get("kind").and_then(Value::as_str).filter(|k| !k.is_empty()).map(str::to_owned);
-            s.proc_start = v.get("procStart").and_then(Value::as_str).filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())).map(str::to_owned);
+            s.proc_start = proc_start_raw.map(str::to_owned);
             s.transcript = claude_transcript_path(dir, cwd_str, sid).filter(|p| p.is_file());
             out.push(s);
         }
@@ -437,9 +494,77 @@ fn codex_rollout_status(file: &Path) -> FoundStatus {
     FoundStatus::Review
 }
 
+/// Non-Linux (Windows/macOS) active Codex rollout scanner: inspects recent rollouts in today's and
+/// yesterday's `CODEX_HOME/sessions/YYYY/MM/DD` directories when a live Codex process exists.
+fn scan_codex_rollouts(repo: &RepoMatcher, cfg: &DiscoverConfig, verify_pid: bool, _report: &mut DiscoverReport) -> Vec<FoundSession> {
+    const RECENT_SECS: u64 = 600;
+    let codex_pid: u32 = if verify_pid {
+        #[cfg(windows)]
+        {
+            let found = crate::program::everyone_named().into_iter()
+                .find(|(p, _, exe)| !cfg.own_pids.contains(p) && exe.to_ascii_lowercase().starts_with("codex"))
+                .map(|(p, _, _)| p);
+            let Some(p) = found else { return Vec::new() };
+            p
+        }
+        #[cfg(not(windows))]
+        { return Vec::new(); }
+    } else {
+        return Vec::new();
+    };
+    let now = now_u64();
+    let days = [crate::history::day(now), crate::history::day(now.saturating_sub(86_400))];
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for home in &cfg.codex_homes {
+        let account = dir_account_label(home, ".codex");
+        for day in &days {
+            let dir = home.join("sessions").join(day.replace('-', "/"));
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten().take(MAX_SCAN_ENTRIES) {
+                let path = entry.path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                if !name.starts_with("rollout-") || !name.ends_with(".jsonl") || !is_recent_file(&path, now, RECENT_SECS) { continue; }
+                let Some(tid) = codex_thread_id(&path) else { continue };
+                if !seen.insert(tid.clone()) { continue; }
+                let Some(meta) = read_codex_first_meta(&path) else { continue };
+                if meta.get("parent_thread_id").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+                    || meta.pointer("/source/subagent").is_some_and(|v| !v.is_null())
+                { continue; }
+                let Some(cwd_str) = meta.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
+                let cwd = PathBuf::from(cwd_str);
+                if !repo.matches(&cwd) { continue; }
+                let status = codex_rollout_status(&path);
+                if status != FoundStatus::Running { continue; }
+                let mut s = FoundSession::new(FoundProvider::Codex, tid.clone(), codex_pid, cwd, status);
+                s.account = account.clone();
+                s.config_dir = Some(home.clone());
+                s.transcript = Some(path);
+                s.kind = meta.get("source").and_then(Value::as_str).map(str::to_owned);
+                s.title = read_codex_index_title(home, &tid);
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+fn read_codex_index_title(home: &Path, thread_id: &str) -> Option<String> {
+    let idx = home.join("session_index.jsonl");
+    for line in tail_lines(&idx, GROK_TAIL_BYTES)?.into_iter().rev() {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        if v.get("id").and_then(Value::as_str) == Some(thread_id) {
+            if let Some(t) = json_str_any(&v, &["thread_name", "title"]).filter(|s| !s.is_empty()) {
+                return Some(t.to_owned());
+            }
+        }
+    }
+    None
+}
+
 // ---- Grok discovery (F139) ----------------------------------------------------------------------
 
-fn scan_grok_active_sessions<F: Fn(u32) -> bool>(repo: &RepoMatcher, cfg: &DiscoverConfig, is_alive: &F, seen: &mut HashSet<String>, report: &mut DiscoverReport) -> Vec<FoundSession> {
+fn scan_grok_active_sessions<F: Fn(u32) -> bool>(repo: &RepoMatcher, cfg: &DiscoverConfig, is_alive: &F, verify_pid: bool, seen: &mut HashSet<String>, report: &mut DiscoverReport) -> Vec<FoundSession> {
     let mut out = Vec::new();
     for home in &cfg.grok_homes {
         let active = home.join("active_sessions.json");
@@ -453,6 +578,7 @@ fn scan_grok_active_sessions<F: Fn(u32) -> bool>(repo: &RepoMatcher, cfg: &Disco
         for item in items.into_iter().take(MAX_SCAN_ENTRIES) {
             let Some(id) = item.get("session_id").and_then(Value::as_str).filter(|s| valid_session_id(s)) else { continue };
             let Some(pid) = live_pid(&item, &cfg.own_pids, is_alive) else { continue };
+            if !pid_not_recycled(pid, json_u64(&item, "started_at"), None, verify_pid) { continue; }
             let Some(cwd_str) = item.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
             let cwd = PathBuf::from(cwd_str);
             if !repo.matches(&cwd) || !seen.insert(id.to_owned()) { continue; }
@@ -621,34 +747,22 @@ fn open_sqlite_immutable(path: &Path, report: &mut DiscoverReport) -> Option<Imm
                 report.warnings.push(format!("Antigravity SQLite WAL copy skipped: failed to create temp dir for {}", path.display()));
                 return None;
             };
-            let guard = TempDirGuard(dir_path.clone());
-            let copy_db = dir_path.join(path.file_name()?);
+            let (guard, copy_db) = (TempDirGuard(dir_path.clone()), dir_path.join(path.file_name()?));
             if let Err(err) = fs::copy(path, &copy_db).and_then(|_| fs::copy(&wal_path, wal_sidecar_path(&copy_db))) {
                 if attempt == 0 { continue; }
                 report.warnings.push(format!("Antigravity SQLite WAL copy failed for {}: {err}", path.display()));
                 return None;
             }
-            let after_db = fs::metadata(path).ok().map(|m| meta_stamp(&m));
-            let after_wal = fs::metadata(&wal_path).ok().map(|m| meta_stamp(&m));
-            if attempt == 0 && (before_db != after_db || before_wal != after_wal) {
-                continue;
-            }
+            if attempt == 0 && (before_db != fs::metadata(path).ok().map(|m| meta_stamp(&m)) || before_wal != fs::metadata(&wal_path).ok().map(|m| meta_stamp(&m))) { continue; }
             let rw = match Connection::open_with_flags(&copy_db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX) {
                 Ok(c) => c,
-                Err(err) => {
-                    if attempt == 0 { continue; }
-                    report.warnings.push(format!("Antigravity SQLite WAL copy open failed for {}: {err}", path.display()));
-                    return None;
-                }
+                Err(err) if attempt == 0 => { let _ = err; continue; }
+                Err(err) => { report.warnings.push(format!("Antigravity SQLite WAL copy open failed for {}: {err}", path.display())); return None; }
             };
             if rw.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").is_ok() {
                 drop(rw);
-                if let Some(conn) = open_immutable_conn(&copy_db) {
-                    return Some(ImmutableSqlite { conn, _temp_dir: Some(guard) });
-                }
-            } else {
-                return Some(ImmutableSqlite { conn: rw, _temp_dir: Some(guard) });
-            }
+                if let Some(conn) = open_immutable_conn(&copy_db) { return Some(ImmutableSqlite { conn, _temp_dir: Some(guard) }); }
+            } else { return Some(ImmutableSqlite { conn: rw, _temp_dir: Some(guard) }); }
         }
         return None;
     }
@@ -672,8 +786,20 @@ struct AgySummaryStamp {
     wal_mtime: Option<u128>, wal_len: u64,
 }
 
-#[derive(Clone)]
-struct AgySummaryRow { id: String, title: Option<String>, busy: bool, workspaces: Vec<PathBuf> }
+#[derive(Clone, Debug)]
+struct AgySummaryRow {
+    id: String, title: Option<String>, busy: bool, waiting: bool, killed: bool,
+    parent: Option<String>, workspaces: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AgyChildInfo {
+    pub id: String,
+    pub title: Option<String>,
+    pub busy: bool,
+    pub waiting: bool,
+    pub killed: bool,
+}
 
 struct CachedAgySummaries { stamp: AgySummaryStamp, rows: Arc<Vec<AgySummaryRow>>, truncated: bool }
 
@@ -699,46 +825,78 @@ fn load_agy_summaries(db: &Path, report: &mut DiscoverReport) -> Option<(Arc<Vec
         return Some(hit);
     }
     let sqlite = open_sqlite_immutable(db, report)?;
+    let mut extra_parents: HashMap<String, String> = HashMap::new();
+    if let Ok(mut ps) = sqlite.conn.prepare("SELECT conversation_id, parent_id FROM conversation_parents LIMIT ?1") {
+        let cap = (MAX_SCAN_ENTRIES * 2) as i64;
+        if let Ok(iter) = ps.query_map([cap], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for (cid, pid) in iter.flatten() {
+                if valid_session_id(&cid) && valid_session_id(&pid) && cid != pid { extra_parents.insert(cid, pid); }
+            }
+        }
+    }
     let mut stmt = sqlite.conn.prepare(
-        "SELECT conversation_id, title, status, not_fully_idle, workspace_uris \
-         FROM conversation_summaries \
-         WHERE COALESCE(killed, 0) = 0 AND (parent_conversation_id IS NULL OR parent_conversation_id = '') \
-         LIMIT ?1",
+        "SELECT conversation_id, title, status, COALESCE(not_fully_idle, 0), workspace_uris, \
+                COALESCE(killed, 0), COALESCE(has_waiting_steps, 0), \
+                COALESCE(NULLIF(parent_conversation_id, ''), NULLIF(spawner_conversation_id, ''), '') \
+         FROM conversation_summaries LIMIT ?1",
     ).or_else(|_| sqlite.conn.prepare(
-        "SELECT conversation_id, title, status, 0, workspace_uris \
+        "SELECT conversation_id, title, status, COALESCE(not_fully_idle, 0), workspace_uris, \
+                COALESCE(killed, 0), 0, COALESCE(parent_conversation_id, '') \
+         FROM conversation_summaries LIMIT ?1",
+    )).or_else(|_| sqlite.conn.prepare(
+        "SELECT conversation_id, title, status, 0, workspace_uris, 0, 0, '' \
          FROM conversation_summaries LIMIT ?1",
     )).ok()?;
     let limit = (MAX_SCAN_ENTRIES + 1) as i64;
     let rows = stmt.query_map([limit], |r| Ok((
         r.get::<_, Option<String>>(0)?.unwrap_or_default(), r.get::<_, Option<String>>(1)?.unwrap_or_default(),
         r.get::<_, Option<String>>(2)?.unwrap_or_default(), r.get::<_, Option<i64>>(3)?.unwrap_or(0),
-        r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        r.get::<_, Option<String>>(4)?.unwrap_or_default(), r.get::<_, Option<i64>>(5)?.unwrap_or(0),
+        r.get::<_, Option<i64>>(6)?.unwrap_or(0), r.get::<_, Option<String>>(7)?.unwrap_or_default(),
     ))).ok()?;
 
     let (mut parsed, mut truncated) = (Vec::new(), false);
-    for (scanned, (id, title, status_str, not_idle, uris_json)) in rows.flatten().enumerate() {
-        if scanned >= MAX_SCAN_ENTRIES {
-            truncated = true;
-            break;
-        }
+    for (scanned, (id, title, status_str, not_idle, uris_json, killed_i, waiting_i, raw_parent)) in rows.flatten().enumerate() {
+        if scanned >= MAX_SCAN_ENTRIES { truncated = true; break; }
         if !valid_session_id(&id) { continue; }
-        let workspaces: Vec<PathBuf> = serde_json::from_str::<Vec<String>>(&uris_json)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|u| parse_workspace_uri(&u))
-            .collect();
-        if workspaces.is_empty() { continue; }
+        let parent = (!raw_parent.trim().is_empty() && raw_parent.trim() != id && valid_session_id(raw_parent.trim()))
+            .then(|| raw_parent.trim().to_owned())
+            .or_else(|| extra_parents.remove(&id));
+        let workspaces: Vec<PathBuf> = serde_json::from_str::<Vec<String>>(&uris_json).unwrap_or_default().into_iter().filter_map(|u| parse_workspace_uri(&u)).collect();
         let up = status_str.to_ascii_uppercase();
-        let busy = not_idle != 0 || up.contains("RUNNING") || up.contains("BUSY") || up.contains("CANCELING");
-        let title = (!title.trim().is_empty()).then(|| title.trim().to_owned());
-        parsed.push(AgySummaryRow { id, title, busy, workspaces });
+        let killed = killed_i != 0;
+        let waiting = !killed && (waiting_i != 0 || up.contains("WAIT"));
+        let busy = !killed && (waiting || not_idle != 0 || up.contains("RUNNING") || up.contains("BUSY") || up.contains("CANCELING"));
+        parsed.push(AgySummaryRow { id, title: (!title.trim().is_empty()).then(|| title.trim().to_owned()), busy, waiting, killed, parent, workspaces });
+    }
+    // Include any conversation_parents edges whose child was not in the summaries table slice.
+    for (cid, pid) in extra_parents {
+        if parsed.len() >= MAX_SCAN_ENTRIES { break; }
+        if !parsed.iter().any(|r| r.id == cid) {
+            parsed.push(AgySummaryRow { id: cid, title: None, busy: false, waiting: false, killed: false, parent: Some(pid), workspaces: Vec::new() });
+        }
     }
     let rows = Arc::new(parsed);
-    if let Ok(mut g) = cache.lock() {
-        if g.len() >= MAX_SUMMARY_CACHE_ENTRIES { g.clear(); }
-        g.insert(db.to_path_buf(), CachedAgySummaries { stamp, rows: Arc::clone(&rows), truncated });
-    }
+    if let Ok(mut g) = cache.lock() { if g.len() >= MAX_SUMMARY_CACHE_ENTRIES { g.clear(); } g.insert(db.to_path_buf(), CachedAgySummaries { stamp, rows: Arc::clone(&rows), truncated }); }
     Some((rows, truncated))
+}
+
+/// Read-only cached map of parent conversation id -> child Antigravity conversations (from
+/// `conversation_summaries.db` and `conversation_parents`), used by `agents.rs` to surface all
+/// subagents, swarm workers, and workflow child agents.
+pub(crate) fn agy_children_for(store: &Path) -> HashMap<String, Vec<AgyChildInfo>> {
+    let db = store.join("conversation_summaries.db");
+    if !db.is_file() { return HashMap::new(); }
+    let mut ignored = DiscoverReport::default();
+    let Some((rows, _)) = load_agy_summaries(&db, &mut ignored) else { return HashMap::new() };
+    let mut out: HashMap<String, Vec<AgyChildInfo>> = HashMap::new();
+    for row in rows.iter() {
+        let Some(parent) = &row.parent else { continue };
+        out.entry(parent.clone()).or_default().push(AgyChildInfo {
+            id: row.id.clone(), title: row.title.clone(), busy: row.busy, waiting: row.waiting, killed: row.killed,
+        });
+    }
+    out
 }
 
 fn agy_summaries_immutable(store: &Path, db: &Path, repo: &RepoMatcher, pid: u32, now: u64, report: &mut DiscoverReport) -> Vec<FoundSession> {
@@ -747,12 +905,27 @@ fn agy_summaries_immutable(store: &Path, db: &Path, repo: &RepoMatcher, pid: u32
         report.truncated = true;
         report.warnings.push(format!("Antigravity summaries scan truncated at {MAX_SCAN_ENTRIES} entries in {}", db.display()));
     }
+    let parent_of: HashMap<&str, &str> = rows.iter().filter_map(|r| Some((r.id.as_str(), r.parent.as_deref()?))).collect();
+    let (mut active_ancestors, mut waiting_ancestors) = (HashSet::<&str>::new(), HashSet::<&str>::new());
+    for row in rows.iter().filter(|r| !r.killed && r.parent.is_some() && (r.busy || r.waiting)) {
+        let mut seen = HashSet::from([row.id.as_str()]);
+        let mut cur = row.parent.as_deref();
+        while let Some(p) = cur {
+            if !seen.insert(p) { break; }
+            if row.busy { active_ancestors.insert(p); }
+            if row.waiting { waiting_ancestors.insert(p); active_ancestors.insert(p); }
+            cur = parent_of.get(p).copied();
+        }
+    }
     let mut out = Vec::new();
     for row in rows.iter() {
+        if row.killed || row.parent.is_some() || row.workspaces.is_empty() { continue; }
         let Some(cwd) = row.workspaces.iter().find(|p| repo.matches(p)).cloned() else { continue };
         let tx = agy_transcript_file(store, &row.id);
-        let waiting = !row.busy && tx.as_deref().is_some_and(|t| is_recent_file(t, now, AGY_WAIT_RECENT_SECS) && agy_transcript_status(t) == Some(FoundStatus::NeedsInput));
-        if !row.busy && !waiting { continue; }
+        let busy = row.busy || active_ancestors.contains(row.id.as_str());
+        let waiting = row.waiting || waiting_ancestors.contains(row.id.as_str())
+            || (!busy && tx.as_deref().is_some_and(|t| is_recent_file(t, now, AGY_WAIT_RECENT_SECS) && agy_transcript_status(t) == Some(FoundStatus::NeedsInput)));
+        if !busy && !waiting { continue; }
         let mut s = FoundSession::new(FoundProvider::Antigravity, row.id.clone(), pid, cwd, if waiting { FoundStatus::NeedsInput } else { FoundStatus::Running });
         s.config_dir = Some(store.to_path_buf()); s.title = row.title.clone(); s.transcript = tx;
         out.push(s);
@@ -911,4 +1084,19 @@ fn tail_lines(path: &Path, max_bytes: usize) -> Option<Vec<String>> {
 fn is_recent_file(path: &Path, now_secs: u64, window_secs: u64) -> bool {
     fs::metadata(path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .is_some_and(|d| now_secs.saturating_sub(d.as_secs()) <= window_secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_pid_recycled_guard_catches_newer_process() {
+        const EPOCH_DIFF: u64 = 11_644_473_600;
+        let session_secs = 1_766_850_000u64;
+        let same_ft = (session_secs + EPOCH_DIFF) * 10_000_000;
+        let recycled_ft = (session_secs + 300 + EPOCH_DIFF) * 10_000_000;
+        assert!(!is_pid_recycled_windows(same_ft, session_secs * 1000));
+        assert!(is_pid_recycled_windows(recycled_ft, session_secs * 1000));
+    }
 }

@@ -2,7 +2,7 @@
   "name": "entomatica",
   "displayName": "Entomatica",
   "description": "All your AI accounts in one workspace. One extension to rule them all, and in the dark theme bind them.",
-  "version": "0.32.3",
+  "version": "0.34.3",
   "publisher": "r-spring",
   "icon": "media/icon.png",
   "license": "GPL-3.0-only",
@@ -83,6 +83,11 @@
       {
         "command": "entomatica.appearance",
         "title": "Edit Appearance",
+        "category": "Entomatica"
+      },
+      {
+        "command": "entomatica.themeEditor",
+        "title": "Open Theme Editor",
         "category": "Entomatica"
       },
       {
@@ -305,6 +310,14 @@
     "menus": {
       "commandPalette": [
         {
+          "command": "entomatica.review.saveNote",
+          "when": "false"
+        },
+        {
+          "command": "entomatica.review.removeNote",
+          "when": "false"
+        },
+        {
           "command": "entomatica.search",
           "when": "entomatica.newer"
         },
@@ -368,6 +381,13 @@
           "command": "entomatica.review.removeNote",
           "when": "commentController == entomatica.review && comment == entomatica.reviewNote"
         }
+      ],
+      "comments/commentThread/context": [
+        {
+          "command": "entomatica.review.saveNote",
+          "group": "inline",
+          "when": "commentController == entomatica.review && commentThreadIsEmpty"
+        }
       ]
     },
     "configuration": {
@@ -378,7 +398,7 @@
           "default": "",
           "scope": "machine",
           "restricted": true,
-          "markdownDescription": "Where the `entomatica` command is. Leave empty to use the bundled command inside this extension, then your PATH and `~/.cargo/bin`."
+          "markdownDescription": "Where the `entomatica` command is. Leave empty to use the bundled command inside this extension, then your PATH and `~/.cargo/bin`. On Windows it has to be the program itself, not a `.cmd` or `.bat` file."
         },
         "entomatica.programs": {
           "type": "array",
@@ -538,7 +558,8 @@
         "entomatica.experimental.longHorizon": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "Experimental integration with the separate LongHoriZen research repository (off by default; can be enabled per workspace). Shows a MetaLord-style **Long Horizon On/Off** toggle and algorithm inspector on the board, passively accumulates anonymized task lifecycle telemetry and metered outcomes under `~/.longhorizen/` when on, surfaces zero-LLM turn/retry control signals and shadow-mode routing insights, adds **Long Horizon** to New task, and offers optional **Pass / Miss** verdicts when a task is finished or its work is thrown away. Never starts a session or calls any model automatically; no raw prompt, title, path, or email is written. Off: nothing shows or runs."
+          "deprecationMessage": "Deprecated: legacy built-in Long Horizon is superseded by the Ento-zon v2 native add-on (Settings -> Add-ons / entomatica addons) and opt-in entomatica measure. Finish Pass/Miss grading, entomatica horizon checks, and ~/.longhorizen/ remain supported while enabled.",
+          "markdownDescription": "**Deprecated (legacy Long Horizon).** Superseded by the Verified-Rust **Ento-zon** v2 native add-on (**Settings → Add-ons**, `entomatica addons`) and opt-in **`entomatica measure`** (off by default; can still be enabled per workspace). Shows the legacy **Long Horizon (Legacy)** toggle and inspector on the board, passively accumulates anonymized task lifecycle telemetry and metered outcomes under `~/.longhorizen/` when on, surfaces zero-LLM turn/retry control signals and shadow-mode routing insights, adds **Long Horizon (Legacy)** to New task, and keeps optional **Pass / Miss** grading when a task is finished, done, or deleted. Never starts a session or calls any model automatically; no raw prompt, title, path, or email is written. Off: nothing shows or runs."
         },
         "entomatica.speech.provider": {
           "type": "string",
@@ -577,8 +598,8 @@
   },
   "scripts": {
     "vscode:prepublish": "node recorder/build.js",
-    "test": "node --test test/host.test.js test/bundled-cli.test.js test/codex-relay.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/integrations.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/palette.test.js test/card-badges.test.js test/card-actions.test.js test/agents.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js test/usage-meters.test.js test/parts.test.js test/pr-live.test.js test/notifications.test.js test/linux-parity.test.js",
-    "test:page": "node --test \"test/page/*.page.js\"",
+    "test": "node --test test/host.test.js test/bundled-cli.test.js test/codex-relay.test.js test/antigravity.test.js test/long-horizon.test.js test/card-terminal.test.js test/review-editor.test.js test/integrations.test.js test/setup-ui.test.js test/panels-extra.test.js test/profile-editor.test.js test/plan-setup.test.js test/palette.test.js test/card-badges.test.js test/card-actions.test.js test/agents.test.js test/polish-gaps.test.js test/speech-install.test.js test/wiring-e2e.test.js test/control-desk.test.js test/click-away.test.js test/usage-meters.test.js test/parts.test.js test/theme-design.test.js test/theme-editor.test.js test/pr-live.test.js test/notifications.test.js test/perf-trim.test.js test/reload-adopt.test.js test/linux-parity.test.js",
+    "test:page": "node --test --test-timeout=60000 \"test/page/*.page.js\"",
     "package": "npx --yes @vscode/vsce@3.4.2 package --no-dependencies -o entomatica.vsix",
     "install-local": "npm run package && code --install-extension entomatica.vsix --force"
   }

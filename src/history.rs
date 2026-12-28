@@ -7,7 +7,7 @@
 use crate::board::{Board, Run, Task};
 use crate::limits;
 use crate::usage::{self, Reading, Window};
-use crate::util::{fsx::{read_capped, read_tail_bytes, read_tail_lines}, path::is_symlink_or_reparse, text::clip_chars, time::format_utc_day};
+use crate::util::{fsx::{read_capped, read_tail_bytes, read_tail_lines}, path::is_symlink_or_reparse, text::clip_chars, time::{format_local, local_day_bounds, parse_local_secs}};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -43,7 +43,7 @@ pub fn record(reading: &Reading) -> Result<()> {
     lock.lock()?;
     let line = Line { provider: reading.provider.clone(), dir: reading.dir.clone(), email: reading.email.clone(), at: reading.at, windows: reading.windows.clone() };
     if let Some(last) = read_tail_lines(&path, 8192).ok().and_then(|ls| ls.into_iter().rev().find_map(|l| serde_json::from_str::<Line>(&l).ok())) {
-        if line.at < last.at || (last.email == line.email && last.windows == line.windows && line.at - last.at < REPEAT_AFTER) { return Ok(()); }
+        if (line.at < last.at && last.at <= crate::review::now()) || (last.email == line.email && last.windows == line.windows && line.at - last.at < REPEAT_AFTER) { return Ok(()); }
     }
     crate::util::fsx::open_private_options().create(true).append(true).open(&path)?.write_all(format!("{}\n", serde_json::to_string(&line)?).as_bytes())?;
     if fs::symlink_metadata(&path)?.len() > COMPACT_BYTES {
@@ -73,8 +73,7 @@ pub fn read(provider: &str, dir: &str) -> Arc<Vec<Line>> {
         if let Some((a, l, ls)) = k.as_ref().and_then(|m| m.get(&path)) { if (*a, *l) == stamp { return ls.clone(); } }
     }
     let bytes = read_capped(&path, MAX_HISTORY_READ).unwrap_or_default();
-    let mut lines: Vec<Line> = String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str::<Line>(l).ok())
-        .filter(|l| l.provider == provider && l.dir == dir && l.at > 0).collect();
+        let mut lines: Vec<Line> = String::from_utf8_lossy(&bytes).lines().filter_map(|l| serde_json::from_str::<Line>(l).ok()).filter(|l| l.provider == provider && l.dir == dir && l.at > 0).collect();
     lines.sort_by_key(|l| l.at);
     let lines = Arc::new(lines);
     if let Ok(mut k) = READ.lock() {
@@ -85,23 +84,14 @@ pub fn read(provider: &str, dir: &str) -> Arc<Vec<Line>> {
     lines
 }
 
-// ---- Local clock (shared lazy in-memory SQLite) + sorted binary-searched day boundaries
-
-static CLOCK: Mutex<Option<rusqlite::Connection>> = Mutex::new(None);
-
-fn with_clock<T>(f: impl FnOnce(&rusqlite::Connection) -> Option<T>) -> Option<T> {
-    let mut g = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if g.is_none() { *g = rusqlite::Connection::open_in_memory().ok(); }
-    f(g.as_ref()?)
-}
+// ---- Native local clock + sorted binary-searched day boundaries
 
 pub fn local(at: u64, format: &str) -> String {
     let Ok(ts) = i64::try_from(at) else { return String::new() };
-    with_clock(|c| c.query_row("SELECT strftime(?2,?1,'unixepoch','localtime')", rusqlite::params![ts, format], |r| r.get::<_, Option<String>>(0)).ok().flatten()).unwrap_or_default()
+    format_local(ts, format)
 }
 pub fn from_local(written: &str) -> Option<u64> {
-    with_clock(|c| c.query_row("SELECT CAST(strftime('%s',?1,'utc') AS INTEGER)", [written], |r| r.get::<_, Option<i64>>(0)).ok().flatten())
-        .and_then(|at| u64::try_from(at).ok())
+    parse_local_secs(written).and_then(|at| u64::try_from(at).ok())
 }
 pub fn day(at: u64) -> String { local(at, "%Y-%m-%d") }
 pub fn when(at: u64, now: u64) -> String { if day(at) == day(now) { local(at, "%H:%M") } else { local(at, "%Y-%m-%d %H:%M") } }
@@ -112,18 +102,10 @@ impl DayCache {
     fn bounds(&mut self, at: u64) -> (i64, i64, String) {
         let t = i64::try_from(at).unwrap_or(i64::MAX);
         let pos = self.0.partition_point(|&(s, _, _)| s <= t);
-        if pos > 0 {
-            let (s, e, ref d) = self.0[pos - 1];
-            if t >= s && t < e { return (s, e, d.clone()); }
-        }
-        let hit = with_clock(|c| c.query_row(
-            "SELECT d, CAST(strftime('%s',d,'utc') AS INTEGER), CAST(strftime('%s',d,'+1 day','utc') AS INTEGER) FROM (SELECT date(?1,'unixepoch','localtime') AS d)",
-            [t], |r| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(0)?)),
-        ).ok()).unwrap_or_else(|| { let s = t.div_euclid(86_400) * 86_400; (s, s + 86_400, format_utc_day(t)) });
+        if pos > 0 { let (s, e, ref d) = self.0[pos - 1]; if t >= s && t < e { return (s, e, d.clone()); } }
+        let hit = local_day_bounds(t);
         let ins = self.0.partition_point(|&(s, _, _)| s < hit.0);
-        if self.0.get(ins).is_none_or(|&(s, _, _)| s != hit.0) {
-            self.0.insert(ins, hit.clone());
-        }
+        if self.0.get(ins).is_none_or(|&(s, _, _)| s != hit.0) { self.0.insert(ins, hit.clone()); }
         hit
     }
 }
@@ -247,12 +229,7 @@ pub fn said(usage: &Value) -> Option<(String, String)> {
     let moves: Vec<Total> = serde_json::from_value(usage.get("windows")?.clone()).ok()?;
     let (runs, unknown, open) = (usage["runs"].as_u64()?, usage["unknown"].as_u64().unwrap_or(0), usage["open"] == true);
     let line = moved(&moves, "task");
-    if line.is_empty() {
-        return Some((
-            format!("Account usage: unknown{}", if open { " so far" } else { "" }),
-            format!("No reading of its sign-in was taken within {} min before a run started and after it ended. Readings are taken with  entomatica account sync", NEAR / 60),
-        ));
-    }
+    if line.is_empty() { return Some((format!("Account usage: unknown{}", if open { " so far" } else { "" }), format!("No reading of its sign-in was taken within {} min before a run started and after it ended. Readings are taken with  entomatica account sync", NEAR / 60))); }
     let mut note = "What its sign-in moved while this task ran: other sessions on the same sign-in count too.".to_owned();
     if unknown > 0 { note.push_str(&format!(" {unknown} of {runs} runs had no reading within {} min of its start or end, so this is a part.", NEAR / 60)); }
     else if moves.iter().any(|t| t.unknown > 0) { note.push_str(" A window was not in the readings at both ends of every run, so its figure is a part."); }
@@ -286,10 +263,16 @@ fn concurrent_flags(runs: &[Run], now: u64) -> Vec<bool> {
 }
 
 pub fn daily(board: &Board, tasks: &[Task], days: u32, now: u64) -> Result<Value> {
-    let runs = board.runs()?;
-    let (concurrent, titles) = (concurrent_flags(&runs, now), tasks.iter().map(|t| (t.id, t.title.as_str())).collect::<HashMap<_, _>>());
+    let titles: HashMap<u32, &str> = tasks.iter().map(|t| (t.id, t.title.as_str())).collect();
+    daily_with_titles(board, &titles, days, now)
+}
+
+pub fn daily_with_titles(board: &Board, titles: &HashMap<u32, &str>, days: u32, now: u64) -> Result<Value> {
     let mut cache = DayCache::default();
     let (from_start, _, from) = cache.bounds(now.saturating_sub(u64::from(days.max(1) - 1) * 86_400));
+    let runs = board.runs_since(from_start)?;
+    let concurrent = concurrent_flags(&runs, now);
+    let sign_in_list = usage::sign_ins();
     let mut by_day: BTreeMap<String, Vec<(&Run, bool, bool)>> = BTreeMap::new();
     for (idx, run) in runs.iter().enumerate() {
         let Some(ended) = run.ended.filter(|&e| e as i64 >= from_start) else { continue };
@@ -320,7 +303,7 @@ pub fn daily(board: &Board, tasks: &[Task], days: u32, now: u64) -> Result<Value
                 json!({ "id": id, "title": title.unwrap_or_default(), "deleted": title.is_none(), "windows": m.windows, "runs": m.runs, "unknown": m.unknown, "concurrent": conc, "crossed_midnight": cross })
             }).collect();
             json!({
-                "provider": provider, "dir": dir, "called": usage::called_at(provider, dir),
+                "provider": provider, "dir": dir, "called": usage::called_at_in(&sign_in_list, provider, dir),
                 "windows": whole.windows, "runs": whole.runs, "unknown": whole.unknown,
                 "concurrent": list.iter().any(|s| s.1), "crossed_midnight": list.iter().any(|s| s.2), "tasks": task_rows,
             })

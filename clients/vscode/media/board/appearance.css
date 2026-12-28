@@ -49,7 +49,7 @@ body {
     .srow.s-needs.on, &[data-look="table"] .tb tr.r.s-needs.on > td { background: var(--selbg); }
   }
   &[data-tile-lines] .vs .tile .tt { -webkit-line-clamp: var(--tile-lines); }
-  &[data-drawer] .vs[data-mode="wide"] .drawer { max-width: min(var(--drawer-w), 100%); &:has(.card-terminal) { width: min(var(--drawer-w), 100%); } }
+  &[data-drawer] .vs[data-mode="wide"] .drawer:not(.dr-sized) { max-width: min(var(--drawer-w), 100%); &:has(.card-terminal) { width: min(var(--drawer-w), 100%); } }
   &[data-composer] .vs { .cmp-pop { width: min(var(--composer-w), calc(100% - 2 * var(--cmp-gap, 12px))); } .modal { width: min(var(--composer-w), calc(100% - 2 * var(--modal-gap, 12px))); } .dock-panel { max-width: var(--composer-w); } }
   &[data-inbox-list] .vs[data-look="inbox"] .ib { grid-template-columns: 208px min(var(--inbox-list-w), 50%) minmax(0, 1fr); }
   &[data-focus-side] .vs[data-look="focus"] .f-grid { grid-template-columns: minmax(0, 1fr) min(var(--focus-side-w), 50%); }
@@ -90,6 +90,7 @@ body {
 
 /* The base input rules use editor colors. A full theme also owns native form controls. */
 body[data-board-theme]:not(.vscode-high-contrast, .vscode-high-contrast-light) {
+  --code: color-mix(in srgb, var(--fg) 8%, var(--editor)); --track: color-mix(in srgb, var(--fg) 14%, transparent);
   .vs :is(input:not([type=checkbox], [type=radio], [type=range], [type=color]), textarea, select) {
     color: var(--fg); caret-color: var(--fg); background-color: var(--input); border-color: var(--inb);
     &::placeholder { color: var(--muted); opacity: 1; }
@@ -99,8 +100,6 @@ body[data-board-theme]:not(.vscode-high-contrast, .vscode-high-contrast-light) {
     color: var(--fg); border-color: var(--hair2); background: var(--card); box-shadow: none;
     &:enabled:hover { background: var(--sec); border-color: var(--focus); }
   }
-  .theme-editor .theme-picker .b { background: var(--card); color: var(--fg); border: 1px solid var(--hair2); }
-  .theme-editor .theme-picker .b:hover { background: var(--sec); }
 }
 
 .theme-pick {

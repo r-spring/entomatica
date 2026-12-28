@@ -1,7 +1,14 @@
-# Long Horizon: Experimental Integration, Algorithm & Methodology
+# Long Horizon: Legacy Integration, Algorithm & Methodology (Deprecated)
 
-**Policy:** `horizon-control-v1` (shadow & advisory mode; zero automatic model calls)  
-**Repository boundary:** LongHoriZen remains a separate repository for controlled studies, paired comparisons, research queues, and offline probes. Entomatica integrates only the lightweight, strictly opt-in experimental adapter (`src/horizon.rs`, `src/horizon_algo.rs`, and the synced `vendor/longhorizen/` embedding library).
+> **Deprecated:** The built-in Long Horizon surface (`entomatica.experimental.longHorizon`, `entomatica horizon` / alias `entomatica ento-zon`, `src/horizon.rs`, `src/horizon_algo.rs`, and `vendor/longhorizen/`) is deprecated in favor of:
+> - **Ento-zon v2** — the standalone Verified-Rust native add-on (`ento.zon`) built for Entomatica Add-on System v2 (`entomatica addons install` / `enable ento.zon` / `start ento.zon`; see [docs/addons.md](addons.md)), and
+> - **`entomatica measure`** — strictly opt-in, zero-PII session measurement (see [docs/measurement.md](measurement.md)).
+>
+> **Kept compatible during migration:** Finish **Pass / Miss** grading (`finish --pass`/`--miss`, done-card grading, `horizon grade`), **`entomatica horizon checks`** (GitHub check results for finished commits), all existing `entomatica horizon` (and `entomatica ento-zon`) CLI subcommands, and the shared `~/.longhorizen/` data folder remain intact.
+
+**Policy:** `horizon-control-v1` (legacy shadow & advisory mode; zero automatic model calls)
+
+**Repository boundary:** LongHoriZen remains a separate legacy repository for controlled studies, paired comparisons, research queues, and offline probes. New measurement validation, cohort selection, and Optimize Plan features live in the separate **Ento-zon** v2 add-on. Entomatica retains only this deprecated, strictly opt-in compatibility adapter (`src/horizon.rs`, `src/horizon_algo.rs`, and the synced `vendor/longhorizen/` embedding library).
 
 ---
 
@@ -66,6 +73,8 @@ Whenever `horizon.auto` is ON for a workspace, Entomatica appends anonymized `Te
 - **`task_requeued` / `task_switched` / `task_continued` / `task_stopped`**: mid-flight retries, model/effort escalations, provider failovers, and stops.
 - **`task_settled`** (`finish`, `merge`, `done`, `discard`, `close`, `delete`): end-to-end episode uniting turns, active/elapsed seconds, queue wait, human interventions (`needs_you`), check pass/fail counts, limit hits, child subtask count & distinct providers, anonymized diff counts (`files_changed`, `insertions`, `deletions`), transcript tokens (total + fresh), quota delta bps, verdict (`pass`/`fail`), and whether the actual tier matched the pre-execution shadow recommendation.
 - **`task_graded`** (`horizon grade`): the user's pass or miss on a task already done. It is a copy of the settled episode with the verdict, and readers put it on that episode, so nothing is counted twice and the last grade wins. No model grades.
+- **`task_checked`** (`horizon checks`, and every Finish): what the project's own GitHub checks said of the commit an earlier task was finished at. It is read with `gh`, for tasks that changed something and only for 14 days, and runs nothing on this computer. A failure counts only when the commit checked before it had passed, so a task is not blamed for another's.
+- **Signs of trouble**: for each model and effort, the insights count tasks that were discarded, failed a check, were given a stronger model or effort, were started over in a new conversation, or were taken up again after they were done. They are weaker than a grade, so they stand beside the grades and routing never uses them.
 - **`interrupted`**: a task whose session was stopped and that was not finished, merged or graded. Finish stops an open session itself, so a finished task is never one.
 - **`entomatica horizon backfill`**: idempotently imports already-settled cards from the board's SQLite history without creating duplicates.
 
@@ -92,16 +101,21 @@ Whenever `horizon.auto` is ON for a workspace, Entomatica appends anonymized `Te
 
 ---
 
-## 4. CLI & UI Reference
+## 4. Legacy CLI & UI Reference
+
+All commands below also accept the transitional alias `entomatica ento-zon <subcommand>`. For new setups, prefer `entomatica measure` ([docs/measurement.md](measurement.md)) and the **Ento-zon** v2 add-on ([docs/addons.md](addons.md)).
 
 ```bash
-# Workspace toggle & status
+# Workspace toggle & status (legacy)
 entomatica horizon status --json
 entomatica horizon toggle --on --json
 entomatica horizon toggle --off --json
 
 # Backfill existing settled tasks on this board idempotently
 entomatica horizon backfill --json
+
+# Read GitHub's check results for tasks finished in the last 14 days
+entomatica horizon checks --json
 
 # Zero-LLM routing advice & live active-task control signals
 entomatica horizon advise --task 21 --json

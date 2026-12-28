@@ -8,12 +8,12 @@
 //! separate from Entomatical, and enforces enumerate-then-act confirmation tokens.
 
 use crate::board::Board;
-use crate::util::fsx::{read_capped, write_json_atomic};
+use crate::util::fsx::{read_regular_utf8_capped, write_json_atomic};
 use crate::util::hash::fnv1a_hex;
 use crate::util::path::{is_symlink_or_reparse, norm_key};
 use crate::util::proc::{git_ok, git_stdout};
 use crate::util::sql::open_wal_db;
-use crate::util::text::{first_line, strip_bom};
+use crate::util::text::{first_line, strip_bom, truncate_chars};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -165,12 +165,8 @@ fn ensure_search_exclude(dir: &Path) -> Result<(bool, Option<String>)> {
     let file = vscode_dir.join("settings.json");
     let mut data = Map::new();
     match fs::symlink_metadata(&file) {
-        Ok(meta) => {
-            ensure!(!is_symlink_or_reparse(&file) && meta.is_file(), "Refusing non-regular file or symlink at {}", file.display());
-            ensure!(meta.len() <= MAX_SETTINGS_BYTES as u64, "{} exceeds {} bytes", file.display(), MAX_SETTINGS_BYTES);
-            let bytes = read_capped(&file, MAX_SETTINGS_BYTES + 1).with_context(|| format!("reading {}", file.display()))?;
-            ensure!(bytes.len() <= MAX_SETTINGS_BYTES, "{} exceeds {} bytes", file.display(), MAX_SETTINGS_BYTES);
-            let raw = String::from_utf8(bytes).with_context(|| format!("{} is not valid UTF-8", file.display()))?;
+        Ok(_) => {
+            let raw = read_regular_utf8_capped(&file, MAX_SETTINGS_BYTES, ".vscode/settings.json")?;
             match serde_json::from_str::<Value>(strip_bom(&raw)) {
                 Ok(Value::Object(map)) => data = map,
                 Ok(_) => return Ok((false, Some("kept existing .vscode/settings.json unchanged (root is not an object)".to_owned()))),
@@ -185,7 +181,8 @@ fn ensure_search_exclude(dir: &Path) -> Result<(bool, Option<String>)> {
         Some(Value::Object(map)) => map.clone(),
         Some(_) => return Ok((false, Some("kept existing search.exclude unchanged (not an object)".to_owned()))),
     };
-    if exclude.get("**/.entomatica").and_then(Value::as_bool) == Some(true) { return Ok((false, None)); }
+    // Set either way, it is the user's own choice.
+    if exclude.contains_key("**/.entomatica") { return Ok((false, None)); }
     exclude.insert("**/.entomatica".to_owned(), Value::Bool(true));
     data.insert("search.exclude".to_owned(), Value::Object(exclude));
     fs::create_dir_all(&vscode_dir)?;
@@ -220,12 +217,10 @@ fn init_board_dir(dir: &Path, limit: u32) -> Result<bool> {
     }
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let tmp = state.join(format!("board.sqlite3.tmp-{}-{nanos}", std::process::id()));
-    let cleanup = |p: &Path| {
-        for suf in ["", "-wal", "-shm"] {
-            let mut os = p.as_os_str().to_owned();
-            os.push(suf);
-            let _ = fs::remove_file(PathBuf::from(os));
-        }
+    let cleanup = |p: &Path| for suf in ["", "-wal", "-shm"] {
+        let mut os = p.as_os_str().to_owned();
+        os.push(suf);
+        let _ = fs::remove_file(PathBuf::from(os));
     };
     let res = open_wal_db(&tmp, 5_000).and_then(|c| c.execute_batch(&format!(
         "BEGIN IMMEDIATE; PRAGMA application_id = {}; {} PRAGMA user_version = {}; INSERT INTO settings(id, capacity) VALUES (1, {}); COMMIT; PRAGMA wal_checkpoint(TRUNCATE);",
@@ -286,7 +281,7 @@ pub fn setup_workspace_with_options(dir: &Path, opts: &SetupOptions) -> Result<S
         if canonical_key(&top_dir) == canonical_key(dir) {
             existing_git_repo = true;
             notes.push("kept existing git repository and history".to_owned());
-        } else if git_stdout(dir, &["ls-files", "--", "."]).unwrap_or_default().trim().is_empty() {
+        } else if git_stdout(dir, &["ls-files", "--", "."]).is_ok_and(|s| s.trim().is_empty()) {
             git_stdout(dir, &["init", "-b", "main"])?;
             git_initialized = true;
             notes.push(format!("initialized standalone git repository (outer {} tracks none of its files)",
@@ -408,10 +403,8 @@ pub fn park_plan(tasks: &[TaskEntry], opts: &ParkOptions) -> ParkPlan {
         let is_waiting = opts.include_waiting && (t.group == "needs-input" || t.state == "interrupted");
         if !is_running && !is_waiting { continue; }
         if t.completing || t.adopted {
-            skipped.push(ParkSkipped {
-                id: t.id, title: t.title.clone(),
-                reason: (if t.completing { "finish in progress" } else { "adopted external session" }).to_owned(),
-            });
+            let reason = if t.completing { "finish in progress" } else { "adopted external session" };
+            skipped.push(ParkSkipped { id: t.id, title: t.title.clone(), reason: reason.to_owned() });
             continue;
         }
         let reason = if is_running { "active running session" } else if t.state == "interrupted" { "interrupted session" } else { "waiting for input" };
@@ -431,10 +424,7 @@ pub fn execute_park_plan<F: FnMut(&ParkCandidate) -> Result<()>>(plan: &ParkPlan
     ensure!(confirmation.token == plan.confirmation_token, "Confirmation token mismatch: re-enumerate the park plan before confirming");
     let mut report = ParkExecutionReport::default();
     for c in &plan.to_park {
-        match stop_fn(c) {
-            Ok(()) => report.parked_ids.push(c.id),
-            Err(e) => report.errors.push((c.id, format!("{e:#}"))),
-        }
+        match stop_fn(c) { Ok(()) => report.parked_ids.push(c.id), Err(e) => report.errors.push((c.id, format!("{e:#}"))) }
     }
     Ok(report)
 }
@@ -519,6 +509,9 @@ pub fn sweep_plan(repo_dir: &Path, tasks: &[TaskEntry], opts: &SweepOptions) -> 
         }
     }
 
+    // An empty folder of a finished task holds nothing: a program was still in it when Finish deleted the rest.
+    let finished: HashSet<String> = tasks.iter().filter(|t| t.isolated && t.state == "done" && !t.completing)
+        .map(|t| canonical_key(&wt_root.join(t.id.to_string()))).collect();
     let mut orphan_worktrees = Vec::new();
     let mut wt_token_meta: HashMap<String, (u64, u64)> = HashMap::new();
     if fs::symlink_metadata(&wt_root).is_ok_and(|m| m.is_dir()) && !is_symlink_or_reparse(&wt_root) {
@@ -529,10 +522,12 @@ pub fn sweep_plan(repo_dir: &Path, tasks: &[TaskEntry], opts: &SweepOptions) -> 
             if is_symlink_or_reparse(&path) || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) { continue; }
             let name = entry.file_name().to_string_lossy().into_owned();
             let key = canonical_key(&path);
-            if name != "_spare" && !known_wt.contains(&key) {
+            let emptied = finished.contains(&key) && fs::read_dir(&path).is_ok_and(|mut d| d.next().is_none());
+            if name != "_spare" && (emptied || !known_wt.contains(&key)) {
                 let (bytes, count, max_mtime) = dir_stats(&path);
                 wt_token_meta.insert(key, (count, max_mtime));
-                orphan_worktrees.push(OrphanWorktree { name, path, bytes, reason: "worktree directory has no active task on the board".to_owned() });
+                let reason = if emptied { "empty folder left by a finished task" } else { "worktree directory has no active task on the board" };
+                orphan_worktrees.push(OrphanWorktree { name, path, bytes, reason: reason.to_owned() });
             }
         }
     }
@@ -644,6 +639,7 @@ pub fn execute_sweep_plan_forced(repo_dir: &Path, plan: &SweepPlan, confirmation
                             .find(|b| crate::session::branched(repo_dir, b));
                         if let Some(br) = matching_branch {
                             match crate::session::clear_leftover(repo_dir, id, &br) {
+                                Ok(true) if wt.path.exists() => { report.errors.push(format!("Kept {}, which is empty: a program is still in it. End that program, then sweep again", wt.path.display())); continue; }
                                 Ok(true) => { report.removed_worktrees.push(wt.path.clone()); continue; }
                                 Ok(false) => {}
                                 Err(e) => { report.errors.push(format!("Kept {}: {e:#}", wt.path.display())); continue; }
@@ -708,7 +704,7 @@ pub struct LiveHeartbeat { pub cmd_started_at: Option<i64>, pub last_output_at: 
 
 fn clip_inline(text: &str, max_chars: usize) -> String {
     let first = first_line(text).replace('"', "'");
-    if first.chars().count() <= max_chars { first } else { format!("{}…", first.chars().take(max_chars.saturating_sub(1)).collect::<String>()) }
+    if first.chars().count() <= max_chars { first } else { truncate_chars(&first, max_chars.saturating_sub(1), "…") }
 }
 
 pub fn format_compact_duration(secs: u64) -> String {
@@ -797,5 +793,21 @@ pub fn resolve_cli_alias(verb: &str, args: &[String]) -> Result<Option<CliAlias>
             Ok(Some(CliAlias::StatusLine { id, json }))
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_choice_of_the_users_own_about_search_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join(".vscode")).unwrap();
+        let (file, own) = (root.join(".vscode/settings.json"), "{ \"search.exclude\": { \"**/.entomatica\": false } }");
+        fs::write(&file, own).unwrap();
+        assert!(!ensure_search_exclude(&root).unwrap().0);
+        assert_eq!(fs::read_to_string(&file).unwrap(), own);
     }
 }

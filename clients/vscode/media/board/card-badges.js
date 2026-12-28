@@ -101,9 +101,11 @@
 
   function renderContextWarmth(context, opts = {}) {
     const o = opts || {}, doc = resolveDoc(o);
-    const pct = resolveContextPercent(context), rawLabel = context && typeof context === 'object' ? cleanStr(context.label) : '';
-    if (!doc || !context || typeof context !== 'object' || (pct === null && !rawLabel)) return null;
-    const tier = resolveContextTier(context, pct, o), pctText = pct !== null ? `${pct}%` : '';
+    if (!doc || !context || typeof context !== 'object') return null;
+    const pct = resolveContextPercent(context), rawLabel = cleanStr(context.label), tier = resolveContextTier(context, pct, o);
+    // With no known limit there is no percentage: the tokens say it, and only once they are many.
+    if (pct === null && !rawLabel && tier === 'normal') return null;
+    const tokens = numOr(context.tokens), pctText = pct !== null ? `${pct}%` : tokens > 0 ? `${Math.round(tokens / 1000)}k tokens` : tier;
     const displayLabel = rawLabel ? (pct !== null && !rawLabel.includes('%') ? `${rawLabel} (${pctText})` : rawLabel) : `Context ${pctText}`;
     const carryBtn = (tier === 'warm' || tier === 'hot') && typeof o.onCarryOn === 'function'
       ? makeEl('button', {
@@ -111,8 +113,8 @@
         attr: { type: 'button', 'data-action': 'carry-on', title: CARRY_ON_TIP },
         on: { click: (e) => { e?.stopPropagation?.(); o.onCarryOn(); } },
       }) : null;
-    const cueTitle = tier === 'hot' ? `Context usage is hot (${numOr(o.hotAt, 85)}%+)`
-      : tier === 'warm' ? `Context usage is warm (${numOr(o.warmAt, 65)}%+)` : 'Context usage is normal';
+    const cueTitle = tier === 'hot' ? `Context usage is hot (${pct === null ? pctText : `${numOr(o.hotAt, 85)}%+`})`
+      : tier === 'warm' ? `Context usage is warm (${pct === null ? pctText : `${numOr(o.warmAt, 65)}%+`})` : 'Context usage is normal';
     return makeEl('div', { doc, cls: 'cb-context-warmth', attr: { 'data-tier': tier } },
       makeEl('div', { doc, cls: `cb-cw-ctx ctx-${tier}`, attr: { 'data-tier': tier } },
         pct !== null ? makeEl('meter', {
@@ -143,7 +145,8 @@
       stripEl = makeEl('div', { doc, cls: 'cb-act-strip', attr: { role: 'img', 'aria-label': o.stripLabel || `Activity strip (${slices.length} ${slices.length === 1 ? 'slice' : 'slices'})` } },
         parsed.map(({ raw, count, errors }) => {
           const isObj = raw && typeof raw === 'object';
-          const level = isObj && Number.isFinite(numOr(raw.level)) ? Math.min(4, Math.max(0, Math.round(raw.level)))
+          const given = isObj ? numOr(raw.level, numOr(raw.intensity)) : NaN;
+          const level = Number.isFinite(given) ? Math.min(4, Math.max(0, Math.round(given)))
             : count <= 0 ? 0 : maxCount <= 4 ? Math.min(4, Math.max(1, count)) : Math.min(4, Math.max(1, Math.ceil((count / maxCount) * 4)));
           const st = isObj ? cleanStr(raw.state).toLowerCase() : '', dom = isObj ? cleanStr(raw.dominant) : '';
           const base = st === 'unknown' ? 'Unknown interval' : count > 0 ? `${count} ${count === 1 ? 'event' : 'events'}${dom ? ` (${dom})` : ''}` : '0 events (idle)';

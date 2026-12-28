@@ -26,6 +26,13 @@ const SEARCHERS: [&str; 4] = ["grep", "rg", "sed", "awk"];
 const READ_VALUE_FLAGS: [&str; 8] = ["--bytes", "--lines", "-tail", "-totalcount", "-head", "-encoding", "-delimiter", "-readcount"];
 const SEARCH_VALUE_FLAGS: [&str; 16] = ["-e", "--regexp", "-f", "--file", "-m", "--max-count", "-A", "-B", "-C", "--after-context", "--before-context", "--context", "-g", "--glob", "-t", "--type"];
 const WITH_VALUE: [&str; 5] = ["-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix"];
+/// Whether a ref to be deleted on a remote is its main branch. Any other branch may be deleted there: that is how
+/// a finished one is tidied away, and it overwrites nothing on the branches that stay.
+fn is_main_branch(r: &str) -> bool {
+    let name = r.strip_prefix("refs/heads/").or_else(|| r.strip_prefix("heads/")).unwrap_or(r);
+    ["main", "master"].iter().any(|m| name.eq_ignore_ascii_case(m))
+}
+
 const PUSH_VALUE_FLAGS: [&str; 5] = ["-o", "--push-option", "--receive-pack", "--exec", "--repo"];
 
 struct Segment { words: Vec<String>, raw: String, piped: bool }
@@ -49,11 +56,9 @@ fn segments(command: &str) -> Vec<Segment> {
         let (ch, next) = (chars[at], chars.get(at + 1).copied().unwrap_or('\0'));
         at += 1;
         if let Some(open) = quote {
-            s.word.push(ch);
-            s.raw.push(ch);
-            if ch == open {
-                quote = None;
-            } else if open == '"' && ch == '\\' && (next == '"' || next == '\\') {
+            s.word.push(ch); s.raw.push(ch);
+            if ch == open { quote = None; }
+            else if open == '"' && ch == '\\' && (next == '"' || next == '\\') {
                 let win_path_like = cfg!(windows) || {
                     let b = s.word.as_bytes();
                     b.len() >= 3 && b[0] == b'"' && b[1].is_ascii_alphabetic() && b[2] == b':'
@@ -93,14 +98,8 @@ fn unquote(w: &str) -> String {
                     let b = out.as_bytes();
                     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
                 };
-                if win_path_like && chars[i] == '"' && i + 1 == chars.len() {
-                    out.push('\\');
-                    quote = None;
-                    i += 1;
-                } else {
-                    out.push(chars[i]);
-                    i += 1;
-                }
+                if win_path_like && chars[i] == '"' && i + 1 == chars.len() { out.push('\\'); quote = None; } else { out.push(chars[i]); }
+                i += 1;
             }
             Some(_) => out.push(ch),
             None if ch == '"' || ch == '\'' => { quote = Some(ch); }
@@ -129,25 +128,15 @@ fn extract_substitutions(command: &str) -> Vec<String> {
         if ch == '"' { in_double = !in_double; i += 1; continue; }
         if ch == '$' && chars.get(i + 1) == Some(&'(') {
             i += 2;
-            let start = i;
-            let (mut depth, mut sq, mut dq) = (1usize, false, false);
+            let (start, mut depth, mut sq, mut dq) = (i, 1usize, false, false);
             while i < chars.len() && depth > 0 {
                 let c = chars[i];
-                if sq { if c == '\'' { sq = false; } }
+                if sq { sq = c != '\''; }
                 else if dq { if c == '\\' && i + 1 < chars.len() { i += 1; } else if c == '"' { dq = false; } }
-                else {
-                    match c {
-                        '\'' => sq = true,
-                        '"' => dq = true,
-                        '(' => depth += 1,
-                        ')' => depth -= 1,
-                        _ => {}
-                    }
-                }
+                else { match c { '\'' => sq = true, '"' => dq = true, '(' => depth += 1, ')' => depth -= 1, _ => {} } }
                 i += 1;
             }
-            let end = if depth == 0 { i - 1 } else { i };
-            let inner: String = chars[start..end].iter().collect();
+            let inner: String = chars[start..if depth == 0 { i - 1 } else { i }].iter().collect();
             if !inner.trim().is_empty() { out.push(inner); }
             continue;
         }
@@ -317,11 +306,7 @@ fn catastrophic(arg: &str) -> bool {
     if b[0] == b'/' || b[0] == b'\\' {
         let (parts, _) = norm_parts(trimmed);
         if is_root_wildcard(&parts) { return true; }
-        if b[0] == b'/' && parts.len() <= 2 && parts[0].len() == 1 && parts[0].as_bytes()[0].is_ascii_alphabetic()
-            && is_root_wildcard(&parts[1..])
-        {
-            return true;
-        }
+        if b[0] == b'/' && parts.len() <= 2 && parts[0].len() == 1 && parts[0].as_bytes()[0].is_ascii_alphabetic() && is_root_wildcard(&parts[1..]) { return true; }
         return false;
     }
     // Relative current directory wildcards (*, *.*, ./*, ./*.*, ./, .)
@@ -338,13 +323,11 @@ pub fn is_secret_path(arg: &str) -> bool {
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     let Some(&name) = parts.last() else { return false };
     let folder = if parts.len() >= 2 { parts[parts.len() - 2] } else { "" };
-    name == ".env"
-        || name.strip_prefix(".env.").is_some_and(|k| ENV_KINDS.contains(&k))
+    name == ".env" || name.strip_prefix(".env.").is_some_and(|k| ENV_KINDS.contains(&k))
         || (folder == ".ssh" && name.len() > 3 && name.starts_with("id_") && !name.ends_with(".pub"))
         || (folder == ".claude" && matches!(name, ".credentials" | ".credentials.json"))
         || (folder == ".aws" && name == "credentials")
-        || (folder == ".grok" && name == "auth.json")
-        || (folder == ".codex" && name == "auth.json")
+        || (matches!(folder, ".grok" | ".codex") && name == "auth.json")
         || (folder == ".entomatica" && matches!(name, "board.sqlite3" | "board.sqlite3-wal" | "board.sqlite3-shm" | "operator-token"))
         || matches!(Path::new(name).extension().and_then(|e| e.to_str()), Some("pem" | "key" | "p12" | "pfx"))
 }
@@ -521,7 +504,7 @@ fn bypass_hazard_depth(command: &str, depth: u8) -> Option<String> {
                 }
                 let mut all_args: Vec<&str> = alias_extra.split_whitespace().skip(1).collect();
                 all_args.extend(g.args.iter().map(String::as_str));
-                let (mut i, mut after_opts) = (0, false);
+                let (mut i, mut after_opts, mut deletes, mut names) = (0, false, false, Vec::new());
                 while i < all_args.len() {
                     let w = all_args[i];
                     i += 1;
@@ -534,16 +517,21 @@ fn bypass_hazard_depth(command: &str, depth: u8) -> Option<String> {
                             || w.starts_with("--force-with-lease=")
                             || w == "--force-if-includes"
                             || w == "--mirror"
-                            || w == "--delete"
-                            || (short && (w[1..].contains('f') || w[1..].contains('d')))
+                            || (short && w[1..].contains('f'))
                         {
                             return Some(format!("[bypass guardrail] Blocked force-push ({w}); push without force or ask the user."));
                         }
+                        if w == "--delete" || (short && w[1..].contains('d')) { deletes = true; }
                         if w.starts_with('-') { continue; }
                     }
-                    if (w.starts_with('+') || w.starts_with(':')) && w.len() > 1 {
+                    if w.starts_with('+') && w.len() > 1 {
                         return Some(format!("[bypass guardrail] Blocked force-push ({w}); push without force or ask the user."));
                     }
+                    names.push(w);
+                }
+                let main = names.iter().find(|n| n.strip_prefix(':').map_or(deletes && is_main_branch(n), is_main_branch));
+                if let Some(n) = main {
+                    return Some(format!("[bypass guardrail] Blocked deleting the main branch on the remote ({n}); ask the user."));
                 }
             }
         }

@@ -13,12 +13,12 @@ function updateTableBody(model, mode, slots) {
   const cardOpts = wide ? { nohead: true } : { nohead: true, brief: true }, items = [];
   for (const g of groups) {
     const done = g.key === "done";
-    if (done && all && g.cards.length) items.push({ kind: "fold", key: "fold:done", sig: `f:${g.cards.length}:${boardUi.doneOpen ? 1 : 0}`, count: g.cards.length, open: !!boardUi.doneOpen });
+    if (done && all && g.cards.length) items.push({ kind: "fold", key: "fold:done", sig: `f:${g.all.length}:${boardUi.doneOpen ? 1 : 0}`, count: g.all.length, open: !!boardUi.doneOpen });
     if (done && all && !boardUi.doneOpen) continue;
-    const trees = localTreeLayout(g.cards, model.treeIndex);
+    const trees = localTreeLayout(g.cards, model.treeIndex), nowOn = partOn("table.now");
     for (const t of g.cards) {
-      const tree = trees.get(t.id) || null, kid = (tree?.depth || 0) > 0;
-      items.push({ kind: "row", key: `r:${t.id}`, sig: summarySig(t, { kid, narrow: !wide, tree }), t, kid, tree });
+      const tree = trees.get(t.id) || null, kid = (tree?.depth || 0) > 0, subOpen = boardUi.subtasks[t.id] === 1;
+      items.push({ kind: "row", key: `r:${t.id}`, sig: `${summarySig(t, { kid, narrow: !wide, tree })}|so${subOpen ? 1 : 0}|tn${nowOn ? 1 : 0}`, t, kid, tree, subOpen, nowOn });
       if (t.id === boardUi.sel) { items.push({ kind: "card", key: `x:${t.id}`, sig: openCardSig(t, cardOpts), t }); noteVisibleCard(t); }
     }
   }
@@ -28,14 +28,28 @@ function updateTableBody(model, mode, slots) {
   if (items.length) {
     let ts = slots.tState;
     if (!ts) {
-      if (wide) { const table = dataTable(TABLE_HEADERS.map((h) => (h.kids ? { ...h, kids: h.kids() } : h)), [], "tb"); ts = slots.tState = { table, list: table.lastChild }; }
+      if (wide) { const table = dataTable(TABLE_HEADERS.map((h) => (h.kids ? { ...h, kids: h.kids() } : h)), [], "tb"); BoardTheme.cells(table.tHead.rows[0]); ts = slots.tState = { table, list: table.lastChild }; }
       else ts = slots.tState = { sortline: el("p", { cls: "sortline" }, icon("sort"), el("span", { text: "Sorted by status, Queued first" })), list: el("ul", { cls: "dense" }) };
     }
     const wrap = (cls, node) => (wide ? el("tr", { cls }, el("td", { colSpan: 6 }, node)) : el("li", { cls }, node));
-    reconcileKeyed(ts.list, items, (it) => it.key, (it) => it.sig, (it) =>
-      it.kind === "fold" ? wrap("tb-fold", groupHead("done", it.count, () => setUi({ doneOpen: !boardUi.doneOpen }), it.open))
-        : it.kind === "row" ? (wide ? summaryCells(summaryOf(it.t), { kid: it.kid, tree: it.tree }) : summaryRow(summaryOf(it.t), { narrow: true, kid: it.kid, tree: it.tree }))
-          : wrap(wide ? "tb-x" : "row-x", card(it.t, cardOpts)));
+    reconcileKeyed(ts.list, items, (it) => it.key, (it) => it.sig, (it) => {
+      if (it.kind === "fold") return wrap("tb-fold", groupHead("done", it.count, () => setUi({ doneOpen: !boardUi.doneOpen }), it.open));
+      if (it.kind === "row") {
+        if (!wide) return summaryRow(summaryOf(it.t), { narrow: true, kid: it.kid, tree: it.tree });
+        const m = summaryOf(it.t);
+        // Keep blockers in one place (Now column) instead of duplicating Waits for in Task too.
+        if (it.nowOn && waiting(it.t)) m.chips = m.chips.filter((c) => c.dataset.part !== "card.waitsFor");
+        const tr = summaryCells(m, { kid: it.kid, tree: it.tree });
+        tr.dataset.subOpen = it.subOpen ? "1" : "0";
+        return tr;
+      }
+      const agent = !!BoardAgents.sig(it.t.id), prev = ts.cardCache;
+      if (prev && prev.id === it.t.id && prev.wide === wide && !prev.agent && !agent && prev.node.parentNode === ts.list
+        && typeof patchOpenCard === "function" && patchOpenCard(prev.inner, it.t, cardOpts)) return prev.node;
+      const inner = card(it.t, cardOpts), node = wrap(wide ? "tb-x" : "row-x", inner);
+      ts.cardCache = { id: it.t.id, wide, agent, node, inner };
+      return node;
+    });
     if (wide) desired.push(ts.table); else { if (items.some((it) => it.kind === "row")) desired.push(ts.sortline); desired.push(ts.list); }
   }
   syncChildren(slots.body, desired);
@@ -43,18 +57,16 @@ function updateTableBody(model, mode, slots) {
 
 registerLook("table", {
   mount(root, mode) {
-    const chips = el("div", { cls: "tb-chips" }), body = el("div", { cls: "tb-body" }), modal = layerModal("New task", "cmp");
-    modal.box.removeAttribute("data-scroll"); modal.box.append(el("div", { cls: "pop-body", data: { scroll: "cmp" } }, composerBox));
+    const chips = el("div", { cls: "tb-chips" }), body = el("div", { cls: "tb-body" }), { modal, layers } = mountLookLayers(mode, { composer: "modal" });
     root.append(el("div", { cls: "scroll tb-main", data: { scroll: "main" } },
       ...(mode === "wide" ? [el("div", { cls: "tb-bar" }, searchBox, chips, el("span", { cls: "sp" }), newTaskBtn())] : [el("div", { cls: "l-top" }, newTaskBtn()), searchBox, chips]),
-      usageStrip, noticeBox, body), modal.shade, modal.box);
-    const layers = [modal.shade, modal.box]; layers.forEach((l) => showLayer(l, boardUi.compose));
+      usageStrip, noticeBox, body), ...layers);
+    layers.forEach((l) => showLayer(l, boardUi.compose));
     return { chips, body, modal: modal.box, layers };
   },
   update(model, mode, slots) {
     syncFilterChips(slots.chips, model, boardUi.filter, (k) => setUi({ filter: k }));
     updateTableBody(model, mode, slots); slots.layers.forEach((l) => showLayer(l, boardUi.compose));
-    if (slots.modal) sizeComposer(slots.modal);
   },
   search: () => true, cardOverlay: () => false, toggleOpen: true,
 });

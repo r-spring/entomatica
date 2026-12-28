@@ -379,19 +379,21 @@ test('entomatica.openPrs is contributed, registered and opens the Pull Requests 
   assert.equal(typeof editor.commands.get('entomatica.openPrs'), 'function');
   const a = fakeWebview('sidebar');
   const detach = client.attach(a, () => false, 'sidebar');
+  // What the page is asked waits until it has loaded.
+  for (const s of client.sinks) if (s.webview === a) s.ready = true;
   try {
     await editor.commands.get('entomatica.openPrs')();
     assert.deepEqual(ofType(a, 'do').at(-1), { type: 'do', what: 'prs', value: undefined });
   } finally {
     detach();
   }
-  // The page: "prs" opens the list; the bar has the button; a worktree card offers Create.
-  assert.match(source('media/board.js'), /what === "prs"[^\n]*BoardPr\.openList\(\)/);
-  assert.match(source('media/board/bar.js'), /iconButton\("Pull requests"[^\n]*BoardPr\.openList\(\)/);
+  // The page: "prs" opens the list (via lazy loader); the bar has the button; a worktree card offers Create.
+  assert.match(source('media/board.js'), /what === "prs"[^\n]*ensurePr\(\(pr\) => pr\.openList\(\)\)/);
+  assert.match(source('media/board/bar.js'), /iconButton\("Pull requests"[^\n]*ensurePr\(\(pr\) => pr\.openList\(\)\)/);
   const card = source('media/board/card.js');
-  assert.match(card, /if \(t\.isolated && [^\n]*BoardPr\.openCreate\)/);
+  assert.match(card, /if \(t\.isolated && [^\n]*(?:BoardPr\.openCreate|ensurePr)/);
   assert.match(card, /button\("Create pull request\\u2026"|button\("Create pull request…"/);
-  assert.match(card, /BoardPr\.openCreate\(t\.n\)/);
+  assert.match(card, /(?:BoardPr|p)\.openCreate\(t\.n\)/);
 });
 
 // ---- Open card context budget ---------------------------------------------------------------------
@@ -416,8 +418,8 @@ test('card.js passes det.context_budget, and det.context only when it has the bu
 test('Run a plan, Capability profiles and Grok panel entries are wired', () => {
   const card = source('media/board/card.js');
   assert.match(card, /button\("Run a plan\\u2026"|button\("Run a plan…"/);
-  assert.match(card, /BoardPlanSetup\.open\(\)/);
-  assert.match(card, /commandAtLeast\("0\.22\.0"\) && typeof BoardPlanSetup/);
+  assert.match(card, /(?:BoardPlanSetup\.open|ensurePlanSetup)\(\)/);
+  assert.match(card, /const plansShown = \(\) => commandAtLeast\("0\.22\.0"\)/);
   const available = card.match(/function panelAvailable\(provider\) \{[^}]+\}/)[0];
   const places = source('media/board/ui.js').match(/function placeOptions\([^)]*\) \{[^}]+\}/)[0];
   for (const enabled of [true, false]) {
@@ -426,7 +428,7 @@ test('Run a plan, Capability profiles and Grok panel entries are wired', () => {
   }
   assert.match(card, /send\("grokConnect"\)/);
   assert.match(card, /state\.grokPanel/);
-  assert.match(source('media/board/settings.js'), /button\("Capability profiles…", thenClose\(\(\) => openProfileEditor\(\)\)/);
+  assert.match(source('media/board/settings.js'), /button\("Capability profiles…", thenClose\(\(\) => .*?(?:openProfileEditor|ensureProfileEditor)\(\)/);
   const pkg = JSON.parse(source('package.json'));
   for (const name of ['entomatica.connectGrokPanel', 'entomatica.disconnectGrokPanel']) {
     assert.ok(pkg.contributes.menus.commandPalette.some((m) => m.command === name), `${name} in the palette`);
@@ -436,7 +438,8 @@ test('Run a plan, Capability profiles and Grok panel entries are wired', () => {
     [['entomatica.addTask', 'board@1'], ['entomatica.openBoard', 'navigation@2'], ['entomatica.search', 'board@3'], ['entomatica.openSettings', 'board@4']]);
   assert.deepEqual(Object.keys(pkg.contributes.configuration.properties).filter((key) => key.startsWith('entomatica.speech.')),
     ['entomatica.speech.provider', 'entomatica.speech.language', 'entomatica.speech.silenceSeconds']);
-  for (const type of ['claudeConnect', 'claudeDisconnect', 'codexConnect', 'codexDisconnect', 'grokConnect', 'grokDisconnect']) assert.ok(source('extension.js').includes(`case '${type}':`), type);
+  const extSrc = source('extension.js');
+  for (const type of ['claudeConnect', 'claudeDisconnect', 'codexConnect', 'codexDisconnect', 'grokConnect', 'grokDisconnect']) assert.match(extSrc, new RegExp(`(?:case '${type}':|\\b${type}\\s*[:(])`), type);
   // The page hands the editor's bell and relayed drafts to their modules.
   const board = source('media/board.js');
   assert.match(board, /case "notifications":/);
@@ -616,6 +619,11 @@ test('chatPost uses --text-file, editFields enforces allowlists, and park valida
     await client.handle({ type: 'chatPost', text: 'hello world', targets: [2], priority: true }, w);
     assert.equal(seenChat, 'hello world');
     assert.equal(ofType(w, 'chat').at(-1).messages[0].text, 'hello world');
+    // An older command cannot send it: the page gets its text back.
+    client.command = '0.10.0';
+    await client.handle({ type: 'chatPost', text: 'kept words', targets: [2], priority: false }, w);
+    assert.deepEqual([ofType(w, 'chatFailed').at(-1).text, ofType(w, 'chatFailed').at(-1).targets], ['kept words', [2]]);
+    client.command = '0.24.0'; editor.shown.errors.length = 0;
 
     assert.equal(await client.editFields(7, { title: '--delete' }), false);
     assert.equal(await client.editFields(7, { provider: 'bogus' }), false);
@@ -628,6 +636,14 @@ test('chatPost uses --text-file, editFields enforces allowlists, and park valida
     customReply = (argv) => (argv[0] === 'park' && argv[1] === '--json' ? { out: JSON.stringify({ to_park: [], confirmation_token: '--bad' }) } : null);
     await editor.commands.get('entomatica.parkAllAndSweepOrphans')();
     assert.match(editor.shown.errors.at(-1), /invalid confirmation token/);
+
+    // What it says is what was stopped, not what was asked for.
+    const confirm = client.confirmModal;
+    client.confirmModal = async () => true;
+    customReply = (argv) => (argv[0] === 'park' ? { out: JSON.stringify(argv.includes('--confirm') ? { parked_ids: [1], errors: [[2, 'it has no owner']] } : { to_park: [{ id: 1 }, { id: 2 }], confirmation_token: 'abcdef0123456789' }) } : null);
+    await editor.commands.get('entomatica.parkAllAndSweepOrphans')();
+    client.confirmModal = confirm;
+    assert.match(JSON.stringify(client.bell.list()), /1 session parked\. #2 could not be stopped: it has no owner\./);
 
     // A task the command holds goes on without its tab: closing the tab says nothing of an end.
     const was = client.board;
@@ -733,6 +749,7 @@ test('all 6 integration commands are contributed, registered, and wired to integ
   calls.length = 0;
   editor.shown.info.length = 0;
   editor.shown.warningOpts.length = 0;
+  let vault = { state: 'uploaded', attempts: 1 };
   customReply = (argv) => {
     if (argv[0] === 'context' && argv[1] === 'obsidian' && argv[2] === 'scan') {
       return { out: JSON.stringify({ notes: ['a.md', 'b.md'] }) };
@@ -744,7 +761,7 @@ test('all 6 integration commands are contributed, registered, and wired to integ
       return { out: JSON.stringify({ items: [{ gid: 'ws1', name: 'Main' }] }) };
     }
     if (argv[0] === 'vault' && argv[1] === 'upload') {
-      return { out: JSON.stringify({ ok: true, id: 7 }) };
+      return { out: JSON.stringify(vault) };
     }
     return null;
   };
@@ -779,8 +796,15 @@ test('all 6 integration commands are contributed, registered, and wired to integ
 
     editor.hooks.onWarning = () => 'Upload';
     const uploaded = await editor.commands.get('entomatica.vault.upload')();
-    assert.deepEqual(uploaded, { ok: true, id: 7 });
+    assert.deepEqual(uploaded, vault);
     assert.deepEqual(calls.at(-1), ['vault', 'upload', '7', '--json']);
+    assert.match(editor.shown.info.at(-1), /^Uploaded task #7/);
+    // The command ends well for an upload its helper refused, and says so in the record.
+    vault = { state: 'pending', why: 'its helper refused it (exit 1)' };
+    const told = editor.shown.info.length;
+    await editor.commands.get('entomatica.vault.upload')();
+    assert.equal(editor.shown.info.length, told);
+    assert.match(String(editor.shown.warnings.at(-1)), /was not uploaded.*its helper refused it/);
   } finally {
     customReply = null;
     editor.hooks.onInput = null;

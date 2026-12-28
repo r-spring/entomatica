@@ -7,7 +7,7 @@
 const { EventEmitter } = require('events');
 const { StringDecoder } = require('string_decoder');
 const cp = require('child_process');
-const { atLeast, clampInt, endChild, reason } = require('./host-util');
+const { atLeast, clampInt, endChild, reason, setTimer } = require('./host-util');
 
 const TAG = Object.freeze({ SIZE: 0x53, HISTORY: 0x48, OUTPUT: 0x4f, EXIT: 0x58, INPUT: 0x49, RESIZE: 0x52 });
 const HEADER = 5, LARGEST_OUT = 8 << 20, LARGEST_IN = 64 << 20, INPUT_CHUNK = 64 << 10;
@@ -162,7 +162,7 @@ class CardTerminalSession extends EventEmitter {
     this.pending += this.decoder.write(payload);
     this.pendingBytes += payload.length;
     if (this.pendingBytes >= this.batchBytes) return this.flush();
-    if (!this.timer) { this.timer = setTimeout(() => this.flush(), this.batchMs); this.timer.unref?.(); }
+    if (!this.timer) this.timer = setTimer(() => this.flush(), this.batchMs);
   }
 
   flush(end = false) {
@@ -243,7 +243,8 @@ class CardTerminalHost {
     this.stop(webview, id);
     const tell = (type, extra = {}) => { try { this.post(webview, { type, id, gen, ...extra }); } catch {} };
     const settings = this.settings() || {};
-    if (settings.enabled === false || !supportsFrames(this.command())) {
+    if (settings.enabled === false) return tell('cardTermFallback', { reason: 'The terminal in a card is turned off in Settings.', old: false, code: null });
+    if (!supportsFrames(this.command())) {
       return tell('cardTermFallback', { reason: 'The terminal in a card needs the entomatica command 0.19.0 or later.', old: true, code: null });
     }
     const session = new CardTerminalSession({ cli: this.cliPath(), root: this.root(), id, history: Math.min(settings.scrollback || 0, MAX_HISTORY), spawn: this.spawn });

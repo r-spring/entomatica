@@ -8,7 +8,7 @@
 //! continuations sourced from the board DB.
 use crate::board::{Board, Task};
 use crate::home;
-use crate::util::{fsx::read_capped, path::{forward, is_symlink_or_reparse, plain_path}, redact::redact_text, text::{clip_chars, strip_bom}};
+use crate::util::{fsx::read_regular_utf8_capped, path::{forward, is_symlink_or_reparse, plain_path}, redact::redact_text, text::{clip_chars, strip_bom}};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -141,22 +141,17 @@ impl Blocks {
         let word = line.get(length..).unwrap_or_default().trim();
         // ```cargo test``` is code within a line, not a fence.
         let fence = length >= 3 && (mark == b'~' || (mark == b'`' && !word.contains('`')));
-        if !fence {
-            return !self.0.is_empty();
-        }
+        if !fence { return !self.0.is_empty(); }
         match self.0.last() {
             Some(&(open, least)) if open != mark || length < least => {}
-            Some(_) if word.is_empty() => {
-                self.0.pop();
-            }
+            Some(_) if word.is_empty() => { self.0.pop(); }
             _ => self.0.push((mark, length)),
         }
         true
     }
 }
 
-fn title_of(text: &str, name: &str) -> String {
-    let (_, body) = strip_frontmatter(text);
+fn title_of_body(body: &str, name: &str) -> String {
     let mut blocks = Blocks::default();
     for line in body.lines().take(200) {
         if !blocks.code(line) { if let Some((1, t)) = heading(line) { return clip_chars(t, 200); } }
@@ -164,8 +159,11 @@ fn title_of(text: &str, name: &str) -> String {
     name.strip_suffix(".md").unwrap_or(name).to_owned()
 }
 
-fn section(text: &str) -> Option<String> {
-    let (_, body) = strip_frontmatter(text);
+fn title_of(text: &str, name: &str) -> String {
+    title_of_body(strip_frontmatter(text).1, name)
+}
+
+fn section_of_body(body: &str) -> Option<String> {
     let lines: Vec<&str> = body.lines().collect();
     let (mut blocks, mut level, mut start, mut end) = (Blocks::default(), 0, None, lines.len());
     for (at, line) in lines.iter().enumerate() {
@@ -182,6 +180,10 @@ fn section(text: &str) -> Option<String> {
     if outer_fence_wrapped(&kept) { kept = bare(&kept[1..kept.len() - 1]); }
     let body = kept.join("\n").trim().to_owned();
     (!body.is_empty()).then_some(body)
+}
+
+fn section(text: &str) -> Option<String> {
+    section_of_body(strip_frontmatter(text).1)
 }
 
 fn links(text: &str) -> Vec<String> {
@@ -212,25 +214,38 @@ fn links(text: &str) -> Vec<String> {
     found
 }
 
+fn extra_refs_block(raw_doc: &str, shown: &str, body: &str) -> Option<String> {
+    let extra: Vec<String> = links(raw_doc).into_iter().filter(|l| {
+        let base = strip_line_suffix(l);
+        !same_path(base, shown) && !body.contains(l.as_str()) && !body.contains(base)
+    }).collect();
+    (!extra.is_empty()).then(|| format!("Referenced files:\n{}", extra.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")))
+}
+
 pub fn prompt_of(file: &Path, text: &str) -> (String, bool) {
     let (shown, text) = (forward(file), strip_bom(text));
     let Some(body) = section(text) else { return (format!("<!-- handoff: {shown} -->\n{text}"), false) };
-    let extra: Vec<String> = links(text).into_iter().filter(|l| {
-        let base = strip_line_suffix(l);
-        !same_path(base, &shown) && !body.contains(l.as_str()) && !body.contains(base)
-    }).collect();
     let mut parts = vec![body, format!("Full handoff: {shown}")];
-    if !extra.is_empty() { parts.push(format!("Referenced files:\n{}", extra.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"))); }
+    if let Some(refs) = extra_refs_block(text, &shown, &parts[0]) { parts.push(refs); }
     (format!("<!-- handoff: {shown} -->\n{}", parts.join("\n\n")), true)
 }
 
-fn read_doc_capped(path: &Path) -> Result<String> {
-    let meta = fs::symlink_metadata(path).with_context(|| format!("Cannot inspect {}", path.display()))?;
-    ensure!(!is_symlink_or_reparse(path) && meta.is_file(), "{} must be a regular file (not a symlink)", path.display());
-    ensure!(meta.len() <= MAX_DOC_BYTES as u64, "{} exceeds {} bytes", path.display(), MAX_DOC_BYTES);
-    let bytes = read_capped(path, MAX_DOC_BYTES + 1).with_context(|| format!("Cannot read {}", path.display()))?;
-    ensure!(bytes.len() <= MAX_DOC_BYTES, "{} exceeds {} bytes", path.display(), MAX_DOC_BYTES);
-    String::from_utf8(bytes).with_context(|| format!("{} is not valid UTF-8", path.display()))
+fn read_doc_capped(path: &Path) -> Result<String> { read_regular_utf8_capped(path, MAX_DOC_BYTES, "handoff doc") }
+
+fn build_doc_with_text(path: PathBuf, name: String) -> Option<(Doc, String)> {
+    let low = name.to_ascii_lowercase();
+    if !low.ends_with(".md") || low == "readme.md" || is_symlink_or_reparse(&path) { return None; }
+    let meta = fs::symlink_metadata(&path).ok().filter(|m| m.is_file())?;
+    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let text = if meta.len() <= MAX_DOC_BYTES as u64 { read_doc_capped(&path).unwrap_or_default() } else { String::new() };
+    let (fm, body) = strip_frontmatter(&text);
+    let doc = Doc {
+        day: dated(&name).map_or_else(|| crate::history::day(modified), str::to_owned),
+        title: title_of_body(body, &name), section: section_of_body(body).is_some(),
+        status: fm.and_then(|y| frontmatter_field(y, "status")), schema: fm.and_then(|y| frontmatter_field(y, "schema")),
+        file: path, name, modified,
+    };
+    Some((doc, text))
 }
 
 pub(crate) fn list_with_text(project: &Path) -> Vec<(Doc, String)> {
@@ -238,19 +253,8 @@ pub(crate) fn list_with_text(project: &Path) -> Vec<(Doc, String)> {
     if is_symlink_or_reparse(&folder) { return Vec::new(); }
     let Ok(entries) = fs::read_dir(&folder) else { return Vec::new() };
     let mut docs: Vec<(Doc, String)> = entries.flatten().filter_map(|e| {
-        let path = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
-        let low = name.to_ascii_lowercase();
-        if !low.ends_with(".md") || low == "readme.md" || is_symlink_or_reparse(&path) { return None; }
-        let meta = fs::symlink_metadata(&path).ok()?;
-        if !meta.is_file() { return None; }
-        let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-        let text = if meta.len() <= MAX_DOC_BYTES as u64 { read_doc_capped(&path).unwrap_or_default() } else { String::new() };
-        let fm = strip_frontmatter(&text).0;
-        let status = fm.and_then(|y| frontmatter_field(y, "status"));
-        let schema = fm.and_then(|y| frontmatter_field(y, "schema"));
-        let doc = Doc { day: dated(&name).map_or_else(|| crate::history::day(modified), str::to_owned), title: title_of(&text, &name), section: section(&text).is_some(), status, schema, file: path, name, modified };
-        Some((doc, text))
+        build_doc_with_text(e.path(), name)
     }).collect();
     docs.sort_by(|(a, _), (b, _)| b.day.cmp(&a.day).then(b.modified.cmp(&a.modified)).then(a.name.cmp(&b.name)));
     docs
@@ -269,6 +273,25 @@ pub fn named(project: &Path, said: &str) -> Result<Doc> {
         let p = Path::new(parent);
         let p = if p.is_absolute() { p.to_path_buf() } else { plain_path(project).join(p) };
         ensure!(matches!((p.canonicalize(), folder.canonicalize()), (Ok(a), Ok(b)) if a == b), "Only a doc directly in {} can be used", forward(&folder));
+    }
+    // Fast path: match an exact filename (or exact stem + `.md`) directly before scanning all docs.
+    if !is_symlink_or_reparse(&folder) && !name.contains(['/', '\\', '\0']) {
+        let candidates: [String; 2] = [name.to_owned(), format!("{name}.md")];
+        let count = if name.to_ascii_lowercase().ends_with(".md") { 1 } else { 2 };
+        for cand in &candidates[..count] {
+            let direct = folder.join(cand);
+            if direct.is_file() && !is_symlink_or_reparse(&direct) {
+                // On case-insensitive filesystems, confirm the actual directory entry casing matches.
+                let exact_case = direct.canonicalize().ok()
+                    .and_then(|c| c.file_name().map(|n| n.to_string_lossy() == *cand))
+                    .unwrap_or(false);
+                if exact_case {
+                    if let Some((doc, _)) = build_doc_with_text(direct, cand.clone()) {
+                        return Ok(doc);
+                    }
+                }
+            }
+        }
     }
     // Every name ends with `.md`. The name as it was given comes before one that only resembles it.
     let stem = |d: &Doc| d.name[..d.name.len() - 3].to_owned();
@@ -313,21 +336,12 @@ pub fn written(project: &Path, file: &str) -> Option<String> {
 
 pub fn rows(db: &mut Board) -> Result<Vec<Value>> {
     let (project, tasks, writers) = (db.project.clone(), db.snapshot()?.tasks, db.facts("handoff")?);
-    let mut started_by_doc: HashMap<String, (u32, String)> = HashMap::new();
-    for t in &tasks {
-        if let Some(s) = of_prompt(&t.prompt) {
-            started_by_doc.insert(doc_ref_key(&project, &s), (t.id, t.state.clone()));
-        }
-    }
-    let mut writer_by_doc: HashMap<String, u32> = HashMap::new();
-    for (id, s) in &writers {
-        writer_by_doc.insert(doc_ref_key(&project, s), *id);
-    }
+    let mut started_by_doc: HashMap<String, (u32, String)> = tasks.iter().filter_map(|t| Some((doc_ref_key(&project, &of_prompt(&t.prompt)?), (t.id, t.state.clone())))).collect();
+    let writer_by_doc: HashMap<String, u32> = writers.iter().map(|(id, s)| (doc_ref_key(&project, s), *id)).collect();
     Ok(list(&project).into_iter().map(|doc| {
         let key = path_key(&doc.file);
-        let started = started_by_doc.get(&key);
-        let by = writer_by_doc.get(&key).copied();
-        json!({ "name": doc.name, "path": forward(&doc.file), "day": doc.day, "title": doc.title, "section": doc.section, "status": doc.status, "schema": doc.schema, "task": started.map(|(id, _)| *id), "state": started.map(|(_, st)| st.clone()), "by": by })
+        let (task, state) = started_by_doc.remove(&key).map_or((None, None), |(id, st)| (Some(id), Some(st)));
+        json!({ "name": doc.name, "path": forward(&doc.file), "day": doc.day, "title": doc.title, "section": doc.section, "status": doc.status, "schema": doc.schema, "task": task, "state": state, "by": writer_by_doc.get(&key).copied() })
     }).collect())
 }
 
@@ -562,19 +576,12 @@ pub fn continuation(db: &mut Board, id: u32, doc: Option<&Doc>, switched: bool) 
         if full.chars().count() <= room {
             full
         } else if let (Some(d), Some(distilled)) = (doc, section(&written)) {
-            let shown = forward(&d.file);
-            let body_text = portable(&distilled);
-            let extra: Vec<String> = links(&written).into_iter().filter(|l| {
-                let base = strip_line_suffix(l);
-                !same_path(base, &shown) && !body_text.contains(l.as_str()) && !body_text.contains(base)
-            }).collect();
+            let (shown, body_text) = (forward(&d.file), portable(&distilled));
             let mut parts = vec![
                 format!("Written handoff (Handoff prompt section; full doc exceeded continuation budget — read Full handoff below for detailed State/History):\n{body_text}"),
                 format!("Full handoff: {shown}"),
             ];
-            if !extra.is_empty() {
-                parts.push(format!("Referenced files:\n{}", extra.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n")));
-            }
+            if let Some(refs) = extra_refs_block(&written, &shown, &body_text) { parts.push(refs); }
             parts.join("\n\n")
         } else {
             full

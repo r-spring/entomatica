@@ -14,10 +14,10 @@ Entomatica.register({
     const grid = svg("svg", { class: "orb-grid", viewBox: "0 0 1000 760", preserveAspectRatio: "none", "aria-hidden": true },
       [104, 169, 260, 327, 430].map((r) => svg("ellipse", { cx: 500, cy: 380, rx: r * 1.27, ry: r, "vector-effect": "non-scaling-stroke", class: r === 260 ? "orb-path" : r === 169 ? "orb-guide" : "orb-ring" })));
     const links = svg("svg", { class: "orb-links", viewBox: "0 0 1000 760", preserveAspectRatio: "none", "aria-hidden": true });
-    const toolbar = box("orb-toolbar"), nodes = box("orb-nodes"), center = box("orb-center"), pages = box("orb-pages");
+    const toolbar = box("orb-toolbar"), nodes = box("orb-nodes"), center = box("orb-center"), roots = region("orb-roots", "orbit-roots"), pages = box("orb-pages");
     const field = box("orb-field", grid, links, center, nodes), list = region("orb-list", "orbit-list"), aside = region("orb-inspector", "orbit-info");
-    root.append(box("orb-work", box("orb-map", sky, toolbar, field, list, pages), aside));
-    return { nodes, center, toolbar, pages, field, list, links, aside };
+    root.append(box("orb-work", box("orb-map", sky, toolbar, field, roots, list, pages), aside));
+    return { nodes, center, toolbar, roots, pages, field, list, links, aside };
   },
   render(ui, v) {
     const { box, btn, icon, text, tool, item, title, status, provider, phase, tint, profile, view, svg, paint, selected: t } = ui;
@@ -28,45 +28,71 @@ Entomatica.register({
     }
     const inFamily = family && ids.has(t.id), tasks = inFamily ? ui.tasks.filter((a) => ids.has(a.id)) : ui.tasks;
     ui.scope(tasks, t);
-    const list = !!view.list, count = Math.min(ui.narrow ? 4 : 8, { four: 4, six: 6, eight: 8 }[profile.options.size]);
-    const ordinal = tasks.indexOf(t), page = Math.floor(ordinal / count), shown = tasks.slice(page * count, (page + 1) * count), total = Math.ceil(tasks.length / count);
+    const list = !!view.list, ordinal = tasks.indexOf(t);
     const parent = ui.parent(t), children = ui.children(t), related = [parent, ...children].filter(Boolean);
-    const sig = `${t.id}|${inFamily ? view.family : ""}|${list ? 1 : 0}|${count}|${ordinal}|${ui.narrow ? 1 : 0}|${profile.options.labels}|${ui.board?.sel || ""}|${related.map((a) => a._sig || a.id).join(",")}|${tasks.map((a) => a._sig || `${a.id}:${a.status}:${a.title}:${a.parentId}:${a.updatedAt}`).join(";")}`;
+    // Center the focal parent (selected task if it has children or no parent here; else its parent) and place actual children around it.
+    const hub = children.length ? t : (parent && tasks.includes(parent) ? parent : t);
+    const hubParent = ui.parent(hub), hubKids = ui.children(hub).filter((c) => tasks.includes(c));
+    const taskSet = new Set(tasks.map((a) => a.id));
+    const rootsList = tasks.filter((a) => !a.parentId || !taskSet.has(a.parentId));
+    const sig = `${t.id}|${hub.id}|${inFamily ? view.family : ""}|${list ? 1 : 0}|${ordinal}|${ui.narrow ? 1 : 0}|${profile.options.labels}|${ui.board?.sel || ""}|${related.map((a) => a._sig || a.id).join(",")}|${tasks.map((a) => a._sig || `${a.id}:${a.status}:${a.title}:${a.parentId}:${a.updatedAt}`).join(";")}`;
     if (v._sig === sig) return;
     v._sig = sig;
 
+    const subLabel = (a) => (profile.options.labels === "provider" ? ui.providerName(a) : profile.options.labels === "model" ? ui.modelName(a) || ui.providerName(a) : ui.names[phase(a)]);
     const toggle = (lbl, val, g) => { const b = btn(lbl, () => ui.set({ list: val }), "orb-toggle", icon(g), `orbit:${lbl}`); b.setAttribute("aria-pressed", String(val === list)); return b; };
-    paint(v.toolbar, box("orb-caption", text("", "Task map", "h1"), inFamily ? btn("Show all", () => ui.set({ family: null }), "", icon("left")) : null), box("orb-switch", toggle("Map", false, "goal"), toggle("List", true, "sort")));
-    v.list.hidden = !list; v.field.hidden = list; v.pages.hidden = list;
+    paint(v.toolbar, box("orb-caption", text("", "Task map", "h1"),
+      hubParent && tasks.includes(hubParent) ? btn(`Parent: #${hubParent.id}`, () => ui.select(hubParent), "orb-up", icon("left"), `orb-up:${hubParent.id}`) : null,
+      inFamily ? btn("Show all", () => ui.set({ family: null }), "", icon("left")) : null), box("orb-switch", toggle("Map", false, "goal"), toggle("List", true, "sort")));
+    v.list.hidden = !list; v.field.hidden = list; v.roots.hidden = list; v.pages.hidden = list;
     if (list) reconcileKeyed(v.list, tasks, (a) => a.id,
       (a) => `${a === t ? 1 : 0}|${a._sig || `${a.status}:${a.title}:${a.updatedAt}`}`,
       (a) => item(a, `orb-row${a === t ? " selected" : ""}`, status(a), title(a, () => ui.select(a)), provider(a), ui.age(a.updatedAt, "short")));
     else {
-      const pos = new Map(), curves = [];
-      paint(v.nodes, ...shown.map((a, i) => {
-        const ang = i * Math.PI * 2 / shown.length - Math.PI / 2, x = 500 + Math.cos(ang) * 330, y = 380 + Math.sin(ang) * 260;
+      const pos = new Map([[hub.id, { x: 500, y: 380 }]]), curves = [], nodeEls = [];
+      const makeNode = (a, x, y, extraCls = "") => {
         pos.set(a.id, { x, y });
-        const name = profile.options.labels === "provider" ? ui.providerName(a) : profile.options.labels === "model" ? ui.modelName(a) || ui.providerName(a) : ui.names[phase(a)];
-        const b = title(a, () => ui.select(a), "orb-pick", box("orb-target", box("orb-planet", ui.symbol(a)), box("orb-label", text("orb-title", a.title), text("orb-sub", name))));
+        const b = title(a, () => ui.select(a), "orb-pick", box("orb-target", box("orb-planet", ui.symbol(a)), box("orb-label", text("orb-title", a.title), text("orb-sub", `#${a.id} · ${subLabel(a)}`))));
         b.setAttribute("aria-pressed", String(t === a));
-        const node = item(a, `orb-node${t === a ? " selected" : ""}`, b); node.style.left = `${x / 10}%`; node.style.top = `${y / 7.6}%`; return node;
-      }));
-      for (const a of shown) {
-        const f = pos.get(a.parentId), to = pos.get(a.id); if (!f) continue;
-        const mx = (f.x + to.x) / 2, my = (f.y + to.y) / 2, bend = Math.hypot(mx - 500, my - 380) < 109 ? -.65 : .32;
-        const cx = mx + (mx - 500) * bend - (to.y - f.y) * (bend < 0 ? .46 : 0), cy = my + (my - 380) * bend + (to.x - f.x) * (bend < 0 ? .46 : 0);
-        curves.push(svg("path", { d: `M${f.x} ${f.y} Q${cx} ${cy} ${to.x} ${to.y}`, class: `orb-link${a.id === t.id || a.parentId === t.id ? " on" : ""}`, "vector-effect": "non-scaling-stroke" }));
-      }
+        const node = item(a, `orb-node${extraCls}${t === a ? " selected" : ""}`, b);
+        node.style.left = `${x / 10}%`; node.style.top = `${y / 7.6}%`;
+        return node;
+      };
+      const seen = new Set([hub.id]);
+      hubKids.forEach((child, i) => {
+        if (seen.has(child.id)) return;
+        seen.add(child.id);
+        const ang = i * Math.PI * 2 / hubKids.length - Math.PI / 2;
+        const rx = hubKids.length === 1 ? 235 : 275, ry = hubKids.length === 1 ? 185 : 210;
+        const x = 500 + Math.cos(ang) * rx, y = 380 + Math.sin(ang) * ry;
+        nodeEls.push(makeNode(child, x, y));
+        curves.push(svg("path", { d: `M500 380 L${x} ${y}`, class: `orb-link${child.id === t.id || hub.id === t.id ? " on" : ""}`, "vector-effect": "non-scaling-stroke" }));
+        const grandKids = ui.children(child).filter((g) => tasks.includes(g) && !seen.has(g.id));
+        grandKids.forEach((gk, j) => {
+          seen.add(gk.id);
+          const spread = grandKids.length > 1 ? (j - (grandKids.length - 1) / 2) * 0.42 : 0;
+          const ga = ang + spread, gx = 500 + Math.cos(ga) * 410, gy = 380 + Math.sin(ga) * 300;
+          nodeEls.push(makeNode(gk, gx, gy, " orb-grand"));
+          curves.push(svg("path", { d: `M${x} ${y} L${gx} ${gy}`, class: `orb-link${gk.id === t.id || child.id === t.id ? " on" : ""}`, "vector-effect": "non-scaling-stroke" }));
+        });
+      });
+      paint(v.nodes, ...nodeEls);
       paint(v.links, ...curves);
-      let off = 0;
-      paint(v.center, svg("svg", { viewBox: "0 0 130 130", "aria-hidden": "true" }, profile.order.map((k) => {
-        const part = tasks.filter((a) => phase(a) === k).length * 100 / tasks.length; if (!part) return null;
-        const c = svg("circle", { cx: 65, cy: 65, r: 56, pathLength: 100, fill: "none", stroke: `var(--w-${k})`, "stroke-width": 4, "stroke-dasharray": `${Math.max(.12, part - .95)} 100`, "stroke-dashoffset": -off, transform: "rotate(-90 65 65)" });
-        off += part; return c;
-      })), box("orb-total", text("", tasks.length, "strong"), text("", tasks.length === 1 ? "task" : "tasks")));
-      const move = (s) => ui.select(tasks[(ordinal + s + tasks.length) % tasks.length]), jump = (s) => ui.select(tasks[((page + s + total) % total) * count]);
-      paint(v.pages, curves.length ? box("orb-key", text("orb-sample", ""), "Parent and subtask") : null,
-        total > 1 ? box("orb-page", tool("Previous page", icon("left"), () => jump(-1)), text("", `${page + 1} / ${total}`), tool("Next page", icon("right"), () => jump(1))) : null,
+      const hubSub = hubKids.length ? `#${hub.id} · ${subLabel(hub)} · ${hubKids.length} ${hubKids.length === 1 ? "subtask" : "subtasks"}` : `#${hub.id} · ${subLabel(hub)} · No subtasks`;
+      const hubBtn = title(hub, () => ui.select(hub), "orb-pick", box("orb-target", box("orb-planet", ui.symbol(hub)), box("orb-label", text("orb-title", hub.title), text("orb-sub", hubSub))));
+      hubBtn.setAttribute("aria-pressed", String(t === hub));
+      paint(v.center, item(hub, `orb-hub${t === hub ? " selected" : ""}`, hubBtn));
+      paint(v.roots, ...rootsList.map((r) => {
+        const kidCount = ui.children(r).filter((c) => taskSet.has(c.id)).length;
+        const activeRoot = r.id === hub.id || r.id === t.id;
+        const chip = tint(btn("", () => ui.select(r), `orb-root${activeRoot ? " on" : ""}`,
+          [ui.symbol(r), text("orb-root-name", r.title), kidCount ? text("orb-root-kids", `+${kidCount}`) : null], `orb-root:${r.id}`), r);
+        chip.title = `#${r.id} ${r.title}${kidCount ? ` (${kidCount} ${kidCount === 1 ? "subtask" : "subtasks"})` : ""}`;
+        chip.setAttribute("aria-pressed", String(activeRoot));
+        return chip;
+      }));
+      const move = (s) => ui.select(tasks[(ordinal + s + tasks.length) % tasks.length]);
+      paint(v.pages, curves.length ? box("orb-key", text("orb-sample", ""), "Parent and subtask") : box("orb-key", text("", "Select a parent below to inspect its subtasks")),
         tasks.length > 1 ? box("orb-page", tool("Previous task", icon("cl"), () => move(-1), "orb-prev"), text("", `${ordinal + 1} of ${tasks.length}`), tool("Next task", icon("right"), () => move(1), "orb-next")) : null);
     }
     const choose = (a) => (ui.tasks.includes(a) ? ui.select(a) : ui.open(a));

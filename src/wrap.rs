@@ -8,7 +8,7 @@
 //! for native tab titling; refuses to start Bypass-permissions tasks when panel disallows bypass.
 use crate::board::{Board, Claim, Step, Task};
 use crate::session::{checkout, plain};
-use crate::{ending, home, provider};
+use crate::{ending, home, program, provider};
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::env;
@@ -84,7 +84,12 @@ fn adopt(args: &[OsString]) -> Result<AdoptOutcome> {
     let resumed = option(args, "--resume");
     let claim = if let Some((id, key)) = db.waiting("claude", resumed)? {
         if !key_matches(&key, &db, id)? { return Ok(AdoptOutcome::PassThrough); }
-        let Ok(c) = db.take(id, &key) else { return Ok(AdoptOutcome::PassThrough); };
+        let c = match db.take(id, &key) {
+            Ok(c) => c,
+            // A task's own conversation never goes on without the task's permission and account.
+            Err(err) if resumed.is_some() => return Ok(AdoptOutcome::AdoptedFailed(err.context(format!("task #{id} could not start")))),
+            Err(_) => return Ok(AdoptOutcome::PassThrough),
+        };
         match home::key_take(&key, &db, id) {
             Ok(true) => c,
             Ok(false) => {
@@ -111,13 +116,16 @@ fn adopt(args: &[OsString]) -> Result<AdoptOutcome> {
                 "SELECT id, state, account FROM tasks WHERE provider='claude' AND session=?1 AND state IN ('queued','review','failed','done') ORDER BY updated DESC, id DESC LIMIT 1",
                 [sid_t], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             ).ok();
-            let Some((cid, state, account)) = cand else { return Ok(AdoptOutcome::PassThrough); };
-            if state == "done" { return Ok(AdoptOutcome::PassThrough); }
+            let Some((cid, _state, account)) = cand else { return Ok(AdoptOutcome::PassThrough); };
             if let Err(err) = check_resume_guards(&db, cid, &account) {
                 return Ok(AdoptOutcome::AdoptedFailed(err.context(format!("task #{cid} could not start"))));
             }
         }
-        let Some(c) = db.adopt_resumed("claude", sid_t)? else { return Ok(AdoptOutcome::PassThrough) };
+        let c = match db.adopt_resumed("claude", sid_t) {
+            Ok(Some(c)) => c,
+            Ok(None) => return Ok(AdoptOutcome::PassThrough),
+            Err(err) => return Ok(AdoptOutcome::AdoptedFailed(err.context("the task that has this conversation could not start"))),
+        };
         if active_exists {
             let acct = db.task(c.id).map(|t| t.account).unwrap_or_default();
             if let Err(err) = check_resume_guards(&db, c.id, &acct) {
@@ -167,6 +175,8 @@ fn command(real: &OsStr, args: &[OsString]) -> Command {
         }
     };
     cmd.args(args);
+    // A program started from a process that has no console opens a window of its own.
+    if !program::has_console() { program::windowless(&mut cmd); }
     cmd
 }
 
@@ -182,7 +192,8 @@ pub(crate) fn end_together(child: &Child) {
         fn SetInformationJobObject(job: *mut c_void, class: u32, info: *const c_void, size: u32) -> i32;
         fn AssignProcessToJobObject(job: *mut c_void, proc: *mut c_void) -> i32;
     }
-    let limits = Extended { basic: Basic { flags: 0x2000, ..Basic::default() }, ..Extended::default() };
+    // KILL_ON_JOB_CLOSE, and BREAKAWAY_OK for the holder of another task's session (`session::start`).
+    let limits = Extended { basic: Basic { flags: 0x2000 | 0x800, ..Basic::default() }, ..Extended::default() };
     // SAFETY: matches JOBOBJECT_EXTENDED_LIMIT_INFORMATION; job handle kept until process exit.
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -331,6 +342,7 @@ fn adopted_run(real: &OsStr, args: &[OsString], mut adopted: Adopted) -> Result<
     end_together(&child);
     if let Err(e) = adopted.db.running(&adopted.claim, child.id(), true) { say("entomatica-claude", &format!("could not record the process. {e:#}")); }
     crate::session::record_pid_start(&adopted.db, adopted.claim.id, adopted.claim.attempt, child.id());
+    let _watching = crate::procs::watch(&adopted.db, adopted.claim.id, adopted.claim.attempt, child.id(), false);
     if let Err(e) = adopted.db.listens(&adopted.claim, "claude") { say("entomatica-claude", &format!("the board cannot be told that this conversation takes a stop. {e:#}")); }
     if let Err(e) = adopted.db.takes_lines(&adopted.claim) { say("entomatica-claude", &format!("the board cannot be told that this conversation takes a line. {e:#}")); }
     let Some(to) = child.stdin.take() else {

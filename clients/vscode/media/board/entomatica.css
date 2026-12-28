@@ -20,7 +20,7 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
 
 .entomatica {
   /* From the top: the bar, the newer sidebar banner, the board. */
-  --head: var(--header-height, var(--ea-height)); &:has(.ea-bar[hidden]) { --head: 0px; }
+  --head: var(--header-height, var(--ea-height)); &.ea-bar-hidden { --head: 0px; }
   #board { top: calc(var(--head) + var(--newer-height, 0px)); }
   &[data-theme-selection] .vs .fc.on { color: var(--strong); border-color: var(--focus); }
   .ea-lanes-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
@@ -53,12 +53,13 @@ body.entomatica { --ea-height: 42px; --font-ui: var(--vscode-font-family, "Segoe
       border: 1px solid var(--focus); background: var(--raise); color: var(--strong); border-radius: 5px; pointer-events: none; overflow-wrap: anywhere; &.ea-above { bottom: auto; top: 44px; } }
   }
 }
-@container review-row (max-width: 403px) { .entomatica .vs .b:not(.b-ico) > .ic { display: none; } }
-@container review-row (max-width: 335px) { .entomatica .vs .b:not(.b-ico) { padding-inline: 3px !important; font-size: 12px; } }
-@container review-row (max-width: 288px) {
-  .entomatica .vs :is(.s-review, .card[data-status="review"]) > :is(.acts, .cd-acts) { flex-wrap: wrap; }
-  .entomatica .vs .b:not(.b-ico) { padding-inline: 4px !important; font-size: 11px; }
+/* In ch, so that a wider font reaches each step sooner: 403, 335 and 288 px in 13 px Segoe UI. */
+@container review-row (max-width: 57.5ch) { .entomatica .vs .b:not(.b-ico) > .ic { display: none; } }
+@container review-row (max-width: 47.8ch) { .entomatica .vs .b:not(.b-ico) { padding-inline: 3px !important; font-size: 12px; } }
+@container review-row (max-width: 41.1ch) {
+  .entomatica .vs .b:not(.b-ico) { padding-inline: 2px !important; margin-inline: -1px; font-size: 11px; }
 }
+@container review-row (max-width: 31ch) { .entomatica .vs .b:not(.b-ico) { padding-inline: 1px !important; font-size: 10px; } }
 @media (min-width: 1150px) { .entomatica .vs[data-look=table] .tb th.c-act { width: 234px; } }
 @media (max-width: 870px) { .ea-bar .ea-counts { display: none; } }
 @media (max-width: 650px) {
@@ -103,3 +104,16 @@ dialog.vs.theme-menu {
   &.preview-dock .row + .row button { font-size: 19px; width: 36px; }
   &.preview-dock strong { overflow-wrap: anywhere; }
 }
+
+.ea-addon-pills { display: inline-flex; align-items: center; gap: 4px; }
+.addon-pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 2px 7px; border-radius: 999px;
+  &.tone-ok { border-color: var(--review); } &.tone-warn { border-color: var(--needs); } &.tone-error { border-color: var(--err); } }
+.addon-pill-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--selbg); color: var(--strong); }
+.chip.addon-badge { font-weight: 500; }
+.addon-advisor-wrap { display: flex; flex-direction: column; gap: 6px; }
+.addon-advisor { display: flex; flex-direction: column; gap: 5px; padding: 7px 9px; border-radius: 5px; background: var(--sec); border: 1px solid var(--hair); border-left: 3px solid var(--accent, var(--running)); font-size: 12px;
+  &.tone-ok { border-left-color: var(--review); } &.tone-warn { border-left-color: var(--needs); } &.tone-error { border-left-color: var(--err); } }
+.addon-advisor-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.addon-advisor-rows { display: flex; flex-direction: column; gap: 2px; }
+.addon-advisor-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.addon-advisor-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }

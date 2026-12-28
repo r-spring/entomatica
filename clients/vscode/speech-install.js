@@ -8,7 +8,7 @@ const fs = require('fs');
 const https = require('https');
 const os = require('os');
 const path = require('path');
-const { isUncPath, readJson, writeJsonAtomic } = require('./host-util');
+const { isObj, isUncPath, parseJson, writeJsonAtomicAsync } = require('./host-util');
 const { speechEnv } = require('./speech.js');
 
 const MB = 1024 * 1024, GB = 1024 * MB, TAG = 'b5907', RECORD = 'entomatica-speech.json', STALLED_MS = 60000, BLOCK = 4 * MB;
@@ -32,8 +32,19 @@ const PARAKEET_LANGUAGES = new Set('bg cs da de el en es et fi fr hr hu it lt lv
 const fileOf = (e) => e.url.slice(e.url.lastIndexOf('/') + 1);
 const gigabytes = (b) => `${Math.round(b / GB)} GB`;
 const cardRuns = (gpu) => Boolean(gpu && gpu.driver >= 551 && gpu.memory >= 4 * GB * 0.95);
-const readObj = (file) => { const v = readJson(file, {}); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; };
-const sizeOf = (file) => { try { const s = fs.statSync(file); return s.isFile() ? s.size : -1; } catch { return -1; } };
+const readObjAsync = async (file) => {
+  try {
+    const v = parseJson(await fs.promises.readFile(file, 'utf8'), {});
+    return isObj(v) ? v : {};
+  } catch { return {}; }
+};
+const sizeOfAsync = (file) => fs.promises.stat(file).then((s) => (s.isFile() ? s.size : -1), () => -1);
+const isExecBinAsync = async (file, plat) => {
+  if ((await sizeOfAsync(file)) <= 0) return false;
+  if (plat === 'win32' || process.platform === 'win32') return true;
+  return fs.promises.access(file, fs.constants.X_OK).then(() => true, () => false);
+};
+const existsAsync = (file) => fs.promises.access(file).then(() => true, () => false);
 const runProgram = (file, args, { signal, timeout = 0, env } = {}) => new Promise((res, rej) => {
   cp.execFile(file, args, { windowsHide: true, encoding: 'utf8', signal, timeout, maxBuffer: MB, ...(env ? { env } : {}) }, (e, out) => (e ? rej(e) : res(String(out || ''))));
 });
@@ -100,8 +111,8 @@ function defaultFolder({ platform = process.platform, env = process.env, home = 
 
 const pointerFile = (where) => path.join(path.dirname(defaultFolder(where)), 'speech-folder.json');
 async function knownFolder(where) {
-  const { folder } = readObj(pointerFile(where));
-  return typeof folder === 'string' && !isUncPath(folder) && path.isAbsolute(folder) && fs.existsSync(path.join(folder, RECORD)) ? folder : defaultFolder(where);
+  const { folder } = await readObjAsync(pointerFile(where));
+  return typeof folder === 'string' && !isUncPath(folder) && path.isAbsolute(folder) && await existsAsync(path.join(folder, RECORD)) ? folder : defaultFolder(where);
 }
 const folderIn = (picked) => (/^(entomatica speech|speech)$/i.test(path.basename(picked)) || fs.existsSync(path.join(picked, RECORD)) ? picked : path.join(picked, 'Entomatica Speech'));
 const programFolder = (folder, id) => path.join(folder, 'programs', `${id}-${TAG}`);
@@ -115,11 +126,21 @@ const isExecBin = (file, platform) => {
 };
 
 async function installedIn(folder) {
-  const rec = readObj(path.join(folder, RECORD)), listed = (k) => (Array.isArray(rec[k]) ? rec[k] : []);
-  return {
-    programs: Object.keys(PROGRAMS).filter((id) => listed('programs').includes(`${id}-${TAG}`) && isExecBin(programFile(folder, id, 'parakeet'), PROGRAMS[id].platform) && isExecBin(programFile(folder, id, 'local'), PROGRAMS[id].platform)),
-    models: Object.keys(MODELS).filter((id) => listed('models').includes(fileOf(MODELS[id])) && sizeOf(modelFile(folder, id)) === MODELS[id].size),
-  };
+  const rec = await readObjAsync(path.join(folder, RECORD)), listed = (k) => (Array.isArray(rec[k]) ? rec[k] : []);
+  const progList = listed('programs'), modelList = listed('models');
+  const [programs, models] = await Promise.all([
+    Promise.all(Object.keys(PROGRAMS).filter((id) => progList.includes(`${id}-${TAG}`)).map(async (id) => {
+      const [a, b] = await Promise.all([
+        isExecBinAsync(programFile(folder, id, 'parakeet'), PROGRAMS[id].platform),
+        isExecBinAsync(programFile(folder, id, 'local'), PROGRAMS[id].platform),
+      ]);
+      return a && b ? id : null;
+    })),
+    Promise.all(Object.keys(MODELS).filter((id) => modelList.includes(fileOf(MODELS[id]))).map(async (id) => (
+      (await sizeOfAsync(modelFile(folder, id))) === MODELS[id].size ? id : null
+    ))),
+  ]);
+  return { programs: programs.filter(Boolean), models: models.filter(Boolean) };
 }
 
 function needs(setup, have) {
@@ -167,7 +188,7 @@ async function download(entry, to, { signal, onBytes = () => {}, open = openUrl 
     }
     await flush(); await file.close(); file = undefined;
     if (got !== entry.size || hash.digest('hex') !== entry.sha256) throw new Error(`${fileOf(entry)} from ${from} is not the file expected, so it was thrown away`);
-    await fs.promises.rename(part, to);
+    await moveFolder(part, to);
   } catch (err) {
     if (signal.aborted) throw Object.assign(new Error('Cancelled'), { name: 'AbortError' });
     if (stalled.signal.aborted) throw new Error(`${from} stopped sending. Check the connection and try again`);
@@ -187,8 +208,12 @@ async function clearHalfDone(folder) {
       if (pid && !running(Number(pid))) await fs.promises.rm(path.join(folder, inner, name), { recursive: true, force: true }).catch(() => {});
     }
   }
+  // A whole archive is there only while it is unpacked. One nobody is unpacking was left by a closed window.
+  if ((await fs.promises.readdir(path.join(folder, 'programs')).catch(() => [])).some((name) => name.endsWith('.new'))) return;
+  for (const entry of Object.values(PROGRAMS)) await fs.promises.rm(path.join(folder, 'downloads', fileOf(entry)), { force: true }).catch(() => {});
 }
 
+// Tried again for a while: a virus scanner may hold what was just written.
 async function moveFolder(from, to) {
   for (let i = 0; ; i++) {
     try { return await fs.promises.rename(from, to); } catch (err) {
@@ -214,7 +239,7 @@ async function unpack(id, archive, folder, { signal, run, env = process.env }) {
     await run(tar, [tarFlag, archive, '-C', next], { signal, env: speechEnv(tar, env, platform) });
     for (const provider of ['parakeet', 'local']) {
       const inside = path.join(next, path.relative(to, programFile(folder, id, provider)));
-      if (sizeOf(inside) <= 0) throw new Error(`${path.basename(inside)} is not in ${path.basename(archive)}`);
+      if ((await sizeOfAsync(inside)) <= 0) throw new Error(`${path.basename(inside)} is not in ${path.basename(archive)}`);
       if (platform !== 'win32') {
         try { await fs.promises.chmod(inside, 0o755); } catch { /* ignore */ }
       }
@@ -226,16 +251,17 @@ async function unpack(id, archive, folder, { signal, run, env = process.env }) {
 
 async function install(setup, { folder, signal, onProgress = () => {}, open, run = runProgram, where, ownModel, system }) {
   if (typeof folder !== 'string' || isUncPath(folder) || !path.isAbsolute(folder)) throw new Error('The folder must be a local full path');
+  if (signal?.aborted) throw Object.assign(new Error('Cancelled'), { name: 'AbortError' });
   await clearHalfDone(folder);
   const have = await installedIn(folder), need = needs(setup, have), free = await freeSpace(folder);
-  if (free !== undefined && free < need.room + 200 * MB) throw new Error(`There is not enough room in ${folder}: it needs ${(need.room / GB).toFixed(1)} GB and ${(free / GB).toFixed(1)} GB is free`);
+  if (need.room && free !== undefined && free < need.room + 200 * MB) throw new Error(`There is not enough room in ${folder}: it needs ${(need.room / GB).toFixed(1)} GB and ${(free / GB).toFixed(1)} GB is free`);
   await fs.promises.mkdir(folder, { recursive: true });
   let before = 0;
   const bytes = (what) => (got) => onProgress({ what, got: before + got, total: need.download });
-  const note = (key, value) => {
-    const file = path.join(folder, RECORD), rec = readObj(file);
+  const note = async (key, value) => {
+    const file = path.join(folder, RECORD), rec = await readObjAsync(file);
     rec.version = 1; rec[key] = [...new Set([...(Array.isArray(rec[key]) ? rec[key] : []), value])];
-    writeJsonAtomic(file, rec, 2);
+    await writeJsonAtomicAsync(file, rec, 2);
   };
   if (setup.program && !have.programs.includes(setup.program)) {
     const entry = PROGRAMS[setup.program], archive = path.join(folder, 'downloads', fileOf(entry));
@@ -248,14 +274,14 @@ async function install(setup, { folder, signal, onProgress = () => {}, open, run
       await fs.promises.rm(archive, { force: true }).catch(() => {});
       await fs.promises.rmdir(path.dirname(archive)).catch(() => {});
     }
-    note('programs', `${setup.program}-${TAG}`);
+    await note('programs', `${setup.program}-${TAG}`);
   }
   if (setup.model && !have.models.includes(setup.model)) {
     const entry = MODELS[setup.model];
     await download(entry, modelFile(folder, setup.model), { signal, open, onBytes: bytes(entry.name) });
-    note('models', fileOf(entry));
+    await note('models', fileOf(entry));
   }
-  writeJsonAtomic(pointerFile(where), { folder }, 2);
+  await writeJsonAtomicAsync(pointerFile(where), { folder }, 2);
   return settingsFor(setup, folder, { ownModel, system });
 }
 

@@ -88,6 +88,8 @@
       c.buf.length = 0; c.bufBytes = 0; c.bufDropped = false;
       c.term.write(dropped ? TRUNC_NOTICE + chunk : chunk);
     };
+    // xterm parses what it is given later: a new size waits for the output drawn for the old one.
+    const resizeTerm = (c, cols, rows) => { flushBuf(c); c.term.write('', () => { if (!c.disposed && c.term && (c.term.cols !== cols || c.term.rows !== rows)) c.term.resize(cols, rows); }); };
     const write = (c, data) => {
       if (!data) return;
       c.buf.push(data); c.bufBytes += data.length;
@@ -177,7 +179,7 @@
       return c;
     };
     const MSG = Object.assign(Object.create(null), {
-      cardTermSize: (c, m) => { if (!c.term || !(m.cols >= 1 && m.rows >= 1)) return; c.cols = m.cols; c.rows = m.rows; if (c.term.cols !== m.cols || c.term.rows !== m.rows) c.term.resize(m.cols, m.rows); if (c.state === 'connecting') { c.state = 'live'; c.term.options.disableStdin = false; } status(c, `Live · ${m.cols}×${m.rows}`); },
+      cardTermSize: (c, m) => { if (!c.term || !(m.cols >= 1 && m.rows >= 1)) return; c.cols = m.cols; c.rows = m.rows; resizeTerm(c, m.cols, m.rows); if (c.state === 'connecting') { c.state = 'live'; c.term.options.disableStdin = false; } status(c, `Live · ${m.cols}×${m.rows}`); },
       cardTermHistory: (c, m) => { if (typeof m.data === 'string') write(c, m.data); },
       cardTermData: (c, m) => { if (typeof m.data === 'string') write(c, m.data); },
       cardTermExit: (c, m) => { c.state = 'ended'; if (c.term) c.term.options.disableStdin = true; status(c, Number.isInteger(m.code) ? `The session ended with exit ${m.code}` : 'The session ended'); },

@@ -13,7 +13,7 @@ const agyPanels = () => commandAtLeast("0.13.0"), codexPanels = () => commandAtL
 const agyLive = (t) => t.provider === "antigravity" && t.place === "panel" && isRunning(t) && !t.ticket;
 const codexPanelTask = (t) => t.provider === "codex" && t.place === "panel" && codexPanels();
 const codexLive = (t) => codexPanelTask(t) && isRunning(t) && !t.ticket;
-const grokPanels = () => commandAtLeast("0.15.0") && typeof state.grokPanel === "string" && !!state.grokPanel;
+const grokPanels = () => commandAtLeast("0.22.0") && typeof state.grokPanel === "string" && !!state.grokPanel;
 const grokPanelTask = (t) => t.provider === "grok" && t.place === "panel" && grokPanels();
 const grokLive = (t) => grokPanelTask(t) && isRunning(t) && !t.ticket;
 
@@ -293,8 +293,8 @@ function cardActions(t, full) {
     [canReview, rest, () => act("Since my last review", "reviewOpen", "Open what it changed since you last marked it reviewed, in one read-only tab where you can leave notes for it. The first time, that is everything.", "b-sec", undefined, { title: t.title })],
     [canReview, rest, () => act("Review diff with…", "reviewDiffWith", "Pick a model to review its diff. A read-only task is added after you confirm, and starts only when you start it.", "b-sec", undefined, { title: t.title })],
   ]);
-  if (t.isolated && !(c && c.has_branch === false) && typeof BoardPr === "object" && BoardPr.openCreate) {
-    const pr = button("Create pull request…", (e) => { e.stopPropagation(); BoardPr.openCreate(t.n); }, "Open a pull request from its branch. A form shows the title, the base branch and its commits first; it pushes only if you tick Push, and creates nothing until you press Create.", "b-sec");
+  if (t.isolated && !(c && c.has_branch === false) && ((typeof ensurePr === "function") || (typeof BoardPr === "object" && BoardPr.openCreate))) {
+    const pr = button("Create pull request…", (e) => { e.stopPropagation(); if (typeof ensurePr === "function") ensurePr((p) => p.openCreate(t.n)); else BoardPr.openCreate(t.n); }, "Open a pull request from its branch. A form shows the title, the base branch and its commits first; it pushes only if you tick Push, and creates nothing until you press Create.", "b-sec");
     pr.dataset.cardAction = "prCreate"; pr.dataset.focusKey = `act:${t.id}:Create pull request`; rest.push(pr);
   }
   pushAll([
@@ -359,7 +359,9 @@ function openTargetMenu(target, at, back, guard = false) {
   openMenu(title || found.hit, cardMenuItems(found.t), { at, back: back || (active && active !== document.body && found.hit.contains(active) ? active : title || found.hit), label: `Actions for ${found.t.title}` });
   if (openMenuEl) openMenuEl.dataset.task = found.t.id; return true;
 }
-document.addEventListener("contextmenu", (e) => { if (openMenuEl?.contains(e.target)) return e.preventDefault(); if (partOn("keys.menu") && !typingInBox(e.target) && !selectionOn(e.target) && openTargetMenu(e.target, e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : null, null, true)) e.preventDefault(); });
+// On selected text, a card's terminal included, the editor's own menu comes, which has Copy.
+const terminalSelection = (node) => !!node?.closest?.(".xterm")?.querySelector(".xterm-selection > *");
+document.addEventListener("contextmenu", (e) => { if (openMenuEl?.contains(e.target)) return e.preventDefault(); if (!terminalSelection(e.target) && partOn("keys.menu") && !typingInBox(e.target) && !selectionOn(e.target) && openTargetMenu(e.target, e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : null, null, true)) e.preventDefault(); });
 document.addEventListener("keydown", (e) => { if (!e.defaultPrevented && !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && document.activeElement && !typingInBox(document.activeElement) && openTargetMenu(document.activeElement, null, document.activeElement)) e.preventDefault(); });
 
 // ---- Chips, summaries, watches, delivery & nowBlocks --------------------------------------------
@@ -381,8 +383,8 @@ function noticeChips(t) {
   if (t.state === "done" && t.grade && grading() && partOn("card.grade")) chips.push(asPart("card.grade", t.grade === "pass" ? chipEl("Pass", "ok", "You graded this task Pass") : chipEl("Miss", "err", "You graded this task Miss")));
   if (partOn("card.pr") && typeof BoardPr === "object") chips.push(...BoardPr.chips(t).slice(0, 1).map((chip) => asPart("card.pr", chip)));
   if (t.state !== "done" && !state.finishing?.[t.id]) {
-    const finLog = state.finishLogs?.[t.id], finFact = detailOf(t)?.finish;
-    if (finLog?.ok === false || finFact?.ok === false) chips.push(keepChip(asPart("card.finishStopped", chipEl("Finish stopped", "err", String(finFact?.text || finLog?.error || "The last Finish stopped.").split(/\r?\n/)[0]))));
+    const stopped = finishStopped(t);
+    if (stopped) chips.push(keepChip(asPart("card.finishStopped", chipEl("Finish stopped", "err", stopped.text.split(/\r?\n/)[0]))));
     const cf = conflictOf(t);
     if (cf) {
       const mainFiles = Array.isArray(cf.conflicts_with_main) ? cf.conflicts_with_main : [], peers = Array.isArray(cf.conflicts_with) ? cf.conflicts_with : [], onto = state.conflicts?.onto || "main";
@@ -396,10 +398,21 @@ const modeMarks = (t, draw) => [
   t.goalMode && asPart("card.goal", draw("Goal", t.provider === "codex" ? "Starts with Codex’s native Goal mode active in Codex’s panel" : "Starts with /goal so Antigravity keeps working until the objective is complete")),
   t.swarmMode && asPart("card.swarm", draw("Swarm", "Starts with /swarm so Antigravity coordinates named workers and a verifier")),
 ].filter(Boolean);
+function addonCardBadges(t) {
+  if (!partOn("card.addonBadges") || !Array.isArray(state.addonSlots) || !state.addonSlots.length) return [];
+  const out = [];
+  for (const s of state.addonSlots) {
+    if (!s || s.mount !== "card.badge" || String(s.taskId) !== t.id || s.descriptor?.kind !== "badge") continue;
+    const d = s.descriptor;
+    const tone = d.tone === "ok" || d.tone === "warn" ? d.tone : (d.tone === "error" ? "err" : "");
+    out.push(asPart("card.addonBadges", chipEl(d.text, `addon-badge${tone ? " " + tone : ""}`, d.tooltip || d.text)));
+  }
+  return out;
+}
 function cardChips(t, notes = noticeChips(t)) {
   const next = continuedNext(t), doc = next && docName(next.handoff), was = typeof next?.from?.account === "string" ? next.from.account : "";
   return [
-    asPart("card.number", chipEl(`#${t.id}`, "", `Task ${t.id}`)), ...notes, keepChip(asPart("card.openedBy", openedUnderChip(t))),
+    asPart("card.number", chipEl(`#${t.id}`, "", `Task ${t.id}`)), ...notes, ...addonCardBadges(t), keepChip(asPart("card.openedBy", openedUnderChip(t))),
     waiting(t) && asPart("card.waitsFor", chipEl(`Waits for ${numbered(waitsFor(t))}`, "", "It can start once each of these is done")),
     next && asPart("card.newConversation", chipEl("Continues in a new conversation", "", [`Its next start is a new conversation${next.mode === "switch" ? ` on another sign-in${was ? `, not ${was}` : ""}` : ""},`, doc ? `given the handoff doc ${doc}.` : "given its last answer.", "Nothing starts until you press Start."].join(" "))),
     t.isolated && asPart("card.worktree", chipEl("Worktree", "", `Its own branch ${t.branch}, in ${t.worktree}`)),
@@ -407,7 +420,7 @@ function cardChips(t, notes = noticeChips(t)) {
     t.place !== "terminal" && asPart("card.place", chipEl(placeWords(t), "", t.place === "held" ? "The command keeps this session running when its terminal or the editor closes" : `It opens as a conversation in ${panelName(t)}`)),
     t.attempt > 1 && asPart("card.attempt", chipEl(`Attempt ${t.attempt}`)),
     t.unread && asPart("card.messages", chipEl(`${t.unread} message${t.unread === 1 ? "" : "s"}`, "warn", "Left for this task and not read by it yet")),
-    t.permission === "bypass" ? keepChip(asPart("card.bypass", chipEl(permissionName(t.provider, "bypass"), "warn", "This task was set to skip the provider’s permission prompts")))
+    t.permission === "bypass" ? keepChip(asPart("card.bypass", chipEl(permissionName(t.provider, "bypass"), "warn bypass", "This task was set to skip the provider’s permission prompts")))
       : t.permission && asPart("card.permission", chipEl(permissionName(t.provider, t.permission), "", permissionAbout(t.provider, t.permission) || "Its permission mode")),
   ].filter(Boolean);
 }
@@ -470,17 +483,29 @@ function conflictRadarView(t) {
   const onto = state.conflicts?.onto || "main", mainFiles = Array.isArray(cf.conflicts_with_main) ? cf.conflicts_with_main : [], peers = Array.isArray(cf.conflicts_with) ? cf.conflicts_with : [];
   if (!mainFiles.length && !peers.length) return null;
   const lines = [mainFiles.length && `Conflicts with ${onto}: ${mainFiles.join(", ")}`, peers.length && `May conflict with ${peers.map((p) => `#${p.id} (${(p.files || []).join(", ")})`).join("; ")}`].filter(Boolean);
-  const canResolve = mainFiles.length > 0 && t.state !== "done" && (!!t.sessionId || renderOwnSet.has(t.id));
+  // Not while its session resolves them already: this would stop that session and begin again.
+  const canResolve = mainFiles.length > 0 && !state.pendingFinishes?.[t.id] && t.state !== "done" && (!!t.sessionId || renderOwnSet.has(t.id));
   return el("div", { cls: "finish-stop" },
     el("p", { cls: mainFiles.length ? "ln err" : "ln warn" }, icon("alert"), el("span", { text: mainFiles.length ? `Merge conflict radar (${onto})` : "Pairwise conflict radar" })),
     mutedP(lines.join(" · ")),
     canResolve && el("div", { cls: "acts" }, taskAction(t, "Resolve conflicts", "resolveConflicts", `Commit loose work, mark ${onto} conflicts in this worktree, send them to this card’s own conversation, and auto-finish once committed`, "b-pri", "send")));
 }
 const REMOTE_FINISH_RE = /unrelated (?:git )?histories|while pushing|refused the push|could not fetch|follows no branch on a remote|non-fast-forward|protected branch/i;
+// Whether the conflict that stopped a Finish is fixed: the radar, read after that stop, finds all of the
+// project's branch in the task's. It counts 0 and 0 when git could not, so the task's own commits have to be there.
+function conflictFixed(t, text, at) {
+  const row = conflictOf(t), radar = state.conflicts;
+  return !!row && radar.at > at && row.ahead > 0 && row.behind === 0 && text.includes(`: ${radar.onto} and entomatica/${t.id} changed the same places`);
+}
+// What the last Finish said when it stopped. Null when nothing stopped, while the task's own session resolves
+// the conflict that did and Finish waits for that, and once it is fixed: a card that still showed it would have
+// a new conversation sent to fix what is fixed, or is being fixed.
 function finishStopped(t) {
+  if (state.pendingFinishes?.[t.id]) return null;
   const fact = detailOf(t)?.finish, log = state.finishLogs?.[t.id], kept = fact?.ok === false && typeof fact.text === "string" ? fact.text.trim() : "";
   const seen = log?.ok === false ? [log.error, log.text].map((s) => (typeof s === "string" ? s.trim() : "")).find(Boolean) || "" : "";
-  return kept || seen ? { text: kept || seen, at: (kept && fact.at) || (seen && log.at) || 0, kept: !!kept, remote: !!seen && log.canFinishLocal === true, noBranch: !!seen && log.canMarkDone === true } : null;
+  const text = kept || seen, at = (kept && fact.at) || (seen && log.at) || 0;
+  return text && !conflictFixed(t, text, at) ? { text, at, kept: !!kept, remote: !!seen && log.canFinishLocal === true, noBranch: !!seen && log.canMarkDone === true } : null;
 }
 function finishStopView(t) {
   const stopped = finishStopped(t);
@@ -533,7 +558,7 @@ function openCarryOn(t, from = "") {
   start.title = ""; start.value = starts.some(([v]) => v === from) ? from : starts[0][0];
   const startNote = mutedP(""), syncStart = () => { startNote.textContent = starts.find(([v]) => v === start.value)?.[2] || ""; };
   start.addEventListener("change", syncStart); syncStart();
-  let suggested = null, touched = false, dlgObj = null, af = null;
+  let suggested = null, touched = false, modelPicked = false, dlgObj = null, af = null;
   const same = () => af.providerOf() === t.provider, initProvider = PROVIDER_NAMES[t.provider] ? t.provider : AGENT_PROVIDERS[0][0], initSame = initProvider === t.provider;
   const go = button("Carry on", () => { const v = af.values(), next = suggested !== null && same() && !af.inCodexPanel() && v.account === suggested; dlgObj.close(); send("carryOn", { id: t.n, attempt: t.runs, state: t.state, choice: { from: start.value, ...v, ...(next ? { next: true } : {}) } }); }, live ? "End its session and start the new conversation. You confirm first." : "Start the new conversation", "b-pri");
   const handoff = isRunning(t) && button("Ask it for a handoff first", () => { dlgObj.close(); send("writeHandoff", { id: t.n }); }, "Ask its session to write a handoff doc in docs/handoffs. It is typed in when the session waits at its prompt, or left for it to read. Open Carry on… again once it is written.", "b-sec");
@@ -543,7 +568,7 @@ function openCarryOn(t, from = "") {
     const to = m.next && typeof m.next.account === "string" && m.provider === t.provider && [...af.provider.options].some((o) => o.value === signInValue(t.provider, m.next.account)) ? m.next : null;
     if (m.unknown) room.textContent = "It stopped at a usage limit. Which account has room could not be read.";
     else if (to) { suggested = to.account; if (!touched) { af.setChoice(t.provider, to.account); af.fillAccounts(false); } room.textContent = `It stopped at a usage limit. ${to.called || choiceLabel(to.account)} has room.`; }
-    else { room.textContent = `It stopped at a usage limit, and no other ${PROVIDER_NAMES[t.provider]} account can take it now${passed.length ? ` (${passed.join("; ")})` : ""}. ${m.smaller?.why || "Another agent may."}`; if (m.smaller?.model && !touched && same()) { af.model.value = m.smaller.model; af.menu.sync(); } }
+    else { room.textContent = `It stopped at a usage limit, and no other ${PROVIDER_NAMES[t.provider]} account can take it now${passed.length ? ` (${passed.join("; ")})` : ""}. ${m.smaller?.why || "Another agent may."}`; if (m.smaller?.model && !touched && !modelPicked && same()) { af.model.value = m.smaller.model; af.menu.sync(); } }
     room.title = passed.join("\n");
   };
   ({ dlgObj, af } = mountAgentDialog("task-editor carry-on", `Carry on #${t.id}`, `Carry on ${t.title}`, [handoff, button("Cancel", () => dlgObj.close(), "Close and change nothing.", "b-sec"), go],
@@ -551,6 +576,7 @@ function openCarryOn(t, from = "") {
       keep: { provider: t.provider, account: t.account, effort: t.effort, permission: t.permission, place: t.place }, unset: { model: !t.model, effort: !t.effort, permission: !t.permission },
       providerTip: "Which agent and signed-in account go on with it.", modelTip: "Type a custom model ID.", effortTip: "How hard the model thinks before answering. Higher effort gives deeper reasoning at higher usage cost." },
     { onProvider: () => { touched = true; const s = same() ? t : providerStart(af.providerOf()); af.agentPicked({ ...s, account: af.accountOf() }); }, onAccount: () => { touched = true; }, onClose: () => { if (carryForm?.take === take) carryForm = null; } }));
+  af.model.addEventListener("input", () => { modelPicked = true; });
   dlgObj.dlg.append(el("div", { cls: "form" }, room, field("Start from", start, startNote), el("div", { cls: "cmp-grid" }, af.fields), af.modelLine),
     mutedP([live ? "Its session is ended first. You confirm that." : !freeSlot() && `All ${state.limit} slots are in use, so it waits in Queued.`, t.schedule && "Its scheduled start is cancelled.", "Its old conversation is kept and is not copied."].filter(Boolean).join(" ")));
   carryForm = { id: t.id, take }; dlgObj.open(); start.focus(); if (limited && usageOn()) send("carryOnNext", { id: t.n });
@@ -703,18 +729,18 @@ function cardActsEl(t) {
   const { main, card: cardBtns, stop } = cardActions(t, true);
   return el("div", { cls: "acts" }, main, stopInRow(t) ? stop : null, cardBtns, el("span", { cls: "sp" }), el("span", { cls: "acts-end" }, moreButton(t, true), stopInRow(t) ? null : stop));
 }
-function cardSectionSpecs(t) {
+function cardSectionSpecs(t, sSig = summarySig(t)) {
   const id = t.id, det = detailOf(t) || {}, dRev = detailRevs.get(id) || 0, cRev = changesRevs.get(id) || 0;
   const prRev = typeof BoardPr === "object" ? BoardPr.rev(id) || 0 : 0, goalData = state.goals?.[id] || det.goal || null;
   const B = typeof BoardCardBadges === "object" ? BoardCardBadges : null;
   const sec = (key, title, body, part) => { const s = cardSection(key, title ? (typeof title === "string" ? el("h3", { text: title }) : title) : null, body); return part ? cardPart(part, s, t) : s; };
-  const sSig = summarySig(t);
   const mainSpecs = [
     { key: "goal", sig: `${rawHash(goalData)}|d${dRev}|p${partValue("open.goal")}`, build: () => { const pg = goalData && typeof BoardGoalBadge === "object" && BoardGoalBadge.parseGoalFact ? BoardGoalBadge.parseGoalFact(goalData) : null; return pg && BoardGoalBadge.renderGoalBadge ? sec("goal", "Goal", BoardGoalBadge.renderGoalBadge(pg, { controls: true, onAction: (action) => send(action, { id, objective: pg.objective }) }), "open.goal") : null; } },
     { key: "context", sig: `d${dRev}|${t.state}|${t.runs}|${t.provider}|${partValue("open.contextWarm")}|${partValue("open.contextHot")}`, build: () => (B?.renderContextWarmth ? B.renderContextWarmth(det.context_budget || (det.context && (typeof det.context.percent === "number" || det.context.tier) ? det.context : null), { warmAt: partValue("open.contextWarm"), hotAt: partValue("open.contextHot"), onCarryOn: mayCarryOn(t) ? () => openCarryOn(renderTasksById.get(id) || t) : undefined }) : null) },
     { key: "now", sig: `${sSig}|d${dRev}|c${cRev}|${state.codexPanel || ""}|${state.grokPanel || ""}`, build: () => sec("now", "Now", nowBlocks(t)) },
-    { key: "run", sig: `ag${BoardAgents.has(id) ? 1 : 0}|p${partValue("open.subtasks")}`, build: () => sec("run", "Agents and subtasks", BoardAgents.section(t), "open.subtasks") },
-    { key: "activityStrip", sig: `d${dRev}|p${partValue("open.activityStrip")}`, build: () => { const st = B?.renderActivityStrip?.(det.activity_strip, det.child_lanes, { onOpenTask: (kidId) => openCard(String(kidId)) }); return st ? sec("activityStrip", "Activity strip", st, "open.activityStrip") : null; } },
+    { key: "run", sig: `ag${BoardAgents.has(id) || renderKidsByParent.has(id) ? 1 : 0}|p${partValue("open.subtasks")}`, build: () => sec("run", "Subtasks", BoardAgents.section(t), "open.subtasks") },
+    { key: "processes", sig: `${t.runs > 0 ? 1 : 0}|p${partValue("open.processes")}`, build: () => BoardAgents.watchProcs(sec("processes", "Processes", t.runs > 0 && BoardAgents.procSection(id), "open.processes")) },
+    { key: "activityStrip", sig: `d${dRev}|p${partValue("open.activityStrip")}`, build: () => { const st = B?.renderActivityStrip?.(det.activity_strip, [], { onOpenTask: (kidId) => openCard(String(kidId)) }); return st ? sec("activityStrip", "Activity strip", st, "open.activityStrip") : null; } },
     { key: "reply", sig: `${t.reply || ""}|${t.state}|${t.attention}|d${dRev}|p${partValue("open.reply")}`, build: () => { const r = t.reply && !(isRunning(t) && t.attention === "asked") && el("div", { cls: "reply quote", text: `↩ ${t.reply}`, title: "The last thing it said" }); return sec("reply", "Latest reply", [isRunning(t) && B?.renderPartialReply?.(det.partial_reply), r], "open.reply"); } },
     { key: "terminal", sig: `${cardShowsTerminal(t) ? 1 : 0}|${agyLive(t) ? 1 : 0}|${codexLive(t) ? 1 : 0}|${grokLive(t) ? 1 : 0}|${cardTermOn(t) ? 1 : 0}|${cardTermFellBack.get(id) || ""}|${t.attempt}|${partValue("open.screen")}|${rawHash(cardTermSettings())}`, build: () => sec("terminal", agyLive(t) || codexLive(t) || grokLive(t) ? panelName(t) : "Terminal", terminalView(t)) },
     { key: "work", sig: `${t.isolated ? 1 : 0}|${t.state}|${t.updatedAt}|c${cRev}|d${dRev}|l${openLoose.has(id) ? 1 : 0}|p${partValue("open.work")}`, build: () => sec("work", "What changed", changesView(t), "open.work") },
@@ -749,79 +775,67 @@ function reconcileCardSpecs(container, specs, cache, end = null) {
     cache.set(sp.key, { sig: sp.sig, node });
   }
   for (const k of [...cache.keys()]) if (!nextKeys.has(k)) { cache.delete(k); changed = true; }
-  const kept = new Set(desired);
-  let cur = container.firstChild;
-  while (cur && cur !== end) { const nx = cur.nextSibling; if (!kept.has(cur)) cur.remove(); cur = nx; }
-  cur = container.firstChild;
-  for (const w of desired) { if (cur === w) cur = cur.nextSibling; else container.insertBefore(w, cur || end); }
+  reconcileChildren(container, desired, null, end);
   return changed;
 }
-function card(t, opts = {}) {
-  const agent = BoardAgents.card(t); if (agent) return agent;
-  const { brief = false, nohead = false, pager = null, pagerSig = "" } = opts, column = columnOf(t), tree = taskTreeInfo(t);
-  const head = cardHeadEl(t, { nohead, pager }), lineNode = statusLineEl(statusLine(t), null), acts = cardActsEl(t);
-  const node = el("div", { cls: "card d", data: { task: t.id, status: column, provider: providerKey(t), ...(tree?.rootId ? { treeRoot: tree.rootId, ...(tree.tone >= 0 ? { treeTone: String(tree.tone) } : {}) } : {}) } }, head, lineNode, acts);
-  noteVisibleCard(t);
-  const { mainSpecs, extraSpecs } = cardSectionSpecs(t);
-  const mainCache = new Map(), extraCache = new Map();
-  const body = el("div", { cls: "d-body" });
-  reconcileCardSpecs(body, brief ? mainSpecs : [...mainSpecs, ...extraSpecs], mainCache);
-  let moreEl = null, extraBody = null;
-  if (brief) {
-    extraBody = el("div", { cls: "d-body" });
-    reconcileCardSpecs(extraBody, extraSpecs, extraCache);
-    if (extraBody.childNodes.length) {
-      moreEl = withToggle(el("details", { cls: "more" }, el("summary", { title: "Expand or collapse this card’s full prompt, turn history, activity log, timeline, and technical details." }, icon("right"), el("span", { text: "Prompt and details" })), extraBody), briefOpen, t.id);
-      body.append(moreEl);
-    }
-  }
-  node.append(body);
-  eaCardTools(node, t, acts);
-  const dRev = detailRevs.get(t.id) || 0, cRev = changesRevs.get(t.id) || 0, prRev = typeof BoardPr === "object" ? BoardPr.rev(t.id) || 0 : 0;
-  const sSig = summarySig(t);
-  node._cardState = {
-    brief, nohead, head, lineNode, acts, body, moreEl, extraBody, mainCache, extraCache,
-    headSig: `${sSig}|${nohead ? 1 : 0}|${pagerSig}|d${dRev}|c${cRev}|pr${prRev}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}`,
-    lineSig: `${rawHash(statusLine(t))}`,
-    actsSig: `${sSig}|d${dRev}|c${cRev}|pr${prRev}|${state.codexPanel || ""}|${state.grokPanel || ""}`,
-  };
-  return node;
-}
-function patchOpenCard(node, t, opts = {}) {
-  const st = node?._cardState;
-  const { brief = false, nohead = false, pager = null, pagerSig = "" } = opts;
-  if (!st || node.classList.contains("ag-card") || st.brief !== brief || st.nohead !== nohead) return false;
-  const tree = taskTreeInfo(t), column = columnOf(t);
+const setCardMeta = (node, t, column, tree) => {
   node.dataset.status = column; node.dataset.provider = providerKey(t);
   if (tree?.rootId) { node.dataset.treeRoot = tree.rootId; if (tree.tone >= 0) node.dataset.treeTone = String(tree.tone); else delete node.dataset.treeTone; }
   else { delete node.dataset.treeRoot; delete node.dataset.treeTone; }
-  noteVisibleCard(t);
+};
+const briefMoreEl = (extraBody, id) => withToggle(el("details", { cls: "more" }, el("summary", { title: "Expand or collapse this card’s full prompt, turn history, activity log, timeline, and technical details." }, icon("right"), el("span", { text: "Prompt and details" })), extraBody), briefOpen, id);
+const cardHeaderSigs = (t, sSig, nohead, pagerSig, tree) => {
   const dRev = detailRevs.get(t.id) || 0, cRev = changesRevs.get(t.id) || 0, prRev = typeof BoardPr === "object" ? BoardPr.rev(t.id) || 0 : 0;
-  const sSig = summarySig(t);
-  const headSig = `${sSig}|${nohead ? 1 : 0}|${pagerSig}|d${dRev}|c${cRev}|pr${prRev}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}`;
-  if (headSig !== st.headSig) { st.headSig = headSig; const next = cardHeadEl(t, { nohead, pager }); st.head.replaceWith(next); st.head = next; }
-  const line = statusLine(t), lineSig = rawHash(line);
-  if (lineSig !== st.lineSig) { st.lineSig = lineSig; const next = statusLineEl(line, null); st.lineNode.replaceWith(next); st.lineNode = next; }
-  const actsSig = `${sSig}|d${dRev}|c${cRev}|pr${prRev}|${state.codexPanel || ""}|${state.grokPanel || ""}`;
-  let actsChanged = false;
-  if (actsSig !== st.actsSig) { st.actsSig = actsSig; actsChanged = true; const next = cardActsEl(t); st.acts.replaceWith(next); st.acts = next; }
-  const { mainSpecs, extraSpecs } = cardSectionSpecs(t);
-  let secChanged = false;
-  if (brief) {
-    secChanged = reconcileCardSpecs(st.body, mainSpecs, st.mainCache, st.moreEl && st.moreEl.parentNode === st.body ? st.moreEl : null);
-    if (!st.extraBody) st.extraBody = el("div", { cls: "d-body" });
-    if (reconcileCardSpecs(st.extraBody, extraSpecs, st.extraCache)) secChanged = true;
-    if (st.extraBody.childNodes.length) {
-      if (!st.moreEl) {
-        st.moreEl = withToggle(el("details", { cls: "more" }, el("summary", { title: "Expand or collapse this card’s full prompt, turn history, activity log, timeline, and technical details." }, icon("right"), el("span", { text: "Prompt and details" })), st.extraBody), briefOpen, t.id);
-      } else { st.moreEl.open = briefOpen.has(t.id); }
-      if (st.moreEl.parentNode !== st.body || st.body.lastChild !== st.moreEl) st.body.append(st.moreEl);
-    } else if (st.moreEl) { st.moreEl.remove(); st.moreEl = null; }
-  } else {
-    secChanged = reconcileCardSpecs(st.body, [...mainSpecs, ...extraSpecs], st.mainCache);
+  return {
+    headSig: `${sSig}|${nohead ? 1 : 0}|${pagerSig}|d${dRev}|c${cRev}|pr${prRev}|${tree ? treeSig({ depth: 0, guides: [], ...tree }) : ""}`,
+    actsSig: `${sSig}|d${dRev}|c${cRev}|pr${prRev}|${state.codexPanel || ""}|${state.grokPanel || ""}`,
+  };
+};
+function syncBriefMore(st, t, extraSpecs) {
+  if (!st.extraBody) st.extraBody = el("div", { cls: "d-body" });
+  const secChanged = reconcileCardSpecs(st.extraBody, extraSpecs, st.extraCache);
+  let mutated = secChanged;
+  if (st.extraBody.childNodes.length) {
+    if (!st.moreEl) { st.moreEl = briefMoreEl(st.extraBody, t.id); mutated = true; }
+    else st.moreEl.open = briefOpen.has(t.id);
+    if (st.moreEl.parentNode !== st.body || st.body.lastChild !== st.moreEl) { st.body.append(st.moreEl); mutated = true; }
+  } else if (st.moreEl) { st.moreEl.remove(); st.moreEl = null; mutated = true; }
+  return { secChanged, mutated };
+}
+function card(t, opts = {}) {
+  const agent = BoardAgents.card(t); if (agent) return agent;
+  const { brief = false, nohead = false, pager = null, pagerSig = "" } = opts, sSig = opts.sSig ?? summarySig(t);
+  const line = statusLine(t), node = el("div", { cls: "card d", data: { task: t.id } });
+  const st = {
+    brief, nohead, head: cardHeadEl(t, { nohead, pager }), lineNode: statusLineEl(line, null), acts: cardActsEl(t),
+    body: el("div", { cls: "d-body" }), moreEl: null, extraBody: null, mainCache: new Map(), extraCache: new Map(),
+    headSig: "", lineSig: rawHash(line), actsSig: "",
+  };
+  node.append(st.head, st.lineNode, st.acts, st.body);
+  node._cardState = st;
+  patchOpenCard(node, t, { ...opts, sSig }, true);
+  return node;
+}
+function patchOpenCard(node, t, opts = {}, fresh = false) {
+  const st = node?._cardState, { brief = false, nohead = false, pager = null, pagerSig = "" } = opts;
+  if (!st || node.classList.contains("ag-card") || st.brief !== brief || st.nohead !== nohead) return false;
+  const tree = taskTreeInfo(t), sSig = opts.sSig ?? summarySig(t);
+  setCardMeta(node, t, columnOf(t), tree); noteVisibleCard(t);
+  const { headSig, actsSig } = cardHeaderSigs(t, sSig, nohead, pagerSig, tree);
+  let mutated = fresh, actsChanged = fresh;
+  if (fresh) { st.headSig = headSig; st.actsSig = actsSig; }
+  else {
+    if (headSig !== st.headSig) { st.headSig = headSig; const n = cardHeadEl(t, { nohead, pager }); st.head.replaceWith(n); st.head = n; mutated = true; }
+    const line = statusLine(t), lineSig = rawHash(line);
+    if (lineSig !== st.lineSig) { st.lineSig = lineSig; const n = statusLineEl(line, null); st.lineNode.replaceWith(n); st.lineNode = n; mutated = true; }
+    if (actsSig !== st.actsSig) { st.actsSig = actsSig; actsChanged = mutated = true; const n = cardActsEl(t); st.acts.replaceWith(n); st.acts = n; }
   }
+  const { mainSpecs, extraSpecs } = cardSectionSpecs(t, sSig);
+  let secChanged = reconcileCardSpecs(st.body, brief ? mainSpecs : [...mainSpecs, ...extraSpecs], st.mainCache, brief && st.moreEl?.parentNode === st.body ? st.moreEl : null);
+  if (brief) { const b = syncBriefMore(st, t, extraSpecs); secChanged ||= b.secChanged; mutated ||= b.mutated; }
+  if (secChanged) mutated = true;
   if (actsChanged || secChanged) { node.querySelector(".ea-strip")?.remove(); eaCardTools(node, t, st.acts); }
-  scrollDirty = true;
+  if (mutated && !fresh) scrollDirty = true;
   return true;
 }
 
@@ -883,7 +897,7 @@ function modelMenu(providerOf, input, effort, keepEffort = "", { keepFor = "", s
   }
   pick.addEventListener("change", () => { if (pick.value === SYNC_MODELS) { pick.value = showing; send("modelsSync", { provider: providerOf() }); return; } other = pick.value === OTHER_MODEL; if (!other) input.value = pick.value; sync(!other); input.dispatchEvent(new Event("input")); if (other) input.focus(); });
   input.addEventListener("input", () => sync());
-  return { pick, line, sync: () => sync(), agentPicked: (own = {}) => { other = false; input.value = own.model || ""; setSelect(effort, own.effort); sync(true); } };
+  return { pick, line, sync: () => sync(), fromList: () => { other = false; }, agentPicked: (own = {}) => { other = false; input.value = own.model || ""; setSelect(effort, own.effort); sync(true); } };
 }
 
 // ---- New task composer --------------------------------------------------------------------------
@@ -921,6 +935,16 @@ const worktreeBox = asPart("new.worktree", toggleButton(!!draft.worktree, "Own w
 const GOAL_TIP_CODEX = "Goal mode (Codex’s panel): activates Codex’s native Goal mode on the new thread so it keeps working toward the objective until done or paused. Opens in Codex’s panel.";
 const GOAL_TIP_AGY = "Goal mode (/goal): starts the prompt with /goal so Antigravity keeps working and verifying until the objective is complete. Can be combined with Swarm.";
 const SWARM_TIP_AGY = "Swarm mode (/swarm): starts the prompt with /swarm so Antigravity coordinates named workers and a verifier on a shared board. Can be combined with Goal.";
+function syncModeToggles(p, place, goalBtn, swarmBtn, modeRow, { goalOn = true, swarmOn = true, onPanel } = {}) {
+  const codexGoalOk = p === "codex" && codexPanels(), agyOn = p === "antigravity";
+  goalBtn.hidden = !(codexGoalOk || agyOn) || !goalOn;
+  goalBtn.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
+  if (goalBtn.hidden) goalBtn.checked = false;
+  if (codexGoalOk && goalBtn.checked && place.value !== "panel") { place.value = "panel"; onPanel?.(); }
+  swarmBtn.hidden = !agyOn || !swarmOn;
+  if (swarmBtn.hidden) swarmBtn.checked = false;
+  if (modeRow) modeRow.hidden = goalBtn.hidden && swarmBtn.hidden;
+}
 const goalBox = Object.assign(toggleButton(!!draft.goalMode, "Goal: On", "Goal: Off", GOAL_TIP_CODEX), { hidden: true });
 const swarmBox = Object.assign(toggleButton(!!draft.swarmMode, "Swarm: On", "Swarm: Off", SWARM_TIP_AGY), { hidden: true });
 // Adapted from r-spring/entomatical (4ebfa50b, GNU GPL v3): media/board/form.js (F230 Ultracode).
@@ -937,13 +961,13 @@ const queueButton = button("Queue task", () => submitTask(false), "Adds this tas
 queueButton.setAttribute("aria-describedby", "ea-run ea-reason");
 const loadButton = button("Load handoff…", () => send("loadHandoff"), "Pick a handoff doc from docs/handoffs/ and put its text in the prompt box. Nothing starts.");
 const previousButton = button("Previous task…", () => askPreviousTask(), "Name a done task by its title. You can also type @task followed by a space.");
-const planButton = button("Run a plan…", () => { if (typeof BoardPlanSetup === "object" && BoardPlanSetup.open) BoardPlanSetup.open(); }, "Pick one of the project’s plans, choose its agent and settings, and add its tasks to Queued. Nothing is started.");
-const plansShown = () => commandAtLeast("0.22.0") && typeof BoardPlanSetup === "object" && !!BoardPlanSetup.open;
+const planButton = button("Run a plan…", () => ensurePlanSetup(), "Pick one of the project’s plans, choose its agent and settings, and add its tasks to Queued. Nothing is started.");
+const plansShown = () => commandAtLeast("0.22.0");
 const startFrom = el("div", { cls: "cmp-tpl cmp-from", hidden: true }, el("span", { text: "Start from" }), loadButton, previousButton, planButton);
 
 // ---- Dictate, attachments, peer draft sync (F229), saved prompts & alike ------------------------
 let dictationNow = { state: "", target: "", elsewhere: false }, dictating = null;
-const dictationBox = (t) => (t === "prompt" ? (boardUi.compose && promptBox.isConnected ? promptBox : null) : t === "setup" ? BoardSpeechSetup.box() : /^type:(\d+)$/.test(t) ? document.querySelector(`input.type-line[data-focus-key="type:${t.slice(5)}"]`) : null);
+const dictationBox = (t) => (t === "prompt" ? (boardUi.compose && promptBox.isConnected ? promptBox : null) : t === "setup" ? (typeof BoardSpeechSetup === "object" ? BoardSpeechSetup.box() : null) : /^type:(\d+)$/.test(t) ? document.querySelector(`input.type-line[data-focus-key="type:${t.slice(5)}"]`) : null);
 const dictateButton = (target, kind) => { const b = button("Dictate", (e) => { e.stopPropagation(); pressDictate(target); }, "", kind, "mic"); b.classList.add("dictate-btn"); b.dataset.dictate = target; paintDictateButton(b); return b; };
 function paintDictateButton(b) {
   const now = dictationNow, mine = !!now.state && now.target === b.dataset.dictate, busy = !!now.state && !mine;
@@ -969,6 +993,8 @@ function dictationWords(m) {
 }
 const dictationState = (m) => { dictationNow = { state: typeof m.state === "string" ? m.state : "", target: typeof m.target === "string" ? m.target : "", elsewhere: m.elsewhere === true }; if (!dictationNow.state) dictating = null; paintDictateButtons(); };
 const dropDictation = (target) => { if (dictating?.target === target) { dictating = null; send("dictateCancel"); } };
+// Its box has gone, with a card or New task that closed: so has its Stop button, so the microphone stops.
+const dropLostDictation = () => { if (dictating && !dictationBox(dictating.target)) dropDictation(dictating.target); };
 const promptDictate = asPart("new.dictate", dictateButton("prompt", "")), settlePrompt = () => { promptBox.dispatchEvent(new Event("input")); titleBox.dispatchEvent(new Event("input")); };
 const withComposer = (fn, msg) => { if (!boardUi.compose) openComposer(); fn(); promptBox.focus(); settlePrompt(); if (msg) announce(msg); };
 const appendLines = (text) => { const now = promptBox.value.replace(/\s+$/, ""); promptBox.value = now ? `${now}\n\n${text}` : text; promptBox.setSelectionRange(promptBox.value.length, promptBox.value.length); };
@@ -992,7 +1018,7 @@ const peerSync = typeof BoardDrafts === "object" && BoardDrafts.createPeerDraftS
   send, isIdle: () => !promptGate.busy && !(dictating && dictating.target === "prompt"), getDraft: composerDraft, controlsCompatible: (d) => !d.provider || !!PROVIDER_NAMES[d.provider],
   applyDraft: (d) => withComposer(() => {
     const p = PROVIDER_NAMES[d.provider] ? d.provider : "";
-    titleBox.value = d.title; promptBox.value = d.prompt; modelBox.value = d.model;
+    titleBox.value = d.title; promptBox.value = d.prompt; modelBox.value = d.model; modelPicker.fromList();
     setSelect(effortBox, d.effort); setSelect(permissionBox, d.permission); draft.place = d.place; draft.account = p ? (d.account || "") : ""; placeBox.value = d.place;
     setComposerChoice(p, draft.account); lastComposerProvider = p; composerPickFree = false;
     afterBox.value = d.after; checksBox.value = d.checks; worktreeBox.checked = d.worktree;
@@ -1057,12 +1083,57 @@ function scheduleAlike() {
 }
 
 const recipeBarSlot = el("details", { cls: "cmp-recipes", hidden: true });
+const composerAddonSlot = asPart("new.addonAdvisor", el("div", { cls: "addon-advisor-wrap", hidden: true }));
+let lastComposerAddonSig = "";
+function syncComposerAddonSlots() {
+  const items = partOn("new.addonAdvisor")
+    ? (state.addonSlots || []).filter((s) => s && (s.mount === "composer.advisor" || s.mount === "composer.action") && s.descriptor)
+    : [];
+  const sig = rawHash(items);
+  if (sig === lastComposerAddonSig) return;
+  lastComposerAddonSig = sig;
+  composerAddonSlot.hidden = !items.length;
+  replaceKids(composerAddonSlot, items.map((s) => {
+    const d = s.descriptor;
+    if (d.kind === "advisor") {
+      const tone = d.tone && d.tone !== "neutral" ? ` tone-${d.tone}` : "";
+      const head = el("div", { cls: "addon-advisor-head" },
+        el("strong", { text: d.headline }),
+        el("span", { cls: "chip", text: d.status }));
+      const rows = Array.isArray(d.rows) && d.rows.length
+        ? el("div", { cls: "addon-advisor-rows" }, d.rows.map((r) => el("div", { cls: "addon-advisor-row" },
+          el("span", { cls: "muted", text: r.label }), el("span", { text: String(r.value ?? "") }))))
+        : null;
+      const acts = Array.isArray(d.actions) && d.actions.length
+        ? el("div", { cls: "addon-advisor-acts" }, d.actions.map((a) => button(
+          a.label || a.type.replace(/_/g, " "),
+          () => {
+            if (a.type === "open_panel" && a.panel_id) send("addon", { action: "open-panel", id: s.addonId, panelId: a.panel_id });
+            else send("addon", { action: "slot-event", id: s.addonId, slotId: s.slotId, event: a.type, payload: {} });
+          },
+          a.label || a.type,
+          "b-sec",
+        )))
+        : null;
+      return el("div", { cls: `addon-advisor${tone}` }, head, rows, acts);
+    }
+    if (d.kind === "button") {
+      return el("div", { cls: "addon-advisor addon-composer-action" }, button(
+        d.label,
+        () => send("addon", { action: "slot-event", id: s.addonId, slotId: s.slotId, event: d.event, payload: {} }),
+        d.tooltip || d.label,
+        "b-sec",
+      ));
+    }
+    return null;
+  }));
+}
 const taskForm = el("section", { cls: "form cmp" }, subtaskOf, recipeBarSlot,
   el("div", { cls: "cmp-box" }, titleLabel, titleBox, alikeLine, el("label", { cls: "vh", htmlFor: "task-prompt", text: "Task prompt" }), promptBox,
     el("div", { cls: "cmp-tools" }, el("span", { cls: "muted", id: "ea-prompt-hint", text: "Ctrl+Enter adds and starts the task" }), el("div", { cls: "row prompt-row" }, promptDictate, attachButton)), startFrom, promptRow, promptNote, peerRow),
   noAgentNote,
   el("div", { cls: "cmp-grid" }, agentField, field("", modelPicker.pick, modelBox, modelList), field("", effortBox), field("", permissionBox, permissionPicker.note), field("", placeBox, composerPanelNotes.el)),
-  agyOrchPicker.el, modelPicker.line, orderRow, el("div", { cls: "cmp-opts" }, worktreeBox, goalBox, swarmBox, ultracodeBox), eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
+  agyOrchPicker.el, modelPicker.line, orderRow, el("div", { cls: "cmp-opts" }, worktreeBox, goalBox, swarmBox, ultracodeBox), composerAddonSlot, eaRun, eaReason, el("div", { className: "add" }, queueButton, taskButton));
 asPart("new.goal", goalBox); asPart("new.swarm", swarmBox); asPart("new.runPlan", planButton);
 asPart("new.loadHandoff", loadButton); asPart("new.previousTask", previousButton);
 asPart("new.permission", permissionBox); asPart("new.place", placeBox); asPart("new.agent", providerBox);
@@ -1077,9 +1148,9 @@ const currentComposerRecipe = () => ({ provider: composerProvider(), model: mode
 function applyRecipeToComposer(r) {
   if (!r || typeof r !== "object") return; markFormOwn();
   const p = PROVIDER_NAMES[r.provider] ? r.provider : "";
-  modelBox.value = typeof r.model === "string" ? r.model : ""; setSelect(effortBox, r.effort); setSelect(permissionBox, r.permission);
+  modelBox.value = typeof r.model === "string" ? r.model : ""; modelPicker.fromList(); setSelect(effortBox, r.effort); setSelect(permissionBox, r.permission);
   ultracodeBox.checked = r.ultracode === "on"; goalBox.checked = r.goalMode === true; swarmBox.checked = r.swarmMode === true; agyOrchPicker.set(r.agyOrchestrator);
-  draft.place = typeof r.place === "string" ? r.place : ""; draft.account = p === "antigravity" ? (r.account || "") : (p && !r.account && typeof bestFreeAccount === "function" ? bestFreeAccount(p) : (r.account || ""));
+  draft.place = typeof r.place === "string" ? r.place : ""; if (draft.place) placeBox.value = draft.place; draft.account = p === "antigravity" ? (r.account || "") : (p && !r.account && typeof bestFreeAccount === "function" ? bestFreeAccount(p) : (r.account || ""));
   setComposerChoice(p, draft.account); lastComposerProvider = p; composerPickFree = false;
   composerSig = ""; composerFor = null; if (!boardUi.compose) openComposer(); syncComposer();
   if (r.place && [...placeBox.options].some((o) => o.value === r.place)) placeBox.value = r.place;
@@ -1169,6 +1240,7 @@ function syncComposer({ force = false } = {}) {
     if (provider) agentField.dataset.provider = provider; else delete agentField.dataset.provider;
   }
   const curProvider = composerProvider();
+  syncModeToggles(curProvider, placeBox, goalBox, swarmBox, null, { goalOn: partOn("new.goal"), swarmOn: partOn("new.swarm"), onPanel: () => { draft.place = "panel"; } });
   if (composerFields.inCodexPanel() && composerAccount()) {
     const cleared = composerAccount();
     setComposerChoice("codex", ""); draft.account = "";
@@ -1178,17 +1250,6 @@ function syncComposer({ force = false } = {}) {
   }
   paintSignInHints(curProvider, composerAccount(), accountRoom, accountNote, accountSwap);
   for (const box of [modelBox, effortBox, permissionBox]) box.closest(".fld").hidden = !curProvider;
-  const codexGoalOk = curProvider === "codex" && codexPanels(), agyOn = curProvider === "antigravity";
-  goalBox.hidden = !(codexGoalOk || agyOn) || !partOn("new.goal"); goalBox.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
-  if (goalBox.hidden && goalBox.checked) goalBox.checked = false;
-  if (codexGoalOk && goalBox.checked && placeBox.value !== "panel") { placeBox.value = "panel"; draft.place = "panel"; }
-  swarmBox.hidden = !agyOn || !partOn("new.swarm"); if (swarmBox.hidden && swarmBox.checked) swarmBox.checked = false;
-  if (composerFields.inCodexPanel() && composerAccount()) {
-    const cleared = composerAccount();
-    setComposerChoice("codex", ""); draft.account = "";
-    accountSwap = `Codex’s panel uses this window’s sign-in; cleared account “${cleared}”.`;
-    paintSignInHints(curProvider, "", accountRoom, accountNote, accountSwap);
-  }
   composerPanelNotes.sync(); if (typeof syncRefine === "function") syncRefine();
   for (const menu of liveModelMenus) menu.sync();
   ultracodeBox.hidden = !takesUltracode(curProvider, modelBox.value.trim());
@@ -1206,6 +1267,7 @@ function syncComposer({ force = false } = {}) {
   planButton.hidden = !plansShown() || !partOn("new.runPlan");
   startFrom.hidden = loadButton.hidden && previousButton.hidden && planButton.hidden;
   syncPromptRow();
+  syncComposerAddonSlots();
   syncComposerText();
 }
 let lastSubmittedDraft = null, lastEditSnapshot = null, pendingEditorDetail = null;
@@ -1241,7 +1303,7 @@ function restoreFailedAdd(m) {
   if (!d) return;
   const err = typeof m?.error === "string" && m.error.trim() ? m.error.trim() : "Could not add task. Your draft was restored.";
   if (promptBox.value.trim() || titleBox.value.trim()) { announce(err); return; }
-  titleBox.value = d.title; promptBox.value = d.prompt; modelBox.value = d.model; afterBox.value = d.after; checksBox.value = d.checks;
+  titleBox.value = d.title; promptBox.value = d.prompt; modelBox.value = d.model; modelPicker.fromList(); afterBox.value = d.after; checksBox.value = d.checks;
   parentId = d.parentId; filledTitle = d.filledTitle; worktreeBox.checked = d.worktree; goalBox.checked = d.goalMode; swarmBox.checked = d.swarmMode;
   ultracodeBox.checked = d.ultracode === "on"; agyOrchPicker.set(d.agyOrchestrator || null); draft.place = d.place; draft.account = d.account;
   setComposerChoice(d.provider, d.account); setSelect(effortBox, d.effort); setSelect(permissionBox, d.permission);
@@ -1270,7 +1332,7 @@ goalBox.addEventListener("change", () => {
 placeBox.addEventListener("change", () => {
   if (composerProvider() === "codex" && placeBox.value !== "panel" && goalBox.checked) goalBox.checked = false;
 });
-for (const box of [providerBox, effortBox, permissionBox, placeBox, worktreeBox, goalBox, swarmBox, ultracodeBox]) box.addEventListener("change", () => { rememberDraft(); syncComposer(); });
+for (const box of [providerBox, effortBox, permissionBox, placeBox, worktreeBox, goalBox, swarmBox, ultracodeBox]) box.addEventListener("change", () => { syncComposer(); rememberDraft(); });
 taskForm.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !taskButton.disabled) { e.preventDefault(); submitTask(true); } });
 
 // ---- Prompt insertion, previous task, selection bar & Edit dialog -------------------------------
@@ -1360,12 +1422,7 @@ function openTaskEditor(t, restored = null) {
     dlgObj.close();
   }, "Save your edits to this task.", "b-pri");
   const syncEditModes = () => {
-    const p = af.providerOf(), codexGoalOk = p === "codex" && codexPanels(), agyOn = p === "antigravity";
-    editGoal.hidden = !(codexGoalOk || agyOn); editGoal.title = agyOn ? GOAL_TIP_AGY : GOAL_TIP_CODEX;
-    if (editGoal.hidden) editGoal.checked = false;
-    if (codexGoalOk && editGoal.checked && af.place.value !== "panel") { af.place.value = "panel"; af.sync(); }
-    editSwarm.hidden = !agyOn; if (editSwarm.hidden) editSwarm.checked = false;
-    editModes.hidden = editGoal.hidden && editSwarm.hidden;
+    syncModeToggles(af.providerOf(), af.place, editGoal, editSwarm, editModes, { onPanel: () => af.sync() });
     editOrch.sync(); ultracodeShown.sync();
   };
   const initVals = restored || t;

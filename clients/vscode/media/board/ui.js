@@ -112,7 +112,7 @@ function chipEl(textOrProps, kind, title) {
   const props = typeof textOrProps === "string" ? { textContent: textOrProps } : { ...textOrProps };
   const chip = el("span", { ...props, className: kind ? `chip ${kind}` : "chip" });
   chip.title = title || props.title || chip.textContent;
-  if (chip.textContent === "Bypass") { chip.classList.add("bypass"); chip.prepend(icon("shield")); }
+  if (chip.classList.contains("bypass")) chip.prepend(icon("shield"));
   return chip;
 }
 const keepChip = (chip) => { if (chip) chip.dataset.keep = "1"; return chip; };
@@ -242,11 +242,6 @@ function treeOrigin(tree, always = false) {
   return el("button", { type: "button", cls: "tree-of", title: `Open parent: ${fullPath}`, ariaLabel: `Open parent: ${fullPath}`, onclick: (e) => { e.stopPropagation(); openCard(tree.parentId); } },
     icon("branch"), el("span", { cls: "tree-of-name", text: label }));
 }
-function treeRootBadge(tree) {
-  if (!tree || !tree.totalKids) return null;
-  const n = tree.totalKids, text = n === 1 ? "1 subtask" : `${n} subtasks`;
-  return el("span", { cls: "tree-tag", title: tree.kidSummary ? `Subtasks in this tree: ${tree.kidSummary}` : text }, icon("branch"), el("span", { text }));
-}
 function applyTreeAttrs(node, tree) {
   if (!tree) return node;
   if (tree.rootId) { node.dataset.treeRoot = tree.rootId; if (tree.tone >= 0) node.dataset.treeTone = String(tree.tone); }
@@ -263,33 +258,33 @@ function applyTreeAttrs(node, tree) {
 }
 
 function summaryTile(m, { tree = null } = {}) {
-  return applyTreeAttrs(summaryRoot("article", "tile", m,
+  return applyTreeAttrs(BoardTheme.rows("tile", summaryRoot("article", "tile", m,
     treeGutter(tree),
-    el("div", { cls: "t-m" }, treeRootBadge(tree), agentTag(m.t, "short"), titledChips(m.chips)),
+    el("div", { cls: "t-m" }, agentTag(m.t, "short"), titledChips(m.chips)),
     treeOrigin(tree),
     el("div", { cls: "t-h" }, el("h3", {}, summaryTitle(m)), ageSpan(m.age, "short")),
     summaryLine(m, false), saidEl(m.t), BoardAgents.strip(m.t),
-    actionRow(eaCardButtons(m), [], stopInRow(m.t) ? null : m.stop, m.more)), tree);
+    actionRow(eaCardButtons(m), [], stopInRow(m.t) ? null : m.stop, m.more))), tree);
 }
 function summaryRow(m, { narrow = false, kid = false, tree = null } = {}) {
   const isKid = kid || (tree?.depth > 0);
-  return applyTreeAttrs(summaryRoot("li", isKid ? "srow kid" : "srow", m,
+  return applyTreeAttrs(BoardTheme.rows("row", summaryRoot("li", isKid ? "srow kid" : "srow", m,
     treeGutter(tree), statusIcon(m.status), el("span", { cls: "vh", text: STATUS_INFO[m.status].word }),
     el("div", { cls: "row-m" }, treeOrigin(tree),
       el("div", { cls: "row-t" }, summaryTitle(m), ageSpan(m.age, "short"), eaPeekButton(m, true)),
-      el("div", { cls: "row-s" }, summaryLine(m, true), m.notes || [], treeRootBadge(tree), isKid ? null : agentTag(m.t, narrow ? "mini" : "short")),
+      el("div", { cls: "row-s" }, summaryLine(m, true), m.notes || [], isKid ? null : agentTag(m.t, narrow ? "mini" : "short")),
       saidEl(m.t), BoardAgents.strip(m.t)),
-    m.stop), tree);
+    m.stop)), tree);
 }
 function summaryCells(m, { kid = false, tree = null } = {}) {
   const isKid = kid || (tree?.depth > 0);
-  return applyTreeAttrs(summaryRoot("tr", isKid ? "r kid" : "r", m,
+  return applyTreeAttrs(BoardTheme.cells(summaryRoot("tr", isKid ? "r kid" : "r", m,
     el("td", { cls: "c-st" }, statusPill(m.status)),
-    el("td", { cls: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, summaryTitle(m), eaPeekButton(m, true), treeRootBadge(tree), isKid ? null : titledChips(capChips(m.chips, 2))), BoardAgents.strip(m.t)),
+    el("td", { cls: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, summaryTitle(m), eaPeekButton(m, true), isKid ? null : titledChips(capChips(m.chips, 2))), BoardAgents.strip(m.t)),
     el("td", { cls: "c-agent" }, isKid ? null : agentTag(m.t, "short")),
     el("td", { cls: "c-now" }, summaryLine(m, true)),
     el("td", { cls: "c-age" }, ageSpan(m.age, "short")),
-    el("td", { cls: "c-act" }, isKid ? m.stop : actionRow([leadButton(m.main)], [], m.stop, m.more))), tree);
+    el("td", { cls: "c-act" }, isKid ? m.stop : actionRow([leadButton(m.main)], [], m.stop, m.more)))), tree);
 }
 
 function withToggle(node, set, id) { node.open = set.has(id); node.ontoggle = () => set[node.open ? "add" : "delete"](id); return node; }
@@ -586,7 +581,10 @@ function createAgentFields(opts = {}) {
     if (curP) agentField.dataset.provider = curP; else delete agentField.dataset.provider;
     if (inc.account && accountRoom && accountNote && typeof paintSignInHints === "function") paintSignInHints(curP, curA, accountRoom, accountNote, codexClearedNote);
   };
-  const sync = () => { menu?.sync(); allowed?.sync(); fillPlaces(); syncPlaceVis(); fillAccounts(true); };
+  // A task with no agent has no model, effort or permission to set.
+  let agentOnly = [];
+  const showAgentOnly = () => { for (const f of agentOnly) f.hidden = !providerOf(); };
+  const sync = () => { menu?.sync(); allowed?.sync(); fillPlaces(); syncPlaceVis(); fillAccounts(true); showAgentOnly(); };
   const agentPicked = (own = {}) => {
     const p = providerOf(), chosenAccount = own.account != null ? own.account : accountOf();
     menu?.agentPicked(own);
@@ -596,7 +594,7 @@ function createAgentFields(opts = {}) {
     fillPlaces();
     if (place && own.place && [...place.options].some((o) => o.value === own.place)) place.value = own.place;
     if (hideInCodex && p === "codex" && accountOf() && place?.value === "panel") place.value = "terminal";
-    syncPlaceVis(); fillAccounts(false); allowed?.agentPicked();
+    syncPlaceVis(); fillAccounts(false); allowed?.agentPicked(); showAgentOnly();
   };
   if (init.place && place) { fillPlaces(); if ([...place.options].some((o) => o.value === init.place)) place.value = init.place; }
   sync();
@@ -626,6 +624,7 @@ function createAgentFields(opts = {}) {
   const effortField = effort ? field("Effort", effort) : null;
   const permissionField = permission ? field("Permissions", permission, allowed?.note) : null;
   const placeField = place ? field("Opens in", place) : null;
+  agentOnly = [modelField, effortField, permissionField].filter(Boolean); showAgentOnly();
   const fields = [agentField, modelField, effortField, permissionField, placeField].filter(Boolean);
   return {
     provider, providerOf, accountOf, setChoice, agentField, modelField, effortField, permissionField, placeField,
@@ -635,8 +634,8 @@ function createAgentFields(opts = {}) {
     values: () => {
       const p = providerOf(), a = accountOf();
       return {
-        provider: p, model: model ? model.value.trim() : "", effort: effort && !effort.disabled ? effort.value : "",
-        permission: permission ? permission.value : "", place: place ? place.value : "",
+        provider: p, model: p && model ? model.value.trim() : "", effort: p && effort && !effort.disabled ? effort.value : "",
+        permission: p && permission ? permission.value : "", place: place ? place.value : "",
         account: inc.account && p && !(hideInCodex && inCodexPanel()) ? a : "",
       };
     },
@@ -652,16 +651,26 @@ function createAgentFields(opts = {}) {
   };
 }
 
+function colorPairInput({ id, label, value = "", placeholder = "Default", maxLength = 9, title = label, onInput, onChange } = {}) {
+  const input = el("input", { id, type: "text", maxLength, spellcheck: false, placeholder, value, title });
+  const swatch = el("input", { type: "color", ariaLabel: label, title, value: (value || "").slice(0, 7) || "#000000" });
+  if (onInput) input.oninput = onInput;
+  if (onChange) input.onchange = onChange;
+  swatch.oninput = () => { input.value = swatch.value + (input.value.slice(7) || ""); onInput?.(); };
+  if (onChange) swatch.onchange = () => { input.value = swatch.value + (input.value.slice(7) || ""); onChange(); };
+  return { input, swatch, el: el("span", { cls: "theme-color" }, swatch, input) };
+}
+
 globalThis.EntomaticaUi = {
   ICON_MARKUP, ICONS, ICON_NS, icon, STATUS_ORDER, STATUS_INFO, STATUS_TIPS, statusIcon, statusPill, columnOf, turnEnded,
   AGENT_PROVIDERS, PROVIDER_NAMES, signInValue, parseSignInValue, providerLabel, providerKey, sessionShort, EFFORT_NAMES, modelName, agentModel, agentLegend, agentTag,
   chipEl, keepChip, capChips, titledChips, countBadge, uiScale, shortAge, ageText, ageSpan, paintAges,
   dress, iconButton, actionRow, stopInRow, leadButton, newTaskBtn, emptyState, groupHead, filterChips, syncFilterChips,
   summaryRoot, summaryTitle, liveAgo, paintLive, statusLineEl, saidRepeats, saidEl, summaryLine,
-  TREE_TONE_COUNT, TREE_MAX_DEPTH, treeGutter, treeOrigin, treeRootBadge, applyTreeAttrs,
+  TREE_TONE_COUNT, TREE_MAX_DEPTH, treeGutter, treeOrigin, applyTreeAttrs,
   summaryTile, summaryRow, summaryCells, withToggle, syncEmptyArchive, syncDoneToggle,
-  dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields,
+  dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields, colorPairInput,
 };
 if (typeof EntomaticaCore === "object" && EntomaticaCore) {
-  Object.assign(EntomaticaCore, { icon, iconButton, dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields, signInValue, parseSignInValue });
+  Object.assign(EntomaticaCore, { icon, iconButton, dialogBox, tabBar, chipList, dataTable, syncSummaryList, createAgentFields, colorPairInput, signInValue, parseSignInValue });
 }

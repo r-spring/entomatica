@@ -8,13 +8,26 @@ const FOCUS_SIDE_GROUPS = ["queued", "running", "done"];
 function focusPager(model, at) {
   const q = model.queue.length, step = (by) => setUi({ sel: null, idx: (Math.max(at, 0) + by + q) % q });
   const nav = (lbl, ic, by, fk, title) => { const b = Object.assign(iconButton(lbl, ic, () => step(by)), { disabled: !q, title }); b.dataset.focusKey = fk; return b; };
+  const tip = at >= 0 ? `${at + 1} of ${q} waiting on you` : "Not waiting on you";
   return el("span", { cls: "pager" }, nav("Previous card", "cl", -1, "pager:prev", "Show the previous card waiting for your attention."),
-    el("span", { text: at >= 0 ? `${at + 1} of ${q} waiting on you` : "Not waiting on you" }),
+    el("span", { text: at >= 0 ? `${at + 1} / ${q}` : "Other", title: tip }),
     nav("Next card", "right", 1, "pager:next", "Show the next card waiting for your attention."));
+}
+
+function focusQuestionLead(cur, model, at) {
+  const { main, stop } = cardActions(cur, false);
+  return el("div", { cls: "f-lead" },
+    el("div", { cls: "f-lead-top" },
+      ageSpan(cur.statusAt || cur.updatedAt, "wait"),
+      el("span", { cls: "f-lead-title", text: `#${cur.n} ${cur.title}`, title: cur.title }),
+      focusPager(model, at)),
+    el("p", { cls: "f-question", text: eaQuestion(cur) }),
+    el("div", { cls: "acts f-lead-acts" }, main, stop, moreButton(cur, true)));
 }
 
 function updateFocusBody(model, mode, slots) {
   if (!model.tasks.length) { syncEmptyArchive(slots, model); return; }
+  if (model.none && !model.open) { syncChildren(slots.body, [slots.noneEl || (slots.noneEl = el("p", { cls: "none", text: "No cards match." }))]); return; }
   let f = slots.fState;
   if (!f) {
     const firstCol = el("div", { cls: "f-col" }), secondCol = el("div", { cls: "f-col" }), upNextBadge = countBadge(0), side = new Map();
@@ -30,15 +43,26 @@ function updateFocusBody(model, mode, slots) {
   const q = model.queue.length, cur = model.open || (q ? model.queue[((boardUi.idx % q) + q) % q] : null);
   let lead = f.idle;
   if (cur) {
-    const at = model.queue.indexOf(cur), sig = openCardSig(cur, { brief: true, pagerSig: `${at}/${q}` }), prev = f.heroCache;
+    const at = model.queue.indexOf(cur), pSig = `${at}/${q}`, agent = !!BoardAgents.sig(cur.id), sSig = agent ? "" : summarySig(cur);
+    const asking = !agent && !!eaQuestion(cur);
+    const opts = asking ? { brief: true, nohead: true, pagerSig: pSig, sSig } : { brief: true, pager: focusPager(model, at), pagerSig: pSig, sSig };
+    const sig = `${asking ? "ask" : "std"}|${openCardSig(cur, { brief: true, nohead: asking, pagerSig: pSig, sSig })}`, prev = f.heroCache;
     if (prev && prev.id === cur.id && prev.sig === sig) { lead = prev.node; noteVisibleCard(cur); }
-    else { lead = el("article", { cls: "hero" }, card(cur, { brief: true, pager: focusPager(model, at) })); f.heroCache = { id: cur.id, sig, node: lead }; }
+    else if (prev && prev.id === cur.id && prev.asking === asking && !prev.agent && !agent && prev.inner && typeof patchOpenCard === "function"
+      && patchOpenCard(prev.inner, cur, opts)) {
+      if (asking && prev.leadEl) { const nextLead = focusQuestionLead(cur, model, at); prev.leadEl.replaceWith(nextLead); prev.leadEl = nextLead; }
+      prev.sig = sig; lead = prev.node;
+    } else {
+      const inner = card(cur, opts), leadEl = asking ? focusQuestionLead(cur, model, at) : null;
+      lead = el("article", { cls: asking ? "hero f-asking" : "hero" }, leadEl, inner);
+      f.heroCache = { id: cur.id, sig, node: lead, inner, leadEl, asking, agent };
+    }
   } else f.heroCache = null;
   const first = [lead], restQueue = model.queue.filter((t) => t !== cur), second = [];
   if (restQueue.length) { setText(f.upNextBadge, String(restQueue.length)); syncSummaryList(f.upNextUl, model, restQueue, { narrow: true }); first.push(f.upNextHead, f.upNextUl); }
   for (const key of FOCUS_SIDE_GROUPS) {
     const group = model.byKey[key], rec = f.side.get(key), rest = group.cards.filter((t) => t !== cur);
-    setText(rec.badge, String(group.cards.length)); rec.head.classList.toggle("zero", !group.cards.length);
+    setText(rec.badge, String(group.all.length)); rec.head.classList.toggle("zero", !group.all.length);
     if (key === "done") syncDoneToggle(rec, !!boardUi.doneOpen, "btn", "open", "chev");
     second.push(rec.head);
     if ((key !== "done" || boardUi.doneOpen) && rest.length) { syncSummaryList(rec.ul, model, rest, { narrow: true }); second.push(rec.ul); }

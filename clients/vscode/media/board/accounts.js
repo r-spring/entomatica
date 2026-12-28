@@ -67,7 +67,7 @@ function stripEntry(provider, now = Date.now()) {
   const name = PROVIDER_NAMES[provider], able = state.usage.filter((r) => r.provider === provider && signInAble(r));
   if (!able.length) return { count: 0, bars: [], capped: false, tip: `No ${name} sign-in is known to be signed in.` };
   const most = (xs) => (xs.length ? Math.max(...xs) : -1);
-  const scored = able.map((r, idx) => { const read = signInReadings(r, now); return { r, idx, lim: signInLimit(r, now), read, wide: most(read.filter((x) => !x.scoped && x.pct !== undefined).map((x) => x.pct)), scoped: most(read.filter((x) => x.scoped && x.shown && x.pct !== undefined).map((x) => x.pct)) }; })
+  const scored = able.map((r, idx) => { const read = signInReadings(r, now), models = read.filter((x) => x.scoped && x.shown); return { r, idx, lim: signInLimit(r, now), read, wide: most(read.filter((x) => !x.scoped && x.pct !== undefined).map((x) => x.pct)), scoped: models.length && models.every((x) => x.pct === undefined) ? 101 : most(models.filter((x) => x.pct !== undefined).map((x) => x.pct)) }; })
     .sort((a, b) => (!!a.lim - !!b.lim) || (a.wide < 0 ? 101 : a.wide) - (b.wide < 0 ? 101 : b.wide) || a.scoped - b.scoped || a.idx - b.idx);
   const best = scored[0], capped = scored.every((s) => s.lim), shown = best.read.filter((x) => x.shown), known = shown.filter((x) => x.pct !== undefined);
   const keep = new Set([...known].sort((a, b) => b.pct - a.pct).slice(0, partValue("strip.barsMost") || 4)), bars = known.filter((x) => keep.has(x)).map((x) => ({ word: x.word, label: x.label, pct: x.pct }));
@@ -83,32 +83,25 @@ const stripMeters = (e) => (!e?.count ? null : e.capped ? el("span", { cls: "up-
 
 const signInMark = (r, now) => { if (!r) return ""; const lim = signInLimit(r, now); return lim ? ` · ${limitWords(lim, now)}` : r.signed_in === false ? " · nobody signed in" : ""; };
 const signInLeft = (r, now) => { const read = r ? shownReadings(r, now).filter((x) => x.pct !== undefined) : []; return read.length ? ` · ${Math.max(0, 100 - read.reduce((a, b) => (b.pct > a.pct ? b : a)).pct)}% left` : ""; };
-function signInChoices(provider, now = Date.now()) {
-  const free = [], limited = [], add = (n, lbl, r) => (signInLimit(r, now) ? limited : free).push([n, `${lbl}${signInMark(r, now) || signInLeft(r, now)}`]);
-  const own = signInRow(provider, "");
-  add("", `This computer’s sign-in${own?.email ? ` · ${own.email}` : ""}`, own);
-  for (const a of state.accounts || []) if (a.provider === provider) { const r = signInRow(provider, a.name); add(a.name, `${a.name}${r?.email && r.email !== a.name ? ` · ${r.email}` : ""}`, r); }
-  return [...free, ...limited];
-}
-function agentSignInChoices(provider, label = PROVIDER_NAMES[provider] || provider, now = Date.now(), keepAccount = "") {
-  const reading = usageOn(), free = [], limited = [];
+function buildSignInChoices(provider, { now = Date.now(), label = "", keepAccount = "", alwaysUsage = false } = {}) {
+  const reading = alwaysUsage || usageOn(), free = [], limited = [], seen = new Set([""]);
   const add = (n, who, r) => {
     const suffix = reading ? (signInMark(r, now) || signInLeft(r, now)) : "";
-    const item = [signInValue(provider, n), `${label} · ${who}${suffix}`];
-    (reading && signInLimit(r, now) ? limited : free).push(item);
+    (reading && signInLimit(r, now) ? limited : free).push([label ? signInValue(provider, n) : n, `${label ? `${label} · ` : ""}${who}${suffix}`]);
   };
   const own = reading ? signInRow(provider, "") : null;
-  add("", own?.email || "This computer’s sign-in", own);
-  const seen = new Set([""]);
+  add("", label ? (own?.email || "This computer’s sign-in") : `This computer’s sign-in${own?.email ? ` · ${own.email}` : ""}`, own);
   for (const a of state.accounts || []) {
     if (a.provider !== provider || seen.has(a.name)) continue;
     seen.add(a.name);
     const r = reading ? signInRow(provider, a.name) : null;
     add(a.name, `${a.name}${r?.email && r.email !== a.name ? ` · ${r.email}` : ""}`, r);
   }
-  if (keepAccount && !seen.has(keepAccount)) free.push([signInValue(provider, keepAccount), `${label} · ${keepAccount}`]);
+  if (keepAccount && !seen.has(keepAccount)) free.push([label ? signInValue(provider, keepAccount) : keepAccount, label ? `${label} · ${keepAccount}` : keepAccount]);
   return [...free, ...limited];
 }
+const signInChoices = (provider, now = Date.now()) => buildSignInChoices(provider, { now, alwaysUsage: true });
+const agentSignInChoices = (provider, label = PROVIDER_NAMES[provider] || provider, now = Date.now(), keepAccount = "") => buildSignInChoices(provider, { now, label, keepAccount });
 function fillAgentSignInSelect(box, providers, { keepProvider = "", keepAccount = "", now = Date.now() } = {}) {
   const nodes = [];
   for (const [p, label] of providers) {
@@ -144,7 +137,7 @@ const signInHintEls = () => [el("p", { cls: "cmp-headroom", hidden: true, attr: 
 const signInOpen = new Set(), dailySignIns = new Set();
 const signInRefresh = asPart("acct.refresh", iconButton("Refresh", "refresh", () => send("accountSync")));
 signInRefresh.title = "Ask each sign-in’s own program who is signed in and how much is used. No prompt is sent and no model is called."; signInRefresh.dataset.focusKey = "ac-refresh";
-let signInAge = el("span", { cls: "age", hidden: true }), dailyAsked = false, dailyBusy = false, dailyKey = "", metersOpen = false, signInsKey = "", signInsDeps = null;
+let signInAge = el("span", { cls: "age", hidden: true }), signInAgeKey = "", dailyAsked = false, dailyBusy = false, dailyKey = "", metersOpen = false, signInsKey = "", signInsDeps = null;
 const signInTabs = el("div", { cls: "ac-tabs", ariaLabel: "Show one provider’s sign-ins", attr: { role: "tablist" }, hidden: true }), signInList = el("div", { cls: "ac-list" });
 const signInAdd = asPart("acct.add", el("select", { ariaLabel: "Add account", title: "Add an account. Its own program’s sign-in opens in a terminal.", data: { focusKey: "ac-add" }, onchange() { const p = signInAdd.value; signInAdd.value = ""; if (PROVIDER_NAMES[p]) send("accountAdd", { provider: p }); } },
   el("option", { value: "", text: "Add account" }), AGENT_PROVIDERS.map(([value, text]) => el("option", { value, text, title: value === "antigravity" ? "Antigravity keeps one Google sign-in for this computer, so this signs it in." : "" }))));
@@ -153,6 +146,7 @@ const dailyRefresh = button("Refresh", () => askDaily(), "Read the days again fr
 const dailyBody = el("div", { cls: "ac-daily-b" });
 const dailyBox = el("details", { cls: "ac-daily", hidden: true }, el("summary", { text: "Daily usage", title: "What each sign-in’s windows moved while tasks ran, day by day, for the last 14 days", data: { focusKey: "ac-daily" } }), el("div", { cls: "ac-daily-h" }, dailyRefresh), dailyBody);
 dailyBox.ontoggle = () => { if (!dailyBox.open) return; if (!dailyAsked) askDaily(); else paintDaily(); };
+const resetDaily = () => { dailyAsked = dailyBusy = dailyBox.open = false; };
 function askDaily() { dailyAsked = true; dailyBusy = true; send("usageDaily"); paintDaily(); }
 const dailyMoved = (ws) => { const m = (Array.isArray(ws) ? ws : []).filter((w) => w && typeof w.window === "string" && typeof w.points === "number" && Number.isFinite(w.points)); return m.length ? m.map((w) => `${pointsWord(w.points)} ${w.window}`).join(" · ") : "unknown"; };
 function dailyMarks(x) {
@@ -247,11 +241,20 @@ function signInEl(r, now, mine = [], peers) {
 function paintSignIns() {
   if (!usageOn() || !boardUi.accounts) return;
   const now = Date.now(), busy = state.usageBusy === true;
-  signInRefresh.disabled = busy; signInRefresh.ariaLabel = busy ? "Asking each program" : "Refresh"; signInRefresh.querySelector?.(".ic")?.classList.toggle("spin", busy);
-  const newest = Math.max(0, ...state.usage.map((r) => usageMs(r.at)));
-  if (String(newest || "") !== (signInAge.dataset.age || "")) { const age = newest ? ageSpan(newest, "full") : el("span", { cls: "age", hidden: true }); signInAge.replaceWith(age); signInAge = age; }
+  signInRefresh.disabled = busy; signInRefresh.ariaLabel = busy ? "Asking each program" : "Refresh";
+  signInRefresh.title = busy ? "Asking each sign-in\u2019s own program\u2026" : "Ask each sign-in\u2019s own program who is signed in and how much is used. No prompt is sent and no model is called.";
+  signInRefresh.querySelector?.(".ic")?.classList.toggle("spin", busy);
+  const filter = boardUi.accountsProvider || "", rows = shownSignIns(), visible = filter ? rows.filter((r) => r.provider === filter) : rows;
+  const ageRows = filter && filter !== "none" ? visible : state.usage;
+  const newest = Math.max(0, ...ageRows.map((r) => usageMs(r.at)));
+  const ageKey = busy ? "busy" : String(newest || "");
+  if (ageKey !== signInAgeKey) {
+    signInAgeKey = ageKey;
+    const age = busy ? el("span", { cls: "age", text: "Refreshing\u2026" }) : newest ? ageSpan(newest, "full") : el("span", { cls: "age", hidden: true });
+    signInAge.replaceWith(age); signInAge = age;
+  }
   paintDaily();
-  const filter = boardUi.accountsProvider || "", rows = shownSignIns(), live = runningNow(), minBucket = Math.floor(now / 60_000);
+  const live = runningNow(), minBucket = Math.floor(now / 60_000);
   const deps = [state.usage, state.limits, state.accounts, state.live, busy, filter, signInOpen.size, minBucket, rows.length, modelsRev, metersOpen, state.look?.meters, partsSig()];
   if (signInsDeps && sameRefs(deps, signInsDeps)) return;
   const key = rawHash([state.usage, state.limits, state.accounts, busy, filter, [...signInOpen], minBucket, rows.length, live.map(runSig), modelsRev, metersOpen, state.look?.meters, partsSig()]);
@@ -268,7 +271,7 @@ function paintSignIns() {
   paintMeters(rows, filter);
   const peersByProv = new Map(), tasksByRow = new Map(), looseByProv = new Map(), countByProv = new Map();
   for (const r of state.usage) acPush(peersByProv, r.provider, r);
-  const visible = filter ? rows.filter((r) => r.provider === filter) : rows, visSet = new Set(visible);
+  const visSet = new Set(visible);
   for (const t of live) {
     const pk = providerKey(t); countByProv.set(pk, (countByProv.get(pk) || 0) + 1);
     const row = t.provider ? signInRow(t.provider, t.account) : null;

@@ -65,6 +65,8 @@ impl ReviewState {
             Some(t) => serde_json::from_str(t).context("The task's review record is not valid JSON"),
         }
     }
+    /// Whether a task's review record says that somebody marked it reviewed.
+    pub fn is_marked(fact: &str) -> bool { Self::from_fact(Some(fact)).is_ok_and(|s| s.marked_at.is_some()) }
     pub fn to_fact(&self) -> Result<String> { Ok(serde_json::to_string(self)?) }
 
     pub fn mark(&mut self, rev: &str, base: Option<&str>, now: u64) -> Result<()> {
@@ -169,34 +171,13 @@ pub fn note_line<'a>(summary: &'a ReviewDiffSummary, note: &ReviewNote) -> Optio
 }
 
 pub fn diff_line<'a>(patch: &'a str, file: &str, line: u32, side: Side) -> Option<&'a str> {
-    let (mut old_path, mut new_path, mut old, mut new, mut in_hunk) = (None, None, 0u32, 0u32, false);
-    for row in patch.lines() {
-        if row.starts_with("diff --git ") { (old_path, new_path, in_hunk) = (None, None, false); continue; }
-        if !in_hunk {
-            if let Some(p) = row.strip_prefix("--- ") { old_path = diff_path(p); continue; }
-            if let Some(p) = row.strip_prefix("+++ ") { new_path = diff_path(p); continue; }
-        }
-        if row.starts_with("@@ ") { if let Some((o, n)) = hunk_start(row) { (old, new, in_hunk) = (o, n, true); } continue; }
-        if !in_hunk { continue; }
-        let on_old = side == Side::Old && old_path.as_deref() == Some(file) && old == line;
-        let on_new = side == Side::New && new_path.as_deref() == Some(file) && new == line;
-        match row.as_bytes().first() {
-            Some(b' ') => { if on_old || on_new { return Some(row); } old += 1; new += 1; }
-            Some(b'-') => { if on_old { return Some(row); } old += 1; }
-            Some(b'+') => { if on_new { return Some(row); } new += 1; }
-            Some(b'\\') => {}
-            _ => in_hunk = false,
-        }
-    }
-    None
+    let (mut found, wanted) = ([None], HashMap::from([((file, line, side), vec![0])]));
+    index_note_lines(patch, &wanted, &mut found);
+    found[0]
 }
 
 /// Resolves all target `(file, line, side)` note locations in a single linear pass over `patch`.
-fn index_note_lines<'a>(
-    patch: &'a str,
-    wanted: &HashMap<(&str, u32, Side), Vec<usize>>,
-    found: &mut [Option<&'a str>],
-) {
+fn index_note_lines<'a>(patch: &'a str, wanted: &HashMap<(&str, u32, Side), Vec<usize>>, found: &mut [Option<&'a str>]) {
     if patch.is_empty() || wanted.is_empty() { return; }
     let mut remaining = found.iter().filter(|x| x.is_none()).count();
     if remaining == 0 { return; }
@@ -210,22 +191,11 @@ fn index_note_lines<'a>(
         if row.starts_with("@@ ") { if let Some((o, n)) = hunk_start(row) { (old, new, in_hunk) = (o, n, true); } continue; }
         if !in_hunk { continue; }
         let mut record = |path: Option<&str>, line: u32, side: Side| {
-            let Some(p) = path else { return };
-            if let Some(idxs) = wanted.get(&(p, line, side)) {
-                for &idx in idxs {
-                    if found[idx].is_none() {
-                        found[idx] = Some(row);
-                        remaining -= 1;
-                    }
-                }
-            }
+            let Some(idxs) = path.and_then(|p| wanted.get(&(p, line, side))) else { return };
+            for &idx in idxs { if found[idx].is_none() { found[idx] = Some(row); remaining -= 1; } }
         };
         match row.as_bytes().first() {
-            Some(b' ') => {
-                record(old_path.as_deref(), old, Side::Old);
-                record(new_path.as_deref(), new, Side::New);
-                old += 1; new += 1;
-            }
+            Some(b' ') => { record(old_path.as_deref(), old, Side::Old); record(new_path.as_deref(), new, Side::New); old += 1; new += 1; }
             Some(b'-') => { record(old_path.as_deref(), old, Side::Old); old += 1; }
             Some(b'+') => { record(new_path.as_deref(), new, Side::New); new += 1; }
             Some(b'\\') => {}
@@ -450,41 +420,23 @@ fn run_patch(cwd: &Path, refs: &[&str]) -> Result<(String, bool)> {
     }
     let mut child = cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("Could not run git. Is it installed?")?;
     let (out_tx, out_rx) = mpsc::channel();
-    if let Some(out) = child.stdout.take() {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.take((PATCH_CAP + 1) as u64).read_to_end(&mut buf);
-            let _ = out_tx.send(buf);
-        });
-    } else { drop(out_tx); }
     let (err_tx, err_rx) = mpsc::channel();
-    if let Some(err) = child.stderr.take() {
-        std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = err.take(64 * 1024).read_to_end(&mut b);
-            let _ = err_tx.send(b);
-        });
-    } else { drop(err_tx); }
-    let deadline = Instant::now() + GIT_DIFF_TIMEOUT;
-    let mut buf = None;
-    let mut timed_out = false;
+    let drain = |r: Option<Box<dyn Read + Send>>, cap: u64, tx: mpsc::Sender<Vec<u8>>| {
+        if let Some(s) = r { std::thread::spawn(move || { let mut b = Vec::new(); let _ = s.take(cap).read_to_end(&mut b); let _ = tx.send(b); }); }
+    };
+    drain(child.stdout.take().map(|o| Box::new(o) as _), (PATCH_CAP + 1) as u64, out_tx);
+    drain(child.stderr.take().map(|e| Box::new(e) as _), 64 * 1024, err_tx);
+    let (deadline, mut buf, mut timed_out) = (Instant::now() + GIT_DIFF_TIMEOUT, None, false);
     loop {
         if buf.is_none() {
             if let Ok(b) = out_rx.try_recv() {
-                if b.len() > PATCH_CAP {
-                    crate::program::end_tree(&mut child, true);
-                    buf = Some(b);
-                    break;
-                }
+                let over = b.len() > PATCH_CAP;
                 buf = Some(b);
+                if over { crate::program::end_tree(&mut child, true); break; }
             }
         }
         if child.try_wait()?.is_some() { break; }
-        if Instant::now() >= deadline {
-            timed_out = true;
-            crate::program::end_tree(&mut child, true);
-            break;
-        }
+        if Instant::now() >= deadline { timed_out = true; crate::program::end_tree(&mut child, true); break; }
         std::thread::sleep(Duration::from_millis(15));
     }
     let status = child.wait()?;
@@ -502,16 +454,8 @@ fn run_patch(cwd: &Path, refs: &[&str]) -> Result<(String, bool)> {
 }
 
 fn file_stats(repo: &Path, from: &str, head: &str) -> Result<Vec<ReviewFile>> {
-    let counts = run(repo, &["diff", "--numstat", "--no-renames", "-z", from, head, "--"])?;
-    let states = run(repo, &["diff", "--name-status", "--no-renames", "-z", from, head, "--"])?;
-    let states_s = String::from_utf8_lossy(&states);
-    let (mut state_of, mut parts) = (HashMap::new(), states_s.split('\0'));
-    while let (Some(st), Some(p)) = (parts.next(), parts.next()) { state_of.insert(p.to_owned(), st.to_owned()); }
-    Ok(String::from_utf8_lossy(&counts).split('\0').filter_map(|e| {
-        let mut f = e.splitn(3, '\t');
-        let (added, removed, path) = (f.next()?, f.next()?, f.next()?);
-        Some(ReviewFile { state: state_of.get(path).cloned().unwrap_or_else(|| "M".to_owned()), path: path.to_owned(), added: added.parse().ok(), removed: removed.parse().ok() })
-    }).collect())
+    let out = run(repo, &["diff", "--raw", "--numstat", "--no-renames", "-z", from, head, "--"])?;
+    Ok(crate::finish::parse_diff_raw_numstat_z(&out).into_iter().map(|(state, path, added, removed)| ReviewFile { state, path, added, removed }).collect())
 }
 
 fn local_entries(folder: &Path) -> Result<Vec<LocalEntry>> {

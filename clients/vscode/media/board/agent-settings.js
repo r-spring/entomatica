@@ -14,7 +14,8 @@ function takesUltracode(provider, model) {
 }
 const ULTRACODE_TIP = "Ultracode on: this task’s Claude sessions run dynamic workflows, many agents in parallel, which use far more of the account’s limits. Ultracode off: they run none by themselves, even where your Claude settings turn it on.";
 function setSelect(box, value, label = value) {
-  if (value && ![...box.options].some((o) => o.value === value)) box.append(el("option", { value, textContent: label }));
+  // What was added here is not what refillSelect last offered, so its next fill draws the list again.
+  if (value && ![...box.options].some((o) => o.value === value)) { delete box.dataset.offer; box.append(el("option", { value, textContent: label })); }
   box.value = value || "";
 }
 function refillSelect(box, items, { drop = false, keep = "", name = (v) => v } = {}) {
@@ -87,6 +88,7 @@ function agyOrchestratorMenu(providerOf, modelOf, initial = null, onChange = () 
     field("Executor", executorBox),
     field("Executor effort", executorEffortBox));
   let want = { planner: "", plannerEffort: "", executor: "", executorEffort: "" };
+  let defs = { planner: "", plannerEffort: "", executor: "", executorEffort: "", hasDefPlanner: false };
   const readInit = (cfg) => {
     const c = cfg && typeof cfg === "object" ? cfg : {};
     want = {
@@ -105,42 +107,54 @@ function agyOrchestratorMenu(providerOf, modelOf, initial = null, onChange = () 
     const model = String(modelOf() || "").trim().toLowerCase();
     const orch = agyOrchData();
     const planners = orch.planners || [], executors = orch.executors || [];
-    const defPlanner = planners.find((p) => p.id === (orch.defaultPlannerFor?.[model] || ""));
-    const defExecutor = executors.find((e) => e.id === orch.defaultExecutor) || executors[0];
+    const defPlanner = planners.find((p) => p.id === (orch.defaultPlannerFor?.[model] || "")) || null;
+    const defExecutor = executors.find((e) => e.id === orch.defaultExecutor) || executors[0] || null;
+    defs.hasDefPlanner = !!defPlanner;
     const sig = JSON.stringify([model, orch, want]);
     if (sig === lastSig && !drop) return;
     lastSig = sig;
     const syncRole = (mBox, eBox, list, defItem, mKey, eKey, emptyMsg) => {
-      const mItems = [["", defItem ? `Default (${defItem.label})` : "Default"], ...list.map((p) => [p.id, p.label])];
+      const shownDef = defItem || list[0] || null;
+      defs[mKey] = defItem?.id || "";
+      const mItems = list.length ? list.map((p) => [p.id, p.label]) : [["", emptyMsg]];
       const wantM = want[mKey], hasM = !wantM || mItems.some(([v]) => v === wantM);
       refillSelect(mBox, mItems, { drop, keep: hasM ? "" : wantM, name: (v) => agyOrchModelShort(v) });
-      if (wantM && [...mBox.options].some((o) => o.value === wantM)) mBox.value = wantM;
-      want[mKey] = mBox.value;
-      const picked = list.find((p) => p.id === mBox.value) || defItem;
+      const targetM = wantM || shownDef?.id || "";
+      if (targetM && [...mBox.options].some((o) => o.value === targetM)) mBox.value = targetM;
+      const picked = list.find((p) => p.id === mBox.value) || shownDef;
       const efforts = picked?.efforts?.length ? picked.efforts : [];
       eBox.disabled = !efforts.length;
+      const defE = efforts.length ? (efforts.includes("high") ? "high" : efforts[0]) : "";
+      defs[eKey] = defE;
+      if (drop && want[eKey] && !efforts.includes(want[eKey])) want[eKey] = "";
       const eItems = efforts.length
-        ? [["", `Default (${effortName("antigravity", efforts.includes("high") ? "high" : efforts[0])})`], ...efforts.map((e) => [e, effortName("antigravity", e)])]
+        ? efforts.map((e) => [e, effortName("antigravity", e)])
         : [["", emptyMsg]];
       const wantE = want[eKey], hasE = !wantE || eItems.some(([v]) => v === wantE);
       refillSelect(eBox, eItems, { drop: true, keep: hasE ? "" : wantE, name: (e) => effortName("antigravity", e) });
-      if (!eBox.disabled && wantE && [...eBox.options].some((o) => o.value === wantE)) eBox.value = wantE;
-      want[eKey] = eBox.disabled ? "" : eBox.value;
+      if (!eBox.disabled) {
+        const targetE = wantE && [...eBox.options].some((o) => o.value === wantE) ? wantE : defE;
+        eBox.value = targetE;
+      }
+      if (eBox.disabled) want[eKey] = "";
     };
     syncRole(plannerBox, plannerEffortBox, planners, defPlanner, "planner", "plannerEffort", "Pick a Planner first");
     syncRole(executorBox, executorEffortBox, executors, defExecutor, "executor", "executorEffort", "Not adjustable");
   }
-  plannerBox.addEventListener("change", () => { want.planner = plannerBox.value; sync(true); onChange(); });
-  plannerEffortBox.addEventListener("change", () => { want.plannerEffort = plannerEffortBox.value; onChange(); });
-  executorBox.addEventListener("change", () => { want.executor = executorBox.value; sync(true); onChange(); });
-  executorEffortBox.addEventListener("change", () => { want.executorEffort = executorEffortBox.value; onChange(); });
+  plannerBox.addEventListener("change", () => { want.planner = plannerBox.value === defs.planner ? "" : plannerBox.value; sync(true); onChange(); });
+  plannerEffortBox.addEventListener("change", () => { want.plannerEffort = plannerEffortBox.value === defs.plannerEffort ? "" : plannerEffortBox.value; onChange(); });
+  executorBox.addEventListener("change", () => { want.executor = executorBox.value === defs.executor ? "" : executorBox.value; sync(true); onChange(); });
+  executorEffortBox.addEventListener("change", () => { want.executorEffort = executorEffortBox.value === defs.executorEffort ? "" : executorEffortBox.value; onChange(); });
   function value() {
     if (providerOf() !== "antigravity" || !isAgyOrchestrator(modelOf())) return undefined;
     const out = {};
-    if (plannerBox.value) out.planner = plannerBox.value;
-    if (!plannerEffortBox.disabled && plannerEffortBox.value) out.plannerEffort = plannerEffortBox.value;
-    if (executorBox.value) out.executor = executorBox.value;
-    if (!executorEffortBox.disabled && executorEffortBox.value) out.executorEffort = executorEffortBox.value;
+    if (want.planner) out.planner = want.planner;
+    if (!plannerEffortBox.disabled && want.plannerEffort) {
+      out.plannerEffort = want.plannerEffort;
+      if (!out.planner && !defs.hasDefPlanner && plannerBox.value) out.planner = plannerBox.value;
+    }
+    if (want.executor) out.executor = want.executor;
+    if (!executorEffortBox.disabled && want.executorEffort) out.executorEffort = want.executorEffort;
     return Object.keys(out).length ? out : undefined;
   }
   function set(cfg) { readInit(cfg); lastSig = ""; sync(true); }

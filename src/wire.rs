@@ -108,13 +108,12 @@ pub fn endpoint() -> Result<Endpoint> {
     Ok(Endpoint { name: format!("entomatica-{}.sock", secret()?), token: secret()? })
 }
 
+/// The security identifier of the user that this process runs as, in its written form.
 #[cfg(windows)]
-fn owner_security_descriptor() -> Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
-    use interprocess::os::windows::security_descriptor::{AsSecurityDescriptorExt, BorrowedSecurityDescriptor};
+pub(crate) fn current_user_sid() -> Result<String> {
     use std::ffi::c_void;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER: u32 = 1;
-    const SDDL_REVISION_1: u32 = 1;
     #[repr(C)]
     struct SidAndAttributes { sid: *mut c_void, attributes: u32 }
     #[link(name = "kernel32")]
@@ -128,9 +127,6 @@ fn owner_security_descriptor() -> Result<interprocess::os::windows::security_des
         fn OpenProcessToken(proc_h: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
         fn GetTokenInformation(token: *mut c_void, class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
         fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl: *const u16, rev: u32, sd: *mut *mut c_void, sd_size: *mut u32,
-        ) -> i32;
     }
     // SAFETY: Win32 handles and LocalAlloc pointers are checked and freed before returning.
     unsafe {
@@ -154,8 +150,29 @@ fn owner_security_descriptor() -> Result<interprocess::os::windows::security_des
         while *sid_wide.add(len) != 0 { len += 1; }
         let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_wide, len));
         LocalFree(sid_wide.cast());
-        let sddl = format!("D:P(A;;GA;;;{sid_str})");
-        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        Ok(sid_str)
+    }
+}
+
+#[cfg(windows)]
+fn owner_security_descriptor() -> Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
+    use interprocess::os::windows::security_descriptor::{AsSecurityDescriptorExt, BorrowedSecurityDescriptor};
+    use std::ffi::c_void;
+    const SDDL_REVISION_1: u32 = 1;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16, rev: u32, sd: *mut *mut c_void, sd_size: *mut u32,
+        ) -> i32;
+    }
+    let sddl = format!("D:P(A;;GA;;;{})", current_user_sid()?);
+    let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: the text ends in zero, and the LocalAlloc pointer is checked, copied and freed.
+    unsafe {
         let mut raw_sd: *mut c_void = std::ptr::null_mut();
         ensure!(
             ConvertStringSecurityDescriptorToSecurityDescriptorW(wide.as_ptr(), SDDL_REVISION_1, &mut raw_sd, std::ptr::null_mut()) != 0
@@ -232,6 +249,46 @@ impl Read for Pipe { fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { (
 impl Write for Pipe {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> { (&*self.0).write(buf) }
     fn flush(&mut self) -> io::Result<()> { (&*self.0).flush() }
+}
+
+/// Queries how many bytes are waiting to be read from a Windows named pipe without blocking.
+/// Calling `PeekNamedPipe` avoids holding the synchronous pipe I/O lock while multiplexing reads and writes.
+#[cfg(windows)]
+pub fn pipe_peek_available(pipe: &Pipe) -> io::Result<usize> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn PeekNamedPipe(
+            pipe: *mut c_void,
+            buffer: *mut c_void,
+            buffer_size: u32,
+            bytes_read: *mut u32,
+            total_bytes_avail: *mut u32,
+            bytes_left: *mut u32,
+        ) -> i32;
+    }
+    match &*pipe.0 {
+        Stream::NamedPipe(s) => {
+            let mut avail: u32 = 0;
+            // SAFETY: valid open named pipe handle; null buffer queries available byte count only.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    s.as_handle().as_raw_handle().cast(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut avail,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                Ok(avail as usize)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+    }
 }
 
 /// Aborts pending reads/writes on a [`Pipe`] so a kicked/lagging client exits immediately.

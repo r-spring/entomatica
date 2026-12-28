@@ -36,7 +36,7 @@ fn main() {
         std::process::exit(Command::new(next).args(env::args_os().skip(1)).status().unwrap().code().unwrap_or(1));
     }
     let wanted: Vec<String> = env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
-    let checks: [(&str, fn()); 28] = [
+    let checks: [(&str, fn()); 29] = [
         ("migration", migration),
         ("held", held),
         ("frames", frames),
@@ -63,6 +63,7 @@ fn main() {
         ("stopping", stopping),
         ("rename_done", rename_done),
         ("delegation", delegation),
+        ("consult", consult),
         ("background", background),
         ("consoles", consoles),
     ];
@@ -269,7 +270,12 @@ fn stand_in(name: &str) -> i32 {
     raw();
     // A program of its own that it leaves running, when a check asks for one.
     if record.join(format!("{name}.child")).exists() {
-        let child = Command::new(env::current_exe().unwrap())
+        // A line in that file names the program and what it is asked, as a script would run it.
+        let line = fs::read_to_string(record.join(format!("{name}.child"))).unwrap();
+        let mut words = line.lines();
+        let program = words.next().filter(|w| !w.is_empty()).unwrap_or(name);
+        let child = Command::new(env::current_exe().unwrap().with_file_name(format!("{program}{}", env::consts::EXE_SUFFIX)))
+            .args(words)
             .env("STAND_IN_SLEEP", "120")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1485,6 +1491,9 @@ fn reports() {
     );
     let task = bench.task(1);
     assert_eq!(task["flag"], "limited", "{task}");
+    let limits = rusqlite::Connection::open(bench.dir.join(".entomatica").join("board.sqlite3")).unwrap()
+        .query_row("SELECT count(*) FROM events WHERE kind='limit'", [], |r| r.get::<_, u32>(0)).unwrap();
+    assert_eq!(limits, 1);
     assert_eq!(
         task["line"],
         "Claude stopped at the weekly limit: resets Dec 3, 8pm (America/Vancouver)"
@@ -2980,6 +2989,24 @@ fn antigravity_panel() {
     assert_eq!(bench.task(2)["ticket"], true);
     bench.ok(&["requeue", "2"]);
 
+    // A new conversation whose first prompt was never sent is forgotten: the next start sends it in another.
+    bench.ok(&["add", "--provider", "antigravity", "--place", "panel", "--prompt", "Mend the roof", "Roof"]);
+    for made in ["0000c0a1-0000-4000-8000-000000000003", "0000c0a1-0000-4000-8000-000000000004"] {
+        bench.ok(&["start", "3"]);
+        let mut window = Window::open(&bench, "3");
+        let ready = window.next("the ready line of an unsent prompt")["ready"].clone();
+        assert_eq!(ready["conversation"], Value::Null, "{ready}");
+        assert!(ready["prompt"].as_str().unwrap().ends_with("Mend the roof"), "{ready}");
+        window.send(json!({ "conversation": made }));
+        assert_eq!(window.next("the unsent conversation to be recorded"), json!({ "recorded": made }));
+        window.send(json!({ "end": "failed", "why": "Its first prompt was not sent" }));
+        window.next("the end of an unsent prompt");
+        window.ended();
+        let task = bench.task(3);
+        assert_eq!((task["state"].as_str(), task["session"].as_str()), (Some("failed"), Some("")), "{task}");
+        bench.ok(&["requeue", "3"]);
+    }
+
     assert_eq!(listing(&store), [transcript_of(conversation)]);
 }
 
@@ -3536,7 +3563,8 @@ fn stopping() {
     let said = bench.ok(&["stop", "1"]);
     assert!(said.contains("#1 is stopping: the command that runs it in its terminal"), "{said}");
     terminal.ended();
-    assert!(terminal.text.contains("Task #1 was stopped: you asked"), "{:?}", terminal.text);
+    // The command has ended, and its last words can still be on their way.
+    terminal.wait_for("Task #1 was stopped: you asked");
     let task = bench.task(1);
     assert_eq!(task["state"], "review", "{task}");
     until("the stopped program and the one it started to end", || !alive(program) && !alive(child));
@@ -3669,8 +3697,12 @@ fn delegation() {
     let grant = bench.task(1)["delegation"].clone();
     assert_eq!((&grant["open"], &grant["used"]["open"], &grant["used"]["total"]), (&json!(2), &json!(2), &json!(2)), "{grant}");
 
-    // It starts one, and is refused a task that is not below it, and its own.
-    run(lead, &["start", "3"]);
+    // It starts one, and is refused a task that is not below it, and its own. The one it starts
+    // outlives the panel that the session runs in: the panel's wrapper ends all it holds as it goes.
+    // Nothing is read from it, as the one it starts may keep what it inherits open.
+    let ended = bench.command(WRAPPER).env("PATH", &path).env("ENTOMATICA_TASK", "1").args([CLI, "start", "3"])
+        .stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+    assert!(ended.success(), "{ended}");
     until("#3 to be ready", || bench.ok(&["screen", "3"]).contains("grok-ready"));
     for args in [&["stop", "2"][..], &["start", "2"], &["close", "2"]] {
         let said = refused(lead, args);
@@ -3774,6 +3806,47 @@ fn delegation() {
     assert!(refused(lead, &["stop", "2"]).contains("Task #2 is not below #1"));
     assert!(run(lead, &["stop", "6"]).contains("#6 is stopping"));
     until("#6 to be in Review", || bench.task(6)["state"] == "review");
+}
+
+// A session asks a model of another provider with one command: a subtask the user can see, which it
+// waits for, whose answer it prints and which is done once it has answered.
+fn consult() {
+    let bench = Bench::new("consult-");
+    bench.ok(&["init", "3"]);
+    bench.ok(&["add", "--provider", "claude", "--permission", "ask", "--prompt", "Lead the work", "Lead"]);
+    let said = bench.inside("1", &["consult", "--provider", "codex", "--prompt", "Is it right?", "--timeout", "30", "Second view"]);
+    assert!(said.trim_end().ends_with("\nAll done."), "{said}");
+    let child = bench.task(2);
+    assert_eq!((child["parent"].as_u64(), child["provider"].as_str(), child["permission"].as_str(), child["state"].as_str()), (Some(1), Some("codex"), Some("ask"), Some("done")), "{child}");
+    // Antigravity has no "ask", so its subtask starts with the widest it has that is no wider.
+    bench.inside("1", &["add", "--provider", "antigravity", "--prompt", "Look", "Narrower"]);
+    assert_eq!(bench.task(3)["permission"], "plan");
+
+    // What a session opens has the session's sign-in written down, so that it is resumed on the
+    // same one: its own for the same provider, and otherwise the one its environment names.
+    let spare = bench.temp.path().join("user").join(".claude-accounts").join("spare");
+    fs::create_dir_all(&spare).unwrap();
+    bench.ok(&["add", "--provider", "claude", "--account", "spare", "--prompt", "Lead", "On spare"]);
+    bench.inside("4", &["add", "--provider", "claude", "--prompt", "Part", "Same provider"]);
+    bench.inside("4", &["add", "--provider", "claude", "--account", "", "--prompt", "Part", "Named none"]);
+    let out = bench.command(CLI).env("ENTOMATICA_TASK", "3").env("CLAUDE_CONFIG_DIR", &spare)
+        .args(["add", "--provider", "claude", "--permission", "plan", "--prompt", "Part", "From another provider"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!([5, 6, 7].map(|id| bench.task(id)["account"].as_str().unwrap_or_default().to_owned()), ["spare", "", "spare"]);
+
+    // A program that a session starts without a word of it in its own record is seen all the same.
+    fs::write(bench.record.join("claude.child"), "codex\nexec\n-m\ngpt-6.2-sol\nHidden in a script\n").unwrap();
+    bench.ok(&["start", "1", "--detach"]);
+    let list = |all: &[&str]| -> Vec<Value> {
+        let told: Value = serde_json::from_str(&bench.ok(&[&["processes", "1", "--json"], all].concat())).unwrap();
+        told["processes"].as_array().unwrap().clone()
+    };
+    until("the hidden program to be recorded", || list(&[]).iter().any(|p| p["kind"] == "asks"));
+    let rows = list(&[]);
+    let (hidden, root) = (rows.iter().find(|p| p["kind"] == "asks").unwrap(), rows.iter().find(|p| p["parent"].is_null()).unwrap());
+    assert_eq!((&hidden["doing"], &hidden["parent"], &hidden["state"]), (&json!("Asks codex (gpt-6.2-sol): Hidden in a script"), &root["id"], &json!("running")));
+    bench.ok(&["stop", "1"]);
+    until("every process to be recorded as ended", || { let all = list(&["--all"]); all.len() >= 2 && all.iter().all(|p| p["state"] == "ended") });
 }
 
 // A Claude turn that ends while work it started still runs stays in Running, with what it waits

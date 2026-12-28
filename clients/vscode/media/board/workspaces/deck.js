@@ -18,10 +18,12 @@ Entomatica.register({
     const { box, btn, h, icon, tool, item, paint, text, title, view, profile } = ui, tasks = ui.tasks;
     const map = new Map(tasks.map((t) => [t.id, t])), cap = { four: 4, two: 2, one: 1 }[profile.options.count], max = Math.min(tasks.length, cap);
     const locked = new Set(view.locked || []), toggled = new Set(view.toggled || []), filtered = ui.filter !== "all" || !!(ui.board.query || ui.filters());
-    const savedSlots = view.slots || [], slots = Array.from({ length: max }, (_, i) => map.get(savedSlots[i]));
+    // Filtered, the wall is arranged for this filter alone: the kept slots stay for when it is cleared.
+    const filterKey = filtered ? JSON.stringify([ui.filter, ui.board.query, ui.board.provider, ui.board.account, ui.board.stateFilter]) : "", own = filtered && v.filtered?.key === filterKey ? v.filtered : null;
+    const savedSlots = own?.slots || view.slots || [], slots = Array.from({ length: max }, (_, i) => map.get(savedSlots[i]));
     const cands = [...new Set([ui.selected, ...profile.order.map((k) => tasks.find((t) => ui.phase(t) === k)), ...tasks])].filter((t) => t && !slots.includes(t));
     for (let i = 0; i < max; i++) if (!slots[i]) slots[i] = cands.shift();
-    let index = Math.min(view.active || 0, max - 1);
+    let index = Math.min((own || view).active || 0, max - 1);
     const free = () => (locked.has(slots[index]?.id) ? slots.findIndex((t) => !locked.has(t.id)) : index);
     if (v.last !== ui.selected.id) {
       const found = slots.indexOf(ui.selected);
@@ -31,6 +33,7 @@ Entomatica.register({
     v.slots = slots; v.last = ui.selected.id;
     const assign = (target) => { const next = [...(view.slots || [])]; slots.forEach((t, i) => { const p = next.indexOf(t.id, max); if (p >= 0) next[p] = next[i]; next[i] = t.id; }); view.slots = next.filter(Boolean); view.active = target; };
     if (!filtered) assign(index);
+    v.filtered = filtered ? { key: filterKey, slots: slots.map((t) => t.id), active: index } : null;
     const remember = () => ui.remember({ slots: view.slots || [], locked: [...locked], toggled: [...toggled] });
     const noSpace = () => { if (v.notice) v.notice.textContent = "All slots are pinned. Unpin one to replace it."; };
     const pick = (t) => {
@@ -50,7 +53,7 @@ Entomatica.register({
       }
       flip("locked", locked, t.id);
     };
-    const solo = view.solo && max > 1, num = (i) => String(i + 1).padStart(2, "0");
+    const solo = view.solo && max > 1, num = (i) => String(i + 1);
     if (v._barSig !== String(max)) {
       v._barSig = String(max); v.notice = h("span", { role: "status", className: "dk-message", textContent: "Click a session to put it in the selected slot." });
       paint(v.bar, text("", "Session deck", "h1"), v.notice, text("dk-keys", `1 – ${max}   /   Select slot`));
@@ -86,21 +89,23 @@ Entomatica.register({
       if (rec.headSig !== hSig) {
         rec.headSig = hSig;
         const lock = tool(locked.has(t.id) ? "Unpin" : "Pin to deck", icon("pin"), () => pin(t, i), `lock:${t.id}`); lock.setAttribute("aria-pressed", String(locked.has(t.id)));
-        const choose = btn(`${num(i)}  /  ${ui.providerName(t)}`, () => pick(t), "dk-address", null, `slot:${t.id}`); choose.setAttribute("aria-pressed", String(index === i));
-        paint(head, choose, lock, btn(full ? "Summary" : "Full card", () => flip("toggled", toggled, t.id), "dk-mode", icon("term"), `content:${t.id}`),
+        const choose = btn(`Slot ${num(i)} · ${ui.providerName(t)}`, () => pick(t), "dk-address", null, `slot:${t.id}`); choose.setAttribute("aria-pressed", String(index === i));
+        const modeBtn = btn(full ? "Summary" : "Expand here", () => flip("toggled", toggled, t.id), "dk-mode", icon("term"), `content:${t.id}`);
+        modeBtn.title = full ? "Return this slot to a compact summary." : "Expand the full card inside this slot.";
+        paint(head, choose, lock, modeBtn,
           max > 1 ? btn(solo ? "All sessions" : "Solo", () => { view.solo = !solo; view.active = i; v.last = null; ui.select(t); }, "dk-solo", null, `solo:${t.id}`) : null);
       }
       if (full && ui.model.open?.id !== t.id) { rec.bodySig = ""; ui.mountCard(body, t); foot.hidden = true; }
       else {
         const bSig = `${t._sig || t.updatedAt}|${ui.question(t) ? 1 : 0}|${ui.phase(t)}|${ui.modelName(t)}|${BoardAgents.has(t.id) ? 1 : 0}`;
         if (rec.bodySig !== bSig) {
-          rec.bodySig = bSig; const line = ui.brief(t), q = ui.question(t);
+          rec.bodySig = bSig; const line = ui.brief(t);
           paint(body, box("dk-summary", box("dk-meta", ui.status(t), text("", ui.modelName(t)), ui.age(t.updatedAt, "short")),
             btn(t.title, () => ui.open(t), "dk-heading", null, `screen:${t.id}`),
             t.prompt && t.prompt !== t.title && t.prompt !== line ? box("dk-stream dk-input", text("dk-prompt", ">"), text("", t.prompt, "p")) : null,
             box("dk-stream", ui.symbol(t), text("", line || ui.line(t).text, "p")), BoardAgents.strip(t),
-            !q && ui.phase(t) === "review" && ui.evidence(t) ? text("dk-result", ui.evidence(t)) : null));
-          paint(foot, ui.actions(t, { primary: !q }));
+            ui.phase(t) === "review" && ui.evidence(t) ? text("dk-result", ui.evidence(t)) : null));
+          paint(foot, ui.actions(t));
         }
         foot.hidden = false;
       }

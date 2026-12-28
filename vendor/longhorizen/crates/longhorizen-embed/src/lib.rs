@@ -1,6 +1,7 @@
 //! In-process LongHoriZen embedding facade for Entomatica and native CLI tracking.
 
 pub mod providers;
+#[cfg(feature = "standalone-hub")]
 pub mod session_track;
 
 use std::collections::HashMap;
@@ -17,7 +18,7 @@ use longhorizen_core::types::{
     Operation, Rational128, Resolution, Role, Score, Sha256Hex, Sources, TaskBucket,
 };
 use longhorizen_core::util::{JsonExt, format_scaled_decimal};
-use longhorizen_store::HubDb;
+pub use longhorizen_store::HubDb;
 use longhorizen_store::catalog_io::{read_fresh_catalog, refresh_catalog};
 use longhorizen_store::outcomes_io::{atomic_write, ingest_single_outcome, write_once};
 use longhorizen_store::util::{now_unix_secs, random_hex, read_json_bom};
@@ -414,6 +415,16 @@ pub fn emit_and_ingest(input: TaskOutcomeInput, horizon_dir: &Path) -> Result<Em
 
 /// Same as [`emit_and_ingest`], allowing callers such as backfill to defer `catalog-v1.json` refresh.
 pub fn emit_and_ingest_opts(input: TaskOutcomeInput, horizon_dir: &Path, refresh_cat: bool) -> Result<EmitSummary> {
+    emit_and_ingest_with_db(input, horizon_dir, refresh_cat, None)
+}
+
+/// Same as [`emit_and_ingest_opts`], optionally reusing an open [`HubDb`] handle across calls.
+pub fn emit_and_ingest_with_db(
+    input: TaskOutcomeInput,
+    horizon_dir: &Path,
+    refresh_cat: bool,
+    existing_db: Option<&mut HubDb>,
+) -> Result<EmitSummary> {
     let source = input.source.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(SOURCE);
     let p_hash = project_hash(&input.repo_path);
     let code = card_code_with_hash(source, &p_hash, &input.task_id);
@@ -482,13 +493,20 @@ pub fn emit_and_ingest_opts(input: TaskOutcomeInput, horizon_dir: &Path, refresh
         atomic_write(&receipt_path, &serde_json::to_vec(&Value::Object(merge_existing_receipt(&receipt_path, payload)?))?)?;
     }
 
-    let mut db = HubDb::open(&input.db_path.unwrap_or_else(|| horizon_dir.join("research.sqlite3")))?;
-    let _ = ingest_single_outcome(&mut db, &receipt_path)?;
+    let mut owned_db;
+    let db = match existing_db {
+        Some(db) => db,
+        None => {
+            owned_db = HubDb::open(&input.db_path.unwrap_or_else(|| horizon_dir.join("research.sqlite3")))?;
+            &mut owned_db
+        }
+    };
+    let _ = ingest_single_outcome(db, &receipt_path)?;
     let latest_seq = db.latest_live_seq()?;
     let cached_cat = read_fresh_catalog(horizon_dir, now_unix_secs());
     let cached_through = cached_cat.as_ref().and_then(|c| c.i64("through"));
     let (catalog_refreshed, catalog_through) = if refresh_cat && let Some(latest) = latest_seq && cached_through != Some(latest) {
-        (true, Some(refresh_catalog(&mut db, horizon_dir, false)?.through))
+        (true, Some(refresh_catalog(db, horizon_dir, false)?.through))
     } else {
         (false, cached_through)
     };

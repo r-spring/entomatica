@@ -16,7 +16,7 @@ function laneNeighbours(t) {
 function moveCard(t, beside, after, to, of) {
   const key = columnOf(t), list = BoardOrder.move(orderedCards(key, (state.tasks || []).filter((x) => columnOf(x) === key)), t, beside.n, after);
   if (!list) return;
-  if (typeof clearLaneAnchor === "function") clearLaneAnchor(key);
+  if (typeof clearLaneAnchor === "function") { clearLaneAnchor(key); clearLaneAnchor("tab:" + key); }
   saveLayout({ order: { [key]: list } }); announce(`Moved ${t.title} to place ${to + 1} of ${of}`);
 }
 function moveBy(t, by) {
@@ -127,7 +127,7 @@ window.addEventListener("keydown", (e) => {
 
 function arrangeTile(tile, t) {
   if (partValue("card.size") !== "roomy" || t.said) return tile;
-  const line = tile.querySelector(":scope > .ln"), first = (line?.textContent || "").trim(), text = (t.line || t.prompt || "").trim();
+  const line = tile.querySelector(":scope > .ln"), first = (line?.querySelector(".ln-text")?.textContent || "").trim(), text = (t.line || t.prompt || "").trim();
   const more = text.startsWith(first) ? text.slice(first.length).trim() : text;
   if (more && line) line.after(el("p", { cls: "t-more", text: more }));
   return tile;
@@ -146,8 +146,8 @@ function cardPart(id, sec, t) {
   return sec;
 }
 
-const settingsItem = (group, title) => button("Settings…", () => openSettings(group), title);
-const laneMenuItems = () => [settingsItem("card", "How much a card shows, and in what order"), button("Parts of an open card…", () => openSettings("open"), "Show, collapse or hide each part of an open card")];
+const settingsItem = (group, title) => button("Settings…", () => ensureSettings(group), title);
+const laneMenuItems = () => [settingsItem("card", "How much a card shows, and in what order"), button("Parts of an open card…", () => ensureSettings("open"), "Show, collapse or hide each part of an open card")];
 function pillMenuItems(key) {
   const name = PROVIDER_NAMES[key] || "Terminal", on = boardUi.provider === key;
   return [

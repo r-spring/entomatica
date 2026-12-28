@@ -21,6 +21,8 @@ pub trait Store {
         let _ = before;
         self.remove(id)
     }
+    /// Runs a batch of removals inside one transaction when supported by the store.
+    fn in_tx<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> { f(self) }
 }
 
 #[derive(Debug)]
@@ -70,14 +72,22 @@ pub fn run(store: &mut impl Store, days: u32, dry_run: bool, now: i64) -> Result
     let mut list = due(&all, days, now);
     list.sort_by_key(|r| (std::cmp::Reverse(depth(r.id, &parents)), r.id));
     let (mut report, mut blocked) = (Report { days, dry_run, removed: Vec::new(), failed: Vec::new() }, HashSet::new());
-    for row in list {
-        if dry_run { report.removed.push(row); continue; }
-        let fail = if blocked.contains(&row.id) { Some("a child task could not be removed".into()) }
-            else { store.remove_due(row.id, before).err().map(|e| format!("{e:#}")) };
-        match fail {
-            None => report.removed.push(row),
-            Some(why) => { if let Some(p) = row.parent { blocked.insert(p); } report.failed.push((row.id, why)); }
-        }
+    if dry_run {
+        report.removed = list;
+        return Ok(report);
+    }
+    if !list.is_empty() {
+        store.in_tx(|store| {
+            for row in list {
+                let fail = if blocked.contains(&row.id) { Some("a child task could not be removed".into()) }
+                    else { store.remove_due(row.id, before).err().map(|e| format!("{e:#}")) };
+                match fail {
+                    None => report.removed.push(row),
+                    Some(why) => { if let Some(p) = row.parent { blocked.insert(p); } report.failed.push((row.id, why)); }
+                }
+            }
+            Ok(())
+        })?;
     }
     Ok(report)
 }

@@ -70,11 +70,11 @@ function partRow(p, swatches) {
     return row(box, () => show(partKept(p)));
   }
   if (p.kind === "color") {
-    const box = el("input", { type: "text", maxLength: 9, spellcheck: false, placeholder: "Theme’s" }), swatch = el("input", { type: "color", ariaLabel: p.name });
-    const show = typedBox(box, (v) => partFits(p, v), "Use #RRGGBB or #RRGGBBAA.", save);
-    swatch.onchange = () => save(swatch.value + String(partValue(p.id) || "").slice(7));
-    swatches.push([p, swatch]);
-    return row(box, () => show(partValue(p.id)), el("span", { cls: "theme-color" }, swatch, box));
+    const pair = colorPairInput({ id: `set-${p.id}`, label: p.name, placeholder: "Theme’s" });
+    const show = typedBox(pair.input, (v) => partFits(p, v), "Use #RRGGBB or #RRGGBBAA.", save);
+    pair.swatch.onchange = () => save(pair.swatch.value + String(partValue(p.id) || "").slice(7));
+    swatches.push([p, pair.swatch]);
+    return row(pair.input, () => show(partValue(p.id)), pair.el);
   }
   const box = choose(p.name, []); let sig = "";
   const items = () => (p.kind === "theme" ? BoardTheme.choices(state.look) : partChoices(p));
@@ -106,12 +106,13 @@ function partGrid(parts) {
 const partGroup = (p) => p.id.slice(0, p.id.indexOf("."));
 const partsIn = (group) => PART_LIST.parts.filter((p) => partGroup(p) === group);
 const changedParts = (parts = PART_LIST.parts) => parts.filter((p) => partChanged(p.id));
-const SETTINGS_OWN = { start: "What new tasks start on", finish: "Finish and sync", panels: "Agents’ own panels", addons: "Add-ons", folder: "This folder", editor: "This extension in VS Code" };
+const SETTINGS_OWN = { start: "What new tasks start on", finish: "Finish and sync", panels: "Agents’ own panels", addons: "Add-ons", measure: "Measurement", folder: "This folder", editor: "This extension in VS Code" };
 const SETTINGS_OWN_TEXT = {
   start: "default agent provider model effort permission place opens in worktree account ultracode goal swarm new task",
   finish: "finish sync merge push pull delivery branch rebase conflict check review clean",
   panels: "claude codex grok panel extension relay restart connect disconnect",
-  addons: "addons add-ons packages publisher verify start stop access grants revoke delete stored measurements purge isolation lifecycle status",
+  addons: "addons add-ons packages publisher install enable disable start stop panel access grants revoke delete data purge-data uninstall lifecycle status",
+  measure: "measurement measure usage tokens calls readings gaps coverage providers transcripts start pause resume stop inspect fields export summary delete kept measurements retention private status",
   folder: "this folder slots limit capability profiles import entomatical turn off board command",
 };
 const settingsHeading = (name, parts) => {
@@ -144,35 +145,101 @@ function folderControls() {
     el("p", { cls: "muted", text: [state.command && `entomatica ${state.command}`, state.pushed ? "Live updates from the command" : "Reading the board every two seconds"].filter(Boolean).join(" · ") }),
     el("div", { cls: "row" },
       button(`${state.occupied} of ${state.limit} slots…`, thenClose(() => send("limit")), "Change the maximum number of tasks allowed to run at the same time.", "b-sec"),
-      typeof openProfileEditor === "function" && button("Capability profiles…", thenClose(() => openProfileEditor()), "Create, check and apply the capability profiles tasks use. Nothing is applied until you choose to.", "b-sec"),
+      (typeof ensureProfileEditor === "function" || typeof openProfileEditor === "function") && button("Capability profiles…", thenClose(() => (typeof ensureProfileEditor === "function" ? ensureProfileEditor() : openProfileEditor())), "Create, check and apply the capability profiles tasks use. Nothing is applied until you choose to.", "b-sec"),
       state.entomaticalTasks > 0 && button(`Import from Entomatical (${state.entomaticalTasks})…`, thenClose(() => send("importEntomatical")), "Convert open and done Entomatical cards with their history into this board. Leaves .entomatical/ untouched.", "b-sec"),
       button("Turn off in this folder", thenClose(() => send("off")), "Stop showing and reading this folder’s board. Tasks and running sessions are left alone.", "b-ghost"))];
 }
 
 // ---- Add-ons ------------------------------------------------------------------------------------
-const addonRequest = (action) => send("addon", { action });
+const addonRequest = (action, extra) => send("addon", { action, ...extra });
 function addonControls() {
-  const act = (name, action, tip) => button(name, () => addonRequest(action), tip, "b-sec");
-  const status = el("p", { role: "status" }), detail = el("p", { cls: "muted" }), note = el("p", { cls: "muted" });
-  const verify = act("Verify package…", "verify", "Choose a local folder and supply the publisher’s public key. Grants no access.");
-  const start = act("Start…", "start", "Verify a package, review the proposed access and confirm in a visible terminal.");
+  const listEl = el("div", { cls: "col" }), note = el("p", { cls: "muted" }), errEl = el("p", { role: "status", cls: "muted" });
+  const install = button("Install…", () => addonRequest("install"), "Choose a local add-on folder outside your projects. Installs disabled by default.", "b-sec");
+  const refresh = button("Refresh", () => addonRequest("list"), "Read installed add-ons and their status.", "b-sec");
   const sync = () => {
-    const s = state.addon?.status, active = ["starting", "active", "stale", "stopping"].includes(s?.state);
-    verify.disabled = !state.trusted;
-    start.disabled = !state.trusted || s?.available !== true || active || !!s?.cleanup_required;
-    setText(status, s ? [s.id, s.version, s.state].filter(Boolean).join(" · ") : state.addon?.error || "Refresh to check add-on status.");
-    setText(detail, s ? `Grants · ${s.topics} · Retention · ${s.retention}\nIsolation · ${s.isolation} · Lag · ${s.lag ?? "unknown"} · Gaps · ${s.gaps ?? "unknown"}\nLast stop · ${s.last_stop || "none"}` : "");
-    setText(note, s?.cleanup_required ? "Temporary log remains. On a trusted board, choose Delete stored measurements after stopping." :
-      !state.trusted ? "Trust this board before selecting a package." : s?.available === false ?
-      "Hosted execution is unavailable on this platform. You can still verify a package." :
-      "Only task lifecycle can be shared. Starting always requires your approval.");
+    const items = Array.isArray(state.addon?.list) ? state.addon.list
+      : (state.addon?.status?.id ? [state.addon.status] : []);
+    install.disabled = !state.trusted;
+    setText(errEl, state.addon?.error || "");
+    setText(note, !state.trusted
+      ? "Trust this board before installing or enabling add-ons."
+      : "Add-ons stay disabled until you review and grant their capabilities.");
+    if (!items.length) {
+      replaceKids(listEl, el("p", { cls: "muted", text: "No add-ons installed yet. Choose Install… to add a local package." }));
+      return;
+    }
+    const cards = items.map((a) => {
+      const running = ["connecting", "active", "paused", "stale", "starting", "stopping"].includes(a.state);
+      const heading = [a.name || a.id, a.version, a.mode, a.state].filter(Boolean).join(" · ");
+      const tiers = Array.isArray(a.tiers) && a.tiers.length ? `Tiers ${a.tiers.join(",")}` : "No grants";
+      const topics = Array.isArray(a.granted) ? (a.granted.join(", ") || "None") : (a.topics || "None");
+      const meta = [
+        `${tiers} · ${topics}`,
+        `Lag · ${a.lag ?? "unknown"} · Gaps · ${a.gaps ?? "unknown"}`,
+        a.last_stop ? `Last stop · ${a.last_stop}` : "",
+      ].filter(Boolean).join("\n");
+      const headRow = el("div", { cls: "row" },
+        el("strong", { text: heading }),
+        a.unsigned && el("span", { cls: "chip warn", text: "unsigned" }));
+      const detail = el("p", { cls: "muted", text: meta });
+      detail.style.whiteSpace = "pre-line";
+      const panelBtn = Array.isArray(a.panels) && a.panels.length > 0
+        ? button("Open panel", () => addonRequest("open-panel", { id: a.id, panelId: a.panels[0].id }), "Open this add-on’s view inside Entomatica.", "b-sec")
+        : null;
+      const enableBtn = a.enabled
+        ? button("Disable", () => addonRequest("disable", { id: a.id }), "Temporarily suspend this add-on without deleting data.", "b-sec")
+        : button("Enable", () => addonRequest("enable", { id: a.id }), "Review and grant capabilities for this add-on.", "b-sec");
+      enableBtn.disabled = !a.enabled && !state.trusted;
+      const runBtn = running
+        ? button("Stop", () => addonRequest("stop", { id: a.id }), "Stop this running add-on.", "b-sec")
+        : button("Start", () => addonRequest("start", { id: a.id }), "Start this enabled add-on.", "b-sec");
+      runBtn.disabled = !running && (!state.trusted || !a.enabled);
+      return el("div", { cls: "col" }, headRow, detail,
+        el("div", { cls: "row" }, enableBtn, runBtn, panelBtn,
+          button("Revoke…", () => addonRequest("revoke", { id: a.id }), "Withdraw access, bump grant epoch, and stop delivery.", "b-sec"),
+          button("Delete data…", () => addonRequest("purge-data", { id: a.id }), "Remove this add-on’s private data folder.", "b-sec"),
+          button("Uninstall…", () => addonRequest("uninstall", { id: a.id }), "Remove the installed bundle and registry entry.", "b-sec")));
+    });
+    replaceKids(listEl, ...cards);
+  };
+  sync(); settingsLive.push(sync);
+  return [el("h3", { text: "Add-ons" }),
+    el("div", { cls: "row" }, refresh, install),
+    errEl, note, listEl];
+}
+
+// ---- Measurement --------------------------------------------------------------------------------
+const measureRequest = (action) => send("measure", { action });
+const measureSize = (n) => (n == null ? "unknown size" : n < 1024 ? `${n} bytes` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+function measureControls() {
+  const act = (name, action, tip) => button(name, () => measureRequest(action), tip, "b-sec");
+  const status = el("p", { role: "status" }), detail = el("p", { cls: "muted" }), note = el("p", { cls: "muted" });
+  const start = act("Start…", "start", "Choose providers, permissions and how long to keep measurements, then confirm in a visible terminal.");
+  const pause = act("Pause", "pause", "Stop taking readings until you resume.");
+  const resume = act("Resume", "resume", "Take readings again with the same providers and permissions.");
+  const stop = act("Stop", "stop", "End measurement on this board. Kept measurements stay until they expire or you delete them.");
+  const save = act("Export summary…", "export", "Save a private summary of this board’s kept measurements to a file you choose.");
+  const remove = act("Delete kept measurements…", "delete", "Remove every kept measurement of this board. Copies you already exported stay.");
+  const sync = () => {
+    const s = state.measure?.status, known = (n) => n ?? "unknown";
+    start.disabled = !state.trusted || !["off", "interrupted"].includes(s?.state);
+    pause.disabled = s?.state !== "active"; resume.disabled = s?.state !== "paused";
+    stop.disabled = !["active", "paused"].includes(s?.state);
+    save.disabled = remove.disabled = !s || s.stored.days === 0;
+    setText(status, s ? [s.state, ...s.providers.map((p) => PROVIDER_NAMES[p] || p)].join(" · ") : state.measure?.error || "Refresh to check measurement status.");
+    setText(detail, s ? [
+      s.state !== "off" && `Transcripts · ${s.transcripts ? "read" : "not read"} · Task starts · ${s.starts_counted ? "counted" : "not counted"} · Unreviewed versions · ${s.unreviewed ? "included" : "set aside"} · Keep for · ${s.keep_days === 0 ? "not kept" : s.keep_days == null ? "unknown" : `${s.keep_days} days`}`,
+      `Tasks · ${known(s.tasks)} · Calls · ${known(s.calls)} · Readings · ${known(s.readings)} · Set aside · ${known(s.set_aside)} · Gaps · ${known(s.gaps)}`,
+      s.stored.days === 0 ? "Kept · none" : `Kept · days ${known(s.stored.days)} · ${measureSize(s.stored.bytes)} · Oldest · ${s.stored.oldest || "unknown"}`,
+      `Last stop · ${s.last_stop || "none"}`,
+    ].filter(Boolean).join("\n") : "");
+    setText(note, `${state.trusted ? "" : "Trust this board before starting measurement. "}Measurement is off by default and private to this computer. It calls no model, and no add-on receives it yet.`);
   };
   detail.style.whiteSpace = "pre-line";
   sync(); settingsLive.push(sync);
-  return [el("h3", { text: "Add-ons" }), status, detail,
-    el("div", { cls: "row" }, act("Refresh", "status", "Read this board’s latest add-on status."), act("Grants", "grants", "Read the effective grants for this board.")),
-    note, el("div", { cls: "row" }, verify, start, act("Stop", "stop", "End delivery to this add-on.")),
-    el("div", { cls: "row" }, act("Revoke…", "revoke", "Stop delivery and withdraw access."), act("Delete stored measurements…", "purge", "Remove locally retained measurements. Exported copies are unaffected."))];
+  return [el("h3", { text: "Measurement" }), status, detail,
+    el("div", { cls: "row" }, act("Refresh", "status", "Read this board’s latest measurement status."), act("Inspect fields", "fields", "Open a description of every measured field, with a made-up sample.")),
+    note, el("div", { cls: "row" }, start, pause, resume, stop), el("div", { cls: "row" }, save, remove)];
 }
 
 // ---- Extension settings in VS Code --------------------------------------------------------------
@@ -217,7 +284,7 @@ settingsPick.classList.add("set-pick"); settingsPick.onchange = () => goSettings
 const settingsBody = el("div", { cls: "set-body", attr: { tabindex: "-1" } });
 const settingsWords = () => settingsFind.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
 const settingsGroups = () => [["changed", "What you changed"], PART_LIST.groups.find(([id]) => id === "layout"), ...Object.entries(SETTINGS_OWN), ...PART_LIST.groups.filter(([id]) => id !== "layout")].filter(Boolean);
-const ownBlocks = (id) => (id === "start" ? agentDefaultControls() : id === "finish" ? [...deliveryControls(), ...finishControls()] : id === "panels" ? panelControls() : id === "addons" ? addonControls() : id === "folder" ? folderControls() : editorBlocks());
+const ownBlocks = (id) => (id === "start" ? agentDefaultControls() : id === "finish" ? [...deliveryControls(), ...finishControls()] : id === "panels" ? panelControls() : id === "addons" ? addonControls() : id === "measure" ? measureControls() : id === "folder" ? folderControls() : editorBlocks());
 const groupsWith = (parts) => PART_LIST.groups.flatMap(([id, name]) => { const mine = parts.filter((p) => partGroup(p) === id); return mine.length ? groupBlocks(id, name, mine, false) : []; });
 function settingsFound(words) {
   const has = (text) => { const low = text.toLowerCase(); return words.every((w) => low.includes(w)); }, names = Object.fromEntries(PART_LIST.groups);
@@ -228,7 +295,7 @@ function settingsFound(words) {
   }
   return out.length ? out : [el("p", { cls: "muted", text: "No setting matches." })];
 }
-function goSettings(id) { settingsAt = id; settingsFind.value = ""; paintSettings(); settingsBody.scrollTop = 0; if (id === "addons") addonRequest("status"); }
+function goSettings(id) { settingsAt = id; settingsFind.value = ""; paintSettings(); settingsBody.scrollTop = 0; if (id === "addons") addonRequest("list"); if (id === "measure") measureRequest("status"); }
 function paintSettings() {
   settingsLive = [];
   if (typeof defaultsFields !== "undefined") defaultsFields?.dispose();
@@ -261,6 +328,7 @@ function openSettings(at = "") {
       el("div", { cls: "set-page" }, settingsNav, settingsBody));
   }
   send("vscodeSettings"); paintSettings(); openDialog(eaDialog, { live: true });
-  if (settingsAt === "addons") addonRequest("status");
+  if (settingsAt === "addons") addonRequest("list");
+  if (settingsAt === "measure") measureRequest("status");
   settingsNav.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
 }

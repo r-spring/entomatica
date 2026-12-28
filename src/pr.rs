@@ -4,11 +4,17 @@
 //! Adapted from `src/pr-provider.ts`, `src/github.ts`, `src/pr-board.ts` (r-spring/entomatical at
 //! 1a7e7f0, GNU GPL v3). Windowless subprocesses, non-interactive env, Bitbucket creds on stdin.
 use crate::program;
-use crate::util::{fsx, path as upath};
+use crate::util::{
+    cli::{emit, CliArgs},
+    fsx,
+    proc::{run_with_timeout, RunResult},
+    redact::zeroize_string,
+    text::{clip_chars, percent_decode},
+};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{ffi::{OsStr, OsString}, fmt, io::{Read, Write}, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{mpsc, OnceLock}, thread, time::{Duration, Instant}};
+use std::{ffi::{OsStr, OsString}, fmt, io::Read, path::{Path, PathBuf}, process::Command, sync::OnceLock, thread, time::Duration};
 
 const MAX_CAPTURE_BYTES: usize = 16 << 20;
 const MAX_BODY_FILE_BYTES: usize = 256 << 10;
@@ -81,16 +87,6 @@ fn split_remote(raw: &str) -> Option<(String, String)> {
     if before.contains(['/', '\\']) { return None; }
     let host = before.rsplit_once('@').map_or(before, |(_, h)| h);
     valid_hostname(host).then(|| (host.to_ascii_lowercase(), path.to_owned()))
-}
-fn percent_decode(s: &str) -> String {
-    let (bytes, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() && bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) { out.push(v); i += 3; continue; }
-        }
-        out.push(bytes[i]); i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
 }
 pub fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -244,66 +240,41 @@ fn resolve_command(program: &Path, args: &[String]) -> Result<(PathBuf, Vec<Stri
     Ok((PathBuf::from(file), all))
 }
 
+fn configure_cli_env(cmd: &mut Command) {
+    cmd.envs([
+        ("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1"), ("GLAB_NO_PROMPT", "1"),
+        ("NO_PROMPT", "1"), ("GIT_TERMINAL_PROMPT", "0"), ("GCM_INTERACTIVE", "never"),
+        ("NO_COLOR", "1"), ("AZURE_CORE_ONLY_SHOW_ERRORS", "true"), ("AZURE_CORE_NO_COLOR", "true"),
+    ]);
+    // Scrub inherited GIT_* overrides and Bitbucket credential env vars from child CLIs.
+    for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "BITBUCKET_TOKEN", "BITBUCKET_APP_PASSWORD", "BITBUCKET_USERNAME"] { cmd.env_remove(k); }
+}
+
 pub fn run_captured(program: &Path, args: &[String], cwd: &Path, input: Option<&[u8]>, timeout: Duration) -> Result<Ran> {
     let (file, all) = resolve_command(program, args)?;
     let mut cmd = Command::new(&file);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    program::windowless(&mut cmd).args(&all).current_dir(cwd)
-        .envs([("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1"), ("GLAB_NO_PROMPT", "1"), ("NO_PROMPT", "1"), ("GIT_TERMINAL_PROMPT", "0"), ("GCM_INTERACTIVE", "never"), ("NO_COLOR", "1"), ("AZURE_CORE_ONLY_SHOW_ERRORS", "true"), ("AZURE_CORE_NO_COLOR", "true")])
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-    // Scrub inherited GIT_* overrides and Bitbucket credential env vars from child CLIs.
-    for k in [
-        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "BITBUCKET_TOKEN", "BITBUCKET_APP_PASSWORD", "BITBUCKET_USERNAME",
-    ] {
-        cmd.env_remove(k);
-    }
-    let mut child = cmd.spawn().with_context(|| format!("Could not start {}", file.display()))?;
-    let (in_tx, in_rx) = mpsc::channel::<()>();
-    let has_writer = match (child.stdin.take(), input) {
-        (Some(mut s), Some(b)) => {
-            let b = b.to_vec();
-            thread::spawn(move || { let _ = s.write_all(&b); let _ = s.flush(); let _ = in_tx.send(()); });
-            true
-        }
-        _ => { drop(in_tx); false }
-    };
-    fn drain<R: Read + Send + 'static>(r: Option<R>) -> mpsc::Receiver<Vec<u8>> {
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut r) = r {
-                let _ = (&mut r).take((MAX_CAPTURE_BYTES as u64).saturating_add(1)).read_to_end(&mut buf);
-                if buf.len() > MAX_CAPTURE_BYTES {
-                    buf.truncate(MAX_CAPTURE_BYTES);
-                    let mut sink = [0u8; 4096];
-                    while matches!(r.read(&mut sink), Ok(n) if n > 0) {}
-                }
-            }
-            let _ = tx.send(buf);
-        });
-        rx
-    }
-    let (out_rx, err_rx, deadline, mut timed_out) = (drain(child.stdout.take()), drain(child.stderr.take()), Instant::now() + timeout, false);
-    let status = loop {
-        if let Some(st) = child.try_wait()? { break st; }
-        if Instant::now() >= deadline { timed_out = true; program::end_tree(&mut child, true); break child.wait()?; }
-        thread::sleep(Duration::from_millis(15));
-    };
-    let drain_wait = Duration::from_secs(5);
-    if has_writer { let _ = in_rx.recv_timeout(drain_wait); }
-    let stdout_bytes = out_rx.recv_timeout(drain_wait).unwrap_or_default();
-    let stderr_bytes = err_rx.recv_timeout(drain_wait).unwrap_or_default();
-    Ok(Ran {
-        ok: status.success() && !timed_out, code: status.code(), timed_out,
-        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-    })
+    cmd.args(&all).current_dir(cwd);
+    configure_cli_env(&mut cmd);
+    let res = run_with_timeout(&mut cmd, input, timeout, MAX_CAPTURE_BYTES).with_context(|| format!("Could not start {}", file.display()))?;
+    Ok(Ran { ok: res.success(), code: res.exit_code, timed_out: res.timed_out, stdout: res.stdout_text(), stderr: res.stderr_text() })
+}
+
+struct ZeroizedConfig(String);
+impl Drop for ZeroizedConfig { fn drop(&mut self) { zeroize_string(&mut self.0); } }
+
+/// Shared curl `--config -` HTTPS JSON helper so credentials never appear on argv or disk.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn curl_json_stdin(curl: &Path, cwd: Option<&Path>, url: &str, method: &str, auth_lines: &str, body: Option<&Value>, timeout: Duration, max_stdout: usize) -> Result<RunResult> {
+    let mut config = ZeroizedConfig(format!("url = {}\nrequest = {}\nheader = \"Accept: application/json\"\n{auth_lines}", curl_quote(url), curl_quote(method)));
+    if let Some(payload) = body { config.0.push_str(&format!("header = \"Content-Type: application/json\"\ndata-raw = {}\n", curl_quote(&serde_json::to_string(payload)?))); }
+    let secs = timeout.as_secs().clamp(1, 300).to_string();
+    let mut cmd = Command::new(curl);
+    cmd.args(["-q", "--silent", "--show-error", "--proto", "=https", "--max-redirs", "0", "--max-time", &secs, "--config", "-", "--write-out", "\n%{http_code}"]);
+    if let Some(dir) = cwd { cmd.current_dir(dir); }
+    configure_cli_env(&mut cmd);
+    let res = run_with_timeout(&mut cmd, Some(config.0.as_bytes()), timeout + Duration::from_secs(5), max_stdout).with_context(|| format!("Failed to run {}", curl.display()))?;
+    drop(config);
+    Ok(res)
 }
 
 pub fn curl_quote(s: &str) -> String {
@@ -336,6 +307,7 @@ impl BitbucketAuth {
         }
     }
 }
+fn bitbucket_said(text: &str, secret: Option<&str>) -> String { clip_chars(&redact(text.trim(), secret), 200) }
 fn redact(text: &str, secret: Option<&str>) -> String { match secret { Some(s) if s.len() >= 4 => text.replace(s, "[redacted]"), _ => text.to_owned() } }
 
 // --- Data models & normalizers ---
@@ -507,7 +479,6 @@ fn parse_json(raw: &str, ctx: &str, host: Host) -> Result<Value> {
     serde_json::from_str(raw.trim()).map_err(|_| pr_error(ErrorKind::Unknown, format!("{} returned something that is not JSON for {ctx}.", host.label())))
 }
 fn clamp_limit(limit: u32) -> u32 { if limit == 0 { DEFAULT_LIMIT } else { limit.min(MAX_LIMIT) } }
-fn cap_chars(text: &str, max: usize) -> String { match text.char_indices().nth(max) { Some((at, _)) => text[..at].to_owned(), None => text.to_owned() } }
 fn is_bitbucket_cloud(h: &str) -> bool { let h = h.trim().to_ascii_lowercase(); h == "bitbucket.org" || h.ends_with(".bitbucket.org") }
 
 /// Whether a GitHub pull request comes from this owner's copy of the repository. GitHub finds them by the
@@ -580,9 +551,25 @@ impl Client {
     pub fn with_timeout(mut self, timeout: Duration) -> Client { self.timeout = timeout; self }
     pub fn with_bitbucket_auth(mut self, auth: BitbucketAuth) -> Client { self.auth = Some(auth); self.resolved_auth = OnceLock::new(); self }
     fn host(&self) -> Host { self.repo.host }
+    /// GitHub's runs for pushes to `branch`, newest first. Reads only. None where the remote is not GitHub.
+    pub fn push_runs(&self, branch: &str) -> Result<Option<Value>> {
+        if self.host() != Host::Github { return Ok(None); }
+        let said = self.cli(&argv!["run", "list", format!("--branch={branch}"), "--event=push", "--limit=200", "--json=headSha,status,conclusion"], None)?;
+        Ok(Some(parse_json(&said, "gh run list", Host::Github)?))
+    }
     fn cli(&self, args: &[String], input: Option<&[u8]>) -> Result<String> {
         let host = self.host();
-        let ran = run_captured(&self.tools.for_host(host)?, args, &self.project, input, self.timeout)?;
+        // Where there are several remotes these choose one by themselves: the one that was named is it.
+        // Not for origin: from a fork, they go to the repository it came from, as they should.
+        let mut args = args.to_vec();
+        if self.repo.remote != "origin" {
+            match host {
+                Host::Github => args.push(format!("--repo={}/{}", if self.repo.hostname.is_empty() { "github.com" } else { &self.repo.hostname }, self.repo.name_with_owner)),
+                Host::Gitlab => args.push(format!("--repo={}", self.repo.url)),
+                Host::Azure | Host::Bitbucket => {}
+            }
+        }
+        let ran = run_captured(&self.tools.for_host(host)?, &args, &self.project, input, self.timeout)?;
         if ran.timed_out { return Err(pr_error(ErrorKind::Timeout, format!("{} timed out after {}s.", host.cli_label(), self.timeout.as_secs()))); }
         if !ran.ok { return Err(anyhow::Error::new(classify(host, if ran.stderr.trim().is_empty() { &ran.stdout } else { &ran.stderr }))); }
         Ok(ran.stdout)
@@ -623,20 +610,18 @@ impl Client {
         );
         let (curl, auth) = (self.tools.for_host(Host::Bitbucket)?, self.bitbucket_auth());
         let url = format!("{BITBUCKET_API}/{}/{}{api_path}", percent_encode(&self.repo.org), percent_encode(&self.repo.repo_name));
-        let mut config = format!("url = {}\nrequest = {}\nheader = \"Accept: application/json\"\n", curl_quote(&url), curl_quote(method));
-        if let Some(a) = auth { config.push_str(&a.config_lines()); }
-        if let Some(b) = body { config.push_str(&format!("header = \"Content-Type: application/json\"\ndata-raw = {}\n", curl_quote(&serde_json::to_string(b)?))); }
-        let args = argv!["--silent", "--show-error", "--proto", "=https", "--max-redirs", "0", "--max-time", self.timeout.as_secs().clamp(1, 300), "--config", "-", "--write-out", "\n%{http_code}"];
-        let ran = run_captured(&curl, &args, &self.project, Some(config.as_bytes()), self.timeout + Duration::from_secs(5))?;
+        let auth_lines = auth.map(BitbucketAuth::config_lines).unwrap_or_default();
+        let ran = curl_json_stdin(&curl, Some(&self.project), &url, method, &auth_lines, body, self.timeout, MAX_CAPTURE_BYTES)?;
         let secret = auth.map(BitbucketAuth::secret);
         if ran.timed_out { return Err(pr_error(ErrorKind::Timeout, "Bitbucket did not answer in time.")); }
-        if !ran.ok { return Err(pr_error(ErrorKind::Unknown, format!("curl could not reach Bitbucket: {}", redact(ran.stderr.trim(), secret).lines().next().unwrap_or("no reason given")))); }
-        let out = ran.stdout.trim_end_matches(['\r', '\n']);
+        if !ran.success() { return Err(pr_error(ErrorKind::Unknown, format!("curl could not reach Bitbucket: {}", redact(ran.stderr_text().trim(), secret).lines().next().unwrap_or("no reason given")))); }
+        let stdout = ran.stdout_text();
+        let out = stdout.trim_end_matches(['\r', '\n']);
         let (text, code) = out.rsplit_once('\n').unwrap_or(("", out));
         let status: u16 = code.trim().parse().map_err(|_| pr_error(ErrorKind::Unknown, "curl gave no HTTP status for Bitbucket."))?;
         if matches!(status, 401 | 403) { return Err(pr_error(ErrorKind::NotAuthenticated, format!("Bitbucket is not signed in. {}", Host::Bitbucket.auth_hint()))); }
         if (300..400).contains(&status) { return Err(pr_error(ErrorKind::Unknown, format!("Bitbucket answered with a redirect ({status}), which is not followed so the credential stays here."))); }
-        if !(200..300).contains(&status) { return Err(pr_error(ErrorKind::Unknown, format!("Bitbucket API error (HTTP {status}): {}", redact(&cap_chars(text.trim(), 200), secret)))); }
+        if !(200..300).contains(&status) { return Err(pr_error(ErrorKind::Unknown, format!("Bitbucket API error (HTTP {status}): {}", bitbucket_said(text, secret)))); }
         if text.trim().is_empty() { Ok(json!({})) } else { parse_json(text, if api_path.is_empty() { "repository" } else { api_path }, Host::Bitbucket) }
     }
 
@@ -717,13 +702,17 @@ impl Client {
                 Ok(PrDetail { summary, body: text_at(&raw, "description"), comments, reviews: Vec::new(), checks, files })
             }
             Host::Azure => {
-                let raw = self.cli_json(&self.az_args(argv!["repos", "pr", "show", format!("--id={n}")], false), &format!("pr #{n}"), "")?;
-                let checks: Vec<Check> = self.cli_json(&self.az_args(argv!["repos", "pr", "policy", "list", format!("--id={n}")], false), "pr policy list", "[]").ok()
-                    .and_then(|v| v.as_array().cloned()).unwrap_or_default().into_iter().map(|p| {
-                        let st = text_at(&p, "status").to_ascii_lowercase();
-                        let status = match st.as_str() { "approved" => "SUCCESS", "rejected" | "broken" => "FAILURE", _ => "PENDING" };
-                        Check { name: p.pointer("/configuration/type/displayName").and_then(Value::as_str).unwrap_or("Policy").to_owned(), status: status.to_owned(), url: None, detail: Some(st) }
-                    }).collect();
+                let (raw_res, policy_res) = thread::scope(|s| {
+                    let h_raw = s.spawn(|| self.cli_json(&self.az_args(argv!["repos", "pr", "show", format!("--id={n}")], false), &format!("pr #{n}"), ""));
+                    let h_pol = s.spawn(|| self.cli_json(&self.az_args(argv!["repos", "pr", "policy", "list", format!("--id={n}")], false), "pr policy list", "[]"));
+                    (h_raw.join().unwrap_or_else(|_| Err(pr_error(ErrorKind::Unknown, "pr show thread panicked"))), h_pol.join().ok().and_then(Result::ok))
+                });
+                let raw = raw_res?;
+                let checks: Vec<Check> = policy_res.and_then(|v| v.as_array().cloned()).unwrap_or_default().into_iter().map(|p| {
+                    let st = text_at(&p, "status").to_ascii_lowercase();
+                    let status = match st.as_str() { "approved" => "SUCCESS", "rejected" | "broken" => "FAILURE", _ => "PENDING" };
+                    Check { name: p.pointer("/configuration/type/displayName").and_then(Value::as_str).unwrap_or("Policy").to_owned(), status: status.to_owned(), url: None, detail: Some(st) }
+                }).collect();
                 let mut summary = normalize_azure(&raw, &self.repo);
                 (summary.checks_state, summary.checks_summary) = summarize_checks(&checks);
                 let reviews = list_at(&raw, "reviewers").iter().map(|r| {
@@ -733,8 +722,14 @@ impl Client {
                 Ok(PrDetail { summary, body: text_at(&raw, "description"), comments: Vec::new(), reviews, checks, files: Vec::new() })
             }
             Host::Bitbucket => {
-                let raw = self.bitbucket("GET", &format!("/pullrequests/{n}"), None)?;
-                let comments = self.bitbucket("GET", &format!("/pullrequests/{n}/comments?pagelen={MAX_PR_COMMENTS}"), None).map(|v| {
+                let _ = self.bitbucket_auth();
+                let (raw_res, comments_res) = thread::scope(|s| {
+                    let h_raw = s.spawn(|| self.bitbucket("GET", &format!("/pullrequests/{n}"), None));
+                    let h_com = s.spawn(|| self.bitbucket("GET", &format!("/pullrequests/{n}/comments?pagelen={MAX_PR_COMMENTS}"), None));
+                    (h_raw.join().unwrap_or_else(|_| Err(pr_error(ErrorKind::Unknown, "Bitbucket PR fetch panicked"))), h_com.join().ok().and_then(Result::ok))
+                });
+                let raw = raw_res?;
+                let comments = comments_res.map(|v| {
                     list_at(&v, "values").iter().filter(|c| !bool_at(c, "deleted")).map(|c| Comment {
                         author: pick_author(c.get("user")), body: c.pointer("/content/raw").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
                         created_at: opt_text(c, "created_on"), path: c.pointer("/inline/path").and_then(Value::as_str).map(str::to_owned), line: c.pointer("/inline/to").and_then(Value::as_u64),
@@ -824,24 +819,33 @@ impl Client {
         ensure!(!base.starts_with('-'), "A branch cannot start with -");
         let (remote, mut warnings, mut choices) = (&self.repo.remote, Vec::new(), vec![base.clone()]);
         if base != self.repo.default_branch { choices.push(self.repo.default_branch.clone()); }
-        if let Some(refs) = self.git_text(&["for-each-ref", "--format=%(refname:short)", &format!("refs/remotes/{remote}")]) {
+        let (refs, log, (pushed, unpushed_opt), pr_res) = thread::scope(|s| {
+            let h_pr = s.spawn(|| self.find_for_branch(&head));
+            let refs = self.git_text(&["for-each-ref", "--format=%(refname:short)", &format!("refs/remotes/{remote}")]);
+            let log = [format!("{remote}/{base}"), base.clone()].into_iter()
+                .find_map(|from| self.git_text(&["log", "--no-merges", "--format=%h%x09%s", "-n", "25", &format!("{from}..{head}"), "--"]));
+            let pushed = self.git(&["show-ref", "--verify", "--quiet", &format!("refs/remotes/{remote}/{head}")]).is_ok_and(|r| r.ok);
+            let unpushed_opt = pushed.then(|| {
+                self.git_text(&["rev-list", "--count", &format!("{remote}/{head}..{head}")]).and_then(|n| n.parse().ok()).unwrap_or(0)
+            });
+            let pr_res = h_pr.join().unwrap_or_else(|_| Err(pr_error(ErrorKind::Unknown, "branch PR lookup panicked")));
+            (refs, log, (pushed, unpushed_opt), pr_res)
+        });
+        if let Some(refs) = refs {
             let pfx = format!("{remote}/");
             for name in refs.lines().map(str::trim).filter_map(|r| r.strip_prefix(&pfx))
                 .filter(|&n| !n.is_empty() && n != "HEAD" && n != head && !n.starts_with(TASK_BRANCH_PREFIX)) {
                 if !choices.iter().any(|c| c == name) { choices.push(name.to_owned()); if choices.len() >= 25 { break; } }
             }
         }
-        let log = [format!("{remote}/{base}"), base.clone()].into_iter()
-            .find_map(|from| self.git_text(&["log", "--no-merges", "--format=%h%x09%s", "-n", "25", &format!("{from}..{head}"), "--"]));
         let commits: Vec<Commit> = log.as_deref().map_or_else(Vec::new, |text| text.lines().filter(|l| !l.trim().is_empty())
             .map(|l| { let (s, sub) = l.split_once('\t').unwrap_or((l, "")); Commit { sha: s.trim().to_owned(), subject: sub.trim().to_owned() } }).collect());
         if log.is_none() { warnings.push(format!("Could not list the commits between {base} and {head}.")); }
         else if commits.is_empty() { warnings.push(format!("{head} has no commits ahead of {base}.")); }
-        let pushed = self.git(&["show-ref", "--verify", "--quiet", &format!("refs/remotes/{remote}/{head}")]).is_ok_and(|r| r.ok);
-        let unpushed = if pushed { self.git_text(&["rev-list", "--count", &format!("{remote}/{head}..{head}")]).and_then(|n| n.parse().ok()).unwrap_or(0) } else { commits.len() };
+        let unpushed = unpushed_opt.unwrap_or(commits.len());
         if !pushed { warnings.push(format!("{head} is not on {remote} yet; Create PR pushes it when Push is ticked.")); }
         else if unpushed > 0 { warnings.push(format!("{head} has {unpushed} commit{} not on {remote} yet.", if unpushed == 1 { "" } else { "s" })); }
-        let existing_pr = self.find_for_branch(&head).unwrap_or_else(|e| { warnings.push(format!("Could not look for an open {}: {e}", self.host().short_term())); None });
+        let existing_pr = pr_res.unwrap_or_else(|e| { warnings.push(format!("Could not look for an open {}: {e}", self.host().short_term())); None });
         let proposed_title = commits.first().map(|c| c.subject.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| head.clone());
         let proposed_body = if commits.is_empty() { String::new() } else {
             format!("## Commits\n\n{}", commits.iter().map(|c| format!("- `{}` {}", c.sha, if c.subject.is_empty() { "(no subject)" } else { c.subject.as_str() })).collect::<Vec<_>>().join("\n"))
@@ -880,7 +884,7 @@ pub fn truncate_text(text: &str, limit: usize) -> String {
     if limit == 0 { return String::new(); }
     if chars(text) <= limit { return text.to_owned(); }
     let mark = chars(MARK);
-    if limit <= mark { cap_chars(text, limit) } else { format!("{}{MARK}", cap_chars(text, limit - mark).trim_end()) }
+    if limit <= mark { clip_chars(text, limit) } else { format!("{}{MARK}", clip_chars(text, limit - mark).trim_end()) }
 }
 fn fit_newest_lines(lines: &[String], available: usize, heading: impl Fn(usize) -> String) -> String {
     if lines.is_empty() || available <= 32 { return String::new(); }
@@ -975,33 +979,23 @@ pub fn issue_prompt_context(project: &Path, number: u64) -> Result<String> {
     Ok(format_issue_context(&Client::detect(project, "origin", None, Tools::default())?.issue(number)?, CONTEXT_MAX_CHARS))
 }
 // --- CLI ---
-struct Args { positional: Vec<String>, values: Vec<(String, String)>, switches: Vec<String> }
+struct Args { inner: CliArgs }
 impl Args {
     fn parse(args: &[OsString], valued: &[&str], switches: &[&str]) -> Result<Args> {
-        let (mut out, mut it) = (Args { positional: Vec::new(), values: Vec::new(), switches: Vec::new() }, args.iter());
-        while let Some(raw) = it.next() {
-            let a = raw.to_str().context("An argument is not valid Unicode")?;
-            if a == "--" {
-                for rest in it {
-                    out.positional.push(rest.to_str().context("An argument is not valid Unicode")?.to_owned());
-                }
-                break;
-            }
-            if let Some(rest) = a.strip_prefix("--") {
-                let (name, inline) = rest.split_once('=').map_or((rest, None), |(n, v)| (n, Some(v.to_owned())));
-                if matches!(name, "remote" | "host") || valued.contains(&name) {
-                    let v = match inline { Some(v) => v, None => it.next().and_then(|v| v.to_str()).with_context(|| format!("--{name} needs a value"))?.to_owned() };
-                    out.values.push((name.to_owned(), v));
-                } else if (name == "json" || switches.contains(&name)) && inline.is_none() { out.switches.push(name.to_owned()); }
-                else { bail!("Unknown option --{name}"); }
-            } else { out.positional.push(a.to_owned()); }
-        }
-        Ok(out)
+        let strs: Vec<String> = args.iter().map(|r| r.to_str().context("An argument is not valid Unicode").map(str::to_owned)).collect::<Result<_>>()?;
+        let val_flags: Vec<String> = ["--remote", "--host"].into_iter().map(str::to_owned).chain(valued.iter().map(|n| format!("--{n}"))).collect();
+        let val_refs: Vec<&str> = val_flags.iter().map(String::as_str).collect();
+        let allowed: Vec<String> = val_flags.iter().cloned().chain(["--json".into()]).chain(switches.iter().map(|n| format!("--{n}"))).collect();
+        let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
+        let inner = CliArgs::parse(&strs, &val_refs)?;
+        inner.reject_unknown(&allowed_refs)?;
+        for s in switches.iter().copied().chain(["json"]) { ensure!(!inner.values.contains_key(&format!("--{s}")), "Unknown option --{s}"); }
+        Ok(Args { inner })
     }
-    fn get(&self, name: &str) -> Option<String> { self.values.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.clone()) }
-    fn has(&self, name: &str) -> bool { self.switches.iter().any(|s| s == name) }
+    fn get(&self, name: &str) -> Option<String> { self.inner.opt(&format!("--{name}")).map(str::to_owned) }
+    fn has(&self, name: &str) -> bool { self.inner.has(&format!("--{name}")) }
     fn number(&self, usage: &str) -> Result<u64> {
-        let n = self.positional.first().with_context(|| format!("Usage: {usage}"))?;
+        let n = self.inner.positional.first().with_context(|| format!("Usage: {usage}"))?;
         n.trim_start_matches(['#', '!']).parse().ok().filter(|&n| n > 0).with_context(|| format!("{n} is not a number. Usage: {usage}"))
     }
     fn list_opts(&self) -> Result<ListOptions> {
@@ -1015,10 +1009,6 @@ impl Args {
         let host = match self.get("host") { Some(h) if h != "auto" => Some(Host::parse(&h).with_context(|| format!("--host {h}: use github, gitlab, azure or bitbucket"))?), _ => None };
         Client::detect(project, &self.get("remote").unwrap_or_else(|| "origin".to_owned()), host, Tools::default())
     }
-}
-fn emit<T: Serialize>(as_json: bool, val: &T, text: impl FnOnce() -> String) -> Result<()> {
-    if as_json { println!("{}", serde_json::to_string_pretty(val)?); } else { let s = text(); if !s.is_empty() { println!("{s}"); } }
-    Ok(())
 }
 fn summary_line(p: &PrSummary) -> String {
     let state = if p.state == "OPEN" && p.is_draft { "Draft".to_owned() } else {
@@ -1057,7 +1047,7 @@ pub fn run_pr(project: &Path, args: &[OsString]) -> Result<u8> {
             let (n, max, client) = (a.number("entomatica pr show N [--json] [--context [--review]]")?, a.max_chars()?, a.client(project)?);
             let d = client.show(n)?;
             if let Some(block) = a.has("context").then(|| format_pr_context(&d, a.has("review"), max)) {
-                emit(a.has("json"), &json!({ "repo": &client.repo, "number": n, "context": &block }), || block)?;
+                emit(a.has("json"), &json!({ "repo": &client.repo, "number": n, "pr": &d.summary, "context": &block }), || block)?;
             } else {
                 emit(a.has("json"), &json!({ "repo": &client.repo, "pr": &d }), || format!("{}\n\n{}", summary_line(&d.summary), d.body.trim()))?;
             }
@@ -1095,15 +1085,7 @@ pub fn run_pr(project: &Path, args: &[OsString]) -> Result<u8> {
                     ensure!(buf.len() <= MAX_BODY_FILE_BYTES, "PR body from stdin exceeds {} KiB limit", MAX_BODY_FILE_BYTES >> 10);
                     String::from_utf8(buf).context("PR body from stdin is not valid UTF-8")?
                 }
-                (None, Some(f)) => {
-                    let p = Path::new(&f);
-                    let meta = std::fs::symlink_metadata(p).with_context(|| format!("Could not read {f}"))?;
-                    ensure!(!upath::is_symlink_or_reparse(p) && meta.is_file(), "{f} must be a regular file (not a symlink)");
-                    ensure!(meta.len() <= MAX_BODY_FILE_BYTES as u64, "{f} exceeds {} KiB limit", MAX_BODY_FILE_BYTES >> 10);
-                    let buf = fsx::read_capped(p, MAX_BODY_FILE_BYTES + 1).with_context(|| format!("Could not read {f}"))?;
-                    ensure!(buf.len() <= MAX_BODY_FILE_BYTES, "{f} exceeds {} KiB limit", MAX_BODY_FILE_BYTES >> 10);
-                    String::from_utf8(buf).with_context(|| format!("{f} is not valid UTF-8"))?
-                }
+                (None, Some(f)) => fsx::read_regular_utf8_capped(Path::new(&f), MAX_BODY_FILE_BYTES, "PR body file")?,
                 (None, None) => String::new(),
             };
             let made = client.create(&CreateOptions { head, base: a.get("base"), title, body, draft: a.has("draft"), push: a.has("push") })?;
@@ -1156,5 +1138,11 @@ mod tests {
         let from = |login: Value| json!({ "number": 7, "headRefName": "entomatica/3", "headRepositoryOwner": login });
         assert!(from_owner(&from(json!({ "login": "Mine" })), "mine") && from_owner(&json!({ "number": 7 }), "mine"));
         assert!(!from_owner(&from(json!({ "login": "stranger" })), "mine"));
+    }
+
+    #[test]
+    fn a_secret_at_the_end_of_a_long_error_is_not_shown_in_part() {
+        let said = bitbucket_said(&format!("{}app-password-1234567890", "x".repeat(190)), Some("app-password-1234567890"));
+        assert!(!said.contains("app-pass"), "{said}");
     }
 }
