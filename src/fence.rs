@@ -54,7 +54,11 @@ fn segments(command: &str) -> Vec<Segment> {
             if ch == open {
                 quote = None;
             } else if open == '"' && ch == '\\' && (next == '"' || next == '\\') {
-                let ends_path = next == '"' && chars.get(at + 1).copied().is_none_or(|c| c.is_whitespace() || ";|&)}".contains(c));
+                let win_path_like = cfg!(windows) || {
+                    let b = s.word.as_bytes();
+                    b.len() >= 3 && b[0] == b'"' && b[1].is_ascii_alphabetic() && b[2] == b':'
+                };
+                let ends_path = win_path_like && next == '"' && chars.get(at + 1).copied().is_none_or(|c| c.is_whitespace() || ";|&)}".contains(c));
                 if !ends_path { s.word.push(next); s.raw.push(next); at += 1; }
             }
             continue;
@@ -85,7 +89,11 @@ fn unquote(w: &str) -> String {
             Some(q) if ch == q => { quote = None; }
             Some('"') if ch == '\\' && i < chars.len() && matches!(chars[i], '"' | '\\' | '$' | '`') => {
                 // Keep trailing `\` before closing quote in Windows paths like `"C:\dir\"`.
-                if chars[i] == '"' && i + 1 == chars.len() {
+                let win_path_like = cfg!(windows) || {
+                    let b = out.as_bytes();
+                    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+                };
+                if win_path_like && chars[i] == '"' && i + 1 == chars.len() {
                     out.push('\\');
                     quote = None;
                     i += 1;
@@ -580,4 +588,22 @@ pub fn repeat_stop(events: &[Value], threshold: u32) -> Option<Repeat> {
         }
     }
     (n >= threshold).then_some(Repeat { tool, n, desc })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+
+    #[test]
+    fn bash_trailing_backslash_does_not_hide_following_command() {
+        assert!(bypass_hazard(r#"echo "foo\\" ; rm -rf /"#).is_some());
+        assert!(bypass_hazard(r#"echo "foo\" bar"; rm -rf /"#).is_some());
+    }
+
+    #[test]
+    fn bash_backslash_unescapes_obfuscated_git_on_linux() {
+        assert!(main_folder::violation(r"g\it r\eset --hard", "/work/main", "/work/main", main_folder::Shell::Bash).is_some());
+        assert!(main_folder::violation(r"g\it -C /work/main r\eset --hard", "/work/main/.entomatica/worktrees/1", "/work/main", main_folder::Shell::Bash).is_some());
+        assert!(main_folder::violation(r"cd /work/\m\a\i\n && git reset --hard", "/work/main/.entomatica/worktrees/1", "/work/main", main_folder::Shell::Bash).is_some());
+    }
 }

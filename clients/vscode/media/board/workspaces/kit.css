@@ -7,7 +7,7 @@
 body.ws-active #board { top: 0; }
 #board[data-type=mono] { --w-font: var(--w-mono); } #board[data-type=serif] { --w-font: var(--w-serif); }
 #board[data-workspace] {
-  --w-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; --w-mono: "Cascadia Mono", Consolas, monospace; --w-serif: Georgia, "Times New Roman", serif;
+  --w-ui: var(--vscode-font-family, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif); --w-mono: var(--vscode-editor-font-family, "Cascadia Mono", Consolas, monospace); --w-serif: Georgia, "Times New Roman", serif;
   --w-font: var(--w-ui); --w-gutter: calc(18px * var(--w-space));
   --w-rule: color-mix(in srgb, var(--w-ink) 15%, transparent); --w-soft: color-mix(in srgb, var(--w-ink) 6%, transparent);
   --w-spot: color-mix(in srgb, var(--w-accent) 15%, transparent); --w-panel: color-mix(in srgb, var(--w-surface) 91%, var(--w-ink));
@@ -82,7 +82,7 @@ body.ws-active #board { top: 0; }
 .ws-copy, .ws-fact { font-size: 1em; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; } .ws-fact, .ws-request { color: var(--w-muted); font-size: .93em; }
 
 .ws-dialog {
-  --w-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; --w-mono: Consolas, monospace;
+  --w-ui: var(--vscode-font-family, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif); --w-mono: var(--vscode-editor-font-family, Consolas, monospace);
   --w-accent: #74efce; --w-soft: #ffffff12; --w-ink: #eaf1fc; --w-muted: #b1bed0; --w-rule: #364354;
   color-scheme: dark; inset: 0; padding: 20px; display: none; flex-direction: column; gap: 16px; width: min(620px, 95vw); height: fit-content; max-height: 92dvh;
   margin: auto; border: 1px solid var(--w-rule); border-radius: 12px; color: var(--w-ink); background: #141c29; font: 14px/1.4 var(--w-ui); overflow: auto; contain: layout style paint;

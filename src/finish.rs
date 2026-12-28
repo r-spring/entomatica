@@ -59,7 +59,7 @@ pub(crate) struct FinishLock { _file: fs::File }
 pub(crate) fn acquire_finish_lock(state_dir: &Path) -> Result<FinishLock> {
     let path = state_dir.join("finish.lock");
     if let Ok(m) = path.symlink_metadata() { ensure!(!upath::is_symlink_or_reparse(&path) && m.is_file(), "Invalid finish lock at {}", plain(&path).display()); }
-    let file = fs::OpenOptions::new().create(true).read(true).write(true).open(&path)
+    let file = fsx::open_private_options().create(true).read(true).write(true).open(&path)
         .with_context(|| format!("Could not open finish lock {}", plain(&path).display()))?;
     let wait_ms = env_ms("ENTOMATICA_FINISH_LOCK_MS", DEFAULT_FINISH_LOCK_MS);
     let (deadline, mut waited) = (Instant::now() + Duration::from_millis(wait_ms), false);
@@ -91,11 +91,19 @@ fn git_out(cwd: &Path, args: &[&str]) -> Result<Output> {
 
 pub(crate) fn ask(cwd: &Path, args: &[&str]) -> Option<String> { Git::new(cwd).ask(args) }
 fn git_nul(g: &Git, args: &[&str]) -> Vec<String> { g.ask(args).unwrap_or_default().split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect() }
-fn norm_win_path(raw: &str) -> String { raw.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase() }
+fn norm_win_path(raw: &str) -> String {
+    let s = raw.replace('\\', "/");
+    let trimmed = s.trim_end_matches('/');
+    if cfg!(any(windows, target_os = "macos")) { trimmed.to_ascii_lowercase() } else { trimmed.to_owned() }
+}
 
 fn matches_worktree_target(text: &str, worktree_norm: &str) -> bool {
     if worktree_norm.is_empty() { return false; }
-    let (hay, mut from) = (text.replace('\\', "/").to_ascii_lowercase(), 0);
+    let hay = {
+        let s = text.replace('\\', "/");
+        if cfg!(any(windows, target_os = "macos")) { s.to_ascii_lowercase() } else { s }
+    };
+    let mut from = 0;
     while let Some(rel) = hay[from..].find(worktree_norm) {
         let (s, e) = (from + rel, from + rel + worktree_norm.len());
         if hay[..s].chars().next_back().is_none_or(|c| "\"' \t\r\n=:;,".contains(c))
@@ -112,11 +120,17 @@ fn is_excluded_helper_name(name: &str) -> bool {
     const CUT: usize = 15;
     ["code", "code - insiders", "antigravity", "cursor", "explorer", "windowsterminal", "wt",
         "openconsole", "conhost", "csrss", "services", "svchost", "wininit", "lsass",
-        "entomatica", "entomatica-claude", "entomatica-codex", "entomatica-grok", "entomatical-claude", "entomatical-codex"]
+        "alacritty", "kitty", "wezterm", "wezterm-gui", "ghostty", "foot", "konsole",
+        "gnome-terminal", "gnome-terminal-server", "xfce4-terminal", "xterm", "tilix", "terminator",
+        "urxvt", "st", "tmux", "screen", "zellij", "nvim", "vim", "emacs", "codium", "vscodium",
+        "zed", "hx", "systemd", "dbus-daemon", "ssh-agent", "gpg-agent", "sshd",
+        "entomatica", "entomatica-claude", "entomatica-codex", "entomatica-grok",
+        "entomatical-claude", "entomatical-codex", "entomatical-grok"]
         .iter().any(|n| *n == base || (base.len() == CUT && n.starts_with(base)))
 }
 
 pub(crate) fn kill_pid_tree(pid: u32) {
+    if pid <= 1 { return; }
     #[cfg(windows)]
     if let Some(tk) = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("taskkill.exe")).filter(|p| p.is_file()).or_else(|| program::find(OsStr::new("taskkill")).ok()) {
         let mut cmd = Command::new(tk);
@@ -124,17 +138,53 @@ pub(crate) fn kill_pid_tree(pid: u32) {
     }
     #[cfg(unix)]
     if let Ok(p) = libc::pid_t::try_from(pid) {
-        unsafe { libc::kill(p, libc::SIGTERM); }
-        thread::sleep(Duration::from_millis(150));
-        unsafe { libc::kill(p, libc::SIGKILL); }
+        let root_start = program::started_at(p);
+        let desc = program::family(pid);
+        let alive = |dp: libc::pid_t, st: Option<u64>| match st {
+            Some(expected) => program::started_at(dp) == Some(expected),
+            // SAFETY: signal 0 probes existence only.
+            None => unsafe { libc::kill(dp, 0) == 0 },
+        };
+        let is_group_leader = unsafe { libc::getpgid(p) } == p;
+        if alive(p, root_start) {
+            // SAFETY: verified live PID (and start time on Linux).
+            unsafe {
+                if is_group_leader { libc::kill(-p, libc::SIGTERM); }
+                libc::kill(p, libc::SIGTERM);
+            }
+        }
+        for &(dp, st) in &desc {
+            if alive(dp, st) {
+                // SAFETY: verified live descendant PID.
+                unsafe { libc::kill(dp, libc::SIGTERM); }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < deadline && (alive(p, root_start) || desc.iter().any(|&(dp, st)| alive(dp, st))) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if alive(p, root_start) {
+            // SAFETY: re-verified live PID.
+            unsafe {
+                if is_group_leader && libc::getpgid(p) == p { libc::kill(-p, libc::SIGKILL); }
+                libc::kill(p, libc::SIGKILL);
+            }
+        }
+        for &(dp, st) in &desc {
+            if alive(dp, st) {
+                // SAFETY: re-verified live descendant PID.
+                unsafe { libc::kill(dp, libc::SIGKILL); }
+            }
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
 fn linux_proc_stat(pid: u32) -> Option<(u32, u64)> {
     let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let mut f = text[text.rfind(')')? + 1..].split_whitespace();
-    let _state = f.next()?;
+    let mut f = text.rsplit_once(')')?.1.split_whitespace();
+    let state = f.next()?;
+    if matches!(state, "Z" | "X") { return None; }
     let ppid: u32 = f.next()?.parse().ok()?;
     let start: u64 = f.nth(17)?.parse().ok()?;
     Some((ppid, start))
@@ -148,12 +198,30 @@ fn is_interactive_shell_name(name: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn kill_pid_verified(pid: u32, start_time: u64) {
+    if pid <= 1 { return; }
     if let Ok(p) = libc::pid_t::try_from(pid) {
         if linux_proc_stat(pid).is_some_and(|(_, s)| s == start_time) {
+            let desc = program::family(pid);
+            // SAFETY: verified live PID and descendants by start time.
             unsafe { libc::kill(p, libc::SIGTERM); }
-            thread::sleep(Duration::from_millis(150));
+            for &(dp, st) in &desc {
+                if st.is_some_and(|s| program::started_at(dp) == Some(s)) {
+                    unsafe { libc::kill(dp, libc::SIGTERM); }
+                }
+            }
+            let deadline = Instant::now() + Duration::from_millis(150);
+            while Instant::now() < deadline && (linux_proc_stat(pid).is_some_and(|(_, s)| s == start_time)
+                || desc.iter().any(|&(dp, st)| st.is_some_and(|s| program::started_at(dp) == Some(s))))
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
             if linux_proc_stat(pid).is_some_and(|(_, s)| s == start_time) {
                 unsafe { libc::kill(p, libc::SIGKILL); }
+            }
+            for &(dp, st) in &desc {
+                if st.is_some_and(|s| program::started_at(dp) == Some(s)) {
+                    unsafe { libc::kill(dp, libc::SIGKILL); }
+                }
             }
         }
     }
@@ -196,13 +264,17 @@ fn cleanup_worktree_helpers(project: &Path, id: u32, done: &mut Vec<String>) -> 
     }
     #[cfg(target_os = "linux")]
     {
-        let (mut skip, mut pid) = (std::collections::HashSet::new(), std::process::id());
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        let (mut skip, mut pid) = (std::collections::HashSet::from([1u32]), std::process::id());
         while pid > 1 && skip.insert(pid) {
             let Some((ppid, _)) = linux_proc_stat(pid) else { break };
             pid = ppid;
         }
         for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
             let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()).filter(|p| !skip.contains(p)) else { continue };
+            if fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() != me) { continue; }
             let Some((_, start_time)) = linux_proc_stat(pid) else { continue };
             let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim().to_owned();
             if is_excluded_helper_name(&comm) { continue; }
@@ -322,7 +394,12 @@ fn shell(command: &str) -> Result<Command> {
     #[cfg(windows)]
     let exe = program::find(OsStr::new("pwsh")).or_else(|_| program::find(OsStr::new("powershell"))).context("PowerShell was not found to run the check in")?;
     #[cfg(not(windows))]
-    let exe = program::find(OsStr::new("sh")).context("sh was not found to run the check in")?;
+    let exe = program::find(OsStr::new("sh"))
+        .or_else(|_| {
+            let bin_sh = PathBuf::from("/bin/sh");
+            if upath::is_executable_file(&bin_sh) { Ok(bin_sh) } else { anyhow::bail!("sh was not found") }
+        })
+        .context("sh was not found to run the check in")?;
     let mut s = Command::new(exe);
     #[cfg(windows)]
     s.args(["-NoProfile", "-NonInteractive", "-Command", command]);
@@ -836,7 +913,34 @@ pub(crate) fn forward(project: &Path, onto: &str, branch: &str, how: Bringing) -
     let before = g.ask(&["rev-parse", "HEAD"]).context("The project folder has no commit")?;
     let undo = Undo::note(project, branch)?;
     let (mut backup_dir, mut moved) = (None::<PathBuf>, Vec::<(PathBuf, PathBuf)>::new());
-    let restore = |mv: &[(PathBuf, PathBuf)], bd: Option<&PathBuf>| { for (o, s) in mv.iter().rev() { let _ = fs::rename(s, o); } if let Some(d) = bd { let _ = fs::remove_dir_all(d); } };
+    let move_file = |from: &Path, to: &Path| -> io::Result<()> {
+        match fs::rename(from, to) {
+            Ok(()) => Ok(()),
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                fn copy_entry(src: &Path, dst: &Path) -> io::Result<()> {
+                    let meta = fs::symlink_metadata(src)?;
+                    if meta.file_type().is_symlink() {
+                        std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
+                    } else if meta.is_dir() {
+                        fs::create_dir_all(dst)?;
+                        for entry in fs::read_dir(src)? {
+                            let entry = entry?;
+                            copy_entry(&entry.path(), &dst.join(entry.file_name()))?;
+                        }
+                    } else {
+                        fs::copy(src, dst)?;
+                        let _ = fs::set_permissions(dst, meta.permissions());
+                    }
+                    Ok(())
+                }
+                copy_entry(from, to)?;
+                if fs::symlink_metadata(from)?.is_dir() { fs::remove_dir_all(from) } else { fs::remove_file(from) }
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let restore = |mv: &[(PathBuf, PathBuf)], bd: Option<&PathBuf>| { for (o, s) in mv.iter().rev() { let _ = move_file(s, o); } if let Some(d) = bd { let _ = fs::remove_dir_all(d); } };
     if !matching.is_empty() {
         let gdir = git_dir_fast(project).or_else(|| g.ask(&["rev-parse", "--absolute-git-dir"]).map(PathBuf::from)).unwrap_or_else(|| project.join(".git"));
         let bdir = gdir.join(format!("entomatica-finish-backup-{}-{}", std::process::id(), utime::now_u64()));
@@ -845,7 +949,7 @@ pub(crate) fn forward(project: &Path, onto: &str, branch: &str, how: Bringing) -
         for rel in &matching {
             let (src, dst) = (project.join(rel), bdir.join(rel));
             if let Some(p) = dst.parent() { fs::create_dir_all(p)?; }
-            if let Err(err) = fs::rename(&src, &dst) { restore(&moved, backup_dir.as_ref()); return Err(err).with_context(|| format!("Could not set aside identical untracked file {rel} before fast-forward")); }
+            if let Err(err) = move_file(&src, &dst) { restore(&moved, backup_dir.as_ref()); return Err(err).with_context(|| format!("Could not set aside identical untracked file {rel} before fast-forward")); }
             moved.push((src, dst));
         }
     }
@@ -1282,18 +1386,20 @@ mod opt_tests {
         }
     }
 
-    fn temp_board() -> (tempfile::TempDir, std::path::PathBuf, Board, EnvGuard) {
+    fn temp_board() -> (tempfile::TempDir, std::path::PathBuf, Board, (EnvGuard, EnvGuard)) {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let project = root.join("project");
         let home = root.join("home");
         fs::create_dir_all(&project).unwrap();
         fs::create_dir_all(&home).unwrap();
+        let task_guard = EnvGuard { key: "ENTOMATICA_TASK", prev: env::var_os("ENTOMATICA_TASK") };
+        env::remove_var("ENTOMATICA_TASK");
         let guard = EnvGuard::set("ENTOMATICA_HOME", home.as_os_str());
         Board::init(&project, 4).unwrap();
         let db = Board::open(&project).unwrap();
         home::trust(&db).unwrap();
-        (tmp, project, db, guard)
+        (tmp, project, db, (guard, task_guard))
     }
 
     #[test]
@@ -2030,14 +2136,15 @@ mod opt_tests {
     #[test]
     fn a_failed_commit_keeps_the_marks_on_files_kept_out_on_purpose() {
         let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (tmp, project, mut db, _env) = temp_board();
+        let (_tmp, project, mut db, _env) = temp_board();
         init_git_repo(&project);
         commit(&project, "config.txt", "shared\n");
         let (_, wt) = ended_task(&project, &mut db, "Kept out");
         git_ok(&wt, &["update-index", "--skip-worktree", "config.txt"]);
         save(&wt, "config.txt", "mine only\n");
         save(&wt, "work.txt", "work\n");
-        let hooks = tmp.path().join("hooks");
+        let hooks_tmp = tempfile::Builder::new().prefix("ento-hook-test-").tempdir_in(env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let hooks = hooks_tmp.path().join("hooks");
         save(&hooks, "pre-commit", "#!/bin/sh\nexit 1\n");
         #[cfg(unix)]
         fs::set_permissions(hooks.join("pre-commit"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -2144,6 +2251,16 @@ mod opt_tests {
             assert!(is_excluded_helper_name(name) && is_excluded_helper_name(&name[..15]), "{name}");
         }
         for name in ["entomatica-cla", "entomatica-clean", "node", "sleep"] { assert!(!is_excluded_helper_name(name), "{name}"); }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_helper_exclusions_and_case_sensitive_paths() {
+        for name in ["alacritty", "kitty", "wezterm-gui", "gnome-terminal-server", "tmux", "zellij", "nvim", "emacs", "codium", "zed", "systemd", "dbus-daemon", "ssh-agent", "gpg-agent", "sshd", "entomatical-grok"] {
+            assert!(is_excluded_helper_name(name), "{name}");
+        }
+        assert!(matches_worktree_target("/work/Repo/.entomatica/worktrees/1", "/work/Repo/.entomatica/worktrees/1"));
+        assert!(!matches_worktree_target("/work/repo/.entomatica/worktrees/1", "/work/Repo/.entomatica/worktrees/1"));
     }
 
     #[test]

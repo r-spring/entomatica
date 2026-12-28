@@ -10,7 +10,21 @@ const path = require('node:path');
 const Module = require('node:module');
 const { EventEmitter } = require('node:events');
 
-const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'lh-cli-test-'));
+function execTmpRoot() {
+  if (process.platform === 'win32') return os.tmpdir();
+  for (const base of [os.tmpdir(), '/var/tmp', __dirname]) {
+    const probe = path.join(base, `.ento-x-${process.pid}-${Date.now()}`);
+    try {
+      fs.writeFileSync(probe, '', { mode: 0o755 });
+      let ok = true;
+      try { fs.accessSync(probe, fs.constants.X_OK); } catch { ok = false; }
+      fs.rmSync(probe, { force: true });
+      if (ok) return base;
+    } catch { /* try next */ }
+  }
+  return os.tmpdir();
+}
+const scratch = fs.mkdtempSync(path.join(execTmpRoot(), 'lh-cli-test-'));
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
 const binDir = path.join(scratch, 'bin');

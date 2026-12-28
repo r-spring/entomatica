@@ -74,7 +74,8 @@ struct StandInBin {
 fn stand_in() -> &'static StandInBin {
     static BIN: OnceLock<StandInBin> = OnceLock::new();
     BIN.get_or_init(|| {
-        let dir = TempDir::new().expect("tempdir for stand-in binaries");
+        let exe_dir = env::current_exe().expect("current_exe").parent().expect("exe parent").to_path_buf();
+        let dir = tempfile::Builder::new().prefix("ento-cv-bin-").tempdir_in(exe_dir).expect("tempdir for stand-in binaries");
         let src = dir.path().join("standin.rs");
         fs::write(&src, STANDIN_SOURCE).expect("write standin.rs");
 

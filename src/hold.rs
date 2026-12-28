@@ -319,7 +319,19 @@ fn serve(listener: Listener, token: SecretToken, main: SyncSender<Msg>) {
     let attach_active = Arc::new(AtomicUsize::new(0));
     let token = Arc::new(token);
     let mut next_id = 0u64;
-    for stream in listener.incoming().flatten() {
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc_err) if cfg!(unix) && matches!(libc_err, 23 | 24)) => {
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Err(_) => break,
+        };
         if control_active.fetch_add(1, Ordering::AcqRel) >= MAX_CONTROL_THREADS {
             control_active.fetch_sub(1, Ordering::AcqRel);
             continue;
@@ -337,7 +349,7 @@ fn serve(listener: Listener, token: SecretToken, main: SyncSender<Msg>) {
 
 struct Session {
     master: Option<Box<dyn MasterPty + Send>>, writer: Option<Box<dyn Write + Send>>,
-    killer: Box<dyn ChildKiller + Send + Sync>, child_pid: u32,
+    killer: Box<dyn ChildKiller + Send + Sync>, child_pid: u32, child_start: Option<u64>,
     parser: vt100::Parser, questions: Questions, clients: Vec<(u64, SyncSender<Vec<u8>>)>,
     endpoint: Endpoint,
 }
@@ -348,17 +360,47 @@ impl Drop for Session {
 
 impl Session {
     fn close_pty(&mut self) { self.writer = None; #[cfg(windows)] { self.master = None; } }
-    fn kill_tree(&mut self) {
-        if self.child_pid > 0 {
-            #[cfg(unix)]
-            if let Ok(pgid) = libc::pid_t::try_from(self.child_pid) {
-                // SAFETY: PTY child runs in its own session/process group; negative PID targets it.
-                unsafe {
-                    libc::kill(-pgid, libc::SIGTERM);
-                    libc::kill(-pgid, libc::SIGKILL);
+    fn kill_tree(&mut self, still_running: bool) {
+        if !still_running { return; }
+        if self.child_pid > 1 {
+            let verified = self.child_start.is_none_or(|st| crate::program::process_start(self.child_pid) == Some(st));
+            if verified {
+                #[cfg(unix)]
+                if let Ok(pgid) = libc::pid_t::try_from(self.child_pid) {
+                    let desc = crate::program::family(self.child_pid);
+                    let alive = |p: libc::pid_t, st: Option<u64>| match st {
+                        Some(expected) => crate::program::started_at(p) == Some(expected),
+                        // SAFETY: signal 0 probes existence only.
+                        None => unsafe { libc::kill(p, 0) == 0 },
+                    };
+                    let is_leader = unsafe { libc::getpgid(pgid) } == pgid;
+                    // SAFETY: PTY child runs in its own session/process group; verified start time.
+                    unsafe {
+                        if is_leader { libc::kill(-pgid, libc::SIGTERM); }
+                        libc::kill(pgid, libc::SIGTERM);
+                    }
+                    for &(dp, st) in &desc {
+                        if alive(dp, st) { unsafe { libc::kill(dp, libc::SIGTERM); } }
+                    }
+                    let deadline = Instant::now() + Duration::from_millis(400);
+                    while Instant::now() < deadline
+                        && (alive(pgid, self.child_start) || desc.iter().any(|&(dp, st)| alive(dp, st)))
+                    {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    if alive(pgid, self.child_start) {
+                        unsafe {
+                            if is_leader && libc::getpgid(pgid) == pgid { libc::kill(-pgid, libc::SIGKILL); }
+                            libc::kill(pgid, libc::SIGKILL);
+                        }
+                    }
+                    for &(dp, st) in &desc {
+                        if alive(dp, st) { unsafe { libc::kill(dp, libc::SIGKILL); } }
+                    }
                 }
+                #[cfg(windows)]
+                crate::finish::kill_pid_tree(self.child_pid);
             }
-            crate::finish::kill_pid_tree(self.child_pid);
         }
         let _ = self.killer.kill();
     }
@@ -447,7 +489,7 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
             Some(Msg::Screen(n, to)) => { let _ = to.send(text(&mut session.parser, n)); }
             Some(Msg::Stop(to)) => {
                 let res = db.stopping(&claim).map_err(|e| format!("{e:#}"));
-                if res.is_ok() { session.kill_tree(); session.close_pty(); }
+                if res.is_ok() { session.kill_tree(exited.is_none()); session.close_pty(); }
                 let _ = to.send(res);
             }
         }
@@ -500,6 +542,7 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Resul
     };
     drop(pair.slave);
     let (killer, pid) = (child.clone_killer(), child.process_id().unwrap_or(0));
+    let child_start = if pid > 0 { crate::program::process_start(pid) } else { None };
     let (mut reader, writer) = (pair.master.try_clone_reader()?, pair.master.take_writer()?);
 
     for retry in 0..3u64 {
@@ -512,7 +555,14 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Resul
     let to = main.clone();
     thread::spawn(move || {
         let mut buf = [0u8; 16384];
-        while let Ok(n @ 1..) = reader.read(&mut buf) { if to.send(Msg::Output(buf[..n].to_vec())).is_err() { return; } }
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => { if to.send(Msg::Output(buf[..n].to_vec())).is_err() { return; } }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
         let _ = to.send(Msg::Closed);
     });
     let to = main.clone();
@@ -522,5 +572,5 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Resul
     });
     let (to, token) = (main.clone(), SecretToken(endpoint.token.clone()));
     thread::spawn(move || serve(listener, token, to));
-    Ok((Session { master: Some(pair.master), writer: Some(writer), killer, child_pid: pid, parser: vt100::Parser::new(cells(size.rows), cells(size.cols), 5000), questions: Questions::default(), clients: Vec::new(), endpoint }, plan))
+    Ok((Session { master: Some(pair.master), writer: Some(writer), killer, child_pid: pid, child_start, parser: vt100::Parser::new(cells(size.rows), cells(size.cols), 5000), questions: Questions::default(), clients: Vec::new(), endpoint }, plan))
 }

@@ -148,12 +148,15 @@ impl DiscoverConfig {
         let mut cfg = Self::default();
         if let Some(home) = user_home() {
             let env_or = |var, sub: &str| env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(sub));
-            cfg.claude_dirs.push(home.join(".claude"));
+            cfg.claude_dirs.push(env_or("CLAUDE_CONFIG_DIR", ".claude"));
             collect_subdirs(&home.join(".claude-accounts"), &mut cfg.claude_dirs);
+            collect_subdirs(&home.join(".entomatica").join("sign-ins").join("claude"), &mut cfg.claude_dirs);
             cfg.codex_homes.push(env_or("CODEX_HOME", ".codex"));
             collect_subdirs(&home.join(".codex-accounts"), &mut cfg.codex_homes);
+            collect_subdirs(&home.join(".entomatica").join("sign-ins").join("codex"), &mut cfg.codex_homes);
             cfg.grok_homes.push(env_or("GROK_HOME", ".grok"));
             collect_subdirs(&home.join(".grok-accounts"), &mut cfg.grok_homes);
+            collect_subdirs(&home.join(".entomatica").join("sign-ins").join("grok"), &mut cfg.grok_homes);
             cfg.agy_stores.extend([home.join(".gemini").join("antigravity"), home.join(".gemini").join("antigravity-cli")]);
         }
         #[cfg(target_os = "linux")] { cfg.proc_dir = Some(PathBuf::from("/proc")); }
@@ -218,7 +221,8 @@ fn key_inside(root: &str, cand: &str) -> bool {
 }
 
 fn norm_path(path: &Path) -> String {
-    let fwd = forward(&strip_verbatim(path));
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let fwd = forward(&strip_verbatim(&resolved));
     let t = if fwd.len() > 1 { fwd.trim_end_matches('/') } else { fwd.as_str() };
     let b = t.as_bytes();
     if cfg!(windows) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') { t.to_ascii_lowercase() } else { t.to_owned() }
@@ -278,6 +282,28 @@ pub fn claude_transcript_in(project: &Path, session_id: &str) -> Option<PathBuf>
 
 // ---- Shared Linux /proc walker (Codex F33, Grok F139, Antigravity F139) -------------------------
 
+fn classify_proc(comm: &str, args: &[std::borrow::Cow<'_, str>]) -> Option<FoundProvider> {
+    if comm == "codex" { return Some(FoundProvider::Codex); }
+    if comm.starts_with("grok") { return Some(FoundProvider::Grok); }
+    if comm == "agy" { return Some(FoundProvider::Antigravity); }
+    fn base_of(s: &str) -> &str { s.rsplit(['/', '\\']).next().unwrap_or(s) }
+    if matches!(comm, "node" | "bun" | "deno" | "env") || comm.len() >= 15 {
+        for arg in args.iter().skip(1).take(3) {
+            let b = base_of(arg);
+            if b == "codex" || b == "codex.js" || arg.contains("/@openai/codex/") { return Some(FoundProvider::Codex); }
+            if b == "grok" || b == "grok.js" || b.starts_with("grok-") { return Some(FoundProvider::Grok); }
+            if b == "agy" || b == "antigravity" { return Some(FoundProvider::Antigravity); }
+        }
+        if let Some(first) = args.first() {
+            let b = base_of(first);
+            if b == "codex" { return Some(FoundProvider::Codex); }
+            if b.starts_with("grok") { return Some(FoundProvider::Grok); }
+            if b == "agy" { return Some(FoundProvider::Antigravity); }
+        }
+    }
+    None
+}
+
 fn scan_proc(repo: &RepoMatcher, cfg: &DiscoverConfig, grok_seen: &mut HashSet<String>, agy_seen: &mut HashSet<String>, report: &mut DiscoverReport) -> Vec<FoundSession> {
     let Some(proc_dir) = cfg.proc_dir.as_deref() else { return Vec::new() };
     let Ok(entries) = fs::read_dir(proc_dir) else { return Vec::new() };
@@ -304,15 +330,15 @@ fn scan_proc(repo: &RepoMatcher, cfg: &DiscoverConfig, grok_seen: &mut HashSet<S
         if cfg.own_pids.contains(&pid) { continue; }
         let pdir = entry.path();
         let Some(comm) = read_trimmed(&pdir.join("comm")) else { continue };
-        if comm != "codex" && !comm.starts_with("grok") && comm != "agy" { continue; }
-        if comm == "codex" {
-            let cmdline = fs::read_to_string(pdir.join("cmdline")).unwrap_or_default();
-            let args: Vec<&str> = cmdline.split('\0').filter(|s| !s.is_empty()).collect();
-            if args.is_empty() || args.contains(&"app-server") || matches!(args.get(1).copied(), Some("exec" | "review")) { continue; }
+        let raw_cmd = fs::read(pdir.join("cmdline")).unwrap_or_default();
+        let args: Vec<_> = raw_cmd.split(|&b| b == 0).filter(|s| !s.is_empty()).map(String::from_utf8_lossy).collect();
+        let Some(kind) = classify_proc(&comm, &args) else { continue };
+        if kind == FoundProvider::Codex {
+            if args.is_empty() || args.iter().any(|a| a == "app-server") || matches!(args.get(1).map(|s| s.as_ref()), Some("exec" | "review")) { continue; }
         }
         let Some(cwd) = read_proc_link(&pdir.join("cwd"), fallback) else { continue };
         if !repo.matches(&cwd) { continue; }
-        if comm == "codex" {
+        if kind == FoundProvider::Codex {
             let ticks = read_proc_start_ticks(&pdir, &pid_name);
             let rollouts = ticks.as_ref().and_then(|_| writable_codex_rollouts(&pdir, &roots, fallback));
             codex_procs.push(CodexProc { pid, cwd, start_ticks: ticks, rollouts });
@@ -321,7 +347,7 @@ fn scan_proc(repo: &RepoMatcher, cfg: &DiscoverConfig, grok_seen: &mut HashSet<S
         let Ok(fds) = fs::read_dir(pdir.join("fd")) else { continue };
         for fd in fds.flatten() {
             let Some(target) = read_proc_link(&fd.path(), fallback) else { continue };
-            if comm.starts_with("grok") {
+            if kind == FoundProvider::Grok {
                 let Some((id, sdir, home)) = parse_grok_events_path(&target) else { continue };
                 if !grok_seen.insert(id.clone()) { continue; }
                 let hist = sdir.join("chat_history.jsonl");
@@ -540,6 +566,8 @@ fn sweep_stale_wal_temp_dirs() {
     SWEPT.get_or_init(|| {
         let Ok(entries) = fs::read_dir(env::temp_dir()) else { return };
         let me = std::process::id();
+        #[cfg(unix)]
+        let my_uid = unsafe { libc::geteuid() }; // SAFETY: geteuid has no preconditions.
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(s) = name.to_str() else { continue };
@@ -548,9 +576,15 @@ fn sweep_stale_wal_temp_dirs() {
             let Ok(pid) = pid_s.parse::<u32>() else { continue };
             if pid == me || is_process_alive(pid) { continue; }
             let path = entry.path();
-            if !is_symlink_or_reparse(&path) && fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-                let _ = fs::remove_dir_all(&path);
+            if is_symlink_or_reparse(&path) { continue; }
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if !meta.is_dir() { continue; }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != my_uid { continue; }
             }
+            let _ = fs::remove_dir_all(&path);
         }
     });
 }
@@ -772,10 +806,17 @@ fn agy_transcript_status(path: &Path) -> Option<FoundStatus> {
 fn parse_workspace_uri(raw: &str) -> Option<PathBuf> {
     let s = raw.trim();
     if s.is_empty() { return None; }
-    if let Some(rest) = s.strip_prefix("file:///").or_else(|| s.strip_prefix("FILE:///")) {
-        let dec = percent_decode(rest);
-        let b = dec.as_bytes();
-        return Some(if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' { PathBuf::from(dec) } else { PathBuf::from(format!("/{dec}")) });
+    if let Some(rest) = s.get(..7).filter(|h| h.eq_ignore_ascii_case("file://")).map(|_| &s[7..]) {
+        let tail = if let Some(after) = rest.get(..9).filter(|h| h.eq_ignore_ascii_case("localhost")).map(|_| &rest[9..]) {
+            if after.starts_with('/') { after } else { return None; }
+        } else {
+            rest
+        };
+        if let Some(path_part) = tail.strip_prefix('/') {
+            let dec = percent_decode(path_part);
+            let b = dec.as_bytes();
+            return Some(if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' { PathBuf::from(dec) } else { PathBuf::from(format!("/{dec}")) });
+        }
     }
     Some(PathBuf::from(s))
 }
@@ -787,7 +828,15 @@ pub fn is_process_alive(pid: u32) -> bool {
     #[cfg(unix)] {
         let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
         // SAFETY: signal 0 performs only an existence/permission check.
-        (unsafe { libc::kill(pid, 0) == 0 }) || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        let exists = (unsafe { libc::kill(pid, 0) == 0 }) || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        if !exists { return false; }
+        #[cfg(target_os = "linux")]
+        if let Ok(text) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(state) = text.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().next()) {
+                if matches!(state, "Z" | "X") { return false; }
+            }
+        }
+        true
     }
     #[cfg(windows)] {
         use std::ffi::c_void;
@@ -835,8 +884,16 @@ fn valid_session_id(s: &str) -> bool { !s.is_empty() && s.len() <= 128 && s.byte
 fn read_trimmed(path: &Path) -> Option<String> { fs::read_to_string(path).ok().map(|s| s.trim().to_owned()) }
 
 fn read_proc_link(path: &Path, fallback: bool) -> Option<PathBuf> {
-    if let Ok(t) = fs::read_link(path) { return Some(t); }
-    fallback.then(|| fs::read_to_string(path).ok()).flatten().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).map(PathBuf::from)
+    let clean = |p: PathBuf| -> PathBuf {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_suffix(" (deleted)") {
+            PathBuf::from(stripped)
+        } else {
+            p
+        }
+    };
+    if let Ok(t) = fs::read_link(path) { return Some(clean(t)); }
+    fallback.then(|| fs::read_to_string(path).ok()).flatten().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).map(|s| clean(PathBuf::from(s)))
 }
 
 fn read_proc_start_ticks(pdir: &Path, pid_str: &str) -> Option<String> {

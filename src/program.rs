@@ -5,9 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{env, ffi::{OsStr, OsString}, path::{Path, PathBuf}, process::Command};
 
 fn is_program(path: &Path) -> bool {
-    let Ok(meta) = path.metadata() else { return false };
-    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; meta.is_file() && meta.permissions().mode() & 0o111 != 0 }
-    #[cfg(not(unix))] { meta.is_file() }
+    crate::util::path::is_executable_file(path)
 }
 
 fn endings(name: &Path) -> Vec<OsString> {
@@ -106,14 +104,17 @@ pub(crate) fn windowless(command: &mut Command) -> &mut Command {
     command
 }
 
-#[cfg_attr(unix, allow(dead_code))]
 pub(crate) fn has_console() -> bool {
     #[cfg(windows)]
     {
         #[link(name = "kernel32")] extern "system" { fn GetConsoleWindow() -> *mut std::ffi::c_void; }
         unsafe { !GetConsoleWindow().is_null() } // SAFETY: read-only syscall returning handle.
     }
-    #[cfg(not(windows))] { true }
+    #[cfg(not(windows))]
+    {
+        use std::io::IsTerminal;
+        std::io::stdin().is_terminal() || std::io::stdout().is_terminal()
+    }
 }
 
 pub(crate) fn parent_id() -> Option<u32> {
@@ -297,14 +298,28 @@ pub(crate) fn end_patiently(child: &mut std::process::Child, patience: std::time
         let sig = |list: &[(libc::pid_t, Option<u64>)], s: libc::c_int| {
             for &item in list { if alive(&item) { unsafe { libc::kill(item.0, s); } } } // SAFETY: verified live PID (+ start time on Linux).
         };
+        let root_pid = child.id() as libc::pid_t;
+        let root_start = started_at(root_pid);
+        let root_alive = || root_start.map_or_else(|| unsafe { libc::kill(root_pid, 0) == 0 }, |st| started_at(root_pid) == Some(st));
         let mut fam = family(child.id());
-        if !gone(child) { unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP); } } // SAFETY: live child PID.
+        if !gone(child) && root_alive() {
+            // SAFETY: verified live child PID.
+            unsafe {
+                libc::kill(root_pid, libc::SIGTERM);
+                libc::kill(root_pid, libc::SIGHUP);
+            }
+        }
+        sig(&fam, libc::SIGTERM);
         sig(&fam, libc::SIGHUP);
         while Instant::now() < deadline && !(gone(child) && fam.iter().all(|item| !alive(item))) {
             std::thread::sleep(Duration::from_millis(50));
         }
         if !gone(child) { fam.extend(family(child.id())); }
         sig(&fam, libc::SIGKILL);
+        if !gone(child) && root_alive() {
+            // SAFETY: verified live child PID.
+            unsafe { libc::kill(root_pid, libc::SIGKILL); }
+        }
     }
     #[cfg(windows)]
     {
@@ -321,12 +336,16 @@ pub(crate) fn end_patiently(child: &mut std::process::Child, patience: std::time
 }
 
 #[cfg(unix)]
-fn family(root: u32) -> Vec<(libc::pid_t, Option<u64>)> {
+pub(crate) fn family(root: u32) -> Vec<(libc::pid_t, Option<u64>)> {
     let mut found = Vec::new();
     #[cfg(target_os = "linux")]
     if let Ok(entries) = std::fs::read_dir("/proc") {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
         let all: Vec<_> = entries.flatten().filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
-            .filter_map(|pid| stat(pid).map(|(_, ppid, start)| (pid, ppid, start))).collect();
+            .filter(|pid| std::fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == me))
+            .filter_map(|pid| stat(pid).filter(|&(dead, _, _)| !dead).map(|(_, ppid, start)| (pid, ppid, start))).collect();
         let mut stack = vec![root as libc::pid_t];
         while let Some(parent) = stack.pop() {
             for &(pid, of, start) in &all {
@@ -355,12 +374,13 @@ fn family(root: u32) -> Vec<(libc::pid_t, Option<u64>)> {
 #[cfg(target_os = "linux")]
 fn stat(pid: libc::pid_t) -> Option<(bool, libc::pid_t, u64)> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let mut f = text[text.rfind(')')? + 1..].split_whitespace();
-    Some((f.next()? == "Z", f.next()?.parse().ok()?, f.nth(17)?.parse().ok()?))
+    let mut f = text.rsplit_once(')')?.1.split_whitespace();
+    let dead = matches!(f.next()?, "Z" | "X");
+    Some((dead, f.next()?.parse().ok()?, f.nth(17)?.parse().ok()?))
 }
 
 #[cfg(unix)]
-fn started_at(pid: libc::pid_t) -> Option<u64> {
+pub(crate) fn started_at(pid: libc::pid_t) -> Option<u64> {
     #[cfg(target_os = "linux")] { stat(pid).filter(|&(z, _, _)| !z).map(|(_, _, s)| s) }
     #[cfg(not(target_os = "linux"))] { let _ = pid; None }
 }
@@ -399,5 +419,43 @@ mod tests {
         command.args(["program::tests::loads_what_lies_in_its_folder", "--exact", "--ignored"]).current_dir(folder.path());
         let out = windowless(&mut command).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_program_exec_and_zombie_checks() {
+        use std::os::unix::fs::PermissionsExt;
+        // Put executable probe next to test binary so noexec /tmp cannot interfere.
+        let base = env::current_exe().unwrap().parent().unwrap().join(format!("ento-prog-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base);
+        let non_exec = base.join("plain");
+        let exec = base.join("run");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_program(&non_exec));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // A short-lived exited child becomes a zombie until waited.
+        let mut child = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if stat(pid).is_some_and(|(dead, _, _)| dead) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(started_at(pid).is_none());
+        let _ = child.wait();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_end_patiently_stops_sighup_ignoring_child() {
+        let mut child = Command::new("/bin/sh").args(["-c", "trap '' HUP; sleep 30"]).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        let _ = end_patiently(&mut child, std::time::Duration::from_secs(2));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 }

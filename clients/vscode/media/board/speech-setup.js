@@ -10,7 +10,7 @@ const BoardSpeechSetup = (() => {
   box.titleEl.tabIndex = -1; box.titleEl.autofocus = true;
   const dlg = box.dlg, tryBox = el("textarea", { rows: 3, ariaLabel: "Try dictation here", placeholder: "Press Dictate and say a sentence." });
   const folderBox = el("input", { type: "text", ariaLabel: "Folder", spellcheck: false, on: { change: () => ask("folder", { folder: folderBox.value }) } });
-  const own = Object.fromEntries([["model", "Model file", "Optional: C:\\models\\my-model.bin"], ["program", "Program", "Not needed for a Whisper or Parakeet model"], ["args", "Arguments", "None"]]
+  const own = Object.fromEntries([["model", "Model file", "Optional: /path/to/my-model.bin"], ["program", "Program", "Not needed for a Whisper or Parakeet model"], ["args", "Arguments", "None"]]
     .map(([k, ariaLabel, placeholder]) => [k, el("input", { type: "text", ariaLabel, placeholder, spellcheck: false, data: { own: k } })]));
   const ownNow = () => ({ model: own.model.value, program: own.program.value, args: own.args.value });
   const withBrowse = (inp, what) => el("div", { cls: "ss-pick" }, inp, button("Browse\u2026", () => ask("browse", { what, own: ownNow() }), "", "b-sec"));

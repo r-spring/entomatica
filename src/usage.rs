@@ -110,7 +110,7 @@ fn kept(p: &str, dir: &str) -> Option<Reading> {
     let r: Reading = serde_json::from_slice(&fs::read(file(p, dir).ok()?).ok()?).ok()?;
     (r.provider == p && r.dir == dir).then_some(r)
 }
-fn keep(r: &Reading) -> Result<()> { fsx::write_json_atomic(&file(&r.provider, &r.dir)?, r, false)?; let _ = history::record(r); Ok(()) }
+fn keep(r: &Reading) -> Result<()> { fsx::write_json_atomic_private(&file(&r.provider, &r.dir)?, r, false)?; let _ = history::record(r); Ok(()) }
 fn reset(v: &Value) -> Option<u64> {
     match v { Value::String(s) => seconds(s), Value::Number(_) => v.as_f64().filter(|a| a.is_finite() && *a > 0.0).map(|a| a.round() as u64), _ => None }
 }

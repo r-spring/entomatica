@@ -154,7 +154,7 @@ function verifyLocalSpeechSetup(options, { platform = process.platform } = {}) {
     return { ok: false, provider: String(provider || 'off'), issues: [`Unsupported speech provider "${String(provider || 'off')}": only local Whisper and local Parakeet are allowed (zero cloud services).`] };
   }
   const targetName = expectedBinaryName(provider, platform), exe = typeof options.executable === 'string' ? options.executable.trim() : '';
-  if (!exe || isUncPath(exe) || !path.isAbsolute(exe) || !isFile(exe)) issues.push(`Local executable not found: ${exe || '(not set)'}.`);
+  if (!exe || isUncPath(exe) || !path.isAbsolute(exe) || !isFile(exe, platform !== 'win32')) issues.push(`Local executable not found: ${exe || '(not set)'}.`);
   else if (!binaryMatches(exe, targetName, platform)) issues.push(`Expected ${targetName}, got ${path.basename(exe)}.`);
   const modelCheck = verifyModelFile(options.modelPath, provider);
   if (!modelCheck.ok) issues.push(modelCheck.error);

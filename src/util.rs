@@ -214,7 +214,52 @@ pub mod path {
 
     pub fn user_home() -> Option<PathBuf> {
         let keys = if cfg!(windows) { ["USERPROFILE", "HOME"] } else { ["HOME", "USERPROFILE"] };
-        keys.into_iter().filter_map(env::var_os).filter(|v| !v.is_empty()).map(PathBuf::from).find(|p| p.is_absolute())
+        if let Some(p) = keys.into_iter().filter_map(env::var_os).filter(|v| !v.is_empty()).map(PathBuf::from).find(|p| p.is_absolute()) {
+            return Some(p);
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::CStr;
+            use std::os::unix::ffi::OsStrExt;
+            let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+            let mut result: *mut libc::passwd = std::ptr::null_mut();
+            let mut buf = vec![0u8; 4096];
+            // SAFETY: getpwuid_r writes into pwd/buf; buf is grown on ERANGE.
+            unsafe {
+                let uid = libc::geteuid();
+                loop {
+                    let rc = libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut result);
+                    if rc == libc::ERANGE && buf.len() < 1 << 20 {
+                        buf.resize(buf.len() * 2, 0);
+                        continue;
+                    }
+                    if rc == 0 && !result.is_null() && !pwd.pw_dir.is_null() {
+                        let bytes = CStr::from_ptr(pwd.pw_dir).to_bytes();
+                        let p = PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+                        if p.is_absolute() { return Some(p); }
+                    }
+                    break;
+                }
+            }
+        }
+        None
+    }
+
+    pub fn is_executable_file(path: &Path) -> bool {
+        let Ok(meta) = fs::metadata(path) else { return false };
+        if !meta.is_file() { return false; }
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else { return false };
+            // SAFETY: c_path is a valid NUL-terminated path string.
+            unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
     }
 
     pub fn strip_verbatim(p: &Path) -> PathBuf {
@@ -312,8 +357,11 @@ pub mod path {
         if dir.is_dir() {
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
                 let meta = fs::symlink_metadata(dir).with_context(|| format!("inspecting {}", dir.display()))?;
+                // SAFETY: geteuid has no preconditions.
+                let me = unsafe { libc::geteuid() };
+                anyhow::ensure!(meta.uid() == me, "Refusing to use private directory {} owned by another user", dir.display());
                 if meta.permissions().mode() & 0o077 != 0 {
                     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
                         .with_context(|| format!("restricting permissions on {}", dir.display()))?;
@@ -331,7 +379,11 @@ pub mod path {
         builder.create(dir).with_context(|| format!("creating {}", dir.display()))?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = fs::symlink_metadata(dir).with_context(|| format!("inspecting {}", dir.display()))?;
+            // SAFETY: geteuid has no preconditions.
+            let me = unsafe { libc::geteuid() };
+            anyhow::ensure!(meta.uid() == me, "Refusing to use private directory {} owned by another user", dir.display());
             let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
         }
         Ok(())
@@ -395,6 +447,16 @@ pub mod fsx {
             return Err(err).with_context(|| format!("replacing {}", path.display()));
         }
         Ok(())
+    }
+
+    pub fn open_private_options() -> OpenOptions {
+        let mut opts = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        opts
     }
 
     pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> { atomic_write_impl(path, bytes, false) }

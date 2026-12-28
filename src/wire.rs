@@ -52,21 +52,54 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
+#[cfg(unix)]
+pub(crate) fn sweep_stale_sockets(dir: &std::path::Path, prefix: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_s) = name.to_str() else { continue };
+        if !name_s.starts_with(prefix) || !name_s.ends_with(".sock") { continue; }
+        let p = entry.path();
+        if crate::util::path::is_symlink_or_reparse(&p) { continue; }
+        if let Err(err) = std::os::unix::net::UnixStream::connect(&p) {
+            if err.kind() == io::ErrorKind::ConnectionRefused {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn private_socket_dir(preferred: Option<std::path::PathBuf>, file_name: &str) -> Result<std::path::PathBuf> {
+    let fits = |d: &std::path::Path| d.join(file_name).as_os_str().len() < 100;
+    if let Some(d) = preferred {
+        if fits(&d) && crate::util::path::ensure_private_dir(&d).is_ok() {
+            return Ok(d);
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        let d = std::path::PathBuf::from(xdg).join("entomatica");
+        if fits(&d) && crate::util::path::ensure_private_dir(&d).is_ok() {
+            return Ok(d);
+        }
+    }
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let tmp = std::env::temp_dir().join(format!("entomatica-{uid}"));
+    if fits(&tmp) && crate::util::path::ensure_private_dir(&tmp).is_ok() {
+        return Ok(tmp);
+    }
+    let fallback = std::path::PathBuf::from(format!("/tmp/entomatica-{uid}"));
+    crate::util::path::ensure_private_dir(&fallback)?;
+    Ok(fallback)
+}
+
 #[cfg(all(unix, not(test)))]
 pub fn endpoint() -> Result<Endpoint> {
     let tag = secret()?;
     let file_name = format!("h-{}.sock", &tag[..24]);
-    let base = crate::home::folder("s").ok().filter(|d| d.join(&file_name).as_os_str().len() < 100);
-    let dir = match base {
-        Some(d) => d,
-        None => {
-            // SAFETY: geteuid has no preconditions.
-            let uid = unsafe { libc::geteuid() };
-            let fallback = std::env::temp_dir().join(format!("entomatica-{uid}"));
-            crate::util::path::ensure_private_dir(&fallback)?;
-            fallback
-        }
-    };
+    let dir = private_socket_dir(crate::home::folder("s").ok(), &file_name)?;
+    sweep_stale_sockets(&dir, "h-");
     Ok(Endpoint { name: dir.join(file_name).to_string_lossy().into_owned(), token: secret()? })
 }
 
@@ -310,4 +343,42 @@ pub fn key(name: &str) -> Result<&'static [u8]> {
     KEYS.iter().find_map(|&(k, v)| (k == low).then_some(v)).with_context(|| {
         format!("Unknown key {low}. Use enter, esc, tab, shift-tab, space, backspace, delete, up, down, left, right, home, end, pageup, pagedown, ctrl-c, ctrl-d, ctrl-l, ctrl-u or ctrl-z")
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn unix_fs_socket_listen_mode_verify_and_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("h-test.sock");
+        let ep = Endpoint { name: sock_path.to_string_lossy().into_owned(), token: secret().unwrap() };
+        let listener = listen(&ep).unwrap();
+        let mode = std::fs::symlink_metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let client_ep = Endpoint { name: ep.name.clone(), token: ep.token.clone() };
+        let handle = std::thread::spawn(move || connect(&client_ep).unwrap());
+        let server_stream = listener.accept().unwrap();
+        verify_peer(&server_stream).unwrap();
+        let _client = handle.join().unwrap();
+        drop(server_stream);
+        drop(listener);
+        // Dead socket should be swept by sweep_stale_sockets.
+        sweep_stale_sockets(dir.path(), "h-");
+        assert!(!sock_path.exists());
+        // cleanup_endpoint removes non-symlink socket path.
+        let listener2 = listen(&ep).unwrap();
+        drop(listener2);
+        cleanup_endpoint(&ep);
+        assert!(!sock_path.exists());
+    }
+
+    #[test]
+    fn private_socket_dir_falls_back_when_preferred_is_too_long() {
+        let long = std::path::PathBuf::from("/".to_owned() + &"a/".repeat(60));
+        let chosen = private_socket_dir(Some(long), "h-0123456789abcdef01234567.sock").unwrap();
+        assert!(chosen.join("h-0123456789abcdef01234567.sock").as_os_str().len() < 100);
+    }
 }

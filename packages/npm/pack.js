@@ -49,6 +49,7 @@ try {
   }
   fs.copyFileSync(path.join(__dirname, 'README.md'), path.join(stage, 'README.md'));
   fs.copyFileSync(path.join(__dirname, 'entomatica.js'), path.join(stage, 'entomatica.js'));
+  fs.chmodSync(path.join(stage, 'entomatica.js'), 0o755);
   fs.copyFileSync(path.join(root, 'LICENSE'), path.join(stage, 'LICENSE'));
   const about = {
     name,

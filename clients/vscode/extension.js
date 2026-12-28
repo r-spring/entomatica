@@ -203,7 +203,12 @@ function globalSetting(sec, key, fallback) {
   if (!c) return fallback;
   if (typeof c.inspect === 'function') {
     const info = c.inspect(key);
-    if (info && typeof info === 'object') return info.globalValue !== undefined ? info.globalValue : (info.defaultValue !== undefined ? info.defaultValue : fallback);
+    if (info && typeof info === 'object') {
+      if (info.globalValue !== undefined) return info.globalValue;
+      if (info.globalRemoteValue !== undefined) return info.globalRemoteValue;
+      if (info.defaultValue !== undefined) return info.defaultValue;
+      return fallback;
+    }
   }
   return c.get(key, fallback);
 }
@@ -229,11 +234,19 @@ function policyPrefArgs(config) {
   });
 }
 
+function expandHome(value) {
+  if (typeof value !== 'string') return value;
+  if (value === '~') return os.homedir();
+  if (value.startsWith('~/') || (WINDOWS && value.startsWith('~\\'))) return path.join(os.homedir(), value.slice(2));
+  return value;
+}
 function which(name, env = process.env) {
-  if (!name || isUncPath(name)) return undefined;
-  const hasFolder = /[\\/]/.test(name), exts = !WINDOWS || RUNNABLE.includes(path.extname(name).toLowerCase()) ? [''] : RUNNABLE;
+  if (!name) return undefined;
+  const expanded = expandHome(name);
+  if (isUncPath(expanded)) return undefined;
+  const hasFolder = /[\\/]/.test(expanded), exts = !WINDOWS || RUNNABLE.includes(path.extname(expanded).toLowerCase()) ? [''] : RUNNABLE;
   for (const folder of hasFolder ? [''] : String(env.PATH || env.Path || '').split(path.delimiter).filter(Boolean)) {
-    for (const ext of exts) { const cand = hasFolder ? path.resolve(name + ext) : path.join(folder, name + ext); if (isExec(cand)) return cand; }
+    for (const ext of exts) { const cand = hasFolder ? path.resolve(expanded + ext) : path.join(folder, expanded + ext); if (isExec(cand)) return cand; }
   }
   return undefined;
 }
@@ -266,22 +279,40 @@ function bundledCliPath(base = extensionRoot, platform = process.platform, arch 
   if (!isFile(main)) return undefined;
   if (!win && !chmodDone.has(dir)) {
     chmodDone.add(dir);
-    for (const name of BUNDLED_BINS) { const bin = path.join(dir, name); if (isFile(bin)) try { if ((fs.statSync(bin).mode & 0o111) === 0) fs.chmodSync(bin, 0o755); } catch { /* read-only */ } }
+    for (const name of BUNDLED_BINS) { const bin = path.join(dir, name); if (isFile(bin) && !isExec(bin)) try { fs.chmodSync(bin, 0o755); } catch { /* read-only */ } }
   }
+  if (!win && platform === process.platform && !isExec(main)) return undefined;
   return main;
 }
 function cliPath() {
-  const chosen = String(globalSetting('entomatica', 'path', '') || '').trim();
+  const chosen = expandHome(String(globalSetting('entomatica', 'path', '') || '').trim());
   if (chosen && isUncPath(chosen)) return undefined;
   if (cliCache && cliCache.chosen === chosen && (cliCache.path || Date.now() - cliCache.at < CLI_NEG_CACHE_MS)) return cliCache.path;
-  const resolved = chosen ? which(chosen) : bundledCliPath() || which('entomatica') || which(path.join(os.homedir(), '.cargo', 'bin', 'entomatica'));
+  const home = os.homedir();
+  const resolved = chosen
+    ? which(chosen)
+    : bundledCliPath()
+      || which('entomatica')
+      || which(path.join(home, '.cargo', 'bin', 'entomatica'))
+      || (!WINDOWS && (which(path.join(home, '.local', 'bin', 'entomatica')) || which('/usr/local/bin/entomatica')))
+      || undefined;
   cliCache = { chosen, path: resolved, at: Date.now() };
   return resolved;
 }
-function writeTextAtomic(file, text) {
+function writeTextAtomic(file, text, opts = {}) {
+  try {
+    if (fs.lstatSync(file).isSymbolicLink()) throw new Error(`Refusing to overwrite symbolic link ${file}`);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  let mode = opts.mode;
+  if (mode === undefined && !WINDOWS) {
+    try { mode = fs.statSync(file).mode & 0o777; } catch { /* new file */ }
+  }
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {
-    fs.writeFileSync(tmp, text, 'utf8');
+    fs.writeFileSync(tmp, text, mode !== undefined ? { encoding: 'utf8', mode } : 'utf8');
+    if (mode !== undefined && !WINDOWS) try { fs.chmodSync(tmp, mode); } catch { /* best-effort */ }
     for (let i = 0; ; i += 1) {
       try { fs.renameSync(tmp, file); return; } catch (err) {
         if (i < 5 && err && ['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) {
@@ -384,9 +415,32 @@ function dropCodexLeftover(storage) {
     return 'removed';
   } catch { return 'stuck'; }
 }
-function bundledCodex(extPath) {
+function codexTargetMatches(dirName, platform = process.platform, arch = process.arch) {
+  const d = String(dirName || '').toLowerCase();
+  if (platform === 'linux') {
+    if (arch === 'x64') return /x86_64.*linux|linux.*(?:x64|x86_64)/.test(d);
+    if (arch === 'arm64') return /aarch64.*linux|linux.*(?:arm64|aarch64)/.test(d);
+    return d.includes('linux');
+  }
+  if (platform === 'darwin') {
+    if (arch === 'arm64') return /(?:aarch64|arm64).*(?:darwin|apple)|(?:darwin|apple).*(?:arm64|aarch64)/.test(d);
+    if (arch === 'x64') return /(?:x86_64|x64).*(?:darwin|apple)|(?:darwin|apple).*(?:x86_64|x64)/.test(d);
+    return /darwin|apple/.test(d);
+  }
+  if (platform === 'win32') return /windows|win32/.test(d);
+  return d.includes(platform);
+}
+function bundledCodex(extPath, platform = process.platform, arch = process.arch) {
   if (!extPath) return undefined;
-  try { for (const d of fs.readdirSync(path.join(extPath, 'bin')).sort()) { const f = path.join(extPath, 'bin', d, WINDOWS ? 'codex.exe' : 'codex'); if (isExec(f)) return f; } } catch { /* no bin */ }
+  const binName = platform === 'win32' ? 'codex.exe' : 'codex';
+  try {
+    const dirs = fs.readdirSync(path.join(extPath, 'bin')).sort();
+    for (const d of dirs) {
+      if (!codexTargetMatches(d, platform, arch)) continue;
+      const f = path.join(extPath, 'bin', d, binName);
+      if (isExec(f)) return f;
+    }
+  } catch { /* no bin */ }
   return undefined;
 }
 
@@ -441,14 +495,56 @@ function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return Boolean(e && e.code === 'EPERM'); }
 }
 
+function linuxDescendants(rootPid) {
+  const children = new Map();
+  let entries;
+  try { entries = fs.readdirSync('/proc'); } catch { return []; }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const stat = fs.readFileSync(`/proc/${name}/stat`, 'utf8');
+      const idx = stat.lastIndexOf(')');
+      if (idx < 0) continue;
+      const fields = stat.slice(idx + 1).trim().split(/\s+/);
+      const state = fields[0], ppid = Number(fields[1]);
+      if (state === 'Z' || state === 'X' || !Number.isInteger(ppid)) continue;
+      if (!children.has(ppid)) children.set(ppid, []);
+      children.get(ppid).push(Number(name));
+    } catch { /* exited */ }
+  }
+  const out = [], stack = [rootPid], seen = new Set([rootPid]);
+  while (stack.length) {
+    const cur = stack.pop();
+    for (const c of children.get(cur) || []) {
+      if (!seen.has(c)) { seen.add(c); out.push(c); stack.push(c); }
+    }
+  }
+  return out;
+}
 function killPidTree(pid) {
-  if (!positive(pid) || pid === process.pid) return Promise.resolve(false);
+  if (!positive(pid) || pid <= 1 || pid === process.pid) return Promise.resolve(false);
   return new Promise((resolve) => {
     if (WINDOWS) {
       return cp.execFile(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, (e) => resolve(!e));
     }
-    try { process.kill(-pid, 'SIGKILL'); resolve(true); }
-    catch { try { process.kill(pid, 'SIGKILL'); resolve(true); } catch { resolve(false); } }
+    const desc = process.platform === 'linux' ? linuxDescendants(pid) : [];
+    const targets = [...desc.reverse(), pid];
+    let hit = false;
+    for (const t of targets) {
+      try { process.kill(t, 'SIGTERM'); hit = true; } catch { /* gone */ }
+    }
+    if (!hit) {
+      try { process.kill(-pid, 'SIGTERM'); hit = true; } catch { /* gone */ }
+    }
+    if (!hit) return resolve(false);
+    const timer = setTimeout(() => {
+      for (const t of targets) {
+        try { process.kill(t, 0); process.kill(t, 'SIGKILL'); } catch { /* gone */ }
+      }
+      try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ }
+      resolve(true);
+    }, 200);
+    if (timer && typeof timer.unref === 'function') timer.unref();
   });
 }
 
@@ -686,6 +782,16 @@ function tabColumn(groups, place, automatic = false) {
   return !free.length ? BESIDE : (best(free, (g) => g.tabs.length) || free[0]).viewColumn;
 }
 
+function isDirEntry(parent, e) {
+  if (e.isDirectory()) return true;
+  if (!e.isSymbolicLink()) return false;
+  try { return fs.statSync(path.join(parent, e.name)).isDirectory(); } catch { return false; }
+}
+async function isDirEntryAsync(parent, e) {
+  if (e.isDirectory()) return true;
+  if (!e.isSymbolicLink()) return false;
+  return fs.promises.stat(path.join(parent, e.name)).then((s) => s.isDirectory(), () => false);
+}
 function newerInstalled(running, folder, id) {
   let best = exactSemver(running), found = '';
   if (!best || !folder || !id) return '';
@@ -694,7 +800,7 @@ function newerInstalled(running, folder, id) {
   try { entries = fs.readdirSync(parent, { withFileTypes: true }); } catch { return ''; }
   const removed = readJson(path.join(parent, '.obsolete'), {}) || {};
   for (const e of entries) {
-    if (!e.isDirectory() || !e.name.toLowerCase().startsWith(prefix) || removed[e.name] === true) continue;
+    if (!e.name.toLowerCase().startsWith(prefix) || removed[e.name] === true || !isDirEntry(parent, e)) continue;
     const other = path.join(parent, e.name);
     if (samePath(other, folder)) continue;
     const v = versionIn(other), parts = exactSemver(v);
@@ -718,8 +824,14 @@ async function newerInstalledAsync(running, folder, id) {
   try { entries = await fs.promises.readdir(parent, { withFileTypes: true }); } catch { return ''; }
   let removed = {};
   try { removed = parseJson(await fs.promises.readFile(path.join(parent, '.obsolete'), 'utf8'), {}) || {}; } catch { /* none */ }
-  const dirs = entries.filter((e) => e.isDirectory() && e.name.toLowerCase().startsWith(prefix) && removed[e.name] !== true)
-    .map((e) => path.join(parent, e.name)).filter((other) => !samePath(other, folder));
+  const cand = entries.filter((e) => e.name.toLowerCase().startsWith(prefix) && removed[e.name] !== true);
+  const dirs = [];
+  for (const e of cand) {
+    if (await isDirEntryAsync(parent, e)) {
+      const other = path.join(parent, e.name);
+      if (!samePath(other, folder)) dirs.push(other);
+    }
+  }
   const versions = await Promise.all(dirs.map((d) => versionInAsync(d)));
   for (const v of versions) {
     const parts = exactSemver(v);
@@ -3341,7 +3453,9 @@ class Client {
 
   async chooseProgram(task) {
     const progList = globalSetting('entomatica', 'programs', []), last = this.context.workspaceState.get('lastProgram');
-    const shell = WINDOWS ? (which('pwsh') ? 'pwsh -NoLogo' : 'powershell -NoLogo') : process.env.SHELL || 'bash';
+    const shell = WINDOWS
+      ? (which('pwsh') ? 'pwsh -NoLogo' : 'powershell -NoLogo')
+      : (process.env.SHELL && which(process.env.SHELL) ? process.env.SHELL : which('bash') ? 'bash' : which('sh') ? 'sh' : '/bin/sh');
     const offered = new Set(), items = [];
     const offer = (line, note) => {
       line = String(line || '').trim();
@@ -3705,6 +3819,7 @@ class Client {
     return true;
   }
   async connectClaudePanel(lead = '') {
+    if (vscode.env?.remoteName) { this.err(`connecting Claude\u2019s panel is not supported in a remote window (${vscode.env.remoteName}). Connect it in a local VS Code window.`); return false; }
     if (!vscode.extensions.getExtension(CLAUDE_EXT)) { this.err('the Claude Code extension is not installed in this VS Code profile.'); return false; }
     const cli = cliPath(), home = homeDir();
     if (!cli) { this.err('the entomatica command was not found. Install it first.'); return false; }
@@ -3713,7 +3828,7 @@ class Client {
     if (!home) { this.err('ENTOMATICA_HOME must be a full path.'); return false; }
     const cfg = vscode.workspace.getConfiguration(WRAPPER_SEC), cur = relaySetting(vscode, WRAPPER_SEC, WRAPPER_KEY);
     if (isOurWrapper(cur) && isExec(cur)) { if (!lead) this.info('Claude\u2019s panel is already connected.'); return true; }
-    const wrapper = wrapperIn(home), inner = path.join(home, 'claude-inner-wrapper'), other = cur && !isOurWrapper(cur) ? cur : '', keep = other ? (path.isAbsolute(other) && isExec(other) ? other : which(other)) : undefined;
+    const wrapper = wrapperIn(home), inner = path.join(home, 'claude-inner-wrapper'), other = cur && !isOurWrapper(cur) ? cur : '', otherExp = expandHome(other), keep = otherExp ? (path.isAbsolute(otherExp) && isExec(otherExp) ? otherExp : which(otherExp)) : undefined;
     const detail = [
       'Every Claude panel conversation in this VS Code profile will start through entomatica-claude:', wrapper,
       'It is a copy of the one this board uses, brought up to date with it. It passes straight through unless a board task is waiting to open in the panel.',
@@ -4253,7 +4368,7 @@ class Client {
     if (!cli) return { why: 'the entomatica command was not found. Install it first.' };
     const beside = relayBeside(cli, 'entomatica-codex', WINDOWS);
     if (!isExec(beside)) return { why: `entomatica-codex was not found beside the entomatica command, at ${beside}. Install the command ${VER.codex} or later again.` };
-    const folder = ext.extensionPath || ext.extensionUri?.fsPath || '', codex = bundledCodex(folder);
+    const folder = ext.extensionPath || ext.extensionUri?.fsPath || '', codex = bundledCodex(folder) || which('codex');
     if (!codex) return { why: `the Codex extension\u2019s own codex was not found in its folder${folder ? `, under ${path.join(folder, 'bin')}` : ''}. Update or reinstall the Codex extension.` };
     const home = homeDir();
     return home ? { cli, beside, relay: relayIn(home), codex, home, program: path.join(home, 'codex-program'), before: path.join(home, CODEX_BEFORE) } : { why: 'ENTOMATICA_HOME must be a full path.' };
@@ -4277,6 +4392,7 @@ class Client {
     if (this.has('codexSharing') && (s.get('codex.connect', true) !== false) !== on) await s.update('codex.connect', on, vscode.ConfigurationTarget.Global);
   }
   async connectCodexPanel(lead = '') {
+    if (vscode.env?.remoteName) { this.err(`connecting Codex\u2019s panel is not supported in a remote window (${vscode.env.remoteName}). Connect it in a local VS Code window.`); return false; }
     if (vscode.extensions.getExtension(CODEX_EXT) && !this.has('codex')) { this.tooOld('Connecting Codex\u2019s panel', VER.codex); return false; }
     const found = this.codexFound();
     if (found.why) { this.err(found.why); return false; }
@@ -4331,6 +4447,7 @@ class Client {
     return true;
   }
   async toggleGrokPanel(connect) {
+    if (connect && vscode.env?.remoteName) { this.err(`connecting Grok\u2019s panel is not supported in a remote window (${vscode.env.remoteName}). Connect it in a local VS Code window.`); return false; }
     const ok = await grokPanel[connect ? 'connectGrokPanel' : 'disconnectGrokPanel']({ vscode, fs, home: homeDir(), cli: cliPath(), windows: WINDOWS, version: this.command, log: (t) => this.codexLog('[grok] ' + t) });
     if (ok) {
       this.panelCache.delete('grok'); this.setState();
@@ -5109,6 +5226,6 @@ function deactivate() {
 }
 
 module.exports = {
-  activate, deactivate, which, bundledCliPath, splitCommand, atLeast, taskList, checkList,
+  activate, deactivate, which, bundledCliPath, bundledCodex, splitCommand, atLeast, taskList, checkList,
   noticeOf, transcriptOf, tabColumn, safeAttachName, decodeAttachment, policyPrefArgs, ATTACH_MAX_BYTES,
 };

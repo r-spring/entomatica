@@ -2282,7 +2282,15 @@ fn command() -> Result<u8> {
         "claim" | "claim-tree" | "transfer" | "request-takeover" | "approve" | "deny" => cmd_claim(&mut db, cmd, args)?,
         "subagent" => match args.first().and_then(|s| s.to_str()).unwrap_or_default() {
             "roles" => print_pretty(&subagent_hooks::load_roles(&db.project)?)?,
-            "hooks" => print_pretty(&subagent_hooks::scoped_settings(&format!("\"{}\" hook", env::current_exe().unwrap_or_else(|_| PathBuf::from("entomatica")).to_string_lossy())))?,
+            "hooks" => {
+                let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("entomatica"));
+                let prefix = if cfg!(windows) {
+                    format!("\"{}\" hook", exe.to_string_lossy())
+                } else {
+                    format!("{} hook", crate::util::text::posix_single_quote(&exe.to_string_lossy()))
+                };
+                print_pretty(&subagent_hooks::scoped_settings(&prefix))?;
+            }
             sub @ ("brief" | "gate") => { let out = subagent_hooks::run_hook(if sub == "brief" { "subagent-brief" } else { "receipt-gate" }, &read_stdin_capped(4 << 20)?, &subagent_hooks::load_roles(&db.project)?, &[]); if !out.is_empty() { println!("{out}"); } }
             _ => bail!("Use subagent roles|hooks|brief|gate"),
         },

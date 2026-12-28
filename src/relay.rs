@@ -344,8 +344,10 @@ pub(crate) fn unwrap_window_pid(wrapper_hints: &[&str]) -> Option<u32> {
     let above = program::above(4);
     let is_shim = |cmd: &str| {
         let low = cmd.to_ascii_lowercase();
+        let first_base = low.split_whitespace().next().and_then(|s| s.rsplit(['/', '\\']).next()).unwrap_or("");
         wrapper_hints.iter().any(|h| contains_ascii_ci(&low, h))
             || (cfg!(windows) && (low.ends_with("cmd.exe") || low.contains("cmd.exe ") || low.contains("\\cmd.exe")))
+            || (cfg!(unix) && matches!(first_base, "sh" | "bash" | "dash" | "zsh" | "env"))
     };
     let mut idx = 0;
     while idx < above.len().saturating_sub(1) && idx < 3 && is_shim(&above[idx].1) {
@@ -396,8 +398,7 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn is_other_exe(path: &Path, me: Option<&Path>) -> bool {
-    #[cfg(unix)] let ok = { use std::os::unix::fs::PermissionsExt; path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) };
-    #[cfg(not(unix))] let ok = path.is_file();
+    let ok = crate::util::path::is_executable_file(path);
     // Nor a copy of one of Entomatica's own, which would start itself again without end: the sidebar
     // keeps them in Entomatica's own folder.
     let ours = path.file_stem().and_then(|n| n.to_str()).is_some_and(|n| ["entomatica-codex", "entomatica-grok", "entomatica-claude"].iter().any(|o| n.to_ascii_lowercase().starts_with(o)));
@@ -481,6 +482,7 @@ pub(crate) fn connect_window_pid(folder: &str, window: u32, token_override: Opti
 
 pub(crate) trait RelayDriver: Send + Sync + 'static {
     const FOLDER: &'static str;
+    #[cfg_attr(not(windows), allow(dead_code))]
     const PIPE_PREFIX: &'static str;
     const PANEL_NAME: &'static str;
     fn log(&self, msg: &str);
@@ -501,11 +503,18 @@ impl Served {
         if fs::read_to_string(&self.file).is_ok_and(|t| serde_json::from_str::<Value>(&t).is_ok_and(|v| v["token"] == self.token)) {
             let _ = fs::remove_file(&self.file);
         }
-        #[cfg(unix)] let _ = fs::remove_file(&self.socket);
+        #[cfg(unix)]
+        if !crate::util::path::is_symlink_or_reparse(&self.socket) {
+            let _ = fs::remove_file(&self.socket);
+        }
     }
+}
+impl Drop for Served {
+    fn drop(&mut self) { self.clean(); }
 }
 
 fn handle_owner<D: RelayDriver>(mut stream: Stream, token: &str, driver: Arc<D>, to: ToServer, ext: ToExtension) {
+    if wire::verify_peer(&stream).is_err() { return; }
     let _ = stream.set_recv_timeout(Some(AUTH_READ_TIMEOUT));
     let (authed, leftover) = {
         let mut rdr = BufReader::new(&mut stream);
@@ -544,9 +553,21 @@ fn serve_endpoint<D: RelayDriver>(driver: &Arc<D>, to: &ToServer, ext: &ToExtens
     };
     #[cfg(unix)] let (name, listener, socket) = {
         use std::os::unix::fs::PermissionsExt;
-        if let Some(dir) = file.parent() { let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)); }
-        let socket = file.with_file_name(format!("{}.sock", &tag[..16]));
-        let l = ListenerOptions::new().name(socket.as_path().to_fs_name::<GenericFilePath>()?).create_sync().context("could not open the board's socket")?;
+        if let Some(dir) = file.parent() { crate::util::path::ensure_private_dir(dir)?; }
+        ensure!(!crate::util::path::is_symlink_or_reparse(&file), "Refusing to use symlinked relay announcement");
+        let sock_name = format!("r-{}.sock", &tag[..16]);
+        let sock_dir = wire::private_socket_dir(file.parent().map(Path::to_path_buf), &sock_name)?;
+        wire::sweep_stale_sockets(&sock_dir, "r-");
+        let socket = sock_dir.join(&sock_name);
+        ensure!(!crate::util::path::is_symlink_or_reparse(&socket), "Refusing to bind symlinked relay socket");
+        let _ = fs::remove_file(&socket);
+        let opts = ListenerOptions::new().name(socket.as_path().to_fs_name::<GenericFilePath>()?);
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+        let opts = {
+            use interprocess::os::unix::local_socket::ListenerOptionsExt;
+            opts.mode(0o600)
+        };
+        let l = opts.create_sync().context("could not open the board's socket")?;
         let _ = fs::set_permissions(&socket, fs::Permissions::from_mode(0o600));
         (socket.to_string_lossy().into_owned(), l, socket)
     };
@@ -781,7 +802,8 @@ mod tests {
     // name another copy. It would start itself again without end.
     #[test]
     fn the_real_program_is_never_another_copy_of_this_one() {
-        let temp = tempfile::tempdir().unwrap();
+        let base = env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let temp = tempfile::Builder::new().prefix("ento-relay-test-").tempdir_in(base).unwrap();
         for (name, real) in [("codex", true), ("entomatica-codex", false), ("entomatica-codex-1766680000000-in-use", false)] {
             let file = temp.path().join(format!("{name}{}", env::consts::EXE_SUFFIX));
             fs::write(&file, "").unwrap();

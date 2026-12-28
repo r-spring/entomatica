@@ -17,7 +17,7 @@ The VS Code board has eleven layouts. In a wide editor, the status counters in t
 
 ## Build and install
 
-Download prebuilt binaries (`entomatica`, `entomatica-claude`, `entomatica-codex`, `entomatica-grok`) and `entomatica.vsix` from GitHub Releases when a version is tagged, or build and install locally from source. Building locally requires Rust 1.89 or newer and, on Windows, the Visual Studio C++ build tools. From this folder:
+Download prebuilt binaries (`entomatica`, `entomatica-claude`, `entomatica-codex`, `entomatica-grok`) and `entomatica.vsix` from GitHub Releases when a version is tagged, or build and install locally from source. Building locally requires Rust 1.89 or newer, the Visual Studio C++ build tools on Windows, and a C compiler (`gcc` / `build-essential` on Debian/Ubuntu) on Linux. From this folder:
 
 ```powershell
 cargo install --path . --locked

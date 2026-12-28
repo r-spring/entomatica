@@ -128,18 +128,22 @@
       c.term.attachCustomKeyEventHandler((e) => {
         if (e.type !== 'keydown' || !(e.ctrlKey || e.metaKey) || e.altKey) return true;
         const k = String(e.key).toLowerCase();
-        if (k === 'v') return false;
-        if (k === 'c' && c.term?.hasSelection()) {
-          if (!c.disposed) {
-            const text = c.term.getSelection();
-            if (text.length > COPY_MAX) {
-              send('copyText', { text: text.slice(0, COPY_MAX) });
-              status(c, `Copied first ${COPY_MAX.toLocaleString()} characters (selection exceeded 1 MiB).`);
-              return false;
+        if (k === 'v' && (e.metaKey || e.shiftKey)) return false;
+        if (k === 'c') {
+          if (c.term?.hasSelection()) {
+            if (!c.disposed) {
+              const text = c.term.getSelection();
+              if (text.length > COPY_MAX) {
+                send('copyText', { text: text.slice(0, COPY_MAX) });
+                status(c, `Copied first ${COPY_MAX.toLocaleString()} characters (selection exceeded 1 MiB).`);
+                return false;
+              }
+              send('copyText', { text });
             }
-            send('copyText', { text });
+            c.term.clearSelection();
+            return false;
           }
-          c.term.clearSelection(); return false;
+          if (e.ctrlKey && e.shiftKey && !e.metaKey) return false;
         }
         return true;
       });

@@ -46,7 +46,7 @@ child.on('error', (error) => {
   console.error(`Entomatica: ${programs[0]} could not be started: ${error.message}`);
   process.exit(1);
 });
-// Ctrl+C reaches the program by itself, which decides what it means. This one only waits for it.
-process.on('SIGINT', () => {});
+// Ctrl+C reaches the program by itself in a TTY. When stdin is piped/non-TTY, forward it explicitly.
+process.on('SIGINT', () => { if (!WINDOWS && !process.stdin.isTTY) child.kill('SIGINT'); });
 for (const signal of ['SIGTERM', 'SIGHUP']) process.on(signal, () => WINDOWS || child.kill(signal));
 child.on('exit', (code, signal) => process.exit(signal ? 128 + (os.constants.signals[signal] || 0) : code));

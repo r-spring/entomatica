@@ -40,8 +40,13 @@ impl std::error::Error for BypassOff {}
 pub(crate) fn key_matches(key: &str, db: &Board, task: u32) -> Result<bool> {
     if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) { return Ok(false); }
     let file = home::folder("keys")?.join(key);
-    let wanted = format!("{}\n{task}", db.project.to_string_lossy());
-    Ok(std::fs::read_to_string(&file).is_ok_and(|s| s == wanted))
+    if crate::util::path::is_symlink_or_reparse(&file) { return Ok(false); }
+    let wanted_proj = crate::util::path::norm_key(&db.project);
+    let wanted_task = task.to_string();
+    Ok(std::fs::read_to_string(&file).is_ok_and(|s| {
+        s.rsplit_once('\n')
+            .is_some_and(|(p, t)| crate::util::path::norm_key(Path::new(p)) == wanted_proj && t.trim() == wanted_task)
+    }))
 }
 
 fn check_resume_guards(db: &Board, id: u32, account: &str) -> Result<()> {
@@ -192,8 +197,17 @@ pub(crate) fn end_together(_child: &Child) {}
 #[cfg(target_os = "linux")]
 pub(crate) fn end_with_me(command: &mut Command) {
     use std::os::unix::process::CommandExt;
-    // SAFETY: prctl is async-signal-safe and changes only the new process.
-    unsafe { command.pre_exec(|| { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM); Ok(()) }); }
+    let owner = std::process::id();
+    // SAFETY: prctl and getppid are async-signal-safe and touch only the new process.
+    unsafe {
+        command.pre_exec(move || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            if libc::getppid() as u32 != owner {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
 }
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn end_with_me(_command: &mut Command) {}
@@ -328,9 +342,16 @@ fn adopted_run(real: &OsStr, args: &[OsString], mut adopted: Adopted) -> Result<
     let editors = Arc::clone(&input);
     thread::spawn(move || {
         let (mut from, mut buf) = (io::stdin().lock(), [0u8; 16384]);
-        while let Ok(n @ 1..) = from.read(&mut buf) {
-            let mut guard = editors.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.as_mut().is_none_or(|i| i.forward(&buf[..n]).is_err()) { break; }
+        loop {
+            match from.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut guard = editors.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.as_mut().is_none_or(|i| i.forward(&buf[..n]).is_err()) { break; }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
         }
         *editors.lock().unwrap_or_else(PoisonError::into_inner) = None;
     });

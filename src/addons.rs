@@ -6,7 +6,7 @@ mod control;
 mod counter_test;
 mod grants;
 mod journal;
-#[cfg(all(target_os = "linux", target_arch = "x86_64", target_pointer_width = "64"))]
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"), target_pointer_width = "64"))]
 mod linux;
 mod package;
 mod projection;
@@ -45,16 +45,17 @@ pub(crate) struct Manifest {
 }
 
 pub(crate) fn describe() -> Value {
+    let available = control::available();
     let mut operations = vec!["describe", "inspect", "preview", "verify", "grants", "status", "stop", "revoke", "purge"];
-    if control::AVAILABLE {
+    if available {
         operations.push("start");
     }
     json!({
-        "protocol": PROTOCOL, "stage": if control::AVAILABLE {"lifecycle-host"} else {"local-preview"}, "executes_code": control::AVAILABLE,
+        "protocol": PROTOCOL, "stage": if available {"lifecycle-host"} else {"local-preview"}, "executes_code": available,
         "manifest_max_bytes": MAX_BYTES, "known_topics": TOPICS,
         "preview_topics": [LIFECYCLE], "persistent_grants": false,
         "operations": operations,
-        "start_available": control::AVAILABLE, "isolation": control::isolation()
+        "start_available": available, "isolation": control::isolation()
     })
 }
 

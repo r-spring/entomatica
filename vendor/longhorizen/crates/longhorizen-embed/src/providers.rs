@@ -62,11 +62,18 @@ pub fn locate_and_read_usage(
     if let Some(src) = explicit_source.filter(|p| p.is_file()) { return read_provider_file(&prov, src); }
     let sid = session_id.trim();
     if !is_safe_session_id(sid) { return None; }
+    let env_dir = |var: &str| std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from);
     let found = match prov.as_str() {
-        "claude" => locate_cwd_log(config_dir, ".claude", "projects", &format!("{sid}.jsonl"), None, worktree_path),
+        "claude" => {
+            let cfg = config_dir.map(Path::to_path_buf).or_else(|| env_dir("CLAUDE_CONFIG_DIR"));
+            locate_cwd_log(cfg.as_deref(), ".claude", "projects", &format!("{sid}.jsonl"), None, worktree_path)
+        }
         "codex" => locate_codex_log(sid, config_dir),
         "antigravity" => locate_antigravity_log(sid, config_dir),
-        "grok" => locate_cwd_log(config_dir, ".grok", "sessions", sid, Some("usage.json"), worktree_path),
+        "grok" => {
+            let cfg = config_dir.map(Path::to_path_buf).or_else(|| env_dir("GROK_HOME"));
+            locate_cwd_log(cfg.as_deref(), ".grok", "sessions", sid, Some("usage.json"), worktree_path)
+        }
         _ => None,
     }?;
     read_provider_file(&prov, &found)

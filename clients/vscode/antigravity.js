@@ -45,7 +45,9 @@ function normalFolder(folder, platform = process.platform) {
     else if (rest && !rest.startsWith('/')) rest = `//${rest}`;
     s = rest;
   }
-  s = s.replace(/\\/g, '/').replace(/^\/([A-Za-z]:)/, '$1').replace(/\/+$/, '');
+  if (platform === 'win32' || /^[A-Za-z]:\\/.test(s)) s = s.replace(/\\/g, '/');
+  s = s.replace(/^\/([A-Za-z]:)/, '$1');
+  if (s.length > 1) s = s.replace(/\/+$/, '') || '/';
   return platform === 'win32' ? s.toLowerCase() : s;
 }
 

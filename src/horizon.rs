@@ -23,7 +23,7 @@ use longhorizen_embed::{
 use rusqlite::{OptionalExtension, Row};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -708,7 +708,7 @@ fn read_all_telemetry_counted(dir: &Path, this_path: &Path) -> (Vec<TelemetryEpi
 }
 fn settled_task_ids_in_file(path: &Path) -> HashSet<u32> { read_telemetry_file_counted(path).0.into_iter().filter(|e| e.event_kind == EV_SETTLED).map(|e| e.task_id).collect() }
 fn append_telemetry_episode(dir: &Path, project: &Path, episode: &TelemetryEpisode) -> Result<()> {
-    fs::create_dir_all(telemetry_dir(dir))?;
+    crate::util::path::ensure_private_dir(&telemetry_dir(dir))?;
     let path = telemetry_path(dir, project);
     if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) >= TELEMETRY_MAX_BYTES {
         let rotated = path.with_extension("jsonl.1");
@@ -716,7 +716,7 @@ fn append_telemetry_episode(dir: &Path, project: &Path, episode: &TelemetryEpiso
     }
     let mut buf = serde_json::to_vec(episode)?;
     buf.push(b'\n');
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = crate::util::fsx::open_private_options().create(true).append(true).open(path)?;
     file.write_all(&buf)?;
     Ok(())
 }

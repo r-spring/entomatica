@@ -22,6 +22,7 @@ const EXIT_LIMIT: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy)]
 pub(super) struct Status {
     pub(super) active: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) subscriptions: usize,
     pub(super) lag: usize,
     pub(super) gaps: u64,
@@ -166,6 +167,7 @@ pub(super) fn run(
                             return;
                         }
                         match stdin.write(bytes) {
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                             Ok(0) | Err(_) => {
                                 let _ = tx.send(Notice::Failed);
                                 return;

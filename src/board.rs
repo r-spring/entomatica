@@ -3,7 +3,7 @@ use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtensio
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -497,8 +497,17 @@ pub fn local_dir(dir: &Path) -> Result<()> {
 
 #[cfg(unix)]
 fn alive(pid: Option<u32>) -> bool {
-    pid.and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0)
-        .is_some_and(|p| unsafe { libc::kill(p, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) })
+    let Some(p) = pid.and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0) else { return false };
+    // SAFETY: signal 0 probes existence only.
+    let exists = unsafe { libc::kill(p, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) };
+    if !exists { return false; }
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = fs::read_to_string(format!("/proc/{p}/stat")) {
+        if let Some(state) = text.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().next()) {
+            if matches!(state, "Z" | "X") { return false; }
+        }
+    }
+    true
 }
 
 #[cfg(windows)]
@@ -548,8 +557,8 @@ fn proc_start_time(pid: u32) -> Option<u64> {
 fn proc_start_time(pid: u32) -> Option<u64> {
     if pid == 0 { return None; }
     let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let mut f = text[text.rfind(')')? + 1..].split_whitespace();
-    if f.next()? == "Z" { return None; }
+    let mut f = text.rsplit_once(')')?.1.split_whitespace();
+    if matches!(f.next()?, "Z" | "X") { return None; }
     f.nth(18)?.parse().ok()
 }
 
@@ -660,7 +669,15 @@ fn probe_lock(dir: &Path, id: u32, create: bool) -> Result<Option<File>> {
         Err(e) if !create => return Err(e.into()),
         Err(_) => {}
     }
-    let file = match OpenOptions::new().read(true).write(true).create(create).truncate(false).open(&path) {
+    let mut opts = crate::util::fsx::open_private_options();
+    if create {
+        opts.read(true).write(true).create(true).truncate(false);
+    } else if cfg!(unix) {
+        opts.read(true);
+    } else {
+        opts.read(true).write(true).truncate(false);
+    }
+    let file = match opts.open(&path) {
         Ok(f) => f,
         Err(e) if !create && e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
@@ -812,7 +829,7 @@ impl Board {
     // Never create, upgrade or repair a project as an effect of starting an add-on.
     pub(crate) fn open_journal(project: &Path) -> Result<Self> {
         let board = Self::open_addon(project, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        board.db.busy_timeout(Duration::from_millis(50))?;
+        board.db.busy_timeout(Duration::from_millis(500))?;
         crate::home::require(&board)?;
         Ok(board)
     }

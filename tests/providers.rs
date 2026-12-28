@@ -170,6 +170,9 @@ fn codex_hook(args: &[String], event: Value) -> String {
         .unwrap();
     let from = setting.find("command=\"").unwrap() + "command=\"".len();
     let line = setting[from..setting.rfind("\"}]}]").unwrap()].replace("\\\"", "\"");
+    if cfg!(unix) {
+        return run_hook("/bin/sh", &["-c".to_owned(), line], event);
+    }
     let (program, rest) = match line.strip_prefix('"') {
         Some(quoted) => quoted.split_once('"').unwrap(),
         None => line.split_once(' ').unwrap(),

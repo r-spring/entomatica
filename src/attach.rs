@@ -105,7 +105,62 @@ pub fn attach(db: &Board, id: u32) -> Result<u8> {
         _ => None,
     });
 
-    let outcome = ended.recv().unwrap_or(Ending::Gone);
+    let outcome = {
+        #[cfg(unix)]
+        let _sig_guard = {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static RESIZED: AtomicBool = AtomicBool::new(false);
+            static TERM: AtomicBool = AtomicBool::new(false);
+            extern "C" fn on_winch(_: libc::c_int) { RESIZED.store(true, Ordering::SeqCst); }
+            extern "C" fn on_term(_: libc::c_int) { TERM.store(true, Ordering::SeqCst); }
+            RESIZED.store(false, Ordering::SeqCst);
+            TERM.store(false, Ordering::SeqCst);
+            struct Guard(libc::sigaction, libc::sigaction, bool, bool);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    // SAFETY: restores previously captured signal handlers.
+                    unsafe {
+                        if self.2 { libc::sigaction(libc::SIGWINCH, &self.0, std::ptr::null_mut()); }
+                        if self.3 { libc::sigaction(libc::SIGTERM, &self.1, std::ptr::null_mut()); }
+                    }
+                }
+            }
+            let (mut prev_w, mut prev_t): (libc::sigaction, libc::sigaction) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+            let (ok_w, ok_t) = unsafe {
+                let mut nw: libc::sigaction = std::mem::zeroed();
+                nw.sa_sigaction = on_winch as *const () as usize;
+                nw.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut nw.sa_mask);
+                let w = terminal && libc::sigaction(libc::SIGWINCH, &nw, &mut prev_w) == 0;
+                let mut nt: libc::sigaction = std::mem::zeroed();
+                nt.sa_sigaction = on_term as *const () as usize;
+                nt.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut nt.sa_mask);
+                let t = libc::sigaction(libc::SIGTERM, &nt, &mut prev_t) == 0;
+                (w, t)
+            };
+            let mut last = (cols, rows);
+            let outcome = loop {
+                if TERM.load(Ordering::SeqCst) { break Ending::Left; }
+                if terminal && RESIZED.swap(false, Ordering::SeqCst) {
+                    if let Some(now) = tty::size().filter(|&s| s != last) {
+                        last = now;
+                        let _ = send_frame(&send, wire::RESIZE, &wire::size_bytes(now.0, now.1));
+                    }
+                }
+                match ended.recv_timeout(Duration::from_millis(100)) {
+                    Ok(end) => break end,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break Ending::Gone,
+                }
+            };
+            drop(Guard(prev_w, prev_t, ok_w, ok_t));
+            outcome
+        };
+        #[cfg(not(unix))]
+        let _sig_guard = ended.recv().unwrap_or(Ending::Gone);
+        _sig_guard
+    };
     // Emit RESET_TTY BEFORE dropping `raw` so VT_OUT is still active on Windows conhost.
     if terminal {
         print!("{RESET_TTY}");

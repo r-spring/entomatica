@@ -7,11 +7,11 @@
 use crate::board::{Board, Run, Task};
 use crate::limits;
 use crate::usage::{self, Reading, Window};
-use crate::util::{fsx::{atomic_write, read_capped, read_tail_bytes, read_tail_lines}, path::is_symlink_or_reparse, text::clip_chars, time::format_utc_day};
+use crate::util::{fsx::{read_capped, read_tail_bytes, read_tail_lines}, path::is_symlink_or_reparse, text::clip_chars, time::format_utc_day};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::{BTreeMap, HashMap, HashSet}, fs::{self, OpenOptions}, io::Write, path::PathBuf, sync::{Arc, Mutex}, time::SystemTime};
+use std::{collections::{BTreeMap, HashMap, HashSet}, fs, io::Write, path::PathBuf, sync::{Arc, Mutex}, time::SystemTime};
 
 const REPEAT_AFTER: u64 = 15 * 60;
 const COMPACT_BYTES: u64 = 1 << 20;
@@ -39,13 +39,13 @@ pub fn record(reading: &Reading) -> Result<()> {
     let path = file(&reading.provider, &reading.dir)?;
     ensure!(!is_symlink_or_reparse(&path), "Refusing to write symlinked history file {}", path.display());
     fs::create_dir_all(usage::folder()?)?;
-    let lock = OpenOptions::new().create(true).write(true).truncate(false).open(path.with_extension("lock"))?;
+    let lock = crate::util::fsx::open_private_options().create(true).read(true).write(true).truncate(false).open(path.with_extension("lock"))?;
     lock.lock()?;
     let line = Line { provider: reading.provider.clone(), dir: reading.dir.clone(), email: reading.email.clone(), at: reading.at, windows: reading.windows.clone() };
     if let Some(last) = read_tail_lines(&path, 8192).ok().and_then(|ls| ls.into_iter().rev().find_map(|l| serde_json::from_str::<Line>(&l).ok())) {
         if line.at < last.at || (last.email == line.email && last.windows == line.windows && line.at - last.at < REPEAT_AFTER) { return Ok(()); }
     }
-    OpenOptions::new().create(true).append(true).open(&path)?.write_all(format!("{}\n", serde_json::to_string(&line)?).as_bytes())?;
+    crate::util::fsx::open_private_options().create(true).append(true).open(&path)?.write_all(format!("{}\n", serde_json::to_string(&line)?).as_bytes())?;
     if fs::symlink_metadata(&path)?.len() > COMPACT_BYTES {
         let (bytes, on_boundary) = read_tail_bytes(&path, MAX_HISTORY_READ)?;
         let text = String::from_utf8_lossy(&bytes);
@@ -57,7 +57,7 @@ pub fn record(reading: &Reading) -> Result<()> {
         if size as u64 >= COMPACT_BYTES - 8 * 1024 {
             while kept.len() > 1 && size > COMPACT_TARGET_BYTES { size -= kept[0].len() + 1; kept = &kept[1..]; }
         }
-        atomic_write(&path, format!("{}\n", kept.join("\n")).as_bytes())?;
+        crate::util::fsx::atomic_write_private(&path, format!("{}\n", kept.join("\n")).as_bytes())?;
     }
     Ok(())
 }

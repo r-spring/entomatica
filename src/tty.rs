@@ -195,9 +195,13 @@ mod os {
     pub fn size() -> Option<(u16, u16)> {
         // SAFETY: winsize is plain data that outlives the call.
         unsafe {
-            let mut s: libc::winsize = std::mem::zeroed();
-            (libc::ioctl(1, libc::TIOCGWINSZ, &mut s) == 0 && s.ws_col > 0 && s.ws_row > 0)
-                .then_some((s.ws_col, s.ws_row))
+            for fd in [1, 0, 2] {
+                let mut s: libc::winsize = std::mem::zeroed();
+                if libc::ioctl(fd, libc::TIOCGWINSZ, &mut s) == 0 && s.ws_col > 0 && s.ws_row > 0 {
+                    return Some((s.ws_col, s.ws_row));
+                }
+            }
+            None
         }
     }
 
@@ -206,7 +210,13 @@ mod os {
         pub fn new() -> Self { Self }
         pub fn read(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
             let mut buf = [0u8; 4096];
-            let n = io::stdin().lock().read(&mut buf)?;
+            let n = loop {
+                match io::stdin().lock().read(&mut buf) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            };
             if n == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
             out.extend_from_slice(&buf[..n]);
             Ok(())

@@ -89,7 +89,8 @@ struct Built {
 fn built() -> &'static Built {
     static BIN: OnceLock<Built> = OnceLock::new();
     BIN.get_or_init(|| {
-        let dir = TempDir::new().unwrap();
+        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let dir = tempfile::Builder::new().prefix("ento-pr-bin-").tempdir_in(exe_dir).unwrap();
         let src = dir.path().join("standin.rs");
         fs::write(&src, STANDIN).unwrap();
         let bin = dir.path().join(format!("standin{}", std::env::consts::EXE_SUFFIX));
@@ -114,7 +115,8 @@ struct Place {
 
 impl Place {
     fn new() -> Place {
-        Place { dir: TempDir::new().unwrap() }
+        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        Place { dir: tempfile::Builder::new().prefix("ento-pr-place-").tempdir_in(exe_dir).unwrap() }
     }
     fn path(&self) -> &Path {
         self.dir.path()

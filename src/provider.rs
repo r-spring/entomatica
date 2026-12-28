@@ -104,7 +104,7 @@ pub fn engine() -> Result<PathBuf> {
     let me = env::current_exe()?;
     if me.file_stem() == Some(OsStr::new("entomatica")) { return Ok(me); }
     let beside = me.with_file_name(if cfg!(windows) { "entomatica.exe" } else { "entomatica" });
-    ensure!(beside.is_file(), "entomatica was not found beside {}", me.display());
+    ensure!(path::is_executable_file(&beside), "entomatica was not found beside {}", me.display());
     Ok(beside)
 }
 
@@ -121,11 +121,37 @@ pub fn located(provider: &str) -> Result<PathBuf> {
     if let Ok(found) = program::find(OsStr::new(s.bin)) { return Ok(found); }
     let exe = if cfg!(windows) { format!("{}.exe", s.bin) } else { s.bin.to_owned() };
     let mut known = Vec::new();
-    if !s.home_rel.is_empty() { known.push(s.home_rel.iter().fold(home::user()?, |acc, seg| acc.join(seg)).join(&exe)); }
+    let user = home::user().ok();
+    if let Some(ref home_dir) = user {
+        if !s.home_rel.is_empty() {
+            known.push(s.home_rel.iter().fold(home_dir.clone(), |acc, seg| acc.join(seg)).join(&exe));
+        }
+        #[cfg(unix)]
+        {
+            if provider == "antigravity" {
+                known.push(home_dir.join(".gemini").join("antigravity-cli").join("bin").join(&exe));
+            }
+            if provider == "claude" {
+                known.push(home_dir.join(".claude").join("local").join(&exe));
+            }
+            for rel in [
+                &[".local", "bin"][..],
+                &[".npm-global", "bin"][..],
+                &[".volta", "bin"][..],
+                &[".bun", "bin"][..],
+                &[".cargo", "bin"][..],
+            ] {
+                known.push(rel.iter().fold(home_dir.clone(), |acc, seg| acc.join(seg)).join(&exe));
+            }
+        }
+    }
+    #[cfg(unix)]
+    known.push(PathBuf::from("/usr/local/bin").join(&exe));
+    #[cfg(windows)]
     if provider == "antigravity" {
         if let Some(local) = env::var_os("LOCALAPPDATA") { known.push(PathBuf::from(local).join("agy").join("bin").join(&exe)); }
     }
-    known.into_iter().find(|p| p.is_file())
+    known.into_iter().find(|p| path::is_executable_file(p))
         .with_context(|| format!("{} was not found on PATH. Install it, or start the task with  -- PROGRAM", s.bin))
 }
 

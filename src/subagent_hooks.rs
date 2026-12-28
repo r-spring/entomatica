@@ -143,6 +143,21 @@ fn matches_global(path: &Path, home: &Path) -> bool {
     if GLOBAL_PROVIDER_DIRS.iter().chain(EXTRA_GLOBAL_PROVIDER_DIRS.iter()).any(|d| inside_dir(&p, &format!("{h}/{d}"))) {
         return true;
     }
+    #[cfg(unix)]
+    {
+        let xdg = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|d| d.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        let xdg_l = lower(&xdg);
+        let xdg_r = lower(&resolved(&xdg));
+        for base in [xdg_l.as_str(), xdg_r.as_str()] {
+            if ["claude", "codex", "gemini", "grok"].iter().any(|name| inside_dir(&p, &format!("{}/{name}", base.trim_end_matches('/')))) {
+                return true;
+            }
+        }
+    }
     PROVIDER_CONFIG_ENVS.iter().filter_map(std::env::var_os).filter(|v| !v.is_empty()).any(|env_dir| {
         let env_path = PathBuf::from(env_dir);
         env_path.is_absolute() && (inside_dir(&p, &lower(&normal(&env_path))) || inside_dir(&p, &lower(&resolved(&env_path))))

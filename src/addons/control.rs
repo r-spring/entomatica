@@ -42,13 +42,26 @@ impl Audit {
 
 // A host candidate may attempt launch only on an accepted target. The native
 // launcher must still enforce every control on each start, with no fallback.
-pub(super) const AVAILABLE: bool = cfg!(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_pointer_width = "64"
-));
+pub(super) fn available() -> bool {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_pointer_width = "64"
+    ))]
+    {
+        super::linux::probe_available()
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_pointer_width = "64"
+    )))]
+    {
+        false
+    }
+}
 pub(super) fn isolation() -> &'static str {
-    if AVAILABLE {
+    if available() {
         "linux-namespaces-landlock-seccomp"
     } else {
         "unavailable"
@@ -61,10 +74,10 @@ type Child = super::windows::NativeChild;
 type Child = std::process::Child;
 
 fn launch(image: &[u8]) -> Result<Child> {
-    ensure!(AVAILABLE, "isolation_unavailable");
+    ensure!(available(), "isolation_unavailable");
     #[cfg(all(
         target_os = "linux",
-        target_arch = "x86_64",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
         target_pointer_width = "64"
     ))]
     {
@@ -74,10 +87,13 @@ fn launch(image: &[u8]) -> Result<Child> {
     {
         super::windows::launch(image)
     }
-    #[cfg(not(all(
-        target_arch = "x86_64",
-        target_pointer_width = "64",
-        any(target_os = "linux", windows)
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            target_pointer_width = "64"
+        ),
+        all(windows, target_arch = "x86_64")
     )))]
     {
         let _ = image;
@@ -142,7 +158,7 @@ impl Status {
         };
         json!({"state":self.state,"id":self.id,"version":self.version,"topics":topics,
             "lag":self.lag,"gaps":self.gaps,"last_stop":self.last_stop,"isolation":isolation(),
-            "available":AVAILABLE,"retention":"session",
+            "available":available(),"retention":"session",
             "cleanup_required":self.journal_epoch != 0 && !self.live()})
     }
 }
@@ -160,7 +176,7 @@ impl Control {
     }
 
     fn file(&self, suffix: &str) -> Result<File> {
-        Ok(File::options()
+        Ok(fsx::open_private_options()
             .read(true)
             .write(true)
             .create(true)
@@ -189,7 +205,7 @@ impl Control {
         let lock = self.file("control")?;
         // A concurrent status read must not normally revoke a running session.
         // Give a short control-file write time to finish without hanging on a lost owner.
-        let deadline = Instant::now() + Duration::from_millis(50);
+        let deadline = Instant::now() + Duration::from_millis(500);
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
@@ -204,7 +220,7 @@ impl Control {
         let result = f(&mut current)?;
         let after = serde_json::to_vec(&current)?;
         if before != after {
-            fsx::atomic_write(&self.0, &after)?;
+            fsx::atomic_write_private(&self.0, &after)?;
         }
         Ok(result)
     }
@@ -249,13 +265,13 @@ pub(crate) fn select(project: &Path, dir: &Path, key: &str, digest: Option<&str>
     let m = &verified.manifest;
     #[cfg(all(
         target_os = "linux",
-        target_arch = "x86_64",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
         target_pointer_width = "64"
     ))]
     let supported_image = super::linux::static_image(&verified.image);
     #[cfg(not(all(
         target_os = "linux",
-        target_arch = "x86_64",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
         target_pointer_width = "64"
     )))]
     let supported_image = true;
@@ -268,23 +284,27 @@ pub(crate) fn select(project: &Path, dir: &Path, key: &str, digest: Option<&str>
                 std::env::consts::ARCH,
                 verified.platform.as_str()
             ),
-            ("windows", "x86_64", "windows-x64") | ("linux", "x86_64", "linux-x64")
+            ("windows", "x86_64", "windows-x64")
+                | ("linux", "x86_64", "linux-x64")
+                | ("linux", "aarch64", "linux-arm64")
         );
+    let avail = available();
     let mut info = serde_json::to_value(m)?;
     info["digest"] = json!(verified.digest);
     info["publisher"] = json!(verified.publisher);
     info["platform"] = json!(verified.platform);
     info["compatible"] = json!(compatible);
-    info["available"] = json!(AVAILABLE);
+    info["available"] = json!(avail);
     info["sample"] =
         json!({"task_id":"t1","event_id":"e1","revision":1,"state":"running","elapsed_ms":0});
     let Some(expected) = digest else {
         return Ok(info);
     };
     ensure!(compatible && expected == verified.digest, "denied");
-    ensure!(AVAILABLE, "isolation_unavailable");
+    ensure!(avail, "isolation_unavailable");
+    drop(verified);
     let board = Board::open_preview(project)?;
-    board.conn().busy_timeout(Duration::from_millis(50))?;
+    board.conn().busy_timeout(Duration::from_millis(500))?;
     home::require(&board)?;
     ensure!(
         io::stdin().is_terminal() && io::stderr().is_terminal(),
@@ -312,6 +332,39 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
     let stop = Arc::new(AtomicBool::new(false));
     let interrupt = stop.clone();
     ctrlc::set_handler(move || interrupt.store(true, Ordering::Release))?;
+    #[cfg(unix)]
+    let _unix_term = {
+        static TERM_STOP: AtomicBool = AtomicBool::new(false);
+        extern "C" fn on_term(_: libc::c_int) { TERM_STOP.store(true, Ordering::Release); }
+        TERM_STOP.store(false, Ordering::Release);
+        struct Guard(Option<libc::sigaction>, Option<libc::sigaction>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                // SAFETY: restores previously captured signal handlers.
+                unsafe {
+                    if let Some(p) = self.0 { libc::sigaction(libc::SIGTERM, &p, std::ptr::null_mut()); }
+                    if let Some(p) = self.1 { libc::sigaction(libc::SIGHUP, &p, std::ptr::null_mut()); }
+                }
+            }
+        }
+        // SAFETY: installs async-signal-safe handler storing to static AtomicBool.
+        let g = unsafe {
+            let (mut pt, mut ph): (libc::sigaction, libc::sigaction) = (std::mem::zeroed(), std::mem::zeroed());
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = on_term as *const () as usize;
+            sa.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut sa.sa_mask);
+            let ot = (libc::sigaction(libc::SIGTERM, &sa, &mut pt) == 0).then_some(pt);
+            let oh = (libc::sigaction(libc::SIGHUP, &sa, &mut ph) == 0).then_some(ph);
+            Guard(ot, oh)
+        };
+        (g, &TERM_STOP)
+    };
+    let stopped = || {
+        #[cfg(unix)]
+        if _unix_term.1.load(Ordering::Acquire) { return true; }
+        stop.load(Ordering::Acquire)
+    };
     let mut bytes = [0; 8];
     getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("unavailable"))?;
     let epoch = (u64::from_ne_bytes(bytes) >> 1).max(1);
@@ -344,7 +397,7 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
                 approved_generation: epoch,
                 current_generation: s.generation,
                 protocol: PROTOCOL,
-                isolated: AVAILABLE,
+                isolated: available(),
                 lifecycle_approved: true,
             },
             m,
@@ -352,7 +405,7 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
         );
         if !granted {
             Access::Revoked
-        } else if s.state == "stopping" || stop.load(Ordering::Acquire) {
+        } else if s.state == "stopping" || stopped() {
             Access::Stopping
         } else {
             Access::Active
@@ -382,7 +435,7 @@ fn supervise(board: &Board, checked: &package::Verified) -> Result<Value> {
                 |status| {
                     let stopping = control.update(|s| {
                         ensure!(s.generation == epoch, "revoked");
-                        if s.state == "stopping" || stop.load(Ordering::Acquire) {
+                        if s.state == "stopping" || stopped() {
                             return Ok(true);
                         }
                         s.state = if status.stale {

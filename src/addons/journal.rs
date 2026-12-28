@@ -226,8 +226,9 @@ fn head(db: &Connection, schema: &Schema, expires: i64, renewed: Instant) -> Res
         |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     let (head, now) = row.ok_or_else(|| anyhow::anyhow!("cursor_expired"))?;
+    const NTP_SLACK_SECONDS: i64 = 5;
     ensure!(
-        now >= expires - LEASE_SECONDS
+        now >= expires - LEASE_SECONDS - NTP_SLACK_SECONDS
             && now < expires
             && renewed.elapsed() < Duration::from_secs(LEASE_SECONDS as u64),
         "cursor_expired"

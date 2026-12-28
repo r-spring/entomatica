@@ -209,7 +209,9 @@ mod tests {
         let home_dir = project.parent().unwrap().join("home");
         fs::create_dir_all(&home_dir).unwrap();
         let prev_home = std::env::var_os("ENTOMATICA_HOME");
+        let prev_task = std::env::var_os("ENTOMATICA_TASK");
         std::env::set_var("ENTOMATICA_HOME", &home_dir);
+        std::env::remove_var("ENTOMATICA_TASK");
         let res = (|| -> Result<()> {
             Board::init(&project, 4)?;
             let mut db = Board::open(&project)?;
@@ -250,6 +252,10 @@ mod tests {
         match prev_home {
             Some(v) => std::env::set_var("ENTOMATICA_HOME", v),
             None => std::env::remove_var("ENTOMATICA_HOME"),
+        }
+        match prev_task {
+            Some(v) => std::env::set_var("ENTOMATICA_TASK", v),
+            None => std::env::remove_var("ENTOMATICA_TASK"),
         }
         res.unwrap();
     }

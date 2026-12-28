@@ -66,12 +66,17 @@ async function connectGrokPanel(host) {
   if (!vscode.extensions.getExtension(GROK_EXTENSION)) return err(`the Grok extension (${GROK_EXTENSION}) is not installed in this VS Code profile.`);
   if (!cli) return err('the entomatica command was not found. Install it first.');
   if (!home || !path.isAbsolute(home)) return err('ENTOMATICA_HOME must be a full path.');
+  const isExecPath = (p) => {
+    if (!fs.existsSync(p)) return false;
+    if (windows || typeof fs.accessSync !== 'function' || !fs.constants?.X_OK) return true;
+    try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; }
+  };
   const beside = relayBeside(cli, windows);
-  if (!fs.existsSync(beside)) return err(`entomatica-grok was not found beside the entomatica command, at ${beside}.`);
+  if (!isExecPath(beside)) return err(`entomatica-grok was not found beside the entomatica command, at ${beside}.`);
   const relay = grokRelayIn(home, Boolean(windows));
   const current = grokSetting(vscode);
   const needsStage = !samePath(beside, relay, Boolean(windows));
-  if (samePath(current, relay, Boolean(windows)) && fs.existsSync(relay)) {
+  if (samePath(current, relay, Boolean(windows)) && isExecPath(relay)) {
     if (needsStage && typeof fs.statSync === 'function') {
       try { await keepGrokRelayAsync(beside, home, version || '', cli); } catch { /* best-effort refresh */ }
     }

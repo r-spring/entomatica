@@ -236,14 +236,29 @@ function endChild(child, graceMs = 1500, killFn) {
   const done = (child.exitCode !== null && child.exitCode !== undefined)
     || (child.signalCode !== null && child.signalCode !== undefined) || Boolean(child.killed);
   if (done) return () => {};
+  let killTimer;
   const doKill = typeof killFn === 'function' ? () => killFn(child) : () => {
     try {
-      if ((child.exitCode === null || child.exitCode === undefined) && !child.killed && typeof child.kill === 'function') child.kill();
+      if ((child.exitCode === null || child.exitCode === undefined) && !child.killed && typeof child.kill === 'function') {
+        child.kill();
+        if (process.platform !== 'win32') {
+          killTimer = setTimeout(() => {
+            killTimer = undefined;
+            try {
+              if ((child.exitCode === null || child.exitCode === undefined) && (child.signalCode === null || child.signalCode === undefined)) child.kill('SIGKILL');
+            } catch { /* already gone */ }
+          }, graceMs);
+          if (killTimer && typeof killTimer.unref === 'function') killTimer.unref();
+        }
+      }
     } catch { /* already gone */ }
   };
   let timer = setTimeout(() => { timer = undefined; doKill(); }, graceMs);
   if (timer && typeof timer.unref === 'function') timer.unref();
-  const clear = () => { if (timer !== undefined) { clearTimeout(timer); timer = undefined; } };
+  const clear = () => {
+    if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+    if (killTimer !== undefined) { clearTimeout(killTimer); killTimer = undefined; }
+  };
   if (typeof child.once === 'function') { child.once('close', clear); child.once('exit', clear); }
   if (child.stdin && typeof child.stdin.end === 'function') {
     try { child.stdin.end(); } catch { clear(); doKill(); }
@@ -255,7 +270,15 @@ function endChild(child, graceMs = 1500, killFn) {
 
 function relayBeside(cliPath, binName, win = process.platform === 'win32') {
   const mod = win ? path.win32 : path.posix;
-  return mod.join(mod.dirname(cliPath), win && !/\.exe$/i.test(binName) ? `${binName}.exe` : binName);
+  const name = win && !/\.exe$/i.test(binName) ? `${binName}.exe` : binName;
+  let target = cliPath;
+  if (!win && typeof cliPath === 'string' && cliPath.startsWith('/')) {
+    try { target = fs.realpathSync(cliPath); } catch { /* synthetic path */ }
+    if (mod.basename(target) === 'entomatica.js') {
+      return mod.join(mod.dirname(target), 'bin', `${process.platform}-${process.arch}`, name);
+    }
+  }
+  return mod.join(mod.dirname(target), name);
 }
 
 function readJsonc(text) {
@@ -299,8 +322,14 @@ function relayAnnounced(dir, pid = process.pid, maxAgeMs = 0, opts = {}) {
   const o = maxAgeMs && typeof maxAgeMs === 'object' ? maxAgeMs : { ...opts, maxAgeMs };
   const said = readRelayAnnouncement(dir, pid, o);
   if (!said) return false;
+  const fsImpl = (o && o.fs) || fs;
+  if (process.platform !== 'win32' && typeof said.name === 'string' && said.name.startsWith('/') && !o.kill && typeof fsImpl.existsSync === 'function') {
+    try { if (!fsImpl.existsSync(said.name)) return false; } catch { return false; }
+  }
   const probe = typeof o.kill === 'function' ? o.kill : (p, s) => process.kill(p, s);
-  try { probe(said.relay, 0); } catch (err) { if (err && err.code === 'ESRCH') return false; }
+  try { probe(said.relay, 0); } catch (err) {
+    if (err && (err.code === 'ESRCH' || (process.platform !== 'win32' && err.code === 'EPERM'))) return false;
+  }
   return true;
 }
 

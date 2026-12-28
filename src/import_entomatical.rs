@@ -369,14 +369,30 @@ fn resolve_contained_wt(project: &Path, hex: &str, old_wt: Option<&str>) -> Resu
     let wt_root_canon = fs::canonicalize(&wt_root).context("Canonicalizing legacy .entomatical/wt")?;
     let candidate = match old_wt {
         Some(raw) => {
-            let p = PathBuf::from(raw);
+            let norm_raw = raw.replace('\\', "/");
+            let p = PathBuf::from(&norm_raw);
             ensure!(!is_unc_path(&p), "Refusing UNC legacy worktree path {raw:?}");
-            if p.is_absolute() { p } else { project.join(p) }
+            let b = norm_raw.as_bytes();
+            let win_abs = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+            if p.is_absolute() {
+                p
+            } else if win_abs && !cfg!(windows) {
+                if !plain_id(hex) { return Ok(None); }
+                wt_root.join(hex)
+            } else {
+                project.join(p)
+            }
         }
         None => {
             if !plain_id(hex) { return Ok(None); }
             wt_root.join(hex)
         }
+    };
+    let candidate = if !candidate.exists() && plain_id(hex) && old_wt.is_some() {
+        let fb = wt_root.join(hex);
+        if fb.exists() { fb } else { candidate }
+    } else {
+        candidate
     };
     if !candidate.exists() { return Ok(None); }
     ensure!(!is_symlink_or_reparse(&candidate), "Refusing symlinked legacy worktree {}", candidate.display());

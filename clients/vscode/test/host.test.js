@@ -16,7 +16,21 @@ const manifest = require('../media/board/manifest.js');
 
 const WINDOWS = process.platform === 'win32';
 const OPEN_PANEL = 'claude-vscode.editor.open';
-const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'entomatica-client-'));
+function execTmpRoot() {
+  if (process.platform === 'win32') return os.tmpdir();
+  for (const base of [os.tmpdir(), '/var/tmp', __dirname]) {
+    const probe = path.join(base, `.ento-x-${process.pid}-${Date.now()}`);
+    try {
+      fs.writeFileSync(probe, '', { mode: 0o755 });
+      let ok = true;
+      try { fs.accessSync(probe, fs.constants.X_OK); } catch { ok = false; }
+      fs.rmSync(probe, { force: true });
+      if (ok) return base;
+    } catch { /* try next */ }
+  }
+  return os.tmpdir();
+}
+const scratch = fs.mkdtempSync(path.join(execTmpRoot(), 'entomatica-client-'));
 // The command's own folder (trusted boards, panel keys, claude-inner-wrapper) is a throwaway one.
 process.env.ENTOMATICA_HOME = path.join(scratch, 'home');
 test.after(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
@@ -3295,7 +3309,8 @@ test('Dictate records only on a press and sends its words only to the box that a
   const programs = path.join(scratch, 'speech-programs');
   fs.mkdirSync(programs, { recursive: true });
   const whisper = path.join(programs, 'whisper-cli' + exe), model = path.join(programs, 'ggml-base.en.bin');
-  for (const file of [whisper, model]) fs.writeFileSync(file, '');
+  fs.writeFileSync(whisper, '', { mode: 0o755 });
+  fs.writeFileSync(model, '');
   await client.saveSpeech({ provider: 'local', whisperPath: whisper, modelPath: model });
 
   // Dictate, then Stop: one recorder, and the words go to that page's box only.

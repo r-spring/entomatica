@@ -21,7 +21,7 @@ function keepCopy(name, from, home, version) {
   const file = path.join(home, name + EXE);
   const note = path.join(home, name + '.json');
   const source = fs.statSync(from);
-  const kept = isFile(file) ? readJson(note) : null;
+  const kept = isFile(file, true) ? readJson(note) : null;
   if (kept && ((kept.size === source.size && kept.time === source.mtimeMs) || (parseVersion(kept.version) && !atLeast(version, kept.version)))) return file;
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   const fresh = path.join(home, `${name}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
@@ -49,7 +49,10 @@ async function keepCopyAsync(name, from, home, version) {
   const file = path.join(home, name + EXE);
   const note = path.join(home, name + '.json');
   const source = await fs.promises.stat(from);
-  const hasFile = await fs.promises.stat(file).then((s) => s.isFile(), () => false);
+  const hasFile = await fs.promises.stat(file).then(
+    async (s) => s.isFile() && (WINDOWS || await fs.promises.access(file, fs.constants.X_OK).then(() => true, () => false)),
+    () => false,
+  );
   const kept = hasFile ? await fs.promises.readFile(note, 'utf8').then((t) => { try { return JSON.parse(t); } catch { return null; } }, () => null) : null;
   if (kept && ((kept.size === source.size && kept.time === source.mtimeMs) || (parseVersion(kept.version) && !atLeast(version, kept.version)))) return file;
   await fs.promises.mkdir(home, { recursive: true, mode: 0o700 });

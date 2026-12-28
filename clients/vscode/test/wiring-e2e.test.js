@@ -20,7 +20,21 @@ const BoardDrafts = require('../media/board/drafts.js');
 const WINDOWS = process.platform === 'win32';
 const here = (...p) => path.join(__dirname, '..', ...p);
 const source = (rel) => fs.readFileSync(here(rel), 'utf8');
-const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'entomatica-wiring-'));
+function execTmpRoot() {
+  if (process.platform === 'win32') return os.tmpdir();
+  for (const base of [os.tmpdir(), '/var/tmp', __dirname]) {
+    const probe = path.join(base, `.ento-x-${process.pid}-${Date.now()}`);
+    try {
+      fs.writeFileSync(probe, '', { mode: 0o755 });
+      let ok = true;
+      try { fs.accessSync(probe, fs.constants.X_OK); } catch { ok = false; }
+      fs.rmSync(probe, { force: true });
+      if (ok) return base;
+    } catch { /* try next */ }
+  }
+  return os.tmpdir();
+}
+const scratch = fs.mkdtempSync(path.join(execTmpRoot(), 'entomatica-wiring-'));
 process.env.ENTOMATICA_HOME = path.join(scratch, 'home');
 const root = path.join(scratch, 'project');
 fs.mkdirSync(path.join(root, '.entomatica'), { recursive: true });

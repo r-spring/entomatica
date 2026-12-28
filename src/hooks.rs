@@ -40,7 +40,17 @@ fn first_line(s: &str) -> String {
 fn in_word(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
 fn clip(s: &str, most: usize) -> String { if s.chars().count() <= most { s.to_owned() } else { text::truncate_chars(s, most - 1, "…") } }
 pub(crate) fn fitting(t: &str) -> Option<String> { let t = t.trim(); ((1..=TITLE).contains(&t.chars().count()) && !t.chars().any(char::is_control)).then(|| t.to_owned()) }
-fn engine_name() -> String { provider::engine().map(|p| format!("\"{}\"", path::forward(&p))).unwrap_or_else(|_| "entomatica".into()) }
+fn engine_name() -> String {
+    provider::engine()
+        .map(|p| {
+            if cfg!(windows) {
+                format!("\"{}\"", path::forward(&p))
+            } else {
+                text::posix_single_quote(&p.to_string_lossy())
+            }
+        })
+        .unwrap_or_else(|_| "entomatica".into())
+}
 pub(crate) fn subagent_roles(project: &Path) -> Result<bool> {
     Ok(project.join(".entomatica").join("agents.json").is_file() && !crate::subagent_hooks::load_roles(project)?.is_empty())
 }
@@ -83,7 +93,12 @@ fn about(input: Option<&Value>, folder: &str) -> String {
     let (folder_raw, flat) = (folder.replace('\\', "/"), arg.replace('\\', "/"));
     let folder = folder_raw.trim_end_matches('/');
     if !folder.is_empty() && flat.len() > folder.len() + 1 && flat.is_char_boundary(folder.len())
-        && flat.as_bytes()[folder.len()] == b'/' && flat[..folder.len()].eq_ignore_ascii_case(folder)
+        && flat.as_bytes()[folder.len()] == b'/'
+        && (if cfg!(any(windows, target_os = "macos")) {
+            flat[..folder.len()].eq_ignore_ascii_case(folder)
+        } else {
+            &flat[..folder.len()] == folder
+        })
     { flat[folder.len() + 1..].to_owned() } else { arg.to_owned() }
 }
 

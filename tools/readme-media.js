@@ -139,7 +139,11 @@ const server = http.createServer((request, response) => {
 }).listen(0, '127.0.0.1', async () => {
   let browser;
   try {
-    browser = await chromium.launch({ channel: 'chrome' });
+    try {
+      browser = await chromium.launch({});
+    } catch {
+      browser = await chromium.launch({ channel: 'chrome' });
+    }
     const wanted = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(GIFS);
     await Promise.all(wanted.map((name) => record(browser, 'http://127.0.0.1:' + server.address().port, name, ...GIFS[name])));
   } catch (error) {

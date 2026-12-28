@@ -40,11 +40,20 @@ const runProgram = (file, args, { signal, timeout = 0, env } = {}) => new Promis
 
 async function readSystem({ platform = process.platform, arch = process.arch, env = process.env, memory = os.totalmem(), threads = os.cpus().length, run = runProgram, exists = fs.existsSync } = {}) {
   const system = { platform, arch, memory, threads, gpu: null, gpuNote: '' };
-  if (platform !== 'win32') return system;
-  const smi = path.join(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows', 'System32', 'nvidia-smi.exe');
-  if (!exists(smi)) return system;
+  let smi;
+  if (platform === 'win32') {
+    const winSmi = path.join(env.SystemRoot || env.SYSTEMROOT || 'C:\\Windows', 'System32', 'nvidia-smi.exe');
+    if (exists(winSmi)) smi = winSmi;
+  } else if (platform === 'linux') {
+    for (const dir of String(env.PATH || '/usr/bin:/bin').split(path.delimiter).filter(Boolean)) {
+      const cand = path.join(dir, 'nvidia-smi');
+      if (exists(cand)) { smi = cand; break; }
+    }
+  }
+  if (!smi) return system;
   try {
-    const cards = (await run(smi, ['--query-gpu=name,memory.total,driver_version', '--format=csv,noheader,nounits'], { timeout: 8000 }))
+    const out = await run(smi, ['--query-gpu=name,memory.total,driver_version', '--format=csv,noheader,nounits'], { timeout: 8000 });
+    const cards = out
       .split(/\r?\n/).map((l) => l.split(',').map((p) => p.trim())).filter((p) => p.length === 3 && Number(p[1]) > 0)
       .map(([name, mib, driver]) => ({ name, memory: Number(mib) * MB, driver: parseInt(driver, 10) || 0 })).sort((a, b) => b.memory - a.memory);
     if (cards.length) system.gpu = cards[0];
@@ -53,7 +62,7 @@ async function readSystem({ platform = process.platform, arch = process.arch, en
   return system;
 }
 
-const describeSystem = (s) => [s.gpu ? `${s.gpu.name} (${gigabytes(s.gpu.memory)})` : s.platform === 'win32' ? 'no NVIDIA card found' : '', `${s.threads} processor threads`, `${gigabytes(s.memory)} memory`].filter(Boolean).join(', ');
+const describeSystem = (s) => [s.gpu ? `${s.gpu.name} (${gigabytes(s.gpu.memory)})` : s.platform === 'win32' || s.platform === 'linux' ? 'no NVIDIA card found' : '', `${s.threads} processor threads`, `${gigabytes(s.memory)} memory`].filter(Boolean).join(', ');
 
 async function freeSpace(folder) {
   if (typeof folder !== 'string' || !folder || isUncPath(folder)) return undefined;
@@ -99,10 +108,16 @@ const programFolder = (folder, id) => path.join(folder, 'programs', `${id}-${TAG
 const programFile = (folder, id, provider) => path.join(programFolder(folder, id), PROGRAMS[id].inner, (provider === 'parakeet' ? 'parakeet-cli' : 'whisper-cli') + (PROGRAMS[id].platform === 'win32' ? '.exe' : ''));
 const modelFile = (folder, id) => path.join(folder, 'models', fileOf(MODELS[id]));
 
+const isExecBin = (file, platform) => {
+  if (sizeOf(file) <= 0) return false;
+  if (platform === 'win32' || process.platform === 'win32') return true;
+  try { fs.accessSync(file, fs.constants.X_OK); return true; } catch { return false; }
+};
+
 async function installedIn(folder) {
   const rec = readObj(path.join(folder, RECORD)), listed = (k) => (Array.isArray(rec[k]) ? rec[k] : []);
   return {
-    programs: Object.keys(PROGRAMS).filter((id) => listed('programs').includes(`${id}-${TAG}`) && sizeOf(programFile(folder, id, 'parakeet')) > 0 && sizeOf(programFile(folder, id, 'local')) > 0),
+    programs: Object.keys(PROGRAMS).filter((id) => listed('programs').includes(`${id}-${TAG}`) && isExecBin(programFile(folder, id, 'parakeet'), PROGRAMS[id].platform) && isExecBin(programFile(folder, id, 'local'), PROGRAMS[id].platform)),
     models: Object.keys(MODELS).filter((id) => listed('models').includes(fileOf(MODELS[id])) && sizeOf(modelFile(folder, id)) === MODELS[id].size),
   };
 }
@@ -195,10 +210,14 @@ async function unpack(id, archive, folder, { signal, run, env = process.env }) {
   const tar = resolveTar(platform, env);
   try {
     await fs.promises.mkdir(next, { recursive: true });
-    await run(tar, ['-xf', archive, '-C', next], { signal, env: speechEnv(tar, env, platform) });
+    const tarFlag = /\.(?:tar\.gz|tgz)$/i.test(archive) ? '-xzf' : '-xf';
+    await run(tar, [tarFlag, archive, '-C', next], { signal, env: speechEnv(tar, env, platform) });
     for (const provider of ['parakeet', 'local']) {
       const inside = path.join(next, path.relative(to, programFile(folder, id, provider)));
       if (sizeOf(inside) <= 0) throw new Error(`${path.basename(inside)} is not in ${path.basename(archive)}`);
+      if (platform !== 'win32') {
+        try { await fs.promises.chmod(inside, 0o755); } catch { /* ignore */ }
+      }
     }
     await fs.promises.rm(to, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     await moveFolder(next, to);

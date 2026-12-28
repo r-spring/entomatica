@@ -78,7 +78,7 @@ function setupProblem(options) {
   for (const [label, value] of checks) {
     if (!value) missing.push(`${label} is not chosen`);
     else if (isUncPath(value)) missing.push(`${label} cannot be a network (UNC) path`);
-    else if (!path.isAbsolute(value) || !isFile(value)) missing.push(`${label} was not found at ${value}`);
+    else if (!path.isAbsolute(value) || !isFile(value, label.endsWith("'s program"))) missing.push(`${label} was not found at ${value}`);
   }
   if (missing.length) return missing.join(', and ');
   const name = path.basename(options.executable);
@@ -100,17 +100,35 @@ function speechEnv(executable, sourceEnv = process.env, platform = process.platf
   return env;
 }
 
-const recorderFor = (extFolder, platform = process.platform) => (platform === 'win32'
-  ? { file: path.join(extFolder, 'bin', 'entomatica-rec.exe'), args: [] }
-  : { file: 'arecord', args: ['-q', '-f', 'S16_LE', '-r', '16000', '-c', '1', '-t', 'raw', '-'] });
+function findLinuxBinary(name, env = process.env) {
+  for (const dir of String(env.PATH || '').split(path.delimiter).filter(Boolean)) {
+    const cand = path.join(dir, name);
+    if (isFile(cand, true)) return cand;
+  }
+  return undefined;
+}
+function recorderFor(extFolder, platform = process.platform, env = process.env) {
+  if (platform === 'win32') return { file: path.join(extFolder, 'bin', 'entomatica-rec.exe'), args: [] };
+  const candidates = [
+    ['pw-record', ['--raw', '--format=s16', '--rate=16000', '--channels=1', '-']],
+    ['parecord', ['--raw', '--format=s16le', '--rate=16000', '--channels=1']],
+    ['arecord', ['-q', '-f', 'S16_LE', '-r', '16000', '-c', '1', '-t', 'raw', '--buffer-time=100000', '--period-time=25000', '-']],
+    ['ffmpeg', ['-loglevel', 'error', '-f', 'pulse', '-i', 'default', '-ar', '16000', '-ac', '1', '-f', 's16le', 'pipe:1']],
+  ];
+  for (const [name, args] of candidates) {
+    const found = findLinuxBinary(name, env);
+    if (found) return { file: found, args, name };
+  }
+  return { file: 'arecord', args: ['-q', '-f', 'S16_LE', '-r', '16000', '-c', '1', '-t', 'raw', '--buffer-time=100000', '--period-time=25000', '-'], name: 'arecord' };
+}
 
-function trackChild(child) {
-  let settled = false, terminating = false, escalation, exitGrace;
+function trackChild(child, { stopSignal = 'SIGTERM', firstWaitMs = 2000 } = {}) {
+  let settled = false, terminating = false, escalation, hardKill, exitGrace;
   const ended = () => (child.exitCode !== null && child.exitCode !== undefined) || (child.signalCode !== null && child.signalCode !== undefined);
   const running = () => !settled && child.pid && !ended();
   const [closed, done] = defer();
-  const finish = () => { if (!settled) { settled = true; clearTimeout(escalation); clearTimeout(exitGrace); done(); } };
-  const onExit = () => { if (!settled && !exitGrace) { clearTimeout(escalation); exitGrace = setTimeout(() => { child.stdout?.destroy?.(); child.stderr?.destroy?.(); finish(); }, 1500); exitGrace.unref?.(); } };
+  const finish = () => { if (!settled) { settled = true; clearTimeout(escalation); clearTimeout(hardKill); clearTimeout(exitGrace); done(); } };
+  const onExit = () => { if (!settled && !exitGrace) { clearTimeout(escalation); clearTimeout(hardKill); exitGrace = setTimeout(() => { child.stdout?.destroy?.(); child.stderr?.destroy?.(); finish(); }, 1500); exitGrace.unref?.(); } };
   child.once('close', finish); child.once('exit', onExit);
   if (ended()) onExit();
   child.on('error', () => { if (!child.pid) finish(); });
@@ -119,7 +137,23 @@ function trackChild(child) {
     terminate() {
       if (terminating || settled) return;
       terminating = true;
-      const sig = () => { if (!running()) return; escalation = setTimeout(() => { if (running()) child.kill('SIGKILL'); }, 2000); escalation.unref?.(); child.kill('SIGTERM'); };
+      const sig = () => {
+        if (!running()) return;
+        if (stopSignal === 'SIGINT') {
+          escalation = setTimeout(() => {
+            if (!running()) return;
+            child.kill('SIGTERM');
+            hardKill = setTimeout(() => { if (running()) child.kill('SIGKILL'); }, 1500);
+            hardKill.unref?.();
+          }, 500);
+          escalation.unref?.();
+          child.kill('SIGINT');
+        } else {
+          escalation = setTimeout(() => { if (running()) child.kill('SIGKILL'); }, firstWaitMs);
+          escalation.unref?.();
+          child.kill(stopSignal);
+        }
+      };
       if (child.pid) sig(); else child.once('spawn', sig);
     },
   };
@@ -146,11 +180,17 @@ function engineArgs(options, output, audio) {
   return options.provider === 'parakeet' ? [...parakeetBaseArgs(options), ...out] : ['-m', options.modelPath, '-l', options.language || 'en', '-nt', ...out];
 }
 
-const engineFailure = (options, stderr = '') => (options.provider === 'custom'
-  ? `Your own dictation program could not transcribe${stderr.trim() ? ': ' + stderr.trim().split(/\r?\n/).pop().slice(0, 200) : ''}. Check it and its arguments in Set Up Dictate.`
-  : options.provider === 'parakeet'
-    ? 'Local Parakeet could not transcribe. Set Up Dictate checks parakeet-cli and its model again.'
-    : 'Local Whisper could not transcribe. Set Up Dictate checks whisper-cli and its model again; the language is in Settings.');
+const lastStderrLine = (stderr) => {
+  const lines = String(stderr || '').trim().split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lines.length ? lines[lines.length - 1].slice(0, 200) : '';
+};
+const engineFailure = (options, stderr = '') => {
+  const detail = lastStderrLine(stderr);
+  const suffix = detail ? `: ${detail}` : '';
+  if (options.provider === 'custom') return `Your own dictation program could not transcribe${suffix}. Check it and its arguments in Set Up Dictate.`;
+  if (options.provider === 'parakeet') return `Local Parakeet could not transcribe${suffix}. Set Up Dictate checks parakeet-cli and its model again.`;
+  return `Local Whisper could not transcribe${suffix}. Set Up Dictate checks whisper-cli and its model again; the language is in Settings.`;
+};
 
 function cappedChunks(limit) {
   let parts = [], head = 0, size = 0;
@@ -249,9 +289,9 @@ function record(options, on, { recorder, tempRoot }) {
   const winRec = process.platform === 'win32';
   const rec = cp.spawn(recorder.file, recorder.args, { env: speechEnv(recorder.file), stdio: [winRec ? 'pipe' : 'ignore', 'pipe', 'pipe'], windowsHide: true });
   rec.stdin?.on('error', () => {});
-  const capture = trackChild(rec), silence = silenceTracker(options.silenceSeconds);
-  let stopping = false, cancelled = false, bytes = 0, timer, pipeTimer, killTimer, endedAt = 0, wavBuffer = Buffer.allocUnsafe(INITIAL_WAV_CAPACITY), engine, recStderr = '';
-  const clearStopTimers = () => { clearTimeout(pipeTimer); clearTimeout(killTimer); pipeTimer = killTimer = undefined; };
+  const capture = trackChild(rec, winRec ? {} : { stopSignal: 'SIGINT' }), silence = silenceTracker(options.silenceSeconds);
+  let stopping = false, cancelled = false, bytes = 0, timer, pipeTimer, killTimer, startTimer, stallTimer, endedAt = 0, wavBuffer = Buffer.allocUnsafe(INITIAL_WAV_CAPACITY), engine, recStderr = '';
+  const clearStopTimers = () => { clearTimeout(pipeTimer); clearTimeout(killTimer); clearTimeout(startTimer); clearTimeout(stallTimer); pipeTimer = killTimer = startTimer = stallTimer = undefined; };
   rec.once('exit', clearStopTimers);
   rec.once('close', clearStopTimers);
   const cancel = () => {
@@ -261,9 +301,25 @@ function record(options, on, { recorder, tempRoot }) {
     engine?.stop();
   };
   const fail = (m) => { if (!cancelled) { cancel(); on.error(m); } };
+  const resetStall = () => {
+    clearTimeout(stallTimer);
+    if (!winRec && !stopping && !cancelled) {
+      stallTimer = setTimeout(() => fail('The microphone recorder stopped delivering audio. Check PipeWire/PulseAudio/ALSA input and try again.'), 6000);
+      stallTimer.unref?.();
+    }
+  };
+  if (!winRec) {
+    startTimer = setTimeout(() => {
+      if (!bytes && !stopping && !cancelled) {
+        const detail = lastStderrLine(recStderr);
+        fail(detail ? `No audio arrived from ${recorder.name || path.basename(recorder.file)}: ${detail}` : `No audio arrived from ${recorder.name || path.basename(recorder.file)} within 6 seconds. Check your microphone and audio server (PipeWire/PulseAudio/ALSA).`);
+      }
+    }, 6000);
+    startTimer.unref?.();
+  }
   const stop = () => {
     if (!stopping && !cancelled) {
-      stopping = true; endedAt = Date.now(); clearTimeout(timer); on.transcribing();
+      stopping = true; endedAt = Date.now(); clearTimeout(timer); clearTimeout(startTimer); clearTimeout(stallTimer); on.transcribing();
       if (winRec) {
         try { rec.stdin?.end?.(); } catch {}
         pipeTimer = setTimeout(() => {
@@ -283,7 +339,7 @@ function record(options, on, { recorder, tempRoot }) {
   rec.once('error', (err) => fail(err?.code === 'ENOENT'
     ? process.platform === 'win32'
       ? `The recorder is not in this sidebar's install (${recorder.file}). It is built from recorder/recorder.cs when the sidebar is packaged on Windows.`
-      : 'arecord was not found. Install alsa-utils, then press Dictate again.'
+      : 'No Linux microphone recorder was found. Install pipewire-bin (pw-record), pulseaudio-utils (parecord), alsa-utils (arecord), or ffmpeg, then press Dictate again.'
     : 'The microphone recorder could not start. Check that a microphone is connected and allowed.'));
   if (rec.stderr) {
     rec.stderr.setEncoding?.('utf8');
@@ -291,7 +347,8 @@ function record(options, on, { recorder, tempRoot }) {
   }
   rec.stdout?.on('data', (chunk) => {
     if (cancelled || !wavBuffer) return;
-    if (!bytes && !stopping) { silence.reset(); timer = setTimeout(() => void stop(), RECORD_LIMIT_MS); timer.unref?.(); on.recording(); }
+    if (!bytes && !stopping) { clearTimeout(startTimer); silence.reset(); timer = setTimeout(() => void stop(), RECORD_LIMIT_MS); timer.unref?.(); on.recording(); }
+    resetStall();
     const room = MAX_AUDIO_BYTES - bytes;
     if (room > 0) {
       const kept = chunk.subarray(0, room), need = 44 + bytes + kept.length;
