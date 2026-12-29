@@ -130,6 +130,7 @@ impl HubDb {
             }
             builder.create(p).with_context(|| format!("failed to create {}", p.display()))?;
         }
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         #[cfg(unix)]
         {
@@ -154,6 +155,7 @@ impl HubDb {
         if let Ok(m) = std::fs::symlink_metadata(path) {
             anyhow::ensure!(!m.file_type().is_symlink(), "refusing symlinked database {}", path.display());
         }
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         #[cfg(unix)]
         {

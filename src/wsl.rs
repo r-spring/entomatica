@@ -173,7 +173,8 @@ fn apply_memory_limit_bytes_io(bytes: u64) -> std::io::Result<MemoryLimitOutcome
     let eff = if cur.rlim_max != libc::RLIM_INFINITY && req > cur.rlim_max { cur.rlim_max } else { req };
     let next = libc::rlimit { rlim_cur: eff, rlim_max: cur.rlim_max };
     if unsafe { libc::setrlimit(libc::RLIMIT_AS, &next) } != 0 { return Err(std::io::Error::last_os_error()); } // SAFETY: eff <= rlim_max.
-    Ok(MemoryLimitOutcome::Applied { bytes: eff as u64 })
+    #[allow(clippy::useless_conversion)]
+    Ok(MemoryLimitOutcome::Applied { bytes: u64::from(eff) })
 }
 #[cfg(not(target_os = "linux"))]
 fn apply_memory_limit_bytes_io(_bytes: u64) -> std::io::Result<MemoryLimitOutcome> { Ok(MemoryLimitOutcome::UnsupportedPlatform) }

@@ -718,7 +718,7 @@ fn agy_daemon_pid<F: Fn(u32) -> bool>(store: &Path, own: &HashSet<u32>, is_alive
             Some((mt, e.path()))
         }).flatten()
     }).collect();
-    hubs.sort_by(|a, b| b.0.cmp(&a.0));
+    hubs.sort_by_key(|a| std::cmp::Reverse(a.0));
     hubs.into_iter().find_map(|(_, f)| live_pid(&read_json(&f)?, own, is_alive))
 }
 

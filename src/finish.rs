@@ -645,6 +645,7 @@ pub(crate) fn fetch(worktree: &Path, remote: &str, theirs: &str, name: &str) -> 
     ask(worktree, &["rev-parse", "-q", "--verify", "FETCH_HEAD^{commit}"]).with_context(|| format!("Git fetched nothing for {name}"))
 }
 
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum Merged { Already, Merged, Clash(String, String), UnrelatedHistories(String), Failed(String) }
 
 pub(crate) fn merge(worktree: &Path, what: &str, name: &str, branch: &str) -> Result<Merged> {
@@ -1371,7 +1372,7 @@ pub fn finish(db: &mut Board, id: u32, o: &Options) -> Result<()> {
     context_write_back(db, id);
     if let Some(dest) = vault_dest {
         let g = Git::new(&db.project);
-        let mut rec = crate::vault::VaultRecord::pending(&dest, &g.ask(&["symbolic-ref", "--short", "HEAD"]).unwrap_or_default(), &g.ask(&["rev-parse", "HEAD"]).unwrap_or_default(), &crate::context_store::utc_now_iso());
+        let mut rec = crate::vault::VaultRecord::pending(&dest, g.ask(&["symbolic-ref", "--short", "HEAD"]).unwrap_or_default(), g.ask(&["rev-parse", "HEAD"]).unwrap_or_default(), crate::context_store::utc_now_iso());
         db.set_fact(id, "vault", &serde_json::to_string(&rec)?)?;
         let res = crate::vault::execute_upload_with(db, &dest, &mut rec, crate::vault::RunMode::Visible, &crate::context_store::utc_now_iso(), |f| db.set_fact(id, "vault", &serde_json::to_string(f)?));
         let _ = db.set_fact(id, "vault", &serde_json::to_string(&rec).unwrap_or_default());

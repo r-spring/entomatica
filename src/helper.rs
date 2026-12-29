@@ -64,7 +64,7 @@ impl Asked {
 fn who(p: &str) -> &'static str { if p == "codex" { "Codex" } else { "Claude" } }
 pub(crate) fn chars(text: &str, most: usize) -> String { clip_chars(text, most) }
 pub(crate) fn capital(text: &str) -> String { let mut it = text.chars(); it.next().map_or_else(String::new, |c| c.to_uppercase().collect::<String>() + it.as_str()) }
-fn span(t: Duration) -> String { let s = t.as_secs(); if s >= 120 && s % 60 == 0 { format!("{} minutes", s / 60) } else { format!("{s} seconds") } }
+fn span(t: Duration) -> String { let s = t.as_secs(); if s >= 120 && s.is_multiple_of(60) { format!("{} minutes", s / 60) } else { format!("{s} seconds") } }
 fn took(t: Duration) -> String { let s = t.as_secs(); if s < 60 { format!("{s} s") } else { format!("{} min {} s", s / 60, s % 60) } }
 
 pub(crate) fn provider_of(named: Option<&str>, default: &str, what: &str) -> Result<String> {

@@ -51,7 +51,7 @@ pub fn parse_lower_hex<const N: usize>(raw: &str) -> Result<[u8; N], CoreError> 
         return Err(CoreError::invalid_field("hex", format!("expected {expected} lowercase hex chars")));
     }
     let mut out = [0u8; N];
-    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+    for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
         *slot = (decode_nibble(pair[0])? << 4) | decode_nibble(pair[1])?;
     }
     Ok(out)

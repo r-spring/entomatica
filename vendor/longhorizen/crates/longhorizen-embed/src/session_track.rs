@@ -345,15 +345,15 @@ fn percent_decode_utf8(input: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(h), Some(l)) = (
+        if b[i] == b'%' && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (
                 (b[i + 1] as char).to_digit(16),
                 (b[i + 2] as char).to_digit(16),
-            ) {
-                out.push(((h << 4) | l) as u8);
-                i += 3;
-                continue;
-            }
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -366,7 +366,7 @@ fn from_uri(raw: &str) -> String {
     if t.as_bytes().get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"file://")) {
         let mut s = &t[7..];
         if s.as_bytes().get(..10).is_some_and(|b| b.eq_ignore_ascii_case(b"localhost/")) { s = &s[9..]; }
-        if s.as_bytes().len() >= 3 && s.as_bytes()[0] == b'/' && s.as_bytes()[2] == b':' { s = &s[1..]; }
+        if s.len() >= 3 && s.as_bytes()[0] == b'/' && s.as_bytes()[2] == b':' { s = &s[1..]; }
         return percent_decode_utf8(s);
     }
     t.into()

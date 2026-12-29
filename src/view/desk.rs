@@ -210,7 +210,8 @@ impl Drop for TempPromptFile {
 fn browse(db: &mut Board, desk: &mut Desk, term: &mut ratatui::DefaultTerminal) -> Result<Action> {
     let project = clean(&db.project.file_name().unwrap_or_default().to_string_lossy());
     let (mut board, mut data_ver, mut board_rev) = (db.snapshot()?, db.data_version().unwrap_or(0), 0u64);
-    let mut cache: Option<((u32, i64, i64, u64), Vec<Line<'static>>)> = None;
+    type DeskCacheKey = (u32, i64, i64, u64);
+    let mut cache: Option<(DeskCacheKey, Vec<Line<'static>>)> = None;
     desk.lh_badge = crate::horizon::badge_text(db);
     fn handle_text_key(buf: &mut String, code: Key, modifiers: KeyModifiers, dirty: &mut bool) -> bool {
         match code {

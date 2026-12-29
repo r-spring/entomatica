@@ -26,7 +26,7 @@ pub(crate) fn say(who: &str, text: &str) { let _ = writeln!(io::stderr(), "{who}
 
 struct Adopted { db: Board, claim: Claim, task: Task, cwd: PathBuf, prompt: Option<String> }
 
-enum AdoptOutcome { PassThrough, Adopted(Adopted), AdoptedFailed(anyhow::Error) }
+enum AdoptOutcome { PassThrough, Adopted(Box<Adopted>), AdoptedFailed(anyhow::Error) }
 
 #[derive(Debug)]
 struct BypassOff;
@@ -145,7 +145,7 @@ fn adopt(args: &[OsString]) -> Result<AdoptOutcome> {
         Ok((task, cwd, prompt))
     })();
     match ready {
-        Ok((task, cwd, prompt)) => Ok(AdoptOutcome::Adopted(Adopted { db, claim, task, cwd, prompt })),
+        Ok((task, cwd, prompt)) => Ok(AdoptOutcome::Adopted(Box::new(Adopted { db, claim, task, cwd, prompt }))),
         Err(error) => {
             let _ = db.stepped(id, claim.attempt, &Step { text: format!("Not started: {error:#}"), fold: None });
             let _ = db.finished(&claim, None);
@@ -396,7 +396,7 @@ pub fn claude() -> ExitCode {
     match adopt(args) {
         Ok(AdoptOutcome::Adopted(adopted)) => {
             let (id, att) = (adopted.task.id, adopted.claim.attempt);
-            adopted_run(real, args, adopted).unwrap_or_else(|e| {
+            adopted_run(real, args, *adopted).unwrap_or_else(|e| {
                 say("entomatica-claude", &format!("task #{id} (attempt {att}): {e:#}"));
                 ExitCode::FAILURE
             })

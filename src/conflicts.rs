@@ -387,6 +387,7 @@ fn vault_blocks_push(db: &Board) -> bool {
     crate::vault::blocks_remote_push(db).unwrap_or(false) || crate::vault::load_config(db).ok().flatten().is_some()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_conflict_report(
     id: u32, onto: &str, target: &str, branch: &str, worktree: &Path, task_tip: &str, base_tip: &str,
     files: Vec<String>, recovery_ref: Option<&str>, committed: Option<usize>, already_merging: bool,

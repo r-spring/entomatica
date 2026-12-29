@@ -244,7 +244,7 @@ fn interpreter_missing(file: &Path) -> Option<String> {
     if first.ends_with('\r') {
         return Some("its first line ends in a Windows line ending, which the system reads as part of the interpreter's name".to_owned());
     }
-    let mut parts = rest.trim().split(|c: char| c == ' ' || c == '\t').filter(|s| !s.is_empty());
+    let mut parts = rest.trim().split([' ', '\t']).filter(|s| !s.is_empty());
     let Some(interp) = parts.next() else { return Some("its first line starts with #! and names no interpreter".to_owned()) };
     let check = |p: &Path| match fs::metadata(p) {
         Ok(m) if !m.is_file() => Some("is not a file"),

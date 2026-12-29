@@ -490,13 +490,14 @@ pub mod path {
 
     pub fn is_symlink_or_reparse(p: &Path) -> bool {
         let Ok(meta) = fs::symlink_metadata(p) else { return false };
-        if meta.file_type().is_symlink() { return true; }
+        let is_link = meta.file_type().is_symlink();
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
-            if meta.file_attributes() & 0x0400 != 0 { return true; }
+            is_link || (meta.file_attributes() & 0x0400 != 0)
         }
-        false
+        #[cfg(not(windows))]
+        { is_link }
     }
 
     pub fn ensure_private_dir(dir: &Path) -> Result<()> {
@@ -596,6 +597,7 @@ pub mod fsx {
     }
 
     pub fn open_private_options() -> OpenOptions {
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut opts = OpenOptions::new();
         #[cfg(unix)]
         {

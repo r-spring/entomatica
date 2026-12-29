@@ -158,7 +158,7 @@ fn decode_hex_fixed<const N: usize>(s: &str) -> Result<[u8; N]> {
     let bytes = s.as_bytes();
     ensure!(bytes.len() == N * 2, "Invalid hex length");
     let mut out = [0u8; N];
-    for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+    for (i, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let hi = hex_nibble(chunk[0]).context("Invalid lowercase hex character")?;
         let lo = hex_nibble(chunk[1]).context("Invalid lowercase hex character")?;
         out[i] = (hi << 4) | lo;
@@ -339,6 +339,7 @@ fn copy_bundle_atomic(
     id: &str,
     version: &str,
     files: &BTreeMap<String, (PathBuf, String, u64)>,
+    #[cfg_attr(not(unix), allow(unused_variables))]
     unix_exec_rels: &BTreeSet<&str>,
 ) -> Result<()> {
     let id_dir = installed_base()?.join(id);

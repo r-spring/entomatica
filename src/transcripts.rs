@@ -719,7 +719,7 @@ impl TranscriptCursor {
 pub struct InstructionSizeWarning { pub file: String, pub bytes: u64, pub limit_bytes: u64, pub message: String }
 
 pub fn check_instruction_file_sizes(repo: &Path, warn_bytes: u64) -> Vec<InstructionSizeWarning> {
-    let fmt_sz = |b: u64| if b < 1024 { format!("{b} B") } else if b % 1024 == 0 { format!("{} KB", b / 1024) } else { format!("{:.1} KB", b as f64 / 1024.0) };
+    let fmt_sz = |b: u64| if b < 1024 { format!("{b} B") } else if b.is_multiple_of(1024) { format!("{} KB", b / 1024) } else { format!("{:.1} KB", b as f64 / 1024.0) };
     INSTRUCTION_FILES.iter().filter_map(|&file| {
         let meta = fs::metadata(repo.join(file)).ok()?;
         (meta.is_file() && meta.len() > warn_bytes).then(|| InstructionSizeWarning {

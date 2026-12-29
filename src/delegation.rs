@@ -325,7 +325,7 @@ impl Board {
     }
 
     pub fn delegator(&mut self, caller: u32, target: u32) -> Result<bool> {
-        if holder(&self.db, caller)?.is_some() { return Ok(self.below(caller, target)?); }
+        if holder(&self.db, caller)?.is_some() { return self.below(caller, target); }
         if !auto_delegate_enabled(self) || !self.below(caller, target)? { return Ok(false); }
         self.maybe_auto_delegate(caller)?;
         Ok(true)

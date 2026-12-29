@@ -1597,7 +1597,7 @@ impl vault::VaultBoard for DryVaultBoard<'_> {
 
 fn cmd_vault(db: &Board, args: &[OsString]) -> Result<()> {
     user_only("configures or runs the encrypted vault destination")?;
-    let (verb, mut raw) = (args.first().and_then(|s| s.to_str()).unwrap_or("show"), &args[..]);
+    let (verb, mut raw) = (args.first().and_then(|s| s.to_str()).unwrap_or("show"), args);
     if !raw.is_empty() { raw = &raw[1..]; }
     match verb {
         "show" => {
@@ -1637,7 +1637,7 @@ fn cmd_vault(db: &Board, args: &[OsString]) -> Result<()> {
                         bail!("Refusing blind retry: {why}. To upload the project's branch as it is now all the same:  entomatica vault upload {id} --again");
                     }
                 }
-                let mut rec = prior.unwrap_or_else(|| vault::VaultRecord::pending(&dest, &branch, &head, &context_store::utc_now_iso()));
+                let mut rec = prior.unwrap_or_else(|| vault::VaultRecord::pending(&dest, &branch, &head, context_store::utc_now_iso()));
                 let run = vault::execute_upload_with(db, &dest, &mut rec, mode, &context_store::utc_now_iso(), |f| db.set_fact(id, "vault", &serde_json::to_string(f)?));
                 if run.is_err() { db.set_fact(id, "vault", &serde_json::to_string(&rec)?)?; }
                 run?;

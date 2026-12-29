@@ -254,7 +254,7 @@ impl CodexDriver {
             else if goal.status == "complete" { Some("idle") } else { return };
         let summary = goal.summary();
         owner.record(&Told {
-            attention, line: Some(summary.clone()), step: stepped.then(|| Step { text: summary, fold: None }),
+            attention, line: Some(summary.clone()), step: stepped.then_some(Step { text: summary, fold: None }),
             note: json!({ "event": "PanelGoal", "status": goal.status, "tokensUsed": goal.tokens_used,
                 "timeUsedSeconds": goal.time_used_seconds, "tokenBudget": goal.token_budget, "panel": true }).to_string(),
             turn: None, stop: false, ..Told::default()
@@ -429,7 +429,7 @@ impl PanelDriver for CodexDriver {
     }
 
     fn on_extension(owner: &mut Owner<'_>, ext: &Value) -> Option<PanelEnd> {
-        let Some(thread) = ext["thread"].as_str() else { return None };
+        let thread = ext["thread"].as_str()?;
         if matches!(ext["method"].as_str(), Some("thread/unsubscribe" | "thread/stop" | "thread/archive" | "thread/delete")) { owner.driver.open.retain(|t| t != thread); }
         else if owner.driver.thread.is_empty() { owner.driver.open.push(thread.to_owned()); }
         else if thread == owner.driver.thread { owner.seen = true; }
@@ -507,18 +507,16 @@ impl PanelDriver for CodexDriver {
                 owner.step_line(&format!("Closed in Codex's panel: {why}"));
                 return Some(PanelEnd::Closed(why.into(), "closed"));
             }
-            (_, Some(id)) if method.ends_with("/requestApproval") || matches!(
+            (_, Some(id)) if (method.ends_with("/requestApproval") || matches!(
                 method, "item/tool/requestUserInput" | "item/tool/requestOptionPicker" | "item/tool/requestSetupCodexContextPicker"
                     | "item/plan/requestImplementation" | "mcpServer/elicitation/request" | "execCommandApproval" | "applyPatchApproval"
-            ) => {
-                if request_id_key(id).is_some_and(|k| owner.questions.insert(k)) {
-                    let fallback = if method.contains("Approval") { "Waiting for your approval in Codex's panel" } else { "Asked you something in Codex's panel" };
-                    let extracted = codex_wait_prompt(method, params);
-                    let line = extracted.as_deref().unwrap_or(fallback);
-                    let said = extracted.as_deref().unwrap_or("");
-                    let _ = owner.db.set_fact(owner.claim.id, "said", &json!({ "attempt": owner.claim.attempt, "text": said }).to_string());
-                    owner.waiting(method, line);
-                }
+            )) && request_id_key(id).is_some_and(|k| owner.questions.insert(k)) => {
+                let fallback = if method.contains("Approval") { "Waiting for your approval in Codex's panel" } else { "Asked you something in Codex's panel" };
+                let extracted = codex_wait_prompt(method, params);
+                let line = extracted.as_deref().unwrap_or(fallback);
+                let said = extracted.as_deref().unwrap_or("");
+                let _ = owner.db.set_fact(owner.claim.id, "said", &json!({ "attempt": owner.claim.attempt, "text": said }).to_string());
+                owner.waiting(method, line);
             }
             _ => {}
         }

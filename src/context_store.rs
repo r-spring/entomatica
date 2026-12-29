@@ -650,6 +650,7 @@ impl TokenSource {
     pub fn default_env() -> Self { Self::Env("ASANA_PAT".to_owned()) }
     pub fn secret_get(name: impl Into<String>) -> Self { Self::Command { program: PathBuf::from("secret"), args: vec!["get".to_owned(), name.into()] } }
     pub fn default_sources() -> Vec<Self> {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut sources = vec![Self::default_env(), Self::secret_get("ASANA_TOKEN")];
         #[cfg(target_os = "linux")]
         sources.push(Self::Command {
@@ -845,7 +846,7 @@ impl AsanaClient {
     pub fn projects(&self, workspace_gid: &str) -> Result<AsanaList<AsanaEntity>> {
         validate_gid(workspace_gid, "workspace")?;
         let mut list = self.asana_list(&format!("/projects?workspace={}&archived=false&opt_fields=name", percent_encode(workspace_gid)), "project", asana_entity)?;
-        list.items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        list.items.sort_by_key(|a| a.name.to_lowercase());
         Ok(list)
     }
 

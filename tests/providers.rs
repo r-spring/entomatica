@@ -274,6 +274,8 @@ fn stand_in(name: &str) -> i32 {
         let line = fs::read_to_string(record.join(format!("{name}.child"))).unwrap();
         let mut words = line.lines();
         let program = words.next().filter(|w| !w.is_empty()).unwrap_or(name);
+        // Intentionally left running for the test harness to inspect and clean up.
+        #[allow(clippy::zombie_processes)]
         let child = Command::new(env::current_exe().unwrap().with_file_name(format!("{program}{}", env::consts::EXE_SUFFIX)))
             .args(words)
             .env("STAND_IN_SLEEP", "120")
@@ -1217,10 +1219,12 @@ fn held() {
 
 // `attach ID --frames`, as a client that draws the session itself runs it: frames over its input
 // and output, as src/wire.rs lays them out.
+type FrameLog = Arc<Mutex<Vec<(u8, Vec<u8>)>>>;
+
 struct Drawn {
     child: std::process::Child,
     input: Option<std::process::ChildStdin>,
-    got: Arc<Mutex<Vec<(u8, Vec<u8>)>>>,
+    got: FrameLog,
 }
 
 impl Drawn {

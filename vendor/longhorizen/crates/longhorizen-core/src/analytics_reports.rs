@@ -770,7 +770,8 @@ fn build_scorecard(events: &[EventRecord], attempts: &[Attempt]) -> ScorecardRep
     let tasks = collect_histories(attempts, false);
     let tu = linked_units(&tasks);
     let tu_map = build_task_to_unit(&tu, tasks.len());
-    let mut classes: BTreeMap<(&str, u8, u8, &str, &str, &str), Vec<usize>> = BTreeMap::new();
+    type ClassKey<'a> = (&'a str, u8, u8, &'a str, &'a str, &'a str);
+    let mut classes: BTreeMap<ClassKey<'_>, Vec<usize>> = BTreeMap::new();
     for (idx, h) in tasks.iter().enumerate() {
         if let Some(f) = h.first() {
             classes.entry((f.family.as_str(), f.complexity, f.difficulty, f.operation.as_deref().unwrap_or("unknown"), f.role.as_str(), f.sources.as_str())).or_default().push(idx);

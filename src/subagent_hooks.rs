@@ -71,7 +71,7 @@ pub fn receipt_gate(event: &Value, roles: &[Role]) -> Option<Value> {
     let valid = all.iter().position(|l| !l.trim().is_empty())
         .zip(all.iter().rposition(|l| !l.trim().is_empty()))
         .is_some_and(|(first, last)| {
-            all[first].trim_end_matches('\r').starts_with(&role.prefix) && last - first + 1 <= role.max_lines
+            all[first].trim_end_matches('\r').starts_with(&role.prefix) && last - first < role.max_lines
         });
     if valid { return None; }
     Some(json!({

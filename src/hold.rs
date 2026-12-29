@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -196,7 +196,7 @@ fn prefix_has_valid_token(prefix: &str, expected: &str) -> bool {
     let Some(pos) = prefix.find("\"token\"") else { return false };
     let Some(rest) = prefix[pos + 7..].trim_start().strip_prefix(':').map(str::trim_start).and_then(|s| s.strip_prefix('"')) else { return false };
     let Some(end) = rest.find('"') else { return false };
-    !rest[..end].contains('\\') && wire::ct_eq(rest[..end].as_bytes(), expected.as_bytes())
+    !rest[..end].contains('\\') && wire::ct_eq(&rest.as_bytes()[..end], expected.as_bytes())
 }
 
 fn handle_client(
@@ -468,10 +468,7 @@ pub fn hold(db: &mut Board, spec: Spec, ready: &mut dyn FnMut(Ready)) -> Result<
     loop {
         let msg = match exited {
             None => inbox.recv().ok(),
-            Some(at) => match inbox.recv_timeout(Duration::from_secs(2).saturating_sub(at.elapsed())) {
-                Ok(m) => Some(m),
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
-            },
+            Some(at) => inbox.recv_timeout(Duration::from_secs(2).saturating_sub(at.elapsed())).ok(),
         };
         match msg {
             None => break,
@@ -555,7 +552,7 @@ fn open(db: &Board, claim: &Claim, spec: &Spec, main: &SyncSender<Msg>) -> Resul
     // Defensively restore default SIGINT disposition so PTY children never inherit SIG_IGN.
     #[cfg(unix)]
     unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL); }
-    let mut child = pair.slave.spawn_command(cmd).map_err(|err| { wire::cleanup_endpoint(&endpoint); err }).with_context(|| format!("Unable to start {}", spec.program))?;
+    let mut child = pair.slave.spawn_command(cmd).inspect_err(|_| { wire::cleanup_endpoint(&endpoint); }).with_context(|| format!("Unable to start {}", spec.program))?;
     drop(pair.slave);
     let (killer, pid) = (child.clone_killer(), child.process_id().unwrap_or(0));
     let child_start = if pid > 0 { crate::program::process_start(pid) } else { None };

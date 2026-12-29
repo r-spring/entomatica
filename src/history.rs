@@ -208,7 +208,8 @@ pub fn fill(board: &Board, tasks: &mut [Task]) -> Result<()> {
     if tasks.is_empty() { return Ok(()); }
     let runs = if tasks.len() == 1 { board.runs_for(tasks[0].id)? } else { board.runs()? };
     if runs.is_empty() { return Ok(()); }
-    let (mut kept, mut by_task): (HashMap<(&str, &str), Arc<Vec<Line>>>, HashMap<u32, Vec<&Run>>) = (HashMap::new(), HashMap::new());
+    let mut kept: HashMap<(&str, &str), Arc<Vec<Line>>> = HashMap::new();
+    let mut by_task: HashMap<u32, Vec<&Run>> = HashMap::new();
     for r in &runs {
         kept.entry((r.provider.as_str(), r.dir.as_str())).or_insert_with(|| read(&r.provider, &r.dir));
         by_task.entry(r.task).or_default().push(r);
@@ -240,7 +241,8 @@ pub fn said(usage: &Value) -> Option<(String, String)> {
 
 fn concurrent_flags(runs: &[Run], now: u64) -> Vec<bool> {
     let mut flags = vec![false; runs.len()];
-    let mut groups: HashMap<(&str, &str), Vec<(u64, u8, usize)>> = HashMap::new();
+    type RunEvent = (u64, u8, usize);
+    let mut groups: HashMap<(&str, &str), Vec<RunEvent>> = HashMap::new();
     for (idx, r) in runs.iter().enumerate() {
         let end = r.ended.unwrap_or(now);
         if r.started < end { groups.entry((r.provider.as_str(), r.dir.as_str())).or_default().extend([(r.started, 1, idx), (end, 0, idx)]); }
@@ -275,7 +277,8 @@ pub fn daily_with_titles(board: &Board, titles: &HashMap<u32, &str>, days: u32, 
         if on >= from { by_day.entry(on).or_default().push((run, concurrent[idx], (run.started as i64) < s_day || (run.started as i64) >= e_day)); }
     }
     let out: Vec<Value> = by_day.into_iter().rev().map(|(on, list)| {
-        let mut sign_ins: Vec<((&str, &str), Vec<(&Run, bool, bool)>)> = Vec::new();
+        type DaySignIn<'a> = ((&'a str, &'a str), Vec<(&'a Run, bool, bool)>);
+        let mut sign_ins: Vec<DaySignIn<'_>> = Vec::new();
         for item in list {
             let k = (item.0.provider.as_str(), item.0.dir.as_str());
             match sign_ins.iter_mut().find(|(x, _)| *x == k) { Some((_, l)) => l.push(item), None => sign_ins.push((k, vec![item])) }

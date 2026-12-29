@@ -112,8 +112,9 @@ pub fn parse_verdict_flags(pass: bool, miss: bool) -> Result<Option<&'static str
     Ok(if pass { Some("pass") } else if miss { Some("fail") } else { None })
 }
 
-fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> { let m = fs::metadata(path).ok()?; Some((m.modified().ok()?, m.len())) }
-pub fn feed_stamp(db: &Board) -> (Option<(SystemTime, u64)>, Option<(SystemTime, u64)>) {
+type FileStamp = (SystemTime, u64);
+fn file_stamp(path: &Path) -> Option<FileStamp> { let m = fs::metadata(path).ok()?; Some((m.modified().ok()?, m.len())) }
+pub fn feed_stamp(db: &Board) -> (Option<FileStamp>, Option<FileStamp>) {
     if !auto_enabled(db) { return (None, None); }
     let dir = horizon_dir();
     (file_stamp(&dir.join("catalog-v1.json")), file_stamp(&telemetry_path(&dir, &db.project)))
@@ -142,7 +143,8 @@ struct CachedTelemetryEps {
 }
 
 static CATALOG_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedCatalog>>> = OnceLock::new();
-static LINE_COUNT_CACHE: OnceLock<Mutex<HashMap<PathBuf, (SystemTime, u64, u64)>>> = OnceLock::new();
+type LineCountMap = HashMap<PathBuf, (SystemTime, u64, u64)>;
+static LINE_COUNT_CACHE: OnceLock<Mutex<LineCountMap>> = OnceLock::new();
 static TELEMETRY_EPS_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTelemetryEps>>> = OnceLock::new();
 static ALERTS_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, usize)>>> = OnceLock::new();
 
@@ -238,12 +240,14 @@ pub fn capture_outcome(
     capture_outcome_inner(db, id, resolution, verdict, evidence, pre_worktree, true, None, None)
 }
 
+type HistoryCache = HashMap<(String, String), std::sync::Arc<Vec<history::Line>>>;
+
 #[allow(clippy::too_many_arguments)]
 fn capture_outcome_inner(
     db: &Board, id: u32, resolution: &str, verdict: Option<&str>, evidence: Option<&str>,
     pre_worktree: Option<&Path>, refresh_cat: bool,
     hub_db: Option<&mut longhorizen_embed::HubDb>,
-    history_cache: Option<&mut HashMap<(String, String), std::sync::Arc<Vec<history::Line>>>>,
+    history_cache: Option<&mut HistoryCache>,
 ) -> Result<Option<EmitSummary>> {
     let auto_pref = db.pref(PREF_AUTO).ok().flatten();
     if auto_pref.as_deref().is_some_and(|r| !is_truthy(r)) { return Ok(None); }
@@ -451,7 +455,9 @@ fn read_remote_checks_with(db: &Board, min_age_secs: u64) -> Result<Value> {
 fn normalize_verdict(raw: &str) -> &'static str { if matches!(raw.trim().to_ascii_lowercase().as_str(), "pass" | "passed") { "pass" } else { "fail" } }
 fn opt_non_empty(s: &str) -> Option<String> { let t = s.trim(); (!t.is_empty()).then(|| t.to_string()) }
 
-fn task_run_stats<'a>(runs: &'a [Run], id: u32) -> (Option<u64>, Vec<(&'a str, &'a str, u64, u64)>) {
+type TaskRunSpan<'a> = (&'a str, &'a str, u64, u64);
+
+fn task_run_stats(runs: &[Run], id: u32) -> (Option<u64>, Vec<TaskRunSpan<'_>>) {
     let (mut active_total, mut has_active, mut out) = (0u64, false, Vec::new());
     for r in runs.iter().filter(|r| r.task == id && !r.lost) {
         if let Some(ended) = r.ended {
@@ -465,7 +471,7 @@ fn task_run_stats<'a>(runs: &'a [Run], id: u32) -> (Option<u64>, Vec<(&'a str, &
 
 fn compute_quota_delta_bps_cached(
     runs: &[(&str, &str, u64, u64)],
-    mut cache: Option<&mut HashMap<(String, String), std::sync::Arc<Vec<history::Line>>>>,
+    mut cache: Option<&mut HistoryCache>,
 ) -> Option<i32> {
     let (mut total_pts, mut measured) = (0.0_f64, false);
     for &(provider, dir, started, ended) in runs {
@@ -797,7 +803,7 @@ fn fold_grades(episodes: Vec<TelemetryEpisode>) -> Vec<TelemetryEpisode> {
 fn read_telemetry_file_counted(path: &Path) -> (Vec<TelemetryEpisode>, u64) {
     let Ok(file) = fs::File::open(path) else { return (Vec::new(), 0) };
     let (mut out, mut lines) = (Vec::new(), 0u64);
-    for line in BufReader::new(file).lines().flatten() {
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
         let t = line.trim();
         if !t.is_empty() { lines += 1; if let Ok(ep) = serde_json::from_str::<TelemetryEpisode>(t) { out.push(ep); } }
     }
@@ -853,7 +859,7 @@ fn cached_settled_episodes(dir: &Path) -> Arc<Vec<TelemetryEpisode>> {
 }
 
 fn classify_bucket_for_prompt(prompt: &str, selection: Option<SelectionOverride>, has_parent: bool, _dir: &Path) -> Result<BucketSpec> {
-    let val = serde_json::to_value(&longhorizen_embed::classify_bucket(prompt, selection)?)?;
+    let val = serde_json::to_value(longhorizen_embed::classify_bucket(prompt, selection)?)?;
     let str_or = |k: &str, def: &'static str| val.get(k).and_then(Value::as_str).unwrap_or(def);
     let u8_or = |k: &str| val.get(k).and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok()).unwrap_or(2).clamp(1, 5);
     Ok(BucketSpec {
@@ -954,7 +960,8 @@ fn merge_catalog_candidate(list: &mut Vec<CandidateEvidence>, cat: CandidateEvid
 fn advise_prompt(prompt: &str, selection: Option<SelectionOverride>, has_parent: bool, depends_on_count: u16, dir: &Path) -> Result<RouteDecision> {
     let bucket = classify_bucket_for_prompt(prompt, selection, has_parent, dir)?;
     let shape = horizon_algo::classify_prompt_shape(prompt, has_parent, depends_on_count);
-    let (mut exact_map, mut fam_map): (BTreeMap<(String, String, String), CandAgg>, BTreeMap<(String, String, String), CandAgg>) = Default::default();
+    let mut exact_map: BTreeMap<(String, String, String), CandAgg> = BTreeMap::new();
+    let mut fam_map: BTreeMap<(String, String, String), CandAgg> = BTreeMap::new();
     let mut nbr_map: BTreeMap<((u8, u8), String, String, String), CandAgg> = BTreeMap::new();
 
     for ep in cached_settled_episodes(dir).iter() {

@@ -199,8 +199,9 @@ fn build_attempt(
 /// Projects an ordered sequence of [`EventRecord`]s into [`Attempt`] records.
 pub fn project_attempts(events: &[EventRecord]) -> Result<Vec<Attempt>, CoreError> {
     let mut attempts: Vec<Attempt> = Vec::new();
-    let (mut by_seq, mut by_request, mut starts): (BTreeMap<i64, usize>, BTreeMap<String, usize>, BTreeMap<String, (usize, bool)>) =
-        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let mut by_seq: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut by_request: BTreeMap<String, usize> = BTreeMap::new();
+    let mut starts: BTreeMap<String, (usize, bool)> = BTreeMap::new();
 
     for ev in events {
         if ev.kind == "archive" { continue; }

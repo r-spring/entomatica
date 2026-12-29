@@ -471,7 +471,7 @@ fn expand(plan: &Plan, values: &Values) -> Result<Vec<Card>, Vec<String>> {
         if entries.len() > MAX_EACH { e.push(format!("Step \"{}\": its each list has {} items; at most {MAX_EACH}.", s.id, entries.len())); continue; }
         let (iname, mut keys) = (s.each.as_deref().map(|x| item_name(x, s.as_name.as_deref())), Vec::with_capacity(entries.len()));
         for (i, item) in entries.into_iter().enumerate() {
-            let (pair, mut misuse) = (item.and_then(|it| iname.map(|n| (n, it))), None);
+            let (pair, mut misuse) = (iname.zip(item), None);
             let mut sub = |t: &str| substitute(t, values, pair, &mut misuse);
             let (title, goal, source, reply) = (sub(&s.title).trim().to_owned(), sub(&s.goal), s.source.as_deref().map(&mut sub), sub(s.reply.as_deref().unwrap_or(DEFAULT_REPLY)));
             let (files, avoid): (Vec<_>, Vec<_>) = (s.files.iter().map(|x| sub(x)).collect(), s.avoid.iter().map(|x| sub(x)).collect());
@@ -545,7 +545,9 @@ fn specs(plan: &Plan, setup: Option<&Setup>, cards: &[Card], checks: &Checks, in
 pub fn schedule(specs: &[LaunchSpec]) -> Result<dag::Dag, dag::Error> {
     dag::Dag::new(&specs.iter().map(|s| dag::Task { id: s.key.clone(), after: s.after.clone() }).collect::<Vec<_>>())
 }
-fn prepare_run(rel: &str, plan: &mut Plan, given: &Values, setup: Option<&Setup>, resolve_checks: impl FnOnce(&Plan) -> Result<Checks, Vec<String>>, inputs_dir: Option<&Path>) -> Result<(Values, Checks, Vec<LaunchSpec>, Vec<String>, Vec<Vec<String>>)> {
+type PreparedPlan = (Values, Checks, Vec<LaunchSpec>, Vec<String>, Vec<Vec<String>>);
+
+fn prepare_run(rel: &str, plan: &mut Plan, given: &Values, setup: Option<&Setup>, resolve_checks: impl FnOnce(&Plan) -> Result<Checks, Vec<String>>, inputs_dir: Option<&Path>) -> Result<PreparedPlan> {
     let mut e = Errs::default();
     let values = effective_values(plan, given, &mut e);
     if !e.0.is_empty() { return Err(invalid(rel, e.0)); }

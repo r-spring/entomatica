@@ -387,8 +387,8 @@ fn shell_inline_command(words: &[String]) -> Option<String> {
 
 fn is_cmd_switch_token(c: &str) -> bool {
     let b = c.as_bytes();
-    if b.len() < 2 || b.len() % 2 != 0 { return false; }
-    b.chunks_exact(2).all(|pair| pair[0] == b'/' && pair[1].is_ascii_alphabetic())
+    if b.len() < 2 || !b.len().is_multiple_of(2) { return false; }
+    b.as_chunks::<2>().0.iter().all(|pair| pair[0] == b'/' && pair[1].is_ascii_alphabetic())
 }
 
 fn is_ps_recurse_flag(c: &str) -> bool {
@@ -481,7 +481,7 @@ fn bypass_hazard_depth(command: &str, depth: u8) -> Option<String> {
                 if !after_opts && (c.starts_with('-') || cmd_sw) {
                     let letters = c.len() > 1 && c[1..].bytes().all(|b| b.is_ascii_alphabetic());
                     if is_rm && ((letters && c[1..].contains(['r', 'R'])) || c.eq_ignore_ascii_case("--recursive")) { recursive = true; }
-                    if is_ps && (is_ps_recurse_flag(c) || (cmd_sw && c.as_bytes().chunks_exact(2).any(|p| p[1].eq_ignore_ascii_case(&b's')))) {
+                    if is_ps && (is_ps_recurse_flag(c) || (cmd_sw && c.as_bytes().as_chunks::<2>().0.iter().any(|p| p[1].eq_ignore_ascii_case(&b's')))) {
                         recursive = true;
                     }
                     if let Some(p) = path_value(c) { targets.push(p.to_owned()); }

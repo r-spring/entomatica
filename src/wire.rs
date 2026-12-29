@@ -237,7 +237,7 @@ pub fn listen(endpoint: &Endpoint) -> Result<Listener> {
             return Ok(listener);
         }
         let name = endpoint.name.as_str().to_ns_name::<GenericNamespaced>().context("Invalid session pipe name")?;
-        return ListenerOptions::new().name(name).create_sync().context("Could not open the session pipe");
+        ListenerOptions::new().name(name).create_sync().context("Could not open the session pipe")
     }
     #[cfg(windows)]
     {

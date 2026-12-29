@@ -440,10 +440,8 @@ impl BusState {
                 }
                 router.push_event(ev).is_ok()
             };
-            if pushed {
-                if client.flush_outbound().is_err() {
-                    client.close();
-                }
+            if pushed && client.flush_outbound().is_err() {
+                client.close();
             }
         }
     }
@@ -924,7 +922,7 @@ fn handle_connection(state: Arc<BusState>, stream: interprocess::local_socket::S
             }
         }
         let _ = writer_thread.join();
-        return Ok(());
+        Ok(())
     }
 
     // Windows synchronous named pipes serialize concurrent ReadFile + WriteFile in the kernel.
@@ -1588,13 +1586,25 @@ mod tests {
         }
     }
 
+    struct RestoreTask(Option<std::ffi::OsString>);
+    impl Drop for RestoreTask {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("ENTOMATICA_TASK", v),
+                None => std::env::remove_var("ENTOMATICA_TASK"),
+            }
+        }
+    }
+
     #[test]
     fn read_bus_file_rejects_dead_pid_and_missing_unix_socket() -> Result<()> {
         let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = RestoreHome(std::env::var_os("ENTOMATICA_HOME"));
+        let _restore_task = RestoreTask(std::env::var_os("ENTOMATICA_TASK"));
         let tmp = tempfile::tempdir()?;
         let home = tmp.path().canonicalize()?;
         std::env::set_var("ENTOMATICA_HOME", &home);
+        std::env::remove_var("ENTOMATICA_TASK");
 
         // PID 1 is rejected outright.
         write_bus_file(&BusInfo {
@@ -1644,9 +1654,11 @@ mod tests {
     fn unix_filesystem_socket_shutdown_removes_both_bus_json_and_sock() -> Result<()> {
         let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = RestoreHome(std::env::var_os("ENTOMATICA_HOME"));
+        let _restore_task = RestoreTask(std::env::var_os("ENTOMATICA_TASK"));
         let tmp = tempfile::tempdir()?;
         let home = tmp.path().canonicalize()?;
         std::env::set_var("ENTOMATICA_HOME", &home);
+        std::env::remove_var("ENTOMATICA_TASK");
 
         let sock_dir = wire::private_socket_dir(Some(home.join("addons")), "bus-test.sock")?;
         let sock_path = sock_dir.join(format!("bus-fs-{}.sock", &wire::secret()?[..12]));
@@ -1684,9 +1696,11 @@ mod tests {
     fn bus_singleton_lock_rejects_second_instance() -> Result<()> {
         let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = RestoreHome(std::env::var_os("ENTOMATICA_HOME"));
+        let _restore_task = RestoreTask(std::env::var_os("ENTOMATICA_TASK"));
         let tmp = tempfile::tempdir()?;
         let home = tmp.path().canonicalize()?;
         std::env::set_var("ENTOMATICA_HOME", &home);
+        std::env::remove_var("ENTOMATICA_TASK");
 
         let guard = acquire_bus_lock()?;
         assert!(acquire_bus_lock().is_err());
@@ -1700,9 +1714,11 @@ mod tests {
     fn stalled_unix_client_does_not_deadlock_publish_revoke_or_shutdown() -> Result<()> {
         let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = RestoreHome(std::env::var_os("ENTOMATICA_HOME"));
+        let _restore_task = RestoreTask(std::env::var_os("ENTOMATICA_TASK"));
         let tmp = tempfile::tempdir()?;
         let home = tmp.path().canonicalize()?;
         std::env::set_var("ENTOMATICA_HOME", &home);
+        std::env::remove_var("ENTOMATICA_TASK");
 
         // Install + enable a companion add-on with telemetry.lifecycle.
         let proj = tempfile::tempdir()?;
@@ -1818,9 +1834,11 @@ mod tests {
     fn oversized_unix_frame_returns_overflow_error_frame() -> Result<()> {
         let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = RestoreHome(std::env::var_os("ENTOMATICA_HOME"));
+        let _restore_task = RestoreTask(std::env::var_os("ENTOMATICA_TASK"));
         let tmp = tempfile::tempdir()?;
         let home = tmp.path().canonicalize()?;
         std::env::set_var("ENTOMATICA_HOME", &home);
+        std::env::remove_var("ENTOMATICA_TASK");
 
         let bundle = tempfile::tempdir()?;
         std::fs::write(

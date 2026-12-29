@@ -26,7 +26,7 @@ pub struct Hit { pub id: u32, pub title: String, pub state: String, pub reasons:
 fn named(token: &str) -> bool {
     let bytes = token.as_bytes();
     let letters = bytes.iter().take_while(|b| b.is_ascii_alphabetic()).count();
-    let (word, rest) = (token[..letters].as_bytes(), token[letters..].as_bytes());
+    let (word, rest) = (&token.as_bytes()[..letters], &token.as_bytes()[letters..]);
     if rest.is_empty() || letters == 0 { return false; }
     let digits = |d: &[u8]| !d.is_empty() && d.iter().all(u8::is_ascii_digit);
     match rest[0] {

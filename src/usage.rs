@@ -82,7 +82,8 @@ fn sign_in_key() -> SignInKey {
 }
 
 pub fn sign_ins() -> Vec<SignIn> {
-    static CACHE: OnceLock<Mutex<Option<(SignInKey, Vec<SignIn>)>>> = OnceLock::new();
+    type SignInCache = Option<(SignInKey, Vec<SignIn>)>;
+    static CACHE: OnceLock<Mutex<SignInCache>> = OnceLock::new();
     let key = sign_in_key();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
@@ -412,7 +413,8 @@ pub fn sync(only: Option<&str>, account: Option<&str>, fresh: u64) -> Result<Vec
     let total = wanted.len();
     let workers = total.min(MAX_SYNC_WORKERS);
     let queue = Mutex::new(wanted.into_iter().enumerate().collect::<VecDeque<_>>());
-    let results: Mutex<Vec<Option<(SignIn, Reading, bool, Option<Vec<models::Model>>, Result<()>)>>> =
+    type SyncOutcome = (SignIn, Reading, bool, Option<Vec<models::Model>>, Result<()>);
+    let results: Mutex<Vec<Option<SyncOutcome>>> =
         Mutex::new((0..total).map(|_| None).collect());
     thread::scope(|scope| {
         for _ in 0..workers {

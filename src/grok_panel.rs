@@ -911,6 +911,7 @@ fn run_with_link(db: &mut Board, id: u32, window: u32, key: &str, link: Link, in
     run_with_link_pid(db, id, window, key, link, std::process::id(), input, out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_with_link_pid(db: &mut Board, id: u32, window: u32, key: &str, link: Link, server_pid: u32, input: impl Read + Send + 'static, out: Out) -> Result<u8> {
     let (claim, opening) = adopt_task(db, id, key, "grok", |db, claim| {
         let (mut task, folder) = (db.task(id)?, forward(&checkout(&db.project, claim)?));

@@ -789,7 +789,7 @@ fn f225_park_plan_token_changes_on_place_and_session() {
         session: "sess-a".into(),
         ..TaskEntry::default()
     };
-    let p_base = park_plan(&[base.clone()], &ParkOptions::default());
+    let p_base = park_plan(std::slice::from_ref(&base), &ParkOptions::default());
 
     let mut moved = base.clone();
     moved.place = "held".into();

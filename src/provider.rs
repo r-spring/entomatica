@@ -372,6 +372,7 @@ fn toml_escaped(value: &str) -> String {
     out
 }
 
+#[allow(clippy::type_complexity)]
 pub fn sign_in_env(provider: &str, account: &str) -> Result<(Vec<(String, String)>, Vec<String>)> {
     let (mut set, mut unset) = (Vec::new(), Vec::new());
     if account.is_empty() { return Ok((set, unset)); }
@@ -405,6 +406,7 @@ pub fn identity(db: &Board, task: u32, attempt: u32) -> Vec<(String, String)> {
     vec![("ENTOMATICA_TASK".into(), task.to_string()), ("ENTOMATICA_ATTEMPT".into(), attempt.to_string()), ("ENTOMATICA_PROJECT".into(), forward(&db.project))]
 }
 
+#[allow(clippy::type_complexity)]
 pub fn environment(db: &Board, task: &Task) -> Result<(Vec<(String, String)>, Vec<String>)> {
     let mut set = identity(db, task.id, task.attempt);
     ensure!(task.account.is_empty() || !sign_in(&task.provider).0.is_empty(), "{} has one sign-in for the whole computer. Clear this task's account", task.provider);

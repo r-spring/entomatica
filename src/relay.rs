@@ -81,7 +81,7 @@ pub enum GoalEvent { Updated(GoalState), Cleared { thread_id: String } }
 pub(crate) fn comma_u64(n: u64) -> String {
     let s = n.to_string();
     s.chars().enumerate().fold(String::with_capacity(s.len() + s.len() / 3), |mut out, (i, ch)| {
-        if i > 0 && (s.len() - i) % 3 == 0 { out.push(','); }
+        if i > 0 && (s.len() - i).is_multiple_of(3) { out.push(','); }
         out.push(ch); out
     })
 }
