@@ -671,7 +671,7 @@ mod panel_fallback_tests {
     #[test]
     fn collector_reads_antigravity_codex_and_grok_without_transcript_path_fact() -> Result<()> {
         let _lock = crate::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _restore = RestoreEnv::capture(&["ENTOMATICA_HOME", "HOME", "CODEX_HOME", "GROK_HOME"]);
+        let _restore = RestoreEnv::capture(&["ENTOMATICA_HOME", "ENTOMATICA_TASK", "HOME", "USERPROFILE", "CODEX_HOME", "GROK_HOME"]);
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().canonicalize()?;
         let ento_home = root.join("ento");
@@ -682,7 +682,9 @@ mod panel_fallback_tests {
         fs::create_dir_all(&project)?;
         fs::create_dir_all(&user_home)?;
         std::env::set_var("ENTOMATICA_HOME", &ento_home);
+        std::env::remove_var("ENTOMATICA_TASK");
         std::env::set_var("HOME", &user_home);
+        std::env::set_var("USERPROFILE", &user_home);
         std::env::set_var("CODEX_HOME", &codex_home);
         std::env::set_var("GROK_HOME", &grok_home);
 

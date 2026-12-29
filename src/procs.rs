@@ -564,7 +564,17 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let facts = os::Kept::open(child.id()).expect("live bash process").facts();
+        let kept = os::Kept::open(child.id()).expect("live bash process");
+        // Immediately after spawn(), execve() can close Rust's CLOEXEC error pipe after setting
+        // /proc/<pid>/exe but before populating /proc/<pid>/cmdline; poll briefly like renew().
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let facts = loop {
+            let facts = kept.facts();
+            if !facts.1.is_empty() || std::time::Instant::now() >= deadline {
+                break facts;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(doing(&base(&facts.0), &facts.1), ("shell", "sleep 30".to_owned()), "facts={facts:?}");
