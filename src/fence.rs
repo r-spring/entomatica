@@ -68,14 +68,13 @@ fn segments(command: &str) -> Vec<Segment> {
             s.word.push(ch); s.raw.push(ch);
             if ch == open { quote = None; }
             else if open == '"' && ch == '\\' && (next == '"' || next == '\\') {
-                let win_path_like = cfg!(windows) || has_win_drive(&s.word);
-                let ends_path = win_path_like && next == '"' && chars.get(at + 1).copied().is_none_or(|c| c.is_whitespace() || ";|&)}".contains(c));
+                let ends_path = cfg!(windows) && next == '"' && chars.get(at + 1).copied().is_none_or(|c| c.is_whitespace() || ";|&)}".contains(c));
                 if !ends_path { s.word.push(next); s.raw.push(next); at += 1; }
             }
             continue;
         }
         match ch {
-            '\\' if !cfg!(windows) && next != '\0' && !has_win_drive(&s.word) => {
+            '\\' if !cfg!(windows) && next != '\0' && (matches!(next, '"' | '\'' | '\\') || !has_win_drive(&s.word)) => {
                 if next == '\n' { at += 1; }
                 else if next == '\r' && chars.get(at + 1) == Some(&'\n') { at += 2; }
                 else { s.word.push(ch); s.word.push(next); s.raw.push(ch); s.raw.push(next); at += 1; }
@@ -112,7 +111,7 @@ fn unquote(w: &str) -> String {
             }
             Some(_) => out.push(ch),
             None if ch == '"' || ch == '\'' => { quote = Some(ch); }
-            None if !cfg!(windows) && ch == '\\' && i < chars.len() && !has_win_drive(&out) => {
+            None if !cfg!(windows) && ch == '\\' && i < chars.len() && (matches!(chars[i], '"' | '\'' | '\\') || !has_win_drive(&out)) => {
                 if chars[i] == '\n' { i += 1; }
                 else if chars[i] == '\r' && chars.get(i + 1) == Some(&'\n') { i += 2; }
                 else { out.push(chars[i]); i += 1; }
@@ -147,6 +146,7 @@ fn extract_substitutions(command: &str) -> Vec<String> {
                 let c = chars[i];
                 if sq { sq = c != '\''; }
                 else if dq { if c == '\\' && i + 1 < chars.len() { i += 1; } else if c == '"' { dq = false; } }
+                else if !cfg!(windows) && c == '\\' && i + 1 < chars.len() { i += 1; }
                 else { match c { '\'' => sq = true, '"' => dq = true, '(' => depth += 1, ')' => depth -= 1, _ => {} } }
                 i += 1;
             }
@@ -598,10 +598,26 @@ mod linux_tests {
 
     #[test]
     fn bash_trailing_backslash_does_not_hide_following_command() {
-        assert!(bypass_hazard(r#"echo "foo\\" ; rm -rf /"#).is_some());
-        assert!(bypass_hazard(r#"echo "foo\" bar"; rm -rf /"#).is_some());
-        assert!(bypass_hazard(r#"echo \" ; rm -rf /"#).is_some());
-        assert!(bypass_hazard(r#"echo \' ; rm -rf /"#).is_some());
+        for cmd in [
+            r#"echo "foo\\" ; rm -rf /"#,
+            r#"echo "foo\" bar"; rm -rf /"#,
+            r#"echo \" ; rm -rf /"#,
+            r#"echo \' ; rm -rf /"#,
+            r#"echo C:\" ; rm -rf /"#,
+            r#"echo C:\' ; rm -rf /"#,
+            r#"echo a=C:\" ; rm -rf /"#,
+            r#"echo -Path:C:\" ; rm -rf /"#,
+            r#"echo C:\\" " ; rm -rf /"#,
+            r#"echo C:\\' ' ; rm -rf /"#,
+            r#"echo C:\\\" ; rm -rf /"#,
+            r#"echo "C:\" " ; rm -rf /"#,
+            r#"echo "C:\";echo " ; rm -rf /"#,
+            r#"echo "$(echo \) ; rm -rf /)""#,
+            r#"echo "$(echo \' ; rm -rf /)""#,
+            r#"rm -rf "C:\""#,
+        ] {
+            assert!(bypass_hazard(cmd).is_some(), "{cmd} bypassed bypass_hazard");
+        }
     }
 
     #[test]

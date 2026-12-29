@@ -169,7 +169,7 @@ function addonControls() {
       return;
     }
     const cards = items.map((a) => {
-      const running = ["connecting", "active", "paused", "stale", "starting", "stopping"].includes(a.state);
+      const running = ["running", "connecting", "active", "paused", "stale", "starting", "stopping"].includes(a.state);
       const heading = [a.name || a.id, a.version, a.mode, a.state].filter(Boolean).join(" · ");
       const tiers = Array.isArray(a.tiers) && a.tiers.length ? `Tiers ${a.tiers.join(",")}` : "No grants";
       const topics = Array.isArray(a.granted) ? (a.granted.join(", ") || "None") : (a.topics || "None");

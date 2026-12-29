@@ -244,6 +244,13 @@ fn fence_blocks_unquoted_bash_backslash_bypasses() {
     for cmd in [
         r#"echo \" ; rm -rf /"#,
         r#"echo \' ; rm -rf /"#,
+        r#"echo C:\" ; rm -rf /"#,
+        r#"echo C:\' ; rm -rf /"#,
+        r#"echo a=C:\" ; rm -rf /"#,
+        r#"echo C:\\" " ; rm -rf /"#,
+        r#"echo "C:\" " ; rm -rf /"#,
+        r#"echo "C:\";echo " ; rm -rf /"#,
+        r#"echo "$(echo \) ; rm -rf /)""#,
         r"r\m -rf /",
         r"c\at .env",
         r"cat .e\nv",

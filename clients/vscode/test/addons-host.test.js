@@ -192,3 +192,74 @@ test('VSC-4: openPanel canonicalizes localResourceRoots across symlinked ancesto
   assert.equal(h2.calls.length, 0);
   assert.ok(h2.warnings.some((w) => /outside this project/i.test(w)));
 });
+
+test('Settings Add-ons controls treat supervisor state="running" as running (Stop button)', () => {
+  const vm = require('node:vm');
+  const settingsSrc = fs.readFileSync(path.join(__dirname, '..', 'media', 'board', 'settings.js'), 'utf8');
+  const sent = [];
+  const mkNode = (tag, opts = {}, kids = []) => {
+    const node = {
+      tag,
+      text: opts.text || '',
+      title: opts.title || '',
+      disabled: false,
+      style: {},
+      dataset: {},
+      classList: { add() {}, toggle() {} },
+      children: kids.filter(Boolean),
+      onClick: opts.on?.click || opts.onclick || null,
+      replaceChildren(...next) { this.children = next.filter(Boolean); },
+      append(...next) { this.children.push(...next.filter(Boolean)); },
+    };
+    return node;
+  };
+  const ctx = {
+    state: {
+      trusted: true,
+      addon: {
+        list: [
+          { id: 'example.live', name: 'Live Add-on', version: '1.0.0', mode: 'bundle', state: 'running', enabled: true, granted: ['telemetry.lifecycle'], tiers: [1] },
+          { id: 'example.idle', name: 'Idle Add-on', version: '1.0.0', mode: 'bundle', state: 'stopped', enabled: true, granted: ['telemetry.lifecycle'], tiers: [1] },
+        ],
+      },
+    },
+    el: (tag, opts, ...kids) => mkNode(tag, opts, kids),
+    choose: () => mkNode('select'),
+    button: (text, fn, tip) => mkNode('button', { text, title: tip, onclick: fn }),
+    iconButton: (text, _icon, fn) => mkNode('button', { text, onclick: fn }),
+    setText: (n, t) => { n.text = t; },
+    setAttr: () => {},
+    replaceKids: (n, ...kids) => { n.children = kids.filter(Boolean); },
+    send: (type, payload) => sent.push([type, payload]),
+    commandAtLeast: () => true,
+  };
+  vm.runInNewContext(settingsSrc, ctx);
+  const blocks = ctx.addonControls();
+  const listEl = blocks.at(-1);
+  assert.equal(listEl.children.length, 2);
+
+  const buttonsOf = (node) => {
+    const out = [];
+    const walk = (n) => {
+      if (!n || typeof n !== 'object') return;
+      if (n.tag === 'button') out.push(n);
+      for (const c of n.children || []) walk(c);
+    };
+    walk(node);
+    return out;
+  };
+
+  const liveBtns = buttonsOf(listEl.children[0]);
+  const stopBtn = liveBtns.find((b) => b.text === 'Stop');
+  assert.ok(stopBtn, `expected Stop button for state="running", got: ${liveBtns.map((b) => b.text).join(', ')}`);
+  assert.equal(stopBtn.disabled, false);
+  stopBtn.onClick();
+  assert.deepEqual(JSON.parse(JSON.stringify(sent.at(-1))), ['addon', { action: 'stop', id: 'example.live' }]);
+
+  const idleBtns = buttonsOf(listEl.children[1]);
+  const startBtn = idleBtns.find((b) => b.text === 'Start');
+  assert.ok(startBtn, `expected Start button for state="stopped", got: ${idleBtns.map((b) => b.text).join(', ')}`);
+  assert.equal(startBtn.disabled, false);
+  startBtn.onClick();
+  assert.deepEqual(JSON.parse(JSON.stringify(sent.at(-1))), ['addon', { action: 'start', id: 'example.idle' }]);
+});
